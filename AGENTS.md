@@ -8,6 +8,9 @@ This is my Home Repo for the development-tools workspace at `/home/alpha/repos-d
 - Before the first edit in a child repo, fetch and fast-forward its default branch.
 - Each repo below is its own git repo. This repo ignores them. Commit inside the child repo.
 - Deliver child-repo changes as pull requests; never push to a default branch.
+- A pull request branch can move under you. Fetch it before each push; when the remote head moved, merge it, run the gate again, then push. Never rebase or force-push a pushed branch.
+- File no issue on `gosuda/LoGOs` alone. Pair each issue with a solution pull request whose body says `Fixes #<n>`.
+- Never create git tags on any repository.
 - Never read or modify `.env` or other secret files.
 
 ## Repos Inside
@@ -15,7 +18,7 @@ This is my Home Repo for the development-tools workspace at `/home/alpha/repos-d
 - LoGOs: /home/alpha/repos-devtool/LoGOs. Clone from https://github.com/gosuda/loGos if missing. Read its AGENTS.md first. Before you write, build, test, lint, review, or eject `.lgo` code in any repo, load every skill under `/home/alpha/repos-devtool/LoGOs/plugins/logos/skills/` that fits the task (`logos` always) and follow it. Its lint rules and gglint's rules mirror each other: when you change one, change the other.
 - gglint: /home/alpha/repos-devtool/gglint. Clone from https://github.com/gosuda/gglint if missing. Read its AGENTS.md first; its analyzers follow the LoGOs rule source.
 - spira: /home/alpha/repos-devtool/spira. Clone from https://github.com/gosuda/spira if missing. Read its AGENTS.md first. Build it only with the LoGOs worktree toolchain that file names, never with the system `go`. Handle each LoGOs defect you meet there through that file's finding protocol, never with a silent workaround.
-- sloplint: /home/alpha/repos-devtool/sloplint. Clone from https://github.com/gosuda/sloplint.git if missing.
+- sloplint: /home/alpha/repos-devtool/sloplint. Clone from https://github.com/gosuda/sloplint.git if missing. Load the `sloplint` skill before you run, gate, or change it.
 - btcrs: /home/alpha/repos-devtool/bitcoin-rs. Clone from https://github.com/gosuda/bitcoin-rs if missing. Read its AGENTS.md first.
 - dalgona: /home/alpha/repos-devtool/dalgona. Clone from https://github.com/gosuda/dalgona if missing. Read its AGENTS.md first; design decisions live in `docs/dal/decisions`.
 - elegant-mermaid: /home/alpha/repos-devtool/elegant-mermaid. Clone from https://github.com/gosuda/elegant-mermaid.git if missing. Read its AGENTS.md first. Its Go and Rust engines must give byte-identical output.
@@ -27,6 +30,7 @@ This is my Home Repo for the development-tools workspace at `/home/alpha/repos-d
 - dalstack-reflector: /home/alpha/repos-devtool/dstack/dstack-reflector. Clone from https://github.com/metaphoric-dev/dalstack-reflector if missing. Read its AGENTS.md first.
 - dstack: /home/alpha/repos-devtool/dstack/dstack. Clone from https://github.com/gosuda/dstack if missing.
 - dstack-skills: /home/alpha/repos-devtool/dstack/dstack-skills. Clone from https://github.com/gosuda/dstack-skills if missing. Read its AGENTS.md first.
-- charm: /home/alpha/repos-devtool/ocaml/charm. Clone from https://github.com/metaphorics/Charamel.git if missing. Read its AGENTS.md first.
+- charm: /home/alpha/repos-devtool/ocaml/charm. Clone from https://github.com/gosuda/Charamel if missing. Publish its pull requests on `gosuda/Charamel`; when the checkout's `origin` is `metaphorics/Charamel`, push to `gosuda/Charamel` by URL. Read its AGENTS.md first.
 - gvx: /home/alpha/repos-devtool/gvx. Clone from https://github.com/gfire-sigs/gvx if missing. Read its AGENTS.md first.
 - devmarketing-skills: /home/alpha/repos-devtool/devmarketing-skills. Clone from https://github.com/metaphoric-dev/devmarketing-skills.git if missing. Read its AGENTS.md first.
+- bamTiScript: /home/alpha/compiler/bamTiScript, outside this workspace. Clone from https://github.com/gosuda/bamTiScript if missing. Read its AGENTS.md first.
