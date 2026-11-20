@@ -9,6 +9,7 @@ This is my Home Repo for the development-tools workspace at `/home/alpha/repos-d
 - Each repo below is its own git repo. This repo ignores them. Commit inside the child repo.
 - Deliver child-repo changes as pull requests; never push to a default branch.
 - A pull request branch can move under you. Fetch it before each push; when the remote head moved, merge it, run the gate again, then push. Never rebase or force-push a pushed branch.
+- When a pull request merges with unresolved review comments, always publish a follow-up fix pull request against the current base branch. Link it to the merged pull request and identify the comments it addresses.
 - File no issue on `gosuda/LoGOs` alone. Pair each issue with a solution pull request whose body says `Fixes #<n>`.
 - Never create git tags on any repository.
 - Never read or modify `.env` or other secret files.
