@@ -593,13 +593,15 @@ func scopeHoldsLogos() bool {
 		return false
 	}
 	always := func(string) bool { return true }
-	return walkScopeLogos(s, always, always)
+	return walkScopeLogos(s, always, always, false)
 }
 
 // walkScopeLogos walks every scope member and reports whether a directory
 // whose import path matches match holds LoGOs sources and no .go files.
-// treeCanMatch prunes subtrees the pattern cannot match.
-func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
+// treeCanMatch prunes subtrees the pattern cannot match. allowVendor keeps
+// a vendor subtree when the pattern explicitly names it; otherwise vendor
+// trees never count, mirroring the package matcher.
+func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool, allowVendor bool) bool {
 	ignores := make(map[string]*logosIgnorePatterns, len(s.members))
 	for _, m := range s.members {
 		if m.path == "" {
@@ -613,7 +615,19 @@ func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
 			ignore = parseLogosIgnorePatterns(m.root)
 			ignores[m.root] = ignore
 		}
-		if walkMemberLogos(m, match, treeCanMatch, ignore) {
+		if walkMemberLogos(m, match, treeCanMatch, allowVendor, ignore) {
+			return true
+		}
+	}
+	return false
+}
+
+// PatternNamesVendor reports whether a ...-style pattern explicitly names
+// a vendor element, so a walk keeps the vendor subtree the package matcher
+// itself would match: MatchPattern matches an explicitly named vendor path.
+func PatternNamesVendor(p string) bool {
+	for _, el := range strings.Split(filepath.ToSlash(p), "/") {
+		if el == "vendor" {
 			return true
 		}
 	}
@@ -624,11 +638,11 @@ func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
 // whose import path (the member path joined with the slash-separated path
 // relative to the root) matches match holds LoGOs sources and no .go
 // files. Eligibility mirrors the package walker: dot, underscore, and
-// testdata trees are skipped, vendor subtrees are pruned, nested modules
-// are skipped (they get their own walk when they are scope members),
-// go.mod ignore rules apply, and subtrees the pattern cannot match are
-// pruned.
-func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, ignore *logosIgnorePatterns) bool {
+// testdata trees are skipped, nested modules are skipped (they get their
+// own walk when they are scope members), go.mod ignore rules apply, and
+// subtrees the pattern cannot match are pruned. Vendor subtrees are pruned
+// unless allowVendor names them through the pattern, as MatchPattern does.
+func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, allowVendor bool, ignore *logosIgnorePatterns) bool {
 	root := m.root
 	stack := []string{root}
 	for len(stack) > 0 {
@@ -642,7 +656,7 @@ func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, 
 			}
 			relSlash = filepath.ToSlash(rel)
 			_, elem := filepath.Split(d)
-			if skipDirElem(elem) || elem == "vendor" {
+			if skipDirElem(elem) || (elem == "vendor" && !allowVendor) {
 				continue
 			}
 			if st, err := fsys.Stat(filepath.Join(d, "go.mod")); err == nil && !st.IsDir() {
@@ -767,8 +781,9 @@ func findUpFile(dir, name string) string {
 
 // patternMeetsLogos reports whether a ...-style pattern's walk would meet a
 // directory with LoGOs sources and no .go files. Only a directory the full
-// pattern matches counts; vendor trees and go.mod ignore exclusions never
-// do. A workspace-root pattern unions the workspace members, mirroring
+// pattern matches counts; a vendor tree counts only when the pattern
+// explicitly names that vendor path, and go.mod ignore exclusions never
+// count. A workspace-root pattern unions the workspace members, mirroring
 // matchLogosWorkspaceRoot.
 func patternMeetsLogos(p string) bool {
 	if isLocalPattern(p) {
@@ -778,7 +793,7 @@ func patternMeetsLogos(p string) bool {
 	if len(s.members) == 0 {
 		return false
 	}
-	return walkScopeLogos(s, pkgpattern.MatchPattern(p), pkgpattern.TreeCanMatchPattern(p))
+	return walkScopeLogos(s, pkgpattern.MatchPattern(p), pkgpattern.TreeCanMatchPattern(p), PatternNamesVendor(p))
 }
 
 // isLocalPattern reports whether p names the file system: a relative ./
