@@ -339,7 +339,7 @@ func importFromModules(ld *Loader, ctx context.Context, path string, rs *Require
 					dirs = append(dirs, dir)
 					roots = append(roots, modRoot)
 				} else if cfg.LogosOnlyDir(dir) {
-					logos.add(dir)
+					logos.add(mainModule.Path, dir)
 				}
 			}
 		}
@@ -365,7 +365,7 @@ func importFromModules(ld *Loader, ctx context.Context, path string, rs *Require
 					fmt.Fprintf(os.Stderr, "go: ignoring package %s which exists in the vendor directory but is missing from vendor/modules.txt. To sync the vendor directory run go %s vendor.\n", path, subCommand)
 				}
 			} else if cfg.LogosOnlyDir(dir) {
-				logos.add(dir)
+				logos.add("vendor", dir)
 			}
 		}
 
@@ -454,7 +454,7 @@ func importFromModules(ld *Loader, ctx context.Context, path string, rs *Require
 			} else {
 				altMods = append(altMods, m)
 				if cfg.LogosOnlyDir(dir) {
-					logos.add(dir)
+					logos.add(m.Path, dir)
 				}
 			}
 		}
