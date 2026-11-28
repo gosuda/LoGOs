@@ -87,14 +87,46 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	recvTemp := fc.nextFun()
 	rspan := fl.ctMethodRecvSpan(call, mc)
 	callEnd := fl.callBodySpan(call).end
-	mark := fl.moveRegion(rspan, recvTemp)
-	head, tail := fl.drainBoundaries(rspan)
-	stmts, stmtText := fc.groupBind(pos, groupOperand{expr: recv, span: rspan, names: []string{recvTemp}}, cat(head, gen(mark), tail).s)
-	native := append([]syntax.Stmt{}, stmts...)
-	var text strings.Builder
-	text.WriteString(stmtText)
-	scanForLiterals(fl, recv)
+	methods := ctMethodSiteNames(info)
+	sites := fl.ctMethodSites(methods, cfParents(fl.file))
+	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
+	// A value-receiver method copies its receiver when the go statement
+	// runs, so the capture copies a pointer receiver at the parent: a
+	// later mutation must not leak into the goroutine. A pointer method
+	// keeps the pointer, and the finish pass adjusts the instance call
+	// for the addressable temporary. Take the receiver kind from the
+	// instance signature against the checked receiver type.
 	recvType := info.TypeOf(recv)
+	bindType := recvType
+	recvBind := syntax.Expr(recv)
+	deref := false
+	if rec := ctInstByID(info, mc.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
+		if ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), recvType) < 0 {
+			recvBind = at(&syntax.Operation{Op: syntax.Mul, X: recv}, recv.Pos())
+			if ptr, ok := types2.Unalias(recvType).(*types2.Pointer); ok {
+				bindType = types2.Unalias(ptr.Elem())
+			}
+			deref = true
+		}
+	}
+	var native []syntax.Stmt
+	var text strings.Builder
+	if deref {
+		// The moved copy would spell the bare receiver, so bind the
+		// dereference explicitly: the temporary replaces the receiver
+		// range with the copied value in the ejected text.
+		fl.add(rspan.start, rspan.end, recvTemp)
+		head, tail := fl.drainBoundaries(rspan)
+		text.WriteString(recvTemp + " := " + head.s + "*" + fl.ejectMethodOperand(recv, sites, ctx) + tail.s + "; ")
+		native = append(native, defineOf(pos, []syntax.Expr{nameOf(syntax.StartPos(recv), recvTemp)}, []syntax.Expr{recvBind}))
+	} else {
+		mark := fl.moveRegion(rspan, recvTemp)
+		head, tail := fl.drainBoundaries(rspan)
+		stmts, stmtText := fc.groupBind(pos, groupOperand{expr: recv, span: rspan, names: []string{recvTemp}}, cat(head, gen(mark), tail).s)
+		native = append(native, stmts...)
+		text.WriteString(stmtText)
+	}
+	scanForLiterals(fl, recv)
 	mc.sel.X = nameOf(syntax.StartPos(recv), recvTemp)
 	lparen := fl.off(call.Pos())
 	split, ok := splitCall(fl.src, lparen)
@@ -104,9 +136,6 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	args := fc.groupCallArgs(call, split)
 	var list []syntax.Expr
 	var rendered []string
-	methods := ctMethodSiteNames(info)
-	sites := fl.ctMethodSites(methods, cfParents(fl.file))
-	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
 	for _, op := range args {
 		list = append(list, groupUses(op)...)
 		if len(op.names) == 0 {
@@ -126,7 +155,7 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	call.ArgList = list
 	eject := fl.pkg.ctEjectNames()[mc.id]
 	site := &ctMethodSite{call: call, sel: mc.sel, id: mc.id}
-	recvText, _ := fl.ejectMethodRecv(site, recvTemp, recvType)
+	recvText, _ := fl.ejectMethodRecv(site, recvTemp, bindType)
 	var b strings.Builder
 	b.WriteString(eject)
 	b.WriteByte('(')
@@ -169,6 +198,9 @@ func (fc *funcLower) groupOperands(call *syntax.CallExpr) (groupOperand, []group
 	}
 	start := fl.off(leftmostOf(call.Fun))
 	fun := groupOperand{expr: call.Fun, span: fl.groupOperandSpan(call.Fun, span{start: start, end: lastTokenEnd(src, start, lparen)})}
+	if !isBuiltinExpr(fc, call.Fun) && !fc.groupStaticFunc(call.Fun) {
+		fun.names = []string{fc.nextFun()}
+	}
 	args := fc.groupCallArgs(call, split)
 	return fun, args
 }
