@@ -250,11 +250,12 @@ func runPackageArgs(paths []string) []string {
 	return paths[:1]
 }
 
-// anyTargetResolves reports whether any collected word names a package:
-// an existing file or directory, the "all" pattern, a wildcard pattern,
-// or a main-module directory through the exact import-path mapping.
-// Words that resolve to nothing name no package, so the caller falls back
-// to the working directory instead of skipping its check.
+// anyTargetResolves reports whether any collected word names a package: an
+// existing file or directory, the "all" pattern, a wildcard pattern, a
+// standard-library directory, or a main-module directory through the exact
+// import-path mapping. Words that resolve to nothing name no package, so
+// the caller falls back to the working directory instead of skipping its
+// check.
 func anyTargetResolves(paths []string) bool {
 	for _, p := range paths {
 		if p == "all" || strings.Contains(p, "...") {
@@ -266,8 +267,22 @@ func anyTargetResolves(paths []string) bool {
 		if _, ok := exactModuleDir(p); ok {
 			return true
 		}
+		if isStdDir(p) {
+			return true
+		}
 	}
 	return false
+}
+
+// isStdDir reports whether p names a directory of the standard library.
+// From an unmarked LoGOs directory `go build fmt` names a package, so the
+// working-directory fallback must not fire for it.
+func isStdDir(p string) bool {
+	if p == "" || strings.Contains(p, "@") || strings.Contains(p, "...") {
+		return false
+	}
+	fi, err := fsys.Stat(filepath.Join(GOROOTsrc, filepath.FromSlash(p)))
+	return err == nil && fi.IsDir()
 }
 
 // argTargetHoldsLogos reports whether one command argument names a local
