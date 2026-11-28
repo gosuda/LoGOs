@@ -12,6 +12,7 @@ import (
 
 	"cmd/go/internal/fsys"
 	"cmd/internal/pkgpattern"
+	"cmd/internal/quoted"
 	"golang.org/x/mod/modfile"
 )
 
@@ -401,7 +402,7 @@ func dirTargetHoldsLogos(dir string) bool {
 }
 
 // initOverlayFromArgs points the overlay-aware file system at the -overlay
-// file named on the command line, so the marker check reads the overlaid
+// file named on the command line or in GOFLAGS, so the marker check reads
 // go.work, go.mod, and logos.toml contents. args are the command's
 // arguments without the command word. Only build arguments are scanned,
 // and a flag value never names one: for run the scan stops at the package
@@ -414,6 +415,9 @@ func dirTargetHoldsLogos(dir string) bool {
 // InitWorkfile report the error later.
 func initOverlayFromArgs(args []string, cmd string) bool {
 	val := overlayFlagValue(args, cmd)
+	if val == "" {
+		val = overlayFlagValue(goflagsOverlayArgs(), "")
+	}
 	if val == "" {
 		return false
 	}
@@ -458,6 +462,20 @@ func overlayFlagValue(args []string, cmd string) string {
 		}
 	}
 	return val
+}
+
+// goflagsOverlayArgs splits GOFLAGS into arguments for the overlay scan.
+// GOFLAGS holds build flags only, so no command word ends the scan.
+func goflagsOverlayArgs() []string {
+	raw := Getenv("GOFLAGS")
+	if raw == "" {
+		return nil
+	}
+	args, err := quoted.Split(raw)
+	if err != nil {
+		return nil
+	}
+	return args
 }
 
 // logosScopeModule is one main module the early check can see: a workspace
