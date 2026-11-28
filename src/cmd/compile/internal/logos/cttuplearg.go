@@ -27,6 +27,72 @@ type ctTupleCall struct {
 	recvAddr   bool          // temporary holds &recv so pointer methods mutate the caller
 }
 
+// ctMethodCallee is one direct call of a comptime generic method.
+type ctMethodCallee struct {
+	sel        *syntax.SelectorExpr
+	recv       syntax.Expr // selector receiver, or args[0] for a method expression
+	origin     *types2.Func
+	id         string // instance the call instantiates; "" when only the origin proves it
+	methodExpr bool
+}
+
+// ctMethodCalleeOf reports whether call is a direct call of a comptime
+// generic method. A site key proves the call rewrites; when the reduced
+// instance body has not been rechecked yet, the generic method origin
+// proves it instead. Anything else (a non-method call, a method value or
+// interface dispatch) is out of scope.
+func ctMethodCalleeOf(info *types2.Info, call *syntax.CallExpr) (ctMethodCallee, bool) {
+	fun := syntax.Unparen(call.Fun)
+	if idx, ok := fun.(*syntax.IndexExpr); ok {
+		fun = syntax.Unparen(idx.X)
+	}
+	sel, ok := fun.(*syntax.SelectorExpr)
+	if !ok {
+		return ctMethodCallee{}, false
+	}
+	var mc ctMethodCallee
+	mc.sel = sel
+	method := false
+	if id := info.LogosCtSiteKeys[sel.Sel]; id != "" {
+		for _, rec := range info.LogosCtInst {
+			if rec.ID == id && rec.Origin.Signature().Recv() != nil {
+				method = true
+				mc.origin = rec.Origin
+				mc.id = id
+				break
+			}
+		}
+	}
+	if !method {
+		if fn, ok := info.Uses[sel.Sel].(*types2.Func); ok && fn.Signature().Recv() != nil {
+			if _, ok := info.LogosCtGenerics[fn.Origin()]; ok {
+				method = true
+				mc.origin = fn.Origin()
+			}
+		}
+	}
+	if !method || mc.origin == nil {
+		return ctMethodCallee{}, false
+	}
+	selection, ok := info.Selections[sel]
+	if !ok {
+		return ctMethodCallee{}, false
+	}
+	mc.methodExpr = selection.Kind() == types2.MethodExpr
+	if !mc.methodExpr && selection.Kind() != types2.MethodVal {
+		return ctMethodCallee{}, false
+	}
+	if mc.methodExpr {
+		if len(call.ArgList) == 0 {
+			return ctMethodCallee{}, false
+		}
+		mc.recv = call.ArgList[0]
+	} else {
+		mc.recv = sel.X
+	}
+	return mc, true
+}
+
 // ctTupleSiteOf reports whether call is a direct comptime-method call with
 // exactly one multi-valued argument. A site key proves the call rewrites;
 // when the reduced instance body has not been rechecked yet, the generic
@@ -36,54 +102,20 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 	if call.HasDots {
 		return nil, false
 	}
-	fun := syntax.Unparen(call.Fun)
-	if idx, ok := fun.(*syntax.IndexExpr); ok {
-		fun = syntax.Unparen(idx.X)
-	}
-	sel, ok := fun.(*syntax.SelectorExpr)
+	mc, ok := ctMethodCalleeOf(info, call)
 	if !ok {
 		return nil, false
 	}
-	method := false
-	var origin *types2.Func
-	if id := info.LogosCtSiteKeys[sel.Sel]; id != "" {
-		for _, rec := range info.LogosCtInst {
-			if rec.ID == id && rec.Origin.Signature().Recv() != nil {
-				method = true
-				origin = rec.Origin
-				break
-			}
-		}
-	}
-	if !method {
-		if fn, ok := info.Uses[sel.Sel].(*types2.Func); ok && fn.Signature().Recv() != nil {
-			if _, ok := info.LogosCtGenerics[fn.Origin()]; ok {
-				method = true
-				origin = fn.Origin()
-			}
-		}
-	}
-	if !method || origin == nil {
-		return nil, false
-	}
-	selection, ok := info.Selections[sel]
-	if !ok {
-		return nil, false
-	}
-	methodExpr := selection.Kind() == types2.MethodExpr
-	if !methodExpr && selection.Kind() != types2.MethodVal {
-		return nil, false
-	}
-	site := &ctTupleCall{call: call, sel: sel, methodExpr: methodExpr}
+	site := &ctTupleCall{call: call, sel: mc.sel, methodExpr: mc.methodExpr}
 	rest := call.ArgList
-	if methodExpr {
+	if mc.methodExpr {
 		if len(rest) == 0 {
 			return nil, false
 		}
 		site.recv = rest[0]
 		rest = rest[1:]
 	} else {
-		site.recv = sel.X
+		site.recv = mc.sel.X
 	}
 	tupIdx := -1
 	for i, arg := range rest {
@@ -110,7 +142,7 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 		return nil, false
 	}
 	site.pre = rest[:tupIdx:tupIdx]
-	if recv := origin.Signature().Recv(); recv != nil {
+	if recv := mc.origin.Signature().Recv(); recv != nil {
 		if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
 			if _, isPtr := types2.Unalias(info.TypeOf(site.recv)).(*types2.Pointer); !isPtr {
 				// A pointer method must reach the caller's variable, so

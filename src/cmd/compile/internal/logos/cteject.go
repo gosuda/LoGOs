@@ -298,11 +298,11 @@ type ctMethodSite struct {
 	methodExpr bool
 }
 
-// ejectCtMethodSites rewrites, in the ejected text only, every direct
-// comptime-method call to its instance: recv.M(args) becomes
-// Origin_logosct_N(recv, args). Only maximal calls take an edit; nested
-// calls compose into the enclosing text so no splices overlap.
-func (fl *fileLower) ejectCtMethodSites(methods map[*syntax.Name]string, parents map[syntax.Node]syntax.Node) {
+// ctMethodSites collects one site per direct comptime-method call of the
+// file: the call, its selector, and the instance the call instantiates.
+// Callers decide how each site renders; nested sites compose into the
+// enclosing text.
+func (fl *fileLower) ctMethodSites(methods map[*syntax.Name]string, parents map[syntax.Node]syntax.Node) []*ctMethodSite {
 	info := fl.pkg.info
 	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
 	var sites []*ctMethodSite
@@ -348,6 +348,19 @@ func (fl *fileLower) ejectCtMethodSites(methods map[*syntax.Name]string, parents
 		}
 		sites = append(sites, &ctMethodSite{call: call, sel: sel, targs: targs, id: id, start: fl.off(syntax.StartPos(call)), end: ctCallArgsEnd(ctx, cfExactEnd(ctx, call.Fun)), methodExpr: methodExpr})
 	}
+	return sites
+}
+
+// ejectCtMethodSites rewrites, in the ejected text only, every direct
+// comptime-method call to its instance: recv.M(args) becomes
+// Origin_logosct_N(recv, args). Only maximal calls take an edit; nested
+// calls compose into the enclosing text so no splices overlap. A go
+// statement callee takes no edit here: group lowering owns the
+// statement's text and renders the instance call itself.
+func (fl *fileLower) ejectCtMethodSites(methods map[*syntax.Name]string, parents map[syntax.Node]syntax.Node) {
+	info := fl.pkg.info
+	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
+	sites := fl.ctMethodSites(methods, parents)
 	if len(sites) == 0 {
 		return
 	}
@@ -374,6 +387,19 @@ func (fl *fileLower) ejectCtMethodSites(methods map[*syntax.Name]string, parents
 					end = callEnd
 				}
 				fl.add(start, end, fl.ejectTupleHoist(s, sites, ctx, stmt, kind))
+				fl.markEjectSite(s.sel.Sel)
+				if s.targs != nil {
+					fl.markEjectSite(s.targs)
+				}
+				fl.changed = true
+				continue
+			}
+		}
+		// A go statement callee keeps no edit: group lowering renders the
+		// instance call with the statement's wrapper, so an edit here
+		// would overlap it. Defer callees keep the edit below, as today.
+		if _, kind, ok := tupleHoistTarget(s, parents); ok && kind == "go " {
+			if _, ok := ctGoMethodRenderable(fl, s.call); ok {
 				fl.markEjectSite(s.sel.Sel)
 				if s.targs != nil {
 					fl.markEjectSite(s.targs)

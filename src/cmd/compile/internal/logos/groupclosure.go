@@ -361,11 +361,26 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 	fun, args := call.Fun, call.ArgList
 	builtin, conversion := typeFlagsOf(w.fl, fun)
 	static := builtin || conversion || w.groupStaticFunc(fun)
-	fun, pre := w.expr(fun)
-	if !static {
-		name := w.nextFun()
-		pre = append(pre, defineOf(pos, []syntax.Expr{nameOf(pos, name)}, []syntax.Expr{fun}))
-		fun = nameOf(pos, name)
+	var pre []syntax.Stmt
+	// A direct comptime-method call keeps its selector: forming the
+	// method value would name the retired shape method. The receiver is
+	// captured instead, and the fresh check of the reduced body assigns
+	// the kept call its site key as usual.
+	if mc, ok := ctGoMethodRenderable(w.fl, call); ok {
+		tmp := w.nextFun()
+		value, steps := w.checkedOperand(mc.recv, nil)
+		pre = append(steps, defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{value}))
+		mc.sel.X = nameOf(pos, tmp)
+		fun = call.Fun
+	} else {
+		var fpre []syntax.Stmt
+		fun, fpre = w.expr(fun)
+		pre = append(pre, fpre...)
+		if !static {
+			name := w.nextFun()
+			pre = append(pre, defineOf(pos, []syntax.Expr{nameOf(pos, name)}, []syntax.Expr{fun}))
+			fun = nameOf(pos, name)
+		}
 	}
 	lowered := make([]syntax.Expr, 0, len(args))
 	for i, arg := range args {

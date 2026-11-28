@@ -19,8 +19,41 @@ type groupOperand struct {
 	decl  types2.Type
 }
 
-func (fc *funcLower) groupCapture(pos syntax.Pos, call *syntax.CallExpr) ([]syntax.Stmt, string) {
+// ctGoMethodRenderable reports whether call is a direct comptime-method
+// call that group lowering renders as an instance call: a site-keyed
+// method-value call with plain arguments whose receiver holds no channel
+// operation. Method expressions keep today's shape, tuple arguments belong
+// to the tuple desugar, and a channel-carrying receiver keeps the
+// method-value capture.
+func ctGoMethodRenderable(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, bool) {
+	mc, ok := ctMethodCalleeOf(fl.pkg.info, call)
+	if !ok || mc.id == "" || mc.methodExpr {
+		return ctMethodCallee{}, false
+	}
+	if _, ok := ctTupleSiteOf(fl.pkg.info, call); ok {
+		return ctMethodCallee{}, false
+	}
+	if fl.groupNodesHaveRecv(mc.recv) {
+		return ctMethodCallee{}, false
+	}
+	return mc, true
+}
+
+// ctMethodRecvSpan is the source span of the receiver of a direct
+// method-value call: the selector's receiver, which a dot always follows.
+func (fl *fileLower) ctMethodRecvSpan(call *syntax.CallExpr, mc ctMethodCallee) span {
+	probe := *call
+	probe.Fun = mc.sel
+	return fl.receiverSpan(&probe)
+}
+
+func (fc *funcLower) groupCapture(pos syntax.Pos, call *syntax.CallExpr) ([]syntax.Stmt, string, int) {
 	fl := fc.fl
+	if mc, ok := ctGoMethodRenderable(fl, call); ok {
+		native, text, start := fc.groupCaptureMethodCall(pos, call, mc)
+		return native, text, start
+	}
+	start := fl.callBodySpan(call).start
 	fun, args := fc.groupOperands(call)
 	var native []syntax.Stmt
 	var text strings.Builder
@@ -38,7 +71,78 @@ func (fc *funcLower) groupCapture(pos syntax.Pos, call *syntax.CallExpr) ([]synt
 		scanForLiterals(fl, op.expr)
 	}
 	call.Fun, call.ArgList = list[0], list[1:]
-	return native, text.String()
+	return native, text.String(), start
+}
+
+// groupCaptureMethodCall captures the operands of a go statement that calls
+// a comptime generic method directly. Forming the method value would name
+// the retired shape method, so the receiver is captured instead and the
+// selector call is kept for the finish pass, which rewrites it to the
+// instance with the receiver first. The ejected text renders the same
+// shape: an instance call of the captured operands.
+func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExpr, mc ctMethodCallee) ([]syntax.Stmt, string, int) {
+	fl := fc.fl
+	info := fl.pkg.info
+	recv := mc.recv
+	recvTemp := fc.nextFun()
+	rspan := fl.ctMethodRecvSpan(call, mc)
+	callEnd := fl.callBodySpan(call).end
+	mark := fl.moveRegion(rspan, recvTemp)
+	head, tail := fl.drainBoundaries(rspan)
+	stmts, stmtText := fc.groupBind(pos, groupOperand{expr: recv, span: rspan, names: []string{recvTemp}}, cat(head, gen(mark), tail).s)
+	native := append([]syntax.Stmt{}, stmts...)
+	var text strings.Builder
+	text.WriteString(stmtText)
+	scanForLiterals(fl, recv)
+	recvType := info.TypeOf(recv)
+	mc.sel.X = nameOf(syntax.StartPos(recv), recvTemp)
+	lparen := fl.off(call.Pos())
+	split, ok := splitCall(fl.src, lparen)
+	if !ok || len(split.args) != len(call.ArgList) {
+		base.Fatalf("logos: cannot split the operands of the group call at %s", call.Pos().String())
+	}
+	args := fc.groupCallArgs(call, split)
+	var list []syntax.Expr
+	var rendered []string
+	methods := ctMethodSiteNames(info)
+	sites := fl.ctMethodSites(methods, cfParents(fl.file))
+	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
+	for _, op := range args {
+		list = append(list, groupUses(op)...)
+		if len(op.names) == 0 {
+			for _, u := range groupUses(op) {
+				rendered = append(rendered, fl.ejectMethodOperand(u, sites, ctx))
+			}
+			continue
+		}
+		mark := fl.moveRegion(op.span, strings.Join(op.names, ", "))
+		head, tail := fl.drainBoundaries(op.span)
+		stmts, stmtText := fc.groupBind(pos, op, cat(head, gen(mark), tail).s)
+		native = append(native, stmts...)
+		text.WriteString(stmtText)
+		scanForLiterals(fl, op.expr)
+		rendered = append(rendered, op.names...)
+	}
+	call.ArgList = list
+	eject := fl.pkg.ctEjectNames()[mc.id]
+	site := &ctMethodSite{call: call, sel: mc.sel, id: mc.id}
+	recvText, _ := fl.ejectMethodRecv(site, recvTemp, recvType)
+	var b strings.Builder
+	b.WriteString(eject)
+	b.WriteByte('(')
+	b.WriteString(recvText)
+	for _, arg := range rendered {
+		b.WriteString(", ")
+		b.WriteString(arg)
+	}
+	if call.HasDots {
+		b.WriteString("...")
+	}
+	b.WriteByte(')')
+	fl.add(rspan.start, callEnd, b.String())
+	fl.markEjectSite(mc.sel.Sel)
+	fl.changed = true
+	return native, text.String(), rspan.start
 }
 
 func groupUses(op groupOperand) []syntax.Expr {
@@ -65,9 +169,17 @@ func (fc *funcLower) groupOperands(call *syntax.CallExpr) (groupOperand, []group
 	}
 	start := fl.off(leftmostOf(call.Fun))
 	fun := groupOperand{expr: call.Fun, span: fl.groupOperandSpan(call.Fun, span{start: start, end: lastTokenEnd(src, start, lparen)})}
-	if !isBuiltinExpr(fc, call.Fun) && !fc.groupStaticFunc(call.Fun) {
-		fun.names = []string{fc.nextFun()}
-	}
+	args := fc.groupCallArgs(call, split)
+	return fun, args
+}
+
+// groupCallArgs computes one operand per call argument with the group's
+// capture rules: static and constant arguments stay inline, multi-result
+// arguments keep their own declaration, and the rest are bound to
+// temporaries in the parent.
+func (fc *funcLower) groupCallArgs(call *syntax.CallExpr, split callSplit) []groupOperand {
+	fl := fc.fl
+	src := fl.src
 	args := make([]groupOperand, len(call.ArgList))
 	for i, raw := range call.ArgList {
 		arg := groupOperand{expr: raw, span: fl.groupOperandSpan(raw, trimSpan(src, split.args[i]))}
@@ -81,9 +193,8 @@ func (fc *funcLower) groupOperands(call *syntax.CallExpr) (groupOperand, []group
 		}
 		args[i] = arg
 	}
-	return fun, args
+	return args
 }
-
 func (fl *fileLower) groupOperandSpan(e syntax.Expr, source span) span {
 	if ws, ok := fl.wrapSpan[syntax.Unparen(e)]; ok {
 		return ws
