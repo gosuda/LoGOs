@@ -782,9 +782,17 @@ func patternMeetsLogos(p string) bool {
 }
 
 // isLocalPattern reports whether p names the file system: a relative ./
-// or ../ path or an absolute one, mirroring search.Match.IsLocal.
+// or ../ path or an absolute one, mirroring search.Match.IsLocal. It
+// classifies the slash form, since CleanPatterns rewrites backslashes in a
+// relative argument, so on Windows `.\...` is a local pattern too.
 func isLocalPattern(p string) bool {
-	return p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || filepath.IsAbs(p)
+	if p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || filepath.IsAbs(p) {
+		return true
+	}
+	if q := strings.ReplaceAll(p, `\`, `/`); q != p {
+		return q == "." || q == ".." || strings.HasPrefix(q, "./") || strings.HasPrefix(q, "../")
+	}
+	return false
 }
 
 // localPatternMeetsLogos reports whether the local ...-style pattern p
@@ -795,6 +803,11 @@ func isLocalPattern(p string) bool {
 // prefix included, decides every candidate (so ./services/.../cmd never
 // counts services/experimental).
 func localPatternMeetsLogos(p string) bool {
+	// Mirror CleanPatterns: backslashes in a relative argument separate
+	// directories, so `.\...` walks like `./...`.
+	if !filepath.IsAbs(p) {
+		p = strings.ReplaceAll(p, `\`, `/`)
+	}
 	cleanPattern := filepath.Clean(p)
 	prefix := ""
 	if cleanPattern != "." && strings.HasPrefix(p, "./") {
