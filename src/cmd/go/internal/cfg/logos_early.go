@@ -878,7 +878,8 @@ func localPatternMeetsLogos(p string) bool {
 	// unless the pattern names that vendor path.
 	slashPattern := filepath.ToSlash(cleanPattern)
 	match := pkgpattern.MatchPattern(slashPattern)
-	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, ignore, ownerRoot)
+	treeCanMatch := pkgpattern.TreeCanMatchPattern(slashPattern)
+	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, treeCanMatch, ignore, ownerRoot)
 }
 
 // workspacePatternMeetsLogos unions the workspace members for a ...-style
@@ -962,7 +963,7 @@ func memberTreeMeetsLogos(root, rest, suffix string) bool {
 	}
 	pattern := filepath.ToSlash(filepath.Clean(base + "/..." + suffix))
 	match := pkgpattern.MatchPattern(pattern)
-	return walkLocalLogos(root, "", "", true, match, parseLogosIgnorePatterns(root), root)
+	return walkLocalLogos(root, "", "", true, match, pkgpattern.TreeCanMatchPattern(pattern), parseLogosIgnorePatterns(root), root)
 }
 
 // walkLocalLogos walks dir and reports whether a directory the full
@@ -972,10 +973,11 @@ func memberTreeMeetsLogos(root, rest, suffix string) bool {
 // directory ../sub, not .), for an absolute pattern the absolute
 // slash-separated path. Eligibility mirrors search.MatchDirs: dot,
 // underscore, and testdata trees are skipped, nested modules are skipped,
-// and the owning module's go.mod ignore rules apply. Vendor subtrees are
-// walked but the predicate decides them, so explicitly named vendor
-// patterns still match.
-func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) bool, ignore *logosIgnorePatterns, ownerRoot string) bool {
+// and the owning module's go.mod ignore rules apply. Subtrees the pattern
+// cannot match are pruned, except for the walk root itself. Vendor
+// subtrees are walked but the predicate decides them, so explicitly named
+// vendor patterns still match.
+func walkLocalLogos(dir, cwd, prefix string, absolute bool, match, treeCanMatch func(string) bool, ignore *logosIgnorePatterns, ownerRoot string) bool {
 	top := filepath.Clean(dir)
 	stack := []string{dir}
 	for len(stack) > 0 {
@@ -1004,6 +1006,9 @@ func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) b
 			name = filepath.ToSlash(dAbs)
 		} else {
 			name = prefix + filepath.ToSlash(dc)
+		}
+		if !isTop && !treeCanMatch(name) {
+			continue
 		}
 		if ownerRoot != "" {
 			if modRel, err := filepath.Rel(ownerRoot, dAbs); err == nil {
