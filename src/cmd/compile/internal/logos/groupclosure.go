@@ -365,10 +365,15 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 	// A direct comptime-method call keeps its selector: forming the
 	// method value would name the retired shape method. The receiver is
 	// captured instead, and the fresh check of the reduced body assigns
-	// the kept call its site key as usual.
-	if mc, ok := ctGoMethodRenderable(w.fl, call); ok {
+	// the kept call its site key as usual. A value receiver on a pointer
+	// binds the dereference at the parent, so the goroutine sees the
+	// value the go statement saw; a pointer method keeps the pointer.
+	if mc, ok := ctWalkerGoMethod(w.fl, call); ok {
 		tmp := w.nextFun()
 		value, steps := w.checkedOperand(mc.recv, nil)
+		if ctWalkerGoDeref(w.fl, mc) {
+			value = at(&syntax.Operation{Op: syntax.Mul, X: value}, value.Pos())
+		}
 		pre = append(steps, defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{value}))
 		mc.sel.X = nameOf(pos, tmp)
 		fun = call.Fun

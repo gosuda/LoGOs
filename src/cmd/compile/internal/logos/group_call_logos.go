@@ -39,6 +39,57 @@ func ctGoMethodRenderable(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee,
 	return mc, true
 }
 
+// ctWalkerGoMethod reports whether call is a direct comptime-method call
+// in a reduced instance body that group lowering renders itself: the
+// generic origin proves the call because the fresh check has not run yet,
+// so no instance id is needed — the instance printer renames the kept
+// selector call from the fresh site keys. Tuple arguments belong to the
+// tuple desugar. The receiver must be a concrete value or pointer: an
+// interface or type parameter cannot instantiate, and a channel-carrying
+// receiver keeps the method-value capture.
+func ctWalkerGoMethod(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, bool) {
+	mc, ok := ctMethodCalleeOf(fl.pkg.info, call)
+	if !ok || mc.methodExpr {
+		return ctMethodCallee{}, false
+	}
+	if _, ok := ctTupleSiteOf(fl.pkg.info, call); ok {
+		return ctMethodCallee{}, false
+	}
+	if fl.groupNodesHaveRecv(mc.recv) {
+		return ctMethodCallee{}, false
+	}
+	got := fl.pkg.info.TypeOf(mc.recv)
+	if got == nil {
+		return ctMethodCallee{}, false
+	}
+	switch types2.Unalias(got).(type) {
+	case *types2.Interface, *types2.TypeParam:
+		return ctMethodCallee{}, false
+	}
+	return mc, true
+}
+
+// ctWalkerGoDeref reports whether the instance takes a value receiver
+// while the call passes a pointer: the parent then binds the dereference
+// so the goroutine sees the value the go statement saw. The origin
+// receiver still holds type parameters here, so only pointer-ness is
+// compared, not identity. A pointer method keeps the pointer.
+func ctWalkerGoDeref(fl *fileLower, mc ctMethodCallee) bool {
+	recv := mc.origin.Signature().Recv()
+	if recv == nil {
+		return false
+	}
+	if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
+		return false
+	}
+	got := fl.pkg.info.TypeOf(mc.recv)
+	if got == nil {
+		return false
+	}
+	_, havePtr := types2.Unalias(got).(*types2.Pointer)
+	return havePtr
+}
+
 // ctMethodRecvSpan is the source span of the receiver of a direct
 // method-value call: the selector's receiver, which a dot always follows.
 func (fl *fileLower) ctMethodRecvSpan(call *syntax.CallExpr, mc ctMethodCallee) span {

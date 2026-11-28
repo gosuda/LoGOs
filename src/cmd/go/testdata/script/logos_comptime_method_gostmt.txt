@@ -5,6 +5,7 @@ cd w
 logos run .
 stdout '^17$'
 stdout '^11$'
+stdout '^12$'
 stdout '^8$'
 cp stdout $WORK/native.txt
 
@@ -61,10 +62,14 @@ func (b Box[T]) Show(x, y int) {
 	fmt.Println(x + y + n + b.V)
 }
 
-func run(ctx context.Context) error {
+func runSave(ctx context.Context) error {
 	go group (ctx) {
 		go Box[Pair]{V: 10}.Save(2, 3)
 	}
+	return nil
+}
+
+func runCopy(ctx context.Context) error {
 	go group (ctx) {
 		p := &Box[Pair]{V: 4}
 		go p.Show(2, 3)
@@ -73,9 +78,32 @@ func run(ctx context.Context) error {
 	return nil
 }
 
+func RunBox[T any](ctx context.Context, v int) error {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	_ = n
+	go group (ctx) {
+		p := &Box[T]{V: v}
+		go p.Show(1, 2)
+		p.V = 99
+	}
+	return nil
+}
+
 func main() {
 	defer Box[Pair]{V: 1}.Show(2, 3)
-	if err := run(context.Background()); err != nil {
+	if err := runSave(context.Background()); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+	if err := runCopy(context.Background()); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+	if err := RunBox[Pair](context.Background(), 7); err != nil {
 		fmt.Println("bad err")
 		return
 	}

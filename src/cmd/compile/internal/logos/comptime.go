@@ -1119,6 +1119,14 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, consumer 
 		return ctPreparedUnit{}, err
 	}
 	fl.pkg.info = info
+	// Name the defining check's generics before lowering the body: a
+	// direct comptime-method call inside the body proves its origin half
+	// through this registry, both for group lowering below and for the
+	// tuple desugar after it (their site keys describe plain calls as
+	// usual once the fresh check types the declaration).
+	if info.LogosCtGenerics == nil {
+		info.LogosCtGenerics = generics
+	}
 	fl.lowerCtBody(decl, rec.Sig)
 	if ct.err != nil {
 		return ctPreparedUnit{}, ct.err
