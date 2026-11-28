@@ -810,7 +810,9 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 // memberTreeMeetsLogos walks one workspace member with the member-rooted
 // form of a ... pattern, under the ignore rules of the member's go.mod.
 func memberTreeMeetsLogos(root, suffix string) bool {
-	pattern := filepath.ToSlash(filepath.Clean(root)) + "/..." + suffix
+	// Clean the built pattern: a trailing slash in the argument does not
+	// survive into the matcher, whose names never carry one.
+	pattern := filepath.ToSlash(filepath.Clean(filepath.ToSlash(filepath.Clean(root)) + "/..." + suffix))
 	match := pkgpattern.MatchPattern(pattern)
 	return walkLocalLogos(root, "", "", true, match, parseLogosIgnorePatterns(root), root)
 }
