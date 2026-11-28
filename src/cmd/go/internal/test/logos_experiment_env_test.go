@@ -124,3 +124,22 @@ func TestLogosTestExperimentEnvNames(t *testing.T) {
 		t.Fatalf("case-sensitive name unexpectedly inherited %q", got)
 	}
 }
+
+func TestLogosOptLevelCacheKey(t *testing.T) {
+	oldEnv := cfg.OrigEnv
+	t.Cleanup(func() { cfg.OrigEnv = oldEnv })
+	// The level reaches the test binary through its environment, so it
+	// must not enter the test cache key: the binary already differs by
+	// its build flags, and identical sources would mint a new entry.
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=3"}
+	high := hashGetenv("LOGOS_OPT_LEVEL")
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=1"}
+	if low := hashGetenv("LOGOS_OPT_LEVEL"); high != low {
+		t.Errorf("test-input hash changes with LOGOS_OPT_LEVEL: equivalent runs get different cache keys")
+	}
+	// The exclusion is exact: a neighboring variable still hashes.
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL_EXTRA=1"}
+	if got, ok := logosInheritedTestEnv("LOGOS_OPT_LEVEL_EXTRA"); got != "1" || !ok {
+		t.Errorf("prefixed name = (%q, %v), want (1, true)", got, ok)
+	}
+}
