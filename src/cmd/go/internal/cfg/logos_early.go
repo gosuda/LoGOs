@@ -110,6 +110,7 @@ func firstNonFlagArg(args []string) string {
 // argument, exactly as the flag parser leaves it.
 var valueFlags = map[string]bool{
 	"-o":                    true,
+	"-O":                    true,
 	"-mod":                  true,
 	"-modfile":              true,
 	"-overlay":              true,
