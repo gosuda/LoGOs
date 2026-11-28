@@ -185,14 +185,17 @@ func takesValue(flag string) bool {
 // version queries are skipped, and words the file system does not resolve
 // fall back to the working-directory rule below.
 func namedLogosTarget(cmd string, args []string) (string, bool) {
-	if cmd == "mod" && firstNonFlagArg(args) == "tidy" {
-		// `go mod tidy` takes no package arguments and loads "all":
-		// without this branch the word "tidy" would read as a package
-		// and plain go would drop dependencies its LoGOs packages need.
-		if scopeHoldsLogos() {
-			return "all pattern meets LoGOs sources", true
+	if cmd == "mod" {
+		// `go mod tidy` and `go mod vendor` take no package arguments and
+		// load "all": without this branch the subcommand word would read
+		// as a package, and plain go would drop dependencies its LoGOs
+		// packages need or clear a vendor tree it must restore.
+		if sub := firstNonFlagArg(args); sub == "tidy" || sub == "vendor" {
+			if scopeHoldsLogos() {
+				return "all pattern meets LoGOs sources", true
+			}
+			return "", false
 		}
-		return "", false
 	}
 	var paths []string
 	skipNext := false
