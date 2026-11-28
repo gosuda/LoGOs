@@ -21,6 +21,15 @@ func logosAppendTestEnv(env []string) []string {
 }
 
 func logosInheritedTestEnv(name string) (string, bool) {
+	// LOGOS_OPT_LEVEL carries the host's effective level into the test
+	// binary through logosAppendTestEnv, but it must not enter the test
+	// cache key: the level already shapes the binary through its build
+	// flags, so hashing it here only mints a new cache entry after a
+	// level change with identical sources. No test binary branches on
+	// it; it only selects build flags.
+	if name == "LOGOS_OPT_LEVEL" || runtime.GOOS == "windows" && strings.EqualFold(name, "LOGOS_OPT_LEVEL") {
+		return "", false
+	}
 	for i := len(cfg.OrigEnv) - 1; i >= 0; i-- {
 		key, value, ok := strings.Cut(cfg.OrigEnv[i], "=")
 		if ok && (key == name || runtime.GOOS == "windows" && strings.EqualFold(key, name)) {
