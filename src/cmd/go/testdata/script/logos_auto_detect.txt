@@ -117,7 +117,7 @@ cd ws
 go build ./...
 # A trailing slash does not break the workspace union.
 go list ./.../
-stdout 'example\\.com/l/lib'
+stdout 'example\.com/l/lib'
 # A workspace wildcard keeps its prefix: ./cmd... names nothing here,
 # so plain go reports the miss instead of relaunching, and an explicit
 # logos list reports it too.
@@ -220,20 +220,28 @@ cd ..
 # logos list ./... names every member package, including the nested one.
 cd wsroot
 go list ./...
-stdout 'example\\.com/root'
-stdout 'example\\.com/sub'
+stdout 'example\.com/root'
+stdout 'example\.com/sub'
 cd ..
 
-# A build -overlay before the package supplies the marker: go run
-# re-executes through it.
+# A build -overlay before the package supplies the marker: the build
+# re-executes through it, stamping the logos experiment suffix.
 cd ovrun
-go run -pedantic -overlay=overlay-mark.json .
-stdout '^ok$'
+go build -overlay=overlay-mark.json -o $WORK/ovrun$GOEXE .
+go version -m $WORK/ovrun$GOEXE
+stdout 'logosarena'
+go build -o $WORK/ovrun-go$GOEXE .
+go version -m $WORK/ovrun-go$GOEXE
+! stdout 'logosarena'
 # An -overlay in GOFLAGS applies to the build too.
 env GOFLAGS=-overlay=overlay-mark.json
-go run -pedantic .
-stdout '^ok$'
+go build -o $WORK/ovrun-gf$GOEXE .
+go version -m $WORK/ovrun-gf$GOEXE
+stdout 'logosarena'
 env GOFLAGS=
+# go run scans the same build overlay before the package.
+go run -overlay=overlay-mark.json .
+stdout '^ok$'
 cd ..
 
 # A dependency that holds two LoGOs packages still re-executes: the
@@ -243,7 +251,7 @@ env GOPROXY=file://$WORK/proxy
 env GOSUMDB=off
 go get example.com/two/...
 go list -m example.com/two
-stdout '^example\\.com/two\\s+v1\\.0\\.0'
+stdout '^example\.com/two\s+v1\.0\.0'
 cd ..
 
 cd ov
