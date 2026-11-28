@@ -335,6 +335,10 @@ func argTargetHoldsLogos(p string) (string, bool) {
 // decides: a version query, a wildcard, an element no import can name
 // (vendor, testdata, dot and underscore trees), an escape above the root,
 // or a directory owned by a nested module outside the scope never maps.
+// Overlapping workspace modules can map one import path twice: when one
+// of the directories holds Go files and another holds only LoGOs sources,
+// the Go provider wins, or relaunching would expose both and fail the
+// build as ambiguously provided.
 func exactModuleDir(p string) (string, bool) {
 	if strings.Contains(p, "@") || strings.Contains(p, "...") {
 		return "", false
@@ -344,6 +348,7 @@ func exactModuleDir(p string) (string, bool) {
 		return "", false
 	}
 	roots := memberRootSet(s)
+	var first, firstGo string
 	for _, m := range s.members {
 		if m.path == "" {
 			continue
@@ -390,7 +395,20 @@ func exactModuleDir(p string) (string, bool) {
 		if UnderGoRoot(dir) {
 			continue
 		}
-		return dir, true
+		if first == "" {
+			first = dir
+		}
+		if firstGo == "" {
+			if isGo, _ := fsys.IsGoDir(dir); isGo {
+				firstGo = dir
+			}
+		}
+	}
+	if firstGo != "" {
+		return firstGo, true
+	}
+	if first != "" {
+		return first, true
 	}
 	return "", false
 }
