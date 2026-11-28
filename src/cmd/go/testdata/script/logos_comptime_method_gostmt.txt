@@ -4,6 +4,7 @@ env GOTOOLCHAIN=local
 cd w
 logos run .
 stdout '^17$'
+stdout '^11$'
 stdout '^8$'
 cp stdout $WORK/native.txt
 
@@ -16,6 +17,8 @@ exists $UPROOT1272/bin/go
 exec $UPROOT1272/bin/go version
 stdout '^go version go1\.27\.2 '
 exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
 
 -- w/go.mod --
 module example.com/methodgostmt
@@ -61,6 +64,11 @@ func (b Box[T]) Show(x, y int) {
 func run(ctx context.Context) error {
 	go group (ctx) {
 		go Box[Pair]{V: 10}.Save(2, 3)
+	}
+	go group (ctx) {
+		p := &Box[Pair]{V: 4}
+		go p.Show(2, 3)
+		p.V = 99
 	}
 	return nil
 }
