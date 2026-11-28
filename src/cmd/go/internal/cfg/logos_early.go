@@ -64,7 +64,7 @@ func MaybeRelaunchEarly() {
 	if UnderGoRoot(".") {
 		return
 	}
-	if initOverlayFromArgs(raw, cmd) {
+	if initOverlayFromArgs(rest, cmd) {
 		defer fsys.ResetOverlay()
 	}
 	if MainModuleMarkedByLogos() {
@@ -386,16 +386,36 @@ func dirTargetHoldsLogos(dir string) bool {
 
 // initOverlayFromArgs points the overlay-aware file system at the -overlay
 // file named on the command line, so the marker check reads the overlaid
-// go.work, go.mod, and logos.toml contents. Only build arguments are
-// scanned: for run the scan stops at the package argument, and everywhere
-// it stops at -args and --, so a program's own -overlay never becomes a
-// build overlay. It reports whether the overlay was loaded; the caller
-// resets it before returning without relaunching, so toolchain selection
-// observes the disk exactly as plain go would. A bad value restores the
-// previous state; flag parsing and InitWorkfile report the error later.
+// go.work, go.mod, and logos.toml contents. args are the command's
+// arguments without the command word. Only build arguments are scanned,
+// and a flag value never names one: for run the scan stops at the package
+// argument, and everywhere it stops at -args and --. For `go run` only an
+// -overlay before the package or file list is a build overlay; an -overlay
+// at or after the package belongs to the program. It reports whether the
+// overlay was loaded; the caller resets it before returning without
+// relaunching, so toolchain selection observes the disk exactly as plain
+// go would. A bad value restores the previous state; flag parsing and
+// InitWorkfile report the error later.
 func initOverlayFromArgs(args []string, cmd string) bool {
+	val := overlayFlagValue(args, cmd)
+	if val == "" {
+		return false
+	}
+	saved := fsys.OverlayFile
+	fsys.OverlayFile = val
+	if err := fsys.Init(); err != nil {
+		fsys.OverlayFile = saved
+		return false
+	}
+	return true
+}
+
+// overlayFlagValue scans build arguments for an -overlay value, skipping
+// the value of every flag that takes one.
+func overlayFlagValue(args []string, cmd string) string {
 	var val string
-	for i, a := range args {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" || a == "-args" {
 			break
 		}
@@ -417,17 +437,11 @@ func initOverlayFromArgs(args []string, cmd string) bool {
 		case strings.HasPrefix(a, "--overlay="):
 			val = a[len("--overlay="):]
 		}
+		if !strings.Contains(a, "=") && takesValue(a) && i+1 < len(args) && args[i+1] != "" && args[i+1][0] != '-' {
+			i++
+		}
 	}
-	if val == "" {
-		return false
-	}
-	saved := fsys.OverlayFile
-	fsys.OverlayFile = val
-	if err := fsys.Init(); err != nil {
-		fsys.OverlayFile = saved
-		return false
-	}
-	return true
+	return val
 }
 
 // logosScopeModule is one main module the early check can see: a workspace
