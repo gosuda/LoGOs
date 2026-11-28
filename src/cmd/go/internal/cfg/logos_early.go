@@ -787,10 +787,15 @@ func localPatternMeetsLogos(p string) bool {
 // workspacePatternMeetsLogos unions the workspace members for a ...-style
 // pattern issued from the go.work directory itself, mirroring
 // matchLogosWorkspaceRoot: each member is walked with the member-rooted
-// form of the pattern. The walk of a member never enters this union
-// again, so a member whose root is the go.work directory ends the walk.
+// form of the pattern, which keeps the prefix before ... so the union
+// walks the same subtree in every member instead of widening to ... . A
+// trailing slash in the argument does not survive into the member pattern,
+// whose names never carry one. The walk of a member never enters this
+// union again, so a member whose root is the go.work directory ends the
+// walk.
 func workspacePatternMeetsLogos(s logosScope, p string) bool {
-	_, suffix, _ := strings.Cut(p, "...")
+	slash := filepath.ToSlash(p)
+	pre, suffix, _ := strings.Cut(slash, "...")
 	cwd, err := os.Getwd()
 	if err != nil {
 		return false
@@ -800,19 +805,65 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 		if !filepath.IsAbs(root) {
 			root = filepath.Join(cwd, root)
 		}
-		if memberTreeMeetsLogos(root, suffix) {
+		rest, ok := MemberPatternRest(s.workDir, root, pre)
+		if !ok {
+			continue
+		}
+		if memberTreeMeetsLogos(root, rest, suffix) {
 			return true
 		}
 	}
 	return false
 }
 
+// MemberPatternRest roots the fixed part pre of a workspace-root ...
+// pattern in the member with the given root, workDir naming the workspace
+// root. A relative pre names a subtree of every member; an absolute or
+// ..-prefixed pre names one filesystem subtree, which the member keeps
+// only when they overlap.
+func MemberPatternRest(workDir, root, pre string) (string, bool) {
+	if pre == "" || pre == "." || strings.HasPrefix(pre, "./") {
+		rel := strings.TrimPrefix(pre, "./")
+		if rel == "." {
+			rel = ""
+		}
+		return rel, true
+	}
+	var dir string
+	if filepath.IsAbs(filepath.FromSlash(pre)) {
+		dir = filepath.ToSlash(filepath.Clean(filepath.FromSlash(pre)))
+	} else {
+		dir = filepath.ToSlash(filepath.Join(workDir, filepath.FromSlash(pre)))
+	}
+	return WorkspaceMemberRest(dir, filepath.ToSlash(filepath.Clean(root)))
+}
+
+// WorkspaceMemberRest roots the fixed part dir of a workspace-root ...
+// pattern in the member keyed by key: it reports "" when the member lies
+// under dir or extends dir, and the remainder of dir under the member
+// otherwise. ok is false when they are disjoint. A member key that extends
+// dir mid-component still counts: the ... wildcard matches it, as in
+// ./cmd... naming cmdtool.
+func WorkspaceMemberRest(dir, key string) (rest string, ok bool) {
+	switch {
+	case dir == key || strings.HasPrefix(key, dir):
+		return "", true
+	case strings.HasPrefix(dir, key+"/"):
+		return strings.TrimPrefix(dir, key+"/"), true
+	default:
+		return "", false
+	}
+}
+
 // memberTreeMeetsLogos walks one workspace member with the member-rooted
-// form of a ... pattern, under the ignore rules of the member's go.mod.
-func memberTreeMeetsLogos(root, suffix string) bool {
-	// Clean the built pattern: a trailing slash in the argument does not
-	// survive into the matcher, whose names never carry one.
-	pattern := filepath.ToSlash(filepath.Clean(filepath.ToSlash(filepath.Clean(root)) + "/..." + suffix))
+// form of a ... pattern, under the ignore rules of the member's go.mod:
+// the member root joined with rest, then ... and the kept suffix.
+func memberTreeMeetsLogos(root, rest, suffix string) bool {
+	base := filepath.ToSlash(filepath.Clean(root))
+	if rest != "" {
+		base += "/" + rest
+	}
+	pattern := filepath.ToSlash(filepath.Clean(base + "/..." + suffix))
 	match := pkgpattern.MatchPattern(pattern)
 	return walkLocalLogos(root, "", "", true, match, parseLogosIgnorePatterns(root), root)
 }
