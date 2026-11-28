@@ -870,14 +870,14 @@ func memberTreeMeetsLogos(root, rest, suffix string) bool {
 
 // walkLocalLogos walks dir and reports whether a directory the full
 // pattern matches holds LoGOs sources and no .go files. Names are built
-// exactly as package discovery builds them: for a relative pattern the
-// ./ prefix plus the slash-separated path relative to the working
-// directory, for an absolute pattern the absolute slash-separated path.
-// Eligibility mirrors search.MatchDirs: dot, underscore, and testdata
-// trees are skipped, nested modules are skipped, and the owning module's
-// go.mod ignore rules apply. Vendor subtrees are walked but the
-// predicate decides them, so explicitly named vendor patterns still
-// match.
+// exactly as package discovery builds them: for a relative pattern the ./
+// prefix plus the slash-separated walk path (so ../... names the current
+// directory ../sub, not .), for an absolute pattern the absolute
+// slash-separated path. Eligibility mirrors search.MatchDirs: dot,
+// underscore, and testdata trees are skipped, nested modules are skipped,
+// and the owning module's go.mod ignore rules apply. Vendor subtrees are
+// walked but the predicate decides them, so explicitly named vendor
+// patterns still match.
 func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) bool, ignore *logosIgnorePatterns, ownerRoot string) bool {
 	top := filepath.Clean(dir)
 	stack := []string{dir}
@@ -906,11 +906,7 @@ func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) b
 		if absolute {
 			name = filepath.ToSlash(dAbs)
 		} else {
-			rel, err := filepath.Rel(cwd, dAbs)
-			if err != nil {
-				continue
-			}
-			name = prefix + filepath.ToSlash(rel)
+			name = prefix + filepath.ToSlash(dc)
 		}
 		if ownerRoot != "" {
 			if modRel, err := filepath.Rel(ownerRoot, dAbs); err == nil {
