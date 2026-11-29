@@ -583,6 +583,11 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				continue
 			}
 			return nil, 0, true
+		case *syntax.LabeledStmt:
+			// A label is a jump target: temporaries hoisted ahead of it
+			// evaluate once, while a goto back to the label must evaluate
+			// the call again. Expand in place instead.
+			return nil, 0, true
 		case *syntax.Field:
 			// A call in a field holds a default value, which evaluates
 			// per call rather than with the enclosing statement.
