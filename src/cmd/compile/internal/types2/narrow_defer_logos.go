@@ -16,21 +16,43 @@ import (
 // earlier stack. Widening only that prefix keeps the analysis finite
 // without letting an optional cleanup prove a replacement occurred.
 type logosEFDeferredCall struct {
-	lit     *syntax.FuncLit
-	scope   syntax.Node // nil means function exit; otherwise block or clause
+	lit   *syntax.FuncLit
+	scope syntax.Node // nil means function exit; otherwise block or clause
+	// args holds function literals passed as arguments to the deferred
+	// call. A callback runs when the deferred body invokes it at exit,
+	// not at registration, so runCleanup analyzes them with the exit
+	// state instead of the registration state.
+	args    []syntax.Node
 	onError bool
 }
-
 type logosEFCleanup struct {
 	call   logosEFDeferredCall
 	choice map[*syntax.FuncLit]logosEFDeferredCall
 	next   *logosEFCleanup
 }
 
+func logosEFCallsSame(a, b logosEFDeferredCall) bool {
+	if a.lit != b.lit || a.scope != b.scope || a.onError != b.onError || len(a.args) != len(b.args) {
+		return false
+	}
+	for i := range a.args {
+		if a.args[i] != b.args[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func logosEFCleanupSame(a, b *logosEFCleanup) bool {
 	for a != b {
-		if a == nil || b == nil || a.call != b.call || !maps.Equal(a.choice, b.choice) {
+		if a == nil || b == nil || !logosEFCallsSame(a.call, b.call) || len(a.choice) != len(b.choice) {
 			return false
+		}
+		for lit, ca := range a.choice {
+			cb, ok := b.choice[lit]
+			if !ok || !logosEFCallsSame(ca, cb) {
+				return false
+			}
 		}
 		a, b = a.next, b.next
 	}
@@ -106,6 +128,12 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	seeded := p.seedCleanupReads(call.lit, st)
 	p.inCleanup++
 	out := p.inlineFuncLit(call.lit, seeded)
+	for _, a := range call.args {
+		// A callback runs when the cleanup body invokes it, so it
+		// observes the cleanup entry: join its invocation with the
+		// body's own exit.
+		out = logosEFJoin(out, p.runStashed(a, seeded))
+	}
 	p.inCleanup--
 	out = p.dropCleanupSeeds(st, seeded, out)
 	if call.onError {

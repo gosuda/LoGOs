@@ -1,0 +1,71 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+type heldPairCb1129 struct {
+	stats int
+	err   error
+}
+
+func fetchHeldPairCb1129() (int, error) { return 1, nil }
+
+func usePairCb1129(v int) {}
+
+// A callback runs when the deferred body invokes it at return, not at
+// registration: stores it makes must not validate reads that run before
+// it. Reading the pre-callback value stays silent.
+func probePairCb1129StoreStaysLocal() {
+	var x int
+	var errX error
+	defer func(write func()) {
+		write()
+	}(func() {
+		x, errX = fetchHeldPairCb1129()
+	})
+	usePairCb1129(x)
+	_ = errX
+}
+
+// The callback's paired write still validates a later read: stashing the
+// callback must not lose the write it makes when the function returns.
+func probePairCb1129DeferredStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+		}(func() {
+			h.stats, h.err = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+
+// A callback that stores an unrelated value leaves the pairing intact.
+func probePairCb1129UnrelatedStaysSilent() {
+	h := heldPairCb1129{}
+	var m int
+	func() {
+		defer func(write func()) {
+			write()
+		}(func() {
+			m = 1
+		})
+		h.stats, h.err = fetchHeldPairCb1129()
+		_ = m
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}

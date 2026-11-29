@@ -2421,6 +2421,11 @@ type logosEFEffects struct {
 	created  map[logosEFKey]string
 	paired   map[logosEFKey]bool
 	may      map[logosEFKey]logosEFKey
+	// argMay holds may-reach marks established by function literals
+	// passed as arguments to the deferred call: those callbacks run when
+	// the deferred body invokes them at exit, after the body, so the
+	// callee's exit filter in afterDeferred must not drop them.
+	argMay   map[logosEFKey]logosEFKey
 	deferred *logosEFEffects
 	// panicked collects the pre-panic states of builtin panic calls
 	// executed while this summary was on top. A directly invoked
@@ -4400,6 +4405,47 @@ func (p *logosEFPass) stmt(s syntax.Stmt, st *logosEFState) *logosEFState {
 	return p.logosStmt(s, st)
 }
 
+// splitDeferArgs evaluates the immediate arguments of a deferred call and
+// stashes function literals for deferred analysis: a callback runs when
+// the deferred body invokes it at exit, not at registration, so analyzing
+// it now would let an intervening reset kill marks the callback re-establishes
+// when the function returns.
+func (p *logosEFPass) splitDeferArgs(args []syntax.Expr, st *logosEFState) (*logosEFState, []syntax.Node) {
+	var stashed []syntax.Node
+	for _, arg := range args {
+		switch a := syntax.Unparen(arg).(type) {
+		case *syntax.FuncLit:
+			if a.Body != nil {
+				stashed = append(stashed, a)
+				continue
+			}
+		case *syntax.LambdaExpr:
+			stashed = append(stashed, a)
+			continue
+		}
+		st = p.expr(arg, st)
+		if st == nil {
+			return nil, nil
+		}
+	}
+	return st, stashed
+}
+
+// runStashed analyzes a function literal stashed from a deferred call's
+// arguments: a callback the deferred body invokes at exit.
+func (p *logosEFPass) runStashed(a syntax.Node, st *logosEFState) *logosEFState {
+	switch a := a.(type) {
+	case *syntax.FuncLit:
+		if a.Body == nil {
+			return st
+		}
+		return p.inlineFuncLit(a, st)
+	case *syntax.LambdaExpr:
+		return p.lambda(a, st)
+	}
+	return st
+}
+
 // callStmt analyzes a defer or go statement. Inside a literal, a deferred
 // call runs when the literal returns, after its exit state, so its writes
 // are also kept apart for the literal's summary.
@@ -4442,16 +4488,21 @@ func (p *logosEFPass) callStmt(s *syntax.CallStmt, st *logosEFState) *logosEFSta
 						return nil
 					}
 				}
-				for _, arg := range inner.ArgList {
-					st = p.expr(arg, st)
-					if st == nil {
-						return nil
-					}
-				}
 				if s.Tok == syntax.Go {
+					for _, arg := range inner.ArgList {
+						st = p.expr(arg, st)
+						if st == nil {
+							return nil
+						}
+					}
 					return p.later(lit, lit.Body, st)
 				}
-				return p.deferredFunBody(outer, lit, st)
+				var stashed []syntax.Node
+				st, stashed = p.splitDeferArgs(inner.ArgList, st)
+				if st == nil {
+					return nil
+				}
+				return p.deferredFunBody(outer, lit, st, stashed)
 			}
 		}
 		if outer == nil || s.Tok != syntax.Defer {
@@ -4519,41 +4570,98 @@ func (p *logosEFPass) callStmt(s *syntax.CallStmt, st *logosEFState) *logosEFSta
 			return nil
 		}
 	}
-	for _, arg := range call.ArgList {
-		st = p.expr(arg, st)
-		if st == nil {
-			return nil
+	if s.Tok == syntax.Go {
+		for _, arg := range call.ArgList {
+			st = p.expr(arg, st)
+			if st == nil {
+				return nil
+			}
 		}
+		lit, isLit := funU.(*syntax.FuncLit)
+		if !isLit || lit.Body == nil {
+			return st
+		}
+		st = p.later(lit, lit.Body, st)
+		return st
+	}
+	var stashed []syntax.Node
+	st, stashed = p.splitDeferArgs(call.ArgList, st)
+	if st == nil {
+		return nil
 	}
 	lit, isLit := funU.(*syntax.FuncLit)
 	if !isLit || lit.Body == nil {
 		return st
 	}
-	if s.Tok == syntax.Go {
-		st = p.later(lit, lit.Body, st)
-		return st
-	}
-	return p.deferredFunBody(outer, lit, st)
+	return p.deferredFunBody(outer, lit, st, stashed)
 }
 
 // deferredFunBody runs the body of a deferred literal call at exit under a
 // deferred summary merged into the outer effects. The caller evaluates the
-// callee and arguments first: they run now with ordinary effects.
-func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit, st *logosEFState) *logosEFState {
+// callee and the immediate arguments first: they run now with ordinary
+// effects. Function literals passed as arguments are stashed: a callback
+// runs when the deferred body invokes it at exit, so its writes join the
+// deferred summary instead of the registration flow.
+func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit, st *logosEFState, stashed []syntax.Node) *logosEFState {
 	if p.ctx.precise {
-		return st.deferCall(logosEFDeferredCall{lit: lit})
+		return st.deferCall(logosEFDeferredCall{lit: lit, args: stashed})
 	}
 	var inside map[*Var]bool
 	if outer != nil {
 		inside = outer.inside
 	}
 	d := &logosEFEffects{inside: inside, assigned: make(map[logosEFKey]bool), created: make(map[logosEFKey]string), may: make(map[logosEFKey]logosEFKey)}
-	d.lit = lit
 	p.eff = d
 	// Every deferred body runs at exit under the cleanup check, whether
 	// a named function or an invoked literal registered it. Escaping
 	// bodies analyzed inside keep ordinary mode through later.
 	p.inCleanup++
+	for _, a := range stashed {
+		s := &logosEFEffects{inside: inside, assigned: make(map[logosEFKey]bool), created: make(map[logosEFKey]string), may: make(map[logosEFKey]logosEFKey)}
+		s.lit = a
+		p.eff = s
+		switch a := a.(type) {
+		case *syntax.FuncLit:
+			if a.Body != nil {
+				p.later(a, a.Body, st)
+			}
+		case *syntax.LambdaExpr:
+			p.lambda(a, st)
+		}
+		p.eff = d
+		for k := range s.assigned {
+			d.assigned[k] = true
+		}
+		if len(s.created) != 0 {
+			if d.created == nil {
+				d.created = make(map[logosEFKey]string, len(s.created))
+			}
+			maps.Copy(d.created, s.created)
+		}
+		if len(s.paired) != 0 {
+			if d.paired == nil {
+				d.paired = make(map[logosEFKey]bool, len(s.paired))
+			}
+			maps.Copy(d.paired, s.paired)
+		}
+		if len(s.may) != 0 {
+			if d.argMay == nil {
+				d.argMay = make(map[logosEFKey]logosEFKey, len(s.may))
+			}
+			maps.Copy(d.argMay, s.may)
+		}
+		if s.deferred != nil {
+			if d.deferred == nil {
+				d.deferred = s.deferred
+			} else {
+				maps.Copy(d.deferred.assigned, s.deferred.assigned)
+				maps.Copy(d.deferred.created, s.deferred.created)
+				maps.Copy(d.deferred.may, s.deferred.may)
+				d.deferred.exit = nil
+			}
+		}
+	}
+	d.lit = lit
 	st = p.later(lit, lit.Body, st)
 	p.inCleanup--
 	p.eff = outer
@@ -4576,6 +4684,12 @@ func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit
 	maps.Copy(outer.deferred.assigned, d.assigned)
 	maps.Copy(outer.deferred.created, d.created)
 	maps.Copy(outer.deferred.may, d.may)
+	if len(d.argMay) != 0 {
+		if outer.deferred.argMay == nil {
+			outer.deferred.argMay = make(map[logosEFKey]logosEFKey, len(d.argMay))
+		}
+		maps.Copy(outer.deferred.argMay, d.argMay)
+	}
 	// Several deferred calls land in unknown order: no single exit
 	// state describes them, so drop the precise one.
 	outer.deferred.exit = nil
@@ -4652,16 +4766,15 @@ func (p *logosEFPass) deferredStmtCall(call syntax.Expr, scope syntax.Node, onEr
 	if _, isLam := syntax.Unparen(inner.Fun).(*syntax.LambdaExpr); isLam {
 		return p.expr(call, st)
 	}
-	for _, arg := range inner.ArgList {
-		st = p.expr(arg, st)
-		if st == nil {
-			return nil
-		}
+	var stashed []syntax.Node
+	st, stashed = p.splitDeferArgs(inner.ArgList, st)
+	if st == nil {
+		return nil
 	}
 	if scope != nil || p.ctx.precise {
-		return st.deferCall(logosEFDeferredCall{lit: lit, scope: scope, onError: onError})
+		return st.deferCall(logosEFDeferredCall{lit: lit, scope: scope, args: stashed, onError: onError})
 	}
-	return p.deferredFunBody(p.eff, lit, st)
+	return p.deferredFunBody(p.eff, lit, st, stashed)
 }
 
 func (p *logosEFPass) logosStmt(s syntax.Stmt, st *logosEFState) *logosEFState {
@@ -6570,6 +6683,12 @@ func (s *logosEFState) afterDeferred(d *logosEFEffects) *logosEFState {
 		for k := range d.may {
 			may[k] = true
 		}
+	}
+	// Marks a stashed callback argument established run when the deferred
+	// body invokes the callback at exit, after the body: the body's exit
+	// cannot have reset them away.
+	for k := range d.argMay {
+		may[k] = true
 	}
 	mayErr := maps.Clone(s.mayErr)
 	for k, ek := range s.mayErr {
