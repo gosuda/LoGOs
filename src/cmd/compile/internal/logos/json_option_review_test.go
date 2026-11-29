@@ -140,3 +140,19 @@ func TestJSONNamedOptionWrapperMethods(t *testing.T) {
 		t.Fatalf("named option wrapper method is bypassed on unmarshal:\n%s", text)
 	}
 }
+
+// TestJSONOptionScalarInWalkedStruct pins the scalar half of the walked
+// generated-struct rule: when a composite option payload reaches a generated
+// struct through the shared walk, a scalar option field inside must encode
+// its payload alone, exactly like the generated field encoder. Before the
+// fix the walk fell through to the structural option encoder and emitted
+// the container envelope.
+func TestJSONOptionScalarInWalkedStruct(t *testing.T) {
+	text := ejectJSONReview(t, "json_option_walkscalar", "package main\n\ntype SMid struct {\nN int? `json:\"n\"`\n}\n\ntype STop struct {\nMid SMid? `json:\"mid\"`\n}\n")
+	if !strings.Contains(text, ".N.Present") {
+		t.Fatalf("walked scalar option field does not check presence at the edge:\n%s", text)
+	}
+	if strings.Contains(text, "\"Value\"") {
+		t.Fatalf("walked scalar option field takes the container envelope:\n%s", text)
+	}
+}

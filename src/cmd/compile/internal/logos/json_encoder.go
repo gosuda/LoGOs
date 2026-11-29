@@ -579,6 +579,19 @@ func walkStructGeneratesJSON(fl *fileLower, lt types2.Type) bool {
 	return fl != nil && fl.pkg != nil && fl.pkg.info != nil && fl.pkg.info.LogosStaticJSON[named]
 }
 
+// walkDirectOptionPayload reports whether an option field of a generated
+// walked struct encodes its payload alone. Composite payloads need the
+// shared walk for visit tracking; scalar payloads take the same form as
+// the generated field encoder. Other shapes keep the reflective envelope
+// wire form.
+func walkDirectOptionPayload(elem types2.Type) bool {
+	elem = unaliasConstView(elem)
+	if _, ok := scalarOf(elem); ok {
+		return true
+	}
+	return jsonOptionPayloadIsComposite(elem)
+}
+
 func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
 	access := x
 	var guards []string
@@ -607,13 +620,15 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string, gen bool) []string 
 		"_logos_buf = append(_logos_buf, `" + keyLiteral(f.name) + "`...)",
 	}
 	o := jsonOptionOf(jsonLowered(f.typ))
-	if gen && o != nil && !types2.LogosOptionIsBare(o.Elem) && !f.quoted && jsonOptionPayloadIsComposite(unaliasConstView(o.Elem)) && !hasMarshalMethods(f.typ) {
-		// A composite option field of a generated walked struct encodes
-		// its payload alone: none is null and a present value goes
-		// through the shared walk with the payload address, exactly
-		// like the equivalent pointer shape. Skipped structs (no
-		// generated method) and options nested inside containers keep
-		// the reflective envelope wire form.
+	if gen && o != nil && !types2.LogosOptionIsBare(o.Elem) && !f.quoted && walkDirectOptionPayload(o.Elem) && !hasMarshalMethods(f.typ) {
+		// An option field of a generated walked struct encodes its
+		// payload alone: none is null and a present value goes through
+		// the shared walk with the payload address, exactly like the
+		// equivalent pointer shape. Composite payloads need the walk
+		// for visit tracking; scalar payloads take the same form as the
+		// generated field encoder. Skipped structs (no generated
+		// method) and options nested inside containers keep the
+		// reflective envelope wire form.
 		stmts = append(stmts, e.directOptionFieldStmts(o.Elem, access)...)
 	} else if f.quoted {
 		stmts = append(stmts, e.quotedStmts(f.typ, access, fp)...)
@@ -627,12 +642,12 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string, gen bool) []string 
 	return stmts
 }
 
-// directOptionFieldStmts emits a composite option struct field: none
-// encodes as null and a present value encodes its payload alone through
-// the shared walk. The payload address is passed so pointer-receiver
-// payload methods dispatch exactly as they do for the equivalent *T
-// field. Options nested inside containers keep the reflective envelope
-// wire form through the ordinary option encoder.
+// directOptionFieldStmts emits an option struct field: none encodes as
+// null and a present value encodes its payload alone through the shared
+// walk. The payload address is passed so pointer-receiver payload methods
+// dispatch exactly as they do for the equivalent *T field. Options nested
+// inside containers keep the reflective envelope wire form through the
+// ordinary option encoder.
 func (e *jsonEnc) directOptionFieldStmts(elem types2.Type, access string) []string {
 	payload := access + ".Value"
 	return ifElseLines("!"+access+".Present",
