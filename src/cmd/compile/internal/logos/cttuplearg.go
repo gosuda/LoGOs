@@ -328,6 +328,47 @@ func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Nod
 	return ctTupleWrap(site, info, fresh, spell, changed)
 }
 
+// ctTupleTrivialFun reports whether evaluating the function operand of a
+// call has no observable order effects ahead of the call arguments: a plain
+// name, a parenthesized trivial function, or a selection on a trivial base.
+// Anything computed (another call, an index, a literal) may carry effects,
+// so the caller keeps the expansion at the call site instead.
+func ctTupleTrivialFun(fun syntax.Expr) bool {
+	switch fun := syntax.Unparen(fun).(type) {
+	case *syntax.Name:
+		return true
+	case *syntax.SelectorExpr:
+		return ctTupleTrivialFun(fun.X)
+	default:
+		return false
+	}
+}
+
+// ctTupleTrivial reports whether evaluating e has no observable effects that
+// hoisting ahead of the statement could reorder: a name, a literal, a
+// selection on a trivial base, or a list of trivial operands. It guards only
+// assignment targets evaluated before the expanded call.
+func ctTupleTrivial(e syntax.Expr) bool {
+	if e == nil {
+		return true
+	}
+	switch e := syntax.Unparen(e).(type) {
+	case *syntax.Name, *syntax.BasicLit:
+		return true
+	case *syntax.SelectorExpr:
+		return ctTupleTrivial(e.X)
+	case *syntax.ListExpr:
+		for _, el := range e.ElemList {
+			if !ctTupleTrivial(el) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 // ctTuplePlace finds where the expansion of call belongs: a statement
 // list holding the statement the temporaries precede, or an in-place wrap
 // when hoisting would leave the call's evaluation context. A go or defer
@@ -336,8 +377,11 @@ func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Nod
 // of && and ||, a select communication, a switch case expression, and a
 // loop condition or post statement evaluate conditionally or repeatedly,
 // so the expansion wraps at the call site instead of hoisting before the
-// statement. Package-level declarations and detached trees hold no
-// statement and wrap too.
+// statement. Hoisting is also wrong when an enclosing operand evaluates
+// first: a later call argument, the value of a send, or any other
+// non-first element would run after something the hoisted temporaries
+// jump ahead of, so those sites wrap too. Package-level declarations and
+// detached trees hold no statement and wrap too.
 func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool) {
 	node := syntax.Node(call)
 	conditional := false
@@ -377,17 +421,134 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				}
 			}
 			return nil, 0, true
+		case *syntax.CallExpr:
+			if syntax.Node(p.Fun) == node {
+				node = p
+				continue
+			}
+			at := -1
+			for i, arg := range p.ArgList {
+				if syntax.Node(arg) == node {
+					at = i
+					break
+				}
+			}
+			if at != 0 || !ctTupleTrivialFun(p.Fun) {
+				// A later argument evaluates after every earlier
+				// one, and a computed function value evaluates
+				// before them all: hoisting the temporaries ahead
+				// of the statement would reorder those effects.
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.Operation:
+			if p.Y != nil && syntax.Node(p.Y) == node {
+				if p.Op != syntax.AndAnd && p.Op != syntax.OrOr {
+					// The left operand evaluates first.
+					return nil, 0, true
+				}
+				conditional = true
+			}
+			node = p
+		case *syntax.ListExpr:
+			at := -1
+			for i, e := range p.ElemList {
+				if syntax.Node(e) == node {
+					at = i
+					break
+				}
+			}
+			if at != 0 {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.IndexExpr:
+			if syntax.Node(p.X) != node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.SliceExpr:
+			if syntax.Node(p.X) != node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.SelectorExpr:
+			node = p
+		case *syntax.ParenExpr:
+			node = p
+		case *syntax.AssertExpr:
+			node = p
+		case *syntax.KeyValueExpr:
+			if p.Value != nil && syntax.Node(p.Value) == node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.CompositeLit:
+			at := -1
+			for i, e := range p.ElemList {
+				if syntax.Node(e) == node {
+					at = i
+					break
+				}
+			}
+			if at != 0 {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.SendStmt:
+			if p.Chan != nil && syntax.Node(p.Chan) == node {
+				node = p
+				continue
+			}
+			// The channel evaluates before the value.
+			return nil, 0, true
+		case *syntax.AssignStmt:
+			if p.Rhs != nil && syntax.Node(p.Rhs) == node {
+				if !ctTupleTrivial(p.Lhs) {
+					return nil, 0, true
+				}
+				node = p
+				continue
+			}
+			return nil, 0, true
+		case *syntax.ReturnStmt:
+			if p.Results == nil || syntax.Node(p.Results) != node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.ExprStmt:
+			if syntax.Node(p.X) != node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.DeclStmt:
+			at := -1
+			for i, d := range p.DeclList {
+				if syntax.Node(d) == node {
+					at = i
+					break
+				}
+			}
+			if at != 0 {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.VarDecl:
+			if p.Values == nil || syntax.Node(p.Values) != node {
+				return nil, 0, true
+			}
+			node = p
+		case *syntax.ConstDecl:
+			if p.Values == nil || syntax.Node(p.Values) != node {
+				return nil, 0, true
+			}
+			node = p
 		case *syntax.ForStmt:
 			if p.Init != nil && syntax.Node(p.Init) == node {
 				node = p
 				continue
 			}
 			return nil, 0, true
-		case *syntax.Operation:
-			if (p.Op == syntax.AndAnd || p.Op == syntax.OrOr) && p.Y == node {
-				conditional = true
-			}
-			node = p
 		case *syntax.Field:
 			// A call in a field holds a default value, which evaluates
 			// per call rather than with the enclosing statement.
