@@ -1043,6 +1043,10 @@ func TestSupportCopyKeepsExplicitMethodOverEmbeddedServer(t *testing.T) {
 // shadow a genuine server call: the Windows-only method is absent from
 // the Linux export, so the call still delegates to the guard.
 func TestSupportCopyRewritesCallShadowedOnlyByInactiveSibling(t *testing.T) {
+	// The fixture names a Linux call file and a Windows-only shadow:
+	// pin the export build to Linux so the test selects the same
+	// siblings on every host.
+	variantTagTestContext(t)
 	src := t.TempDir()
 	pkg := filepath.Join(src, "logos", "ejecttestinactiveshadow")
 	if err := os.MkdirAll(pkg, 0777); err != nil {
