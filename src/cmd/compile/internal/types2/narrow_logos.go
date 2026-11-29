@@ -4591,6 +4591,15 @@ func (p *logosEFPass) callStmt(s *syntax.CallStmt, st *logosEFState) *logosEFSta
 	}
 	lit, isLit := funU.(*syntax.FuncLit)
 	if !isLit || lit.Body == nil {
+		// A named callee may invoke a function-literal argument, or never
+		// call it: analyze the stashed callbacks through the conservative
+		// escaping path instead of discarding them.
+		for _, a := range stashed {
+			st = p.expr(a, st)
+			if st == nil {
+				return nil
+			}
+		}
 		return st
 	}
 	return p.deferredFunBody(outer, lit, st, stashed)
