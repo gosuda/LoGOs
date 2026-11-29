@@ -274,7 +274,10 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	call.ArgList = list
 	eject := fl.pkg.ctEjectNames()[mc.id]
 	site := &ctMethodSite{call: call, sel: mc.sel, id: mc.id}
-	recvText, _ := fl.ejectMethodRecv(site, recvTemp, bindType)
+	// The capture above already bound the embedded field that declares
+	// the method, so the receiver must not project the promotion path a
+	// second time; only any remaining receiver adjustment still applies.
+	recvText, _ := fl.ejectMethodRecv(site, recvTemp, bindType, operandSuffix != "")
 	var b strings.Builder
 	b.WriteString(eject)
 	b.WriteByte('(')

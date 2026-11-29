@@ -436,7 +436,7 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	} else {
 		recvExpr = s.sel.X
 	}
-	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr))
+	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
 	// A single multi-result argument cannot sit beside the receiver in
 	// Go text. Capture both in evaluation order inside an immediately
 	// invoked function; go and defer statements hoist instead, in the
@@ -473,11 +473,13 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 }
 
 // ejectMethodRecv applies promotion projection and receiver adjustment to
-// rendered receiver text, returning the text and the adjusted type.
-func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types2.Type) (string, types2.Type) {
+// rendered receiver text, returning the text and the adjusted type. A
+// group capture that already bound the embedded receiver passes projected
+// to skip the projection; only the receiver adjustment still applies.
+func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
 	info := fl.pkg.info
 	sel := s.sel
-	{
+	if !projected {
 		if selection, ok := info.Selections[sel]; ok && selection != nil && len(selection.Index()) >= 2 {
 			if rec := ctInstByID(info, s.id); rec != nil {
 				if prom, _, ok := types2.LogosCtPromotedRecv(recvTyp, selection, rec.Origin); ok && prom != nil {
@@ -636,7 +638,7 @@ func (fl *fileLower) ejectTupleHoist(s *ctMethodSite, sites []*ctMethodSite, ctx
 	if s.methodExpr && len(s.call.ArgList) != 0 {
 		recvExpr = s.call.ArgList[0]
 	}
-	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr))
+	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
 	_, tupArg, pre, _, ok := ejectTupleCallArg(info, s)
 	tup, isTup := info.TypeOf(tupArg).(*types2.Tuple)
 	if !ok || !isTup || tup.Len() < 2 {
