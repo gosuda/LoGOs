@@ -5234,6 +5234,12 @@ func (p *logosEFPass) seedEntry(k logosEFKey, lit syntax.Node) (logosEFEntry, bo
 		// iteration's store may have failed on.
 		e.err = nil
 	}
+	if e.err == nil && e.errKey != (logosEFKey{}) && p.loopLocalErrShared(e.errKey.root, k, lit) {
+		// A loop-local error field has the same cross-iteration hazard:
+		// an earlier iteration's defer checks its own nil error while
+		// a later iteration's failed store provides the shared result.
+		e.errKey = logosEFKey{}
+	}
 	return e, true
 }
 
