@@ -222,15 +222,33 @@ func (fl *fileLower) desugarCtTupleCalls() {
 		// Outermost first: an outer site moves a whole inner call into a
 		// temporary, and rebuilding the parents below anchors the inner
 		// site at that temporary statement, preserving source order.
-		ctTupleRewrite(site, cfParents(fl.file), fl.cswName, func() { fl.changed = true })
+		ctTupleRewrite(site, info, cfParents(fl.file), fl.cswName, fl.ctTupleSpellLowered, func() { fl.changed = true })
 	}
+}
+
+// ctTupleSpellLowered spells one result type of a wrapped tuple-argument
+// call for the file recheck: the lowered shape the recheck derives for
+// the rewritten call. A spelling that would need a new import or runtime
+// helper past the import flush reports false, so the site keeps today's
+// shape instead of failing the recheck on a missing import.
+func (fl *fileLower) ctTupleSpellLowered(pos syntax.Pos, t types2.Type) (syntax.Expr, bool) {
+	needRT := fl.needRT
+	imports := len(fl.getGenImports().order)
+	native, _, ok := fl.spellLoweredBoth(t, pos)
+	if !ok || fl.needRT != needRT || len(fl.getGenImports().order) != imports {
+		return nil, false
+	}
+	return native, true
 }
 
 // desugarCtTupleBody expands tuple-argument comptime-method calls in one
 // reduced instance declaration and its helpers before the fresh check
 // types them. Detection runs on the reducer's facts; the fresh check then
 // assigns site keys to the plain calls as usual.
-func desugarCtTupleBody(info *types2.Info, mint *ctTupleNamer, roots ...syntax.Node) {
+func desugarCtTupleBody(fl *fileLower, info *types2.Info, mint *ctTupleNamer, roots ...syntax.Node) {
+	spell := func(pos syntax.Pos, t types2.Type) (syntax.Expr, bool) {
+		return fl.ctTypeExpr(pos, t), true
+	}
 	var sites []*ctTupleCall
 	for _, root := range roots {
 		syntax.Inspect(root, func(n syntax.Node) bool {
@@ -249,20 +267,169 @@ func desugarCtTupleBody(info *types2.Info, mint *ctTupleNamer, roots ...syntax.N
 				merged[k] = v
 			}
 		}
-		ctTupleRewrite(site, merged, mint.next, nil)
+		ctTupleRewrite(site, info, merged, mint.next, spell, nil)
 	}
 }
 
 // ctTupleRewrite rewrites one site into statement temporaries: the receiver,
 // every argument before the tuple, then the tuple itself, then the outer
-// call with the temporaries. fresh mints temporary names; changed, when
-// non-nil, records that the tree changed.
-func ctTupleRewrite(site *ctTupleCall, parents map[syntax.Node]syntax.Node, fresh func(string) string, changed func()) bool {
-	list, idx, ok := ctTupleSlot(site.call, parents)
-	if !ok {
+// call with the temporaries. fresh mints temporary names; spell renders one
+// call result type for the recheck; changed, when non-nil, records that the
+// tree changed. A site the enclosing statement evaluates conditionally,
+// repeatedly, or not at all wraps into an immediately invoked function at
+// the call site instead, which keeps the expansion inside its original
+// evaluation context.
+func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Node]syntax.Node, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
+	list, idx, wrap := ctTuplePlace(site.call, parents)
+	if !wrap {
+		if list == nil {
+			return false
+		}
+		pos := site.call.Pos()
+		recvName := nameOf(pos, fresh("mtuprecv"))
+		recvRHS := site.recv
+		if site.recvAddr {
+			recvRHS = addrOf(pos, site.recv)
+		}
+		temps := []syntax.Stmt{defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS})}
+		newArgs := []syntax.Expr{recvName}
+		for _, arg := range site.pre {
+			name := nameOf(pos, fresh("mtup"))
+			temps = append(temps, defineOf(pos, []syntax.Expr{name}, []syntax.Expr{arg}))
+			newArgs = append(newArgs, name)
+		}
+		var lhs []syntax.Expr
+		for k := 0; k < site.arity; k++ {
+			lhs = append(lhs, nameOf(pos, fresh("mtup")))
+		}
+		temps = append(temps, defineOf(pos, lhs, []syntax.Expr{site.tup}))
+		newArgs = append(newArgs, lhs...)
+		if site.methodExpr {
+			site.call.ArgList = newArgs
+		} else {
+			// The call is still a method call until the finish pass
+			// prepends the receiver, so the receiver stays in the
+			// selector and only the plain arguments carry over.
+			site.sel.X = recvName
+			site.call.ArgList = newArgs[1:]
+		}
+		// The temporaries evaluate immediately before the statement, which
+		// is also when a go or defer statement captures its operands, so
+		// every slot shares the one insertion.
+		old := len(*list)
+		*list = append(*list, make([]syntax.Stmt, len(temps))...)
+		copy((*list)[idx+len(temps):], (*list)[idx:old])
+		copy((*list)[idx:], temps)
+		if changed != nil {
+			changed()
+		}
+		return true
+	}
+	return ctTupleWrap(site, info, fresh, spell, changed)
+}
+
+// ctTuplePlace finds where the expansion of call belongs: a statement
+// list holding the statement the temporaries precede, or an in-place wrap
+// when hoisting would leave the call's evaluation context. A go or defer
+// statement counts as an ordinary statement: its operands evaluate when
+// it executes, so the temporaries go right before it. The right operand
+// of && and ||, a select communication, a switch case expression, and a
+// loop condition or post statement evaluate conditionally or repeatedly,
+// so the expansion wraps at the call site instead of hoisting before the
+// statement. Package-level declarations and detached trees hold no
+// statement and wrap too.
+func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool) {
+	node := syntax.Node(call)
+	conditional := false
+	for {
+		p, found := parents[node]
+		if !found {
+			return nil, 0, true
+		}
+		switch p := p.(type) {
+		case *syntax.BlockStmt:
+			for i, s := range p.List {
+				if syntax.Node(s) == node {
+					if conditional {
+						return nil, 0, true
+					}
+					return &p.List, i, false
+				}
+			}
+			return nil, 0, false
+		case *syntax.CaseClause:
+			for i, s := range p.Body {
+				if syntax.Node(s) == node {
+					if conditional {
+						return nil, 0, true
+					}
+					return &p.Body, i, false
+				}
+			}
+			return nil, 0, true
+		case *syntax.CommClause:
+			for i, s := range p.Body {
+				if syntax.Node(s) == node {
+					if conditional {
+						return nil, 0, true
+					}
+					return &p.Body, i, false
+				}
+			}
+			return nil, 0, true
+		case *syntax.ForStmt:
+			if p.Init != nil && syntax.Node(p.Init) == node {
+				node = p
+				continue
+			}
+			return nil, 0, true
+		case *syntax.Operation:
+			if (p.Op == syntax.AndAnd || p.Op == syntax.OrOr) && p.Y == node {
+				conditional = true
+			}
+			node = p
+		case *syntax.Field:
+			// A call in a field holds a default value, which evaluates
+			// per call rather than with the enclosing statement.
+			conditional = true
+			node = p
+		default:
+			node = p
+		}
+	}
+}
+
+// ctTupleWrap expands one site into an immediately invoked function at the
+// call site: the receiver, every argument before the tuple, and the tuple
+// results bind inside the closure in evaluation order, and the closure
+// returns the rewritten call. The tree keeps the selector form inside the
+// closure so the finish pass still recognizes the site; spell renders one
+// call result type at a time for the recheck. A result with no spelling
+// keeps today's shape so the backend reports the call as before.
+func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
+	var results []types2.Type
+	switch t := info.TypeOf(site.call).(type) {
+	case *types2.Tuple:
+		for i := range t.Len() {
+			results = append(results, t.At(i).Type())
+		}
+	case nil:
+		return false
+	default:
+		results = append(results, t)
+	}
+	if len(results) == 0 {
 		return false
 	}
 	pos := site.call.Pos()
+	fields := make([]*syntax.Field, 0, len(results))
+	for _, r := range results {
+		e, ok := spell(pos, r)
+		if !ok {
+			return false
+		}
+		fields = append(fields, at(&syntax.Field{Type: e}, pos))
+	}
 	recvName := nameOf(pos, fresh("mtuprecv"))
 	recvRHS := site.recv
 	if site.recvAddr {
@@ -281,71 +448,26 @@ func ctTupleRewrite(site *ctTupleCall, parents map[syntax.Node]syntax.Node, fres
 	}
 	temps = append(temps, defineOf(pos, lhs, []syntax.Expr{site.tup}))
 	newArgs = append(newArgs, lhs...)
+	cpy := *site.call
+	inner := &cpy
 	if site.methodExpr {
-		site.call.ArgList = newArgs
+		inner.ArgList = newArgs
 	} else {
 		// The call is still a method call until the finish pass
 		// prepends the receiver, so the receiver stays in the
 		// selector and only the plain arguments carry over.
 		site.sel.X = recvName
-		site.call.ArgList = newArgs[1:]
+		inner.ArgList = newArgs[1:]
 	}
-	// The temporaries evaluate immediately before the statement, which
-	// is also when a go or defer statement captures its operands, so
-	// every slot shares the one insertion.
-	old := len(*list)
-	*list = append(*list, make([]syntax.Stmt, len(temps))...)
-	copy((*list)[idx+len(temps):], (*list)[idx:old])
-	copy((*list)[idx:], temps)
+	lit := at(&syntax.FuncLit{
+		Type: at(&syntax.FuncType{ResultList: fields}, pos),
+		Body: blockOf(pos, append(temps, returnOf(pos, []syntax.Expr{inner}))),
+	}, pos)
+	site.call.Fun = lit
+	site.call.ArgList = nil
+	site.call.HasDots = false
 	if changed != nil {
 		changed()
 	}
 	return true
-}
-
-// ctTupleSlot finds the statement list holding the statement the
-// temporaries for call precede. A go or defer statement counts as an
-// ordinary statement: its operands evaluate when it executes, so the
-// temporaries go right before it. Statements the temporaries must not
-// leave (a for condition or post statement, package-level declarations)
-// have no slot and keep today's behavior.
-func ctTupleSlot(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, ok bool) {
-	node := syntax.Node(call)
-	for {
-		p, found := parents[node]
-		if !found {
-			return nil, 0, false
-		}
-		switch p := p.(type) {
-		case *syntax.BlockStmt:
-			for i, s := range p.List {
-				if syntax.Node(s) == node {
-					return &p.List, i, true
-				}
-			}
-			return nil, 0, false
-		case *syntax.CaseClause:
-			for i, s := range p.Body {
-				if syntax.Node(s) == node {
-					return &p.Body, i, true
-				}
-			}
-			return nil, 0, false
-		case *syntax.CommClause:
-			for i, s := range p.Body {
-				if syntax.Node(s) == node {
-					return &p.Body, i, true
-				}
-			}
-			return nil, 0, false
-		case *syntax.ForStmt:
-			if p.Init != nil && syntax.Node(p.Init) == node {
-				node = p
-				continue
-			}
-			return nil, 0, false
-		default:
-			node = p
-		}
-	}
 }

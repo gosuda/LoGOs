@@ -1142,7 +1142,7 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, consumer 
 	for _, helper := range fl.constDecls {
 		roots = append(roots, helper)
 	}
-	desugarCtTupleBody(info, &ctTupleNamer{}, roots...)
+	desugarCtTupleBody(fl, info, &ctTupleNamer{}, roots...)
 	return ctPreparedUnit{decl: decl, helpers: fl.constDecls, rodata: fl.rodataVars, info: info, context: ct}, nil
 }
 
