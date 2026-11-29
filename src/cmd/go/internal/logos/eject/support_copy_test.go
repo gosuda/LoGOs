@@ -1096,6 +1096,64 @@ func TestSupportCopyRewritesCallShadowedOnlyByInactiveSibling(t *testing.T) {
 	}
 }
 
+// A Windows-only server declaration must resolve for a Windows-only
+// caller even when the export runs on Linux: siblings resolve under the
+// rewritten file's variant, not the host build. The Windows server is
+// invisible to the Linux export, so the call aborts as ambiguous
+// without variant-aware resolution.
+func TestSupportCopyResolvesSiblingInRewrittenFileVariant(t *testing.T) {
+	// The fixture names a Windows call file and a Windows-only server:
+	// pin the export build to Linux so the test selects the same
+	// siblings on every host.
+	variantTagTestContext(t)
+	src := t.TempDir()
+	pkg := filepath.Join(src, "logos", "ejecttestcallvariant")
+	if err := os.MkdirAll(pkg, 0777); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"server_windows.go": "package ejecttestcallvariant\n\nimport \"net/http\"\n\nvar srv *http.Server\n",
+		"call_windows.go":   "package ejecttestcallvariant\n\nimport \"net/http\"\n\nvar _ = http.Get\n\nfunc Enable() {\n\tsrv.EnableHTTP2ExtendedConnect()\n}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(pkg, name), []byte(source), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Errorf("close support root: %v", err)
+		}
+	}()
+	c := supportCopy{
+		src:          root,
+		srcDir:       src,
+		staging:      t.TempDir(),
+		dst:          t.TempDir(),
+		destinations: map[string]string{},
+		written:      map[string]string{},
+	}
+	p := supportSourcePackage{src: "logos/ejecttestcallvariant", dst: "rt/logos/ejecttestcallvariant"}
+	if _, _, err := c.copyPackageGo(p, "call_windows.go", map[string]bool{}); err != nil {
+		t.Fatalf("copyPackageGo: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(c.dst, "rt", "logos", "ejecttestcallvariant", "call_windows.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if strings.Contains(got, "srv.EnableHTTP2ExtendedConnect()") {
+		t.Errorf("variant sibling declaration did not resolve the genuine server call:\n%s", got)
+	}
+	if !strings.Contains(got, "RequireExtendedConnect") {
+		t.Errorf("support copy missing guard delegation for the genuine server call:\n%s", got)
+	}
+}
+
 // A generic receiver declaration shadows the promoted fork method
 // exactly like a bare receiver: Holder[T] names the same type as the
 // call-site instantiation.

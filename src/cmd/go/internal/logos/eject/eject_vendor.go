@@ -855,29 +855,28 @@ type h2FileDecls struct {
 	bind    h2Binding
 }
 
-// h2ExportTagSelected mirrors go/build's matchTag under the export's
-// build context, so a sibling condition evaluates exactly as the go tool
-// selects files for the exported package. A tag the host build does not
-// set stays false: the export builds with the host tag set, and a file
-// gated on another tag compiles in no export build.
-func h2ExportTagSelected(tag string) bool {
+// h2VariantTagSelected answers a build tag for the variant of the file
+// being rewritten: its filename-implied GOOS/GOARCH stand in for the
+// host pair, so a Windows-only file resolves its Windows-only siblings.
+// Every other fact (compiler, cgo, host tag sets) stays on the host.
+func h2VariantTagSelected(goos, goarch, tag string) bool {
 	ctxt := cfg.BuildContext
 	if ctxt.CgoEnabled && tag == "cgo" {
 		return true
 	}
-	if tag == ctxt.GOOS || tag == ctxt.GOARCH || tag == ctxt.Compiler {
+	if tag == goos || tag == goarch || tag == ctxt.Compiler {
 		return true
 	}
-	if ctxt.GOOS == "android" && tag == "linux" {
+	if goos == "android" && tag == "linux" {
 		return true
 	}
-	if ctxt.GOOS == "illumos" && tag == "solaris" {
+	if goos == "illumos" && tag == "solaris" {
 		return true
 	}
-	if ctxt.GOOS == "ios" && tag == "darwin" {
+	if goos == "ios" && tag == "darwin" {
 		return true
 	}
-	if tag == "unix" && syslist.UnixOS[ctxt.GOOS] {
+	if tag == "unix" && syslist.UnixOS[goos] {
 		return true
 	}
 	if tag == "boringcrypto" {
@@ -887,15 +886,34 @@ func h2ExportTagSelected(tag string) bool {
 		slices.Contains(ctxt.ReleaseTags, tag)
 }
 
-// h2FileSelectedByExport reports whether the export build selects a
-// sibling source: the same file filter the export applies to the
-// package, evaluated on the bytes the copy emits. The name check drops
-// test and runtime sources the copy never emits; the build condition
-// combines the header constraint, filename GOOS/GOARCH suffixes, and cgo
-// through ownedFileCondition, exactly as owned declarations do. An
-// unreadable or unparsable file counts as selected, so a declaration the
-// copy reads is never dropped on a read error.
-func h2FileSelectedByExport(name string, data []byte) bool {
+// h2FileVariant reports the GOOS/GOARCH variant of the file being
+// rewritten: filename suffixes stand in for the host pair, so files the
+// host build does not select still judge their siblings under their own
+// platform. A file with no platform suffix keeps the host pair, which
+// reproduces the export selection exactly.
+func h2FileVariant(name string) (goos, goarch string) {
+	ctxt := cfg.BuildContext
+	goos, goarch = ctxt.GOOS, ctxt.GOARCH
+	for _, tag := range ownedFilenameTags(name) {
+		if slices.Contains(ownedGoosTags, tag) {
+			goos = tag
+		} else if slices.Contains(ownedGoarchTags, tag) {
+			goarch = tag
+		}
+	}
+	return goos, goarch
+}
+
+// h2FileSelectedInVariant reports whether a sibling source belongs to the
+// variant of the file being rewritten: the same file filter the export
+// applies to the package, evaluated on the bytes the copy emits, with
+// the rewritten file's GOOS/GOARCH standing in for the host pair. The
+// name check drops test and runtime sources the copy never emits; the
+// build condition combines the header constraint, filename GOOS/GOARCH
+// suffixes, and cgo through ownedFileCondition, exactly as owned
+// declarations do. An unreadable or unparsable file counts as selected,
+// so a declaration the copy reads is never dropped on a read error.
+func h2FileSelectedInVariant(goos, goarch, name string, data []byte) bool {
 	if !isSupportCopyFile(name) {
 		return false
 	}
@@ -910,21 +928,24 @@ func h2FileSelectedByExport(name string, data []byte) bool {
 	if cond == nil {
 		return true
 	}
-	return cond.Eval(h2ExportTagSelected)
+	return cond.Eval(func(tag string) bool { return h2VariantTagSelected(goos, goarch, tag) })
 }
 
 // siblingFileDecls returns the package-level declarations of the sibling
 // Go files of one support package in filename order, read through the
 // effective filesystem so overlay replacements govern exactly as they
 // govern the copy. Test files are out: the copy never emits them. Files
-// the export build does not select are out too: a declaration in a
-// platform-muted sibling must not shadow a call the export keeps.
+// outside the rewritten file's variant are out too: a declaration in a
+// platform-muted sibling must not shadow a call the export keeps, while
+// a sibling that shares the rewritten file's platform stays visible even
+// when the host build does not select it.
 func (c *supportCopy) siblingFileDecls(p supportSourcePackage, name string) []*h2FileDecls {
 	var out []*h2FileDecls
 	entries, err := c.readDir(p)
 	if err != nil {
 		return nil
 	}
+	goos, goarch := h2FileVariant(name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
@@ -942,7 +963,7 @@ func (c *supportCopy) siblingFileDecls(p supportSourcePackage, name string) []*h
 		if !p.vendored {
 			emitted = stripEjectedBuildTag(data)
 		}
-		if !h2FileSelectedByExport(other, emitted) {
+		if !h2FileSelectedInVariant(goos, goarch, other, emitted) {
 			continue
 		}
 		f, err := parser.ParseFile(token.NewFileSet(), other, data, 0)
@@ -1633,17 +1654,18 @@ func h2DeclaresExtendedConnectFunc(f *ast.File) bool {
 }
 
 // packageDeclaresExtendedConnect reports whether any handwritten Go file
-// the export build selects, other than name, declares the extended
-// CONNECT method name. Lowered files carry the compiler's own ambiguity
-// verification, so only handwritten sources need this package-wide check:
-// the text rewrite cannot tell a genuine server opt-in from a same-named
-// user method in a sibling file. A file no export build compiles cannot
-// make the export ambiguous.
+// in the rewritten file's variant, other than name, declares the
+// extended CONNECT method name. Lowered files carry the compiler's own
+// ambiguity verification, so only handwritten sources need this
+// package-wide check: the text rewrite cannot tell a genuine server
+// opt-in from a same-named user method in a sibling file. A file outside
+// the rewritten file's variant cannot make its export ambiguous.
 func (c *supportCopy) packageDeclaresExtendedConnect(p supportSourcePackage, name string) bool {
 	entries, err := c.readDir(p)
 	if err != nil {
 		return false
 	}
+	goos, goarch := h2FileVariant(name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
@@ -1657,7 +1679,7 @@ func (c *supportCopy) packageDeclaresExtendedConnect(p supportSourcePackage, nam
 		if !p.vendored {
 			emitted = stripEjectedBuildTag(data)
 		}
-		if !h2FileSelectedByExport(other, emitted) {
+		if !h2FileSelectedInVariant(goos, goarch, other, emitted) {
 			continue
 		}
 		fset := token.NewFileSet()
