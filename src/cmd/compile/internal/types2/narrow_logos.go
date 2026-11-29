@@ -1413,6 +1413,86 @@ func logosEFPathUnder(path, prefix string) bool {
 	return false
 }
 
+// breakGuard forgets the error pairings a destination guards without
+// touching the values themselves: a call that receives the destination's
+// address may clear the guard through the pointer after the pairing was
+// established, so no later nil check can validate the values it guarded.
+// Unlike dropWriting, an opaque write never supersedes the value: the
+// pairing drops and the break is recorded, keeping later reads loud. A
+// whole-root address breaks every pairing rooted there.
+func (s *logosEFState) breakGuard(k logosEFKey) *logosEFState {
+	var errOut map[logosEFKey]logosEFKey
+	brokeOut := s.mayBroke
+	brokeChanged := false
+	hereOut := s.brokeHere
+	hereChanged := false
+	for v, ek := range s.mayErr {
+		if ek == (logosEFKey{}) {
+			continue
+		}
+		overlaps := func(a, b string) bool {
+			return b == "" || logosEFPathUnder(a, b) || logosEFPathUnder(b, a)
+		}
+		if v.root != k.root && ek.root != k.root {
+			continue
+		}
+		vHit := v.root == k.root && overlaps(v.path, k.path)
+		guardHit := ek.root == k.root && overlaps(ek.path, k.path)
+		if !vHit && !guardHit {
+			continue
+		}
+		if errOut == nil {
+			errOut = maps.Clone(s.mayErr)
+		}
+		delete(errOut, v)
+		if !s.may[v] {
+			continue
+		}
+		merged := append([]logosEFKey(nil), brokeOut[v]...)
+		if !slices.Contains(merged, ek) {
+			merged = append(merged, ek)
+		}
+		slices.SortFunc(merged, func(x, y logosEFKey) int {
+			if x.root.name != y.root.name {
+				return strings.Compare(x.root.name, y.root.name)
+			}
+			return strings.Compare(x.path, y.path)
+		})
+		if !brokeChanged {
+			brokeOut = maps.Clone(s.mayBroke)
+			brokeChanged = true
+		}
+		if brokeOut == nil {
+			brokeOut = make(map[logosEFKey][]logosEFKey, 1)
+		}
+		brokeOut[v] = merged
+		if !hereChanged {
+			hereOut = maps.Clone(s.brokeHere)
+			hereChanged = true
+		}
+		hereOut = noteBrokeHere(hereOut, v, ek)
+	}
+	if errOut == nil && !brokeChanged && !hereChanged {
+		return s
+	}
+	mayBroke := s.mayBroke
+	if brokeChanged {
+		mayBroke = brokeOut
+		if len(mayBroke) == 0 {
+			mayBroke = nil
+		}
+	}
+	brokeHere := s.brokeHere
+	if hereChanged {
+		brokeHere = hereOut
+	}
+	mayErr := s.mayErr
+	if errOut != nil {
+		mayErr = errOut
+	}
+	return &logosEFState{m: s.m, may: s.may, mayErr: mayErr, mayAlt: s.mayAlt, mayBroke: mayBroke, brokeHere: brokeHere, cleanups: s.cleanups}
+}
+
 // logosEFPathPrefixes lists the proper prefixes of a destination path:
 // ".a[0].b" yields ".a" and ".a[0]".
 func logosEFPathPrefixes(path string) []string {
@@ -1532,6 +1612,12 @@ func (p *logosEFPass) dropMayFor(st *logosEFState, errKey logosEFKey, rewritten 
 func (p *logosEFPass) futurePairClean(k, errKey logosEFKey) bool {
 	if p.assigns == nil {
 		p.collectAssigns()
+	}
+	// An error destination exposed through an address-taking use cannot
+	// borrow an inventory pairing: a clearing call the inventory never
+	// sees would still balance the counts.
+	if !p.trackable(errKey) {
+		return false
 	}
 	if len(p.assigns[k]) != len(p.storePos[k]) {
 		return false
@@ -3278,6 +3364,52 @@ func (p *logosEFPass) destKey(e syntax.Expr) (logosEFKey, bool) {
 	return p.rawKey(e)
 }
 
+// addrKey names the destination an argument exposes by address: &x names
+// x itself. Only direct address-taking counts; anything the callee
+// reaches through other means stays untracked as before.
+func (p *logosEFPass) addrKey(e syntax.Expr) (logosEFKey, bool) {
+	op, ok := syntax.Unparen(e).(*syntax.Operation)
+	if !ok || op.Op != syntax.And || op.Y != nil {
+		return logosEFKey{}, false
+	}
+	return p.destKey(op.X)
+}
+
+// breakAddrArgs invalidates the error pairings guarded by destinations
+// whose address an opaque call receives: the callee may clear the guard
+// through the pointer after the pairing was established. A directly
+// invoked function literal is modelled precisely, so its own body
+// accounts for writes through its parameters instead.
+func (p *logosEFPass) breakAddrArgs(x *syntax.CallExpr, st *logosEFState) *logosEFState {
+	top := true
+	var keys []logosEFKey
+	seen := make(map[logosEFKey]bool)
+	syntax.Inspect(x, func(n syntax.Node) bool {
+		c, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if top {
+			top = false
+			if lit, ok := syntax.Unparen(c.Fun).(*syntax.FuncLit); ok && lit.Body != nil {
+				return true
+			}
+		}
+		for _, arg := range c.ArgList {
+			if k, ok := p.addrKey(arg); ok && !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+		return true
+	})
+	for _, k := range keys {
+		st = st.breakGuard(k)
+		p.noteAssigned(k)
+	}
+	return st
+}
+
 func (p *logosEFPass) markSpine(x syntax.Expr) {
 	if p.spines == nil {
 		p.spines = make(map[syntax.Pos]bool)
@@ -3730,6 +3862,10 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 				st = p.inlineFuncLit(lit, st)
 				return false
 			}
+			// An opaque call that receives a destination's address may
+			// write it through the pointer: invalidate the pairings it
+			// guards before the arguments are read.
+			st = p.breakAddrArgs(x, st)
 			// An optional callee evaluates the receiver once, then runs the
 			// arguments and the call only when present. Join the path that
 			// skips them with the path that runs them, so a store in an

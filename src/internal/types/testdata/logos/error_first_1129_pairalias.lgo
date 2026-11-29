@@ -1,0 +1,46 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+type heldPairAlias1129 struct {
+	stats int
+	err   error
+}
+
+func fetchHeldPairAlias1129() (int, error) { return 1, nil }
+
+func usePairAlias1129(v int) {}
+
+func clearPairAlias1129(p *error) { *p = nil }
+
+// Clearing the guard through its address must not validate the failed
+// call's result: the deferred read still observes the unchecked value.
+func probePairAlias1129Clear() {
+	h := heldPairAlias1129{}
+	var n int
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairAlias1129(n /* ERROR "read of n before h.err is checked" */)
+			}
+		}()
+		n, h.err = fetchHeldPairAlias1129()
+		clearPairAlias1129(&h.err)
+	}()
+}
+
+// A clearing call before return breaks the live pairing the exit
+// projects: the caller's nil check cannot validate the result either.
+func probePairAlias1129ClearedBeforeReturn() {
+	h := heldPairAlias1129{}
+	var n int
+	func() {
+		n, h.err = fetchHeldPairAlias1129()
+		clearPairAlias1129(&h.err)
+	}()
+	if h.err == nil {
+		usePairAlias1129(n /* ERROR "read of n before h.err is checked" */)
+	}
+}
