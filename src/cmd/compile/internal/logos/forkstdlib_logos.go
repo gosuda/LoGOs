@@ -621,7 +621,18 @@ func parseUpstreamAPIFile(data []byte, t *upstreamAPI) {
 			// level. Its type, and generic constraints before it, may
 			// contain braces that do not describe interface members.
 			if idx := apiMemberSeparator(tail); idx >= 0 {
-				add(path, apiIdent(tail[idx+1:]))
+				// An embedded field is recorded by its field name, not the
+				// "embedded" keyword: strip the keyword with any pointer and
+				// qualifier so explicit selectors on the field stay ejectable.
+				member := strings.TrimSpace(tail[idx+1:])
+				if e, ok := strings.CutPrefix(member, "embedded "); ok {
+					e = strings.TrimLeft(strings.TrimSpace(e), "*")
+					if dot := strings.LastIndexByte(e, '.'); dot >= 0 {
+						e = e[dot+1:]
+					}
+					member = e
+				}
+				add(path, apiIdent(member))
 				continue
 			}
 			if open := strings.IndexByte(tail, '{'); open >= 0 {
