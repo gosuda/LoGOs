@@ -26,8 +26,10 @@ func logosInheritedTestEnv(name string) (string, bool) {
 	// cache key: the level already shapes the binary through its build
 	// flags, so hashing it here only mints a new cache entry after a
 	// level change with identical sources. No test binary branches on
-	// it; it only selects build flags.
-	if name == "LOGOS_OPT_LEVEL" || runtime.GOOS == "windows" && strings.EqualFold(name, "LOGOS_OPT_LEVEL") {
+	// it; it only selects build flags. In plain Go mode the variable
+	// selects nothing, so a test that reads it must keep the normal
+	// environment-based cache invalidation.
+	if cfg.Logos && (name == "LOGOS_OPT_LEVEL" || runtime.GOOS == "windows" && strings.EqualFold(name, "LOGOS_OPT_LEVEL")) {
 		return "", false
 	}
 	for i := len(cfg.OrigEnv) - 1; i >= 0; i-- {
