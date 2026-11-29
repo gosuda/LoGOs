@@ -159,7 +159,8 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 }
 
 // ctTupleAddressable reports whether e can take & in Go: a variable, a
-// selection or index into addressable storage (never a map index), or a
+// selection or index into addressable storage (never a map index), a
+// slice index (addressable even when the slice value is not), or a
 // pointer dereference. Anything else keeps the checker's pointer-method
 // error instead of a temporary.
 func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
@@ -174,8 +175,11 @@ func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
 		return ctTupleAddressable(info, e.X)
 	case *syntax.IndexExpr:
 		if t := info.TypeOf(e.X); t != nil {
-			if _, ok := types2.Unalias(t).(*types2.Map); ok {
+			switch types2.Unalias(t).(type) {
+			case *types2.Map:
 				return false
+			case *types2.Slice:
+				return true
 			}
 		}
 		return ctTupleAddressable(info, e.X)
