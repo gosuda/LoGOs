@@ -435,9 +435,9 @@ func dirTargetHoldsLogos(dir string) bool {
 // go would. A bad value restores the previous state; flag parsing and
 // InitWorkfile report the error later.
 func initOverlayFromArgs(args []string, cmd string) bool {
-	val := overlayFlagValue(args, cmd)
-	if val == "" {
-		val = overlayFlagValue(goflagsOverlayArgs(), "")
+	val, present := overlayFlagValue(args, cmd)
+	if !present {
+		val, _ = overlayFlagValue(goflagsOverlayArgs(), "")
 	}
 	if val == "" {
 		return false
@@ -452,9 +452,13 @@ func initOverlayFromArgs(args []string, cmd string) bool {
 }
 
 // overlayFlagValue scans build arguments for an -overlay value, skipping
-// the value of every flag that takes one.
-func overlayFlagValue(args []string, cmd string) string {
+// the value of every flag that takes one. It also reports whether the
+// flag was present: an explicit -overlay= disables the overlay and must
+// not fall back to GOFLAGS, which only applies when the command line is
+// silent. The last occurrence wins.
+func overlayFlagValue(args []string, cmd string) (string, bool) {
 	var val string
+	var present bool
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" || a == "-args" {
@@ -472,21 +476,22 @@ func overlayFlagValue(args []string, cmd string) string {
 		case a == "-overlay" || a == "--overlay":
 			if i+1 < len(args) && args[i+1] != "" && args[i+1][0] != '-' {
 				val = args[i+1]
+				present = true
 			}
 		case strings.HasPrefix(a, "-overlay="):
 			val = a[len("-overlay="):]
+			present = true
 		case strings.HasPrefix(a, "--overlay="):
 			val = a[len("--overlay="):]
+			present = true
 		}
 		if !strings.Contains(a, "=") && takesValue(a) && i+1 < len(args) && args[i+1] != "" && args[i+1][0] != '-' {
 			i++
 		}
 	}
-	return val
+	return val, present
 }
 
-// goflagsOverlayArgs splits GOFLAGS into arguments for the overlay scan.
-// GOFLAGS holds build flags only, so no command word ends the scan.
 func goflagsOverlayArgs() []string {
 	raw := Getenv("GOFLAGS")
 	if raw == "" {
@@ -907,7 +912,7 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 		if !ok {
 			continue
 		}
-		if memberTreeMeetsLogos(root, rest, suffix) {
+		if memberTreeMeetsLogos(root, rest, suffix, pre) {
 			return true
 		}
 	}
@@ -955,13 +960,20 @@ func WorkspaceMemberRest(dir, key string) (rest string, ok bool) {
 
 // memberTreeMeetsLogos walks one workspace member with the member-rooted
 // form of a ... pattern, under the ignore rules of the member's go.mod:
-// the member root joined with rest, then ... and the kept suffix.
-func memberTreeMeetsLogos(root, rest, suffix string) bool {
+// the member root joined with rest, then ... and the kept suffix. The
+// wildcard keeps the shape of the original prefix: when ... starts
+// inside a path component, the member pattern ends in ... so it still
+// matches cmdtool for ./cmd..., instead of narrowing to cmd/... .
+func memberTreeMeetsLogos(root, rest, suffix, pre string) bool {
 	base := filepath.ToSlash(filepath.Clean(root))
 	if rest != "" {
 		base += "/" + rest
 	}
-	pattern := filepath.ToSlash(filepath.Clean(base + "/..." + suffix))
+	wild := "..."
+	if strings.HasSuffix(pre, "/") {
+		wild = "/..."
+	}
+	pattern := filepath.ToSlash(filepath.Clean(base + wild + suffix))
 	match := pkgpattern.MatchPattern(pattern)
 	return walkLocalLogos(root, "", "", true, match, pkgpattern.TreeCanMatchPattern(pattern), parseLogosIgnorePatterns(root), root)
 }

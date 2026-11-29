@@ -244,6 +244,34 @@ func TestInitOverlayFromArgsStopsAtProgram(t *testing.T) {
 	fsys.OverlayFile = ""
 }
 
+func TestInitOverlayFromArgsEmptyDisablesGoflags(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "overlay.json"), `{"Replace": {}}`)
+	t.Chdir(dir)
+	t.Setenv("GOFLAGS", "-overlay=overlay.json")
+	defer func() {
+		fsys.OverlayFile = ""
+		fsys.ResetOverlay()
+	}()
+	// An explicit empty -overlay disables the overlay: the GOFLAGS
+	// overlay must not come back through the fallback.
+	fsys.OverlayFile = ""
+	if initOverlayFromArgs([]string{"build", "-overlay=", "."}, "build") {
+		t.Errorf("initOverlayFromArgs restored the GOFLAGS overlay past an explicit -overlay=")
+	}
+	if got := fsys.OverlayFile; got != "" {
+		t.Errorf("initOverlayFromArgs left OverlayFile = %q past an explicit -overlay=, want empty", got)
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+	// Without the command-line flag the GOFLAGS overlay still applies.
+	if !initOverlayFromArgs([]string{"build", "."}, "build") {
+		t.Errorf("initOverlayFromArgs missed the GOFLAGS overlay without a command-line -overlay")
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+}
+
 func TestFirstNonFlagArg(t *testing.T) {
 	if got := firstNonFlagArg([]string{"-x", "lint", "./..."}); got != "lint" {
 		t.Errorf("firstNonFlagArg = %q, want lint", got)
@@ -574,6 +602,24 @@ func TestWorkspaceWildcardKeepsPrefix(t *testing.T) {
 	}
 	if !patternMeetsLogos("./other...") {
 		t.Errorf("patternMeetsLogos(./other...) = false with LoGOs under l/other, want true")
+	}
+}
+
+func TestWorkspaceWildcardPartialComponent(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27\n\nuse (\n\t./g\n\t./l\n)\n")
+	writeGoModule(t, filepath.Join(root, "g"), "example.com/g")
+	writeLogosModule(t, filepath.Join(root, "l"), "example.com/l")
+	writeFile(t, filepath.Join(root, "l", "cmdtool", "c.lgo"), "package cmdtool\n")
+	t.Chdir(root)
+	// The wildcard starts inside a path component: ./cmd... names the
+	// member's cmdtool directory even though no member holds a cmd tree.
+	if !patternMeetsLogos("./cmd...") {
+		t.Errorf("patternMeetsLogos(./cmd...) = false with LoGOs under a member cmdtool, want true")
+	}
+	if patternMeetsLogos("./other...") {
+		t.Errorf("patternMeetsLogos(./other...) = true with no other tree, want false")
 	}
 }
 
