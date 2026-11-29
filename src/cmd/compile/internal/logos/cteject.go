@@ -852,6 +852,13 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 			if name, ok := p.instName(id); ok {
 				slots = append(slots, ctEjectSlot{slot, reflect.ValueOf(slot.Interface())})
 				slot.Set(reflect.ValueOf(syntax.NewName(e.Pos(), name)))
+				return
+			}
+		}
+		if sel, ok := e.(*syntax.SelectorExpr); ok {
+			if bare, ok := p.selfBare(sel, facts); ok {
+				slots = append(slots, ctEjectSlot{slot, reflect.ValueOf(slot.Interface())})
+				slot.Set(reflect.ValueOf(bare))
 			}
 		}
 	}
@@ -960,6 +967,39 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 	p.text.WriteString("\n\n")
 	p.text.WriteString(text)
 	return nil
+}
+
+// selfBare returns the bare selector when sel qualifies the consumer
+// package, so an ejected instance never imports the package it is printed
+// into. A caller-owned defaulted struct passed to an imported comptime
+// generic keeps its package qualifier for native checking; printing that
+// qualifier in the caller's own file would record a self-import and the
+// ejected module would not build. The rewrite is skipped when the selector
+// names another package, or when an instance local shadows the bare name.
+// Generic type arguments stay on the enclosing index expression, which
+// this rewrite does not touch.
+func (p *ctEjectPrinter) selfBare(sel *syntax.SelectorExpr, facts *types2.Info) (*syntax.Name, bool) {
+	qual, ok := sel.X.(*syntax.Name)
+	if !ok {
+		return nil, false
+	}
+	obj := facts.Uses[qual]
+	if obj == nil {
+		obj = facts.Defs[qual]
+	}
+	pn, ok := obj.(*types2.PkgName)
+	if !ok || pn.Imported() == nil || pn.Imported().Path() != p.consumer.Path() {
+		return nil, false
+	}
+	if target := facts.Uses[sel.Sel]; target != nil {
+		if pkg := target.Pkg(); pkg != nil && pkg.Path() != p.consumer.Path() {
+			return nil, false
+		}
+	}
+	if p.locals[sel.Sel.Value] {
+		return nil, false
+	}
+	return sel.Sel, true
 }
 
 func ctEjectSiteID(e syntax.Expr, facts *types2.Info) string {

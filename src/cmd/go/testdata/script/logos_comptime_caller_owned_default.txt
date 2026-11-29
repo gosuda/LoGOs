@@ -12,6 +12,31 @@ stdout '^localhost$'
 stdout '^b-private$'
 stdout '^inferred-b-private$'
 stdout '^third$'
+stdout '^cfg-local$'
+cp stdout $WORK/native.txt
+
+# Ejecting the module must not qualify the caller-owned default factory
+# with the caller's own package: that qualifier printed a self-import and
+# the ejected tree did not build. The instance calls the bare factory in
+# the file that also defines it, and the ejected tree builds and runs
+# under both the fork and upstream go.
+logos eject -o out
+exists out/main/main.go
+exists out/cfg/cfg.go
+! grep 'example.com/cown/cfg' out/cfg/cfg.go
+! grep 'example.com/cown/main' out/main/main.go
+grep 'LogosDefault_Cfg__Addr()' out/cfg/cfg.go
+grep 'LogosDefault_S__Host()' out/main/main.go
+cd out
+go build ./...
+go vet ./...
+go run ./main
+cmp stdout $WORK/native.txt
+exists $UPROOT1274/bin/go
+exec env -u GOROOT $UPROOT1274/bin/go build ./...
+exec env -u GOROOT $UPROOT1274/bin/go run ./main
+cmp stdout $WORK/native.txt
+cd ..
 
 -- w/go.mod --
 module example.com/cown
@@ -63,12 +88,26 @@ type Third struct {
 	Name string = "third"
 }
 
+-- w/cfg/cfg.lgo --
+package cfg
+
+import "example.com/cown/b"
+
+type Cfg struct {
+	Addr string = "cfg-local"
+}
+
+func Addr() string {
+	return b.F[Cfg]().Addr
+}
+
 -- w/main/main.lgo --
 package main
 
 import (
 	"example.com/cown/a"
 	"example.com/cown/b"
+	"example.com/cown/cfg"
 	"fmt"
 )
 
@@ -81,4 +120,5 @@ func main() {
 	fmt.Println(b.UsePrivate())
 	fmt.Println(b.UseInferred())
 	fmt.Println(b.F[a.Third]().Name)
+	fmt.Println(cfg.Addr())
 }
