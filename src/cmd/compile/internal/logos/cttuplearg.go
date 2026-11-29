@@ -602,10 +602,11 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 // ctTupleWrap expands one site into an immediately invoked function at the
 // call site: the receiver, every argument before the tuple, and the tuple
 // results bind inside the closure in evaluation order, and the closure
-// returns the rewritten call. The tree keeps the selector form inside the
-// closure so the finish pass still recognizes the site; spell renders one
-// call result type at a time for the recheck. A result with no spelling
-// keeps today's shape so the backend reports the call as before.
+// returns the rewritten call, or evaluates it as an expression statement
+// for a void call. The tree keeps the selector form inside the closure so
+// the finish pass still recognizes the site; spell renders one call result
+// type at a time for the recheck. A result with no spelling keeps today's
+// shape so the backend reports the call as before.
 func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
 	var results []types2.Type
 	switch t := info.TypeOf(site.call).(type) {
@@ -614,12 +615,10 @@ func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string
 			results = append(results, t.At(i).Type())
 		}
 	case nil:
-		return false
+		// A void call has no type; it still expands in place, with
+		// the rewritten call as an expression statement.
 	default:
 		results = append(results, t)
-	}
-	if len(results) == 0 {
-		return false
 	}
 	pos := site.call.Pos()
 	fields := make([]*syntax.Field, 0, len(results))
@@ -659,9 +658,13 @@ func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string
 		site.sel.X = recvName
 		inner.ArgList = newArgs[1:]
 	}
+	tail := syntax.Stmt(returnOf(pos, []syntax.Expr{inner}))
+	if len(results) == 0 {
+		tail = exprStmtOf(pos, inner)
+	}
 	lit := at(&syntax.FuncLit{
 		Type: at(&syntax.FuncType{ResultList: fields}, pos),
-		Body: blockOf(pos, append(temps, returnOf(pos, []syntax.Expr{inner}))),
+		Body: blockOf(pos, append(temps, tail)),
 	}, pos)
 	site.call.Fun = lit
 	site.call.ArgList = nil
