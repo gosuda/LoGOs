@@ -380,8 +380,11 @@ func ctTupleTrivial(e syntax.Expr) bool {
 // statement. Hoisting is also wrong when an enclosing operand evaluates
 // first: a later call argument, the value of a send, or any other
 // non-first element would run after something the hoisted temporaries
-// jump ahead of, so those sites wrap too. Package-level declarations and
-// detached trees hold no statement and wrap too.
+// jump ahead of, so those sites wrap too. An if condition or switch tag
+// evaluates inside the scope of its initializer, so a call there wraps
+// instead of landing ahead of the statement where those names are out of
+// scope. Package-level declarations and detached trees hold no statement
+// and wrap too.
 func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool) {
 	node := syntax.Node(call)
 	conditional := false
@@ -543,6 +546,37 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				return nil, 0, true
 			}
 			node = p
+		case *syntax.IfStmt:
+			if p.Init != nil && syntax.Node(p.Init) == node {
+				node = p
+				continue
+			}
+			if p.Cond != nil && syntax.Node(p.Cond) == node {
+				if p.Init != nil {
+					// The temporaries would land ahead of the
+					// if, outside the scope of its initializer.
+					return nil, 0, true
+				}
+				node = p
+				continue
+			}
+			return nil, 0, true
+		case *syntax.SwitchStmt:
+			if p.Init != nil && syntax.Node(p.Init) == node {
+				node = p
+				continue
+			}
+			if p.Tag != nil && syntax.Node(p.Tag) == node {
+				if p.Init != nil {
+					return nil, 0, true
+				}
+				if _, ok := syntax.Unparen(p.Tag).(*syntax.TypeSwitchGuard); ok {
+					return nil, 0, true
+				}
+				node = p
+				continue
+			}
+			return nil, 0, true
 		case *syntax.ForStmt:
 			if p.Init != nil && syntax.Node(p.Init) == node {
 				node = p
