@@ -555,11 +555,28 @@ func (e *jsonEnc) mapBody(lt types2.Type, x string) []string {
 
 func (e *jsonEnc) structBody(lt types2.Type, x, p, a string) []string {
 	body := append(enterFrameStmts(), "_logos_next := byte('{')")
+	gen := walkStructGeneratesJSON(e.fl, lt)
 	for _, f := range jsonEncodedFields(lt) {
-		body = append(body, e.fieldStmts(f, x, p, a)...)
+		body = append(body, e.fieldStmts(f, x, p, a, gen)...)
 	}
 	body = append(body, ifLines("_logos_next == '{'", []string{"_logos_buf = append(_logos_buf, '{')"})...)
 	return append(body, "_logos_buf = append(_logos_buf, '}')")
+}
+
+// walkStructGeneratesJSON reports whether the walk's structural encoding
+// of lt agrees with encoding/json: the payload-alone option form is only
+// valid when the struct has a generated MarshalJSON method, since the
+// reflective form of a skipped struct (anonymous, generic, embedded,
+// interface, or non-string-key map fields) keeps the option envelope.
+func walkStructGeneratesJSON(fl *fileLower, lt types2.Type) bool {
+	named, ok := types2.Unalias(lt).(*types2.Named)
+	if !ok || named.TypeArgs().Len() != 0 {
+		return false
+	}
+	if named.Obj() == nil || userDeclaresMethod(named, "MarshalJSON") {
+		return false
+	}
+	return fl != nil && fl.pkg != nil && fl.pkg.info != nil && fl.pkg.info.LogosStaticJSON[named]
 }
 
 func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
@@ -574,7 +591,7 @@ func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
 	return access, guards, len(guards) > 0
 }
 
-func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
+func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string, gen bool) []string {
 	access, guards, indirect := jsonFieldAccess(f, x)
 	fp := ""
 	if p != "" || indirect {
@@ -589,7 +606,16 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
 		"_logos_next = ','",
 		"_logos_buf = append(_logos_buf, `" + keyLiteral(f.name) + "`...)",
 	}
-	if f.quoted {
+	o := jsonOptionOf(jsonLowered(f.typ))
+	if gen && o != nil && !types2.LogosOptionIsBare(o.Elem) && !f.quoted && jsonOptionPayloadIsComposite(unaliasConstView(o.Elem)) && !hasMarshalMethods(f.typ) {
+		// A composite option field of a generated walked struct encodes
+		// its payload alone: none is null and a present value goes
+		// through the shared walk with the payload address, exactly
+		// like the equivalent pointer shape. Skipped structs (no
+		// generated method) and options nested inside containers keep
+		// the reflective envelope wire form.
+		stmts = append(stmts, e.directOptionFieldStmts(o.Elem, access)...)
+	} else if f.quoted {
 		stmts = append(stmts, e.quotedStmts(f.typ, access, fp)...)
 	} else {
 		stmts = append(stmts, e.valueStmts(f.typ, access, fp)...)
@@ -599,6 +625,19 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
 		stmts = ifLines(guards[i], stmts)
 	}
 	return stmts
+}
+
+// directOptionFieldStmts emits a composite option struct field: none
+// encodes as null and a present value encodes its payload alone through
+// the shared walk. The payload address is passed so pointer-receiver
+// payload methods dispatch exactly as they do for the equivalent *T
+// field. Options nested inside containers keep the reflective envelope
+// wire form through the ordinary option encoder.
+func (e *jsonEnc) directOptionFieldStmts(elem types2.Type, access string) []string {
+	payload := access + ".Value"
+	return ifElseLines("!"+access+".Present",
+		nullStmts(),
+		e.valueStmts(unaliasConstView(elem), payload, "&("+payload+")"))
 }
 
 func (e *jsonEnc) quotedStmts(t types2.Type, x, p string) []string {

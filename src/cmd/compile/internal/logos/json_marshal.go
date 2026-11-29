@@ -142,6 +142,17 @@ func (g *marshalGen) code(f *jsonField) fieldCode {
 	if f.opt != nil {
 		if _, ok := unionContainerOf(f.typ); !ok {
 			if _, ok := types2.LogosUnionMembers(unaliasConstView(f.opt)); !ok {
+				// A named option wrapper that declares its own JSON
+				// methods owns the wire format: encoding/json calls
+				// the outermost type's methods, so the synthesized
+				// payload path must not bypass them. Encode through
+				// the wrapper exactly like an ordinary named field.
+				if hasMarshalMethods(f.typ) {
+					if f.quoted {
+						return g.fallbackQuotedCode(f)
+					}
+					return g.fallbackCode(f)
+				}
 				return g.optionCode(f)
 			}
 		}
@@ -362,14 +373,23 @@ func (g *marshalGen) optionCode(f *jsonField) fieldCode {
 		c2.emit = ifElseLines(present, p.emit, n.emit)
 		return c2
 	}
+	if f.quoted && isExactNumber(unaliasConstView(f.opt)) {
+		return g.optionNumberQuotedCode(f, local, present)
+	}
 	b := fmt.Sprintf("_logos_b%d", f.pos)
 	e := fmt.Sprintf("_logos_e%d", f.pos)
+	// The payload copy in local is addressable, so take its address:
+	// encoding/json then sees the payload's pointer-receiver MarshalJSON
+	// and MarshalText methods, exactly as it does for the equivalent *T
+	// field. A bare Value would box a copy that only carries the value
+	// method set.
+	addr := "&" + value
 	var c fieldCode
 	c.pins = pins
 	if f.optional() {
 		p := f.presenceName()
 		c.pre = []string{p + " := " + present, "var " + b + " []byte"}
-		inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, value)}
+		inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, addr)}
 		check := ifLines(e+" != nil", []string{"return nil, " + e})
 		c.pre = append(c.pre, ifLines(p, append(inner, check...))...)
 		c.size = ifLines(p, []string{fmt.Sprintf("_logos_n += %d + len(%s)", g.litLen(f, ""), b)})
@@ -377,7 +397,7 @@ func (g *marshalGen) optionCode(f *jsonField) fieldCode {
 		return c
 	}
 	c.pre = []string{"var " + b + " []byte"}
-	inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, value)}
+	inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, addr)}
 	check := ifLines(e+" != nil", []string{"return nil, " + e})
 	c.pre = append(c.pre, ifLines(present, append(inner, check...))...)
 	nullSize := fmt.Sprintf("_logos_n += %d + 4", g.litLen(f, ""))
@@ -386,6 +406,40 @@ func (g *marshalGen) optionCode(f *jsonField) fieldCode {
 	payloadEmit := append(g.litStmts(f, ""), fmt.Sprintf("_logos_buf = append(_logos_buf, %s...)", b))
 	c.size = ifElseLines(present, []string{payloadSize}, []string{nullSize})
 	c.emit = ifElseLines(present, payloadEmit, nullEmit)
+	return c
+}
+
+// optionNumberQuotedCode encodes a present json.Number option payload
+// carrying the `,string` tag. The payload needs the same quoted-number
+// form as the equivalent *json.Number field: MarshalField renders the
+// bare number and the option's presence handling wraps it in quotes,
+// matching encoding/json's destring branch for Number.
+func (g *marshalGen) optionNumberQuotedCode(f *jsonField, local, present string) fieldCode {
+	value := "&" + local + ".Value"
+	b := fmt.Sprintf("_logos_b%d", f.pos)
+	e := fmt.Sprintf("_logos_e%d", f.pos)
+	quotedSize := fmt.Sprintf("_logos_n += %d + len(%s) + 1", g.litLen(f, `"`), b)
+	quotedEmit := append(g.litStmts(f, `"`), fmt.Sprintf("_logos_buf = append(_logos_buf, %s...)", b), `_logos_buf = append(_logos_buf, '"')`)
+	nullSize := fmt.Sprintf("_logos_n += %d + 4", g.litLen(f, ""))
+	nullEmit := append(g.litStmts(f, ""), `_logos_buf = append(_logos_buf, "null"...)`)
+	var c fieldCode
+	c.pins = []string{local + " := " + g.recv + "." + f.goName}
+	if f.optional() {
+		p := f.presenceName()
+		c.pre = []string{p + " := " + present, "var " + b + " []byte"}
+		inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, value)}
+		check := ifLines(e+" != nil", []string{"return nil, " + e})
+		c.pre = append(c.pre, ifLines(p, append(inner, check...))...)
+		c.size = ifLines(p, []string{quotedSize})
+		c.emit = ifLines(p, quotedEmit)
+		return c
+	}
+	c.pre = []string{"var " + b + " []byte"}
+	inner := []string{fmt.Sprintf("var %s error", e), fmt.Sprintf("%s, %s = %s.MarshalField(%s)", b, e, jsonAlias, value)}
+	check := ifLines(e+" != nil", []string{"return nil, " + e})
+	c.pre = append(c.pre, ifLines(present, append(inner, check...))...)
+	c.size = ifElseLines(present, []string{quotedSize}, []string{nullSize})
+	c.emit = ifElseLines(present, quotedEmit, nullEmit)
 	return c
 }
 
@@ -664,7 +718,15 @@ func (fl *fileLower) jsonEdgeOf(t types2.Type) jsonEdge {
 	if o := fl.nonBareOptionElem(t); o != nil {
 		if _, ok := unionContainerOf(t); !ok {
 			if _, ok := types2.LogosUnionMembers(unaliasConstView(o)); !ok {
-				return edgeLegacy
+				// Composite payloads (slices, arrays, maps, structs
+				// and interfaces) can reach back to the enclosing
+				// value, so they encode through the shared walk
+				// that tracks visits. Flat payloads stay on the
+				// legacy field encoder, which also keeps the
+				// quoted-number option path on its dedicated codec.
+				if !jsonOptionPayloadIsComposite(o) {
+					return edgeLegacy
+				}
 			}
 		}
 	}
@@ -708,6 +770,24 @@ func jsonEdgeCore(fl *fileLower, t types2.Type) types2.Type {
 	}
 }
 
+// jsonOptionPayloadIsComposite reports whether an option payload can reach
+// back to the enclosing value through slices, arrays, maps, structs or
+// interfaces. Such payloads must encode through the shared encoder walk
+// so visits are tracked; flat payloads (scalars, including json.Number,
+// which keeps its dedicated quoted codec) stay on the legacy field
+// encoder.
+func jsonOptionPayloadIsComposite(elem types2.Type) bool {
+	t := unaliasConstView(elem)
+	if named, ok := t.(*types2.Named); ok {
+		t = unaliasConstView(named.Underlying())
+	}
+	switch t.(type) {
+	case *types2.Slice, *types2.Array, *types2.Map, *types2.Struct, *types2.Interface:
+		return true
+	}
+	return false
+}
+
 func (fl *fileLower) planJSONWalk(js *jsonStruct, rootNamed *types2.Named) *jsonWalkPlan {
 	plan := &jsonWalkPlan{
 		edges:       make(map[*jsonField]jsonEdge),
@@ -743,10 +823,53 @@ func (fl *fileLower) planEdgeCall(plan *jsonWalkPlan, f *jsonField, e jsonEdge) 
 		return call
 	}
 	enc := &jsonEnc{fl: fl, plan: plan}
+	// A direct composite option field encodes its payload alone with
+	// the shared walk: presence is checked at the edge and the payload
+	// encoder tracks visits, so a self-referential value reports a
+	// cycle exactly like the equivalent pointer shape. Options nested
+	// inside containers keep the reflective envelope wire form, which
+	// the walk preserves through the ordinary option encoder below.
+	if o := fl.nonBareOptionElem(f.typ); o != nil && !f.quoted {
+		if _, ok := unionContainerOf(f.typ); !ok {
+			if _, ok := types2.LogosUnionMembers(unaliasConstView(o)); !ok {
+				if hasMarshalMethods(f.typ) {
+					return enc.freshCall(f.typ, f.local())
+				}
+				if jsonOptionPayloadIsComposite(o) {
+					return fl.directOptionPayloadCall(plan, f, o)
+				}
+			}
+		}
+	}
 	if f.quoted {
 		return enc.quotedCall(f.typ, f.local())
 	}
 	return enc.freshCall(f.typ, f.local())
+}
+
+// directOptionPayloadCall emits the edge call for a direct composite
+// option field: none encodes as null, and a present value encodes its
+// payload alone through the shared walk. The payload address is passed
+// so pointer-receiver payload methods dispatch exactly as they do for
+// the equivalent *T field. When the payload has no walk encoder, it
+// falls back to a fresh MarshalField of the addressed payload, the
+// legacy field behavior.
+func (fl *fileLower) directOptionPayloadCall(plan *jsonWalkPlan, f *jsonField, elem types2.Type) string {
+	local := f.local()
+	payload := local + ".Value"
+	enc := &jsonEnc{fl: fl, plan: plan}
+	if name, ok := enc.encoder(jsonLowered(elem), encAddr); ok {
+		body := []string{
+			"if !" + local + ".Present { return []byte(\"null\"), nil }",
+			"return " + name + "(nil, &(" + payload + "), _logos_s)",
+		}
+		return "func() ([]byte, error) {\n" + strings.Join(indentLines(body), "\n") + "\n}()"
+	}
+	body := []string{
+		"if !" + local + ".Present { return []byte(\"null\"), nil }",
+		"return " + jsonAlias + ".MarshalField(&(" + payload + "))",
+	}
+	return "func() ([]byte, error) {\n" + strings.Join(indentLines(body), "\n") + "\n}()"
 }
 
 func (fl *fileLower) helperEdgeCall(plan *jsonWalkPlan, f *jsonField, e jsonEdge) string {

@@ -306,11 +306,16 @@ func (js *jsonStruct) valueLines(f *jsonField) []string {
 		if uc, ok := unionContainerOf(f.typ); ok {
 			return js.unionContainerLines(f, uc, field)
 		}
-		if f.opt != nil {
+		if f.opt != nil && !hasUnmarshalMethods(f.typ) {
 			if _, ok := types2.LogosUnionMembers(unaliasConstView(f.opt)); !ok {
 				return js.optionLines(f, field)
 			}
 		}
+		// A named option wrapper that declares its own JSON methods
+		// owns the wire format: decoding runs the wrapper's methods
+		// through the ordinary fallback below, exactly like an
+		// ordinary named field, instead of the synthesized payload
+		// path above.
 		if f.quoted {
 			if isExactNumber(f.typ) {
 				return []string{fmt.Sprintf("%s.FallbackQ(&_logos_s, &%s)", jsonAlias, field)}
@@ -878,18 +883,28 @@ func (f *jsonField) pointerLines(field string) []string {
 	return lines
 }
 func (js *jsonStruct) optionLines(f *jsonField, field string) []string {
+	// A null payload clears the whole option, not just its presence:
+	// the payload is zeroed so a reused destination cannot merge the
+	// next present value into a stale struct. The equivalent *T field
+	// starts from a freshly allocated zero value after a nil.
 	elem := unaliasConstView(f.opt)
 	if kind, ok := scalarOf(elem); ok {
 		c := scalarCodec{kind: kind, quoted: f.quoted}
 		fill := []string{fmt.Sprintf("%s(&_logos_s, &%s.Value)", c.decodeFn(), field), field + ".Present = true"}
-		absent := []string{field + ".Present = false"}
+		absent := []string{fmt.Sprintf("%s.Zero(&%s.Value)", jsonAlias, field), field + ".Present = false"}
 		lines := ifElseLines("_logos_s.Null()", absent, fill)
 		if f.quoted {
 			return ifElseLines("_logos_s.QuotedNull()", absent, lines)
 		}
 		return lines
 	}
-	absent := []string{field + ".Present = false"}
+	if f.quoted && isExactNumber(elem) {
+		fill := []string{fmt.Sprintf("%s.FallbackQ(&_logos_s, &%s.Value)", jsonAlias, field), field + ".Present = true"}
+		absent := []string{fmt.Sprintf("%s.Zero(&%s.Value)", jsonAlias, field), field + ".Present = false"}
+		lines := ifElseLines("_logos_s.Null()", absent, fill)
+		return ifElseLines("_logos_s.QuotedNull()", absent, lines)
+	}
+	absent := []string{fmt.Sprintf("%s.Zero(&%s.Value)", jsonAlias, field), field + ".Present = false"}
 	fill := []string{fmt.Sprintf("_logos_s.Fallback(&%s.Value)", field), field + ".Present = true"}
 	return ifElseLines("_logos_s.Null()", absent, fill)
 }

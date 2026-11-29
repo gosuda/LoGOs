@@ -797,6 +797,13 @@ func isQuotableForString(t types2.Type, shape jsonShape) bool {
 		if _, ok := scalarOf(elem); ok {
 			return true
 		}
+		// encoding/json.Number is not a scalar for the fast path: it
+		// needs the quoted-number codec, but a `,string` option field
+		// must still honor the tag exactly like the equivalent
+		// *json.Number field.
+		if isExactNumber(elem) {
+			return true
+		}
 	}
 	_, ok := fallbackScalarKind(t)
 	return ok
