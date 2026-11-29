@@ -1525,7 +1525,10 @@ func (p *logosEFPass) dropMayFor(st *logosEFState, errKey logosEFKey, rewritten 
 // errKey. The inventory pairing a seed carries is then the only one any
 // later statement can establish: a plain write of either side, or a store
 // with a different error, fails the counts and keeps the read unproven,
-// so an intervening overwrite still invalidates the proof.
+// so an intervening overwrite still invalidates the proof. Pairings are
+// matched by the assignment that wrote them, not by count alone: one call
+// assigning the same result twice still pairs it, so a separate reset of
+// the error can no longer balance the duplicate.
 func (p *logosEFPass) futurePairClean(k, errKey logosEFKey) bool {
 	if p.assigns == nil {
 		p.collectAssigns()
@@ -1533,14 +1536,24 @@ func (p *logosEFPass) futurePairClean(k, errKey logosEFKey) bool {
 	if len(p.assigns[k]) != len(p.storePos[k]) {
 		return false
 	}
+	if len(p.pairSrc[k]) != len(p.storeErrKey[k]) {
+		return false
+	}
 	paired := 0
-	for _, ek := range p.storeErrKey[k] {
+	pairing := make(map[syntax.Node]bool)
+	for i, ek := range p.storeErrKey[k] {
 		if ek == errKey {
 			paired++
+			pairing[p.pairSrc[k][i]] = true
 		}
 	}
 	if len(p.assigns[errKey]) != paired {
 		return false
+	}
+	for _, src := range p.writeSrc[errKey] {
+		if !pairing[src] {
+			return false
+		}
 	}
 	for k2, eks := range p.storeErrKey {
 		if k2 == k {
@@ -2378,6 +2391,8 @@ type logosEFPass struct {
 	storeErrKey map[logosEFKey][]logosEFKey
 	sliced      map[logosEFKey]bool
 	storePos    map[logosEFKey][]syntax.Pos
+	writeSrc    map[logosEFKey][]syntax.Node
+	pairSrc     map[logosEFKey][]syntax.Node
 	inLoop      map[logosEFKey]bool
 	loopFresh   map[*syntax.ForStmt]map[*Var]bool
 	loopMaybe   map[*syntax.ForStmt]map[*Var]bool
@@ -2722,12 +2737,14 @@ func (p *logosEFPass) collectAssigns() {
 	p.storeErrKey = make(map[logosEFKey][]logosEFKey)
 	p.sliced = make(map[logosEFKey]bool)
 	p.storePos = make(map[logosEFKey][]syntax.Pos)
+	p.writeSrc = make(map[logosEFKey][]syntax.Node)
+	p.pairSrc = make(map[logosEFKey][]syntax.Node)
 	p.inLoop = make(map[logosEFKey]bool)
 	p.loopFresh = make(map[*syntax.ForStmt]map[*Var]bool)
 	p.loopMaybe = make(map[*syntax.ForStmt]map[*Var]bool)
 	p.loopTuple = make(map[*syntax.ForStmt]map[logosEFKey]bool)
 	p.reenter = make(map[*syntax.ForStmt]bool)
-	mark := func(lhs []syntax.Expr, rhs syntax.Expr) {
+	mark := func(src syntax.Node, lhs []syntax.Expr, rhs syntax.Expr) {
 		errV, keys := p.tuple(lhs, rhs)
 		if errV == nil {
 			// A LoGOs call whose trailing error is discarded still writes
@@ -2750,6 +2767,7 @@ func (p *logosEFPass) collectAssigns() {
 						p.storePos[k] = append(p.storePos[k], e.Pos())
 						p.storeErr[k] = append(p.storeErr[k], nil)
 						p.storeErrKey[k] = append(p.storeErrKey[k], errKey)
+						p.pairSrc[k] = append(p.pairSrc[k], src)
 					}
 				}
 			}
@@ -2762,9 +2780,10 @@ func (p *logosEFPass) collectAssigns() {
 			p.storePos[k] = append(p.storePos[k], p.logosEFDestPos(lhs, k))
 			p.storeErr[k] = append(p.storeErr[k], errV)
 			p.storeErrKey[k] = append(p.storeErrKey[k], logosEFKey{})
+			p.pairSrc[k] = append(p.pairSrc[k], src)
 		}
 	}
-	note := func(lhs []syntax.Expr, rhs []syntax.Expr, plain bool) {
+	note := func(src syntax.Node, lhs []syntax.Expr, rhs []syntax.Expr, plain bool) {
 		for i, l := range lhs {
 			var r syntax.Expr
 			if plain && len(lhs) == len(rhs) {
@@ -2775,6 +2794,7 @@ func (p *logosEFPass) collectAssigns() {
 				continue
 			}
 			p.assigns[k] = append(p.assigns[k], r)
+			p.writeSrc[k] = append(p.writeSrc[k], src)
 			if id, isName := syntax.Unparen(l).(*syntax.Name); isName && p.check.Defs[id] == k.root {
 				p.initialized[k.root] = true
 				p.declared[k.root] = true
@@ -2786,11 +2806,11 @@ func (p *logosEFPass) collectAssigns() {
 		case *syntax.AssignStmt:
 			lhs := syntax.UnpackListExpr(n.Lhs)
 			rhs := syntax.UnpackListExpr(n.Rhs)
-			note(lhs, rhs, n.Op == 0 || n.Op == syntax.Def)
+			note(n, lhs, rhs, n.Op == 0 || n.Op == syntax.Def)
 		case *syntax.VarDecl:
 			if n.Values != nil {
 				names := logosEFNames(n)
-				note(names, syntax.UnpackListExpr(n.Values), true)
+				note(n, names, syntax.UnpackListExpr(n.Values), true)
 				break
 			}
 			// A declaration without values declares the names in this
@@ -2804,7 +2824,7 @@ func (p *logosEFPass) collectAssigns() {
 				}
 			}
 		case *syntax.RangeClause:
-			note(syntax.UnpackListExpr(n.Lhs), nil, false)
+			note(n, syntax.UnpackListExpr(n.Lhs), nil, false)
 		case *syntax.SliceExpr:
 			if k, ok := p.rawKey(n.X); ok {
 				p.sliced[k] = true
@@ -2837,11 +2857,11 @@ func (p *logosEFPass) collectAssigns() {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
 			if (n.Op == 0 || n.Op == syntax.Def) && len(syntax.UnpackListExpr(n.Rhs)) == 1 {
-				mark(syntax.UnpackListExpr(n.Lhs), syntax.UnpackListExpr(n.Rhs)[0])
+				mark(n, syntax.UnpackListExpr(n.Lhs), syntax.UnpackListExpr(n.Rhs)[0])
 			}
 		case *syntax.VarDecl:
 			if n.Values != nil {
-				mark(logosEFNames(n), n.Values)
+				mark(n, logosEFNames(n), n.Values)
 			}
 		}
 		return true

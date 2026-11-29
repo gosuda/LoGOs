@@ -1,0 +1,74 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+type heldPairDup1129 struct {
+	stats int
+	err   error
+}
+
+func fetchHeldPairDup1129() (int, error) { return 1, nil }
+
+func fetchTwoPairDup1129() (int, int, error) { return 1, 2, nil }
+
+func usePairDup1129(v int) {}
+
+// Duplicate tuple targets must not balance a separate error reset: the
+// one call pairs n with h.err once, while the reset writes h.err without
+// pairing it, so the deferred read stays unchecked.
+func probePairDup1129Reset() {
+	h := heldPairDup1129{}
+	var n int
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairDup1129(n /* ERROR "read of n before h.err is checked" */)
+			}
+		}()
+		n, n, h.err = fetchTwoPairDup1129()
+		h.err = nil
+	}()
+}
+
+// The reviewer's shape: a top-level defer reads n under h.err, then the
+// duplicate-target store and the separate reset run. The inventory counts
+// two pairings from the one call that balance the reset.
+func probePairDup1129TopReset() {
+	h := heldPairDup1129{}
+	var n int
+	defer func() {
+		if h.err == nil {
+			usePairDup1129(n /* ERROR "read of n before h.err is checked" */)
+		}
+	}()
+	n, n, h.err = fetchTwoPairDup1129()
+	h.err = nil
+}
+
+// A single pairing with no reset still proves the deferred read.
+func probePairDup1129SingleStaysSilent() {
+	h := heldPairDup1129{}
+	var n int
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairDup1129(n)
+			}
+		}()
+		n, h.err = fetchHeldPairDup1129()
+	}()
+}
+
+// A top-level single pairing still proves the deferred read.
+func probePairDup1129TopSingleStaysSilent() {
+	h := heldPairDup1129{}
+	var n int
+	defer func() {
+		if h.err == nil {
+			usePairDup1129(n)
+		}
+	}()
+	n, h.err = fetchHeldPairDup1129()
+}
