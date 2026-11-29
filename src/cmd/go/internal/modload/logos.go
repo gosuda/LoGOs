@@ -150,8 +150,16 @@ func memberSubPattern(ld *Loader, pre, suffix, mr, absDir string) (string, bool)
 		base += "/" + rest
 	}
 	// Clean the built pattern: a trailing slash in the argument must not
-	// survive into the matcher, whose names never carry one.
-	return filepath.ToSlash(filepath.Clean(base + "/..." + suffix)), true
+	// survive into the matcher, whose names never carry one. The
+	// wildcard keeps the shape of the original prefix: when ... starts
+	// inside a path component, the member pattern ends in ... so it
+	// still matches cmdtool for ./cmd..., instead of narrowing to
+	// cmd/... .
+	wild := "..."
+	if strings.HasSuffix(pre, "/") {
+		wild = "/..."
+	}
+	return filepath.ToSlash(filepath.Clean(base + wild + suffix)), true
 }
 
 // modulePathForRoot reports the main-module path whose root is mr, or "".
