@@ -365,14 +365,35 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 	// A direct comptime-method call keeps its selector: forming the
 	// method value would name the retired shape method. The receiver is
 	// captured instead, and the fresh check of the reduced body assigns
-	// the kept call its site key as usual. A value receiver on a pointer
-	// binds the dereference at the parent, so the goroutine sees the
-	// value the go statement saw; a pointer method keeps the pointer.
+	// the kept call its site key as usual. A value receiver binds the
+	// dereference at the parent, so the goroutine sees the value the go
+	// statement saw; a pointer receiver on an addressable value binds
+	// the address, so the method mutates the caller instead of a copy.
+	// A promoted receiver captures the embedded field that declares the
+	// method, not a copy of the wrapper the finish pass would project
+	// inside the goroutine.
 	if mc, ok := ctWalkerGoMethod(w.fl, call); ok {
 		tmp := w.nextFun()
 		value, steps := w.checkedOperand(mc.recv, nil)
-		if ctWalkerGoDeref(w.fl, mc) {
+		effType := w.fl.pkg.info.TypeOf(mc.recv)
+		if fields, eff, ok := ctGroupRecvFields(effType, mc.sel, w.fl.pkg.info, mc.origin); ok {
+			r := syntax.Expr(value)
+			for _, f := range fields {
+				r = selOf(value.Pos(), r, f)
+			}
+			value = r
+			effType = eff
+		}
+		switch ctWalkerRecvAdjust(mc, effType) {
+		case -1:
 			value = at(&syntax.Operation{Op: syntax.Mul, X: value}, value.Pos())
+		case 1:
+			// Anything but an addressable value keeps the copy, so the
+			// fresh check reports the invalid call instead of the
+			// lowering minting an untakable address.
+			if ctTupleAddressable(w.fl.pkg.info, mc.recv) {
+				value = addrOf(value.Pos(), value)
+			}
 		}
 		pre = append(steps, defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{value}))
 		mc.sel.X = nameOf(pos, tmp)

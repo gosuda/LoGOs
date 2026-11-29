@@ -69,25 +69,63 @@ func ctWalkerGoMethod(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, boo
 	return mc, true
 }
 
-// ctWalkerGoDeref reports whether the instance takes a value receiver
-// while the call passes a pointer: the parent then binds the dereference
-// so the goroutine sees the value the go statement saw. The origin
-// receiver still holds type parameters here, so only pointer-ness is
-// compared, not identity. A pointer method keeps the pointer.
-func ctWalkerGoDeref(fl *fileLower, mc ctMethodCallee) bool {
+// ctGroupRecvFields projects a promoted comptime-method receiver to the
+// embedded field path that declares the method: the field names from the
+// wrapper to the effective receiver, and the effective receiver type. It
+// reports false when the call is not promoted, so callers use the
+// receiver as written.
+func ctGroupRecvFields(recvType types2.Type, sel *syntax.SelectorExpr, info *types2.Info, origin *types2.Func) (fields []string, eff types2.Type, ok bool) {
+	s, ok := info.Selections[sel]
+	if !ok || s == nil {
+		return nil, nil, false
+	}
+	eff, path, ok := types2.LogosCtPromotedRecv(recvType, s, origin)
+	if !ok || eff == nil {
+		return nil, nil, false
+	}
+	cur := recvType
+	for _, fi := range path {
+		curUn := types2.Unalias(cur)
+		if ptr, ok := curUn.(*types2.Pointer); ok {
+			curUn = types2.Unalias(ptr.Elem())
+		}
+		if named, ok := curUn.(*types2.Named); ok {
+			curUn = named.Underlying()
+		}
+		st, ok := curUn.(*types2.Struct)
+		if !ok || fi < 0 || fi >= st.NumFields() {
+			return nil, nil, false
+		}
+		fields = append(fields, st.Field(fi).Name())
+		cur = st.Field(fi).Type()
+	}
+	return fields, eff, true
+}
+
+// ctWalkerRecvAdjust reports how a group child in a reduced instance body
+// must capture the receiver of a direct comptime-method call: -1 binds
+// the dereference for a value receiver called through a pointer, 1 binds
+// the address for a pointer receiver called on an addressable value, and
+// 0 copies the receiver as is. The origin receiver still holds type
+// parameters here, so only pointer-ness is compared, not identity.
+func ctWalkerRecvAdjust(mc ctMethodCallee, effType types2.Type) int {
+	if effType == nil {
+		return 0
+	}
 	recv := mc.origin.Signature().Recv()
 	if recv == nil {
-		return false
+		return 0
 	}
-	if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
-		return false
+	_, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer)
+	_, gotPtr := types2.Unalias(effType).(*types2.Pointer)
+	switch {
+	case !wantPtr && gotPtr:
+		return -1
+	case wantPtr && !gotPtr:
+		return 1
+	default:
+		return 0
 	}
-	got := fl.pkg.info.TypeOf(mc.recv)
-	if got == nil {
-		return false
-	}
-	_, havePtr := types2.Unalias(got).(*types2.Pointer)
-	return havePtr
 }
 
 // ctMethodRecvSpan is the source span of the receiver of a direct
@@ -144,32 +182,62 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	// A value-receiver method copies its receiver when the go statement
 	// runs, so the capture copies a pointer receiver at the parent: a
 	// later mutation must not leak into the goroutine. A pointer method
-	// keeps the pointer, and the finish pass adjusts the instance call
-	// for the addressable temporary. Take the receiver kind from the
-	// instance signature against the checked receiver type.
+	// on an addressable value captures the address at the parent:
+	// capturing the value and taking the address of the temporary would
+	// mutate a copy instead of the caller's variable. A promoted
+	// receiver captures the embedded field that declares the method,
+	// not a copy of the wrapper the finish pass would project inside
+	// the goroutine. Take the receiver kind from the instance
+	// signature against the checked receiver type.
 	recvType := info.TypeOf(recv)
+	bindRecv := syntax.Expr(recv)
 	bindType := recvType
-	recvBind := syntax.Expr(recv)
-	deref := false
-	if rec := ctInstByID(info, mc.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
-		if ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), recvType) < 0 {
-			recvBind = at(&syntax.Operation{Op: syntax.Mul, X: recv}, recv.Pos())
-			if ptr, ok := types2.Unalias(recvType).(*types2.Pointer); ok {
-				bindType = types2.Unalias(ptr.Elem())
-			}
-			deref = true
+	operandSuffix := ""
+	if fields, eff, ok := ctGroupRecvFields(recvType, mc.sel, info, mc.origin); ok {
+		r := syntax.Expr(recv)
+		for _, f := range fields {
+			r = selOf(recv.Pos(), r, f)
+		}
+		bindRecv = r
+		bindType = eff
+		operandSuffix = "." + strings.Join(fields, ".")
+	}
+	adjust := 0
+	if rec := ctInstByID(info, mc.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && bindType != nil {
+		adjust = ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), bindType)
+	}
+	bindPrefix := ""
+	switch {
+	case adjust < 0:
+		bindPrefix = "*"
+		if ptr, ok := types2.Unalias(bindType).(*types2.Pointer); ok {
+			bindType = types2.Unalias(ptr.Elem())
+		}
+	case adjust > 0:
+		// Anything but an addressable value keeps today's shape, so
+		// the checker reports the invalid call instead of the
+		// lowering minting an untakable address.
+		if ctTupleAddressable(info, recv) {
+			bindPrefix = "&"
+			bindType = types2.NewPointer(bindType)
 		}
 	}
 	var native []syntax.Stmt
 	var text strings.Builder
-	if deref {
+	if bindPrefix != "" || operandSuffix != "" {
 		// The moved copy would spell the bare receiver, so bind the
-		// dereference explicitly: the temporary replaces the receiver
-		// range with the copied value in the ejected text.
+		// adjusted projection explicitly: the temporary replaces the
+		// receiver range with the captured value in the ejected text.
+		bindRHS := bindRecv
+		if bindPrefix == "*" {
+			bindRHS = at(&syntax.Operation{Op: syntax.Mul, X: bindRecv}, bindRecv.Pos())
+		} else if bindPrefix == "&" {
+			bindRHS = addrOf(bindRecv.Pos(), bindRecv)
+		}
 		fl.add(rspan.start, rspan.end, recvTemp)
 		head, tail := fl.drainBoundaries(rspan)
-		text.WriteString(recvTemp + " := " + head.s + "*" + fl.ejectMethodOperand(recv, sites, ctx) + tail.s + "; ")
-		native = append(native, defineOf(pos, []syntax.Expr{nameOf(syntax.StartPos(recv), recvTemp)}, []syntax.Expr{recvBind}))
+		text.WriteString(recvTemp + " := " + head.s + bindPrefix + fl.ejectMethodOperand(recv, sites, ctx) + operandSuffix + tail.s + "; ")
+		native = append(native, defineOf(pos, []syntax.Expr{nameOf(syntax.StartPos(recv), recvTemp)}, []syntax.Expr{bindRHS}))
 	} else {
 		mark := fl.moveRegion(rspan, recvTemp)
 		head, tail := fl.drainBoundaries(rspan)
