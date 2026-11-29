@@ -8,6 +8,12 @@ import "flag"
 
 var LogosEject string
 
+// LogosEjectVerify runs the eject portability verifier on packages
+// compiled with -logos.eject. Emission alone (logos list -export
+// -compiled) lowers without requiring upstream portability, so only
+// logos eject and logos build --emit-go set this flag.
+var LogosEjectVerify bool
+
 // LogosEjectCheck runs only the eject portability verifier, without
 // emitting ejected sources. Plain Go packages in the ejected module
 // get this flag so a fork-only selector fails the export before any
@@ -59,6 +65,7 @@ func logosRegisterFlags() {
 	flag.BoolVar(&LogosAllocFacts, "logos.allocfacts", false, "record per-function heap allocations and write AllocFree facts")
 	flag.BoolVar(&LogosGoFacts, "logos.gofacts", false, "record per-parameter mutation facts for Go packages")
 	flag.StringVar(&LogosEject, "logos.eject", "", "write ejected Go sources to `directory`")
+	flag.BoolVar(&LogosEjectVerify, "logos.eject_verify", false, "verify ejected portability for -logos.eject output")
 	flag.BoolVar(&LogosEjectCheck, "logos.eject_check", false, "verify ejected portability without emitting sources")
 	flag.BoolVar(&LogosEjectCheckPortability, "logos.eject_check_portability", false, "verify ejected portability without the rewrite-ambiguity refusal")
 	flag.BoolVar(&LogosCgoEject, "logos.cgoeject", false, "check and eject original cgo sources without emitting an object")

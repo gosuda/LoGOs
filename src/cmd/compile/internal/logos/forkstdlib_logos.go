@@ -23,7 +23,10 @@ import (
 // fork-only standard-library APIs, so without this check logos eject
 // would report success for output that upstream Go rejects. Each miss is
 // reported at its source location; the staging build failure makes logos
-// eject exit nonzero before it writes any output.
+// eject exit nonzero before it writes any output. Verification runs only
+// when the eject verify flag is set (logos eject and logos build
+// --emit-go); lowered listing emission (logos list -export -compiled)
+// skips it, so code logos build accepts always lists.
 // VerifyEjectStdlib reports fork-only standard-library selectors in the main
 // files. Call before lowering: the unlowered tree still holds every call
 // site, including go-group children that lowering desugars away. After
@@ -46,7 +49,7 @@ func VerifyEjectStdlibPrepared(pkg *types2.Package, info *types2.Info, files []*
 }
 
 func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.File, preparedOnly bool) {
-	if base.LogosEject == "" && !base.LogosEjectCheck && !base.LogosEjectCheckPortability {
+	if !base.LogosEjectVerify && !base.LogosEjectCheck && !base.LogosEjectCheckPortability {
 		return
 	}
 	if preparedOnly {

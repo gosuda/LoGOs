@@ -39,6 +39,9 @@ func init() {
 }
 
 func logosArmCompiled() {
+	// Listing lowers LoGOs sources for export data, but verification
+	// stays off: code logos build accepts must list even when logos
+	// eject would refuse it as fork-only (SPEC T-0.3).
 	if !cfg.Logos || !*listCompiled {
 		return
 	}
@@ -51,7 +54,7 @@ func logosArmCompiled() {
 		load.DisarmLogosEject()
 		os.RemoveAll(dir)
 	})
-	load.ArmLogosEject(dir)
+	load.ArmLogosEject(dir, false)
 }
 
 func logosListPackage(p *load.Package) any {
