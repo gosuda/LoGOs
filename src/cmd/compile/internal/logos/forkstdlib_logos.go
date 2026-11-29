@@ -82,6 +82,9 @@ func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.F
 		if !isExportedName(obj.Name()) {
 			return
 		}
+		if isUnexportedMethod(obj) {
+			return
+		}
 		p := obj.Pkg()
 		if p == nil || p.Path() == pkg.Path() {
 			return
@@ -135,6 +138,35 @@ func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.F
 		}
 		verify(rec.Info, roots, !pkgRewritable && !recRefsNetHTTP(rec.Info))
 	}
+}
+
+// isUnexportedMethod reports whether obj is a method declared on an
+// unexported receiver type. The api files omit such methods even when
+// an exported value exposes them (for example http.NoBody.WriteTo),
+// and upstream Go accepts the call, so a missing inventory row cannot
+// prove a fork-only use.
+func isUnexportedMethod(obj types2.Object) bool {
+	fn, ok := obj.(*types2.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	recv := sig.Recv().Type()
+	for {
+		ptr, ok := recv.(*types2.Pointer)
+		if !ok {
+			break
+		}
+		recv = ptr.Elem()
+	}
+	named, ok := types2.Unalias(recv).(*types2.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	return !isExportedName(named.Obj().Name())
 }
 
 // mappedEjectStdlibCalls identifies exact call sites with an existing
