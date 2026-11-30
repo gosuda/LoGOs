@@ -69,3 +69,55 @@ func probePairCb1129UnrelatedStaysSilent() {
 		}()
 	}()
 }
+
+// A later callback observes the earlier callbacks' stores: the writer
+// callback's unchecked store reaches the reader callback the deferred
+// body invokes after it, so the reader's unguarded read fails.
+func probePairCb1129WriterReaderReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write, read func()) {
+			write()
+			read()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		}, func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+
+// Argument order must not decide: a reader listed before the writer
+// still observes the writer's store when the body invokes the writer
+// first, so its unguarded read fails.
+func probePairCb1129ReaderFirstReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(read, write func()) {
+			write()
+			read()
+		}(func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		}, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+}
+
+// A callback that reads before its own unchecked store stays silent:
+// its own exit is not part of its input, and a sibling's plain store
+// carries no unchecked mark.
+func probePairCb1129OwnReadStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(a, b func()) {
+			a()
+			b()
+		}(func() {
+			usePairCb1129(h.stats)
+			h.stats, _ = fetchHeldPairCb1129()
+		}, func() {
+			h.stats = 0
+		})
+	}()
+}

@@ -128,11 +128,40 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	seeded := p.seedCleanupReads(call.lit, st)
 	p.inCleanup++
 	out := p.inlineFuncLit(call.lit, seeded)
-	for _, a := range call.args {
-		// A callback runs when the cleanup body invokes it, so it
-		// observes the cleanup entry: join its invocation with the
-		// body's own exit.
-		out = logosEFJoin(out, p.runStashed(a, seeded))
+	// A callback runs when the cleanup body invokes it, so it
+	// observes the cleanup entry: join its invocation with the
+	// body's own exit.
+	var exits []*logosEFState
+	if len(call.args) > 1 {
+		exits = make([]*logosEFState, len(call.args))
+	}
+	for i, a := range call.args {
+		cb := p.runStashed(a, seeded)
+		if exits != nil {
+			exits[i] = cb
+		}
+		out = logosEFJoin(out, cb)
+	}
+	if exits != nil {
+		// A later callback additionally observes the earlier
+		// callbacks' stores, as the previously sequential argument
+		// analysis did, and argument order must not decide: check
+		// each callback with every other callback's effects
+		// visible, so a writer's unchecked store reaches a reader
+		// the body invokes after it even when the reader is listed
+		// first. Each callback's own exit stays out of its input,
+		// so a callback that reads before it writes stays silent.
+		// Re-analysis cannot double-report: reads dedupe per
+		// position.
+		for i, a := range call.args {
+			others := seeded
+			for j, e := range exits {
+				if j != i {
+					others = logosEFJoin(others, e)
+				}
+			}
+			out = logosEFJoin(out, p.runStashed(a, others))
+		}
 	}
 	p.inCleanup--
 	out = p.dropCleanupSeeds(st, seeded, out)
