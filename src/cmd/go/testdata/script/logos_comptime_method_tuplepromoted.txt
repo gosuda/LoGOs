@@ -1,0 +1,73 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^107$'
+stdout '^100 100$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/methodtuplepromoted
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Box[T any] struct {
+	V int
+}
+
+func (b *Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	seen = append(seen, b.V)
+	b.V += x + y + n
+	return b.V
+}
+
+type Outer struct {
+	*Box[Pair]
+}
+
+var outer = &Outer{Box: &Box[Pair]{V: 1}}
+
+var seen []int
+
+func pair() (int, int) {
+	outer.Box = &Box[Pair]{V: 100}
+	return 2, 3
+}
+
+func main() {
+	defer func() {
+		fmt.Println(seen[0], seen[1])
+	}()
+	fmt.Println(outer.Add(pair()))
+	outer.Box = &Box[Pair]{V: 1}
+	defer outer.Add(pair())
+}

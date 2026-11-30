@@ -6,6 +6,8 @@ package eject
 
 import (
 	"encoding/json"
+	"go/parser"
+	"go/token"
 	"internal/testenv"
 	"io/fs"
 	"os"
@@ -1034,6 +1036,195 @@ func TestSupportCopyKeepsExplicitMethodOverEmbeddedServer(t *testing.T) {
 	}
 	if !strings.Contains(got, "h.EnableHTTP2ExtendedConnect()") {
 		t.Errorf("explicit user method call did not survive:\n%s", got)
+	}
+}
+
+// A method in a sibling file the export build does not select must not
+// shadow a genuine server call: the Windows-only method is absent from
+// the Linux export, so the call still delegates to the guard.
+func TestSupportCopyRewritesCallShadowedOnlyByInactiveSibling(t *testing.T) {
+	// The fixture names a Linux call file and a Windows-only shadow:
+	// pin the export build to Linux so the test selects the same
+	// siblings on every host.
+	variantTagTestContext(t)
+	src := t.TempDir()
+	pkg := filepath.Join(src, "logos", "ejecttestinactiveshadow")
+	if err := os.MkdirAll(pkg, 0777); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"holder.go":         "package ejecttestinactiveshadow\n\nimport \"net/http\"\n\ntype Holder struct {\n\t*http.Server\n}\n",
+		"holder_windows.go": "package ejecttestinactiveshadow\n\nfunc (h *Holder) EnableHTTP2ExtendedConnect() {}\n",
+		"call_linux.go":     "package ejecttestinactiveshadow\n\nimport \"net/http\"\n\nvar _ = http.Get\n\nfunc Enable(h Holder) {\n\th.EnableHTTP2ExtendedConnect()\n}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(pkg, name), []byte(source), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Errorf("close support root: %v", err)
+		}
+	}()
+	c := supportCopy{
+		src:          root,
+		srcDir:       src,
+		staging:      t.TempDir(),
+		dst:          t.TempDir(),
+		destinations: map[string]string{},
+		written:      map[string]string{},
+	}
+	p := supportSourcePackage{src: "logos/ejecttestinactiveshadow", dst: "rt/logos/ejecttestinactiveshadow"}
+	if _, _, err := c.copyPackageGo(p, "call_linux.go", map[string]bool{}); err != nil {
+		t.Fatalf("copyPackageGo: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(c.dst, "rt", "logos", "ejecttestinactiveshadow", "call_linux.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if strings.Contains(got, "h.EnableHTTP2ExtendedConnect()") {
+		t.Errorf("inactive sibling method blocked the rewrite of a genuine server call:\n%s", got)
+	}
+	if !strings.Contains(got, "RequireExtendedConnect") {
+		t.Errorf("support copy missing guard delegation for the genuine server call:\n%s", got)
+	}
+}
+
+// A Windows-only server declaration must resolve for a Windows-only
+// caller even when the export runs on Linux: siblings resolve under the
+// rewritten file's variant, not the host build. The Windows server is
+// invisible to the Linux export, so the call aborts as ambiguous
+// without variant-aware resolution.
+func TestSupportCopyResolvesSiblingInRewrittenFileVariant(t *testing.T) {
+	// The fixture names a Windows call file and a Windows-only server:
+	// pin the export build to Linux so the test selects the same
+	// siblings on every host.
+	variantTagTestContext(t)
+	src := t.TempDir()
+	pkg := filepath.Join(src, "logos", "ejecttestcallvariant")
+	if err := os.MkdirAll(pkg, 0777); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"server_windows.go": "package ejecttestcallvariant\n\nimport \"net/http\"\n\nvar srv *http.Server\n",
+		"call_windows.go":   "package ejecttestcallvariant\n\nimport \"net/http\"\n\nvar _ = http.Get\n\nfunc Enable() {\n\tsrv.EnableHTTP2ExtendedConnect()\n}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(pkg, name), []byte(source), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Errorf("close support root: %v", err)
+		}
+	}()
+	c := supportCopy{
+		src:          root,
+		srcDir:       src,
+		staging:      t.TempDir(),
+		dst:          t.TempDir(),
+		destinations: map[string]string{},
+		written:      map[string]string{},
+	}
+	p := supportSourcePackage{src: "logos/ejecttestcallvariant", dst: "rt/logos/ejecttestcallvariant"}
+	if _, _, err := c.copyPackageGo(p, "call_windows.go", map[string]bool{}); err != nil {
+		t.Fatalf("copyPackageGo: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(c.dst, "rt", "logos", "ejecttestcallvariant", "call_windows.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if strings.Contains(got, "srv.EnableHTTP2ExtendedConnect()") {
+		t.Errorf("variant sibling declaration did not resolve the genuine server call:\n%s", got)
+	}
+	if !strings.Contains(got, "RequireExtendedConnect") {
+		t.Errorf("support copy missing guard delegation for the genuine server call:\n%s", got)
+	}
+}
+
+// A windows-only header on an unsuffixed caller must still resolve a
+// windows-only sibling: filename suffixes alone keep the host pair, so
+// the sibling is filtered out and the genuine server call aborts as
+// ambiguous without header-aware caller variant resolution.
+func TestSupportCopyResolvesSiblingWithHeaderConstrainedCaller(t *testing.T) {
+	// Neither file carries a platform suffix: pin the export build to
+	// Linux so the test selects the same siblings on every host.
+	variantTagTestContext(t)
+	src := t.TempDir()
+	pkg := filepath.Join(src, "logos", "ejecttestheadercaller")
+	if err := os.MkdirAll(pkg, 0777); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"server.go": "//go:build windows\n\npackage ejecttestheadercaller\n\nimport \"net/http\"\n\nvar srv *http.Server\n",
+		"call.go":   "//go:build windows\n\npackage ejecttestheadercaller\n\nimport \"net/http\"\n\nvar _ = http.Get\n\nfunc Enable() {\n\tsrv.EnableHTTP2ExtendedConnect()\n}\n",
+	}
+	for name, source := range files {
+		if err := os.WriteFile(filepath.Join(pkg, name), []byte(source), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, err := os.OpenRoot(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := root.Close(); err != nil {
+			t.Errorf("close support root: %v", err)
+		}
+	}()
+	c := supportCopy{
+		src:          root,
+		srcDir:       src,
+		staging:      t.TempDir(),
+		dst:          t.TempDir(),
+		destinations: map[string]string{},
+		written:      map[string]string{},
+	}
+	p := supportSourcePackage{src: "logos/ejecttestheadercaller", dst: "rt/logos/ejecttestheadercaller"}
+	if _, _, err := c.copyPackageGo(p, "call.go", map[string]bool{}); err != nil {
+		t.Fatalf("copyPackageGo: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(c.dst, "rt", "logos", "ejecttestheadercaller", "call.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if strings.Contains(got, "srv.EnableHTTP2ExtendedConnect()") {
+		t.Errorf("header-constrained sibling declaration did not resolve the genuine server call:\n%s", got)
+	}
+	if !strings.Contains(got, "RequireExtendedConnect") {
+		t.Errorf("support copy missing guard delegation for the genuine server call:\n%s", got)
+	}
+}
+
+// A generic receiver declaration shadows the promoted fork method
+// exactly like a bare receiver: Holder[T] names the same type as the
+// call-site instantiation.
+func TestH2DeclaresMethodRecognizesGenericReceiver(t *testing.T) {
+	const source = "package h2genericshadow\n\ntype Holder[T any] struct{}\n\nfunc (h *Holder[T]) EnableHTTP2ExtendedConnect() {}\n"
+	f, err := parser.ParseFile(token.NewFileSet(), "shadow.go", source, 0)
+	if err != nil {
+		t.Fatalf("parse shadow fixture: %v", err)
+	}
+	origins := []*h2TypeOrigin{{file: f}}
+	if !h2DeclaresMethod(origins, "Holder", h2extendedConnectMethod) {
+		t.Errorf("h2DeclaresMethod missed the generic receiver Holder[T] for %s", h2extendedConnectMethod)
+	}
+	if h2DeclaresMethod(origins, "Other", h2extendedConnectMethod) {
+		t.Errorf("h2DeclaresMethod matched the generic receiver against an unrelated type")
 	}
 }
 

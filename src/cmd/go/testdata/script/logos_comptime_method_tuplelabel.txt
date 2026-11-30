@@ -1,0 +1,68 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^135$'
+stdout '^3$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+
+-- w/go.mod --
+module example.com/methodtuplelabel
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct {
+	V int
+}
+
+func (b Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	return x + y + n + b.V
+}
+
+type Pair struct {
+	A int
+	B string
+}
+
+var step int
+
+func pair() (int, int) {
+	step++
+	return step, step * 10
+}
+
+func main() {
+	b := Box[Pair]{V: 100}
+	total := 0
+	i := 0
+L:
+	total = b.Add(pair())
+	i++
+	if i < 3 {
+		goto L
+	}
+	fmt.Println(total)
+	fmt.Println(step)
+}

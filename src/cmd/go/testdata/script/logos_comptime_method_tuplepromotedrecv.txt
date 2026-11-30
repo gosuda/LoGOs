@@ -1,0 +1,87 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^11$'
+stdout '^12$'
+stdout '^13$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+
+-- w/go.mod --
+module example.com/methodtuplepromotedrecv
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct {
+	V int
+}
+
+func (b *Box[T]) Update(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	b.V += x + y
+	return b.V + n
+}
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Outer struct {
+	*Box[Pair]
+}
+
+type VOuter struct {
+	Box[Pair]
+}
+
+type Middle struct {
+	Box[Pair]
+}
+
+type OuterMid struct {
+	*Middle
+}
+
+func makeVOuter() *VOuter {
+	return &VOuter{Box: Box[Pair]{V: 5}}
+}
+
+func makeOuter() Outer {
+	return Outer{Box: &Box[Pair]{V: 4}}
+}
+
+func makeOuterMid() OuterMid {
+	return OuterMid{Middle: &Middle{Box: Box[Pair]{V: 6}}}
+}
+
+func pair() (int, int) {
+	return 2, 3
+}
+
+func main() {
+	fmt.Println(makeOuter().Update(pair()))
+	fmt.Println(makeVOuter().Update(pair()))
+	fmt.Println(makeOuterMid().Update(pair()))
+}

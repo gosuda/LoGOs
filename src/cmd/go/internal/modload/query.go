@@ -687,10 +687,10 @@ func QueryPattern(ld *Loader, ctx context.Context, pattern, query string, curren
 	matchPattern := pkgpattern.MatchPattern(pattern)
 	var logos logosCandidates
 	var logosMu sync.Mutex
-	recordLogos := func(dir string) {
+	recordLogos := func(mod module.Version, dir string) {
 		if cfg.LogosOnlyDir(dir) {
 			logosMu.Lock()
-			logos.add(dir)
+			logos.add(mod.Path, dir)
 			logosMu.Unlock()
 		}
 	}
@@ -712,7 +712,7 @@ func QueryPattern(ld *Loader, ctx context.Context, pattern, query string, curren
 				for _, root := range roots {
 					for _, dir := range logosPatternDirs(root, prefix, pattern, ignores[root], isLocal) {
 						logosMu.Lock()
-						logos.add(dir)
+						logos.add(mod.Path, dir)
 						logosMu.Unlock()
 					}
 				}
@@ -732,7 +732,7 @@ func QueryPattern(ld *Loader, ctx context.Context, pattern, query string, curren
 				} else if ok {
 					m.Pkgs = []string{pattern}
 				} else {
-					recordLogos(dir)
+					recordLogos(mod, dir)
 				}
 			}
 			return m
