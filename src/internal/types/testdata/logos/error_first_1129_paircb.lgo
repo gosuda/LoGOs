@@ -121,3 +121,18 @@ func probePairCb1129OwnReadStaysSilent() {
 		})
 	}()
 }
+// A body read after its callback invocation observes the callback's
+// store: the cleanup check runs with the callback's effects visible, so
+// the unguarded read of the value the callback left unchecked fails.
+func probePairCb1129BodyAfterInvokeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+}
+

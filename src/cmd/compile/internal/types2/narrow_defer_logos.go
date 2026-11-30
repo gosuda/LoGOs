@@ -127,22 +127,26 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	// reads elsewhere stay silent.
 	seeded := p.seedCleanupReads(call.lit, st)
 	p.inCleanup++
-	out := p.inlineFuncLit(call.lit, seeded)
-	// A callback runs when the cleanup body invokes it, so it
-	// observes the cleanup entry: join its invocation with the
-	// body's own exit.
+	// A callback runs when the cleanup body invokes it, so the body
+	// check observes the callback's stores: collect each callback
+	// exit against the entry first, then analyze the body with those
+	// effects visible. Otherwise a body read after its callback
+	// invocation misses the unchecked-result diagnostic, and joining
+	// the callback's exit afterward cannot recheck that read.
 	var exits []*logosEFState
-	if len(call.args) > 1 {
+	bodyIn := seeded
+	if len(call.args) > 0 {
 		exits = make([]*logosEFState, len(call.args))
 	}
 	for i, a := range call.args {
-		cb := p.runStashed(a, seeded)
-		if exits != nil {
-			exits[i] = cb
-		}
+		exits[i] = p.runStashed(a, seeded)
+		bodyIn = logosEFJoin(bodyIn, exits[i])
+	}
+	out := p.inlineFuncLit(call.lit, bodyIn)
+	for _, cb := range exits {
 		out = logosEFJoin(out, cb)
 	}
-	if exits != nil {
+	if exits != nil && len(call.args) > 1 {
 		// A later callback additionally observes the earlier
 		// callbacks' stores, as the previously sequential argument
 		// analysis did, and argument order must not decide: check
