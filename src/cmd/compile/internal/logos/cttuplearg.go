@@ -352,41 +352,41 @@ func desugarCtTupleBody(fl *fileLower, info *types2.Info, mint *ctTupleNamer, ro
 // tree changed. A site the enclosing statement evaluates conditionally,
 // repeatedly, or not at all wraps into an immediately invoked function at
 // the call site instead, which keeps the expansion inside its original
-// evaluation context.
+// evaluation context. A go or defer statement directly under a label keeps
+// the temporaries in a block under the label instead: wrapping would delay
+// operand evaluation until the goroutine runs or the function returns,
+// while hoisting ahead of the label would evaluate once across gotos.
 func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Node]syntax.Node, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
-	list, idx, wrap := ctTuplePlace(site.call, parents)
+	list, idx, wrap, lab := ctTuplePlace(site.call, parents)
+	if lab != nil {
+		// The operands of go and defer evaluate when the statement
+		// executes, so the temporaries join the label target in a
+		// block ahead of the statement itself.
+		pos, temps := ctTupleBindTemps(site, fresh)
+		stmt := lab.Stmt
+		if b, ok := stmt.(*syntax.BlockStmt); ok && len(b.List) > 0 {
+			// A previous site under the same label already opened
+			// the block: insert ahead of the statement so the
+			// temporaries keep source order.
+			last := b.List[len(b.List)-1]
+			next := make([]syntax.Stmt, 0, len(b.List)+len(temps))
+			next = append(next, b.List[:len(b.List)-1]...)
+			next = append(next, temps...)
+			next = append(next, last)
+			b.List = next
+		} else {
+			lab.Stmt = blockOf(pos, append(temps, stmt))
+		}
+		if changed != nil {
+			changed()
+		}
+		return true
+	}
 	if !wrap {
 		if list == nil {
 			return false
 		}
-		pos := site.call.Pos()
-		recvName := nameOf(pos, fresh("mtuprecv"))
-		recvRHS := site.recv
-		if site.recvAddr {
-			recvRHS = addrOf(pos, site.recv)
-		}
-		temps := []syntax.Stmt{defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS})}
-		newArgs := []syntax.Expr{recvName}
-		for _, arg := range site.pre {
-			name := nameOf(pos, fresh("mtup"))
-			temps = append(temps, defineOf(pos, []syntax.Expr{name}, []syntax.Expr{arg}))
-			newArgs = append(newArgs, name)
-		}
-		var lhs []syntax.Expr
-		for k := 0; k < site.arity; k++ {
-			lhs = append(lhs, nameOf(pos, fresh("mtup")))
-		}
-		temps = append(temps, defineOf(pos, lhs, []syntax.Expr{site.tup}))
-		newArgs = append(newArgs, lhs...)
-		if site.methodExpr {
-			site.call.ArgList = newArgs
-		} else {
-			// The call is still a method call until the finish pass
-			// prepends the receiver, so the receiver stays in the
-			// selector and only the plain arguments carry over.
-			site.sel.X = recvName
-			site.call.ArgList = newArgs[1:]
-		}
+		_, temps := ctTupleBindTemps(site, fresh)
 		// The temporaries evaluate immediately before the statement, which
 		// is also when a go or defer statement captures its operands, so
 		// every slot shares the one insertion.
@@ -400,6 +400,42 @@ func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Nod
 		return true
 	}
 	return ctTupleWrap(site, info, fresh, spell, changed)
+}
+
+// ctTupleBindTemps binds the receiver, every argument before the tuple, and
+// the tuple results to fresh temporaries in evaluation order, and rewrites
+// the call to take the temporaries. The tree keeps the selector form so
+// the finish pass still recognizes the site.
+func ctTupleBindTemps(site *ctTupleCall, fresh func(string) string) (syntax.Pos, []syntax.Stmt) {
+	pos := site.call.Pos()
+	recvName := nameOf(pos, fresh("mtuprecv"))
+	recvRHS := site.recv
+	if site.recvAddr {
+		recvRHS = addrOf(pos, site.recv)
+	}
+	temps := []syntax.Stmt{defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS})}
+	newArgs := []syntax.Expr{recvName}
+	for _, arg := range site.pre {
+		name := nameOf(pos, fresh("mtup"))
+		temps = append(temps, defineOf(pos, []syntax.Expr{name}, []syntax.Expr{arg}))
+		newArgs = append(newArgs, name)
+	}
+	var lhs []syntax.Expr
+	for k := 0; k < site.arity; k++ {
+		lhs = append(lhs, nameOf(pos, fresh("mtup")))
+	}
+	temps = append(temps, defineOf(pos, lhs, []syntax.Expr{site.tup}))
+	newArgs = append(newArgs, lhs...)
+	if site.methodExpr {
+		site.call.ArgList = newArgs
+	} else {
+		// The call is still a method call until the finish pass
+		// prepends the receiver, so the receiver stays in the
+		// selector and only the plain arguments carry over.
+		site.sel.X = recvName
+		site.call.ArgList = newArgs[1:]
+	}
+	return pos, temps
 }
 
 // ctTupleTrivialFun reports whether evaluating the function operand of a
@@ -444,10 +480,15 @@ func ctTupleTrivial(e syntax.Expr) bool {
 }
 
 // ctTuplePlace finds where the expansion of call belongs: a statement
-// list holding the statement the temporaries precede, or an in-place wrap
-// when hoisting would leave the call's evaluation context. A go or defer
-// statement counts as an ordinary statement: its operands evaluate when
-// it executes, so the temporaries go right before it. The right operand
+// list holding the statement the temporaries precede, a label whose target
+// takes the temporaries in a block, or an in-place wrap when hoisting
+// would leave the call's evaluation context. A go or defer statement
+// counts as an ordinary statement: its operands evaluate when
+// it executes, so the temporaries go right before it. A go or defer
+// statement directly under a label reports the label instead: wrapping
+// would delay operand evaluation until the goroutine runs or the
+// function returns, while hoisting ahead of the label would evaluate
+// once across gotos. The right operand
 // of && and ||, a select communication, a switch case expression, and a
 // loop condition or post statement evaluate conditionally or repeatedly,
 // so the expansion wraps at the call site instead of hoisting before the
@@ -459,45 +500,45 @@ func ctTupleTrivial(e syntax.Expr) bool {
 // instead of landing ahead of the statement where those names are out of
 // scope. Package-level declarations and detached trees hold no statement
 // and wrap too.
-func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool) {
+func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool, lab *syntax.LabeledStmt) {
 	node := syntax.Node(call)
 	conditional := false
 	for {
 		p, found := parents[node]
 		if !found {
-			return nil, 0, true
+			return nil, 0, true, nil
 		}
 		switch p := p.(type) {
 		case *syntax.BlockStmt:
 			for i, s := range p.List {
 				if syntax.Node(s) == node {
 					if conditional {
-						return nil, 0, true
+						return nil, 0, true, nil
 					}
-					return &p.List, i, false
+					return &p.List, i, false, nil
 				}
 			}
-			return nil, 0, false
+			return nil, 0, false, nil
 		case *syntax.CaseClause:
 			for i, s := range p.Body {
 				if syntax.Node(s) == node {
 					if conditional {
-						return nil, 0, true
+						return nil, 0, true, nil
 					}
-					return &p.Body, i, false
+					return &p.Body, i, false, nil
 				}
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.CommClause:
 			for i, s := range p.Body {
 				if syntax.Node(s) == node {
 					if conditional {
-						return nil, 0, true
+						return nil, 0, true, nil
 					}
-					return &p.Body, i, false
+					return &p.Body, i, false, nil
 				}
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.CallExpr:
 			if syntax.Node(p.Fun) == node {
 				node = p
@@ -515,14 +556,14 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				// one, and a computed function value evaluates
 				// before them all: hoisting the temporaries ahead
 				// of the statement would reorder those effects.
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.Operation:
 			if p.Y != nil && syntax.Node(p.Y) == node {
 				if p.Op != syntax.AndAnd && p.Op != syntax.OrOr {
 					// The left operand evaluates first.
-					return nil, 0, true
+					return nil, 0, true, nil
 				}
 				conditional = true
 			}
@@ -536,17 +577,17 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				}
 			}
 			if at != 0 {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.IndexExpr:
 			if syntax.Node(p.X) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.SliceExpr:
 			if syntax.Node(p.X) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.SelectorExpr:
@@ -557,7 +598,7 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 			node = p
 		case *syntax.KeyValueExpr:
 			if p.Value != nil && syntax.Node(p.Value) == node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.CompositeLit:
@@ -569,7 +610,7 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				}
 			}
 			if at != 0 {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.SendStmt:
@@ -578,24 +619,24 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				continue
 			}
 			// The channel evaluates before the value.
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.AssignStmt:
 			if p.Rhs != nil && syntax.Node(p.Rhs) == node {
 				if !ctTupleTrivial(p.Lhs) {
-					return nil, 0, true
+					return nil, 0, true, nil
 				}
 				node = p
 				continue
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.ReturnStmt:
 			if p.Results == nil || syntax.Node(p.Results) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.ExprStmt:
 			if syntax.Node(p.X) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.DeclStmt:
@@ -607,17 +648,17 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				}
 			}
 			if at != 0 {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.VarDecl:
 			if p.Values == nil || syntax.Node(p.Values) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.ConstDecl:
 			if p.Values == nil || syntax.Node(p.Values) != node {
-				return nil, 0, true
+				return nil, 0, true, nil
 			}
 			node = p
 		case *syntax.IfStmt:
@@ -629,12 +670,12 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 				if p.Init != nil {
 					// The temporaries would land ahead of the
 					// if, outside the scope of its initializer.
-					return nil, 0, true
+					return nil, 0, true, nil
 				}
 				node = p
 				continue
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.SwitchStmt:
 			if p.Init != nil && syntax.Node(p.Init) == node {
 				node = p
@@ -642,26 +683,35 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 			}
 			if p.Tag != nil && syntax.Node(p.Tag) == node {
 				if p.Init != nil {
-					return nil, 0, true
+					return nil, 0, true, nil
 				}
 				if _, ok := syntax.Unparen(p.Tag).(*syntax.TypeSwitchGuard); ok {
-					return nil, 0, true
+					return nil, 0, true, nil
 				}
 				node = p
 				continue
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.ForStmt:
 			if p.Init != nil && syntax.Node(p.Init) == node {
 				node = p
 				continue
 			}
-			return nil, 0, true
+			return nil, 0, true, nil
 		case *syntax.LabeledStmt:
 			// A label is a jump target: temporaries hoisted ahead of it
 			// evaluate once, while a goto back to the label must evaluate
-			// the call again. Expand in place instead.
-			return nil, 0, true
+			// the call again. Expand in place instead, except for a go
+			// or defer statement directly under the label outside any
+			// conditional: wrapping would delay operand evaluation until
+			// the goroutine runs or the function returns, so the caller
+			// hoists the temporaries into a block under the label.
+			if !conditional {
+				if cs, ok := node.(*syntax.CallStmt); ok && (cs.Tok == syntax.Go || cs.Tok == syntax.Defer) {
+					return nil, 0, false, p
+				}
+			}
+			return nil, 0, true, nil
 		case *syntax.Field:
 			// A call in a field holds a default value, which evaluates
 			// per call rather than with the enclosing statement.
