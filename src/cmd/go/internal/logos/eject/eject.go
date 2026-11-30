@@ -226,7 +226,7 @@ func ejectToDir(ctx context.Context, out string) {
 			}
 		}()
 	}
-	load.ArmLogosEject(staging)
+	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
 	// Eject builds test variants for every reachable package (see
 	// collectTestBuilds), including the tests of regular dependencies,
@@ -868,14 +868,16 @@ func stripEjectCopies(builds []testBuild) {
 	}
 }
 
-// withoutEjectFlags returns flags without the -logos.eject entries in a
-// fresh slice, leaving shared backing arrays untouched.
+// withoutEjectFlags returns flags without the -logos.eject emission and
+// -logos.eject_verify entries in a fresh slice, leaving shared backing
+// arrays untouched.
 func withoutEjectFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
-		if !strings.HasPrefix(f, "-logos.eject=") {
-			out = append(out, f)
+		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") {
+			continue
 		}
+		out = append(out, f)
 	}
 	return out
 }

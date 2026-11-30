@@ -1,0 +1,64 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+func fetch1129() (int, error) { return 1, nil }
+
+func use1129(v int) {}
+
+type held1129 struct {
+	stats int
+	err   error
+}
+
+func fetchHeld1129() (int, error) { return 1, nil }
+
+// A skipped conditional retry leaves the earlier unchecked result
+// readable under the retry's untouched nil error.
+func probe1129SkippedRetry(retry bool) {
+	h := held1129{}
+	func() {
+		h.stats, _ = fetchHeld1129()
+		defer func() {
+			if h.err == nil {
+				use1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+		if retry {
+			h.stats, h.err = fetchHeld1129()
+		}
+	}()
+}
+
+// A loop-local error pairs one iteration's nil with another iteration's
+// shared failed result.
+func probe1129LoopLocalShared() {
+	var n int
+	for i := 0; i < 2; i++ {
+		h := held1129{}
+		defer func() {
+			if h.err == nil {
+				use1129(n /* ERROR "read of n before h.err is checked" */)
+			}
+		}()
+		n, h.err = fetchHeld1129()
+		_ = i
+	}
+}
+
+// A whole-struct reset establishes a fresh zero pair, so the deferred
+// read stays silent.
+func probe1129HolderResetSilent() {
+	h := held1129{}
+	func() {
+		defer func() {
+			if h.err == nil {
+				use1129(h.stats)
+			}
+		}()
+		h.stats, h.err = fetchHeld1129()
+		h = held1129{}
+	}()
+}

@@ -1413,6 +1413,86 @@ func logosEFPathUnder(path, prefix string) bool {
 	return false
 }
 
+// breakGuard forgets the error pairings a destination guards without
+// touching the values themselves: a call that receives the destination's
+// address may clear the guard through the pointer after the pairing was
+// established, so no later nil check can validate the values it guarded.
+// Unlike dropWriting, an opaque write never supersedes the value: the
+// pairing drops and the break is recorded, keeping later reads loud. A
+// whole-root address breaks every pairing rooted there.
+func (s *logosEFState) breakGuard(k logosEFKey) *logosEFState {
+	var errOut map[logosEFKey]logosEFKey
+	brokeOut := s.mayBroke
+	brokeChanged := false
+	hereOut := s.brokeHere
+	hereChanged := false
+	for v, ek := range s.mayErr {
+		if ek == (logosEFKey{}) {
+			continue
+		}
+		overlaps := func(a, b string) bool {
+			return b == "" || logosEFPathUnder(a, b) || logosEFPathUnder(b, a)
+		}
+		if v.root != k.root && ek.root != k.root {
+			continue
+		}
+		vHit := v.root == k.root && overlaps(v.path, k.path)
+		guardHit := ek.root == k.root && overlaps(ek.path, k.path)
+		if !vHit && !guardHit {
+			continue
+		}
+		if errOut == nil {
+			errOut = maps.Clone(s.mayErr)
+		}
+		delete(errOut, v)
+		if !s.may[v] {
+			continue
+		}
+		merged := append([]logosEFKey(nil), brokeOut[v]...)
+		if !slices.Contains(merged, ek) {
+			merged = append(merged, ek)
+		}
+		slices.SortFunc(merged, func(x, y logosEFKey) int {
+			if x.root.name != y.root.name {
+				return strings.Compare(x.root.name, y.root.name)
+			}
+			return strings.Compare(x.path, y.path)
+		})
+		if !brokeChanged {
+			brokeOut = maps.Clone(s.mayBroke)
+			brokeChanged = true
+		}
+		if brokeOut == nil {
+			brokeOut = make(map[logosEFKey][]logosEFKey, 1)
+		}
+		brokeOut[v] = merged
+		if !hereChanged {
+			hereOut = maps.Clone(s.brokeHere)
+			hereChanged = true
+		}
+		hereOut = noteBrokeHere(hereOut, v, ek)
+	}
+	if errOut == nil && !brokeChanged && !hereChanged {
+		return s
+	}
+	mayBroke := s.mayBroke
+	if brokeChanged {
+		mayBroke = brokeOut
+		if len(mayBroke) == 0 {
+			mayBroke = nil
+		}
+	}
+	brokeHere := s.brokeHere
+	if hereChanged {
+		brokeHere = hereOut
+	}
+	mayErr := s.mayErr
+	if errOut != nil {
+		mayErr = errOut
+	}
+	return &logosEFState{m: s.m, may: s.may, mayErr: mayErr, mayAlt: s.mayAlt, mayBroke: mayBroke, brokeHere: brokeHere, cleanups: s.cleanups}
+}
+
 // logosEFPathPrefixes lists the proper prefixes of a destination path:
 // ".a[0].b" yields ".a" and ".a[0]".
 func logosEFPathPrefixes(path string) []string {
@@ -1525,22 +1605,41 @@ func (p *logosEFPass) dropMayFor(st *logosEFState, errKey logosEFKey, rewritten 
 // errKey. The inventory pairing a seed carries is then the only one any
 // later statement can establish: a plain write of either side, or a store
 // with a different error, fails the counts and keeps the read unproven,
-// so an intervening overwrite still invalidates the proof.
+// so an intervening overwrite still invalidates the proof. Pairings are
+// matched by the assignment that wrote them, not by count alone: one call
+// assigning the same result twice still pairs it, so a separate reset of
+// the error can no longer balance the duplicate.
 func (p *logosEFPass) futurePairClean(k, errKey logosEFKey) bool {
 	if p.assigns == nil {
 		p.collectAssigns()
 	}
+	// An error destination exposed through an address-taking use cannot
+	// borrow an inventory pairing: a clearing call the inventory never
+	// sees would still balance the counts.
+	if !p.trackable(errKey) {
+		return false
+	}
 	if len(p.assigns[k]) != len(p.storePos[k]) {
 		return false
 	}
+	if len(p.pairSrc[k]) != len(p.storeErrKey[k]) {
+		return false
+	}
 	paired := 0
-	for _, ek := range p.storeErrKey[k] {
+	pairing := make(map[syntax.Node]bool)
+	for i, ek := range p.storeErrKey[k] {
 		if ek == errKey {
 			paired++
+			pairing[p.pairSrc[k][i]] = true
 		}
 	}
 	if len(p.assigns[errKey]) != paired {
 		return false
+	}
+	for _, src := range p.writeSrc[errKey] {
+		if !pairing[src] {
+			return false
+		}
 	}
 	for k2, eks := range p.storeErrKey {
 		if k2 == k {
@@ -2322,6 +2421,11 @@ type logosEFEffects struct {
 	created  map[logosEFKey]string
 	paired   map[logosEFKey]bool
 	may      map[logosEFKey]logosEFKey
+	// argMay holds may-reach marks established by function literals
+	// passed as arguments to the deferred call: those callbacks run when
+	// the deferred body invokes them at exit, after the body, so the
+	// callee's exit filter in afterDeferred must not drop them.
+	argMay   map[logosEFKey]logosEFKey
 	deferred *logosEFEffects
 	// panicked collects the pre-panic states of builtin panic calls
 	// executed while this summary was on top. A directly invoked
@@ -2378,6 +2482,8 @@ type logosEFPass struct {
 	storeErrKey map[logosEFKey][]logosEFKey
 	sliced      map[logosEFKey]bool
 	storePos    map[logosEFKey][]syntax.Pos
+	writeSrc    map[logosEFKey][]syntax.Node
+	pairSrc     map[logosEFKey][]syntax.Node
 	inLoop      map[logosEFKey]bool
 	loopFresh   map[*syntax.ForStmt]map[*Var]bool
 	loopMaybe   map[*syntax.ForStmt]map[*Var]bool
@@ -2388,9 +2494,25 @@ type logosEFPass struct {
 	// body, built lazily when cleanup mode meets an escaping position.
 	litParents map[syntax.Node]syntax.Node
 	loopDepth  int
-	// inCleanup counts the cleanup bodies under analysis: reads inside
-	// a deferred cleanup must check the stores the cleanup itself
-	// makes, while ordinary reads of the same values stay silent.
+	// activeCb maps a deferred body's callback parameters to their stashed
+	// arguments while runCleanup analyzes that body. A call to a mapped
+	// parameter runs the stashed callbacks at that point in the flow, so a
+	// later unconditional reset dominates the callbacks' stores. A variadic
+	// parameter maps to every stashed argument past its position.
+	activeCb map[*Var][]syntax.Node
+	// invalidCb maps the parameters whose binding dropped (escaped or
+	// reassigned) to their stashed arguments while runCleanup analyzes
+	// that body. Any read of a mapped parameter is an escape: each
+	// callback runs with the flow state at that point and its exit joins
+	// as may-run. Joining instead of sequencing never propagates a
+	// callback panic, so a reassigned parameter never inherits
+	// nonreturning from the registration-time callback. A nil exit (a
+	// callback that never returns) joins as no change.
+	invalidCb map[*Var][]syntax.Node
+	// invalidSeen records which dropped parameters the flow visited while
+	// runCleanup analyzes the body. The body-exit fallback only covers
+	// parameters the flow never visited.
+	invalidSeen   map[*Var]bool
 	inCleanup     int
 	carve         map[syntax.Node]*logosEFState
 	litLoops      map[syntax.Node]map[*syntax.ForStmt]bool
@@ -2722,12 +2844,14 @@ func (p *logosEFPass) collectAssigns() {
 	p.storeErrKey = make(map[logosEFKey][]logosEFKey)
 	p.sliced = make(map[logosEFKey]bool)
 	p.storePos = make(map[logosEFKey][]syntax.Pos)
+	p.writeSrc = make(map[logosEFKey][]syntax.Node)
+	p.pairSrc = make(map[logosEFKey][]syntax.Node)
 	p.inLoop = make(map[logosEFKey]bool)
 	p.loopFresh = make(map[*syntax.ForStmt]map[*Var]bool)
 	p.loopMaybe = make(map[*syntax.ForStmt]map[*Var]bool)
 	p.loopTuple = make(map[*syntax.ForStmt]map[logosEFKey]bool)
 	p.reenter = make(map[*syntax.ForStmt]bool)
-	mark := func(lhs []syntax.Expr, rhs syntax.Expr) {
+	mark := func(src syntax.Node, lhs []syntax.Expr, rhs syntax.Expr) {
 		errV, keys := p.tuple(lhs, rhs)
 		if errV == nil {
 			// A LoGOs call whose trailing error is discarded still writes
@@ -2750,6 +2874,7 @@ func (p *logosEFPass) collectAssigns() {
 						p.storePos[k] = append(p.storePos[k], e.Pos())
 						p.storeErr[k] = append(p.storeErr[k], nil)
 						p.storeErrKey[k] = append(p.storeErrKey[k], errKey)
+						p.pairSrc[k] = append(p.pairSrc[k], src)
 					}
 				}
 			}
@@ -2762,9 +2887,10 @@ func (p *logosEFPass) collectAssigns() {
 			p.storePos[k] = append(p.storePos[k], p.logosEFDestPos(lhs, k))
 			p.storeErr[k] = append(p.storeErr[k], errV)
 			p.storeErrKey[k] = append(p.storeErrKey[k], logosEFKey{})
+			p.pairSrc[k] = append(p.pairSrc[k], src)
 		}
 	}
-	note := func(lhs []syntax.Expr, rhs []syntax.Expr, plain bool) {
+	note := func(src syntax.Node, lhs []syntax.Expr, rhs []syntax.Expr, plain bool) {
 		for i, l := range lhs {
 			var r syntax.Expr
 			if plain && len(lhs) == len(rhs) {
@@ -2775,6 +2901,7 @@ func (p *logosEFPass) collectAssigns() {
 				continue
 			}
 			p.assigns[k] = append(p.assigns[k], r)
+			p.writeSrc[k] = append(p.writeSrc[k], src)
 			if id, isName := syntax.Unparen(l).(*syntax.Name); isName && p.check.Defs[id] == k.root {
 				p.initialized[k.root] = true
 				p.declared[k.root] = true
@@ -2786,11 +2913,11 @@ func (p *logosEFPass) collectAssigns() {
 		case *syntax.AssignStmt:
 			lhs := syntax.UnpackListExpr(n.Lhs)
 			rhs := syntax.UnpackListExpr(n.Rhs)
-			note(lhs, rhs, n.Op == 0 || n.Op == syntax.Def)
+			note(n, lhs, rhs, n.Op == 0 || n.Op == syntax.Def)
 		case *syntax.VarDecl:
 			if n.Values != nil {
 				names := logosEFNames(n)
-				note(names, syntax.UnpackListExpr(n.Values), true)
+				note(n, names, syntax.UnpackListExpr(n.Values), true)
 				break
 			}
 			// A declaration without values declares the names in this
@@ -2804,7 +2931,7 @@ func (p *logosEFPass) collectAssigns() {
 				}
 			}
 		case *syntax.RangeClause:
-			note(syntax.UnpackListExpr(n.Lhs), nil, false)
+			note(n, syntax.UnpackListExpr(n.Lhs), nil, false)
 		case *syntax.SliceExpr:
 			if k, ok := p.rawKey(n.X); ok {
 				p.sliced[k] = true
@@ -2837,11 +2964,11 @@ func (p *logosEFPass) collectAssigns() {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
 			if (n.Op == 0 || n.Op == syntax.Def) && len(syntax.UnpackListExpr(n.Rhs)) == 1 {
-				mark(syntax.UnpackListExpr(n.Lhs), syntax.UnpackListExpr(n.Rhs)[0])
+				mark(n, syntax.UnpackListExpr(n.Lhs), syntax.UnpackListExpr(n.Rhs)[0])
 			}
 		case *syntax.VarDecl:
 			if n.Values != nil {
-				mark(logosEFNames(n), n.Values)
+				mark(n, logosEFNames(n), n.Values)
 			}
 		}
 		return true
@@ -3256,6 +3383,52 @@ func (p *logosEFPass) destKey(e syntax.Expr) (logosEFKey, bool) {
 		return logosEFKey{root: v}, true
 	}
 	return p.rawKey(e)
+}
+
+// addrKey names the destination an argument exposes by address: &x names
+// x itself. Only direct address-taking counts; anything the callee
+// reaches through other means stays untracked as before.
+func (p *logosEFPass) addrKey(e syntax.Expr) (logosEFKey, bool) {
+	op, ok := syntax.Unparen(e).(*syntax.Operation)
+	if !ok || op.Op != syntax.And || op.Y != nil {
+		return logosEFKey{}, false
+	}
+	return p.destKey(op.X)
+}
+
+// breakAddrArgs invalidates the error pairings guarded by destinations
+// whose address an opaque call receives: the callee may clear the guard
+// through the pointer after the pairing was established. A directly
+// invoked function literal is modelled precisely, so its own body
+// accounts for writes through its parameters instead.
+func (p *logosEFPass) breakAddrArgs(x *syntax.CallExpr, st *logosEFState) *logosEFState {
+	top := true
+	var keys []logosEFKey
+	seen := make(map[logosEFKey]bool)
+	syntax.Inspect(x, func(n syntax.Node) bool {
+		c, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		if top {
+			top = false
+			if lit, ok := syntax.Unparen(c.Fun).(*syntax.FuncLit); ok && lit.Body != nil {
+				return true
+			}
+		}
+		for _, arg := range c.ArgList {
+			if k, ok := p.addrKey(arg); ok && !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
+		}
+		return true
+	})
+	for _, k := range keys {
+		st = st.breakGuard(k)
+		p.noteAssigned(k)
+	}
+	return st
 }
 
 func (p *logosEFPass) markSpine(x syntax.Expr) {
@@ -3687,6 +3860,9 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 		switch x := x.(type) {
 		case *syntax.Name:
 			p.read(x, st)
+			// A read of a dropped callback parameter is an escape: the
+			// callback may run here, so its effects join as may-run.
+			st = p.joinInvalidCb(x, st)
 		case *syntax.SelectorExpr:
 			p.readDest(x, st)
 		case *syntax.IndexExpr:
@@ -3710,6 +3886,40 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 				st = p.inlineFuncLit(lit, st)
 				return false
 			}
+			// A deferred body's callback runs when the body invokes its
+			// parameter: run the stashed callbacks at that point in the
+			// flow. A later unconditional reset then dominates the
+			// callbacks' stores, while a reset before the invocation
+			// does not hide them. A variadic parameter runs every stashed
+			// argument past its position in order.
+			if p.activeCb != nil {
+				if name, ok := syntax.Unparen(x.Fun).(*syntax.Name); ok {
+					if v, ok := p.check.Uses[name].(*Var); ok {
+						if cbs, ok := p.activeCb[v]; ok {
+							for _, arg := range x.ArgList {
+								st = p.expr(arg, st)
+								if st == nil {
+									return false
+								}
+							}
+							savedCb := p.activeCb
+							p.activeCb = nil
+							for _, cb := range cbs {
+								st = p.runStashed(cb, st)
+								if st == nil {
+									break
+								}
+							}
+							p.activeCb = savedCb
+							return false
+						}
+					}
+				}
+			}
+			// An opaque call that receives a destination's address may
+			// write it through the pointer: invalidate the pairings it
+			// guards before the arguments are read.
+			st = p.breakAddrArgs(x, st)
 			// An optional callee evaluates the receiver once, then runs the
 			// arguments and the call only when present. Join the path that
 			// skips them with the path that runs them, so a store in an
@@ -4244,6 +4454,49 @@ func (p *logosEFPass) stmt(s syntax.Stmt, st *logosEFState) *logosEFState {
 	return p.logosStmt(s, st)
 }
 
+// splitDeferArgs evaluates the immediate arguments of a deferred call and
+// stashes function literals for deferred analysis: a callback runs when
+// the deferred body invokes it at exit, not at registration, so analyzing
+// it now would let an intervening reset kill marks the callback re-establishes
+// when the function returns. The returned slice aligns with args: a
+// non-callback position holds nil, so the caller maps each stashed
+// callback to the parameter at the same index.
+func (p *logosEFPass) splitDeferArgs(args []syntax.Expr, st *logosEFState) (*logosEFState, []syntax.Node) {
+	stashed := make([]syntax.Node, len(args))
+	for i, arg := range args {
+		switch a := syntax.Unparen(arg).(type) {
+		case *syntax.FuncLit:
+			if a.Body != nil {
+				stashed[i] = a
+				continue
+			}
+		case *syntax.LambdaExpr:
+			stashed[i] = a
+			continue
+		}
+		st = p.expr(arg, st)
+		if st == nil {
+			return nil, nil
+		}
+	}
+	return st, stashed
+}
+
+// runStashed analyzes a function literal stashed from a deferred call's
+// arguments: a callback the deferred body invokes at exit.
+func (p *logosEFPass) runStashed(a syntax.Node, st *logosEFState) *logosEFState {
+	switch a := a.(type) {
+	case *syntax.FuncLit:
+		if a.Body == nil {
+			return st
+		}
+		return p.inlineFuncLit(a, st)
+	case *syntax.LambdaExpr:
+		return p.lambda(a, st)
+	}
+	return st
+}
+
 // callStmt analyzes a defer or go statement. Inside a literal, a deferred
 // call runs when the literal returns, after its exit state, so its writes
 // are also kept apart for the literal's summary.
@@ -4286,16 +4539,21 @@ func (p *logosEFPass) callStmt(s *syntax.CallStmt, st *logosEFState) *logosEFSta
 						return nil
 					}
 				}
-				for _, arg := range inner.ArgList {
-					st = p.expr(arg, st)
-					if st == nil {
-						return nil
-					}
-				}
 				if s.Tok == syntax.Go {
+					for _, arg := range inner.ArgList {
+						st = p.expr(arg, st)
+						if st == nil {
+							return nil
+						}
+					}
 					return p.later(lit, lit.Body, st)
 				}
-				return p.deferredFunBody(outer, lit, st)
+				var stashed []syntax.Node
+				st, stashed = p.splitDeferArgs(inner.ArgList, st)
+				if st == nil {
+					return nil
+				}
+				return p.deferredFunBody(outer, lit, st, stashed)
 			}
 		}
 		if outer == nil || s.Tok != syntax.Defer {
@@ -4363,41 +4621,110 @@ func (p *logosEFPass) callStmt(s *syntax.CallStmt, st *logosEFState) *logosEFSta
 			return nil
 		}
 	}
-	for _, arg := range call.ArgList {
-		st = p.expr(arg, st)
-		if st == nil {
-			return nil
-		}
-	}
-	lit, isLit := funU.(*syntax.FuncLit)
-	if !isLit || lit.Body == nil {
-		return st
-	}
 	if s.Tok == syntax.Go {
+		for _, arg := range call.ArgList {
+			st = p.expr(arg, st)
+			if st == nil {
+				return nil
+			}
+		}
+		lit, isLit := funU.(*syntax.FuncLit)
+		if !isLit || lit.Body == nil {
+			return st
+		}
 		st = p.later(lit, lit.Body, st)
 		return st
 	}
-	return p.deferredFunBody(outer, lit, st)
+	var stashed []syntax.Node
+	st, stashed = p.splitDeferArgs(call.ArgList, st)
+	if st == nil {
+		return nil
+	}
+	lit, isLit := funU.(*syntax.FuncLit)
+	if !isLit || lit.Body == nil {
+		// A named callee may invoke a function-literal argument, or never
+		// call it: analyze the stashed callbacks through the conservative
+		// escaping path instead of discarding them.
+		for _, a := range stashed {
+			st = p.expr(a, st)
+			if st == nil {
+				return nil
+			}
+		}
+		return st
+	}
+	return p.deferredFunBody(outer, lit, st, stashed)
 }
 
 // deferredFunBody runs the body of a deferred literal call at exit under a
 // deferred summary merged into the outer effects. The caller evaluates the
-// callee and arguments first: they run now with ordinary effects.
-func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit, st *logosEFState) *logosEFState {
+// callee and the immediate arguments first: they run now with ordinary
+// effects. Function literals passed as arguments are stashed: a callback
+// runs when the deferred body invokes it at exit, so its writes join the
+// deferred summary instead of the registration flow.
+func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit, st *logosEFState, stashed []syntax.Node) *logosEFState {
 	if p.ctx.precise {
-		return st.deferCall(logosEFDeferredCall{lit: lit})
+		return st.deferCall(logosEFDeferredCall{lit: lit, args: stashed})
 	}
 	var inside map[*Var]bool
 	if outer != nil {
 		inside = outer.inside
 	}
 	d := &logosEFEffects{inside: inside, assigned: make(map[logosEFKey]bool), created: make(map[logosEFKey]string), may: make(map[logosEFKey]logosEFKey)}
-	d.lit = lit
 	p.eff = d
 	// Every deferred body runs at exit under the cleanup check, whether
 	// a named function or an invoked literal registered it. Escaping
 	// bodies analyzed inside keep ordinary mode through later.
 	p.inCleanup++
+	for _, a := range stashed {
+		if a == nil {
+			continue
+		}
+		s := &logosEFEffects{inside: inside, assigned: make(map[logosEFKey]bool), created: make(map[logosEFKey]string), may: make(map[logosEFKey]logosEFKey)}
+		s.lit = a
+		p.eff = s
+		switch a := a.(type) {
+		case *syntax.FuncLit:
+			if a.Body != nil {
+				p.later(a, a.Body, st)
+			}
+		case *syntax.LambdaExpr:
+			p.lambda(a, st)
+		}
+		p.eff = d
+		for k := range s.assigned {
+			d.assigned[k] = true
+		}
+		if len(s.created) != 0 {
+			if d.created == nil {
+				d.created = make(map[logosEFKey]string, len(s.created))
+			}
+			maps.Copy(d.created, s.created)
+		}
+		if len(s.paired) != 0 {
+			if d.paired == nil {
+				d.paired = make(map[logosEFKey]bool, len(s.paired))
+			}
+			maps.Copy(d.paired, s.paired)
+		}
+		if len(s.may) != 0 {
+			if d.argMay == nil {
+				d.argMay = make(map[logosEFKey]logosEFKey, len(s.may))
+			}
+			maps.Copy(d.argMay, s.may)
+		}
+		if s.deferred != nil {
+			if d.deferred == nil {
+				d.deferred = s.deferred
+			} else {
+				maps.Copy(d.deferred.assigned, s.deferred.assigned)
+				maps.Copy(d.deferred.created, s.deferred.created)
+				maps.Copy(d.deferred.may, s.deferred.may)
+				d.deferred.exit = nil
+			}
+		}
+	}
+	d.lit = lit
 	st = p.later(lit, lit.Body, st)
 	p.inCleanup--
 	p.eff = outer
@@ -4420,6 +4747,12 @@ func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit
 	maps.Copy(outer.deferred.assigned, d.assigned)
 	maps.Copy(outer.deferred.created, d.created)
 	maps.Copy(outer.deferred.may, d.may)
+	if len(d.argMay) != 0 {
+		if outer.deferred.argMay == nil {
+			outer.deferred.argMay = make(map[logosEFKey]logosEFKey, len(d.argMay))
+		}
+		maps.Copy(outer.deferred.argMay, d.argMay)
+	}
 	// Several deferred calls land in unknown order: no single exit
 	// state describes them, so drop the precise one.
 	outer.deferred.exit = nil
@@ -4496,16 +4829,15 @@ func (p *logosEFPass) deferredStmtCall(call syntax.Expr, scope syntax.Node, onEr
 	if _, isLam := syntax.Unparen(inner.Fun).(*syntax.LambdaExpr); isLam {
 		return p.expr(call, st)
 	}
-	for _, arg := range inner.ArgList {
-		st = p.expr(arg, st)
-		if st == nil {
-			return nil
-		}
+	var stashed []syntax.Node
+	st, stashed = p.splitDeferArgs(inner.ArgList, st)
+	if st == nil {
+		return nil
 	}
 	if scope != nil || p.ctx.precise {
-		return st.deferCall(logosEFDeferredCall{lit: lit, scope: scope, onError: onError})
+		return st.deferCall(logosEFDeferredCall{lit: lit, scope: scope, args: stashed, onError: onError})
 	}
-	return p.deferredFunBody(p.eff, lit, st)
+	return p.deferredFunBody(p.eff, lit, st, stashed)
 }
 
 func (p *logosEFPass) logosStmt(s syntax.Stmt, st *logosEFState) *logosEFState {
@@ -4721,6 +5053,15 @@ func (p *logosEFPass) assign(s *syntax.AssignStmt, st *logosEFState) *logosEFSta
 		}
 	}
 	for _, l := range lhs {
+		// Overwriting a dropped callback parameter ends the previous
+		// value: it may have run before the overwrite, so its effects
+		// join here as may-run.
+		if id, ok := syntax.Unparen(l).(*syntax.Name); ok {
+			st = p.joinInvalidCb(id, st)
+			if st == nil {
+				return nil
+			}
+		}
 		st = p.dropDest(st, l)
 	}
 	if plain && len(rhs) == 1 {
@@ -5233,6 +5574,12 @@ func (p *logosEFPass) seedEntry(k logosEFKey, lit syntax.Node) (logosEFEntry, bo
 		// check on the captured one cannot prove a value a later
 		// iteration's store may have failed on.
 		e.err = nil
+	}
+	if e.err == nil && e.errKey != (logosEFKey{}) && p.loopLocalErrShared(e.errKey.root, k, lit) {
+		// A loop-local error field has the same cross-iteration hazard:
+		// an earlier iteration's defer checks its own nil error while
+		// a later iteration's failed store provides the shared result.
+		e.errKey = logosEFKey{}
 	}
 	return e, true
 }
@@ -6475,6 +6822,12 @@ func (s *logosEFState) afterDeferred(d *logosEFEffects) *logosEFState {
 		for k := range d.may {
 			may[k] = true
 		}
+	}
+	// Marks a stashed callback argument established run when the deferred
+	// body invokes the callback at exit, after the body: the body's exit
+	// cannot have reset them away.
+	for k := range d.argMay {
+		may[k] = true
 	}
 	mayErr := maps.Clone(s.mayErr)
 	for k, ek := range s.mayErr {

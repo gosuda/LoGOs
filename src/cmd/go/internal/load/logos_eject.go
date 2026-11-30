@@ -11,12 +11,20 @@ import (
 
 var logosEjectDir string
 
-func ArmLogosEject(dir string) {
+// logosEjectVerify arms the eject portability verifier alongside
+// emission. Only logos eject and logos build --emit-go set it; logos
+// list -export -compiled lowers without verification so it lists
+// every package logos build accepts.
+var logosEjectVerify bool
+
+func ArmLogosEject(dir string, verify bool) {
 	logosEjectDir = dir
+	logosEjectVerify = verify
 }
 
 func DisarmLogosEject() {
 	logosEjectDir = ""
+	logosEjectVerify = false
 }
 
 func logosEjectGcflags(p *Package) []string {
@@ -29,8 +37,9 @@ func logosEjectGcflags(p *Package) []string {
 		// without lowering, so a fork-only method value would reach
 		// upstream Go unrejected. Verify their portability without
 		// enabling source emission: the check flag runs only the
-		// verifier, and compilation is otherwise native.
-		if !p.Standard && p.Module != nil {
+		// verifier, and compilation is otherwise native. Listing
+		// lowers nothing for these packages, so it arms no check.
+		if logosEjectVerify && !p.Standard && p.Module != nil {
 			return []string{"-logos.eject_check"}
 		}
 		return nil
@@ -39,7 +48,11 @@ func logosEjectGcflags(p *Package) []string {
 		return nil
 	}
 	p.Internal.LogosEject = true
-	return []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath))}
+	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath))}
+	if logosEjectVerify {
+		flags = append(flags, "-logos.eject_verify")
+	}
+	return flags
 }
 
 // isEjectableGorootLogos reports whether a standard import path is a

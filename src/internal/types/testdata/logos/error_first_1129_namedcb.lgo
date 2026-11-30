@@ -1,0 +1,33 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+func fetchNamedCb1129() (int, error) { return 1, nil }
+
+func useNamedCb1129(v int) {}
+
+func invokeNamedCb1129(f func()) { f() }
+
+// A callback passed to a named deferred callee still runs its error-first
+// checks: the callee may invoke it, so an unchecked read inside must fail
+// exactly as an escaping callback does.
+func probeNamedCb1129Reports() {
+	n, err := fetchNamedCb1129()
+	defer invokeNamedCb1129(func() {
+		useNamedCb1129(n /* ERROR "read of n before err is checked" */)
+	})
+	_ = err
+}
+
+// A checked read inside the same shape stays silent.
+func probeNamedCb1129CheckedStaysSilent() {
+	n, err := fetchNamedCb1129()
+	defer invokeNamedCb1129(func() {
+		if err != nil {
+			return
+		}
+		useNamedCb1129(n)
+	})
+}

@@ -1,0 +1,394 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+type heldPairCb1129 struct {
+	stats int
+	err   error
+}
+
+func fetchHeldPairCb1129() (int, error) { return 1, nil }
+
+func usePairCb1129(v int) {}
+
+// A callback runs when the deferred body invokes it at return, not at
+// registration: stores it makes must not validate reads that run before
+// it. Reading the pre-callback value stays silent.
+func probePairCb1129StoreStaysLocal() {
+	var x int
+	var errX error
+	defer func(write func()) {
+		write()
+	}(func() {
+		x, errX = fetchHeldPairCb1129()
+	})
+	usePairCb1129(x)
+	_ = errX
+}
+
+// The callback's paired write still validates a later read: stashing the
+// callback must not lose the write it makes when the function returns.
+func probePairCb1129DeferredStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+		}(func() {
+			h.stats, h.err = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+
+// A callback that stores an unrelated value leaves the pairing intact.
+func probePairCb1129UnrelatedStaysSilent() {
+	h := heldPairCb1129{}
+	var m int
+	func() {
+		defer func(write func()) {
+			write()
+		}(func() {
+			m = 1
+		})
+		h.stats, h.err = fetchHeldPairCb1129()
+		_ = m
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+
+// A later callback observes the earlier callbacks' stores: the writer
+// callback's unchecked store reaches the reader callback the deferred
+// body invokes after it, so the reader's unguarded read fails.
+func probePairCb1129WriterReaderReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write, read func()) {
+			write()
+			read()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		}, func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+
+// Argument order must not decide: a reader listed before the writer
+// still observes the writer's store when the body invokes the writer
+// first, so its unguarded read fails.
+func probePairCb1129ReaderFirstReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(read, write func()) {
+			write()
+			read()
+		}(func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		}, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+}
+
+// A callback that reads before its own unchecked store stays silent:
+// its own exit is not part of its input, and a sibling's plain store
+// carries no unchecked mark.
+func probePairCb1129OwnReadStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(a, b func()) {
+			a()
+			b()
+		}(func() {
+			usePairCb1129(h.stats)
+			h.stats, _ = fetchHeldPairCb1129()
+		}, func() {
+			h.stats = 0
+		})
+	}()
+}
+// A body read after its callback invocation observes the callback's
+// store: the cleanup check runs with the callback's effects visible, so
+// the unguarded read of the value the callback left unchecked fails.
+func probePairCb1129BodyAfterInvokeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+}
+
+// A cleanup body that panics without recovery has no normal exit, with
+// or without a callback: joining a normally returning callback exit
+// must not resurrect a continuation, so code after the enclosing
+// invocation stays unreachable and silent.
+func probePairCb1129PanicNoCbUnreachableStaysSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func() {
+			panic("stop")
+		}()
+	}()
+	usePairCb1129(n)
+}
+
+func probePairCb1129PanicCbUnreachableStaysSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func(cb func()) {
+			panic("stop")
+		}(func() {})
+	}()
+	usePairCb1129(n)
+}
+
+// A reset after the callback invocation dominates its stores: the body
+// leaves h definitely zeroed, so a later deferred read stays silent.
+// Joining the callback exit at body entry or exit would resurrect the
+// callback's mark that the reset removed.
+func probePairCb1129ResetAfterInvokeStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+			h = heldPairCb1129{}
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+// A reset before the callback invocation does not hide its stores: the
+// call re-establishes the unchecked mark, so a later deferred read fails.
+func probePairCb1129ResetBeforeInvokeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			h = heldPairCb1129{}
+			write()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
+// A plain value between callbacks must not shift the parameter mapping:
+// the callback still joins at its own parameter's call point, so the
+// later read observes its store.
+func probePairCb1129MixedParamReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(n int, write func()) {
+			_ = n
+			write()
+		}(5, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
+// A callback forwarded to a named helper escapes the directly modeled
+// parameter-call path: the stashed callback must still be analyzed, so an
+// unchecked read inside it fails. Dropping the binding and joining the
+// callback as may-run keeps the diagnostic without tracking the callee.
+func invokePairCb1129(f func()) { f() }
+func probePairCb1129EscapeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			invokePairCb1129(cb)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// A callback invoked through a local alias escapes the same way: the alias
+// call is not a direct call of the parameter, so the binding drops and the
+// callback still joins as may-run instead of going unanalyzed.
+func probePairCb1129AliasReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			alias := cb
+			alias()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// Reassigning a callback parameter drops its binding: later calls run the
+// new value, so a panicking registration-time callback must not make the
+// cleanup nonreturning. The later deferred read stays reachable and fails.
+func probePairCb1129ReassignReports() {
+	h := heldPairCb1129{}
+	func() {
+		h.stats, _ = fetchHeldPairCb1129()
+		defer func(cb func()) {
+			cb = func() {}
+			cb()
+		}(func() {
+			panic("stop")
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
+// A directly invoked callback keeps its binding: a panicking callback makes
+// the cleanup nonreturning, so code after the enclosing invocation stays
+// unreachable and silent.
+func probePairCb1129DirectCallPanicsSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func(cb func()) {
+			cb()
+		}(func() {
+			panic("stop")
+		})
+	}()
+	usePairCb1129(n)
+}
+// Overwriting a callback parameter without ever calling or escaping it can
+// never run the callback: no fallback joins, so the later deferred read
+// stays silent.
+func probePairCb1129OverwriteSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			cb = func() {}
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+// A body read before the escape runs before the callback can: the escape
+// join must not leak the callback's stores backward, so the early read
+// stays silent while the later deferred read still fails.
+func probePairCb1129ReadBeforeEscapeSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			usePairCb1129(h.stats)
+			invokePairCb1129(cb)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
+// A variadic callback parameter collects every trailing argument: ranging
+// over it may run each one, so the second callback's own unchecked
+// write-then-read still fails even though it is not at the first index.
+func probePairCb1129VariadicReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cbs ...func()) {
+			for _, cb := range cbs {
+				cb()
+			}
+		}(func() {}, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// A fixed-parameter version of the variadic shape reports the same way:
+// the variadic handling must not change the non-variadic path.
+func probePairCb1129NonVariadicReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(a, b func()) {
+			a()
+			b()
+		}(func() {}, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// A body write before the escape is visible to the escaped callback: the
+// callback runs with the flow state at the escape, so its read of the
+// value the body left unchecked fails.
+func probePairCb1129BodyWriteEscapeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			h.stats, _ = fetchHeldPairCb1129()
+			invokePairCb1129(cb)
+		}(func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// A direct call after a body write observes the same write: the stashed
+// callback runs with the flow state at the call, so its read fails just
+// like the escaped shape above.
+func probePairCb1129BodyWriteDirectReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			h.stats, _ = fetchHeldPairCb1129()
+			cb()
+		}(func() {
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}

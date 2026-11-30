@@ -76,6 +76,7 @@ var modRules = []testRule{
 	{name: "golang.org/toolchain@*/VERSION"},
 	{name: "golang.org/toolchain@*/src/cmd/go/main.go"},
 	{name: "golang.org/toolchain@*/src/bytes/bytes.go"},
+	{name: "golang.org/toolchain@*/api/go1.txt"},
 
 	{name: "golang.org/toolchain@*/lib/wasm/go_js_wasm_exec"},
 	{name: "golang.org/toolchain@*/lib/wasm/go_wasip1_wasm_exec"},

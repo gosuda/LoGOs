@@ -23,7 +23,10 @@ import (
 // fork-only standard-library APIs, so without this check logos eject
 // would report success for output that upstream Go rejects. Each miss is
 // reported at its source location; the staging build failure makes logos
-// eject exit nonzero before it writes any output.
+// eject exit nonzero before it writes any output. Verification runs only
+// when the eject verify flag is set (logos eject and logos build
+// --emit-go); lowered listing emission (logos list -export -compiled)
+// skips it, so code logos build accepts always lists.
 // VerifyEjectStdlib reports fork-only standard-library selectors in the main
 // files. Call before lowering: the unlowered tree still holds every call
 // site, including go-group children that lowering desugars away. After
@@ -46,7 +49,7 @@ func VerifyEjectStdlibPrepared(pkg *types2.Package, info *types2.Info, files []*
 }
 
 func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.File, preparedOnly bool) {
-	if base.LogosEject == "" && !base.LogosEjectCheck && !base.LogosEjectCheckPortability {
+	if !base.LogosEjectVerify && !base.LogosEjectCheck && !base.LogosEjectCheckPortability {
 		return
 	}
 	if preparedOnly {
@@ -80,6 +83,9 @@ func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.F
 			return
 		}
 		if !isExportedName(obj.Name()) {
+			return
+		}
+		if isUnexportedMethod(obj) {
 			return
 		}
 		p := obj.Pkg()
@@ -135,6 +141,35 @@ func verifyEjectStdlib(pkg *types2.Package, info *types2.Info, files []*syntax.F
 		}
 		verify(rec.Info, roots, !pkgRewritable && !recRefsNetHTTP(rec.Info))
 	}
+}
+
+// isUnexportedMethod reports whether obj is a method declared on an
+// unexported receiver type. The api files omit such methods even when
+// an exported value exposes them (for example http.NoBody.WriteTo),
+// and upstream Go accepts the call, so a missing inventory row cannot
+// prove a fork-only use.
+func isUnexportedMethod(obj types2.Object) bool {
+	fn, ok := obj.(*types2.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	recv := sig.Recv().Type()
+	for {
+		ptr, ok := recv.(*types2.Pointer)
+		if !ok {
+			break
+		}
+		recv = ptr.Elem()
+	}
+	named, ok := types2.Unalias(recv).(*types2.Named)
+	if !ok || named.Obj() == nil {
+		return false
+	}
+	return !isExportedName(named.Obj().Name())
 }
 
 // mappedEjectStdlibCalls identifies exact call sites with an existing
@@ -621,7 +656,18 @@ func parseUpstreamAPIFile(data []byte, t *upstreamAPI) {
 			// level. Its type, and generic constraints before it, may
 			// contain braces that do not describe interface members.
 			if idx := apiMemberSeparator(tail); idx >= 0 {
-				add(path, apiIdent(tail[idx+1:]))
+				// An embedded field is recorded by its field name, not the
+				// "embedded" keyword: strip the keyword with any pointer and
+				// qualifier so explicit selectors on the field stay ejectable.
+				member := strings.TrimSpace(tail[idx+1:])
+				if e, ok := strings.CutPrefix(member, "embedded "); ok {
+					e = strings.TrimLeft(strings.TrimSpace(e), "*")
+					if dot := strings.LastIndexByte(e, '.'); dot >= 0 {
+						e = e[dot+1:]
+					}
+					member = e
+				}
+				add(path, apiIdent(member))
 				continue
 			}
 			if open := strings.IndexByte(tail, '{'); open >= 0 {

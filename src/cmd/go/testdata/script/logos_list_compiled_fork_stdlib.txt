@@ -1,0 +1,28 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# logos list -export -compiled lowers without the eject portability
+# check: a fork-only selector that logos build accepts must list
+# successfully even though logos eject refuses it (SPEC T-0.3).
+cd m
+logos build ./...
+! logos eject -o out
+stderr 'server\.lgo:6.*fork_stdlib_api.*EnableHTTP2ExtendedConnect'
+! exists out
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example.com/h2portability$'
+
+-- m/go.mod --
+module example.com/h2portability
+
+go 1.27
+
+-- m/server.lgo --
+package h2portability
+
+import "net/http"
+
+func Enable(s *http.Server) {
+	f := s.EnableHTTP2ExtendedConnect
+	_ = f
+}

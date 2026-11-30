@@ -53,6 +53,14 @@ logos build ./...
 logos eject -o out
 exists out/server.go
 
+cd ../nobody
+# A method on an unexported receiver type has no api entry even though
+# an exported value exposes it: http.NoBody.WriteTo builds upstream, so
+# eject must accept the call instead of refusing it as fork-only.
+logos build ./...
+logos eject -o out
+exists out/server.go
+
 -- m/go.mod --
 module example.com/h2portability
 
@@ -143,4 +151,22 @@ func Enable(s *http.Server) {
 	s.EnableHTTP2ExtendedConnect()
 	var m Mine
 	m.EnableHTTP2ExtendedConnect()
+}
+
+-- nobody/go.mod --
+module example.com/h2nobody
+
+go 1.27
+
+-- nobody/server.lgo --
+package h2nobody
+
+import (
+	"io"
+	"net/http"
+)
+
+func Drain(w io.Writer) int64 {
+	n, _ := http.NoBody.WriteTo(w)
+	return n
 }

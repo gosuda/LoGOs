@@ -555,11 +555,63 @@ func (e *jsonEnc) mapBody(lt types2.Type, x string) []string {
 
 func (e *jsonEnc) structBody(lt types2.Type, x, p, a string) []string {
 	body := append(enterFrameStmts(), "_logos_next := byte('{')")
+	gen := walkStructGeneratesJSON(e.fl, lt)
 	for _, f := range jsonEncodedFields(lt) {
-		body = append(body, e.fieldStmts(f, x, p, a)...)
+		body = append(body, e.fieldStmts(f, x, p, a, gen)...)
 	}
 	body = append(body, ifLines("_logos_next == '{'", []string{"_logos_buf = append(_logos_buf, '{')"})...)
 	return append(body, "_logos_buf = append(_logos_buf, '}')")
+}
+
+// walkStructGeneratesJSON reports whether the walk's structural encoding
+// of lt agrees with encoding/json: the payload-alone option form is only
+// valid when the struct has a generated MarshalJSON method, since the
+// reflective form of a skipped struct (anonymous, generic, embedded,
+// interface, or non-string-key map fields) keeps the option envelope.
+func walkStructGeneratesJSON(fl *fileLower, lt types2.Type) bool {
+	named, ok := types2.Unalias(lt).(*types2.Named)
+	if !ok || named.TypeArgs().Len() != 0 {
+		return false
+	}
+	if named.Obj() == nil || userDeclaresMethod(named, "MarshalJSON") {
+		return false
+	}
+	return fl != nil && fl.pkg != nil && fl.pkg.info != nil && fl.pkg.info.LogosStaticJSON[named]
+}
+
+// walkDirectOptionPayload reports whether an option field of a generated
+// walked struct encodes its payload alone. Composite payloads need the
+// shared walk for visit tracking; scalar payloads take the same form as
+// the generated field encoder. Scalar-like payloads that declare JSON
+// methods (and json.Number) also take the direct path: the addressed
+// payload dispatches their methods exactly like the equivalent *T field,
+// matching the generated field encoder fallback. Other shapes keep the
+// reflective envelope wire form.
+func walkDirectOptionPayload(elem types2.Type) bool {
+	elem = unaliasConstView(elem)
+	if _, ok := scalarOfNamedOrBasic(elem); ok {
+		return true
+	}
+	return jsonOptionPayloadIsComposite(elem)
+}
+
+// jsonWalkOptionDirect reports whether an option field of a generated
+// walked struct encodes its payload alone. Unquoted payloads take the
+// direct path when they need the shared walk for visit tracking
+// (composites) or match the generated field encoder (scalars, including
+// scalar-like payloads with JSON methods); a quoted payload takes the
+// quoted direct path only when the payload is quotable (a scalar or
+// json.Number, exactly like the generated field encoder). Other shapes
+// keep the reflective envelope wire form.
+func jsonWalkOptionDirect(elem types2.Type, quoted bool) bool {
+	if !quoted {
+		return walkDirectOptionPayload(elem)
+	}
+	elem = unaliasConstView(elem)
+	if _, ok := scalarOfNamedOrBasic(elem); ok {
+		return true
+	}
+	return false
 }
 
 func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
@@ -574,7 +626,7 @@ func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
 	return access, guards, len(guards) > 0
 }
 
-func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
+func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string, gen bool) []string {
 	access, guards, indirect := jsonFieldAccess(f, x)
 	fp := ""
 	if p != "" || indirect {
@@ -589,7 +641,23 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
 		"_logos_next = ','",
 		"_logos_buf = append(_logos_buf, `" + keyLiteral(f.name) + "`...)",
 	}
-	if f.quoted {
+	o := jsonOptionOf(jsonLowered(f.typ))
+	if gen && o != nil && !types2.LogosOptionIsBare(o.Elem) && jsonWalkOptionDirect(o.Elem, f.quoted) && !hasMarshalMethods(f.typ) {
+		// An option field of a generated walked struct encodes its
+		// payload alone: none is null and a present value goes through
+		// the shared walk with the payload address, exactly like the
+		// equivalent pointer shape. Composite payloads need the walk
+		// for visit tracking; scalar payloads take the same form as the
+		// generated field encoder. A `,string` tag quotes the payload
+		// exactly like the equivalent quoted field. Skipped structs (no
+		// generated method) and options nested inside containers keep
+		// the reflective envelope wire form.
+		if f.quoted {
+			stmts = append(stmts, e.directQuotedOptionFieldStmts(o.Elem, access)...)
+		} else {
+			stmts = append(stmts, e.directOptionFieldStmts(o.Elem, access)...)
+		}
+	} else if f.quoted {
 		stmts = append(stmts, e.quotedStmts(f.typ, access, fp)...)
 	} else {
 		stmts = append(stmts, e.valueStmts(f.typ, access, fp)...)
@@ -599,6 +667,32 @@ func (e *jsonEnc) fieldStmts(f jsonEncField, x, p, a string) []string {
 		stmts = ifLines(guards[i], stmts)
 	}
 	return stmts
+}
+
+// directOptionFieldStmts emits an option struct field: none encodes as
+// null and a present value encodes its payload alone through the shared
+// walk. The payload address is passed so pointer-receiver payload methods
+// dispatch exactly as they do for the equivalent *T field. Options nested
+// inside containers keep the reflective envelope wire form through the
+// ordinary option encoder.
+func (e *jsonEnc) directOptionFieldStmts(elem types2.Type, access string) []string {
+	payload := access + ".Value"
+	return ifElseLines("!"+access+".Present",
+		nullStmts(),
+		e.valueStmts(unaliasConstView(elem), payload, "&("+payload+")"))
+}
+
+// directQuotedOptionFieldStmts emits a quoted option struct field of a
+// generated walked struct: none encodes as null and a present value
+// encodes its payload alone with the quoted payload encoding, exactly
+// like the equivalent quoted field. The payload address is passed so
+// pointer-receiver payload methods dispatch exactly as they do for the
+// equivalent *T field.
+func (e *jsonEnc) directQuotedOptionFieldStmts(elem types2.Type, access string) []string {
+	payload := access + ".Value"
+	return ifElseLines("!"+access+".Present",
+		nullStmts(),
+		e.quotedStmts(unaliasConstView(elem), payload, "&("+payload+")"))
 }
 
 func (e *jsonEnc) quotedStmts(t types2.Type, x, p string) []string {
@@ -779,7 +873,7 @@ func (sc *jsonFieldScan) consider(lv jsonFieldLevel, i int, ft types2.Type) {
 		typ:       sf.Type(),
 		omitEmpty: jsonTagHas(opts, "omitempty"),
 		omitZero:  jsonTagHas(opts, "omitzero"),
-		quoted:    isQuotedJSONKind(ft) && jsonTagHas(opts, "string"),
+		quoted:    isQuotedJSONKind(jsonQuotedCheckType(ft)) && jsonTagHas(opts, "string"),
 	}
 	sc.fields = append(sc.fields, f)
 	if sc.count[lv.key] > 1 {
@@ -801,6 +895,18 @@ func jsonTagHas(opts, name string) bool {
 func isQuotedJSONKind(t types2.Type) bool {
 	b, ok := t.Underlying().(*types2.Basic)
 	return ok && b.Info()&(types2.IsBoolean|types2.IsInteger|types2.IsFloat|types2.IsString) != 0
+}
+
+// jsonQuotedCheckType unwraps a non-bare option for the `,string`
+// quotability check: an option field carrying the tag honors it exactly
+// like the equivalent *T field, so quotability is decided by the payload,
+// not the envelope. Bare options and pointers are already dereferenced
+// by jsonDeref before the check.
+func jsonQuotedCheckType(t types2.Type) types2.Type {
+	if o := jsonOptionOf(unaliasConstView(t)); o != nil && !types2.LogosOptionIsBare(o.Elem) {
+		return unaliasConstView(o.Elem)
+	}
+	return t
 }
 
 func isValidJSONTagName(s string) bool {

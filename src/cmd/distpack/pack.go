@@ -66,6 +66,16 @@ var (
 	goarch     string
 )
 
+// modOmit holds the module-archive omissions. api/** must never join
+// this list: the fork's eject portability verifier reads the Go 1.27
+// API inventory from GOROOT/api, so a module-installed toolchain must
+// verify instead of silently skipping the check.
+var modOmit = []string{
+	"doc/**",
+	"misc/**",
+	"test/**",
+}
+
 func main() {
 	log.SetPrefix("distpack: ")
 	log.SetFlags(0)
@@ -214,13 +224,11 @@ func main() {
 
 	// The module distribution is the binary distribution with unnecessary files removed
 	// and file names using the necessary prefix for the module.
+	// api/** stays shipped: the fork's eject portability verifier reads
+	// the Go 1.27 API inventory from GOROOT/api, so a module-installed
+	// toolchain must verify instead of silently skipping the check.
 	modArch := binArch.Clone()
-	modArch.Remove(
-		"api/**",
-		"doc/**",
-		"misc/**",
-		"test/**",
-	)
+	modArch.Remove(modOmit...)
 	modVers := modVersionPrefix + "-" + version + "." + goosDashGoarch
 	modArch.AddPrefix(modPath + "@" + modVers)
 	modArch.RenameGoMod()

@@ -16,6 +16,9 @@ pkg database/sql, type Null[$0 interface{}] struct #60370
 pkg database/sql, type Null[$0 interface{}] struct, V $0 #60370
 pkg database/sql, type Null[$0 interface{}] struct, Valid bool #60370
 pkg example/generic, type Pair[$0 interface{}, $1 interface{}] struct, Item $1
+pkg os/exec, type ExitError struct, embedded *os.ProcessState
+pkg crypto/ecdsa, type PublicKey struct, embedded elliptic.Curve
+pkg archive/zip, type File struct, embedded FileHeader
 pkg io, type Reader interface { Read }
 pkg io, type ReadCloser interface { Close, Read }
 `)
@@ -29,6 +32,9 @@ pkg io, type ReadCloser interface { Close, Read }
 		{"database/sql", "V"},
 		{"database/sql", "Valid"},
 		{"example/generic", "Item"},
+		{"os/exec", "ProcessState"},
+		{"crypto/ecdsa", "Curve"},
+		{"archive/zip", "FileHeader"},
 		{"io", "Read"},
 		{"io", "Close"},
 	} {
