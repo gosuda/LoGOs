@@ -160,11 +160,13 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 
 // ctTupleAddressable reports whether e can take & in Go: a variable, a
 // selection or index into addressable storage (never a map index), a
-// slice index (addressable even when the slice value is not), a field
-// selected through a pointer (the implicit dereference stays addressable
-// even when the pointer-producing operand is not), or a pointer
-// dereference. Anything else keeps the checker's pointer-method
-// error instead of a temporary.
+// slice index (addressable even when the slice value is not, through a
+// named slice type), an index into a pointer to an array (the implicit
+// dereference stays addressable even when the pointer-producing operand
+// is not), a field selected through a pointer (the implicit dereference
+// stays addressable even when the pointer-producing operand is not), or
+// a pointer dereference. Anything else keeps the checker's
+// pointer-method error instead of a temporary.
 func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.Name:
@@ -182,11 +184,8 @@ func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
 		return ctTupleAddressable(info, e.X)
 	case *syntax.IndexExpr:
 		if t := info.TypeOf(e.X); t != nil {
-			switch types2.Unalias(t).(type) {
-			case *types2.Map:
-				return false
-			case *types2.Slice:
-				return true
+			if v, ok := ctTupleContainer(t); ok {
+				return v
 			}
 		}
 		return ctTupleAddressable(info, e.X)
@@ -195,6 +194,34 @@ func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
 	default:
 		return false
 	}
+}
+
+// ctTupleContainer reports whether an index into a value of type t is
+// addressable without inspecting the indexed value itself: a map index
+// never is, a slice index always is, and an index into a pointer to an
+// array is through the implicit dereference. Named types report through
+// their underlying container. The second result is false when the
+// indexed value itself decides, as for an array value.
+func ctTupleContainer(t types2.Type) (bool, bool) {
+	u := types2.Unalias(t)
+	if named, ok := u.(*types2.Named); ok {
+		u = named.Underlying()
+	}
+	switch u := u.(type) {
+	case *types2.Map:
+		return false, true
+	case *types2.Slice:
+		return true, true
+	case *types2.Pointer:
+		elem := types2.Unalias(u.Elem())
+		if named, ok := elem.(*types2.Named); ok {
+			elem = named.Underlying()
+		}
+		if _, ok := elem.(*types2.Array); ok {
+			return true, true
+		}
+	}
+	return false, false
 }
 
 // ctGroupProjAddressable reports whether the promoted projection of recv
