@@ -4435,18 +4435,20 @@ func (p *logosEFPass) stmt(s syntax.Stmt, st *logosEFState) *logosEFState {
 // stashes function literals for deferred analysis: a callback runs when
 // the deferred body invokes it at exit, not at registration, so analyzing
 // it now would let an intervening reset kill marks the callback re-establishes
-// when the function returns.
+// when the function returns. The returned slice aligns with args: a
+// non-callback position holds nil, so the caller maps each stashed
+// callback to the parameter at the same index.
 func (p *logosEFPass) splitDeferArgs(args []syntax.Expr, st *logosEFState) (*logosEFState, []syntax.Node) {
-	var stashed []syntax.Node
-	for _, arg := range args {
+	stashed := make([]syntax.Node, len(args))
+	for i, arg := range args {
 		switch a := syntax.Unparen(arg).(type) {
 		case *syntax.FuncLit:
 			if a.Body != nil {
-				stashed = append(stashed, a)
+				stashed[i] = a
 				continue
 			}
 		case *syntax.LambdaExpr:
-			stashed = append(stashed, a)
+			stashed[i] = a
 			continue
 		}
 		st = p.expr(arg, st)
@@ -4652,6 +4654,9 @@ func (p *logosEFPass) deferredFunBody(outer *logosEFEffects, lit *syntax.FuncLit
 	// bodies analyzed inside keep ordinary mode through later.
 	p.inCleanup++
 	for _, a := range stashed {
+		if a == nil {
+			continue
+		}
 		s := &logosEFEffects{inside: inside, assigned: make(map[logosEFKey]bool), created: make(map[logosEFKey]string), may: make(map[logosEFKey]logosEFKey)}
 		s.lit = a
 		p.eff = s

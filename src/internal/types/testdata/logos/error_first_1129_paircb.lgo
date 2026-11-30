@@ -204,3 +204,24 @@ func probePairCb1129ResetBeforeInvokeReports() {
 		}()
 	}()
 }
+// A plain value between callbacks must not shift the parameter mapping:
+// the callback still joins at its own parameter's call point, so the
+// later read observes its store.
+func probePairCb1129MixedParamReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(n int, write func()) {
+			_ = n
+			write()
+		}(5, func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}

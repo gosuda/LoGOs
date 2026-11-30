@@ -140,10 +140,13 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	savedCb := p.activeCb
 	p.activeCb = nil
 	if len(call.args) > 0 && call.lit != nil && call.lit.Type != nil {
+		// call.args aligns with the call argument list: nil marks a
+		// non-callback position, so each callback maps to the parameter
+		// at the same index even when plain values sit between callbacks.
 		m := make(map[*Var]syntax.Node, len(call.args))
 		for i, fld := range call.lit.Type.ParamList {
-			if i >= len(call.args) {
-				break
+			if i >= len(call.args) || call.args[i] == nil {
+				continue
 			}
 			if fld == nil || fld.Name == nil {
 				continue
