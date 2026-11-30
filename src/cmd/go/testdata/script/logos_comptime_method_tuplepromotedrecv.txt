@@ -6,6 +6,8 @@ logos run .
 stdout '^11$'
 stdout '^12$'
 stdout '^13$'
+stdout '^27$'
+stdout '^25$'
 cp stdout $WORK/native.txt
 
 logos eject -o out
@@ -84,4 +86,7 @@ func main() {
 	fmt.Println(makeOuter().Update(pair()))
 	fmt.Println(makeVOuter().Update(pair()))
 	fmt.Println(makeOuterMid().Update(pair()))
+	vo := VOuter{Box: Box[Pair]{V: 20}}
+	fmt.Println(vo.Update(pair()))
+	fmt.Println(vo.Box.V)
 }

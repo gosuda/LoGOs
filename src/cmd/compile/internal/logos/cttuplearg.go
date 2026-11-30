@@ -146,16 +146,17 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 		if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
 			outerType := info.TypeOf(site.recv)
 			if fields, _, ok := ctGroupRecvFields(outerType, mc.sel, info, mc.origin); ok {
-				// A promoted receiver projects through the embedded
-				// field path: the last pointer step decides
-				// addressability, so a value effective receiver
-				// reached through an embedded pointer needs no
-				// caller address, while a pure value path still
-				// does.
-				if !ctGroupProjAddressable(info, site.recv, outerType, fields) {
-					// A pointer method must reach the caller's variable, so
-					// the temporary holds its address. Anything else keeps
-					// the checker's pointer-method error.
+				if ctGroupPathHasPointer(outerType, fields) {
+					// A pointer step on the promotion path already
+					// holds the address the pointer method needs,
+					// so the call expands and the temporary keeps
+					// the receiver as is.
+				} else {
+					// An all-value promotion path reaches the
+					// embedded receiver only through the outer
+					// variable, so the temporary holds its
+					// address. Anything else keeps the checker's
+					// pointer-method error.
 					if !ctTupleAddressable(info, site.recv) {
 						return nil, false
 					}
@@ -239,6 +240,46 @@ func ctTupleContainer(t types2.Type) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// ctGroupPathHasPointer reports whether the promotion path from recvType
+// through fields already supplies the address a pointer method needs: the
+// outer type is a pointer, a step passes through a pointer, or the
+// effective receiver is a pointer. Only an all-value path needs the
+// caller's address. It inspects types alone, so callers decide legality
+// and address capture separately.
+func ctGroupPathHasPointer(recvType types2.Type, fields []string) bool {
+	curTyp := recvType
+	for _, f := range fields {
+		curUn := types2.Unalias(curTyp)
+		if _, ok := curUn.(*types2.Pointer); ok {
+			return true
+		}
+		if named, ok := curUn.(*types2.Named); ok {
+			curUn = named.Underlying()
+		}
+		st, ok := curUn.(*types2.Struct)
+		if !ok {
+			return false
+		}
+		next := curTyp
+		found := false
+		for i := 0; i < st.NumFields(); i++ {
+			if st.Field(i).Name() == f {
+				next = st.Field(i).Type()
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+		curTyp = next
+	}
+	if _, ok := types2.Unalias(curTyp).(*types2.Pointer); ok {
+		return true
+	}
+	return false
 }
 
 // ctGroupProjAddressable reports whether the promoted projection of recv
