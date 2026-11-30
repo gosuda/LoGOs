@@ -2498,7 +2498,17 @@ type logosEFPass struct {
 	// arguments while runCleanup analyzes that body. A call to a mapped
 	// parameter runs the stashed callback at that point in the flow, so a
 	// later unconditional reset dominates the callback's stores.
-	activeCb      map[*Var]syntax.Node
+	activeCb map[*Var]syntax.Node
+	// invalidCb maps the parameters whose binding dropped (escaped or
+	// reassigned) to their stashed arguments while runCleanup analyzes
+	// that body. Any read of a mapped parameter is an escape: the
+	// callback may run there, so its cached exit joins as may-run.
+	invalidCb map[*Var]syntax.Node
+	// invalidCbExit caches each dropped callback's exit, computed once
+	// from the cleanup entry, for the escape-point and body-exit joins.
+	// A nil exit (a callback that never returns) joins as no change, so
+	// a reassigned parameter never inherits nonreturning.
+	invalidCbExit map[*Var]*logosEFState
 	inCleanup     int
 	carve         map[syntax.Node]*logosEFState
 	litLoops      map[syntax.Node]map[*syntax.ForStmt]bool
@@ -3846,6 +3856,9 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 		switch x := x.(type) {
 		case *syntax.Name:
 			p.read(x, st)
+			// A read of a dropped callback parameter is an escape: the
+			// callback may run here, so its effects join as may-run.
+			st = p.joinInvalidCb(x, st)
 		case *syntax.SelectorExpr:
 			p.readDest(x, st)
 		case *syntax.IndexExpr:
@@ -5030,6 +5043,15 @@ func (p *logosEFPass) assign(s *syntax.AssignStmt, st *logosEFState) *logosEFSta
 		}
 	}
 	for _, l := range lhs {
+		// Overwriting a dropped callback parameter ends the previous
+		// value: it may have run before the overwrite, so its effects
+		// join here as may-run.
+		if id, ok := syntax.Unparen(l).(*syntax.Name); ok {
+			st = p.joinInvalidCb(id, st)
+			if st == nil {
+				return nil
+			}
+		}
 		st = p.dropDest(st, l)
 	}
 	if plain && len(rhs) == 1 {

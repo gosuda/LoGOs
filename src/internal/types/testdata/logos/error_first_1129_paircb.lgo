@@ -225,3 +225,112 @@ func probePairCb1129MixedParamReports() {
 		}()
 	}()
 }
+// A callback forwarded to a named helper escapes the directly modeled
+// parameter-call path: the stashed callback must still be analyzed, so an
+// unchecked read inside it fails. Dropping the binding and joining the
+// callback as may-run keeps the diagnostic without tracking the callee.
+func invokePairCb1129(f func()) { f() }
+func probePairCb1129EscapeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			invokePairCb1129(cb)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// A callback invoked through a local alias escapes the same way: the alias
+// call is not a direct call of the parameter, so the binding drops and the
+// callback still joins as may-run instead of going unanalyzed.
+func probePairCb1129AliasReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			alias := cb
+			alias()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+			usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+		})
+	}()
+}
+// Reassigning a callback parameter drops its binding: later calls run the
+// new value, so a panicking registration-time callback must not make the
+// cleanup nonreturning. The later deferred read stays reachable and fails.
+func probePairCb1129ReassignReports() {
+	h := heldPairCb1129{}
+	func() {
+		h.stats, _ = fetchHeldPairCb1129()
+		defer func(cb func()) {
+			cb = func() {}
+			cb()
+		}(func() {
+			panic("stop")
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
+// A directly invoked callback keeps its binding: a panicking callback makes
+// the cleanup nonreturning, so code after the enclosing invocation stays
+// unreachable and silent.
+func probePairCb1129DirectCallPanicsSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func(cb func()) {
+			cb()
+		}(func() {
+			panic("stop")
+		})
+	}()
+	usePairCb1129(n)
+}
+// Overwriting a callback parameter without ever calling or escaping it can
+// never run the callback: no fallback joins, so the later deferred read
+// stays silent.
+func probePairCb1129OverwriteSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			cb = func() {}
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+// A body read before the escape runs before the callback can: the escape
+// join must not leak the callback's stores backward, so the early read
+// stays silent while the later deferred read still fails.
+func probePairCb1129ReadBeforeEscapeSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(cb func()) {
+			usePairCb1129(h.stats)
+			invokePairCb1129(cb)
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
