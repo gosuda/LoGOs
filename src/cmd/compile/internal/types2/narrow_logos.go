@@ -2494,9 +2494,11 @@ type logosEFPass struct {
 	// body, built lazily when cleanup mode meets an escaping position.
 	litParents map[syntax.Node]syntax.Node
 	loopDepth  int
-	// inCleanup counts the cleanup bodies under analysis: reads inside
-	// a deferred cleanup must check the stores the cleanup itself
-	// makes, while ordinary reads of the same values stay silent.
+	// activeCb maps a deferred body's callback parameters to their stashed
+	// arguments while runCleanup analyzes that body. A call to a mapped
+	// parameter runs the stashed callback at that point in the flow, so a
+	// later unconditional reset dominates the callback's stores.
+	activeCb      map[*Var]syntax.Node
 	inCleanup     int
 	carve         map[syntax.Node]*logosEFState
 	litLoops      map[syntax.Node]map[*syntax.ForStmt]bool
@@ -3866,6 +3868,30 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 				}
 				st = p.inlineFuncLit(lit, st)
 				return false
+			}
+			// A deferred body's callback runs when the body invokes its
+			// parameter: run the stashed callback at that point in the
+			// flow. A later unconditional reset then dominates the
+			// callback's stores, while a reset before the invocation
+			// does not hide them.
+			if p.activeCb != nil {
+				if name, ok := syntax.Unparen(x.Fun).(*syntax.Name); ok {
+					if v, ok := p.check.Uses[name].(*Var); ok {
+						if cb, ok := p.activeCb[v]; ok {
+							for _, arg := range x.ArgList {
+								st = p.expr(arg, st)
+								if st == nil {
+									return false
+								}
+							}
+							savedCb := p.activeCb
+							p.activeCb = nil
+							st = p.runStashed(cb, st)
+							p.activeCb = savedCb
+							return false
+						}
+					}
+				}
 			}
 			// An opaque call that receives a destination's address may
 			// write it through the pointer: invalidate the pairings it

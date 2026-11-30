@@ -127,58 +127,37 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	// reads elsewhere stay silent.
 	seeded := p.seedCleanupReads(call.lit, st)
 	p.inCleanup++
-	// A callback runs when the cleanup body invokes it, so the body
-	// check observes the callback's stores: collect each callback
-	// exit against the entry first, then analyze the body with those
-	// effects visible. Otherwise a body read after its callback
-	// invocation misses the unchecked-result diagnostic, and joining
-	// the callback's exit afterward cannot recheck that read.
-	var exits []*logosEFState
-	bodyIn := seeded
-	if len(call.args) > 0 {
-		exits = make([]*logosEFState, len(call.args))
-	}
-	for i, a := range call.args {
-		exits[i] = p.runStashed(a, seeded)
-		bodyIn = logosEFJoin(bodyIn, exits[i])
-	}
-	out := p.inlineFuncLit(call.lit, bodyIn)
-	// A body that never returns (a panic no callback recovers) has no
-	// normal continuation: the callbacks above were still checked for
-	// their own diagnostics, but joining a normally returning exit
-	// here would resurrect a continuation the cleanup does not have
-	// and lose the panic.
-	terminated := out == nil
-	if !terminated {
-		for _, cb := range exits {
-			out = logosEFJoin(out, cb)
-		}
-	}
-	if len(call.args) > 1 {
-		// A later callback additionally observes the earlier
-		// callbacks' stores, as the previously sequential argument
-		// analysis did, and argument order must not decide: check
-		// each callback with every other callback's effects
-		// visible, so a writer's unchecked store reaches a reader
-		// the body invokes after it even when the reader is listed
-		// first. Each callback's own exit stays out of its input,
-		// so a callback that reads before it writes stays silent.
-		// Re-analysis cannot double-report: reads dedupe per
-		// position. A terminated body still checks every callback
-		// this way; their exits just join no continuation.
-		for i, a := range call.args {
-			others := seeded
-			for j, e := range exits {
-				if j != i {
-					others = logosEFJoin(others, e)
-				}
+	// A callback runs when the cleanup body invokes its parameter, so
+	// its stores join the flow at that call point. Joining a
+	// precomputed exit at body entry or exit cannot sequence a reset
+	// around the invocation: an exit join after the body resurrects a
+	// mark a later unconditional reset removed, while an entry join
+	// lets that reset hide a store a later invocation re-establishes.
+	// Running the stashed callback inline at each parameter call keeps
+	// both orders: a reset after the call dominates, a call after the
+	// reset re-establishes, and sequential invocations thread
+	// writer-to-reader stores through the body in invocation order.
+	savedCb := p.activeCb
+	p.activeCb = nil
+	if len(call.args) > 0 && call.lit != nil && call.lit.Type != nil {
+		m := make(map[*Var]syntax.Node, len(call.args))
+		for i, fld := range call.lit.Type.ParamList {
+			if i >= len(call.args) {
+				break
 			}
-			cb := p.runStashed(a, others)
-			if !terminated {
-				out = logosEFJoin(out, cb)
+			if fld == nil || fld.Name == nil {
+				continue
+			}
+			if v, ok := p.check.Defs[fld.Name].(*Var); ok {
+				m[v] = call.args[i]
 			}
 		}
+		if len(m) > 0 {
+			p.activeCb = m
+		}
 	}
+	out := p.inlineFuncLit(call.lit, seeded)
+	p.activeCb = savedCb
 	p.inCleanup--
 	out = p.dropCleanupSeeds(st, seeded, out)
 	if call.onError {

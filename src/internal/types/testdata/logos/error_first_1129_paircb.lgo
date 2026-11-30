@@ -162,3 +162,45 @@ func probePairCb1129PanicCbUnreachableStaysSilent() {
 	usePairCb1129(n)
 }
 
+// A reset after the callback invocation dominates its stores: the body
+// leaves h definitely zeroed, so a later deferred read stays silent.
+// Joining the callback exit at body entry or exit would resurrect the
+// callback's mark that the reset removed.
+func probePairCb1129ResetAfterInvokeStaysSilent() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			write()
+			h = heldPairCb1129{}
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats)
+			}
+		}()
+	}()
+}
+// A reset before the callback invocation does not hide its stores: the
+// call re-establishes the unchecked mark, so a later deferred read fails.
+func probePairCb1129ResetBeforeInvokeReports() {
+	h := heldPairCb1129{}
+	func() {
+		defer func(write func()) {
+			h = heldPairCb1129{}
+			write()
+		}(func() {
+			h.stats, _ = fetchHeldPairCb1129()
+		})
+	}()
+	func() {
+		defer func() {
+			if h.err == nil {
+				usePairCb1129(h.stats /* ERROR "read of h.stats before its error is checked" */)
+			}
+		}()
+	}()
+}
