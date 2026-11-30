@@ -156,3 +156,43 @@ func TestJSONOptionScalarInWalkedStruct(t *testing.T) {
 		t.Fatalf("walked scalar option field takes the container envelope:\n%s", text)
 	}
 }
+
+// TestJSONOptionQuotedScalarInWalkedStruct pins the quoted half of the walked
+// generated-struct rule: when a composite option payload reaches a generated
+// struct through the shared walk, a scalar option field tagged `,string`
+// must encode its payload alone with the quoted payload encoding, exactly
+// like the generated field encoder. Before the fix the walk dropped the tag
+// and emitted the bare payload.
+func TestJSONOptionQuotedScalarInWalkedStruct(t *testing.T) {
+	text := ejectJSONReview(t, "json_option_walkquoted", "package main\n\ntype QMid struct {\nN int? `json:\"n,string\"`\n}\n\ntype QTop struct {\nMid QMid? `json:\"mid\"`\n}\n")
+	// The package root keeps its own generated MarshalJSON with the
+	// correct quoted encoding, so scope the assertions to the shared
+	// walk encoder for *QMid.
+	walk := walkFuncContaining(t, text, "(*_logos_x).N.Present")
+	if strings.Contains(walk, "\"Value\"") {
+		t.Fatalf("walked quoted scalar option field takes the container envelope:\n%s", walk)
+	}
+	if !strings.Contains(walk, "'\"'") {
+		t.Fatalf("walked quoted scalar option field does not quote its payload:\n%s", walk)
+	}
+}
+
+// walkFuncContaining returns the ejected walk encoder function containing
+// marker, so review tests can pin the shared walk encoding without
+// matching the root generated method for the same type.
+func walkFuncContaining(t *testing.T, text, marker string) string {
+	t.Helper()
+	at := strings.Index(text, marker)
+	if at < 0 {
+		t.Fatalf("walk encoder containing %q not found:\n%s", marker, text)
+	}
+	fn := strings.LastIndex(text[:at], "func ")
+	if fn < 0 {
+		t.Fatalf("walk encoder start not found:\n%s", text)
+	}
+	rest := text[fn:]
+	if end := strings.Index(rest[len("func "):], "\nfunc "); end >= 0 {
+		return rest[:len("func ")+end]
+	}
+	return rest
+}
