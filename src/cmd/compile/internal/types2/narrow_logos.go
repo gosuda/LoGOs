@@ -2496,19 +2496,23 @@ type logosEFPass struct {
 	loopDepth  int
 	// activeCb maps a deferred body's callback parameters to their stashed
 	// arguments while runCleanup analyzes that body. A call to a mapped
-	// parameter runs the stashed callback at that point in the flow, so a
-	// later unconditional reset dominates the callback's stores.
-	activeCb map[*Var]syntax.Node
+	// parameter runs the stashed callbacks at that point in the flow, so a
+	// later unconditional reset dominates the callbacks' stores. A variadic
+	// parameter maps to every stashed argument past its position.
+	activeCb map[*Var][]syntax.Node
 	// invalidCb maps the parameters whose binding dropped (escaped or
 	// reassigned) to their stashed arguments while runCleanup analyzes
-	// that body. Any read of a mapped parameter is an escape: the
-	// callback may run there, so its cached exit joins as may-run.
-	invalidCb map[*Var]syntax.Node
-	// invalidCbExit caches each dropped callback's exit, computed once
-	// from the cleanup entry, for the escape-point and body-exit joins.
-	// A nil exit (a callback that never returns) joins as no change, so
-	// a reassigned parameter never inherits nonreturning.
-	invalidCbExit map[*Var]*logosEFState
+	// that body. Any read of a mapped parameter is an escape: each
+	// callback runs with the flow state at that point and its exit joins
+	// as may-run. Joining instead of sequencing never propagates a
+	// callback panic, so a reassigned parameter never inherits
+	// nonreturning from the registration-time callback. A nil exit (a
+	// callback that never returns) joins as no change.
+	invalidCb map[*Var][]syntax.Node
+	// invalidSeen records which dropped parameters the flow visited while
+	// runCleanup analyzes the body. The body-exit fallback only covers
+	// parameters the flow never visited.
+	invalidSeen   map[*Var]bool
 	inCleanup     int
 	carve         map[syntax.Node]*logosEFState
 	litLoops      map[syntax.Node]map[*syntax.ForStmt]bool
@@ -3883,14 +3887,15 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 				return false
 			}
 			// A deferred body's callback runs when the body invokes its
-			// parameter: run the stashed callback at that point in the
+			// parameter: run the stashed callbacks at that point in the
 			// flow. A later unconditional reset then dominates the
-			// callback's stores, while a reset before the invocation
-			// does not hide them.
+			// callbacks' stores, while a reset before the invocation
+			// does not hide them. A variadic parameter runs every stashed
+			// argument past its position in order.
 			if p.activeCb != nil {
 				if name, ok := syntax.Unparen(x.Fun).(*syntax.Name); ok {
 					if v, ok := p.check.Uses[name].(*Var); ok {
-						if cb, ok := p.activeCb[v]; ok {
+						if cbs, ok := p.activeCb[v]; ok {
 							for _, arg := range x.ArgList {
 								st = p.expr(arg, st)
 								if st == nil {
@@ -3899,7 +3904,12 @@ func (p *logosEFPass) expr(n syntax.Node, st *logosEFState) *logosEFState {
 							}
 							savedCb := p.activeCb
 							p.activeCb = nil
-							st = p.runStashed(cb, st)
+							for _, cb := range cbs {
+								st = p.runStashed(cb, st)
+								if st == nil {
+									break
+								}
+							}
 							p.activeCb = savedCb
 							return false
 						}

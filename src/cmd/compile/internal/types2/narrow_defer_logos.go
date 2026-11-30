@@ -139,91 +139,109 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 	// writer-to-reader stores through the body in invocation order.
 	// A binding is valid only while its parameter is never assigned
 	// and never used other than as a direct synchronous callee. An
-	// escaped parameter (forwarded to another call, stored in an alias)
-	// or a reassigned one drops its binding: the callback may run at an
-	// unknown point or not at all, so its effects join as may-run and
-	// never claim nonreturning from it.
+	// escaped parameter (forwarded to another call, stored in an alias,
+	// ranged over, or captured) or a reassigned one drops its binding:
+	// the callback may run at that point or later, so each stashed
+	// callback runs with the flow state at each point that may run it
+	// and its exit joins as may-run. Joining instead of sequencing never
+	// propagates a callback panic, so a reassigned parameter never
+	// inherits nonreturning from the registration-time callback. With
+	// no bindings active the fallback never chains into another stashed
+	// callback.
 	savedCb := p.activeCb
 	savedInvalid := p.invalidCb
-	savedInvalidExit := p.invalidCbExit
+	savedSeen := p.invalidSeen
 	p.activeCb = nil
 	p.invalidCb = nil
-	p.invalidCbExit = nil
-	m := make(map[*Var]syntax.Node, len(call.args))
-	invalidM := make(map[*Var]syntax.Node, len(call.args))
-	var invalid []syntax.Node
+	p.invalidSeen = nil
+	m := make(map[*Var][]syntax.Node, len(call.args))
+	invalidM := make(map[*Var][]syntax.Node, len(call.args))
 	if len(call.args) > 0 && call.lit != nil && call.lit.Type != nil {
 		// call.args aligns with the call argument list: nil marks a
 		// non-callback position, so each callback maps to the parameter
 		// at the same index even when plain values sit between callbacks.
-		for i, fld := range call.lit.Type.ParamList {
-			if i >= len(call.args) || call.args[i] == nil {
-				continue
-			}
-			if fld == nil || fld.Name == nil {
-				continue
-			}
-			if v, ok := p.check.Defs[fld.Name].(*Var); ok {
-				if valid, mayRun := p.callbackBinding(call.lit, v); valid {
-					m[v] = call.args[i]
-				} else if mayRun {
-					invalidM[v] = call.args[i]
-					invalid = append(invalid, call.args[i])
+		// A variadic final parameter collects every trailing argument:
+		// ranging over it may run each one, so each must be analyzed.
+		params := call.lit.Type.ParamList
+		variadic := false
+		if len(params) > 0 {
+			if last := params[len(params)-1]; last != nil {
+				if _, ok := syntax.Unparen(last.Type).(*syntax.DotsType); ok {
+					variadic = true
 				}
 			}
 		}
-	}
-	// Conservative fallback for dropped bindings: analyze each callback
-	// once from the entry for its own diagnostics, then join its exit
-	// where the body touches the parameter and at the body exit. Joining
-	// instead of sequencing never propagates a callback panic, so a
-	// reassigned parameter never inherits nonreturning from the
-	// registration-time callback. With no bindings active the fallback
-	// never chains into another stashed callback.
-	invalidExits := make(map[*Var]*logosEFState, len(invalidM))
-	for v, cb := range invalidM {
-		invalidExits[v] = p.runStashed(cb, seeded)
+		for i, fld := range params {
+			if fld == nil || fld.Name == nil {
+				continue
+			}
+			v, ok := p.check.Defs[fld.Name].(*Var)
+			if !ok {
+				continue
+			}
+			var cbs []syntax.Node
+			if variadic && i == len(params)-1 {
+				for j := i; j < len(call.args); j++ {
+					if call.args[j] != nil {
+						cbs = append(cbs, call.args[j])
+					}
+				}
+				if len(cbs) == 0 {
+					continue
+				}
+			} else {
+				if i >= len(call.args) || call.args[i] == nil {
+					continue
+				}
+				cbs = []syntax.Node{call.args[i]}
+			}
+			if valid, mayRun := p.callbackBinding(call.lit, v); valid {
+				m[v] = append(m[v], cbs...)
+			} else if mayRun {
+				invalidM[v] = append(invalidM[v], cbs...)
+			}
+		}
 	}
 	if len(m) > 0 {
 		p.activeCb = m
 	}
 	if len(invalidM) > 0 {
 		p.invalidCb = invalidM
-		p.invalidCbExit = invalidExits
+		p.invalidSeen = make(map[*Var]bool, len(invalidM))
 	}
 	out := p.inlineFuncLit(call.lit, seeded)
 	p.activeCb = nil
 	p.invalidCb = nil
-	p.invalidCbExit = nil
-	// A body that never returns has no normal continuation: the fallback
-	// above was still checked for its own diagnostics, but joining a
+	seen := p.invalidSeen
+	p.invalidSeen = nil
+	// A body that never returns has no normal continuation: joining a
 	// normally returning exit here would resurrect a continuation the
-	// cleanup does not have.
+	// cleanup does not have. With no normal exit there is nothing for a
+	// may-run callback to join into.
 	if out != nil {
-		for _, cb := range invalid {
-			out = logosEFJoin(out, p.runStashed(cb, seeded))
-		}
-		if len(invalid) > 1 {
-			// Later callbacks observe earlier ones in listed order above;
-			// argument order must not decide, so check each callback with
-			// every other callback's effects visible. Each callback's own
-			// exit stays out of its input. Re-analysis cannot
-			// double-report: reads dedupe per position.
-			for i, cb := range invalid {
-				others := seeded
-				for j, e := range invalid {
-					if j == i {
-						continue
-					}
-					others = logosEFJoin(others, p.runStashed(e, seeded))
-				}
-				out = logosEFJoin(out, p.runStashed(cb, others))
+		// Escaped callbacks already joined at each escape point with the
+		// flow state there, which threads body writes before the escape
+		// into the callback's reads and carries the callback's stores to
+		// the exit. Rejoining them here would resurrect marks a later
+		// reset removed, so the exit only covers parameters the flow
+		// never visited (for example a direct go invocation of the
+		// parameter, whose callee the flow does not read): analyze those
+		// once from the entry for their own diagnostics. A callback the
+		// flow never visited cannot have observed a body write, so the
+		// entry state is its correct input. Reads dedupe per position,
+		// so re-analysis never double-reports.
+		for v, cbs := range invalidM {
+			if seen != nil && seen[v] {
+				continue
+			}
+			for _, cb := range cbs {
+				out = logosEFJoin(out, p.runStashed(cb, seeded))
 			}
 		}
 	}
 	p.activeCb = savedCb
 	p.invalidCb = savedInvalid
-	p.invalidCbExit = savedInvalidExit
+	p.invalidSeen = savedSeen
 	p.inCleanup--
 	out = p.dropCleanupSeeds(st, seeded, out)
 	if call.onError {
@@ -310,23 +328,37 @@ func (p *logosEFPass) callbackBinding(lit *syntax.FuncLit, v *Var) (valid, mayRu
 	return false, false
 }
 
-// joinInvalidCb joins the cached exit of a dropped callback parameter at
-// an escape: any read of the parameter may run the callback, so its
-// effects join as may-run. Joining instead of sequencing never propagates
+// joinInvalidCb runs each stashed callback of a dropped parameter with the
+// flow state at its escape and joins the exit as may-run: any read of the
+// parameter may run the callback there, so a body write before the escape
+// is visible to the callback's reads and the callback's stores reach the
+// state after the escape. Joining instead of sequencing never propagates
 // a callback panic, and joining nil (a dead path or a nonreturning
 // callback) changes nothing.
 func (p *logosEFPass) joinInvalidCb(id *syntax.Name, st *logosEFState) *logosEFState {
-	if st == nil || p.invalidCb == nil || p.invalidCbExit == nil {
+	if st == nil || p.invalidCb == nil {
 		return st
 	}
 	v, ok := p.check.Uses[id].(*Var)
 	if !ok {
 		return st
 	}
-	if _, ok := p.invalidCb[v]; !ok {
+	cbs, ok := p.invalidCb[v]
+	if !ok {
 		return st
 	}
-	return logosEFJoin(st, p.invalidCbExit[v])
+	if p.invalidSeen != nil {
+		p.invalidSeen[v] = true
+	}
+	for _, cb := range cbs {
+		if exit := p.runStashed(cb, st); exit != nil {
+			st = logosEFJoin(st, exit)
+		}
+		if st == nil {
+			return nil
+		}
+	}
+	return st
 }
 
 // dropCleanupSeeds forgets the ordinary entries seedCleanupReads added
