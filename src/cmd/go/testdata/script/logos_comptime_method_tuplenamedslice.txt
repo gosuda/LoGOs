@@ -1,0 +1,97 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^tuple 7$'
+stdout '^group 42$'
+stdout '^ptrarr 43$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+
+-- w/go.mod --
+module example.com/methodtuplenamedslice
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Box[T any] struct {
+	V int
+}
+
+func (b *Box[T]) Update(v int) {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	_ = n
+	b.V = v
+}
+
+func (b *Box[T]) Update2(x, y int) {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	_ = n
+	b.V = x + y
+}
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Boxes []Box[Pair]
+
+var boxes = Boxes{{V: 1}, {V: 2}}
+
+func getBoxes() Boxes {
+	return boxes
+}
+
+func pair() (int, int) {
+	return 3, 4
+}
+
+var arr = [2]Box[Pair]{{V: 5}, {V: 6}}
+
+func getArrPtr() *[2]Box[Pair] {
+	return &arr
+}
+
+func runUpdate(ctx context.Context) error {
+	go group (ctx) {
+		go getBoxes()[0].Update(42)
+		go getArrPtr()[1].Update(43)
+	}
+	return nil
+}
+
+func main() {
+	getBoxes()[1].Update2(pair())
+	if err := runUpdate(context.Background()); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+	fmt.Println("tuple", boxes[1].V)
+	fmt.Println("group", boxes[0].V)
+	fmt.Println("ptrarr", arr[1].V)
+}

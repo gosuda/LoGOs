@@ -1,0 +1,73 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^5$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/methodpromotedrecv
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Box[T any] struct {
+	V int
+}
+
+type Outer struct {
+	*Box[Pair]
+}
+
+func (b Box[T]) Report(release chan bool, out chan int) {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	_ = n
+	//logos:allow(correctness::unbounded_channel_op)
+	<-release
+	//logos:allow(correctness::unbounded_channel_op)
+	out <- b.V
+}
+
+func runPromoted(ctx context.Context) error {
+	outer := Outer{Box: &Box[Pair]{V: 5}}
+	release := make(chan bool, 1)
+	out := make(chan int, 1)
+	go group (ctx) {
+		go outer.Report(release, out)
+		outer.Box.V = 99
+		release <- true
+	}
+	fmt.Println(<-out)
+	return nil
+}
+
+func main() {
+	if err := runPromoted(context.Background()); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+}

@@ -1,0 +1,66 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^17$'
+stdout '^10 10$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+
+-- w/go.mod --
+module example.com/methodtuplerecvmut
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct {
+	V int
+}
+
+func (b Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	seen = append(seen, b.V)
+	return b.V + x + y + n
+}
+
+type Pair struct {
+	A int
+	B string
+}
+
+var p = &Box[Pair]{V: 1}
+
+var seen []int
+
+func pair() (int, int) {
+	p.V = 10
+	return 2, 3
+}
+
+func main() {
+	defer func() {
+		fmt.Println(seen[0], seen[1])
+	}()
+	fmt.Println(p.Add(pair()))
+	p.V = 1
+	defer p.Add(pair())
+}

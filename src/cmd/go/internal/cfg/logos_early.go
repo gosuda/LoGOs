@@ -12,6 +12,7 @@ import (
 
 	"cmd/go/internal/fsys"
 	"cmd/internal/pkgpattern"
+	"cmd/internal/quoted"
 	"golang.org/x/mod/modfile"
 )
 
@@ -64,7 +65,7 @@ func MaybeRelaunchEarly() {
 	if UnderGoRoot(".") {
 		return
 	}
-	if initOverlayFromArgs(raw, cmd) {
+	if initOverlayFromArgs(rest, cmd) {
 		defer fsys.ResetOverlay()
 	}
 	if MainModuleMarkedByLogos() {
@@ -110,6 +111,7 @@ func firstNonFlagArg(args []string) string {
 // argument, exactly as the flag parser leaves it.
 var valueFlags = map[string]bool{
 	"-o":                    true,
+	"-O":                    true,
 	"-mod":                  true,
 	"-modfile":              true,
 	"-overlay":              true,
@@ -183,14 +185,17 @@ func takesValue(flag string) bool {
 // version queries are skipped, and words the file system does not resolve
 // fall back to the working-directory rule below.
 func namedLogosTarget(cmd string, args []string) (string, bool) {
-	if cmd == "mod" && firstNonFlagArg(args) == "tidy" {
-		// `go mod tidy` takes no package arguments and loads "all":
-		// without this branch the word "tidy" would read as a package
-		// and plain go would drop dependencies its LoGOs packages need.
-		if scopeHoldsLogos() {
-			return "all pattern meets LoGOs sources", true
+	if cmd == "mod" {
+		// `go mod tidy` and `go mod vendor` take no package arguments and
+		// load "all": without this branch the subcommand word would read
+		// as a package, and plain go would drop dependencies its LoGOs
+		// packages need or clear a vendor tree it must restore.
+		if sub := firstNonFlagArg(args); sub == "tidy" || sub == "vendor" {
+			if scopeHoldsLogos() {
+				return "all pattern meets LoGOs sources", true
+			}
+			return "", false
 		}
-		return "", false
 	}
 	var paths []string
 	skipNext := false
@@ -249,11 +254,12 @@ func runPackageArgs(paths []string) []string {
 	return paths[:1]
 }
 
-// anyTargetResolves reports whether any collected word names a package:
-// an existing file or directory, the "all" pattern, a wildcard pattern,
-// or a main-module directory through the exact import-path mapping.
-// Words that resolve to nothing name no package, so the caller falls back
-// to the working directory instead of skipping its check.
+// anyTargetResolves reports whether any collected word names a package: an
+// existing file or directory, the "all" pattern, a wildcard pattern, a
+// standard-library directory, or a main-module directory through the exact
+// import-path mapping. Words that resolve to nothing name no package, so
+// the caller falls back to the working directory instead of skipping its
+// check.
 func anyTargetResolves(paths []string) bool {
 	for _, p := range paths {
 		if p == "all" || strings.Contains(p, "...") {
@@ -265,8 +271,22 @@ func anyTargetResolves(paths []string) bool {
 		if _, ok := exactModuleDir(p); ok {
 			return true
 		}
+		if isStdDir(p) {
+			return true
+		}
 	}
 	return false
+}
+
+// isStdDir reports whether p names a directory of the standard library.
+// From an unmarked LoGOs directory `go build fmt` names a package, so the
+// working-directory fallback must not fire for it.
+func isStdDir(p string) bool {
+	if p == "" || strings.Contains(p, "@") || strings.Contains(p, "...") {
+		return false
+	}
+	fi, err := fsys.Stat(filepath.Join(GOROOTsrc, filepath.FromSlash(p)))
+	return err == nil && fi.IsDir()
 }
 
 // argTargetHoldsLogos reports whether one command argument names a local
@@ -315,6 +335,10 @@ func argTargetHoldsLogos(p string) (string, bool) {
 // decides: a version query, a wildcard, an element no import can name
 // (vendor, testdata, dot and underscore trees), an escape above the root,
 // or a directory owned by a nested module outside the scope never maps.
+// Overlapping workspace modules can map one import path twice: when one
+// of the directories holds Go files and another holds only LoGOs sources,
+// the Go provider wins, or relaunching would expose both and fail the
+// build as ambiguously provided.
 func exactModuleDir(p string) (string, bool) {
 	if strings.Contains(p, "@") || strings.Contains(p, "...") {
 		return "", false
@@ -324,6 +348,7 @@ func exactModuleDir(p string) (string, bool) {
 		return "", false
 	}
 	roots := memberRootSet(s)
+	var first, firstGo string
 	for _, m := range s.members {
 		if m.path == "" {
 			continue
@@ -370,7 +395,20 @@ func exactModuleDir(p string) (string, bool) {
 		if UnderGoRoot(dir) {
 			continue
 		}
-		return dir, true
+		if first == "" {
+			first = dir
+		}
+		if firstGo == "" {
+			if isGo, _ := fsys.IsGoDir(dir); isGo {
+				firstGo = dir
+			}
+		}
+	}
+	if firstGo != "" {
+		return firstGo, true
+	}
+	if first != "" {
+		return first, true
 	}
 	return "", false
 }
@@ -385,17 +423,44 @@ func dirTargetHoldsLogos(dir string) bool {
 }
 
 // initOverlayFromArgs points the overlay-aware file system at the -overlay
-// file named on the command line, so the marker check reads the overlaid
-// go.work, go.mod, and logos.toml contents. Only build arguments are
-// scanned: for run the scan stops at the package argument, and everywhere
-// it stops at -args and --, so a program's own -overlay never becomes a
-// build overlay. It reports whether the overlay was loaded; the caller
-// resets it before returning without relaunching, so toolchain selection
-// observes the disk exactly as plain go would. A bad value restores the
-// previous state; flag parsing and InitWorkfile report the error later.
+// file named on the command line or in GOFLAGS, so the marker check reads
+// go.work, go.mod, and logos.toml contents. args are the command's
+// arguments without the command word. Only build arguments are scanned,
+// and a flag value never names one: for run the scan stops at the package
+// argument, and everywhere it stops at -args and --. For `go run` only an
+// -overlay before the package or file list is a build overlay; an -overlay
+// at or after the package belongs to the program. It reports whether the
+// overlay was loaded; the caller resets it before returning without
+// relaunching, so toolchain selection observes the disk exactly as plain
+// go would. A bad value restores the previous state; flag parsing and
+// InitWorkfile report the error later.
 func initOverlayFromArgs(args []string, cmd string) bool {
+	val, present := overlayFlagValue(args, cmd)
+	if !present {
+		val, _ = overlayFlagValue(goflagsOverlayArgs(), "")
+	}
+	if val == "" {
+		return false
+	}
+	saved := fsys.OverlayFile
+	fsys.OverlayFile = val
+	if err := fsys.Init(); err != nil {
+		fsys.OverlayFile = saved
+		return false
+	}
+	return true
+}
+
+// overlayFlagValue scans build arguments for an -overlay value, skipping
+// the value of every flag that takes one. It also reports whether the
+// flag was present: an explicit -overlay= disables the overlay and must
+// not fall back to GOFLAGS, which only applies when the command line is
+// silent. The last occurrence wins.
+func overlayFlagValue(args []string, cmd string) (string, bool) {
 	var val string
-	for i, a := range args {
+	var present bool
+	for i := 0; i < len(args); i++ {
+		a := args[i]
 		if a == "--" || a == "-args" {
 			break
 		}
@@ -411,23 +476,32 @@ func initOverlayFromArgs(args []string, cmd string) bool {
 		case a == "-overlay" || a == "--overlay":
 			if i+1 < len(args) && args[i+1] != "" && args[i+1][0] != '-' {
 				val = args[i+1]
+				present = true
 			}
 		case strings.HasPrefix(a, "-overlay="):
 			val = a[len("-overlay="):]
+			present = true
 		case strings.HasPrefix(a, "--overlay="):
 			val = a[len("--overlay="):]
+			present = true
+		}
+		if !strings.Contains(a, "=") && takesValue(a) && i+1 < len(args) && args[i+1] != "" && args[i+1][0] != '-' {
+			i++
 		}
 	}
-	if val == "" {
-		return false
+	return val, present
+}
+
+func goflagsOverlayArgs() []string {
+	raw := Getenv("GOFLAGS")
+	if raw == "" {
+		return nil
 	}
-	saved := fsys.OverlayFile
-	fsys.OverlayFile = val
-	if err := fsys.Init(); err != nil {
-		fsys.OverlayFile = saved
-		return false
+	args, err := quoted.Split(raw)
+	if err != nil {
+		return nil
 	}
-	return true
+	return args
 }
 
 // logosScopeModule is one main module the early check can see: a workspace
@@ -524,13 +598,15 @@ func scopeHoldsLogos() bool {
 		return false
 	}
 	always := func(string) bool { return true }
-	return walkScopeLogos(s, always, always)
+	return walkScopeLogos(s, always, always, false)
 }
 
 // walkScopeLogos walks every scope member and reports whether a directory
 // whose import path matches match holds LoGOs sources and no .go files.
-// treeCanMatch prunes subtrees the pattern cannot match.
-func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
+// treeCanMatch prunes subtrees the pattern cannot match. allowVendor keeps
+// a vendor subtree when the pattern explicitly names it; otherwise vendor
+// trees never count, mirroring the package matcher.
+func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool, allowVendor bool) bool {
 	ignores := make(map[string]*logosIgnorePatterns, len(s.members))
 	for _, m := range s.members {
 		if m.path == "" {
@@ -544,7 +620,19 @@ func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
 			ignore = parseLogosIgnorePatterns(m.root)
 			ignores[m.root] = ignore
 		}
-		if walkMemberLogos(m, match, treeCanMatch, ignore) {
+		if walkMemberLogos(m, match, treeCanMatch, allowVendor, ignore) {
+			return true
+		}
+	}
+	return false
+}
+
+// PatternNamesVendor reports whether a ...-style pattern explicitly names
+// a vendor element, so a walk keeps the vendor subtree the package matcher
+// itself would match: MatchPattern matches an explicitly named vendor path.
+func PatternNamesVendor(p string) bool {
+	for _, el := range strings.Split(filepath.ToSlash(p), "/") {
+		if el == "vendor" {
 			return true
 		}
 	}
@@ -555,11 +643,11 @@ func walkScopeLogos(s logosScope, match, treeCanMatch func(string) bool) bool {
 // whose import path (the member path joined with the slash-separated path
 // relative to the root) matches match holds LoGOs sources and no .go
 // files. Eligibility mirrors the package walker: dot, underscore, and
-// testdata trees are skipped, vendor subtrees are pruned, nested modules
-// are skipped (they get their own walk when they are scope members),
-// go.mod ignore rules apply, and subtrees the pattern cannot match are
-// pruned.
-func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, ignore *logosIgnorePatterns) bool {
+// testdata trees are skipped, nested modules are skipped (they get their
+// own walk when they are scope members), go.mod ignore rules apply, and
+// subtrees the pattern cannot match are pruned. Vendor subtrees are pruned
+// unless allowVendor names them through the pattern, as MatchPattern does.
+func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, allowVendor bool, ignore *logosIgnorePatterns) bool {
 	root := m.root
 	stack := []string{root}
 	for len(stack) > 0 {
@@ -573,7 +661,7 @@ func walkMemberLogos(m logosScopeModule, match, treeCanMatch func(string) bool, 
 			}
 			relSlash = filepath.ToSlash(rel)
 			_, elem := filepath.Split(d)
-			if skipDirElem(elem) || elem == "vendor" {
+			if skipDirElem(elem) || (elem == "vendor" && !allowVendor) {
 				continue
 			}
 			if st, err := fsys.Stat(filepath.Join(d, "go.mod")); err == nil && !st.IsDir() {
@@ -698,8 +786,9 @@ func findUpFile(dir, name string) string {
 
 // patternMeetsLogos reports whether a ...-style pattern's walk would meet a
 // directory with LoGOs sources and no .go files. Only a directory the full
-// pattern matches counts; vendor trees and go.mod ignore exclusions never
-// do. A workspace-root pattern unions the workspace members, mirroring
+// pattern matches counts; a vendor tree counts only when the pattern
+// explicitly names that vendor path, and go.mod ignore exclusions never
+// count. A workspace-root pattern unions the workspace members, mirroring
 // matchLogosWorkspaceRoot.
 func patternMeetsLogos(p string) bool {
 	if isLocalPattern(p) {
@@ -709,13 +798,21 @@ func patternMeetsLogos(p string) bool {
 	if len(s.members) == 0 {
 		return false
 	}
-	return walkScopeLogos(s, pkgpattern.MatchPattern(p), pkgpattern.TreeCanMatchPattern(p))
+	return walkScopeLogos(s, pkgpattern.MatchPattern(p), pkgpattern.TreeCanMatchPattern(p), PatternNamesVendor(p))
 }
 
 // isLocalPattern reports whether p names the file system: a relative ./
-// or ../ path or an absolute one, mirroring search.Match.IsLocal.
+// or ../ path or an absolute one, mirroring search.Match.IsLocal. It
+// classifies the slash form, since CleanPatterns rewrites backslashes in a
+// relative argument, so on Windows `.\...` is a local pattern too.
 func isLocalPattern(p string) bool {
-	return p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || filepath.IsAbs(p)
+	if p == "." || p == ".." || strings.HasPrefix(p, "./") || strings.HasPrefix(p, "../") || filepath.IsAbs(p) {
+		return true
+	}
+	if q := strings.ReplaceAll(p, `\`, `/`); q != p {
+		return q == "." || q == ".." || strings.HasPrefix(q, "./") || strings.HasPrefix(q, "../")
+	}
+	return false
 }
 
 // localPatternMeetsLogos reports whether the local ...-style pattern p
@@ -726,6 +823,11 @@ func isLocalPattern(p string) bool {
 // prefix included, decides every candidate (so ./services/.../cmd never
 // counts services/experimental).
 func localPatternMeetsLogos(p string) bool {
+	// Mirror CleanPatterns: backslashes in a relative argument separate
+	// directories, so `.\...` walks like `./...`.
+	if !filepath.IsAbs(p) {
+		p = strings.ReplaceAll(p, `\`, `/`)
+	}
 	cleanPattern := filepath.Clean(p)
 	prefix := ""
 	if cleanPattern != "." && strings.HasPrefix(p, "./") {
@@ -781,16 +883,22 @@ func localPatternMeetsLogos(p string) bool {
 	// unless the pattern names that vendor path.
 	slashPattern := filepath.ToSlash(cleanPattern)
 	match := pkgpattern.MatchPattern(slashPattern)
-	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, ignore, ownerRoot)
+	treeCanMatch := pkgpattern.TreeCanMatchPattern(slashPattern)
+	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, treeCanMatch, ignore, ownerRoot)
 }
 
 // workspacePatternMeetsLogos unions the workspace members for a ...-style
 // pattern issued from the go.work directory itself, mirroring
 // matchLogosWorkspaceRoot: each member is walked with the member-rooted
-// form of the pattern. The walk of a member never enters this union
-// again, so a member whose root is the go.work directory ends the walk.
+// form of the pattern, which keeps the prefix before ... so the union
+// walks the same subtree in every member instead of widening to ... . A
+// trailing slash in the argument does not survive into the member pattern,
+// whose names never carry one. The walk of a member never enters this
+// union again, so a member whose root is the go.work directory ends the
+// walk.
 func workspacePatternMeetsLogos(s logosScope, p string) bool {
-	_, suffix, _ := strings.Cut(p, "...")
+	slash := filepath.ToSlash(p)
+	pre, suffix, _ := strings.Cut(slash, "...")
 	cwd, err := os.Getwd()
 	if err != nil {
 		return false
@@ -800,32 +908,88 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 		if !filepath.IsAbs(root) {
 			root = filepath.Join(cwd, root)
 		}
-		if memberTreeMeetsLogos(root, suffix) {
+		rest, ok := MemberPatternRest(s.workDir, root, pre)
+		if !ok {
+			continue
+		}
+		if memberTreeMeetsLogos(root, rest, suffix, pre) {
 			return true
 		}
 	}
 	return false
 }
 
+// MemberPatternRest roots the fixed part pre of a workspace-root ...
+// pattern in the member with the given root, workDir naming the workspace
+// root. A relative pre names a subtree of every member; an absolute or
+// ..-prefixed pre names one filesystem subtree, which the member keeps
+// only when they overlap.
+func MemberPatternRest(workDir, root, pre string) (string, bool) {
+	if pre == "" || pre == "." || strings.HasPrefix(pre, "./") {
+		rel := strings.TrimPrefix(pre, "./")
+		if rel == "." {
+			rel = ""
+		}
+		return rel, true
+	}
+	var dir string
+	if filepath.IsAbs(filepath.FromSlash(pre)) {
+		dir = filepath.ToSlash(filepath.Clean(filepath.FromSlash(pre)))
+	} else {
+		dir = filepath.ToSlash(filepath.Join(workDir, filepath.FromSlash(pre)))
+	}
+	return WorkspaceMemberRest(dir, filepath.ToSlash(filepath.Clean(root)))
+}
+
+// WorkspaceMemberRest roots the fixed part dir of a workspace-root ...
+// pattern in the member keyed by key: it reports "" when the member lies
+// under dir or extends dir, and the remainder of dir under the member
+// otherwise. ok is false when they are disjoint. A member key that extends
+// dir mid-component still counts: the ... wildcard matches it, as in
+// ./cmd... naming cmdtool.
+func WorkspaceMemberRest(dir, key string) (rest string, ok bool) {
+	switch {
+	case dir == key || strings.HasPrefix(key, dir):
+		return "", true
+	case strings.HasPrefix(dir, key+"/"):
+		return strings.TrimPrefix(dir, key+"/"), true
+	default:
+		return "", false
+	}
+}
+
 // memberTreeMeetsLogos walks one workspace member with the member-rooted
-// form of a ... pattern, under the ignore rules of the member's go.mod.
-func memberTreeMeetsLogos(root, suffix string) bool {
-	pattern := filepath.ToSlash(filepath.Clean(root)) + "/..." + suffix
+// form of a ... pattern, under the ignore rules of the member's go.mod:
+// the member root joined with rest, then ... and the kept suffix. The
+// wildcard keeps the shape of the original prefix: when ... starts
+// inside a path component, the member pattern ends in ... so it still
+// matches cmdtool for ./cmd..., instead of narrowing to cmd/... .
+func memberTreeMeetsLogos(root, rest, suffix, pre string) bool {
+	base := filepath.ToSlash(filepath.Clean(root))
+	if rest != "" {
+		base += "/" + rest
+	}
+	wild := "..."
+	if strings.HasSuffix(pre, "/") {
+		wild = "/..."
+	}
+	pattern := filepath.ToSlash(filepath.Clean(base + wild + suffix))
 	match := pkgpattern.MatchPattern(pattern)
-	return walkLocalLogos(root, "", "", true, match, parseLogosIgnorePatterns(root), root)
+	return walkLocalLogos(root, "", "", true, match, pkgpattern.TreeCanMatchPattern(pattern), parseLogosIgnorePatterns(root), root)
 }
 
 // walkLocalLogos walks dir and reports whether a directory the full
 // pattern matches holds LoGOs sources and no .go files. Names are built
-// exactly as package discovery builds them: for a relative pattern the
-// ./ prefix plus the slash-separated path relative to the working
-// directory, for an absolute pattern the absolute slash-separated path.
-// Eligibility mirrors search.MatchDirs: dot, underscore, and testdata
-// trees are skipped, nested modules are skipped, and the owning module's
-// go.mod ignore rules apply. Vendor subtrees are walked but the
-// predicate decides them, so explicitly named vendor patterns still
-// match.
-func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) bool, ignore *logosIgnorePatterns, ownerRoot string) bool {
+// exactly as package discovery builds them: for a relative pattern the ./
+// prefix plus the slash-separated walk path (so ../... names the current
+// directory ../sub, not .), for an absolute pattern the absolute
+// slash-separated path. Eligibility mirrors search.MatchDirs: dot,
+// underscore, and testdata trees are skipped, nested modules are skipped,
+// and the owning module's go.mod ignore rules apply. Subtrees the pattern
+// cannot match are pruned, except for the walk root itself. Vendor
+// subtrees are walked but the predicate decides them, so explicitly named
+// vendor patterns still match.
+func walkLocalLogos(dir, cwd, prefix string, absolute bool, match, treeCanMatch func(string) bool, ignore *logosIgnorePatterns, ownerRoot string) bool {
 	top := filepath.Clean(dir)
 	stack := []string{dir}
 	for len(stack) > 0 {
@@ -853,11 +1017,10 @@ func walkLocalLogos(dir, cwd, prefix string, absolute bool, match func(string) b
 		if absolute {
 			name = filepath.ToSlash(dAbs)
 		} else {
-			rel, err := filepath.Rel(cwd, dAbs)
-			if err != nil {
-				continue
-			}
-			name = prefix + filepath.ToSlash(rel)
+			name = prefix + filepath.ToSlash(dc)
+		}
+		if !isTop && !treeCanMatch(name) {
+			continue
 		}
 		if ownerRoot != "" {
 			if modRel, err := filepath.Rel(ownerRoot, dAbs); err == nil {

@@ -549,6 +549,20 @@ func matchLocalDirs(ld *Loader, ctx context.Context, modRoots []string, m *searc
 		}
 	}
 
+	// In logos mode a workspace root that is itself a member still unions
+	// the members for a wildcard issued from the workspace root: the
+	// single-module walk below would skip nested member modules.
+	if i := strings.Index(m.Pattern(), "..."); i >= 0 {
+		dir := filepath.Dir(filepath.Clean(m.Pattern()[:i+3]))
+		absDir := dir
+		if !filepath.IsAbs(dir) {
+			absDir = filepath.Join(base.Cwd(), dir)
+		}
+		if matchLogosWorkspaceRoot(ld, m, modRoots, absDir) {
+			return
+		}
+	}
+
 	m.MatchDirs(modRoots)
 }
 

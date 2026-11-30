@@ -244,6 +244,34 @@ func TestInitOverlayFromArgsStopsAtProgram(t *testing.T) {
 	fsys.OverlayFile = ""
 }
 
+func TestInitOverlayFromArgsEmptyDisablesGoflags(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "overlay.json"), `{"Replace": {}}`)
+	t.Chdir(dir)
+	t.Setenv("GOFLAGS", "-overlay=overlay.json")
+	defer func() {
+		fsys.OverlayFile = ""
+		fsys.ResetOverlay()
+	}()
+	// An explicit empty -overlay disables the overlay: the GOFLAGS
+	// overlay must not come back through the fallback.
+	fsys.OverlayFile = ""
+	if initOverlayFromArgs([]string{"build", "-overlay=", "."}, "build") {
+		t.Errorf("initOverlayFromArgs restored the GOFLAGS overlay past an explicit -overlay=")
+	}
+	if got := fsys.OverlayFile; got != "" {
+		t.Errorf("initOverlayFromArgs left OverlayFile = %q past an explicit -overlay=, want empty", got)
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+	// Without the command-line flag the GOFLAGS overlay still applies.
+	if !initOverlayFromArgs([]string{"build", "."}, "build") {
+		t.Errorf("initOverlayFromArgs missed the GOFLAGS overlay without a command-line -overlay")
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+}
+
 func TestFirstNonFlagArg(t *testing.T) {
 	if got := firstNonFlagArg([]string{"-x", "lint", "./..."}); got != "lint" {
 		t.Errorf("firstNonFlagArg = %q, want lint", got)
@@ -543,5 +571,201 @@ func TestImportPatternPrefix(t *testing.T) {
 	}
 	if patternMeetsLogos("example.com/other/...") {
 		t.Errorf("patternMeetsLogos(example.com/other/...) = true, want false")
+	}
+}
+
+func TestPatternTrailingSlashWorkspace(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27\n\nuse (\n\t./g\n\t./l\n)\n")
+	writeGoModule(t, filepath.Join(root, "g"), "example.com/g")
+	writeLogosModule(t, filepath.Join(root, "l"), "example.com/l")
+	t.Chdir(root)
+	// A trailing slash must not break the workspace union.
+	if !patternMeetsLogos("./.../") {
+		t.Errorf("patternMeetsLogos(./.../) = false at an unmarked workspace root, want true")
+	}
+}
+
+func TestWorkspaceWildcardKeepsPrefix(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27\n\nuse (\n\t./g\n\t./l\n)\n")
+	writeGoModule(t, filepath.Join(root, "g"), "example.com/g")
+	writeFile(t, filepath.Join(root, "g", "cmd", "tool.go"), "package main\n")
+	writeLogosModule(t, filepath.Join(root, "l"), "example.com/l")
+	writeFile(t, filepath.Join(root, "l", "other", "o.lgo"), "package other\n")
+	t.Chdir(root)
+	// The union keeps the cmd prefix: no member holds LoGOs under one.
+	if patternMeetsLogos("./cmd...") {
+		t.Errorf("patternMeetsLogos(./cmd...) = true with no LoGOs under any cmd tree, want false")
+	}
+	if !patternMeetsLogos("./other...") {
+		t.Errorf("patternMeetsLogos(./other...) = false with LoGOs under l/other, want true")
+	}
+}
+
+func TestWorkspaceWildcardPartialComponent(t *testing.T) {
+	t.Setenv("GOWORK", "auto")
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27\n\nuse (\n\t./g\n\t./l\n)\n")
+	writeGoModule(t, filepath.Join(root, "g"), "example.com/g")
+	writeLogosModule(t, filepath.Join(root, "l"), "example.com/l")
+	writeFile(t, filepath.Join(root, "l", "cmdtool", "c.lgo"), "package cmdtool\n")
+	t.Chdir(root)
+	// The wildcard starts inside a path component: ./cmd... names the
+	// member's cmdtool directory even though no member holds a cmd tree.
+	if !patternMeetsLogos("./cmd...") {
+		t.Errorf("patternMeetsLogos(./cmd...) = false with LoGOs under a member cmdtool, want true")
+	}
+	if patternMeetsLogos("./other...") {
+		t.Errorf("patternMeetsLogos(./other...) = true with no other tree, want false")
+	}
+}
+
+func TestParentWildcardMeetsLogos(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/w\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n")
+	writeFile(t, filepath.Join(root, "sub", "sub.lgo"), "package sub\n")
+	t.Chdir(filepath.Join(root, "sub"))
+	// The current directory matches as ../sub, not as ., for ../....
+	if !patternMeetsLogos("../...") {
+		t.Errorf("patternMeetsLogos(../...) = false from a LoGOs subpackage, want true")
+	}
+}
+
+func TestInitOverlayFromArgsRunValues(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "overlay.json"), `{"Replace": {}}`)
+	t.Chdir(dir)
+	defer func() {
+		fsys.OverlayFile = ""
+		fsys.ResetOverlay()
+	}()
+	// A flag value before -overlay is not the package: the scan skips it.
+	fsys.OverlayFile = ""
+	if !initOverlayFromArgs([]string{"-tags", "foo", "-overlay", "overlay.json", "."}, "run") {
+		t.Errorf("initOverlayFromArgs missed a build -overlay after a flag value")
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+	// An -overlay at or after the package belongs to the program.
+	if initOverlayFromArgs([]string{".", "-overlay=overlay.json"}, "run") {
+		t.Errorf("initOverlayFromArgs took the program -overlay as a build overlay")
+	}
+	fsys.OverlayFile = ""
+}
+
+func TestInitOverlayFromArgsGoflags(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, filepath.Join(dir, "overlay.json"), `{"Replace": {}}`)
+	t.Chdir(dir)
+	t.Setenv("GOFLAGS", "-overlay=overlay.json")
+	defer func() {
+		fsys.OverlayFile = ""
+		fsys.ResetOverlay()
+	}()
+	// An -overlay in GOFLAGS applies when the command line names none.
+	fsys.OverlayFile = ""
+	if !initOverlayFromArgs([]string{"."}, "run") {
+		t.Errorf("initOverlayFromArgs missed the -overlay from GOFLAGS")
+	}
+	fsys.ResetOverlay()
+	fsys.OverlayFile = ""
+}
+
+func TestNamedLogosTargetRunOptValue(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/m\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "main.go"), "package main\n")
+	writeFile(t, filepath.Join(root, "cmd", "app", "main.lgo"), "package main\n")
+	t.Chdir(root)
+	// -O takes a value, so 1 is not the run package.
+	if _, ok := namedLogosTarget("run", []string{"-O", "1", "./cmd/app"}); !ok {
+		t.Errorf("namedLogosTarget(run -O 1 ./cmd/app) = false, want true")
+	}
+}
+
+func TestNamedLogosTargetStdlibSuppressesFallback(t *testing.T) {
+	root := t.TempDir()
+	writeLogosModule(t, root, "example.com/s")
+	t.Chdir(root)
+	// fmt names the standard library, not an empty target: no fallback.
+	if _, ok := namedLogosTarget("build", []string{"fmt"}); ok {
+		t.Errorf("namedLogosTarget(build fmt) = true in a LoGOs dir, want false")
+	}
+}
+
+func TestNamedLogosTargetModVendorScope(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/t\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "cmd", "app", "main.lgo"), "package main\n")
+	t.Chdir(root)
+	// `go mod vendor` loads "all" like `go mod tidy` does.
+	if _, ok := namedLogosTarget("mod", []string{"vendor"}); !ok {
+		t.Errorf("namedLogosTarget(mod vendor) with a LoGOs subpackage = false, want true")
+	}
+
+	pure := t.TempDir()
+	writeGoModule(t, pure, "example.com/p")
+	t.Chdir(pure)
+	if _, ok := namedLogosTarget("mod", []string{"vendor"}); ok {
+		t.Errorf("namedLogosTarget(mod vendor) in a pure module = true, want false")
+	}
+}
+
+func TestExactModuleDirOverlappingPrefersGo(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("GOWORK", "auto")
+	writeFile(t, filepath.Join(root, "go.work"), "go 1.27\n\nuse (\n\t./a\n\t./b\n)\n")
+	writeFile(t, filepath.Join(root, "a", "go.mod"), "module example.com/a\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "a", "x", "x.lgo"), "package x\n")
+	writeFile(t, filepath.Join(root, "b", "go.mod"), "module example.com/a/x\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "b", "main.go"), "package main\n")
+	t.Chdir(root)
+	// Both members map example.com/a/x; the Go provider wins, so the
+	// LoGOs directory must not trigger a relaunch.
+	if _, ok := namedLogosTarget("build", []string{"example.com/a/x"}); ok {
+		t.Errorf("namedLogosTarget(build example.com/a/x) = true with a Go provider, want false")
+	}
+}
+
+func TestWindowsBackslashLocalPattern(t *testing.T) {
+	root := t.TempDir()
+	writeLogosModule(t, root, "example.com/m")
+	t.Chdir(root)
+	// On Windows backslashes separate a relative pattern; CleanPatterns
+	// normalizes them before package discovery does.
+	if !isLocalPattern(`.\...`) {
+		t.Errorf(`isLocalPattern(.\...) = false, want true`)
+	}
+	if !patternMeetsLogos(`.\...`) {
+		t.Errorf(`patternMeetsLogos(.\...) = false, want true`)
+	}
+}
+
+func TestPatternExplicitVendorImport(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/v\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "cmd", "main.go"), "package main\n")
+	writeFile(t, filepath.Join(root, "vendor", "v", "u.lgo"), "package v\n")
+	t.Chdir(root)
+	// An explicitly named vendor path counts, mirroring MatchPattern.
+	if !patternMeetsLogos("example.com/v/vendor/...") {
+		t.Errorf("patternMeetsLogos(example.com/v/vendor/...) = false, want true")
+	}
+}
+
+func TestLocalPatternPrunesUnrelated(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/p\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(root, "cmd", "tool.lgo"), "package cmd\n")
+	writeFile(t, filepath.Join(root, "other", "o.lgo"), "package other\n")
+	t.Chdir(root)
+	// The walk prunes the subtree the pattern cannot match; only the
+	// full pattern decides.
+	if !patternMeetsLogos("./cmd...") {
+		t.Errorf("patternMeetsLogos(./cmd...) = false, want true")
 	}
 }

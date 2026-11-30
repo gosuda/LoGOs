@@ -361,11 +361,57 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 	fun, args := call.Fun, call.ArgList
 	builtin, conversion := typeFlagsOf(w.fl, fun)
 	static := builtin || conversion || w.groupStaticFunc(fun)
-	fun, pre := w.expr(fun)
-	if !static {
-		name := w.nextFun()
-		pre = append(pre, defineOf(pos, []syntax.Expr{nameOf(pos, name)}, []syntax.Expr{fun}))
-		fun = nameOf(pos, name)
+	var pre []syntax.Stmt
+	// A direct comptime-method call keeps its selector: forming the
+	// method value would name the retired shape method. The receiver is
+	// captured instead, and the fresh check of the reduced body assigns
+	// the kept call its site key as usual. A value receiver binds the
+	// dereference at the parent, so the goroutine sees the value the go
+	// statement saw; a pointer receiver on an addressable value binds
+	// the address, so the method mutates the caller instead of a copy.
+	// A promoted receiver captures the embedded field that declares the
+	// method, not a copy of the wrapper the finish pass would project
+	// inside the goroutine.
+	if mc, ok := ctWalkerGoMethod(w.fl, call); ok {
+		tmp := w.nextFun()
+		value, steps := w.checkedOperand(mc.recv, nil)
+		recvType := w.fl.pkg.info.TypeOf(mc.recv)
+		effType := recvType
+		var projFields []string
+		if fields, eff, ok := ctGroupRecvFields(effType, mc.sel, w.fl.pkg.info, mc.origin); ok {
+			r := syntax.Expr(value)
+			for _, f := range fields {
+				r = selOf(value.Pos(), r, f)
+			}
+			value = r
+			effType = eff
+			projFields = fields
+		}
+		switch ctWalkerRecvAdjust(mc, effType) {
+		case -1:
+			value = at(&syntax.Operation{Op: syntax.Mul, X: value}, value.Pos())
+		case 1:
+			// Anything but an addressable projection keeps the copy,
+			// so the fresh check reports the invalid call instead of
+			// the lowering minting an untakable address. A projection
+			// step through a pointer stays addressable even when the
+			// receiver itself is a call result.
+			if ctGroupProjAddressable(w.fl.pkg.info, mc.recv, recvType, projFields) {
+				value = addrOf(value.Pos(), value)
+			}
+		}
+		pre = append(steps, defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{value}))
+		mc.sel.X = nameOf(pos, tmp)
+		fun = call.Fun
+	} else {
+		var fpre []syntax.Stmt
+		fun, fpre = w.expr(fun)
+		pre = append(pre, fpre...)
+		if !static {
+			name := w.nextFun()
+			pre = append(pre, defineOf(pos, []syntax.Expr{nameOf(pos, name)}, []syntax.Expr{fun}))
+			fun = nameOf(pos, name)
+		}
 	}
 	lowered := make([]syntax.Expr, 0, len(args))
 	for i, arg := range args {

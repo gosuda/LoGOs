@@ -1,0 +1,64 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^14$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/methodgrouppromoted
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Box[T any] struct {
+	First T
+	V     int
+}
+
+func (b Box[T]) Report(x, y int) {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	fmt.Println(x + y + n + b.V)
+}
+
+type Outer struct {
+	Box[Box[int]]
+}
+
+func run(ctx context.Context, o Outer) error {
+	go group (ctx) {
+		go o.Report(2, 3)
+	}
+	return nil
+}
+
+func main() {
+	o := Outer{Box: Box[Box[int]]{First: Box[int]{First: 5, V: 6}, V: 7}}
+	if err := run(context.Background(), o); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+}
