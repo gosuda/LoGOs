@@ -136,3 +136,29 @@ func probePairCb1129BodyAfterInvokeReports() {
 	}()
 }
 
+// A cleanup body that panics without recovery has no normal exit, with
+// or without a callback: joining a normally returning callback exit
+// must not resurrect a continuation, so code after the enclosing
+// invocation stays unreachable and silent.
+func probePairCb1129PanicNoCbUnreachableStaysSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func() {
+			panic("stop")
+		}()
+	}()
+	usePairCb1129(n)
+}
+
+func probePairCb1129PanicCbUnreachableStaysSilent() {
+	n, err := fetchHeldPairCb1129()
+	_ = err
+	func() {
+		defer func(cb func()) {
+			panic("stop")
+		}(func() {})
+	}()
+	usePairCb1129(n)
+}
+

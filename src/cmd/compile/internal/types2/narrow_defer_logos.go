@@ -143,10 +143,18 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 		bodyIn = logosEFJoin(bodyIn, exits[i])
 	}
 	out := p.inlineFuncLit(call.lit, bodyIn)
-	for _, cb := range exits {
-		out = logosEFJoin(out, cb)
+	// A body that never returns (a panic no callback recovers) has no
+	// normal continuation: the callbacks above were still checked for
+	// their own diagnostics, but joining a normally returning exit
+	// here would resurrect a continuation the cleanup does not have
+	// and lose the panic.
+	terminated := out == nil
+	if !terminated {
+		for _, cb := range exits {
+			out = logosEFJoin(out, cb)
+		}
 	}
-	if exits != nil && len(call.args) > 1 {
+	if len(call.args) > 1 {
 		// A later callback additionally observes the earlier
 		// callbacks' stores, as the previously sequential argument
 		// analysis did, and argument order must not decide: check
@@ -156,7 +164,8 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 		// first. Each callback's own exit stays out of its input,
 		// so a callback that reads before it writes stays silent.
 		// Re-analysis cannot double-report: reads dedupe per
-		// position.
+		// position. A terminated body still checks every callback
+		// this way; their exits just join no continuation.
 		for i, a := range call.args {
 			others := seeded
 			for j, e := range exits {
@@ -164,7 +173,10 @@ func (p *logosEFPass) runCleanup(call logosEFDeferredCall, st *logosEFState) *lo
 					others = logosEFJoin(others, e)
 				}
 			}
-			out = logosEFJoin(out, p.runStashed(a, others))
+			cb := p.runStashed(a, others)
+			if !terminated {
+				out = logosEFJoin(out, cb)
+			}
 		}
 	}
 	p.inCleanup--
