@@ -144,7 +144,17 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 	site.pre = rest[:tupIdx:tupIdx]
 	if recv := mc.origin.Signature().Recv(); recv != nil {
 		if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
-			if _, isPtr := types2.Unalias(info.TypeOf(site.recv)).(*types2.Pointer); !isPtr {
+			outerType := info.TypeOf(site.recv)
+			effType := outerType
+			if _, eff, ok := ctGroupRecvFields(outerType, mc.sel, info, mc.origin); ok {
+				// A receiver promoted through an embedded pointer
+				// already supplies the pointer, so only a value
+				// effective receiver needs the caller's address.
+				effType = eff
+			}
+			_, outerPtr := types2.Unalias(outerType).(*types2.Pointer)
+			_, effPtr := types2.Unalias(effType).(*types2.Pointer)
+			if !outerPtr && !effPtr {
 				// A pointer method must reach the caller's variable, so
 				// the temporary holds its address. Anything else keeps
 				// the checker's pointer-method error.
