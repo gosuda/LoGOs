@@ -177,6 +177,27 @@ func TestJSONOptionQuotedScalarInWalkedStruct(t *testing.T) {
 	}
 }
 
+// TestJSONOptionCustomScalarInWalkedStruct pins the custom-scalar half of
+// the walked generated-struct rule: when a composite option payload reaches
+// a generated struct through the shared walk, an option field whose scalar
+// payload declares JSON methods must still encode its payload alone,
+// dispatching the payload methods through the addressed payload exactly
+// like the equivalent *T field. Before the fix the walk fell through to
+// the structural option encoder and emitted the container envelope.
+func TestJSONOptionCustomScalarInWalkedStruct(t *testing.T) {
+	text := ejectJSONReview(t, "json_option_walkcustom", "package main\n\ntype Code string\n\nfunc (c *Code) MarshalJSON() ([]byte, error) { return []byte(`\"ok\"`), nil }\n\ntype CMid struct {\nCode Code? `json:\"code\"`\n}\n\ntype CTop struct {\nMid CMid? `json:\"mid\"`\n}\n")
+	// The package root keeps its own generated MarshalJSON with the
+	// correct payload path for Mid itself, so scope the assertions to
+	// the shared walk encoder for *CMid.
+	walk := walkFuncContaining(t, text, "(*_logos_x).Code.Present")
+	if strings.Contains(walk, "\"Value\"") {
+		t.Fatalf("walked custom scalar option field takes the container envelope:\n%s", walk)
+	}
+	if !strings.Contains(walk, "MarshalField(&(") {
+		t.Fatalf("walked custom scalar option field does not dispatch through the addressed payload:\n%s", walk)
+	}
+}
+
 // walkFuncContaining returns the ejected walk encoder function containing
 // marker, so review tests can pin the shared walk encoding without
 // matching the root generated method for the same type.

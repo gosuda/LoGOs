@@ -582,11 +582,14 @@ func walkStructGeneratesJSON(fl *fileLower, lt types2.Type) bool {
 // walkDirectOptionPayload reports whether an option field of a generated
 // walked struct encodes its payload alone. Composite payloads need the
 // shared walk for visit tracking; scalar payloads take the same form as
-// the generated field encoder. Other shapes keep the reflective envelope
-// wire form.
+// the generated field encoder. Scalar-like payloads that declare JSON
+// methods (and json.Number) also take the direct path: the addressed
+// payload dispatches their methods exactly like the equivalent *T field,
+// matching the generated field encoder fallback. Other shapes keep the
+// reflective envelope wire form.
 func walkDirectOptionPayload(elem types2.Type) bool {
 	elem = unaliasConstView(elem)
-	if _, ok := scalarOf(elem); ok {
+	if _, ok := scalarOfNamedOrBasic(elem); ok {
 		return true
 	}
 	return jsonOptionPayloadIsComposite(elem)
@@ -595,19 +598,20 @@ func walkDirectOptionPayload(elem types2.Type) bool {
 // jsonWalkOptionDirect reports whether an option field of a generated
 // walked struct encodes its payload alone. Unquoted payloads take the
 // direct path when they need the shared walk for visit tracking
-// (composites) or match the generated field encoder (scalars); a quoted
-// payload takes the quoted direct path only when the payload is quotable
-// (a scalar or json.Number, exactly like the generated field encoder).
-// Other shapes keep the reflective envelope wire form.
+// (composites) or match the generated field encoder (scalars, including
+// scalar-like payloads with JSON methods); a quoted payload takes the
+// quoted direct path only when the payload is quotable (a scalar or
+// json.Number, exactly like the generated field encoder). Other shapes
+// keep the reflective envelope wire form.
 func jsonWalkOptionDirect(elem types2.Type, quoted bool) bool {
 	if !quoted {
 		return walkDirectOptionPayload(elem)
 	}
 	elem = unaliasConstView(elem)
-	if _, ok := scalarOf(elem); ok {
+	if _, ok := scalarOfNamedOrBasic(elem); ok {
 		return true
 	}
-	return isExactNumber(elem)
+	return false
 }
 
 func jsonFieldAccess(f jsonEncField, x string) (string, []string, bool) {
