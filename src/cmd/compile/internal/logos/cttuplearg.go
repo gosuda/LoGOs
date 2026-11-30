@@ -197,6 +197,42 @@ func ctTupleAddressable(info *types2.Info, e syntax.Expr) bool {
 	}
 }
 
+// ctGroupProjAddressable reports whether the promoted projection of recv
+// through fields can take &: a step through a pointer stays addressable
+// through the implicit dereference even when the pointer-producing
+// operand is not, so only a pure value path falls back to the
+// addressability of recv itself.
+func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2.Type, fields []string) bool {
+	curTyp := recvType
+	for _, f := range fields {
+		curUn := types2.Unalias(curTyp)
+		if _, ok := curUn.(*types2.Pointer); ok {
+			return true
+		}
+		if named, ok := curUn.(*types2.Named); ok {
+			curUn = named.Underlying()
+		}
+		st, ok := curUn.(*types2.Struct)
+		if !ok {
+			break
+		}
+		next := curTyp
+		found := false
+		for i := 0; i < st.NumFields(); i++ {
+			if st.Field(i).Name() == f {
+				next = st.Field(i).Type()
+				found = true
+				break
+			}
+		}
+		if !found {
+			break
+		}
+		curTyp = next
+	}
+	return ctTupleAddressable(info, recv)
+}
+
 // ctTupleNamer mints temporary names for one instance body, where no file
 // counter is available. Main files use fileLower.cswName instead so the
 // names stay unique across every lowering pass of the file.

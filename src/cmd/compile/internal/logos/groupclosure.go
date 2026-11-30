@@ -375,7 +375,9 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 	if mc, ok := ctWalkerGoMethod(w.fl, call); ok {
 		tmp := w.nextFun()
 		value, steps := w.checkedOperand(mc.recv, nil)
-		effType := w.fl.pkg.info.TypeOf(mc.recv)
+		recvType := w.fl.pkg.info.TypeOf(mc.recv)
+		effType := recvType
+		var projFields []string
 		if fields, eff, ok := ctGroupRecvFields(effType, mc.sel, w.fl.pkg.info, mc.origin); ok {
 			r := syntax.Expr(value)
 			for _, f := range fields {
@@ -383,15 +385,18 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 			}
 			value = r
 			effType = eff
+			projFields = fields
 		}
 		switch ctWalkerRecvAdjust(mc, effType) {
 		case -1:
 			value = at(&syntax.Operation{Op: syntax.Mul, X: value}, value.Pos())
 		case 1:
-			// Anything but an addressable value keeps the copy, so the
-			// fresh check reports the invalid call instead of the
-			// lowering minting an untakable address.
-			if ctTupleAddressable(w.fl.pkg.info, mc.recv) {
+			// Anything but an addressable projection keeps the copy,
+			// so the fresh check reports the invalid call instead of
+			// the lowering minting an untakable address. A projection
+			// step through a pointer stays addressable even when the
+			// receiver itself is a call result.
+			if ctGroupProjAddressable(w.fl.pkg.info, mc.recv, recvType, projFields) {
 				value = addrOf(value.Pos(), value)
 			}
 		}

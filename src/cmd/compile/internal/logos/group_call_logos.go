@@ -192,6 +192,7 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	recvType := info.TypeOf(recv)
 	bindRecv := syntax.Expr(recv)
 	bindType := recvType
+	var projFields []string
 	operandSuffix := ""
 	if fields, eff, ok := ctGroupRecvFields(recvType, mc.sel, info, mc.origin); ok {
 		r := syntax.Expr(recv)
@@ -200,6 +201,7 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 		}
 		bindRecv = r
 		bindType = eff
+		projFields = fields
 		operandSuffix = "." + strings.Join(fields, ".")
 	}
 	adjust := 0
@@ -214,10 +216,12 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 			bindType = types2.Unalias(ptr.Elem())
 		}
 	case adjust > 0:
-		// Anything but an addressable value keeps today's shape, so
-		// the checker reports the invalid call instead of the
-		// lowering minting an untakable address.
-		if ctTupleAddressable(info, recv) {
+		// Anything but an addressable projection keeps today's shape,
+		// so the checker reports the invalid call instead of the
+		// lowering minting an untakable address. A projection step
+		// through a pointer stays addressable even when the receiver
+		// itself is a call result.
+		if ctGroupProjAddressable(info, recv, recvType, projFields) {
 			bindPrefix = "&"
 			bindType = types2.NewPointer(bindType)
 		}
