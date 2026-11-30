@@ -145,16 +145,23 @@ func ctTupleSiteOf(info *types2.Info, call *syntax.CallExpr) (*ctTupleCall, bool
 	if recv := mc.origin.Signature().Recv(); recv != nil {
 		if _, wantPtr := types2.Unalias(recv.Type()).(*types2.Pointer); wantPtr {
 			outerType := info.TypeOf(site.recv)
-			effType := outerType
-			if _, eff, ok := ctGroupRecvFields(outerType, mc.sel, info, mc.origin); ok {
-				// A receiver promoted through an embedded pointer
-				// already supplies the pointer, so only a value
-				// effective receiver needs the caller's address.
-				effType = eff
-			}
-			_, outerPtr := types2.Unalias(outerType).(*types2.Pointer)
-			_, effPtr := types2.Unalias(effType).(*types2.Pointer)
-			if !outerPtr && !effPtr {
+			if fields, _, ok := ctGroupRecvFields(outerType, mc.sel, info, mc.origin); ok {
+				// A promoted receiver projects through the embedded
+				// field path: the last pointer step decides
+				// addressability, so a value effective receiver
+				// reached through an embedded pointer needs no
+				// caller address, while a pure value path still
+				// does.
+				if !ctGroupProjAddressable(info, site.recv, outerType, fields) {
+					// A pointer method must reach the caller's variable, so
+					// the temporary holds its address. Anything else keeps
+					// the checker's pointer-method error.
+					if !ctTupleAddressable(info, site.recv) {
+						return nil, false
+					}
+					site.recvAddr = true
+				}
+			} else if _, isPtr := types2.Unalias(outerType).(*types2.Pointer); !isPtr {
 				// A pointer method must reach the caller's variable, so
 				// the temporary holds its address. Anything else keeps
 				// the checker's pointer-method error.
@@ -237,10 +244,12 @@ func ctTupleContainer(t types2.Type) (bool, bool) {
 // ctGroupProjAddressable reports whether the promoted projection of recv
 // through fields can take &: a step through a pointer stays addressable
 // through the implicit dereference even when the pointer-producing
-// operand is not, so only a pure value path falls back to the
-// addressability of recv itself.
+// operand is not, and a pointer effective receiver already holds the
+// address the pointer method needs, so only a pure value path falls
+// back to the addressability of recv itself.
 func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2.Type, fields []string) bool {
 	curTyp := recvType
+	resolved := true
 	for _, f := range fields {
 		curUn := types2.Unalias(curTyp)
 		if _, ok := curUn.(*types2.Pointer); ok {
@@ -251,6 +260,7 @@ func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2
 		}
 		st, ok := curUn.(*types2.Struct)
 		if !ok {
+			resolved = false
 			break
 		}
 		next := curTyp
@@ -263,9 +273,15 @@ func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2
 			}
 		}
 		if !found {
+			resolved = false
 			break
 		}
 		curTyp = next
+	}
+	if resolved {
+		if _, ok := types2.Unalias(curTyp).(*types2.Pointer); ok {
+			return true
+		}
 	}
 	return ctTupleAddressable(info, recv)
 }

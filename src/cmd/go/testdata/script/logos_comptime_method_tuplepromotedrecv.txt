@@ -5,6 +5,7 @@ cd w
 logos run .
 stdout '^11$'
 stdout '^12$'
+stdout '^13$'
 cp stdout $WORK/native.txt
 
 logos eject -o out
@@ -55,12 +56,24 @@ type VOuter struct {
 	Box[Pair]
 }
 
+type Middle struct {
+	Box[Pair]
+}
+
+type OuterMid struct {
+	*Middle
+}
+
 func makeVOuter() *VOuter {
 	return &VOuter{Box: Box[Pair]{V: 5}}
 }
 
 func makeOuter() Outer {
 	return Outer{Box: &Box[Pair]{V: 4}}
+}
+
+func makeOuterMid() OuterMid {
+	return OuterMid{Middle: &Middle{Box: Box[Pair]{V: 6}}}
 }
 
 func pair() (int, int) {
@@ -70,4 +83,5 @@ func pair() (int, int) {
 func main() {
 	fmt.Println(makeOuter().Update(pair()))
 	fmt.Println(makeVOuter().Update(pair()))
+	fmt.Println(makeOuterMid().Update(pair()))
 }
