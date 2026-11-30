@@ -436,7 +436,8 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	} else {
 		recvExpr = s.sel.X
 	}
-	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
+	recvOperand := fl.ejectMethodOperand(recvExpr, sites, ctx)
+	recvTyp := info.TypeOf(recvExpr)
 	// A single multi-result argument cannot sit beside the receiver in
 	// Go text. Capture both in evaluation order inside an immediately
 	// invoked function; go and defer statements hoist instead, in the
@@ -444,6 +445,23 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	if tup, tupArg, pre, _, ok := ejectTupleCallArg(info, s); ok {
 		recvT := fl.cswName("mtuprecv")
 		vals := fl.cswName("mtup")
+		// Bind the projected receiver before the tuple, then apply
+		// the value/pointer adjustment at the call, matching the
+		// native lowering: a value receiver through a pointer must
+		// see the tuple's mutations, while a pointer receiver
+		// through a value still takes the address up front.
+		rawRecv, rawTyp := fl.ejectMethodRecvProject(s, recvOperand, recvTyp, false)
+		bindRecv, callRecv := rawRecv, recvT
+		if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
+			if got := rawTyp; got != nil {
+				switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), got) {
+				case 1:
+					bindRecv = "&" + rawRecv
+				case -1:
+					callRecv = "*" + recvT
+				}
+			}
+		}
 		var psb strings.Builder
 		preNames := make([]string, 0, len(pre))
 		for _, arg := range pre {
@@ -451,12 +469,13 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 			preNames = append(preNames, name)
 			psb.WriteString(name + " := " + fl.ejectMethodOperand(arg, sites, ctx) + "; ")
 		}
-		if text, ok := ejectTupleText(eject, recv, preNames, fl.ejectMethodOperand(tupArg, sites, ctx), recvT, vals, psb.String(), tup.Len(), func(t types2.Type) string {
+		if text, ok := ejectTupleText(eject, bindRecv, preNames, fl.ejectMethodOperand(tupArg, sites, ctx), recvT, callRecv, vals, psb.String(), tup.Len(), func(t types2.Type) string {
 			return fl.sourceTypeString(t, fl.genQualifier)
 		}, ctInstByID(info, s.id)); ok {
 			return text
 		}
 	}
+	recv, _ := fl.ejectMethodRecv(s, recvOperand, recvTyp, false)
 	var b strings.Builder
 	b.WriteString(eject)
 	b.WriteByte('(')
@@ -472,11 +491,11 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	return b.String()
 }
 
-// ejectMethodRecv applies promotion projection and receiver adjustment to
-// rendered receiver text, returning the text and the adjusted type. A
-// group capture that already bound the embedded receiver passes projected
-// to skip the projection; only the receiver adjustment still applies.
-func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
+// ejectMethodRecvProject applies promotion projection to rendered receiver
+// text, returning the text and the projected type without the
+// value/pointer adjustment. Tuple ejection binds this form before the
+// tuple and adjusts at the call, matching the native lowering's timing.
+func (fl *fileLower) ejectMethodRecvProject(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
 	info := fl.pkg.info
 	sel := s.sel
 	if !projected {
@@ -504,6 +523,16 @@ func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types
 			}
 		}
 	}
+	return recv, recvTyp
+}
+
+// ejectMethodRecv applies promotion projection and receiver adjustment to
+// rendered receiver text, returning the text and the adjusted type. A
+// group capture that already bound the embedded receiver passes projected
+// to skip the projection; only the receiver adjustment still applies.
+func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
+	info := fl.pkg.info
+	recv, recvTyp = fl.ejectMethodRecvProject(s, recv, recvTyp, projected)
 	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
 		if got := recvTyp; got != nil {
 			switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), got) {
@@ -562,10 +591,13 @@ func ejectTupleCallArg(info *types2.Info, s *ctMethodSite) (tup *types2.Tuple, t
 // ejectTupleText renders the immediately invoked function capturing the
 // receiver, the plain arguments before the tuple, and one multi-result
 // argument in evaluation order. preDecls holds the plain-argument
-// temporaries as text. Spell renders each result type; a result with no Go
-// spelling degrades gracefully: one unspellable result becomes any, while
-// several fall back to plain rendering so upstream Go reports the call.
-func ejectTupleText(eject, recv string, preNames []string, tupText, recvT, vals, preDecls string, n int, spell func(types2.Type) string, rec *types2.LogosCtInst) (string, bool) {
+// temporaries as text. recvT binds the receiver while recvArg carries the
+// value/pointer-adjusted form into the call, so a value receiver through
+// a pointer still sees the tuple's mutations. Spell renders each result
+// type; a result with no Go spelling degrades gracefully: one unspellable
+// result becomes any, while several fall back to plain rendering so
+// upstream Go reports the call.
+func ejectTupleText(eject, recv string, preNames []string, tupText, recvT, recvArg, vals, preDecls string, n int, spell func(types2.Type) string, rec *types2.LogosCtInst) (string, bool) {
 	var vsb strings.Builder
 	for k := 0; k < n; k++ {
 		if k != 0 {
@@ -577,7 +609,7 @@ func ejectTupleText(eject, recv string, preNames []string, tupText, recvT, vals,
 	var callb strings.Builder
 	callb.WriteString(eject)
 	callb.WriteByte('(')
-	callb.WriteString(recvT)
+	callb.WriteString(recvArg)
 	for _, name := range preNames {
 		callb.WriteString(", ")
 		callb.WriteString(name)
@@ -638,18 +670,34 @@ func (fl *fileLower) ejectTupleHoist(s *ctMethodSite, sites []*ctMethodSite, ctx
 	if s.methodExpr && len(s.call.ArgList) != 0 {
 		recvExpr = s.call.ArgList[0]
 	}
-	recv, _ := fl.ejectMethodRecv(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
 	_, tupArg, pre, _, ok := ejectTupleCallArg(info, s)
 	tup, isTup := info.TypeOf(tupArg).(*types2.Tuple)
 	if !ok || !isTup || tup.Len() < 2 {
 		return fl.ejectMethodText(s, sites, ctx)
 	}
+	// Bind the projected receiver before the tuple, then apply the
+	// value/pointer adjustment at the call, matching the native
+	// lowering's timing: a value receiver through a pointer must see
+	// the tuple's mutations, while a pointer receiver through a value
+	// still takes the address up front.
 	recvT, vals := fl.cswName("mtuprecv"), fl.cswName("mtup")
+	rawRecv, rawTyp := fl.ejectMethodRecvProject(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
+	bindRecv, callRecv := rawRecv, recvT
+	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
+		if got := rawTyp; got != nil {
+			switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), got) {
+			case 1:
+				bindRecv = "&" + rawRecv
+			case -1:
+				callRecv = "*" + recvT
+			}
+		}
+	}
 	var psb strings.Builder
 	var callb strings.Builder
 	callb.WriteString(eject)
 	callb.WriteByte('(')
-	callb.WriteString(recvT)
+	callb.WriteString(callRecv)
 	for _, arg := range pre {
 		name := fl.cswName("mtup")
 		psb.WriteString(name + " := " + fl.ejectMethodOperand(arg, sites, ctx) + "; ")
@@ -665,7 +713,7 @@ func (fl *fileLower) ejectTupleHoist(s *ctMethodSite, sites []*ctMethodSite, ctx
 	}
 	valsText := vsb.String()
 	callb.WriteString(", " + valsText + ")")
-	return "{ " + recvT + " := " + recv + "; " + psb.String() + valsText + " := " + fl.ejectMethodOperand(tupArg, sites, ctx) + "; " + kind + callb.String() + " }"
+	return "{ " + recvT + " := " + bindRecv + "; " + psb.String() + valsText + " := " + fl.ejectMethodOperand(tupArg, sites, ctx) + "; " + kind + callb.String() + " }"
 }
 
 // ejectMethodOperand renders one receiver or argument, substituting the
