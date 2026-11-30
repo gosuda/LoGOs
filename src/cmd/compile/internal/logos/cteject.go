@@ -443,25 +443,8 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	// invoked function; go and defer statements hoist instead, in the
 	// sites loop above.
 	if tup, tupArg, pre, _, ok := ejectTupleCallArg(info, s); ok {
-		recvT := fl.cswName("mtuprecv")
+		recvT, bindRecv, callRecv := fl.ejectTupleRecv(s, sites, ctx, recvExpr, recvOperand, recvTyp)
 		vals := fl.cswName("mtup")
-		// Bind the projected receiver before the tuple, then apply
-		// the value/pointer adjustment at the call, matching the
-		// native lowering: a value receiver through a pointer must
-		// see the tuple's mutations, while a pointer receiver
-		// through a value still takes the address up front.
-		rawRecv, rawTyp := fl.ejectMethodRecvProject(s, recvOperand, recvTyp, false)
-		bindRecv, callRecv := rawRecv, recvT
-		if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
-			if got := rawTyp; got != nil {
-				switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), got) {
-				case 1:
-					bindRecv = "&" + rawRecv
-				case -1:
-					callRecv = "*" + recvT
-				}
-			}
-		}
 		var psb strings.Builder
 		preNames := make([]string, 0, len(pre))
 		for _, arg := range pre {
@@ -491,10 +474,45 @@ func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx
 	return b.String()
 }
 
+// ejectTupleRecv binds the unprojected receiver before the tuple and
+// renders the receiver argument projected at the call, matching the
+// native lowering: ctTupleRewrite binds site.recv and rewriteMethodCall
+// projects the promotion path after the tuple, so a tuple that replaces
+// the embedded receiver reaches the new object. A pointer receiver
+// through an addressable value still takes the address up front, as
+// native recvAddr does, and the projection then selects through the
+// bound pointer; a value receiver through a pointer dereferences the
+// bound pointer at the call. It returns the temporary, the bound right
+// hand side, and the call argument.
+func (fl *fileLower) ejectTupleRecv(s *ctMethodSite, sites []*ctMethodSite, ctx cfCtx, recvExpr syntax.Expr, recvOperand string, recvTyp types2.Type) (recvT, bindRecv, callRecv string) {
+	info := fl.pkg.info
+	recvT = fl.cswName("mtuprecv")
+	bindRecv = recvOperand
+	projTyp := recvTyp
+	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && recvTyp != nil {
+		if _, ok := types2.Unalias(rec.Sig.Params().At(0).Type()).(*types2.Pointer); ok {
+			if _, ok := types2.Unalias(recvTyp).(*types2.Pointer); !ok && ctTupleAddressable(info, recvExpr) {
+				bindRecv = "&" + recvOperand
+				projTyp = types2.NewPointer(recvTyp)
+			}
+		}
+	}
+	callRecv, callTyp := fl.ejectMethodRecvProject(s, recvT, projTyp, false)
+	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && callTyp != nil {
+		switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), callTyp) {
+		case 1:
+			callRecv = "&" + callRecv
+		case -1:
+			callRecv = "*" + callRecv
+		}
+	}
+	return recvT, bindRecv, callRecv
+}
+
 // ejectMethodRecvProject applies promotion projection to rendered receiver
 // text, returning the text and the projected type without the
-// value/pointer adjustment. Tuple ejection binds this form before the
-// tuple and adjusts at the call, matching the native lowering's timing.
+// value/pointer adjustment. Tuple ejection binds the unprojected receiver
+// before the tuple and projects the bound temporary at the call.
 func (fl *fileLower) ejectMethodRecvProject(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
 	info := fl.pkg.info
 	sel := s.sel
@@ -675,24 +693,8 @@ func (fl *fileLower) ejectTupleHoist(s *ctMethodSite, sites []*ctMethodSite, ctx
 	if !ok || !isTup || tup.Len() < 2 {
 		return fl.ejectMethodText(s, sites, ctx)
 	}
-	// Bind the projected receiver before the tuple, then apply the
-	// value/pointer adjustment at the call, matching the native
-	// lowering's timing: a value receiver through a pointer must see
-	// the tuple's mutations, while a pointer receiver through a value
-	// still takes the address up front.
-	recvT, vals := fl.cswName("mtuprecv"), fl.cswName("mtup")
-	rawRecv, rawTyp := fl.ejectMethodRecvProject(s, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr), false)
-	bindRecv, callRecv := rawRecv, recvT
-	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 {
-		if got := rawTyp; got != nil {
-			switch ctMethodRecvAdjust(rec.Sig.Params().At(0).Type(), got) {
-			case 1:
-				bindRecv = "&" + rawRecv
-			case -1:
-				callRecv = "*" + recvT
-			}
-		}
-	}
+	recvT, bindRecv, callRecv := fl.ejectTupleRecv(s, sites, ctx, recvExpr, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr))
+	vals := fl.cswName("mtup")
 	var psb strings.Builder
 	var callb strings.Builder
 	callb.WriteString(eject)
