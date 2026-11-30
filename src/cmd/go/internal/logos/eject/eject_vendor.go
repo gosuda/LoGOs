@@ -886,6 +886,74 @@ func h2VariantTagSelected(goos, goarch, tag string) bool {
 		slices.Contains(ctxt.ReleaseTags, tag)
 }
 
+// h2CallerVariant reports the GOOS/GOARCH variant of the file being
+// rewritten: the filename-implied pair refined by the file's own header
+// constraint, evaluated on the bytes the copy emits. Filename suffixes
+// alone strand a caller gated only by a header: a windows-only header on
+// an unsuffixed file keeps the host pair, so a windows-only sibling is
+// filtered out and its declaration is lost to resolution. Trying the
+// filename pair first keeps every unconstrained caller exactly where it
+// was; only a caller the filename pair does not select moves, to the
+// first candidate pair that selects it. An unreadable header keeps the
+// filename pair, so a declaration the copy reads is never dropped on a
+// read error.
+func h2CallerVariant(name string, data []byte) (goos, goarch string) {
+	goos, goarch = h2FileVariant(name)
+	if len(data) == 0 {
+		return goos, goarch
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), name, data, parser.ImportsOnly|parser.ParseComments)
+	if err != nil {
+		return goos, goarch
+	}
+	cond, err := ownedFileCondition(name, f)
+	if err != nil || cond == nil {
+		return goos, goarch
+	}
+	eval := func(g, a string) bool {
+		return cond.Eval(func(tag string) bool { return h2VariantTagSelected(g, a, tag) })
+	}
+	if eval(goos, goarch) {
+		return goos, goarch
+	}
+	goosCands := []string{goos}
+	for _, g := range ownedGoosTags {
+		if g != goos {
+			goosCands = append(goosCands, g)
+		}
+	}
+	goarchCands := []string{goarch}
+	for _, a := range ownedGoarchTags {
+		if a != goarch {
+			goarchCands = append(goarchCands, a)
+		}
+	}
+	for _, g := range goosCands {
+		for _, a := range goarchCands {
+			if eval(g, a) {
+				return g, a
+			}
+		}
+	}
+	return goos, goarch
+}
+
+// callerVariant reports the variant of the file being rewritten, read
+// through the effective filesystem so overlay replacements govern
+// exactly as they govern the copy. The bytes judged are the bytes the
+// copy emits: ejected build lines strip out exactly as copyPackageGo
+// strips them. An unreadable caller file keeps the filename pair.
+func (c *supportCopy) callerVariant(p supportSourcePackage, name string) (goos, goarch string) {
+	data, err := c.readOriginal(p, name)
+	if err != nil {
+		return h2FileVariant(name)
+	}
+	if !p.vendored {
+		data = stripEjectedBuildTag(data)
+	}
+	return h2CallerVariant(name, data)
+}
+
 // h2FileVariant reports the GOOS/GOARCH variant of the file being
 // rewritten: filename suffixes stand in for the host pair, so files the
 // host build does not select still judge their siblings under their own
@@ -945,7 +1013,7 @@ func (c *supportCopy) siblingFileDecls(p supportSourcePackage, name string) []*h
 	if err != nil {
 		return nil
 	}
-	goos, goarch := h2FileVariant(name)
+	goos, goarch := c.callerVariant(p, name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
@@ -1665,7 +1733,7 @@ func (c *supportCopy) packageDeclaresExtendedConnect(p supportSourcePackage, nam
 	if err != nil {
 		return false
 	}
-	goos, goarch := h2FileVariant(name)
+	goos, goarch := c.callerVariant(p, name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
