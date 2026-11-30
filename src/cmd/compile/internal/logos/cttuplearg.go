@@ -749,6 +749,58 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 	}
 }
 
+// ctTupleWrapMovesRecover reports whether expanding site into an
+// immediately invoked function would move a direct recover call out of
+// its deferred function. The receiver, every argument before the tuple,
+// and the tuple itself all bind inside the closure, so a recover in any
+// of them stops being direct.
+func ctTupleWrapMovesRecover(site *ctTupleCall, info *types2.Info) bool {
+	moved := make([]syntax.Expr, 0, len(site.pre)+2)
+	moved = append(moved, site.recv)
+	moved = append(moved, site.pre...)
+	moved = append(moved, site.tup)
+	for _, e := range moved {
+		if e != nil && ctExprHasDirectRecover(e, info) {
+			return true
+		}
+	}
+	return false
+}
+
+// ctExprHasDirectRecover reports whether e calls the recover builtin
+// outside any function literal. Wrapping e in a generated closure moves
+// that call out of the directly deferred function, so it returns nil
+// instead of stopping the panic. A recover nested in a function literal
+// is already indirect, and a recover name shadowed by a local
+// declaration is an ordinary call, so neither counts.
+func ctExprHasDirectRecover(e syntax.Expr, info *types2.Info) bool {
+	found := false
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*syntax.FuncLit); ok {
+			return false
+		}
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+		if !ok || name.Value != "recover" || len(call.ArgList) != 0 {
+			return true
+		}
+		if obj := info.Uses[name]; obj != nil {
+			if _, ok := obj.(*types2.Builtin); !ok {
+				return true
+			}
+		}
+		found = true
+		return false
+	})
+	return found
+}
+
 // ctTupleWrap expands one site into an immediately invoked function at the
 // call site: the receiver, every argument before the tuple, and the tuple
 // results bind inside the closure in evaluation order, and the closure
@@ -758,6 +810,13 @@ func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (l
 // type at a time for the recheck. A result with no spelling keeps today's
 // shape so the backend reports the call as before.
 func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
+	// Moving the operands into the closure moves a direct recover call
+	// out of its deferred function, so it returns nil and the panic
+	// escapes instead of stopping. Keep today's shape so the backend
+	// reports the call instead of miscompiling the recovery.
+	if ctTupleWrapMovesRecover(site, info) {
+		return false
+	}
 	var results []types2.Type
 	switch t := info.TypeOf(site.call).(type) {
 	case *types2.Tuple:

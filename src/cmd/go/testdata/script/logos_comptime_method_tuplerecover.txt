@@ -1,0 +1,52 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+! logos run .
+stderr 'not assignable'
+! logos eject -o out
+stderr 'not assignable'
+-- w/go.mod --
+module example.com/methodtuplerecover
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct {
+	V int
+}
+
+func (b *Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	return x + y + n + b.V
+}
+
+type Pair struct {
+	A int
+}
+
+func pair(v any) (int, int) {
+	if v != nil {
+		return 100, 200
+	}
+	return 2, 3
+}
+
+func main() {
+	defer func() {
+		b := Box[Pair]{V: 1}
+		fmt.Println(0, b.Add(pair(recover())))
+	}()
+	panic("boom")
+}
