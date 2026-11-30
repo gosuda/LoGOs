@@ -115,6 +115,14 @@ cd ../..
 # unions the members instead of rejecting the prefix.
 cd ws
 go build ./...
+# A trailing slash does not break the workspace union.
+go list ./.../
+stdout 'example\.com/l/lib'
+# A workspace wildcard keeps its prefix: ./cmd... names nothing here,
+# so plain go reports the miss instead of relaunching, and an explicit
+# logos list reports it too.
+! go list ./cmd...
+! logos list ./cmd...
 cd ..
 
 # Excluded commands keep upstream text inside a LoGOs module.
@@ -206,6 +214,44 @@ cd getmiss
 env GOPROXY=off
 ! go get example.com/app/nonexistent...
 stderr 'nonexistent'
+cd ..
+
+# A workspace root that is itself a member still unions the members:
+# logos list ./... names every member package, including the nested one.
+cd wsroot
+go list ./...
+stdout 'example\.com/root'
+stdout 'example\.com/sub'
+cd ..
+
+# A build -overlay before the package supplies the marker: the build
+# re-executes through it, stamping the logos experiment suffix.
+cd ovrun
+go build -overlay=overlay-mark.json -o $WORK/ovrun$GOEXE .
+go version -m $WORK/ovrun$GOEXE
+stdout 'logosarena'
+go build -o $WORK/ovrun-go$GOEXE .
+go version -m $WORK/ovrun-go$GOEXE
+! stdout 'logosarena'
+# An -overlay in GOFLAGS applies to the build too.
+env GOFLAGS=-overlay=overlay-mark.json
+go build -o $WORK/ovrun-gf$GOEXE .
+go version -m $WORK/ovrun-gf$GOEXE
+stdout 'logosarena'
+env GOFLAGS=
+# go run scans the same build overlay before the package.
+go run -overlay=overlay-mark.json .
+stdout '^ok$'
+cd ..
+
+# A dependency that holds two LoGOs packages still re-executes: the
+# module is the unit, not the directory.
+cd gettwo
+env GOPROXY=file://$WORK/proxy
+env GOSUMDB=off
+go get example.com/two/...
+go list -m example.com/two
+stdout '^example\.com/two\s+v1\.0\.0'
 cd ..
 
 cd ov
@@ -430,6 +476,10 @@ func main() {
 	proxy := os.Args[1]
 	writeModule(proxy, "example.com/l", "v1.0.0", map[string]string{
 		"lib/lib.lgo": "package lib\n\nfunc Msg() string { return \"from-logos\" }\n",
+	})
+	writeModule(proxy, "example.com/two", "v1.0.0", map[string]string{
+		"a/a.lgo": "package a\n\nfunc A() string { return \"a\" }\n",
+		"b/b.lgo": "package b\n\nfunc B() string { return \"b\" }\n",
 	})
 }
 
@@ -732,3 +782,54 @@ go 1.27
 package sub
 
 func X() string { return "go" }
+
+-- wsroot/go.work --
+go 1.27
+
+use (
+	.
+	./sub
+)
+
+-- wsroot/go.mod --
+module example.com/root
+
+go 1.27
+
+-- wsroot/main.go --
+package main
+
+func main() {}
+
+-- wsroot/sub/go.mod --
+module example.com/sub
+
+go 1.27
+
+-- wsroot/sub/x.lgo --
+package x
+
+func X() string { return "x" }
+
+-- ovrun/go.mod --
+module example.com/ovrun
+
+go 1.27
+
+-- ovrun/main.go --
+package main
+
+import "fmt"
+
+func main() { fmt.Println("ok") }
+
+-- ovrun/logos.toml.overlay --
+[project]
+
+-- ovrun/overlay-mark.json --
+{"Replace": {"logos.toml": "logos.toml.overlay"}}
+
+-- gettwo/go.mod --
+module example.com/gettwo
+
+go 1.27

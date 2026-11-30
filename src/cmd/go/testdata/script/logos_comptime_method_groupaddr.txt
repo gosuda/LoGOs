@@ -1,0 +1,62 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^addr 42$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/methodgroupaddr
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Box[T any] struct {
+	V int
+}
+
+func (b *Box[T]) Update(v int) {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	_ = n
+	b.V = v
+}
+
+func runUpdate(ctx context.Context) error {
+	b := Box[Pair]{V: 1}
+	go group (ctx) {
+		go b.Update(42)
+	}
+	fmt.Println("addr", b.V)
+	return nil
+}
+
+func main() {
+	if err := runUpdate(context.Background()); err != nil {
+		fmt.Println("bad err")
+		return
+	}
+}

@@ -124,3 +124,33 @@ func TestLogosTestExperimentEnvNames(t *testing.T) {
 		t.Fatalf("case-sensitive name unexpectedly inherited %q", got)
 	}
 }
+
+func TestLogosOptLevelCacheKey(t *testing.T) {
+	oldLogos, oldEnv := cfg.Logos, cfg.OrigEnv
+	t.Cleanup(func() { cfg.Logos, cfg.OrigEnv = oldLogos, oldEnv })
+	// In logos mode the level reaches the test binary through its
+	// environment, so it must not enter the test cache key: the binary
+	// already differs by its build flags, and identical sources would
+	// mint a new entry.
+	cfg.Logos = true
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=3"}
+	high := hashGetenv("LOGOS_OPT_LEVEL")
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=1"}
+	if low := hashGetenv("LOGOS_OPT_LEVEL"); high != low {
+		t.Errorf("test-input hash changes with LOGOS_OPT_LEVEL: equivalent runs get different cache keys")
+	}
+	// The exclusion is exact: a neighboring variable still hashes.
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL_EXTRA=1"}
+	if got, ok := logosInheritedTestEnv("LOGOS_OPT_LEVEL_EXTRA"); got != "1" || !ok {
+		t.Errorf("prefixed name = (%q, %v), want (1, true)", got, ok)
+	}
+	// In plain Go mode the level selects no build flags, so a test
+	// that reads it must keep environment-based cache invalidation.
+	cfg.Logos = false
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=3"}
+	plainHigh := hashGetenv("LOGOS_OPT_LEVEL")
+	cfg.OrigEnv = []string{"LOGOS_OPT_LEVEL=1"}
+	if plainLow := hashGetenv("LOGOS_OPT_LEVEL"); plainLow == plainHigh {
+		t.Errorf("test-input hash ignores LOGOS_OPT_LEVEL in plain Go mode: a changed input reuses the cached result")
+	}
+}

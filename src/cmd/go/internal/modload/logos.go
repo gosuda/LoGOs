@@ -88,7 +88,8 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 		return false
 	}
 
-	_, suffix, _ := strings.Cut(filepath.ToSlash(m.Pattern()), "...")
+	patternSlash := filepath.ToSlash(m.Pattern())
+	pre, suffix, _ := strings.Cut(patternSlash, "...")
 
 	seen := make(map[string]bool)
 	m.Dirs = []string{}
@@ -97,7 +98,11 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 			continue
 		}
 		mr = filepath.Clean(mr)
-		subMatch := search.NewMatch(filepath.ToSlash(mr) + "/..." + suffix)
+		sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
+		if !ok {
+			continue
+		}
+		subMatch := search.NewMatch(sub)
 		subMatch.MatchDirs([]string{mr})
 		m.Errs = append(m.Errs, subMatch.Errs...)
 		for _, d := range subMatch.Dirs {
@@ -110,32 +115,97 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 	return len(m.Dirs) > 0
 }
 
+// memberSubPattern roots the workspace-root wildcard pre...+...+suffix in
+// the member with root mr, keeping the prefix the union must not drop: a
+// relative pre names a subtree of every member, while an absolute or
+// ..-prefixed pre names one filesystem subtree. An import-path pre keeps
+// only the members its module path can name. It reports "" when the
+// member cannot contribute.
+func memberSubPattern(ld *Loader, pre, suffix, mr, absDir string) (string, bool) {
+	var rest string
+	if pre == "" || pre == "." || strings.HasPrefix(pre, "./") || pre == ".." || strings.HasPrefix(pre, "../") || strings.HasPrefix(pre, "/") || filepath.IsAbs(filepath.FromSlash(pre)) {
+		var ok bool
+		rest, ok = cfg.MemberPatternRest(filepath.ToSlash(absDir), mr, pre)
+		if !ok {
+			return "", false
+		}
+	} else {
+		mp := modulePathForRoot(ld, mr)
+		if mp == "" {
+			rest = ""
+		} else {
+			base := strings.TrimSuffix(pre, "/")
+			switch {
+			case base == "" || mp == base || strings.HasPrefix(mp, base):
+				rest = ""
+			case strings.HasPrefix(base, mp+"/"):
+				rest = strings.TrimPrefix(base, mp+"/")
+			default:
+				return "", false
+			}
+		}
+	}
+	base := filepath.ToSlash(mr)
+	if rest != "" {
+		base += "/" + rest
+	}
+	// Clean the built pattern: a trailing slash in the argument must not
+	// survive into the matcher, whose names never carry one. The
+	// wildcard keeps the shape of the original prefix: when ... starts
+	// inside a path component, the member pattern ends in ... so it
+	// still matches cmdtool for ./cmd..., instead of narrowing to
+	// cmd/... .
+	wild := "..."
+	if strings.HasSuffix(pre, "/") {
+		wild = "/..."
+	}
+	return filepath.ToSlash(filepath.Clean(base + wild + suffix)), true
+}
+
+// modulePathForRoot reports the main-module path whose root is mr, or "".
+func modulePathForRoot(ld *Loader, mr string) string {
+	for _, mod := range ld.MainModules.Versions() {
+		if filepath.Clean(ld.MainModules.ModRoot(mod)) == filepath.Clean(mr) {
+			return mod.Path
+		}
+	}
+	return ""
+}
+
 // logosCandidates collects directories that hold LoGOs sources and no Go
 // files while the resolver looks for a Go provider. dirInModule stays free
 // of relaunch side effects; the import trigger fires only when the resolver
-// found no Go provider and exactly one such directory.
+// found no Go provider and exactly one module holds such directories: the
+// module is the unit, so two packages of one dependency count once.
 type logosCandidates struct {
 	seen map[string]bool
+	mods map[string]bool
 	dirs []string
 }
 
-// add records dir once.
-func (c *logosCandidates) add(dir string) {
-	if dir == "" {
+// add records dir once, attributed to the module with path mod.
+func (c *logosCandidates) add(mod, dir string) {
+	if dir == "" || mod == "" {
 		return
 	}
+	key := mod + "\x00" + dir
 	if c.seen == nil {
 		c.seen = make(map[string]bool)
 	}
-	if !c.seen[dir] {
-		c.seen[dir] = true
-		c.dirs = append(c.dirs, dir)
+	if c.seen[key] {
+		return
 	}
+	c.seen[key] = true
+	if c.mods == nil {
+		c.mods = make(map[string]bool)
+	}
+	c.mods[mod] = true
+	c.dirs = append(c.dirs, dir)
 }
 
-// single reports the one LoGOs-only directory when exactly one exists.
+// single reports whether exactly one module holds LoGOs-only directories.
 func (c *logosCandidates) single() (string, bool) {
-	if len(c.dirs) == 1 {
+	if len(c.mods) == 1 {
 		return c.dirs[0], true
 	}
 	return "", false
@@ -145,10 +215,11 @@ func (c *logosCandidates) single() (string, bool) {
 // (prefix joined with the slash-separated path relative to root) matches
 // the ...-style pattern and that hold LoGOs sources and no .go files. It
 // mirrors the package walker's eligibility: dot, underscore, and testdata
-// trees are skipped, vendor subtrees are pruned, nested modules are
-// skipped, go.mod ignore rules apply, and subtrees the pattern cannot
-// match are pruned. Only a directory the full pattern matches is
-// returned, so a wildcard that matches no package records no candidate.
+// trees are skipped, nested modules are skipped, go.mod ignore rules
+// apply, and subtrees the pattern cannot match are pruned. Vendor subtrees
+// are pruned unless the pattern explicitly names them, as MatchPattern
+// does. Only a directory the full pattern matches is returned, so a
+// wildcard that matches no package records no candidate.
 func logosPatternDirs(root, prefix, pattern string, ignore *search.IgnorePatterns, isLocal bool) []string {
 	var dirs []string
 	match := pkgpattern.MatchPattern(pattern)
@@ -165,7 +236,8 @@ func logosPatternDirs(root, prefix, pattern string, ignore *search.IgnorePattern
 			}
 			relSlash = filepath.ToSlash(rel)
 			_, elem := filepath.Split(d)
-			if strings.HasPrefix(elem, ".") || strings.HasPrefix(elem, "_") || elem == "testdata" || elem == "vendor" {
+			allowVendor := cfg.PatternNamesVendor(pattern)
+			if strings.HasPrefix(elem, ".") || strings.HasPrefix(elem, "_") || elem == "testdata" || (elem == "vendor" && !allowVendor) {
 				continue
 			}
 			if isLocal {

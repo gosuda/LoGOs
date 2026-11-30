@@ -544,14 +544,13 @@ func (fc *funcLower) lowerGroupGo(s *syntax.CallStmt) []syntax.Stmt {
 	fc.groupSeq++
 	errSpelling := fc.nextErr()
 	ft := groupChildFuncType(pos, top.gctx, cr)
-	callSpan := fl.callBodySpan(call)
-	callStart, callEnd := callSpan.start, callSpan.end
+	callEnd := fl.callBodySpan(call).end
 	for _, raw := range call.ArgList {
 		if constAsView(fl.pkg.info.TypeOf(raw)) != nil {
 			fl.recordConstViewDecl(pos)
 		}
 	}
-	capNative, capText := fc.groupCapture(pos, call)
+	capNative, capText, callStart := fc.groupCapture(pos, call)
 	var checkN syntax.Stmt
 	if hasErr {
 		eName := nameOf(pos, errSpelling)

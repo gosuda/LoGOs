@@ -1,0 +1,72 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^0$'
+stdout '^or-ok$'
+stdout '^0$'
+stdout '^and-ok$'
+stdout '^1$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/methodtupleshort
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Pair struct {
+	A int
+	B string
+}
+
+type Box[T any] struct {
+	V int
+}
+
+func (b Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	return x + y + n + b.V
+}
+
+var calls int
+
+func pair() (int, int) {
+	calls++
+	return 2, 3
+}
+
+func main() {
+	b := Box[Pair]{V: 1}
+	no, yes := false, true
+	if no && b.Add(pair()) == 8 {
+		fmt.Println("bad-and")
+	}
+	fmt.Println(calls)
+	if yes || b.Add(pair()) == 8 {
+		fmt.Println("or-ok")
+	}
+	fmt.Println(calls)
+	if yes && b.Add(pair()) == 8 {
+		fmt.Println("and-ok")
+	}
+	fmt.Println(calls)
+}

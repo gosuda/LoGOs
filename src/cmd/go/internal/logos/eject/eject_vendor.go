@@ -14,6 +14,7 @@ import (
 	"go/scanner"
 	"go/token"
 	"internal/logosfile"
+	"internal/syslist"
 	"io/fs"
 	"os"
 	"path"
@@ -26,6 +27,7 @@ import (
 
 	"golang.org/x/mod/module"
 
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/load"
 	"cmd/go/internal/search"
@@ -853,16 +855,165 @@ type h2FileDecls struct {
 	bind    h2Binding
 }
 
+// h2VariantTagSelected answers a build tag for the variant of the file
+// being rewritten: its filename-implied GOOS/GOARCH stand in for the
+// host pair, so a Windows-only file resolves its Windows-only siblings.
+// Every other fact (compiler, cgo, host tag sets) stays on the host.
+func h2VariantTagSelected(goos, goarch, tag string) bool {
+	ctxt := cfg.BuildContext
+	if ctxt.CgoEnabled && tag == "cgo" {
+		return true
+	}
+	if tag == goos || tag == goarch || tag == ctxt.Compiler {
+		return true
+	}
+	if goos == "android" && tag == "linux" {
+		return true
+	}
+	if goos == "illumos" && tag == "solaris" {
+		return true
+	}
+	if goos == "ios" && tag == "darwin" {
+		return true
+	}
+	if tag == "unix" && syslist.UnixOS[goos] {
+		return true
+	}
+	if tag == "boringcrypto" {
+		tag = "goexperiment.boringcrypto"
+	}
+	return slices.Contains(ctxt.BuildTags, tag) || slices.Contains(ctxt.ToolTags, tag) ||
+		slices.Contains(ctxt.ReleaseTags, tag)
+}
+
+// h2CallerVariant reports the GOOS/GOARCH variant of the file being
+// rewritten: the filename-implied pair refined by the file's own header
+// constraint, evaluated on the bytes the copy emits. Filename suffixes
+// alone strand a caller gated only by a header: a windows-only header on
+// an unsuffixed file keeps the host pair, so a windows-only sibling is
+// filtered out and its declaration is lost to resolution. Trying the
+// filename pair first keeps every unconstrained caller exactly where it
+// was; only a caller the filename pair does not select moves, to the
+// first candidate pair that selects it. An unreadable header keeps the
+// filename pair, so a declaration the copy reads is never dropped on a
+// read error.
+func h2CallerVariant(name string, data []byte) (goos, goarch string) {
+	goos, goarch = h2FileVariant(name)
+	if len(data) == 0 {
+		return goos, goarch
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), name, data, parser.ImportsOnly|parser.ParseComments)
+	if err != nil {
+		return goos, goarch
+	}
+	cond, err := ownedFileCondition(name, f)
+	if err != nil || cond == nil {
+		return goos, goarch
+	}
+	eval := func(g, a string) bool {
+		return cond.Eval(func(tag string) bool { return h2VariantTagSelected(g, a, tag) })
+	}
+	if eval(goos, goarch) {
+		return goos, goarch
+	}
+	goosCands := []string{goos}
+	for _, g := range ownedGoosTags {
+		if g != goos {
+			goosCands = append(goosCands, g)
+		}
+	}
+	goarchCands := []string{goarch}
+	for _, a := range ownedGoarchTags {
+		if a != goarch {
+			goarchCands = append(goarchCands, a)
+		}
+	}
+	for _, g := range goosCands {
+		for _, a := range goarchCands {
+			if eval(g, a) {
+				return g, a
+			}
+		}
+	}
+	return goos, goarch
+}
+
+// callerVariant reports the variant of the file being rewritten, read
+// through the effective filesystem so overlay replacements govern
+// exactly as they govern the copy. The bytes judged are the bytes the
+// copy emits: ejected build lines strip out exactly as copyPackageGo
+// strips them. An unreadable caller file keeps the filename pair.
+func (c *supportCopy) callerVariant(p supportSourcePackage, name string) (goos, goarch string) {
+	data, err := c.readOriginal(p, name)
+	if err != nil {
+		return h2FileVariant(name)
+	}
+	if !p.vendored {
+		data = stripEjectedBuildTag(data)
+	}
+	return h2CallerVariant(name, data)
+}
+
+// h2FileVariant reports the GOOS/GOARCH variant of the file being
+// rewritten: filename suffixes stand in for the host pair, so files the
+// host build does not select still judge their siblings under their own
+// platform. A file with no platform suffix keeps the host pair, which
+// reproduces the export selection exactly.
+func h2FileVariant(name string) (goos, goarch string) {
+	ctxt := cfg.BuildContext
+	goos, goarch = ctxt.GOOS, ctxt.GOARCH
+	for _, tag := range ownedFilenameTags(name) {
+		if slices.Contains(ownedGoosTags, tag) {
+			goos = tag
+		} else if slices.Contains(ownedGoarchTags, tag) {
+			goarch = tag
+		}
+	}
+	return goos, goarch
+}
+
+// h2FileSelectedInVariant reports whether a sibling source belongs to the
+// variant of the file being rewritten: the same file filter the export
+// applies to the package, evaluated on the bytes the copy emits, with
+// the rewritten file's GOOS/GOARCH standing in for the host pair. The
+// name check drops test and runtime sources the copy never emits; the
+// build condition combines the header constraint, filename GOOS/GOARCH
+// suffixes, and cgo through ownedFileCondition, exactly as owned
+// declarations do. An unreadable or unparsable file counts as selected,
+// so a declaration the copy reads is never dropped on a read error.
+func h2FileSelectedInVariant(goos, goarch, name string, data []byte) bool {
+	if !isSupportCopyFile(name) {
+		return false
+	}
+	f, err := parser.ParseFile(token.NewFileSet(), name, data, parser.ImportsOnly|parser.ParseComments)
+	if err != nil {
+		return true
+	}
+	cond, err := ownedFileCondition(name, f)
+	if err != nil {
+		return true
+	}
+	if cond == nil {
+		return true
+	}
+	return cond.Eval(func(tag string) bool { return h2VariantTagSelected(goos, goarch, tag) })
+}
+
 // siblingFileDecls returns the package-level declarations of the sibling
 // Go files of one support package in filename order, read through the
 // effective filesystem so overlay replacements govern exactly as they
-// govern the copy. Test files are out: the copy never emits them.
+// govern the copy. Test files are out: the copy never emits them. Files
+// outside the rewritten file's variant are out too: a declaration in a
+// platform-muted sibling must not shadow a call the export keeps, while
+// a sibling that shares the rewritten file's platform stays visible even
+// when the host build does not select it.
 func (c *supportCopy) siblingFileDecls(p supportSourcePackage, name string) []*h2FileDecls {
 	var out []*h2FileDecls
 	entries, err := c.readDir(p)
 	if err != nil {
 		return nil
 	}
+	goos, goarch := c.callerVariant(p, name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
@@ -870,6 +1021,17 @@ func (c *supportCopy) siblingFileDecls(p supportSourcePackage, name string) []*h
 		}
 		data, err := c.readOriginal(p, other)
 		if err != nil {
+			continue
+		}
+		// Judge the bytes the copy emits: ejected build lines strip out
+		// exactly as copyPackageGo strips them, so an ejected-only
+		// sibling still counts while a file no export build compiles
+		// contributes no shadowing declaration.
+		emitted := data
+		if !p.vendored {
+			emitted = stripEjectedBuildTag(data)
+		}
+		if !h2FileSelectedInVariant(goos, goarch, other, emitted) {
 			continue
 		}
 		f, err := parser.ParseFile(token.NewFileSet(), other, data, 0)
@@ -963,9 +1125,11 @@ func h2EmbedsHTTPServer(origins []*h2TypeOrigin, name string, seen map[string]bo
 }
 
 // h2DeclaresMethod reports whether any file of the package declares a
-// method with the given name on the named type. An explicit method
-// shadows a promoted one, so a call on such a type is a user method
-// even when the type embeds a server.
+// method with the given name on the named type. The origins hold only
+// files the export build selects, so an explicit method shadows a
+// promoted one exactly when the export compiles it: a call on such a
+// type is a user method even when the type embeds a server. A generic
+// receiver spells the type with arguments, so the base name decides.
 func h2DeclaresMethod(origins []*h2TypeOrigin, typeName, method string) bool {
 	for _, o := range origins {
 		for _, decl := range o.file.Decls {
@@ -978,13 +1142,37 @@ func h2DeclaresMethod(origins []*h2TypeOrigin, typeName, method string) bool {
 				if star, ok := recv.(*ast.StarExpr); ok {
 					recv = star.X
 				}
-				if id, ok := recv.(*ast.Ident); ok && id.Name == typeName {
+				if name, ok := h2NamedTypeBase(recv); ok && name == typeName {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+// h2NamedTypeBase reports the declared type name of a receiver or value
+// type: a bare identifier or a generic instantiation of one. Pointer,
+// parenthesized, and all other shapes stay unproven exactly as before:
+// only instantiations newly resolve, so Holder[string] follows the
+// declared Holder without changing any existing verdict.
+func h2NamedTypeBase(typ ast.Expr) (string, bool) {
+	if id, ok := typ.(*ast.Ident); ok {
+		return id.Name, true
+	}
+	var base ast.Expr
+	switch t := typ.(type) {
+	case *ast.IndexExpr:
+		base = t.X
+	case *ast.IndexListExpr:
+		base = t.X
+	default:
+		return "", false
+	}
+	if id, ok := base.(*ast.Ident); ok {
+		return id.Name, true
+	}
+	return "", false
 }
 
 // h2TypeDecl returns the type declaration of name in one file, or nil
@@ -1387,8 +1575,8 @@ func (c *supportCopy) filterH2EditsToGenuine(p supportSourcePackage, name string
 		if h2IsHTTPServerType(typ, bind.local, bind.dot) {
 			return h2ReceiverHTTP
 		}
-		if name, ok := typ.(*ast.Ident); ok && h2EmbedsHTTPServer(origins, name.Name, map[string]bool{}) {
-			if h2DeclaresMethod(origins, name.Name, h2extendedConnectMethod) {
+		if name, ok := h2NamedTypeBase(typ); ok && h2EmbedsHTTPServer(origins, name, map[string]bool{}) {
+			if h2DeclaresMethod(origins, name, h2extendedConnectMethod) {
 				return h2ReceiverUser
 			}
 			return h2ReceiverHTTP
@@ -1534,16 +1722,18 @@ func h2DeclaresExtendedConnectFunc(f *ast.File) bool {
 }
 
 // packageDeclaresExtendedConnect reports whether any handwritten Go file
-// of the support source package other than name declares the extended
-// CONNECT method name. Lowered files carry the compiler's own ambiguity
-// verification, so only handwritten sources need this package-wide check:
-// the text rewrite cannot tell a genuine server opt-in from a same-named
-// user method in a sibling file.
+// in the rewritten file's variant, other than name, declares the
+// extended CONNECT method name. Lowered files carry the compiler's own
+// ambiguity verification, so only handwritten sources need this
+// package-wide check: the text rewrite cannot tell a genuine server
+// opt-in from a same-named user method in a sibling file. A file outside
+// the rewritten file's variant cannot make its export ambiguous.
 func (c *supportCopy) packageDeclaresExtendedConnect(p supportSourcePackage, name string) bool {
 	entries, err := c.readDir(p)
 	if err != nil {
 		return false
 	}
+	goos, goarch := c.callerVariant(p, name)
 	for _, entry := range entries {
 		other := entry.Name()
 		if entry.IsDir() || other == name || !strings.HasSuffix(other, ".go") || strings.HasSuffix(other, "_test.go") {
@@ -1551,6 +1741,13 @@ func (c *supportCopy) packageDeclaresExtendedConnect(p supportSourcePackage, nam
 		}
 		data, err := c.readOriginal(p, other)
 		if err != nil {
+			continue
+		}
+		emitted := data
+		if !p.vendored {
+			emitted = stripEjectedBuildTag(data)
+		}
+		if !h2FileSelectedInVariant(goos, goarch, other, emitted) {
 			continue
 		}
 		fset := token.NewFileSet()
