@@ -96,6 +96,16 @@ func seven[T any]() float64 {
 	return 0
 }
 
+func constElemName[T any]() string {
+	var e comptime.Elem[const comptime.Elem[T]]
+	return fmt.Sprintf("%T", e)
+}
+
+func shapeLen[T any]() int {
+	var a [comptime.Len[[2]T]()]int = [2]int{}
+	return len(a)
+}
+
 func cellsArrayBytes() int {
 	n := 0
 	const for _, f := range comptime.Fields[Cells]() {
@@ -136,6 +146,8 @@ func main() {
 	check("sum-mac", sum(MAC{1, 2, 3, 4, 5, 6}), 21.0)
 	check("convert-elem", seven[MAC](), 7.0)
 	check("field-arrays", cellsArrayBytes(), 20)
+	check("elem-const-nested", constElemName[[2][3]int](), "int")
+	check("len-shape", shapeLen[string](), 2)
 	if failed {
 		os.Exit(1)
 	}

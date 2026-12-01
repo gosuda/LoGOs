@@ -25,3 +25,5 @@ ok sum-celsius
 ok sum-mac
 ok convert-elem
 ok field-arrays
+ok elem-const-nested
+ok len-shape

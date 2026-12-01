@@ -37,10 +37,8 @@ func (check *Checker) logosLayoutCall(x *operand, call *syntax.CallExpr, fname s
 		return true
 	}
 	pending := check.logosComptimeTypePending(targs[0])
-	if fname == "Len" && !pending && !isTypeParam(logosTypeKindBase(targ)) && logosComptimeArray(targ) == nil {
-		check.errorf(targs[0], InvalidTypeArg, "[comptime::not_array] comptime.Len needs an array type, have %s", targ)
-		x.invalidate()
-		return true
+	if fname == "Len" && !pending && !isTypeParam(logosTypeKindBase(targ)) {
+		return check.logosLenCall(x, targs[0], targ)
 	}
 	if !check.hasVarSize(targ) && !pending {
 		if fname == "SizeOf" {
@@ -87,8 +85,6 @@ func (check *Checker) logosLayoutFolded(targ Type, fname string) constant.Value 
 	switch fname {
 	case "HasPointers":
 		return constant.MakeBool(LogosHasPointers(targ))
-	case "Len":
-		return constant.MakeInt64(logosComptimeArray(targ).Len())
 	case "HasUnexported":
 		return constant.MakeBool(LogosHasUnexported(targ))
 	case "SizeOf":

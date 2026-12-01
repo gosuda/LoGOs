@@ -92,3 +92,17 @@ func arrayFieldNotArray() {
 var _ = arrayWalk[[3][2]int32]([3][2]int32{})
 var _ = arrayLocal[[5]uint16]()
 var _ = arrayNested[[2][3]byte]()
+
+func arrayConstElem[T any]() int {
+	var e comptime.Elem[const comptime.Elem[T]]
+	_ = e
+	return 0
+}
+
+func arrayShapeLen[T any]() int {
+	var a [comptime.Len[[2]T]()]int = [2]int{}
+	return len(a)
+}
+
+var _ = arrayConstElem[[2][3]int]()
+var _ = arrayShapeLen[string]()

@@ -6,6 +6,7 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"go/constant"
 	. "internal/types/errors"
 )
 
@@ -96,10 +97,36 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	return logosReadonlyProject(targ, a.Elem(), false), true
 }
 
+// logosLenCall folds comptime.Len[X]() for an array X whose shape this
+// check knows. The length does not depend on the element type, so [2]T
+// folds to 2 while T is still a type parameter.
+func (check *Checker) logosLenCall(x *operand, targExpr syntax.Expr, targ Type) bool {
+	a := logosComptimeArray(targ)
+	if a == nil {
+		check.errorf(targExpr, InvalidTypeArg, "[comptime::not_array] comptime.Len needs an array type, have %s", targ)
+		x.invalidate()
+		return true
+	}
+	x.mode_ = constant_
+	x.typ_ = Typ[UntypedInt]
+	x.val = constant.MakeInt64(a.Len())
+	return true
+}
+
 // logosComptimeTypePending reports whether the comptime type form e
 // names a type that this check approximates: the f.Type of a const for
 // whose loop is not checked per concrete field, or comptime.Elem over
-// such a form or over a type parameter.
+// such a form or over a type parameter. Parentheses and const views
+// around the form keep it pending, as the predicates see through them.
 func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
-	return check.logosGenericFieldType(e) || check.logosElemPending[syntax.Unparen(e)]
+	for {
+		switch w := e.(type) {
+		case *syntax.ParenExpr:
+			e = w.X
+		case *syntax.ConstType:
+			e = w.Elem
+		default:
+			return check.logosGenericFieldType(e) || check.logosElemPending[e]
+		}
+	}
 }
