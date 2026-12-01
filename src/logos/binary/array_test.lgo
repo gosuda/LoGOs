@@ -1,0 +1,140 @@
+package binary
+
+import (
+	"bytes"
+	"testing"
+
+	obinary "encoding/binary"
+)
+
+type arrayRecord struct {
+	A [4]byte
+	B [2]float64
+}
+
+type arrayPlatformInt struct {
+	A [2]int
+}
+
+type arrayHiddenElem struct {
+	A uint16
+	b uint16
+}
+
+// TestTwinArraysStayOnComptimePath pins arrays of any shape to the
+// comptime layout. The fallback is encoding/binary, which reports a
+// short buffer with its own error value, so a short Encode or Decode
+// that does not return ErrTooSmall itself proves that the reflective
+// path ran.
+func TestTwinArraysStayOnComptimePath(t *testing.T) {
+	checkComptimeArray(t, "[2]uint16", [2]uint16{0x0102, 0xa0b0}, 4)
+	checkComptimeArray(t, "[3][2]int32", [3][2]int32{{1, -2}, {300, -400}, {5, 1 << 30}}, 24)
+	checkComptimeArray(t, "struct{A [4]byte; B [2]float64}", arrayRecord{A: [4]byte{1, 2, 3, 4}, B: [2]float64{0.5, -1e300}}, 20)
+	checkComptimeArray(t, "[2]arrayRecord", [2]arrayRecord{{A: [4]byte{9}}, {B: [2]float64{2, 3}}}, 40)
+	checkComptimeArray(t, "[0]uint32", [0]uint32{}, 0)
+}
+
+func checkComptimeArray[T comparable](t *testing.T, name string, v T, want int) {
+	t.Helper()
+	if got := FixedSizeOf[T](); got != want {
+		t.Fatalf("%s: FixedSizeOf = %d, want %d", name, got, want)
+		return
+	}
+	if got, orig := Size[T](v), obinary.Size(v); got != want || orig != want {
+		t.Fatalf("%s: Size = %d, original %d, want %d", name, got, orig, want)
+		return
+	}
+	for _, order := range []Order{BigEndian, LittleEndian} {
+		ob, oerr := obinary.Append(nil, order, v)
+		if oerr != nil {
+			t.Fatalf("%s %v: original Append: %v", name, order, oerr)
+			return
+		}
+		tb, terr := Append[T](nil, order, v)
+		if terr != nil {
+			t.Fatalf("%s %v: Append: %v", name, order, terr)
+			return
+		}
+		if !bytes.Equal(ob, tb) {
+			t.Fatalf("%s %v: Append = %x, original %x", name, order, tb, ob)
+			return
+		}
+		var back T
+		n, err := Decode[T](tb, order, &back)
+		if err != nil {
+			t.Fatalf("%s %v: Decode: %v", name, order, err)
+			return
+		}
+		if n != want || back != v {
+			t.Fatalf("%s %v: Decode = %d, %v; want %d, %v", name, order, n, back, want, v)
+			return
+		}
+		var w bytes.Buffer
+		if err := Write[T](&w, order, v); err != nil || !bytes.Equal(w.Bytes(), ob) {
+			t.Fatalf("%s %v: Write = %x, %v; want %x", name, order, w.Bytes(), err, ob)
+			return
+		}
+		var read T
+		if err := ReadInto[T](bytes.NewReader(ob), order, &read); err != nil || read != v {
+			t.Fatalf("%s %v: ReadInto = %v, %v; want %v", name, order, read, err, v)
+			return
+		}
+		if want == 0 {
+			continue
+		}
+		if _, err := Encode[T](make([]byte, want-1), order, v); err != ErrTooSmall {
+			t.Fatalf("%s %v: short Encode = %v, want ErrTooSmall from the comptime path", name, order, err)
+			return
+		}
+		if _, err := Decode[T](ob[:want-1], order, &back); err != ErrTooSmall {
+			t.Fatalf("%s %v: short Decode = %v, want ErrTooSmall from the comptime path", name, order, err)
+			return
+		}
+	}
+	buf := make([]byte, want)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = Encode[T](buf, LittleEndian, v)
+	}); allocs != 0 {
+		t.Fatalf("%s: Encode allocated %v", name, allocs)
+		return
+	}
+	dst := make([]byte, 0, want)
+	if allocs := testing.AllocsPerRun(50, func() {
+		_, _ = Append[T](dst, LittleEndian, v)
+	}); allocs != 0 {
+		t.Fatalf("%s: Append allocated %v", name, allocs)
+	}
+}
+
+// TestTwinArraysDelegateUnfixed keeps arrays that encoding/binary
+// cannot size, and arrays whose elements hide fields, on the dynamic
+// original path, as the package documents: the twin reports what the
+// original reports.
+func TestTwinArraysDelegateUnfixed(t *testing.T) {
+	checkDelegatedArray(t, "[2]int", [2]int{1, 2})
+	checkDelegatedArray(t, "struct{A [2]int}", arrayPlatformInt{A: [2]int{3, 4}})
+	checkDelegatedArray(t, "[2]arrayHiddenElem", [2]arrayHiddenElem{{A: 1, b: 2}, {A: 3, b: 4}})
+}
+
+func checkDelegatedArray[T any](t *testing.T, name string, v T) {
+	t.Helper()
+	if got := FixedSizeOf[T](); got != -1 {
+		t.Fatalf("%s: FixedSizeOf = %d, want -1", name, got)
+		return
+	}
+	if got, orig := Size[T](v), obinary.Size(v); got != orig {
+		t.Fatalf("%s: Size = %d, original %d", name, got, orig)
+		return
+	}
+	ob, oerr := obinary.Append(nil, BigEndian, v)
+	tb, terr := Append[T](nil, BigEndian, v)
+	if oerr != nil || terr != nil {
+		if oerr == nil || terr == nil || oerr.Error() != terr.Error() {
+			t.Fatalf("%s: Append error %v, original %v", name, terr, oerr)
+		}
+		return
+	}
+	if !bytes.Equal(ob, tb) {
+		t.Fatalf("%s: Append = %x, original %x", name, tb, ob)
+	}
+}

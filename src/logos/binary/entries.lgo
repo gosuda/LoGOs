@@ -51,7 +51,7 @@ func Size[T any](v T) int {
 		// original, which sees every byte including hidden fields.
 		return stdbinary.Size(v)
 	}
-	if n := FixedSizeNonStruct[T](); n >= 0 {
+	if n := FixedSizeOf[T](); n >= 0 {
 		return n
 	}
 	return stdbinary.Size(v)
@@ -78,7 +78,7 @@ func ReadInto[T any](r io.Reader, order Order, data *T) error {
 		release()
 		return derr
 	}
-	n := FixedSizeNonStruct[T]()
+	n := FixedSizeOf[T]()
 	if n < 0 {
 		if p, ok := any(data).(*any); ok {
 			if held := *p; held != nil {
@@ -106,7 +106,7 @@ func ReadInto[T any](r io.Reader, order Order, data *T) error {
 		return err
 	}
 	off := 0
-	derr := DecNonStruct[T](buf, order, &off, data)
+	derr := DecValue[T](buf, order, &off, data)
 	release()
 	return derr
 }
@@ -126,13 +126,13 @@ func Write[T any](w io.Writer, order Order, data T) error {
 		_, err = w.Write(buf)
 		return err
 	}
-	n := FixedSizeNonStruct[T]()
+	n := FixedSizeOf[T]()
 	if n < 0 {
 		return stdbinary.Write(w, order, data)
 	}
 	buf := make([]byte, n)
 	off := 0
-	err := EncNonStruct[T](buf, &off, order, data)
+	err := EncValue[T](buf, &off, order, data)
 	if err != nil {
 		return err
 	}
@@ -156,7 +156,7 @@ func Encode[T any](buf []byte, order Order, data T) (int, error) {
 		}
 		return n, nil
 	}
-	n := FixedSizeNonStruct[T]()
+	n := FixedSizeOf[T]()
 	if n < 0 {
 		return stdbinary.Encode(buf, order, data)
 	}
@@ -164,7 +164,7 @@ func Encode[T any](buf []byte, order Order, data T) (int, error) {
 		return 0, ErrTooSmall
 	}
 	off := 0
-	err := EncNonStruct[T](buf, &off, order, data)
+	err := EncValue[T](buf, &off, order, data)
 	if err != nil {
 		return 0, err
 	}
@@ -190,7 +190,7 @@ func Decode[T any](buf []byte, order Order, data *T) (int, error) {
 		}
 		return n, nil
 	}
-	n := FixedSizeNonStruct[T]()
+	n := FixedSizeOf[T]()
 	if n < 0 {
 		if p, ok := any(data).(*any); ok {
 			if *p == nil {
@@ -207,7 +207,7 @@ func Decode[T any](buf []byte, order Order, data *T) (int, error) {
 		return 0, ErrTooSmall
 	}
 	off := 0
-	err := DecNonStruct[T](buf, order, &off, data)
+	err := DecValue[T](buf, order, &off, data)
 	if err != nil {
 		return 0, err
 	}
@@ -229,14 +229,14 @@ func Append[T any](buf []byte, order Order, data T) ([]byte, error) {
 		}
 		return buf, nil
 	}
-	n := FixedSizeNonStruct[T]()
+	n := FixedSizeOf[T]()
 	if n < 0 {
 		return stdbinary.Append(buf, order, data)
 	}
 	l := len(buf)
 	buf = slices.Grow(buf, n)[:l+n]
 	off := l
-	err := EncNonStruct[T](buf, &off, order, data)
+	err := EncValue[T](buf, &off, order, data)
 	if err != nil {
 		return nil, err
 	}

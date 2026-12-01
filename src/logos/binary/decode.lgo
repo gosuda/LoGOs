@@ -11,7 +11,22 @@ func DecValue[T any](buf []byte, order Order, off *int, v *T) error {
 	const if comptime.IsStruct[T]() {
 		return DecStruct[T](buf, order, off, v)
 	}
-	return DecNonStruct[T](buf, order, off, v)
+	const if comptime.IsArray[T]() {
+		const if comptime.TypeOf[comptime.Elem[T]]() == comptime.TypeOf[byte]() {
+			if *off+len(v) > len(buf) {
+				return io.ErrUnexpectedEOF
+			}
+			*off += copy(v[:], buf[*off:])
+			return nil
+		}
+		for i := range v {
+			if err := DecValue[comptime.Elem[T]](buf, order, off, &v[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return DecLeaf[T](buf, order, off, v)
 }
 
 // boundSliceInput caps the buffer handed to the original decoder when
@@ -36,7 +51,7 @@ func boundSliceInput(buf []byte, held any) []byte {
 }
 
 //logos:allow(complexity::cognitive_overflow)
-func DecNonStruct[T any](buf []byte, order Order, off *int, v *T) error {
+func DecLeaf[T any](buf []byte, order Order, off *int, v *T) error {
 	const switch T {
 	case ~bool:
 		if *off >= len(buf) {
@@ -122,50 +137,6 @@ func DecNonStruct[T any](buf []byte, order Order, off *int, v *T) error {
 			math.Float64frombits(order.Uint64(buf[*off+8:])),
 		))
 		*off += 16
-	case [4]uint8:
-		if *off+4 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		copy((*v)[:], buf[*off:*off+4])
-		*off += 4
-	case [4]bool:
-		if *off+4 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		for i := range *v {
-			(*v)[i] = buf[*off] != 0
-			*off++
-		}
-	case [3]int32:
-		if *off+12 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		for i := range *v {
-			(*v)[i] = int32(order.Uint32(buf[*off:]))
-			*off += 4
-		}
-	case [4]int16:
-		if *off+8 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		for i := range *v {
-			(*v)[i] = int16(order.Uint16(buf[*off:]))
-			*off += 2
-		}
-	case [7]byte:
-		if *off+7 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		copy((*v)[:], buf[*off:*off+7])
-		*off += 7
-	case [8]float32:
-		if *off+32 > len(buf) {
-			return io.ErrUnexpectedEOF
-		}
-		for i := range *v {
-			(*v)[i] = math.Float32frombits(order.Uint32(buf[*off:]))
-			*off += 4
-		}
 	case any:
 		if p, ok := any(v).(*any); ok && *p != nil {
 			n, err := stdbinary.Decode(boundSliceInput(buf[*off:], *p), order, *p)

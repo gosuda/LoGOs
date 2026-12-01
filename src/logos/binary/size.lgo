@@ -8,11 +8,18 @@ func FixedSizeOf[T any]() int {
 	const if comptime.IsStruct[T]() {
 		return StructSizeOf[T]()
 	}
-	return FixedSizeNonStruct[T]()
+	const if comptime.IsArray[T]() {
+		n := FixedSizeOf[comptime.Elem[T]]()
+		if n < 0 {
+			return -1
+		}
+		return comptime.Len[T]() * n
+	}
+	return FixedSizeLeaf[T]()
 }
 
 //logos:allow(complexity::cognitive_overflow)
-func FixedSizeNonStruct[T any]() int {
+func FixedSizeLeaf[T any]() int {
 	const switch T {
 	case ~bool:
 		return 1
@@ -40,18 +47,6 @@ func FixedSizeNonStruct[T any]() int {
 		return 8
 	case ~complex128:
 		return 16
-	case [4]uint8:
-		return 4
-	case [4]bool:
-		return 4
-	case [3]int32:
-		return 12
-	case [4]int16:
-		return 8
-	case [7]byte:
-		return 7
-	case [8]float32:
-		return 32
 	case any:
 		return -1
 	}

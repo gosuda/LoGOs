@@ -23,15 +23,16 @@
 // Mechanism: layout is derived at compile time. A comptime generic
 // walks comptime.Fields[T]() in declaration order and dispatches each
 // field with const switch over its type: the fixed-size scalars encode
-// through ByteOrder append helpers and a nested struct recurses.
+// through ByteOrder append helpers, a nested struct recurses, and an
+// array walks its comptime.Len[T]() elements of type comptime.Elem[T].
 //
-// Fixed-size scalars, the enumerated array shapes, and structs of
+// Fixed-size scalars, arrays of any length and nesting, and structs of
 // those encode through comptime dispatch with no reflect, no unsafe
 // and no per-type plan: every instantiation lowers to plain field
 // code, so Size folds to a constant and a warmed call is a
-// straight-line field walk. Anything else (slices, pointers,
-// platform integers, strings, maps, unlisted arrays) takes the
-// dynamic original path, so behavior and error kinds match
+// straight-line field walk. Anything else (slices, pointers, platform
+// integers, strings, maps, and arrays or structs that hold them) takes
+// the dynamic original path, so behavior and error kinds match
 // encoding/binary exactly. A struct with any unexported field, or with
 // no visible fixed-size fields, takes the dynamic original path, so a
 // struct whose fields are all hidden, or that hides fields from another
