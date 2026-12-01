@@ -186,6 +186,7 @@ type Checker struct {
 	logosFieldBound     map[syntax.Expr]bool           // logos M7-S2 hook: f.Type exprs resolved to a concrete field type.
 	logosFieldTypeOwner map[syntax.Expr]*LogosConstFor // logos M7-S2 hook: unbound f.Type exprs and the const for that owns them.
 	logosFieldNarrow    map[*LogosConstFor]Type        // logos M7-S2 hook: field type narrowed by the const-switch case under check.
+	logosElemPending    map[syntax.Expr]bool           // logos M7-S2 hook: comptime.Elem exprs approximated while their array is unknown.
 	logosConstForBudget int
 	logosConstForDepth  int
 	logosLambdaPending  map[*syntax.LambdaExpr]bool

@@ -999,6 +999,15 @@ func (r *ctReducer) reduceExpr(e syntax.Expr, f *ctFrame) syntax.Expr {
 			recv := callOf(pos, box, []syntax.Expr{r.clone(e.X, f).(syntax.Expr)})
 			return at(&syntax.SelectorExpr{X: recv, Sel: r.clone(e.Sel, f).(*syntax.Name)}, pos)
 		}
+	case *syntax.IndexExpr:
+		if cfComptimeElem(e, f.info) {
+			typ := f.info.TypeOf(e)
+			if typ == nil {
+				r.invalid(e, "missing concrete comptime.Elem type")
+				return nil
+			}
+			return r.fl.ctTypeExpr(e.Pos(), typ)
+		}
 	case *syntax.CallExpr:
 		if fact, ok := f.info.LogosTagGet[e]; ok {
 			if fact.Value != nil && !f.keepCalls[e] {
@@ -1018,7 +1027,7 @@ func (r *ctReducer) reduceExpr(e syntax.Expr, f *ctFrame) syntax.Expr {
 					r.invalid(e, "[comptime::error_not_constant] comptime.Error needs a constant message")
 				}
 			}
-		case "IsStruct", "IsInterface", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
+		case "IsStruct", "IsArray", "IsInterface", "Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
 			if tv := f.info.Types[e]; tv.Value != nil {
 				return r.constant(e.Pos(), tv.Value)
 			}

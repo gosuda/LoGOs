@@ -54,14 +54,14 @@ func (check *Checker) logosComptimeCall(x *operand, call *syntax.CallExpr) bool 
 		}
 	}
 	switch {
-	case (fname == "IsStruct" || fname == "IsInterface") && check.logosPred.depth > 0 && check.logosTypeKind(x, call, fname):
+	case (fname == "IsStruct" || fname == "IsArray" || fname == "IsInterface") && check.logosPred.depth > 0 && check.logosTypeKind(x, call, fname):
 		return true
 	case isLogosLayoutName(fname) && check.logosLayoutCall(x, call, fname):
 		return true
 	case fname == "TypeOf" && check.logosTypeOfCall(x, call):
 		return true
-	case fname == "Fields", fname == "IsStruct", fname == "IsInterface", fname == "TypeOf",
-		fname == "SizeOf", fname == "AlignOf", fname == "HasPointers",
+	case fname == "Fields", fname == "IsStruct", fname == "IsArray", fname == "IsInterface", fname == "TypeOf",
+		fname == "Len", fname == "SizeOf", fname == "AlignOf", fname == "HasPointers",
 		fname == "HasUnexported":
 		check.errorf(syntax.StartPos(call), InvalidPkgUse, "[comptime::runtime_use] comptime.%s is compile-time only", fname)
 	// Invariant (deferred error): Error messages go out through a
@@ -80,13 +80,13 @@ func (check *Checker) logosComptimeValueUse(e *syntax.SelectorExpr, obj Object) 
 	check.errorf(syntax.StartPos(e), InvalidPkgUse, "[comptime::runtime_use] comptime.%s is compile-time only", fname)
 }
 
-// logosTypeKind answers IsStruct and IsInterface in a const-if condition.
-// A concrete X gives an untyped boolean constant. A type parameter X,
-// even under transparent const-view or read-only wrappers, and the field
-// type of a const for over one, give a boolean value that is not a
-// constant: the answer is per instantiation, so the condition is
-// deferred to the copies. It reports false for any other call shape,
-// which the normal check then rejects.
+// logosTypeKind answers IsStruct, IsArray and IsInterface in a const-if
+// condition. A concrete X gives an untyped boolean constant. A type
+// parameter X, even under transparent const-view or read-only wrappers,
+// the field type of a const for over one, and a comptime.Elem over
+// either, give a boolean value that is not a constant: the answer is per
+// instantiation, so the condition is deferred to the copies. It reports
+// false for any other call shape, which the normal check then rejects.
 func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name string) bool {
 	idx, ok := call.Fun.(*syntax.IndexExpr)
 	if !ok || len(call.ArgList) != 0 {
@@ -118,7 +118,7 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 	switch {
 	case !isValid(targ):
 		x.invalidate()
-	case isTypeParam(logosTypeKindBase(targ)) || check.logosGenericFieldType(targs[0]):
+	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]):
 		x.mode_ = value
 		x.typ_ = Typ[Bool]
 		if check.logosPred.calls == nil {
@@ -130,6 +130,8 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 		switch name {
 		case "IsStruct":
 			_, matches = targ.Underlying().(*Struct)
+		case "IsArray":
+			matches = logosComptimeArray(targ) != nil
 		case "IsInterface":
 			matches = logosInterfaceType(targ)
 		default:

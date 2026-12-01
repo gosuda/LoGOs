@@ -185,7 +185,7 @@ Rules:
 
 Proven by `test/logos/run/const_if_nested.lgo`, `test/logos/codegen/const_if_dead.lgo`, `test/logos/run/const_for_const_if.lgo`, `test/logos/run/const_switch_order.lgo`, `test/logos/run/const_for_lines.lgo`, `src/internal/types/testdata/logos/const_if.lgo`, `src/internal/types/testdata/logos/const_switch.lgo`, `src/internal/types/testdata/logos/viewas.lgo`, `src/cmd/go/testdata/script/logos_eject_const_for.txt`.
 
-Virtual package `comptime` provides compile-time reflection (`comptime.Fields[T]()`, `comptime.IsStruct[T]()`, `comptime.TypeOf[T]()`, `comptime.Error(msg)`, `comptime.ViewAs[T](b)`).
+Virtual package `comptime` provides compile-time reflection (`comptime.Fields[T]()`, `comptime.IsStruct[T]()`, `comptime.IsArray[T]()`, `comptime.Len[T]()`, `comptime.Elem[T]`, `comptime.TypeOf[T]()`, `comptime.Error(msg)`, `comptime.ViewAs[T](b)`).
 
 | LoGOs | Plain Go |
 |---|---|
@@ -200,6 +200,7 @@ Rules:
 * `const for` iterates over struct fields in declaration order via `comptime.Fields[T]()`. Unexported fields of the current package are included; unexported fields of foreign packages are excluded. `val.[f]` reads or writes the projected field. Unrolled bodies take the `const for` source position for line reporting.
 * Comptime generics expand into non-generic copies `<f>_logosct<N>` per concrete type argument list. Linker pclntab strips the suffix so stack traces display the base function name. Circular instantiation reports `[comptime::circular_instantiation]`. Expansions exceeding the AST node limit report `[comptime::node_limit]`.
 * `const switch T` cases match top-down; shadowed cases report `[comptime::unreachable_case]`. Exact cases rebind `T`; `~` cases match underlying basic types; interface cases rebind with the interface method set. Outside comptime generics, lowering produces a runtime type switch on `any((*T)(nil))`.
+* `comptime.IsArray[T]()` is a `const if` predicate; inside its branch `comptime.Len[T]()` is the array length constant and `comptime.Elem[T]` names the element type in any type position, type arguments included, so a comptime generic walks arrays of any length, nesting, and element type. A non-array argument reports `[comptime::not_array]`.
 * `comptime.ViewAs[T](b)` requires `T` to be a POD struct without padding, booleans, pointers, interfaces, slices, maps, or strings, else `[comptime::viewas_not_pod]`. Buffers shorter than `sizeof(T)` panic at run time.
 * Comptime reflection constructs exist only at compile time; runtime use reports `[comptime::runtime_use]`.
 
@@ -274,6 +275,7 @@ Rules:
 | `comptime::const_for_projection` | Project fields with `val.[f]` within an enclosing `const for`. |
 | `comptime::circular_instantiation` | Break recursive comptime generic type cycles. |
 | `comptime::unreachable_case` | Remove or reorder shadowed cases in `const switch`. |
+| `comptime::not_array` | Guard `comptime.Len[T]()` and `comptime.Elem[T]` with `const if comptime.IsArray[T]()`, or pass an array type. |
 | `comptime::viewas_not_pod` | Use a plain POD struct without padding, bools, pointers, interfaces, slices, maps, or strings in `comptime.ViewAs`. |
 | `comptime::runtime_use` | Restrict `comptime` types and values to compile-time expressions. |
 | `comptime::node_limit` | Reduce comptime AST unrolling or raise the limit with `logos build -gcflags=all=-logos.comptime_nodes=N ./...` (the `max_comptime_ast_nodes` TOML key was removed; a file that still holds it fails with `unknown key`). |

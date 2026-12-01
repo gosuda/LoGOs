@@ -1474,6 +1474,8 @@ func (c *cfLeaf) visit(n syntax.Node) bool {
 		return true
 	case *syntax.CallExpr:
 		return c.subCall(n)
+	case *syntax.IndexExpr:
+		return !c.subComptimeElem(n)
 	case *syntax.Name:
 		c.subName(n)
 		return true
@@ -1525,7 +1527,7 @@ func (c *cfLeaf) subCall(n *syntax.CallExpr) bool {
 	}
 	if name := cfComptimeCall(n, c.run.info); name != "" {
 		switch name {
-		case "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
+		case "Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
 			if v, ok := typeConst(c.run.info, n); ok {
 				s, e := cfCallSpan(ctx, n)
 				c.add(s, e, keepComments(ctx.buf.b, s, e, v.String()))
@@ -1538,6 +1540,21 @@ func (c *cfLeaf) subCall(n *syntax.CallExpr) bool {
 		}
 	}
 	return !c.subComptimeError(n)
+}
+
+// subComptimeElem spells a comptime.Elem type form as the element type
+// that the iteration resolved. It reports whether n was such a form.
+func (c *cfLeaf) subComptimeElem(n *syntax.IndexExpr) bool {
+	if !cfComptimeElem(n, c.run.info) {
+		return false
+	}
+	spelled, ok := c.fl.spellTypeAs(c.run.info.TypeOf(n), copyTypeSpelling)
+	if !ok {
+		base.Fatalf("logos: cannot spell comptime.Elem type at %s", n.Pos().String())
+	}
+	s, e := c.at(n)
+	c.add(s, e, spelled)
+	return true
 }
 
 // subComptimeError answers a live comptime.Error call of an expansion:
@@ -1670,6 +1687,17 @@ func cfComptimeCall(call *syntax.CallExpr, info *types2.Info) string {
 	if idx, ok := fun.(*syntax.IndexExpr); ok {
 		fun = idx.X
 	}
+	return cfComptimeName(fun, info)
+}
+
+// cfComptimeElem reports whether e is the type form comptime.Elem[X].
+func cfComptimeElem(e *syntax.IndexExpr, info *types2.Info) bool {
+	return cfComptimeName(syntax.Unparen(e.X), info) == "Elem"
+}
+
+// cfComptimeName returns the name that fun selects from the comptime
+// package, or "" when fun is not such a selector.
+func cfComptimeName(fun syntax.Expr, info *types2.Info) string {
 	sel, ok := fun.(*syntax.SelectorExpr)
 	if !ok {
 		return ""

@@ -1,0 +1,94 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+import "comptime"
+
+type ArrayCells struct {
+	A [4]byte
+	B [2]float64
+	C int32
+}
+
+func arrayWalk[T any](v T) int {
+	const if comptime.IsArray[T]() {
+		n := 0
+		for i := range v {
+			n += arrayWalk[comptime.Elem[T]](v[i])
+		}
+		return n
+	}
+	return 1
+}
+
+func arrayLocal[T any]() int {
+	const if comptime.IsArray[T]() {
+		var e comptime.Elem[T]
+		_ = e
+		var b [comptime.Len[T]()]comptime.Elem[T]
+		return len(b)
+	}
+	return 0
+}
+
+func arrayNested[T any]() bool {
+	const if comptime.IsArray[T]() && comptime.IsArray[comptime.Elem[T]]() {
+		return comptime.Len[comptime.Elem[T]]() > 0
+	}
+	return false
+}
+
+func arrayFieldLoop() int {
+	n := 0
+	const for _, f := range comptime.Fields[ArrayCells]() {
+		const if comptime.IsArray[f.Type]() {
+			var b [comptime.Len[f.Type]()]comptime.Elem[f.Type]
+			n += len(b)
+		}
+	}
+	return n
+}
+
+func arrayConcreteCond() bool {
+	const if comptime.IsArray[[3]int8]() && !comptime.IsArray[ArrayCells]() {
+		return true
+	}
+	return false
+}
+
+func arrayRuntimeIsArray() bool {
+	return comptime /* ERROR "comptime::runtime_use" */ .IsArray[[2]int]()
+}
+
+func arrayRuntimeLen() int {
+	return comptime /* ERROR "comptime::runtime_use" */ .Len[[2]int]()
+}
+
+func arrayRuntimeElem() {
+	var e comptime /* ERROR "comptime::runtime_use" */ .Elem[[2]int]
+	_ = e
+}
+
+func arrayConcreteNotArray() bool {
+	const if comptime.Len[int /* ERROR "comptime::not_array" */ ]() == 1 {
+		return true
+	}
+	return false
+}
+
+type ArrayOne struct {
+	N uint16
+}
+
+func arrayFieldNotArray() {
+	const for _, f := range comptime.Fields[ArrayOne]() {
+		var e comptime.Elem[f /* ERROR "comptime::not_array" */ .Type]
+		_ = e
+	}
+}
+
+var _ = arrayWalk[[3][2]int32]([3][2]int32{})
+var _ = arrayLocal[[5]uint16]()
+var _ = arrayNested[[2][3]byte]()
