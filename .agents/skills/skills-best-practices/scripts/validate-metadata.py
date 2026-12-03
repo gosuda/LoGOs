@@ -1,6 +1,7 @@
+import argparse
 import re
 import sys
-import argparse
+
 
 def validate_metadata(name, description):
     errors = []
