@@ -106,3 +106,27 @@ func arrayShapeLen[T any]() int {
 
 var _ = arrayConstElem[[2][3]int]()
 var _ = arrayShapeLen[string]()
+
+func arrayAliasElem[T any]() int {
+	type E = comptime.Elem[T]
+	type F = E
+	var e comptime.Elem[E]
+	var f comptime.Elem[F]
+	_ = e
+	_ = f
+	return comptime.Len[E]() + comptime.Len[F]()
+}
+
+type ArrayAliasConcrete = [4]uint16
+
+func arrayAliasConcrete[T any]() int {
+	const if comptime.IsArray[T]() {
+		var e comptime.Elem[ArrayAliasConcrete]
+		_ = e
+		return comptime.Len[ArrayAliasConcrete]()
+	}
+	return -1
+}
+
+var _ = arrayAliasElem[[2][3]byte]()
+var _ = arrayAliasConcrete[[2]byte]()

@@ -27,3 +27,4 @@ ok convert-elem
 ok field-arrays
 ok elem-const-nested
 ok len-shape
+ok alias-len

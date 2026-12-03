@@ -484,6 +484,7 @@ func (check *Checker) typeDecl(obj *TypeName, tdecl *syntax.TypeDecl) {
 		assert(rhs != nil)
 		alias.fromRHS = rhs
 		check.logosCtKeepDeclaredType(obj, tdecl.Type)
+		check.logosMarkPendingAlias(obj, tdecl, alias.tparams != nil)
 
 		// spec: In an alias declaration the given type cannot be a type parameter declared in the same declaration."
 		// (see also go.dev/issue/75884, go.dev/issue/#75885)

@@ -4,7 +4,20 @@
 
 package types2
 
-import . "internal/types/errors"
+import (
+	"cmd/compile/internal/syntax"
+	. "internal/types/errors"
+)
+
+func (check *Checker) logosMarkPendingAlias(obj *TypeName, tdecl *syntax.TypeDecl, generic bool) {
+	if generic || !check.logosComptimeTypePending(tdecl.Type) {
+		return
+	}
+	if check.logosElemAlias == nil {
+		check.logosElemAlias = make(map[*TypeName]bool)
+	}
+	check.logosElemAlias[obj] = true
+}
 
 func (check *Checker) logosDeclScheduleVarExports(obj *Var, lhs []*Var) {
 	if obj.Parent() == check.pkg.scope {

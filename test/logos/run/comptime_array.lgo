@@ -106,6 +106,19 @@ func shapeLen[T any]() int {
 	return len(a)
 }
 
+func aliasLen[T any]() int {
+	type E = comptime.Elem[T]
+	type F = E
+	const if comptime.IsArray[T]() && comptime.IsArray[E]() {
+		var e comptime.Elem[E]
+		var f comptime.Elem[F]
+		_ = e
+		_ = f
+		return comptime.Len[E]() + comptime.Len[F]()
+	}
+	return -1
+}
+
 func cellsArrayBytes() int {
 	n := 0
 	const for _, f := range comptime.Fields[Cells]() {
@@ -148,6 +161,7 @@ func main() {
 	check("field-arrays", cellsArrayBytes(), 20)
 	check("elem-const-nested", constElemName[[2][3]int](), "int")
 	check("len-shape", shapeLen[string](), 2)
+	check("alias-len", aliasLen[[2][3]int32](), 6)
 	if failed {
 		os.Exit(1)
 	}

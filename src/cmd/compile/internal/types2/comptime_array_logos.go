@@ -126,7 +126,16 @@ func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
 		case *syntax.ConstType:
 			e = w.Elem
 		default:
-			return check.logosGenericFieldType(e) || check.logosElemPending[e]
+			if check.logosGenericFieldType(e) || check.logosElemPending[e] {
+				return true
+			}
+			name, ok := e.(*syntax.Name)
+			if !ok {
+				return false
+			}
+			_, obj := check.lookupScope(name.Value)
+			tname, ok := obj.(*TypeName)
+			return ok && check.logosElemAlias[tname]
 		}
 	}
 }
