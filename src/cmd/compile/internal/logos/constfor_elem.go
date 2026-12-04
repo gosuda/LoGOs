@@ -51,14 +51,17 @@ func (fl *fileLower) cfBridgeElem(n *syntax.IndexExpr, info *types2.Info) (strin
 }
 
 // cfElemDesc returns the descriptor that reaches the element type of the
-// comptime.Elem form n from a root the native check can name.
+// comptime.Elem form n from a root the native check can name. A nested
+// form may stand inside parentheses and const views: its descriptor
+// reaches the container, and the checked type of the whole argument
+// chooses the element step.
 func (fl *fileLower) cfElemDesc(n *syntax.IndexExpr, info *types2.Info) (types2.LogosOwnedType, bool) {
 	x := syntax.Unparen(n.Index)
 	t := info.TypeOf(x)
 	if desc, ok := fl.cfElemRoot(x.Pos(), cfUnwrapType(t)); ok {
 		return cfArrayElemDesc(desc, cfUnwrapType(t))
 	}
-	inner, ok := x.(*syntax.IndexExpr)
+	inner, ok := cfUnwrapTypeExpr(x).(*syntax.IndexExpr)
 	if !ok || !cfComptimeElem(inner, info) {
 		return types2.LogosOwnedType{}, false
 	}
@@ -67,6 +70,21 @@ func (fl *fileLower) cfElemDesc(n *syntax.IndexExpr, info *types2.Info) (types2.
 		return desc, false
 	}
 	return cfArrayElemDesc(desc, t)
+}
+
+// cfUnwrapTypeExpr removes the parentheses and const views around the
+// type expression x, the wrappers that comptime.Elem sees through.
+func cfUnwrapTypeExpr(x syntax.Expr) syntax.Expr {
+	for {
+		switch w := x.(type) {
+		case *syntax.ParenExpr:
+			x = w.X
+		case *syntax.ConstType:
+			x = w.Elem
+		default:
+			return x
+		}
+	}
 }
 
 // cfElemRoot names the container type t for the native check: an exported

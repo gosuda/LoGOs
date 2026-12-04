@@ -21,7 +21,9 @@ exists out/viamid.go
 ! grep 'hidden|cell|box\[' out/main.go
 ! grep 'hidden|cell|box\[' out/viamid.go
 ! grep 'hidden|cell|box\[' out/shapes.go
+! grep 'hidden|cell|box\[' out/constview.go
 grep 'LogosOwned_' out/viamid.go
+grep 'LogosOwned_' out/constview.go
 
 cd out
 go run .
@@ -46,6 +48,7 @@ A 2 {2 two false}
 B 2 {4}
 L {1 one true}
 F {2 two false}
+G const 6 2 1
 -- m/go.mod --
 module example.com/elemforeign
 
@@ -148,6 +151,7 @@ func main() {
 	}
 	viaMid()
 	shapes()
+	constView()
 }
 
 -- m/viamid.lgo --
@@ -222,5 +226,28 @@ func shapes() {
 	const for _, f := range comptime.Fields[fnHolder]() {
 		var e comptime.Elem[f.Type] = fh.[f][1]
 		fmt.Println(f.Name, e)
+	}
+}
+
+-- m/constview.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type gridHolder struct {
+	G foreign.Grid
+}
+
+func constView() {
+	h := gridHolder{G: foreign.MakeGrid()}
+	const for _, f := range comptime.Fields[gridHolder]() {
+		var c comptime.Elem[const comptime.Elem[f.Type]] = h.[f][1][2]
+		s := []comptime.Elem[(const comptime.Elem[f.Type])]{h.[f][0][0], c}
+		fmt.Println(f.Name, "const", c.N, len(s), s[0].N)
 	}
 }
