@@ -145,6 +145,15 @@ func projShapeSize[T any]() int {
 	return comptime.SizeOf[comptime.Elem[[1][2]comptime.Elem[T]]]()
 }
 
+func structPendingSize[T any]() int {
+	type S struct{ X comptime.Elem[T] }
+	const if comptime.HasPointers[S]() {
+		var s S
+		return len(s.X) - 1
+	}
+	return comptime.SizeOf[struct{ X comptime.Elem[T] }]()
+}
+
 func aliasLen[T any]() int {
 	type E = comptime.Elem[T]
 	type F = E
@@ -208,6 +217,8 @@ func main() {
 	check("len-proj-shape", projShapeLen[[3]int](), 2)
 	check("elem-proj-shape", projShapeName[[2][4]int8](), "int8")
 	check("size-proj-shape", projShapeSize[[3]int16](), 4)
+	check("size-struct-pending", structPendingSize[[3]int16](), 2)
+	check("pointers-struct-pending", structPendingSize[[2]string](), -1)
 	if failed {
 		os.Exit(1)
 	}

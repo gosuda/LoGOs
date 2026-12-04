@@ -201,3 +201,87 @@ func arrayDefinedView[T any]() int {
 }
 
 var _ = arrayDefinedView[int]()
+
+type LayoutBox[U any] struct {
+	X U
+}
+
+func structLayout[T any]() int {
+	const if comptime.HasPointers[struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[[2]struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[const struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[comptime.Elem[[1]struct{ X comptime.Elem[T] }]]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[LayoutBox[comptime.Elem[T]]]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.SizeOf[struct{ X comptime.Elem[T] }]() != 1 {
+		var s string = 0
+		return len(s)
+	}
+	var a [comptime.Len[[2]struct{ X comptime.Elem[T] }]()]int = [2]int{}
+	return len(a)
+}
+
+func structLayoutNamed[T any]() int {
+	type A = struct{ X comptime.Elem[T] }
+	type S struct{ X comptime.Elem[T] }
+	type D [2]S
+	const if comptime.HasPointers[A]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[S]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[D]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[comptime.Elem[D]]() {
+		var s string = 0
+		return len(s)
+	}
+	var a [comptime.Len[D]()]int = [2]int{}
+	return len(a)
+}
+
+func structLayoutUnexported[T any]() int {
+	const if !comptime.HasUnexported[struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+func optionTupleLayout[T any]() int {
+	type O = comptime.Elem[T]?
+	type U = (int8, comptime.Elem[T])
+	const if comptime.HasPointers[O]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[U]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+var _ = structLayout[[3]uint8]()
+var _ = structLayoutNamed[[3]uint8]()
+var _ = structLayoutUnexported[[2]struct{ a int }]()
+var _ = optionTupleLayout[[3]uint8]()

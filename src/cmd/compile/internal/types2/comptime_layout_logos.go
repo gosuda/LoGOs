@@ -36,12 +36,10 @@ func (check *Checker) logosLayoutCall(x *operand, call *syntax.CallExpr, fname s
 		x.invalidate()
 		return true
 	}
-	pending := check.logosComptimeTypePending(targs[0])
-	if fname == "Len" && !pending && !isTypeParam(logosTypeKindBase(targ)) {
+	if fname == "Len" && !check.logosComptimeTypePending(targs[0]) && !isTypeParam(logosTypeKindBase(targ)) {
 		return check.logosLenCall(x, targs[0], targ)
 	}
-	pending = pending || check.logosComptimePendingDims(targs[0]) > 0
-	if !check.hasVarSize(targ) && !pending {
+	if !check.hasVarSize(targ) && !check.logosComptimeLayoutPending(targs[0]) {
 		if fname == "SizeOf" {
 			if size := check.conf.sizeof(targ); size < 0 {
 				check.errorf(x, TypeTooLarge, "%s is too large", targs[0])

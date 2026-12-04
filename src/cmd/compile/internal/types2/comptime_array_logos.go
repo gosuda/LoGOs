@@ -158,8 +158,7 @@ func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
 // types, and comptime.Elem projections of such shapes keep their
 // count. IsArray and Len answer the known shape eagerly. comptime.Elem
 // over a single dimension waits for instantiation instead of reading
-// the approximated any as a resolved non-array, and so do the layout
-// calls that depend on the pending element.
+// the approximated any as a resolved non-array.
 func (check *Checker) logosComptimePendingDims(e syntax.Expr) int {
 	for {
 		switch w := e.(type) {
@@ -183,4 +182,55 @@ func (check *Checker) logosComptimePendingDims(e syntax.Expr) int {
 			return check.logosElemShape[e]
 		}
 	}
+}
+
+// logosComptimeLayoutPending reports whether the storage of the type
+// form e holds a pending comptime form, so that its size, alignment,
+// and pointer and unexported-field facts are not known until the
+// instantiation or the field: e is such a form, or an array, struct,
+// tuple, option, or const view stores one inline, or e instantiates a
+// generic type or projects comptime.Elem with such a form as its type
+// argument. Local aliases and defined types of such forms count too.
+// A pointer, slice, map, channel, function, or interface holds only a
+// reference, so its layout does not depend on the element.
+func (check *Checker) logosComptimeLayoutPending(e syntax.Expr) bool {
+	if check.logosComptimeTypePending(e) {
+		return true
+	}
+	switch w := e.(type) {
+	case *syntax.ParenExpr:
+		return check.logosComptimeLayoutPending(w.X)
+	case *syntax.ConstType:
+		return check.logosComptimeLayoutPending(w.Elem)
+	case *syntax.OptionType:
+		return check.logosComptimeLayoutPending(w.Elem)
+	case *syntax.ArrayType:
+		return check.logosComptimeLayoutPending(w.Elem)
+	case *syntax.StructType:
+		return check.logosComptimeFieldsPending(w.FieldList)
+	case *syntax.TupleType:
+		return check.logosComptimeFieldsPending(w.Fields)
+	case *syntax.IndexExpr:
+		for _, targ := range syntax.UnpackListExpr(w.Index) {
+			if check.logosComptimeLayoutPending(targ) {
+				return true
+			}
+		}
+	case *syntax.Name:
+		_, obj := check.lookupScope(w.Value)
+		if tname, ok := obj.(*TypeName); ok {
+			_, held := check.logosPendingArray[tname]
+			return held
+		}
+	}
+	return false
+}
+
+func (check *Checker) logosComptimeFieldsPending(fields []*syntax.Field) bool {
+	for _, f := range fields {
+		if check.logosComptimeLayoutPending(f.Type) {
+			return true
+		}
+	}
+	return false
 }

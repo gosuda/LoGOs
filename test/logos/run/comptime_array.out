@@ -35,3 +35,5 @@ ok alias-len
 ok len-proj-shape
 ok elem-proj-shape
 ok size-proj-shape
+ok size-struct-pending
+ok pointers-struct-pending

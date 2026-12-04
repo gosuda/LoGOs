@@ -13,12 +13,13 @@ import (
 // right-hand side is still pending at declaration, so introspection
 // over it waits for instantiation. A right-hand side that is itself
 // pending, such as comptime.Elem[T], marks the name in logosElemAlias:
-// predicates and layout calls over it defer. A right-hand side that
-// is a known array shape whose element is still pending, such as
-// [1]comptime.Elem[T], records the name in logosPendingArray with its
-// count of known dimensions instead: IsArray and Len still fold the
-// known shape. Names with their own type parameters stay unmarked and
-// concrete names keep resolving eagerly.
+// predicates and layout calls over it defer. A right-hand side whose
+// storage holds a pending form, such as [1]comptime.Elem[T] or
+// struct{ X comptime.Elem[T] }, records the name in logosPendingArray
+// with its count of known array dimensions around the form, 0 when no
+// array shape wraps it: layout calls over the name defer, while IsArray
+// and Len still fold the known shape. Names with their own type
+// parameters stay unmarked and concrete names keep resolving eagerly.
 func (check *Checker) logosMarkPendingNamed(obj *TypeName, tdecl *syntax.TypeDecl, generic bool) {
 	if generic {
 		return
@@ -29,11 +30,11 @@ func (check *Checker) logosMarkPendingNamed(obj *TypeName, tdecl *syntax.TypeDec
 		}
 		check.logosElemAlias[obj] = true
 	}
-	if dims := check.logosComptimePendingDims(tdecl.Type); dims > 0 {
+	if check.logosComptimeLayoutPending(tdecl.Type) {
 		if check.logosPendingArray == nil {
 			check.logosPendingArray = make(map[*TypeName]int)
 		}
-		check.logosPendingArray[obj] = dims
+		check.logosPendingArray[obj] = check.logosComptimePendingDims(tdecl.Type)
 	}
 }
 
