@@ -181,6 +181,9 @@ func (check *Checker) logosOwnedImport(path string, at poser) (*Package, bool) {
 	return pkg, true
 }
 
+// logosOwnedWalk follows path from root. An alias is no structural step:
+// whether a check keeps an alias, as for one imported from export data,
+// must not change where a path leads, so each step sees through it.
 func (check *Checker) logosOwnedWalk(root Type, path []LogosOwnedStep, at poser) (Type, bool) {
 	if root == nil || !isValid(root) {
 		check.error(at, BadDecl, "logos: owned path has no valid root")
@@ -188,17 +191,15 @@ func (check *Checker) logosOwnedWalk(root Type, path []LogosOwnedStep, at poser)
 	}
 	t := root
 	for i, s := range path {
+		t = Unalias(t)
 		switch s.Kind {
 		case LogosOwnedUnderlying:
-			switch u := t.(type) {
-			case *Named:
-				t = u.Underlying()
-			case *Alias:
-				t = unalias(u)
-			default:
+			u, ok := t.(*Named)
+			if !ok {
 				check.errorf(at, MismatchedTypes, "logos: owned path step %d needs a named type for underlying, have %s", i, t)
 				return nil, false
 			}
+			t = u.Underlying()
 		case LogosOwnedMapKey:
 			m, ok := t.(*Map)
 			if !ok {

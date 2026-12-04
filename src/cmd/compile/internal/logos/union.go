@@ -246,17 +246,24 @@ func (fl *fileLower) importNames() map[*types2.Package]string {
 }
 
 func (fl *fileLower) spellType(typ types2.Type) (string, bool) {
-	ok := spellableType(typ, fl.pkg.tpkg)
+	return fl.spellTypeFrom(typ, loweredTypeSpelling)
+}
+
+// spellTypeFrom spells typ by its type names, seen from the package that
+// spelling writes.
+func (fl *fileLower) spellTypeFrom(typ types2.Type, spelling typeSpelling) (string, bool) {
+	self := fl.spellingPkg(spelling)
+	ok := spellableType(typ, self)
 	qualify := func(p *types2.Package) string {
-		if p == fl.pkg.tpkg {
+		if p == self {
 			return ""
 		}
 		if !ok {
 			return p.Name()
 		}
-		return fl.synthQualifier(p)
+		return fl.spellingQualifier(spelling, p)
 	}
-	return fl.sourceTypeString(typ, qualify), ok
+	return sourceTypeString(typ, qualify, self, fl.cgoSource && spelling.owner == nil), ok
 }
 
 func (fl *fileLower) sourceTypeString(typ types2.Type, qualify types2.Qualifier) string {
@@ -551,6 +558,14 @@ func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 				}
 			}
 			return true
+		case *types2.Option:
+			return walk(t.Elem)
+		case *types2.ConstView:
+			return walk(t.Elem)
+		case *types2.ReadonlyDescendants:
+			return walk(t.Elem)
+		case *types2.LogosTuple:
+			return walk(t.Underlying())
 		default:
 			return true
 		}

@@ -386,6 +386,7 @@ func TestLogosOwnedWalkSteps(t *testing.T) {
 		NewTuple(NewVar(nopos, nil, "r0", secret)), false)
 	aObj := NewTypeName(nopos, NewPackage("example.com/d", "d"), "A", nil)
 	alias := NewAlias(aObj, secret)
+	namedAlias := NewAlias(NewTypeName(nopos, NewPackage("example.com/d", "d"), "B", nil), named)
 
 	step := func(k LogosOwnedStepKind, i int) LogosOwnedStep { return LogosOwnedStep{Kind: k, Index: i} }
 	type tc struct {
@@ -396,7 +397,10 @@ func TestLogosOwnedWalkSteps(t *testing.T) {
 	}
 	cases := []tc{
 		{named, []LogosOwnedStep{{Kind: LogosOwnedUnderlying}}, Typ[Int], false},
-		{alias, []LogosOwnedStep{{Kind: LogosOwnedUnderlying}}, secret, false},
+		{alias, []LogosOwnedStep{{Kind: LogosOwnedMapElem}}, named, false},
+		{namedAlias, []LogosOwnedStep{{Kind: LogosOwnedUnderlying}}, Typ[Int], false},
+		{NewArray(namedAlias, 2), []LogosOwnedStep{{Kind: LogosOwnedArrayElem}, {Kind: LogosOwnedUnderlying}}, Typ[Int], false},
+		{alias, []LogosOwnedStep{{Kind: LogosOwnedUnderlying}}, nil, true},
 		{secret, []LogosOwnedStep{{Kind: LogosOwnedMapKey}}, Typ[String], false},
 		{secret, []LogosOwnedStep{{Kind: LogosOwnedMapElem}}, named, false},
 		{secret, []LogosOwnedStep{{Kind: LogosOwnedMapElem}, {Kind: LogosOwnedUnderlying}}, Typ[Int], false},

@@ -7,7 +7,6 @@ package logos
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"slices"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
@@ -51,47 +50,50 @@ func (fl *fileLower) cfBridgeElem(n *syntax.IndexExpr, info *types2.Info) (strin
 }
 
 // cfElemDesc returns the descriptor that reaches the element type of the
-// comptime.Elem form n from a root the native check can name. A nested
-// form may stand inside parentheses and const views: its descriptor
-// reaches the container, and the checked type of the whole argument
-// chooses the element step.
+// comptime.Elem form n from a type the native check can name. The roots
+// tried are the types that the argument names, outermost first, so every
+// spelling of the same element works: a local alias, a nested form, a
+// const view, parentheses or an array shape around it. The first root
+// whose checked array elements reach the element wins.
 func (fl *fileLower) cfElemDesc(n *syntax.IndexExpr, info *types2.Info) (types2.LogosOwnedType, bool) {
-	x := syntax.Unparen(n.Index)
-	t := info.TypeOf(x)
-	if desc, ok := fl.cfElemRoot(x.Pos(), cfUnwrapType(t)); ok {
-		return cfArrayElemDesc(desc, cfUnwrapType(t))
-	}
-	inner, ok := cfUnwrapTypeExpr(x).(*syntax.IndexExpr)
-	if !ok || !cfComptimeElem(inner, info) {
+	elem := info.TypeOf(n)
+	var desc types2.LogosOwnedType
+	found := false
+	syntax.Inspect(n.Index, func(x syntax.Node) bool {
+		e, ok := x.(syntax.Expr)
+		if found || !ok {
+			return !found
+		}
+		if tv, ok := info.Types[e]; ok && tv.IsType() {
+			desc, found = fl.cfElemPath(e.Pos(), tv.Type, elem)
+		}
+		return !found
+	})
+	return desc, found
+}
+
+// cfElemPath returns the descriptor that reaches elem from the type from
+// when the native check can name from and elem lies at the end of its
+// array elements.
+func (fl *fileLower) cfElemPath(pos syntax.Pos, from, elem types2.Type) (types2.LogosOwnedType, bool) {
+	steps, ok := cfElemSteps(from, elem)
+	if !ok {
 		return types2.LogosOwnedType{}, false
 	}
-	desc, ok := fl.cfElemDesc(inner, info)
+	desc, ok := fl.cfElemRoot(pos, from)
 	if !ok {
 		return desc, false
 	}
-	return cfArrayElemDesc(desc, t)
+	desc.Path = append(desc.Path, steps...)
+	return desc, true
 }
 
-// cfUnwrapTypeExpr removes the parentheses and const views around the
-// type expression x, the wrappers that comptime.Elem sees through.
-func cfUnwrapTypeExpr(x syntax.Expr) syntax.Expr {
-	for {
-		switch w := x.(type) {
-		case *syntax.ParenExpr:
-			x = w.X
-		case *syntax.ConstType:
-			x = w.Elem
-		default:
-			return x
-		}
-	}
-}
-
-// cfElemRoot names the container type t for the native check: an exported
-// type of another package by its object, any other spellable type by a
-// witness nil pointer to it, since a witness is a value.
+// cfElemRoot names the type t for the native check: an exported type of
+// another package by its object, any other spellable type by a witness nil
+// pointer to it, since a witness is a value. A witness spells t as checked,
+// so a local alias of an unspellable type keeps its name.
 func (fl *fileLower) cfElemRoot(pos syntax.Pos, t types2.Type) (types2.LogosOwnedType, bool) {
-	if named, ok := t.(*types2.Named); ok && named.TypeArgs().Len() == 0 {
+	if named, ok := cfUnwrapType(t).(*types2.Named); ok && named.TypeArgs().Len() == 0 {
 		obj := named.Obj()
 		if pkg := obj.Pkg(); pkg != nil && pkg != fl.pkg.tpkg && obj.Exported() && pkg.Scope().Lookup(obj.Name()) == obj {
 			return types2.LogosOwnedFactory(pkg.Path(), obj.Name()), true
@@ -108,28 +110,27 @@ func (fl *fileLower) cfElemRoot(pos syntax.Pos, t types2.Type) (types2.LogosOwne
 	return types2.LogosOwnedWitness(witness, types2.LogosOwnedStep{Kind: types2.LogosOwnedPointerElem}), true
 }
 
-// cfArrayElemDesc extends desc, which reaches t, to the element of the
-// array that t names. Const views and read-only wrappers have no lowered
-// form, so they add no step.
-func cfArrayElemDesc(desc types2.LogosOwnedType, t types2.Type) (types2.LogosOwnedType, bool) {
-	path := slices.Clone(desc.Path)
-	for {
-		switch u := t.(type) {
-		case *types2.ConstView:
-			t = u.Elem
-		case *types2.ReadonlyDescendants:
-			t = u.Elem
-		case *types2.Alias:
-			path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-			t = types2.Unalias(u)
+// cfElemSteps returns the steps from the type from down zero or more array
+// elements to a type identical to elem. Defined types take an underlying
+// step. Aliases take none, since the native check sees through them, and
+// neither do const views and read-only wrappers, which have no lowered
+// form.
+func cfElemSteps(from, elem types2.Type) ([]types2.LogosOwnedStep, bool) {
+	want := cfUnwrapType(elem)
+	var steps []types2.LogosOwnedStep
+	for t := from; ; {
+		if types2.Identical(cfUnwrapType(t), want) {
+			return steps, true
+		}
+		switch u := cfUnwrapType(t).(type) {
 		case *types2.Named:
-			path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
+			steps = append(steps, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
 			t = u.Underlying()
 		case *types2.Array:
-			desc.Path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedArrayElem})
-			return desc, true
+			steps = append(steps, types2.LogosOwnedStep{Kind: types2.LogosOwnedArrayElem})
+			t = u.Elem()
 		default:
-			return types2.LogosOwnedType{}, false
+			return nil, false
 		}
 	}
 }
@@ -156,7 +157,9 @@ func cfUnwrapType(t types2.Type) types2.Type {
 // qualified alias for the ejected text. That package cannot import this
 // one, so a type name or unexported member of this package leaves no
 // package that can declare the alias, and so do parts of several packages.
-// Exported fields and methods name the same member in every package.
+// Exported fields and methods name the same member in every package. The
+// alias spells typ as lowered Go seen from that package, so options,
+// tuples and const views take the form its own ejected source gives them.
 func (fl *fileLower) cfElemEjectName(typ types2.Type, pos syntax.Pos) (string, bool) {
 	elem := cfUnwrapType(typ)
 	var owner *types2.Package
@@ -177,12 +180,10 @@ func (fl *fileLower) cfElemEjectName(typ types2.Type, pos syntax.Pos) (string, b
 	if !ok || owner == nil {
 		return "", false
 	}
-	rhs := types2.TypeString(elem, func(p *types2.Package) string {
-		if p == owner {
-			return ""
-		}
-		return ownedOwnerImport(owner.Path(), p.Path())
-	})
+	rhs, ok := fl.spellTypeAs(elem, typeSpelling{owner: owner})
+	if !ok {
+		return "", false
+	}
 	sum := sha256.Sum256([]byte(owner.Path() + "\x00" + rhs + "\x00Elem"))
 	alias := "LogosOwned_" + hex.EncodeToString(sum[:])
 	decls, ok := ownedDeclsForTypes(elem)

@@ -439,6 +439,12 @@ func ownedCollectTypeDecls(t types2.Type, seen map[types2.Type]bool, out *[]logo
 		return true
 	case *types2.ConstView:
 		return ownedCollectTypeDecls(u.Elem, seen, out)
+	case *types2.Option:
+		return ownedCollectTypeDecls(u.Elem, seen, out)
+	case *types2.ReadonlyDescendants:
+		return ownedCollectTypeDecls(u.Elem, seen, out)
+	case *types2.LogosTuple:
+		return ownedCollectTypeDecls(u.Underlying(), seen, out)
 	default:
 		return true
 	}
@@ -618,16 +624,9 @@ func ownedMapPath(sig *types2.Signature, want types2.LogosOwnedStepKind) ([]type
 	rt := sig.Results().At(0).Type()
 	var path []types2.LogosOwnedStep
 	path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedSigResult, Index: 0})
-	if _, ok := rt.(*types2.Named); ok {
+	if n, ok := types2.Unalias(rt).(*types2.Named); ok {
 		path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-		rt = rt.Underlying()
-	} else if _, ok := rt.(*types2.Alias); ok {
-		path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-		rt = types2.Unalias(rt)
-		if n, ok := rt.(*types2.Named); ok {
-			path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-			rt = n.Underlying()
-		}
+		rt = n.Underlying()
 	}
 	if _, ok := rt.Underlying().(*types2.Map); !ok {
 		return nil, false
@@ -1650,18 +1649,10 @@ func ownedFieldBridgeFunc(fl *fileLower, e *syntax.OptSelectExpr, defNative synt
 
 func ownedChildPath(parent []types2.LogosOwnedStep, t types2.Type, step types2.LogosOwnedStep) []types2.LogosOwnedStep {
 	path := slices.Clone(parent)
-	for {
-		switch u := t.(type) {
-		case *types2.Alias:
-			path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-			t = types2.Unalias(u)
-		case *types2.Named:
-			path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
-			t = u.Underlying()
-		default:
-			return append(path, step)
-		}
+	if _, ok := types2.Unalias(t).(*types2.Named); ok {
+		path = append(path, types2.LogosOwnedStep{Kind: types2.LogosOwnedUnderlying})
 	}
+	return append(path, step)
 }
 
 func (fl *fileLower) ownedNativeMapValueRec(v ctfe.Value, t types2.Type, parent types2.LogosOwnedType, pos syntax.Pos, phDescs map[string]types2.LogosOwnedType) (string, bool) {

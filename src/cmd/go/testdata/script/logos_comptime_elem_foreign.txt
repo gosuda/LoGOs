@@ -23,9 +23,13 @@ exists out/viamid.go
 ! grep 'hidden|cell|box\[' out/shapes.go
 ! grep 'hidden|cell|box\[' out/constview.go
 ! grep 'secret' out/anon.go
+! grep 'cell|row\[|Grid\]\]' out/aliases.go
+! grep 'secret|cell|\?' out/opts.go
 grep 'LogosOwned_' out/viamid.go
 grep 'LogosOwned_' out/constview.go
 grep 'LogosOwned_' out/anon.go
+grep 'LogosOwned_' out/aliases.go
+grep 'LogosOwned_' out/opts.go
 
 cd out
 go run .
@@ -57,6 +61,16 @@ stdout '^P \{\{4\}\}$'
 stderr '^\./pairs\.lgo:19:22: logos: cannot name comptime\.Elem type struct\{v main\.mine\} in package main$'
 ! exists out
 
+# An alias of an element that holds a type declared for one platform only,
+# here inside an option payload, carries that file's build constraint.
+[GOOS:linux] cd ../constrained
+[GOOS:linux] logos run .
+[GOOS:linux] stdout '^M 5$'
+[GOOS:linux] logos eject -o out
+[GOOS:linux] cd out
+[GOOS:linux] env GOOS=darwin
+[GOOS:linux] exec env -u GOROOT $UPROOT1272/bin/go build ./foreign
+
 -- want.txt --
 V 2 2 two one 1 two
   A 1
@@ -70,6 +84,9 @@ L {1 one true}
 F {2 two false}
 G const 6 2 1
 A anon {2} 2 {1}
+G alias 6 2 4 3
+O opts 7 3 t 2
+M opts 5
 -- m/go.mod --
 module example.com/elemforeign
 
@@ -116,6 +133,28 @@ type Anon [2]struct{ secret int }
 
 func MakeAnon() Anon {
 	return Anon{{1}, {2}}
+}
+
+type Opts [2]struct {
+	secret int
+	X      int?
+	T      (int, string)
+	S      const []int
+}
+
+func MakeOpts() Opts {
+	var o Opts
+	o[1].X = 7
+	o[1].T = (3, "t")
+	o[1].S = []int{1, 2}
+	return o
+}
+
+type MaybeCells [2](cell?)
+
+func MakeMaybeCells() MaybeCells {
+	var c cell? = cell{5}
+	return MaybeCells{nil, c}
 }
 
 -- m/mid/mid.lgo --
@@ -180,6 +219,8 @@ func main() {
 	shapes()
 	constView()
 	anon()
+	aliases()
+	opts()
 }
 
 -- m/viamid.lgo --
@@ -304,6 +345,64 @@ func anon() {
 	}
 }
 
+-- m/aliases.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type aliasHolder struct {
+	G foreign.Grid
+}
+
+func aliases() {
+	h := aliasHolder{G: foreign.MakeGrid()}
+	const for _, f := range comptime.Fields[aliasHolder]() {
+		type Row = comptime.Elem[f.Type]
+		var x comptime.Elem[Row] = h.[f][1][2]
+		type R1 = comptime.Elem[f.Type]
+		type R2 = R1
+		var y comptime.Elem[R2] = h.[f][0][1]
+		type GRow = comptime.Elem[foreign.Grid]
+		var z comptime.Elem[GRow] = h.[f][1][0]
+		var w comptime.Elem[[3]comptime.Elem[f.Type]] = h.[f][0]
+		fmt.Println(f.Name, "alias", x.N, y.N, z.N, w[2].N)
+	}
+}
+
+-- m/opts.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type optsHolder struct {
+	O foreign.Opts
+	M foreign.MaybeCells
+}
+
+func opts() {
+	h := optsHolder{O: foreign.MakeOpts(), M: foreign.MakeMaybeCells()}
+	const for _, f := range comptime.Fields[optsHolder]() {
+		const if f.Name == "O" {
+			var e comptime.Elem[f.Type] = h.[f][1]
+			n, s := e.T
+			fmt.Println(f.Name, "opts", e.X ?? -1, n, s, len(e.S))
+		} else {
+			var e comptime.Elem[f.Type] = h.[f][1]
+			fmt.Println(f.Name, "opts", e?.N ?? -1)
+		}
+	}
+}
+
 -- local/go.mod --
 module example.com/elemlocal
 
@@ -377,5 +476,53 @@ func main() {
 	const for _, f := range comptime.Fields[holder]() {
 		var e comptime.Elem[f.Type] = h.[f][1]
 		fmt.Println(f.Name, e)
+	}
+}
+
+-- constrained/go.mod --
+module example.com/elemconstrained
+
+go 1.27
+
+-- constrained/foreign/foreign.lgo --
+package foreign
+
+func Name() string {
+	return "foreign"
+}
+
+-- constrained/foreign/cell_linux.lgo --
+package foreign
+
+type cell struct {
+	N int
+}
+
+type MaybeCells [2](cell?)
+
+func MakeMaybeCells() MaybeCells {
+	var c cell? = cell{5}
+	return MaybeCells{nil, c}
+}
+
+-- constrained/main_linux.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemconstrained/foreign"
+)
+
+type holder struct {
+	M foreign.MaybeCells
+}
+
+func main() {
+	h := holder{M: foreign.MakeMaybeCells()}
+	const for _, f := range comptime.Fields[holder]() {
+		var e comptime.Elem[f.Type] = h.[f][1]
+		fmt.Println(f.Name, e?.N ?? -1)
 	}
 }
