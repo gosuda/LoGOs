@@ -81,12 +81,13 @@ func (check *Checker) logosComptimeValueUse(e *syntax.SelectorExpr, obj Object) 
 }
 
 // logosTypeKind answers IsStruct, IsArray and IsInterface in a const-if
-// condition. A concrete X gives an untyped boolean constant. A type
-// parameter X, even under transparent const-view or read-only wrappers,
-// the field type of a const for over one, and a comptime.Elem over
-// either, give a boolean value that is not a constant: the answer is per
-// instantiation, so the condition is deferred to the copies. It reports
-// false for any other call shape, which the normal check then rejects.
+// condition. A concrete X gives an untyped boolean constant. An X that
+// logosComptimeUnknown reports, such as a type parameter, the unbound
+// field type of a const for, or a comptime.Elem over either, even under
+// transparent const-view or read-only wrappers, gives a boolean value
+// that is not a constant: the answer is per instantiation, so the
+// condition is deferred to the copies. It reports false for any other
+// call shape, which the normal check then rejects.
 func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name string) bool {
 	idx, ok := call.Fun.(*syntax.IndexExpr)
 	if !ok || len(call.ArgList) != 0 {
@@ -118,7 +119,7 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 	switch {
 	case !isValid(targ):
 		x.invalidate()
-	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]):
+	case logosComptimeUnknown(targ):
 		x.mode_ = value
 		x.typ_ = Typ[Bool]
 		if check.logosPred.calls == nil {
@@ -142,26 +143,6 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 		x.val = constant.MakeBool(matches)
 	}
 	return true
-}
-
-// logosTypeKindBase strips the transparent wrappers a type-kind predicate
-// sees through — const views, read-only descendants, and options — to the
-// type that decides whether the verdict waits for an instantiation. A type
-// parameter under those wrappers still defers, so the verdict follows the
-// instantiated type argument instead of folding against its constraint.
-func logosTypeKindBase(t Type) Type {
-	for {
-		switch u := Unalias(t).(type) {
-		case *ConstView:
-			t = u.Elem
-		case *ReadonlyDescendants:
-			t = u.Elem
-		case *Option:
-			t = u.Elem
-		default:
-			return t
-		}
-	}
 }
 
 // Read-only wrappers change access, not the interface value's dynamic type. An
@@ -276,26 +257,6 @@ func (check *Checker) logosConstLeaf(e syntax.Expr) bool {
 	}
 	info, ok := check.untyped[e]
 	return ok && info.val != nil
-}
-
-// logosGenericFieldType reports whether e is the f.Type of a const for
-// field variable whose loop is not being checked per concrete field: its
-// type is then only approximated, so a predicate on it cannot answer.
-func (check *Checker) logosGenericFieldType(e syntax.Expr) bool {
-	sel, ok := e.(*syntax.SelectorExpr)
-	if !ok || sel.Sel.Value != "Type" {
-		return false
-	}
-	name, ok := sel.X.(*syntax.Name)
-	if !ok {
-		return false
-	}
-	_, obj := check.lookupScope(name.Value)
-	v, ok := obj.(*Var)
-	if !ok || check.logosFieldVars[v] == nil {
-		return false
-	}
-	return check.logosFieldBindingOf(v) == nil
 }
 
 // logosComptimeError defers a comptime.Error call: the message is read

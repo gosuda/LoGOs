@@ -1,0 +1,51 @@
+// run
+
+// The comptime package imported under another name keeps every
+// intrinsic: predicates, Len, Elem and Fields resolve through the
+// package name, in each instantiation.
+
+package main
+
+import (
+	ct "comptime"
+	"fmt"
+	"os"
+)
+
+type Pair struct {
+	A [2]uint16
+	B int8
+}
+
+func describe[T any]() string {
+	const if ct.IsArray[T]() {
+		var e ct.Elem[T]
+		return fmt.Sprintf("[%d]%T", ct.Len[T](), e)
+	}
+	const if ct.IsStruct[T]() {
+		n := 0
+		const for _, f := range ct.Fields[T]() {
+			n += ct.SizeOf[f.Type]()
+		}
+		return fmt.Sprintf("struct %d", n)
+	}
+	return "other"
+}
+
+func main() {
+	failed := false
+	for _, c := range [][2]string{
+		{describe[[3]int16](), "[3]int16"},
+		{describe[Pair](), "struct 5"},
+		{describe[string](), "other"},
+	} {
+		if c[0] != c[1] {
+			fmt.Println("FAIL got", c[0], "want", c[1])
+			failed = true
+		}
+	}
+	if failed {
+		os.Exit(1)
+	}
+	fmt.Println("ok")
+}

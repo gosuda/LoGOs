@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
 	. "internal/types/errors"
+	"slices"
 )
 
 // LoGo/s comptime array introspection (SPEC Sec 2.5, T-205):
@@ -33,7 +34,10 @@ func logosComptimeArray(t Type) *Array {
 	}
 }
 
-// logosComptimeElemSel reports whether e is the selector comptime.Elem.
+// logosComptimeElemSel reports whether e is the selector comptime.Elem:
+// its package name resolves to the comptime package. A dot import of
+// comptime is rejected (logosComptimeDotImport), so each use of Elem is
+// such a selector.
 func (check *Checker) logosComptimeElemSel(e syntax.Expr) (*syntax.SelectorExpr, *PkgName, bool) {
 	sel, ok := e.(*syntax.SelectorExpr)
 	if !ok || sel.Sel.Value != "Elem" {
@@ -53,13 +57,13 @@ func (check *Checker) logosComptimeElemSel(e syntax.Expr) (*syntax.SelectorExpr,
 
 // logosComptimeElemType answers comptime.Elem[X] in type position. In a
 // comptime position it names the element type of the array X, the type
-// of v[i] for a value v of type X. While X is still a type parameter or
-// the unbound f.Type of a const for, the element type is unknown to this
-// check: it is approximated by any, like an unbound f.Type, and recorded
-// as pending so that predicates and layout calls over it defer as well.
-// When X is a known shape of two or more dimensions around such a form,
-// as in [1][2]comptime.Elem[T], the element keeps its known shape and
-// only its own pending element stays recorded.
+// of v[i] for a value v of type X. While X is unknown to this check (see
+// logosComptimeUnknown), the element type is the pending instance
+// comptime.Elem[X]: it behaves like any, and introspection over it, or
+// over a type that stores it, waits for the instantiation or the field.
+// A known array keeps its element as it is, so [1]comptime.Elem[T]
+// projects to the pending comptime.Elem[T] and [1][2]comptime.Elem[T] to
+// the known shape [2]comptime.Elem[T].
 func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	if !check.conf.Logos {
 		return nil, false
@@ -71,8 +75,6 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	check.recordUse(sel.X.(*syntax.Name), pn)
 	check.usedPkgNames[pn] = true
 	check.recordUse(sel.Sel, check.logosComptimeObj("Elem"))
-	delete(check.logosElemPending, e)
-	delete(check.logosElemShape, e)
 	if !check.logosComptimePosition() {
 		check.error(syntax.StartPos(e), InvalidPkgUse, "[comptime::runtime_use] comptime.Elem is compile-time only")
 		return Typ[Invalid], true
@@ -83,27 +85,16 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 		return Typ[Invalid], true
 	}
 	targ := check.varType(targs[0])
-	dims := check.logosComptimePendingDims(targs[0])
 	switch {
 	case !isValid(targ):
 		return Typ[Invalid], true
-	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]) || dims == 1:
-		if check.logosElemPending == nil {
-			check.logosElemPending = make(map[syntax.Expr]bool)
-		}
-		check.logosElemPending[e] = true
-		return logosComptimeAny, true
+	case logosComptimeUnknown(targ):
+		return check.instance(e.Pos(), logosComptimeElem, []Type{targ}, nil, check.context()), true
 	}
 	a := logosComptimeArray(targ)
 	if a == nil {
 		check.errorf(targs[0], InvalidTypeArg, "[comptime::not_array] comptime.Elem needs an array type, have %s", targ)
 		return Typ[Invalid], true
-	}
-	if dims > 1 {
-		if check.logosElemShape == nil {
-			check.logosElemShape = make(map[syntax.Expr]int)
-		}
-		check.logosElemShape[e] = dims - 1
 	}
 	return logosReadonlyProject(targ, a.Elem(), false), true
 }
@@ -124,113 +115,101 @@ func (check *Checker) logosLenCall(x *operand, targExpr syntax.Expr, targ Type) 
 	return true
 }
 
-// logosComptimeTypePending reports whether the comptime type form e
-// names a type that this check approximates: the f.Type of a const for
-// whose loop is not checked per concrete field, or comptime.Elem over
-// such a form or over a type parameter. Parentheses and const views
-// around the form keep it pending, as the predicates see through them.
-func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
+// logosComptimePending reports whether n stands for a type that this
+// check does not know yet. Each named interface type of the comptime
+// package does: an instance of comptime.Elem, made over a type
+// parameter or another pending form, and the unbound f.Type of a const
+// for (LogosConstFor.pendingType). Both behave like any.
+func logosComptimePending(n *Named) bool {
+	pkg := n.obj.pkg
+	return pkg != nil && pkg == logosComptimePkg && IsInterface(n)
+}
+
+// logosComptimePendingType reports whether t is a pending comptime form.
+func logosComptimePendingType(t Type) bool {
+	n, ok := Unalias(t).(*Named)
+	return ok && logosComptimePending(n)
+}
+
+// logosComptimeUnknown reports whether a comptime predicate, Len, or
+// Elem over t waits for the instantiation or the field: through
+// aliases, the wrappers the predicates see through (const views,
+// read-only descendants, and options), and the declarations of defined
+// and instantiated types, t is a type parameter or a pending comptime
+// form. A defined type is seen through its declaration because its
+// underlying type no longer names the pending form it was declared
+// from. A known array shape around such a form is known.
+func logosComptimeUnknown(t Type) bool {
+	var seen []*Named
 	for {
-		switch w := e.(type) {
-		case *syntax.ParenExpr:
-			e = w.X
-		case *syntax.ConstType:
-			e = w.Elem
-		default:
-			if check.logosGenericFieldType(e) || check.logosElemPending[e] {
+		switch u := Unalias(t).(type) {
+		case *ConstView:
+			t = u.Elem
+		case *ReadonlyDescendants:
+			t = u.Elem
+		case *Option:
+			t = u.Elem
+		case *TypeParam:
+			return true
+		case *Named:
+			if logosComptimePending(u) {
 				return true
 			}
-			name, ok := e.(*syntax.Name)
-			if !ok {
+			if slices.Contains(seen, u) {
 				return false
 			}
-			_, obj := check.lookupScope(name.Value)
-			tname, ok := obj.(*TypeName)
-			return ok && check.logosElemAlias[tname]
-		}
-	}
-}
-
-// logosComptimePendingDims reports how many known array dimensions
-// wrap a pending comptime form in e: 1 for [1]comptime.Elem[T], 2 for
-// [1][2]comptime.Elem[T], and 0 when e is no such shape, as for
-// comptime.Elem[T] itself or a concrete array. Local aliases, defined
-// types, and comptime.Elem projections of such shapes keep their
-// count. IsArray and Len answer the known shape eagerly. comptime.Elem
-// over a single dimension waits for instantiation instead of reading
-// the approximated any as a resolved non-array.
-func (check *Checker) logosComptimePendingDims(e syntax.Expr) int {
-	for {
-		switch w := e.(type) {
-		case *syntax.ParenExpr:
-			e = w.X
-		case *syntax.ConstType:
-			e = w.Elem
-		case *syntax.ArrayType:
-			if check.logosComptimeTypePending(w.Elem) {
-				return 1
+			seen = append(seen, u)
+			if t = u.unpack().rhs(); t == nil {
+				return false
 			}
-			if n := check.logosComptimePendingDims(w.Elem); n > 0 {
-				return n + 1
-			}
-			return 0
-		case *syntax.Name:
-			_, obj := check.lookupScope(w.Value)
-			tname, _ := obj.(*TypeName)
-			return check.logosPendingArray[tname]
 		default:
-			return check.logosElemShape[e]
+			return false
 		}
 	}
 }
 
-// logosComptimeLayoutPending reports whether the storage of the type
-// form e holds a pending comptime form, so that its size, alignment,
-// and pointer and unexported-field facts are not known until the
-// instantiation or the field: e is such a form, or an array, struct,
-// tuple, option, or const view stores one inline, or e instantiates a
-// generic type or projects comptime.Elem with such a form as its type
-// argument. Local aliases and defined types of such forms count too.
-// A pointer, slice, map, channel, function, or interface holds only a
-// reference, so its layout does not depend on the element.
-func (check *Checker) logosComptimeLayoutPending(e syntax.Expr) bool {
-	if check.logosComptimeTypePending(e) {
-		return true
-	}
-	switch w := e.(type) {
-	case *syntax.ParenExpr:
-		return check.logosComptimeLayoutPending(w.X)
-	case *syntax.ConstType:
-		return check.logosComptimeLayoutPending(w.Elem)
-	case *syntax.OptionType:
-		return check.logosComptimeLayoutPending(w.Elem)
-	case *syntax.ArrayType:
-		return check.logosComptimeLayoutPending(w.Elem)
-	case *syntax.StructType:
-		return check.logosComptimeFieldsPending(w.FieldList)
-	case *syntax.TupleType:
-		return check.logosComptimeFieldsPending(w.Fields)
-	case *syntax.IndexExpr:
-		for _, targ := range syntax.UnpackListExpr(w.Index) {
-			if check.logosComptimeLayoutPending(targ) {
+// logosComptimeStoresPending reports whether the storage of t holds a
+// pending comptime form, so that its size, alignment, pointer and
+// unexported-field facts, and its fields are not known until the
+// instantiation or the field. An array element, a struct or tuple
+// field, an option payload, a const view, and a read-only view are
+// stored inline, and a defined or instantiated type stores what its
+// declaration names. A pointer, slice, map, channel, function, or
+// interface holds only a reference, so its layout does not depend on
+// the element. A type parameter alone does not count: hasVarSize
+// answers for it, and a const for over a struct that stores one still
+// iterates its known fields.
+func logosComptimeStoresPending(t Type) bool {
+	return logosStoresPending(t, nil)
+}
+
+func logosStoresPending(t Type, seen []*Named) bool {
+	switch u := Unalias(t).(type) {
+	case *Named:
+		if logosComptimePending(u) {
+			return true
+		}
+		if slices.Contains(seen, u) {
+			return false
+		}
+		rhs := u.unpack().rhs()
+		return rhs != nil && logosStoresPending(rhs, append(seen, u))
+	case *Array:
+		return logosStoresPending(u.elem, seen)
+	case *Struct:
+		for _, f := range u.fields {
+			if logosStoresPending(f.typ, seen) {
 				return true
 			}
 		}
-	case *syntax.Name:
-		_, obj := check.lookupScope(w.Value)
-		if tname, ok := obj.(*TypeName); ok {
-			_, held := check.logosPendingArray[tname]
-			return held
-		}
-	}
-	return false
-}
-
-func (check *Checker) logosComptimeFieldsPending(fields []*syntax.Field) bool {
-	for _, f := range fields {
-		if check.logosComptimeLayoutPending(f.Type) {
-			return true
-		}
+	case *Option:
+		return logosStoresPending(u.Elem, seen)
+	case *ConstView:
+		return logosStoresPending(u.Elem, seen)
+	case *ReadonlyDescendants:
+		return logosStoresPending(u.Elem, seen)
+	case *LogosTuple:
+		return logosStoresPending(u.Underlying(), seen)
 	}
 	return false
 }

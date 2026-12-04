@@ -328,3 +328,58 @@ var _ = fieldsPendingElem[[2]struct {
 	A [4]int16
 	B [2]uint8
 }]()
+
+type ArrayWrap[E any] [1]E
+
+type ArrayWrapAlias[E any] = ArrayWrap[E]
+
+type ArrayRef[E any] struct{ P *E }
+
+func arrayProjectGeneric[T any]() int {
+	var e comptime.Elem[comptime.Elem[ArrayWrap[comptime.Elem[T]]]]
+	_ = e
+	return comptime.Len[ArrayWrap[comptime.Elem[T]]]()
+}
+
+func arrayProjectGenericAlias[T any]() int {
+	type A = ArrayWrapAlias[comptime.Elem[T]]
+	type B = A
+	var e comptime.Elem[comptime.Elem[B]]
+	_ = e
+	return comptime.Len[B]()
+}
+
+func arrayProjectGenericDefined[T any]() int {
+	type D ArrayWrap[comptime.Elem[T]]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	var a [comptime.Len[D]()]int = [1]int{}
+	return len(a)
+}
+
+func layoutGenericReference[T any]() int {
+	var a [comptime.AlignOf[ArrayRef[comptime.Elem[T]]]()]int = [comptime.AlignOf[*int]()]int{}
+	return len(a)
+}
+
+type ArrayBox[E any] struct{ X E }
+
+func layoutGenericInline[T any]() int {
+	type S ArrayBox[comptime.Elem[T]]
+	const if comptime.HasPointers[S]() {
+		var s string = 0
+		return len(s)
+	}
+	n := 0
+	const for _, f := range comptime.Fields[ArrayBox[S]]() {
+		var a [comptime.SizeOf[f.Type]()]byte = [3]byte{}
+		n += len(a)
+	}
+	return n
+}
+
+var _ = arrayProjectGeneric[[2][3]int]()
+var _ = arrayProjectGenericAlias[[2][3]int]()
+var _ = arrayProjectGenericDefined[[2][3]int]()
+var _ = layoutGenericReference[[2]string]()
+var _ = layoutGenericInline[[3]uint8]()

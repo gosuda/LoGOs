@@ -278,6 +278,7 @@ Rules:
 | `comptime::not_array` | Guard `comptime.Len[T]()` and `comptime.Elem[T]` with `const if comptime.IsArray[T]()`, or pass an array type. |
 | `comptime::viewas_not_pod` | Use a plain POD struct without padding, bools, pointers, interfaces, slices, maps, or strings in `comptime.ViewAs`. |
 | `comptime::runtime_use` | Restrict `comptime` types and values to compile-time expressions. |
+| `comptime::dot_import` | Import `comptime` by name (`import "comptime"` or `import ct "comptime"`), not with a dot. |
 | `comptime::node_limit` | Reduce comptime AST unrolling or raise the limit with `logos build -gcflags=all=-logos.comptime_nodes=N ./...` (the `max_comptime_ast_nodes` TOML key was removed; a file that still holds it fails with `unknown key`). |
 | `correctness::arena_pointer_escape` | Keep tracked pointers instead of reconstructing saved integer addresses. Use `unsafe.Slice` or `unsafe.String` instead of fabricating reflection headers. This check runs only under `logos lint`. |
 | `correctness::infinite_recursion` | Terminate recursive call chains with a base case. |

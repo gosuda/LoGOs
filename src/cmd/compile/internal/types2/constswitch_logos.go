@@ -483,10 +483,10 @@ func (check *Checker) logosCaseSatisfiable(c, tag Type, tagPend bool) bool {
 	if tpar, ok := Unalias(tag).(*TypeParam); ok {
 		return check.implements(c, tpar.iface(), false, nil)
 	}
-	// An unbound field type is the comptime any: every case stays
-	// reachable until an iteration binds it to a field's type. A plain
-	// any tag does not defer: cases that cannot match it are dead.
-	if tagPend && Identical(tag, logosComptimeAny) {
+	// An unbound field type is pending: every case stays reachable
+	// until an iteration binds it to a field's type. A plain any tag
+	// does not defer: cases that cannot match it are dead.
+	if tagPend && logosComptimePendingType(tag) {
 		return true
 	}
 	// Exact satisfiability sees through aliases the way the tilde and
@@ -539,7 +539,7 @@ func (check *Checker) logosConstCaseBody(ctxt stmtContext, c *syntax.ConstSwitch
 		switch {
 		case info.kind != logosCaseTilde:
 			ntyp = info.typ
-		case Identical(tag, logosComptimeAny):
+		case logosComptimePendingType(tag):
 			tname := NewTypeName(info.epos, check.pkg, "T", nil)
 			ntyp = NewTypeParam(tname, NewInterfaceType(nil, []Type{NewUnion([]*Term{NewTerm(true, info.typ)})}))
 		}

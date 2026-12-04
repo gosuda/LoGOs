@@ -196,6 +196,36 @@ func aliasLen[T any]() int {
 	return -1
 }
 
+type Wrap[E any] [1]E
+
+type WrapAlias[E any] = Wrap[E]
+
+type Ref[E any] struct{ P *E }
+
+func projGenericName[T any]() string {
+	var e comptime.Elem[comptime.Elem[Wrap[comptime.Elem[T]]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projGenericAliasName[T any]() string {
+	type A = WrapAlias[comptime.Elem[T]]
+	type B = A
+	var e comptime.Elem[comptime.Elem[B]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projGenericDefinedLen[T any]() int {
+	type D Wrap[comptime.Elem[T]]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	return comptime.Len[D]()
+}
+
+func refAlign[T any]() bool {
+	var a [comptime.AlignOf[Ref[comptime.Elem[T]]]()]int = [comptime.AlignOf[*int]()]int{}
+	return len(a) == comptime.AlignOf[*T]()
+}
+
 func cellsArrayBytes() int {
 	n := 0
 	const for _, f := range comptime.Fields[Cells]() {
@@ -251,6 +281,10 @@ func main() {
 	check("field-bytes-pending-array", pendingFieldBytes[[2][3]int32](), 14)
 	check("field-bytes-pending-string", pendingFieldBytes[[2]string](), 18)
 	check("fields-of-pending-elem", pendingElemFields[[2]Cells](), 20)
+	check("elem-proj-generic", projGenericName[[2][3]int](), "int")
+	check("elem-proj-generic-alias", projGenericAliasName[[2][3]uint8](), "uint8")
+	check("len-proj-generic-defined", projGenericDefinedLen[[2][3]int](), 1)
+	check("align-generic-reference", refAlign[[2]string](), true)
 	if failed {
 		os.Exit(1)
 	}

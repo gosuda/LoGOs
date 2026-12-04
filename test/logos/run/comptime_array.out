@@ -40,3 +40,7 @@ ok pointers-struct-pending
 ok field-bytes-pending-array
 ok field-bytes-pending-string
 ok fields-of-pending-elem
+ok elem-proj-generic
+ok elem-proj-generic-alias
+ok len-proj-generic-defined
+ok align-generic-reference

@@ -186,10 +186,6 @@ type Checker struct {
 	logosFieldBound     map[syntax.Expr]bool           // logos M7-S2 hook: f.Type exprs resolved to a concrete field type.
 	logosFieldTypeOwner map[syntax.Expr]*LogosConstFor // logos M7-S2 hook: unbound f.Type exprs and the const for that owns them.
 	logosFieldNarrow    map[*LogosConstFor]Type        // logos M7-S2 hook: field type narrowed by the const-switch case under check.
-	logosElemPending    map[syntax.Expr]bool           // logos M7-S2 hook: comptime.Elem exprs approximated while their array is unknown.
-	logosElemAlias      map[*TypeName]bool             // logos M7-S2 hook: local aliases naming a pending comptime form; predicates and layout calls over them defer.
-	logosPendingArray   map[*TypeName]int              // logos M7-S2 hook: aliases and defined types whose storage holds a pending comptime form, with the count of known array dimensions around it (0 when none).
-	logosElemShape      map[syntax.Expr]int            // logos M7-S2 hook: comptime.Elem exprs projecting a known array shape whose element is still pending, with its count of known dimensions.
 	logosConstForBudget int
 	logosConstForDepth  int
 	logosLambdaPending  map[*syntax.LambdaExpr]bool
