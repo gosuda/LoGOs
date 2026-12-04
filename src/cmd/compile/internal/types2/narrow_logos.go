@@ -117,12 +117,26 @@ func (check *Checker) logosEnterFuncBody(body *syntax.BlockStmt) {
 	}
 }
 
+// logosLocalVar resolves name to the variable it denotes when that variable
+// is declared in the checked package, and reports nil otherwise: a blank
+// name, a non-variable object, or an object from another package. Narrowing
+// tracks only same-package variables, so imported names never resolve here.
+func (check *Checker) logosLocalVar(name string) *Var {
+	if name == "_" {
+		return nil
+	}
+	v, _ := check.lookup(name).(*Var)
+	if v == nil || v.pkg != check.pkg {
+		return nil
+	}
+	return v
+}
+
 func (check *Checker) logosStripTainted() {
 	var saved map[*Var]int
 	for name := range check.logosTainted {
-		obj := check.lookup(name)
-		v, ok := obj.(*Var)
-		if !ok || v.pkg != check.pkg {
+		v := check.logosLocalVar(name)
+		if v == nil {
 			continue
 		}
 		if check.logosNarrow[v] > 0 {
@@ -726,9 +740,8 @@ func (check *Checker) logosKillNarrow(lhs syntax.Expr) {
 	if !ok || id.Value == "_" {
 		return
 	}
-	obj := check.lookup(id.Value)
-	v, ok := obj.(*Var)
-	if !ok || v.pkg != check.pkg {
+	v := check.logosLocalVar(id.Value)
+	if v == nil {
 		return
 	}
 	check.logosKillVar(v)
@@ -764,9 +777,8 @@ func (check *Checker) logosUnnarrowOperand(x *operand) {
 	if !ok {
 		return
 	}
-	obj := check.lookup(id.Value)
-	v, ok := obj.(*Var)
-	if !ok || v.pkg != check.pkg || check.logosNarrow[v] == 0 {
+	v := check.logosLocalVar(id.Value)
+	if v == nil || check.logosNarrow[v] == 0 {
 		return
 	}
 	if logosAsOption(v.typ) == nil {
