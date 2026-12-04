@@ -155,3 +155,36 @@ func arrayProjectDefined[T any]() int {
 
 var _ = arrayProjectAlias[[2][3]int]()
 var _ = arrayProjectDefined[[2][3]int]()
+
+func arrayProjectShape[T any]() int {
+	var a [comptime.Len[comptime.Elem[[1][2]comptime.Elem[T]]]()]int = [2]int{}
+	type P = [1][2][3]comptime.Elem[T]
+	var b [comptime.Len[comptime.Elem[P]]()]int = [2]int{}
+	var c [comptime.Len[comptime.Elem[comptime.Elem[P]]]()]int = [3]int{}
+	type D comptime.Elem[[1][2]comptime.Elem[T]]
+	var d [comptime.Len[D]()]int = [2]int{}
+	var e comptime.Elem[comptime.Elem[comptime.Elem[[1][2]comptime.Elem[T]]]]
+	var f comptime.Elem[comptime.Elem[D]]
+	_, _ = e, f
+	return len(a) + len(b) + len(c) + len(d)
+}
+
+func arrayProjectLayout[T any]() int {
+	const if comptime.HasPointers[comptime.Elem[[1][2]comptime.Elem[T]]]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+func arrayShapeLayout[T any]() int {
+	const if comptime.HasPointers[[1]comptime.Elem[T]]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+var _ = arrayProjectShape[[2][4]int8]()
+var _ = arrayProjectLayout[[3]int]()
+var _ = arrayShapeLayout[[3]int]()

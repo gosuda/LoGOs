@@ -32,3 +32,6 @@ ok len-proj-alias
 ok elem-proj-defined
 ok len-shape
 ok alias-len
+ok len-proj-shape
+ok elem-proj-shape
+ok size-proj-shape

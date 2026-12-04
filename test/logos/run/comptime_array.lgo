@@ -128,6 +128,23 @@ func shapeLen[T any]() int {
 	return len(a)
 }
 
+func projShapeLen[T any]() int {
+	var a [comptime.Len[comptime.Elem[[1][2]comptime.Elem[T]]]()]int = [2]int{}
+	return len(a)
+}
+
+func projShapeName[T any]() string {
+	var e comptime.Elem[comptime.Elem[comptime.Elem[[1][2]comptime.Elem[T]]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projShapeSize[T any]() int {
+	const if comptime.HasPointers[comptime.Elem[[1][2]comptime.Elem[T]]]() {
+		return -1
+	}
+	return comptime.SizeOf[comptime.Elem[[1][2]comptime.Elem[T]]]()
+}
+
 func aliasLen[T any]() int {
 	type E = comptime.Elem[T]
 	type F = E
@@ -188,6 +205,9 @@ func main() {
 	check("elem-proj-defined", projDefName[[2][3]int](), "int")
 	check("len-shape", shapeLen[string](), 2)
 	check("alias-len", aliasLen[[2][3]int32](), 6)
+	check("len-proj-shape", projShapeLen[[3]int](), 2)
+	check("elem-proj-shape", projShapeName[[2][4]int8](), "int8")
+	check("size-proj-shape", projShapeSize[[3]int16](), 4)
 	if failed {
 		os.Exit(1)
 	}

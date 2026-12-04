@@ -40,6 +40,7 @@ func (check *Checker) logosLayoutCall(x *operand, call *syntax.CallExpr, fname s
 	if fname == "Len" && !pending && !isTypeParam(logosTypeKindBase(targ)) {
 		return check.logosLenCall(x, targs[0], targ)
 	}
+	pending = pending || check.logosComptimePendingDims(targs[0]) > 0
 	if !check.hasVarSize(targ) && !pending {
 		if fname == "SizeOf" {
 			if size := check.conf.sizeof(targ); size < 0 {

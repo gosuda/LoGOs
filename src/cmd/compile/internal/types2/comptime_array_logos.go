@@ -57,6 +57,9 @@ func (check *Checker) logosComptimeElemSel(e syntax.Expr) (*syntax.SelectorExpr,
 // the unbound f.Type of a const for, the element type is unknown to this
 // check: it is approximated by any, like an unbound f.Type, and recorded
 // as pending so that predicates and layout calls over it defer as well.
+// When X is a known shape of two or more dimensions around such a form,
+// as in [1][2]comptime.Elem[T], the element keeps its known shape and
+// only its own pending element stays recorded.
 func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	if !check.conf.Logos {
 		return nil, false
@@ -69,6 +72,7 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	check.usedPkgNames[pn] = true
 	check.recordUse(sel.Sel, check.logosComptimeObj("Elem"))
 	delete(check.logosElemPending, e)
+	delete(check.logosElemShape, e)
 	if !check.logosComptimePosition() {
 		check.error(syntax.StartPos(e), InvalidPkgUse, "[comptime::runtime_use] comptime.Elem is compile-time only")
 		return Typ[Invalid], true
@@ -79,10 +83,11 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 		return Typ[Invalid], true
 	}
 	targ := check.varType(targs[0])
+	dims := check.logosComptimePendingDims(targs[0])
 	switch {
 	case !isValid(targ):
 		return Typ[Invalid], true
-	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]) || check.logosComptimeArrayElemPending(targs[0]):
+	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]) || dims == 1:
 		if check.logosElemPending == nil {
 			check.logosElemPending = make(map[syntax.Expr]bool)
 		}
@@ -93,6 +98,12 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	if a == nil {
 		check.errorf(targs[0], InvalidTypeArg, "[comptime::not_array] comptime.Elem needs an array type, have %s", targ)
 		return Typ[Invalid], true
+	}
+	if dims > 1 {
+		if check.logosElemShape == nil {
+			check.logosElemShape = make(map[syntax.Expr]int)
+		}
+		check.logosElemShape[e] = dims - 1
 	}
 	return logosReadonlyProject(targ, a.Elem(), false), true
 }
@@ -140,15 +151,16 @@ func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
 	}
 }
 
-// logosComptimeArrayElemPending reports whether e names an array type
-// whose element is still pending: a known shape wrapped around a
-// pending comptime form, as in [1]comptime.Elem[T], or a local alias
-// or defined type that names such a shape. Projecting that element
-// must stay pending so an outer comptime.Elem over it waits for
-// instantiation instead of reading the approximated any as a resolved
-// non-array. Only Elem consults this; IsArray and Len still answer
-// the known shape eagerly.
-func (check *Checker) logosComptimeArrayElemPending(e syntax.Expr) bool {
+// logosComptimePendingDims reports how many known array dimensions
+// wrap a pending comptime form in e: 1 for [1]comptime.Elem[T], 2 for
+// [1][2]comptime.Elem[T], and 0 when e is no such shape, as for
+// comptime.Elem[T] itself or a concrete array. Local aliases, defined
+// types, and comptime.Elem projections of such shapes keep their
+// count. IsArray and Len answer the known shape eagerly. comptime.Elem
+// over a single dimension waits for instantiation instead of reading
+// the approximated any as a resolved non-array, and so do the layout
+// calls that depend on the pending element.
+func (check *Checker) logosComptimePendingDims(e syntax.Expr) int {
 	for {
 		switch w := e.(type) {
 		case *syntax.ParenExpr:
@@ -156,13 +168,19 @@ func (check *Checker) logosComptimeArrayElemPending(e syntax.Expr) bool {
 		case *syntax.ConstType:
 			e = w.Elem
 		case *syntax.ArrayType:
-			return check.logosComptimeTypePending(w.Elem) || check.logosComptimeArrayElemPending(w.Elem)
+			if check.logosComptimeTypePending(w.Elem) {
+				return 1
+			}
+			if n := check.logosComptimePendingDims(w.Elem); n > 0 {
+				return n + 1
+			}
+			return 0
 		case *syntax.Name:
 			_, obj := check.lookupScope(w.Value)
-			tname, ok := obj.(*TypeName)
-			return ok && check.logosPendingArray[tname]
+			tname, _ := obj.(*TypeName)
+			return check.logosPendingArray[tname]
 		default:
-			return false
+			return check.logosElemShape[e]
 		}
 	}
 }
