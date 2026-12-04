@@ -22,8 +22,10 @@ exists out/viamid.go
 ! grep 'hidden|cell|box\[' out/viamid.go
 ! grep 'hidden|cell|box\[' out/shapes.go
 ! grep 'hidden|cell|box\[' out/constview.go
+! grep 'secret' out/anon.go
 grep 'LogosOwned_' out/viamid.go
 grep 'LogosOwned_' out/constview.go
+grep 'LogosOwned_' out/anon.go
 
 cd out
 go run .
@@ -49,6 +51,7 @@ B 2 {4}
 L {1 one true}
 F {2 two false}
 G const 6 2 1
+A anon {2} 2 {1}
 -- m/go.mod --
 module example.com/elemforeign
 
@@ -89,6 +92,12 @@ func Make() Values {
 
 func MakeGrid() Grid {
 	return Grid{{{1}, {2}, {3}}, {{4}, {5}, {6}}}
+}
+
+type Anon [2]struct{ secret int }
+
+func MakeAnon() Anon {
+	return Anon{{1}, {2}}
 }
 
 -- m/mid/mid.lgo --
@@ -152,6 +161,7 @@ func main() {
 	viaMid()
 	shapes()
 	constView()
+	anon()
 }
 
 -- m/viamid.lgo --
@@ -249,5 +259,29 @@ func constView() {
 		var c comptime.Elem[const comptime.Elem[f.Type]] = h.[f][1][2]
 		s := []comptime.Elem[(const comptime.Elem[f.Type])]{h.[f][0][0], c}
 		fmt.Println(f.Name, "const", c.N, len(s), s[0].N)
+	}
+}
+
+-- m/anon.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type anonHolder struct {
+	A foreign.Anon
+}
+
+func anon() {
+	h := anonHolder{A: foreign.MakeAnon()}
+	const for _, f := range comptime.Fields[anonHolder]() {
+		var x comptime.Elem[f.Type]
+		x = h.[f][1]
+		s := []comptime.Elem[f.Type]{h.[f][0], x}
+		fmt.Println(f.Name, "anon", x, len(s), s[0])
 	}
 }

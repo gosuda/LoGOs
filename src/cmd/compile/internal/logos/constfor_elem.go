@@ -151,19 +151,23 @@ func cfUnwrapType(t types2.Type) types2.Type {
 }
 
 // cfElemEjectName requests an alias of the element type typ in the package
-// that defines its unexported name and returns the qualified alias for the
-// ejected text.
+// that declares the parts of typ this package cannot spell, its unexported
+// type names, struct fields and interface methods, and returns the
+// qualified alias for the ejected text. Parts of several packages leave
+// no package that can declare the alias.
 func (fl *fileLower) cfElemEjectName(typ types2.Type, pos syntax.Pos) (string, bool) {
 	elem := cfUnwrapType(typ)
 	var owner *types2.Package
-	typeNamesAllow(elem, func(obj *types2.TypeName) bool {
+	ok := typeObjectsAllow(elem, func(obj types2.Object) bool {
 		if spellableObject(obj, fl.pkg.tpkg) {
 			return true
 		}
-		owner = obj.Pkg()
-		return false
+		if owner == nil {
+			owner = obj.Pkg()
+		}
+		return obj.Pkg() == owner
 	})
-	if owner == nil {
+	if !ok || owner == nil {
 		return "", false
 	}
 	rhs := types2.TypeString(elem, func(p *types2.Package) string {

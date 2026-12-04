@@ -461,6 +461,16 @@ func hoistableType(typ types2.Type, self *types2.Package) bool {
 }
 
 func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
+	return typeObjectsAllow(typ, func(obj types2.Object) bool {
+		name, ok := obj.(*types2.TypeName)
+		return !ok || allow(name)
+	})
+}
+
+// typeObjectsAllow reports whether allow accepts every object that a
+// source spelling of typ names: each type name, and each field and
+// explicit method of a struct or interface literal in typ.
+func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 	seen := make(map[types2.Type]bool)
 	var walk func(t types2.Type) bool
 	walkTuple := func(t *types2.Tuple) bool {
@@ -518,6 +528,11 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 			}
 			return true
 		case *types2.Interface:
+			for i := range t.NumExplicitMethods() {
+				if !allow(t.ExplicitMethod(i)) {
+					return false
+				}
+			}
 			for i := range t.NumMethods() {
 				if !walk(t.Method(i).Type()) {
 					return false
@@ -531,7 +546,7 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 			return true
 		case *types2.Struct:
 			for i := range t.NumFields() {
-				if !walk(t.Field(i).Type()) {
+				if f := t.Field(i); !allow(f) || !walk(f.Type()) {
 					return false
 				}
 			}
@@ -543,7 +558,7 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 	return walk(typ)
 }
 
-func spellableObject(obj *types2.TypeName, self *types2.Package) bool {
+func spellableObject(obj types2.Object, self *types2.Package) bool {
 	pkg := obj.Pkg()
 	return pkg == nil || pkg == self || obj.Exported()
 }
