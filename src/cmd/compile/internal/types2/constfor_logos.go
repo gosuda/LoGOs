@@ -264,8 +264,10 @@ func (check *Checker) logosConstForRange(s *syntax.ConstForStmt, info *LogosCons
 	if !isValid(targ) {
 		return false
 	}
-	if tp, ok := targ.(*TypeParam); ok {
-		_ = tp
+	// A target whose storage holds a pending comptime form has field
+	// types this check only approximates, so its loop waits for the
+	// instantiation as a type parameter's loop does.
+	if _, ok := targ.(*TypeParam); ok || check.logosComptimeLayoutPending(targExpr) {
 		info.Target = targ
 		info.Generic = true
 		return true

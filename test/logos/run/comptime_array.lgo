@@ -154,6 +154,35 @@ func structPendingSize[T any]() int {
 	return comptime.SizeOf[struct{ X comptime.Elem[T] }]()
 }
 
+func pendingFieldBytes[T any]() int {
+	type S struct {
+		X comptime.Elem[T]
+		Y uint16
+	}
+	n := 0
+	const for _, f := range comptime.Fields[S]() {
+		const if comptime.IsArray[f.Type]() {
+			n += comptime.Len[f.Type]() * comptime.SizeOf[comptime.Elem[f.Type]]()
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var z f.Type
+			_ = z + z
+			n += comptime.SizeOf[f.Type]()
+		}
+	}
+	return n
+}
+
+func pendingElemFields[T any]() int {
+	n := 0
+	const for _, f := range comptime.Fields[comptime.Elem[T]]() {
+		const if comptime.IsArray[f.Type]() {
+			n += comptime.Len[f.Type]() * comptime.SizeOf[comptime.Elem[f.Type]]()
+		}
+	}
+	return n
+}
+
 func aliasLen[T any]() int {
 	type E = comptime.Elem[T]
 	type F = E
@@ -219,6 +248,9 @@ func main() {
 	check("size-proj-shape", projShapeSize[[3]int16](), 4)
 	check("size-struct-pending", structPendingSize[[3]int16](), 2)
 	check("pointers-struct-pending", structPendingSize[[2]string](), -1)
+	check("field-bytes-pending-array", pendingFieldBytes[[2][3]int32](), 14)
+	check("field-bytes-pending-string", pendingFieldBytes[[2]string](), 18)
+	check("fields-of-pending-elem", pendingElemFields[[2]Cells](), 20)
 	if failed {
 		os.Exit(1)
 	}

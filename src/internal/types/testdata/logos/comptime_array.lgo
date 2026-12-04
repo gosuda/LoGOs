@@ -285,3 +285,46 @@ var _ = structLayout[[3]uint8]()
 var _ = structLayoutNamed[[3]uint8]()
 var _ = structLayoutUnexported[[2]struct{ a int }]()
 var _ = optionTupleLayout[[3]uint8]()
+
+func fieldsPendingStruct[T any]() int {
+	type S struct{ X comptime.Elem[T] }
+	n := 0
+	const for _, f := range comptime.Fields[S]() {
+		const if comptime.HasPointers[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		var e comptime.Elem[f.Type]
+		_ = e
+		n += comptime.Len[f.Type]()
+	}
+	return n
+}
+
+func fieldsPendingElem[T any]() int {
+	n := 0
+	const for _, f := range comptime.Fields[comptime.Elem[T]]() {
+		const if comptime.HasPointers[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		var e comptime.Elem[f.Type]
+		_ = e
+		n += comptime.Len[f.Type]()
+	}
+	return n
+}
+
+var _ = fieldsPendingStruct[[2][3]uint8]()
+var _ = fieldsPendingElem[[2]struct {
+	A [4]int16
+	B [2]uint8
+}]()
