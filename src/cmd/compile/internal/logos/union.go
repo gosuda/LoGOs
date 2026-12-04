@@ -246,17 +246,24 @@ func (fl *fileLower) importNames() map[*types2.Package]string {
 }
 
 func (fl *fileLower) spellType(typ types2.Type) (string, bool) {
-	ok := spellableType(typ, fl.pkg.tpkg)
+	return fl.spellTypeFrom(typ, loweredTypeSpelling)
+}
+
+// spellTypeFrom spells typ by its type names, seen from the package that
+// spelling writes.
+func (fl *fileLower) spellTypeFrom(typ types2.Type, spelling typeSpelling) (string, bool) {
+	self := fl.spellingPkg(spelling)
+	ok := spellableType(typ, self)
 	qualify := func(p *types2.Package) string {
-		if p == fl.pkg.tpkg {
+		if p == self {
 			return ""
 		}
 		if !ok {
 			return p.Name()
 		}
-		return fl.synthQualifier(p)
+		return fl.spellingQualifier(spelling, p)
 	}
-	return fl.sourceTypeString(typ, qualify), ok
+	return sourceTypeString(typ, qualify, self, fl.cgoSource && spelling.owner == nil), ok
 }
 
 func (fl *fileLower) sourceTypeString(typ types2.Type, qualify types2.Qualifier) string {
@@ -351,6 +358,7 @@ func (fl *fileLower) flushTypeImports() {
 		return
 	}
 	nativeUsed := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	var ejectTexts []string
 	if fl.constText != "" {
 		ejectTexts = append(ejectTexts, fl.constText)
@@ -358,6 +366,13 @@ func (fl *fileLower) flushTypeImports() {
 	for _, sp := range fl.splices {
 		if len(sp.text) > 0 {
 			ejectTexts = append(ejectTexts, string(sp.text))
+		}
+	}
+	for _, r := range fl.regions {
+		for _, sp := range r.splices {
+			if len(sp.text) > 0 {
+				ejectTexts = append(ejectTexts, sp.text)
+			}
 		}
 	}
 	aliasInEject := func(alias string) bool {
@@ -385,7 +400,8 @@ func (fl *fileLower) flushTypeImports() {
 		if existing, ok := fl.existingImportName(p); ok && existing == q {
 			continue
 		}
-		if !nativeUsed[q] && !aliasInEject(q) {
+		ejectUsed := nativeUsed[q] || aliasInEject(q)
+		if !ejectUsed && !witnessUsed[q] {
 			continue
 		}
 		imp := at(&syntax.ImportDecl{
@@ -393,10 +409,12 @@ func (fl *fileLower) flushTypeImports() {
 			Path:         litOf(pos, fmt.Sprintf("%q", p), syntax.StringLit),
 		}, pos)
 		decls = append(decls, imp)
-		if !nativeUsed[q] {
+		if !nativeUsed[q] && !witnessUsed[q] {
 			fl.genImportsPendingNativeUse = append(fl.genImportsPendingNativeUse, imp)
 		}
-		text += "\n\nimport " + q + " " + fmt.Sprintf("%q", p)
+		if ejectUsed {
+			text += "\n\nimport " + q + " " + fmt.Sprintf("%q", p)
+		}
 	}
 	if len(decls) > 0 {
 		fl.file.DeclList = append(decls, fl.file.DeclList...)
@@ -450,6 +468,16 @@ func hoistableType(typ types2.Type, self *types2.Package) bool {
 }
 
 func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
+	return typeObjectsAllow(typ, func(obj types2.Object) bool {
+		name, ok := obj.(*types2.TypeName)
+		return !ok || allow(name)
+	})
+}
+
+// typeObjectsAllow reports whether allow accepts every object that a
+// source spelling of typ names: each type name, and each field and
+// explicit method of a struct or interface literal in typ.
+func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 	seen := make(map[types2.Type]bool)
 	var walk func(t types2.Type) bool
 	walkTuple := func(t *types2.Tuple) bool {
@@ -507,6 +535,11 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 			}
 			return true
 		case *types2.Interface:
+			for i := range t.NumExplicitMethods() {
+				if !allow(t.ExplicitMethod(i)) {
+					return false
+				}
+			}
 			for i := range t.NumMethods() {
 				if !walk(t.Method(i).Type()) {
 					return false
@@ -520,11 +553,19 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 			return true
 		case *types2.Struct:
 			for i := range t.NumFields() {
-				if !walk(t.Field(i).Type()) {
+				if f := t.Field(i); !allow(f) || !walk(f.Type()) {
 					return false
 				}
 			}
 			return true
+		case *types2.Option:
+			return walk(t.Elem)
+		case *types2.ConstView:
+			return walk(t.Elem)
+		case *types2.ReadonlyDescendants:
+			return walk(t.Elem)
+		case *types2.LogosTuple:
+			return walk(t.Underlying())
 		default:
 			return true
 		}
@@ -532,7 +573,7 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 	return walk(typ)
 }
 
-func spellableObject(obj *types2.TypeName, self *types2.Package) bool {
+func spellableObject(obj types2.Object, self *types2.Package) bool {
 	pkg := obj.Pkg()
 	return pkg == nil || pkg == self || obj.Exported()
 }

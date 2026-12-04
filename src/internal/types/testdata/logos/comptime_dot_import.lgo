@@ -1,0 +1,21 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+import (
+	. /* ERROR "comptime::dot_import" */ "comptime"
+	ct "comptime"
+)
+
+func renamedElem[T any]() int {
+	const if ct.IsArray[T]() {
+		var e ct.Elem[T]
+		_ = e
+		return ct.Len[T]()
+	}
+	return -1
+}
+
+var _ = renamedElem[[2]int]()

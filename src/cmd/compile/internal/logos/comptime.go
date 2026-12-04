@@ -204,6 +204,7 @@ func (fl *fileLower) endComptime() {
 
 func (fl *fileLower) cfDemoteErasedImports() {
 	used := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	var textUsed map[string]bool
 	if fl.ejectSites != nil {
 		textUsed = fl.cfNamesInUse(fl.ejectSites)
@@ -217,8 +218,8 @@ func (fl *fileLower) cfDemoteErasedImports() {
 		if !ok {
 			continue
 		}
-		if used[local] {
-			if textUsed != nil && !textUsed[local] {
+		if used[local] || witnessUsed[local] {
+			if textUsed != nil && !textUsed[local] || !used[local] && base.LogosEject != "" {
 				fl.ejectBlankImport(imp)
 			}
 			continue
@@ -244,9 +245,10 @@ func (fl *fileLower) cfDemoteImport(imp *syntax.ImportDecl, path string) {
 
 func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 	used := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	for _, imp := range fl.importsPendingGeneratedUse {
 		local, ok := fl.cfImportLocalName(imp)
-		if !ok || used[local] {
+		if !ok || used[local] || witnessUsed[local] {
 			continue
 		}
 		path, _ := strconv.Unquote(imp.Path.Value)
@@ -255,7 +257,7 @@ func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 	fl.importsPendingGeneratedUse = nil
 	ejectOnly := make(map[syntax.Decl]bool)
 	for _, imp := range fl.genImportsPendingNativeUse {
-		if !used[imp.LocalPkgName.Value] {
+		if !used[imp.LocalPkgName.Value] && !witnessUsed[imp.LocalPkgName.Value] {
 			ejectOnly[imp] = true
 		}
 	}
@@ -346,10 +348,11 @@ func (fl *fileLower) cfIsGeneric(obj *types2.Func) bool {
 }
 
 func (fl *fileLower) cfRuntimeBindings() types2.LogosTypeBindings {
-	if !fl.needReflect {
-		return types2.LogosTypeBindings{}
+	bind := types2.LogosTypeBindings{Types: fl.cfElemTypes()}
+	if fl.needReflect {
+		bind.Pkgs = map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}
 	}
-	return types2.LogosTypeBindings{Pkgs: map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}}
+	return bind
 }
 
 func (fl *fileLower) cfImportQualifier(path string, pos syntax.Pos) (string, bool) {
@@ -999,6 +1002,15 @@ func (r *ctReducer) reduceExpr(e syntax.Expr, f *ctFrame) syntax.Expr {
 			recv := callOf(pos, box, []syntax.Expr{r.clone(e.X, f).(syntax.Expr)})
 			return at(&syntax.SelectorExpr{X: recv, Sel: r.clone(e.Sel, f).(*syntax.Name)}, pos)
 		}
+	case *syntax.IndexExpr:
+		if cfComptimeElem(e, f.info) {
+			typ := f.info.TypeOf(e)
+			if typ == nil {
+				r.invalid(e, "missing concrete comptime.Elem type")
+				return nil
+			}
+			return r.fl.ctTypeExpr(e.Pos(), typ)
+		}
 	case *syntax.CallExpr:
 		if fact, ok := f.info.LogosTagGet[e]; ok {
 			if fact.Value != nil && !f.keepCalls[e] {
@@ -1018,7 +1030,7 @@ func (r *ctReducer) reduceExpr(e syntax.Expr, f *ctFrame) syntax.Expr {
 					r.invalid(e, "[comptime::error_not_constant] comptime.Error needs a constant message")
 				}
 			}
-		case "IsStruct", "IsInterface", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
+		case "IsStruct", "IsArray", "IsInterface", "Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
 			if tv := f.info.Types[e]; tv.Value != nil {
 				return r.constant(e.Pos(), tv.Value)
 			}

@@ -1,0 +1,385 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package p
+
+import "comptime"
+
+type ArrayCells struct {
+	A [4]byte
+	B [2]float64
+	C int32
+}
+
+func arrayWalk[T any](v T) int {
+	const if comptime.IsArray[T]() {
+		n := 0
+		for i := range v {
+			n += arrayWalk[comptime.Elem[T]](v[i])
+		}
+		return n
+	}
+	return 1
+}
+
+func arrayLocal[T any]() int {
+	const if comptime.IsArray[T]() {
+		var e comptime.Elem[T]
+		_ = e
+		var b [comptime.Len[T]()]comptime.Elem[T]
+		return len(b)
+	}
+	return 0
+}
+
+func arrayNested[T any]() bool {
+	const if comptime.IsArray[T]() && comptime.IsArray[comptime.Elem[T]]() {
+		return comptime.Len[comptime.Elem[T]]() > 0
+	}
+	return false
+}
+
+func arrayFieldLoop() int {
+	n := 0
+	const for _, f := range comptime.Fields[ArrayCells]() {
+		const if comptime.IsArray[f.Type]() {
+			var b [comptime.Len[f.Type]()]comptime.Elem[f.Type]
+			n += len(b)
+		}
+	}
+	return n
+}
+
+func arrayConcreteCond() bool {
+	const if comptime.IsArray[[3]int8]() && !comptime.IsArray[ArrayCells]() {
+		return true
+	}
+	return false
+}
+
+func arrayRuntimeIsArray() bool {
+	return comptime /* ERROR "comptime::runtime_use" */ .IsArray[[2]int]()
+}
+
+func arrayRuntimeLen() int {
+	return comptime /* ERROR "comptime::runtime_use" */ .Len[[2]int]()
+}
+
+func arrayRuntimeElem() {
+	var e comptime /* ERROR "comptime::runtime_use" */ .Elem[[2]int]
+	_ = e
+}
+
+func arrayConcreteNotArray() bool {
+	const if comptime.Len[int /* ERROR "comptime::not_array" */ ]() == 1 {
+		return true
+	}
+	return false
+}
+
+type ArrayOne struct {
+	N uint16
+}
+
+func arrayFieldNotArray() {
+	const for _, f := range comptime.Fields[ArrayOne]() {
+		var e comptime.Elem[f /* ERROR "comptime::not_array" */ .Type]
+		_ = e
+	}
+}
+
+var _ = arrayWalk[[3][2]int32]([3][2]int32{})
+var _ = arrayLocal[[5]uint16]()
+var _ = arrayNested[[2][3]byte]()
+
+func arrayConstElem[T any]() int {
+	var e comptime.Elem[const comptime.Elem[T]]
+	_ = e
+	return 0
+}
+
+func arrayShapeLen[T any]() int {
+	var a [comptime.Len[[2]T]()]int = [2]int{}
+	return len(a)
+}
+
+var _ = arrayConstElem[[2][3]int]()
+var _ = arrayShapeLen[string]()
+
+func arrayAliasElem[T any]() int {
+	type E = comptime.Elem[T]
+	type F = E
+	var e comptime.Elem[E]
+	var f comptime.Elem[F]
+	_ = e
+	_ = f
+	return comptime.Len[E]() + comptime.Len[F]()
+}
+
+type ArrayAliasConcrete = [4]uint16
+
+func arrayAliasConcrete[T any]() int {
+	const if comptime.IsArray[T]() {
+		var e comptime.Elem[ArrayAliasConcrete]
+		_ = e
+		return comptime.Len[ArrayAliasConcrete]()
+	}
+	return -1
+}
+
+var _ = arrayAliasElem[[2][3]byte]()
+var _ = arrayAliasConcrete[[2]byte]()
+
+func arrayProjectPending[T any]() int {
+	var e comptime.Elem[comptime.Elem[[1]comptime.Elem[T]]]
+	_ = e
+	return 0
+}
+
+var _ = arrayProjectPending[[2][3]int]()
+
+func arrayProjectAlias[T any]() int {
+	type P = [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[P]]
+	_ = e
+	return comptime.Len[P]()
+}
+
+func arrayProjectDefined[T any]() int {
+	type D [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	return 0
+}
+
+var _ = arrayProjectAlias[[2][3]int]()
+var _ = arrayProjectDefined[[2][3]int]()
+
+func arrayProjectShape[T any]() int {
+	var a [comptime.Len[comptime.Elem[[1][2]comptime.Elem[T]]]()]int = [2]int{}
+	type P = [1][2][3]comptime.Elem[T]
+	var b [comptime.Len[comptime.Elem[P]]()]int = [2]int{}
+	var c [comptime.Len[comptime.Elem[comptime.Elem[P]]]()]int = [3]int{}
+	type D comptime.Elem[[1][2]comptime.Elem[T]]
+	var d [comptime.Len[D]()]int = [2]int{}
+	var e comptime.Elem[comptime.Elem[comptime.Elem[[1][2]comptime.Elem[T]]]]
+	var f comptime.Elem[comptime.Elem[D]]
+	_, _ = e, f
+	return len(a) + len(b) + len(c) + len(d)
+}
+
+func arrayProjectLayout[T any]() int {
+	const if comptime.HasPointers[comptime.Elem[[1][2]comptime.Elem[T]]]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+func arrayShapeLayout[T any]() int {
+	const if comptime.HasPointers[[1]comptime.Elem[T]]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+var _ = arrayProjectShape[[2][4]int8]()
+var _ = arrayProjectLayout[[3]int]()
+var _ = arrayShapeLayout[[3]int]()
+
+type Frozen const [2]int
+
+func arrayDefinedView[T any]() int {
+	const if !comptime.IsArray[Frozen]() {
+		var _ int = "a defined const view of an array is an array"
+	}
+	var b [comptime.Len[Frozen]()]comptime.Elem[Frozen]
+	var _ [2]int = b
+	return len(b)
+}
+
+var _ = arrayDefinedView[int]()
+
+type LayoutBox[U any] struct {
+	X U
+}
+
+func structLayout[T any]() int {
+	const if comptime.HasPointers[struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[[2]struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[const struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[comptime.Elem[[1]struct{ X comptime.Elem[T] }]]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[LayoutBox[comptime.Elem[T]]]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.SizeOf[struct{ X comptime.Elem[T] }]() != 1 {
+		var s string = 0
+		return len(s)
+	}
+	var a [comptime.Len[[2]struct{ X comptime.Elem[T] }]()]int = [2]int{}
+	return len(a)
+}
+
+func structLayoutNamed[T any]() int {
+	type A = struct{ X comptime.Elem[T] }
+	type S struct{ X comptime.Elem[T] }
+	type D [2]S
+	const if comptime.HasPointers[A]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[S]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[D]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[comptime.Elem[D]]() {
+		var s string = 0
+		return len(s)
+	}
+	var a [comptime.Len[D]()]int = [2]int{}
+	return len(a)
+}
+
+func structLayoutUnexported[T any]() int {
+	const if !comptime.HasUnexported[struct{ X comptime.Elem[T] }]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+func optionTupleLayout[T any]() int {
+	type O = comptime.Elem[T]?
+	type U = (int8, comptime.Elem[T])
+	const if comptime.HasPointers[O]() {
+		var s string = 0
+		return len(s)
+	}
+	const if comptime.HasPointers[U]() {
+		var s string = 0
+		return len(s)
+	}
+	return 0
+}
+
+var _ = structLayout[[3]uint8]()
+var _ = structLayoutNamed[[3]uint8]()
+var _ = structLayoutUnexported[[2]struct{ a int }]()
+var _ = optionTupleLayout[[3]uint8]()
+
+func fieldsPendingStruct[T any]() int {
+	type S struct{ X comptime.Elem[T] }
+	n := 0
+	const for _, f := range comptime.Fields[S]() {
+		const if comptime.HasPointers[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		var e comptime.Elem[f.Type]
+		_ = e
+		n += comptime.Len[f.Type]()
+	}
+	return n
+}
+
+func fieldsPendingElem[T any]() int {
+	n := 0
+	const for _, f := range comptime.Fields[comptime.Elem[T]]() {
+		const if comptime.HasPointers[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var s string = 0
+			n += len(s)
+		}
+		var e comptime.Elem[f.Type]
+		_ = e
+		n += comptime.Len[f.Type]()
+	}
+	return n
+}
+
+var _ = fieldsPendingStruct[[2][3]uint8]()
+var _ = fieldsPendingElem[[2]struct {
+	A [4]int16
+	B [2]uint8
+}]()
+
+type ArrayWrap[E any] [1]E
+
+type ArrayWrapAlias[E any] = ArrayWrap[E]
+
+type ArrayRef[E any] struct{ P *E }
+
+func arrayProjectGeneric[T any]() int {
+	var e comptime.Elem[comptime.Elem[ArrayWrap[comptime.Elem[T]]]]
+	_ = e
+	return comptime.Len[ArrayWrap[comptime.Elem[T]]]()
+}
+
+func arrayProjectGenericAlias[T any]() int {
+	type A = ArrayWrapAlias[comptime.Elem[T]]
+	type B = A
+	var e comptime.Elem[comptime.Elem[B]]
+	_ = e
+	return comptime.Len[B]()
+}
+
+func arrayProjectGenericDefined[T any]() int {
+	type D ArrayWrap[comptime.Elem[T]]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	var a [comptime.Len[D]()]int = [1]int{}
+	return len(a)
+}
+
+func layoutGenericReference[T any]() int {
+	var a [comptime.AlignOf[ArrayRef[comptime.Elem[T]]]()]int = [comptime.AlignOf[*int]()]int{}
+	return len(a)
+}
+
+type ArrayBox[E any] struct{ X E }
+
+func layoutGenericInline[T any]() int {
+	type S ArrayBox[comptime.Elem[T]]
+	const if comptime.HasPointers[S]() {
+		var s string = 0
+		return len(s)
+	}
+	n := 0
+	const for _, f := range comptime.Fields[ArrayBox[S]]() {
+		var a [comptime.SizeOf[f.Type]()]byte = [3]byte{}
+		n += len(a)
+	}
+	return n
+}
+
+var _ = arrayProjectGeneric[[2][3]int]()
+var _ = arrayProjectGenericAlias[[2][3]int]()
+var _ = arrayProjectGenericDefined[[2][3]int]()
+var _ = layoutGenericReference[[2]string]()
+var _ = layoutGenericInline[[3]uint8]()

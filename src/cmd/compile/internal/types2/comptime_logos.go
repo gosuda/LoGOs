@@ -6,6 +6,7 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	. "internal/types/errors"
 	"sync"
 )
 
@@ -13,6 +14,10 @@ var (
 	logosComptimeOnce sync.Once
 	logosComptimePkg  *Package
 	logosComptimeAny  Type
+	// logosComptimeElem is the generic comptime.Elem. A known array
+	// answers comptime.Elem with its element; an instance of this type
+	// stands for the element while the array is still unknown.
+	logosComptimeElem *Named
 )
 
 func logosComptimePackage() *Package {
@@ -45,6 +50,12 @@ func logosComptimePackage() *Package {
 		}, nil), nil)
 		pkg.Scope().Insert(fieldName)
 
+		elemName := NewTypeName(nopos, pkg, "Elem", nil)
+		elemNamed := NewNamed(elemName, logosComptimeAny.Underlying(), nil)
+		elemNamed.SetTypeParams([]*TypeParam{NewTypeParam(NewTypeName(nopos, nil, "T", nil), logosComptimeAny)})
+		pkg.Scope().Insert(elemName)
+		logosComptimeElem = elemNamed
+
 		addGeneric := func(name string, tparam string, params, results *Tuple) {
 			tname := NewTypeName(nopos, nil, tparam, nil)
 			tp := NewTypeParam(tname, logosComptimeAny)
@@ -54,6 +65,8 @@ func logosComptimePackage() *Package {
 		fieldSlice := NewSlice(fieldNamed)
 		addGeneric("Fields", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", fieldSlice)))
 		addGeneric("IsStruct", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Bool])))
+		addGeneric("IsArray", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Bool])))
+		addGeneric("Len", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Int])))
 		addGeneric("IsInterface", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Bool])))
 		addGeneric("SizeOf", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Int])))
 		addGeneric("AlignOf", "T", NewTuple(), NewTuple(NewVar(nopos, pkg, "", Typ[Int])))
@@ -75,7 +88,7 @@ func logosComptimePackage() *Package {
 }
 
 func logosComptimeEnsure(imp *Package) {
-	for _, name := range []string{"StructTag", "Type", "Field", "Fields", "IsStruct", "IsInterface", "SizeOf", "AlignOf", "HasPointers", "HasUnexported", "TypeOf", "Error"} {
+	for _, name := range []string{"StructTag", "Type", "Field", "Fields", "Elem", "IsStruct", "IsArray", "IsInterface", "Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported", "TypeOf", "Error"} {
 		if imp.Scope().Lookup(name) == nil {
 			full := logosComptimePackage()
 			if obj := full.Scope().Lookup(name); obj != nil {
@@ -103,6 +116,17 @@ func (check *Checker) logosComptimeImport(pimp **Package, path, dir string) {
 		check.markImports(imp)
 	}
 	*pimp = imp
+}
+
+// logosComptimeDotImport rejects a dot import of the comptime package.
+// The checker and the lowering find each intrinsic through the package
+// name that qualifies it, so every use must name the package.
+func (check *Checker) logosComptimeDotImport(path string, local *syntax.Name) bool {
+	if path != "comptime" || !check.conf.Logos || local.Value != "." {
+		return false
+	}
+	check.error(local, InvalidPkgUse, `[comptime::dot_import] cannot dot-import "comptime"; import it by name`)
+	return true
 }
 
 func logosComptimeFunc(obj Object) (string, bool) {

@@ -303,6 +303,9 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 		}
 
 	case *syntax.IndexExpr:
+		if typ, ok := check.logosComptimeElemType(e); ok { // logos M7-S2 hook: comptime.Elem[T] in type position.
+			return typ
+		}
 		if check.conf.Logos {
 			syntax.LogosTypeArguments(e)
 		}

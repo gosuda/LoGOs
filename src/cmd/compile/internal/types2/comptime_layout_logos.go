@@ -12,7 +12,7 @@ import (
 
 func isLogosLayoutName(name string) bool {
 	switch name {
-	case "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
+	case "SizeOf", "AlignOf", "HasPointers", "HasUnexported", "Len":
 		return true
 	}
 	return false
@@ -36,7 +36,10 @@ func (check *Checker) logosLayoutCall(x *operand, call *syntax.CallExpr, fname s
 		x.invalidate()
 		return true
 	}
-	if !check.hasVarSize(targ) && !check.logosGenericFieldType(targs[0]) {
+	if fname == "Len" && !logosComptimeUnknown(targ) {
+		return check.logosLenCall(x, targs[0], targ)
+	}
+	if !check.hasVarSize(targ) && !logosComptimeStoresPending(targ) {
 		if fname == "SizeOf" {
 			if size := check.conf.sizeof(targ); size < 0 {
 				check.errorf(x, TypeTooLarge, "%s is too large", targs[0])

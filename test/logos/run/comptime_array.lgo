@@ -1,0 +1,291 @@
+// run
+
+// comptime.IsArray, comptime.Len and comptime.Elem answer per
+// instantiation and per field: a comptime generic walks arrays of each
+// length, nesting and element type, and arrays of structs, without
+// reflection.
+
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"os"
+)
+
+type MAC [6]byte
+
+type Celsius float32
+
+type Cells struct {
+	A [4]byte
+	B [2]float64
+	C int32
+}
+
+var failed bool
+
+func check(name string, got, want any) {
+	if got != want {
+		fmt.Println("FAIL", name, "got", got, "want", want)
+		failed = true
+		return
+	}
+	fmt.Println("ok", name)
+}
+
+func isArray[T any]() bool {
+	const if comptime.IsArray[T]() {
+		return true
+	}
+	return false
+}
+
+func lenOf[T any]() int {
+	const if comptime.IsArray[T]() {
+		return comptime.Len[T]()
+	}
+	return -1
+}
+
+func elemName[T any]() string {
+	const if comptime.IsArray[T]() {
+		var e comptime.Elem[T]
+		return fmt.Sprintf("%T", e)
+	}
+	return ""
+}
+
+func width[T any]() int {
+	const if comptime.IsStruct[T]() {
+		n := 0
+		const for _, f := range comptime.Fields[T]() {
+			n += width[f.Type]()
+		}
+		return n
+	}
+	const if comptime.IsArray[T]() {
+		return comptime.Len[T]() * width[comptime.Elem[T]]()
+	}
+	return comptime.SizeOf[T]()
+}
+
+func sum[T any](v T) float64 {
+	const if comptime.IsArray[T]() {
+		s := 0.0
+		for i := range v {
+			s += sum[comptime.Elem[T]](v[i])
+		}
+		return s
+	}
+	const switch T {
+	case ~uint8:
+		return float64(v)
+	case ~int32:
+		return float64(v)
+	case ~float32:
+		return float64(v)
+	}
+	return -1000
+}
+
+func seven[T any]() float64 {
+	const if comptime.IsArray[T]() {
+		return sum[comptime.Elem[T]](comptime.Elem[T](7))
+	}
+	return 0
+}
+
+func constElemName[T any]() string {
+	var e comptime.Elem[const comptime.Elem[T]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projElemName[T any]() string {
+	var e comptime.Elem[comptime.Elem[[1]comptime.Elem[T]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projAliasName[T any]() string {
+	type P = [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[P]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projAliasLen[T any]() int {
+	type P = [1]comptime.Elem[T]
+	return comptime.Len[P]()
+}
+
+func projDefName[T any]() string {
+	type D [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[D]]
+	return fmt.Sprintf("%T", e)
+}
+
+func shapeLen[T any]() int {
+	var a [comptime.Len[[2]T]()]int = [2]int{}
+	return len(a)
+}
+
+func projShapeLen[T any]() int {
+	var a [comptime.Len[comptime.Elem[[1][2]comptime.Elem[T]]]()]int = [2]int{}
+	return len(a)
+}
+
+func projShapeName[T any]() string {
+	var e comptime.Elem[comptime.Elem[comptime.Elem[[1][2]comptime.Elem[T]]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projShapeSize[T any]() int {
+	const if comptime.HasPointers[comptime.Elem[[1][2]comptime.Elem[T]]]() {
+		return -1
+	}
+	return comptime.SizeOf[comptime.Elem[[1][2]comptime.Elem[T]]]()
+}
+
+func structPendingSize[T any]() int {
+	type S struct{ X comptime.Elem[T] }
+	const if comptime.HasPointers[S]() {
+		var s S
+		return len(s.X) - 1
+	}
+	return comptime.SizeOf[struct{ X comptime.Elem[T] }]()
+}
+
+func pendingFieldBytes[T any]() int {
+	type S struct {
+		X comptime.Elem[T]
+		Y uint16
+	}
+	n := 0
+	const for _, f := range comptime.Fields[S]() {
+		const if comptime.IsArray[f.Type]() {
+			n += comptime.Len[f.Type]() * comptime.SizeOf[comptime.Elem[f.Type]]()
+		}
+		const if !comptime.IsArray[f.Type]() {
+			var z f.Type
+			_ = z + z
+			n += comptime.SizeOf[f.Type]()
+		}
+	}
+	return n
+}
+
+func pendingElemFields[T any]() int {
+	n := 0
+	const for _, f := range comptime.Fields[comptime.Elem[T]]() {
+		const if comptime.IsArray[f.Type]() {
+			n += comptime.Len[f.Type]() * comptime.SizeOf[comptime.Elem[f.Type]]()
+		}
+	}
+	return n
+}
+
+func aliasLen[T any]() int {
+	type E = comptime.Elem[T]
+	type F = E
+	const if comptime.IsArray[T]() && comptime.IsArray[E]() {
+		var e comptime.Elem[E]
+		var f comptime.Elem[F]
+		_ = e
+		_ = f
+		return comptime.Len[E]() + comptime.Len[F]()
+	}
+	return -1
+}
+
+type Wrap[E any] [1]E
+
+type WrapAlias[E any] = Wrap[E]
+
+type Ref[E any] struct{ P *E }
+
+func projGenericName[T any]() string {
+	var e comptime.Elem[comptime.Elem[Wrap[comptime.Elem[T]]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projGenericAliasName[T any]() string {
+	type A = WrapAlias[comptime.Elem[T]]
+	type B = A
+	var e comptime.Elem[comptime.Elem[B]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projGenericDefinedLen[T any]() int {
+	type D Wrap[comptime.Elem[T]]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	return comptime.Len[D]()
+}
+
+func refAlign[T any]() bool {
+	var a [comptime.AlignOf[Ref[comptime.Elem[T]]]()]int = [comptime.AlignOf[*int]()]int{}
+	return len(a) == comptime.AlignOf[*T]()
+}
+
+func cellsArrayBytes() int {
+	n := 0
+	const for _, f := range comptime.Fields[Cells]() {
+		const if comptime.IsArray[f.Type]() {
+			var z comptime.Elem[f.Type]
+			_ = z
+			n += comptime.Len[f.Type]() * comptime.SizeOf[comptime.Elem[f.Type]]()
+		}
+	}
+	return n
+}
+
+func main() {
+	check("isarray-u16x2", isArray[[2]uint16](), true)
+	check("isarray-named", isArray[MAC](), true)
+	check("isarray-const", isArray[const [3]int8](), true)
+	check("isarray-int", isArray[int](), false)
+	check("isarray-struct", isArray[Cells](), false)
+	check("isarray-slice", isArray[[]byte](), false)
+	check("isarray-pointer", isArray[*[2]int](), false)
+	check("len-u16x2", lenOf[[2]uint16](), 2)
+	check("len-zero", lenOf[[0]int32](), 0)
+	check("len-named", lenOf[MAC](), 6)
+	check("len-const", lenOf[const [3]int8](), 3)
+	check("len-nested", lenOf[[3][2]int32](), 3)
+	check("elem-u16x2", elemName[[2]uint16](), "uint16")
+	check("elem-named", elemName[MAC](), "uint8")
+	check("elem-celsius", elemName[[3]Celsius](), "main.Celsius")
+	check("elem-nested", elemName[[3][2]int32](), "[2]int32")
+	check("elem-struct", elemName[[2]Cells](), "main.Cells")
+	check("width-u16x2", width[[2]uint16](), 4)
+	check("width-nested", width[[3][2]int32](), 24)
+	check("width-cells", width[Cells](), 24)
+	check("width-cells-array", width[[2]Cells](), 48)
+	check("width-zero", width[[0]int32](), 0)
+	check("sum-nested", sum([3][2]int32{{1, 2}, {3, 4}, {5, 6}}), 21.0)
+	check("sum-celsius", sum([3]Celsius{1.5, 2.5, 3}), 7.0)
+	check("sum-mac", sum(MAC{1, 2, 3, 4, 5, 6}), 21.0)
+	check("convert-elem", seven[MAC](), 7.0)
+	check("field-arrays", cellsArrayBytes(), 20)
+	check("elem-const-nested", constElemName[[2][3]int](), "int")
+	check("elem-proj-pending", projElemName[[2][3]int](), "int")
+	check("elem-proj-alias", projAliasName[[2][3]int](), "int")
+	check("len-proj-alias", projAliasLen[[2][3]int](), 1)
+	check("elem-proj-defined", projDefName[[2][3]int](), "int")
+	check("len-shape", shapeLen[string](), 2)
+	check("alias-len", aliasLen[[2][3]int32](), 6)
+	check("len-proj-shape", projShapeLen[[3]int](), 2)
+	check("elem-proj-shape", projShapeName[[2][4]int8](), "int8")
+	check("size-proj-shape", projShapeSize[[3]int16](), 4)
+	check("size-struct-pending", structPendingSize[[3]int16](), 2)
+	check("pointers-struct-pending", structPendingSize[[2]string](), -1)
+	check("field-bytes-pending-array", pendingFieldBytes[[2][3]int32](), 14)
+	check("field-bytes-pending-string", pendingFieldBytes[[2]string](), 18)
+	check("fields-of-pending-elem", pendingElemFields[[2]Cells](), 20)
+	check("elem-proj-generic", projGenericName[[2][3]int](), "int")
+	check("elem-proj-generic-alias", projGenericAliasName[[2][3]uint8](), "uint8")
+	check("len-proj-generic-defined", projGenericDefinedLen[[2][3]int](), 1)
+	check("align-generic-reference", refAlign[[2]string](), true)
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -95,7 +95,7 @@ func (check *Checker) logosOwnedRoot(d LogosOwnedType, at poser) (Type, bool) {
 			return nil, false
 		}
 		if len(d.Path) == 0 {
-			check.error(at, BadDecl, "logos: owned factory needs a structural path from the function result")
+			check.error(at, BadDecl, "logos: owned factory needs a structural path from the factory object")
 			return nil, false
 		}
 		pkg, ok := check.logosOwnedImport(d.FactoryPath, at)
@@ -119,6 +119,9 @@ func (check *Checker) logosOwnedRoot(d LogosOwnedType, at poser) (Type, bool) {
 	return x.typ(), true
 }
 
+// logosOwnedFuncRoot returns the root type of a factory descriptor: the
+// signature of an exported function, or the declared type of an exported
+// non-generic type.
 func (check *Checker) logosOwnedFuncRoot(pkg *Package, d LogosOwnedType, at poser) (Type, bool) {
 	obj := pkg.Scope().Lookup(d.FactoryName)
 	if obj == nil {
@@ -129,15 +132,25 @@ func (check *Checker) logosOwnedFuncRoot(pkg *Package, d LogosOwnedType, at pose
 		check.errorf(at, UnexportedName, "logos: owned factory object %s not exported by package %s", d.FactoryName, d.FactoryPath)
 		return nil, false
 	}
-	fn, ok := obj.(*Func)
-	if !ok {
-		check.errorf(at, BadDecl, "logos: owned factory object %s.%s is not a function", d.FactoryPath, d.FactoryName)
+	switch obj := obj.(type) {
+	case *Func:
+		if typ := obj.Type(); isValid(typ) {
+			return typ, true
+		}
+		check.errorf(at, BadDecl, "logos: owned factory function %s.%s has no signature", d.FactoryPath, d.FactoryName)
+		return nil, false
+	case *TypeName:
+		if n := asNamed(obj.Type()); n != nil && n.TypeParams().Len() != 0 {
+			check.errorf(at, BadDecl, "logos: owned factory type %s.%s is generic", d.FactoryPath, d.FactoryName)
+			return nil, false
+		}
+		if typ := obj.Type(); typ != nil && isValid(typ) {
+			return typ, true
+		}
+		check.errorf(at, BadDecl, "logos: owned factory type %s.%s has no type", d.FactoryPath, d.FactoryName)
 		return nil, false
 	}
-	if typ := fn.Type(); isValid(typ) {
-		return typ, true
-	}
-	check.errorf(at, BadDecl, "logos: owned factory function %s.%s has no signature", d.FactoryPath, d.FactoryName)
+	check.errorf(at, BadDecl, "logos: owned factory object %s.%s is not a function or type", d.FactoryPath, d.FactoryName)
 	return nil, false
 }
 
@@ -168,6 +181,9 @@ func (check *Checker) logosOwnedImport(path string, at poser) (*Package, bool) {
 	return pkg, true
 }
 
+// logosOwnedWalk follows path from root. An alias is no structural step:
+// whether a check keeps an alias, as for one imported from export data,
+// must not change where a path leads, so each step sees through it.
 func (check *Checker) logosOwnedWalk(root Type, path []LogosOwnedStep, at poser) (Type, bool) {
 	if root == nil || !isValid(root) {
 		check.error(at, BadDecl, "logos: owned path has no valid root")
@@ -175,17 +191,15 @@ func (check *Checker) logosOwnedWalk(root Type, path []LogosOwnedStep, at poser)
 	}
 	t := root
 	for i, s := range path {
+		t = Unalias(t)
 		switch s.Kind {
 		case LogosOwnedUnderlying:
-			switch u := t.(type) {
-			case *Named:
-				t = u.Underlying()
-			case *Alias:
-				t = unalias(u)
-			default:
+			u, ok := t.(*Named)
+			if !ok {
 				check.errorf(at, MismatchedTypes, "logos: owned path step %d needs a named type for underlying, have %s", i, t)
 				return nil, false
 			}
+			t = u.Underlying()
 		case LogosOwnedMapKey:
 			m, ok := t.(*Map)
 			if !ok {

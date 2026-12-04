@@ -88,7 +88,7 @@ func TestTwinNilAnyHolder(t *testing.T) {
 	// Decode rejects the unknown struct layout before its field walk.
 	// Call the dynamic field decoder directly to exercise its nil guard.
 	off := 0
-	if err := DecNonStruct[any]([]byte{1}, LittleEndian, &off, &rec.V); err == nil {
+	if err := DecLeaf[any]([]byte{1}, LittleEndian, &off, &rec.V); err == nil {
 		t.Fatal("nil any field decoder: got nil error")
 	}
 	if off != 0 {

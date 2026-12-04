@@ -1207,19 +1207,31 @@ The condition MUST end at the `{` that opens the branch, so a name or `true` bef
 
 Inside a comptime generic its value MUST be taken per instantiation, and a condition built from it with `!`, `&&`, `||`, `==`, `!=` and constants MUST NOT fail `[comptime::not_constant]`. [T-205]
 
+`comptime.IsArray[T]()` MUST be a constant `const if` condition, true when the underlying type of `T`, after removing transparent const-view and read-only-descendant wrappers, is an array. [T-205]
+
+`comptime.Len[T]()` is a compile-time constant, the length of that array type. `comptime.Elem[T]` is a type, the element type of that array type: the type of `v[i]` for a value `v` of type `T`. `comptime.Elem[T]` MAY occur in each type position inside the body of a comptime generic or a `const for` body, including a type argument, and MUST NOT occur in a function signature, so a comptime generic MAY walk an array of each length and element type, and an array of arrays or of structs, with no reflection. [T-205]
+
+While `T` is a type parameter, or the `f.Type` of a `const for` that is not checked per field, the compiler MUST take `comptime.Len[T]()` and `comptime.Elem[T]` per instantiation or per field, as it takes `comptime.SizeOf[T]()` and `f.Type`. Such a `comptime.Elem[T]` and such an `f.Type` are pending types. A type stays pending through each name and wrapper around it: parentheses, a `const` view, a local or package alias, and a defined type that names it. A `comptime.Elem` over a pending type MUST also wait for the instantiation or the field. When the compiler knows the array shape around a pending type, as in `[1]comptime.Elem[T]`, in `[1][2]comptime.Elem[T]`, or in `Wrap[comptime.Elem[T]]` for `type Wrap[E any] [1]E`, `comptime.Elem` over that shape MUST give its element, the pending type or the inner shape, and `comptime.Len` MUST give its length. The same applies through a local alias, a generic alias, or a defined type that names such a shape. `comptime.SizeOf`, `comptime.AlignOf`, `comptime.HasPointers`, and `comptime.HasUnexported` MUST also wait for the instantiation or the field when the storage of their type holds a pending type: as an array element, as a struct or tuple field, as the payload of an option, inside a `const` view, or in the storage of a defined type or a generic type instance, as in `struct{ X comptime.Elem[T] }`. A pointer, slice, map, channel, function, or interface that refers to a pending type does not make them wait, as in `struct{ P *comptime.Elem[T] }`. When the compiler knows the array shape, as in `[2]T`, `comptime.Len` MUST give that length while the element type is still a type parameter or a pending type. [T-205]
+
+A `const for` over `comptime.Fields[S]()` MUST also wait for the instantiation or the field when the storage of `S` holds a pending type, as for a local `type S struct{ X comptime.Elem[T] }` or for `comptime.Elem[T]` itself. The compiler then checks its body per field only in each instantiation, as it does for a `const for` over a type parameter. [T-205]
+
+When `T` is not an array type after those wrappers, `comptime.Len[T]()` and `comptime.Elem[T]` MUST fail with `[comptime::not_array]`. [T-205]
+
 `comptime.SizeOf[T]()`, `comptime.AlignOf[T]()`, and `comptime.HasPointers[T]()` are compile-time constants describing the size, alignment, and pointer-containing status of `T`.
 
 `comptime.HasUnexported[T]()` is a compile-time constant, true when the layout of `T` holds a source-declared unexported field, including a blank field, in a struct or array element at any depth, including inline option, tuple, const-view, and read-only-descendant wrappers. A zero-length array has no element storage. Slice, map, pointer, and interface elements are separate values with their own instantiations and do not count toward the container. [T-205]
 
 The three size, alignment, and pointer intrinsics MUST equal what `unsafe.Sizeof`, `unsafe.Alignof`, and the garbage collector pointer map give for the Go type that the lowering emits for `T` on the target. That holds for every LoGOs type form: an option that the lowering keeps bare or wraps, a const view, a tuple, a closed union, and any struct, array, or option that holds them. [T-205]
 
-A `const if` inside a comptime generic or a `const for` body MUST evaluate per instantiation or per field over `true`, `false`, constants, `comptime.IsStruct[X]()` with `X` a type argument, a type parameter or `f.Type`, the field facts `f.Name`, `f.Index`, `f.Exported` and `f.Tag.Get(k)` with a constant `k`, `comptime.IsInterface[X]()` over the same type forms, the type identity `comptime.TypeOf[X]() == comptime.TypeOf[Y]()`, and the connectives `!`, `&&`, `||`, `==`, `!=`. [T-205]
+A `const if` inside a comptime generic or a `const for` body MUST evaluate per instantiation or per field over `true`, `false`, constants, `comptime.IsStruct[X]()` with `X` a type argument, a type parameter, `f.Type`, or `comptime.Elem[Y]` over those forms, the field facts `f.Name`, `f.Index`, `f.Exported` and `f.Tag.Get(k)` with a constant `k`, `comptime.IsInterface[X]()` and `comptime.IsArray[X]()` over the same type forms, the type identity `comptime.TypeOf[X]() == comptime.TypeOf[Y]()`, and the connectives `!`, `&&`, `||`, `==`, `!=`. [T-205]
 
 Any other non-constant condition MUST fail with `[comptime::not_constant]`, including a condition on the `const for` index variable. [T-205]
 
 A `const for` in a dead `const if` branch MUST NOT fail with `[comptime::const_for_fields]`. [T-205]
 
-`comptime.Fields[T]()`, `f.Type` used as a value, `comptime.IsStruct[T]()`, `comptime.IsInterface[T]()`, `comptime.TypeOf[X]()`, and `comptime.Error(msg)` MUST be compile-time only. `val.[f]`, `f.Name`, and `f.Tag.Get(k)` inside a `const for` body expand to per-field code; outside the body they are scope or projection errors, not run-time uses. [T-205]
+A file MUST import `comptime` by its own name or by another package name, because each compile-time form is a selector on that name. A dot import of `comptime` MUST fail with `[comptime::dot_import]`. [T-205]
+
+`comptime.Fields[T]()`, `f.Type` used as a value, `comptime.IsStruct[T]()`, `comptime.IsArray[T]()`, `comptime.IsInterface[T]()`, `comptime.Len[T]()`, `comptime.Elem[T]`, `comptime.TypeOf[X]()`, and `comptime.Error(msg)` MUST be compile-time only. `val.[f]`, `f.Name`, and `f.Tag.Get(k)` inside a `const for` body expand to per-field code; outside the body they are scope or projection errors, not run-time uses. [T-205]
 
 Any run-time use of those compile-time-only forms MUST fail with `[comptime::runtime_use]`. A use of `val.[f]`, `f.Name`, or `f.Tag` outside a `const for` body fails with the scope or projection diagnostic. [T-205]
 

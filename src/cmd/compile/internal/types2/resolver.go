@@ -276,6 +276,9 @@ func (check *Checker) collectObjects() {
 						check.error(s.LocalPkgName, ImportCRenamed, `cannot rename import "C"`)
 						continue
 					}
+					if check.logosComptimeDotImport(path, s.LocalPkgName) { // logos M7-S2 hook: comptime intrinsics are reached through the package name.
+						continue
+					}
 				}
 
 				if name == "init" {

@@ -28,6 +28,21 @@ type LogosConstFor struct {
 	// Iterations holds the reachable iterations, indexed by field
 	// declaration index; nil for skipped fields.
 	Iterations []*Info
+	// pending is the type an unbound f.Type of this loop names; see
+	// pendingType.
+	pending *Named
+}
+
+// pendingType returns the type that the f.Type of this loop names while
+// no field is bound to it: a named interface of the comptime package,
+// made once per loop, so it behaves like any while introspection over
+// it, and over each type that stores it, waits for the field
+// (logosComptimePending).
+func (info *LogosConstFor) pendingType() *Named {
+	if info.pending == nil {
+		info.pending = NewNamed(NewTypeName(info.FieldVar.pos, logosComptimePkg, info.FieldVar.name+".Type", nil), logosComptimeAny.Underlying(), nil)
+	}
+	return info.pending
 }
 
 type LogosCopyContext struct {
@@ -167,13 +182,20 @@ func LogosCheckSwitchElem(pkg *Package, info *Info, ctx LogosCopyContext, shadow
 	mc.logosCopyFinish()
 }
 
+// LogosTypeBindings names, for a copy check, packages and types that the
+// copy text spells by reserved names. A type binding stands for a type
+// that has no source spelling in the copy's package.
 type LogosTypeBindings struct {
-	Pkgs map[string]*Package
+	Pkgs  map[string]*Package
+	Types map[string]Type
 }
 
 func (check *Checker) logosBindCopyTypes(bind LogosTypeBindings) {
 	for name, p := range bind.Pkgs {
 		check.scope.Insert(NewPkgName(nopos, check.pkg, name, p))
+	}
+	for name, t := range bind.Types {
+		check.scope.Insert(NewTypeName(nopos, check.pkg, name, t))
 	}
 }
 
@@ -257,8 +279,10 @@ func (check *Checker) logosConstForRange(s *syntax.ConstForStmt, info *LogosCons
 	if !isValid(targ) {
 		return false
 	}
-	if tp, ok := targ.(*TypeParam); ok {
-		_ = tp
+	// A target whose storage holds a pending comptime form has field
+	// types this check does not know yet, so its loop waits for the
+	// instantiation as a type parameter's loop does.
+	if _, ok := targ.(*TypeParam); ok || logosComptimeStoresPending(targ) {
 		info.Target = targ
 		info.Generic = true
 		return true
@@ -570,7 +594,7 @@ func (check *Checker) logosFieldTypeType(e *syntax.SelectorExpr, x *operand) boo
 		return true
 	}
 	x.mode_ = typexpr
-	x.typ_ = logosComptimeAny
+	x.typ_ = owner.pendingType()
 	return true
 }
 
@@ -682,7 +706,7 @@ func (check *Checker) logosFieldNarrowOr(info *LogosConstFor) Type {
 
 func (check *Checker) logosFieldProjType(info *LogosConstFor) Type {
 	if info.Struct == nil {
-		return logosComptimeAny
+		return info.pendingType()
 	}
 	var shared Type
 	for i := range info.Struct.NumFields() {

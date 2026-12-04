@@ -764,12 +764,36 @@ func (fl *fileLower) selectAccess(e *syntax.OptSelectExpr, native syntax.Expr, s
 	return native, suffix
 }
 
-type typeSpelling uint8
+// typeSpelling selects how a checked type is spelled. The lowered form is
+// plain Go seen from the file being lowered, or, with owner set, from the
+// package an owned request declares into: that package names its own
+// objects bare and every other package through the owned file's imports.
+// The copy form is LoGOs source for a const for copy of the file.
+type typeSpelling struct {
+	copy  bool
+	owner *types2.Package
+}
 
-const (
-	loweredTypeSpelling typeSpelling = iota
-	copyTypeSpelling
+var (
+	loweredTypeSpelling = typeSpelling{}
+	copyTypeSpelling    = typeSpelling{copy: true}
 )
+
+// spellingPkg returns the package whose source a spelling writes.
+func (fl *fileLower) spellingPkg(spelling typeSpelling) *types2.Package {
+	if spelling.owner != nil {
+		return spelling.owner
+	}
+	return fl.pkg.tpkg
+}
+
+// spellingQualifier names package p in the source a spelling writes.
+func (fl *fileLower) spellingQualifier(spelling typeSpelling, p *types2.Package) string {
+	if spelling.owner != nil {
+		return ownedOwnerImport(spelling.owner.Path(), p.Path())
+	}
+	return fl.synthQualifier(p)
+}
 
 func (fl *fileLower) spellLowered(t types2.Type) (string, bool) {
 	return fl.spellTypeAs(t, loweredTypeSpelling)
@@ -780,19 +804,24 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 		return "", false
 	}
 	shape := t
-	if spelling == loweredTypeSpelling {
+	if !spelling.copy {
 		shape = types2.Unalias(t)
 		_, named := shape.(*types2.Named)
 		if o := fl.asOption(t); o != nil && !named {
 			if types2.LogosOptionIsBare(o.Elem) {
-				return fl.spellLowered(o.Elem)
+				return fl.spellTypeAs(o.Elem, spelling)
 			}
-			inner, ok := fl.spellLowered(o.Elem)
+			inner, ok := fl.spellTypeAs(o.Elem, spelling)
 			if !ok {
 				return "", false
 			}
-			fl.needRT = true
-			return rtAlias + ".Option[" + inner + "]", true
+			rt := rtAlias
+			if spelling.owner != nil {
+				rt = ownedOwnerImport(spelling.owner.Path(), rtImportPath)
+			} else {
+				fl.needRT = true
+			}
+			return rt + ".Option[" + inner + "]", true
 		}
 	}
 	switch c := shape.(type) {
@@ -804,7 +833,7 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 		return "((" + inner + ")?)", true
 	case *types2.ConstView:
 		inner, ok := fl.spellTypeAs(c.Elem, spelling)
-		if !ok || spelling == loweredTypeSpelling {
+		if !ok || !spelling.copy {
 			return inner, ok
 		}
 		return "(const " + inner + ")", true
@@ -813,18 +842,18 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 	case *types2.Named:
 		if c.TypeArgs().Len() != 0 {
 			s, ok := fl.spellInstance(c.Obj(), c.TypeArgs(), spelling)
-			if ok || spelling == copyTypeSpelling {
+			if ok || spelling.copy {
 				return s, ok
 			}
 		}
-		return fl.spellType(t)
+		return fl.spellTypeFrom(t, spelling)
 	case *types2.Alias:
 		if c.TypeArgs().Len() != 0 {
 			return fl.spellInstance(c.Obj(), c.TypeArgs(), spelling)
 		}
-		return fl.spellType(t)
+		return fl.spellTypeFrom(t, spelling)
 	case *types2.Basic, *types2.TypeParam:
-		return fl.spellType(t)
+		return fl.spellTypeFrom(t, spelling)
 	case *types2.Pointer:
 		e, ok := fl.spellTypeAs(c.Elem(), spelling)
 		if !ok {
@@ -872,7 +901,7 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 	case *types2.Signature:
 		return fl.spellSignature(c, spelling)
 	case *types2.LogosTuple:
-		if spelling == copyTypeSpelling {
+		if spelling.copy {
 			return fl.spellCopyTuple(c)
 		}
 		if st, ok := c.Underlying().(*types2.Struct); ok {
@@ -889,12 +918,13 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 }
 
 func (fl *fileLower) spellInstance(name *types2.TypeName, args *types2.TypeList, spelling typeSpelling) (string, bool) {
-	if !spellableObject(name, fl.pkg.tpkg) {
+	self := fl.spellingPkg(spelling)
+	if !spellableObject(name, self) {
 		return "", false
 	}
 	var b strings.Builder
-	if pkg := name.Pkg(); pkg != nil && pkg != fl.pkg.tpkg {
-		b.WriteString(fl.synthQualifier(pkg))
+	if pkg := name.Pkg(); pkg != nil && pkg != self {
+		b.WriteString(fl.spellingQualifier(spelling, pkg))
 		b.WriteByte('.')
 	}
 	b.WriteString(name.Name())
@@ -1004,7 +1034,7 @@ func (fl *fileLower) spellStruct(st *types2.Struct, spelling typeSpelling) (stri
 			b.WriteString("; ")
 		}
 		f := st.Field(i)
-		if !f.Exported() && f.Pkg() != fl.pkg.tpkg {
+		if !f.Exported() && f.Pkg() != fl.spellingPkg(spelling) {
 			return "", false
 		}
 		t, ok := fl.spellTypeAs(f.Type(), spelling)
@@ -1027,7 +1057,7 @@ func (fl *fileLower) spellStruct(st *types2.Struct, spelling typeSpelling) (stri
 
 func (fl *fileLower) spellInterface(it *types2.Interface, spelling typeSpelling) (string, bool) {
 	if it.NumExplicitMethods() == 0 && it.NumEmbeddeds() == 0 {
-		return fl.spellType(it)
+		return fl.spellTypeFrom(it, spelling)
 	}
 	var b strings.Builder
 	b.WriteString("interface{ ")
@@ -1036,7 +1066,7 @@ func (fl *fileLower) spellInterface(it *types2.Interface, spelling typeSpelling)
 	// ride in through the embedding spelled by the second loop.
 	for i := range it.NumExplicitMethods() {
 		m := it.ExplicitMethod(i)
-		if !m.Exported() && m.Pkg() != fl.pkg.tpkg {
+		if !m.Exported() && m.Pkg() != fl.spellingPkg(spelling) {
 			return "", false
 		}
 		sig, ok := types2.Unalias(m.Type()).(*types2.Signature)
