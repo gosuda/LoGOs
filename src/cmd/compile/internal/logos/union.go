@@ -360,6 +360,13 @@ func (fl *fileLower) flushTypeImports() {
 			ejectTexts = append(ejectTexts, string(sp.text))
 		}
 	}
+	for _, r := range fl.regions {
+		for _, sp := range r.splices {
+			if len(sp.text) > 0 {
+				ejectTexts = append(ejectTexts, sp.text)
+			}
+		}
+	}
 	aliasInEject := func(alias string) bool {
 		for _, text := range ejectTexts {
 			if containsIdent(text, alias) {

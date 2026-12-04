@@ -281,6 +281,7 @@ type fileLower struct {
 	importsPendingGeneratedUse []*syntax.ImportDecl
 	genImportsPendingNativeUse []*syntax.ImportDecl
 	ejectSites                 map[syntax.Node]bool
+	cfElems                    map[string]*cfElemBridge
 	ctRuntimeUnsafe            bool // the ejected text imports unsafe for a comptime run-time body
 	// Option lowering state: optMemo pins one lowering per shared
 	// `T?` type node, narrowDone pins rewritten narrowed reads,
@@ -1006,6 +1007,7 @@ func (fl *fileLower) lowerFile() {
 	fl.remapRegions()
 	fl.finishConstMapEjectText()
 	fl.desugarCtTupleCalls() // tuple-argument comptime calls to statement temporaries, last: ejected text already holds the original shape and no later pass disturbs the anchors.
+	fl.registerCfElems()     // comptime.Elem placeholders to owned-type descriptors, after every pass that may rebuild their nodes.
 }
 
 // genImports tracks synthesized and reused imports for one file being lowered.

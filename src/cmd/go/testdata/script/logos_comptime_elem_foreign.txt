@@ -1,0 +1,151 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+cp ../want.txt $WORK/want.txt
+
+# An exported array type of another package may keep its element type
+# unexported. A const for over a local struct that holds such an array
+# names the element with comptime.Elem[f.Type] in each type position, and
+# the program builds and runs (SPEC 2.5, T-205).
+logos run .
+cmp stdout $WORK/want.txt
+
+# Ejected source never names the unexported element type: it names an
+# alias that a generated file declares in the defining package, and a
+# file that does not import that package gets the import it needs.
+logos eject -o out
+exists out/main.go
+exists out/viamid.go
+! grep 'hidden|cell' out/main.go
+! grep 'hidden|cell' out/viamid.go
+grep 'LogosOwned_' out/viamid.go
+
+cd out
+go run .
+cmp stdout $WORK/want.txt
+# SPEC 0.3: ejected output builds with upstream go1.27.2 from $UPROOT1272.
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+go vet ./...
+exec $GOROOT/bin/gofmt -l .
+! stdout .
+
+-- want.txt --
+V 2 2 two one 1 two
+  A 1
+  B one
+G grid 6 3
+M 2 two
+-- m/go.mod --
+module example.com/elemforeign
+
+go 1.27
+
+-- m/foreign/foreign.lgo --
+package foreign
+
+type cell struct {
+	N int
+}
+
+type row [3]cell
+
+type hidden struct {
+	A int
+	B string
+	c bool
+}
+
+type Values [2]hidden
+
+type Grid [2]row
+
+func Make() Values {
+	return Values{{A: 1, B: "one", c: true}, {A: 2, B: "two"}}
+}
+
+func MakeGrid() Grid {
+	return Grid{{{1}, {2}, {3}}, {{4}, {5}, {6}}}
+}
+
+-- m/mid/mid.lgo --
+package mid
+
+import "example.com/elemforeign/foreign"
+
+type Values = foreign.Values
+
+func Make() Values {
+	return foreign.Make()
+}
+
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type holder struct {
+	V foreign.Values
+	G foreign.Grid
+}
+
+func first[T any](s []T) T {
+	return s[0]
+}
+
+func main() {
+	h := holder{V: foreign.Make(), G: foreign.MakeGrid()}
+	const for _, f := range comptime.Fields[holder]() {
+		const if comptime.IsArray[comptime.Elem[f.Type]]() {
+			var c comptime.Elem[comptime.Elem[f.Type]]
+			c = h.[f][1][2]
+			fmt.Println(f.Name, "grid", c.N, comptime.Len[comptime.Elem[f.Type]]())
+		} else {
+			var x comptime.Elem[f.Type]
+			x = h.[f][1]
+			s := make([]comptime.Elem[f.Type], 0, 2)
+			s = append(s, h.[f][0], x)
+			lit := []comptime.Elem[f.Type]{h.[f][1]}
+			get := func(e comptime.Elem[f.Type]) string { return e.B }
+			conv := comptime.Elem[f.Type](h.[f][0])
+			var p *comptime.Elem[f.Type] = &s[1]
+			fmt.Println(f.Name, x.A, len(s), get(lit[0]), first[comptime.Elem[f.Type]](s).B, conv.A, p.B)
+			const for _, g := range comptime.Fields[comptime.Elem[f.Type]]() {
+				fmt.Println(" ", g.Name, h.[f][0].[g])
+			}
+		}
+	}
+	viaMid()
+}
+
+-- m/viamid.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/mid"
+)
+
+type midHolder struct {
+	M mid.Values
+}
+
+func viaMid() {
+	h := midHolder{M: mid.Make()}
+	const for _, f := range comptime.Fields[midHolder]() {
+		var x comptime.Elem[f.Type]
+		x = h.[f][1]
+		fmt.Println(f.Name, x.A, x.B)
+	}
+}

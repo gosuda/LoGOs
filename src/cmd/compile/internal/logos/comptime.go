@@ -346,10 +346,11 @@ func (fl *fileLower) cfIsGeneric(obj *types2.Func) bool {
 }
 
 func (fl *fileLower) cfRuntimeBindings() types2.LogosTypeBindings {
-	if !fl.needReflect {
-		return types2.LogosTypeBindings{}
+	bind := types2.LogosTypeBindings{Types: fl.cfElemTypes()}
+	if fl.needReflect {
+		bind.Pkgs = map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}
 	}
-	return types2.LogosTypeBindings{Pkgs: map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}}
+	return bind
 }
 
 func (fl *fileLower) cfImportQualifier(path string, pos syntax.Pos) (string, bool) {

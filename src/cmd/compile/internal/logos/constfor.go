@@ -270,6 +270,7 @@ func (fl *fileLower) unrollConstFor(cf *syntax.ConstForStmt, info *types2.LogosC
 		active := cfPushField(nil, info, fd)
 		text := fl.expandLevel(cf.Body, active, bodySrc, 0, &cfMapper{start: bodyOff}, run, info.Iterations[fd.index])
 		stmts, region := fl.reparseTopCopy(text, cf, fctx)
+		fl.ejectCfElems(stmts)
 		pairs := fl.pairNestedSiteKeys(cf, info, fd.index, stmts)
 		fl.hoistNestedLocalTypes(cf, info, fd.index, stmts, pairs)
 		out = append(out, stmts...)
@@ -1543,12 +1544,17 @@ func (c *cfLeaf) subCall(n *syntax.CallExpr) bool {
 }
 
 // subComptimeElem spells a comptime.Elem type form as the element type
-// that the iteration resolved. It reports whether n was such a form.
+// that the iteration resolved, or as a bridge placeholder when that
+// element has no source spelling here. It reports whether n was such a
+// form.
 func (c *cfLeaf) subComptimeElem(n *syntax.IndexExpr) bool {
 	if !cfComptimeElem(n, c.run.info) {
 		return false
 	}
 	spelled, ok := c.fl.spellTypeAs(c.run.info.TypeOf(n), copyTypeSpelling)
+	if !ok {
+		spelled, ok = c.fl.cfBridgeElem(n, c.run.info)
+	}
 	if !ok {
 		base.Fatalf("logos: cannot spell comptime.Elem type at %s", n.Pos().String())
 	}

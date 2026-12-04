@@ -167,13 +167,20 @@ func LogosCheckSwitchElem(pkg *Package, info *Info, ctx LogosCopyContext, shadow
 	mc.logosCopyFinish()
 }
 
+// LogosTypeBindings names, for a copy check, packages and types that the
+// copy text spells by reserved names. A type binding stands for a type
+// that has no source spelling in the copy's package.
 type LogosTypeBindings struct {
-	Pkgs map[string]*Package
+	Pkgs  map[string]*Package
+	Types map[string]Type
 }
 
 func (check *Checker) logosBindCopyTypes(bind LogosTypeBindings) {
 	for name, p := range bind.Pkgs {
 		check.scope.Insert(NewPkgName(nopos, check.pkg, name, p))
+	}
+	for name, t := range bind.Types {
+		check.scope.Insert(NewTypeName(nopos, check.pkg, name, t))
 	}
 }
 
