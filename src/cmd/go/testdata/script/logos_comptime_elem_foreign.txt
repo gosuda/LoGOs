@@ -39,6 +39,24 @@ go vet ./...
 exec $GOROOT/bin/gofmt -l .
 ! stdout .
 
+# The ejected alias lives in the package that defines the element, and
+# that package cannot name a type of the consumer package. An element that
+# holds a consumer type, as a type argument or as the type of an
+# unexported field, runs natively, and eject reports it at the
+# comptime.Elem form without writing output.
+cd ../../local
+logos run .
+stdout '^B \{\{3\}\}$'
+! logos eject -o out
+stderr '^\./local\.lgo:19:22: logos: cannot name comptime\.Elem type example\.com/elemlocal/foreign\.box\[main\.mine\] in package main$'
+! exists out
+cd ../pairs
+logos run .
+stdout '^P \{\{4\}\}$'
+! logos eject -o out
+stderr '^\./pairs\.lgo:19:22: logos: cannot name comptime\.Elem type struct\{v main\.mine\} in package main$'
+! exists out
+
 -- want.txt --
 V 2 2 two one 1 two
   A 1
@@ -283,5 +301,81 @@ func anon() {
 		x = h.[f][1]
 		s := []comptime.Elem[f.Type]{h.[f][0], x}
 		fmt.Println(f.Name, "anon", x, len(s), s[0])
+	}
+}
+
+-- local/go.mod --
+module example.com/elemlocal
+
+go 1.27
+
+-- local/foreign/foreign.lgo --
+package foreign
+
+type box[T any] struct {
+	V T
+}
+
+type Boxes[T any] [2]box[T]
+
+-- local/local.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemlocal/foreign"
+)
+
+type mine struct{ N int }
+
+type holder struct {
+	B foreign.Boxes[mine]
+}
+
+func main() {
+	h := holder{B: foreign.Boxes[mine]{{}, {mine{3}}}}
+	const for _, f := range comptime.Fields[holder]() {
+		var e comptime.Elem[f.Type] = h.[f][1]
+		fmt.Println(f.Name, e)
+	}
+}
+
+-- pairs/go.mod --
+module example.com/elempairs
+
+go 1.27
+
+-- pairs/foreign/foreign.lgo --
+package foreign
+
+type Pairs[T any] [2]struct{ v T }
+
+func MakePairs[T any](v T) Pairs[T] {
+	return Pairs[T]{{v}, {v}}
+}
+
+-- pairs/pairs.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elempairs/foreign"
+)
+
+type mine struct{ N int }
+
+type holder struct {
+	P foreign.Pairs[mine]
+}
+
+func main() {
+	h := holder{P: foreign.MakePairs(mine{4})}
+	const for _, f := range comptime.Fields[holder]() {
+		var e comptime.Elem[f.Type] = h.[f][1]
+		fmt.Println(f.Name, e)
 	}
 }
