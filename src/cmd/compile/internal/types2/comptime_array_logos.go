@@ -21,13 +21,13 @@ import (
 // array under those wrappers.
 func logosComptimeArray(t Type) *Array {
 	for {
-		switch u := Unalias(t).(type) {
+		switch u := Unalias(t).Underlying().(type) {
 		case *ConstView:
 			t = u.Elem
 		case *ReadonlyDescendants:
 			t = u.Elem
 		default:
-			a, _ := t.Underlying().(*Array)
+			a, _ := u.(*Array)
 			return a
 		}
 	}

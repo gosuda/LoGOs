@@ -188,3 +188,16 @@ func arrayShapeLayout[T any]() int {
 var _ = arrayProjectShape[[2][4]int8]()
 var _ = arrayProjectLayout[[3]int]()
 var _ = arrayShapeLayout[[3]int]()
+
+type Frozen const [2]int
+
+func arrayDefinedView[T any]() int {
+	const if !comptime.IsArray[Frozen]() {
+		var _ int = "a defined const view of an array is an array"
+	}
+	var b [comptime.Len[Frozen]()]comptime.Elem[Frozen]
+	var _ [2]int = b
+	return len(b)
+}
+
+var _ = arrayDefinedView[int]()
