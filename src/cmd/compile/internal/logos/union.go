@@ -351,6 +351,7 @@ func (fl *fileLower) flushTypeImports() {
 		return
 	}
 	nativeUsed := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	var ejectTexts []string
 	if fl.constText != "" {
 		ejectTexts = append(ejectTexts, fl.constText)
@@ -392,7 +393,8 @@ func (fl *fileLower) flushTypeImports() {
 		if existing, ok := fl.existingImportName(p); ok && existing == q {
 			continue
 		}
-		if !nativeUsed[q] && !aliasInEject(q) {
+		ejectUsed := nativeUsed[q] || aliasInEject(q)
+		if !ejectUsed && !witnessUsed[q] {
 			continue
 		}
 		imp := at(&syntax.ImportDecl{
@@ -400,10 +402,12 @@ func (fl *fileLower) flushTypeImports() {
 			Path:         litOf(pos, fmt.Sprintf("%q", p), syntax.StringLit),
 		}, pos)
 		decls = append(decls, imp)
-		if !nativeUsed[q] {
+		if !nativeUsed[q] && !witnessUsed[q] {
 			fl.genImportsPendingNativeUse = append(fl.genImportsPendingNativeUse, imp)
 		}
-		text += "\n\nimport " + q + " " + fmt.Sprintf("%q", p)
+		if ejectUsed {
+			text += "\n\nimport " + q + " " + fmt.Sprintf("%q", p)
+		}
 	}
 	if len(decls) > 0 {
 		fl.file.DeclList = append(decls, fl.file.DeclList...)

@@ -242,6 +242,47 @@ func TestLogosOwnedMalformedDescriptor(t *testing.T) {
 	}
 }
 
+func TestLogosOwnedTypeRoot(t *testing.T) {
+	def := NewPackage("example.com/def", "def")
+	secretObj := NewTypeName(nopos, def, "secret", nil)
+	secret := NewNamed(secretObj, Typ[Int], nil)
+	def.Scope().Insert(secretObj)
+	valuesObj := NewTypeName(nopos, def, "Values", nil)
+	NewNamed(valuesObj, NewArray(secret, 2), nil)
+	def.Scope().Insert(valuesObj)
+	genObj := NewTypeName(nopos, def, "Gen", nil)
+	gen := NewNamed(genObj, nil, nil)
+	gen.SetTypeParams([]*TypeParam{NewTypeParam(NewTypeName(nopos, def, "T", nil), Universe.Lookup("any").Type())})
+	gen.SetUnderlying(NewArray(secret, 2))
+	def.Scope().Insert(genObj)
+	def.Scope().Insert(NewVar(nopos, def, "Count", NewArray(secret, 2)))
+	imp := &logosOwnedTestImporter{pkgs: map[string]*Package{"example.com/def": def}}
+
+	f := logosOwnedParseFile(t, "p.go", "package p\nvar _ T\nvar _ U\nvar _ V\n")
+	root := logosOwnedVarType(t, f, 0)
+	generic := logosOwnedVarType(t, f, 1)
+	variable := logosOwnedVarType(t, f, 2)
+	elem := []LogosOwnedStep{{Kind: LogosOwnedUnderlying}, {Kind: LogosOwnedArrayElem}}
+	reg := map[syntax.Expr]LogosOwnedType{
+		root:     LogosOwnedFactory("example.com/def", "Values", elem...),
+		generic:  LogosOwnedFactory("example.com/def", "Gen", elem...),
+		variable: LogosOwnedFactory("example.com/def", "Count", elem[1:]...),
+	}
+	var msgs []string
+	check := logosOwnedChecker(reg, imp, &msgs)
+	if got, ok := check.logosOwnedTypeOf(root); !ok || got != secret {
+		t.Fatalf("exported type root must reach its unexported element: got %v, %v", got, ok)
+	}
+	for _, node := range []syntax.Expr{generic, variable} {
+		if got, ok := check.logosOwnedTypeOf(node); !ok || got != Typ[Invalid] {
+			t.Fatalf("generic type or variable root must fail closed: got %v, %v", got, ok)
+		}
+	}
+	if len(msgs) != 2 {
+		t.Fatalf("expected 2 diagnostics, got %d: %q", len(msgs), msgs)
+	}
+}
+
 func TestLogosOwnedFactoryEndToEnd(t *testing.T) {
 	facSrc := "package fac\ntype secret struct{ n int }\nfunc Make() map[string]secret { return nil }\nfunc Box[T any](v T) map[string]T { return nil }\n"
 	mainSrc := "package main\nimport \"example.com/fac\"\nvar _ = fac.Make()\nvar _ = fac.Box(1)\n"

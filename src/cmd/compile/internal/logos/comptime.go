@@ -204,6 +204,7 @@ func (fl *fileLower) endComptime() {
 
 func (fl *fileLower) cfDemoteErasedImports() {
 	used := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	var textUsed map[string]bool
 	if fl.ejectSites != nil {
 		textUsed = fl.cfNamesInUse(fl.ejectSites)
@@ -217,8 +218,8 @@ func (fl *fileLower) cfDemoteErasedImports() {
 		if !ok {
 			continue
 		}
-		if used[local] {
-			if textUsed != nil && !textUsed[local] {
+		if used[local] || witnessUsed[local] {
+			if textUsed != nil && !textUsed[local] || !used[local] && base.LogosEject != "" {
 				fl.ejectBlankImport(imp)
 			}
 			continue
@@ -244,9 +245,10 @@ func (fl *fileLower) cfDemoteImport(imp *syntax.ImportDecl, path string) {
 
 func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 	used := fl.cfNamesInUse(nil)
+	witnessUsed := fl.cfWitnessNames()
 	for _, imp := range fl.importsPendingGeneratedUse {
 		local, ok := fl.cfImportLocalName(imp)
-		if !ok || used[local] {
+		if !ok || used[local] || witnessUsed[local] {
 			continue
 		}
 		path, _ := strconv.Unquote(imp.Path.Value)
@@ -255,7 +257,7 @@ func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 	fl.importsPendingGeneratedUse = nil
 	ejectOnly := make(map[syntax.Decl]bool)
 	for _, imp := range fl.genImportsPendingNativeUse {
-		if !used[imp.LocalPkgName.Value] {
+		if !used[imp.LocalPkgName.Value] && !witnessUsed[imp.LocalPkgName.Value] {
 			ejectOnly[imp] = true
 		}
 	}

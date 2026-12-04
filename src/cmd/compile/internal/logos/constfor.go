@@ -1551,12 +1551,14 @@ func (c *cfLeaf) subComptimeElem(n *syntax.IndexExpr) bool {
 	if !cfComptimeElem(n, c.run.info) {
 		return false
 	}
-	spelled, ok := c.fl.spellTypeAs(c.run.info.TypeOf(n), copyTypeSpelling)
+	typ := c.run.info.TypeOf(n)
+	spelled, ok := c.fl.spellTypeAs(typ, copyTypeSpelling)
 	if !ok {
 		spelled, ok = c.fl.cfBridgeElem(n, c.run.info)
 	}
 	if !ok {
-		base.Fatalf("logos: cannot spell comptime.Elem type at %s", n.Pos().String())
+		base.Errorf("%s: logos: cannot name comptime.Elem type %s in package %s", n.Pos().String(), typ, c.fl.pkg.tpkg.Path())
+		base.ExitIfErrors()
 	}
 	s, e := c.at(n)
 	c.add(s, e, spelled)

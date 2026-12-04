@@ -18,8 +18,9 @@ cmp stdout $WORK/want.txt
 logos eject -o out
 exists out/main.go
 exists out/viamid.go
-! grep 'hidden|cell' out/main.go
-! grep 'hidden|cell' out/viamid.go
+! grep 'hidden|cell|box\[' out/main.go
+! grep 'hidden|cell|box\[' out/viamid.go
+! grep 'hidden|cell|box\[' out/shapes.go
 grep 'LogosOwned_' out/viamid.go
 
 cd out
@@ -40,6 +41,11 @@ V 2 2 two one 1 two
   B one
 G grid 6 3
 M 2 two
+P {4}
+A 2 {2 two false}
+B 2 {4}
+L {1 one true}
+F {2 two false}
 -- m/go.mod --
 module example.com/elemforeign
 
@@ -64,6 +70,16 @@ type Values [2]hidden
 
 type Grid [2]row
 
+type box[T any] struct {
+	V T
+}
+
+type Boxes[T any] [2]box[T]
+
+func MakeBoxes() Boxes[int] {
+	return Boxes[int]{{3}, {4}}
+}
+
 func Make() Values {
 	return Values{{A: 1, B: "one", c: true}, {A: 2, B: "two"}}
 }
@@ -81,6 +97,12 @@ type Values = foreign.Values
 
 func Make() Values {
 	return foreign.Make()
+}
+
+type IntBoxes = foreign.Boxes[int]
+
+func MakeBoxes() IntBoxes {
+	return foreign.MakeBoxes()
 }
 
 -- m/main.lgo --
@@ -125,6 +147,7 @@ func main() {
 		}
 	}
 	viaMid()
+	shapes()
 }
 
 -- m/viamid.lgo --
@@ -139,13 +162,65 @@ import (
 
 type midHolder struct {
 	M mid.Values
+	P mid.IntBoxes
 }
 
 func viaMid() {
-	h := midHolder{M: mid.Make()}
+	h := midHolder{M: mid.Make(), P: mid.MakeBoxes()}
 	const for _, f := range comptime.Fields[midHolder]() {
-		var x comptime.Elem[f.Type]
-		x = h.[f][1]
-		fmt.Println(f.Name, x.A, x.B)
+		const if f.Name == "M" {
+			var x comptime.Elem[f.Type]
+			x = h.[f][1]
+			fmt.Println(f.Name, x.A, x.B)
+		} else {
+			var b comptime.Elem[f.Type]
+			b = h.[f][1]
+			fmt.Println(f.Name, b)
+		}
+	}
+}
+
+-- m/shapes.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/elemforeign/foreign"
+)
+
+type arrays struct {
+	A foreign.Values
+	B foreign.Boxes[int]
+}
+
+type localValues foreign.Values
+
+type localHolder struct {
+	L localValues
+}
+
+func shapes() {
+	a := arrays{A: foreign.Make(), B: foreign.MakeBoxes()}
+	const for _, f := range comptime.Fields[arrays]() {
+		var b [comptime.Len[f.Type]()]comptime.Elem[f.Type]
+		b = a.[f]
+		var e comptime.Elem[f.Type] = b[1]
+		fmt.Println(f.Name, len(b), e)
+	}
+	l := localHolder{L: localValues(foreign.Make())}
+	const for _, f := range comptime.Fields[localHolder]() {
+		var e comptime.Elem[f.Type] = l.[f][0]
+		fmt.Println(f.Name, e)
+	}
+	type fnValues foreign.Values
+	type fnHolder struct {
+		F fnValues
+	}
+	fh := fnHolder{F: fnValues(foreign.Make())}
+	const for _, f := range comptime.Fields[fnHolder]() {
+		var e comptime.Elem[f.Type] = fh.[f][1]
+		fmt.Println(f.Name, e)
 	}
 }

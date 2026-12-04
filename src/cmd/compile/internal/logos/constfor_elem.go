@@ -71,7 +71,7 @@ func (fl *fileLower) cfElemDesc(n *syntax.IndexExpr, info *types2.Info) (types2.
 
 // cfElemRoot names the container type t for the native check: an exported
 // type of another package by its object, any other spellable type by a
-// witness type expression.
+// witness nil pointer to it, since a witness is a value.
 func (fl *fileLower) cfElemRoot(pos syntax.Pos, t types2.Type) (types2.LogosOwnedType, bool) {
 	if named, ok := t.(*types2.Named); ok && named.TypeArgs().Len() == 0 {
 		obj := named.Obj()
@@ -83,11 +83,11 @@ func (fl *fileLower) cfElemRoot(pos syntax.Pos, t types2.Type) (types2.LogosOwne
 	if !ok {
 		return types2.LogosOwnedType{}, false
 	}
-	witness, ok := typeExprAt(spelled, pos)
+	witness, ok := parseExprAt("(*"+spelled+")(nil)", pos)
 	if !ok {
 		return types2.LogosOwnedType{}, false
 	}
-	return types2.LogosOwnedWitness(witness), true
+	return types2.LogosOwnedWitness(witness, types2.LogosOwnedStep{Kind: types2.LogosOwnedPointerElem}), true
 }
 
 // cfArrayElemDesc extends desc, which reaches t, to the element of the
@@ -198,18 +198,50 @@ func (fl *fileLower) ejectCfElems(roots []syntax.Stmt) {
 	}
 }
 
-// registerCfElems binds every placeholder left in the lowered file to its
-// owned-type descriptor for the native check.
-func (fl *fileLower) registerCfElems() {
+// eachCfElem calls f for every placeholder left in the lowered file.
+func (fl *fileLower) eachCfElem(f func(*syntax.Name, *cfElemBridge)) {
 	if len(fl.cfElems) == 0 {
 		return
 	}
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		if name, ok := n.(*syntax.Name); ok {
 			if b := fl.cfElems[name.Value]; b != nil {
-				RegisterOwnedNode(name, b.desc)
+				f(name, b)
 			}
 		}
 		return true
 	})
+}
+
+// registerCfElems binds every placeholder left in the lowered file to its
+// owned-type descriptor for the native check.
+func (fl *fileLower) registerCfElems() {
+	fl.eachCfElem(func(name *syntax.Name, b *cfElemBridge) {
+		RegisterOwnedNode(name, b.desc)
+	})
+}
+
+// cfWitnessNames returns the package qualifiers that the witnesses of the
+// placeholders left in the lowered file spell. The native check evaluates
+// those witnesses, so their imports stay in the native file; the ejected
+// text names aliases instead and needs none of them.
+func (fl *fileLower) cfWitnessNames() map[string]bool {
+	var used map[string]bool
+	fl.eachCfElem(func(_ *syntax.Name, b *cfElemBridge) {
+		if b.desc.Witness == nil {
+			return
+		}
+		syntax.Inspect(b.desc.Witness, func(n syntax.Node) bool {
+			if sel, ok := n.(*syntax.SelectorExpr); ok {
+				if x, ok := sel.X.(*syntax.Name); ok {
+					if used == nil {
+						used = make(map[string]bool)
+					}
+					used[x.Value] = true
+				}
+			}
+			return true
+		})
+	})
+	return used
 }
