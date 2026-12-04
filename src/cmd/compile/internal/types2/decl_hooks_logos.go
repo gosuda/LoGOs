@@ -9,14 +9,32 @@ import (
 	. "internal/types/errors"
 )
 
-func (check *Checker) logosMarkPendingAlias(obj *TypeName, tdecl *syntax.TypeDecl, generic bool) {
-	if generic || !check.logosComptimeTypePending(tdecl.Type) {
+// logosMarkPendingNamed records a local alias or defined type whose
+// right-hand side is still pending at declaration, so introspection
+// over it waits for instantiation. A right-hand side that is itself
+// pending, such as comptime.Elem[T], marks the name in logosElemAlias:
+// predicates and layout calls over it defer. A right-hand side that
+// is a known array shape whose element is still pending, such as
+// [1]comptime.Elem[T], marks the name in logosPendingArray instead:
+// only comptime.Elem over it defers, while IsArray and Len still
+// fold the known shape. Names with their own type parameters stay
+// unmarked and concrete names keep resolving eagerly.
+func (check *Checker) logosMarkPendingNamed(obj *TypeName, tdecl *syntax.TypeDecl, generic bool) {
+	if generic {
 		return
 	}
-	if check.logosElemAlias == nil {
-		check.logosElemAlias = make(map[*TypeName]bool)
+	if check.logosComptimeTypePending(tdecl.Type) {
+		if check.logosElemAlias == nil {
+			check.logosElemAlias = make(map[*TypeName]bool)
+		}
+		check.logosElemAlias[obj] = true
 	}
-	check.logosElemAlias[obj] = true
+	if check.logosComptimeArrayElemPending(tdecl.Type) {
+		if check.logosPendingArray == nil {
+			check.logosPendingArray = make(map[*TypeName]bool)
+		}
+		check.logosPendingArray[obj] = true
+	}
 }
 
 func (check *Checker) logosDeclScheduleVarExports(obj *Var, lhs []*Var) {

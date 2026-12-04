@@ -101,6 +101,28 @@ func constElemName[T any]() string {
 	return fmt.Sprintf("%T", e)
 }
 
+func projElemName[T any]() string {
+	var e comptime.Elem[comptime.Elem[[1]comptime.Elem[T]]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projAliasName[T any]() string {
+	type P = [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[P]]
+	return fmt.Sprintf("%T", e)
+}
+
+func projAliasLen[T any]() int {
+	type P = [1]comptime.Elem[T]
+	return comptime.Len[P]()
+}
+
+func projDefName[T any]() string {
+	type D [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[D]]
+	return fmt.Sprintf("%T", e)
+}
+
 func shapeLen[T any]() int {
 	var a [comptime.Len[[2]T]()]int = [2]int{}
 	return len(a)
@@ -160,6 +182,10 @@ func main() {
 	check("convert-elem", seven[MAC](), 7.0)
 	check("field-arrays", cellsArrayBytes(), 20)
 	check("elem-const-nested", constElemName[[2][3]int](), "int")
+	check("elem-proj-pending", projElemName[[2][3]int](), "int")
+	check("elem-proj-alias", projAliasName[[2][3]int](), "int")
+	check("len-proj-alias", projAliasLen[[2][3]int](), 1)
+	check("elem-proj-defined", projDefName[[2][3]int](), "int")
 	check("len-shape", shapeLen[string](), 2)
 	check("alias-len", aliasLen[[2][3]int32](), 6)
 	if failed {

@@ -26,5 +26,9 @@ ok sum-mac
 ok convert-elem
 ok field-arrays
 ok elem-const-nested
+ok elem-proj-pending
+ok elem-proj-alias
+ok len-proj-alias
+ok elem-proj-defined
 ok len-shape
 ok alias-len

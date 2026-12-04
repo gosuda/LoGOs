@@ -82,7 +82,7 @@ func (check *Checker) logosComptimeElemType(e *syntax.IndexExpr) (Type, bool) {
 	switch {
 	case !isValid(targ):
 		return Typ[Invalid], true
-	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]):
+	case isTypeParam(logosTypeKindBase(targ)) || check.logosComptimeTypePending(targs[0]) || check.logosComptimeArrayElemPending(targs[0]):
 		if check.logosElemPending == nil {
 			check.logosElemPending = make(map[syntax.Expr]bool)
 		}
@@ -136,6 +136,33 @@ func (check *Checker) logosComptimeTypePending(e syntax.Expr) bool {
 			_, obj := check.lookupScope(name.Value)
 			tname, ok := obj.(*TypeName)
 			return ok && check.logosElemAlias[tname]
+		}
+	}
+}
+
+// logosComptimeArrayElemPending reports whether e names an array type
+// whose element is still pending: a known shape wrapped around a
+// pending comptime form, as in [1]comptime.Elem[T], or a local alias
+// or defined type that names such a shape. Projecting that element
+// must stay pending so an outer comptime.Elem over it waits for
+// instantiation instead of reading the approximated any as a resolved
+// non-array. Only Elem consults this; IsArray and Len still answer
+// the known shape eagerly.
+func (check *Checker) logosComptimeArrayElemPending(e syntax.Expr) bool {
+	for {
+		switch w := e.(type) {
+		case *syntax.ParenExpr:
+			e = w.X
+		case *syntax.ConstType:
+			e = w.Elem
+		case *syntax.ArrayType:
+			return check.logosComptimeTypePending(w.Elem) || check.logosComptimeArrayElemPending(w.Elem)
+		case *syntax.Name:
+			_, obj := check.lookupScope(w.Value)
+			tname, ok := obj.(*TypeName)
+			return ok && check.logosPendingArray[tname]
+		default:
+			return false
 		}
 	}
 }

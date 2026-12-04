@@ -130,3 +130,28 @@ func arrayAliasConcrete[T any]() int {
 
 var _ = arrayAliasElem[[2][3]byte]()
 var _ = arrayAliasConcrete[[2]byte]()
+
+func arrayProjectPending[T any]() int {
+	var e comptime.Elem[comptime.Elem[[1]comptime.Elem[T]]]
+	_ = e
+	return 0
+}
+
+var _ = arrayProjectPending[[2][3]int]()
+
+func arrayProjectAlias[T any]() int {
+	type P = [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[P]]
+	_ = e
+	return comptime.Len[P]()
+}
+
+func arrayProjectDefined[T any]() int {
+	type D [1]comptime.Elem[T]
+	var e comptime.Elem[comptime.Elem[D]]
+	_ = e
+	return 0
+}
+
+var _ = arrayProjectAlias[[2][3]int]()
+var _ = arrayProjectDefined[[2][3]int]()
