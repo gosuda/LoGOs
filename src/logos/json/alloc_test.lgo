@@ -47,6 +47,27 @@ func TestTwinAllocs(t *testing.T) {
 		}
 		twinSink = b
 	})
+	// An escaped backslash before a closing quote and an unpaired
+	// escaped quote before a space both stay inside their strings.
+	escaped := twinPerson{Name: `ann\`, Age: 7, Bio: `a "quote here`}
+	twinEscaped, err := twinjson.Marshal(escaped)
+	if err != nil {
+		t.Fatalf("twin Marshal: %v", err)
+	}
+	oracleEscaped, err := stdjson.Marshal(oraclePerson(escaped))
+	if err != nil {
+		t.Fatalf("oracle Marshal: %v", err)
+	}
+	if !bytes.Equal(twinEscaped, oracleEscaped) {
+		t.Fatalf("escaped strings differ:\n twin %q\n orig %q", twinEscaped, oracleEscaped)
+	}
+	twinWantAllocs(t, 2, func() {
+		b, err := twinjson.Marshal(escaped)
+		if err != nil {
+			return
+		}
+		twinSink = b
+	})
 	op := oraclePerson(p)
 	var oracleAllocs int
 	if !race.Enabled {
