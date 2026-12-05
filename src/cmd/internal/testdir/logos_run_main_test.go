@@ -14,30 +14,74 @@ import (
 
 type scenarioDefinition struct {
 	goFile  string
+	action  string
+	flags   []string
 	wantOut string
 	src     string
 }
 
+// inheritedOptLevelSrc pins the default -O=1 inlining budget: mediumCost
+// inlines only under the larger -O=3 budget.
+const inheritedOptLevelSrc = `package p
+
+func mediumCost(a, b, c, d int) int { // ERROR "cannot inline mediumCost"
+	x1 := a + b
+	x2 := c + d
+	x3 := a * c
+	x4 := b * d
+	y1 := x1 * x2
+	y2 := x3 * x4
+	z1 := y1 - y2
+	z2 := y1 + y2
+	w1 := z1 * x1
+	w2 := z2 * x2
+	w3 := w1 + w2
+	w4 := w3 - x3
+	q1 := w4 * x4
+	q2 := q1 + y1
+	q3 := q2 - y2
+	q4 := q3 * z1
+	r1 := q4 + z2
+	r2 := r1 - w1
+	r3 := r2 * w2
+	r4 := r3 + w3
+	s1 := r4 - w4
+	s2 := s1 * q1
+	s3 := s2 + q2
+	return s3 + r1 + x1
+}
+`
+
 var scenarioTable = map[string]scenarioDefinition{
 	"mismatch": {
 		goFile:  "run/regress_main_marker_test.lgo",
+		action:  "run",
 		wantOut: "regress-main-marker-expected\n",
 		src:     "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"regress-main-marker-actual\")\n}\n",
 	},
 	"panic": {
 		goFile:  "run/regress_main_panic_test.lgo",
+		action:  "run",
 		wantOut: "",
 		src:     "package main\n\nfunc main() {\n\tpanic(\"regress-main-panic-marker\")\n}\n",
 	},
 	"conventional_pass": {
 		goFile:  "run/regress_testx_pass_test.lgo",
+		action:  "run",
 		wantOut: "",
 		src:     "package main\n\nimport \"testing\"\n\nfunc TestRegressPass(t *testing.T) {\n\tt.Log(\"decoy func main text; TestX runs\")\n}\n",
 	},
 	"conventional_fail": {
 		goFile:  "run/regress_testx_fail_test.lgo",
+		action:  "run",
 		wantOut: "",
 		src:     "package main\n\nimport \"testing\"\n\nfunc TestRegressFail(t *testing.T) {\n\tt.Fatal(\"regress-conventional-fail-marker\")\n}\n",
+	},
+	"inherited_opt_level": {
+		goFile: "regress_inherited_opt_level.lgo",
+		action: "errorcheck",
+		flags:  []string{"-m=2"},
+		src:    inheritedOptLevelSrc,
 	},
 }
 
@@ -105,7 +149,8 @@ func TestLogosRunScenarioChild(t *testing.T) {
 		T:          t,
 	}
 	err := ts.runLogos(logosCase{
-		action: "run",
+		action: scenarioSpec.action,
+		flags:  scenarioSpec.flags,
 		src:    []byte(scenarioSpec.src),
 		tim:    120,
 	})
@@ -153,5 +198,12 @@ func TestLogosRunNonMainTestLgoUsesTesting(t *testing.T) {
 	}
 	if !strings.Contains(failOutcome.errMsg, "regress-conventional-fail-marker") {
 		t.Fatalf("runLogos error does not report failing TestX marker: %s", failOutcome.errMsg)
+	}
+}
+
+func TestLogosFixtureIgnoresInheritedOptLevel(t *testing.T) {
+	t.Setenv("LOGOS_OPT_LEVEL", "3")
+	if outcome := runScenario(t, "inherited_opt_level"); !outcome.success {
+		t.Fatalf("fixture without -O compiled at the inherited LOGOS_OPT_LEVEL: %s", outcome.errMsg)
 	}
 }

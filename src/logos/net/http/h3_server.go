@@ -9,12 +9,11 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"logos/internal/quic"
 	"net"
 	stdhttp "net/http"
 	"sync"
 	"time"
-
-	"golang.org/x/net/quic"
 )
 
 const (

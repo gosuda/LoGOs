@@ -9,12 +9,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"logos/internal/quic"
 	"strings"
 	"testing"
 	"testing/iotest"
 	"time"
-
-	"golang.org/x/net/quic"
 )
 
 func TestH3ControlPeerFrameErrors(t *testing.T) {

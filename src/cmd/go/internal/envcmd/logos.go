@@ -13,6 +13,6 @@ func refreshLogosPolicy() {
 	if !cfg.Logos || cfg.CmdName == "version" {
 		return
 	}
-	s, _ := settings.Load(settings.CWDModuleRoot(), settings.Flags{Logos: true, Env: cfg.LogosStartupEnv()})
+	s, _ := settings.Load(settings.CWDModuleRoot(), settings.Flags{Logos: true, Env: cfg.LogosStartupEnv(), GOROOTSrc: cfg.GOROOTsrc})
 	cfg.ApplyLogosEnv(s)
 }

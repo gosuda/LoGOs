@@ -25,6 +25,7 @@ var logosSettingsErr error
 func refreshLogosPolicy(ld *modload.Loader) {
 	f := settings.CommandLine
 	f.Logos, f.Env, f.Roots = cfg.Logos, cfg.LogosStartupEnv(), logosMainRoots(ld)
+	f.GOROOTSrc = cfg.GOROOTsrc
 	f.RaceRuntime = cfg.BuildRace && cfg.Goos != "darwin"
 	modRoot := settings.CWDModuleRoot()
 	s, err := settings.Load(modRoot, f)

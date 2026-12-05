@@ -34,7 +34,7 @@ func (t test) runLogosGoIsolated(c logosCase) error {
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
-		cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=")
+		cmd.Env = logosFixtureEnviron()
 		cmd.Dir = tempDir
 		cmd.Env = append(cmd.Env, "PWD="+tempDir)
 		cmd.Env = append(cmd.Env, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
