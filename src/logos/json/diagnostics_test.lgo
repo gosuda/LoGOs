@@ -6,6 +6,7 @@ package json_test
 
 import (
 	stdjson "encoding/json"
+	"strings"
 	"testing"
 
 	twinjson "logos/json"
@@ -62,5 +63,38 @@ func TestTwinDiagnosticsLineCol(t *testing.T) {
 	b := twinjson.DiagnosticsFor(data, se.Offset)
 	if a != b {
 		t.Fatalf("diagnostics not deterministic: %+v vs %+v", a, b)
+	}
+}
+
+func TestTwinDiagnosticsContextWindow(t *testing.T) {
+	const prefix = "[\n"
+	body := `"` + strings.Repeat("a", 79) + strings.Repeat("b", 80) + strings.Repeat("c", 80) + strings.Repeat("d", 80)
+	for _, tt := range []struct {
+		badAt int
+		start int
+	}{
+		{badAt: 9, start: 0},
+		{badAt: 159, start: 79},
+		{badAt: 318, start: 120},
+	} {
+		line := body[:tt.badAt] + "\x01" + body[tt.badAt+1:]
+		data := []byte(prefix + line + "\n]")
+		var v []string
+		syn, ok := stdjson.Unmarshal(data, &v).(*stdjson.SyntaxError)
+		if !ok {
+			t.Fatalf("byte %d: oracle accepted the control character", tt.badAt)
+			return
+		}
+		d := twinjson.DiagnosticsFor(data, syn.Offset)
+		if d.Line != 2 || d.Column != tt.badAt+1 || d.Offset != int(syn.Offset) {
+			t.Errorf("byte %d: line %d, column %d, offset %d; want 2, %d, %d",
+				tt.badAt, d.Line, d.Column, d.Offset, tt.badAt+1, syn.Offset)
+		}
+		if want := line[tt.start : tt.start+200]; d.Context != want {
+			t.Errorf("byte %d: context %q, want %q", tt.badAt, d.Context, want)
+		}
+		if want := tt.badAt - tt.start + 1; d.ContextColumn != want {
+			t.Errorf("byte %d: context column %d, want %d", tt.badAt, d.ContextColumn, want)
+		}
 	}
 }
