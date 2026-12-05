@@ -381,6 +381,8 @@ The available conditions are:
 	runtime.GOOS == <suffix>
 [abscc]
 	default $CC path is absolute and exists
+[anon-vma-name]
+	the kernel names anonymous mappings (prctl PR_SET_VMA_ANON_NAME)
 [asan]
 	GOOS/GOARCH supports -asan
 [buildmode:*]

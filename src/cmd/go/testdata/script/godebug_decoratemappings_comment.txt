@@ -13,7 +13,10 @@ go run .
 # Opposite-default control: the Go 1.25 runtime default is decoratemappings=1.
 # With the directive explicitly enabling, annotations must appear, proving the
 # mechanism works and the assertion above fails whenever the directive is not
-# honored.
+# honored. Only a kernel that names anonymous mappings can show annotations;
+# one built without CONFIG_ANON_VMA_NAME answers EINVAL and the runtime keeps
+# its mappings unnamed, so the control proves nothing there.
+[!anon-vma-name] skip 'kernel cannot name anonymous mappings (CONFIG_ANON_VMA_NAME)'
 cd control
 go run .
 
