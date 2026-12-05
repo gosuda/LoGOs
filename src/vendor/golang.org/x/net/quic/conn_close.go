@@ -265,7 +265,8 @@ func (c *Conn) waitReady(ctx context.Context) error {
 //	err := conn.Wait(context.Background())
 func (c *Conn) Close() error {
 	c.Abort(nil)
-	return c.Wait(context.Background())
+	<-c.lifetime.donec
+	return c.lifetime.finalErr
 }
 
 // Wait waits for the peer to close the connection.
@@ -280,9 +281,6 @@ func (c *Conn) Close() error {
 func (c *Conn) Wait(ctx context.Context) error {
 	if err := c.waitOnDone(ctx, c.lifetime.donec); err != nil {
 		return err
-	}
-	if err, ok := c.lifetime.finalErr.(peerTransportError); ok && err.code == errNo {
-		return nil
 	}
 	return c.lifetime.finalErr
 }

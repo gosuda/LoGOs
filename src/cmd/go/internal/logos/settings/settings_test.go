@@ -517,11 +517,16 @@ func TestLoadRoots(t *testing.T) {
 	goModule := logosModule(t, "")
 	arenaOnDir := logosModule(t, "[build]\narena = true\n")
 	arenaOffDir := logosModule(t, "[build]\narena = false\n")
+	gorootSrc := logosModule(t, "")
+	logosSrc(t, gorootSrc)
+	gorootCmd := filepath.Join(gorootSrc, "cmd")
+	logosSrc(t, gorootCmd)
 
 	tests := []struct {
 		name             string
 		modRoot          string
 		roots            []string
+		goroot           string
 		env              Env
 		enabled, opinion bool
 		changed          bool
@@ -557,6 +562,19 @@ func TestLoadRoots(t *testing.T) {
 			arena: true,
 		},
 		{
+			name: "stdModuleKeepsToolchainCgo", modRoot: gorootSrc, goroot: gorootSrc,
+			arena: true,
+		},
+		{
+			name: "cmdModuleKeepsToolchainCgo", roots: []string{gorootCmd}, goroot: gorootSrc,
+			arena: true,
+		},
+		{
+			name: "stdRootKeepsLogosRootPolicy", roots: []string{gorootSrc, logosNoToml}, goroot: gorootSrc,
+			opinion: true,
+			arena:   true,
+		},
+		{
 			name: "cgoOresAcrossRoots", modRoot: forbidA, roots: []string{forbidA, allowA},
 			enabled: true, opinion: true,
 			arena: true,
@@ -579,7 +597,7 @@ func TestLoadRoots(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s, err := Load(tt.modRoot, Flags{Logos: true, Env: tt.env, Roots: tt.roots})
+			s, err := Load(tt.modRoot, Flags{Logos: true, Env: tt.env, Roots: tt.roots, GOROOTSrc: tt.goroot})
 			if err != nil {
 				t.Fatalf("Load error = %v", err)
 			}

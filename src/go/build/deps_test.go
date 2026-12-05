@@ -900,7 +900,11 @@ var depsRules = `
 	sync, sync/atomic, unsafe, weak, logos/internal/conc
 	< logos/sync;
 
-	crypto/tls, net/http, log/slog, runtime/debug, golang.org/x/net/http/httpguts, golang.org/x/net/quic
+	net/http, golang.org/x/crypto/hkdf, log/slog
+	< logos/internal/quic/quicwire
+	< logos/internal/quic;
+
+	crypto/tls, net/http, log/slog, runtime/debug, golang.org/x/net/http/httpguts, logos/internal/quic
 	< logos/net/http;
 
 	NONE

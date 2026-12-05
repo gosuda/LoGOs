@@ -33,7 +33,11 @@ defaults:
 jobs:
   optimization:
     name: "std-cmd-${{ matrix.driver }}-O${{ matrix.level }}"
-    runs-on: "depot-ubuntu-24.04"
+    # A no-short cell needs the size the CI scripts job uses for the same
+    # cmd/go suite. On 2 vCPUs, 8 GB every cell lost its runner about 16
+    # minutes in, and the one surviving cell, like the 4-CPU GitHub cells
+    # before it, ran out of the unchanged 60-minute cmd/go timeout.
+    runs-on: "depot-ubuntu-24.04-8"
     timeout-minutes: 360
     strategy:
       fail-fast: false

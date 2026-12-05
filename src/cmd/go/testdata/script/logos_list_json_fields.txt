@@ -1,0 +1,43 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# -json=<fields> keeps the requested fields of a lowered LoGOs package.
+# With -compiled, logos list prints each package through a value that
+# embeds the Go package data, so the filter must keep the promoted fields:
+# clearing the embedded value by its type name prints {} for the package.
+cd m
+logos list -e -json=ImportPath,Name -compiled ./...
+stdout '"ImportPath": "example.com/fields/a"'
+stdout '"Name": "a"'
+! stdout '^\{\}$'
+! stdout '"Dir"'
+! stdout '"LogosFiles"'
+
+# A requested LoGOs field is kept beside the promoted Go fields. The
+# lowered files are retained when the export data is built, as logos lsp
+# lists them.
+logos list -e -export -json=ImportPath,LogosFiles -compiled ./...
+stdout '"ImportPath": "example.com/fields/a"'
+stdout '"LogosFiles"'
+! stdout '"Name"'
+
+# gopls loads a workspace with plain go, which re-executes as logos for
+# the LoGOs module and must answer the same fields.
+go list -e -json=ImportPath,Name,CompiledGoFiles -compiled -deps ./...
+stdout '"ImportPath": "example.com/fields/a"'
+stdout '"CompiledGoFiles"'
+! stdout '^\{\}$'
+
+-- m/go.mod --
+module example.com/fields
+
+go 1.27
+-- m/a/a.lgo --
+package a
+
+import "strconv"
+
+func Parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return n, nil
+}
