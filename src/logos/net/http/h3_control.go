@@ -9,10 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"logos/internal/quic"
 	"sync"
 	"time"
-
-	"golang.org/x/net/quic"
 )
 
 const (

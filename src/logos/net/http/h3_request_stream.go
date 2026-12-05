@@ -11,14 +11,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"logos/internal/quic"
 	"math"
 	"net"
 	stdhttp "net/http"
 	"runtime/debug"
 	"sync"
 	"sync/atomic"
-
-	"golang.org/x/net/quic"
 )
 
 const (
