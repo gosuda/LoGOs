@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	stdjson "encoding/json"
+	"io"
 	"testing"
 
 	twinjson "logos/json"
@@ -318,6 +319,63 @@ func TestTwinMarshalWrite(t *testing.T) {
 	}
 }
 
+// twinRetryMarshaler returns first on its first call and valid JSON on
+// every later one, so the encoding/json fallback succeeds where the
+// method path failed. Starting the counter at n makes encoding/json
+// produce the bytes of call n+1.
+type twinRetryMarshaler struct {
+	first string
+	calls *int
+}
+
+func (m twinRetryMarshaler) MarshalJSON() ([]byte, error) {
+	*m.calls++
+	if *m.calls > 1 {
+		return []byte(`{"retried":true}`), nil
+	}
+	return []byte(m.first), nil
+}
+
+// twinFailingWriter keeps every byte it is given and still fails.
+type twinFailingWriter struct {
+	writes int
+	data   []byte
+	err    error
+}
+
+func (w *twinFailingWriter) Write(p []byte) (int, error) {
+	w.writes++
+	w.data = append(w.data, p...)
+	return len(p), w.err
+}
+
+func TestTwinMarshalWritePropagatesWriterError(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		first string
+		calls int
+	}{
+		{name: "method output", first: `{ "first" : 1 }`, calls: 1},
+		{name: "fallback after invalid method output", first: "{oops", calls: 2},
+	} {
+		oracleCalls := tt.calls - 1
+		want, err := stdjson.Marshal(twinRetryMarshaler{first: tt.first, calls: &oracleCalls})
+		if err != nil {
+			t.Fatalf("%s: oracle Marshal: %v", tt.name, err)
+		}
+		calls := 0
+		out := &twinFailingWriter{err: io.ErrClosedPipe}
+		err = twinjson.MarshalWrite(out, twinRetryMarshaler{first: tt.first, calls: &calls})
+		if !errors.Is(err, io.ErrClosedPipe) {
+			t.Errorf("%s: MarshalWrite error %v, want the writer's %v", tt.name, err, io.ErrClosedPipe)
+		}
+		if calls != tt.calls || out.writes != 1 || !bytes.Equal(out.data, want) {
+			t.Errorf("%s: method calls %d, writes %d, wrote %q; want %d, 1, %q",
+				tt.name, calls, out.writes, out.data, tt.calls, want)
+		}
+	}
+}
+
 func TestTwinStringOptionAndCycle(t *testing.T) {
 	w := twinWithString{N: 42}
 	twinBytes, twinErr := twinjson.Marshal(w)
@@ -416,12 +474,12 @@ func checkTwinMarshalerError(t *testing.T, name string, twinErr error, oracleErr
 		t.Fatalf("%s: twinErr=%v oracleErr=%v, want both non-nil", name, twinErr, oracleErr)
 		return
 	}
-twinMe := &stdjson.MarshalerError{}
+	twinMe := &stdjson.MarshalerError{}
 	if !errors.As(twinErr, &twinMe) {
 		t.Fatalf("%s: twin error type %T, want *MarshalerError: %v", name, twinErr, twinErr)
 		return
 	}
-oracleMe := &stdjson.MarshalerError{}
+	oracleMe := &stdjson.MarshalerError{}
 	if !errors.As(oracleErr, &oracleMe) {
 		t.Fatalf("%s: oracle error type %T, want *MarshalerError: %v", name, oracleErr, oracleErr)
 		return
@@ -473,8 +531,8 @@ func TestTwinHandWrittenMarshalJSONInvalidBytesDelegated(t *testing.T) {
 	_, twinErr := twinjson.Marshal(twinInvalidMarshaler{})
 	_, oracleErr := stdjson.Marshal(twinInvalidMarshaler{})
 	checkTwinMarshalerError(t, "invalid-bytes", twinErr, oracleErr)
-twinSyn := &stdjson.SyntaxError{}
-oracleSyn := &stdjson.SyntaxError{}
+	twinSyn := &stdjson.SyntaxError{}
+	oracleSyn := &stdjson.SyntaxError{}
 	if !errors.As(twinErr, &twinSyn) || !errors.As(oracleErr, &oracleSyn) {
 		t.Fatalf("invalid bytes: twin %v orig %v, want SyntaxError inside", twinErr, oracleErr)
 		return

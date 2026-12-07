@@ -5,6 +5,8 @@
 package json_test
 
 import (
+	"bytes"
+	stdjson "encoding/json"
 	"testing"
 
 	twinjson "logos/json"
@@ -100,5 +102,79 @@ func TestTwinOptionPayloadStruct(t *testing.T) {
 	}
 	if !got.Present || got.Value.X != 1 {
 		t.Fatalf("struct round trip = %+v", got)
+	}
+}
+
+// twinBorrowedOptionMarshaler returns its own backing bytes, so
+// MarshalOption must copy them the way encoding/json does.
+type twinBorrowedOptionMarshaler struct {
+	data []byte
+}
+
+func (m twinBorrowedOptionMarshaler) MarshalJSON() ([]byte, error) {
+	return m.data, nil
+}
+
+func TestTwinMarshalOptionOwnsOutput(t *testing.T) {
+	src := []byte(`{"text":"ab"}`)
+	m := twinBorrowedOptionMarshaler{data: src}
+	want, err := stdjson.Marshal(m)
+	if err != nil {
+		t.Fatalf("oracle Marshal: %v", err)
+	}
+	out, err := twinjson.MarshalOption(rt.Option[twinBorrowedOptionMarshaler]{Value: m, Present: true})
+	if err != nil {
+		t.Fatalf("MarshalOption: %v", err)
+		return
+	}
+	if !bytes.Equal(out, want) {
+		t.Fatalf("MarshalOption = %q, want %q", out, want)
+	}
+	out[0] = '['
+	if !bytes.Equal(src, want) {
+		t.Fatalf("writing MarshalOption's result changed the method's bytes to %q", src)
+	}
+}
+
+func TestTwinUnmarshalOptionTrimsAndKeepsOutOnError(t *testing.T) {
+	padded := []byte(" \ttrue\r\n")
+	var oracle acceptAll
+	if err := stdjson.Unmarshal(padded, &oracle); err != nil {
+		t.Fatalf("oracle Unmarshal: %v", err)
+	}
+	got, err := twinjson.UnmarshalOption[acceptAll](padded)
+	if err != nil {
+		t.Fatalf("UnmarshalOption: %v", err)
+		return
+	}
+	if !got.Present || !bytes.Equal(got.Value.raw, oracle.raw) {
+		t.Fatalf("UnmarshalOption: present %v, method got %q; want present, %q", got.Present, got.Value.raw, oracle.raw)
+	}
+	var held rt.Option[acceptAll]
+	if err := twinjson.UnmarshalOptionInto(padded, &held); err != nil {
+		t.Fatalf("UnmarshalOptionInto: %v", err)
+	}
+	if !held.Present || !bytes.Equal(held.Value.raw, oracle.raw) {
+		t.Fatalf("UnmarshalOptionInto: present %v, method got %q; want present, %q", held.Present, held.Value.raw, oracle.raw)
+	}
+
+	bad := []byte(`{"token":}`)
+	var oracleBad acceptAll
+	oracleSyn, ok := stdjson.Unmarshal(bad, &oracleBad).(*stdjson.SyntaxError)
+	if !ok {
+		t.Fatalf("oracle accepted %q", bad)
+		return
+	}
+	methodCalls = 0
+	err = twinjson.UnmarshalOptionInto(bad, &held)
+	syn, ok := err.(*stdjson.SyntaxError)
+	if !ok || syn.Error() != oracleSyn.Error() || syn.Offset != oracleSyn.Offset {
+		t.Errorf("UnmarshalOptionInto invalid: err %T %v, want %v at offset %d", err, err, oracleSyn, oracleSyn.Offset)
+	}
+	if methodCalls != 0 {
+		t.Errorf("UnmarshalOptionInto ran the method on invalid input")
+	}
+	if !held.Present || !bytes.Equal(held.Value.raw, oracle.raw) {
+		t.Errorf("UnmarshalOptionInto invalid: out = present %v, %q; want it unchanged at present, %q", held.Present, held.Value.raw, oracle.raw)
 	}
 }
