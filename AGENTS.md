@@ -16,7 +16,7 @@
 - Before pushing to the head branch of an existing pull request, fetch the branch. If the remote head moved, merge it and rerun the repository's gate. Confirm that the pull request is still open immediately before pushing. Never rebase or force-push a published branch.
 - When a pull request merges with unresolved review comments, check the findings against the current base branch. If any findings still apply, fix and test them. Publish the fixes in a follow-up pull request against that base. Link to the merged pull request and the comments the fixes address. The merge ends any grant limited to the old pull request. Use authorization that covers the follow-up and any further writes on the old pull request.
 - File each issue on `gosuda/LoGOs` with a solution pull request whose body contains `Fixes #<n>`.
-- Never create Git tags in any repository.
+- Create Git tags only to publish a release.
 
 ## Repository rules
 
