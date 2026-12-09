@@ -11,7 +11,7 @@ setup() {
   bash ../.github/scripts/install-ci-tool.sh go
   # GITHUB_PATH/GITHUB_ENV only take effect in later steps; this step must
   # export the pinned roots itself.
-  stock="$RUNNER_TEMP/go1.27.4-ci"
+  stock="$RUNNER_TEMP/go1.27.5-ci"
   PATH="$stock/bin:$PATH"
   export PATH
   bash ../.github/scripts/install-upstream-oracles.sh

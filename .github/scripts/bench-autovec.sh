@@ -19,7 +19,7 @@ printf '%s  %s\n' ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c
 tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
 printf '%s\n' "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"; . .github/scripts/env.sh
 git worktree add --quiet --detach "$RUNNER_TEMP/autovec-base" "$AUTOVEC_BASE_SHA"
-(cd "$RUNNER_TEMP/autovec-base/src" && GOROOT_BOOTSTRAP="$RUNNER_TEMP/go1.27.4-ci" ./make.bash)
+(cd "$RUNNER_TEMP/autovec-base/src" && GOROOT_BOOTSTRAP="$RUNNER_TEMP/go1.27.5-ci" ./make.bash)
 for benchmark in BenchmarkAutovecFixedPoint BenchmarkAutovecStartFixed BenchmarkAutovecStartVariable; do
   run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$benchmark"
   src=$GITHUB_WORKSPACE/src/cmd/compile/internal/ssa/testdata/autovec_bench_test.go

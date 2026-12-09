@@ -47,7 +47,7 @@ jobs:
           ref: "${{ github.event.pull_request.head.sha }}"
       - uses: "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
       - name: "Record native environment"
         run: |
@@ -198,7 +198,7 @@ jobs:
           fork="$GITHUB_WORKSPACE"
           upgo="$UPROOT1274/bin/go"
           upver=$(env -u GOROOT GOENV=off GOTOOLCHAIN=local "$upgo" version)
-          [[ "$upver" == 'go version go1.27.4 '* ]]
+          [[ "$upver" == 'go version go1.27.5 '* ]]
           export GOENV=off GOFLAGS='' GOWORK=off GOPROXY=off GOTOOLCHAIN=local
           if [[ $(env -u GOROOT "$fork/bin/go" env GOARCH) == amd64 ]]; then export GOAMD64=v3; fi
           test -f "$fork/test/logos/run/autovec.lgo"

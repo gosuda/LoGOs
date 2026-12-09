@@ -44,7 +44,7 @@ substitute for executing the requested configuration.
 ### One explicit failed-load control
 
 The pinned `gitlab.com/bosi/decorder@v0.4.2` depends on
-`golang.org/x/tools@v0.20.0`. Stock Go 1.27.4 rejects that dependency's
+`golang.org/x/tools@v0.20.0`. Stock Go 1.27.5 rejects that dependency's
 `internal/tokeninternal/tokeninternal.go:64:9` with:
 
 ```text
@@ -119,7 +119,7 @@ when any required step fails.
 
 ## Inputs, resources, and retained evidence
 
-The workflow verifies the Go 1.27.4 and uv 0.13.8 distribution archive hashes
+The workflow verifies the Go 1.27.5 and uv 0.13.8 distribution archive hashes
 before execution. `prepare.py` fetches exact source pins and dependency versions
 without editing upstream module files or executing their code. See
 `PREPARE.md` for the fetch and integrity contract.

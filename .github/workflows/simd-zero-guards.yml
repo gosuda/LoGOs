@@ -53,14 +53,14 @@ jobs:
           ref: "${{ github.event.pull_request.head.sha }}"
       - uses: "actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e" # v7.0.0
         with:
-          go-version: "1.27.4"
+          go-version: "1.27.5"
           cache: false
       - name: "Record native environment and exact source head"
         run: |
           mkdir -p "$RUNNER_TEMP/simd-zero-evidence"
           git rev-parse HEAD | tee "$RUNNER_TEMP/simd-zero-evidence/head.txt"
           test "$(git rev-parse HEAD)" = "${{ github.event.pull_request.head.sha }}"
-          test "$(go env GOVERSION)" = go1.27.4
+          test "$(go env GOVERSION)" = go1.27.5
           test "$(go env GOARCH)" = "${{ matrix.arch }}"
           printf 'UPROOT1274=%s\n' "$(go env GOROOT)" >> "$GITHUB_ENV"
           go version | tee "$RUNNER_TEMP/simd-zero-evidence/bootstrap.txt"

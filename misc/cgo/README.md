@@ -10,7 +10,7 @@ follow-up implementation commit, without starting performance measurements.
 Before mutation probes, CI requires tracked cgo/runtime sources to pass gofmt
 without rewriting them, then runs full go vet checks with the experiment off/on.
 
-CI uses the existing pinned Go 1.27.4 bootstrap, pinned Node 26.13.1, and verified
+CI uses the existing pinned Go 1.27.5 bootstrap, pinned Node 26.13.1, and verified
 Go 1.27.2/1.27.3 oracles for dist tests. GCC, G++, gccgo, and Clang must exist;
 their versions are saved. Missing gccgo is a failure, even though the upstream
 test helper would otherwise skip its generator regression.
@@ -27,7 +27,7 @@ tests must execute and pass. Declared off-mode skips require an explicit
 allowSkippedOff entry.
 
 Each declared plain-Go fixture runs directly with -asan and -msan under both
-settings, and with stock Go 1.27.4 as an output oracle. Instrumenting a parent
+settings, and with stock Go 1.27.5 as an output oracle. Instrumenting a parent
 test does not prove that its subprocesses are instrumented; these commands
 instrument the fixture itself.
 
@@ -113,7 +113,7 @@ required by logos-doc/IMPLEMENTATION.md.
 ## Reproduction
 
 After building the fork, set HOME, PATH, RUNNER_TEMP, and UPROOT1274 to the stock
-Go 1.27.4 root. Set HYPERFINE to the verified hyperfine binary for measurements.
+Go 1.27.5 root. Set HYPERFINE to the verified hyperfine binary for measurements.
 Use an evidence directory outside the checkout:
 
     node --test misc/cgo/*.test.mjs
