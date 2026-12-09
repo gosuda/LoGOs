@@ -69,7 +69,7 @@ go test -count=1 -short cmd/compile/internal/ssa -run '^TestLogosAutovecInvarian
 fork="$GITHUB_WORKSPACE"
 upgo="$UPROOT1274/bin/go"
 upver=$(env -u GOROOT GOENV=off GOTOOLCHAIN=local "$upgo" version)
-[[ "$upver" == 'go version go1.27.4 '* ]]
+[[ "$upver" == 'go version go1.27.5 '* ]]
 export GOENV=off GOFLAGS='' GOWORK=off GOPROXY=off GOTOOLCHAIN=local
 if [[ $(env -u GOROOT "$fork/bin/go" env GOARCH) == amd64 ]]; then export GOAMD64=v3; fi
 test -f "$fork/test/logos/run/autovec.lgo"

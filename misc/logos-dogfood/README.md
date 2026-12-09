@@ -62,13 +62,13 @@ case. Symlinks and newline-containing source filenames are rejected explicitly.
 
 ## Run
 
-Use Python 3.11 or newer through `uv`, Git, a stock Go 1.27.4 toolchain, the built
+Use Python 3.11 or newer through `uv`, Git, a stock Go 1.27.5 toolchain, the built
 fork, and a C compiler for cgo cases. Build the fork after changing its compiler,
 runtime, or command packages. From this repository root:
 
 ```sh
 uv run --no-project python misc/logos-dogfood/run.py \
-  --go-oracle /opt/go1.27.4/bin/go \
+  --go-oracle /opt/go1.27.5/bin/go \
   --go-candidate "$PWD/bin/go" \
   --logos "$PWD/bin/logos" \
   --gglint /opt/gglint/gglint \
@@ -90,7 +90,7 @@ drivers:
 
 ```sh
 uv run --no-project python misc/logos-dogfood/run.py \
-  --go-oracle /opt/go1.27.4/bin/go \
+  --go-oracle /opt/go1.27.5/bin/go \
   --go-candidate "$PWD/bin/go" \
   --source-root /opt/dogfood/git \
   --module-cache /opt/dogfood/modules \
@@ -141,7 +141,7 @@ Run the separate compile and lint comparison with a successful stock oracle:
 ```sh
 uv run --no-project python misc/logos-dogfood/run.py \
   --manifest misc/logos-dogfood/corpus-permissions.json \
-  --go-oracle /opt/go1.27.4/bin/go \
+  --go-oracle /opt/go1.27.5/bin/go \
   --go-candidate "$PWD/bin/go" \
   --logos "$PWD/bin/logos" \
   --source-root /opt/dogfood/git \

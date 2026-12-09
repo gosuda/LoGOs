@@ -7,7 +7,7 @@
 
 [![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
 
-LoGOs is a fork of the Go 1.27.4 toolchain that adds the `.lgo` language and the `logos` command. It is for Go developers who want compiler-checked error paths, nilability, concurrency boundaries, and generated serialization while staying inside Go's module and package model.
+LoGOs is a fork of the Go 1.27.5 toolchain that adds the `.lgo` language and the `logos` command. It is for Go developers who want compiler-checked error paths, nilability, concurrency boundaries, and generated serialization while staying inside Go's module and package model.
 
 The `logos` command builds `.lgo` and `.go` packages. The `go` command keeps upstream Go language semantics and command text. When you need to leave, `logos eject` writes a standard Go copy of the module.
 
@@ -47,7 +47,7 @@ Contents: [Quick start](#quick-start) · [Installation](#installation) · [Usage
 
 ## Quick start
 
-The repository ships a source build. Build it with Bash and an upstream Go 1.27.4 installation:
+The repository ships a source build. Build it with Bash and an upstream Go 1.27.5 installation:
 
 ```sh
 git clone https://github.com/gosuda/LoGOs.git
@@ -62,7 +62,7 @@ export GOTOOLCHAIN=local
 logos version
 ```
 
-`logos version` reports the fork's Go baseline, for example `logos version go1.27.4 linux/amd64`.
+`logos version` reports the fork's Go baseline, for example `logos version go1.27.5 linux/amd64`.
 
 Create a module outside the toolchain tree:
 
@@ -97,7 +97,7 @@ Output:
 
 ## Installation
 
-- CI bootstraps the fork with upstream Go 1.27.4.
+- CI bootstraps the fork with upstream Go 1.27.5.
 - If `go` is not on `PATH`, or `command -v go` finds a LoGOs build instead of upstream Go, pass the upstream root directly: `GOROOT_BOOTSTRAP=/path/to/go`.
 - The build installs `bin/go` and `bin/logos` in the repository. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN` in each shell that uses them.
 - `README.go.md` is the upstream Go README retained for the base project; it does not document a LoGOs binary installer.
@@ -124,7 +124,7 @@ Module rules:
 
 ### Eject to standard Go
 
-`logos eject` writes every `.lgo` file as a `.go` file, copies LoGOs dependency modules under `_logos_deps`, and places the shared support module under `_logos_deps/rt` as `github.com/gosuda/loGos/rt`. The output builds with upstream Go 1.27.4 or newer.
+`logos eject` writes every `.lgo` file as a `.go` file, copies LoGOs dependency modules under `_logos_deps`, and places the shared support module under `_logos_deps/rt` as `github.com/gosuda/loGos/rt`. The output builds with upstream Go 1.27.5 or newer.
 
 ```sh
 logos eject -o /tmp/logos-hello-go &&

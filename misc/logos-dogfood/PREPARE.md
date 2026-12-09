@@ -12,15 +12,15 @@ only when their module, origin, revision, version, and checksum agree.
 ## Run
 
 Use Python 3.11 or newer through uv, Git, and an independently verified stock
-Go 1.27.4 executable. The output directory must be new.
+Go 1.27.5 executable. The output directory must be new.
 
 ```sh
 uv run --no-project python misc/logos-dogfood/prepare.py \
-  --go-oracle /opt/go1.27.4/bin/go \
+  --go-oracle /opt/go1.27.5/bin/go \
   --out /tmp/logos-corpus-inputs
 
 uv run --no-project python misc/logos-dogfood/run.py \
-  --go-oracle /opt/go1.27.4/bin/go \
+  --go-oracle /opt/go1.27.5/bin/go \
   --go-candidate "$PWD/bin/go" --logos "$PWD/bin/logos" \
   --gglint /opt/gglint/gglint \
   --source-root /tmp/logos-corpus-inputs/sources \

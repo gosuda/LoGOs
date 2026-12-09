@@ -7,7 +7,7 @@
 set +e
 uv run --no-project python misc/logos-dogfood/run.py \
   --manifest misc/logos-dogfood/corpus-ci.json \
-  --go-oracle "$RUNNER_TEMP/go1.27.4-ci/bin/go" \
+  --go-oracle "$RUNNER_TEMP/go1.27.5-ci/bin/go" \
   --go-candidate "$GITHUB_WORKSPACE/bin/go" --logos "$GITHUB_WORKSPACE/bin/logos" \
   --gglint "$RUNNER_TEMP/gglint" \
   --source-root "$INPUTS/sources" --module-cache "$INPUTS/modules" \

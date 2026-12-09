@@ -1,7 +1,7 @@
 # LoGOs specification
 
 - Status: Normative specification; compiler stability clarifications updated 2026-11-16
-- Base: Go 1.27.4, as recorded in `VERSION`; language version Go 1.27; ejected-code floor Go 1.27.2
+- Base: Go 1.27.5, as recorded in `VERSION`; language version Go 1.27; ejected-code floor Go 1.27.2
 - GC scan amendment: 2026-11-16; shared region scan accounting and same-allocation lookup elision, with the alternate GC modes still withdrawn.
 - Original: `logos-docs/PLAN.md` at commit 57475ed (`git show 57475ed:logos-docs/PLAN.md`)
 - Source files: `.lgo` (canonical); aliases U+1F4DC (scroll), U+26A1 (lightning), and U+0295 U+25D4 U+03D6 U+25D4 U+0294 (gopher); `.go` files stay Go source files with Go language semantics.

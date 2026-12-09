@@ -136,8 +136,8 @@ import (
 )
 
 const (
-	forkVersionPin     = "go1.27.4"
-	upstreamVersionPin = "go1.27.4"
+	forkVersionPin     = "go1.27.5"
+	upstreamVersionPin = "go1.27.5"
 )
 
 var (
@@ -425,8 +425,8 @@ func fakeToolchain(t *testing.T, fileVersion, binVersion string) (goroot, bin st
 
 func TestToolVersionComesFromTheBinary(t *testing.T) {
 	for _, tc := range []struct{ name, file, bin string }{
-		{"file claims the pin, binary does not", "go1.27.4", "go1.0.0"},
-		{"binary reports the pin, file does not", "go1.0.0", "go1.27.4"},
+		{"file claims the pin, binary does not", "go1.27.5", "go1.0.0"},
+		{"binary reports the pin, file does not", "go1.0.0", "go1.27.5"},
 	} {
 		goroot, bin := fakeToolchain(t, tc.file, tc.bin)
 		if v, err := toolVersion(bin, goroot); err != nil || v != tc.bin {

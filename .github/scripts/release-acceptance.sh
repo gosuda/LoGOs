@@ -102,7 +102,7 @@ bootstrap() {
   unset GOOS GOARCH GOEXPERIMENT GO_GCFLAGS BOOT_GO_GCFLAGS CGO_ENABLED
   run bootstrap-go bash .github/scripts/install-ci-tool.sh go
   run bootstrap-node bash .github/scripts/install-ci-tool.sh node
-  stock="$RUNNER_TEMP/go1.27.4-ci"
+  stock="$RUNNER_TEMP/go1.27.5-ci"
   export PATH="$stock/bin:$RUNNER_TEMP/node-v26.13.1-ci/bin:$PATH"
   run upstream-oracles bash .github/scripts/install-upstream-oracles.sh
   export UPROOT1272="$RUNNER_TEMP/go1.27.2" UPROOT1273="$RUNNER_TEMP/go1.27.3" UPROOT1274="$stock"

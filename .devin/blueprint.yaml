@@ -1,12 +1,12 @@
 # Devin environment blueprint for LoGOs.
 # https://docs.devin.ai/onboard-devin/environment-yaml
-# Bootstraps upstream go1.27.4 (sha256-pinned) and builds the fork toolchain so
+# Bootstraps upstream go1.27.5 (sha256-pinned) and builds the fork toolchain so
 # bin/go and bin/logos exist in the snapshot.
 initialize: |
   set -e
   if [ ! -x "$HOME/go-bootstrap/bin/go" ]; then
-    curl -LsSf -o /tmp/go.tgz https://go.dev/dl/go1.27.4.linux-amd64.tar.gz
-    echo "7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  /tmp/go.tgz" | sha256sum -c -
+    curl -LsSf -o /tmp/go.tgz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+    echo "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  /tmp/go.tgz" | sha256sum -c -
     rm -rf "$HOME/go-bootstrap" && mkdir -p "$HOME/go-bootstrap"
     tar -C "$HOME/go-bootstrap" --strip-components=1 -xzf /tmp/go.tgz
   fi
@@ -38,8 +38,8 @@ runs-on: macos
 initialize: |
   set -e
   if [ ! -x "$HOME/go-bootstrap/bin/go" ]; then
-    curl -LsSf -o /tmp/go.tgz https://go.dev/dl/go1.27.4.darwin-arm64.tar.gz
-    echo "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4  /tmp/go.tgz" | shasum -a 256 -c -
+    curl -LsSf -o /tmp/go.tgz https://go.dev/dl/go1.27.5.darwin-arm64.tar.gz
+    echo "fc3e42ad253316ca380b8c79650e5949a2070035240bcba14020400eef19d2b0  /tmp/go.tgz" | shasum -a 256 -c -
     rm -rf "$HOME/go-bootstrap" && mkdir -p "$HOME/go-bootstrap"
     tar -C "$HOME/go-bootstrap" --strip-components=1 -xzf /tmp/go.tgz
   fi

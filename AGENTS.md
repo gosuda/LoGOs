@@ -1,13 +1,13 @@
 # LoGOs
 
-LoGOs is a fork of Go 1.27.4 that adds the LoGOs language (`.lgo` files) and the `logos` command. It is one toolchain for Go and LoGOs. Backend, runtime, cgo, and tooling improvements apply to Go packages too.
+LoGOs is a fork of Go 1.27.5 that adds the LoGOs language (`.lgo` files) and the `logos` command. It is one toolchain for Go and LoGOs. Backend, runtime, cgo, and tooling improvements apply to Go packages too.
 
 ## Commands
 
 Run from `src/` with the fork first on PATH: `export PATH="$(cd .. && pwd)/bin:$PATH"`.
 
 - Build the toolchain: `./make.bash` installs `bin/go` and `bin/logos`. Rerun it after every compiler, runtime, or cmd/go change, because tests use the installed binaries.
-- Smoke: `logos version` prints `logos version go1.27.4`, and `logos help` prints the `logos <command> [arguments]` usage.
+- Smoke: `logos version` prints `logos version go1.27.5`, and `logos help` prints the `logos <command> [arguments]` usage.
 - Test one package: `go test -count=1 -short <pkg>`. Cached results are not evidence.
 - Add `-race` for concurrency, runtime, and cmd/go changes.
 - Script tests: `go test -count=1 cmd/go -run 'Script/^logos_<name>$'`.
@@ -20,7 +20,7 @@ Run from `src/` with the fork first on PATH: `export PATH="$(cd .. && pwd)/bin:$
 
 - Plain `go` keeps Go language semantics and its upstream command text (`go version`, `go help`), and `run.bash` is its regression floor. It may differ from upstream in performance, code generation, runtime, and tooling.
 - Fork logic SHOULD stand in a `*_logos.go` file or a new package, and an upstream file SHOULD take only the hook line that calls it, because every upstream line costs rebase work. Fork code MAY stand in an upstream file when a move gives no clear gain: a field of an upstream struct, a changed signature, a generated file, or a declaration or helper of about 20 lines or fewer that its upstream caller uses directly. Guard LoGOs language behavior with a logos condition. Backend, runtime, and cgo improvements take no logos guard. A changed default for plain `go` lands only after `run.bash` passes with it.
-- Leave `src/vendor` and `src/cmd/vendor` unchanged; they are vendored copies.
+- Leave `src/vendor` and `src/cmd/vendor` unchanged in fork commits. They are vendored copies that change only in verbatim merges from upstream Go and must match `src/go.mod` and `src/cmd/go.mod` under `cmd/internal/moddeps`.
 - A module holds only `.go` packages or only `.lgo` packages. Go and LoGOs packages can import each other. Only `logos` builds `.lgo` files.
 - The fork's own libraries under `src/logos/` MUST answer a question about a type at compile time (comptime, generated code, or a compiler check) whenever the lowering knows the type, and MUST NOT call `reflect` for it. `reflect` MAY stay only where the type is known only at run time (an interface value or an unmodeled field) or where a Go API takes a `reflect.Type`.
 

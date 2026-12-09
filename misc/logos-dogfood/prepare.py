@@ -33,7 +33,7 @@ from run import (
     verify_source,
 )
 
-VERSION = "go1.27.4"
+VERSION = "go1.27.5"
 SUM = re.compile(r"h1:[A-Za-z0-9+/]{43}=")
 MODULE = re.compile(r"[A-Za-z0-9_.~!+-]+(?:/[A-Za-z0-9_.~!+-]+)*")
 MODULE_VERSION = re.compile(
@@ -360,7 +360,7 @@ def main() -> int:
     for name in ("sources", "modules", "cache", "download-context"):
         (out / name).mkdir()
     (out / "download-context" / "go.mod").write_text(
-        "module example.invalid/logos-dogfood-download\n\ngo 1.27.4\n"
+        "module example.invalid/logos-dogfood-download\n\ngo 1.27.5\n"
     )
     environment = {
         "PATH": f"{go.parent}{os.pathsep}{os.environ.get('PATH', '')}",
