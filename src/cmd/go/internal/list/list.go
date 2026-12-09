@@ -416,6 +416,33 @@ func (v *jsonFlag) needAny(fields ...string) bool {
 	return false
 }
 
+// filtered returns a copy of the struct that ptr points to, with every field
+// the flag did not request cleared. The struct itself is not modified.
+func (v *jsonFlag) filtered(ptr reflect.Value) reflect.Value {
+	out := reflect.New(ptr.Type().Elem())
+	out.Elem().Set(ptr.Elem())
+	v.clear(out.Elem())
+	return out
+}
+
+// clear zeroes the fields of struct s that the flag did not request.
+// encoding/json promotes the fields of an embedded struct, so clear filters
+// those fields one by one: dropping the embedded struct by its type name
+// would also drop every requested field it promotes.
+func (v *jsonFlag) clear(s reflect.Value) {
+	for i := range s.NumField() {
+		f, field := s.Type().Field(i), s.Field(i)
+		switch {
+		case f.Anonymous && f.Type.Kind() == reflect.Struct:
+			v.clear(field)
+		case f.Anonymous && f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct && !field.IsNil():
+			field.Set(v.filtered(field))
+		case !v.needAny(f.Name):
+			field.SetZero()
+		}
+	}
+}
+
 var nl = []byte{'\n'}
 
 func runList(ctx context.Context, cmd *base.Command, args []string) {
@@ -457,15 +484,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 	if listJson {
 		do = func(x any) {
 			if !listJsonFields.needAll() {
-				//  Set x to a copy of itself with all non-requested fields cleared.
-				v := reflect.New(reflect.TypeOf(x).Elem()).Elem() // do is always called with a non-nil pointer.
-				v.Set(reflect.ValueOf(x).Elem())
-				for i := 0; i < v.NumField(); i++ {
-					if !listJsonFields.needAny(v.Type().Field(i).Name) {
-						v.Field(i).SetZero()
-					}
-				}
-				x = v.Interface()
+				x = listJsonFields.filtered(reflect.ValueOf(x)).Interface() // do is always called with a non-nil pointer.
 			}
 			b, err := json.MarshalIndent(x, "", "\t")
 			if err != nil {

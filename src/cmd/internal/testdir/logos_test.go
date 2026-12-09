@@ -272,6 +272,15 @@ func logosGoBuildCmd(gcflags, file string, buildFlags, optFlags []string) []stri
 	return cmd
 }
 
+// logosFixtureEnviron returns the base environment of a fixture command:
+// the test environment with the go command configuration file, GOFLAGS,
+// and LOGOS_OPT_LEVEL cleared. logos test exports its own -O level to the
+// test binary as LOGOS_OPT_LEVEL; a fixture builds at the level its header
+// names with -O, else at the default level.
+func logosFixtureEnviron() []string {
+	return append(os.Environ(), "GOENV=off", "GOFLAGS=", "LOGOS_OPT_LEVEL=")
+}
+
 func (t test) runLogos(c logosCase) error {
 	c = pinTargetFlags(c)
 	var toml []byte
@@ -296,7 +305,7 @@ func (t test) runLogos(c logosCase) error {
 		var buf bytes.Buffer
 		cmd.Stdout = &buf
 		cmd.Stderr = &buf
-		cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=")
+		cmd.Env = logosFixtureEnviron()
 		cmd.Dir = tempDir
 		cmd.Env = append(cmd.Env, "PWD="+tempDir)
 		cmd.Env = append(cmd.Env, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
@@ -506,7 +515,7 @@ func (t test) runLogosLgoAsmcheck(c logosCase, base, tempDir string) error {
 		cmdline = append(cmdline, "-gcflags=all="+raw, second, ".")
 		cmd := exec.Command(cmdline[0], cmdline[1:]...)
 		cmd.Dir = tempDir
-		cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=", "PWD="+tempDir, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
+		cmd.Env = append(logosFixtureEnviron(), "PWD="+tempDir, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
 		cmd.Env = append(cmd.Env, env.Environ()...)
 		cmd.Env = append(cmd.Env, c.runenv...)
 		var buf bytes.Buffer
@@ -952,7 +961,7 @@ func (t test) runLogosGoDir(c logosCase, tempDir string, runcmd runCmd) error {
 			var buf bytes.Buffer
 			cmd.Stdout = &buf
 			cmd.Stderr = &buf
-			cmd.Env = append(os.Environ(), "GOENV=off", "GOFLAGS=")
+			cmd.Env = logosFixtureEnviron()
 			cmd.Dir = gopathSrcDir
 			cmd.Env = append(cmd.Env, "PWD="+gopathSrcDir)
 			cmd.Env = append(cmd.Env, "GOPATH="+tempDir)

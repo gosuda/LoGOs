@@ -40,16 +40,14 @@ func (c *netUDPConn) LocalAddr() netip.AddrPort {
 	return a.AddrPort()
 }
 
-func (c *netUDPConn) Read(f func(*datagram)) error {
+func (c *netUDPConn) Read(f func(*datagram)) {
 	for {
 		dgram := newDatagram()
 		n, peerAddr, err := c.c.ReadFromUDPAddrPort(dgram.b)
 		if err != nil {
-			dgram.recycle()
-			return err
+			return
 		}
 		if n == 0 {
-			dgram.recycle()
 			continue
 		}
 		dgram.peerAddr = unmapAddrPort(peerAddr)

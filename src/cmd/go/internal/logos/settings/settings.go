@@ -38,13 +38,17 @@ type Flags struct {
 	WasmFeatures string
 	LintCmd      bool
 	RaceRuntime  bool
+	GOROOTSrc    string
 }
 
 // CommandLine is the storage the flag-registration hook lines bind to.
 var CommandLine Flags
 
 // Cgo is the build-wide cgo decision: Enabled and Opinion OR across the
-// main module roots, and Changed tracks an explicit user CGO_ENABLED.
+// main module roots outside GOROOT, and Changed tracks an explicit user
+// CGO_ENABLED. The std and cmd modules keep the toolchain cgo default:
+// the .lgo packages of std do not put the standard library under the
+// LoGOs cgo policy, which the per-package check exempts it from too.
 // RaceRuntimeOnly marks a build whose roots all ban cgo and whose race
 // runtime still links through runtime/cgo: the per-package refusal stays
 // in force, and the standard library keeps its pure-Go paths.
@@ -126,7 +130,7 @@ func Load(modRoot string, flags Flags) (*Settings, error) {
 	if len(roots) == 0 && modRoot != "" {
 		roots = []string{modRoot}
 	}
-	s.Cgo = cgoDecision(roots, flags.Env.CGO_ENABLED, flags.RaceRuntime)
+	s.Cgo = cgoDecision(roots, flags.GOROOTSrc, flags.Env.CGO_ENABLED, flags.RaceRuntime)
 	s.Arena = anyRootArena(roots)
 	if s.Arena {
 		s.Experiment = WithArena(flags.Env.GOEXPERIMENT)
@@ -286,9 +290,12 @@ func archLevels(f *config.File, env Env) (amd64, arm64 string) {
 	return amd64, arm64
 }
 
-func cgoDecision(roots []string, cgoEnv string, raceRuntime bool) (c Cgo) {
+func cgoDecision(roots []string, gorootSrc, cgoEnv string, raceRuntime bool) (c Cgo) {
 	c.Changed = cgoEnv == "0" || cgoEnv == "1"
 	for _, root := range roots {
+		if gorootSrc != "" && (root == gorootSrc || root == filepath.Join(gorootSrc, "cmd")) {
+			continue
+		}
 		enabled, opinion := ModuleAt(root).CgoOpinion(cgoEnv)
 		if opinion {
 			c.Opinion = true
