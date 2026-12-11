@@ -51,8 +51,11 @@ func TestSurfaceUnionPredicates(t *testing.T) {
 	if !IsUnionTerm(union) {
 		t.Error("IsUnionTerm missed a union with terms")
 	}
-	if IsUnionTerm(types2.Typ[types2.Int]) {
-		t.Error("IsUnionTerm matched a basic type")
+	if !IsUnionTerm(types2.Typ[types2.Int]) {
+		t.Error("IsUnionTerm missed a single concrete term")
+	}
+	if IsUnionTerm(types2.NewInterfaceType(nil, nil)) {
+		t.Error("IsUnionTerm matched an embedded method-set interface")
 	}
 	if HasUnionTerms(types2.NewInterfaceType(nil, nil)) {
 		t.Error("HasUnionTerms matched an empty interface")

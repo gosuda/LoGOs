@@ -57,6 +57,14 @@ func siteDisplay(pos syntax.Pos, base string, line uint) (string, uint) {
 func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte) (bool, map[*syntax.File][]Edit) {
 	clearRodataPackage(pkg.Path()) // fresh read-only marks per compile.
 	clearOwnedConstants()
+	var unionEdits map[*syntax.File][]Edit
+	if base.LogosEject != "" {
+		var err error
+		unionEdits, err = EjectUnionEdits(info, files, src)
+		if err != nil {
+			base.Fatalf("logos eject: %v", err)
+		}
+	}
 	f := facts.Write(pkg, info, files, src)
 	f.BareUnions = bareUnions(pkg)
 	f.DualUse = dualUseUnionNames(pkg, info, files)
@@ -108,9 +116,12 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		fl.tupleFile = tupleFiles[fl.baseName]
 		tupleFiles[fl.baseName]++
 		fl.srcMap = origBuf(buf)
+		for _, e := range unionEdits[file] {
+			fl.splices = append(fl.splices, splice{start: fl.off(e.Start), end: fl.off(e.End), text: e.Text})
+		}
 		fl.lowerFile()
-		if fl.changed {
-			changed = true
+		changed = changed || fl.changed
+		if len(fl.splices) > 0 {
 			edits[file] = editsOf(data, fl.base, fl.splices)
 		}
 	}
@@ -135,6 +146,9 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		}
 		info.LogosCtFinish = prepared.finish
 		changed = true
+	}
+	for file, blanks := range unionImportEdits(info, src, edits, unionEdits) {
+		edits[file] = append(edits[file], blanks...)
 	}
 	clear(interpKinds) // Kinds of originals a const for replaced are never consumed; drop them with the rest.
 	if !changed {
@@ -246,6 +260,7 @@ func (pl *packageLower) declOf(tn *types2.TypeName) (*syntax.TypeDecl, []byte) {
 type fileLower struct {
 	pkg           *packageLower
 	ct            *ctLowerContext
+	caseAliases   *unionCaseAliases
 	file          *syntax.File
 	src           []byte
 	keywords      facts.KeywordIndex
@@ -943,6 +958,7 @@ func (fl *fileLower) newSite(pos syntax.Pos, line uint) string {
 func (fl *fileLower) lowerFile() {
 	fl.collectInterpKinds() // interpolation operand kinds before any rewrite.
 	fl.lowerComptime()      // comptime generic retirement, then const for unrolling, before any rewrite.
+	fl.eraseConstForUnions()
 	fl.lowerStructDefaults()
 	fl.scanRodataMarkers() // hand-written //logos:rodata lines.
 	fl.lowerZeroCopy()     // zero-copy string/bytes conversions.
@@ -967,11 +983,12 @@ func (fl *fileLower) lowerFile() {
 		}
 		scanForLiterals(fl, decl)
 	}
-	fl.endComptime()     // comptime import and erased-package imports, after pruning removed the dead branches.
-	fl.lowerSimd()       // array operators and reductions to IIFEs.
-	fl.lowerTuples()     // tuples to structs, pack/unpack.
-	fl.lowerLambdas()    // lambdas to function literals.
-	fl.lowerProperties() // property accessors, selector lowering, prop facts.
+	fl.insertLocalCaseAliases() // captures requested during const-switch body lowering reach the AST.
+	fl.endComptime()            // comptime import and erased-package imports, after pruning removed the dead branches.
+	fl.lowerSimd()              // array operators and reductions to IIFEs.
+	fl.lowerTuples()            // tuples to structs, pack/unpack.
+	fl.lowerLambdas()           // lambdas to function literals.
+	fl.lowerProperties()        // property accessors, selector lowering, prop facts.
 	fl.lowerFreezes()
 
 	fl.lowerStaticJSON() // generated MarshalJSON and UnmarshalJSON; sets needRT and needJSON before the imports.
@@ -1012,10 +1029,12 @@ func (fl *fileLower) lowerFile() {
 
 // genImports tracks synthesized and reused imports for one file being lowered.
 type genImports struct {
-	qual  map[string]string          // pkg path -> alias, monotone, never deleted
-	pkgs  map[string]*types2.Package // pkg path -> package object (if known)
-	used  map[string]bool            // every alias bound in this file, source and generated
-	order []string                   // pkg paths in allocation order
+	qual      map[string]string          // pkg path -> alias, monotone, never deleted
+	pkgs      map[string]*types2.Package // pkg path -> package object (if known)
+	used      map[string]bool            // every alias bound in this file, source and generated
+	order     []string                   // pkg paths in allocation order
+	caseQual  map[string]string          // pkg path -> alias for alternate unshadowed qualifiers
+	caseOrder []ctEjectImport            // alternate unshadowed qualifiers in allocation order
 }
 
 type logosImportSpec struct {

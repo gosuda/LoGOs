@@ -999,17 +999,19 @@ func ctEjectChildren(rec *types2.LogosCtInst, byID map[string]*types2.LogosCtIns
 // (consumer), where every other package is named through its owner
 // import qualifier.
 type ctEjectPrinter struct {
-	consumer *types2.Package
-	file     *syntax.File
-	names    map[string]string
-	owners   map[string]*types2.Package
-	records  map[string]*types2.LogosCtInst
-	imports  map[string]string
-	taken    map[string]bool
-	locals   map[string]bool
-	boxed    map[types2.Object]bool
-	added    []ctEjectImport
-	text     strings.Builder
+	consumer    *types2.Package
+	file        *syntax.File
+	names       map[string]string
+	owners      map[string]*types2.Package
+	records     map[string]*types2.LogosCtInst
+	imports     map[string]string
+	taken       map[string]bool
+	locals      map[string]bool
+	caseAliases *unionCaseAliases
+	caseRoots   []syntax.Node
+	boxed       map[types2.Object]bool
+	added       []ctEjectImport
+	text        strings.Builder
 
 	sites         map[string]*syntax.VarDecl
 	own           string
@@ -1179,7 +1181,8 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 		}
 	}
 	p.locals = ctEjectLocals(roots, facts)
-	defer func() { p.locals, p.boxed = nil, nil }()
+	p.caseRoots = roots
+	defer func() { p.locals, p.boxed, p.caseAliases, p.caseRoots = nil, nil, nil, nil }()
 	renames := make(map[types2.Object]string)
 	if obj := facts.Defs[rec.Decl.Name]; obj != nil {
 		renames[obj] = own
@@ -1258,6 +1261,12 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 	if p.visibilityErr != nil {
 		return p.visibilityErr
 	}
+	if p.caseAliases != nil {
+		restoreAliases := p.insertCtCaseAliases()
+		defer restoreAliases()
+	}
+	restoreUnions := ctEjectRuntimeUnionDecls(roots, facts)
+	defer restoreUnions()
 	var b strings.Builder
 	if _, err := syntax.Fprint(&b, rec.Decl, 0); err != nil {
 		return err
@@ -1335,10 +1344,13 @@ func ctEjectSiteID(e syntax.Expr, facts *types2.Info) string {
 }
 
 func (p *ctEjectPrinter) nameText(n *syntax.Name, facts *types2.Info, renames map[types2.Object]string, sels map[*syntax.Name]bool) (string, error) {
-	if n.Value == "_logos_ct_type" {
+	if n.Value == "_logos_ct_type" || n.Value == ctCaseTypeName {
 		typ := n.GetTypeInfo().Type
 		if typ == nil {
 			return "", fmt.Errorf("%s: comptime instance type without a checked type", n.Pos())
+		}
+		if n.Value == ctCaseTypeName {
+			return p.caseTypeText(typ, facts), nil
 		}
 		return p.typeText(typ), nil
 	}

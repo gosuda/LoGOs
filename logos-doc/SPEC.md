@@ -959,7 +959,9 @@ If the switched operand is a local or parameter that narrowing has proven non-ni
 
 A missing member MUST fail with `[correctness::nonexhaustive_switch]` listing misses in declaration order. [T-203.1]
 
-A case naming a sub-union MUST cover its members. [T-203.1]
+A case naming a sub-union MUST match only its members. If cases overlap through a sub-union, the first matching case in source order MUST run. Repeating an identical case type explicitly MUST remain a compile error. [T-203.1]
+
+If the compiler cannot name an imported member without changing its type identity, native compilation and ejection MUST report `[correctness::union_case_unnameable]` for that case. [T-203.1]
 
 Its result type MUST be the common type of the arms (identical types, the default type of untyped constants, or `T` when other arms are `nil`). [T-203.1]
 

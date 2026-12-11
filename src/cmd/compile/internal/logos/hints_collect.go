@@ -110,9 +110,9 @@ func (c *hintCollector) unionSwitch(tag syntax.Expr) {
 		return
 	}
 	t := c.info.TypeOf(guard.X)
-	members := unionMembers(t)
-	off, ok := c.file.offset(guard.Pos())
-	if members == nil || !ok {
+	members, ok := types2.LogosUnionTerms(t)
+	off, hasPosition := c.file.offset(guard.Pos())
+	if !ok || !hasPosition {
 		return
 	}
 	names := make([]string, len(members))
@@ -124,27 +124,6 @@ func (c *hintCollector) unionSwitch(tag syntax.Expr) {
 		Type:     types2.TypeString(t, c.qual),
 		Members:  names,
 	})
-}
-
-func unionMembers(t types2.Type) []types2.Type {
-	if t == nil {
-		return nil
-	}
-	iface, ok := types2.Unalias(t).Underlying().(*types2.Interface)
-	if !ok || !isClosedUnion(iface) {
-		return nil
-	}
-	var members []types2.Type
-	for i := range iface.NumEmbeddeds() {
-		u, ok := iface.EmbeddedType(i).(*types2.Union)
-		if !ok {
-			continue
-		}
-		for j := range u.Len() {
-			members = append(members, u.Term(j).Type())
-		}
-	}
-	return members
 }
 
 func (c *hintCollector) interp(e *syntax.InterpExpr) {

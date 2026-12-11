@@ -6,6 +6,15 @@ package types2
 
 import "bytes"
 
+func LogosTypeStringWithNames(typ Type, qf Qualifier, names func(*TypeName) string) string {
+	var buf bytes.Buffer
+	w := newTypeWriter(&buf, qf)
+	w.logosNames = names
+	w.logosLocal = true
+	w.typ(typ)
+	return buf.String()
+}
+
 // LogosEjectTypeString visits the objects named by the printed type.
 // It spells function-local types without a package qualifier.
 func LogosEjectTypeString(typ Type, qf Qualifier, visit func(Object)) string {
@@ -28,4 +37,15 @@ func (w *typeWriter) logosTypeName(obj *TypeName) bool {
 		w.logosName(obj)
 	}
 	return w.logosCgoTypeName(obj)
+}
+
+func (w *typeWriter) logosRenamedType(obj *TypeName) bool {
+	if w.logosNames == nil {
+		return false
+	}
+	if name := w.logosNames(obj); name != "" {
+		w.string(name)
+		return true
+	}
+	return false
 }

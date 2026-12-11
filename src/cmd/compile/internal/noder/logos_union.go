@@ -205,23 +205,13 @@ func (w *writer) logosUnderlying(obj *types2.TypeName, under types2.Type) {
 		w.typ(under)
 		return
 	}
-	methods := make([]*types2.Func, 0, iface.NumExplicitMethods())
-	for i := range iface.NumExplicitMethods() {
-		methods = append(methods, iface.ExplicitMethod(i))
-	}
-	var kept []types2.Type
-	for i := range iface.NumEmbeddeds() {
-		if e := iface.EmbeddedType(i); !logos.IsUnionTerm(e) {
-			kept = append(kept, e)
-		}
-	}
-	w.typ(types2.NewInterfaceType(methods, kept))
+	w.typ(types2.LogosRuntimeInterface(iface))
 }
 
 func logosCaptureUnionTypes(info *types2.Info, files []*syntax.File) map[string]*types2.Interface {
 	var rows map[string]*types2.Interface
 	for obj, use := range logos.ClassifyDeclaredUnions(info, files) {
-		if use != logos.UnionValueOnly || obj.Parent() != obj.Pkg().Scope() {
+		if obj.IsAlias() || use != logos.UnionValueOnly || obj.Parent() != obj.Pkg().Scope() {
 			continue
 		}
 		iface := obj.Type().Underlying().(*types2.Interface)

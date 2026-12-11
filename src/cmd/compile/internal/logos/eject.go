@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/editmap"
@@ -191,37 +192,11 @@ func KeepUnionDecl(m map[*types2.TypeName]UnionUse, obj *types2.TypeName) bool {
 }
 
 func HasUnionTerms(iface *types2.Interface) bool {
-	for i := range iface.NumEmbeddeds() {
-		if IsUnionTerm(iface.EmbeddedType(i)) {
-			return true
-		}
-	}
-	return false
+	return !iface.IsMethodSet()
 }
 
 func IsUnionTerm(t types2.Type) bool {
-	u, ok := t.(*types2.Union)
-	return ok && u.Len() > 0
-}
-
-func isClosedUnion(iface *types2.Interface) bool {
-	closed := false
-	for i := range iface.NumEmbeddeds() {
-		u, ok := iface.EmbeddedType(i).(*types2.Union)
-		if !ok {
-			continue
-		}
-		if u.Len() == 0 {
-			continue
-		}
-		closed = true
-		for j := range u.Len() {
-			if u.Term(j).Tilde() {
-				return false
-			}
-		}
-	}
-	return closed
+	return t != nil && !types2.IsInterface(t)
 }
 
 type unionDecl struct {
@@ -239,7 +214,7 @@ func ClassifyDeclaredUnions(info *types2.Info, files []*syntax.File) map[*types2
 	return classifyUnions(info, files).modes
 }
 
-func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
+func classifyUnions[Node syntax.Node](info *types2.Info, roots []Node) *unionClass {
 	c := &unionClass{
 		modes: make(map[*types2.TypeName]UnionUse),
 		decls: make(map[*types2.TypeName]*unionDecl),
@@ -250,7 +225,7 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 	unions := make(map[*types2.TypeName]bool)
 	var bareEdges [][2]*types2.TypeName
 	barePos := make(map[*syntax.Name]bool)
-	for _, file := range files {
+	for _, file := range roots {
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			td, ok := n.(*syntax.TypeDecl)
 			if !ok {
@@ -260,16 +235,18 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 			if !ok || obj == nil {
 				return true
 			}
-			if td.Alias {
-				return true
-			}
 			iface, ok := obj.Type().Underlying().(*types2.Interface)
 			if !ok || !HasUnionTerms(iface) {
 				return true
 			}
+			it, inline := unwrapParen(td.Type).(*syntax.InterfaceType)
+			if td.Alias && !inline {
+				return true
+			}
 			unions[obj] = true
-			if it, ok := td.Type.(*syntax.InterfaceType); ok {
-				c.decls[obj] = &unionDecl{decl: td, iface: it, file: file}
+			if inline {
+				source, _ := syntax.Node(file).(*syntax.File)
+				c.decls[obj] = &unionDecl{decl: td, iface: it, file: source}
 			} else if target := unionNameRef(info, td.Type); target != nil && target != obj {
 				bareEdges = append(bareEdges, [2]*types2.TypeName{obj, target})
 				if name := bareRefName(td.Type); name != nil {
@@ -301,7 +278,7 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 		pos[n] = true
 		note(resolveUnionRef(info.Uses[n]), dst)
 	}
-	for _, file := range files {
+	for _, file := range roots {
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			var list []*syntax.Field
 			switch n := n.(type) {
@@ -342,18 +319,24 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 				walkEmbeddedNames(e.X, mark)
 				walkEmbeddedNames(e.Y, mark)
 			}
+		case *syntax.InterfaceType:
+			for _, f := range e.MethodList {
+				if f != nil && f.Name == nil && f.Type != nil {
+					walkEmbeddedNames(f.Type, mark)
+				}
+			}
 		}
 	}
 	markConstraintName := func(name *syntax.Name) {
 		noteAll(name, constraintPos, constraint)
 	}
-	for _, file := range files {
+	for _, file := range roots {
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			td, ok := n.(*syntax.TypeDecl)
-			if !ok || td.Alias {
+			if !ok {
 				return true
 			}
-			it, ok := td.Type.(*syntax.InterfaceType)
+			it, ok := unwrapParen(td.Type).(*syntax.InterfaceType)
 			if !ok {
 				return true
 			}
@@ -386,7 +369,7 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 	}
 
 	aliasPos := make(map[*syntax.Name]bool)
-	for _, file := range files {
+	for _, file := range roots {
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			td, ok := n.(*syntax.TypeDecl)
 			if !ok || !td.Alias || td.Type == nil {
@@ -398,8 +381,58 @@ func classifyUnions(info *types2.Info, files []*syntax.File) *unionClass {
 			return true
 		})
 	}
-	for _, file := range files {
+
+	skipped := make(map[syntax.Expr]bool)
+	markCase := func(cases syntax.Expr, bound bool) {
+		if cases == nil {
+			return
+		}
+		elems := caseElems(cases)
+		for _, e := range elems {
+			if _, finite := types2.LogosUnionTerms(info.TypeOf(e)); !finite {
+				continue
+			}
+			skipped[e] = true
+			if bound && len(elems) == 1 {
+				if name := aliasBaseName(e); name != nil {
+					note(resolveUnionRef(info.Uses[name]), value)
+				}
+			}
+		}
+	}
+	for _, file := range roots {
 		syntax.Inspect(file, func(n syntax.Node) bool {
+			switch s := n.(type) {
+			case *syntax.SwitchStmt:
+				if guard, ok := s.Tag.(*syntax.TypeSwitchGuard); ok {
+					for _, clause := range s.Body {
+						markCase(clause.Cases, guard.Lhs != nil)
+					}
+				}
+			case *syntax.SwitchExpr:
+				if guard, ok := s.Tag.(*syntax.TypeSwitchGuard); ok {
+					for _, arm := range s.Arms {
+						markCase(arm.Cases, guard.Lhs != nil)
+					}
+				}
+			case *syntax.ConstSwitchStmt:
+				_, _, static := types2.LogosConstSelectedElem(info, s)
+				if static {
+					skipped[s.Targ] = true
+				}
+				for _, clause := range s.Cases {
+					for _, e := range clause.Elems {
+						if !static && types2.LogosConstCaseMembers(info.TypeOf(e.Type)) == nil {
+							continue
+						}
+						skipped[e.Type] = true
+					}
+				}
+			case syntax.Expr:
+				if skipped[s] {
+					return false
+				}
+			}
 			name, ok := n.(*syntax.Name)
 			if !ok || constraintPos[name] || embedPos[name] || barePos[name] || aliasPos[name] {
 				return true
@@ -442,13 +475,17 @@ func resolveUnionRef(obj types2.Object) *types2.TypeName {
 	if !ok || tn == nil {
 		return nil
 	}
-	if tn.IsAlias() {
-		if n, ok := types2.Unalias(tn.Type()).(*types2.Named); ok && n != nil {
-			return n.Obj()
+	for current := tn.Type(); ; {
+		switch t := current.(type) {
+		case *types2.Named:
+			return t.Obj()
+		case *types2.Alias:
+			tn = t.Obj()
+			current = t.Rhs()
+		default:
+			return tn
 		}
-		return nil
 	}
-	return tn
 }
 
 func bareRefName(e syntax.Expr) *syntax.Name {
@@ -482,7 +519,7 @@ func unionNameRef(info *types2.Info, e syntax.Expr) *types2.TypeName {
 }
 
 func NativeUnionEdits(info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte) map[*syntax.File][]Edit {
-	return unionEjectEdits(classifyUnions(info, files), src)
+	return unionEjectEdits(info, classifyUnions(info, files), src)
 }
 
 func EjectUnionEdits(info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte) (map[*syntax.File][]Edit, error) {
@@ -497,10 +534,13 @@ func EjectUnionEdits(info *types2.Info, files []*syntax.File, src map[*syntax.Fi
 		slices.Sort(dual)
 		return nil, errors.New(DualUseMessage(dual[0]))
 	}
-	return unionEjectEdits(c, src), nil
+	return unionEjectEdits(info, c, src), nil
 }
 
-func UnionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, union map[*syntax.File][]Edit) map[*syntax.File][]Edit {
+func unionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, union map[*syntax.File][]Edit) map[*syntax.File][]Edit {
+	if len(union) == 0 {
+		return nil
+	}
 	out := make(map[*syntax.File][]Edit)
 	for file, erasures := range union {
 		data, ok := src[file]
@@ -554,8 +594,7 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 		}
 		if generated == nil {
 			generated = make(map[string]bool)
-			all := append(slices.Clone(lowered), erasures...)
-			text, err := ApplyEdits(data, file.Pos().FileBase(), all)
+			text, err := ApplyEdits(data, file.Pos().FileBase(), lowered)
 			if err != nil {
 				panic("logos: union import edits overlap lowering edits: " + err.Error())
 			}
@@ -624,7 +663,7 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 	return editsOf(data, file.Pos().FileBase(), blanks)
 }
 
-func unionEjectEdits(c *unionClass, src map[*syntax.File][]byte) map[*syntax.File][]Edit {
+func unionEjectEdits(info *types2.Info, c *unionClass, src map[*syntax.File][]byte) map[*syntax.File][]Edit {
 	out := make(map[*syntax.File][]Edit)
 	for obj, use := range c.modes {
 		if use != UnionValueOnly {
@@ -638,11 +677,10 @@ func unionEjectEdits(c *unionClass, src map[*syntax.File][]byte) map[*syntax.Fil
 		if !ok {
 			continue
 		}
-		under, ok := obj.Type().Underlying().(*types2.Interface)
-		if !ok || !isClosedUnion(under) {
+		if _, ok := types2.LogosUnionTerms(obj.Type()); !ok {
 			continue
 		}
-		splices, ok := unionSplices(ud, data)
+		splices, ok := unionSplices(info, ud, data)
 		if !ok {
 			continue
 		}
@@ -652,43 +690,152 @@ func unionEjectEdits(c *unionClass, src map[*syntax.File][]byte) map[*syntax.Fil
 	return out
 }
 
-func unionSplices(ud *unionDecl, data []byte) ([]splice, bool) {
+func (fl *fileLower) eraseConstForUnions() {
+	if base.LogosEject == "" || len(fl.regions) == 0 {
+		return
+	}
+	c := classifyUnions(fl.pkg.info, []*syntax.File{fl.file})
+	for obj, d := range c.decls {
+		if c.modes[obj] != UnionValueOnly {
+			continue
+		}
+		if fl.regionFor(d.decl.Pos()) == nil {
+			continue
+		}
+		if _, ok := types2.LogosUnionTerms(obj.Type()); !ok {
+			continue
+		}
+		splices, ok := unionSplices(fl.pkg.info, d, fl.src)
+		if !ok {
+			continue
+		}
+		for _, sp := range splices {
+			fl.appendSplice(sp)
+		}
+	}
+}
+
+func unionSplices(info *types2.Info, ud *unionDecl, data []byte) ([]splice, bool) {
 	starts := lineStarts(data)
 	off := func(p syntax.Pos) int {
 		return starts[p.Line()-1] + int(p.Col()) - 1
 	}
-	closeOff := interfaceClose(data, off(ud.iface.Pos()))
+	splices, terms := runtimeInterfaceSplices(info, ud.iface, data, off)
+	if len(terms) == 0 {
+		return nil, false
+	}
+	end := stmtEnd(data, off(ud.decl.Pos()))
+	for end < len(data) && (data[end] == ' ' || data[end] == '\t') {
+		end++
+	}
+	if end < len(data) && data[end] == ';' {
+		end++
+	}
+	end = extendPastLineComment(data, end)
+	comment := "\n// LoGOs union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
+	return append(splices, splice{start: end, end: end, text: comment}), true
+}
+
+func runtimeInterfaceSplices(info *types2.Info, iface *syntax.InterfaceType, data []byte, off func(syntax.Pos) int) ([]splice, []string) {
+	closeOff := interfaceClose(data, off(iface.Pos()))
 	var splices []splice
 	var terms []string
-	for i, f := range ud.iface.MethodList {
-		if f == nil || f.Type == nil {
+	for i, f := range iface.MethodList {
+		if f == nil || f.Name != nil || f.Type == nil {
 			continue
 		}
-		op, ok := unwrapParen(f.Type).(*syntax.Operation)
-		if !ok || op.Op != syntax.Or {
+		t := info.TypeOf(f.Type)
+		if types2.LogosRuntimeInterfaceEmbed(t) != nil {
+			if nested, ok := unwrapParen(f.Type).(*syntax.InterfaceType); ok {
+				nestedSplices, nestedTerms := runtimeInterfaceSplices(info, nested, data, off)
+				splices = append(splices, nestedSplices...)
+				terms = append(terms, nestedTerms...)
+			}
 			continue
 		}
-		start := off(unionStart(f.Type))
+		start := off(syntax.StartPos(f.Type))
 		limit := closeOff
-		if i+1 < len(ud.iface.MethodList) {
-			if next := ud.iface.MethodList[i+1]; next != nil && next.Type != nil {
+		if i+1 < len(iface.MethodList) {
+			if next := iface.MethodList[i+1]; next != nil && next.Type != nil {
 				limit = off(fieldPos(next))
 			}
 		}
 		end := lastTokenEnd(data, start, limit)
 		if end <= start {
-			return nil, false
+			return nil, nil
 		}
 		terms = append(terms, string(data[start:end]))
 		splices = append(splices, splice{start: start, end: end})
 	}
-	if len(terms) == 0 {
-		return nil, false
+	return splices, terms
+}
+
+func ctEjectRuntimeUnionDecls(roots []syntax.Node, info *types2.Info) func() {
+	type change struct {
+		iface  *syntax.InterfaceType
+		fields []*syntax.Field
 	}
-	end := stmtEnd(data, off(ud.decl.Pos()))
-	end = extendPastLineComment(data, end)
-	comment := "\n// LoGOs union: " + strings.Join(terms, "; ")
-	return append(splices, splice{start: end, end: end, text: comment}), true
+	var changes []change
+	var project func(iface *syntax.InterfaceType)
+	project = func(iface *syntax.InterfaceType) {
+		if iface == nil {
+			return
+		}
+		var fields []*syntax.Field
+		for _, f := range iface.MethodList {
+			if f == nil {
+				continue
+			}
+			if f.Name != nil {
+				fields = append(fields, f)
+				continue
+			}
+			if f.Type == nil {
+				continue
+			}
+			if types2.LogosRuntimeInterfaceEmbed(info.TypeOf(f.Type)) == nil {
+				continue
+			}
+			fields = append(fields, f)
+			if nested, ok := unwrapParen(f.Type).(*syntax.InterfaceType); ok {
+				project(nested)
+			}
+		}
+		if len(fields) != len(iface.MethodList) {
+			changes = append(changes, change{iface: iface, fields: iface.MethodList})
+			iface.MethodList = fields
+		}
+	}
+	modes := classifyUnions(info, roots).modes
+	for _, root := range roots {
+		if root == nil {
+			continue
+		}
+		syntax.Inspect(root, func(n syntax.Node) bool {
+			d, ok := n.(*syntax.TypeDecl)
+			if !ok {
+				return true
+			}
+			iface, ok := d.Type.(*syntax.InterfaceType)
+			if !ok {
+				return true
+			}
+			obj, ok := info.Defs[d.Name].(*types2.TypeName)
+			if !ok || modes[obj] != UnionValueOnly {
+				return true
+			}
+			if _, ok := types2.LogosUnionTerms(obj.Type()); !ok {
+				return true
+			}
+			project(iface)
+			return true
+		})
+	}
+	return func() {
+		for i := len(changes) - 1; i >= 0; i-- {
+			changes[i].iface.MethodList = changes[i].fields
+		}
+	}
 }
 
 func fieldPos(f *syntax.Field) syntax.Pos {
