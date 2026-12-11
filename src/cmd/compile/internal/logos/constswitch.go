@@ -7,6 +7,7 @@ package logos
 import (
 	"fmt"
 	"go/token"
+	"iter"
 	"reflect"
 	"slices"
 	"strconv"
@@ -31,7 +32,8 @@ type cswCase struct {
 	body []syntax.Stmt
 	kind cswKind
 
-	spell otext
+	spell   otext
+	members iter.Seq[types2.Type]
 
 	lo, hi int
 
@@ -165,6 +167,9 @@ func (c *cswLower) caseAtElem(syn *syntax.ConstSwitchCase, elem int, body []synt
 		cs.kind = cswTilde
 	} else if _, ok := types2.Unalias(typ).Underlying().(*types2.Interface); ok {
 		cs.kind = cswIface
+	}
+	if cs.kind == cswIface {
+		cs.members = types2.LogosConstCaseMembers(typ)
 	}
 	return cs
 }
@@ -327,13 +332,31 @@ type cswHostArm struct {
 }
 
 func (c *cswLower) cond(cs *cswCase) (syntax.Expr, otext) {
-	c.fl.needRT = true
 	tag := c.spell(c.fl.off(c.stmt.Pos()), c.fl.off(c.stmt.Lbrace))
-	helper := "Implements"
-	if cs.kind == cswTilde {
-		helper = "TildeIs"
+	var text otext
+	if cs.members != nil {
+		var terms []otext
+		for member := range cs.members {
+			_, spell, ok := c.fl.unionCaseType(member, cs.syn.Case)
+			if !ok {
+				base.Errorf("%s: [correctness::union_case_unnameable] sub-union %s has member %s that cannot be named", cs.syn.Case, cs.spell.s, member)
+				continue
+			}
+			terms = append(terms, cat(gen("interface{}([0]*"), tag, gen("{}) == interface{}([0]*"+spell+"{})")))
+		}
+		if len(terms) == 0 {
+			text = gen("0 != 0")
+		} else {
+			text = joinO(terms, " || ")
+		}
+	} else {
+		c.fl.needRT = true
+		helper := "Implements"
+		if cs.kind == cswTilde {
+			helper = "TildeIs"
+		}
+		text = cat(gen(rtAlias+"."+helper+"["), tag, gen(", "), cs.spell, gen("]()"))
 	}
-	text := cat(gen(rtAlias+"."+helper+"["), tag, gen(", "), cs.spell, gen("]()"))
 	expr, ok := parseExprAt(text.s, cs.syn.Case)
 	if !ok {
 		base.Fatalf("logos: const switch case %s at %s cannot be respelled", cs.spell.s, cs.syn.Case.String())
@@ -460,6 +483,9 @@ func (c *cswLower) lowerHostArm(syn *syntax.ConstSwitchCase, elem int, armTag st
 	fnBody.List = c.fc.lowerConstIfList(fnBody.List)
 	cs := cswCase{syn: syn, elem: elem, body: fnBody.List, kind: kind}
 	cs.spell = c.caseSpell(e, typ)
+	if kind == cswIface {
+		cs.members = types2.LogosConstCaseMembers(typ)
+	}
 	cs.sub = c.info.LogosConstCases[types2.LogosConstCaseKey{Case: syn, Elem: elem}]
 	cs.lo, cs.hi = region.start, region.end
 	cs.close = syn.Case
@@ -468,18 +494,18 @@ func (c *cswLower) lowerHostArm(syn *syntax.ConstSwitchCase, elem int, armTag st
 	arm := cswHostArm{head: head, headText: headText, body: lowered, region: region, pos: syn.Case, close: c.armClose(syn)}
 	if kind == cswExact {
 		tag := c.spell(fl.off(c.stmt.Pos()), fl.off(c.stmt.Lbrace))
-		tagExpr, ok := parseExprAt("any((*"+tag.s+")(nil))", syn.Case)
+		tagExpr, ok := parseExprAt("interface{}([0]*"+tag.s+"{})", syn.Case)
 		if !ok {
 			base.Fatalf("logos: const switch tag %s at %s cannot be respelled", tag.s, syn.Case.String())
 		}
-		ptr, ok := parseExprAt("*"+cs.spell.s, syn.Case)
+		ptr, ok := parseExprAt("[0]*"+cs.spell.s, syn.Case)
 		if !ok {
 			base.Fatalf("logos: const switch case %s at %s cannot be respelled", cs.spell.s, syn.Case.String())
 		}
 		asrt := at(&syntax.AssertExpr{X: tagExpr, Type: ptr}, syn.Case)
 		okName := c.fl.cswName("ok")
 		arm.init = defineOf(syn.Case, []syntax.Expr{nameOf(syn.Case, "_"), nameOf(syn.Case, okName)}, []syntax.Expr{asrt})
-		arm.initText = gen("_, " + okName + " := any((*" + tag.s + ")(nil)).(*" + cs.spell.s + ")")
+		arm.initText = gen("_, " + okName + " := interface{}([0]*" + tag.s + "{}).([0]*" + cs.spell.s + ")")
 		arm.hasInit = true
 		arm.cond = nameOf(syn.Case, okName)
 		arm.condText = gen(okName)
@@ -832,7 +858,7 @@ func (c *cswLower) typeSwitch(exacts, rest []*cswCase, done string) (syntax.Stmt
 		pos = rest[0].syn.Case
 	}
 	tag := c.spell(c.fl.off(c.stmt.Pos()), c.fl.off(c.stmt.Lbrace))
-	guard, ok := parseExprAt("any((*"+tag.s+")(nil))", pos)
+	guard, ok := parseExprAt("interface{}([0]*"+tag.s+"{})", pos)
 	if !ok {
 		base.Fatalf("logos: const switch tag %s at %s cannot be respelled", tag.s, pos.String())
 	}
@@ -840,15 +866,15 @@ func (c *cswLower) typeSwitch(exacts, rest []*cswCase, done string) (syntax.Stmt
 		Tag:    at(&syntax.TypeSwitchGuard{X: guard}, pos),
 		Rbrace: c.stmt.Rbrace,
 	}, pos)
-	text := cat(gen("switch any((*"), tag, gen(")(nil)).(type) {"))
+	text := cat(gen("switch interface{}([0]*"), tag, gen("{}).(type) {"))
 	for _, cs := range exacts {
 		stmts, bodyText := c.caseBody(cs, done)
-		ptr, ok := parseExprAt("*"+cs.spell.s, cs.syn.Case)
+		ptr, ok := parseExprAt("[0]*"+cs.spell.s, cs.syn.Case)
 		if !ok {
 			base.Fatalf("logos: const switch case %s at %s cannot be respelled", cs.spell.s, cs.syn.Case.String())
 		}
 		sw.Body = append(sw.Body, at(&syntax.CaseClause{Cases: ptr, Body: stmts}, cs.syn.Case))
-		text = cat(text, gen("\ncase *"), cs.spell, gen(":"), bodyText)
+		text = cat(text, gen("\ncase [0]*"), cs.spell, gen(":"), bodyText)
 	}
 	if len(rest) > 0 {
 		chain, chainText := c.chainIf(rest, done)
@@ -917,7 +943,55 @@ func (c *cswLower) caseBody(cs *cswCase, done string) ([]syntax.Stmt, otext) {
 	return append(head, lowered...), cat(headText, bodyText)
 }
 
+func (c *cswLower) finiteCaseSpell(cs *cswCase) string {
+	var methods []*types2.Func
+	boxed := false
+	for _, stmt := range cs.body {
+		syntax.Inspect(stmt, func(n syntax.Node) bool {
+			if boxed {
+				return false
+			}
+			if e, ok := n.(syntax.Expr); ok && c.info.LogosConstConv[e].Case == cs.syn {
+				boxed = true
+				return false
+			}
+			if sel, ok := n.(*syntax.SelectorExpr); ok && c.info.LogosConstSel[sel].Case == cs.syn {
+				method := c.info.Uses[sel.Sel].(*types2.Func)
+				if !slices.Contains(methods, method) {
+					methods = append(methods, method)
+				}
+			}
+			return true
+		})
+		if boxed {
+			break
+		}
+	}
+	if !boxed {
+		if len(methods) == 0 {
+			return ""
+		}
+		if _, projected, ok := c.fl.unionCaseType(types2.NewInterfaceType(methods, nil), cs.syn.Case); ok {
+			return projected
+		}
+	}
+	typ := checkedTypeOf(c.info, cs.syn.Elems[cs.elem].Type)
+	_, spell, ok := c.fl.unionCaseType(unionValueType(typ), cs.syn.Case)
+	if !ok {
+		base.Errorf("%s: [correctness::union_case_unnameable] sub-union %s has method interface that cannot be named", cs.syn.Case, cs.spell.s)
+		return ""
+	}
+	return spell
+}
+
 func (c *cswLower) caseHead(cs *cswCase) ([]syntax.Stmt, otext) {
+	spell := cs.spell.s
+	if cs.members != nil {
+		spell = c.finiteCaseSpell(cs)
+		if spell == "" {
+			return nil, otext{}
+		}
+	}
 	var head []syntax.Stmt
 	var headText otext
 	if cs.kind == cswIface || cs.sub.Target != nil {
@@ -925,14 +999,14 @@ func (c *cswLower) caseHead(cs *cswCase) ([]syntax.Stmt, otext) {
 		// type: every respelled name resolves to it even inside blocks
 		// that redeclare the case type's own name.
 		cs.alias = c.fl.cswName("caseT")
-		typ, ok := parseExprAt(cs.spell.s, cs.syn.Case)
+		typ, ok := parseExprAt(spell, cs.syn.Case)
 		if !ok {
-			base.Fatalf("logos: const switch case %s at %s cannot be respelled", cs.spell.s, cs.syn.Case.String())
+			base.Fatalf("logos: const switch case %s at %s cannot be respelled", spell, cs.syn.Case.String())
 		}
 		head = append(head, at(&syntax.DeclStmt{DeclList: []syntax.Decl{
 			at(&syntax.TypeDecl{Name: nameOf(cs.syn.Case, cs.alias), Alias: true, Type: typ}, cs.syn.Case),
 		}}, cs.syn.Case))
-		headText = gen("type " + cs.alias + " = " + cs.spell.s + "\n")
+		headText = gen("type " + cs.alias + " = " + spell + "\n")
 	}
 	if cs.kind == cswIface {
 		selWraps := c.wrapSelectors(cs.body, cs)
@@ -991,11 +1065,8 @@ func (c *cswLower) rewriteRebound(cs *cswCase) ([]syntax.Stmt, otext) {
 		dtext = cat(dtext, gen("type "+a+" = "+spellText+"\n"))
 		return a
 	}
-	// len/cap of a rebound array variable is a constant expression; a
-	// pointer into its storage is not. Rewrite such arguments to a nil
-	// pointer dereference, which len/cap accept without evaluation. The
-	// dereference spells the variable's own substituted type: it may carry
-	// a different length than the case type.
+	// Keep len and cap constant using the rebound array's own type,
+	// whose length can differ from the case type.
 	for _, s := range cs.body {
 		syntax.Inspect(s, func(n syntax.Node) bool {
 			call, ok := n.(*syntax.CallExpr)
@@ -1027,7 +1098,7 @@ func (c *cswLower) rewriteRebound(cs *cswCase) ([]syntax.Stmt, otext) {
 			if _, ok := types2.Unalias(sub).Underlying().(*types2.Array); !ok {
 				return true
 			}
-			text := "(*(*" + aliasFor(c.cswSpell(sub)) + ")(nil))"
+			text := aliasFor(c.cswSpell(sub)) + "{}"
 			e, ok := parseExprAt(text, arg.Pos())
 			if !ok {
 				base.Fatalf("logos: const switch len/cap argument at %s cannot be respelled", arg.Pos().String())

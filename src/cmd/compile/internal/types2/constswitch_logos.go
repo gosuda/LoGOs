@@ -5,6 +5,8 @@
 package types2
 
 import (
+	"iter"
+
 	"cmd/compile/internal/syntax"
 	. "internal/types/errors"
 )
@@ -326,6 +328,40 @@ func logosConstCaseKind(typ Type, tilde bool) logosCaseKind {
 	}
 }
 
+// LogosConstCaseMembers traverses the exact checked members of a finite const-switch case.
+func LogosConstCaseMembers(t Type) iter.Seq[Type] {
+	if t == nil {
+		return nil
+	}
+	iface := asInterface(t)
+	if iface == nil {
+		return nil
+	}
+	tset := iface.typeSet()
+	if !tset.IsEmpty() && !logosIsClosed(tset) {
+		return nil
+	}
+	return func(yield func(Type) bool) {
+		for _, term := range tset.terms {
+			if missing, _ := MissingMethod(term.typ, iface, true); missing != nil {
+				continue
+			}
+			if !yield(term.typ) {
+				return
+			}
+		}
+	}
+}
+
+func logosConstIncludes(members iter.Seq[Type], tag Type) bool {
+	for member := range members {
+		if Identical(member, tag) {
+			return true
+		}
+	}
+	return false
+}
+
 func LogosConstSelectedCase(info *Info, s *syntax.ConstSwitchStmt) (sel *syntax.ConstSwitchCase, static bool) {
 	sel, _, static = LogosConstSelectedElem(info, s)
 	return sel, static
@@ -389,6 +425,9 @@ func logosConstElemMatches(tag Type, typ Type, tilde bool, isDefault bool) bool 
 		cb, ok := underBasic(typ)
 		return ok && Identical(ub, cb)
 	case logosCaseIface:
+		if members := LogosConstCaseMembers(typ); members != nil {
+			return logosConstIncludes(members, tag)
+		}
 		iface, _ := Unalias(typ).Underlying().(*Interface)
 		return iface != nil && Implements(tag, iface)
 	default:
@@ -422,6 +461,22 @@ func (check *Checker) logosCaseCovered(info *logosCaseInfo, seen []logosCaseInfo
 	if !fieldTag && info.kind == logosCaseExact && !check.logosCaseSatisfiable(info.typ, tag, tagPend) {
 		return true
 	}
+	if members := LogosConstCaseMembers(info.typ); members != nil {
+		nonempty := false
+		for member := range members {
+			if !check.logosCaseCoveredByEarlier(&logosCaseInfo{kind: logosCaseExact, typ: member}, seen) {
+				return false
+			}
+			nonempty = true
+		}
+		if nonempty {
+			return true
+		}
+	}
+	return check.logosCaseCoveredByEarlier(info, seen)
+}
+
+func (check *Checker) logosCaseCoveredByEarlier(info *logosCaseInfo, seen []logosCaseInfo) bool {
 	for i := range seen {
 		if check.logosCaseCoveredBy(&seen[i], info) {
 			return true
@@ -451,7 +506,13 @@ func (check *Checker) logosCaseCoveredBy(prev, info *logosCaseInfo) bool {
 	case logosCaseTilde:
 		return logosCoversTilde(prev, info.typ)
 	}
-	return prev.kind == logosCaseIface && logosMethodSetCovers(prev.iface(), info.iface())
+	if prev.kind != logosCaseIface {
+		return false
+	}
+	if LogosConstCaseMembers(prev.typ) != nil {
+		return false
+	}
+	return logosMethodSetCovers(prev.iface(), info.iface())
 }
 
 func (check *Checker) logosCoversExact(prev *logosCaseInfo, typ Type) bool {
@@ -460,6 +521,9 @@ func (check *Checker) logosCoversExact(prev *logosCaseInfo, typ Type) bool {
 		return Identical(prev.typ, typ)
 	case logosCaseTilde:
 		return logosUnderlyingIs(typ, prev.typ)
+	}
+	if members := LogosConstCaseMembers(prev.typ); members != nil {
+		return logosConstIncludes(members, typ)
 	}
 	return check.implements(typ, prev.iface(), false, nil)
 }

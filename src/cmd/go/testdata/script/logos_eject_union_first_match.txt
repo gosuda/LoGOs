@@ -1,0 +1,132 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1274/bin/go
+
+logos run .
+! stderr 'unreachable'
+stderr '^1 2 3$'
+stderr '^1 0 0$'
+stderr '^true false true$'
+stderr '^1 0 1 0$'
+stderr '^2 1 0$'
+stderr '^1 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+! stderr 'unreachable'
+stderr '^1 2 3$'
+stderr '^1 0 0$'
+stderr '^true false true$'
+stderr '^1 0 1 0$'
+stderr '^2 1 0$'
+stderr '^1 0$'
+
+-- go.mod --
+module example.com/firstmatch
+
+go 1.27
+-- main.lgo --
+package main
+
+import "comptime"
+
+type U interface{ int | string | bool }
+type IntString interface{ int | string }
+type Only interface{ int }; func marker() int { return 1 }
+type Intersection interface{ any | int; string }
+type A int
+type Embedded interface { struct {
+	A
+} }
+
+func overlap(x U) int {
+	return switch x.(type) {
+	case int => marker()
+	case IntString => 2
+	default => 3
+	}
+}
+
+func intersection(x any) int {
+	switch x.(type) {
+	case Intersection: return 1
+	default: return 0
+	}
+}
+
+func embedded(x any) bool {
+	type A bool
+	switch x.(type) {
+	case Embedded: return true
+	default: return false
+	}
+}
+
+func local() bool {
+	type Member int
+	type Small interface{ struct{ *Member } }
+	var x any = struct{ *Member }{new(Member)}
+	{
+		type Member bool
+		switch x.(type) {
+		case Small: return true
+		default: return false
+		}
+	}
+}
+
+func dropped(x any) int {
+	n := 7
+	switch v := x.(type) {
+	case int: return 1
+	case Only:
+		inner := n
+		println("unreachable", v)
+		return inner
+	default: return 0
+	}
+}
+
+func expression(x any) int {
+	n := 7
+	return switch v := x.(type) {
+	case Only => 1
+	case int => n + v
+	default => 0
+	}
+}
+
+func prepared[T any](x any) int {
+	const if comptime.IsStruct[T]() {
+		type A bool
+		n := 7
+		switch v := x.(type) {
+		case Embedded: return 2
+		case int: return 1
+		case Only: _ = v; return n
+		default: return 0
+		}
+	}
+	return -1
+}
+
+func preparedExpr[T any](x any) int {
+	const if comptime.IsStruct[T]() {
+		n := 7
+		return switch v := x.(type) {
+		case int => 1
+		case Only => n + any(v).(int)
+		default => 0
+		}
+	}
+	return -1
+}
+
+func main() {
+	println(overlap(1), overlap("s"), overlap(false))
+	println(intersection("s"), intersection(1), intersection(true))
+	println(embedded(struct{A}{}), embedded(struct{A int}{}), local())
+	println(dropped(1), dropped("s"), expression(1), expression(false))
+	println(prepared[struct{}](struct{A}{}), prepared[struct{}](1), prepared[struct{}]("s"))
+	println(preparedExpr[struct{}](1), preparedExpr[struct{}]("s"))
+}

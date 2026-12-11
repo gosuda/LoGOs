@@ -1250,13 +1250,15 @@ func (w ctWalker) trySwitchExprSyntax(e *syntax.SwitchExpr) (syntax.Expr, []synt
 	tag := w.expressions(&sw.Tag)
 	guard, isType := sw.Tag.(*syntax.TypeSwitchGuard)
 	var seen []types2.Type
+	var dropped droppedCaseUses
 	var armPrelude bool
 	for _, arm := range e.Arms {
 		cases := arm.Cases
 		var bind syntax.Stmt
 		if isType && cases != nil {
-			cases, bind = w.switchTypeArmSyntax(arm, guard, &seen)
+			cases, bind = w.expandTypeCase(guard, caseSite{node: arm, cases: cases, colon: arm.Arrow}, &seen)
 			if cases == nil {
+				dropped.collect(w.fl.pkg.info, arm)
 				continue
 			}
 		}
@@ -1291,63 +1293,83 @@ func (w ctWalker) trySwitchExprSyntax(e *syntax.SwitchExpr) (syntax.Expr, []synt
 				body[last] = at(&syntax.ReturnStmt{Results: as.Rhs}, as.Pos())
 			}
 		}
+		dropped.preserve(sw)
 		result := at(&syntax.Field{Type: w.fl.ctTypeExpr(pos, typ)}, pos)
 		sig := at(&syntax.FuncType{ResultList: []*syntax.Field{result}}, pos)
 		fn := at(&syntax.FuncLit{Type: sig, Body: blockEndingAt(pos, e.Rbrace, []syntax.Stmt{sw})}, pos)
 		return callOf(pos, fn, nil), nil
 	}
+	dropped.preserve(sw)
 	def := typedVarDecl(pos, nameOf(pos, name), w.fl.ctTypeExpr(pos, typ))
 	head = append(head, sw)
 	return nameOf(pos, name), []syntax.Stmt{def, blockEndingAt(pos, e.Rbrace, head)}
 }
 
-func (w ctWalker) switchTypeArmSyntax(arm *syntax.ArmClause, guard *syntax.TypeSwitchGuard, seen *[]types2.Type) (syntax.Expr, syntax.Stmt) {
-	var out []syntax.Expr
-	var rebind types2.Type
-	elems := caseElems(arm.Cases)
-	for _, el := range elems {
-		t := w.fl.pkg.info.TypeOf(el)
-		if members, ok := types2.LogosUnionTerms(t); ok {
-			for _, member := range members {
-				if !seenIn(*seen, member) {
-					*seen = append(*seen, member)
-					out = append(out, w.fl.ctTypeExpr(el.Pos(), member))
-				}
+func (w ctWalker) expandTypeSwitchCases(s *syntax.SwitchStmt) {
+	guard, ok := s.Tag.(*syntax.TypeSwitchGuard)
+	if !ok {
+		return
+	}
+	var seen []types2.Type
+	var dropped droppedCaseUses
+	kept := s.Body[:0]
+	for _, clause := range s.Body {
+		if clause.Cases != nil {
+			cases, bind := w.expandTypeCase(guard, caseSite{node: clause, cases: clause.Cases, colon: clause.Colon}, &seen)
+			if cases == nil {
+				dropped.collect(w.fl.pkg.info, clause)
+				continue
 			}
-			if len(elems) == 1 {
-				rebind = t
+			clause.Cases = cases
+			if bind != nil {
+				clause.Body = []syntax.Stmt{blockOf(clause.Colon, append([]syntax.Stmt{bind}, clause.Body...))}
 			}
-			continue
 		}
-		if t != nil && seenIn(*seen, t) {
-			continue
-		}
-		if t != nil {
-			*seen = append(*seen, t)
-		}
-		out = append(out, el)
+		kept = append(kept, clause)
 	}
-	if len(out) == 0 {
-		return nil, nil
-	}
-	var bind syntax.Stmt
-	if rebind != nil && guard.Lhs != nil && w.switchUsesBinding(arm) {
-		pos := arm.Arrow
-		id := guard.Lhs.Value
-		convert := callOf(pos, w.fl.ctTypeExpr(pos, rebind), []syntax.Expr{nameOf(pos, id)})
-		bind = defineOf(pos, []syntax.Expr{nameOf(pos, id)}, []syntax.Expr{convert})
-	}
-	return listOf(arm.Pos(), out), bind
+	s.Body = kept
+	dropped.preserve(s)
 }
 
-func (w ctWalker) switchUsesBinding(arm *syntax.ArmClause) bool {
+func (w ctWalker) expandTypeCase(guard *syntax.TypeSwitchGuard, site caseSite, seen *[]types2.Type) (syntax.Expr, syntax.Stmt) {
+	items, rebind, changed := expandUnionCase(w.fl.pkg.info, site, seen)
+	if !changed {
+		return site.cases, nil
+	}
+	if len(items) == 0 {
+		return nil, nil
+	}
+	out := make([]syntax.Expr, len(items))
+	for i, item := range items {
+		out[i] = item.expr
+		if item.member != nil {
+			spell := spellableUnionCase(item.member, w.fl.pkg.tpkg)
+			if spell == nil {
+				base.Errorf("%s: [correctness::union_case_unnameable] sub-union %s has member %s that cannot be named", syntax.StartPos(item.expr), w.fl.pkg.info.TypeOf(item.expr), item.member)
+				return site.cases, nil
+			}
+			out[i] = w.fl.ctCaseTypeExpr(item.expr.Pos(), spell)
+		}
+	}
+	var bind syntax.Stmt
+	if rebind != nil && guard.Lhs != nil && w.switchUsesBinding(site.node) {
+		pos := site.colon
+		id := guard.Lhs.Value
+		boxed := callOf(pos, at(&syntax.InterfaceType{}, pos), []syntax.Expr{nameOf(pos, id)})
+		narrow := at(&syntax.AssertExpr{X: boxed, Type: w.fl.ctCaseTypeExpr(pos, unionValueType(rebind))}, pos)
+		bind = defineOf(pos, []syntax.Expr{nameOf(pos, id)}, []syntax.Expr{narrow})
+	}
+	return listOf(site.node.Pos(), out), bind
+}
+
+func (w ctWalker) switchUsesBinding(clause syntax.Node) bool {
 	info := w.fl.pkg.info
-	binding := info.Implicits[arm]
+	binding := info.Implicits[clause]
 	if binding == nil {
 		return true
 	}
 	used := false
-	syntax.Inspect(arm.Body, func(n syntax.Node) bool {
+	syntax.Inspect(clause, func(n syntax.Node) bool {
 		if id, ok := n.(*syntax.Name); ok && info.Uses[id] == binding {
 			used = true
 		}
