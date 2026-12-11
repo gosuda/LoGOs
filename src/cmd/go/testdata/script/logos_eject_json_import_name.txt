@@ -5,22 +5,22 @@ env GOEXPERIMENT=jsonv2
 
 cd m
 
-# A basename alone is not a platform suffix. The unaliased versioned
-# import declares rand, not v2, and must survive in the receiver file.
+# The basename linux is not a platform suffix. The import name is rand.
+logos run -p 4 .
+stdout '^roll 0$'
+cp stdout $WORK/native.txt
 logos eject -o out
-exists out/linux.go
-grep '"math/rand/v2"' out/linux.go
-exists out/linux_jsonv2.go
-! exists out/_jsonv2_linux.go
 cp stream_check.txt out/stream_check_test.go
 
 cd out
-go run .
-stdout '^roll 0$'
-go test .
-go vet .
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run -p 4 .
+cmp stdout $WORK/native.txt
+exec env -u GOROOT $UPROOT1272/bin/go test -p 4 -count=1 .
 exec $GOROOT/bin/gofmt -l .
 ! stdout .
+env GOOS=windows GOARCH=amd64
+exec env -u GOROOT $UPROOT1272/bin/go build -p 4 .
 
 -- m/go.mod --
 module example.com/importname

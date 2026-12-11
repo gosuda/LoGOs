@@ -75,15 +75,16 @@ type typeWriter struct {
 	pkgInfo      bool           // package-annotate first unexported-type field to avoid confusing type description
 	logosCgoPkg  *Package       // original C spellings for this source package
 	logosLocal   bool           // spell function-local type names bare
+	logosName    func(Object)
 }
 
 func newTypeWriter(buf *bytes.Buffer, qf Qualifier) *typeWriter {
-	return &typeWriter{buf, make(map[Type]bool), qf, nil, nil, true, false, false, nil, false}
+	return &typeWriter{buf, make(map[Type]bool), qf, nil, nil, true, false, false, nil, false, nil}
 }
 
 func newTypeHasher(buf *bytes.Buffer, ctxt *Context) *typeWriter {
 	assert(ctxt != nil)
-	return &typeWriter{buf, make(map[Type]bool), nil, ctxt, nil, false, false, false, nil, false}
+	return &typeWriter{buf, make(map[Type]bool), nil, ctxt, nil, false, false, false, nil, false, nil}
 }
 
 func (w *typeWriter) byte(b byte) {
@@ -149,6 +150,9 @@ func (w *typeWriter) typ(typ Type) {
 		for i, f := range t.fields {
 			if i > 0 {
 				w.byte(';')
+			}
+			if w.logosName != nil {
+				w.logosName(f)
 			}
 
 			// If disambiguating one struct for another, look for the first unexported field.
@@ -271,6 +275,9 @@ func (w *typeWriter) typ(typ Type) {
 					w.byte(';')
 				}
 				first = false
+				if w.logosName != nil {
+					w.logosName(m)
+				}
 				w.string(m.name)
 				w.signature(m.typ.(*Signature))
 			}

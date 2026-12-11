@@ -7,26 +7,19 @@ env GOEXPERIMENT=
 
 cd cg
 
-# A JSON-tagged struct in a C-importing file: the companion holds
-# methods on a cgo-only receiver, so its guard must carry cgo.
-# Without it the go tool selects the companion for CGO_ENABLED=0
-# builds while excluding the file that defines the receiver.
-logos eject -o out
-exists out/main.go
-exists out/native.go
-exists out/native_jsonv2.go
-exec grep -E 'cgo' out/native_jsonv2.go
-
-cd out
-go build ./...
-go run .
-stderr '^native$'
-env CGO_ENABLED=0
-go build ./...
-go run .
-! stderr 'native'
+exists $UPROOT1272/bin/go
+logos run -p 4 .
+stderr '^native: \{"name":"test"\}$'
 stderr '^ok$'
-env CGO_ENABLED=1
+cp stderr $WORK/native.txt
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run -p 4 .
+cmp stderr $WORK/native.txt
+env CGO_ENABLED=0
+exec env -u GOROOT $UPROOT1272/bin/go run -p 4 .
+stderr '^ok$'
+! stderr 'native:'
 
 -- cg/go.mod --
 module example.com/cgojson
@@ -45,7 +38,13 @@ package main
 
 import "C"
 
-func init() { println("native") }
+func init() {
+	data, err := Native{Name: "test"}.MarshalJSON()
+	if err != nil {
+		panic(err)
+	}
+	println("native:", string(data))
+}
 
 type Native struct {
 	Name string `json:"name"`

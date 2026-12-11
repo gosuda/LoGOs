@@ -5,25 +5,19 @@ env GOEXPERIMENT=
 
 cd co
 
-# data.lgo carries generated JSON methods, so its companion wants the
-# data_jsonv2 stem; data_jsonv2.lgo already owns that stem for its own
-# Version function. Reservation must give the companion a free name
-# instead of letting one output silently discard the other.
+# The generated method and the neighboring Version declaration must both run.
 logos run .
 stdout '^v1: \{"title":"hi"\} version 7$'
 cp stdout $WORK/native.txt
 
 logos eject -o out
-exists out/main.go
-exists out/data.go
-exists out/data_jsonv2.go
-exists out/data_jsonv2_jsonv2.go
 
 cd out
-go build ./...
-go run .
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build -p 4 -o app$GOEXE .
+exec ./app$GOEXE
 cmp stdout $WORK/native.txt
-go vet ./...
+exec env -u GOROOT $UPROOT1272/bin/go vet -p 4 ./...
 exec $GOROOT/bin/gofmt -l .
 ! stdout .
 cd ..

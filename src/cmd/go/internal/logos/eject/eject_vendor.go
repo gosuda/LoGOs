@@ -31,6 +31,7 @@ import (
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/load"
 	"cmd/go/internal/search"
+	"cmd/internal/logos/ejectpath"
 )
 
 const supportVendorDir = "internal/toolchainvendor"
@@ -146,7 +147,7 @@ func ejectedSupportPackage(importPath string) (supportSourcePackage, error) {
 	if err := module.CheckImportPath(importPath); err != nil {
 		return supportSourcePackage{}, err
 	}
-	if rel, ok := supportRelPath(importPath); ok {
+	if rel, ok := ejectpath.SupportRelPath(importPath); ok {
 		key := strings.ToLower(rel)
 		if key == supportVendorDir || strings.HasPrefix(key, supportVendorDir+"/") || key == "internal/jsonscan" {
 			return supportSourcePackage{}, fmt.Errorf("support package %s maps to reserved path %s", importPath, rel)
@@ -1779,7 +1780,7 @@ func (c *supportCopy) copyAsset(p supportSourcePackage, name string) error {
 }
 
 func (c *supportCopy) supportImport(importPath string) (string, error) {
-	_, logos := supportRelPath(importPath)
+	_, logos := ejectpath.SupportRelPath(importPath)
 	if !logos && search.IsStandardImportPath(importPath) {
 		return "", nil
 	}

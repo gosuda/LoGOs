@@ -7,10 +7,12 @@ package eject
 import (
 	"slices"
 	"testing"
+
+	"cmd/internal/logos/ejectpath"
 )
 
 // TestSupportCandidatesInverse requires supportCandidates to be the exact
-// inverse of supportRelPath: every toolchain package must round-trip
+// inverse of ejectpath.SupportRelPath: every toolchain package must round-trip
 // through its support image back to itself, and every returned candidate
 // must forward-map to the image it was looked up from.
 func TestSupportCandidatesInverse(t *testing.T) {
@@ -26,9 +28,9 @@ func TestSupportCandidatesInverse(t *testing.T) {
 		"logos/encoding/base64",
 	}
 	for _, path := range paths {
-		rel, ok := supportRelPath(path)
+		rel, ok := ejectpath.SupportRelPath(path)
 		if !ok {
-			t.Fatalf("supportRelPath(%q) = not ok", path)
+			t.Fatalf("ejectpath.SupportRelPath(%q) = not ok", path)
 		}
 		image := rtModulePath
 		if rel != "" {
@@ -39,7 +41,7 @@ func TestSupportCandidatesInverse(t *testing.T) {
 			t.Errorf("supportCandidates(%q) = %q, want it to contain %q", image, got, path)
 		}
 		for _, cand := range got {
-			crel, ok := supportRelPath(cand)
+			crel, ok := ejectpath.SupportRelPath(cand)
 			if !ok {
 				t.Errorf("supportCandidates(%q) returned %q outside logos/", image, cand)
 				continue
