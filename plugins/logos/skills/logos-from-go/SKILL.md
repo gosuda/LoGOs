@@ -91,6 +91,7 @@ These rules apply to both Go and `.lgo` lint targets, and diagnostics report ori
 | `concurrency::reentrant_withlock_deadlock` | Do not call WithLock on the same Locked receiver inside its callback. |
 | `slop::err_chain_reset` | Wrap errors with %w instead of formatting with %v or err.Error(). |
 | `slop::discarded_error` | Check or return error instead of ignoring it, or use ? in functions returning error. |
+| `slop::printf_format` | Check constant printf formats in .lgo source. The rule checks erased calls from the source alone and reports surviving calls only if `go vet` reports their ejected Go counterparts. |
 | `complexity::cognitive_overflow` | Decompose complex functions to stay within threshold limits. |
 | `perf::large_backing_array_pin` | Copy needed elements instead of slicing large backing arrays. |
 | `perf::time_after_in_loop` | Do not call `time.After` inside a loop body; the compiler never hoists the timer. |

@@ -1,0 +1,446 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+! logos lint ./...
+stderr 'app[/\\]main\.lgo:10:6: \[slop::printf_format\] fmt\.Sprintf format %d reads arg #1, but call has 0 args'
+! stderr 'gopkg[/\\]fmt\.go|main\.lgo:11:'
+! logos build ./...
+stderr 'app[/\\]main\.lgo:10:6: \[slop::printf_format\] fmt\.Sprintf format %d reads arg #1, but call has 0 args'
+! stderr 'gopkg[/\\]fmt\.go|main\.lgo:11:'
+
+cp clean.txt app/main.lgo
+logos lint ./...
+! stderr .
+logos build ./...
+! stderr .
+
+# Each probe package has one candidate call. Eject can move or duplicate it.
+env GOWORK=off
+env GOFLAGS=-p=2
+cd probes
+logos lint --json-diagnostics ./...
+cp stderr $WORK/lint.json
+logos eject -o $WORK/probes-ejected
+cd $WORK/probes-ejected
+go vet -json -printf ./...
+! stderr .
+cp stdout $WORK/vet.json
+go run $GOPATH/src/compare.go $WORK/lint.json $WORK/vet.json
+! grep '[/\\]+(optstruct|ptrformatter|ptrstruct|readonlyptr|readonlynamed|readonlyanon)[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '[/\\]+index[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '"rule_id":"slop::printf_format".*[/\\]+spreadsuffixindex[/\\]+probe\.lgo.*invalid argument index \[0\]' $WORK/lint.json
+grep -count=1 '[/\\]+unknownalias[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '[/\\]+bytes[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '[/\\]+genericbytes[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '[/\\]+discard[/\\]+probe\.lgo' $WORK/lint.json
+grep -count=1 '[/\\]+optionalcall[/\\]+probe\.lgo' $WORK/lint.json
+! go run $GOPATH/src/compare.go $GOPATH/src/duplicate.json $WORK/vet.json
+stderr '^missing: more than one printf lint report'
+
+cd $GOPATH/src/optionalh2
+logos eject -o $WORK/h2-ejected
+grep -count=2 'RequireExtendedConnect' $WORK/h2-ejected/server.go
+! grep 'EnableHTTP2ExtendedConnect' $WORK/h2-ejected/server.go
+cd $GOPATH/src/aliascheck
+! logos eject -o $WORK/alias-ejected
+stderr 'fork_stdlib_api.*EnableHTTP2ExtendedConnect'
+! exists $WORK/alias-ejected
+
+-- go.work --
+go 1.27
+
+use (
+	./app
+	./gopkg
+)
+-- app/go.mod --
+module example.com/printflint
+
+go 1.27
+-- app/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/printflint/gopkg"
+)
+
+func main() {
+	_ = fmt.Sprintf("%d")
+	_ = fmt.Sprintf("%d", gopkg.Value())
+}
+-- gopkg/go.mod --
+module example.com/printflint/gopkg
+
+go 1.27
+-- gopkg/fmt.go --
+package gopkg
+
+import "fmt"
+
+func Value() int {
+	_ = fmt.Sprintf("%d")
+	return 1
+}
+-- clean.txt --
+package main
+
+import (
+	"fmt"
+
+	"example.com/printflint/gopkg"
+)
+
+func main() {
+	_ = fmt.Sprintf("%d", gopkg.Value())
+}
+-- compare.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"iter"
+	"os"
+	"path"
+	"path/filepath"
+)
+
+func main() {
+	vet := make(map[string]bool)
+	vetReports := map[string]struct{ Printf []struct{} }{}
+	for reports := range records(os.Args[2], vetReports) {
+		for pkg, report := range reports {
+			if len(report.Printf) != 0 {
+				vet[path.Base(pkg)] = true
+			}
+		}
+		clear(vetReports)
+	}
+	lint := struct {
+		Rule    string `json:"rule_id"`
+		File    string
+		Message string
+	}{}
+	for report := range records(os.Args[1], lint) {
+		if report.Rule != "slop::printf_format" {
+			continue
+		}
+		probe := filepath.Base(filepath.Dir(report.File))
+		available, ok := vet[probe]
+		if !ok {
+			fmt.Fprintf(os.Stderr, "%s: logos lint reported %q, but go vet -printf was silent\n", probe, report.Message)
+			os.Exit(1)
+		}
+		if !available {
+			fmt.Fprintf(os.Stderr, "%s: more than one printf lint report\n", probe)
+			os.Exit(1)
+		}
+		vet[probe] = false
+	}
+}
+
+func records[T any](file string, value T) iter.Seq[T] {
+	return func(yield func(T) bool) {
+		f, err := os.Open(file)
+		if err != nil {
+			panic(err)
+		}
+		defer f.Close()
+		dec := json.NewDecoder(f)
+		for {
+			if err := dec.Decode(&value); err != nil {
+				if err == io.EOF {
+					return
+				}
+				panic(err)
+			}
+			if !yield(value) {
+				return
+			}
+		}
+	}
+}
+-- duplicate.json --
+{"rule_id":"slop::printf_format","file":"missing/probe.lgo","message":"fmt.Sprintf format %J has unknown verb J"}
+{"rule_id":"slop::printf_format","file":"missing/probe.lgo","message":"fmt.Sprintf format %s reads arg #2, but call has 1 arg"}
+-- probes/go.mod --
+module example.com/printfprobes
+
+go 1.27
+-- probes/logos.toml --
+[lints]
+slop = "warn"
+-- probes/missing/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%d %s", 1) }
+-- probes/extra/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%d", 1, 2) }
+-- probes/index/probe.lgo --
+package probe
+import "fmt"
+func probe() string { return fmt.Sprintf("%[0]d", 1) }
+-- probes/unknown/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%J", 1) }
+-- probes/unknownalias/probe.lgo --
+package probe
+import "fmt"
+type C = const int
+func probe(v C) string { return fmt.Sprintf("%界", v) }
+-- probes/wrap/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%w", 1) }
+-- probes/optionalcall/probe.lgo --
+package probe
+
+import "log"
+
+func probe(x *log.Logger?) { x?.Printf("%d") }
+-- probes/optformatter/probe.lgo --
+package probe
+
+import "fmt"
+
+type custom struct{ N int }
+
+func (*custom) Format(fmt.State, rune) {}
+
+func probe(v custom) string {
+	var opt *custom? = &v
+	return fmt.Sprintf("%J", opt)
+}
+-- probes/optstruct/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe(v struct{}) string {
+	var opt *struct{}? = &v
+	return fmt.Sprintf("%J", opt)
+}
+-- probes/constformatter/probe.lgo --
+package probe
+
+import "fmt"
+
+type custom struct{}
+
+func (custom) Format(s const fmt.State, v rune) {}
+
+func probe() string { return fmt.Sprintf("%J", custom{}) }
+-- probes/readonlyptr/probe.lgo --
+package probe
+import "fmt"
+type F struct{}
+func (F) Format(fmt.State, rune) {}
+type C = const F
+func probe(v *C) string { return fmt.Sprintf("%界", v) }
+-- probes/readonlynamed/probe.lgo --
+package probe
+import "fmt"
+type F struct{}
+func (F) Format(fmt.State, rune) {}
+type C = const F
+type Wrap struct{ C }
+func probe(v Wrap) string { return fmt.Sprintf("%界", v) }
+-- probes/readonlyanon/probe.lgo --
+package probe
+import "fmt"
+type F struct{}
+func (F) Format(fmt.State, rune) {}
+type C = const F
+func probe(v struct{ C }) string { return fmt.Sprintf("%界", v) }
+-- probes/generic/probe.lgo --
+package probe
+
+import (
+	"comptime"
+	"fmt"
+)
+
+func probe[T any](v T) string {
+	const if !comptime.IsStruct[T]() {
+		return fmt.Sprintf("%J", v)
+	}
+	return ""
+}
+
+var _ = probe(0)
+var _ = probe(struct{ N int }{})
+-- probes/iteration/probe.lgo --
+package probe
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type custom struct{ N int }
+
+func (custom) Format(fmt.State, rune) {}
+
+type mixed struct {
+	Good custom
+	Bad  int
+}
+
+func probe(v mixed) string {
+	out := ""
+	const for _, f := range comptime.Fields[mixed]() {
+		out += fmt.Sprintf("%J", v.[f])
+	}
+	return out
+}
+-- probes/ptrformatter/probe.lgo --
+package probe
+
+import "fmt"
+
+type custom struct{ N int }
+
+func (*custom) Format(fmt.State, rune) {}
+
+func probe[T any](v *T) string { return fmt.Sprintf("%J", v) }
+
+var _ = probe(&custom{})
+-- probes/ptrstruct/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe[T any](v *T) string { return fmt.Sprintf("%J", v) }
+
+var _ = probe(&struct{}{})
+-- probes/bytes/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%w", []byte{}) }
+-- probes/genericbytes/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe[T ~[]byte](v T) string { return fmt.Sprintf("%w", v) }
+
+var _ = probe([]byte{})
+-- probes/discard/probe.lgo --
+package probe
+
+import (
+	"io"
+	"log"
+)
+
+func probe() { log.New(io.Discard, "", 0).Printf("%d") }
+-- probes/spreadmissing/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%d", []any{}...) }
+-- probes/spreadextra/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%d", []any{1, 2}...) }
+-- probes/spreadsuffixindex/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe(v []any) { _ = fmt.Sprintf("%v %[0]d", v...) }
+-- probes/percentwidth/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%*%%d", 1) }
+-- probes/indexedwidth/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%[1]3d", 1) }
+-- probes/largewidth/probe.lgo --
+package probe
+
+import "fmt"
+
+func probe() string { return fmt.Sprintf("%99999999d %d", 1, 2) }
+-- probes/capturedgroup/probe.lgo --
+package probe
+
+import (
+	"context"
+	"log"
+)
+
+func probe(ctx context.Context, logger *log.Logger) error {
+	go group (ctx) {
+		go logger.Printf("%d")
+	}
+	return nil
+}
+-- probes/capturedcleanup/probe.lgo --
+package probe
+
+import (
+	"comptime"
+	"log"
+)
+
+func probe[T any](v T, logger *log.Logger) {
+	const if comptime.IsStruct[T]() {
+		scope defer logger.Printf("%d")
+	}
+}
+
+func use(logger *log.Logger) { probe(struct{}{}, logger) }
+-- optionalh2/go.mod --
+module example.com/optionalh2
+
+go 1.27
+-- optionalh2/server.lgo --
+package h2
+
+import "net/http"
+
+func enable(s *http.Server?) { s?.EnableHTTP2ExtendedConnect() }
+func guarded(s *http.Server?) {
+	if s != nil {
+		s.EnableHTTP2ExtendedConnect()
+	}
+}
+-- aliascheck/go.mod --
+module example.com/aliascheck
+
+go 1.27
+-- aliascheck/alias.lgo --
+package h2
+
+import "net/http"
+
+type server = http.Server
+-- aliascheck/call.lgo --
+package h2
+
+func enable(s *server?) { s?.EnableHTTP2ExtendedConnect() }

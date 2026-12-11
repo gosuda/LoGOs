@@ -417,6 +417,9 @@ func (check *Checker) logosOptSelect(x *operand, e *syntax.OptSelectExpr) exprKi
 		x.expr = e
 		return expression
 	}
+	if check.Uses != nil {
+		check.Uses[e.Sel] = obj
+	}
 	x.mode_ = value
 	x.typ_ = logosWrapOne(rt)
 	x.expr = e

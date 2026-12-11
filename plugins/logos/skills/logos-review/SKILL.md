@@ -182,6 +182,7 @@ Proven by `test/logos/run/json_marshal_test.lgo`, `test/logos/run/json_binary_te
 | `correctness::allow_forbidden_rule` | Do not attach an allow directive to a forbidden rule. |
 | `slop::err_chain_reset` | Wrap errors with %w instead of formatting with %v or err.Error(). |
 | `slop::discarded_error` | Check or return error instead of ignoring it, or use ? in functions returning error. |
+| `slop::printf_format` | Check constant printf formats in .lgo source. Expect a matching `go vet` diagnostic for each reported call with an ejected Go counterpart, and judge erased calls from the source alone. |
 | `complexity::cognitive_overflow` | Decompose complex functions to stay within threshold limits. |
 | `perf::large_backing_array_pin` | Copy needed elements instead of slicing large backing arrays. |
 | `perf::time_after_in_loop` | Do not call `time.After` inside a loop body; the compiler never hoists the timer. |

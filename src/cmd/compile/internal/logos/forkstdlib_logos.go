@@ -210,6 +210,10 @@ func mappedEjectStdlibCalls(pkg *types2.Package, info *types2.Info, roots []synt
 	var mayRewrite bool
 	var definesName bool
 	inspect := func(node syntax.Node) bool {
+		if selector, ok := node.(*syntax.OptSelectExpr); ok {
+			markMapped(selector.Sel)
+			return true
+		}
 		call, ok := node.(*syntax.CallExpr)
 		if !ok {
 			return true

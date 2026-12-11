@@ -55,6 +55,7 @@ var lgoRules = []string{
 	"portability::serialized_unsized_int",
 	"portability::alias_extension",
 	"pedantic::exhaustive_union_switch",
+	"slop::printf_format",
 }
 
 // TestRuleScopes asserts that the rules with Go set are exactly the
