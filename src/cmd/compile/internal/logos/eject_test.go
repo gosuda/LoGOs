@@ -85,10 +85,20 @@ func (m *ejectImporter) Import(path string) (*types2.Package, error) {
 func (m *ejectImporter) ImportFrom(path, srcDir string, mode types2.ImportMode) (*types2.Package, error) {
 	return importer.Import(m.pkgs, path, srcDir, nil)
 }
+
 func TestEjectDeferTryJoinBehavior(t *testing.T) {
+	testEjectRun(t, "defer_try")
+}
+
+func TestEjectNarrowContinuation(t *testing.T) {
+	testEjectRun(t, "narrow_continuation")
+}
+
+func testEjectRun(t *testing.T, fixture string) {
+	t.Helper()
 	testenv.MustHaveGoBuild(t)
 	dir := filepath.Join(testenv.GOROOT(t), "test", "logos", "run")
-	const name = "defer_try.lgo"
+	name := fixture + ".lgo"
 	src, err := os.ReadFile(filepath.Join(dir, name))
 	if err != nil {
 		t.Fatal(err)
@@ -115,7 +125,7 @@ func TestEjectDeferTryJoinBehavior(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ejected run: %v\n%s", err, out)
 	}
-	want, err := os.ReadFile(filepath.Join(dir, "defer_try.out"))
+	want, err := os.ReadFile(filepath.Join(dir, fixture+".out"))
 	if err != nil {
 		t.Fatal(err)
 	}

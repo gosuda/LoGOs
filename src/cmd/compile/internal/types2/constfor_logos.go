@@ -50,6 +50,7 @@ type LogosCopyContext struct {
 	Sig       *Signature
 	Version   string
 	Disqual   []LogosNarrowFrame
+	SourcePos func(syntax.Pos) syntax.Pos
 	Aliases   map[*Package]string
 	MaxSteps  int
 	NodeLimit int
@@ -93,6 +94,9 @@ func (ctx LogosCopyContext) logosCopyChecker(pkg *Package, info *Info) *Checker 
 	mc.logosBindCopyTypes(ctx.Bind)
 	mc.sig = ctx.Sig
 	mc.logosDisqual = slices.Clone(ctx.Disqual)
+	if n := len(mc.logosDisqual); n != 0 {
+		mc.logosDisqual[n-1].sourcePos = ctx.SourcePos
+	}
 	mc.logosSeedConstFuncs(info)
 	return mc
 }

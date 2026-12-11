@@ -448,16 +448,16 @@ func (c *cswLower) composeHostSwitch(arms []cswHostArm) otext {
 }
 
 // lowerHostArm lowers one arm of a region-based switch into its own
-// region: the body text is reparsed from the transformed source, checked
-// under the arm's bindings, adopted into a fresh region, and lowered
-// there, so per-element spellings never share spans.
+// region: the body text is reparsed from the transformed source,
+// adopted into a fresh region, checked under the arm's bindings, and
+// lowered there, so per-element spellings never share spans.
 func (c *cswLower) lowerHostArm(syn *syntax.ConstSwitchCase, elem int, armTag string) cswHostArm {
 	fl := c.fl
 	if syn.Default {
 		bodyText := c.hostBodyText(syn)
 		fnBody, fbase := reparseCswBody(bodyText.s, syn.Case)
-		c.miniCheckCopy(fnBody, syn, elem, nil, false)
 		region := fl.adoptRegion(bodyText, syn.Case, fbase, 3, []syntax.Node{fnBody})
+		c.miniCheckCopy(fnBody, syn, elem, nil, false, fl.copySource(region, bodyText.chunks))
 		fnBody.List = c.fc.lowerConstIfList(fnBody.List)
 		lowered := c.fc.lowerList(fnBody.List)
 		return cswHostArm{body: lowered, region: region, pos: syn.Case, close: c.armClose(syn), isDefault: true}
@@ -478,8 +478,8 @@ func (c *cswLower) lowerHostArm(syn *syntax.ConstSwitchCase, elem int, armTag st
 		}
 	}
 	fnBody, fbase := reparseCswBody(bodyText.s, e.Type.Pos())
-	c.miniCheckCopy(fnBody, syn, elem, typ, kind == cswIface)
 	region := fl.adoptRegion(bodyText, syn.Case, fbase, 3, []syntax.Node{fnBody})
+	c.miniCheckCopy(fnBody, syn, elem, typ, kind == cswIface, fl.copySource(region, bodyText.chunks))
 	fnBody.List = c.fc.lowerConstIfList(fnBody.List)
 	cs := cswCase{syn: syn, elem: elem, body: fnBody.List, kind: kind}
 	cs.spell = c.caseSpell(e, typ)
@@ -675,7 +675,7 @@ func renameCswLabels(text otext, tag string) (otext, bool) {
 // miniCheckCopy checks one freshly parsed arm body under that arm's
 // bindings and records the facts for lowering it. Diagnostics stay with
 // the declaration check, which already reported them on the shared body.
-func (c *cswLower) miniCheckCopy(fnBody *syntax.BlockStmt, syn *syntax.ConstSwitchCase, elem int, typ types2.Type, isIface bool) {
+func (c *cswLower) miniCheckCopy(fnBody *syntax.BlockStmt, syn *syntax.ConstSwitchCase, elem int, typ types2.Type, isIface bool, sourcePos func(syntax.Pos) syntax.Pos) {
 	fl, info := c.fl, c.info
 	scopeRec, ok := info.LogosConstSwitchScope[c.stmt]
 	if !ok || scopeRec.Scope == nil || scopeRec.Sig == nil {
@@ -686,6 +686,7 @@ func (c *cswLower) miniCheckCopy(fnBody *syntax.BlockStmt, syn *syntax.ConstSwit
 		Sig:       scopeRec.Sig,
 		Version:   scopeRec.Version,
 		Disqual:   info.LogosDisqual[c.fc.body],
+		SourcePos: sourcePos,
 		Aliases:   fl.cfAliases(),
 		MaxSteps:  info.LogosCTFEMaxSteps,
 		NodeLimit: base.LogosComptimeNodes,

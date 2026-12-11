@@ -2,7 +2,10 @@
 
 package main
 
-import "fmt"
+import (
+	"comptime"
+	"fmt"
+)
 
 func or(x *int?, b bool) int {
 	if x == nil || b {
@@ -141,6 +144,68 @@ next:
 	return read(x)
 }
 
+func copiedBeforeAddress(x int?) int {
+	n := 0
+	const for _, f := range comptime.Fields[struct{ A, B int }]() {
+		if x != nil {
+			n += f.Index
+			n += x
+		}
+	}
+	_ = &x
+	return n
+}
+
+func switchedBeforeAddress[T any](x int?) int {
+	n := 0
+	const switch T {
+	case int, string:
+		if x != nil {
+			n += x
+		}
+	default:
+		if x != nil {
+			n -= x
+		}
+	}
+	_ = &x
+	return n
+}
+
+func literalBeforeAddress(p *int?) int {
+	read := func(x *int?) int {
+		if x == nil {
+			return 0
+		}
+		n := *x
+		_ = &x
+		return n
+	}
+	var local func(*int?) int = x => {
+		y := x
+		if y == nil {
+			return 0
+		}
+		n := *y
+		_ = &y
+		return n
+	}
+	return read(p) + local(p)
+}
+
+func nestedBeforeCapture(p *int?) int {
+	var read func(*int?) int = x => func(y *int?) int {
+		if y == nil {
+			return 0
+		}
+		n := *y
+		clear := func() { y = nil }
+		clear()
+		return n
+	}(x)
+	return read(p)
+}
+
 func main() {
 	n := 41
 	fmt.Println(or(&n, false), or(&n, true), or(nil, false))
@@ -154,4 +219,7 @@ func main() {
 	var absent NarrowText
 	fmt.Println(caseBindings(present), caseBindings(absent))
 	fmt.Println(gotoOuter(&n), gotoOuter(nil))
+	fmt.Println(copiedBeforeAddress(7), copiedBeforeAddress(nil))
+	fmt.Println(switchedBeforeAddress[int](7), switchedBeforeAddress[string](nil), switchedBeforeAddress[bool](7))
+	fmt.Println(literalBeforeAddress(&n), literalBeforeAddress(nil), nestedBeforeCapture(&n), nestedBeforeCapture(nil))
 }

@@ -15,6 +15,7 @@ type LogosNarrowFrame struct {
 	writes     map[syntax.Pos][]syntax.Pos
 	concurrent []logosConcurrentRegion
 	indirectGo []logosNarrowRegion
+	sourcePos  func(syntax.Pos) syntax.Pos
 }
 
 type logosNarrowRegion struct {
@@ -25,9 +26,34 @@ func logosAtOrAfter(p, q syntax.Pos) bool {
 	return p.Line() > q.Line() || (p.Line() == q.Line() && p.Col() >= q.Col())
 }
 
+func (r logosNarrowRegion) comparable(p syntax.Pos) bool {
+	return p.IsKnown() && r.start.IsKnown() && r.end.IsKnown() &&
+		p.FileBase() == r.start.FileBase() && p.FileBase() == r.end.FileBase()
+}
+
 func (r logosNarrowRegion) mayContain(p syntax.Pos) bool {
-	return !p.IsKnown() || !r.start.IsKnown() || !r.end.IsKnown() || p.FileBase() != r.start.FileBase() ||
-		(logosAtOrAfter(p, r.start) && logosAtOrAfter(r.end, p))
+	return !r.comparable(p) || (logosAtOrAfter(p, r.start) && logosAtOrAfter(r.end, p))
+}
+
+func (r logosNarrowRegion) owns(decl syntax.Pos) bool {
+	return r.comparable(decl) && logosAtOrAfter(decl, r.start) && logosAtOrAfter(r.end, decl)
+}
+
+// Only loops and captures inside the binding's owning function can
+// repeat or defer its effects.
+func (w *logosDisqualWalk) effectStack(binding syntax.Pos) []syntax.Node {
+	if w.inner == 0 {
+		return w.stack
+	}
+	for i := len(w.stack) - 1; i >= 0; i-- {
+		switch n := w.stack[i].(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr, *syntax.GroupChild:
+			if (logosNarrowRegion{n.Pos(), syntax.EndPos(n)}).owns(binding) {
+				return w.stack[i+1:]
+			}
+		}
+	}
+	return w.stack
 }
 
 // expose requires a direct address or a write to a captured variable.
@@ -35,11 +61,12 @@ func (r logosNarrowRegion) mayContain(p syntax.Pos) bool {
 // A loop can execute the event on a previous iteration. A literal's
 // effects can start as soon as the literal is created.
 func (w *logosDisqualWalk) expose(binding syntax.Pos) {
+	stack := w.effectStack(binding)
 	var start syntax.Pos
 site:
-	for i, node := range w.stack {
+	for i, node := range stack {
 		if i > 0 {
-			switch parent := w.stack[i-1].(type) {
+			switch parent := stack[i-1].(type) {
 			case *syntax.BlockStmt:
 				start = syntax.StartPos(node)
 			case *syntax.CaseClause:
@@ -63,7 +90,7 @@ site:
 }
 
 func (w *logosDisqualWalk) loopWrite(binding syntax.Pos) {
-	for _, node := range w.stack {
+	for _, node := range w.effectStack(binding) {
 		switch node.(type) {
 		case *syntax.ForStmt, *syntax.ConstForStmt:
 			region := logosNarrowRegion{node.Pos(), syntax.EndPos(node)}
@@ -76,39 +103,33 @@ func (w *logosDisqualWalk) loopWrite(binding syntax.Pos) {
 	}
 }
 
-// logosDisqualified requires a use position. It excludes narrowing if an
-// exposure could already have occurred, a loop could revisit the use after
-// a store, or a jump could skip the guard. Without reachability or closure
-// lifetime analysis, sibling branches and deferred literal registration
-// count, and a literal can observe later exposures in its enclosing frame.
-func (check *Checker) logosDisqualified(v *Var, at syntax.Pos) bool {
+// Walk from the use to the enclosing function. At a copy boundary the
+// inherited invalidations refer to the source, not the reparsed nodes.
+func (check *Checker) logosNarrowedAt(v *Var, at syntax.Pos) bool {
+	if check.logosNarrow[v] == 0 {
+		return false
+	}
 	binding := check.logosBindingPos(v)
-	for _, f := range check.logosDisqual {
-		if f.jumps[binding] {
-			return true
+	for i := len(check.logosDisqual) - 1; i >= 0; i-- {
+		f := &check.logosDisqual[i]
+		if f.sourcePos != nil {
+			binding, at = f.sourcePos(binding), f.sourcePos(at)
 		}
-		prior, exposes := f.exposes[binding]
-		if exposes && (!prior.IsKnown() || !at.IsKnown() || at.FileBase() != prior.FileBase() || logosAtOrAfter(at, prior)) {
-			return true
+		if f.jumps[binding] || f.concurrentWrite(binding, at) {
+			return false
 		}
 		for _, region := range f.loops[binding] {
 			if region.mayContain(at) {
-				return true
+				return false
 			}
 		}
-		if exposes {
-			for _, region := range f.literals {
-				if region.mayContain(at) {
-					return true
-				}
-			}
+		prior, exposed := f.exposes[binding]
+		if exposed && (!prior.IsKnown() || !at.IsKnown() || at.FileBase() != prior.FileBase() ||
+			logosAtOrAfter(at, prior) || f.inCapture(binding, at)) {
+			return false
 		}
 	}
-	return false
-}
-
-func (check *Checker) logosNarrowedAt(v *Var, at syntax.Pos) bool {
-	return check.logosNarrow[v] > 0 && !check.logosConcurrentWrite(v, at) && !check.logosDisqualified(v, at)
+	return true
 }
 
 type logosConcurrentRegion struct {
@@ -167,20 +188,10 @@ func (w *logosDisqualWalk) noteConcurrent(node syntax.Node) {
 	w.concurrent = append(w.concurrent, r)
 }
 
-func (check *Checker) logosConcurrentWrite(v *Var, use syntax.Pos) bool {
-	binding := check.logosBindingPos(v)
-	for _, f := range check.logosDisqual {
-		if f.concurrentWrite(binding, use) {
-			return true
-		}
-	}
-	return false
-}
-
-func (f LogosNarrowFrame) concurrentWrite(decl, use syntax.Pos) bool {
+func (f *LogosNarrowFrame) concurrentWrite(decl, use syntax.Pos) bool {
 	for _, point := range f.writes[decl] {
 		for _, r := range f.concurrent {
-			if r.body.mayContain(use) && !r.body.mayContain(decl) && r.group.mayContain(point) {
+			if r.body.mayContain(use) && !r.body.owns(decl) && r.group.mayContain(point) {
 				return true
 			}
 		}
@@ -193,9 +204,9 @@ func (f LogosNarrowFrame) concurrentWrite(decl, use syntax.Pos) bool {
 	return false
 }
 
-func (f LogosNarrowFrame) inCapture(decl, use syntax.Pos) bool {
+func (f *LogosNarrowFrame) inCapture(decl, use syntax.Pos) bool {
 	for _, r := range f.literals {
-		if r.mayContain(use) && !r.mayContain(decl) {
+		if r.mayContain(use) && !r.owns(decl) {
 			return true
 		}
 	}

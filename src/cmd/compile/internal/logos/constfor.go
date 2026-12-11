@@ -11,6 +11,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -654,9 +655,9 @@ func (fl *fileLower) regionAt(start, end int) *cfRegion {
 	return nil
 }
 
-// reparseTopCopy parses one unrolled iteration as statements, checks
-// them on their own, and moves them into a region of their own. The
-// parse wraps the text so that it begins on line 3.
+// reparseTopCopy parses an iteration, moves it onto distinct virtual
+// lines, and checks it in the enclosing scope. The wrapper starts the
+// iteration on line 3.
 func (fl *fileLower) reparseTopCopy(text otext, cf *syntax.ConstForStmt, fctx cfFuncCtx) ([]syntax.Stmt, *cfRegion) {
 	fbase := syntax.NewFileBase(fl.baseName + ".cf")
 	var errs []error
@@ -677,17 +678,19 @@ func (fl *fileLower) reparseTopCopy(text otext, cf *syntax.ConstForStmt, fctx cf
 		blocks = append(blocks, b)
 		roots = append(roots, s)
 	}
-	fl.miniCheckCopies(blocks, cf, fctx)
-	return fn.Body.List, fl.adoptRegion(text, cf.Pos(), fbase, 3, roots)
+	region := fl.adoptRegion(text, cf.Pos(), fbase, 3, roots)
+	fl.miniCheckCopies(blocks, cf, fctx, fl.copySource(region, text.chunks))
+	return fn.Body.List, region
 }
 
 // miniCheckCopies types the copies of one const for under the scope and
 // signature the const for sits in, so the lowering of each copy reads
 // the types of its own nodes.
-func (fl *fileLower) miniCheckCopies(blocks []*syntax.BlockStmt, cf *syntax.ConstForStmt, fctx cfFuncCtx) {
+func (fl *fileLower) miniCheckCopies(blocks []*syntax.BlockStmt, cf *syntax.ConstForStmt, fctx cfFuncCtx, sourcePos func(syntax.Pos) syntax.Pos) {
 	ctx := types2.LogosCopyContext{
 		Sig:       fctx.sig,
 		Disqual:   fl.pkg.info.LogosDisqual[fctx.body],
+		SourcePos: sourcePos,
 		Aliases:   fl.cfAliases(),
 		MaxSteps:  fl.pkg.info.LogosCTFEMaxSteps,
 		NodeLimit: base.LogosComptimeNodes,
@@ -702,6 +705,29 @@ func (fl *fileLower) miniCheckCopies(blocks []*syntax.BlockStmt, cf *syntax.Cons
 		ctx.Version = recorded.GoVersion
 	}
 	types2.LogosCheckCopy(fl.pkg.tpkg, fl.pkg.info, ctx, blocks)
+}
+
+// copySource maps a copied token to its place in the enclosing body.
+// A generated token has no source site. Each enclosing copy applies
+// its own mapping when the checker reaches that boundary.
+func (fl *fileLower) copySource(region *cfRegion, chunks []chunk) func(syntax.Pos) syntax.Pos {
+	return func(p syntax.Pos) syntax.Pos {
+		if !p.IsKnown() || p.FileBase() != fl.base {
+			return p
+		}
+		off := fl.off(p)
+		if off < region.start || off >= region.end {
+			return p
+		}
+		off -= region.start
+		i := sort.Search(len(chunks), func(i int) bool { return chunks[i].out+chunks[i].n > off })
+		if i == len(chunks) || chunks[i].out > off {
+			return syntax.Pos{}
+		}
+		src := chunks[i].place + off - chunks[i].out
+		line := sort.SearchInts(fl.start, src+1) - 1
+		return syntax.MakePos(fl.base, uint(line+1), uint(src-fl.start[line]+1))
+	}
 }
 
 // cfAliases returns the synthesized package aliases of the file so far,
