@@ -37,4 +37,5 @@ var registry = []Rule{
 	linknameMismatch,
 	regionEscape,
 	unsafeOutsideUnsafeFile,
+	printfFormat,
 }

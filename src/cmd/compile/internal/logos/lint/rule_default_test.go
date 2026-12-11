@@ -63,6 +63,7 @@ var specSeverity = map[string]Severity{
 	"correctness::unbounded_channel_op":        Deny,
 	"slop::err_chain_reset":                    Deny,
 	"slop::discarded_error":                    Deny,
+	"slop::printf_format":                      Deny,
 	"complexity::cognitive_overflow":           Deny,
 	"portability::atomic_plain_int64":          Warn,
 	"portability::serialized_unsized_int":      Warn,

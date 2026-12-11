@@ -1,0 +1,140 @@
+// errorcheck
+
+package p
+
+import (
+	"comptime"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"unsafe"
+)
+
+var errBoom = errors.New("boom")
+
+func missingArg() {
+	fmt.Fprintf(os.Stdout, "%d %s", 1) // ERROR "\[slop::printf_format\] fmt.Fprintf format %s reads arg #2, but call has 1 arg"
+}
+
+func extraArg() {
+	_ = fmt.Sprintf("%d", 1, 2) // ERROR "\[slop::printf_format\] fmt.Sprintf call needs 1 arg but has 2 args"
+}
+
+func unknownVerb() {
+	_ = fmt.Sprintf("%h", 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format %h has unknown verb h"
+	_ = fmt.Sprintf("%d", 1)
+}
+
+func starWidth() {
+	_ = fmt.Sprintf("%*d", 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format %\*d reads arg #2, but call has 1 arg"
+	_ = fmt.Sprintf("%*d", 3, 1)
+	_ = fmt.Sprintf("%.*s", 2, "hello")
+}
+
+func indexed() {
+	_ = fmt.Sprintf("%[3]d", 1, 2) // ERROR "\[slop::printf_format\] fmt.Sprintf format %\[3\]d reads arg #3, but call has 2 args"
+	_ = fmt.Sprintf("%[2]d %[1]d", 1, 2)
+	_ = fmt.Sprintf("%[1]d", 1, 2)
+}
+
+func indexedMalformed() {
+	_ = fmt.Sprintf("%[1][3]d", 1, 2) // ERROR "\[slop::printf_format\] fmt.Sprintf format %\[1\]\[ has unknown verb \["
+	_ = fmt.Sprintf("%[2]3[3]d", 1, 2, 3) // ERROR "\[slop::printf_format\] fmt.Sprintf format %\[2\]3\[ has unknown verb \["
+	_ = fmt.Sprintf("%[2147483648]d", 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format has invalid argument index \[2147483648\]"
+	_ = fmt.Sprintf("%[x]d", 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format has invalid argument index \[x\]"
+	_ = fmt.Sprintf("%[+1]d", 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format has invalid argument index \[\+1\]"
+}
+
+func wrap() {
+	_ = fmt.Sprintf("%w", errBoom) // ERROR "\[slop::printf_format\] fmt.Sprintf does not support error-wrapping directive %w"
+	fmt.Println(fmt.Errorf("wrap: %w", errBoom))
+	fmt.Println(fmt.Errorf("%w", errBoom))
+}
+
+func logFamily() {
+	log.Printf("%d %d", 1) // ERROR "\[slop::printf_format\] log.Printf format %d reads arg #2, but call has 1 arg"
+	log.Printf("%d", 1)
+}
+
+func methodExpr() {
+	(*log.Logger).Printf(log.New(os.Stdout, "", 0), "%d") // ERROR "\[slop::printf_format\] \(\*log\.Logger\)\.Printf format %d reads arg #1, but call has 0 args"
+	(*log.Logger).Printf(log.New(os.Stdout, "", 0), "%d", 1)
+}
+
+type Logger = *log.Logger
+
+func optionalMethod(l Logger?) {
+	l?.Printf("%d") // ERROR "\[slop::printf_format\] \(\*log\.Logger\)\.Printf format %d reads arg #1, but call has 0 args"
+	l?.Printf("%d", 1)
+}
+
+func spreadTail(xs []any) {
+	_ = fmt.Sprintf("%d %d %w", xs...)
+	_ = fmt.Sprintf("%w", []any{1}...) // ERROR "\[slop::printf_format\] fmt.Sprintf does not support error-wrapping directive %w"
+	_ = fmt.Sprintf("ready", xs...)
+}
+
+func constForTypeParam[T any](v T) string {
+	out := ""
+	const format = "%d" + " %s"
+	const for _, f := range comptime.Fields[T]() {
+		out += fmt.Sprintf(format, 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format %s reads arg #2, but call has 1 arg"
+		_ = f.Name
+	}
+	return out
+}
+
+func constIfTypeParam[T any](v T) string {
+	const format = "%d" + " %s"
+	const if comptime.IsStruct[T]() {
+		return fmt.Sprintf(format, 1) // ERROR "\[slop::printf_format\] fmt.Sprintf format %s reads arg #2, but call has 1 arg"
+	}
+	return ""
+}
+
+func instantiateConstBodies() {
+	_ = constForTypeParam(struct{ X, Y int }{})
+	_ = constIfTypeParam(struct{ X int }{})
+	_ = constIfTypeParam(0)
+}
+
+func uninstantiatedComptime[T any]() string {
+	const if comptime.IsStruct[T]() {
+		return ""
+	}
+	return fmt.Sprintf("%d") // ERROR "\[slop::printf_format\] fmt.Sprintf format %d reads arg #1, but call has 0 args"
+}
+
+func silencedComptimeError[T any](v T) string {
+	const if comptime.IsStruct[T]() {
+	}
+	const switch T {
+	case int:
+		return ""
+	}
+	comptime.Error(string(rune(unsafe.Sizeof(fmt.Sprintf("%d"))))) // ERROR "\[slop::printf_format\] fmt.Sprintf format %d reads arg #1, but call has 0 args"
+	return ""
+}
+
+var _ = silencedComptimeError(0)
+
+func appendf() {
+	_ = fmt.Appendf(nil, "%d", 1)
+	_ = fmt.Appendf(nil, "%d") // ERROR "\[slop::printf_format\] fmt.Appendf format %d reads arg #1, but call has 0 args"
+}
+
+func clean() {
+	fmt.Printf("%d %s", 1, "x")
+	_ = fmt.Sprintf("100%% %d", 1)
+	_ = fmt.Sprintf("hello")
+	xs := []any{1, "x"}
+	_ = fmt.Sprintf("%d %s", xs...)
+	fmt.Fprintf(os.Stderr, "%d", 1)
+	format := "%d %d"
+	fmt.Printf(format, 1, 2)
+	const constFormat = "%d"
+	_ = fmt.Sprintf(constFormat, 1)
+	var nonConst = "%d %d"
+	fmt.Printf(nonConst, 1)
+}

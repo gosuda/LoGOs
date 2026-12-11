@@ -1,0 +1,74 @@
+// errorcheck -0
+
+package p
+
+import (
+	"comptime"
+	"errors"
+	"fmt"
+	"log"
+)
+
+var errNear = errors.New("near")
+
+func nmExactCount() {
+	fmt.Printf("%d %s\n", 1, "x")
+	log.Printf("%d %d", 1, 2)
+	_ = fmt.Appendf(nil, "%d", 1)
+}
+
+func nmLiteralPercent() {
+	_ = fmt.Sprintf("100%% of %d", 1)
+	_ = fmt.Sprintf("no verbs")
+}
+
+func nmStarAndIndex() {
+	_ = fmt.Sprintf("%*d", 3, 1)
+	_ = fmt.Sprintf("%.*s", 2, "hello")
+	_ = fmt.Sprintf("%[2]d %[1]d", 1, 2)
+}
+
+func nmWrap() error {
+	return fmt.Errorf("near: %w", errNear)
+}
+
+func nmSpread(xs []any) string {
+	_ = fmt.Sprintf("%d", []any{}...)
+	_ = fmt.Sprintf("%d", []any{1: 2}...)
+	return fmt.Sprintf("%d %s", xs...)
+}
+
+type nmUpper string
+
+func (nmUpper) Format(fmt.State, rune) {}
+
+func nmCustomVerb(u nmUpper) string {
+	return fmt.Sprintf("%J", u)
+}
+
+func nmFormatterShapes(u nmUpper, xs []any) {
+	_ = fmt.Sprintf("%J", []any{u}...)
+	_ = fmt.Sprintf("%J", xs...)
+}
+
+func nmDeadConstBody[T any](v T) {
+	const if false {
+		_ = fmt.Sprintf("%d")
+	}
+	const for _, f := range comptime.Fields[T]() {
+		_ = fmt.Sprintf("%d")
+		_ = f.Name
+	}
+}
+
+func nmSpreadTailOnly(xs []any) string {
+	return fmt.Sprintf("ready", xs...)
+}
+
+func nmMethodExprValue(l *log.Logger) {
+	(*log.Logger).Printf(l, "%d", 1)
+}
+
+func nmDynamicFormat(format string) string {
+	return fmt.Sprintf(format, 1, 2, 3)
+}
