@@ -103,10 +103,11 @@ func main() {
 	if !cmdIsGoTelemetryOff {
 		counter.Open() // Open the telemetry counter file so counters can be written to it.
 	}
-	handleChdirFlag()
 	if cfg.Logos {
 		logos.ConfigureCommand(base.Go)
-	} else {
+	}
+	handleChdirFlag()
+	if !cfg.Logos {
 		// Decide every re-execution trigger that arguments and files can
 		// settle before any toolchain selection: a stock toolchain cannot
 		// build LoGOs sources, so selecting one first would bypass logos.

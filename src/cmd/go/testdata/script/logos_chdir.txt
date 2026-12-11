@@ -1,0 +1,32 @@
+# Resolve relative packages after changing directories exactly once, even
+# when go re-executes as logos for a LoGOs-only command.
+logos lint -C m ./pkg
+logos -C m lint ./pkg
+go lint --C=m ./pkg
+logos context -C=m './pkg#Marker'
+stdout 'type Marker struct'
+
+# Change directories before parsing command flags or starting a child.
+! logos eject -C missing -o out
+stderr 'chdir.*missing'
+! logos next -C missing
+stderr 'chdir.*missing'
+! logos lsp --C missing -h
+stderr 'chdir.*missing'
+! logos conc run -C missing -stall bad .
+stderr 'chdir.*missing'
+! logos conc test -C=missing -stall bad .
+stderr 'chdir.*missing'
+
+# A later -C is still invalid.
+! logos lint -n -C m ./pkg
+stderr '-C flag must be first flag on command line'
+
+-- m/go.mod --
+module example.org/chdir
+
+go 1.27
+-- m/pkg/p.lgo --
+package p
+
+type Marker struct{}
