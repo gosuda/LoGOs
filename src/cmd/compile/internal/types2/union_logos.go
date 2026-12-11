@@ -82,10 +82,8 @@ func (check *Checker) logosAssertSource(V Type) Type {
 // parameter that narrowing has proven non-nil from an option whose absence
 // is the interface nil value itself (a bare option): the guard excluded
 // exactly the value a nil case would match, and no present-but-nil value can
-// exist without a separate presence flag. Assignment ends narrowing,
-// address-taken, closure-assigned, and goto-containing functions never
-// narrow, so an active narrowing at the switch means no intervening store
-// or jump could have restored nil.
+// exist without a separate presence flag. The proof must still hold at
+// the operand's position.
 func (check *Checker) logosSwitchNilExcused(sx *operand) bool {
 	if sx == nil || !sx.isValid() {
 		return false
@@ -96,7 +94,7 @@ func (check *Checker) logosSwitchNilExcused(sx *operand) bool {
 	}
 	obj := check.lookup(id.Value)
 	v, ok := obj.(*Var)
-	if !ok || v.pkg != check.pkg || check.logosNarrow[v] == 0 {
+	if !ok || v.pkg != check.pkg || !check.logosNarrowedAt(v, id.Pos()) {
 		return false
 	}
 	opt := logosAsOption(v.typ)

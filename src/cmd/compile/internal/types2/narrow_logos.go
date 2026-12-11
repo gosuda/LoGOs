@@ -40,60 +40,37 @@ func (check *Checker) logosEnterFuncBody(body *syntax.BlockStmt) {
 	}
 	outermost := len(check.logosDisqual) == 0
 	dq := &logosDisqualWalk{
-		stage:     make(map[*syntax.LambdaExpr]bool),
-		addr:      make(map[string]bool),
-		inLoop:    make(map[string]bool),
-		inClos:    make(map[string]bool),
-		refInClos: make(map[string]bool),
-		assignOut: make(map[string]bool),
-		declared:  make(map[string]bool),
-		refTop:    make(map[string]bool),
-		deferred:  make(map[*syntax.AssignStmt]*logosDeferredDecl),
+		outer:        check.scope,
+		caseBindings: check.logosCaseBindings,
+		stage:        make(map[*syntax.LambdaExpr]bool),
+		exposes:      make(map[syntax.Pos]syntax.Pos),
+		loopWrites:   make(map[syntax.Pos][]logosNarrowRegion),
+		refInClos:    make(map[syntax.Pos]bool),
+		assignOut:    make(map[syntax.Pos]bool),
+		jumpBindings: make(map[syntax.Pos]bool),
+		deferred:     make(map[syntax.Node]*logosDeferredDecl),
+		writes:       make(map[syntax.Pos][]syntax.Pos),
 	}
 	if sig := check.sig; sig != nil {
 		for _, vars := range []*Tuple{sig.params, sig.results} {
 			for i := range vars.Len() {
-				dq.params = append(dq.params, vars.At(i).name)
+				dq.params = append(dq.params, logosBinding{vars.At(i).name, vars.At(i).Pos()})
 			}
 		}
 		if sig.recv != nil {
-			dq.params = append(dq.params, sig.recv.name)
+			dq.params = append(dq.params, logosBinding{sig.recv.name, sig.recv.Pos()})
 		}
 	}
 	if body != nil {
 		syntax.Walk(body, dq)
 	}
-	set := make(map[string]bool, len(dq.addr)+len(dq.inLoop)+len(dq.inClos)+len(dq.declared))
-	for name := range dq.addr {
-		set[name] = true
+	if !dq.hasGoto {
+		dq.jumpBindings = nil
 	}
-	for name := range dq.inLoop {
-		set[name] = true
-	}
-	for name := range dq.inClos {
-		set[name] = true
-	}
-	if dq.hasGoto {
-		for _, name := range dq.params {
-			set[name] = true
-		}
-		for name := range dq.declared {
-			set[name] = true
-		}
-		// A jump can land past a nil guard on a captured variable too:
-		// every name this frame references without declaring it (a
-		// captured local — package objects are never narrowable) loses
-		// its proof as well.
-		for name := range dq.refTop {
-			if !dq.declared[name] {
-				set[name] = true
-			}
-		}
-	}
-	check.logosDisqual = append(check.logosDisqual, set)
+	check.logosDisqual = append(check.logosDisqual, LogosNarrowFrame{jumps: dq.jumpBindings, exposes: dq.exposes, loops: dq.loopWrites, literals: dq.literals, writes: dq.writes, concurrent: dq.concurrent, indirectGo: dq.indirectGo})
 	if body != nil {
 		if check.Info.LogosDisqual == nil {
-			check.Info.LogosDisqual = make(map[*syntax.BlockStmt][]map[string]bool)
+			check.Info.LogosDisqual = make(map[*syntax.BlockStmt][]LogosNarrowFrame)
 		}
 		check.Info.LogosDisqual[body] = slices.Clone(check.logosDisqual)
 	}
@@ -107,7 +84,7 @@ func (check *Checker) logosEnterFuncBody(body *syntax.BlockStmt) {
 				}
 			}
 		}
-		tainted := make(map[string]bool)
+		tainted := make(map[syntax.Pos]bool)
 		for name := range dq.refInClos {
 			if dq.assignOut[name] {
 				tainted[name] = true
@@ -134,18 +111,15 @@ func (check *Checker) logosLocalVar(name string) *Var {
 
 func (check *Checker) logosStripTainted() {
 	var saved map[*Var]int
-	for name := range check.logosTainted {
-		v := check.logosLocalVar(name)
-		if v == nil {
+	for v, count := range check.logosNarrow {
+		if !check.logosTainted[check.logosBindingPos(v)] {
 			continue
 		}
-		if check.logosNarrow[v] > 0 {
-			if saved == nil {
-				saved = make(map[*Var]int)
-			}
-			saved[v] = check.logosNarrow[v]
-			delete(check.logosNarrow, v)
+		if saved == nil {
+			saved = make(map[*Var]int)
 		}
+		saved[v] = count
+		delete(check.logosNarrow, v)
 	}
 	check.logosLitSave = append(check.logosLitSave, saved)
 }
@@ -176,22 +150,24 @@ func (check *Checker) logosExitFunc() {
 }
 
 type logosDisqualWalk struct {
-	stack     []syntax.Node
-	scopes    []map[string]bool
-	params    []string
-	stage     map[*syntax.LambdaExpr]bool
-	loop      int
-	clos      int
-	lam       int
-	inner     int
-	addr      map[string]bool
-	inLoop    map[string]bool
-	inClos    map[string]bool
-	refInClos map[string]bool
-	assignOut map[string]bool
-	declared  map[string]bool
-	refTop    map[string]bool
-	hasGoto   bool
+	outer        *Scope
+	stack        []syntax.Node
+	scopes       []map[string]syntax.Pos
+	params       []logosBinding
+	stage        map[*syntax.LambdaExpr]bool
+	loop         int
+	clos         int
+	inner        int
+	exposes      map[syntax.Pos]syntax.Pos
+	loopWrites   map[syntax.Pos][]logosNarrowRegion
+	literals     []logosNarrowRegion
+	writes       map[syntax.Pos][]syntax.Pos
+	concurrent   []logosConcurrentRegion
+	indirectGo   []logosNarrowRegion
+	refInClos    map[syntax.Pos]bool
+	assignOut    map[syntax.Pos]bool
+	jumpBindings map[syntax.Pos]bool
+	hasGoto      bool
 	// frameScopes stacks the scopes index where each enclosing closure's
 	// first scope lands: names declared at or below it belong to the
 	// innermost closure itself, not to a captured frame.
@@ -200,12 +176,18 @@ type logosDisqualWalk struct {
 	// right-hand side has been walked: a short declaration's scope
 	// begins when the statement ends, so a write to a same-named outer
 	// variable inside the initializer still counts as captured.
-	deferred map[*syntax.AssignStmt]*logosDeferredDecl
+	deferred     map[syntax.Node]*logosDeferredDecl
+	caseBindings map[*Var]syntax.Pos
+}
+
+type logosBinding struct {
+	name string
+	pos  syntax.Pos
 }
 
 type logosDeferredDecl struct {
-	scope map[string]bool
-	names []string
+	scope map[string]syntax.Pos
+	names []logosBinding
 }
 
 func (w *logosDisqualWalk) Visit(node syntax.Node) syntax.Visitor {
@@ -215,36 +197,47 @@ func (w *logosDisqualWalk) Visit(node syntax.Node) syntax.Visitor {
 	}
 	w.declare(node)
 	switch t := node.(type) {
+	case *syntax.CaseClause, *syntax.ArmClause:
+		w.bindTypeSwitchCase(node)
 	case *syntax.FuncLit, *syntax.GroupChild:
+		w.literals = append(w.literals, logosNarrowRegion{node.Pos(), syntax.EndPos(node)})
+		w.noteConcurrent(node)
 		w.clos++
 		w.inner++
 		w.frameScopes = append(w.frameScopes, len(w.scopes))
+	case *syntax.CallStmt:
+		w.noteIndirectGo(t)
 	case *syntax.CallExpr:
 		w.markStage(t)
 	case *syntax.LambdaExpr:
-		if w.stage[t] {
-			w.lam++
-			w.frameScopes = append(w.frameScopes, len(w.scopes))
+		w.literals = append(w.literals, logosNarrowRegion{node.Pos(), syntax.EndPos(node)})
+		w.inner++
+		if !w.stage[t] {
+			w.clos++
 		}
-		if _, ok := t.Body.(*syntax.BlockStmt); ok {
-			w.inner++
-			if !w.stage[t] {
-				w.frameScopes = append(w.frameScopes, len(w.scopes))
-			}
-		}
-	case *syntax.ForStmt:
+		w.frameScopes = append(w.frameScopes, len(w.scopes)-1)
+	case *syntax.ForStmt, *syntax.ConstForStmt:
 		w.loop++
 	case *syntax.Operation:
 		if t.Op == syntax.And && t.Y == nil {
 			if id, ok := syntax.Unparen(t.X).(*syntax.Name); ok && id.Value != "_" {
-				w.addr[id.Value] = true
+				if binding, found := w.bindingPos(id.Value); found {
+					w.expose(binding)
+				}
 			}
 		}
 	case *syntax.Name:
-		if w.clos > 0 && t.Value != "_" {
-			w.refInClos[t.Value] = true
-		} else if w.inner == 0 && t.Value != "_" {
-			w.refTop[t.Value] = true
+		if t.Value == "_" {
+			break
+		}
+		binding, ok := w.bindingPos(t.Value)
+		if !ok {
+			break
+		}
+		if w.clos > 0 {
+			w.refInClos[binding] = true
+		} else if w.inner == 0 {
+			w.jumpBindings[binding] = true
 		}
 	case *syntax.AssignStmt:
 		w.assign(t)
@@ -254,17 +247,10 @@ func (w *logosDisqualWalk) Visit(node syntax.Node) syntax.Visitor {
 		}
 	case *syntax.RangeClause:
 		if t.Def {
-			for _, name := range logosAssignNames(t.Lhs) {
-				if w.inner == 0 {
-					w.declared[name] = true
-				}
-				// The for's scope is already on the stack.
-				w.scopes[len(w.scopes)-1][name] = true
-			}
+			w.bindAfter(t, logosBindings(t.Lhs))
 		} else {
 			for _, name := range logosAssignNames(t.Lhs) {
-				w.inLoop[name] = true
-				w.assigned(name)
+				w.assigned(name, node.Pos())
 			}
 		}
 	}
@@ -275,36 +261,31 @@ func (w *logosDisqualWalk) Visit(node syntax.Node) syntax.Visitor {
 func (w *logosDisqualWalk) leave() {
 	top := w.stack[len(w.stack)-1]
 	w.stack = w.stack[:len(w.stack)-1]
+	// Publish the statement's new bindings now that its operands
+	// are walked; until here a same-named outer variable was still
+	// the one its right-hand side referred to.
+	if d, ok := w.deferred[top]; ok {
+		for _, name := range d.names {
+			d.scope[name.name] = name.pos
+		}
+		delete(w.deferred, top)
+	}
 	switch top := top.(type) {
 	case *syntax.FuncLit, *syntax.GroupChild:
 		w.clos--
 		w.inner--
 		w.frameScopes = w.frameScopes[:len(w.frameScopes)-1]
 	case *syntax.LambdaExpr:
-		if w.stage[top] {
-			w.lam--
-			w.frameScopes = w.frameScopes[:len(w.frameScopes)-1]
+		w.inner--
+		if !w.stage[top] {
+			w.clos--
 		}
-		if _, ok := top.Body.(*syntax.BlockStmt); ok {
-			w.inner--
-			if !w.stage[top] {
-				w.frameScopes = w.frameScopes[:len(w.frameScopes)-1]
-			}
-		}
-	case *syntax.ForStmt:
+		w.frameScopes = w.frameScopes[:len(w.frameScopes)-1]
+		w.scopes = w.scopes[:len(w.scopes)-1]
+	case *syntax.ForStmt, *syntax.ConstForStmt:
 		w.loop--
 		w.scopes = w.scopes[:len(w.scopes)-1]
-	case *syntax.AssignStmt:
-		// Publish the statement's new bindings now that its operands
-		// are walked; until here a same-named outer variable was still
-		// the one its right-hand side referred to.
-		if d, ok := w.deferred[top]; ok {
-			for _, name := range d.names {
-				d.scope[name] = true
-			}
-			delete(w.deferred, top)
-		}
-	case *syntax.BlockStmt, *syntax.CaseClause, *syntax.CommClause,
+	case *syntax.BlockStmt, *syntax.CaseClause, *syntax.ArmClause, *syntax.CommClause,
 		*syntax.IfStmt, *syntax.SwitchStmt, *syntax.SwitchExpr:
 		w.scopes = w.scopes[:len(w.scopes)-1]
 	}
@@ -315,43 +296,51 @@ func (w *logosDisqualWalk) declare(node syntax.Node) {
 	case *syntax.FuncLit:
 		for _, f := range slices.Concat(t.Type.ParamList, t.Type.ResultList) {
 			if f.Name != nil {
-				w.params = append(w.params, f.Name.Value)
+				w.params = append(w.params, logosBinding{f.Name.Value, f.Name.Pos()})
 			}
 		}
 	case *syntax.LambdaExpr:
-		if _, ok := t.Body.(*syntax.BlockStmt); ok {
-			for _, name := range t.Params {
-				w.params = append(w.params, name.Value)
-			}
+		scope := make(map[string]syntax.Pos, len(t.Params))
+		for _, n := range t.Params {
+			scope[n.Value] = n.Pos()
 		}
-	case *syntax.BlockStmt, *syntax.CaseClause, *syntax.CommClause,
-		*syntax.IfStmt, *syntax.ForStmt, *syntax.SwitchStmt, *syntax.SwitchExpr:
+		w.scopes = append(w.scopes, scope)
+	case *syntax.BlockStmt, *syntax.CaseClause, *syntax.ArmClause, *syntax.CommClause,
+		*syntax.IfStmt, *syntax.ForStmt, *syntax.ConstForStmt, *syntax.SwitchStmt, *syntax.SwitchExpr:
 		// Header-bearing statements get a scope too: their initializer
 		// := declares into the statement's own scope, and recording it
 		// is what lets a later closure write to the name stay local
 		// instead of escaping onto a same-named outer variable.
-		scope := make(map[string]bool, len(w.params))
+		scope := make(map[string]syntax.Pos, len(w.params))
 		for _, name := range w.params {
-			scope[name] = true
-			// Only names of this frame's own function join the goto
-			// disqualification set: a jump here cannot skip a guard
-			// inside a nested literal, and a jump there cannot skip one
-			// here, so closure-declared names stay eligible.
+			scope[name.name] = name.pos
 			if w.inner == 0 {
-				w.declared[name] = true
+				w.jumpBindings[name.pos] = true
 			}
 		}
 		w.params = nil
 		w.scopes = append(w.scopes, scope)
 	case *syntax.VarDecl:
+		var names []logosBinding
 		for _, name := range t.NameList {
-			w.scopes[len(w.scopes)-1][name.Value] = true
-			if w.inner == 0 {
-				w.declared[name.Value] = true
-			}
+			names = append(names, logosBinding{name.Value, name.Pos()})
 		}
+		w.bindAfter(t, names)
 	}
 }
+
+func (w *logosDisqualWalk) bindAfter(node syntax.Node, names []logosBinding) {
+	if len(names) == 0 {
+		return
+	}
+	if w.inner == 0 {
+		for _, name := range names {
+			w.jumpBindings[name.pos] = true
+		}
+	}
+	w.deferred[node] = &logosDeferredDecl{scope: w.scopes[len(w.scopes)-1], names: names}
+}
+
 func (w *logosDisqualWalk) assign(s *syntax.AssignStmt) {
 	header := false
 	switch w.stack[len(w.stack)-1].(type) {
@@ -361,13 +350,15 @@ func (w *logosDisqualWalk) assign(s *syntax.AssignStmt) {
 		header = true
 	}
 	scope := w.scopes[len(w.scopes)-1]
-	for _, name := range logosAssignNames(s.Lhs) {
+	for _, binding := range logosBindings(s.Lhs) {
+		name := binding.name
 		if s.Op == syntax.Def {
-			if w.inner == 0 {
-				w.declared[name] = true
-			}
-			redeclared := scope[name] && !header
+			_, exists := scope[name]
+			redeclared := exists && !header
 			if !redeclared {
+				if w.inner == 0 {
+					w.jumpBindings[binding.pos] = true
+				}
 				// The new binding's scope begins when the statement
 				// ends: its right-hand side still sees an outer
 				// same-named variable, so publish the name in
@@ -377,35 +368,34 @@ func (w *logosDisqualWalk) assign(s *syntax.AssignStmt) {
 					d = &logosDeferredDecl{scope: scope}
 					w.deferred[s] = d
 				}
-				d.names = append(d.names, name)
+				d.names = append(d.names, binding)
 				continue
 			}
 		}
-		if w.loop > 0 {
-			w.inLoop[name] = true
-		}
-		w.assigned(name)
+		w.assigned(name, s.Pos())
 	}
 }
 
-func (w *logosDisqualWalk) assigned(name string) {
-	// Any closure assignment — function literal, group child, or a
-	// stage lambda — can run after a guard is checked, so its captured
-	// target can never narrow; only writes in the frame itself count as
-	// plain outer assignments. A name the innermost closure declares — a
-	// parameter or a block local — cannot outlive that closure, so a
-	// write to it is not captured.
-	if w.inner > 0 || w.lam > 0 {
+func (w *logosDisqualWalk) assigned(name string, pos syntax.Pos) {
+	binding, ok := w.bindingPos(name)
+	if !ok {
+		return
+	}
+	w.writes[binding] = append(w.writes[binding], pos)
+	if w.loop > 0 {
+		w.loopWrite(binding)
+	}
+	if w.inner > 0 {
 		if n := len(w.frameScopes); n > 0 {
 			for _, sc := range w.scopes[w.frameScopes[n-1]:] {
-				if sc[name] {
+				if _, local := sc[name]; local {
 					return
 				}
 			}
 		}
-		w.inClos[name] = true
+		w.expose(binding)
 	} else {
-		w.assignOut[name] = true
+		w.assignOut[binding] = true
 	}
 }
 
@@ -430,15 +420,6 @@ func logosAssignNames(lhs syntax.Expr) []string {
 	return names
 }
 
-func (check *Checker) logosDisqualified(name string) bool {
-	for _, set := range check.logosDisqual {
-		if set[name] {
-			return true
-		}
-	}
-	return false
-}
-
 func (check *Checker) logosNarrowable(v *Var) bool {
 	if v == nil || v.pkg != check.pkg || v.typ == nil {
 		return false
@@ -448,10 +429,7 @@ func (check *Checker) logosNarrowable(v *Var) bool {
 	default:
 		return false
 	}
-	if logosAsOption(v.typ) == nil {
-		return false
-	}
-	return !check.logosDisqualified(v.name)
+	return logosAsOption(v.typ) != nil
 }
 
 func (check *Checker) logosNilTestOf(cond syntax.Expr) (v *Var, isNeq bool, ok bool) {
@@ -483,26 +461,6 @@ func (check *Checker) logosNilTestOf(cond syntax.Expr) (v *Var, isNeq bool, ok b
 		return nil, false, false
 	}
 	return w, op.Op == syntax.Neq, true
-}
-
-func (check *Checker) logosCollectNeNil(cond syntax.Expr) []*Var {
-	op, ok := syntax.Unparen(cond).(*syntax.Operation)
-	if !ok || op.Y == nil {
-		return nil
-	}
-	if op.Op == syntax.AndAnd {
-		left := check.logosCollectNeNil(op.X)
-		right := check.logosCollectNeNil(op.Y)
-		return append(left, right...)
-	}
-	if op.Op != syntax.Neq {
-		return nil
-	}
-	v, isNeq, ok := check.logosNilTestOf(cond)
-	if !ok || !isNeq {
-		return nil
-	}
-	return []*Var{v}
 }
 
 func (check *Checker) logosPushNarrow(vars []*Var) bool {
@@ -551,37 +509,13 @@ func (check *Checker) logosPopToNarrow(base int) {
 	}
 }
 
-func (check *Checker) logosPushIfThen(cond syntax.Expr) bool {
-	return check.logosPushNarrow(check.logosCollectNeNil(cond))
-}
-
-func (check *Checker) logosPushAndCond(op syntax.Operator, lhs syntax.Expr) bool {
-	if !check.conf.Logos || op != syntax.AndAnd {
-		return false
-	}
-	return check.logosPushNarrow(check.logosCollectNeNil(lhs))
-}
-
-func (check *Checker) logosAfterStmt(s syntax.Stmt) {
-	if !check.conf.Logos {
-		return
-	}
-	ifStmt, ok := s.(*syntax.IfStmt)
-	if !ok || ifStmt.Then == nil {
-		return
-	}
-	v, isNeq, ok := check.logosNilTestOf(ifStmt.Cond)
-	if !ok {
-		return
-	}
-	if !check.logosExits(ifStmt.Then) {
-		return
-	}
-	if ifStmt.Else != nil && !check.logosExits(ifStmt.Else) && (isNeq || check.logosElseAssigns(ifStmt.Else, v)) {
-		return
-	}
-	if !isNeq {
-		check.logosPushNarrow([]*Var{v})
+func (check *Checker) logosCheckElse(ctxt stmtContext, s syntax.Stmt) {
+	switch s.(type) {
+	case nil:
+	case *syntax.IfStmt, *syntax.BlockStmt:
+		check.stmt(ctxt, s)
+	default:
+		check.error(s, InvalidSyntaxTree, "invalid else branch in if statement")
 	}
 }
 
@@ -598,90 +532,24 @@ func (check *Checker) logosRecordVoidPanic(call *syntax.CallExpr) {
 }
 
 func (check *Checker) logosExits(s syntax.Stmt) bool {
+	if s == nil || check.logosDead(s) {
+		return false
+	}
 	switch s := s.(type) {
-	case *syntax.ReturnStmt:
-		return true
 	case *syntax.BranchStmt:
-		return s.Tok != syntax.Fallthrough
-	case *syntax.BlockStmt:
-		list := s.List
-		for len(list) > 0 {
-			if _, ok := list[len(list)-1].(*syntax.EmptyStmt); !ok {
-				break
-			}
-			list = list[:len(list)-1]
-		}
-		if len(list) == 0 {
-			return false
-		}
-		return check.logosExits(list[len(list)-1])
-	case *syntax.IfStmt:
-		return s.Else != nil && check.logosExits(s.Then) && check.logosExits(s.Else)
-	case *syntax.LabeledStmt:
-		return check.logosExits(s.Stmt)
-	case *syntax.ExprStmt:
-		if call, ok := syntax.Unparen(s.X).(*syntax.CallExpr); ok {
-			return check.isPanic[call]
-		}
-		return false
-	case *syntax.ForStmt:
-		if s.Cond != nil {
-			return false
-		}
-		if _, ok := s.Init.(*syntax.RangeClause); ok {
-			return false
-		}
-		hasBreak := false
-		syntax.Inspect(s.Body, func(n syntax.Node) bool {
-			if b, ok := n.(*syntax.BranchStmt); ok && b.Tok == syntax.Break {
-				hasBreak = true
-				return false
-			}
-			return !hasBreak
-		})
-		return !hasBreak
-	default:
-		return false
-	}
-}
-
-func (check *Checker) logosElseAssigns(els syntax.Stmt, v *Var) bool {
-	assigns := false
-	syntax.Inspect(els, func(n syntax.Node) bool {
-		if assigns {
-			return false
-		}
-		switch t := n.(type) {
-		case *syntax.AssignStmt:
-			if t.Op != syntax.Def {
-				for _, name := range logosAssignNames(t.Lhs) {
-					if name == v.name {
-						assigns = true
-						return false
-					}
-				}
-			}
-		case *syntax.RangeClause:
-			if !t.Def {
-				for _, name := range logosAssignNames(t.Lhs) {
-					if name == v.name {
-						assigns = true
-						return false
-					}
-				}
-			}
-		}
 		return true
-	})
-	return assigns
-}
-
-func (check *Checker) logosPushIfElse(cond syntax.Expr) bool {
-	v, isNeq, ok := check.logosNilTestOf(cond)
-	if !ok || isNeq {
-		return false
+	case *syntax.BlockStmt:
+		return check.logosListExits(s.List)
+	case *syntax.IfStmt:
+		return check.logosExits(s.Then) && check.logosExits(s.Else)
+	case *syntax.LabeledStmt:
+		switch s.Stmt.(type) {
+		case *syntax.ForStmt, *syntax.SwitchStmt, *syntax.SelectStmt, *syntax.ConstSwitchStmt, *syntax.ConstForStmt:
+			return check.isTerminating(s.Stmt, s.Label.Value)
+		}
+		return check.logosExits(s.Stmt)
 	}
-	return check.logosPushNarrow([]*Var{v})
+	return check.isTerminating(s, "")
 }
 
 func (check *Checker) logosNarrowIdent(x *operand, obj Object) {
@@ -695,7 +563,7 @@ func (check *Checker) logosNarrowIdent(x *operand, obj Object) {
 	if n := len(check.logosLHS); n > 0 && check.logosLHS[n-1] == v {
 		return
 	}
-	if check.logosNarrow[v] > 0 {
+	if check.logosNarrowedAt(v, x.expr.Pos()) {
 		if opt := logosAsOption(v.typ); opt != nil {
 			x.typ_ = opt.Elem
 		}
@@ -769,23 +637,31 @@ func (check *Checker) logosKillVar(v *Var) {
 	delete(check.logosNarrow, v)
 }
 
-func (check *Checker) logosUnnarrowOperand(x *operand) {
+func (check *Checker) logosUnnarrowOperand(x *operand) bool {
 	if !check.conf.Logos || !x.isValid() {
-		return
+		return false
 	}
 	id, ok := syntax.Unparen(x.expr).(*syntax.Name)
 	if !ok {
-		return
+		return false
 	}
 	v := check.logosLocalVar(id.Value)
-	if v == nil || check.logosNarrow[v] == 0 {
-		return
+	if v == nil || !check.logosNarrowedAt(v, id.Pos()) {
+		return false
 	}
 	if logosAsOption(v.typ) == nil {
-		return
+		return false
 	}
 	x.typ_ = v.typ
-	check.updateExprType(x.expr, v.typ, false)
+	for e := x.expr; ; {
+		check.recordTypeAndValue(e, x.mode(), v.typ, nil)
+		p, ok := e.(*syntax.ParenExpr)
+		if !ok {
+			break
+		}
+		e = p.X
+	}
+	return true
 }
 
 type logosEFEntry struct {

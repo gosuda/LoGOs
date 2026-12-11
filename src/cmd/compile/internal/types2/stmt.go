@@ -135,10 +135,15 @@ func trimTrailingEmptyStmts(list []syntax.Stmt) []syntax.Stmt {
 }
 
 func (check *Checker) stmtList(ctxt stmtContext, list []syntax.Stmt) {
+	narrowBase := check.logosNarrowBase() // logos M3-S4 hook: early-exit narrowing scope.
+	check.stmtSequence(ctxt, list)
+	check.logosPopToNarrow(narrowBase) // logos M3-S4 hook.
+}
+
+func (check *Checker) stmtSequence(ctxt stmtContext, list []syntax.Stmt) {
 	ok := ctxt&fallthroughOk != 0
 	inner := ctxt &^ fallthroughOk
-	list = trimTrailingEmptyStmts(list)   // trailing empty statements are "invisible" to fallthrough analysis
-	narrowBase := check.logosNarrowBase() // logos M3-S4 hook: early-exit narrowing scope.
+	list = trimTrailingEmptyStmts(list) // trailing empty statements are "invisible" to fallthrough analysis
 	sharedSyntax := check.logosCtSubst != nil || check.logosFieldBind != nil
 	for i, s := range list {
 		if sharedSyntax {
@@ -153,12 +158,10 @@ func (check *Checker) stmtList(ctxt stmtContext, list []syntax.Stmt) {
 		outerStmt := check.logosStmtEnter(s) // logos M3-S4 hook: joint-use scan scope.
 		check.stmt(inner, s)
 		check.logosStmtExit(outerStmt) // logos M3-S4 hook.
-		check.logosAfterStmt(s)        // logos M3-S4 hook: early-exit narrowing for the rest of the list.
 		if check.logosCtStopAfter(s, list[i+1:]) {
 			break
 		}
 	}
-	check.logosPopToNarrow(narrowBase) // logos M3-S4 hook.
 }
 
 func (check *Checker) multipleSwitchDefaults(list []*syntax.CaseClause) {
@@ -451,6 +454,10 @@ L:
 
 // stmt typechecks statement s.
 func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
+	check.stmtWithLabel(ctxt, s, "")
+}
+
+func (check *Checker) stmtWithLabel(ctxt stmtContext, s syntax.Stmt, label string) {
 	// statements must end with the same top scope as they started with
 	if debug {
 		defer func(scope *Scope) {
@@ -485,7 +492,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		if check.logosCtSubst == nil && check.logosFieldBind == nil {
 			s.Stmt = body
 		}
-		check.stmt(ctxt, body)
+		check.stmtWithLabel(ctxt, body, s.Label.Value)
 
 	case *syntax.ExprStmt:
 		if check.logosTryExprStmt(s) { // logos M1-S3 hook.
@@ -601,9 +608,13 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		check.logosConstIf(inner, s) // logos M7-S1 hook.
 
 	case *syntax.ConstSwitchStmt:
+		flow := check.logosEnterTarget(s, label)
+		defer check.logosLeaveLoop(flow)
 		check.logosConstSwitch(inner, s) // logos M7-S4 hook.
 
 	case *syntax.ConstForStmt:
+		flow := check.logosEnterTarget(s, label)
+		defer check.logosLeaveLoop(flow)
 		check.logosConstFor(s, inner) // logos M7-S2 hook.
 
 	case *syntax.ReturnStmt:
@@ -644,6 +655,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		}
 
 	case *syntax.BranchStmt:
+		check.logosFlowJump(s)
 		if s.Label != nil {
 			check.hasLabel = true
 			break // checked in 2nd pass (check.labels)
@@ -692,29 +704,11 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 
 		check.simpleStmt(s.Init)
 		var x operand
-		check.expr(nil, &x, s.Cond)
+		edges := check.logosEvalCond(&x, s.Cond)
 		if x.isValid() && !allBoolean(x.typ()) {
 			check.error(s.Cond, InvalidCond, "non-boolean condition in if statement")
 		}
-		narrowThen := check.logosPushIfThen(s.Cond) // logos M3-S4 hook: `x != nil` for the Then block.
-		check.stmt(inner, s.Then)
-		if narrowThen {
-			check.logosPopNarrow() // logos M3-S4 hook.
-		}
-		// The parser produces a correct AST but if it was modified
-		// elsewhere the else branch may be invalid. Check again.
-		switch s.Else.(type) {
-		case nil:
-			// valid or error already reported
-		case *syntax.IfStmt, *syntax.BlockStmt:
-			narrowElse := check.logosPushIfElse(s.Cond) // logos M3-S4 hook: `x == nil` else proves `x != nil`.
-			check.stmt(inner, s.Else)
-			if narrowElse {
-				check.logosPopNarrow() // logos M3-S4 hook.
-			}
-		default:
-			check.error(s.Else, InvalidSyntaxTree, "invalid else branch in if statement")
-		}
+		check.logosAfterStmt(inner, s, edges)
 
 	case *syntax.SwitchStmt:
 		inner |= breakOk
@@ -725,57 +719,18 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 		check.simpleStmt(s.Init)
 
 		if g, _ := s.Tag.(*syntax.TypeSwitchGuard); g != nil {
-			check.typeSwitchStmt(inner|inTypeSwitch, s, g)
+			check.typeSwitchStmt(inner|inTypeSwitch, s, g, label)
 		} else {
-			check.switchStmt(inner, s)
+			check.switchStmt(inner, s, label)
 		}
 
 	case *syntax.SelectStmt:
-		inner |= breakOk
-		inner = logosStmtSwitchContext(inner)
-
-		check.multipleSelectDefaults(s.Body)
-
-		for _, clause := range s.Body {
-			if clause == nil {
-				continue // error reported before
-			}
-
-			// clause.Comm must be a SendStmt, RecvStmt, or default case
-			valid := false
-			var rhs syntax.Expr // rhs of RecvStmt, or nil
-			switch s := clause.Comm.(type) {
-			case nil, *syntax.SendStmt:
-				valid = true
-			case *syntax.AssignStmt:
-				if _, ok := s.Rhs.(*syntax.ListExpr); !ok {
-					rhs = s.Rhs
-				}
-			case *syntax.ExprStmt:
-				rhs = s.X
-			}
-
-			// if present, rhs must be a receive operation
-			if rhs != nil {
-				if x, _ := syntax.Unparen(rhs).(*syntax.Operation); x != nil && x.Y == nil && x.Op == syntax.Recv {
-					valid = true
-				}
-			}
-
-			if !valid {
-				check.error(clause.Comm, InvalidSelectCase, "select case must be send or receive (possibly with assignment)")
-				continue
-			}
-			check.openScope(clause, "case")
-			if clause.Comm != nil {
-				check.stmt(inner, clause.Comm)
-			}
-			check.stmtList(inner, clause.Body)
-			check.closeScope()
-		}
+		check.logosCheckSelect(inner|breakOk, s, label)
 
 	case *syntax.ForStmt:
 		inner |= breakOk | continueOk
+		flow := check.logosEnterTarget(s, label)
+		defer check.logosLeaveLoop(flow)
 
 		if rclause, _ := s.Init.(*syntax.RangeClause); rclause != nil {
 			// extract sKey, sValue, s.Extra from the range clause
@@ -823,7 +778,7 @@ func (check *Checker) stmt(ctxt stmtContext, s syntax.Stmt) {
 	}
 }
 
-func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
+func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt, label string) {
 	// init statement already handled
 
 	var x operand
@@ -853,6 +808,9 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 	check.multipleSwitchDefaults(s.Body)
 
 	seen := make(valueMap) // map of seen case values to positions and types
+	flow := check.logosEnterTarget(s, label)
+	defer check.logosLeaveTarget(flow)
+	entries := check.logosCaseEntries(s, &x, seen, flow)
 	for i, clause := range s.Body {
 		if clause == nil {
 			check.error(clause, InvalidSyntaxTree, "incorrect expression switch case")
@@ -864,14 +822,16 @@ func (check *Checker) switchStmt(inner stmtContext, s *syntax.SwitchStmt) {
 		} else {
 			inner |= finalSwitchCase
 		}
-		check.caseValues(&x, syntax.UnpackListExpr(clause.Cases), seen)
+		if flow == nil {
+			check.caseValues(&x, syntax.UnpackListExpr(clause.Cases), seen)
+		}
 		check.openScope(clause, "case")
-		check.stmtList(inner, clause.Body)
+		check.logosClauseBody(inner, clause.Body, entries[i], flow)
 		check.closeScope()
 	}
 }
 
-func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, guard *syntax.TypeSwitchGuard) {
+func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, guard *syntax.TypeSwitchGuard, label string) {
 	// init statement already handled
 
 	// A type switch guard must be of the form:
@@ -906,6 +866,9 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 
 	check.multipleSwitchDefaults(s.Body)
 
+	flow := check.logosEnterTarget(s, label)
+	defer check.logosLeaveTarget(flow)
+	entry := check.logosSnapshot()
 	var lhsVars []*Var                 // list of implicitly declared lhs variables
 	seen := make(map[Type]syntax.Expr) // map of seen types to positions
 	for _, clause := range s.Body {
@@ -920,6 +883,7 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 		// If lhs exists, declare a corresponding variable in the case-local scope.
 		if lhs != nil {
 			obj := newVar(LocalVar, lhs.Pos(), check.pkg, lhs.Value, logosSwitchCaseView(sx, T))
+			check.logosRecordCaseBinding(obj, clause.Pos())
 			check.declare(check.scope, nil, obj, clause.Colon)
 			check.recordImplicit(clause, obj)
 			// For the "declared and not used" error, all lhs variables act as
@@ -927,10 +891,13 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 			// Collect them for later analysis.
 			lhsVars = append(lhsVars, obj)
 		}
-		check.stmtList(inner, clause.Body)
+		check.logosClauseBody(inner, clause.Body, entry, flow)
 		check.closeScope()
 	}
-	check.logosExhaustiveStmtSwitch(s, sx, seen, nilExcused) // logos M2-S3 hook.
+	exhaustive := check.logosExhaustiveStmtSwitch(s, sx, seen, nilExcused)
+	if flow != nil && !exhaustive && !slices.ContainsFunc(s.Body, func(c *syntax.CaseClause) bool { return c != nil && c.Cases == nil }) {
+		flow.exit.reach(entry)
+	}
 
 	// If lhs exists, we must have at least one lhs variable that was used.
 	// (We can't use check.usage because that only looks at one scope; and

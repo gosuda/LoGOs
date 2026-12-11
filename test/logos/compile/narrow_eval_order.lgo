@@ -1,0 +1,76 @@
+// errorcheck
+
+package p
+
+func conditionStore(x *int?) int {
+	if x != nil && (switch x = nil; { default => true }) {
+		return *x // ERROR "nil_deref_unproven"
+	}
+	return 0
+}
+
+func andStore(x *int?) bool {
+	return (x != nil && (switch x = nil; { default => true })) && *x != 0 // ERROR "nil_deref_unproven"
+}
+
+func afterIf(x *int?) int {
+	if x != nil && (switch x = nil; { default => true }) {
+	} else {
+		return 0
+	}
+	return *x // ERROR "nil_deref_unproven"
+}
+
+func switchDefault(x *int?) int {
+	if x == nil {
+		return 0
+	}
+	switch {
+	default:
+		return *x // ERROR "nil_deref_unproven"
+	case (switch x = nil; { default => false }):
+		return 1
+	}
+}
+
+func switchDefaultExpr(x *int?) int {
+	if x == nil {
+		return 0
+	}
+	return switch {
+	default => *x // ERROR "nil_deref_unproven"
+	case (switch x = nil; { default => false }) => 1
+	}
+}
+
+func selectDefault(x *int?, ch chan int) int {
+	if x == nil {
+		return 0
+	}
+	select {
+	default:
+		return *x // ERROR "nil_deref_unproven"
+	case <- (switch x = nil; { default => ch }):
+		return 1
+	}
+}
+
+func selectRecvOperand(x *int?, ch chan int) int {
+	if x == nil {
+		return 0
+	}
+	select {
+	default:
+		return *x // ERROR "nil_deref_unproven"
+	case n := <- (switch x = nil; { default => ch }):
+		return n
+	}
+}
+
+func delayedLiteralBeforeCheck(x *int?) int {
+	if func() bool { return *x > 0 }() && x != nil { // ERROR "nil_deref_unproven"
+	} else {
+		return 0
+	}
+	return *x
+}

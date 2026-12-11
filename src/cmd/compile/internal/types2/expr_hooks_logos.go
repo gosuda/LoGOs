@@ -18,6 +18,10 @@ func (check *Checker) logosExprAddr(x *operand) bool {
 }
 
 func (check *Checker) logosExprOperands(x, y *operand, e, lhs, rhs syntax.Expr, op syntax.Operator) {
+	if check.conf.Logos && (op == syntax.AndAnd || op == syntax.OrOr) {
+		check.logosLogicalOperands(x, y, e, lhs, rhs, op)
+		return
+	}
 	if e == nil {
 		check.logosLHSPush(lhs)
 	}
@@ -25,13 +29,7 @@ func (check *Checker) logosExprOperands(x, y *operand, e, lhs, rhs syntax.Expr, 
 	if e == nil {
 		check.logosLHSPop()
 	}
-	anded := check.logosPushAndCond(op, lhs)
-	top := len(check.delayed)
 	check.expr(nil, y, rhs)
-	if anded {
-		check.processDelayed(top)
-		check.logosPopNarrow()
-	}
 }
 
 func (check *Checker) logosExprUnionConstMiss(x, y *operand) bool {

@@ -107,7 +107,7 @@ func loopAssign(up *User?, n int) {
 		up = nil
 	}
 	if up != nil {
-		_ = up.Name /* ERROR "correctness::nil_deref_unproven" */
+		_ = up.Name
 	}
 }
 

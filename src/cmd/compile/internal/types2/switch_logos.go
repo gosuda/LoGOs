@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
 	. "internal/types/errors"
+	"maps"
 	"strings"
 )
 
@@ -102,12 +103,25 @@ func (check *Checker) logosValueArms(e *syntax.SwitchExpr) []*operand {
 
 	seen := make(valueMap)
 	results := make([]*operand, 0, len(e.Arms))
-	for _, arm := range e.Arms {
-		check.caseValues(&tag, syntax.UnpackListExpr(arm.Cases), seen)
-		check.openScope(arm, "case")
-		results = append(results, check.logosArmResult(arm))
-		check.closeScope()
+	entries := make([]logosFacts, len(e.Arms))
+	defaultIndex := -1
+	for i, arm := range e.Arms {
+		if arm.Cases == nil {
+			defaultIndex = i
+		} else {
+			entries[i] = check.logosCaseEntry(&tag, syntax.UnpackListExpr(arm.Cases), seen)
+		}
 	}
+	if defaultIndex >= 0 {
+		entries[defaultIndex] = check.logosSnapshot()
+	}
+	incoming, base := check.logosNarrow, check.logosNarrowBase()
+	var out logosContinuation
+	for i, arm := range e.Arms {
+		results = append(results, check.logosFlowArm(arm, entries[i], &out))
+	}
+	check.logosNarrow, check.logosNarrowStack = incoming, check.logosNarrowStack[:base]
+	check.logosApplyFacts(out.facts)
 	return results
 }
 
@@ -147,18 +161,26 @@ func (check *Checker) logosTypeArms(e *syntax.SwitchExpr, guard *syntax.TypeSwit
 	var lhsVars []*Var
 	seen := make(map[Type]syntax.Expr)
 	results := make([]*operand, 0, len(e.Arms))
+	incoming, base := check.logosNarrow, check.logosNarrowBase()
+	var out logosContinuation
 	for _, arm := range e.Arms {
 		T := check.caseTypes(sx, syntax.UnpackListExpr(arm.Cases), seen)
 		check.openScope(arm, "case")
 		if lhs != nil {
 			obj := newVar(LocalVar, lhs.Pos(), check.pkg, lhs.Value, logosSwitchCaseView(sx, T))
+			check.logosRecordCaseBinding(obj, arm.Pos())
 			check.declare(check.scope, nil, obj, arm.Arrow)
 			check.recordImplicit(arm, obj)
 			lhsVars = append(lhsVars, obj)
 		}
+		check.logosNarrow = maps.Clone(incoming)
 		results = append(results, check.logosArmResult(arm))
+		out.reach(check.logosNarrow)
+		check.logosNarrowStack = check.logosNarrowStack[:base]
 		check.closeScope()
 	}
+	check.logosNarrow = incoming
+	check.logosApplyFacts(out.facts)
 
 	if lhs != nil {
 		var used bool

@@ -200,7 +200,9 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string, result resul
 
 	check.logosConstOrigin(x)
 	// If lhs doesn't have a type yet, use the type of x.
+	copiedNonNil := false
 	if lhs.typ == nil {
+		copiedNonNil = check.logosUnnarrowOperand(x)
 		typ := x.typ()
 		if isUntyped(typ) {
 			// convert untyped types to default types
@@ -223,6 +225,9 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string, result resul
 	}
 
 	check.assignOperand(x, lhs.typ, context, result)
+	if copiedNonNil && x.isValid() {
+		check.logosPushNarrow([]*Var{lhs})
+	}
 	check.logosRegionDecl(lhs, x)
 }
 

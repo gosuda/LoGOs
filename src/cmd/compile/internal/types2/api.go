@@ -405,7 +405,7 @@ type Info struct {
 	LogosConstCases            map[LogosConstCaseKey]LogosConstCase            // logos M7-S4 hook: the case-scope substitution of each `const switch` case and element.
 	LogosConstSwitchScope      map[*syntax.ConstSwitchStmt]LogosConstSwitchCtx // logos M7-S4 hook: the scope, signature, tag and version enclosing each `const switch`, for lowering-time checks.
 	LogosConstFor              map[syntax.Node]*LogosConstFor                  // logos M7-S2 hook: checked `const for` statements for unrolling.
-	LogosDisqual               map[*syntax.BlockStmt][]map[string]bool         // logos M7-S2 hook: narrowing-disqualified names per function body, for copy checks.
+	LogosDisqual               map[*syntax.BlockStmt][]LogosNarrowFrame        // logos M7-S2 hook: narrowing-disqualified names per function body, for copy checks.
 	LogosImporter              Importer                                        // logos M7-S3 hook: the importer of the check, for comptime copies that name packages the checked files do not import.
 	LogosContext               *Context                                        // logos M7-S3 hook: the canonical context of the check, for comptime copies to share instance identity.
 	LogosCTFEMaxSteps          int                                             // logos M5-S2 hook: step limit for CTFE and copy checkers.

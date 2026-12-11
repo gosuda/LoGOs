@@ -49,7 +49,7 @@ type LogosCopyContext struct {
 	Scope     *Scope
 	Sig       *Signature
 	Version   string
-	Disqual   []map[string]bool
+	Disqual   []LogosNarrowFrame
 	Aliases   map[*Package]string
 	MaxSteps  int
 	NodeLimit int
