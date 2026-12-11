@@ -1,0 +1,280 @@
+// run
+
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+func scopeBlock(hit bool) int {
+	var matched int
+	{
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func constIf[T any](hit bool) int {
+	var matched int
+	const if comptime.IsStruct[T]() {
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func constElse[T any](hit bool) int {
+	var matched int
+	const if comptime.IsStruct[T]() {
+	} else {
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func constSwitch[T any](hit bool) int {
+	var matched int
+	const switch T {
+	case int:
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func constFor(hit bool) int {
+	var matched int
+	const for _, f := range comptime.Fields[struct{ Field int }]() {
+		_ = f.Index
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func switchClause(hit bool) int {
+	var matched int
+	switch {
+	default:
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func selectClause(hit bool) int {
+	var matched int
+	select {
+	default:
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func lambdaBody(hit bool) int {
+	var matched int
+	var call func(bool) = hit => {
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	call(hit)
+	return matched
+}
+
+func labeled(hit bool) int {
+	var matched int
+	{
+		goto define
+		define:
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				matched = 1
+			default:
+			}
+		}
+	}
+	return matched
+}
+
+func groups(ctx context.Context, hit bool) (int, error) {
+	var parent, child int
+	go group (ctx) {
+		type Member int
+		type Only interface{ Member }
+		type All interface{ Member | string }
+		var x All = "nonmember"
+		if hit {
+			x = Member(1)
+		}
+		{
+			type Member bool
+			switch x.(type) {
+			case Only:
+				parent = 1
+			default:
+			}
+		}
+		go {
+			type Member int
+			type Only interface{ Member }
+			type All interface{ Member | string }
+			var x All = "nonmember"
+			if hit {
+				x = Member(1)
+			}
+			{
+				type Member bool
+				switch x.(type) {
+				case Only:
+					child = 1
+				default:
+				}
+			}
+		}
+	}
+	return parent + child, nil
+}
+
+func main() {
+	cases := []struct {
+		name string
+		match func(bool) int
+	}{
+		{"block", scopeBlock},
+		{"const-if", constIf[struct{}]},
+		{"const-else", constElse[int]},
+		{"const-switch", constSwitch[int]},
+		{"const-for", constFor},
+		{"switch-clause", switchClause},
+		{"select-clause", selectClause},
+		{"lambda", lambdaBody},
+		{"label", labeled},
+	}
+	for _, test := range cases {
+		if test.match(true) != 1 || test.match(false) != 0 {
+			panic(test.name)
+		}
+	}
+	for want, hit := range []bool{false, true} {
+		if got, err := groups(context.Background(), hit); err != nil || got != 2*want {
+			panic("group body or child")
+		}
+	}
+}

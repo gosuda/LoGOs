@@ -75,15 +75,16 @@ type typeWriter struct {
 	pkgInfo      bool           // package-annotate first unexported-type field to avoid confusing type description
 	logosCgoPkg  *Package       // original C spellings for this source package
 	logosLocal   bool           // spell function-local type names bare
+	logosNames   func(*TypeName) string
 }
 
 func newTypeWriter(buf *bytes.Buffer, qf Qualifier) *typeWriter {
-	return &typeWriter{buf, make(map[Type]bool), qf, nil, nil, true, false, false, nil, false}
+	return &typeWriter{buf: buf, seen: make(map[Type]bool), qf: qf, paramNames: true}
 }
 
 func newTypeHasher(buf *bytes.Buffer, ctxt *Context) *typeWriter {
 	assert(ctxt != nil)
-	return &typeWriter{buf, make(map[Type]bool), nil, ctxt, nil, false, false, false, nil, false}
+	return &typeWriter{buf: buf, seen: make(map[Type]bool), ctxt: ctxt}
 }
 
 func (w *typeWriter) byte(b byte) {
@@ -129,6 +130,11 @@ func (w *typeWriter) typ(typ Type) {
 		if isExported(t.name) {
 			if obj, _ := Unsafe.scope.Lookup(t.name).(*TypeName); obj != nil {
 				w.typeName(obj)
+				break
+			}
+		}
+		if w.logosNames != nil {
+			if obj, ok := Universe.Lookup(t.name).(*TypeName); ok && w.logosRenamedType(obj) {
 				break
 			}
 		}
@@ -322,7 +328,7 @@ func (w *typeWriter) typ(typ Type) {
 		if w.ctxt != nil {
 			w.string(strconv.Itoa(w.ctxt.getID(t)))
 		}
-		w.typeName(t.obj) // when hashing written for readability of the hash only
+		w.typeName(t.Obj())
 		if t.inst != nil {
 			// instantiated type
 			w.typeList(t.inst.targs.list())
@@ -334,6 +340,9 @@ func (w *typeWriter) typ(typ Type) {
 	case *TypeParam:
 		if t.obj == nil {
 			w.error("unnamed type parameter")
+			break
+		}
+		if w.logosRenamedType(t.obj) {
 			break
 		}
 		if i := slices.Index(w.tparams.list(), t); i >= 0 {
@@ -362,7 +371,7 @@ func (w *typeWriter) typ(typ Type) {
 		}
 
 	case *Alias:
-		w.typeName(t.obj)
+		w.typeName(t.Obj())
 		if list := t.targs.list(); len(list) != 0 {
 			// instantiated type
 			w.typeList(list)
@@ -463,7 +472,7 @@ func (w *typeWriter) tParamList(list []*TypeParam) {
 }
 
 func (w *typeWriter) typeName(obj *TypeName) {
-	if w.logosTypeName(obj) {
+	if w.logosRenamedType(obj) || w.logosTypeName(obj) {
 		return
 	}
 	w.string(packagePrefix(obj.pkg, w.qf))

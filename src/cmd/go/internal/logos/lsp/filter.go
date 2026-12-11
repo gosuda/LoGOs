@@ -10,8 +10,6 @@ import (
 	"cmd/internal/logos/editmap"
 )
 
-const reservedPrefix = "_logos_"
-
 func (m *posMap) insideGenerated(o int) bool {
 	_, generated := m.OriginalOffset(o, editmap.Leading)
 	return generated
@@ -81,9 +79,11 @@ func withoutReserved(list []any, key string) []any {
 	kept := make([]any, 0, len(list))
 	for _, item := range list {
 		m, _ := item.(map[string]any)
-		if name, _ := m[key].(string); !strings.HasPrefix(name, reservedPrefix) {
-			kept = append(kept, item)
+		name, _ := m[key].(string)
+		if strings.HasPrefix(name, "_logos_") || strings.HasPrefix(name, "Logos_") || strings.Contains(name, "_logosct") {
+			continue
 		}
+		kept = append(kept, item)
 	}
 	return kept
 }

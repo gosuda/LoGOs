@@ -217,19 +217,7 @@ func lowerLogosHook(pkg *types2.Package, info *types2.Info, files []*syntax.File
 		}
 	}
 	logosHintsLowered(files, edits)
-	if base.LogosEject != "" {
-		unionEdits, err := logos.EjectUnionEdits(info, files, src)
-		if err != nil {
-			base.Fatalf("logos eject: %v", err)
-		}
-		importEdits := logos.UnionImportEdits(info, src, edits, unionEdits)
-		for file, list := range unionEdits {
-			edits[file] = append(edits[file], list...)
-		}
-		for file, list := range importEdits {
-			edits[file] = append(edits[file], list...)
-		}
-	} else {
+	if base.LogosEject == "" {
 		for file, list := range logos.NativeUnionEdits(info, files, src) {
 			edits[file] = append(edits[file], list...)
 		}

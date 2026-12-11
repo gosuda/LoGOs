@@ -1,0 +1,147 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1274/bin/go
+
+cd selector
+logos run .
+stderr '^3 4 -1$'
+stderr '^1 0 1$'
+stderr '^1 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^3 4 -1$'
+stderr '^1 0 1$'
+stderr '^1 0$'
+
+cd ../../assignment
+logos run .
+stderr '^6 8 -1$'
+stderr '^3 4 -1$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^6 8 -1$'
+stderr '^3 4 -1$'
+
+cd ../../hidden
+! logos run .
+stderr 'sub-union .*lib.Small has member .*hidden int.* that cannot be named'
+! stderr 'internal compiler error'
+! logos eject -o out
+stderr 'sub-union .*lib.Small has member .*hidden int.* that cannot be named'
+! stderr 'internal compiler error'
+
+-- selector/go.mod --
+module example.com/selector
+
+go 1.27
+-- selector/lib/lib.lgo --
+package lib
+
+type A int
+type C int
+func (A) seal() {}
+func (C) seal() {}
+func (a A) Number() int { return int(a) }
+func (c C) Number() int { return int(c) }
+type Small interface{ A | C; seal(); Number() int }
+func Identity[T Small](v T) T { return v }
+type Visible = struct{ hidden int }
+type Record interface{ Visible | int }
+func Value() any { return Visible{7} }
+-- selector/main.lgo --
+package main
+
+import "comptime"
+import "example.com/selector/lib"
+
+func match[T any](v T) int {
+	const switch T {
+	case lib.Small: return v.Number()
+	default: return -1
+	}
+	return -2
+}
+func record(x any) int {
+	switch x.(type) {
+	case lib.Record: return 1
+	default: return 0
+	}
+}
+func prepared[T any](x any) int {
+	const if comptime.IsStruct[T]() {
+		switch x.(type) {
+		case lib.Record: return 1
+		default: return 0
+		}
+	}
+	return -1
+}
+func main() {
+	println(match(lib.Identity(lib.A(3))), match(lib.C(4)), match(7))
+	println(record(lib.Value()), record(struct{ hidden int }{}), record(7))
+	println(prepared[struct{}](lib.Value()), prepared[struct{}](struct{ hidden int }{}))
+}
+-- assignment/go.mod --
+module example.com/assignment
+
+go 1.27
+-- assignment/lib/lib.lgo --
+package lib
+
+type A int
+type C int
+func (A) seal() {}
+func (C) seal() {}
+func (a A) Number() int { return int(a) }
+func (c C) Number() int { return int(c) }
+func (a A) Result() struct{ secret int } { return struct{ secret int }{int(a)} }
+func (c C) Result() struct{ secret int } { return struct{ secret int }{int(c)} }
+func Read(v struct{ secret int }) int { return v.secret }
+type Small interface{ A | C; seal(); Number() int; Result() struct{ secret int } }
+-- assignment/main.lgo --
+package main
+
+import "example.com/assignment/lib"
+
+func number(v lib.Small) int { return v.Number() }
+func match[T any](v T) int {
+	const switch T {
+	case lib.Small: return v.Number() + number(v)
+	default: return -1
+	}
+	return -2
+}
+func result[T any](v T) int {
+	const switch T {
+	case lib.Small: return lib.Read(v.Result())
+	default: return -1
+	}
+	return -2
+}
+func main() {
+	println(match(lib.A(3)), match(lib.C(4)), match(7))
+	println(result(lib.A(3)), result(lib.C(4)), result(7))
+}
+-- hidden/go.mod --
+module example.com/hidden
+
+go 1.27
+-- hidden/lib/lib.lgo --
+package lib
+
+type Small interface{ struct{ hidden int } | int }
+func Value() any { return struct{ hidden int }{7} }
+-- hidden/main.lgo --
+package main
+
+import "example.com/hidden/lib"
+
+func match(x any) int {
+	switch x.(type) {
+	case lib.Small: return 1
+	default: return 0
+	}
+}
+func main() { println(match(lib.Value()), match(struct{ hidden int }{}), match(7)) }
