@@ -1,0 +1,75 @@
+env GOPROXY=off
+
+cp cacheprog.go.txt $WORK/cacheprog.go
+go build -p=2 -o $WORK/cacheprog$GOEXE $WORK/cacheprog.go
+env GOCACHEPROG=$WORK/cacheprog$GOEXE
+env VET_GRAPH=$WORK/vet-graph.json
+
+# Losing the helper in the vet graph must report the failure and exit.
+! logos vet -p=2 -n -debug-actiongraph=$VET_GRAPH .
+stderr '^cache helper: exiting on a vet graph get$'
+stderr 'GOCACHEPROG exited pre-Close with [1-9][0-9]* pending requests'
+! stderr '^cache helper: close$'
+
+-- go.mod --
+module example.com/cacheeof
+
+go 1.27
+
+-- ok.lgo --
+package cacheeof
+
+func Value() int { return 42 }
+
+-- cacheprog.go.txt --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"log"
+	"os"
+)
+
+func main() {
+	log.SetFlags(0)
+	graph := os.Getenv("VET_GRAPH")
+	in := json.NewDecoder(os.Stdin)
+	out := json.NewEncoder(os.Stdout)
+	if err := out.Encode(map[string][]string{"KnownCommands": {"get", "close"}}); err != nil {
+		log.Fatal(err)
+	}
+	for {
+		var req struct {
+			ID      int64
+			Command string
+		}
+		if err := in.Decode(&req); err != nil {
+			log.Fatal(err)
+		}
+		if req.Command == "close" {
+			log.Print("cache helper: close")
+			if err := out.Encode(struct{ ID int64 }{req.ID}); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+		if req.Command != "get" {
+			log.Fatalf("unexpected cache command %q", req.Command)
+		}
+		data, err := os.ReadFile(graph)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Fatal(err)
+		}
+		if bytes.Contains(data, []byte(`"Mode": "go vet"`)) {
+			log.Fatal("cache helper: exiting on a vet graph get")
+		}
+		if err := out.Encode(struct {
+			ID   int64
+			Miss bool
+		}{req.ID, true}); err != nil {
+			log.Fatal(err)
+		}
+	}
+}

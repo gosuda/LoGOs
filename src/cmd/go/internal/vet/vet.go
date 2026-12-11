@@ -20,6 +20,7 @@ import (
 	"sync"
 
 	"cmd/go/internal/base"
+	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/modload"
@@ -236,9 +237,24 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 	if len(pkgs) == 0 {
 		base.Fatalf("no packages to %s", cmd.Name())
 	}
+	vetLogos := cmd == CmdVet && cfg.Logos
+	firstProduction := -1
+	if vetLogos {
+		firstProduction = slices.IndexFunc(pkgs, isLogosProductionPackage)
+	}
+	var buildCache cache.Cache
+	if firstProduction >= 0 {
+		buildCache = cache.Default()
+		compileLogosProduction(ctx, moduleLoader, pkgs[firstProduction:])
+		if base.GetExitStatus() != 0 {
+			closeVetCache(buildCache)
+			return
+		}
+	}
 
 	// Build action graph.
 	b := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
+	b.VetLogos = vetLogos
 	defer func() {
 		if err := b.Close(); err != nil {
 			base.Fatal(err)
@@ -294,7 +310,12 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 			addVetAction(pxtest)
 		}
 	}
-	b.Do(ctx, root)
+	if buildCache == nil {
+		b.Do(ctx, root)
+	} else {
+		b.DoWithOpenCache(ctx, root)
+		closeVetCache(buildCache)
+	}
 
 	// Apply fixes.
 	//

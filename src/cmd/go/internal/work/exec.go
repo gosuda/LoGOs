@@ -75,13 +75,7 @@ func actionList(root *Action) []*Action {
 
 // Do runs the action graph rooted at root.
 func (b *Builder) Do(ctx context.Context, root *Action) {
-	ctx, span := trace.StartSpan(ctx, "exec.Builder.Do ("+root.Mode+" "+root.Target+")")
-	defer span.Done()
-
-	b.logosRuntimeHooks = logosRuntimeHooksFor(root)
-
 	if !b.IsCmdList {
-		// If we're doing real work, take time at the end to trim the cache.
 		c := cache.Default()
 		defer func() {
 			if err := c.Close(); err != nil {
@@ -89,6 +83,15 @@ func (b *Builder) Do(ctx context.Context, root *Action) {
 			}
 		}()
 	}
+	b.DoWithOpenCache(ctx, root)
+}
+
+// DoWithOpenCache runs the action graph. The caller must close the build cache.
+func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
+	ctx, span := trace.StartSpan(ctx, "exec.Builder.Do ("+root.Mode+" "+root.Target+")")
+	defer span.Done()
+
+	b.logosRuntimeHooks = logosRuntimeHooksFor(root)
 
 	// Build list of all actions, assigning depth-first post-order priority.
 	// The original implementation here was a true queue
@@ -557,7 +560,7 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
 		// which are the actual package dependencies, rather than the buildAction's dependencies
 		// which also includes this action and the cover action.
-		if b.useCache(buildAction, b.buildActionID(a), p.Target, need&needBuild != 0) {
+		if b.useCache(buildAction, b.buildActionID(a), p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
 			// Otherwise, we need to write files to a.Objdir (needVet, needCgoHdr).
@@ -735,6 +738,10 @@ func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofi
 		}
 	}
 	return &coverProvider{gofiles, cgofiles}, nil
+}
+
+func (b *Builder) quietVetCompile(a *Action) bool {
+	return b.VetLogos && !cfg.BuildX && !cfg.BuildN && a.Package.IsLogos()
 }
 
 // build is the action for building a single package.
@@ -1085,6 +1092,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
+	}
+	if b.quietVetCompile(a) {
+		a.output = nil
 	}
 
 	a.built = objpkg

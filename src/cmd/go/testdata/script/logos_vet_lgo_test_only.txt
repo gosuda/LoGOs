@@ -1,0 +1,23 @@
+env GOPROXY=off
+
+# Vet also checks packages that have no production source.
+! logos test -vet=off -p=1 .
+stderr '^# example\.com/testonly \[example\.com/testonly\.test\]$'
+stderr 'helper_test\.lgo:7:1: missing return'
+! logos vet -p=1 .
+stderr '^# example\.com/testonly \[example\.com/testonly\.test\]$'
+stderr 'helper_test\.lgo:7:1: missing return'
+
+-- go.mod --
+module example.com/testonly
+
+go 1.27
+
+-- helper_test.lgo --
+package only
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}

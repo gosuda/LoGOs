@@ -1,0 +1,34 @@
+env GOPROXY=off
+
+# A failure to load a test import must not hide a production error.
+! logos vet -p=1 .
+stderr '^# example\.com/testload$'
+stderr 'prod\.lgo:7:1: missing return'
+! stderr 'example\.com/missing'
+
+# When production compiles, vet reports the test load error.
+cp good.lgo.txt prod.lgo
+! logos vet -p=1 .
+stderr 'load_test\.lgo:.*no required module provides package example\.com/missing'
+
+-- go.mod --
+module example.com/testload
+
+go 1.27
+
+-- prod.lgo --
+package testload
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+-- load_test.lgo --
+package testload
+
+import _ "example.com/missing"
+
+-- good.lgo.txt --
+package testload
