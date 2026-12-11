@@ -1,0 +1,76 @@
+// run
+
+package main
+
+import "comptime"
+
+type A int
+type B int
+type C int
+
+func (a A) Number() int { return int(a) }
+func (b B) Number() int { return int(b) }
+func (c C) Number() int { return int(c) }
+
+type U interface{ A | B | C }
+type AOnly interface {
+	A
+	Number() int
+}
+type AC interface {
+	A | C
+	Number() int
+}
+
+func stmt(d U) int {
+	switch v := d.(type) {
+	case AOnly:
+		return v.Number()
+	case B:
+		return -int(v)
+	case C:
+		return int(v) * 2
+	case nil:
+		return 0
+	}
+	return 100
+}
+
+func expr(d U) int {
+	return switch v := d.(type) {
+	case AC => v.Number() * 2
+	case B => -int(v)
+	case nil => 0
+	}
+}
+
+func comptimeStmt[T any](d U) int {
+	const if comptime.IsStruct[T]() {
+		switch v := d.(type) {
+		case AC:
+			return v.Number() * 2
+		case B:
+			return -int(v)
+		case nil:
+			return 0
+		}
+	}
+	return 100
+}
+
+func main() {
+	for _, test := range []struct {
+		v U
+		stmt, expr int
+	}{
+		{A(3), 3, 6},
+		{B(4), -4, -4},
+		{C(5), 10, 10},
+		{nil, 0, 0},
+	} {
+		s, e, c := stmt(test.v), expr(test.v), comptimeStmt[struct{}](test.v)
+		if s != test.stmt || e != test.expr || c != test.expr {
+			panic("sub-union matched the wrong value or lost its case binding")
+		}
+	}
+}

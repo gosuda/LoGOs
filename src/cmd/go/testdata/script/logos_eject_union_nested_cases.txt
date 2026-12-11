@@ -1,0 +1,206 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1274/bin/go
+mkdir scopes
+cp lexical/go.mod scopes/go.mod
+cp $GOROOT/test/logos/run/union_local_case_scopes.lgo scopes/main.lgo
+cd scopes
+logos run .
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+
+cd ../../lexical
+logos run .
+stdout '^1 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^1 0$'
+
+cd ../../nested
+logos run .
+stdout '^1 0 1 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^1 0 1 0$'
+
+cd ../../owner
+logos run .
+stdout '^small string$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^small string$'
+
+cd ../../unavailable/consumer
+! logos run .
+stderr 'sub-union .*lib.Small has member .*lib.hidden that cannot be named'
+! stderr 'internal compiler error'
+! logos eject -o out
+stderr 'sub-union .*lib.Small has member .*lib.hidden that cannot be named'
+! stderr 'internal compiler error'
+
+cd ../../reserved
+! logos build .
+stderr 'correctness::reserved_identifier'
+
+-- lexical/go.mod --
+module example.com/lexical
+
+go 1.27
+-- lexical/main.lgo --
+package main
+
+import "fmt"
+
+type A int
+type U interface{ A | string }
+
+func match[T any](x U) int {
+	const switch T {
+	case int:
+		type Only interface{ A }
+		switch v := x.(type) {
+		case Only:
+			if v != nil {
+				return 1
+			}
+		default:
+			return 0
+		}
+	}
+	return -1
+}
+
+func main() {
+	fmt.Println(match[int](A(1)), match[int]("s"))
+}
+-- nested/go.mod --
+module example.com/nested
+
+go 1.27
+-- nested/main.lgo --
+package main
+
+import "fmt"
+
+type A int
+
+func (a A) Number() int { return int(a) }
+
+type U interface{ A | string }
+type Small = interface {
+	interface {
+		A
+		Number() int
+	}
+}
+
+func anonymous(x U) int {
+	switch v := x.(type) {
+	case interface {
+		interface {
+			A
+			Number() int
+		}
+	}:
+		return v.Number()
+	default:
+		return 0
+	}
+}
+
+func alias(x U) int {
+	switch v := x.(type) {
+	case Small:
+		return v.Number()
+	default:
+		return 0
+	}
+}
+
+func main() {
+	fmt.Println(anonymous(A(1)), anonymous("s"), alias(A(1)), alias("s"))
+}
+-- owner/go.mod --
+module example.com/foreignhidden
+
+go 1.27
+-- owner/lib/lib.lgo --
+package lib
+
+type hidden int
+type Small interface{ hidden }
+
+func Hidden() Small { return hidden(1) }
+-- owner/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/foreignhidden/lib"
+)
+
+type U interface{ lib.Small | string }
+
+func match(x U) string {
+	switch x.(type) {
+	case lib.Small:
+		return "small"
+	case string:
+		return "string"
+	default:
+		return "other"
+	}
+}
+
+func main() {
+	fmt.Println(match(lib.Hidden()), match("s"))
+}
+-- unavailable/provider/go.mod --
+module example.com/foreignhidden/lib
+
+go 1.27
+-- unavailable/provider/lib.go --
+package lib
+
+type hidden int
+type Small interface{ hidden }
+-- unavailable/consumer/go.mod --
+module example.com/unavailable
+
+go 1.27
+
+require example.com/foreignhidden/lib v0.0.0
+
+replace example.com/foreignhidden/lib => ../provider
+-- unavailable/consumer/main.lgo --
+package main
+
+import "example.com/foreignhidden/lib"
+
+type U interface{ lib.Small | string }
+
+func match(x U) string {
+	switch x.(type) {
+	case lib.Small:
+		return "small"
+	case string:
+		return "string"
+	default:
+		return "other"
+	}
+}
+
+func main() { _ = match("s") }
+-- reserved/go.mod --
+module example.com/reserved
+
+go 1.27
+-- reserved/lib.lgo --
+package reserved
+
+type Logos_UnionCase_hidden = int

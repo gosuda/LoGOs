@@ -5,6 +5,7 @@
 package types2
 
 import (
+	"slices"
 	"strings"
 
 	"cmd/compile/internal/syntax"
@@ -360,8 +361,44 @@ func logosMemberTypeText(t Type) (string, bool) {
 	return text, true
 }
 
+// LogosRuntimeInterfaceEmbed returns t's runtime embed, or nil if it has none.
+func LogosRuntimeInterfaceEmbed(t Type) Type {
+	if t == nil || !IsInterface(t) || Identical(t, universeComparable.Type()) {
+		return nil
+	}
+	if iface, ok := t.(*Interface); ok {
+		return LogosRuntimeInterface(iface)
+	}
+	return t
+}
+
+// LogosRuntimeInterface projects an anonymous interface without changing its methods.
+func LogosRuntimeInterface(iface *Interface) *Interface {
+	if iface == nil {
+		return nil
+	}
+	var embeds []Type
+	for i, e := range iface.embeddeds {
+		proj := LogosRuntimeInterfaceEmbed(e)
+		if embeds == nil {
+			if proj == e {
+				continue
+			}
+			embeds = make([]Type, 0, len(iface.embeddeds))
+			embeds = append(embeds, iface.embeddeds[:i]...)
+		}
+		if proj != nil {
+			embeds = append(embeds, proj)
+		}
+	}
+	if embeds == nil {
+		return iface
+	}
+	return NewInterfaceType(slices.Clone(iface.methods), embeds)
+}
+
 func logosUnionShape(t Type) ([]Type, bool, bool) {
-	if t == nil {
+	if t == nil || isTypeParam(t) {
 		return nil, false, false
 	}
 	iface, ok := Unalias(t).Underlying().(*Interface)
@@ -382,13 +419,24 @@ func logosUnionShape(t Type) ([]Type, bool, bool) {
 			out = append(out, term.Type())
 		}
 	}
-	if len(out) == 0 {
+	if len(out) != 0 {
+		return out, true, true
+	}
+	tset := logosClosedUnion(t)
+	if tset == nil {
 		return nil, false, false
+	}
+	out = make([]Type, 0, len(tset.terms))
+	for _, term := range tset.terms {
+		out = append(out, term.typ)
 	}
 	return out, true, true
 }
 
 func LogosUnionTerms(t Type) ([]Type, bool) {
+	if members := LogosConstCaseMembers(t); members != nil {
+		return slices.Collect(members), true
+	}
 	direct, isUnion, closed := logosUnionShape(t)
 	if !isUnion || !closed {
 		return nil, false

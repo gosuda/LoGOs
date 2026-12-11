@@ -64,6 +64,7 @@ func TestProxyDropsWhatTheLoweringInvented(t *testing.T) {
 						map[string]any{"label": "_logos_rt"},
 						map[string]any{"label": "ReadFile"},
 						map[string]any{"label": "_logos_site0"},
+						map[string]any{"label": "Logos_UnionCase_hidden"},
 					},
 				}),
 				"textDocument/documentSymbol": toJSON(t, []any{
@@ -72,6 +73,7 @@ func TestProxyDropsWhatTheLoweringInvented(t *testing.T) {
 						map[string]any{"name": "data", "kind": 13, "range": whole, "selectionRange": whole},
 					}},
 					map[string]any{"name": "_logos_site0", "kind": 13, "range": whole, "selectionRange": whole},
+					map[string]any{"name": "Logos_UnionCase_hidden", "kind": 13, "range": whole, "selectionRange": whole},
 				}),
 			}}
 		},

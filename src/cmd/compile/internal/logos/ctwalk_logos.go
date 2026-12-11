@@ -182,7 +182,9 @@ func (w ctWalker) stmt(s syntax.Stmt) ([]syntax.Stmt, syntax.Stmt) {
 		if pre, handled := w.ctOptionSwitch(s); handled {
 			return pre, s
 		}
-		return w.switchStmt(s), s
+		pre := w.switchStmt(s)
+		w.expandTypeSwitchCases(s)
+		return pre, s
 	case *syntax.SelectStmt:
 		return w.ctChainSelect(s), s
 	case *syntax.LabeledStmt:
