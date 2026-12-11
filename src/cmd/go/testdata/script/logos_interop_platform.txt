@@ -8,6 +8,7 @@ logos build -o $WORK/bin/plat$GOEXE ./l/cmd
 exec $WORK/bin/plat$GOEXE
 stdout '^find-ok: true gadget$'
 stdout '^lookup-nil$'
+stdout '^nil-argument: true$'
 stdout '^lookup-store: gadget$'
 stdout '^generic: gadget false$'
 stdout '^panic-generic: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
@@ -76,6 +77,10 @@ func NewBox(name string) *Box {
 
 func (b *Box) Get() *Item {
 	return b.Inner
+}
+
+func (b *Box) Holds(it *Item) bool {
+	return b.Inner == it
 }
 
 func NilSlice() []*Item {
@@ -191,6 +196,8 @@ func main() {
 	if item.Lookup("missing") == nil {
 		fmt.Println("lookup-nil")
 	}
+
+	fmt.Println("nil-argument:", item.NewBox("missing").Holds(nil))
 
 	here := item.Lookup("x")
 	var keep *item.Item = here

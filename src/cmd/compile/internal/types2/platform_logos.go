@@ -252,7 +252,7 @@ func (check *Checker) logosNilToNonNil(x *operand, T Type) bool {
 	if !check.isLogosFile(x) || !x.isNil() || !isValid(T) {
 		return false
 	}
-	if !check.logosIsNonNilPointer(T) {
+	if check.logosInGoCall() || !check.logosIsNonNilPointer(T) {
 		return false
 	}
 	check.errorf(x, IncompatibleAssign, "%s cannot assign nil to non-nil %s", logosNilToNonNil, T)

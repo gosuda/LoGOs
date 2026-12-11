@@ -6,6 +6,8 @@ package p
 
 import (
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -68,6 +70,11 @@ func zeroClear(ph *Holder) {
 
 func nilAssign(q *User) {
 	q = nil /* ERROR "[correctness::nil_to_nonnil] cannot assign nil to non-nil *User" */
+}
+
+func nilPointerArgument(local func(*slog.HandlerOptions)) {
+	slog.NewTextHandler(io.Discard, nil)
+	local(nil /* ERROR "[correctness::nil_to_nonnil]" */)
 }
 
 func nilInit(q *User) {

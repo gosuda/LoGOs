@@ -763,7 +763,7 @@ Pointer-free constant data MUST live in read-only memory before any init runs. [
 
 Option types MUST have the same type meaning in every explicit generic-argument slot, including the first argument of a function, method, or generic type literal. Parentheses MUST retain their binding: `*T?` is an optional pointer, while `*(T?)` is a non-nil pointer to an option. [T-202]
 
-Assigning `nil` to `*T` MUST fail with `[correctness::nil_to_nonnil]`. [T-202]
+Assigning `nil` to a non-nil `*T` MUST fail with `[correctness::nil_to_nonnil]`. [T-202]
 
 `var p *T` MUST fail compilation. [T-202]
 
@@ -780,6 +780,8 @@ Zero-clearing through `*p = S{}` MUST fail with `[correctness::nonnil_uninitiali
 `var t T` for a type parameter MUST be allowed. [T-202]
 
 Pointers from Go-mode declarations (the standard library, every other Go package, and cgo-generated declarations) MUST be platform pointers. [T-202][A-STD][R-U2]
+
+A call from a `.lgo` file MUST accept `nil` for a pointer parameter of a Go-mode declaration. [T-202][R-U2]
 
 A `.lgo` file MAY import any Go package, and each declaration that it imports MUST be a platform declaration. [R-U2]
 
