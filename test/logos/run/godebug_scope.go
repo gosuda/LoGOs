@@ -1,6 +1,8 @@
 // run -godebug gofsystrace=1,gofsystracelog=driver.log
 // run -O=3 -godebug gofsystrace=1,gofsystracelog=driver.log
 
+//go:build !wasip1
+
 package main
 
 import (
