@@ -781,7 +781,10 @@ Zero-clearing through `*p = S{}` MUST fail with `[correctness::nonnil_uninitiali
 
 Pointers from Go-mode declarations (the standard library, every other Go package, and cgo-generated declarations) MUST be platform pointers. [T-202][A-STD][R-U2]
 
-A call from a `.lgo` file MUST accept `nil` for a pointer parameter of a Go-mode declaration. [T-202][R-U2]
+A `.lgo` caller MAY pass literal `nil` directly to a function or concrete method declared in a Go package. [T-202][R-U2]
+The parameter MUST be a pointer before instantiation. For a variadic argument, this rule applies to the declared element type. [T-202]
+This permission MUST NOT apply to a method expression's receiver, an interface call, an optional selection, or a call through a function value. [T-202]
+It MUST NOT extend to elements of a tuple or composite argument, or to the body of a callback or lambda. [T-202]
 
 A `.lgo` file MAY import any Go package, and each declaration that it imports MUST be a platform declaration. [R-U2]
 

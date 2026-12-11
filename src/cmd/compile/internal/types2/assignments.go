@@ -19,10 +19,10 @@ import (
 // Use T == nil to indicate assignment to an untyped blank identifier.
 // If the assignment check fails, x.mode is set to invalid.
 func (check *Checker) assignment(x *operand, T Type, context string) {
-	check.assignOperand(x, T, context, resultSlot{})
+	check.assignOperand(x, T, context, assignmentSlot{})
 }
 
-func (check *Checker) assignOperand(x *operand, T Type, context string, result resultSlot) {
+func (check *Checker) assignOperand(x *operand, T Type, context string, slot assignmentSlot) {
 	check.logosLambdaResolve(x, T)
 	check.singleValue(x)
 
@@ -42,7 +42,7 @@ func (check *Checker) assignOperand(x *operand, T Type, context string, result r
 		return
 	}
 
-	if check.logosNilToNonNil(x, T) { // logos M3-S3 hook.
+	if check.logosNilToNonNil(x, T, slot) { // logos M3-S3 hook.
 		return
 	}
 
@@ -60,7 +60,7 @@ func (check *Checker) assignOperand(x *operand, T Type, context string, result r
 
 	check.logosPlatformStore(x, T) // logos M3-S5 hook.
 
-	check.logosPlatformReturn(x, T, context, result) // logos M9-S2 hook: platform pointers returned as interfaces.
+	check.logosPlatformReturn(x, T, context, slot.result) // logos M9-S2 hook: platform pointers returned as interfaces.
 
 	if isUntyped(x.typ()) {
 		target := T
@@ -222,7 +222,7 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string, result resul
 		}
 	}
 
-	check.assignOperand(x, lhs.typ, context, result)
+	check.assignOperand(x, lhs.typ, context, assignmentSlot{result: result})
 	check.logosRegionDecl(lhs, x)
 }
 

@@ -1191,7 +1191,8 @@ func recvName(fn *ast.FuncDecl) string {
 
 // logosParams is the set of types2-only parameter types.
 var logosParams = map[string]bool{
-	"resultSlot": true,
+	"assignmentSlot": true,
+	"resultSlot":     true,
 }
 
 // stripLogosParams drops the parameters of a logosParams type from the
