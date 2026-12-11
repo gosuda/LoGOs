@@ -110,12 +110,17 @@ func (p *ctEjectPrinter) emitBridge(owner *types2.Package, callee ctEjectCallee)
 		}
 		target += "[" + strings.Join(args, ", ") + "]"
 	}
-	stem := fmt.Sprintf("LogosEject_%x", sha256.Sum256([]byte(target)))
+	signature := types2.TypeString(callee.sig, qualify)
+	h := sha256.New()
+	h.Write([]byte(target))
+	h.Write([]byte{0})
+	h.Write([]byte(signature))
+	stem := fmt.Sprintf("LogosEject_%x", h.Sum(nil))
 	name := stem
 	for i := 1; owner.Scope().Lookup(name) != nil; i++ {
 		name = fmt.Sprintf("%s_%d", stem, i)
 	}
-	source := fmt.Sprintf("package %s\nfunc %s() %s { return %s }\n", owner.Name(), name, types2.TypeString(callee.sig, qualify), target)
+	source := fmt.Sprintf("package %s\nfunc %s() %s { return %s }\n", owner.Name(), name, signature, target)
 	if !emitOwnedSource(owner.Path(), owner.Name(), "", source, ctEjectBridgeDeclarations(p.origin, callee.fn)) {
 		p.rejectImport(p.origin.Pos(), callee.fn.Pkg().Path())
 		return ""
