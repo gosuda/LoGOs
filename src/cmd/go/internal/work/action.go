@@ -51,6 +51,8 @@ type Builder struct {
 	NeedCompiledGoFiles bool // list needs p.CompiledGoFiles
 	AllowErrors         bool // errors don't immediately exit the program
 
+	VetLogos bool
+
 	// logosRuntimeHooks reports whether runtime compiles with loGo/s hooks
 	// enabled (the checked-in default). NewBuilder presets true so any ID
 	// computed outside Do keeps today's behavior; Do re-derives it from the
@@ -888,7 +890,11 @@ func (b *Builder) VetAction(s *modload.Loader, mode, depMode BuildMode, needFix 
 func (b *Builder) vetAction(s *modload.Loader, mode, depMode BuildMode, p *load.Package) *Action {
 	// Construct vet action.
 	a := b.cacheAction("vet", p, func() *Action {
-		a1 := b.CompileAction(mode|ModeVetOnly, depMode, p)
+		compileMode := mode | ModeVetOnly
+		if b.VetLogos && p.IsLogos() {
+			compileMode = mode
+		}
+		a1 := b.CompileAction(compileMode, depMode, p)
 
 		var deps []*Action
 		if a1.buggyInstall {

@@ -1,0 +1,99 @@
+# logos vet compiles the canonical package that logos build compiles,
+# not the test-expanded variant: a production failure keeps the
+# production header, and a test-masked production failure still fails.
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A production file uses a symbol defined only in an in-package test
+# file. Build fails, so vet fails with the production package header.
+cd masked
+! logos build -p=1 -o $devnull .
+stderr '^# example\.com/masked$'
+stderr 'main\.lgo:4:10: undefined: testOnly'
+! logos vet -p=1 .
+stderr '^# example\.com/masked$'
+stderr 'main\.lgo:4:10: undefined: testOnly'
+! stderr '\.test'
+cd ..
+
+# A broken main package without test files: vet reports the canonical
+# header, exactly as build does.
+cd control/cmd
+! logos build -p=1 -o $devnull .
+stderr '^# example\.com/control/cmd$'
+stderr 'main\.lgo:7:1: missing return'
+! logos vet -p=1 .
+stderr '^# example\.com/control/cmd$'
+stderr 'main\.lgo:7:1: missing return'
+! stderr '\.test'
+cd ../..
+
+# A broken production file with a valid test file: vet reports the
+# production failure once, with the production header.
+cd masked2
+! logos build -p=1 -o $devnull .
+stderr '^# example\.com/masked2$'
+! logos vet -p=1 .
+stderr '^# example\.com/masked2$'
+stderr -count=1 'missing return'
+! stderr '\.test'
+cd ..
+
+-- masked/go.mod --
+module example.com/masked
+
+go 1.27
+
+-- masked/main.lgo --
+package main
+
+func main() {
+	println(testOnly())
+}
+
+-- masked/helper_test.lgo --
+package main
+
+func testOnly() string {
+	return "only in tests"
+}
+
+-- control/go.mod --
+module example.com/control
+
+go 1.27
+
+-- control/cmd/main.lgo --
+package main
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+func main() {}
+
+-- masked2/go.mod --
+module example.com/masked2
+
+go 1.27
+
+-- masked2/main.lgo --
+package main
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+func main() {}
+
+-- masked2/helper_test.lgo --
+package main
+
+func testOnly() string {
+	return "only in tests"
+}

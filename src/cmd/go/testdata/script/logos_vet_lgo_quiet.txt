@@ -1,0 +1,44 @@
+# A successful LoGOs compile under vet stays silent on a fresh compile
+# and on a cache replay, while build still reports the warning.
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd warn
+# Cold vet (fresh cache): silent success.
+env GOCACHE=$WORK/cache-cold
+logos vet -p=1 .
+! stdout .
+! stderr .
+# Warm vet (cache replay): silent success.
+logos vet -p=1 .
+! stdout .
+! stderr .
+# Explicit tracing still shows the compile command.
+env GOCACHE=$WORK/cache-x
+logos vet -p=1 -x .
+stderr 'compile .*main\.lgo'
+logos vet -p=1 -n .
+stderr 'compile .*main\.lgo'
+# Build still reports the warning.
+env GOCACHE=$WORK/cache-cold
+logos build -p=1 -o $devnull .
+stderr 'warning: .*unapplied_struct_default'
+cd ..
+
+-- warn/go.mod --
+module example.com/warn
+
+go 1.27
+
+-- warn/main.lgo --
+package main
+
+type Cfg struct {
+	Port int32 = 8080
+}
+
+func main() {
+	var c Cfg
+	println(c.Port)
+}

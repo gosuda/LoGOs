@@ -45,6 +45,15 @@ These four MUST be the only differences from Go language semantics for Go module
 The `logos` command MUST apply no LoGOs type rules to Go modules [T-0.1].
 The `logos build` command MUST run no default lint on Go modules; an author `//logos:zeroalloc` directive is the Sec 17.2 exception [T-0.1][T-102][R-U1].
 The `logos lint` command MUST lint Go packages with the language-neutral rules only [T-0.1][T-102][R-U1].
+The `logos vet` command MUST first compile each selected LoGOs package that has production sources [T-0.1].
+The `logos vet` command MUST use the same package and diagnostic header as `logos build` for this step [T-0.1].
+If this step fails, `logos vet` MUST report each production failure once and exit with a nonzero status [T-0.1].
+After this step succeeds, `logos vet` MUST compile the LoGOs packages and test variants in the vet graph [T-0.1].
+For a test variant, `logos vet` MUST use the same diagnostic header as `logos test` [T-0.1].
+The `logos vet` command MUST NOT run analyzers on LoGOs sources [T-0.1].
+Unless `-x` or `-n` is set, `logos vet` MUST suppress compiler messages for successful LoGOs compilations [T-0.1].
+The `logos build` command MUST still report compiler warnings [T-0.1].
+After `logos vet`, the `logos build` command MAY compile the package again to report its warnings [T-0.1].
 A module MUST hold one kind only [T-0.1][R-U3].
 A LoGOs module MUST hold only LoGOs packages [T-0.1][R-U3].
 A Go module MUST hold only `.go` packages [T-0.1][R-U3].

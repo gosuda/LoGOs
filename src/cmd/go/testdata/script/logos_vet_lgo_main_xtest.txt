@@ -1,0 +1,35 @@
+env GOPROXY=off
+
+! logos build -p=1 -o $devnull .
+stderr '^# example\.com/command$'
+stderr 'main\.lgo:7:1: missing return'
+
+# The same command package appears once, even with its external test
+# and when the command line names it twice.
+! logos vet -p=1 . .
+stderr '^# example\.com/command$'
+stderr -count=1 'main\.lgo:7:1: missing return'
+! stderr '\.test\]'
+
+-- go.mod --
+module example.com/command
+
+go 1.27
+
+-- main.lgo --
+package main
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+func main() {}
+
+-- external_test.lgo --
+package main_test
+
+import "example.com/command"
+
+var _ = main.Broken

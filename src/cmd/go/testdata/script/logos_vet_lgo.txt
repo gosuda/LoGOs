@@ -1,0 +1,119 @@
+# logos vet compiles LoGOs packages: a LoGOs package that does not compile
+# fails with the compiler's diagnostics, and a LoGOs package that compiles
+# passes. Go packages keep the upstream vet behavior, and a Go-only module
+# is byte-identical to go vet.
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A LoGOs package that compiles: vet succeeds and prints nothing.
+cd lgo
+logos vet ./good
+! stderr .
+
+# A LoGOs package that does not compile: vet fails with the compiler's
+# diagnostic at file:line, and runs no analyzer on the LoGOs sources.
+! logos vet ./bad
+stderr '# example.com/lgo/bad'
+stderr 'bad/bad.lgo:7:1: missing return'
+! stderr 'vet:'
+cd ..
+
+# A Go package in a Go module: vet reports the type error as upstream.
+cd gomod
+! logos vet ./...
+stderr '# example.com/gomod/gbad'
+stderr 'vet: gbad/gbad.go:7:1: missing return'
+cd ..
+
+# A LoGOs production failure stops vet: the Go package is not vetted.
+! logos vet ./lgo/bad ./gomod/gbad
+stderr 'lgo/bad/bad.lgo:7:1: missing return'
+! stderr 'vet: gomod/gbad/gbad.go:7:1: missing return'
+
+# A LoGOs test-variant failure and Go analyzer diagnostics share phase two.
+! logos test -vet=off ./lgo/testbad
+stderr '^# example\.com/lgo/testbad \[example\.com/lgo/testbad\.test\]$'
+stderr 'testbad/bad_test\.lgo:7:1: missing return'
+! logos vet ./lgo/testbad ./gomod/gbad
+stderr '^# example\.com/lgo/testbad \[example\.com/lgo/testbad\.test\]$'
+stderr 'testbad/bad_test\.lgo:7:1: missing return'
+stderr 'vet: gomod/gbad/gbad.go:7:1: missing return'
+
+# A Go-only module: logos vet output is byte-identical to go vet output.
+env GOWORK=off
+cd gonly
+[!GOOS:windows] exec sh -c 'go vet ./... >$WORK/go-vet.out 2>$WORK/go-vet.err; printf "%s" "$?" >$WORK/go-vet.code; logos vet ./... >$WORK/logos-vet.out 2>$WORK/logos-vet.err; printf "%s" "$?" >$WORK/logos-vet.code'
+[!GOOS:windows] cmp $WORK/go-vet.out $WORK/logos-vet.out
+[!GOOS:windows] cmp $WORK/go-vet.err $WORK/logos-vet.err
+[!GOOS:windows] cmp $WORK/go-vet.code $WORK/logos-vet.code
+cd ..
+
+-- go.work --
+go 1.27
+
+use (
+	./lgo
+	./gomod
+)
+
+-- lgo/go.mod --
+module example.com/lgo
+
+go 1.27
+
+-- lgo/bad/bad.lgo --
+package bad
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+-- lgo/good/good.lgo --
+package good
+
+func Name() string {
+	return "ok"
+}
+
+-- lgo/testbad/good.lgo --
+package testbad
+
+-- lgo/testbad/bad_test.lgo --
+package testbad
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+-- gomod/go.mod --
+module example.com/gomod
+
+go 1.27
+
+-- gomod/gbad/gbad.go --
+package gbad
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+
+-- gonly/go.mod --
+module example.com/gonly
+
+go 1.27
+
+-- gonly/gbad/gbad.go --
+package gbad
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}

@@ -1,0 +1,29 @@
+env GOPROXY=off
+
+# Vet and test must agree on the external test's import fingerprint.
+logos vet -p=1 ./p
+! stdout .
+! stderr .
+logos test -p=1 ./p
+
+-- go.mod --
+module example.com/testcache
+
+go 1.27
+
+-- p/p.lgo --
+package p
+
+func Production() string { return "ok" }
+
+-- p/export_test.lgo --
+package p
+
+func ExportForTest() string { return Production() }
+
+-- p/external_test.lgo --
+package p_test
+
+import "example.com/testcache/p"
+
+var _ = p.Production()
