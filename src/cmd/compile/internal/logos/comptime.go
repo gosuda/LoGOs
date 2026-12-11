@@ -214,6 +214,16 @@ func (fl *fileLower) cfDemoteErasedImports() {
 		if !ok || imp.Path == nil {
 			continue
 		}
+		if pn := fl.pkg.info.PkgNameOf(imp); pn != nil && pn.Name() == "." {
+			live := fl.cfDotImportUsed(pn.Imported(), nil)
+			if !live || fl.ejectSites != nil && !fl.cfDotImportUsed(pn.Imported(), fl.ejectSites) {
+				fl.cfBlankImportText(imp)
+			}
+			if !live {
+				imp.LocalPkgName = nameOf(imp.Path.Pos(), "_")
+			}
+			continue
+		}
 		local, ok := fl.cfImportLocalName(imp)
 		if !ok {
 			continue
@@ -301,15 +311,45 @@ func (fl *fileLower) cfNamesInUse(skip map[syntax.Node]bool) map[string]bool {
 	return used
 }
 
-func (fl *fileLower) cfImportLocalName(imp *syntax.ImportDecl) (string, bool) {
-	var obj types2.Object
-	if imp.LocalPkgName != nil {
-		obj = fl.pkg.info.Defs[imp.LocalPkgName]
-	} else {
-		obj = fl.pkg.info.Implicits[imp]
+func (fl *fileLower) cfDotImportUsed(pkg *types2.Package, skip map[syntax.Node]bool) bool {
+	info := fl.pkg.info
+	used := false
+	var visit func(syntax.Node) bool
+	visit = func(n syntax.Node) bool {
+		if used || skip[n] {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.ImportDecl:
+			return false
+		case *syntax.SelectorExpr:
+			syntax.Inspect(n.X, visit)
+			return false
+		case *syntax.Name:
+			obj := info.Uses[n]
+			if obj == nil && info.Defs[n] == nil && pkg.Scope().Lookup(n.Value) != nil {
+				if scope := fl.sortedScopeAt(n.Pos()); scope != nil {
+					obj = scope.LookupParent(n.Value, n.Pos())
+				}
+			}
+			used = obj != nil && obj.Pkg() == pkg && obj.Parent() == pkg.Scope()
+		}
+		return true
 	}
-	pn, ok := obj.(*types2.PkgName)
-	if ok && pn.Name() != "_" && pn.Name() != "." && pn.Imported().Path() != "comptime" {
+	syntax.Inspect(fl.file, visit)
+	if !used && skip == nil {
+		fl.eachCfElem(func(_ *syntax.Name, b *cfElemBridge) {
+			if b.desc.Witness != nil {
+				syntax.Inspect(b.desc.Witness, visit)
+			}
+		})
+	}
+	return used
+}
+
+func (fl *fileLower) cfImportLocalName(imp *syntax.ImportDecl) (string, bool) {
+	pn := fl.pkg.info.PkgNameOf(imp)
+	if pn != nil && pn.Name() != "_" && pn.Name() != "." && pn.Imported().Path() != "comptime" {
 		return pn.Name(), true
 	}
 	if imp.LocalPkgName != nil && imp.LocalPkgName.Value != "" && imp.LocalPkgName.Value != "_" && imp.LocalPkgName.Value != "." {
@@ -1057,42 +1097,46 @@ func (r *ctReducer) silentErrorStmt(pos syntax.Pos, call *syntax.CallExpr, f *ct
 	if len(call.ArgList) != 1 {
 		return at(&syntax.EmptyStmt{}, pos)
 	}
-	msg := call.ArgList[0]
-	declared := make(map[types2.Object]bool)
-	syntax.Inspect(msg, func(n syntax.Node) bool {
-		if obj := f.info.Implicits[n]; obj != nil {
-			declared[obj] = true
-		}
-		if name, ok := n.(*syntax.Name); ok {
-			if obj := f.info.Defs[name]; obj != nil {
-				declared[obj] = true
-			}
-		}
-		return true
-	})
 	var lhs, rhs []syntax.Expr
-	seen := make(map[*types2.Var]bool)
-	syntax.Inspect(msg, func(n syntax.Node) bool {
-		name, ok := n.(*syntax.Name)
-		if !ok {
-			return true
-		}
-		obj, ok := f.info.Uses[name].(*types2.Var)
-		if !ok || obj.IsField() || declared[obj] || seen[obj] {
-			return true
-		}
-		if pkg := obj.Pkg(); pkg != nil && obj.Parent() == pkg.Scope() {
-			return true
-		}
-		seen[obj] = true
+	outerLocalUses(f.info, call.ArgList[0], func(name *syntax.Name) {
 		lhs = append(lhs, nameOf(name.Pos(), "_"))
 		rhs = append(rhs, r.clone(name, f).(syntax.Expr))
-		return true
 	})
 	if len(rhs) == 0 {
 		return at(&syntax.EmptyStmt{}, pos)
 	}
 	return assignOf(pos, lhs, rhs)
+}
+
+func outerLocalUses(info *types2.Info, root syntax.Node, use func(*syntax.Name)) {
+	declared := make(map[types2.Object]bool)
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		if obj := info.Implicits[n]; n != root && obj != nil {
+			declared[obj] = true
+		}
+		if name, ok := n.(*syntax.Name); ok {
+			if obj := info.Defs[name]; obj != nil {
+				declared[obj] = true
+			}
+		}
+		return true
+	})
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		name, ok := n.(*syntax.Name)
+		if !ok {
+			return true
+		}
+		obj, ok := info.Uses[name].(*types2.Var)
+		if !ok || obj.IsField() || declared[obj] {
+			return true
+		}
+		if pkg := obj.Pkg(); pkg != nil && obj.Parent() == pkg.Scope() {
+			return true
+		}
+		declared[obj] = true
+		use(name)
+		return true
+	})
 }
 
 func (f *ctFrame) caseType(c *syntax.ConstSwitchCase, elem int) types2.Type {

@@ -1,0 +1,30 @@
+// errorcheck
+
+package p
+
+type U interface{ int | string | bool }
+type IntString interface{ int | string }
+
+func duplicateMember(x U) {
+	switch x.(type) {
+	case int:
+	case int: // ERROR "duplicate case int"
+	default:
+	}
+}
+
+func duplicateExpression(x U) int {
+	return switch x.(type) {
+	case int => 1
+	case int => 2 // ERROR "duplicate case int"
+	default => 3
+	}
+}
+
+func duplicateSubunion(x U) {
+	switch x.(type) {
+	case IntString:
+	case IntString: // ERROR "duplicate case .*IntString"
+	default:
+	}
+}

@@ -1,0 +1,740 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1274/bin/go
+
+cd parameter
+logos run .
+stdout '^int T$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^int T$'
+
+cd ../../generic
+logos run .
+stdout '^box string nil$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^box string nil$'
+
+cd ../../shadow
+logos run .
+stdout '^A string nil local true$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^A string nil local true$'
+
+cd ../../qualified
+logos run .
+stdout '^A B nil qualified$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^A B nil qualified$'
+
+cd ../../anonymous
+logos run .
+stdout '^int:4 string nil$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^int:4 string nil$'
+
+cd ../../alias
+logos run .
+stdout '^small:4 small:true string nil$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^small:4 small:true string nil$'
+
+cd ../../prepared/caller
+logos run .
+stdout '^1 1 0 7$'
+cd ../lib
+logos eject -o ../out
+cd ../caller
+exec env -u GOROOT $UPROOT1274/bin/go work edit -dropuse ../lib -use ../out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^1 1 0 7$'
+
+cd ../../dualstatic
+logos run .
+stdout '^1$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^1$'
+
+cd ../../dualordinary
+logos run .
+stdout '^int other$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^int other$'
+
+cd ../../constmembers
+logos run .
+stdout '^1 0 1 0 17 1$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^1 0 1 0 17 1$'
+
+cd ../../foreignconstraint
+logos run .
+stdout '^box other$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stdout '^box other$'
+
+cd ../../methodfilter
+logos run .
+stderr '^0 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^0 0$'
+
+cd ../../methodcover
+logos run .
+stderr '^2 2 7 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^2 2 7 0$'
+
+cd ../../shadownil
+logos run .
+stderr '^1 0 1 1 0 6$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^1 0 1 1 0 6$'
+
+cd ../../unuseddot
+logos run .
+stderr '^init: 0$'
+logos run ./live
+stderr '^init: 1$'
+logos run ./named
+stderr '^init: 0$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1274/bin/go run .
+stderr '^init: 0$'
+exec env -u GOROOT $UPROOT1274/bin/go run ./live
+stderr '^init: 1$'
+exec env -u GOROOT $UPROOT1274/bin/go run ./named
+stderr '^init: 0$'
+
+-- parameter/go.mod --
+module example.com/parameter
+
+go 1.27
+-- parameter/main.lgo --
+package main
+
+import "fmt"
+
+type U = interface{ int | string }
+
+func which[T interface{ int | string }](x U) string {
+	switch x.(type) {
+	case T:
+		return "T"
+	case int:
+		return "int"
+	default:
+		return "default"
+	}
+}
+
+func main() {
+	fmt.Println(which[string](1), which[string]("s"))
+}
+-- generic/go.mod --
+module example.com/generic
+
+go 1.27
+-- generic/main.lgo --
+package main
+
+import "fmt"
+
+type Box[T any] struct{ value T }
+type U[T any] interface{ Box[T] | string }
+type Only[T any] interface{ Box[T] }
+
+func which[T any](Box bool, x U[T]) string {
+	switch x.(type) {
+	case Only[T]:
+		return "box"
+	case string:
+		return "string"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+func main() {
+	fmt.Println(which[int](false, Box[int]{1}), which[int](false, "s"), which[int](false, nil))
+}
+-- shadow/go.mod --
+module example.com/shadow
+
+go 1.27
+-- shadow/main.lgo --
+package main
+
+import "fmt"
+
+type A int
+type Small interface{ A }
+type U interface{ A | string }
+
+func which(x U) string {
+	type A bool
+	switch x.(type) {
+	case Small:
+		return "A"
+	case string:
+		return "string"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+func local() string {
+	type Member int
+	type Only interface{ Member }
+	type All interface{ Member | string }
+	var x All = Member(1)
+	{
+		type Member bool
+		switch x.(type) {
+		case Only:
+			return "local"
+		case string, nil:
+			return "wrong"
+		}
+	}
+	return "fallback"
+}
+
+type Scalar interface{ int | string }
+
+func nilCase(x any) bool {
+	switch v := x.(type) {
+	case int, string:
+		return false
+	case Scalar, nil:
+		return v == nil
+	default:
+		return false
+	}
+}
+
+func main() {
+	fmt.Println(which(A(1)), which("s"), which(nil), local(), nilCase(nil))
+}
+-- qualified/go.mod --
+module example.com/qualified
+
+go 1.27
+-- qualified/sub/types.lgo --
+package sub
+
+type A int
+type B int
+type Small interface{ A }
+type Q = Small
+-- qualified/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/qualified/sub"
+)
+
+type U interface{ sub.A | sub.B }
+type Small = sub.Small
+
+func which(x U) string {
+	switch x.(type) {
+	case sub.Q:
+		return "A"
+	case sub.B:
+		return "B"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+func shadowed(x U, sub bool) string {
+	switch x.(type) {
+	case Small:
+		return "qualified"
+	default:
+		return "fallback"
+	}
+}
+
+func main() {
+	fmt.Println(which(sub.A(1)), which(sub.B(1)), which(nil), shadowed(sub.A(1), false))
+}
+-- anonymous/go.mod --
+module example.com/anonymous
+
+go 1.27
+-- anonymous/main.lgo --
+package main
+
+import "fmt"
+
+type U interface{ int | string }
+
+func which(x U) string {
+	switch v := x.(type) {
+	case interface{ int }:
+		return fmt.Sprintf("int:%v", v)
+	case string:
+		return v
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+func main() {
+	fmt.Println(which(4), which("string"), which(nil))
+}
+-- alias/go.mod --
+module example.com/alias
+
+go 1.27
+-- alias/main.lgo --
+package main
+
+import "fmt"
+
+type U interface{ int | bool | string }
+type Small = interface{ int | bool }
+
+func which(x U) string {
+	switch v := x.(type) {
+	case Small:
+		return fmt.Sprintf("small:%v", v)
+	case string:
+		return v
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+func main() {
+	fmt.Println(which(4), which(true), which("string"), which(nil))
+}
+-- prepared/lib/go.mod --
+module example.com/prepared
+
+go 1.27
+-- prepared/lib/match/match.lgo --
+package match
+
+import "comptime"
+
+type A int
+type U interface{ A | int | string }
+
+func Pick[T any](x U) int {
+	const if comptime.IsStruct[T]() {
+		type A bool
+		switch x.(type) {
+		case U:
+			return 1
+		case nil:
+			return 0
+		}
+	}
+	return 7
+}
+func Prepared(x U) int { return Pick[struct{}](x) }
+-- prepared/caller/go.mod --
+module example.com/preparedcaller
+
+go 1.27
+-- prepared/caller/go.work --
+go 1.27
+
+use (
+	.
+	../lib
+)
+-- prepared/caller/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/prepared/match"
+)
+
+func main() {
+	fmt.Println(match.Prepared(match.A(1)), match.Prepared(1), match.Prepared(nil), match.Prepared(true))
+}
+-- dualstatic/go.mod --
+module example.com/dualstatic
+
+go 1.27
+-- dualstatic/main.lgo --
+package main
+
+import "fmt"
+
+type Small = interface{ int }
+
+func identity[T Small](v T) T { return v }
+
+func main() {
+	const switch int {
+	case Small:
+		fmt.Println(identity(1))
+	default:
+		fmt.Println(0)
+	}
+}
+-- dualordinary/go.mod --
+module example.com/dualordinary
+
+go 1.27
+-- dualordinary/main.lgo --
+package main
+
+import "fmt"
+
+type Small = interface{ int }
+type U interface{ int | string }
+
+func identity[T Small](v T) T { return v }
+
+func which(x U) string {
+	switch x.(type) {
+	case Small:
+		return "int"
+	default:
+		return "other"
+	}
+}
+
+func main() {
+	fmt.Println(which(identity(1)), which("s"))
+}
+-- constmembers/go.mod --
+module example.com/constmembers
+
+go 1.27
+-- constmembers/main.lgo --
+package main
+
+import "fmt"
+
+type A int
+type B int
+type Small = interface{ A }
+type All = interface{ any | A }
+type WithMethod = interface {
+	A
+	Mark() int
+}
+
+func (A) Mark() int { return 17 }
+
+func which[T any]() int {
+	const switch T {
+	case Small:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func mixed[T any]() int {
+	const switch T {
+	case Small, bool:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func withMethod[T any](v T) int {
+	const switch T {
+	case WithMethod:
+		return v.Mark()
+	case All:
+		return 1
+	}
+	return 0
+}
+
+func main() {
+	fmt.Println(which[A](), which[B](), mixed[A](), mixed[B](), withMethod(A(1)), withMethod(B(1)))
+}
+-- foreignconstraint/go.mod --
+module example.com/foreignconstraint
+
+go 1.27
+-- foreignconstraint/lib/lib.lgo --
+package lib
+
+type privateConstraint interface{ ~int }
+type Box[T privateConstraint] struct{ Value T }
+type Small = interface{ Box[int] }
+-- foreignconstraint/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/foreignconstraint/lib"
+)
+
+type U interface{ lib.Box[int] | string }
+type Small = lib.Small
+
+func which(x U, lib bool) string {
+	switch x.(type) {
+	case Small:
+		return "box"
+	default:
+		return "other"
+	}
+}
+
+func main() {
+	fmt.Println(which(lib.Box[int]{Value: 1}, false), which("s", false))
+}
+-- methodfilter/go.mod --
+module example.com/methodfilter
+
+go 1.27
+-- methodfilter/main.lgo --
+package main
+
+type A int
+type B int
+type Never = interface {
+	A
+	B
+}
+type Closed = interface {
+	A
+	Mark() int
+}
+
+func generic[T any]() int {
+	const switch T {
+	case Never:
+		return 2
+	case Closed:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func folded() int {
+	const switch A {
+	case Never:
+		return 2
+	case Closed:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func main() {
+	println(generic[A](), folded())
+}
+-- methodcover/go.mod --
+module example.com/methodcover
+
+go 1.27
+-- methodcover/main.lgo --
+package main
+
+type A int
+type Closed = interface {
+	A
+	Mark() int
+}
+
+func which[T any]() int {
+	const switch T {
+	case Closed:
+		return 1
+	case A:
+		return 2
+	default:
+		return 0
+	}
+	return -1
+}
+
+type B int
+
+func (B) Mark() int { return 7 }
+
+type Both interface{ A | B }
+type Marked = interface {
+	Both
+	Mark() int
+}
+
+func partial[T any](v T) int {
+	const switch T {
+	case Marked:
+		return v.Mark()
+	case A:
+		return 2
+	default:
+		return 0
+	}
+	return -1
+}
+
+func main() {
+	println(which[A](), partial(A(1)), partial(B(1)), partial("s"))
+}
+-- shadownil/go.mod --
+module example.com/shadownil
+
+go 1.27
+-- shadownil/main.lgo --
+package main
+
+type A int
+type Small = interface{ A }
+
+func which[T any](nil *T) int {
+	const switch T {
+	case Small:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func mixed[T any](nil int) int {
+	const switch T {
+	case Small, bool:
+		return 1
+	default:
+		return nil
+	}
+	return -1
+}
+
+func array[T any](v T, nil int) int {
+	const switch T {
+	case [3]int:
+		const n = len(v) + cap(v)
+		return n
+	case Small:
+		return 1
+	default:
+		return nil
+	}
+	return -1
+}
+
+func main() {
+	var a A
+	var s string
+	println(which(&a), which(&s), mixed[A](0), mixed[bool](0), mixed[string](0), array([3]int{}, 0))
+}
+-- unuseddot/go.mod --
+module example.com/unuseddot
+
+go 1.27
+-- unuseddot/main.lgo --
+package main
+
+import . "example.com/unuseddot/lib"
+
+func which[T any]() int {
+	const switch T {
+	case Small:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func main() {
+	Small := which[int]()
+	println(Small)
+}
+-- unuseddot/lib/lib.lgo --
+package lib
+
+type constraint interface{ ~int }
+type Box[T constraint] struct{ Value T }
+type Small = interface{ Box[int] }
+
+func init() {
+	print("init: ")
+}
+-- unuseddot/live/main.lgo --
+package main
+
+import . "example.com/unuseddot/lib"
+
+func which[T any]() int {
+	const switch T {
+	case Small:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func main() {
+	println(which[Box[int]]())
+}
+-- unuseddot/named/main.lgo --
+package main
+
+import "example.com/unuseddot/lib"
+
+func which[T any]() int {
+	const switch T {
+	case lib.Small:
+		return 1
+	default:
+		return 0
+	}
+	return -1
+}
+
+func main() {
+	println(which[int]())
+}

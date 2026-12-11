@@ -89,9 +89,15 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 	}
 	results := fl.expandArmCases(e)
 	clauses := make([]*syntax.CaseClause, 0, len(e.Arms))
+	var dropped droppedCaseUses
+	var first *siteResult
 	for i, arm := range e.Arms {
 		if results[i].drop {
+			dropped.collect(fl.pkg.info, arm)
 			continue
+		}
+		if first == nil {
+			first = &results[i]
 		}
 		ret := at(&syntax.ReturnStmt{Results: arm.Body}, arm.Arrow)
 		results[i].prefix = closure.prefix(ret)
@@ -106,9 +112,15 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 			Colon: arm.Arrow,
 		}, arm.Pos()))
 	}
-	body := []syntax.Stmt{
-		at(&syntax.SwitchStmt{Init: e.Init, Tag: e.Tag, Body: clauses, Rbrace: e.Rbrace}, pos),
+	sw := at(&syntax.SwitchStmt{Init: e.Init, Tag: e.Tag, Body: clauses, Rbrace: e.Rbrace}, pos)
+	if uses := dropped.preserve(sw); uses != nil {
+		if first == nil {
+			fl.add(fl.off(e.Rbrace), fl.off(e.Rbrace), "default: "+syntax.String(uses)+"; ")
+		} else {
+			first.prefix = syntax.String(uses) + "; " + first.prefix
+		}
 	}
+	body := []syntax.Stmt{sw}
 	unreachable := fmt.Sprintf("%q", fmt.Sprintf("logos: switch expression at %s:%d matched no arm", fl.baseName, pos.Line()))
 	if !hasDefaultArm(e) {
 		body = append(body, exprStmtOf(e.Rbrace, callOf(e.Rbrace, nameOf(e.Rbrace, "panic"), []syntax.Expr{
@@ -356,7 +368,7 @@ func isIdentChar(b byte) bool {
 
 func (fl *fileLower) flushTypeImports() {
 	reg := fl.genImps
-	if reg == nil || len(reg.order) == 0 {
+	if reg == nil || len(reg.order) == 0 && len(reg.caseOrder) == 0 {
 		return
 	}
 	nativeUsed := fl.cfNamesInUse(nil)
@@ -389,22 +401,22 @@ func (fl *fileLower) flushTypeImports() {
 	pos := fl.file.Pos()
 	var decls []syntax.Decl
 	var text string
-	seen := make(map[string]bool)
-	for _, p := range reg.order {
-		if seen[p] {
-			continue
-		}
-		seen[p] = true
-		q := reg.qual[p]
+	emit := func(p, q string) {
 		if q == "" {
-			continue
+			return
 		}
 		if existing, ok := fl.existingImportName(p); ok && existing == q {
-			continue
+			return
+		}
+		for _, decl := range fl.file.DeclList {
+			impDecl, ok := decl.(*syntax.ImportDecl)
+			if ok && impDecl.LocalPkgName != nil && impDecl.Path != nil && impDecl.LocalPkgName.Value == q && impDecl.Path.Value == strconv.Quote(p) {
+				return
+			}
 		}
 		ejectUsed := nativeUsed[q] || aliasInEject(q)
 		if !ejectUsed && !witnessUsed[q] {
-			continue
+			return
 		}
 		imp := at(&syntax.ImportDecl{
 			LocalPkgName: nameOf(pos, q),
@@ -417,6 +429,12 @@ func (fl *fileLower) flushTypeImports() {
 		if ejectUsed {
 			text += "\n\nimport " + q + " " + fmt.Sprintf("%q", p)
 		}
+	}
+	for _, p := range reg.order {
+		emit(p, reg.qual[p])
+	}
+	for _, imp := range reg.caseOrder {
+		emit(imp.path, imp.name)
 	}
 	if len(decls) > 0 {
 		fl.file.DeclList = append(decls, fl.file.DeclList...)
@@ -764,6 +782,8 @@ var logosUnionUses = make(map[*syntax.File][]*unionUse)
 func (fl *fileLower) lowerUnionMembers() {
 	fl.lowerUnionAsserts()
 	fl.lowerUnionCases()
+	fl.insertLocalCaseAliases()
+	fl.exportUnionCaseNames()
 	uses := logosUnionUses[fl.file]
 	delete(logosUnionUses, fl.file)
 	for _, u := range uses {
@@ -950,7 +970,7 @@ func (fl *fileLower) useOf(t types2.Type, pos syntax.Pos) *unionUse {
 	if u, ok := slot[key]; ok {
 		return u
 	}
-	nnode, utext, ok := fl.spellTypeBoth(t, pos)
+	nnode, utext, ok := fl.spellTypeBoth(unionValueType(t), pos)
 	if !ok {
 		base.Fatalf("logos: union type %s at %s cannot be spelled in this file", key, pos.String())
 	}
@@ -992,7 +1012,7 @@ func (fl *fileLower) useOf(t types2.Type, pos syntax.Pos) *unionUse {
 	return u
 }
 
-func mustTypeExprAt(fl *fileLower, text string, pos syntax.Pos) syntax.Expr {
+func mustTypeExprAt(text string, pos syntax.Pos) syntax.Expr {
 	e, ok := typeExprAt(text, pos)
 	if !ok {
 		base.Fatalf("logos: cannot respell type %q", text)
@@ -1000,10 +1020,10 @@ func mustTypeExprAt(fl *fileLower, text string, pos syntax.Pos) syntax.Expr {
 	return e
 }
 
-func mustTypeExprsAt(fl *fileLower, texts []string, pos syntax.Pos) []syntax.Expr {
+func mustTypeExprsAt(texts []string, pos syntax.Pos) []syntax.Expr {
 	out := make([]syntax.Expr, len(texts))
 	for i, text := range texts {
-		out[i] = mustTypeExprAt(fl, text, pos)
+		out[i] = mustTypeExprAt(text, pos)
 	}
 	return out
 }
@@ -1083,7 +1103,7 @@ func (fl *fileLower) emitHelpers(u *unionUse) {
 		return decls
 	}
 	nativeDecls := build(u.nnode, u.nnodes)
-	ejectDecls := build(mustTypeExprAt(fl, u.utext, pos), mustTypeExprsAt(fl, u.texts, pos))
+	ejectDecls := build(mustTypeExprAt(u.utext, pos), mustTypeExprsAt(u.texts, pos))
 	fl.file.DeclList = append(fl.file.DeclList, nativeDecls...)
 	var text strings.Builder
 	for _, d := range ejectDecls {
@@ -1414,26 +1434,57 @@ func replaceUnionAssertField(f reflect.Value, repl func(*syntax.AssertExpr) synt
 
 type unionBind struct {
 	name string
-	use  *unionUse
+	typ  syntax.Expr
+	text string
 }
 
 func (b *unionBind) open() string {
-	_, head := b.use.ref(syntax.Pos{}, b.use.assertName(), nil, "")
-	return "{ " + b.name + " := " + head + "(" + b.name + "); _ = " + b.name + ";"
+	return "{ " + b.name + " := interface{}(" + b.name + ").(" + b.text + "); _ = " + b.name + ";"
 }
 
 func (b *unionBind) stmts(pos syntax.Pos) []syntax.Stmt {
-	fn, _ := b.use.ref(pos, b.use.assertName(), nil, "")
-	call := callOf(pos, fn, []syntax.Expr{nameOf(pos, b.name)})
+	boxed := callOf(pos, at(&syntax.InterfaceType{}, pos), []syntax.Expr{nameOf(pos, b.name)})
+	narrow := at(&syntax.AssertExpr{X: boxed, Type: b.typ}, pos)
 	return []syntax.Stmt{
-		defineOf(pos, []syntax.Expr{nameOf(pos, b.name)}, []syntax.Expr{call}),
+		defineOf(pos, []syntax.Expr{nameOf(pos, b.name)}, []syntax.Expr{narrow}),
 		assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{nameOf(pos, b.name)}),
 	}
 }
 
 type caseSite struct {
+	node  syntax.Node
 	cases syntax.Expr
 	colon syntax.Pos
+}
+
+type droppedCaseUses []string
+
+func (uses *droppedCaseUses) collect(info *types2.Info, clause syntax.Node) {
+	outerLocalUses(info, clause, func(name *syntax.Name) {
+		if !slices.Contains(*uses, name.Value) {
+			*uses = append(*uses, name.Value)
+		}
+	})
+}
+
+func (uses droppedCaseUses) preserve(sw *syntax.SwitchStmt) syntax.Stmt {
+	if len(uses) == 0 {
+		return nil
+	}
+	if len(sw.Body) == 0 {
+		sw.Body = append(sw.Body, at(&syntax.CaseClause{Colon: sw.Rbrace}, sw.Rbrace))
+	}
+	clause := sw.Body[0]
+	pos := clause.Colon
+	rhs := make([]syntax.Expr, len(uses))
+	for i, name := range uses {
+		rhs[i] = nameOf(pos, name)
+	}
+	assign := assignOf(pos, blankNames(pos, len(uses)), rhs)
+	never := at(&syntax.Operation{Op: syntax.Neq, X: litOf(pos, "0", syntax.IntLit), Y: litOf(pos, "0", syntax.IntLit)}, pos)
+	stmt := ifOf(pos, nil, never, []syntax.Stmt{assign})
+	clause.Body = append([]syntax.Stmt{stmt}, clause.Body...)
+	return stmt
 }
 
 func (fl *fileLower) lowerUnionCases() {
@@ -1454,9 +1505,10 @@ func (fl *fileLower) lowerUnionCases() {
 func (fl *fileLower) expandSwitchStmt(sw *syntax.SwitchStmt, guard *syntax.TypeSwitchGuard) {
 	sites := make([]caseSite, len(sw.Body))
 	for i, cc := range sw.Body {
-		sites[i] = caseSite{cases: cc.Cases, colon: cc.Colon}
+		sites[i] = caseSite{node: cc, cases: cc.Cases, colon: cc.Colon}
 	}
 	results := fl.expandCaseSites(guard, sites)
+	var dropped droppedCaseUses
 	kept := make([]*syntax.CaseClause, 0, len(sw.Body))
 	lastClauseBind := false
 	trailingDrop := -1
@@ -1468,6 +1520,7 @@ func (fl *fileLower) expandSwitchStmt(sw *syntax.SwitchStmt, guard *syntax.TypeS
 		}
 		r := results[i]
 		if r.drop {
+			dropped.collect(fl.pkg.info, cc)
 			prunedBinding = guard.Lhs
 			start := fl.off(cc.Pos())
 			if trailingDrop < 0 {
@@ -1492,6 +1545,13 @@ func (fl *fileLower) expandSwitchStmt(sw *syntax.SwitchStmt, guard *syntax.TypeS
 		kept = append(kept, fl.unionTerminatingDefault(sw, lastClauseBind, trailingDrop, prunedBinding))
 	}
 	sw.Body = kept
+	if uses := dropped.preserve(sw); uses != nil {
+		off, prefix := fl.off(sw.Body[0].Colon)+1, " "
+		if len(kept) == 0 {
+			off, prefix = fl.off(sw.Rbrace), "default: "
+		}
+		fl.add(off, off, prefix+syntax.String(uses)+"; ")
+	}
 }
 
 func (fl *fileLower) unionTerminatingDefault(sw *syntax.SwitchStmt, lastClauseBind bool, trailingDrop int, prunedBinding *syntax.Name) *syntax.CaseClause {
@@ -1576,7 +1636,7 @@ func (fl *fileLower) expandArmCases(e *syntax.SwitchExpr) []siteResult {
 	}
 	sites := make([]caseSite, len(e.Arms))
 	for i, arm := range e.Arms {
-		sites[i] = caseSite{cases: arm.Cases, colon: arm.Arrow}
+		sites[i] = caseSite{node: arm, cases: arm.Cases, colon: arm.Arrow}
 	}
 	results := fl.expandCaseSites(guard, sites)
 	for i, arm := range e.Arms {
@@ -1606,93 +1666,122 @@ func (fl *fileLower) expandCaseSites(guard *syntax.TypeSwitchGuard, sites []case
 		if site.cases == nil {
 			continue
 		}
-		results[i] = fl.expandCaseList(guard, site, caseElems(site.cases), &seen)
+		results[i] = fl.expandCaseList(guard, site, &seen)
 	}
 	return results
 }
 
-func (fl *fileLower) expandCaseList(guard *syntax.TypeSwitchGuard, site caseSite, elems []syntax.Expr, seen *[]types2.Type) siteResult {
-	changed := false
-	for _, e := range elems {
-		t := fl.pkg.info.TypeOf(e)
-		if _, ok := types2.LogosUnionTerms(t); ok || (t != nil && seenIn(*seen, t)) {
-			changed = true
-			break
-		}
-	}
+func (fl *fileLower) expandCaseList(guard *syntax.TypeSwitchGuard, site caseSite, seen *[]types2.Type) siteResult {
+	items, original, changed := expandUnionCase(fl.pkg.info, site, seen)
 	if !changed {
-		for _, e := range elems {
-			if t := fl.pkg.info.TypeOf(e); t != nil {
-				*seen = append(*seen, t)
-			}
-		}
 		return siteResult{}
 	}
-	spans := caseElemSpans(fl.src, fl.off(elems[0].Pos()), fl.off(site.colon))
-	var out []syntax.Expr
-	var texts []otext
-	var first *unionUse
-	insertOK := guard.Lhs != nil
-	unions := 0
-	for i, e := range elems {
-		t := fl.pkg.info.TypeOf(e)
-		var text otext
-		if i < len(spans) {
-			text = fl.srcUser(spans[i].start, spans[i].end)
-		} else {
-			text = gen(renderExpr(e))
-		}
-		if members, ok := types2.LogosUnionTerms(t); ok {
-			u := fl.useOf(t, e.Pos())
-			if u == nil {
-				out = append(out, e)
-				texts = append(texts, text)
-				insertOK = false
-				continue
-			}
-			unions++
-			if first == nil {
-				first = u
-			} else {
-				insertOK = false
-			}
-			for k, m := range members {
-				if seenIn(*seen, m) {
-					continue
-				}
-				*seen = append(*seen, m)
-				me, ok := typeExprAt(u.texts[k], e.Pos())
-				if !ok {
-					base.Fatalf("logos: cannot respell type %q", u.texts[k])
-				}
-				out = append(out, me)
-				texts = append(texts, gen(u.texts[k]))
-			}
-			continue
-		}
-		if t != nil && seenIn(*seen, t) {
-			continue
-		}
-		out = append(out, e)
-		texts = append(texts, text)
-		if name, ok := syntax.Unparen(e).(*syntax.Name); ok && name.Value == "nil" {
-			insertOK = false
-		} else if first == nil || !memberCovered(first, t) {
-			insertOK = false
-		}
-		if t != nil {
-			*seen = append(*seen, t)
-		}
-	}
-	if len(out) == 0 {
+	if len(items) == 0 {
 		return siteResult{drop: true}
+	}
+	elems := caseElems(site.cases)
+	spans := caseElemSpans(fl.src, fl.off(syntax.StartPos(elems[0])), fl.off(site.colon))
+	out := make([]syntax.Expr, 0, len(items))
+	texts := make([]otext, 0, len(items))
+	for _, item := range items {
+		if item.member != nil {
+			typ, text, ok := fl.unionCaseType(item.member, item.expr.Pos())
+			if !ok {
+				base.Errorf("%s: [correctness::union_case_unnameable] sub-union %s has member %s that cannot be named", syntax.StartPos(item.expr), fl.pkg.info.TypeOf(item.expr), item.member)
+				return siteResult{}
+			}
+			out = append(out, typ)
+			texts = append(texts, gen(text))
+			continue
+		}
+		out = append(out, item.expr)
+		if item.index < len(spans) {
+			texts = append(texts, fl.srcUser(spans[item.index].start, spans[item.index].end))
+		} else {
+			texts = append(texts, gen(renderExpr(item.expr)))
+		}
 	}
 	fl.addT(spans[0].start, spans[len(spans)-1].end, joinO(texts, ", "))
 	var bind *unionBind
-	if insertOK && unions == 1 {
-		bind = &unionBind{name: guard.Lhs.Value, use: first}
+	if guard.Lhs != nil && original != nil {
+		typ, text, ok := fl.unionCaseType(unionValueType(original), site.colon)
+		if !ok {
+			base.Errorf("%s: [correctness::union_case_unnameable] cannot name the runtime binding type of sub-union %s", site.colon, original)
+			return siteResult{}
+		}
+		bind = &unionBind{name: guard.Lhs.Value, typ: typ, text: text}
 	}
 	return siteResult{cases: listOf(site.cases.Pos(), out), bind: bind}
+}
+
+type unionCaseItem struct {
+	expr   syntax.Expr
+	member types2.Type
+	index  int
+}
+
+func expandUnionCase(info *types2.Info, site caseSite, seen *[]types2.Type) ([]unionCaseItem, types2.Type, bool) {
+	elems := caseElems(site.cases)
+	var items []unionCaseItem
+	var rebind types2.Type
+	changed := false
+	begin := func(i int) {
+		if changed {
+			return
+		}
+		changed = true
+		for j, prior := range elems[:i] {
+			items = append(items, unionCaseItem{expr: prior, index: j})
+		}
+	}
+	for i, e := range elems {
+		typ := info.TypeOf(e)
+		if members, ok := types2.LogosUnionTerms(typ); ok {
+			begin(i)
+			for _, member := range members {
+				if seenIn(*seen, member) {
+					continue
+				}
+				*seen = append(*seen, member)
+				items = append(items, unionCaseItem{expr: e, member: member, index: i})
+			}
+			if len(elems) == 1 {
+				rebind = typ
+			}
+			continue
+		}
+		if typ != nil {
+			if seenIn(*seen, typ) {
+				begin(i)
+				continue
+			}
+			*seen = append(*seen, typ)
+		}
+		if changed {
+			items = append(items, unionCaseItem{expr: e, index: i})
+		}
+	}
+	if len(elems) > 1 && len(items) == 1 {
+		remaining := items[0].member
+		if remaining == nil {
+			remaining = info.TypeOf(items[0].expr)
+		}
+		if binding := info.Implicits[site.node]; binding != nil && remaining != nil && remaining != types2.Typ[types2.UntypedNil] && !types2.Identical(remaining, binding.Type()) {
+			rebind = binding.Type()
+		}
+	}
+	return items, rebind, changed
+}
+
+func unionValueType(typ types2.Type) types2.Type {
+	iface, ok := typ.(*types2.Interface)
+	if !ok {
+		return typ
+	}
+	if _, finite := types2.LogosUnionTerms(iface); !finite {
+		return typ
+	}
+	return types2.LogosRuntimeInterface(iface)
 }
 
 func seenIn(seen []types2.Type, t types2.Type) bool {
@@ -1709,18 +1798,6 @@ func caseElems(c syntax.Expr) []syntax.Expr {
 		return l.ElemList
 	}
 	return []syntax.Expr{c}
-}
-
-func memberCovered(u *unionUse, t types2.Type) bool {
-	if t == nil {
-		return false
-	}
-	for _, m := range u.members {
-		if types2.Identical(m, t) {
-			return true
-		}
-	}
-	return false
 }
 
 func caseElemSpans(src []byte, firstStart, colonOff int) []span {

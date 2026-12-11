@@ -68,7 +68,7 @@ func ctEjectPlanLocal(rec *types2.LogosCtInst) (ctEjectLocal, error) {
 			if !ok {
 				return true
 			}
-			if name.Value == "_logos_ct_type" {
+			if name.Value == "_logos_ct_type" || name.Value == ctCaseTypeName {
 				ctEjectMentions(name.GetTypeInfo().Type, plan.sites, needs[i], make(map[*types2.Named]bool))
 				return true
 			}

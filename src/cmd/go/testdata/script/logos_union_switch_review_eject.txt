@@ -76,6 +76,32 @@ Target:
 	return "fallback"
 }
 
+type Wide interface{ A | B | int }
+
+func Overlap(x Wide) string {
+	discarded := "late b"
+Next:
+	switch v := x.(type) {
+	case A, nil:
+		break Next
+	case U:
+		return "b"
+	case int:
+		return "int"
+	case B:
+		_ = v
+		return discarded
+	}
+	switch x.(type) {
+	case A:
+		return "a"
+	case nil:
+		return "nil"
+	case B, int:
+		return "missed first match"
+	}
+}
+
 func Broad(x U) string {
 	switch x.(type) {
 	case any:
@@ -187,6 +213,11 @@ func main() {
 	require(u.Visit(u.Row{First: u.A{}, Second: u.B{}}), 1)
 	require(u.Labeled(unknown), "fallback")
 	require(u.Labeled(u.A{}), "fallback")
+	require(u.Overlap(u.A{}), "a")
+	require(u.Overlap(u.B{}), "b")
+	require(u.Overlap(7), "int")
+	require(u.Overlap(nil), "nil")
+	require(strings.HasSuffix(panicText(func() { u.Overlap(unknown) }), "matched no union member"), true)
 	require(u.Broad(unknown), "interface")
 	require(u.Broad(nil), "nil")
 	require(u.Authored(unknown), "user default")

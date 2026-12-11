@@ -158,6 +158,14 @@ func (fl *fileLower) ctTypeExpr(pos syntax.Pos, typ types2.Type) syntax.Expr {
 	return types2.LogosCtTypeExpr(pos, typ, ct.types)
 }
 
+const ctCaseTypeName = "_logos_ct_case_type"
+
+func (fl *fileLower) ctCaseTypeExpr(pos syntax.Pos, typ types2.Type) syntax.Expr {
+	node := fl.ctTypeExpr(pos, typ).(*syntax.Name)
+	node.Value = ctCaseTypeName
+	return node
+}
+
 func (fl *fileLower) ctBuiltin(pos syntax.Pos, name string) *syntax.Name {
 	id := nameOf(pos, name)
 	ct := fl.ct
