@@ -10,6 +10,8 @@ import (
 	"go/token"
 	"reflect"
 	"slices"
+	"sort"
+	"strconv"
 	"strings"
 
 	"cmd/compile/internal/base"
@@ -1456,6 +1458,9 @@ func (fl *fileLower) expandSwitchStmt(sw *syntax.SwitchStmt, guard *syntax.TypeS
 	}
 	results := fl.expandCaseSites(guard, sites)
 	kept := make([]*syntax.CaseClause, 0, len(sw.Body))
+	lastClauseBind := false
+	trailingDrop := -1
+	var prunedBinding *syntax.Name
 	for i, cc := range sw.Body {
 		end := fl.off(sw.Rbrace)
 		if i+1 < len(sw.Body) {
@@ -1463,18 +1468,97 @@ func (fl *fileLower) expandSwitchStmt(sw *syntax.SwitchStmt, guard *syntax.TypeS
 		}
 		r := results[i]
 		if r.drop {
-			fl.dropSpan(span{fl.off(cc.Pos()), end})
+			prunedBinding = guard.Lhs
+			start := fl.off(cc.Pos())
+			if trailingDrop < 0 {
+				trailingDrop = start
+			}
+			fl.dropSpan(span{start, end})
 			continue
 		}
 		kept = append(kept, cc)
+		trailingDrop = -1
 		if r.cases != nil {
 			cc.Cases = r.cases
 		}
 		if r.bind != nil {
 			fl.wrapClause(cc, r.bind, end)
+			if i == len(sw.Body)-1 {
+				lastClauseBind = true
+			}
 		}
 	}
+	if fl.pkg.info.LogosUnionTerminating[sw] {
+		kept = append(kept, fl.unionTerminatingDefault(sw, lastClauseBind, trailingDrop, prunedBinding))
+	}
 	sw.Body = kept
+}
+
+func (fl *fileLower) unionTerminatingDefault(sw *syntax.SwitchStmt, lastClauseBind bool, trailingDrop int, prunedBinding *syntax.Name) *syntax.CaseClause {
+	pos := sw.Pos()
+	line := pos.Line()
+	if r := fl.regionFor(pos); r != nil {
+		off := fl.off(pos)
+		if orig, _, ok := fl.origRangeOf(off, off+len("switch")); ok {
+			line = uint(sort.SearchInts(fl.start, orig+1))
+		} else {
+			line = r.owner.Line()
+		}
+	}
+	file, line := siteDisplay(pos, fl.baseName, line)
+	msg := unionNonMemberMessage(file, line)
+	fl.needRT = true
+	rbraceOff := fl.off(sw.Rbrace)
+	lineStart := fl.start[sw.Rbrace.Line()-1]
+	indEnd := lineStart
+	for indEnd < rbraceOff && (fl.src[indEnd] == ' ' || fl.src[indEnd] == '\t') {
+		indEnd++
+	}
+	indent := string(fl.src[lineStart:indEnd])
+	wsStart := rbraceOff
+	if !lastClauseBind && trailingDrop < 0 {
+		for wsStart > lineStart && (fl.src[wsStart-1] == ' ' || fl.src[wsStart-1] == '\t') {
+			wsStart--
+		}
+	}
+	lead := indent
+	if !lastClauseBind && (wsStart == 0 || fl.src[wsStart-1] != '\n') {
+		lead = "\n" + indent
+	}
+	if trailingDrop >= 0 {
+		dropLine := fl.start[sort.SearchInts(fl.start, trailingDrop+1)-1]
+		if len(bytes.TrimSpace(fl.src[dropLine:trailingDrop])) == 0 {
+			lead = ""
+		} else {
+			lead = "\n" + indent
+		}
+	}
+	clause := unionDefaultClause(sw.Rbrace, rtSel(sw.Rbrace, "UnionNonMember"), msg)
+	bindingUse := ""
+	if prunedBinding != nil {
+		bindingUse = indent + "\t_ = " + prunedBinding.Value + "\n"
+		var use syntax.Stmt = assignOf(sw.Rbrace, []syntax.Expr{nameOf(sw.Rbrace, "_")}, []syntax.Expr{nameOf(sw.Rbrace, prunedBinding.Value)})
+		clause.Body = slices.Insert(clause.Body, 0, use)
+	}
+	fl.add(wsStart, rbraceOff, lead+"default:\n"+bindingUse+indent+"\t"+rtAlias+".UnionNonMember("+msg+")\n"+indent+"\tfor {}\n"+indent)
+	return clause
+}
+
+func unionNonMemberMessage(file string, line uint) string {
+	return strconv.Quote(fmt.Sprintf("logos: type switch at %s:%d matched no union member", file, line))
+}
+
+func unionDefaultClause(pos syntax.Pos, panicFn syntax.Expr, msg string) *syntax.CaseClause {
+	trap := callOf(pos, panicFn, []syntax.Expr{
+		litOf(pos, msg, syntax.StringLit),
+	})
+	return at(&syntax.CaseClause{
+		Body: []syntax.Stmt{
+			exprStmtOf(pos, trap),
+			at(&syntax.ForStmt{Body: blockOf(pos, nil)}, pos),
+		},
+		Colon: pos,
+	}, pos)
 }
 
 func (fl *fileLower) wrapClause(cc *syntax.CaseClause, b *unionBind, end int) {

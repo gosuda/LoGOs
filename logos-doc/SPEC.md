@@ -956,6 +956,38 @@ An exhaustive `switch x.(type)` MUST cover every member and `nil`, or carry `def
 
 If the switched operand is a local or parameter that narrowing has proven non-nil from an option whose absence is the interface nil value, an exhaustive `switch x.(type)` MUST cover every member with no `case nil` required. [T-203.1]
 
+For the missing-return check, an exhaustive type switch on a closed union MUST NOT need a `default` clause. [T-203.1]
+
+The compiler MUST NOT apply this rule to a generic function declaration or a method declaration with a generic receiver. [T-203.1]
+
+In a comptime instance, the compiler MUST apply this rule only when the operand and case types are independent of type parameters. [T-203.1]
+
+After removal of a const view, the operand MUST have a defined, non-generic type for this rule to apply. [T-203.1]
+
+The underlying interface MUST contain only one closed `|` list of concrete types. [T-203.1]
+
+Each case MUST name `nil` or a type identical to a member without a type-parameter reference. [T-203.1]
+
+The compiler MUST apply all other Go conditions for a terminating type switch. [T-203.1]
+
+For a type switch to terminate, each clause's statement list MUST end in a terminating statement. [T-203.1]
+
+A terminating type switch MUST NOT contain a `break` that refers to that switch. [T-203.1]
+
+If the result body passes the missing-return check without this rule, the compiler MUST NOT add a default clause. [T-203.1]
+
+If the check relies on this rule, the compiler MUST add a default clause to each switch used by the proof. [T-203.1]
+
+If the source has a `default` clause, the compiler MUST NOT add another `default` clause. [T-203.1]
+
+If a type switch has a reachable successor in its source statement list without this rule, the compiler MUST preserve its fallthrough behavior. [T-203.1]
+
+The compiler MUST NOT use this rule to suppress diagnostics in the successor. [T-203.1]
+
+The added clause MUST run only when the value matches no user clause. [T-203.1]
+
+The added clause MUST panic. [T-203.1]
+
 A missing member MUST fail with `[correctness::nonexhaustive_switch]` listing misses in declaration order. [T-203.1]
 
 A case naming a sub-union MUST cover its members. [T-203.1]
@@ -1302,6 +1334,8 @@ The compiler MUST NOT type-check const-dead code, count it for termination or `b
 A `const switch` whose tag is a type parameter of a generic function that is not a comptime generic picks its case at run time, so none of its cases is const-dead. The compiler MUST type-check each case body under its case binding and MUST lower it. [T-205]
 
 Termination-dead code is code that is not const-dead and that control flow cannot reach. A statement is termination-dead when an earlier statement of the same statement list is terminating and no labeled statement stands after that earlier statement, up to and including this statement. A field iteration of a `const for` is termination-dead when it comes after the first iteration whose body is terminating. A statement is terminating by the Go rules for terminating statements, with these changes: a `const if` counts only the branch that it takes, a `const switch` terminates only when it takes a case at compile time and that case body terminates, and a `const for` follows the termination rule above. [T-205]
+
+The compiler MUST apply T-203.1 when it checks whether a comptime instance can reach the end of its result body. [T-205] For this check, the compiler MUST use the coverage of each checked field iteration. [T-205]
 
 The compiler MUST type-check termination-dead code as it type-checks live code, in a plain function and in an instance, and a `comptime.Error` in termination-dead code MUST fail compilation, except the switch-tail error defined above, which stays silent while the tail is still type-checked for other errors. Lowering MAY omit termination-dead code, as unrolling omits the iterations after the first terminating field, but the compiler MUST NOT omit the check of that code. [T-205]
 

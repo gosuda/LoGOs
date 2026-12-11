@@ -1,0 +1,33 @@
+// errorcheck
+
+package main
+
+import "fmt"
+
+type IS interface{ int | string }
+type U interface{ int | string | bool }
+
+func value(x U) int {
+	switch x.(type) {
+	case IS:
+		return 1
+	case bool:
+		return 2
+	case nil:
+		return 3
+	}
+} // ERROR "missing return"
+
+func overlap(x U) int {
+	switch v := x.(type) {
+	case int, string, bool, nil:
+		return 1
+	case U:
+		_ = v
+		return 2
+	}
+} // ERROR "missing return"
+
+func main() {
+	fmt.Println(value(1), value(true), value(nil))
+}

@@ -1,0 +1,78 @@
+// errorcheck
+
+package p
+
+import "comptime"
+
+type Value interface{ int | string }
+type Row struct{ A int }
+
+func missingIf[T any](v Value) int {
+	const if comptime.IsStruct[T]() {
+		switch v.(type) { // ERROR "nonexhaustive_switch.*string"
+		case int, nil:
+			return 1
+		}
+	}
+}
+
+func fallingIf[T any](v Value) int {
+	const if comptime.IsStruct[T]() {
+		switch v.(type) {
+		case int, nil:
+			return 1
+		case string:
+		}
+	}
+}
+
+func missingSwitch[T any](v Value) int {
+	const _ = comptime.SizeOf[T]()
+	const switch T {
+	case Row:
+		switch v.(type) { // ERROR "nonexhaustive_switch.*string"
+		case int, nil:
+			return 1
+		}
+	}
+}
+
+func fallingSwitch[T any](v Value) int {
+	const _ = comptime.SizeOf[T]()
+	const switch T {
+	case Row:
+		switch v.(type) {
+		case int, nil:
+			return 1
+		case string:
+		}
+	}
+}
+
+func missingFor[T any](v Value) string {
+	const for _, field := range comptime.Fields[T]() {
+		switch v.(type) {
+		case int, nil:
+			return field.Name
+		}
+	}
+}
+
+func fallingFor[T any](v Value) string {
+	const for _, field := range comptime.Fields[T]() {
+		switch v.(type) {
+		case int, nil:
+			return field.Name
+		case string:
+		}
+	}
+}
+
+func use(v Value) {
+	_ = missingIf[Row](v) // ERROR "missing return"
+	_ = fallingIf[Row](v) // ERROR "missing return"
+	_ = missingSwitch[Row](v) // ERROR "missing return"
+	_ = fallingSwitch[Row](v) // ERROR "missing return"
+	_ = missingFor[Row](v) // ERROR "nonexhaustive_switch.*string" "missing return"
+	_ = fallingFor[Row](v) // ERROR "missing return"
+}

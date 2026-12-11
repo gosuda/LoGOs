@@ -28,6 +28,8 @@ type LogosConstFor struct {
 	// Iterations holds the reachable iterations, indexed by field
 	// declaration index; nil for skipped fields.
 	Iterations []*Info
+	// The last retained iteration supplies the result-body proof.
+	ReturnIteration bool
 	// pending is the type an unbound f.Type of this loop names; see
 	// pendingType.
 	pending *Named
@@ -46,16 +48,17 @@ func (info *LogosConstFor) pendingType() *Named {
 }
 
 type LogosCopyContext struct {
-	Scope     *Scope
-	Sig       *Signature
-	Version   string
-	Disqual   []map[string]bool
-	Aliases   map[*Package]string
-	MaxSteps  int
-	NodeLimit int
-	Importer  Importer
-	Context   *Context
-	Bind      LogosTypeBindings
+	Scope      *Scope
+	Sig        *Signature
+	ReturnTail bool
+	Version    string
+	Disqual    []map[string]bool
+	Aliases    map[*Package]string
+	MaxSteps   int
+	NodeLimit  int
+	Importer   Importer
+	Context    *Context
+	Bind       LogosTypeBindings
 }
 
 func (ctx LogosCopyContext) logosCopyChecker(pkg *Package, info *Info) *Checker {
@@ -128,6 +131,9 @@ func LogosCheckCopy(pkg *Package, info *Info, ctx LogosCopyContext, blocks []*sy
 	mc := ctx.logosCopyChecker(pkg, info)
 	for _, b := range blocks {
 		mc.stmt(0, b)
+	}
+	if ctx.ReturnTail && len(blocks) != 0 {
+		mc.isTerminatingResultBody(blocks[len(blocks)-1])
 	}
 	mc.logosCopyFinish()
 }
@@ -814,6 +820,24 @@ func (check *Checker) logosTerminatingConstFor(s *syntax.ConstForStmt) bool {
 		if term {
 			return true
 		}
+	}
+	proof := check.logosReturnProof
+	if proof == nil {
+		return false
+	}
+	outerInfo := check.Info
+	defer func() { check.Info = outerInfo }()
+	start := len(*proof)
+	for i, iter := range info.Iterations {
+		if iter == nil {
+			continue
+		}
+		check.Info = iter
+		if check.isTerminatingList(s.Body.List, "") {
+			*proof = append(*proof, logosReturnStep{info: outerInfo, stmt: s, iteration: i})
+			return true
+		}
+		*proof = (*proof)[:start]
 	}
 	return false
 }

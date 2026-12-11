@@ -96,8 +96,9 @@ func Describe(u U) string {
 		return "got B"
 	case nil:
 		return "got nil"
+	default:
+		panic("not a member of U")
 	}
-	return "unreachable"
 }
 
 func Choose(u U) string {

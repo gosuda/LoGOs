@@ -1,0 +1,196 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1272/bin/go
+
+cd authored
+logos run .
+logos eject -o ../authored-go
+cd ../authored-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+
+cd ../folded
+logos run .
+logos eject -o ../folded-go
+cd ../folded-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+
+cd ../dropped
+logos run .
+logos eject -o ../dropped-go
+cd ../dropped-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+
+cd ../cleanup
+logos run .
+stdout '^1 2 3 4 5 7$'
+stdout '^3$'
+stdout '^4$'
+cp stdout $WORK/cleanup.txt
+logos eject -o ../cleanup-go
+cd ../cleanup-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/cleanup.txt
+
+-- authored/go.mod --
+module example.com/authored
+
+go 1.27
+-- authored/main.lgo --
+package main
+
+type U interface{ int | string }
+
+func run(x U, calls *int) int {
+	switch x.(type) {
+	case int:
+		scope defer func() { (*calls)++ }()
+		panic("authored")
+	case string, nil:
+		return 2
+	}
+}
+
+func main() {
+	var calls int
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		run(1, &calls)
+	}()
+	if got != "authored" || calls != 1 {
+		panic("authored panic did not run its cleanup exactly once")
+	}
+	if run("s", &calls) != 2 || calls != 1 {
+		panic("return ran an unarmed cleanup")
+	}
+}
+-- folded/go.mod --
+module example.com/folded
+
+go 1.27
+-- folded/main.lgo --
+package main
+
+type U interface{ int | string }
+
+func run(x U, calls *int) int {
+	scope defer func() { (*calls)++ }()
+	const if true {
+		switch x.(type) {
+		case int:
+			return 1
+		case string:
+			panic("selected")
+		case nil:
+			return 0
+		}
+	}
+}
+
+func main() {
+	var calls int
+	if run(1, &calls) != 1 || calls != 1 {
+		panic("selected return did not run cleanup exactly once")
+	}
+	var got any
+	func() {
+		defer func() { got = recover() }()
+		run("s", &calls)
+	}()
+	if got != "selected" || calls != 2 {
+		panic("selected panic did not run cleanup exactly once")
+	}
+	if run(nil, &calls) != 0 || calls != 3 {
+		panic("nil return did not run cleanup exactly once")
+	}
+}
+-- dropped/go.mod --
+module example.com/dropped
+
+go 1.27
+-- dropped/main.lgo --
+package main
+
+type U interface{ int | string }
+
+func run(x U) int {
+	switch v := x.(type) {
+	case int, string, nil:
+		return 1
+	case U:
+		_ = v
+		return 2
+	default:
+		_ = v
+		panic("not a member of U")
+	}
+}
+
+func main() {
+	if run(1) != 1 || run("s") != 1 || run(nil) != 1 {
+		panic("pruning an overlapping case changed the selected arm")
+	}
+}
+-- cleanup/go.mod --
+module example.org/cleanup
+
+go 1.27
+-- cleanup/main.lgo --
+package main
+
+import "fmt"
+
+type Value interface{ int | string }
+
+func loop(x Value, n *int) int {
+	switch x.(type) {
+	case int:
+		scope defer func() { (*n)++ }()
+		for { return 1 }
+	case string, nil:
+		return 2
+	}
+}
+
+func selected(x Value, n *int) int {
+	switch x.(type) {
+	case int:
+		scope defer func() { (*n)++ }()
+		select { default: return 3 }
+	case string, nil:
+		return 4
+	}
+}
+
+func inner(x Value, n *int) int {
+	switch x.(type) {
+	case int:
+		scope defer func() { (*n)++ }()
+		switch x.(type) {
+		case int:
+			return 5
+		default:
+			return 6
+		}
+	case string, nil:
+		return 7
+	}
+}
+
+func breaks(n *int) int {
+	{
+		scope defer func() { (*n)++ }()
+	Done:
+		for {
+			select { default: break Done }
+		}
+	}
+	return *n
+}
+
+func main() {
+	var n int
+	fmt.Println(loop(1, &n), loop(nil, &n), selected(1, &n), selected("s", &n), inner(1, &n), inner(nil, &n))
+	fmt.Println(n)
+	fmt.Println(breaks(&n))
+}

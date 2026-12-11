@@ -1,0 +1,23 @@
+// errorcheck
+
+package main
+
+import "fmt"
+
+type IS = interface{ int | string }
+type U interface{ int | string | bool }
+
+func value(x U) int {
+	switch x.(type) {
+	case IS:
+		return 1
+	case bool:
+		return 2
+	case nil:
+		return 3
+	}
+} // ERROR "missing return"
+
+func main() {
+	fmt.Println(value(1), value(true), value(nil))
+}

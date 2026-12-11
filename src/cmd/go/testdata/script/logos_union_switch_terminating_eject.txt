@@ -1,0 +1,321 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Closed-union type switches whose arms all terminate (SPEC T-203.1,
+# T-205) lower to a Go form that is itself terminating: the lowering adds
+# a default arm that panics, so a value outside the union that a Go caller
+# passes across the interop boundary never falls through to a silent zero
+# return. The issue program runs natively and, after eject, builds and
+# runs under upstream Go with the same stdout; a Go caller passing a
+# non-member panics identically on both sides of the boundary.
+#
+# The same round trip covers the lowering hazards: a last clause that
+# shares its line with the closing brace still gets a statement boundary
+# before the generated default; the generated panic cannot resolve to a
+# user-declared panic; a resultless switch and a switch with a reachable
+# fallback keep their existing behavior; and a switch in the terminating
+# const-for expansion receives the default when needed to terminate.
+
+cd w
+logos run ./cmd
+cp stdout $WORK/native-members.txt
+stdout '^sqlite pg mysql mssql$'
+stdout '^sqlite pg$'
+stdout '^sqlite mssql$'
+stdout '^sqlite mssql$'
+stdout '^sqlite mssql$'
+stdout '^sqlite mssql$'
+
+logos eject -o ../ejected
+
+# Native Go callers (separate module, go.work) pass a non-member across
+# the boundary; every lowered switch panics on its default arm.
+cd ../nw
+logos run .
+stdout '^all panicked as specified$'
+
+# The ejected module builds and runs under upstream Go with the same
+# stdout as the native run.
+cd ../ejected
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run ./cmd
+cmp stdout $WORK/native-members.txt
+
+# The same non-member calls against the ejected Go form panic
+# identically.
+cd ../eq
+exec env -u GOROOT $UPROOT1272/bin/go run .
+stdout '^all panicked as specified$'
+
+-- w/go.mod --
+module example.com/w
+
+go 1.27
+
+-- w/dialect/dialect.lgo --
+package dialect
+
+import "comptime"
+
+type SQLite struct{}
+type Postgres struct{}
+type MySQL struct{}
+type MSSQL struct{}
+
+// Dialect is a closed union of the four drivers.
+type Dialect interface {
+	SQLite | Postgres | MySQL | MSSQL
+}
+
+// Name switches over every member and nil; every arm terminates.
+func Name(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		panic("nil dialect")
+	}
+}
+
+// NameNarrowed proves d non-nil before switching, so the nil arm is
+// excused; the switch is still exhaustive and every arm terminates.
+func NameNarrowed(d Dialect?) string {
+	if d == nil {
+		return "nil"
+	}
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	}
+}
+
+// OneLine ends its last clause on the same line as the closing brace.
+// The generated default still starts on its own statement boundary.
+func OneLine(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil" }
+}
+
+// Shadowed declares a parameter named panic. The generated default must
+// not resolve to it.
+func Shadowed(panic int, d Dialect) string {
+	_ = panic
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil"
+	}
+}
+
+// Sink is resultless, so the switch does not need a generated default.
+func Sink(d Dialect) {
+	switch d.(type) {
+	case SQLite:
+		return
+	case Postgres:
+		return
+	case MySQL:
+		return
+	case MSSQL:
+		return
+	case nil:
+		return
+	}
+}
+
+// NameOrFallback retains the fallback for an unmatched Go caller.
+func NameOrFallback(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+type Row struct {
+	A int
+	B string
+}
+
+// ConstName ends a terminating const for with an exhaustive switch. Every
+// unrolled copy carries the default arm.
+func ConstName(d Dialect) string {
+	const for _, f := range comptime.Fields[Row]() {
+		_ = f.Name
+		switch d.(type) {
+		case SQLite:
+			return "sqlite"
+		case Postgres:
+			return "pg"
+		case MySQL:
+			return "mysql"
+		case MSSQL:
+			return "mssql"
+		case nil:
+			return "nil"
+		}
+	}
+}
+
+-- w/cmd/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/w/dialect"
+)
+
+func main() {
+	fmt.Println(dialect.Name(dialect.SQLite{}), dialect.Name(dialect.Postgres{}), dialect.Name(dialect.MySQL{}), dialect.Name(dialect.MSSQL{}))
+	fmt.Println(dialect.NameNarrowed(dialect.SQLite{}), dialect.NameNarrowed(dialect.Postgres{}))
+	fmt.Println(dialect.OneLine(dialect.SQLite{}), dialect.OneLine(dialect.MSSQL{}))
+	fmt.Println(dialect.Shadowed(0, dialect.SQLite{}), dialect.Shadowed(0, dialect.MSSQL{}))
+	dialect.Sink(dialect.SQLite{})
+	dialect.Sink(dialect.MSSQL{})
+	fmt.Println(dialect.NameOrFallback(dialect.SQLite{}), dialect.NameOrFallback(dialect.MSSQL{}))
+	fmt.Println(dialect.ConstName(dialect.SQLite{}), dialect.ConstName(dialect.MSSQL{}))
+}
+
+-- nw/go.mod --
+module example.com/nw
+
+go 1.27
+
+-- nw/go.work --
+go 1.27
+
+use (
+	./
+	../w
+)
+
+-- nw/main.go --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"example.com/w/dialect"
+)
+
+// N is not a member of dialect.Dialect but satisfies its (empty)
+// method set, so the Go side accepts it; the union switch must panic
+// rather than return a zero value.
+type N struct{}
+
+func mustPanic(name string, f func()) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			panic(name + ": no panic")
+		}
+		if s := fmt.Sprint(r); !strings.Contains(s, "matched no union member") {
+			panic(name + ": wrong panic: " + s)
+		}
+	}()
+	f()
+}
+
+func main() {
+	mustPanic("name", func() { println(dialect.Name(N{})) })
+	mustPanic("oneline", func() { println(dialect.OneLine(N{})) })
+	mustPanic("shadowed", func() { println(dialect.Shadowed(0, N{})) })
+	dialect.Sink(N{})
+	if dialect.NameOrFallback(N{}) != "fallback" {
+		panic("unmatched value did not reach fallback")
+	}
+	mustPanic("const", func() { println(dialect.ConstName(N{})) })
+	fmt.Println("all panicked as specified")
+}
+
+-- eq/go.mod --
+module example.com/eq
+
+go 1.27
+
+-- eq/go.work --
+go 1.27
+
+use (
+	.
+	../ejected
+)
+
+-- eq/main.go --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"example.com/w/dialect"
+)
+
+// N is not a member of dialect.Dialect but satisfies its (empty)
+// method set, so the Go side accepts it; the union switch must panic
+// rather than return a zero value.
+type N struct{}
+
+func mustPanic(name string, f func()) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			panic(name + ": no panic")
+		}
+		if s := fmt.Sprint(r); !strings.Contains(s, "matched no union member") {
+			panic(name + ": wrong panic: " + s)
+		}
+	}()
+	f()
+}
+
+func main() {
+	mustPanic("name", func() { println(dialect.Name(N{})) })
+	mustPanic("oneline", func() { println(dialect.OneLine(N{})) })
+	mustPanic("shadowed", func() { println(dialect.Shadowed(0, N{})) })
+	dialect.Sink(N{})
+	if dialect.NameOrFallback(N{}) != "fallback" {
+		panic("unmatched value did not reach fallback")
+	}
+	mustPanic("const", func() { println(dialect.ConstName(N{})) })
+	fmt.Println("all panicked as specified")
+}

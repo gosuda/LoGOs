@@ -31,9 +31,14 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 
 	case *syntax.ExprStmt:
 		// calling the predeclared (possibly parenthesized) panic() function is terminating
-		if call, ok := syntax.Unparen(s.X).(*syntax.CallExpr); ok && check.isPanic[call] {
-			return true
+		call, ok := syntax.Unparen(s.X).(*syntax.CallExpr)
+		if !ok {
+			return false
 		}
+		if check.conf.Logos {
+			return check.Info.LogosPanicCalls[call]
+		}
+		return check.isPanic[call]
 
 	case *syntax.ReturnStmt:
 		return true
@@ -54,7 +59,14 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 		}
 
 	case *syntax.SwitchStmt:
-		return check.isTerminatingSwitch(s.Body, label)
+		if check.logosReturnProof == nil || !check.Info.logosExhaustiveUnion[s] {
+			return check.isTerminatingSwitch(s.Body, label)
+		}
+		if !check.isTerminatingSwitchCases(s.Body, label) {
+			return false
+		}
+		*check.logosReturnProof = append(*check.logosReturnProof, logosReturnStep{info: check.Info, stmt: s})
+		return true
 
 	case *syntax.ConstIfStmt:
 		return check.logosTerminatingConstIf(s) // logos M7-S1 hook.
@@ -63,7 +75,13 @@ func (check *Checker) isTerminating(s syntax.Stmt, label string) bool {
 		return check.logosTerminatingConstSwitch(s) // logos M7-S4 hook.
 
 	case *syntax.GroupStmt:
-		return check.logosTerminatingGroup(s) // logos M8-S2 hook.
+		if !check.logosTerminatingGroup(s) {
+			return false
+		}
+		if check.logosReturnProof != nil {
+			*check.logosReturnProof = append(*check.logosReturnProof, logosReturnStep{info: check.Info, stmt: s})
+		}
+		return true
 
 	case *syntax.GroupChild:
 		// A group child is a separate function body and cannot terminate the
@@ -111,16 +129,21 @@ func (check *Checker) isTerminatingList(list []syntax.Stmt, label string) bool {
 }
 
 func (check *Checker) isTerminatingSwitch(body []*syntax.CaseClause, label string) bool {
-	hasDefault := false
 	for _, cc := range body {
 		if cc.Cases == nil {
-			hasDefault = true
+			return check.isTerminatingSwitchCases(body, label)
 		}
+	}
+	return false
+}
+
+func (check *Checker) isTerminatingSwitchCases(body []*syntax.CaseClause, label string) bool {
+	for _, cc := range body {
 		if !check.isTerminatingList(cc.Body, "") || check.hasBreakList(cc.Body, label, true) {
 			return false
 		}
 	}
-	return hasDefault
+	return true
 }
 
 // TODO(gri) For nested breakable statements, the current implementation of hasBreak

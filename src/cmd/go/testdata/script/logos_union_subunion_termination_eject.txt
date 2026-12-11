@@ -1,0 +1,176 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1272/bin/go
+
+cd qualified
+! logos build .
+stderr 'main\.lgo:11:1: missing return'
+! logos eject -o ../qualified-go
+stderr 'main\.lgo:11:1: missing return'
+
+cd ../member
+logos run .
+stdout '^1 2 3$'
+cp stdout $WORK/native.txt
+logos eject -o ../member-go
+cd ../member-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+
+cd ../fixed
+logos run .
+stdout '^1 2 2$'
+stdout '^3 4 4$'
+stdout '^5 6 0$'
+stdout '^7 8 8$'
+stdout '^9 10 0$'
+cp stdout $WORK/fixed.txt
+logos eject -o ../fixed-go
+cd ../fixed-go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/fixed.txt
+
+-- qualified/go.mod --
+module example.com/testcase
+
+go 1.27
+
+-- qualified/main.lgo --
+package main
+import "fmt"
+import "example.com/testcase/aliaspkg"
+type U interface{ int | string | bool }
+func value(x U) int {
+ switch x.(type) {
+ case aliaspkg.Q: return 1
+ case bool: return 2
+ case nil: return 3
+ }
+}
+func main() { fmt.Println(value(1), value(true), value(nil)) }
+
+-- qualified/aliaspkg/alias.lgo --
+package aliaspkg
+
+type IS interface{ int | string }
+type Q = IS
+
+-- member/go.mod --
+module example.com/member
+
+go 1.27
+
+-- member/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type U interface{ int | string | bool }
+type I = int
+type J = I
+type B[T any] = bool
+
+func value[T any](x U) int {
+	const _ = comptime.SizeOf[T]()
+	switch x.(type) {
+	case J, string:
+		return 1
+	case B[int]:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func main() {
+	fmt.Println(value[int](1), value[int](true), value[int](nil))
+}
+-- fixed/go.mod --
+module example.org/members
+
+go 1.27
+-- fixed/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"time"
+)
+
+type Value interface{ time.Duration | int | string }
+type Plain interface{ int | string }
+type Array interface{ [1]int | string }
+
+func qualified[T any](v Value) int {
+	const _ = comptime.SizeOf[T]()
+	switch v.(type) {
+	case time.Duration:
+		return 1
+	case int, string, nil:
+		return 2
+	}
+}
+
+func local[T any](v Plain) int {
+	const _ = comptime.SizeOf[T]()
+	type I = int
+	type J = I
+	switch v.(type) {
+	case J:
+		return 3
+	case string, nil:
+		return 4
+	}
+}
+
+func branch[T any](x Plain) int {
+	const if comptime.IsStruct[T]() {
+		var y Plain = x
+		switch y.(type) {
+		case int:
+			return 5
+		case string, nil:
+			return 6
+		}
+	} else {
+		return 0
+	}
+}
+
+func bound[T any](x Array) int {
+	const _ = comptime.SizeOf[T]()
+	const N = 1
+	type A = [N]int
+	switch x.(type) {
+	case A:
+		return 7
+	case string, nil:
+		return 8
+	}
+}
+
+func inferred[T any](x T) int {
+	const if !comptime.IsStruct[T]() {
+		y := Plain(x)
+		switch y.(type) {
+		case int:
+			return 9
+		case string, nil:
+			return 10
+		}
+	} else {
+		return 0
+	}
+}
+
+func main() {
+	fmt.Println(qualified[int](time.Duration(1)), qualified[int](1), qualified[int](nil))
+	fmt.Println(local[string](1), local[string]("s"), local[string](nil))
+	fmt.Println(branch[struct{}](1), branch[struct{}](nil), branch[int](1))
+	fmt.Println(bound[int]([1]int{}), bound[int]("s"), bound[int](nil))
+	fmt.Println(inferred[int](1), inferred[string]("s"), inferred[struct{}](struct{}{}))
+}

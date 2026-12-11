@@ -1,0 +1,124 @@
+// run
+
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type SQLite struct{}
+type Postgres struct{}
+type MySQL struct{}
+type MSSQL struct{}
+
+type Dialect interface{ SQLite | Postgres | MySQL | MSSQL }
+
+func Name(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		panic("nil dialect")
+	}
+}
+
+func OneLine(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil" }
+}
+
+func Shadowed(panic int, d Dialect) string {
+	_ = panic
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil"
+	}
+}
+
+func Sink(d Dialect) {
+	switch d.(type) {
+	case SQLite:
+		return
+	case Postgres:
+		return
+	case MySQL:
+		return
+	case MSSQL:
+		return
+	case nil:
+		return
+	}
+}
+
+func NameOrFallback(d Dialect) string {
+	switch d.(type) {
+	case SQLite:
+		return "sqlite"
+	case Postgres:
+		return "pg"
+	case MySQL:
+		return "mysql"
+	case MSSQL:
+		return "mssql"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+type Row struct {
+	A int
+	B string
+}
+
+func ConstName(d Dialect) string {
+	const for _, f := range comptime.Fields[Row]() {
+		_ = f.Name
+		switch d.(type) {
+		case SQLite:
+			return "sqlite"
+		case Postgres:
+			return "pg"
+		case MySQL:
+			return "mysql"
+		case MSSQL:
+			return "mssql"
+		case nil:
+			return "nil"
+		}
+	}
+}
+
+func main() {
+	fmt.Println(Name(SQLite{}), Name(Postgres{}), Name(MySQL{}), Name(MSSQL{}))
+	fmt.Println(OneLine(SQLite{}), OneLine(MSSQL{}))
+	fmt.Println(Shadowed(0, SQLite{}), Shadowed(0, MSSQL{}))
+	Sink(SQLite{})
+	Sink(MSSQL{})
+	fmt.Println(NameOrFallback(SQLite{}), NameOrFallback(MSSQL{}))
+	fmt.Println(ConstName(SQLite{}), ConstName(MSSQL{}))
+}

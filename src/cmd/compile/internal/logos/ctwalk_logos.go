@@ -6,6 +6,7 @@ package logos
 
 import (
 	"fmt"
+	"path/filepath"
 	"strconv"
 
 	"cmd/compile/internal/syntax"
@@ -462,6 +463,12 @@ func (w ctWalker) switchStmt(s *syntax.SwitchStmt) []syntax.Stmt {
 	cases := w.ctChainCases(s, w.expressions(&s.Tag))
 	for _, clause := range s.Body {
 		clause.Body = w.scopeSyntaxList(clause, clause.Body, w.stmts)
+	}
+	if w.fl.pkg.info.LogosUnionTerminating[s] {
+		pos := s.Pos()
+		fn := w.fl.ctPkgSelector(s.Rbrace, rtImportPath, "UnionNonMember")
+		msg := unionNonMemberMessage(filepath.Base(pos.FileBase().Filename()), pos.Line())
+		s.Body = append(s.Body, unionDefaultClause(s.Rbrace, fn, msg))
 	}
 	return append(pre, cases...)
 }

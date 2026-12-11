@@ -1373,7 +1373,7 @@ func (check *Checker) logosCtCheckBody(origin *Func, sig *Signature, targs []Typ
 	check.closeScope()
 	check.scope = savedScope
 	check.usage(bodyScope)
-	if bodySig.results.Len() > 0 && !check.logosGeneratorSig(&bodySig) && !check.isTerminating(fdecl.Body, "") {
+	if bodySig.results.Len() > 0 && !check.logosGeneratorSig(&bodySig) && !check.isTerminatingResultBody(fdecl.Body) {
 		pos := fdecl.Body.Rbrace
 		if n := len(check.logosCtPos); n > 0 {
 			pos = check.logosCtPos[n-1]
@@ -1395,6 +1395,7 @@ func substTupleVars(check *Checker, t *Tuple, smap substMap) []*Var {
 		}
 		sub := check.subst(v.Pos(), v.Type(), smap, nil, check.context())
 		concrete := newVar(v.Kind(), v.Pos(), v.Pkg(), v.Name(), sub)
+		concrete.origin = v.Origin()
 		check.logosCtKeepType(concrete, v.Type())
 		out = append(out, concrete)
 	}
