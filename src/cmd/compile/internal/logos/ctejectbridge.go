@@ -22,10 +22,11 @@ func (p *ctEjectPrinter) rejectImport(pos syntax.Pos, path string) {
 }
 
 type ctEjectCallee struct {
-	fn    *types2.Func
-	name  string
-	sig   *types2.Signature
-	targs *types2.TypeList
+	fn           *types2.Func
+	name         string
+	sig          *types2.Signature
+	targs        *types2.TypeList
+	instanceArgs []types2.Type
 }
 
 func (p *ctEjectPrinter) bridgeExpr(expr syntax.Expr, facts *types2.Info) string {
@@ -103,10 +104,15 @@ func (p *ctEjectPrinter) emitBridge(owner *types2.Package, callee ctEjectCallee)
 	if q := qualify(callee.fn.Pkg()); q != "" {
 		target = q + "." + target
 	}
+	decls, ok := ctEjectBridgeDeclarations(p.origin, callee)
+	if !ok {
+		p.rejectImport(p.origin.Pos(), callee.fn.Pkg().Path())
+		return ""
+	}
 	if callee.targs.Len() != 0 {
-		var args []string
-		for i := range callee.targs.Len() {
-			args = append(args, types2.TypeString(callee.targs.At(i), qualify))
+		args := make([]string, callee.targs.Len())
+		for i := range args {
+			args[i] = types2.TypeString(callee.targs.At(i), qualify)
 		}
 		target += "[" + strings.Join(args, ", ") + "]"
 	}
@@ -121,16 +127,27 @@ func (p *ctEjectPrinter) emitBridge(owner *types2.Package, callee ctEjectCallee)
 		name = fmt.Sprintf("%s_%d", stem, i)
 	}
 	source := fmt.Sprintf("package %s\nfunc %s() %s { return %s }\n", owner.Name(), name, signature, target)
-	if !emitOwnedSource(owner.Path(), owner.Name(), "", source, ctEjectBridgeDeclarations(p.origin, callee.fn)) {
+	if !emitOwnedSource(owner.Path(), owner.Name(), "", source, decls) {
 		p.rejectImport(p.origin.Pos(), callee.fn.Pkg().Path())
 		return ""
 	}
 	return p.alias(owner) + "." + name + "()"
 }
 
-func ctEjectBridgeDeclarations(fns ...*types2.Func) []logosowned.Declaration {
+func ctEjectBridgeDeclarations(origin *types2.Func, callee ctEjectCallee) ([]logosowned.Declaration, bool) {
 	var decls []logosowned.Declaration
-	for _, fn := range fns {
+	seen := make(map[types2.Type]bool)
+	for i := range callee.targs.Len() {
+		if !ownedCollectTypeDecls(callee.targs.At(i), seen, &decls) {
+			return nil, false
+		}
+	}
+	for _, arg := range callee.instanceArgs {
+		if !ownedCollectTypeDecls(arg, seen, &decls) {
+			return nil, false
+		}
+	}
+	for _, fn := range []*types2.Func{origin, callee.fn} {
 		base := fn.Pos().FileBase()
 		if base == nil {
 			continue
@@ -139,5 +156,5 @@ func ctEjectBridgeDeclarations(fns ...*types2.Func) []logosowned.Declaration {
 			decls = append(decls, logosowned.Declaration{Owner: fn.Pkg().Path(), File: file})
 		}
 	}
-	return decls
+	return decls, true
 }

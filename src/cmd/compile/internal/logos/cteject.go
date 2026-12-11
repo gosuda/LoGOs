@@ -1104,7 +1104,13 @@ func (p *ctEjectPrinter) instName(id string) (string, bool) {
 	if owner := p.owners[id]; owner != nil {
 		if child := p.records[id]; child != nil && !p.directReference(owner, child.Origin.Exported()) {
 			if child.Origin.Signature().Recv() == nil {
-				if bridge := p.bridgeFunction(ctEjectCallee{fn: child.Origin, name: name, sig: child.Sig}); bridge != "" {
+				callee := ctEjectCallee{
+					fn:           child.Origin,
+					name:         name,
+					sig:          child.Sig,
+					instanceArgs: child.Targs,
+				}
+				if bridge := p.bridgeFunction(callee); bridge != "" {
 					return bridge, true
 				}
 			}
