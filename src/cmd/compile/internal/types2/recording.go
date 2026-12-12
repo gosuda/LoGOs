@@ -185,6 +185,11 @@ func (check *Checker) recordSelection(x *syntax.SelectorExpr, kind SelectionKind
 	check.recordUse(x.Sel, obj)
 	if m := check.Selections; m != nil {
 		m[x] = &Selection{kind, recv, obj, index, indirect}
+	} else if check.conf.Logos && (kind == MethodVal || kind == MethodExpr) {
+		if check.logosLiteralMethods == nil {
+			check.logosLiteralMethods = make(map[*syntax.SelectorExpr]*Selection)
+		}
+		check.logosLiteralMethods[x] = &Selection{kind: kind, obj: obj}
 	}
 }
 

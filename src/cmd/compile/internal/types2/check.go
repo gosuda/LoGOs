@@ -179,6 +179,7 @@ type Checker struct {
 	logosGroup          []logosGroupFrame               // logos M8-S2 hook: lexical go-group nesting per function.
 	logosFieldVars      map[*Var]*LogosConstFor         // logos M7-S2 hook: const-for field variables.
 	logosIndexVars      map[*Var]bool
+	logosLiteralMethods map[*syntax.SelectorExpr]*Selection
 	logosRegionLit      map[*syntax.FuncLit]bool       // logos M18-S7 hook: literals capturing a region value.
 	logosRegionVar      map[*Var]bool                  // logos M18-S7 hook: locals holding such literals.
 	logosFieldPend      map[*syntax.Name]*Var          // logos M7-S2 hook: bare field-variable uses awaiting consumption.
@@ -490,10 +491,6 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	}
 
 	if check.conf.Logos {
-		if check.Selections == nil {
-			check.Selections = make(map[*syntax.SelectorExpr]*Selection)
-			defer func() { check.Selections = nil }()
-		}
 		check.Info.LogosImporter = check.conf.Importer // logos M7-S3 hook: comptime copies open the packages their text names.
 		check.Info.LogosContext = check.context()      // logos M7-S3 hook: comptime copies share the canonical instance context.
 	}

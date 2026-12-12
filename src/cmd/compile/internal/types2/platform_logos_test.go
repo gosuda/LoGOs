@@ -74,6 +74,57 @@ func TestLogosGoMethodWithoutSelections(t *testing.T) {
 	}
 }
 
+func TestLogosGoInterfaceWithoutSelections(t *testing.T) {
+	dep := mustParse(`package g; type Sink interface { Put(*int) }`)
+	g, err := new(Config).Check("example.org/g", []*syntax.File{dep}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, info := range []*Info{nil, {}} {
+		files, errs := parseFiles(t, []string{"call.lgo"}, [][]byte{[]byte(`package p
+import "example.org/g"
+type S struct{}
+func (S) Put(p *int) { println(*p) }
+func send(h g.Sink, p *int?) { h.Put(p) }
+func run() { send(S{}, nil) }`)}, syntax.LogosMode)
+		if len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		conf := Config{Logos: true, Importer: testImporter{"example.org/g": g}}
+		if _, err := conf.Check("p", files, info); err == nil || !strings.Contains(err.Error(), "nil_deref_unproven") {
+			t.Errorf("unproven optional in interface call (nil Info: %t): %v", info == nil, err)
+		}
+	}
+}
+
+func TestLogosGoFieldBailout(t *testing.T) {
+	dep := mustParse(`package g; type Box struct { N int }; var Nil *int`)
+	g, err := new(Config).Check("example.org/g", []*syntax.File{dep}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, errs := parseFiles(t, []string{"bad.lgo", "store.lgo"}, [][]byte{
+		[]byte(`package p; import "example.org/g"; func bad() { var b g.Box; b.N = "bad" }`),
+		[]byte(`package p; import "example.org/g"; var p *int = g.Nil`),
+	}, syntax.LogosMode)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	conf := Config{Logos: true, Importer: testImporter{"example.org/g": g}}
+	info := new(Info)
+	check := NewChecker(&conf, NewPackage("p", "p"), info)
+	if err := check.Files(files[:1]); err == nil || !strings.Contains(err.Error(), "as int value in assignment") {
+		t.Fatalf("first field assignment: %v", err)
+	}
+	if err := check.Files(files[1:]); err != nil {
+		t.Fatal(err)
+	}
+	store := files[1].DeclList[1].(*syntax.VarDecl).Values
+	if site, ok := info.LogosChecks[store]; !ok || !Identical(site.Target, NewPointer(Typ[Int])) {
+		t.Errorf("missing non-nil *int store check after failed field assignment: %v", site)
+	}
+}
+
 func TestLogosGoCallBailout(t *testing.T) {
 	dep := mustParse(`package g; var Nil *int; func Pick[T any](v T, n int) {}`)
 	g, err := new(Config).Check("example.org/g", []*syntax.File{dep}, nil)

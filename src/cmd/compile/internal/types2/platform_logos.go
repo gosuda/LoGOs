@@ -251,17 +251,23 @@ type assignmentSlot struct {
 }
 
 func (check *Checker) logosGoPointerParam(call *syntax.CallExpr, i int) bool {
-	fn := check.logosFuncOfExpr(call.Fun)
+	selector := logosCallSelector(call.Fun)
+	sel := check.Selections[selector]
+	if sel == nil {
+		sel = check.logosLiteralMethods[selector]
+	}
+	var fn *Func
+	if sel != nil {
+		fn, _ = sel.Obj().(*Func)
+	} else {
+		fn = check.logosFuncOfExpr(call.Fun)
+	}
 	if fn == nil || !check.logosIsGoPkg(fn.Pkg()) {
 		return false
 	}
 	sig := fn.Origin().Signature()
 	if recv := sig.Recv(); recv != nil {
-		if IsInterface(recv.Type()) {
-			return false
-		}
-		sel := check.Selections[logosCallSelector(call.Fun)]
-		if sel == nil {
+		if sel == nil || IsInterface(recv.Type()) {
 			return false
 		}
 		if sel.Kind() == MethodExpr {
