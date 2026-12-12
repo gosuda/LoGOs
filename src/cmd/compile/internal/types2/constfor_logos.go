@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
 	. "internal/types/errors"
+	"maps"
 	"reflect"
 	"slices"
 )
@@ -28,6 +29,8 @@ type LogosConstFor struct {
 	// Iterations holds the reachable iterations, indexed by field
 	// declaration index; nil for skipped fields.
 	Iterations []*Info
+	// The last retained iteration supplies the result-body proof.
+	ReturnIteration bool
 	// pending is the type an unbound f.Type of this loop names; see
 	// pendingType.
 	pending *Named
@@ -45,18 +48,26 @@ func (info *LogosConstFor) pendingType() *Named {
 	return info.pending
 }
 
+type logosIterationEntry struct {
+	facts        logosFacts
+	caseBindings map[*Var]syntax.Pos
+	tainted      map[syntax.Pos]bool
+}
+
 type LogosCopyContext struct {
-	Scope     *Scope
-	Sig       *Signature
-	Version   string
-	Disqual   []LogosNarrowFrame
-	SourcePos func(syntax.Pos) syntax.Pos
-	Aliases   map[*Package]string
-	MaxSteps  int
-	NodeLimit int
-	Importer  Importer
-	Context   *Context
-	Bind      LogosTypeBindings
+	Scope      *Scope
+	Sig        *Signature
+	Iteration  *Info
+	ReturnTail bool
+	Version    string
+	Disqual    []LogosNarrowFrame
+	SourcePos  func(syntax.Pos) syntax.Pos
+	Aliases    map[*Package]string
+	MaxSteps   int
+	NodeLimit  int
+	Importer   Importer
+	Context    *Context
+	Bind       LogosTypeBindings
 }
 
 func (ctx LogosCopyContext) logosCopyChecker(pkg *Package, info *Info) *Checker {
@@ -130,8 +141,21 @@ func LogosCheckCopy(pkg *Package, info *Info, ctx LogosCopyContext, blocks []*sy
 		return
 	}
 	mc := ctx.logosCopyChecker(pkg, info)
+	if ctx.Iteration != nil && ctx.Iteration.logosIterationEntry != nil {
+		entry := ctx.Iteration.logosIterationEntry
+		mc.logosNarrow = maps.Clone(entry.facts)
+		mc.logosTainted = entry.tainted
+		for v := range entry.facts {
+			if pos, ok := entry.caseBindings[v]; ok {
+				mc.logosRecordCaseBinding(v, pos)
+			}
+		}
+	}
 	for _, b := range blocks {
 		mc.stmt(0, b)
+	}
+	if ctx.ReturnTail && len(blocks) != 0 {
+		mc.isTerminatingResultBody(blocks[len(blocks)-1])
 	}
 	mc.logosCopyFinish()
 }
@@ -375,6 +399,13 @@ func (check *Checker) logosConstForConcrete(s *syntax.ConstForStmt, info *LogosC
 		savedInfo, savedUntyped := check.Info, check.untyped
 		savedTypeOf, savedDeferred := check.logosTypeOfFact, check.logosTypeOfDeferred
 		check.Info = logosIsolatedInfo(savedInfo)
+		if !terminated && len(check.logosNarrow) != 0 {
+			check.Info.logosIterationEntry = &logosIterationEntry{
+				facts:        check.logosSnapshot(),
+				caseBindings: check.logosCaseBindings,
+				tainted:      check.logosTainted,
+			}
+		}
 		if check.logosDeclInfo == nil {
 			check.logosDeclInfo = savedInfo
 		}
@@ -818,6 +849,24 @@ func (check *Checker) logosTerminatingConstFor(s *syntax.ConstForStmt) bool {
 		if term {
 			return true
 		}
+	}
+	proof := check.logosReturnProof
+	if proof == nil {
+		return false
+	}
+	outerInfo := check.Info
+	defer func() { check.Info = outerInfo }()
+	start := len(*proof)
+	for i, iter := range info.Iterations {
+		if iter == nil {
+			continue
+		}
+		check.Info = iter
+		if check.isTerminatingList(s.Body.List, "") {
+			*proof = append(*proof, logosReturnStep{info: outerInfo, stmt: s, iteration: i})
+			return true
+		}
+		*proof = (*proof)[:start]
 	}
 	return false
 }

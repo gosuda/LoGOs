@@ -593,7 +593,7 @@ func (check *Checker) logosChainBlock(lam *syntax.LambdaExpr, scope *Scope, elem
 		for _, op := range collected {
 			check.assignment(op, Typ[Bool], "return statement")
 		}
-		if !check.isTerminating(block, "") {
+		if !check.isTerminatingResultBody(block) {
 			check.error(block.Rbrace, MissingReturn, "missing return")
 			return nil, false, false
 		}
@@ -625,7 +625,7 @@ func (check *Checker) logosChainBlock(lam *syntax.LambdaExpr, scope *Scope, elem
 	if mismatch {
 		return nil, false, false
 	}
-	if !check.isTerminating(block, "") {
+	if !check.isTerminatingResultBody(block) {
 		check.error(block.Rbrace, MissingReturn, "missing return")
 		return nil, false, false
 	}

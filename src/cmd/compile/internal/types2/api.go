@@ -369,8 +369,12 @@ type Info struct {
 	LogosFieldDefaults map[*Struct][]LogosFieldDefault // logos M6-S3 hook: struct field defaults.
 	LogosStaticJSON    map[*Named]bool
 
-	LogosGroupTerminating map[*syntax.GroupStmt]bool // logos hook: `go group` statements whose block ends in a terminating statement, so the lowering emits no join after it.
-	LogosGroupNested      map[*syntax.GroupStmt]bool // logos hook: `go group` statements nested inside another group body, submitted as children, never terminating the enclosing body.
+	LogosGroupTerminating  map[*syntax.GroupStmt]bool  // logos hook: `go group` statements whose block ends in a terminating statement, so the lowering emits no join after it.
+	LogosGroupNested       map[*syntax.GroupStmt]bool  // logos hook: `go group` statements nested inside another group body, submitted as children, never terminating the enclosing body.
+	LogosUnionTerminating  map[*syntax.SwitchStmt]bool // Switches that require a synthesized default to prove a result body terminates.
+	logosExhaustiveUnion   map[*syntax.SwitchStmt]bool
+	logosUnionOperandTypes map[syntax.Pos]Type
+	LogosPanicCalls        map[*syntax.CallExpr]bool // Checked calls to the predeclared panic.
 
 	LogosConstSlices map[syntax.Expr]bool  // logos M5-S1 hook: slice expressions over const views with non-constant bounds, for the lowering-time runtime check.
 	LogosPropDecls   []*LogosPropDecl      // logos M4-S2 hook: asserted property interfaces per declaring struct.
@@ -409,6 +413,7 @@ type Info struct {
 	LogosImporter              Importer                                        // logos M7-S3 hook: the importer of the check, for comptime copies that name packages the checked files do not import.
 	LogosContext               *Context                                        // logos M7-S3 hook: the canonical context of the check, for comptime copies to share instance identity.
 	LogosCTFEMaxSteps          int                                             // logos M5-S2 hook: step limit for CTFE and copy checkers.
+	logosIterationEntry        *logosIterationEntry
 
 	LogosPlatformRets     map[syntax.Pos][]LogosPlatformRet // logos M9-S2 hook: start positions of return operands holding platform pointers that convert to an interface result.
 	LogosPlatformRetSlots map[*syntax.ReturnStmt]map[int]LogosPlatformRet

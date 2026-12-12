@@ -1,0 +1,51 @@
+// run
+
+package main
+
+type Value interface{ int | string }
+type Intersection interface{ int | string; int }
+
+func generic[T any](x Value) int {
+	switch x.(type) {
+	case T:
+		return 1
+	case int, string, nil:
+		return 2
+	default:
+		panic("unexpected type")
+	}
+}
+
+func intersection(x Intersection) int {
+	switch x.(type) {
+	case int:
+		return 1
+	case nil:
+		return 2
+	default:
+		panic("unexpected type")
+	}
+}
+
+func literal(x interface{ int | string }) int {
+	switch x.(type) {
+	case int, string:
+		return 1
+	case nil:
+		return 2
+	default:
+		panic("unexpected type")
+	}
+}
+
+func main() {
+	if generic[int](1) != 1 || generic[int]("two") != 2 {
+		panic("generic case")
+	}
+	if intersection(1) != 1 || intersection(nil) != 2 {
+		panic("intersection")
+	}
+	if literal("one") != 1 || literal(nil) != 2 {
+		panic("anonymous operand")
+	}
+}

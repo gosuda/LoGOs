@@ -59,9 +59,7 @@ func generate(t *testing.T, filename string, write bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filename == "builtins.go" {
-		src = goTypesPanicSource(src)
-	}
+	src = goTypesSource(filename, src)
 	file, err := parser.ParseFile(fset, srcFilename, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)
@@ -843,6 +841,7 @@ var logosMethods = map[string]bool{
 	"LogosAssertEffects":        true,
 	"SetLogosAssertEffects":     true,
 	"SetLogosReadonly":          true,
+	"logosRenamedType":          true,
 	"logosTypeName":             true,
 	"logosStructTupleIdentical": true,
 	"ifaceWord":                 true,
@@ -1042,7 +1041,7 @@ var logosDecls = map[string]bool{
 }
 var logosFields = map[string]map[string]bool{
 	"Func":       {"logosReadonly": true, "logosAssert": true},
-	"typeWriter": {"logosCgoPkg": true, "logosLocal": true},
+	"typeWriter": {"logosCgoPkg": true, "logosLocal": true, "logosNames": true},
 	"Named":      {"logosCtLocal": true},
 	"Package":    {"logosDerived": true, "logosCtLocals": true},
 	"Scope":      {"logosUsageDeferred": true},

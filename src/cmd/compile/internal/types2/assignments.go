@@ -215,6 +215,9 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string, result resul
 			typ = Default(typ)
 		}
 		lhs.typ = typ
+		if check.logosCtSubst != nil && lhs.kind == LocalVar {
+			check.logosRecordUnionLocal(lhs, nil, x.expr)
+		}
 		if check.logosCtAbstract != nil {
 			check.logosCtKeepType(lhs, check.logosCtOriginalType(x.expr, result.index))
 		}

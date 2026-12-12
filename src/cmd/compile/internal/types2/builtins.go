@@ -689,19 +689,16 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 
 	case _Panic:
 		// panic(x)
-		// record panic call if inside a function with result parameters
-		// (for use in Checker.isTerminating)
-		if check.sig != nil && check.sig.results.Len() > 0 {
-			// function has result parameters
-			p := check.isPanic
-			if p == nil {
-				// allocate lazily
-				p = make(map[*syntax.CallExpr]bool)
-				check.isPanic = p
+		if check.sig != nil && (check.conf.Logos || check.sig.results.Len() > 0) {
+			panics := &check.isPanic
+			if check.conf.Logos {
+				panics = &check.Info.LogosPanicCalls
 			}
-			p[call] = true
+			if *panics == nil {
+				*panics = make(map[*syntax.CallExpr]bool)
+			}
+			(*panics)[call] = true
 		}
-		check.logosRecordVoidPanic(call)
 
 		check.assignment(x, &emptyInterface, "argument to panic")
 		if !x.isValid() {

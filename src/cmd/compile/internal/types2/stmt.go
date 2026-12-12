@@ -61,7 +61,7 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 	if check.logosGeneratorSig(sig) { // logos M6-S9 hook.
 		genExempt = true
 	}
-	if !check.logosCtDeclCheck && sig.results.Len() > 0 && !genExempt && !check.isTerminating(body, "") {
+	if !check.logosCtDeclCheck && sig.results.Len() > 0 && !genExempt && !check.isTerminatingResultBody(body) {
 		check.error(body.Rbrace, MissingReturn, "missing return")
 	}
 
@@ -869,6 +869,7 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 	flow := check.logosEnterTarget(s, label)
 	defer check.logosLeaveTarget(flow)
 	entry := check.logosSnapshot()
+
 	var lhsVars []*Var                 // list of implicitly declared lhs variables
 	seen := make(map[Type]syntax.Expr) // map of seen types to positions
 	for _, clause := range s.Body {
@@ -894,8 +895,19 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 		check.logosClauseBody(inner, clause.Body, entry, flow)
 		check.closeScope()
 	}
+	if check.logosCtDeclCheck && sx != nil {
+		check.logosRecordUnionOperandType(sx.expr, sx.typ())
+	}
 	exhaustive := check.logosExhaustiveStmtSwitch(s, sx, seen, nilExcused)
-	if flow != nil && !exhaustive && !slices.ContainsFunc(s.Body, func(c *syntax.CaseClause) bool { return c != nil && c.Cases == nil }) {
+	if exhaustive && check.logosUnionSwitchCanProveReturn(sx, seen) {
+		if check.Info.logosExhaustiveUnion == nil {
+			check.Info.logosExhaustiveUnion = make(map[*syntax.SwitchStmt]bool)
+		}
+		check.Info.logosExhaustiveUnion[s] = true
+	} else {
+		delete(check.Info.logosExhaustiveUnion, s)
+	}
+	if flow != nil && !slices.ContainsFunc(s.Body, func(c *syntax.CaseClause) bool { return c != nil && c.Cases == nil }) {
 		flow.exit.reach(entry)
 	}
 

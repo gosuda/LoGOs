@@ -179,8 +179,10 @@ type Checker struct {
 	logosGenericCall    []logosGenericScope             // logos M3-S5 hook: generic-callee argument scope stack.
 	logosGoStore        []bool                          // logos M3-S5 hook: assignment-LHS Go-location suppression stack.
 	logosCSwitch        []logosIfaceCase                // logos M7-S4 hook: active interface-case stack for `const switch`.
-	logosGroup          []logosGroupFrame               // logos M8-S2 hook: lexical go-group nesting per function.
-	logosFieldVars      map[*Var]*LogosConstFor         // logos M7-S2 hook: const-for field variables.
+	logosReturnProof    *[]logosReturnStep
+	logosUnionFixed     map[Object]bool
+	logosGroup          []logosGroupFrame       // logos M8-S2 hook: lexical go-group nesting per function.
+	logosFieldVars      map[*Var]*LogosConstFor // logos M7-S2 hook: const-for field variables.
 	logosIndexVars      map[*Var]bool
 	logosRegionLit      map[*syntax.FuncLit]bool       // logos M18-S7 hook: literals capturing a region value.
 	logosRegionVar      map[*Var]bool                  // logos M18-S7 hook: locals holding such literals.

@@ -1344,8 +1344,8 @@ func (fc *funcLower) lower() {
 		fc.armOkFlag()
 		fc.armDeferredLiterals()
 	}
-	fc.lowerScopeDefers()
 	fc.lowerConstIf()
+	fc.lowerScopeDefers()
 	fc.unwindFlag = fc.fl.unwindFlags[fc.body]
 	exits := endsInReturn(fc.body.List)
 	fc.body.List = fc.lowerList(fc.body.List)

@@ -1,0 +1,69 @@
+// run
+
+package main
+
+import "comptime"
+
+type Value interface{ int | string }
+type Row struct {
+	A int
+	B string
+}
+
+func inIf[T any](v Value) string {
+	const if comptime.IsStruct[T]() {
+		switch v := v.(type) {
+		case int:
+			return "int"
+		case string:
+			return v
+		case nil:
+			return "nil"
+		}
+	}
+}
+
+func inSwitch[T any](v Value) string {
+	const _ = comptime.SizeOf[T]()
+	const switch T {
+	case Row:
+		switch v := v.(type) {
+		case int:
+			return "int"
+		case string:
+			return v
+		case nil:
+			return "nil"
+		}
+	}
+}
+
+func inFor[T any](v Value) string {
+	const for _, field := range comptime.Fields[T]() {
+		switch v := v.(type) {
+		case int:
+			return field.Name
+		case string:
+			return v
+		case nil:
+			return "nil"
+		}
+	}
+}
+
+func main() {
+	for _, check := range []struct {
+		got, want string
+	}{
+		{inIf[Row]("word"), "word"},
+		{inIf[Row](nil), "nil"},
+		{inSwitch[Row](1), "int"},
+		{inSwitch[Row]("word"), "word"},
+		{inFor[Row](1), "A"},
+		{inFor[Row](nil), "nil"},
+	} {
+		if check.got != check.want {
+			panic(check.got)
+		}
+	}
+}

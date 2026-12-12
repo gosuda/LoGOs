@@ -156,6 +156,43 @@ func copiedBeforeAddress(x int?) int {
 	return n
 }
 
+type NarrowValue interface{ int | string }
+
+func copiedGuard(u NarrowValue?, skip bool) int {
+	if u == nil || skip {
+		return 0
+	}
+	const for _, f := range comptime.Fields[struct{ A int }]() {
+		switch v := u.(type) {
+		case int:
+			return v + f.Index
+		case string:
+			return len(v)
+		}
+	}
+}
+
+func copiedSelectedGuard(u NarrowValue?) int {
+	if u == nil {
+		return 0
+	}
+	const for _, f := range comptime.Fields[struct {
+		A string
+		B int
+	}]() {
+		const switch f.Type {
+		case string:
+		case int:
+			switch u.(type) {
+			case int:
+				return f.Index
+			case string:
+				return -f.Index
+			}
+		}
+	}
+}
+
 func switchedBeforeAddress[T any](x int?) int {
 	n := 0
 	const switch T {
@@ -220,6 +257,8 @@ func main() {
 	fmt.Println(caseBindings(present), caseBindings(absent))
 	fmt.Println(gotoOuter(&n), gotoOuter(nil))
 	fmt.Println(copiedBeforeAddress(7), copiedBeforeAddress(nil))
+	fmt.Println(copiedGuard(NarrowValue(11), false), copiedGuard(NarrowValue("two"), false), copiedGuard(nil, false), copiedGuard(NarrowValue(11), true))
+	fmt.Println(copiedSelectedGuard(NarrowValue(11)), copiedSelectedGuard(NarrowValue("two")), copiedSelectedGuard(nil))
 	fmt.Println(switchedBeforeAddress[int](7), switchedBeforeAddress[string](nil), switchedBeforeAddress[bool](7))
 	fmt.Println(literalBeforeAddress(&n), literalBeforeAddress(nil), nestedBeforeCapture(&n), nestedBeforeCapture(nil))
 }

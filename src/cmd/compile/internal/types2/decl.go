@@ -770,6 +770,7 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 				}
 
 				check.constDecl(obj, last.Type, init, inherited)
+				check.logosRecordUnionLocal(obj, last.Type, init)
 			}
 
 			// Constants must always have init values.
@@ -842,6 +843,9 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 			scopePos := syntax.EndPos(s) // see constant declarations
 			for i, name := range s.NameList {
 				// see constant declarations
+				if s.Type != nil {
+					check.logosRecordUnionLocal(lhs0[i], s.Type, nil)
+				}
 				check.declare(check.scope, name, lhs0[i], scopePos)
 			}
 
@@ -856,6 +860,9 @@ func (check *Checker) declStmt(list []syntax.Decl) {
 			check.push(obj) // mark as grey
 			check.typeDecl(obj, s)
 			check.pop()
+			if s.Alias {
+				check.logosRecordUnionLocal(obj, s.Type, nil)
+			}
 			if check.conf.Logos {
 				// Check defaults before the next local type enters this scope.
 				check.processDelayed(top)

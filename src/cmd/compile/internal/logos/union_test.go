@@ -5,6 +5,8 @@
 package logos
 
 import (
+	"go/parser"
+	"go/token"
 	"strings"
 	"testing"
 )
@@ -30,5 +32,37 @@ func TestUnionNoTwoTierTag(t *testing.T) {
 	}
 	if strings.Contains(decl, "Tag") || strings.Contains(decl, "struct") {
 		t.Fatalf("lowered output uses two-tier tag layout: %q", out)
+	}
+}
+
+// The synthesized default of an exhaustive terminating union switch must
+// neither resolve to a user-declared panic nor break the source grammar:
+// the call goes through the _logos_rt qualifier with an empty infinite
+// loop behind it, and starts on its own statement boundary even when the
+// last clause shares its line with the closing brace. The lowered text is
+// therefore required to parse as Go.
+func TestUnionTerminatingDefaultHygiene(t *testing.T) {
+	shadowed := "package main\ntype A struct{}\ntype B struct{}\ntype U interface{ A | B }\nfunc Shadowed(panic int, u U) string {\n_ = panic\nswitch u.(type) {\ncase A:\nreturn \"a\"\ncase B:\nreturn \"b\"\ncase nil:\nreturn \"nil\"\n}\n}\n"
+	out := lowerSnippetSrc(t, "shadowed.lgo", shadowed)
+	if !strings.Contains(out, "_logos_rt.UnionNonMember") {
+		t.Fatalf("lowered default calls an unqualified panic and can be captured:\n%s", out)
+	}
+	if !strings.Contains(out, "for {}") {
+		t.Fatalf("lowered default lacks the terminating empty loop:\n%s", out)
+	}
+	mustParseGo(t, out)
+	oneLine := "package main\ntype A struct{}\ntype B struct{}\ntype U interface{ A | B }\nfunc OneLine(u U) string {\nswitch u.(type) {\ncase A:\nreturn \"a\"\ncase B:\nreturn \"b\"\ncase nil:\nreturn \"nil\" }\n}\n"
+	out = lowerSnippetSrc(t, "oneline.lgo", oneLine)
+	if !strings.Contains(out, "default:") {
+		t.Fatalf("lowered one-line switch lacks the default arm:\n%s", out)
+	}
+	mustParseGo(t, out)
+}
+
+func mustParseGo(t *testing.T, src string) {
+	t.Helper()
+	fset := token.NewFileSet()
+	if _, err := parser.ParseFile(fset, "lowered.go", src, 0); err != nil {
+		t.Fatalf("lowered output does not parse as Go: %v\n%s", err, src)
 	}
 }

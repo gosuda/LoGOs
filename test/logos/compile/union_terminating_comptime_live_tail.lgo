@@ -1,0 +1,25 @@
+// errorcheck
+
+package p
+
+import "comptime"
+
+type U interface{ int | string }
+type Row struct{ A int }
+
+func checkTail[T any](x U) int {
+	const _ = comptime.SizeOf[T]()
+	const switch T {
+	case Row:
+		switch x.(type) {
+		case int, string, nil:
+			return 1
+		}
+	}
+	comptime.Error("tail diagnostic")
+	return 0
+}
+
+func use(x U) int {
+	return checkTail[Row](x) // ERROR "\[comptime::error\] tail diagnostic"
+}

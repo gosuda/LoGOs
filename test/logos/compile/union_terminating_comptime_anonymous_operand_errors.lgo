@@ -1,0 +1,21 @@
+// errorcheck
+
+package main
+
+import "comptime"
+
+func prepared[T any](x interface{ int | string | bool }) int {
+	const _ = comptime.SizeOf[T]()
+	switch x.(type) {
+	case int, string:
+		return 1
+	case bool:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func main() {
+	println(prepared[int](1), prepared[int](true), prepared[int](nil)) // ERROR "missing return"
+}

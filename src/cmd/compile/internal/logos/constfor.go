@@ -94,8 +94,10 @@ type cfHost struct {
 }
 
 type cfFuncCtx struct {
-	sig  *types2.Signature
-	body *syntax.BlockStmt
+	sig        *types2.Signature
+	body       *syntax.BlockStmt
+	iteration  *types2.Info
+	returnTail bool
 }
 
 // lowerConstFor unrolls every concrete const for of one file. It runs
@@ -269,7 +271,9 @@ func (fl *fileLower) unrollConstFor(cf *syntax.ConstForStmt, info *types2.LogosC
 			break
 		}
 		active := cfPushField(nil, info, fd)
-		text := fl.expandLevel(cf.Body, active, bodySrc, 0, &cfMapper{start: bodyOff}, run, info.Iterations[fd.index])
+		fctx.iteration = info.Iterations[fd.index]
+		text := fl.expandLevel(cf.Body, active, bodySrc, 0, &cfMapper{start: bodyOff}, run, fctx.iteration)
+		fctx.returnTail = info.ReturnIteration && fd.index+1 == len(info.Iterations)
 		stmts, region := fl.reparseTopCopy(text, cf, fctx)
 		fl.ejectCfElems(stmts)
 		pairs := fl.pairNestedSiteKeys(cf, info, fd.index, stmts)
@@ -688,15 +692,17 @@ func (fl *fileLower) reparseTopCopy(text otext, cf *syntax.ConstForStmt, fctx cf
 // the types of its own nodes.
 func (fl *fileLower) miniCheckCopies(blocks []*syntax.BlockStmt, cf *syntax.ConstForStmt, fctx cfFuncCtx, sourcePos func(syntax.Pos) syntax.Pos) {
 	ctx := types2.LogosCopyContext{
-		Sig:       fctx.sig,
-		Disqual:   fl.pkg.info.LogosDisqual[fctx.body],
-		SourcePos: sourcePos,
-		Aliases:   fl.cfAliases(),
-		MaxSteps:  fl.pkg.info.LogosCTFEMaxSteps,
-		NodeLimit: base.LogosComptimeNodes,
-		Importer:  fl.pkg.info.LogosImporter,
-		Context:   fl.pkg.info.LogosContext,
-		Bind:      fl.cfRuntimeBindings(),
+		Sig:        fctx.sig,
+		Iteration:  fctx.iteration,
+		ReturnTail: fctx.returnTail,
+		Disqual:    fl.pkg.info.LogosDisqual[fctx.body],
+		SourcePos:  sourcePos,
+		Aliases:    fl.cfAliases(),
+		MaxSteps:   fl.pkg.info.LogosCTFEMaxSteps,
+		NodeLimit:  base.LogosComptimeNodes,
+		Importer:   fl.pkg.info.LogosImporter,
+		Context:    fl.pkg.info.LogosContext,
+		Bind:       fl.cfRuntimeBindings(),
 	}
 	if enclosing := fl.pkg.info.Scopes[cf]; enclosing != nil {
 		ctx.Scope = enclosing.Parent()

@@ -982,59 +982,6 @@ func (w ctWalker) groupRangeLabels(s *syntax.ForStmt, label *syntax.LabeledStmt)
 	return loop, label
 }
 
-func (w ctWalker) groupTerminates(list []syntax.Stmt) bool {
-	for i := len(list) - 1; i >= 0; i-- {
-		if _, empty := list[i].(*syntax.EmptyStmt); !empty {
-			return w.groupStmtTerminates(list[i], "")
-		}
-	}
-	return false
-}
-
-func (w ctWalker) groupStmtTerminates(s syntax.Stmt, label string) bool {
-	switch s := s.(type) {
-	case *syntax.ReturnStmt:
-		return true
-	case *syntax.BranchStmt:
-		return s.Tok == syntax.Goto || s.Tok == syntax.Fallthrough
-	case *syntax.ExprStmt:
-		call, ok := syntax.Unparen(s.X).(*syntax.CallExpr)
-		if !ok {
-			return false
-		}
-		name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
-		return ok && w.fl.pkg.info.ObjectOf(name) == types2.Universe.Lookup("panic")
-	case *syntax.BlockStmt:
-		return w.groupTerminates(s.List)
-	case *syntax.GroupStmt:
-		return w.groupTerminates(s.Body.List)
-	case *syntax.LabeledStmt:
-		return w.groupStmtTerminates(s.Stmt, s.Label.Value)
-	case *syntax.IfStmt:
-		return s.Else != nil && w.groupStmtTerminates(s.Then, "") && w.groupStmtTerminates(s.Else, "")
-	case *syntax.ForStmt:
-		_, rangeLoop := s.Init.(*syntax.RangeClause)
-		return !rangeLoop && s.Cond == nil && !groupHasBreak(s, label)
-	case *syntax.SwitchStmt:
-		hasDefault := false
-		for _, c := range s.Body {
-			hasDefault = hasDefault || c.Cases == nil
-			if !w.groupTerminates(c.Body) {
-				return false
-			}
-		}
-		return hasDefault && !groupHasBreak(s, label)
-	case *syntax.SelectStmt:
-		for _, c := range s.Body {
-			if !w.groupTerminates(c.Body) {
-				return false
-			}
-		}
-		return !groupHasBreak(s, label)
-	}
-	return false
-}
-
 func groupHasBreak(host syntax.Stmt, label string) bool {
 	found := false
 	var visit func(root syntax.Node, implicit bool)

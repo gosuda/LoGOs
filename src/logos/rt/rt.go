@@ -147,6 +147,17 @@ func TypeNameOr[T any](name string) string {
 	return reflect.TypeFor[T]().String()
 }
 
+// UnionNonMember panics with msg for a closed-union type switch that
+// matched no member. The lowering calls it from a synthesized default arm
+// through the _logos_rt qualifier so the call cannot resolve to a
+// user-declared panic, then follows it with an empty infinite loop so the
+// arm is terminating under the plain-Go termination rules as well.
+//
+//go:noinline
+func UnionNonMember(msg string) {
+	panic(msg)
+}
+
 func AppendInt(b []byte, x int64, base int) []byte {
 	return strconv.AppendInt(b, x, base)
 }

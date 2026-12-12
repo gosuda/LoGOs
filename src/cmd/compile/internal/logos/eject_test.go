@@ -97,6 +97,7 @@ func TestEjectNarrowContinuation(t *testing.T) {
 func testEjectRun(t *testing.T, fixture string) {
 	t.Helper()
 	testenv.MustHaveGoBuild(t)
+	ejectTarget(t)
 	dir := filepath.Join(testenv.GOROOT(t), "test", "logos", "run")
 	name := fixture + ".lgo"
 	src, err := os.ReadFile(filepath.Join(dir, name))

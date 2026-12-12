@@ -967,6 +967,10 @@ func (r *ctReducer) copyFacts(old, new syntax.Node, f *ctFrame) {
 			ctCopyFact(&dst.Selections, src.Selections, o, n)
 			ctCopyFact(&dst.LogosCtProperties, src.LogosCtProperties, o, n)
 		}
+	case *syntax.CallExpr:
+		if n, ok := new.(*syntax.CallExpr); ok {
+			ctCopyFact(&dst.LogosPanicCalls, src.LogosPanicCalls, o, n)
+		}
 	case *syntax.StructType:
 		r.copyCtStructDefaultFacts(o, new.(*syntax.StructType), f)
 	case *syntax.CompositeLit:
@@ -983,6 +987,8 @@ func (r *ctReducer) copyFacts(old, new syntax.Node, f *ctFrame) {
 		}
 	case *syntax.BlockStmt:
 		ctCopyFact(&dst.LogosDisqual, src.LogosDisqual, o, new.(*syntax.BlockStmt))
+	case *syntax.SwitchStmt:
+		ctCopyFact(&dst.LogosUnionTerminating, src.LogosUnionTerminating, o, new.(*syntax.SwitchStmt))
 	case *syntax.ReturnStmt:
 		ctCopyFact(&dst.LogosPlatformRetSlots, src.LogosPlatformRetSlots, o, new.(*syntax.ReturnStmt))
 	}
