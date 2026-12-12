@@ -120,7 +120,11 @@ func defaultContext() build.Context {
 
 	// Override defaults computed in go/build with defaults
 	// from go environment configuration file, if known.
-	ctxt.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", gopath(ctxt))
+	defaultGOPATH := gopath(ctxt)
+	ctxt.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", defaultGOPATH)
+	if Logos {
+		GOPATHChanged = ctxt.GOPATH != defaultGOPATH
+	}
 	ctxt.GOOS = Goos
 	ctxt.GOARCH = Goarch
 
@@ -653,10 +657,7 @@ func gopathDir(rel string) string {
 
 // Keep consistent with go/build.defaultGOPATH.
 func gopath(ctxt build.Context) string {
-	if Logos {
-		return logosGOPATH()
-	}
-	if len(ctxt.GOPATH) > 0 {
+	if len(ctxt.GOPATH) > 0 && !Logos {
 		return ctxt.GOPATH
 	}
 	env := "HOME"
@@ -666,6 +667,9 @@ func gopath(ctxt build.Context) string {
 		env = "home"
 	}
 	if home := os.Getenv(env); home != "" {
+		if Logos {
+			return filepath.Join(home, "LoGOs")
+		}
 		def := filepath.Join(home, "go")
 		if filepath.Clean(def) == filepath.Clean(runtime.GOROOT()) {
 			GoPathError = "cannot set GOROOT as GOPATH"

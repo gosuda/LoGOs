@@ -5,50 +5,29 @@
 package cfg
 
 import (
-	"fmt"
-	"os"
+	"go/build"
 	"path/filepath"
-	"runtime"
 )
 
-// logosGOPATH returns the default GOPATH of the logos command: the LoGOs
-// directory in the home directory. The go command keeps $HOME/go, so the
-// two commands keep separate module caches, installed commands, and
-// checksum database state. defaultContext passes the result to
-// EnvOrAndChanged, so an explicit GOPATH wins with the usual precedence.
-//
-// The default is never the toolchain root. When no GOPATH is set and the
-// LoGOs directory is the GOROOT directory, reached through a symbolic link
-// or a case variant of its name on a case-insensitive file system,
-// logosGOPATH sets GoPathError and returns "", so that nothing is written
-// into the toolchain tree.
-func logosGOPATH() string {
-	env := "HOME"
-	if runtime.GOOS == "windows" {
-		env = "USERPROFILE"
-	} else if runtime.GOOS == "plan9" {
-		env = "home"
+// CheckLogosGOPATH applies the rule of the go default to the logos
+// default: when the LoGOs directory in the home directory is the toolchain
+// root, under any spelling, the command has no default GOPATH. main calls
+// it once, after the -C flag has changed the working directory, so a
+// relative GOROOT names the root that the command runs with. The settings
+// that derive from GOPATH are then computed again without a default, so an
+// explicit GOPATH counts as changed whatever its value.
+func CheckLogosGOPATH() {
+	if !Logos {
+		return
 	}
-	home := os.Getenv(env)
-	if home == "" {
-		GoPathError = fmt.Sprintf("%s is not set; logos needs it for the default GOPATH", env)
-		return ""
+	def := gopath(build.Context{})
+	root, err := filepath.Abs(GOROOT)
+	if def == "" || err != nil || !isSameDir(def, root) {
+		return
 	}
-	def := filepath.Join(home, "LoGOs")
-	if Getenv("GOPATH") == "" && isSameDir(def, Getenv("GOROOT")) {
-		GoPathError = fmt.Sprintf("default GOPATH %s is the logos toolchain root (GOROOT); set GOPATH, or keep the LoGOs checkout in another directory", def)
-		return ""
-	}
-	return def
-}
-
-// LogosGoPathReason returns ": " and GoPathError when the logos command
-// runs with no GOPATH because its default is unavailable, so that an error
-// about a missing GOPATH location says why. It returns "" for the go
-// command, whose messages stay unchanged.
-func LogosGoPathReason() string {
-	if !Logos || GoPathError == "" || BuildContext.GOPATH != "" {
-		return ""
-	}
-	return ": " + GoPathError
+	GoPathError = "cannot set GOROOT as GOPATH"
+	BuildContext.GOPATH = Getenv("GOPATH")
+	GOPATHChanged = BuildContext.GOPATH != ""
+	GOMODCACHE, GOMODCACHEChanged = EnvOrAndChanged("GOMODCACHE", gopathDir("pkg/mod"))
+	SumdbDir = gopathDir("pkg/sumdb")
 }

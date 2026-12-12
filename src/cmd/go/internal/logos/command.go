@@ -50,8 +50,10 @@ func restateDefaultGOPATH() {
 unless that directory holds a Go distribution.
 Run "go env GOPATH"`, `to a subdirectory named "LoGOs" in the user's home directory
 ($HOME/LoGOs on Unix, %USERPROFILE%\LoGOs on Windows),
-unless that directory is the root of the logos toolchain.
+unless that directory holds the running toolchain, the rule the go
+command applies to $HOME/go.
 Run "logos env GOPATH"`, 1)
+	help.HelpEnvironment.Long = strings.Replace(help.HelpEnvironment.Long, "See: 'go help gopath'.", "See: 'logos help gopath'.", 1)
 	work.CmdInstall.Long = strings.Replace(work.CmdInstall.Long, "$HOME/go/bin", "$HOME/LoGOs/bin", 1)
 }
 

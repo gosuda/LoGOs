@@ -87,56 +87,17 @@ stdout '^'$WORK'[/\\]explicit$'
 env GOPATH=
 env GOENV=off
 
-# Without the home variable there is no default, and the logos error names
-# the variable. The go error stays the upstream text.
+# Without the home variable neither command has a default GOPATH, and
+# both report a missing install location with the upstream text.
 [GOOS:windows] env USERPROFILE=
 [GOOS:plan9] env home=
 [!GOOS:windows] [!GOOS:plan9] env HOME=
 logos env GOPATH
 ! stdout .
 ! logos install ./hello
-[GOOS:windows] stderr 'outside GOPATH: USERPROFILE is not set; logos needs it for the default GOPATH$'
-[GOOS:plan9] stderr 'outside GOPATH: home is not set; logos needs it for the default GOPATH$'
-[!GOOS:windows] [!GOOS:plan9] stderr 'outside GOPATH: HOME is not set; logos needs it for the default GOPATH$'
+stderr '^go: no install location for directory .*hello outside GOPATH$'
 ! go install ./hello
 stderr '^go: no install location for directory .*hello outside GOPATH$'
-
-# The default is never the toolchain root, whatever spelling reaches it.
-[!symlink] stop 'symlinks are unavailable'
-mkdir $WORK/linkhome
-symlink $WORK/linkhome/LoGOs -> $GOROOT
-[GOOS:windows] env USERPROFILE=$WORK${/}linkhome
-[GOOS:plan9] env home=$WORK${/}linkhome
-[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}linkhome
-logos env GOPATH
-! stdout .
-logos env GOMODCACHE
-! stdout .
-go env GOPATH
-stdout '^'$WORK'[/\\]linkhome[/\\]go$'
-! logos install ./hello
-stderr 'outside GOPATH: default GOPATH '$WORK'[/\\]linkhome[/\\]LoGOs is the logos toolchain root \(GOROOT\); set GOPATH, or keep the LoGOs checkout in another directory$'
-! logos mod download rsc.io/quote@v1.0.0
-stderr 'module cache not found: neither GOMODCACHE nor GOPATH is set: default GOPATH '$WORK'[/\\]linkhome[/\\]LoGOs is the logos toolchain root'
-! exists $GOROOT/bin/hello$GOEXE
-! exists $GOROOT/pkg/mod
-env GOPATH=$WORK${/}explicit
-logos env GOPATH
-stdout '^'$WORK'[/\\]explicit$'
-env GOPATH=
-
-# A checkout whose name differs only in case is the same directory on a
-# case-insensitive file system.
-[case-sensitive] stop 'the case variant needs a case-insensitive file system'
-mkdir $WORK/casehome
-symlink $WORK/casehome/logos -> $GOROOT
-[GOOS:windows] env USERPROFILE=$WORK${/}casehome
-[GOOS:plan9] env home=$WORK${/}casehome
-[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}casehome
-logos env GOPATH
-! stdout .
-! logos install ./hello
-stderr 'is the logos toolchain root \(GOROOT\)'
 
 -- $WORK/m/go.mod --
 module example.com/m

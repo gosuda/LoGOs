@@ -160,6 +160,7 @@ func main() {
 	default:
 		counter.Inc("go/goroot:other")
 	}
+	cfg.CheckLogosGOPATH()
 
 	// Diagnose common mistake: GOPATH==GOROOT.
 	// This setting is equivalent to not setting GOPATH at all,

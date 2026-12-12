@@ -1,0 +1,85 @@
+# The default GOPATH of a logos command is the LoGOs directory in the
+# home directory. When that directory is the running toolchain root there
+# is no default, the rule go applies to its own default. Directories are
+# compared by identity, after -C has changed the working directory.
+
+echo
+cp stdout $WORK/blank
+env GOENV=$WORK${/}envfile
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+cd $WORK/m
+
+logos env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+
+# The toolchain root is the LoGOs directory in the home directory itself.
+mkdir $WORK/home/LoGOs
+env GOROOT=$WORK${/}home${/}LoGOs
+logos env GOPATH
+cmp stdout $WORK/blank
+! stderr .
+logos env GOMODCACHE
+cmp stdout $WORK/blank
+! logos clean -modcache
+stderr '^go: cannot clean -modcache without a module cache$'
+! logos mod download rsc.io/quote@v1.0.0
+stderr 'module cache not found: neither GOMODCACHE nor GOPATH is set'
+! exists $WORK/home/LoGOs/pkg
+
+# An explicit GOPATH wins, also the directory that the default would
+# name. With no default, every explicit value counts as changed.
+logos env -w GOPATH=$WORK${/}saved
+logos env GOPATH
+stdout '^'$WORK'[/\\]saved$'
+! stderr .
+logos env -u GOPATH
+env GOPATH=$WORK${/}home${/}LoGOs
+logos env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+logos env -changed GOPATH
+stdout 'GOPATH='
+env GOPATH=
+
+# -C applies before the comparison, so a relative GOROOT names the root
+# that the command runs with.
+mkdir $WORK/start
+cd $WORK/start
+env GOROOT=LoGOs
+logos -C $WORK${/}home env GOPATH
+cmp stdout $WORK/blank
+! stderr .
+cd $WORK/m
+env GOROOT=$TESTGO_GOROOT
+
+# A symbolic link to the toolchain root is the same directory.
+[!symlink] stop 'the remaining cases need symbolic links'
+mkdir $WORK/linkhome
+symlink $WORK/linkhome/LoGOs -> $TESTGO_GOROOT
+[GOOS:windows] env USERPROFILE=$WORK${/}linkhome
+[GOOS:plan9] env home=$WORK${/}linkhome
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}linkhome
+logos env GOPATH
+cmp stdout $WORK/blank
+env GOPATH=$WORK${/}explicit
+logos env GOPATH
+stdout '^'$WORK'[/\\]explicit$'
+env GOPATH=
+
+# A directory whose name differs only in case is the same directory on a
+# case-insensitive file system.
+[!case-sensitive] mkdir $WORK/casehome
+[!case-sensitive] symlink $WORK/casehome/logos -> $TESTGO_GOROOT
+[!case-sensitive] [GOOS:windows] env USERPROFILE=$WORK${/}casehome
+[!case-sensitive] [!GOOS:windows] env HOME=$WORK${/}casehome
+[!case-sensitive] logos env GOPATH
+[!case-sensitive] cmp stdout $WORK/blank
+
+-- $WORK/m/go.mod --
+module example.com/m
+
+go 1.27
