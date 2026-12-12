@@ -934,11 +934,17 @@ var depsRules = `
 	strconv
 	< logos/encoding/base64;
 
+	encoding/base64, strconv, strings
+	< logos/crypto/phc;
+
 	errors, fmt, strings
 	< logos/net/uri;
 
 	fmt, io, os, sync
 	< logos/log;
+
+	iter
+	< logos/maps;
 `
 
 // listStdPkgs returns the same list of packages as "go list std".
