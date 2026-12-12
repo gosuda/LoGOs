@@ -443,3 +443,19 @@ func TestProxyAnswersALoweringFailureWithAnError(t *testing.T) {
 		t.Errorf("hover on a document that could not be lowered = %s, want an error response", m.Result)
 	}
 }
+
+func TestToolchainChildKeepsGoOrigin(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("GOPATH", "")
+	t.Setenv("GOTOOLCHAIN", "local")
+	stdout, _, err := newToolchain(testenv.GoToolPath(t)).run(t.Context(), t.TempDir(), "env", "GOPATH")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(stdout)), filepath.Join(home, "go"); got != want {
+		t.Errorf("the toolchain child reported GOPATH %q, want the go default %q: it lost the go origin", got, want)
+	}
+}

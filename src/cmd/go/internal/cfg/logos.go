@@ -25,8 +25,10 @@ var (
 )
 
 func init() {
-	if _, ok := os.LookupEnv(logosRelaunchEnv); ok {
-		os.Unsetenv(logosRelaunchEnv)
+	if Logos {
+		if _, ok := os.LookupEnv(logosRelaunchEnv); ok {
+			os.Unsetenv(logosRelaunchEnv)
+		}
 	}
 }
 
