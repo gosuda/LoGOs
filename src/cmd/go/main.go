@@ -106,8 +106,9 @@ func main() {
 	if cfg.Logos {
 		logos.ConfigureCommand(base.Go)
 	}
+	argc := len(os.Args)
 	handleChdirFlag()
-	if !cfg.Logos {
+	if !cfg.Logos && (len(os.Args) == argc || !hasChdirFlag()) {
 		// Decide every re-execution trigger that arguments and files can
 		// settle before any toolchain selection: a stock toolchain cannot
 		// build LoGOs sources, so selecting one first would bypass logos.
@@ -403,6 +404,7 @@ func handleChdirFlag() {
 	}
 
 	var dir string
+	var end int
 	switch a := os.Args[used]; {
 	default:
 		return
@@ -412,15 +414,33 @@ func handleChdirFlag() {
 			return
 		}
 		dir = os.Args[used+1]
-		os.Args = slices.Delete(os.Args, used, used+2)
+		end = used + 2
 
 	case strings.HasPrefix(a, "-C="), strings.HasPrefix(a, "--C="):
 		_, dir, _ = strings.Cut(a, "=")
-		os.Args = slices.Delete(os.Args, used, used+1)
+		end = used + 1
 	}
+	if !cfg.Logos && used == 1 && end < len(os.Args) && cfg.IsLogosOnlyCommand(os.Args[end]) {
+		// Let logos parse the original command line, including any second -C.
+		cfg.RelaunchAsLogos("logos-only command " + os.Args[end])
+		base.SetExitStatus(1)
+		base.Exit()
+	}
+	os.Args = slices.Delete(os.Args, used, end)
 	counter.Inc("go/flag:C")
 
 	if err := os.Chdir(dir); err != nil {
 		base.Fatalf("go: %v", err)
 	}
+}
+
+// A relaunch would make a second -C the first flag. Leave it for the
+// original command's flag parser to diagnose instead.
+func hasChdirFlag() bool {
+	_, used := lookupCmd(os.Args[1:])
+	if used+1 >= len(os.Args) {
+		return false
+	}
+	name, _, _ := strings.Cut(os.Args[used+1], "=")
+	return name == "-C" || name == "--C"
 }

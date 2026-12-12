@@ -6,6 +6,10 @@ go lint --C=m ./pkg
 logos context -C=m './pkg#Marker'
 stdout 'type Marker struct'
 
+# The monitor child inherits m. Forwarding -C would send it to m/m.
+[!GOOS:windows] [!GOOS:plan9] logos conc test -C m ./pkg
+[!GOOS:windows] [!GOOS:plan9] stdout 'example.org/chdir/pkg'
+
 # Change directories before parsing command flags or starting a child.
 ! logos eject -C missing -o out
 stderr 'chdir.*missing'
@@ -22,6 +26,22 @@ stderr 'chdir.*missing'
 ! logos lint -n -C m ./pkg
 stderr '-C flag must be first flag on command line'
 
+# Neither a relaunch nor a monitor child may consume a second -C.
+! go -C m lint -C nested ./pkg
+stderr '-C flag must be first flag on command line'
+! logos -C m lint -C nested ./pkg
+stderr '-C flag must be first flag on command line'
+! logos conc run -C m -C nested .
+stderr '-C flag must be first flag on command line'
+! logos conc test -C m --C=nested ./pkg
+stderr '-C flag must be first flag on command line'
+! go --C=m conc run -C nested .
+stderr '-C flag must be first flag on command line'
+! go -C m test -C nested ./pkg
+stderr '-C flag must be first flag on command line'
+! logos conc run -stall 1s -C m/nested -tags=x .
+stderr '-C flag must be first flag on command line'
+
 -- m/go.mod --
 module example.org/chdir
 
@@ -30,3 +50,9 @@ go 1.27
 package p
 
 type Marker struct{}
+-- m/nested/pkg/p.lgo --
+package p
+-- m/nested/main.lgo --
+package main
+
+func main() {}
