@@ -15,12 +15,22 @@ import (
 	"cmd/internal/pathcache"
 )
 
-// Logos reports whether the current process was invoked as the logos
-// command. The logos command is the same binary as the go command,
-// selected by argv[0]: the base name of os.Args[0] with a ".exe"
-// suffix removed must equal "logos". It is a package-level initializer,
-// so defaultContext observes it when BuildContext is first built.
-var Logos = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+const logosRelaunchArgv0 = "logos:go"
+
+var logosRelaunchedFromGo = os.Args[0] == logosRelaunchArgv0
+
+// Logos reports whether the command selects LoGOs language mode, either
+// by its executable name or by the argv[0] used when go re-executes.
+var Logos = logosRelaunchedFromGo || strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+
+// LogosChildArgv0 selects LoGOs language mode in a toolchain subprocess
+// without changing which command owns the invocation's defaults.
+func LogosChildArgv0() string {
+	if logosRelaunchedFromGo {
+		return logosRelaunchArgv0
+	}
+	return "logos"
+}
 
 // WasmLoader is the text of the host loader a wasm build writes beside its
 // output. cmd/go/internal/logos sets it at program start, because that

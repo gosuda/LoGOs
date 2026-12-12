@@ -375,6 +375,7 @@ func (g *Generator) setEnv() {
 		"DOLLAR=" + "$",
 	}
 	env = base.AppendPATH(env)
+	env = append(env, cfg.LogosGOPATHEnv()...)
 	env = base.AppendPWD(env, g.dir)
 	g.env = env
 }

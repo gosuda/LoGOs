@@ -21,14 +21,15 @@ import (
 // Go defaults into the live environment before package loading runs, and
 // the child must not read those as user settings. OrigEnv holds that
 // startup snapshot once invoke has run; it is nil for the early triggers,
-// which run before invoke and pass the current environment. It returns the
-// child's status and true once the child has run, and never returns on
-// Unix; otherwise it returns false with the start error.
-func relaunchExecCode(exe, argv0 string) (int, bool, error) {
+// which run before invoke and pass the current environment. Its argv[0]
+// selects LoGOs language mode but keeps go's GOPATH default. It returns
+// the child's status and true once the child has run, and never returns
+// on Unix; otherwise it returns false with the start error.
+func relaunchExecCode(exe string) (int, bool, error) {
 	if exe == "" {
 		return 0, false, errors.New("no logos executable found")
 	}
-	argv := append([]string{argv0}, os.Args[1:]...)
+	argv := append([]string{logosRelaunchArgv0}, os.Args[1:]...)
 	env := OrigEnv
 	if env == nil {
 		env = os.Environ()

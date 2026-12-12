@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+
+	"cmd/go/internal/cfg"
 )
 
 type compiledPkg struct {
@@ -109,7 +111,7 @@ func (ov *overlay) source(file string) string {
 
 func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, t.exe, args...)
-	cmd.Args[0] = "logos"
+	cmd.Args[0] = cfg.LogosChildArgv0()
 	cmd.Dir = dir
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se

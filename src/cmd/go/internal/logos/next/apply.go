@@ -423,7 +423,7 @@ func (s *moduleSnapshot) preflight(ctx context.Context, files []conversionFile) 
 	for _, args := range [][]string{{"build"}, {"test", "-c", "-vet=off"}} {
 		args = append(args, "-o", os.DevNull, "-buildvcs=false", "-mod=readonly", "./...")
 		cmd := exec.CommandContext(ctx, exe, args...)
-		cmd.Args[0] = "logos"
+		cmd.Args[0] = cfg.LogosChildArgv0()
 		cmd.Dir = dir
 		cmd.Env = append(cmd.Environ(),
 			"GOFLAGS="+cfg.Getenv("GOFLAGS"), "GOWORK=off", "GOTOOLCHAIN=local",

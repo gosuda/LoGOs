@@ -17,6 +17,7 @@ func logosAppendTestEnv(env []string) []string {
 		return env
 	}
 	env = append(env, work.LogosTargetArchEnv()...)
+	env = append(env, cfg.LogosGOPATHEnv()...)
 	return append(env, cfg.LogosOptLevelEnv()...)
 }
 
@@ -28,9 +29,16 @@ func logosInheritedTestEnv(name string) (string, bool) {
 	// level change with identical sources. No test binary branches on
 	// it; it only selects build flags. In plain Go mode the variable
 	// selects nothing, so a test that reads it must keep the normal
-	// environment-based cache invalidation.
+	// environment-based cache invalidation. The GOPATH entry that
+	// logosAppendTestEnv adds is part of what the test binary sees, so a
+	// test that reads GOPATH is keyed on that value.
 	if cfg.Logos && (name == "LOGOS_OPT_LEVEL" || runtime.GOOS == "windows" && strings.EqualFold(name, "LOGOS_OPT_LEVEL")) {
 		return "", false
+	}
+	if name == "GOPATH" || runtime.GOOS == "windows" && strings.EqualFold(name, "GOPATH") {
+		if env := cfg.LogosGOPATHEnv(); len(env) != 0 {
+			return strings.CutPrefix(env[0], "GOPATH=")
+		}
 	}
 	for i := len(cfg.OrigEnv) - 1; i >= 0; i-- {
 		key, value, ok := strings.Cut(cfg.OrigEnv[i], "=")

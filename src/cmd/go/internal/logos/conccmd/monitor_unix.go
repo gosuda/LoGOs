@@ -69,7 +69,7 @@ func monitor(ctx context.Context, verb string, inv invocation) {
 	go func() { findings <- relay(stream, findingsOut, inv.asJSON) }()
 
 	child := exec.CommandContext(ctx, self, inv.arguments...)
-	child.Args[0] = os.Args[0]
+	child.Args[0] = cfg.LogosChildArgv0()
 	child.Stdin = os.Stdin
 	child.Stdout = os.Stdout
 	scanner := &exitScanWriter{}
@@ -97,6 +97,7 @@ func monitor(ctx context.Context, verb string, inv invocation) {
 		child.Stderr = os.Stderr
 	}
 	child.Env = append(slices.Clip(cfg.OrigEnv), sinkEnv+"="+path)
+	child.Env = append(child.Env, cfg.LogosGOPATHEnv()...)
 	if verb == "run" {
 		child.Env = append(child.Env, base.ConcRunExitEnv+"=1")
 	}

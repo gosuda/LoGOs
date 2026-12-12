@@ -17,7 +17,7 @@ import (
 // that derive from GOPATH are then computed again without a default, so an
 // explicit GOPATH counts as changed whatever its value.
 func CheckLogosGOPATH() {
-	if !Logos {
+	if !Logos || logosRelaunchedFromGo {
 		return
 	}
 	def := gopath(build.Context{})
