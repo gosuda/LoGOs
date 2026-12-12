@@ -15,8 +15,8 @@ import (
 )
 
 // logosTypeQueryBody folds a logos/rt type-query instance while its
-// body is read. Implements alone requires !dict.shaped: shaping erases
-// method sets, while kind and struct layout survive it.
+// body is read. Shaping erases method sets. A collection shape retains
+// its key and element types unless those types themselves contain shapes.
 func logosTypeQueryBody(r *reader, pos src.XPos) bool {
 	fn := r.curfn
 	if r.inlFunc != nil {
@@ -102,7 +102,14 @@ func logosTildeIs(t, b *types.Type) (bool, bool) {
 	if !ok {
 		return false, false
 	}
-	return kt == kb, true
+	if kt != kb || kt != types.TSLICE && kt != types.TMAP {
+		return kt == kb, true
+	}
+	t, b = t.Underlying(), b.Underlying()
+	if t.HasShape() || b.HasShape() {
+		return false, false
+	}
+	return types.IdenticalStrict(t, b), true
 }
 
 func logosKind(t *types.Type) (types.Kind, bool) {

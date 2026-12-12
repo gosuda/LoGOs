@@ -332,7 +332,9 @@ Output:
 7
 ```
 
-`const switch T` picks a case by the type argument: exact cases match one named type, `~` cases match an underlying basic type, and interface cases expose that interface's method set. Unmatched types continue after the switch. A default arm and multiple types in one case are syntax errors.
+`const switch T` selects the first case that matches the type argument. A case can list several types. Exact cases match by type identity. A `~` case matches an underlying basic type, slice, or map. For example, `~[]string` matches `type Names []string` but not `[]Name` for `type Name string`. Interface cases expose the interface's methods. `default` matches any type at its position. If no case matches, execution continues after the switch.
+
+In a generic function, `const switch T` can match `case ~[]E:` at run time when `T` and `E` are type parameters. For a compile-time match such as `const switch Names`, use concrete element and key types on both sides.
 
 ### Tuples, lambdas, and chains
 

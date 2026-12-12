@@ -13,6 +13,7 @@ stdout '^sw-nums:123 <nil>$'
 stdout '^sw-words:abS <nil>$'
 stdout '^sw-point:S <nil>$'
 stdout '^sw-keep: <nil>$'
+stdout '^foreign: 3 1 -1$'
  cp stdout $WORK/eject-stdout.txt
 
 logos eject -o out
@@ -42,6 +43,7 @@ cp $GOROOT/test/logos/run/const_switch_rebind.lgo r/main.lgo
 cp $GOROOT/test/logos/run/const_switch_option.lgo q/main.lgo
 cp $GOROOT/test/logos/run/const_switch_typelist.lgo t/main.lgo
 cp $GOROOT/test/logos/run/const_switch_default.lgo d/main.lgo
+cp $GOROOT/test/logos/run/const_switch_collections.lgo c/main.lgo
 
 # rebinding of a switched variable, exact option cases over
 # basic, named, pointer, struct, and slice types, multi-type lists with
@@ -116,10 +118,31 @@ exec env -u GOROOT $UPROOT1272/bin/go run .
 cmp stdout $GOROOT/test/logos/run/const_switch_default.out
 cd ../..
 
+cd c
+logos run .
+cmp stdout $GOROOT/test/logos/run/const_switch_collections.out
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $GOROOT/test/logos/run/const_switch_collections.out
+cd ../..
+
+-- c/go.mod --
+module example.com/ejectconstswitchcollections
+
+go 1.27
+
 -- m/go.mod --
 module example.com/ejectconstswitch
 
 go 1.27
+
+-- m/p/p.lgo --
+package p
+
+type hidden int
+type List []hidden
+type Index = map[hidden]int
 
 -- m/main.lgo --
 package main
@@ -130,6 +153,8 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+
+	"example.com/ejectconstswitch/p"
 )
 
 func EncodeSlice[T any](buf []byte, items []T) ([]byte, error) {
@@ -174,6 +199,17 @@ func show(b []byte, err error) {
 	fmt.Printf("%s %v\n", b, err)
 }
 
+type otherList p.List
+type foreignIndex = p.Index
+
+func foreignLen[T any](v T, rows []T) int {
+	const switch T {
+	case ~p.List, ~foreignIndex:
+		return len(v) + len(rows[0])
+	}
+	return -1
+}
+
 func main() {
 	show(EncodeSlice([]byte("nums:"), []int64{1, 2, 3}))
 	show(EncodeSlice([]byte("words:"), []Word{{"a"}, {"b"}}))
@@ -185,6 +221,7 @@ func main() {
 	show(EncodeSwitch([]byte("sw-words:"), []Word{{"a"}, {"b"}}))
 	show(EncodeSwitch([]byte("sw-point:"), []Point{{1, 2}}))
 	show(EncodeSwitch([]byte("sw-keep:"), []string{"x", "y"}))
+	fmt.Println("foreign:", foreignLen(otherList{7}, []otherList{{1, 2}}), foreignLen(p.Index{1: 1}, []p.Index{{}}), foreignLen([]int{}, [][]int{}))
 }
 
 func EncodeOrKeep[T any](buf []byte, items []T) ([]byte, error) {

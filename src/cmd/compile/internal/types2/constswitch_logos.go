@@ -12,10 +12,11 @@ import (
 )
 
 const (
-	logosUnreachableCase = "[comptime::unreachable_case]"
-	logosSwitchNotType   = "[comptime::switch_not_type]"
-	logosCaseNotType     = "[comptime::case_not_type]"
-	logosTildeNotBasic   = "[comptime::tilde_not_basic]"
+	logosUnreachableCase  = "[comptime::unreachable_case]"
+	logosSwitchNotType    = "[comptime::switch_not_type]"
+	logosCaseNotType      = "[comptime::case_not_type]"
+	logosTildeNotBasic    = "[comptime::tilde_not_basic]"
+	logosTildeNotConcrete = "[comptime::tilde_not_concrete]"
 )
 
 type logosCaseKind int
@@ -34,7 +35,7 @@ type logosCaseInfo struct {
 	typ   Type
 	kind  logosCaseKind
 	tilde bool
-	tpar  *TypeParam
+	emit  Type // replacement for a tilde binding in lowered code
 	pend  bool // case type is an unbound f.Type: unknown until instantiation
 	vary  bool // case type is concrete in this check but varies across checks: an outer loop's bound f.Type, or a type parameter an instance substituted
 }
@@ -269,19 +270,32 @@ func (check *Checker) logosConstCaseElem(c *syntax.ConstSwitchCase, elem int, ta
 	check.record(&x)
 	owner := check.logosFieldTypeOwner[syntax.Unparen(e.Type)]
 	info := &logosCaseInfo{syn: c, elem: elem, epos: e.Type.Pos(), typ: x.typ(), tilde: e.Tilde, pend: check.logosFieldTypePend(owner), vary: check.logosFieldTypeVary(owner) || check.logosCtParamCase(e.Type)}
-	if tpar, ok := tag.(*TypeParam); ok {
-		info.tpar = tpar
-	}
 	info.kind = logosConstCaseKind(x.typ(), e.Tilde)
 	if info.kind == logosCaseTilde {
-		base, ok := underBasic(x.typ())
-		if !ok {
-			check.errorf(e.TildePos, InvalidSyntaxTree, "%s const switch tilde case needs a basic type, not %s", logosTildeNotBasic, x.typ())
+		info.typ = Unalias(info.typ).Underlying()
+		switch info.typ.(type) {
+		case *Basic:
+			info.emit = info.typ
+		case *Slice, *Map:
+			if !isTypeParam(tag) && (logosOpenCollection(tag) || logosOpenCollection(info.typ)) {
+				check.errorf(e.TildePos, InvalidSyntaxTree, "%s cannot fold const switch on %s against ~%s: slice elements, map keys, and map values must have concrete types", logosTildeNotConcrete, tag, x.typ())
+				return nil
+			}
+			info.emit = x.typ()
+		default:
+			check.errorf(e.TildePos, InvalidSyntaxTree, "%s const switch tilde case needs a basic, slice, or map type, not %s", logosTildeNotBasic, x.typ())
 			return nil
 		}
-		info.typ = base
 	}
 	return info
+}
+
+func logosOpenCollection(t Type) bool {
+	switch u := Unalias(t).Underlying().(type) {
+	case *Slice, *Map:
+		return logosContainsTypeParam(u, nil)
+	}
+	return false
 }
 
 // logosCtParamCase answers whether case type e names a type parameter
@@ -411,19 +425,14 @@ func logosConstTypeOf(info *Info, e syntax.Expr) Type {
 
 // logosConstElemMatches answers whether tag selects one const switch
 // element the way a const switch does: a default element matches every
-// tag, then exact, ~basic, or interface match.
+// tag, then exact, underlying, or interface match.
 func logosConstElemMatches(tag Type, typ Type, tilde bool, isDefault bool) bool {
 	if isDefault {
 		return true
 	}
 	switch logosConstCaseKind(typ, tilde) {
 	case logosCaseTilde:
-		ub, ok := Unalias(tag).Underlying().(*Basic)
-		if !ok {
-			return false
-		}
-		cb, ok := underBasic(typ)
-		return ok && Identical(ub, cb)
+		return Identical(Unalias(tag).Underlying(), Unalias(typ).Underlying())
 	case logosCaseIface:
 		if members := LogosConstCaseMembers(typ); members != nil {
 			return logosConstIncludes(members, tag)
@@ -442,13 +451,6 @@ func logosConstElemMatches(tag Type, typ Type, tilde bool, isDefault bool) bool 
 func isIfaceCase(t Type) bool {
 	_, ok := Unalias(t).Underlying().(*Interface)
 	return ok
-}
-
-func underBasic(t Type) (Type, bool) {
-	if b, ok := Unalias(t).Underlying().(*Basic); ok {
-		return b, true
-	}
-	return nil, false
 }
 
 func (check *Checker) logosCaseCovered(info *logosCaseInfo, seen []logosCaseInfo, tag Type, fieldTag, tagPend bool) bool {
@@ -520,7 +522,7 @@ func (check *Checker) logosCoversExact(prev *logosCaseInfo, typ Type) bool {
 	case logosCaseExact:
 		return Identical(prev.typ, typ)
 	case logosCaseTilde:
-		return logosUnderlyingIs(typ, prev.typ)
+		return Identical(Unalias(typ).Underlying(), prev.typ)
 	}
 	if members := LogosConstCaseMembers(prev.typ); members != nil {
 		return logosConstIncludes(members, typ)
@@ -558,11 +560,6 @@ func (check *Checker) logosCaseSatisfiable(c, tag Type, tagPend bool) bool {
 	// reachable for a tag of `type Tag = int`. Defined types stay
 	// distinct because Unalias preserves them.
 	return Identical(Unalias(c), Unalias(tag))
-}
-
-func logosUnderlyingIs(t, b Type) bool {
-	ub, ok := Unalias(t).Underlying().(*Basic)
-	return ok && Identical(ub, b)
 }
 
 func logosMethodSetCovers(super, sub *Interface) bool {
@@ -688,11 +685,8 @@ func (check *Checker) logosShadowConstTarget(tpar *TypeParam, info *logosCaseInf
 			}
 			emit := sub
 			if info.kind == logosCaseTilde {
-				// The lowered code spells the rebound variable with the
-				// basic case type (int, not the narrowed parameter), so the
-				// rebinding puns the storage; the tilde match guarantees
-				// identical layouts.
-				emit = check.subst(pos, v.Type(), makeSubstMap([]*TypeParam{tpar}, []Type{info.typ}), nil, check.context())
+				// A named collection may be the only accessible spelling of its layout.
+				emit = check.subst(pos, v.Type(), makeSubstMap([]*TypeParam{tpar}, []Type{info.emit}), nil, check.context())
 			}
 			shadowVar := NewVar(v.Pos(), v.Pkg(), v.Name(), sub)
 			shadowVar.SetKind(v.Kind())

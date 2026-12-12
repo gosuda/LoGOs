@@ -1,0 +1,99 @@
+// run
+
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Blob []byte
+type Strings []string
+type Numbers []int
+type Flags []bool
+type Labels map[string]string
+type Word string
+type Words []Word
+type Custom []byte
+
+func (Custom) String() string { return "custom" }
+
+func writeBytes(b []byte) string {
+	if b == nil {
+		return "nil bytes"
+	}
+	b[0]++
+	return string(b)
+}
+
+func writeSlice[E any](s []E) string {
+	if s == nil {
+		return "nil slice"
+	}
+	return fmt.Sprintf("%T:%v", s, s)
+}
+
+func stringMap(m map[string]string) string {
+	if m == nil {
+		return "nil map"
+	}
+	m["key"] = "new"
+	return "map"
+}
+
+func encode[T any](v T) string {
+	const switch T {
+	case fmt.Stringer:
+		return v.String()
+	case []byte:
+		return "exact"
+	case ~[]byte:
+		return writeBytes(v)
+	case ~[]string, ~[]bool, ~[]int:
+		return writeSlice(v)
+	case ~map[string]string:
+		return stringMap(v)
+	default:
+		return "other"
+	}
+	return "miss"
+}
+
+func element[E, T any](v T) bool {
+	const switch T {
+	case ~[]E:
+		return len(v) != 0
+	}
+	return false
+}
+
+func folded[T any]() string {
+	const if comptime.IsStruct[T]() {
+		return "struct"
+	}
+	const switch T {
+	case ~[]string:
+		return "strings"
+	case ~[]Word:
+		return "words"
+	case ~Labels:
+		return "labels"
+	default:
+		return "other"
+	}
+}
+
+func main() {
+	b := Blob{'a'}
+	m := Labels{}
+	blob := encode(b)
+	fmt.Println(encode(Custom{}), encode([]uint8{}), blob, b[0])
+	fmt.Println(encode(Strings{"a"}), encode(Flags{true}), encode(Numbers{7}))
+	labels := encode(m)
+	fmt.Println(labels, m["key"] ?? "lost")
+	fmt.Println(encode(Blob(nil)), encode(Strings(nil)), encode(Labels(nil)), encode(Strings{}))
+	fmt.Println(encode(Words{"a"}), encode(map[Word]string{}), encode(map[string]Word{}))
+	fmt.Println(encode([]float64{}), encode(3), encode[any](b))
+	fmt.Println(element[Word](Words{"x"}), element[string](Words{"x"}), element[Word](Strings{"x"}))
+	fmt.Println(folded[Strings](), folded[Words](), folded[map[string]string](), folded[map[Word]string]())
+}

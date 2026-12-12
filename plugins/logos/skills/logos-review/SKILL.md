@@ -97,9 +97,9 @@ Native rules also cover locks, layouts, and unsafe use: `concurrency::unguarded_
 
 ## Checklist (M7)
 
-Proven by `test/logos/run/const_if_nested.lgo`, `test/logos/codegen/const_if_dead.lgo`, `test/logos/run/const_for_const_if.lgo`, `test/logos/run/const_switch_order.lgo`, `test/logos/run/const_for_lines.lgo`, `src/internal/types/testdata/logos/const_if.lgo`, `src/internal/types/testdata/logos/const_switch.lgo`, `src/internal/types/testdata/logos/viewas.lgo`, and `src/cmd/go/testdata/script/logos_eject_const_for.txt`.
+Proven by `test/logos/run/const_if_nested.lgo`, `test/logos/codegen/const_if_dead.lgo`, `test/logos/run/const_for_const_if.lgo`, `test/logos/run/const_switch_order.lgo`, `test/logos/run/const_switch_collections.lgo`, `src/cmd/go/testdata/script/logos_eject_const_switch.txt`, `test/logos/run/const_for_lines.lgo`, `src/internal/types/testdata/logos/const_if.lgo`, `src/internal/types/testdata/logos/const_switch.lgo`, `src/internal/types/testdata/logos/viewas.lgo`, and `src/cmd/go/testdata/script/logos_eject_const_for.txt`.
 
-28. Comptime: `const if` conditions must be constant; `const for` iterates over struct fields in declaration order via `comptime.Fields[T]()`; `val.[f]` accesses fields within an enclosing `const for`; `const switch T` cases match top-down without shadowing; `comptime.ViewAs[T]` requires a plain POD struct without padding, bools, or pointers; comptime generic instantiations must not form cycles. Findings: `comptime::not_constant`, `comptime::const_for_fields`, `comptime::const_for_projection`, `comptime::circular_instantiation`, `comptime::unreachable_case`, `comptime::viewas_not_pod`, `comptime::runtime_use`, `comptime::node_limit`.
+28. Comptime: `const if` conditions must be constant; `const for` iterates over struct fields in declaration order via `comptime.Fields[T]()`; `val.[f]` accesses fields within an enclosing `const for`; `const switch T` cases match top-down without shadowing. Check that `~` applies only to basic types, slices, or maps. A named slice or map matches its underlying type, but its element and key types must match exactly. For a compile-time match of a `~` collection case, check that both sides have concrete element and key types. A type parameter tag permits run-time dispatch with cases such as `~[]E`. Check nil separately from empty collections. `comptime.ViewAs[T]` requires a plain POD struct without padding, bools, or pointers; comptime generic instantiations must not form cycles. Findings: `comptime::not_constant`, `comptime::const_for_fields`, `comptime::const_for_projection`, `comptime::circular_instantiation`, `comptime::unreachable_case`, `comptime::tilde_not_basic`, `comptime::tilde_not_concrete`, `comptime::viewas_not_pod`, `comptime::runtime_use`, `comptime::node_limit`.
 
 ## Checklist (M11)
 
@@ -164,6 +164,8 @@ Proven by `test/logos/run/json_marshal_test.lgo`, `test/logos/run/json_binary_te
 | `comptime::const_for_projection` | Project fields with `val.[f]` within an enclosing `const for`. |
 | `comptime::circular_instantiation` | Break recursive comptime generic type cycles. |
 | `comptime::unreachable_case` | Remove or reorder shadowed cases in `const switch`. |
+| `comptime::tilde_not_basic` | Use `~` only with an underlying basic, slice, or map type. |
+| `comptime::tilde_not_concrete` | For a compile-time match of a `~` slice or map case, use concrete element and key types in both the tag and the case. |
 | `comptime::viewas_not_pod` | Use a plain POD struct without padding, bools, pointers, interfaces, slices, maps, or strings in `comptime.ViewAs`. |
 | `comptime::runtime_use` | Restrict `comptime` types and values to compile-time expressions. |
 | `comptime::node_limit` | Reduce comptime AST unrolling or raise the limit with `logos build -gcflags=all=-logos.comptime_nodes=N ./...` (the `max_comptime_ast_nodes` TOML key was removed; a file that still holds it fails with `unknown key`). |
