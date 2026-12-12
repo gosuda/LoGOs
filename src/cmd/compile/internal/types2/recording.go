@@ -186,6 +186,11 @@ func (check *Checker) recordSelection(x *syntax.SelectorExpr, kind SelectionKind
 	if m := check.Selections; m != nil {
 		m[x] = &Selection{kind, recv, obj, index, indirect}
 	}
+	if check.conf.Logos && check.logosLiteralMethod.selector == x {
+		check.logosLiteralMethod.selector = nil
+		check.logosLiteralMethod.fn, _ = obj.(*Func)
+		check.logosLiteralMethod.kind = kind
+	}
 }
 
 func (check *Checker) recordScope(node syntax.Node, scope *Scope) {

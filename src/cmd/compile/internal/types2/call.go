@@ -182,6 +182,13 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	if check.logosSimdCall(x, call) { // logos M14-S1 hook: array reductions.
 		return statement
 	}
+	if check.conf.Logos && check.Selections == nil {
+		if selector := logosCallSelector(call.Fun); selector != nil {
+			saved := check.logosLiteralMethod
+			check.logosLiteralMethod = literalMethod{call: call, selector: selector}
+			defer func() { check.logosLiteralMethod = saved }()
+		}
+	}
 	var inst *syntax.IndexExpr // function instantiation, if any
 	if iexpr, _ := call.Fun.(*syntax.IndexExpr); iexpr != nil {
 		if check.indexExpr(x, iexpr) {
@@ -716,23 +723,27 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 	if len(args) > 0 {
 		context := check.sprintf("argument to %s", call.Fun)
 		check.logosCallResolveLambdas(sigParams, args)
-		check.logosPushGoCall(call) // logos M3-S5 hook.
-		if n > 0 {
-			check.logosPushGenericArgs(targs) // logos M3-S5 hook.
-		} else if rtargs := check.logosReceiverTypeArgs(call); len(rtargs) > 0 {
-			// A method of a generic type fills its declared
-			// type-parameter positions: substituted parameters are
-			// generic positions and take platform arguments.
-			check.logosPushGenericArgs(rtargs) // logos M3-S5 hook.
-		} else {
-			check.logosPushConcreteArgs() // logos M3-S5 hook.
+		if check.conf.Logos {
+			check.logosPushGoCall(call)  // logos M3-S5 hook.
+			defer check.logosPopGoCall() // logos M3-S5 hook.
+			if n > 0 {
+				check.logosPushGenericArgs(targs) // logos M3-S5 hook.
+			} else if rtargs := check.logosReceiverTypeArgs(call); len(rtargs) > 0 {
+				// A method of a generic type fills its declared
+				// type-parameter positions: substituted parameters are
+				// generic positions and take platform arguments.
+				check.logosPushGenericArgs(rtargs) // logos M3-S5 hook.
+			} else {
+				check.logosPushConcreteArgs() // logos M3-S5 hook.
+			}
+			defer check.logosPopGenericCall() // logos M3-S5 hook.
 		}
 		check.logosConstArgs(call, sigParams, args) // logos M5-S1 hook: const view arguments.
 		for i, a := range args {
-			check.assignment(a, sigParams.vars[i].typ, context)
+			check.assignOperand(a, sigParams.vars[i].typ, context, assignmentSlot{
+				goPointer: check.conf.Logos && a.isNil() && check.logosGoPointerParam(call, i),
+			})
 		}
-		check.logosPopGenericCall() // logos M3-S5 hook.
-		check.logosPopGoCall()      // logos M3-S5 hook.
 	}
 
 	return

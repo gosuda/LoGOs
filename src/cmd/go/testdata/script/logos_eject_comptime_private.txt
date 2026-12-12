@@ -1,0 +1,57 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOFLAGS=-p=4
+
+logos run -p 4 .
+stdout '^42$'
+cp stdout $WORK/native.txt
+logos eject -o out
+cd out
+exists $UPROOT1274/bin/go
+exec env -u GOROOT $UPROOT1274/bin/go build -p 4 -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout $WORK/native.txt
+
+-- go.mod --
+module example.com/probe
+
+go 1.27
+
+-- logos.toml --
+[build]
+cgo = "forbid"
+
+-- main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/probe/inertia"
+)
+
+type Page struct{}
+
+func main() {
+	fmt.Println(inertia.Render[Page]())
+}
+
+-- inertia/inertia.lgo --
+package inertia
+
+import "comptime"
+
+func Render[T any]() (got int) {
+	const if comptime.IsStruct[T]() {
+		defer save(&got, 40, 2)
+		panic("recover in helper")
+	}
+	return 0
+}
+
+func save(out *int, parts ...int) {
+	if recover() != nil {
+		*out = parts[0] + parts[1]
+	}
+}

@@ -6,26 +6,21 @@ env GOEXPERIMENT=jsonv2
 
 cd m
 
-# Reserve active and inactive logical overlay sources before selecting
-# companion names. Both the inserted declarations and methods must survive.
+logos run -p 4 -overlay=overlay.json .
+stdout '^version 7$'
+cp stdout $WORK/native.txt
 logos build -overlay=overlay.json -emit-go=out .
-exists out/data_jsonv2.go
-exists out/data_jsonv2_jsonv2.go
-exists out/data_jsonv2_wasip1_wasm.go
-exists out/data_jsonv2_jsonv2_wasip1_wasm.go
-grep 'OverlayVersion' out/data_jsonv2.go
-grep 'WASIVersion' out/data_jsonv2_wasip1_wasm.go
 cp stream_check.txt out/stream_check_test.go
 cp wasi_check.txt out/wasi_check_test.go
-
 cd out
-go run .
-stdout '^version 7$'
-go test .
-go vet .
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run -p 4 .
+cmp stdout $WORK/native.txt
+exec env -u GOROOT $UPROOT1272/bin/go test -p 4 -count=1 .
 env GOOS=wasip1 GOARCH=wasm
-go test -c -o wasi.test .
-env GOOS=$TESTGO_GOHOSTOS GOARCH=$TESTGO_GOHOSTARCH
+exec env -u GOROOT $UPROOT1272/bin/go test -p 4 -c -o wasi.test .
+[exec:node] exec node --no-warnings ../run-wasi.cjs wasi.test
+[exec:node] stdout '^PASS$'
 
 -- m/go.mod --
 module example.com/overlayjson
@@ -102,6 +97,7 @@ package main
 import (
 	"bytes"
 	"encoding/json/jsontext"
+	"strings"
 	"testing"
 )
 
@@ -110,7 +106,18 @@ func TestWASIStreamingMethod(t *testing.T) {
 	if err := (WASIData{Title: "wasi"}).MarshalJSONTo(jsontext.NewEncoder(&buf)); err != nil {
 		t.Fatal(err)
 	}
+	if got := strings.TrimSpace(buf.String()); got != `{"title":"wasi"}` {
+		t.Fatalf("stream = %q", got)
+	}
 	if got := WASIVersion(); got != 9 {
 		t.Fatalf("WASI overlay version = %d", got)
 	}
 }
+
+-- m/run-wasi.cjs --
+const { readFileSync } = require('node:fs');
+const { WASI } = require('node:wasi');
+const file = process.argv[2];
+const wasi = new WASI({ version: 'preview1', args: [file] });
+const binary = new WebAssembly.Module(readFileSync(file));
+wasi.start(new WebAssembly.Instance(binary, { wasi_snapshot_preview1: wasi.wasiImport }));

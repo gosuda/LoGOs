@@ -137,6 +137,7 @@ The output MUST NOT emit `_logos_errors` imports [T-0.3].
 Among support imports, lowered files before eject MUST import only `_logos_rt "logos/rt"`, `_logos_json "logos/rt/json"`, plus `_logos_unsafe "unsafe"` where needed, in addition to standard library imports under reserved `_logos_` aliases. Ejected files MUST spell those support imports as `_logos_rt "github.com/gosuda/loGos/rt"` and `_logos_json "github.com/gosuda/loGos/rt/json"` (the eject rewrite in `src/cmd/go/internal/logos/eject/eject.go:supportPathEdit`).
 The tool MUST write ejected files only inside DIR, and it MUST NOT change the source tree outside DIR; DIR MAY be inside the source tree [T-0.3].
 Ejected code MUST build with an upstream Go 1.27.2 toolchain [T-0.3].
+Each ejected comptime instance MUST use only imports and declarations that its output package can access under upstream Go rules. If eject cannot preserve this access, it MUST report the instance and the inaccessible package or declaration [T-0.3][T-205].
 The tool MUST refuse a standard-library selector with no upstream spelling at its source location with `portability::fork_stdlib_api`, instead of writing output that upstream Go rejects [T-0.3]. Public upstream fields, including interface-valued fields and fields of generic structs, MUST remain valid. A selector occurrence with an explicit ejection rewrite is valid only in the supported call shape; the direct `net/http.Server.EnableHTTP2ExtendedConnect()` call is mapped, while escaping method values and method expressions remain rejected [T-0.3].
 A Go package that imports a LoGOs package MUST see each exported declaration with the Go-facing signature that `logos eject` emits for it [T-0.3][R-U2].
 The output MUST NOT emit colliding helper imports. [T-0.3]
@@ -763,7 +764,7 @@ Pointer-free constant data MUST live in read-only memory before any init runs. [
 
 Option types MUST have the same type meaning in every explicit generic-argument slot, including the first argument of a function, method, or generic type literal. Parentheses MUST retain their binding: `*T?` is an optional pointer, while `*(T?)` is a non-nil pointer to an option. [T-202]
 
-Assigning `nil` to `*T` MUST fail with `[correctness::nil_to_nonnil]`. [T-202]
+Assigning `nil` to a non-nil `*T` MUST fail with `[correctness::nil_to_nonnil]`. [T-202]
 
 `var p *T` MUST fail compilation. [T-202]
 
@@ -780,6 +781,11 @@ Zero-clearing through `*p = S{}` MUST fail with `[correctness::nonnil_uninitiali
 `var t T` for a type parameter MUST be allowed. [T-202]
 
 Pointers from Go-mode declarations (the standard library, every other Go package, and cgo-generated declarations) MUST be platform pointers. [T-202][A-STD][R-U2]
+
+A `.lgo` caller MAY pass literal `nil` directly to a function or concrete method declared in a Go package. [T-202][R-U2]
+The parameter MUST be a pointer before instantiation. For a variadic argument, this rule applies to the declared element type. [T-202]
+This permission MUST NOT apply to a method expression's receiver, an interface call, an optional selection, or a call through a function value. [T-202]
+It MUST NOT extend to elements of a tuple or composite argument, or to the body of a callback or lambda. [T-202]
 
 A `.lgo` file MAY import any Go package, and each declaration that it imports MUST be a platform declaration. [R-U2]
 
@@ -1297,7 +1303,11 @@ Instances MUST be memoized per type-argument list. [T-205]
 
 `logos eject` MUST print an instance only one time, in a generated file of its defining package, as a non-generic function `<f>_logosct_<h>`, when all of these conditions are true. The defining package is not `main` and is not an external test package. The first element of its import path contains a dot, so it is not a standard-library package. Each named type in the type arguments is a package-level type of the defining package or an exported type of a package that the defining package imports. Each field and each method of a type literal in the type arguments is exported or belongs to the defining package. Each instance that the instance calls obeys this rule too. `h` is the first 12 hexadecimal digits of the instance ID, so each package that needs the instance prints the same file. [T-205]
 
-`logos eject` MUST print each other instance that a package needs as a non-generic function `<f>_logosct<N>` in that package. N counts the instances of one name that the package prints. `logos eject` MUST rename the call sites of all instances. An instance printed outside its defining package that names an unexported identifier, field, or method of another package MUST fail eject with `[comptime::unexported_in_exported]`. [T-205]
+`logos eject` MUST print each other instance that a package needs as a non-generic function `<f>_logosct<N>` in that package. N counts the instances of one name that the package prints. `logos eject` MUST rename the call sites of all instances. [T-205]
+
+If the output package cannot access a package-level function directly, `logos eject` MUST use an exported bridge when all of these conditions hold. The output package can import the generic's defining package, and `logos eject` can write that package. The defining package can access the target function and name its concrete signature and all type arguments. The bridge MUST return the function value. Bridges for different qualified targets or different emitted signatures MUST have distinct names, including across build variants. [T-205]
+
+If a required import remains inaccessible, `logos eject` MUST fail with `[portability::eject_import_visibility]`. If the printed instance still names an unexported identifier, field, or method of another package, `logos eject` MUST fail with `[comptime::unexported_in_exported]`. [T-205]
 
 An instance printed outside its defining package MUST spell each type declared in its body by its bare name. Such an instance that keeps a variable whose type names a type declared in its body, such as the tables of a const map over that type, MUST fail eject with `[comptime::copied_instance_state]`: the native build holds that variable once per instance, while each package that prints the instance would hold its own copy with its own body type. [T-205]
 
@@ -2559,7 +2569,7 @@ The toolchain is one complete toolchain for Go and LoGOs: Go packages and LoGOs 
 
 ### 18.2 Compiler-made names
 
-Compiler-made names use the `_logos_` prefix; an ejected comptime instance name puts `_logosct` after the generic's name (`<f>_logosct<N>` or `<f>_logosct_<h>`, Sec 2.5). The only exceptions are the Go-fixed method names `MarshalJSON`, `UnmarshalJSON`, `MarshalBinary`, `AppendBinary`, and `UnmarshalBinary`, and the exported property accessors `Logos_GetF` and `Logos_SetF` of Sec 2.3, which Go importers can call.
+Compiler-made names use the `_logos_` prefix; an ejected comptime instance name puts `_logosct` after the generic's name (`<f>_logosct<N>` or `<f>_logosct_<h>`, Sec 2.5). The only exceptions are the Go-fixed method names `MarshalJSON`, `UnmarshalJSON`, `MarshalBinary`, `AppendBinary`, and `UnmarshalBinary`, the exported function bridges with prefix `LogosEject_` of Sec 2.5, and the exported property accessors `Logos_GetF` and `Logos_SetF` of Sec 2.3, which Go importers can call.
 Tuple temporary names MUST be distinct across all files and expansion sites of a package, including sites with identical source coordinates. Repeated compilation of the same ordered inputs MUST produce the same names. Source diagnostics MUST retain the original positions. [T-204.1]
 Separately lowered inactive files MUST retain distinct tuple temporary names when combined in an ejected package. [T-204.1]
 For example, the lowering of `v := parse(s)?` reads as follows (temporary names and site indices vary by position).

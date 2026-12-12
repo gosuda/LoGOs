@@ -75,6 +75,7 @@ type typeWriter struct {
 	pkgInfo      bool           // package-annotate first unexported-type field to avoid confusing type description
 	logosCgoPkg  *Package       // original C spellings for this source package
 	logosLocal   bool           // spell function-local type names bare
+	logosName    func(Object)
 	logosNames   func(*TypeName) string
 }
 
@@ -155,6 +156,9 @@ func (w *typeWriter) typ(typ Type) {
 		for i, f := range t.fields {
 			if i > 0 {
 				w.byte(';')
+			}
+			if w.logosName != nil {
+				w.logosName(f)
 			}
 
 			// If disambiguating one struct for another, look for the first unexported field.
@@ -277,6 +281,9 @@ func (w *typeWriter) typ(typ Type) {
 					w.byte(';')
 				}
 				first = false
+				if w.logosName != nil {
+					w.logosName(m)
+				}
 				w.string(m.name)
 				w.signature(m.typ.(*Signature))
 			}

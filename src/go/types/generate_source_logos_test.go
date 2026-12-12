@@ -42,19 +42,6 @@ func goTypesSource(filename string, src []byte) []byte {
 				saved := check.logosNarrow
 				check.logosNarrow = facts`, `			check.later(func() {`)
 		replace(`				check.logosNarrow = saved`, "")
-	case "typestring.go":
-		// stripLogosFields removes the trailing compiler fields and their
-		// positional initializers together, checking the original arity.
-		replace(`	return &typeWriter{buf: buf, seen: make(map[Type]bool), qf: qf, paramNames: true}`,
-			`	return &typeWriter{buf, make(map[Type]bool), qf, nil, nil, true, false, false, nil, false, nil}`)
-		replace(`	return &typeWriter{buf: buf, seen: make(map[Type]bool), ctxt: ctxt}`,
-			`	return &typeWriter{buf, make(map[Type]bool), nil, ctxt, nil, false, false, false, nil, false, nil}`)
-		replace(`		w.typeName(t.Obj())
-		if t.inst != nil {`, `		w.typeName(t.obj) // when hashing written for readability of the hash only
-		if t.inst != nil {`)
-		replace(`	case *Alias:
-		w.typeName(t.Obj())`, `	case *Alias:
-		w.typeName(t.obj)`)
 	}
 	return src
 }

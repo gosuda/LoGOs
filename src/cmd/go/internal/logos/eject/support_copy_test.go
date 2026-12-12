@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"cmd/go/internal/fsys"
+	"cmd/internal/logos/ejectpath"
 )
 
 // The support copy has one form. A build tag of the toolchain that
@@ -30,7 +31,7 @@ func TestSupportCopyDoesNotDependOnToolchainBuildTags(t *testing.T) {
 		if _, err := copyEjectedSupport(src, "", dst, []string{"logos/" + pkg}); err != nil {
 			t.Fatalf("logos/%s: %v", pkg, err)
 		}
-		rel, _ := supportRelPath("logos/" + pkg)
+		rel, _ := ejectpath.SupportRelPath("logos/" + pkg)
 		own, err := filepath.Glob(filepath.Join(dst, filepath.FromSlash(rel), "*.go"))
 		if err != nil || len(own) == 0 {
 			t.Fatalf("logos/%s: the copy holds %d files, error %v", pkg, len(own), err)

@@ -15,15 +15,13 @@ func LogosTypeStringWithNames(typ Type, qf Qualifier, names func(*TypeName) stri
 	return buf.String()
 }
 
-// LogosLocalTypeString is TypeString, except that a type declared in a
-// function body is spelled by its bare name. logos eject prints a comptime
-// instance body, with the types it declares, into packages other than the
-// defining package, where the defining package's qualifier does not reach
-// such a type.
-func LogosLocalTypeString(typ Type, qf Qualifier) string {
+// LogosEjectTypeString visits the objects named by the printed type.
+// It spells function-local types without a package qualifier.
+func LogosEjectTypeString(typ Type, qf Qualifier, visit func(Object)) string {
 	var buf bytes.Buffer
 	w := newTypeWriter(&buf, qf)
 	w.logosLocal = true
+	w.logosName = visit
 	w.typ(typ)
 	return buf.String()
 }
@@ -34,6 +32,9 @@ func (w *typeWriter) logosTypeName(obj *TypeName) bool {
 	if w.logosLocal && obj.pkg != nil && obj.parent != nil && obj.parent != obj.pkg.scope {
 		w.string(obj.name)
 		return true
+	}
+	if w.logosName != nil {
+		w.logosName(obj)
 	}
 	return w.logosCgoTypeName(obj)
 }

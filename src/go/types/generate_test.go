@@ -1041,7 +1041,7 @@ var logosDecls = map[string]bool{
 }
 var logosFields = map[string]map[string]bool{
 	"Func":       {"logosReadonly": true, "logosAssert": true},
-	"typeWriter": {"logosCgoPkg": true, "logosLocal": true, "logosNames": true},
+	"typeWriter": {"logosCgoPkg": true, "logosLocal": true, "logosName": true, "logosNames": true},
 	"Named":      {"logosCtLocal": true},
 	"Package":    {"logosDerived": true, "logosCtLocals": true},
 	"Scope":      {"logosUsageDeferred": true},
@@ -1190,7 +1190,8 @@ func recvName(fn *ast.FuncDecl) string {
 
 // logosParams is the set of types2-only parameter types.
 var logosParams = map[string]bool{
-	"resultSlot": true,
+	"assignmentSlot": true,
+	"resultSlot":     true,
 }
 
 // stripLogosParams drops the parameters of a logosParams type from the

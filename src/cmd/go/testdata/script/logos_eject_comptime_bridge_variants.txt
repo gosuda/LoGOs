@@ -1,0 +1,86 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOFLAGS=-p=4
+
+# Both callers need a local instance. The same private target has two
+# signatures, and on non-Windows hosts two targets share a signature.
+# The shared offset helper must only instantiate where its argument type exists.
+logos run .
+[!GOOS:windows] stderr '^42$'
+[GOOS:windows] stderr '^66$'
+cp stderr $WORK/native.txt
+logos eject -o out
+cd out
+exists $UPROOT1274/bin/go
+env GOROOT=$UPROOT1274
+exec $GOROOT/bin/go build -o app$GOEXE .
+exec ./app$GOEXE
+cmp stderr $WORK/native.txt
+
+[!GOOS:windows] env GOOS=windows
+[GOOS:windows] env GOOS=linux
+env GOARCH=amd64
+exec $GOROOT/bin/go build -o cross .
+
+-- go.mod --
+module example.com/variants
+
+go 1.27
+
+-- main_other.lgo --
+//go:build !windows
+
+package main
+
+import "example.com/variants/lib"
+
+type Page struct{}
+
+func main() { println(lib.Render[Page, lib.NonWindows]()) }
+
+-- main_windows.lgo --
+package main
+
+import "example.com/variants/lib"
+
+type Page struct{}
+
+func main() { println(lib.Render[Page, lib.Windows]()) }
+
+-- lib/render.lgo --
+package lib
+
+import "comptime"
+
+func Render[T, U any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(number()) + int(offset[U]()) + bonus[U]()
+	}
+	return 0
+}
+
+func offset[U any]() int32 { return 1 }
+
+func bonus[U any]() int {
+	const if comptime.IsStruct[U]() {
+		return 1
+	}
+	return 0
+}
+
+-- lib/number_other.lgo --
+//go:build !windows
+
+package lib
+
+type NonWindows struct{}
+
+func number() int32 { return 40 }
+
+-- lib/number_windows.lgo --
+package lib
+
+type Windows struct{}
+
+func number() int64 { return 64 }
