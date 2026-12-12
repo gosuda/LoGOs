@@ -245,14 +245,65 @@ func (check *Checker) logosZeroNew(arg syntax.Expr, T Type) {
 	}
 }
 
+type assignmentSlot struct {
+	result    resultSlot
+	goPointer bool
+}
+
+type literalMethod struct {
+	call     *syntax.CallExpr
+	selector *syntax.SelectorExpr
+	fn       *Func
+	kind     SelectionKind
+}
+
+func (check *Checker) logosGoPointerParam(call *syntax.CallExpr, i int) bool {
+	var fn *Func
+	var kind SelectionKind
+	if sel := check.Selections[logosCallSelector(call.Fun)]; sel != nil {
+		fn, _ = sel.Obj().(*Func)
+		kind = sel.Kind()
+	} else if method := check.logosLiteralMethod; method.call == call && method.fn != nil {
+		fn, kind = method.fn, method.kind
+	} else {
+		fn = check.logosFuncOfExpr(call.Fun)
+	}
+	if fn == nil || !check.logosIsGoPkg(fn.Pkg()) {
+		return false
+	}
+	sig := fn.Origin().Signature()
+	if recv := sig.Recv(); recv != nil {
+		if kind != MethodVal && kind != MethodExpr || IsInterface(recv.Type()) {
+			return false
+		}
+		if kind == MethodExpr {
+			i--
+		}
+	}
+	if i < 0 {
+		return false
+	}
+	params := sig.Params()
+	if sig.Variadic() && !hasDots(call) && i >= params.Len()-1 {
+		rest := params.At(params.Len() - 1).Type().(*Slice)
+		_, ok := Unalias(rest.Elem()).(*Pointer)
+		return ok
+	}
+	if i >= params.Len() {
+		return false
+	}
+	_, ok := Unalias(params.At(i).Type()).(*Pointer)
+	return ok
+}
+
 // logosNilToNonNil rejects storing the nil literal into a declared
 // non-nil location. Only compile-time nils report; typed values stay
 // silent for the S5 run-time check. It returns true when it reported.
-func (check *Checker) logosNilToNonNil(x *operand, T Type) bool {
+func (check *Checker) logosNilToNonNil(x *operand, T Type, slot assignmentSlot) bool {
 	if !check.isLogosFile(x) || !x.isNil() || !isValid(T) {
 		return false
 	}
-	if !check.logosIsNonNilPointer(T) {
+	if slot.goPointer || !check.logosIsNonNilPointer(T) {
 		return false
 	}
 	check.errorf(x, IncompatibleAssign, "%s cannot assign nil to non-nil %s", logosNilToNonNil, T)

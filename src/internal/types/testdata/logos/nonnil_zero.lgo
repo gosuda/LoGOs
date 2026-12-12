@@ -6,6 +6,8 @@ package p
 
 import (
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -68,6 +70,25 @@ func zeroClear(ph *Holder) {
 
 func nilAssign(q *User) {
 	q = nil /* ERROR "[correctness::nil_to_nonnil] cannot assign nil to non-nil *User" */
+}
+
+func nilPointerArgument(local func(*slog.HandlerOptions)) {
+	slog.NewTextHandler(io.Discard, nil)
+	local(nil /* ERROR "[correctness::nil_to_nonnil]" */)
+}
+
+type handler struct{}
+
+func (handler) ServeHTTP(_ http.ResponseWriter, r *http.Request) { _ = r.Method }
+
+func _Cfunc_take(p *int) int { return *p }
+
+func nilIndirect() {
+	var h http.Handler = handler{}
+	h.ServeHTTP(nil, nil /* ERROR "nil_to_nonnil" */)
+	f := http.HandlerFunc(handler{}.ServeHTTP)
+	f(nil, nil /* ERROR "nil_to_nonnil" */)
+	_ = _Cfunc_take(nil /* ERROR "nil_to_nonnil" */)
 }
 
 func nilInit(q *User) {
