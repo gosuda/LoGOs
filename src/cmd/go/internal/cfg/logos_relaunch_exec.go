@@ -34,7 +34,7 @@ func relaunchExecCode(exe string) (int, bool, error) {
 	if env == nil {
 		env = os.Environ()
 	}
-	env = append(env, logosRelaunchEnv+"=1")
+	env = SelfEnv(env)
 	if runtime.GOOS == "windows" {
 		cmd := exec.Command(exe, argv[1:]...)
 		cmd.Args[0] = argv[0]

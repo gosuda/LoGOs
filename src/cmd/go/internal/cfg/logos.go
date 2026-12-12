@@ -30,6 +30,16 @@ func init() {
 	}
 }
 
+// SelfEnv returns env for a run of this toolchain inside the current
+// command. Unless the command started as logos, the run keeps the go
+// workspace defaults.
+func SelfEnv(env []string) []string {
+	if DirectLogos {
+		return env
+	}
+	return append(env, logosRelaunchEnv+"=1")
+}
+
 // WasmLoader is the text of the host loader a wasm build writes beside its
 // output. cmd/go/internal/logos sets it at program start, because that
 // package imports the packages that import work and so work cannot import

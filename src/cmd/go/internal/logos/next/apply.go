@@ -425,7 +425,7 @@ func (s *moduleSnapshot) preflight(ctx context.Context, files []conversionFile) 
 		cmd := exec.CommandContext(ctx, exe, args...)
 		cmd.Args[0] = "logos"
 		cmd.Dir = dir
-		cmd.Env = append(cmd.Environ(),
+		cmd.Env = append(cfg.SelfEnv(cmd.Environ()),
 			"GOFLAGS="+cfg.Getenv("GOFLAGS"), "GOWORK=off", "GOTOOLCHAIN=local",
 			"GOPROXY=off", "GONOPROXY=none", "GOSUMDB=off", "GOAUTH=off",
 			"TEST_TELEMETRY_DIR="+filepath.Join(dir, ".telemetry"), "GO_TELEMETRY_CHILD=2",

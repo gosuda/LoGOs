@@ -96,7 +96,7 @@ func monitor(ctx context.Context, verb string, inv invocation) {
 	} else {
 		child.Stderr = os.Stderr
 	}
-	child.Env = append(slices.Clip(cfg.OrigEnv), sinkEnv+"="+path)
+	child.Env = append(cfg.SelfEnv(slices.Clip(cfg.OrigEnv)), sinkEnv+"="+path)
 	if verb == "run" {
 		child.Env = append(child.Env, base.ConcRunExitEnv+"=1")
 	}

@@ -155,7 +155,7 @@ func logosHints(p *load.Package, stage string) json.RawMessage {
 	cmd := exec.Command(exe, append(args, sources...)...)
 	cmd.Args[0] = "logos"
 	cmd.Dir = p.Dir
-	cmd.Env = logosHintsEnv(p)
+	cmd.Env = cfg.SelfEnv(logosHintsEnv(p))
 	if err := cmd.Run(); err != nil {
 		return nil
 	}
