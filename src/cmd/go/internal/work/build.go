@@ -785,8 +785,8 @@ func InstallPackages(ld *modload.Loader, ctx context.Context, patterns []string,
 			case p.ConflictDir != "":
 				base.Errorf("go: no install location for %s: hidden by %s", p.Dir, p.ConflictDir)
 			default:
-				base.Errorf("go: no install location for directory %s outside GOPATH\n"+
-					"\tFor more details see: 'go help gopath'", p.Dir)
+				base.Errorf("go: no install location for directory %s outside GOPATH%s\n"+
+					"\tFor more details see: 'go help gopath'", p.Dir, cfg.LogosGoPathReason())
 			}
 		}
 	}

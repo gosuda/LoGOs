@@ -653,6 +653,9 @@ func gopathDir(rel string) string {
 
 // Keep consistent with go/build.defaultGOPATH.
 func gopath(ctxt build.Context) string {
+	if Logos {
+		return logosGOPATH()
+	}
 	if len(ctxt.GOPATH) > 0 {
 		return ctxt.GOPATH
 	}

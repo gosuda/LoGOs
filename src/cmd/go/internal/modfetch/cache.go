@@ -812,7 +812,7 @@ func checkCacheDir(ctx context.Context) error {
 	if cfg.GOMODCACHE == "" {
 		// modload.Init exits if GOPATH[0] is empty, and cfg.GOMODCACHE
 		// is set to GOPATH[0]/pkg/mod if GOMODCACHE is empty, so this should never happen.
-		return fmt.Errorf("module cache not found: neither GOMODCACHE nor GOPATH is set")
+		return fmt.Errorf("module cache not found: neither GOMODCACHE nor GOPATH is set%s", cfg.LogosGoPathReason())
 	}
 	if !filepath.IsAbs(cfg.GOMODCACHE) {
 		counterErrorsGOMODCACHEEntryRelative.Inc()

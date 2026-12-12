@@ -9,6 +9,7 @@ import (
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/help"
 	"cmd/go/internal/logos/conccmd"
 	"cmd/go/internal/logos/contextcmd"
 	"cmd/go/internal/logos/eject"
@@ -16,6 +17,7 @@ import (
 	"cmd/go/internal/logos/lsp"
 	"cmd/go/internal/logos/next"
 	"cmd/go/internal/logos/settings"
+	"cmd/go/internal/work"
 )
 
 func ConfigureCommand(cmd *base.Command) {
@@ -36,6 +38,21 @@ func ConfigureCommand(cmd *base.Command) {
 	addJSONDiagnosticsFlag(cmd.Lookup("build"))
 	addJSONDiagnosticsFlag(cmd.Lookup("lint"))
 	addWasmLoaderHelp(cmd.Lookup("build"))
+	restateDefaultGOPATH()
+}
+
+// restateDefaultGOPATH makes the help texts that state the default GOPATH
+// name the default of the logos command, the LoGOs directory in the home
+// directory.
+func restateDefaultGOPATH() {
+	help.HelpGopath.Long = strings.Replace(help.HelpGopath.Long, `to a subdirectory named "go" in the user's home directory
+($HOME/go on Unix, %USERPROFILE%\go on Windows),
+unless that directory holds a Go distribution.
+Run "go env GOPATH"`, `to a subdirectory named "LoGOs" in the user's home directory
+($HOME/LoGOs on Unix, %USERPROFILE%\LoGOs on Windows),
+unless that directory is the root of the logos toolchain.
+Run "logos env GOPATH"`, 1)
+	work.CmdInstall.Long = strings.Replace(work.CmdInstall.Long, "$HOME/go/bin", "$HOME/LoGOs/bin", 1)
 }
 
 func addPedanticFlag(cmd *base.Command) {

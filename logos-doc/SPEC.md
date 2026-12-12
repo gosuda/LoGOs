@@ -87,6 +87,12 @@ The target scan skips the value of every flag that takes one, in both the `-flag
 A `...` pattern tests every directory it can name: only a directory whose import path matches the full pattern counts. A `vendor` tree counts only when the pattern names that vendor path. Directories a `go.mod` `ignore` directive excludes never count [T-0.1][A-LGOSEL].
 Plain `go` MUST ignore `.lgo` files while it loads packages [T-0.1][A-LGOSEL].
 Under `logos`, the `-O` level resolves from the flag, then `LOGOS_OPT_LEVEL`, then the `logos.toml` at the main module root of the build; a root without `logos.toml` uses the default [T-0.1][A-LGOSEL].
+Under `logos`, the default `GOPATH` MUST be the `LoGOs` directory in the home directory: `$HOME/LoGOs`, `%USERPROFILE%\LoGOs` on Windows, and `$home/LoGOs` on Plan 9 [T-0.1].
+Plain `go` MUST keep the upstream default `$HOME/go` [T-0.1][R-U1].
+An explicit `GOPATH` MUST keep the upstream precedence in both modes [T-0.1].
+The `logos env -changed` command MUST report `GOPATH` exactly when its value differs from the `logos` default [T-0.1].
+The module cache, the install directory, and the checksum database state MUST follow the `GOPATH` of the mode [T-0.1].
+When the `LoGOs` directory is the toolchain root, `logos` MUST NOT use it as the default: an operation that needs `GOPATH` MUST fail with an error that names the directory and tells the user to set `GOPATH` or to keep the checkout in another directory [T-0.1].
 Packages from `golang.org/x` and other third-party Go modules MUST count as Go packages that `.lgo` code MAY import [A-XMOD][R-U2].
 A LoGOs package MUST NOT hold a generated `.go` file except cgo outputs [A-CODEGEN].
 A generator MAY write `.go` files into a Go package that a LoGOs package imports [A-CODEGEN][R-U2].
