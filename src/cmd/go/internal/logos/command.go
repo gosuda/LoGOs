@@ -56,6 +56,7 @@ A direct logos invocation exports its effective GOPATH to its children.
 The go command keeps its own default even when it automatically switches
 to LoGOs mode. A program that calls logos by name starts a new invocation.
 Run "logos env GOPATH"`, 1)
+	help.HelpGopath.Long = strings.Replace(help.HelpGopath.Long, "The module cache is stored in the directory specified by\nGOPATH/pkg/mod.", "A checkout at $HOME/LoGOs from an earlier install is the default GOPATH of a new toolchain installed elsewhere: its bin receives the installed commands and its pkg/mod receives the module cache. Move that checkout, or set GOPATH, before you install or clean.\n\nThe module cache is stored in the directory specified by\nGOPATH/pkg/mod.", 1)
 	help.HelpEnvironment.Long = strings.Replace(help.HelpEnvironment.Long, "See: 'go help gopath'.", "See: 'logos help gopath'.", 1)
 	work.CmdInstall.Long = strings.Replace(work.CmdInstall.Long, "$HOME/go/bin", "$HOME/LoGOs/bin", 1)
 }

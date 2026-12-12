@@ -109,6 +109,7 @@ logos install .
 - If `go` is not on `PATH`, or `command -v go` finds a LoGOs build instead of upstream Go, pass the upstream root directly: `GOROOT_BOOTSTRAP=/path/to/go`.
 - The build installs `bin/go` and `bin/logos` in the repository. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN` in each shell that uses them.
 - `logos install` puts commands in `GOBIN`, or else in the `bin` directory of `logos env GOPATH`, which is `~/LoGOs` by default while plain `go` keeps `~/go`; add that directory to `PATH` to run them.
+- Upgrade note: a checkout at `~/LoGOs` from earlier instructions is the default GOPATH of a new toolchain installed elsewhere. `logos install` then writes to its `bin`, and `logos mod download` and `logos clean -modcache` use its `pkg/mod`. Move the old checkout out of `~/LoGOs`, or set `GOPATH` (or `GOBIN` and `GOMODCACHE`), before you install or clean.
 - `README.go.md` is the upstream Go README retained for the base project; it does not document a LoGOs binary installer.
 
 The user env file is shared with Go. A saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. If `~/go/bin` comes first on `PATH`, a tool there shadows a freshly installed tool of the same name in `~/LoGOs/bin`.
