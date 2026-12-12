@@ -2072,7 +2072,7 @@ func constTableSymbolType(tb testing.TB) string {
 			tb.Fatal(err)
 		}
 	}
-	env := append(os.Environ(), "GOFLAGS=", "GOPROXY=off", "GOTOOLCHAIN=local")
+	env := append(os.Environ(), "GOFLAGS=", "GOPROXY=off", "GOTOOLCHAIN=local", "GOPATH="+tb.TempDir())
 	build := testenv.Command(tb, logosTool, "build", "-o", "probe.exe", ".")
 	build.Dir = dir
 	build.Env = env

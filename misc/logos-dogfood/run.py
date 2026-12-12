@@ -667,6 +667,7 @@ def environment(
         "PATH": f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}",
         "GOCACHE": str(cache),
         "GOMODCACHE": str(modules),
+        "GOPATH": str(cache.parent / "gopath"),
         "GOTOOLCHAIN": "local",
         "GOWORK": "off",
         "GOENV": "off",

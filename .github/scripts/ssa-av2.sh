@@ -74,6 +74,7 @@ export GOENV=off GOFLAGS='' GOWORK=off GOPROXY=off GOTOOLCHAIN=local
 if [[ $(env -u GOROOT "$fork/bin/go" env GOARCH) == amd64 ]]; then export GOAMD64=v3; fi
 test -f "$fork/test/logos/run/autovec.lgo"
 smoke=$(mktemp -d "$RUNNER_TEMP/autovec-eject.XXXXXX")
+export GOPATH="$smoke/gopath"
 for name in autovec autovec_expr autovec_start; do
   fixture="$fork/test/logos/run/$name.lgo"
   if [[ ! -f "$fixture" ]]; then continue; fi

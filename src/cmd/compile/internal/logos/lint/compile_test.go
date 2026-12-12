@@ -13,6 +13,10 @@ import (
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
+
 // compileResult is the outcome of one run of the compiler tool.
 type compileResult struct {
 	output   string

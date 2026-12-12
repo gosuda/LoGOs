@@ -82,7 +82,7 @@ func TestReaderUsesOrdinaryPackage(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	env := []string{"GO111MODULE=on", "GOWORK=off", "GOENV=off", "GOFLAGS=", "GOPROXY=off",
+	env := []string{"GOPATH=" + t.TempDir(), "GO111MODULE=on", "GOWORK=off", "GOENV=off", "GOFLAGS=", "GOPROXY=off",
 		"GOSUMDB=off", "GOTOOLCHAIN=local", "GOOS=" + runtime.GOOS, "GOARCH=" + runtime.GOARCH, "CGO_ENABLED=0"}
 	cmd := testenv.Command(t, testenv.Executable(t), "-test.run=^TestEjectIndependentTestGraphs$")
 	cmd.Dir = src

@@ -17,6 +17,10 @@ import (
 	"testing"
 )
 
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
+
 type diagSpan struct {
 	ByteOffset int `json:"byte_offset"`
 	ByteLen    int `json:"byte_len"`

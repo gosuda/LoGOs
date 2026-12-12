@@ -36,7 +36,7 @@ sha256sum "$module/go.mod" "$module/main.lgo" | tee "$module/sources.sha256"
 printf '%s  %s\n' 6fe5f1a6cc7f1f3f5aa25b429e2b452a4aa088a3646587e5ba14a3e249cc35f0 "$module/main.lgo" | sha256sum --check --strict -
 (
   cd "$module"
-  export GOENV=off GOTOOLCHAIN=local GOWORK=off GOPROXY=off
+  export GOENV=off GOTOOLCHAIN=local GOWORK=off GOPROXY=off GOPATH="$RUNNER_TEMP/simd-zero-gopath"
   GOEXPERIMENT='' GOAMD64=v1 "$GITHUB_WORKSPACE/bin/logos" build -o "$RUNNER_TEMP/eject-scalar" . 2>&1 | tee "$module/scalar-build.txt"
   GOEXPERIMENT=simd GOAMD64=v1 "$GITHUB_WORKSPACE/bin/logos" build -o "$RUNNER_TEMP/eject-simd" . 2>&1 | tee "$module/simd-build.txt"
 )

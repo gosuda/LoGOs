@@ -372,6 +372,7 @@ func TestDifferentialCTFEAgainstRuntime(t *testing.T) {
 		t.Skip("differential oracle assumes amd64 widths")
 	}
 	testenv.MustHaveGoBuild(t)
+	t.Setenv("GOPATH", t.TempDir())
 	cfg := Config{MaxSteps: 100000, MaxValueBytes: 1 << 20, WordSize: 8}
 	dir := t.TempDir()
 

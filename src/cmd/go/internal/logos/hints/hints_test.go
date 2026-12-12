@@ -19,6 +19,10 @@ import (
 	"unicode/utf16"
 )
 
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
+
 type fixture struct {
 	path string
 	src  []byte
