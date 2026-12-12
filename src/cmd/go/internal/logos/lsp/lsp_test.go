@@ -1753,6 +1753,7 @@ func TestLogosLspGoplsDiscovery(t *testing.T) {
 	t.Setenv("GOFLAGS", "")
 	t.Setenv("GOTOOLCHAIN", "local")
 	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOPATH", t.TempDir())
 	logosBin := filepath.Join(filepath.Dir(testenv.GoToolPath(t)), "logos")
 	if runtime.GOOS == "windows" {
 		logosBin += ".exe"
@@ -1829,6 +1830,7 @@ func TestLogosLspStdioWiring(t *testing.T) {
 	t.Setenv("GOFLAGS", "")
 	t.Setenv("GOTOOLCHAIN", "local")
 	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOPATH", t.TempDir())
 	logosBin := filepath.Join(filepath.Dir(testenv.GoToolPath(t)), "logos")
 	if runtime.GOOS == "windows" {
 		logosBin += ".exe"

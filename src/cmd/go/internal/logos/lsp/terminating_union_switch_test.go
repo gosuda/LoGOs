@@ -27,6 +27,7 @@ func TestLoweredTerminatingUnionSwitchHasDefaultPanic(t *testing.T) {
 	t.Setenv("GOFLAGS", "")
 	t.Setenv("GOTOOLCHAIN", "local")
 	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOPATH", t.TempDir())
 	root, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
