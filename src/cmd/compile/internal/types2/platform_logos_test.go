@@ -56,20 +56,52 @@ func call() { ` + tc.body + ` }`
 	}
 }
 
+func TestLogosGoMethodWithoutSelections(t *testing.T) {
+	for _, info := range []*Info{nil, {}} {
+		files, errs := parseFiles(t, []string{"call.lgo"}, [][]byte{
+			[]byte(`package p; import "sync/atomic"; func f() { var a atomic.Pointer[int]; a.Store(nil); (*atomic.Pointer[int]).Store(&a, nil) }`),
+		}, syntax.LogosMode)
+		if len(errs) != 0 {
+			t.Fatal(errs)
+		}
+		conf := Config{Logos: true, Importer: defaultImporter()}
+		if _, err := conf.Check("p", files, info); err != nil {
+			t.Fatal(err)
+		}
+		if info != nil && info.Selections != nil {
+			t.Error("Check returned unrequested selections")
+		}
+	}
+}
+
 func TestLogosGoCallBailout(t *testing.T) {
-	files, errs := parseFiles(t, []string{"bad.lgo", "next.lgo"}, [][]byte{
-		[]byte(`package p; import ("io"; "log/slog"); func bad() { slog.NewTextHandler(io.Discard, 1) }`),
-		[]byte(`package p; var p *int = nil`),
+	dep := mustParse(`package g; var Nil *int; func Pick[T any](v T, n int) {}`)
+	g, err := new(Config).Check("example.org/g", []*syntax.File{dep}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, errs := parseFiles(t, []string{"bad.lgo", "store.lgo", "arg.lgo"}, [][]byte{
+		[]byte(`package p; import "example.org/g"; func bad() { g.Pick(new(int), "bad") }`),
+		[]byte(`package p; import "example.org/g"; var p *int = g.Nil`),
+		[]byte(`package p; func local(*int) {}; func next() { var absent *int? = nil; local(absent) }`),
 	}, syntax.LogosMode)
 	if len(errs) != 0 {
 		t.Fatal(errs)
 	}
-	conf := Config{Logos: true, Importer: defaultImporter()}
-	check := NewChecker(&conf, NewPackage("p", "p"), nil)
-	if err := check.Files(files[:1]); err == nil || !strings.Contains(err.Error(), "*slog.HandlerOptions") {
+	conf := Config{Logos: true, Importer: testImporter{"example.org/g": g}}
+	info := new(Info)
+	check := NewChecker(&conf, NewPackage("p", "p"), info)
+	if err := check.Files(files[:1]); err == nil || !strings.Contains(err.Error(), "argument to g.Pick") {
 		t.Fatalf("first argument check: %v", err)
 	}
-	if err := check.Files(files[1:]); err == nil || !strings.Contains(err.Error(), "nil_to_nonnil") {
-		t.Fatalf("non-nil declaration after failed call: %v", err)
+	if err := check.Files(files[1:2]); err != nil {
+		t.Fatal(err)
+	}
+	store := files[1].DeclList[1].(*syntax.VarDecl).Values
+	if site, ok := info.LogosChecks[store]; !ok || !Identical(site.Target, NewPointer(Typ[Int])) {
+		t.Errorf("missing non-nil *int store check after failed generic call: %v", site)
+	}
+	if err := check.Files(files[2:]); err == nil || !strings.Contains(err.Error(), "nil_deref_unproven") {
+		t.Fatalf("optional argument after failed Go call: %v", err)
 	}
 }

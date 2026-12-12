@@ -490,6 +490,10 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	}
 
 	if check.conf.Logos {
+		if check.Selections == nil {
+			check.Selections = make(map[*syntax.SelectorExpr]*Selection)
+			defer func() { check.Selections = nil }()
+		}
 		check.Info.LogosImporter = check.conf.Importer // logos M7-S3 hook: comptime copies open the packages their text names.
 		check.Info.LogosContext = check.context()      // logos M7-S3 hook: comptime copies share the canonical instance context.
 	}
