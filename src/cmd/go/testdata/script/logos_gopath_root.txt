@@ -1,7 +1,8 @@
 # The default GOPATH of a logos command is the LoGOs directory in the
-# home directory. When that directory is the running toolchain root there
-# is no default, the rule go applies to its own default. Directories are
-# compared by identity, after -C has changed the working directory.
+# home directory, and the command exports it to its children. When that
+# directory is the running toolchain root there is no default, the rule
+# go applies to its own default. Directories are compared by identity,
+# after -C has changed the working directory.
 
 echo
 cp stdout $WORK/blank
@@ -16,6 +17,19 @@ cd $WORK/m
 
 logos env GOPATH
 stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+logos generate .
+stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+
+# A relative home directory gives no default, as it does under go.
+[GOOS:windows] env USERPROFILE=home
+[GOOS:plan9] env home=home
+[!GOOS:windows] [!GOOS:plan9] env HOME=home
+logos env GOPATH
+cmp stdout $WORK/blank
+! stderr .
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
 
 # The toolchain root is the LoGOs directory in the home directory itself.
 mkdir $WORK/home/LoGOs
@@ -25,6 +39,8 @@ cmp stdout $WORK/blank
 ! stderr .
 logos env GOMODCACHE
 cmp stdout $WORK/blank
+logos generate .
+stdout '^'$WORK'[/\\]home[/\\]go$'
 ! logos clean -modcache
 stderr '^go: cannot clean -modcache without a module cache$'
 ! logos mod download rsc.io/quote@v1.0.0
@@ -65,6 +81,8 @@ symlink $WORK/linkhome/LoGOs -> $TESTGO_GOROOT
 [!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}linkhome
 logos env GOPATH
 cmp stdout $WORK/blank
+logos generate .
+stdout '^'$WORK'[/\\]linkhome[/\\]go$'
 env GOPATH=$WORK${/}explicit
 logos env GOPATH
 stdout '^'$WORK'[/\\]explicit$'
@@ -79,7 +97,31 @@ env GOPATH=
 [!case-sensitive] logos env GOPATH
 [!case-sensitive] cmp stdout $WORK/blank
 
+# The root is the parent of the physical working directory, not of PWD.
+[GOOS:windows] stop 'Windows resolves .. lexically'
+mkdir $WORK/phys/LoGOs/src $WORK/elsewhere/src
+symlink $WORK/phys/link -> $WORK/phys/LoGOs/src
+symlink $WORK/phys/LoGOs/link -> $WORK/elsewhere/src
+env HOME=$WORK/phys
+[GOOS:plan9] env home=$HOME
+env GOROOT=..
+cd $WORK/phys/LoGOs/src
+env PWD=$WORK/phys/link
+logos -C $WORK/phys/LoGOs/src env GOPATH
+cmp stdout $WORK/blank
+! logos -C $WORK/phys/LoGOs/src clean -n -modcache
+stderr '^go: cannot clean -modcache without a module cache$'
+cd $WORK/elsewhere/src
+env PWD=$WORK/phys/LoGOs/link
+logos -C $WORK/elsewhere/src env GOPATH
+stdout '^'$WORK'/phys/LoGOs$'
+! stderr .
+
 -- $WORK/m/go.mod --
 module example.com/m
 
 go 1.27
+-- $WORK/m/gen.go --
+//go:generate go env GOPATH
+
+package m

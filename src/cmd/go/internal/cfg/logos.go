@@ -15,21 +15,19 @@ import (
 	"cmd/internal/pathcache"
 )
 
-const logosRelaunchArgv0 = "logos:go"
+const logosRelaunchEnv = "LOGOS_INTERNAL_FROM_GO"
 
-var logosRelaunchedFromGo = os.Args[0] == logosRelaunchArgv0
+// Logos selects LoGOs language mode. DirectLogos also selects the logos
+// workspace defaults, which a go command switching language must not use.
+var (
+	Logos       = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+	DirectLogos = Logos && os.Getenv(logosRelaunchEnv) != "1"
+)
 
-// Logos reports whether the command selects LoGOs language mode, either
-// by its executable name or by the argv[0] used when go re-executes.
-var Logos = logosRelaunchedFromGo || strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
-
-// LogosChildArgv0 selects LoGOs language mode in a toolchain subprocess
-// without changing which command owns the invocation's defaults.
-func LogosChildArgv0() string {
-	if logosRelaunchedFromGo {
-		return logosRelaunchArgv0
+func init() {
+	if _, ok := os.LookupEnv(logosRelaunchEnv); ok {
+		os.Unsetenv(logosRelaunchEnv)
 	}
-	return "logos"
 }
 
 // WasmLoader is the text of the host loader a wasm build writes beside its

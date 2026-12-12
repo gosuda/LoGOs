@@ -1,0 +1,35 @@
+# A direct logos invocation exports defaults and saved values, even to a
+# generator that disables the user env file. A process setting wins.
+[!exec:env] skip
+env GOENV=$WORK${/}settings GOPATH= GOMODCACHE=
+env HOME=$WORK${/}home
+[GOOS:windows] env USERPROFILE=$HOME
+[GOOS:plan9] env home=$HOME
+logos generate .
+stdout -count=2 '^'$HOME'[/\\]LoGOs$'
+logos env -w GOPATH=$WORK${/}saved
+! stderr 'does not override'
+logos generate .
+stdout -count=2 '^'$WORK'[/\\]saved$'
+env GOPATH=$WORK${/}process
+logos generate .
+stdout -count=2 '^'$WORK'[/\\]process$'
+env GOPATH=
+logos env -u GOPATH
+logos generate .
+stdout -count=2 '^'$HOME'[/\\]LoGOs$'
+
+# A logos command explicitly started by go is a new invocation.
+go generate .
+stdout '^'$HOME'[/\\]go$'
+stdout '^'$HOME'[/\\]LoGOs$'
+
+-- go.mod --
+module example.com/generator
+
+go 1.27
+-- gen.go --
+//go:generate go env GOPATH
+//go:generate env GOENV=off logos env GOPATH
+
+package generator

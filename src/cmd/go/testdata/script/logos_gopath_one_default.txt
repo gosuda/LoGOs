@@ -1,7 +1,5 @@
-# One invocation uses one default GOPATH, fixed by the name of the first
-# process. logos and every program it starts use $HOME/LoGOs. go and every
-# program it starts, including an automatic switch to LoGOs mode, use
-# $HOME/go.
+# A direct logos command exports its effective GOPATH. A go invocation
+# keeps Go's default and its original environment after a relaunch.
 
 env GOENV=off
 env GOPATH=
@@ -25,7 +23,7 @@ go test -count=1 -v .
 stdout 'test GOPATH=$'
 stdout 'go env GOPATH='$WORK'[/\\]home[/\\]go$'
 
-# The test cache keys on the GOPATH value that the test binary saw.
+# A package initializer reads GOPATH before the test log starts.
 logos test -v .
 stdout 'test GOPATH='$WORK'[/\\]home[/\\]LoGOs$'
 logos test -v .
@@ -51,6 +49,14 @@ stdout '^rsc\.io/testonly$'
 env GOPROXY=$savedproxy
 
 # go in a LoGOs module switches to LoGOs mode and keeps the go default.
+# The toolchain root holds the go and logos commands under test.
+[!symlink] stop 'the toolchain root needs symbolic links'
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
 [GOOS:windows] env USERPROFILE=$WORK${/}relaunch
 [GOOS:plan9] env home=$WORK${/}relaunch
 [!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}relaunch
@@ -96,12 +102,14 @@ import (
 	"testing"
 )
 
+var initialGOPATH = os.Getenv("GOPATH")
+
 func TestGOPATH(t *testing.T) {
 	out, err := exec.Command("go", "env", "GOPATH").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("test GOPATH=%s", os.Getenv("GOPATH"))
+	t.Logf("test GOPATH=%s", initialGOPATH)
 	t.Logf("go env GOPATH=%s", strings.TrimSpace(string(out)))
 }
 -- $WORK/lgo/go.mod --

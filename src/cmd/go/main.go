@@ -116,7 +116,7 @@ func main() {
 	}
 	toolchain.Select()
 
-	if !cmdIsGoTelemetryOff {
+	if !cmdIsGoTelemetryOff && !cfg.DirectLogos {
 		telemetry.MaybeParent() // Run the upload process. Opening the counter file is idempotent.
 	}
 	flag.Usage = base.Usage
@@ -142,7 +142,8 @@ func main() {
 		fmt.Fprintf(os.Stderr, "go: cannot find GOROOT directory: 'go' binary is trimmed and GOROOT is not set\n")
 		os.Exit(2)
 	}
-	if fi, err := os.Stat(cfg.GOROOT); err != nil || !fi.IsDir() {
+	fi, err := os.Stat(cfg.GOROOT)
+	if err != nil || !fi.IsDir() {
 		fmt.Fprintf(os.Stderr, "go: cannot find GOROOT directory: %v\n", cfg.GOROOT)
 		os.Exit(2)
 	}
@@ -160,7 +161,12 @@ func main() {
 	default:
 		counter.Inc("go/goroot:other")
 	}
-	cfg.CheckLogosGOPATH()
+	if cfg.DirectLogos {
+		cfg.SetLogosGOPATH(fi)
+		if !cmdIsGoTelemetryOff {
+			telemetry.MaybeParent()
+		}
+	}
 
 	// Diagnose common mistake: GOPATH==GOROOT.
 	// This setting is equivalent to not setting GOPATH at all,

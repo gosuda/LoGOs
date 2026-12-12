@@ -359,7 +359,6 @@ func buildAndRunModtool(ld *modload.Loader, ctx context.Context, toolName, tool 
 		// the original environment with cfg.GOROOTbin added to the path.
 		env := slices.Clip(cfg.OrigEnv)
 		env = base.AppendPATH(env)
-		env = append(env, cfg.LogosGOPATHEnv()...)
 
 		return runBuiltTool(toolName, env, cmdline)
 	}

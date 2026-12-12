@@ -122,7 +122,7 @@ func defaultContext() build.Context {
 	// from go environment configuration file, if known.
 	defaultGOPATH := gopath(ctxt)
 	ctxt.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", defaultGOPATH)
-	if Logos && !logosRelaunchedFromGo {
+	if DirectLogos {
 		GOPATHChanged = ctxt.GOPATH != defaultGOPATH
 	}
 	ctxt.GOOS = Goos
@@ -657,8 +657,7 @@ func gopathDir(rel string) string {
 
 // Keep consistent with go/build.defaultGOPATH.
 func gopath(ctxt build.Context) string {
-	logosDefault := Logos && !logosRelaunchedFromGo
-	if len(ctxt.GOPATH) > 0 && !logosDefault {
+	if len(ctxt.GOPATH) > 0 && !DirectLogos {
 		return ctxt.GOPATH
 	}
 	env := "HOME"
@@ -668,7 +667,7 @@ func gopath(ctxt build.Context) string {
 		env = "home"
 	}
 	if home := os.Getenv(env); home != "" {
-		if logosDefault {
+		if DirectLogos {
 			return filepath.Join(home, "LoGOs")
 		}
 		def := filepath.Join(home, "go")

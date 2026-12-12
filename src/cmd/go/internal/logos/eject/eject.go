@@ -2021,7 +2021,7 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx) []string {
 			args = []string{"build", "-overlay=" + fsys.OverlayFile, "-emit-go=" + dir}
 		}
 		cmd := exec.CommandContext(ctx, exe, args...)
-		cmd.Args[0] = cfg.LogosChildArgv0()
+		cmd.Args[0] = "logos"
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		kept := make([]string, 0, len(os.Environ()))

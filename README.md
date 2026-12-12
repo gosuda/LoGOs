@@ -113,6 +113,8 @@ logos install .
 
 The user env file is shared with Go. A saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. If `~/go/bin` comes first on `PATH`, a tool there shadows a freshly installed tool of the same name in `~/LoGOs/bin`.
 
+`go` keeps `~/go` even in a LoGOs module. By default, `go mod download` and `logos mod download` fill separate caches. Run `logos mod download` before you build offline. If `~/LoGOs` is the running toolchain root, `logos` has no default `GOPATH`, the same rule Go applies to `~/go`.
+
 ## Usage
 
 Use `logos` on a LoGOs module the way you use `go` on a Go module: `logos mod init`, `logos build`, `logos run`, `logos test`, `logos list`, and `logos get` follow their Go counterparts.

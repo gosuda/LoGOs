@@ -87,13 +87,13 @@ The target scan skips the value of every flag that takes one, in both the `-flag
 A `...` pattern tests every directory it can name: only a directory whose import path matches the full pattern counts. A `vendor` tree counts only when the pattern names that vendor path. Directories a `go.mod` `ignore` directive excludes never count [T-0.1][A-LGOSEL].
 Plain `go` MUST ignore `.lgo` files while it loads packages [T-0.1][A-LGOSEL].
 Under `logos`, the `-O` level resolves from the flag, then `LOGOS_OPT_LEVEL`, then the `logos.toml` at the main module root of the build; a root without `logos.toml` uses the default [T-0.1][A-LGOSEL].
-The executable name that starts an invocation MUST select its default `GOPATH` [T-0.1].
-The `logos` command and the programs it starts MUST use the `LoGOs` directory in the home directory: `$HOME/LoGOs`, `%USERPROFILE%\LoGOs` on Windows, and `$home/LoGOs` on Plan 9 [T-0.1].
-The `go` command and the programs it starts MUST keep the upstream `go` directory in the home directory, including when `go` automatically switches to LoGOs mode [T-0.1][R-U1].
+A direct `logos` invocation MUST use the `LoGOs` directory in the home directory as its default `GOPATH`: `$HOME/LoGOs`, `%USERPROFILE%\LoGOs` on Windows, and `$home/LoGOs` on Plan 9 [T-0.1].
 An explicit `GOPATH` MUST keep the upstream precedence in both modes [T-0.1].
+A direct `logos` invocation MUST export the effective `GOPATH` to its children, including a value from the user env file [T-0.1].
+The `go` command MUST keep its upstream `GOPATH` default and the original environment of user programs when it switches to LoGOs mode [T-0.1][R-U1].
+A program that starts `logos` by name, including a generator that `go` runs, starts a new `logos` invocation with the environment it receives [T-0.1].
 The module cache, the install directory, and the checksum database state MUST follow the selected `GOPATH` unless their own settings override it [T-0.1].
-The direct `logos` invocation MUST compare its default `GOPATH` with the toolchain root by directory identity after it applies `-C` [T-0.1].
-If they are the same directory, `logos` MUST have no default `GOPATH`, the same rule Go applies to `<home>/go` [T-0.1].
+After `-C`, a direct `logos` invocation MUST use no default `GOPATH` if the `LoGOs` directory in the home directory is the running toolchain root by directory identity, the same rule Go applies to `<home>/go` [T-0.1].
 The `logos env -changed` command MUST report an explicit `GOPATH` when its value differs from the effective default or when there is no default [T-0.1].
 Packages from `golang.org/x` and other third-party Go modules MUST count as Go packages that `.lgo` code MAY import [A-XMOD][R-U2].
 A LoGOs package MUST NOT hold a generated `.go` file except cgo outputs [A-CODEGEN].

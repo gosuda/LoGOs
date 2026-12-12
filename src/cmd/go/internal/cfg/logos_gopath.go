@@ -5,29 +5,29 @@
 package cfg
 
 import (
-	"go/build"
+	"io/fs"
+	"os"
 	"path/filepath"
 )
 
-// CheckLogosGOPATH applies the rule of the go default to the logos
-// default: when the LoGOs directory in the home directory is the toolchain
-// root, under any spelling, the command has no default GOPATH. main calls
-// it once, after the -C flag has changed the working directory, so a
-// relative GOROOT names the root that the command runs with. The settings
-// that derive from GOPATH are then computed again without a default, so an
-// explicit GOPATH counts as changed whatever its value.
-func CheckLogosGOPATH() {
-	if !Logos || logosRelaunchedFromGo {
-		return
+// LogosGOPATHInjected distinguishes an exported default or saved value from
+// an operating-system override when env -w checks for conflicts.
+var LogosGOPATHInjected bool
+
+// SetLogosGOPATH runs after -C, before telemetry or invoke saves OrigEnv.
+// As with the go default, a default that is the running toolchain root
+// does not apply. The command exports an absolute effective GOPATH.
+func SetLogosGOPATH(root fs.FileInfo) {
+	if !GOPATHChanged {
+		if info, err := os.Stat(BuildContext.GOPATH); err == nil && os.SameFile(info, root) {
+			GoPathError = "cannot set GOROOT as GOPATH"
+			BuildContext.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", "")
+			GOMODCACHE, GOMODCACHEChanged = EnvOrAndChanged("GOMODCACHE", gopathDir("pkg/mod"))
+			SumdbDir = gopathDir("pkg/sumdb")
+		}
 	}
-	def := gopath(build.Context{})
-	root, err := filepath.Abs(GOROOT)
-	if def == "" || err != nil || !isSameDir(def, root) {
-		return
+	if path := BuildContext.GOPATH; filepath.IsAbs(path) && os.Getenv("GOPATH") == "" {
+		os.Setenv("GOPATH", path)
+		LogosGOPATHInjected = true
 	}
-	GoPathError = "cannot set GOROOT as GOPATH"
-	BuildContext.GOPATH = Getenv("GOPATH")
-	GOPATHChanged = BuildContext.GOPATH != ""
-	GOMODCACHE, GOMODCACHEChanged = EnvOrAndChanged("GOMODCACHE", gopathDir("pkg/mod"))
-	SumdbDir = gopathDir("pkg/sumdb")
 }

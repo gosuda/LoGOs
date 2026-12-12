@@ -19,14 +19,14 @@ stdout '^'$WORK'[/\\]home[/\\]LoGOs[/\\]pkg[/\\]mod$'
 logos env GOBIN
 stdout '^'$WORK'[/\\]home[/\\]LoGOs[/\\]bin$'
 logos env -changed GOPATH GOMODCACHE
-! stdout .
+cmp stdout $WORK/empty
 
 go env GOPATH
 stdout '^'$WORK'[/\\]home[/\\]go$'
 go env GOMODCACHE
 stdout '^'$WORK'[/\\]home[/\\]go[/\\]pkg[/\\]mod$'
 go env -changed GOPATH GOMODCACHE
-! stdout .
+cmp stdout $WORK/empty
 
 logos install ./hello
 exists $WORK/home/LoGOs/bin/hello$GOEXE
@@ -59,7 +59,7 @@ go env GOPATH
 stdout '^'$WORK'[/\\]explicit$'
 env GOPATH=$WORK${/}home${/}LoGOs
 logos env -changed GOPATH
-! stdout .
+cmp stdout $WORK/empty
 
 # The user env file wins over the default in both modes. Each mode reports
 # GOPATH as changed exactly when it differs from the default of that mode.
@@ -73,12 +73,12 @@ stdout '^'$WORK'[/\\]home[/\\]go$'
 logos env -changed GOPATH
 stdout 'GOPATH='
 go env -changed GOPATH
-! stdout .
+cmp stdout $WORK/empty
 go env -w GOPATH=$WORK${/}home${/}LoGOs
 go env -changed GOPATH
 stdout 'GOPATH='
 logos env -changed GOPATH
-! stdout .
+cmp stdout $WORK/empty
 env GOPATH=$WORK${/}explicit
 logos env GOPATH
 stdout '^'$WORK'[/\\]explicit$'
@@ -92,13 +92,16 @@ env GOENV=off
 [GOOS:windows] env USERPROFILE=
 [GOOS:plan9] env home=
 [!GOOS:windows] [!GOOS:plan9] env HOME=
+echo
+cp stdout $WORK/blank
 logos env GOPATH
-! stdout .
+cmp stdout $WORK/blank
 ! logos install ./hello
 stderr '^go: no install location for directory .*hello outside GOPATH$'
 ! go install ./hello
 stderr '^go: no install location for directory .*hello outside GOPATH$'
 
+-- $WORK/empty --
 -- $WORK/m/go.mod --
 module example.com/m
 

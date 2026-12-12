@@ -420,6 +420,9 @@ func runEnvW(args []string) {
 			osEnv[e[:i]] = e[i+1:]
 		}
 	}
+	if cfg.LogosGOPATHInjected {
+		delete(osEnv, "GOPATH")
+	}
 	add := make(map[string]string)
 	for _, arg := range args {
 		key, val, found := strings.Cut(arg, "=")

@@ -2021,6 +2021,9 @@ func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error)
 	h := cache.NewHash("testInputs")
 	// The runtime always looks at GODEBUG, without telling us in the testlog.
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
+	if cfg.DirectLogos {
+		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
+	}
 	pwd := a.Package.Dir
 	for _, line := range bytes.Split(testlog, []byte("\n")) {
 		if len(line) == 0 {
