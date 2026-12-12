@@ -32,7 +32,7 @@ func PtrAs[S, T any](p *T) *S {
 }
 
 // UnderPtrAs returns p viewed as a *S. A `const switch` tilde case binds
-// variables as for PtrAs, but the case's basic type keeps the layout and not
+// variables as for PtrAs, but the underlying type keeps the layout and not
 // the identity of the type argument (Port vs int), so an identity assertion
 // cannot see through it; the tilde match guarantees the layouts agree, making
 // the pointer cast sound (SPEC Sec 2.5). Sizes and alignment match exactly,
@@ -50,11 +50,21 @@ func Box[I, T any](v T) I {
 	return r
 }
 
-// TildeIs reports whether the underlying type of T has the same kind as the
-// basic type B. It is the run-time test of a `~B` case of a `const switch`
-// (SPEC Sec 2.5).
+// TildeIs tests a const switch ~B case. Slices and maps must have
+// identical element types, and maps must also have identical key types.
+// For other kinds the kind alone decides the match.
 func TildeIs[T, B any]() bool {
-	return reflect.TypeFor[T]().Kind() == reflect.TypeFor[B]().Kind()
+	t, b := reflect.TypeFor[T](), reflect.TypeFor[B]()
+	if t.Kind() != b.Kind() {
+		return false
+	}
+	switch t.Kind() {
+	case reflect.Slice:
+		return t.Elem() == b.Elem()
+	case reflect.Map:
+		return t.Key() == b.Key() && t.Elem() == b.Elem()
+	}
+	return true
 }
 
 // Implements reports whether T implements the interface I. It is the

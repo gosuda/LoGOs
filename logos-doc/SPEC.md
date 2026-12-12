@@ -1407,7 +1407,11 @@ An interface case MUST keep the concrete layout and gain the interface method se
 
 `case ~int` MUST match the underlying `int` (such as `UserID`). [T-205]
 
-A `~` case whose type is not a basic type MUST fail with `[comptime::tilde_not_basic]`. [T-205]
+A `~B` case MUST match a tag if and only if the tag and `B` have identical underlying types. The underlying type of `B` MUST be a basic type, a slice, or a map. Otherwise, the compiler MUST report `[comptime::tilde_not_basic]`. [T-205]
+
+For slices and maps, `~` ignores only the name of the collection. The element types MUST be identical. For maps, the key types MUST also be identical. For example, `~[]string` matches `type Names []string`. It does not match `[]Name` for `type Name string`. [T-205]
+
+When the compiler folds a `~` slice or map case, the element and key types on both sides MUST be concrete. If any of these types contains an unresolved type parameter, the compiler MUST report `[comptime::tilde_not_concrete]`. For example, `const switch Names` cannot select `case ~[]E:` before the compiler knows `E`. [T-205]
 
 A `const switch` tag that is not a type MUST fail with `[comptime::switch_not_type]`. [T-205]
 
@@ -1421,7 +1425,7 @@ An unlabeled `break` or `continue` directly in a `const switch` case MUST fail w
 
 Cases MUST evaluate top-down in first-match order. [T-205]
 
-Outside comptime generics a `const switch` MUST pick its case at run time from the type argument `T` alone, never from the dynamic type of a value. In an exact case, a rebound slice, map, or pointer MUST still refer to the storage of the caller's value. [T-205]
+Outside comptime generics, if the tag is a type parameter, a `const switch` MUST select the case at run time. It MUST use the type arguments, never the dynamic type of a value. For example, `const switch T` can compare `T` with `~[]E` when `T` and `E` are type parameters. In an exact or `~` case, a rebound slice, map, or pointer MUST still refer to the storage of the caller's value. A nil slice or map MUST stay nil. [T-205]
 
 Inside an interface case, a call of an interface method on a value of type `T` MUST run the method of that value, whether `T` is a concrete type or an interface type. [T-205]
 

@@ -1,0 +1,8 @@
+custom exact b 98
+[]string:[a] []bool:[true] []int:[7]
+map new
+nil bytes nil slice nil map []string:[]
+other other other
+other other other
+true false false
+strings words labels other

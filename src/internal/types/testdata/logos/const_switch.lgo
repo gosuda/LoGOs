@@ -157,10 +157,62 @@ func caseOnValue[T any](v T) {
 	}
 }
 
-func tildeComposite[T any](v T) {
-	_ = v
+type Numbers []int
+type Labels map[string]string
+type Word string
+
+func tildeCollections[T any](v T) {
 	const switch T {
-	case ~ /* ERROR "comptime::tilde_not_basic" */ []int :
+	case ~[]int:
+		var ints []int = v
+		_ = ints
+	case Numbers /* ERROR "comptime::unreachable_case" */ :
+	case ~[]Word:
+		var words []string = v // ERROR "cannot use v"
+		_ = words
+	case ~map[string]string:
+		var labels map[string]string = v
+		_ = labels
+	case Labels /* ERROR "comptime::unreachable_case" */ :
+	case ~map /* ERROR "comptime::unreachable_case" */ [string]string:
+	case ~ /* ERROR "comptime::tilde_not_basic" */ [2]int:
+	}
+}
+
+type Names []string
+type Groups[E any] map[string][]E
+
+func cannotFoldSliceCase[E any]() bool {
+	const switch Names {
+	case ~ /* ERROR "comptime::tilde_not_concrete" */ []E:
+		return true
+	}
+	return false
+}
+
+func cannotFoldMapCases[K comparable, E any]() {
+	const switch Labels {
+	case ~ /* ERROR "comptime::tilde_not_concrete" */ map[K]string:
+	}
+	const switch Groups[string] {
+	case ~ /* ERROR "comptime::tilde_not_concrete" */ Groups[E]:
+	}
+}
+
+func cannotFoldCollectionTag[E any]() {
+	const switch []E {
+	case ~ /* ERROR "comptime::tilde_not_concrete" */ []string:
+	}
+}
+
+func runtimeCollectionCases[T any, K comparable, E any](v T) {
+	const switch T {
+	case ~[]E:
+		var elems []E = v
+		_ = elems
+	case ~map[K]E:
+		var entries map[K]E = v
+		_ = entries
 	}
 }
 

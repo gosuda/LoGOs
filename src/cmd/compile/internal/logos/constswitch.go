@@ -1400,7 +1400,7 @@ func (fl *fileLower) plainTypeSpell(typ types2.Type) string {
 			}
 			return b.String()
 		}
-		return fl.plainTypeSpell(types2.Unalias(typ))
+		return fl.plainTypeSpell(a.Rhs())
 	}
 	switch t := unaliasConstView(typ).(type) {
 	case *types2.Option:
