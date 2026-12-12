@@ -261,21 +261,6 @@ func childArguments(verb string, args []string, flagValue func(string) (takesVal
 	// next non-flag argument does not end the package list.
 	afterFlagWithoutValue := false
 	i := 0
-	// The -C flag must stay first: the go command consumes it only in
-	// the leading position, so injected flags go behind it.
-	if i < len(args) && (args[i] == "-C" || args[i] == "--C") {
-		inv.arguments = append(inv.arguments, args[i])
-		i++
-		if i < len(args) {
-			inv.arguments = append(inv.arguments, args[i])
-			i++
-		}
-	} else if i < len(args) && (strings.HasPrefix(args[i], "-C=") || strings.HasPrefix(args[i], "--C=")) {
-		inv.arguments = append(inv.arguments, args[i])
-		i++
-	}
-	// injectAt is where injected flags (-tags, -count) join the
-	// arguments: behind -C, before everything else.
 	injectAt := len(inv.arguments)
 	for ; i < len(args); i++ {
 		arg := args[i]
@@ -337,6 +322,9 @@ func childArguments(verb string, args []string, flagValue func(string) (takesVal
 			}
 		}
 		switch {
+		case name == "C" && !testArgsStarted:
+			base.SetExitStatus(2)
+			base.Fatalf("logos conc %s: %v", verb, base.ChdirFlag(value))
 		case name == "json-diagnostics":
 			inv.asJSON = !hasValue || value == "true"
 		case name == "fix":
