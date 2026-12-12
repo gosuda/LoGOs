@@ -228,9 +228,11 @@ func ForceHost() {
 	GORISCV64 = buildcfg.DefaultGORISCV64
 	GOWASM = ""
 
+	gopath, gopathChanged := BuildContext.GOPATH, GOPATHChanged
 	// Recompute the build context using Goos and Goarch to
 	// set the correct value for ctx.CgoEnabled.
 	BuildContext = defaultContext()
+	BuildContext.GOPATH, GOPATHChanged = gopath, gopathChanged
 	// Call SetGOROOT to properly set the GOROOT on the new context.
 	SetGOROOT(Getenv("GOROOT"), false)
 	// Recompute experiments: the settings determined depend on GOOS and GOARCH.
