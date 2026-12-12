@@ -1,0 +1,103 @@
+package inventory
+
+import (
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+)
+
+var (
+	ErrUnknownSKU      = errors.New("unknown sku")
+	ErrInsufficient    = errors.New("insufficient stock")
+	ErrInvalidQuantity = errors.New("quantity must be positive")
+	ErrNegativeStock   = errors.New("stock cannot be negative")
+	ErrOverflow        = errors.New("stock quantity overflow")
+)
+
+type Line struct {
+	SKU      string
+	Quantity int
+}
+
+type Reservation struct {
+	SKU       string
+	Quantity  int
+	Remaining int
+}
+
+type Inventory struct {
+	stock map[string]int
+}
+
+func New(initial map[string]int) (Inventory, error) {
+	stock := make(map[string]int, len(initial))
+	for sku, qty := range initial {
+		if qty < 0 {
+			return Inventory{}, fmt.Errorf("sku %q: %w", sku, ErrNegativeStock)
+		}
+		stock[sku] = qty
+	}
+	return Inventory{stock: stock}, nil
+}
+
+func (inv *Inventory) Available(sku string) int? {
+	return inv.stock[sku]
+}
+
+func (inv *Inventory) Snapshot() map[string]int {
+	if inv.stock == nil {
+		return make(map[string]int)
+	}
+	return maps.Clone(inv.stock)
+}
+
+func (inv *Inventory) Restock(sku string, qty int) (int, error) {
+	if qty <= 0 {
+		return 0, ErrInvalidQuantity
+	}
+	have := inv.stock[sku] ?? 0
+	if qty > math.MaxInt-have {
+		return 0, ErrOverflow
+	}
+	if inv.stock == nil {
+		inv.stock = make(map[string]int)
+	}
+	next := have + qty
+	inv.stock[sku] = next
+	return next, nil
+}
+
+func (inv *Inventory) Reserve(sku string, qty int) (Reservation, error) {
+	if qty <= 0 {
+		return Reservation{}, ErrInvalidQuantity
+	}
+	onHand := inv.stock[sku]
+	if onHand == nil {
+		return Reservation{}, ErrUnknownSKU
+	}
+	have := onHand ?? 0
+	if have < qty {
+		return Reservation{}, ErrInsufficient
+	}
+	remaining := have - qty
+	inv.stock[sku] = remaining
+	return Reservation{SKU: sku, Quantity: qty, Remaining: remaining}, nil
+}
+
+func (inv *Inventory) ReserveBatch(lines []Line) (res []Reservation, err error) {
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	applied := make([]Reservation, 0, len(lines))
+	errdefer func() {
+		for i := len(applied) - 1; i >= 0; i-- {
+			inv.stock[applied[i].SKU] += applied[i].Quantity
+		}
+	}()
+	for _, line := range lines {
+		r := inv.Reserve(line.SKU, line.Quantity)?
+		applied = append(applied, r)
+	}
+	return applied, nil
+}

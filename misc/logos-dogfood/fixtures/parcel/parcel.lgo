@@ -1,0 +1,41 @@
+package parcel
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type Parcel struct {
+	ID          string
+	Recipient   string
+	Destination string
+	WeightGrams int
+	Boxes       int
+}
+
+func Validate(p Parcel) error {
+	if strings.TrimSpace(p.ID) == "" {
+		return errors.New("parcel id is required")
+	}
+	if strings.TrimSpace(p.Recipient) == "" {
+		return errors.New("parcel recipient is required")
+	}
+	if strings.TrimSpace(p.Destination) == "" {
+		return errors.New("parcel destination is required")
+	}
+	if p.WeightGrams <= 0 {
+		return fmt.Errorf("parcel weight must be positive: %d", p.WeightGrams)
+	}
+	if p.Boxes <= 0 {
+		return fmt.Errorf("parcel box count must be positive: %d", p.Boxes)
+	}
+	return nil
+}
+
+func FormatLabel(p Parcel) (string, error) {
+	if err := Validate(p); err != nil {
+		return "", err
+	}
+	return $"{{parcel:{p.ID}}} to={p.Recipient} dest={p.Destination} weight={p.WeightGrams}g boxes={p.Boxes}", nil
+}

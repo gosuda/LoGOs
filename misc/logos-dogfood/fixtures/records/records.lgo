@@ -1,0 +1,138 @@
+package records
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
+var (
+	ErrBadFieldCount = errors.New("expected 5 pipe-separated fields")
+	ErrInvalidToken  = errors.New("invalid token")
+)
+
+type Record struct {
+	Kind   string
+	ID     string
+	Seq    uint64
+	Metric int64
+	Active bool
+}
+
+type ParseError struct {
+	Line  int
+	Field string
+	Err   error
+}
+
+func (e *ParseError) Error() string {
+	if e.Line > 0 {
+		return $"line {e.Line}: {e.Field}: {e.Err}"
+	}
+	return $"{e.Field}: {e.Err}"
+}
+
+func (e *ParseError) Unwrap() error {
+	return e.Err
+}
+
+func parseToken(raw string, field string) (string, error) {
+	if raw == "" || strings.ContainsAny(raw, "|\r\n \t") {
+		return "", &ParseError{Field: field, Err: ErrInvalidToken}
+	}
+	return raw, nil
+}
+
+func parseKind(raw string) (string, error) {
+	token := parseToken(raw, "kind")?
+	if strings.HasPrefix(strings.TrimSpace(token), "#") {
+		return "", &ParseError{Field: "kind", Err: ErrInvalidToken}
+	}
+	return token, nil
+}
+
+func parseUintField(raw string, field string) (uint64, error) {
+	v, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0, &ParseError{Field: field, Err: err}
+	}
+	return v, nil
+}
+
+func parseIntField(raw string, field string) (int64, error) {
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, &ParseError{Field: field, Err: err}
+	}
+	return v, nil
+}
+
+func parseBoolField(raw string, field string) (bool, error) {
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, &ParseError{Field: field, Err: err}
+	}
+	return v, nil
+}
+
+func ParseLine(line string) (Record, error) {
+	parts := strings.Split(line, "|")
+	if len(parts) != 5 {
+		return Record{}, &ParseError{Field: "record", Err: ErrBadFieldCount}
+	}
+	kind := parseKind(parts[0])?
+	id := parseToken(parts[1], "id")?
+	seq := parseUintField(parts[2], "seq")?
+	metric := parseIntField(parts[3], "metric")?
+	active := parseBoolField(parts[4], "active")?
+	return Record{
+		Kind:   kind,
+		ID:     id,
+		Seq:    seq,
+		Metric: metric,
+		Active: active,
+	}, nil
+}
+
+func FormatLine(r Record) (string, error) {
+	kind := parseKind(r.Kind)?
+	id := parseToken(r.ID, "id")?
+	return $"{kind}|{id}|{r.Seq}|{r.Metric}|{r.Active}", nil
+}
+
+func parseStreamLine(line string, lineNum int) (Record, error) {
+	rec, err := ParseLine(line)
+	if err != nil {
+		if pe, ok := errors.AsType[*ParseError](err); ok {
+			return Record{}, &ParseError{Line: lineNum, Field: pe.Field, Err: pe.Err}
+		}
+		return Record{}, &ParseError{Line: lineNum, Field: "record", Err: err}
+	}
+	return rec, nil
+}
+
+func ParseStream(input string) ([]Record, error) {
+	var out []Record
+	for i, raw := range strings.Split(input, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		rec := parseStreamLine(line, i+1)?
+		out = append(out, rec)
+	}
+	return out, nil
+}
+
+func FormatStream(recs []Record) (string, error) {
+	if len(recs) == 0 {
+		return "", nil
+	}
+	lines := make([]string, 0, len(recs))
+	for _, r := range recs {
+		line := FormatLine(r)?
+		lines = append(lines, line)
+	}
+	return strings.Join(lines, "\n") + "\n", nil
+}

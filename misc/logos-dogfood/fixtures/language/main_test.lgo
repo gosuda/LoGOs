@@ -1,0 +1,96 @@
+package main
+
+import "testing"
+
+func resetState() {
+	calls = 0
+	assigned = -7
+}
+
+func TestLoadSuccess(t *testing.T) {
+	resetState()
+	got, err := load(false)
+	if err != nil {
+		t.Fatalf("load(false) error = %v, want nil", err)
+	}
+	if got != 42 {
+		t.Fatalf("load(false) = %d, want 42", got)
+	}
+}
+
+func TestLoadFailure(t *testing.T) {
+	resetState()
+	_, err := load(true)
+	if err != failure {
+		t.Fatalf("load(true) error does not identify expected failure: %v", err)
+	}
+}
+
+func TestAssignSuccessStoresValue(t *testing.T) {
+	resetState()
+	err := assign(false)
+	if err != nil {
+		t.Fatalf("assign(false) error = %v, want nil", err)
+	}
+	if assigned != 42 {
+		t.Fatalf("after assign(false), assigned = %d, want 42", assigned)
+	}
+}
+
+func TestAssignFailureStoresValueBeforePropagation(t *testing.T) {
+	resetState()
+	err := assign(true)
+	if err != failure {
+		t.Fatalf("assign(true) error does not identify expected failure: %v", err)
+	}
+	if assigned != 99 {
+		t.Fatalf("after assign(true), assigned = %d, want 99 stored before ? propagation", assigned)
+	}
+}
+
+func TestOptionFallbackEvaluationCounts(t *testing.T) {
+	cases := []struct {
+		name      string
+		n         int
+		want      int
+		wantCalls int
+	}{
+		{name: "absent evaluates fallback once", n: -2, want: 17, wantCalls: 1},
+		{name: "present zero skips fallback", n: 0, want: 0, wantCalls: 0},
+		{name: "present positive skips fallback", n: 7, want: 7, wantCalls: 0},
+		{name: "absent independent of input magnitude", n: -1, want: 17, wantCalls: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resetState()
+			got := maybe(tc.n) ?? fallback()
+			if got != tc.want {
+				t.Fatalf("maybe(%d) ?? fallback() = %d, want %d", tc.n, got, tc.want)
+			}
+			if calls != tc.wantCalls {
+				t.Fatalf("maybe(%d) ?? fallback() fallback calls = %d, want %d", tc.n, calls, tc.wantCalls)
+			}
+		})
+	}
+}
+
+func TestCheckSwitchBranches(t *testing.T) {
+	cases := []struct {
+		name       string
+		n          int
+		wantBranch int
+	}{
+		{name: "negative three", n: -3, wantBranch: -1},
+		{name: "negative two", n: -2, wantBranch: -1},
+		{name: "negative one", n: -1, wantBranch: -1},
+		{name: "zero", n: 0, wantBranch: 0},
+		{name: "positive one", n: 1, wantBranch: 1},
+		{name: "positive two", n: 2, wantBranch: 1},
+		{name: "positive three", n: 3, wantBranch: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := checkSwitch(tc.n); got != tc.wantBranch { t.Fatalf("checkSwitch(%d) = %d, want %d", tc.n, got, tc.wantBranch) }
+		})
+	}
+}

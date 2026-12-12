@@ -1,0 +1,67 @@
+package parcel
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestFormatLabelValid(t *testing.T) {
+	p := Parcel{
+		ID:          "PKG-1042",
+		Recipient:   "Ada Lovelace",
+		Destination: "London-SE1",
+		WeightGrams: 1250,
+		Boxes:       2,
+	}
+
+	got, err := FormatLabel(p)
+	if err != nil {
+		t.Fatalf("FormatLabel returned unexpected error: %v", err)
+	}
+
+	want := "{parcel:PKG-1042} to=Ada Lovelace dest=London-SE1 weight=1250g boxes=2"
+	if got != want {
+		t.Fatalf("FormatLabel() = %q, want %q", got, want)
+	}
+}
+
+func TestFormatLabelLiteralBracesInFields(t *testing.T) {
+	p := Parcel{
+		ID:          "PKG-{99}",
+		Recipient:   "Grace {Hopper}",
+		Destination: "Dock {4B}",
+		WeightGrams: 400,
+		Boxes:       1,
+	}
+
+	got, err := FormatLabel(p)
+	if err != nil {
+		t.Fatalf("FormatLabel returned unexpected error: %v", err)
+	}
+
+	want := "{parcel:PKG-{99}} to=Grace {Hopper} dest=Dock {4B} weight=400g boxes=1"
+	if got != want {
+		t.Fatalf("FormatLabel() = %q, want %q", got, want)
+	}
+}
+
+func TestFormatLabelValidationErrors(t *testing.T) {
+	cases := []struct{name string; parcel Parcel; wantErr string}{
+		{name: "missing id", parcel: Parcel{ID: "   ", Recipient: "Ada", Destination: "London", WeightGrams: 100, Boxes: 1}, wantErr: "parcel id is required"},
+		{name: "missing recipient", parcel: Parcel{ID: "PKG-1", Recipient: "", Destination: "London", WeightGrams: 100, Boxes: 1}, wantErr: "parcel recipient is required"},
+		{name: "missing destination", parcel: Parcel{ID: "PKG-1", Recipient: "Ada", Destination: "\t", WeightGrams: 100, Boxes: 1}, wantErr: "parcel destination is required"},
+		{name: "non-positive weight", parcel: Parcel{ID: "PKG-1", Recipient: "Ada", Destination: "London", WeightGrams: 0, Boxes: 1}, wantErr: "parcel weight must be positive: 0"},
+		{name: "non-positive boxes", parcel: Parcel{ID: "PKG-1", Recipient: "Ada", Destination: "London", WeightGrams: 500, Boxes: -1}, wantErr: "parcel box count must be positive: -1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := FormatLabel(tc.parcel)
+			if err == nil {
+				t.Fatalf("FormatLabel(%+v) = nil error; want error containing %q", tc.parcel, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("FormatLabel(%+v) error = %q, want substring %q", tc.parcel, err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
