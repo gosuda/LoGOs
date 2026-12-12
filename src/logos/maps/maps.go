@@ -100,7 +100,9 @@ func (m *Ordered[K, V]) Delete(key K) bool {
 	m.entries = m.entries[:len(m.entries)-1]
 	delete(m.index, key)
 	for j := i; j < len(m.entries); j++ {
-		m.index[m.entries[j].key] = j
+		if k := m.entries[j].key; k == k {
+			m.index[k] = j
+		}
 	}
 	return true
 }
