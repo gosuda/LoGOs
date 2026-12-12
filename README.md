@@ -47,13 +47,6 @@ Contents: [Quick start](#quick-start) · [Installation](#installation) · [Usage
 
 ## Quick start
 
-### Quick Installation with `go install`
-
-```sh
-go install github.com/gosuda/LoGOs@latest
-```
-
-### Build from source
 The repository ships a source build. Build it with Bash and an upstream Go 1.27.5 installation:
 
 ```sh
