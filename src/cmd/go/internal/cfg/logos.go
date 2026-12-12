@@ -9,13 +9,15 @@ import (
 	"internal/logosfile"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"cmd/go/internal/logos/settings"
 	"cmd/internal/pathcache"
 )
 
-const logosRelaunchEnv = "LOGOS_INTERNAL_FROM_GO"
+// logosRelaunchEnv is set by the go command when it starts a logos run. A user variable of another name is never read for it.
+const logosRelaunchEnv = "LOGOS_INTERNAL_GO_RELAUNCH"
 
 // Logos selects LoGOs language mode. DirectLogos also selects the logos
 // workspace defaults, which a go command switching language must not use.
@@ -25,11 +27,7 @@ var (
 )
 
 func init() {
-	if Logos {
-		if _, ok := os.LookupEnv(logosRelaunchEnv); ok {
-			os.Unsetenv(logosRelaunchEnv)
-		}
-	}
+	os.Unsetenv(logosRelaunchEnv)
 }
 
 // SelfEnv returns env for a run of this toolchain inside the current
@@ -39,6 +37,7 @@ func SelfEnv(env []string) []string {
 	if DirectLogos {
 		return env
 	}
+	env = slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, logosRelaunchEnv+"=") })
 	return append(env, logosRelaunchEnv+"=1")
 }
 

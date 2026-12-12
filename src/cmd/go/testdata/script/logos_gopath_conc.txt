@@ -37,7 +37,7 @@ import (
 )
 
 func report() {
-	_, origin := os.LookupEnv("LOGOS_INTERNAL_FROM_GO")
+	_, origin := os.LookupEnv("LOGOS_INTERNAL_GO_RELAUNCH")
 	fmt.Printf("GOPATH=[%s] origin=%v\n", os.Getenv("GOPATH"), origin)
 }
 

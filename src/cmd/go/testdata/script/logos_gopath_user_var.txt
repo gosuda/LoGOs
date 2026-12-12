@@ -1,0 +1,62 @@
+# LOGOS_INTERNAL_FROM_GO is a variable a user can set. It reaches a program
+# unchanged, and it never selects the mode of a command. The toolchain root
+# holds the go and logos commands under test.
+
+[!symlink] skip 'the toolchain root needs symbolic links'
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+env GOSUMDB=off
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOFLAGS=-buildvcs=false
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
+env PATH=$GOROOT${/}bin${:}$PATH
+
+# A user value of 0 reaches a LoGOs program, and the go command keeps its default.
+env LOGOS_INTERNAL_FROM_GO=0
+cd $WORK/lgo
+exec env -u GOPATH go run .
+stdout '^user=0 present=true$'
+exec env -u GOPATH -u GOROOT go list -f '{{.Target}}' .
+stdout '^'$HOME'[/\\]go[/\\]bin[/\\]lgo'$GOEXE'$'
+
+# A user value of 1 does not make a logos command that go runs use the go default.
+env LOGOS_INTERNAL_FROM_GO=1
+cd $WORK/gen
+go generate .
+stdout '^'$HOME'[/\\]LoGOs$'
+
+-- $WORK/lgo/go.mod --
+module example.com/lgo
+
+go 1.27
+-- $WORK/lgo/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	v, ok := os.LookupEnv("LOGOS_INTERNAL_FROM_GO")
+	fmt.Printf("user=%s present=%v\n", v, ok)
+}
+-- $WORK/gen/go.mod --
+module example.com/gen
+
+go 1.27
+-- $WORK/gen/gen.go --
+//go:generate logos env GOPATH
+
+package gen

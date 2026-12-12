@@ -7,6 +7,8 @@ package cfg
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -189,5 +191,29 @@ func TestRelaunchAllowed(t *testing.T) {
 				t.Errorf("relaunchAllowed() = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSelfEnvSetsOneRelaunchMarker(t *testing.T) {
+	oldDirectLogos := DirectLogos
+	DirectLogos = false
+	t.Cleanup(func() { DirectLogos = oldDirectLogos })
+
+	env := []string{"A=1", "LOGOS_INTERNAL_FROM_GO=0", logosRelaunchEnv + "=0", "B=2"}
+	got := SelfEnv(env)
+	var markers []string
+	for _, kv := range got {
+		if strings.HasPrefix(kv, logosRelaunchEnv+"=") {
+			markers = append(markers, kv)
+		}
+	}
+	if want := []string{logosRelaunchEnv + "=1"}; !slices.Equal(markers, want) {
+		t.Errorf("SelfEnv(%q) markings = %q, want %q", env, markers, want)
+	}
+	if !slices.Contains(got, "LOGOS_INTERNAL_FROM_GO=0") {
+		t.Errorf("SelfEnv(%q) = %q, missing LOGOS_INTERNAL_FROM_GO=0", env, got)
+	}
+	if env[2] != logosRelaunchEnv+"=0" {
+		t.Errorf("SelfEnv modified its argument: env[2] = %q, want %q", env[2], logosRelaunchEnv+"=0")
 	}
 }

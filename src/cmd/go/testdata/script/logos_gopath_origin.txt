@@ -22,6 +22,11 @@ stdout '^'$HOME'[/\\]go[/\\]bin[/\\]origin'$GOEXE'$'
 exec env -u GOROOT logos env GOROOT
 stdout '^'$GOROOT'$'
 
+# A caller's variable named like the internal marker is a user variable: it does not select the mode.
+env LOGOS_INTERNAL_FROM_GO=0
+exec env -u GOPATH -u GOROOT go list -f '{{.Target}}' .
+stdout '^'$HOME'[/\\]go[/\\]bin[/\\]origin'$GOEXE'$'
+
 # A name on PATH must not function as an origin marker.
 [GOOS:windows] stop
 mkdir $WORK/bin
@@ -45,7 +50,7 @@ import (
 
 func main() {
 	_, hasPath := os.LookupEnv("GOPATH")
-	_, hasOrigin := os.LookupEnv("LOGOS_INTERNAL_FROM_GO")
+	_, hasOrigin := os.LookupEnv("LOGOS_INTERNAL_GO_RELAUNCH")
 	fmt.Println("GOPATH present:", hasPath)
 	fmt.Println("origin present:", hasOrigin)
 	out, err := exec.Command("logos", "env", "GOPATH").Output()
