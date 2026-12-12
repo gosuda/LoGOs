@@ -182,6 +182,13 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 	if check.logosSimdCall(x, call) { // logos M14-S1 hook: array reductions.
 		return statement
 	}
+	if check.conf.Logos && check.Selections == nil {
+		if selector := logosCallSelector(call.Fun); selector != nil {
+			saved := check.logosLiteralMethod
+			check.logosLiteralMethod = literalMethod{call: call, selector: selector}
+			defer func() { check.logosLiteralMethod = saved }()
+		}
+	}
 	var inst *syntax.IndexExpr // function instantiation, if any
 	if iexpr, _ := call.Fun.(*syntax.IndexExpr); iexpr != nil {
 		if check.indexExpr(x, iexpr) {

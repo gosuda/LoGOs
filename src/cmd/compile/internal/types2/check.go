@@ -179,7 +179,7 @@ type Checker struct {
 	logosGroup          []logosGroupFrame               // logos M8-S2 hook: lexical go-group nesting per function.
 	logosFieldVars      map[*Var]*LogosConstFor         // logos M7-S2 hook: const-for field variables.
 	logosIndexVars      map[*Var]bool
-	logosLiteralMethods map[*syntax.SelectorExpr]*Selection
+	logosLiteralMethod  literalMethod
 	logosRegionLit      map[*syntax.FuncLit]bool       // logos M18-S7 hook: literals capturing a region value.
 	logosRegionVar      map[*Var]bool                  // logos M18-S7 hook: locals holding such literals.
 	logosFieldPend      map[*syntax.Name]*Var          // logos M7-S2 hook: bare field-variable uses awaiting consumption.

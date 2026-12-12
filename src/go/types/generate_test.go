@@ -657,12 +657,6 @@ func stripLogosHooks(f *ast.File) {
 					continue
 				}
 			case *ast.IfStmt:
-				if alt, ok := s.Else.(*ast.IfStmt); ok && alt.Else == nil && isLogosFalse(alt.Cond) && logosDeadInit(alt.Init) {
-					if first := tf.Line(s.Body.End()) + 1; first <= tf.Line(alt.End()) {
-						drop(tf.LineStart(first), alt.End())
-					}
-					s.Else = nil
-				}
 				if s.Else == nil && isLogosFalse(s.Cond) && logosDeadInit(s.Init) {
 					drop(s.Pos(), s.End())
 					list = slices.Delete(list, i, i+1)

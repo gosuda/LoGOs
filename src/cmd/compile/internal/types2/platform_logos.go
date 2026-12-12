@@ -250,15 +250,21 @@ type assignmentSlot struct {
 	goPointer bool
 }
 
+type literalMethod struct {
+	call     *syntax.CallExpr
+	selector *syntax.SelectorExpr
+	fn       *Func
+	kind     SelectionKind
+}
+
 func (check *Checker) logosGoPointerParam(call *syntax.CallExpr, i int) bool {
-	selector := logosCallSelector(call.Fun)
-	sel := check.Selections[selector]
-	if sel == nil {
-		sel = check.logosLiteralMethods[selector]
-	}
 	var fn *Func
-	if sel != nil {
+	var kind SelectionKind
+	if sel := check.Selections[logosCallSelector(call.Fun)]; sel != nil {
 		fn, _ = sel.Obj().(*Func)
+		kind = sel.Kind()
+	} else if method := check.logosLiteralMethod; method.call == call && method.fn != nil {
+		fn, kind = method.fn, method.kind
 	} else {
 		fn = check.logosFuncOfExpr(call.Fun)
 	}
@@ -267,10 +273,10 @@ func (check *Checker) logosGoPointerParam(call *syntax.CallExpr, i int) bool {
 	}
 	sig := fn.Origin().Signature()
 	if recv := sig.Recv(); recv != nil {
-		if sel == nil || IsInterface(recv.Type()) {
+		if kind != MethodVal && kind != MethodExpr || IsInterface(recv.Type()) {
 			return false
 		}
-		if sel.Kind() == MethodExpr {
+		if kind == MethodExpr {
 			i--
 		}
 	}
