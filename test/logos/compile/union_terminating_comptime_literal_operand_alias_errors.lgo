@@ -1,0 +1,42 @@
+// errorcheck
+
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type U = interface{ int | string | bool }
+type I = int
+type J = I
+type B[T any] = bool
+
+func value[T any](x U) int {
+	const _ = comptime.SizeOf[T]()
+	switch x.(type) {
+	case J, string:
+		return 1
+	case B[T]:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func viewed[T any](u const U) int {
+	const _ = comptime.SizeOf[T]()
+	switch u.(type) {
+	case J, string:
+		return 1
+	case B[T]:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func main() {
+	fmt.Println(value[int](1), value[int](true), value[int](nil)) // ERROR "missing return"
+	fmt.Println(viewed[int](1), viewed[int](true), viewed[int](nil)) // ERROR "missing return"
+}

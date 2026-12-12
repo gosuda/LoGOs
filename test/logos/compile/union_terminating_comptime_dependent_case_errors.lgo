@@ -1,0 +1,69 @@
+// errorcheck
+
+package main
+
+import "comptime"
+
+type Value interface{ int | string }
+type Array interface{ [1]int | string }
+type AlwaysInt[A any] = int
+
+func local[T any](v Value) int {
+	const _ = comptime.SizeOf[T]()
+	type I = AlwaysInt[T]
+	type J = I
+	switch v.(type) {
+	case J:
+		return 1
+	case string, nil:
+		return 2
+	}
+}
+
+func nested[T any](v Value) int {
+	const _ = comptime.SizeOf[T]()
+	switch v.(type) {
+	case AlwaysInt[T]:
+		return 1
+	case string, nil:
+		return 2
+	}
+}
+
+func branch[T any](x T) int {
+	const if comptime.IsInterface[T]() {
+		var y T = x
+		z := y
+		switch z.(type) {
+		case int:
+			return 1
+		case string, nil:
+			return 2
+		}
+	} else {
+		return 0
+	}
+}
+
+func bound[T any](x Array) int {
+	const if comptime.IsStruct[T]() {
+		const N = comptime.SizeOf[T]()
+		const M = N
+		type A = [M]int
+		switch x.(type) {
+		case A:
+			return 1
+		case string, nil:
+			return 2
+		}
+	} else {
+		return 0
+	}
+}
+
+func main() {
+	println(local[int](1)) // ERROR "missing return"
+	println(nested[int](1)) // ERROR "missing return"
+	println(branch[Value](1)) // ERROR "missing return"
+	println(bound[struct{ A byte }]([1]int{})) // ERROR "missing return"
+}

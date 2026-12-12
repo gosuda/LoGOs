@@ -35,7 +35,6 @@ func name(p Part?) string {
 	case Call:
 		return v.Name
 	}
-	return "unreachable"
 }
 
 func nameBlock(p Part?) string {
@@ -46,7 +45,6 @@ func nameBlock(p Part?) string {
 		case Call:
 			return v.Name
 		}
-		return "unreachable"
 	}
 	return "none"
 }

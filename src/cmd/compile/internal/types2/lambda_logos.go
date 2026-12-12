@@ -127,7 +127,7 @@ func (check *Checker) logosLambdaTargeted(x *operand, sig *Signature, e *syntax.
 		if check.hasLabel && !check.conf.IgnoreBranchErrors {
 			check.labels(body)
 		}
-		if sig.results.Len() > 0 && !check.isTerminating(body, "") {
+		if sig.results.Len() > 0 && !check.isTerminatingResultBody(body) {
 			check.error(body.Rbrace, MissingReturn, "missing return")
 		}
 		check.usage(scope)

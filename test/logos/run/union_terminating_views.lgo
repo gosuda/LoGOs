@@ -1,0 +1,39 @@
+// run
+
+package main
+
+import "comptime"
+
+type Value interface{ int | string }
+type Alias = Value
+
+func viewed(x const Alias) int {
+	switch x.(type) {
+	case int:
+		return 1
+	case string:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func fixed[T any](x Alias) int {
+	const _ = comptime.SizeOf[T]()
+	switch x.(type) {
+	case int:
+		return 1
+	case string:
+		return 2
+	case nil:
+		return 3
+	}
+}
+
+func main() {
+	for i, x := range []Value{1, "two", nil} {
+		if viewed(x) != i+1 || fixed[int](x) != i+1 {
+			panic("wrong union member")
+		}
+	}
+}

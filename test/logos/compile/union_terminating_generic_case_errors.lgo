@@ -1,0 +1,21 @@
+// errorcheck
+
+package main
+
+type U interface{ int | string | bool }
+type IS interface{ int | string }
+
+func f[T any](x U) int {
+	switch x.(type) {
+	case T:
+		return 1
+	case int, string, bool:
+		return 2
+	case nil:
+		return 3
+	}
+} // ERROR "missing return"
+
+func main() {
+	println(f[IS](1), f[IS](true), f[IS](nil))
+}

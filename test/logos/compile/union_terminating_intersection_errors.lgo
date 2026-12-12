@@ -1,0 +1,28 @@
+// errorcheck
+
+package main
+
+type U interface{ int | string; int }
+type Singleton interface{ int }
+
+func intersected(x U) int {
+	switch x.(type) {
+	case int:
+		return 1
+	case nil:
+		return 3
+	}
+} // ERROR "missing return"
+
+func singleton(x Singleton) int {
+	switch x.(type) {
+	case int:
+		return 1
+	case nil:
+		return 3
+	}
+} // ERROR "missing return"
+
+func main() {
+	println(intersected(1), intersected(nil), singleton(1), singleton(nil))
+}

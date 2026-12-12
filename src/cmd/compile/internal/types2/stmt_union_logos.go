@@ -10,17 +10,17 @@ import (
 	"strings"
 )
 
-func (check *Checker) logosExhaustiveStmtSwitch(s *syntax.SwitchStmt, sx *operand, seen map[Type]syntax.Expr, nilExcused bool) {
+func (check *Checker) logosExhaustiveStmtSwitch(s *syntax.SwitchStmt, sx *operand, seen map[Type]syntax.Expr, nilExcused bool) bool {
 	if !check.conf.Logos || sx == nil {
-		return
+		return false
 	}
 	tset := logosClosedUnionView(sx.typ())
 	if tset == nil {
-		return
+		return false
 	}
 	for _, clause := range s.Body {
-		if clause != nil && clause.Cases == nil {
-			return
+		if clause == nil || clause.Cases == nil {
+			return false
 		}
 	}
 	var misses []string
@@ -33,7 +33,8 @@ func (check *Checker) logosExhaustiveStmtSwitch(s *syntax.SwitchStmt, sx *operan
 		misses = append(misses, "nil")
 	}
 	if len(misses) == 0 {
-		return
+		return true
 	}
 	check.errorf(s, InvalidTypeSwitch, "%s switch on %s misses: %s", logosNonExhaust, sx.typ(), strings.Join(misses, ", "))
+	return false
 }

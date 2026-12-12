@@ -263,3 +263,66 @@ func outerGotoInnerNarrows(skip bool) func(q U?) string {
 done:
 	return f
 }
+
+func termExhaustive(x U) string {
+	switch x.(type) {
+	case A:
+		return "a"
+	case B:
+		return "b"
+	case nil:
+		panic("nil")
+	}
+}
+
+func termNarrowed(p U?) string {
+	if p == nil {
+		return "none"
+	}
+	switch p.(type) {
+	case A:
+		return "a"
+	case B:
+		return "b"
+	}
+}
+
+func termMissMember(x U) string {
+	switch /* ERRORx "nonexhaustive_switch.*misses: B" */ x.(type) {
+	case A:
+		return "a"
+	case nil:
+		return "nil"
+	}
+} /* ERROR "missing return" */
+
+func termMissNil(x U) string {
+	switch /* ERRORx "nonexhaustive_switch.*misses: nil" */ x.(type) {
+	case A:
+		return "a"
+	case B:
+		return "b"
+	}
+} /* ERROR "missing return" */
+
+func termFallout(x U) string {
+	switch x.(type) {
+	case A:
+		println("a")
+	case B:
+		return "b"
+	case nil:
+		return "nil"
+	}
+} /* ERROR "missing return" */
+
+func termBreak(x U) string {
+	switch x.(type) {
+	case A:
+		return "a"
+	case B:
+		break
+	case nil:
+		return "nil"
+	}
+} /* ERROR "missing return" */

@@ -180,7 +180,7 @@ func (fc *funcLower) scopeBlockList(list []syntax.Stmt, owner syntax.Node, endOf
 		}
 		out = append(out, fc.scopeStmt(s, cur, stack)...)
 	}
-	if ctx != nil && !scopeEndsExiting(out) {
+	if ctx != nil && !fc.scopeEndsExiting(out) {
 		native, text, tw := fc.scopeStanza(syntax.EndPos(list[len(list)-1]), ownScopeItems(ctx))
 		out = append(out, native...)
 		fl := fc.fl
@@ -212,48 +212,58 @@ func (fc *funcLower) scopeFallthrough(br *syntax.BranchStmt, ctx *scopeDeferCtx)
 	return append(native, br)
 }
 
-func scopeEndsExiting(list []syntax.Stmt) bool {
-	if len(list) == 0 {
-		return false
-	}
-	return scopeStmtExits(list[len(list)-1])
-}
-
-func scopeStmtExits(s syntax.Stmt) bool {
-	switch s := s.(type) {
-	case *syntax.ReturnStmt, *syntax.BranchStmt:
-		return true
-	case *syntax.BlockStmt:
-		return scopeEndsExiting(s.List)
-	case *syntax.LabeledStmt:
-		return scopeStmtExits(s.Stmt)
-	case *syntax.IfStmt:
-		if s.Else == nil {
-			return false
+func (fc *funcLower) scopeEndsExiting(list []syntax.Stmt) bool {
+	for i := len(list) - 1; i >= 0; i-- {
+		if _, ok := list[i].(*syntax.EmptyStmt); !ok {
+			return fc.scopeStmtExits(list[i], "")
 		}
-		return scopeBlockExits(s.Then) && scopeElseExits(s.Else)
 	}
 	return false
 }
 
-func scopeBlockExits(b *syntax.BlockStmt) bool {
-	if b == nil {
-		return false
-	}
-	return scopeEndsExiting(b.List)
-}
-
-func scopeElseExits(e syntax.Stmt) bool {
-	switch e := e.(type) {
-	case *syntax.BlockStmt:
-		return scopeEndsExiting(e.List)
-	case *syntax.IfStmt:
-		if e.Else == nil {
+func (fc *funcLower) scopeStmtExits(s syntax.Stmt, label string) bool {
+	switch s := s.(type) {
+	case *syntax.ReturnStmt, *syntax.BranchStmt:
+		return true
+	case *syntax.ExprStmt:
+		call, ok := syntax.Unparen(s.X).(*syntax.CallExpr)
+		if !ok {
 			return false
 		}
-		return scopeBlockExits(e.Then) && scopeElseExits(e.Else)
+		name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+		return fc.fl.pkg.info.LogosPanicCalls[call] || ok && fc.fl.pkg.info.ObjectOf(name) == types2.Universe.Lookup("panic")
+	case *syntax.BlockStmt:
+		return s != nil && fc.scopeEndsExiting(s.List)
+	case *syntax.GroupStmt:
+		return fc.fl.pkg.info.LogosGroupTerminating[s]
+	case *syntax.LabeledStmt:
+		return fc.scopeStmtExits(s.Stmt, s.Label.Value)
+	case *syntax.IfStmt:
+		return s.Else != nil && fc.scopeStmtExits(s.Then, "") && fc.scopeStmtExits(s.Else, "")
+	case *syntax.ForStmt:
+		_, rangeLoop := s.Init.(*syntax.RangeClause)
+		return !rangeLoop && s.Cond == nil && !groupHasBreak(s, label)
+	case *syntax.SwitchStmt:
+		if fc.fl.pkg.info.LogosUnionTerminating[s] {
+			return true
+		}
+		hasDefault := false
+		for _, c := range s.Body {
+			hasDefault = hasDefault || c.Cases == nil
+			if !fc.scopeEndsExiting(c.Body) {
+				return false
+			}
+		}
+		return hasDefault && !groupHasBreak(s, label)
+	case *syntax.SelectStmt:
+		for _, c := range s.Body {
+			if !fc.scopeEndsExiting(c.Body) {
+				return false
+			}
+		}
+		return !groupHasBreak(s, label)
 	}
-	return scopeStmtExits(e)
+	return false
 }
 
 func unwrapScopeLabels(s syntax.Stmt) (syntax.Stmt, []*syntax.Name) {
@@ -827,9 +837,9 @@ func (w ctWalker) scopeSyntaxListWithJoin(owner syntax.Node, list []syntax.Stmt,
 	}
 	depth := len(w.scopeCtxs)
 	w.scopeCtxs = append(w.scopeCtxs, ctx)
-	lastExits := scopeEndsExiting(list)
+	lastExits := w.scopeEndsExiting(list)
 	list = lower(list)
-	if !lastExits && !w.groupTerminates(list) {
+	if !lastExits && !w.scopeEndsExiting(list) {
 		pos := syntax.EndPos(owner)
 		list = append(list, w.scopePartialExit(pos, depth)...)
 	}

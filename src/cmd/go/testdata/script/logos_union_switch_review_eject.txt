@@ -1,0 +1,252 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd caller
+logos run .
+stdout '^union return and panic behavior match the specification$'
+cp stdout $WORK/native.txt
+cd ../w
+logos eject -o ../ejected
+
+cd ../caller
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go work edit -dropuse ../w -use ../ejected
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/unioncheck
+
+go 1.27
+-- w/value.lgo --
+package unioncheck
+
+import "comptime"
+
+type A struct{}
+type B struct{}
+type U interface{ A | B }
+
+type Row struct {
+	First  U
+	Second any
+	Third  int
+}
+
+func Visit(row Row) int {
+	const for _, f := range comptime.Fields[Row]() {
+		const if f.Index < 2 {
+			switch row.[f].(type) {
+			case A, B, nil:
+				const if f.Index == 1 {
+					return 1
+				}
+			}
+		} else {
+			return 2
+		}
+	}
+	return 0
+}
+
+func WithCleanup(x U, count *int) int {
+	scope defer func() { (*count)++ }()
+	switch x.(type) {
+	case A:
+		return 1
+	case B:
+		return 2
+	case nil:
+		return 0
+	}
+}
+
+func Labeled(x U) string {
+Target:
+	switch x.(type) {
+	case A:
+		for {
+			break Target
+		}
+	case B:
+		return "b"
+	case nil:
+		return "nil"
+	}
+	return "fallback"
+}
+
+type Wide interface{ A | B | int }
+
+func Overlap(x Wide) string {
+	discarded := "late b"
+Next:
+	switch v := x.(type) {
+	case A, nil:
+		break Next
+	case U:
+		return "b"
+	case int:
+		return "int"
+	case B:
+		_ = v
+		return discarded
+	}
+	switch x.(type) {
+	case A:
+		return "a"
+	case nil:
+		return "nil"
+	case B, int:
+		return "missed first match"
+	}
+}
+
+func Broad(x U) string {
+	switch x.(type) {
+	case any:
+		return "interface"
+	case nil:
+		return "nil"
+	default:
+		return "default"
+	}
+}
+
+func Authored(x U) string {
+	switch x.(type) {
+	case A, B:
+		return "member"
+	case nil:
+		return "nil"
+	default:
+		return "user default"
+	}
+}
+
+func Later(x U, index int) string {
+	const for _, f := range comptime.Fields[Row]() {
+		if index == f.Index {
+			switch x.(type) {
+			case A, B:
+				return f.Name
+			case nil:
+				return "nil"
+			}
+		}
+	}
+	return "fallback"
+}
+
+func Last(x U) string {
+	const for _, f := range comptime.Fields[Row]() {
+		const if f.Index == 1 {
+			switch x.(type) { // source-line
+			case A, B:
+				return f.Name
+			case nil:
+				return "nil"
+			}
+		}
+	}
+}
+
+func Prepared(x U, cleaned *int) string {
+	return prepare[Row](x, cleaned)
+}
+
+func prepare[T any](x U, cleaned *int) string {
+	const if comptime.IsStruct[T]() {
+		scope defer func() { (*cleaned)++ }()
+		switch x.(type) {
+		case A:
+			return "a"
+		case B:
+			return "b"
+		case nil:
+			return "nil"
+		}
+	}
+}
+-- caller/go.mod --
+module example.com/caller
+
+go 1.27
+-- caller/go.work --
+go 1.27
+
+use (
+	.
+	../w
+)
+-- caller/main.go --
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"strings"
+
+	u "example.com/unioncheck"
+)
+
+func require[T comparable](got, want T) {
+	if got != want {
+		panic(fmt.Sprintf("got %v, want %v", got, want))
+	}
+}
+
+func panicText(f func()) (text string) {
+	defer func() {
+		if r := recover(); r != nil {
+			text = fmt.Sprint(r)
+		}
+	}()
+	f()
+	return text
+}
+
+func main() {
+	unknown := struct{}{}
+	require(u.Visit(u.Row{First: u.A{}, Second: 3.0}), 2)
+	require(u.Visit(u.Row{First: u.A{}, Second: u.B{}}), 1)
+	require(u.Labeled(unknown), "fallback")
+	require(u.Labeled(u.A{}), "fallback")
+	require(u.Overlap(u.A{}), "a")
+	require(u.Overlap(u.B{}), "b")
+	require(u.Overlap(7), "int")
+	require(u.Overlap(nil), "nil")
+	require(strings.HasSuffix(panicText(func() { u.Overlap(unknown) }), "matched no union member"), true)
+	require(u.Broad(unknown), "interface")
+	require(u.Broad(nil), "nil")
+	require(u.Authored(unknown), "user default")
+
+	var cleaned int
+	require(u.WithCleanup(u.A{}, &cleaned), 1)
+	require(cleaned, 1)
+	require(strings.HasSuffix(panicText(func() { u.WithCleanup(unknown, &cleaned) }), "matched no union member"), true)
+	require(cleaned, 2)
+	require(u.Prepared(u.B{}, &cleaned), "b")
+	require(cleaned, 3)
+	require(strings.HasSuffix(panicText(func() { u.Prepared(unknown, &cleaned) }), "matched no union member"), true)
+	require(cleaned, 4)
+
+	source, err := os.ReadFile("../w/value.lgo")
+	if err != nil {
+		panic(err)
+	}
+	marker := bytes.Index(source, []byte("// source-line"))
+	if marker < 0 {
+		panic("no source line marker")
+	}
+	line := bytes.Count(source[:marker], []byte("\n")) + 1
+	want := fmt.Sprintf("logos: type switch at value.lgo:%d matched no union member", line)
+	for index, field := range []string{"First", "Second", "Third"} {
+		require(u.Later(u.B{}, index), field)
+		require(u.Later(unknown, index), "fallback")
+	}
+	require(u.Last(u.B{}), "Second")
+	require(panicText(func() { u.Last(unknown) }), want)
+	fmt.Println("union return and panic behavior match the specification")
+}

@@ -61,7 +61,7 @@ func (check *Checker) funcBody(decl *declInfo, name string, sig *Signature, body
 	if check.logosGeneratorSig(sig) { // logos M6-S9 hook.
 		genExempt = true
 	}
-	if !check.logosCtDeclCheck && sig.results.Len() > 0 && !genExempt && !check.isTerminating(body, "") {
+	if !check.logosCtDeclCheck && sig.results.Len() > 0 && !genExempt && !check.isTerminatingResultBody(body) {
 		check.error(body.Rbrace, MissingReturn, "missing return")
 	}
 
@@ -930,7 +930,17 @@ func (check *Checker) typeSwitchStmt(inner stmtContext, s *syntax.SwitchStmt, gu
 		check.stmtList(inner, clause.Body)
 		check.closeScope()
 	}
-	check.logosExhaustiveStmtSwitch(s, sx, seen, nilExcused) // logos M2-S3 hook.
+	if check.logosCtDeclCheck && sx != nil {
+		check.logosRecordUnionOperandType(sx.expr, sx.typ())
+	}
+	if check.logosExhaustiveStmtSwitch(s, sx, seen, nilExcused) && check.logosUnionSwitchCanProveReturn(sx, seen) {
+		if check.Info.logosExhaustiveUnion == nil {
+			check.Info.logosExhaustiveUnion = make(map[*syntax.SwitchStmt]bool)
+		}
+		check.Info.logosExhaustiveUnion[s] = true
+	} else {
+		delete(check.Info.logosExhaustiveUnion, s)
+	}
 
 	// If lhs exists, we must have at least one lhs variable that was used.
 	// (We can't use check.usage because that only looks at one scope; and
