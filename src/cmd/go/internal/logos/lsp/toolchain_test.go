@@ -461,3 +461,63 @@ func TestToolchainChildKeepsGoOrigin(t *testing.T) {
 		t.Errorf("the toolchain child reported GOPATH %q, want the go default %q: it lost the go origin", got, want)
 	}
 }
+
+func TestToolchainChildKeepsLogicalPWD(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("logical PWD requires Unix")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveSymlink(t)
+	t.Setenv("GOFLAGS", "")
+	t.Setenv("GOTOOLCHAIN", "local")
+	t.Setenv("GOPROXY", "off")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOPATH", t.TempDir())
+	physParent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	phys := filepath.Join(physParent, "phys")
+	for name, content := range map[string]string{
+		"go.mod":  "module example.com/sym\n\ngo 1.27\n",
+		"a/a.lgo": workspaceA,
+	} {
+		path := filepath.Join(phys, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linkParent, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(linkParent, "link")
+	if err := os.Symlink(phys, link); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(link, "a")
+	linkFile := filepath.Join(linkDir, "a.lgo")
+	edited := "// logical-overlay\n" + workspaceA
+	low, err := newToolchain(testenv.GoToolPath(t)).Lower(t.Context(), linkDir, map[string][]byte{linkFile: []byte(edited)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(low.Files) != 1 {
+		t.Fatalf("lowering = %+v, want the one file %s", low, linkFile)
+	}
+	if low.Files[0].Path != linkFile {
+		t.Errorf("lowered path = %q, want %q", low.Files[0].Path, linkFile)
+	}
+	if string(low.Files[0].Src) != edited {
+		t.Errorf("source read by the compiler = %q, want the edited buffer", low.Files[0].Src)
+	}
+	if !strings.Contains(string(low.Files[0].Out), "// logical-overlay") {
+		t.Errorf("lowered text lost the logical overlay:\n%s", low.Files[0].Out)
+	}
+	if !slices.Contains(low.Dirs, linkDir) {
+		t.Errorf("closure dirs %v lack %s", low.Dirs, linkDir)
+	}
+}
