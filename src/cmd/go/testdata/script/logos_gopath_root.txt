@@ -72,6 +72,13 @@ cmp stdout $WORK/blank
 cd $WORK/m
 env GOROOT=$TESTGO_GOROOT
 
+# A relative GOROOT names the same root after -C. The default GOPATH is cleared, so the empty GOPATH is not reported as the same directory as GOROOT.
+env GOROOT=.
+logos -C $WORK${/}home${/}LoGOs env GOPATH
+cmp stdout $WORK/blank
+! stderr .
+env GOROOT=$TESTGO_GOROOT
+
 # A symbolic link to the toolchain root is the same directory.
 [!symlink] stop 'the remaining cases need symbolic links'
 mkdir $WORK/linkhome
