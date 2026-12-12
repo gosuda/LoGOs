@@ -24,6 +24,7 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
+	"cmd/internal/logos/ejectpath"
 	"cmd/internal/logosowned"
 )
 
@@ -44,39 +45,12 @@ func emitOwnedHelpers(ctx context.Context, plan *ejectPlan, staging, out string,
 	copiedRT := false
 	for i := range reqs {
 		req := &reqs[i]
-		owner := findOwnedOwner(plan, req.Owner)
-		if owner != nil && owner.Name != req.Package {
-			// Platform-selected source files may use different package names.
-			// A request must match an actual load, not just the host inventory.
-			if variant := selectOwnedPackage(plan.provenance[req.Owner], req.Owner, req.Package); variant != nil {
-				owner = variant
-			}
+		dest, rt, err := resolveOwnedDestination(plan, req, out, abs, ejected)
+		if err != nil {
+			return false, err
 		}
-		if owner == nil {
-			return false, fmt.Errorf("owned request for %q has no ejected destination (standard library packages are not writable)", req.Owner)
-		}
-		if owner.Standard || owner.Goroot || gorootContains(owner.Dir) {
-			return false, fmt.Errorf("owned request for %q has no ejected destination (standard library packages are not writable)", req.Owner)
-		}
-		if owner.Module == nil {
-			return false, fmt.Errorf("owned request for %q has no module", req.Owner)
-		}
-		if owner.Name == "" || req.Package != owner.Name {
-			return false, fmt.Errorf("owned request package %q does not match owner package %q (%s)", req.Package, owner.Name, req.Owner)
-		}
-		dstRoot, modRoot, copyUsesRT := ownedOutputRoots(plan, owner, out, abs, ejected)
-		if copyUsesRT {
-			copiedRT = true
-		}
-		rel, err := filepath.Rel(modRoot, owner.Dir)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return false, fmt.Errorf("owned request for %q outside its module", req.Owner)
-		}
-		dstDir := filepath.Join(dstRoot, rel)
-		if err := ownedCheckDir(dstRoot, dstDir); err != nil {
-			return false, fmt.Errorf("owned request for %q: %v", req.Owner, err)
-		}
-		dests = append(dests, &ownedDest{req: req, owner: owner, dstRoot: dstRoot, dstDir: dstDir})
+		copiedRT = copiedRT || rt
+		dests = append(dests, dest)
 	}
 
 	dests, err = applyOwnedConditionsAndCollisions(ctx, plan, dests)
@@ -106,6 +80,31 @@ func emitOwnedHelpers(ctx context.Context, plan *ejectPlan, staging, out string,
 		queueEjectGofmt(d.dst)
 	}
 	return usedRT, nil
+}
+
+func resolveOwnedDestination(plan *ejectPlan, req *logosowned.Request, out, abs string, ejected map[string]string) (*ownedDest, bool, error) {
+	owner := ownedFindDeclPackage(plan, req.Owner)
+	if owner != nil && owner.Name != req.Package {
+		// Platform-selected source files may use different package names.
+		// A request must match an actual load, not just the host inventory.
+		if variant := selectOwnedPackage(plan.provenance[req.Owner], req.Owner, req.Package); variant != nil {
+			owner = variant
+		}
+	}
+	if owner == nil {
+		return nil, false, fmt.Errorf("owned request for %q has no ejected destination (standard library packages are not writable)", req.Owner)
+	}
+	if owner.Name == "" || req.Package != owner.Name {
+		return nil, false, fmt.Errorf("owned request package %q does not match owner package %q (%s)", req.Package, owner.Name, req.Owner)
+	}
+	dstRoot, dstDir, rt, err := ownedDestinationPath(plan, owner, out, abs, ejected)
+	if err != nil {
+		return nil, false, fmt.Errorf("owned request for %q: %w", req.Owner, err)
+	}
+	if err := ownedCheckDir(dstRoot, dstDir); err != nil {
+		return nil, false, fmt.Errorf("owned request for %q: %w", req.Owner, err)
+	}
+	return &ownedDest{req: req, owner: owner, dstRoot: dstRoot, dstDir: dstDir}, rt, nil
 }
 
 type ownedDest struct {
@@ -239,6 +238,27 @@ func ownedFindDeclPackage(plan *ejectPlan, owner string) *load.Package {
 		}
 	}
 	return findOwnedOwner(plan, owner)
+}
+
+func ownedDestinationPath(plan *ejectPlan, owner *load.Package, out, abs string, ejected map[string]string) (dstRoot, dstDir string, rt bool, err error) {
+	if owner.Goroot {
+		if rel, ok := ejectpath.SupportRelPath(owner.ImportPath); ok {
+			dstRoot := filepath.Join(out, "_logos_deps", "rt")
+			return dstRoot, filepath.Join(dstRoot, filepath.FromSlash(rel)), true, nil
+		}
+	}
+	if owner.Standard || owner.Goroot || gorootContains(owner.Dir) {
+		return "", "", false, fmt.Errorf("no ejected destination (standard library packages are not writable)")
+	}
+	if owner.Module == nil {
+		return "", "", false, fmt.Errorf("owner has no module")
+	}
+	dstRoot, modRoot, usesRT := ownedOutputRoots(plan, owner, out, abs, ejected)
+	rel, err := filepath.Rel(modRoot, owner.Dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", false, fmt.Errorf("owner is outside its module")
+	}
+	return dstRoot, filepath.Join(dstRoot, rel), usesRT, nil
 }
 
 func ownedOutputRoots(plan *ejectPlan, owner *load.Package, out, abs string, ejected map[string]string) (dstRoot, modRoot string, usesRT bool) {

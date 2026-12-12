@@ -1,0 +1,51 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOFLAGS=-p=4
+
+logos run -p 4 .
+stdout '^\{"text":"\\u003c\\u0026\\u003e"\}$'
+cp stdout $WORK/native.txt
+logos eject -o out
+cd out
+exists $UPROOT1274/bin/go
+exec env -u GOROOT $UPROOT1274/bin/go build -p 4 -o app$GOEXE .
+exec ./app$GOEXE
+cmp stdout $WORK/native.txt
+
+-- go.mod --
+module example.com/probe
+
+go 1.27
+
+-- logos.toml --
+[build]
+cgo = "forbid"
+
+-- main.lgo --
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"testing"
+
+	"logos/json"
+)
+
+type Page struct {
+	Text string `json:"text"`
+}
+
+func main() {
+	var out bytes.Buffer
+	page := Page{Text: "<&>"}
+	out.Grow(128)
+	allocs := testing.AllocsPerRun(1000, func() {
+		out.Reset()
+		if err := json.MarshalWrite[Page](&out, page); err != nil {
+			panic(err)
+		}
+	})
+	fmt.Printf("%s\nallocations: %.0f\n", out.String(), allocs)
+}

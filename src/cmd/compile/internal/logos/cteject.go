@@ -15,8 +15,10 @@ import (
 	"strconv"
 	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/ejectpath"
 	"cmd/internal/logosowned"
 )
 
@@ -139,15 +141,16 @@ func ctEjectOwners(recs map[string]*types2.LogosCtInst) map[string]*types2.Packa
 }
 
 // ctEjectOwnable reports whether the defining package of rec can hold its
-// ejected text. Package main and external test packages cannot be
-// imported, and a standard-library package (an import path whose first
-// element has no dot) is not written by logos eject.
+// ejected text: package main and external test packages cannot be
+// imported, and any other package can hold it only when the first
+// element of its path has a dot.
 func ctEjectOwnable(rec *types2.LogosCtInst) bool {
 	owner := rec.Origin.Pkg()
 	if owner == nil || owner.Name() == "main" || strings.HasSuffix(owner.Path(), "_test") {
 		return false
 	}
-	if first, _, _ := strings.Cut(owner.Path(), "/"); !strings.Contains(first, ".") {
+	first, _, _ := strings.Cut(owner.Path(), "/")
+	if !strings.Contains(first, ".") {
 		return false
 	}
 	imported := map[string]bool{owner.Path(): true}
@@ -160,6 +163,17 @@ func ctEjectOwnable(rec *types2.LogosCtInst) bool {
 		}
 	}
 	return true
+}
+
+func ctEjectWritable(owner *types2.Package) bool {
+	if owner == nil || owner.Name() == "main" || strings.HasSuffix(owner.Path(), "_test") {
+		return false
+	}
+	if _, ok := ejectpath.SupportRelPath(owner.Path()); ok {
+		return true
+	}
+	first, _, _ := strings.Cut(owner.Path(), "/")
+	return strings.Contains(first, ".")
 }
 
 // ctEjectNameable reports whether package owner can spell t: each named
@@ -839,9 +853,8 @@ func (fl *fileLower) ejectHideImport(path string) {
 // package, through the owned-request transport. Any other instance is
 // printed as plain Go in the file of its first call site, non-test files
 // first; an instance that only another instance calls joins the file of its
-// caller. Names of the defining package are qualified through an import of
-// that package, so such an instance that names an unexported declaration of
-// another package cannot be ejected.
+// caller. The printer resolves each reference from the destination package.
+// An inaccessible function can use an exported bridge in the defining package.
 func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, edits map[*syntax.File][]Edit) error {
 	recs := ctEjectRecords(info)
 	owners := ctEjectOwners(recs)
@@ -870,6 +883,7 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 		}
 		p := newCtEjectPrinter(pkg, info, file, names, owners)
 		p.sites = sites
+		p.records = byID
 		for _, id := range placed[i] {
 			if err := p.instance(byID[id]); err != nil {
 				return err
@@ -878,7 +892,7 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 		edits[file] = append(edits[file], p.edits(src[file])...)
 	}
 	for _, id := range owned {
-		if err := ctEjectOwned(byID[id], names, owners, sites); err != nil {
+		if err := ctEjectOwned(byID[id], names, owners, sites, byID); err != nil {
 			return err
 		}
 	}
@@ -889,9 +903,9 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 // requested through the owned-request transport. The text depends only on
 // the instance, so the requests of every package that needs it carry the
 // same source and merge into one file.
-func ctEjectOwned(rec *types2.LogosCtInst, names map[string]string, owners map[string]*types2.Package, sites map[string]*syntax.VarDecl) error {
+func ctEjectOwned(rec *types2.LogosCtInst, names map[string]string, owners map[string]*types2.Package, sites map[string]*syntax.VarDecl, records map[string]*types2.LogosCtInst) error {
 	owner := rec.Origin.Pkg()
-	p := &ctEjectPrinter{consumer: owner, names: names, owners: owners, imports: make(map[string]string), taken: make(map[string]bool), sites: sites}
+	p := &ctEjectPrinter{consumer: owner, importPath: owner.Path(), names: names, owners: owners, records: records, imports: make(map[string]string), taken: make(map[string]bool), sites: sites}
 	if err := p.instance(rec); err != nil {
 		return err
 	}
@@ -989,6 +1003,7 @@ type ctEjectPrinter struct {
 	file        *syntax.File
 	names       map[string]string
 	owners      map[string]*types2.Package
+	records     map[string]*types2.LogosCtInst
 	imports     map[string]string
 	taken       map[string]bool
 	locals      map[string]bool
@@ -998,10 +1013,13 @@ type ctEjectPrinter struct {
 	added       []ctEjectImport
 	text        strings.Builder
 
-	sites     map[string]*syntax.VarDecl
-	own       string
-	siteNames map[*types2.Var]string
-	siteText  []string
+	sites         map[string]*syntax.VarDecl
+	own           string
+	siteNames     map[*types2.Var]string
+	siteText      []string
+	importPath    string
+	origin        *types2.Func
+	visibilityErr error
 }
 
 type ctEjectImport struct {
@@ -1010,6 +1028,7 @@ type ctEjectImport struct {
 
 func newCtEjectPrinter(consumer *types2.Package, info *types2.Info, file *syntax.File, names map[string]string, owners map[string]*types2.Package) *ctEjectPrinter {
 	p := &ctEjectPrinter{consumer: consumer, file: file, names: names, owners: owners, imports: make(map[string]string), taken: make(map[string]bool)}
+	p.importPath = cmp.Or(base.LogosEjectImportPath, consumer.Path())
 	blanked := ctEjectBlanked[file]
 	for _, decl := range file.DeclList {
 		imp, ok := decl.(*syntax.ImportDecl)
@@ -1038,6 +1057,10 @@ func newCtEjectPrinter(consumer *types2.Package, info *types2.Info, file *syntax
 }
 
 func (p *ctEjectPrinter) alias(pkg *types2.Package) string {
+	if !p.importAllowed(pkg) {
+		p.rejectImport(p.origin.Pos(), pkg.Path())
+		return pkg.Name()
+	}
 	if p.file == nil {
 		return ownedOwnerImport(p.consumer.Path(), pkg.Path())
 	}
@@ -1064,7 +1087,11 @@ func (p *ctEjectPrinter) qualify(pkg *types2.Package) string {
 // typeText spells t in the printed text, where the types declared in the
 // instance body are declared by their bare names.
 func (p *ctEjectPrinter) typeText(t types2.Type) string {
-	return types2.LogosLocalTypeString(t, p.qualify)
+	return types2.LogosEjectTypeString(t, p.qualify, func(obj types2.Object) {
+		if pkg := obj.Pkg(); pkg != nil && pkg.Path() != p.consumer.Path() && !obj.Exported() && p.visibilityErr == nil {
+			p.visibilityErr = p.unexported(p.origin.Pos(), obj.Name(), pkg.Path())
+		}
+	})
 }
 
 // instName returns the ejected spelling of a call of instance id, or false
@@ -1075,6 +1102,20 @@ func (p *ctEjectPrinter) instName(id string) (string, bool) {
 		return "", false
 	}
 	if owner := p.owners[id]; owner != nil {
+		if child := p.records[id]; child != nil && !p.directReference(owner, child.Origin.Exported()) {
+			if child.Origin.Signature().Recv() == nil {
+				callee := ctEjectCallee{
+					fn:           child.Origin,
+					name:         name,
+					sig:          child.Sig,
+					instanceArgs: child.Targs,
+				}
+				if bridge := p.bridgeFunction(callee); bridge != "" {
+					return bridge, true
+				}
+			}
+			p.rejectImport(p.origin.Pos(), owner.Path())
+		}
 		if q := p.qualify(owner); q != "" {
 			return q + "." + name, true
 		}
@@ -1095,6 +1136,7 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 	facts := rec.Info
 	own := p.names[rec.ID]
 	p.own, p.siteNames, p.siteText = own, nil, nil
+	p.origin, p.visibilityErr = rec.Origin, nil
 	roots := make([]syntax.Node, 0, 1+len(rec.Helpers))
 	roots = append(roots, rec.Decl)
 	for _, helper := range rec.Helpers {
@@ -1136,7 +1178,12 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 			if bare, ok := p.selfBare(sel, facts); ok {
 				slots = append(slots, ctEjectSlot{slot, reflect.ValueOf(slot.Interface())})
 				slot.Set(reflect.ValueOf(bare))
+				return
 			}
+		}
+		if name := p.bridgeExpr(e, facts); name != "" {
+			slots = append(slots, ctEjectSlot{slot, reflect.ValueOf(slot.Interface())})
+			slot.Set(reflect.ValueOf(syntax.NewName(e.Pos(), name)))
 		}
 	}
 	p.locals = ctEjectLocals(roots, facts)
@@ -1216,6 +1263,9 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 	defer restore()
 	if err != nil {
 		return err
+	}
+	if p.visibilityErr != nil {
+		return p.visibilityErr
 	}
 	if p.caseAliases != nil {
 		restoreAliases := p.insertCtCaseAliases()

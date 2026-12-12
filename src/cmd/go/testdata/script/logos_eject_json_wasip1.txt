@@ -1,36 +1,33 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
 env CGO_ENABLED=0
-# Streaming companions are required regardless of the caller experiment set.
 env GOEXPERIMENT=jsonv2
 
 cd wasi
 
-# A wasip1-only file with a JSON-tagged struct: the JSONv2 companion
-# must keep the wasip1 restriction in its file name. Splitting after
-# "wasip1" would hand the companion to every wasm GOOS, including
-# JavaScript builds whose original stays excluded.
-logos eject -o out
-exists out/main.go
-exists out/data_wasip1_wasm.go
-exists out/data_jsonv2_wasip1_wasm.go
-! exists out/data_wasip1_jsonv2_wasm.go
-exec grep -E 'jsontext' out/data_jsonv2_wasip1_wasm.go
-! exec grep -E 'jsontext' out/data_wasip1_wasm.go
-
-cd out
-go build ./...
-go vet ./...
-exec $GOROOT/bin/gofmt -l .
-! stdout .
-env GOOS=wasip1 GOARCH=wasm
-go build ./...
-env GOOS=$TESTGO_GOHOSTOS GOARCH=$TESTGO_GOHOSTARCH
-
-# SPEC 0.3: ejected output builds with upstream go1.27.2 from $UPROOT1272.
+# A WASI-only receiver must include its JSON methods only on WASI.
 exists $UPROOT1272/bin/go
-exec env -u GOROOT $UPROOT1272/bin/go build ./...
+logos run -p 4 .
+stderr '^host$'
+cp stderr $WORK/native.txt
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run -p 4 .
+cmp stderr $WORK/native.txt
+env GOOS=js GOARCH=wasm
+exec env -u GOROOT $UPROOT1272/bin/go build -p 4 -o js.wasm .
+[exec:node] exec $UPROOT1272/lib/wasm/go_js_wasm_exec js.wasm
+[exec:node] cmp stderr $WORK/native.txt
+env GOOS=wasip1
+exec env -u GOROOT $UPROOT1272/bin/go build -p 4 -o wasi.wasm .
+[exec:node] exec node --no-warnings ../run-wasi.cjs wasi.wasm
+[exec:node] stderr '^wasi: \{"title":"hello","count":7\}$'
+[exec:node] cp stderr $WORK/stock.txt
 cd ..
+env GOOS=wasip1 GOARCH=wasm
+logos build -p 4 -o native.wasm .
+[exec:node] exec node --no-warnings run-wasi.cjs native.wasm
+[exec:node] cmp stderr $WORK/stock.txt
 
 -- wasi/go.mod --
 module example.com/wasiplat
@@ -51,3 +48,19 @@ type Data struct {
 	Title string `json:"title"`
 	Count int32  `json:"count"`
 }
+
+func init() {
+	data, err := (Data{Title: "hello", Count: 7}).MarshalJSON()
+	if err != nil {
+		panic(err)
+	}
+	println("wasi:", string(data))
+}
+
+-- wasi/run-wasi.cjs --
+const { readFileSync } = require('node:fs');
+const { WASI } = require('node:wasi');
+const file = process.argv[2];
+const wasi = new WASI({ version: 'preview1', args: [file] });
+const binary = new WebAssembly.Module(readFileSync(file));
+wasi.start(new WebAssembly.Instance(binary, { wasi_snapshot_preview1: wasi.wasiImport }));

@@ -79,12 +79,12 @@ type typeWriter struct {
 }
 
 func newTypeWriter(buf *bytes.Buffer, qf Qualifier) *typeWriter {
-	return &typeWriter{buf, make(map[Type]bool), qf, nil, nil, true, false, false}
+	return &typeWriter{buf: buf, seen: make(map[Type]bool), qf: qf, paramNames: true}
 }
 
 func newTypeHasher(buf *bytes.Buffer, ctxt *Context) *typeWriter {
 	assert(ctxt != nil)
-	return &typeWriter{buf, make(map[Type]bool), nil, ctxt, nil, false, false, false}
+	return &typeWriter{buf: buf, seen: make(map[Type]bool), ctxt: ctxt}
 }
 
 func (w *typeWriter) byte(b byte) {
@@ -289,7 +289,7 @@ func (w *typeWriter) typ(typ Type) {
 		if w.ctxt != nil {
 			w.string(strconv.Itoa(w.ctxt.getID(t)))
 		}
-		w.typeName(t.obj) // when hashing written for readability of the hash only
+		w.typeName(t.Obj())
 		if t.inst != nil {
 			// instantiated type
 			w.typeList(t.inst.targs.list())
@@ -329,7 +329,7 @@ func (w *typeWriter) typ(typ Type) {
 		}
 
 	case *Alias:
-		w.typeName(t.obj)
+		w.typeName(t.Obj())
 		if list := t.targs.list(); len(list) != 0 {
 			// instantiated type
 			w.typeList(list)

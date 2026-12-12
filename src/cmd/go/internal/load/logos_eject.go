@@ -48,7 +48,7 @@ func logosEjectGcflags(p *Package) []string {
 		return nil
 	}
 	p.Internal.LogosEject = true
-	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath))}
+	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath)), "-logos.eject_importpath=" + p.ImportPath}
 	if logosEjectVerify {
 		flags = append(flags, "-logos.eject_verify")
 	}

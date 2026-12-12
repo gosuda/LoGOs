@@ -39,13 +39,14 @@ import (
 	"cmd/go/internal/modload"
 	"cmd/go/internal/work"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/logos/ejectpath"
 	"cmd/internal/sys"
 )
 
 // rtModulePath is the shared support module for ejected trees. Every
 // ejected loGo/s dependency keeps one type identity for Option and
 // friends through it.
-const rtModulePath = "github.com/gosuda/loGos/rt"
+const rtModulePath = ejectpath.SupportModule
 
 // rtRequireVersion pins the support module in ejected go.mod files.
 // The replace line always points at the ejected copy, so the version
@@ -874,7 +875,7 @@ func stripEjectCopies(builds []testBuild) {
 func withoutEjectFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
-		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") {
+		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") {
 			continue
 		}
 		out = append(out, f)
@@ -914,18 +915,17 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 			}
 		}
 	}
-	// pulled in only by an owned helper still get their require lines.
-	if usesOwned, err := emitOwnedHelpers(ctx, plan, staging, out, ejected); err != nil {
-		base.Fatalf("logos eject: %v", err)
-	} else if usesOwned {
-		usedRT = true
-	}
-	var rtDir string
+	rtDir := filepath.Join(out, "_logos_deps", "rt")
 	if usedRT {
-		rtDir = filepath.Join(out, "_logos_deps", "rt")
-		decided := writeSupportModule(out, goVersionOf(parseGoModFile(filepath.Join(out, "go.mod"))), plan, staging)
-		addSupportRequire(filepath.Join(out, "go.mod"), "./_logos_deps/rt")
-		materializeGorootLogos(plan, staging, out, rtDir, decided)
+		materializeEjectedSupport(plan, staging, out, rtDir)
+	}
+	usesOwned, err := emitOwnedHelpers(ctx, plan, staging, out, ejected)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	if usesOwned && !usedRT {
+		materializeEjectedSupport(plan, staging, out, rtDir)
+		usedRT = true
 	}
 	rewriteMainGoMod(out, plan)
 	for _, m := range plan.deps {
@@ -936,6 +936,12 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 			addSupportRequire(filepath.Join(ejected[m.path], "go.mod"), relEjectTarget(ejected[m.path], rtDir))
 		}
 	}
+}
+
+func materializeEjectedSupport(plan *ejectPlan, staging, out, rtDir string) {
+	decided := writeSupportModule(out, goVersionOf(parseGoModFile(filepath.Join(out, "go.mod"))), plan, staging)
+	addSupportRequire(filepath.Join(out, "go.mod"), "./_logos_deps/rt")
+	materializeGorootLogos(plan, staging, out, rtDir, decided)
 }
 
 // gorootCovered reports whether a GOROOT logos/* import path needs no
@@ -977,7 +983,7 @@ func supportCandidates(imp string) []string {
 	}
 	var out []string
 	for _, cand := range cands {
-		rel, ok := supportRelPath(cand)
+		rel, ok := ejectpath.SupportRelPath(cand)
 		if !ok {
 			continue
 		}
@@ -1101,7 +1107,7 @@ func materializeGorootLogos(plan *ejectPlan, staging, out, rtDir string, decided
 			}
 		}
 		slices.Sort(names)
-		rel, ok := supportRelPath(path)
+		rel, ok := ejectpath.SupportRelPath(path)
 		if !ok || rec == nil {
 			continue
 		}
@@ -2412,10 +2418,6 @@ func groupedImportEdits(data []byte, fset *token.FileSet, gen *ast.GenDecl, uses
 	return edits
 }
 
-// supportRelPath maps a toolchain package to its directory in the support
-// module. The runtime stays at the root; its json package is distinct
-// from the logos/json twin. Arena and sync keep their existing paths.
-
 // supportDestinations maps each closure member to its destination directory
 // relative to the support module root. Two distinct members mapping to one
 // destination stop eject instead of silently overwriting each other.
@@ -2425,7 +2427,7 @@ func supportDestinations(paths []string) (map[string]string, error) {
 	slices.Sort(sorted)
 	dst := make(map[string]string, len(sorted))
 	for _, path := range sorted {
-		rel, ok := supportRelPath(path)
+		rel, ok := ejectpath.SupportRelPath(path)
 		if !ok {
 			return nil, fmt.Errorf("support package %s is outside logos/", path)
 		}
@@ -2437,41 +2439,14 @@ func supportDestinations(paths []string) (map[string]string, error) {
 	return dst, nil
 }
 
-func supportRelPath(path string) (string, bool) {
-	rest, ok := strings.CutPrefix(path, "logos/")
-	if !ok || rest == "" {
-		return "", false
-	}
-	if rest == "rt" {
-		return "", true
-	}
-	if sub, ok := strings.CutPrefix(rest, "rt/"); ok {
-		return sub, true
-	}
-	for _, fixed := range []string{"arena", "sync"} {
-		if rest == fixed || strings.HasPrefix(rest, fixed+"/") {
-			return rest, true
-		}
-	}
-	return "logos/" + rest, true
-}
 func supportPathEdit(fset *token.FileSet, imp *ast.ImportSpec, uses *bool) (textEdit, bool) {
 	path, err := strconv.Unquote(imp.Path.Value)
 	if err != nil {
 		return textEdit{}, false
 	}
-	if path == "internal/jsonscan" {
-		start := fset.Position(imp.Path.Pos()).Offset
-		*uses = true
-		return textEdit{start, start + len(imp.Path.Value), strconv.Quote(rtModulePath + "/internal/jsonscan")}, true
-	}
-	rel, ok := supportRelPath(path)
-	if !ok {
+	target := ejectpath.Remap(path)
+	if target == path {
 		return textEdit{}, false
-	}
-	target := rtModulePath
-	if rel != "" {
-		target += "/" + rel
 	}
 	start := fset.Position(imp.Path.Pos()).Offset
 	*uses = true

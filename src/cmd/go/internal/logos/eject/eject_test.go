@@ -18,6 +18,7 @@ import (
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/modinfo"
+	"cmd/internal/logos/ejectpath"
 	"golang.org/x/mod/modfile"
 )
 
@@ -249,18 +250,18 @@ func TestSupportRelPathMapping(t *testing.T) {
 		"logos/encoding/base64": "logos/encoding/base64",
 	}
 	for path, want := range cases {
-		got, ok := supportRelPath(path)
+		got, ok := ejectpath.SupportRelPath(path)
 		if !ok {
-			t.Errorf("supportRelPath(%q) = not ok, want %q", path, want)
+			t.Errorf("ejectpath.SupportRelPath(%q) = not ok, want %q", path, want)
 			continue
 		}
 		if got != want {
-			t.Errorf("supportRelPath(%q) = %q, want %q", path, got, want)
+			t.Errorf("ejectpath.SupportRelPath(%q) = %q, want %q", path, got, want)
 		}
 	}
 	for _, path := range []string{"fmt", "example.com/logos/rt", "logosrt", ""} {
-		if rel, ok := supportRelPath(path); ok {
-			t.Errorf("supportRelPath(%q) = %q, ok, want not ok", path, rel)
+		if rel, ok := ejectpath.SupportRelPath(path); ok {
+			t.Errorf("ejectpath.SupportRelPath(%q) = %q, ok, want not ok", path, rel)
 		}
 	}
 }
