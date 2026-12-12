@@ -1,0 +1,106 @@
+# Eject vendors exactly the transitive closure of logos/ packages for a
+# module importing logos/maps from Go and from .lgo: maps lands under
+# rt/logos/maps, and the ejected tree builds under plain go.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+go run .
+stdout '^3 apple banana cherry$'
+cp stdout $WORK/gorun.txt
+
+logos run .
+cmp stdout $WORK/gorun.txt
+
+logos eject -o out
+exists out/main.go
+exists out/_logos_deps/rt/go.mod
+exists out/_logos_deps/rt/logos/maps/maps.go
+grep 'Copyright \(c\) Zig contributors' out/_logos_deps/rt/logos/maps/maps.go
+grep 'Permission is hereby granted, free of charge' out/_logos_deps/rt/logos/maps/maps.go
+! exists out/_logos_deps/rt/maps
+exists out/_logos_deps/rt/arena/arena.go
+grep 'gosuda/loGos/rt/logos/maps' out/main.go
+
+cd out
+go build ./...
+go run .
+cmp stdout $WORK/gorun.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/gorun.txt
+cd ..
+
+cd ../l
+
+logos run .
+stdout '^3 apple banana cherry$'
+cp stdout $WORK/lgorun.txt
+
+logos eject -o out
+exists out/main.go
+exists out/_logos_deps/rt/logos/maps/maps.go
+grep 'gosuda/loGos/rt/logos/maps' out/main.go
+
+cd out
+go build ./...
+go run .
+cmp stdout $WORK/lgorun.txt
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/lgorun.txt
+cd ..
+
+-- m/go.mod --
+module example.com/mapsclosure
+
+go 1.27
+
+-- m/main.go --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"logos/maps"
+)
+
+func main() {
+	var m maps.Ordered[string, int]
+	for i, k := range []string{"apple", "banana", "apple", "cherry"} {
+		m.Set(k, i)
+	}
+	var keys []string
+	for k := range m.Keys() {
+		keys = append(keys, k)
+	}
+	fmt.Println(m.Len(), strings.Join(keys, " "))
+}
+
+-- l/go.mod --
+module example.com/mapsclosurelgo
+
+go 1.27
+
+-- l/main.lgo --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"logos/maps"
+)
+
+func main() {
+	var m maps.Ordered[string, int]
+	for i, k := range []string{"apple", "banana", "apple", "cherry"} {
+		m.Set(k, i)
+	}
+	keys := []string{}
+	for k := range m.Keys() {
+		keys = append(keys, k)
+	}
+	fmt.Println(m.Len(), strings.Join(keys, " "))
+}
