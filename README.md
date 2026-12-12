@@ -50,8 +50,9 @@ Contents: [Quick start](#quick-start) · [Installation](#installation) · [Usage
 The repository ships a source build. Build it with Bash and an upstream Go 1.27.5 installation:
 
 ```sh
-git clone https://github.com/gosuda/LoGOs.git
-cd LoGOs
+mkdir -p "$HOME/sdk"
+git clone https://github.com/gosuda/LoGOs.git "$HOME/sdk/LoGOs"
+cd "$HOME/sdk/LoGOs"
 unset GOROOT GOTOOLCHAIN
 upstream_go=$(command -v go)
 bootstrap_root=$(env -u GOROOT GOTOOLCHAIN=local "$upstream_go" env GOROOT)
@@ -95,6 +96,13 @@ Output:
 42 <nil>
 ```
 
+Install and run the command:
+
+```sh
+logos install .
+"$(logos env GOBIN)/hello"
+```
+
 ## Installation
 
 - CI bootstraps the fork with upstream Go 1.27.5.
@@ -102,6 +110,8 @@ Output:
 - The build installs `bin/go` and `bin/logos` in the repository. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN` in each shell that uses them.
 - `logos install` puts commands in `GOBIN`, or else in the `bin` directory of `logos env GOPATH`, which is `~/LoGOs` by default while plain `go` keeps `~/go`; add that directory to `PATH` to run them.
 - `README.go.md` is the upstream Go README retained for the base project; it does not document a LoGOs binary installer.
+
+The user env file is shared with Go. A saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. If `~/go/bin` comes first on `PATH`, a tool there shadows a freshly installed tool of the same name in `~/LoGOs/bin`.
 
 ## Usage
 
