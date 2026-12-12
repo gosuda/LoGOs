@@ -14,6 +14,13 @@ stdout '^sw-words:abS <nil>$'
 stdout '^sw-point:S <nil>$'
 stdout '^sw-keep: <nil>$'
 stdout '^foreign: 3 1 -1$'
+stdout '^pretty: \[\]int:\[1 2\]:\[3\]:2 \[\]int:\[1 2\]:\[3\]:2 \[\]int:\[1 2\]:\[3\]:2 other$'
+stdout '^foreign-fmt: \[7\]:\[8 9\] \[7\]:\[8 9\] map\[1:2\]:map\[3:4\] map\[1:2\]:map\[3:4\] map\[1:2\]:map\[3:4\] other$'
+stdout '^foreign-multi: \[7\]:\[8\] \[7\]:\[8\] map\[1:2\]:map\[3:4\] map\[1:2\]:map\[3:4\] other$'
+stdout '^code: string:hi:true string:hi:true other$'
+stdout '^methods: 42 42 42 -1$'
+stdout '^embedded: 2 3 1 -1$'
+stdout '^public: 2 3 -1$'
  cp stdout $WORK/eject-stdout.txt
 
 logos eject -o out
@@ -137,12 +144,36 @@ module example.com/ejectconstswitch
 
 go 1.27
 
+-- m/p/internal/item/item.lgo --
+package item
+
+type Item int
+
 -- m/p/p.lgo --
 package p
 
+import "example.com/ejectconstswitch/p/internal/item"
+
 type hidden int
 type List []hidden
+
+func (List) String() string { return "p.List" }
+
+type Table map[hidden]int
+
+func (Table) String() string { return "p.Table" }
+
 type Index = map[hidden]int
+
+type Public []item.Item
+
+func MakePublic(n int) Public {
+	out := make(Public, n)
+	for i := range out {
+		out[i] = item.Item(i + 1)
+	}
+	return out
+}
 
 -- m/main.lgo --
 package main
@@ -210,6 +241,94 @@ func foreignLen[T any](v T, rows []T) int {
 	return -1
 }
 
+type Pretty []int
+
+func (Pretty) String() string { return "pretty" }
+
+type Plain []int
+
+func formatPretty[T any](v T, rows []T) string {
+	const switch T {
+	case ~Pretty:
+		var s []int = v
+		return fmt.Sprintf("%T:%s:%s:%d", v, fmt.Sprint(v), fmt.Sprint(rows[0]), len(s))
+	}
+	return "other"
+}
+
+type otherTable p.Table
+type listAlias = p.List
+
+func foreignFormat[T any](v T, rows []T) string {
+	const switch T {
+	case ~p.List:
+		return fmt.Sprintf("%s:%s", fmt.Sprint(v), fmt.Sprint(rows[0]))
+	case ~p.Table:
+		return fmt.Sprintf("%s:%s", fmt.Sprint(v), fmt.Sprint(rows[0]))
+	}
+	return "other"
+}
+
+func foreignMultiFormat[T any](v T, rows []T) string {
+	const switch T {
+	case ~listAlias, ~p.Table:
+		return fmt.Sprintf("%s:%s", fmt.Sprint(v), fmt.Sprint(rows[0]))
+	}
+	return "other"
+}
+
+type Code string
+
+func (Code) String() string { return "code" }
+
+func formatCode[T any](v T, int bool) string {
+	const switch T {
+	case ~Code:
+		return fmt.Sprintf("%T:%s:%v", v, fmt.Sprint(v), int)
+	}
+	return "other"
+}
+
+type Methods []interface{ M() int }
+
+type otherMethods []interface{ M() int }
+
+type metVal struct{}
+
+func (metVal) M() int { return 42 }
+
+func callMethods[T any](v T) int {
+	const switch T {
+	case ~Methods:
+		return v[0].M()
+	}
+	return -1
+}
+
+type A = []int
+
+type Embedded []struct{ A }
+
+type otherEmbedded []struct{ A }
+
+func embeddedLen[T any](v T) int {
+	const switch T {
+	case ~Embedded:
+		return len(v[0].A)
+	}
+	return -1
+}
+
+type otherPublic p.Public
+
+func publicLen[T any](v T) int {
+	const switch T {
+	case ~p.Public:
+		return len(v)
+	}
+	return -1
+}
+
 func main() {
 	show(EncodeSlice([]byte("nums:"), []int64{1, 2, 3}))
 	show(EncodeSlice([]byte("words:"), []Word{{"a"}, {"b"}}))
@@ -222,6 +341,13 @@ func main() {
 	show(EncodeSwitch([]byte("sw-point:"), []Point{{1, 2}}))
 	show(EncodeSwitch([]byte("sw-keep:"), []string{"x", "y"}))
 	fmt.Println("foreign:", foreignLen(otherList{7}, []otherList{{1, 2}}), foreignLen(p.Index{1: 1}, []p.Index{{}}), foreignLen([]int{}, [][]int{}))
+	fmt.Println("pretty:", formatPretty(Plain{1, 2}, []Plain{{3}}), formatPretty(Pretty{1, 2}, []Pretty{{3}}), formatPretty([]int{1, 2}, [][]int{{3}}), formatPretty("x", []string{"y"}))
+	fmt.Println("foreign-fmt:", foreignFormat(otherList{7}, []otherList{{8, 9}}), foreignFormat(p.List{7}, []p.List{{8, 9}}), foreignFormat(otherTable{1: 2}, []otherTable{{3: 4}}), foreignFormat(p.Table{1: 2}, []p.Table{{3: 4}}), foreignFormat(p.Index{1: 2}, []p.Index{{3: 4}}), foreignFormat([]int{1}, [][]int{{2}}))
+	fmt.Println("foreign-multi:", foreignMultiFormat(otherList{7}, []otherList{{8}}), foreignMultiFormat(p.List{7}, []p.List{{8}}), foreignMultiFormat(otherTable{1: 2}, []otherTable{{3: 4}}), foreignMultiFormat(p.Index{1: 2}, []p.Index{{3: 4}}), foreignMultiFormat([]int{1}, [][]int{{2}}))
+	fmt.Println("code:", formatCode(Code("hi"), true), formatCode("hi", true), formatCode(1, false))
+	fmt.Println("methods:", callMethods(Methods{metVal{}}), callMethods(otherMethods{metVal{}}), callMethods([]interface{ M() int }{metVal{}}), callMethods(0))
+	fmt.Println("embedded:", embeddedLen(Embedded{{A: A{1, 2}}}), embeddedLen(otherEmbedded{{A: A{1, 2, 3}}}), embeddedLen([]struct{ A }{{A: A{1}}}), embeddedLen(0))
+	fmt.Println("public:", publicLen(p.MakePublic(2)), publicLen(otherPublic(p.MakePublic(3))), publicLen([]int{1}))
 }
 
 func EncodeOrKeep[T any](buf []byte, items []T) ([]byte, error) {

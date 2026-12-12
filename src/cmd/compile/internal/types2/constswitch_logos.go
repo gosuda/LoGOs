@@ -35,7 +35,6 @@ type logosCaseInfo struct {
 	typ   Type
 	kind  logosCaseKind
 	tilde bool
-	emit  Type // replacement for a tilde binding in lowered code
 	pend  bool // case type is an unbound f.Type: unknown until instantiation
 	vary  bool // case type is concrete in this check but varies across checks: an outer loop's bound f.Type, or a type parameter an instance substituted
 }
@@ -43,7 +42,7 @@ type logosCaseInfo struct {
 type LogosConstCase struct {
 	Live     bool
 	Target   *TypeName
-	Vars     map[*Var]Type
+	Vars     map[*Var]bool
 	Switched *TypeParam
 }
 
@@ -275,13 +274,11 @@ func (check *Checker) logosConstCaseElem(c *syntax.ConstSwitchCase, elem int, ta
 		info.typ = Unalias(info.typ).Underlying()
 		switch info.typ.(type) {
 		case *Basic:
-			info.emit = info.typ
 		case *Slice, *Map:
 			if !isTypeParam(tag) && (logosOpenCollection(tag) || logosOpenCollection(info.typ)) {
 				check.errorf(e.TildePos, InvalidSyntaxTree, "%s cannot fold const switch on %s against ~%s: slice elements, map keys, and map values must have concrete types", logosTildeNotConcrete, tag, x.typ())
 				return nil
 			}
-			info.emit = x.typ()
 		default:
 			check.errorf(e.TildePos, InvalidSyntaxTree, "%s const switch tilde case needs a basic, slice, or map type, not %s", logosTildeNotBasic, x.typ())
 			return nil
@@ -665,7 +662,8 @@ func (check *Checker) logosShadowConstTarget(tpar *TypeParam, info *logosCaseInf
 		shadow = NewTypeName(pos, check.pkg, tpar.Obj().Name(), bind)
 	}
 	check.scope.Insert(shadow)
-	rec := LogosConstCase{Live: true, Target: shadow, Vars: make(map[*Var]Type), Switched: switched}
+	rec := LogosConstCase{Live: true, Target: shadow, Vars: make(map[*Var]bool), Switched: switched}
+	smap := substMap{tpar: bind}
 	seen := make(map[string]bool)
 	for sc := check.scope.Parent(); sc != nil; sc = sc.Parent() {
 		for _, objName := range sc.Names() {
@@ -679,14 +677,9 @@ func (check *Checker) logosShadowConstTarget(tpar *TypeParam, info *logosCaseInf
 			if !ok {
 				continue
 			}
-			sub := check.subst(pos, v.Type(), makeSubstMap([]*TypeParam{tpar}, []Type{bind}), nil, check.context())
+			sub := check.subst(pos, v.Type(), smap, nil, check.context())
 			if sub == v.Type() {
 				continue
-			}
-			emit := sub
-			if info.kind == logosCaseTilde {
-				// A named collection may be the only accessible spelling of its layout.
-				emit = check.subst(pos, v.Type(), makeSubstMap([]*TypeParam{tpar}, []Type{info.emit}), nil, check.context())
 			}
 			shadowVar := NewVar(v.Pos(), v.Pkg(), v.Name(), sub)
 			shadowVar.SetKind(v.Kind())
@@ -694,7 +687,7 @@ func (check *Checker) logosShadowConstTarget(tpar *TypeParam, info *logosCaseInf
 				continue
 			}
 			check.usedVars[shadowVar] = true
-			rec.Vars[shadowVar] = emit
+			rec.Vars[shadowVar] = true
 		}
 	}
 	if check.Info.LogosConstCases == nil {

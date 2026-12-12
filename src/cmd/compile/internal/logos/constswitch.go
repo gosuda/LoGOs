@@ -41,7 +41,7 @@ type cswCase struct {
 
 	sub types2.LogosConstCase
 
-	alias string // case-body alias for spell, immune to inner shadowing
+	alias string // case-body name, immune to inner shadowing
 }
 
 type cswLower struct {
@@ -209,7 +209,7 @@ func (c *cswLower) caseSpell(e *syntax.ConstSwitchCaseElem, typ types2.Type) ote
 	if _, ok := reparseType(spell.s); ok {
 		return spell
 	}
-	return gen(c.fl.plainTypeSpell(typ))
+	return gen(c.cswSpell(nil, typ))
 }
 
 func checkedTypeOf(info *types2.Info, e syntax.Expr) types2.Type {
@@ -985,6 +985,28 @@ func (c *cswLower) finiteCaseSpell(cs *cswCase) string {
 	return spell
 }
 
+func (c *cswLower) tildeBinding(cs *cswCase) (spell string, alias bool) {
+	expr := cs.syn.Elems[cs.elem].Type
+	named, ok := types2.Unalias(checkedTypeOf(c.info, expr)).(*types2.Named)
+	if !ok {
+		return cs.spell.s, true
+	}
+	layout := named.Underlying()
+	check := sortedSpellCheck{
+		fl:          c.fl,
+		site:        &sortedRangeSite{pos: expr.Pos()},
+		scope:       c.info.LogosConstSwitchScope[c.stmt].Scope,
+		seenPrinted: make(map[types2.Type]bool),
+	}
+	if check.scope != nil && check.printed(layout) && typeObjectsAllow(layout, func(obj types2.Object) bool {
+		return spellableObject(obj, c.fl.pkg.tpkg)
+	}) {
+		return c.fl.typeSpell(layout), true
+	}
+	// A definition strips the case type's methods without naming private or shadowed components.
+	return cs.spell.s, false
+}
+
 func (c *cswLower) caseHead(cs *cswCase) ([]syntax.Stmt, otext) {
 	spell := cs.spell.s
 	if cs.members != nil {
@@ -996,18 +1018,23 @@ func (c *cswLower) caseHead(cs *cswCase) ([]syntax.Stmt, otext) {
 	var head []syntax.Stmt
 	var headText otext
 	if cs.kind == cswIface || cs.sub.Target != nil {
-		// A type alias spelled at the top of the case body names the case
-		// type: every respelled name resolves to it even inside blocks
-		// that redeclare the case type's own name.
+		alias := true
+		if cs.kind == cswTilde {
+			spell, alias = c.tildeBinding(cs)
+		}
 		cs.alias = c.fl.cswName("caseT")
 		typ, ok := parseExprAt(spell, cs.syn.Case)
 		if !ok {
 			base.Fatalf("logos: const switch case %s at %s cannot be respelled", spell, cs.syn.Case.String())
 		}
 		head = append(head, at(&syntax.DeclStmt{DeclList: []syntax.Decl{
-			at(&syntax.TypeDecl{Name: nameOf(cs.syn.Case, cs.alias), Alias: true, Type: typ}, cs.syn.Case),
+			at(&syntax.TypeDecl{Name: nameOf(cs.syn.Case, cs.alias), Alias: alias, Type: typ}, cs.syn.Case),
 		}}, cs.syn.Case))
-		headText = gen("type " + cs.alias + " = " + spell + "\n")
+		sep := " "
+		if alias {
+			sep = " = "
+		}
+		headText = gen("type " + cs.alias + sep + spell + "\n")
 	}
 	if cs.kind == cswIface {
 		selWraps := c.wrapSelectors(cs.body, cs)
@@ -1036,7 +1063,7 @@ func (c *cswLower) rewriteRebound(cs *cswCase) ([]syntax.Stmt, otext) {
 	var decls []syntax.Stmt
 	var dtext otext
 	targets := make(map[types2.Object]cswTarget)
-	spell := gen(cs.alias) // the case-body alias declared by caseBody
+	spell := gen(cs.alias)
 	targets[cs.sub.Target] = cswTarget{
 		repl: func(pos syntax.Pos) syntax.Expr {
 			e, ok := parseExprAt(spell.s, pos)
@@ -1049,7 +1076,10 @@ func (c *cswLower) rewriteRebound(cs *cswCase) ([]syntax.Stmt, otext) {
 	}
 	// aliasFor emits a case-body type alias for a substituted spell that
 	// differs from the case type: the spell may name a shadowable identifier.
-	varAlias := map[string]string{cs.spell.s: cs.alias}
+	varAlias := map[string]string{cs.alias: cs.alias}
+	if cs.kind != cswTilde {
+		varAlias[cs.spell.s] = cs.alias
+	}
 	aliasFor := func(spellText string) string {
 		if a, ok := varAlias[spellText]; ok {
 			return a
@@ -1089,17 +1119,13 @@ func (c *cswLower) rewriteRebound(cs *cswCase) ([]syntax.Stmt, otext) {
 				return true
 			}
 			v, ok := c.info.Uses[arg].(*types2.Var)
-			if !ok {
+			if !ok || !cs.sub.Vars[v] {
 				return true
 			}
-			sub, ok := cs.sub.Vars[v]
-			if !ok {
+			if _, ok := types2.Unalias(v.Type()).Underlying().(*types2.Array); !ok {
 				return true
 			}
-			if _, ok := types2.Unalias(sub).Underlying().(*types2.Array); !ok {
-				return true
-			}
-			text := aliasFor(c.cswSpell(sub)) + "{}"
+			text := aliasFor(c.cswSpell(cs, v.Type())) + "{}"
 			e, ok := parseExprAt(text, arg.Pos())
 			if !ok {
 				base.Fatalf("logos: const switch len/cap argument at %s cannot be respelled", arg.Pos().String())
@@ -1258,7 +1284,7 @@ func (c *cswLower) fixReboundDef(cs *cswCase, targets map[types2.Object]cswTarge
 		}
 		n.Value = name
 		c.fl.addT(c.fl.off(pos), c.fl.off(pos)+len(orig), text)
-		spell := c.cswSpell(nv.Type())
+		spell := c.cswSpell(cs, nv.Type())
 		typ, ok := typeExprAt(spell, n.Pos())
 		if !ok {
 			base.Fatalf("logos: const switch hoisted type %s at %s cannot be respelled", spell, n.Pos().String())
@@ -1322,10 +1348,8 @@ func (c *cswLower) reboundLhs(lhs syntax.Expr, cs *cswCase) bool {
 		if c.info.Defs[n] != nil {
 			continue
 		}
-		if v, ok := c.info.Uses[n].(*types2.Var); ok {
-			if _, ok := cs.sub.Vars[v]; ok {
-				return true
-			}
+		if v, ok := c.info.Uses[n].(*types2.Var); ok && cs.sub.Vars[v] {
+			return true
 		}
 	}
 	return false
@@ -1357,19 +1381,21 @@ func (c *cswLower) rebound(cs *cswCase) []cswRebind {
 				return true
 			}
 			v, ok := c.info.Uses[name].(*types2.Var)
-			if !ok || seen[v] {
-				return true
-			}
-			sub, ok := cs.sub.Vars[v]
-			if !ok {
+			if !ok || seen[v] || !cs.sub.Vars[v] {
 				return true
 			}
 			seen[v] = true
-			out = append(out, cswRebind{obj: v, name: v.Name(), spell: c.cswSpell(sub)})
+			out = append(out, cswRebind{obj: v, name: v.Name(), spell: c.cswSpell(cs, v.Type())})
 			return true
 		})
 	}
 	return out
+}
+
+type cswTypeWriter struct {
+	*fileLower
+	target *types2.TypeName
+	name   string
 }
 
 // cswSpell renders typ as the plain Go text the lowered file spells: an
@@ -1377,11 +1403,15 @@ func (c *cswLower) rebound(cs *cswCase) []cswRebind {
 // logosrt.Option[E] otherwise, and composite types spell their parts the
 // same way. Every respell site parses this text as plain Go, so a LoGOs
 // spelling here would fail the recheck.
-func (c *cswLower) cswSpell(typ types2.Type) string {
-	return c.fl.plainTypeSpell(typ)
+func (c *cswLower) cswSpell(cs *cswCase, typ types2.Type) string {
+	w := cswTypeWriter{fileLower: c.fl}
+	if cs != nil && cs.kind == cswTilde {
+		w.target, w.name = cs.sub.Target, cs.alias
+	}
+	return w.plainTypeSpell(typ)
 }
 
-func (fl *fileLower) plainTypeSpell(typ types2.Type) string {
+func (fl cswTypeWriter) plainTypeSpell(typ types2.Type) string {
 	if a, ok := typ.(*types2.Alias); ok && a.Obj() != nil {
 		if q := fl.typeQualifier()(a.Obj().Pkg()); q != "" {
 			var b strings.Builder
@@ -1403,6 +1433,10 @@ func (fl *fileLower) plainTypeSpell(typ types2.Type) string {
 		return fl.plainTypeSpell(a.Rhs())
 	}
 	switch t := unaliasConstView(typ).(type) {
+	case *types2.TypeParam:
+		if t.Obj() == fl.target {
+			return fl.name
+		}
 	case *types2.Option:
 		if types2.LogosOptionIsBare(t.Elem) {
 			return fl.plainTypeSpell(t.Elem)
@@ -1465,10 +1499,18 @@ func (fl *fileLower) plainTypeSpell(typ types2.Type) string {
 		}
 		return b.String()
 	}
-	return fl.typeSpell(typ)
+	if fl.target == nil {
+		return fl.typeSpell(typ)
+	}
+	return types2.LogosTypeStringWithNames(typ, fl.typeQualifier(), func(obj *types2.TypeName) string {
+		if obj == fl.target {
+			return fl.name
+		}
+		return ""
+	})
 }
 
-func (fl *fileLower) paramsText(ps *types2.Tuple, variadic bool) string {
+func (fl cswTypeWriter) paramsText(ps *types2.Tuple, variadic bool) string {
 	var b strings.Builder
 	for i := range ps.Len() {
 		if i > 0 {
@@ -1781,7 +1823,7 @@ func (c *cswLower) wrapConvs(body []syntax.Stmt, cs *cswCase, selWraps []selWrap
 	// name when a nested declaration shadows a package name.
 	secAlias := map[types2.Type]string{}
 	spellFor := func(t types2.Type) string {
-		s := c.cswSpell(t)
+		s := c.cswSpell(cs, t)
 		if a, ok := secAlias[t]; ok {
 			return a
 		}
