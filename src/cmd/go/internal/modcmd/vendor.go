@@ -299,7 +299,9 @@ func vendorPkg(s *modload.Loader, vdir, pkg string) {
 	}
 
 	ctx := build.Default
-	ctx.GOPATH = cfg.BuildContext.GOPATH
+	if cfg.DirectLogos {
+		ctx.GOPATH = cfg.BuildContext.GOPATH
+	}
 	ctx.UseAllFiles = true
 	bp, err := ctx.ImportDir(src, build.IgnoreVendor)
 	// Because UseAllFiles is set on the build.Context, it's possible ta get
