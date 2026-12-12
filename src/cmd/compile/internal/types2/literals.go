@@ -92,8 +92,12 @@ func (check *Checker) funcLit(x *operand, e *syntax.FuncLit) {
 			// be part of a type definition to which the function
 			// body refers. Instead, type-check as soon as possible,
 			// but before the enclosing scope contents changes (go.dev/issue/22992).
+			facts := check.logosSnapshot()
 			check.later(func() {
+				saved := check.logosNarrow
+				check.logosNarrow = facts
 				check.funcBody(decl, "<function literal>", sig, e.Body, iota)
+				check.logosNarrow = saved
 			}).describef(e, "func literal")
 		}
 		x.mode_ = value

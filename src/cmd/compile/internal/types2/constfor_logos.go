@@ -8,6 +8,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"go/constant"
 	. "internal/types/errors"
+	"maps"
 	"reflect"
 	"slices"
 )
@@ -47,12 +48,20 @@ func (info *LogosConstFor) pendingType() *Named {
 	return info.pending
 }
 
+type logosIterationEntry struct {
+	facts        logosFacts
+	caseBindings map[*Var]syntax.Pos
+	tainted      map[syntax.Pos]bool
+}
+
 type LogosCopyContext struct {
 	Scope      *Scope
 	Sig        *Signature
+	Iteration  *Info
 	ReturnTail bool
 	Version    string
-	Disqual    []map[string]bool
+	Disqual    []LogosNarrowFrame
+	SourcePos  func(syntax.Pos) syntax.Pos
 	Aliases    map[*Package]string
 	MaxSteps   int
 	NodeLimit  int
@@ -96,6 +105,9 @@ func (ctx LogosCopyContext) logosCopyChecker(pkg *Package, info *Info) *Checker 
 	mc.logosBindCopyTypes(ctx.Bind)
 	mc.sig = ctx.Sig
 	mc.logosDisqual = slices.Clone(ctx.Disqual)
+	if n := len(mc.logosDisqual); n != 0 {
+		mc.logosDisqual[n-1].sourcePos = ctx.SourcePos
+	}
 	mc.logosSeedConstFuncs(info)
 	return mc
 }
@@ -129,6 +141,16 @@ func LogosCheckCopy(pkg *Package, info *Info, ctx LogosCopyContext, blocks []*sy
 		return
 	}
 	mc := ctx.logosCopyChecker(pkg, info)
+	if ctx.Iteration != nil && ctx.Iteration.logosIterationEntry != nil {
+		entry := ctx.Iteration.logosIterationEntry
+		mc.logosNarrow = maps.Clone(entry.facts)
+		mc.logosTainted = entry.tainted
+		for v := range entry.facts {
+			if pos, ok := entry.caseBindings[v]; ok {
+				mc.logosRecordCaseBinding(v, pos)
+			}
+		}
+	}
 	for _, b := range blocks {
 		mc.stmt(0, b)
 	}
@@ -377,6 +399,13 @@ func (check *Checker) logosConstForConcrete(s *syntax.ConstForStmt, info *LogosC
 		savedInfo, savedUntyped := check.Info, check.untyped
 		savedTypeOf, savedDeferred := check.logosTypeOfFact, check.logosTypeOfDeferred
 		check.Info = logosIsolatedInfo(savedInfo)
+		if !terminated && len(check.logosNarrow) != 0 {
+			check.Info.logosIterationEntry = &logosIterationEntry{
+				facts:        check.logosSnapshot(),
+				caseBindings: check.logosCaseBindings,
+				tainted:      check.logosTainted,
+			}
+		}
 		if check.logosDeclInfo == nil {
 			check.logosDeclInfo = savedInfo
 		}

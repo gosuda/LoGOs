@@ -21,6 +21,16 @@ func cfOtherStructVal(v CFOther) {
 	}
 }
 
+func cfExposed(x *CFWidget?) {
+	_ = &x
+	const for _, f := range comptime.Fields[CFWidget]() {
+		_ = f.Name
+		if x != nil {
+			_ = x.Count /* ERROR "correctness::nil_deref_unproven" */
+		}
+	}
+}
+
 func cfNonStruct() {
 	const for _, f := range comptime.Fields[int /* ERROR "comptime::const_for_fields" */]() {
 		_ = f

@@ -107,9 +107,19 @@ func assignedInLoop(u *User?, n int) string {
 		u = nil
 	}
 	if u != nil {
-		return u.Name // ERROR "\[correctness::nil_deref_unproven\]"
+		return u.Name
 	}
 	return ""
+}
+
+func loopStoreAfterGuard(u *User?, n int) string {
+	if u == nil {
+		return ""
+	}
+	for i := 0; i < n; i++ {
+		u = nil
+	}
+	return u.Name // ERROR "\[correctness::nil_deref_unproven\]"
 }
 
 func fieldTestDoesNotNarrow(h Holder) string {

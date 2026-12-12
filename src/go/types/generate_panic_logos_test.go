@@ -6,27 +6,21 @@ package types_test
 
 import "bytes"
 
-// goTypesPanicSource strips the LoGOs panic-recording hook when generating
-// go/types. Compiler types2 calls check.logosRecordVoidPanic to record
-// resultless panic calls for LoGOs option narrowing; public go/types has
-// neither that mode nor the hook. The exact source shape must occur once so a
-// future checker edit fails closed.
+// goTypesPanicSource restores the Go termination check. In LoGOs mode,
+// types2 records even resultless calls in Info.LogosPanicCalls for narrowing.
 func goTypesPanicSource(src []byte) []byte {
 	const logos = `	case _Panic:
 		// panic(x)
-		// record panic call if inside a function with result parameters
-		// (for use in Checker.isTerminating)
-		if check.sig != nil && check.sig.results.Len() > 0 {
-			// function has result parameters
-			p := check.isPanic
-			if p == nil {
-				// allocate lazily
-				p = make(map[*syntax.CallExpr]bool)
-				check.isPanic = p
+		if check.sig != nil && (check.conf.Logos || check.sig.results.Len() > 0) {
+			panics := &check.isPanic
+			if check.conf.Logos {
+				panics = &check.Info.LogosPanicCalls
 			}
-			p[call] = true
+			if *panics == nil {
+				*panics = make(map[*syntax.CallExpr]bool)
+			}
+			(*panics)[call] = true
 		}
-		check.logosRecordVoidPanic(call)
 `
 	const upstream = `	case _Panic:
 		// panic(x)

@@ -210,7 +210,7 @@ func andLiteralLeft(q U?) bool {
 }
 
 func orLiteral(q U?) bool {
-	return q == nil || func() bool { return take(q /* ERROR "[correctness::nil_deref_unproven]" */) != "" }()
+	return q == nil || func() bool { return take(q) != "" }()
 }
 
 func operandsReadInPlace(ctx context.Context, q U?) error {
