@@ -21,6 +21,10 @@ var logosGoTestModule = []byte("module logostest\n\ngo 1.27\n")
 
 func (t test) runLogosGoIsolated(c logosCase) error {
 	c = pinTargetFlags(c)
+	var debug string
+	if c.action == "run" || c.action == "buildrun" {
+		debug = c.takeRunDebug()
+	}
 	base := path.Base(t.goFile)
 	tempDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tempDir, base), c.src, 0644); err != nil {
@@ -39,6 +43,9 @@ func (t test) runLogosGoIsolated(c logosCase) error {
 		cmd.Env = append(cmd.Env, "PWD="+tempDir)
 		cmd.Env = append(cmd.Env, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
 		cmd.Env = append(cmd.Env, c.runenv...)
+		if debug != "" && args[0] != goTool {
+			cmd.Env = append(cmd.Env, debug)
+		}
 		var err error
 		if c.tim != 0 {
 			err = cmd.Start()
@@ -71,16 +78,12 @@ func (t test) runLogosGoIsolated(c logosCase) error {
 	if c.action == "asmcheck" {
 		return t.runLogosGoAsmcheckIsolated(c)
 	}
-	if len(optFlags) > 0 && c.action == "run" {
+	if c.action == "run" && (len(optFlags) > 0 || debug != "") {
 		cmd := logosGoBuildCmd(t.goGcflags(), filepath.Join(tempDir, base), buildFlags, optFlags)
 		if _, err := runcmd(cmd...); err != nil {
 			return err
 		}
-		out, err := runcmd(append([]string{"./a.exe"}, c.args...)...)
-		if err != nil {
-			return err
-		}
-		return t.checkExpectedOutput(out)
+		return t.runLogosExe(c, tempDir, runcmd)
 	}
 	return t.runLogosGo(c, base, tempDir, runcmd)
 }

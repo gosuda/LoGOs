@@ -177,6 +177,18 @@ type logosCase struct {
 	tim       int
 }
 
+func (c *logosCase) takeRunDebug() string {
+	var debug string
+	c.runenv = slices.DeleteFunc(c.runenv, func(kv string) bool {
+		if !strings.HasPrefix(kv, "GODEBUG=") {
+			return false
+		}
+		debug = kv
+		return true
+	})
+	return debug
+}
+
 func pinTargetFlags(c logosCase) logosCase {
 	var flags []string
 	for _, f := range c.flags {
@@ -291,6 +303,10 @@ func (t test) runLogos(c logosCase) error {
 	if stem, ok := strings.CutSuffix(base, "_test.lgo"); isLgo && c.action == "run" && ok && lgoSourceHasMainFunc(c.src) {
 		stagedBase = stem + "_main.lgo"
 	}
+	var debug string
+	if c.action == "run" && isLgo && !strings.HasSuffix(stagedBase, "_test.lgo") {
+		debug = c.takeRunDebug()
+	}
 	tempDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(tempDir, stagedBase), c.src, 0644); err != nil {
 		t.Fatal(err)
@@ -310,6 +326,9 @@ func (t test) runLogos(c logosCase) error {
 		cmd.Env = append(cmd.Env, "PWD="+tempDir)
 		cmd.Env = append(cmd.Env, "STDLIB_IMPORTCFG="+stdlibImportcfgFile())
 		cmd.Env = append(cmd.Env, c.runenv...)
+		if debug != "" && args[0] != logosToolPath(t.T) {
+			cmd.Env = append(cmd.Env, debug)
+		}
 		if flags, _ := splitOptFlags(c.flags); len(flags) > 0 && flags[0] == "-race" {
 			cmd.Env = append(cmd.Env, "CGO_ENABLED=1")
 		}
@@ -475,6 +494,10 @@ func (t test) runLogosLgoRun(c logosCase, base, tempDir string, runcmd runCmd) e
 			return err
 		}
 	}
+	return t.runLogosExe(c, tempDir, runcmd)
+}
+
+func (t test) runLogosExe(c logosCase, tempDir string, runcmd runCmd) error {
 	exe := filepath.Join(tempDir, "a.exe")
 	execCmd := append(slices.Clone(logosCaseExecCmd(c)), exe)
 	execCmd = append(execCmd, c.args...)
