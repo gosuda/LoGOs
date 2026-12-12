@@ -195,25 +195,49 @@ func TestRelaunchAllowed(t *testing.T) {
 }
 
 func TestSelfEnvSetsOneRelaunchMarker(t *testing.T) {
-	oldDirectLogos := DirectLogos
-	DirectLogos = false
-	t.Cleanup(func() { DirectLogos = oldDirectLogos })
+	t.Run("go_origin", func(t *testing.T) {
+		oldDirectLogos := DirectLogos
+		DirectLogos = false
+		t.Cleanup(func() { DirectLogos = oldDirectLogos })
 
-	env := []string{"A=1", "LOGOS_INTERNAL_FROM_GO=0", logosRelaunchEnv + "=0", "B=2"}
-	got := SelfEnv(env)
-	var markers []string
-	for _, kv := range got {
-		if strings.HasPrefix(kv, logosRelaunchEnv+"=") {
-			markers = append(markers, kv)
+		env := []string{"A=1", logosRelaunchEnv + "=0", logosRelaunchEnv + "=1", "B=2"}
+		orig := slices.Clone(env)
+		got := SelfEnv(env)
+		var markers []string
+		for _, kv := range got {
+			if strings.HasPrefix(kv, logosRelaunchEnv+"=") {
+				markers = append(markers, kv)
+			}
 		}
-	}
-	if want := []string{logosRelaunchEnv + "=1"}; !slices.Equal(markers, want) {
-		t.Errorf("SelfEnv(%q) markings = %q, want %q", env, markers, want)
-	}
-	if !slices.Contains(got, "LOGOS_INTERNAL_FROM_GO=0") {
-		t.Errorf("SelfEnv(%q) = %q, missing LOGOS_INTERNAL_FROM_GO=0", env, got)
-	}
-	if env[2] != logosRelaunchEnv+"=0" {
-		t.Errorf("SelfEnv modified its argument: env[2] = %q, want %q", env[2], logosRelaunchEnv+"=0")
-	}
+		if want := []string{logosRelaunchEnv + "=" + logosRelaunchVal}; !slices.Equal(markers, want) {
+			t.Errorf("SelfEnv(%q) markings = %q, want %q", orig, markers, want)
+		}
+		if !slices.Contains(got, "A=1") {
+			t.Errorf("SelfEnv(%q) = %q, missing A=1", orig, got)
+		}
+		if !slices.Contains(got, "B=2") {
+			t.Errorf("SelfEnv(%q) = %q, missing B=2", orig, got)
+		}
+		if !slices.Equal(env, orig) {
+			t.Errorf("SelfEnv modified its argument: env = %q, want %q", env, orig)
+		}
+	})
+
+	t.Run("direct_logos", func(t *testing.T) {
+		oldDirectLogos := DirectLogos
+		DirectLogos = true
+		t.Cleanup(func() { DirectLogos = oldDirectLogos })
+
+		env := []string{"A=1", logosRelaunchEnv + "=customer", "B=2"}
+		got := SelfEnv(env)
+		if !slices.Equal(got, env) {
+			t.Errorf("SelfEnv(%q) = %q, want %q", env, got, env)
+		}
+		if !slices.Contains(got, logosRelaunchEnv+"=customer") {
+			t.Errorf("SelfEnv(%q) = %q, missing %q", env, got, logosRelaunchEnv+"=customer")
+		}
+		if slices.Contains(got, logosRelaunchEnv+"="+logosRelaunchVal) {
+			t.Errorf("SelfEnv(%q) = %q, unexpectedly contains %q", env, got, logosRelaunchEnv+"="+logosRelaunchVal)
+		}
+	})
 }

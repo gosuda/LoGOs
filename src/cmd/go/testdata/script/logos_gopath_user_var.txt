@@ -1,6 +1,7 @@
-# LOGOS_INTERNAL_FROM_GO is a variable a user can set. It reaches a program
-# unchanged, and it never selects the mode of a command. The toolchain root
-# holds the go and logos commands under test.
+# LOGOS_INTERNAL_GO_RELAUNCH=1 is the reserved internal relaunch marker.
+# Any other value reaches user programs unchanged in both modes and never
+# selects the mode. The toolchain root holds the go and logos commands
+# under test.
 
 [!symlink] skip 'the toolchain root needs symbolic links'
 env GOENV=off
@@ -11,9 +12,9 @@ env GOSUMDB=off
 env GOPROXY=off
 env GOTOOLCHAIN=local
 env GOFLAGS=-buildvcs=false
-[GOOS:windows] env USERPROFILE=$WORK${/}home
-[GOOS:plan9] env home=$WORK${/}home
-[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+env HOME=$WORK${/}home
+[GOOS:windows] env USERPROFILE=$HOME
+[GOOS:plan9] env home=$HOME
 mkdir $WORK/root/bin
 cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
 cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
@@ -22,25 +23,39 @@ symlink $WORK/root/pkg -> $GOROOT${/}pkg
 env GOROOT=$WORK${/}root
 env PATH=$GOROOT${/}bin${:}$PATH
 
-# A user value of 0 reaches a LoGOs program, and the go command keeps its default.
-env LOGOS_INTERNAL_FROM_GO=0
+# A non-relaunch value reaches user programs unchanged in both modes.
+env LOGOS_INTERNAL_GO_RELAUNCH=customer
+cd $WORK/plain
+exec go run .
+stdout '^relaunch=customer present=true$'
+exec go generate .
+stdout '^relaunch=customer present=true$'
+exec logos env GOPATH
+stdout '^'$HOME'[/\\]LoGOs$'
+exec logos run .
+stdout '^relaunch=customer present=true$'
+
+# A relaunch under go with a non-1 value replaces the key instead of
+# duplicating it, so the child still keeps Go's default workspace.
+env LOGOS_INTERNAL_GO_RELAUNCH=0
 cd $WORK/lgo
-exec env -u GOPATH go run .
-stdout '^user=0 present=true$'
-exec env -u GOPATH -u GOROOT go list -f '{{.Target}}' .
+exec go list -f '{{.Target}}' .
 stdout '^'$HOME'[/\\]go[/\\]bin[/\\]lgo'$GOEXE'$'
 
-# A user value of 1 does not make a logos command that go runs use the go default.
-env LOGOS_INTERNAL_FROM_GO=1
+# A reserved value of 1 is consumed at startup, so a named logos child
+# started by go generate still uses the logos default.
+env LOGOS_INTERNAL_GO_RELAUNCH=1
 cd $WORK/gen
-go generate .
+exec go generate .
 stdout '^'$HOME'[/\\]LoGOs$'
 
--- $WORK/lgo/go.mod --
-module example.com/lgo
+-- $WORK/plain/go.mod --
+module example.com/plain
 
 go 1.27
--- $WORK/lgo/main.lgo --
+-- $WORK/plain/main.go --
+//go:generate go run .
+
 package main
 
 import (
@@ -49,9 +64,17 @@ import (
 )
 
 func main() {
-	v, ok := os.LookupEnv("LOGOS_INTERNAL_FROM_GO")
-	fmt.Printf("user=%s present=%v\n", v, ok)
+	v, ok := os.LookupEnv("LOGOS_INTERNAL_GO_RELAUNCH")
+	fmt.Printf("relaunch=%s present=%v\n", v, ok)
 }
+-- $WORK/lgo/go.mod --
+module example.com/lgo
+
+go 1.27
+-- $WORK/lgo/main.lgo --
+package main
+
+func main() {}
 -- $WORK/gen/go.mod --
 module example.com/gen
 

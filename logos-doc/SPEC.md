@@ -92,6 +92,7 @@ An explicit `GOPATH` MUST keep the upstream precedence in both modes [T-0.1].
 A direct `logos` invocation MUST export the effective `GOPATH` to its children, including a value from the user env file [T-0.1].
 The `go` command MUST keep its upstream `GOPATH` default and the original environment of user programs when it switches to LoGOs mode [T-0.1][R-U1].
 A program that starts `logos` by name, including a generator that `go` runs, starts a new `logos` invocation with the environment it receives [T-0.1].
+The internal handoff uses the reserved environment variable `LOGOS_INTERNAL_GO_RELAUNCH=1`; startup consumes only the value `1`, and every other value passes unchanged [T-0.1].
 The module cache, the install directory, and the checksum database state MUST follow the selected `GOPATH` unless their own settings override it [T-0.1].
 After `-C`, a direct `logos` invocation MUST use no default `GOPATH` if the `LoGOs` directory in the home directory is the running toolchain root by directory identity, the same rule Go applies to `<home>/go` [T-0.1].
 The `logos env -changed` command MUST report an explicit `GOPATH` when its value differs from the effective default or when there is no default [T-0.1].

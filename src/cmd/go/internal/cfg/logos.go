@@ -17,17 +17,22 @@ import (
 )
 
 // logosRelaunchEnv is set by the go command when it starts a logos run. A user variable of another name is never read for it.
-const logosRelaunchEnv = "LOGOS_INTERNAL_GO_RELAUNCH"
+const (
+	logosRelaunchEnv = "LOGOS_INTERNAL_GO_RELAUNCH"
+	logosRelaunchVal = "1"
+)
 
 // Logos selects LoGOs language mode. DirectLogos also selects the logos
 // workspace defaults, which a go command switching language must not use.
 var (
 	Logos       = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
-	DirectLogos = Logos && os.Getenv(logosRelaunchEnv) != "1"
+	DirectLogos = Logos && os.Getenv(logosRelaunchEnv) != logosRelaunchVal
 )
 
 func init() {
-	os.Unsetenv(logosRelaunchEnv)
+	if os.Getenv(logosRelaunchEnv) == logosRelaunchVal {
+		os.Unsetenv(logosRelaunchEnv)
+	}
 }
 
 // SelfEnv returns env for a run of this toolchain inside the current
@@ -38,7 +43,7 @@ func SelfEnv(env []string) []string {
 		return env
 	}
 	env = slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, logosRelaunchEnv+"=") })
-	return append(env, logosRelaunchEnv+"=1")
+	return append(env, logosRelaunchEnv+"="+logosRelaunchVal)
 }
 
 // WasmLoader is the text of the host loader a wasm build writes beside its
