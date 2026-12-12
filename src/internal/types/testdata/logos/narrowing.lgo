@@ -92,6 +92,44 @@ func addrTaken(up *User?) {
 	}
 }
 
+func literalExposures() {
+	_ = func(x *User?) {
+		if x == nil {
+			return
+		}
+		_ = x.Name
+		_ = &x
+		_ = x.Name /* ERROR "correctness::nil_deref_unproven" */
+	}
+	var local func(*User?) = p => {
+		x := p
+		if x != nil {
+			_ = x.Name
+			clear := func() { x = nil }
+			clear()
+			_ = x.Name /* ERROR "correctness::nil_deref_unproven" */
+		}
+	}
+	_ = local
+}
+
+func capturedExposure(x *User?) {
+	read := func() {
+		if x != nil {
+			_ = x.Name /* ERROR "correctness::nil_deref_unproven" */
+		}
+	}
+	_ = &x
+	read()
+}
+
+func expressionExposure() {
+	var both func(*User?) bool = x => x != nil && x.Name /* ERROR "correctness::nil_deref_unproven" */ != "" && useAddress(&x)
+	_ = both
+}
+
+func useAddress(p *(*User?)) bool { return true }
+
 func closureAssign(up *User?) {
 	f := func() {
 		up = nil
@@ -107,7 +145,7 @@ func loopAssign(up *User?, n int) {
 		up = nil
 	}
 	if up != nil {
-		_ = up.Name /* ERROR "correctness::nil_deref_unproven" */
+		_ = up.Name
 	}
 }
 

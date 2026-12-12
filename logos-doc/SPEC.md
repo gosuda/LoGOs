@@ -801,21 +801,25 @@ A nil value at such a store MUST panic with `logos: nil from Go value stored int
 
 `if x != nil` MUST narrow a local or parameter `x` from `T?` to `T` in the guarded block. [T-202]
 
-An early exit of the form `if x == nil { return }` (also with `panic`, `break`, or `continue`) MUST narrow a local or parameter `x` after the statement. [T-202]
+After an `if` statement, a local or parameter MUST narrow if each branch that can complete normally proves it non-nil. A branch that cannot complete normally MUST NOT contribute a fact to this result. A missing `else` MUST contribute the facts from a false condition. A write on a control transfer MUST invalidate a proof wherever that transfer can lead. [T-202]
 
-An `&&` chain with a nil test MUST narrow a local or parameter `x` in the rest of the chain. [T-202]
+A nil comparison MUST prove non-nil on the edge that excludes nil. Negation MUST exchange the true and false edges. Short-circuit operators MUST use the facts from the edges that reach each operand. [T-202]
 
-A later assignment MUST end narrowing. [T-202]
+A proof MUST NOT apply where a write to the same variable can occur between the test and the use. A write anywhere in a loop MUST prevent narrowing of that variable within that loop. A new check after the loop MAY prove the variable non-nil again. [T-202]
 
-Taking the address of `x` MUST disable narrowing for `x`. [T-202]
+Taking the address of a variable MUST prevent narrowing wherever that address could already have been taken. The compiler MUST include all operands of the statement that takes the address. [T-202]
 
-Assigning `x` in a function literal, in a `go group` child block, or in a lambda of a chain that opens with `.group(...)` MUST disable narrowing for `x`. [T-202]
+A write to a captured variable MUST count as possible from the creation of the function literal, group child, or lambda. Within a capture, the compiler MUST allow for writes that occur after creation. [T-202]
+
+The compiler MAY count a write in a sibling branch or a deferred function as possible without proving that it runs first. [T-202]
 
 A function whose body contains a `goto` statement MUST NOT narrow any of its variables. [T-202]
 
-A function literal or a `go group` child block MUST NOT read `x` as narrowed when `x` is assigned anywhere besides its declaration. [T-202]
+A function MUST NOT use an inherited proof for a capture that can change before the call. A new test inside the function MAY prove the capture non-nil. A new test MUST NOT prove a capture non-nil if a concurrent write can occur before the use. [T-202]
 
 A short variable declaration that names a variable already declared in the same scope, such as a parameter, a named result, or a `var` variable, MUST count as an assignment to it. [T-202]
+
+An inferred declaration that copies an option variable MUST keep the declared option type of that variable. If the copied value has a non-nil proof, the new variable MUST start with the same proof. [T-202]
 
 The operands of a `go` or `defer` statement, and the statements of a `go group` block outside its children, MUST read `x` as narrowed where they stand, because they run there. [T-202]
 
@@ -921,7 +925,7 @@ A single-value map read `m[k]` MUST type as `V?`, while `v, ok := m[k]` MUST kee
 Zero values of non-nil pointers MUST fail with correctness::nonnil_uninitialized. [T-202][T-Sec12]
 Absent map and JSON values MUST check through V? and MissingFieldError. [T-202][T-Sec12]
 Block scoping MUST stay standard Go. [T-202]
-A local or parameter declared in the block of an `if x == nil` early exit, or in a block that encloses it, is an outer variable of that guard. An outer variable MUST stay narrowed after the guard, inside nested blocks too, until a nested declaration shadows it. [T-202]
+A local or parameter declared in the enclosing block or in an outer block is an outer variable of the guard. The proof for an outer variable MUST apply in nested blocks while the name denotes that variable and the proof remains valid. [T-202]
 
 ### 2.3 RFC-203: Closed unions, property interfaces, and inline assertions
 
@@ -987,6 +991,8 @@ If the check relies on this rule, the compiler MUST add a default clause to each
 If the source has a `default` clause, the compiler MUST NOT add another `default` clause. [T-203.1]
 
 If a type switch has a reachable successor in its source statement list without this rule, the compiler MUST preserve its fallthrough behavior. [T-203.1]
+
+If a type switch has no source `default`, the compiler MUST include the unmatched path when it checks narrowing facts at a reachable successor. A Go caller can supply a value outside the declared union. [T-202, T-203.1]
 
 The compiler MUST NOT use this rule to suppress diagnostics in the successor. [T-203.1]
 

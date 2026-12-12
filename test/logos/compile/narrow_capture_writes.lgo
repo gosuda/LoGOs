@@ -1,0 +1,88 @@
+// errorcheck
+
+package p
+
+import "context"
+
+func varShadow(x *int?) int {
+	clear := func() {
+		var x = (switch x = nil; { default => 1 })
+		_ = x
+	}
+	if x == nil {
+		return 0
+	}
+	clear()
+	return *x // ERROR "nil_deref_unproven"
+}
+
+func rangeShadow(x *int?) int {
+	clear := func() {
+		for x := range (switch x = nil; { default => 1 }) {
+			_ = x
+		}
+	}
+	if x == nil {
+		return 0
+	}
+	clear()
+	return *x // ERROR "nil_deref_unproven"
+}
+
+func lambdaCapture(x *int?) int {
+	var clear func(int) bool = ignored => (switch x = nil; { default => true })
+	if x == nil {
+		return 0
+	}
+	clear(0)
+	return *x // ERROR "nil_deref_unproven"
+}
+
+func groupCapture(ctx context.Context, x *int?) error {
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	go group (ctx) {
+		go {
+			if x != nil {
+				close(ready)
+				select {
+				case <-done:
+					_ = *x // ERROR "nil_deref_unproven"
+				case <-ctx.Done():
+				}
+			}
+		}
+		select {
+		case <-ready:
+			x = nil
+			close(done)
+		case <-ctx.Done():
+		}
+	}
+	return nil
+}
+
+func namedGoroutine(ctx context.Context, x *int?) error {
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	read := func() {
+		if x != nil {
+			close(ready)
+			select {
+			case <-done:
+				_ = *x // ERROR "nil_deref_unproven"
+			case <-ctx.Done():
+			}
+		}
+	}
+	go group (ctx) {
+		go read()
+		select {
+		case <-ready:
+			x = nil
+			close(done)
+		case <-ctx.Done():
+		}
+	}
+	return nil
+}

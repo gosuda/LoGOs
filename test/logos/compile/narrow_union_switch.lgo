@@ -1,0 +1,74 @@
+// errorcheck
+
+package p
+
+type A int
+type B string
+type U interface {
+	A | B
+}
+
+func guardThenResultSwitch(x U, y U?) int {
+	switch x.(type) {
+	case A, B, nil:
+		if y == nil {
+			return 0
+		}
+	}
+	switch y.(type) { // ERROR "not an interface"
+	case A:
+		return 1
+	case B:
+		return 2
+	}
+} // ERROR "missing return"
+
+func guardThenDeref(x U, p *int?) int {
+	switch x.(type) {
+	case A, B, nil:
+		if p == nil {
+			return 0
+		}
+	}
+	return *p // ERROR "nil_deref_unproven"
+}
+
+func narrowedOperandStillNeedsDefault(x U?, p *int?) int {
+	if x == nil {
+		return 0
+	}
+	switch x.(type) {
+	case A, B:
+		if p == nil {
+			return 0
+		}
+	}
+	return *p // ERROR "nil_deref_unproven"
+}
+
+func withDefaultProvesContinuation(x U, y U?, p *int?) int {
+	switch x.(type) {
+	case A, B, nil:
+		if y == nil || p == nil {
+			return 0
+		}
+	default:
+		return 0
+	}
+	switch y.(type) {
+	case A:
+		return *p
+	case B:
+		return *p + 1
+	}
+}
+
+func priorNarrowSurvivesFallthrough(x U, p *int?) int {
+	if p == nil {
+		return 0
+	}
+	switch x.(type) {
+	case A, B, nil:
+	}
+	return *p
+}

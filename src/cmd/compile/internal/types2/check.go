@@ -34,17 +34,18 @@ type exprInfo struct {
 // An environment represents the environment within which an object is
 // type-checked.
 type environment struct {
-	decl          *declInfo                 // package-level declaration whose init expression/function body is checked
-	scope         *Scope                    // top-most scope for lookups
-	version       goVersion                 // current accepted language version; changes across files
-	iota          constant.Value            // value of iota in a constant declaration; nil otherwise
-	errpos        syntax.Pos                // if valid, identifier position of a constant with inherited initializer
-	inTParamList  bool                      // set if inside a type parameter list
-	sig           *Signature                // function signature if inside a function; nil otherwise
-	isPanic       map[*syntax.CallExpr]bool // set of panic call expressions (used for termination check)
-	hasLabel      bool                      // set if a function makes use of labels (only ~1% of functions); unused outside functions
-	hasCallOrRecv bool                      // set if an expression contains a function call or channel receive operation
-	chainRets     *chainReturnState
+	decl             *declInfo                 // package-level declaration whose init expression/function body is checked
+	scope            *Scope                    // top-most scope for lookups
+	version          goVersion                 // current accepted language version; changes across files
+	iota             constant.Value            // value of iota in a constant declaration; nil otherwise
+	errpos           syntax.Pos                // if valid, identifier position of a constant with inherited initializer
+	inTParamList     bool                      // set if inside a type parameter list
+	sig              *Signature                // function signature if inside a function; nil otherwise
+	isPanic          map[*syntax.CallExpr]bool // set of panic call expressions (used for termination check)
+	hasLabel         bool                      // set if a function makes use of labels (only ~1% of functions); unused outside functions
+	hasCallOrRecv    bool                      // set if an expression contains a function call or channel receive operation
+	chainRets        *chainReturnState
+	logosFlowTargets []*logosFlowTarget
 }
 
 // lookupScope looks up name in the current environment and if an object
@@ -159,10 +160,12 @@ type Checker struct {
 	logosPropSel        map[*syntax.SelectorExpr]bool // logos M4-S1 hook: property selectors typed through a property interface
 	logosNarrow         map[*Var]int                  // logos M3-S4 hook: active non-nil narrowings per variable (refcount)
 	logosNarrowStack    [][]*Var                      // logos M3-S4 hook: scoped narrowing push frames
+	logosCondition      *logosCondition
+	logosPreparedRecv   *operand
 	logosInPlace        map[*syntax.LambdaExpr]bool
 	logosEFBody         *syntax.BlockStmt
 	logosEFResults      []*Var
-	logosDisqual        []map[string]bool               // logos M3-S4 hook: per-function disqualified names
+	logosDisqual        []LogosNarrowFrame              // logos M3-S4 hook: per-function disqualified names
 	logosLHS            []*Var                          // logos M3-S4 hook: assignment-target suppression stack
 	logosCurStmt        syntax.Stmt                     // logos M3-S4 hook: innermost enclosing statement for joint-use scan
 	logosAssertDecls    map[*Signature]*logosAssertDecl // logos hook: per-declaration generic assertion effects (T-201 Qual)
@@ -221,8 +224,9 @@ type Checker struct {
 	environment
 	logosCopy bool
 
-	logosTainted map[string]bool
-	logosLitSave []map[*Var]int
+	logosTainted      map[syntax.Pos]bool
+	logosCaseBindings map[*Var]syntax.Pos
+	logosLitSave      []map[*Var]int
 
 	// debugging
 	posStack []syntax.Pos // stack of source positions seen; used for panic tracing

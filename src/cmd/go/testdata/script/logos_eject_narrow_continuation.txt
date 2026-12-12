@@ -1,0 +1,19 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cp $GOROOT/test/logos/run/narrow_continuation.lgo m/main.lgo
+cd m
+logos run .
+cmp stdout $GOROOT/test/logos/run/narrow_continuation.out
+logos eject -o out
+cd out
+exists main.go
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/continuation$GOEXE .
+exec $WORK/continuation$GOEXE
+cmp stdout $GOROOT/test/logos/run/narrow_continuation.out
+
+-- m/go.mod --
+module example.com/narrowcontinuation
+
+go 1.27

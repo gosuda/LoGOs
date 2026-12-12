@@ -59,9 +59,7 @@ func generate(t *testing.T, filename string, write bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if filename == "builtins.go" {
-		src = goTypesPanicSource(src)
-	}
+	src = goTypesSource(filename, src)
 	file, err := parser.ParseFile(fset, srcFilename, src, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		t.Fatal(err)

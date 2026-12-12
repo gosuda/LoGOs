@@ -137,6 +137,8 @@ func (check *Checker) logosLambdaTargeted(x *operand, sig *Signature, e *syntax.
 			check.error(e.Body, InvalidSyntaxTree, "invalid lambda body")
 			return fail()
 		}
+		check.logosEnterLit(nil)
+		defer check.logosExitFunc()
 		if sig.results.Len() == 0 {
 			synth := &syntax.ExprStmt{X: expr}
 			synth.SetPos(expr.Pos())
