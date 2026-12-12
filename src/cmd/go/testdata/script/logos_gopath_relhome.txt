@@ -1,0 +1,37 @@
+# A home directory that is not absolute gives the logos command no default
+# GOPATH, so no cache directory is derived from it. The working directory
+# holds a module cache that must not be cleaned.
+
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+env GOCACHE=$WORK${/}cache
+[GOOS:windows] env USERPROFILE=.
+[GOOS:plan9] env home=.
+[!GOOS:windows] [!GOOS:plan9] env HOME=.
+cd $WORK/m
+
+logos env GOPATH
+cmp stdout $WORK/blank
+! stderr .
+logos env GOMODCACHE
+cmp stdout $WORK/blank
+logos env -changed GOPATH GOMODCACHE
+cmp stdout $WORK/empty
+
+! logos clean -n -modcache
+stderr '^go: cannot clean -modcache without a module cache$'
+! logos clean -modcache
+stderr '^go: cannot clean -modcache without a module cache$'
+exists $WORK/m/LoGOs/pkg/mod/keep
+
+-- $WORK/blank --
+
+-- $WORK/empty --
+-- $WORK/m/go.mod --
+module example.com/m
+
+go 1.27
+-- $WORK/m/LoGOs/pkg/mod/keep --
+kept

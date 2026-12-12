@@ -668,6 +668,9 @@ func gopath(ctxt build.Context) string {
 	}
 	if home := os.Getenv(env); home != "" {
 		if DirectLogos {
+			if !filepath.IsAbs(home) {
+				return ""
+			}
 			return filepath.Join(home, "LoGOs")
 		}
 		def := filepath.Join(home, "go")
