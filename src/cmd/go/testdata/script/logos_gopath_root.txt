@@ -61,6 +61,23 @@ logos env -changed GOPATH
 stdout 'GOPATH='
 env GOPATH=
 
+# When GOROOT/go.env sets GOPATH to the root itself, there is still no implicit default, so that override counts as changed.
+mkdir $WORK/goenvhome/LoGOs
+echo GOPATH=$WORK${/}goenvhome${/}LoGOs
+cp stdout $WORK/goenvhome/LoGOs/go.env
+[GOOS:windows] env USERPROFILE=$WORK${/}goenvhome
+[GOOS:plan9] env home=$WORK${/}goenvhome
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}goenvhome
+env GOROOT=$WORK${/}goenvhome${/}LoGOs
+logos env GOPATH
+stdout '^'$WORK'[/\\]goenvhome[/\\]LoGOs$'
+logos env -changed GOPATH
+stdout 'GOPATH='
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+env GOROOT=$WORK${/}home${/}LoGOs
+
 # -C applies before the comparison, so a relative GOROOT names the root
 # that the command runs with.
 mkdir $WORK/start

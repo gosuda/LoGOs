@@ -19,6 +19,13 @@ logos env -u GOPATH
 logos generate .
 stdout -count=2 '^'$HOME'[/\\]LoGOs$'
 
+# A manually written GOENV list with empty entries exports the effective nonempty list.
+echo GOPATH=${:}$WORK${/}first${:}${:}$WORK${/}second
+cp stdout $WORK/settings
+logos generate .
+stdout -count=2 '^'$WORK'[/\\]first'${:}$WORK'[/\\]second$'
+rm $WORK/settings
+
 # A logos command explicitly started by go is a new invocation.
 go generate .
 stdout '^'$HOME'[/\\]go$'

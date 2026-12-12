@@ -77,3 +77,30 @@ func TestForceHostHelper(t *testing.T) {
 	ForceHost()
 	fmt.Printf("GOPATH before=%q after=%q\n", before, BuildContext.GOPATH)
 }
+
+func TestExportableGOPATH(t *testing.T) {
+	sep := string(filepath.ListSeparator)
+	a := t.TempDir()
+	b := t.TempDir()
+	tests := []struct {
+		name string
+		in   string
+		want string
+		ok   bool
+	}{
+		{name: "empty string", in: "", want: "", ok: false},
+		{name: "separators only", in: sep + sep, want: "", ok: false},
+		{name: "single absolute dir", in: a, want: a, ok: true},
+		{name: "leading/middle/trailing empty elements", in: sep + a + sep + sep + b + sep, want: a + sep + b, ok: true},
+		{name: "absolute plus relative", in: a + sep + "rel", want: "", ok: false},
+		{name: "empty plus tilde", in: sep + "~/gopath", want: "", ok: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := exportableGOPATH(tc.in)
+			if got != tc.want || ok != tc.ok {
+				t.Errorf("exportableGOPATH(%q) = %q, %v; want %q, %v", tc.in, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}

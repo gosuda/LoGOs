@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // LogosGOPATHInjected distinguishes an exported default or saved value from
@@ -21,13 +22,31 @@ func SetLogosGOPATH(root fs.FileInfo) {
 	if !GOPATHChanged {
 		if info, err := os.Stat(BuildContext.GOPATH); err == nil && os.SameFile(info, root) {
 			GoPathError = "cannot set GOROOT as GOPATH"
-			BuildContext.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", "")
+			BuildContext.GOPATH = Getenv("GOPATH")
+			GOPATHChanged = BuildContext.GOPATH != ""
 			GOMODCACHE, GOMODCACHEChanged = EnvOrAndChanged("GOMODCACHE", gopathDir("pkg/mod"))
 			SumdbDir = gopathDir("pkg/sumdb")
 		}
 	}
-	if path := BuildContext.GOPATH; filepath.IsAbs(path) && os.Getenv("GOPATH") == "" {
+	if path, ok := exportableGOPATH(BuildContext.GOPATH); ok && os.Getenv("GOPATH") == "" {
 		os.Setenv("GOPATH", path)
 		LogosGOPATHInjected = true
 	}
+}
+
+func exportableGOPATH(list string) (string, bool) {
+	var entries []string
+	for _, p := range filepath.SplitList(list) {
+		if p == "" {
+			continue
+		}
+		if strings.HasPrefix(p, "~") || !filepath.IsAbs(p) {
+			return "", false
+		}
+		entries = append(entries, p)
+	}
+	if len(entries) == 0 {
+		return "", false
+	}
+	return strings.Join(entries, string(filepath.ListSeparator)), true
 }
