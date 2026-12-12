@@ -449,6 +449,8 @@ func TestToolchainChildKeepsGoOrigin(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("home", home)
+	t.Setenv("GOENV", "off")
 	t.Setenv("GOPATH", "")
 	t.Setenv("GOTOOLCHAIN", "local")
 	stdout, _, err := newToolchain(testenv.GoToolPath(t)).run(t.Context(), t.TempDir(), "env", "GOPATH")
