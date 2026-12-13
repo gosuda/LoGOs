@@ -163,6 +163,19 @@ func FileHash(file string) ([HashSize]byte, error) {
 
 var hashReadBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
 
+func copyToHash(h hash.Hash, file io.Reader) (int64, error) {
+	if _, ok := file.(*os.File); !ok {
+		return io.Copy(h, file)
+	}
+	return copyWithHashBuffer(h, struct{ io.Reader }{file})
+}
+
+func copyWithHashBuffer(dst io.Writer, src io.Reader) (int64, error) {
+	buf := hashReadBuffers.Get().(*[32 << 10]byte)
+	defer hashReadBuffers.Put(buf)
+	return io.CopyBuffer(dst, src, buf[:])
+}
+
 // ReadFileHash returns the hash FileHash computes for the named file,
 // read from the file now. It neither consults nor updates the lookups
 // cached by FileHash and SetFileHash, and it writes no hash trace.

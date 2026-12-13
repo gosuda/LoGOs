@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/godebug"
+	"internal/goos"
 	"io"
 	"io/fs"
 	"os"
@@ -123,6 +124,9 @@ func (c *DiskCache) fileName(id [HashSize]byte, key string) string {
 	buf[2] = filepath.Separator
 	buf[3+hexSize] = '-'
 	buf[len(buf)-1] = key[0]
+	if goos.IsUnix && c.dir != "" {
+		return filepath.Clean(c.dir + "/" + string(buf[:]))
+	}
 	return filepath.Join(c.dir, string(buf[:]))
 }
 
@@ -598,7 +602,7 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 	if _, err := file.Seek(0, 0); err != nil {
 		return OutputID{}, 0, err
 	}
-	size, err := io.Copy(h, file)
+	size, err := copyToHash(h, file)
 	if err != nil {
 		return OutputID{}, 0, err
 	}
@@ -621,6 +625,22 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 // PutBytes stores the given bytes in the cache as the output for the action ID.
 func PutBytes(c Cache, id ActionID, data []byte) error {
 	_, _, err := c.Put(id, bytes.NewReader(data))
+	return err
+
+}
+
+func copyFilePrefix(w io.Writer, file io.ReadSeeker, n int64) error {
+	if _, ok := file.(*os.File); !ok {
+		_, err := io.CopyN(w, file, n)
+		return err
+	}
+	written, err := copyWithHashBuffer(w, io.LimitReader(file, n))
+	if written == n {
+		return nil
+	}
+	if written < n && err == nil {
+		return io.EOF
+	}
 	return err
 }
 
@@ -657,7 +677,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// Check hash.
 		if f, err := os.Open(name); err == nil {
 			h := sha256.New()
-			io.Copy(h, f)
+			copyToHash(h, f)
 			f.Close()
 			var out2 OutputID
 			h.Sum(out2[:0])
@@ -702,9 +722,10 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 	}
 	h := sha256.New()
 	w := io.MultiWriter(f, h)
-	if _, err := io.CopyN(w, file, size-1); err != nil {
+	if err := copyFilePrefix(w, file, size-1); err != nil {
 		f.Truncate(0)
 		return err
+
 	}
 	// Check last byte before writing it; writing it will make the size match
 	// what other processes expect to find and might cause them to start
