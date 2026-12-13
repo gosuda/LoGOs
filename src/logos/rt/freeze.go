@@ -274,13 +274,19 @@ func (fr *Freezer) copySlice(dst, src reflect.Value) {
 	ns := reflect.MakeSlice(src.Type(), src.Cap(), src.Cap())
 	view := ns.Slice3(0, src.Len(), src.Cap())
 	fr.remember(key, view.Interface())
-	if src.Type().Elem().Size() != 0 {
+	if elem := src.Type().Elem(); elem.Size() != 0 {
 		full := src.Slice(0, src.Cap())
-		for i := range full.Len() {
-			fr.copy(settable(ns.Index(i)), readable(full.Index(i)))
+		if k := elem.Kind(); k >= reflect.Bool && k <= reflect.Complex128 {
+			reflect.Copy(ns, full)
+		} else {
+			fr.copyElems(ns, full)
 		}
 	}
 	dst.Set(view)
+}
+
+func freezeScalar(k reflect.Kind) bool {
+	return (k >= reflect.Bool && k <= reflect.Complex128) || k == reflect.String
 }
 
 func (fr *Freezer) copyMap(dst, src reflect.Value) {
@@ -294,13 +300,23 @@ func (fr *Freezer) copyMap(dst, src reflect.Value) {
 		dst.Set(reflect.ValueOf(prev))
 		return
 	}
-	nm := reflect.MakeMapWithSize(src.Type(), src.Len())
+	n := src.Len()
+	nm := reflect.MakeMapWithSize(src.Type(), n)
 	fr.remember(key, nm.Interface())
 	kt, et := src.Type().Key(), src.Type().Elem()
 	iter := src.MapRange()
-	for iter.Next() {
-		nk := fr.copyStaged(kt, iter.Key())
-		nm.SetMapIndex(nk, fr.copyStaged(et, iter.Value()))
+	if n != 0 && freezeScalar(kt.Kind()) && freezeScalar(et.Kind()) {
+		nk, nv := reflect.New(kt).Elem(), reflect.New(et).Elem()
+		for iter.Next() {
+			nk.SetIterKey(iter)
+			nv.SetIterValue(iter)
+			nm.SetMapIndex(nk, nv)
+		}
+	} else {
+		for iter.Next() {
+			nk := fr.copyStaged(kt, iter.Key())
+			nm.SetMapIndex(nk, fr.copyStaged(et, iter.Value()))
+		}
 	}
 	dst.Set(nm)
 }
