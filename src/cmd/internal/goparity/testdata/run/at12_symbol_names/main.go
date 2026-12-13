@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	_ "unsafe"
 )
 
 var (
@@ -63,6 +64,10 @@ func h_logosct4() func() string {
 //go:noinline
 func k_logosct5[V any](v V) string { return frameHere() }
 
+//go:linkname ordinary main.ordinary.logosct.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+//go:noinline
+func ordinary() string { return frameHere() }
+
 type probe struct {
 	id   string
 	want string
@@ -79,6 +84,7 @@ func probes() []probe {
 		{"m3", "main.T.m_logosct3", T.m_logosct3, T{}.m_logosct3},
 		{"h4", "main.h_logosct4", h_logosct4(), h_logosct4()},
 		{"k5", "main.k_logosct5", k_logosct5[int], func() string { return k_logosct5(7) }},
+		{"ordinary", "main.ordinary.logosct.0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ordinary, ordinary},
 	}
 }
 
