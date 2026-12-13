@@ -1,0 +1,204 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+[!exec:patch] skip 'patch unavailable'
+
+cd m
+go run .
+cp stdout $WORK/go-output
+cp main.go $WORK/main.orig
+
+# Preview only: no file changes, no .lgo file and no plan appear.
+logos next
+cp stderr $WORK/preview-stderr
+! exists main.lgo
+! exists next_tasks.json
+cmp main.go $WORK/main.orig
+
+# --fix emits a patch on stdout and must not touch a single file. Tool
+# diagnostics stay off stdout, so the captured output is the patch alone.
+logos next --fix
+cp stdout $WORK/fix.patch
+! grep '^logos next' $WORK/fix.patch
+! exists main.lgo
+! exists next_tasks.json
+cmp main.go $WORK/main.orig
+
+# Two runs over the same tree must emit the same patch bytes.
+logos next --fix
+cp stdout $WORK/fix2.patch
+cmp $WORK/fix.patch $WORK/fix2.patch
+
+# The patch must carry the ?? zero-preserving conversions.
+grep '^\+\+\+ .*main\.lgo' $WORK/fix.patch
+
+# Applying the captured stdout must complete the conversion.
+exec patch --batch --fuzz=0 -p1 -i $WORK/fix.patch
+! exists main.go
+exists main.lgo
+
+# Single-use primitive reads become parenthesized ?? constant forms, in
+# print arguments, plain var declarations, assignment right sides and
+# conditions alike. Comments on and around a rewritten line survive.
+grep '\(ints\[key\("missing"\)\] \?\? 0\)' main.lgo
+grep '\(ints\[key\("zero"\)\] \?\? 0\)' main.lgo
+grep '\(ints\[key\("present"\)\] \?\? 0\)' main.lgo
+grep '\(stringsMap\[key\("missing"\)\] \?\? ""\)' main.lgo
+grep '\(stringsMap\[key\("present"\)\] \?\? ""\)' main.lgo
+grep '\(bools\[key\("missing"\)\] \?\? \(0 != 0\)\)' main.lgo
+grep '\(bools\[key\("present"\)\] \?\? \(0 != 0\)\)' main.lgo
+grep 'var single = \(ints\[key\("missing"\)\] \?\? 0\)' main.lgo
+grep 'assigned = \(ints\[key\("present"\)\] \?\? 0\)' main.lgo
+grep 'keep this comment' main.lgo
+grep 'leading comment survives conversion' main.lgo
+
+# Map index lvalues and comma-ok reads keep their Go spelling: no ??
+# form may appear on those keys.
+grep 'ints\["counter"\] = 1' main.lgo
+grep 'ints\["counter"\]\+\+' main.lgo
+grep 'ints\["counter"\] \+= 5' main.lgo
+grep 'vPresent, okPresent := ints\["present"\]' main.lgo
+grep 'vMissing, okMissing := ints\["missing"\]' main.lgo
+grep 'aPresent, aPresentOK = ints\["present"\]' main.lgo
+grep 'var dPresent, dPresentOK = ints\["present"\]' main.lgo
+grep 'var dMissing, dMissingOK = ints\["missing"\]' main.lgo
+! grep 'ints\["present"\] \?\?' main.lgo
+! grep 'ints\["missing"\] \?\?' main.lgo
+! grep 'ints\["counter"\] \?\?' main.lgo
+
+# The converted program must print exactly what stock Go printed,
+# including the key side-effect counts.
+logos run .
+cmp stdout $WORK/go-output
+
+# A pointer-valued map read has no primitive zero form: --fix must
+# refuse the whole module, emit no patch bytes, and leave every source
+# byte unchanged, even though the primitive read beside it could
+# convert. A staged build passing is not evidence enough.
+cd ../p
+cp main.go $WORK/p-main.orig
+! logos next --fix
+! stdout '.'
+stderr 'single-result map access'
+cmp main.go $WORK/p-main.orig
+! exists main.lgo
+! exists next_tasks.json
+logos next --ai-patch
+grep -count=2 '"rule": "map-index-zero"' next_tasks.json
+cmp main.go $WORK/p-main.orig
+
+cd ../sensitive
+cp main.go $WORK/sensitive.orig
+! logos next --fix
+! stdout '.'
+stderr 'single-result map access'
+logos next --ai-patch
+grep -count=4 '"rule": "map-index-zero"' next_tasks.json
+cmp main.go $WORK/sensitive.orig
+! exists main.lgo
+
+-- m/go.mod --
+module example.com/nextmapzero
+
+go 1.27
+-- m/main.go --
+package main
+
+import "fmt"
+
+var calls int
+
+func key(s string) string {
+	calls++
+	return s
+}
+
+var ints = map[string]int{"present": 42, "zero": 0}
+var stringsMap = map[string]string{"present": "word", "zero": ""}
+var bools = map[string]bool{"present": true, "zero": false}
+
+// leading comment survives conversion
+func main() {
+	false := true
+	fmt.Println(false)
+	calls = 0
+	fmt.Println(ints[key("missing")], ints[key("zero")], ints[key("present")], calls) // keep this comment
+	calls = 0
+	fmt.Println(stringsMap[key("missing")]+"!", stringsMap[key("zero")]+"!", stringsMap[key("present")]+"!", calls)
+	calls = 0
+	fmt.Println(bools[key("missing")], bools[key("zero")], bools[key("present")], calls)
+
+	var single = ints[key("missing")]
+	var singleStr = stringsMap[key("present")]
+	var singleBool = bools[key("missing")]
+	fmt.Println(single, singleStr, singleBool)
+
+	assigned := 9
+	assigned = ints[key("present")]
+	fmt.Println(assigned)
+
+	ints["counter"] = 1
+	ints["counter"]++
+	ints["counter"] += 5
+	for ints["range"] = range []int{1, 2} {
+	}
+	fmt.Println(ints["range"])
+	fmt.Println(ints[key("counter")])
+
+	vPresent, okPresent := ints["present"]
+	vMissing, okMissing := ints["missing"]
+	fmt.Println(vPresent, okPresent, vMissing, okMissing)
+
+	var aPresent int
+	var aPresentOK bool
+	aPresent, aPresentOK = ints["present"]
+	fmt.Println(aPresent, aPresentOK)
+
+	var dPresent, dPresentOK = ints["present"]
+	var dMissing, dMissingOK = ints["missing"]
+	fmt.Println(dPresent, dPresentOK, dMissing, dMissingOK)
+
+	if bools[key("present")] {
+		fmt.Println("bool present")
+	}
+	if bools[key("missing")] {
+		fmt.Println("bool missing unexpected")
+	} else {
+		fmt.Println("bool missing")
+	}
+}
+-- sensitive/go.mod --
+module example.com/sensitive
+
+go 1.27
+-- sensitive/main.go --
+package main
+
+func main() {
+	m := map[any]int{1: 2}
+	keys := []int{}
+	defer func() { println(m[recover()]) }()
+	println(len([1]int{m[keys[0]]}), cap([1]int{m[keys[0]]}))
+	for i := range [1]int{m[keys[0]]} {
+		println(i)
+	}
+	panic(1)
+}
+-- p/go.mod --
+module example.com/nextmapzeroptr
+
+go 1.27
+-- p/main.go --
+package main
+
+import "fmt"
+
+var ints = map[string]int{"present": 42}
+var ptrs = map[string]*int{"present": new(42)}
+
+func main() {
+	// leading comment in the refusing module also survives untouched
+	fmt.Println(ints["missing"], ints["present"])
+	p := ptrs["present"]
+	fmt.Println(p == nil, ptrs["missing"] == nil, *p)
+}

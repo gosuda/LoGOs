@@ -43,9 +43,11 @@ tests, or fetch modules. Review the patch and apply it from the module root
 with git apply to retain the executable bit.
 Next --ai-patch writes and prints next_tasks.json without renaming sources.
 
-Automatic rewrites are limited to unadorned fmt.Sprintf verbs for primitive
-values. Review tasks leave explicit error returns and append loops intact:
-? records a trace on failure, and chains can change slice capacity or nilness.
+Next rewrites simple fmt.Sprintf calls and preserves the Go zero value for
+verified scalar map reads. Every checked package variant must agree on the
+rewrite. Other single-result map reads require manual conversion.
+Explicit error returns and append loops stay intact: ? records a trace on
+failure, and chains can change slice capacity or nilness.
 Source files not checked in the active build require manual conversion.
 	`,
 }
@@ -364,7 +366,7 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 		if err := json.Unmarshal([]byte(line), &rep); err != nil {
 			base.Fatalf("logos next: bad sidecar: %v", err)
 		}
-		if rep.Version != "logos-next-scan-2" {
+		if rep.Version != "logos-next-scan-3" {
 			base.Fatalf("logos next: unsupported compiler scan version %q", rep.Version)
 		}
 		for _, f := range rep.Files {
@@ -407,11 +409,15 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 		}
 		candidates = dedupEdits(candidates)
 		for _, e := range candidates {
-			if e.Rule == "sprintf-interp" && w.votes[e] == w.reports {
+			if (e.Rule == "sprintf-interp" || e.Rule == "map-index-zero") && w.votes[e] == w.reports {
 				w.edits = append(w.edits, e)
 				continue
 			}
-			w.tasks = append(w.tasks, reviewTask(e))
+			task := reviewTask(e)
+			w.tasks = append(w.tasks, task)
+			if e.Rule == "map-index-zero" && w.renameIssue == nil {
+				w.renameIssue = &task
+			}
 		}
 		checkSpans(rel, w.data, w.edits)
 		s.files[rel] = w
