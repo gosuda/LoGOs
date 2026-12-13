@@ -23,6 +23,10 @@ import (
 	"time"
 )
 
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
+
 func testFilesForDir(t *testing.T, dir string) []string {
 	if dir != "logos" {
 		return goFiles(t, dir)

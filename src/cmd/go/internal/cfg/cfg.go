@@ -120,7 +120,11 @@ func defaultContext() build.Context {
 
 	// Override defaults computed in go/build with defaults
 	// from go environment configuration file, if known.
-	ctxt.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", gopath(ctxt))
+	defaultGOPATH := gopath(ctxt)
+	ctxt.GOPATH, GOPATHChanged = EnvOrAndChanged("GOPATH", defaultGOPATH)
+	if DirectLogos {
+		GOPATHChanged = ctxt.GOPATH != defaultGOPATH
+	}
 	ctxt.GOOS = Goos
 	ctxt.GOARCH = Goarch
 
@@ -224,9 +228,13 @@ func ForceHost() {
 	GORISCV64 = buildcfg.DefaultGORISCV64
 	GOWASM = ""
 
+	gopath, gopathChanged := BuildContext.GOPATH, GOPATHChanged
 	// Recompute the build context using Goos and Goarch to
 	// set the correct value for ctx.CgoEnabled.
 	BuildContext = defaultContext()
+	if DirectLogos {
+		BuildContext.GOPATH, GOPATHChanged = gopath, gopathChanged
+	}
 	// Call SetGOROOT to properly set the GOROOT on the new context.
 	SetGOROOT(Getenv("GOROOT"), false)
 	// Recompute experiments: the settings determined depend on GOOS and GOARCH.
@@ -653,7 +661,7 @@ func gopathDir(rel string) string {
 
 // Keep consistent with go/build.defaultGOPATH.
 func gopath(ctxt build.Context) string {
-	if len(ctxt.GOPATH) > 0 {
+	if len(ctxt.GOPATH) > 0 && !DirectLogos {
 		return ctxt.GOPATH
 	}
 	env := "HOME"
@@ -663,6 +671,12 @@ func gopath(ctxt build.Context) string {
 		env = "home"
 	}
 	if home := os.Getenv(env); home != "" {
+		if DirectLogos {
+			if !filepath.IsAbs(home) {
+				return ""
+			}
+			return filepath.Join(home, "LoGOs")
+		}
 		def := filepath.Join(home, "go")
 		if filepath.Clean(def) == filepath.Clean(runtime.GOROOT()) {
 			GoPathError = "cannot set GOROOT as GOPATH"

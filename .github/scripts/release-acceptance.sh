@@ -97,7 +97,7 @@ bootstrap() {
   mkdir "$job_root/tmp" "$job_root/tmp/go-tmp" "$job_root/build-cache" "$job_root/postbuild-cache"
   export TMPDIR="$job_root/tmp" GOTMPDIR="$job_root/tmp/go-tmp"
   # A fresh local cache must not read an inherited remote cache program.
-  export GOCACHE="$job_root/build-cache" GOCACHEPROG= GOENV=off GOTOOLCHAIN=local GOWORK=off
+  export GOCACHE="$job_root/build-cache" GOCACHEPROG= GOENV=off GOTOOLCHAIN=local GOWORK=off GOPATH="$job_root/gopath"
   export GOMAXPROCS=2 GOGC=50 GOMEMLIMIT=2GiB GOFLAGS=-p=2
   unset GOOS GOARCH GOEXPERIMENT GO_GCFLAGS BOOT_GO_GCFLAGS CGO_ENABLED
   run bootstrap-go bash .github/scripts/install-ci-tool.sh go

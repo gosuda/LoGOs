@@ -1,0 +1,17 @@
+example.com/logosonly v1.0.0
+written by hand: a module that holds only LoGOs sources
+
+-- .mod --
+module example.com/logosonly
+
+go 1.27
+-- .info --
+{"Version":"v1.0.0"}
+-- go.mod --
+module example.com/logosonly
+
+go 1.27
+-- lib/lib.lgo --
+package lib
+
+func Msg() string { return "from-logos" }

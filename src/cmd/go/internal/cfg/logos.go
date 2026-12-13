@@ -9,18 +9,42 @@ import (
 	"internal/logosfile"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"cmd/go/internal/logos/settings"
 	"cmd/internal/pathcache"
 )
 
-// Logos reports whether the current process was invoked as the logos
-// command. The logos command is the same binary as the go command,
-// selected by argv[0]: the base name of os.Args[0] with a ".exe"
-// suffix removed must equal "logos". It is a package-level initializer,
-// so defaultContext observes it when BuildContext is first built.
-var Logos = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+// logosRelaunchEnv is set by the go command when it starts a logos run. A user variable of another name is never read for it.
+const (
+	logosRelaunchEnv = "LOGOS_INTERNAL_GO_RELAUNCH"
+	logosRelaunchVal = "1"
+)
+
+// Logos selects LoGOs language mode. DirectLogos also selects the logos
+// workspace defaults, which a go command switching language must not use.
+var (
+	Logos       = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+	DirectLogos = Logos && os.Getenv(logosRelaunchEnv) != logosRelaunchVal
+)
+
+func init() {
+	if os.Getenv(logosRelaunchEnv) == logosRelaunchVal {
+		os.Unsetenv(logosRelaunchEnv)
+	}
+}
+
+// SelfEnv returns env for a run of this toolchain inside the current
+// command. Unless the command started as logos, the run keeps the go
+// workspace defaults.
+func SelfEnv(env []string) []string {
+	if DirectLogos {
+		return env
+	}
+	env = slices.DeleteFunc(slices.Clone(env), func(kv string) bool { return strings.HasPrefix(kv, logosRelaunchEnv+"=") })
+	return append(env, logosRelaunchEnv+"="+logosRelaunchVal)
+}
 
 // WasmLoader is the text of the host loader a wasm build writes beside its
 // output. cmd/go/internal/logos sets it at program start, because that

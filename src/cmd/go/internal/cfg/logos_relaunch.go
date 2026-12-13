@@ -246,8 +246,7 @@ var lateRelaunch = newLateRelaunchGate()
 // reports the error it would have reported before.
 func RelaunchAsLogos(reason string) {
 	runRelaunchCleanup()
-	exe, argv0 := logosExecutable()
-	if code, started, err := relaunchExecCode(exe, argv0); err != nil {
+	if code, started, err := relaunchExecCode(logosExecutable()); err != nil {
 		fmt.Fprintf(os.Stderr, "go: cannot re-execute as logos (%s): %v\n", reason, err)
 	} else if started {
 		os.Exit(code)
@@ -272,8 +271,7 @@ func RelaunchAsLogosLate(reason string) {
 		return
 	}
 	runRelaunchCleanup()
-	exe, argv0 := logosExecutable()
-	code, started, err := relaunchExecCode(exe, argv0)
+	code, started, err := relaunchExecCode(logosExecutable())
 	if started {
 		lateRelaunch.finish(true, code)
 		os.Exit(code)
@@ -282,20 +280,19 @@ func RelaunchAsLogosLate(reason string) {
 	fmt.Fprintf(os.Stderr, "go: cannot re-execute as logos (%s): %v\n", reason, err)
 }
 
-// logosExecutable selects the logos binary: $GOROOT/bin/logos when that
-// file is executable, else this process's own executable with argv[0]
-// set to logos.
-func logosExecutable() (exe, argv0 string) {
+// logosExecutable selects $GOROOT/bin/logos when it is executable, or
+// this process's own executable otherwise.
+func logosExecutable() string {
 	if GOROOTbin != "" {
 		cand := filepath.Join(GOROOTbin, "logos"+logosExeSuffix())
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			return cand, "logos"
+			return cand
 		}
 	}
 	if self, err := os.Executable(); err == nil {
-		return self, "logos"
+		return self
 	}
-	return "", "logos"
+	return ""
 }
 
 // relaunchAllowed reports whether re-execution may replace this process.

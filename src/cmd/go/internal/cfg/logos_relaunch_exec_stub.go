@@ -10,6 +10,6 @@ import "errors"
 
 // relaunchExecCode reports that re-execution is unsupported on this
 // platform. The caller prints one line and returns.
-func relaunchExecCode(exe, argv0 string) (int, bool, error) {
+func relaunchExecCode(exe string) (int, bool, error) {
 	return 0, false, errors.New("re-execution is not supported on this platform")
 }

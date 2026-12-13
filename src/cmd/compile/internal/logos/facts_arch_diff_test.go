@@ -18,6 +18,10 @@ import (
 	"internal/testenv"
 )
 
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
+
 const archDiffPkg = `package main
 
 func Plain() int { return 7 }

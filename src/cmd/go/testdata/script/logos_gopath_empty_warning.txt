@@ -1,0 +1,20 @@
+# With no GOPATH, a relative GOROOT of "." names the same directory as the
+# empty GOPATH after cleaning. Plain go keeps its warning; logos does not warn,
+# because its empty GOPATH is not a setting.
+
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+env GOTOOLCHAIN=local
+env GOROOT=.
+[GOOS:windows] env USERPROFILE=
+[GOOS:plan9] env home=
+[!GOOS:windows] [!GOOS:plan9] env HOME=
+mkdir $WORK/dir
+
+go -C $WORK${/}dir env GOPATH
+stderr '^warning: both GOPATH and GOROOT are the same directory \(\); see https://go.dev/wiki/InstallTroubleshooting$'
+
+logos -C $WORK${/}dir env GOPATH
+! stderr .

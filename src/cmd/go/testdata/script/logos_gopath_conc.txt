@@ -1,0 +1,50 @@
+# The monitor of logos conc runs the command again. A go command keeps
+# its workspace defaults through that run; a direct logos command
+# exports its own default. The toolchain root holds the go and logos
+# commands under test.
+[GOOS:windows] skip 'logos conc needs named pipes'
+[GOOS:plan9] skip 'logos conc needs named pipes'
+[!symlink] skip 'the toolchain root needs symbolic links'
+env GOENV=off GOPATH= GOMODCACHE= GOBIN= GOPROXY=off GOTOOLCHAIN=local GOFLAGS=-buildvcs=false
+env HOME=$WORK${/}home
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
+env PATH=$GOROOT${/}bin${:}$PATH
+
+go conc run .
+stdout '^GOPATH=\[\] origin=false$'
+go conc test -v -count=1 .
+stdout '^GOPATH=\[\] origin=false$'
+logos conc run .
+stdout '^GOPATH=\['$HOME'[/\\]LoGOs\] origin=false$'
+logos conc test -v -count=1 .
+stdout '^GOPATH=\['$HOME'[/\\]LoGOs\] origin=false$'
+
+-- go.mod --
+module example.com/conc
+
+go 1.27
+-- main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func report() {
+	_, origin := os.LookupEnv("LOGOS_INTERNAL_GO_RELAUNCH")
+	fmt.Printf("GOPATH=[%s] origin=%v\n", os.Getenv("GOPATH"), origin)
+}
+
+func main() { report() }
+-- main_test.lgo --
+package main
+
+import "testing"
+
+func TestReport(t *testing.T) { report() }

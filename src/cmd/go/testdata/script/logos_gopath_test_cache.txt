@@ -1,0 +1,44 @@
+# Identical test binaries must not share a cached subprocess observation
+# between automatic LoGOs mode under go and a direct logos invocation.
+# The toolchain root holds the go and logos commands under test.
+[!symlink] skip 'the toolchain root needs symbolic links'
+env GOENV=off GOPATH= GOMODCACHE=
+env HOME=$WORK${/}home
+[GOOS:windows] env USERPROFILE=$HOME
+[GOOS:plan9] env home=$HOME
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
+go test -v .
+stdout 'child: '$HOME'[/\\]go$'
+logos test -v .
+! stdout '\(cached\)'
+stdout 'child: '$HOME'[/\\]LoGOs$'
+logos test -v .
+stdout '\(cached\)'
+
+-- go.mod --
+module example.com/observation
+
+go 1.27
+-- logos.toml --
+[build]
+-- observe_test.go --
+package observation
+
+import (
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func TestPath(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOPATH").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("child:", strings.TrimSpace(string(out)))
+}

@@ -1,0 +1,36 @@
+[short] skip 'builds a tool'
+[!symlink] skip 'uses symlinks to construct a GOROOT'
+
+# A GOROOT without test2json builds it on demand. A relative home directory
+# gives go the inferred GOPATH "go". That GOPATH holds a go.mod, so the build
+# warns that the module file is ignored, as plain go does.
+
+env NEWGOROOT=$WORK${/}goroot
+env TOOLDIR=$GOROOT/pkg/tool/${GOOS}_${GOARCH}
+env NEWTOOLDIR=$NEWGOROOT${/}pkg${/}tool${/}${GOOS}_${GOARCH}
+mkdir $NEWGOROOT $NEWGOROOT/bin $NEWTOOLDIR
+symlink $NEWGOROOT/src -> $GOROOT/src
+symlink $NEWGOROOT/pkg/include -> $GOROOT/pkg/include
+symlink $NEWGOROOT/bin/go -> $GOROOT/bin/go
+symlink $NEWTOOLDIR/compile$GOEXE -> $TOOLDIR/compile$GOEXE
+symlink $NEWTOOLDIR/cgo$GOEXE -> $TOOLDIR/cgo$GOEXE
+symlink $NEWTOOLDIR/link$GOEXE -> $TOOLDIR/link$GOEXE
+symlink $NEWTOOLDIR/asm$GOEXE -> $TOOLDIR/asm$GOEXE
+symlink $NEWTOOLDIR/pack$GOEXE -> $TOOLDIR/pack$GOEXE
+env GOROOT=$NEWGOROOT
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=$WORK${/}modcache
+[GOOS:windows] env USERPROFILE=.
+[GOOS:plan9] env home=.
+[!GOOS:windows] [!GOOS:plan9] env HOME=.
+cd $WORK/fallback
+
+go tool -n test2json
+stderr '^go: warning: ignoring go.mod in \$GOPATH go$'
+! exists $NEWTOOLDIR/test2json$GOEXE
+
+-- $WORK/fallback/go/go.mod --
+module example.com/fallback
+
+go 1.27

@@ -2031,7 +2031,7 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx) []string {
 			}
 			kept = append(kept, kv)
 		}
-		env := append(kept, "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1")
+		env := append(cfg.SelfEnv(kept), "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1")
 		env = append(env, "LOGOSEJECT_PACKAGES="+strings.Join(vc.packages, "\n"))
 		env = append(env, "GOOS="+vc.goos)
 		env = append(env, "GOARCH="+vc.goarch)

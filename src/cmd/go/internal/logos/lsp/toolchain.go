@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+
+	"cmd/go/internal/cfg"
 )
 
 type compiledPkg struct {
@@ -111,6 +113,7 @@ func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout
 	cmd := exec.CommandContext(ctx, t.exe, args...)
 	cmd.Args[0] = "logos"
 	cmd.Dir = dir
+	cmd.Env = cfg.SelfEnv(cmd.Environ())
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	err = cmd.Run()

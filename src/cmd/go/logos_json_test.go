@@ -435,7 +435,7 @@ func runLogosJSON(t *testing.T, dir string, args ...string) (int, []map[string]a
 	t.Helper()
 	cmd := exec.Command(testLogos, args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local")
+	cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOPATH="+t.TempDir())
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

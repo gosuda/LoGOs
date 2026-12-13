@@ -1,0 +1,61 @@
+# A go relaunch changes the language, not the program environment. The
+# toolchain root holds the go and logos commands under test.
+[!exec:env] skip
+[!symlink] skip 'the toolchain root needs symbolic links'
+env GOENV=off GOPATH= GOMODCACHE= GOBIN=
+env HOME=$WORK${/}home
+[GOOS:windows] env USERPROFILE=$HOME
+[GOOS:plan9] env home=$HOME
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
+env PATH=$GOROOT${/}bin${:}$PATH
+exec env -u GOPATH go run .
+stdout '^GOPATH present: false$'
+stdout '^origin present: false$'
+stdout '^'$HOME'[/\\]LoGOs$'
+exec env -u GOPATH -u GOROOT go list -f '{{.Target}}' .
+stdout '^'$HOME'[/\\]go[/\\]bin[/\\]origin'$GOEXE'$'
+exec env -u GOROOT logos env GOROOT
+stdout '^'$GOROOT'$'
+
+# A caller's non-relaunch value for the reserved marker is replaced on relaunch without duplicating the key.
+env LOGOS_INTERNAL_GO_RELAUNCH=0
+exec env -u GOPATH -u GOROOT go list -f '{{.Target}}' .
+stdout '^'$HOME'[/\\]go[/\\]bin[/\\]origin'$GOEXE'$'
+
+# A name on PATH must not function as an origin marker.
+[GOOS:windows] stop
+mkdir $WORK/bin
+symlink $WORK/bin/logos:go -> $GOROOT/bin/logos
+env PATH=$WORK/bin${:}$PATH
+exec env logos:go version
+stdout '^go version '
+
+-- go.mod --
+module example.com/origin
+
+go 1.27
+-- main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+)
+
+func main() {
+	_, hasPath := os.LookupEnv("GOPATH")
+	_, hasOrigin := os.LookupEnv("LOGOS_INTERNAL_GO_RELAUNCH")
+	fmt.Println("GOPATH present:", hasPath)
+	fmt.Println("origin present:", hasOrigin)
+	out, err := exec.Command("logos", "env", "GOPATH").Output()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Print(string(out))
+}

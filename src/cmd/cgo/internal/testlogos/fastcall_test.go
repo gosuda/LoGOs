@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"github.com/google/pprof/profile"
 	"internal/goexperiment"
+	"internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,10 @@ import (
 	"time"
 	"weak"
 )
+
+func TestMain(m *testing.M) {
+	testenv.RunWithTempGOPATH(m)
+}
 
 func requireCgo(t testing.TB) {
 	t.Helper()

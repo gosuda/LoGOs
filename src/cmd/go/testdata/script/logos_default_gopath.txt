@@ -1,0 +1,112 @@
+# The logos command keeps its own per-user GOPATH: by default the LoGOs
+# directory in the home directory, while the go command keeps $HOME/go.
+# Every location derived from GOPATH follows the default of the mode, and
+# an explicit GOPATH wins in both modes.
+
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+cd $WORK/m
+
+logos env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+logos env GOMODCACHE
+stdout '^'$WORK'[/\\]home[/\\]LoGOs[/\\]pkg[/\\]mod$'
+logos env GOBIN
+stdout '^'$WORK'[/\\]home[/\\]LoGOs[/\\]bin$'
+logos env -changed GOPATH GOMODCACHE
+cmp stdout $WORK/empty
+
+go env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]go$'
+go env GOMODCACHE
+stdout '^'$WORK'[/\\]home[/\\]go[/\\]pkg[/\\]mod$'
+go env -changed GOPATH GOMODCACHE
+cmp stdout $WORK/empty
+
+logos install ./hello
+exists $WORK/home/LoGOs/bin/hello$GOEXE
+logos mod download rsc.io/quote@v1.0.0
+exists $WORK/home/LoGOs/pkg/mod/cache/download/rsc.io/quote/@v/v1.0.0.zip
+exists $WORK/home/LoGOs/pkg/sumdb
+! exists $WORK/home/go
+
+# Help states the default of the mode.
+logos help gopath
+stdout '\$HOME/LoGOs on Unix'
+! stdout '\$HOME/go on Unix'
+go help gopath
+stdout '\$HOME/go on Unix'
+logos help install
+stdout '\$HOME/LoGOs/bin'
+go help install
+stdout '\$HOME/go/bin'
+
+# The process environment wins in both modes, and logos reports the value
+# as changed because it differs from the logos default.
+env GOPATH=$WORK${/}explicit
+logos env GOPATH
+stdout '^'$WORK'[/\\]explicit$'
+logos env GOMODCACHE
+stdout '^'$WORK'[/\\]explicit[/\\]pkg[/\\]mod$'
+logos env -changed GOPATH
+stdout 'GOPATH='
+go env GOPATH
+stdout '^'$WORK'[/\\]explicit$'
+env GOPATH=$WORK${/}home${/}LoGOs
+logos env -changed GOPATH
+cmp stdout $WORK/empty
+
+# The user env file wins over the default in both modes. Each mode reports
+# GOPATH as changed exactly when it differs from the default of that mode.
+env GOPATH=
+env GOENV=$WORK${/}envfile
+logos env -w GOPATH=$WORK${/}home${/}go
+logos env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]go$'
+go env GOPATH
+stdout '^'$WORK'[/\\]home[/\\]go$'
+logos env -changed GOPATH
+stdout 'GOPATH='
+go env -changed GOPATH
+cmp stdout $WORK/empty
+go env -w GOPATH=$WORK${/}home${/}LoGOs
+go env -changed GOPATH
+stdout 'GOPATH='
+logos env -changed GOPATH
+cmp stdout $WORK/empty
+env GOPATH=$WORK${/}explicit
+logos env GOPATH
+stdout '^'$WORK'[/\\]explicit$'
+go env GOPATH
+stdout '^'$WORK'[/\\]explicit$'
+env GOPATH=
+env GOENV=off
+
+# Without the home variable neither command has a default GOPATH, and
+# both report a missing install location with the upstream text.
+[GOOS:windows] env USERPROFILE=
+[GOOS:plan9] env home=
+[!GOOS:windows] [!GOOS:plan9] env HOME=
+echo
+cp stdout $WORK/blank
+logos env GOPATH
+cmp stdout $WORK/blank
+! logos install ./hello
+stderr '^go: no install location for directory .*hello outside GOPATH$'
+! go install ./hello
+stderr '^go: no install location for directory .*hello outside GOPATH$'
+
+-- $WORK/empty --
+-- $WORK/m/go.mod --
+module example.com/m
+
+go 1.27
+-- $WORK/m/hello/main.go --
+package main
+
+func main() {}

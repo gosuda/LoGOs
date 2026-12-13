@@ -1,0 +1,138 @@
+# A direct logos command exports its effective GOPATH. A go invocation
+# keeps Go's default and its original environment after a relaunch.
+
+env GOENV=off
+env GOPATH=
+env GOMODCACHE=
+env GOBIN=
+env GOSUMDB=off
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+
+# A go:generate directive and a test binary run go env GOPATH.
+cd $WORK/gen
+logos generate .
+stdout '^'$WORK'[/\\]home[/\\]LoGOs$'
+logos test -count=1 -v .
+stdout 'test GOPATH='$WORK'[/\\]home[/\\]LoGOs$'
+stdout 'go env GOPATH='$WORK'[/\\]home[/\\]LoGOs$'
+go generate .
+stdout '^'$WORK'[/\\]home[/\\]go$'
+go test -count=1 -v .
+stdout 'test GOPATH=$'
+stdout 'go env GOPATH='$WORK'[/\\]home[/\\]go$'
+
+# A package initializer reads GOPATH before the test log starts.
+logos test -v .
+stdout 'test GOPATH='$WORK'[/\\]home[/\\]LoGOs$'
+logos test -v .
+stdout '\(cached\)'
+[GOOS:windows] env USERPROFILE=$WORK${/}home2
+[GOOS:plan9] env home=$WORK${/}home2
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home2
+logos test -v .
+! stdout '\(cached\)'
+stdout 'test GOPATH='$WORK'[/\\]home2[/\\]LoGOs$'
+[GOOS:windows] env USERPROFILE=$WORK${/}home
+[GOOS:plan9] env home=$WORK${/}home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}home
+
+# A nested go command can use the module the logos command downloaded.
+env savedproxy=$GOPROXY
+logos mod edit -require=rsc.io/testonly@v1.0.0
+logos mod download rsc.io/testonly
+cp cached.go.txt cached.go
+env GOPROXY=off
+logos generate cached.go
+stdout '^rsc\.io/testonly$'
+env GOPROXY=$savedproxy
+
+# go in a LoGOs module switches to LoGOs mode and keeps the go default.
+# The toolchain root holds the go and logos commands under test.
+[!symlink] stop 'the toolchain root needs symbolic links'
+mkdir $WORK/root/bin
+cp $TESTGO_EXE $WORK/root/bin/go$GOEXE
+cp $TESTGO_EXE $WORK/root/bin/logos$GOEXE
+symlink $WORK/root/src -> $GOROOT${/}src
+symlink $WORK/root/pkg -> $GOROOT${/}pkg
+env GOROOT=$WORK${/}root
+[GOOS:windows] env USERPROFILE=$WORK${/}relaunch
+[GOOS:plan9] env home=$WORK${/}relaunch
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK${/}relaunch
+cd $WORK/lgo
+go env -json -changed GOPATH
+! stdout '"GOPATH"'
+go list -f '{{.Target}}' .
+stdout '^'$WORK'[/\\]relaunch[/\\]go[/\\]bin[/\\]lgo'$GOEXE'$'
+go install .
+exists $WORK/relaunch/go/bin/lgo$GOEXE
+logos list -f '{{.Target}}' .
+stdout '^'$WORK'[/\\]relaunch[/\\]LoGOs[/\\]bin[/\\]lgo'$GOEXE'$'
+
+# A switch during package loading reads the module cache that go filled,
+# so the build still works with the proxy off.
+cd $WORK/dep
+go mod download example.com/logosonly
+env GOPROXY=off
+go build -o $WORK/built-dep$GOEXE .
+exec $WORK/built-dep$GOEXE
+stdout '^from-logos$'
+! exists $WORK/relaunch/LoGOs
+
+-- $WORK/gen/go.mod --
+module example.com/gen
+
+go 1.27
+-- $WORK/gen/gen.go --
+//go:generate go env GOPATH
+
+package gen
+-- $WORK/gen/cached.go.txt --
+//go:generate go list rsc.io/testonly
+
+package gen
+-- $WORK/gen/gen_test.go --
+package gen
+
+import (
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+var initialGOPATH = os.Getenv("GOPATH")
+
+func TestGOPATH(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOPATH").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("test GOPATH=%s", initialGOPATH)
+	t.Logf("go env GOPATH=%s", strings.TrimSpace(string(out)))
+}
+-- $WORK/lgo/go.mod --
+module example.com/lgo
+
+go 1.27
+-- $WORK/lgo/main.lgo --
+package main
+
+func main() {}
+-- $WORK/dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+require example.com/logosonly v1.0.0
+-- $WORK/dep/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/logosonly/lib"
+)
+
+func main() { fmt.Println(lib.Msg()) }
