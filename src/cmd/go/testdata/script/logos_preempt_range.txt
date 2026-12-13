@@ -1,0 +1,29 @@
+env GOEXPERIMENT=preemptibleloops
+go tool compile -live sum.go
+stdout 'live at call to goschedguarded: .*values'
+stdout 'live at call to goschedguarded: .*array'
+
+env GOOS=js
+env GOARCH=wasm
+go tool compile -live -d=logosloopstride=4096 sum.go
+stdout 'live at call to goschedguarded: .*values'
+stdout 'live at call to goschedguarded: .*array'
+
+-- sum.go --
+package sum
+
+func Sum(values [][3]uint64) uint64 {
+	var total uint64
+	for _, v := range values {
+		total += v[0] + v[1] + v[2]
+	}
+	return total
+}
+
+func SumArray(array *[64][3]uint64) uint64 {
+	var total uint64
+	for _, v := range array {
+		total += v[0] + v[1] + v[2]
+	}
+	return total
+}
