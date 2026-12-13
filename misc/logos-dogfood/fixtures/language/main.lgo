@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 )
@@ -46,21 +47,21 @@ func checkOption(n int) {
 	}
 }
 
-func checkSwitch(n int) {
+func checkSwitch(n int) int {
 	branch := switch n {
 	case -3, -2, -1 => -1
 	case 0 => 0
 	default => 1
 	}
-	if branch*n < 0 || (branch == 0) != (n == 0) {
-		panic("switch expression selected the wrong branch")
-	}
+	return branch
 }
 
 func main() {
 	for n := -3; n <= 3; n++ {
 		checkOption(n)
-		checkSwitch(n)
+		if checkSwitch(n) != cmp.Compare(n, 0) {
+			panic("switch expression selected the wrong branch")
+		}
 	}
 	if err := assign(false); err != nil || assigned != 42 {
 		panic("successful try assignment")

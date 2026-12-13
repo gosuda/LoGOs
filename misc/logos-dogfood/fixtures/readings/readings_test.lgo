@@ -1,0 +1,165 @@
+package readings
+
+import "testing"
+
+func sample() []Reading {
+	return []Reading{
+		{Sensor: "a", Tick: 3, Value: 0.5},
+		{Sensor: "b", Tick: 1, Value: -2},
+		{Sensor: "a", Tick: 2, Value: 4},
+		{Sensor: "a", Tick: 3, Value: 1.25},
+		{Sensor: "b", Tick: 0, Value: 8},
+	}
+}
+
+func series(n int) []Reading {
+	rs := make([]Reading, 0, n)
+	for i := range n {
+		rs = append(rs, Reading{Sensor: "s", Tick: (i * 37) % 11, Value: float64(i%7) - 3 + 0.25*float64(i%4)})
+	}
+	return rs
+}
+
+func refValues(rs []Reading) []float64 {
+	vals := make([]float64, 0, len(rs))
+	for _, r := range rs {
+		vals = append(vals, r.Value)
+	}
+	return vals
+}
+
+func refSummary(vals []float64) (int, float64, float64, float64) {
+	lo := vals[0]
+	hi := vals[0]
+	total := 0.0
+	for _, v := range vals {
+		if v < lo {
+			lo = v
+		}
+		if v > hi {
+			hi = v
+		}
+		total += v
+	}
+	return len(vals), lo, hi, total / float64(len(vals))
+}
+
+func refLatest(rs []Reading) (Reading, bool) {
+	var best Reading
+	found := false
+	for _, r := range rs {
+		if !found || r.Tick >= best.Tick {
+			best = r
+			found = true
+		}
+	}
+	return best, found
+}
+
+func checkSummary(t *testing.T, name string, s Summary?, vals []float64) {
+	if s == nil {
+		t.Fatalf("%s: no summary for %d values", name, len(vals))
+		return
+	}
+	n, lo, hi, mean := refSummary(vals)
+	if s.Count != n || s.Min != lo || s.Max != hi || s.Mean != mean {
+		t.Fatalf("%s: got %+v, want count=%d min=%v max=%v mean=%v", name, s, n, lo, hi, mean)
+	}
+}
+
+func checkLatest(t *testing.T, name string, got Reading?, rs []Reading) {
+	want, found := refLatest(rs)
+	if got == nil {
+		if found {
+			t.Fatalf("%s: no latest reading, want %+v", name, want)
+		}
+		return
+	}
+	if !found || got.Sensor != want.Sensor || got.Tick != want.Tick || got.Value != want.Value {
+		t.Fatalf("%s: got %+v, want %+v", name, got, want)
+	}
+}
+
+func TestEmptyInput(t *testing.T) {
+	if s := Summarize(nil); s != nil {
+		t.Fatalf("Summarize(nil) = %+v, want none", s)
+	}
+	if s := Summarize([]Reading{}); s != nil {
+		t.Fatalf("Summarize(empty) = %+v, want none", s)
+	}
+	if l := Latest(nil); l != nil {
+		t.Fatalf("Latest(nil) = %+v, want none", l)
+	}
+	if n := len(ForSensor(nil, "a")); n != 0 {
+		t.Fatalf("ForSensor(nil) has %d readings, want 0", n)
+	}
+	if n := CountAbove(nil, 0); n != 0 {
+		t.Fatalf("CountAbove(nil) = %d, want 0", n)
+	}
+	if n := len(Values(nil)); n != 0 {
+		t.Fatalf("Values(nil) has %d values, want 0", n)
+	}
+}
+
+func TestSingleReadingBoundary(t *testing.T) {
+	one := []Reading{{Sensor: "solo", Tick: 9, Value: 7}}
+	checkSummary(t, "single", Summarize(one), []float64{7})
+	checkLatest(t, "single", Latest(one), one)
+	if n := CountAbove(one, 7); n != 0 {
+		t.Fatalf("CountAbove(value 7, limit 7) = %d, want 0 because the limit is exclusive", n)
+	}
+	if n := CountAbove(one, 6.5); n != 1 {
+		t.Fatalf("CountAbove(value 7, limit 6.5) = %d, want 1", n)
+	}
+}
+
+func TestSampleSummaries(t *testing.T) {
+	rs := sample()
+	s := Summarize(rs)
+	checkSummary(t, "sample", s, []float64{0.5, -2, 4, 1.25, 8})
+	if s != nil && (s.Count != 5 || s.Min != -2 || s.Max != 8) {
+		t.Fatalf("sample summary %+v, want count 5, min -2, max 8", s)
+	}
+	checkSummary(t, "sensor a", Summarize(ForSensor(rs, "a")), []float64{0.5, 4, 1.25})
+	checkSummary(t, "sensor b", Summarize(ForSensor(rs, "b")), []float64{-2, 8})
+	if n := len(ForSensor(rs, "z")); n != 0 {
+		t.Fatalf("ForSensor(z) has %d readings, want 0", n)
+	}
+}
+
+func TestCountAboveIsExclusive(t *testing.T) {
+	rs := sample()
+	if n := CountAbove(rs, 4); n != 1 {
+		t.Fatalf("CountAbove(4) = %d, want 1 (only 8; the value 4 is not above 4)", n)
+	}
+	if n := CountAbove(rs, -2); n != 4 {
+		t.Fatalf("CountAbove(-2) = %d, want 4 (the minimum -2 is not above -2)", n)
+	}
+}
+
+func TestLatestTieTakesLaterInput(t *testing.T) {
+	rs := sample()
+	l := Latest(rs)
+	if l == nil {
+		t.Fatal("Latest(sample) returned no reading")
+		return
+	}
+	if l.Tick != 3 || l.Value != 1.25 || l.Sensor != "a" {
+		t.Fatalf("Latest(sample) = %+v, want tick 3 value 1.25 from sensor a", l)
+	}
+}
+
+func TestSeriesMatchesReference(t *testing.T) {
+	rs := series(200)
+	checkSummary(t, "series", Summarize(rs), refValues(rs))
+	checkLatest(t, "series", Latest(rs), rs)
+	want := 0
+	for _, r := range rs {
+		if r.Value > 1 {
+			want++
+		}
+	}
+	if n := CountAbove(rs, 1); n != want {
+		t.Fatalf("CountAbove(series, 1) = %d, want %d", n, want)
+	}
+}
