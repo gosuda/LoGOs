@@ -60,6 +60,16 @@ func parseMagnitude(digits string) (uint64, bool) {
 		return 0, false
 	}
 	var mag uint64
+	if len(digits) <= 19 {
+		for i := range len(digits) {
+			d := digits[i] - '0'
+			if d > 9 {
+				return 0, false
+			}
+			mag = mag*10 + uint64(d)
+		}
+		return mag, true
+	}
 	for i := range len(digits) {
 		d := digits[i] - '0'
 		if d > 9 || mag > (math.MaxUint64-uint64(d))/10 {
@@ -232,14 +242,22 @@ func String[T ~string](s *Scanner, dst *T) {
 	reject[T](s, st)
 }
 
-func (s *Scanner) readQuoted() (string, quotedStatus) {
+func (s *Scanner) scanQuoted() quotedStatus {
 	switch s.scalar() {
 	case 0, 'n':
-		return "", quotedNone
+		return quotedNone
 	case '"':
-		return s.stringBody(), quotedContent
+		return quotedContent
 	}
-	return "", quotedBare
+	return quotedBare
+}
+
+func (s *Scanner) readQuoted() (string, quotedStatus) {
+	st := s.scanQuoted()
+	if st == quotedContent {
+		return s.stringBody(), st
+	}
+	return "", st
 }
 
 func quotedOther(item string) quotedResult {
@@ -340,11 +358,16 @@ func rejectQuoted[T any](s *Scanner, res quotedResult, item string) {
 }
 
 func readQuotedAs[T any](s *Scanner, dst *T, parse func(string) (T, quotedResult)) {
-	item, st := s.readQuoted()
-	switch st {
+	switch s.scanQuoted() {
 	case quotedBare:
 		s.rejectQuotedBare(reflect.TypeFor[T]())
 	case quotedContent:
+		var item string
+		if s.flags == 0 && !instrumented {
+			item = unsafeString(s.data[s.start+1 : s.end-1])
+		} else {
+			item = s.stringBody()
+		}
 		v, res := parse(item)
 		if res == qSet {
 			*dst = v

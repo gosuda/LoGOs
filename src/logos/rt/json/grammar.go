@@ -11,6 +11,8 @@ import (
 
 const maxDepth = 10000
 
+const retrySparse = !instrumented
+
 const (
 	classPlain = iota
 	classQuote
@@ -144,13 +146,15 @@ func skipPlainBytes(data []byte, i int) (int, bool) {
 }
 
 func scanString(data []byte, i int) (end, flags int) {
-	j, sparse := skipPlainBytes(data, i+1)
+	runStart := i + 1
+	j, sparse := skipPlainBytes(data, runStart)
 	for j < len(data) {
 		class := stringClass[data[j]]
 		if class == classPlain {
 			j++
 			continue
 		}
+		runLen := j - runStart
 		switch class {
 		case classQuote:
 			return j + 1, flags
@@ -165,7 +169,8 @@ func scanString(data []byte, i int) (end, flags int) {
 			flags |= strHigh
 		}
 		j++
-		if sparse {
+		runStart = j
+		if sparse || retrySparse && runLen >= sparseSkip {
 			j, sparse = skipPlainBytes(data, j)
 		}
 	}

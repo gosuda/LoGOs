@@ -1,0 +1,37 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package json_test
+
+import (
+	"bytes"
+	"encoding/json/jsontext"
+	"testing"
+
+	twinjson "logos/json"
+)
+
+type perfStreamingJSON struct {
+	Body jsontext.Value
+}
+
+func (v perfStreamingJSON) MarshalJSONTo(enc *jsontext.Encoder) error {
+	return enc.WriteValue(v.Body)
+}
+
+func BenchmarkJSONMarshalStreaming(b *testing.B) {
+	v := perfStreamingJSON{Body: jsontext.Value(`{"name":"ann","age":7,"bio":"hello world"}`)}
+	b.ReportAllocs()
+	for b.Loop() {
+		out, err := twinjson.Marshal(v)
+		if err != nil {
+			b.Fatal(err)
+			return
+		}
+		twinSink = out
+	}
+	if !bytes.Equal(twinSink, v.Body) {
+		b.Fatalf("got %q, want %q", twinSink, v.Body)
+	}
+}
