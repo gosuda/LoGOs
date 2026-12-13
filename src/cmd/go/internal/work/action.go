@@ -116,6 +116,7 @@ type Action struct {
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
+	inputSnapshot    *inputSnapshot
 
 	VetxOnly   bool       // Mode=="vet": only being called to supply info about dependencies
 	needVet    bool       // Mode=="build": need to fill in vet config
@@ -586,7 +587,11 @@ type coverActor struct {
 }
 
 func (ca *coverActor) Act(b *Builder, ctx context.Context, a *Action) error {
-	pr, err := b.runCover(a, ca.buildAction, a.Objdir, a.Package.GoFiles, a.Package.CgoFiles)
+	buildAction := ca.buildAction
+	if buildAction.Mode == "build-install" {
+		buildAction = buildAction.Deps[0]
+	}
+	pr, err := b.runCover(a, buildAction, a.Objdir, a.Package.GoFiles, a.Package.CgoFiles)
 	if err != nil {
 		return err
 	}

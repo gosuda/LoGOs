@@ -146,28 +146,46 @@ func FileHash(file string) ([HashSize]byte, error) {
 		return out, nil
 	}
 
-	h := sha256.New()
-	f, err := os.Open(file)
+	out, err := ReadFileHash(file)
 	if err != nil {
 		if debugHash {
 			fmt.Fprintf(os.Stderr, "HASH %s: %v\n", file, err)
 		}
 		return [HashSize]byte{}, err
 	}
-	_, err = io.Copy(h, f)
-	f.Close()
-	if err != nil {
-		if debugHash {
-			fmt.Fprintf(os.Stderr, "HASH %s: %v\n", file, err)
-		}
-		return [HashSize]byte{}, err
-	}
-	h.Sum(out[:0])
 	if debugHash {
 		fmt.Fprintf(os.Stderr, "HASH %s: %x\n", file, out)
 	}
 
 	SetFileHash(file, out)
+	return out, nil
+}
+
+var hashReadBuffers = sync.Pool{New: func() any { return new([32 << 10]byte) }}
+
+// ReadFileHash returns the hash FileHash computes for the named file,
+// read from the file now. It neither consults nor updates the lookups
+// cached by FileHash and SetFileHash, and it writes no hash trace.
+func ReadFileHash(file string) (out [HashSize]byte, err error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return out, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := hashReadBuffers.Get().(*[32 << 10]byte)
+	defer hashReadBuffers.Put(buf)
+	for {
+		n, err := f.Read(buf[:])
+		h.Write(buf[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return out, err
+		}
+	}
+	h.Sum(out[:0])
 	return out, nil
 }
 

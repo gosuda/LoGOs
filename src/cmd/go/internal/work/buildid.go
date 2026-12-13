@@ -676,6 +676,10 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 		}
 	}
 
+	if file := changedInput(a); file != "" {
+		return fmt.Errorf("input changed during build: %s", file)
+	}
+
 	c := cache.Default()
 
 	// Cache output from compile/link, even if we don't do the rest.
