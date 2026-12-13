@@ -64,9 +64,15 @@ func actionList(root *Action) []*Action {
 			return
 		}
 		seen[a] = true
+		a.noSynthOwners = false
+		clean := a.Package == nil || !logosSynthOwner(a.Package)
 		for _, a1 := range a.Deps {
 			walk(a1)
+			if !a1.noSynthOwners && logosImportDependency(a1) {
+				clean = false
+			}
 		}
+		a.noSynthOwners = clean
 		all = append(all, a)
 	}
 	walk(root)
@@ -1425,6 +1431,7 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	// a.Deps[0] is the build of the package being vetted.
 
 	a.Failed = nil // vet of dependency may have failed but we can still succeed
+	defer func() { a.Deps[0].inputSnapshot = nil }()
 
 	if a.Deps[0].Failed != nil {
 		// The build of the package has failed. Skip vet check.

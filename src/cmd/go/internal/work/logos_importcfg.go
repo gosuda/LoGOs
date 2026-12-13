@@ -5,10 +5,10 @@
 package work
 
 import (
-	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
@@ -35,8 +35,24 @@ func logosImportDependency(a *Action) bool {
 	return true
 }
 
+func logosSynthOwner(p *load.Package) bool {
+	if p.IsLogos() {
+		return true
+	}
+	if p.ImportPath != "simd" && p.ImportPath != load.SimdBridgePkg {
+		return false
+	}
+	return cfg.Experiment != nil && cfg.Experiment.SIMD &&
+		(cfg.Goarch == "amd64" || cfg.Goarch == "arm64" || cfg.Goarch == "wasm")
+}
+
 func logosCanSynthesizeImports(a *Action) bool {
 	if a == nil || a.Package == nil || cfg.BuildN || len(a.Deps) == 0 {
+		return false
+	}
+	if a.noSynthOwners && !slices.ContainsFunc(a.Deps, func(d *Action) bool {
+		return d != nil && d.Package != nil && d.Package.ImportPath != "" && !d.Package.Standard && !logosBuiltPackage(d)
+	}) {
 		return false
 	}
 	for _, direct := range a.Deps {
@@ -80,17 +96,33 @@ func logosSynthImports(a *Action) []*Action {
 		return nil
 	}
 	all := a.Package.IsLogos()
-	simd := cfg.Experiment != nil && cfg.Experiment.SIMD &&
-		(cfg.Goarch == "amd64" || cfg.Goarch == "arm64" || cfg.Goarch == "wasm")
 	return logosCollectSynthImports(a, func(p *load.Package) bool {
-		return all || p.IsLogos() || simd && (p.ImportPath == "simd" || p.ImportPath == load.SimdBridgePkg)
+		return all || logosSynthOwner(p)
 	})
 }
 
+type logosImportIndex struct {
+	have map[string]struct{}
+	seen map[*Action]struct{}
+}
+
+var logosImportIndices sync.Pool
+
 func logosCollectSynthImports(a *Action, needed func(*load.Package) bool) []*Action {
-	have := make(map[string]struct{}, len(a.Deps)+1)
+	const maxPooledImports = 256
+	size := len(a.Deps) + 1
+	var index *logosImportIndex
+	if size <= maxPooledImports {
+		index, _ = logosImportIndices.Get().(*logosImportIndex)
+	}
+	if index == nil {
+		index = &logosImportIndex{
+			have: make(map[string]struct{}, size),
+			seen: make(map[*Action]struct{}, size),
+		}
+	}
+	have, seen := index.have, index.seen
 	missingDirect := logosIndexDirectImports(a, have)
-	seen := make(map[*Action]struct{}, len(a.Deps)+1)
 	seen[a] = struct{}{}
 	var extra []*Action
 	var walk func(a1 *Action)
@@ -119,6 +151,11 @@ func logosCollectSynthImports(a *Action, needed func(*load.Package) bool) []*Act
 	for _, a1 := range a.Deps {
 		walk(a1)
 	}
+	if max(size, len(have), len(seen)) <= maxPooledImports {
+		clear(have)
+		clear(seen)
+		logosImportIndices.Put(index)
+	}
 	slices.SortFunc(extra, func(x, y *Action) int {
 		return strings.Compare(x.Package.ImportPath, y.Package.ImportPath)
 	})
@@ -126,14 +163,26 @@ func logosCollectSynthImports(a *Action, needed func(*load.Package) bool) []*Act
 }
 
 func writeLogosSynthImportCfg(w io.Writer, synth []*Action) {
+	var line []byte
 	for _, a1 := range synth {
-		fmt.Fprintf(w, "packagefile %s=%s\n", a1.Package.ImportPath, a1.built)
+		line = append(line[:0], "packagefile "...)
+		line = append(line, a1.Package.ImportPath...)
+		line = append(line, '=')
+		line = append(line, a1.built...)
+		line = append(line, '\n')
+		w.Write(line)
 	}
 }
 
 func writeLogosSynthActionID(h io.Writer, synth []*Action) {
+	var line []byte
 	for _, a1 := range synth {
-		fmt.Fprintf(h, "synthimport %s %s\n", a1.Package.ImportPath, contentID(a1.buildID))
+		line = append(line[:0], "synthimport "...)
+		line = append(line, a1.Package.ImportPath...)
+		line = append(line, ' ')
+		line = append(line, contentID(a1.buildID)...)
+		line = append(line, '\n')
+		h.Write(line)
 	}
 }
 

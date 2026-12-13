@@ -95,7 +95,6 @@ type Action struct {
 	Package    *load.Package // the package this action works on
 	Deps       []*Action     // actions that must happen before this one
 	Actor      Actor         // the action itself (nil = no-op)
-	IgnoreFail bool          // whether to run f even if dependencies fail
 	TestOutput *bytes.Buffer // test output buffer
 	Args       []string      // additional args for runProgram
 
@@ -103,11 +102,7 @@ type Action struct {
 
 	triggers []*Action // inverse of deps
 
-	buggyInstall bool // is this a buggy install (see -linkshared)?
-
 	TryCache func(*Builder, *Action, *Action) bool // callback for cache bypass
-
-	CacheExecutable bool // Whether to cache executables produced by link steps
 
 	// Generated files, directories.
 	Objdir           string         // directory for intermediate objects
@@ -118,10 +113,15 @@ type Action struct {
 	buildID          string         // build ID of action output
 	inputSnapshot    *inputSnapshot
 
-	VetxOnly   bool       // Mode=="vet": only being called to supply info about dependencies
-	needVet    bool       // Mode=="build": need to fill in vet config
-	needBuild  bool       // Mode=="build": need to do actual build (can be false if needVet is true)
-	needFix    bool       // Mode=="vet": need secondary target, a .zip file containing fixes
+	IgnoreFail      bool // whether to run f even if dependencies fail
+	buggyInstall    bool // is this a buggy install (see -linkshared)?
+	CacheExecutable bool // Whether to cache executables produced by link steps
+	VetxOnly        bool // Mode=="vet": only being called to supply info about dependencies
+	needVet         bool // Mode=="build": need to fill in vet config
+	needBuild       bool // Mode=="build": need to do actual build (can be false if needVet is true)
+	needFix         bool // Mode=="vet": need secondary target, a .zip file containing fixes
+	noSynthOwners   bool
+
 	vetCfg     *vetConfig // vet config
 	FixArchive string     // the created .zip file containing fixes (if needFix)
 	output     []byte     // output redirect buffer (nil means use b.Print)
