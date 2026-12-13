@@ -114,8 +114,16 @@ func Open(dir string) (*DiskCache, error) {
 }
 
 // fileName returns the name of the file corresponding to the given id.
+// Every caller passes a one-byte key: "a" for actions, "d" for outputs.
 func (c *DiskCache) fileName(id [HashSize]byte, key string) string {
-	return filepath.Join(c.dir, fmt.Sprintf("%02x", id[0]), fmt.Sprintf("%x", id)+"-"+key)
+	var buf [2 + 1 + hexSize + 1 + 1]byte
+	hex.Encode(buf[3:3+hexSize], id[:])
+	buf[0] = buf[3]
+	buf[1] = buf[4]
+	buf[2] = filepath.Separator
+	buf[3+hexSize] = '-'
+	buf[len(buf)-1] = key[0]
+	return filepath.Join(c.dir, string(buf[:]))
 }
 
 // An entryNotFoundError indicates that a cache entry was not found, with an
@@ -202,7 +210,8 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	missing := func(reason error) (Entry, error) {
 		return Entry{}, &entryNotFoundError{Err: reason}
 	}
-	f, err := os.Open(c.fileName(id, "a"))
+	name := c.fileName(id, "a")
+	f, err := os.Open(name)
 	if err != nil {
 		return missing(err)
 	}
@@ -255,7 +264,7 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 		return missing(errors.New("negative timestamp"))
 	}
 
-	c.markUsed(c.fileName(id, "a"))
+	c.markUsed(name)
 
 	return Entry{buf, size, time.Unix(0, tm)}, nil
 }
