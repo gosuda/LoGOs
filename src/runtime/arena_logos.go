@@ -109,8 +109,11 @@ func (c *sideStackChunk) popScan(to uintptr) {
 	if to < old || to > c.scanBase {
 		throw("logosArena: scan watermark restored out of range")
 	}
+	if to == old {
+		return
+	}
 	c.scanCur = to
-	if raceenabled && to > old {
+	if raceenabled {
 		racefree(unsafe.Pointer(old), to-old)
 	}
 	memclrNoHeapPointers(unsafe.Pointer(old), to-old)
@@ -320,7 +323,18 @@ func logosArenaScanChunk(c *sideStackChunk, gcw *gcWork, state *stackScanState) 
 //go:nowritebarrier
 func logosArenaScanObject(typ *_type, obj, size uintptr, gcw *gcWork, state *stackScanState) int64 {
 	limit := obj + size
-	tp := typePointers{elem: obj, addr: obj, mask: readUintptr(getGCMask(typ)), typ: typ}.fastForward(0, limit)
+	mask := readUintptr(getGCMask(typ))
+	if typ.Size_ == goarch.PtrSize && mask == 1 {
+		addr := obj
+		for ; addr < limit; addr += goarch.PtrSize {
+			p := *(*uintptr)(unsafe.Pointer(addr))
+			if p != 0 && p-obj >= size {
+				logosArenaScanExternal(p, obj, addr-obj, gcw, state)
+			}
+		}
+		return int64(addr - obj)
+	}
+	tp := typePointers{elem: obj, addr: obj, mask: mask, typ: typ}.fastForward(0, limit)
 	var scanned uintptr
 	for {
 		var addr uintptr
@@ -331,21 +345,23 @@ func logosArenaScanObject(typ *_type, obj, size uintptr, gcw *gcWork, state *sta
 		}
 		scanned = addr - obj + goarch.PtrSize
 		p := *(*uintptr)(unsafe.Pointer(addr))
-		// This loop visits every pointer slot in the allocation, so an
-		// internal pointer cannot expose another root.
-		if p == 0 || p-obj < size {
-			continue
+		if p != 0 && p-obj >= size {
+			logosArenaScanExternal(p, obj, addr-obj, gcw, state)
 		}
-		if state != nil && p >= state.stack.lo && p < state.stack.hi {
-			state.putPtr(p, false)
-			continue
-		}
-		if tryDeferToSpanScan(p, gcw) {
-			continue
-		}
-		if base, span, objIndex := findObject(p, obj, addr-obj); base != 0 {
-			greyobject(base, obj, addr-obj, span, gcw, objIndex)
-		}
+	}
+}
+
+//go:nowritebarrier
+func logosArenaScanExternal(p, obj, offset uintptr, gcw *gcWork, state *stackScanState) {
+	if state != nil && p >= state.stack.lo && p < state.stack.hi {
+		state.putPtr(p, false)
+		return
+	}
+	if tryDeferToSpanScan(p, gcw) {
+		return
+	}
+	if base, span, objIndex := findObject(p, obj, offset); base != 0 {
+		greyobject(base, obj, offset, span, gcw, objIndex)
 	}
 }
 

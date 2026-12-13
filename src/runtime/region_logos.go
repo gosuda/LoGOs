@@ -276,18 +276,16 @@ func logosRegionGrowSliceOf(q *logosRegionGrow) slice {
 	newcap := nextslicecap(newLen, oldCap)
 
 	var overflow bool
-	var lenmem, newlenmem, capmem uintptr
+	var lenmem, capmem uintptr
 	noscan := q.noscan
 	switch {
 	case et.Size_ == 1:
 		lenmem = uintptr(oldLen)
-		newlenmem = uintptr(newLen)
 		capmem = roundupsize(uintptr(newcap), noscan)
 		overflow = uintptr(newcap) > maxAlloc
 		newcap = int(capmem)
 	case et.Size_ == goarch.PtrSize:
 		lenmem = uintptr(oldLen) * goarch.PtrSize
-		newlenmem = uintptr(newLen) * goarch.PtrSize
 		capmem = roundupsize(uintptr(newcap)*goarch.PtrSize, noscan)
 		overflow = uintptr(newcap) > maxAlloc/goarch.PtrSize
 		newcap = int(capmem / goarch.PtrSize)
@@ -299,14 +297,12 @@ func logosRegionGrowSliceOf(q *logosRegionGrow) slice {
 			shift = uintptr(sys.TrailingZeros32(uint32(et.Size_))) & 31
 		}
 		lenmem = uintptr(oldLen) << shift
-		newlenmem = uintptr(newLen) << shift
 		capmem = roundupsize(uintptr(newcap)<<shift, noscan)
 		overflow = uintptr(newcap) > (maxAlloc >> shift)
 		newcap = int(capmem >> shift)
 		capmem = uintptr(newcap) << shift
 	default:
 		lenmem = uintptr(oldLen) * et.Size_
-		newlenmem = uintptr(newLen) * et.Size_
 		capmem, overflow = math.MulUintptr(et.Size_, uintptr(newcap))
 		capmem = roundupsize(capmem, noscan)
 		newcap = int(capmem / et.Size_)
@@ -324,7 +320,6 @@ func logosRegionGrowSliceOf(q *logosRegionGrow) slice {
 		}
 	} else {
 		p = logosRegionAllocNoscan(h, gen, capmem, logosArenaAlign(et))
-		memclrNoHeapPointers(add(p, newlenmem), capmem-newlenmem)
 	}
 	memmove(p, oldPtr, lenmem)
 	return slice{p, newLen, newcap}
