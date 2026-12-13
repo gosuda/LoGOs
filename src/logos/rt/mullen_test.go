@@ -103,7 +103,7 @@ func TestMulLenBoundaries(t *testing.T) {
 }
 
 func TestMulLenPanicText(t *testing.T) {
-	_, r := mulLenResult(t, 1<<32, 1<<32)
+	_, r := mulLenResult[int64](t, 1<<32, 1<<32)
 	if r == nil {
 		t.Fatal("MulLen did not panic on overflow")
 	}
