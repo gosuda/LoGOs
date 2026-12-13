@@ -6,6 +6,7 @@ package work
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -568,7 +569,8 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	}
 
 	// Check to see if the action output is cached.
-	if file, _, err := cache.GetFile(c, actionHash); err == nil {
+	file, _, err := cache.GetFile(c, actionHash)
+	if err == nil {
 		if a.Mode == "preprocess PGO profile" {
 			// Preprocessed PGO profiles don't embed a build ID, so
 			// skip the build ID lookup.
@@ -609,7 +611,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	if p := a.Package; p != nil && !p.Stale {
 		p.Stale = true
 		p.StaleReason = "build ID mismatch"
-		if _, disk := c.(*cache.DiskCache); disk && logosCacheVerify {
+		if errors.Is(err, cache.ErrVerifyMode) {
 			p.StaleReason = "GODEBUG=gocacheverify=1 in use"
 		} else if b.IsCmdList {
 			// Since we may end up printing StaleReason, include more detail.

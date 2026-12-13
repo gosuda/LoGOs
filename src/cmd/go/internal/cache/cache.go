@@ -164,7 +164,8 @@ const (
 // GODEBUG=gocacheverify=1.
 var verify = false
 
-var errVerifyMode = errors.New("gocacheverify=1")
+// ErrVerifyMode is the reason a Get miss reports in verify mode.
+var ErrVerifyMode = errors.New("gocacheverify=1")
 
 // DebugTest is set when GODEBUG=gocachetest=1 is in the environment.
 var DebugTest = false
@@ -198,7 +199,7 @@ func initEnv() {
 // saved file for that output ID is still available.
 func (c *DiskCache) Get(id ActionID) (Entry, error) {
 	if verify {
-		return Entry{}, &entryNotFoundError{Err: errVerifyMode}
+		return Entry{}, &entryNotFoundError{Err: ErrVerifyMode}
 	}
 	return c.get(id)
 }

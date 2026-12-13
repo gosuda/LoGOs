@@ -5,7 +5,6 @@
 package work
 
 import (
-	"internal/godebug"
 	"slices"
 	"strings"
 )
@@ -34,5 +33,3 @@ func logosNoCacheReason(a *Action) string {
 	}
 	return ""
 }
-
-var logosCacheVerify = godebug.New("gocacheverify").Value() == "1"
