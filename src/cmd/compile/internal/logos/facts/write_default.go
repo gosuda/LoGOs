@@ -12,10 +12,20 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 	if pkg == nil || pkg.Scope() == nil || info == nil || len(info.LogosFieldDefaults) == 0 {
 		return
 	}
-	add := func(d DefaultFact) {
-		f.Defaults = appendUnique(f.Defaults, d)
-	}
 	plan := FactoryNamePlan(info, pkg)
+	var seen map[DefaultFact]struct{}
+	add := func(d DefaultFact) {
+		if seen == nil {
+			seen = make(map[DefaultFact]struct{}, len(plan))
+			for _, prior := range f.Defaults {
+				seen[prior] = struct{}{}
+			}
+		}
+		if _, ok := seen[d]; !ok {
+			seen[d] = struct{}{}
+			f.Defaults = append(f.Defaults, d)
+		}
+	}
 	for _, name := range pkg.Scope().Names() {
 		obj, ok := pkg.Scope().Lookup(name).(*types2.TypeName)
 		if !ok || obj == nil || !obj.Exported() {

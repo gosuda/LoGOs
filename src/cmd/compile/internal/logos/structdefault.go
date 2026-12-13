@@ -16,24 +16,65 @@ import (
 	"cmd/compile/internal/types2"
 )
 
+type structDefaultState struct {
+	fields        map[defaultFieldKey]*types2.Var
+	helpers       map[*types2.Named]string
+	defCount      int
+	shadowNames   map[string][]*syntax.Name
+	structCount   int
+	localDefaults map[syntax.Node]bool
+}
+
+func (pl *packageLower) defaultShadowed(name string) bool {
+	state := &pl.defaults
+	if state.defCount != len(pl.info.Defs) {
+		state.defCount = len(pl.info.Defs)
+		clear(state.shadowNames)
+		for id := range pl.info.Defs {
+			if id.Value != "new" && !strings.HasPrefix(id.Value, "LogosDefault_") {
+				continue
+			}
+			if state.shadowNames == nil {
+				state.shadowNames = make(map[string][]*syntax.Name)
+			}
+			state.shadowNames[id.Value] = append(state.shadowNames[id.Value], id)
+		}
+	}
+	for _, id := range state.shadowNames[name] {
+		if id.Value == name {
+			return true
+		}
+	}
+	return false
+}
+
+func (pl *packageLower) localDefaultNodes() map[syntax.Node]bool {
+	state := &pl.defaults
+	if state.structCount == len(pl.info.LogosFieldDefaults) {
+		return state.localDefaults
+	}
+	state.structCount = len(pl.info.LogosFieldDefaults)
+	clear(state.localDefaults)
+	for _, defs := range pl.info.LogosFieldDefaults {
+		for _, d := range defs {
+			if d.Owner != "" || d.Default == nil {
+				continue
+			}
+			if state.localDefaults == nil {
+				state.localDefaults = make(map[syntax.Node]bool)
+			}
+			state.localDefaults[d.Default] = true
+		}
+	}
+	return state.localDefaults
+}
+
 func (fl *fileLower) lowerStructDefaults() {
 	// Respell marked zero literals first: the walk reaches literals inside
 	// field defaults before stripFieldDefaults orphans them, and fill/
 	// factory text then renders the respelled form on its own.
 	fl.lowerTypeParamLits()
 	typeNames := fl.defaultTypeNames(fl.file)
-	var shadowedFactories map[string]bool
-	if len(typeNames) != 0 && len(fl.pkg.info.LogosFieldDefaults) != 0 {
-		for id := range fl.pkg.info.Defs {
-			if !strings.HasPrefix(id.Value, "LogosDefault_") {
-				continue
-			}
-			if shadowedFactories == nil {
-				shadowedFactories = make(map[string]bool)
-			}
-			shadowedFactories[id.Value] = true
-		}
-	}
 	fl.defaultDepScan()
 	// Fill before strip: a composite literal inside a field default gets
 	// its own missing fields here, so the factory body rendered from the
@@ -53,7 +94,7 @@ func (fl *fileLower) lowerStructDefaults() {
 	stripped := make(map[*syntax.FieldDefault]bool)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		if st, ok := n.(*syntax.StructType); ok {
-			fl.stripFieldDefaults(st, stripped, typeNames, shadowedFactories)
+			fl.stripFieldDefaults(st, stripped, typeNames)
 		}
 		return true
 	})
@@ -87,18 +128,7 @@ func (fl *fileLower) lowerTypeParamLits() {
 		}
 		return true
 	})
-	var localDefaults map[syntax.Node]bool
-	for _, defs := range fl.pkg.info.LogosFieldDefaults {
-		for _, d := range defs {
-			if d.Owner != "" || d.Default == nil {
-				continue
-			}
-			if localDefaults == nil {
-				localDefaults = make(map[syntax.Node]bool)
-			}
-			localDefaults[d.Default] = true
-		}
-	}
+	localDefaults := fl.pkg.localDefaultNodes()
 	conv := make(map[syntax.Expr]syntax.Expr)
 	texts := make(map[syntax.Expr]string)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
@@ -166,7 +196,7 @@ func (fl *fileLower) zeroLitSpell(lit *syntax.CompositeLit, addr bool) string {
 	} else {
 		spell = fl.typeSpell(fl.pkg.info.TypeOf(lit))
 	}
-	if fl.newShadowed() {
+	if fl.pkg.defaultShadowed("new") {
 		if addr {
 			// Indexing an array pointer yields an addressable element, so
 			// this form still works under a surrounding & (a plain array
@@ -176,18 +206,6 @@ func (fl *fileLower) zeroLitSpell(lit *syntax.CompositeLit, addr bool) string {
 		return "([1](" + spell + "){})[0]"
 	}
 	return "*new(" + spell + ")"
-}
-
-// newShadowed reports whether the file declares `new`: the builtin name
-// then resolves to the declaration inside its scope, so an emitted
-// *new(T) would call the declaration.
-func (fl *fileLower) newShadowed() bool {
-	for n := range fl.pkg.info.Defs {
-		if n.Value == "new" {
-			return true
-		}
-	}
-	return false
 }
 
 // renderDefault renders a field default expression, respelling a literal the
@@ -288,10 +306,10 @@ func (fl *fileLower) typeQualifier() types2.Qualifier {
 	}
 }
 
-func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl, shadowedFactories map[string]bool) {
+func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
 	plan := fl.pkg.defaultFactoryPlan()
 	td := typeNames[st]
-	tparams, _ := declTypeParams(td)
+	var tparams string
 	for i, f := range st.FieldList {
 		fd, ok := f.Type.(*syntax.FieldDefault)
 		if !ok {
@@ -318,9 +336,12 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if fname == "" {
 			continue
 		}
+		if tparams == "" && len(td.TParamList) != 0 {
+			tparams = declTypeParams(td)
+		}
 		body := tparams + "() " + renderExpr(fd.Type) + " {\n\treturn " + fl.renderDefault(fd.Default) + "\n}\n"
 		fl.addGeneratedDecls(fd.Pos(), "func "+fname+body)
-		if shadowedFactories[fname] {
+		if fl.pkg.defaultShadowed(fname) {
 			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
 		}
 	}
@@ -500,7 +521,7 @@ func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit, wraps map[synt
 		// generated default has no source span to reuse as a spread operand.
 		return
 	}
-	missing, private := fl.missingDefaults(lit, false)
+	missing, site := fl.missingDefaults(lit, false)
 	if targets := fl.pkg.defInside[lit]; len(targets) != 0 {
 		keep := missing[:0]
 		for _, d := range missing {
@@ -520,8 +541,8 @@ func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit, wraps map[synt
 		fl.add(brace+1, brace+1, text)
 		fl.chargeDefaultFill(lit, len(text))
 	}
-	if private {
-		fl.wrapPrivateDefaults(lit, wraps)
+	if site.private {
+		fl.wrapPrivateDefaults(lit, wraps, &site)
 	}
 }
 
@@ -554,15 +575,16 @@ func (fl *fileLower) structDefaultFields(pos syntax.Pos, defaults []structDefaul
 // keeps the factory keys but skips rendering default text: the
 // dependency scan calls it on literals of other files, whose positions
 // this file's line table cannot resolve.
-func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([]structDefault, bool) {
+func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([]structDefault, defaultSite) {
+	var site defaultSite
 	t := fl.pkg.info.TypeOf(lit)
 	if t == nil {
-		return nil, false
+		return nil, site
 	}
 	u, _ := ctLiteralType(lit, t)
 	st, _ := u.Underlying().(*types2.Struct)
 	if st == nil {
-		return nil, false
+		return nil, site
 	}
 	source := structDefaultRecords(fl.pkg.info, u)
 	named, _ := u.(*types2.Named)
@@ -576,7 +598,7 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		}
 	}
 	if len(source.checked) == 0 && len(source.archived) == 0 && len(imported) == 0 {
-		return nil, false
+		return nil, site
 	}
 	present := make(map[string]bool)
 	for _, spread := range fl.pkg.info.LogosSpreads[lit] {
@@ -590,12 +612,13 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		}
 		kv, ok := syntax.Unparen(e).(*syntax.KeyValueExpr)
 		if !ok {
-			return nil, false
+			return nil, site
 		}
 		if key, ok := syntax.Unparen(kv.Key).(*syntax.Name); ok {
 			present[key.Value] = true
 		}
 	}
+	site.pos = lit.Pos()
 	var out []structDefault
 	for _, d := range source.checked {
 		if present[d.Field] {
@@ -607,7 +630,7 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		}
 		if !keysOnly {
 			if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
-				sd.text = fl.defaultFactoryCall(lit.Pos(), name, fl.pkg.tpkg, source.named.TypeArgs())
+				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, source.named.TypeArgs())
 			} else {
 				sd.text = fl.boundDefault(lit.Pos(), d.Default, source.named)
 			}
@@ -615,9 +638,8 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		out = append(out, sd)
 	}
 	if keysOnly {
-		return out, false
+		return out, site
 	}
-	private := false
 	addImported := func(name string, factory *types2.Func, fact *facts.DefaultFact) {
 		if present[name] || name == "_" {
 			return
@@ -631,10 +653,10 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 			return
 		}
 		if !field.Exported() && field.Pkg() != fl.pkg.tpkg {
-			private = true
+			site.private = true
 			return
 		}
-		text := fl.defaultFactoryCall(lit.Pos(), factory.Name(), factory.Pkg(), owner.TypeArgs())
+		text := fl.defaultFactoryCall(&site, factory.Name(), factory.Pkg(), owner.TypeArgs())
 		out = append(out, structDefault{field: name, text: text})
 	}
 	for _, d := range source.archived {
@@ -646,7 +668,7 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 			addImported(d.Field, nil, d)
 		}
 	}
-	return out, private
+	return out, site
 }
 
 func (fl *fileLower) literalBrace(lit *syntax.CompositeLit) int {

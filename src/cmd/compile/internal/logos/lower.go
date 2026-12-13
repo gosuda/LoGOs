@@ -210,6 +210,7 @@ type packageLower struct {
 	freezeCopiers      []freezeEntry
 	freezeSeq          int
 	factoryPlan        map[string]string
+	defaults           structDefaultState
 	// Struct-default fill state, shared across files: inDefault marks
 	// literals inside a field default's subtree, defInside maps such a
 	// literal to the enclosing defaulted-field keys, and defEdges holds

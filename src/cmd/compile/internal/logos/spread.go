@@ -218,7 +218,7 @@ func (b *spreadBuilder) body() {
 	c := b.c
 	pos := b.pos
 	v := func() *syntax.Name { return nameOf(pos, b.vSpelling) }
-	missing, private := b.fl.missingDefaults(c, false)
+	missing, site := b.fl.missingDefaults(c, false)
 	defaults, defaultText := b.fl.structDefaultFields(pos, missing)
 	b.native = append(b.native, defineOf(pos,
 		[]syntax.Expr{v()},
@@ -228,8 +228,8 @@ func (b *spreadBuilder) body() {
 	b.text = append(b.text, defineOf(pos,
 		[]syntax.Expr{v()},
 		[]syntax.Expr{b.tw.mark(pos, cat(b.typeText(), gen("{"+defaultText+"}")))}))
-	if private {
-		b.privateDefaults()
+	if site.private {
+		b.privateDefaults(&site)
 	}
 	spreads := 0
 	for _, el := range c.ElemList {
@@ -260,10 +260,10 @@ func (b *spreadBuilder) body() {
 // value, before any spread copy or keyed element: the helper writes only
 // unexported fields of another package, which neither can supply, so every
 // explicit value still lands after it and each default runs once.
-func (b *spreadBuilder) privateDefaults() {
+func (b *spreadBuilder) privateDefaults(site *defaultSite) {
 	pos := b.pos
 	elem, _ := ctLiteralType(b.c, b.fl.pkg.info.TypeOf(b.c))
-	helper, producer := b.fl.privateDefaultHelper(pos, elem)
+	helper, producer := b.fl.privateDefaultHelper(site, elem)
 	if helper == "" {
 		return
 	}
