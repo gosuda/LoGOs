@@ -1,6 +1,6 @@
 ---
 name: replay-repairs-onto-squash-merged-main
-description: "Use when a PR was squash-merged with a local repair stack still based on its old head, and main may already hold parallel fixes; builds a follow-up PR with only the gaps, and keeps that pushed PR current with a moving main."
+description: "Use when a PR was squash-merged while you held a local repair stack on its old head, and main may already hold parallel fixes; builds a follow-up PR with only the gaps, and keeps that pushed PR current with a moving main."
 ---
 
 # Replay repairs onto a squash-merged main

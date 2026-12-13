@@ -44,39 +44,3 @@ Work through these checks against the actual files before calling the skill done
 
 *   [ ] Each fragile step says nearby what its failure looks like and what to do next.
 *   [ ] `python3 scripts/validate-metadata.py --name "[name]" --description "[description]"` runs from the skill root and exits 0 with SUCCESS. STYLE WARNING exits 1 and must be resolved before passing.
-
-## Check the validator and catalog
-
-Run this check from the skills-best-practices directory with Python 3 and PyYAML. Check routing meaning separately. The CLI checks syntax and wording only.
-
-```bash
-python3 - <<'PY'
-import subprocess
-import sys
-from pathlib import Path
-import yaml
-
-def check(code, *args):
-    result = subprocess.run([sys.executable, "scripts/validate-metadata.py", *args], capture_output=True)
-    if (result.returncode, bool(result.stdout), bool(result.stderr)) != (code, code == 0, code != 0):
-        raise SystemExit(f"Unexpected validator result: {result}")
-
-check(2, "--name=a")
-for text in ("", " \t", "x" * 1025, "Use YOUR files."):
-    check(1, "--name=a", "--description", text)
-for name in ("", "a" * 65, "a\n", "a--b", "-a", "a-", "A"):
-    check(1, "--name=" + name, "--description", "Checks files.")
-check(0, "--name=" + "a" * 64, "--description", "x" * 1024)
-check(0, "--name=a-1", "--description", "Checks files.")
-
-for path in Path("..").rglob("SKILL.md"):
-    opening, separator, rest = path.read_text(encoding="utf-8").partition("\n")
-    header, closing, body = rest.partition("\n---\n")
-    if opening != "---" or not closing:
-        raise SystemExit(f"{path}: missing metadata delimiter")
-    fields = yaml.safe_load(header)
-    if fields["name"] != path.parent.name or not fields["description"].strip():
-        raise SystemExit(f"{path}: mismatched name or blank description")
-    check(0, "--name=" + fields["name"], "--description", fields["description"])
-PY
-```

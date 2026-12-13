@@ -1,6 +1,6 @@
 ---
 name: reword-commits-tree-identical
-description: "Use when rewording several local commit messages in place (adding measured numbers, fixing names) and checking that the rewrite changed no tree; also covers the git -C trap after a failed worktree add."
+description: "Use when rewording several local commit messages in place (adding measured numbers, fixing names) and you must prove the rewrite changed no tree; also covers the git -C trap after a failed worktree add."
 ---
 
 # Reword commits and prove trees are unchanged

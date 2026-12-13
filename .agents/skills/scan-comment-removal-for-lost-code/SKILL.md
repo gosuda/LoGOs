@@ -1,6 +1,6 @@
 ---
 name: scan-comment-removal-for-lost-code
-description: "Use after a bulk comment-removal pass (by the lead agent or subagents) to catch statements deleted together with their trailing comment, before trusting green tests."
+description: "Use after a bulk comment-removal pass (by you or subagents) to catch statements deleted together with their trailing comment, before trusting green tests."
 ---
 
 # Scan comment removal for lost code

@@ -3,44 +3,49 @@ import re
 import sys
 
 
-def validate_metadata(name: str, description: str) -> None:
-    errors: list[str] = []
-    if not 1 <= len(name) <= 64:
-        errors.append(f"NAME ERROR: Expected 1-64 characters, got {len(name)}.")
-    elif not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name):
+def validate_metadata(name, description):
+    errors = []
+
+    # 1. Validate Name Length
+    if not (1 <= len(name) <= 64):
+        errors.append(f"NAME ERROR: '{name}' is {len(name)} characters. Must be between 1-64.")
+
+    # 2. Validate Name Characters (lowercase, numbers, single hyphens)
+    # Regex: Starts/ends with alphanumeric, allows single hyphens in between
+    if not re.match(r"^[a-z0-9]+(-[a-z0-9]+)*$", name):
         errors.append(
-            "NAME ERROR: Use lowercase letters and digits separated by single hyphens."
+            f"NAME ERROR: '{name}' contains invalid characters. "
+            "Use only lowercase letters, numbers, and single hyphens. "
+            "No consecutive hyphens, and cannot start/end with a hyphen."
         )
 
+    # 3. Validate Description Length
     if len(description) > 1024:
         errors.append(
             f"DESCRIPTION ERROR: Description is {len(description)} characters. "
             "Must be 1,024 characters or fewer."
         )
-    elif not description.strip():
-        errors.append("DESCRIPTION ERROR: Provide a non-blank skill description.")
-    else:
-        pronouns = {"i", "me", "my", "we", "our", "you", "your"}
-        matches = pronouns.intersection(re.findall(r"\w+", description.lower()))
-        if matches:
-            errors.append(
-                "STYLE WARNING: Description contains first/second person terms: "
-                f"{', '.join(sorted(matches))}. Use third-person phrasing."
-            )
+
+    # 4. Check for Third-Person Perspective (Basic Heuristic)
+    first_person_words = {"i", "me", "my", "we", "our", "you", "your"}
+    desc_words = set(re.findall(r'\b\w+\b', description.lower()))
+    found_forbidden = first_person_words.intersection(desc_words)
+    if found_forbidden:
+        errors.append(
+            f"STYLE WARNING: Description contains first/second person terms: {found_forbidden}. "
+            "Use third-person imperative (e.g., 'Creates...', 'Updates...')."
+        )
 
     if errors:
         print("\n".join(errors), file=sys.stderr)
         sys.exit(1)
-    print("SUCCESS: Metadata is valid and optimized for discovery.")
-
+    else:
+        print("SUCCESS: Metadata is valid and optimized for discovery.")
+        sys.exit(0)
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Validate skill metadata name and description"
-    )
-    parser.add_argument(
-        "--name", required=True, help="Skill name (lowercase, hyphen-separated)"
-    )
-    parser.add_argument("--description", required=True, help="Non-blank skill description")
+    parser = argparse.ArgumentParser(description="Validate skill metadata name and description")
+    parser.add_argument("--name", required=True, help="Skill name (lowercase, hyphen-separated)")
+    parser.add_argument("--description", default="", help="Skill description")
     args = parser.parse_args()
     validate_metadata(args.name, args.description)

@@ -1,6 +1,6 @@
 ---
 name: scan-diff-for-code-lost-with-comments
-description: "Use after any bulk comment removal or comment-stripping pass (by the lead agent or subagents) to detect code statements deleted together with a trailing or adjacent comment, before trusting green tests."
+description: "Use after any bulk comment removal or comment-stripping pass (by you or subagents) to detect code statements deleted together with a trailing or adjacent comment, before trusting green tests."
 ---
 
 # Scan a diff for code lost with comments

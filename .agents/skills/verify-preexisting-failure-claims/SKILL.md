@@ -1,6 +1,6 @@
 ---
 name: verify-preexisting-failure-claims
-description: "Use when an agent calls a failing gate pre-existing, identical on HEAD, or a baseline failure in a stacked or replayed branch"
+description: "Use when a subagent or you call a failing gate pre-existing, identical on HEAD, or a baseline failure in a stacked or replayed branch"
 ---
 
 # Verify pre-existing failure claims

@@ -1,6 +1,6 @@
 ---
 name: share-one-build-slot-across-subagents
-description: "Use when the host is shared or overloaded and many subagents must build or test: one flock-guarded build slot, load-owner check before blaming local workers, edit-only fan-out, and prepared git facts for scouts that have no git."
+description: "Use when the host is shared or overloaded and many subagents must build or test: one flock-guarded build slot, load-owner check before blaming your own workers, edit-only fan-out, and prepared git facts for scouts that have no git."
 ---
 
 # Share one build slot across subagents

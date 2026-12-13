@@ -118,20 +118,29 @@ ast-grep -p 'console.log($MSG)' -r 'logger.info($MSG)' -U
 
 ### Pattern 3: Parallel Clipboard Operations
 
-Run edits in parallel only when each job owns a different file. If two edits can touch the same file, run them in sequence.
+**Multiple independent clipboard entries, execute in parallel:**
 
 ```bash
-(
-  [[ -f notes.txt && -f example.test.ts && ! notes.txt -ef example.test.ts ]] || exit 1
-  perl -pi -e 's/TODO: /DONE: /g' -- notes.txt &
-  notes_pid=$!
-  perl -pi -e 'if (/describe\(/ .. /\}\);/) { s/old/new/g }' -- example.test.ts &
-  tests_pid=$!
-  status=0
-  wait "$notes_pid" || status=1
-  wait "$tests_pid" || status=1
-  exit "$status"
-)
+# 📋 Define multiple clipboard entries
+clipboard_entry_1() {
+  ast-grep -p 'import { old }' -r 'import { new }' -U
+}
+
+clipboard_entry_2() {
+  rg -l "TODO" | xargs -I{} sh -c 'awk "{gsub(/TODO: /,\"DONE: \")}1" "{}" > tmp && mv tmp "{}"'
+}
+
+clipboard_entry_3() {
+  fd ".test.ts" | while read f; do
+    awk '/describe\(/,/\}\);/ {gsub(/old/, "new")}; {print}' "$f" > tmp && mv tmp "$f"
+  done
+}
+
+# Execute all clipboard entries in parallel
+clipboard_entry_1 &
+clipboard_entry_2 &
+clipboard_entry_3 &
+wait  # Wait for all pastes to complete
 ```
 
 ### Pattern 4: Staged Clipboard (Dependencies)
