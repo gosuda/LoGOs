@@ -131,42 +131,50 @@ func (m *Ordered[K, V]) At(i int) (K, V) {
 // Clear during a visit stops it even if the callback repopulates the map.
 func (m *Ordered[K, V]) All() iter.Seq2[K, V] {
 	return func(yield func(K, V) bool) {
-		gen := m.clearGen
-		var last uint64
-		first := true
-		j := 0
-		for {
-			if m.clearGen != gen {
-				return
-			}
-			if j > len(m.entries) {
-				j = len(m.entries)
-			}
-			// Entries stay sorted by seq, so this finds the first entry
-			// after the last yield in O(1) amortized time.
-			for j > 0 && !first && m.entries[j-1].seq > last {
-				j--
-			}
-			if j >= len(m.entries) {
-				return
-			}
-			e := m.entries[j]
-			last, first, j = e.seq, false, j+1
-			if !yield(e.key, e.value) {
-				return
-			}
+		m.visit(func(e *entry[K, V]) bool { return yield(e.key, e.value) })
+	}
+}
+
+func (m *Ordered[K, V]) visit(yield func(*entry[K, V]) bool) {
+	gen := m.clearGen
+	var last uint64
+	j := 0
+	for m.clearGen == gen {
+		j = min(j, len(m.entries))
+		// Entries stay sorted by seq, so this finds the first entry
+		// after the last yield in O(1) amortized time.
+		for j > 0 && m.entries[j-1].seq > last {
+			j--
+		}
+		if j == len(m.entries) {
+			return
+		}
+		e := &m.entries[j]
+		last, j = e.seq, j+1
+		if !yield(e) {
+			return
 		}
 	}
 }
 
 // Keys visits keys in insertion order under the rule documented at All.
 func (m *Ordered[K, V]) Keys() iter.Seq[K] {
-	return func(yield func(K) bool) { m.All()(func(k K, _ V) bool { return yield(k) }) }
+	if instrumented {
+		return func(yield func(K) bool) { m.All()(func(k K, _ V) bool { return yield(k) }) }
+	}
+	return func(yield func(K) bool) {
+		m.visit(func(e *entry[K, V]) bool { return yield(e.key) })
+	}
 }
 
 // Values visits values in insertion order under the rule documented at All.
 func (m *Ordered[K, V]) Values() iter.Seq[V] {
-	return func(yield func(V) bool) { m.All()(func(_ K, v V) bool { return yield(v) }) }
+	if instrumented {
+		return func(yield func(V) bool) { m.All()(func(_ K, v V) bool { return yield(v) }) }
+	}
+	return func(yield func(V) bool) {
+		m.visit(func(e *entry[K, V]) bool { return yield(e.value) })
+	}
 }
 
 // Clear drops every entry. The map stays usable.

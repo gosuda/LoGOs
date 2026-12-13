@@ -223,13 +223,22 @@ func Take(r Reader, n int) ([]byte, error) {
 	if n < 0 {
 		panic("io: Take negative n")
 	}
-	for len(r.Peek(n)) < n {
+	p := r.Peek(n)
+	for len(p) < n {
 		if err := r.Fill(); err != nil {
 			return nil, err
 		}
+		p = r.Peek(n)
 	}
-	p := r.Peek(n)
-	r.Discard(n)
+	switch r := r.(type) {
+	case *FixedReader:
+		r.Discard(n)
+	case *StreamReader:
+		r.Discard(n)
+	default:
+		p = r.Peek(n)
+		r.Discard(n)
+	}
 	return p, nil
 }
 
