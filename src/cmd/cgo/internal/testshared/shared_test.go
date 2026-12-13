@@ -10,6 +10,7 @@ import (
 	"cmd/cgo/internal/cgotest"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"go/build"
@@ -209,8 +210,16 @@ func TestMain(m *testing.M) {
 // those changes must not reach the shared testdata of concurrent runs.
 // It returns the directory within gopath at which the module root is located.
 func cloneTestdataModule(gopath string) (string, error) {
+	const srcRoot = "testdata"
+	info, err := os.Lstat(srcRoot)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("testdata source root %s is not a real directory (mode %v)", srcRoot, info.Mode())
+	}
 	modRoot := filepath.Join(gopath, "src", "testshared")
-	if err := os.CopyFS(modRoot, os.DirFS("testdata")); err != nil {
+	if err := os.CopyFS(modRoot, os.DirFS(srcRoot)); err != nil {
 		return "", err
 	}
 	if err := filepath.WalkDir(modRoot, func(path string, d os.DirEntry, err error) error {
@@ -1183,20 +1192,44 @@ func TestStd(t *testing.T) {
 func TestCloneTestdataRejectsSymlink(t *testing.T) {
 	testenv.MustHaveSymlink(t)
 
-	root := t.TempDir()
-	target := filepath.Join(root, "shared.go")
-	if err := os.WriteFile(target, []byte("package depBase\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	depDir := filepath.Join(root, "testdata", "depBase")
-	if err := os.MkdirAll(depDir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, filepath.Join(depDir, "dep.go")); err != nil {
-		t.Fatal(err)
-	}
-	t.Chdir(root)
-	if _, err := cloneTestdataModule(filepath.Join(root, "gopath")); err == nil {
-		t.Fatal("cloneTestdataModule succeeded despite symlink in testdata")
-	}
+	t.Run("NestedEntry", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "shared.go")
+		if err := os.WriteFile(target, []byte("package depBase\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		depDir := filepath.Join(root, "testdata", "depBase")
+		if err := os.MkdirAll(depDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(depDir, "dep.go")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		if _, err := cloneTestdataModule(filepath.Join(root, "gopath")); err == nil {
+			t.Fatal("cloneTestdataModule succeeded despite symlink in testdata")
+		}
+	})
+	t.Run("SymlinkRoot", func(t *testing.T) {
+		root := t.TempDir()
+		realdata := filepath.Join(root, "realdata")
+		depDir := filepath.Join(realdata, "depBase")
+		if err := os.MkdirAll(depDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte("package depBase\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realdata, filepath.Join(root, "testdata")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		gopath := filepath.Join(root, "gopath")
+		if _, err := cloneTestdataModule(gopath); err == nil {
+			t.Fatal("cloneTestdataModule succeeded despite symlink in testdata")
+		}
+		if _, err := os.Lstat(gopath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Lstat(gopath) err = %v, want os.ErrNotExist", err)
+		}
+	})
 }
