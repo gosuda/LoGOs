@@ -1,0 +1,73 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOEXPERIMENT=jsonv2
+
+# A go 1.21 module whose code really calls the support runtime: eject
+# keeps the go 1.21 directive in both the ejected main module and the
+# vendored logos/rt support module, and the ejected tree runs and
+# tests under plain go. Freeze is the real runtime operation here: it
+# snapshots cfg, so the later mutation of cfg.Tags must not show.
+cd m
+
+logos run .
+stdout '^5 hello 2 a$'
+
+logos eject -o out
+exists out/main.go
+exists out/main_jsonv2.go
+exists out/main_test.go
+exists out/_logos_deps/rt/go.mod
+grep '^go 1\.21$' out/go.mod
+grep '^go 1\.21$' out/_logos_deps/rt/go.mod
+grep 'github\.com/gosuda/loGos/rt' out/main.go
+
+cd out
+go run .
+stdout '^5 hello 2 a$'
+go vet ./...
+go test -count=1 -v ./...
+stdout '^--- PASS: TestAnswer '
+
+-- m/go.mod --
+module example.com/ejectlegacy
+
+go 1.21
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	"logos/rt"
+)
+
+type Config struct {
+	Name string `json:"name"`
+	Tags []string `json:"tags"`
+}
+
+func reader() *strings.Reader {
+	return strings.NewReader("hello")
+}
+
+func answer() string {
+	cfg := Config{Name: "hello", Tags: []string{"a", "b"}}
+	frozen := rt.Freeze(&cfg)
+	cfg.Tags[0] = "changed"
+	return fmt.Sprintf("%d %s %d %s", reader().Len(), frozen.Name, len(frozen.Tags), frozen.Tags[0])
+}
+
+func main() {
+	fmt.Println(answer())
+}
+-- m/main_test.lgo --
+package main
+
+import "testing"
+
+func TestAnswer(t *testing.T) {
+	if got := answer(); got != "5 hello 2 a" {
+		t.Errorf("answer() = %q, want %q", got, "5 hello 2 a")
+	}
+}

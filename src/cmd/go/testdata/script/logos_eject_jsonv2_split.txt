@@ -26,8 +26,8 @@ exists out/_logos_deps/rt/logos/ejecttestjson/pair_jsonv2.go
 # item.lgo carries its own guard, so the extra file narrows it with jsonv2.
 grep 'ejecttestjsonoff' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
 grep '&& goexperiment.jsonv2' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
-# pair.lgo has no guard, so the extra file carries the bare jsonv2 guard.
-grep '^//go:build goexperiment.jsonv2$' out/_logos_deps/rt/logos/ejecttestjson/pair_jsonv2.go
+# The companion needs the Go 1.27 jsontext API even without a source guard.
+grep '^//go:build goexperiment\.jsonv2 && go1\.27$' out/_logos_deps/rt/logos/ejecttestjson/pair_jsonv2.go
 # Both methods of both records in item.lgo move to the extra file.
 grep 'Item\) MarshalJSONTo' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
 grep 'Entry\) MarshalJSONTo' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
@@ -147,7 +147,7 @@ func Describe(it Item) string {
 package ejecttestjson
 
 // Pair is an eligible record in a file without a build guard, so its
-// extra file carries the bare jsonv2 guard.
+// extra file carries only the JSONv2 and API version requirements.
 type Pair struct {
 	A string `json:"a"`
 	B string `json:"b"`
