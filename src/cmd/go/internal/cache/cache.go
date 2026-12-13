@@ -281,6 +281,9 @@ func GetFile(c Cache, id ActionID) (file string, entry Entry, err error) {
 	if err != nil {
 		return "", Entry{}, &entryNotFoundError{Err: err}
 	}
+	if info.IsDir() {
+		return "", Entry{}, &entryNotFoundError{Err: errors.New("file is a directory")}
+	}
 	if info.Size() != entry.Size {
 		return "", Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
 	}
@@ -295,7 +298,13 @@ func GetBytes(c Cache, id ActionID) ([]byte, Entry, error) {
 	if err != nil {
 		return nil, entry, err
 	}
-	data, _ := os.ReadFile(c.OutputFile(entry.OutputID))
+	data, err := os.ReadFile(c.OutputFile(entry.OutputID))
+	if err != nil {
+		return nil, Entry{}, &entryNotFoundError{Err: err}
+	}
+	if int64(len(data)) != entry.Size {
+		return nil, Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
+	}
 	if sha256.Sum256(data) != entry.OutputID {
 		return nil, entry, &entryNotFoundError{Err: errors.New("bad checksum")}
 	}
@@ -314,8 +323,21 @@ func GetMmap(c Cache, id ActionID) ([]byte, Entry, bool, error) {
 	if err != nil {
 		return nil, entry, false, err
 	}
-	md, opened, err := mmap.Mmap(c.OutputFile(entry.OutputID))
+	file := c.OutputFile(entry.OutputID)
+	if entry.Size == 0 {
+		info, err := os.Stat(file)
+		if err != nil {
+			return nil, Entry{}, false, &entryNotFoundError{Err: err}
+		}
+		if info.IsDir() {
+			return nil, Entry{}, false, &entryNotFoundError{Err: errors.New("file is a directory")}
+		}
+	}
+	md, opened, err := mmap.Mmap(file)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, Entry{}, opened, &entryNotFoundError{Err: err}
+		}
 		return nil, Entry{}, opened, err
 	}
 	if int64(len(md.Data)) != entry.Size {
@@ -616,7 +638,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 			if !os.IsNotExist(err) {
 				return err
 			}
-			if err := os.Mkdir(name, 0o777); err != nil {
+			if err := os.Mkdir(name, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
 				return err
 			}
 			if info, err = os.Stat(name); err != nil {

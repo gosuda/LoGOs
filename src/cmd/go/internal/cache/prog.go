@@ -19,6 +19,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -286,14 +287,38 @@ func (c *ProgCache) Get(a ActionID) (Entry, error) {
 	} else {
 		e.Time = time.Now()
 	}
-	if res.DiskPath == "" {
-		return Entry{}, &entryNotFoundError{errors.New("GOCACHEPROG didn't populate DiskPath on get hit")}
+	if res.Size < 0 {
+		return Entry{}, &entryNotFoundError{errors.New("GOCACHEPROG negative Size on get hit")}
 	}
-	if copy(e.OutputID[:], res.OutputID) != len(res.OutputID) {
+	if len(res.OutputID) != len(e.OutputID) {
 		return Entry{}, &entryNotFoundError{errors.New("incomplete ProgResponse OutputID")}
 	}
+	if err := validateProgDiskPath("get hit", res.DiskPath, res.Size); err != nil {
+		return Entry{}, &entryNotFoundError{err}
+	}
+	copy(e.OutputID[:], res.OutputID)
 	c.noteOutputFile(e.OutputID, res.DiskPath)
 	return e, nil
+}
+
+func validateProgDiskPath(op, diskPath string, wantSize int64) error {
+	if diskPath == "" {
+		return fmt.Errorf("GOCACHEPROG didn't populate DiskPath on %s", op)
+	}
+	if !filepath.IsAbs(diskPath) {
+		return fmt.Errorf("GOCACHEPROG non-absolute DiskPath on %s", op)
+	}
+	info, err := os.Stat(diskPath)
+	if err != nil {
+		return fmt.Errorf("GOCACHEPROG %s DiskPath: %w", op, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("GOCACHEPROG %s DiskPath is not a regular file", op)
+	}
+	if info.Size() != wantSize {
+		return fmt.Errorf("GOCACHEPROG %s DiskPath size %d != %d", op, info.Size(), wantSize)
+	}
+	return nil
 }
 
 func (c *ProgCache) noteOutputFile(o OutputID, diskPath string) {
@@ -340,8 +365,8 @@ func (c *ProgCache) Put(a ActionID, file io.ReadSeeker) (_ OutputID, size int64,
 	if err != nil {
 		return OutputID{}, 0, err
 	}
-	if res.DiskPath == "" {
-		return OutputID{}, 0, errors.New("GOCACHEPROG didn't return DiskPath in put response")
+	if err := validateProgDiskPath("put response", res.DiskPath, size); err != nil {
+		return OutputID{}, 0, err
 	}
 	c.noteOutputFile(out, res.DiskPath)
 	return out, size, err
