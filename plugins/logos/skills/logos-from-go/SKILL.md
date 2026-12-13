@@ -10,7 +10,7 @@ metadata:
 
 # Migrate Go to LoGOs
 
-Move one Go module to LoGOs in order: inventory, baseline, convert, fix, verify. Use `logos next --fix` to print a conversion patch that renames the files, rewrites plain `fmt.Sprintf` calls to interpolation, and rewrites verified single-use primitive map reads to the parenthesized zero form. Convert error returns and append loops by hand from the review tasks of the patch. Fall back to eject when migration stalls.
+Move one Go module to LoGOs in order: inventory, baseline, convert, fix, verify. Use `logos next --fix` to print a conversion patch that renames the files, rewrites plain `fmt.Sprintf` calls to interpolation, and rewrites verified single-use map reads with a known zero to the parenthesized zero form. Convert error returns and append loops by hand from the review tasks of the patch. Fall back to eject when migration stalls.
 
 Coverage: the mapping table covers M1 error propagation, M3 nil forms, M6 interpolation and chains, and M14 fixed-array SIMD. M2 unions, M4 properties, M5 const forms, and M12 capabilities add no mapping rows: those features have no Go equivalent to rewrite.
 
@@ -18,7 +18,7 @@ Coverage: the mapping table covers M1 error propagation, M3 nil forms, M6 interp
 
 1. Inventory. List each non-standard Go dependency with `logos list -deps`. Done when the list is written down and each entry has a verdict: keep (the `.lgo` package imports it as a Go package), replace with a LoGOs module, or replace with the standard library. A module holds one kind (all `.go` or all `.lgo`), and Go and LoGOs packages import each other per import, so a dependency never blocks migration.
 2. Baseline. Run `go test ./...` in the Go module and save the full output to a file. Done when the log file exists and the exit code is recorded.
-3. Convert. Run `logos next` in the module root to preview the conversion as a unified diff; it changes no file. Run `logos next --fix > next.patch` to check the module and save the conversion patch; it changes no file either. Apply the patch from the module root with `git apply next.patch`: it deletes each converted `.go` file, adds its `.lgo` file with plain `fmt.Sprintf` calls rewritten to `$"..."` and verified single-use primitive map reads rewritten to the parenthesized zero form, and adds review tasks to `next_tasks.json`. Convert each task by hand: rewrite an explicit error return to `?` when the rules for `?` below hold, and rewrite an append loop to a chain only when its slice-capacity caveat does not matter. Convert by hand each `.go` file that the active build does not check, because the patch leaves it. Done when no `.go` file remains and each task is converted or kept with a reason.
+3. Convert. Run `logos next` in the module root to preview the conversion as a unified diff; it changes no file. Run `logos next --fix > next.patch` to check the module and save the conversion patch; it changes no file either. Apply the patch from the module root with `git apply next.patch`: it deletes each converted `.go` file, adds its `.lgo` file with plain `fmt.Sprintf` calls rewritten to `$"..."` and verified single-use map reads with a known zero rewritten to the parenthesized zero form, and adds review tasks to `next_tasks.json`. Convert each task by hand: rewrite an explicit error return to `?` when the rules for `?` below hold, and rewrite an append loop to a chain only when its slice-capacity caveat does not matter. Convert by hand each `.go` file that the active build does not check, because the patch leaves it. Done when no `.go` file remains and each task is converted or kept with a reason.
 4. Fix. Run `logos build ./...`. Fix each diagnostic by its rule ID in the table below. Repeat until the build exits 0.
 5. Verify. Run `logos build ./...` and `logos test ./...`. Done when both exit 0 and the same tests that passed in the baseline log still pass.
 6. Fallback. When migration stalls, or the user needs plain Go, run `logos eject -o DIR` on the LoGOs module: eject writes a complete pure-Go copy of the module to DIR, and that plain-Go output works alongside the remaining Go code. Done when `go build ./...` and `go test ./...` both exit 0 inside DIR.
@@ -42,7 +42,8 @@ Proven by `test/logos/run/option_basic.lgo`, `test/logos/run/option_chain.lgo`, 
 | Go | LoGOs |
 |---|---|
 | `*T` that may be nil, guarded by `if p != nil` | `T?` with `?.`, `??`, and `!= nil` narrowing |
-| single-value `m[k]` read where `V` is primitive and the read is verified single-use | `(m[k] ?? <zero>)` |
+| single-value `m[k]` read where `V` is boolean, string, or numeric and the read is verified single-use | `(m[k] ?? <zero>)` |
+| verified single-value read of a slice, map, or interface with unshadowed nil | `(m[k] ?? nil)` |
 | `v, ok := m[k]` | unchanged; single-value `m[k]` reads as `V?`, so unwrap kept uses with `?? d` |
 
 Rules: `nil` and `T` assign into `T?`; `T?` never converts back. After conversion, plain selections on the option fail until a `!= nil` proof narrows them. Results of `.lgo` callees are read only after the error check; results of Go callees keep their Go contracts. Unverified map reads stay unchanged, are listed for review (`map-index-zero`), and still block explicitly; no rewrite is claimed for unsupported contexts.

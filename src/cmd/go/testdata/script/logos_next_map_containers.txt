@@ -1,0 +1,206 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd shadow
+cp main.go $WORK/shadow.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go $WORK/shadow.go
+! exists main.lgo
+! exists next_tasks.json
+
+cd ../block
+cp main.go $WORK/block.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go $WORK/block.go
+! exists main.lgo
+! exists next_tasks.json
+
+cd ../generic
+cp main.go $WORK/generic.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go $WORK/generic.go
+! exists main.lgo
+! exists next_tasks.json
+
+cd ../refuse
+cp pointer.txt main.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go pointer.txt
+! exists main.lgo
+! exists next_tasks.json
+
+cp overlap.txt main.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go overlap.txt
+! exists main.lgo
+! exists next_tasks.json
+
+logos next --ai-patch
+stdout -count=2 '"rule": "map-index-zero"'
+stdout 'at column 57 '
+stdout 'at column 59 '
+cmp stdout next_tasks.json
+cmp main.go overlap.txt
+rm next_tasks.json
+
+cp package.txt main.go
+! logos next --fix
+! stdout '(?s).'
+stderr 'single-result map access'
+cmp main.go package.txt
+! exists main.lgo
+! exists next_tasks.json
+
+cd ../m
+go run .
+cp stdout $WORK/oracle
+cp ops.go $WORK/ops.go
+cp main.go $WORK/main.go
+cp other.go $WORK/other.go
+logos next --fix
+cp stdout $WORK/changes
+stdout 'm\["missing"\] \?\? nil'
+stdout 'words\[nil\] \?\? ""'
+stdout 'flags\[k\] \?\? \(0 != 0\)'
+stdout 'counts\[k\] \?\? 0'
+stdout 'values\[k\] \?\? 0'
+stdout 'd\["absent"\] \?\? nil'
+stdout 'a\["missing"\] \?\? nil'
+stdout 'z\["missing"\] \?\? 0'
+cmp main.go $WORK/main.go
+cmp ops.go $WORK/ops.go
+! exists ops.lgo
+cmp other.go $WORK/other.go
+! exists next_tasks.json
+! exists main.lgo
+! exists other.lgo
+[!exec:patch] skip 'patch required for the runtime comparison'
+exec patch --batch --fuzz=0 -p1 -i $WORK/changes
+exists main.lgo other.lgo
+! exists main.go
+! exists other.go
+! exists ops.go
+grep 'm\["missing"\] \?\? nil' other.lgo
+cmp ops.lgo $WORK/ops.go
+logos run .
+cmp stdout $WORK/oracle
+
+-- m/go.mod --
+module example.com/collections
+
+go 1.27
+-- m/main.go --
+package main
+
+import "fmt"
+
+type List []int
+
+func identity(nil int) int { return nil }
+
+func scalar(words map[int]string, nil int) string { return words[nil] }
+
+func main() {
+	m := map[string]List{"empty": {}, "present": {identity(9)}}
+	a := map[string]any{"typed": List(nil), "ok": "yes"}
+	d := map[string]map[string]int{}
+	z := map[string]complex128{"x": 2i}
+	fmt.Println(m["missing"] == nil, m["empty"] == nil, append(m["present"], 5))
+	fmt.Println(a["missing"] == nil, a["typed"] == nil, d["absent"] == nil)
+	fmt.Println(z["x"], z["missing"])
+	words := map[int]string{1: "present"}
+	flags := map[int]bool{1: true}
+	counts := map[int]int{1: 9}
+	values := map[int]float64{1: 1.5}
+	for _, k := range []int{0, 1} {
+		fmt.Printf("%q %t %d %g\n", scalar(words, k), flags[k], counts[k], values[k])
+	}
+	operations(counts)
+	s, ok := a["ok"].(string)
+	fmt.Println(s, ok)
+	fmt.Println(before(m) == nil)
+}
+-- m/ops.go --
+package main
+
+import "fmt"
+
+func operations(m map[int]int) {
+	v, ok := m[1]
+	var missing, found = m[2]
+	m[0] = v
+	m[1]++
+	delete(m, 2)
+	fmt.Println(v, ok, missing, found, m)
+}
+-- m/other.go --
+package main
+
+func before(m map[string]List) List {
+	v := m["missing"]
+	nil := v
+	return nil
+}
+-- shadow/go.mod --
+module example.com/shadow
+
+go 1.27
+-- shadow/main.go --
+package shadow
+
+func read(m map[int][]int, nil []int) []int {
+	return m[0]
+}
+-- generic/go.mod --
+module example.com/generic
+
+go 1.27
+-- generic/main.go --
+package generic
+
+func read[T any](m map[int]T) T {
+	return m[0]
+}
+-- block/go.mod --
+module example.com/block
+
+go 1.27
+-- block/main.go --
+package block
+
+func read(m map[int][]int, active bool) []int {
+	if active {
+		nil := []int{1}
+		_ = nil
+		return m[0]
+	}
+	return nil
+}
+-- refuse/go.mod --
+module example.com/refuse
+
+go 1.27
+-- refuse/pointer.txt --
+package refuse
+
+func read(m map[int]*int) *int { return m[0] }
+-- refuse/overlap.txt --
+package refuse
+
+func read(m map[int]int, keys map[int]int) int { return m[keys[0]] }
+-- refuse/package.txt --
+package refuse
+
+func read(m map[int][]int) []int { return m[0] }
+
+var nil = []int{7}

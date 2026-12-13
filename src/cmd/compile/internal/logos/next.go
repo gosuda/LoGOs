@@ -79,6 +79,7 @@ func ScanNext(info *types2.Info, files []*syntax.File, src map[*syntax.File][]by
 
 type nextScan struct {
 	info           *types2.Info
+	declScope      *types2.Scope
 	errType        types2.Type
 	src            []byte
 	starts         []int
@@ -135,7 +136,7 @@ func (s *nextScan) checkRename(f *syntax.File) *NextTask {
 			s.tasks = append(s.tasks, *task)
 		}
 	}
-	syntax.Inspect(f, func(n syntax.Node) bool {
+	visit := func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
 			nextAllowTargets(allowed, n.Lhs, n.Rhs)
@@ -158,7 +159,14 @@ func (s *nextScan) checkRename(f *syntax.File) *NextTask {
 			}
 		}
 		return true
-	})
+	}
+	for _, decl := range f.DeclList {
+		s.declScope = s.info.Scopes[f]
+		if fn, ok := decl.(*syntax.FuncDecl); ok {
+			s.declScope = s.info.Scopes[fn.Type]
+		}
+		syntax.Inspect(decl, visit)
+	}
 	s.resolveMapOverlaps(review)
 	return issue
 }
@@ -233,23 +241,39 @@ func mapReview(line, col int) *NextTask {
 	}
 }
 
+func (s *nextScan) mapZero(n *syntax.IndexExpr) string {
+	t := s.info.TypeOf(n)
+	if _, param := types2.Unalias(t).(*types2.TypeParam); param {
+		return ""
+	}
+	switch v := t.Underlying().(type) {
+	case *types2.Slice, *types2.Map, *types2.Interface:
+		if s.declScope == nil {
+			return ""
+		}
+		scope := s.declScope.Innermost(n.Pos())
+		if scope != nil && scope.LookupParent("nil", n.Pos()) == types2.Universe.Lookup("nil") {
+			return "nil"
+		}
+	case *types2.Basic:
+		switch info := v.Info(); {
+		case info&types2.IsBoolean != 0:
+			return "(0 != 0)"
+		case info&types2.IsString != 0:
+			return `""`
+		case info&(types2.IsInteger|types2.IsFloat|types2.IsComplex) != 0:
+			return "0"
+		}
+	}
+	return ""
+}
+
 func (s *nextScan) mapRead(n *syntax.IndexExpr) bool {
 	if ctExprHasDirectRecover(n, s.info) {
 		return false
 	}
-	basic, ok := s.info.TypeOf(n).Underlying().(*types2.Basic)
-	if !ok {
-		return false
-	}
-	var zero string
-	switch info := basic.Info(); {
-	case info&types2.IsBoolean != 0:
-		zero = "(0 != 0)"
-	case info&types2.IsString != 0:
-		zero = `""`
-	case info&(types2.IsInteger|types2.IsFloat) != 0:
-		zero = "0"
-	default:
+	zero := s.mapZero(n)
+	if zero == "" {
 		return false
 	}
 	start, ok := s.startOf(n)
