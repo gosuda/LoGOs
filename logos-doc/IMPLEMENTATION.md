@@ -2214,14 +2214,18 @@ Anchor: Tony Hoare
 - Red-team row: #402 (tested at source45).
 
 
-### M6-S3b Retain declaration bindings during default application (blocked)
+### M6-S3b Retain declaration bindings during default application
 Anchor: Richard Feynman, Tony Hoare, John Carmack
 - Intended invariant: applying a default retains its declaration's constants and types across constructors, aliases, generic instances, and package boundaries, while preserving explicit overrides and fresh composite storage. The attempted producer-helper representation also covered private producer fields, blank-field lowering, and reserved generated names.
 - Final gate: candidate3 passed the direct `TestStructDefault` selection excluding installed-compiler export tests (5.063s), the short facts suite (0.018s), and isolated helper-mapping, mask-signature, and inverted-fill mutation probes. After installation, both exported-package tests failed in native and ejected builds. The frozen 34-field allocation probe failed in the compiler before it produced a candidate allocation measurement. Direct-unit GREEN did not establish installed-compiler correctness.
 - Exact blocker: native `noder/irgen.go` creates `types2.Info{StoreTypesInSyntax: true}` with a nil `Types` map. Candidate3 `fillStructDefaults` wrote `info.Types[lit]` at `structdefault.go:153`, causing `panic: assignment to entry in nil map`. The capture planner also read constant values only from `info.Types[e].Value`, so it could not classify syntax-stored constants. Allocating an empty map alone is unsafe because `Info.TypeOf` uses syntax-node fallback only when the map is nil. Evidence: `defaults-installed-panic-trace.log`.
-- G1 disposition: blocked after the third implementation attempt. The binding, helper ABI, runtime support, and JSON changes were removed together; M6-S3a validation remains. No fourth production repair was attempted. The rejected implementation remains in published commit `96a5a8cc`; frozen binding attacks are retained as the test-only replay patch `logos-doc/blocked/M6-S3b.patch`. Reapplying that patch restores the original mixed fixture and removes its extracted validator copy to avoid duplicate declarations.
-- Residuals: constructor binding, exported private defaults, generic default origins, and blank-field materialization still need a successful implementation gate. The previously observed nested-default and exported anonymous-container provenance limits remain unresolved. No allocation improvement or regression is claimed for candidate3 because its installed probe stopped at the compiler failure.
-- Red-team rows: #403, #404, #405 are blocked. Any future repair must exercise syntax-stored type information as used by the installed compiler and preserve the frozen attacks.
+- G1 blocked candidate 3. The rollback removed the binding, helper ABI, runtime support, and JSON changes together but retained M6-S3a validation. Commit `96a5a8cc` preserves the rejected implementation. Candidate 3 produced no allocation measurement.
+- The frozen replay patch `logos-doc/blocked/M6-S3b.patch` (SHA256 `3d1bd84ac779294170db7d8e5e3d6403d005be31b94a634f5f9e4a16ae37d012`) restores the mixed fixture and removes the separate validator copy to avoid duplicate declarations.
+- One approved exception allowed candidate 4 to use a producer helper on `4a8b7ffee312838f1acb4f6267a435aa07d3d23e`. It added no wire record.
+- The first integrated local proof used the installed compiler (SHA256 `bd7a9948d621f30006d53823f9343141a46e891e2c928b596c327bf1701c18a4`) and both drivers (each SHA256 `ed3d939f2a54cbf36203cd248944566b737ca1a3fd93a37724cdd9ef10c83a05`). These hashes identify that run only, not final release binaries.
+- The release compiler failed the generic and private cases. Candidate 4 passed all 12 preserved behavioral test files, including installed exports. Two tests for the withdrawn helper ABI did not apply. A separate consumer of the current factory rejected seven invalid records.
+- The map-only component mutation failed only with `StoreTypesInSyntax` enabled. After restoration, `TestStructDefaultStorageParity` passed all four cases. With `GOAMD64=v1` and `GOEXPERIMENT=logosarena`, both tools measured 0 allocations/run and checksum 557 over 10,000 repetitions of the frozen 34-field probe.
+- Red-team rows: #403, #404, and #405 have local evidence only. Provenance limits remain for nested defaults and exported anonymous containers. The local results establish neither release readiness nor a speed improvement or hosted CI status.
 
 
 ### M6-S4 Spread
@@ -4917,6 +4921,26 @@ Anchor: Tony Hoare, David Parnas
 - Evidence: CI run `43903529332`, job `133426172718`, fails the unchanged cache script at line 14: it prints `GOEXPERIMENT present=true` where inherited absence requires false. `validation/test-experiments-contract/README.md` records the mistaken premise, immutable original inputs, decoded CI log and pending gates. The test/doc correction is committed before the production reversal. No local GREEN or mutation pass is claimed after the workspace became unavailable.
 - Red-team row: #337.
 - Docs: T-0.1 and SPEC 0.1 preserve the existing M18-S9 user-process contract.
+
+### Mid-build input guard (build cache record)
+Anchor: Richard Feynman, Tony Hoare
+- Scope: the guard is a defense against accidental concurrent edits of package inputs during one build. It is NOT a security boundary against a hostile toolexec program.
+- Recorded inputs: `buildActionID` (`work/exec.go`) MUST hash these package lists and return them as the input list: `GoFiles`, `CgoFiles`, `CFiles`, `CXXFiles`, `FFiles`, `MFiles`, `HFiles`, `SFiles`, `SysoFiles`, `SwigFiles`, `SwigCXXFiles`, `EmbedFiles`. A relative path is joined with `p.Dir` before it is hashed.
+- Snapshot: `checkCacheForBuild` (`work/exec.go`) MUST store an input snapshot on the build action only when `-n` (`cfg.BuildN`) is off, the input list is not empty, and either `need != 0` or `buildAction.needVet` is true. When `-n` is off and the input list is not empty, `checkCacheForBuild` still stores the snapshot after `loadCachedVet` clears `needVet` from `need`, because `buildAction.needVet` stays true. `checkCacheForBuild` MUST call `captureFileInfo` (`work/snapshot_logos.go`) only when the main output was not found in the cache (`!cachedBuild`) and `need != 0`. `captureFileInfo` MUST open each input and keep its size, modification time, and file identity. An open or stat failure in `captureFileInfo` MUST fail with `input changed during build: <path>: <error>`.
+- Detection: `changedInput` (`work/snapshot_logos.go`) MUST report the first input whose stat fails, or whose size, modification time, or file identity differs, and then the first input whose content hash read fails or differs. `changedInput` MUST latch the first reported path. `changedInput` MUST skip a file with no captured file info only in the metadata comparison loop. `changedInput` MUST check every file in the content hash loop.
+- Checked publications. The guard MUST NOT apply where the code holds no snapshot: `changedInput` then reports no path. `updateBuildID` on a link action is such a case.
+    - `updateBuildID` (`work/buildid.go`) MUST return `input changed during build: <path>` before it writes the `stdout` and `link-stdout` cache entries, the package output, and the cached executable.
+    - `vet` (`work/exec.go`) MUST return `input changed during build: <path>` after the vet tool runs and before it saves the vetx output, the fix archive, and the vet stdout. It checks the snapshot of `a.Deps[0]`.
+    - `cacheSrcFiles` (`work/exec.go`) MUST NOT write the `srcfiles` list, but only when the list holds a file in the objdir.
+    - `cacheCgoHdr` (`work/exec.go`) MUST NOT cache `_cgo_install.h`. It runs only for the `c-archive` and `c-shared` build modes.
+    - `runCover` (`work/exec.go`) MUST NOT cache the cover meta-data file, but only when `covMetaFileName` is not empty.
+    - In each case above the refusal applies only when `changedInput` reports a path.
+- NOT covered:
+  1. When the main output came from the cache (`cachedBuild` is true), `need == 0`, and `buildAction.needVet` is false, `checkCacheForBuild` (`work/exec.go`) stores no snapshot. When `-n` is off, the input list is not empty, and `need != 0 || buildAction.needVet`, `checkCacheForBuild` stores a snapshot with content hashes. `checkCacheForBuild` skips `captureFileInfo` (`work/snapshot_logos.go`) whenever `cachedBuild` is true or `need == 0`, including after `loadCachedVet` clears `needVet`. In those cases, including when `vet` (`work/exec.go`) checks a cached package, `changedInput` (`work/snapshot_logos.go`) skips the metadata comparison loop. `changedInput` still checks every recorded input in the content hash loop. In those cases, `changedInput` does not detect modification time or file identity changes when file bytes stay unchanged.
+  2. A file that a tool reads but the action does not list is not checked. Example: build-tag-excluded Go files reach the vet config as `IgnoredFiles` and are in no recorded list.
+  3. Link actions are not checked. They hold no snapshot. The archives of dependencies are not checked; the action ID hashes only their build IDs.
+  4. A tool that rewrites an input and restores identical bytes, size, modification time, and file identity before the check is not detected.
+  5. A cover-wrapper edit under `go list -compiled -cover` does not report the changed path. Because the `srcfiles` list was not written, the error is a cache read error (`reading srcfiles list`).
 
 ## M1. `?`, `defer f()?`, `errdefer`, error traces, eject
 
