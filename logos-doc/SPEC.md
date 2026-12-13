@@ -272,7 +272,7 @@ The package pattern MUST select exactly one package; zero or multiple matches MU
 The command `logos next --fix` MUST print a reviewable unified patch on standard output [T-103][R-U3].
 When the user applies the patch, the patch MUST convert the whole Go module to a LoGOs module [T-103][R-U3].
 `logos next` MUST use byte-span splicing and MUST keep every comment and build line byte-identical outside rewrites [T-103].
-`logos next` MUST rewrite a verified single-use map read of a primitive value type to a parenthesized `??` zero-constant form that preserves the Go missing-key zero value. [T-103]
+`logos next` MUST rewrite a verified single-use map read of a boolean, string, numeric, slice, map, or interface value to a parenthesized `??` zero-value form that preserves the Go missing-key zero value. A nil fallback MUST refer to the predeclared nil. [T-103]
 `logos next` MUST leave comma-ok map reads and map writes unchanged. [T-103]
 `logos next` MUST leave an unverified map read unchanged, MUST list the read for review under the rule `map-index-zero`, and the read MUST still block explicitly instead of passing on a staged build. [T-103]
 `logos next` MUST keep each non-standard Go import of the module as an import of a Go package [T-103][R-U2].
