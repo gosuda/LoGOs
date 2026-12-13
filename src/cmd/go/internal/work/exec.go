@@ -266,8 +266,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	writeActionGraph()
 }
 
-// buildActionID computes the action ID for a build action.
-func (b *Builder) buildActionID(a *Action) cache.ActionID {
+// buildActionID computes the action ID for a build action and returns the
+// synthesized transitive archives it included in the ID.
+func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action) {
 	p := a.Package
 	h := cache.NewHash("build " + p.ImportPath)
 
@@ -455,9 +456,10 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 		}
 	}
 
-	logosSynthActionID(h, a) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
+	synth := logosSynthImports(a)
+	writeLogosSynthActionID(h, synth) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
 
-	return h.Sum()
+	return h.Sum(), synth
 }
 
 // needCgoHdr reports whether the actions triggered by this one
@@ -556,11 +558,14 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		bit(needCovMetaFile, needCovMeta) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
+	var synth []*Action
 	if !p.BinaryOnly {
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
 		// which are the actual package dependencies, rather than the buildAction's dependencies
 		// which also includes this action and the cover action.
-		if b.useCache(buildAction, b.buildActionID(a), p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
+		var actionID cache.ActionID
+		actionID, synth = b.buildActionID(a)
+		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
 			// Otherwise, we need to write files to a.Objdir (needVet, needCgoHdr).
@@ -654,7 +659,10 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 	}
 
-	return &checkCacheProvider{need: need}, nil
+	if need&needBuild == 0 {
+		synth = nil
+	}
+	return &checkCacheProvider{need: need, synth: synth}, nil
 }
 
 func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofiles []string) (*coverProvider, error) {
@@ -766,6 +774,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	if cacheProvider == nil {
 		base.Fatalf("internal error: could not find checkCacheProvider")
 	}
+
+	synth := cacheProvider.synth
+	cacheProvider.synth = nil
 
 	need := cacheProvider.need
 	need &^= needCovMetaFile // handled by cover action
@@ -921,7 +932,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, a1.built)
 	}
 
-	logosSynthImportCfg(&icfg, a) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
+	writeLogosSynthImportCfg(&icfg, synth)
 
 	// Prepare Go embed config if needed.
 	// Unlike the import config, it's okay for the embed config to be empty.
