@@ -145,29 +145,30 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 		return nil
 	}
 	p.covered[store] = true
+	var outsideUses int64
+	countLocalUse := func(v *Value) {
+		if v != index && v != mem && p.inside(v.Block) {
+			outsideUses--
+		}
+	}
 	for _, block := range []*Block{h, b} {
 		for _, v := range block.Values {
 			if !p.covered[v] && !v.isGenericIntConst() {
 				return nil
 			}
-		}
-	}
-	for _, block := range f.Blocks {
-		if p.inside(block) {
-			continue
-		}
-		for _, v := range block.Values {
+			if v != index && v != mem {
+				outsideUses += int64(v.Uses)
+			}
 			for _, a := range v.Args {
-				if p.inside(a.Block) && a != index && a != mem {
-					return nil
-				}
+				countLocalUse(a)
 			}
 		}
 		for _, v := range block.ControlValues() {
-			if p.inside(v.Block) && v != index && v != mem {
-				return nil
-			}
+			countLocalUse(v)
 		}
+	}
+	if outsideUses != 0 {
+		return nil
 	}
 	return p
 }
@@ -451,7 +452,7 @@ func (p *autovecLoop) rewrite() {
 	index.AddArg(b.NewValue2(pos, OpAdd64, p.index.Type, index, step))
 	mem.AddArg(store)
 	groupEnd := check.NewValue2(pos, OpAdd64, p.index.Type, index, step)
-	next, stored := p.scalarPageGroup(group, index, mem, groupEnd)
+	next, stored := p.scalarPageGroup(group, index, mem, groupEnd, values)
 	segmentIndex.AddArgs(index, next)
 	segmentMem.AddArgs(mem, stored)
 	p.index.SetArg(p.entryIndex, segmentIndex)

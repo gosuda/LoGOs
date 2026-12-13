@@ -96,8 +96,9 @@ func TestLogosAutovecPageProgress(t *testing.T) {
 			run := func(name string, tc autovecPageCase) {
 				t.Run(name, func(t *testing.T) { tc.check(t, executables, size, page, image) })
 			}
-			for n := range 34 {
-				run(fmt.Sprintf("length-%d", n), autovecPageCase{bases: staggered, length: n})
+			lengths := make(map[string]*autovecPageBatch, len(executables))
+			for n := range autovecPageLengths {
+				run(fmt.Sprintf("length-%d", n), autovecPageCase{bases: staggered, length: n, lengths: lengths})
 			}
 			for _, n := range []int{0, 1, lanes - 1, lanes, lanes + 1, 2*lanes + 1} {
 				run(fmt.Sprintf("start-3/range-%d", n), autovecPageCase{bases: staggered, start: 3, length: 3 + n})
@@ -146,14 +147,73 @@ func TestLogosAutovecPageProgress(t *testing.T) {
 	}
 }
 
+const autovecPageLengths = 34
+
+type autovecPageBatch struct {
+	indices [autovecPageLengths]int
+	image   []byte
+}
+
 type autovecPageCase struct {
 	bases                  [3]int
 	start, length, shortB  int
 	readOnly, inaccessible int
 	recoverFault           bool
+	lengths                map[string]*autovecPageBatch
 }
 
 var autovecPageFault = regexp.MustCompile(`(?m)^unexpected fault address (0x[0-9a-f]+)$`)
+
+func runAutovecPageLengths(t *testing.T, exe string, args []string, initial []byte) *autovecPageBatch {
+	t.Helper()
+	if err := os.WriteFile(args[0], bytes.Repeat(initial, autovecPageLengths), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.CleanCmdEnv(testenv.Command(t, exe, append(args, strconv.Itoa(autovecPageLengths))...))
+	cmd.Env = append(cmd.Env, "GOTRACEBACK=single")
+	out, err := cmd.CombinedOutput()
+	reader := bytes.NewReader(out)
+	var base uint64
+	if _, scanErr := fmt.Fscanf(reader, "base=%x\n", &base); err != nil || scanErr != nil {
+		t.Logf("%s did not complete all lengths: %v\n%s", filepath.Base(exe), err, out)
+		return nil
+	}
+	batch := new(autovecPageBatch)
+	for n := range batch.indices {
+		if _, err := fmt.Fscanf(reader, "index=%d\n", &batch.indices[n]); err != nil {
+			t.Logf("%s missing loop index for length %d:\n%s", filepath.Base(exe), n, out)
+			return nil
+		}
+	}
+	if reader.Len() != 0 {
+		t.Fatalf("%s unexpected output:\n%s", filepath.Base(exe), out)
+	}
+	batch.image, err = os.ReadFile(args[0])
+	if err != nil {
+		t.Logf("%s missing batch witness: %v", filepath.Base(exe), err)
+		return nil
+	}
+	if want := len(initial) * autovecPageLengths; len(batch.image) != want {
+		if len(batch.image) < want {
+			t.Logf("%s truncated witness length %d, want %d", filepath.Base(exe), len(batch.image), want)
+			return nil
+		}
+		t.Fatalf("%s witness length %d, want %d", filepath.Base(exe), len(batch.image), want)
+	}
+	return batch
+}
+
+func checkAutovecPageWitness(t *testing.T, exe string, got, want []byte) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("%s witness length %d, want %d", filepath.Base(exe), len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("%s byte %d = %#02x, scalar progress requires %#02x", filepath.Base(exe), i, got[i], want[i])
+		}
+	}
+}
 
 func (tc autovecPageCase) check(t *testing.T, executables []string, size, page int, initial []byte) {
 	t.Helper()
@@ -194,6 +254,21 @@ func (tc autovecPageCase) check(t *testing.T, executables []string, size, page i
 	args = append(args, strconv.FormatBool(tc.recoverFault))
 	run := func(t *testing.T, exe string) (panicValue string, faultOffset uint64) {
 		t.Helper()
+		if tc.lengths != nil {
+			batch, tried := tc.lengths[exe]
+			if !tried {
+				batch = runAutovecPageLengths(t, exe, args, initial)
+				tc.lengths[exe] = batch
+			}
+			if batch != nil {
+				if index := batch.indices[tc.length]; index != final {
+					t.Fatalf("%s final index = %d, scalar progress requires %d", filepath.Base(exe), index, final)
+				}
+				offset := tc.length * len(initial)
+				checkAutovecPageWitness(t, exe, batch.image[offset:offset+len(initial)], want)
+				return "", 0
+			}
+		}
 		if err := os.WriteFile(path, initial, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -251,14 +326,8 @@ func (tc autovecPageCase) check(t *testing.T, executables []string, size, page i
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(got) != len(want) {
-			t.Fatalf("%s witness length %d, want %d", filepath.Base(exe), len(got), len(want))
-		}
-		for i := range want {
-			if got[i] != want[i] {
-				t.Fatalf("%s byte %d = %#02x, scalar progress requires %#02x", filepath.Base(exe), i, got[i], want[i])
-			}
-		}
+		checkAutovecPageWitness(t, exe, got, want)
+
 		return panicValue, faultOffset
 	}
 	wantPanic, wantOffset := run(t, executables[0])
@@ -327,11 +396,20 @@ func main() {
 	}
 	size, start, length, d, a, b, readOnly, inaccessible, bLength := n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8]
 	page := os.Getpagesize()
+	count := 1
+	if len(os.Args) > 12 {
+		length, bLength = 0, 0
+		var err error
+		count, err = strconv.Atoi(os.Args[12])
+		if err != nil {
+			panic(err)
+		}
+	}
 	file, err := os.OpenFile(os.Args[1], os.O_RDWR, 0)
 	if err != nil {
 		panic(err)
 	}
-	mem, err := syscall.Mmap(int(file.Fd()), 0, 10*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	mem, err := syscall.Mmap(int(file.Fd()), 0, count*10*page, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
 	if err != nil {
 		panic(err)
 	}
@@ -366,17 +444,22 @@ func main() {
 			fmt.Printf("panic=%T: %v\n", fault, fault)
 		}
 	}()
-	var index int
-	switch size {
-	case 1:
-		index = mapPage8(view[uint8](mem, d, length), view[uint8](mem, a, length), view[uint8](mem, b, bLength), start)
-	case 2:
-		index = mapPage16(view[uint16](mem, d, length), view[uint16](mem, a, length), view[uint16](mem, b, bLength), start)
-	case 4:
-		index = mapPage32(view[uint32](mem, d, length), view[uint32](mem, a, length), view[uint32](mem, b, bLength), start)
-	case 8:
-		index = mapPage64(view[uint64](mem, d, length), view[uint64](mem, a, length), view[uint64](mem, b, bLength), start)
+	for i := range count {
+		mem := mem[i*10*page : (i+1)*10*page]
+		var index int
+		switch size {
+		case 1:
+			index = mapPage8(view[uint8](mem, d, length), view[uint8](mem, a, length), view[uint8](mem, b, bLength), start)
+		case 2:
+			index = mapPage16(view[uint16](mem, d, length), view[uint16](mem, a, length), view[uint16](mem, b, bLength), start)
+		case 4:
+			index = mapPage32(view[uint32](mem, d, length), view[uint32](mem, a, length), view[uint32](mem, b, bLength), start)
+		case 8:
+			index = mapPage64(view[uint64](mem, d, length), view[uint64](mem, a, length), view[uint64](mem, b, bLength), start)
+		}
+		fmt.Printf("index=%d\n", index)
+		length++
+		bLength++
 	}
-	fmt.Printf("index=%d\n", index)
 }
 `

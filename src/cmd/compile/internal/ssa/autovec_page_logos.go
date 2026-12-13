@@ -40,11 +40,12 @@ func (p *autovecLoop) pageLocalEnd(page *Block, index, end *Value, bases []*Valu
 	return end
 }
 
-func (p *autovecLoop) scalarPageGroup(group *Block, index, mem, end *Value) (next, stored *Value) {
+func (p *autovecLoop) scalarPageGroup(group *Block, index, mem, end *Value, copies map[*Value]*Value) (next, stored *Value) {
 	pos := p.store.Pos
 	groupIndex := group.NewValue1(pos, OpPhi, index.Type, index)
 	groupMem := group.NewValue1(pos, OpPhi, types.TypeMem, mem)
-	copies := map[*Value]*Value{p.index: groupIndex, p.mem: groupMem}
+	clear(copies)
+	copies[p.index], copies[p.mem] = groupIndex, groupMem
 	var clone func(*Value) *Value
 	clone = func(v *Value) *Value {
 		if !p.inside(v.Block) {
