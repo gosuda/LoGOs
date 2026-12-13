@@ -1,6 +1,6 @@
 ---
 name: moshi-visuals
-description: Show a chart, diagram, table, report or mockup inline in the user's Moshi chat as an HTML page. Use when a visual would make your answer clearer than text.
+description: Show a chart, diagram, table, report or mockup inline in the user's Moshi chat as an HTML page. Use when a visual would make the answer clearer than text.
 user-invocable: false
 ---
 

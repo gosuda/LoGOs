@@ -1,6 +1,6 @@
 ---
 name: bulk-audit-provenance
-description: "Use when a bulk audit or classification sweep (judge_batch, lint dashboard, dependency scan, model review) reports many findings and you must report them without overstating what was verified."
+description: "Use when a bulk audit or classification sweep (judge_batch, lint dashboard, dependency scan, model review) produces many findings that need reporting without overstating what was verified."
 ---
 
 # Bulk audit provenance

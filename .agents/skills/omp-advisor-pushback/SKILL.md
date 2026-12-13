@@ -1,6 +1,7 @@
 ---
 name: omp-advisor-pushback
 description: "Use when a watchdog advisor falsely claims no answer, grants consent, or cites the wrong rule."
+---
 
 # Pushing back on incorrect advisor blocks
 

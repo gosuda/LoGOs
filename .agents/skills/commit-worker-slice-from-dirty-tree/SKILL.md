@@ -1,6 +1,6 @@
 ---
 name: commit-worker-slice-from-dirty-tree
-description: "Use when several parallel workers edit one git checkout and you must commit one worker's slice as one verified concern, with explicit paths and proof from a clean worktree."
+description: "Use when several parallel workers edit one git checkout and the lead agent must commit one worker's slice as one verified concern, with explicit paths and proof from a clean worktree."
 ---
 
 ## Procedure

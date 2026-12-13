@@ -1,6 +1,7 @@
 ---
 name: tts-param-inertness-probe
-description: "Text-to-speech parameter verification, voice cloning, and audio processing: probing TTS parameter inertness, speaking rate, pitch, and time stretching, Gemini audio transcription via OpenRouter, Cartesia voice recasting and blind auditions, broadcast reference voice cloning, auditioning non-reproducible TTS voices, deriving timing and pause constants from reference audio, streaming WAV placeholder header normalization, audio asset provenance verification via cross-correlation, and pause splicing without resynthesis."---
+description: "Text-to-speech parameter verification, voice cloning, and audio processing: probing TTS parameter inertness, speaking rate, pitch, and time stretching, Gemini audio transcription via OpenRouter, Cartesia voice recasting and blind auditions, broadcast reference voice cloning, auditioning non-reproducible TTS voices, deriving timing and pause constants from reference audio, streaming WAV placeholder header normalization, audio asset provenance verification via cross-correlation, and pause splicing without resynthesis."
+---
 
 # Probe whether a TTS parameter is honored, inert, or a time stretch
 

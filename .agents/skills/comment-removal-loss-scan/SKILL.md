@@ -1,6 +1,6 @@
 ---
 name: comment-removal-loss-scan
-description: "Use after any bulk comment removal or comment-to-doc relocation (by you or subagents) to prove no code statement, test assertion, or reference token was lost with a comment."
+description: "Use after any bulk comment removal or comment-to-doc relocation (by the lead agent or subagents) to prove no code statement, test assertion, or reference token was lost with a comment."
 ---
 
 # Comment removal loss scan

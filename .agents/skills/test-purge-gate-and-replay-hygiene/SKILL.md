@@ -1,6 +1,6 @@
 ---
 name: test-purge-gate-and-replay-hygiene
-description: Use when a wave of workers adds or removes Go test assertions and you must prove novelty with fault replays and clear every repo gate before committing.
+description: Use when a wave of workers adds or removes Go test assertions and the lead agent must prove novelty with fault replays and clear every repo gate before committing.
 ---
 
 # Test-purge gate and replay hygiene
