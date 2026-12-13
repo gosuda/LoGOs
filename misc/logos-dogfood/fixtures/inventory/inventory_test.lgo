@@ -1,0 +1,256 @@
+package inventory
+
+import (
+	"errors"
+	"maps"
+	"math"
+	"slices"
+	"testing"
+)
+
+func testInventory(t *testing.T) Inventory {
+	t.Helper()
+	inv, err := New(map[string]int{"bolt": 0, "nut": 4})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return inv
+}
+
+func TestAvailableDistinguishesMissingFromZero(t *testing.T) {
+	inv := testInventory(t)
+	if inv.Available("bolt") == nil {
+		t.Fatal("stocked zero sku must be present")
+	}
+	if got := inv.Available("bolt") ?? -1; got != 0 {
+		t.Fatalf("present zero: got %d, want 0", got)
+	}
+	if got := inv.Available("nut") ?? -1; got != 4 {
+		t.Fatalf("present value: got %d, want 4", got)
+	}
+	if inv.Available("washer") != nil {
+		t.Fatal("missing sku must be none")
+	}
+	if got := inv.Available("washer") ?? -1; got != -1 {
+		t.Fatalf("missing sku fallback: got %d, want -1", got)
+	}
+}
+
+func TestNewValidationAndIsolation(t *testing.T) {
+	_, err := New(map[string]int{"nut": 4, "bolt": -1})
+	if !errors.Is(err, ErrNegativeStock) {
+		t.Fatalf("New negative stock: got %v, want %v", err, ErrNegativeStock)
+	}
+	source := map[string]int{"bolt": 0, "nut": 4}
+	inv, err := New(source)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	source["bolt"] = 99
+	source["phantom"] = 5
+	if got := inv.Available("bolt") ?? -1; got != 0 {
+		t.Fatalf("caller map mutation leaked: got %d, want 0", got)
+	}
+	if inv.Available("phantom") != nil {
+		t.Fatal("caller map insertion leaked")
+	}
+	snap := inv.Snapshot()
+	snap["nut"] = 0
+	if got := inv.Available("nut") ?? -1; got != 4 {
+		t.Fatalf("snapshot mutation leaked: got %d, want 4", got)
+	}
+}
+
+func TestReserveDrainsAndKeepsZeroPresent(t *testing.T) {
+	inv := testInventory(t)
+	got, err := inv.Reserve("nut", 3)
+	if err != nil {
+		t.Fatalf("Reserve(nut, 3): %v", err)
+	}
+	want := Reservation{SKU: "nut", Quantity: 3, Remaining: 1}
+	if got != want {
+		t.Fatalf("Reserve = %+v, want %+v", got, want)
+	}
+	drained, err := inv.Reserve("nut", 1)
+	if err != nil {
+		t.Fatalf("Reserve(nut, 1): %v", err)
+	}
+	if drained != (Reservation{SKU: "nut", Quantity: 1, Remaining: 0}) {
+		t.Fatalf("drain reserve = %+v", drained)
+	}
+	if inv.Available("nut") == nil || (inv.Available("nut") ?? -1) != 0 {
+		t.Fatalf("drained sku must stay present with zero, got %d", inv.Available("nut") ?? -1)
+	}
+	_, err = inv.Reserve("nut", 1)
+	if !errors.Is(err, ErrInsufficient) {
+		t.Fatalf("drained sku reserve: got %v, want %v", err, ErrInsufficient)
+	}
+}
+
+func TestRejectedReserveLeavesStockUnchanged(t *testing.T) {
+	inv := testInventory(t)
+	before := inv.Snapshot()
+	cases := []struct {
+		name string
+		sku  string
+		qty  int
+		want error
+	}{
+		{name: "zero stock is present but insufficient", sku: "bolt", qty: 1, want: ErrInsufficient},
+		{name: "request above stock", sku: "nut", qty: 5, want: ErrInsufficient},
+		{name: "missing sku", sku: "washer", qty: 1, want: ErrUnknownSKU},
+		{name: "zero quantity on stocked sku", sku: "nut", qty: 0, want: ErrInvalidQuantity},
+		{name: "zero quantity on zero-stock sku", sku: "bolt", qty: 0, want: ErrInvalidQuantity},
+		{name: "zero quantity on missing sku", sku: "washer", qty: 0, want: ErrInvalidQuantity},
+		{name: "negative quantity", sku: "nut", qty: -2, want: ErrInvalidQuantity},
+	}
+	for _, tc := range cases {
+		_, err := inv.Reserve(tc.sku, tc.qty)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if !maps.Equal(inv.Snapshot(), before) {
+			t.Fatalf("%s: stock mutated to %v, want %v", tc.name, inv.Snapshot(), before)
+		}
+	}
+	if inv.Available("washer") != nil {
+		t.Fatal("rejected reserve created missing sku")
+	}
+	if inv.Available("bolt") == nil || (inv.Available("bolt") ?? -1) != 0 {
+		t.Fatal("rejected reserve altered zero-stock sku")
+	}
+}
+
+func TestReserveBatchRejectionsDoNotMutate(t *testing.T) {
+	inv := testInventory(t)
+	before := inv.Snapshot()
+	cases := []struct {
+		name  string
+		lines []Line
+		want  error
+	}{
+		{
+			name:  "unknown sku after valid line",
+			lines: []Line{{SKU: "nut", Quantity: 2}, {SKU: "washer", Quantity: 1}},
+			want:  ErrUnknownSKU,
+		},
+		{
+			name:  "zero-stock sku after valid line",
+			lines: []Line{{SKU: "nut", Quantity: 2}, {SKU: "bolt", Quantity: 1}},
+			want:  ErrInsufficient,
+		},
+		{
+			name:  "duplicate sku exceeds combined stock",
+			lines: []Line{{SKU: "nut", Quantity: 3}, {SKU: "nut", Quantity: 2}},
+			want:  ErrInsufficient,
+		},
+		{
+			name:  "non-positive quantity after valid line",
+			lines: []Line{{SKU: "nut", Quantity: 2}, {SKU: "nut", Quantity: 0}},
+			want:  ErrInvalidQuantity,
+		},
+	}
+	for _, tc := range cases {
+		_, err := inv.ReserveBatch(tc.lines)
+		if !errors.Is(err, tc.want) {
+			t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+		}
+		if !maps.Equal(inv.Snapshot(), before) {
+			t.Fatalf("%s: stock mutated to %v, want %v", tc.name, inv.Snapshot(), before)
+		}
+	}
+	if inv.Available("washer") != nil {
+		t.Fatal("rejected batch created missing sku")
+	}
+}
+
+func TestReserveBatchSuccessAndEmpty(t *testing.T) {
+	inv := testInventory(t)
+	emptyRes, err := inv.ReserveBatch(nil)
+	if err != nil {
+		t.Fatalf("ReserveBatch(nil): %v", err)
+	}
+	if len(emptyRes) != 0 {
+		t.Fatalf("ReserveBatch(nil) len = %d, want 0", len(emptyRes))
+	}
+	lines := []Line{{SKU: "nut", Quantity: 2}, {SKU: "nut", Quantity: 2}}
+	got, err := inv.ReserveBatch(lines)
+	if err != nil {
+		t.Fatalf("ReserveBatch: %v", err)
+	}
+	want := []Reservation{
+		{SKU: "nut", Quantity: 2, Remaining: 2},
+		{SKU: "nut", Quantity: 2, Remaining: 0},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("ReserveBatch = %+v, want %+v", got, want)
+	}
+	if inv.Available("nut") == nil || (inv.Available("nut") ?? -1) != 0 {
+		t.Fatalf("drained sku after batch must stay present with zero, got %d", inv.Available("nut") ?? -1)
+	}
+}
+
+func TestRestockAndOverflow(t *testing.T) {
+	inv := testInventory(t)
+	before := inv.Snapshot()
+	_, err := inv.Restock("washer", 0)
+	if !errors.Is(err, ErrInvalidQuantity) {
+		t.Fatalf("Restock zero: got %v, want %v", err, ErrInvalidQuantity)
+	}
+	_, err = inv.Restock("bolt", -1)
+	if !errors.Is(err, ErrInvalidQuantity) {
+		t.Fatalf("Restock negative: got %v, want %v", err, ErrInvalidQuantity)
+	}
+	if !maps.Equal(inv.Snapshot(), before) {
+		t.Fatalf("rejected restock mutated stock: got %v, want %v", inv.Snapshot(), before)
+	}
+	next, err := inv.Restock("bolt", 3)
+	if err != nil {
+		t.Fatalf("Restock(bolt, 3): %v", err)
+	}
+	if next != 3 {
+		t.Fatalf("Restock(bolt, 3) = %d, want 3", next)
+	}
+	added, err := inv.Restock("washer", 5)
+	if err != nil {
+		t.Fatalf("Restock(washer, 5): %v", err)
+	}
+	if added != 5 {
+		t.Fatalf("Restock(washer, 5) = %d, want 5", added)
+	}
+	capped, err := New(map[string]int{"cap": math.MaxInt})
+	if err != nil {
+		t.Fatalf("New(cap): %v", err)
+	}
+	_, err = capped.Restock("cap", 1)
+	if !errors.Is(err, ErrOverflow) {
+		t.Fatalf("Restock overflow: got %v, want %v", err, ErrOverflow)
+	}
+	if got := capped.Available("cap") ?? -1; got != math.MaxInt {
+		t.Fatalf("overflow restock mutated stock: got %d", got)
+	}
+}
+
+func TestZeroValueInventory(t *testing.T) {
+	var inv Inventory
+	if inv.Available("nut") != nil {
+		t.Fatal("zero inventory must report absent")
+	}
+	_, err := inv.Reserve("nut", 1)
+	if !errors.Is(err, ErrUnknownSKU) {
+		t.Fatalf("zero inventory reserve: got %v, want %v", err, ErrUnknownSKU)
+	}
+	if len(inv.Snapshot()) != 0 {
+		t.Fatalf("zero inventory snapshot: got %v, want empty", inv.Snapshot())
+	}
+	n, err := inv.Restock("nut", 2)
+	if err != nil {
+		t.Fatalf("zero inventory restock: %v", err)
+	}
+	if n != 2 {
+		t.Fatalf("zero inventory restock = %d, want 2", n)
+	}
+	if got := inv.Available("nut") ?? -1; got != 2 {
+		t.Fatalf("available after restock: got %d, want 2", got)
+	}
+}

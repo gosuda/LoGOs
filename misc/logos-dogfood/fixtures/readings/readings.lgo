@@ -1,0 +1,44 @@
+package readings
+
+type Reading struct {
+	Sensor string
+	Tick   int
+	Value  float64
+}
+
+type Summary struct {
+	Count int
+	Min   float64
+	Max   float64
+	Mean  float64
+}
+
+func Values(rs []Reading) []float64 {
+	return rs.map(r => r.Value)
+}
+
+func ForSensor(rs []Reading, sensor string) []Reading {
+	return rs.filter(r => r.Sensor == sensor)
+}
+
+func Summarize(rs []Reading) Summary? {
+	if len(rs) == 0 {
+		return nil
+	}
+	vals := Values(rs)
+	sorted := vals.sortBy(v => v)
+	return Summary{
+		Count: len(vals),
+		Min:   sorted.first() ?? 0,
+		Max:   sorted.last() ?? 0,
+		Mean:  vals.sum() / float64(len(vals)),
+	}
+}
+
+func CountAbove(rs []Reading, limit float64) int {
+	return rs.count(r => r.Value > limit)
+}
+
+func Latest(rs []Reading) Reading? {
+	return rs.sortBy(r => r.Tick).last()
+}

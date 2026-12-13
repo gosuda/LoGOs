@@ -1,0 +1,168 @@
+package records
+
+import (
+	"errors"
+	"math"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func TestRoundTripStream(t *testing.T) {
+	want := []Record{
+		{Kind: "metric", ID: "cpu-0", Seq: 0, Metric: 0, Active: false},
+		{Kind: "event", ID: "node_42", Seq: math.MaxUint64, Metric: math.MinInt64, Active: true},
+		{Kind: "gauge", ID: "mem.rss", Seq: 99, Metric: math.MaxInt64, Active: true},
+	}
+
+	wire, err := FormatStream(want)
+	if err != nil {
+		t.Fatalf("FormatStream failed: %v", err)
+	}
+
+	got, err := ParseStream(wire)
+	if err != nil {
+		t.Fatalf("ParseStream failed: %v", err)
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("record %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestParseStreamSkipsCommentsAndCRLF(t *testing.T) {
+	input := "# header comment\r\n\r\nmetric|a1|7|-42|true\r\n  # indented comment\n\nevent|b2|8|100|false\n"
+	got, err := ParseStream(input)
+	if err != nil {
+		t.Fatalf("ParseStream failed: %v", err)
+	}
+	if len(got) != 2 {
+		t.Fatalf("len(got) = %d, want 2", len(got))
+	}
+	if got[0] != (Record{Kind: "metric", ID: "a1", Seq: 7, Metric: -42, Active: true}) {
+		t.Fatalf("got[0] = %+v", got[0])
+	}
+	if got[1] != (Record{Kind: "event", ID: "b2", Seq: 8, Metric: 100, Active: false}) {
+		t.Fatalf("got[1] = %+v", got[1])
+	}
+}
+
+func TestParseStreamErrorsWithContext(t *testing.T) {
+	cases := []struct {
+		name      string
+		input     string
+		wantLine  int
+		wantField string
+		wantErr   error
+	}{
+		{name: "bad field count on line 3", input: "# comment\nmetric|a1|1|2|true\nmetric|only-two\n", wantLine: 3, wantField: "record", wantErr: ErrBadFieldCount},
+		{name: "invalid uint syntax on line 2", input: "metric|a1|1|2|true\nmetric|a2|-5|2|true\n", wantLine: 2, wantField: "seq", wantErr: strconv.ErrSyntax},
+		{name: "int overflow on line 2", input: "\nmetric|a2|1|99999999999999999999999|true\n", wantLine: 2, wantField: "metric", wantErr: strconv.ErrRange},
+		{name: "invalid bool on line 1", input: "metric|a1|1|2|maybe\n", wantLine: 1, wantField: "active", wantErr: strconv.ErrSyntax},
+		{name: "invalid token whitespace on line 2", input: "# hdr\nmetric|bad id|1|2|true\n", wantLine: 2, wantField: "id", wantErr: ErrInvalidToken},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseStream(tc.input)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			pe, ok := errors.AsType[*ParseError](err)
+			if !ok {
+				t.Fatalf("expected *ParseError, got %T: %v", err, err)
+			}
+			if pe.Line != tc.wantLine || pe.Field != tc.wantField {
+				t.Fatalf("got line=%d field=%q, want line=%d field=%q", pe.Line, pe.Field, tc.wantLine, tc.wantField)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("errors.Is(%v, %v) = false", err, tc.wantErr)
+			}
+			prefix := $"line {tc.wantLine}: {tc.wantField}:"
+			if !strings.HasPrefix(err.Error(), prefix) {
+				t.Fatalf("error %q missing prefix %q", err.Error(), prefix)
+			}
+		})
+	}
+}
+
+func TestFormatRejectsDelimiterAndEmptyTokens(t *testing.T) {
+	bad := []Record{
+		{Kind: "", ID: "x", Seq: 1, Metric: 0, Active: true},
+		{Kind: "bad|kind", ID: "x", Seq: 1, Metric: 0, Active: true},
+		{Kind: "ok", ID: "line\nbreak", Seq: 1, Metric: 0, Active: false},
+	}
+	for i, r := range bad {
+		_, err := FormatLine(r)
+		if !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("case %d: got err=%v, want ErrInvalidToken", i, err)
+		}
+	}
+}
+
+func TestKindRejectsCommentForms(t *testing.T) {
+	kinds := []string{
+		"#alarm",
+		"#",
+		" #alarm",
+		"\t#alarm",
+		"\u00a0#alarm",
+		"\u2003#alarm",
+	}
+	for _, kind := range kinds {
+		_, err := FormatLine(Record{Kind: kind, ID: "x", Seq: 1, Metric: 2, Active: true})
+		if !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("FormatLine kind %q: got err=%v, want ErrInvalidToken", kind, err)
+		}
+		pe, ok := errors.AsType[*ParseError](err)
+		if !ok {
+			t.Fatalf("FormatLine kind %q: expected *ParseError, got %T: %v", kind, err, err)
+		}
+		if pe.Field != "kind" {
+			t.Fatalf("FormatLine kind %q: got field=%q, want %q", kind, pe.Field, "kind")
+		}
+
+		_, err = ParseLine(kind + "|x|1|2|true")
+		if !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("ParseLine kind %q: got err=%v, want ErrInvalidToken", kind, err)
+		}
+		pe, ok = errors.AsType[*ParseError](err)
+		if !ok {
+			t.Fatalf("ParseLine kind %q: expected *ParseError, got %T: %v", kind, err, err)
+		}
+		if pe.Field != "kind" {
+			t.Fatalf("ParseLine kind %q: got field=%q, want %q", kind, pe.Field, "kind")
+		}
+	}
+}
+
+func TestHashInIDAndKindSuffixRoundTrip(t *testing.T) {
+	want := []Record{
+		{Kind: "metric", ID: "#cpu-0", Seq: 1, Metric: 2, Active: true},
+		{Kind: "a#b", ID: "x#y", Seq: 2, Metric: 3, Active: false},
+	}
+
+	wire, err := FormatStream(want)
+	if err != nil {
+		t.Fatalf("FormatStream failed: %v", err)
+	}
+
+	got, err := ParseStream(wire)
+	if err != nil {
+		t.Fatalf("ParseStream failed: %v", err)
+	}
+
+	if len(got) != len(want) {
+		t.Fatalf("len(got) = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("record %d = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}

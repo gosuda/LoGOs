@@ -1,0 +1,202 @@
+package tariffs
+
+import (
+	"errors"
+	"math"
+)
+
+const (
+	metersPerKm   int64 = 1000
+	secondsPerMin int64 = 60
+)
+
+var (
+	ErrNilTariff        = errors.New("tariffs: nil tariff")
+	ErrInvalidRide      = errors.New("tariffs: negative ride measurement")
+	ErrInvalidTariff    = errors.New("tariffs: invalid tariff parameters")
+	ErrDistanceExceeded = errors.New("tariffs: ride exceeds flat zone distance limit")
+	ErrFareOverflow     = errors.New("tariffs: fare calculation overflows int64")
+	ErrNoEligibleTariff = errors.New("tariffs: no eligible tariff for ride")
+)
+
+type Ride struct {
+	DistanceMeters  int64
+	DurationSeconds int64
+}
+
+type FlatZone struct {
+	FareCents int64
+	MaxMeters int64
+}
+
+type Metered struct {
+	BaseCents      int64
+	PerKmCents     int64
+	PerMinuteCents int64
+	MinimumCents   int64
+}
+
+type Tiered struct {
+	BaseCents        int64
+	ThresholdKm      int64
+	FirstPerKmCents  int64
+	BeyondPerKmCents int64
+}
+
+type CommuterPass struct {
+	IncludedMeters        int64
+	IncludedSeconds       int64
+	OveragePerKmCents     int64
+	OveragePerMinuteCents int64
+	CapCents              int64
+}
+
+type Tariff interface {
+	FlatZone | Metered | Tiered | CommuterPass
+}
+
+type Quote struct {
+	Tariff    Tariff
+	Kind      string
+	FareCents int64
+}
+
+func Kind(tariff Tariff) string {
+	return switch tariff.(type) {
+	case FlatZone => "flat_zone"
+	case Metered => "metered"
+	case Tiered => "tiered"
+	case CommuterPass => "commuter_pass"
+	case nil => "none"
+	}
+}
+
+func Price(ride Ride, tariff Tariff) (int64, error) {
+	validateRide(ride)?
+	switch t := tariff.(type) {
+	case FlatZone:
+		return priceFlatZone(ride, t)
+	case Metered:
+		return priceMetered(ride, t)
+	case Tiered:
+		return priceTiered(ride, t)
+	case CommuterPass:
+		return priceCommuterPass(ride, t)
+	case nil:
+		return 0, ErrNilTariff
+	}
+}
+
+func BestFare(ride Ride, offers []Tariff) (Quote, error) {
+	validateRide(ride)?
+	if len(offers) == 0 {
+		return Quote{}, ErrNoEligibleTariff
+	}
+	var bestTariff Tariff
+	var bestCents int64
+	found := false
+	for _, offer := range offers {
+		cents, err := Price(ride, offer)
+		if errors.Is(err, ErrDistanceExceeded) {
+			continue
+		}
+		if err != nil {
+			return Quote{}, err
+		}
+		if !found || cents < bestCents {
+			bestTariff = offer
+			bestCents = cents
+			found = true
+		}
+	}
+	if !found {
+		return Quote{}, ErrNoEligibleTariff
+	}
+	return Quote{
+		Tariff:    bestTariff,
+		Kind:      Kind(bestTariff),
+		FareCents: bestCents,
+	}, nil
+}
+
+func validateRide(ride Ride) error {
+	if ride.DistanceMeters < 0 || ride.DurationSeconds < 0 {
+		return ErrInvalidRide
+	}
+	return nil
+}
+
+func priceFlatZone(ride Ride, t FlatZone) (int64, error) {
+	if t.FareCents < 0 || t.MaxMeters <= 0 {
+		return 0, ErrInvalidTariff
+	}
+	if ride.DistanceMeters > t.MaxMeters {
+		return 0, ErrDistanceExceeded
+	}
+	return t.FareCents, nil
+}
+
+func priceMetered(ride Ride, t Metered) (int64, error) {
+	if t.BaseCents < 0 || t.PerKmCents < 0 || t.PerMinuteCents < 0 || t.MinimumCents < 0 {
+		return 0, ErrInvalidTariff
+	}
+	billableKm := ceilDiv(ride.DistanceMeters, metersPerKm)
+	billableMin := ceilDiv(ride.DurationSeconds, secondsPerMin)
+	distCharge := checkedMul(billableKm, t.PerKmCents)?
+	timeCharge := checkedMul(billableMin, t.PerMinuteCents)?
+	subtotal := checkedAdd(t.BaseCents, distCharge)?
+	total := checkedAdd(subtotal, timeCharge)?
+	return max(total, t.MinimumCents), nil
+}
+
+func priceTiered(ride Ride, t Tiered) (int64, error) {
+	if t.BaseCents < 0 || t.ThresholdKm <= 0 || t.FirstPerKmCents < 0 || t.BeyondPerKmCents < 0 {
+		return 0, ErrInvalidTariff
+	}
+	billableKm := ceilDiv(ride.DistanceMeters, metersPerKm)
+	firstKm := min(billableKm, t.ThresholdKm)
+	beyondKm := billableKm - firstKm
+	firstCharge := checkedMul(firstKm, t.FirstPerKmCents)?
+	beyondCharge := checkedMul(beyondKm, t.BeyondPerKmCents)?
+	subtotal := checkedAdd(t.BaseCents, firstCharge)?
+	return checkedAdd(subtotal, beyondCharge)
+}
+
+func priceCommuterPass(ride Ride, t CommuterPass) (int64, error) {
+	if t.IncludedMeters < 0 || t.IncludedSeconds < 0 ||
+		t.OveragePerKmCents < 0 || t.OveragePerMinuteCents < 0 || t.CapCents < 0 {
+		return 0, ErrInvalidTariff
+	}
+	excessMeters := max(ride.DistanceMeters-t.IncludedMeters, int64(0))
+	excessSeconds := max(ride.DurationSeconds-t.IncludedSeconds, int64(0))
+	overKm := ceilDiv(excessMeters, metersPerKm)
+	overMin := ceilDiv(excessSeconds, secondsPerMin)
+	distCharge := checkedMul(overKm, t.OveragePerKmCents)?
+	timeCharge := checkedMul(overMin, t.OveragePerMinuteCents)?
+	raw := checkedAdd(distCharge, timeCharge)?
+	return min(raw, t.CapCents), nil
+}
+
+func ceilDiv(n, d int64) int64 {
+	if n == 0 {
+		return 0
+	}
+	return (n-1)/d + 1
+}
+
+func checkedAdd(a, b int64) (int64, error) {
+	if a > math.MaxInt64-b {
+		return 0, ErrFareOverflow
+	}
+	return a + b, nil
+}
+
+func checkedMul(a, b int64) (int64, error) {
+	if a == 0 || b == 0 {
+		return 0, nil
+	}
+	if a > math.MaxInt64/b {
+		return 0, ErrFareOverflow
+	}
+	return a * b, nil
+}

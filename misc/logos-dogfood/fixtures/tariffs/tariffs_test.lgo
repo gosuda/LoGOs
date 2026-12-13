@@ -1,0 +1,307 @@
+package tariffs_test
+
+import (
+	"errors"
+	"math"
+	"testing"
+
+	"example.com/logos-dogfood/tariffs"
+)
+
+type priceCase struct {
+	name   string
+	ride   tariffs.Ride
+	tariff tariffs.Tariff
+	want   int64
+}
+
+type priceErrorCase struct {
+	name    string
+	ride    tariffs.Ride
+	tariff  tariffs.Tariff
+	wantErr error
+}
+
+func runPriceCases(t *testing.T, cases []priceCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tariffs.Price(tc.ride, tc.tariff)
+			if err != nil {
+				t.Fatalf("Price(%+v, %T) unexpected error: %v", tc.ride, tc.tariff, err)
+			}
+			if got != tc.want {
+				t.Fatalf("Price(%+v, %T) = %d, want %d", tc.ride, tc.tariff, got, tc.want)
+			}
+		})
+	}
+}
+
+func runPriceErrorCases(t *testing.T, cases []priceErrorCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tariffs.Price(tc.ride, tc.tariff)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Price(%+v, %T) error = %v, want %v", tc.ride, tc.tariff, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestKind(t *testing.T) {
+	cases := []struct {
+		name   string
+		tariff tariffs.Tariff
+		want   string
+	}{
+		{"flat_zone", tariffs.FlatZone{FareCents: 1200, MaxMeters: 5000}, "flat_zone"},
+		{"metered", tariffs.Metered{BaseCents: 300, PerKmCents: 150}, "metered"},
+		{"tiered", tariffs.Tiered{BaseCents: 200, ThresholdKm: 3}, "tiered"},
+		{"commuter_pass", tariffs.CommuterPass{IncludedMeters: 3000, CapCents: 1000}, "commuter_pass"},
+		{"nil", nil, "none"},
+	}
+	for _, tc := range cases {
+		if got := tariffs.Kind(tc.tariff); got != tc.want {
+			t.Errorf("%s: Kind(%T) = %q, want %q", tc.name, tc.tariff, got, tc.want)
+		}
+	}
+}
+
+func TestFlatZoneBoundaries(t *testing.T) {
+	zone := tariffs.FlatZone{FareCents: 1500, MaxMeters: 5000}
+	runPriceCases(t, []priceCase{
+		{"zero_distance", tariffs.Ride{DistanceMeters: 0, DurationSeconds: 0}, zone, 1500},
+		{"one_meter_below_limit", tariffs.Ride{DistanceMeters: 4999, DurationSeconds: 900}, zone, 1500},
+		{"exact_limit", tariffs.Ride{DistanceMeters: 5000, DurationSeconds: 1800}, zone, 1500},
+		{"zero_fare_zone", tariffs.Ride{DistanceMeters: 500, DurationSeconds: 60}, tariffs.FlatZone{FareCents: 0, MaxMeters: 500}, 0},
+		{"max_int64_limit", tariffs.Ride{DistanceMeters: math.MaxInt64, DurationSeconds: 0}, tariffs.FlatZone{FareCents: 2500, MaxMeters: math.MaxInt64}, 2500},
+	})
+	runPriceErrorCases(t, []priceErrorCase{
+		{"one_meter_over_limit", tariffs.Ride{DistanceMeters: 5001, DurationSeconds: 300}, zone, tariffs.ErrDistanceExceeded},
+		{"zero_max_meters", tariffs.Ride{DistanceMeters: 0, DurationSeconds: 0}, tariffs.FlatZone{FareCents: 1000, MaxMeters: 0}, tariffs.ErrInvalidTariff},
+		{"negative_max_meters", tariffs.Ride{DistanceMeters: 0, DurationSeconds: 0}, tariffs.FlatZone{FareCents: 1000, MaxMeters: -1}, tariffs.ErrInvalidTariff},
+		{"negative_fare", tariffs.Ride{DistanceMeters: 100, DurationSeconds: 10}, tariffs.FlatZone{FareCents: -1, MaxMeters: 1000}, tariffs.ErrInvalidTariff},
+	})
+}
+
+func TestMeteredBoundaries(t *testing.T) {
+	plan := tariffs.Metered{
+		BaseCents:      300,
+		PerKmCents:     200,
+		PerMinuteCents: 50,
+		MinimumCents:   600,
+	}
+	runPriceCases(t, []priceCase{
+		{"zero_ride_hits_minimum", tariffs.Ride{DistanceMeters: 0, DurationSeconds: 0}, plan, 600},
+		{"one_meter_one_second_hits_minimum", tariffs.Ride{DistanceMeters: 1, DurationSeconds: 1}, plan, 600},
+		{"exact_km_exact_min_below_minimum", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, plan, 600},
+		{"exact_minimum_equality", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 61}, plan, 600},
+		{"one_meter_past_km_above_minimum", tariffs.Ride{DistanceMeters: 1001, DurationSeconds: 0}, plan, 700},
+		{"one_second_past_min_above_minimum", tariffs.Ride{DistanceMeters: 1001, DurationSeconds: 61}, plan, 800},
+		{"exact_999m_is_one_km", tariffs.Ride{DistanceMeters: 999, DurationSeconds: 121}, plan, 650},
+		{"max_int64_distance_zero_rate_no_ceildiv_overflow", tariffs.Ride{DistanceMeters: math.MaxInt64, DurationSeconds: 0}, tariffs.Metered{BaseCents: 400, PerKmCents: 0, PerMinuteCents: 0, MinimumCents: 400}, 400},
+	})
+	runPriceErrorCases(t, []priceErrorCase{
+		{"mul_overflow", tariffs.Ride{DistanceMeters: math.MaxInt64, DurationSeconds: 0}, tariffs.Metered{PerKmCents: 2000}, tariffs.ErrFareOverflow},
+		{"add_overflow", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 0}, tariffs.Metered{BaseCents: math.MaxInt64, PerKmCents: 1}, tariffs.ErrFareOverflow},
+		{"negative_base", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, tariffs.Metered{BaseCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_per_km", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, tariffs.Metered{PerKmCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_per_min", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, tariffs.Metered{PerMinuteCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_minimum", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, tariffs.Metered{MinimumCents: -1}, tariffs.ErrInvalidTariff},
+	})
+}
+
+func TestTieredBoundaries(t *testing.T) {
+	discount := tariffs.Tiered{
+		BaseCents:        250,
+		ThresholdKm:      5,
+		FirstPerKmCents:  200,
+		BeyondPerKmCents: 120,
+	}
+	surcharge := tariffs.Tiered{
+		BaseCents:        100,
+		ThresholdKm:      1,
+		FirstPerKmCents:  100,
+		BeyondPerKmCents: 300,
+	}
+	runPriceCases(t, []priceCase{
+		{"zero_distance", tariffs.Ride{DistanceMeters: 0, DurationSeconds: 120}, discount, 250},
+		{"below_threshold", tariffs.Ride{DistanceMeters: 4001, DurationSeconds: 300}, discount, 1250},
+		{"exact_threshold", tariffs.Ride{DistanceMeters: 5000, DurationSeconds: 300}, discount, 1250},
+		{"one_meter_over_threshold_discount", tariffs.Ride{DistanceMeters: 5001, DurationSeconds: 300}, discount, 1370},
+		{"exact_two_km_over_threshold", tariffs.Ride{DistanceMeters: 7000, DurationSeconds: 300}, discount, 1490},
+		{"single_km_threshold_at_limit", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 0}, surcharge, 200},
+		{"single_km_threshold_over_limit", tariffs.Ride{DistanceMeters: 1001, DurationSeconds: 0}, surcharge, 500},
+	})
+	runPriceErrorCases(t, []priceErrorCase{
+		{"zero_threshold", tariffs.Ride{DistanceMeters: 1000}, tariffs.Tiered{ThresholdKm: 0}, tariffs.ErrInvalidTariff},
+		{"negative_threshold", tariffs.Ride{DistanceMeters: 1000}, tariffs.Tiered{ThresholdKm: -2}, tariffs.ErrInvalidTariff},
+		{"negative_first_rate", tariffs.Ride{DistanceMeters: 1000}, tariffs.Tiered{ThresholdKm: 2, FirstPerKmCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_beyond_rate", tariffs.Ride{DistanceMeters: 1000}, tariffs.Tiered{ThresholdKm: 2, BeyondPerKmCents: -1}, tariffs.ErrInvalidTariff},
+		{"beyond_tier_overflow", tariffs.Ride{DistanceMeters: math.MaxInt64}, tariffs.Tiered{ThresholdKm: 1, BeyondPerKmCents: 2000}, tariffs.ErrFareOverflow},
+	})
+}
+
+func TestCommuterPassBoundaries(t *testing.T) {
+	pass := tariffs.CommuterPass{
+		IncludedMeters:        3000,
+		IncludedSeconds:       600,
+		OveragePerKmCents:     180,
+		OveragePerMinuteCents: 40,
+		CapCents:              520,
+	}
+	runPriceCases(t, []priceCase{
+		{"inside_allowance", tariffs.Ride{DistanceMeters: 2500, DurationSeconds: 500}, pass, 0},
+		{"exact_allowance_boundary", tariffs.Ride{DistanceMeters: 3000, DurationSeconds: 600}, pass, 0},
+		{"one_meter_over_distance", tariffs.Ride{DistanceMeters: 3001, DurationSeconds: 600}, pass, 180},
+		{"exact_km_over_distance", tariffs.Ride{DistanceMeters: 4000, DurationSeconds: 600}, pass, 180},
+		{"one_meter_past_extra_km", tariffs.Ride{DistanceMeters: 4001, DurationSeconds: 600}, pass, 360},
+		{"one_second_over_duration", tariffs.Ride{DistanceMeters: 3000, DurationSeconds: 601}, pass, 40},
+		{"exact_minute_over_duration", tariffs.Ride{DistanceMeters: 3000, DurationSeconds: 660}, pass, 40},
+		{"one_second_past_extra_minute", tariffs.Ride{DistanceMeters: 3000, DurationSeconds: 661}, pass, 80},
+		{"below_cap", tariffs.Ride{DistanceMeters: 5000, DurationSeconds: 720}, pass, 440},
+		{"exact_cap", tariffs.Ride{DistanceMeters: 5000, DurationSeconds: 781}, pass, 520},
+		{"above_cap_clamped", tariffs.Ride{DistanceMeters: 5000, DurationSeconds: 841}, pass, 520},
+		{"zero_cap_all_inclusive", tariffs.Ride{DistanceMeters: 9000, DurationSeconds: 1200}, tariffs.CommuterPass{OveragePerKmCents: 100, CapCents: 0}, 0},
+	})
+	runPriceErrorCases(t, []priceErrorCase{
+		{"negative_included_meters", tariffs.Ride{}, tariffs.CommuterPass{IncludedMeters: -1}, tariffs.ErrInvalidTariff},
+		{"negative_included_seconds", tariffs.Ride{}, tariffs.CommuterPass{IncludedSeconds: -1}, tariffs.ErrInvalidTariff},
+		{"negative_overage_km", tariffs.Ride{}, tariffs.CommuterPass{OveragePerKmCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_overage_min", tariffs.Ride{}, tariffs.CommuterPass{OveragePerMinuteCents: -1}, tariffs.ErrInvalidTariff},
+		{"negative_cap", tariffs.Ride{}, tariffs.CommuterPass{CapCents: -1}, tariffs.ErrInvalidTariff},
+		{"overage_overflow", tariffs.Ride{DistanceMeters: math.MaxInt64}, tariffs.CommuterPass{OveragePerKmCents: 2000, CapCents: 500}, tariffs.ErrFareOverflow},
+	})
+}
+
+func TestRideAndNilTariffRejections(t *testing.T) {
+	validPlan := tariffs.FlatZone{FareCents: 500, MaxMeters: 2000}
+	runPriceErrorCases(t, []priceErrorCase{
+		{"nil_tariff", tariffs.Ride{DistanceMeters: 1000, DurationSeconds: 60}, nil, tariffs.ErrNilTariff},
+		{"negative_distance", tariffs.Ride{DistanceMeters: -1, DurationSeconds: 0}, validPlan, tariffs.ErrInvalidRide},
+		{"negative_duration", tariffs.Ride{DistanceMeters: 0, DurationSeconds: -1}, validPlan, tariffs.ErrInvalidRide},
+		{"both_negative", tariffs.Ride{DistanceMeters: -10, DurationSeconds: -5}, nil, tariffs.ErrInvalidRide},
+	})
+}
+
+func TestBestFare(t *testing.T) {
+	offers := []tariffs.Tariff{
+		tariffs.FlatZone{FareCents: 900, MaxMeters: 4000},
+		tariffs.Metered{BaseCents: 300, PerKmCents: 200, PerMinuteCents: 40, MinimumCents: 500},
+		tariffs.Tiered{BaseCents: 200, ThresholdKm: 3, FirstPerKmCents: 250, BeyondPerKmCents: 100},
+		tariffs.CommuterPass{IncludedMeters: 2000, IncludedSeconds: 300, OveragePerKmCents: 150, OveragePerMinuteCents: 30, CapCents: 1200},
+	}
+
+	shortQuote, err := tariffs.BestFare(tariffs.Ride{DistanceMeters: 2000, DurationSeconds: 300}, offers)
+	if err != nil {
+		t.Fatalf("BestFare short ride unexpected error: %v", err)
+	}
+	if shortQuote.Kind != "commuter_pass" || shortQuote.FareCents != 0 {
+		t.Fatalf("short ride got (%s, %d), want (commuter_pass, 0)", shortQuote.Kind, shortQuote.FareCents)
+	}
+
+	longQuote, err := tariffs.BestFare(tariffs.Ride{DistanceMeters: 10000, DurationSeconds: 900}, offers)
+	if err != nil {
+		t.Fatalf("BestFare long ride unexpected error: %v", err)
+	}
+	if longQuote.Kind != "commuter_pass" || longQuote.FareCents != 1200 {
+		t.Fatalf("long ride got (%s, %d), want (commuter_pass, 1200)", longQuote.Kind, longQuote.FareCents)
+	}
+
+	noPassQuote, err := tariffs.BestFare(tariffs.Ride{DistanceMeters: 10000, DurationSeconds: 900}, offers[:3])
+	if err != nil {
+		t.Fatalf("BestFare skips exceeded flat zone: %v", err)
+	}
+	if noPassQuote.Kind != "tiered" || noPassQuote.FareCents != 1650 {
+		t.Fatalf("without pass got (%s, %d), want (tiered, 1650)", noPassQuote.Kind, noPassQuote.FareCents)
+	}
+
+	tieOffers := []tariffs.Tariff{
+		tariffs.FlatZone{FareCents: 1000, MaxMeters: 5000},
+		tariffs.Metered{BaseCents: 1000, PerKmCents: 0, PerMinuteCents: 0, MinimumCents: 1000},
+	}
+	tieQuote, err := tariffs.BestFare(tariffs.Ride{DistanceMeters: 2000, DurationSeconds: 120}, tieOffers)
+	if err != nil {
+		t.Fatalf("BestFare tie unexpected error: %v", err)
+	}
+	if tieQuote.Kind != "flat_zone" || tieQuote.FareCents != 1000 || tieQuote.Tariff != tieOffers[0] {
+		t.Fatalf("tie broke to %+v, want first offer %+v", tieQuote, tieOffers[0])
+	}
+}
+
+func TestBestFareErrors(t *testing.T) {
+	ride := tariffs.Ride{DistanceMeters: 6000, DurationSeconds: 300}
+	cases := []struct {
+		name    string
+		ride    tariffs.Ride
+		offers  []tariffs.Tariff
+		wantErr error
+	}{
+		{"empty_offers", ride, nil, tariffs.ErrNoEligibleTariff},
+		{"all_exceed_flat_zone", ride, []tariffs.Tariff{tariffs.FlatZone{FareCents: 800, MaxMeters: 5000}}, tariffs.ErrNoEligibleTariff},
+		{"nil_offer_fails_fast", ride, []tariffs.Tariff{tariffs.Metered{BaseCents: 300}, nil}, tariffs.ErrNilTariff},
+		{"invalid_offer_fails_fast", ride, []tariffs.Tariff{tariffs.Tiered{ThresholdKm: 0}}, tariffs.ErrInvalidTariff},
+		{"invalid_ride_fails_fast", tariffs.Ride{DistanceMeters: -1}, []tariffs.Tariff{tariffs.Metered{BaseCents: 300}}, tariffs.ErrInvalidRide},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := tariffs.BestFare(tc.ride, tc.offers)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("BestFare error = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func checkMonotonicDistance(t *testing.T, plan tariffs.Tariff) {
+	t.Helper()
+	distances := []int64{0, 1, 999, 1000, 1001, 2999, 3000, 3001, 4999, 5000, 5001, 10000}
+	var prev int64
+	hasPrev := false
+	for _, d := range distances {
+		fare, err := tariffs.Price(tariffs.Ride{DistanceMeters: d, DurationSeconds: 300}, plan)
+		if errors.Is(err, tariffs.ErrDistanceExceeded) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s at %dm unexpected error: %v", tariffs.Kind(plan), d, err)
+		}
+		if hasPrev && fare < prev {
+			t.Fatalf("%s non-monotonic distance at %dm: %d < %d", tariffs.Kind(plan), d, fare, prev)
+		}
+		prev = fare
+		hasPrev = true
+	}
+}
+
+func checkMonotonicDuration(t *testing.T, plan tariffs.Tariff) {
+	t.Helper()
+	durations := []int64{0, 1, 59, 60, 61, 599, 600, 601, 1200}
+	var prev int64
+	hasPrev := false
+	for _, sec := range durations {
+		fare, err := tariffs.Price(tariffs.Ride{DistanceMeters: 2500, DurationSeconds: sec}, plan)
+		if err != nil {
+			t.Fatalf("%s at %ds unexpected error: %v", tariffs.Kind(plan), sec, err)
+		}
+		if hasPrev && fare < prev {
+			t.Fatalf("%s non-monotonic duration at %ds: %d < %d", tariffs.Kind(plan), sec, fare, prev)
+		}
+		prev = fare
+		hasPrev = true
+	}
+}
+
+func TestMonotonicityInvariant(t *testing.T) {
+	plans := []tariffs.Tariff{
+		tariffs.FlatZone{FareCents: 1200, MaxMeters: 5000},
+		tariffs.Metered{BaseCents: 300, PerKmCents: 180, PerMinuteCents: 45, MinimumCents: 600},
+		tariffs.Tiered{BaseCents: 200, ThresholdKm: 3, FirstPerKmCents: 220, BeyondPerKmCents: 110},
+		tariffs.CommuterPass{IncludedMeters: 3000, IncludedSeconds: 600, OveragePerKmCents: 150, OveragePerMinuteCents: 35, CapCents: 900},
+	}
+	for _, plan := range plans {
+		checkMonotonicDistance(t, plan)
+		checkMonotonicDuration(t, plan)
+	}
+}
