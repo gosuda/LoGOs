@@ -7,6 +7,7 @@ package logos
 import (
 	"go/token"
 	"iter"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -219,6 +220,31 @@ func privateDefaultHelperNames(typeName string) iter.Seq[string] {
 	}
 }
 
+func (pl *packageLower) privateDefaultHelperCandidates(pkg *types2.Package, typeName string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		base := facts.DefaultFactoryName(typeName, "_")
+		if !yield(base) {
+			return
+		}
+		state := &pl.defaults
+		names, ok := state.scopeNames[pkg]
+		if !ok {
+			names = pkg.Scope().Names()
+			if state.scopeNames == nil {
+				state.scopeNames = make(map[*types2.Package][]string)
+			}
+			state.scopeNames[pkg] = names
+		}
+		prefix := base + "__"
+		start, _ := slices.BinarySearch(names, prefix)
+		for _, name := range names[start:] {
+			if !strings.HasPrefix(name, prefix) || !yield(name) {
+				return
+			}
+		}
+	}
+}
+
 func (fl *fileLower) privateDefaultHelper(site *defaultSite, elem types2.Type) (helper, producer string) {
 	pos := site.pos
 	named, _ := elem.(*types2.Named)
@@ -261,12 +287,9 @@ func (fl *fileLower) checkedPrivateDefaultHelper(site *defaultSite, named *types
 		return fl.defaultSymbol(site, name, pkg)
 	}
 	args := named.TypeArgs()
-	for name := range privateDefaultHelperNames(named.Obj().Name()) {
+	for name := range fl.pkg.privateDefaultHelperCandidates(pkg, named.Obj().Name()) {
 		helper := generatedDefaultFunc(pkg, name)
 		if helper == nil {
-			if pkg.Scope().Lookup(name) == nil {
-				break
-			}
 			continue
 		}
 		sig := helper.Signature()

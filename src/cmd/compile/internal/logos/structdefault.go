@@ -19,6 +19,7 @@ import (
 type structDefaultState struct {
 	fields        map[defaultFieldKey]*types2.Var
 	helpers       map[*types2.Named]string
+	scopeNames    map[*types2.Package][]string
 	defCount      int
 	shadowNames   map[string][]*syntax.Name
 	structCount   int
@@ -251,9 +252,11 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 }
 
 // defaultFactoryPlan resolves each owner.field default pair in this package
-// to the emitted factory symbol. Colliding or already-declared names get a
-// deterministic suffix inside facts.FactoryNamePlan, so the factory always
-// exists under the same name that fact rows export.
+// to the emitted factory symbol, and each type with private defaults to its
+// helper symbol. A name that another generated name, a package-scope
+// declaration, or an import in any file already binds gets the next
+// deterministic suffix, so every factory and helper exists under the name
+// that fact rows export and importers find.
 func (pl *packageLower) defaultFactoryPlan() map[string]string {
 	if pl.factoryPlan != nil {
 		return pl.factoryPlan
@@ -281,7 +284,7 @@ func (pl *packageLower) defaultFactoryPlan() map[string]string {
 			continue
 		}
 		for symbol := range privateDefaultHelperNames(name) {
-			if used[symbol] || scope.Lookup(symbol) != nil {
+			if used[symbol] || scope.Lookup(symbol) != nil || facts.ImportBinds(pl.tpkg, symbol) {
 				continue
 			}
 			plan[name] = symbol

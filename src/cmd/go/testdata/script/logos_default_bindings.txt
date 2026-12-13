@@ -26,6 +26,7 @@ stdout '^17 0 41 17 0 52 17 11 3 17 13 3 4$'
 stdout '^17 5 63 17 5 3 6$'
 stdout '^17 5 3 17 0 17 0 74 17 19 9$'
 stdout '^29 8 29 0 29 8 29 0 11$'
+stdout '^hidden helper 41 named 41 settings 3$'
 cp stdout $WORK/private-native.txt
 logos eject -o $WORK/private-ejected
 cd $WORK/private-ejected
@@ -211,6 +212,41 @@ type GenericDerived[T any] GenericBase[T]
 func (g GenericBase[T]) Values() (int, int, bool) {
 	return g.hidden, g.Public, g.items != nil
 }
+-- private/shadow/shadow.lgo --
+package shadow
+
+type settings struct {
+	level int = 3
+	Name string = "shadow"
+}
+
+func Level() int {
+	return settings{}.level
+}
+-- private/producer/imports.lgo --
+package producer
+
+import (
+	. "example.com/privatedefault/shadow"
+	LogosDefault_settings_____2 "strings"
+)
+
+func ShadowLevel() int {
+	return Level() + len(LogosDefault_settings_____2.TrimSpace(" "))
+}
+-- private/producer/settings.lgo --
+package producer
+
+type settings struct {
+	level int = 41
+	Name string = "settings"
+}
+
+type Settings = settings
+
+func (s settings) Level() int {
+	return s.level
+}
 -- private/main.lgo --
 package main
 
@@ -245,6 +281,7 @@ func main() {
 	checkForeignEmptySpread(zero)
 	checkDerivedPrivateSpread(zero)
 	checkGenericDerivedSpread()
+	checkHiddenHelperNames()
 }
 
 type PublicOnly struct {
@@ -422,4 +459,10 @@ func checkGenericDerivedSpread() {
 	g3H, g3P, _ := producer.GenericBase[string](lgEmpty).Values()
 	g4H, g4P, _ := producer.GenericBase[string](*lgAddr).Values()
 	fmt.Println(g1H, g1P, g2H, g2P, g3H, g3P, g4H, g4P, spreadCalls)
+}
+
+func checkHiddenHelperNames() {
+	named := producer.Settings{Name: "named"}
+	empty := &producer.Settings{}
+	fmt.Println("hidden helper", named.Level(), named.Name, empty.Level(), empty.Name, producer.ShadowLevel())
 }
