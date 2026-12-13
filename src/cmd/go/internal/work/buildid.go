@@ -454,11 +454,17 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		a.buildID = actionID + buildIDSeparator + mainpkg.buildID + buildIDSeparator + contentID
 	}
 
-	// If user requested -a, we force a rebuild, so don't use the cache.
-	if cfg.BuildA || logosEjectNoCache(a) || logosNextNoCache(a) {
+	// If user requested -a or a logos no-cache mode, force a rebuild.
+	var bypassReason string
+	if cfg.BuildA {
+		bypassReason = "build -a flag in use"
+	} else {
+		bypassReason = logosNoCacheReason(a)
+	}
+	if bypassReason != "" {
 		if p := a.Package; p != nil && !p.Stale {
 			p.Stale = true
-			p.StaleReason = "build -a flag in use"
+			p.StaleReason = bypassReason
 		}
 		// Begin saving output for later writing to cache.
 		a.output = []byte{}
@@ -603,7 +609,9 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	if p := a.Package; p != nil && !p.Stale {
 		p.Stale = true
 		p.StaleReason = "build ID mismatch"
-		if b.IsCmdList {
+		if _, disk := c.(*cache.DiskCache); disk && logosCacheVerify {
+			p.StaleReason = "GODEBUG=gocacheverify=1 in use"
+		} else if b.IsCmdList {
 			// Since we may end up printing StaleReason, include more detail.
 			for _, p1 := range p.Internal.Imports {
 				if p1.Stale && p1.StaleReason != "" {
