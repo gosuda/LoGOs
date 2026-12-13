@@ -134,7 +134,7 @@ func (e *evaluator) evalUserCall(fr *frame, fn *Func, c *syntax.CallExpr) ([]Val
 		return nil, false, err
 	}
 	e.depth++
-	f, err := e.execBlock(nfr, fn.Body)
+	f, err := e.execCallBody(nfr)
 	e.depth--
 	if err != nil {
 		return nil, false, err

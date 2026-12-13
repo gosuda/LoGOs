@@ -32,6 +32,7 @@ type evaluator struct {
 	depth    int
 	frames   []*frame
 	inSwitch int
+	memo     *callMemo
 }
 
 func (e *evaluator) top() *frame {
