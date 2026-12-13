@@ -3,6 +3,9 @@ env GOPROXY=off
 env GOTOOLCHAIN=local
 env CGO_ENABLED=0
 env GOEXPERIMENT=jsonv2
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
 
 # A toolchain .lgo package holding JSON-eligible records must eject its
 # synthesized JSONv2 methods into a guarded extra file, not into the
@@ -23,9 +26,12 @@ exists out/_logos_deps/rt/logos/ejecttestjson/item.go
 exists out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
 exists out/_logos_deps/rt/logos/ejecttestjson/pair.go
 exists out/_logos_deps/rt/logos/ejecttestjson/pair_jsonv2.go
-# item.lgo carries its own guard, so the extra file narrows it with jsonv2.
-grep 'ejecttestjsonoff' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
-grep '&& goexperiment.jsonv2' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
+! grep '^//go:build .*go1\.27' out/_logos_deps/rt/logos/ejecttestjson/pair.go
+exists out/_logos_deps/rt/internal/jsonscan/jsonscan.go
+exists out/_logos_deps/rt/internal/jsonscan/jsonscan_generic.go
+! grep '^//go:build .*go1\.27' out/_logos_deps/rt/internal/jsonscan/jsonscan.go
+! grep '^//go:build .*go1\.27' out/_logos_deps/rt/internal/jsonscan/jsonscan_generic.go
+grep '^//go:build .*go1\.27' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.go
 # The companion needs the Go 1.27 jsontext API even without a source guard.
 grep '^//go:build goexperiment\.jsonv2 && go1\.27$' out/_logos_deps/rt/logos/ejecttestjson/pair_jsonv2.go
 # Both methods of both records in item.lgo move to the extra file.
@@ -37,15 +43,24 @@ grep 'Entry\) MarshalJSONTo' out/_logos_deps/rt/logos/ejecttestjson/item_jsonv2.
 
 env GOROOT=$TESTGO_GOROOT
 cd out
+cp ../../methods.txt methods_test.go
+exec env -u GOROOT $UPROOT1272/bin/go test -v -count=1 .
+stdout '^--- PASS: TestMethods '
+exec env -u GOROOT $UPROOT1272/bin/go list -f '{{.GoFiles}}' github.com/gosuda/loGos/rt/logos/ejecttestjson
+stdout 'item_jsonv2\.go'
+exec env -u GOROOT $UPROOT1272/bin/go list -tags=ejecttestjsonoff -f '{{.GoFiles}}' github.com/gosuda/loGos/rt/logos/ejecttestjson
+! stdout 'item_jsonv2\.go'
+stdout 'pair_jsonv2\.go'
 go build ./...
 go run .
 cmp stdout $WORK/native.txt
-exists $UPROOT1272/bin/go
 exec env -u GOROOT $UPROOT1272/bin/go build ./...
 exec env -u GOROOT $UPROOT1272/bin/go run .
 cmp stdout $WORK/native.txt
 
 env GOEXPERIMENT=nojsonv2
+exec env -u GOROOT $UPROOT1272/bin/go list -f '{{.GoFiles}}' github.com/gosuda/loGos/rt/logos/ejecttestjson
+! stdout '_jsonv2\.go'
 go build ./...
 go run .
 cmp stdout $WORK/native.txt
@@ -107,6 +122,7 @@ func main() {
 		return os.Chtimes(name, old, old)
 	}), "age copied support and fixture files")
 
+	link(filepath.Join(real, "bin"), filepath.Join(fake, "bin"))
 	link(filepath.Join(real, "pkg"), filepath.Join(fake, "pkg"))
 	link(filepath.Join(real, "VERSION"), filepath.Join(fake, "VERSION"))
 	if _, err := os.Stat(filepath.Join(real, "go.env")); err == nil {
@@ -126,7 +142,7 @@ package ejecttestjson
 // lowering synthesizes static Marshal/Unmarshal methods for it.
 type Item struct {
 	Name string `json:"name"`
-	Next *Item `json:"next,omitempty"`
+	Next *Item? `json:"next,omitempty"`
 }
 
 // Entry is a second eligible record in the same file, so the split
@@ -172,4 +188,50 @@ import (
 func main() {
 	fmt.Println(ejecttestjson.Describe(ejecttestjson.Item{Name: "name"}))
 	fmt.Println(ejecttestjson.Pair{A: "a", B: "b"}.String())
+}
+
+-- methods.txt --
+//go:build goexperiment.jsonv2
+
+package main
+
+import (
+	"encoding/json/v2"
+	"reflect"
+	"testing"
+
+	"github.com/gosuda/loGos/rt/logos/ejecttestjson"
+)
+
+func TestMethods(t *testing.T) {
+	type record interface {
+		json.MarshalerTo
+		json.UnmarshalerFrom
+	}
+	values := []record{
+		&ejecttestjson.Item{Name: "a", Next: &ejecttestjson.Item{Name: "b"}},
+		&ejecttestjson.Entry{Key: "k", Value: "v"},
+		&ejecttestjson.Pair{A: "a", B: "b"},
+	}
+	wants := []string{
+		`{"name":"a","next":{"name":"b"}}`,
+		`{"key":"k","value":"v"}`,
+		`{"a":"a","b":"b"}`,
+	}
+	decoded := []record{&ejecttestjson.Item{}, &ejecttestjson.Entry{}, &ejecttestjson.Pair{}}
+	for i, v := range values {
+		got, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(got) != wants[i] {
+			t.Fatalf("value %d: got %s, want %s", i, got, wants[i])
+		}
+		if err := json.Unmarshal(got, decoded[i]); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(decoded[i], v) {
+			t.Fatalf("decoded %d: got %#v, want %#v", i, decoded[i], v)
+		}
+	}
 }

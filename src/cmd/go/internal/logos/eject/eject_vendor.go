@@ -648,7 +648,7 @@ func (c *supportCopy) copyPackageGo(p supportSourcePackage, name string, taken m
 	if !ok {
 		return nil, false, fmt.Errorf("overlapping import edits")
 	}
-	if !p.vendored && c.language != nil && constraint.GoVersion(guard) == "" {
+	if !p.vendored && c.language != nil && f.GoVersion == "" {
 		fixed = rewriteEjectedGuard(fixed, ownedCombineAnd([]constraint.Expr{guard, c.language}))
 	}
 	mainBytes, extraBytes, extraStem := splitJSONv2File(fixed, strings.TrimSuffix(outputName, ".go"), taken)

@@ -6,6 +6,7 @@ package eject
 
 import (
 	"encoding/json"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"internal/testenv"
@@ -19,9 +20,49 @@ import (
 	"cmd/internal/logos/ejectpath"
 )
 
-// The support copy has one form. A build tag of the toolchain that
-// still selects files in it lets a tag of the user remove a function
-// that the copy needs.
+func TestSupportLanguageGuards(t *testing.T) {
+	saved := ejectGofmtFiles
+	t.Cleanup(func() { ejectGofmtFiles = saved })
+	src := t.TempDir()
+	pkg := filepath.Join(src, "logos", "rt")
+	if err := os.MkdirAll(pkg, 0777); err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{
+		"plain.go":  "",
+		"legacy.go": "// +build go1.21\n\n",
+		"modern.go": "//go:build go1.21\n\n",
+	}
+	for name, header := range headers {
+		if err := os.WriteFile(filepath.Join(pkg, name), []byte(header+"package rt\n"), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, language := range []constraint.Expr{nil, &constraint.TagExpr{Tag: "go1.27"}} {
+		dst := t.TempDir()
+		if _, err := copyEjectedSupport(src, "", dst, []string{"logos/rt"}, language); err != nil {
+			t.Fatalf("copyEjectedSupport: %v", err)
+		}
+		rel, _ := ejectpath.SupportRelPath("logos/rt")
+		for name := range headers {
+			want := ""
+			if name == "modern.go" {
+				want = "go1.21"
+			} else if language != nil {
+				want = "go1.27"
+			}
+			f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(dst, filepath.FromSlash(rel), name), nil, parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			if f.GoVersion != want {
+				t.Errorf("%s GoVersion = %q, want %q", name, f.GoVersion, want)
+			}
+		}
+	}
+}
+
+// Toolchain build tags must not let users exclude required support code.
 func TestSupportCopyDoesNotDependOnToolchainBuildTags(t *testing.T) {
 	saved := ejectGofmtFiles
 	t.Cleanup(func() { ejectGofmtFiles = saved })

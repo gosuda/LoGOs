@@ -1290,22 +1290,9 @@ func splitJSONv2File(fixed []byte, stem string, taken map[string]bool) (mainByte
 	if len(moved) == 0 {
 		return fixed, nil, ""
 	}
-	// Original go:build expression from the leading comments.
-	origExpr := ""
-	for _, cg := range f.Comments {
-		for _, c := range cg.List {
-			if expr, ok := strings.CutPrefix(c.Text, "//go:build "); ok {
-				// Only the header constraint before the package clause
-				// selects this file; comments inside the body are not it.
-				if fset.Position(c.Pos()).Line < fset.Position(f.Package).Line {
-					origExpr = strings.TrimSpace(expr)
-					break
-				}
-			}
-		}
-		if origExpr != "" {
-			break
-		}
+	original, err := ownedHeaderExpr(f)
+	if err != nil {
+		return fixed, nil, ""
 	}
 	// Declarations leave the main file; each cut swallows one trailing
 	// newline and one preceding blank line so no doubled blank line
@@ -1499,8 +1486,8 @@ func splitJSONv2File(fixed []byte, stem string, taken map[string]bool) (mainByte
 	// selects the companion for disabled-cgo builds while excluding the
 	// file that defines its receiver types.
 	guard := "goexperiment.jsonv2 && go1.27"
-	if origExpr != "" {
-		guard = "(" + origExpr + ") && " + guard
+	if original != nil {
+		guard = "(" + original.String() + ") && " + guard
 	}
 	for _, sp := range specs {
 		if sp.path == "C" {

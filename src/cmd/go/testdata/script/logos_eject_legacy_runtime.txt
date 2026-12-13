@@ -1,6 +1,10 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
 env GOEXPERIMENT=jsonv2
+env CGO_ENABLED=0
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
 
 # A go 1.21 module whose code really calls the support runtime: eject
 # keeps the go 1.21 directive in both the ejected main module and the
@@ -19,6 +23,8 @@ exists out/main_test.go
 exists out/_logos_deps/rt/go.mod
 grep '^go 1\.21$' out/go.mod
 grep '^go 1\.21$' out/_logos_deps/rt/go.mod
+grep '^//go:build go1\.27$' out/_logos_deps/rt/internal/jsonscan/jsonscan.go
+grep '^//go:build go1\.27$' out/_logos_deps/rt/internal/jsonscan/jsonscan_generic.go
 grep 'github\.com/gosuda/loGos/rt' out/main.go
 
 cd out
@@ -27,6 +33,23 @@ stdout '^5 hello 2 a$'
 go vet ./...
 go test -count=1 -v ./...
 stdout '^--- PASS: TestAnswer '
+exec env -u GOROOT $UPROOT1272/bin/go list -f '{{.GoFiles}}' .
+stdout 'main_jsonv2\.go'
+stdout 'legacy_jsonv2\.go'
+stdout 'tabbed_jsonv2\.go'
+exec env -u GOROOT $UPROOT1272/bin/go list -tags=omitrecords -f '{{.GoFiles}}' .
+stdout 'main_jsonv2\.go'
+! stdout '(legacy|tabbed)(_jsonv2)?\.go'
+exec env -u GOROOT $UPROOT1272/bin/go test -tags=omitrecords -count=1 ./...
+exec env -u GOROOT $UPROOT1272/bin/go test -count=1 ./...
+
+env GOEXPERIMENT=nojsonv2
+exec env -u GOROOT $UPROOT1272/bin/go list -f '{{.GoFiles}}' .
+stdout 'legacy\.go'
+stdout 'tabbed\.go'
+! stdout '(main|legacy|tabbed)_jsonv2\.go'
+exec env -u GOROOT $UPROOT1272/bin/go vet ./...
+exec env -u GOROOT $UPROOT1272/bin/go test -count=1 ./...
 
 -- m/go.mod --
 module example.com/ejectlegacy
@@ -60,6 +83,23 @@ func answer() string {
 
 func main() {
 	fmt.Println(answer())
+}
+-- m/legacy.lgo --
+// +build go1.27 omitrecords
+// +build !omitrecords
+
+package main
+
+type Legacy struct {
+	Name string `json:"name"`
+}
+-- m/tabbed.lgo --
+//go:build	!omitrecords
+
+package main
+
+type Tabbed struct {
+	Name string `json:"name"`
 }
 -- m/main_test.lgo --
 package main
