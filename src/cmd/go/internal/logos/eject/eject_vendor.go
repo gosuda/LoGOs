@@ -36,7 +36,7 @@ import (
 
 const supportVendorDir = "internal/toolchainvendor"
 
-func copyEjectedSupport(src, staging, dst string, roots []string) (decided map[string]map[string]bool, err error) {
+func copyEjectedSupport(src, staging, dst string, roots []string, language constraint.Expr) (decided map[string]map[string]bool, err error) {
 	destinations, err := supportDestinations(roots)
 	if err != nil {
 		return nil, err
@@ -54,6 +54,7 @@ func copyEjectedSupport(src, staging, dst string, roots []string) (decided map[s
 		src:          root,
 		srcDir:       src,
 		staging:      staging,
+		language:     language,
 		dst:          dst,
 		pending:      roots,
 		destinations: destinations,
@@ -85,6 +86,7 @@ type supportCopy struct {
 	src          *os.Root
 	srcDir       string
 	staging      string
+	language     constraint.Expr
 	dst          string
 	pending      []string
 	destinations map[string]string
@@ -585,11 +587,11 @@ func (c *supportCopy) copyPackageGo(p supportSourcePackage, name string, taken m
 		}
 		return nil, false, err
 	}
-	constraint, err := ownedHeaderExpr(f)
+	guard, err := ownedHeaderExpr(f)
 	if err != nil {
 		return nil, false, err
 	}
-	if hasIgnoreTag(constraint) {
+	if hasIgnoreTag(guard) {
 		return nil, false, nil
 	}
 
@@ -645,6 +647,9 @@ func (c *supportCopy) copyPackageGo(p supportSourcePackage, name string, taken m
 	fixed, ok := applyTextEdits(data, edits)
 	if !ok {
 		return nil, false, fmt.Errorf("overlapping import edits")
+	}
+	if !p.vendored && c.language != nil && constraint.GoVersion(guard) == "" {
+		fixed = rewriteEjectedGuard(fixed, ownedCombineAnd([]constraint.Expr{guard, c.language}))
 	}
 	mainBytes, extraBytes, extraStem := splitJSONv2File(fixed, strings.TrimSuffix(outputName, ".go"), taken)
 	var patterns []string

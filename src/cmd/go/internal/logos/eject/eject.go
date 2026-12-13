@@ -18,6 +18,7 @@ import (
 	"go/build/constraint"
 	"go/parser"
 	"go/token"
+	"go/version"
 	"internal/buildcfg"
 	"internal/logosfile"
 	"internal/syslist"
@@ -1497,7 +1498,7 @@ func splitJSONv2File(fixed []byte, stem string, taken map[string]bool) (mainByte
 	// named, so narrow its guard with cgo too. Without this the go tool
 	// selects the companion for disabled-cgo builds while excluding the
 	// file that defines its receiver types.
-	guard := "goexperiment.jsonv2"
+	guard := "goexperiment.jsonv2 && go1.27"
 	if origExpr != "" {
 		guard = "(" + origExpr + ") && " + guard
 	}
@@ -2549,11 +2550,15 @@ func writeSupportModule(out, goVer string, plan *ejectPlan, staging string) map[
 		roots = append(roots, ref)
 	}
 	slices.Sort(roots)
-	decided, err := copyEjectedSupport(src, staging, dst, roots)
+	var language constraint.Expr
+	if version.Compare("go"+goVer, "go1.27") < 0 {
+		language = &constraint.TagExpr{Tag: "go1.27"}
+	}
+	decided, err := copyEjectedSupport(src, staging, dst, roots, language)
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
-	copyJSONScanSupport(filepath.Join(src, "internal", "jsonscan"), filepath.Join(dst, "internal", "jsonscan"))
+	copyJSONScanSupport(filepath.Join(src, "internal", "jsonscan"), filepath.Join(dst, "internal", "jsonscan"), language)
 	if err := os.WriteFile(filepath.Join(dst, "go.mod"), []byte("module "+rtModulePath+"\n\ngo "+goVer+"\n"), 0666); err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
@@ -2608,7 +2613,7 @@ func ejectSupportRoots(plan *ejectPlan) []string {
 	return roots
 }
 
-func copyJSONScanSupport(src, dst string) {
+func copyJSONScanSupport(src, dst string, language constraint.Expr) {
 	if err := os.MkdirAll(dst, 0777); err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
@@ -2620,6 +2625,9 @@ func copyJSONScanSupport(src, dst string) {
 		fixed, err := ejectedJSONScanSource(name, data)
 		if err != nil {
 			base.Fatalf("logos eject: %s: %v", name, err)
+		}
+		if language != nil {
+			fixed = rewriteEjectedGuard(fixed, language)
 		}
 		path := filepath.Join(dst, name)
 		if err := os.WriteFile(path, fixed, 0666); err != nil {
