@@ -1,0 +1,425 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd bindings
+logos build -o $WORK/native$GOEXE .
+exec $WORK/native$GOEXE
+stdout '^default bindings preserved$'
+cp stdout $WORK/native.txt
+logos eject -o $WORK/ejected
+cd $WORK/ejected
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/ejected-bin$GOEXE .
+exec $WORK/ejected-bin$GOEXE
+cmp stdout $WORK/native.txt
+
+cd $GOPATH/src/private
+logos build -o $WORK/private$GOEXE .
+exec $WORK/private$GOEXE
+stdout '^17 7$'
+stdout '^address 17 5 83 3$'
+stdout '^blank \{0 0 37 0\}$'
+stdout '^local 31 5 34$'
+stdout '^17 0 41 17 0 52 17 11 3 17 13 3 4$'
+stdout '^17 5 63 17 5 3 6$'
+stdout '^17 5 3 17 0 17 0 74 17 19 9$'
+stdout '^29 8 29 0 29 8 29 0 11$'
+cp stdout $WORK/private-native.txt
+logos eject -o $WORK/private-ejected
+cd $WORK/private-ejected
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/private-ejected-bin$GOEXE .
+exec $WORK/private-ejected-bin$GOEXE
+cmp stdout $WORK/private-native.txt
+
+-- bindings/go.mod --
+module example.com/defaultbindings
+
+go 1.27
+-- bindings/producer/defaults.lgo --
+package producer
+
+const amount = 17
+type code int
+const status code = 9
+
+type base[T any] struct {
+	N int = amount
+	Status any = status
+	Items []T = []T{}
+	Values []int = []int{amount}
+}
+
+type middle[T any] base[T]
+type Config[T any] middle[T]
+
+type hidden struct {
+	_ int = 1
+	_, N int = 23
+	_ string = "padding"
+	Opaque map[string]int
+}
+
+type Alias = hidden
+
+func HasStatus(status any) bool {
+	v, ok := status.(code)
+	return ok && v == 9
+}
+-- bindings/a_main.lgo --
+package main
+
+import (
+	"fmt"
+	renamed "example.com/defaultbindings/producer"
+)
+
+type Rows []*renamed.Config[string]
+
+type LocalPackage struct {
+	N int = 37
+	Opaque map[string]int
+}
+
+type OnlyBlank struct {
+	_ int = 1
+	_ string = "padding"
+}
+
+func main() {
+	a := renamed.Alias{}
+	b := &renamed.Alias{N: 29}
+	if a.N != 23 || b.N != 29 {
+		panic("alias defaults did not preserve blank and explicit fields")
+	}
+	_ = OnlyBlank{}
+	_ = &OnlyBlank{}
+
+	new := 0
+	renamedLocal := func() Rows {
+		renamed := 0
+		_ = renamed
+		return Rows{{}, {N: 11}}
+	}
+	_ = new
+	rows := renamedLocal()
+	if rows[0].N != 17 || rows[1].N != 11 || !renamed.HasStatus(rows[0].Status) || rows[0].Items == nil {
+		panic("imported generic defaults lost their origin or exact value type")
+	}
+	rows[0].Items = append(rows[0].Items, "value")
+	rows[0].Values[0] = 99
+	if rows[1].Values[0] != 17 {
+		panic("defaulted values share mutable storage")
+	}
+
+	const amount = 99
+	_ = amount
+	rs := TimedRows{{}}
+	if rs[0].Delay != 1000000000 {
+		panic("anonymous element lost its declaration file's bindings")
+	}
+	LogosDefault_LocalPackage__N := 0
+	_ = LogosDefault_LocalPackage__N
+	if (LocalPackage{}).N != 37 {
+		panic("local declaration captured generated factory")
+	}
+	local()
+	fmt.Println("default bindings preserved")
+}
+
+func local() {
+	const amount = 17
+	type code int
+	type originalCode = code
+	const status code = 9
+	type Local[T1, T10 any] struct {
+		N int = amount
+		Items []T10 = []T10{}
+		Values [3]int = [...]int{amount, 2, 3}
+		Status any = status
+		Half float64 = 1.0 / 2
+	}
+	{
+		const amount = 99
+		type code string
+		_ = amount
+		_ = code("shadow")
+		a := Local[int, string]{}
+		b := &Local[int, string]{N: 23}
+		var _ []string = a.Items
+		v, ok := a.Status.(originalCode)
+		if a.N != 17 || b.N != 23 || a.Items == nil || a.Values != [3]int{17, 2, 3} || a.Half != 0.5 || !ok || v != 9 {
+			panic("local generic defaults captured use-site names")
+		}
+	}
+}
+-- bindings/z_rows.lgo --
+package main
+
+import "time"
+
+type TimedRows []struct { Delay time.Duration = time.Second }
+-- private/go.mod --
+module example.com/privatedefault
+
+go 1.27
+-- private/producer/defaults.lgo --
+package producer
+
+type Config struct {
+	hidden int = 17
+	items  []int = []int{3}
+	Public int = 5
+	Opaque map[string]int
+}
+
+func (c Config) Values() (int, int) {
+	return c.hidden, c.Public
+}
+
+func (c *Config) MutateItem(v int) {
+	c.items[0] = v
+}
+
+func (c Config) FirstItem() int {
+	return c.items[0]
+}
+
+type Padded struct {
+	_ int = 91
+	_, hidden int = 37
+	Public int = 43
+}
+
+func privateConfig() Config {
+	cfg := Config{hidden: 31}
+	cfg.items[0] += cfg.hidden
+	return cfg
+}
+
+var Local = privateConfig()
+
+type GenericBase[T any] struct {
+	hidden int = 29
+	items  []T = []T{}
+	Public int = 8
+}
+
+type GenericDerived[T any] GenericBase[T]
+
+func (g GenericBase[T]) Values() (int, int, bool) {
+	return g.hidden, g.Public, g.items != nil
+}
+-- private/main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/privatedefault/producer"
+)
+
+func main() {
+	cfg := producer.Config{Public: 7}
+	hidden, public := cfg.Values()
+	if hidden != 17 || public != 7 {
+		panic("private default not applied")
+	}
+	zero := producer.Config{Public: 0}
+	zeroHidden, zeroPublic := zero.Values()
+	if zeroHidden != 17 || zeroPublic != 0 {
+		panic("explicit public zero did not suppress declared default")
+	}
+	def := producer.Config{}
+	defHidden, defPublic := def.Values()
+	if defHidden != 17 || defPublic != 5 {
+		panic("public default not applied when omitted")
+	}
+	cfg.MutateItem(99)
+	if cfg.FirstItem() != 99 || zero.FirstItem() != 3 {
+		panic("private slice defaults share mutable storage")
+	}
+	fmt.Println(hidden, public)
+	checkPrivateLiterals(def)
+	checkForeignPublicSpread(zero)
+	checkForeignEmptySpread(zero)
+	checkDerivedPrivateSpread(zero)
+	checkGenericDerivedSpread()
+}
+
+type PublicOnly struct {
+	Public int
+}
+
+type EmptySource struct{}
+
+type D producer.Config
+
+func LogosDefault_D___(*D) *D {
+	panic("consumer function captured private defaults")
+}
+
+type LocalGeneric[T any] producer.GenericBase[T]
+
+var spreadCalls int
+
+func publicSource(v int) PublicOnly {
+	spreadCalls++
+	return PublicOnly{Public: v}
+}
+
+func emptySource() EmptySource {
+	spreadCalls++
+	return EmptySource{}
+}
+
+func assertCalls(want int, label string) {
+	if spreadCalls != want {
+		panic(label)
+	}
+}
+
+func assertConfig(cfg producer.Config, wantPublic int, wantItem int, label string) {
+	hidden, public := cfg.Values()
+	if hidden != 17 || public != wantPublic || cfg.FirstItem() != wantItem || cfg.Opaque != nil {
+		panic(label)
+	}
+}
+
+func assertGeneric(g producer.GenericBase[string], wantPublic int, label string) {
+	hidden, public, hasItems := g.Values()
+	if hidden != 29 || public != wantPublic || !hasItems {
+		panic(label)
+	}
+}
+
+func checkPrivateLiterals(baseline producer.Config) {
+	addr := &producer.Config{}
+	var _ *producer.Config = addr
+	assertConfig(*addr, 5, 3, "address without spread")
+	addr.MutateItem(addr.FirstItem() + 80)
+	hidden, public := addr.Values()
+	fmt.Println("address", hidden, public, addr.FirstItem(), baseline.FirstItem())
+
+	fmt.Println("blank", producer.Padded{Public: 0})
+
+	local := producer.Local
+	hidden, public = local.Values()
+	fmt.Println("local", hidden, public, local.FirstItem())
+}
+
+func checkForeignPublicSpread(baseline producer.Config) {
+	spreadZero := producer.Config{..publicSource(0)}
+	assertCalls(1, "value foreign spread source count")
+	assertConfig(spreadZero, 0, 3, "value foreign spread zero")
+
+	addrZero := &producer.Config{..publicSource(0)}
+	assertCalls(2, "address foreign spread source count")
+	var _ *producer.Config = addrZero
+	assertConfig(*addrZero, 0, 3, "address foreign spread zero")
+
+	spreadVal := producer.Config{..publicSource(11)}
+	assertCalls(3, "value foreign spread nonzero source count")
+	assertConfig(spreadVal, 11, 3, "value foreign spread nonzero")
+
+	addrVal := &producer.Config{..publicSource(13)}
+	assertCalls(4, "address foreign spread nonzero source count")
+	var _ *producer.Config = addrVal
+	if addrZero == addrVal {
+		panic("address foreign spread reused pointer")
+	}
+	assertConfig(*addrVal, 13, 3, "address foreign spread nonzero")
+
+	spreadZero.MutateItem(41)
+	addrZero.MutateItem(52)
+	assertConfig(spreadZero, 0, 41, "mutated value foreign spread")
+	assertConfig(*addrZero, 0, 52, "mutated address foreign spread")
+	assertConfig(spreadVal, 11, 3, "shared items with value foreign spread")
+	assertConfig(*addrVal, 13, 3, "shared items with address foreign spread")
+	assertConfig(baseline, 0, 3, "shared items with non-spread literal")
+
+	szH, szP := spreadZero.Values()
+	azH, azP := addrZero.Values()
+	svH, svP := spreadVal.Values()
+	avH, avP := addrVal.Values()
+	fmt.Println(szH, szP, spreadZero.FirstItem(), azH, azP, addrZero.FirstItem(), svH, svP, spreadVal.FirstItem(), avH, avP, addrVal.FirstItem(), spreadCalls)
+}
+
+func checkForeignEmptySpread(baseline producer.Config) {
+	spreadEmpty := producer.Config{..emptySource()}
+	assertCalls(5, "empty value foreign spread source count")
+	assertConfig(spreadEmpty, 5, 3, "empty value foreign spread")
+
+	addrEmpty := &producer.Config{..emptySource()}
+	assertCalls(6, "empty address foreign spread source count")
+	var _ *producer.Config = addrEmpty
+	assertConfig(*addrEmpty, 5, 3, "empty address foreign spread")
+
+	spreadEmpty.MutateItem(63)
+	assertConfig(spreadEmpty, 5, 63, "mutated empty value foreign spread")
+	assertConfig(*addrEmpty, 5, 3, "shared items with empty address foreign spread")
+	assertConfig(baseline, 0, 3, "shared items with non-spread literal after empty spread")
+
+	seH, seP := spreadEmpty.Values()
+	aeH, aeP := addrEmpty.Values()
+	fmt.Println(seH, seP, spreadEmpty.FirstItem(), aeH, aeP, addrEmpty.FirstItem(), spreadCalls)
+}
+
+func checkDerivedPrivateSpread(baseline producer.Config) {
+	dEmpty := D{}
+	assertConfig(producer.Config(dEmpty), 5, 3, "derived empty defaults")
+
+	dSpread := D{..publicSource(0)}
+	assertCalls(7, "derived value spread source count")
+	assertConfig(producer.Config(dSpread), 0, 3, "derived value spread zero")
+
+	dAddr := &D{..publicSource(0)}
+	assertCalls(8, "derived address spread source count")
+	var _ *D = dAddr
+	assertConfig(producer.Config(*dAddr), 0, 3, "derived address spread zero")
+
+	dAddrVal := &D{..publicSource(19)}
+	assertCalls(9, "derived address spread nonzero source count")
+	var _ *D = dAddrVal
+	if dAddr == dAddrVal {
+		panic("derived address spread reused pointer")
+	}
+	assertConfig(producer.Config(*dAddrVal), 19, 3, "derived address spread nonzero")
+
+	(*producer.Config)(dAddr).MutateItem(74)
+	assertConfig(producer.Config(*dAddr), 0, 74, "mutated derived address spread")
+	assertConfig(producer.Config(dEmpty), 5, 3, "shared items with derived empty")
+	assertConfig(producer.Config(dSpread), 0, 3, "shared items with derived value spread")
+	assertConfig(producer.Config(*dAddrVal), 19, 3, "shared items with derived address nonzero")
+	assertConfig(baseline, 0, 3, "shared items with baseline after derived spread")
+
+	deH, deP := producer.Config(dEmpty).Values()
+	dsH, dsP := producer.Config(dSpread).Values()
+	daH, daP := producer.Config(*dAddr).Values()
+	dvH, dvP := producer.Config(*dAddrVal).Values()
+	fmt.Println(deH, deP, producer.Config(dEmpty).FirstItem(), dsH, dsP, daH, daP, producer.Config(*dAddr).FirstItem(), dvH, dvP, spreadCalls)
+}
+
+func checkGenericDerivedSpread() {
+	gdEmpty := producer.GenericDerived[string]{}
+	assertGeneric(producer.GenericBase[string](gdEmpty), 8, "producer generic derived empty")
+
+	gdAddr := &producer.GenericDerived[string]{..publicSource(0)}
+	assertCalls(10, "producer generic derived address spread source count")
+	var _ *producer.GenericDerived[string] = gdAddr
+	assertGeneric(producer.GenericBase[string](*gdAddr), 0, "producer generic derived address spread zero")
+
+	lgEmpty := LocalGeneric[string]{}
+	assertGeneric(producer.GenericBase[string](lgEmpty), 8, "consumer generic derived empty")
+
+	lgAddr := &LocalGeneric[string]{..publicSource(0)}
+	assertCalls(11, "consumer generic derived address spread source count")
+	var _ *LocalGeneric[string] = lgAddr
+	assertGeneric(producer.GenericBase[string](*lgAddr), 0, "consumer generic derived address spread zero")
+
+	g1H, g1P, _ := producer.GenericBase[string](gdEmpty).Values()
+	g2H, g2P, _ := producer.GenericBase[string](*gdAddr).Values()
+	g3H, g3P, _ := producer.GenericBase[string](lgEmpty).Values()
+	g4H, g4P, _ := producer.GenericBase[string](*lgAddr).Values()
+	fmt.Println(g1H, g1P, g2H, g2P, g3H, g3P, g4H, g4P, spreadCalls)
+}

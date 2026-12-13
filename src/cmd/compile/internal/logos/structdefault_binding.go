@@ -1,0 +1,440 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package logos
+
+import (
+	"go/token"
+	"iter"
+	"strconv"
+	"strings"
+
+	"cmd/compile/internal/base"
+	"cmd/compile/internal/logos/facts"
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+func (fl *fileLower) boundDefault(pos syntax.Pos, expr syntax.Expr, owner *types2.Named) string {
+	expr = syntax.Unparen(expr)
+	info := fl.pkg.info
+	typ, value := ctDefaultValue(info, expr)
+	if typ == nil {
+		return renderExpr(expr)
+	}
+	if owner != nil {
+		typ = types2.LogosCtSubstituteNamed(typ, owner, info.LogosContext)
+	}
+	if value != nil {
+		text := renderExpr(constExactExpr(pos, value))
+		if basic, ok := typ.(*types2.Basic); ok && basic.Info()&types2.IsUntyped != 0 {
+			if basic.Kind() == types2.UntypedRune {
+				return "('\\x00' + " + text + ")"
+			}
+			return text
+		}
+		return "(" + fl.defaultTypeText(typ, pos) + ")(" + text + ")"
+	}
+	lit, ok := expr.(*syntax.CompositeLit)
+	if !ok {
+		return renderExpr(expr)
+	}
+	if info.LogosZeroLit[lit] {
+		return "([1](" + fl.defaultTypeText(typ, pos) + "){})[0]"
+	}
+	elem, _ := ctLiteralType(lit, typ)
+	_, structLiteral := elem.Underlying().(*types2.Struct)
+	var out strings.Builder
+	if lit.Type != nil {
+		out.WriteString(fl.defaultTypeText(typ, pos))
+	}
+	out.WriteByte('{')
+	for _, e := range lit.ElemList {
+		if pair, ok := syntax.Unparen(e).(*syntax.KeyValueExpr); ok {
+			if structLiteral {
+				out.WriteString(renderExpr(pair.Key))
+			} else {
+				out.WriteString(fl.boundDefault(pos, pair.Key, owner))
+			}
+			out.WriteString(": ")
+			e = pair.Value
+		}
+		out.WriteString(fl.boundDefault(pos, e, owner))
+		out.WriteString(", ")
+	}
+	out.WriteByte('}')
+	return out.String()
+}
+
+func (fl *fileLower) defaultTypeText(typ types2.Type, pos syntax.Pos) string {
+	if _, text, ok := fl.unionCaseType(typ, pos); ok {
+		return text
+	}
+	base.Errorf("%s: logos: cannot name the checked type of a field default", pos.String())
+	return fl.typeSpell(typ)
+}
+
+// defaultSymbol spells a generated default function of pkg at pos: the
+// reserved copy when a local name shadows a same-package factory, or the
+// use-site qualifier of another package.
+func (fl *fileLower) defaultSymbol(pos syntax.Pos, symbol string, pkg *types2.Package) string {
+	scope := fl.sortedScopeAt(pos)
+	if pkg == fl.pkg.tpkg || pkg.Path() == fl.pkg.tpkg.Path() {
+		if scope != nil && scope.LookupParent(symbol, pos) != nil {
+			return "_logos_default_" + symbol
+		}
+		return symbol
+	}
+	return fl.caseTypeQualifierAt(pkg, scope, pos) + "." + symbol
+}
+
+func (fl *fileLower) defaultFactoryCall(pos syntax.Pos, symbol string, pkg *types2.Package, args *types2.TypeList) string {
+	symbol = fl.defaultSymbol(pos, symbol, pkg)
+	if args.Len() == 0 {
+		return symbol + "()"
+	}
+	var out strings.Builder
+	out.WriteString(symbol)
+	out.WriteByte('[')
+	for i := range args.Len() {
+		if i != 0 {
+			out.WriteString(", ")
+		}
+		out.WriteString(fl.defaultTypeText(args.At(i), pos))
+	}
+	out.WriteString("]()")
+	return out.String()
+}
+
+func factDefaultFactory(named *types2.Named, d facts.DefaultFact) (*types2.Named, *types2.Func) {
+	ownerName, symbol, ok := strings.Cut(d.Text, "/")
+	if !ok || !token.IsIdentifier(ownerName) || !token.IsIdentifier(symbol) {
+		return nil, nil
+	}
+	prefix := facts.DefaultFactoryName(ownerName, d.Field)
+	if symbol != prefix {
+		suffix, ok := strings.CutPrefix(symbol, prefix+"__")
+		n, err := strconv.Atoi(suffix)
+		if !ok || err != nil || n < 2 || strconv.Itoa(n) != suffix {
+			return nil, nil
+		}
+	}
+	scope := named.Obj().Pkg().Scope()
+	owner := named
+	if ownerName != named.Obj().Name() {
+		obj, ok := scope.Lookup(ownerName).(*types2.TypeName)
+		if !ok || obj.IsAlias() {
+			return nil, nil
+		}
+		owner, _ = obj.Type().(*types2.Named)
+		if owner == nil || types2.LogosCtNamedRHS(owner) != named.Underlying() {
+			return nil, nil
+		}
+	}
+	return owner, generatedDefaultFunc(named.Obj().Pkg(), symbol)
+}
+
+func generatedDefaultFunc(pkg *types2.Package, name string) *types2.Func {
+	fn, ok := pkg.Scope().Lookup(name).(*types2.Func)
+	if !ok || fn.Pkg() != pkg || !fn.Exported() || !fn.Pos().IsKnown() {
+		return nil
+	}
+	if results := fn.Signature().Results(); results.Len() != 1 || results.At(0).Pos() != fn.Pos() {
+		return nil
+	}
+	return fn
+}
+
+func (fl *fileLower) checkedDefaultField(pos syntax.Pos, st *types2.Struct, name string, owner *types2.Named, factory *types2.Func) *types2.Var {
+	field := ctDefaultField(st, name)
+	if field == nil || owner == nil || !types2.Identical(owner.Underlying(), st) ||
+		factory == nil || factory.Pkg() != owner.Obj().Pkg() || !factory.Exported() {
+		base.Errorf("%s: logos: invalid field default factory metadata for %s", pos.String(), name)
+		return nil
+	}
+	args := owner.TypeArgs()
+	sig := factory.Signature()
+	if sig.Recv() == nil && sig.TypeParams().Len() == args.Len() && sig.Params().Len() == 0 && sig.Results().Len() == 1 {
+		sig = fl.instantiateDefaultSig(sig, args)
+		if sig != nil && types2.Identical(sig.Results().At(0).Type(), field.Type()) {
+			return field
+		}
+	}
+	base.Errorf("%s: logos: incompatible field default factory signature for %s", pos.String(), name)
+	return nil
+}
+
+func (fl *fileLower) instantiateDefaultSig(sig *types2.Signature, args *types2.TypeList) *types2.Signature {
+	if args.Len() == 0 {
+		return sig
+	}
+	types := make([]types2.Type, args.Len())
+	for i := range types {
+		types[i] = args.At(i)
+	}
+	inst, _ := types2.Instantiate(fl.pkg.info.LogosContext, sig, types, true)
+	sig, _ = inst.(*types2.Signature)
+	return sig
+}
+
+func privateDefaultField(d types2.LogosFieldDefault) bool {
+	return d.Owner != "" && d.Field != "_" && !token.IsExported(d.Field)
+}
+
+func privateDefaultHelperNames(typeName string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		base := facts.DefaultFactoryName(typeName, "_")
+		name := base
+		for n := 2; yield(name); n++ {
+			name = base + "__" + strconv.Itoa(n)
+		}
+	}
+}
+
+func (fl *fileLower) privateDefaultHelper(pos syntax.Pos, elem types2.Type) (helper, producer string) {
+	named, _ := elem.(*types2.Named)
+	if named == nil {
+		base.Errorf("%s: logos: missing private default helper for %s", pos.String(), elem)
+		return "", ""
+	}
+	owner := structDefaultRecords(fl.pkg.info, named).named
+	if owner == nil {
+		owner = named
+	}
+	if types2.Identical(owner.Underlying(), named.Underlying()) {
+		helper = fl.checkedPrivateDefaultHelper(pos, owner)
+	}
+	if helper != "" {
+		if types2.Identical(owner, named) {
+			return helper, ""
+		}
+		if _, text, ok := fl.unionCaseType(owner, pos); ok {
+			return helper, text
+		}
+		if named.Obj().Pkg() == owner.Obj().Pkg() {
+			if direct := fl.checkedPrivateDefaultHelper(pos, named); direct != "" {
+				return direct, ""
+			}
+		}
+	}
+	base.Errorf("%s: logos: missing or incompatible private default helper for %s.%s (literal type %s)", pos.String(), owner.Obj().Pkg().Path(), owner.Obj().Name(), named.Obj().Name())
+	return "", ""
+}
+
+// checkedPrivateDefaultHelper spells the helper of named's package after
+// checking that it is func[P...](*N[P...]) *N[P...] over named itself, so
+// the call can neither change the literal's type nor reach a field through
+// any other declaration; "" when the package declares no such helper.
+func (fl *fileLower) checkedPrivateDefaultHelper(pos syntax.Pos, named *types2.Named) string {
+	pkg := named.Obj().Pkg()
+	args := named.TypeArgs()
+	for name := range privateDefaultHelperNames(named.Obj().Name()) {
+		helper := generatedDefaultFunc(pkg, name)
+		if helper == nil {
+			if pkg.Scope().Lookup(name) == nil {
+				break
+			}
+			continue
+		}
+		sig := helper.Signature()
+		if sig.Recv() != nil || sig.Variadic() || sig.TypeParams().Len() != args.Len() || sig.Params().Len() != 1 {
+			continue
+		}
+		sig = fl.instantiateDefaultSig(sig, args)
+		ptr := types2.NewPointer(named)
+		if sig != nil && types2.Identical(sig.Params().At(0).Type(), ptr) && types2.Identical(sig.Results().At(0).Type(), ptr) {
+			return fl.defaultSymbol(pos, name, pkg)
+		}
+	}
+	return ""
+}
+
+// wrapPrivateDefaults passes a literal of another package's type through
+// that package's generated helper, which sets the omitted unexported
+// defaulted fields the literal cannot key. The literal's elements evaluate
+// first, in source order, and the helper writes only unexported fields that
+// a literal of another package can neither key nor receive from a spread,
+// so no explicit value is overwritten. The value form *H(&T{...}) is a
+// pointer indirection, so a surrounding & stays valid. A derived literal
+// type D converts to the producer's pointer type and back:
+// *(*D)(H((*P)(&D{...}))).
+func (fl *fileLower) wrapPrivateDefaults(lit *syntax.CompositeLit, wraps map[syntax.Expr]syntax.Expr) {
+	pos := lit.Pos()
+	elem, ptr := ctLiteralType(lit, fl.pkg.info.TypeOf(lit))
+	helper, producer := fl.privateDefaultHelper(pos, elem)
+	if helper == "" {
+		return
+	}
+	var typeText string
+	if lit.Type == nil {
+		typeText = fl.defaultTypeText(elem, pos)
+	}
+	prefix, suffix := helper+"(&"+typeText, ")"
+	back := typeText
+	if producer != "" {
+		if back == "" {
+			back = fl.defaultTypeText(elem, pos)
+		}
+		prefix, suffix = "(*"+back+")("+helper+"((*"+producer+")(&"+typeText, ")))"
+	}
+	if !ptr {
+		prefix, suffix = "(*"+prefix, suffix+")"
+	}
+	if fl.pkg.inDefault[lit] {
+		fl.chargeDefaultFill(lit, len(prefix)+len(suffix))
+	} else {
+		r := span{start: fl.off(syntax.StartPos(lit)), end: fl.off(lit.Rbrace) + 1}
+		fl.addT(r.start, r.end, cat(gen(prefix), fl.lazyText(r), gen(suffix)))
+	}
+	if lit.Type == nil {
+		lit.Type = mustTypeExprAt(typeText, pos)
+	}
+	var arg syntax.Expr = at(&syntax.Operation{Op: syntax.And, X: lit}, pos)
+	if producer != "" {
+		arg = callOf(pos, fl.reparseDefault("(*"+producer+")", pos), []syntax.Expr{arg})
+	}
+	var native syntax.Expr = callOf(pos, fl.reparseDefault(helper, pos), []syntax.Expr{arg})
+	if producer != "" {
+		native = callOf(pos, fl.reparseDefault("(*"+back+")", pos), []syntax.Expr{native})
+	}
+	if !ptr {
+		native = at(&syntax.ParenExpr{X: at(&syntax.Operation{Op: syntax.Mul, X: native}, pos)}, pos)
+	}
+	fl.carryType(native, lit)
+	wraps[lit] = native
+}
+
+// emitPrivateDefaultHelpers generates, for each package-level type of this
+// file whose checked defaults set unexported fields, the exported helper a
+// literal in another package calls to apply them. Derived and generic types
+// get their own helper over their own type parameters, so consumers infer
+// the instantiation from the literal and never spell a private type.
+func (fl *fileLower) emitPrivateDefaultHelpers() {
+	info := fl.pkg.info
+	if len(info.LogosFieldDefaults) == 0 {
+		return
+	}
+	plan := fl.pkg.defaultFactoryPlan()
+	for _, decl := range fl.file.DeclList {
+		td, ok := decl.(*syntax.TypeDecl)
+		if !ok || td.Alias || td.Name == nil {
+			continue
+		}
+		name := plan[td.Name.Value]
+		if name == "" {
+			continue
+		}
+		self := privateDefaultSelf(info, td)
+		if self == nil {
+			continue
+		}
+		source := structDefaultRecords(info, self)
+		const arg = "_logos_value"
+		body := fl.privateDefaultHelperBody(source, plan, arg)
+		if body == "" {
+			continue
+		}
+		var tparams string
+		if list := self.TypeParams(); list.Len() != 0 {
+			params := make([]string, list.Len())
+			for i := range params {
+				params[i] = blankTypeParam(i) + " " + fl.privateDefaultType(list.At(i).Constraint())
+			}
+			tparams = "[" + strings.Join(params, ", ") + "]"
+		}
+		recv := "*" + td.Name.Value + fl.helperTypeArgs(self.TypeArgs())
+		fl.addGeneratedDecls(td.Pos(), "func "+name+tparams+"("+arg+" "+recv+") "+recv+" {\n"+body+"\treturn "+arg+"\n}\n")
+	}
+}
+
+func privateDefaultSelf(info *types2.Info, td *syntax.TypeDecl) *types2.Named {
+	obj, _ := info.Defs[td.Name].(*types2.TypeName)
+	if obj == nil {
+		return nil
+	}
+	self, _ := obj.Type().(*types2.Named)
+	if self == nil {
+		return nil
+	}
+	tparams := self.TypeParams()
+	if tparams.Len() == 0 {
+		return self
+	}
+	targs := make([]types2.Type, tparams.Len())
+	for i := range targs {
+		targs[i] = tparams.At(i)
+	}
+	inst, _ := types2.Instantiate(info.LogosContext, self, targs, false)
+	self, _ = inst.(*types2.Named)
+	return self
+}
+
+func (fl *fileLower) privateDefaultHelperBody(source structDefaultSource, plan map[string]string, arg string) string {
+	if source.named == nil {
+		return ""
+	}
+	var body strings.Builder
+	var typeArgs string
+	for _, d := range source.checked {
+		factory := plan[d.Owner+"."+d.Field]
+		if !privateDefaultField(d) || factory == "" {
+			continue
+		}
+		if body.Len() == 0 {
+			typeArgs = fl.helperTypeArgs(source.named.TypeArgs())
+		}
+		body.WriteByte('\t')
+		body.WriteString(arg)
+		body.WriteByte('.')
+		body.WriteString(d.Field)
+		body.WriteString(" = ")
+		body.WriteString(factory)
+		body.WriteString(typeArgs)
+		body.WriteString("()\n")
+	}
+	return body.String()
+}
+
+func (fl *fileLower) privateDefaultType(typ types2.Type) string {
+	return types2.LogosTypeStringWithNames(typ, fl.typeQualifier(), func(obj *types2.TypeName) string {
+		if tp, ok := obj.Type().(*types2.TypeParam); ok {
+			return blankTypeParam(tp.Index())
+		}
+		return ""
+	})
+}
+
+func (fl *fileLower) helperTypeArgs(args *types2.TypeList) string {
+	if args.Len() == 0 {
+		return ""
+	}
+	spelled := make([]string, args.Len())
+	for i := range spelled {
+		spelled[i] = fl.privateDefaultType(args.At(i))
+	}
+	return "[" + strings.Join(spelled, ", ") + "]"
+}
+
+// declTypeParams renders a type declaration's parameter list for a
+// generated function and the argument list that instantiates the type with
+// them. A blank parameter gets a reserved name so the type stays spellable.
+func declTypeParams(td *syntax.TypeDecl) (decl, use string) {
+	if td == nil || td.Name == nil || len(td.TParamList) == 0 {
+		return "", ""
+	}
+	params := make([]string, len(td.TParamList))
+	names := make([]string, len(td.TParamList))
+	for i, p := range td.TParamList {
+		names[i] = blankTypeParam(i)
+		if p.Name != nil && p.Name.Value != "_" {
+			names[i] = p.Name.Value
+		}
+		params[i] = names[i] + " " + renderExpr(p.Type)
+	}
+	return "[" + strings.Join(params, ", ") + "]", "[" + strings.Join(names, ", ") + "]"
+}
+
+func blankTypeParam(i int) string {
+	return "_logos_tp" + strconv.Itoa(i)
+}

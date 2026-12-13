@@ -222,38 +222,11 @@ type packageLower struct {
 	defScanned bool
 	files      []*syntax.File
 	src        map[*syntax.File][]byte
-	typeDecls  map[*types2.TypeName]*syntax.TypeDecl
-	declSrc    map[*syntax.TypeDecl][]byte
 	// ctLocalHoists maps hoisted const-for-local type declarations
 	// (fresh nodes) to the original iteration-local types they were
 	// copied from, so the finish pass can rebind instance type
 	// references to the package-level declarations.
 	ctLocalHoists map[*syntax.Name]*types2.TypeName
-}
-
-// declOf maps a package-level TypeName back to its TypeDecl and the file's
-// source bytes, lazily built on first use. It lets struct-default lowering
-// recover the owner instantiation from a derived type's declaration.
-func (pl *packageLower) declOf(tn *types2.TypeName) (*syntax.TypeDecl, []byte) {
-	if pl.typeDecls == nil {
-		pl.typeDecls = map[*types2.TypeName]*syntax.TypeDecl{}
-		pl.declSrc = map[*syntax.TypeDecl][]byte{}
-		for _, f := range pl.files {
-			syntax.Inspect(f, func(n syntax.Node) bool {
-				td, ok := n.(*syntax.TypeDecl)
-				if !ok || td.Name == nil {
-					return true
-				}
-				if o, ok := pl.info.Defs[td.Name].(*types2.TypeName); ok {
-					pl.typeDecls[o] = td
-					pl.declSrc[td] = pl.src[f]
-				}
-				return true
-			})
-		}
-	}
-	td := pl.typeDecls[tn]
-	return td, pl.declSrc[td]
 }
 
 // fileLower carries the state of lowering one file.

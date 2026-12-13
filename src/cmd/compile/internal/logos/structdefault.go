@@ -22,25 +22,42 @@ func (fl *fileLower) lowerStructDefaults() {
 	// factory text then renders the respelled form on its own.
 	fl.lowerTypeParamLits()
 	typeNames := fl.defaultTypeNames(fl.file)
+	var shadowedFactories map[string]bool
+	if len(typeNames) != 0 && len(fl.pkg.info.LogosFieldDefaults) != 0 {
+		for id := range fl.pkg.info.Defs {
+			if !strings.HasPrefix(id.Value, "LogosDefault_") {
+				continue
+			}
+			if shadowedFactories == nil {
+				shadowedFactories = make(map[string]bool)
+			}
+			shadowedFactories[id.Value] = true
+		}
+	}
 	fl.defaultDepScan()
 	// Fill before strip: a composite literal inside a field default gets
 	// its own missing fields here, so the factory body rendered from the
 	// default subtree carries the inner defaults. The fill splice inside
 	// the erased default span is dropped by stripFieldDefaults while the
 	// appended elements stay in the subtree that renderDefault prints.
+	wraps := make(map[syntax.Expr]syntax.Expr)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		if lit, ok := n.(*syntax.CompositeLit); ok {
-			fl.fillStructDefaults(lit)
+			fl.fillStructDefaults(lit, wraps)
 		}
 		return true
 	})
+	if len(wraps) != 0 {
+		replaceInnerFirst(fl.file, wraps)
+	}
 	stripped := make(map[*syntax.FieldDefault]bool)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		if st, ok := n.(*syntax.StructType); ok {
-			fl.stripFieldDefaults(st, stripped, typeNames)
+			fl.stripFieldDefaults(st, stripped, typeNames, shadowedFactories)
 		}
 		return true
 	})
+	fl.emitPrivateDefaultHelpers()
 }
 
 // lowerTypeParamLits respells an empty composite literal the checker admitted
@@ -48,6 +65,9 @@ func (fl *fileLower) lowerStructDefaults() {
 // as *new(T): a concrete substitution in a comptime instance carries the real
 // literal, while a plain generic emits the equivalent allocation.
 func (fl *fileLower) lowerTypeParamLits() {
+	if len(fl.pkg.info.LogosZeroLit) == 0 {
+		return
+	}
 	// Field defaults never emit their source: stripFieldDefaults erases
 	// the ` = default` span and renderDefault respells marked literals
 	// for the generated text. Respelling one in place would only corrupt
@@ -67,9 +87,24 @@ func (fl *fileLower) lowerTypeParamLits() {
 		}
 		return true
 	})
+	var localDefaults map[syntax.Node]bool
+	for _, defs := range fl.pkg.info.LogosFieldDefaults {
+		for _, d := range defs {
+			if d.Owner != "" || d.Default == nil {
+				continue
+			}
+			if localDefaults == nil {
+				localDefaults = make(map[syntax.Node]bool)
+			}
+			localDefaults[d.Default] = true
+		}
+	}
 	conv := make(map[syntax.Expr]syntax.Expr)
 	texts := make(map[syntax.Expr]string)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
+		if localDefaults[n] {
+			return false
+		}
 		if defaults[n] {
 			// The default node itself is erased whole; descending still
 			// respells a marked literal nested inside it ([]int{int{}}), and
@@ -202,29 +237,44 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 // deterministic suffix inside facts.FactoryNamePlan, so the factory always
 // exists under the same name that fact rows export.
 func (pl *packageLower) defaultFactoryPlan() map[string]string {
-	if pl.factoryPlan == nil {
-		pl.factoryPlan = facts.FactoryNamePlan(pl.info, pl.tpkg)
+	if pl.factoryPlan != nil {
+		return pl.factoryPlan
 	}
-	return pl.factoryPlan
+	plan := facts.FactoryNamePlan(pl.info, pl.tpkg)
+	pl.factoryPlan = plan
+	if len(plan) == 0 {
+		return plan
+	}
+	used := make(map[string]bool, len(plan))
+	for _, symbol := range plan {
+		used[symbol] = true
+	}
+	scope := pl.tpkg.Scope()
+	for _, name := range scope.Names() {
+		obj, ok := scope.Lookup(name).(*types2.TypeName)
+		if !ok || obj.IsAlias() {
+			continue
+		}
+		if _, ok := obj.Type().Underlying().(*types2.Struct); !ok {
+			continue
+		}
+		source := structDefaultRecords(pl.info, obj.Type())
+		if !slices.ContainsFunc(source.checked, privateDefaultField) {
+			continue
+		}
+		for symbol := range privateDefaultHelperNames(name) {
+			if used[symbol] || scope.Lookup(symbol) != nil {
+				continue
+			}
+			plan[name] = symbol
+			used[symbol] = true
+			break
+		}
+	}
+	return plan
 }
 
-// importQualifier returns the source qualifier ("pkg." or "") that names the
-// given package in this file, so generated calls survive elided, generic, and
-// aliased literals that carry no selector in lit.Type. synthQualifier reuses
-// the file's import spellings and registers a synthesized import when needed.
-func (fl *fileLower) importQualifier(pkg *types2.Package) string {
-	if pkg == nil || pkg == fl.pkg.tpkg {
-		return ""
-	}
-	q := fl.synthQualifier(pkg)
-	if q == "" || q == "." {
-		return ""
-	}
-	return q + "."
-}
-
-// typeQualifier adapts importQualifier to a types2.Qualifier so type
-// arguments rendered into generated calls use this file's import spellings.
+// typeQualifier uses this file's import spellings for generated types.
 func (fl *fileLower) typeQualifier() types2.Qualifier {
 	return func(p *types2.Package) string {
 		if p == nil || p == fl.pkg.tpkg {
@@ -238,141 +288,10 @@ func (fl *fileLower) typeQualifier() types2.Qualifier {
 	}
 }
 
-// ownerArgsText renders the type arguments the derived type named by obj
-// instantiates its owner with, recovered from obj's own declaration:
-// `type DbBox Box[string]` yields "[string]" and `type Derived[T] Box[T]`
-// under a `Derived[int]` literal yields "[int]" by substituting the literal's
-// arguments through Derived's parameter names. Returning "" means the
-// arguments cannot be recovered and the caller must not guess.
-func (fl *fileLower) ownerArgsText(obj, ownerObj types2.Object, litArgs *types2.TypeList) string {
-	tn, ok := obj.(*types2.TypeName)
-	if !ok {
-		return ""
-	}
-	td, dsrc := fl.pkg.declOf(tn)
-	if td == nil || dsrc == nil {
-		return ""
-	}
-	rhs, ok := fl.pkg.info.TypeOf(td.Type).(*types2.Named)
-	if !ok || rhs.Origin() == nil || rhs.Origin().Obj() != ownerObj {
-		return ""
-	}
-	var argExprs []syntax.Expr
-	if t, ok := td.Type.(*syntax.IndexExpr); ok {
-		if list, ok := t.Index.(*syntax.ListExpr); ok {
-			argExprs = list.ElemList
-		} else {
-			argExprs = []syntax.Expr{t.Index}
-		}
-	}
-	if len(argExprs) == 0 {
-		return ""
-	}
-	// Substitute the derived type's parameters with the literal's type
-	// arguments. Uses-bound Name nodes inside the index arguments carry the
-	// substitution, so composite arguments like []T rewrite to []int.
-	subst := map[types2.Object]string{}
-	qf := fl.typeQualifier()
-	for i, f := range td.TParamList {
-		if f.Name == nil || litArgs == nil || i >= litArgs.Len() {
-			continue
-		}
-		if o := fl.pkg.info.Defs[f.Name]; o != nil {
-			subst[o] = types2.TypeString(litArgs.At(i), qf)
-		}
-	}
-	starts := lineStarts(dsrc)
-	off := func(pos syntax.Pos) int {
-		return starts[pos.Line()-1] + int(pos.Col()) - 1
-	}
-	var parts []string
-	for _, arg := range argExprs {
-		from, to := off(syntax.StartPos(arg)), off(syntax.EndPos(arg))
-		// EndPos excludes closing delimiters (e.g. the ']' of a nested
-		// IndexExpr or the '}' of a struct type); extend the slice until
-		// the brackets balance. Strings and comments are skipped so
-		// delimiters inside a struct tag do not count.
-		depth, str := 0, byte(0)
-		esc := false
-		i := from
-		for i < len(dsrc) {
-			c := dsrc[i]
-			if str != 0 {
-				if esc {
-					esc = false
-				} else if c == '\\' && str != '`' {
-					esc = true
-				} else if c == str {
-					str = 0
-				}
-				i++
-				continue
-			}
-			if c == '/' && i+1 < len(dsrc) && dsrc[i+1] == '/' {
-				for i < len(dsrc) && dsrc[i] != '\n' {
-					i++
-				}
-				continue
-			}
-			if c == '/' && i+1 < len(dsrc) && dsrc[i+1] == '*' {
-				for i += 2; i+1 < len(dsrc) && !(dsrc[i] == '*' && dsrc[i+1] == '/'); i++ {
-				}
-				i += 2
-				continue
-			}
-			switch c {
-			case '"', '\'', '`':
-				str = c
-			case '[', '(', '{':
-				depth++
-			case ']', ')', '}':
-				depth--
-			}
-			i++
-			if i >= to && depth <= 0 {
-				break
-			}
-		}
-		text := string(dsrc[from:i])
-		type repl struct {
-			span
-			s string
-		}
-		var repls []repl
-		syntax.Inspect(arg, func(n syntax.Node) bool {
-			name, ok := n.(*syntax.Name)
-			if !ok {
-				return true
-			}
-			if s, ok := subst[fl.pkg.info.Uses[name]]; ok {
-				repls = append(repls, repl{span{off(name.Pos()), off(syntax.EndPos(name))}, s})
-			}
-			return true
-		})
-		for i := len(repls) - 1; i >= 0; i-- {
-			r := repls[i]
-			text = text[:r.start-from] + r.s + text[r.end-from:]
-		}
-		parts = append(parts, text)
-	}
-	return "[" + strings.Join(parts, ", ") + "]"
-}
-
-func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
+func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl, shadowedFactories map[string]bool) {
 	plan := fl.pkg.defaultFactoryPlan()
 	td := typeNames[st]
-	var tparams string
-	if td != nil && td.Name != nil && len(td.TParamList) > 0 {
-		var params []string
-		for _, p := range td.TParamList {
-			if p.Name != nil {
-				params = append(params, p.Name.Value+" "+renderExpr(p.Type))
-			} else {
-				params = append(params, renderExpr(p.Type))
-			}
-		}
-		tparams = "[" + strings.Join(params, ", ") + "]"
-	}
+	tparams, _ := declTypeParams(td)
 	for i, f := range st.FieldList {
 		fd, ok := f.Type.(*syntax.FieldDefault)
 		if !ok {
@@ -399,9 +318,11 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if fname == "" {
 			continue
 		}
-		text := "func " + fname + tparams +
-			"() " + renderExpr(fd.Type) + " {\n\treturn " + fl.renderDefault(fd.Default) + "\n}\n"
-		fl.addGeneratedDecls(fd.Pos(), text)
+		body := tparams + "() " + renderExpr(fd.Type) + " {\n\treturn " + fl.renderDefault(fd.Default) + "\n}\n"
+		fl.addGeneratedDecls(fd.Pos(), "func "+fname+body)
+		if shadowedFactories[fname] {
+			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
+		}
 	}
 }
 
@@ -458,7 +379,7 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 				continue
 			}
 			key := ""
-			if td != nil && td.Name != nil && f.Name != nil {
+			if td != nil && td.Name != nil && f.Name != nil && f.Name.Value != "_" {
 				key = td.Name.Value + "." + f.Name.Value
 			}
 			syntax.Inspect(fd.Default, func(m syntax.Node) bool {
@@ -494,7 +415,8 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 					fl.pkg.defInside = map[*syntax.CompositeLit][]string{}
 				}
 				fl.pkg.defInside[lit] = append(fl.pkg.defInside[lit], key)
-				for _, d := range fl.missingDefaults(lit, true) {
+				missing, _ := fl.missingDefaults(lit, true)
+				for _, d := range missing {
 					if d.key == "" {
 						continue
 					}
@@ -567,7 +489,7 @@ func (fl *fileLower) defReaches(key string, targets []string) bool {
 	return visit(key)
 }
 
-func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit) {
+func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit, wraps map[syntax.Expr]syntax.Expr) {
 	if fl.pkg.inDefault[lit] && fl.defFillOver {
 		// The expansion budget already reported: stop rendering nested
 		// defaults instead of doing the remaining exponential work.
@@ -578,8 +500,8 @@ func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit) {
 		// generated default has no source span to reuse as a spread operand.
 		return
 	}
-	missing := fl.missingDefaults(lit, false)
-	if targets := fl.pkg.defInside[lit]; len(targets) > 0 {
+	missing, private := fl.missingDefaults(lit, false)
+	if targets := fl.pkg.defInside[lit]; len(targets) != 0 {
 		keep := missing[:0]
 		for _, d := range missing {
 			if d.key != "" && fl.defReaches(d.key, targets) {
@@ -590,20 +512,27 @@ func (fl *fileLower) fillStructDefaults(lit *syntax.CompositeLit) {
 		}
 		missing = keep
 	}
-	if len(missing) == 0 {
+	if len(missing) != 0 {
+		native, text := fl.structDefaultFields(lit.Pos(), missing)
+		lit.ElemList = append(native, lit.ElemList...)
+		lit.NKeys += len(native)
+		brace := fl.literalBrace(lit)
+		fl.add(brace+1, brace+1, text)
+		fl.chargeDefaultFill(lit, len(text))
+	}
+	if private {
+		fl.wrapPrivateDefaults(lit, wraps)
+	}
+}
+
+func (fl *fileLower) chargeDefaultFill(lit *syntax.CompositeLit, n int) {
+	if !fl.pkg.inDefault[lit] {
 		return
 	}
-	native, text := fl.structDefaultFields(lit.Pos(), missing)
-	lit.ElemList = append(native, lit.ElemList...)
-	lit.NKeys += len(native)
-	brace := fl.literalBrace(lit)
-	fl.add(brace+1, brace+1, text)
-	if fl.pkg.inDefault[lit] {
-		fl.defFillBytes += len(text)
-		if fl.defFillBytes > defFillBudget && !fl.defFillOver {
-			fl.defFillOver = true
-			base.Errorf("%s: logos: nested field defaults exceed the %d-byte expansion budget", lit.Pos().String(), defFillBudget)
-		}
+	fl.defFillBytes += n
+	if fl.defFillBytes > defFillBudget && !fl.defFillOver {
+		fl.defFillOver = true
+		base.Errorf("%s: logos: nested field defaults exceed the %d-byte expansion budget", lit.Pos().String(), defFillBudget)
 	}
 }
 
@@ -625,34 +554,29 @@ func (fl *fileLower) structDefaultFields(pos syntax.Pos, defaults []structDefaul
 // keeps the factory keys but skips rendering default text: the
 // dependency scan calls it on literals of other files, whose positions
 // this file's line table cannot resolve.
-func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) []structDefault {
+func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([]structDefault, bool) {
 	t := fl.pkg.info.TypeOf(lit)
 	if t == nil {
-		return nil
+		return nil, false
 	}
 	u, _ := ctLiteralType(lit, t)
 	st, _ := u.Underlying().(*types2.Struct)
 	if st == nil {
-		return nil
+		return nil, false
 	}
+	source := structDefaultRecords(fl.pkg.info, u)
 	named, _ := u.(*types2.Named)
-	defs := fl.pkg.info.LogosFieldDefaults[st]
-	if len(defs) == 0 && named != nil {
-		origin, _ := named.Origin().Underlying().(*types2.Struct)
-		defs = fl.pkg.info.LogosFieldDefaults[origin]
-	}
-	var obj *types2.TypeName
-	if named != nil {
-		obj = named.Obj()
-	}
 	var imported []facts.DefaultFact
-	if len(defs) == 0 && obj != nil && obj.Pkg() != nil && obj.Pkg() != fl.pkg.tpkg {
-		if f, ok := facts.Lookup(obj.Pkg().Path()); ok && f != nil {
-			imported = f.Defaults
+	if len(source.checked) == 0 && len(source.archived) == 0 && named != nil && !keysOnly {
+		pkg := named.Obj().Pkg()
+		if pkg != nil && pkg != fl.pkg.tpkg {
+			if f, ok := facts.Lookup(pkg.Path()); ok && f != nil {
+				imported = f.Defaults
+			}
 		}
 	}
-	if len(defs) == 0 && len(imported) == 0 {
-		return nil
+	if len(source.checked) == 0 && len(source.archived) == 0 && len(imported) == 0 {
+		return nil, false
 	}
 	present := make(map[string]bool)
 	for _, spread := range fl.pkg.info.LogosSpreads[lit] {
@@ -666,82 +590,63 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) []
 		}
 		kv, ok := syntax.Unparen(e).(*syntax.KeyValueExpr)
 		if !ok {
-			return nil
+			return nil, false
 		}
 		if key, ok := syntax.Unparen(kv.Key).(*syntax.Name); ok {
 			present[key.Value] = true
 		}
 	}
 	var out []structDefault
-	for _, d := range defs {
+	for _, d := range source.checked {
 		if present[d.Field] {
 			continue
 		}
-		sd := structDefault{field: d.Field, key: d.Owner + "." + d.Field}
-		if !keysOnly {
-			sd.text = fl.localDefaultValue(named, d)
-		}
-		out = append(out, sd)
-	}
-	for _, d := range imported {
-		if d.Type != obj.Name() || present[d.Field] {
-			continue
-		}
 		sd := structDefault{field: d.Field}
-		if !keysOnly {
-			sd.text = fl.importedDefaultValue(named, d)
+		if d.Owner != "" {
+			sd.key = d.Owner + "." + d.Field
 		}
-		out = append(out, sd)
-	}
-	return out
-}
-
-func (fl *fileLower) localDefaultValue(named *types2.Named, d types2.LogosFieldDefault) string {
-	fname := fl.pkg.defaultFactoryPlan()[d.Owner+"."+d.Field]
-	if fname == "" {
-		return fl.renderDefault(d.Default)
-	}
-	if named == nil {
-		return fname + "()"
-	}
-	owner, _ := fl.pkg.tpkg.Scope().Lookup(d.Owner).(*types2.TypeName)
-	obj := named.Obj()
-	if obj == owner {
-		return fname + fl.defaultTypeArgs(named.TypeArgs()) + "()"
-	}
-	if owner != nil {
-		if typ, ok := owner.Type().(*types2.Named); ok && typ.TypeParams().Len() != 0 {
-			if args := fl.ownerArgsText(obj, owner, named.TypeArgs()); args != "" {
-				return fname + args + "()"
+		if !keysOnly {
+			if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
+				sd.text = fl.defaultFactoryCall(lit.Pos(), name, fl.pkg.tpkg, source.named.TypeArgs())
+			} else {
+				sd.text = fl.boundDefault(lit.Pos(), d.Default, source.named)
 			}
 		}
+		out = append(out, sd)
 	}
-	return fname + "()"
-}
-
-func (fl *fileLower) importedDefaultValue(named *types2.Named, d facts.DefaultFact) string {
-	obj := named.Obj()
-	owner, sym, ok := strings.Cut(d.Text, "/")
-	if !ok {
-		owner, sym = "", owner
+	if keysOnly {
+		return out, false
 	}
-	name := fl.importQualifier(obj.Pkg()) + sym
-	if owner == obj.Name() {
-		name += fl.defaultTypeArgs(named.TypeArgs())
+	private := false
+	addImported := func(name string, factory *types2.Func, fact *facts.DefaultFact) {
+		if present[name] || name == "_" {
+			return
+		}
+		owner := source.named
+		if fact != nil {
+			owner, factory = factDefaultFactory(named, *fact)
+		}
+		field := fl.checkedDefaultField(lit.Pos(), st, name, owner, factory)
+		if field == nil {
+			return
+		}
+		if !field.Exported() && field.Pkg() != fl.pkg.tpkg {
+			private = true
+			return
+		}
+		text := fl.defaultFactoryCall(lit.Pos(), factory.Name(), factory.Pkg(), owner.TypeArgs())
+		out = append(out, structDefault{field: name, text: text})
 	}
-	return name + "()"
-}
-
-func (fl *fileLower) defaultTypeArgs(args *types2.TypeList) string {
-	if args.Len() == 0 {
-		return ""
+	for _, d := range source.archived {
+		addImported(d.Field, d.Factory, nil)
 	}
-	parts := make([]string, args.Len())
-	qualify := fl.typeQualifier()
-	for i := range parts {
-		parts[i] = types2.TypeString(args.At(i), qualify)
+	for i := range imported {
+		d := &imported[i]
+		if d.Type == named.Obj().Name() {
+			addImported(d.Field, nil, d)
+		}
 	}
-	return "[" + strings.Join(parts, ", ") + "]"
+	return out, private
 }
 
 func (fl *fileLower) literalBrace(lit *syntax.CompositeLit) int {
@@ -939,7 +844,7 @@ func (w ctWalker) ctStructDefaultFields(lit *syntax.CompositeLit, concrete, sema
 	if st == nil || (len(lit.ElemList) != 0 && lit.NKeys == 0 && !w.fl.hasSpread(lit)) {
 		return ctDefaultFields{}
 	}
-	source := w.ctDefaultRecords(semantic)
+	source := structDefaultRecords(w.fl.pkg.info, semantic)
 	if source.named == nil && len(source.checked) == 0 {
 		return ctDefaultFields{}
 	}
@@ -985,6 +890,9 @@ func (w ctWalker) ctStructDefaultFields(lit *syntax.CompositeLit, concrete, sema
 		add(field, w.ctDefaultLocal(lit, d.Default, field.Type(), source.named, active))
 	}
 	for _, row := range source.archived {
+		if row.Field == "_" {
+			continue
+		}
 		field := missing(row.Field)
 		if field == nil {
 			continue
@@ -1045,37 +953,36 @@ func (w ctWalker) ctDefaultThunk(pos syntax.Pos, typ types2.Type, name string, v
 	return callOf(pos, wrap, nil)
 }
 
-type ctDefaultSource struct {
+type structDefaultSource struct {
 	named    *types2.Named
 	checked  []types2.LogosFieldDefault
 	archived []types2.LogosCtNamedDefault
 }
 
-func (w ctWalker) ctDefaultRecords(t types2.Type) ctDefaultSource {
-	info := w.fl.pkg.info
+func structDefaultRecords(info *types2.Info, t types2.Type) structDefaultSource {
 	st, _ := t.Underlying().(*types2.Struct)
 	n, _ := t.(*types2.Named)
 	if n == nil {
-		return ctDefaultSource{checked: info.LogosFieldDefaults[st]}
+		return structDefaultSource{checked: info.LogosFieldDefaults[st]}
 	}
 	for n != nil {
 		if defs := info.LogosCtImportedNamedDefaults(n); len(defs) != 0 {
-			return ctDefaultSource{named: n, archived: defs}
+			return structDefaultSource{named: n, archived: defs}
 		}
 		rhs, _ := types2.Unalias(info.LogosCtNamedRHS(n)).(*types2.Named)
 		if rhs == nil {
 			origin, _ := n.Origin().Underlying().(*types2.Struct)
 			if defs := info.LogosFieldDefaults[origin]; len(defs) != 0 {
-				return ctDefaultSource{named: n, checked: defs}
+				return structDefaultSource{named: n, checked: defs}
 			}
 			concrete, _ := n.Underlying().(*types2.Struct)
 			if defs := info.LogosFieldDefaults[concrete]; len(defs) != 0 {
-				return ctDefaultSource{named: n, checked: defs}
+				return structDefaultSource{named: n, checked: defs}
 			}
 		}
 		n = rhs
 	}
-	return ctDefaultSource{}
+	return structDefaultSource{}
 }
 
 func (w ctWalker) ctDefaultFactory(lit *syntax.CompositeLit, typ *types2.Named, d types2.LogosFieldDefault) syntax.Expr {
