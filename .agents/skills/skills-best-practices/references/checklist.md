@@ -77,5 +77,6 @@ for path in Path("..").rglob("SKILL.md"):
     fields = yaml.safe_load(header)
     if fields["name"] != path.parent.name or not fields["description"].strip():
         raise SystemExit(f"{path}: mismatched name or blank description")
+    check(0, "--name=" + fields["name"], "--description", fields["description"])
 PY
 ```
