@@ -1,6 +1,7 @@
 ---
 name: landlock-write-jail-launcher
-description: "Filesystem isolation, sandbox write jails, and storage safety: building and auditing Landlock write-jail launchers, isolating process writes to permitted directories, local session artifact URI path resolution, preventing tracked MEMORY_DIR git commits, preserving durable outline and plan state before rewrite passes, cargo build failure diagnosis from tmpfs inode exhaustion, unblocking stale Codex reflector stop-hook gates, and Windows extended-length verbatim path prefix normalization."---
+description: "Filesystem isolation, sandbox write jails, and storage safety: building and auditing Landlock write-jail launchers, isolating process writes to permitted directories, local session artifact URI path resolution, preventing tracked MEMORY_DIR git commits, preserving durable outline and plan state before rewrite passes, cargo build failure diagnosis from tmpfs inode exhaustion, unblocking stale Codex reflector stop-hook gates, and Windows extended-length verbatim path prefix normalization."
+---
 
 # Build a Landlock write-jail launcher
 

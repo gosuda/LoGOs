@@ -1,6 +1,7 @@
 ---
 name: tui-gif-pr-preview
-description: "Terminal, TUI, PTY, and browser UI verification and demo recording: recording animated GIF previews via asciinema and agg without browser capture, headless DOM and rendered state verification for static UI, Bun PTY Terminal.write exact-once backpressure handling, end-to-end TUI PTY smoke testing, interactive PTY fork and honest child waitpid exit probing, PTY rawText timeout cell-diff fragmentation triage, and rendered-row caret-column live screen buffer inspection."---
+description: "Terminal, TUI, PTY, and browser UI verification and demo recording: recording animated GIF previews via asciinema and agg without browser capture, headless DOM and rendered state verification for static UI, Bun PTY Terminal.write exact-once backpressure handling, end-to-end TUI PTY smoke testing, interactive PTY fork and honest child waitpid exit probing, PTY rawText timeout cell-diff fragmentation triage, and rendered-row caret-column live screen buffer inspection."
+---
 
 # Record a terminal demo GIF without a browser
 
