@@ -41,8 +41,12 @@ func TestLogosAutovecPageProgress(t *testing.T) {
 	var source strings.Builder
 	source.WriteString(autovecPageChild)
 	widths := [...]int{1, 2, 4, 8}
-	for _, size := range widths {
-		fmt.Fprintf(&source, autovecPageKernel, size*8, size*8)
+	var storeLines [len(widths)]int
+	for k, size := range widths {
+		kernel := fmt.Sprintf(autovecPageKernel, size*8, size*8)
+		beforeStore, _, _ := strings.Cut(kernel, "dst[i] = ")
+		storeLines[k] = strings.Count(source.String(), "\n") + strings.Count(beforeStore, "\n") + 1
+		source.WriteString(kernel)
 	}
 	if err := os.WriteFile(sourcePath, []byte(source.String()), 0600); err != nil {
 		t.Fatal(err)
@@ -70,10 +74,17 @@ func TestLogosAutovecPageProgress(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s build: %v\n%s", build.name, err, report)
 		}
-		for _, size := range widths {
+		for k, size := range widths {
 			message := fmt.Sprintf("autovectorized %d-bit integer loop with %d lanes", size*8, 16/size)
 			if n := bytes.Count(report, []byte(message)); n != build.reports {
 				t.Fatalf("%s build: found %d reports for %q, want %d\n%s", build.name, n, message, build.reports, report)
+			}
+			if build.reports == 0 {
+				continue
+			}
+			target := regexp.MustCompile(fmt.Sprintf(`(?m)(?:^|/)main\.go:%d:[0-9]+: %s$`, storeLines[k], regexp.QuoteMeta(message)))
+			if !target.Match(report) {
+				t.Fatalf("%s build: %q is not reported at the mapPage%d store on line %d\n%s", build.name, message, size*8, storeLines[k], report)
 			}
 		}
 		if build.amd64 == "v4" && !cpu.X86.HasAVX512 {
@@ -131,7 +142,10 @@ func TestLogosAutovecPageProgress(t *testing.T) {
 				}
 			}
 			run("first-load-inside-page", autovecPageCase{bases: aligned, start: 1, length: 2*lanes + 1, inaccessible: 1 << 5})
-			run("recover-store-inside-page", autovecPageCase{bases: aligned, start: 1, length: 2*lanes + 1, readOnly: 1 << 2, recoverFault: true})
+			storeInside := autovecPageCase{bases: aligned, start: 1, length: 2*lanes + 1, readOnly: 1 << 2}
+			run("store-inside-page", storeInside)
+			storeInside.recoverFault = true
+			run("recover-store-inside-page", storeInside)
 			bases := aligned
 			bases[0] -= 2 * lanes * size
 			bases[2] -= (2*lanes - 1) * size
@@ -218,7 +232,7 @@ func checkAutovecPageWitness(t *testing.T, exe string, got, want []byte) {
 func (tc autovecPageCase) check(t *testing.T, executables []string, size, page int, initial []byte) {
 	t.Helper()
 	want := bytes.Clone(initial)
-	faultPage := -1
+	faultPage, faultElement := -1, 0
 	bLength := tc.length
 	if tc.shortB != 0 {
 		bLength = tc.shortB
@@ -228,7 +242,7 @@ func (tc autovecPageCase) check(t *testing.T, executables []string, size, page i
 		dst, a, b := tc.bases[0]+final*size, tc.bases[1]+final*size, tc.bases[2]+final*size
 		for _, addr := range []int{a, b} {
 			if pageIndex := (addr + size - 1) / page; tc.inaccessible&(1<<pageIndex) != 0 {
-				faultPage = pageIndex
+				faultPage, faultElement = pageIndex, addr
 				break
 			}
 		}
@@ -236,7 +250,7 @@ func (tc autovecPageCase) check(t *testing.T, executables []string, size, page i
 			break
 		}
 		if pageIndex := (dst + size - 1) / page; (tc.readOnly|tc.inaccessible)&(1<<pageIndex) != 0 {
-			faultPage = pageIndex
+			faultPage, faultElement = pageIndex, dst
 			break
 		}
 		carry := 37
@@ -317,10 +331,12 @@ func (tc autovecPageCase) check(t *testing.T, executables []string, size, page i
 			}
 		}
 		if faultPage >= 0 {
-			if address < base || (address-base)/uint64(page) != uint64(faultPage) {
-				t.Fatalf("%s fault address %#x (mapping %#x), want page %d\n%s", filepath.Base(exe), address, base, faultPage, out)
-			}
 			faultOffset = address - base
+			if address < base || faultOffset/uint64(page) != uint64(faultPage) ||
+				faultOffset < uint64(faultElement) || faultOffset >= uint64(faultElement+size) {
+				t.Fatalf("%s fault address %#x (mapping %#x), scalar progress requires page %d inside element %d at offset %#x\n%s",
+					filepath.Base(exe), address, base, faultPage, final, faultElement, out)
+			}
 		}
 		got, err := os.ReadFile(path)
 		if err != nil {
