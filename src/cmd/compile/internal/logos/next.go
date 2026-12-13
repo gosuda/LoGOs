@@ -5,16 +5,20 @@
 package logos
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"go/constant"
+	"slices"
+	"sort"
 	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
 
-const NextVersion = "logos-next-scan-2"
+const NextVersion = "logos-next-scan-3"
 
 type NextEdit struct {
 	Rule        string `json:"rule"`
@@ -50,9 +54,10 @@ type NextPackageReport struct {
 }
 
 const (
-	nextRuleErrReturn = "err-return"
-	nextRuleLoopChain = "loop-chain"
-	nextRuleSprintf   = "sprintf-interp"
+	nextRuleErrReturn    = "err-return"
+	nextRuleLoopChain    = "loop-chain"
+	nextRuleSprintf      = "sprintf-interp"
+	nextRuleMapIndexZero = "map-index-zero"
 )
 
 func ScanNext(info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, names map[*syntax.File]string) []NextFileReport {
@@ -120,42 +125,143 @@ func (s *nextScan) scanFile(f *syntax.File, data []byte, name string) NextFileRe
 
 func (s *nextScan) checkRename(f *syntax.File) *NextTask {
 	allowed := make(map[*syntax.IndexExpr]bool)
+	unevaluated := make(map[*syntax.IndexExpr]bool)
 	var issue *NextTask
+	review := func(line, col int) {
+		task := mapReview(line, col)
+		if issue == nil {
+			issue = task
+		} else {
+			s.tasks = append(s.tasks, *task)
+		}
+	}
 	syntax.Inspect(f, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
-			lhs, many := n.Lhs.(*syntax.ListExpr)
-			if many {
-				for _, e := range lhs.ElemList {
-					nextAllowIndex(allowed, e)
-				}
-				if len(lhs.ElemList) == 2 {
-					nextAllowIndex(allowed, n.Rhs)
-				}
-			} else {
-				nextAllowIndex(allowed, n.Lhs)
+			nextAllowTargets(allowed, n.Lhs, n.Rhs)
+		case *syntax.VarDecl:
+			if len(n.NameList) == 2 {
+				nextAllowIndex(allowed, n.Values)
+			}
+		case *syntax.RangeClause:
+			nextAllowTargets(allowed, n.Lhs, nil)
+			if unwrapParen(n.X).GetTypeInfo().Value != nil {
+				markMapReads(unevaluated, n.X)
+			}
+		case *syntax.CallExpr:
+			if n.GetTypeInfo().Value != nil {
+				markMapReads(unevaluated, n)
 			}
 		case *syntax.IndexExpr:
-			if issue == nil && n.GetTypeInfo().HasOk() && !allowed[n] {
-				line := int(n.Pos().Line())
-				issue = &NextTask{
-					Category:    "ai-patch",
-					Rule:        "map-index-option",
-					StartLine:   line,
-					EndLine:     line,
-					Instruction: "single-result map access changes to an option in LoGOs; preserve the Go zero on a missing key before converting",
+			if !allowed[n] && n.GetTypeInfo().HasOk() && (unevaluated[n] || !s.mapRead(n)) {
+				review(int(n.Pos().Line()), int(n.Pos().Col()))
+			}
+		}
+		return true
+	})
+	s.resolveMapOverlaps(review)
+	return issue
+}
+
+func markMapReads(reads map[*syntax.IndexExpr]bool, e syntax.Expr) {
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if _, ok := n.(*syntax.FuncLit); ok {
+			return false
+		}
+		if index, ok := n.(*syntax.IndexExpr); ok && index.GetTypeInfo().HasOk() {
+			reads[index] = true
+		}
+		return true
+	})
+}
+
+func (s *nextScan) resolveMapOverlaps(review func(int, int)) {
+	slices.SortFunc(s.edits, func(a, b NextEdit) int {
+		return cmp.Or(cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.StartCol, b.StartCol))
+	})
+	kept := s.edits[:0]
+	for len(s.edits) > 0 {
+		outer := s.edits[0]
+		count := 1
+		for _, next := range s.edits[1:] {
+			if next.StartLine > outer.EndLine || next.StartLine == outer.EndLine && next.StartCol >= outer.EndCol {
+				break
+			}
+			count++
+		}
+		if count == 1 {
+			kept = append(kept, outer)
+		} else {
+			for _, edit := range s.edits[:count] {
+				if edit.Rule == nextRuleMapIndexZero {
+					review(edit.StartLine, edit.StartCol)
 				}
 			}
 		}
-		return issue == nil
-	})
-	return issue
+		s.edits = s.edits[count:]
+	}
+	s.edits = kept
+}
+
+func nextAllowTargets(allowed map[*syntax.IndexExpr]bool, target, rhs syntax.Expr) {
+	lhs, many := target.(*syntax.ListExpr)
+	if !many {
+		nextAllowIndex(allowed, target)
+		return
+	}
+	for _, e := range lhs.ElemList {
+		nextAllowIndex(allowed, e)
+	}
+	if len(lhs.ElemList) == 2 {
+		nextAllowIndex(allowed, rhs)
+	}
 }
 
 func nextAllowIndex(allowed map[*syntax.IndexExpr]bool, e syntax.Expr) {
 	if index, ok := unwrapParen(e).(*syntax.IndexExpr); ok {
 		allowed[index] = true
 	}
+}
+
+func mapReview(line, col int) *NextTask {
+	return &NextTask{
+		Category:    "ai-patch",
+		Rule:        nextRuleMapIndexZero,
+		StartLine:   line,
+		EndLine:     line,
+		Instruction: fmt.Sprintf("single-result map access at column %d changes to an option in LoGOs; preserve the Go zero on a missing key before converting", col),
+	}
+}
+
+func (s *nextScan) mapRead(n *syntax.IndexExpr) bool {
+	if ctExprHasDirectRecover(n, s.info) {
+		return false
+	}
+	basic, ok := s.info.TypeOf(n).Underlying().(*types2.Basic)
+	if !ok {
+		return false
+	}
+	var zero string
+	switch info := basic.Info(); {
+	case info&types2.IsBoolean != 0:
+		zero = "(0 != 0)"
+	case info&types2.IsString != 0:
+		zero = `""`
+	case info&(types2.IsInteger|types2.IsFloat) != 0:
+		zero = "0"
+	default:
+		return false
+	}
+	start, ok := s.startOf(n)
+	if !ok {
+		return false
+	}
+	end, ok := s.endOf(n)
+	if !ok || start >= end || s.src[end-1] != ']' {
+		return false
+	}
+	s.emitEdit(nextRuleMapIndexZero, start, end, "("+string(s.src[start:end])+" ?? "+zero+")")
+	return true
 }
 
 func (s *nextScan) closures(fn *syntax.FuncDecl, ctx nextCtx) {
@@ -657,28 +763,21 @@ func lastFunc(lo, hi int, src []byte) int {
 	return found
 }
 
-func (s *nextScan) emitInterpolation(start, end int, replacement string) {
+func (s *nextScan) emitEdit(rule string, start, end int, replacement string) {
 	sl, sc := s.lineCol(start)
 	el, ec := s.lineCol(end)
 	s.edits = append(s.edits, NextEdit{
-		Rule:        nextRuleSprintf,
+		Rule:        rule,
 		StartLine:   sl,
 		StartCol:    sc,
 		EndLine:     el,
 		EndCol:      ec,
 		Replacement: replacement,
 	})
-	s.skip = append(s.skip, [2]int{sl, el})
 }
 
 func (s *nextScan) lineCol(off int) (int, int) {
-	line := 0
-	for i, st := range s.starts {
-		if st > off {
-			break
-		}
-		line = i
-	}
+	line := sort.Search(len(s.starts), func(i int) bool { return s.starts[i] > off }) - 1
 	return line + 1, off - s.starts[line] + 1
 }
 

@@ -95,7 +95,7 @@ func (s *nextScan) sprintfFile(f *syntax.File) {
 			s.sprintfTask(ev.call, "fmt.Sprintf is the file's last fmt use; convert it by hand and drop the fmt import if it becomes unused")
 			continue
 		}
-		s.emitInterpolation(ev.start, ev.end, ev.rep+ev.trailing)
+		s.emitEdit(nextRuleSprintf, ev.start, ev.end, ev.rep+ev.trailing)
 	}
 }
 
