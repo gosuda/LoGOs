@@ -40,11 +40,15 @@ func (e *evaluator) top() *frame {
 }
 
 func (e *evaluator) step(pos syntax.Pos) error {
+	return e.stepWithCaller(pos, nil)
+}
+
+func (e *evaluator) stepWithCaller(pos syntax.Pos, caller *callerSize) error {
 	e.steps++
 	if e.steps > e.cfg.MaxSteps {
 		return &Error{Code: CodeStepLimit, Pos: pos}
 	}
-	total, err := e.checkSize()
+	total, err := e.checkSizeWithCaller(caller, nil)
 	if err != nil {
 		err.Pos = pos
 		return err

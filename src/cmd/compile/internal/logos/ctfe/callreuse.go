@@ -34,7 +34,24 @@ type callResult struct {
 type callMemo struct {
 	host  Host
 	reads uint64
-	calls map[callKey]callResult
+	calls *callTable
+}
+
+type callTable struct {
+	first  callKey
+	result callResult
+	many   map[callKey]callResult
+}
+
+func (t *callTable) lookup(key *callKey) (callResult, bool) {
+	if t == nil {
+		return callResult{}, false
+	}
+	if t.many == nil {
+		return t.result, t.first == *key
+	}
+	hit, found := t.many[*key]
+	return hit, found
 }
 
 func (m *callMemo) Resolve(id *syntax.Name) Entity {
@@ -85,21 +102,6 @@ func (r callResult) value(t *Type) Value {
 	return intValue(new(big.Int).SetUint64(r.bits), t, r.constant)
 }
 
-func (e *evaluator) scalarCallerBytes() (int64, bool) {
-	var total int64
-	for _, fr := range e.frames[:len(e.frames)-1] {
-		for _, scope := range fr.scopes {
-			for _, v := range scope {
-				if v.IsComposite() {
-					return 0, false
-				}
-				total += e.valueSize(v, nil)
-			}
-		}
-	}
-	return total, true
-}
-
 func (e *evaluator) reusableSignature(fn *Func) bool {
 	if !fn.Const || fn.Variadic || len(fn.Params) > len(callKey{}.args) || e.inSwitch != 0 {
 		return false
@@ -120,8 +122,11 @@ func (e *evaluator) reuseKey(fr *frame) (callKey, bool) {
 	key.result = fn.Results[0].Kind
 	for i, p := range fn.Params {
 		name := p.Decl.Value
+		if !reusableType(p.Type) {
+			return key, false
+		}
 		v := fr.scopes[0][name]
-		if !reusableType(p.Type) || v.typ != p.Type {
+		if v.typ != p.Type {
 			return key, false
 		}
 		bits, ok := scalarBits(v)
@@ -132,27 +137,39 @@ func (e *evaluator) reuseKey(fr *frame) (callKey, bool) {
 		key.args[i].kind = p.Type.Kind
 		key.args[i].bits = bits
 	}
-	var ok bool
-	key.caller, ok = e.scalarCallerBytes()
-	return key, ok
+	return key, true
 }
 
-func (e *evaluator) execCallBody(fr *frame) (flow, error) {
+func (e *evaluator) execCallBody(fr *frame, pos syntax.Pos, args []Value) (flow, error) {
 	key, ok := e.reuseKey(fr)
-	if !ok {
+	var caller callerSize
+	var capture *callerSize
+	if ok {
+		capture = &caller
+	}
+	if err := e.stepWithCaller(pos, capture); err != nil {
+		return flow{}, err
+	}
+	if !ok || caller.composite {
 		return e.execBlock(fr, fr.fn.Body)
 	}
+	key.caller = caller.bytes
 	if e.memo == nil {
 		e.memo = &callMemo{host: e.h}
 		e.h = e.memo
 	}
 	m := e.memo
-	if hit, found := m.calls[key]; found {
+	if hit, found := m.calls.lookup(&key); found {
 		if hit.steps > e.cfg.MaxSteps-e.steps {
 			return e.execBlock(fr, fr.fn.Body)
 		}
 		e.steps += hit.steps
-		return flow{returned: true, values: []Value{hit.value(fr.fn.Results[0])}}, nil
+		v := hit.value(fr.fn.Results[0])
+		if len(args) == 0 {
+			return flow{returned: true, values: []Value{v}}, nil
+		}
+		args[0] = v
+		return flow{returned: true, values: args[:1:1]}, nil
 	}
 	start, reads := e.steps, m.reads
 	f, err := e.execBlock(fr, fr.fn.Body)
@@ -163,7 +180,10 @@ func (e *evaluator) execCallBody(fr *frame) (flow, error) {
 }
 
 func (m *callMemo) admit(key *callKey, f *flow, cost int, reads uint64) {
-	if !f.returned || len(f.values) != 1 || m.reads != reads || cost < minReuseSteps || len(m.calls) >= maxReuseCalls {
+	if !f.returned || len(f.values) != 1 || m.reads != reads || cost < minReuseSteps {
+		return
+	}
+	if m.calls != nil && len(m.calls.many) >= maxReuseCalls {
 		return
 	}
 	v := f.values[0]
@@ -171,8 +191,18 @@ func (m *callMemo) admit(key *callKey, f *flow, cost int, reads uint64) {
 	if !ok {
 		return
 	}
+	result := callResult{steps: cost, bits: bits, constant: v.constant}
 	if m.calls == nil {
-		m.calls = make(map[callKey]callResult)
+		m.calls = &callTable{first: *key, result: result}
+		return
 	}
-	m.calls[*key] = callResult{steps: cost, bits: bits, constant: v.constant}
+	t := m.calls
+	if t.many == nil {
+		if t.first == *key {
+			t.result = result
+			return
+		}
+		t.many = map[callKey]callResult{t.first: t.result}
+	}
+	t.many[*key] = result
 }

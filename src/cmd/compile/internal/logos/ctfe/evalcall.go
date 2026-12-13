@@ -130,11 +130,8 @@ func (e *evaluator) evalUserCall(fr *frame, fn *Func, c *syntax.CallExpr) ([]Val
 		}
 		e.declare(nfr, name, zeroValue(fn.Results[i]))
 	}
-	if err := e.step(posOf(c)); err != nil {
-		return nil, false, err
-	}
 	e.depth++
-	f, err := e.execCallBody(nfr)
+	f, err := e.execCallBody(nfr, posOf(c), args)
 	e.depth--
 	if err != nil {
 		return nil, false, err

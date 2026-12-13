@@ -1689,7 +1689,16 @@ func (e *evaluator) evalExtremum(op syntax.Operator, fr *frame, c *syntax.CallEx
 	return best, nil
 }
 
+type callerSize struct {
+	bytes     int64
+	composite bool
+}
+
 func (e *evaluator) checkSize(extras ...Value) (int64, *Error) {
+	return e.checkSizeWithCaller(nil, extras)
+}
+
+func (e *evaluator) checkSizeWithCaller(caller *callerSize, extras []Value) (int64, *Error) {
 	seen := map[any]bool{}
 	var total int64
 	add := func(v Value) *Error {
@@ -1699,9 +1708,17 @@ func (e *evaluator) checkSize(extras ...Value) (int64, *Error) {
 		}
 		return nil
 	}
-	for _, fr := range e.frames {
+	for i, fr := range e.frames {
+		if caller != nil && i == len(e.frames)-1 {
+			caller.bytes = total
+			caller = nil
+		}
 		for _, sc := range fr.scopes {
 			for _, v := range sc {
+				if caller != nil && v.IsComposite() {
+					caller.composite = true
+					caller = nil
+				}
 				if err := add(v); err != nil {
 					return total, err
 				}
