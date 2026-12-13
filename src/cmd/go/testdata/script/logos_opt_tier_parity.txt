@@ -1,0 +1,119 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOAMD64=v1
+env GOARM64=v8.0
+
+logos build -O=1 -o $WORK/o1$GOEXE .
+exec $WORK/o1$GOEXE
+cp stdout $WORK/o1.txt
+cmp $WORK/o1.txt want.txt
+
+logos build -O=3 -o $WORK/o3$GOEXE .
+exec $WORK/o3$GOEXE
+cmp stdout $WORK/o1.txt
+
+logos eject -o $WORK/ejected
+cd $WORK/ejected
+exists $UPROOT1274/bin/go
+exec env -u GOROOT $UPROOT1274/bin/go run .
+cmp stdout $WORK/o1.txt
+
+-- go.mod --
+module example.com/tierparity
+
+go 1.27
+-- main.lgo --
+package main
+
+import (
+	"fmt"
+	"math/bits"
+)
+
+//go:noinline
+func scalar(x uint64) {
+	lo, carry := bits.Add64(x, 1, 0)
+	hi, overflow := bits.Add64(^uint64(0), 0, carry)
+	r := bits.RotateLeft64(x&0xff00000000000000|0xabcd, 8)
+	fmt.Printf("add %x %x %d rotate %x %x bits %d %d\n", lo, hi, overflow, r, r>>8, bits.Len64(x), bits.OnesCount64(x))
+
+	high := x>>63 != 0
+	odd := x&1 != 0
+	var a, b int
+	var selected bool
+	if high {
+		a = 9
+		selected = odd
+	} else {
+		a = 3
+		selected = !odd
+	}
+	if high {
+		b = 4
+	} else {
+		b = 12
+	}
+	fmt.Println("pair", a*b, a-b, selected)
+}
+
+func keep(x int) bool {
+	fmt.Printf("filter(%d) ", x)
+	return x%2 != 0
+}
+
+type scaledValue int
+
+func (v scaledValue) Close() error {
+	fmt.Printf("close(%d) ", v)
+	return nil
+}
+
+func scale(x int) (scaledValue, error) {
+	fmt.Printf("map(%d) ", x)
+	if x < 0 {
+		return 0, fmt.Errorf("negative %d", x)
+	}
+	return scaledValue(x * 10), nil
+}
+
+func pipeline(xs []int) error {
+	defer fmt.Print("outer ")
+	defer fmt.Print("inner ")
+	survivors := xs.filter(x => keep(x)).map(x => scale(x)?)
+	fmt.Print(survivors, " ")
+	for _, v := range survivors {
+		v.Close()?
+	}
+	return nil
+}
+
+func leftSum(xs []float64) float64 {
+	var sum float64
+	for _, x := range xs {
+		sum += x
+	}
+	return sum
+}
+
+func main() {
+	fmt.Println("constant", bits.Len64(1<<63), bits.OnesCount64(0xa5))
+	for _, x := range []uint64{0, 0x81, 1 << 63, ^uint64(0)} {
+		scalar(x)
+	}
+	fmt.Println(pipeline([]int{5, 2, 1, 3}))
+	fmt.Println(pipeline([]int{3, 2, 9, 1, -5, -1, 7}))
+	fmt.Println("sum", leftSum([]float64{1 << 55, 1, -1 << 55, 1}))
+}
+-- want.txt --
+constant 64 4
+add 1 ffffffffffffffff 0 rotate abcd00 abcd bits 0 0
+pair 36 -9 true
+add 82 ffffffffffffffff 0 rotate abcd00 abcd bits 8 2
+pair 36 -9 false
+add 8000000000000001 ffffffffffffffff 0 rotate abcd80 abcd bits 64 1
+pair 36 5 false
+add 0 0 1 rotate abcdff abcd bits 64 64
+pair 36 5 true
+filter(5) map(5) filter(2) filter(1) map(1) filter(3) map(3) [50 10 30] close(50) close(10) close(30) inner outer <nil>
+filter(3) map(3) filter(2) filter(9) map(9) filter(1) map(1) filter(-5) map(-5) close(10) close(90) close(30) inner outer negative -5
+sum 1
