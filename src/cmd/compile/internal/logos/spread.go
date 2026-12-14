@@ -114,6 +114,7 @@ type spreadBuilder struct {
 	pos       syntax.Pos
 	vSpelling string
 	elided    string
+	resultPtr string
 	infos     []types2.LogosSpread
 	tw        *twin
 	native    []syntax.Stmt
@@ -142,6 +143,9 @@ func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.E
 			helper, producer = fl.privateDefaultHelper(&site, ctDefaultBase(typ))
 		}
 		b.elided = site.elementType
+		if addr {
+			b.resultPtr = site.elementPtr
+		}
 		if c.Type == nil && b.elided == "" {
 			text, ok := fl.spellLowered(typ)
 			if !ok {
@@ -152,6 +156,9 @@ func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.E
 	}
 	b.body(missing, helper, producer)
 	ret := func() syntax.Expr {
+		if b.resultPtr != "" {
+			return nameOf(b.pos, "_logos_ptr")
+		}
 		v := nameOf(b.pos, b.vSpelling)
 		if addr {
 			return at(&syntax.Operation{Op: syntax.And, X: v}, b.pos)
@@ -160,9 +167,12 @@ func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.E
 	}
 	b.native = append(b.native, returnOf(b.pos, []syntax.Expr{ret()}))
 	b.text = append(b.text, returnOf(b.pos, []syntax.Expr{ret()}))
-	nat := b.nativeType()
-	if addr {
+	nat, result := b.nativeType(), b.typeText()
+	if b.resultPtr != "" {
+		nat, result = mustTypeExprAt(b.resultPtr, b.pos), gen(b.resultPtr)
+	} else if addr {
 		nat = at(&syntax.Operation{Op: syntax.Mul, X: nat}, b.pos)
+		result = cat(gen("*"), result)
 	}
 	native := callOf(b.pos, at(&syntax.FuncLit{
 		Type: at(&syntax.FuncType{
@@ -170,11 +180,7 @@ func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.E
 		}, b.pos),
 		Body: blockOf(b.pos, b.native),
 	}, b.pos), nil)
-	ptr := ""
-	if addr {
-		ptr = "*"
-	}
-	text := cat(gen("func() "+ptr), b.typeText(), gen(" {\n"), renderText(b.text, b.tw.subs), gen("}()"))
+	text := cat(gen("func() "), result, gen(" {\n"), renderText(b.text, b.tw.subs), gen("}()"))
 	fl.addT(fl.off(syntax.StartPos(c)), fl.off(c.Rbrace)+1, text)
 	fl.wrapSpan[native] = span{start: fl.off(syntax.StartPos(c)), end: fl.off(c.Rbrace) + 1}
 	return native
@@ -269,8 +275,14 @@ func (b *spreadBuilder) privateDefaults(helper, producer string) {
 		arg = "(*" + producer + ")(" + arg + ")"
 	}
 	call := helper + "(" + arg + ")"
-	b.native = append(b.native, exprStmtOf(pos, b.fl.reparseDefault(call, pos)))
-	b.text = append(b.text, exprStmtOf(pos, b.tw.mark(pos, gen(call))))
+	stmt := func(expr syntax.Expr) syntax.Stmt {
+		if b.resultPtr != "" {
+			return defineOf(pos, []syntax.Expr{nameOf(pos, "_logos_ptr")}, []syntax.Expr{expr})
+		}
+		return exprStmtOf(pos, expr)
+	}
+	b.native = append(b.native, stmt(b.fl.reparseDefault(call, pos)))
+	b.text = append(b.text, stmt(b.tw.mark(pos, gen(call))))
 }
 
 func (b *spreadBuilder) copy(se *syntax.SpreadExpr, fields []string) {
