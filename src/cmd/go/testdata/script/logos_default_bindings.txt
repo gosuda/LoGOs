@@ -137,6 +137,11 @@ func checkPrivateRows() {
 	if !mixed.Ready() || mixed[0].N != 9 || mixed[0].V != "kept" || mixed[1].N != 0 {
 		panic("private defaults changed the element type or explicit fields")
 	}
+	source := struct{ N int; V string }{N: 37, V: "ignored"}
+	spread := renamed.MixedRows[string]{{..source, V: "explicit"}}
+	if !spread.Ready() || spread[0].N != source.N || spread[0].V != "explicit" {
+		panic("spread lost private defaults, copied fields, or an explicit override")
+	}
 }
 
 func main() {
