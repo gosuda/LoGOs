@@ -473,7 +473,7 @@ func (fl *fileLower) parSignature(param string, in, res types2.Type) *types2.Sig
 }
 
 func (cg *chainGen) parPost(st *parStage, call *syntax.CallExpr) *chainEmit {
-	ce := &chainEmit{cg: cg, ops: st.post, term: st.term, elemT: st.resT, resultT: parResult(cg.fl.pkg.info.TypeOf(call)), isTry: true, ownedIn: st.ownedOut}
+	ce := &chainEmit{cg: cg, ops: st.post, term: st.term, elemT: st.resT, resultT: parResult(cg.fl.pkg.info.TypeOf(call)), isTry: true, ownedIn: st.ownedOut, grouped: true}
 	ce.prepare()
 	ce.outCap, ce.hasCap = "", false
 	return ce
@@ -576,7 +576,7 @@ func (cg *chainGen) parLoopText(ce *chainEmit, binds []otext, seq otext) otext {
 			breaks = append(breaks, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { break }", p, i))
 		}
 	}
-	check := fmt.Sprintf("if %s_err != nil { %s }", p, ce.failStage(p, p+"_err"))
+	check := fmt.Sprintf("if %s_err != nil { %s }", p, ce.failReturn(p, p+"_err"))
 	lines := slices.Insert(slices.Clone(body[1:len(body)-1]), len(breaks), check)
 	lines = append(append(lines, breaks...), "}")
 	for _, line := range lines {

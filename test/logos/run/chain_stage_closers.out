@@ -27,3 +27,14 @@ ok closers-predicate-and-close-panic
 ok closers-drop-before-map-close-panic
 ok closers-instance-predicate-and-close-panic
 ok closers-instance-drop-before-map-close-panic
+ok closers-ordered-first-join-panic
+ok closers-ordered-first-delivered
+ok closers-unordered-find-join-panic
+ok closers-unordered-find-delivered
+ok closers-instance-unordered-first-join-panic
+ok closers-instance-unordered-first-delivered
+ok closers-instance-ordered-find-join-panic
+ok closers-instance-ordered-find-delivered
+ok closers-find-miss
+ok closers-find-retained-double-panic
+ok closers-instance-find-retained-double-panic

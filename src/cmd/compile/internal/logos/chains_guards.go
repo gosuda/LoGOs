@@ -963,14 +963,27 @@ func (ce *chainSyntax) done() syntax.Stmt {
 
 func (ce *chainSyntax) rollbackSyntax() []syntax.Stmt {
 	var body []syntax.Stmt
+	if ce.owns {
+		if close := ce.deferCloseSyntax(ce.index(ce.name("_out"), ce.name("_closeIndex")), ce.outT); close != nil {
+			body = append(body, ce.rangeSyntax(ce.name("_closeIndex"), ce.name("_out"), []syntax.Stmt{close}))
+		}
+	}
 	for i, t := range ce.slots {
 		slot := "_flight" + strconv.Itoa(i)
-		body = append(body, ce.cond(ce.name(slot+"_live"), ce.closeSyntax(ce.name(slot), t)...))
-	}
-	if ce.owns {
-		body = append(body, ce.closeOther(nil))
+		if close := ce.deferCloseSyntax(ce.name(slot), t); close != nil {
+			body = append(body, ce.cond(ce.name(slot+"_live"), close))
+		}
 	}
 	return body
+}
+
+func (ce *chainSyntax) deferCloseSyntax(value syntax.Expr, t types2.Type) syntax.Stmt {
+	close := ce.closeSyntax(ce.name("_closing"), t)
+	if close == nil {
+		return nil
+	}
+	param := ce.field(ce.name("_closing"), ce.typ(t))
+	return deferOf(ce.cg.pos, ce.call(ce.literal([]*syntax.Field{param}, nil, close), value))
 }
 
 func (ce *chainSyntax) hand(handed, value syntax.Expr) []syntax.Stmt {
@@ -978,6 +991,22 @@ func (ce *chainSyntax) hand(handed, value syntax.Expr) []syntax.Stmt {
 		return []syntax.Stmt{ce.success(value)}
 	}
 	return []syntax.Stmt{ce.closeOther(handed), ce.done(), ce.success(value)}
+}
+
+func (ce *chainSyntax) pick(cur string) []syntax.Stmt {
+	if !ce.picksAfterJoin() {
+		return ce.hand(ce.lastIndex(), ce.option(ce.name(cur)))
+	}
+	return []syntax.Stmt{ce.assign(ce.name("_picked"), ce.builtin("true")), ce.branch(syntax.Break)}
+}
+
+func (ce *chainSyntax) finishPick() []syntax.Stmt {
+	miss := ce.hand(nil, ce.option(nil))
+	if !ce.picksAfterJoin() {
+		return miss
+	}
+	picked := ce.option(ce.index(ce.name("_out"), ce.lastIndex()))
+	return append([]syntax.Stmt{ce.cond(ce.name("_picked"), ce.hand(ce.lastIndex(), picked)...)}, miss...)
 }
 
 func (ce *chainSyntax) handSliceSyntax(value syntax.Expr) []syntax.Stmt {
