@@ -1,57 +1,39 @@
 # LoGOs
 
-**Go with checked errors, nil-safe option types, closed unions, and a way back to standard Go.**
+Go with checked errors, nil-safe option types, closed unions, and one-command ejection to standard Go.
 
-[![CI](https://github.com/gosuda/LoGOs/workflows/logos/badge.svg)](https://github.com/gosuda/LoGOs/blob/release-branch.go1.27/.github/workflows/logos.yml)
-[![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg)](LICENSE)
+[![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
-[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
+LoGOs is a fork of the Go 1.27.5 toolchain that adds the `.lgo` language and the `logos` command. Go developers get compiler-checked error handling, non-nil pointers, closed unions, structured concurrency, and compile-time code generation inside Go's existing module and package model. The `logos` command compiles `.lgo` and `.go` packages, plain `go` keeps upstream Go semantics and help text, and `logos eject` writes a standard Go copy of your module whenever you want to leave.
 
-LoGOs is a fork of the Go 1.27.5 toolchain that adds the `.lgo` language and the `logos` command. It is for Go developers who want compiler-checked error paths, nilability, concurrency boundaries, and generated serialization while staying inside Go's module and package model.
-
-The `logos` command builds `.lgo` and `.go` packages. The `go` command keeps upstream Go language semantics and command text. When you need to leave, `logos eject` writes a standard Go copy of the module.
+- **Go 1.27.5 baseline.** Built on Go 1.27.5 ([VERSION](VERSION)); `logos` builds `.lgo` and `.go` packages while `go` keeps upstream language rules, `go version`, and `go help` text.
+- **Checked errors and options.** `?`, `defer f()?`, and `errdefer` check failure paths at compile time; `*T` declared in `.lgo` is non-nil, and `T?` marks optional values with `?.` and `??`.
+- **Closed unions and structured concurrency.** Exhaustive type switches require every union member plus `nil`, and `go group` joins child goroutines and cancels siblings on the first failure.
+- **Compile-time code generation.** `const if`, `const for`, `const switch`, `const` maps, and generated JSON and binary marshalers resolve types during compilation without `reflect`.
+- **Standard Go escape hatch.** `logos eject -o DIR` outputs gofmt-clean standard Go with source comments and runtime support packages preserved under `_logos_deps`.
 
 ```go
 package main
 
-import (
-	"fmt"
-	"strconv"
-)
+import ("fmt"; "strconv")
 
 func double(s string) (int, error) {
 	n := strconv.Atoi(s)?
 	return 2 * n, nil
 }
 
-func main() {
-	fmt.Println(double("21"))
-}
+func main() { fmt.Println(double("21")) } // 42 <nil>
 ```
 
-Output:
+Contents: [Install](#install) | [Quick start](#quick-start) | [Features](#features) | [Usage](#usage) | [Commands and options](#commands-and-options) | [Configuration](#configuration) | [Development](#development) | [License](#license)
 
-```text
-42 <nil>
-```
-
-Why use it:
-
-- `?` makes an error path explicit at the call site and checked at compile time.
-- `*T` declared in `.lgo` is non-nil; pointers from imported Go packages may be nil, so compare them with `nil` before dereferencing. `T?` marks absence and supports `?.` and `??`.
-- A closed union declares its variants, and the compiler checks exhaustive switches.
-- `go group` joins child goroutines and cancels siblings on the first failure.
-- `logos eject` emits standard Go with source comments and support modules preserved.
-
-Contents: [Quick start](#quick-start) · [Installation](#installation) · [Usage](#usage) · [Language tour](#language-tour) · [Documentation](#documentation) · [Development](#development) · [License](#license)
-
-## Quick start
+## Install
 
 The repository ships a source build. Build it with Bash and an upstream Go 1.27.5 installation:
 
 ```sh
 mkdir -p "$HOME/sdk"
-git clone https://github.com/gosuda/LoGOs.git "$HOME/sdk/LoGOs"
+git clone --depth 1 https://github.com/gosuda/LoGOs.git "$HOME/sdk/LoGOs"
 cd "$HOME/sdk/LoGOs"
 unset GOROOT GOTOOLCHAIN
 upstream_go=$(command -v go)
@@ -65,7 +47,22 @@ logos version
 
 `logos version` reports the fork's Go baseline, for example `logos version go1.27.5 linux/amd64`.
 
-Create a module outside the toolchain tree:
+Notes on bootstrap and environment paths:
+
+- CI bootstraps the fork with upstream Go 1.27.5.
+- If `go` is not on `PATH`, or `command -v go` finds an existing LoGOs build instead of upstream Go, set `GOROOT_BOOTSTRAP=/path/to/go` directly.
+- `./make.bash` installs `bin/go` and `bin/logos` inside the checkout. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN=local` in each shell that uses them.
+- `logos install` writes binaries into `GOBIN`, or into the `bin` directory of `logos env GOPATH`. That default `GOPATH` is `~/LoGOs` while plain `go` keeps `~/go`. Add `~/LoGOs/bin` to `PATH` to run installed tools, and note that an earlier `~/go/bin` entry on `PATH` shadows a same-named binary in `~/LoGOs/bin`.
+- `logos` shares Go's user env file, so a saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. By default, `go mod download` and `logos mod download` fill separate caches; run `logos mod download` before offline builds. If `~/LoGOs` is the running toolchain root, `logos` sets no default `GOPATH`, matching Go's rule for `~/go`.
+- [README.go.md](README.go.md) is the retained upstream Go README; it does not document a LoGOs binary installer.
+
+> Upgrade note: an older checkout at `~/LoGOs` sits at the default `GOPATH` of a new toolchain installed elsewhere. `logos install` then writes to `~/LoGOs/bin`, and `logos mod download` and `logos clean -modcache` use `~/LoGOs/pkg/mod`. Move the old checkout out of `~/LoGOs`, or set `GOPATH` (or `GOBIN` and `GOMODCACHE`), before installing or cleaning.
+
+## Quick start
+
+Requires `logos` on `PATH` from [Install](#install).
+
+Create a `.lgo` module outside the toolchain tree and run it:
 
 ```sh
 hello=$(mktemp -d) && cd "$hello"
@@ -96,54 +93,11 @@ Output:
 42 <nil>
 ```
 
-Install and run the command:
+Install the binary and run it from `GOBIN`:
 
 ```sh
 logos install .
 "$(logos env GOBIN)/hello"
-```
-
-## Installation
-
-- CI bootstraps the fork with upstream Go 1.27.5.
-- If `go` is not on `PATH`, or `command -v go` finds a LoGOs build instead of upstream Go, pass the upstream root directly: `GOROOT_BOOTSTRAP=/path/to/go`.
-- The build installs `bin/go` and `bin/logos` in the repository. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN` in each shell that uses them.
-- `logos install` puts commands in `GOBIN`, or else in the `bin` directory of `logos env GOPATH`, which is `~/LoGOs` by default while plain `go` keeps `~/go`; add that directory to `PATH` to run them.
-- Upgrade note: a checkout at `~/LoGOs` from earlier instructions is the default GOPATH of a new toolchain installed elsewhere. `logos install` then writes to its `bin`, and `logos mod download` and `logos clean -modcache` use its `pkg/mod`. Move the old checkout out of `~/LoGOs`, or set `GOPATH` (or `GOBIN` and `GOMODCACHE`), before you install or clean.
-- `README.go.md` is the upstream Go README retained for the base project; it does not document a LoGOs binary installer.
-
-The user env file is shared with Go. A saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. If `~/go/bin` comes first on `PATH`, a tool there shadows a freshly installed tool of the same name in `~/LoGOs/bin`.
-
-`go` keeps `~/go` even in a LoGOs module. By default, `go mod download` and `logos mod download` fill separate caches. Run `logos mod download` before you build offline. If `~/LoGOs` is the running toolchain root, `logos` has no default `GOPATH`, the same rule Go applies to `~/go`.
-
-## Usage
-
-Use `logos` on a LoGOs module the way you use `go` on a Go module: `logos mod init`, `logos build`, `logos run`, `logos test`, `logos list`, and `logos get` follow their Go counterparts.
-
-LoGOs adds these commands:
-
-- `logos conc run|test [conc flags]` runs a program or its tests under a monitor that reports lock order inversions, stalled group children, goroutine leaks, long lock holds, and unbounded groups.
-
-- `logos context <pkg>#<symbol>` prints one declaration and one level of signatures without function bodies.
-- `logos eject -o DIR` writes a standard Go copy of the main module.
-- `logos lint [build flags] [--pedantic] [--json-diagnostics] [packages]` runs compiler lints without writing binaries.
-- `logos lsp` serves the language server protocol over standard input and output through `gopls`.
-- `logos next [--fix | --ai-patch]` previews the conversion of a Go module to `.lgo` source as a diff; `--fix` prints a patch for you to apply, and no form of the command changes a source file.
-
-Module rules:
-
-- A module holds only `.lgo` packages or only `.go` packages; a package holds one kind.
-- A `.lgo` package can import a Go package, and a `.go` package can import a LoGOs package under `logos`.
-- Plain `go` ignores `.lgo` files while it loads packages. Invoked as `go`, the binary decides before any toolchain selection whether to re-execute as `logos`: for a LoGOs-only subcommand or `go help` topic, for a `logos.toml` beside `go.mod` (read through `-overlay` from the command line or `GOFLAGS`), for a directory the command names, for the `all` and `./...` patterns (at a workspace root, unioning the members) and package paths and package-path patterns that map onto a main-module directory holding LoGOs sources and no `.go` files, and, during package loading only, for an import that resolves to such a directory in the main modules or in a dependency. The import trigger fires only with no Go provider and exactly one LoGOs-only candidate, one directory for a single-package path or one module root for a `...` pattern; a named file is an input to the command and never triggers. The target scan skips the value of every flag that takes one, in both the `-flag value` and the `-flag=value` forms; a bare word that resolves to no path is no target, so the working-directory rule still applies. A `...` pattern counts only a directory whose import path matches the full pattern; a `vendor` tree counts only when the pattern names that vendor path, while directories a `go.mod` `ignore` directive excludes never count. A program that logos starts sees the host's effective -O level in LOGOS_OPT_LEVEL: a test binary and a logos run program carry it, and the level resolves from the -O flag, then LOGOS_OPT_LEVEL, then the logos.toml of the main module roots. In `logos` mode the command never switches to a stock toolchain. `go version`, `go env`, `go bug`, and `go telemetry` keep the upstream text; `go help` keeps the upstream text except with a LoGOs-only subcommand as its topic, which re-executes as `logos` to describe it; and `go fmt` formats `.go` files and ignores `.lgo` files without re-executing. The standard library never triggers a re-execution.
-
-### Eject to standard Go
-
-`logos eject` writes every `.lgo` file as a `.go` file, copies LoGOs dependency modules under `_logos_deps`, and places the shared support module under `_logos_deps/rt` as `github.com/gosuda/loGos/rt`. The output builds with upstream Go 1.27.5 or newer.
-
-```sh
-logos eject -o /tmp/logos-hello-go &&
-cd /tmp/logos-hello-go &&
-env -u GOROOT -u GOTOOLCHAIN "$upstream_go" run .
 ```
 
 Output:
@@ -152,24 +106,17 @@ Output:
 42 <nil>
 ```
 
-`DIR` must not exist, or it must be empty. Ejection never replaces files in the source module; keep `DIR` outside the module, because a nested `DIR` such as `./out` still lands inside the source tree.
+Next steps:
 
-### Lint
+- Explore language capabilities in [Features](#features) or read the end-to-end [order service example](test/logos/example/order_service.lgo).
+- Convert this module to plain Go in [Eject to standard Go](#eject-to-standard-go).
+- Read the full rules in the [language specification](logos-doc/SPEC.md).
 
-```sh
-logos lint ./...
-logos lint --pedantic --json-diagnostics ./...
-```
-
-`logos lint` checks packages in the main module only. It applies every rule to `.lgo` packages and language-neutral rules to `.go` packages, then stops before code generation. `--pedantic` raises the pedantic group from `allow` to `warn`; `--json-diagnostics` prints one JSON object per diagnostic.
-
-A `//logos:allow(<rule>)` comment before a statement or declaration silences a `deny` or `warn` rule. It cannot silence a `forbid` rule in `.lgo` source. A `//logos:zeroalloc` comment above a function makes allocation sites selected by escape analysis a diagnostic.
-
-## Language tour
+## Features
 
 ### Error propagation and cleanup
 
-`?` unwraps every non-error result from a call whose last result is `error`. On a non-nil error it returns the zero values plus the original error from a function whose last result is `error`.
+`?` unwraps every non-error result from a call whose last result is `error`. When that error is non-nil, the enclosing function returns zero values plus the error.
 
 ```go
 package main
@@ -198,11 +145,83 @@ Output:
 42 <nil>
 ```
 
-`defer f()?` joins a cleanup error into the result. `errdefer f()` runs only when the function returns an error, panics, or exits through `runtime.Goexit`. Deferred calls still run last in, first out.
+`defer f()?` joins a cleanup error into the return error. `errdefer f()` runs only when the function returns a non-nil error, panics, or exits via `runtime.Goexit`. Deferred calls run last in, first out, and `scope defer` runs cleanup at block exit, including each loop iteration.
+
+### Non-nil pointers and options
+
+`*T` declared in `.lgo` is non-nil. Pointers coming from imported Go packages can be nil, so the compiler requires a `nil` check before you dereference them. `T?` marks an optional value and supports optional chaining (`?.`) and default coalescing (`??`). `&expr` gives a non-addressable value a fresh pointer on each evaluation.
+
+### Closed unions and property interfaces
+
+A closed union is an interface with a finite member list. A type switch expression without `default` must handle every member and `nil`.
+
+```go
+package main
+
+import "fmt"
+
+type Value interface {
+	int | string
+}
+
+func tag(v Value) string {
+	return switch v.(type) {
+	case int => "int"
+	case string => "str"
+	case nil => "nil"
+	}
+}
+
+func main() {
+	var v Value = 7
+	fmt.Println(tag(v))
+	var z Value
+	fmt.Println(tag(z))
+}
+```
+
+Output:
+
+```text
+int
+nil
+```
+
+A property interface declares field-style contracts, and a struct satisfies one through an explicit `: I` declaration:
+
+```go
+package main
+
+import "fmt"
+
+type Creature interface {
+	const Name string
+	HP int
+}
+
+type Monster struct : Creature {
+	Name string
+	HP   int
+}
+
+func main() {
+	m := &Monster{Name: "orc", HP: 7}
+	m.HP += 5
+	fmt.Println(m.Name, m.HP)
+}
+```
+
+Output:
+
+```text
+orc 12
+```
+
+A read-write property requires a pointer. Go importers see generated getter and setter methods, while `.lgo` code reads and writes `m.HP` directly.
 
 ### Structured concurrency
 
-`go group` keeps child goroutines inside a block, joins them before the block exits, cancels siblings after the first error or panic, and caps concurrency with `limit`.
+`go group` keeps child goroutines inside one block, joins them before the block exits, cancels siblings after the first error or panic, and caps concurrency with `limit`.
 
 ```go
 package main
@@ -244,77 +263,9 @@ sum: 60
 
 `logos/sync.Locked[T]` pairs a value with its mutex and exposes it through `WithLock`. `Hot[T]` atomically publishes read-mostly values. A bare `go` statement in `.lgo` outside a group is a compile error.
 
-### Closed unions and property interfaces
+### Compile-time evaluation and static data
 
-A closed union is an interface with a finite member list. A type switch expression without `default` must cover every member and `nil`.
-
-```go
-package main
-
-import "fmt"
-
-type Value interface {
-	int | string
-}
-
-func tag(v Value) string {
-	return switch v.(type) {
-	case int => "int"
-	case string => "str"
-	case nil => "nil"
-	}
-}
-
-func main() {
-	var v Value = 7
-	fmt.Println(tag(v))
-	var z Value
-	fmt.Println(tag(z))
-}
-```
-
-Output:
-
-```text
-int
-nil
-```
-
-A property interface declares field-style contracts. A struct satisfies it through an explicit `: I` declaration:
-
-```go
-package main
-
-import "fmt"
-
-type Creature interface {
-	const Name string
-	HP int
-}
-
-type Monster struct : Creature {
-	Name string
-	HP   int
-}
-
-func main() {
-	m := &Monster{Name: "orc", HP: 7}
-	m.HP += 5
-	fmt.Println(m.Name, m.HP)
-}
-```
-
-Output:
-
-```text
-orc 12
-```
-
-A read-write property requires a pointer. Go importers see generated getter and setter methods, while `.lgo` code reads and writes `m.HP` directly.
-
-### Comptime
-
-`const if`, `const for`, and `const switch T` move fixed decisions into compilation. `const for` unrolls over a struct's fields in declaration order.
+`const if`, `const for`, and `const switch T` move type and field decisions into compilation. `const for` unrolls over a struct's fields in declaration order:
 
 ```go
 package main
@@ -346,13 +297,17 @@ Output:
 7
 ```
 
-`const switch T` selects the first case that matches the type argument. A case can list several types. Exact cases match by type identity. A `~` case matches an underlying basic type, slice, or map. For example, `~[]string` matches `type Names []string` but not `[]Name` for `type Name string`. Interface cases expose the interface's methods. `default` matches any type at its position. If no case matches, execution continues after the switch.
+`const switch T` picks the first matching case. A case can list multiple types. Exact cases match by type identity, and a `~` case matches an underlying basic type, slice, or map (so `~[]string` matches `type Names []string`, not `[]Name` for `type Name string`). Interface cases expose interface methods, `default` matches any type at its position, and execution continues after the switch if no case matches. In a generic function, `const switch T` can match `case ~[]E:` at run time when `T` and `E` are type parameters; for a compile-time match such as `const switch Names`, use concrete element and key types on both sides.
 
-In a generic function, `const switch T` can match `case ~[]E:` at run time when `T` and `E` are type parameters. For a compile-time match such as `const switch Names`, use concrete element and key types on both sides.
+Static and read-only data forms:
 
-### Tuples, lambdas, and chains
+- A `const` view reads a slice, pointer, map, or composite without permitting writes through that name. `logos/rt.Freeze` deep-copies a value and returns a protected view so later writes to the source cannot alter it.
+- `const` composites and `const` maps live in read-only storage, lowering map lookups to a switch or constant-time perfect-hash table with no run-time map allocation.
+- Static JSON and binary methods generate marshalers for eligible `.lgo` structs with no call-site rewrite.
 
-A function's multiple results can become a named tuple. Tuples can be stored, passed, destructured, and read by field name.
+### Tuples, chains, and fixed-array math
+
+Multiple function results can be captured as a named tuple, stored, passed, destructured, or read by field name:
 
 ```go
 package main
@@ -378,12 +333,6 @@ api.example.com 443
 api.example.com 443
 ```
 
-The language also has target-typed lambdas (`x => x + 1`) and slice chains such as `xs.filter(x => x > 2).map(x => 2 * x).take(5)`. Consecutive `filter`, `map`, `take`, and `drop` stages fuse into one loop.
-
-### Read-only data and fixed-array math
-
-A `const` view reads an existing slice, pointer, map, or composite without allowing writes through that name. `logos/rt.Freeze` deep-copies a value and returns a protected view, so later writes to the source cannot change it.
-
 Fixed-size numeric arrays support element-wise `+`, `-`, `*`, `/`, `&`, `|`, and `^`, plus `.sum()`, `.min()`, `.max()`, and `.dot()`:
 
 ```go
@@ -404,68 +353,185 @@ Output:
 [6 8 10 12] 70
 ```
 
-Array operators work on power-of-two arrays of at most 64 bytes. With `GOEXPERIMENT=simd`, supported shapes lower through `simd/archsimd` behind a CPU feature check; otherwise the compiler emits unrolled scalar code with the same numeric result.
+Array operators work on power-of-two arrays up to 64 bytes. With `GOEXPERIMENT=simd`, supported shapes lower through `simd/archsimd` behind a CPU feature check; otherwise the compiler emits unrolled scalar code with the same numeric result.
 
-### More shipped forms
+Additional shipped language and toolchain features:
 
-| Form | What it does |
-|---|---|
-| `$"user {name}: {count}"` | Interpolates supported values once, left to right. |
-| `&expr` | Gives a non-addressable value a fresh pointer each evaluation. |
-| `type Cfg struct { Port int = 8080 }` | Fills omitted fields from constant defaults in `.lgo` literals. |
-| `S{A: 1, ..src()}` | Copies same-name, same-type fields from a struct source. |
-| `yield` | Writes `iter.Seq` and `iter.Seq2` generators without returning a closure literal. |
-| `scope defer` | Runs cleanup at block exit, including each loop iteration. |
-| `const` composites and maps | Places fixed data in read-only storage and lowers map lookup without a run-time map table. |
-| Static JSON and binary methods | Generates marshalers for eligible `.lgo` structs without a call-site rewrite. |
-| `logos.toml` | Configures cgo policy, optimization, target CPU, arena behavior, lint severities, and capability audits. |
-| `-O=0` to `-O=3` and `-O=s` | Selects optimization levels for Go and LoGOs packages; `O3` adds bounded scalar analysis. |
-| Automatic vectorization | Vectorizes eligible integer loops with `GOEXPERIMENT=simd` on supported targets while retaining scalar semantics. |
-| WASM profile | Activates for `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` under `logos`, including a host loader. |
-| `//logos:zeroalloc` | Rejects escape-analysis heap sites in the marked function without claiming every run-time allocation is impossible. |
+| Feature | What it does |
+| --- | --- |
+| Target-typed lambdas and fused chains | Write `x => x + 1` and chain `.filter()`, `.map()`, `.take()`, and `.drop()` into one fused loop. |
+| String interpolation | `$"user {name}: {count}"` evaluates supported values once, left to right. |
+| Struct defaults and spread | `type Cfg struct { Port int = 8080 }` fills omitted fields in `.lgo` literals; `S{A: 1, ..src()}` copies matching fields. |
+| `yield` generators | Write `iter.Seq` and `iter.Seq2` generators without returning a closure literal. |
+| Optimization levels | `-O=0` to `-O=3` and `-O=s` apply to Go and LoGOs packages; `-O=3` adds bounded scalar analysis. |
+| Automatic vectorization | Vectorizes eligible integer loops under `GOEXPERIMENT=simd` on supported targets while keeping scalar semantics. |
+| WASM profile | Activates for `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` under `logos`, generating `<name>.loader.mjs` by default. |
+| `logos/*` standard packages | Ships `logos/sync`, `logos/arena`, `logos/io`, `logos/json`, `logos/binary`, `logos/expect`, `logos/proc`, and Linux `amd64`/`arm64` `logos/linux` (owned file descriptors and `waitid` child waits). |
 
-## Documentation
+See [test/logos/example/order_service.lgo](test/logos/example/order_service.lgo) for a complete end-to-end program combining these forms.
 
-- [Language specification](logos-doc/SPEC.md): the normative contract for every language form.
-- [Implementation plan and milestone map](logos-doc/IMPLEMENTATION.md): shipped slices, gates, and build-plan context.
-- [AGENTS.md](AGENTS.md): repository commands, test entry points, and contribution workflow.
-- [Agent skills](#agent-skills): installation and task guide.
-- [Upstream Go README](README.go.md): the retained README for the base Go project.
+## Usage
 
-## Agent skills
+Use `logos` on a LoGOs module the same way you use `go` on a Go module: `logos mod init`, `logos build`, `logos run`, `logos test`, `logos list`, and `logos get` match their Go counterparts.
 
-Install the plugin for your agent. Claude Code downloads the whole Go fork:
+### Module and Go interop rules
+
+- One language per module and per package: every package in a module holds only `.lgo` files or only `.go` files. A `go.work` workspace can combine Go modules and LoGOs modules.
+- Bidirectional imports work across modules: a `.lgo` package can import any Go package, and a `.go` package can import any `.lgo` package under `logos`.
+- Plain `go` ignores `.lgo` files when loading packages. `go version`, `go env`, `go bug`, and `go telemetry` always keep upstream text; `go fmt` formats `.go` files and ignores `.lgo` files without relaunching; `go help` keeps upstream text except when its topic is a LoGOs-only subcommand. The standard library and explicit source-file arguments never trigger a relaunch.
+- When invoked as `go`, the binary re-executes once as `logos` before toolchain selection if you pass a LoGOs-only subcommand (or `-pedantic` / `-json-diagnostics` with a LoGOs marker or directory), if `logos.toml` sits next to `go.mod` in the active module or workspace (respecting `-overlay` on the command line or in `GOFLAGS`), or if the working directory, a named directory, `all`, `./...`, or a package pattern maps onto a main-module directory containing LoGOs sources and no `.go` files. The target scan skips values of flags that take arguments, ignores directories excluded by `go.mod` `ignore`, and counts `vendor` only when explicitly named.
+- During package loading, `go` also relaunches as `logos` when an import has no Go provider and resolves to one LoGOs-only candidate directory (or one module root for a `...` pattern).
+- In `logos` mode, the command never switches to a stock Go toolchain. Child processes started by `logos run` or `logos test` receive the effective `-O` level in `LOGOS_OPT_LEVEL`, resolved from the `-O` flag, then `LOGOS_OPT_LEVEL`, then the main module's `logos.toml`.
+
+### Eject to standard Go
+
+`logos eject` converts every `.lgo` file into a `.go` file with comments preserved, copies LoGOs dependency modules under `_logos_deps`, and places the shared support module under `_logos_deps/rt` as `github.com/gosuda/loGos/rt`. The output builds with upstream Go 1.27.5 or newer.
+
+```sh
+logos eject -o /tmp/logos-hello-go &&
+cd /tmp/logos-hello-go &&
+env -u GOROOT -u GOTOOLCHAIN "$upstream_go" run .
+```
+
+Output:
+
+```text
+42 <nil>
+```
+
+`DIR` must not exist or must be empty. Ejection leaves source files unchanged and skips `DIR` if you nest it inside the module, though placing `DIR` outside the module keeps your working tree clean.
+
+### Compiler lints and zero-alloc checks
+
+```sh
+logos lint ./...
+logos lint --pedantic --json-diagnostics ./...
+```
+
+`logos lint` checks packages in the main module only. It runs all rules on `.lgo` packages and language-neutral rules on `.go` packages, then stops before code generation. `--pedantic` raises the pedantic group from `allow` to `warn`, and `--json-diagnostics` prints one JSON object per diagnostic on stderr.
+
+A `//logos:allow(<rule>)` comment above a statement or declaration silences a `deny` or `warn` rule, and cannot silence a `forbid` rule in `.lgo` source.
+
+A `//logos:zeroalloc` comment directly above a function declaration fails compilation with `[perf::zeroalloc_violation]` if the function, its function literals, inlined code, `make(chan T)`, or a function it calls allocates on the heap. Use `//logos:zeroalloc local` to restrict the check to the function, its literals, and inlined bodies. Run-time growth fallbacks (such as `append` past capacity or map growth) are not reported.
+
+### Concurrency monitor and Go migration
+
+Run a program or test suite under the concurrency monitor to detect lock-order inversions, stalled group children, goroutine leaks, long lock holds, and unbounded groups:
+
+```sh
+logos conc test ./...
+logos conc run -stall 2s -hold 50ms .
+```
+
+Use `-shake [seed]` to perturb schedules, `--fix` to rewrite provable stalled channel receives in `.lgo` files, or `--ai-patch` to print patch briefs without modifying files.
+
+Preview Go-to-LoGOs migration rewrites with `logos next`:
+
+```sh
+logos next
+logos next --fix | git apply
+logos next --ai-patch
+```
+
+`logos next` prints a unified diff without editing files. `--fix` validates a staged build and prints a patch for `git apply` without modifying module files. `--ai-patch` writes and prints `next_tasks.json` without renaming `.go` sources.
+
+### Agent skills
+
+Install the official skill plugin for your coding agent.
+
+Claude Code (downloads the full repository):
 
 ```sh
 claude plugin marketplace add gosuda/LoGOs
 claude plugin install logos@logos
 ```
 
-Fetch the plugin directory and the marketplace catalog with Codex:
+Codex (sparse fetch of the plugin and catalog):
 
 ```sh
 codex plugin marketplace add gosuda/LoGOs --sparse plugins/logos --sparse .claude-plugin
 codex plugin add logos@logos
 ```
 
-For Antigravity, run `agy plugin install ./plugins/logos` from the root of this clone.
-Copy [the project instructions](plugins/logos/templates/AGENTS.md) to `AGENTS.md` in your LoGOs project. If that file exists, merge the instructions instead of overwriting it.
+Antigravity (from the root of this checkout):
+
+```sh
+agy plugin install ./plugins/logos
+```
+
+Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into `AGENTS.md` in your LoGOs repository, or merge it if an `AGENTS.md` already exists.
 
 | Skill | Use it to |
 | --- | --- |
 | `logos` | Write, build, test, and eject LoGOs code. |
-| `logos-from-go` | Migrate a Go module or package. |
-| `logos-review` | Review a change against the language rules. |
+| `logos-from-go` | Migrate a Go module or package to LoGOs. |
+| `logos-review` | Check `.lgo` code or diffs against compiler rules. |
 | `logos-concurrency` | Diagnose running groups and locks with `logos conc`. |
-| `logos-performance` | Measure and improve build or execution time. |
-| `building-logos-first-from-go` | Build the first toolchain with upstream Go. |
-| `bootstrapping-logos` | Rebuild the toolchain with LoGOs itself. |
-| `dogfooding-logos` | Install and test the bootstrapped command. |
-| `updating-logos-baseline-go-version` | Update the upstream Go baseline. |
+| `logos-performance` | Measure and tune build or execution time. |
+| `building-logos-first-from-go` | Build the initial toolchain using upstream Go. |
+| `bootstrapping-logos` | Rebuild `logos` with LoGOs itself at `-O=3`. |
+| `dogfooding-logos` | Install and test the bootstrapped `logos` binary. |
+| `updating-logos-baseline-go-version` | Update the upstream Go baseline version. |
+
+## Commands and options
+
+| Command | Purpose |
+| --- | --- |
+| `logos build [-O=0..3\|s] [--pedantic] [--json-diagnostics] [-wasm-loader=bool] [--emit-go=DIR]` | Compile packages with optimization, lint, WASM loader, or eject flags. |
+| `logos conc run\|test [-stall d] [-hold d] [-shake [seed]] [--json-diagnostics] [--fix \| --ai-patch]` | Monitor a running program or tests for concurrency faults. |
+| `logos context <pkg>#<symbol>` | Print one declaration and one level of signatures without bodies. |
+| `logos eject [-o DIR]` | Write a standalone standard Go copy of the main module to `DIR`. |
+| `logos lint [build flags] [--pedantic] [--json-diagnostics] [packages]` | Run compiler lints and escape analysis without emitting binaries. |
+| `logos lsp` | Run the Language Server Protocol proxy over stdio through `gopls`. |
+| `logos next [--fix \| --ai-patch]` | Preview Go-to-LoGOs rewrites or emit migration tasks. |
+| `logos bug` | Open a LoGOs issue report prefilled with `logos version`. |
+
+Run `logos help <command>` for full flag details on any command.
+
+## Configuration
+
+Place `logos.toml` next to `go.mod` in the main module. Plain `go` ignores `logos.toml`. When the file is absent, `logos` applies defaults for every key; unknown tables or keys fail with `logos.toml:<line>:<col>`.
+
+```toml
+[project]
+strict_files = [".lgo"]
+
+[build]
+cgo = "forbid"
+opt_level = "O2"
+target_cpu = "deterministic"
+arena = true
+
+[capabilities]
+transitive_reflect = "warn"
+transitive_exec = "deny"
+transitive_net = "deny"
+transitive_unsafe = "allow"
+
+[lints]
+correctness = "forbid"
+concurrency = "forbid"
+slop = "deny"
+complexity = "deny"
+```
+
+Table summary:
+
+- `[project]`: `strict_files` selects enabled LoGOs source extensions (default: all four).
+- `[build]`: `cgo` (`"forbid"` default in `.lgo` modules, `"restricted"` with `cgo_allowlist`, or `"allow"`), `opt_level` (`"O2"` default, overridden by `-O` or `LOGOS_OPT_LEVEL`), `target_cpu` (`"deterministic"` setting `GOAMD64=v3` and `GOARM64=v8.2`, `"baseline"`, or `"native"`), and `arena` (`true` default, enabling `GOEXPERIMENT=logosarena`).
+- `[capabilities]`: severities (`"deny"`, `"warn"`, `"allow"`) and `*_allowlist` globs for `transitive_reflect`, `transitive_exec`, `transitive_net`, and `transitive_unsafe` (covering `unsafe`, assembly files, and precompiled objects).
+- `[lints]` and `[lints.thresholds]`: severities (`"forbid"`, `"deny"`, `"warn"`, `"allow"`) across all nine rule groups (`correctness`, `concurrency`, `slop`, `complexity`, `perf`, `style`, `suspicious`, `portability`, `pedantic`) and five numeric limits (`max_nesting_depth = 3`, `max_cognitive_complexity = 15`, `max_function_lines = 60`, `max_function_params = 4`, `max_ctfe_steps = 100000`).
+
+Further documentation:
+
+- [Language specification](logos-doc/SPEC.md): normative contract for all language forms, `logos.toml`, and ejection.
+- [Implementation plan and milestone map](logos-doc/IMPLEMENTATION.md): shipped slices, gates, and build-plan details.
+- [AGENTS.md](AGENTS.md): repository commands, test entry points, and fork workflow.
+- [Upstream Go README](README.go.md): retained README for the upstream Go base.
 
 ## Development
 
-Build the toolchain with the source-build commands in the quick start. Then run focused checks from the repository root:
+Build the toolchain with the commands in [Install](#install), then run focused checks from the repository root:
 
 ```sh
 export GOROOT="$PWD"
@@ -476,10 +542,16 @@ export GOTOOLCHAIN=local
 (cd src && go test -count=1 cmd/go -run 'Script/^logos_')
 ```
 
-For contributions, read [AGENTS.md](AGENTS.md) first. Add language behavior with a failing test under `test/logos/` or `src/internal/types/testdata/logos/`, run the focused gate, and keep plain `go` behavior compatible unless a documented exception applies. Commit subjects use the Go convention `<area>: <lowercase summary>`.
+Run `(cd src && ./run.bash --no-rebuild)` for the full regression gate.
 
-[CONTRIBUTING.md](CONTRIBUTING.md) is the inherited upstream Go contribution document. The fork-specific workflow is in `AGENTS.md`.
+### Contributing
+
+Read [AGENTS.md](AGENTS.md) before opening a pull request. Add new language behavior with a failing test under `test/logos/` or `src/internal/types/testdata/logos/`, pass the focused suite, and keep plain `go` behavior compatible unless a documented exception applies. Format commit subjects with the Go convention `<area>: <lowercase summary>`.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) is the inherited upstream Go contribution guide; the fork-specific workflow lives in [AGENTS.md](AGENTS.md).
 
 ## License
 
-LoGOs additions and toolchain modifications use the BSD-3-Clause license, the same license as the standard Go source. See [LICENSE](LICENSE) for the terms.
+LoGOs additions and toolchain modifications use the BSD-3-Clause license, matching the standard Go source. See [LICENSE](LICENSE) for the full text.
+
+[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
