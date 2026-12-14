@@ -922,6 +922,9 @@ var depsRules = `
 	os, runtime, strconv, testing, time
 	< logos/leak;
 
+	syscall, unsafe
+	< logos/linux;
+
 	context, fmt, os, os/exec, sync, syscall
 	< logos/proc;
 
