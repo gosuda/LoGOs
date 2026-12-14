@@ -45,6 +45,13 @@ const amount = 17
 type code int
 const status code = 9
 
+type Rows []struct{ N int = 7 }
+type OtherRows []struct{ N int = amount }
+type PlainRows []struct{ N int }
+type Pairs map[struct{ N int = 3 }]struct{ N int = 5 }
+type hiddenRows []struct{ N int = 23 }
+type AliasRows = hiddenRows
+
 type base[T any] struct {
 	N int = amount
 	Status any = status
@@ -88,7 +95,25 @@ type OnlyBlank struct {
 	_ string = "padding"
 }
 
+func checkAnonymousRows() {
+	rows := renamed.Rows{{}, {N: 0}}
+	other := renamed.OtherRows{{}}
+	plain := renamed.PlainRows{{}}
+	if rows[0].N != 7 || rows[1].N != 0 || other[0].N != 17 || plain[0].N != 0 {
+		panic("anonymous elements lost their declaring container")
+	}
+	pairs := renamed.Pairs{{}: {}}
+	value, ok := pairs[struct{ N int }{N: 3}]
+	if !ok || value.N != 5 {
+		panic("anonymous map key and value defaults were confused")
+	}
+	if (renamed.AliasRows{{}})[0].N != 23 {
+		panic("alias lost the anonymous element's owner")
+	}
+}
+
 func main() {
+	checkAnonymousRows()
 	a := renamed.Alias{}
 	b := &renamed.Alias{N: 29}
 	if a.N != 23 || b.N != 29 {

@@ -124,6 +124,12 @@ func factDefaultFactory(named *types2.Named, d facts.DefaultFact) (*types2.Named
 	if !ok || !token.IsIdentifier(ownerName) || !token.IsIdentifier(symbol) {
 		return nil, nil
 	}
+	if _, path, element := strings.Cut(d.Type, "."); element {
+		if ownerName != named.Obj().Name() || !token.IsExported(d.Field) || symbol != facts.ElementDefaultName(ownerName, path, d.Field) {
+			return nil, nil
+		}
+		return named, generatedDefaultFunc(named.Obj().Pkg(), symbol)
+	}
 	prefix := facts.DefaultFactoryName(ownerName, d.Field)
 	if symbol != prefix {
 		suffix, ok := strings.CutPrefix(symbol, prefix+"__")
@@ -172,7 +178,7 @@ func (fl *fileLower) checkedDefaultField(pos syntax.Pos, st *types2.Struct, name
 		return field
 	}
 	field := ctDefaultField(st, name)
-	if field == nil || owner == nil || !types2.Identical(owner.Underlying(), st) ||
+	if field == nil || owner == nil || (state.elements[st].owner != owner && !types2.Identical(owner.Underlying(), st)) ||
 		factory == nil || factory.Pkg() != owner.Obj().Pkg() || !factory.Exported() {
 		base.Errorf("%s: logos: invalid field default factory metadata for %s", pos.String(), name)
 		return nil

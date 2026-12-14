@@ -5,6 +5,9 @@
 package facts
 
 import (
+	"go/token"
+	"strconv"
+
 	"cmd/compile/internal/types2"
 )
 
@@ -37,6 +40,14 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		}
 		st, ok := named.Underlying().(*types2.Struct)
 		if !ok {
+			WalkDefaultElements(types2.LogosCtNamedRHS(named), "", func(path string, elem *types2.Struct) {
+				for _, d := range info.LogosFieldDefaults[elem] {
+					if d.Owner == "" && token.IsExported(d.Field) {
+						name := named.Obj().Name()
+						add(DefaultFact{Type: name + "." + path, Field: d.Field, Text: name + "/" + ElementDefaultName(name, path, d.Field)})
+					}
+				}
+			})
 			continue
 		}
 		for _, d := range info.LogosFieldDefaults[st] {
@@ -45,4 +56,29 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 			}
 		}
 	}
+}
+
+// WalkDefaultElements visits only the unnamed structs whose literal type
+// can be elided under a collection. The object suffix distinguishes the
+// two sides of a map even if they have identical Go types.
+func WalkDefaultElements(typ types2.Type, path string, visit func(string, *types2.Struct)) {
+	switch t := typ.(type) {
+	case *types2.Array:
+		WalkDefaultElements(t.Elem(), path+"E", visit)
+	case *types2.Slice:
+		WalkDefaultElements(t.Elem(), path+"E", visit)
+	case *types2.Map:
+		WalkDefaultElements(t.Key(), path+"K", visit)
+		WalkDefaultElements(t.Elem(), path+"E", visit)
+	case *types2.Pointer:
+		WalkDefaultElements(t.Elem(), path+"D", visit)
+	case *types2.Struct:
+		visit(path, t)
+	}
+}
+
+// ElementDefaultName uses the reserved namespace. The length separates
+// the container and field even when either name contains underscores.
+func ElementDefaultName(owner, path, field string) string {
+	return "Logos_Default_" + path + "_" + strconv.Itoa(len(owner)) + "_" + owner + "_" + field
 }

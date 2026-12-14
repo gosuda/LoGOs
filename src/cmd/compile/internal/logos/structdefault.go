@@ -16,6 +16,12 @@ import (
 	"cmd/compile/internal/types2"
 )
 
+type defaultElement struct {
+	owner *types2.Named
+	decl  *syntax.TypeDecl
+	path  string
+}
+
 type structDefaultState struct {
 	fields        map[defaultFieldKey]*types2.Var
 	helpers       map[*types2.Named]string
@@ -24,6 +30,7 @@ type structDefaultState struct {
 	shadowNames   map[string][]*syntax.Name
 	structCount   int
 	localDefaults map[syntax.Node]bool
+	elements      map[types2.Type]defaultElement
 }
 
 func (pl *packageLower) defaultShadowed(name string) bool {
@@ -228,8 +235,7 @@ func (fl *fileLower) typeSpell(typ types2.Type) string {
 
 // defaultTypeNames maps each package-level named struct type declaration in
 // this file to its TypeDecl so defaults can bind to declaration-scope
-// factories. Local or anonymous struct types get no entry: they keep the
-// textual default path.
+// factories. Collection declarations also own their anonymous elements.
 func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]*syntax.TypeDecl {
 	m := map[*syntax.StructType]*syntax.TypeDecl{}
 	for _, d := range file.DeclList {
@@ -246,9 +252,51 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 		}
 		if st != nil {
 			m[st] = td
+			continue
+		}
+		if len(fl.pkg.info.LogosFieldDefaults) == 0 || td.Name.Value == "_" {
+			continue
+		}
+		if obj, ok := fl.pkg.info.Defs[td.Name].(*types2.TypeName); ok {
+			fl.pkg.recordDefaultElements(obj.Type().(*types2.Named), td)
 		}
 	}
 	return m
+}
+
+// Use the checked element itself, never structural equality. Distinct
+// declarations (including a map's key and value) may have the same shape.
+func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.TypeDecl) {
+	rhs := types2.LogosCtNamedRHS(owner)
+	for {
+		parent, ok := types2.Unalias(rhs).(*types2.Named)
+		if !ok {
+			break
+		}
+		if decl != nil {
+			return
+		}
+		owner = parent
+		rhs = types2.LogosCtNamedRHS(owner)
+	}
+	if decl == nil {
+		pkg := owner.Obj().Pkg()
+		if pkg == nil || pkg == pl.tpkg {
+			return
+		}
+		if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
+			return
+		}
+	}
+	facts.WalkDefaultElements(rhs, "", func(path string, st *types2.Struct) {
+		if path == "" || decl != nil && len(pl.info.LogosFieldDefaults[st]) == 0 {
+			return
+		}
+		if pl.defaults.elements == nil {
+			pl.defaults.elements = make(map[types2.Type]defaultElement)
+		}
+		pl.defaults.elements[st] = defaultElement{owner, decl, path}
+	})
 }
 
 // defaultFactoryPlan resolves each owner.field default pair in this package
@@ -312,6 +360,10 @@ func (fl *fileLower) typeQualifier() types2.Qualifier {
 func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
 	plan := fl.pkg.defaultFactoryPlan()
 	td := typeNames[st]
+	elem := fl.pkg.defaults.elements[fl.pkg.info.TypeOf(st)]
+	if td == nil {
+		td = elem.decl
+	}
 	var tparams string
 	for i, f := range st.FieldList {
 		fd, ok := f.Type.(*syntax.FieldDefault)
@@ -336,6 +388,9 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		// Grouped fields (A, B int = v) share one FieldDefault: each name
 		// still needs its own factory.
 		fname := plan[td.Name.Value+"."+f.Name.Value]
+		if elem.decl != nil && token.IsExported(f.Name.Value) {
+			fname = facts.ElementDefaultName(td.Name.Value, elem.path, f.Name.Value)
+		}
 		if fname == "" {
 			continue
 		}
@@ -587,10 +642,17 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 	u, _ := ctLiteralType(lit, t)
 	st, _ := u.Underlying().(*types2.Struct)
 	if st == nil {
+		if named, ok := u.(*types2.Named); ok && !keysOnly {
+			fl.pkg.recordDefaultElements(named, nil)
+		}
 		return nil, site
 	}
 	source := structDefaultRecords(fl.pkg.info, u)
 	named, _ := u.(*types2.Named)
+	elem := fl.pkg.defaults.elements[st]
+	if named == nil && lit.Type == nil && elem.decl == nil {
+		named = elem.owner
+	}
 	var imported []facts.DefaultFact
 	if len(source.checked) == 0 && len(source.archived) == 0 && named != nil && !keysOnly {
 		pkg := named.Obj().Pkg()
@@ -665,10 +727,16 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 	for _, d := range source.archived {
 		addImported(d.Field, d.Factory, nil)
 	}
-	for i := range imported {
-		d := &imported[i]
-		if d.Type == named.Obj().Name() {
-			addImported(d.Field, nil, d)
+	if len(imported) != 0 {
+		object := named.Obj().Name()
+		if elem.owner == named {
+			object += "." + elem.path
+		}
+		for i := range imported {
+			d := &imported[i]
+			if d.Type == object {
+				addImported(d.Field, nil, d)
+			}
 		}
 	}
 	return out, site
