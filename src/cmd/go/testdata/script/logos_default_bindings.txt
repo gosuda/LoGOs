@@ -565,6 +565,7 @@ package producer
 
 type Maybe int?
 type link (*link)?
+type Link (*Link)?
 
 type MaybeRows []struct{ X Maybe; All []Maybe; N int = 4; n int = 5 }
 type LinkRows []struct{ x link; N int = 1 }
@@ -575,6 +576,11 @@ func (r MaybeRows) Hidden(i int) int {
 
 func (r LinkRows) Linked(i int) bool {
 	return r[i].x != nil
+}
+
+func Chain() Link {
+	var tail Link
+	return &tail
 }
 -- bindings/option_named.lgo --
 package main
@@ -591,5 +597,11 @@ func init() {
 	links := producer.LinkRows{{}, {N: 2}}
 	if links[0].N != 1 || links[1].N != 2 || links.Linked(0) {
 		panic("self-referential option element lost a default")
+	}
+	var head producer.Link = producer.Chain()
+	fallback := new(producer.Link)
+	var next *producer.Link = head ?? fallback
+	if next == fallback || *next != nil {
+		panic("imported self-referential option changed its unwrapped pointee")
 	}
 }

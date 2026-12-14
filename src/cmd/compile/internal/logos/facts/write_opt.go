@@ -63,10 +63,12 @@ func walkNamedQuals(name string, named *types2.Named, emitOpt, emitConst func(st
 		// declaration with the root marker so the overlay restores the
 		// underlying option there. Variable facts then keep pointing at
 		// the declaration instead of wrapping it a second time.
+		// The walk starts with the declaration already seen: a use of the type
+		// inside its own option is the declaration, not a deeper path.
 		if emitOpt != nil {
 			emitOpt(name, "O")
 		}
-		walkQualType(opt.Elem, []string{"O", "E"}, name, emitOpt, emitConst, make(map[types2.Type]bool))
+		walkQualType(opt.Elem, []string{"O", "E"}, name, emitOpt, emitConst, map[types2.Type]bool{named: true})
 		return
 	}
 	switch u := u.(type) {
