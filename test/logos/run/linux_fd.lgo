@@ -1,0 +1,90 @@
+// run
+
+//go:build linux && !android && (amd64 || arm64)
+
+package main
+
+import (
+	"fmt"
+	"logos/linux"
+	"os"
+	"syscall"
+)
+
+func count() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		panic(err)
+	}
+	return len(entries)
+}
+
+func cloexec(fd *linux.FD) bool {
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd.Int()), syscall.F_GETFD, 0)
+	if errno != 0 {
+		panic(errno)
+	}
+	return flags&syscall.FD_CLOEXEC != 0
+}
+
+func mustClose(fd *linux.FD) {
+	if err := linux.Close(fd); err != nil {
+		panic(err)
+	}
+}
+
+func releaseWrite(fd *linux.FD, name string, data []byte) bool {
+	file := os.NewFile(uintptr(linux.Release(fd)), name)
+	if _, err := file.Write(data); err != nil {
+		panic(err)
+	}
+	if err := file.Close(); err != nil {
+		panic(err)
+	}
+	return !fd.Valid()
+}
+
+func main() {
+	before := count()
+	event, err := linux.Eventfd(0, 0)
+	if err != nil {
+		panic(err)
+	}
+	availableCloexec := cloexec(&event)
+
+	memfd, err := linux.MemfdCreate("logos-run", linux.MemfdAllowSealing)
+	hasMemfd := err == nil
+	if hasMemfd {
+		availableCloexec = cloexec(&memfd) && availableCloexec
+	} else if err != syscall.ENOSYS {
+		mustClose(&event)
+		panic(err)
+	}
+
+	pidfd, err := linux.PidfdOpen(os.Getpid(), 0)
+	hasPidfd := err == nil
+	if hasPidfd {
+		availableCloexec = cloexec(&pidfd) && availableCloexec
+	} else if err != syscall.ENOSYS {
+		if hasMemfd {
+			mustClose(&memfd)
+		}
+		mustClose(&event)
+		panic(err)
+	}
+
+	moved := linux.Move(&event)
+	movedOK := !event.Valid() && moved.Valid()
+	releasedOK := releaseWrite(&moved, "eventfd", []byte{1, 0, 0, 0, 0, 0, 0, 0})
+	if hasMemfd {
+		releasedOK = releaseWrite(&memfd, "memfd", []byte("logos")) && releasedOK
+	}
+	if hasPidfd {
+		mustClose(&pidfd)
+	}
+
+	fmt.Println("all available cloexec", availableCloexec)
+	fmt.Println("moved", movedOK)
+	fmt.Println("released", releasedOK)
+	fmt.Println("leaked", count()-before)
+}
