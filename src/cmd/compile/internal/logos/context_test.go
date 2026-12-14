@@ -273,6 +273,23 @@ var Label = $"answer {func() int { return 1337 }()}"
 	}
 }
 
+func TestContextInterpolationKeepsTextAndOnlyParsedSignatures(t *testing.T) {
+	const src = `package v
+
+var Time = $"{{time}}\t\"{prefix}{func() int { return hidden() }()} ms\" {apply(n => hidden(n))}"
+var Size = $"{count; func() int { return hidden() }()} bytes"
+`
+	for _, tc := range []struct{ name, want string }{
+		{"Time", `$"{{time}}\t\"{prefix}{func() int {…}()} ms\" {apply(n => …)}"`},
+		{"Size", `$"{count} bytes"`},
+	} {
+		out := contextJoined(t, "v.lgo", src, tc.name, syntax.LogosMode)
+		if !strings.Contains(out, tc.want) || strings.Contains(out, "hidden") {
+			t.Errorf("%s: want %s without body text, got %s", tc.name, tc.want, out)
+		}
+	}
+}
+
 func TestContextFuncSymbol(t *testing.T) {
 	out := contextJoined(t, "service.lgo", contextServiceSrc, "NewService", syntax.LogosMode)
 	if !strings.Contains(out, "NewService(cfg Config)") {

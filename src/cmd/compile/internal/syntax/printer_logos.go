@@ -4,6 +4,11 @@
 
 package syntax
 
+import (
+	"strconv"
+	"strings"
+)
+
 const SignatureForm = ShortForm + 1
 
 func printLogos(p *printer, n Node) {
@@ -13,18 +18,22 @@ func printLogos(p *printer, n Node) {
 	case *SpreadExpr:
 		p.print(_Dot, _Dot, n.X)
 	case *InterpExpr:
-		raw := n.Raw
-		if p.form == SignatureForm {
-			Inspect(n, func(node Node) bool {
-				switch node.(type) {
-				case *FuncLit, *LambdaExpr:
-					raw = `$"…"`
-					return false
-				}
-				return true
-			})
+		if p.form != SignatureForm {
+			p.print(_Name, n.Raw)
+			break
 		}
-		p.print(_Name, raw)
+		p.print(_Name, `$"`)
+		for i, part := range n.Parts {
+			if part != "" {
+				part = strings.ReplaceAll(strings.ReplaceAll(part, "{", "{{"), "}", "}}")
+				quoted := strconv.Quote(part)
+				p.print(_Name, quoted[1:len(quoted)-1])
+			}
+			if i < len(n.Exprs) {
+				p.print(_Lbrace, n.Exprs[i], _Rbrace)
+			}
+		}
+		p.print(_Name, `"`)
 	case *OptionType:
 		if _, ok := n.Elem.(*OptionType); ok {
 			p.print(_Lparen, n.Elem, _Rparen, _Question)
