@@ -55,6 +55,26 @@ func TestBareUnionOptionOnReuse(t *testing.T) {
 	}
 }
 
+type DefaultShapes struct {
+	Items ([]Shape)? = []Shape{}
+}
+
+func TestUnionContainerOptionNull(t *testing.T) {
+	got := DefaultShapes{}
+	if got.Items == nil {
+		t.Fatal("empty slice default must be present")
+	}
+	mustUnmarshal(t, []byte(`{"Items":null}`), &got)
+	if got.Items != nil {
+		t.Fatal("null retained the default")
+	}
+	mustUnmarshal(t, []byte(`{"Items":[{"r":3}]}`), &got)
+	items := got.Items ?? []Shape{}
+	if !reflect.DeepEqual(items, []Shape{Circle{R: 3}}) {
+		t.Fatalf("supplied items decoded as %#v", items)
+	}
+}
+
 type ShapeHolderMirror struct {
 	Item  any `json:"item"`
 	NoGen any `json:"-"`

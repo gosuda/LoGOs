@@ -868,10 +868,7 @@ func (js *jsonStruct) unionLevelLines(f *jsonField, cls jsonUnionClass, uc *unio
 		body := []string{"var " + value + " " + elem}
 		body = append(body, element(value, scanner, errVar)...)
 		body = append(body, target+" = "+result)
-		if bare {
-			return ifElseLines("!"+scanner+".Null()", body, []string{target + " = nil"})
-		}
-		return ifLines("!"+scanner+".Null()", body)
+		return ifElseLines("!"+scanner+".Null()", body, []string{fmt.Sprintf("%s.Zero(&%s)", jsonAlias, target)})
 	default:
 		base.Fatalf("logos: unhandled union container for %s", f.goName)
 		return nil
