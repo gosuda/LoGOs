@@ -73,6 +73,7 @@ type base[T any] struct {
 
 type middle[T any] base[T]
 type Config[T any] middle[T]
+type Overlay struct{ Count int? }
 
 type hidden struct {
 	_ int = 1
@@ -150,6 +151,9 @@ func checkPrivateRows() {
 
 func main() {
 	checkAnonymousRows()
+	if ((renamed.Overlay{Count: 0}).Count ?? -1) != 0 {
+		panic("option overlay lost explicit zero")
+	}
 	a := renamed.Alias{}
 	b := &renamed.Alias{N: 29}
 	if a.N != 23 || b.N != 29 {

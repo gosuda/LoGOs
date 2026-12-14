@@ -214,7 +214,8 @@ func (fl *fileLower) checkedDefaultField(pos syntax.Pos, st *types2.Struct, name
 	}
 	field := ctDefaultField(st, name)
 	if field == nil || owner == nil || (state.elements[st].owner != owner && !types2.Identical(owner.Underlying(), st)) ||
-		factory == nil || owner.Obj().Pkg().Scope().Lookup(factory.Name()) != factory || !factory.Exported() {
+		factory == nil || factory.Pkg() == nil || factory.Pkg().Path() != owner.Obj().Pkg().Path() ||
+		factory.Pkg().Scope().Lookup(factory.Name()) != factory || !factory.Exported() {
 		base.Errorf("%s: logos: invalid field default factory metadata for %s", pos.String(), name)
 		return nil
 	}
