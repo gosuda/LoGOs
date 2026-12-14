@@ -16,10 +16,15 @@ import (
 	"cmd/compile/internal/types2"
 )
 
-type defaultElement struct {
+type defaultElementKey struct {
 	owner *types2.Named
-	decl  *syntax.TypeDecl
 	path  string
+}
+
+type defaultElement struct {
+	defaultElementKey
+	decl   *syntax.TypeDecl
+	origin *types2.Struct
 }
 
 type structDefaultState struct {
@@ -31,6 +36,7 @@ type structDefaultState struct {
 	structCount   int
 	localDefaults map[syntax.Node]bool
 	elements      map[types2.Type]defaultElement
+	origins       map[defaultElementKey]*types2.Struct
 }
 
 func (pl *packageLower) defaultShadowed(name string) bool {
@@ -257,16 +263,22 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 // declarations (including a map's key and value) may have the same shape.
 func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.TypeDecl) {
 	rhs := types2.LogosCtNamedRHS(owner)
+	var generic *types2.Named
 	if decl == nil {
 		rhs = owner.Underlying()
 		if owner.Obj().Pkg() == pl.tpkg {
 			owner = facts.CollectionBase(owner)
 		}
 		pkg := owner.Obj().Pkg()
-		if pkg == nil || pkg == pl.tpkg {
+		if pkg == nil {
 			return
 		}
-		if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
+		if pkg == pl.tpkg {
+			if owner.TypeArgs().Len() == 0 || len(pl.defaults.origins) == 0 {
+				return
+			}
+			generic = owner.Origin()
+		} else if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
 			return
 		}
 	}
@@ -274,10 +286,26 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 		if decl != nil && len(pl.info.LogosFieldDefaults[st]) == 0 {
 			continue
 		}
+		key := defaultElementKey{owner, path}
+		elem := defaultElement{defaultElementKey: key, decl: decl}
+		if generic != nil {
+			// Substitution can rebuild an anonymous struct. Pair the actual
+			// checked element with its declaration by owner and path.
+			elem.origin = pl.defaults.origins[defaultElementKey{generic, path}]
+			if elem.origin == nil || elem.origin == st {
+				continue
+			}
+		}
 		if pl.defaults.elements == nil {
 			pl.defaults.elements = make(map[types2.Type]defaultElement)
 		}
-		pl.defaults.elements[st] = defaultElement{owner, decl, path}
+		pl.defaults.elements[st] = elem
+		if decl != nil && owner.TypeParams().Len() != 0 {
+			if pl.defaults.origins == nil {
+				pl.defaults.origins = make(map[defaultElementKey]*types2.Struct)
+			}
+			pl.defaults.origins[key] = st
+		}
 	}
 }
 
@@ -398,21 +426,28 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		factory := "func " + fname + body
 		if elem.decl != nil {
 			alias := elementResultAlias(td.Name.Value, elem.path, f.Name.Value)
-			factory = fl.exportElementResult(target, alias, tparams, result) + factory
+			params := fl.elementResultParams(fd.Type, tparams)
+			factory = fl.exportElementResult(target, alias, params, result) + factory
 		}
 		fl.addGeneratedDecls(fd.Pos(), factory)
 		if fl.pkg.defaultShadowed(fname) {
 			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
 		}
 	}
-	if private.Len() != 0 {
-		// An alias preserves the package identity of unexported fields.
-		alias := facts.ElementDefaultName(td.Name.Value, elem.path, "")
-		recv := "*" + alias + targs
-		fl.addGeneratedDecls(st.Pos(), "type "+alias+tparams+" = "+fl.defaultTypeText(fl.pkg.info.TypeOf(st), syntax.Pos{})+"\n"+
-			"func "+alias+"_"+tparams+"(_logos_value "+recv+") "+recv+" {\n"+
-			private.String()+"\treturn _logos_value\n}\n")
+	if private.Len() == 0 {
+		return
 	}
+	literal := facts.ElementDefaultName(td.Name.Value, elem.path, "")
+	pointer := elementResultAlias(td.Name.Value, elem.path, "")
+	shape := fl.defaultTypeText(fl.pkg.info.TypeOf(st), syntax.Pos{})
+	pointee := shape
+	if tparams == "" {
+		pointee = literal
+	}
+	fl.addGeneratedDecls(st.Pos(), elementTypeDecl(literal, tparams, shape)+
+		elementTypeDecl(pointer, tparams, "*"+pointee)+
+		"func "+literal+"_"+tparams+"(_logos_value *"+literal+targs+") "+pointer+targs+" {\n"+
+		private.String()+"\treturn (*"+pointee+")(_logos_value)\n}\n")
 }
 
 func (fl *fileLower) fieldDefaultEnd(st *syntax.StructType, i int, fd *syntax.FieldDefault, from int) int {
@@ -659,9 +694,13 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 	}
 	source := structDefaultRecords(fl.pkg.info, u)
 	named, _ := u.(*types2.Named)
-	elem := fl.pkg.defaults.elements[st]
-	if named == nil && lit.Type == nil && elem.decl == nil {
+	var elem defaultElement
+	if named == nil && lit.Type == nil {
+		elem = fl.pkg.defaults.elements[st]
 		named = elem.owner
+		if elem.origin != nil {
+			source.checked = fl.pkg.info.LogosFieldDefaults[elem.origin]
+		}
 	}
 	var imported []facts.DefaultFact
 	if len(source.checked) == 0 && len(source.archived) == 0 && named != nil && !keysOnly {
@@ -704,7 +743,10 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 			sd.key = d.Owner + "." + d.Field
 		}
 		if !keysOnly {
-			if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
+			if elem.origin != nil {
+				name := facts.ElementDefaultName(named.Obj().Name(), elem.path, d.Field)
+				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, named.TypeArgs())
+			} else if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
 				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, source.named.TypeArgs())
 			} else {
 				field := ctDefaultField(st, d.Field)
