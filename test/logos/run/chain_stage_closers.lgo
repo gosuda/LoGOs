@@ -425,6 +425,16 @@ func handoffValue(ctx context.Context, id int) *fragile {
 	return &fragile{id}
 }
 
+func checkDelivered(name string, got *fragile?) {
+	kept := -1
+	if got != nil {
+		kept = got.id
+	}
+	want := []int64{0, 1, 0, 1, 0, 0}
+	ok := kept == 0 && fmt.Sprint(counts(&closes)) == fmt.Sprint(want)
+	check(name+"-delivered", ok, fmt.Sprint(kept, counts(&closes)), want)
+}
+
 func checkHandoff(name string, run func([]int) (*fragile?, error)) {
 	checkClosePanic(name+"-join-panic", func() error {
 		_, err := run([]int{0, 1, 2})
@@ -432,13 +442,27 @@ func checkHandoff(name string, run func([]int) (*fragile?, error)) {
 	})
 	reset()
 	got, err := run([]int{0, 1, 3})
-	kept := -1
-	if err == nil && got != nil {
-		kept = got.id
+	if err != nil {
+		panic(err)
 	}
-	want := []int64{0, 1, 0, 1, 0, 0}
-	ok := kept == 0 && fmt.Sprint(counts(&closes)) == fmt.Sprint(want)
-	check(name+"-delivered", ok, fmt.Sprint(err, kept, counts(&closes)), want)
+	checkDelivered(name, got)
+}
+
+func checkPriorHandoff(name string, run func([]int, int) (*fragile?, error)) {
+	checkClosePanic(name+"-hit-close-panic", func() error {
+		_, err := run([]int{1, 2, 0}, 0)
+		return err
+	})
+	checkClosePanic(name+"-miss-close-panic", func() error {
+		_, err := run([]int{0, 2, 1}, 3)
+		return err
+	})
+	reset()
+	got, err := run([]int{1, 3, 0}, 0)
+	if err != nil {
+		panic(err)
+	}
+	checkDelivered(name, got)
 }
 
 func instanceTerminalHandoff[T any](ctx context.Context) {
@@ -504,6 +528,23 @@ func caseRetainedDoublePanic(ctx context.Context) {
 	instanceRetainedDoublePanic[unit](ctx)
 }
 
+func instancePriorHandoff[T any](ctx context.Context) {
+	limit := 2
+	const for _, f := range comptime.Fields[T]() {
+		limit += f.Index + 1
+	}
+	checkPriorHandoff("closers-instance-find-prior", func(ids []int, target int) (*fragile?, error) {
+		return ids.group(ctx, limit = limit).map(id => &fragile{id}).find(f => f.id == target)
+	})
+}
+
+func casePriorHandoff(ctx context.Context) {
+	checkPriorHandoff("closers-find-prior", func(ids []int, target int) (*fragile?, error) {
+		return ids.group(ctx, limit = 3).map(id => &fragile{id}).find(f => f.id == target)
+	})
+	instancePriorHandoff[unit](ctx)
+}
+
 func main() {
 	ctx := context.Background()
 	caseFilterDropClosesOnceDeliveredStayOpen(ctx)
@@ -530,6 +571,7 @@ func main() {
 	caseFilterClosePanic(ctx)
 	caseTerminalHandoff(ctx)
 	caseRetainedDoublePanic(ctx)
+	casePriorHandoff(ctx)
 	if failed {
 		os.Exit(1)
 	}

@@ -1749,7 +1749,11 @@ func chainCloseOne(p, v string, t types2.Type, spelled string) string {
 }
 
 func (ce *chainEmit) closeBut(p, handed string) string {
-	return fmt.Sprintf("for %[1]s_ci := len(%[1]s_out) - 1; %[1]s_ci >= 0; %[1]s_ci-- { if %[1]s_ci != %[2]s { %[3]s } }", p, handed, ce.closeOne(p, p+"_out["+p+"_ci]", ce.inType(len(ce.ops))))
+	close := ce.closeOne(p, p+"_cv", ce.inType(len(ce.ops)))
+	if close == "" {
+		return ""
+	}
+	return fmt.Sprintf("for %[1]s_ci, %[1]s_keep := len(%[1]s_out) - 1, %[2]s; %[1]s_ci >= 0; %[1]s_ci-- { if %[1]s_ci != %[1]s_keep { %[1]s_cv := %[1]s_out[%[1]s_ci]; %[1]s_out[%[1]s_ci] = %[1]s_out[len(%[1]s_out)-1]; %[1]s_out = %[1]s_out[:len(%[1]s_out)-1]; %[3]s } }; ", p, handed, close)
 }
 
 func (ce *chainEmit) handSlice(p string) string {
@@ -1763,21 +1767,21 @@ func (ce *chainEmit) handNone(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, "-1") + "; " + p + "_done = true; "
+	return ce.closeBut(p, "-1") + p + "_done = true; "
 }
 
 func (ce *chainEmit) handLast(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, "len("+p+"_out)-1") + "; " + p + "_done = true; "
+	return ce.closeBut(p, "len("+p+"_out)-1") + p + "_done = true; "
 }
 
 func (ce *chainEmit) handIndex(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, p+"_i") + "; " + p + "_done = true; "
+	return ce.closeBut(p, p+"_i") + p + "_done = true; "
 }
 
 func (ce *chainEmit) failReturn(p, errVar string) string {
@@ -1966,7 +1970,7 @@ func (ce *chainEmit) epilogueIndex(p string) []string {
 		return []string{fmt.Sprintf("if len(%[1]s_out) == 0 { %[5]sreturn %[2]s%[3]s }; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_out[len("+p+"_out)-1]"), ce.handLast(p))}
 	}
 	return []string{
-		fmt.Sprintf("if %[1]s_i < 0 || %[1]s_i >= len(%[1]s_out) { %[5]sreturn %[2]s%[3]s }; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_out["+p+"_i]"), ce.handIndex(p)),
+		fmt.Sprintf("if %[1]s_i < 0 || %[1]s_i >= len(%[1]s_out) { %[5]sreturn %[2]s%[3]s }; %[1]s_pick := %[1]s_out[%[1]s_i]; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_pick"), ce.handIndex(p)),
 	}
 }
 
@@ -2832,16 +2836,17 @@ func (ce *chainSyntax) finishSelection() []syntax.Stmt {
 	if !ce.owns {
 		return []syntax.Stmt{ce.success(ce.name("_selected"))}
 	}
-	var miss syntax.Expr
-	index := func() syntax.Expr { return ce.lastIndex() }
+	var miss, handed syntax.Expr
 	if ce.term.method == "last" {
 		miss = ce.op(syntax.Eql, ce.length(ce.name("_out")), ce.number(0))
+		handed = ce.lastIndex()
 	} else {
 		miss = ce.op(syntax.Geq, ce.name("_i"), ce.uint64(ce.length(ce.name("_out"))))
-		index = func() syntax.Expr { return ce.call(ce.typ(types2.Typ[types2.Int]), ce.name("_i")) }
+		handed = ce.call(ce.typ(types2.Typ[types2.Int]), ce.name("_i"))
 	}
 	absent := ce.cond(miss, ce.hand(nil, ce.option(nil))...)
-	return append([]syntax.Stmt{absent}, ce.hand(index(), ce.option(ce.index(ce.name("_out"), index())))...)
+	pick := ce.define("_pick", ce.index(ce.name("_out"), handed))
+	return append([]syntax.Stmt{absent, pick}, ce.hand(handed, ce.option(ce.name("_pick")))...)
 }
 
 func (ce *chainSyntax) sum(src syntax.Expr) []syntax.Stmt {

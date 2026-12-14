@@ -941,20 +941,27 @@ func (ce *chainSyntax) dropElement(cur string, i int) []syntax.Stmt {
 	return append(body, ce.branch(syntax.Continue))
 }
 
-func (ce *chainSyntax) closeOther(handed syntax.Expr) *syntax.ForStmt {
-	pos := ce.cg.pos
-	index := ce.name("_closeIndex")
-	close := ce.closeSyntax(ce.index(ce.name("_out"), index), ce.outT)
-	if handed != nil {
-		skip := ce.op(syntax.Neq, ce.name("_closeIndex"), handed)
-		close = []syntax.Stmt{ce.cond(skip, close...)}
+func (ce *chainSyntax) closeOther(handed syntax.Expr) []syntax.Stmt {
+	close := ce.closeSyntax(ce.name("_closeValue"), ce.outT)
+	if close == nil {
+		return nil
 	}
-	return at(&syntax.ForStmt{
-		Init: ce.define("_closeIndex", ce.lastIndex()),
+	pos := ce.cg.pos
+	take := ce.define("_closeValue", ce.index(ce.name("_out"), ce.name("_closeIndex")))
+	fill := ce.assign(ce.index(ce.name("_out"), ce.name("_closeIndex")), ce.index(ce.name("_out"), ce.lastIndex()))
+	shrink := ce.assign(ce.name("_out"), ce.slice(ce.name("_out"), nil, ce.lastIndex()))
+	body := append([]syntax.Stmt{take, fill, shrink}, close...)
+	init := ce.define("_closeIndex", ce.lastIndex())
+	if handed != nil {
+		init = defineOf(pos, []syntax.Expr{ce.name("_closeIndex"), ce.name("_keep")}, []syntax.Expr{ce.lastIndex(), handed})
+		body = []syntax.Stmt{ce.cond(ce.op(syntax.Neq, ce.name("_closeIndex"), ce.name("_keep")), body...)}
+	}
+	return []syntax.Stmt{at(&syntax.ForStmt{
+		Init: init,
 		Cond: ce.op(syntax.Geq, ce.name("_closeIndex"), ce.number(0)),
 		Post: ce.stepCounter("_closeIndex", syntax.Sub),
-		Body: blockOf(pos, close),
-	}, pos)
+		Body: blockOf(pos, body),
+	}, pos)}
 }
 
 func (ce *chainSyntax) done() syntax.Stmt {
@@ -990,7 +997,7 @@ func (ce *chainSyntax) hand(handed, value syntax.Expr) []syntax.Stmt {
 	if !ce.owns {
 		return []syntax.Stmt{ce.success(value)}
 	}
-	return []syntax.Stmt{ce.closeOther(handed), ce.done(), ce.success(value)}
+	return append(ce.closeOther(handed), ce.done(), ce.success(value))
 }
 
 func (ce *chainSyntax) pick(cur string) []syntax.Stmt {

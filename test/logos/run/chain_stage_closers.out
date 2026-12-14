@@ -38,3 +38,9 @@ ok closers-instance-ordered-find-delivered
 ok closers-find-miss
 ok closers-find-retained-double-panic
 ok closers-instance-find-retained-double-panic
+ok closers-find-prior-hit-close-panic
+ok closers-find-prior-miss-close-panic
+ok closers-find-prior-delivered
+ok closers-instance-find-prior-hit-close-panic
+ok closers-instance-find-prior-miss-close-panic
+ok closers-instance-find-prior-delivered
