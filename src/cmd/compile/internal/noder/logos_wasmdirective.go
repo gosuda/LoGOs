@@ -8,6 +8,7 @@ import (
 	"bytes"
 
 	"cmd/compile/internal/syntax"
+	"cmd/internal/logos/editmap"
 )
 
 const (
@@ -34,7 +35,7 @@ func rewriteLogosWasmDirectives(src []byte, mode syntax.Mode) []byte {
 	if !bytes.Contains(src, []byte(logosWasmMarker)) {
 		return src
 	}
-	starts := lineStartOffsets(src)
+	starts := editmap.LineStarts(src)
 	var hits []int
 	syntax.CommentsDoMode(bytes.NewReader(src), mode, func(line, col uint, text string) {
 		if isLogosWasmDirective(text) {
@@ -50,14 +51,4 @@ func rewriteLogosWasmDirectives(src []byte, mode syntax.Mode) []byte {
 	}
 	out.Write(src[from:])
 	return out.Bytes()
-}
-
-func lineStartOffsets(src []byte) []int {
-	starts := []int{0}
-	for i, c := range src {
-		if c == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
 }

@@ -5,9 +5,10 @@
 package hints
 
 import (
-	"bytes"
 	"sort"
 	"unicode/utf16"
+
+	"cmd/internal/logos/editmap"
 )
 
 type lineIndex struct {
@@ -16,16 +17,7 @@ type lineIndex struct {
 }
 
 func newLineIndex(src []byte) lineIndex {
-	starts := []int{0}
-	for off := 0; ; {
-		i := bytes.IndexByte(src[off:], '\n')
-		if i < 0 {
-			break
-		}
-		off += i + 1
-		starts = append(starts, off)
-	}
-	return lineIndex{src: src, starts: starts}
+	return lineIndex{src: src, starts: editmap.LineStarts(src)}
 }
 
 func (x lineIndex) position(line, col int) (Position, bool) {
