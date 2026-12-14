@@ -5,7 +5,6 @@
 package facts
 
 import (
-	"go/token"
 	"strconv"
 	"strings"
 
@@ -48,19 +47,22 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 			continue
 		}
 		named, ok := types2.Unalias(obj.Type()).(*types2.Named)
-		if !ok || named.Obj().Pkg() != pkg || named.TypeArgs().Len() != 0 {
+		if !ok || named.Obj().Pkg() != pkg {
 			continue
 		}
-		st, ok := named.Underlying().(*types2.Struct)
+		st, ok := named.Origin().Underlying().(*types2.Struct)
 		if !ok {
-			WalkDefaultElements(types2.LogosCtNamedRHS(named), "", func(path string, elem *types2.Struct) {
+			WalkDefaultElements(types2.LogosCtNamedRHS(named.Origin()), "", func(path string, elem *types2.Struct) {
 				for _, d := range info.LogosFieldDefaults[elem] {
-					if d.Owner == "" && token.IsExported(d.Field) {
+					if d.Owner == "" {
 						name := named.Obj().Name()
 						add(DefaultFact{Type: name + "." + path, Field: d.Field, Text: name + "/" + ElementDefaultName(name, path, d.Field)})
 					}
 				}
 			})
+			continue
+		}
+		if named.TypeArgs().Len() != 0 {
 			continue
 		}
 		for _, d := range info.LogosFieldDefaults[st] {

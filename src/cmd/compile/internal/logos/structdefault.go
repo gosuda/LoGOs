@@ -353,7 +353,8 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 	if td == nil {
 		td = elem.decl
 	}
-	var tparams string
+	var tparams, targs string
+	var private strings.Builder
 	for i, f := range st.FieldList {
 		fd, ok := f.Type.(*syntax.FieldDefault)
 		if !ok {
@@ -377,11 +378,22 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		// Grouped fields (A, B int = v) share one FieldDefault: each name
 		// still needs its own factory.
 		fname := plan[td.Name.Value+"."+f.Name.Value]
-		if elem.decl != nil && token.IsExported(f.Name.Value) {
+		if elem.decl != nil {
 			fname = facts.ElementDefaultName(td.Name.Value, elem.path, f.Name.Value)
 		}
 		if fname == "" {
 			continue
+		}
+		if elem.decl != nil && !token.IsExported(f.Name.Value) {
+			if private.Len() == 0 {
+				targs = declTypeArgs(td)
+			}
+			private.WriteString("\t_logos_value.")
+			private.WriteString(f.Name.Value)
+			private.WriteString(" = ")
+			private.WriteString(fname)
+			private.WriteString(targs)
+			private.WriteString("()\n")
 		}
 		if tparams == "" && len(td.TParamList) != 0 {
 			tparams = declTypeParams(td)
@@ -394,6 +406,14 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if fl.pkg.defaultShadowed(fname) {
 			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
 		}
+	}
+	if private.Len() != 0 {
+		// An alias preserves the package identity of unexported fields.
+		alias := facts.ElementDefaultName(td.Name.Value, elem.path, "")
+		recv := "*" + alias + targs
+		fl.addGeneratedDecls(st.Pos(), "type "+alias+tparams+" = "+fl.defaultTypeText(fl.pkg.info.TypeOf(st), syntax.Pos{})+"\n"+
+			"func "+alias+"_"+tparams+"(_logos_value "+recv+") "+recv+" {\n"+
+			private.String()+"\treturn _logos_value\n}\n")
 	}
 }
 

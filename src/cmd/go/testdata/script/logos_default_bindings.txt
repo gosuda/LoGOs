@@ -51,6 +51,18 @@ type PlainRows []struct{ N int }
 type Pairs map[struct{ N int = 3 }]struct{ N int = 5 }
 type hiddenRows []struct{ N int = 23 }
 type AliasRows = hiddenRows
+type PrivateRows []struct{ n int = 7 }
+type MixedRows[T any] []*struct{ n int = 11; values []T = []T{}; N int = 9; V T; o int32? = 13 }
+type hiddenValues[T any] []struct{ N int = 7; V T }
+type StringRows = hiddenValues[string]
+
+func (rows PrivateRows) First() int {
+	return rows[0].n
+}
+
+func (rows MixedRows[T]) Ready() bool {
+	return rows[0].n == 11 && rows[0].values != nil && (rows[0].o ?? -1) == 13
+}
 
 type base[T any] struct {
 	N int = amount
@@ -109,6 +121,21 @@ func checkAnonymousRows() {
 	}
 	if (renamed.AliasRows{{}})[0].N != 23 {
 		panic("alias lost the anonymous element's owner")
+	}
+	checkPrivateRows()
+}
+
+func checkPrivateRows() {
+	if (renamed.PrivateRows{{}}).First() != 7 {
+		panic("anonymous element lost a private default")
+	}
+	values := renamed.StringRows{{V: "kept"}, {N: 0}}
+	if values[0].N != 7 || values[0].V != "kept" || values[1].N != 0 {
+		panic("alias of instantiated collection lost anonymous defaults or explicit fields")
+	}
+	mixed := renamed.MixedRows[string]{{V: "kept"}, {N: 0}}
+	if !mixed.Ready() || mixed[0].N != 9 || mixed[0].V != "kept" || mixed[1].N != 0 {
+		panic("private defaults changed the element type or explicit fields")
 	}
 }
 
