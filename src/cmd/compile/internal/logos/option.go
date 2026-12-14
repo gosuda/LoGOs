@@ -863,10 +863,7 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 		}
 		return fl.spellTypeFrom(t, spelling)
 	case *types2.Alias:
-		if c.TypeArgs().Len() != 0 {
-			return fl.spellInstance(c.Obj(), c.TypeArgs(), spelling)
-		}
-		return fl.spellTypeFrom(t, spelling)
+		return fl.spellAlias(c, spelling)
 	case *types2.Basic, *types2.TypeParam:
 		return fl.spellTypeFrom(t, spelling)
 	case *types2.Pointer:
@@ -914,7 +911,7 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 			return "chan " + e, true
 		}
 	case *types2.Signature:
-		return fl.spellSignature(c, spelling)
+		return fl.spellSignature("func", c, spelling)
 	case *types2.LogosTuple:
 		if spelling.copy {
 			return fl.spellCopyTuple(c)
@@ -930,6 +927,34 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 	default:
 		return "", false
 	}
+}
+
+// namingAlias returns the alias that embedded field f must be spelled by,
+// because the alias's target has another name, and whether f embeds a
+// pointer to it.
+func namingAlias(f *types2.Var) (alias *types2.Alias, pointer bool) {
+	if !f.Embedded() {
+		return nil, false
+	}
+	t := f.Type()
+	if ptr, ok := t.(*types2.Pointer); ok {
+		t, pointer = ptr.Elem(), true
+	}
+	alias, ok := t.(*types2.Alias)
+	if !ok {
+		return nil, false
+	}
+	if named, ok := types2.Unalias(alias).(*types2.Named); ok && named.Obj().Name() == alias.Obj().Name() {
+		return nil, false
+	}
+	return alias, pointer
+}
+
+func (fl *fileLower) spellAlias(alias *types2.Alias, spelling typeSpelling) (string, bool) {
+	if alias.TypeArgs().Len() != 0 {
+		return fl.spellInstance(alias.Obj(), alias.TypeArgs(), spelling)
+	}
+	return fl.spellTypeFrom(alias, spelling)
 }
 
 func (fl *fileLower) spellInstance(name *types2.TypeName, args *types2.TypeList, spelling typeSpelling) (string, bool) {
@@ -987,9 +1012,10 @@ func (fl *fileLower) spellCopyTuple(tuple *types2.LogosTuple) (string, bool) {
 	return b.String(), true
 }
 
-func (fl *fileLower) spellSignature(sig *types2.Signature, spelling typeSpelling) (string, bool) {
+func (fl *fileLower) spellSignature(head string, sig *types2.Signature, spelling typeSpelling) (string, bool) {
 	var b strings.Builder
-	b.WriteString("func(")
+	b.WriteString(head)
+	b.WriteByte('(')
 	params := sig.Params()
 	last := -1
 	if sig.Variadic() {
@@ -1006,14 +1032,16 @@ func (fl *fileLower) spellSignature(sig *types2.Signature, spelling typeSpelling
 				if !ok {
 					return "", false
 				}
-				b.WriteString("..." + e)
+				b.WriteString("...")
+				b.WriteString(e)
 				continue
 			}
 			p, ok := fl.spellTypeAs(pt, spelling)
 			if !ok {
 				return "", false
 			}
-			b.WriteString(p + "...")
+			b.WriteString(p)
+			b.WriteString("...")
 			continue
 		}
 		p, ok := fl.spellTypeAs(pt, spelling)
@@ -1049,6 +1077,20 @@ func (fl *fileLower) spellSignature(sig *types2.Signature, spelling typeSpelling
 	return b.String(), true
 }
 
+// spellFieldType spells an embedded field through the alias that names it
+// when the alias's target has another name.
+func (fl *fileLower) spellFieldType(f *types2.Var, spelling typeSpelling) (string, bool) {
+	alias, pointer := namingAlias(f)
+	if alias == nil || spelling.pos.IsKnown() {
+		return fl.spellTypeAs(f.Type(), spelling)
+	}
+	name, ok := fl.spellAlias(alias, spelling)
+	if pointer {
+		name = "*" + name
+	}
+	return name, ok
+}
+
 func (fl *fileLower) spellStruct(st *types2.Struct, spelling typeSpelling) (string, bool) {
 	var b strings.Builder
 	b.WriteString("struct{ ")
@@ -1060,7 +1102,7 @@ func (fl *fileLower) spellStruct(st *types2.Struct, spelling typeSpelling) (stri
 		if !f.Exported() && f.Pkg() != fl.spellingPkg(spelling) {
 			return "", false
 		}
-		t, ok := fl.spellTypeAs(f.Type(), spelling)
+		t, ok := fl.spellFieldType(f, spelling)
 		if !ok {
 			return "", false
 		}
@@ -1096,12 +1138,11 @@ func (fl *fileLower) spellInterface(it *types2.Interface, spelling typeSpelling)
 		if !ok {
 			return "", false
 		}
-		s, ok := fl.spellSignature(sig, spelling)
+		s, ok := fl.spellSignature(m.Name(), sig, spelling)
 		if !ok {
 			return "", false
 		}
 		b.WriteString(sep)
-		b.WriteString(m.Name())
 		b.WriteString(s)
 		sep = "; "
 	}

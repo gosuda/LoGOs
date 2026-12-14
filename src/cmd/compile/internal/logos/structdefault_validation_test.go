@@ -51,6 +51,51 @@ func main() {
 	}
 }
 
+func TestStructDefaultFactoryPreservesMethodsAndEmbeddedAliases(t *testing.T) {
+	const src = `package main
+
+import "iter"
+
+type Ints = []int
+type Values[T any] = []T
+type Seq = iter.Seq[int]
+type Data = struct{ Seq }
+type Row = struct{ Ints }
+type Batch = []Row
+type Mapper struct{}
+
+func (Mapper) M(v struct{ *Values[int] }, f func(int) int) int {
+	return f((*v.Values)[0])
+}
+
+type Config[Seq any] struct {
+	D Data = Data{}
+	Rows struct{ Ints } = struct{ Ints }{Ints: Ints{21}}
+	Op interface{ M(struct{ *Values[int] }, func(int) int) int } = Mapper{}
+}
+
+type Batches[Ints, Row any] struct {
+	B Batch = Batch{{}}
+}
+
+func apply(f func(struct{ Seq }) bool) bool {
+	return f(struct{ Seq }{})
+}
+
+func unset[Seq any]() bool {
+	return apply(v => v.Seq == nil)
+}
+
+func main() {
+	cfg := Config[string]{}
+	v := struct{ *Values[int] }{Values: &cfg.Rows.Ints}
+	b := Batches[int, int]{}
+	println(cfg.D.Seq == nil, cfg.Op.M(v, func(n int) int { return 2 * n }), len(b.B), b.B[0].Ints == nil, unset[int]())
+}
+`
+	runStructDefaultLowerings(t, src, "true 42 1 true true\n")
+}
+
 func TestStructDefaultOption(t *testing.T) {
 	const src = `package main
 import "encoding/json"
