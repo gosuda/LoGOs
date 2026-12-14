@@ -351,6 +351,57 @@ func caseClosePanic(ctx context.Context) {
 	check("closers-close-panic-propagates-after-join", ok, fmt.Sprint(recovered, counts(&closes)), want)
 }
 
+func judgeFragile(f *fragile) bool {
+	if f.id == 2 {
+		panic("judge boom")
+	}
+	return true
+}
+
+func filterOutcome(run func() error) (out any) {
+	defer func() {
+		if p := recover(); p != nil {
+			out = p
+		}
+	}()
+	return run()
+}
+
+func checkFilterClosePanic(name string, run func() error) {
+	reset()
+	out := filterOutcome(run)
+	want := []int64{1, 1, 1, 0, 0, 0}
+	ok := out == "close boom" && fmt.Sprint(counts(&closes)) == fmt.Sprint(want)
+	check(name, ok, fmt.Sprint(out, counts(&closes)), want)
+}
+
+func instanceFilterClosePanic[T any](ctx context.Context) {
+	limit := 0
+	const for _, f := range comptime.Fields[T]() {
+		limit += f.Index + 1
+	}
+	checkFilterClosePanic("closers-instance-predicate-and-close-panic", func() error {
+		_, err := []int{0, 1, 2}.group(ctx, limit = limit).unordered().map(id => &fragile{id}).filter(judgeFragile)
+		return err
+	})
+	checkFilterClosePanic("closers-instance-drop-before-map-close-panic", func() error {
+		_, err := []int{0, 1, 2}.group(ctx, limit = limit).map(id => &fragile{id}).filter(f => f.id < 2).map(f => open(f.id))
+		return err
+	})
+}
+
+func caseFilterClosePanic(ctx context.Context) {
+	checkFilterClosePanic("closers-predicate-and-close-panic", func() error {
+		_, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => &fragile{id}).filter(f => judgeFragile(f))
+		return err
+	})
+	checkFilterClosePanic("closers-drop-before-map-close-panic", func() error {
+		_, err := []int{0, 1, 2}.group(ctx, limit = 1).unordered().map(id => &fragile{id}).filter(f => f.id < 2).map(f => open(f.id))
+		return err
+	})
+	instanceFilterClosePanic[unit](ctx)
+}
+
 func main() {
 	ctx := context.Background()
 	caseFilterDropClosesOnceDeliveredStayOpen(ctx)
@@ -374,6 +425,7 @@ func main() {
 	caseInstanceFilterPredicatePanic(ctx)
 	caseWrappedNotOwnedMarkFails(ctx)
 	caseClosePanic(ctx)
+	caseFilterClosePanic(ctx)
 	if failed {
 		os.Exit(1)
 	}

@@ -3082,11 +3082,17 @@ func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, 
 	}
 	if examined {
 		open := next + "_open"
-		guard := g.cond(g.name(open), g.closeSyntax(g.name(cur), in)...)
+		guard := g.cond(g.name(open), g.workerClose(cur, in))
 		stmts = append([]syntax.Stmt{g.define(open, g.builtin("true")), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
 		stmts = append(stmts, g.assign(g.name(open), g.builtin("false")))
 	}
 	return g.name(next), stmts
+}
+
+func (g groupChainSyntax) workerClose(cur string, in types2.Type) syntax.Stmt {
+	pos := g.cg.pos
+	close := deferClosure(pos, g.closeSyntax(g.name(cur), in))
+	return exprStmtOf(pos, g.call(g.rt("GroupStageClose"), close))
 }
 
 func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
@@ -3103,7 +3109,7 @@ func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
 	case closes && !laterMap:
 		return []syntax.Stmt{reject(g.name(cur), noErr)}
 	case closes:
-		return append(g.closeSyntax(g.name(cur), in), reject(g.zero(st.resT), g.rt("ErrNotOwned")))
+		return []syntax.Stmt{g.workerClose(cur, in), reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
 	case logosMayBeCloser(st.resT):
 		return []syntax.Stmt{reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
 	case laterMap:

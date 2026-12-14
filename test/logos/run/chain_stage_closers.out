@@ -23,3 +23,7 @@ ok closers-instance-filter-func-panic-closes-examined
 ok closers-wrapped-not-owned-mark-fails-stage
 ok closers-wrapped-not-owned-mark-fails-unordered-stage
 ok closers-close-panic-propagates-after-join
+ok closers-predicate-and-close-panic
+ok closers-drop-before-map-close-panic
+ok closers-instance-predicate-and-close-panic
+ok closers-instance-drop-before-map-close-panic

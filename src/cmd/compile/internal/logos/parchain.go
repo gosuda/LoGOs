@@ -333,7 +333,8 @@ func (st *parStage) ownership() {
 }
 
 func (cg *chainGen) parCloseOne(i int, v string, t types2.Type) string {
-	return chainCloseOne(fmt.Sprintf("%s_cc%d", cg.prefix, i), v, t, cg.spellType(t))
+	close := chainCloseOne(fmt.Sprintf("%s_cc%d", cg.prefix, i), v, t, cg.spellType(t))
+	return rtAlias + ".GroupStageClose(func() { " + close + " })"
 }
 
 func (cg *chainGen) parNotOwned(st *parStage) string {
