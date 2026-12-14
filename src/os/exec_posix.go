@@ -23,6 +23,14 @@ var (
 	Kill      Signal = syscall.SIGKILL
 )
 
+type pidfdMode uint8
+
+const (
+	pidfdNone pidfdMode = iota
+	pidfdOwned
+	pidfdDup
+)
+
 func startProcess(name string, argv []string, attr *ProcAttr) (p *Process, err error) {
 	// If there is no SysProcAttr (ie. no Chroot or changed
 	// UID/GID), double-check existence of the directory we want
@@ -35,7 +43,7 @@ func startProcess(name string, argv []string, attr *ProcAttr) (p *Process, err e
 		}
 	}
 
-	attrSys, shouldDupPidfd := ensurePidfd(attr.Sys)
+	attrSys, fdMode := ensurePidfd(attr.Sys)
 	sysattr := &syscall.ProcAttr{
 		Dir: attr.Dir,
 		Env: attr.Env,
@@ -53,6 +61,17 @@ func startProcess(name string, argv []string, attr *ProcAttr) (p *Process, err e
 	}
 
 	pid, h, e := syscall.StartProcess(name, argv, sysattr)
+	// A pre-child EMFILE, ENFILE or ENOMEM carries no stage information: the
+	// failing allocation may be the status pipe or the uid/gid map pipe
+	// rather than the clone. The retry is still a single extra attempt that
+	// preserves the original error when it fails again, so the only
+	// observable difference from failing outright is success as a PID-only
+	// process when descriptors were released concurrently.
+	if e != nil && shouldRetryStartWithoutPidfd(sysattr.Sys, attr.Sys, fdMode, e) {
+		sysattr.Sys = attr.Sys
+		fdMode = pidfdNone
+		pid, h, e = syscall.StartProcess(name, argv, sysattr)
+	}
 
 	// Make sure we don't run the finalizers of attr.Files.
 	runtime.KeepAlive(attr)
@@ -64,7 +83,7 @@ func startProcess(name string, argv []string, attr *ProcAttr) (p *Process, err e
 	// For Windows, syscall.StartProcess above already returned a process handle.
 	if runtime.GOOS != "windows" {
 		var ok bool
-		h, ok = getPidfd(sysattr.Sys, shouldDupPidfd)
+		h, ok = getPidfd(sysattr.Sys, fdMode)
 		if !ok {
 			return newPIDProcess(pid), nil
 		}

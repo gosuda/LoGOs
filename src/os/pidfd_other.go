@@ -8,12 +8,24 @@ package os
 
 import "syscall"
 
-func ensurePidfd(sysAttr *syscall.SysProcAttr) (*syscall.SysProcAttr, bool) {
-	return sysAttr, false
+func ensurePidfd(sysAttr *syscall.SysProcAttr) (*syscall.SysProcAttr, pidfdMode) {
+	return sysAttr, pidfdNone
 }
 
-func getPidfd(_ *syscall.SysProcAttr, _ bool) (uintptr, bool) {
+func getPidfd(_ *syscall.SysProcAttr, _ pidfdMode) (uintptr, bool) {
 	return 0, false
+}
+
+func shouldRetryWithoutPidfd(_ *syscall.SysProcAttr, _ pidfdMode, _ error) bool {
+	return false
+}
+
+func explicitClonePidfd(_ *syscall.SysProcAttr) bool {
+	return false
+}
+
+func shouldRetryStartWithoutPidfd(_, _ *syscall.SysProcAttr, _ pidfdMode, _ error) bool {
+	return false
 }
 
 func pidfdFind(_ int) (uintptr, error) {

@@ -727,3 +727,439 @@ func testAmbientCaps(t *testing.T, userns bool) {
 		t.Fatal(err.Error())
 	}
 }
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir(/proc/self/fd): %v", err)
+	}
+	return len(entries)
+}
+
+// fillFDsToEMFILE lowers RLIMIT_NOFILE and opens descriptors until the table
+// is full. The caller must restore orig and close fillers.
+func fillFDsToEMFILE(t *testing.T, headroom uint64) (orig syscall.Rlimit, fillers []int) {
+	t.Helper()
+	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+		t.Skipf("skipping: Getrlimit(RLIMIT_NOFILE) failed in restricted environment: %v", err)
+	}
+	limit := uint64(countOpenFDs(t)) + headroom
+	if limit < 64 {
+		limit = 64
+	}
+	if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &syscall.Rlimit{Cur: limit, Max: orig.Max}); err != nil {
+		t.Skipf("skipping: Setrlimit(RLIMIT_NOFILE=%d): %v", limit, err)
+	}
+	for {
+		fd, err := syscall.Open("/dev/null", syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+		if err == syscall.EMFILE {
+			return orig, fillers
+		}
+		if err != nil {
+			for _, f := range fillers {
+				_ = syscall.Close(f)
+			}
+			t.Fatalf("Open(/dev/null): %v", err)
+		}
+		fillers = append(fillers, fd)
+	}
+}
+
+// TestForkExecMapPipeCloseOnCloneError verifies that no mapping-pipe
+// descriptor leaks when a start with UidMappings fails after the pipe was
+// allocated (clone failure) or when the pipe itself cannot be allocated.
+func TestForkExecMapPipeCloseOnCloneError(t *testing.T) {
+	const envVar = "GO_WANT_MAPPIPE_LEAK_HELPER"
+	if os.Getenv(envVar) != "" {
+		exe := testenv.Executable(t)
+		uid := os.Getuid()
+		before := countOpenFDs(t)
+		var st0 syscall.Stat_t
+		if err := syscall.Fstat(0, &st0); err != nil {
+			t.Fatalf("Fstat(0) before: %v", err)
+		}
+
+		// User namespaces may be denied by policy; in that case only the
+		// descriptor accounting of the error path is observed.
+		for range 3 {
+			orig, fillers := fillFDsToEMFILE(t, 16)
+			for range 4 {
+				last := len(fillers) - 1
+				_ = syscall.Close(fillers[last])
+				fillers = fillers[:last]
+			}
+			pidfd := -1
+			pid, err := syscall.ForkExec(exe, []string{exe, "-test.run=^$"}, &syscall.ProcAttr{
+				Sys: &syscall.SysProcAttr{
+					Cloneflags: syscall.CLONE_NEWUSER,
+					UidMappings: []syscall.SysProcIDMap{
+						{ContainerID: 0, HostID: uid, Size: 1},
+					},
+					PidFD: &pidfd,
+				},
+			})
+			if err == nil {
+				if pidfd >= 0 {
+					_ = syscall.Close(pidfd)
+				}
+				var ws syscall.WaitStatus
+				_, _ = syscall.Wait4(pid, &ws, 0, nil)
+			}
+			for _, f := range fillers {
+				_ = syscall.Close(f)
+			}
+			if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+				t.Fatalf("Setrlimit(RLIMIT_NOFILE) restore: %v", err)
+			}
+			if after := countOpenFDs(t); after != before {
+				t.Fatalf("open FD count after clone failure %v: got %d, want %d (leaked %d)", err, after, before, after-before)
+			}
+		}
+
+		// 2 free FDs: status pipe succeeds, mapPipe allocation fails with
+		// EMFILE. fd 0 must remain open and nothing may leak.
+		orig, fillers := fillFDsToEMFILE(t, 16)
+		for range 2 {
+			last := len(fillers) - 1
+			_ = syscall.Close(fillers[last])
+			fillers = fillers[:last]
+		}
+		_, err := syscall.ForkExec(exe, []string{exe, "-test.run=^$"}, &syscall.ProcAttr{
+			Sys: &syscall.SysProcAttr{
+				Cloneflags: syscall.CLONE_NEWUSER,
+				UidMappings: []syscall.SysProcIDMap{
+					{ContainerID: 0, HostID: uid, Size: 1},
+				},
+			},
+		})
+		for _, f := range fillers {
+			_ = syscall.Close(f)
+		}
+		if err := syscall.Setrlimit(syscall.RLIMIT_NOFILE, &orig); err != nil {
+			t.Fatalf("Setrlimit(RLIMIT_NOFILE) restore: %v", err)
+		}
+		if err != syscall.EMFILE {
+			t.Fatalf("ForkExec with 2 free FDs and UidMappings: got %v, want EMFILE", err)
+		}
+		var stAfter syscall.Stat_t
+		if err := syscall.Fstat(0, &stAfter); err != nil {
+			t.Fatalf("Fstat(0) after mapPipe EMFILE failed: %v", err)
+		}
+		if after := countOpenFDs(t); after != before {
+			t.Fatalf("open FD count after mapPipe EMFILE: got %d, want %d", after, before)
+		}
+
+		// Deterministic invalid-flags case: CLONE_SIGHAND without CLONE_VM
+		// is rejected by the kernel with EINVAL on every kernel. CLONE_NEWUSER
+		// travels in Unshareflags (applied with unshare(2) after a successful
+		// clone) instead of Cloneflags, so the container default seccomp filter,
+		// which refuses clone carrying namespace bits, never matches; it still
+		// keeps the implicit CLONE_VFORK|CLONE_VM augmentation off. UidMappings
+		// keeps the mapping pipe allocated, so the clone failure exercises the
+		// close-on-failure path.
+		pid, err := syscall.ForkExec(exe, []string{exe, "-test.run=^$"}, &syscall.ProcAttr{
+			Sys: &syscall.SysProcAttr{
+				Cloneflags:   syscall.CLONE_SIGHAND,
+				Unshareflags: syscall.CLONE_NEWUSER,
+				UidMappings: []syscall.SysProcIDMap{
+					{ContainerID: 0, HostID: uid, Size: 1},
+				},
+			},
+		})
+		if err != syscall.EINVAL {
+			if err == nil && pid > 0 {
+				var ws syscall.WaitStatus
+				_, _ = syscall.Wait4(pid, &ws, 0, nil)
+			}
+			t.Fatalf("ForkExec with CLONE_SIGHAND|unshare(NEWUSER): got %v, want EINVAL", err)
+		}
+		if after := countOpenFDs(t); after != before {
+			t.Fatalf("open FD count after invalid-flags EINVAL: got %d, want %d", after, before)
+		}
+		return
+	}
+
+	t.Parallel()
+	cmd := testenv.CommandContext(t, t.Context(), testenv.Executable(t), "-test.v", "-test.run=^"+t.Name()+"$")
+	cmd.Env = append(cmd.Environ(), envVar+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("subprocess failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "--- PASS: "+t.Name()) && !strings.Contains(string(out), "--- SKIP: "+t.Name()) {
+		t.Fatalf("subprocess did not run %s:\n%s", t.Name(), out)
+	}
+}
+
+// requireClonePidfdReapable skips unless the kernel both honors
+// CLONE_PIDFD and supports waiting on the resulting pidfd. It always
+// reaps the child it creates.
+func requireClonePidfdReapable(t *testing.T) {
+	t.Helper()
+
+	pidfd := int32(-1)
+	pid, errno := syscall.DoCheckClonePidfd(&pidfd)
+	if errno != 0 {
+		t.Skipf("skipping: clone(CLONE_PIDFD): %v", errno)
+	}
+	if pidfd == -1 {
+		// The kernel ignored CLONE_PIDFD. Reap the child by pid.
+		if err := syscall.Wait4CloneChild(int(pid)); err != nil {
+			t.Fatalf("Wait4CloneChild: %v", err)
+		}
+		t.Skip("skipping: kernel ignores CLONE_PIDFD")
+	}
+	defer syscall.Close(int(pidfd))
+
+	if errno := syscall.WaitidClonePidfd(pidfd); errno != 0 {
+		// The pidfd wait failed; reap by pid so no zombie is left behind.
+		if err := syscall.Wait4CloneChild(int(pid)); err != nil {
+			t.Fatalf("Wait4CloneChild: %v", err)
+		}
+		t.Skipf("skipping: waitid(P_PIDFD): %v", errno)
+	}
+}
+
+func TestCheckClonePidfdProber(t *testing.T) {
+	t.Parallel()
+
+	t.Run("persistent_eintr_is_transient", func(t *testing.T) {
+		// Pure injected test; runnable on every kernel.
+		var prober syscall.ClonePidfdProber
+		cloneCalls := 0
+		err := prober.CheckWith(
+			func(*int32) (uintptr, syscall.Errno) {
+				cloneCalls++
+				return 0, syscall.EINTR
+			},
+			func(int32) syscall.Errno { t.Fatal("unexpected waitid"); return 0 },
+			func(int) error { t.Fatal("unexpected wait4"); return nil },
+			func(int) error { t.Fatal("unexpected close"); return nil },
+		)
+		if err != syscall.EINTR || cloneCalls != syscall.MaxClonePidfdEINTRRetries {
+			t.Fatalf("clone persistent EINTR: err=%v calls=%d, want EINTR calls=%d",
+				err, cloneCalls, syscall.MaxClonePidfdEINTRRetries)
+		}
+		if got := prober.UnresolvedPID(); got != 0 {
+			t.Fatalf("unresolvedPID=%d, want 0", got)
+		}
+	})
+
+	t.Run("missing_pidfd_reaps_and_returns_err_unsupported", func(t *testing.T) {
+		requireClonePidfdReapable(t)
+
+		var prober syscall.ClonePidfdProber
+		var childPID int
+		err := prober.CheckWith(
+			func(pidfd *int32) (uintptr, syscall.Errno) {
+				var realFD int32 = -1
+				pid, errno := syscall.DoCheckClonePidfd(&realFD)
+				if realFD >= 0 {
+					_ = syscall.Close(int(realFD))
+				}
+				if errno == 0 {
+					childPID = int(pid)
+				}
+				*pidfd = -1
+				return pid, errno
+			},
+			syscall.WaitidClonePidfd,
+			syscall.Wait4CloneChild,
+			syscall.Close,
+		)
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("missing pidfd err = %v, want errors.ErrUnsupported", err)
+		}
+		if childPID != 0 {
+			assertReapedByKernel(t, childPID)
+		}
+		if got := prober.UnresolvedPID(); got != 0 {
+			t.Fatalf("unresolvedPID=%d, want 0", got)
+		}
+	})
+
+	t.Run("gates_new_clones_while_cleanup_unresolved", func(t *testing.T) {
+		requireClonePidfdReapable(t)
+
+		var prober syscall.ClonePidfdProber
+		var pids []int
+		cloneCalls := 0
+		allowReap := false
+		allowWaitid := false
+
+		cloneFn := func(pidfd *int32) (uintptr, syscall.Errno) {
+			cloneCalls++
+			pid, errno := syscall.DoCheckClonePidfd(pidfd)
+			if errno == 0 {
+				pids = append(pids, int(pid))
+			}
+			return pid, errno
+		}
+		waitidFn := func(pidfd int32) syscall.Errno {
+			if !allowWaitid {
+				return syscall.EAGAIN
+			}
+			return syscall.WaitidClonePidfd(pidfd)
+		}
+		wait4Fn := func(pid int) error {
+			if !allowReap {
+				return syscall.EAGAIN
+			}
+			return syscall.Wait4CloneChild(pid)
+		}
+
+		// Ensure we never leak the real child if assertions fail.
+		defer func() {
+			for _, pid := range pids {
+				_ = syscall.Wait4CloneChild(pid)
+			}
+		}()
+
+		if err := prober.CheckWith(cloneFn, waitidFn, wait4Fn, syscall.Close); err != syscall.EAGAIN {
+			t.Fatalf("call 1: got %v, want EAGAIN", err)
+		}
+		if cloneCalls != 1 || len(pids) != 1 {
+			t.Fatalf("call 1: cloneCalls=%d len(pids)=%d, want 1", cloneCalls, len(pids))
+		}
+		if got := prober.UnresolvedPID(); got != pids[0] {
+			t.Fatalf("call 1: unresolvedPID=%d, want %d", got, pids[0])
+		}
+
+		// Subsequent retry while cleanup still fails must not clone again.
+		if err := prober.CheckWith(cloneFn, waitidFn, wait4Fn, syscall.Close); err != syscall.EAGAIN {
+			t.Fatalf("call 2: got %v, want EAGAIN", err)
+		}
+		if cloneCalls != 1 {
+			t.Fatalf("call 2 cloned again while unresolvedPID=%d (cloneCalls=%d)", pids[0], cloneCalls)
+		}
+
+		// Once reaping and waitid recover, call 3 reaps pids[0] first, then probes cleanly.
+		allowReap = true
+		allowWaitid = true
+		if err := prober.CheckWith(cloneFn, waitidFn, wait4Fn, syscall.Close); err != nil {
+			t.Fatalf("call 3 after recovery: got %v, want nil", err)
+		}
+		if cloneCalls != 2 || len(pids) != 2 {
+			t.Fatalf("call 3: cloneCalls=%d len(pids)=%d, want 2", cloneCalls, len(pids))
+		}
+		if got := prober.UnresolvedPID(); got != 0 {
+			t.Fatalf("call 3: unresolvedPID=%d, want 0", got)
+		}
+		for _, pid := range pids {
+			assertReapedByKernel(t, pid)
+		}
+	})
+
+	t.Run("reaps_child_on_waitid_failure", func(t *testing.T) {
+		requireClonePidfdReapable(t)
+
+		var prober syscall.ClonePidfdProber
+		var pids []int
+		for i := range 5 {
+			err := prober.CheckWith(
+				func(pidfd *int32) (uintptr, syscall.Errno) {
+					pid, errno := syscall.DoCheckClonePidfd(pidfd)
+					if errno == 0 {
+						pids = append(pids, int(pid))
+					}
+					return pid, errno
+				},
+				func(int32) syscall.Errno { return syscall.EAGAIN },
+				syscall.Wait4CloneChild,
+				syscall.Close,
+			)
+			if err != syscall.EAGAIN {
+				t.Fatalf("iter %d: got err %v, want EAGAIN", i, err)
+			}
+			if got := prober.UnresolvedPID(); got != 0 {
+				t.Fatalf("iter %d: unresolvedPID=%d, want 0", i, got)
+			}
+		}
+		if len(pids) != 5 {
+			t.Fatalf("cloned %d children, want 5", len(pids))
+		}
+		for _, pid := range pids {
+			assertReapedByKernel(t, pid)
+		}
+	})
+
+	t.Run("bounded_eintr_retries", func(t *testing.T) {
+		requireClonePidfdReapable(t)
+
+		// Persistent EINTR on waitid must terminate and reap the real child via Wait4.
+		var p2 syscall.ClonePidfdProber
+		var childPID int
+		waitidCalls := 0
+		err := p2.CheckWith(
+			func(pidfd *int32) (uintptr, syscall.Errno) {
+				pid, errno := syscall.DoCheckClonePidfd(pidfd)
+				if errno == 0 {
+					childPID = int(pid)
+				}
+				return pid, errno
+			},
+			func(int32) syscall.Errno {
+				waitidCalls++
+				return syscall.EINTR
+			},
+			syscall.Wait4CloneChild,
+			syscall.Close,
+		)
+		if err != syscall.EINTR || waitidCalls != syscall.MaxClonePidfdEINTRRetries {
+			t.Fatalf("waitid persistent EINTR: err=%v calls=%d, want EINTR calls=%d",
+				err, waitidCalls, syscall.MaxClonePidfdEINTRRetries)
+		}
+		if got := p2.UnresolvedPID(); got != 0 {
+			t.Fatalf("waitid persistent EINTR left unresolvedPID=%d", got)
+		}
+		assertReapedByKernel(t, childPID)
+
+		// Persistent EINTR on wait4 must terminate, record unresolvedPID, and reap on recovery.
+		var p3 syscall.ClonePidfdProber
+		var childPID3 int
+		wait4Calls := 0
+		err = p3.CheckWith(
+			func(pidfd *int32) (uintptr, syscall.Errno) {
+				pid, errno := syscall.DoCheckClonePidfd(pidfd)
+				if errno == 0 {
+					childPID3 = int(pid)
+				}
+				return pid, errno
+			},
+			func(int32) syscall.Errno { return syscall.EAGAIN },
+			func(int) error {
+				wait4Calls++
+				return syscall.EINTR
+			},
+			syscall.Close,
+		)
+		defer func() {
+			if childPID3 != 0 {
+				_ = syscall.Wait4CloneChild(childPID3)
+			}
+		}()
+		if err != syscall.EAGAIN || wait4Calls != syscall.MaxClonePidfdEINTRRetries {
+			t.Fatalf("wait4 persistent EINTR: err=%v wait4Calls=%d, want EAGAIN wait4Calls=%d",
+				err, wait4Calls, syscall.MaxClonePidfdEINTRRetries)
+		}
+		if got := p3.UnresolvedPID(); got != childPID3 {
+			t.Fatalf("wait4 persistent EINTR: unresolvedPID=%d, want %d", got, childPID3)
+		}
+		// Recover and reap childPID3.
+		if err := p3.CheckWith(syscall.DoCheckClonePidfd, syscall.WaitidClonePidfd, syscall.Wait4CloneChild, syscall.Close); err != nil {
+			t.Fatalf("wait4 recovery: got %v, want nil", err)
+		}
+		assertReapedByKernel(t, childPID3)
+	})
+}
+
+func assertReapedByKernel(t *testing.T, pid int) {
+	t.Helper()
+	var ws syscall.WaitStatus
+	flags := uint(syscall.WNOHANG | syscall.WCLONE)
+	wpid, err := syscall.Wait4(pid, &ws, int(flags), nil)
+	if err != syscall.ECHILD {
+		t.Fatalf("child pid %d still unreaped (Wait4 WNOHANG|WCLONE returned pid=%d err=%v, want ECHILD)", pid, wpid, err)
+	}
+}

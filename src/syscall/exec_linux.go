@@ -10,6 +10,8 @@ import (
 	errpkg "errors"
 	"internal/strconv"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
@@ -143,6 +145,12 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot, dir *byte, attr
 		runtime_AfterFork()
 	}
 	if err != 0 {
+		if mapPipe[0] >= 0 {
+			Close(mapPipe[0])
+		}
+		if mapPipe[1] >= 0 {
+			Close(mapPipe[1])
+		}
 		return 0, err
 	}
 
@@ -257,6 +265,7 @@ func forkAndExecInChild1(argv0 *byte, argv, envv []*byte, chroot, dir *byte, att
 		lim                       Rlimit
 	)
 	pidfd = -1
+	mapPipe = [2]int{-1, -1}
 
 	rlim = origRlimitNofile.Load()
 
@@ -768,13 +777,76 @@ func forkAndExecFailureCleanup(attr *ProcAttr, sys *SysProcAttr) {
 	}
 }
 
+const maxClonePidfdEINTRRetries = 16
+
+type unsupportedError string
+
+func (e unsupportedError) Error() string        { return string(e) }
+func (e unsupportedError) Is(target error) bool { return target == errpkg.ErrUnsupported }
+
+// errClonePidfdUnsupported is returned when the kernel accepted CLONE_PIDFD
+// but did not place a pidfd in the parent.
+const errClonePidfdUnsupported = unsupportedError("clone(CLONE_PIDFD) failed to return pidfd")
+
+// clonePidfdProber runs the clone(CLONE_PIDFD) capability probe and owns the
+// child it clones. When the wait on the pidfd fails, the child is reaped by
+// pid; if that reaping fails, the pid is recorded and no further child is
+// cloned until it has been reaped.
+type clonePidfdProber struct {
+	mu sync.Mutex
+	// unresolvedPID is written under mu and read lock-free by pending.
+	unresolvedPID atomic.Int64
+}
+
+var defaultClonePidfdProber clonePidfdProber
+
+// pending reports whether the prober holds an unreaped probe child.
+func (p *clonePidfdProber) pending() bool {
+	return p.unresolvedPID.Load() != 0
+}
+
+// clonePidfdPending reports whether the prober holds an unreaped probe
+// child. The os capability cache consults it so a terminal cache hit
+// never strands that child.
+//
+//go:linkname os_clonePidfdPending os.clonePidfdPending
+func os_clonePidfdPending() bool {
+	return defaultClonePidfdProber.pending()
+}
+
 // checkClonePidfd verifies that clone(CLONE_PIDFD) works by actually doing a
 // clone.
 //
 //go:linkname os_checkClonePidfd os.checkClonePidfd
 func os_checkClonePidfd() error {
+	return defaultClonePidfdProber.check(doCheckClonePidfd, waitidClonePidfd, wait4CloneChild, Close)
+}
+
+func (p *clonePidfdProber) check(
+	cloneFn func(pidfd *int32) (uintptr, Errno),
+	waitidFn func(pidfd int32) Errno,
+	wait4Fn func(pid int) error,
+	closeFn func(fd int) error,
+) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if pid := p.unresolvedPID.Load(); pid != 0 {
+		if err := reapWithRetry(wait4Fn, int(pid)); err != nil {
+			return err
+		}
+		p.unresolvedPID.Store(0)
+	}
+
 	pidfd := int32(-1)
-	pid, errno := doCheckClonePidfd(&pidfd)
+	var pid uintptr
+	var errno Errno
+	for range maxClonePidfdEINTRRetries {
+		pid, errno = cloneFn(&pidfd)
+		if errno != EINTR {
+			break
+		}
+	}
 	if errno != 0 {
 		return errno
 	}
@@ -782,36 +854,55 @@ func os_checkClonePidfd() error {
 	if pidfd == -1 {
 		// Bad: CLONE_PIDFD failed to provide a pidfd. Reap the process
 		// before returning.
-
-		var err error
-		for {
-			var status WaitStatus
-			// WCLONE is an untyped constant that sets bit 31, so
-			// it cannot convert directly to int on 32-bit
-			// GOARCHes. We must convert through another type
-			// first.
-			flags := uint(WCLONE)
-			_, err = Wait4(int(pid), &status, int(flags), nil)
-			if err != EINTR {
-				break
-			}
-		}
-		if err != nil {
+		if err := reapWithRetry(wait4Fn, int(pid)); err != nil {
+			p.unresolvedPID.Store(int64(pid))
 			return err
 		}
-
-		return errpkg.New("clone(CLONE_PIDFD) failed to return pidfd")
+		return errClonePidfdUnsupported
 	}
 
-	// Good: CLONE_PIDFD provided a pidfd. Reap the process and close the
-	// pidfd.
-	defer Close(int(pidfd))
+	defer closeFn(int(pidfd))
 
+	for range maxClonePidfdEINTRRetries {
+		errno = waitidFn(pidfd)
+		if errno != EINTR {
+			break
+		}
+	}
+	if errno != 0 {
+		// The wait on the pidfd failed. The child may still be running, so
+		// reap it by pid to avoid leaving a zombie behind.
+		if reapErr := reapWithRetry(wait4Fn, int(pid)); reapErr != nil {
+			p.unresolvedPID.Store(int64(pid))
+		}
+		return errno
+	}
+
+	return nil
+}
+
+// reapWithRetry waits for the clone probe child pid, retrying EINTR a
+// bounded number of times. ECHILD means the child is already gone.
+func reapWithRetry(wait4Fn func(pid int) error, pid int) error {
+	var err error
+	for range maxClonePidfdEINTRRetries {
+		err = wait4Fn(pid)
+		if err != EINTR {
+			break
+		}
+	}
+	if err == ECHILD {
+		return nil
+	}
+	return err
+}
+
+// waitidClonePidfd waits for the clone probe child referred to by pidfd.
+func waitidClonePidfd(pidfd int32) Errno {
 	// TODO(roland): this is necessary to prevent valgrind from complaining
 	// about passing 0x0 to waitid, which is doesn't like. This is clearly not
 	// ideal. The structures are copied (mostly) verbatim from syscall/unix,
 	// which we obviously cannot import because of an import loop.
-
 	const is64bit = ^uint(0) >> 63 // 0 for 32-bit hosts, 1 for 64-bit ones.
 	type sigInfo struct {
 		Signo int32
@@ -830,20 +921,20 @@ func os_checkClonePidfd() error {
 		// Pad to 128 bytes.
 		_ [128 - (6+is64bit)*4]byte
 	}
+	const _P_PIDFD = 3
+	var info sigInfo
+	_, _, errno := Syscall6(SYS_WAITID, _P_PIDFD, uintptr(pidfd), uintptr(unsafe.Pointer(&info)), WEXITED|WCLONE, 0, 0)
+	return errno
+}
 
-	for {
-		const _P_PIDFD = 3
-		var info sigInfo
-		_, _, errno = Syscall6(SYS_WAITID, _P_PIDFD, uintptr(pidfd), uintptr(unsafe.Pointer(&info)), WEXITED|WCLONE, 0, 0)
-		if errno != EINTR {
-			break
-		}
-	}
-	if errno != 0 {
-		return errno
-	}
-
-	return nil
+// wait4CloneChild reaps the clone probe child pid.
+func wait4CloneChild(pid int) error {
+	var status WaitStatus
+	// WCLONE is an untyped constant that sets bit 31, so it cannot convert
+	// directly to int on 32-bit GOARCHes. Convert through uint first.
+	flags := uint(WCLONE)
+	_, err := Wait4(pid, &status, int(flags), nil)
+	return err
 }
 
 // doCheckClonePidfd implements the actual clone call of os_checkClonePidfd and
