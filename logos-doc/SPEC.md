@@ -1004,7 +1004,7 @@ If the source has a `default` clause, the compiler MUST NOT add another `default
 
 If a type switch has a reachable successor in its source statement list without this rule, the compiler MUST preserve its fallthrough behavior. [T-203.1]
 
-If a type switch has no source `default`, the compiler MUST include the unmatched path when it checks narrowing facts at a reachable successor. A Go caller can supply a value outside the declared union. [T-202, T-203.1]
+If a type switch has no source `default`, the compiler MUST include the unmatched path when it checks narrowing facts at a reachable successor. A Go caller can supply a value outside the declared union. [T-202][T-203.1]
 
 The compiler MUST NOT use this rule to suppress diagnostics in the successor. [T-203.1]
 
