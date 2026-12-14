@@ -2265,8 +2265,8 @@ func newChainSyntax(cg *chainGen, ops []chainOp, term chainOp, result types2.Typ
 	for i := range ce.ops {
 		op := &ce.ops[i]
 		ce.inTypes[i] = ce.outT
+		op.resultT = cg.ctCallbackResult(*op)
 		if op.method == "map" {
-			op.resultT = cg.ctCallbackResult(*op)
 			ce.outT = op.resultT
 		}
 	}

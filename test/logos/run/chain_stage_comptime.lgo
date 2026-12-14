@@ -1,0 +1,26 @@
+// run
+
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+func selectValues[T any](ctx context.Context, xs []int) ([]int, error) {
+	limit := 0
+	const for _, f := range comptime.Fields[T]() {
+		limit = f.Index + 1
+	}
+	grouped := xs.group(ctx, limit = limit).map(x => x * 2).filter(x => x > limit)?
+	return grouped.filter(x => x < 8), nil
+}
+
+func main() {
+	got, err := selectValues[struct{ A, B int }](context.Background(), []int{1, 2, 3, 4})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(got)
+}
