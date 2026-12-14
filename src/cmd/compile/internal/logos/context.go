@@ -37,8 +37,10 @@ func (e *UnknownSymbolError) Error() string {
 func ContextLines(files []*syntax.File, symbol string) ([]string, error) {
 	all, types := collectDecls(files)
 	roots := matchRoots(all, symbol)
-	roots = append(roots, matchMentioners(all, symbol)...)
-	roots = append(roots, matchMethods(all, symbol)...)
+	if _, ok := types[symbol]; ok {
+		roots = append(roots, matchMentioners(all, symbol)...)
+		roots = append(roots, matchMethods(all, symbol)...)
+	}
 	if len(roots) == 0 {
 		return nil, &UnknownSymbolError{Pkg: contextPkg(files), Symbol: symbol}
 	}
@@ -136,11 +138,21 @@ func matchRoots(all []syntax.Decl, symbol string) []syntax.Decl {
 	return roots
 }
 
+func contextFunction(decl syntax.Decl) *syntax.FuncDecl {
+	switch d := decl.(type) {
+	case *syntax.FuncDecl:
+		return d
+	case *syntax.ConstFuncDecl:
+		return d.Func
+	}
+	return nil
+}
+
 func matchMentioners(all []syntax.Decl, symbol string) []syntax.Decl {
 	var found []syntax.Decl
 	for _, decl := range all {
-		fd, ok := decl.(*syntax.FuncDecl)
-		if !ok || fd.Recv != nil || fd.Name.Value == symbol {
+		fd := contextFunction(decl)
+		if fd == nil || fd.Recv != nil || fd.Name.Value == symbol {
 			continue
 		}
 		names := map[string]bool{}
@@ -155,8 +167,8 @@ func matchMentioners(all []syntax.Decl, symbol string) []syntax.Decl {
 func matchMethods(all []syntax.Decl, symbol string) []syntax.Decl {
 	var methods []syntax.Decl
 	for _, decl := range all {
-		fd, ok := decl.(*syntax.FuncDecl)
-		if !ok || fd.Recv == nil {
+		fd := contextFunction(decl)
+		if fd == nil || fd.Recv == nil {
 			continue
 		}
 		if recvBaseType(fd.Recv.Type) == symbol {
@@ -170,6 +182,8 @@ func namedDecl(decl syntax.Decl, symbol string) bool {
 	switch decl := decl.(type) {
 	case *syntax.TypeDecl:
 		return decl.Name.Value == symbol
+	case *syntax.ConstFuncDecl:
+		return namedDecl(decl.Func, symbol)
 	case *syntax.FuncDecl:
 		return decl.Recv == nil && decl.Name.Value == symbol
 	case *syntax.VarDecl:
@@ -210,6 +224,8 @@ func collectSigNames(decl syntax.Decl, out map[string]bool) {
 	case *syntax.TypeDecl:
 		fieldTypeNames(decl.TParamList, out)
 		typeNames(decl.Type, out)
+	case *syntax.ConstFuncDecl:
+		collectSigNames(decl.Func, out)
 	case *syntax.FuncDecl:
 		if decl.Recv != nil {
 			typeNames(decl.Recv.Type, out)
@@ -278,13 +294,8 @@ func typeNames(t syntax.Expr, out map[string]bool) {
 }
 
 func renderDecl(decl syntax.Decl) []string {
-	if fd, ok := decl.(*syntax.FuncDecl); ok {
-		bodiless := *fd
-		bodiless.Body = nil
-		decl = &bodiless
-	}
 	var b strings.Builder
-	if _, err := syntax.Fprint(&b, decl, 0); err != nil {
+	if _, err := syntax.Fprint(&b, decl, syntax.SignatureForm); err != nil {
 		return nil
 	}
 	return strings.Split(strings.TrimRight(b.String(), "\n"), "\n")

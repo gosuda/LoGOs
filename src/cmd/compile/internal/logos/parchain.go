@@ -333,7 +333,8 @@ func (st *parStage) ownership() {
 }
 
 func (cg *chainGen) parCloseOne(i int, v string, t types2.Type) string {
-	return chainCloseOne(fmt.Sprintf("%s_cc%d", cg.prefix, i), v, t, cg.spellType(t))
+	close := chainCloseOne(fmt.Sprintf("%s_cc%d", cg.prefix, i), v, t, cg.spellType(t))
+	return rtAlias + ".GroupStageClose(func() { " + close + " })"
 }
 
 func (cg *chainGen) parNotOwned(st *parStage) string {
@@ -363,16 +364,16 @@ func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string)
 	zero := cg.zeroText(st.resT)
 	fail := "return " + zero + ", false, " + errN
 	if op.method == "filter" {
-		drop := cg.parDrop(st, i, cur)
-		if op.lam == nil {
-			return fmt.Sprintf("if !%s(%s) { %s }", fn, cur, drop), cur
-		}
 		keep := fmt.Sprintf("%s_k%d", p, i)
-		examined := fail
-		if st.owned[i] && logosMayBeCloser(st.inType(i)) {
-			examined = cg.parCloseOne(i, cur, st.inType(i)) + "; " + fail
+		call := fmt.Sprintf("%s := %s(%s)", keep, fn, cur)
+		if op.lam != nil {
+			call = fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }", keep, errN, fn, cur, errN, fail)
 		}
-		return fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }; if !%s { %s }", keep, errN, fn, cur, errN, examined, keep, drop), cur
+		if st.owned[i] && logosMayBeCloser(st.inType(i)) {
+			open := fmt.Sprintf("%s_ko%d", p, i)
+			call = fmt.Sprintf("%[1]s := true; defer func() { if %[1]s { %[2]s } }(); %[3]s; %[1]s = false", open, cg.parCloseOne(i, cur, st.inType(i)), call)
+		}
+		return fmt.Sprintf("%s; if !%s { %s }", call, keep, cg.parDrop(st, i, cur)), cur
 	}
 	next = fmt.Sprintf("%s_v%d", p, i)
 	if op.lam == nil {
@@ -472,7 +473,7 @@ func (fl *fileLower) parSignature(param string, in, res types2.Type) *types2.Sig
 }
 
 func (cg *chainGen) parPost(st *parStage, call *syntax.CallExpr) *chainEmit {
-	ce := &chainEmit{cg: cg, ops: st.post, term: st.term, elemT: st.resT, resultT: parResult(cg.fl.pkg.info.TypeOf(call)), isTry: true, ownedIn: st.ownedOut}
+	ce := &chainEmit{cg: cg, ops: st.post, term: st.term, elemT: st.resT, resultT: parResult(cg.fl.pkg.info.TypeOf(call)), isTry: true, ownedIn: st.ownedOut, grouped: true}
 	ce.prepare()
 	ce.outCap, ce.hasCap = "", false
 	return ce
@@ -569,13 +570,8 @@ func (cg *chainGen) parLoopText(ce *chainEmit, binds []otext, seq otext) otext {
 		head = fmt.Sprintf("for _, %[1]s_err := range ", p)
 	}
 	parts = append(parts, gen(head), seq, gen(" { "))
-	var breaks []string
-	for i, op := range ce.ops {
-		if op.method == "take" {
-			breaks = append(breaks, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { break }", p, i))
-		}
-	}
-	check := fmt.Sprintf("if %s_err != nil { %s }", p, ce.failStage(p, p+"_err"))
+	breaks := ce.takeStopLines(p, len(ce.ops), "break")
+	check := fmt.Sprintf("if %s_err != nil { %s }", p, ce.failReturn(p, p+"_err"))
 	lines := slices.Insert(slices.Clone(body[1:len(body)-1]), len(breaks), check)
 	lines = append(append(lines, breaks...), "}")
 	for _, line := range lines {

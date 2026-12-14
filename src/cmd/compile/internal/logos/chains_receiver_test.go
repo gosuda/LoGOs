@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"cmd/compile/internal/syntax"
+	"cmd/internal/logos/editmap"
 )
 
 func firstMapCall(t *testing.T, expr string) (*fileLower, *syntax.CallExpr) {
@@ -32,7 +33,7 @@ func firstMapCall(t *testing.T, expr string) (*fileLower, *syntax.CallExpr) {
 	if found == nil {
 		t.Fatalf("no .map call in %q", expr)
 	}
-	return &fileLower{src: data, start: lineStarts(data)}, found
+	return &fileLower{src: data, start: editmap.LineStarts(data)}, found
 }
 
 func TestChainReceiverSpan(t *testing.T) {
@@ -160,7 +161,7 @@ func TestChainCallEndParenFun(t *testing.T) {
 			if !ok {
 				t.Fatalf("%q is not a call", c.expr)
 			}
-			fl := &fileLower{src: data, start: lineStarts(data)}
+			fl := &fileLower{src: data, start: editmap.LineStarts(data)}
 			want := strings.Index(string(data), c.expr) + len(c.expr)
 			if got := fl.chainCallEnd(call); got != want {
 				t.Errorf("chainCallEnd = %d, want %d (%q)", got, want, data[:got])

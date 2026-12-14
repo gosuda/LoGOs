@@ -16,6 +16,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 const NextVersion = "logos-next-scan-3"
@@ -103,7 +104,7 @@ func (s *nextScan) scanFile(f *syntax.File, data []byte, name string) NextFileRe
 	}
 	rep := NextFileReport{File: name, Sum: hex.EncodeToString(sum[:])}
 	s.src = data
-	s.starts = lineStarts(data)
+	s.starts = editmap.LineStarts(data)
 	s.edits = nil
 	s.tasks = nil
 	s.skip = nil

@@ -15,9 +15,13 @@ func WithArena(raw string) string {
 	return appendExperiment(raw, arenaExperiment)
 }
 
+func WasmProfileRequested(logos bool, goarch string) bool {
+	return goarch == "wasm" && (logos || Current().WasmFeatures != "")
+}
+
 func PreemptibleDefault(raw, startup string, has, logos bool, goarch string) (wantRaw string, apply bool) {
 	mentioned, _ := preemptibleUserState(startup)
-	want := logos && goarch == "wasm" && !mentioned
+	want := WasmProfileRequested(logos, goarch) && !mentioned
 	switch {
 	case want && !has:
 		return appendExperiment(raw, preemptibleLoopsExperiment), true

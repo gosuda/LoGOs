@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -152,6 +153,140 @@ func TestContextUnknownSymbol(t *testing.T) {
 	want := "logos context: p has no symbol Missing"
 	if err.Error() != want {
 		t.Fatalf("error = %q, want %q", err.Error(), want)
+	}
+}
+
+func TestContextUndeclaredSymbolIsUnknown(t *testing.T) {
+	const src = `package u
+
+type Service struct {
+	name string
+}
+
+func Load(path string) (*Service, error) {
+	return nil, nil
+}
+
+func Map[T any](xs []T, keep func(T) bool) []T {
+	return xs
+}
+`
+	for _, tc := range []struct {
+		file    string
+		mode    syntax.Mode
+		src     string
+		symbols []string
+	}{
+		{"u.go", 0, src, []string{"string", "error", "T"}},
+		{"u.lgo", syntax.LogosMode, src + "\nfunc Find(key string) Entry? {\n\treturn nil\n}\n", []string{"string", "error", "T", "Entry"}},
+	} {
+		file := parseContextFile(t, tc.file, tc.src, tc.mode)
+		for _, symbol := range tc.symbols {
+			lines, err := ContextLines([]*syntax.File{file}, symbol)
+			got, ok := errors.AsType[*UnknownSymbolError](err)
+			if !ok || got.Pkg != "u" || got.Symbol != symbol || lines != nil {
+				t.Errorf("%s#%s: lines = %q, err = %v; want unknown symbol %s in u", tc.file, symbol, lines, err, symbol)
+			}
+		}
+	}
+}
+
+func TestContextNonTypeSymbolHasNoMentioners(t *testing.T) {
+	const src = `package c
+
+const T = 3
+
+func Map[T any](xs []T) []T {
+	return xs
+}
+`
+	for _, tc := range []struct {
+		file string
+		mode syntax.Mode
+	}{{"c.go", 0}, {"c.lgo", syntax.LogosMode}} {
+		out := contextJoined(t, tc.file, src, "T", tc.mode)
+		if !strings.Contains(out, "const T = 3") || strings.Contains(out, "Map") {
+			t.Errorf("%s#T: context must hold only the const declaration:\n%s", tc.file, out)
+		}
+	}
+}
+
+func TestContextVarHidesFunctionBodies(t *testing.T) {
+	const goSrc = `package v
+
+type Handler func(code int) string
+
+var Route = func(code int) string {
+	return "route-body"
+}
+
+var Routes = map[string]Handler{
+	"a": func(code int) string { return "routes-body" },
+}
+`
+	const lgoSrc = goSrc + `
+var Pick func(n int) string = n => "pick-body"
+
+var Check func(n int) bool = n => {
+	return n > len("check-body")
+}
+`
+	for _, tc := range []struct {
+		file   string
+		mode   syntax.Mode
+		src    string
+		symbol string
+		decl   string
+	}{
+		{"v.go", 0, goSrc, "Route", "var Route = func(code int) string"},
+		{"v.go", 0, goSrc, "Routes", "var Routes = map[string]Handler{"},
+		{"v.lgo", syntax.LogosMode, lgoSrc, "Route", "var Route = func(code int) string"},
+		{"v.lgo", syntax.LogosMode, lgoSrc, "Routes", "var Routes = map[string]Handler{"},
+		{"v.lgo", syntax.LogosMode, lgoSrc, "Pick", "var Pick func(n int) string = n =>"},
+		{"v.lgo", syntax.LogosMode, lgoSrc, "Check", "var Check func(n int) bool = n =>"},
+	} {
+		out := contextJoined(t, tc.file, tc.src, tc.symbol, tc.mode)
+		if !strings.Contains(out, tc.decl) {
+			t.Errorf("%s#%s: context lacks %q:\n%s", tc.file, tc.symbol, tc.decl, out)
+		}
+		if strings.Contains(out, "-body") {
+			t.Errorf("%s#%s: context must not contain a function body:\n%s", tc.file, tc.symbol, out)
+		}
+	}
+}
+
+func TestContextConstFunctionAndInterpolation(t *testing.T) {
+	const src = `package v
+
+type Count int
+const func Twice(n Count) Count { return 2 * n }
+var Label = $"answer {func() int { return 1337 }()}"
+`
+	for _, name := range []string{"Twice", "Count"} {
+		out := contextJoined(t, "v.lgo", src, name, syntax.LogosMode)
+		if !strings.Contains(out, "const func Twice(n Count) Count") || strings.Contains(out, "return") {
+			t.Errorf("%s: want the constant function signature only: %s", name, out)
+		}
+	}
+	if out := contextJoined(t, "v.lgo", src, "Label", syntax.LogosMode); strings.Contains(out, "1337") {
+		t.Errorf("interpolation exposed a function body: %s", out)
+	}
+}
+
+func TestContextInterpolationKeepsTextAndOnlyParsedSignatures(t *testing.T) {
+	const src = `package v
+
+var Time = $"{{time}}\t\"{prefix}{func() int { return hidden() }()} ms\" {apply(n => hidden(n))}"
+var Size = $"{count /* hidden() */} bytes"
+`
+	for _, tc := range []struct{ name, want string }{
+		{"Time", `$"{{time}}\t\"{prefix}{func() int {…}()} ms\" {apply(n => …)}"`},
+		{"Size", `$"{count} bytes"`},
+	} {
+		out := contextJoined(t, "v.lgo", src, tc.name, syntax.LogosMode)
+		if !strings.Contains(out, tc.want) || strings.Contains(out, "hidden") {
+			t.Errorf("%s: want %s without body text, got %s", tc.name, tc.want, out)
+		}
 	}
 }
 

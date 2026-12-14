@@ -39,6 +39,42 @@ type ShapeHolder struct {
 	Item Shape `json:"item"`
 }
 
+type OptionalShapeHolder struct {
+	Item Shape? `json:"item"`
+}
+
+func TestBareUnionOptionOnReuse(t *testing.T) {
+	var got OptionalShapeHolder
+	mustUnmarshal(t, []byte(`{"item":{"r":3}}`), &got)
+	if got.Item == nil {
+		t.Fatal("supplied item decoded as none")
+	}
+	mustUnmarshal(t, []byte(`{}`), &got)
+	if got.Item != nil {
+		t.Fatalf("omitted item retained %v", got.Item)
+	}
+}
+
+type DefaultShapes struct {
+	Items ([]Shape)? = []Shape{}
+}
+
+func TestUnionContainerOptionNull(t *testing.T) {
+	got := DefaultShapes{}
+	if got.Items == nil {
+		t.Fatal("empty slice default must be present")
+	}
+	mustUnmarshal(t, []byte(`{"Items":null}`), &got)
+	if got.Items != nil {
+		t.Fatal("null retained the default")
+	}
+	mustUnmarshal(t, []byte(`{"Items":[{"r":3}]}`), &got)
+	items := got.Items ?? []Shape{}
+	if !reflect.DeepEqual(items, []Shape{Circle{R: 3}}) {
+		t.Fatalf("supplied items decoded as %#v", items)
+	}
+}
+
 type ShapeHolderMirror struct {
 	Item  any `json:"item"`
 	NoGen any `json:"-"`

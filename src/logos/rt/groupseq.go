@@ -49,6 +49,19 @@ type LeaveResultOpen[R any] struct{}
 
 func (LeaveResultOpen[R]) Discard(R) {}
 
+type stageClosePanic struct{ value any }
+
+// GroupStageClose distinguishes a worker's cleanup panic from a segment
+// lambda panic, which the stage must report as a PanicError.
+func GroupStageClose(discard func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			panic(stageClosePanic{p})
+		}
+	}()
+	discard()
+}
+
 func GroupSeq[S, R any, D Discarder[R]](ctx context.Context, limit int, src iter.Seq[S], f func(context.Context, S) (R, bool, error)) iter.Seq2[R, error] {
 	s := newGroupStage[S, R, D](limit, f)
 	return s.ranged(ctx, func() { s.fromSeq(src) })
@@ -104,15 +117,16 @@ type groupStage[S, R any, D Discarder[R]] struct {
 	err     error
 	headErr error
 
-	mu     sync.Mutex
-	cond   sync.Cond
-	jobs   []groupJob[S]
-	jhead  int
-	idle   int
-	closed bool
-	buf    map[int]groupItem[R]
-	done   int
-	next   int
+	mu         sync.Mutex
+	cond       sync.Cond
+	jobs       []groupJob[S]
+	jhead      int
+	idle       int
+	closed     bool
+	buf        map[int]groupItem[R]
+	done       int
+	next       int
+	closePanic any
 }
 
 func newGroupStage[S, R any, D Discarder[R]](limit int, f func(context.Context, S) (R, bool, error)) *groupStage[S, R, D] {
@@ -270,15 +284,21 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
-	if !s.completion {
-		defer func() {
-			if p := recover(); p != nil {
-				it.err = &PanicError{Value: p, Stack: stackTrace()}
-			}
-		}()
-	}
+	defer func() {
+		switch p := recover().(type) {
+		case nil:
+		case stageClosePanic:
+			s.mu.Lock()
+			s.closePanic = p.value
+			s.mu.Unlock()
+			it.unowned = true
+			s.cancel()
+		default:
+			it.err = &PanicError{Value: p, Stack: stackTrace()}
+		}
+	}()
 	it.r, it.keep, it.err = s.f(ctx, j.v)
-	if it.err != nil && errors.Is(it.err, ErrNotOwned) {
+	if it.err == ErrNotOwned {
 		it.err, it.unowned = nil, true
 	}
 	return it
@@ -385,6 +405,9 @@ func (s *groupStage[S, R, D]) join() error {
 		s.stopWorkers()
 		s.err = s.g.Wait()
 		s.abandon()
+		if s.closePanic != nil {
+			panic(s.closePanic)
+		}
 	}
 	return s.err
 }

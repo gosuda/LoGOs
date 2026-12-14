@@ -268,11 +268,11 @@ func walkReadonlyType(t types2.Type, path []string, object string, emit func(str
 		walkReadonlyType(a.Rhs(), path, object, emit, seen)
 		return
 	}
-	if opt, ok := unaliasAs[*types2.Option](t); ok {
+	if opt, ok := t.(*types2.Option); ok {
 		walkReadonlyType(opt.Elem, append(slices.Clone(path), "E"), object, emit, seen)
 		return
 	}
-	if c, ok := unaliasAs[*types2.ConstView](t); ok {
+	if c, ok := t.(*types2.ConstView); ok {
 		walkReadonlyType(c.Elem, append(slices.Clone(path), "E"), object, emit, seen)
 		return
 	}

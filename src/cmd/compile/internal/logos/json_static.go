@@ -61,6 +61,7 @@ type jsonField struct {
 	shape     jsonShape
 	pos       int
 	required  int
+	optSeen   int
 	typ       types2.Type
 	opt       types2.Type
 }
@@ -70,6 +71,7 @@ type jsonStruct struct {
 	fields     []*jsonField
 	defaults   []string
 	required   []string
+	optSeen    int
 	staticJSON map[*types2.Named]bool
 	holderPkg  *types2.Package
 	pos        syntax.Pos
@@ -356,10 +358,19 @@ func (fl *fileLower) buildJSONStruct(name string, st *types2.Struct, fields []*t
 			omitZero:  info.OmitZero,
 			pos:       len(js.fields),
 			required:  -1,
+			optSeen:   -1,
 			typ:       fld.Type(),
 		}
 		f.shape = fl.classifyJSONField(fld.Type())
-		f.opt = fl.nonBareOptionElem(fld.Type())
+		if o := fl.asOptionThroughConst(f.typ); o != nil {
+			if !types2.LogosOptionIsBare(o.Elem) {
+				f.opt = o.Elem
+			}
+			if !hasUnmarshalMethods(f.typ) {
+				f.optSeen = js.optSeen
+				js.optSeen++
+			}
+		}
 		f.quoted = info.StringOpt && isQuotableForString(f.typ, f.shape)
 		if f.shape.nonNil {
 			f.required = len(js.required)
@@ -368,7 +379,8 @@ func (fl *fileLower) buildJSONStruct(name string, st *types2.Struct, fields []*t
 		js.fields = append(js.fields, f)
 	}
 	for _, d := range fl.pkg.info.LogosFieldDefaults[st] {
-		js.defaults = append(js.defaults, fmt.Sprintf("%s.%s = %s", jsonRecv, d.Field, fl.renderDefault(d.Default)))
+		factory := fl.pkg.defaultFactoryPlan()[d.Owner+"."+d.Field]
+		js.defaults = append(js.defaults, fmt.Sprintf("%s.%s = %s()", jsonRecv, d.Field, factory))
 	}
 	return js
 }

@@ -930,31 +930,41 @@ func (ce *chainSyntax) dropElement(cur string, i int) []syntax.Stmt {
 	var body []syntax.Stmt
 	if ce.ownBefore[i] {
 		t := ce.inTypes[i]
-		body = ce.closeSyntax(ce.name(cur), t)
 		switch {
 		case i >= ce.lastMap:
 			body = append(body, ce.assign(ce.name("_out"), ce.slice(ce.name("_out"), nil, ce.lastIndex())))
 		case ce.chainEmit.flight:
 			body = append(body, ce.clearSlot(t)...)
 		}
+		body = append(body, ce.closeSyntax(ce.name(cur), t)...)
+	}
+	if ce.grouped {
+		body = append(body, ce.takeStops(i)...)
 	}
 	return append(body, ce.branch(syntax.Continue))
 }
 
-func (ce *chainSyntax) closeOther(handed syntax.Expr) *syntax.ForStmt {
-	pos := ce.cg.pos
-	index := ce.name("_closeIndex")
-	close := ce.closeSyntax(ce.index(ce.name("_out"), index), ce.outT)
-	if handed != nil {
-		skip := ce.op(syntax.Neq, ce.name("_closeIndex"), handed)
-		close = []syntax.Stmt{ce.cond(skip, close...)}
+func (ce *chainSyntax) closeOther(handed syntax.Expr) []syntax.Stmt {
+	close := ce.closeSyntax(ce.name("_closeValue"), ce.outT)
+	if close == nil {
+		return nil
 	}
-	return at(&syntax.ForStmt{
-		Init: ce.define("_closeIndex", ce.lastIndex()),
+	pos := ce.cg.pos
+	take := ce.define("_closeValue", ce.index(ce.name("_out"), ce.name("_closeIndex")))
+	fill := ce.assign(ce.index(ce.name("_out"), ce.name("_closeIndex")), ce.index(ce.name("_out"), ce.lastIndex()))
+	shrink := ce.assign(ce.name("_out"), ce.slice(ce.name("_out"), nil, ce.lastIndex()))
+	body := append([]syntax.Stmt{take, fill, shrink}, close...)
+	init := ce.define("_closeIndex", ce.lastIndex())
+	if handed != nil {
+		init = defineOf(pos, []syntax.Expr{ce.name("_closeIndex"), ce.name("_keep")}, []syntax.Expr{ce.lastIndex(), handed})
+		body = []syntax.Stmt{ce.cond(ce.op(syntax.Neq, ce.name("_closeIndex"), ce.name("_keep")), body...)}
+	}
+	return []syntax.Stmt{at(&syntax.ForStmt{
+		Init: init,
 		Cond: ce.op(syntax.Geq, ce.name("_closeIndex"), ce.number(0)),
 		Post: ce.stepCounter("_closeIndex", syntax.Sub),
-		Body: blockOf(pos, close),
-	}, pos)
+		Body: blockOf(pos, body),
+	}, pos)}
 }
 
 func (ce *chainSyntax) done() syntax.Stmt {
@@ -963,21 +973,50 @@ func (ce *chainSyntax) done() syntax.Stmt {
 
 func (ce *chainSyntax) rollbackSyntax() []syntax.Stmt {
 	var body []syntax.Stmt
+	if ce.owns {
+		if close := ce.deferCloseSyntax(ce.index(ce.name("_out"), ce.name("_closeIndex")), ce.outT); close != nil {
+			body = append(body, ce.rangeSyntax(ce.name("_closeIndex"), ce.name("_out"), []syntax.Stmt{close}))
+		}
+	}
 	for i, t := range ce.slots {
 		slot := "_flight" + strconv.Itoa(i)
-		body = append(body, ce.cond(ce.name(slot+"_live"), ce.closeSyntax(ce.name(slot), t)...))
-	}
-	if ce.owns {
-		body = append(body, ce.closeOther(nil))
+		if close := ce.deferCloseSyntax(ce.name(slot), t); close != nil {
+			body = append(body, ce.cond(ce.name(slot+"_live"), close))
+		}
 	}
 	return body
+}
+
+func (ce *chainSyntax) deferCloseSyntax(value syntax.Expr, t types2.Type) syntax.Stmt {
+	close := ce.closeSyntax(ce.name("_closing"), t)
+	if close == nil {
+		return nil
+	}
+	param := ce.field(ce.name("_closing"), ce.typ(t))
+	return deferOf(ce.cg.pos, ce.call(ce.literal([]*syntax.Field{param}, nil, close), value))
 }
 
 func (ce *chainSyntax) hand(handed, value syntax.Expr) []syntax.Stmt {
 	if !ce.owns {
 		return []syntax.Stmt{ce.success(value)}
 	}
-	return []syntax.Stmt{ce.closeOther(handed), ce.done(), ce.success(value)}
+	return append(ce.closeOther(handed), ce.done(), ce.success(value))
+}
+
+func (ce *chainSyntax) pick(cur string) []syntax.Stmt {
+	if !ce.picksAfterJoin() {
+		return ce.hand(ce.lastIndex(), ce.option(ce.name(cur)))
+	}
+	return []syntax.Stmt{ce.assign(ce.name("_picked"), ce.builtin("true")), ce.branch(syntax.Break)}
+}
+
+func (ce *chainSyntax) finishPick() []syntax.Stmt {
+	miss := ce.hand(nil, ce.option(nil))
+	if !ce.picksAfterJoin() {
+		return miss
+	}
+	picked := ce.option(ce.index(ce.name("_out"), ce.lastIndex()))
+	return append([]syntax.Stmt{ce.cond(ce.name("_picked"), ce.hand(ce.lastIndex(), picked)...)}, miss...)
 }
 
 func (ce *chainSyntax) handSliceSyntax(value syntax.Expr) []syntax.Stmt {

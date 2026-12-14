@@ -188,6 +188,8 @@ txtar_file() {
   test -s "$output"
 }
 
+readonly repro_recipe='{"goamd64":"v3","goarm64":"v8.2","cgo":"0","experiment":"","flags":["-trimpath","-buildvcs=false"]}'
+
 repro_gate() {
   bootstrap
   export CGO_ENABLED=0 GOAMD64=v3 GOARM64=v8.2 GOEXPERIMENT=
@@ -229,8 +231,8 @@ repro_gate() {
   done
   jq -Rn '[inputs | split("\t") | {key:.[0],value:.[1]}] | from_entries' \
     < "$evidence/digests.tsv" > "$evidence/digests.json"
-  jq --slurpfile digests "$evidence/digests.json" \
-    '. + {digests:$digests[0],recipe:{goamd64:"v3",goarm64:"v8.2",cgo:"0",experiment:"",flags:["-trimpath","-buildvcs=false"]}}' \
+  jq --slurpfile digests "$evidence/digests.json" --argjson recipe "$repro_recipe" \
+    '. + {digests:$digests[0],recipe:$recipe}' \
     "$evidence/identity.json" > "$evidence/repro-result.json"
   printf 'result=%s\n' "$(jq -c . "$evidence/repro-result.json")" >> "$GITHUB_OUTPUT"
   cd "$repo"
@@ -241,12 +243,22 @@ compare_gate() {
   : "${REPRO_A:?}" "${REPRO_B:?}"
   printf '%s\n' "$REPRO_A" > "$evidence/host-a.json"
   printf '%s\n' "$REPRO_B" > "$evidence/host-b.json"
-  jq -e -s '
-    .[0].host_fingerprint != .[1].host_fingerprint and
-    .[0].head == .[1].head and .[0].tree == .[1].tree and
-    .[0].src_tree == .[1].src_tree and .[0].recipe == .[1].recipe and
-    (.[0].digests | length) == 6 and .[0].digests == .[1].digests
-  ' "$evidence/host-a.json" "$evidence/host-b.json" | tee "$evidence/compare.log"
+  jq -en --slurpfile a "$evidence/host-a.json" --slurpfile b "$evidence/host-b.json" \
+    --slurpfile candidate "$evidence/identity.json" --argjson recipe "$repro_recipe" '
+    def sha256: type == "string" and test("\\A[0-9a-f]{64}\\z");
+    def matches_candidate:
+      type == "object" and .head == $candidate[0].head and .tree == $candidate[0].tree and
+      .src_tree == $candidate[0].src_tree and .recipe == $recipe and
+      (.host_fingerprint | sha256);
+    ($a | length) == 1 and ($b | length) == 1 and
+    ($a[0] | matches_candidate) and ($b[0] | matches_candidate) and
+    $a[0].host_fingerprint != $b[0].host_fingerprint and
+    $a[0].digests == $b[0].digests and
+    ($a[0].digests |
+      type == "object" and keys == ["order/js/wasm","order/linux/amd64","order/linux/arm64",
+               "repro/js/wasm","repro/linux/amd64","repro/linux/arm64"] and
+      all(.[]; sha256))
+  ' | tee "$evidence/compare.log"
 }
 
 install_runtimes() {

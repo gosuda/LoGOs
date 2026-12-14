@@ -1004,7 +1004,7 @@ If the source has a `default` clause, the compiler MUST NOT add another `default
 
 If a type switch has a reachable successor in its source statement list without this rule, the compiler MUST preserve its fallthrough behavior. [T-203.1]
 
-If a type switch has no source `default`, the compiler MUST include the unmatched path when it checks narrowing facts at a reachable successor. A Go caller can supply a value outside the declared union. [T-202, T-203.1]
+If a type switch has no source `default`, the compiler MUST include the unmatched path when it checks narrowing facts at a reachable successor. A Go caller can supply a value outside the declared union. [T-202][T-203.1]
 
 The compiler MUST NOT use this rule to suppress diagnostics in the successor. [T-203.1]
 
@@ -1227,9 +1227,9 @@ A larger array MUST fail with `[correctness::simd_array_too_large]`. [T-204.2]
 
 A non-power-of-two length MUST fail with `[correctness::simd_array_shape]`. [T-204.2]
 
-With `GOEXPERIMENT=simd` on amd64 or arm64 the lowering MUST call `simd/archsimd` for element types that are a fixed-width numeric kind or an alias of one (`byte`, `rune`, `float32`, or `type f32 = float32`); `int`, `uint`, `uintptr`, and defined (non-alias) element types keep the scalar form, because their pointers do not match the archsimd loaders. [T-204.2]
+On amd64 and arm64, arrays of 16, 32, or 64 bytes qualify under the power-of-two length rule and the 64-byte limit. With `GOEXPERIMENT=simd`, the compiler MUST use `simd/archsimd` for element-wise operations on these arrays, subject to the exceptions below. On arm64, the compiler MUST process each vector operation in 16-byte chunks. Floating-point bitwise operations MUST use the corresponding integer lanes. This rule includes the multiplication in `.dot()`. The element type MUST be a fixed-width numeric type or an alias of one. The compiler MUST NOT widen a load past the array. [T-204.2]
 
-Otherwise it MUST emit unrolled scalar code. [T-204.2]
+For other sizes, integer division, 8-bit integer multiplication on amd64, 64-bit integer multiplication on arm64, element types `int`, `uint`, `uintptr` or defined non-alias element types, or targets without the enabled vector form, the compiler MUST emit unrolled scalar code. Reductions MAY use scalar pairwise steps even when the element-wise operation uses vectors. [T-204.2]
 
 On amd64 each array-operator vector form MUST run only when the `simd/archsimd` CPU feature check its methods need is true (`X86.AVX()` for 128-bit shapes and 256-bit float non-bitwise shapes, `X86.AVX2()` for 256-bit integer shapes and 256-bit float bitwise shapes, `X86.AVX512()` for 512-bit shapes and for 64-bit integer `*`) and MUST take the scalar form when it is false; the check MUST be omitted when the build's `GOAMD64` level guarantees the feature (`v3` for AVX and AVX2, `v4` for AVX512), and arm64 needs no check because its forms are baseline NEON. [T-204.2]
 
@@ -1718,7 +1718,7 @@ On overflow, `MulLen` MUST panic with `logos: make length overflow: w * h`. [T-3
 LSE atomics MUST come from the `GOARM64=v8.2` default. [T-303]
 Cache-line spacing MUST keep the upstream per-GOARCH `CacheLinePadSize` values (64 on amd64, 128 on arm64). [T-303]
 The runtime structs MUST carry no new padding. [T-303]
-Preemption checks in long loops MUST fire every 4096 iterations, with the first check at iteration 4096, on GOARCH=wasm builds with the checks enabled. An explicit GOEXPERIMENT=preemptibleloops elsewhere yields the upstream per-backedge checks. [T-303]
+Preemption checks in long loops MUST fire every 4096 iterations, with the first check at iteration 4096, on `GOARCH=wasm` builds under `logos` or plain `go` with explicit `--wasm-features`, unless `GOEXPERIMENT` disables the checks. Outside that profile, explicit `GOEXPERIMENT=preemptibleloops` retains upstream per-backedge checks. [T-303]
 The checks that fire every 4096 iterations MUST run only where async preemption is absent (`GOARCH=wasm`). [T-303]
 A call-free loop MUST NOT starve peers. [T-303]
 A peer goroutine MUST observe one quantum at 4096 iterations and two at 8192 iterations. [T-303]
@@ -2344,7 +2344,7 @@ On nonzero errCode the wrapper throws the message read from wasm memory. [T-Sec1
 
 ## 13. Backend peephole and SIMD passes
 
-- Every pass in this section MUST apply to Go packages under `logos` and under plain `go`, and to LoGOs packages under `logos`, except a rule about a LoGOs language construct (array operators, reduction methods, and `make` length checks) and except the wasm loop-stride default, which applies under `logos` only. [T-303][R-U1]
+- Every pass in this section MUST apply to Go packages under `logos` and under plain `go`, and to LoGOs packages under `logos`, except a rule about a LoGOs language construct (array operators, reduction methods, and `make` length checks) and except the wasm loop-stride default, which applies under `logos` and under plain `go` with explicit `--wasm-features`. [T-303][R-U1]
 - For a vector form selected by a runtime CPU feature check, every instruction of that form, including vector zero initialization, mask operations, and scalar-result operations with SIMD operands, MUST remain unreachable when the check is false. This rule MUST survive inlining and optimization for Go and LoGOs input under both commands. Zero-argument CSE MUST leave SIMD zeros in their original control-flow region. Branch elimination MUST NOT speculate operations with SIMD results or operands. Ordinary dominance-aware CSE MAY share equivalent values within a guarded region. [T-303][T-204.2][R-U1]
 
 ### 13.1 Arm64 load and store pairing

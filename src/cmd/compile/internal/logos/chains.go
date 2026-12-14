@@ -1153,6 +1153,7 @@ type chainEmit struct {
 	owns      bool
 	flight    bool
 	ownedIn   bool
+	grouped   bool
 }
 
 func (ce *chainEmit) prepare() {
@@ -1474,6 +1475,9 @@ func (ce *chainEmit) loopO() (prelude []otext, body, epilogue []string) {
 		prelude = append(prelude, gen(p+"_done := false"))
 		prelude = append(prelude, gen("defer func() { if !"+p+"_done { "+ce.rollback(p)+" } }()"))
 	}
+	if ce.picksAfterJoin() {
+		prelude = append(prelude, gen(p+"_picked := false"))
+	}
 	if ce.term.method == "count" {
 		prelude = append(prelude, gen(p+"_c := 0"))
 	}
@@ -1483,11 +1487,7 @@ func (ce *chainEmit) loopO() (prelude []otext, body, epilogue []string) {
 		loopHead = fmt.Sprintf("for range %[1]s_rcv {", p)
 	}
 	body = append(body, loopHead)
-	for i, op := range ce.ops {
-		if op.method == "take" {
-			body = append(body, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { break }", p, i))
-		}
-	}
+	body = append(body, ce.takeStopLines(p, len(ce.ops), ce.headStop(p))...)
 	body = append(body, ce.ownedInLines(p)...)
 	for i, op := range ce.ops {
 		fname := ce.funcOf(op, fmt.Sprintf("%s_f%d", p, i))
@@ -1517,6 +1517,27 @@ func (ce *chainEmit) loopO() (prelude []otext, body, epilogue []string) {
 	body = append(body, "}")
 	epilogue = ce.epilogue(p)
 	return prelude, body, epilogue
+}
+
+func (ce *chainEmit) takeStopLines(p string, upTo int, stop string) []string {
+	var lines []string
+	for i, op := range ce.ops[:upTo] {
+		if op.method == "take" {
+			lines = append(lines, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { %[3]s }", p, i, stop))
+		}
+	}
+	return lines
+}
+
+func (ce *chainEmit) headStop(p string) string {
+	if !ce.grouped || !ce.ownedIn {
+		return "break"
+	}
+	close := ce.closeOne(p, p+"_e", ce.inType(0))
+	if close == "" {
+		return "break"
+	}
+	return "if " + p + "_err == nil { " + close + " }; break"
 }
 
 func (ce *chainEmit) needOut() bool {
@@ -1614,39 +1635,36 @@ func (ce *chainEmit) filterLines(p, fname, cur string, i int) []string {
 	if ce.ops[i].isTry {
 		ok := fmt.Sprintf("%s_ok%d", p, i)
 		en := fmt.Sprintf("%s_e%d", p, i)
-		return []string{fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }; if !%s { %s }", ok, en, fname, cur, en, ce.failStage(p, en), ok, drop)}
+		return []string{fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }; if !%s { %s }", ok, en, fname, cur, en, ce.failReturn(p, en), ok, drop)}
 	}
 	return []string{fmt.Sprintf("if !%s(%s) { %s }", fname, cur, drop)}
 }
 
 func (ce *chainEmit) dropStmt(p, cur string, i int) string {
+	next := "continue"
+	if ce.grouped {
+		next = strings.Join(append(ce.takeStopLines(p, i, "break"), next), "; ")
+	}
 	switch {
 	case !ce.ownBefore[i]:
-		return "continue"
+		return next
 	case i < ce.lastMap && ce.flight:
-		return ce.closeOne(p, cur, ce.inType(i)) + "; " + ce.clearFlight(p, ce.inType(i)) + "; continue"
+		return ce.clearFlight(p, ce.inType(i)) + "; " + ce.closeOne(p, cur, ce.inType(i)) + "; " + next
 	case i < ce.lastMap:
-		return ce.closeOne(p, cur, ce.inType(i)) + "; continue"
+		return ce.closeOne(p, cur, ce.inType(i)) + "; " + next
 	}
-	return fmt.Sprintf("%s; %[2]s_out = %[2]s_out[:len(%[2]s_out)-1]; continue", ce.closeOne(p, cur, ce.inType(i)), p)
+	return fmt.Sprintf("%[2]s_out = %[2]s_out[:len(%[2]s_out)-1]; %[1]s; %[3]s", ce.closeOne(p, cur, ce.inType(i)), p, next)
 }
 
 func (ce *chainEmit) mapLines(p, fname, cur, mname string, i int) []string {
 	if ce.ops[i].isTry {
 		en := fmt.Sprintf("%s_e%d", p, i)
-		return []string{fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }", mname, en, fname, cur, en, ce.failStage(p, en))}
+		return []string{fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }", mname, en, fname, cur, en, ce.failReturn(p, en))}
 	}
 	return []string{fmt.Sprintf("%s := %s(%s)", mname, fname, cur)}
 }
 
 func (ce *chainEmit) guarded() bool { return ce.owns || ce.flight }
-
-func (ce *chainEmit) failStage(p, errVar string) string {
-	if ce.guarded() {
-		return ce.rollback(p) + "; " + p + "_done = true; " + ce.failReturn(p, errVar)
-	}
-	return ce.failReturn(p, errVar)
-}
 
 func (ce *chainEmit) hasMap() bool {
 	for _, op := range ce.ops {
@@ -1752,7 +1770,11 @@ func chainCloseOne(p, v string, t types2.Type, spelled string) string {
 }
 
 func (ce *chainEmit) closeBut(p, handed string) string {
-	return fmt.Sprintf("for %[1]s_ci := len(%[1]s_out) - 1; %[1]s_ci >= 0; %[1]s_ci-- { if %[1]s_ci != %[2]s { %[3]s } }", p, handed, ce.closeOne(p, p+"_out["+p+"_ci]", ce.inType(len(ce.ops))))
+	close := ce.closeOne(p, p+"_cv", ce.inType(len(ce.ops)))
+	if close == "" {
+		return ""
+	}
+	return fmt.Sprintf("for %[1]s_ci, %[1]s_keep := len(%[1]s_out) - 1, %[2]s; %[1]s_ci >= 0; %[1]s_ci-- { if %[1]s_ci != %[1]s_keep { %[1]s_cv := %[1]s_out[%[1]s_ci]; %[1]s_out[%[1]s_ci] = %[1]s_out[len(%[1]s_out)-1]; %[1]s_out = %[1]s_out[:len(%[1]s_out)-1]; %[3]s } }; ", p, handed, close)
 }
 
 func (ce *chainEmit) handSlice(p string) string {
@@ -1766,21 +1788,21 @@ func (ce *chainEmit) handNone(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, "-1") + "; " + p + "_done = true; "
+	return ce.closeBut(p, "-1") + p + "_done = true; "
 }
 
 func (ce *chainEmit) handLast(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, "len("+p+"_out)-1") + "; " + p + "_done = true; "
+	return ce.closeBut(p, "len("+p+"_out)-1") + p + "_done = true; "
 }
 
 func (ce *chainEmit) handIndex(p string) string {
 	if !ce.owns {
 		return ""
 	}
-	return ce.closeBut(p, p+"_i") + "; " + p + "_done = true; "
+	return ce.closeBut(p, p+"_i") + p + "_done = true; "
 }
 
 func (ce *chainEmit) failReturn(p, errVar string) string {
@@ -1799,16 +1821,28 @@ func (ce *chainEmit) failReturn(p, errVar string) string {
 
 func (ce *chainEmit) rollback(p string) string {
 	var steps []string
+	if ce.owns {
+		if close := ce.deferClose(p, p+"_out["+p+"_ci]", ce.inType(len(ce.ops)), ce.outElem); close != "" {
+			steps = append(steps, fmt.Sprintf("for %[1]s_ci := range %[1]s_out { %[2]s }", p, close))
+		}
+	}
 	if ce.flight {
 		for i, t := range ce.flightTypes() {
 			slot := fmt.Sprintf("%s_fl%d", p, i)
-			steps = append(steps, "if "+slot+"_live { "+ce.closeOne(p, slot, t)+" }")
+			if close := ce.deferClose(p, slot, t, ce.cg.spellType(t)); close != "" {
+				steps = append(steps, "if "+slot+"_live { "+close+" }")
+			}
 		}
 	}
-	if ce.owns {
-		steps = append(steps, ce.closeBut(p, "-1"))
-	}
 	return strings.Join(steps, "; ")
+}
+
+func (ce *chainEmit) deferClose(p, v string, t types2.Type, declared string) string {
+	close := ce.closeOne(p, p+"_cv", t)
+	if close == "" {
+		return ""
+	}
+	return fmt.Sprintf("defer func(%[1]s_cv %[2]s) { %[3]s }(%[4]s)", p, declared, close, v)
 }
 
 func (ce *chainEmit) terminalLines(p, cur string) []string {
@@ -1820,7 +1854,7 @@ func (ce *chainEmit) terminalLines(p, cur string) []string {
 	case "count":
 		return ce.countLines(p, cur)
 	case "first":
-		return []string{ce.handLast(p) + "return " + ce.someText(p, cur) + ce.rsuf()}
+		return []string{ce.pickLine(p, cur)}
 	}
 	if ce.owns {
 		return nil
@@ -1832,9 +1866,32 @@ func (ce *chainEmit) findLines(p, cur string) []string {
 	fname := ce.funcOf(ce.term, p+"_ft")
 	if ce.term.isTry {
 		en := p + "_fte"
-		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[8]sreturn %[6]s%[7]s }", p, en, fname, cur, ce.failStage(p, en), ce.someText(p, cur), ce.rsuf(), ce.handLast(p))}
+		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[6]s }", p, en, fname, cur, ce.failReturn(p, en), ce.pickLine(p, cur))}
 	}
-	return []string{fmt.Sprintf("if %s(%s) { %sreturn %s%s }", fname, cur, ce.handLast(p), ce.someText(p, cur), ce.rsuf())}
+	return []string{fmt.Sprintf("if %s(%s) { %s }", fname, cur, ce.pickLine(p, cur))}
+}
+
+func (ce *chainEmit) picksAfterJoin() bool {
+	return ce.grouped && ce.owns && (ce.term.method == "find" || ce.term.method == "first")
+}
+
+func (ce *chainEmit) pickLine(p, cur string) string {
+	if ce.picksAfterJoin() {
+		return p + "_picked = true; break"
+	}
+	return ce.handPick(p, cur)
+}
+
+func (ce *chainEmit) handPick(p, v string) string {
+	return ce.handLast(p) + "return " + ce.someText(p, v) + ce.rsuf()
+}
+
+func (ce *chainEmit) pickEpilogue(p string) []string {
+	miss := ce.handNone(p) + "return " + ce.noneText(p) + ce.rsuf()
+	if !ce.picksAfterJoin() {
+		return []string{miss}
+	}
+	return []string{"if " + p + "_picked { " + ce.handPick(p, p+"_out[len("+p+"_out)-1]") + " }", miss}
 }
 
 func (ce *chainEmit) bareOption() bool {
@@ -1863,13 +1920,13 @@ func (ce *chainEmit) anyLines(p, cur string) []string {
 	if ce.term.method == "all" {
 		if ce.term.isTry {
 			en := p + "_fte"
-			return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if !%[1]s_fv { %[7]sreturn false%[6]s }", p, en, fname, cur, ce.failStage(p, en), ce.rsuf(), ce.handNone(p))}
+			return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if !%[1]s_fv { %[7]sreturn false%[6]s }", p, en, fname, cur, ce.failReturn(p, en), ce.rsuf(), ce.handNone(p))}
 		}
 		return []string{fmt.Sprintf("if !%s(%s) { %sreturn false%s }", fname, cur, ce.handNone(p), ce.rsuf())}
 	}
 	if ce.term.isTry {
 		en := p + "_fte"
-		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[7]sreturn true%[6]s }", p, en, fname, cur, ce.failStage(p, en), ce.rsuf(), ce.handNone(p))}
+		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[7]sreturn true%[6]s }", p, en, fname, cur, ce.failReturn(p, en), ce.rsuf(), ce.handNone(p))}
 	}
 	return []string{fmt.Sprintf("if %s(%s) { %sreturn true%s }", fname, cur, ce.handNone(p), ce.rsuf())}
 }
@@ -1884,19 +1941,19 @@ func (ce *chainEmit) countLines(p, cur string) []string {
 	fname := ce.funcOf(ce.term, p+"_ft")
 	if ce.term.isTry {
 		en := p + "_fte"
-		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[1]s_c++ }", p, en, fname, cur, ce.failStage(p, en))}
+		return []string{fmt.Sprintf("if %[1]s_fv, %[2]s := %[3]s(%[4]s); %[2]s != nil { %[5]s } else if %[1]s_fv { %[1]s_c++ }", p, en, fname, cur, ce.failReturn(p, en))}
 	}
 	return []string{fmt.Sprintf("if %s(%s) { %s_c++ }", fname, cur, p)}
 }
 
 func (ce *chainEmit) epilogue(p string) []string {
 	switch ce.term.method {
-	case "find", "any", "all", "count":
+	case "any", "all", "count":
 		return ce.epilogueValue(p)
 	case "sum":
 		return ce.epilogueSum(p)
-	case "first":
-		return []string{ce.handNone(p) + "return " + ce.noneText(p) + ce.rsuf()}
+	case "find", "first":
+		return ce.pickEpilogue(p)
 	case "":
 		return []string{"if len(" + p + "_out) == 0 { " + p + "_out = nil }", ce.handSlice(p) + "return " + p + "_out" + ce.rsuf()}
 	case "last", "get":
@@ -1909,8 +1966,6 @@ func (ce *chainEmit) epilogue(p string) []string {
 
 func (ce *chainEmit) epilogueValue(p string) []string {
 	switch ce.term.method {
-	case "find":
-		return []string{ce.handNone(p) + "return " + ce.noneText(p) + ce.rsuf()}
 	case "any":
 		return []string{ce.handNone(p) + "return false" + ce.rsuf()}
 	case "all":
@@ -1936,7 +1991,7 @@ func (ce *chainEmit) epilogueIndex(p string) []string {
 		return []string{fmt.Sprintf("if len(%[1]s_out) == 0 { %[5]sreturn %[2]s%[3]s }; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_out[len("+p+"_out)-1]"), ce.handLast(p))}
 	}
 	return []string{
-		fmt.Sprintf("if %[1]s_i < 0 || %[1]s_i >= len(%[1]s_out) { %[5]sreturn %[2]s%[3]s }; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_out["+p+"_i]"), ce.handIndex(p)),
+		fmt.Sprintf("if %[1]s_i < 0 || %[1]s_i >= len(%[1]s_out) { %[5]sreturn %[2]s%[3]s }; %[1]s_pick := %[1]s_out[%[1]s_i]; %[5]sreturn %[4]s%[3]s", p, ce.noneText(p), ce.rsuf(), ce.someText(p, p+"_pick"), ce.handIndex(p)),
 	}
 }
 
@@ -1955,7 +2010,7 @@ func (ce *chainEmit) epilogueSort(p string) []string {
 	keyErr := p + "_ke"
 	return []string{
 		fmt.Sprintf("%[1]s_keys := make([]%[2]s, len(%[1]s_out))", p, k),
-		fmt.Sprintf("for %[1]s_i := range %[1]s_out { %[1]s_kv, %[1]s_ke := %[3]s(%[1]s_out[%[1]s_i]); if %[1]s_ke != nil { %[2]s }; %[1]s_keys[%[1]s_i] = %[1]s_kv }", p, ce.failStage(p, keyErr), fname),
+		fmt.Sprintf("for %[1]s_i := range %[1]s_out { %[1]s_kv, %[1]s_ke := %[3]s(%[1]s_out[%[1]s_i]); if %[1]s_ke != nil { %[2]s }; %[1]s_keys[%[1]s_i] = %[1]s_kv }", p, ce.failReturn(p, keyErr), fname),
 		fmt.Sprintf("%[1]s_idx := make([]int, len(%[1]s_out))", p),
 		fmt.Sprintf("for %[1]s_i := range %[1]s_idx { %[1]s_idx[%[1]s_i] = %[1]s_i }", p),
 		fmt.Sprintf("%[1]s.SliceStableFunc(%[1]s_idx, func(%[1]s_a, %[1]s_b int) int { return %[2]s.Compare(%[1]s_keys[%[1]s_a], %[1]s_keys[%[1]s_b]) })", p, rt),
@@ -2236,7 +2291,7 @@ func (cg *chainGen) emitChainSyntax(recv syntax.Expr, ops []chainOp, term chainO
 	ce.bind("_rcv", recvExpr, recvPre, recv.Pos())
 	ce.bindArgs()
 	bindings, outer := ce.splitBindings()
-	body := append(bindings, ce.run(ce.name("_rcv"), false)...)
+	body := append(bindings, ce.run(ce.name("_rcv"))...)
 	call := ce.invocation(body)
 	if !ce.isTry || lower.capture {
 		return call, outer
@@ -2265,8 +2320,8 @@ func newChainSyntax(cg *chainGen, ops []chainOp, term chainOp, result types2.Typ
 	for i := range ce.ops {
 		op := &ce.ops[i]
 		ce.inTypes[i] = ce.outT
+		op.resultT = cg.ctCallbackResult(*op)
 		if op.method == "map" {
-			op.resultT = cg.ctCallbackResult(*op)
 			ce.outT = op.resultT
 		}
 	}
@@ -2515,10 +2570,10 @@ func (ce *chainSyntax) propagate(call syntax.Expr, pre []syntax.Stmt) (syntax.Ex
 	return ce.name("_value"), append(pre, bind, check)
 }
 
-func (ce *chainSyntax) run(src syntax.Expr, grouped bool) []syntax.Stmt {
+func (ce *chainSyntax) run(src syntax.Expr) []syntax.Stmt {
 	pos := ce.cg.pos
 	ce.ownership()
-	if len(ce.ops) == 0 && !grouped {
+	if len(ce.ops) == 0 && !ce.grouped {
 		switch ce.term.method {
 		case "sum":
 			if !ce.integerSum() {
@@ -2532,13 +2587,17 @@ func (ce *chainSyntax) run(src syntax.Expr, grouped bool) []syntax.Stmt {
 	}
 	var body []syntax.Stmt
 	if ce.collects() {
-		body = append(body, ce.outputDecl(grouped))
+		body = append(body, ce.outputDecl())
 	}
 	body = append(body, ce.resourcePrelude()...)
-	if grouped || ce.cg.runIsTry(ce.ops, ce.term) {
+	if ce.grouped || ce.cg.runIsTry(ce.ops, ce.term) {
 		body = append(body, ce.declare("_zero", ce.typ(ce.resultT)))
 	}
 	switch ce.term.method {
+	case "find", "first":
+		if ce.picksAfterJoin() {
+			body = append(body, ce.declare("_picked", ce.typ(types2.Typ[types2.Bool])))
+		}
 	case "count":
 		body = append(body, ce.define("_count", ce.number(0)))
 	case "sum":
@@ -2563,7 +2622,7 @@ func (ce *chainSyntax) run(src syntax.Expr, grouped bool) []syntax.Stmt {
 	if ce.needElem() {
 		lhs = listOf(pos, []syntax.Expr{nameOf(pos, "_"), ce.name("_elem")})
 	}
-	if grouped {
+	if ce.grouped {
 		elem := syntax.Expr(ce.name("_elem"))
 		if lhs == nil {
 			elem = nameOf(pos, "_")
@@ -2571,12 +2630,12 @@ func (ce *chainSyntax) run(src syntax.Expr, grouped bool) []syntax.Stmt {
 		lhs = listOf(pos, []syntax.Expr{elem, ce.name("_sourceErr")})
 	}
 	ce.loop = at(&syntax.ForStmt{Init: at(&syntax.RangeClause{Lhs: lhs, Def: lhs != nil, X: src}, pos)}, pos)
-	ce.loop.Body = blockOf(pos, ce.iteration(grouped))
+	ce.loop.Body = blockOf(pos, ce.iteration())
 	body = append(body, ce.loop)
 	return append(body, ce.finish()...)
 }
 
-func (ce *chainSyntax) iteration(grouped bool) []syntax.Stmt {
+func (ce *chainSyntax) iteration() []syntax.Stmt {
 	var body []syntax.Stmt
 	for i, op := range ce.ops {
 		if op.method != "take" {
@@ -2585,14 +2644,14 @@ func (ce *chainSyntax) iteration(grouped bool) []syntax.Stmt {
 		key := strconv.Itoa(i)
 		test := ce.op(syntax.Geq, ce.name("_c"+key), ce.name("_n"+key))
 		stop := []syntax.Stmt{ce.branch(syntax.Break)}
-		if grouped && ce.ownedIn {
+		if ce.grouped && ce.ownedIn {
 			owned := ce.op(syntax.Eql, ce.name("_sourceErr"), ce.builtin("nil"))
 			close := ce.cond(owned, ce.closeSyntax(ce.name("_elem"), ce.inTypes[0])...)
 			stop = append([]syntax.Stmt{close}, stop...)
 		}
 		body = append(body, ce.cond(test, stop...))
 	}
-	if grouped {
+	if ce.grouped {
 		body = append(body, ce.callbackError("_sourceErr"))
 	}
 	if ce.ownedIn {
@@ -2636,7 +2695,23 @@ func (ce *chainSyntax) iteration(grouped bool) []syntax.Stmt {
 			}
 		}
 	}
-	return append(body, ce.terminal(cur)...)
+	body = append(body, ce.terminal(cur)...)
+	if ce.grouped {
+		body = append(body, ce.takeStops(len(ce.ops))...)
+	}
+	return body
+}
+
+func (ce *chainSyntax) takeStops(upTo int) []syntax.Stmt {
+	var stops []syntax.Stmt
+	for i, op := range ce.ops[:upTo] {
+		if op.method == "take" {
+			key := strconv.Itoa(i)
+			test := ce.op(syntax.Geq, ce.name("_c"+key), ce.name("_n"+key))
+			stops = append(stops, ce.cond(test, ce.branch(syntax.Break)))
+		}
+	}
+	return stops
 }
 
 func (ce *chainSyntax) branch(tok syntax.Token) *syntax.BranchStmt {
@@ -2652,9 +2727,9 @@ func (ce *chainSyntax) integerSum() bool {
 	return ok && b.Info()&types2.IsInteger != 0
 }
 
-func (ce *chainSyntax) outputDecl(grouped bool) syntax.Stmt {
+func (ce *chainSyntax) outputDecl() syntax.Stmt {
 	t := types2.NewSlice(ce.outT)
-	if ce.term.method != "" || grouped {
+	if ce.term.method != "" || ce.grouped {
 		return ce.declare("_out", ce.typ(t))
 	}
 	cap, ok := ce.chainEmit.capBound()
@@ -2685,12 +2760,8 @@ func (ce *chainSyntax) callbackValue(fn, dest, cur string, throwing bool) (synta
 }
 
 func (ce *chainSyntax) callbackError(err string) *syntax.IfStmt {
-	body := ce.rollbackSyntax()
-	if ce.guarded() {
-		body = append(body, ce.done())
-	}
-	body = append(body, returnOf(ce.cg.pos, []syntax.Expr{ce.name("_zero"), ce.name(err)}))
-	return ce.cond(ce.op(syntax.Neq, ce.name(err), ce.builtin("nil")), body...)
+	fail := returnOf(ce.cg.pos, []syntax.Expr{ce.name("_zero"), ce.name(err)})
+	return ce.cond(ce.op(syntax.Neq, ce.name(err), ce.builtin("nil")), fail)
 }
 
 func (ce *chainSyntax) success(value syntax.Expr) *syntax.ReturnStmt {
@@ -2729,7 +2800,7 @@ func (ce *chainSyntax) terminal(cur string) []syntax.Stmt {
 			return []syntax.Stmt{ce.assign(ce.name("_total"), total)}
 		}
 	case "first":
-		return ce.hand(ce.lastIndex(), ce.option(ce.name(cur)))
+		return ce.pick(cur)
 	case "last", "get":
 		if ce.owns {
 			return nil
@@ -2752,7 +2823,7 @@ func (ce *chainSyntax) terminal(cur string) []syntax.Stmt {
 		var hit []syntax.Stmt
 		switch ce.term.method {
 		case "find":
-			hit = ce.hand(ce.lastIndex(), ce.option(ce.name(cur)))
+			hit = ce.pick(cur)
 		case "any":
 			hit = ce.hand(nil, ce.builtin("true"))
 		case "all":
@@ -2772,7 +2843,7 @@ func (ce *chainSyntax) terminal(cur string) []syntax.Stmt {
 func (ce *chainSyntax) finish() []syntax.Stmt {
 	switch ce.term.method {
 	case "find", "first":
-		return ce.hand(nil, ce.option(nil))
+		return ce.finishPick()
 	case "any":
 		return ce.hand(nil, ce.builtin("false"))
 	case "all":
@@ -2802,16 +2873,17 @@ func (ce *chainSyntax) finishSelection() []syntax.Stmt {
 	if !ce.owns {
 		return []syntax.Stmt{ce.success(ce.name("_selected"))}
 	}
-	var miss syntax.Expr
-	index := func() syntax.Expr { return ce.lastIndex() }
+	var miss, handed syntax.Expr
 	if ce.term.method == "last" {
 		miss = ce.op(syntax.Eql, ce.length(ce.name("_out")), ce.number(0))
+		handed = ce.lastIndex()
 	} else {
 		miss = ce.op(syntax.Geq, ce.name("_i"), ce.uint64(ce.length(ce.name("_out"))))
-		index = func() syntax.Expr { return ce.call(ce.typ(types2.Typ[types2.Int]), ce.name("_i")) }
+		handed = ce.call(ce.typ(types2.Typ[types2.Int]), ce.name("_i"))
 	}
 	absent := ce.cond(miss, ce.hand(nil, ce.option(nil))...)
-	return append([]syntax.Stmt{absent}, ce.hand(index(), ce.option(ce.index(ce.name("_out"), index())))...)
+	pick := ce.define("_pick", ce.index(ce.name("_out"), handed))
+	return append([]syntax.Stmt{absent, pick}, ce.hand(handed, ce.option(ce.name("_pick")))...)
 }
 
 func (ce *chainSyntax) sum(src syntax.Expr) []syntax.Stmt {
@@ -2882,12 +2954,12 @@ func (cg *chainGen) emitGroupChainSyntax(call, head *syntax.CallExpr, ops []chai
 	cg.elemT = group.stage.resT
 	result := parResult(cg.fl.pkg.info.TypeOf(call))
 	ce := newChainSyntax(cg, group.stage.post, term, result, lower)
-	ce.isTry, ce.ownedIn = true, group.stage.ownedOut
+	ce.isTry, ce.ownedIn, ce.grouped = true, group.stage.ownedOut, true
 	ce.bindings, ce.outer = group.bindings, group.outer
 	src := group.sequence()
 	ce.bindArgs()
 	bindings, outer := ce.splitBindings()
-	body := append(bindings, ce.run(src, true)...)
+	body := append(bindings, ce.run(src)...)
 	return ce.invocation(body), outer
 }
 
@@ -2900,7 +2972,7 @@ func (cg *chainGen) emitGroupTailSyntax(call *syntax.CallExpr, recv syntax.Expr,
 	source, pre := lower.expr(recv)
 	bind := defineOf(pos, []syntax.Expr{ce.name("_rcv"), ce.name("_inputErr")}, []syntax.Expr{source})
 	ce.bindArgs()
-	body := ce.run(ce.name("_rcv"), false)
+	body := ce.run(ce.name("_rcv"))
 	if lower.capture {
 		delay := at(&syntax.FuncType{ResultList: ce.resultFields()}, pos)
 		captureTail := ce.assign(ce.name("_delayed"), ce.chainLiteral(body))
@@ -3065,20 +3137,34 @@ func (g groupChainSyntax) worker() *syntax.FuncLit {
 func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, []syntax.Stmt) {
 	call := g.call(g.name(fn), g.name(cur))
 	op := g.stage.seg[i]
-	if op.lam == nil {
+	in := g.stage.inType(i)
+	examined := op.method == "filter" && g.stage.owned[i] && logosMayBeCloser(in)
+	if op.lam == nil && !examined {
 		return call, nil
 	}
 	pos := g.cg.pos
-	err := next + "_err"
-	bind := defineOf(pos, []syntax.Expr{g.name(next), g.name(err)}, []syntax.Expr{call})
-	var fail []syntax.Stmt
-	in := g.stage.inType(i)
-	if op.method == "filter" && g.stage.owned[i] && logosMayBeCloser(in) {
-		fail = g.closeSyntax(g.name(cur), in)
+	var stmts []syntax.Stmt
+	if op.lam == nil {
+		stmts = []syntax.Stmt{g.define(next, call)}
+	} else {
+		err := next + "_err"
+		bind := defineOf(pos, []syntax.Expr{g.name(next), g.name(err)}, []syntax.Expr{call})
+		fail := returnOf(pos, []syntax.Expr{g.zero(g.stage.resT), g.builtin("false"), g.name(err)})
+		stmts = []syntax.Stmt{bind, g.cond(g.op(syntax.Neq, g.name(err), g.builtin("nil")), fail)}
 	}
-	fail = append(fail, returnOf(pos, []syntax.Expr{g.zero(g.stage.resT), g.builtin("false"), g.name(err)}))
-	check := g.cond(g.op(syntax.Neq, g.name(err), g.builtin("nil")), fail...)
-	return g.name(next), []syntax.Stmt{bind, check}
+	if examined {
+		open := next + "_open"
+		guard := g.cond(g.name(open), g.workerClose(cur, in))
+		stmts = append([]syntax.Stmt{g.define(open, g.builtin("true")), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
+		stmts = append(stmts, g.assign(g.name(open), g.builtin("false")))
+	}
+	return g.name(next), stmts
+}
+
+func (g groupChainSyntax) workerClose(cur string, in types2.Type) syntax.Stmt {
+	pos := g.cg.pos
+	close := deferClosure(pos, g.closeSyntax(g.name(cur), in))
+	return exprStmtOf(pos, g.call(g.rt("GroupStageClose"), close))
 }
 
 func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
@@ -3095,7 +3181,7 @@ func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
 	case closes && !laterMap:
 		return []syntax.Stmt{reject(g.name(cur), noErr)}
 	case closes:
-		return append(g.closeSyntax(g.name(cur), in), reject(g.zero(st.resT), g.rt("ErrNotOwned")))
+		return []syntax.Stmt{g.workerClose(cur, in), reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
 	case logosMayBeCloser(st.resT):
 		return []syntax.Stmt{reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
 	case laterMap:

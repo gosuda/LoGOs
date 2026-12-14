@@ -82,7 +82,7 @@ Rules:
 - An open union (`~` terms, `comparable`) in a value position is an error. A conversion, assertion, or case outside the member set is an error. Constants convert to their default type before the membership check, and `u == nil` is allowed.
 - A type switch without `default` must cover every member in declaration order and `nil`; a case naming a sub-union covers its members. A value switch expression without `default` is an error.
 - Switch-expression arms share one type: a typed arm fixes it, all-untyped arms fold by default type, `*T` plus `nil` gives `*T`. The operand evaluates once; only the chosen arm evaluates. An exhaustive switch that matches nothing panics.
-- `type S struct : I` asserts `*S` implements each listed interface. A struct satisfies a property interface only through this list, in any package. Identifiers starting with `Logos_` are reserved.
+- `type S struct : I` asserts `*S` implements each listed interface. A struct satisfies a property interface only through this list, in any package, unless promoted embedded accessor methods supply every property. Identifiers starting with `Logos_` are reserved.
 - `x.(U)` checks membership at run time: a non-member gives `ok == false` in comma-ok form and panics as a failed `interface conversion` (`<type> is not a member of <pkg>.U`) in single-value form. A Go caller that assigns a non-member still compiles (documented hole); LoGOs code rejects it.
 
 ## Syntax (M3)
@@ -109,7 +109,7 @@ Rules:
 
 ## Syntax (M4)
 
-Proven by `test/logos/run/properties.lgo`, `src/internal/types/testdata/logos/property_iface.lgo`, `src/cmd/go/testdata/script/logos_interop_prop.txt`.
+Proven by `test/logos/run/properties.lgo`, `test/logos/run/property_promoted.lgo`, `src/internal/types/testdata/logos/property_iface.lgo`, `src/internal/types/testdata/logos/property_promoted.lgo`, `src/cmd/go/testdata/script/logos_interop_prop.txt`.
 
 | LoGOs | Plain Go |
 |---|---|
@@ -119,9 +119,9 @@ Proven by `test/logos/run/properties.lgo`, `src/internal/types/testdata/logos/pr
 
 Rules:
 
-- `const F T` is a read-only property; `F T` is read-write. Each property needs a source in the declaring package: an exported field, or `F() T` (plus `SetF(T)` for read-write). Embedded struct fields satisfy by Go selector depth; an equal-depth match is ambiguous. Read-only and read-write declarations of one name merge into read-write; one name with different types conflicts.
-- Satisfaction needs the `: I` list even when the fields match; without a source the declaration fails. A mutable property needs a pointer: assigning a value with a mutable property to the interface is an error.
-- Reads and writes through the interface reach the struct. Compound updates evaluate the receiver once. A method call on a struct-typed property writes back. Only declaring types gain accessors.
+- `const F T` is a read-only property; `F T` is read-write. A property that promoted embedded accessor methods do not supply needs a source in the declaring package: an exported field, or `F() T` (plus `SetF(T)` for read-write). Embedded fields, including embedded property interfaces, promote by Go selector depth: the shallowest selector wins, an equal-depth match is ambiguous, and a promoted read-only property does not satisfy a read-write one. Read-only and read-write declarations of one name merge into read-write; one name with different types conflicts.
+- Satisfaction needs the `: I` list even when the fields match, unless promoted accessors from an embedded property interface or an embedded type with accessors supply every property. A plain field or method source, alone or mixed with promoted ones, still needs the list; without a source the declaration fails. A mutable property needs a pointer, also when promoted: assigning a value with a mutable property to the interface is an error.
+- Reads and writes through the interface reach the struct. Compound updates evaluate the receiver once. A method call on a struct-typed property writes back. Only a type with a `: I` list gains generated accessors; embedded accessors still promote without the list.
 - Taking `&iface.Prop` is an error. Identifiers starting with `Logos_` are reserved in `.lgo`.
 
 ## Syntax (M5)

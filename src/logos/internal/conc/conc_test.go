@@ -101,9 +101,12 @@ func nextLine() int {
 	return line + 1
 }
 
-type probe struct{ freed bool }
+type probe struct{ freed, checked bool }
 
-func (p *probe) alive() bool { return !p.freed }
+func (p *probe) alive() bool {
+	p.checked = true
+	return !p.freed
+}
 
 // testLocks keeps every lock of these tests reachable. A probe of a
 // test says that its lock is alive, so the collector must not give the
@@ -261,6 +264,84 @@ func TestAFreedLockTakesItsPairsWithIt(t *testing.T) {
 	})
 	if got := findingsAt(t, third); len(got) != 1 {
 		t.Fatalf("the lock at the reused address lost its own pair with line %d: got %d findings, want 1", second, len(got))
+	}
+}
+
+func TestSweepForgetsOnlyOrdersIncidentToFreedLocks(t *testing.T) {
+	a, b := twoLocks()
+	dead, _ := twoLocks()
+	live, old := new(probe), new(probe)
+	inGoroutine(func() {
+		take(a, live, func() { take(dead, old, func() {}) })
+		take(dead, old, func() { take(b, live, func() {}) })
+		take(a, live, func() { take(b, live, func() {}) })
+	})
+
+	old.freed, old.checked = true, false
+	filler := &probe{freed: true}
+	for range 1 << 16 {
+		k, _ := twoLocks()
+		take(k, filler, func() {})
+		if old.checked {
+			break
+		}
+	}
+	if !old.checked {
+		t.Fatal("tracking new locks did not trigger a sweep")
+	}
+	old.freed = false
+
+	var before, after, kept int
+	inGoroutine(func() {
+		before = nextLine()
+		take(dead, live, func() { take(a, live, func() {}) })
+		after = nextLine()
+		take(b, live, func() { take(dead, live, func() {}) })
+		kept = nextLine()
+		take(b, live, func() { take(a, live, func() {}) })
+	})
+	if got := findingsAt(t, before, after); len(got) != 0 {
+		t.Errorf("a reused address inherited lock orders: %+v", got)
+	}
+	if got := findingsAt(t, kept); len(got) != 1 || got[0].Rule != "conc::lock_order_inversion" {
+		t.Errorf("want the inversion of the two live locks, got %+v", got)
+	}
+}
+
+func TestInversionAfterManyLivePairs(t *testing.T) {
+	const side = 257
+	live := new(probe)
+	outer := make([]unsafe.Pointer, side)
+	inner := make([]unsafe.Pointer, side)
+	for i := range side {
+		outer[i], inner[i] = twoLocks()
+	}
+	inGoroutine(func() {
+		for _, o := range outer {
+			take(o, live, func() {
+				for _, in := range inner {
+					take(in, live, func() {})
+				}
+			})
+		}
+	})
+	defer runtime.KeepAlive(outer)
+	defer runtime.KeepAlive(inner)
+	defer func() { live.freed = true }()
+
+	pa, pb := new(probe), new(probe)
+	ka, kb := twoLocks()
+	var lineAB, lineBA int
+	inGoroutine(func() {
+		lineAB = nextLine()
+		take(ka, pa, func() { take(kb, pb, func() {}) })
+	})
+	inGoroutine(func() {
+		lineBA = nextLine()
+		take(kb, pb, func() { take(ka, pa, func() {}) })
+	})
+	if got := findingsAt(t, lineAB, lineBA); len(got) != 1 {
+		t.Fatalf("got %d findings, want 1: %+v", len(got), got)
 	}
 }
 

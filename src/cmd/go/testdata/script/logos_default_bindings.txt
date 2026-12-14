@@ -45,6 +45,48 @@ const amount = 17
 type code int
 const status code = 9
 
+type Rows []struct{ N int = 7 }
+type OtherRows []struct{ N int = amount }
+type PlainRows []struct{ N int }
+type Pairs map[struct{ N int = 3 }]struct{ N int = 5 }
+type hiddenRows []struct{ N int = 23 }
+type AliasRows = hiddenRows
+type PrivateRows []struct{ n int = 7 }
+type MixedRows[T any] []*struct{ n int = 11; values []T = []T{}; N int = 9; V T; o int32? = 13 }
+type hiddenValues[T any] []struct{ N int = 7; V T }
+type StringRows = hiddenValues[string]
+type DerivedRows Rows
+type _ Rows
+type _ Rows
+type Label string
+type LabelRows []struct{ Text Label = "ready" }
+type TaggedRows[Label any] LabelRows
+type Count int
+type CountRows []struct{ N Count = 7 }
+type CountDerived[Count any] CountRows
+type DerivedPairs Pairs
+type Intermediate[T any] MixedRows[[]T]
+type DerivedMixed Intermediate[string]
+type privateBase[T any] []struct{ N int = 19; V T }
+type DerivedHidden privateBase[int]
+type secret int
+type SealedRows hiddenValues[secret]
+type Lists[T any] []struct{ Values []T = []T{} }
+type OptionalLists Lists[int?]
+type Options []struct{ X int? = 7 }
+
+func (rows DerivedMixed) Ready() bool {
+	return rows[0].n == 11 && rows[0].values != nil && (rows[0].o ?? -1) == 13
+}
+
+func (rows PrivateRows) First() int {
+	return rows[0].n
+}
+
+func (rows MixedRows[T]) Ready() bool {
+	return rows[0].n == 11 && rows[0].values != nil && (rows[0].o ?? -1) == 13
+}
+
 type base[T any] struct {
 	N int = amount
 	Status any = status
@@ -54,6 +96,7 @@ type base[T any] struct {
 
 type middle[T any] base[T]
 type Config[T any] middle[T]
+type Overlay struct{ Count int? }
 
 type hidden struct {
 	_ int = 1
@@ -68,12 +111,20 @@ func HasStatus(status any) bool {
 	v, ok := status.(code)
 	return ok && v == 9
 }
+-- bindings/bridge/bridge.lgo --
+package bridge
+
+import "example.com/defaultbindings/producer"
+
+type Public producer.Options
 -- bindings/a_main.lgo --
 package main
 
 import (
 	"fmt"
+	"example.com/defaultbindings/bridge"
 	renamed "example.com/defaultbindings/producer"
+	"example.com/defaultbindings/sdk"
 )
 
 type Rows []*renamed.Config[string]
@@ -88,7 +139,98 @@ type OnlyBlank struct {
 	_ string = "padding"
 }
 
+func checkAnonymousRows() {
+	if (renamed.SealedRows{{}})[0].N != 7 {
+		panic("private type argument lost a public default")
+	}
+	if (renamed.OptionalLists{{}})[0].Values == nil {
+		panic("derived option argument lost its default")
+	}
+	if ((bridge.Public{{}})[0].X ?? -1) != 7 {
+		panic("re-exported collection lost its option default")
+	}
+	derived := renamed.DerivedRows{{}, {N: 0}}
+	if derived[0].N != 7 || derived[1].N != 0 {
+		panic("derived rows lost the default or explicit zero")
+	}
+	derivedPairs := renamed.DerivedPairs{{}: {}}
+	pair, found := derivedPairs[struct{ N int }{3}]
+	if !found || pair.N != 5 {
+		panic("derived map lost key or value defaults")
+	}
+	derivedMixed := renamed.DerivedMixed{{V: []string{"kept"}}, {N: 0}}
+	if !derivedMixed.Ready() || derivedMixed[0].N != 9 || derivedMixed[0].V[0] != "kept" || derivedMixed[1].N != 0 {
+		panic("derived collection lost generic or private defaults")
+	}
+	hidden := renamed.DerivedHidden{{V: 42}}
+	if hidden[0].N != 19 || hidden[0].V != 42 {
+		panic("derived collection lost its unexported owner")
+	}
+	rows := renamed.Rows{{}, {N: 0}}
+	other := renamed.OtherRows{{}}
+	plain := renamed.PlainRows{{}}
+	if rows[0].N != 7 || rows[1].N != 0 || other[0].N != 17 || plain[0].N != 0 {
+		panic("anonymous elements lost their declaring container")
+	}
+	pairs := renamed.Pairs{{}: {}}
+	value, ok := pairs[struct{ N int }{N: 3}]
+	if !ok || value.N != 5 {
+		panic("anonymous map key and value defaults were confused")
+	}
+	if (renamed.AliasRows{{}})[0].N != 23 {
+		panic("alias lost the anonymous element's owner")
+	}
+	checkPrivateRows()
+}
+
+func checkPrivateRows() {
+	if (renamed.PrivateRows{{}}).First() != 7 {
+		panic("anonymous element lost a private default")
+	}
+	values := renamed.StringRows{{V: "kept"}, {N: 0}}
+	if values[0].N != 7 || values[0].V != "kept" || values[1].N != 0 {
+		panic("alias of instantiated collection lost anonymous defaults or explicit fields")
+	}
+	mixed := renamed.MixedRows[string]{{V: "kept"}, {N: 0}}
+	if !mixed.Ready() || mixed[0].N != 9 || mixed[0].V != "kept" || mixed[1].N != 0 {
+		panic("private defaults changed the element type or explicit fields")
+	}
+	source := struct{ N int; V string }{N: 37, V: "ignored"}
+	spread := renamed.MixedRows[string]{{..source, V: "explicit"}}
+	if !spread.Ready() || spread[0].N != source.N || spread[0].V != "explicit" {
+		panic("spread lost private defaults, copied fields, or an explicit override")
+	}
+	rows := []*renamed.Alias{{..source}}
+	if rows[0].N != source.N {
+		panic("spread into an elided pointer to an alias lost the copied field")
+	}
+}
+
+func checkShadowedAndSdkRows() {
+	tagged := renamed.TaggedRows[string]{{}, {Text: "given"}}
+	if tagged[0].Text != renamed.Label("ready") || tagged[1].Text != renamed.Label("given") {
+		panic("generic parameter shadowed the Label result type or lost an explicit field")
+	}
+	counts := renamed.CountDerived[string]{{}, {N: 3}}
+	if counts[0].N != renamed.Count(7) || counts[1].N != renamed.Count(3) {
+		panic("generic parameter shadowed the Count result type or lost an explicit field")
+	}
+	plain := sdk.Rows{{}, {N: 0}}
+	if plain[0].N != 59 || plain[1].N != 0 {
+		panic("public sdk collection lost its internal producer default or explicit zero")
+	}
+	keyRows := sdk.KeyRows{{}, {N: 0}, {Values: nil}}
+	if keyRows[0].Values == nil || len(keyRows[0].Values) != 0 || keyRows[0].N != 61 || keyRows[1].Values == nil || keyRows[1].N != 0 || keyRows[2].Values != nil || keyRows[2].N != 61 {
+		panic("public sdk collection lost its private key default, explicit zero, or explicit nil")
+	}
+}
+
 func main() {
+	checkAnonymousRows()
+	checkShadowedAndSdkRows()
+	if ((renamed.Overlay{Count: 0}).Count ?? -1) != 0 {
+		panic("option overlay lost explicit zero")
+	}
 	a := renamed.Alias{}
 	b := &renamed.Alias{N: 29}
 	if a.N != 23 || b.N != 29 {
@@ -466,3 +608,90 @@ func checkHiddenHelperNames() {
 	empty := &producer.Settings{}
 	fmt.Println("hidden helper", named.Level(), named.Name, empty.Level(), empty.Name, producer.ShadowLevel())
 }
+-- bindings/producer/option_rows.lgo --
+package producer
+
+type OptionRows []struct{ X int? = 1; n int = 2 }
+type OptionPointers []*struct{ X int?; n int = 3 }
+
+func (r OptionRows) Hidden(i int) int {
+	return r[i].n
+}
+-- bindings/option_rows.lgo --
+package main
+
+import "example.com/defaultbindings/producer"
+
+func init() {
+	rows := producer.OptionRows{{}, {X: 0}, {X: nil}}
+	if (rows[0].X ?? -1) != 1 || (rows[1].X ?? -1) != 0 || (rows[2].X ?? -1) != -1 {
+		panic("imported element option lost its default, explicit zero, or absence")
+	}
+	for i := range rows {
+		if rows.Hidden(i) != 2 {
+			panic("imported element option prevented private initialization")
+		}
+	}
+	pointers := producer.OptionPointers{{X: 4}, {}}
+	if (pointers[0].X ?? -1) != 4 || (pointers[1].X ?? -1) != -1 {
+		panic("private initializer changed a non-defaulted option")
+	}
+}
+-- bindings/producer/option_named.lgo --
+package producer
+
+type Maybe int?
+type link (*link)?
+type Link (*Link)?
+
+type MaybeRows []struct{ X Maybe; All []Maybe; N int = 4; n int = 5 }
+type LinkRows []struct{ x link; N int = 1 }
+
+func (r MaybeRows) Hidden(i int) int {
+	return r[i].n
+}
+
+func (r LinkRows) Linked(i int) bool {
+	return r[i].x != nil
+}
+
+func Chain() Link {
+	var tail Link
+	return &tail
+}
+-- bindings/option_named.lgo --
+package main
+
+import "example.com/defaultbindings/producer"
+
+func init() {
+	rows := producer.MaybeRows{{}, {N: 0}}
+	var first producer.Maybe = rows[0].X
+	var all []producer.Maybe = rows[1].All
+	if first != nil || all != nil || rows[0].N != 4 || rows[1].N != 0 || rows.Hidden(1) != 5 {
+		panic("defined option element field gained an option or lost a default")
+	}
+	links := producer.LinkRows{{}, {N: 2}}
+	if links[0].N != 1 || links[1].N != 2 || links.Linked(0) {
+		panic("self-referential option element lost a default")
+	}
+	var head producer.Link = producer.Chain()
+	fallback := new(producer.Link)
+	var next *producer.Link = head ?? fallback
+	if next == fallback || *next != nil {
+		panic("imported self-referential option changed its unwrapped pointee")
+	}
+}
+-- bindings/sdk/internal/producer/defaults.lgo --
+package producer
+
+type Rows []struct{ N int = 59 }
+type Lists[T any] []struct{ Values []T = []T{}; N int = 61 }
+-- bindings/sdk/sdk.lgo --
+package sdk
+
+import "example.com/defaultbindings/sdk/internal/producer"
+
+type key int
+type Rows producer.Rows
+type KeyRows producer.Lists[key]

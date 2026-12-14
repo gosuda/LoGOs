@@ -89,7 +89,7 @@ func (s *store) forget(path string) bool {
 	if doc == nil {
 		return false
 	}
-	unsaved := !diskEqual(path, doc.text.data)
+	unsaved := isLogosPath(path) && !diskEqual(path, doc.text.data)
 	delete(s.docs, path)
 	s.touchLocked(path)
 	s.dropUnitLocked(filepath.Dir(path))

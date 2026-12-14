@@ -27,13 +27,7 @@ type text struct {
 }
 
 func newText(data []byte) *text {
-	starts := []int{0}
-	for i, c := range data {
-		if c == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return &text{data: data, starts: starts}
+	return &text{data: data, starts: editmap.LineStarts(data)}
 }
 
 func (t *text) lineEnd(line int) int {

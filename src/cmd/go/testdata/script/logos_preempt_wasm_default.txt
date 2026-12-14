@@ -1,5 +1,5 @@
 # A plain logos build for wasm injects the 4096 stride default with no
-# user flags; plain go and non-wasm logos builds do not.
+# user flags; plain go needs an explicit Wasm profile.
 env GOPROXY=off
 env GOTOOLCHAIN=local
 
@@ -10,6 +10,12 @@ logos build -a -x .
 stderr 'logosloopstride=4096'
 go build -a -x .
 ! stderr 'logosloopstride'
+go build -a -n --wasm-features=stack-switching .
+stderr 'logosloopstride=4096'
+env GOEXPERIMENT=nopreemptibleloops
+go build -a -n --wasm-features=stack-switching .
+! stderr 'logosloopstride'
+env GOEXPERIMENT=
 env GOOS=
 env GOARCH=
 logos build -a -x .

@@ -6,6 +6,7 @@ package rt
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -95,6 +96,23 @@ func neverClosesEmptyNotOwned[R any, D Discarder[R]](t *testing.T, k resultKind[
 		}
 		if closed := log.snapshot(); len(closed) != 0 {
 			t.Fatalf("closed = %v, want none", closed)
+		}
+	})
+}
+
+func TestGroupStageFailsWithAnErrorThatWrapsTheNotOwnedMark(t *testing.T) {
+	eachEntry[*tracked, CloseResult[*tracked]](t, func(t *testing.T, run entryFunc[*tracked]) {
+		var log closeLog
+		wrapped := fmt.Errorf("lookup 1: %w", ErrNotOwned)
+		seq := run(t.Context(), 1, 3, func(_ context.Context, i int) (*tracked, bool, error) {
+			if i == 1 {
+				return nil, false, wrapped
+			}
+			return &tracked{i, &log}, true, nil
+		})
+		d := finished(t, startStage(seq, nil))
+		if d.err != wrapped || d.pan != nil {
+			t.Fatalf("err = %v, panic = %v, want %v, nil: only the bare not-owned mark the lowering returns is not a failure", d.err, d.pan, wrapped)
 		}
 	})
 }

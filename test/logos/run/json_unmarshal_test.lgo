@@ -674,6 +674,7 @@ func TestPrefilledTargetMatchesEncodingJSON(t *testing.T) {
 	} {
 		a := prefilled()
 		b := mirrorOf(prefilled())
+		b.PS = nil
 		errA := json.Unmarshal([]byte(doc), &a)
 		errB := json.Unmarshal([]byte(doc), &b)
 		if errA != nil || errB != nil {
@@ -682,6 +683,23 @@ func TestPrefilledTargetMatchesEncodingJSON(t *testing.T) {
 		if !reflect.DeepEqual(mirrorOf(a), b) {
 			t.Fatalf("%s: generated %+v, reflective %+v", doc, mirrorOf(a), b)
 		}
+	}
+}
+
+func TestBarePointerOptionOnReuse(t *testing.T) {
+	name, code := "old", int32(7)
+	got := Plain{PS: &name, PI: &code}
+	if err := json.Unmarshal([]byte(`{"PS":"new"}`), &got); err != nil {
+		t.Fatal(err)
+	}
+	if (got.PS ?? new(string)) != &name || name != "new" || got.PI != nil || code != 7 {
+		t.Fatalf("reused options: %+v, aliases %q and %d", got, name, code)
+	}
+	if err := got.UnmarshalJSON([]byte(`{"pi":`)); err == nil || (got.PS ?? new(string)) != &name {
+		t.Fatalf("truncated object: %+v, %v", got, err)
+	}
+	if err := json.Unmarshal([]byte(`null`), &got); err != nil || (got.PS ?? new(string)) != &name {
+		t.Fatalf("null document: %+v, %v", got, err)
 	}
 }
 
@@ -744,6 +762,43 @@ func TestAbsentOptionalReadsNone(t *testing.T) {
 	n := decodeOK[MaybeRec](`{"maybe":null}`)
 	if n.Maybe != nil {
 		t.Fatalf(`{"maybe":null}: got some, want none`)
+	}
+}
+
+type ReusedInner struct {
+	N int64 `json:"n"`
+	M int64 `json:"m"`
+}
+
+type ReusedOptional struct {
+	Count int64?       `json:"count"`
+	Code  int32?       `json:"code,string"`
+	In    ReusedInner? `json:"in"`
+	Port  int32        = 8080 `json:"port"`
+}
+
+func TestAbsentOptionalClearsReusedReceiver(t *testing.T) {
+	cases := []struct {
+		doc     string
+		typeErr bool
+		want    ReusedOptional
+	}{
+		{`{}`, false, ReusedOptional{Port: 8080}},
+		{`{"count":5}`, false, ReusedOptional{Count: 5, Port: 8080}},
+		{`{"CODE":"6","port":1}`, false, ReusedOptional{Code: 6, Port: 1}},
+		{`{"in":{"m":7}}`, false, ReusedOptional{In: ReusedInner{N: 1, M: 7}, Port: 8080}},
+		{`{"port":"x"}`, true, ReusedOptional{Port: 8080}},
+	}
+	for _, c := range cases {
+		got := ReusedOptional{Count: 3, Code: 4, In: ReusedInner{N: 1, M: 2}, Port: 9}
+		err := json.Unmarshal([]byte(c.doc), &got)
+		ute := &json.UnmarshalTypeError{}
+		if (err != nil) != c.typeErr || (err != nil && !errors.As(err, &ute)) {
+			t.Fatalf("%s: error %v, want type error %v", c.doc, err, c.typeErr)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Fatalf("%s: got %+v, want %+v", c.doc, got, c.want)
+		}
 	}
 }
 

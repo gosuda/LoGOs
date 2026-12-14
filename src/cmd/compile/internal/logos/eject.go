@@ -40,7 +40,7 @@ func Eject(dir string, files []*syntax.File, src map[*syntax.File][]byte, edits 
 		}
 		lowered = append(headerEdits, lowered...)
 		var lineEdits []Edit
-		if starts := lineStarts(data); len(starts) > 0 {
+		if starts := editmap.LineStarts(data); len(starts) > 0 {
 			type span struct{ s, e int }
 			var covered []span
 			for _, e := range lowered {
@@ -555,7 +555,7 @@ func unionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, u
 }
 
 func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lowered, erasures []Edit) []Edit {
-	starts := lineStarts(data)
+	starts := editmap.LineStarts(data)
 	at := func(p syntax.Pos) int {
 		line := int(p.Line())
 		if !p.IsKnown() || line > len(starts) {
@@ -716,7 +716,7 @@ func (fl *fileLower) eraseConstForUnions() {
 }
 
 func unionSplices(info *types2.Info, ud *unionDecl, data []byte) ([]splice, bool) {
-	starts := lineStarts(data)
+	starts := editmap.LineStarts(data)
 	off := func(p syntax.Pos) int {
 		return starts[p.Line()-1] + int(p.Col()) - 1
 	}

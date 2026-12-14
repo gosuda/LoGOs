@@ -6,13 +6,17 @@ package work
 
 import (
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/logos/settings"
 )
 
 const logosLoopStrideFlag = "-d=logosloopstride=4096"
 
 func logosApplyLoopStride() {
-	if !cfg.Logos || cfg.Goarch != "wasm" {
+	if !settings.WasmProfileRequested(cfg.Logos, cfg.Goarch) {
 		return
+	}
+	if !cfg.Logos {
+		cfg.RefreshLogosPreemptible()
 	}
 	if cfg.Experiment == nil || !cfg.Experiment.PreemptibleLoops {
 		return

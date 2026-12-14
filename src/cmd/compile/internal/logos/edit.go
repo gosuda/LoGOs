@@ -37,16 +37,6 @@ type splice struct {
 	host       *cfHost
 }
 
-func lineStarts(src []byte) []int {
-	starts := []int{0}
-	for i, c := range src {
-		if c == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
-}
-
 func offsetOf(starts []int, size int, pos syntax.Pos) (int, error) {
 	return lineColOffset(starts, size, int(pos.Line()), int(pos.Col()))
 }
@@ -93,7 +83,7 @@ func ApplyEdits(src []byte, base *syntax.PosBase, edits []Edit) ([]byte, error) 
 
 func ApplyEditsSegments(src []byte, base *syntax.PosBase, edits []Edit) ([]byte, []editmap.EditSpan, []editmap.Segment, error) {
 	want := base.Pos().FileBase()
-	starts := lineStarts(src)
+	starts := editmap.LineStarts(src)
 	splices := make([]splice, len(edits))
 	for i, e := range edits {
 		s, err := resolve(src, starts, want, e)
@@ -499,7 +489,7 @@ func applyChunks(src otext, splices []splice) (otext, error) {
 }
 
 func editsOf(src []byte, base *syntax.PosBase, splices []splice) []Edit {
-	starts := lineStarts(src)
+	starts := editmap.LineStarts(src)
 	posAt := func(off int) syntax.Pos {
 		line := sort.SearchInts(starts, off+1) - 1
 		return syntax.MakePos(base, uint(line+1), uint(off-starts[line]+1))

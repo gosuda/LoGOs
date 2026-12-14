@@ -7,6 +7,8 @@ package logos
 import (
 	"sort"
 	"unicode/utf16"
+
+	"cmd/internal/logos/editmap"
 )
 
 type lineIndex struct {
@@ -15,7 +17,7 @@ type lineIndex struct {
 }
 
 func newLineIndex(src []byte) lineIndex {
-	return lineIndex{src: src, starts: lineStarts(src)}
+	return lineIndex{src: src, starts: editmap.LineStarts(src)}
 }
 
 func (x lineIndex) offsetOf(line, col int) (int, bool) {

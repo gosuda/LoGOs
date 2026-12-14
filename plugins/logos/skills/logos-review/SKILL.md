@@ -37,7 +37,7 @@ Proven by the M2 run fixtures (`test/logos/run/union_basic.lgo`, `test/logos/run
 7. Unions: every union in a value position is closed (finite members, no `~` terms, no `comparable`); conversions, assertions, and case types name member types only; every member has each method the union declares; constants compared against a union convert to their default type first. Findings: `correctness::open_union_value`, `correctness::union_nonmember`, `correctness::union_member_method`.
 8. Exhaustiveness: a type switch without `default` covers every member in declaration order and `nil`; a case naming a sub-union covers its members. A value switch expression has a `default` arm. Finding: `correctness::nonexhaustive_switch`, `correctness::switch_expr_needs_default`.
 9. Switch-expression arms: all arms share one type (a typed arm fixes it; all-untyped arms fold by default type; `*T` plus `nil` gives `*T`). Finding: `correctness::switch_arm_mismatch`.
-10. Inline assertions: each `type S struct : I` list names interfaces that `*S` implements; a struct reaches a property interface only through this list. Finding: `correctness::assertion_failed`.
+10. Inline assertions: each `type S struct : I` list names interfaces that `*S` implements; a struct reaches a property interface only through this list, unless promoted embedded accessor methods supply every property. Finding: `correctness::assertion_failed`.
 
 ## Checklist (M3)
 
@@ -50,9 +50,9 @@ Proven by the M3 run fixtures (`test/logos/run/option_basic.lgo`, `option_chain.
 
 ## Checklist (M4)
 
-Proven by `test/logos/run/properties.lgo`, `src/internal/types/testdata/logos/property_iface.lgo`, `src/cmd/go/testdata/script/logos_interop_prop.txt`.
+Proven by `test/logos/run/properties.lgo`, `test/logos/run/property_promoted.lgo`, `src/internal/types/testdata/logos/property_iface.lgo`, `src/internal/types/testdata/logos/property_promoted.lgo`, `src/cmd/go/testdata/script/logos_interop_prop.txt`.
 
-15. Properties: every struct that meets a property interface declares it with `: I`; each property has a field or method source in the declaring package; mutable properties cross the interface as pointers. Findings: `correctness::property_requires_conformance`, `correctness::property_unsatisfied`, `correctness::property_needs_pointer`.
+15. Properties: every struct that meets a property interface declares it with `: I`, unless promoted accessors from an embedded property interface or an embedded type with accessors supply every property; a plain or mixed source still needs `: I`. Each property that promotion does not supply has a field or method source in the declaring package; mutable properties, promoted ones included, cross the interface as pointers. Findings: `correctness::property_requires_conformance`, `correctness::property_unsatisfied`, `correctness::property_needs_pointer`.
 16. Property conflicts and addresses: one property name has one type across the assert list; no `&iface.Prop`. Findings: `correctness::property_conflict`, `correctness::property_address`. No declared method starts with `Logos_`. Finding: `correctness::reserved_identifier`.
 
 ## Checklist (M5)

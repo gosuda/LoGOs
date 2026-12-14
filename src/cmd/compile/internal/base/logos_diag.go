@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 
+	"cmd/internal/logos/editmap"
 	"cmd/internal/src"
 )
 
@@ -223,11 +224,5 @@ func readLineStarts(name string) []int {
 	if err != nil {
 		return nil
 	}
-	starts := []int{0}
-	for i, b := range data {
-		if b == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
+	return editmap.LineStarts(data)
 }

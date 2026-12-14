@@ -27,6 +27,7 @@ import (
 	"cmd/go/internal/load"
 	"cmd/go/internal/modload"
 	"cmd/go/internal/work"
+	"cmd/internal/logos/editmap"
 )
 
 var CmdNext = &base.Command{
@@ -580,7 +581,7 @@ func dedupEdits(edits []wireEdit) []wireEdit {
 }
 
 func checkSpans(rel string, data []byte, edits []wireEdit) {
-	starts := lineStartsOf(data)
+	starts := editmap.LineStarts(data)
 	last := 0
 	for _, e := range edits {
 		start := offsetOf(starts, len(data), e.StartLine, e.StartCol)
@@ -838,7 +839,7 @@ func applyEdits(data []byte, edits []wireEdit) []byte {
 	if len(edits) == 0 {
 		return data
 	}
-	starts := lineStartsOf(data)
+	starts := editmap.LineStarts(data)
 	size := len(data)
 	for _, e := range edits {
 		start := offsetOf(starts, len(data), e.StartLine, e.StartCol)
@@ -855,16 +856,6 @@ func applyEdits(data []byte, edits []wireEdit) []byte {
 		last = end
 	}
 	return append(out, data[last:]...)
-}
-
-func lineStartsOf(data []byte) []int {
-	starts := []int{0}
-	for i, c := range data {
-		if c == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
 }
 
 func offsetOf(starts []int, size, line, col int) int {

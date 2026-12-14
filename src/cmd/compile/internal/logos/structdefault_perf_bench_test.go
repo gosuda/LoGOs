@@ -13,6 +13,7 @@ import (
 	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 func defaultBenchFile(b *testing.B, filename, source string) fileLower {
@@ -23,7 +24,7 @@ func defaultBenchFile(b *testing.B, filename, source string) fileLower {
 	if err != nil {
 		b.Fatal(err)
 	}
-	return fileLower{file: file, base: base, src: src, srcMap: origBuf(src), orig: len(src), start: lineStarts(src)}
+	return fileLower{file: file, base: base, src: src, srcMap: origBuf(src), orig: len(src), start: editmap.LineStarts(src)}
 }
 
 func defaultBenchPackage(b *testing.B, files []*syntax.File, importer types2.Importer) packageLower {

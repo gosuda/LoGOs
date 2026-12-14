@@ -13,6 +13,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 const covSliceDecls = `
@@ -108,7 +109,7 @@ func covLower(t *testing.T, file *syntax.File, data []byte, pkg *types2.Package,
 		file:  file,
 		src:   data,
 		base:  file.Pos().FileBase(),
-		start: lineStarts(data),
+		start: editmap.LineStarts(data),
 	}
 	fl.lowerConstSlices()
 	out, err := applySplices(data, slices.Clone(fl.splices))

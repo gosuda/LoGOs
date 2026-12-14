@@ -58,3 +58,42 @@ func TestGroupStageClosePanicPropagatesAfterJoinOnEveryEntry(t *testing.T) {
 		}
 	})
 }
+
+func TestGroupStageWorkerClosePanicDuringEarlyStop(t *testing.T) {
+	eachEntry[*panicCloser, CloseResult[*panicCloser]](t, func(t *testing.T, run entryFunc[*panicCloser]) {
+		var log closeLog
+		started := make(chan struct{}, 2)
+		hold := make(chan struct{})
+		seq := run(t.Context(), 3, 3, func(ctx context.Context, i int) (*panicCloser, bool, error) {
+			r := &panicCloser{id: i, log: &log}
+			if i == 0 {
+				<-started
+				<-started
+				return r, true, nil
+			}
+			started <- struct{}{}
+			<-ctx.Done()
+			if i == 2 {
+				defer GroupStageClose(func() { _ = r.Close() })
+				panic("predicate")
+			}
+			<-hold
+			return r, true, nil
+		})
+		c := startStage(seq, func(*panicCloser) bool { return false })
+		synctest.Wait()
+		if closed := log.snapshot(); !slices.Equal(closed, []int{2}) {
+			t.Fatalf("closed before join = %v, want [2]", closed)
+		}
+		select {
+		case <-c:
+			t.Fatal("stage returned while a sibling was running")
+		default:
+		}
+		close(hold)
+		d := finished(t, c)
+		if d.pan != "close boom" || !slices.Equal(log.snapshot(), []int{2, 1}) {
+			t.Fatalf("panic = %v, err = %v, closed = %v, want close boom and [2 1]", d.pan, d.err, log.snapshot())
+		}
+	})
+}

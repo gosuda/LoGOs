@@ -6,9 +6,11 @@ package work
 
 import (
 	"internal/buildcfg"
+	"slices"
 	"testing"
 
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/logos/settings"
 )
 
 func withStrideState(t *testing.T, logos bool, goarch string, exp *buildcfg.ExperimentFlags) {
@@ -80,5 +82,27 @@ func TestLogosApplyLoopStrideNilExperiment(t *testing.T) {
 	logosApplyLoopStride()
 	if len(forcedGcflags) != 0 {
 		t.Fatalf("nil experiment: forcedGcflags=%q, want none", forcedGcflags)
+	}
+}
+
+func TestLogosApplyLoopStridePlainGoExplicitWasmFeatures(t *testing.T) {
+	if startup := cfg.LogosStartupEnv().GOEXPERIMENT; startup != "" {
+		t.Skipf("startup GOEXPERIMENT=%q decides the user opt-out", startup)
+	}
+	withStrideState(t, false, "wasm", strideExperiment(t, "wasm", ""))
+	oldGoos, oldRaw, oldClean, oldErr := cfg.Goos, cfg.RawGOEXPERIMENT, cfg.CleanGOEXPERIMENT, cfg.ExperimentErr
+	oldTags, oldSettings := slices.Clone(cfg.BuildContext.ToolTags), settings.Current()
+	t.Cleanup(func() {
+		cfg.Goos, cfg.RawGOEXPERIMENT, cfg.CleanGOEXPERIMENT, cfg.ExperimentErr = oldGoos, oldRaw, oldClean, oldErr
+		cfg.BuildContext.ToolTags = oldTags
+		settings.SetCurrent(oldSettings)
+	})
+	t.Setenv("GOEXPERIMENT", "")
+	cfg.Goos, cfg.RawGOEXPERIMENT, cfg.ExperimentErr = "js", "", nil
+	settings.SetCurrent(&settings.Settings{WasmFeatures: "stack-switching"})
+	logosApplyLoopStride()
+	if !cfg.Experiment.PreemptibleLoops || countStrideFlags() != 1 {
+		t.Fatalf("plain go wasm --wasm-features: PreemptibleLoops=%v forcedGcflags=%q, want the experiment on and the stride default once",
+			cfg.Experiment.PreemptibleLoops, forcedGcflags)
 	}
 }

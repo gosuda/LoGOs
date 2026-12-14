@@ -113,6 +113,7 @@ type spreadBuilder struct {
 	c         *syntax.CompositeLit
 	pos       syntax.Pos
 	vSpelling string
+	elided    string
 	infos     []types2.LogosSpread
 	tw        *twin
 	native    []syntax.Stmt
@@ -129,7 +130,27 @@ func (fl *fileLower) spreadAddrComposite(c *syntax.CompositeLit) syntax.Expr {
 
 func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.Expr {
 	b := fl.spreadOpen(c)
-	b.body()
+	missing, site := fl.missingDefaults(c, false)
+	var helper, producer string
+	if c.Type == nil || site.private {
+		typ := fl.pkg.info.TypeOf(c)
+		if ptr, ok := ctDefaultBase(typ).Underlying().(*types2.Pointer); c.Type == nil && ok {
+			addr = true
+			typ = ptr.Elem()
+		}
+		if site.private {
+			helper, producer = fl.privateDefaultHelper(&site, ctDefaultBase(typ))
+		}
+		b.elided = site.elementType
+		if c.Type == nil && b.elided == "" {
+			text, ok := fl.spellLowered(typ)
+			if !ok {
+				base.Fatalf("logos: cannot spell spread literal type %s", typ)
+			}
+			b.elided = text
+		}
+	}
+	b.body(missing, helper, producer)
 	ret := func() syntax.Expr {
 		v := nameOf(b.pos, b.vSpelling)
 		if addr {
@@ -183,11 +204,7 @@ func (fl *fileLower) spreadOpen(c *syntax.CompositeLit) *spreadBuilder {
 func (b *spreadBuilder) typeText() otext {
 	c := b.c
 	if c.Type == nil {
-		text, ok := b.fl.spellType(b.fl.pkg.info.TypeOf(c))
-		if !ok {
-			base.Fatalf("logos: cannot spell spread literal type %s", b.fl.pkg.info.TypeOf(c))
-		}
-		return gen(text)
+		return gen(b.elided)
 	}
 	return b.fl.textOf(span{start: b.fl.off(syntax.StartPos(c.Type)), end: b.fl.exprEndOf(c.Type)})
 }
@@ -195,30 +212,15 @@ func (b *spreadBuilder) typeText() otext {
 func (b *spreadBuilder) nativeType() syntax.Expr {
 	c := b.c
 	if c.Type == nil {
-		text, ok := b.fl.spellType(b.fl.pkg.info.TypeOf(c))
-		if !ok {
-			base.Fatalf("logos: cannot spell spread literal type %s", b.fl.pkg.info.TypeOf(c))
-		}
-		reparsed, ok := reparseType(text)
-		if !ok {
-			base.Fatalf("logos: cannot reparse spread literal type %s", text)
-		}
-		syntax.Inspect(reparsed, func(n syntax.Node) bool {
-			if n != nil {
-				n.SetPos(b.pos)
-			}
-			return true
-		})
-		return reparsed
+		return mustTypeExprAt(b.elided, b.pos)
 	}
 	return cloneType(c.Type, b.pos)
 }
 
-func (b *spreadBuilder) body() {
+func (b *spreadBuilder) body(missing []structDefault, helper, producer string) {
 	c := b.c
 	pos := b.pos
 	v := func() *syntax.Name { return nameOf(pos, b.vSpelling) }
-	missing, site := b.fl.missingDefaults(c, false)
 	defaults, defaultText := b.fl.structDefaultFields(pos, missing)
 	b.native = append(b.native, defineOf(pos,
 		[]syntax.Expr{v()},
@@ -228,8 +230,8 @@ func (b *spreadBuilder) body() {
 	b.text = append(b.text, defineOf(pos,
 		[]syntax.Expr{v()},
 		[]syntax.Expr{b.tw.mark(pos, cat(b.typeText(), gen("{"+defaultText+"}")))}))
-	if site.private {
-		b.privateDefaults(&site)
+	if helper != "" {
+		b.privateDefaults(helper, producer)
 	}
 	spreads := 0
 	for _, el := range c.ElemList {
@@ -260,13 +262,8 @@ func (b *spreadBuilder) body() {
 // value, before any spread copy or keyed element: the helper writes only
 // unexported fields of another package, which neither can supply, so every
 // explicit value still lands after it and each default runs once.
-func (b *spreadBuilder) privateDefaults(site *defaultSite) {
+func (b *spreadBuilder) privateDefaults(helper, producer string) {
 	pos := b.pos
-	elem, _ := ctLiteralType(b.c, b.fl.pkg.info.TypeOf(b.c))
-	helper, producer := b.fl.privateDefaultHelper(site, elem)
-	if helper == "" {
-		return
-	}
 	arg := "&" + b.vSpelling
 	if producer != "" {
 		arg = "(*" + producer + ")(" + arg + ")"

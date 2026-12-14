@@ -13,6 +13,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 func TestUnionDefaultSurvivesDroppedFinalCase(t *testing.T) {
@@ -33,7 +34,7 @@ func TestUnionDefaultSurvivesDroppedFinalCase(t *testing.T) {
 	data := []byte(src)
 	fl := &fileLower{
 		pkg: &packageLower{info: info}, src: data, srcMap: origBuf(data),
-		orig: len(data), start: lineStarts(data), base: posBase, baseName: "dropped.lgo",
+		orig: len(data), start: editmap.LineStarts(data), base: posBase, baseName: "dropped.lgo",
 	}
 	fl.expandSwitchStmt(sw, sw.Tag.(*syntax.TypeSwitchGuard))
 	out, err := ApplyEdits(data, posBase, editsOf(data, posBase, fl.splices))
