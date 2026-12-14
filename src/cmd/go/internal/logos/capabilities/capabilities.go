@@ -174,7 +174,7 @@ func FormatViolation(v Violation) string {
 }
 
 func FormatWarning(v Violation) string {
-	return "go: warning: " + FormatViolation(v)
+	return "logos: warning: " + FormatViolation(v)
 }
 
 // jsonRecord mirrors the Sec 14 diagnostics schema emitted by
