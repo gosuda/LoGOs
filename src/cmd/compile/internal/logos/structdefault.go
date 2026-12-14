@@ -216,17 +216,6 @@ func (fl *fileLower) zeroLitSpell(lit *syntax.CompositeLit, addr bool) string {
 	return "*new(" + spell + ")"
 }
 
-// renderDefault renders a field default expression, respelling a literal the
-// checker admitted as a zero value to its *new(T) form so generated factory
-// and fill text never carries a bare T{} to the noder.
-func (fl *fileLower) renderDefault(e syntax.Expr) string {
-	lit, ok := e.(*syntax.CompositeLit)
-	if !ok || !fl.pkg.info.LogosZeroLit[lit] {
-		return renderExpr(e)
-	}
-	return fl.zeroLitSpell(lit, false)
-}
-
 // typeSpell renders a checked type with the file's import qualification, for
 // emitted code that must name it.
 func (fl *fileLower) typeSpell(typ types2.Type) string {
@@ -373,7 +362,7 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		f.Type = fd.Type
 		if !stripped[fd] {
 			stripped[fd] = true
-			typeEnd := fl.exprEndNested(fl.off(syntax.StartPos(fd.Type)))
+			typeEnd := fl.off(fd.Pos())
 			end := fl.fieldDefaultEnd(st, i, fd, typeEnd)
 			// The default's source span is gone: an edit recorded inside
 			// it — the respell of a marked zero literal like `= int{}` —
@@ -397,7 +386,10 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if tparams == "" && len(td.TParamList) != 0 {
 			tparams = declTypeParams(td)
 		}
-		body := tparams + "() " + renderExpr(fd.Type) + " {\n\treturn " + fl.renderDefault(fd.Default) + "\n}\n"
+		target := fl.pkg.info.TypeOf(fd.Type)
+		result := fl.defaultTypeText(target, syntax.Pos{})
+		value := fl.renderDefault(fd.Default, target, defaultBinding{})
+		body := tparams + "() " + result + " {\n\treturn " + value + "\n}\n"
 		fl.addGeneratedDecls(fd.Pos(), "func "+fname+body)
 		if fl.pkg.defaultShadowed(fname) {
 			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
@@ -697,7 +689,8 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 			if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
 				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, source.named.TypeArgs())
 			} else {
-				sd.text = fl.boundDefault(lit.Pos(), d.Default, source.named)
+				field := ctDefaultField(st, d.Field)
+				sd.text = fl.renderDefault(d.Default, field.Type(), defaultBinding{pos: lit.Pos(), owner: source.named})
 			}
 		}
 		out = append(out, sd)

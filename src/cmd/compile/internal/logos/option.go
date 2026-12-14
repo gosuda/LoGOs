@@ -769,9 +769,11 @@ func (fl *fileLower) selectAccess(e *syntax.OptSelectExpr, native syntax.Expr, s
 // package an owned request declares into: that package names its own
 // objects bare and every other package through the owned file's imports.
 // The copy form is LoGOs source for a const for copy of the file.
+// A known pos binds names at the use site of an inline field default.
 type typeSpelling struct {
 	copy  bool
 	owner *types2.Package
+	pos   syntax.Pos
 }
 
 var (
@@ -802,6 +804,19 @@ func (fl *fileLower) spellLowered(t types2.Type) (string, bool) {
 func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, bool) {
 	if t == nil {
 		return "", false
+	}
+	if spelling.pos.IsKnown() {
+		switch t.(type) {
+		case *types2.Named, *types2.Alias, *types2.Basic, *types2.TypeParam:
+			if inst, ok := t.(interface {
+				Obj() *types2.TypeName
+				TypeArgs() *types2.TypeList
+			}); ok && inst.TypeArgs().Len() != 0 {
+				return fl.spellInstance(inst.Obj(), inst.TypeArgs(), spelling)
+			}
+			_, text, ok := fl.unionCaseType(t, spelling.pos)
+			return text, ok
+		}
 	}
 	shape := t
 	if !spelling.copy {
@@ -923,11 +938,19 @@ func (fl *fileLower) spellInstance(name *types2.TypeName, args *types2.TypeList,
 		return "", false
 	}
 	var b strings.Builder
-	if pkg := name.Pkg(); pkg != nil && pkg != self {
+	head := name.Name()
+	if pos := spelling.pos; pos.IsKnown() {
+		scope := fl.sortedScopeAt(pos)
+		if pkg := name.Pkg(); pkg != nil && pkg.Path() != self.Path() {
+			head = fl.caseTypeQualifierAt(pkg, scope, pos) + "." + head
+		} else if scope == nil || scope.LookupParent(head, pos) != types2.Object(name) {
+			head = fl.captureCaseTypeName(caseAliasTarget{obj: name})
+		}
+	} else if pkg := name.Pkg(); pkg != nil && pkg != self {
 		b.WriteString(fl.spellingQualifier(spelling, pkg))
 		b.WriteByte('.')
 	}
-	b.WriteString(name.Name())
+	b.WriteString(head)
 	b.WriteByte('[')
 	for i := range args.Len() {
 		if i > 0 {
@@ -3250,21 +3273,7 @@ func (w ctWalker) ctOptionTarget(parent syntax.Node, child syntax.Expr, index in
 		if ptr, ok := t.Underlying().(*types2.Pointer); ok {
 			t = ptr.Elem()
 		}
-		switch u := optElemBase(t).Underlying().(type) {
-		case *types2.Struct:
-			if kv, ok := syntax.Unparen(child).(*syntax.KeyValueExpr); ok {
-				return structFieldType(u, kv.Key)
-			}
-			if index < u.NumFields() {
-				return u.Field(index).Type()
-			}
-		case *types2.Map:
-			return u.Elem()
-		case *types2.Slice:
-			return u.Elem()
-		case *types2.Array:
-			return u.Elem()
-		}
+		return compositeValueType(optElemBase(t).Underlying(), child, index)
 	case *syntax.IndexExpr:
 		return w.ctOptionIndexKey(p)
 	case *syntax.SendStmt:
@@ -3273,6 +3282,25 @@ func (w ctWalker) ctOptionTarget(parent syntax.Node, child syntax.Expr, index in
 				return ch.Elem()
 			}
 		}
+	}
+	return nil
+}
+
+func compositeValueType(underlying types2.Type, child syntax.Expr, index int) types2.Type {
+	switch u := underlying.(type) {
+	case *types2.Struct:
+		if kv, ok := syntax.Unparen(child).(*syntax.KeyValueExpr); ok {
+			return structFieldType(u, kv.Key)
+		}
+		if index < u.NumFields() {
+			return u.Field(index).Type()
+		}
+	case *types2.Map:
+		return u.Elem()
+	case *types2.Slice:
+		return u.Elem()
+	case *types2.Array:
+		return u.Elem()
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ package facts
 import (
 	"go/token"
 	"strconv"
+	"strings"
 
 	"cmd/compile/internal/types2"
 )
@@ -16,6 +17,18 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		return
 	}
 	plan := FactoryNamePlan(info, pkg)
+	// A generated factory has no checked declaration for writeOpts to
+	// visit. Restore its result with the same option paths as its field.
+	for _, opt := range f.Opts {
+		head, _, _ := strings.Cut(opt.Path, ".")
+		field, ok := strings.CutPrefix(head, "F")
+		if !ok {
+			continue
+		}
+		if name := plan[opt.Object+"."+field]; name != "" {
+			f.Opts = appendUnique(f.Opts, PathFact{Object: name, Path: "R0" + opt.Path[len(head):]})
+		}
+	}
 	var seen map[DefaultFact]struct{}
 	add := func(d DefaultFact) {
 		if seen == nil {

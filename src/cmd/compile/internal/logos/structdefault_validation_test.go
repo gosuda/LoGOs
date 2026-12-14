@@ -51,6 +51,46 @@ func main() {
 	}
 }
 
+func TestStructDefaultOption(t *testing.T) {
+	const src = `package main
+import "encoding/json"
+
+type S struct { F int32? = 7 }
+type Payload struct { N int32? }
+type Optional struct {
+	Item Payload? = Payload{N: 11}
+	Zero int32? = 0
+	Values [](int32?) = [](int32?){19}
+	Nested (int32?)? = 23
+}
+
+func main() {
+	s := S{}
+	explicit := &S{F: 0}
+	absent := S{F: nil}
+	println(s.F ?? -1, explicit.F ?? -1, absent.F ?? -1)
+
+	const n = 13
+	type Local struct { F int32? = n }
+	{
+		const n = 3
+		local := Local{}
+		println(local.F ?? -1)
+	}
+
+	o := Optional{}
+	var none int32?
+	inner := o.Nested ?? none
+	println(o.Item?.N ?? -1, o.Zero ?? -1, o.Values[0] ?? -1, inner ?? -1)
+	for _, doc := range []string{"{}", "{\"F\":9}", "{\"F\":null}"} {
+		if err := json.Unmarshal([]byte(doc), &s); err != nil { panic(err) }
+		println(s.F ?? -1)
+	}
+}
+`
+	runStructDefaultLowerings(t, src, "7 0 -1\n13\n11 0 19 23\n-1\n9\n-1\n")
+}
+
 func TestStructDefaultRejectsInvalidDeclaration(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -61,6 +101,8 @@ func TestStructDefaultRejectsInvalidDeclaration(t *testing.T) {
 		{"byte minimum", "Value uint8 = 0", ""},
 		{"byte maximum", "Value uint8 = 255", ""},
 		{"byte above maximum", "Value uint8 = 256", "overflows"},
+		{"option overflow", "Value int32? = 1 << 31", "cannot use"},
+		{"wrong option type", `Value int32? = "bad"`, "cannot use"},
 		{"wrong scalar type", `Value int = "bad"`, "cannot use"},
 		{"wrong composite type", `Value []int = []string{"bad"}`, "cannot use"},
 		{"dynamic map key", `Value map[int]int = map[int]int{key(): 1}`, "default_not_constant"},

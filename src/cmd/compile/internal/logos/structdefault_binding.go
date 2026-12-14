@@ -17,51 +17,74 @@ import (
 	"cmd/compile/internal/types2"
 )
 
-func (fl *fileLower) boundDefault(pos syntax.Pos, expr syntax.Expr, owner *types2.Named) string {
+type defaultBinding struct {
+	pos   syntax.Pos
+	owner *types2.Named
+}
+
+// A factory can use the declaration's names. An inline default must bind
+// constants and types from the declaration at the literal's position.
+func (fl *fileLower) renderDefault(expr syntax.Expr, target types2.Type, bind defaultBinding) string {
 	expr = syntax.Unparen(expr)
 	info := fl.pkg.info
 	typ, value := ctDefaultValue(info, expr)
 	if typ == nil {
 		return renderExpr(expr)
 	}
-	if owner != nil {
-		typ = types2.LogosCtSubstituteNamed(typ, owner, info.LogosContext)
+	if bind.owner != nil {
+		typ = types2.LogosCtSubstituteNamed(typ, bind.owner, info.LogosContext)
+	}
+	if wrap, _ := fl.needsWrap(expr, typ, target); wrap {
+		inner := fl.renderDefault(expr, fl.asOption(target).Elem, bind)
+		return fl.defaultTypeText(target, bind.pos) + "{Value: " + inner + ", Present: 0 == 0}"
 	}
 	if value != nil {
-		text := renderExpr(constExactExpr(pos, value))
+		if !bind.pos.IsKnown() {
+			return renderExpr(expr)
+		}
+		text := renderExpr(constExactExpr(bind.pos, value))
 		if basic, ok := typ.(*types2.Basic); ok && basic.Info()&types2.IsUntyped != 0 {
 			if basic.Kind() == types2.UntypedRune {
 				return "('\\x00' + " + text + ")"
 			}
 			return text
 		}
-		return "(" + fl.defaultTypeText(typ, pos) + ")(" + text + ")"
+		return "(" + fl.defaultTypeText(typ, bind.pos) + ")(" + text + ")"
 	}
 	lit, ok := expr.(*syntax.CompositeLit)
 	if !ok {
 		return renderExpr(expr)
 	}
 	if info.LogosZeroLit[lit] {
-		return "([1](" + fl.defaultTypeText(typ, pos) + "){})[0]"
+		if !bind.pos.IsKnown() {
+			return fl.zeroLitSpell(lit, false)
+		}
+		return "([1](" + fl.defaultTypeText(typ, bind.pos) + "){})[0]"
 	}
 	elem, _ := ctLiteralType(lit, typ)
-	_, structLiteral := elem.Underlying().(*types2.Struct)
+	u := elem.Underlying()
+	_, structLiteral := u.(*types2.Struct)
+	var keyType types2.Type
+	if m, ok := u.(*types2.Map); ok {
+		keyType = m.Key()
+	}
 	var out strings.Builder
 	if lit.Type != nil {
-		out.WriteString(fl.defaultTypeText(typ, pos))
+		out.WriteString(fl.defaultTypeText(typ, bind.pos))
 	}
 	out.WriteByte('{')
-	for _, e := range lit.ElemList {
+	for i, e := range lit.ElemList {
+		target := compositeValueType(u, e, i)
 		if pair, ok := syntax.Unparen(e).(*syntax.KeyValueExpr); ok {
 			if structLiteral {
 				out.WriteString(renderExpr(pair.Key))
 			} else {
-				out.WriteString(fl.boundDefault(pos, pair.Key, owner))
+				out.WriteString(fl.renderDefault(pair.Key, keyType, bind))
 			}
 			out.WriteString(": ")
 			e = pair.Value
 		}
-		out.WriteString(fl.boundDefault(pos, e, owner))
+		out.WriteString(fl.renderDefault(e, target, bind))
 		out.WriteString(", ")
 	}
 	out.WriteByte('}')
@@ -69,6 +92,12 @@ func (fl *fileLower) boundDefault(pos syntax.Pos, expr syntax.Expr, owner *types
 }
 
 func (fl *fileLower) defaultTypeText(typ types2.Type, pos syntax.Pos) string {
+	scan := inferredOptionScan{seen: make(map[types2.Type]struct{})}
+	if !pos.IsKnown() || scan.hasOption(typ) {
+		if text, ok := fl.spellTypeAs(typ, typeSpelling{pos: pos}); ok {
+			return text
+		}
+	}
 	if _, text, ok := fl.unionCaseType(typ, pos); ok {
 		return text
 	}
@@ -155,7 +184,9 @@ func factDefaultFactory(named *types2.Named, d facts.DefaultFact) (*types2.Named
 
 func generatedDefaultFunc(pkg *types2.Package, name string) *types2.Func {
 	fn, ok := pkg.Scope().Lookup(name).(*types2.Func)
-	if !ok || fn.Pkg() != pkg || !fn.Exported() || !fn.Pos().IsKnown() {
+	// Imports with qualifier overlays reuse unaffected functions from the
+	// original scope, so the package pointers need not match.
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != pkg.Path() || !fn.Exported() || !fn.Pos().IsKnown() {
 		return nil
 	}
 	if results := fn.Signature().Results(); results.Len() != 1 || results.At(0).Pos() != fn.Pos() {
@@ -179,7 +210,7 @@ func (fl *fileLower) checkedDefaultField(pos syntax.Pos, st *types2.Struct, name
 	}
 	field := ctDefaultField(st, name)
 	if field == nil || owner == nil || (state.elements[st].owner != owner && !types2.Identical(owner.Underlying(), st)) ||
-		factory == nil || factory.Pkg() != owner.Obj().Pkg() || !factory.Exported() {
+		factory == nil || owner.Obj().Pkg().Scope().Lookup(factory.Name()) != factory || !factory.Exported() {
 		base.Errorf("%s: logos: invalid field default factory metadata for %s", pos.String(), name)
 		return nil
 	}
