@@ -1051,6 +1051,99 @@ func TestCheckClonePidfdProber(t *testing.T) {
 		}
 	})
 
+	t.Run("drain_failed_wait_then_direct_retry_clears_exact_pid", func(t *testing.T) {
+		requireClonePidfdReapable(t)
+
+		var prober syscall.ClonePidfdProber
+		var pids []int
+		cloneCalls := 0
+		cloneFn := func(pidfd *int32) (uintptr, syscall.Errno) {
+			cloneCalls++
+			pid, errno := syscall.DoCheckClonePidfd(pidfd)
+			if errno == 0 {
+				pids = append(pids, int(pid))
+			}
+			return pid, errno
+		}
+
+		// Ensure we never leak the real child if assertions fail.
+		defer func() {
+			for _, pid := range pids {
+				_ = syscall.Wait4CloneChild(pid)
+			}
+		}()
+
+		// Set up an unresolved child: waitid and wait4 both fail.
+		if err := prober.CheckWith(
+			cloneFn,
+			func(int32) syscall.Errno { return syscall.EAGAIN },
+			func(int) error { return syscall.EAGAIN },
+			syscall.Close,
+		); err != syscall.EAGAIN {
+			t.Fatalf("setup CheckWith: got %v, want EAGAIN", err)
+		}
+		if cloneCalls != 1 || len(pids) != 1 {
+			t.Fatalf("setup: cloneCalls=%d len(pids)=%d, want 1", cloneCalls, len(pids))
+		}
+		if got := prober.UnresolvedPID(); got != pids[0] {
+			t.Fatalf("setup: unresolvedPID=%d, want %d", got, pids[0])
+		}
+
+		// DrainWith with a failing wait4 must retry exactly the
+		// unresolved pid (single call), leave it unresolved, and
+		// not clone again.
+		var drainPIDs []int
+		err := prober.DrainWith(func(pid int) error {
+			drainPIDs = append(drainPIDs, pid)
+			return syscall.EAGAIN
+		})
+		if err != syscall.EAGAIN {
+			t.Fatalf("DrainWith failing wait4: got %v, want EAGAIN", err)
+		}
+		if len(drainPIDs) != 1 || drainPIDs[0] != pids[0] {
+			t.Fatalf("DrainWith failing wait4: recorded pids=%v, want [%d]", drainPIDs, pids[0])
+		}
+		if got := prober.UnresolvedPID(); got != pids[0] {
+			t.Fatalf("after failed drain: unresolvedPID=%d, want %d", got, pids[0])
+		}
+		if cloneCalls != 1 {
+			t.Fatalf("failed drain cloned again: cloneCalls=%d, want 1", cloneCalls)
+		}
+
+		// DrainWith with a working wait4 must directly retry exactly
+		// the unresolved pid, clear it, and not clone again.
+		drainPIDs = nil
+		err = prober.DrainWith(func(pid int) error {
+			drainPIDs = append(drainPIDs, pid)
+			return syscall.Wait4CloneChild(pid)
+		})
+		if err != nil {
+			t.Fatalf("DrainWith wait4 recovery: got %v, want nil", err)
+		}
+		if len(drainPIDs) != 1 || drainPIDs[0] != pids[0] {
+			t.Fatalf("DrainWith recovery: recorded pids=%v, want [%d]", drainPIDs, pids[0])
+		}
+		if got := prober.UnresolvedPID(); got != 0 {
+			t.Fatalf("after successful drain: unresolvedPID=%d, want 0", got)
+		}
+		if cloneCalls != 1 {
+			t.Fatalf("successful drain cloned again: cloneCalls=%d, want 1 (direct retry, no clone)", cloneCalls)
+		}
+		assertReapedByKernel(t, pids[0])
+
+		// DrainWith with nothing pending is a no-op.
+		err = prober.DrainWith(func(int) error {
+			t.Fatal("unexpected wait4 in DrainWith with nothing pending")
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("DrainWith nothing pending: got %v, want nil", err)
+		}
+		if cloneCalls != 1 {
+			t.Fatalf("no-op drain cloned: cloneCalls=%d, want 1", cloneCalls)
+		}
+	})
+
 	t.Run("reaps_child_on_waitid_failure", func(t *testing.T) {
 		requireClonePidfdReapable(t)
 

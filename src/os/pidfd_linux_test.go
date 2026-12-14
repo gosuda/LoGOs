@@ -568,42 +568,139 @@ func TestPidfdCacheStateMachine(t *testing.T) {
 		for _, terminal := range terminals {
 			var cache os.PidfdCache
 			calls := 0
-			reports := 0
+			drains := 0
+			var drainErr error
 			var pending atomic.Bool
 			probe := func() error {
 				calls++
-				if pending.Swap(false) {
-					reports++
-				}
 				return terminal
 			}
+			drain := func() error {
+				drains++
+				if drainErr != nil {
+					return drainErr
+				}
+				pending.Store(false)
+				return nil
+			}
+			cache.SetPendingReapCallbacks(pending.Load, drain)
 			if got := cache.Check(probe); got != terminal || calls != 1 {
 				t.Fatalf("terminal %v: initial Check = %v calls=%d, want %v calls=1", terminal, got, calls, terminal)
 			}
 
 			pending.Store(true)
-			cache.SetPendingReap(pending.Load)
 
-			if got := cache.Check(probe); got != terminal || calls != 2 {
-				t.Fatalf("terminal %v: pending-reap Check = %v calls=%d reports=%d, want %v calls=2", terminal, got, calls, reports, terminal)
+			if got := cache.Check(probe); got != terminal || calls != 1 || drains != 1 {
+				t.Fatalf("terminal %v: pending-reap Check = %v calls=%d drains=%d, want %v calls=1 drains=1", terminal, got, calls, drains, terminal)
 			}
-			if reports == 0 {
-				t.Fatalf("terminal %v: pending reap was never reported, calls=%d", terminal, calls)
+			if pending.Load() {
+				t.Fatalf("terminal %v: pending reap was not cleared, calls=%d drains=%d", terminal, calls, drains)
 			}
-			if got := cache.Check(probe); got != terminal || calls != 2 {
-				t.Fatalf("terminal %v: drained Check = %v calls=%d reports=%d, want %v calls=2", terminal, got, calls, reports, terminal)
+			if got := cache.Check(probe); got != terminal || calls != 1 || drains != 1 {
+				t.Fatalf("terminal %v: drained Check = %v calls=%d drains=%d, want %v calls=1 drains=1", terminal, got, calls, drains, terminal)
 			}
-			// A transient error from the drain probe must not dislodge the
-			// cached result.
+			// A drain error on a terminal hit must not dislodge the
+			// cached result, and must be discarded.
 			pending.Store(true)
-			drainCalls := calls
-			if got := cache.Check(func() error {
-				calls++
-				pending.Store(false)
-				return syscall.EAGAIN
-			}); got != terminal || calls != drainCalls+1 {
-				t.Fatalf("terminal %v: transient-drain Check = %v calls=%d, want %v calls=%d", terminal, got, calls, terminal, drainCalls+1)
+			drainErr = syscall.EAGAIN
+			if got := cache.Check(probe); got != terminal || calls != 1 || drains != 2 {
+				t.Fatalf("terminal %v: drain-error Check = %v calls=%d drains=%d, want %v calls=1 drains=2", terminal, got, calls, drains, terminal)
 			}
+			if !pending.Load() {
+				t.Fatalf("terminal %v: pending reap cleared despite drain error, calls=%d drains=%d", terminal, calls, drains)
+			}
+			if got := cache.Check(probe); got != terminal || calls != 1 || drains != 3 {
+				t.Fatalf("terminal %v: drain-retry Check = %v calls=%d drains=%d, want %v calls=1 drains=3", terminal, got, calls, drains, terminal)
+			}
+			drainErr = nil
+			if got := cache.Check(probe); got != terminal || calls != 1 || drains != 4 {
+				t.Fatalf("terminal %v: drain-success Check = %v calls=%d drains=%d, want %v calls=1 drains=4", terminal, got, calls, drains, terminal)
+			}
+			if pending.Load() {
+				t.Fatalf("terminal %v: pending reap still set after successful drain, calls=%d drains=%d", terminal, calls, drains)
+			}
+		}
+	})
+
+	t.Run("cold_pending_drains_before_emfile_probe", func(t *testing.T) {
+		var cache os.PidfdCache
+		var pending atomic.Bool
+		pending.Store(true)
+		calls := 0
+		drains := 0
+		var order []string
+		var probeErr error = syscall.EMFILE
+		drain := func() error {
+			drains++
+			order = append(order, "drain")
+			pending.Store(false)
+			return nil
+		}
+		cache.SetPendingReapCallbacks(pending.Load, drain)
+		probe := func() error {
+			calls++
+			order = append(order, "probe")
+			if pending.Load() {
+				t.Errorf("probe called while pending reap still set")
+			}
+			return probeErr
+		}
+		if got := cache.Check(probe); got != syscall.EMFILE || calls != 1 || drains != 1 {
+			t.Fatalf("cold pending Check = %v calls=%d drains=%d, want %v calls=1 drains=1", got, calls, drains, syscall.EMFILE)
+		}
+		if len(order) != 2 || order[0] != "drain" || order[1] != "probe" {
+			t.Fatalf("order = %v, want [drain probe]", order)
+		}
+		probeErr = nil
+		if got := cache.Check(probe); got != nil || calls != 2 || drains != 1 {
+			t.Fatalf("retry Check = %v calls=%d drains=%d, want nil calls=2 drains=1", got, calls, drains)
+		}
+		if got := cache.Check(probe); got != nil || calls != 2 || drains != 1 {
+			t.Fatalf("terminal Check = %v calls=%d drains=%d, want nil calls=2 drains=1", got, calls, drains)
+		}
+	})
+
+	t.Run("cold_pending_drain_error_skips_probe_then_retries", func(t *testing.T) {
+		var cache os.PidfdCache
+		var pending atomic.Bool
+		pending.Store(true)
+		calls := 0
+		drains := 0
+		var drainErr error = syscall.EAGAIN
+		drain := func() error {
+			drains++
+			if drainErr != nil {
+				return drainErr
+			}
+			pending.Store(false)
+			return nil
+		}
+		cache.SetPendingReapCallbacks(pending.Load, drain)
+		probe := func() error {
+			calls++
+			if pending.Load() {
+				t.Errorf("probe called while pending reap still set")
+			}
+			return nil
+		}
+		if got := cache.Check(probe); got != syscall.EAGAIN || calls != 0 || drains != 1 {
+			t.Fatalf("first Check = %v calls=%d drains=%d, want %v calls=0 drains=1", got, calls, drains, syscall.EAGAIN)
+		}
+		if !pending.Load() {
+			t.Fatalf("pending reap cleared despite drain error, calls=%d drains=%d", calls, drains)
+		}
+		if got := cache.Check(probe); got != syscall.EAGAIN || calls != 0 || drains != 2 {
+			t.Fatalf("second Check = %v calls=%d drains=%d, want %v calls=0 drains=2", got, calls, drains, syscall.EAGAIN)
+		}
+		drainErr = nil
+		if got := cache.Check(probe); got != nil || calls != 1 || drains != 3 {
+			t.Fatalf("retry Check = %v calls=%d drains=%d, want nil calls=1 drains=3", got, calls, drains)
+		}
+		if pending.Load() {
+			t.Fatalf("pending reap still set after successful drain, calls=%d drains=%d", calls, drains)
+		}
+		if got := cache.Check(probe); got != nil || calls != 1 || drains != 3 {
+			t.Fatalf("terminal Check = %v calls=%d drains=%d, want nil calls=1 drains=3", got, calls, drains)
 		}
 	})
 }

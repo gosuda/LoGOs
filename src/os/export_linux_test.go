@@ -46,10 +46,13 @@ func (c *PidfdCache) Check(probe func() error) error {
 	return c.check(probe)
 }
 
-// SetPendingReap installs the test-only reporter for unreaped syscall
-// probe children. A nil reporter means none are pending.
-func (c *PidfdCache) SetPendingReap(fn func() bool) {
-	c.pendingReap = fn
+// SetPendingReapCallbacks installs the test-only callbacks for unreaped
+// syscall probe children: pending reports whether one is awaiting reap,
+// and drain reaps it, reporting failure without clearing the report.
+// A nil pending callback means none are pending.
+func (c *PidfdCache) SetPendingReapCallbacks(pending func() bool, drain func() error) {
+	c.pendingReap = pending
+	c.drainPending = drain
 }
 
 func CheckPidfdWith(

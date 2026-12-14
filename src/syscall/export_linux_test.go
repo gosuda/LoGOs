@@ -47,6 +47,12 @@ func (p *ClonePidfdProber) CheckWith(
 	return p.check(cloneFn, waitidFn, wait4Fn, closeFn)
 }
 
+// DrainWith runs the prober's drain of its unresolved probe child, if
+// any, reaping it through wait4Fn. It clones nothing.
+func (p *ClonePidfdProber) DrainWith(wait4Fn func(int) error) error {
+	return p.drain(wait4Fn)
+}
+
 func (p *ClonePidfdProber) UnresolvedPID() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
