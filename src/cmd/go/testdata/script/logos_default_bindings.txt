@@ -55,6 +55,21 @@ type PrivateRows []struct{ n int = 7 }
 type MixedRows[T any] []*struct{ n int = 11; values []T = []T{}; N int = 9; V T; o int32? = 13 }
 type hiddenValues[T any] []struct{ N int = 7; V T }
 type StringRows = hiddenValues[string]
+type DerivedRows Rows
+type DerivedPairs Pairs
+type Intermediate[T any] MixedRows[[]T]
+type DerivedMixed Intermediate[string]
+type privateBase[T any] []struct{ N int = 19; V T }
+type DerivedHidden privateBase[int]
+type secret int
+type SealedRows hiddenValues[secret]
+type Lists[T any] []struct{ Values []T = []T{} }
+type OptionalLists Lists[int?]
+type Options []struct{ X int? = 7 }
+
+func (rows DerivedMixed) Ready() bool {
+	return rows[0].n == 11 && rows[0].values != nil && (rows[0].o ?? -1) == 13
+}
 
 func (rows PrivateRows) First() int {
 	return rows[0].n
@@ -88,11 +103,18 @@ func HasStatus(status any) bool {
 	v, ok := status.(code)
 	return ok && v == 9
 }
+-- bindings/bridge/bridge.lgo --
+package bridge
+
+import "example.com/defaultbindings/producer"
+
+type Public producer.Options
 -- bindings/a_main.lgo --
 package main
 
 import (
 	"fmt"
+	"example.com/defaultbindings/bridge"
 	renamed "example.com/defaultbindings/producer"
 )
 
@@ -109,6 +131,32 @@ type OnlyBlank struct {
 }
 
 func checkAnonymousRows() {
+	if (renamed.SealedRows{{}})[0].N != 7 {
+		panic("private type argument lost a public default")
+	}
+	if (renamed.OptionalLists{{}})[0].Values == nil {
+		panic("derived option argument lost its default")
+	}
+	if ((bridge.Public{{}})[0].X ?? -1) != 7 {
+		panic("re-exported collection lost its option default")
+	}
+	derived := renamed.DerivedRows{{}, {N: 0}}
+	if derived[0].N != 7 || derived[1].N != 0 {
+		panic("derived rows lost the default or explicit zero")
+	}
+	derivedPairs := renamed.DerivedPairs{{}: {}}
+	pair, found := derivedPairs[struct{ N int }{3}]
+	if !found || pair.N != 5 {
+		panic("derived map lost key or value defaults")
+	}
+	derivedMixed := renamed.DerivedMixed{{V: []string{"kept"}}, {N: 0}}
+	if !derivedMixed.Ready() || derivedMixed[0].N != 9 || derivedMixed[0].V[0] != "kept" || derivedMixed[1].N != 0 {
+		panic("derived collection lost generic or private defaults")
+	}
+	hidden := renamed.DerivedHidden{{V: 42}}
+	if hidden[0].N != 19 || hidden[0].V != 42 {
+		panic("derived collection lost its unexported owner")
+	}
 	rows := renamed.Rows{{}, {N: 0}}
 	other := renamed.OtherRows{{}}
 	plain := renamed.PlainRows{{}}

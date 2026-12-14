@@ -6,6 +6,7 @@ package facts
 
 import (
 	"go/token"
+	"iter"
 	"strconv"
 	"strings"
 
@@ -54,21 +55,17 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		st, ok := named.Origin().Underlying().(*types2.Struct)
 		if !ok {
 			owner := named.Obj().Name()
-			WalkDefaultElements(types2.LogosCtNamedRHS(named.Origin()), "", func(path string, elem *types2.Struct) {
-				defaults := info.LogosFieldDefaults[elem]
-				if len(defaults) == 0 {
-					return
-				}
-				factories := make(map[string]string, len(defaults))
-				for _, d := range defaults {
-					if d.Owner == "" {
-						factory := ElementDefaultName(owner, path, d.Field)
+			for element := range CollectionDefaults(info, named.Origin()) {
+				factories := make(map[string]string, len(element.Fields))
+				for _, d := range element.Fields {
+					if d.Owner == "" && d.Field != "_" {
+						factory := ElementDefaultName(owner, element.Path, d.Field)
 						factories[d.Field] = factory
-						add(DefaultFact{Type: owner + "." + path, Field: d.Field, Text: owner + "/" + factory})
+						add(DefaultFact{Type: owner + "." + element.Path, Field: d.Field, Text: owner + "/" + factory})
 					}
 				}
-				writeElementOpts(f, owner, path, elem, factories)
-			})
+				writeElementOpts(f, owner, element.Path, element.Type, factories)
+			}
 			continue
 		}
 		if named.TypeArgs().Len() != 0 {
@@ -77,6 +74,44 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		for _, d := range info.LogosFieldDefaults[st] {
 			if t := plan[d.Owner+"."+d.Field]; t != "" {
 				add(DefaultFact{Type: named.Obj().Name(), Field: d.Field, Text: d.Owner + "/" + t})
+			}
+		}
+	}
+}
+
+func CollectionBase(named *types2.Named) *types2.Named {
+	pkg := named.Obj().Pkg()
+	for named.Obj().Pkg() == pkg {
+		parent, ok := types2.Unalias(types2.LogosCtNamedRHS(named)).(*types2.Named)
+		if !ok {
+			break
+		}
+		named = parent
+	}
+	return named
+}
+
+type CollectionElement struct {
+	Owner  *types2.Named
+	Path   string
+	Type   *types2.Struct
+	Fields []types2.LogosFieldDefault
+}
+
+func CollectionDefaults(info *types2.Info, named *types2.Named) iter.Seq[CollectionElement] {
+	return func(yield func(CollectionElement) bool) {
+		owner := CollectionBase(named)
+		if owner.Obj().Pkg() != named.Obj().Pkg() {
+			return
+		}
+		for path, elem := range DefaultElements(types2.LogosCtNamedRHS(owner.Origin())) {
+			defaults := info.LogosFieldDefaults[elem]
+			if len(defaults) == 0 {
+				continue
+			}
+			concrete := types2.LogosCtSubstituteNamed(elem, owner, info.LogosContext).(*types2.Struct)
+			if !yield(CollectionElement{owner, path, concrete, defaults}) {
+				return
 			}
 		}
 	}
@@ -121,23 +156,26 @@ func writeElementOpts(f *Facts, owner, path string, elem *types2.Struct, factori
 	}
 }
 
-// WalkDefaultElements visits only the unnamed structs whose literal type
-// can be elided under a collection. The object suffix distinguishes the
-// two sides of a map even if they have identical Go types.
-func WalkDefaultElements(typ types2.Type, path string, visit func(string, *types2.Struct)) {
+func DefaultElements(typ types2.Type) iter.Seq2[string, *types2.Struct] {
+	return func(yield func(string, *types2.Struct) bool) {
+		walkDefaultElements(typ, "", yield)
+	}
+}
+
+func walkDefaultElements(typ types2.Type, path string, yield func(string, *types2.Struct) bool) bool {
 	switch t := typ.(type) {
 	case *types2.Array:
-		WalkDefaultElements(t.Elem(), path+"E", visit)
+		return walkDefaultElements(t.Elem(), path+"E", yield)
 	case *types2.Slice:
-		WalkDefaultElements(t.Elem(), path+"E", visit)
+		return walkDefaultElements(t.Elem(), path+"E", yield)
 	case *types2.Map:
-		WalkDefaultElements(t.Key(), path+"K", visit)
-		WalkDefaultElements(t.Elem(), path+"E", visit)
+		return walkDefaultElements(t.Key(), path+"K", yield) && walkDefaultElements(t.Elem(), path+"E", yield)
 	case *types2.Pointer:
-		WalkDefaultElements(t.Elem(), path+"D", visit)
+		return walkDefaultElements(t.Elem(), path+"D", yield)
 	case *types2.Struct:
-		visit(path, t)
+		return path == "" || yield(path, t)
 	}
+	return true
 }
 
 // ElementDefaultName uses the reserved namespace. The length separates

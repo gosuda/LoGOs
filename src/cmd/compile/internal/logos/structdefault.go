@@ -257,18 +257,15 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 // declarations (including a map's key and value) may have the same shape.
 func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.TypeDecl) {
 	rhs := types2.LogosCtNamedRHS(owner)
-	for {
-		parent, ok := types2.Unalias(rhs).(*types2.Named)
-		if !ok {
-			break
-		}
-		if decl != nil {
-			return
-		}
-		owner = parent
-		rhs = types2.LogosCtNamedRHS(owner)
-	}
 	if decl == nil {
+		rhs = owner.Underlying()
+		for {
+			parent, ok := types2.Unalias(pl.info.LogosCtNamedRHS(owner)).(*types2.Named)
+			if !ok {
+				break
+			}
+			owner = parent
+		}
 		pkg := owner.Obj().Pkg()
 		if pkg == nil || pkg == pl.tpkg {
 			return
@@ -277,15 +274,15 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 			return
 		}
 	}
-	facts.WalkDefaultElements(rhs, "", func(path string, st *types2.Struct) {
-		if path == "" || decl != nil && len(pl.info.LogosFieldDefaults[st]) == 0 {
-			return
+	for path, st := range facts.DefaultElements(rhs) {
+		if decl != nil && len(pl.info.LogosFieldDefaults[st]) == 0 {
+			continue
 		}
 		if pl.defaults.elements == nil {
 			pl.defaults.elements = make(map[types2.Type]defaultElement)
 		}
 		pl.defaults.elements[st] = defaultElement{owner, decl, path}
-	})
+	}
 }
 
 // defaultFactoryPlan resolves each owner.field default pair in this package

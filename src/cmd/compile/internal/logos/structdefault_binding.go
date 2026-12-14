@@ -436,6 +436,9 @@ func (fl *fileLower) emitPrivateDefaultHelpers() {
 		if !ok || td.Alias || td.Name == nil {
 			continue
 		}
+		if obj, ok := info.Defs[td.Name].(*types2.TypeName); ok {
+			fl.emitDerivedElementDefaults(td, obj.Type().(*types2.Named))
+		}
 		name := plan[td.Name.Value]
 		if name == "" {
 			continue
@@ -460,6 +463,40 @@ func (fl *fileLower) emitPrivateDefaultHelpers() {
 		}
 		recv := "*" + td.Name.Value + fl.helperTypeArgs(self.TypeArgs())
 		fl.addGeneratedDecls(td.Pos(), "func "+name+tparams+"("+arg+" "+recv+") "+recv+" {\n"+body+"\treturn "+arg+"\n}\n")
+	}
+}
+
+func (fl *fileLower) emitDerivedElementDefaults(td *syntax.TypeDecl, named *types2.Named) {
+	switch named.Underlying().(type) {
+	case *types2.Array, *types2.Slice, *types2.Map, *types2.Pointer:
+	default:
+		return
+	}
+	if _, ok := types2.Unalias(types2.LogosCtNamedRHS(named)).(*types2.Named); !ok {
+		return
+	}
+	for elem := range facts.CollectionDefaults(fl.pkg.info, named) {
+		var params string
+		if len(td.TParamList) != 0 {
+			params = declTypeParams(td)
+		}
+		args := fl.defaultTypeArgs(&defaultSite{}, elem.Owner.TypeArgs())
+		target := facts.ElementDefaultName(td.Name.Value, elem.Path, "")
+		source := facts.ElementDefaultName(elem.Owner.Obj().Name(), elem.Path, "")
+		private := false
+		for _, d := range elem.Fields {
+			if d.Owner != "" || d.Field == "_" {
+				continue
+			}
+			private = private || !token.IsExported(d.Field)
+			result := fl.defaultTypeText(ctDefaultField(elem.Type, d.Field).Type(), syntax.Pos{})
+			fl.addGeneratedDecls(td.Pos(), "func "+target+d.Field+params+"() "+result+" { return "+source+d.Field+args+"() }\n")
+		}
+		if private {
+			recv := "*" + target + declTypeArgs(td)
+			fl.addGeneratedDecls(td.Pos(), "type "+target+params+" = "+source+args+"\n"+
+				"func "+target+"_"+params+"(v "+recv+") "+recv+" { return "+source+"_"+args+"(v) }\n")
+		}
 	}
 }
 
