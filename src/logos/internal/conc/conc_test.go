@@ -264,6 +264,43 @@ func TestAFreedLockTakesItsPairsWithIt(t *testing.T) {
 	}
 }
 
+func TestInversionAfterManyLivePairs(t *testing.T) {
+	const side = 257
+	live := new(probe)
+	outer := make([]unsafe.Pointer, side)
+	inner := make([]unsafe.Pointer, side)
+	for i := range side {
+		outer[i], inner[i] = twoLocks()
+	}
+	inGoroutine(func() {
+		for _, o := range outer {
+			take(o, live, func() {
+				for _, in := range inner {
+					take(in, live, func() {})
+				}
+			})
+		}
+	})
+	defer runtime.KeepAlive(outer)
+	defer runtime.KeepAlive(inner)
+	defer func() { live.freed = true }()
+
+	pa, pb := new(probe), new(probe)
+	ka, kb := twoLocks()
+	var lineAB, lineBA int
+	inGoroutine(func() {
+		lineAB = nextLine()
+		take(ka, pa, func() { take(kb, pb, func() {}) })
+	})
+	inGoroutine(func() {
+		lineBA = nextLine()
+		take(kb, pb, func() { take(ka, pa, func() {}) })
+	})
+	if got := findingsAt(t, lineAB, lineBA); len(got) != 1 {
+		t.Fatalf("got %d findings, want 1: %+v", len(got), got)
+	}
+}
+
 // group stands where logos/rt.Group stands: the monitor reports the
 // line that calls spawn.
 type group struct {

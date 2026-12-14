@@ -7,8 +7,8 @@
 //
 // The monitor calls no user code and takes no user lock. Its memory is
 // bounded: one entry per goroutine that holds a lock, one entry per lock
-// that is held, one entry per lock that is still reachable, at most
-// maxOrderEdges lock pairs, one entry per group that is not joined, one
+// that is held, one entry per reachable lock and observed lock order,
+// one entry per group that is not joined, one
 // entry per running group child, and one entry per reported position.
 //
 // A lock is known by its address. An address is reused after the garbage
@@ -26,7 +26,6 @@ import (
 func goroutineID() uint64
 
 const (
-	maxOrderEdges  = 1 << 16
 	firstSweepSize = 1 << 10
 
 	// lockCallerSkip names the frame that called the support function
@@ -100,9 +99,7 @@ func Acquire(lock unsafe.Pointer) (untracked bool) {
 		here := pairSite{goroutine: g, firstPC: outer.pc, secondPC: pc}
 		witnesses, known := locks.order[pair]
 		if !known {
-			if len(locks.order) < maxOrderEdges {
-				locks.order[pair] = []pairSite{here}
-			}
+			locks.order[pair] = []pairSite{here}
 		} else if len(witnesses) == 1 && witnesses[0].goroutine != g {
 			locks.order[pair] = append(witnesses, here)
 		}
@@ -171,12 +168,6 @@ func (m *monitor) forgetIfFreed(key uintptr) {
 		return
 	}
 	m.forget(key)
-}
-
-func (m *monitor) forget(key uintptr) {
-	delete(m.alive, key)
-	delete(m.holding, key)
-	delete(m.pending, key)
 	for pair := range m.order {
 		if pair.first == key || pair.second == key {
 			delete(m.order, pair)
@@ -184,10 +175,29 @@ func (m *monitor) forget(key uintptr) {
 	}
 }
 
+func (m *monitor) forget(key uintptr) {
+	delete(m.alive, key)
+	delete(m.holding, key)
+	delete(m.pending, key)
+}
+
 func (m *monitor) sweep() {
+	var freed map[uintptr]bool
 	for key, alive := range m.alive {
-		if !alive() {
-			m.forget(key)
+		if alive() {
+			continue
+		}
+		if freed == nil {
+			freed = make(map[uintptr]bool)
+		}
+		freed[key] = true
+		m.forget(key)
+	}
+	if len(freed) != 0 {
+		for pair := range m.order {
+			if freed[pair.first] || freed[pair.second] {
+				delete(m.order, pair)
+			}
 		}
 	}
 	m.sweepAt = max(firstSweepSize, 2*len(m.alive))
