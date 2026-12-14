@@ -259,12 +259,8 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 	rhs := types2.LogosCtNamedRHS(owner)
 	if decl == nil {
 		rhs = owner.Underlying()
-		for {
-			parent, ok := types2.Unalias(pl.info.LogosCtNamedRHS(owner)).(*types2.Named)
-			if !ok {
-				break
-			}
-			owner = parent
+		if owner.Obj().Pkg() == pl.tpkg {
+			owner = facts.CollectionBase(owner)
 		}
 		pkg := owner.Obj().Pkg()
 		if pkg == nil || pkg == pl.tpkg {
@@ -399,7 +395,12 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		result := fl.defaultTypeText(target, syntax.Pos{})
 		value := fl.renderDefault(fd.Default, target, defaultBinding{})
 		body := tparams + "() " + result + " {\n\treturn " + value + "\n}\n"
-		fl.addGeneratedDecls(fd.Pos(), "func "+fname+body)
+		factory := "func " + fname + body
+		if elem.decl != nil {
+			alias := elementResultAlias(td.Name.Value, elem.path, f.Name.Value)
+			factory = fl.exportElementResult(target, alias, tparams, result) + factory
+		}
+		fl.addGeneratedDecls(fd.Pos(), factory)
 		if fl.pkg.defaultShadowed(fname) {
 			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
 		}

@@ -14,7 +14,7 @@ import (
 )
 
 func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
-	if pkg == nil || pkg.Scope() == nil || info == nil || len(info.LogosFieldDefaults) == 0 {
+	if pkg == nil || pkg.Scope() == nil || info == nil || len(info.LogosFieldDefaults) == 0 && len(pkg.Imports()) == 0 {
 		return
 	}
 	plan := FactoryNamePlan(info, pkg)
@@ -56,13 +56,11 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		if !ok {
 			owner := named.Obj().Name()
 			for element := range CollectionDefaults(info, named.Origin()) {
-				factories := make(map[string]string, len(element.Fields))
-				for _, d := range element.Fields {
-					if d.Owner == "" && d.Field != "_" {
-						factory := ElementDefaultName(owner, element.Path, d.Field)
-						factories[d.Field] = factory
-						add(DefaultFact{Type: owner + "." + element.Path, Field: d.Field, Text: owner + "/" + factory})
-					}
+				factories := make(map[string]string)
+				for field := range element.Fields {
+					factory := ElementDefaultName(owner, element.Path, field)
+					factories[field] = factory
+					add(DefaultFact{Type: owner + "." + element.Path, Field: field, Text: owner + "/" + factory})
 				}
 				writeElementOpts(f, owner, element.Path, element.Type, factories)
 			}
@@ -92,16 +90,57 @@ func CollectionBase(named *types2.Named) *types2.Named {
 }
 
 type CollectionElement struct {
-	Owner  *types2.Named
-	Path   string
-	Type   *types2.Struct
-	Fields []types2.LogosFieldDefault
+	Owner    *types2.Named
+	Path     string
+	Type     *types2.Struct
+	checked  []types2.LogosFieldDefault
+	imported []DefaultFact
+	object   string
 }
 
+// Fields pairs each field with its original fact when the factory must be
+// checked against an imported package. Local defaults have no archive row.
+func (e CollectionElement) Fields(yield func(string, *DefaultFact) bool) {
+	for _, d := range e.checked {
+		if d.Owner == "" && d.Field != "_" && !yield(d.Field, nil) {
+			return
+		}
+	}
+	for i := range e.imported {
+		d := &e.imported[i]
+		if d.Type == e.object && d.Field != "_" && !yield(d.Field, d) {
+			return
+		}
+	}
+}
+
+func (e CollectionElement) HasDefaults() bool {
+	for range e.Fields {
+		return true
+	}
+	return false
+}
+
+// CollectionDefaults stops at the first foreign declaration. Its exported
+// factories already bind any earlier package's private type arguments.
 func CollectionDefaults(info *types2.Info, named *types2.Named) iter.Seq[CollectionElement] {
 	return func(yield func(CollectionElement) bool) {
+		switch named.Underlying().(type) {
+		case *types2.Array, *types2.Slice, *types2.Map, *types2.Pointer:
+		default:
+			return
+		}
 		owner := CollectionBase(named)
-		if owner.Obj().Pkg() != named.Obj().Pkg() {
+		if pkg := owner.Obj().Pkg(); pkg != named.Obj().Pkg() {
+			var imported []DefaultFact
+			if f, _ := Lookup(pkg.Path()); f != nil {
+				imported = f.Defaults
+			}
+			for path, elem := range DefaultElements(owner.Underlying()) {
+				if !yield(CollectionElement{Owner: owner, Path: path, Type: elem, imported: imported, object: owner.Obj().Name() + "." + path}) {
+					return
+				}
+			}
 			return
 		}
 		for path, elem := range DefaultElements(types2.LogosCtNamedRHS(owner.Origin())) {
@@ -110,7 +149,7 @@ func CollectionDefaults(info *types2.Info, named *types2.Named) iter.Seq[Collect
 				continue
 			}
 			concrete := types2.LogosCtSubstituteNamed(elem, owner, info.LogosContext).(*types2.Struct)
-			if !yield(CollectionElement{owner, path, concrete, defaults}) {
+			if !yield(CollectionElement{Owner: owner, Path: path, Type: concrete, checked: defaults}) {
 				return
 			}
 		}

@@ -23,14 +23,6 @@ func writeOpts(pkg *types2.Package, f *Facts) {
 	})
 	eachExportedNamed(pkg, func(name string, named *types2.Named) {
 		walkNamedQuals(name, named, emit, nil)
-		switch named.Underlying().(type) {
-		case *types2.Array, *types2.Slice, *types2.Map, *types2.Pointer:
-			if CollectionBase(named).Obj().Pkg() != pkg {
-				for path, elem := range DefaultElements(named.Underlying()) {
-					writeElementOpts(f, name, path, elem, nil)
-				}
-			}
-		}
 	})
 	eachExportedVar(pkg, func(object string, v *types2.Var) {
 		walkQualType(v.Type(), []string{"V"}, object, emit, nil, make(map[types2.Type]bool))

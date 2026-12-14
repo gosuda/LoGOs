@@ -15,7 +15,6 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/importer"
 	"cmd/compile/internal/logos"
-	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/midway"
 	"cmd/compile/internal/rangefunc"
 	"cmd/compile/internal/syntax"
@@ -384,15 +383,7 @@ func logosCtCaptureNamedTypeProvenance(pkg *types2.Package, info *types2.Info) t
 		if _, ok := rhs.(*types2.Named); !ok {
 			continue
 		}
-		switch named.Underlying().(type) {
-		case *types2.Struct:
-		case *types2.Array, *types2.Slice, *types2.Map, *types2.Pointer:
-			owner := facts.CollectionBase(named)
-			if owner.Obj().Pkg() == pkg {
-				continue
-			}
-			rhs = owner
-		default:
+		if _, ok := named.Underlying().(*types2.Struct); !ok {
 			continue
 		}
 		if rows == nil {
