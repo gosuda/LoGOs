@@ -19,12 +19,8 @@ func logosAddWasmFeaturesFlag(cmd *base.Command) {
 	cmd.Flag.Var(settings.WasmFeaturesFlag(&settings.CommandLine), "wasm-features", "")
 }
 
-func logosWasmProfile() bool {
-	return settings.WasmProfileRequested(cfg.Logos, cfg.Goarch)
-}
-
 func logosWasmFlags() []string {
-	if !logosWasmProfile() {
+	if !settings.WasmProfileRequested(cfg.Logos, cfg.Goarch) {
 		return nil
 	}
 	flags := []string{"-logos.wasmprofile"}
