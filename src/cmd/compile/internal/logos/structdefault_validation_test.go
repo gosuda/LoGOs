@@ -59,6 +59,7 @@ import "iter"
 type Ints = []int
 type Values[T any] = []T
 type Seq = iter.Seq[int]
+type Seqs = []Seq
 type Data = struct{ Seq }
 type Row = struct{ Ints }
 type Batch = []Row
@@ -69,6 +70,7 @@ func (Mapper) M(v struct{ *Values[int] }, f func(int) int) int {
 }
 
 type Config[Seq any] struct {
+	S Seqs = Seqs{{}}
 	D Data = Data{}
 	Rows struct{ Ints } = struct{ Ints }{Ints: Ints{21}}
 	Op interface{ M(struct{ *Values[int] }, func(int) int) int } = Mapper{}
@@ -91,7 +93,7 @@ func main() {
 	cfg := Config[string]{}
 	v := struct{ *Values[int] }{Values: &cfg.Rows.Ints}
 	b := Batches[int, int]{}
-	println(cfg.D.Seq == nil, cfg.Op.M(v, func(n int) int { return 2 * n }), len(b.B), b.B[0].Ints == nil, len(b.Bs), b.Bs[0] != nil, unset[int]())
+	println(cfg.S[0] == nil && cfg.D.Seq == nil, cfg.Op.M(v, func(n int) int { return 2 * n }), len(b.B), b.B[0].Ints == nil, len(b.Bs), b.Bs[0] != nil, unset[int]())
 }
 `
 	runStructDefaultLowerings(t, src, "true 42 1 true 1 true true\n")

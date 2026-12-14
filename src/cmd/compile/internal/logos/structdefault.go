@@ -202,7 +202,7 @@ func (fl *fileLower) zeroLitSpell(lit *syntax.CompositeLit, addr bool) string {
 		// EndPos of an index type drops its `]`.
 		spell = fl.textOf(span{start, lastTokenEnd(fl.src, start, fl.literalBrace(lit))}).s
 	} else {
-		spell = fl.typeSpell(fl.pkg.info.TypeOf(lit))
+		spell = fl.defaultTypeText(fl.pkg.info.TypeOf(lit), lit.Pos())
 	}
 	if fl.pkg.defaultShadowed("new") {
 		if addr {
