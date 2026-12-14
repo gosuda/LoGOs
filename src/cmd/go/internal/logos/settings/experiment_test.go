@@ -60,6 +60,35 @@ func TestPreemptibleDefault(t *testing.T) {
 	}
 }
 
+func TestPreemptibleDefaultPlainGoExplicitWasmFeatures(t *testing.T) {
+	old := Current()
+	t.Cleanup(func() { SetCurrent(old) })
+	SetCurrent(&Settings{WasmFeatures: "stack-switching"})
+	tests := []struct {
+		name         string
+		raw, startup string
+		has          bool
+		goarch       string
+		wantRaw      string
+		wantApply    bool
+	}{
+		{"wasmDefaultApplied", "", "", false, "wasm", "preemptibleloops", true},
+		{"composesWithUserExperiment", "nojsonv2", "nojsonv2", false, "wasm", "nojsonv2,preemptibleloops", true},
+		{"userOptOutKept", "nopreemptibleloops", "nopreemptibleloops", false, "wasm", "", false},
+		{"userNoneKept", "none", "none", false, "wasm", "", false},
+		{"stripsOnRetarget", "preemptibleloops", "", true, "amd64", "", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotRaw, apply := PreemptibleDefault(tt.raw, tt.startup, tt.has, false, tt.goarch)
+			if gotRaw != tt.wantRaw || apply != tt.wantApply {
+				t.Errorf("plain go --wasm-features: PreemptibleDefault(%q, %q, %v, false, %q) = (%q, %v), want (%q, %v)",
+					tt.raw, tt.startup, tt.has, tt.goarch, gotRaw, apply, tt.wantRaw, tt.wantApply)
+			}
+		})
+	}
+}
+
 func TestWithArena(t *testing.T) {
 	tests := []struct {
 		name, raw, want string

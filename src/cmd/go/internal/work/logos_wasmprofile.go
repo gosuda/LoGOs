@@ -15,17 +15,12 @@ import (
 	"cmd/go/internal/logos/settings"
 )
 
-const logosWasmPlainDefault = false
-
 func logosAddWasmFeaturesFlag(cmd *base.Command) {
 	cmd.Flag.Var(settings.WasmFeaturesFlag(&settings.CommandLine), "wasm-features", "")
 }
 
 func logosWasmProfile() bool {
-	if cfg.Goarch != "wasm" {
-		return false
-	}
-	return cfg.Logos || settings.Current().WasmFeatures != "" || logosWasmPlainDefault
+	return settings.WasmProfileRequested(cfg.Logos, cfg.Goarch)
 }
 
 func logosWasmFlags() []string {
