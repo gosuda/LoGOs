@@ -50,13 +50,16 @@ func (e *PanicError) Error() string {
 // wake, until Wait has joined them all.
 func NewGroup(ctx context.Context, limit int) (*Group, context.Context) {
 	c, cancel := context.WithCancel(ctx)
-	g := &Group{ctx: c, cancel: cancel, slot: logosGroupAcquire(), parentDone: make(chan struct{})}
+	g := &Group{ctx: c, cancel: cancel, slot: logosGroupAcquire()}
 	monitorCreated(g, limit)
-	g.parentStop = context.AfterFunc(ctx, func() {
-		logosCancelGroup(g.slot)
-		monitorCancelled(g)
-		close(g.parentDone)
-	})
+	if ctx != context.Background() && ctx != context.TODO() {
+		g.parentDone = make(chan struct{})
+		g.parentStop = context.AfterFunc(ctx, func() {
+			logosCancelGroup(g.slot)
+			monitorCancelled(g)
+			close(g.parentDone)
+		})
+	}
 	g.cond.L = &g.mu
 	if limit > 0 {
 		g.sem = make(chan struct{}, limit)
@@ -147,7 +150,7 @@ func (g *Group) childDone() {
 // reports the first child error or panic. The caller holds no lock and
 // has already marked the join complete.
 func (g *Group) finishJoin() error {
-	if !g.parentStop() {
+	if (g.parentStop != nil || g.ctx == nil) && !g.parentStop() {
 		<-g.parentDone
 	}
 	monitorJoined(g)

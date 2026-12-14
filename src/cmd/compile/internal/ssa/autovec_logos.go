@@ -145,29 +145,30 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 		return nil
 	}
 	p.covered[store] = true
+	var outsideUses int64
+	countLocalUse := func(v *Value) {
+		if v != index && v != mem && p.inside(v.Block) {
+			outsideUses--
+		}
+	}
 	for _, block := range []*Block{h, b} {
 		for _, v := range block.Values {
 			if !p.covered[v] && !v.isGenericIntConst() {
 				return nil
 			}
-		}
-	}
-	for _, block := range f.Blocks {
-		if p.inside(block) {
-			continue
-		}
-		for _, v := range block.Values {
+			if v != index && v != mem {
+				outsideUses += int64(v.Uses)
+			}
 			for _, a := range v.Args {
-				if p.inside(a.Block) && a != index && a != mem {
-					return nil
-				}
+				countLocalUse(a)
 			}
 		}
 		for _, v := range block.ControlValues() {
-			if p.inside(v.Block) && v != index && v != mem {
-				return nil
-			}
+			countLocalUse(v)
 		}
+	}
+	if outsideUses != 0 {
+		return nil
 	}
 	return p
 }
@@ -329,15 +330,15 @@ func (p *autovecLoop) rewrite() {
 		// inactive loop count is zero, so its vector loop cannot execute.
 	}
 	dst := p.bases[p.store.Args[0]]
-	var dstInt *Value
+	dstInt := pre.NewValue2(pos, OpConvert, typ.Uintptr, dst, initialMem)
+	bases := make([]*Value, 1, 1+len(p.sources))
+	bases[0] = dstInt
 	for _, source := range p.sources {
 		if isSamePtr(dst, source) {
 			continue
 		}
-		if dstInt == nil {
-			dstInt = pre.NewValue2(pos, OpConvert, typ.Uintptr, dst, initialMem)
-		}
 		srcInt := pre.NewValue2(pos, OpConvert, typ.Uintptr, source, initialMem)
+		bases = append(bases, srcInt)
 		before := pre.NewValue2(pos, OpLess64U, typ.Bool, dstInt, srcInt)
 		forward := pre.NewValue2(pos, OpSub64, typ.Uintptr, srcInt, dstInt)
 		backward := pre.NewValue2(pos, OpSub64, typ.Uintptr, dstInt, srcInt)
@@ -354,21 +355,36 @@ func (p *autovecLoop) rewrite() {
 		safe = pre.NewValue2(pos, OpAndB, typ.Bool, safe, guard)
 	}
 	end = pre.NewValue3(pos, OpCondSelect, p.index.Type, end, start, safe)
+	segment, page := f.NewBlock(BlockIf), f.NewBlock(BlockPlain)
 	h, b := f.NewBlock(BlockIf), f.NewBlock(BlockPlain)
-	h.Pos, b.Pos = p.header.Pos, p.body.Pos
-	h.Likely = BranchLikely
+	check, group := f.NewBlock(BlockIf), f.NewBlock(BlockIf)
+	segment.Pos, page.Pos, h.Pos, check.Pos = p.header.Pos, p.header.Pos, p.header.Pos, p.header.Pos
+	b.Pos, group.Pos = p.body.Pos, p.body.Pos
+	segment.Likely, h.Likely, check.Likely, group.Likely = BranchLikely, BranchLikely, BranchUnlikely, BranchLikely
 	// Preserve the scalar header's predecessor index and its backedge.
 	p.predecessor.b.Succs[p.predecessor.i] = Edge{callBlock, 0}
 	callBlock.Preds = append(callBlock.Preds, p.predecessor)
 	callBlock.AddEdgeTo(pre)
-	pre.AddEdgeTo(h)
+	pre.AddEdgeTo(segment)
+	segment.AddEdgeTo(page)
+	segment.Succs = append(segment.Succs, Edge{p.header, p.entryIndex})
+	p.header.Preds[p.entryIndex] = Edge{segment, 1}
+	page.AddEdgeTo(h)
 	h.AddEdgeTo(b)
-	h.Succs = append(h.Succs, Edge{p.header, p.entryIndex})
-	p.header.Preds[p.entryIndex] = Edge{h, 1}
+	h.AddEdgeTo(check)
 	b.AddEdgeTo(h)
-	index := h.NewValue1(pos, OpPhi, p.index.Type, start)
-	mem := h.NewValue1(pos, OpPhi, types.TypeMem, initialMem)
-	h.SetControl(h.NewValue2(pos, OpLess64, typ.Bool, index, end))
+	check.AddEdgeTo(group)
+	check.AddEdgeTo(segment)
+	group.AddEdgeTo(group)
+	group.AddEdgeTo(segment)
+	segmentIndex := segment.NewValue1(pos, OpPhi, p.index.Type, start)
+	segmentMem := segment.NewValue1(pos, OpPhi, types.TypeMem, initialMem)
+	segment.SetControl(segment.NewValue2(pos, OpLess64, typ.Bool, segmentIndex, end))
+	pageEnd := p.pageLocalEnd(page, segmentIndex, end, bases)
+	index := h.NewValue1(pos, OpPhi, p.index.Type, segmentIndex)
+	mem := h.NewValue1(pos, OpPhi, types.TypeMem, segmentMem)
+	h.SetControl(h.NewValue2(pos, OpLess64, typ.Bool, index, pageEnd))
+	check.SetControl(check.NewValue2(pos, OpLess64, typ.Bool, index, end))
 	values := make(map[*Value]*Value, len(p.ops))
 	addresses := make(map[*Value]*Value, len(p.bases))
 	offset := index
@@ -435,7 +451,11 @@ func (p *autovecLoop) rewrite() {
 	step := pre.NewValue0I(pos, OpConst64, p.index.Type, lanes)
 	index.AddArg(b.NewValue2(pos, OpAdd64, p.index.Type, index, step))
 	mem.AddArg(store)
-	p.index.SetArg(p.entryIndex, index)
-	p.mem.SetArg(p.entryIndex, mem)
+	groupEnd := check.NewValue2(pos, OpAdd64, p.index.Type, index, step)
+	next, stored := p.scalarPageGroup(group, index, mem, groupEnd, values)
+	segmentIndex.AddArgs(index, next)
+	segmentMem.AddArgs(mem, stored)
+	p.index.SetArg(p.entryIndex, segmentIndex)
+	p.mem.SetArg(p.entryIndex, segmentMem)
 	f.invalidateCFG()
 }

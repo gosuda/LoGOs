@@ -57,9 +57,11 @@ func (s *Walk) walkFieldsOf(t reflect.Type) []walkField {
 func (sc *walkScan) scanType(f walkType) {
 	for i := range f.typ.NumField() {
 		sf := f.typ.Field(i)
-		if ft, ok := walkFieldType(sf); ok {
-			sc.considerField(f, sf, i, ft)
+		ft := derefUnnamed(sf.Type)
+		if !sf.IsExported() && (!sf.Anonymous || ft.Kind() != reflect.Struct) {
+			continue
 		}
+		sc.considerField(f, sf, i, ft)
 	}
 }
 
@@ -70,16 +72,12 @@ func derefUnnamed(t reflect.Type) reflect.Type {
 	return t
 }
 
-func walkFieldType(sf reflect.StructField) (reflect.Type, bool) {
-	ft := derefUnnamed(sf.Type)
-	if !sf.IsExported() && (!sf.Anonymous || ft.Kind() != reflect.Struct) {
-		return nil, false
-	}
-	return ft, sf.Tag.Get("json") != "-"
-}
-
 func (sc *walkScan) considerField(f walkType, sf reflect.StructField, i int, ft reflect.Type) {
-	name, opts, _ := strings.Cut(sf.Tag.Get("json"), ",")
+	tag := sf.Tag.Get("json")
+	if tag == "-" {
+		return
+	}
+	name, opts, _ := strings.Cut(tag, ",")
 	if !isValidWalkTag(name) {
 		name = ""
 	}
@@ -91,26 +89,25 @@ func (sc *walkScan) considerField(f walkType, sf reflect.StructField, i int, ft 
 		}
 		return
 	}
-	isZero, addrIsZero := walkIsZero(sf.Type)
-	field := walkField{
-		name:       cmp.Or(name, sf.Name),
-		tag:        name != "",
-		index:      index,
-		omitEmpty:  walkTagHas(opts, "omitempty"),
-		omitZero:   walkTagHas(opts, "omitzero"),
-		addrIsZero: addrIsZero,
-		quoted:     isQuotedWalkKind(ft.Kind()) && walkTagHas(opts, "string"),
-		nameHTML:   `"` + string(AppendEscaped(nil, cmp.Or(name, sf.Name))) + `":`,
-		isZero:     isZero,
+	field := walkField{name: cmp.Or(name, sf.Name), tag: name != "", index: index}
+	field.nameHTML = `"` + string(AppendEscaped(nil, field.name)) + `":`
+	for opt := range strings.SplitSeq(opts, ",") {
+		switch opt {
+		case "omitempty":
+			field.omitEmpty = true
+		case "omitzero":
+			field.omitZero = true
+		case "string":
+			field.quoted = isQuotedWalkKind(ft.Kind())
+		}
+	}
+	if field.omitZero {
+		field.isZero, field.addrIsZero = walkIsZero(sf.Type)
 	}
 	sc.fields = append(sc.fields, field)
 	if sc.count[f.typ] > 1 {
 		sc.fields = append(sc.fields, field)
 	}
-}
-
-func walkTagHas(opts, name string) bool {
-	return slices.Contains(strings.Split(opts, ","), name)
 }
 
 func isQuotedWalkKind(k reflect.Kind) bool {

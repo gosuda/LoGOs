@@ -23,9 +23,10 @@ func DefaultFactoryName(typeName, field string) string {
 
 // FactoryNamePlan resolves the emitted symbol for every owner.field default
 // pair in the package. A generated name that collides with another generated
-// name or with an existing package-scope declaration gets a deterministic
-// "__N" suffix, so the factory always exists under the name that call sites
-// and exported fact rows reference. Owner-less and "_" fields are omitted.
+// name, an existing package-scope declaration, or a name an import binds in
+// any file gets a deterministic "__N" suffix, so the factory always exists
+// under the name that call sites and exported fact rows reference.
+// Owner-less and "_" fields are omitted.
 // Keys are sorted for determinism: the exported fact for a renamed factory
 // must name the same symbol the package emits.
 func FactoryNamePlan(info *types2.Info, tpkg *types2.Package) map[string]string {
@@ -51,7 +52,7 @@ func FactoryNamePlan(info *types2.Info, tpkg *types2.Package) map[string]string 
 		if used[n] {
 			return false
 		}
-		if tpkg != nil && tpkg.Scope() != nil && tpkg.Scope().Lookup(n) != nil {
+		if tpkg != nil && tpkg.Scope() != nil && (tpkg.Scope().Lookup(n) != nil || ImportBinds(tpkg, n)) {
 			return false
 		}
 		return true
@@ -67,4 +68,17 @@ func FactoryNamePlan(info *types2.Info, tpkg *types2.Package) map[string]string 
 		plan[key] = name
 	}
 	return plan
+}
+
+// ImportBinds reports whether an import in some file of pkg binds name: an
+// import name or a dot-imported object. Go rejects a package-level
+// declaration of that name, yet importers of pkg never see the binding.
+func ImportBinds(pkg *types2.Package, name string) bool {
+	scope := pkg.Scope()
+	for i := range scope.NumChildren() {
+		if scope.Child(i).Lookup(name) != nil {
+			return true
+		}
+	}
+	return false
 }

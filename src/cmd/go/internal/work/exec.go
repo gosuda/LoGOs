@@ -64,9 +64,15 @@ func actionList(root *Action) []*Action {
 			return
 		}
 		seen[a] = true
+		a.noSynthOwners = false
+		clean := a.Package == nil || !logosSynthOwner(a.Package)
 		for _, a1 := range a.Deps {
 			walk(a1)
+			if !a1.noSynthOwners && logosImportDependency(a1) {
+				clean = false
+			}
 		}
+		a.noSynthOwners = clean
 		all = append(all, a)
 	}
 	walk(root)
@@ -266,8 +272,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	writeActionGraph()
 }
 
-// buildActionID computes the action ID for a build action.
-func (b *Builder) buildActionID(a *Action) cache.ActionID {
+// buildActionID computes the action ID for a build action and returns the
+// synthesized transitive archives and input hashes it included in the ID.
+func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
 	p := a.Package
 	h := cache.NewHash("build " + p.ImportPath)
 
@@ -428,7 +435,7 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 	logosWasmActionID(h)    // loGos hook: wasm profile flags.
 
 	// Input files.
-	inputFiles := str.StringList(
+	fileLists := [...][]string{
 		p.GoFiles,
 		p.CgoFiles,
 		p.CFiles,
@@ -441,9 +448,22 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 		p.SwigFiles,
 		p.SwigCXXFiles,
 		p.EmbedFiles,
-	)
-	for _, file := range inputFiles {
-		fmt.Fprintf(h, "file %s %s\n", file, b.fileHash(filepath.Join(p.Dir, file)))
+	}
+	nfiles := 0
+	for _, files := range fileLists {
+		nfiles += len(files)
+	}
+	inputs := make([]inputFile, 0, nfiles)
+	for _, files := range fileLists {
+		for _, file := range files {
+			path := file
+			if !filepath.IsAbs(file) {
+				path = filepath.Join(p.Dir, file)
+			}
+			hash := b.fileHash(path)
+			inputs = append(inputs, inputFile{path: path, hash: hash})
+			fmt.Fprintf(h, "file %s %s\n", file, hash)
+		}
 	}
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
@@ -455,9 +475,10 @@ func (b *Builder) buildActionID(a *Action) cache.ActionID {
 		}
 	}
 
-	logosSynthActionID(h, a) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
+	synth := logosSynthImports(a)
+	writeLogosSynthActionID(h, synth) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
 
-	return h.Sum()
+	return h.Sum(), synth, inputs
 }
 
 // needCgoHdr reports whether the actions triggered by this one
@@ -556,11 +577,15 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		bit(needCovMetaFile, needCovMeta) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
+	var synth []*Action
+	var inputs []inputFile
 	if !p.BinaryOnly {
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
 		// which are the actual package dependencies, rather than the buildAction's dependencies
 		// which also includes this action and the cover action.
-		if b.useCache(buildAction, b.buildActionID(a), p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
+		var actionID cache.ActionID
+		actionID, synth, inputs = b.buildActionID(a)
+		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
 			// Otherwise, we need to write files to a.Objdir (needVet, needCgoHdr).
@@ -654,7 +679,19 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 	}
 
-	return &checkCacheProvider{need: need}, nil
+	if need&needBuild == 0 {
+		synth = nil
+	}
+	if !cfg.BuildN && len(inputs) != 0 && (need != 0 || buildAction.needVet) {
+		snapshot := &inputSnapshot{files: inputs}
+		if !cachedBuild && need != 0 {
+			if err := snapshot.captureFileInfo(); err != nil {
+				return nil, err
+			}
+		}
+		buildAction.inputSnapshot = snapshot
+	}
+	return &checkCacheProvider{need: need, synth: synth}, nil
 }
 
 func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofiles []string) (*coverProvider, error) {
@@ -733,7 +770,7 @@ func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofi
 			outfiles = newoutfiles
 			gofiles = append([]string{newoutfiles[0]}, gofiles...)
 		}
-		if ca, ok := a.Actor.(*coverActor); ok && ca.covMetaFileName != "" {
+		if ca, ok := a.Actor.(*coverActor); ok && ca.covMetaFileName != "" && changedInput(buildAction) == "" {
 			b.cacheObjdirFile(buildAction, cache.Default(), ca.covMetaFileName)
 		}
 	}
@@ -749,6 +786,9 @@ func (b *Builder) quietVetCompile(a *Action) bool {
 func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	p := a.Package
 	sh := b.Shell(a)
+	if a.inputSnapshot != nil && !a.needVet {
+		defer func() { a.inputSnapshot = nil }()
+	}
 
 	var cacheProvider *checkCacheProvider
 	var coverPr *coverProvider
@@ -766,6 +806,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	if cacheProvider == nil {
 		base.Fatalf("internal error: could not find checkCacheProvider")
 	}
+
+	synth := cacheProvider.synth
+	cacheProvider.synth = nil
 
 	need := cacheProvider.need
 	need &^= needCovMetaFile // handled by cover action
@@ -921,7 +964,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		fmt.Fprintf(&icfg, "packagefile %s=%s\n", p1.ImportPath, a1.built)
 	}
 
-	logosSynthImportCfg(&icfg, a) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
+	writeLogosSynthImportCfg(&icfg, synth)
 
 	// Prepare Go embed config if needed.
 	// Unlike the import config, it's okay for the embed config to be empty.
@@ -1161,6 +1204,9 @@ func (b *Builder) loadCachedObjdirFile(a *Action, c cache.Cache, name string) er
 }
 
 func (b *Builder) cacheCgoHdr(a *Action) {
+	if changedInput(a) != "" {
+		return
+	}
 	c := cache.Default()
 	b.cacheObjdirFile(a, c, "_cgo_install.h")
 }
@@ -1171,6 +1217,10 @@ func (b *Builder) loadCachedCgoHdr(a *Action) error {
 }
 
 func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
+	generated := func(file string) bool { return strings.HasPrefix(file, a.Objdir) }
+	if slices.ContainsFunc(srcfiles, generated) && changedInput(a) != "" {
+		return
+	}
 	c := cache.Default()
 	var buf bytes.Buffer
 	for _, file := range srcfiles {
@@ -1381,6 +1431,7 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	// a.Deps[0] is the build of the package being vetted.
 
 	a.Failed = nil // vet of dependency may have failed but we can still succeed
+	defer func() { a.Deps[0].inputSnapshot = nil }()
 
 	if a.Deps[0].Failed != nil {
 		// The build of the package has failed. Skip vet check.
@@ -1556,8 +1607,9 @@ cachemiss:
 		return err
 	}
 
-	// Vet tool succeeded, possibly with facts, fixes, or JSON stdout.
-	// Save all in cache.
+	if file := changedInput(a.Deps[0]); file != "" {
+		return fmt.Errorf("input changed during build: %s", file)
+	}
 
 	// Save facts.
 	if f, err := os.Open(vcfg.VetxOutput); err == nil {

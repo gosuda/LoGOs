@@ -1,0 +1,53 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package binary
+
+import (
+	"bytes"
+	"testing"
+)
+
+func BenchmarkReadIntoUint64(b *testing.B) {
+	data := []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	r := bytes.NewReader(data)
+	var word uint64
+	if err := ReadInto(r, BigEndian, &word); err != nil {
+		b.Fatal(err)
+		return
+	}
+	b.ReportAllocs()
+	b.SetBytes(8)
+	for b.Loop() {
+		r.Reset(data)
+		if err := ReadInto(r, BigEndian, &word); err != nil {
+			b.Fatal(err)
+			return
+		}
+	}
+	if word != 0x0102030405060708 || r.Len() != 0 {
+		b.Fatalf("read %x with %d bytes left", word, r.Len())
+	}
+}
+
+func BenchmarkWriteBuffer(b *testing.B) {
+	var record [1024]byte
+	for i := range record {
+		record[i] = byte(i)
+	}
+	var dst bytes.Buffer
+	dst.Grow(len(record))
+	b.ReportAllocs()
+	b.SetBytes(int64(len(record)))
+	for b.Loop() {
+		dst.Reset()
+		if err := Write(&dst, LittleEndian, record); err != nil {
+			b.Fatal(err)
+			return
+		}
+	}
+	if !bytes.Equal(dst.Bytes(), record[:]) {
+		b.Fatal("encoded record differs from input")
+	}
+}

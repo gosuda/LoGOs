@@ -340,7 +340,7 @@ func (s *groupStage[S, R, D]) pop() (groupItem[R], bool) {
 }
 
 func (s *groupStage[S, R, D]) flush() {
-	for s.live() {
+	for s.held != 0 && s.live() {
 		it, ok := s.pop()
 		if !ok {
 			return

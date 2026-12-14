@@ -218,7 +218,8 @@ func (b *spreadBuilder) body() {
 	c := b.c
 	pos := b.pos
 	v := func() *syntax.Name { return nameOf(pos, b.vSpelling) }
-	defaults, defaultText := b.fl.structDefaultFields(pos, b.fl.missingDefaults(c, false))
+	missing, site := b.fl.missingDefaults(c, false)
+	defaults, defaultText := b.fl.structDefaultFields(pos, missing)
 	b.native = append(b.native, defineOf(pos,
 		[]syntax.Expr{v()},
 		[]syntax.Expr{at(&syntax.CompositeLit{
@@ -227,6 +228,9 @@ func (b *spreadBuilder) body() {
 	b.text = append(b.text, defineOf(pos,
 		[]syntax.Expr{v()},
 		[]syntax.Expr{b.tw.mark(pos, cat(b.typeText(), gen("{"+defaultText+"}")))}))
+	if site.private {
+		b.privateDefaults(&site)
+	}
 	spreads := 0
 	for _, el := range c.ElemList {
 		if se, ok := el.(*syntax.SpreadExpr); ok {
@@ -250,6 +254,26 @@ func (b *spreadBuilder) body() {
 			[]syntax.Expr{selOf(pos, v(), key.Value)},
 			[]syntax.Expr{b.tw.mark(pos, valText)}))
 	}
+}
+
+// privateDefaults applies the producer helper to the freshly initialized
+// value, before any spread copy or keyed element: the helper writes only
+// unexported fields of another package, which neither can supply, so every
+// explicit value still lands after it and each default runs once.
+func (b *spreadBuilder) privateDefaults(site *defaultSite) {
+	pos := b.pos
+	elem, _ := ctLiteralType(b.c, b.fl.pkg.info.TypeOf(b.c))
+	helper, producer := b.fl.privateDefaultHelper(site, elem)
+	if helper == "" {
+		return
+	}
+	arg := "&" + b.vSpelling
+	if producer != "" {
+		arg = "(*" + producer + ")(" + arg + ")"
+	}
+	call := helper + "(" + arg + ")"
+	b.native = append(b.native, exprStmtOf(pos, b.fl.reparseDefault(call, pos)))
+	b.text = append(b.text, exprStmtOf(pos, b.tw.mark(pos, gen(call))))
 }
 
 func (b *spreadBuilder) copy(se *syntax.SpreadExpr, fields []string) {

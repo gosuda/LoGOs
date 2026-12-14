@@ -86,6 +86,41 @@ type constMapEmission struct {
 	layout      *constMapLayout
 	isSwitch    bool
 	bearing     bool
+	keyWidth    int
+}
+
+func (fl *fileLower) constMapBuiltins(names ...string) bool {
+	scope := fl.pkg.tpkg.Scope()
+	if fl.ct != nil && fl.ct.consumer != nil {
+		scope = fl.ct.consumer.Scope()
+	}
+	for _, name := range names {
+		if scope.Lookup(name) != nil {
+			return false
+		}
+		for i := range scope.NumChildren() {
+			if scope.Child(i).Lookup(name) != nil {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (fl *fileLower) constMapKeyWidth(keys []ctfe.Value) int {
+	if len(keys) <= constMapSwitchMax || keys[0].Type().Kind != ctfe.KString {
+		return 0
+	}
+	width := len(keys[0].Str())
+	for _, k := range keys[1:] {
+		if len(k.Str()) != width {
+			return 0
+		}
+	}
+	if !fl.constMapBuiltins("len", "string", "bool", "false", "true") {
+		return 0
+	}
+	return width
 }
 
 func emitConstMapDecls(e constMapEmission) string {
@@ -139,6 +174,7 @@ func emitConstMapDecls(e constMapEmission) string {
 		}
 		fmt.Fprintf(&b, "\t}\n\tvar _logos_zero %s\n\treturn _logos_zero, false\n}\n", e.vT)
 		return b.String()
+
 	}
 	if !e.bearing {
 		fmt.Fprintf(&b, "%s\nvar %s = %s.ConstTable[%s, %s]{Salt: %d, Buckets: []%s.ConstBucket{", rodataMarker, name+"_tab", rtAlias, e.kT, e.vT, e.layout.salt, rtAlias)
@@ -159,8 +195,8 @@ func emitConstMapDecls(e constMapEmission) string {
 			}
 			fmt.Fprintf(&b, "{Key: %s, Val: %s, Occ: true}", e.keyTexts[ki], e.valTexts[ki])
 		}
-		b.WriteString("}}\n")
-		fmt.Fprintf(&b, "func %s_lookup(_logos_k %s) (%s, bool) {\n\treturn %s.Get(%s, _logos_k)\n}\n", name, e.kT, e.vT, name+"_tab", e.hashExpr)
+		e.beginTableLookup(&b)
+		fmt.Fprintf(&b, "\treturn %s.Get(%s, _logos_k)\n}\n", name+"_tab", e.hashExpr)
 		return b.String()
 	}
 	fmt.Fprintf(&b, "%s\nvar %s = %s.ConstTable[%s, uint32]{Salt: %d, Buckets: []%s.ConstBucket{", rodataMarker, name+"_tab", rtAlias, e.kT, e.layout.salt, rtAlias)
@@ -181,9 +217,16 @@ func emitConstMapDecls(e constMapEmission) string {
 		}
 		fmt.Fprintf(&b, "{Key: %s, Val: %d, Occ: true}", e.keyTexts[ki], ki)
 	}
-	b.WriteString("}}\n")
-	fmt.Fprintf(&b, "func %s_lookup(_logos_k %s) (%s, bool) {\n\tif _logos_idx, _logos_ok := %s.Get(%s, _logos_k); _logos_ok {\n\t\treturn %s_val(_logos_idx), true\n\t}\n\tvar _logos_zero %s\n\treturn _logos_zero, false\n}\n", name, e.kT, e.vT, name+"_tab", e.hashExpr, name, e.vT)
+	e.beginTableLookup(&b)
+	fmt.Fprintf(&b, "\tif _logos_idx, _logos_ok := %s.Get(%s, _logos_k); _logos_ok {\n\t\treturn %s_val(_logos_idx), true\n\t}\n\tvar _logos_zero %s\n\treturn _logos_zero, false\n}\n", name+"_tab", e.hashExpr, name, e.vT)
 	return b.String()
+}
+
+func (e constMapEmission) beginTableLookup(b *strings.Builder) {
+	fmt.Fprintf(b, "}}\nfunc %s_lookup(_logos_k %s) (%s, bool) {\n", e.name, e.kT, e.vT)
+	if e.keyWidth != 0 {
+		fmt.Fprintf(b, "\tif len(_logos_k) != %d {\n\t\tvar _logos_zero %s\n\t\treturn _logos_zero, false\n\t}\n", e.keyWidth, e.vT)
+	}
 }
 
 func collectConstMaps(files []*syntax.File, info *types2.Info) map[*types2.Const]*constMapGen {
@@ -847,6 +890,7 @@ func (fl *fileLower) buildConstMapParts(g *constMapGen, pos syntax.Pos) constMap
 		hashExpr:    fl.constKeyHashText(mt.Key(), "_logos_k", pos),
 		order:       order,
 		bearing:     bearing,
+		keyWidth:    fl.constMapKeyWidth(keys),
 	}, entries)
 	return constMapParts{
 		text:     text,
@@ -1636,6 +1680,7 @@ func (m ctMapBuilder) sorted() (syntax.Decl, error) {
 	}
 	entry := m.generic(m.rt("ConstEntry"), m.typ(m.mt.Key()), m.valueSlotType())
 	return m.variable(m.sortedName(), nil, m.literal(at(&syntax.SliceType{Elem: entry}, m.pos), elems...)), nil
+
 }
 
 func (m ctMapBuilder) lookupType() *syntax.FuncType {
@@ -1704,17 +1749,27 @@ func (m ctMapBuilder) tableLookup() (syntax.Decl, syntax.Decl, error) {
 	table := m.variable(m.tabName(), nil, lit)
 	hash := m.hashKey(kt, m.name("_logos_key"))
 	lookup := m.do(selOf(m.pos, m.name(m.tabName()), "Get"), hash, m.name("_logos_key"))
-	ft := m.lookupType()
-	if !m.bearing {
-		return table, m.decl(m.lookupName(), ft, m.result(lookup)), nil
+	var body []syntax.Stmt
+	if width := m.w.fl.constMapKeyWidth(m.keys); width != 0 {
+		length := m.do(m.w.fl.ctBuiltin(m.pos, "len"), m.name("_logos_key"))
+		wrong := at(&syntax.Operation{Op: syntax.Neq, X: length, Y: m.number(uint64(width))}, m.pos)
+		body = append(body, ifOf(m.pos, nil, wrong, []syntax.Stmt{
+			m.local(m.variable("_logos_zero", m.typ(m.mt.Elem()), nil)),
+			m.result(m.name("_logos_zero"), m.w.fl.ctBuiltin(m.pos, "false")),
+		}))
 	}
-	init := defineOf(m.pos, []syntax.Expr{m.name("_logos_idx"), m.name("_logos_ok")}, []syntax.Expr{lookup})
-	hit := ifOf(m.pos, init, m.name("_logos_ok"), []syntax.Stmt{
-		m.result(m.do(m.name(m.valName()), m.name("_logos_idx")), m.w.fl.ctBuiltin(m.pos, "true")),
-	})
-	return table, m.decl(m.lookupName(), ft, hit,
-		m.local(m.variable("_logos_zero", m.typ(m.mt.Elem()), nil)),
-		m.result(m.name("_logos_zero"), m.w.fl.ctBuiltin(m.pos, "false"))), nil
+	if !m.bearing {
+		body = append(body, m.result(lookup))
+	} else {
+		init := defineOf(m.pos, []syntax.Expr{m.name("_logos_idx"), m.name("_logos_ok")}, []syntax.Expr{lookup})
+		hit := ifOf(m.pos, init, m.name("_logos_ok"), []syntax.Stmt{
+			m.result(m.do(m.name(m.valName()), m.name("_logos_idx")), m.w.fl.ctBuiltin(m.pos, "true")),
+		})
+		body = append(body, hit,
+			m.local(m.variable("_logos_zero", m.typ(m.mt.Elem()), nil)),
+			m.result(m.name("_logos_zero"), m.w.fl.ctBuiltin(m.pos, "false")))
+	}
+	return table, m.decl(m.lookupName(), m.lookupType(), body...), nil
 }
 
 func (m ctMapBuilder) values() (syntax.Decl, error) {

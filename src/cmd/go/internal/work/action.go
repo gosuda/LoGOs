@@ -95,7 +95,6 @@ type Action struct {
 	Package    *load.Package // the package this action works on
 	Deps       []*Action     // actions that must happen before this one
 	Actor      Actor         // the action itself (nil = no-op)
-	IgnoreFail bool          // whether to run f even if dependencies fail
 	TestOutput *bytes.Buffer // test output buffer
 	Args       []string      // additional args for runProgram
 
@@ -103,11 +102,7 @@ type Action struct {
 
 	triggers []*Action // inverse of deps
 
-	buggyInstall bool // is this a buggy install (see -linkshared)?
-
 	TryCache func(*Builder, *Action, *Action) bool // callback for cache bypass
-
-	CacheExecutable bool // Whether to cache executables produced by link steps
 
 	// Generated files, directories.
 	Objdir           string         // directory for intermediate objects
@@ -116,11 +111,17 @@ type Action struct {
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
+	inputSnapshot    *inputSnapshot
 
-	VetxOnly   bool       // Mode=="vet": only being called to supply info about dependencies
-	needVet    bool       // Mode=="build": need to fill in vet config
-	needBuild  bool       // Mode=="build": need to do actual build (can be false if needVet is true)
-	needFix    bool       // Mode=="vet": need secondary target, a .zip file containing fixes
+	IgnoreFail      bool // whether to run f even if dependencies fail
+	buggyInstall    bool // is this a buggy install (see -linkshared)?
+	CacheExecutable bool // Whether to cache executables produced by link steps
+	VetxOnly        bool // Mode=="vet": only being called to supply info about dependencies
+	needVet         bool // Mode=="build": need to fill in vet config
+	needBuild       bool // Mode=="build": need to do actual build (can be false if needVet is true)
+	needFix         bool // Mode=="vet": need secondary target, a .zip file containing fixes
+	noSynthOwners   bool
+
 	vetCfg     *vetConfig // vet config
 	FixArchive string     // the created .zip file containing fixes (if needFix)
 	output     []byte     // output redirect buffer (nil means use b.Print)
@@ -537,7 +538,8 @@ func (p *pgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 }
 
 type checkCacheProvider struct {
-	need uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
+	need  uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
+	synth []*Action
 }
 
 // The actor to check the cache to determine what work needs to be done for the action.
@@ -585,7 +587,11 @@ type coverActor struct {
 }
 
 func (ca *coverActor) Act(b *Builder, ctx context.Context, a *Action) error {
-	pr, err := b.runCover(a, ca.buildAction, a.Objdir, a.Package.GoFiles, a.Package.CgoFiles)
+	buildAction := ca.buildAction
+	if buildAction.Mode == "build-install" {
+		buildAction = buildAction.Deps[0]
+	}
+	pr, err := b.runCover(a, buildAction, a.Objdir, a.Package.GoFiles, a.Package.CgoFiles)
 	if err != nil {
 		return err
 	}

@@ -50,7 +50,7 @@ func logosWaitRegister(pd *pollDesc, mode int32) bool {
 		return false
 	}
 	lock(&logosWaitersLock)
-	if logosSlotCancelGet(gp.logosGroup) {
+	if logosSlotRegister(gp.logosGroup) {
 		atomic.Or32(&pd.logosCancel, logosCancelBit(mode))
 	}
 	logosWaiters = append(logosWaiters, logosWaiter{pd: pd, gp: gp, mode: mode, group: gp.logosGroup})
@@ -107,7 +107,10 @@ func logosCancelGroup(slot uint32) {
 	var toRun gList
 	var delta int32
 	lock(&logosWaitersLock)
-	logosSlotCancelSet(slot)
+	if !logosSlotCancelSet(slot) {
+		unlock(&logosWaitersLock)
+		return
+	}
 	for i := range logosWaiters {
 		w := &logosWaiters[i]
 		if w.group != slot {

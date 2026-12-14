@@ -1,0 +1,188 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env MIDBUILD_TOOL=compile
+env MIDBUILD_RESTORE_WITNESS=
+
+# Keep the shared standard-library cache. The fresh module directories give
+# the leaf compilations fresh action keys without -trimpath.
+go build -buildvcs=false -o $WORK/mutate$GOEXE ./cmd/mutate
+
+# Go rejects a leaf edit after its inputs were hashed.
+env MIDBUILD_IMPORTPATH=example.com/midgo/leaf
+env MIDBUILD_SOURCE=$PWD/leaf/leaf.go
+cp leaf/leaf.go $WORK/go-leaf.orig
+! go build -buildvcs=false -toolexec='"'$WORK/mutate$GOEXE'"' -o $WORK/go-app$GOEXE ./app
+stderr 'input changed during build'
+grep 'return "leaf-v2"' leaf/leaf.go
+! exists $WORK/go-app$GOEXE
+cp $WORK/go-leaf.orig leaf/leaf.go
+go build -x -buildvcs=false -o $WORK/go-app$GOEXE ./app
+stderr 'compile.*example\.com/midgo/leaf'
+exec $WORK/go-app$GOEXE
+stdout '^leaf-v1$'
+go build -x -buildvcs=false ./leaf
+! stderr 'compile.*example\.com/midgo/leaf'
+
+# LoGOs rejects the same edit to a .lgo input.
+cd lm
+env MIDBUILD_IMPORTPATH=example.com/midlgo/leaf
+env MIDBUILD_SOURCE=$PWD/leaf/leaf.lgo
+cp leaf/leaf.lgo $WORK/logos-leaf.orig
+! logos build -buildvcs=false -toolexec='"'$WORK/mutate$GOEXE'"' -o $WORK/logos-app$GOEXE ./app
+stderr 'input changed during build'
+grep 'return "leaf-v2"' leaf/leaf.lgo
+! exists $WORK/logos-app$GOEXE
+cp $WORK/logos-leaf.orig leaf/leaf.lgo
+logos build -x -buildvcs=false -o $WORK/logos-app$GOEXE ./app
+stderr 'compile.*example\.com/midlgo/leaf'
+exec $WORK/logos-app$GOEXE
+stdout '^leaf-v1$'
+logos build -x -buildvcs=false ./leaf
+! stderr 'compile.*example\.com/midlgo/leaf'
+
+# Go also rejects a leaf edit whose original bytes return before toolexec exits.
+cd ../restored
+env MIDBUILD_IMPORTPATH=example.com/midrestore/leaf
+env MIDBUILD_SOURCE=$PWD/leaf/leaf.go
+env MIDBUILD_RESTORE_WITNESS=$WORK/compiled-leaf.go
+cp leaf/leaf.go $WORK/restored-leaf.orig
+! go build -buildvcs=false -toolexec='"'$WORK/mutate$GOEXE'"' -o $WORK/restored-app$GOEXE ./app
+stderr 'input changed during build'
+grep 'return "leaf-v2"' $MIDBUILD_RESTORE_WITNESS
+cmp leaf/leaf.go $WORK/restored-leaf.orig
+! exists $WORK/restored-app$GOEXE
+go build -x -buildvcs=false -o $WORK/restored-app$GOEXE ./app
+stderr 'compile.*example\.com/midrestore/leaf'
+exec $WORK/restored-app$GOEXE
+stdout '^leaf-v1$'
+
+# Vet must not publish results for a source edited while the tool runs.
+env MIDBUILD_TOOL=vet
+env MIDBUILD_RESTORE_WITNESS=
+! go vet -json -buildvcs=false -toolexec='"'$WORK/mutate$GOEXE'"' ./leaf
+stderr 'input changed during build: .*leaf[/\\]leaf\.go'
+! stdout .
+grep 'return "leaf-v2"' leaf/leaf.go
+
+-- go.mod --
+module example.com/midgo
+
+go 1.27
+-- cmd/mutate/main.go --
+package main
+
+import (
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		log.Fatal("missing tool")
+	}
+	tool, args := os.Args[1], os.Args[2:]
+	cmd := exec.Command(tool, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if strings.TrimSuffix(filepath.Base(tool), ".exe") != os.Getenv("MIDBUILD_TOOL") ||
+		len(args) == 0 || args[0] == "-V=full" ||
+		os.Getenv("TOOLEXEC_IMPORTPATH") != os.Getenv("MIDBUILD_IMPORTPATH") {
+		must(cmd.Run())
+		return
+	}
+
+	source := os.Getenv("MIDBUILD_SOURCE")
+	if !filepath.IsAbs(source) {
+		log.Fatalf("MIDBUILD_SOURCE must be an absolute path, got %q", source)
+	}
+	witness := os.Getenv("MIDBUILD_RESTORE_WITNESS")
+	var original []byte
+	var originalMtime time.Time
+	if witness != "" {
+		var err error
+		original, err = os.ReadFile(source)
+		must(err)
+		info, err := os.Stat(source)
+		must(err)
+		originalMtime = info.ModTime()
+	}
+
+	must(os.WriteFile(source, []byte("package leaf\n\nfunc Name() string { return \"leaf-v2\" }\n"), 0666))
+	must(cmd.Run())
+
+	if witness != "" {
+		compiled, err := os.ReadFile(source)
+		must(err)
+		must(os.WriteFile(source, original, 0666))
+		changedMtime := originalMtime.Add(-24 * time.Hour)
+		must(os.Chtimes(source, changedMtime, changedMtime))
+		must(os.WriteFile(witness, compiled, 0666))
+	}
+}
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+-- leaf/leaf.go --
+package leaf
+
+func Name() string { return "leaf-v1" }
+-- app/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/midgo/leaf"
+)
+
+func main() {
+	fmt.Println(leaf.Name())
+}
+-- lm/go.mod --
+module example.com/midlgo
+
+go 1.27
+-- lm/leaf/leaf.lgo --
+package leaf
+
+func Name() string { return "leaf-v1" }
+-- lm/app/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/midlgo/leaf"
+)
+
+func main() {
+	fmt.Println(leaf.Name())
+}
+-- restored/go.mod --
+module example.com/midrestore
+
+go 1.27
+-- restored/leaf/leaf.go --
+package leaf
+
+func Name() string { return "leaf-v1" }
+-- restored/app/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/midrestore/leaf"
+)
+
+func main() {
+	fmt.Println(leaf.Name())
+}

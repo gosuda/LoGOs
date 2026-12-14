@@ -6,6 +6,7 @@ package work
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -454,11 +455,17 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		a.buildID = actionID + buildIDSeparator + mainpkg.buildID + buildIDSeparator + contentID
 	}
 
-	// If user requested -a, we force a rebuild, so don't use the cache.
-	if cfg.BuildA || logosEjectNoCache(a) || logosNextNoCache(a) {
+	// If user requested -a or a logos no-cache mode, force a rebuild.
+	var bypassReason string
+	if cfg.BuildA {
+		bypassReason = "build -a flag in use"
+	} else {
+		bypassReason = logosNoCacheReason(a)
+	}
+	if bypassReason != "" {
 		if p := a.Package; p != nil && !p.Stale {
 			p.Stale = true
-			p.StaleReason = "build -a flag in use"
+			p.StaleReason = bypassReason
 		}
 		// Begin saving output for later writing to cache.
 		a.output = []byte{}
@@ -562,7 +569,8 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	}
 
 	// Check to see if the action output is cached.
-	if file, _, err := cache.GetFile(c, actionHash); err == nil {
+	file, _, err := cache.GetFile(c, actionHash)
+	if err == nil {
 		if a.Mode == "preprocess PGO profile" {
 			// Preprocessed PGO profiles don't embed a build ID, so
 			// skip the build ID lookup.
@@ -603,7 +611,9 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	if p := a.Package; p != nil && !p.Stale {
 		p.Stale = true
 		p.StaleReason = "build ID mismatch"
-		if b.IsCmdList {
+		if errors.Is(err, cache.ErrVerifyMode) {
+			p.StaleReason = "GODEBUG=gocacheverify=1 in use"
+		} else if b.IsCmdList {
 			// Since we may end up printing StaleReason, include more detail.
 			for _, p1 := range p.Internal.Imports {
 				if p1.Stale && p1.StaleReason != "" {
@@ -666,6 +676,10 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 		if cfg.BuildN {
 			return nil
 		}
+	}
+
+	if file := changedInput(a); file != "" {
+		return fmt.Errorf("input changed during build: %s", file)
 	}
 
 	c := cache.Default()

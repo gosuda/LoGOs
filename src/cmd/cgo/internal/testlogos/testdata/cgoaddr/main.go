@@ -51,8 +51,11 @@ func checkObserved(want byte) {
 	}
 }
 
-func deferred(p *packet, evaluate func(*packet) *packet) {
+func deferred(p *packet, calls *int, evaluate func(*packet) *packet) {
 	defer C.consume(unsafe.Pointer(&evaluate(p).header))
+	if *calls != 1 {
+		panic(fmt.Sprintf("deferred address evaluated %d times before return, want 1", *calls))
+	}
 	p.header[0] = 29
 }
 
@@ -67,7 +70,7 @@ func main() {
 		C.consume(addr)
 	})
 	calls := 0
-	deferred(p, func(p *packet) *packet {
+	deferred(p, &calls, func(p *packet) *packet {
 		calls++
 		return p
 	})

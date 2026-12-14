@@ -14,6 +14,9 @@ import (
 // Keep findObject's returned base and span when the experiment is disabled.
 func logosCgoPointerObject(p unsafe.Pointer, span *mspan) (uintptr, *mspan) {
 	if goexperiment.LogosCgoOpt {
+		if span.spanclass.noscan() {
+			return 0, span
+		}
 		return span.objBase(uintptr(p)), span
 	}
 	base, span, _ := findObject(uintptr(p), 0, 0)

@@ -71,9 +71,11 @@ func appendEscape(dst, body []byte, i int) ([]byte, int, bool) {
 }
 
 func appendUnquoted(dst, body []byte) ([]byte, bool) {
-	end, sparse := skipPlainBytes(body, 0)
+	runStart := 0
+	end, sparse := skipPlainBytes(body, runStart)
 	dst = append(dst, body[:end]...)
 	for i := end; i < len(body); {
+		runLen := i - runStart
 		c := body[i]
 		switch {
 		case c == '\\':
@@ -92,7 +94,8 @@ func appendUnquoted(dst, body []byte) ([]byte, bool) {
 			dst = utf8.AppendRune(dst, r)
 			i += size
 		}
-		if sparse {
+		runStart = i
+		if sparse || retrySparse && runLen >= sparseSkip {
 			end, sparse = skipPlainBytes(body, i)
 			dst = append(dst, body[i:end]...)
 			i = end

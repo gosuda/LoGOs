@@ -22,6 +22,7 @@ const logosSlotLimit = 1<<32 - 1
 var (
 	logosSlotBits   []uint64
 	logosSlotCancel []uint64
+	logosSlotPolled []uint64
 	logosSlotHint   int
 )
 
@@ -50,6 +51,7 @@ func logosSlotTake() uint32 {
 		if w == len(logosSlotBits) {
 			logosSlotBits = append(logosSlotBits, 0)
 			logosSlotCancel = append(logosSlotCancel, 0)
+			logosSlotPolled = append(logosSlotPolled, 0)
 		}
 		free := ^logosSlotBits[w]
 		if free == 0 {
@@ -62,6 +64,7 @@ func logosSlotTake() uint32 {
 		}
 		logosSlotBits[w] |= 1 << bit
 		logosSlotCancel[w] &^= 1 << bit
+		logosSlotPolled[w] &^= 1 << bit
 		logosSlotHint = w
 		return uint32(slot)
 	}
@@ -78,22 +81,28 @@ func logosSlotFree(slot uint32) {
 	logosSlotHint = min(logosSlotHint, w)
 }
 
-func logosSlotCancelSet(slot uint32) {
-	if slot == 0 {
-		return
-	}
-	i := uint64(slot) - 1
-	w, mask := int(i/64), uint64(1)<<(i%64)
-	if w < len(logosSlotCancel) {
-		logosSlotCancel[w] |= mask
-	}
-}
-
-func logosSlotCancelGet(slot uint32) bool {
+func logosSlotCancelSet(slot uint32) (mayHaveWaiters bool) {
 	if slot == 0 {
 		return false
 	}
 	i := uint64(slot) - 1
 	w, mask := int(i/64), uint64(1)<<(i%64)
-	return w < len(logosSlotCancel) && logosSlotCancel[w]&mask != 0
+	if w >= len(logosSlotCancel) {
+		return true
+	}
+	logosSlotCancel[w] |= mask
+	return logosSlotPolled[w]&mask != 0
+}
+
+func logosSlotRegister(slot uint32) (canceled bool) {
+	if slot == 0 {
+		return false
+	}
+	i := uint64(slot) - 1
+	w, mask := int(i/64), uint64(1)<<(i%64)
+	if w >= len(logosSlotCancel) {
+		return false
+	}
+	logosSlotPolled[w] |= mask
+	return logosSlotCancel[w]&mask != 0
 }

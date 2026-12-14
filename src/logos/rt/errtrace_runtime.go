@@ -8,6 +8,7 @@ package rt
 
 import (
 	"strconv"
+	"strings"
 	"unsafe"
 )
 
@@ -49,14 +50,30 @@ func FormatTrace(trace []Site) string {
 	if len(trace) == 0 {
 		return ""
 	}
-	buf := make([]byte, 0, len(trace)*32)
-	for i, s := range trace {
-		if i > 0 {
-			buf = append(buf, '\n')
-		}
-		buf = append(buf, s.File...)
-		buf = append(buf, ':')
-		buf = strconv.AppendInt(buf, int64(s.Line), 10)
+	const shortFile = 32
+	if len(trace) == 1 && len(trace[0].File) <= shortFile {
+		var buf [shortFile + 1 + 20]byte
+		n := copy(buf[:], trace[0].File)
+		buf[n] = ':'
+		return string(strconv.AppendInt(buf[:n+1], int64(trace[0].Line), 10))
 	}
-	return string(buf)
+	if capacity := len(trace) * 32; capacity < 0 {
+		_ = make([]byte, 0, capacity)
+	}
+	size := len(trace)*6 - 1
+	for i := range trace {
+		size += len(trace[i].File)
+	}
+	var buf strings.Builder
+	buf.Grow(size)
+	scratch := [22]byte{':'}
+	for i, s := range trace {
+		buf.WriteString(s.File)
+		line := strconv.AppendInt(scratch[:1], int64(s.Line), 10)
+		if i+1 < len(trace) {
+			line = append(line, '\n')
+		}
+		buf.Write(line)
+	}
+	return buf.String()
 }

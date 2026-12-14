@@ -5,10 +5,10 @@
 package work
 
 import (
-	"fmt"
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
@@ -24,72 +24,124 @@ func logosBuiltPackage(a1 *Action) bool {
 	return true
 }
 
+func logosImportDependency(a *Action) bool {
+	if a == nil {
+		return false
+	}
+	switch a.Mode {
+	case "build check cache", "cover", "collect cgo", "install header", "preprocess PGO profile":
+		return false
+	}
+	return true
+}
+
+func logosSynthOwner(p *load.Package) bool {
+	if p.IsLogos() {
+		return true
+	}
+	if p.ImportPath != "simd" && p.ImportPath != load.SimdBridgePkg {
+		return false
+	}
+	return cfg.Experiment != nil && cfg.Experiment.SIMD &&
+		(cfg.Goarch == "amd64" || cfg.Goarch == "arm64" || cfg.Goarch == "wasm")
+}
+
+func logosCanSynthesizeImports(a *Action) bool {
+	if a == nil || a.Package == nil || cfg.BuildN || len(a.Deps) == 0 {
+		return false
+	}
+	if a.noSynthOwners && !slices.ContainsFunc(a.Deps, func(d *Action) bool {
+		return d != nil && d.Package != nil && d.Package.ImportPath != "" && !d.Package.Standard && !logosBuiltPackage(d)
+	}) {
+		return false
+	}
+	for _, direct := range a.Deps {
+		if !logosImportDependency(direct) {
+			continue
+		}
+		for _, transitive := range direct.Deps {
+			if logosImportDependency(transitive) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func logosIndexDirectImports(a *Action, have map[string]struct{}) map[string]struct{} {
+	have[a.Package.ImportPath] = struct{}{}
+	for _, a1 := range a.Deps {
+		if logosBuiltPackage(a1) {
+			have[a1.Package.ImportPath] = struct{}{}
+		}
+	}
+	var missingDirect map[string]struct{}
+	for _, a1 := range a.Deps {
+		if a1 == nil || a1.Package == nil || a1.Package.ImportPath == "" || a1.Package.Standard {
+			continue
+		}
+		if _, ok := have[a1.Package.ImportPath]; ok {
+			continue
+		}
+		if missingDirect == nil {
+			missingDirect = make(map[string]struct{})
+		}
+		missingDirect[a1.Package.ImportPath] = struct{}{}
+	}
+	return missingDirect
+}
+
 func logosSynthImports(a *Action) []*Action {
-	if a.Package == nil || cfg.BuildN {
+	if !logosCanSynthesizeImports(a) {
 		return nil
 	}
 	all := a.Package.IsLogos()
-	// SIMD-dependent exports can trigger rewriting in an ordinary Go importer.
-	// Only its existing support archives join the import config and action hash.
-	simd := cfg.Experiment != nil && cfg.Experiment.SIMD &&
-		(cfg.Goarch == "amd64" || cfg.Goarch == "arm64" || cfg.Goarch == "wasm")
-	needed := func(p *load.Package) bool {
-		return all || p.IsLogos() || simd && (p.ImportPath == "simd" || p.ImportPath == load.SimdBridgePkg)
+	return logosCollectSynthImports(a, func(p *load.Package) bool {
+		return all || logosSynthOwner(p)
+	})
+}
+
+type logosImportIndex struct {
+	have map[string]struct{}
+	seen map[*Action]struct{}
+}
+
+var logosImportIndices sync.Pool
+
+func logosCollectSynthImports(a *Action, needed func(*load.Package) bool) []*Action {
+	const maxPooledImports = 256
+	size := len(a.Deps) + 1
+	var index *logosImportIndex
+	if size <= maxPooledImports {
+		index, _ = logosImportIndices.Get().(*logosImportIndex)
 	}
-	byPath := make(map[string]*Action)
-	seenIdx := map[*Action]bool{a: true}
-	var index func(a1 *Action)
-	index = func(a1 *Action) {
-		if seenIdx[a1] {
-			return
-		}
-		seenIdx[a1] = true
-		if logosBuiltPackage(a1) {
-			if _, ok := byPath[a1.Package.ImportPath]; !ok {
-				byPath[a1.Package.ImportPath] = a1
-			}
-		}
-		for _, a2 := range a1.Deps {
-			index(a2)
-		}
-	}
-	for _, a1 := range a.Deps {
-		index(a1)
-	}
-	have := make(map[string]bool)
-	have[a.Package.ImportPath] = true
-	for _, a1 := range a.Deps {
-		if logosBuiltPackage(a1) {
-			have[a1.Package.ImportPath] = true
+	if index == nil {
+		index = &logosImportIndex{
+			have: make(map[string]struct{}, size),
+			seen: make(map[*Action]struct{}, size),
 		}
 	}
+	have, seen := index.have, index.seen
+	missingDirect := logosIndexDirectImports(a, have)
+	seen[a] = struct{}{}
 	var extra []*Action
-	for _, a1 := range a.Deps {
-		p1 := a1.Package
-		if p1 == nil || p1.ImportPath == "" || p1.Standard {
-			continue
-		}
-		if have[p1.ImportPath] {
-			continue
-		}
-		real, ok := byPath[p1.ImportPath]
-		if !ok || real.Package == nil || real.Package.Standard {
-			continue
-		}
-		have[p1.ImportPath] = true
-		extra = append(extra, real)
-	}
-	seen := map[*Action]bool{a: true}
 	var walk func(a1 *Action)
 	walk = func(a1 *Action) {
-		if seen[a1] {
+		if !logosImportDependency(a1) {
 			return
 		}
-		seen[a1] = true
-		if p1 := a1.Package; p1 != nil && p1.ImportPath != "" && !have[p1.ImportPath] && needed(p1) {
-			if real, ok := byPath[p1.ImportPath]; ok && real.Package != nil && needed(real.Package) {
-				have[p1.ImportPath] = true
-				extra = append(extra, real)
+		if _, ok := seen[a1]; ok {
+			return
+		}
+		seen[a1] = struct{}{}
+		if logosBuiltPackage(a1) {
+			p1 := a1.Package
+			if _, ok := have[p1.ImportPath]; !ok {
+				have[p1.ImportPath] = struct{}{}
+				_, isMissingDirect := missingDirect[p1.ImportPath]
+				if (isMissingDirect && !p1.Standard) || needed(p1) {
+					extra = append(extra, a1)
+				}
 			}
 		}
 		for _, a2 := range a1.Deps {
@@ -99,20 +151,45 @@ func logosSynthImports(a *Action) []*Action {
 	for _, a1 := range a.Deps {
 		walk(a1)
 	}
+	if max(size, len(have), len(seen)) <= maxPooledImports {
+		clear(have)
+		clear(seen)
+		logosImportIndices.Put(index)
+	}
 	slices.SortFunc(extra, func(x, y *Action) int {
 		return strings.Compare(x.Package.ImportPath, y.Package.ImportPath)
 	})
 	return extra
 }
 
-func logosSynthImportCfg(w io.Writer, a *Action) {
-	for _, a1 := range logosSynthImports(a) {
-		fmt.Fprintf(w, "packagefile %s=%s\n", a1.Package.ImportPath, a1.built)
+func writeLogosSynthImportCfg(w io.Writer, synth []*Action) {
+	var line []byte
+	for _, a1 := range synth {
+		line = append(line[:0], "packagefile "...)
+		line = append(line, a1.Package.ImportPath...)
+		line = append(line, '=')
+		line = append(line, a1.built...)
+		line = append(line, '\n')
+		w.Write(line)
 	}
 }
 
-func logosSynthActionID(h io.Writer, a *Action) {
-	for _, a1 := range logosSynthImports(a) {
-		fmt.Fprintf(h, "synthimport %s %s\n", a1.Package.ImportPath, contentID(a1.buildID))
+func writeLogosSynthActionID(h io.Writer, synth []*Action) {
+	var line []byte
+	for _, a1 := range synth {
+		line = append(line[:0], "synthimport "...)
+		line = append(line, a1.Package.ImportPath...)
+		line = append(line, ' ')
+		line = append(line, contentID(a1.buildID)...)
+		line = append(line, '\n')
+		h.Write(line)
 	}
+}
+
+func logosSynthImportCfg(w io.Writer, a *Action) {
+	writeLogosSynthImportCfg(w, logosSynthImports(a))
+}
+
+func logosSynthActionID(h io.Writer, a *Action) {
+	writeLogosSynthActionID(h, logosSynthImports(a))
 }

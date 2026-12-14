@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/godebug"
+	"internal/goos"
 	"io"
 	"io/fs"
 	"os"
@@ -114,8 +115,19 @@ func Open(dir string) (*DiskCache, error) {
 }
 
 // fileName returns the name of the file corresponding to the given id.
+// Every caller passes a one-byte key: "a" for actions, "d" for outputs.
 func (c *DiskCache) fileName(id [HashSize]byte, key string) string {
-	return filepath.Join(c.dir, fmt.Sprintf("%02x", id[0]), fmt.Sprintf("%x", id)+"-"+key)
+	var buf [2 + 1 + hexSize + 1 + 1]byte
+	hex.Encode(buf[3:3+hexSize], id[:])
+	buf[0] = buf[3]
+	buf[1] = buf[4]
+	buf[2] = filepath.Separator
+	buf[3+hexSize] = '-'
+	buf[len(buf)-1] = key[0]
+	if goos.IsUnix && c.dir != "" {
+		return filepath.Clean(c.dir + "/" + string(buf[:]))
+	}
+	return filepath.Join(c.dir, string(buf[:]))
 }
 
 // An entryNotFoundError indicates that a cache entry was not found, with an
@@ -152,7 +164,8 @@ const (
 // GODEBUG=gocacheverify=1.
 var verify = false
 
-var errVerifyMode = errors.New("gocacheverify=1")
+// ErrVerifyMode is the reason a Get miss reports in verify mode.
+var ErrVerifyMode = errors.New("gocacheverify=1")
 
 // DebugTest is set when GODEBUG=gocachetest=1 is in the environment.
 var DebugTest = false
@@ -186,7 +199,7 @@ func initEnv() {
 // saved file for that output ID is still available.
 func (c *DiskCache) Get(id ActionID) (Entry, error) {
 	if verify {
-		return Entry{}, &entryNotFoundError{Err: errVerifyMode}
+		return Entry{}, &entryNotFoundError{Err: ErrVerifyMode}
 	}
 	return c.get(id)
 }
@@ -202,7 +215,8 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	missing := func(reason error) (Entry, error) {
 		return Entry{}, &entryNotFoundError{Err: reason}
 	}
-	f, err := os.Open(c.fileName(id, "a"))
+	name := c.fileName(id, "a")
+	f, err := os.Open(name)
 	if err != nil {
 		return missing(err)
 	}
@@ -255,7 +269,7 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 		return missing(errors.New("negative timestamp"))
 	}
 
-	c.markUsed(c.fileName(id, "a"))
+	c.markUsed(name)
 
 	return Entry{buf, size, time.Unix(0, tm)}, nil
 }
@@ -272,6 +286,9 @@ func GetFile(c Cache, id ActionID) (file string, entry Entry, err error) {
 	if err != nil {
 		return "", Entry{}, &entryNotFoundError{Err: err}
 	}
+	if info.IsDir() {
+		return "", Entry{}, &entryNotFoundError{Err: errors.New("file is a directory")}
+	}
 	if info.Size() != entry.Size {
 		return "", Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
 	}
@@ -286,7 +303,13 @@ func GetBytes(c Cache, id ActionID) ([]byte, Entry, error) {
 	if err != nil {
 		return nil, entry, err
 	}
-	data, _ := os.ReadFile(c.OutputFile(entry.OutputID))
+	data, err := os.ReadFile(c.OutputFile(entry.OutputID))
+	if err != nil {
+		return nil, Entry{}, &entryNotFoundError{Err: err}
+	}
+	if int64(len(data)) != entry.Size {
+		return nil, Entry{}, &entryNotFoundError{Err: errors.New("file incomplete")}
+	}
 	if sha256.Sum256(data) != entry.OutputID {
 		return nil, entry, &entryNotFoundError{Err: errors.New("bad checksum")}
 	}
@@ -305,8 +328,21 @@ func GetMmap(c Cache, id ActionID) ([]byte, Entry, bool, error) {
 	if err != nil {
 		return nil, entry, false, err
 	}
-	md, opened, err := mmap.Mmap(c.OutputFile(entry.OutputID))
+	file := c.OutputFile(entry.OutputID)
+	if entry.Size == 0 {
+		info, err := os.Stat(file)
+		if err != nil {
+			return nil, Entry{}, false, &entryNotFoundError{Err: err}
+		}
+		if info.IsDir() {
+			return nil, Entry{}, false, &entryNotFoundError{Err: errors.New("file is a directory")}
+		}
+	}
+	md, opened, err := mmap.Mmap(file)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, Entry{}, opened, &entryNotFoundError{Err: err}
+		}
 		return nil, Entry{}, opened, err
 	}
 	if int64(len(md.Data)) != entry.Size {
@@ -567,7 +603,7 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 	if _, err := file.Seek(0, 0); err != nil {
 		return OutputID{}, 0, err
 	}
-	size, err := io.Copy(h, file)
+	size, err := copyToHash(h, file)
 	if err != nil {
 		return OutputID{}, 0, err
 	}
@@ -591,6 +627,22 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 func PutBytes(c Cache, id ActionID, data []byte) error {
 	_, _, err := c.Put(id, bytes.NewReader(data))
 	return err
+
+}
+
+func copyFilePrefix(w io.Writer, file io.ReadSeeker, n int64) error {
+	if _, ok := file.(*os.File); !ok {
+		_, err := io.CopyN(w, file, n)
+		return err
+	}
+	written, err := copyWithHashBuffer(w, io.LimitReader(file, n))
+	if written == n {
+		return nil
+	}
+	if written < n && err == nil {
+		return io.EOF
+	}
+	return err
 }
 
 // copyFile copies file into the cache, expecting it to have the given
@@ -607,7 +659,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 			if !os.IsNotExist(err) {
 				return err
 			}
-			if err := os.Mkdir(name, 0o777); err != nil {
+			if err := os.Mkdir(name, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
 				return err
 			}
 			if info, err = os.Stat(name); err != nil {
@@ -626,7 +678,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// Check hash.
 		if f, err := os.Open(name); err == nil {
 			h := sha256.New()
-			io.Copy(h, f)
+			copyToHash(h, f)
 			f.Close()
 			var out2 OutputID
 			h.Sum(out2[:0])
@@ -671,9 +723,10 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 	}
 	h := sha256.New()
 	w := io.MultiWriter(f, h)
-	if _, err := io.CopyN(w, file, size-1); err != nil {
+	if err := copyFilePrefix(w, file, size-1); err != nil {
 		f.Truncate(0)
 		return err
+
 	}
 	// Check last byte before writing it; writing it will make the size match
 	// what other processes expect to find and might cause them to start

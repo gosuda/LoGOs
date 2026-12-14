@@ -24,6 +24,12 @@ func logosEjectFlag(f string) bool {
 	return strings.HasPrefix(f, "-logos.eject=")
 }
 
-func logosNextNoCache(a *Action) bool {
-	return a != nil && a.Package != nil && a.Package.Internal.LogosNext
+func logosNoCacheReason(a *Action) string {
+	if logosEjectNoCache(a) {
+		return "logos eject in use"
+	}
+	if a != nil && a.Package != nil && a.Package.Internal.LogosNext {
+		return "logos next in use"
+	}
+	return ""
 }

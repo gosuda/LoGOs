@@ -1,0 +1,50 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+# The generated test main is an absolute cache path, not a file under the module.
+logos list -test -compiled .
+! stderr 'input changed during build'
+stdout '^example\.com/absinputs\.test$'
+logos build -buildvcs=false -o $WORK/app$GOEXE .
+! stderr 'input changed during build'
+exec $WORK/app$GOEXE
+stdout '^before$'
+
+cp updated.txt message.lgo
+logos list -test -compiled .
+! stderr 'input changed during build'
+stdout '^example\.com/absinputs\.test$'
+logos build -buildvcs=false -o $WORK/app$GOEXE .
+! stderr 'input changed during build'
+exec $WORK/app$GOEXE
+stdout '^after$'
+
+-- go.mod --
+module example.com/absinputs
+
+go 1.27
+-- main.lgo --
+package main
+
+import "fmt"
+
+func main() { fmt.Println(message) }
+-- message.lgo --
+package main
+
+const message = "before"
+-- updated.txt --
+package main
+
+const message = "after"
+-- message_test.lgo --
+package main
+
+import "testing"
+
+func TestMessage(t *testing.T) {
+	if message == "" {
+		t.Fatal("empty message")
+	}
+}

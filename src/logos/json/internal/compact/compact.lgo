@@ -22,10 +22,9 @@ const hex = "0123456789abcdef"
 // compaction and no escaping are returned unchanged after a Valid
 // check, so generated output costs one scan and no copy.
 func Escaped(src []byte) ([]byte, error) {
-	if clean(src) {
-		if stdjson.Valid(src) {
-			return src, nil
-		}
+	value := bytes.TrimSuffix(src, []byte{'\n'})
+	if clean(value) && stdjson.Valid(value) {
+		return value, nil
 	}
 	var buf bytes.Buffer
 	buf.Grow(len(src))

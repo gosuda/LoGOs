@@ -10,6 +10,7 @@ import (
 	"cmd/cgo/internal/cgotest"
 	"debug/elf"
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"go/build"
@@ -204,11 +205,33 @@ func TestMain(m *testing.M) {
 	os.Exit(exitCode)
 }
 
-// cloneTestdataModule clones the packages from src/testshared into gopath.
+// cloneTestdataModule copies the packages from testdata into gopath.
+// The copy holds regular files only: tests rewrite and restamp them, and
+// those changes must not reach the shared testdata of concurrent runs.
 // It returns the directory within gopath at which the module root is located.
 func cloneTestdataModule(gopath string) (string, error) {
+	const srcRoot = "testdata"
+	info, err := os.Lstat(srcRoot)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", fmt.Errorf("testdata source root %s is not a real directory (mode %v)", srcRoot, info.Mode())
+	}
 	modRoot := filepath.Join(gopath, "src", "testshared")
-	if err := cgotest.OverlayDir(modRoot, "testdata"); err != nil {
+	if err := os.CopyFS(modRoot, os.DirFS(srcRoot)); err != nil {
+		return "", err
+	}
+	if err := filepath.WalkDir(modRoot, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		typ := d.Type()
+		if !typ.IsRegular() && !typ.IsDir() {
+			return fmt.Errorf("cloned testdata entry %s is not a regular file or directory (mode %v)", path, typ)
+		}
+		return nil
+	}); err != nil {
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(modRoot, "go.mod"), []byte("module testshared\n"), 0644); err != nil {
@@ -887,31 +910,14 @@ func touch(t *testing.T, path string) (cleanup func()) {
 		data = append(data, '\n')
 	}
 
-	// If the file is still a symlink from an overlay, delete it so that we will
-	// replace it with a regular file instead of overwriting the symlinked one.
-	fi, err := os.Lstat(path)
-	if err == nil && !fi.Mode().IsRegular() {
-		fi, err = os.Stat(path)
-		if err := os.Remove(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// If we're replacing a symlink to a read-only file, make the new file
-	// user-writable.
-	perm := fi.Mode().Perm() | 0200
-
-	if err := os.WriteFile(path, data, perm); err != nil {
+	if err := os.WriteFile(path, data, 0666); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, nearlyNew, nearlyNew); err != nil {
 		t.Fatal(err)
 	}
 	return func() {
-		if err := os.WriteFile(path, old, perm); err != nil {
+		if err := os.WriteFile(path, old, 0666); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1181,4 +1187,49 @@ func TestStd(t *testing.T) {
 	// Issue #58966.
 	runWithEnv(t, "testing issue #58966", []string{"GOROOT=" + oldGOROOT, "GOEXPERIMENT=nosimd"},
 		filepath.Join(oldGOROOT, "bin", "go"), "run", "-linkshared", "-pkgdir="+tmpDir, "./issue58966/main.go")
+}
+
+func TestCloneTestdataRejectsSymlink(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+
+	t.Run("NestedEntry", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "shared.go")
+		if err := os.WriteFile(target, []byte("package depBase\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		depDir := filepath.Join(root, "testdata", "depBase")
+		if err := os.MkdirAll(depDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(depDir, "dep.go")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		if _, err := cloneTestdataModule(filepath.Join(root, "gopath")); err == nil {
+			t.Fatal("cloneTestdataModule succeeded despite symlink in testdata")
+		}
+	})
+	t.Run("SymlinkRoot", func(t *testing.T) {
+		root := t.TempDir()
+		realdata := filepath.Join(root, "realdata")
+		depDir := filepath.Join(realdata, "depBase")
+		if err := os.MkdirAll(depDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte("package depBase\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(realdata, filepath.Join(root, "testdata")); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(root)
+		gopath := filepath.Join(root, "gopath")
+		if _, err := cloneTestdataModule(gopath); err == nil {
+			t.Fatal("cloneTestdataModule succeeded despite symlink in testdata")
+		}
+		if _, err := os.Lstat(gopath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("os.Lstat(gopath) err = %v, want os.ErrNotExist", err)
+		}
+	})
 }
