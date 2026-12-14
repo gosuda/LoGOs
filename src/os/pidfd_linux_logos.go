@@ -124,7 +124,7 @@ func (c *pidfdCache) checkSlow(probe func() error) error {
 	terminal := pidfdState(c.state.Load()) != pidfdUnknown
 	if c.hasPendingReap() {
 		if err := c.drainPending(); err != nil && !terminal {
-			return err
+			return cloneProbeError{err}
 		}
 	}
 	if terminal {

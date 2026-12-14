@@ -683,14 +683,15 @@ func TestPidfdCacheStateMachine(t *testing.T) {
 			}
 			return nil
 		}
-		if got := cache.Check(probe); got != syscall.EAGAIN || calls != 0 || drains != 1 {
-			t.Fatalf("first Check = %v calls=%d drains=%d, want %v calls=0 drains=1", got, calls, drains, syscall.EAGAIN)
+		if got := cache.Check(probe); !errors.Is(got, drainErr) || !os.IsTransientCloneFailure(got) || calls != 0 || drains != 1 {
+			t.Fatalf("first Check = %v calls=%d drains=%d, want transient clone error wrapping %v calls=0 drains=1", got, calls, drains, drainErr)
 		}
 		if !pending.Load() {
 			t.Fatalf("pending reap cleared despite drain error, calls=%d drains=%d", calls, drains)
 		}
-		if got := cache.Check(probe); got != syscall.EAGAIN || calls != 0 || drains != 2 {
-			t.Fatalf("second Check = %v calls=%d drains=%d, want %v calls=0 drains=2", got, calls, drains, syscall.EAGAIN)
+		drainErr = syscall.EINTR
+		if got := cache.Check(probe); !errors.Is(got, drainErr) || !os.IsTransientCloneFailure(got) || calls != 0 || drains != 2 {
+			t.Fatalf("second Check = %v calls=%d drains=%d, want transient clone error wrapping %v calls=0 drains=2", got, calls, drains, drainErr)
 		}
 		drainErr = nil
 		if got := cache.Check(probe); got != nil || calls != 1 || drains != 3 {
