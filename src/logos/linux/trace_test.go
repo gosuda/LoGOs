@@ -185,7 +185,7 @@ const (
 	syscallInfoExit      = 2
 )
 
-var errSyscallInfoUnsupported = errors.New("ptrace syscall info unsupported")
+var errTraceUnavailable = errors.New("tracing unavailable")
 
 // traceCase runs the named case in a traced helper and returns the counted
 // calls between the markers and the descriptor and error that the case
@@ -214,7 +214,7 @@ func traceCase(t *testing.T, name string) (calls []sysCall, n int, errText strin
 		cmd.Process.Kill()
 	}
 	werr := cmd.Wait()
-	if errors.Is(err, errSyscallInfoUnsupported) {
+	if errors.Is(err, errTraceUnavailable) {
 		// The child was already killed and waited for above, so a
 		// werr that is not the expected *exec.ExitError from that
 		// kill is a cleanup wait failure.
@@ -245,6 +245,9 @@ func follow(pid int) ([]sysCall, error) {
 		return nil, fmt.Errorf("first stop %#x", ws)
 	}
 	if err := syscall.PtraceSetOptions(pid, syscall.PTRACE_O_TRACESYSGOOD|ptraceOExitKill); err != nil {
+		if os.IsPermission(err) {
+			return nil, fmt.Errorf("%w: PTRACE_SETOPTIONS: %w", errTraceUnavailable, err)
+		}
 		return nil, err
 	}
 	var calls []sysCall
@@ -269,7 +272,7 @@ func follow(pid int) ([]sysCall, error) {
 		_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, ptraceGetSyscallInfo, uintptr(pid), unsafe.Sizeof(info), uintptr(unsafe.Pointer(&info)), 0, 0)
 		if errno != 0 {
 			if errno == syscall.EIO || errno == syscall.ENOSYS || errno == syscall.EINVAL {
-				return nil, fmt.Errorf("%w: %w", errSyscallInfoUnsupported, errno)
+				return nil, fmt.Errorf("%w: %w", errTraceUnavailable, errno)
 			}
 			return nil, errno
 		}
