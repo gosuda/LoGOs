@@ -27,7 +27,7 @@ func Fprint(w io.Writer, x Node, form Form) (n int, err error) {
 	p := printer{
 		output:     w,
 		form:       form,
-		linebreaks: form == 0,
+		linebreaks: form == 0 || form == SignatureForm,
 	}
 
 	defer func() {
@@ -364,7 +364,7 @@ func (p *printer) printRawNode(n Node) {
 	case *FuncLit:
 		p.print(n.Type, blank)
 		if n.Body != nil {
-			if p.form == ShortForm {
+			if p.form == ShortForm || p.form == SignatureForm {
 				p.print(_Lbrace)
 				if len(n.Body.List) > 0 {
 					p.print(_Name, "…")
@@ -696,7 +696,7 @@ func (p *printer) printRawNode(n Node) {
 			p.printParameterList(n.TParamList, _Func)
 		}
 		p.printSignature(n.Type)
-		if n.Body != nil {
+		if n.Body != nil && p.form != SignatureForm {
 			p.print(blank, n.Body)
 		}
 

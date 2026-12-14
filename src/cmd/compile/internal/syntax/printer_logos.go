@@ -4,6 +4,8 @@
 
 package syntax
 
+const SignatureForm = ShortForm + 1
+
 func printLogos(p *printer, n Node) {
 	switch n := n.(type) {
 	case *TryExpr:
@@ -11,7 +13,18 @@ func printLogos(p *printer, n Node) {
 	case *SpreadExpr:
 		p.print(_Dot, _Dot, n.X)
 	case *InterpExpr:
-		p.print(_Name, n.Raw)
+		raw := n.Raw
+		if p.form == SignatureForm {
+			Inspect(n, func(node Node) bool {
+				switch node.(type) {
+				case *FuncLit, *LambdaExpr:
+					raw = `$"…"`
+					return false
+				}
+				return true
+			})
+		}
+		p.print(_Name, raw)
 	case *OptionType:
 		if _, ok := n.Elem.(*OptionType); ok {
 			p.print(_Lparen, n.Elem, _Rparen, _Question)
@@ -106,7 +119,11 @@ func printLogos(p *printer, n Node) {
 			p.print(_Rparen)
 		}
 		p.print(blank, _FatArrow, blank)
-		p.printNode(n.Body)
+		if p.form == SignatureForm {
+			p.print(_Name, "…")
+		} else {
+			p.printNode(n.Body)
+		}
 	case *ConstIfStmt:
 		p.print(_Const, blank, _If, blank, n.Cond, blank, n.Then)
 		if n.Else != nil {
