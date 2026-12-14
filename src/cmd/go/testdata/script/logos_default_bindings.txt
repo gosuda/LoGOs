@@ -531,3 +531,65 @@ func checkHiddenHelperNames() {
 	empty := &producer.Settings{}
 	fmt.Println("hidden helper", named.Level(), named.Name, empty.Level(), empty.Name, producer.ShadowLevel())
 }
+-- bindings/producer/option_rows.lgo --
+package producer
+
+type OptionRows []struct{ X int? = 1; n int = 2 }
+type OptionPointers []*struct{ X int?; n int = 3 }
+
+func (r OptionRows) Hidden(i int) int {
+	return r[i].n
+}
+-- bindings/option_rows.lgo --
+package main
+
+import "example.com/defaultbindings/producer"
+
+func init() {
+	rows := producer.OptionRows{{}, {X: 0}, {X: nil}}
+	if (rows[0].X ?? -1) != 1 || (rows[1].X ?? -1) != 0 || (rows[2].X ?? -1) != -1 {
+		panic("imported element option lost its default, explicit zero, or absence")
+	}
+	for i := range rows {
+		if rows.Hidden(i) != 2 {
+			panic("imported element option prevented private initialization")
+		}
+	}
+	pointers := producer.OptionPointers{{X: 4}, {}}
+	if (pointers[0].X ?? -1) != 4 || (pointers[1].X ?? -1) != -1 {
+		panic("private initializer changed a non-defaulted option")
+	}
+}
+-- bindings/producer/option_named.lgo --
+package producer
+
+type Maybe int?
+type link (*link)?
+
+type MaybeRows []struct{ X Maybe; All []Maybe; N int = 4; n int = 5 }
+type LinkRows []struct{ x link; N int = 1 }
+
+func (r MaybeRows) Hidden(i int) int {
+	return r[i].n
+}
+
+func (r LinkRows) Linked(i int) bool {
+	return r[i].x != nil
+}
+-- bindings/option_named.lgo --
+package main
+
+import "example.com/defaultbindings/producer"
+
+func init() {
+	rows := producer.MaybeRows{{}, {N: 0}}
+	var first producer.Maybe = rows[0].X
+	var all []producer.Maybe = rows[1].All
+	if first != nil || all != nil || rows[0].N != 4 || rows[1].N != 0 || rows.Hidden(1) != 5 {
+		panic("defined option element field gained an option or lost a default")
+	}
+	links := producer.LinkRows{{}, {N: 2}}
+	if links[0].N != 1 || links[1].N != 2 || links.Linked(0) {
+		panic("self-referential option element lost a default")
+	}
+}

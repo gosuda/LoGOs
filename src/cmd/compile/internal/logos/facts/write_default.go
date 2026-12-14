@@ -5,6 +5,7 @@
 package facts
 
 import (
+	"go/token"
 	"strconv"
 	"strings"
 
@@ -52,13 +53,21 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 		}
 		st, ok := named.Origin().Underlying().(*types2.Struct)
 		if !ok {
+			owner := named.Obj().Name()
 			WalkDefaultElements(types2.LogosCtNamedRHS(named.Origin()), "", func(path string, elem *types2.Struct) {
-				for _, d := range info.LogosFieldDefaults[elem] {
+				defaults := info.LogosFieldDefaults[elem]
+				if len(defaults) == 0 {
+					return
+				}
+				factories := make(map[string]string, len(defaults))
+				for _, d := range defaults {
 					if d.Owner == "" {
-						name := named.Obj().Name()
-						add(DefaultFact{Type: name + "." + path, Field: d.Field, Text: name + "/" + ElementDefaultName(name, path, d.Field)})
+						factory := ElementDefaultName(owner, path, d.Field)
+						factories[d.Field] = factory
+						add(DefaultFact{Type: owner + "." + path, Field: d.Field, Text: owner + "/" + factory})
 					}
 				}
+				writeElementOpts(f, owner, path, elem, factories)
 			})
 			continue
 		}
@@ -70,6 +79,45 @@ func writeDefaults(pkg *types2.Package, info *types2.Info, f *Facts) {
 				add(DefaultFact{Type: named.Obj().Name(), Field: d.Field, Text: d.Owner + "/" + t})
 			}
 		}
+	}
+}
+
+// writeElementOpts records the options that the collection declaration
+// spells in an element, on the collection and on the factories, alias, and
+// helper generated for that element. An option inside a field of defined
+// type stays on that type's declaration.
+func writeElementOpts(f *Facts, owner, path string, elem *types2.Struct, factories map[string]string) {
+	var alias string
+	for field := range factories {
+		if !token.IsExported(field) {
+			alias = ElementDefaultName(owner, path, "")
+			break
+		}
+	}
+	emit := func(object, at string) {
+		f.Opts = appendUnique(f.Opts, PathFact{Object: object, Path: at})
+	}
+	prefix := strings.Join(strings.Split(path, ""), ".") + "."
+	seen := make(map[*types2.Named]bool)
+	for i := range elem.NumFields() {
+		field := elem.Field(i)
+		if field.Name() == "_" {
+			continue
+		}
+		head := "F" + field.Name()
+		factory := factories[field.Name()]
+		walkOwnedOpts(field.Type(), []string{head}, func(steps []string) {
+			at := joinPath(steps)
+			emit(owner, prefix+at)
+			if factory != "" {
+				emit(factory, "R0"+at[len(head):])
+			}
+			if alias != "" {
+				emit(alias, at)
+				emit(alias+"_", "P0.D."+at)
+				emit(alias+"_", "R0.D."+at)
+			}
+		}, seen)
 	}
 }
 

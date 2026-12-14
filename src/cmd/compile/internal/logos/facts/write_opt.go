@@ -129,102 +129,106 @@ func walkAliasQuals(name string, rhs types2.Type, emitOpt, emitConst func(string
 }
 
 func walkQualType(t types2.Type, path []string, object string, emitOpt, emitConst func(string, string), seen map[types2.Type]bool) {
-	if t == nil {
-		return
-	}
-	if opt, ok := unaliasAs[*types2.Option](t); ok {
+	switch u := types2.Unalias(t).(type) {
+	case *types2.Option:
 		if emitOpt != nil {
 			emitOpt(object, joinPath(path))
 		}
-		walkQualType(opt.Elem, append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
-		return
-	}
-	if c, ok := unaliasAs[*types2.ConstView](t); ok {
+		walkQualType(u.Elem, append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
+	case *types2.ConstView:
 		if emitConst != nil {
 			emitConst(object, joinPath(path))
 		}
-		walkQualType(c.Elem, append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
-		return
-	}
-	u := types2.Unalias(t)
-	if tuple, ok := u.(*types2.LogosTuple); ok {
-		u = tuple.Underlying()
-	}
-	switch u := u.(type) {
-	case *types2.Slice:
-		walkQualType(u.Elem(), append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
-	case *types2.Array:
-		walkQualType(u.Elem(), append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
-	case *types2.Map:
-		walkQualType(u.Key(), append(slices.Clone(path), "K"), object, emitOpt, emitConst, seen)
-		walkQualType(u.Elem(), append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
-	case *types2.Pointer:
-		walkQualType(u.Elem(), append(slices.Clone(path), "D"), object, emitOpt, emitConst, seen)
-	case *types2.Chan:
-		walkQualType(u.Elem(), append(slices.Clone(path), "D"), object, emitOpt, emitConst, seen)
-	case *types2.Signature:
-		if params := u.Params(); params != nil {
-			for i := range params.Len() {
-				v := params.At(i)
-				if v == nil {
-					continue
-				}
-				walkQualType(v.Type(), append(slices.Clone(path), fmt.Sprintf("P%d", i)), object, emitOpt, emitConst, seen)
-			}
-		}
-		if results := u.Results(); results != nil {
-			for i := range results.Len() {
-				v := results.At(i)
-				if v == nil {
-					continue
-				}
-				walkQualType(v.Type(), append(slices.Clone(path), fmt.Sprintf("R%d", i)), object, emitOpt, emitConst, seen)
-			}
-		}
-	case *types2.Struct:
-		for i := range u.NumFields() {
-			f := u.Field(i)
-			if f == nil || !f.Exported() {
-				continue
-			}
-			walkQualType(f.Type(), append(slices.Clone(path), "F"+f.Name()), object, emitOpt, emitConst, seen)
-		}
-	case *types2.Interface:
-		for i := range u.NumExplicitMethods() {
-			m := u.ExplicitMethod(i)
-			if m == nil || !m.Exported() {
-				continue
-			}
-			sig, ok := m.Type().(*types2.Signature)
-			if !ok {
-				continue
-			}
-			base := append(slices.Clone(path), "M"+m.Name())
-			if params := sig.Params(); params != nil {
-				for j := range params.Len() {
-					v := params.At(j)
-					if v == nil {
-						continue
-					}
-					walkQualType(v.Type(), append(slices.Clone(base), fmt.Sprintf("P%d", j)), object, emitOpt, emitConst, seen)
-				}
-			}
-			if results := sig.Results(); results != nil {
-				for j := range results.Len() {
-					v := results.At(j)
-					if v == nil {
-						continue
-					}
-					walkQualType(v.Type(), append(slices.Clone(base), fmt.Sprintf("R%d", j)), object, emitOpt, emitConst, seen)
-				}
-			}
-		}
+		walkQualType(u.Elem, append(slices.Clone(path), "E"), object, emitOpt, emitConst, seen)
 	case *types2.Named:
+		// A defined option or constant view reaches its qualifier through
+		// this guard too, so a type that holds itself ends here.
 		if seen[u] {
 			return
 		}
 		seen[u] = true
 		walkQualType(u.Underlying(), path, object, emitOpt, emitConst, seen)
 		delete(seen, u)
+	default:
+		walkQualChildren(u, path, func(t types2.Type, path []string) {
+			walkQualType(t, path, object, emitOpt, emitConst, seen)
+		})
+	}
+}
+
+// walkOwnedOpts reports the option paths in t that the enclosing
+// declaration spells itself. A defined type keeps its options on its own
+// declaration, so the walk stops at its use; an instance of a generic type
+// is walked through its instantiated structure, where its type arguments
+// sit, unless it is a defined option.
+func walkOwnedOpts(t types2.Type, path []string, emit func([]string), seen map[*types2.Named]bool) {
+	switch u := types2.Unalias(t).(type) {
+	case *types2.Option:
+		emit(path)
+		walkOwnedOpts(u.Elem, append(slices.Clone(path), "E"), emit, seen)
+	case *types2.ConstView:
+		walkOwnedOpts(u.Elem, append(slices.Clone(path), "E"), emit, seen)
+	case *types2.Named:
+		if u.TypeArgs().Len() == 0 || seen[u] {
+			return
+		}
+		under := u.Underlying()
+		if _, ok := under.(*types2.Option); ok {
+			return
+		}
+		seen[u] = true
+		walkOwnedOpts(under, path, emit, seen)
+		delete(seen, u)
+	default:
+		walkQualChildren(u, path, func(t types2.Type, path []string) {
+			walkOwnedOpts(t, path, emit, seen)
+		})
+	}
+}
+
+// walkQualChildren visits each position directly inside t that a
+// qualifier path names.
+func walkQualChildren(t types2.Type, path []string, visit func(types2.Type, []string)) {
+	at := func(t types2.Type, steps ...string) {
+		visit(t, append(slices.Clone(path), steps...))
+	}
+	sig := func(s *types2.Signature, steps ...string) {
+		for i := range s.Params().Len() {
+			at(s.Params().At(i).Type(), append(steps, fmt.Sprintf("P%d", i))...)
+		}
+		for i := range s.Results().Len() {
+			at(s.Results().At(i).Type(), append(steps, fmt.Sprintf("R%d", i))...)
+		}
+	}
+	if tuple, ok := t.(*types2.LogosTuple); ok {
+		t = tuple.Underlying()
+	}
+	switch u := t.(type) {
+	case *types2.Slice:
+		at(u.Elem(), "E")
+	case *types2.Array:
+		at(u.Elem(), "E")
+	case *types2.Map:
+		at(u.Key(), "K")
+		at(u.Elem(), "E")
+	case *types2.Pointer:
+		at(u.Elem(), "D")
+	case *types2.Chan:
+		at(u.Elem(), "D")
+	case *types2.Signature:
+		sig(u)
+	case *types2.Struct:
+		for i := range u.NumFields() {
+			if f := u.Field(i); f.Exported() {
+				at(f.Type(), "F"+f.Name())
+			}
+		}
+	case *types2.Interface:
+		for i := range u.NumExplicitMethods() {
+			m := u.ExplicitMethod(i)
+			if s, ok := m.Type().(*types2.Signature); ok && m.Exported() {
+				sig(s, "M"+m.Name())
+			}
+		}
 	}
 }
