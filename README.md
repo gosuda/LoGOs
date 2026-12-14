@@ -2,7 +2,7 @@
 
 Go with checked errors, nil-safe option types, closed unions, and one-command ejection to standard Go.
 
-[![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE) [![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
+[![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
 LoGOs is a fork of the Go 1.27.5 toolchain that adds the `.lgo` language and the `logos` command. Go developers get compiler-checked error handling, non-nil pointers, closed unions, structured concurrency, and compile-time code generation inside Go's existing module and package model. The `logos` command compiles `.lgo` and `.go` packages, plain `go` keeps upstream Go semantics and help text, and `logos eject` writes a standard Go copy of your module whenever you want to leave.
 
@@ -553,3 +553,5 @@ Read [AGENTS.md](AGENTS.md) before opening a pull request. Add new language beha
 ## License
 
 LoGOs additions and toolchain modifications use the BSD-3-Clause license, matching the standard Go source. See [LICENSE](LICENSE) for the full text.
+
+[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
