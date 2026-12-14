@@ -13,7 +13,50 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"unsafe"
 )
+
+func rawCreateResult(r uintptr, errno syscall.Errno) (syscall.Errno, error) {
+	if errno != 0 {
+		return errno, nil
+	}
+	if err := syscall.Close(int(r)); err != nil {
+		return 0, fmt.Errorf("closing raw probe descriptor %d: %w", r, err)
+	}
+	return 0, nil
+}
+
+func rawCreateErrno(nr uint64, arg0, arg1 uintptr) (syscall.Errno, error) {
+	r, _, errno := syscall.Syscall6(uintptr(nr), arg0, arg1, 0, 0, 0, 0)
+	return rawCreateResult(r, errno)
+}
+
+func rawMemfdErrno(name string, flags uint64) (syscall.Errno, error) {
+	p, err := syscall.BytePtrFromString(name)
+	if err != nil {
+		return 0, fmt.Errorf("raw memfd probe name %q: %w", name, err)
+	}
+	r, _, errno := syscall.Syscall6(uintptr(sysMemfdCreate), uintptr(unsafe.Pointer(p)), uintptr(flags), 0, 0, 0, 0)
+	return rawCreateResult(r, errno)
+}
+
+func probeMemfd(t *testing.T, name string, flags uint64) syscall.Errno {
+	t.Helper()
+	errno, err := rawMemfdErrno(name, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return errno
+}
+
+func probePidfd(t *testing.T, pid int, flags uint64) syscall.Errno {
+	t.Helper()
+	errno, err := rawCreateErrno(sysPidfdOpen, uintptr(pid), uintptr(flags))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return errno
+}
 
 // TestCreateTrace reads the creating call of each case: one entry with the
 // flags and the close-on-exec bit, no fcntl, and a result that equals the
@@ -26,15 +69,16 @@ func TestCreateTrace(t *testing.T) {
 		arg0, arg1 uint64
 		errno      syscall.Errno
 		argError   string
+		raw        func(*testing.T) syscall.Errno
 	}{
-		{"eventfd", syscall.SYS_EVENTFD2, 7, 0x800 | 1 | syscall.O_CLOEXEC, 0, ""},
-		{"eventfd-flags", syscall.SYS_EVENTFD2, 0, 1<<30 | syscall.O_CLOEXEC, syscall.EINVAL, ""},
-		{"memfd", sysMemfdCreate, anyArg, 2 | 1, 0, ""},
-		{"memfd-long", sysMemfdCreate, anyArg, 1, syscall.EINVAL, ""},
-		{"memfd-nul", 0, 0, 0, 0, "ArgError MemfdCreate name"},
-		{"pidfd", sysPidfdOpen, anyArg, 0x800, 0, ""},
-		{"pidfd-none", sysPidfdOpen, noPid, 0, syscall.ESRCH, ""},
-		{"pidfd-range", 0, 0, 0, 0, "ArgError PidfdOpen pid"},
+		{"eventfd", syscall.SYS_EVENTFD2, 7, 0x800 | 1 | syscall.O_CLOEXEC, 0, "", nil},
+		{"eventfd-flags", syscall.SYS_EVENTFD2, 0, 1<<30 | syscall.O_CLOEXEC, syscall.EINVAL, "", nil},
+		{"memfd", sysMemfdCreate, anyArg, 2 | 1, 0, "", func(t *testing.T) syscall.Errno { return probeMemfd(t, "logos", 2|1) }},
+		{"memfd-long", sysMemfdCreate, anyArg, 1, syscall.EINVAL, "", func(t *testing.T) syscall.Errno { return probeMemfd(t, strings.Repeat("x", 250), 1) }},
+		{"memfd-nul", 0, 0, 0, 0, "ArgError MemfdCreate name", nil},
+		{"pidfd", sysPidfdOpen, anyArg, 0x800, 0, "", func(t *testing.T) syscall.Errno { return probePidfd(t, os.Getpid(), 0x800) }},
+		{"pidfd-none", sysPidfdOpen, noPid, 0, syscall.ESRCH, "", func(t *testing.T) syscall.Errno { return probePidfd(t, noPid, 0) }},
+		{"pidfd-range", 0, 0, 0, 0, "ArgError PidfdOpen pid", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls, n, errText := traceCase(t, tc.name)
@@ -51,9 +95,20 @@ func TestCreateTrace(t *testing.T) {
 			if c.nr != tc.nr || tc.arg0 != anyArg && c.args[0] != tc.arg0 || c.args[1] != tc.arg1 {
 				t.Fatalf("call %d%v, want %d with arguments %#x, %#x", c.nr, c.args, tc.nr, tc.arg0, tc.arg1)
 			}
+			wantErrno := tc.errno
+			if tc.raw != nil {
+				switch kerr := tc.raw(t); {
+				case kerr == syscall.ENOSYS:
+					wantErrno = syscall.ENOSYS
+				case tc.nr == sysPidfdOpen && tc.arg1 == syscall.O_NONBLOCK && kerr == syscall.EINVAL:
+					wantErrno = syscall.EINVAL
+				case kerr != tc.errno:
+					t.Fatalf("raw %s probe: errno %d; want %d, ENOSYS, or EINVAL before PIDFD_NONBLOCK", tc.name, int(kerr), int(tc.errno))
+				}
+			}
 			wantRet, wantN, wantErr := int64(n), n, "nil"
-			if tc.errno != 0 {
-				wantRet, wantN, wantErr = -int64(tc.errno), -1, fmt.Sprintf("errno %d", int(tc.errno))
+			if wantErrno != 0 {
+				wantRet, wantN, wantErr = -int64(wantErrno), -1, fmt.Sprintf("errno %d", int(wantErrno))
 			}
 			if c.ret != wantRet || n != wantN || errText != wantErr {
 				t.Fatalf("kernel returned %d, result %d, %s; want %d, %s", c.ret, n, errText, wantN, wantErr)
@@ -68,12 +123,26 @@ func TestCreate(t *testing.T) {
 		name   string
 		create func() (FD, error)
 		link   string
+		raw    func(*testing.T) syscall.Errno
 	}{
-		{"Eventfd", func() (FD, error) { return Eventfd(0, 0) }, "anon_inode:[eventfd]"},
-		{"MemfdCreate", func() (FD, error) { return MemfdCreate("logos-create", 0) }, "/memfd:logos-create (deleted)"},
-		{"PidfdOpen", func() (FD, error) { return PidfdOpen(os.Getpid(), 0) }, "anon_inode:[pidfd]"},
+		{"Eventfd", func() (FD, error) { return Eventfd(0, 0) }, "anon_inode:[eventfd]", nil},
+		{"MemfdCreate", func() (FD, error) { return MemfdCreate("logos-create", 0) }, "/memfd:logos-create (deleted)", func(t *testing.T) syscall.Errno { return probeMemfd(t, "logos-create", mfdCloexec) }},
+		{"PidfdOpen", func() (FD, error) { return PidfdOpen(os.Getpid(), 0) }, "anon_inode:[pidfd]", func(t *testing.T) syscall.Errno { return probePidfd(t, os.Getpid(), 0) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.raw != nil {
+				kerr := tc.raw(t)
+				if kerr == syscall.ENOSYS {
+					fd, err := tc.create()
+					if err != syscall.ENOSYS || fd.Valid() {
+						t.Fatalf("kernel lacks %s (raw probe ENOSYS): valid %t, %v; want none, ENOSYS", tc.name, fd.Valid(), err)
+					}
+					return
+				}
+				if kerr != 0 {
+					t.Fatalf("raw %s probe: errno %d; want success or ENOSYS", tc.name, int(kerr))
+				}
+			}
 			fd, err := tc.create()
 			if err != nil {
 				t.Fatal(err)
@@ -95,9 +164,15 @@ func TestPidfdOpenReaped(t *testing.T) {
 	if code := c.status(t).ExitStatus(); code != 0 {
 		t.Fatalf("child exit %d", code)
 	}
+	want := syscall.ESRCH
+	if kerr := probePidfd(t, pid, 0); kerr == syscall.ENOSYS {
+		want = syscall.ENOSYS
+	} else if kerr != syscall.ESRCH {
+		t.Fatalf("raw pidfd_open of reaped child %d: errno %d; want ESRCH or ENOSYS", pid, int(kerr))
+	}
 	fd, err := PidfdOpen(pid, 0)
-	if err != syscall.ESRCH || fd.Valid() {
-		t.Fatalf("PidfdOpen of a reaped child: valid %t, %v; want none, ESRCH", fd.Valid(), err)
+	if err != want || fd.Valid() {
+		t.Fatalf("PidfdOpen of a reaped child: valid %t, %v; want none, %v", fd.Valid(), err, want)
 	}
 }
 
@@ -107,27 +182,55 @@ const checkMode = "fdcheck "
 // replaces its image. The new image reports for each number whether the
 // descriptor survived, the number is closed, or another object took it.
 func TestCreateExec(t *testing.T) {
+	want := []string{"closed"}
+	if kerr := probeMemfd(t, "logos-exec", mfdCloexec); kerr == 0 {
+		want = append(want, "closed")
+	} else if kerr != syscall.ENOSYS {
+		t.Fatalf("raw memfd_create probe: errno %d; want success or ENOSYS", int(kerr))
+	}
+	if kerr := probePidfd(t, os.Getpid(), 0); kerr == 0 {
+		want = append(want, "closed")
+	} else if kerr != syscall.ENOSYS {
+		t.Fatalf("raw pidfd_open probe: errno %d; want success or ENOSYS", int(kerr))
+	}
+	expected := strings.Join(want, " ") + "\n"
 	c := startChild(t, "exec")
-	if err := c.finish(); err != nil || c.output.String() != "closed closed closed\n" {
-		t.Fatalf("exec child: %v, output %q; want three closed", err, c.output.String())
+	if err := c.finish(); err != nil || c.output.String() != expected {
+		t.Fatalf("exec child: %v, output %q; want %q", err, c.output.String(), expected)
 	}
 }
 
 // execDescriptors creates the descriptors and executes the test binary
 // again with their numbers and identities. It runs in a helper child.
 func execDescriptors() {
-	var fds [3]FD
-	var errs [3]error
-	fds[0], errs[0] = Eventfd(0, 0)
-	fds[1], errs[1] = MemfdCreate("logos-exec", 0)
-	fds[2], errs[2] = PidfdOpen(os.Getpid(), 0)
 	var spec []string
-	for i := range fds {
+	add := func(n int) {
 		var st syscall.Stat_t
-		if errs[i] != nil || syscall.Fstat(fds[i].Int(), &st) != nil {
+		if syscall.Fstat(n, &st) != nil {
 			os.Exit(3)
 		}
-		spec = append(spec, fmt.Sprintf("%d:%d:%d", fds[i].Int(), st.Dev, st.Ino))
+		spec = append(spec, fmt.Sprintf("%d:%d:%d", n, st.Dev, st.Ino))
+	}
+	eventFD, err := Eventfd(0, 0)
+	if err != nil {
+		os.Exit(3)
+	}
+	add(eventFD.Int())
+	memFD, err := MemfdCreate("logos-exec", 0)
+	switch err {
+	case nil:
+		add(memFD.Int())
+	case syscall.ENOSYS:
+	default:
+		os.Exit(3)
+	}
+	pidFD, err := PidfdOpen(os.Getpid(), 0)
+	switch err {
+	case nil:
+		add(pidFD.Int())
+	case syscall.ENOSYS:
+	default:
+		os.Exit(3)
 	}
 	syscall.Exec(os.Args[0], []string{os.Args[0], "-test.run=^$"}, []string{helperEnv + "=" + checkMode + strings.Join(spec, " ")})
 	os.Exit(4)

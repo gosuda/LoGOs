@@ -1,6 +1,4 @@
-eventfd cloexec true
-memfd cloexec true
-pidfd cloexec true
+all available cloexec true
 moved true
 released true
 leaked 0

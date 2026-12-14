@@ -27,39 +27,64 @@ func cloexec(fd *linux.FD) bool {
 	return flags&syscall.FD_CLOEXEC != 0
 }
 
-func main() {
-	before := count()
-	event, err := linux.Eventfd(0, linux.EventfdNonblock)
-	if err != nil {
+func mustClose(fd *linux.FD) {
+	if err := linux.Close(fd); err != nil {
 		panic(err)
 	}
-	memfd, err := linux.MemfdCreate("logos-run", linux.MemfdAllowSealing)
-	if err != nil {
-		panic(err)
-	}
-	pidfd, err := linux.PidfdOpen(os.Getpid(), 0)
-	if err != nil {
-		panic(err)
-	}
-	fmt.Println("eventfd cloexec", cloexec(&event))
-	fmt.Println("memfd cloexec", cloexec(&memfd))
-	fmt.Println("pidfd cloexec", cloexec(&pidfd))
+}
 
-	moved := linux.Move(&event)
-	fmt.Println("moved", !event.Valid() && moved.Valid())
-	file := os.NewFile(uintptr(linux.Release(&memfd)), "memfd")
-	fmt.Println("released", !memfd.Valid())
-	if _, err := file.WriteString("logos"); err != nil {
+func releaseWrite(fd *linux.FD, name string, data []byte) bool {
+	file := os.NewFile(uintptr(linux.Release(fd)), name)
+	if _, err := file.Write(data); err != nil {
 		panic(err)
 	}
 	if err := file.Close(); err != nil {
 		panic(err)
 	}
-	if err := linux.Close(&moved); err != nil {
+	return !fd.Valid()
+}
+
+func main() {
+	before := count()
+	event, err := linux.Eventfd(0, 0)
+	if err != nil {
 		panic(err)
 	}
-	if err := linux.Close(&pidfd); err != nil {
+	availableCloexec := cloexec(&event)
+
+	memfd, err := linux.MemfdCreate("logos-run", linux.MemfdAllowSealing)
+	hasMemfd := err == nil
+	if hasMemfd {
+		availableCloexec = cloexec(&memfd) && availableCloexec
+	} else if err != syscall.ENOSYS {
+		mustClose(&event)
 		panic(err)
 	}
+
+	pidfd, err := linux.PidfdOpen(os.Getpid(), 0)
+	hasPidfd := err == nil
+	if hasPidfd {
+		availableCloexec = cloexec(&pidfd) && availableCloexec
+	} else if err != syscall.ENOSYS {
+		if hasMemfd {
+			mustClose(&memfd)
+		}
+		mustClose(&event)
+		panic(err)
+	}
+
+	moved := linux.Move(&event)
+	movedOK := !event.Valid() && moved.Valid()
+	releasedOK := releaseWrite(&moved, "eventfd", []byte{1, 0, 0, 0, 0, 0, 0, 0})
+	if hasMemfd {
+		releasedOK = releaseWrite(&memfd, "memfd", []byte("logos")) && releasedOK
+	}
+	if hasPidfd {
+		mustClose(&pidfd)
+	}
+
+	fmt.Println("all available cloexec", availableCloexec)
+	fmt.Println("moved", movedOK)
+	fmt.Println("released", releasedOK)
 	fmt.Println("leaked", count()-before)
 }

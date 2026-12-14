@@ -9,6 +9,7 @@ package linux
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -184,6 +185,8 @@ const (
 	syscallInfoExit      = 2
 )
 
+var errSyscallInfoUnsupported = errors.New("ptrace syscall info unsupported")
+
 // traceCase runs the named case in a traced helper and returns the counted
 // calls between the markers and the descriptor and error that the case
 // printed.
@@ -200,6 +203,9 @@ func traceCase(t *testing.T, name string) (calls []sysCall, n int, errText strin
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	if err := cmd.Start(); err != nil {
+		if os.IsPermission(err) {
+			t.Skipf("traced case %s: ptrace denied at helper start: %v", name, err)
+		}
 		t.Fatal(err)
 	}
 	var err error
@@ -208,6 +214,16 @@ func traceCase(t *testing.T, name string) (calls []sysCall, n int, errText strin
 		cmd.Process.Kill()
 	}
 	werr := cmd.Wait()
+	if errors.Is(err, errSyscallInfoUnsupported) {
+		// The child was already killed and waited for above, so a
+		// werr that is not the expected *exec.ExitError from that
+		// kill is a cleanup wait failure.
+		var exitErr *exec.ExitError
+		if werr != nil && !errors.As(werr, &exitErr) {
+			t.Fatalf("traced case %s: cleanup wait: %v", name, werr)
+		}
+		t.Skipf("traced case %s: %v", name, err)
+	}
 	if err != nil || werr != nil {
 		t.Fatalf("traced case %s: %v, %v\n%s", name, err, werr, out.String())
 	}
@@ -252,6 +268,9 @@ func follow(pid int) ([]sysCall, error) {
 		var info syscallInfo
 		_, _, errno := syscall.Syscall6(syscall.SYS_PTRACE, ptraceGetSyscallInfo, uintptr(pid), unsafe.Sizeof(info), uintptr(unsafe.Pointer(&info)), 0, 0)
 		if errno != 0 {
+			if errno == syscall.EIO || errno == syscall.ENOSYS || errno == syscall.EINVAL {
+				return nil, fmt.Errorf("%w: %w", errSyscallInfoUnsupported, errno)
+			}
 			return nil, errno
 		}
 		switch {
