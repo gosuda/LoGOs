@@ -242,6 +242,10 @@ func Stop(c chan<- os.Signal) {
 // Defined by the runtime package.
 func signalWaitUntilIdle()
 
+// signalDefault gives a signal that no channel takes its system default
+// action. Each system sets it.
+var signalDefault = func(int) {}
+
 func process(sig os.Signal) {
 	n := signum(sig)
 	if n < 0 {
@@ -249,10 +253,11 @@ func process(sig os.Signal) {
 	}
 
 	handlers.Lock()
-	defer handlers.Unlock()
+	var wanted bool
 
 	for c, h := range handlers.m {
 		if h.want(n) {
+			wanted = true
 			// send but do not block for it
 			select {
 			case c <- sig:
@@ -264,11 +269,18 @@ func process(sig os.Signal) {
 	// Avoid the race mentioned in Stop.
 	for _, d := range handlers.stopping {
 		if d.h.want(n) {
+			wanted = true
 			select {
 			case d.c <- sig:
 			default:
 			}
 		}
+	}
+	handlers.Unlock()
+	if !wanted {
+		// The last registration ended while the signal was on its way:
+		// it must still get its default action.
+		signalDefault(n)
 	}
 }
 

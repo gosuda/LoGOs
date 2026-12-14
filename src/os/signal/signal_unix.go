@@ -16,6 +16,7 @@ func signal_disable(uint32)
 func signal_enable(uint32)
 func signal_ignore(uint32)
 func signal_ignored(uint32) bool
+func signal_default(uint32)
 func signal_recv() uint32
 
 func loop() {
@@ -25,6 +26,7 @@ func loop() {
 }
 
 func init() {
+	signalDefault = func(n int) { signal_default(uint32(n)) }
 	watchSignalLoop = loop
 }
 
