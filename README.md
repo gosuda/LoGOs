@@ -429,8 +429,39 @@ Array operators work on power-of-two arrays of at most 64 bytes. With `GOEXPERIM
 - [Language specification](logos-doc/SPEC.md): the normative contract for every language form.
 - [Implementation plan and milestone map](logos-doc/IMPLEMENTATION.md): shipped slices, gates, and build-plan context.
 - [AGENTS.md](AGENTS.md): repository commands, test entry points, and contribution workflow.
-- [Agent skills](plugins/logos/): packaged usage, review, migration, performance, concurrency, and toolchain skills.
+- [Agent skills](#agent-skills): installation and task guide.
 - [Upstream Go README](README.go.md): the retained README for the base Go project.
+
+## Agent skills
+
+Install the plugin for your agent. Claude Code downloads the whole Go fork:
+
+```sh
+claude plugin marketplace add gosuda/LoGOs
+claude plugin install logos@logos
+```
+
+Codex can fetch only the plugin directory:
+
+```sh
+codex plugin marketplace add gosuda/LoGOs --sparse plugins/logos
+codex plugin add logos@logos
+```
+
+For Antigravity, run `agy plugin install ./plugins/logos` from the root of this clone.
+Copy [the project instructions](plugins/logos/templates/AGENTS.md) to `AGENTS.md` in your LoGOs project. If that file exists, merge the instructions instead of overwriting it.
+
+| Skill | Use it to |
+| --- | --- |
+| `logos` | Write, build, test, and eject LoGOs code. |
+| `logos-from-go` | Migrate a Go module or package. |
+| `logos-review` | Review a change against the language rules. |
+| `logos-concurrency` | Diagnose running groups and locks with `logos conc`. |
+| `logos-performance` | Measure and improve build or execution time. |
+| `building-logos-first-from-go` | Build the first toolchain with upstream Go. |
+| `bootstrapping-logos` | Rebuild the toolchain with LoGOs itself. |
+| `dogfooding-logos` | Install and test the bootstrapped command. |
+| `updating-logos-baseline-go-version` | Update the upstream Go baseline. |
 
 ## Development
 
