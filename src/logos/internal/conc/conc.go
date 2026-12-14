@@ -43,7 +43,9 @@ type heldLock struct {
 	pc  uintptr
 }
 
-type lockPair struct{ first, second uintptr }
+// lockOrders indexes all neighbors of one lock. A nil slice means
+// that only the reverse order has been observed.
+type lockOrders map[uintptr][]pairSite
 
 type pairSite struct {
 	goroutine         uint64
@@ -56,7 +58,7 @@ type monitor struct {
 	holding   map[uintptr]lockHold
 	pending   map[uintptr][]uint64
 	waiting   map[uint64]pendingWaiter
-	order     map[lockPair][]pairSite
+	order     map[uintptr]lockOrders
 	alive     map[uintptr]func() bool
 	sweepAt   int
 	reported  map[[4]uintptr]struct{}
@@ -68,7 +70,7 @@ var locks = monitor{
 	holding:   map[uintptr]lockHold{},
 	pending:   map[uintptr][]uint64{},
 	waiting:   map[uint64]pendingWaiter{},
-	order:     map[lockPair][]pairSite{},
+	order:     map[uintptr]lockOrders{},
 	alive:     map[uintptr]func() bool{},
 	sweepAt:   firstSweepSize,
 	reported:  map[[4]uintptr]struct{}{},
@@ -88,27 +90,29 @@ func Acquire(lock unsafe.Pointer) (untracked bool) {
 	g := goroutineID()
 	locks.mu.Lock()
 	defer locks.mu.Unlock()
-	locks.forgetIfFreed(key)
+	alive, tracked := locks.alive[key]
+	if tracked && !alive() {
+		locks.forget(key)
+		tracked = false
+	}
 	locks.waiterArrived(g, key, pc)
-	_, tracked := locks.alive[key]
 	for _, outer := range locks.held[g] {
 		if outer.key == key {
 			continue
 		}
-		pair := lockPair{outer.key, key}
+		forward, reverse := locks.ordersFrom(outer.key), locks.ordersFrom(key)
 		here := pairSite{goroutine: g, firstPC: outer.pc, secondPC: pc}
-		witnesses, known := locks.order[pair]
-		if !known {
-			locks.order[pair] = []pairSite{here}
-		} else if len(witnesses) == 1 && witnesses[0].goroutine != g {
-			locks.order[pair] = append(witnesses, here)
+		witnesses, linked := forward[key]
+		if !linked {
+			reverse[outer.key] = nil
 		}
-		if others, inverted := locks.order[lockPair{key, outer.key}]; inverted {
-			for _, other := range others {
-				if other.goroutine != g {
-					locks.reportInversion(here, other)
-					break
-				}
+		if len(witnesses) == 0 || len(witnesses) == 1 && witnesses[0].goroutine != g {
+			forward[key] = append(witnesses, here)
+		}
+		for _, other := range reverse[outer.key] {
+			if other.goroutine != g {
+				locks.reportInversion(here, other)
+				break
 			}
 		}
 	}
@@ -162,42 +166,33 @@ func Release(lock unsafe.Pointer) {
 	locks.held[g] = stack
 }
 
-func (m *monitor) forgetIfFreed(key uintptr) {
-	alive, tracked := m.alive[key]
-	if !tracked || alive() {
-		return
+func (m *monitor) ordersFrom(key uintptr) lockOrders {
+	orders := m.order[key]
+	if orders == nil {
+		orders = make(lockOrders)
+		m.order[key] = orders
 	}
-	m.forget(key)
-	for pair := range m.order {
-		if pair.first == key || pair.second == key {
-			delete(m.order, pair)
-		}
-	}
+	return orders
 }
 
 func (m *monitor) forget(key uintptr) {
+	for other := range m.order[key] {
+		neighbors := m.order[other]
+		delete(neighbors, key)
+		if len(neighbors) == 0 {
+			delete(m.order, other)
+		}
+	}
+	delete(m.order, key)
 	delete(m.alive, key)
 	delete(m.holding, key)
 	delete(m.pending, key)
 }
 
 func (m *monitor) sweep() {
-	var freed map[uintptr]bool
 	for key, alive := range m.alive {
-		if alive() {
-			continue
-		}
-		if freed == nil {
-			freed = make(map[uintptr]bool)
-		}
-		freed[key] = true
-		m.forget(key)
-	}
-	if len(freed) != 0 {
-		for pair := range m.order {
-			if freed[pair.first] || freed[pair.second] {
-				delete(m.order, pair)
-			}
+		if !alive() {
+			m.forget(key)
 		}
 	}
 	m.sweepAt = max(firstSweepSize, 2*len(m.alive))
