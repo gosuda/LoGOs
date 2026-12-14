@@ -50,15 +50,16 @@ func runBug(ctx context.Context, cmd *base.Command, args []string) {
 
 	var buf strings.Builder
 	buf.WriteString(bugHeader)
-	printGoVersion(&buf)
+	printVersion(&buf)
 	buf.WriteString("### Does this issue reproduce with the latest release?\n\n\n")
 	printEnvDetails(moduleLoader, &buf)
 	buf.WriteString(bugFooter)
 
 	body := buf.String()
-	url := "https://github.com/golang/go/issues/new?body=" + urlpkg.QueryEscape(body)
+	trackerURL, trackerDisplay := bugTracker()
+	url := trackerURL + "?body=" + urlpkg.QueryEscape(body)
 	if !web.OpenBrowser(url) {
-		fmt.Print("Please file a new issue at golang.org/issue/new using this template:\n\n")
+		fmt.Printf("Please file a new issue at %s using this template:\n\n", trackerDisplay)
 		fmt.Print(body)
 	}
 }

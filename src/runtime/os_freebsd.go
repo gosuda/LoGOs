@@ -346,7 +346,7 @@ type sigactiont struct {
 	sa_mask    sigset
 }
 
-// See os_freebsd2.go, os_freebsd_amd64.go for setsig function
+// See os_freebsd2.go, os_freebsd_amd64.go for setsigsave
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -362,9 +362,7 @@ func setsigstack(i uint32) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func getsig(i uint32) uintptr {
-	var sa sigactiont
-	sigaction(i, nil, &sa)
+func (sa *sigactiont) handler() uintptr {
 	return sa.sa_handler
 }
 

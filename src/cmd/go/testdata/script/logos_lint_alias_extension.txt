@@ -1,11 +1,14 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
 
+! logos env -w GOTELEMETRY=off
+stderr '^go: GOTELEMETRY '
+
 mkdir $WORK/bin
 
 cd dotted
 logos build -o $WORK/bin/dotted$GOEXE ./cmd
-stderr -count=1 'go: warning: \[portability::alias_extension\] main\.📜: LoGOs alias extension file'
+stderr -count=1 '^logos: warning: \[portability::alias_extension\] main\.📜: LoGOs alias extension file'
 ! stderr 'error'
 exists $WORK/bin/dotted$GOEXE
 logos build ./lib

@@ -247,7 +247,7 @@ func sigtramp()
 
 //go:nosplit
 //go:nowritebarrierrec
-func setsig(i uint32, fn uintptr) {
+func setsigsave(i uint32, fn uintptr, old *savedSigAction) uintptr {
 	var sa sigactiont
 
 	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
@@ -256,7 +256,8 @@ func setsig(i uint32, fn uintptr) {
 		fn = abi.FuncPCABI0(sigtramp)
 	}
 	*((*uintptr)(unsafe.Pointer(&sa._funcptr))) = fn
-	sigaction(i, &sa, nil)
+	sigaction(i, &sa, old)
+	return fn
 }
 
 //go:nosplit
@@ -273,10 +274,8 @@ func setsigstack(i uint32) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func getsig(i uint32) uintptr {
-	var sa sigactiont
-	sigaction(i, nil, &sa)
-	return *((*uintptr)(unsafe.Pointer(&sa._funcptr)))
+func (sa *sigactiont) handler() uintptr {
+	return *(*uintptr)(unsafe.Pointer(&sa._funcptr))
 }
 
 // setSignalstackSP sets the ss_sp field of a stackt.

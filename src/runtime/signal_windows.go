@@ -425,6 +425,9 @@ func sigdisable(sig uint32) {
 func sigignore(sig uint32) {
 }
 
+func sigdefault(sig uint32) {
+}
+
 func signame(sig uint32) string {
 	return ""
 }

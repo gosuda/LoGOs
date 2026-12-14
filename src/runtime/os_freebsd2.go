@@ -10,7 +10,7 @@ import "internal/abi"
 
 //go:nosplit
 //go:nowritebarrierrec
-func setsig(i uint32, fn uintptr) {
+func setsigsave(i uint32, fn uintptr, old *savedSigAction) uintptr {
 	var sa sigactiont
 	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
 	sa.sa_mask = sigset_all
@@ -18,5 +18,6 @@ func setsig(i uint32, fn uintptr) {
 		fn = abi.FuncPCABI0(sigtramp)
 	}
 	sa.sa_handler = fn
-	sigaction(i, &sa, nil)
+	sigaction(i, &sa, old)
+	return fn
 }
