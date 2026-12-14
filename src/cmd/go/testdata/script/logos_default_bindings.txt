@@ -33,6 +33,20 @@ cd $WORK/private-ejected
 exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/private-ejected-bin$GOEXE .
 exec $WORK/private-ejected-bin$GOEXE
 cmp stdout $WORK/private-native.txt
+cd $GOPATH/src/legacy21
+logos build -o $WORK/legacy21-native$GOEXE .
+exec $WORK/legacy21-native$GOEXE
+stdout '^legacy generic defaults preserved$'
+cp stdout $WORK/legacy21-native.txt
+logos eject -o $WORK/legacy21-ejected
+cd $WORK/legacy21-ejected
+grep '^go 1\.21$' go.mod
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/legacy21-ejected-bin$GOEXE .
+exec $WORK/legacy21-ejected-bin$GOEXE
+cmp stdout $WORK/legacy21-native.txt
 
 -- bindings/go.mod --
 module example.com/defaultbindings
@@ -695,3 +709,78 @@ import "example.com/defaultbindings/sdk/internal/producer"
 type key int
 type Rows producer.Rows
 type KeyRows producer.Lists[key]
+-- legacy21/go.mod --
+module example.com/legacy21
+
+go 1.21
+-- legacy21/producer/producer.lgo --
+package producer
+
+import "time"
+
+type code int
+type Rows[T any] []struct{ Delay time.Duration = time.Second; Code code = 7; Value T; retries int = 3 }
+
+func (rows Rows[T]) Retries(i int) int {
+	return rows[i].retries
+}
+-- legacy21/collection/collection.lgo --
+package collection
+
+import "example.com/legacy21/producer"
+
+type Derived[T any] producer.Rows[T]
+-- legacy21/main.lgo --
+package main
+
+import (
+	"fmt"
+	"time"
+
+	"example.com/legacy21/collection"
+	"example.com/legacy21/producer"
+)
+
+type Rows[T any] []struct {
+	Delay time.Duration = time.Second
+	Value T
+}
+
+type LocalRows[T any] collection.Derived[T]
+
+func main() {
+	direct := Rows[string]{{Value: "ready"}, {Delay: 0}, {Delay: 250 * time.Millisecond}}
+	if direct[0].Value != "ready" || direct[0].Delay != time.Second || direct[1].Delay != 0 || direct[2].Delay != 250*time.Millisecond {
+		panic("same-package generic collection lost a default or explicit value")
+	}
+
+	rows := collection.Derived[int]{
+		{Value: 1},
+		{Delay: 250 * time.Millisecond, Value: 2},
+		{Delay: 0, Value: 3},
+		{},
+	}
+	want := [...]struct {
+		delay time.Duration
+		value int
+	}{{time.Second, 1}, {250 * time.Millisecond, 2}, {0, 3}, {time.Second, 0}}
+	for i, expected := range want {
+		row := rows[i]
+		if row.Delay != expected.delay || row.Value != expected.value || producer.Rows[int](rows).Retries(i) != 3 {
+			panic(fmt.Sprintf("derived row %d lost a default or explicit value", i))
+		}
+	}
+	local := LocalRows[string]{{Value: "local"}}
+	if local[0].Delay != time.Second || local[0].Value != "local" || producer.Rows[string](local).Retries(0) != 3 {
+		panic("local collection lost inherited defaults or the explicit value")
+	}
+	values := producer.Rows[string]{{Value: "kept"}, {Delay: time.Minute, Value: "given"}}
+	if values[0].Delay != time.Second || values[0].Value != "kept" || values[1].Delay != time.Minute || values[1].Value != "given" {
+		panic("direct generic collection lost an omitted or explicit delay")
+	}
+	codes := collection.Derived[int]{{}, {Code: 0}}
+	if codes[0].Code != 7 || codes[1].Code != 0 {
+		panic("transitive collection lost a private named type default or explicit zero")
+	}
+	fmt.Println("legacy generic defaults preserved")
+}
