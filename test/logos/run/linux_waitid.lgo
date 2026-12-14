@@ -1,0 +1,72 @@
+// run
+
+//go:build linux && !android && (amd64 || arm64)
+
+package main
+
+import (
+	"fmt"
+	"logos/linux"
+	"os"
+	"syscall"
+	"time"
+)
+
+func observe(pid int, action string, opts linux.WaitOptions) {
+	e, err := linux.Waitid(pid, opts)
+	if err != nil {
+		panic(err)
+	}
+	code, ok := e.Exited()
+	if !ok || e.Pid() != pid {
+		panic("wrong child event")
+	}
+	fmt.Printf("%s Exited(%d)\n", action, code)
+}
+
+func main() {
+	if os.Getenv("LOGOS_WAITID_CHILD") == "1" {
+		os.Exit(23)
+	}
+	if len(os.Args) != 1 {
+		os.Exit(1)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		panic(err)
+	}
+	p, err := os.StartProcess(self, []string{self, "child"}, &os.ProcAttr{
+		Env: []string{"LOGOS_WAITID_CHILD=1"},
+	})
+	if err != nil {
+		panic(err)
+	}
+	reaped := false
+	watchdog := time.AfterFunc(20*time.Second, func() {
+		if err := p.Kill(); err != nil {
+			panic(err)
+		}
+	})
+	defer func() {
+		if !reaped {
+			if _, err := p.Wait(); err != nil {
+				panic(err)
+			}
+		}
+		watchdog.Stop()
+	}()
+	pid := p.Pid
+	observe(pid, "observe", linux.WaitExited|linux.WaitNoWait)
+	observe(pid, "observe", linux.WaitExited|linux.WaitNoWait)
+	watchdog.Stop()
+	observe(pid, "consume", linux.WaitExited)
+	reaped = true
+	if err := p.Release(); err != nil {
+		panic(err)
+	}
+	e, err := linux.Waitid(pid, linux.WaitExited)
+	if err != syscall.ECHILD || !e.None() {
+		panic("expected ECHILD after reap")
+	}
+	fmt.Println("again ECHILD")
+}

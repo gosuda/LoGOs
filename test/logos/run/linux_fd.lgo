@@ -1,0 +1,65 @@
+// run
+
+//go:build linux && !android && (amd64 || arm64)
+
+package main
+
+import (
+	"fmt"
+	"logos/linux"
+	"os"
+	"syscall"
+)
+
+func count() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		panic(err)
+	}
+	return len(entries)
+}
+
+func cloexec(fd *linux.FD) bool {
+	flags, _, errno := syscall.Syscall(syscall.SYS_FCNTL, uintptr(fd.Int()), syscall.F_GETFD, 0)
+	if errno != 0 {
+		panic(errno)
+	}
+	return flags&syscall.FD_CLOEXEC != 0
+}
+
+func main() {
+	before := count()
+	event, err := linux.Eventfd(0, linux.EventfdNonblock)
+	if err != nil {
+		panic(err)
+	}
+	memfd, err := linux.MemfdCreate("logos-run", linux.MemfdAllowSealing)
+	if err != nil {
+		panic(err)
+	}
+	pidfd, err := linux.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println("eventfd cloexec", cloexec(&event))
+	fmt.Println("memfd cloexec", cloexec(&memfd))
+	fmt.Println("pidfd cloexec", cloexec(&pidfd))
+
+	moved := linux.Move(&event)
+	fmt.Println("moved", !event.Valid() && moved.Valid())
+	file := os.NewFile(uintptr(linux.Release(&memfd)), "memfd")
+	fmt.Println("released", !memfd.Valid())
+	if _, err := file.WriteString("logos"); err != nil {
+		panic(err)
+	}
+	if err := file.Close(); err != nil {
+		panic(err)
+	}
+	if err := linux.Close(&moved); err != nil {
+		panic(err)
+	}
+	if err := linux.Close(&pidfd); err != nil {
+		panic(err)
+	}
+	fmt.Println("leaked", count()-before)
+}
