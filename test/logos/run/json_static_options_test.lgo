@@ -116,6 +116,26 @@ func TestStaticOptionsNestedValue(t *testing.T) {
 	}
 }
 
+type OptPointers struct {
+	Name *string? `json:"user_name"`
+	Note *string? `json:"note"`
+}
+
+func TestStaticOptionsBarePointerPresence(t *testing.T) {
+	name, note := "old", "keep"
+	got := OptPointers{Name: &name, Note: &note}
+	doc := []byte(`{"USER-NAME":"new"}`)
+	if err := jsonv2.Unmarshal(doc, &got, jsonv2.MatchCaseInsensitiveNames(true)); err != nil {
+		t.Fatal(err)
+	}
+	if (got.Name ?? new(string)) != &name || name != "new" || got.Note != nil || note != "keep" {
+		t.Fatalf("folded name: %+v, aliases %q and %q", got, name, note)
+	}
+	if err := jsonv2.Unmarshal(doc, &got); err != nil || got.Name != nil {
+		t.Fatalf("case-sensitive name: %+v, %v", got, err)
+	}
+}
+
 type OptVal struct {
 	N int? `json:"n"`
 }

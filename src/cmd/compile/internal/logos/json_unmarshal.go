@@ -74,11 +74,7 @@ func seenWords(n int) int {
 	return (n + 63) / 64
 }
 
-func (js *jsonStruct) unmarshalText(b *strings.Builder) {
-	var body []string
-	body = append(body, fmt.Sprintf("_logos_s := %s.NewScanner(_logos_data, (*%s)(nil))", jsonAlias, js.name))
-	body = append(body, ifLines("!_logos_s.Object()", []string{"return _logos_s.End()"})...)
-	body = append(body, "var _logos_container_saved error")
+func (js *jsonStruct) appendPresenceDecls(body []string) []string {
 	if len(js.required) > 0 {
 		body = append(body, fmt.Sprintf("var _logos_seen [%d]uint64", seenWords(len(js.required))))
 		body = append(body, "var _logos_firstnulled = -1")
@@ -86,6 +82,15 @@ func (js *jsonStruct) unmarshalText(b *strings.Builder) {
 	if js.optSeen > 0 {
 		body = append(body, fmt.Sprintf("var _logos_optseen [%d]uint64", seenWords(js.optSeen)))
 	}
+	return body
+}
+
+func (js *jsonStruct) unmarshalText(b *strings.Builder) {
+	var body []string
+	body = append(body, fmt.Sprintf("_logos_s := %s.NewScanner(_logos_data, (*%s)(nil))", jsonAlias, js.name))
+	body = append(body, ifLines("!_logos_s.Object()", []string{"return _logos_s.End()"})...)
+	body = append(body, "var _logos_container_saved error")
+	body = js.appendPresenceDecls(body)
 	body = append(body, js.defaults...)
 	body = append(body, js.loopLines()...)
 	body = append(body, ifLines("_logos_e := _logos_s.Err(); _logos_e != nil", []string{"return _logos_e"})...)
@@ -163,31 +168,14 @@ func (js *jsonStruct) unmarshalFromRefusalText(b *strings.Builder) {
 // fast path key dispatch, null tracking and last-wins duplicate semantics,
 // and decodes through the method-free shadow into the destination's
 // existing allocations, so a present member keeps nested data and pointer
-// aliases while an omitted member still fails the required-field check.
+// aliases while an omitted member still fails the required-field check or
+// gives none to an option.
 func (js *jsonStruct) fallbackDecodeLines() []string {
 	decl := fmt.Sprintf("type _logos_shadow_%s %s", js.name, js.name)
 	call := fmt.Sprintf("return %s.DecodeDefault[_logos_shadow_%s, %s](_logos_dec, (*_logos_shadow_%s)(%s))", jsonAlias, js.name, js.name, js.name, jsonRecv)
-	if len(js.required) == 0 {
-		if len(js.defaults) == 0 {
-			return []string{decl, call}
-		}
-		// Field defaults apply only when the input is an object, matching
-		// the v1 body's position after its Object() check. The object is
-		// buffered first so a malformed object cannot reset the defaults.
-		body := []string{decl, "if _logos_dec.PeekKind() == '{' {"}
-		body = append(body,
-			"\t_logos_raw, _logos_read_err := _logos_dec.ReadValue()",
-			"\tif _logos_read_err != nil {",
-			"\t\treturn _logos_read_err",
-			"\t}")
-		for _, l := range js.defaults {
-			body = append(body, "\t"+l)
-		}
-		body = append(body,
-			"\t_logos_base := _logos_dec.InputOffset() - int64(len(_logos_raw))",
-			"\t"+fmt.Sprintf("return %s.DecodeDefaultRaw[_logos_shadow_%s, %s](_logos_raw, _logos_dec.Options(), _logos_base, _logos_dec.StackPointer(), (*_logos_shadow_%s)(%s))", jsonAlias, js.name, js.name, js.name, jsonRecv),
-			"}")
-		return append(body, call)
+	track := len(js.required) > 0 || js.optSeen > 0
+	if !track && len(js.defaults) == 0 {
+		return []string{decl, call}
 	}
 	body := []string{decl}
 	body = append(body, "if _logos_dec.PeekKind() != '{' {")
@@ -197,12 +185,13 @@ func (js *jsonStruct) fallbackDecodeLines() []string {
 	body = append(body, "if _logos_read_err != nil {")
 	body = append(body, "\treturn _logos_read_err")
 	body = append(body, "}")
-	body = append(body, fmt.Sprintf("var _logos_seen [%d]uint64", seenWords(len(js.required))))
-	body = append(body, "var _logos_firstnulled = -1")
-	body = append(body, js.presenceScanLines()...)
-	body = append(body, "if _logos_scan_err := _logos_pscan.Err(); _logos_scan_err != nil {")
-	body = append(body, "\treturn _logos_scan_err")
-	body = append(body, "}")
+	if track {
+		body = js.appendPresenceDecls(body)
+		body = append(body, js.presenceScanLines()...)
+		body = append(body, "if _logos_scan_err := _logos_pscan.Err(); _logos_scan_err != nil {")
+		body = append(body, "\treturn _logos_scan_err")
+		body = append(body, "}")
+	}
 	// Same position as the v1 body: defaults run once the input is known
 	// to be an object, before decoding fills it — but only after the object
 	// buffered and scanned cleanly, so malformed input leaves the
@@ -212,6 +201,7 @@ func (js *jsonStruct) fallbackDecodeLines() []string {
 	body = append(body, fmt.Sprintf("if _logos_fallback_err := %s.DecodeDefaultRaw[_logos_shadow_%s, %s](_logos_raw, _logos_dec.Options(), _logos_base, _logos_dec.StackPointer(), (*_logos_shadow_%s)(%s)); _logos_fallback_err != nil {", jsonAlias, js.name, js.name, js.name, jsonRecv))
 	body = append(body, "\treturn _logos_fallback_err")
 	body = append(body, "}")
+	body = append(body, js.absentOptionLines()...)
 	body = append(body, js.requiredCheck()...)
 	body = append(body, "return nil")
 	return body
@@ -219,7 +209,7 @@ func (js *jsonStruct) fallbackDecodeLines() []string {
 
 // presenceScanLines emits the member-presence scan over the buffered raw
 // object. It mirrors the fast path key dispatch (exact then fold), null
-// tracking and last-wins duplicate semantics for the required fields only;
+// tracking and last-wins duplicate semantics for required and option fields;
 // other members are skipped. Presence, not a nil pointer after decode,
 // decides the required-field check.
 func (js *jsonStruct) presenceScanLines() []string {
@@ -246,18 +236,13 @@ func (js *jsonStruct) presenceScanLines() []string {
 		"\tswitch _logos_i {",
 	}
 	for _, f := range js.fields {
-		if f.required < 0 {
+		if f.required < 0 && f.optSeen < 0 {
 			continue
 		}
-		w, b := f.required/64, f.required%64
 		body = append(body, fmt.Sprintf("\tcase %d:", f.pos))
-		body = append(body, "\t\tif _logos_pscan.Null() {")
-		body = append(body, fmt.Sprintf("\t\t\t_logos_seen[%d] &^= 1 << %d", w, b))
-		body = append(body, fmt.Sprintf("\t\t\tif _logos_firstnulled < 0 { _logos_firstnulled = %d }", f.required))
-		body = append(body, "\t\t} else {")
-		body = append(body, fmt.Sprintf("\t\t\t_logos_seen[%d] |= 1 << %d", w, b))
-		body = append(body, "\t\t\t\t_logos_pscan.Skip()")
-		body = append(body, "\t\t}")
+		for _, line := range f.withPresence("_logos_pscan", []string{"_logos_pscan.Skip()"}) {
+			body = append(body, "\t\t"+line)
+		}
 	}
 	body = append(body, "\tdefault:", "\t\t_logos_pscan.Skip()", "\t}", "}")
 	return body
@@ -273,26 +258,26 @@ func (js *jsonStruct) loopLines() []string {
 	}
 	for _, f := range js.fields {
 		body = append(body, fmt.Sprintf("case %d:", f.pos))
-		body = append(body, indentLines(js.decodeLines(f))...)
+		body = append(body, indentLines(f.withPresence("_logos_s", js.valueLines(f)))...)
 	}
 	body = append(body, "default:", "\t_logos_s.Skip()", "}")
 	return blockLines("for _logos_s.Next()", body)
 }
 
-func (js *jsonStruct) decodeLines(f *jsonField) []string {
+func (f *jsonField) withPresence(scanner string, value []string) []string {
 	if f.optSeen >= 0 {
-		return append([]string{fmt.Sprintf("_logos_optseen[%d] |= 1 << %d", f.optSeen/64, f.optSeen%64)}, js.valueLines(f)...)
+		return append([]string{fmt.Sprintf("_logos_optseen[%d] |= 1 << %d", f.optSeen/64, f.optSeen%64)}, value...)
 	}
 	if f.required < 0 {
-		return js.valueLines(f)
+		return value
 	}
 	w, b := f.required/64, f.required%64
-	lines := []string{"if _logos_s.Null() {"}
+	lines := []string{"if " + scanner + ".Null() {"}
 	lines = append(lines, fmt.Sprintf("\t_logos_seen[%d] &^= 1 << %d", w, b))
 	lines = append(lines, fmt.Sprintf("\tif _logos_firstnulled < 0 { _logos_firstnulled = %d }", f.required))
 	lines = append(lines, "} else {")
 	lines = append(lines, fmt.Sprintf("\t_logos_seen[%d] |= 1 << %d", w, b))
-	for _, l := range js.valueLines(f) {
+	for _, l := range value {
 		lines = append(lines, "\t"+l)
 	}
 	return append(lines, "}")
@@ -982,7 +967,7 @@ func (js *jsonStruct) keyFuncs(b *strings.Builder) {
 	}
 	js.writeKeyFunc(b, js.name, "jsonkey", exact)
 	js.writeKeyFunc(b, js.name, "jsonfold", folded)
-	if len(js.required) > 0 && js.hasDelimKeys() {
+	if (len(js.required) > 0 || js.optSeen > 0) && js.hasDelimKeys() {
 		seenD := make(map[string]bool)
 		var foldedD []keyEntry
 		for _, f := range js.fields {

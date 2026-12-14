@@ -362,10 +362,14 @@ func (fl *fileLower) buildJSONStruct(name string, st *types2.Struct, fields []*t
 			typ:       fld.Type(),
 		}
 		f.shape = fl.classifyJSONField(fld.Type())
-		f.opt = fl.nonBareOptionElem(fld.Type())
-		if f.opt != nil && !hasUnmarshalMethods(f.typ) {
-			f.optSeen = js.optSeen
-			js.optSeen++
+		if o := fl.asOptionThroughConst(f.typ); o != nil {
+			if !types2.LogosOptionIsBare(o.Elem) {
+				f.opt = o.Elem
+			}
+			if !hasUnmarshalMethods(f.typ) {
+				f.optSeen = js.optSeen
+				js.optSeen++
+			}
 		}
 		f.quoted = info.StringOpt && isQuotableForString(f.typ, f.shape)
 		if f.shape.nonNil {

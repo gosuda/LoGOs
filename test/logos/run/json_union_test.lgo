@@ -39,6 +39,22 @@ type ShapeHolder struct {
 	Item Shape `json:"item"`
 }
 
+type OptionalShapeHolder struct {
+	Item Shape? `json:"item"`
+}
+
+func TestBareUnionOptionOnReuse(t *testing.T) {
+	var got OptionalShapeHolder
+	mustUnmarshal(t, []byte(`{"item":{"r":3}}`), &got)
+	if got.Item == nil {
+		t.Fatal("supplied item decoded as none")
+	}
+	mustUnmarshal(t, []byte(`{}`), &got)
+	if got.Item != nil {
+		t.Fatalf("omitted item retained %v", got.Item)
+	}
+}
+
 type ShapeHolderMirror struct {
 	Item  any `json:"item"`
 	NoGen any `json:"-"`
