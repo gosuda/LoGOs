@@ -44,3 +44,7 @@ ok closers-find-prior-delivered
 ok closers-instance-find-prior-hit-close-panic
 ok closers-instance-find-prior-miss-close-panic
 ok closers-instance-find-prior-delivered
+ok closers-take-filter-first-closes-acquired
+ok closers-take-drop-first
+ok closers-take-zero-first
+ok closers-instance-take-filter-first-closes-acquired

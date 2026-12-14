@@ -1487,11 +1487,7 @@ func (ce *chainEmit) loopO() (prelude []otext, body, epilogue []string) {
 		loopHead = fmt.Sprintf("for range %[1]s_rcv {", p)
 	}
 	body = append(body, loopHead)
-	for i, op := range ce.ops {
-		if op.method == "take" {
-			body = append(body, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { break }", p, i))
-		}
-	}
+	body = append(body, ce.takeStopLines(p, len(ce.ops), ce.headStop(p))...)
 	body = append(body, ce.ownedInLines(p)...)
 	for i, op := range ce.ops {
 		fname := ce.funcOf(op, fmt.Sprintf("%s_f%d", p, i))
@@ -1521,6 +1517,27 @@ func (ce *chainEmit) loopO() (prelude []otext, body, epilogue []string) {
 	body = append(body, "}")
 	epilogue = ce.epilogue(p)
 	return prelude, body, epilogue
+}
+
+func (ce *chainEmit) takeStopLines(p string, upTo int, stop string) []string {
+	var lines []string
+	for i, op := range ce.ops[:upTo] {
+		if op.method == "take" {
+			lines = append(lines, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { %[3]s }", p, i, stop))
+		}
+	}
+	return lines
+}
+
+func (ce *chainEmit) headStop(p string) string {
+	if !ce.grouped || !ce.ownedIn {
+		return "break"
+	}
+	close := ce.closeOne(p, p+"_e", ce.inType(0))
+	if close == "" {
+		return "break"
+	}
+	return "if " + p + "_err == nil { " + close + " }; break"
 }
 
 func (ce *chainEmit) needOut() bool {
@@ -1624,15 +1641,19 @@ func (ce *chainEmit) filterLines(p, fname, cur string, i int) []string {
 }
 
 func (ce *chainEmit) dropStmt(p, cur string, i int) string {
+	next := "continue"
+	if ce.grouped {
+		next = strings.Join(append(ce.takeStopLines(p, i, "break"), next), "; ")
+	}
 	switch {
 	case !ce.ownBefore[i]:
-		return "continue"
+		return next
 	case i < ce.lastMap && ce.flight:
-		return ce.closeOne(p, cur, ce.inType(i)) + "; " + ce.clearFlight(p, ce.inType(i)) + "; continue"
+		return ce.clearFlight(p, ce.inType(i)) + "; " + ce.closeOne(p, cur, ce.inType(i)) + "; " + next
 	case i < ce.lastMap:
-		return ce.closeOne(p, cur, ce.inType(i)) + "; continue"
+		return ce.closeOne(p, cur, ce.inType(i)) + "; " + next
 	}
-	return fmt.Sprintf("%s; %[2]s_out = %[2]s_out[:len(%[2]s_out)-1]; continue", ce.closeOne(p, cur, ce.inType(i)), p)
+	return fmt.Sprintf("%[2]s_out = %[2]s_out[:len(%[2]s_out)-1]; %[1]s; %[3]s", ce.closeOne(p, cur, ce.inType(i)), p, next)
 }
 
 func (ce *chainEmit) mapLines(p, fname, cur, mname string, i int) []string {
@@ -2674,7 +2695,23 @@ func (ce *chainSyntax) iteration() []syntax.Stmt {
 			}
 		}
 	}
-	return append(body, ce.terminal(cur)...)
+	body = append(body, ce.terminal(cur)...)
+	if ce.grouped {
+		body = append(body, ce.takeStops(len(ce.ops))...)
+	}
+	return body
+}
+
+func (ce *chainSyntax) takeStops(upTo int) []syntax.Stmt {
+	var stops []syntax.Stmt
+	for i, op := range ce.ops[:upTo] {
+		if op.method == "take" {
+			key := strconv.Itoa(i)
+			test := ce.op(syntax.Geq, ce.name("_c"+key), ce.name("_n"+key))
+			stops = append(stops, ce.cond(test, ce.branch(syntax.Break)))
+		}
+	}
+	return stops
 }
 
 func (ce *chainSyntax) branch(tok syntax.Token) *syntax.BranchStmt {

@@ -570,12 +570,7 @@ func (cg *chainGen) parLoopText(ce *chainEmit, binds []otext, seq otext) otext {
 		head = fmt.Sprintf("for _, %[1]s_err := range ", p)
 	}
 	parts = append(parts, gen(head), seq, gen(" { "))
-	var breaks []string
-	for i, op := range ce.ops {
-		if op.method == "take" {
-			breaks = append(breaks, fmt.Sprintf("if %[1]s_tc%[2]d >= %[1]s_tn%[2]d { break }", p, i))
-		}
-	}
+	breaks := ce.takeStopLines(p, len(ce.ops), "break")
 	check := fmt.Sprintf("if %s_err != nil { %s }", p, ce.failReturn(p, p+"_err"))
 	lines := slices.Insert(slices.Clone(body[1:len(body)-1]), len(breaks), check)
 	lines = append(append(lines, breaks...), "}")

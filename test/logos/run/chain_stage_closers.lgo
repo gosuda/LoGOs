@@ -28,6 +28,7 @@ func check(name string, cond bool, got, want any) {
 }
 
 var (
+	acquired   [6]atomic.Int64
 	closes     [6]atomic.Int64
 	itemCloses [6]atomic.Int64
 	others     atomic.Int64
@@ -43,7 +44,10 @@ func (h *handle) Close() error {
 	return nil
 }
 
-func open(id int) *handle { return &handle{id: id} }
+func open(id int) *handle {
+	acquired[id].Add(1)
+	return &handle{id: id}
+}
 
 type boxed struct{ h *handle }
 
@@ -108,6 +112,7 @@ func reset() {
 	for i := range closes {
 		closes[i].Store(0)
 		itemCloses[i].Store(0)
+		acquired[i].Store(0)
 	}
 	others.Store(0)
 }
@@ -545,6 +550,42 @@ func casePriorHandoff(ctx context.Context) {
 	instancePriorHandoff[unit](ctx)
 }
 
+func alwaysFalse(*handle) bool { return false }
+
+func checkTakeDrop(name string, minimum int64, run func() (*handle?, error)) {
+	reset()
+	got, err := run()
+	if err != nil {
+		panic(err)
+	}
+	acq, cls := counts(&acquired), counts(&closes)
+	ok := acq[0] >= minimum && got == nil && fmt.Sprint(cls) == fmt.Sprint(acq)
+	check(name, ok, fmt.Sprint(got != nil, acq, cls), "no result, closes == acquired")
+}
+
+func instanceTakeDrop[T any](ctx context.Context) {
+	limit := 0
+	const for _, f := range comptime.Fields[T]() {
+		limit += f.Index + 1
+	}
+	checkTakeDrop("closers-instance-take-filter-first-closes-acquired", 1, func() (*handle?, error) {
+		return []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = limit).map(open).take(1).filter(alwaysFalse).first()
+	})
+}
+
+func caseTakeDrop(ctx context.Context) {
+	checkTakeDrop("closers-take-filter-first-closes-acquired", 1, func() (*handle?, error) {
+		return []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 1).map(open).take(1).filter(alwaysFalse).first()
+	})
+	checkTakeDrop("closers-take-drop-first", 1, func() (*handle?, error) {
+		return []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 1).map(open).take(1).drop(1).first()
+	})
+	checkTakeDrop("closers-take-zero-first", 0, func() (*handle?, error) {
+		return []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 1).map(open).take(0).first()
+	})
+	instanceTakeDrop[unit](ctx)
+}
+
 func main() {
 	ctx := context.Background()
 	caseFilterDropClosesOnceDeliveredStayOpen(ctx)
@@ -572,6 +613,7 @@ func main() {
 	caseTerminalHandoff(ctx)
 	caseRetainedDoublePanic(ctx)
 	casePriorHandoff(ctx)
+	caseTakeDrop(ctx)
 	if failed {
 		os.Exit(1)
 	}

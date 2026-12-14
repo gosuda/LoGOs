@@ -930,13 +930,16 @@ func (ce *chainSyntax) dropElement(cur string, i int) []syntax.Stmt {
 	var body []syntax.Stmt
 	if ce.ownBefore[i] {
 		t := ce.inTypes[i]
-		body = ce.closeSyntax(ce.name(cur), t)
 		switch {
 		case i >= ce.lastMap:
 			body = append(body, ce.assign(ce.name("_out"), ce.slice(ce.name("_out"), nil, ce.lastIndex())))
 		case ce.chainEmit.flight:
 			body = append(body, ce.clearSlot(t)...)
 		}
+		body = append(body, ce.closeSyntax(ce.name(cur), t)...)
+	}
+	if ce.grouped {
+		body = append(body, ce.takeStops(i)...)
 	}
 	return append(body, ce.branch(syntax.Continue))
 }
