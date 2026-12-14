@@ -363,16 +363,16 @@ func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string)
 	zero := cg.zeroText(st.resT)
 	fail := "return " + zero + ", false, " + errN
 	if op.method == "filter" {
-		drop := cg.parDrop(st, i, cur)
-		if op.lam == nil {
-			return fmt.Sprintf("if !%s(%s) { %s }", fn, cur, drop), cur
-		}
 		keep := fmt.Sprintf("%s_k%d", p, i)
-		examined := fail
-		if st.owned[i] && logosMayBeCloser(st.inType(i)) {
-			examined = cg.parCloseOne(i, cur, st.inType(i)) + "; " + fail
+		call := fmt.Sprintf("%s := %s(%s)", keep, fn, cur)
+		if op.lam != nil {
+			call = fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }", keep, errN, fn, cur, errN, fail)
 		}
-		return fmt.Sprintf("%s, %s := %s(%s); if %s != nil { %s }; if !%s { %s }", keep, errN, fn, cur, errN, examined, keep, drop), cur
+		if st.owned[i] && logosMayBeCloser(st.inType(i)) {
+			open := fmt.Sprintf("%s_ko%d", p, i)
+			call = fmt.Sprintf("%[1]s := true; defer func() { if %[1]s { %[2]s } }(); %[3]s; %[1]s = false", open, cg.parCloseOne(i, cur, st.inType(i)), call)
+		}
+		return fmt.Sprintf("%s; if !%s { %s }", call, keep, cg.parDrop(st, i, cur)), cur
 	}
 	next = fmt.Sprintf("%s_v%d", p, i)
 	if op.lam == nil {

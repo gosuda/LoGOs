@@ -278,7 +278,7 @@ func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it group
 		}()
 	}
 	it.r, it.keep, it.err = s.f(ctx, j.v)
-	if it.err != nil && errors.Is(it.err, ErrNotOwned) {
+	if it.err == ErrNotOwned {
 		it.err, it.unowned = nil, true
 	}
 	return it

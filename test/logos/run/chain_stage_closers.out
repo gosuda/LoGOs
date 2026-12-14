@@ -17,4 +17,9 @@ ok closers-source-element-left-open
 ok closers-interface-result-closes-only-closers
 ok closers-non-closer-result-left-open
 ok closers-filter-predicate-failure-closes-examined
+ok closers-filter-predicate-panic-closes-examined
+ok closers-filter-func-panic-closes-examined
+ok closers-instance-filter-func-panic-closes-examined
+ok closers-wrapped-not-owned-mark-fails-stage
+ok closers-wrapped-not-owned-mark-fails-unordered-stage
 ok closers-close-panic-propagates-after-join

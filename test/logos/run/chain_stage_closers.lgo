@@ -3,6 +3,7 @@
 package main
 
 import (
+	"comptime"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"runtime"
 	"sync/atomic"
+
+	"logos/rt"
 )
 
 var failed bool
@@ -30,6 +33,7 @@ var (
 )
 
 var errExamined = errors.New("examined")
+var errLookup = fmt.Errorf("lookup: %w", rt.ErrNotOwned)
 
 type handle struct{ id int }
 
@@ -271,6 +275,58 @@ func caseFilterPredicateFailure(ctx context.Context) {
 	check("closers-filter-predicate-failure-closes-examined", ok, counts(&closes), "closes[3] == 1")
 }
 
+func judge(h *handle) bool {
+	if h.id == 3 {
+		panic("judge boom")
+	}
+	return h.id%2 == 0
+}
+
+func judgePanicked(err error) bool {
+	pe, ok := errors.AsType[*rt.PanicError](err)
+	return ok && pe.Value == "judge boom"
+}
+
+func caseFilterPredicatePanic(ctx context.Context) {
+	reset()
+	_, err := []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 1).map(id => open(id)).filter(h => judge(h))
+	check("closers-filter-predicate-panic-closes-examined", judgePanicked(err) && closes[3].Load() == 1, fmt.Sprint(err, counts(&closes)), "judge boom, closes[3] == 1")
+	reset()
+	_, err = []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 1).unordered().map(id => open(id)).filter(judge)
+	check("closers-filter-func-panic-closes-examined", judgePanicked(err) && closes[3].Load() == 1, fmt.Sprint(err, counts(&closes)), "judge boom, closes[3] == 1")
+}
+
+type unit struct{ A int }
+
+func instanceFuncPanic[T any](ctx context.Context) error {
+	limit := 0
+	const for _, f := range comptime.Fields[T]() {
+		limit += f.Index + 1
+	}
+	_, err := []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = limit).map(open).filter(judge)
+	return err
+}
+
+func caseInstanceFilterPredicatePanic(ctx context.Context) {
+	reset()
+	err := instanceFuncPanic[unit](ctx)
+	check("closers-instance-filter-func-panic-closes-examined", judgePanicked(err) && closes[3].Load() == 1, fmt.Sprint(err, counts(&closes)), "judge boom, closes[3] == 1")
+}
+
+func lookup(id int) (int, error) {
+	if id == 1 {
+		return 0, errLookup
+	}
+	return id, nil
+}
+
+func caseWrappedNotOwnedMarkFails(ctx context.Context) {
+	_, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => lookup(id)?)
+	check("closers-wrapped-not-owned-mark-fails-stage", err == errLookup, err, errLookup)
+	_, err = []int{0, 1, 2}.group(ctx, limit = 1).unordered().map(id => lookup(id)?)
+	check("closers-wrapped-not-owned-mark-fails-unordered-stage", err == errLookup, err, errLookup)
+}
+
 func closePanics(ctx context.Context) (recovered any) {
 	defer func() { recovered = recover() }()
 	got, err := items().group(ctx, limit = 6).map(i => {
@@ -314,6 +370,9 @@ func main() {
 	caseInterfaceResultClosesOnlyClosers(ctx)
 	caseNonCloserResultLeftOpen(ctx)
 	caseFilterPredicateFailure(ctx)
+	caseFilterPredicatePanic(ctx)
+	caseInstanceFilterPredicatePanic(ctx)
+	caseWrappedNotOwnedMarkFails(ctx)
 	caseClosePanic(ctx)
 	if failed {
 		os.Exit(1)

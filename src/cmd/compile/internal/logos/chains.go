@@ -3065,20 +3065,28 @@ func (g groupChainSyntax) worker() *syntax.FuncLit {
 func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, []syntax.Stmt) {
 	call := g.call(g.name(fn), g.name(cur))
 	op := g.stage.seg[i]
-	if op.lam == nil {
+	in := g.stage.inType(i)
+	examined := op.method == "filter" && g.stage.owned[i] && logosMayBeCloser(in)
+	if op.lam == nil && !examined {
 		return call, nil
 	}
 	pos := g.cg.pos
-	err := next + "_err"
-	bind := defineOf(pos, []syntax.Expr{g.name(next), g.name(err)}, []syntax.Expr{call})
-	var fail []syntax.Stmt
-	in := g.stage.inType(i)
-	if op.method == "filter" && g.stage.owned[i] && logosMayBeCloser(in) {
-		fail = g.closeSyntax(g.name(cur), in)
+	var stmts []syntax.Stmt
+	if op.lam == nil {
+		stmts = []syntax.Stmt{g.define(next, call)}
+	} else {
+		err := next + "_err"
+		bind := defineOf(pos, []syntax.Expr{g.name(next), g.name(err)}, []syntax.Expr{call})
+		fail := returnOf(pos, []syntax.Expr{g.zero(g.stage.resT), g.builtin("false"), g.name(err)})
+		stmts = []syntax.Stmt{bind, g.cond(g.op(syntax.Neq, g.name(err), g.builtin("nil")), fail)}
 	}
-	fail = append(fail, returnOf(pos, []syntax.Expr{g.zero(g.stage.resT), g.builtin("false"), g.name(err)}))
-	check := g.cond(g.op(syntax.Neq, g.name(err), g.builtin("nil")), fail...)
-	return g.name(next), []syntax.Stmt{bind, check}
+	if examined {
+		open := next + "_open"
+		guard := g.cond(g.name(open), g.closeSyntax(g.name(cur), in)...)
+		stmts = append([]syntax.Stmt{g.define(open, g.builtin("true")), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
+		stmts = append(stmts, g.assign(g.name(open), g.builtin("false")))
+	}
+	return g.name(next), stmts
 }
 
 func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
