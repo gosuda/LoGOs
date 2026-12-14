@@ -747,6 +747,43 @@ func TestAbsentOptionalReadsNone(t *testing.T) {
 	}
 }
 
+type ReusedInner struct {
+	N int64 `json:"n"`
+	M int64 `json:"m"`
+}
+
+type ReusedOptional struct {
+	Count int64?       `json:"count"`
+	Code  int32?       `json:"code,string"`
+	In    ReusedInner? `json:"in"`
+	Port  int32        = 8080 `json:"port"`
+}
+
+func TestAbsentOptionalClearsReusedReceiver(t *testing.T) {
+	cases := []struct {
+		doc     string
+		typeErr bool
+		want    ReusedOptional
+	}{
+		{`{}`, false, ReusedOptional{Port: 8080}},
+		{`{"count":5}`, false, ReusedOptional{Count: 5, Port: 8080}},
+		{`{"CODE":"6","port":1}`, false, ReusedOptional{Code: 6, Port: 1}},
+		{`{"in":{"m":7}}`, false, ReusedOptional{In: ReusedInner{N: 1, M: 7}, Port: 8080}},
+		{`{"port":"x"}`, true, ReusedOptional{Port: 8080}},
+	}
+	for _, c := range cases {
+		got := ReusedOptional{Count: 3, Code: 4, In: ReusedInner{N: 1, M: 2}, Port: 9}
+		err := json.Unmarshal([]byte(c.doc), &got)
+		ute := &json.UnmarshalTypeError{}
+		if (err != nil) != c.typeErr || (err != nil && !errors.As(err, &ute)) {
+			t.Fatalf("%s: error %v, want type error %v", c.doc, err, c.typeErr)
+		}
+		if !reflect.DeepEqual(got, c.want) {
+			t.Fatalf("%s: got %+v, want %+v", c.doc, got, c.want)
+		}
+	}
+}
+
 type Keyed8 struct {
 	A1  int64 `json:"a1"`
 	A10 int64 `json:"a10"`

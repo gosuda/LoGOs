@@ -83,9 +83,13 @@ func (js *jsonStruct) unmarshalText(b *strings.Builder) {
 		body = append(body, fmt.Sprintf("var _logos_seen [%d]uint64", seenWords(len(js.required))))
 		body = append(body, "var _logos_firstnulled = -1")
 	}
+	if js.optSeen > 0 {
+		body = append(body, fmt.Sprintf("var _logos_optseen [%d]uint64", seenWords(js.optSeen)))
+	}
 	body = append(body, js.defaults...)
 	body = append(body, js.loopLines()...)
 	body = append(body, ifLines("_logos_e := _logos_s.Err(); _logos_e != nil", []string{"return _logos_e"})...)
+	body = append(body, js.absentOptionLines()...)
 	body = append(body, ifLines("_logos_container_saved != nil", []string{"return _logos_container_saved"})...)
 	body = append(body, ifLines("_logos_v := _logos_s.Saved(); _logos_v != nil", []string{"return _logos_v"})...)
 	body = append(body, js.requiredCheck()...)
@@ -276,6 +280,9 @@ func (js *jsonStruct) loopLines() []string {
 }
 
 func (js *jsonStruct) decodeLines(f *jsonField) []string {
+	if f.optSeen >= 0 {
+		return append([]string{fmt.Sprintf("_logos_optseen[%d] |= 1 << %d", f.optSeen/64, f.optSeen%64)}, js.valueLines(f)...)
+	}
 	if f.required < 0 {
 		return js.valueLines(f)
 	}
@@ -289,6 +296,21 @@ func (js *jsonStruct) decodeLines(f *jsonField) []string {
 		lines = append(lines, "\t"+l)
 	}
 	return append(lines, "}")
+}
+
+// absentOptionLines gives none to each tracked option field whose key the
+// object omitted. It runs only after a complete scan, so a fatal error
+// leaves the fields the scan never reached untouched.
+func (js *jsonStruct) absentOptionLines() []string {
+	var lines []string
+	for _, f := range js.fields {
+		if f.optSeen < 0 {
+			continue
+		}
+		cond := fmt.Sprintf("_logos_optseen[%d]&(1<<%d) == 0", f.optSeen/64, f.optSeen%64)
+		lines = append(lines, ifLines(cond, []string{fmt.Sprintf("%s.Zero(&%s.%s)", jsonAlias, jsonRecv, f.goName)})...)
+	}
+	return lines
 }
 
 func (js *jsonStruct) valueLines(f *jsonField) []string {
