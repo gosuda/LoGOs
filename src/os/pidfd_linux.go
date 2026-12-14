@@ -17,45 +17,43 @@ package os
 
 import (
 	"internal/syscall/unix"
-	"runtime"
-	"sync"
 	"syscall"
 	_ "unsafe" // for linkname
 )
 
 // ensurePidfd initializes the PidFD field in sysAttr if it is not already set.
-// It returns the original or modified SysProcAttr struct and a flag indicating
-// whether the PidFD should be duplicated before using.
-func ensurePidfd(sysAttr *syscall.SysProcAttr) (*syscall.SysProcAttr, bool) {
+// It returns the original or modified SysProcAttr struct and how getPidfd
+// should obtain the process handle for this StartProcess call.
+func ensurePidfd(sysAttr *syscall.SysProcAttr) (*syscall.SysProcAttr, pidfdMode) {
 	if !pidfdWorks() {
-		return sysAttr, false
+		return sysAttr, pidfdNone
 	}
 
-	var pidfd int
+	pidfd := pidfdNotCreated
 
 	if sysAttr == nil {
 		return &syscall.SysProcAttr{
 			PidFD: &pidfd,
-		}, false
+		}, pidfdOwned
 	}
 	if sysAttr.PidFD == nil {
-		newSys := *sysAttr // copy
+		newSys := *sysAttr
 		newSys.PidFD = &pidfd
-		return &newSys, false
+		return &newSys, pidfdOwned
 	}
 
-	return sysAttr, true
+	return sysAttr, pidfdDup
 }
 
-// getPidfd returns the value of sysAttr.PidFD (or its duplicate if needDup is
-// set) and a flag indicating whether the value can be used.
-func getPidfd(sysAttr *syscall.SysProcAttr, needDup bool) (uintptr, bool) {
-	if !pidfdWorks() {
+// getPidfd returns the value of sysAttr.PidFD (or its duplicate if mode is
+// pidfdDup) and a flag indicating whether the value can be used.
+func getPidfd(sysAttr *syscall.SysProcAttr, mode pidfdMode) (uintptr, bool) {
+	if mode == pidfdNone {
 		return 0, false
 	}
 
 	h := *sysAttr.PidFD
-	if needDup {
+	if mode == pidfdDup {
 		dupH, e := unix.Fcntl(h, syscall.F_DUPFD_CLOEXEC, 0)
 		if e != nil {
 			return 0, false
@@ -66,8 +64,14 @@ func getPidfd(sysAttr *syscall.SysProcAttr, needDup bool) (uintptr, bool) {
 }
 
 // pidfdFind returns the process handle for pid.
+//
+// When the capability probe failed only in its clone stage for a transient
+// reason, pidfd_open, waitid and pidfd_send_signal already passed, so a
+// find can still succeed: try pidfd_open instead of giving up with ENOSYS.
+// Any other probe outcome keeps the old behavior. A failed fallback open
+// keeps findProcess's PID fallback (or its done-process mapping).
 func pidfdFind(pid int) (uintptr, error) {
-	if !pidfdWorks() {
+	if err := checkPidfdOnce(); err != nil && !isTransientCloneFailure(err) {
 		return 0, syscall.ENOSYS
 	}
 
@@ -141,9 +145,6 @@ func pidfdWorks() bool {
 	return checkPidfdOnce() == nil
 }
 
-// checkPidfdOnce is used to only check whether pidfd works once.
-var checkPidfdOnce = sync.OnceValue(checkPidfd)
-
 // checkPidfd checks whether all required pidfd-related syscalls work. This
 // consists of pidfd_open and pidfd_send_signal syscalls, waitid syscall with
 // idtype of P_PIDFD, and clone(CLONE_PIDFD).
@@ -152,48 +153,13 @@ var checkPidfdOnce = sync.OnceValue(checkPidfd)
 // execution environment in which the above system calls are restricted by
 // seccomp or a similar technology.
 func checkPidfd() error {
-	// In Android version < 12, pidfd-related system calls are not allowed
-	// by seccomp and trigger the SIGSYS signal. See issue #69065.
-	if runtime.GOOS == "android" {
-		ignoreSIGSYS()
-		defer restoreSIGSYS()
-	}
-
-	// Get a pidfd of the current process (opening of "/proc/self" won't
-	// work for waitid).
-	fd, err := unix.PidFDOpen(syscall.Getpid(), 0)
-	if err != nil {
-		return NewSyscallError("pidfd_open", err)
-	}
-	defer syscall.Close(int(fd))
-
-	// Check waitid(P_PIDFD) works.
-	err = ignoringEINTR(func() error {
-		var info unix.SiginfoChild
-		// We don't actually care about the info, but passing a nil pointer
-		// makes valgrind complain because 0x0 is unaddressable.
-		return unix.Waitid(unix.P_PIDFD, int(fd), &info, syscall.WEXITED, nil)
+	return checkPidfdWith(pidfdProbeOps{
+		open:       unix.PidFDOpen,
+		waitid:     unix.Waitid,
+		sendSignal: unix.PidFDSendSignal,
+		close:      syscall.Close,
+		checkClone: checkClonePidfd,
 	})
-	// Expect ECHILD from waitid since we're not our own parent.
-	if err != syscall.ECHILD {
-		return NewSyscallError("pidfd_wait", err)
-	}
-
-	// Check pidfd_send_signal works (should be able to send 0 to itself).
-	if err := unix.PidFDSendSignal(fd, 0); err != nil {
-		return NewSyscallError("pidfd_send_signal", err)
-	}
-
-	// Verify that clone(CLONE_PIDFD) works.
-	//
-	// This shouldn't be necessary since pidfd_open was added in Linux 5.3,
-	// after CLONE_PIDFD in Linux 5.2, but some alternative Linux
-	// implementations may not adhere to this ordering.
-	if err := checkClonePidfd(); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // Provided by syscall.

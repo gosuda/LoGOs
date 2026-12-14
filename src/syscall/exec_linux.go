@@ -7,7 +7,6 @@
 package syscall
 
 import (
-	errpkg "errors"
 	"internal/strconv"
 	"runtime"
 	"unsafe"
@@ -143,6 +142,12 @@ func forkAndExecInChild(argv0 *byte, argv, envv []*byte, chroot, dir *byte, attr
 		runtime_AfterFork()
 	}
 	if err != 0 {
+		if mapPipe[0] >= 0 {
+			Close(mapPipe[0])
+		}
+		if mapPipe[1] >= 0 {
+			Close(mapPipe[1])
+		}
 		return 0, err
 	}
 
@@ -257,6 +262,7 @@ func forkAndExecInChild1(argv0 *byte, argv, envv []*byte, chroot, dir *byte, att
 		lim                       Rlimit
 	)
 	pidfd = -1
+	mapPipe = [2]int{-1, -1}
 
 	rlim = origRlimitNofile.Load()
 
@@ -765,114 +771,5 @@ func forkAndExecFailureCleanup(attr *ProcAttr, sys *SysProcAttr) {
 	if sys.PidFD != nil && *sys.PidFD != -1 {
 		Close(*sys.PidFD)
 		*sys.PidFD = -1
-	}
-}
-
-// checkClonePidfd verifies that clone(CLONE_PIDFD) works by actually doing a
-// clone.
-//
-//go:linkname os_checkClonePidfd os.checkClonePidfd
-func os_checkClonePidfd() error {
-	pidfd := int32(-1)
-	pid, errno := doCheckClonePidfd(&pidfd)
-	if errno != 0 {
-		return errno
-	}
-
-	if pidfd == -1 {
-		// Bad: CLONE_PIDFD failed to provide a pidfd. Reap the process
-		// before returning.
-
-		var err error
-		for {
-			var status WaitStatus
-			// WCLONE is an untyped constant that sets bit 31, so
-			// it cannot convert directly to int on 32-bit
-			// GOARCHes. We must convert through another type
-			// first.
-			flags := uint(WCLONE)
-			_, err = Wait4(int(pid), &status, int(flags), nil)
-			if err != EINTR {
-				break
-			}
-		}
-		if err != nil {
-			return err
-		}
-
-		return errpkg.New("clone(CLONE_PIDFD) failed to return pidfd")
-	}
-
-	// Good: CLONE_PIDFD provided a pidfd. Reap the process and close the
-	// pidfd.
-	defer Close(int(pidfd))
-
-	// TODO(roland): this is necessary to prevent valgrind from complaining
-	// about passing 0x0 to waitid, which is doesn't like. This is clearly not
-	// ideal. The structures are copied (mostly) verbatim from syscall/unix,
-	// which we obviously cannot import because of an import loop.
-
-	const is64bit = ^uint(0) >> 63 // 0 for 32-bit hosts, 1 for 64-bit ones.
-	type sigInfo struct {
-		Signo int32
-		_     struct {
-			Errno int32
-			Code  int32
-		} // Two int32 fields, swapped on MIPS.
-		_ [is64bit]int32 // Extra padding for 64-bit hosts only.
-
-		// End of common part. Beginning of signal-specific part.
-
-		Pid    int32
-		Uid    uint32
-		Status int32
-
-		// Pad to 128 bytes.
-		_ [128 - (6+is64bit)*4]byte
-	}
-
-	for {
-		const _P_PIDFD = 3
-		var info sigInfo
-		_, _, errno = Syscall6(SYS_WAITID, _P_PIDFD, uintptr(pidfd), uintptr(unsafe.Pointer(&info)), WEXITED|WCLONE, 0, 0)
-		if errno != EINTR {
-			break
-		}
-	}
-	if errno != 0 {
-		return errno
-	}
-
-	return nil
-}
-
-// doCheckClonePidfd implements the actual clone call of os_checkClonePidfd and
-// child execution. This is a separate function so we can separate the child's
-// and parent's stack frames if we're using vfork.
-//
-// This is go:noinline because the point is to keep the stack frames of this
-// and os_checkClonePidfd separate.
-//
-//go:noinline
-func doCheckClonePidfd(pidfd *int32) (pid uintptr, errno Errno) {
-	flags := uintptr(CLONE_VFORK | CLONE_VM | CLONE_PIDFD)
-	if runtime.GOARCH == "s390x" {
-		// On Linux/s390, the first two arguments of clone(2) are swapped.
-		pid, errno = rawVforkSyscall(SYS_CLONE, 0, flags, uintptr(unsafe.Pointer(pidfd)))
-	} else {
-		pid, errno = rawVforkSyscall(SYS_CLONE, flags, 0, uintptr(unsafe.Pointer(pidfd)))
-	}
-	if errno != 0 || pid != 0 {
-		// If we're in the parent, we must return immediately
-		// so we're not in the same stack frame as the child.
-		// This can at most use the return PC, which the child
-		// will not modify, and the results of
-		// rawVforkSyscall, which must have been written after
-		// the child was replaced.
-		return
-	}
-
-	for {
-		RawSyscall(SYS_EXIT_GROUP, 0, 0, 0)
 	}
 }
