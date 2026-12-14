@@ -38,7 +38,7 @@ cd ../..
 
 cd e/main
 logos build -o $WORK/bin/e$GOEXE ./cmd
-stderr '\[capabilities::unauthorized_unsafe\].*example\.com/edep'
+stderr '^logos: warning: ERROR \[capabilities::unauthorized_unsafe\].*example\.com/edep'
 cd ../..
 
 cd f/main

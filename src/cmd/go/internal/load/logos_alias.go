@@ -95,7 +95,7 @@ func reportLogosAlias(name, level string, allow token.Position) []error {
 	case level == "deny":
 		return []error{errors.New(text)}
 	}
-	fmt.Fprintf(os.Stderr, "go: warning: %s\n", text)
+	fmt.Fprintf(os.Stderr, "logos: warning: %s\n", text)
 	return nil
 }
 
