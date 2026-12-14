@@ -82,6 +82,12 @@ const sigPreempt = _SIGURG
 // atomic.Loaduintptr and atomic.Storeuintptr.
 var fwdSig [_NSIG]uintptr
 
+// The os/signal handlers lock protects both halves of the same sigaction swap.
+var jobControl [_NSIG]struct {
+	installed uintptr
+	previous  savedSigAction
+}
+
 // handlingSig is indexed by signal number and is non-zero if we are
 // currently handling the signal. Or, to put it another way, whether
 // the signal handler is currently set to the Go signal handler or not.
@@ -184,6 +190,54 @@ func sigInstallGoHandler(sig uint32) bool {
 	return true
 }
 
+// notifiesJobControl reports whether sig is a job-control signal
+// (_SigDefault: SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT) handled by Notify in
+// an ordinary Go executable. initsig installs no handler for these, so
+// Notify installs one and the last deregistration must remove it again.
+// In c-archive and c-shared the old rules stay.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func notifiesJobControl(sig uint32) bool {
+	return !isarchive && !islibrary && sig < uint32(len(sigtable)) && sigtable[sig].flags&_SigDefault != 0
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func setsig(i uint32, fn uintptr) {
+	setsigsave(i, fn, nil)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func getsig(i uint32) uintptr {
+	var sa savedSigAction
+	getsigaction(i, &sa)
+	return sa.handler()
+}
+
+// setsigsave returns the translated handler it submitted, not a later
+// sample of the kernel action, which could already belong to another writer.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func claimNotifyHandler(sig uint32) {
+	if !atomic.Cas(&handlingSig[sig], 0, 1) {
+		return
+	}
+	fn := abi.FuncPCABIInternal(sighandler)
+	if notifiesJobControl(sig) {
+		owner := &jobControl[sig]
+		owner.installed = setsigsave(sig, fn, &owner.previous)
+		if owner.previous.handler() == owner.installed {
+			throw("runtime: own signal handler saved as foreign handler")
+		}
+		return
+	}
+	atomic.Storeuintptr(&fwdSig[sig], getsig(sig))
+	setsig(sig, fn)
+}
+
 // sigenable enables the Go signal handler to catch the signal sig.
 // It is only called while holding the os/signal.handlers lock,
 // via os/signal.enableSignal and signal_enable.
@@ -199,12 +253,18 @@ func sigenable(sig uint32) {
 
 	t := &sigtable[sig]
 	if t.flags&_SigNotify != 0 {
+		// A pending job-control stop must not run between the unmask
+		// below and the install: it would take the stale disposition
+		// instead of reaching the newly registered channel. Every other
+		// signal keeps the original order.
+		if notifiesJobControl(sig) {
+			claimNotifyHandler(sig)
+		}
 		ensureSigM()
 		enableSigChan <- sig
 		<-maskUpdatedChan
-		if atomic.Cas(&handlingSig[sig], 0, 1) {
-			atomic.Storeuintptr(&fwdSig[sig], getsig(sig))
-			setsig(sig, abi.FuncPCABIInternal(sighandler))
+		if !notifiesJobControl(sig) {
+			claimNotifyHandler(sig)
 		}
 	}
 }
@@ -228,10 +288,15 @@ func sigdisable(sig uint32) {
 		disableSigChan <- sig
 		<-maskUpdatedChan
 
-		// If initsig does not install a signal handler for a
-		// signal, then to go back to the state before Notify
-		// we should remove the one we installed.
-		if !sigInstallGoHandler(sig) {
+		if notifiesJobControl(sig) {
+			if atomic.Load(&handlingSig[sig]) != 0 {
+				owner := &jobControl[sig]
+				if getsig(sig) == owner.installed {
+					setsigaction(sig, &owner.previous)
+				}
+				atomic.Store(&handlingSig[sig], 0)
+			}
+		} else if !sigInstallGoHandler(sig) {
 			atomic.Store(&handlingSig[sig], 0)
 			setsig(sig, atomic.Loaduintptr(&fwdSig[sig]))
 		}
@@ -255,6 +320,13 @@ func sigignore(sig uint32) {
 	if t.flags&_SigNotify != 0 {
 		atomic.Store(&handlingSig[sig], 0)
 		setsig(sig, _SIG_IGN)
+	}
+}
+
+// A Notify after os/signal dropped its lock may already want this signal.
+func sigdefault(sig uint32) {
+	if notifiesJobControl(sig) && !sigsend(sig) {
+		raiseproc(sig)
 	}
 }
 
@@ -733,7 +805,7 @@ func sighandler(sig uint32, info *siginfo, ctxt unsafe.Pointer, gp *g) {
 	}
 
 	if c.sigFromUser() || flags&_SigNotify != 0 {
-		if sigsend(sig) {
+		if sigsendOrRaise(sig) {
 			return
 		}
 	}
@@ -988,6 +1060,23 @@ func dieFromSignal(sig uint32) {
 	exit(128 + int32(sig))
 }
 
+// sigsend makes the only registration decision for this delivery. Notify
+// publishes the wanted bit before installing the trampoline, and Stop and
+// Ignore restore the action before clearing that bit. If the bit is clear,
+// re-raise on this thread while the signal is still masked. On return the
+// kernel applies the current action, mask and one-shot flags, or delivers
+// to a newer registration. On foreign threads this runs only after needm.
+func sigsendOrRaise(sig uint32) bool {
+	if sigsend(sig) {
+		return true
+	}
+	if !notifiesJobControl(sig) {
+		return false
+	}
+	raise(sig)
+	return true
+}
+
 // raisebadsignal is called when a signal is received on a non-Go
 // thread, and the Go program does not want to handle it (that is, the
 // program has not called os/signal.Notify for the signal).
@@ -1142,7 +1231,7 @@ func badsignal(sig uintptr, c *sigctxt) {
 		*(*uintptr)(unsafe.Pointer(uintptr(123))) = 2
 	}
 	needm(true)
-	if !sigsend(uint32(sig)) {
+	if !sigsendOrRaise(uint32(sig)) {
 		// A foreign thread received the signal sig, and the
 		// Go code does not want to handle it.
 		raisebadsignal(uint32(sig), c)
@@ -1161,7 +1250,7 @@ func sigfwd(fn uintptr, sig uint32, info *siginfo, ctx unsafe.Pointer)
 //go:nosplit
 //go:nowritebarrierrec
 func sigfwdgo(sig uint32, info *siginfo, ctx unsafe.Pointer) bool {
-	if sig >= uint32(len(sigtable)) {
+	if sig >= uint32(len(sigtable)) || notifiesJobControl(sig) {
 		return false
 	}
 	fwdFn := atomic.Loaduintptr(&fwdSig[sig])

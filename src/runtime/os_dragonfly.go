@@ -235,7 +235,7 @@ type sigactiont struct {
 
 //go:nosplit
 //go:nowritebarrierrec
-func setsig(i uint32, fn uintptr) {
+func setsigsave(i uint32, fn uintptr, old *savedSigAction) uintptr {
 	var sa sigactiont
 	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
 	sa.sa_mask = sigset_all
@@ -243,7 +243,8 @@ func setsig(i uint32, fn uintptr) {
 		fn = abi.FuncPCABI0(sigtramp)
 	}
 	sa.sa_sigaction = fn
-	sigaction(i, &sa, nil)
+	sigaction(i, &sa, old)
+	return fn
 }
 
 //go:nosplit
@@ -254,9 +255,7 @@ func setsigstack(i uint32) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func getsig(i uint32) uintptr {
-	var sa sigactiont
-	sigaction(i, nil, &sa)
+func (sa *sigactiont) handler() uintptr {
 	return sa.sa_sigaction
 }
 

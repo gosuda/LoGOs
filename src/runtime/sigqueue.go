@@ -273,3 +273,10 @@ func signal_ignored(s uint32) bool {
 	i := atomic.Load(&sig.ignored[s/32])
 	return i&(1<<(s&31)) != 0
 }
+
+// signal_default retries delivery when a queued signal outlives its channel.
+//
+//go:linkname signal_default os/signal.signal_default
+func signal_default(s uint32) {
+	sigdefault(s)
+}

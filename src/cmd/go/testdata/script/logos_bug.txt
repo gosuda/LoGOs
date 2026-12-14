@@ -1,0 +1,59 @@
+# File a report with the tracker and version of the command that ran.
+[!GOOS:linux] skip
+
+# Capture the browser URL as in bug.txt, without running a browser.
+env HOME=$WORK/home GOPROXY=off
+go install
+logos version
+cp stdout $WORK/version
+env oldpath=$PATH
+env BROWSER=$GOPATH/bin/browser DISPLAY= PATH=$WORK
+
+logos bug
+grep '^https://github\.com/gosuda/LoGOs/issues/new$' $TMPDIR/report
+cp $TMPDIR/report $WORK/logos-report
+! grep '^go version ' $TMPDIR/report
+
+go bug
+grep '^https://github\.com/golang/go/issues/new$' $TMPDIR/report
+grep '^go version ' $TMPDIR/report
+! grep '^logos version ' $TMPDIR/report
+
+# Without a browser, give the same destination and report on stdout.
+env BROWSER=
+logos bug
+stdout '^Please file a new issue at https://github\.com/gosuda/LoGOs/issues/new '
+cp stdout $WORK/logos-fallback
+
+go bug
+stdout '^Please file a new issue at golang\.org/issue/new '
+
+# Both reports must contain the full output of logos version.
+env PATH=$oldpath
+exec grep '^logos version ' $WORK/logos-report
+cmp stdout $WORK/version
+exec grep '^logos version ' $WORK/logos-fallback
+cmp stdout $WORK/version
+
+-- go.mod --
+module browser
+
+-- main.go --
+package main
+
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	u, err := url.Parse(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	report := u.Scheme + "://" + u.Host + u.Path + "\n" + u.Query().Get("body")
+	if err := os.WriteFile(filepath.Join(os.TempDir(), "report"), []byte(report), 0666); err != nil {
+		panic(err)
+	}
+}

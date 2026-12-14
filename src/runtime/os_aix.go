@@ -277,7 +277,7 @@ var sigtramp funcDescriptor
 
 //go:nosplit
 //go:nowritebarrierrec
-func setsig(i uint32, fn uintptr) {
+func setsigsave(i uint32, fn uintptr, old *savedSigAction) uintptr {
 	var sa sigactiont
 	sa.sa_flags = _SA_SIGINFO | _SA_ONSTACK | _SA_RESTART
 	sa.sa_mask = sigset_all
@@ -285,8 +285,8 @@ func setsig(i uint32, fn uintptr) {
 		fn = uintptr(unsafe.Pointer(&sigtramp))
 	}
 	sa.sa_handler = fn
-	sigaction(uintptr(i), &sa, nil)
-
+	sigaction(uintptr(i), &sa, old)
+	return fn
 }
 
 //go:nosplit
@@ -303,10 +303,29 @@ func setsigstack(i uint32) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func getsig(i uint32) uintptr {
-	var sa sigactiont
-	sigaction(uintptr(i), nil, &sa)
+func (sa *sigactiont) handler() uintptr {
 	return sa.sa_handler
+}
+
+// savedSigAction is the kernel's action type under the name signal_unix.go
+// uses.
+type savedSigAction = sigactiont
+
+// getsigaction reads the kernel's action for i into sa.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func getsigaction(i uint32, sa *savedSigAction) {
+	sigaction(uintptr(i), nil, sa)
+}
+
+// setsigaction installs sa as the kernel's action for i.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func setsigaction(i uint32, sa *savedSigAction) {
+	act := *sa
+	sigaction(uintptr(i), &act, nil)
 }
 
 // setSignalstackSP sets the ss_sp field of a stackt.

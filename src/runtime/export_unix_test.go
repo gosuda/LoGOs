@@ -6,11 +6,42 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/abi"
+	"internal/runtime/atomic"
+	"unsafe"
+)
 
 var NonblockingPipe = nonblockingPipe
 var Fcntl = fcntl
 var Closeonexec = closeonexec
+
+// SigfwdgoJobControlForTest invokes sigfwdgo for sig as if an in-flight
+// signal entered Go's trampoline while the last Stop was finishing.
+func SigfwdgoJobControlForTest(sig uint32) bool {
+	return sigfwdgo(sig, nil, nil)
+}
+
+// DeliverJobControlForTest runs the foreign-thread dispatch with an M attached.
+func DeliverJobControlForTest(sig uint32) {
+	if !sigfwdgo(sig, nil, nil) && !sigsendOrRaise(sig) {
+		raisebadsignal(sig, nil)
+	}
+}
+
+// InstallGoHandlerUnownedForTest leaves Go's trampoline installed in the
+// kernel while handlingSig[sig] is zero, recreating the broken ownership
+// state that claimNotifyHandler must reject.
+func InstallGoHandlerUnownedForTest(sig uint32) {
+	setsig(sig, abi.FuncPCABIInternal(sighandler))
+	atomic.Store(&handlingSig[sig], 0)
+}
+
+// SignalDefaultForTest invokes signal_default as os/signal.process does
+// when a queued job-control signal has no channel left to receive it.
+func SignalDefaultForTest(sig uint32) {
+	signal_default(sig)
+}
 
 func sigismember(mask *sigset, i int) bool {
 	clear := *mask
