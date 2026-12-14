@@ -87,6 +87,38 @@ func TestLogosInterpNestedQuotes(t *testing.T) {
 	}
 }
 
+func TestLogosInterpTrailingTokens(t *testing.T) {
+	for _, hole := range []string{
+		"count;",
+		"count; func() int { return hidden() }()",
+		"count\nhidden()",
+		"count hidden()",
+	} {
+		_, msgs := parseInterpLogos(t, "package p\nvar Size = $\"{"+hole+"} bytes\"\n")
+		if len(msgs) != 1 || !strings.HasSuffix(msgs[0], "syntax error: expected '}' to close interpolation") {
+			t.Errorf("hole %q: got %q; want an error at the trailing token", hole, msgs)
+		}
+	}
+}
+
+func TestLogosInterpClosureWithTerminalNewline(t *testing.T) {
+	const src = `package p
+var Size = $"{func() int { n := count(); return n }()
+} bytes"
+`
+	f, msgs := parseInterpLogos(t, src)
+	if len(msgs) != 0 {
+		t.Fatalf("unexpected errors: %q", msgs)
+	}
+	e := interpOf(t, f)
+	if len(e.Exprs) != 1 {
+		t.Fatalf("got %d exprs; want 1", len(e.Exprs))
+	}
+	if _, ok := e.Exprs[0].(*CallExpr); !ok {
+		t.Fatalf("expr0 = %T; want *CallExpr", e.Exprs[0])
+	}
+}
+
 func TestLogosInterpUnterminated(t *testing.T) {
 	_, msgs := parseInterpLogos(t, "package p\nvar _ = $\"a {x")
 	if len(msgs) != 1 {

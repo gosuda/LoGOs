@@ -185,7 +185,10 @@ func (p *parser) parseInterpFrag(frag interpFrag) Expr {
 	sub.fnest = p.fnest
 	sub.next()
 	x := sub.expr()
-	if sub.tok != _EOF && sub.tok != _Semi {
+	if sub.tok == _Semi && sub.lit != "semicolon" {
+		sub.next()
+	}
+	if sub.tok != _EOF {
 		p.errorAt(sub.pos(), "syntax error: expected '}' to close interpolation")
 		return p.badExpr()
 	}

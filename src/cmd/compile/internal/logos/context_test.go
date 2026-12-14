@@ -277,7 +277,7 @@ func TestContextInterpolationKeepsTextAndOnlyParsedSignatures(t *testing.T) {
 	const src = `package v
 
 var Time = $"{{time}}\t\"{prefix}{func() int { return hidden() }()} ms\" {apply(n => hidden(n))}"
-var Size = $"{count; func() int { return hidden() }()} bytes"
+var Size = $"{count /* hidden() */} bytes"
 `
 	for _, tc := range []struct{ name, want string }{
 		{"Time", `$"{{time}}\t\"{prefix}{func() int {…}()} ms\" {apply(n => …)}"`},
