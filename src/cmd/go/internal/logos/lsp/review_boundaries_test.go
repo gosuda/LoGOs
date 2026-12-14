@@ -123,6 +123,33 @@ func Dependent() int {
 	}
 }
 
+func TestProxyCloseUnsavedCompilesOnlyLogosWithSiblingOpen(t *testing.T) {
+	for _, tc := range []struct {
+		closed, sibling string
+		src, siblingSrc string
+		want            int
+	}{
+		{"g/a.go", "g/b.go", "package g\n\nfunc G() int { return 1 }\n", "package g\n", 0},
+		{"a/a.lgo", "a/b.lgo", aLgo, "package a\n", 1},
+	} {
+		t.Run(filepath.Ext(tc.closed), func(t *testing.T) {
+			f := newFixture(t, map[string]string{tc.closed: tc.src, tc.sibling: tc.siblingSrc}, fixtureOptions{})
+			f.open(tc.closed, 1)
+			f.open(tc.sibling, 1)
+			uri := f.uri(tc.closed)
+			f.client.notify("textDocument/didChange", map[string]any{
+				"textDocument":   map[string]any{"uri": uri, "version": 2},
+				"contentChanges": []any{map[string]any{"text": tc.src + "// unsaved\n"}},
+			})
+			f.client.notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uri}})
+			f.client.call("initialize", map[string]any{"capabilities": map[string]any{}})
+			if calls := f.comp.lowerCalls(); len(calls) != tc.want {
+				t.Fatalf("closing unsaved %s with %s open compiled %d times before any request, want %d: %v", tc.closed, tc.sibling, len(calls), tc.want, calls)
+			}
+		})
+	}
+}
+
 func TestProxyFormattingRejectsLoweredGoForLogosAndPreservesGo(t *testing.T) {
 	const origLgo = `package a
 
