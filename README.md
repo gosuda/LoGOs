@@ -441,10 +441,10 @@ claude plugin marketplace add gosuda/LoGOs
 claude plugin install logos@logos
 ```
 
-Codex can fetch only the plugin directory:
+Fetch the plugin directory and the marketplace catalog with Codex:
 
 ```sh
-codex plugin marketplace add gosuda/LoGOs --sparse plugins/logos
+codex plugin marketplace add gosuda/LoGOs --sparse plugins/logos --sparse .claude-plugin
 codex plugin add logos@logos
 ```
 
