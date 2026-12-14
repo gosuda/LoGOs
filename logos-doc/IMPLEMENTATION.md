@@ -3125,7 +3125,7 @@ Anchor: Richard Feynman, Tony Hoare, Dieter Rams
 
 Anchor: John Carmack, Claude Shannon
 
-Notes (m14): integer `/` has no archsimd method on either architecture, and `*` has none on amd64 8-bit lanes and arm64 64-bit integer lanes; those operators take the scalar form.
+Notes (m14): the compiler uses scalar code for integer `/`, amd64 8-bit integer `*`, and arm64 64-bit integer `*`. The amd64 byte multiply methods are emulated.
 
 ### M14-S1 Operators and reductions
 Anchor: John Carmack, Tony Hoare

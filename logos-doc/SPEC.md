@@ -1227,9 +1227,9 @@ A larger array MUST fail with `[correctness::simd_array_too_large]`. [T-204.2]
 
 A non-power-of-two length MUST fail with `[correctness::simd_array_shape]`. [T-204.2]
 
-With `GOEXPERIMENT=simd` on amd64 or arm64, the compiler MUST use `simd/archsimd` for an element-wise operation when the target supplies a matching method and the array fills one or more complete vectors. This rule includes the multiplication in `.dot()`. The element type MUST be a fixed-width numeric type or an alias of one. The compiler MUST NOT widen a load past the array. [T-204.2]
+With `GOEXPERIMENT=simd` on amd64 or arm64, the compiler MUST use `simd/archsimd` for an element-wise operation on arrays of 16, 32, or 64 bytes on amd64 and positive multiples of 16 bytes on arm64, subject to the exceptions below. Floating-point bitwise operations MUST use the corresponding integer lanes. This rule includes the multiplication in `.dot()`. The element type MUST be a fixed-width numeric type or an alias of one. The compiler MUST NOT widen a load past the array. [T-204.2]
 
-For narrower arrays, unsupported operations, `int`, `uint`, `uintptr`, defined non-alias types, or targets without the enabled vector form, the compiler MUST emit unrolled scalar code. Reductions MAY use scalar pairwise steps even when the element-wise operation uses vectors. [T-204.2]
+For other sizes, integer division, 8-bit integer multiplication on amd64, 64-bit integer multiplication on arm64, element types `int`, `uint`, `uintptr` or defined non-alias element types, or targets without the enabled vector form, the compiler MUST emit unrolled scalar code. Reductions MAY use scalar pairwise steps even when the element-wise operation uses vectors. [T-204.2]
 
 On amd64 each array-operator vector form MUST run only when the `simd/archsimd` CPU feature check its methods need is true (`X86.AVX()` for 128-bit shapes and 256-bit float non-bitwise shapes, `X86.AVX2()` for 256-bit integer shapes and 256-bit float bitwise shapes, `X86.AVX512()` for 512-bit shapes and for 64-bit integer `*`) and MUST take the scalar form when it is false; the check MUST be omitted when the build's `GOAMD64` level guarantees the feature (`v3` for AVX and AVX2, `v4` for AVX512), and arm64 needs no check because its forms are baseline NEON. [T-204.2]
 
