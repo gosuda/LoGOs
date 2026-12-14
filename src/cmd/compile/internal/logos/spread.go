@@ -134,17 +134,16 @@ func (fl *fileLower) spreadComposite(c *syntax.CompositeLit, addr bool) syntax.E
 	var helper, producer string
 	if c.Type == nil || site.private {
 		typ := fl.pkg.info.TypeOf(c)
-		elem, ptr := ctLiteralType(c, typ)
-		if ptr {
+		if ptr, ok := ctDefaultBase(typ).Underlying().(*types2.Pointer); c.Type == nil && ok {
 			addr = true
-			typ = elem
+			typ = ptr.Elem()
 		}
 		if site.private {
-			helper, producer = fl.privateDefaultHelper(&site, elem)
+			helper, producer = fl.privateDefaultHelper(&site, ctDefaultBase(typ))
 		}
 		b.elided = site.elementType
 		if c.Type == nil && b.elided == "" {
-			text, ok := fl.spellType(typ)
+			text, ok := fl.spellLowered(typ)
 			if !ok {
 				base.Fatalf("logos: cannot spell spread literal type %s", typ)
 			}
