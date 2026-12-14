@@ -17,6 +17,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 func writeConstFuncs(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, f *Facts) {
@@ -233,7 +234,7 @@ func newConstFnSrc(pkg *types2.Package, info *types2.Info, files []*syntax.File,
 	starts := make(map[*syntax.File][]int, len(files))
 	for _, f := range files {
 		if data, ok := src[f]; ok && data != nil {
-			starts[f] = lineStarts(data)
+			starts[f] = editmap.LineStarts(data)
 		}
 	}
 	return &constFnSrc{
@@ -1178,16 +1179,6 @@ func nullaryCallEnd(src []byte, end int) (int, bool) {
 type constFnImport struct {
 	name string
 	path string
-}
-
-func lineStarts(src []byte) []int {
-	starts := []int{0}
-	for i, c := range src {
-		if c == '\n' {
-			starts = append(starts, i+1)
-		}
-	}
-	return starts
 }
 
 type textEdit struct {

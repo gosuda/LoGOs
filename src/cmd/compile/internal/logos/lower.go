@@ -14,6 +14,7 @@ import (
 	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 // isGeneratedFile reports whether name is a compiler-generated input:
@@ -105,7 +106,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 			orig:          len(buf),
 			base:          file.Pos().FileBase(),
 			cgoSource:     hasCImport(file),
-			start:         lineStarts(buf),
+			start:         editmap.LineStarts(buf),
 			loweredChains: make(map[*syntax.CallExpr]bool),
 			compositeDone: make(map[syntax.Expr]bool),
 			parenClaims:   make(map[int]bool),

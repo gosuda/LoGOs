@@ -10,6 +10,7 @@ import (
 	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 	"fmt"
 	"go/token"
 	"slices"
@@ -1227,7 +1228,7 @@ func (fl *fileLower) bindConstMapFragment(root syntax.Node, src string, marks []
 	for _, mark := range marks {
 		offsets[mark.offset] = mark.text
 	}
-	starts := lineStarts([]byte(src))
+	starts := editmap.LineStarts([]byte(src))
 	syntax.Inspect(root, func(n syntax.Node) bool {
 		id, ok := n.(*syntax.Name)
 		if !ok || len(offsets) == 0 {

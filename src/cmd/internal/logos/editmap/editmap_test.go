@@ -12,6 +12,20 @@ import (
 	"testing"
 )
 
+func TestLineStarts(t *testing.T) {
+	for _, src := range []string{"", "\n", "a\r\n\n界\n", "\x00\rx", "abc\nxyz"} {
+		var want []int
+		for i := 0; i <= len(src); i++ {
+			if i == 0 || src[i-1] == '\n' {
+				want = append(want, i)
+			}
+		}
+		if got := LineStarts([]byte(src)); !slices.Equal(got, want) {
+			t.Errorf("line starts for %q: got %v, want %v", src, got, want)
+		}
+	}
+}
+
 func goodMap(src, out string, edits []EditSpan, segs []Segment) EditMap {
 	return EditMap{
 		Version:  Version,

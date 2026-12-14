@@ -18,6 +18,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 // This file lowers M7-S2 `const for` over concrete types (SPEC Sec 2.5,
@@ -762,7 +763,7 @@ func (fl *fileLower) cfAliases() map[*types2.Package]string {
 // after lowering.
 func (fl *fileLower) adoptRegion(text otext, owner syntax.Pos, parsed *syntax.PosBase, textLine int, roots []syntax.Node) *cfRegion {
 	fl.src = append(fl.src, '\n')
-	r := &cfRegion{start: len(fl.src), line: len(lineStarts(fl.src)), owner: owner}
+	r := &cfRegion{start: len(fl.src), line: len(editmap.LineStarts(fl.src)), owner: owner}
 	fl.src = append(fl.src, text.s...)
 	r.end = len(fl.src)
 	fl.src = append(fl.src, '\n')
@@ -774,7 +775,7 @@ func (fl *fileLower) adoptRegion(text otext, owner syntax.Pos, parsed *syntax.Po
 		}
 		fl.srcMap.chunks = append(fl.srcMap.chunks, chunk{out: r.start + c.out, orig: c.orig, place: r.start + c.out, n: c.n})
 	}
-	fl.start = lineStarts(fl.src)
+	fl.start = editmap.LineStarts(fl.src)
 	fl.regions = append(fl.regions, r)
 	virtual := func(p syntax.Pos) syntax.Pos {
 		if !p.IsKnown() || p.FileBase() != parsed {

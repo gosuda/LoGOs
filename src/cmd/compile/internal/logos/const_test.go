@@ -15,6 +15,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 func TestEraseConstViews(t *testing.T) {
@@ -74,7 +75,7 @@ type Holder struct {
 		file:  file,
 		src:   data,
 		base:  file.Pos().FileBase(),
-		start: lineStarts(data),
+		start: editmap.LineStarts(data),
 	}
 	fl.eraseConstViews()
 
@@ -155,7 +156,7 @@ type I interface {
 		pkg:   shared,
 		src:   data,
 		base:  file.Pos().FileBase(),
-		start: lineStarts(data),
+		start: editmap.LineStarts(data),
 	}
 	fl.eraseConstViews()
 	defer LogosClearErasedAnonReadonly()

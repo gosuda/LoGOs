@@ -16,6 +16,7 @@ import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/editmap"
 )
 
 type cswKind int
@@ -616,7 +617,7 @@ func renameCswLabels(text otext, tag string) (otext, bool) {
 		}
 		return true
 	})
-	lines := lineStarts([]byte(full))
+	lines := editmap.LineStarts([]byte(full))
 	offAt := func(p syntax.Pos) (int, bool) {
 		if p.Line() < 1 || int(p.Line()) > len(lines) {
 			return 0, false

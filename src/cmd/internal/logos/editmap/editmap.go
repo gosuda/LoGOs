@@ -37,6 +37,16 @@ type EditMap struct {
 	Segments []Segment  `json:"segments"`
 }
 
+func LineStarts(src []byte) []int {
+	starts := []int{0}
+	for i, c := range src {
+		if c == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
+}
+
 func Write(path, source string, size, out int, spans []EditSpan, segments []Segment) error {
 	data, err := json.Marshal(EditMap{
 		Version:  Version,
