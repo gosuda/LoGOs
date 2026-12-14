@@ -770,10 +770,14 @@ func (fl *fileLower) selectAccess(e *syntax.OptSelectExpr, native syntax.Expr, s
 // objects bare and every other package through the owned file's imports.
 // The copy form is LoGOs source for a const for copy of the file.
 // A known pos binds names at the use site of an inline field default.
+// A declared spelling writes a generated declaration beside the declaration
+// it serves and keeps each package-level alias by name, because the alias's
+// target may name types that the declaration's type parameters shadow.
 type typeSpelling struct {
-	copy  bool
-	owner *types2.Package
-	pos   syntax.Pos
+	copy     bool
+	declared bool
+	owner    *types2.Package
+	pos      syntax.Pos
 }
 
 var (
@@ -816,6 +820,11 @@ func (fl *fileLower) spellTypeAs(t types2.Type, spelling typeSpelling) (string, 
 			}
 			_, text, ok := fl.unionCaseType(t, spelling.pos)
 			return text, ok
+		}
+	}
+	if alias, ok := t.(*types2.Alias); ok && spelling.declared && hoistableType(alias, fl.spellingPkg(spelling)) {
+		if text, ok := fl.spellAlias(alias, spelling); ok {
+			return text, true
 		}
 	}
 	shape := t

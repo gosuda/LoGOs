@@ -76,6 +76,7 @@ type Config[Seq any] struct {
 
 type Batches[Ints, Row any] struct {
 	B Batch = Batch{{}}
+	Bs []Batch = []Batch{{}}
 }
 
 func apply(f func(struct{ Seq }) bool) bool {
@@ -90,10 +91,10 @@ func main() {
 	cfg := Config[string]{}
 	v := struct{ *Values[int] }{Values: &cfg.Rows.Ints}
 	b := Batches[int, int]{}
-	println(cfg.D.Seq == nil, cfg.Op.M(v, func(n int) int { return 2 * n }), len(b.B), b.B[0].Ints == nil, unset[int]())
+	println(cfg.D.Seq == nil, cfg.Op.M(v, func(n int) int { return 2 * n }), len(b.B), b.B[0].Ints == nil, len(b.Bs), b.Bs[0] != nil, unset[int]())
 }
 `
-	runStructDefaultLowerings(t, src, "true 42 1 true true\n")
+	runStructDefaultLowerings(t, src, "true 42 1 true 1 true true\n")
 }
 
 func TestStructDefaultOption(t *testing.T) {

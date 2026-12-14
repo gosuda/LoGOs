@@ -92,14 +92,9 @@ func (fl *fileLower) renderDefault(expr syntax.Expr, target types2.Type, bind de
 }
 
 func (fl *fileLower) defaultTypeText(typ types2.Type, pos syntax.Pos) string {
-	if alias, ok := typ.(*types2.Alias); ok && !pos.IsKnown() && hoistableType(alias, fl.spellingPkg(loweredTypeSpelling)) {
-		if text, ok := fl.spellAlias(alias, loweredTypeSpelling); ok {
-			return text
-		}
-	}
 	scan := inferredOptionScan{seen: make(map[types2.Type]struct{})}
 	if !pos.IsKnown() || scan.hasOption(typ) {
-		if text, ok := fl.spellTypeAs(typ, typeSpelling{pos: pos}); ok {
+		if text, ok := fl.spellTypeAs(typ, typeSpelling{declared: !pos.IsKnown(), pos: pos}); ok {
 			return text
 		}
 	}
