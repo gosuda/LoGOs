@@ -1227,7 +1227,7 @@ A larger array MUST fail with `[correctness::simd_array_too_large]`. [T-204.2]
 
 A non-power-of-two length MUST fail with `[correctness::simd_array_shape]`. [T-204.2]
 
-With `GOEXPERIMENT=simd` on amd64 or arm64, the compiler MUST use `simd/archsimd` for an element-wise operation on arrays of 16, 32, or 64 bytes on amd64 and positive multiples of 16 bytes on arm64, subject to the exceptions below. Floating-point bitwise operations MUST use the corresponding integer lanes. This rule includes the multiplication in `.dot()`. The element type MUST be a fixed-width numeric type or an alias of one. The compiler MUST NOT widen a load past the array. [T-204.2]
+On amd64 and arm64, arrays of 16, 32, or 64 bytes qualify under the power-of-two length rule and the 64-byte limit. With `GOEXPERIMENT=simd`, the compiler MUST use `simd/archsimd` for element-wise operations on these arrays, subject to the exceptions below. On arm64, the compiler MUST process each vector operation in 16-byte chunks. Floating-point bitwise operations MUST use the corresponding integer lanes. This rule includes the multiplication in `.dot()`. The element type MUST be a fixed-width numeric type or an alias of one. The compiler MUST NOT widen a load past the array. [T-204.2]
 
 For other sizes, integer division, 8-bit integer multiplication on amd64, 64-bit integer multiplication on arm64, element types `int`, `uint`, `uintptr` or defined non-alias element types, or targets without the enabled vector form, the compiler MUST emit unrolled scalar code. Reductions MAY use scalar pairwise steps even when the element-wise operation uses vectors. [T-204.2]
 

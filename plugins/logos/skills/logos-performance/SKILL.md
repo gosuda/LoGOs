@@ -46,7 +46,7 @@ Rules:
 * Element-wise operators `+`, `-`, `*`, `/`, `&`, `|`, `^` and reductions `.sum()`, `.min()`, `.max()`, `.dot()` are supported on `[N]T` where `N` is a power of two, `T` is an integer or floating-point kind other than complex (`int`, `uint`, and `uintptr` use 64-bit lanes), and total array size is at most 64 bytes (`SPEC.md` Sec 2.4, `src/internal/types/testdata/logos/simd_types.lgo`, `test/logos/run/simd.lgo`).
 * Array sizes exceeding 64 bytes fail with `correctness::simd_array_too_large`. Non-power-of-two lengths fail with `correctness::simd_array_shape`.
 * Lowering emits vector instructions via `simd/archsimd` when built with `GOEXPERIMENT=simd` on amd64 or arm64 for fixed-width numeric kinds and aliases (`byte`, `rune`, `float32`, `type f32 = float32`), subject to CPU feature gates on amd64 (`AVX`, `AVX2`, `AVX512`) elided at matching `GOAMD64` levels.
-* Array vector widths are 16, 32, or 64 bytes on amd64 and positive multiples of 16 bytes on arm64. Other sizes stay scalar. Float bitwise operators use integer lanes.
+* Under the power-of-two length rule and the 64-byte limit, amd64 and arm64 vectorize arrays of 16, 32, or 64 bytes. On arm64, each vector operation processes the array in 16-byte chunks. Other valid sizes stay scalar. Float bitwise operators use integer lanes.
 * Integer division, amd64 8-bit integer multiplication, and arm64 64-bit integer multiplication stay scalar, including multiplication in a dot product.
 * Defined element types, `int`, `uint`, and `uintptr` retain unrolled scalar lowering.
 * When `GOEXPERIMENT=simd` is absent, the target is not amd64 or arm64, or CPU feature checks fail, lowering falls back to unrolled scalar code.
