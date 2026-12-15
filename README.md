@@ -1,16 +1,16 @@
 # LoGOs
 
-Go with checked errors, nil-safe option types, closed unions, and one-command ejection to standard Go.
+A drop-in Go compiler and toolchain with optional checked errors, nil-safe option types, closed unions, and one-command ejection to standard Go.
 
 [![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
-LoGOs is a fork of the Go 1.27.5 toolchain that adds the `.lgo` language and the `logos` command. Go developers get compiler-checked error handling, non-nil pointers, closed unions, structured concurrency, and compile-time code generation inside Go's existing module and package model. The `logos` command compiles `.lgo` and `.go` packages, plain `go` keeps upstream Go semantics and help text, and `logos eject` writes a standard Go copy of your module whenever you want to leave.
+LoGOs is a fork of the Go 1.27.5 toolchain that compiles standard `.go` packages and optional `.lgo` packages. Drop `bin/go` or `bin/logos` into an existing Go project with no syntax changes for stronger optimization, arena allocation, compiler lints, and dependency capability checks. Adopt `.lgo` one module at a time for checked errors, non-nil pointers, unions, and structured concurrency, and run `logos eject` whenever you want plain Go back.
 
-- **Go 1.27.5 baseline.** Built on Go 1.27.5 ([VERSION](VERSION)); `logos` builds `.lgo` and `.go` packages while `go` keeps upstream language rules, `go version`, and `go help` text.
-- **Checked errors and options.** `?`, `defer f()?`, and `errdefer` check failure paths at compile time; `*T` declared in `.lgo` is non-nil, and `T?` marks optional values with `?.` and `??`.
-- **Closed unions and structured concurrency.** Exhaustive type switches require every union member plus `nil`, and `go group` joins child goroutines and cancels siblings on the first failure.
-- **Compile-time code generation.** `const if`, `const for`, `const switch`, `const` maps, and generated JSON and binary marshalers resolve types during compilation without `reflect`.
-- **Standard Go escape hatch.** `logos eject -o DIR` outputs gofmt-clean standard Go with source comments and runtime support packages preserved under `_logos_deps`.
+- **Drop-in Go 1.27.5 compiler.** Built on Go 1.27.5 ([VERSION](VERSION)) and gated by upstream `run.bash`; plain `go` keeps Go semantics, `go version`, and `go help` text while backend, runtime, cgo, and tooling upgrades apply to `.go` packages.
+- **Better Go builds with zero syntax changes.** Standard `.go` modules get `-O=0` through `-O=3` and `-O=s`, `target_cpu`, goroutine-local arenas (`GOEXPERIMENT=logosarena`), SIMD loop vectorization (`GOEXPERIMENT=simd`), `zig cc` fallback, `logos lint`, `//logos:zeroalloc`, and `[capabilities]` audits.
+- **Optional .lgo safety checks.** `?`, `defer f()?`, and `errdefer` check error paths at compile time; `*T` is non-nil, `T?` supports `?.` and `??`, closed unions require exhaustive switches, and `go group` bounds and cancels child goroutines.
+- **Compile-time code generation.** `const if`, `const for`, `const switch`, `const` maps, and static JSON and binary marshalers resolve types during compilation without `reflect`.
+- **Standard Go escape hatch.** `logos eject -o DIR` writes gofmt-clean standard Go with source comments and runtime support packages preserved under `_logos_deps`.
 
 ```go
 package main
@@ -47,8 +47,6 @@ logos version
 
 `logos version` reports the fork's Go baseline, for example `logos version go1.27.5 linux/amd64`.
 
-Notes on bootstrap and environment paths:
-
 - CI bootstraps the fork with upstream Go 1.27.5.
 - If `go` is not on `PATH`, or `command -v go` finds an existing LoGOs build instead of upstream Go, set `GOROOT_BOOTSTRAP=/path/to/go` directly.
 - `./make.bash` installs `bin/go` and `bin/logos` inside the checkout. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN=local` in each shell that uses them.
@@ -62,7 +60,14 @@ Notes on bootstrap and environment paths:
 
 Requires `logos` on `PATH` from [Install](#install).
 
-Create a `.lgo` module outside the toolchain tree and run it:
+On an existing Go module, run `go` or `logos` directly with no source changes:
+
+```sh
+go test -O=3 ./...
+logos lint ./...
+```
+
+Or create a new `.lgo` module outside the toolchain tree and run it:
 
 ```sh
 hello=$(mktemp -d) && cd "$hello"
@@ -297,9 +302,9 @@ Output:
 7
 ```
 
-`const switch T` picks the first matching case. A case can list multiple types. Exact cases match by type identity, and a `~` case matches an underlying basic type, slice, or map (so `~[]string` matches `type Names []string`, not `[]Name` for `type Name string`). Interface cases expose interface methods, `default` matches any type at its position, and execution continues after the switch if no case matches. In a generic function, `const switch T` can match `case ~[]E:` at run time when `T` and `E` are type parameters; for a compile-time match such as `const switch Names`, use concrete element and key types on both sides.
+`const switch T` picks the first matching case, and a case can list multiple types. Exact cases match by type identity, while a `~` case matches an underlying basic type, slice, or map (so `~[]string` matches `type Names []string`, not `[]Name` for `type Name string`). Interface cases expose interface methods, `default` matches any type at its position, and execution continues after the switch if nothing matches.
 
-Static and read-only data forms:
+In a generic function, `const switch T` can match `case ~[]E:` at run time when `T` and `E` are type parameters. For a compile-time match such as `const switch Names`, use concrete element and key types on both sides.
 
 - A `const` view reads a slice, pointer, map, or composite without permitting writes through that name. `logos/rt.Freeze` deep-copies a value and returns a protected view so later writes to the source cannot alter it.
 - `const` composites and `const` maps live in read-only storage, lowering map lookups to a switch or constant-time perfect-hash table with no run-time map allocation.
@@ -307,7 +312,7 @@ Static and read-only data forms:
 
 ### Tuples, chains, and fixed-array math
 
-Multiple function results can be captured as a named tuple, stored, passed, destructured, or read by field name:
+Capture multiple function results as a named tuple, store or pass it, destructure it, or read its fields by name:
 
 ```go
 package main
@@ -355,8 +360,6 @@ Output:
 
 Array operators work on power-of-two arrays up to 64 bytes. With `GOEXPERIMENT=simd`, supported shapes lower through `simd/archsimd` behind a CPU feature check; otherwise the compiler emits unrolled scalar code with the same numeric result.
 
-Additional shipped language and toolchain features:
-
 | Feature | What it does |
 | --- | --- |
 | Target-typed lambdas and fused chains | Write `x => x + 1` and chain `.filter()`, `.map()`, `.take()`, and `.drop()` into one fused loop. |
@@ -365,22 +368,40 @@ Additional shipped language and toolchain features:
 | `yield` generators | Write `iter.Seq` and `iter.Seq2` generators without returning a closure literal. |
 | Optimization levels | `-O=0` to `-O=3` and `-O=s` apply to Go and LoGOs packages; `-O=3` adds bounded scalar analysis. |
 | Automatic vectorization | Vectorizes eligible integer loops under `GOEXPERIMENT=simd` on supported targets while keeping scalar semantics. |
-| WASM profile | Activates for `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` under `logos`, generating `<name>.loader.mjs` by default. |
+| WASM profile | Activates for `GOOS=js GOARCH=wasm` and `GOOS=wasip1 GOARCH=wasm` under `logos` and writes `<name>.loader.mjs` by default. |
 | `logos/*` standard packages | Ships `logos/sync`, `logos/arena`, `logos/io`, `logos/json`, `logos/binary`, `logos/expect`, `logos/proc`, and Linux `amd64`/`arm64` `logos/linux` (owned file descriptors and `waitid` child waits). |
 
 See [test/logos/example/order_service.lgo](test/logos/example/order_service.lgo) for a complete end-to-end program combining these forms.
 
 ## Usage
 
-Use `logos` on a LoGOs module the same way you use `go` on a Go module: `logos mod init`, `logos build`, `logos run`, `logos test`, `logos list`, and `logos get` match their Go counterparts.
+Use `logos` on a LoGOs or Go module the same way you use `go` on a Go module: `logos mod init`, `logos build`, `logos run`, `logos test`, `logos list`, and `logos get` match their Go counterparts.
+
+### Plain Go modules without LoGOs syntax
+
+You can use this toolchain on standard `.go` projects without writing any `.lgo` files:
+
+```sh
+go build -O=3 ./...
+logos build ./...
+logos lint ./...
+```
+
+- Plain `go` keeps upstream Go language semantics and reads no `logos.toml`. Opt into compiler and runtime improvements with flags (`-O=0` to `-O=3`, `-O=s`, `--wasm-features`) and `GOEXPERIMENT` (`logosarena`, `logosstack`, `simd`, `logosfastcgo`).
+- `logos` builds Go modules with Go language semantics (no `.lgo` type rules and no default build lints beyond author `//logos:zeroalloc` directives). It still applies `logos.toml` `[build]` settings (except `cgo`), `[capabilities]` audits, and language-neutral rules under `logos lint`.
+- When cgo is enabled, `CC` is unset, and the default C compiler is missing, both `go` and `logos` automatically invoke `zig cc` for the target `GOOS`/`GOARCH` when `zig` is on `PATH`.
+- `logos context <pkg>#<symbol>` and `logos lsp` work on plain `.go` packages as well as `.lgo` packages.
 
 ### Module and Go interop rules
 
-- One language per module and per package: every package in a module holds only `.lgo` files or only `.go` files. A `go.work` workspace can combine Go modules and LoGOs modules.
-- Bidirectional imports work across modules: a `.lgo` package can import any Go package, and a `.go` package can import any `.lgo` package under `logos`.
+- Every module and every package holds one language only, either `.lgo` files or `.go` files. A `go.work` workspace can combine Go modules and LoGOs modules.
+- A `.lgo` package can import any Go package, and a `.go` package can import any `.lgo` package under `logos`.
 - Plain `go` ignores `.lgo` files when loading packages. `go version`, `go env`, `go bug`, and `go telemetry` always keep upstream text; `go fmt` formats `.go` files and ignores `.lgo` files without relaunching; `go help` keeps upstream text except when its topic is a LoGOs-only subcommand. The standard library and explicit source-file arguments never trigger a relaunch.
-- When invoked as `go`, the binary re-executes once as `logos` before toolchain selection if you pass a LoGOs-only subcommand (or `-pedantic` / `-json-diagnostics` with a LoGOs marker or directory), if `logos.toml` sits next to `go.mod` in the active module or workspace (respecting `-overlay` on the command line or in `GOFLAGS`), or if the working directory, a named directory, `all`, `./...`, or a package pattern maps onto a main-module directory containing LoGOs sources and no `.go` files. The target scan skips values of flags that take arguments, ignores directories excluded by `go.mod` `ignore`, and counts `vendor` only when explicitly named.
-- During package loading, `go` also relaunches as `logos` when an import has no Go provider and resolves to one LoGOs-only candidate directory (or one module root for a `...` pattern).
+- Invoked as `go`, the binary relaunches once as `logos` before toolchain selection when any of these conditions hold:
+  - You pass a LoGOs-only subcommand, or pass `-pedantic` or `-json-diagnostics` alongside a LoGOs marker or directory.
+  - `logos.toml` sits next to `go.mod` in the active module or workspace (honoring `-overlay` on the command line or in `GOFLAGS`).
+  - The working directory, a named directory, `all`, `./...`, or a package pattern maps onto a main-module directory holding LoGOs sources and no `.go` files (skipping flag arguments and `go.mod` `ignore` paths, and counting `vendor` only when named).
+  - During package loading, an import has no Go provider and resolves to one LoGOs-only candidate directory (or one module root for a `...` pattern).
 - In `logos` mode, the command never switches to a stock Go toolchain. Child processes started by `logos run` or `logos test` receive the effective `-O` level in `LOGOS_OPT_LEVEL`, resolved from the `-O` flag, then `LOGOS_OPT_LEVEL`, then the main module's `logos.toml`.
 
 ### Eject to standard Go
@@ -412,7 +433,7 @@ logos lint --pedantic --json-diagnostics ./...
 
 A `//logos:allow(<rule>)` comment above a statement or declaration silences a `deny` or `warn` rule, and cannot silence a `forbid` rule in `.lgo` source.
 
-A `//logos:zeroalloc` comment directly above a function declaration fails compilation with `[perf::zeroalloc_violation]` if the function, its function literals, inlined code, `make(chan T)`, or a function it calls allocates on the heap. Use `//logos:zeroalloc local` to restrict the check to the function, its literals, and inlined bodies. Run-time growth fallbacks (such as `append` past capacity or map growth) are not reported.
+A `//logos:zeroalloc` comment directly above a function declaration fails compilation with `[perf::zeroalloc_violation]` if the function, its function literals, inlined code, `make(chan T)`, or a function it calls allocates on the heap. Use `//logos:zeroalloc local` to restrict the check to the function, its literals, and inlined bodies. The check ignores run-time growth fallbacks such as `append` past capacity or map growth.
 
 ### Concurrency monitor and Go migration
 
@@ -515,14 +536,12 @@ slop = "deny"
 complexity = "deny"
 ```
 
-Table summary:
-
 - `[project]`: `strict_files` selects enabled LoGOs source extensions (default: all four).
-- `[build]`: `cgo` (`"forbid"` default in `.lgo` modules, `"restricted"` with `cgo_allowlist`, or `"allow"`), `opt_level` (`"O2"` default, overridden by `-O` or `LOGOS_OPT_LEVEL`), `target_cpu` (`"deterministic"` setting `GOAMD64=v3` and `GOARM64=v8.2`, `"baseline"`, or `"native"`), and `arena` (`true` default, enabling `GOEXPERIMENT=logosarena`).
+- `[build]`: `cgo` (`"forbid"` default in `.lgo` modules, `"restricted"` with `cgo_allowlist`, or `"allow"`), `opt_level` (`"O2"` default, overridden by `-O` or `LOGOS_OPT_LEVEL`), `target_cpu` (`"deterministic"` setting `GOAMD64=v3` and `GOARM64=v8.2`, `"baseline"`, or `"native"`), and `arena` (`true` default, which turns on `GOEXPERIMENT=logosarena`).
 - `[capabilities]`: severities (`"deny"`, `"warn"`, `"allow"`) and `*_allowlist` globs for `transitive_reflect`, `transitive_exec`, `transitive_net`, and `transitive_unsafe` (covering `unsafe`, assembly files, and precompiled objects).
 - `[lints]` and `[lints.thresholds]`: severities (`"forbid"`, `"deny"`, `"warn"`, `"allow"`) across all nine rule groups (`correctness`, `concurrency`, `slop`, `complexity`, `perf`, `style`, `suspicious`, `portability`, `pedantic`) and five numeric limits (`max_nesting_depth = 3`, `max_cognitive_complexity = 15`, `max_function_lines = 60`, `max_function_params = 4`, `max_ctfe_steps = 100000`).
 
-Further documentation:
+See the full documentation in the repository:
 
 - [Language specification](logos-doc/SPEC.md): normative contract for all language forms, `logos.toml`, and ejection.
 - [Implementation plan and milestone map](logos-doc/IMPLEMENTATION.md): shipped slices, gates, and build-plan details.
