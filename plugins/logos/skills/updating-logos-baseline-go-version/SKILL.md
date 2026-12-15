@@ -28,15 +28,17 @@ This skill edits tracked text files and rebuilds `bin/`. It never edits `src/ven
    Done when every hit is classed as a baseline site (step 3), a floor or oracle (step 4), or evidence (step 4).
 3. Set the baseline sites to `n`:
    - `src/cmd/internal/goparity/parity_test.go`: `forkVersionPin` and `upstreamVersionPin`. Before you raise `upstreamVersionPin`, run the audit its failure message names (`git diff --stat <old tag> <new oracle tag> -- src test`) and read the result.
-   - `README.md`: the opening `fork of the Go N` declaration, the build sentence `with Bash and an upstream Go N installation`, the `logos version` sample output, the `CI bootstraps the fork with upstream Go N` note, and the `logos eject` sentence `upstream Go N or newer` (it tracks the baseline, not the ejection floor).
+   - `README.md`: the opening `fork of the Go N` declaration, the facts-list `Drop-in Go N compiler` and `Built on Go N` mentions, the Install build sentence `with Bash and an upstream Go N installation`, the `logos version` sample output, the `CI bootstraps the fork with upstream Go N` note, and the `logos eject` sentence `upstream Go N or newer` (it tracks the baseline, not the ejection floor).
    - `AGENTS.md`: the first sentence `fork of Go N`.
    - `logos-doc/SPEC.md`: the header `Base: Go N` and sections 0.1 and 18.1.
    - `logos-doc/IMPLEMENTATION.md`: the G2 baseline line, `Base: Go N` and `fork of Go N` in slice texts, and the compiler-base sentences. State version assertions as the `$GOROOT/VERSION` text, because `src/cmd/go/testdata/script/logos_command.txt` compares against `$GOROOT/VERSION` and not a literal.
-   - `.github/scripts/install-ci-tool.sh` (`release=go<n>`, the `go version go<n>` check, and its checksum), the `go<n>-ci` stock root in `.github/scripts/feature-gate.sh` and `release-acceptance.sh`, and `go-version: "<n>"` in `.github/workflows/*.yml`. Take checksums from `https://go.dev/dl/?mode=json`.
+   - `.github/scripts/install-ci-tool.sh` (`release=go<n>`, the `go version go<n>` check, and its checksum; take checksums from `https://go.dev/dl/?mode=json`).
+   - `.github/scripts/` stock root and version checks: `go<n>-ci` in `bench-autovec.sh`, `dogfood-contracts.sh`, `dogfood-corpus.sh`, `dogfood-replay.sh`, `dogfood-tools.sh`, `feature-gate.sh`, and `release-acceptance.sh`, plus `go version go<n>` in `ssa-av2.sh`.
+   - `.github/workflows/*.yml`: `go-version: "<n>"`, `go version go<n>` in `autovec.yml`, and the `GOVERSION` check in `simd-zero-guards.yml`.
    Done when the drift check of step 2 shows no baseline site naming another release.
 4. Leave these alone:
    - `go 1.27` in `src/go.mod` and `src/cmd/go.mod`, and the default `"1.27"` in `goVersionOf` (`src/cmd/go/internal/logos/eject/eject.go`): the language line, not a patch pin.
-   - The ejected-code floor of Go 1.27.2 (SPEC 0.3) — `UPROOT1272` and `UPROOT1273`, and their checksum rows in `.github/scripts/install-upstream-oracles.sh` and `.github/workflows/cgo.yml`: ejection oracles that stay old on purpose.
+   - The ejected-code floor of Go 1.27.2 (SPEC 0.3): `UPROOT1272` and `UPROOT1273`, their checksum rows in `.github/scripts/install-upstream-oracles.sh`, and the 1.27.2 ejection oracle in `.github/workflows/simd-zero-guards.yml` (ejection oracles stay old on purpose).
    - Dated tables, `logos-doc/REDTEAM.md`, `logos-doc/validation/**`, `logos-doc/measurements/**`, and tool facts such as the Go version a linter was built with.
    Done when no edit touches these.
 5. Rebuild and reinstall. Run only when no test or build job uses `bin/`, because `make.bash` rewrites `bin/` and `pkg/tool/`.
