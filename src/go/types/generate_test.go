@@ -149,7 +149,7 @@ var filemap = map[string]action{
 	"gcsizes.go":      func(f *ast.File) { stripLogosHooks(f); renameIdents(f, "IsSyncAtomicAlign64->_IsSyncAtomicAlign64") },
 	"hilbert_test.go": func(f *ast.File) { renameImportPath(f, `"cmd/compile/internal/types2"->"go/types"`) },
 	"infer.go":        func(f *ast.File) { stripLogosHooks(f); fixTokenPos(f); fixInferSig(f) },
-	"initorder.go":    stripLogosHooks,
+	"initorder.go":    nil,
 	// "initorder.go": fixErrErrorfCall, // disabled for now due to unresolved error_ use implications for gopls
 	"instantiate.go": func(f *ast.File) {
 		stripLogosHooks(f) // must happen before renaming identifiers
@@ -1032,10 +1032,6 @@ var logosDecls = map[string]bool{
 	"logosMonoCyclicDecl":   true,
 	"logosMonoCyclicNamed":  true,
 	"ifaceWord":             true,
-	"LogosCtInitOrder":      true,
-	"logosInitInstance":     true,
-	"logosInitUse":          true,
-	"logosInitGraph":        true,
 	"logosMarkIndexVar":     true,
 	"logosConstForAssign":   true,
 }

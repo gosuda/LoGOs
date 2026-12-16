@@ -18,17 +18,15 @@ import (
 
 // initOrder computes the Info.InitOrder for package variables.
 func (check *Checker) initOrder() {
-	check.initOrderFor(check.objMap)
+	check.initOrderFor(check.objMap, dependencyGraph(check.objMap))
 }
 
-func (check *Checker) initOrderFor(objMap map[Object]*declInfo) {
+func (check *Checker) initOrderFor(objMap map[Object]*declInfo, nodes []*graphNode) {
 	// An InitOrder may already have been computed if a package is
 	// built from several calls to (*Checker).Files. Clear it.
 	check.Info.InitOrder = check.Info.InitOrder[:0]
 
-	// Compute the object dependency graph and initialize
-	// a priority queue with the list of graph nodes.
-	pq := nodeQueue(dependencyGraph(objMap))
+	pq := nodeQueue(nodes)
 	heap.Init(&pq)
 
 	const debug = false
