@@ -1,5 +1,11 @@
 blank_issues_enabled: true
 contact_links:
-  - name: Questions
-    about: Please use one of the forums for questions or general discussions
-    url:  https://go.dev/wiki/Questions
+  - name: Ask a LoGOs question
+    url: https://github.com/gosuda/LoGOs/discussions
+    about: Get help with the SDK, the language, or Go interoperability.
+  - name: Report a LoGOs vulnerability privately
+    url: https://github.com/gosuda/LoGOs/security/advisories/new
+    about: Share sensitive details with maintainers instead of opening a public issue.
+  - name: Contact upstream Go
+    url: https://github.com/golang/go/issues/new/choose
+    about: Use Go's forms for pkg.go.dev, gopls, Go vulnerability tools, or telemetry.

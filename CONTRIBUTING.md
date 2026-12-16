@@ -1,35 +1,54 @@
-# Contributing to Go
+# Contributing to LoGOs
 
-Go is an open source project.
+For changes to the compiler, runtime, tools, or documentation, open a pull request against `release-branch.go1.27` in `gosuda/LoGOs`.
 
-It is the work of hundreds of contributors. We appreciate your help!
+## Questions and bug reports
 
-## Before filing an issue
+Ordinary questions belong in [GitHub Discussions](https://github.com/gosuda/LoGOs/discussions), not in issues.
 
-If you are unsure whether you have found a bug, please consider asking in the [golang-nuts mailing
-list](https://groups.google.com/forum/#!forum/golang-nuts) or [other forums](https://golang.org/help/) first. If
-the behavior you are seeing is confirmed as a bug or issue, it can easily be re-raised in the issue tracker.
+For a public bug, open the [LoGOs issue chooser](https://github.com/gosuda/LoGOs/issues/new/choose). Review the information locally and include only what is needed to reproduce the problem:
 
-## Filing issues
+- output of `logos version`
+- release tag or commit you built from
+- minimal reproducer: commands, source, expected output, and actual output
+- relevant log excerpts without credentials, private paths, or private module names
 
-Sensitive security-related issues should be reported to [security@golang.org](mailto:security@golang.org).
-See the [security policy](https://golang.org/security) for details.
+For a security issue in LoGOs, do not open a public issue. See [SECURITY.md](SECURITY.md) for private reporting.
 
-The recommended way to file an issue is by running `go bug`.
-Otherwise, when filing an issue, make sure to answer these five questions:
+## Pull requests
 
-1. What version of Go are you using (`go version`)?
-2. What operating system and processor architecture are you using?
-3. What did you do?
-4. What did you expect to see?
-5. What did you see instead?
+Use the Go title convention for pull request titles and commit subjects: `<area>: <lowercase summary>`. The summary completes the sentence "This change modifies LoGOs to ...". Use a lowercase verb after the colon, no trailing period, and keep the title short (ideally 72 characters or fewer).
 
-For change proposals, see [Proposing Changes To Go](https://go.dev/s/proposal-process).
+If there is a related issue, link it in the pull request body: `Fixes #1234` when the change completely fixes it, otherwise `Updates #1234`. For an issue in another repository, use `Fixes owner/repo#1234`.
 
-## Contributing code
+## Building and testing
 
-Please read the [Contribution Guidelines](https://golang.org/doc/contribute.html) before sending patches.
+Follow [Build from source](README.md#build-from-source), then run the checks below from `src/` with the checkout’s `bin` first on `PATH`.
 
-Unless otherwise noted, the Go source files are distributed under
-the BSD-style license found in the LICENSE file.
+Rerun `./make.bash` after every compiler, runtime, or `cmd/go` change, because tests use the installed binaries in `bin/`.
 
+Run the checks for the affected packages. Use `-count=1` to bypass the test cache:
+
+- one package: `go test -count=1 -short <pkg>`
+- concurrency, runtime, and `cmd/go` changes: add `-race`
+- script tests: `go test -count=1 cmd/go -run 'Script/^logos_<name>$'`
+- compiler tests: `go test -count=1 cmd/internal/testdir -run 'Test/logos/'`
+- formatting and vet: `gofmt -l <files>` prints nothing, and `go vet <pkgs>` passes
+
+For the full regression gate, run `./run.bash --no-rebuild` from `src/`.
+
+Keep fork-specific code in `*_logos.go` files or new packages where practical. Leave `src/vendor` and `src/cmd/vendor` unchanged. See [AGENTS.md](AGENTS.md) for the layout exceptions and lint command for new packages.
+
+## Language changes
+
+Add new language behavior with a failing test under `test/logos/` or `src/internal/types/testdata/logos/`, then pass the focused suite. Keep plain `go` behavior compatible unless a documented exception applies.
+
+A changed language rule updates its Table T row in [logos-doc/IMPLEMENTATION.md](logos-doc/IMPLEMENTATION.md) and the matching sentence in [logos-doc/SPEC.md](logos-doc/SPEC.md) in the same commit.
+
+## Upstream Go only
+
+For changes to Go itself, follow the [Go contribution guidelines](https://go.dev/doc/contribute). Report upstream vulnerabilities under the [Go security policy](https://go.dev/security/policy).
+
+## License
+
+LoGOs additions and toolchain modifications use the BSD-3-Clause license. See [LICENSE](LICENSE) for the full text.

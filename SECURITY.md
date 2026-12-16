@@ -1,13 +1,9 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+[Report a LoGOs vulnerability privately](https://github.com/gosuda/LoGOs/security/advisories/new). Do not post details in an issue, discussion, or pull request.
 
-We support the past two Go releases (for example, Go 1.17.x and Go 1.18.x when Go 1.18.x is the latest stable release).
+Include the affected component, impact, `logos version` output, and SDK release tag or source commit. If possible, include a minimal example. Remove credentials and private data before submitting.
 
-See https://go.dev/wiki/Go-Release-Cycle and in particular the
-[Release Maintenance](https://go.dev/wiki/Go-Release-Cycle#release-maintenance)
-part of that page.
+If the vulnerability affects upstream Go independently of LoGOs, follow the [Go security policy](https://go.dev/security/policy).
 
-## Reporting a Vulnerability
-
-See https://go.dev/security/policy for how to report a vulnerability.
+For non-security bugs and questions, see [LoGOs support](.github/SUPPORT.md).
