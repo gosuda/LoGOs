@@ -1,4 +1,4 @@
-# <a name="logos"></a>![LoGOs](logos-doc/readme-banner.webp)
+# <a name="logos"></a><picture><source media="(max-width: 560px)" srcset="logos-doc/readme-banner-mobile.webp"><img alt="LoGOs" src="logos-doc/readme-banner.webp"></picture>
 
 **A better Go compiler. A modern take on Go.**
 
