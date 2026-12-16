@@ -10,9 +10,9 @@ Build your existing Go projects without changing a line of code, or adopt the Lo
 
 LoGOs is a fork of [Go 1.27.5](VERSION). The SDK includes both `go` and `logos`.
 
-- **Keep your Go code.** Run `go test -O=3 ./...` with the SDK's `go` command or `logos lint ./...` in an existing Go module. No source changes are required.
-- **Try LoGOs one module at a time.** Use `logos` to build `.lgo` modules that import Go packages. Keep `.go` and `.lgo` files in separate modules.
-- **Return to standard Go.** [Run `logos eject`](#eject-to-standard-go) to write a separate Go module without changing the originals.
+- **Go projects:** Try `go test -O=3 ./...` with the SDK's `go` command. Run `logos lint ./...` for checks that apply to both languages.
+- **LoGOs projects:** Keep `.lgo` files in their own module and import Go packages as usual. The compiler requires [structured concurrency](#structured-concurrency), and `logos lint` runs the [full set of checks](#compiler-lints-and-zero-alloc-checks).
+- **Back to Go:** [Run `logos eject`](#eject-to-standard-go) to generate a standard Go module without changing the original files.
 
 In a `.lgo` file, `?` returns the error if `strconv.Atoi` fails. Otherwise, `n` gets the parsed integer.
 
