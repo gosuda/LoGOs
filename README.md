@@ -1,6 +1,8 @@
-# LoGOs
+# <a name="logos"></a><picture><source media="(max-width: 560px)" srcset="logos-doc/readme-banner-mobile.webp"><img alt="LoGOs" src="logos-doc/readme-banner.webp"></picture>
 
-A drop-in Go compiler with an optional language for checked errors, non-nil pointers, and closed unions.
+**A better Go compiler. A modern take on Go.**
+
+Build your existing Go projects without changing a line of code, or adopt the LoGOs language one module at a time.
 
 [![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/gosuda/LoGOs)](https://github.com/gosuda/LoGOs/releases/latest) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
@@ -8,9 +10,9 @@ A drop-in Go compiler with an optional language for checked errors, non-nil poin
 
 LoGOs is a fork of [Go 1.27.5](VERSION). The SDK includes both `go` and `logos`.
 
-- **Keep your Go code.** Run `go test -O=3 ./...` with the SDK's `go` command or `logos lint ./...` in an existing Go module. No source changes are required.
-- **Try LoGOs one module at a time.** Use `logos` to build `.lgo` modules that import Go packages. Keep `.go` and `.lgo` files in separate modules.
-- **Return to standard Go.** [Run `logos eject`](#eject-to-standard-go) to write a separate Go module without changing the originals.
+- **Go projects:** Try `go test -O=3 ./...` with the SDK's `go` command. Run `logos lint ./...` for checks that apply to both languages.
+- **LoGOs projects:** Keep `.lgo` files in their own module and import Go packages as usual. The compiler requires [structured concurrency](#structured-concurrency), and `logos lint` runs the [full set of checks](#compiler-lints-and-zero-alloc-checks).
+- **Back to Go:** [Run `logos eject`](#eject-to-standard-go) to generate a standard Go module without changing the original files.
 
 In a `.lgo` file, `?` returns the error if `strconv.Atoi` fails. Otherwise, `n` gets the parsed integer.
 
@@ -626,5 +628,7 @@ Read [Contributing to LoGOs](CONTRIBUTING.md) for the pull request workflow. [Re
 ## License
 
 LoGOs additions and toolchain modifications use the BSD-3-Clause license, matching the standard Go source. See [LICENSE](LICENSE) for the full text.
+
+The banner adapts the Go gopher by [Renee French](https://reneefrench.blogspot.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 [![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
