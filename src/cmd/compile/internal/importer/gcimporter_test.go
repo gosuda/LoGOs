@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -740,6 +741,28 @@ func TestGenMeth(t *testing.T) {
 	genmeth, err := Import(make(map[string]*types2.Package), "./testdata/genmeth", tmpdir, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// The package scope holds the package-level declarations of the
+	// source and nothing else: a generic method belongs to its receiver.
+	file, err := syntax.ParseFile(filepath.Join("testdata", "genmeth.go"), nil, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decls []string
+	for _, decl := range file.DeclList {
+		switch decl := decl.(type) {
+		case *syntax.TypeDecl:
+			decls = append(decls, decl.Name.Value)
+		case *syntax.FuncDecl:
+			if decl.Recv == nil {
+				decls = append(decls, decl.Name.Value)
+			}
+		}
+	}
+	slices.Sort(decls)
+	if names := genmeth.Scope().Names(); !slices.Equal(names, decls) {
+		t.Errorf("genmeth scope names = %v, want the package-level declarations %v", names, decls)
 	}
 
 	check := func(pkgname, src string, imports importMap) (*types2.Package, error) {

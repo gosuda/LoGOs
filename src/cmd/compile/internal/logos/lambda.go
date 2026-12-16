@@ -190,6 +190,7 @@ func (fl *fileLower) lowerLambdaExpr(lam *syntax.LambdaExpr) *syntax.FuncLit {
 		}
 	}
 	body, bodyText := fl.lambdaBody(lam, sig, pos)
+	hoisted += fl.takeTuplePrefixes(lam).at(0)
 	if yieldSpellings != nil {
 		// The body is a generator: lowerYield's text splices land on the
 		// block's brace boundaries, outside the interior span lambdaBody

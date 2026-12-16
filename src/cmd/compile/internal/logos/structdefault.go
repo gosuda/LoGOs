@@ -507,8 +507,8 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 				key = td.Name.Value + "." + f.Name.Value
 			}
 			syntax.Inspect(fd.Default, func(m syntax.Node) bool {
-				if c, ok := m.(*syntax.CallExpr); ok && fl.unsafeFoldCall(c) {
-					// unsafe.Sizeof/Alignof/Offsetof fold at check:
+				if c, ok := m.(*syntax.CallExpr); ok && unsafeLayoutCall(c, fl.pkg.info) {
+					// unsafe layout calls do not evaluate operands:
 					// their argument literals never evaluate, so they
 					// create no factory dependency. They still join
 					// inDefault: their text is copied into each emitted
@@ -559,11 +559,7 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 	})
 }
 
-// unsafeFoldCall reports whether c is a call the checker folds to a
-// constant: unsafe.Sizeof, unsafe.Alignof, and unsafe.Offsetof never
-// evaluate their arguments, so literals inside them are not factory
-// dependencies.
-func (fl *fileLower) unsafeFoldCall(c *syntax.CallExpr) bool {
+func unsafeLayoutCall(c *syntax.CallExpr, info *types2.Info) bool {
 	switch f := syntax.Unparen(c.Fun).(type) {
 	case *syntax.SelectorExpr:
 		switch f.Sel.Value {
@@ -575,12 +571,12 @@ func (fl *fileLower) unsafeFoldCall(c *syntax.CallExpr) bool {
 		if !ok {
 			return false
 		}
-		pn, ok := fl.pkg.info.Uses[n].(*types2.PkgName)
+		pn, ok := info.Uses[n].(*types2.PkgName)
 		return ok && pn.Imported().Path() == "unsafe"
 	case *syntax.Name:
 		switch f.Value {
 		case "Sizeof", "Alignof", "Offsetof":
-			_, ok := fl.pkg.info.Uses[f].(*types2.Builtin)
+			_, ok := info.Uses[f].(*types2.Builtin)
 			return ok
 		}
 	}

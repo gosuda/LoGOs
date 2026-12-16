@@ -19,7 +19,8 @@ import (
 func TestEncodeDecodeRoundTrip(t *testing.T) {
 	fp := goobj.FingerprintType{0, 1, 2, 3, 4, 5, 6, 7}
 	in := &facts.Facts{
-		Fingerprint: fp,
+		Fingerprint:   fp,
+		CtMethodTable: true,
 		Opts: []facts.PathFact{
 			{Object: "S.F", Path: "R0.FName"},
 			{Object: "H", Path: "P1"},
@@ -39,6 +40,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 	want := "logos-facts 3\n" +
 		"fingerprint 0001020304050607\n" +
 		"const C K\n" +
+		"ct-methods 1\n" +
 		"fn (*S).Get Readonly\n" +
 		"fn R.M Readonly\n" +
 		"fn S.Set ReceiverMutated,ParamMutated=1f,MayYield=1\n" +
@@ -54,7 +56,8 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		t.Fatalf("Decode(Encode) failed: %v", err)
 	}
 	wantBack := &facts.Facts{
-		Fingerprint: fp,
+		Fingerprint:   fp,
+		CtMethodTable: true,
 		Opts: []facts.PathFact{
 			{Object: "H", Path: "P1"},
 			{Object: "S.F", Path: "R0.FName"},
@@ -153,6 +156,8 @@ func TestDecodeRejects(t *testing.T) {
 		{"empty", "", "line 1"},
 		{"wrong version", "logos-facts 2\nfingerprint 0001020304050607\n", "line 1"},
 		{"bad magic", "hello\n", "line 1"},
+		{"future method table", head + "ct-methods 2\n", "line 3"},
+		{"duplicate method table", head + "ct-methods 1\nct-methods 1\n", "line 4"},
 		{"missing fingerprint", "logos-facts 3\n", "line 2"},
 		{"bad fingerprint", head[:14] + "fingerprint zz\n", "line 2"},
 		{"short fingerprint", head[:14] + "fingerprint 00\n", "line 2"},
@@ -282,12 +287,18 @@ func TestGoPackageRecord(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Decode failed: %v", err)
 	}
-	if !back.GoPackage || len(back.Fns) != 1 || !back.Fns[0].MayYield {
+	if !back.GoPackage || back.CtMethodTable || len(back.Fns) != 1 || !back.Fns[0].MayYield {
 		t.Fatalf("round trip lost a field: %+v", back)
 	}
 	loGos, err := facts.Decode(facts.Encode(fp, &facts.Facts{Fns: in.Fns}))
 	if err != nil || loGos.GoPackage {
 		t.Fatalf("a package without the record must not decode as Go: %+v, %v", loGos, err)
+	}
+
+	member := facts.Encode(fp, &facts.Facts{GoPackage: true, CtMethodTable: true})
+	relay, err := facts.Import("example.com/relay", "export-bytes"+string(fp[:]), member)
+	if err != nil || !relay.GoPackage || !relay.CtMethodTable || relay.CheckedUnionTypes {
+		t.Fatalf("Go relay facts = %+v, %v", relay, err)
 	}
 }
 

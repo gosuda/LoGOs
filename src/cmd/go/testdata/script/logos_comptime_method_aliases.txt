@@ -1,0 +1,382 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# Two names for one path: Relay retires out "fmt" for its sprint, while
+# main keeps the unnamed fmt import. The ejected instance must reuse the
+# surviving fmt binding, never redeclare it alongside out.
+logos run ./double-alias
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+
+# Layout keeps the later alias in ejected Go. The private template loses its alias.
+logos run ./retained-alias
+cmp stdout $WANT/empty
+cmp stderr $WANT/retained-alias
+
+logos run ./alias-shadow
+cmp stdout $WANT/empty
+cmp stderr $WANT/alias-shadow
+
+logos run ./file-qualifiers
+cmp stdout $WANT/file-qualifiers
+cmp stderr $WANT/empty
+
+# M needs both string and int. Only b.lgo hides neither. Repeat without
+# b.lgo so choosing another source file cannot resolve both collisions.
+mkdir two-files
+cp collisions/a.lgo two-files/a.lgo
+cp collisions/main.lgo two-files/main.lgo
+logos run ./collisions
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+logos run ./two-files
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+
+# The trailing //line item: count is an ordinary comment, not a directive.
+# Native runs stay silent because main is empty.
+logos run ./inactive-comment
+cmp stdout $WANT/empty
+cmp stderr $WANT/empty
+
+# Ejected programs answer the same under upstream Go, and the inactive
+# comment survives exactly once without becoming a line directive.
+logos eject -o $WORK/out
+cd $WORK/out
+grep -count=1 '//line item: count' inactive-comment/main.go
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./double-alias
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./retained-alias
+cmp stdout $WANT/empty
+cmp stderr $WANT/retained-alias
+cp $ROOT/layout_test.go retained-alias/layout_test.go
+exec env -u GOROOT $UPROOT1273/bin/go test -count=1 ./retained-alias
+exec env -u GOROOT $UPROOT1273/bin/go run ./alias-shadow
+cmp stdout $WANT/empty
+cmp stderr $WANT/alias-shadow
+! grep 'strings[0-9]+[ \t]+"strings"' alias-shadow/main.go
+grep 'strings\.Repeat\(' alias-shadow/main.go
+grep 'last\.Repeat\(' alias-shadow/main.go
+exec env -u GOROOT $UPROOT1273/bin/go run ./file-qualifiers
+cmp stdout $WANT/file-qualifiers
+cmp stderr $WANT/empty
+grep 'cap\.Count\(' file-qualifiers/b.go
+grep 'string\.Println\(' file-qualifiers/a.go
+grep 'int\.Println\(' file-qualifiers/main.go
+exec env -u GOROOT $UPROOT1273/bin/go run ./collisions
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./two-files
+cmp stdout $WANT/double-alias
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./inactive-comment
+cmp stdout $WANT/empty
+cmp stderr $WANT/empty
+
+# The provider returns predeclared int even when the consumer declares
+# int as an alias for string. Run with and without the alias.
+cd $ROOT/consumer
+logos run .
+cmp stdout $WANT/struct
+logos eject -o $WORK/normal
+cd $WORK/normal
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/struct
+cd $ROOT/consumer
+cp $ROOT/shadow.lgo shadow.lgo
+logos run .
+cmp stdout $WANT/struct
+logos eject -o $WORK/shadow
+cd $WORK/shadow
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/struct
+
+# Both variants instantiate the same method. Only extra hides the result
+# type. Repeat with an unrelated builtin hidden instead.
+cd $ROOT/variants
+cp $ROOT/method.lgo common.lgo
+cp $ROOT/int.lgo extra.lgo
+logos run .
+cmp stdout $WANT/double-alias
+logos run -tags=extra .
+cmp stdout $WANT/extra
+logos eject -o $WORK/int
+cd $WORK/int
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/double-alias
+exec env -u GOROOT $UPROOT1273/bin/go run -tags=extra .
+cmp stdout $WANT/extra
+cd $ROOT/variants
+cp $ROOT/cap.lgo extra.lgo
+logos run -tags=extra .
+cmp stdout $WANT/extra
+logos eject -o $WORK/cap
+cd $WORK/cap
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/double-alias
+exec env -u GOROOT $UPROOT1273/bin/go run -tags=extra .
+cmp stdout $WANT/extra
+
+# Only the inserted file calls M. Dropping it would still build under extra.
+cd $ROOT/overlay
+cp $ROOT/method.lgo common.lgo
+logos build -overlay=overlay.json --emit-go=out .
+cd out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run -tags=extra .
+cmp stdout $WANT/inserted
+
+-- want/struct --
+1
+-- want/extra --
+extra 2
+-- want/inserted --
+inserted 2
+-- consumer/go.mod --
+module example.com/consumer
+
+go 1.27
+-- consumer/main.lgo --
+package main
+
+import (
+	cap "fmt"
+	"example.com/consumer/p"
+)
+
+type Local struct{}
+
+func main() { cap.Println(p.Box[Local]{}.M()) }
+-- shadow.lgo --
+package main
+
+type int = string
+-- consumer/p/p.lgo --
+package p
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+-- variants/go.mod --
+module example.com/variants
+
+go 1.27
+-- method.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+-- variants/default.lgo --
+//go:build !extra
+
+package main
+
+import "fmt"
+
+func main() { fmt.Println(Box[bool]{}.M()) }
+-- int.lgo --
+//go:build extra
+
+package main
+
+import int "fmt"
+
+func main() { int.Println("extra", Box[bool]{}.M()) }
+-- cap.lgo --
+//go:build extra
+
+package main
+
+import cap "fmt"
+
+func main() { cap.Println("extra", Box[bool]{}.M()) }
+-- overlay/go.mod --
+module example.com/overlay
+
+go 1.27
+-- overlay/main.lgo --
+package main
+
+func main() {}
+-- overlay/overlay.json --
+{"Replace": {"inserted.lgo": ".overlay/inserted.lgo"}}
+-- overlay/.overlay/inserted.lgo --
+//go:build extra
+
+package main
+
+import int "fmt"
+
+func init() { int.Println("inserted", Box[bool]{}.M()) }
+-- want/empty --
+-- want/double-alias --
+2
+-- want/retained-alias --
+x
+-- want/alias-shadow --
+x y zz
+-- layout_test.go --
+package main
+
+import "testing"
+
+func TestLayout(t *testing.T) {
+	if got := Layout[byte](); got != "x" {
+		t.Fatalf("Layout[byte]() = %q, want x", got)
+	}
+}
+-- w/go.mod --
+module example.com/methodaliases
+
+go 1.27
+-- w/double-alias/a.lgo --
+package main
+import "comptime"
+type Box[T any] struct{}
+func (b Box[T]) Get() int { const if comptime.IsStruct[T]() { return 1 }; return 2 }
+-- w/double-alias/main.lgo --
+package main
+import (out "fmt";"fmt")
+func Relay[T any](b Box[T]) string {return out.Sprint(b.Get())}
+func main(){fmt.Println(Relay[int](Box[int]{}))}
+-- w/retained-alias/main.lgo --
+package main
+import (
+	"strings"
+	other "strings"
+	erased "strings"
+	"comptime"
+)
+func Layout[T any]() string {
+	n := comptime.SizeOf[T]()
+	return other.Repeat("x", n)
+}
+func private[T any]() string {
+	n := comptime.AlignOf[T]()
+	return erased.Repeat("y", n)
+}
+func main() { println(strings.TrimSpace(Layout[byte]())) }
+-- w/alias-shadow/main.lgo --
+package main
+
+import (
+	other "strings"
+	"strings"
+	last "strings"
+	erased "strings"
+	"comptime"
+)
+
+func Layout[T any]() string {
+	n := comptime.SizeOf[T]()
+	return other.Repeat("x", n)
+}
+
+func private[T any](other string) string {
+	n := comptime.AlignOf[T]()
+	return erased.Repeat(other, n)
+}
+
+func twice[T any](other, strings string) string {
+	n := comptime.SizeOf[T]()
+	return erased.Repeat(other + strings, n)
+}
+
+func main() {
+	println(strings.TrimSpace(Layout[byte]()), private[byte]("y"), last.TrimSpace(twice[byte]("z", "z")))
+}
+-- want/file-qualifiers --
+2 2
+-- w/file-qualifiers/a.lgo --
+package main
+
+import (
+	"comptime"
+	string "fmt"
+)
+
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func show() { string.Println("ok") }
+-- w/file-qualifiers/b.lgo --
+package main
+
+import (
+	cap "strings"
+	"comptime"
+)
+
+func (Box[T]) Get() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return cap.Count("xx", "x")
+}
+
+func count() int { return cap.Count("x", "x") }
+-- w/file-qualifiers/main.lgo --
+package main
+
+import int "fmt"
+
+func main() { int.Println(Box[bool]{}.M(), Box[byte]{}.Get()) }
+-- w/collisions/a.lgo --
+package main
+
+import (
+	"comptime"
+	string "fmt"
+)
+
+type Box[T any] struct{}
+
+func (b Box[T]) M(x T) int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func show() { string.Println("ok") }
+-- w/collisions/b.lgo --
+package main
+
+import cap "strings"
+
+func count() int { return cap.Count("x", "x") }
+-- w/collisions/main.lgo --
+package main
+
+import int "fmt"
+
+func main() { int.Println(Box[string]{}.M("x")) }
+-- w/inactive-comment/a.lgo --
+package main
+import "comptime"
+type Box[T any] struct{}
+func (b Box[T]) Get() int { const if comptime.IsStruct[T]() { return 1 }; return 2 }
+-- w/inactive-comment/main.lgo --
+package main
+func Relay[T any](b Box[T]?) int {return b?.Get() ?? 0 //line item: count
+}
+func main(){}

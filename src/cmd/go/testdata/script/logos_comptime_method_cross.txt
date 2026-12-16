@@ -1,0 +1,1234 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A plain Go package may re-export an ordinary generic from a LoGOs
+# dependency with a const map. The importer only sees the Go wrapper.
+cd reexport/m
+logos run .
+stderr '^83$'
+cp stderr $WORK/reexport.txt
+logos eject -o ../m-out
+cd ../m-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $WORK/reexport.txt
+cd ../..
+
+# SPEC 2.5: a method value, a method expression, or an interface conversion of
+# an imported comptime generic method is refused as it is for a local one.
+# A command that fails to start leaves stderr intact. Clear it with echo
+# when the next check could match the previous diagnostic.
+cd refuse
+! logos build -o $devnull ./mvalue
+stderr '\[comptime::method_value\] method value of comptime generic method \(example\.com/ctrefuse/q\.N\)\.Get'
+! stderr 'internal compiler error|relocation target'
+echo
+! logos build -o $devnull ./mexpr
+stderr '\[comptime::method_value\] method value of comptime generic method \(example\.com/ctrefuse/q\.N\)\.Get'
+! stderr 'internal compiler error|relocation target'
+! logos build -o $devnull ./rvalue
+stderr '\[comptime::method_value\] method value of comptime generic method \(example\.com/ctrefuse/q\.Box\[T\]\)\.Get'
+! stderr 'internal compiler error|relocation target'
+echo
+! logos build -o $devnull ./rexpr
+stderr '\[comptime::method_value\] method value of comptime generic method \(example\.com/ctrefuse/q\.Box\[T\]\)\.Get'
+! stderr 'internal compiler error|relocation target'
+! logos build -o $devnull ./iface
+stderr '\[comptime::method_value\] cannot use q\.Box\[struct\{\}\] as interface\{Get\(\) int\}'
+! stderr 'internal compiler error|relocation target'
+
+# Neither erasing the receiver to any nor using comma-ok may make a
+# retired method callable. Check formations in selected branches too.
+echo
+! logos build -o $devnull ./assert
+stderr '\[comptime::method_value\].*Get'
+! stderr 'internal compiler error|relocation target'
+echo
+! logos build -o $devnull ./assertok
+stderr '\[comptime::method_value\].*Get'
+! stderr 'internal compiler error|relocation target'
+echo
+! logos build -o $devnull ./selected
+stderr '\[comptime::method_value\].*Get'
+! stderr 'internal compiler error|relocation target'
+
+# Isolate forwarder refusals from the other ill-typed packages for eject.
+# T can reach Get through the method or its receiver, or via relay.
+cd ../forward
+cp ../refuse/go.mod go.mod
+mkdir q
+cp ../refuse/q/q.lgo q/q.lgo
+! logos build .
+stderr '\[comptime::exported_forwarder\] exported function Use forwards type parameter T .*Get'
+stderr '\[comptime::exported_forwarder\] exported function FromBox forwards type parameter T .*Get'
+stderr '\[comptime::exported_forwarder\] exported function Via forwards type parameter T .*relay'
+! stderr 'internal compiler error|relocation target'
+echo
+! logos eject -o $WORK/forward-out
+stderr '\[comptime::exported_forwarder\] exported function Use forwards type parameter T .*Get'
+! exists $WORK/forward-out
+
+# Keep only one invalid caller in the module for each build/eject pair.
+# An ordinary method of a generic type cannot forward a type parameter,
+# even in main. An exported method is not a package-level forwarder.
+cp ../refuse/receiver-private/main.lgo forward.lgo
+! logos build -o $devnull .
+stderr '\[comptime::generic_targ\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+echo
+! logos eject -o $WORK/receiver-private-out
+stderr '\[comptime::generic_targ\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+cp ../refuse/receiver-exported/caller.lgo forward.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::generic_targ\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+echo
+! logos eject -o $WORK/receiver-exported-out
+stderr '\[comptime::generic_targ\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+
+# Returning a method value is not a forwarding call. Storing the box in
+# a local any before the assertion must not defer the error to the linker.
+cp ../refuse/returned/caller.lgo forward.lgo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+echo
+! logos eject -o $WORK/returned-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+cp ../refuse/stored/main.lgo forward.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+echo
+! logos eject -o $WORK/stored-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|relocation target|comptime::exported_forwarder'
+
+cd ../private
+logos run .
+stderr '^14$'
+! logos eject -o $WORK/private-out
+stderr '\[comptime::unexported_in_exported\].*box'
+! stderr 'internal compiler error|relocation target'
+env PRIVATE=$PWD
+go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' logos/rt
+cp stdout $WORK/base.cfg
+go tool compile -p example.com/private/p -importcfg $WORK/base.cfg -o $WORK/p.a p/p.lgo
+mkdir $WORK/archive
+cd $WORK/archive
+go tool pack x $WORK/p.a
+grep -count=1 '^ct-methods 1$' __.LOGOS
+exec grep -v '^ct-methods ' __.LOGOS
+rm __.LOGOS
+cp stdout __.LOGOS
+go tool pack c $WORK/old.a __.PKGDEF __.LOGOS _go_.o
+cd $PRIVATE
+exec sh -c 'cat "$WORK/base.cfg"; echo "packagefile example.com/private/p=$WORK/old.a"'
+cp stdout $WORK/old.cfg
+! go tool compile -p main -importcfg $WORK/old.cfg -o $WORK/old.o main.lgo
+stdout 'was built without the comptime method table; rebuild it with this toolchain'
+! stdout 'internal compiler error|unexpected decoding error'
+
+# An ordinary Go export needs no sidecar. The old LoGOs const-map payload
+# ends at the map reference, without even a zero method count. Re-encode
+# that payload and omit __.LOGOS altogether.
+go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' bytes internal/pkgbits os
+cp stdout $WORK/pretable.cfg
+cd ../legacy
+go tool compile -p main -importcfg $WORK/pretable.cfg -o $WORK/pretable.o pretable.go
+go tool link -importcfg $WORK/pretable.cfg -o $WORK/pretable$GOEXE $WORK/pretable.o
+exec sh -c 'cat "$WORK/base.cfg"; echo "packagefile example.com/legacy/p=$WORK/legacy.a"'
+cp stdout $WORK/legacy.cfg
+go tool compile -p example.com/legacy/p -o $WORK/legacy.a plain.go
+go tool pack t $WORK/legacy.a
+! stdout '__\.LOGOS'
+go tool compile -p main -importcfg $WORK/legacy.cfg -o $WORK/plain.o use.lgo
+rm $WORK/legacy.a
+go tool compile -p example.com/legacy/p -importcfg $WORK/base.cfg -o $WORK/legacy.a mapped.lgo
+go tool compile -p main -importcfg $WORK/legacy.cfg -o $WORK/current.o use.lgo
+go tool pack x $WORK/legacy.a __.PKGDEF
+mv __.PKGDEF current.pkgdef
+exec $WORK/pretable$GOEXE
+rm $WORK/legacy.a
+go tool pack c $WORK/legacy.a __.PKGDEF
+! go tool compile -p main -importcfg $WORK/legacy.cfg -o $WORK/legacy.o use.lgo
+stdout 'example\.com/legacy/p.*rebuild it with this toolchain'
+! stdout 'internal compiler error|unexpected decoding error|panic:'
+! stderr 'internal compiler error|unexpected decoding error|panic:'
+
+cd ../visibility
+logos run .
+stderr '^23$'
+! logos eject -o $WORK/visibility-out
+stderr '\[portability::eject_import_visibility\].*api/internal/helper'
+! stderr 'internal compiler error|relocation target'
+
+# SPEC 2.5: an instance of a comptime generic method that another package
+# defines is checked from that package's exported template and runs like a
+# local instance. Each program below reaches package p only through its
+# export data. Package p also declares a comptime generic function beside an
+# ordinary generic method, whose instance is checked in the scope of p.
+
+cd ../w
+logos build ./...
+logos run ./fn
+stdout '^fn 11 22 3$'
+cp stdout $WORK/fn.txt
+logos run ./value
+stdout '^value 11 22$'
+cp stdout $WORK/value.txt
+logos run ./pointer
+stdout '^pointer 11 11 11$'
+cp stdout $WORK/pointer.txt
+logos run ./box
+stdout '^box 11 22 \{1\}$'
+cp stdout $WORK/box.txt
+logos run ./both
+stdout '^both 31 2$'
+cp stdout $WORK/both.txt
+logos run ./promoted
+stdout '^promoted 13 23 13$'
+stdout '^promoted-field 13$'
+stdout '^local-path 15$'
+cp stdout $WORK/promoted.txt
+logos run ./third
+stdout '^third 11 13$'
+cp stdout $WORK/third.txt
+logos run ./generic
+stdout '^generic 1121 1222$'
+cp stdout $WORK/generic.txt
+logos run ./compose
+stdout '^nested 22 33 44$'
+stdout '^lookup 30 -1 -2$'
+cp stdout $WORK/compose.txt
+logos run ./indirect
+stdout '^indirect 13 14$'
+cp stdout $WORK/indirect.txt
+logos run ./shadow
+stderr '^direct 23 4 11\npair\nchild 3 13\njoined 4\ndeferred 3 2 3$'
+cp stderr $WORK/shadow.txt
+
+# A forwarding function infers both Pick instances. An empty argument
+# list is still empty across a newline.
+logos run ./inferred
+stderr '^21 12$'
+cp stderr $WORK/inferred.txt
+logos run ./multiline
+stderr '^24$'
+cp stderr $WORK/multiline.txt
+
+# Unrolling must preserve the shadowed receiver, the grouped child's
+# value receiver, and a direct recover in the deferred caller.
+logos run ./loopshadow
+stderr '^17$'
+cp stderr $WORK/loopshadow.txt
+logos run ./group
+stderr -count=1 '^child 6 1$'
+stderr '\Achild 6 1\nreceiver\nargument\nchild 8 7\n\z'
+cp stderr $WORK/group.txt
+logos run ./recover
+stderr '^ok 6 3 4\nsurvived$'
+cp stderr $WORK/recover.txt
+
+# The same forwarding, method value and assertion forms are valid for
+# ordinary methods, even on a type that also has a comptime method.
+logos run ./ordinary
+stderr '^18 19 37 43$'
+stderr '^17 23$'
+cp stderr $WORK/ordinary.txt
+
+# Implicit and explicit receiver addressing must not split an instance.
+# The three Get instances are Box[struct{}].Get and N.Get for both fields.
+logos build -gcflags=example.com/ctmethod/...=-l -o $WORK/sites$GOEXE ./sites
+exec $WORK/sites$GOEXE
+stdout '^receivers 11 21 21 22 23 13 13$'
+stdout '^Record 31 13 13\nArray 41 13 33$'
+stdout '^text plain value 1:2 2 record taken 25$'
+stdout '^forward 12 22$'
+stdout '^ordinary 8 9$'
+cp stdout $WORK/sites.txt
+go tool nm $WORK/sites$GOEXE
+stdout -count=1 ' T example\.com/ctmethod/p\.Bump\.logosct\.[0-9a-f]+$'
+stdout -count=1 ' T example\.com/ctmethod/p\.Take\.logosct\.[0-9a-f]+$'
+stdout -count=3 ' T example\.com/ctmethod/p\.Get\.logosct\.[0-9a-f]+$'
+
+# SPEC 2.5: eject prints each instance once in package p, and the importers
+# call it there, so upstream Go prints what the native programs print.
+logos eject -o $WORK/out
+! stderr 'internal compiler error'
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./fn
+cmp stdout $WORK/fn.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./value
+cmp stdout $WORK/value.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./pointer
+cmp stdout $WORK/pointer.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./box
+cmp stdout $WORK/box.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./both
+cmp stdout $WORK/both.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./promoted
+cmp stdout $WORK/promoted.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./third
+cmp stdout $WORK/third.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./generic
+cmp stdout $WORK/generic.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./compose
+cmp stdout $WORK/compose.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./indirect
+cmp stdout $WORK/indirect.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./shadow
+cmp stderr $WORK/shadow.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./inferred
+cmp stderr $WORK/inferred.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./multiline
+cmp stderr $WORK/multiline.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./loopshadow
+cmp stderr $WORK/loopshadow.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./group
+cmp stderr $WORK/group.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./recover
+cmp stderr $WORK/recover.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./ordinary
+cmp stderr $WORK/ordinary.txt
+exec env -u GOROOT $UPROOT1273/bin/go run ./sites
+cmp stdout $WORK/sites.txt
+exec env -u GOROOT $UPROOT1273/bin/go doc -all ./p
+stdout -count=1 '^func Take_logosct_'
+stdout -count=2 '^func Bump_logosct_'
+stdout -count=5 '^func Get_logosct_'
+
+-- reexport/p/go.mod --
+module example.com/p
+
+go 1.27
+
+-- reexport/p/p.lgo --
+package p
+
+const Map = map[int]int{1: 10, 2: 20, 3: 30, 4: 40, 5: 50, 6: 60, 7: 70, 8: 80, 9: 90}
+
+func Id[T any](x T) T { return x }
+
+func Lookup(k int) int { return Map[k] ?? -1 }
+
+-- reexport/q/go.mod --
+module example.com/q
+
+go 1.27
+
+require example.com/p v0.0.0
+
+replace example.com/p => ../p
+
+-- reexport/q/q.go --
+package q
+
+import "example.com/p"
+
+func Wrap[T any](x T) T { return p.Id(x) }
+
+-- reexport/m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/p v0.0.0
+require example.com/q v0.0.0
+
+replace example.com/p => ../p
+replace example.com/q => ../q
+
+-- reexport/m/main.lgo --
+package main
+
+import "example.com/q"
+
+func main() { println(q.Wrap(83)) }
+
+-- w/go.mod --
+module example.com/ctmethod
+
+go 1.27
+
+-- w/p/p.lgo --
+package p
+
+import "comptime"
+
+type N int
+
+func hidden(n N) int {
+	return int(n) + 10
+}
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return hidden(n)
+	}
+	return int(n) + 20
+}
+
+func (n *N) Bump[T any]() int {
+	const if comptime.IsStruct[T]() {
+		*n += 10
+	}
+	return int(*n)
+}
+
+func (n N) Plain[T any](v T) T {
+	return v
+}
+
+func F[T any](n int) int {
+	const if comptime.IsStruct[T]() {
+		return n + 10
+	}
+	return n + 20
+}
+
+type Box[T any] struct {
+	V int
+}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() {
+		return b.V + 10
+	}
+	return b.V + 20
+}
+
+func (b Box[T]) Pick[U any]() int {
+	n := b.V
+	const if comptime.IsStruct[T]() {
+		n += 10
+	}
+	const if comptime.IsArray[U]() {
+		n += 20
+	}
+	return n
+}
+
+func (n N) Take[T any](v int) int {
+	const if comptime.IsStruct[T]() {
+		return 0
+	}
+	return int(n) + v
+}
+
+func (n N) Log[T any](v, w int) {
+	const if comptime.IsStruct[T]() {
+		println("deferred", n, v, w)
+	}
+}
+
+func (n N) Save[T any](v int) {
+	const if comptime.IsStruct[T]() {
+		println("wrong branch")
+	}
+	println("child", n, v)
+}
+
+const numbers = map[int]int{1: 10, 2: 20, 3: 30, 4: 40, 5: 50, 6: 60, 7: 70, 8: 80, 9: 90}
+
+func (n N) Lookup[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return numbers[int(n)] ?? -1
+	}
+	return -2
+}
+
+-- w/p/calls.lgo --
+package p
+
+import "comptime"
+
+func (n N) Pick[T any](x T) int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+
+func (n N) Child[T any](x int) {
+	const if comptime.IsStruct[T]() {
+		println("child", n, x)
+	}
+}
+
+func (n N) Report[T any](x, y int) {
+	const if comptime.IsStruct[T]() {
+		println("ok", n, x, y)
+	}
+}
+
+func (b Box[T]) Read() int { return b.V }
+
+-- w/inferred/main.lgo --
+package main
+
+import "example.com/ctmethod/p"
+
+func relay[T any](n p.N, x T) int { return n.Pick(x) }
+
+func main() {
+	println(relay(p.N(1), 3), relay(p.N(2), struct{}{}))
+}
+
+-- w/multiline/main.lgo --
+package main
+
+import "example.com/ctmethod/p"
+
+func main() {
+	n := p.N(4)
+	println(n.Get[int](
+	))
+}
+
+-- w/loopshadow/main.lgo --
+package main
+
+import (
+	"comptime"
+
+	"example.com/ctmethod/p"
+)
+
+type fields struct{ First struct{} }
+
+func show(p p.N) {
+	const for _, f := range comptime.Fields[fields]() {
+		println(p.Get[f.Type]())
+	}
+}
+
+func main() { show(p.N(7)) }
+
+-- w/group/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+
+	"example.com/ctmethod/p"
+)
+
+type fields struct{ First struct{} }
+
+func receiver() *p.N {
+	println("receiver")
+	n := p.N(8)
+	return &n
+}
+
+func argument() int {
+	println("argument")
+	return 7
+}
+
+func run() error {
+	n := p.N(6)
+	go group (context.Background()) {
+		const for _, f := range comptime.Fields[fields]() {
+			go (&n).Child[f.Type](1)
+		}
+	}
+	go group (context.Background()) {
+		const for _, f := range comptime.Fields[fields]() {
+			go receiver().Child[f.Type](argument())
+		}
+	}
+	return nil
+}
+
+func main() {
+	if err := run(); err != nil {
+		panic(err)
+	}
+}
+
+-- w/recover/main.lgo --
+package main
+
+import (
+	"comptime"
+
+	"example.com/ctmethod/p"
+)
+
+type fields struct{ First struct{} }
+
+func pair(recovered bool) (int, int) {
+	if recovered {
+		return 3, 4
+	}
+	return 7, 8
+}
+
+func run() {
+	n := p.N(6)
+	defer func() {
+		const for _, f := range comptime.Fields[fields]() {
+			n.Report[f.Type](pair(recover() != nil))
+		}
+	}()
+	panic("recover directly")
+}
+
+func main() {
+	run()
+	println("survived")
+}
+
+-- w/ordinary/caller/caller.lgo --
+package caller
+
+import "example.com/ctmethod/p"
+
+type Box[T any] struct{ N p.N }
+
+func (b Box[T]) Relay(v T) T { return b.N.Plain[T](v) }
+
+type DefaultBox[T any] struct {
+	N p.N
+	Weight int = 17
+}
+
+func (b DefaultBox[T]) Relay(v T) T {
+	return b.N.Plain[T](b.N.Plain[T](v))
+}
+
+func Use[T any](b p.Box[T]) func() int { return b.Read }
+
+-- w/ordinary/main.lgo --
+package main
+
+import (
+	"example.com/ctmethod/ordinary/caller"
+	"example.com/ctmethod/p"
+)
+
+type box[T any] struct{ n p.N }
+
+func (b box[T]) relay(v T) T { return b.n.Plain[T](v) }
+
+func main() {
+	b := any(p.Box[int]{V: 43})
+	g, ok := b.(interface{ Read() int })
+	if !ok {
+		panic("missing ordinary method")
+	}
+	read := caller.Use(p.Box[int]{V: 37})
+	println(box[int]{n: 3}.relay(18), caller.Box[int]{N: 4}.Relay(19), read(), g.Read())
+	d := caller.DefaultBox[int]{N: 4}
+	println(d.Weight, d.Relay(23))
+}
+
+-- w/middle/middle.lgo --
+package middle
+
+import "example.com/ctmethod/p"
+
+func Call() int {
+	return p.N(1).Get[struct{}]()
+}
+
+func Make() p.N { return 3 }
+
+-- w/compose/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	fmt.Println("nested", p.N(1).Take[int](p.F[int](1)), p.N(p.F[int](2)).Get[struct{}]()+1, p.N(1).Take[int](p.N(2).Take[int](p.F[int](21))))
+	fmt.Println("lookup", p.N(3).Lookup[struct{}](), p.N(0).Lookup[struct{}](), p.N(3).Lookup[int]())
+}
+
+-- w/indirect/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/middle"
+)
+
+func main() {
+	fmt.Println("indirect", middle.Make().Get[struct{}](), middle.Make().Take[int](11))
+}
+
+-- w/shadow/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/ctmethod/p"
+)
+
+func show(p p.N) int { return p.Get[struct{}]() }
+
+func pair() (int, int) {
+	println("pair")
+	return 2, 3
+}
+
+func work() error {
+	n := p.N(3)
+	p := 4
+	println("direct", n.Get[int](), p, show(1))
+	defer n.Log[struct{}](pair())
+	go group (context.Background()) {
+		go n.Save[int](n.Get[struct{}]())
+	}
+	println("joined", p)
+	return nil
+}
+
+func main() {
+	if err := work(); err != nil {
+		panic(err)
+	}
+}
+
+-- w/fn/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	fmt.Println("fn", p.F[struct{}](1), p.F[[2]byte](2), p.N(3).Plain[int](3))
+}
+
+-- w/value/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	fmt.Println("value", p.N(1).Get[struct{}](), p.N(2).Get[[2]byte]())
+}
+
+-- w/pointer/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	n := p.N(1)
+	first := n.Bump[struct{}]()
+	second := (&n).Bump[[2]byte]()
+	fmt.Println("pointer", first, second, n)
+}
+
+-- w/box/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	b := p.Box[struct{}]{V: 1}
+	var boxed any = b
+	fmt.Println("box", b.Get(), p.Box[[2]byte]{V: 2}.Get(), boxed)
+}
+
+-- w/both/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	fmt.Println("both", p.Box[struct{}]{V: 1}.Pick[[2]byte](), p.Box[[2]byte]{V: 2}.Pick[struct{}]())
+}
+
+-- w/promoted/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+type box struct{ p.N }
+type published struct{ box }
+
+func main() {
+	v := struct{ p.N }{3}
+	fmt.Println("promoted", v.Get[struct{}](), v.Get[[2]byte](), v.Bump[struct{}]())
+	fmt.Println("promoted-field", v.N)
+	fmt.Println("local-path", published{box{5}}.Get[struct{}]())
+}
+
+-- w/third/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/middle"
+	"example.com/ctmethod/p"
+)
+
+func main() {
+	fmt.Println("third", middle.Call(), p.N(3).Get[struct{}]())
+}
+
+-- w/generic/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+func use[T any](n p.N) int {
+	return n.Get[struct{}]()*100 + n.Get[[2]byte]()
+}
+
+func main() {
+	fmt.Println("generic", use[int](1), use[string](2))
+}
+
+-- private/go.mod --
+module example.com/private
+
+go 1.27
+
+-- private/p/p.lgo --
+package p
+
+import "comptime"
+
+type box int
+type Outer struct{ box }
+
+func Make() Outer { return Outer{4} }
+
+func (n box) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+
+-- private/main.lgo --
+package main
+
+import "example.com/private/p"
+
+func main() {
+	v := p.Make()
+	println(v.Get[struct{}]())
+}
+
+-- visibility/go.mod --
+module example.com/visibility
+
+go 1.27
+
+-- visibility/api/internal/helper/p.lgo --
+package helper
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+
+-- visibility/api/api.lgo --
+package api
+
+import "example.com/visibility/api/internal/helper"
+
+func Make() helper.N { return 3 }
+
+-- visibility/main.lgo --
+package main
+
+import "example.com/visibility/api"
+
+func main() {
+	println(api.Make().Get[int]())
+}
+
+-- refuse/go.mod --
+module example.com/ctrefuse
+
+go 1.27
+
+-- refuse/q/q.lgo --
+package q
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+
+type Box[T any] struct {
+	V int
+}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() {
+		return b.V + 10
+	}
+	return b.V + 20
+}
+
+-- refuse/mvalue/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	get := q.N(1).Get[struct{}]
+	println(get())
+}
+
+-- refuse/mexpr/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	get := q.N.Get[struct{}]
+	println(get(1))
+}
+
+-- refuse/rvalue/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	get := q.Box[struct{}]{V: 1}.Get
+	println(get())
+}
+
+-- refuse/rexpr/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	get := q.Box[struct{}].Get
+	println(get(q.Box[struct{}]{V: 1}))
+}
+
+-- refuse/iface/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	var getter interface{ Get() int } = q.Box[struct{}]{V: 1}
+	println(getter.Get())
+}
+
+-- refuse/assert/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	g := any(q.Box[int]{V: 1}).(interface{ Get() int })
+	println(g.Get())
+}
+
+-- refuse/assertok/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+type Getter interface{ Get() int }
+
+func main() {
+	g, ok := any(&q.Box[int]{V: 2}).(Getter)
+	if ok {
+		println(g.Get())
+	}
+}
+
+-- refuse/selected/main.lgo --
+package main
+
+import (
+	"comptime"
+
+	"example.com/ctrefuse/q"
+)
+
+func choose[T any]() interface{ Get() int } {
+	const if comptime.IsStruct[T]() {
+		return q.Box[T]{V: 3}
+	}
+	panic("unselected")
+}
+
+func main() {
+	println(choose[struct{}]().Get())
+}
+
+-- refuse/receiver-private/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+type Box[T any] struct{ n q.N }
+
+func (b Box[T]) relay() int { return b.n.Get[T]() }
+
+func main() { println(Box[int]{n: 3}.relay()) }
+
+-- refuse/receiver-exported/caller.lgo --
+package caller
+
+import "example.com/ctrefuse/q"
+
+type Box[T any] struct{ n q.N }
+
+func (b Box[T]) Relay() int { return b.n.Get[T]() }
+
+-- refuse/returned/caller.lgo --
+package caller
+
+import "example.com/ctrefuse/q"
+
+func Use[T any](b q.Box[T]) func() int { return b.Get }
+
+-- refuse/stored/main.lgo --
+package main
+
+import "example.com/ctrefuse/q"
+
+func main() {
+	b := any(q.Box[int]{V: 1})
+	g, ok := b.(interface{ Get() int })
+	if ok {
+		println(g.Get())
+	}
+}
+
+-- forward/forward.lgo --
+package forward
+
+import "example.com/ctrefuse/q"
+
+func Use[T any](n q.N) int {
+	return n.Get[T]()
+}
+
+func FromBox[T any](b q.Box[T]) int {
+	return b.Get()
+}
+
+func Via[T any](n q.N) int {
+	return relay[T](n)
+}
+
+func relay[T any](n q.N) int {
+	return n.Get[[]T]()
+}
+
+-- w/p/show.lgo --
+package p
+
+import "comptime"
+
+func (n N) Show[T any](s string) string {
+	const if comptime.IsStruct[T]() {
+		return "record " + s
+	}
+	return "plain " + s
+}
+
+-- w/sites/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/ctmethod/p"
+)
+
+type fields struct {
+	Record struct{}
+	Array  [2]byte
+}
+
+type getter interface{ Get() int }
+type ordinary int
+
+func (v ordinary) Get() int { return int(v) }
+
+func choose[T any]() getter {
+	const if comptime.IsStruct[T]() {
+		return p.Box[T]{V: 4}
+	}
+	return ordinary(8)
+}
+
+func call[T any](n p.N) int {
+	return n.Get[T]()
+}
+
+func main() {
+	n := p.N(1)
+	a := n.Bump[struct{}]()
+	z := (&n).Bump[struct{}]()
+	b := p.Box[struct{}]{V: 3}
+	fmt.Println("receivers", a, z, n, n.Take[int](1), (&n).Take[int](2), b.Get(), (&b).Get())
+	const for _, f := range comptime.Fields[fields]() {
+		fmt.Println(f.Name, n.Get[f.Type](), b.Get(), b.Pick[f.Type]())
+	}
+
+	i := 0
+	next := func() int {
+		i++
+		return i
+	}
+	text := n.Show[int]($"value {next()}:{next()}")
+	fmt.Println("text", text, i, (&n).Show[struct{}]($"taken {n.Take[int](4)}"))
+	fmt.Println("forward", call[struct{}](2), call[[2]byte](2))
+	fmt.Println("ordinary", choose[int]().Get(), any(ordinary(9)).(getter).Get())
+}
+
+-- legacy/plain.go --
+package p
+
+func Lookup(k int) int { return k * 10 }
+
+-- legacy/mapped.lgo --
+package p
+
+const M = map[int]int{1: 10, 2: 20, 3: 30, 4: 40, 5: 50, 6: 60, 7: 70, 8: 80, 9: 90}
+
+func Lookup(k int) int { return M[k] ?? -1 }
+
+-- legacy/use.lgo --
+package main
+
+import "example.com/legacy/p"
+
+func main() { println(p.Lookup(2)) }
+
+-- legacy/pretable.go --
+package main
+
+import (
+	"bytes"
+	"internal/pkgbits"
+	"os"
+)
+
+// Rebuild the export-only archive member with the pre-method private root.
+// DumpTo recomputes the element offsets and package fingerprint.
+func main() {
+	src, err := os.ReadFile("current.pkgdef")
+	if err != nil {
+		panic(err)
+	}
+	const start, end = "\n$$B\nu", "\n$$\n"
+	header, data, ok := bytes.Cut(src, []byte(start))
+	if !ok || !bytes.HasSuffix(data, []byte(end)) {
+		panic("missing unified export data")
+	}
+	pr := pkgbits.NewPkgDecoder("example.com/legacy/p", string(bytes.TrimSuffix(data, []byte(end))))
+	root := pr.NewDecoder(pkgbits.SectionMeta, pkgbits.PrivateRootIdx, pkgbits.SyncPrivate)
+	root.Bool()
+	for range root.Len() {
+		root.String()
+		root.String()
+		root.Reloc(pkgbits.SectionBody)
+	}
+	root.Sync(pkgbits.SyncEOF)
+	if root.Len() != 0 || root.Len() != 0 {
+		panic("unexpected comptime instances or graph")
+	}
+	for range root.Len() {
+		root.Reloc(pkgbits.SectionObj)
+		root.Bool()
+	}
+	for range root.Len() {
+		root.Reloc(pkgbits.SectionObj)
+	}
+	if !root.Bool() {
+		panic("missing const-map table")
+	}
+	root.Reloc(pkgbits.SectionMeta)
+
+	pw := pkgbits.NewPkgEncoder(root.Version(), -1)
+	for i := range pr.NumElems(pkgbits.SectionString) {
+		pw.StringIdx(pr.StringIdx(pkgbits.RelElemIdx(i)))
+	}
+	for k := pkgbits.SectionMeta; k <= pkgbits.SectionBody; k++ {
+		for i := range pr.NumElems(k) {
+			r := pr.NewDecoderRaw(k, pkgbits.RelElemIdx(i))
+			w := pw.NewEncoderRaw(k)
+			w.Relocs = r.Relocs
+			if _, err := w.Data.ReadFrom(&r.Data); err != nil {
+				panic(err)
+			}
+			if k == pkgbits.SectionMeta && w.Idx == pkgbits.PrivateRootIdx {
+				w.Data.Truncate(w.Data.Len() - root.Data.Len())
+			}
+			w.Flush()
+		}
+	}
+	var out bytes.Buffer
+	out.Write(header)
+	out.WriteString(start)
+	pw.DumpTo(&out)
+	out.WriteString(end)
+	if err := os.WriteFile("__.PKGDEF", out.Bytes(), 0o600); err != nil {
+		panic(err)
+	}
+}

@@ -360,7 +360,7 @@ func (check *Checker) logosOptSelect(x *operand, e *syntax.OptSelectExpr) exprKi
 		return expression
 	}
 	elem, _, _ := logosReadonlyBase(opt.Elem)
-	obj, _, _ := lookupFieldOrMethod(elem, rx.mode() == variable, check.pkg, e.Sel.Value, false)
+	obj, index, indirect := lookupFieldOrMethod(elem, rx.mode() == variable, check.pkg, e.Sel.Value, false)
 	if obj == nil {
 		if f := logosTupleField(elem, e.Sel.Value); f != nil {
 			obj = f
@@ -411,6 +411,9 @@ func (check *Checker) logosOptSelect(x *operand, e *syntax.OptSelectExpr) exprKi
 		s.recvold = s.recv
 		s.recv = nil
 		rt = &s
+		if selections := check.Selections; selections != nil {
+			selections[(*syntax.SelectorExpr)(e)] = &Selection{kind: MethodVal, recv: elem, obj: obj, index: index, indirect: indirect}
+		}
 	default:
 		check.errorf(e.Sel, MissingFieldOrMethod, "%s?.%s undefined (not a field or method)", logosNotAnOption, e.Sel.Value)
 		x.invalidate()
@@ -475,7 +478,8 @@ func (check *Checker) logosOptionalCall(x *operand, call *syntax.CallExpr) bool 
 	if !check.conf.Logos {
 		return false
 	}
-	if _, ok := syntax.Unparen(call.Fun).(*syntax.OptSelectExpr); !ok {
+	sel, optional := syntax.Unparen(call.Fun).(*syntax.OptSelectExpr)
+	if !optional {
 		if opt := logosAsOption(x.typ()); opt != nil {
 			if _, ok := Unalias(opt.Elem).(*Signature); ok {
 				check.errorf(syntax.Unparen(call.Fun), InvalidCall, "%s cannot call %s without proving != nil", logosNilDeref, x.typ())
@@ -490,7 +494,7 @@ func (check *Checker) logosOptionalCall(x *operand, call *syntax.CallExpr) bool 
 	if opt == nil {
 		return false
 	}
-	if fp, ok := syntax.Unparen(call.Fun).(*syntax.OptSelectExpr); ok && check.logosOptSelectDeferProj(fp) {
+	if check.logosOptSelectDeferProj(sel) {
 		x.mode_ = value
 		x.typ_ = &Option{Elem: logosComptimeAny}
 		x.expr = call
@@ -505,14 +509,29 @@ func (check *Checker) logosOptionalCall(x *operand, call *syntax.CallExpr) bool 
 		elem = base
 	}
 	sig, ok := Unalias(elem).(*Signature)
-	if !ok || sig.TypeParams().Len() > 0 {
+	if !ok {
 		return false
 	}
+	check.logosCtMarkDirectCall(call.Fun)
 	for _, arg := range call.ArgList {
 		check.logosChainNestedTry(arg)
 	}
 	args, atargs := check.genericExprList(call.ArgList)
-	rsig := check.arguments(call, sig, nil, nil, args, atargs)
+	checked := call
+	if sig.TypeParams().Len() != 0 {
+		direct := *call
+		direct.Fun = (*syntax.SelectorExpr)(sel)
+		checked = &direct
+	}
+	rsig := check.arguments(checked, sig, nil, nil, args, atargs)
+	if sig.TypeParams().Len() != 0 {
+		if rsig.TypeParams().Len() != 0 {
+			x.invalidate()
+			x.expr = call
+			return true
+		}
+		check.recordTypeAndValue(sel, value, logosWrapOne(rsig), nil)
+	}
 	switch rsig.results.Len() {
 	case 0:
 		x.mode_ = novalue

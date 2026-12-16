@@ -65,8 +65,12 @@ func ctEjectCalleeName(expr syntax.Expr, facts *types2.Info) *syntax.Name {
 }
 
 func (p *ctEjectPrinter) importAllowed(pkg *types2.Package) bool {
-	return ejectpath.Remap(p.consumer.Path()) != ejectpath.Remap(pkg.Path()) &&
-		ejectpath.ImportVisible(p.importPath, pkg.Path())
+	return ctImportAllowed(p.consumer, p.importPath, pkg)
+}
+
+func ctImportAllowed(consumer *types2.Package, from string, pkg *types2.Package) bool {
+	return ejectpath.Remap(consumer.Path()) != ejectpath.Remap(pkg.Path()) &&
+		ejectpath.ImportVisible(from, pkg.Path())
 }
 
 func (p *ctEjectPrinter) directReference(pkg *types2.Package, exported bool) bool {

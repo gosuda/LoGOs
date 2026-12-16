@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"go/constant"
 	"go/token"
-	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -68,6 +67,7 @@ type cfRegion struct {
 	end     int
 	line    int
 	owner   syntax.Pos
+	blocks  []*syntax.BlockStmt
 	splices []splice
 	host    *cfHost
 }
@@ -276,9 +276,6 @@ func (fl *fileLower) unrollConstFor(cf *syntax.ConstForStmt, info *types2.LogosC
 		text := fl.expandLevel(cf.Body, active, bodySrc, 0, &cfMapper{start: bodyOff}, run, fctx.iteration)
 		fctx.returnTail = info.ReturnIteration && fd.index+1 == len(info.Iterations)
 		stmts, region := fl.reparseTopCopy(text, cf, fctx)
-		fl.ejectCfElems(stmts)
-		pairs := fl.pairNestedSiteKeys(cf, info, fd.index, stmts)
-		fl.hoistNestedLocalTypes(cf, info, fd.index, stmts, pairs)
 		out = append(out, stmts...)
 		host.regions = append(host.regions, region)
 	}
@@ -290,59 +287,47 @@ func (fl *fileLower) unrollConstFor(cf *syntax.ConstForStmt, info *types2.LogosC
 // instance the drain recorded for the corresponding original site.
 type nestedSitePair struct {
 	orig, fresh *syntax.Name
+	info        *types2.Info
 	id          string
 }
 
-// pairNestedSiteKeys records writer site keys for the comptime sites in
-// a freshly unrolled const-for copy. The drain staged an instance for
-// each original site per iteration and recorded its key against the
-// original node; the copies are fresh nodes, so pair them with the
-// originals in unrolled order and copy the staged ids. In eject mode each
-// paired site is renamed to its printed instance in the ejected text.
-func (fl *fileLower) pairNestedSiteKeys(cf *syntax.ConstForStmt, info *types2.LogosConstFor, index int, stmts []syntax.Stmt) []nestedSitePair {
-	if fl.pkg.info.LogosCtImport == nil || index < 0 || index >= len(info.Iterations) || info.Iterations[index] == nil {
-		return nil
-	}
-	pairs := cfStagedSites(cf.Body, info.Iterations[index])
-	var fresh []*syntax.Name
-	for _, s := range stmts {
-		syntax.Inspect(s, func(n syntax.Node) bool {
-			name, ok := n.(*syntax.Name)
-			if !ok {
-				return true
-			}
-			_, inst := fl.pkg.info.Instances[name]
-			obj, _ := fl.pkg.info.Uses[name].(*types2.Func)
-			if inst && obj != nil && fl.cfIsGeneric(obj) {
-				fresh = append(fresh, name)
-			}
-			return true
-		})
-	}
-	if len(pairs) != len(fresh) {
-		if base.Errors() == 0 {
-			base.Fatalf("logos: const for at %s unrolls %d comptime sites for %d staged instances", cf.Pos().String(), len(fresh), len(pairs))
-		}
-		return nil
-	}
+// Match copied callee tokens to the sites the checker staged. A method on
+// Box[T] need not have any method type arguments or an Instances entry.
+// Nested iterations repeat a token, so consume its keys in expansion order.
+func (fl *fileLower) pairNestedSiteKeys(cf *syntax.ConstForStmt, iter *types2.Info, stmts []syntax.Stmt, source func(syntax.Pos) syntax.Pos) []nestedSitePair {
+	pairs := cfStagedSites(cf.Body, iter)
 	if len(pairs) == 0 {
+		return nil
+	}
+	next := 0
+	match := func(n syntax.Node) bool {
+		if next == len(pairs) {
+			return false
+		}
+		name, ok := n.(*syntax.Name)
+		if !ok || name.Value != pairs[next].orig.Value {
+			return true
+		}
+		if pos := source(name.Pos()); pos.IsKnown() && fl.off(pos) == fl.off(pairs[next].orig.Pos()) {
+			pairs[next].fresh = name
+			next++
+		}
+		return true
+	}
+	for _, s := range stmts {
+		syntax.Inspect(s, match)
+	}
+	if next != len(pairs) {
+		if base.Errors() == 0 {
+			base.Fatalf("logos: const for at %s unrolls %d comptime sites for %d staged instances", cf.Pos().String(), next, len(pairs))
+		}
 		return nil
 	}
 	if fl.pkg.info.LogosCtSiteKeys == nil {
 		fl.pkg.info.LogosCtSiteKeys = make(map[*syntax.Name]string)
 	}
-	for i := range pairs {
-		pairs[i].fresh = fresh[i]
-		fl.pkg.info.LogosCtSiteKeys[fresh[i]] = pairs[i].id
-	}
-	if base.LogosEject != "" {
-		parents := make(map[syntax.Node]syntax.Node)
-		for _, s := range stmts {
-			maps.Copy(parents, cfParents(s))
-		}
-		for _, p := range pairs {
-			fl.ejectCtSite(p.fresh, parents)
-		}
+	for _, p := range pairs {
+		fl.pkg.info.LogosCtSiteKeys[p.fresh] = p.id
 	}
 	return pairs
 }
@@ -358,6 +343,11 @@ func cfStagedSites(body syntax.Node, info *types2.Info) []nestedSitePair {
 			return false
 		}
 		switch n := n.(type) {
+		case *syntax.ConstIfStmt:
+			if live, _ := cfLiveBranch(n, info); live != nil {
+				out = append(out, cfStagedSites(live, info)...)
+			}
+			return false
 		case *syntax.ConstForStmt:
 			if loop := info.LogosConstFor[n]; loop != nil && loop.Struct != nil {
 				for _, fd := range cfFieldsOf(loop) {
@@ -367,7 +357,7 @@ func cfStagedSites(body syntax.Node, info *types2.Info) []nestedSitePair {
 			return false
 		case *syntax.Name:
 			if id := info.LogosCtSiteKeys[n]; id != "" {
-				out = append(out, nestedSitePair{orig: n, id: id})
+				out = append(out, nestedSitePair{orig: n, info: info, id: id})
 			}
 		}
 		return true
@@ -393,50 +383,57 @@ func cfDirectLocalType(t types2.Type) (*types2.TypeName, bool) {
 	return obj, true
 }
 
+// The selected method's signature carries the instantiated receiver,
+// including imported and promoted receivers. Instances records only the
+// method's own (explicit or inferred) type arguments.
+func cfSiteRecvArgs(info *types2.Info, name *syntax.Name) *types2.TypeList {
+	fn, ok := info.Uses[name].(*types2.Func)
+	if !ok || fn.Signature().Recv() == nil {
+		return nil
+	}
+	t := types2.Unalias(fn.Signature().Recv().Type())
+	if ptr, ok := t.(*types2.Pointer); ok {
+		t = types2.Unalias(ptr.Elem())
+	}
+	if named, ok := t.(*types2.Named); ok {
+		return named.TypeArgs()
+	}
+	return nil
+}
+
 // hoistNestedLocalTypes moves function-local type declarations referenced
 // by transferred nested comptime calls out of unrolled const-for copies
 // to package level with fresh names, so staged owner-package instances
 // can name them. Only direct local type arguments with in-copy
 // declarations and fully covered references are moved; anything else is
 // left in place for the finish check to report.
-func (fl *fileLower) hoistNestedLocalTypes(cf *syntax.ConstForStmt, info *types2.LogosConstFor, index int, stmts []syntax.Stmt, pairs []nestedSitePair) {
+func (fl *fileLower) hoistNestedLocalTypes(stmts []syntax.Stmt, pairs []nestedSitePair) {
 	if len(pairs) == 0 {
 		return
 	}
-	if index < 0 || index >= len(info.Iterations) {
-		return
-	}
-	iter := info.Iterations[index]
-	if iter == nil {
-		return
-	}
-	// Link fresh local type arguments back to the original
-	// iteration-local types, positionally per call.
 	type link struct {
 		fresh, orig *types2.TypeName
 		id          string
 	}
 	var links []link
 	seen := make(map[*types2.TypeName]bool)
-	for _, p := range pairs {
-		oinst, ok1 := iter.Instances[p.orig]
-		finst, ok2 := fl.pkg.info.Instances[p.fresh]
-		if !ok1 || !ok2 {
-			continue
+	linkArgs := func(ot, ft *types2.TypeList, id string) {
+		if ot.Len() != ft.Len() {
+			return
 		}
-		ot, ft := typeArgsOf(oinst.TypeArgs), typeArgsOf(finst.TypeArgs)
-		if len(ot) != len(ft) {
-			continue
-		}
-		for i := range ot {
-			oo, ook := cfDirectLocalType(ot[i])
-			fo, fok := cfDirectLocalType(ft[i])
+		for i := range ot.Len() {
+			oo, ook := cfDirectLocalType(ot.At(i))
+			fo, fok := cfDirectLocalType(ft.At(i))
 			if !ook || !fok || seen[fo] {
 				continue
 			}
 			seen[fo] = true
-			links = append(links, link{fresh: fo, orig: oo, id: p.id})
+			links = append(links, link{fresh: fo, orig: oo, id: id})
 		}
+	}
+	for _, p := range pairs {
+		linkArgs(cfSiteRecvArgs(p.info, p.orig), cfSiteRecvArgs(fl.pkg.info, p.fresh), p.id)
+		linkArgs(p.info.Instances[p.orig].TypeArgs, fl.pkg.info.Instances[p.fresh].TypeArgs, p.id)
 	}
 	if len(links) == 0 {
 		return
@@ -684,8 +681,17 @@ func (fl *fileLower) reparseTopCopy(text otext, cf *syntax.ConstForStmt, fctx cf
 		roots = append(roots, s)
 	}
 	region := fl.adoptRegion(text, cf.Pos(), fbase, 3, roots)
-	fl.miniCheckCopies(blocks, cf, fctx, fl.copySource(region, text.chunks))
-	return fn.Body.List, region
+	source := fl.copySource(region, text.chunks)
+	fl.miniCheckCopies(blocks, cf, fctx, source)
+	region.blocks = blocks
+	stmts := fn.Body.List
+	fl.ejectCfElems(stmts)
+	pairs := fl.pairNestedSiteKeys(cf, fctx.iteration, stmts, source)
+	if base.LogosEject != "" && len(pairs) != 0 {
+		fl.ejectCtSitesIn(fn.Body)
+	}
+	fl.hoistNestedLocalTypes(stmts, pairs)
+	return stmts, region
 }
 
 // miniCheckCopies types the copies of one const for under the scope and
@@ -726,12 +732,10 @@ func (fl *fileLower) copySource(region *cfRegion, chunks []chunk) func(syntax.Po
 		if off < region.start || off >= region.end {
 			return p
 		}
-		off -= region.start
-		i := sort.Search(len(chunks), func(i int) bool { return chunks[i].out+chunks[i].n > off })
-		if i == len(chunks) || chunks[i].out > off {
+		src, ok := placementAt(chunks, off-region.start)
+		if !ok {
 			return syntax.Pos{}
 		}
-		src := chunks[i].place + off - chunks[i].out
 		line := sort.SearchInts(fl.start, src+1) - 1
 		return syntax.MakePos(fl.base, uint(line+1), uint(src-fl.start[line]+1))
 	}
@@ -743,14 +747,18 @@ func (fl *fileLower) copySource(region *cfRegion, chunks []chunk) func(syntax.Po
 // binds as well when the file does not bind that name itself.
 func (fl *fileLower) cfAliases() map[*types2.Package]string {
 	out := make(map[*types2.Package]string)
+	fs := fl.pkg.info.Scopes[fl.file]
 	if reg := fl.getGenImports(); reg != nil {
 		for path, q := range reg.qual {
+			if fs != nil && fs.Lookup(q) != nil {
+				continue
+			}
 			if pkg := reg.pkgs[path]; pkg != nil && q != "" {
 				out[pkg] = q
 			}
 		}
 	}
-	if fs := fl.pkg.info.Scopes[fl.file]; fs != nil && fs.Lookup("comptime") == nil && fl.pkg.tpkg.Scope().Lookup("comptime") == nil {
+	if fs != nil && fs.Lookup("comptime") == nil && fl.pkg.tpkg.Scope().Lookup("comptime") == nil {
 		out[types2.LogosComptimePackage()] = "comptime"
 	}
 	return out

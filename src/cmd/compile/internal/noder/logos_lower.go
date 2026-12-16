@@ -161,6 +161,15 @@ func logosWriteCheckedFacts(pkg *types2.Package, info *types2.Info, files []*syn
 	facts.SetCurrent(f)
 }
 
+func logosRecordCtMethodTable() {
+	f := facts.Current()
+	if f == nil {
+		f = &facts.Facts{GoPackage: !base.Logos}
+		facts.SetCurrent(f)
+	}
+	f.CtMethodTable = true
+}
+
 func logosPublishConstViewDecls(decls []syntax.Pos) {
 	seen := make(map[cvDeclKey]bool, len(decls))
 	for _, pos := range decls {

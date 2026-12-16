@@ -198,8 +198,9 @@ type Checker struct {
 	logosComptimeCallee map[*syntax.SelectorExpr]bool
 	logosPred           logosPredState // logos M7-S3 hook: `const if` condition context for comptime predicates.
 	logosDeclInfo       *Info
-	logosCtDeclCheck    bool                 // logos comptime instantiation: true while a comptime generic declaration itself is being checked.
-	logosCtTParamDecl   bool                 // logos comptime instantiation: true while any generic declaration is being checked.
+	logosCtDeclCheck    bool // logos comptime instantiation: true while a comptime generic declaration itself is being checked.
+	logosCtTParamDecl   bool // logos comptime instantiation: true while any generic declaration is being checked.
+	logosCtForwarding   bool
 	logosTypeOfDeferred map[syntax.Expr]bool // logos comptime instantiation: TypeOf calls whose argument is still a type parameter.
 	logosCtSubst        map[*TypeParam]Type  // logos comptime instantiation: substitution for the running analysis.
 	logosCtFuncDecl     *syntax.FuncDecl     // logos comptime instantiation: cloned declaration of the running instance check, for Error liveness.
@@ -210,6 +211,7 @@ type Checker struct {
 	logosCtKeys         []string           // logos comptime instantiation: instance key per active analysis frame; visit pops each key when its instance completes.
 	logosCtCharge       map[string]int     // logos comptime instantiation: completed instances map to their own charge plus their maximum descendant chain, so cache hits validate the same budget.
 	logosCtIfaceSites   []logosCtIfaceSite // logos comptime instantiation: interface formations to recheck in drain when generics are known.
+	logosCtAssertions   logosCtAssertionChecks
 	logosCtLocalDefs    map[*syntax.Name]*TypeName
 	logosTypeOfFact     map[syntax.Expr]Type     // logos comptime instantiation: concrete types of comptime.TypeOf calls.
 	methods             map[*TypeName][]*Func    // maps package scope type names to associated non-blank (non-interface) methods
@@ -533,11 +535,11 @@ func (check *Checker) checkFiles(files []*syntax.File) {
 	print("== recordUntyped ==")
 	check.recordUntyped()
 
-	check.logosCtExportedForwarders() // logos T-205 hook: an exported forwarding function is a compile-time error.
+	forwards := check.logosCtForwarders()
 
 	if check.firstErr == nil {
 		check.monomorph()
-		check.logosCtDrain()
+		check.logosCtDrain(forwards)
 	} else {
 		// Upstream disables cycle reports once prior errors exist;
 		// still collect the boundary silently so Logos proofs terminate.

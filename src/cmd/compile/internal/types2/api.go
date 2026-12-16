@@ -387,6 +387,9 @@ type Info struct {
 	LogosTagGet                map[*syntax.CallExpr]LogosTagGet
 	LogosCtInst                map[string]*LogosCtInst
 	LogosCtPrepared            map[*Func]*LogosCtInst
+	LogosCtEjectParams         map[*syntax.FuncDecl][]*syntax.Field
+	LogosCtEjectArgs           map[*syntax.Name][]Type
+	LogosCtBuiltinTypes        map[syntax.Expr]Type
 	LogosCtImports             []string
 	LogosCtSilentError         map[*syntax.CallExpr]bool // logos M7-S3 hook: comptime.Error calls an instance check silenced after a terminating const switch, for lowering to erase.
 	LogosCtFinish              func(*Package, *Info, *Config)
@@ -395,6 +398,7 @@ type Info struct {
 	LogosCtGraph               map[string][]string     // semantic instance ID to forwarding targets in checked edge order
 	LogosCtSiteKeys            map[*syntax.Name]string // exact semantic instance requested at a checked use
 	LogosCtDirectCalls         map[*syntax.Name]bool   // selectors that directly call a comptime generic method; exempt from method-value rejection
+	LogosCtInitWitnesses       map[*Var][]*Var
 	LogosCtExportNamedDefaults LogosCtNamedDefaults
 	LogosCtImportNamedDefaults func(*Named) LogosCtNamedTypeDefaults
 	LogosCtExportConstMaps     map[string]LogosCtConstMapExport

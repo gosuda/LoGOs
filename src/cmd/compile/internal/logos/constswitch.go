@@ -544,6 +544,7 @@ func (c *cswLower) hostBodyText(syn *syntax.ConstSwitchCase) otext {
 		return text
 	}
 	text := c.fl.textOf(span{c.fl.off(syn.Colon) + 1, c.armEnd(syn)})
+	text = c.fl.settleMarks(text)
 	c.hostTexts[syn] = text
 	return text
 }

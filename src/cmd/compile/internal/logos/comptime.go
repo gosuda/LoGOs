@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"go/constant"
@@ -61,23 +62,15 @@ func newCfExpander(shared *packageLower, files []*syntax.File, src map[*syntax.F
 		pkgs:   make(map[string]*types2.Package),
 	}
 	shared.ctExp = exp
-	var lowers []*fileLower
 	for _, file := range files {
 		if _, ok := src[file]; !ok {
 			continue
 		}
 		fl := &fileLower{pkg: shared, file: file}
 		exp.cfRegisterDefs(fl.cfCollectGenerics())
-		lowers = append(lowers, fl)
 	}
-	for found := true; found; {
-		found = false
-		for _, fl := range lowers {
-			if defs := fl.cfCollectForwarders(); len(defs) != 0 {
-				exp.cfRegisterDefs(defs)
-				found = true
-			}
-		}
+	if base.LogosEjectVerify {
+		shared.checkEjectPromotions()
 	}
 }
 
@@ -95,76 +88,20 @@ func (fl *fileLower) cfCollectGenerics() []*cfGenericDef {
 	var out []*cfGenericDef
 	for _, decl := range fl.file.DeclList {
 		fn, ok := decl.(*syntax.FuncDecl)
-		if !ok || fn.Body == nil || !types2.LogosUsesComptime(fn, fl.pkg.info.Scopes[fl.file]) {
-			continue
-		}
-		// A plain function needs type parameters to be generic. A
-		// method is generic when it declares its own type parameters
-		// or its receiver instantiates a generic type; either shape
-		// is admitted by the types2 drain, so both retire here.
-		if len(fn.TParamList) == 0 && (fn.Recv == nil || !ctRecvGeneric(fn.Recv)) {
-			continue
-		}
-		var obj *types2.Func
-		if o, ok := fl.pkg.info.Defs[fn.Name]; ok {
-			obj, _ = o.(*types2.Func)
-		}
-		out = append(out, &cfGenericDef{decl: fn, obj: obj, file: fl.file})
-	}
-	return out
-}
-
-// ctRecvGeneric reports whether a method receiver instantiates a generic
-// type: after stripping parentheses and one pointer indirection the type
-// is an index expression (Box[T] or Box[T, U]).
-func ctRecvGeneric(recv *syntax.Field) bool {
-	if recv == nil {
-		return false
-	}
-	t := syntax.Unparen(recv.Type)
-	if op, ok := t.(*syntax.Operation); ok && op.Op == syntax.Mul && op.Y == nil {
-		t = syntax.Unparen(op.X)
-	}
-	_, ok := t.(*syntax.IndexExpr)
-	return ok
-}
-
-func (fl *fileLower) cfCollectForwarders() []*cfGenericDef {
-	var out []*cfGenericDef
-	for _, decl := range fl.file.DeclList {
-		fn, ok := decl.(*syntax.FuncDecl)
-		if !ok || fn.Recv != nil || fn.Body == nil || len(fn.TParamList) == 0 {
-			continue
-		}
-		if _, known := fl.pkg.ctExp.byDecl[fn]; known {
+		if !ok || fn.Body == nil {
 			continue
 		}
 		obj, _ := fl.pkg.info.Defs[fn.Name].(*types2.Func)
-		if obj != nil && fl.cfForwards(fn.Body) {
-			out = append(out, &cfGenericDef{decl: fn, obj: obj, file: fl.file, forward: true})
+		if obj == nil || obj.Signature().TypeParams().Len()+obj.Signature().RecvTypeParams().Len() == 0 {
+			continue
 		}
+		forward := !types2.LogosUsesComptime(fn, fl.pkg.info.Scopes[fl.file])
+		if forward && (fn.Recv != nil || fl.pkg.info.LogosCtGenerics[obj].Decl == nil) {
+			continue
+		}
+		out = append(out, &cfGenericDef{decl: fn, obj: obj, file: fl.file, forward: forward})
 	}
 	return out
-}
-
-func (fl *fileLower) cfForwards(body *syntax.BlockStmt) bool {
-	found := false
-	syntax.Inspect(body, func(n syntax.Node) bool {
-		if found {
-			return false
-		}
-		name, ok := n.(*syntax.Name)
-		if !ok {
-			return true
-		}
-		inst, ok := fl.pkg.info.Instances[name]
-		obj, isFunc := fl.pkg.info.Uses[name].(*types2.Func)
-		found = ok && isFunc && fl.cfIsGeneric(obj) && slices.ContainsFunc(typeArgsOf(inst.TypeArgs), func(t types2.Type) bool {
-			return types2.LogosCtForwardedParam(t) != nil
-		})
-		return true
-	})
-	return found
 }
 
 func (fl *fileLower) cfFuncStart(off int) int {
@@ -201,6 +138,8 @@ func (fl *fileLower) endComptime() {
 		fl.cfDemoteErasedImports()
 	}
 }
+
+var ctEjectRetained map[*syntax.ImportDecl]*types2.PkgName
 
 func (fl *fileLower) cfDemoteErasedImports() {
 	used := fl.cfNamesInUse(nil)
@@ -241,19 +180,17 @@ func (fl *fileLower) cfDemoteErasedImports() {
 				continue
 			}
 		}
-		fl.cfDemoteImport(imp, path)
+		fl.cfDemoteImport(imp)
 	}
 }
 
-func (fl *fileLower) cfDemoteImport(imp *syntax.ImportDecl, path string) {
-	if _, ejectUsed := ownedEjectImports[fl.file][path]; !ejectUsed {
-		fl.cfBlankImportText(imp)
-	}
+func (fl *fileLower) cfDemoteImport(imp *syntax.ImportDecl) {
+	fl.ejectBlankImport(imp)
 	imp.LocalPkgName = nameOf(imp.Path.Pos(), "_")
 	fl.changed = true
 }
 
-func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
+func (fl *fileLower) cfDemoteImportsUnusedByGenerated() map[string]bool {
 	used := fl.cfNamesInUse(nil)
 	witnessUsed := fl.cfWitnessNames()
 	for _, imp := range fl.importsPendingGeneratedUse {
@@ -261,8 +198,7 @@ func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 		if !ok || used[local] || witnessUsed[local] {
 			continue
 		}
-		path, _ := strconv.Unquote(imp.Path.Value)
-		fl.cfDemoteImport(imp, path)
+		fl.cfDemoteImport(imp)
 	}
 	fl.importsPendingGeneratedUse = nil
 	ejectOnly := make(map[syntax.Decl]bool)
@@ -275,9 +211,14 @@ func (fl *fileLower) cfDemoteImportsUnusedByGenerated() {
 		fl.file.DeclList = slices.DeleteFunc(fl.file.DeclList, func(d syntax.Decl) bool { return ejectOnly[d] })
 	}
 	fl.genImportsPendingNativeUse = nil
+	return used
 }
 
 func (fl *fileLower) cfNamesInUse(skip map[syntax.Node]bool) map[string]bool {
+	return cfFileNamesInUse(fl.file, fl.pkg.info.Uses, skip)
+}
+
+func cfFileNamesInUse(file *syntax.File, bindings map[*syntax.Name]types2.Object, skip map[syntax.Node]bool) map[string]bool {
 	used := make(map[string]bool)
 	var visit func(syntax.Node) bool
 	visit = func(n syntax.Node) bool {
@@ -294,11 +235,8 @@ func (fl *fileLower) cfNamesInUse(skip map[syntax.Node]bool) map[string]bool {
 			// the import alive. An unresolvable name (generated code)
 			// keeps the import.
 			if x, ok := n.X.(*syntax.Name); ok {
-				if obj, found := fl.pkg.info.Uses[x]; found {
-					if pn, ok := obj.(*types2.PkgName); ok {
-						used[pn.Name()] = true
-					}
-				} else {
+				obj, found := bindings[x]
+				if _, pkg := obj.(*types2.PkgName); !found || pkg {
 					used[x.Value] = true
 				}
 			}
@@ -307,7 +245,7 @@ func (fl *fileLower) cfNamesInUse(skip map[syntax.Node]bool) map[string]bool {
 		}
 		return true
 	}
-	syntax.Inspect(fl.file, visit)
+	syntax.Inspect(file, visit)
 	return used
 }
 
@@ -366,25 +304,6 @@ func (fl *fileLower) cfBlankImportText(imp *syntax.ImportDecl) {
 		start := fl.off(imp.Path.Pos())
 		fl.add(start, start, "_ ")
 	}
-}
-
-func typeArgsOf(l *types2.TypeList) []types2.Type {
-	out := make([]types2.Type, l.Len())
-	for i := range l.Len() {
-		out[i] = l.At(i)
-	}
-	return out
-}
-
-func (fl *fileLower) cfIsGeneric(obj *types2.Func) bool {
-	if _, ok := fl.pkg.ctExp.byObj[obj]; ok {
-		return true
-	}
-	if obj.Pkg() == nil || obj.Pkg() == fl.pkg.tpkg || fl.pkg.info.LogosCtImport == nil {
-		return false
-	}
-	generic, ok := fl.pkg.info.LogosCtImport(obj.Origin())
-	return ok && generic.Decl != nil && types2.LogosUsesComptime(generic.Decl, generic.Scope)
 }
 
 func (fl *fileLower) cfRuntimeBindings() types2.LogosTypeBindings {
@@ -448,53 +367,56 @@ func (fl *fileLower) cfKnownPackage(path string) *types2.Package {
 	return nil
 }
 
-// cfRetireDef keeps a comptime generic out of native code and out of
-// ejected text. Ejected text keeps an exported generic as a stub, or with
-// its run-time body when cfRuntimeBody allows one, and drops an unexported
-// one; a forwarding function keeps its body natively.
 func (fl *fileLower) cfRetireDef(def *cfGenericDef) {
 	fn := def.decl
 	call := "panic(" + strconv.Quote("logos: comptime generic "+fn.Name.Value+" runs only through LoGOs instantiation") + ")"
 	runtime := base.LogosEject != "" && !def.forward && def.obj != nil && def.obj.Exported() && fn.Recv == nil && fl.cfRuntimeBody(fn)
+	if runtime && base.LogosEjectVerify {
+		s := ctReceiverSurvey{pkg: fl.pkg}
+		s.inspect(fl.pkg.info, fn.Body)
+		s.report()
+	}
 	if !def.forward {
 		fn.Body.List = fl.reparseStmts(call, fn.Pos())
 	}
-	if fn.Recv != nil && len(fn.TParamList) != 0 && base.LogosEject != "" {
-		// A generic method has no upstream spelling: drop it from
-		// ejected text. Instances print separately and method call
-		// sites are renamed to them.
-		s := fl.cfDeclSpan(fn)
-		fl.add(s.start, s.end, "")
-		fl.ejectRetired = append(fl.ejectRetired, fn)
-		if fl.ejectSites == nil {
-			fl.ejectSites = make(map[syntax.Node]bool)
-		}
-		fl.ejectSites[fn] = true
-		fl.changed = true
-		return
-	}
 	switch {
-	case base.LogosEject != "" && (def.obj == nil || !def.obj.Exported()):
-		s := fl.cfDeclSpan(fn)
-		fl.add(s.start, s.end, "")
-		fl.ejectRetired = append(fl.ejectRetired, fn)
-		if fl.ejectSites == nil {
-			fl.ejectSites = make(map[syntax.Node]bool)
-		}
-		fl.ejectSites[fn] = true
+	case base.LogosEject != "" && (fn.Recv != nil || def.obj == nil || !def.obj.Exported()):
+		fl.cfEraseDecl(fn)
+		fl.markEjectSite(fn)
 	case runtime:
 	case base.LogosEject != "" || !def.forward:
-		fl.add(fl.off(syntax.StartPos(fn.Body)), fl.off(syntax.EndPos(fn.Body))+1, "{\n\t"+call+"\n}")
+		body := span{fl.off(syntax.StartPos(fn.Body)), fl.off(syntax.EndPos(fn.Body)) + 1}
+		fl.addT(body.start, body.end, cat(gen("{\n"), leftoverComments(fl, body, nil), gen("\t"+call+"\n}")))
+		if base.LogosEject != "" && def.forward {
+			fl.markEjectSite(fn.Body)
+		}
 	default:
 		return
 	}
 	fl.changed = true
 }
 
-// cfDeclSpan is the source text of fn from its func keyword through its
-// closing brace.
-func (fl *fileLower) cfDeclSpan(fn *syntax.FuncDecl) span {
-	return span{fl.cfFuncStart(fl.off(syntax.StartPos(fn))), fl.off(syntax.EndPos(fn)) + 1}
+func (fl *fileLower) cfEraseDecl(fn *syntax.FuncDecl) {
+	start := fl.cfFuncStart(fl.off(syntax.StartPos(fn)))
+	end := fl.off(syntax.EndPos(fn)) + 1
+	fl.add(start, end, keepComments(fl.src, start, end, ""))
+	for i := end; i < len(fl.src); {
+		switch fl.src[i] {
+		case ' ', '\t', '\r':
+			i++
+		case '/':
+			next := commentEnd(fl.src, i)
+			if bytes.IndexByte(fl.src[i:next], '\n') >= 0 {
+				return
+			}
+			i = next
+		case ';':
+			fl.add(i, i+1, " ")
+			return
+		default:
+			return
+		}
+	}
 }
 
 // cfLayout is one comptime.SizeOf or comptime.AlignOf call of a comptime
@@ -518,23 +440,17 @@ type cfLayout struct {
 // no composite literal and no selector other than a package-qualified
 // name. Any other body keeps the panicking stub.
 func (fl *fileLower) cfRuntimeBody(fn *syntax.FuncDecl) bool {
-	imported := make(map[string]*types2.Package)
+	imported := make(map[string]*syntax.ImportDecl)
 	for _, decl := range fl.file.DeclList {
-		imp, ok := decl.(*syntax.ImportDecl)
-		if !ok {
-			continue
-		}
-		obj := fl.pkg.info.Implicits[imp]
-		if imp.LocalPkgName != nil {
-			obj = fl.pkg.info.Defs[imp.LocalPkgName]
-		}
-		if pn, ok := obj.(*types2.PkgName); ok && pn.Name() != "_" && pn.Name() != "." {
-			imported[pn.Name()] = pn.Imported()
+		if imp, ok := decl.(*syntax.ImportDecl); ok {
+			if pn := fl.pkg.info.PkgNameOf(imp); pn != nil && pn.Name() != "_" && pn.Name() != "." {
+				imported[pn.Name()] = imp
+			}
 		}
 	}
 	parents := cfParents(fn)
 	var calls []cfLayout
-	var paths []string
+	var retained []*syntax.ImportDecl
 	ok := true
 	syntax.Inspect(fn.Body, func(n syntax.Node) bool {
 		if !ok {
@@ -553,15 +469,19 @@ func (fl *fileLower) cfRuntimeBody(fn *syntax.FuncDecl) bool {
 				ok = false
 			}
 		case *syntax.SelectorExpr:
-			var pkg *types2.Package
-			if x, isName := n.X.(*syntax.Name); isName {
-				pkg = imported[x.Value]
+			x, isName := n.X.(*syntax.Name)
+			if !isName || imported[x.Value] == nil {
+				ok = false
+				return false
 			}
+			imp := imported[x.Value]
+			pn := fl.pkg.info.PkgNameOf(imp)
+			pkg := pn.Imported()
 			switch {
-			case pkg == nil:
+			case fl.pkg.info.Uses[x] != nil && fl.pkg.info.Uses[x] != pn:
 				ok = false
 			case pkg != types2.LogosComptimePackage():
-				paths = append(paths, pkg.Path())
+				retained = append(retained, imp)
 				if callee, isFunc := pkg.Scope().Lookup(n.Sel.Value).(*types2.Func); isFunc && fl.pkg.info.LogosCtImport != nil {
 					if _, comptime := fl.pkg.info.LogosCtImport(callee); comptime {
 						ok = false
@@ -585,8 +505,11 @@ func (fl *fileLower) cfRuntimeBody(fn *syntax.FuncDecl) bool {
 		end := fl.off(fl.file.PkgName.Pos()) + len(fl.file.PkgName.Value)
 		fl.add(end, end, "\n\nimport "+unsafeName+` "unsafe"`)
 	}
-	for _, path := range paths {
-		fl.ensureEjectImport(path, fn.Pos())
+	if len(retained) != 0 && ctEjectRetained == nil {
+		ctEjectRetained = make(map[*syntax.ImportDecl]*types2.PkgName)
+	}
+	for _, imp := range retained {
+		ctEjectRetained[imp] = fl.pkg.info.PkgNameOf(imp)
 	}
 	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
 	for _, l := range calls {
@@ -967,6 +890,10 @@ func (r *ctReducer) copyFacts(old, new syntax.Node, f *ctFrame) {
 			ctCopyFact(&dst.Selections, src.Selections, o, n)
 			ctCopyFact(&dst.LogosCtProperties, src.LogosCtProperties, o, n)
 		}
+	case *syntax.OptSelectExpr:
+		if n, ok := new.(*syntax.OptSelectExpr); ok {
+			ctCopyFact(&dst.Selections, src.Selections, (*syntax.SelectorExpr)(o), (*syntax.SelectorExpr)(n))
+		}
 	case *syntax.CallExpr:
 		if n, ok := new.(*syntax.CallExpr); ok {
 			ctCopyFact(&dst.LogosPanicCalls, src.LogosPanicCalls, o, n)
@@ -1227,8 +1154,19 @@ func (u ctPreparedUnit) readonly(info *types2.Info) ([]*types2.Var, error) {
 
 func (u ctPreparedUnit) checkInfo(conf *types2.Config) (*types2.Info, error) {
 	semantic := u.info
+	for _, args := range semantic.LogosCtEjectArgs {
+		for i, t := range args {
+			abi, err := u.context.abiType(t)
+			if err != nil {
+				return nil, err
+			}
+			args[i] = abi
+		}
+	}
 	info := &types2.Info{
 		StoreTypesInSyntax: true,
+		LogosCtEjectParams: semantic.LogosCtEjectParams,
+		LogosCtEjectArgs:   semantic.LogosCtEjectArgs,
 		Defs:               make(map[*syntax.Name]types2.Object),
 		Uses:               make(map[*syntax.Name]types2.Object),
 		Instances:          make(map[*syntax.Name]types2.Instance),
@@ -1443,35 +1381,6 @@ func rewriteMethodCall(info *types2.Info, call *syntax.CallExpr, byID map[string
 		return nil, ""
 	}
 	id := info.LogosCtSiteKeys[sel.Sel]
-	if id == "" {
-		if fn, ok := info.Uses[sel.Sel].(*types2.Func); ok && fn.Signature().Recv() != nil {
-			if recvTyp := info.TypeOf(syntax.Unparen(sel.X)); recvTyp != nil {
-				recvTyp = types2.LogosCtNormalizedRecv(call.Pos(), fn.Origin(), recvTyp)
-				var targs []types2.Type
-				targs = append(targs, recvTyp)
-				if nparams := fn.Signature().TypeParams().Len(); nparams != 0 {
-					if inst, found := info.Instances[sel.Sel]; found && nparams == inst.TypeArgs.Len() {
-						targs = append(targs, typeArgsOf(inst.TypeArgs)...)
-					} else {
-						targs = nil
-					}
-				}
-				if targs != nil {
-					if key := types2.LogosCtKey(fn.Origin(), targs); key != "" {
-						for candID, tgt := range byID {
-							if types2.LogosCtKey(tgt.fn.Origin(), tgt.rec.Targs) == key {
-								id = candID
-								break
-							}
-						}
-					}
-				}
-			}
-		}
-		if id == "" {
-			return nil, ""
-		}
-	}
 	target, ok := byID[id]
 	if !ok {
 		return nil, ""
@@ -1570,35 +1479,20 @@ func rewriteMethodCall(info *types2.Info, call *syntax.CallExpr, byID map[string
 // selection's embedding path. It returns the projected expression and
 // its type, or the original pair when the call is not promoted.
 func ctPromotedProject(recvExpr syntax.Expr, recvTyp types2.Type, sel *syntax.SelectorExpr, info *types2.Info, origin *types2.Func) (syntax.Expr, types2.Type) {
-	s, ok := info.Selections[sel]
-	if !ok || s == nil || len(s.Index()) < 2 || recvTyp == nil {
-		return recvExpr, recvTyp
-	}
-	if _, _, ok := types2.LogosCtPromotedRecv(recvTyp, s, origin); !ok {
+	fields, _, ok := ctGroupRecvFields(recvTyp, sel, info, origin)
+	if !ok {
 		return recvExpr, recvTyp
 	}
 	curTyp := recvTyp
 	proj := syntax.Unparen(recvExpr)
-	for _, fi := range s.Index()[:len(s.Index())-1] {
-		curUn := types2.Unalias(curTyp)
-		if ptr, ok := curUn.(*types2.Pointer); ok {
-			curUn = types2.Unalias(ptr.Elem())
-		}
-		if named, ok := curUn.(*types2.Named); ok {
-			curUn = named.Underlying()
-		}
-		st, ok := curUn.(*types2.Struct)
-		if !ok || fi < 0 || fi >= st.NumFields() {
-			return recvExpr, recvTyp
-		}
-		fld := st.Field(fi)
+	for _, fld := range fields {
 		name := nameOf(sel.Sel.Pos(), fld.Name())
 		selNew := &syntax.SelectorExpr{X: proj, Sel: name}
 		at(selNew, proj.Pos())
 		tvFld := syntax.TypeAndValue{Type: fld.Type()}
 		tvFld.SetIsValue()
 		selNew.SetTypeInfo(tvFld)
-		if fsel, ok := types2.LookupSelection(curTyp, true, origin.Pkg(), fld.Name()); ok {
+		if fsel, ok := types2.LookupSelection(curTyp, true, fld.Pkg(), fld.Name()); ok {
 			info.Selections[selNew] = &fsel
 			info.Uses[name] = fsel.Obj()
 		}
@@ -1709,7 +1603,7 @@ func (inst ctPreparedInstance) ownerScope(info *types2.Info) (*types2.Scope, err
 		if !ok {
 			return nil, fmt.Errorf("missing canonical comptime receiver %s for %s", recvBase, inst.record.Origin)
 		}
-		canonical, _, _ := types2.LookupFieldOrMethod(typeName.Type(), false, owner, origin.Name())
+		canonical, _, _ := types2.LookupFieldOrMethod(typeName.Type(), true, owner, origin.Name())
 		fn, ok := canonical.(*types2.Func)
 		if !ok {
 			return nil, fmt.Errorf("missing canonical comptime origin %s", inst.record.Origin)

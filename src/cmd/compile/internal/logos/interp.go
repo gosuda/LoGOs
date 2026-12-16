@@ -94,8 +94,8 @@ func (fl *fileLower) interpDeferred(n syntax.Node) bool {
 		if fl.pkg.ctExp == nil {
 			return false
 		}
-		_, isDef := fl.pkg.ctExp.byDecl[n]
-		return isDef
+		template := fl.pkg.ctExp.byDecl[n]
+		return template != nil && !template.forward
 	case syntax.Stmt:
 		return fl.pkg.info.LogosConstIfDead[n]
 	}
@@ -128,7 +128,7 @@ func (fl *fileLower) lowerInterp() {
 		needConv = needConv || need
 	}
 	fl.flushInnerFirst()
-	fl.flushInterpImports(needConv, fl.interpNeedUnsafe)
+	fl.needRT = fl.needRT || needConv
 }
 
 func replaceFieldExprs(n syntax.Node, interfaceField func(reflect.Type) bool, repl func(syntax.Expr) syntax.Expr) {
@@ -452,36 +452,16 @@ func (fl *fileLower) interpOperandText(open, close syntax.Pos) otext {
 	return text.slice(1, len(text.s)-1)
 }
 
-func (fl *fileLower) flushInterpImports(needConv, needUnsafe bool) {
-	if !needConv && !needUnsafe {
-		return
-	}
-	pos := fl.file.Pos()
-	var decls []syntax.Decl
-	var text string
-	if needConv && !fl.rtDeclEmitted {
-		decls = append(decls, rtImport(pos))
-		if !fl.needRTText {
-			text += "\n\nimport " + rtAlias + " " + fmt.Sprintf("%q", rtImportPath)
-		}
-		fl.needRT = true
-	}
-	if needUnsafe {
-		decls = append(decls, at(&syntax.ImportDecl{
-			LocalPkgName: nameOf(pos, interpUnsafePkg),
-			Path:         litOf(pos, `"unsafe"`, syntax.StringLit),
-		}, pos))
-		text += "\nimport " + interpUnsafePkg + ` "unsafe"`
-	}
-	if fl.interpNeedFmt {
-		decls = append(decls, at(&syntax.ImportDecl{
-			LocalPkgName: nameOf(pos, interpFmtPkg),
-			Path:         litOf(pos, `"fmt"`, syntax.StringLit),
-		}, pos))
-		text += "\nimport " + interpFmtPkg + ` "fmt"`
-	}
-	fl.file.DeclList = append(decls, fl.file.DeclList...)
-	name := fl.file.PkgName.Value
-	nameOff := fl.off(fl.file.PkgName.Pos())
-	fl.add(nameOff, nameOff+len(name), name+text)
+func interpUnsafeImport(pos syntax.Pos) *syntax.ImportDecl {
+	return at(&syntax.ImportDecl{
+		LocalPkgName: nameOf(pos, interpUnsafePkg),
+		Path:         litOf(pos, `"unsafe"`, syntax.StringLit),
+	}, pos)
+}
+
+func interpFmtImport(pos syntax.Pos) *syntax.ImportDecl {
+	return at(&syntax.ImportDecl{
+		LocalPkgName: nameOf(pos, interpFmtPkg),
+		Path:         litOf(pos, `"fmt"`, syntax.StringLit),
+	}, pos)
 }

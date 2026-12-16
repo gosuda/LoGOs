@@ -37,11 +37,14 @@ func (check *Checker) logosCtAnalyze(pos syntax.Pos, expr syntax.Expr, xlist []s
 }
 
 func (check *Checker) logosCtImplicitTargs(pos syntax.Pos, expr syntax.Expr, xlist []syntax.Expr, targs []Type) bool {
-	if !check.conf.Logos || len(xlist) >= len(targs) || check.logosCtSubst == nil && check.logosFieldBind == nil {
+	if !check.conf.Logos || check.logosCtForwarding || len(xlist) >= len(targs) || check.logosCtSubst == nil && check.logosFieldBind == nil {
 		return false
 	}
 	fn := check.logosCallee(expr)
 	if fn == nil || !check.logosIsComptimeGeneric(fn) {
+		return false
+	}
+	if sel := logosCtCallSelector(expr); sel != nil && fn.Signature().Recv() != nil && !check.LogosCtDirectCalls[sel.Sel] {
 		return false
 	}
 	at := pos
@@ -62,6 +65,8 @@ func (check *Checker) logosCallee(expr syntax.Expr) *Func {
 	case *syntax.Name:
 		name = e
 	case *syntax.SelectorExpr:
+		name = e.Sel
+	case *syntax.OptSelectExpr:
 		name = e.Sel
 	default:
 		return nil
@@ -86,21 +91,18 @@ func (check *Checker) logosIsComptimeGeneric(fn *Func) bool {
 	return ok && generic.Decl != nil && LogosUsesComptime(generic.Decl, generic.Scope)
 }
 
-func (check *Checker) logosCtDrain() {
+func (check *Checker) logosCtDrain(forwards map[*Func]logosCtForwardKind) {
 	if !check.conf.Logos || check.firstErr != nil || check.conf.IgnoreFuncBodies || check.Instances == nil || check.Uses == nil {
 		return
 	}
 	work := logosCtWork{
-		check:  check,
-		seen:   make(map[string]string),
-		active: make(map[string]int),
-		graph:  make(map[string][]string),
+		check:    check,
+		forwards: forwards,
+		seen:     make(map[string]string),
+		active:   make(map[string]int),
+		graph:    make(map[string][]string),
 	}
 	decls := make(map[*syntax.FuncDecl]bool)
-	var forwards map[*Func]bool
-	if check.conf.LogosCtEject {
-		_, _, forwards = check.logosCtForwarders()
-	}
 	for obj, di := range check.objMap {
 		fn, ok := obj.(*Func)
 		nparams := 0
@@ -112,7 +114,7 @@ func (check *Checker) logosCtDrain() {
 		}
 		decl := di.fdecl
 		var generic LogosCtGeneric
-		if LogosUsesComptime(decl, di.file) || forwards[fn] {
+		if LogosUsesComptime(decl, di.file) || check.conf.LogosCtEject && forwards[fn] != logosCtNotForwarded {
 			decls[decl] = true
 			generic = LogosCtGeneric{Decl: decl, Scope: di.file, GoVersion: string(di.version)}
 		} else {
@@ -120,9 +122,7 @@ func (check *Checker) logosCtDrain() {
 			// only names plain functions: method calls stay out of the
 			// export, but the local graph keeps them so a nested
 			// method call instantiates in the defining package.
-			for _, edge := range logosCtEdges(check.Info, decl.Body, nil) {
-				generic.Edges = append(generic.Edges, edge)
-			}
+			generic.Edges = logosCtEdges(check.Info, decl.Body, nil)
 			if len(generic.Edges) == 0 {
 				continue
 			}
@@ -132,10 +132,7 @@ func (check *Checker) logosCtDrain() {
 		}
 		check.LogosCtGenerics[fn] = generic
 	}
-	for _, s := range check.logosCtIfaceSites {
-		check.logosCtRejectInterfaceFormation(s.pos, s.v, s.t)
-	}
-	check.logosCtIfaceSites = nil
+	check.logosCtDrainInterfaceFormations()
 	for _, file := range check.files {
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			decl, ok := n.(*syntax.VarDecl)
@@ -162,15 +159,21 @@ func (check *Checker) logosCtDrain() {
 			return true
 		})
 	}
+	if report := check.conf.Error; report != nil {
+		check.conf.Error = func(err error) {
+			if e, ok := err.(Error); !ok || !check.logosWarnOnly(e) {
+				work.failures++
+			}
+			report(logosCtNoteChain(check.logosCtNotes, err))
+		}
+		defer func() { check.conf.Error = report }()
+	}
 	for _, file := range check.files {
 		for _, edge := range logosCtEdges(check.Info, file, decls) {
 			work.bind(edge, edge.Pos)
 		}
 	}
 	work.finish()
-	for _, file := range check.files {
-		logosCtMarkDirectCalls(check.Info, file)
-	}
 	check.logosCtRejectMethodValues(check.Info)
 	check.cleanup()
 }
@@ -181,13 +184,15 @@ type logosCtFrame struct {
 }
 
 type logosCtWork struct {
-	check   *Checker
-	seen    map[string]string
-	active  map[string]int
-	stack   []logosCtFrame
-	graph   map[string][]string
-	sites   []logosCtUse
-	revDeps map[string][]string
+	check    *Checker
+	forwards map[*Func]logosCtForwardKind
+	seen     map[string]string
+	active   map[string]int
+	stack    []logosCtFrame
+	graph    map[string][]string
+	sites    []logosCtUse
+	revDeps  map[string][]string
+	failures int
 }
 
 type logosCtUse struct {
@@ -277,6 +282,14 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 	if key == "" {
 		return ""
 	}
+	hadError := check.firstErr != nil
+	check.logosCtNotes = append(check.logosCtNotes, edge.Pos)
+	defer func() {
+		if !hadError && check.firstErr != nil {
+			check.firstErr = logosCtNoteChain(check.logosCtNotes, check.firstErr)
+		}
+		check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
+	}()
 	if i, ok := w.active[key]; ok {
 		var labels []string
 		for _, frame := range w.stack[i:] {
@@ -307,7 +320,7 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 	id := hex.EncodeToString(sum[:])
 	w.seen[key] = id
 	w.active[key] = len(w.stack)
-	w.stack = append(w.stack, logosCtFrame{comptime: comptime, targs: targs})
+	w.stack = append(w.stack, logosCtFrame{comptime: comptime || w.forwards[origin] == logosCtMethodForward, targs: targs})
 	defer func() {
 		w.stack = w.stack[:len(w.stack)-1]
 		delete(w.active, key)
@@ -326,7 +339,7 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 		subst = makeSubstMap(sig.TypeParams().list(), targs)
 	}
 	if comptime {
-		rec := check.logosCtAnalyzeFunc(edge.Pos, origin, targs, id, subst, generic)
+		rec := w.analyzeFunc(edge, key, subst, generic)
 		if rec == nil {
 			check.logosCtKeys = check.logosCtKeys[:len(check.logosCtKeys)-1]
 			return ""
@@ -335,9 +348,7 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 			check.LogosCtInst = make(map[string]*LogosCtInst)
 		}
 		check.LogosCtInst[key] = rec
-		logosCtMarkDirectCalls(rec.Info, rec.Decl.Body)
 		check.logosCtRejectMethodValues(rec.Info)
-		check.logosCtNotes = append(check.logosCtNotes, pos)
 		edges := logosCtEdges(rec.Info, rec.Decl.Body, nil)
 		for _, edge := range edges {
 			w.bind(edge, pos)
@@ -356,11 +367,9 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 		check.logosCtCharge[key] += maxChild
 		check.logosCtKeys = check.logosCtKeys[:len(check.logosCtKeys)-1]
 		check.logosCtChain = check.logosCtChain[:len(check.logosCtChain)-1]
-		check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
 		return id
 	}
 	children := make([]string, len(generic.Edges))
-	check.logosCtNotes = append(check.logosCtNotes, pos)
 	// A plain generic pushes no chain frame of its own, but reusing it
 	// must still count the comptime descendants it leads to. Record the
 	// largest child charge so a cached wrapper validates the same
@@ -421,7 +430,6 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 	} else {
 		w.propagateCtCharge(key)
 	}
-	check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
 	w.graph[id] = children
 	return id
 }
@@ -443,39 +451,29 @@ func (w *logosCtWork) propagateCtCharge(key string) {
 	}
 }
 
-// logosCtMethodSel returns the method selector of a call function: a
-// selector itself, or the function of an explicit instantiation.
-func logosCtMethodSel(fun syntax.Expr) *syntax.SelectorExpr {
-	fun = syntax.Unparen(fun)
-	if idx, ok := fun.(*syntax.IndexExpr); ok {
-		fun = syntax.Unparen(idx.X)
+func logosCtCallSelector(fun syntax.Expr) *syntax.SelectorExpr {
+	if opt, ok := syntax.Unparen(fun).(*syntax.OptSelectExpr); ok {
+		return (*syntax.SelectorExpr)(opt)
 	}
-	sel, _ := fun.(*syntax.SelectorExpr)
-	return sel
+	return logosCallSelector(fun)
 }
 
-// logosCtMarkDirectCalls records the selectors of direct comptime-method
-// calls, so the method-value check exempts them: only a bare method
-// value stays suspicious. Method expressions called with an explicit
-// receiver count as direct calls too.
-func logosCtMarkDirectCalls(info *Info, root syntax.Node) {
-	if info.LogosCtDirectCalls == nil {
-		info.LogosCtDirectCalls = make(map[*syntax.Name]bool)
+func (check *Checker) logosCtMarkDirectCall(fun syntax.Expr) {
+	if !check.conf.Logos {
+		return
 	}
-	syntax.Inspect(root, func(n syntax.Node) bool {
-		call, ok := n.(*syntax.CallExpr)
-		if !ok {
-			return true
-		}
-		sel := logosCtMethodSel(call.Fun)
-		if sel == nil {
-			return true
-		}
-		if s, ok := info.Selections[sel]; ok && (s.Kind() == MethodVal || s.Kind() == MethodExpr) {
-			info.LogosCtDirectCalls[sel.Sel] = true
-		}
-		return true
-	})
+	sel := logosCtCallSelector(fun)
+	if sel == nil {
+		return
+	}
+	fn, _ := check.Uses[sel.Sel].(*Func)
+	if fn == nil || fn.Signature().Recv() == nil {
+		return
+	}
+	if check.LogosCtDirectCalls == nil {
+		check.LogosCtDirectCalls = make(map[*syntax.Name]bool)
+	}
+	check.LogosCtDirectCalls[sel.Sel] = true
 }
 
 // logosCtRejectMethodValues rejects method values of comptime generic
@@ -496,15 +494,32 @@ func (check *Checker) logosCtRejectMethodValues(info *Info) {
 		if !check.logosCtIsMethodGeneric(origin) {
 			continue
 		}
-		check.errorf(sel.Pos(), InvalidPkgUse, "[comptime::method_value] method value of comptime generic method %s is not supported; only a direct call with concrete type arguments instantiates it", origin.FullName())
+		check.logosCtMethodValueError(sel.Pos(), origin)
 	}
+}
+
+func (check *Checker) logosCtUninstantiatedMethodValue(x *operand) bool {
+	fn := check.logosCallee(x.expr)
+	if fn == nil || !check.logosIsComptimeGeneric(fn) {
+		return false
+	}
+	check.logosCtMethodValueError(x.Pos(), fn.Origin())
+	return true
+}
+
+func (check *Checker) logosCtMethodValueError(pos syntax.Pos, origin *Func) {
+	check.errorf(pos, InvalidPkgUse, "[comptime::method_value] method value of comptime generic method %s is not supported; only a direct call with concrete type arguments instantiates it", origin.FullName())
 }
 
 // logosCtIsMethodGeneric reports whether origin is a comptime generic
 // method known to this package, locally or through the import transport.
 func (check *Checker) logosCtIsMethodGeneric(origin *Func) bool {
-	if origin.Signature().Recv() == nil {
+	sig := origin.Signature()
+	if sig.Recv() == nil || sig.RecvTypeParams().Len()+sig.TypeParams().Len() == 0 {
 		return false
+	}
+	if check.logosFieldBind != nil {
+		return check.logosIsComptimeGeneric(origin)
 	}
 	if generic, ok := check.LogosCtGenerics[origin]; ok {
 		return generic.Decl != nil
@@ -514,15 +529,6 @@ func (check *Checker) logosCtIsMethodGeneric(origin *Func) bool {
 	}
 	generic, ok := check.LogosCtImport(origin)
 	return ok && generic.Decl != nil
-}
-
-// logosCtIfaceSite records one interface formation (conversion,
-// assignment, or assertion target) for drain-time checking, when the
-// comptime generic map is populated. Checking runs during type-checking
-// before the drain collects generics, so a direct check would miss.
-type logosCtIfaceSite struct {
-	pos  syntax.Pos
-	v, t Type
 }
 
 // logosCtDeferInterfaceFormation records pos/V/T for drain-time
@@ -577,7 +583,7 @@ func (check *Checker) logosCtRejectInterfaceFormation(pos syntax.Pos, V, T Type)
 	}
 	for i := 0; i < iface.NumMethods(); i++ {
 		m := iface.Method(i)
-		obj, _, _ := lookupFieldOrMethod(V, false, check.pkg, m.Name(), false)
+		obj, _, _ := lookupFieldOrMethod(V, false, m.Pkg(), m.Name(), false)
 		fn, ok := obj.(*Func)
 		if !ok || !check.logosCtIsMethodGeneric(fn.Origin()) {
 			continue
@@ -586,6 +592,7 @@ func (check *Checker) logosCtRejectInterfaceFormation(pos syntax.Pos, V, T Type)
 		return
 	}
 }
+
 func logosCtEdges(info *Info, root syntax.Node, generics map[*syntax.FuncDecl]bool) []LogosCtEdge {
 	var edges []LogosCtEdge
 	top := info
@@ -609,22 +616,17 @@ func logosCtEdges(info *Info, root syntax.Node, generics map[*syntax.FuncDecl]bo
 					return false
 				}
 			case *syntax.CallExpr:
-				sel := logosCtMethodSel(n.Fun)
-				if sel == nil {
+				sel := logosCtCallSelector(n.Fun)
+				if sel == nil || !info.LogosCtDirectCalls[sel.Sel] {
 					return true
 				}
 				fn, ok := info.Uses[sel.Sel].(*Func)
 				if !ok || fn.Signature().Recv() == nil {
 					return true
 				}
-				recvTyp := info.TypeOf(syntax.Unparen(sel.X))
+				recvTyp := fn.Signature().Recv().Type()
 				if !isValid(recvTyp) {
 					return true
-				}
-				if s, ok := info.Selections[sel]; ok {
-					if prom, _, ok := LogosCtPromotedRecv(recvTyp, s, fn.Origin()); ok && isValid(prom) {
-						recvTyp = prom
-					}
 				}
 				var methodTargs []Type
 				if nparams := fn.Signature().TypeParams().Len(); nparams != 0 {
@@ -643,7 +645,6 @@ func logosCtEdges(info *Info, root syntax.Node, generics map[*syntax.FuncDecl]bo
 				targs = append(targs, recvTyp)
 				targs = append(targs, methodTargs...)
 				if shadows != nil {
-					targs = slices.Clone(targs)
 					for i, targ := range targs {
 						targs[i] = (*Checker)(nil).subst(n.Pos(), targ, shadows, nil, NewContext())
 					}
@@ -696,22 +697,23 @@ func logosConstShadows(infos ...*Info) substMap {
 	return shadows
 }
 
-func (check *Checker) logosCtAnalyzeFunc(pos syntax.Pos, origin *Func, targs []Type, id string, subst substMap, generic LogosCtGeneric) *LogosCtInst {
+func (w *logosCtWork) analyzeFunc(edge LogosCtEdge, key string, subst substMap, generic LogosCtGeneric) *LogosCtInst {
+	check := w.check
+	pos, origin, targs := edge.Pos, edge.Origin, edge.Targs
 	decl := generic.Decl
 	nodes := logosCountBodyNodes(decl)
-	failed := false
-	defer check.logosCtTrackFailure(&failed)()
+	before := w.failures
+	savedForwarding := check.logosCtForwarding
+	check.logosCtForwarding = w.forwards[origin] != logosCtNotForwarded
 	savedSubst, savedPkg, savedVersion := check.logosCtSubst, check.pkg, check.version
 	check.logosCtSubst, check.pkg, check.version = subst, origin.Pkg(), asGoVersion(generic.GoVersion)
 	check.logosCtPos = append(check.logosCtPos, pos)
-	check.logosCtNotes = append(check.logosCtNotes, pos)
+	defer func() {
+		check.logosCtForwarding = savedForwarding
+		check.logosCtSubst, check.pkg, check.version = savedSubst, savedPkg, savedVersion
+		check.logosCtPos = check.logosCtPos[:len(check.logosCtPos)-1]
+	}()
 	check.logosCtChain = append(check.logosCtChain, nodes+1)
-	// Record this frame's key and own charge now; const-for iterations
-	// accruing to it and the largest child chain join the same entry
-	// before visit pops the key, so a cache hit validates the budget
-	// the live walk saw. The key is popped in visit, which owns every
-	// return of this function.
-	key := LogosCtKey(origin, targs)
 	check.logosCtKeys = append(check.logosCtKeys, key)
 	if check.logosCtCharge == nil {
 		check.logosCtCharge = make(map[string]int)
@@ -719,26 +721,20 @@ func (check *Checker) logosCtAnalyzeFunc(pos syntax.Pos, origin *Func, targs []T
 	check.logosCtCharge[key] = nodes + 1
 	if sum := logosCtChainSum(check.logosCtChain); sum > check.logosNodeLimit() {
 		check.errorf(pos, InvalidRangeExpr, "[comptime::node_limit] comptime instantiation chain has %d nodes above the limit %d", sum, check.logosNodeLimit())
-		check.logosCtSubst, check.pkg, check.version = savedSubst, savedPkg, savedVersion
-		check.logosCtPos = check.logosCtPos[:len(check.logosCtPos)-1]
-		check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
 		check.logosCtChain = check.logosCtChain[:len(check.logosCtChain)-1]
 		return nil
 	}
-	defer func() {
-		check.logosCtSubst, check.pkg, check.version = savedSubst, savedPkg, savedVersion
-		check.logosCtPos = check.logosCtPos[:len(check.logosCtPos)-1]
-		check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
-	}()
 	decl = syntax.CloneLogosCtSyntax(decl)
 	if origin.Signature().Recv() != nil {
 		decl = logosCtMethodDecl(decl)
 	}
 	sig, facts := check.logosCtInstanceBody(origin, origin.Signature(), targs, decl, generic.Scope)
-	if failed {
+	check.logosCtDrainInterfaceFormations()
+	if w.failures != before {
 		check.logosCtChain = check.logosCtChain[:len(check.logosCtChain)-1]
 		return nil
 	}
+	id := w.seen[key]
 	return &LogosCtInst{
 		Origin: origin,
 		Targs:  targs,
@@ -761,39 +757,20 @@ func logosCtChainSum(chain []int) int {
 	return sum
 }
 
-func (check *Checker) logosCtTrackFailure(failed *bool) func() {
-	report := check.conf.Error
-	if report == nil {
-		return func() {}
-	}
-	check.conf.Error = func(err error) {
-		if e, ok := err.(Error); !ok || !check.logosWarnOnly(e) {
-			*failed = true
-		}
-		report(logosCtNoteChain(check.logosCtNotes, err))
-	}
-	return func() { check.conf.Error = report }
-}
-
-// logosCtNoteChain appends one "instantiated here" note per active
-// instance frame to err, outermost first. Only the innermost wrapper
-// annotates: an error that already carries notes passes through
-// unchanged, so the full stack appears once.
 func logosCtNoteChain(frames []syntax.Pos, err error) error {
 	e, ok := err.(Error)
-	if !ok || strings.Contains(e.Msg, "\n\tinstantiated here ") {
+	if !ok || len(frames) == 0 || strings.Contains(e.Msg, "\n\tinstantiated here ") {
 		return err
 	}
 	var b strings.Builder
-	b.WriteString(e.Msg)
 	for _, p := range frames {
 		b.WriteString("\n\tinstantiated here ")
 		b.WriteString(p.String())
 	}
-	note := b.String()
-	e.Msg = note
+	notes := b.String()
+	e.Msg += notes
 	if e.Full != "" {
-		e.Full = note
+		e.Full += notes
 	}
 	return e
 }
@@ -945,7 +922,14 @@ func LogosCtKey(origin *Func, targs []Type) string {
 		key.WriteByte('f')
 		key.name(origin)
 	}
-	key.list(targs)
+	key.number(int64(len(targs)))
+	if origin.Signature().Recv() != nil {
+		key.typ(LogosCtNormalizedRecv(origin.Pos(), origin, targs[0]))
+		targs = targs[1:]
+	}
+	for _, t := range targs {
+		key.typ(t)
+	}
 	return key.String()
 }
 
@@ -1035,46 +1019,18 @@ func LogosCtPromotedRecv(recv Type, s *Selection, origin *Func) (Type, []int, bo
 // symmetric value-receiver call through a pointer) therefore shares one
 // instance keyed by the declared receiver, and ctMethodRecvAdjust adds
 // the & or * at the call site.
-func LogosCtNormalizedRecv(pos syntax.Pos, origin *Func, recvTyp Type) Type {
-	if recv := origin.Signature().Recv(); recv == nil || !isValid(recvTyp) {
-		return recvTyp
-	} else {
-		declRecv := recv.Type()
-		if !isValid(declRecv) {
-			return recvTyp
-		}
-		declNamed := logosCtNamedRecv(declRecv)
-		concNamed := logosCtNamedRecv(recvTyp)
-		if declNamed == nil || concNamed == nil || declNamed.Obj() != concNamed.Obj() {
-			return recvTyp
-		}
-		declArgs := declNamed.TypeArgs().list()
-		concArgs := concNamed.TypeArgs().list()
-		if len(declArgs) != len(concArgs) {
-			return recvTyp
-		}
-		var tparams []*TypeParam
-		var args []Type
-		for i, d := range declArgs {
-			tp, ok := d.(*TypeParam)
-			if !ok {
-				if !Identical(d, concArgs[i]) {
-					return recvTyp
-				}
-				continue
-			}
-			tparams = append(tparams, tp)
-			args = append(args, concArgs[i])
-		}
-		if len(tparams) == 0 {
-			return declRecv
-		}
-		smap := makeSubstMap(tparams, args)
-		if concrete := (*Checker)(nil).subst(pos, declRecv, smap, nil, NewContext()); isValid(concrete) {
-			return concrete
-		}
+func LogosCtNormalizedRecv(_ syntax.Pos, origin *Func, recvTyp Type) Type {
+	if _, _, ok := logosCtMethodSplit(origin, []Type{recvTyp}); !ok {
 		return recvTyp
 	}
+	base, ptr := deref(recvTyp)
+	if ptr == origin.hasPtrRecv() {
+		return recvTyp
+	}
+	if ptr {
+		return base
+	}
+	return NewPointer(recvTyp)
 }
 
 // logosCtMethodDecl rewrites a cloned generic method declaration as a
@@ -1090,7 +1046,13 @@ func logosCtMethodDecl(decl *syntax.FuncDecl) *syntax.FuncDecl {
 	if decl.Type == nil {
 		return decl
 	}
-	decl.Type.ParamList = append([]*syntax.Field{recv}, decl.Type.ParamList...)
+	params := append([]*syntax.Field{recv}, decl.Type.ParamList...)
+	for _, param := range params {
+		if param.Name == nil {
+			param.Name = syntax.NewName(param.Pos(), "_")
+		}
+	}
+	decl.Type.ParamList = params
 	return decl
 }
 
@@ -1326,7 +1288,11 @@ func (check *Checker) logosCtCheckBody(origin *Func, sig *Signature, targs []Typ
 		recvParams := make([]*Var, 0, bodySig.params.Len()+1)
 		recvParams = append(recvParams, recvVar)
 		for i := range bodySig.params.Len() {
-			recvParams = append(recvParams, bodySig.params.At(i))
+			param := bodySig.params.At(i)
+			if param.Name() == "" {
+				param.name = "_"
+			}
+			recvParams = append(recvParams, param)
 		}
 		bodySig.params = NewTuple(recvParams...)
 		bodySig.recv = nil
@@ -1337,7 +1303,7 @@ func (check *Checker) logosCtCheckBody(origin *Func, sig *Signature, targs []Typ
 			continue
 		}
 		for i := range tuple.Len() {
-			if v := tuple.At(i); v != nil && v.Name() != "" {
+			if v := tuple.At(i); v != nil && v.Name() != "" && v.Name() != "_" {
 				paramScope.insert(v.Name(), v)
 			}
 		}
@@ -1424,6 +1390,8 @@ func (check *Checker) logosCtStopAfter(s syntax.Stmt, tail []syntax.Stmt) bool {
 	}
 	w := logosDeadUseWalk{check: check, checked: check.scope}
 	w.stmts(tail)
+	a := &check.logosCtAssertions
+	a.note(&a.deferredTail, check.Info, tail[0])
 	return true
 }
 

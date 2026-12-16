@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
 )
 
 type groupClosureTextKind uint8
@@ -357,8 +358,11 @@ func (h *groupHoist) closure(c *groupClosure, use groupClosureUse) syntax.Expr {
 }
 
 func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
+	if w.fl.optDeferGoPend[call].argsBound {
+		return nil
+	}
 	pos := call.Pos()
-	fun, args := call.Fun, call.ArgList
+	fun := call.Fun
 	builtin, conversion := typeFlagsOf(w.fl, fun)
 	static := builtin || conversion || w.groupStaticFunc(fun)
 	var pre []syntax.Stmt
@@ -377,11 +381,11 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 		value, steps := w.checkedOperand(mc.recv, nil)
 		recvType := w.fl.pkg.info.TypeOf(mc.recv)
 		effType := recvType
-		var projFields []string
+		var projFields []*types2.Var
 		if fields, eff, ok := ctGroupRecvFields(effType, mc.sel, w.fl.pkg.info, mc.origin); ok {
 			r := syntax.Expr(value)
 			for _, f := range fields {
-				r = selOf(value.Pos(), r, f)
+				r = selOf(value.Pos(), r, f.Name())
 			}
 			value = r
 			effType = eff
@@ -413,6 +417,13 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 			fun = nameOf(pos, name)
 		}
 	}
+	pre = w.groupCaptureArgsSyntax(call, pre)
+	call.Fun = fun
+	return pre
+}
+
+func (w ctWalker) groupCaptureArgsSyntax(call *syntax.CallExpr, pre []syntax.Stmt) []syntax.Stmt {
+	pos, args := call.Pos(), call.ArgList
 	lowered := make([]syntax.Expr, 0, len(args))
 	for i, arg := range args {
 		class := argKind(w.funcLower, arg)
@@ -435,7 +446,11 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 		if class == argMulti {
 			names := w.multiNames(arg)
 			pre = append(pre, defineOf(pos, tempNodes(pos, names), []syntax.Expr{value}))
-			lowered = append(lowered, tempNodes(pos, names)...)
+			tuple := w.fl.pkg.info.TypeOf(arg).(*types2.Tuple)
+			for j, name := range names {
+				target := w.ctOptionTarget(call, arg, j)
+				lowered = append(lowered, w.ctOptionValueFrom(nameOf(pos, name), tuple.At(j).Type(), target))
+			}
 			continue
 		}
 		name := w.nextArg()
@@ -449,6 +464,6 @@ func (w ctWalker) groupCaptureSyntax(call *syntax.CallExpr) []syntax.Stmt {
 		}
 		lowered = append(lowered, nameOf(pos, name))
 	}
-	call.Fun, call.ArgList = fun, lowered
+	call.ArgList = lowered
 	return pre
 }

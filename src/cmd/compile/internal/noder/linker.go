@@ -156,8 +156,17 @@ func (l *linker) relocLogosCtTargets(pr *pkgReader) {
 		idx := l.relocIdx(pr, pkgbits.SectionObj, root)
 		l.logosCtMapFuncs[idx] = true
 	}
-	if pr == localPkgReader && pr.logosCtConstMaps != 0 {
+	if pr != localPkgReader {
+		return
+	}
+	if pr.logosCtConstMaps != 0 {
 		l.logosCtConstMaps = l.relocIdx(pr, pkgbits.SectionMeta, pr.logosCtConstMaps)
+	}
+	if len(pr.logosCtMethods) != 0 {
+		l.logosCtMethods = make(map[logosCtMethodOrigin]index, len(pr.logosCtMethods))
+		for _, key := range slices.SortedFunc(maps.Keys(pr.logosCtMethods), logosCtMethodOrigin.compare) {
+			l.logosCtMethods[key] = l.relocIdx(pr, pkgbits.SectionMeta, pr.logosCtMethods[key])
+		}
 	}
 }
 
@@ -183,6 +192,7 @@ func (l *linker) writeLogosCtTargets(w *pkgbits.Encoder) {
 		}
 	}
 	if len(l.logosCtMapFuncs) != 0 || l.logosCtConstMaps != 0 || len(l.logosCtMethods) != 0 {
+		logosRecordCtMethodTable()
 		w.Len(len(l.logosCtMapFuncs))
 		for _, idx := range slices.Sorted(maps.Keys(l.logosCtMapFuncs)) {
 			w.Reloc(pkgbits.SectionObj, idx)
@@ -190,6 +200,12 @@ func (l *linker) writeLogosCtTargets(w *pkgbits.Encoder) {
 		w.Bool(l.logosCtConstMaps != 0)
 		if l.logosCtConstMaps != 0 {
 			w.Reloc(pkgbits.SectionMeta, l.logosCtConstMaps)
+		}
+		w.Len(len(l.logosCtMethods))
+		for _, key := range slices.SortedFunc(maps.Keys(l.logosCtMethods), logosCtMethodOrigin.compare) {
+			w.String(key.recvName)
+			w.String(key.name)
+			w.Reloc(pkgbits.SectionMeta, l.logosCtMethods[key])
 		}
 	}
 }

@@ -142,7 +142,10 @@ func (fl *fileLower) caseTypeQualifier(pkg *types2.Package) string {
 }
 
 func (fl *fileLower) caseTypeQualifierAt(pkg *types2.Package, scope *types2.Scope, pos syntax.Pos) string {
-	q := fl.caseTypeQualifier(pkg)
+	return fl.unshadowedQualifier(pkg, fl.caseTypeQualifier(pkg), scope, pos)
+}
+
+func (fl *fileLower) unshadowedQualifier(pkg *types2.Package, q string, scope *types2.Scope, pos syntax.Pos) string {
 	if q == "" || scope == nil {
 		return q
 	}
@@ -362,6 +365,9 @@ func (p *ctEjectPrinter) caseTypeText(t types2.Type, facts *types2.Info) string 
 		return p.captureCtCaseTypeName(target, facts)
 	}
 	return types2.LogosTypeStringWithNames(t, p.qualify, func(obj *types2.TypeName) string {
+		if name := p.builtinTypeName(obj); name != "" {
+			return name
+		}
 		if alias := exportedUnionCaseAlias(obj); alias != "" && obj.Pkg().Path() != p.consumer.Path() {
 			return p.qualify(obj.Pkg()) + "." + alias
 		}

@@ -19,43 +19,17 @@ type groupOperand struct {
 	decl  types2.Type
 }
 
-// ctGoMethodRenderable reports whether call is a direct comptime-method
-// call that group lowering renders as an instance call: a site-keyed
-// method-value call with plain arguments whose receiver holds no channel
-// operation. Method expressions keep today's shape, tuple arguments belong
-// to the tuple desugar, and a channel-carrying receiver keeps the
-// method-value capture.
 func ctGoMethodRenderable(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, bool) {
 	mc, ok := ctMethodCalleeOf(fl.pkg.info, call)
-	if !ok || mc.id == "" || mc.methodExpr {
-		return ctMethodCallee{}, false
-	}
-	if _, ok := ctTupleSiteOf(fl.pkg.info, call); ok {
-		return ctMethodCallee{}, false
-	}
-	if fl.groupNodesHaveRecv(mc.recv) {
+	if !ok || mc.id == "" || mc.methodExpr || fl.groupNodesHaveRecv(mc.recv) {
 		return ctMethodCallee{}, false
 	}
 	return mc, true
 }
 
-// ctWalkerGoMethod reports whether call is a direct comptime-method call
-// in a reduced instance body that group lowering renders itself: the
-// generic origin proves the call because the fresh check has not run yet,
-// so no instance id is needed — the instance printer renames the kept
-// selector call from the fresh site keys. Tuple arguments belong to the
-// tuple desugar. The receiver must be a concrete value or pointer: an
-// interface or type parameter cannot instantiate, and a channel-carrying
-// receiver keeps the method-value capture.
 func ctWalkerGoMethod(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, bool) {
 	mc, ok := ctMethodCalleeOf(fl.pkg.info, call)
-	if !ok || mc.methodExpr {
-		return ctMethodCallee{}, false
-	}
-	if _, ok := ctTupleSiteOf(fl.pkg.info, call); ok {
-		return ctMethodCallee{}, false
-	}
-	if fl.groupNodesHaveRecv(mc.recv) {
+	if !ok || mc.methodExpr || fl.groupNodesHaveRecv(mc.recv) {
 		return ctMethodCallee{}, false
 	}
 	got := fl.pkg.info.TypeOf(mc.recv)
@@ -70,11 +44,11 @@ func ctWalkerGoMethod(fl *fileLower, call *syntax.CallExpr) (ctMethodCallee, boo
 }
 
 // ctGroupRecvFields projects a promoted comptime-method receiver to the
-// embedded field path that declares the method: the field names from the
+// embedded field path that declares the method: the checked fields from the
 // wrapper to the effective receiver, and the effective receiver type. It
 // reports false when the call is not promoted, so callers use the
 // receiver as written.
-func ctGroupRecvFields(recvType types2.Type, sel *syntax.SelectorExpr, info *types2.Info, origin *types2.Func) (fields []string, eff types2.Type, ok bool) {
+func ctGroupRecvFields(recvType types2.Type, sel *syntax.SelectorExpr, info *types2.Info, origin *types2.Func) (fields []*types2.Var, eff types2.Type, ok bool) {
 	s, ok := info.Selections[sel]
 	if !ok || s == nil {
 		return nil, nil, false
@@ -96,7 +70,7 @@ func ctGroupRecvFields(recvType types2.Type, sel *syntax.SelectorExpr, info *typ
 		if !ok || fi < 0 || fi >= st.NumFields() {
 			return nil, nil, false
 		}
-		fields = append(fields, st.Field(fi).Name())
+		fields = append(fields, st.Field(fi))
 		cur = st.Field(fi).Type()
 	}
 	return fields, eff, true
@@ -128,9 +102,10 @@ func ctWalkerRecvAdjust(mc ctMethodCallee, effType types2.Type) int {
 	}
 }
 
-// ctMethodRecvSpan is the source span of the receiver of a direct
-// method-value call: the selector's receiver, which a dot always follows.
 func (fl *fileLower) ctMethodRecvSpan(call *syntax.CallExpr, mc ctMethodCallee) span {
+	if captured, ok := fl.wrapSpan[mc.recv]; ok {
+		return captured
+	}
 	probe := *call
 	probe.Fun = mc.sel
 	return fl.receiverSpan(&probe)
@@ -138,23 +113,27 @@ func (fl *fileLower) ctMethodRecvSpan(call *syntax.CallExpr, mc ctMethodCallee) 
 
 func (fc *funcLower) groupCapture(pos syntax.Pos, call *syntax.CallExpr) ([]syntax.Stmt, string, int) {
 	fl := fc.fl
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		pre, text := fc.captureOptArgs(call, w.argsBound)
+		text += keepComments(fl.src, fl.off(pos), fl.off(w.head), "")
+		return pre, text, fl.off(w.head)
+	}
+	prefixes := fl.takeTuplePrefixes(call)
 	if mc, ok := ctGoMethodRenderable(fl, call); ok {
-		native, text, start := fc.groupCaptureMethodCall(pos, call, mc)
-		return native, text, start
+		return fc.groupCaptureMethodCall(pos, call, mc, prefixes)
 	}
 	start := fl.callBodySpan(call).start
 	fun, args := fc.groupOperands(call)
 	var native []syntax.Stmt
 	var text strings.Builder
 	var list []syntax.Expr
-	for _, op := range append([]groupOperand{fun}, args...) {
+	for i, op := range append([]groupOperand{fun}, args...) {
+		text.WriteString(prefixes.at(i))
 		list = append(list, groupUses(op)...)
 		if len(op.names) == 0 {
 			continue
 		}
-		mark := fl.moveRegion(op.span, strings.Join(op.names, ", "))
-		head, tail := fl.drainBoundaries(op.span)
-		stmts, stmtText := fc.groupBind(pos, op, cat(head, gen(mark), tail).s)
+		stmts, stmtText := fc.groupBind(pos, op)
 		native = append(native, stmts...)
 		text.WriteString(stmtText)
 		scanForLiterals(fl, op.expr)
@@ -169,16 +148,12 @@ func (fc *funcLower) groupCapture(pos syntax.Pos, call *syntax.CallExpr) ([]synt
 // selector call is kept for the finish pass, which rewrites it to the
 // instance with the receiver first. The ejected text renders the same
 // shape: an instance call of the captured operands.
-func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExpr, mc ctMethodCallee) ([]syntax.Stmt, string, int) {
+func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExpr, mc ctMethodCallee, prefixes ctTuplePrefixes) ([]syntax.Stmt, string, int) {
 	fl := fc.fl
 	info := fl.pkg.info
 	recv := mc.recv
 	recvTemp := fc.nextFun()
 	rspan := fl.ctMethodRecvSpan(call, mc)
-	callEnd := fl.callBodySpan(call).end
-	methods := ctMethodSiteNames(info)
-	sites := fl.ctMethodSites(methods, cfParents(fl.file))
-	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
 	// A value-receiver method copies its receiver when the go statement
 	// runs, so the capture copies a pointer receiver at the parent: a
 	// later mutation must not leak into the goroutine. A pointer method
@@ -192,17 +167,17 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	recvType := info.TypeOf(recv)
 	bindRecv := syntax.Expr(recv)
 	bindType := recvType
-	var projFields []string
+	var projFields []*types2.Var
 	operandSuffix := ""
 	if fields, eff, ok := ctGroupRecvFields(recvType, mc.sel, info, mc.origin); ok {
 		r := syntax.Expr(recv)
 		for _, f := range fields {
-			r = selOf(recv.Pos(), r, f)
+			r = selOf(recv.Pos(), r, f.Name())
 		}
 		bindRecv = r
 		bindType = eff
 		projFields = fields
-		operandSuffix = "." + strings.Join(fields, ".")
+		operandSuffix = fl.ejectMethodPath(mc.sel, fields)
 	}
 	adjust := 0
 	if rec := ctInstByID(info, mc.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && bindType != nil {
@@ -212,6 +187,7 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	switch {
 	case adjust < 0:
 		bindPrefix = "*"
+		bindRecv = at(&syntax.Operation{Op: syntax.Mul, X: bindRecv}, bindRecv.Pos())
 		if ptr, ok := types2.Unalias(bindType).(*types2.Pointer); ok {
 			bindType = types2.Unalias(ptr.Elem())
 		}
@@ -223,32 +199,16 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 		// itself is a call result.
 		if ctGroupProjAddressable(info, recv, recvType, projFields) {
 			bindPrefix = "&"
+			bindRecv = addrOf(bindRecv.Pos(), bindRecv)
 			bindType = types2.NewPointer(bindType)
 		}
 	}
-	var native []syntax.Stmt
+	recvCopy := fl.copyRegion(rspan)
+	head, tail := fl.drainBoundaries(rspan)
+	native := []syntax.Stmt{defineOf(pos, []syntax.Expr{nameOf(syntax.StartPos(recv), recvTemp)}, []syntax.Expr{bindRecv})}
 	var text strings.Builder
-	if bindPrefix != "" || operandSuffix != "" {
-		// The moved copy would spell the bare receiver, so bind the
-		// adjusted projection explicitly: the temporary replaces the
-		// receiver range with the captured value in the ejected text.
-		bindRHS := bindRecv
-		if bindPrefix == "*" {
-			bindRHS = at(&syntax.Operation{Op: syntax.Mul, X: bindRecv}, bindRecv.Pos())
-		} else if bindPrefix == "&" {
-			bindRHS = addrOf(bindRecv.Pos(), bindRecv)
-		}
-		fl.add(rspan.start, rspan.end, recvTemp)
-		head, tail := fl.drainBoundaries(rspan)
-		text.WriteString(recvTemp + " := " + head.s + bindPrefix + fl.ejectMethodOperand(recv, sites, ctx) + operandSuffix + tail.s + "; ")
-		native = append(native, defineOf(pos, []syntax.Expr{nameOf(syntax.StartPos(recv), recvTemp)}, []syntax.Expr{bindRHS}))
-	} else {
-		mark := fl.moveRegion(rspan, recvTemp)
-		head, tail := fl.drainBoundaries(rspan)
-		stmts, stmtText := fc.groupBind(pos, groupOperand{expr: recv, span: rspan, names: []string{recvTemp}}, cat(head, gen(mark), tail).s)
-		native = append(native, stmts...)
-		text.WriteString(stmtText)
-	}
+	text.WriteString(prefixes.at(0))
+	text.WriteString(recvTemp + " := " + bindPrefix + head.s + recvCopy + tail.s + operandSuffix + "; ")
 	scanForLiterals(fl, recv)
 	mc.sel.X = nameOf(syntax.StartPos(recv), recvTemp)
 	lparen := fl.off(call.Pos())
@@ -256,47 +216,26 @@ func (fc *funcLower) groupCaptureMethodCall(pos syntax.Pos, call *syntax.CallExp
 	if !ok || len(split.args) != len(call.ArgList) {
 		base.Fatalf("logos: cannot split the operands of the group call at %s", call.Pos().String())
 	}
-	args := fc.groupCallArgs(call, split)
 	var list []syntax.Expr
-	var rendered []string
-	for _, op := range args {
+	for i, op := range fc.groupCallArgs(call, split) {
+		text.WriteString(prefixes.at(i + 1))
 		list = append(list, groupUses(op)...)
 		if len(op.names) == 0 {
-			for _, u := range groupUses(op) {
-				rendered = append(rendered, fl.ejectMethodOperand(u, sites, ctx))
-			}
 			continue
 		}
-		mark := fl.moveRegion(op.span, strings.Join(op.names, ", "))
-		head, tail := fl.drainBoundaries(op.span)
-		stmts, stmtText := fc.groupBind(pos, op, cat(head, gen(mark), tail).s)
+		stmts, stmtText := fc.groupBind(pos, op)
 		native = append(native, stmts...)
 		text.WriteString(stmtText)
 		scanForLiterals(fl, op.expr)
-		rendered = append(rendered, op.names...)
 	}
 	call.ArgList = list
-	eject := fl.pkg.ctEjectNames()[mc.id]
+	eject := fl.ejectInstanceName(mc.id, call.Pos())
 	site := &ctMethodSite{call: call, sel: mc.sel, id: mc.id}
-	// The capture above already bound the embedded field that declares
-	// the method, so the receiver must not project the promotion path a
-	// second time; only any remaining receiver adjustment still applies.
 	recvText, _ := fl.ejectMethodRecv(site, recvTemp, bindType, operandSuffix != "")
-	var b strings.Builder
-	b.WriteString(eject)
-	b.WriteByte('(')
-	b.WriteString(recvText)
-	for _, arg := range rendered {
-		b.WriteString(", ")
-		b.WriteString(arg)
-	}
-	if call.HasDots {
-		b.WriteString("...")
-	}
-	b.WriteByte(')')
-	fl.add(rspan.start, callEnd, b.String())
+	headComments := leftoverComments(fl, span{fl.off(pos), lparen}, []span{rspan})
+	instanceHead := cat(gen(eject+"("), headComments, gen(recvText+", "))
+	fl.addT(rspan.start, lparen+1, instanceHead)
 	fl.markEjectSite(mc.sel.Sel)
-	fl.changed = true
 	return native, text.String(), rspan.start
 }
 
@@ -410,8 +349,11 @@ func (fc *funcLower) groupDeclaredType(raw syntax.Expr) types2.Type {
 	return typ
 }
 
-func (fc *funcLower) groupBind(pos syntax.Pos, op groupOperand, mark string) ([]syntax.Stmt, string) {
+func (fc *funcLower) groupBind(pos syntax.Pos, op groupOperand) ([]syntax.Stmt, string) {
 	list := strings.Join(op.names, ", ")
+	mark := fc.fl.moveRegion(op.span, list)
+	head, tail := fc.fl.drainBoundaries(op.span)
+	rhs := head.s + mark + tail.s
 	lhs := make([]syntax.Expr, len(op.names))
 	for i, name := range op.names {
 		lhs[i] = nameOf(pos, name)
@@ -422,8 +364,8 @@ func (fc *funcLower) groupBind(pos syntax.Pos, op groupOperand, mark string) ([]
 				typedVarDecl(pos, nameOf(pos, op.names[0]), typ),
 				assignOf(pos, lhs, []syntax.Expr{op.expr}),
 			}
-			return native, "var " + list + " " + spelled + "; " + list + " = " + mark + "; "
+			return native, "var " + list + " " + spelled + "; " + list + " = " + rhs + "; "
 		}
 	}
-	return []syntax.Stmt{defineOf(pos, lhs, []syntax.Expr{op.expr})}, list + " := " + mark + "; "
+	return []syntax.Stmt{defineOf(pos, lhs, []syntax.Expr{op.expr})}, list + " := " + rhs + "; "
 }

@@ -1,0 +1,847 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# A promoted ordinary generic method on a private embedded field keeps
+# the original receiver under direct, deferred, and grouped optional
+# calls. Nil suppresses the argument in every form; the pointer method
+# mutates the original payload, and the deferred value method keeps
+# the receiver snapshot taken in the present arm.
+logos run .
+cmp stdout $WANT/stdout
+cmp stderr $WANT/receivers
+
+# The ejected program answers the same independent want files.
+logos eject -o $WORK/out
+cd $WORK/out
+! grep '_logos_deps/.*hidden' go.mod
+grep 'example.com/methodaccess/hidden' go.mod
+env UPROOT1273
+stdout '^UPROOT1273=.'
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/stdout
+cmp stderr $WANT/receivers
+
+# Capturing the promoted receiver must not read its sibling array.
+# Exercise both private and nameable argument types.
+[race] [cgo] env CGO_ENABLED=1
+[race] [cgo] cd $ROOT/w
+[race] [cgo] logos run -race ./siblings
+[race] [cgo] cmp stdout $WANT/siblings
+[race] [cgo] cmp stderr $WANT/empty
+[race] [cgo] cd $WORK/out
+[race] [cgo] exec env -u GOROOT $UPROOT1273/bin/go run -race ./siblings
+[race] [cgo] cmp stdout $WANT/siblings
+[race] [cgo] cmp stderr $WANT/empty
+
+-- want/receivers --
+0
+0
+0
+arithmetic 4
+value 10
+arithmetic 4
+double 6
+value 18
+double 6
+local 7
+value 9
+local 7
+parameter 8
+value 9
+parameter 8
+ordinary 9
+table 9
+ordinary 9
+shadow 10
+table 9
+shadow 10
+field 23 11
+constants 12
+take 9 7
+take 9 9223372036854775808
+constants 12
+returned 13
+match 13 31
+returned 13
+registered 23
+tokens 22 9
+tokens 9 21
+tokens 18 9
+tokens 9 17
+tokens 14 9
+registered 23
+switched 25
+match 9 25
+switched 25
+promoted 35
+tokens 32 34
+tokens 9 30
+tokens 26 9
+promoted 35
+function 37
+tokens 9 37
+function 37
+at key 38
+at other 39
+key 40
+at key 41
+lookups 41
+value 9
+value 17
+value 9
+lookups 41
+fallback 43
+tokens 42 9
+fallback 43
+at other 44
+prepared 44
+value 17
+prepared 44
+get 45
+get 48
+get 49
+get 50
+lists 50
+tokens 49 50
+tokens 9 48
+tokens 45 9
+lists 50
+-- want/siblings --
+token-arg
+selected 21 5
+selected 21 6
+other 1
+-- want/stdout --
+new 1
+arg 7
+7
+0
+new 2
+arg 3
+call 2 3
+after-defer
+after-defer-nil
+new 4
+arg 5
+call 4 5
+after-group
+after-group-nil
+change 9
+selected 3 1
+change 9
+defer-body 9
+selected 3 1
+change 9
+selected 3 1
+pair-args 99
+pair 11 1 2
+replace 7
+write 11 1 2
+pointers 99 7
+private-replace 8
+write 7 4 6
+private-pointers 99 8
+defer-body 8
+absent 8
+selected 12 {1 true}
+new 13
+call 13 {3 true}
+token-arg
+private-body
+selected 14 5
+private-body
+private-change 17
+prepared-body 17
+selected 16 6
+prepared-body 17
+go-body 1
+close 15 9
+go-body 1
+plain 2
+received 1
+received 1
+token-arg
+generic-body
+selected 21 5
+generic-body
+token-arg
+shadow 42 2
+token-arg
+deep-body
+deep 3 5
+deep-body
+token-arg
+blank-body
+blank 3 5
+blank-body
+private-change 4
+selected 3 6
+private-change 5
+registered 5
+selected 4 6
+registered 5
+new 10
+ptr 10 1
+val 11 2
+ptr 11 3
+evals 3
+val 11 9
+-- want/empty --
+-- w/go.mod --
+module example.com/methodaccess
+
+go 1.27
+
+require example.com/methodaccess/hidden v0.0.0
+
+replace example.com/methodaccess/hidden => ../hidden
+-- hidden/go.mod --
+module example.com/methodaccess/hidden
+
+go 1.27
+-- hidden/value.go --
+package hidden
+
+var calls int
+
+type value int
+
+func New() value {
+	calls++
+	return 9
+}
+
+func Count() int { return calls }
+
+type inner struct{ N int }
+type Outer struct{ inner }
+
+func (inner) Log[T any](v T) {}
+
+type Cabinet struct{ Token value }
+
+type Holder struct{ Cabinet }
+
+func GetHolder() Holder {
+	calls++
+	return Holder{Cabinet{value(calls)}}
+}
+
+type list []value
+
+func List() list {
+	calls++
+	return list{value(calls)}
+}
+
+func Get[T any](s []T, i int) T {
+	println("get", calls)
+	return s[i]
+}
+
+func Id[T any](v T) T {
+	calls++
+	return v
+}
+
+const Big = 1 << 63
+const Small = 7
+
+func (inner) Take[T any](v T, n uint64) {
+	println("take", any(v).(value), n)
+}
+
+type box struct{ Token value }
+type key struct{ x int }
+
+func Return() box {
+	calls++
+	return box{value(calls)}
+}
+
+func Lookup() map[key]value { return map[key]value{{1}: 31} }
+
+func Wrap[A any](a A) box { return Return() }
+func MakeBox[T any](a T) box { return Return() }
+func (Outer) Pack[A any](a A) box { return Return() }
+
+func (inner) Tokens[T any](a, b T) {
+	println("tokens", any(a).(value), any(b).(value))
+}
+
+func CountedLookup() map[key]value {
+	calls++
+	return map[key]value{{1}: value(calls)}
+}
+
+func (inner) Match[T any](v T, m map[key]value) {
+	println("match", any(v).(value), m[key{1}])
+}
+
+func (Outer) Make[A any]() value { return New() }
+
+func Table() map[string]value { return map[string]value{"key": New(), "other": 17} }
+
+func At[T any](m map[string]T, k string) T {
+	println("at", k, calls)
+	return m[k]
+}
+
+func Key() string {
+	println("key", calls)
+	calls++
+	return "key"
+}
+
+type linked struct{ *box }
+
+func Linked() linked {
+	b := Return()
+	return linked{&b}
+}
+
+func (inner) Observe[T any](v T) {
+	switch x := any(v).(type) {
+	case value:
+		println("value", x)
+	case map[string]value:
+		println("table", x["key"])
+	default:
+		panic("lost private argument type")
+	}
+}
+
+func (i inner) Inspect[T any](v T) error {
+	println("field", i.N, any(v).(value))
+	return nil
+}
+
+func (o *Outer) Pair() (value, value) {
+	o.N = 9
+	return 1, 2
+}
+
+func Pair(o *Outer) (value, int) {
+	o.N = 9
+	return 0, 0
+}
+
+func (i inner) Values[T any](a, b T) { println(i.N) }
+func (i inner) Show[T any](a T, b int) { println(i.N) }
+
+func (i inner) Close[T any](v T) error {
+	println(i.N)
+	return nil
+}
+-- w/shadowed/table.lgo --
+package shadowed
+
+import "example.com/methodaccess/hidden"
+
+type comparable = int
+
+func Table(o hidden.Outer?) {
+	defer o?.Observe(hidden.Table())
+	println("shadow", hidden.Count())
+}
+
+func Match(o hidden.Outer?) {
+	defer o?.Match(hidden.Return().Token, hidden.Lookup())
+	println("returned", hidden.Count())
+}
+
+func Switched(o hidden.Outer?) {
+	defer o?.Match(switch true { default => hidden.New() }, hidden.CountedLookup())
+	println("switched", hidden.Count())
+}
+-- w/p/box.lgo --
+package p
+
+import "fmt"
+
+type hidden struct{ V int }
+
+type Outer struct{ hidden }
+
+func New(v int) Outer {
+	fmt.Println("new", v)
+	return Outer{hidden{v}}
+}
+
+func (h hidden) M[T any](v T) T { return v }
+
+func (h hidden) Log[T any](v T) { fmt.Println("call", h.V, v) }
+
+func (h *hidden) Ptr[T any](v T) {
+	fmt.Println("ptr", h.V, v)
+	h.V++
+}
+
+func (h hidden) Val[T any](v T) { fmt.Println("val", h.V, v) }
+
+type Ref struct{ *hidden }
+
+func Link(value int) *Ref { return &Ref{&hidden{value}} }
+func (h hidden) Select[T any](v T) { fmt.Println("selected", h.V, v) }
+func (h hidden) Values[T any](x, y T) { fmt.Println("pair", h.V, x, y) }
+
+func (h *hidden) Write[T any](x, y T) {
+	fmt.Println("write", h.V, x, y)
+	h.V = 99
+}
+
+func (r *Ref) Change() int {
+	r.V = 9
+	fmt.Println("change", r.V)
+	return 1
+}
+
+func (r *Ref) Pair() (int, int) {
+	r.V = 99
+	fmt.Println("pair-args", r.V)
+	return 1, 2
+}
+
+func (r *Ref) Replace() (int, int) {
+	r.hidden = &hidden{V: 7}
+	fmt.Println("replace", r.V)
+	return 1, 2
+}
+
+type token int
+
+func Token() token {
+	fmt.Println("token-arg")
+	return 5
+}
+
+func (r *Ref) PrivateChange() token {
+	r.V++
+	fmt.Println("private-change", r.V)
+	return 6
+}
+
+func (r *Ref) PrivateReplace() (token, token) {
+	r.hidden = &hidden{V: 8}
+	fmt.Println("private-replace", r.V)
+	return 4, 6
+}
+
+type Generic[A any] struct {
+	hidden
+	X A
+}
+
+func Make[A any](x A) *Generic[A] { return &Generic[A]{hidden{21}, x} }
+
+type Shadow struct {
+	*hidden
+	V int
+}
+
+func Shadowed() *Shadow { return &Shadow{&hidden{1}, 42} }
+func (s *Shadow) Read() int { return s.hidden.V }
+func (h *hidden) Bump[T any](x T) { h.V++ }
+
+type leaf[A any] struct{ N A }
+type middle[A any] struct{ *leaf[A] }
+type Deep[A any] struct{ *middle[A] }
+
+func Nested[A any](v A) *Deep[A] { return &Deep[A]{&middle[A]{&leaf[A]{v}}} }
+func (l leaf[A]) Show[T any](x T) { fmt.Println("deep", l.N, x) }
+func (l leaf[_]) Blank[T any](x T) { fmt.Println("blank", l.N, x) }
+
+type cell[A *int,] struct{}
+type Box struct{ cell[*int] }
+
+func (cell[_]) Take[T any](v T) { fmt.Println("received", v) }
+
+type bounded[A interface{ *int }] struct{}
+type BoundBox struct{ bounded[*int] }
+
+func (bounded[_]) Take[T any](v T) { fmt.Println("received", v) }
+
+func One() token { return 1 }
+-- w/siblings/main.lgo --
+package main
+
+import (
+	"context"
+	"fmt"
+
+	"example.com/methodaccess/p"
+)
+
+func number() int { return 6 }
+func private(r *p.Generic[[64]int]?) { defer r?.Select(p.Token()) }
+func named(r *p.Generic[[64]int]?) { defer r?.Select(number()) }
+
+func run(ctx context.Context, x *p.Generic[[64]int]) error {
+	go group(ctx) {
+		go {
+			private(x)
+			named(x)
+		}
+		go { x.X[0] = 1 }
+	}
+	fmt.Println("other", x.X[0])
+	return nil
+}
+
+func main() {
+	if err := run(context.Background(), p.Make([64]int{})); err != nil {
+		panic(err)
+	}
+}
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+
+	"example.com/methodaccess/hidden"
+	"example.com/methodaccess/p"
+	"example.com/methodaccess/shadowed"
+)
+
+var evals int
+
+func arg(v int) int {
+	evals++
+	fmt.Println("arg", v)
+	return v
+}
+
+func runValue(o p.Outer?) int { return o?.M(arg(7)) ?? 0 }
+
+func runDefer(o p.Outer?) { defer o?.Log(arg(3)) }
+
+func runGroup(o p.Outer?) error {
+	go group(context.Background()) { go o?.Log(arg(5)) }
+	return nil
+}
+
+func delayed(r *p.Ref?, target *p.Ref) {
+	defer r?.Select(target.Change())
+	fmt.Println("defer-body", target.V)
+}
+
+func parameter(r *p.Ref?, v int?) { defer r?.Select(v) }
+
+func local(o p.Outer?) {
+	var v int? = 3
+	defer o?.Log(v)
+}
+
+func prepared[T any](r *p.Ref?) {
+	const if comptime.IsStruct[T]() {
+		defer r?.Select(p.Token())
+		fmt.Println("private-body")
+	}
+}
+
+func preparedChange[T any](r *p.Ref?, target *p.Ref) {
+	const if comptime.IsStruct[T]() {
+		defer r?.Select(target.PrivateChange())
+		fmt.Println("prepared-body", target.V)
+	}
+}
+
+type Leaf struct{ N int }
+type Holder struct{ *Leaf }
+
+func (l Leaf) Close[T any](v T) error {
+	fmt.Println("close", l.N, v)
+	return nil
+}
+
+func cleanup[T any](r *Holder?) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer r?.Close(hidden.New())?
+	fmt.Println("go-body", hidden.Count())
+	return nil
+}
+
+func absent(r *p.Ref?, target *p.Ref) error {
+	r?.Select(target.Change())
+	delayed(r, target)
+	go group(context.Background()) { go r?.Select(target.Change()) }
+	r?.Values(target.Pair())
+	r?.Write(target.Replace())
+	r?.Write(target.PrivateReplace())
+	fmt.Println("absent", target.V)
+	return nil
+}
+
+func captures() error {
+	target := p.Link(3)
+	var r *p.Ref? = target
+	r?.Select(target.Change())
+	target.V = 3
+	delayed(r, target)
+	target.V = 3
+	go group(context.Background()) { go r?.Select(target.Change()) }
+	target.V = 11
+	r?.Values(target.Pair())
+	target.V = 11
+	before := *target
+	r?.Write(target.Replace())
+	fmt.Println("pointers", before.V, target.V)
+	before = *target
+	r?.Write(target.PrivateReplace())
+	fmt.Println("private-pointers", before.V, target.V)
+	return absent(nil, target)
+}
+
+func plain(o hidden.Outer?) { defer o?.Log(hidden.New()) }
+
+func arithmetic(o hidden.Outer?) {
+	defer o?.Observe(hidden.New() + 1)
+	println("arithmetic", hidden.Count())
+}
+
+func double(o hidden.Outer?) {
+	defer o?.Observe(hidden.New() + hidden.New())
+	println("double", hidden.Count())
+}
+
+func localProducer(o hidden.Outer?) {
+	x := hidden.Outer{}
+	defer o?.Observe(x.Make[int]())
+	println("local", hidden.Count())
+}
+
+func parameterProducer(o hidden.Outer?, x hidden.Outer) {
+	defer o?.Observe(x.Make[int]())
+	println("parameter", hidden.Count())
+}
+
+func ordinaryTable(o hidden.Outer?) {
+	defer o?.Observe(hidden.Table())
+	println("ordinary", hidden.Count())
+}
+
+func field(r *hidden.Outer?, x *hidden.Outer) error {
+	v := hidden.Cabinet{Token: 11}
+	defer r?.Inspect(v.Token)?
+	v.Token = 12
+	x.N = 24
+	return nil
+}
+
+func constants(o hidden.Outer?) {
+	defer o?.Take(hidden.New(), hidden.Big)
+	defer o?.Take(hidden.New(), hidden.Small)
+	println("constants", hidden.Count())
+}
+
+func producers(o hidden.Outer?, x hidden.Outer) {
+	defer o?.Tokens(hidden.Wrap(1).Token, hidden.New())
+	defer o?.Tokens(hidden.New(), hidden.MakeBox(1).Token)
+	defer o?.Tokens(hidden.Wrap[int](1).Token, hidden.New())
+	defer o?.Tokens(hidden.New(), hidden.MakeBox[int](1).Token)
+	defer o?.Tokens(x.Pack(1).Token, hidden.New())
+	println("registered", hidden.Count())
+}
+
+func promoted(o hidden.Outer?) {
+	defer o?.Tokens(hidden.Id(hidden.GetHolder().Token), hidden.New())
+	defer o?.Tokens(hidden.New(), hidden.Id(hidden.GetHolder().Token))
+	defer o?.Tokens(hidden.Id(hidden.GetHolder().Token), hidden.Id(hidden.GetHolder().Token))
+	println("promoted", hidden.Count())
+}
+
+func switchedFunction(o hidden.Outer?) {
+	defer o?.Tokens(switch f := hidden.New; true { default => f() }, hidden.Return().Token)
+	println("function", hidden.Count())
+}
+
+func lookups(o hidden.Outer?) {
+	key := "other"
+	defer o?.Observe(hidden.At(hidden.Table(), "key"))
+	defer o?.Observe(hidden.At(hidden.Table(), key))
+	defer o?.Observe(hidden.At(hidden.Table(), hidden.Key()))
+	println("lookups", hidden.Count())
+}
+
+func fallback(o hidden.Outer?) {
+	defer o?.Tokens(hidden.Linked().Token, hidden.New())
+	println("fallback", hidden.Count())
+}
+
+func run[T any](o *hidden.Outer?) {
+	const if comptime.IsStruct[T]() {
+		key := "other"
+		defer o?.Observe(hidden.At(hidden.Table(), key))
+		println("prepared", hidden.Count())
+	}
+}
+
+func lists(o *hidden.Outer?) {
+	defer o?.Tokens(hidden.Get(hidden.List(), 0), hidden.New())
+	defer o?.Tokens(hidden.New(), hidden.Get(hidden.List(), 0))
+	defer o?.Tokens(hidden.Get(hidden.List(), 0), hidden.Get(hidden.List(), 0))
+	println("lists", hidden.Count())
+}
+
+func privateArguments() {
+	x := hidden.Outer{}
+	arithmetic(x)
+	arithmetic(nil)
+	double(x)
+	double(nil)
+	localProducer(x)
+	localProducer(nil)
+	parameterProducer(x, x)
+	parameterProducer(nil, x)
+	ordinaryTable(x)
+	ordinaryTable(nil)
+	shadowed.Table(x)
+	shadowed.Table(nil)
+	x.N = 23
+	if err := field(&x, &x); err != nil { panic(err) }
+	if err := field(nil, &x); err != nil { panic(err) }
+	constants(x)
+	constants(nil)
+	shadowed.Match(x)
+	shadowed.Match(nil)
+	producers(x, x)
+	producers(nil, x)
+	shadowed.Switched(x)
+	shadowed.Switched(nil)
+	promoted(x)
+	promoted(nil)
+	switchedFunction(x)
+	switchedFunction(nil)
+	lookups(x)
+	lookups(nil)
+	fallback(x)
+	fallback(nil)
+	run[struct{}](&x)
+	run[struct{}](nil)
+	lists(&x)
+	lists(nil)
+}
+
+func plainPair(x *hidden.Outer) {
+	var r *hidden.Outer? = x
+	defer r?.Values(x.Pair())
+	if x.N != 9 { panic("pair not evaluated at registration") }
+	x.N = 2
+}
+
+func plainMixed(x *hidden.Outer) {
+	var r *hidden.Outer? = x
+	defer r?.Show(hidden.Pair(x))
+	if x.N != 9 { panic("mixed pair not evaluated at registration") }
+	x.N = 2
+}
+
+func plainChecked(x *hidden.Outer) error {
+	var r *hidden.Outer? = x
+	defer r?.Close(hidden.New())?
+	x.N = 2
+	return nil
+}
+
+func pointerBound(r *p.Box?) { defer r?.Take(p.One()) }
+func interfaceBound(r *p.BoundBox?) { defer r?.Take(p.One()) }
+
+func generic[A any](r *p.Generic[A]?) {
+	defer r?.Select(p.Token())
+	fmt.Println("generic-body")
+}
+
+func shadow(r *p.Shadow?) { r?.Bump(p.Token()) }
+
+func deep[A any](r *p.Deep[A]?, target *p.Deep[A], next A) {
+	defer r?.Show(p.Token())
+	target.N = next
+	fmt.Println("deep-body")
+}
+
+func blank[A any](r *p.Deep[A]?, target *p.Deep[A], next A) {
+	defer r?.Blank(p.Token())
+	target.N = next
+	fmt.Println("blank-body")
+}
+
+func registered(r *p.Ref?, target *p.Ref) {
+	defer r?.Select(target.PrivateChange())
+	fmt.Println("registered", target.V)
+}
+
+func privateBindings() {
+	plain(hidden.Outer{})
+	plain(nil)
+	fmt.Println("plain", hidden.Count())
+	plainPair(&hidden.Outer{})
+	plainMixed(&hidden.Outer{})
+	if err := plainChecked(&hidden.Outer{}); err != nil { panic(err) }
+	pointerBound(&p.Box{})
+	pointerBound(nil)
+	interfaceBound(&p.BoundBox{})
+	interfaceBound(nil)
+	generic[int](p.Make(1))
+	generic[int](nil)
+	s := p.Shadowed()
+	shadow(s)
+	shadow(nil)
+	fmt.Println("shadow", s.V, s.Read())
+	d := p.Nested(3)
+	deep[int](d, d, 9)
+	deep[int](nil, d, 10)
+	d = p.Nested(3)
+	blank[int](d, d, 9)
+	blank[int](nil, d, 10)
+	target := p.Link(3)
+	var r *p.Ref? = target
+	r?.Select(target.PrivateChange())
+	registered(r, target)
+	registered(nil, target)
+}
+
+func main() {
+	fmt.Println(runValue(p.New(1)))
+	fmt.Println(runValue(nil))
+	runDefer(p.New(2))
+	fmt.Println("after-defer")
+	runDefer(nil)
+	fmt.Println("after-defer-nil")
+	if err := runGroup(p.New(4)); err != nil {
+		panic(err)
+	}
+	fmt.Println("after-group")
+	if err := runGroup(nil); err != nil {
+		panic(err)
+	}
+	fmt.Println("after-group-nil")
+	if err := captures(); err != nil { panic("unexpected group error") }
+	parameter(p.Link(12), 1)
+	parameter(nil, 2)
+	local(p.New(13))
+	local(nil)
+	prepared[struct{}](p.Link(14))
+	prepared[struct{}](nil)
+	target := p.Link(16)
+	preparedChange[struct{}](target, target)
+	preparedChange[struct{}](nil, target)
+	if err := cleanup[int](&Holder{&Leaf{N: 15}}); err != nil { panic(err) }
+	if err := cleanup[int](nil); err != nil { panic(err) }
+	privateBindings()
+	privateArguments()
+	base := p.New(10)
+	var o *p.Outer? = &base
+	o?.Ptr(1)
+	o?.Val(2)
+	defer o?.Val(9)
+	o?.Ptr(3)
+	fmt.Println("evals", evals)
+}

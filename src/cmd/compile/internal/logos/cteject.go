@@ -52,7 +52,9 @@ func ctCallArgsEnd(ctx cfCtx, funEnd int) int {
 // its instances apart in ejected source (see ctEjectNames).
 const ctEjectInfix = "_logosct"
 
-var ctEjectBlanked map[*syntax.File]map[string]bool
+// ctEjectBlanked marks, by declaration identity, the imports blanked in
+// ejected text. Surviving bindings of the same path stay reserved.
+var ctEjectBlanked map[*syntax.ImportDecl]bool
 
 // ctEjectNames names every comptime instance of the compiled package for
 // logos eject. An instance printed in its defining package (owners) is
@@ -251,45 +253,58 @@ func ctEjectNameable(t types2.Type, owner *types2.Package, imported map[string]b
 // comptime instance in the file to the instance's ejected name. The
 // syntax tree keeps the site, so the native build is unchanged.
 func (fl *fileLower) ejectCtSites() {
-	if len(fl.pkg.info.LogosCtSiteKeys) == 0 {
+	fl.ejectCtSitesIn(fl.file)
+}
+
+// Apply the same dispatcher to the file and to checked const-for copies.
+// A package selector names a function. Method selections instead need the
+// receiver argument and must not also take the function-only rename.
+func (fl *fileLower) ejectCtSitesIn(root syntax.Node) {
+	info := fl.pkg.info
+	if len(info.LogosCtSiteKeys) == 0 {
 		return
 	}
-	parents := cfParents(fl.file)
-	methods := ctMethodSiteNames(fl.pkg.info)
-	if len(methods) != 0 {
-		fl.ejectCtMethodSites(methods, parents)
-	}
-	syntax.Inspect(fl.file, func(n syntax.Node) bool {
-		if name, ok := n.(*syntax.Name); ok {
-			if _, ok := methods[name]; ok {
+	parents := cfParents(root)
+	var sites []*ctMethodSite
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.Name:
+			if info.LogosCtSiteKeys[n] == "" {
 				return true
 			}
-			fl.ejectCtSite(name, parents)
+			if sel, ok := parents[n].(*syntax.SelectorExpr); ok && sel.Sel == n && info.Selections[sel] != nil {
+				return true
+			}
+			if sel, ok := parents[n].(*syntax.OptSelectExpr); ok && sel.Sel == n && ctOptionalCallee(sel, parents) {
+				return true
+			}
+			fl.ejectCtSite(n, parents)
+		case *syntax.CallExpr:
+			if mc, ok := ctMethodCalleeOf(info, n); ok && mc.id != "" {
+				sites = append(sites, fl.ctEjectMethodSite(n, mc))
+			}
 		}
 		return true
 	})
+	if len(sites) != 0 {
+		fl.ejectCtMethodSites(sites, parents)
+	}
 }
 
-// ctMethodSiteNames returns the site keys that select a comptime generic
-// method, by selector name. Only a direct MethodVal call carries such a
-// key; method values and interface calls never instantiate.
-func ctMethodSiteNames(info *types2.Info) map[*syntax.Name]string {
-	ids := make(map[string]bool)
-	for _, rec := range info.LogosCtInst {
-		if rec.Origin.Signature().Recv() != nil {
-			ids[rec.ID] = true
+func ctOptionalCallee(sel *syntax.OptSelectExpr, parents map[syntax.Node]syntax.Node) bool {
+	for node := syntax.Node(sel); ; node = parents[node] {
+		switch parent := parents[node].(type) {
+		case *syntax.ParenExpr:
+		case *syntax.IndexExpr:
+			if parent.X != node {
+				return false
+			}
+		case *syntax.CallExpr:
+			return parent.Fun == node
+		default:
+			return false
 		}
 	}
-	if len(ids) == 0 {
-		return nil
-	}
-	out := make(map[*syntax.Name]string)
-	for name, id := range info.LogosCtSiteKeys {
-		if ids[id] {
-			out[name] = id
-		}
-	}
-	return out
 }
 
 // ctInstByID returns the pre-check instance record with the given ID.
@@ -309,207 +324,145 @@ type ctMethodSite struct {
 	targs      syntax.Expr
 	id         string
 	start, end int
+	recv       span
+	args       []span
+	tuple      *ctTupleCall
 	methodExpr bool
+	group      bool
+	place      ctTuplePlacement
+	prefixes   ctTuplePrefixes
 }
 
-// ctMethodSites collects one site per direct comptime-method call of the
-// file: the call, its selector, and the instance the call instantiates.
-// Callers decide how each site renders; nested sites compose into the
-// enclosing text.
-func (fl *fileLower) ctMethodSites(methods map[*syntax.Name]string, parents map[syntax.Node]syntax.Node) []*ctMethodSite {
-	info := fl.pkg.info
-	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
-	var sites []*ctMethodSite
-	for name, id := range methods {
-		sel, ok := parents[name].(*syntax.SelectorExpr)
-		if !ok || sel.Sel != name {
-			continue
-		}
-		target := syntax.Node(sel)
-		var targs syntax.Expr
-		cur := syntax.Node(sel)
-		for {
-			p, ok := parents[cur]
-			if !ok {
-				break
-			}
-			if par, ok := p.(*syntax.ParenExpr); ok {
-				cur = par
-				continue
-			}
-			if idx, ok := p.(*syntax.IndexExpr); ok && syntax.Unparen(idx.X) == target {
-				targs = idx.Index
-				target = idx
-				cur = idx
-				continue
-			}
-			break
-		}
-		call, ok := parents[cur].(*syntax.CallExpr)
-		if !ok || syntax.Unparen(call.Fun) != target {
-			continue
-		}
-		selection, ok := info.Selections[sel]
-		if !ok {
-			continue
-		}
-		methodExpr := selection.Kind() == types2.MethodExpr
-		if !methodExpr && selection.Kind() != types2.MethodVal {
-			continue
-		}
-		if ctInstByID(info, id) == nil {
-			continue
-		}
-		sites = append(sites, &ctMethodSite{call: call, sel: sel, targs: targs, id: id, start: fl.off(syntax.StartPos(call)), end: ctCallArgsEnd(ctx, cfExactEnd(ctx, call.Fun)), methodExpr: methodExpr})
+// Anchor the argument list at the checked call's opening paren, whether
+// its method arguments were explicit, partly inferred, or absent.
+func (fl *fileLower) ctEjectMethodSite(call *syntax.CallExpr, mc ctMethodCallee) *ctMethodSite {
+	split, ok := splitCall(fl.src, fl.off(call.Pos()))
+	if !ok || mc.methodExpr && len(split.args) == 0 {
+		base.Fatalf("logos: cannot locate operands of method call at %s", call.Pos().String())
 	}
-	return sites
+	site := &ctMethodSite{call: call, sel: mc.sel, id: mc.id, methodExpr: mc.methodExpr, start: fl.exprStart(call), end: split.end}
+	if idx, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
+		site.targs = idx.Index
+	}
+	if mc.methodExpr {
+		site.recv = split.args[0]
+	} else {
+		site.recv = fl.ctMethodRecvSpan(call, mc)
+	}
+	if tuple, ok := ctTupleSiteOf(fl.pkg.info, call); ok {
+		site.tuple = tuple
+		if len(split.args) != len(call.ArgList) {
+			base.Fatalf("logos: cannot split the operands of method call at %s", call.Pos().String())
+		}
+		site.args = split.args
+		if mc.methodExpr {
+			site.args = site.args[1:]
+		}
+	}
+	return site
 }
 
-// ejectCtMethodSites rewrites, in the ejected text only, every direct
-// comptime-method call to its instance: recv.M(args) becomes
-// Origin_logosct_N(recv, args). Only maximal calls take an edit; nested
-// calls compose into the enclosing text so no splices overlap. A go
-// statement callee takes no edit here: group lowering owns the
-// statement's text and renders the instance call itself.
-func (fl *fileLower) ejectCtMethodSites(methods map[*syntax.Name]string, parents map[syntax.Node]syntax.Node) {
-	info := fl.pkg.info
+func (fl *fileLower) ejectCtMethodSites(sites []*ctMethodSite, parents map[syntax.Node]syntax.Node) {
 	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
-	sites := fl.ctMethodSites(methods, parents)
-	if len(sites) == 0 {
-		return
-	}
+	fl.placeEjectTuples(sites, parents)
+	slices.SortFunc(sites, func(a, b *ctMethodSite) int { return cmp.Compare(a.end, b.end) })
 	for _, s := range sites {
-		contained := false
-		for _, other := range sites {
-			if other != s && other.start <= s.start && s.end <= other.end && (other.start != s.start || other.end != s.end) {
-				contained = true
-				break
-			}
+		if s.methodExpr {
+			fl.markEjectSite(s.sel)
+		} else {
+			fl.markEjectSite(s.sel.Sel)
 		}
-		if contained {
-			continue
-		}
-		// A multi-result argument cannot stay beside the prepended
-		// receiver in ejected text. Under go or defer the temporaries
-		// hoist with the statement so the call still evaluates now;
-		// everywhere else an immediately invoked function holds them.
-		if _, _, _, _, ok := ejectTupleCallArg(info, s); ok {
-			if stmt, kind, ok := tupleHoistTarget(s, parents); ok {
-				start := fl.off(syntax.StartPos(stmt))
-				end := fl.off(syntax.EndPos(stmt))
-				if callEnd := ctCallArgsEnd(ctx, cfExactEnd(ctx, s.call.Fun)); callEnd > end {
-					end = callEnd
-				}
-				fl.add(start, end, fl.ejectTupleHoist(s, sites, ctx, stmt, kind))
-				fl.markEjectSite(s.sel.Sel)
-				if s.targs != nil {
-					fl.markEjectSite(s.targs)
-				}
-				fl.changed = true
-				continue
-			}
-		}
-		// A go statement callee keeps no edit: group lowering renders the
-		// instance call with the statement's wrapper, so an edit here
-		// would overlap it. Defer callees keep the edit below, as today.
-		if _, kind, ok := tupleHoistTarget(s, parents); ok && kind == "go " {
-			if _, ok := ctGoMethodRenderable(fl, s.call); ok {
-				fl.markEjectSite(s.sel.Sel)
-				if s.targs != nil {
-					fl.markEjectSite(s.targs)
-				}
-				fl.changed = true
-				continue
-			}
-		}
-		fl.add(s.start, s.end, fl.ejectMethodText(s, sites, ctx))
-		fl.markEjectSite(s.sel.Sel)
 		if s.targs != nil {
 			fl.markEjectSite(s.targs)
 		}
-		fl.changed = true
+		// Element aliases in erased type arguments must not survive as
+		// overlapping edits in an unrolled region. Keep the value receiver.
+		erased := fl.off(s.sel.Pos())
+		if s.methodExpr {
+			erased = s.start
+		}
+		fl.dropInner(span{erased, fl.off(s.call.Pos())})
+		if s.group {
+			continue
+		}
+		if s.tuple != nil {
+			fl.ejectTupleCall(s, ctx)
+			continue
+		}
+		text, end := fl.ejectMethodText(s)
+		fl.add(s.start, end, text)
 	}
 }
 
-// ejectMethodText renders one method call as its instance call, composing
-// nested method calls inside the receiver and arguments.
-func (fl *fileLower) ejectMethodText(s *ctMethodSite, sites []*ctMethodSite, ctx cfCtx) string {
-	info := fl.pkg.info
-	eject := fl.pkg.ctEjectNames()[s.id]
-	// A method expression already passes the receiver explicitly, so
-	// the whole argument list carries over; a method value call
-	// prepends the selector's receiver instead.
-	args := s.call.ArgList
-	recvExpr := syntax.Expr(nil)
+func (fl *fileLower) ejectMethodScope(pos syntax.Pos) (*types2.Scope, syntax.Pos) {
+	for r := fl.regionFor(pos); r != nil; r = fl.regionFor(pos) {
+		for _, block := range r.blocks {
+			scope := fl.pkg.info.Scopes[block]
+			if scope == nil {
+				continue
+			}
+			if inner := scope.Innermost(pos); inner != nil {
+				return inner, pos
+			}
+		}
+		pos = r.owner
+	}
+	return fl.sortedScopeAt(pos), pos
+}
+
+// ejectInstanceName spells the ejected name of instance id in this file.
+// An instance printed in another package takes that package's qualifier.
+func (fl *fileLower) ejectInstanceName(id string, pos syntax.Pos) string {
+	eject := fl.pkg.ctEjectNames()[id]
+	if owner := fl.pkg.ejectOwners[id]; owner != nil && owner.Path() != fl.pkg.tpkg.Path() {
+		from := cmp.Or(base.LogosEjectImportPath, fl.pkg.tpkg.Path())
+		if base.LogosEject != "" && !ctImportAllowed(fl.pkg.tpkg, from, owner) {
+			fl.cfError(pos, "[portability::eject_import_visibility] comptime method call cannot import package %s from %s", owner.Path(), from)
+			return eject
+		}
+		if q := fl.ensureEjectImport(owner.Path(), pos); q != "" {
+			scope, at := fl.ejectMethodScope(pos)
+			return fl.unshadowedQualifier(owner, q, scope, at) + "." + eject
+		}
+	}
+	return eject
+}
+
+// Rewrite only the call head and receiver. The original arguments stay
+// available to later passes, including interpolation. Moving the receiver
+// as a live copy preserves edits and origin chunks inside it as well.
+func (fl *fileLower) ejectMethodText(s *ctMethodSite) (string, int) {
+	eject := fl.ejectInstanceName(s.id, s.call.Pos())
+	recvExpr := s.sel.X
 	if s.methodExpr {
-		if len(args) == 0 {
-			return eject + "()"
-		}
-		recvExpr = args[0]
-		args = args[1:]
-	} else {
-		recvExpr = s.sel.X
+		recvExpr = s.call.ArgList[0]
 	}
-	recvOperand := fl.ejectMethodOperand(recvExpr, sites, ctx)
-	recvTyp := info.TypeOf(recvExpr)
-	// A single multi-result argument cannot sit beside the receiver in
-	// Go text. Capture both in evaluation order inside an immediately
-	// invoked function; go and defer statements hoist instead, in the
-	// sites loop above.
-	if tup, tupArg, pre, _, ok := ejectTupleCallArg(info, s); ok {
-		recvT, bindRecv, callRecv := fl.ejectTupleRecv(s, sites, ctx, recvExpr, recvOperand, recvTyp)
-		vals := fl.cswName("mtup")
-		var psb strings.Builder
-		preNames := make([]string, 0, len(pre))
-		for _, arg := range pre {
-			name := fl.cswName("mtup")
-			preNames = append(preNames, name)
-			psb.WriteString(name + " := " + fl.ejectMethodOperand(arg, sites, ctx) + "; ")
-		}
-		if text, ok := ejectTupleText(eject, bindRecv, preNames, fl.ejectMethodOperand(tupArg, sites, ctx), recvT, callRecv, vals, psb.String(), tup.Len(), func(t types2.Type) string {
-			return fl.sourceTypeString(t, fl.genQualifier)
-		}, ctInstByID(info, s.id)); ok {
-			return text
-		}
+	recv, _ := fl.ejectMethodRecv(s, fl.copyRegion(s.recv), fl.pkg.info.TypeOf(recvExpr), false)
+	head := eject + "(" + recv
+	if s.start < s.recv.start {
+		head = keepComments(fl.src, s.start, s.recv.start, head)
 	}
-	recv, _ := fl.ejectMethodRecv(s, recvOperand, recvTyp, false)
-	var b strings.Builder
-	b.WriteString(eject)
-	b.WriteByte('(')
-	b.WriteString(recv)
-	for _, arg := range args {
-		b.WriteString(", ")
-		b.WriteString(fl.ejectMethodOperand(arg, sites, ctx))
+	if s.methodExpr {
+		return head, s.recv.end
 	}
-	if s.call.HasDots {
-		b.WriteString("...")
+	open := fl.off(s.call.Pos()) + 1
+	if bytes.IndexByte(fl.src[s.recv.end:open], '/') >= 0 {
+		head = keepComments(fl.src, s.recv.end, open, head)
 	}
-	b.WriteByte(')')
-	return b.String()
+	if len(s.call.ArgList) != 0 || bytes.IndexByte(fl.src[open:s.end], '\n') >= 0 {
+		head += ", "
+	}
+	return head, open
 }
 
-// ejectTupleRecv binds the unprojected receiver before the tuple and
-// renders the receiver argument projected at the call, matching the
-// native lowering: ctTupleRewrite binds site.recv and rewriteMethodCall
-// projects the promotion path after the tuple, so a tuple that replaces
-// the embedded receiver reaches the new object. A pointer receiver
-// through an addressable value still takes the address up front, as
-// native recvAddr does, and the projection then selects through the
-// bound pointer; a value receiver through a pointer dereferences the
-// bound pointer at the call. It returns the temporary, the bound right
-// hand side, and the call argument.
-func (fl *fileLower) ejectTupleRecv(s *ctMethodSite, sites []*ctMethodSite, ctx cfCtx, recvExpr syntax.Expr, recvOperand string, recvTyp types2.Type) (recvT, bindRecv, callRecv string) {
+func (fl *fileLower) ejectTupleRecv(s *ctMethodSite, recvOperand string, recvTyp types2.Type) (recvT, bindRecv, callRecv string) {
 	info := fl.pkg.info
 	recvT = fl.cswName("mtuprecv")
 	bindRecv = recvOperand
 	projTyp := recvTyp
-	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && recvTyp != nil {
-		if _, ok := types2.Unalias(rec.Sig.Params().At(0).Type()).(*types2.Pointer); ok {
-			if _, ok := types2.Unalias(recvTyp).(*types2.Pointer); !ok && ctTupleAddressable(info, recvExpr) {
-				bindRecv = "&" + recvOperand
-				projTyp = types2.NewPointer(recvTyp)
-			}
-		}
+	if s.tuple.recvAddr {
+		bindRecv = "&" + recvOperand
+		projTyp = types2.NewPointer(recvTyp)
 	}
 	callRecv, callTyp := fl.ejectMethodRecvProject(s, recvT, projTyp, false)
 	if rec := ctInstByID(info, s.id); rec != nil && rec.Sig != nil && rec.Sig.Params().Len() > 0 && callTyp != nil {
@@ -528,34 +481,31 @@ func (fl *fileLower) ejectTupleRecv(s *ctMethodSite, sites []*ctMethodSite, ctx 
 // value/pointer adjustment. Tuple ejection binds the unprojected receiver
 // before the tuple and projects the bound temporary at the call.
 func (fl *fileLower) ejectMethodRecvProject(s *ctMethodSite, recv string, recvTyp types2.Type, projected bool) (string, types2.Type) {
-	info := fl.pkg.info
-	sel := s.sel
-	if !projected {
-		if selection, ok := info.Selections[sel]; ok && selection != nil && len(selection.Index()) >= 2 {
-			if rec := ctInstByID(info, s.id); rec != nil {
-				if prom, _, ok := types2.LogosCtPromotedRecv(recvTyp, selection, rec.Origin); ok && prom != nil {
-					curTyp := recvTyp
-					for _, fi := range selection.Index()[:len(selection.Index())-1] {
-						curUn := types2.Unalias(curTyp)
-						if ptr, ok := curUn.(*types2.Pointer); ok {
-							curUn = types2.Unalias(ptr.Elem())
-						}
-						if named, ok := curUn.(*types2.Named); ok {
-							curUn = named.Underlying()
-						}
-						st, ok := curUn.(*types2.Struct)
-						if !ok || fi < 0 || fi >= st.NumFields() {
-							break
-						}
-						recv += "." + st.Field(fi).Name()
-						curTyp = st.Field(fi).Type()
-					}
-					recvTyp = prom
-				}
-			}
-		}
+	if projected {
+		return recv, recvTyp
 	}
-	return recv, recvTyp
+	rec := ctInstByID(fl.pkg.info, s.id)
+	if rec == nil {
+		return recv, recvTyp
+	}
+	fields, eff, ok := ctGroupRecvFields(recvTyp, s.sel, fl.pkg.info, rec.Origin)
+	if !ok {
+		return recv, recvTyp
+	}
+	return recv + fl.ejectMethodPath(s.sel, fields), eff
+}
+
+func (fl *fileLower) ejectMethodPath(sel *syntax.SelectorExpr, fields []*types2.Var) string {
+	var path strings.Builder
+	for _, field := range fields {
+		if base.LogosEject != "" && !field.Exported() && field.Pkg().Path() != fl.pkg.tpkg.Path() {
+			fl.cfError(sel.Sel.Pos(), "[comptime::unexported_in_exported] promoted comptime method %s requires unexported field %s of package %s", sel.Sel.Value, field.Name(), field.Pkg().Path())
+			return ""
+		}
+		path.WriteByte('.')
+		path.WriteString(field.Name())
+	}
+	return path.String()
 }
 
 // ejectMethodRecv applies promotion projection and receiver adjustment to
@@ -578,163 +528,104 @@ func (fl *fileLower) ejectMethodRecv(s *ctMethodSite, recv string, recvTyp types
 	return recv, recvTyp
 }
 
-// ejectTupleCallArg reports the single multi-result argument of a method
-// call, with the plain arguments before it. After the rewrite prepends the
-// receiver, such a call carries one tuple beside the receiver and needs a
-// desugar; in ejected source text the tuple is still the sole argument of
-// a method value call, or follows the receiver of a method expression.
-func ejectTupleCallArg(info *types2.Info, s *ctMethodSite) (tup *types2.Tuple, tupArg syntax.Expr, pre, rest []syntax.Expr, ok bool) {
-	if s.call.HasDots {
-		return nil, nil, nil, nil, false
-	}
-	args := s.call.ArgList
-	if s.methodExpr {
-		if len(args) == 0 {
-			return nil, nil, nil, nil, false
+func (fl *fileLower) ejectTupleCall(s *ctMethodSite, ctx cfCtx) {
+	decls, text := fl.ejectTupleOperands(s)
+	p := s.place
+	switch {
+	case p.before != nil:
+		*p.before += decls
+	case p.block != nil:
+		stmt := *p.block
+		start := cfStmtStart(ctx, stmt)
+		end := fl.hoistedStmtEnd(stmt)
+		fl.add(start, start, "{ "+decls)
+		fl.add(end, end, " }")
+	case p.list != nil:
+		start := cfStmtStart(ctx, (*p.list)[p.index])
+		fl.add(start, start, decls)
+	default:
+		results := fl.ejectTupleResults(s)
+		if results != "" {
+			text = "return " + text
 		}
-		args = args[1:]
+		text = "func()" + results + " { " + decls + text + " }()"
 	}
-	idx := -1
-	for i, arg := range args {
-		t, isTup := info.TypeOf(arg).(*types2.Tuple)
-		if !isTup || t.Len() < 2 {
-			continue
-		}
-		// As in the native lowering, only a call result or a map
-		// receive unpacks; a tuple-typed variable keeps the direct call.
-		switch syntax.Unparen(arg).(type) {
-		case *syntax.CallExpr, *syntax.IndexExpr:
-		default:
-			continue
-		}
-		if idx >= 0 {
-			return nil, nil, nil, nil, false
-		}
-		idx = i
-		tup = t
-		tupArg = arg
-	}
-	if idx < 0 {
-		return nil, nil, nil, nil, false
-	}
-	return tup, tupArg, args[:idx:idx], args, true
+	fl.add(s.start, s.end, text)
 }
 
-// ejectTupleText renders the immediately invoked function capturing the
-// receiver, the plain arguments before the tuple, and one multi-result
-// argument in evaluation order. preDecls holds the plain-argument
-// temporaries as text. recvT binds the receiver while recvArg carries the
-// value/pointer-adjusted form into the call, so a value receiver through
-// a pointer still sees the tuple's mutations. Spell renders each result
-// type; a result with no Go spelling degrades gracefully: one unspellable
-// result becomes any, while several fall back to plain rendering so
-// upstream Go reports the call.
-func ejectTupleText(eject, recv string, preNames []string, tupText, recvT, recvArg, vals, preDecls string, n int, spell func(types2.Type) string, rec *types2.LogosCtInst) (string, bool) {
-	var vsb strings.Builder
-	for k := 0; k < n; k++ {
-		if k != 0 {
-			vsb.WriteString(", ")
+func (fl *fileLower) ejectTupleOperands(s *ctMethodSite) (string, string) {
+	t := s.tuple
+	var decls, call strings.Builder
+	for _, outer := range slices.Backward(s.place.callbacksInsideOut) {
+		fun := syntax.Unparen(outer.Fun)
+		r := span{fl.off(syntax.StartPos(fun)), fl.off(syntax.EndPos(fun))}
+		name := fl.cswName("mtupfun")
+		decls.WriteString(name)
+		decls.WriteString(" := ")
+		decls.WriteString(fl.moveRegion(r, name))
+		decls.WriteString("; ")
+	}
+	recvT, bindRecv, callRecv := fl.ejectTupleRecv(s, fl.copyRegion(s.recv), fl.pkg.info.TypeOf(t.recv))
+	next := s.start
+	bind := func(slot int, r span, names, rhs string) {
+		decls.WriteString(s.prefixes.at(slot))
+		if bytes.IndexByte(fl.src[next:r.start], '/') >= 0 {
+			names = keepComments(fl.src, next, r.start, names)
 		}
-		vsb.WriteString(vals + strconv.Itoa(k))
+		decls.WriteString(names)
+		decls.WriteString(" := ")
+		decls.WriteString(rhs)
+		decls.WriteString("; ")
+		next = r.end
 	}
-	valsText := vsb.String()
-	var callb strings.Builder
-	callb.WriteString(eject)
-	callb.WriteByte('(')
-	callb.WriteString(recvArg)
-	for _, name := range preNames {
-		callb.WriteString(", ")
-		callb.WriteString(name)
-	}
-	callb.WriteString(", " + valsText + ")")
-	if rec == nil || rec.Sig == nil || rec.Sig.Results().Len() == 0 {
-		return "func() { " + recvT + " := " + recv + "; " + preDecls + valsText + " := " + tupText + "; " + callb.String() + " }()", true
-	}
-	results := make([]string, 0, rec.Sig.Results().Len())
-	for i := 0; i < rec.Sig.Results().Len(); i++ {
-		t := rec.Sig.Results().At(i).Type()
-		s := spell(t)
-		if _, ok := parseExprAt(s, rec.Origin.Pos()); !ok {
-			if len(results) != 0 || rec.Sig.Results().Len() != 1 {
-				return "", false
-			}
-			results = append(results, "any")
-			continue
-		}
-		results = append(results, s)
-	}
-	return "func() (" + strings.Join(results, ", ") + ") { " + recvT + " := " + recv + "; " + preDecls + valsText + " := " + tupText + "; return " + callb.String() + " }()", true
-}
-
-// tupleHoistTarget returns the go or defer statement holding the call
-// directly, with its kind, when temporaries must evaluate now rather
-// than at the deferred moment.
-func tupleHoistTarget(s *ctMethodSite, parents map[syntax.Node]syntax.Node) (syntax.Node, string, bool) {
-	cur := syntax.Node(s.call)
-	for {
-		p, ok := parents[cur]
-		if !ok {
-			return nil, "", false
-		}
-		if _, ok := p.(*syntax.ParenExpr); ok {
-			cur = p
-			continue
-		}
-		if st, ok := p.(*syntax.CallStmt); ok && st.Call == cur {
-			if st.Tok == syntax.Go {
-				return p, "go ", true
-			}
-			if st.Tok == syntax.Defer {
-				return p, "defer ", true
-			}
-		}
-		return nil, "", false
-	}
-}
-
-// ejectTupleHoist replaces a whole go or defer statement whose call takes
-// a multi-result argument with a block evaluating the receiver and the
-// results now.
-func (fl *fileLower) ejectTupleHoist(s *ctMethodSite, sites []*ctMethodSite, ctx cfCtx, stmt syntax.Node, kind string) string {
-	info := fl.pkg.info
-	eject := fl.pkg.ctEjectNames()[s.id]
-	recvExpr := s.sel.X
-	if s.methodExpr && len(s.call.ArgList) != 0 {
-		recvExpr = s.call.ArgList[0]
-	}
-	_, tupArg, pre, _, ok := ejectTupleCallArg(info, s)
-	tup, isTup := info.TypeOf(tupArg).(*types2.Tuple)
-	if !ok || !isTup || tup.Len() < 2 {
-		return fl.ejectMethodText(s, sites, ctx)
-	}
-	recvT, bindRecv, callRecv := fl.ejectTupleRecv(s, sites, ctx, recvExpr, fl.ejectMethodOperand(recvExpr, sites, ctx), info.TypeOf(recvExpr))
-	vals := fl.cswName("mtup")
-	var psb strings.Builder
-	var callb strings.Builder
-	callb.WriteString(eject)
-	callb.WriteByte('(')
-	callb.WriteString(callRecv)
-	for _, arg := range pre {
+	bind(0, s.recv, recvT, bindRecv)
+	call.WriteString(fl.ejectInstanceName(s.id, s.call.Pos()))
+	call.WriteByte('(')
+	call.WriteString(callRecv)
+	for i := range t.pre {
 		name := fl.cswName("mtup")
-		psb.WriteString(name + " := " + fl.ejectMethodOperand(arg, sites, ctx) + "; ")
-		callb.WriteString(", ")
-		callb.WriteString(name)
+		bind(i+1, s.args[i], name, fl.copyRegion(s.args[i]))
+		call.WriteString(", ")
+		call.WriteString(name)
 	}
-	var vsb strings.Builder
-	for k := 0; k < tup.Len(); k++ {
-		if k != 0 {
-			vsb.WriteString(", ")
+	call.WriteString(", ")
+	results := call.Len()
+	for i := range t.arity {
+		if i != 0 {
+			call.WriteString(", ")
 		}
-		vsb.WriteString(vals + strconv.Itoa(k))
+		call.WriteString(fl.cswName("mtup"))
 	}
-	valsText := vsb.String()
-	callb.WriteString(", " + valsText + ")")
-	return "{ " + recvT + " := " + bindRecv + "; " + psb.String() + valsText + " := " + fl.ejectMethodOperand(tupArg, sites, ctx) + "; " + kind + callb.String() + " }"
+	r := s.args[len(t.pre)]
+	bind(len(t.pre)+1, r, call.String()[results:], fl.copyRegion(r))
+	call.WriteByte(')')
+	return decls.String(), keepComments(fl.src, next, s.end, call.String())
 }
 
-// ejectMethodOperand renders one receiver or argument, substituting the
-// text of any method call nested inside it.
-func (fl *fileLower) ejectMethodOperand(e syntax.Expr, sites []*ctMethodSite, ctx cfCtx) string {
+func (fl *fileLower) ejectTupleResults(s *ctMethodSite) string {
+	rec := ctInstByID(fl.pkg.info, s.id)
+	if rec == nil || rec.Sig == nil {
+		base.Fatalf("logos: missing tuple method signature at %s", s.call.Pos().String())
+	}
+	results := rec.Sig.Results()
+	if results.Len() == 0 {
+		return ""
+	}
+	pos := s.call.Pos()
+	names := make([]string, results.Len())
+	for i := range names {
+		t := results.At(i).Type()
+		_, text, ok := fl.ctTupleResultSpelling(pos, t, rec.Origin)
+		if !ok {
+			fl.cfError(pos, "[comptime::unexported_in_exported] cannot name result %s of comptime method %s", t, s.sel.Sel.Value)
+			return ""
+		}
+		names[i] = text
+	}
+	return " (" + strings.Join(names, ", ") + ")"
+}
+
+func (fl *fileLower) ejectMethodOperand(e syntax.Expr, ctx cfCtx) string {
 	start, end := fl.off(syntax.StartPos(e)), cfExactEnd(ctx, e)
 	// A call operand ends at its closing parenthesis, which
 	// syntax.EndPos does not reach: it stops at the last argument,
@@ -746,38 +637,7 @@ func (fl *fileLower) ejectMethodOperand(e syntax.Expr, sites []*ctMethodSite, ct
 			end = callEnd
 		}
 	}
-	var inner []*ctMethodSite
-	for _, s := range sites {
-		// An operand that is exactly one nested call matches that
-		// call. The enclosing site itself always extends past the
-		// operand, so it never matches here.
-		if start <= s.start && s.end <= end {
-			inner = append(inner, s)
-		}
-	}
-	if len(inner) == 0 {
-		return string(fl.src[start:end])
-	}
-	// Outermost first when sites share a start, so a contained site
-	// never renders twice.
-	slices.SortFunc(inner, func(a, b *ctMethodSite) int {
-		if c := cmp.Compare(a.start, b.start); c != 0 {
-			return c
-		}
-		return cmp.Compare(b.end, a.end)
-	})
-	var b strings.Builder
-	pos := start
-	for _, s := range inner {
-		if s.start < pos {
-			continue
-		}
-		b.WriteString(string(fl.src[pos:s.start]))
-		b.WriteString(fl.ejectMethodText(s, sites, ctx))
-		pos = s.end
-	}
-	b.WriteString(string(fl.src[pos:end]))
-	return b.String()
+	return fl.copyRegion(span{start, end})
 }
 
 // markEjectSite records one node whose text vanishes in ejected output.
@@ -815,7 +675,9 @@ func (fl *fileLower) ejectCtSite(name *syntax.Name, parents map[syntax.Node]synt
 		}
 	}
 	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}
-	fl.add(offAt(fl.start, syntax.StartPos(replaced[0])), cfExactEnd(ctx, site), eject)
+	erased := span{offAt(fl.start, syntax.StartPos(replaced[0])), cfExactEnd(ctx, site)}
+	fl.dropInner(erased)
+	fl.add(erased.start, erased.end, eject)
 	if fl.ejectSites == nil {
 		fl.ejectSites = make(map[syntax.Node]bool)
 	}
@@ -828,32 +690,35 @@ func (fl *fileLower) ejectCtSite(name *syntax.Name, parents map[syntax.Node]synt
 // ejectBlankImport blanks, in the ejected text only, an import that only
 // renamed call sites used.
 func (fl *fileLower) ejectBlankImport(imp *syntax.ImportDecl) {
+	if ctEjectRetained[imp] != nil {
+		return
+	}
 	path, _ := strconv.Unquote(imp.Path.Value)
-	if _, owned := ownedEjectImports[fl.file][path]; owned {
+	local, ok := fl.cfImportLocalName(imp)
+	if qualifier, owned := ownedEjectImports[fl.file][path]; owned && ok && qualifier == local {
 		return
 	}
 	fl.cfBlankImportText(imp)
-	fl.ejectHideImport(path)
+	hideEjectImport(imp)
 	fl.changed = true
 }
 
-func (fl *fileLower) ejectHideImport(path string) {
+func hideEjectImport(imp *syntax.ImportDecl) {
+	if base.LogosEject == "" {
+		return
+	}
 	if ctEjectBlanked == nil {
-		ctEjectBlanked = make(map[*syntax.File]map[string]bool)
+		ctEjectBlanked = make(map[*syntax.ImportDecl]bool)
 	}
-	if ctEjectBlanked[fl.file] == nil {
-		ctEjectBlanked[fl.file] = make(map[string]bool)
-	}
-	ctEjectBlanked[fl.file][path] = true
+	ctEjectBlanked[imp] = true
 }
 
 // EjectCtInstances appends to edits the ejected source of every checked
 // comptime instance of the package. An instance whose defining package can
 // hold it (ctEjectOwners) is printed once, in a generated file of that
-// package, through the owned-request transport. Any other instance is
-// printed as plain Go in the file of its first call site, non-test files
-// first; an instance that only another instance calls joins the file of its
-// caller. The printer resolves each reference from the destination package.
+// package, through the owned-request transport. Other instances retain the
+// call site's build constraints in a separate file if imports hide
+// predeclared names.
 // An inaccessible function can use an exported bridge in the defining package.
 func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, edits map[*syntax.File][]Edit) error {
 	recs := ctEjectRecords(info)
@@ -873,10 +738,15 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 	if len(order) == 0 {
 		return nil
 	}
+	if len(info.LogosCtInitWitnesses) != 0 {
+		if err := ejectCtInitEdges(info, order, src, edits); err != nil {
+			return err
+		}
+	}
 	slices.SortStableFunc(order, func(a, b *syntax.File) int {
 		return cmp.Compare(ctEjectTestRank(a), ctEjectTestRank(b))
 	})
-	placed, owned := ctEjectPlace(order, info.LogosCtSiteKeys, byID, owners)
+	placed, owned := ctEjectPlace(order, info, byID, owners)
 	for i, file := range order {
 		if len(placed[i]) == 0 {
 			continue
@@ -888,6 +758,12 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 			if err := p.instance(byID[id]); err != nil {
 				return err
 			}
+		}
+		if p.file == nil {
+			if err := ctEjectLocalFile(pkg, file, p.text.String()); err != nil {
+				return err
+			}
+			continue
 		}
 		edits[file] = append(edits[file], p.edits(src[file])...)
 	}
@@ -905,7 +781,7 @@ func EjectCtInstances(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 // same source and merge into one file.
 func ctEjectOwned(rec *types2.LogosCtInst, names map[string]string, owners map[string]*types2.Package, sites map[string]*syntax.VarDecl, records map[string]*types2.LogosCtInst) error {
 	owner := rec.Origin.Pkg()
-	p := &ctEjectPrinter{consumer: owner, importPath: owner.Path(), names: names, owners: owners, records: records, imports: make(map[string]string), taken: make(map[string]bool), sites: sites}
+	p := &ctEjectPrinter{consumer: owner, importPath: owner.Path(), names: names, owners: owners, records: records, taken: make(map[string]bool), sites: sites}
 	if err := p.instance(rec); err != nil {
 		return err
 	}
@@ -932,10 +808,44 @@ func ctEjectTestRank(file *syntax.File) int {
 	return 0
 }
 
-// ctEjectPlace returns, per file of order, the instances printed in that
-// file, in breadth-first order from the file's own call sites, and the
+func ctEjectLocalFile(pkg *types2.Package, file *syntax.File, text string) error {
+	path := cmp.Or(base.LogosEjectImportPath, pkg.Path())
+	decl := logosowned.Declaration{Owner: path, File: ownedDeclBasename(file.Pos().FileBase().Filename())}
+	if !emitOwnedSource(path, pkg.Name(), "", "package "+pkg.Name()+"\n"+text+"\n", []logosowned.Declaration{decl}) {
+		return fmt.Errorf("cannot emit declarations for %s", path)
+	}
+	return nil
+}
+
+func ctEjectBuiltinAlias(consumer *types2.Package, from string, origin *types2.Func, obj *types2.TypeName) (string, error) {
+	owner := origin.Pkg()
+	if !ctEjectWritable(owner) || !ctImportAllowed(consumer, from, owner) || !hasLogosFacts(owner) || !ctTupleBinds(owner.Scope(), syntax.Pos{}, obj) {
+		return "", &CtEjectRefusal{origin.Pos(), fmt.Sprintf("[portability::eject_import_visibility] cannot name predeclared type %s in package %s for %s", obj.Name(), from, origin.FullName())}
+	}
+	name := "Logos_Builtin_" + obj.Name()
+	source := "package " + owner.Name() + "\ntype " + name + " = " + obj.Name() + "\n"
+	decl := logosowned.Declaration{Owner: owner.Path(), File: ownedDeclBasename(origin.Pos().FileBase().Filename())}
+	if !emitOwnedSource(owner.Path(), owner.Name(), "", source, []logosowned.Declaration{decl}) {
+		return "", fmt.Errorf("cannot emit predeclared type %s in %s", obj.Name(), owner.Path())
+	}
+	return name, nil
+}
+
+func ctEjectImportName(imp *syntax.ImportDecl, info *types2.Info) *types2.PkgName {
+	if ctEjectBlanked[imp] {
+		return nil
+	}
+	if pn := ctEjectRetained[imp]; pn != nil {
+		return pn
+	}
+	return info.PkgNameOf(imp)
+}
+
+// ctEjectPlace returns, per file of order, the instances reached from its
+// call sites in breadth-first order and the
 // instances printed in their defining package.
-func ctEjectPlace(order []*syntax.File, keys map[*syntax.Name]string, byID map[string]*types2.LogosCtInst, owners map[string]*types2.Package) ([][]string, []string) {
+func ctEjectPlace(order []*syntax.File, info *types2.Info, byID map[string]*types2.LogosCtInst, owners map[string]*types2.Package) ([][]string, []string) {
+	keys := info.LogosCtSiteKeys
 	rank := make(map[*syntax.PosBase]int, len(order))
 	for i, f := range order {
 		rank[f.Pos().FileBase()] = i
@@ -1004,7 +914,7 @@ type ctEjectPrinter struct {
 	names       map[string]string
 	owners      map[string]*types2.Package
 	records     map[string]*types2.LogosCtInst
-	imports     map[string]string
+	imports     map[string][]string
 	taken       map[string]bool
 	locals      map[string]bool
 	caseAliases *unionCaseAliases
@@ -1027,31 +937,30 @@ type ctEjectImport struct {
 }
 
 func newCtEjectPrinter(consumer *types2.Package, info *types2.Info, file *syntax.File, names map[string]string, owners map[string]*types2.Package) *ctEjectPrinter {
-	p := &ctEjectPrinter{consumer: consumer, file: file, names: names, owners: owners, imports: make(map[string]string), taken: make(map[string]bool)}
+	p := &ctEjectPrinter{consumer: consumer, file: file, names: names, owners: owners, imports: make(map[string][]string), taken: make(map[string]bool)}
 	p.importPath = cmp.Or(base.LogosEjectImportPath, consumer.Path())
-	blanked := ctEjectBlanked[file]
 	for _, decl := range file.DeclList {
 		imp, ok := decl.(*syntax.ImportDecl)
 		if !ok || imp.Path == nil || imp.LocalPkgName != nil && imp.LocalPkgName.Value == ctTraceRT {
 			continue
 		}
 		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil || blanked[path] {
+		if err != nil {
 			continue
 		}
-		var pn *types2.PkgName
-		if imp.LocalPkgName != nil {
-			pn, _ = info.Defs[imp.LocalPkgName].(*types2.PkgName)
-		} else {
-			pn, _ = info.Implicits[imp].(*types2.PkgName)
-		}
+		pn := ctEjectImportName(imp, info)
 		if pn == nil || pn.Name() == "_" || pn.Name() == "." {
 			continue
 		}
-		p.taken[pn.Name()] = true
-		if _, ok := p.imports[path]; !ok {
-			p.imports[path] = pn.Name()
+		if types2.Universe.Lookup(pn.Name()) != nil {
+			p.file = nil
+			return p
 		}
+		p.taken[pn.Name()] = true
+		p.imports[path] = append(p.imports[path], pn.Name())
+	}
+	for _, qualifier := range ownedEjectImports[file] {
+		p.taken[qualifier] = true
 	}
 	return p
 }
@@ -1062,18 +971,21 @@ func (p *ctEjectPrinter) alias(pkg *types2.Package) string {
 		return pkg.Name()
 	}
 	if p.file == nil {
-		return ownedOwnerImport(p.consumer.Path(), pkg.Path())
+		return ownedOwnerImport(p.importPath, pkg.Path())
 	}
-	if name, ok := p.imports[pkg.Path()]; ok && !p.locals[name] {
-		return name
+	path := pkg.Path()
+	for _, name := range p.imports[path] {
+		if !p.locals[name] {
+			return name
+		}
 	}
 	name := pkg.Name()
-	for i := 2; p.taken[name] || p.locals[name] || p.consumer.Scope().Lookup(name) != nil; i++ {
+	for i := 2; name == p.own || p.taken[name] || p.locals[name] || p.consumer.Scope().Lookup(name) != nil || types2.Universe.Lookup(name) != nil; i++ {
 		name = pkg.Name() + strconv.Itoa(i)
 	}
 	p.taken[name] = true
-	p.imports[pkg.Path()] = name
-	p.added = append(p.added, ctEjectImport{name, pkg.Path()})
+	p.imports[path] = append(p.imports[path], name)
+	p.added = append(p.added, ctEjectImport{name, path})
 	return name
 }
 
@@ -1091,7 +1003,21 @@ func (p *ctEjectPrinter) typeText(t types2.Type) string {
 		if pkg := obj.Pkg(); pkg != nil && pkg.Path() != p.consumer.Path() && !obj.Exported() && p.visibilityErr == nil {
 			p.visibilityErr = p.unexported(p.origin.Pos(), obj.Name(), pkg.Path())
 		}
-	})
+	}, p.builtinTypeName)
+}
+
+func (p *ctEjectPrinter) builtinTypeName(obj *types2.TypeName) string {
+	if obj.Parent() != types2.Universe || p.consumer.Scope().Lookup(obj.Name()) == nil || ctTupleBinds(p.consumer.Scope(), syntax.Pos{}, obj) {
+		return ""
+	}
+	name, err := ctEjectBuiltinAlias(p.consumer, p.importPath, p.origin, obj)
+	if err != nil {
+		if p.visibilityErr == nil {
+			p.visibilityErr = err
+		}
+		return ""
+	}
+	return p.alias(p.origin.Pkg()) + "." + name
 }
 
 // instName returns the ejected spelling of a call of instance id, or false
@@ -1173,6 +1099,11 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 				slot.Set(reflect.ValueOf(syntax.NewName(e.Pos(), name)))
 				return
 			}
+		}
+		if capture, ok := capturedOptReceivers[e]; ok && capture.owner.Path() != p.consumer.Path() {
+			slots = append(slots, ctEjectSlot{slot, reflect.ValueOf(e)})
+			slot.Set(reflect.ValueOf(capture.call(e.Pos(), p.alias(capture.owner))))
+			return
 		}
 		if sel, ok := e.(*syntax.SelectorExpr); ok {
 			if bare, ok := p.selfBare(sel, facts); ok {
@@ -1282,6 +1213,13 @@ func (p *ctEjectPrinter) instance(rec *types2.LogosCtInst) (err error) {
 			continue
 		}
 		b.WriteString("\n\n")
+		if fn, ok := helper.(*syntax.FuncDecl); ok {
+			if params := facts.LogosCtEjectParams[fn]; params != nil {
+				source := *fn
+				source.TParamList = params
+				helper = &source
+			}
+		}
 		if _, err := syntax.Fprint(&b, ctEjectUngrouped(helper), 0); err != nil {
 			return err
 		}
@@ -1380,6 +1318,13 @@ func (p *ctEjectPrinter) nameText(n *syntax.Name, facts *types2.Info, renames ma
 		return p.constText(c), nil
 	}
 	if name, ok := renames[obj]; ok {
+		if args := facts.LogosCtEjectArgs[n]; len(args) != 0 {
+			types := make([]string, len(args))
+			for i, t := range args {
+				types[i] = p.caseTypeText(t, facts)
+			}
+			return name + "[" + strings.Join(types, ", ") + "]", nil
+		}
 		if p.boxed[obj] {
 			return "(*" + name + ")", nil
 		}
@@ -1390,6 +1335,11 @@ func (p *ctEjectPrinter) nameText(n *syntax.Name, facts *types2.Info, renames ma
 	}
 	pkg := obj.Pkg()
 	if pkg == nil {
+		if typ, ok := obj.(*types2.TypeName); ok {
+			if name := p.builtinTypeName(typ); name != "" {
+				return name, nil
+			}
+		}
 		return n.Value, nil
 	}
 	member := sels[n] || ctEjectMember(obj)
@@ -1562,7 +1512,6 @@ func ctEjectLocals(roots []syntax.Node, facts *types2.Info) map[string]bool {
 }
 
 func (p *ctEjectPrinter) edits(src []byte) []Edit {
-	base := p.file.Pos().FileBase()
 	var out []Edit
 	if len(p.added) != 0 {
 		var b strings.Builder
@@ -1570,11 +1519,11 @@ func (p *ctEjectPrinter) edits(src []byte) []Edit {
 			fmt.Fprintf(&b, "\n\nimport %s %q", imp.name, imp.path)
 		}
 		pos := p.file.PkgName.Pos()
-		at := syntax.MakePos(base, pos.Line(), pos.Col()+uint(len(p.file.PkgName.Value)))
+		at := syntax.MakePos(p.file.Pos().FileBase(), pos.Line(), pos.Col()+uint(len(p.file.PkgName.Value)))
 		out = append(out, Edit{Start: at, End: at, Text: b.String()})
 	}
 	line := uint(1 + bytes.Count(src, []byte{'\n'}))
 	col := uint(len(src) - bytes.LastIndexByte(src, '\n'))
-	end := syntax.MakePos(base, line, col)
+	end := syntax.MakePos(p.file.Pos().FileBase(), line, col)
 	return append(out, Edit{Start: end, End: end, Text: p.text.String() + "\n"})
 }

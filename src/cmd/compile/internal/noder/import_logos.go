@@ -143,6 +143,8 @@ func preloadLogosOwners(m *gcimports, pr *pkgbits.PkgDecoder, selfPath string) e
 	return nil
 }
 
+const missingLogosCtMethodTable = "logos: %s was built without the comptime method table; rebuild it with this toolchain"
+
 func readImportFileImpl(m *gcimports, path string) (pkg1 *types.Pkg, pkg2 *types2.Package, err error) {
 	target, packages := typecheck.Target, m.packages
 	path, err = resolveImportPath(path)
@@ -212,9 +214,17 @@ func readImportFileImpl(m *gcimports, path string) (pkg1 *types.Pkg, pkg2 *types
 
 	pr := pkgbits.NewPkgDecoder(pkg1.Path, data)
 
-	restoreUnions := m.logos.restoreOverlay && logosFacts != nil && !logosFacts.GoPackage
+	logosArchive := logosFacts != nil && !logosFacts.GoPackage
+	restoreUnions := m.logos.restoreOverlay && logosArchive
 	if restoreUnions && !logosFacts.CheckedUnionTypes {
 		err = fmt.Errorf("logos: %s was built without checked union types; rebuild it with this toolchain", path)
+		undo()
+		return
+	}
+
+	hasCtMethodTable := logosFacts != nil && logosFacts.CtMethodTable
+	if logosArchive && !hasCtMethodTable {
+		err = fmt.Errorf(missingLogosCtMethodTable, path)
 		undo()
 		return
 	}
@@ -230,7 +240,9 @@ func readImportFileImpl(m *gcimports, path string) (pkg1 *types.Pkg, pkg2 *types
 	if m.logos.isLogos {
 		ct = &m.logos.ct
 	}
-	readPackage(newPkgReader(pr), pkg1, false, ct)
+	irReader := newPkgReader(pr)
+	irReader.logosCtMethodTable = hasCtMethodTable
+	readPackage(irReader, pkg1, false, ct)
 	if restoreUnions {
 		pkg2 = importer.ReadLogosPackage(m.ctxt, packages, pr)
 	} else {

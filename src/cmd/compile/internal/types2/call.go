@@ -310,6 +310,7 @@ func (check *Checker) callExpr(x *operand, call *syntax.CallExpr) exprKind {
 		return statement
 	}
 	sig := u.(*Signature) // u must be a signature per the commonUnder condition
+	check.logosCtMarkDirectCall(call.Fun)
 
 	// Capture wasGeneric before sig is potentially instantiated below.
 	wasGeneric := sig.TypeParams().Len() > 0
@@ -639,6 +640,9 @@ func (check *Checker) arguments(call *syntax.CallExpr, sig *Signature, targs []T
 		for i, arg := range args {
 			// generic arguments cannot have a defined (*Named) type - no need for underlying type below
 			if asig, _ := arg.typ().(*Signature); asig != nil && asig.TypeParams().Len() > 0 {
+				if check.conf.Logos && asig.recvold != nil && check.logosCtUninstantiatedMethodValue(arg) {
+					return
+				}
 				// The argument type is a generic function signature. This type is
 				// pointer-identical with (it's copied from) the type of the generic
 				// function argument and thus the function object.

@@ -732,15 +732,14 @@ func (fl *fileLower) optSelectName(e *syntax.OptSelectExpr) string {
 }
 
 func (fl *fileLower) selectAccessBare(recv syntax.Expr, e *syntax.OptSelectExpr) (syntax.Expr, string) {
-	pos := e.Pos()
 	sel := fl.optSelectName(e)
-	return fl.selectAccess(e, selOf(pos, recv, sel), "."+sel)
+	return fl.selectAccess(e, fl.optMember(recv, e, sel), "."+sel)
 }
 
 func (fl *fileLower) selectAccessPresent(recv syntax.Expr, e *syntax.OptSelectExpr) (syntax.Expr, string) {
 	pos := e.Pos()
 	sel := fl.optSelectName(e)
-	return fl.selectAccess(e, selOf(pos, selOf(pos, recv, "Value"), sel), ".Value."+sel)
+	return fl.selectAccess(e, fl.optMember(selOf(pos, recv, "Value"), e, sel), ".Value."+sel)
 }
 
 func (fl *fileLower) selectAccess(e *syntax.OptSelectExpr, native syntax.Expr, suffix string) (syntax.Expr, string) {
@@ -1661,6 +1660,44 @@ func (fl *fileLower) lookupFinish(e *syntax.IndexExpr, lbrack, rbrack int, id in
 	return call
 }
 
+func (fl *fileLower) lowerCoalesceFallback(y syntax.Expr, target types2.Type) (syntax.Expr, int) {
+	var lowered syntax.Expr
+	var end int
+	if _, chain := syntax.Unparen(y).(*syntax.CoalesceExpr); chain {
+		lowered = fl.lowerOptExpr(y)
+		end = fl.coalesceEnd(lowered)
+	} else {
+		end = fl.coalesceEnd(y)
+		lowered = fl.lowerOptExpr(y)
+	}
+	return fl.wrapKnown(lowered, fl.optType(y), target), end
+}
+
+func (fl *fileLower) coalesceEnd(y syntax.Expr) int {
+	inner := syntax.Unparen(y)
+	if r, ok := fl.wrapSpan[inner]; ok {
+		if inner == y {
+			return r.end
+		}
+		r.start = fl.off(y.Pos())
+		for e := y; e != inner; e = e.(*syntax.ParenExpr).X {
+			close := firstTokenStart(fl.src, r.end)
+			if close >= len(fl.src) || fl.src[close] != ')' {
+				break
+			}
+			r.end = close + len(")")
+		}
+		fl.wrapSpan[y] = r
+		return r.end
+	}
+	start := fl.off(leftmostOf(y))
+	through := start
+	if rbrace, ok := lastBraceOf(y); ok {
+		through = fl.off(rbrace) + 1
+	}
+	return fl.exprEndThrough(start, through)
+}
+
 func (fl *fileLower) lowerCoalesce(e *syntax.CoalesceExpr) syntax.Expr {
 	opt := fl.coeType(e.X)
 	ux, isIndex := syntax.Unparen(e.X).(*syntax.IndexExpr)
@@ -1690,19 +1727,13 @@ func (fl *fileLower) lowerCoalesce(e *syntax.CoalesceExpr) syntax.Expr {
 		ResultList: []*syntax.Field{at(&syntax.Field{Type: resultType}, pos)},
 	}, pos)
 	qoff := fl.off(pos)
-	yStart := fl.off(leftmostOf(e.Y))
-	through := yStart
-	if rbrace, ok := lastBraceOf(e.Y); ok {
-		through = fl.off(rbrace) + 1
-	}
-	yEnd := fl.exprEndThrough(yStart, through)
 	fl.add(qoff, qoff+2, "")
 	if mapRead {
 		mStart, _, rbrack := fl.lookupSpans(ux)
 		fl.deleteGroupingParens(mStart, qoff)
 		xStart := fl.off(fl.optHeadStart(e.X))
 		xEnd := rbrack + 1
-		wy := fl.wrapKnown(fl.lowerOptExpr(e.Y), fl.optType(e.Y), opt.Elem)
+		wy, yEnd := fl.lowerCoalesceFallback(e.Y, opt.Elem)
 		rawIdx := ux.Index
 		idxT := fl.optType(rawIdx)
 		ux.X = fl.lowerOptExpr(ux.X)
@@ -1729,7 +1760,7 @@ func (fl *fileLower) lowerCoalesce(e *syntax.CoalesceExpr) syntax.Expr {
 	openParen, closeParen := headerParens(e.X)
 	fl.addOwned(id, xStart, xStart, closure.head("func() "+etext, []string{etext})+" { "+closure.prefix(nil)+"if "+optTemp+" := "+openParen)
 	nx := fl.lowerOptReceiver(e.X)
-	wy := fl.wrapKnown(fl.lowerOptExpr(e.Y), fl.optType(e.Y), opt.Elem)
+	wy, yEnd := fl.lowerCoalesceFallback(e.Y, opt.Elem)
 	xEnd := lastTokenEnd(fl.src, xStart, qoff)
 	init := defineOf(pos, []syntax.Expr{nameOf(pos, optTemp)}, []syntax.Expr{nx})
 	var cond syntax.Expr
@@ -2132,7 +2163,7 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 		}
 		return e
 	}
-	sig := fl.optCallSig(ox, osel.Sel.Value)
+	sig := fl.optCallSig(osel)
 	if sig == nil {
 		osel.X = fl.lowerOptReceiver(osel.X)
 		e.Fun = osel
@@ -2142,7 +2173,11 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 		return e
 	}
 	closure := fl.newGroupClosure(e)
-	xStart := fl.off(fl.optLeftmost(osel.X))
+	xStart := fl.off(fl.optHeadStart(osel.X))
+	if _, grouped := e.Fun.(*syntax.ParenExpr); grouped {
+		start := fl.off(e.Fun.Pos())
+		fl.add(start, xStart, keepComments(fl.src, start, xStart, ""))
+	}
 	rs := sig.Results()
 	n := rs.Len()
 	rTexts := make([]string, n)
@@ -2170,47 +2205,41 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 	default:
 		headText = "func() (" + strings.Join(rTexts, ", ") + ")"
 	}
-	fl.addOwned(id, xStart, xStart, closure.head(headText, rTexts)+" { "+closure.prefix(nil)+"if "+optTemp+" := ")
+	open, close := headerParens(osel.X)
+	address := fl.optReceiverAddress(osel)
+	if address {
+		open = "&" + open
+	}
+	fl.addOwned(id, xStart, xStart, closure.head(headText, rTexts)+" { "+closure.prefix(nil)+"if "+optTemp+" := "+open)
 	nx := fl.lowerOptReceiver(osel.X)
+	if address {
+		nx = addrOf(nx.Pos(), nx)
+	}
 	params := sig.Params()
 	for i, a := range e.ArgList {
 		la := fl.lowerOptExpr(a)
 		e.ArgList[i] = fl.wrapKnown(la, fl.optType(a), fl.paramTarget(params, sig.Variadic(), e.HasDots, len(e.ArgList), i))
 	}
-	bareRecv := types2.LogosOptionIsBare(ox.Elem)
-	recv := nameOf(pos, optTemp)
-	var racc syntax.Expr
-	var accSuffix string
-	if bareRecv {
-		racc, accSuffix = fl.selectAccessBare(recv, osel)
-	} else {
-		racc, accSuffix = fl.selectAccessPresent(recv, osel)
-	}
-	var cond syntax.Expr
-	var condT string
-	if bareRecv {
-		cond = notNil(pos, nameOf(pos, optTemp))
-		condT = optTemp + " != nil"
-	} else {
-		cond = selOf(pos, nameOf(pos, optTemp), "Present")
-		condT = optTemp + ".Present"
-	}
+	g := fl.optGuard(e, osel, ox, optTemp)
+	g.splitTuple(fl, e, fl.moveOptReceiver, closure)
 	xEnd := lastTokenEnd(fl.src, xStart, fl.off(pos))
-	selEnd := fl.off(osel.Sel.Pos()) + len(osel.Sel.Value)
-	lparen, rparen := fl.findCallParens(selEnd)
+	lparen, rparen := fl.findCallParens(fl.off(e.Pos()))
+	calleeText := keepComments(fl.src, xEnd, lparen, g.callee)
 	argsText := fl.lazyText(span{start: lparen, end: rparen + 1})
 	init := defineOf(pos, []syntax.Expr{nameOf(pos, optTemp)}, []syntax.Expr{nx})
-	call := callOf(pos, racc, e.ArgList)
+	call := callOf(e.Pos(), g.fun, e.ArgList)
+	call.HasDots = e.HasDots
+	guard := cat(gen(close+"; "+g.test+" { "), g.text)
 	switch rs.Len() {
 	case 0:
 		invoke := exprStmtOf(pos, call)
 		lit := at(&syntax.FuncLit{
 			Type: at(&syntax.FuncType{}, pos),
 			Body: blockOf(pos, []syntax.Stmt{
-				ifOf(pos, init, cond, []syntax.Stmt{invoke}),
+				ifOf(pos, init, g.cond, append(g.pre, invoke)),
 			}),
 		}, pos)
-		fl.addT(xEnd, rparen+1, cat(gen("; "+condT+" { "+closure.prefix(invoke)+optTemp+accSuffix), argsText, gen(" }; "+closure.voidReturn()+"}()")))
+		fl.addT(xEnd, rparen+1, cat(guard, gen(closure.prefix(invoke)+calleeText), argsText, gen(" }; "+closure.voidReturn()+"}()")))
 		out := callOf(pos, lit, nil)
 		fl.carryType(out, e)
 		fl.wrapSpan[out] = span{start: xStart, end: rparen + 1}
@@ -2233,13 +2262,14 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 			ParamList:  []*syntax.Field{},
 			ResultList: []*syntax.Field{at(&syntax.Field{Type: resultType}, pos)},
 		}, pos)
+		invoke := returnOf(pos, []syntax.Expr{some})
 		body := []syntax.Stmt{
-			ifOf(pos, init, cond, []syntax.Stmt{returnOf(pos, []syntax.Expr{some})}),
+			ifOf(pos, init, g.cond, append(g.pre, invoke)),
 			returnOf(pos, []syntax.Expr{none}),
 		}
 		lit := at(&syntax.FuncLit{Type: signature, Body: blockOf(pos, body)}, pos)
 		fl.addT(xEnd, rparen+1, cat(
-			gen("; "+condT+" { "+closure.prefix(body[0].(*syntax.IfStmt).Then.List[0])+"return "+someHead+optTemp+accSuffix),
+			guard, gen(closure.prefix(invoke)+"return "+someHead+calleeText),
 			argsText,
 			gen(someTail+closure.success()+" }; return "+noneT+closure.success()+" }()"),
 		))
@@ -2283,12 +2313,12 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 			returnOf(pos, rets),
 		}
 		body := []syntax.Stmt{
-			ifOf(pos, init, cond, then),
+			ifOf(pos, init, g.cond, append(g.pre, then...)),
 			returnOf(pos, noneNodes),
 		}
 		lit := at(&syntax.FuncLit{Type: signature, Body: blockOf(pos, body)}, pos)
 		fl.addT(xEnd, rparen+1, cat(
-			gen("; "+condT+" { "+closure.prefix(then[0])+strings.Join(headNames, ", ")+" := "+optTemp+accSuffix),
+			guard, gen(closure.prefix(then[0])+strings.Join(headNames, ", ")+" := "+calleeText),
 			argsText,
 			gen("; return "+strings.Join(retWraps, ", ")+closure.success()+" }; return "+strings.Join(noneList, ", ")+closure.success()+" }()"),
 		))
@@ -2302,12 +2332,14 @@ func (fl *fileLower) lowerOptCall(e *syntax.CallExpr, osel *syntax.OptSelectExpr
 }
 
 type optDeferGoWork struct {
-	osel  *syntax.OptSelectExpr
-	ox    *types2.Option
-	nx    syntax.Expr
-	lv    string
-	rpos  syntax.Pos
-	isTry bool
+	osel      *syntax.OptSelectExpr
+	ox        *types2.Option
+	nx        syntax.Expr
+	lv        string
+	head      syntax.Pos
+	rpos      syntax.Pos
+	isTry     bool
+	argsBound bool
 }
 
 func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
@@ -2333,12 +2365,13 @@ func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
 	if ox == nil {
 		return false
 	}
-	sig := fl.optCallSig(ox, osel.Sel.Value)
+	sig := fl.optCallSig(osel)
 	if sig == nil {
 		return false
 	}
 	lv := fmt.Sprintf("_logos_d%d", fl.nextWrapID())
-	rpos := fl.optLeftmost(osel.X)
+	head := fl.optHeadStart(e.Fun)
+	rpos := fl.optHeadStart(osel.X)
 	osel.X = fl.lowerOptReceiver(osel.X)
 	for i, a := range e.ArgList {
 		target := fl.paramTarget(sig.Params(), sig.Variadic(), e.HasDots, len(e.ArgList), i)
@@ -2347,7 +2380,8 @@ func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
 	if fl.optDeferGoPend == nil {
 		fl.optDeferGoPend = make(map[*syntax.CallExpr]optDeferGoWork)
 	}
-	fl.optDeferGoPend[e] = optDeferGoWork{osel: osel, ox: ox, nx: osel.X, lv: lv, rpos: rpos, isTry: try}
+	fl.optDeferGoPend[e] = optDeferGoWork{osel: osel, ox: ox, nx: osel.X, lv: lv, head: head, rpos: rpos, isTry: try}
+	e.Fun = osel
 	return true
 }
 
@@ -2361,13 +2395,14 @@ func optElemBase(t types2.Type) types2.Type {
 	return t
 }
 
-func (fl *fileLower) optCallSig(ox *types2.Option, name string) *types2.Signature {
-	obj, _, _ := types2.LookupFieldOrMethod(optElemBase(ox.Elem), true, fl.pkg.tpkg, name)
-	if obj == nil {
-		return nil
+func (fl *fileLower) optCallSig(sel *syntax.OptSelectExpr) *types2.Signature {
+	if sig := fl.instCallSig((*syntax.SelectorExpr)(sel)); sig != nil {
+		return sig
 	}
-	sig, _ := obj.Type().Underlying().(*types2.Signature)
-	return sig
+	if opt := fl.asOption(fl.optType(sel)); opt != nil {
+		return optSigType(opt.Elem)
+	}
+	return nil
 }
 
 func (fl *fileLower) lowerOptDeferGo(s *syntax.CallStmt, lowerCall func(syntax.Stmt) []syntax.Stmt) ([]syntax.Stmt, bool) {
@@ -2395,27 +2430,37 @@ func (fl *fileLower) lowerOptDeferGoWith(s *syntax.CallStmt, lowerCall func(synt
 		return nil, false
 	}
 	w, ok := fl.optDeferGoPend[e]
-	if !ok {
+	if !ok || syntax.Unparen(e.Fun) != w.osel {
 		return nil, false
 	}
-	delete(fl.optDeferGoPend, e)
-	pos := w.osel.Pos()
-	rpos := w.rpos
-	recvName := nameOf(rpos, w.lv)
-	var cond, callee syntax.Expr
-	var condT, accSuffix string
-	if types2.LogosOptionIsBare(w.ox.Elem) {
-		cond, condT = notNil(pos, nameOf(pos, w.lv)), w.lv+" != nil"
-		callee, accSuffix = fl.selectAccessBare(recvName, w.osel)
-	} else {
-		cond, condT = selOf(pos, nameOf(pos, w.lv), "Present"), w.lv+".Present"
-		callee, accSuffix = fl.selectAccessPresent(recvName, w.osel)
+	g := fl.optGuard(e, w.osel, w.ox, w.lv)
+	if s.Tok == syntax.Go {
+		g.captureCallee(fl)
 	}
-	xStart := fl.off(rpos)
-	xEnd := lastTokenEnd(fl.src, xStart, fl.off(pos))
+	g.splitTuple(fl, e, captureRecv, nil)
+	w.argsBound = g.argsBound
+	fl.optDeferGoPend[e] = w
+	e.Fun = g.fun
+	define, recv, captured := w.bindReceiver(fl, captureRecv, g.callee)
 	selEnd := fl.off(w.osel.Sel.Pos()) + len(w.osel.Sel.Value)
-	_, rparen := fl.findCallParens(selEnd)
-	recv := span{start: xStart, end: xEnd}
+	fl.add(recv.end, selEnd, keepComments(fl.src, recv.end, selEnd, ""))
+	stmtStart := fl.off(s.Pos())
+	fl.addT(stmtStart, stmtStart, cat(gen("if "+w.lv+" := "), captured, gen("; "+g.test+" { "), g.text))
+	guarded := append(g.pre, lowerCall(s)...)
+	delete(fl.optDeferGoPend, e)
+	_, rparen := fl.findCallParens(fl.off(e.Pos()))
+	fl.add(rparen+1, rparen+1, " }")
+	scanForLiterals(fl, define)
+	for _, stmt := range g.pre {
+		scanForLiterals(fl, stmt)
+	}
+	return []syntax.Stmt{ifOf(s.Pos(), define, g.cond, guarded)}, true
+}
+
+func (w optDeferGoWork) bindReceiver(fl *fileLower, move func(span, string) otext, stub string) (*syntax.AssignStmt, span, otext) {
+	pos := w.osel.Pos()
+	start := fl.off(w.rpos)
+	recv := span{start, lastTokenEnd(fl.src, start, fl.off(pos))}
 	if vs, ok := fl.wrapSpan[w.nx]; ok {
 		recv = vs
 	}
@@ -2423,16 +2468,13 @@ func (fl *fileLower) lowerOptDeferGoWith(s *syntax.CallStmt, lowerCall func(synt
 	if id, ok := fl.wrapOwner[w.nx]; ok {
 		head, tail = fl.drainOwned(recv, id)
 	}
-	captured := captureRecv(recv, w.lv)
-	fl.add(xEnd, selEnd, accSuffix)
-	stmtStart := fl.off(s.Pos())
-	fl.addT(stmtStart, stmtStart, cat(gen(w.lv+" := "), head, captured, tail, gen("; if "+condT+" { ")))
+	open, close := headerParens(w.nx)
+	if fl.optReceiverAddress(w.osel) {
+		w.nx = addrOf(w.nx.Pos(), w.nx)
+		open = "&" + open
+	}
 	define := defineOf(pos, []syntax.Expr{nameOf(pos, w.lv)}, []syntax.Expr{w.nx})
-	e.Fun = callee
-	guarded := lowerCall(s)
-	fl.add(rparen+1, rparen+1, " }")
-	scanForLiterals(fl, define)
-	return []syntax.Stmt{define, ifOf(s.Pos(), nil, cond, guarded)}, true
+	return define, recv, cat(gen(open), head, move(recv, stub), tail, gen(close))
 }
 
 func (fl *fileLower) lowerOptDeferGoIn(block *syntax.BlockStmt) {
@@ -3673,15 +3715,18 @@ func (w ctWalker) ctOptionAccess(e *syntax.OptSelectExpr) (syntax.Expr, syntax.E
 	}
 	base := optElemBase(opt.Elem)
 	name := tupleSelectionName(base, e.Sel.Value)
-	obj, _, _ := types2.LookupFieldOrMethod(base, true, w.fl.pkg.tpkg, e.Sel.Value)
+	obj := w.fl.pkg.info.Uses[e.Sel]
 	if obj == nil {
 		obj, _, _ = types2.LookupFieldOrMethod(base.Underlying(), true, w.fl.pkg.tpkg, name)
+	}
+	if w.fl.optReceiverAddress(e) {
+		recv = addrOf(pos, recv)
 	}
 	tmp := w.nextArg()
 	pre = append(pre, defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{recv}))
 	value := w.ctOptionPayload(pos, nameOf(pos, tmp), t, opt)
 	cond := w.ctOptionPresent(pos, nameOf(pos, tmp), opt)
-	return selOf(pos, value, name), cond, pre, obj
+	return w.fl.optMember(value, e, name), cond, pre, obj
 }
 
 func (w ctWalker) ctOptionSelect(e *syntax.OptSelectExpr) (syntax.Expr, []syntax.Stmt) {
@@ -3733,16 +3778,35 @@ func (w ctWalker) ctOptionInvoke(e *syntax.CallExpr, sel *syntax.OptSelectExpr, 
 	callee := w.fl.pkg.info.Types[sel]
 	callee.Type = sig
 	w.fl.pkg.info.Types[fun] = callee
-	call := at(&syntax.CallExpr{Fun: fun, ArgList: e.ArgList, HasDots: e.HasDots}, e.Pos())
+	bound, bind, _ := w.fl.bindOptCallee(fun, e.ArgList, sig)
+	w.fl.pkg.info.Types[bound] = callee
+	call := at(&syntax.CallExpr{Fun: bound, ArgList: e.ArgList, HasDots: e.HasDots}, e.Pos())
 	w.fl.pkg.info.Types[call] = w.fl.pkg.info.Types[e]
-	return body(call, sig)
+	if bind == nil {
+		return body(call, sig)
+	}
+	pre := w.groupCaptureArgsSyntax(call, []syntax.Stmt{bind})
+	if w.fl.optDeferGoPend == nil {
+		w.fl.optDeferGoPend = make(map[*syntax.CallExpr]optDeferGoWork)
+	}
+	w.fl.optDeferGoPend[call] = optDeferGoWork{osel: sel, argsBound: true}
+	guarded := body(call, sig)
+	delete(w.fl.optDeferGoPend, call)
+	return append(pre, guarded...)
 }
 
 func (w ctWalker) ctOptionCallArgs(call *syntax.CallExpr) []syntax.Stmt {
+	if w.fl.optDeferGoPend[call].argsBound {
+		return nil
+	}
+	fun := &call.Fun
+	if sel, ok := call.Fun.(*syntax.SelectorExpr); ok && w.fl.pkg.info.LogosCtSiteKeys[sel.Sel] != "" {
+		fun = &sel.X
+	}
 	var multi []syntax.Expr
 	pre := w.watchExprs(1+len(call.ArgList), func(i int) *syntax.Expr {
 		if i == 0 {
-			return &call.Fun
+			return fun
 		}
 		return &call.ArgList[i-1]
 	}, func(i int, old syntax.Expr) (syntax.Expr, []syntax.Stmt) {

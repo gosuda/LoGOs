@@ -1,0 +1,406 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+
+# SPEC 2.5, T-205: ordinary methods survive an assertion through any.
+# Only A runs before the return. Const-dead Box assertions are not checked.
+cd w
+logos run .
+cp stdout $WORK/native.txt
+cmp $WORK/native.txt ../want.txt
+logos eject -o $WORK/out
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WORK/native.txt
+cd $ROOT/w
+
+# Each main.lgo has one forbidden assertion. Clear stderr before each
+# command so a failure to start cannot reuse the preceding diagnostic.
+# The switch initializer binds x before either arm runs.
+cp ../switch-input.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/switch-input-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# The break in A must not bypass the declaration in B.
+cp ../field-label.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/field-label-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# A runtime const switch checks the body under both case bindings,
+# regardless of which one comes last.
+cp ../field-alternatives.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/field-alternatives-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../field-reversed.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/field-reversed-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# The tail after return and the iteration after A are termination-dead,
+# not const-dead. Both still require a type check.
+cp ../after-return.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/after-return-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../after-first-field.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/after-first-field-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# Neither generic is instantiated. The assertion precedes the part that
+# depends on T, so the declaration check must reject it.
+cp ../generic-loop.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/generic-loop-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../deferred-choice.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/deferred-choice-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# A constant len does not evaluate the array, but must check its elements.
+cp ../declaration.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/declaration-out
+stderr 'main\.lgo:.*\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cd $ROOT/guards
+logos run .
+cmp stderr $ROOT/guard-want
+cmp stdout $ROOT/empty
+logos eject -o $WORK/guards-out
+cd $WORK/guards-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/guard-want
+cmp stdout $ROOT/empty
+cd $ROOT/guards
+logos build --emit-go=$WORK/guards-built
+cd $WORK/guards-built
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/guard-want
+cmp stdout $ROOT/empty
+
+-- empty --
+-- guard-want --
+2 0
+argument
+5 0 0
+argument
+body
+callback 4
+body
+body
+-- guards/go.mod --
+module example.com/methodguards
+
+go 1.27
+-- guards/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+type Receiver[T any] struct{}
+
+func (n N) Select[U any]() int {
+	const if comptime.IsStruct[U]() { return 1 }
+	return 2
+}
+
+func (Receiver[T]) Read(x int) int { return N(x).Select[int]() }
+func forward(r Receiver[int]?) int { return r?.Read(3) ?? 0 }
+
+type Holder struct {
+	F (func(int) int)?
+	After (func(int))?
+}
+
+func arg() int { println("argument"); return 4 }
+func ask(h Holder?) int { return h?.F(arg()) ?? 0 }
+func finish(h *Holder?) {
+	defer h?.After(arg())
+	println("body")
+}
+
+func main() {
+	println(forward(Receiver[int]{}), forward(nil))
+	h := Holder{
+		F: func(n int) int { return n + 1 },
+		After: func(n int) { println("callback", n) },
+	}
+	println(ask(h), ask(Holder{}), ask(nil))
+	finish(&h)
+	finish(&Holder{})
+	finish(nil)
+}
+-- want.txt --
+7 0
+B 7
+7 7
+13 13
+A
+1
+-- w/go.mod --
+module example.com/methodreach
+
+go 1.27
+-- w/types.lgo --
+package main
+
+import "comptime"
+
+type I interface{ M() int }
+type Fields struct{ A, B int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+func choose(b bool) int {
+	return switch x := any(Plain{}); b {
+	case true => x.(I).M()
+	default => 0
+	}
+}
+
+func labels() {
+	const for _, f := range comptime.Fields[Fields]() {
+		x := any(Plain{})
+	L:
+		for { break L }
+		const if f.Name == "B" { fmt.Println(f.Name, x.(I).M()) }
+		_ = x
+	}
+}
+
+type Score int
+
+func (s Score) M() int { return int(s) }
+
+func orders[T any](v T) {
+	const switch T {
+	case Score, Plain:
+		x := any(v)
+		fmt.Print(x.(I).M(), " ")
+	}
+	const switch T {
+	case Plain, Score:
+		x := any(v)
+		fmt.Println(x.(I).M())
+	}
+}
+
+func firstOnly() {
+	const for _, f := range comptime.Fields[Fields]() {
+		const if f.Name == "B" {
+			x := any(Plain{})
+			fmt.Println(x.(I).M())
+		}
+		const if f.Name == "C" {
+			x := any(Box[int]{})
+			_ = x.(I)
+		}
+		fmt.Println(f.Name)
+		return
+	}
+}
+
+func beforeLoop[T any]() {
+	x := any(Plain{})
+	_ = x.(I)
+	const for _, f := range comptime.Fields[T]() { println(f.Name) }
+}
+
+func beforeChoice[T any]() {
+	x := any(Plain{})
+	println(x.(I).M())
+	const if comptime.IsStruct[T]() { println(1) }
+}
+
+func main() {
+	fmt.Println(choose(true), choose(false))
+	labels()
+	orders(Plain{})
+	orders(Score(13))
+	firstOnly()
+	x := any(Plain{})
+	const n = len([1]I{x.(I)})
+	fmt.Println(n)
+	return
+	y := any(Plain{})
+	fmt.Println(y.(I).M())
+	const if false {
+		z := any(Box[int]{})
+		_ = z.(I)
+	}
+}
+-- switch-input.lgo --
+package main
+
+func choose(b bool) int {
+	return switch x := any(Box[int]{}); b {
+	case true => x.(I).M()
+	default => 0
+	}
+}
+
+func main() { println(choose(true)) }
+-- field-label.lgo --
+package main
+
+import "comptime"
+
+func main() {
+	const for _, f := range comptime.Fields[Fields]() {
+		x := any(Box[int]{})
+	L:
+		for { break L }
+		const if f.Name == "B" { println(x.(I).M()) }
+		_ = x
+	}
+}
+-- field-alternatives.lgo --
+package main
+
+func probe[T any](v T) {
+	const switch T {
+	case Box[int], Plain:
+		x := any(v)
+		_ = x.(I)
+	}
+}
+
+func main() { probe(Box[int]{}) }
+-- field-reversed.lgo --
+package main
+
+func probe[T any](v T) {
+	const switch T {
+	case Plain, Box[int]:
+		x := any(v)
+		_ = x.(I)
+	}
+}
+
+func main() { probe(Box[int]{}) }
+-- after-return.lgo --
+package main
+
+func main() {
+	return
+	x := any(Box[int]{})
+	println(x.(I).M())
+}
+-- after-first-field.lgo --
+package main
+
+import "comptime"
+
+func main() {
+	const for _, f := range comptime.Fields[Fields]() {
+		const if f.Name == "B" {
+			x := any(Box[int]{})
+			_ = x.(I)
+		}
+		return
+	}
+}
+-- generic-loop.lgo --
+package main
+
+import "comptime"
+
+func unused[T any]() {
+	x := any(Box[int]{})
+	_ = x.(I)
+	const for _, f := range comptime.Fields[T]() { println(f.Name) }
+}
+
+func main() {}
+-- deferred-choice.lgo --
+package main
+
+import "comptime"
+
+func unused[T any]() {
+	x := any(Box[int]{})
+	println(x.(I).M())
+	const if comptime.IsStruct[T]() { println(1) }
+}
+
+func main() {}
+-- declaration.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	const n = len([1]I{x.(I)})
+	println(n)
+}

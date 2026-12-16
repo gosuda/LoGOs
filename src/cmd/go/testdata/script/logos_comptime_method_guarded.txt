@@ -1,0 +1,500 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env WANT=$PWD/want
+
+# SPEC 1.4, 2.5: pair supplies both arguments exactly once when present
+# and neither when absent. Sum declares T itself or gets T from Box[int].
+# The explicit operand must stay inside the same presence guard.
+cd w
+logos run ./optional-pair
+cmp stderr $WANT/optional-pair
+cmp stdout $WANT/empty
+logos run ./optional-receiver-pair
+cmp stderr $WANT/optional-receiver-pair
+cmp stdout $WANT/empty
+
+# Checked and ordinary defers must capture a callable receiver, not a
+# generic method value. Only the present receiver registers a call.
+logos run ./deferred-try
+cmp stderr $WANT/deferred-try
+cmp stdout $WANT/empty
+logos run ./deferred-tuple
+cmp stderr $WANT/deferred-tuple
+cmp stdout $WANT/empty
+logos run ./selector-comment
+cmp stderr $WANT/selector-comment
+cmp stdout $WANT/empty
+
+# The joined update must reach the original box. Plain needs argument
+# inference even though it has no comptime body.
+logos run ./optional-assignment
+cmp stderr $WANT/optional-assignment
+cmp stdout $WANT/empty
+logos run ./ordinary-optional-group
+cmp stderr $WANT/ordinary-optional-group
+cmp stdout $WANT/empty
+
+# Evaluate both receivers but only one argument. Defer runs after the
+# body; a group joins before totals are read. In a nested explicit call,
+# the outer receiver precedes the receiver and operands of the inner call.
+logos run ./option-defer
+cmp stderr $WANT/option-defer
+cmp stdout $WANT/empty
+logos run ./option-group
+cmp stderr $WANT/option-group
+cmp stdout $WANT/empty
+logos run ./group-receiver-operands
+cmp stderr $WANT/group-receiver-operands
+cmp stdout $WANT/empty
+logos run ./grouped-callback
+cmp stderr $WANT/grouped-callback
+cmp stdout $WANT/empty
+logos run ./grouped-rebind
+cmp stderr $WANT/grouped-rebind
+cmp stdout $WANT/empty
+
+# SPEC 0.3: each source has its own selector comment. Check both files,
+# then run the ejected packages against the same independent expectations.
+logos eject -o $WORK/out
+cd $WORK/out
+grep -count=1 '/\*keep\*/' deferred-tuple/main.go
+grep -count=1 '/\*keep\*/' selector-comment/main.go
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./optional-pair
+cmp stderr $WANT/optional-pair
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./optional-receiver-pair
+cmp stderr $WANT/optional-receiver-pair
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./deferred-try
+cmp stderr $WANT/deferred-try
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./deferred-tuple
+cmp stderr $WANT/deferred-tuple
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./selector-comment
+cmp stderr $WANT/selector-comment
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./optional-assignment
+cmp stderr $WANT/optional-assignment
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./ordinary-optional-group
+cmp stderr $WANT/ordinary-optional-group
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./option-defer
+cmp stderr $WANT/option-defer
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./option-group
+cmp stderr $WANT/option-group
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./group-receiver-operands
+cmp stderr $WANT/group-receiver-operands
+cmp stdout $WANT/empty
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./grouped-callback
+cmp stderr $WANT/grouped-callback
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./grouped-rebind
+cmp stderr $WANT/grouped-rebind
+cmp stdout $WANT/empty
+
+-- w/go.mod --
+module example.com/methodguarded
+
+go 1.27
+
+-- w/optional-pair/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Sum[T any](a, b T) int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func pair() (int, int) {
+	println("pair")
+	return 3, 4
+}
+
+func f(n N?) int { return n?.Sum(pair()) ?? 0 }
+
+func values[T any](calls *int, a, b T) (T, T) {
+	(*calls)++
+	return a, b
+}
+
+func explicit(n N?, calls *int) int {
+	return n?.Sum(values[int](calls, 3, 4)) ?? 0
+}
+
+func main() {
+	println(f(N(5)))
+	println(f(nil))
+	calls := 0
+	if explicit(N(5), &calls) != 2 || calls != 1 { panic("present operand") }
+	if explicit(nil, &calls) != 0 || calls != 1 { panic("absent operand") }
+}
+
+-- w/optional-receiver-pair/main.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (b Box[T]) Sum(a, c int) int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return a + c
+}
+
+func pair() (int, int) {
+	println("pair")
+	return 3, 4
+}
+
+func f(b Box[int]?) int { return b?.Sum(pair()) ?? 0 }
+
+func main() {
+	println(f(Box[int]{}))
+	println(f(nil))
+}
+
+-- w/deferred-try/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Close[T any](x T) error {
+	const if comptime.IsStruct[T]() { return nil }
+	println(n)
+	return nil
+}
+
+func f(p *N?) error {
+	defer p?.Close(1)?
+	return nil
+}
+
+func main() {
+	n := N(3)
+	if err := f(&n); err != nil { panic(err) }
+	if err := f(nil); err != nil { panic(err) }
+}
+
+-- w/deferred-tuple/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Log[T any](x T, y int) {
+	const if comptime.IsStruct[T]() { return }
+	println(n, x, y)
+}
+
+func pair() (int, int) {
+	println("pair")
+	return 3, 4
+}
+
+func f(p *N?) { defer p?. /*keep*/ Log(pair()) }
+
+func main() {
+	n := N(6)
+	f(&n)
+	f(nil)
+}
+
+-- w/selector-comment/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Log[T any](x T, y int) {
+	const if comptime.IsStruct[T]() { return }
+	println(n, x, y)
+}
+
+func f(p *N?) { defer p?. /*keep*/ Log(3, 4) }
+
+func main() {
+	n := N(6)
+	f(&n)
+	f(nil)
+}
+
+-- w/optional-assignment/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type Box struct{ V int }
+
+func (b *Box) Set[T any](x T) {
+	const if comptime.IsStruct[T]() { b.V = 8 } else { b.V = 42 }
+}
+
+func deferred() {
+	var b Box? = Box{V: 1}
+	defer func() {
+		if (b?.V ?? 0) != 42 { panic("deferred update missed the box") }
+	}()
+	defer b?.Set(0)
+	if (b?.V ?? 0) != 1 { panic("early update") }
+}
+
+func run(ctx context.Context) error {
+	var b Box? = Box{V: 1}
+	go group (ctx) {
+		go b?.Set(0)
+	}
+	println(b?.V ?? 0)
+	return nil
+}
+
+func main() {
+	deferred()
+	if err := run(context.Background()); err != nil { panic(err) }
+}
+
+-- w/ordinary-optional-group/main.lgo --
+package main
+
+import "context"
+
+type N int
+
+func (n N) Plain[T any](v T) T {
+	println(n)
+	return v
+}
+
+func f(p *N?) error {
+	go group (context.Background()) {
+		go p?.Plain(3)
+	}
+	return nil
+}
+
+func main() {
+	n := N(3)
+	if err := f(&n); err != nil { panic(err) }
+	if err := f(nil); err != nil { panic(err) }
+}
+
+-- w/option-defer/main.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{ Value int }
+
+var reads, arguments int
+
+func get(b *Box[struct{}]?) *Box[struct{}]? { reads++; return b }
+func arg() int { arguments++; return arguments }
+
+func (b Box[T]) Save(x int) {
+	const if comptime.IsStruct[T]() { println("child", b.Value, x) }
+}
+
+func use(b *Box[struct{}]?) {
+	defer get(b)?.Save(arg())
+	println("body")
+}
+
+func main() {
+	b := Box[struct{}]{Value: 11}
+	use(&b)
+	use(nil)
+	println("totals", reads, arguments)
+}
+
+-- w/option-group/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type Box[T any] struct{ Value int }
+
+var reads, arguments int
+
+func get(b *Box[struct{}]?) *Box[struct{}]? { reads++; return b }
+func arg() int { arguments++; return arguments }
+
+func (b Box[T]) Save(x int) {
+	const if comptime.IsStruct[T]() { println("child", b.Value, x) }
+}
+
+func use(b *Box[struct{}]?) error {
+	go group (context.Background()) {
+		go get(b)?.Save(arg())
+	}
+	return nil
+}
+
+func main() {
+	b := Box[struct{}]{Value: 11}
+	if err := use(&b); err != nil { panic(err) }
+	if err := use(nil); err != nil { panic(err) }
+	println("totals", reads, arguments)
+}
+
+-- w/group-receiver-operands/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type N int
+
+func receiver(x int) N {
+	println("receiver", x)
+	return N(x)
+}
+
+func arg(x int) int {
+	println("arg", x)
+	return x
+}
+
+func (n N) Pair[T any](a, b int) (int, int) {
+	const if comptime.IsStruct[T]() { return int(n) + a, int(n) - b }
+	return 0, 0
+}
+
+func (n N) Report[T any](a, b int) {
+	const if comptime.IsStruct[T]() { println("child", n, a, b) }
+}
+
+func run(ctx context.Context) error {
+	go group (ctx) {
+		go receiver(5).Report[struct{}](receiver(8).Pair[struct{}](arg(2), arg(3)))
+	}
+	println("joined")
+	return nil
+}
+
+func main() {
+	if err := run(context.Background()); err != nil { panic(err) }
+}
+
+-- w/grouped-callback/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type N int
+
+func (n N) Run[T any](ctx context.Context, fn func(int?)) error {
+	const if comptime.IsStruct[T]() {
+		go group (ctx) { go fn(7) }
+	}
+	return nil
+}
+
+func main() {
+	if err := N(0).Run[struct{}](context.Background(), func(x int?) { println(x ?? 0) }); err != nil {
+		panic("group failed")
+	}
+	println("done")
+}
+
+-- w/grouped-rebind/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"errors"
+)
+
+type N int
+
+var stopped = errors.New("stopped")
+
+func (n N) Run[T any](ctx context.Context, fn func(int?, int?) error) error {
+	const if comptime.IsStruct[T]() {
+		arg := func() int {
+			println("arg")
+			fn = func(int?, int?) error { panic("late capture") }
+			return 9
+		}
+		go group (ctx) { go fn(arg(), nil) }
+	}
+	return nil
+}
+
+func main() {
+	err := N(0).Run[struct{}](context.Background(), func(x, y int?) error {
+		println("child", x ?? 0, y ?? -1)
+		return stopped
+	})
+	if !errors.Is(err, stopped) { panic("lost child error") }
+	println("joined")
+}
+
+-- want/empty --
+-- want/optional-pair --
+pair
+2
+0
+-- want/optional-receiver-pair --
+pair
+7
+0
+-- want/deferred-try --
+3
+-- want/deferred-tuple --
+pair
+6 3 4
+-- want/selector-comment --
+6 3 4
+-- want/optional-assignment --
+42
+-- want/ordinary-optional-group --
+3
+-- want/option-defer --
+body
+child 11 1
+body
+totals 2 1
+-- want/option-group --
+child 11 1
+totals 2 1
+-- want/group-receiver-operands --
+receiver 5
+receiver 8
+arg 2
+arg 3
+child 5 10 5
+joined
+-- want/grouped-callback --
+7
+done
+-- want/grouped-rebind --
+arg
+child 9 -1
+joined
