@@ -4,13 +4,13 @@ A drop-in Go compiler with an optional language for checked errors, non-nil poin
 
 [![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/gosuda/LoGOs)](https://github.com/gosuda/LoGOs/releases/latest) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
-**[Download the SDK](https://github.com/gosuda/LoGOs/releases/latest)** · [Quick start](#quick-start) · [Language specification](logos-doc/SPEC.md) · [Ask a question](https://github.com/gosuda/LoGOs/discussions)
+**[Download the SDK](#prebuilt-sdk)** · [Quick start](#quick-start) · [Language specification](logos-doc/SPEC.md) · [Ask a question](https://github.com/gosuda/LoGOs/discussions)
 
 LoGOs is a fork of [Go 1.27.5](VERSION). The SDK includes both `go` and `logos`.
 
 - **Keep your Go code.** Run `go test -O=3 ./...` with the SDK's `go` command or `logos lint ./...` in an existing Go module. No source changes are required.
-- **Try LoGOs one module at a time.** Use `logos` to build `.lgo` modules alongside Go dependencies. Each module uses one language.
-- **Return to standard Go.** [Run `logos eject`](#eject-to-standard-go) to write a separate Go module without changing your source files.
+- **Try LoGOs one module at a time.** Use `logos` to build `.lgo` modules that import Go packages. Keep `.go` and `.lgo` files in separate modules.
+- **Return to standard Go.** [Run `logos eject`](#eject-to-standard-go) to write a separate Go module without changing the originals.
 
 In a `.lgo` file, `?` returns the error if `strconv.Atoi` fails. Otherwise, `n` gets the parsed integer.
 
@@ -36,17 +36,20 @@ Contents: [Install](#install) | [Quick start](#quick-start) | [Features](#featur
 
 ### Prebuilt SDK
 
-[Download the latest SDK](https://github.com/gosuda/LoGOs/releases/latest) for your operating system and processor. Choose a `logos-` archive, not GitHub's **Source code** archive. You do not need an existing Go installation.
+Choose the LoGOs v0.1.0 archive for your operating system and processor. The SDK includes Go. Choose x86-64 (`amd64`) for Intel or AMD processors and ARM64 for Apple silicon or other 64-bit Arm processors.
 
-| Platform | x86-64 (`amd64`) | ARM64 (`arm64`) |
-| --- | --- | --- |
-| Linux | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-amd64.tar.gz) | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-arm64.tar.gz) |
-| macOS | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-amd64.tar.gz) | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-arm64.tar.gz) |
-| Windows | [v0.1.0 zip](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-amd64.zip) | [v0.1.0 zip](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-arm64.zip) |
+- [Linux x86-64 (.tar.gz)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-amd64.tar.gz)
+- [Linux ARM64 (.tar.gz)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-arm64.tar.gz)
+- [macOS x86-64 (.tar.gz)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-amd64.tar.gz)
+- [macOS ARM64 (.tar.gz)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-arm64.tar.gz)
+- [Windows x86-64 (.zip)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-amd64.zip)
+- [Windows ARM64 (.zip)](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-arm64.zip)
 
-Verify the archive against `SHA256SUMS` from the same release before extracting it. The [v0.1.0 release notes](https://github.com/gosuda/LoGOs/releases/tag/v0.1.0) report a smoke test on Linux AMD64. The other builds were cross-compiled and inspected.
+Download [SHA256SUMS for v0.1.0](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/SHA256SUMS) and check the archive before extracting it. If the checksum differs, stop and download both files again from the same release.
 
-**Linux AMD64:** run this in the directory containing the v0.1.0 archive and [SHA256SUMS](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/SHA256SUMS). It installs into a new directory and changes `PATH` only for this shell.
+For the [latest release](https://github.com/gosuda/LoGOs/releases/latest), choose a `logos-` archive, not **Source code**. The [v0.1.0 release notes](https://github.com/gosuda/LoGOs/releases/tag/v0.1.0) list Linux x86-64 as smoke-tested. The other builds were cross-compiled and inspected.
+
+**Linux x86-64:** open Bash in the folder with both downloads. The commands use `awk`, `sha256sum`, and `tar`. They install into a new directory and set `PATH` only for this shell.
 
 ```sh
 archive=logos-0.1.0-linux-amd64.tar.gz
@@ -60,7 +63,9 @@ awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - &&
   logos version
 ```
 
-On other platforms, extract the full archive into a new directory. Keep the SDK together and put its `bin` directory first on `PATH`. Unset any `GOROOT` pointing to another installation. Set `GOTOOLCHAIN=local` for this shell to keep `go` on the SDK toolchain. Run `logos version`, then continue to [Quick start](#quick-start).
+**Other platforms:** extract the entire SDK into a new directory. Put its `bin` directory first on `PATH`, unset any `GOROOT` pointing elsewhere, and set `GOTOOLCHAIN=local` for this shell.
+
+`logos version` reports the SDK's Go version, for example `logos version go1.27.5 linux/amd64`. If the shell cannot find `logos`, check that the SDK's `bin` directory comes first on `PATH`. Continue to [Quick start](#quick-start).
 
 ### Build from source
 
@@ -80,10 +85,8 @@ export GOTOOLCHAIN=local
 logos version
 ```
 
-`logos version` reports the fork's Go baseline, for example `logos version go1.27.5 linux/amd64`.
-
-- CI bootstraps the fork with upstream Go 1.27.5.
-- If `go` is missing from `PATH` or points to LoGOs, set `bootstrap_root` to the absolute path of your upstream Go installation instead of running the two discovery commands.
+- CI builds LoGOs with upstream Go 1.27.5.
+- If `go` is missing or points to LoGOs, skip the assignments to `upstream_go` and `bootstrap_root`. Set `bootstrap_root` to the absolute path of your upstream Go installation instead.
 - `./make.bash` installs `bin/go` and `bin/logos` inside the checkout. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN=local` in each shell that uses them.
 
 <details>
@@ -99,16 +102,20 @@ logos version
 
 ## Quick start
 
-Requires `logos` on `PATH` from [Install](#install).
+[Install the SDK](#install) and use the same shell so `go` and `logos` both come from the SDK. The shell examples use Bash.
 
-On an existing Go module, run `go` or `logos` directly with no source changes:
+**Existing Go project:** run these commands in the directory containing `go.mod`. You can keep your `.go` files unchanged.
 
 ```sh
 go test -O=3 ./...
 logos lint ./...
 ```
 
-Or create a new `.lgo` module outside the toolchain tree and run it:
+`go test` reports the result for each package. If `logos lint` exits without output, it found no issues. See [compiler lints](#compiler-lints-and-zero-alloc-checks) for diagnostic settings.
+
+**New LoGOs project:** the Bash example creates a temporary module outside the SDK, parses `"21"`, and doubles the result.
+
+If you don't use Bash, save the [opening example](#logos) as `main.lgo` in an empty directory. In that directory, run `logos mod init example.com/hello` and then `logos run .` instead of the block below.
 
 ```sh
 hello=$(mktemp -d) && cd "$hello"
@@ -139,7 +146,9 @@ Output:
 42 <nil>
 ```
 
-Install the binary and run it from `GOBIN`:
+The result is `42`. The second value, `<nil>`, means the conversion returned no error.
+
+To install and run the program from `GOBIN` in Bash:
 
 ```sh
 logos install .
@@ -154,7 +163,7 @@ Output:
 
 Next steps:
 
-- Explore language capabilities in [Features](#features) or read the end-to-end [order service example](test/logos/example/order_service.lgo).
+- See [Features](#features) or read the [order service example](test/logos/example/order_service.lgo).
 - Convert this module to plain Go in [Eject to standard Go](#eject-to-standard-go).
 - Read the full rules in the [language specification](logos-doc/SPEC.md).
 
