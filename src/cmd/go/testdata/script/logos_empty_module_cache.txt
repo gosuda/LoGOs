@@ -1,0 +1,51 @@
+# With no module cache, a local package's file list must track changes
+# through both drivers. A stale directory list repeats the primed names.
+env GODEBUG=goindex=1
+env GOMODCACHE=
+env GOPATH=${:}$WORK/ignored
+go env GOMODCACHE
+cmp stdout $WORK/blank
+! stderr .
+
+cd m
+go list -f '{{.GoFiles}}' .
+stdout '^\[a\.go\]$'
+logos list -f '{{.GoFiles}}' .
+stdout '^\[a\.go\]$'
+
+cp ../b.go b.go
+go list -f '{{.GoFiles}}' .
+stdout '^\[a\.go b\.go\]$'
+logos list -f '{{.GoFiles}}' .
+stdout '^\[a\.go b\.go\]$'
+
+cp ../c.go c.go
+logos list -f '{{.GoFiles}}' .
+stdout '^\[a\.go b\.go c\.go\]$'
+go list -f '{{.GoFiles}}' .
+stdout '^\[a\.go b\.go c\.go\]$'
+
+rm b.go
+go list -f '{{.GoFiles}}' .
+stdout '^\[a\.go c\.go\]$'
+logos list -f '{{.GoFiles}}' .
+stdout '^\[a\.go c\.go\]$'
+
+rm c.go
+logos list -f '{{.GoFiles}}' .
+stdout '^\[a\.go\]$'
+go list -f '{{.GoFiles}}' .
+stdout '^\[a\.go\]$'
+
+-- $WORK/blank --
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+-- m/a.go --
+package m
+-- b.go --
+package m
+-- c.go --
+package m

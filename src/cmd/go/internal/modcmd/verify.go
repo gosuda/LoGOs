@@ -98,11 +98,12 @@ func verifyMod(ld *modload.Loader, ctx context.Context, mod module.Version) []er
 	if ld.MainModules.Contains(mod.Path) {
 		return nil
 	}
-	var errs []error
-	zip, zipErr := modfetch.CachePath(ctx, mod, "zip")
-	if zipErr == nil {
-		_, zipErr = os.Stat(zip)
+	zip, err := modfetch.CachePath(ctx, mod, "zip")
+	if err != nil {
+		return []error{fmt.Errorf("%s %s: %w", mod.Path, mod.Version, err)}
 	}
+	var errs []error
+	_, zipErr := os.Stat(zip)
 	dir, dirErr := modfetch.DownloadDir(ctx, mod)
 	data, err := os.ReadFile(zip + "hash")
 	if err != nil {
