@@ -47,10 +47,11 @@ type logosCtFlowEdge struct {
 }
 
 type logosCtStep struct {
-	exposed map[*Var]bool
-	reads   []logosCtRead
-	writes  []logosCtWrite
-	forget  bool
+	exposed       map[*Var]bool
+	mutatedHolder *Var
+	reads         []logosCtRead
+	writes        []logosCtWrite
+	forget        bool
 }
 
 type logosCtWrite struct {
@@ -223,6 +224,13 @@ func (f *logosCtFlow) transfer(b *logosCtBlock) logosCtValues {
 			values[v] = logosCtFact{}
 			if !f.locals[v] && f.capture != nil {
 				f.capture.expose(v)
+			}
+		}
+		if v := step.mutatedHolder; v != nil {
+			fact := values[v]
+			if fact.fields != nil {
+				fact.fields = nil
+				values[v] = fact
 			}
 		}
 		for _, use := range step.reads {
@@ -458,7 +466,7 @@ func (f *logosCtFlow) declare(b *logosCtBlock, decls []syntax.Decl) *logosCtBloc
 }
 
 func (b *logosCtBlock) add(step logosCtStep) {
-	if step.forget || len(step.exposed)+len(step.reads)+len(step.writes) != 0 {
+	if step.mutatedHolder != nil || step.forget || len(step.exposed)+len(step.reads)+len(step.writes) != 0 {
 		b.steps = append(b.steps, step)
 	}
 }
@@ -511,7 +519,7 @@ func (f *logosCtFlow) expose(step *logosCtStep, expr syntax.Expr) {
 func (f *logosCtFlow) evalTry(b *logosCtBlock, x syntax.Expr) (*logosCtBlock, *logosCtBlock) {
 	if call, ok := syntax.Unparen(x).(*syntax.CallExpr); ok {
 		if sel, ok := syntax.Unparen(call.Fun).(*syntax.OptSelectExpr); ok {
-			return f.optionalCall(b, call, sel)
+			return f.optionalCall(b, call, sel, nil)
 		}
 	}
 	return f.eval(b, x), nil
@@ -563,10 +571,8 @@ func (f *logosCtFlow) eval(b *logosCtBlock, node syntax.Node) *logosCtBlock {
 		case *syntax.Name:
 			f.read(&step, n)
 		case *syntax.SelectorExpr:
-			if sel := f.info.Selections[n]; sel != nil && sel.Kind() == MethodVal && !sel.Indirect() && logosCtCallbackStruct(sel.Recv()) != nil {
-				if fn, ok := sel.Obj().(*Func); ok && fn.hasPtrRecv() {
-					f.expose(&step, n.X)
-				}
+			if f.callbackPointerMethod(n) {
+				f.expose(&step, n.X)
 			}
 		case *syntax.Operation:
 			if n.Op == syntax.And && n.Y == nil {
@@ -608,7 +614,7 @@ func (f *logosCtFlow) eval(b *logosCtBlock, node syntax.Node) *logosCtBlock {
 			}
 			if sel, ok := syntax.Unparen(n.Fun).(*syntax.OptSelectExpr); ok {
 				flush()
-				called, join := f.optionalCall(b, n, sel)
+				called, join := f.optionalCall(b, n, sel, delayed)
 				called.link(join)
 				b = join
 				return false

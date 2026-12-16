@@ -66,6 +66,50 @@ exec env -u GOROOT $UPROOT1273/bin/go run .
 cmp stderr $ROOT/seven.txt
 cd $ROOT/w
 
+cp ../callback.lgo callback.lgo
+cp ../callback-clear.lgo main.lgo
+logos run .
+cmp stderr ../callback-want.txt
+logos eject -o $WORK/callback-clear-out
+cd $WORK/callback-clear-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/callback-want.txt
+cd $ROOT/w
+
+cp ../callback-copy.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/callback-copy-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/callback-copy-out
+
+cp ../callback-embedded.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/callback-embedded-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/callback-embedded-out
+
+cp ../callback-deferred.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/callback-deferred-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/callback-deferred-out
+rm callback.lgo
+
 # Keep one invalid source in the module at a time. Clear stderr with echo
 # before each refusal so a failure to start cannot reuse a prior diagnostic.
 # The post runs after the body, and the other branch never reaches the use.
@@ -607,6 +651,80 @@ func main() {
 		return nil
 	}()
 	if err != nil { panic(err) }
+	println(x.(I).M())
+}
+-- callback-want.txt --
+7 0
+7 0
+-- callback.lgo --
+package main
+
+type Holder struct { F (func(int) int)? }
+
+func (h *Holder) Clear() { h.F = nil }
+-- callback-clear.lgo --
+package main
+
+func (h *Holder) Check() error {
+	h.F = nil
+	return nil
+}
+
+func tryClear() error {
+	var p Holder? = Holder{F: func(v int) int { return v }}
+	x := any(Plain{})
+	p?.Check()?
+	n := p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	println(x.(I).M(), n)
+	return nil
+}
+
+func main() {
+	var p Holder? = Holder{F: func(v int) int { return v }}
+	x := any(Plain{})
+	p?.Clear()
+	n := p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	println(x.(I).M(), n)
+	if err := tryClear(); err != nil { panic(err) }
+}
+-- callback-copy.lgo --
+package main
+
+func (h Holder) Copy() { h.F = nil }
+
+func main() {
+	var p Holder? = Holder{F: func(v int) int { return v }}
+	x := any(Plain{})
+	p?.Copy()
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	println(x.(I).M())
+}
+-- callback-embedded.lgo --
+package main
+
+type Counter struct{ N int }
+func (c *Counter) Bump() { c.N++ }
+
+type WithCounter struct {
+	Counter
+	F (func(int) int)?
+}
+
+func main() {
+	var p WithCounter? = WithCounter{F: func(v int) int { return v }}
+	x := any(Plain{})
+	p?.Bump()
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	println(x.(I).M())
+}
+-- callback-deferred.lgo --
+package main
+
+func main() {
+	var p Holder? = Holder{F: func(v int) int { return v }}
+	x := any(Plain{})
+	defer p?.Clear()
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
 	println(x.(I).M())
 }
 -- called-literal.lgo --

@@ -308,7 +308,15 @@ func (e logosCtFlowEdge) enabled(values logosCtValues) bool {
 	return typ == nil || (typ == Typ[UntypedNil]) == e.absent
 }
 
-func (f *logosCtFlow) optionalCall(b *logosCtBlock, call *syntax.CallExpr, sel *syntax.OptSelectExpr) (*logosCtBlock, *logosCtBlock) {
+func (f *logosCtFlow) callbackPointerMethod(expr *syntax.SelectorExpr) bool {
+	sel := f.info.Selections[expr]
+	if sel == nil || sel.Kind() != MethodVal || len(sel.Index()) != 1 || sel.Indirect() {
+		return false
+	}
+	return sel.Obj().(*Func).hasPtrRecv() && logosCtCallbackStruct(sel.Recv()) != nil
+}
+
+func (f *logosCtFlow) optionalCall(b *logosCtBlock, call *syntax.CallExpr, sel *syntax.OptSelectExpr, delayed syntax.Expr) (*logosCtBlock, *logosCtBlock) {
 	b = f.eval(b, call.Fun)
 	args, join := new(logosCtBlock), new(logosCtBlock)
 	var callback *Var
@@ -318,6 +326,12 @@ func (f *logosCtFlow) optionalCall(b *logosCtBlock, call *syntax.CallExpr, sel *
 	f.optionPaths(b, sel.X, args, join, callback)
 	for _, arg := range call.ArgList {
 		args = f.eval(args, arg)
+	}
+	if call != delayed && f.callbackPointerMethod((*syntax.SelectorExpr)(sel)) {
+		name, _ := syntax.Unparen(sel.X).(*syntax.Name)
+		if holder := logosCtTrackedVar(f.info.Uses[name]); holder != nil {
+			args.add(logosCtStep{mutatedHolder: holder})
+		}
 	}
 	return args, join
 }
