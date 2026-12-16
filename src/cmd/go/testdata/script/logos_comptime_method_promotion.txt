@@ -1,0 +1,204 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+
+# SPEC 0.3 and 2.5: erasing Box.M must not change the runtime methods
+# of Outer or *Outer. Check each embedding in a separate module so one
+# refusal cannot hide another. Box[int].M specializes to 0 + 2.
+
+# Box.M is nearer than Layer.Inner.M. The direct call selects Box.M,
+# but neither value implements the string method.
+cd shadow
+logos run .
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+# With both M methods at the same depth, o.M is ambiguous. Call the
+# comptime method explicitly and test membership on the outer values.
+cd ../tie
+cp ../shadow/go.mod ../shadow/box.lgo ../shadow/ordinary.lgo .
+logos run .
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+# The consumer declares no comptime method. Only the imported Box.M
+# prevents the ordinary method on the other branch from winning.
+cd ../imported
+cp ../shadow/go.mod ../shadow/ordinary.lgo .
+logos run .
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+# A nearer ordinary Outer.M wins before and after erasure. Both exports
+# must preserve its dispatch, the specialized call and the source comments.
+# Only the semicolon between Box.M and Box.value belongs to the erased method.
+cd ../winner
+cp ../shadow/go.mod ../shadow/box.lgo ../shadow/ordinary.lgo .
+logos run .
+cmp stderr $WANT/winner
+cmp stdout $WANT/empty
+logos eject -o $WORK/winner-out
+logos build --emit-go=$WORK/winner-emit
+env UPROOT1273
+stdout '^UPROOT1273=.'
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+cd $WORK/winner-out
+grep '/\*keep\*/' main.go
+grep '/\*boundary\*/' box.go
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $WANT/winner
+cmp stdout $WANT/empty
+cd $WORK/winner-emit
+grep '/\*keep\*/' main.go
+grep '/\*boundary\*/' box.go
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $WANT/winner
+cmp stdout $WANT/empty
+
+# In all three lossy modules, erasure would leave Inner.M as the unique
+# winner on Outer. The affected receiver is Outer, not Box. Clear stderr
+# between refusals so a command that fails to start cannot reuse a match.
+cd $ROOT/shadow
+! logos eject -o $WORK/shadow-out
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/shadow-out
+echo
+! logos build --emit-go=$WORK/shadow-emit
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/shadow-emit
+
+cd ../tie
+echo
+! logos eject -o $WORK/tie-out
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/tie-out
+echo
+! logos build --emit-go=$WORK/tie-emit
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/tie-emit
+
+cd ../imported
+echo
+! logos eject -o $WORK/imported-out
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/imported-out
+echo
+! logos build --emit-go=$WORK/imported-emit
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/imported-emit
+
+-- shadow/go.mod --
+module example.com/receiver
+
+go 1.27
+-- shadow/box.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.value() + 2
+} /*boundary*/; func (b Box[T]) value() int { return b.V }
+-- shadow/ordinary.lgo --
+package main
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Layer struct{ Inner }
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+-- shadow/main.lgo --
+package main
+
+type Outer struct {
+	Box[int]
+	Layer
+}
+
+func (Outer) Marker() {}
+
+func main() {
+	o := Outer{}
+	println(o.M(), hasString(o), hasString(&o))
+}
+-- tie/main.lgo --
+package main
+
+type Outer struct {
+	Box[int]
+	Inner
+}
+
+func (Outer) Marker() {}
+
+func main() {
+	o := Outer{}
+	println(o.Box.M(), hasString(o), hasString(&o))
+}
+-- imported/p/box.lgo --
+package p
+
+import "comptime"
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+-- imported/main.lgo --
+package main
+
+import "example.com/receiver/p"
+
+type Outer struct {
+	p.Box[int]
+	Layer
+}
+
+func (Outer) Marker() {}
+
+func main() {
+	o := Outer{}
+	println(o.M(), hasString(o), hasString(&o))
+}
+-- winner/main.lgo --
+package main
+
+type Outer struct {
+	Box[int]
+	Layer
+}
+
+func (Outer) M() string { return "winner" }
+
+func wins(v any) bool {
+	x, ok := v.(interface{ M() string })
+	return ok && x.M() == "winner"
+}
+
+func main() {
+	o := Outer{}
+	/*keep*/ println(o.Box.M(), wins(o), wins(&o))
+}
+-- want/empty --
+-- want/hidden --
+2 false false
+-- want/winner --
+2 true true

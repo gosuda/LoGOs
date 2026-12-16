@@ -14,6 +14,7 @@ import (
 	"go/parser"
 	"go/token"
 	"internal/logosfile"
+	"internal/syslist"
 	"maps"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/fsys"
 	"cmd/go/internal/load"
 	"cmd/internal/logos/ejectpath"
 	"cmd/internal/logosowned"
@@ -361,7 +363,11 @@ func applyOwnedConditionsAndCollisions(ctx context.Context, plan *ejectPlan, des
 func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests []*ownedDest) ([]*ownedDest, error) {
 	pkgName := dests[0].owner.Name
 
-	srcDecls := map[string]string{}
+	type declaration struct {
+		file, id string
+		cond     constraint.Expr
+	}
+	decls := map[string][]declaration{}
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("read owner directory: %v", err)
@@ -382,15 +388,15 @@ func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests [
 		if f.Name.Name != pkgName {
 			continue
 		}
+		cond, err := ownedFileCondition(e.Name(), f)
+		if err != nil {
+			return nil, fmt.Errorf("condition of owner file %s: %w", e.Name(), err)
+		}
 		for _, name := range ownedFileDeclNames(f) {
 			if name == "_" || name == "init" || strings.Contains(name, ".") {
 				continue
 			}
-			if prev, ok := srcDecls[name]; ok {
-				_ = prev
-				continue
-			}
-			srcDecls[name] = e.Name()
+			decls[name] = append(decls[name], declaration{file: e.Name(), cond: cond})
 		}
 	}
 
@@ -404,35 +410,6 @@ func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests [
 	if err != nil {
 		return nil, err
 	}
-	merged := map[string]string{}
-	for _, group := range variants {
-		names, err := ownedDeclNames(group[0].req.Owner, []byte(group[0].req.Source))
-		if err != nil {
-			return nil, err
-		}
-		for _, name := range names {
-			if name == "_" || name == "init" || strings.Contains(name, ".") {
-				continue
-			}
-			if prev, ok := merged[name]; ok && prev != group[0].req.ID {
-				return nil, fmt.Errorf("owned helpers for %q both declare %q (%s and %s)", group[0].req.Owner, name, prev, group[0].req.ID)
-			}
-			merged[name] = group[0].req.ID
-		}
-	}
-
-	for _, group := range variants {
-		names, err := ownedDeclNames(group[0].req.Owner, []byte(group[0].req.Source))
-		if err != nil {
-			return nil, err
-		}
-		for _, decl := range names {
-			if file, ok := srcDecls[decl]; ok {
-				return nil, fmt.Errorf("owned helper for %q declares %q, already declared in %s", group[0].req.Owner, decl, file)
-			}
-		}
-	}
-
 	var writers []*ownedDest
 	for _, group := range variants {
 		slices.SortFunc(group, func(a, b *ownedDest) int {
@@ -441,6 +418,10 @@ func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests [
 			}
 			return strings.Compare(ownedDeclarationsKey(a.req.Declarations), ownedDeclarationsKey(b.req.Declarations))
 		})
+		names, err := ownedDeclNames(group[0].req.Owner, []byte(group[0].req.Source))
+		if err != nil {
+			return nil, err
+		}
 		var prodDests []*ownedDest
 		var testDests []*ownedDest
 		var prodEffs []constraint.Expr
@@ -463,6 +444,22 @@ func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests [
 			return nil, fmt.Errorf("helper %s: %v", group[0].req.ID, err)
 		}
 		emitOne := func(rep *ownedDest, cond constraint.Expr, test bool) error {
+			for _, name := range names {
+				if strings.Contains(name, ".") {
+					continue
+				}
+				for _, prev := range decls[name] {
+					both := ownedCombineAnd([]constraint.Expr{prev.cond, cond})
+					if both != nil && !satisfyVariantTags(both, true, map[string]bool{}, func() bool { return true }) {
+						continue
+					}
+					if prev.file != "" {
+						return fmt.Errorf("owned helper for %q declares %q, already declared in %s", rep.req.Owner, name, prev.file)
+					}
+					return fmt.Errorf("owned helpers for %q both declare %q (%s and %s)", rep.req.Owner, name, prev.id, rep.req.ID)
+				}
+				decls[name] = append(decls[name], declaration{id: rep.req.ID, cond: cond})
+			}
 			header := ownedRenderHeader(cond)
 			finalSource := header + body
 			// Generated helpers have no package siblings: the file-local
@@ -558,7 +555,7 @@ func ownedDeclarationCondition(plan *ejectPlan, declOwner, declFile string) (con
 	if err != nil {
 		return nil, false, err
 	}
-	data, err := os.ReadFile(filepath.Join(pkg.Dir, original))
+	data, err := fsys.ReadFile(filepath.Join(pkg.Dir, original))
 	if err != nil {
 		return nil, false, fmt.Errorf("read declaration file %s of %q: %v", original, declOwner, err)
 	}
@@ -743,28 +740,20 @@ func ownedHeaderExprs(f *ast.File) (modern, legacy constraint.Expr, err error) {
 }
 
 func ownedFilenameTags(name string) []string {
-	var base string
-	if logosfile.Is(name) {
-		base = logosStem(name)
-	} else {
-		base = strings.TrimSuffix(name, ".go")
-	}
+	base, _, _ := strings.Cut(name, ".")
 	base = strings.TrimSuffix(base, "_test")
-	for _, goarch := range ownedGoarchTags {
-		if !strings.HasSuffix(base, "_"+goarch) {
-			continue
-		}
-		for _, goos := range ownedGoosTags {
-			if strings.HasSuffix(base, "_"+goos+"_"+goarch) {
-				return []string{goos, goarch}
-			}
-		}
-		return []string{goarch}
+	prefix, tag, ok := strings.CutLast(base, "_")
+	if !ok {
+		return nil
 	}
-	for _, goos := range ownedGoosTags {
-		if strings.HasSuffix(base, "_"+goos) {
-			return []string{goos}
+	if syslist.KnownArch[tag] {
+		if _, osTag, ok := strings.CutLast(prefix, "_"); ok && syslist.KnownOS[osTag] {
+			return []string{osTag, tag}
 		}
+		return []string{tag}
+	}
+	if syslist.KnownOS[tag] {
+		return []string{tag}
 	}
 	return nil
 }

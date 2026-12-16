@@ -218,10 +218,17 @@ func commentsIn(src []byte, from, to int) []span {
 	return out
 }
 
+func inlineLineComment(src []byte, c span) bool {
+	return c.start > 0 && src[c.start-1] != '\n' && bytes.HasPrefix(src[c.start:c.end], []byte("//line "))
+}
+
 func keepComments(src []byte, from, to int, text string) string {
 	for _, c := range commentsIn(src, from, to) {
 		body := string(src[c.start:c.end])
 		if rest, ok := strings.CutPrefix(body, "//"); ok {
+			if inlineLineComment(src, c) {
+				rest = " " + body
+			}
 			body = "/*" + strings.ReplaceAll(rest, "*/", "* /") + "*/"
 		}
 		text += " " + strings.ReplaceAll(body, "\n", " ")

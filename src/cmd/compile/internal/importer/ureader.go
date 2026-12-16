@@ -107,8 +107,12 @@ func (pr *pkgReader) logosNamedTypePayload(idx pkgbits.Index, owner *types2.Pack
 	if r.Data.Len() == 0 {
 		return types2.LogosCtNamedTypeDefaults{}
 	}
-	assert(!r.Bool() && !r.Bool())                       // no prepared body or function template
-	assert(r.Len() == 0 && r.Len() == 0 && r.Len() == 0) // no function slots or edges
+	assert(!r.Bool() && !r.Bool())
+	r.skipLogosCtSlots()
+	assert(r.Len() == 0)
+	if r.Data.Len() == 0 {
+		return types2.LogosCtNamedTypeDefaults{}
+	}
 
 	row := types2.LogosCtNamedTypeDefaults{Fields: make([]types2.LogosCtNamedDefault, r.Len())}
 	for i := range row.Fields {
@@ -588,6 +592,16 @@ func (pr *pkgReader) declareObj(idx pkgbits.Index, objPkg *types2.Package, objNa
 
 	if _, suffix := types.SplitVargenSuffix(objName); tag == pkgbits.ObjType && suffix != "" {
 		return // Local declarations have bitstream identity, not package bindings.
+	}
+
+	if tag == pkgbits.ObjFunc {
+		r := pr.tempReader(pkgbits.SectionObj, idx, pkgbits.SyncObject1)
+		r.pos()
+		method := r.Version().Has(pkgbits.GenericMethods) && r.Bool()
+		pr.retireReader(r)
+		if method {
+			return // A generic method belongs to its receiver type, which declares it.
+		}
 	}
 
 	objPkg.Scope().InsertLazy(objName, func() types2.Object {

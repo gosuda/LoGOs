@@ -1,0 +1,527 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+
+# SPEC 2.5, T-205: eject must refuse exactly the receivers whose
+# runtime method set would gain a promoted ordinary method when the
+# comptime method hiding it is erased. A receiver that only the
+# erased declaration named, or that no emitted body contains, is not
+# such a receiver. A native build and a compiled listing are not
+# exports: both keep the native method set, so both succeed here.
+# The fixtures print with the builtin println, so answers compare
+# against stderr and stdout stays empty.
+
+# outer-literal: the enclosing receiver is an anonymous struct type
+# expression in ordinary code. Native dispatch picks Box.M and no
+# interface sees a string M. Both exports must refuse, naming the
+# anonymous struct and M, and must write no output.
+cd $ROOT/outer-literal
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/hidden
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example\.com/receiver$'
+echo
+! logos eject -o $WORK/literal-out
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*\}\.M\b'
+! stderr '\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/literal-out
+echo
+! logos build --emit-go=$WORK/literal-emit
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*\}\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/literal-emit
+
+# outer-local: the enclosing receiver is a defined local type in an
+# ordinary body. The refusal names that declaration, Outer.M.
+cd $ROOT/outer-local
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/hidden
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example\.com/receiver$'
+echo
+! logos eject -o $WORK/outer-out
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/outer-out
+echo
+! logos build --emit-go=$WORK/outer-emit
+stderr '\[portability::eject_method_promotion\].*\bOuter\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/outer-emit
+
+# unused-local: Local stands only in a comptime generic that is never
+# instantiated. Eject erases that declaration body, so no emitted
+# receiver loses hiding. Both exports succeed and the ejected
+# programs print the native answer under upstream Go.
+cd $ROOT/unused-local
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+logos eject -o $WORK/unused-out
+logos build --emit-go=$WORK/unused-emit
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+cd $WORK/unused-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+cd $WORK/unused-emit
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+
+# instantiated-local: used[int] is a real emitted instance, so the
+# Local declaration in its body is a surviving receiver. Both
+# exports must refuse, naming Local.M.
+cd $ROOT/instantiated-local
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/hidden
+echo
+! logos eject -o $WORK/local-out
+stderr '\[portability::eject_method_promotion\].*\bLocal\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/local-out
+echo
+! logos build --emit-go=$WORK/local-emit
+stderr '\[portability::eject_method_promotion\].*\bLocal\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/local-emit
+
+# declaration-free: no enclosing receiver declaration carries the
+# embedding. Erasure changes no method set, so both exports succeed
+# and upstream Go prints the native answer.
+cd $ROOT/declaration-free
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+logos eject -o $WORK/free-out
+logos build --emit-go=$WORK/free-emit
+exists $WORK/free-emit/main.go
+cd $WORK/free-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+cd $WORK/free-emit
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+
+# A type used only to decide a const if does not survive in Go.
+cd $ROOT/erased-condition
+cp $ROOT/embedding.lgo embedding.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+logos eject -o $WORK/condition-out
+logos build --emit-go=$WORK/condition-emit
+cd $WORK/condition-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+cd $WORK/condition-emit
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+
+# The asserted struct is Outer itself. Its own M still wins.
+cd $ROOT/asserted-shadow
+cp $ROOT/embedding.lgo embedding.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/shadow
+logos eject -o $WORK/shadow-out
+logos build --emit-go=$WORK/shadow-emit
+cd $WORK/shadow-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/shadow
+cd $WORK/shadow-emit
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/shadow
+
+# Only the substituted parameter and result spell this receiver.
+cd $ROOT/specialized-signature
+cp $ROOT/embedding.lgo embedding.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/false
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example\.com/receiver$'
+echo
+! logos eject -o $WORK/signature-out
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*\}\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/signature-out
+echo
+! logos build --emit-go=$WORK/signature-emit
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*\}\.M\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/signature-emit
+
+cd $ROOT/generic-type-survives
+cp $ROOT/embedding.lgo embedding.lgo
+cp $ROOT/membership.lgo membership.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/false
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example\.com/receiver$'
+echo
+! logos eject -o $WORK/generic-out
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*Box\[int\]; Layer\}\.M\b'
+! exists $WORK/generic-out
+echo
+! logos build --emit-go=$WORK/generic-emit
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*Box\[int\]; Layer\}\.M\b'
+! exists $WORK/generic-emit
+
+cd $ROOT/field-type-survives
+cp $ROOT/embedding.lgo embedding.lgo
+cp $ROOT/membership.lgo membership.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/false
+logos list -export -compiled -f '{{.ImportPath}}' .
+stdout '^example\.com/receiver$'
+echo
+! logos eject -o $WORK/field-out
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*Box\[int\]; Layer\}\.M\b'
+! exists $WORK/field-out
+echo
+! logos build --emit-go=$WORK/field-emit
+stderr '\[portability::eject_method_promotion\].*struct\{[^}]*Box\[int\]; Layer\}\.M\b'
+! exists $WORK/field-emit
+
+cd $ROOT/discarded-type
+cp $ROOT/embedding.lgo embedding.lgo
+logos run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+logos eject -o $WORK/discarded-out
+logos build --emit-go=$WORK/discarded-emit
+cd $WORK/discarded-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+cd $WORK/discarded-emit
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $WANT/empty
+cmp stderr $WANT/two
+
+-- membership.lgo --
+package main
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+-- generic-type-survives/go.mod --
+module example.com/receiver
+
+go 1.27
+-- generic-type-survives/main.lgo --
+package main
+
+func zero[E any]([]E) E {
+	_ = Box[int]{}.M()
+	var x E
+	return x
+}
+
+func main() { println(hasString(zero[struct{ Box[int]; Layer }](nil))) }
+-- field-type-survives/go.mod --
+module example.com/receiver
+
+go 1.27
+-- field-type-survives/main.lgo --
+package main
+
+import "comptime"
+
+func use[T any]() {
+	const for _, f := range comptime.Fields[T]() {
+		var x f.Type
+		println(hasString(x))
+	}
+}
+
+func main() { use[struct{ X struct{ Box[int]; Layer } }]() }
+-- discarded-type/go.mod --
+module example.com/receiver
+
+go 1.27
+-- discarded-type/main.lgo --
+package main
+
+import "comptime"
+
+func use[T any]() {
+	const for _, f := range comptime.Fields[T]() {
+		const if comptime.IsStruct[f.Type]() {
+			println(2)
+		} else {
+			var x f.Type
+			println(x)
+		}
+	}
+}
+
+func main() { use[struct{ X struct{ Box[int]; Layer } }]() }
+-- want/shadow --
+2 outer
+-- want/false --
+false
+-- embedding.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+type Layer struct{ Inner }
+-- erased-condition/go.mod --
+module example.com/receiver
+
+go 1.27
+-- erased-condition/main.lgo --
+package main
+
+import "comptime"
+
+func main() {
+	const if comptime.IsStruct[struct{ Box[int]; Layer }]() { println(2) }
+}
+-- asserted-shadow/go.mod --
+module example.com/receiver
+
+go 1.27
+-- asserted-shadow/main.lgo --
+package main
+
+type I interface{ M() string }
+type Outer struct : I { Box[int]; Layer }
+func (Outer) M() string { return "outer" }
+
+func main() {
+	b := Box[int]{}
+	println(b.M(), Outer{}.M())
+}
+-- specialized-signature/go.mod --
+module example.com/receiver
+
+go 1.27
+-- specialized-signature/main.lgo --
+package main
+
+import "comptime"
+
+func f[T any](xs []struct{ Box[int]; Layer }) []struct{ Box[int]; Layer } {
+	const if comptime.IsStruct[T]() { return nil }
+	return xs
+}
+
+func zero[E any]([]E) E { var x E; return x }
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+func main() { println(hasString(zero(f[int](nil)))) }
+-- want/empty --
+-- want/hidden --
+2 false false
+-- want/two --
+2
+-- outer-literal/go.mod --
+module example.com/receiver
+
+go 1.27
+-- outer-literal/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+type Layer struct{ Inner }
+
+func main() {
+	o := struct {
+		Box[int]
+		Layer
+	}{}
+	println(o.M(), hasString(o), hasString(&o))
+}
+-- outer-local/go.mod --
+module example.com/receiver
+
+go 1.27
+-- outer-local/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+type Layer struct{ Inner }
+
+func main() {
+	type Outer struct {
+		Box[int]
+		Layer
+	}
+	o := Outer{}
+	println(o.M(), hasString(o), hasString(&o))
+}
+-- unused-local/go.mod --
+module example.com/receiver
+
+go 1.27
+-- unused-local/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+type Layer struct{ Inner }
+
+func unused[T any]() {
+	type Local struct {
+		Box[int]
+		Layer
+	}
+	_ = Local{}
+	const if comptime.IsStruct[T]() {}
+}
+
+func main() {
+	b := Box[int]{}
+	println(b.M())
+}
+-- instantiated-local/go.mod --
+module example.com/receiver
+
+go 1.27
+-- instantiated-local/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+type Layer struct{ Inner }
+
+func used[T any]() {
+	type Local struct {
+		Box[int]
+		Layer
+	}
+	x := Local{}
+	const if comptime.IsStruct[T]() { return }
+	println(x.M(), hasString(x), hasString(&x))
+}
+
+func main() { used[int]() }
+-- declaration-free/go.mod --
+module example.com/receiver
+
+go 1.27
+-- declaration-free/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+type Layer struct{ Inner }
+
+func main() {
+	b := Box[int]{}
+	println(b.M())
+}

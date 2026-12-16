@@ -1095,9 +1095,21 @@ func (x *hoistHost) hoistSwitch(e *syntax.SwitchExpr, set func(syntax.Expr), hos
 	if typ == nil {
 		base.Fatalf("logos: switch expression at %s has no checked type", pos.String())
 	}
+	var decl syntax.Stmt
+	var zero syntax.Expr
 	nativeT, text, ok := fl.spellLoweredBoth(typ, pos)
-	if !ok {
-		base.Fatalf("logos: switch expression at %s has type %s that cannot be spelled in this file", pos.String(), typ)
+	if ok {
+		decl = typedVarDecl(x.pos, nameOf(x.pos, name), nativeT)
+		text = "var " + name + " " + text
+	} else {
+		zero = (optWitnessScope{fileLower: fl}).switchZero(e)
+		if zero == nil {
+			fl.cfError(pos, "[correctness::union_case_unnameable] cannot infer a visible source for switch result %s", typ)
+			return
+		}
+		decl = defineOf(x.pos, []syntax.Expr{nameOf(x.pos, name)}, []syntax.Expr{zero})
+		text = name + " := " + renderExpr(zero)
+		fl.rememberSwitchZero(e, nameOf(pos, name))
 	}
 	hdr := h.exprHeader(e)
 	native, prefix := x.switchPrefix(e, hdr)
@@ -1112,9 +1124,12 @@ func (x *hoistHost) hoistSwitch(e *syntax.SwitchExpr, set func(syntax.Expr), hos
 		fl.anchorBlocks = make(map[*syntax.BlockStmt]bool)
 	}
 	fl.anchorBlocks[block] = true
-	x.native = append(x.native, typedVarDecl(x.pos, nameOf(x.pos, name), nativeT), block)
-	x.text = append(x.text, cat(gen("var "+name+" "+text+"; { "), cat(prefix...), result, gen(" }; ")))
+	x.native = append(x.native, decl, block)
+	x.text = append(x.text, cat(gen(text+"; { "), cat(prefix...), result, gen(" }; ")))
 	stub := x.stub(name, pos, e)
+	if zero != nil {
+		fl.rememberSwitchZero(stub, zero)
+	}
 	if fl.stubEnd == nil {
 		fl.stubEnd = make(map[*syntax.Name]int)
 	}
@@ -1133,7 +1148,7 @@ func (x *hoistHost) switchPrefix(e *syntax.SwitchExpr, hdr switchExprHeader) ([]
 			ix.header(e.Init, fl.tokenSpan(hdr.init.start, hdr.init.end))
 			native, text = ix.native, ix.text
 		}
-		mark := fl.moveRegion(hdr.init, "")
+		mark := fl.moveRegion(hdr.init, " ")
 		fl.add(hdr.semi, hdr.semi+1, "")
 		native = append(native, e.Init)
 		text = append(text, gen(mark), gen("; "))

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -277,7 +278,7 @@ func argKind(fc *funcLower, raw syntax.Expr) argClass {
 	if _, expanded := node.(*syntax.ListExpr); expanded {
 		return argInline
 	}
-	if name, ok := node.(*syntax.Name); ok && name.Value == "nil" {
+	if fc.fl.isOptionNil(node) {
 		return argInline
 	}
 	if _, ok := typeConst(fc.fl.pkg.info, node); ok {
@@ -709,7 +710,7 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	spanEnd := skipCloseParens(fl.src, fl.off(t.Pos())+1)
 	if w, ok := fl.optDeferGoPend[call]; ok && w.isTry {
 		delete(fl.optDeferGoPend, call)
-		return fc.lowerOptDeferTryGuarded(call, w, cpos, stmtOff, spanEnd)
+		return fc.lowerOptDeferTryGuarded(call, w, cpos, span{stmtOff, spanEnd})
 	}
 	plan, ok := fc.planCall(call)
 	if !ok {
@@ -726,96 +727,35 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	return scoped(cpos, headN)
 }
 
-// lowerOptDeferTryGuarded lowers `defer recv?.Method(args)?` in one edit.
-// The option pass claims the try-wrapped call (markOptDeferGo) without
-// lowering it to an IIFE, so the defer-try rewrite reads the recorded
-// wrapper span instead of deriving positions from a synthetic Fun.
-func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGoWork, cpos syntax.Pos, stmtOff, spanEnd int) []syntax.Stmt {
+func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGoWork, pos syntax.Pos, whole span) []syntax.Stmt {
 	fl := fc.fl
-	fc.fl.needRT = true
-	pos := w.osel.Pos()
-	method := w.osel.Sel.Value
-	xStart := fl.off(w.rpos)
-	xEnd := lastTokenEnd(fl.src, xStart, fl.off(pos))
-	recvText := fl.lazyText(span{start: xStart, end: xEnd})
-	recvName := nameOf(pos, w.lv)
-	var cond, calleeN syntax.Expr
-	var condT, accSuffix string
-	if types2.LogosOptionIsBare(w.ox.Elem) {
-		cond, condT = notNil(pos, nameOf(pos, w.lv)), w.lv+" != nil"
-		calleeN, accSuffix = fl.selectAccessBare(recvName, w.osel)
-	} else {
-		// A non-bare option lowers to rt.Option[T]; the method lives
-		// on the boxed value, not on the option struct.
-		cond, condT = selOf(pos, nameOf(pos, w.lv), "Present"), w.lv+".Present"
-		calleeN, accSuffix = fl.selectAccessPresent(recvName, w.osel)
-	}
-	selEnd := fl.off(w.osel.Sel.Pos()) + len(method)
-	plan := &callPlan{dots: call.HasDots, end: spanEnd, isMethod: true, method: method}
-	plan.fun = capturePiece{expr: call.Fun, start: xStart, end: selEnd}
-	plan.recv = capturePiece{expr: w.nx, capture: true, single: w.lv, start: xStart, end: xEnd, text: recvText}
-	split, ok := splitCall(fl.src, fl.off(call.Pos()))
-	useSplit := ok && len(split.args) == len(call.ArgList)
-	for i, raw := range call.ArgList {
-		var rsp span
-		if useSplit {
-			// Exact token-split spans, as for ordinary deferred
-			// calls. EndPos-derived spans start a binary
-			// expression at its operator, which would eject
-			// `2 + 3` as `+3`.
-			rsp = trimSpan(fl.src, split.args[i])
-		} else {
-			rsp = trimSpan(fl.src, span{start: fl.off(raw.Pos()), end: fl.off(syntax.EndPos(raw))})
-		}
-		arg := capturePiece{expr: raw, start: rsp.start, end: rsp.end, text: fl.lazyText(rsp)}
-		switch argKind(fc, raw) {
-		case argInline:
-		case argMulti:
-			arg.capture = true
-			arg.multi = fc.multiNames(raw)
-		default:
-			arg.capture = true
-			arg.single = fc.nextArg()
-		}
-		plan.args = append(plan.args, arg)
-	}
+	g := fl.optGuard(call, w.osel, w.ox, w.lv)
+	g.captureCallee(fl)
+	g.splitTuple(fl, call, fl.moveOptReceiver, nil)
+	call.Fun = g.fun
+	define, recv, captured := w.bindReceiver(fl, func(r span, _ string) otext { return fl.lazyText(r) }, "")
+	pre, declarations := fc.captureOptArgs(call, g.argsBound)
+	g.pre = append(g.pre, pre...)
+	lparen, rparen := fl.findCallParens(fl.off(call.Pos()))
+	args := span{lparen, rparen + 1}
+	prefix := leftoverComments(fl, whole, []span{recv, args})
 	tw := &twin{}
-	_, argN, _, _ := fc.planUses(plan, nil)
-	_, argT, _, _ := fc.planUses(plan, tw)
-	// Capture the selected method value before the arguments: a value
-	// method through a pointer binds its receiver copy now, and a
-	// function-valued callee cannot be replaced by a later assignment.
-	fTmp := fc.nextFun()
-	calleeDefN := defineOf(cpos, []syntax.Expr{nameOf(cpos, fTmp)}, []syntax.Expr{calleeN})
-	calleeDefT := defineOf(cpos, []syntax.Expr{nameOf(cpos, fTmp)}, []syntax.Expr{tw.mark(pos, cat(gen(w.lv), gen(accSuffix)))})
-	inner := "_logos_e"
-	callN := callOf(cpos, nameOf(cpos, fTmp), argN)
-	callN.HasDots = call.HasDots
-	deferN := deferOf(cpos, callOf(cpos, rtSel(cpos, "DeferTry"), []syntax.Expr{addrOf(cpos, nameOf(cpos, fc.errName)), callN}))
-	callT := callOf(cpos, nameOf(cpos, fTmp), argT)
-	callT.HasDots = call.HasDots
-	checkT := ifOf(cpos, defineOf(cpos, []syntax.Expr{nameOf(cpos, inner)}, []syntax.Expr{callT}), notNil(cpos, nameOf(cpos, inner)), joinAssign(cpos, fc.errName, inner))
-	closureT := deferClosure(cpos, []syntax.Stmt{checkT})
-	// Only the receiver binds before the presence test. The callee
-	// selection and every argument bind inside the guard, at defer
-	// registration, so an absent receiver evaluates nothing else in
-	// either output.
-	inGuardN := []syntax.Stmt{calleeDefN}
-	inGuardT := []syntax.Stmt{calleeDefT}
-	recvDefN := defineOf(cpos, nameList(plan.recv), valList(plan.recv, nil))
-	recvDefT := defineOf(cpos, nameList(plan.recv), valList(plan.recv, tw))
-	for _, piece := range plan.args {
-		if !piece.capture {
-			continue
-		}
-		inGuardN = append(inGuardN, defineOf(cpos, nameList(piece), valList(piece, nil)))
-		inGuardT = append(inGuardT, defineOf(cpos, nameList(piece), valList(piece, tw)))
+	invoke := tw.mark(pos, cat(gen(g.callee), fl.lazyText(args)))
+	n := fc.callResults(call)
+	checked := func(expr syntax.Expr) syntax.Stmt {
+		err := "_logos_e"
+		check := errCheckInitOf(pos, blankNames(pos, n), expr, nameOf(pos, err), joinAssign(pos, fc.errName, err))
+		return deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{check}), nil))
 	}
-	inGuardN = append(inGuardN, deferN)
-	inGuardT = append(inGuardT, deferOf(cpos, callOf(cpos, closureT, nil)))
-	prefix := leftoverComments(fl, span{start: stmtOff, end: spanEnd}, planSpans(plan))
-	fl.addT(stmtOff, spanEnd, cat(prefix, renderText([]syntax.Stmt{recvDefT}, tw.subs), gen("if "+condT+" { "), renderText(inGuardT, tw.subs), gen(" }")))
-	return scoped(cpos, []syntax.Stmt{recvDefN, ifOf(cpos, nil, cond, inGuardN)})
+	fl.addT(whole.start, whole.end, cat(prefix, gen("if "+w.lv+" := "), captured, gen("; "+g.test+" { "), g.text,
+		gen(declarations), renderText([]syntax.Stmt{checked(invoke)}, tw.subs), gen(" }")))
+	var deferred syntax.Stmt
+	if n == 0 {
+		deferred = deferOf(pos, callOf(pos, rtSel(pos, "DeferTry"), []syntax.Expr{addrOf(pos, nameOf(pos, fc.errName)), call}))
+	} else {
+		deferred = checked(call)
+	}
+	return []syntax.Stmt{ifOf(pos, define, g.cond, append(g.pre, deferred))}
 }
 
 func (fc *funcLower) lowerErrdefer(s *syntax.ErrdeferStmt) []syntax.Stmt {
@@ -911,9 +851,13 @@ func planSpans(plan *callPlan) []span {
 func leftoverComments(fl *fileLower, whole span, pieces []span) otext {
 	var parts []otext
 	for _, c := range commentsIn(fl.src, whole.start, whole.end) {
-		if !insideAny(c, pieces) {
-			parts = append(parts, fl.srcUser(c.start, c.end), gen("\n"))
+		if insideAny(c, pieces) {
+			continue
 		}
+		if inlineLineComment(fl.src, c) {
+			parts = append(parts, gen("\t"))
+		}
+		parts = append(parts, fl.srcUser(c.start, c.end), gen("\n"))
 	}
 	return cat(parts...)
 }
@@ -1219,18 +1163,12 @@ func (w ctWalker) cleanupDeferSyntax(stmt syntax.Stmt, call *syntax.CallExpr, n 
 	pos := stmt.Pos()
 	rt := func(name string) syntax.Expr { return w.fl.ctPkgSelector(pos, rtImportPath, name) }
 	target := func() syntax.Expr { return addrOf(pos, nameOf(pos, w.errName)) }
-	if !conditional && n == 0 {
-		_, indexed := syntax.Unparen(call.Fun).(*syntax.IndexExpr)
-		if indexed || w.cleanupMethodValue(call.Fun) != nil {
-			call.Fun = w.cleanupInstantiatedTarget(call.Fun)
-		}
-		invoke, pre := lower(call)
-		join := callOf(pos, rt("DeferTry"), []syntax.Expr{target(), invoke})
-		deferred := deferOf(pos, join)
+	pre := w.cleanupCapture(call, lower)
+	if propagates && !conditional && n == 0 && base.LogosEject == "" {
+		deferred := deferOf(pos, callOf(pos, rt("DeferTry"), []syntax.Expr{target(), call}))
 		deferred.DeferAt = stmt.(*syntax.CallStmt).DeferAt
 		return append(pre, deferred)
 	}
-	pre := w.cleanupCapture(call, lower)
 	var body []syntax.Stmt
 	if propagates {
 		err := w.nextErr()
@@ -1260,6 +1198,9 @@ func (w ctWalker) deferredChainSyntax() chainSyntaxLower {
 }
 
 func (w ctWalker) cleanupCapture(call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt)) []syntax.Stmt {
+	if w.fl.optDeferGoPend[call].argsBound {
+		return nil
+	}
 	if w.fl.ctChainCall(call) {
 		invoke, pre := w.fl.lowerCtChain(call, w.deferredChainSyntax())
 		if deferred, ok := invoke.(*syntax.CallExpr); ok {
@@ -1274,14 +1215,23 @@ func (w ctWalker) cleanupCapture(call *syntax.CallExpr, lower func(syntax.Expr) 
 		return w.captureCleanupArgs(call, nil, pre)
 	}
 	fc := w.funcLower
-	original := call.Fun
-	fun, pre := lower(w.cleanupInstantiatedTarget(original))
+	signature := *call
+	sel := w.cleanupMethodValue(signature.Fun)
+	fun, pre := lower(signature.Fun)
 	call.Fun = fun
-	if !isBuiltinExpr(fc, original) && (w.cleanupMethodValue(original) != nil || !cleanupStaticFunction(fc, original)) {
+	if sel != nil {
+		bound, bind, _ := w.fl.bindOptCallee(sel, call.ArgList, nil)
+		if bind != nil {
+			if bound != sel {
+				call.Fun = bound
+			}
+			pre = append(pre, bind)
+		} else {
+			pre = append(pre, fc.cleanupBind(&call.Fun))
+		}
+	} else if !isBuiltinExpr(fc, signature.Fun) && !cleanupStaticFunction(fc, signature.Fun) {
 		pre = append(pre, fc.cleanupBind(&call.Fun))
 	}
-	signature := *call
-	signature.Fun = original
 	return w.captureCleanupArgs(call, &signature, pre)
 }
 
@@ -1373,35 +1323,4 @@ func (w ctWalker) cleanupMethodValue(fun syntax.Expr) *syntax.SelectorExpr {
 		return sel
 	}
 	return nil
-}
-
-func (w ctWalker) cleanupInstantiatedTarget(fun syntax.Expr) syntax.Expr {
-	if !genericTarget(w.funcLower, fun) {
-		return fun
-	}
-	base := syntax.Unparen(fun)
-	if index, ok := base.(*syntax.IndexExpr); ok {
-		base = syntax.Unparen(index.X)
-	}
-	var ident *syntax.Name
-	switch e := base.(type) {
-	case *syntax.Name:
-		ident = e
-	case *syntax.SelectorExpr:
-		ident = e.Sel
-	}
-	args := w.fl.pkg.info.Instances[ident].TypeArgs
-	if args.Len() == 0 {
-		return fun
-	}
-	// A prelude can require a method value before later arguments run.
-	// The checked instantiation also covers types that source cannot name.
-	pos := fun.Pos()
-	types := make([]syntax.Expr, args.Len())
-	for i := range types {
-		types[i] = w.fl.ctTypeExpr(pos, args.At(i))
-	}
-	bound := at(&syntax.IndexExpr{X: base, Index: listOf(pos, types)}, pos)
-	w.fl.carryType(bound, fun)
-	return bound
 }

@@ -12,77 +12,78 @@ import (
 	. "internal/types/errors"
 )
 
-// logosCtForward is the first instantiation through which a forwarding
-// function passes one of its type parameters on.
+type logosCtForwardKind uint8
+
+const (
+	logosCtNotForwarded logosCtForwardKind = iota
+	logosCtFuncForward
+	logosCtMethodForward
+)
+
 type logosCtForward struct {
-	site    *syntax.Name
-	param   *TypeParam
-	target  *Func
-	forward bool // target is a forwarding function of the package
+	site   *syntax.Name
+	param  *TypeParam
+	target *Func
+	kind   logosCtForwardKind
 }
 
-// logosCtExportedForwarders reports each exported forwarding function of a
-// package that can be imported (SPEC 2.5, T-205). A forwarding function
-// expands only for the callers of its own package, so a caller in another
-// package cannot instantiate it. Package main cannot be imported. The
-// classification is the one the lowering expands: a package-level generic
-// function that is not a comptime generic forwards when it instantiates a
-// comptime generic, or a forwarding function of its package, with a type
-// argument that holds one of its type parameters.
-func (check *Checker) logosCtExportedForwarders() {
-	if !check.conf.Logos || check.pkg.name == "main" || check.Uses == nil || check.Instances == nil {
-		return
+func (check *Checker) logosCtForwarders() map[*Func]logosCtForwardKind {
+	if !check.conf.Logos || check.Uses == nil || check.Instances == nil {
+		return nil
 	}
-	fns, bodies, forwards := check.logosCtForwarders()
-	for _, fn := range fns {
-		if !forwards[fn] || !fn.Exported() {
-			continue
-		}
-		f, _ := check.logosCtFirstForward(bodies[fn], forwards)
-		kind := "comptime generic"
-		if f.forward {
-			kind = "forwarding function"
-		}
-		check.errorf(f.site, InvalidPkgUse, "[comptime::exported_forwarder] exported function %s forwards type parameter %s to %s %s; a caller in another package cannot instantiate it", fn.name, f.param.obj.name, kind, f.target.name)
-	}
-}
-
-// logosCtForwarders returns the package-level generic functions that are
-// not comptime generics in source order, their bodies, and the set of
-// those that forward a type parameter to a comptime generic or to another
-// forwarding function.
-func (check *Checker) logosCtForwarders() ([]*Func, map[*Func]*syntax.BlockStmt, map[*Func]bool) {
 	var fns []*Func
-	bodies := make(map[*Func]*syntax.BlockStmt)
 	for obj, di := range check.objMap {
 		fn, ok := obj.(*Func)
-		if !ok || di == nil || di.fdecl == nil || di.fdecl.Body == nil || di.fdecl.Recv != nil || len(di.fdecl.TParamList) == 0 || LogosUsesComptime(di.fdecl, di.file) {
+		if !ok || di == nil || di.fdecl == nil || di.fdecl.Body == nil {
+			continue
+		}
+		sig := fn.Signature()
+		if (sig.TypeParams().Len() == 0 && sig.RecvTypeParams().Len() == 0) || LogosUsesComptime(di.fdecl, di.file) {
 			continue
 		}
 		fns = append(fns, fn)
-		bodies[fn] = di.fdecl.Body
 	}
 	slices.SortFunc(fns, func(a, b *Func) int { return cmpPos(a.pos, b.pos) })
-	forwards := make(map[*Func]bool)
+	forwards := make(map[*Func]logosCtForwardKind)
 	for found := true; found; {
 		found = false
 		for _, fn := range fns {
-			if forwards[fn] {
+			if fn.Signature().Recv() != nil || forwards[fn] == logosCtMethodForward {
 				continue
 			}
-			if _, ok := check.logosCtFirstForward(bodies[fn], forwards); ok {
-				forwards[fn] = true
+			if f, ok := check.logosCtFirstForward(check.objMap[fn].fdecl.Body, forwards, forwards[fn]); ok {
+				forwards[fn] = f.kind
 				found = true
 			}
 		}
 	}
-	return fns, bodies, forwards
+	for _, fn := range fns {
+		check.logosCtCheckForwarding(fn, forwards)
+	}
+	return forwards
 }
 
-// logosCtFirstForward finds the first instantiation in body, in source order,
-// whose type arguments hold a type parameter and whose callee is a comptime
-// generic or one of forwards.
-func (check *Checker) logosCtFirstForward(body *syntax.BlockStmt, forwards map[*Func]bool) (logosCtForward, bool) {
+func (check *Checker) logosCtCheckForwarding(fn *Func, forwards map[*Func]logosCtForwardKind) {
+	method := fn.Signature().Recv() != nil
+	if !method && (forwards[fn] == logosCtNotForwarded || !fn.Exported() || check.pkg.name == "main") {
+		return
+	}
+	f, ok := check.logosCtFirstForward(check.objMap[fn].fdecl.Body, forwards, logosCtNotForwarded)
+	if !ok {
+		return
+	}
+	kind := "comptime generic"
+	if forwards[f.target] != logosCtNotForwarded {
+		kind = "forwarding function"
+	}
+	if method {
+		check.errorf(f.site, InvalidPkgUse, "[comptime::generic_targ] method %s cannot instantiate %s %s with type parameter %s", fn.name, kind, f.target.name, f.param.obj.name)
+		return
+	}
+	check.errorf(f.site, InvalidPkgUse, "[comptime::exported_forwarder] exported function %s forwards type parameter %s to %s %s; a caller in another package cannot instantiate it", fn.name, f.param.obj.name, kind, f.target.name)
+}
+
+func (check *Checker) logosCtFirstForward(body *syntax.BlockStmt, forwards map[*Func]logosCtForwardKind, after logosCtForwardKind) (logosCtForward, bool) {
 	var out logosCtForward
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		if out.site != nil {
@@ -93,22 +94,38 @@ func (check *Checker) logosCtFirstForward(body *syntax.BlockStmt, forwards map[*
 			return true
 		}
 		callee, _ := check.Uses[name].(*Func)
-		inst, found := check.Instances[name]
-		if callee == nil || !found || inst.TypeArgs == nil {
+		if callee == nil {
+			return true
+		}
+		var param *TypeParam
+		if recv := callee.Signature().Recv(); recv != nil {
+			if !check.LogosCtDirectCalls[name] {
+				return true
+			}
+			param = LogosCtForwardedParam(recv.Type())
+		}
+		if param == nil {
+			param = logosCtFirstParam(check.Instances[name].TypeArgs.list()...)
+		}
+		if param == nil {
 			return true
 		}
 		origin := callee.Origin()
-		forward := forwards[origin]
-		if !forward && !check.logosCtComptimeTarget(origin) {
-			return true
-		}
-		for _, targ := range inst.TypeArgs.list() {
-			if param := LogosCtForwardedParam(targ); param != nil {
-				out = logosCtForward{site: name, param: param, target: origin, forward: forward}
-				return false
+		kind := forwards[origin]
+		if kind == logosCtNotForwarded {
+			if !check.logosCtComptimeTarget(origin) {
+				return true
+			}
+			kind = logosCtFuncForward
+			if origin.Signature().Recv() != nil {
+				kind = logosCtMethodForward
 			}
 		}
-		return true
+		if kind <= after {
+			return true
+		}
+		out = logosCtForward{site: name, param: param, target: origin, kind: kind}
+		return false
 	})
 	return out, out.site != nil
 }
@@ -116,9 +133,6 @@ func (check *Checker) logosCtFirstForward(body *syntax.BlockStmt, forwards map[*
 // logosCtComptimeTarget reports whether fn is a comptime generic of this
 // package or of an imported loGo/s package.
 func (check *Checker) logosCtComptimeTarget(fn *Func) bool {
-	if fn.Signature().Recv() != nil {
-		return false
-	}
 	if di := check.objMap[fn]; di != nil && di.fdecl != nil {
 		return di.fdecl.Body != nil && LogosUsesComptime(di.fdecl, di.file)
 	}

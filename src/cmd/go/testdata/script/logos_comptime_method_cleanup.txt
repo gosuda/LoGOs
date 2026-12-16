@@ -1,0 +1,547 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# A prepared checked defer runs its cleanup at function exit, after the
+# body, in LIFO order, on distinct generic instances. A nil optional
+# receiver skips the cleanup, and a receiver rebound after registration
+# still cleans up the value captured at the defer statement.
+logos run ./order
+cmp stderr $WANT/empty
+cmp stdout $WANT/order
+
+# Arguments and the receiver value are evaluated and captured at the
+# defer statement, not when the cleanup runs at exit.
+logos run ./snapshot
+cmp stderr $WANT/empty
+cmp stdout $WANT/snapshot
+
+# A cleanup error replaces a nil result and joins a body error. The
+# programs print fixed tokens from errors.Is, never the joined text.
+logos run ./errors
+cmp stderr $WANT/empty
+cmp stdout $WANT/errors
+
+# The cleanup also runs after the body on the panic path, before the
+# caller's recover observes the panic.
+logos run ./panic
+cmp stderr $WANT/empty
+cmp stdout $WANT/panic
+
+# Controls: a multiple-result checked defer and an ordinary checked
+# defer keep their delayed, LIFO timing beside a plain defer.
+logos run ./multi
+cmp stderr $WANT/empty
+cmp stdout $WANT/multi
+
+logos run ./checked
+cmp stderr $WANT/checked
+cmp stdout $WANT/empty
+
+logos build -o $WORK/pool$GOEXE ./pooled
+logos tool nm $WORK/pool$GOEXE
+stdout 'runtime\.deferprocTry'
+exec $WORK/pool$GOEXE
+cmp stderr $WANT/pooled
+cmp stdout $WANT/empty
+logos build -gcflags=-d=nodefertrypool=1 -o $WORK/heap$GOEXE ./pooled
+logos tool nm $WORK/heap$GOEXE
+! stdout 'runtime\.deferprocTry'
+exec $WORK/heap$GOEXE
+cmp stderr $WANT/pooled
+cmp stdout $WANT/empty
+
+# Check the ejected programs against the same independent answers.
+logos eject -o $ROOT/out
+cd $ROOT/out
+env UPROOT1273
+stdout '^UPROOT1273=.'
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./order
+cmp stderr $WANT/empty
+cmp stdout $WANT/order
+exec env -u GOROOT $UPROOT1273/bin/go run ./snapshot
+cmp stderr $WANT/empty
+cmp stdout $WANT/snapshot
+exec env -u GOROOT $UPROOT1273/bin/go run ./errors
+cmp stderr $WANT/empty
+cmp stdout $WANT/errors
+exec env -u GOROOT $UPROOT1273/bin/go run ./panic
+cmp stderr $WANT/empty
+cmp stdout $WANT/panic
+exec env -u GOROOT $UPROOT1273/bin/go run ./multi
+cmp stderr $WANT/empty
+cmp stdout $WANT/multi
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./checked
+cmp stderr $WANT/checked
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./pooled
+cmp stderr $WANT/pooled
+cmp stdout $WANT/empty
+
+cd $ROOT/w
+cp ../escape.lgo checked/escape.lgo
+echo
+! logos build -o $devnull ./checked
+stderr 'escape\.lgo:.*\[comptime::method_value\].*CloseWith'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/escape-out
+stderr 'escape\.lgo:.*\[comptime::method_value\].*CloseWith'
+! stderr 'internal compiler error|panic:|fatal error:'
+
+-- escape.lgo --
+package main
+
+func escape(b Box[int]) error {
+	closeLater := b.CloseWith
+	defer closeLater(7)?
+	return nil
+}
+-- want/checked --
+body
+close 3 7
+body
+closing 1
+body
+1
+new
+body
+close
+new
+body-method
+method 4 8
+-- want/pooled --
+210
+-- want/empty --
+-- want/order --
+body
+close 7
+body
+close 7
+body
+body-tracker
+close early
+body-two
+close 2
+close 1
+-- want/snapshot --
+arg
+body-arg
+close box early
+body-label
+close box initial
+body
+close box early
+body-pointer
+pointer changed early
+-- want/errors --
+body only
+close only
+result only-close
+body bodyonly
+close bodyonly
+result body-only
+body both
+close both
+result joined
+-- want/panic --
+body
+close
+recovered boom
+-- want/multi --
+body-ordinary
+close
+plain-deferred
+body-multi
+close pair
+-- w/go.mod --
+module example.com/methodcleanup
+
+go 1.27
+
+require example.com/hidden v1.0.0
+
+replace example.com/hidden => ../hidden
+-- w/order/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type N int
+
+func (n N) Close() error {
+	fmt.Println("close", int(n))
+	return nil
+}
+
+type Tracker struct{ Label string }
+
+func (t *Tracker) Close() error {
+	fmt.Println("close", t.Label)
+	return nil
+}
+
+func use[T any](p *N?) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer p?.Close()?
+	fmt.Println("body")
+	return nil
+}
+
+func useTracker[T any](p *Tracker?) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer p?.Close()?
+	p = &Tracker{Label: "late"}
+	fmt.Println("body-tracker")
+	return nil
+}
+
+func useTwo[T any](first, second *N?) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer first?.Close()?
+	defer second?.Close()?
+	fmt.Println("body-two")
+	return nil
+}
+
+func main() {
+	n := N(7)
+	if err := use[int](&n); err != nil {
+		panic(err)
+	}
+	if err := use[string](&n); err != nil {
+		panic(err)
+	}
+	var absent *N?
+	if err := use[int](absent); err != nil {
+		panic(err)
+	}
+	early := &Tracker{Label: "early"}
+	if err := useTracker[int](early); err != nil {
+		panic(err)
+	}
+	one, two := N(1), N(2)
+	if err := useTwo[int](&one, &two); err != nil {
+		panic(err)
+	}
+}
+-- w/snapshot/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box struct{ Label string }
+
+func (b Box) CloseWith(label string) error {
+	fmt.Println("close", b.Label, label)
+	return nil
+}
+
+func arg() string {
+	fmt.Println("arg")
+	return "early"
+}
+
+func change(b *Box) string {
+	b.Label = "changed"
+	return "early"
+}
+
+func (b *Box) Pointer(label string) error {
+	fmt.Println("pointer", b.Label, label)
+	return nil
+}
+
+func mutate[T any](b Box) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer b.CloseWith(change(&b))?
+	fmt.Println("body")
+	return nil
+}
+
+func pointer[T any](b Box) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer b.Pointer(change(&b))?
+	fmt.Println("body-pointer")
+	return nil
+}
+
+func useArg[T any](b Box) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer b.CloseWith(arg())?
+	b.Label = "changed"
+	fmt.Println("body-arg")
+	return nil
+}
+
+func useLabel[T any](b Box) error {
+	const if comptime.IsStruct[T]() { return nil }
+	label := "initial"
+	defer b.CloseWith(label)?
+	b.Label = "changed"
+	label = "late"
+	fmt.Println("body-label")
+	return nil
+}
+
+func main() {
+	b := Box{Label: "box"}
+	if err := useArg[int](b); err != nil {
+		panic(err)
+	}
+	if err := useLabel[string](b); err != nil {
+		panic(err)
+	}
+	if err := mutate[int](b); err != nil { panic("value cleanup failed") }
+	if err := pointer[int](b); err != nil { panic("pointer cleanup failed") }
+}
+-- w/errors/main.lgo --
+package main
+
+import (
+	"comptime"
+	"errors"
+	"fmt"
+)
+
+var errBody = errors.New("bodyerr")
+var errClose = errors.New("closeerr")
+
+type C struct {
+	Label string
+	Err   error
+}
+
+func (c C) Close() error {
+	fmt.Println("close", c.Label)
+	return c.Err
+}
+
+func use[T any](c C, fail bool) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer c.Close()?
+	fmt.Println("body", c.Label)
+	if fail {
+		return errBody
+	}
+	return nil
+}
+
+func report(err error) {
+	switch {
+	case err == nil:
+		fmt.Println("result", "nil")
+	case errors.Is(err, errBody) && errors.Is(err, errClose):
+		fmt.Println("result", "joined")
+	case errors.Is(err, errClose):
+		fmt.Println("result", "only-close")
+	case errors.Is(err, errBody):
+		fmt.Println("result", "body-only")
+	default:
+		fmt.Println("result", "other")
+	}
+}
+
+func main() {
+	report(use[int](C{Label: "only", Err: errClose}, false))
+	report(use[int](C{Label: "bodyonly"}, true))
+	report(use[string](C{Label: "both", Err: errClose}, true))
+}
+-- w/panic/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type P struct{}
+
+func (P) Close() error {
+	fmt.Println("close")
+	return nil
+}
+
+func use[T any](p P) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer p.Close()?
+	fmt.Println("body")
+	panic("boom")
+}
+
+func main() {
+	func() {
+		defer func() { fmt.Println("recovered", recover()) }()
+		if err := use[int](P{}); err != nil { panic(fmt.Errorf("expected panic before cleanup returned: %w", err)) }
+	}()
+}
+-- w/multi/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box struct{}
+
+func (Box) Close() error {
+	fmt.Println("close")
+	return nil
+}
+
+func (Box) ClosePair() (int, error) {
+	fmt.Println("close pair")
+	return 3, nil
+}
+
+func ordinary(b Box) error {
+	defer fmt.Println("plain-deferred")
+	defer b.Close()?
+	fmt.Println("body-ordinary")
+	return nil
+}
+
+func multi[T any](b Box) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer b.ClosePair()?
+	fmt.Println("body-multi")
+	return nil
+}
+
+func main() {
+	if err := ordinary(Box{}); err != nil {
+		panic(err)
+	}
+	if err := multi[int](Box{}); err != nil {
+		panic(err)
+	}
+}
+-- hidden/go.mod --
+module example.com/hidden
+
+go 1.27
+-- hidden/value.go --
+package hidden
+
+type value int
+
+func New() value { println("new"); return 9 }
+-- w/checked/main.lgo --
+package main
+
+import (
+	"comptime"
+	"example.com/hidden"
+)
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) Close() error {
+	const if comptime.IsStruct[T]() { return nil }
+	println("closing", b.V)
+	return nil
+}
+
+func (b Box[T]) CloseWith(n int) error {
+	const if comptime.IsStruct[T]() { return nil }
+	println("close", b.V, n)
+	return nil
+}
+
+func checked[U any](b Box[int], n int?) error {
+	const if comptime.IsStruct[U]() { return nil }
+	defer b.CloseWith(n ?? 0)?
+	println("body")
+	return nil
+}
+
+func method[U any](b Box[int]) error {
+	const if comptime.IsStruct[U]() { return nil }
+	defer b.Close()?
+	b.V = 2
+	println("body")
+	return nil
+}
+
+func printAndClose(i int) error {
+	println(i)
+	return nil
+}
+
+func shadow[T any]() (err error) {
+	const if comptime.IsStruct[T]() { return }
+	nil := 1
+	defer printAndClose(nil)?
+	nil = 2
+	println("body")
+	return
+}
+
+func closeArg[A any](x A) error {
+	println("close")
+	return nil
+}
+
+func (b Box[T]) Report[A int, B any](a A, x B) error {
+	println("method", b.V, a)
+	return nil
+}
+
+func inferredMethod[T any](b Box[int]) error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer b.Report[int](8, hidden.New())?
+	b.V = 5
+	println("body-method")
+	return nil
+}
+
+func inferred[T any]() error {
+	const if comptime.IsStruct[T]() { return nil }
+	defer closeArg(hidden.New())?
+	println("body")
+	return nil
+}
+
+func main() {
+	if err := checked[int](Box[int]{V: 3}, 7); err != nil { panic("checked cleanup failed") }
+	if err := method[int](Box[int]{V: 1}); err != nil { panic("method returned an error") }
+	if err := shadow[int](); err != nil { panic("shadow returned an error") }
+	if err := inferred[int](); err != nil { panic("inferred returned an error") }
+	if err := inferredMethod[int](Box[int]{V: 4}); err != nil { panic("inferred method failed") }
+}
+-- w/pooled/main.lgo --
+package main
+
+import "comptime"
+
+var total int
+
+func closeNil(i int) error {
+	total = total*10 + i
+	return nil
+}
+
+func use[T any](n int) error {
+	const if comptime.IsStruct[T]() { return nil }
+	for i := 0; i < n; i++ {
+		defer closeNil(i)?
+	}
+	return nil
+}
+
+func main() {
+	if err := use[int](3); err != nil { panic("pooled cleanup returned an error") }
+	println(total)
+}

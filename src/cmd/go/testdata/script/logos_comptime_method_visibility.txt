@@ -1,0 +1,337 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# An unused comptime method must not take an ordinary interpolation's
+# imports with it. An unused main-package forwarder needs no caller.
+logos run ./ordinary-import
+cmp stderr $WANT/ordinary-import
+cmp stdout $WANT/empty
+logos run ./forwarder-import
+cmp stderr $WANT/empty
+cmp stdout $WANT/empty
+
+# The selected Pick reads later, even though got is declared first.
+logos run ./initialization
+cmp stderr $WANT/initialization
+cmp stdout $WANT/empty
+
+# A callback's first argument must keep recover in the deferred frame
+# and the result type bound to its declaration, not a shadowing local.
+logos run ./callback-recover
+cmp stdout $WANT/callback-recover
+cmp stderr $WANT/empty
+logos run ./named-result
+cmp stderr $WANT/named-result
+cmp stdout $WANT/empty
+
+# Neither equal-depth M wins after erasure. Only the two embedded
+# values may dispatch the ordinary method through an interface.
+logos run ./ambiguous
+cmp stderr $WANT/ambiguous
+cmp stdout $WANT/empty
+
+# Check the ejected programs against the same independent answers.
+logos eject -o $WORK/out
+cd $WORK/out
+grep '/\*keep\*/' forwarder-import/main.go
+env UPROOT1273
+stdout '^UPROOT1273=.'
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./ordinary-import
+cmp stderr $WANT/ordinary-import
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./forwarder-import
+cmp stderr $WANT/empty
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./initialization
+cmp stderr $WANT/initialization
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./callback-recover
+cmp stdout $WANT/callback-recover
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./named-result
+cmp stderr $WANT/named-result
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./ambiguous
+cmp stderr $WANT/ambiguous
+cmp stdout $WANT/empty
+
+# Box.M specializes directly but hides Inner.M on both Box and *Box.
+# Neither export command may publish a tree that exposes Inner.M.
+cd $ROOT/same-name-promotion
+logos run .
+cmp stderr $WANT/same-name-promotion
+cmp stdout $WANT/empty
+! logos eject -o $WORK/box-out
+stderr '\[portability::eject_method_promotion\].*\bBox\b.*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/box-out
+# Clear the matching diagnostic in case the next command fails to start.
+echo
+! logos build --emit-go=$WORK/box-emit
+stderr '\[portability::eject_method_promotion\].*\bBox\b.*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/box-emit
+
+# Even without a call to Frame.Label, erasure would promote Cell.Label
+# through Layer on *Frame alone. Check the declaration, not just instances.
+cd ../pointer-promotion
+logos run .
+cmp stderr $WANT/pointer-promotion
+cmp stdout $WANT/empty
+! logos eject -o $WORK/frame-out
+stderr '\[portability::eject_method_promotion\].*\bFrame\b.*\bLabel\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/frame-out
+echo
+! logos build --emit-go=$WORK/frame-emit
+stderr '\[portability::eject_method_promotion\].*\bFrame\b.*\bLabel\b'
+! stderr 'internal compiler error|panic:|fatal error:|comptime::method_value'
+! exists $WORK/frame-emit
+
+-- w/go.mod --
+module example.com/methodvisibility
+
+go 1.27
+-- w/ordinary-import/main.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (Box[T]) Get(v int?) int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func ordinary(n int) string { return $"n={n}" }
+func main() { println(ordinary(3)) }
+-- w/forwarder-import/a.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+-- w/forwarder-import/main.lgo --
+package main
+
+import out "fmt"
+
+func Relay[T any](b Box[T]?) string {
+	/*keep*/ n := b?.Get() ?? 0
+	return out.Sprint(n)
+}
+
+func main() {}
+-- w/initialization/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func present() N? { return N(1) }
+
+func (n N) Pick[T any](x T) int {
+	const if comptime.IsStruct[T]() { return 0 }
+	return later
+}
+
+var got = present()?.Pick(1) ?? 0
+var later = load()
+
+func load() int {
+	println("load")
+	return 7
+}
+
+func main() { println(got) }
+-- w/callback-recover/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct{ V int }
+
+func (b *Box[T]) Add(x, y int) int {
+	n := 0
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		n++
+	}
+	return x + y + n + b.V
+}
+
+type Pair struct{ A int }
+
+func pair(v any) (int, int) {
+	if v != nil {
+		return 100, 200
+	}
+	return 2, 3
+}
+
+func main() {
+	defer func() {
+		b := Box[Pair]{V: 1}
+		sink := func(v int) { fmt.Println(v) }
+		sink(b.Add(pair(recover())))
+	}()
+	panic("boom")
+}
+-- w/named-result/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Sum[T any](x, y int) N {
+	const if comptime.IsStruct[T]() { return n }
+	return n + N(x+y)
+}
+
+func pair() (int, int) { return 3, 4 }
+
+func run(n N, sink func(N)) {
+	N := 1
+	println(N)
+	sink(n.Sum[int](pair()))
+}
+
+func main() { run(6, func(v N) { println(v) }) }
+-- w/ambiguous/main.lgo --
+package main
+
+import "comptime"
+
+type Left struct{}
+type Right struct{}
+
+func (Left) M() string { return "left" }
+func (Right) M() string { return "right" }
+
+type Pair[T any] struct {
+	Left
+	Right
+}
+
+func (Pair[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func dispatch(v any) string {
+	if x, ok := v.(interface{ M() string }); ok {
+		return x.M()
+	}
+	return "none"
+}
+
+func main() {
+	p := Pair[int]{}
+	println(p.M(), dispatch(p), dispatch(&p), dispatch(p.Left), dispatch(p.Right))
+}
+-- same-name-promotion/go.mod --
+module example.com/same-name-promotion
+
+go 1.27
+-- same-name-promotion/main.lgo --
+package main
+
+import "comptime"
+
+type Inner struct{}
+
+func (Inner) M() string { return "ordinary" }
+
+type Box[T any] struct {
+	Inner
+	V int
+}
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func hasString(v any) bool {
+	_, ok := v.(interface{ M() string })
+	return ok
+}
+
+func hasInt(v any) bool {
+	_, ok := v.(interface{ M() int })
+	return ok
+}
+
+func main() {
+	b := Box[int]{V: 11}
+	if hasInt(b) || hasInt(&b) {
+		panic("comptime M visible through interface")
+	}
+	if b.Inner.M() != "ordinary" {
+		panic("wrong Inner.M")
+	}
+	println(b.M(), hasString(b), hasString(&b), hasString(b.Inner))
+}
+-- pointer-promotion/go.mod --
+module example.com/pointer-promotion
+
+go 1.27
+-- pointer-promotion/main.lgo --
+package main
+
+import "comptime"
+
+type Cell struct{}
+
+func (*Cell) Label() string { return "cell" }
+
+type Layer struct{ Cell }
+type Frame[T any] struct{ Layer }
+
+func (*Frame[T]) Label() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func hasLabel(v any) bool {
+	_, ok := v.(interface{ Label() string })
+	return ok
+}
+
+func main() {
+	f := Frame[int]{}
+	println(hasLabel(f), hasLabel(&f), hasLabel(f.Layer), hasLabel(&f.Layer))
+}
+-- want/empty --
+-- want/ordinary-import --
+n=3
+-- want/initialization --
+load
+7
+-- want/callback-recover --
+302
+-- want/named-result --
+1
+13
+-- want/ambiguous --
+2 none none left right
+-- want/pointer-promotion --
+false false false true
+-- want/same-name-promotion --
+13 false false true

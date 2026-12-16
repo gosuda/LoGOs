@@ -362,6 +362,8 @@ func (check *Checker) logosConstForBody(s *syntax.ConstForStmt, info *LogosConst
 	if info.Struct != nil {
 		check.logosConstForConcrete(s, info, inner)
 	} else if info.Generic {
+		a := &check.logosCtAssertions
+		a.note(&a.checkedBranches, check.Info, s)
 		check.stmtList(inner, s.Body.List)
 	}
 	check.logosFieldDrain(s, info)
@@ -413,6 +415,9 @@ func (check *Checker) logosConstForConcrete(s *syntax.ConstForStmt, info *LogosC
 		check.openScope(s.Body, "const for iteration")
 		check.stmtList(inner, s.Body.List)
 		check.closeScope()
+		if check.firstErr == nil {
+			check.logosCtRejectMethodValues(check.Info)
+		}
 		check.logosKeepOuterUses(savedInfo, loopScope)
 		term := check.isTerminatingList(s.Body.List, "")
 		info.Term = append(info.Term, term)
@@ -423,6 +428,8 @@ func (check *Checker) logosConstForConcrete(s *syntax.ConstForStmt, info *LogosC
 				terminated = true
 				liveFields = i + 1
 			}
+		} else {
+			check.logosCtAssertions.omitIteration(info, check.Info)
 		}
 		check.recordUntyped()
 		check.Info, check.untyped = savedInfo, savedUntyped

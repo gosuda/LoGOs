@@ -399,6 +399,9 @@ func (dict *writerDict) typeParamMethodExprIdx(typeParamIdx int, methodInfo sele
 // section, adding it if necessary.
 func (dict *writerDict) subdictIdx(newInfo objInfo) int {
 	for idx, oldInfo := range dict.subdicts {
+		if _, semantic := dict.logosCtSemanticSlots[idx]; semantic {
+			continue
+		}
 		if oldInfo.equals(newInfo) {
 			return idx
 		}
@@ -1160,8 +1163,8 @@ func (w *writer) objDict(obj types2.Object, dict *writerDict) {
 			}
 		}
 		w.logosCtWriteEdges(generic.Edges)
-		if template {
-			w.logosCtWriteTemplate(generic)
+		if template && fn.Signature().Recv() == nil {
+			w.logosCtWriteTemplate(generic) // Method templates travel in logosCtWriteMethodTemplates.
 		}
 		if hasDefaults {
 			w.logosCtWriteNamedDefaults(named.Fields)
@@ -1324,6 +1327,11 @@ func (w *writer) funcExt(obj *types2.Func) {
 	sig, block := obj.Type().(*types2.Signature), decl.Body
 	if template {
 		block = nil
+		if sig.Recv() != nil {
+			// Only checked specializations have bodies. Keep the method for
+			// selector lookup, but omit it from runtime method tables.
+			pragma |= ir.Nointerface
+		}
 	} else if edges := w.p.logosCtGeneric(obj).Edges; len(edges) != 0 {
 		w.dict.logosCtOrdinals = make(map[*syntax.Name]int, len(edges))
 		for ordinal, edge := range edges {
@@ -2486,30 +2494,15 @@ func (w *writer) funcInst(obj *types2.Func, targs []types2.Type, sig types2.Type
 		return
 	}
 
-	var ordinal int
 	var hasOrdinal bool
 	if w.dict != nil {
-		ordinal, hasOrdinal = w.dict.logosCtOrdinals[site]
+		_, hasOrdinal = w.dict.logosCtOrdinals[site]
 	}
 	if w.Bool(info.anyDerived() || hasOrdinal) {
-		var i int
-		if hasOrdinal {
-			i = len(w.dict.subdicts)
-			w.dict.subdicts = append(w.dict.subdicts, info)
-			if w.dict.logosCtSemanticSlots == nil {
-				w.dict.logosCtSemanticSlots = make(map[int]int)
-			}
-			w.dict.logosCtSemanticSlots[i] = ordinal
-		} else {
-			i = w.dict.subdictIdx(info)
+		if !w.p.logosCtOrigin(obj) {
+			sig = nil
 		}
-		if w.p.logosCtOrigin(obj) {
-			if w.dict.logosCtFuncs == nil {
-				w.dict.logosCtFuncs = make(map[int]typeInfo)
-			}
-			w.dict.logosCtFuncs[i] = w.p.typIdx(sig, w.dict)
-		}
-		w.Len(i)
+		w.writeSubdict(info, site, sig)
 		return
 	}
 
@@ -2517,6 +2510,27 @@ func (w *writer) funcInst(obj *types2.Func, targs []types2.Type, sig types2.Type
 	// call with a statically reference to the respective runtime
 	// dictionary.
 	w.objInfo(info)
+}
+
+func (w *writer) writeSubdict(info objInfo, site *syntax.Name, exact types2.Type) {
+	var i int
+	if ordinal, semantic := w.dict.logosCtOrdinals[site]; semantic {
+		i = len(w.dict.subdicts)
+		w.dict.subdicts = append(w.dict.subdicts, info)
+		if w.dict.logosCtSemanticSlots == nil {
+			w.dict.logosCtSemanticSlots = make(map[int]int)
+		}
+		w.dict.logosCtSemanticSlots[i] = ordinal
+	} else {
+		i = w.dict.subdictIdx(info)
+	}
+	if exact != nil {
+		if w.dict.logosCtFuncs == nil {
+			w.dict.logosCtFuncs = make(map[int]typeInfo)
+		}
+		w.dict.logosCtFuncs[i] = w.p.typIdx(exact, w.dict)
+	}
+	w.Len(i)
 }
 
 func logosCtCalleeName(expr syntax.Expr) *syntax.Name {
@@ -2624,29 +2638,54 @@ func (w *writer) methodExpr(expr *syntax.SelectorExpr, recv types2.Type, sel *ty
 			// is the type. The method must be looked up on the type by name.
 			info = w.p.objInstIdx(tname, tExplicits, w.dict)
 		}
-		// We don't know all of the type arguments statically. These can be
-		// handled by a static call to the shaped method, but require
-		// dynamically looking up the appropriate dictionary argument
-		// in the current function's runtime dictionary.
-		if info.anyDerived() {
-			w.Bool(true) // dynamic subdictionary
-			w.Len(w.dict.subdictIdx(info))
-			return
-		}
-		// We know all of the type arguments statically. These can be handled
-		// by a static call to the shaped method, and with a static reference
-		// to either the receiver type's or method's dictionary (see above).
-		if len(info.explicits) > 0 {
-			w.Bool(false) // no dynamic subdictionary
-			w.Bool(true)  // static dictionary
-			w.objInfo(info)
-			return
-		}
-		// no type arguments
+		w.writeMethodTarget(expr, sel, info)
+		return
 	}
+	w.Bool(false)
+	w.Bool(false)
+}
 
-	w.Bool(false) // no dynamic subdictionary
-	w.Bool(false) // no static dictionary
+func (w *writer) writeMethodTarget(expr *syntax.SelectorExpr, sel *types2.Selection, info objInfo) {
+	if id := w.p.info.LogosCtSiteKeys[expr.Sel]; id != "" {
+		w.Bool(true)
+		w.Len(logosCtStaticInstance)
+		if exact := w.p.logosCtObjects[id]; exact != nil {
+			w.obj(exact, nil)
+			return
+		}
+		w.objInfo(info)
+		w.String(id)
+		return
+	}
+	if w.Bool(info.anyDerived()) {
+		var exact types2.Type
+		fun := sel.Obj().(*types2.Func)
+		if w.p.logosCtOrigin(fun.Origin()) {
+			exact = w.logosCtReceiverFirstSignature(expr, sel, fun.Signature())
+		}
+		w.writeSubdict(info, expr.Sel, exact)
+		return
+	}
+	if w.Bool(len(info.explicits) != 0) {
+		w.objInfo(info)
+	}
+}
+
+func (w *writer) logosCtReceiverFirstSignature(expr *syntax.SelectorExpr, sel *types2.Selection, sig *types2.Signature) *types2.Signature {
+	recv := sig.Recv()
+	first := 0
+	if isGenericMethod(sig) {
+		sig = w.p.info.Instances[expr.Sel].Type.(*types2.Signature)
+		if sel.Kind() == types2.MethodExpr {
+			first = 1
+		}
+	}
+	params := make([]*types2.Var, 1+sig.Params().Len()-first)
+	params[0] = recv
+	for i := range params[1:] {
+		params[i+1] = sig.Params().At(first + i)
+	}
+	return types2.NewSignatureType(nil, nil, nil, types2.NewTuple(params...), sig.Results(), sig.Variadic())
 }
 
 // multiExpr writes a sequence of expressions, where the i'th value is
@@ -3326,11 +3365,13 @@ func (w *writer) pkgInit(noders []*noder) {
 	w.Sync(pkgbits.SyncEOF)
 	if w.p.logosCtInfo != nil {
 		maps := w.p.logosCtInfo.LogosCtExportConstMaps
-		if len(w.p.logosCtUnits)+len(maps) != 0 {
+		methods := logosCtMethodTemplates(w.p.logosCtInfo)
+		if len(w.p.logosCtUnits)+len(maps)+len(methods) != 0 {
 			w.logosCtWriteHelpers()
-			if len(maps) != 0 {
+			if w.Bool(len(maps) != 0) {
 				w.Reloc(pkgbits.SectionMeta, w.logosCtWriteConstMaps(maps))
 			}
+			w.logosCtWriteMethodTemplates(methods)
 		}
 	}
 }

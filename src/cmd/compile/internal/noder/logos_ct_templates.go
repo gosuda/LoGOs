@@ -5,9 +5,11 @@
 package noder
 
 import (
+	"cmp"
 	"go/token"
 	"internal/pkgbits"
 	"slices"
+	"strings"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/importer"
@@ -210,29 +212,9 @@ func logosImportCtGeneric(m *gcimports, fn *types2.Func) (types2.LogosCtGeneric,
 	return generic, generic.Decl != nil || len(generic.Edges) != 0
 }
 
-// logosCtMethodReceiver returns the defined receiver base type of a
-// comptime generic method origin.
-func logosCtMethodReceiver(fn *types2.Func) (*types2.Named, bool) {
-	recv := fn.Signature().Recv()
-	if recv == nil {
-		return nil, false
-	}
-	t := types2.Unalias(recv.Type())
-	if ptr, isPtr := t.(*types2.Pointer); isPtr {
-		t = types2.Unalias(ptr.Elem())
-	}
-	named, _ := t.(*types2.Named)
-	if named == nil || named.Obj() == nil || named.Obj().Pkg() == nil {
-		return nil, false
-	}
-	return named, true
-}
-
 // logosImportCtMethod lazily parses the exported template of a
-// comptime generic method. Methods travel in the aux method table keyed
-// by receiver named type, not in the package-function table: two named
-// types may declare the same method name. origin must be the method's
-// generic origin.
+// comptime generic method from the method table of the receiver's
+// package. origin must be the method's generic origin.
 func logosImportCtMethod(m *gcimports, origin *types2.Func) (types2.LogosCtGeneric, bool) {
 	key, ok := logosCtMethodKeyOf(origin)
 	if !ok {
@@ -240,41 +222,73 @@ func logosImportCtMethod(m *gcimports, origin *types2.Func) (types2.LogosCtGener
 	}
 	st := &m.logos.ct
 	if generic, ok := st.loaded[origin]; ok {
-		return generic, generic.Decl != nil || len(generic.Edges) != 0
+		return generic, true
 	}
 	obj, ok := st.methods[key]
-	if !ok || obj.pr == nil {
+	if !ok {
 		return types2.LogosCtGeneric{}, false
 	}
 	input := obj.pr.PkgDecoder
-	edges, payload := importer.ReadLogosCtEdges(m.ctxt, m.packages, input, obj.idx, origin)
-	generic := types2.LogosCtGeneric{Edges: edges}
-	if payload != nil {
-		r := logosCtSyntaxReader{Decoder: payload, input: &input}
-		generic.Decl, generic.Scope, generic.GoVersion = r.template(origin, m.packages)
-		recvNamed, ok := logosCtMethodReceiver(origin)
-		if !ok {
-			return types2.LogosCtGeneric{}, false
-		}
-		owner := recvNamed.Obj().Pkg()
-		if maps := logosCtConstMapPackageFor(m, owner.Path()); maps != nil {
-			for name := range maps.indices {
-				if owner.Scope().Lookup(name) != nil {
-					continue
-				}
-				generic.Scope.InsertLazy(name, func() types2.Object {
-					row, ok := maps.lookup(owner, name)
-					assert(ok)
-					return row.Binding
-				})
+	d := input.NewDecoder(pkgbits.SectionMeta, obj.idx, pkgbits.SyncPrivate)
+	r := logosCtSyntaxReader{Decoder: &d, input: &input}
+	var generic types2.LogosCtGeneric
+	generic.Decl, generic.Scope, generic.GoVersion = r.template(origin, m.packages)
+	owner := origin.Pkg()
+	if maps := logosCtConstMapPackageFor(m, owner.Path()); maps != nil {
+		for name := range maps.indices {
+			if owner.Scope().Lookup(name) != nil {
+				continue
 			}
+			generic.Scope.InsertLazy(name, func() types2.Object {
+				row, ok := maps.lookup(owner, name)
+				assert(ok)
+				return row.Binding
+			})
 		}
 	}
 	if st.loaded == nil {
 		st.loaded = make(map[*types2.Func]types2.LogosCtGeneric)
 	}
 	st.loaded[origin] = generic
-	return generic, generic.Decl != nil || len(generic.Edges) != 0
+	return generic, true
+}
+
+type logosCtMethodTemplate struct {
+	key     logosCtMethodOrigin
+	generic types2.LogosCtGeneric
+}
+
+// logosCtMethodTemplates returns the comptime method templates that the
+// package declares, in key order. A method of a generic type has no
+// export object, so method templates travel in a table of the package
+// rather than in the dictionary of an object, as function templates do.
+func logosCtMethodTemplates(info *types2.Info) []logosCtMethodTemplate {
+	var rows []logosCtMethodTemplate
+	for fn, generic := range info.LogosCtGenerics {
+		if generic.Decl == nil || fn.Signature().Recv() == nil {
+			continue
+		}
+		key, ok := logosCtMethodKeyOf(fn)
+		assert(ok)
+		rows = append(rows, logosCtMethodTemplate{key, generic})
+	}
+	slices.SortFunc(rows, func(a, b logosCtMethodTemplate) int { return a.key.compare(b.key) })
+	return rows
+}
+
+func (w *writer) logosCtWriteMethodTemplates(rows []logosCtMethodTemplate) {
+	w.Len(len(rows))
+	for _, row := range rows {
+		w.String(row.key.recvName)
+		w.String(row.key.name)
+		t := w.p.newWriter(pkgbits.SectionMeta, pkgbits.SyncPrivate)
+		t.logosCtWriteTemplate(row.generic)
+		w.Reloc(pkgbits.SectionMeta, t.Flush())
+	}
+}
+
+func (a logosCtMethodOrigin) compare(b logosCtMethodOrigin) int {
+	return cmp.Or(strings.Compare(a.recvPath, b.recvPath), strings.Compare(a.recvName, b.recvName), strings.Compare(a.name, b.name))
 }
 
 type logosCtBinding struct {

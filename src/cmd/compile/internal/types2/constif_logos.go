@@ -37,6 +37,9 @@ func (check *Checker) logosConstIf(ctxt stmtContext, s *syntax.ConstIfStmt) {
 		// fold only in the concrete instance; check nothing here.
 		check.logosNoteDeadUses(s.Then, s.Else)
 		return
+	} else {
+		a := &check.logosCtAssertions
+		a.note(&a.checkedBranches, check.Info, s)
 	}
 	inner := ctxt &^ (fallthroughOk | finalSwitchCase | inTypeSwitch)
 	if !check.logosDead(s.Then) {

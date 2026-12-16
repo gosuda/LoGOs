@@ -76,6 +76,7 @@ recheck:
 		LogosUnions:         allLogos(noders), // logos M2-S1 hook: unions stay legal in the recheck.
 		LogosProvenReadonly: provenForThisCheck,
 		LogosCtEject:        base.LogosEject != "",
+		LogosCtTypes:        logosCtCarry.LogosCtBuiltinTypes,
 	}
 	if base.Flag.ErrorURL {
 		conf.ErrorURL = " [go.dev/e/%s]"
@@ -286,6 +287,7 @@ recheck:
 		changed := logosRecheckHook(&conf, pkg, info, files)
 		logosCtCarry = types2.Info{
 			LogosCtPrepared:            info.LogosCtPrepared,
+			LogosCtBuiltinTypes:        info.LogosCtBuiltinTypes,
 			LogosCtGenerics:            info.LogosCtGenerics,
 			LogosCtImport:              info.LogosCtImport,
 			LogosCtImports:             info.LogosCtImports,

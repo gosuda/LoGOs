@@ -1,0 +1,335 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# Empty multiline argument lists emit cleanly in value and deferred
+# optional calls, including the comment inside the parentheses.
+logos run ./multiline-empty
+cmp stdout $WANT/multiline-empty
+cmp stderr $WANT/empty
+logos run ./multiline-defer
+cmp stdout $WANT/multiline-defer
+cmp stderr $WANT/empty
+
+# A parenthesized optional callee and a comment before the receiver
+# keep the guarded group semantics: the receiver reads once per run,
+# the argument runs only when present, and the child prints once.
+logos run ./paren
+cmp stdout $WANT/paren
+cmp stderr $WANT/empty
+logos run ./before
+cmp stdout $WANT/before
+cmp stderr $WANT/empty
+
+logos run ./fallback
+cmp stdout $WANT/fallback
+cmp stderr $WANT/empty
+
+logos run ./chained-switch
+cmp stdout $WANT/empty
+cmp stderr $WANT/chained-switch
+
+# The ejected programs answer the same independent want files, and
+# each source comment reaches the ejected tree exactly once.
+logos eject -o $WORK/out
+cd $WORK/out
+env UPROOT1273
+stdout '^UPROOT1273=.'
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./multiline-empty
+cmp stdout $WANT/multiline-empty
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./multiline-defer
+cmp stdout $WANT/multiline-defer
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./paren
+cmp stdout $WANT/paren
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./before
+cmp stdout $WANT/before
+cmp stderr $WANT/empty
+grep -count=1 'keepempty' multiline-empty/main.go
+grep -count=1 'keepdefer' multiline-defer/main.go
+grep -count=1 'keepbefore' before/main.go
+exec env -u GOROOT $UPROOT1273/bin/go run ./fallback
+cmp stdout $WANT/fallback
+cmp stderr $WANT/empty
+grep -count=1 '// keep$' fallback/main.go
+grep -count=1 'armnote' fallback/main.go
+exec env -u GOROOT $UPROOT1273/bin/go run ./chained-switch
+cmp stdout $WANT/empty
+cmp stderr $WANT/chained-switch
+grep -count=1 'chainhead' chained-switch/main.go
+grep -count=1 'chaintail' chained-switch/main.go
+
+cd $ROOT/refusal
+echo
+! logos build .
+stderr 'correctness::nil_deref_unproven'
+! stderr 'internal compiler error'
+echo
+! logos eject -o $WORK/refused
+stderr 'correctness::nil_deref_unproven'
+! stderr 'internal compiler error'
+
+-- want/chained-switch --
+7 3 5
+13 3 5 6
+12 8 9
+2
+-- w/chained-switch/main.lgo --
+package main
+
+func read(a, b int?) int {
+	return a ?? b ?? switch n := 7; true { default => n }
+}
+
+var hits int
+
+func next() int {
+	hits++
+	return 12
+}
+
+func lookup(m map[int]int, b int?) int {
+	return m[0] ?? b ?? switch n := next(); true { default => n }
+}
+
+func grouped(a, b, c int?) int {
+	return (a ?? (( /* chainhead ) */ b ?? c ?? switch n := next(); true {
+		default => n
+	} /* chaintail ( */ ))) + 1
+}
+
+func main() {
+	println(read(nil, nil), read(3, 4), read(nil, 5))
+	println(grouped(nil, nil, nil), grouped(2, 3, 4), grouped(nil, 4, 5), grouped(nil, nil, 5))
+	println(lookup(map[int]int{}, nil), lookup(map[int]int{0: 8}, 4), lookup(map[int]int{}, 9))
+	println(hits)
+}
+-- want/fallback --
+7 7 7 7
+7 3
+7 9 7 9
+-- refusal/go.mod --
+module example.com/refusal
+
+go 1.27
+-- refusal/main.lgo --
+package refusal
+
+func bad(outer (int?)?, inner int?) int {
+	return outer ?? (switch true { default => inner })
+}
+-- w/fallback/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface { M() int }
+type Box[T any] struct{}
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+type Plain struct{}
+func (Plain) M() int { return 7 }
+
+func skipped(outer (int?)?, inner int?) {
+	x := any(Plain{})
+	_ = outer ?? (switch x=any(Box[int]{}); true {default=>1})
+	a := x.(I).M()
+	_ = outer ?? switch x = any(Box[int]{}); true { default => 1 }
+	b := x.(I).M()
+	_ = outer ?? (switch x = any(Box[int]{}); true { default => inner })
+	c := x.(I).M()
+	_ = outer ?? switch x = any(Box[int]{}); true { default => inner }
+	fmt.Println(a, b, c, x.(I).M())
+}
+
+func read(o int?) int {
+	return o ?? ( // keep
+		switch n := 7; true { default =>n })
+}
+
+func evaluate(outer (int?)?, inner int?) {
+	a := outer ?? (( /* ( */ (switch n := 7; true { default =>n }) /* ) */ ))
+	b := outer ?? (switch true { default => inner })
+	c := outer ?? switch n := 7; true { default => // armnote
+		n }
+	d := outer ?? switch true { default => inner }
+	fmt.Println(a ?? 0, b ?? 0, c ?? 0, d ?? 0)
+}
+
+func main() {
+	var inner int?
+	var outer (int?)? = inner
+	skipped(outer, inner)
+	fmt.Println(read(nil), read(3))
+	evaluate(nil, 9)
+}
+-- want/multiline-empty --
+2
+0
+-- want/multiline-defer --
+body
+get 2
+mid
+body
+end
+-- want/paren --
+child 11 1
+totals 2 1
+-- want/before --
+child 11 1
+totals 2 1
+-- want/empty --
+-- w/go.mod --
+module example.com/methodguardshape
+
+go 1.27
+-- w/multiline-empty/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct{}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func read(b Box[int]?) int {
+	return b?.Get( // keepempty
+	) ?? 0
+}
+
+func main() {
+	fmt.Println(read(Box[int]{}))
+	fmt.Println(read(nil))
+}
+-- w/multiline-defer/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type Box[T any] struct{}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() {
+		fmt.Println("get 1")
+		return 1
+	}
+	fmt.Println("get 2")
+	return 2
+}
+
+func use(b Box[int]?) {
+	defer b?.Get( // keepdefer
+	)
+	fmt.Println("body")
+}
+
+func main() {
+	use(Box[int]{})
+	fmt.Println("mid")
+	use(nil)
+	fmt.Println("end")
+}
+-- w/paren/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Box[T any] struct{ Value int }
+
+var reads, arguments int
+
+func get(b *Box[struct{}]?) *Box[struct{}]? {
+	reads++
+	return b
+}
+
+func arg() int {
+	arguments++
+	return arguments
+}
+
+func (b Box[T]) Save(x int) {
+	const if comptime.IsStruct[T]() { fmt.Println("child", b.Value, x) }
+}
+
+func use(b *Box[struct{}]?) error {
+	go group(context.Background()) { go (get(b)?.Save)(arg()) }
+	return nil
+}
+
+func main() {
+	b := Box[struct{}]{Value: 11}
+	if err := use(&b); err != nil {
+		panic(err)
+	}
+	if err := use(nil); err != nil {
+		panic(err)
+	}
+	fmt.Println("totals", reads, arguments)
+}
+-- w/before/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"fmt"
+)
+
+type Box[T any] struct{ Value int }
+
+var reads, arguments int
+
+func get(b *Box[struct{}]?) *Box[struct{}]? {
+	reads++
+	return b
+}
+
+func arg() int {
+	arguments++
+	return arguments
+}
+
+func (b Box[T]) Save(x int) {
+	const if comptime.IsStruct[T]() { fmt.Println("child", b.Value, x) }
+}
+
+func use(b *Box[struct{}]?) error {
+	go group(context.Background()) { go /*keepbefore*/ get(b)?.Save(arg()) }
+	return nil
+}
+
+func main() {
+	b := Box[struct{}]{Value: 11}
+	if err := use(&b); err != nil {
+		panic(err)
+	}
+	if err := use(nil); err != nil {
+		panic(err)
+	}
+	fmt.Println("totals", reads, arguments)
+}

@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"bytes"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -70,6 +71,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	f.BareUnions = bareUnions(pkg)
 	f.DualUse = dualUseUnionNames(pkg, info, files)
 	f.CheckedUnionTypes = true
+	f.CtMethodTable = true
 	facts.SetCurrent(f)
 	shared := &packageLower{info: info, tpkg: pkg, files: files, src: src, constMaps: collectConstMaps(files, info)}
 	shared.importedMaps = map[*types2.Var]*constMapGen{}
@@ -78,6 +80,8 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	shared.importedComposites = map[*types2.Var]*importedComposite{}
 	newCfExpander(shared, files, src) // comptime generics of every file, registered before any file lowers.
 	ctEjectBlanked = nil
+	ctEjectRetained = nil
+	capturedOptReceivers = nil
 	var prepared *ctPreparedPackage
 	if info.LogosCtImport != nil && len(info.LogosCtInst) != 0 {
 		var err error
@@ -120,11 +124,10 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		for _, e := range unionEdits[file] {
 			fl.splices = append(fl.splices, splice{start: fl.off(e.Start), end: fl.off(e.End), text: e.Text})
 		}
-		fl.lowerFile()
-		changed = changed || fl.changed
-		if len(fl.splices) > 0 {
-			edits[file] = editsOf(data, fl.base, fl.splices)
+		if lowered := fl.lowerFile(data); len(lowered) != 0 {
+			edits[file] = lowered
 		}
+		changed = changed || fl.changed
 	}
 	if prepared != nil {
 		if len(prepared.sites.decls) != 0 {
@@ -233,34 +236,32 @@ type packageLower struct {
 
 // fileLower carries the state of lowering one file.
 type fileLower struct {
-	pkg           *packageLower
-	ct            *ctLowerContext
-	caseAliases   *unionCaseAliases
-	file          *syntax.File
-	src           []byte
-	keywords      facts.KeywordIndex
-	srcMap        srcBuf
-	orig          int
-	start         []int
-	base          *syntax.PosBase
-	baseName      string
-	cgoSource     bool
-	splices       []splice
-	regions       []*cfRegion
-	hosts         []*cfHost
-	moves         []*chainMove
-	changed       bool
-	needRT        bool
-	needRTText    bool // text-only rt need: eject output references rt, checked AST does not.
-	rtDeclEmitted bool // the import flush actually emitted the rt ImportDecl; needRT alone can outlive the reference that raised it.
-	ejectRetired  []*syntax.FuncDecl
-	needSimd      bool
-	needSimdMath  bool
-	needJSON      bool
-	needJSONText  bool
-	needBinary    bool
-	needReflect   bool
-	siteDecls     []*syntax.VarDecl
+	pkg          *packageLower
+	ct           *ctLowerContext
+	caseAliases  *unionCaseAliases
+	file         *syntax.File
+	src          []byte
+	keywords     facts.KeywordIndex
+	srcMap       srcBuf
+	orig         int
+	start        []int
+	base         *syntax.PosBase
+	baseName     string
+	cgoSource    bool
+	splices      []splice
+	regions      []*cfRegion
+	hosts        []*cfHost
+	moves        []*chainMove
+	changed      bool
+	needRT       bool
+	needRTText   bool // text-only rt need: eject output references rt, checked AST does not.
+	needSimd     bool
+	needSimdMath bool
+	needJSON     bool
+	needJSONText bool
+	needBinary   bool
+	needReflect  bool
+	siteDecls    []*syntax.VarDecl
 	// constDecls and constText hold the generated declarations of
 	// this file, as parsed nodes and as eject text.
 	constDecls                 []syntax.Decl
@@ -290,6 +291,7 @@ type fileLower struct {
 	anchorBlocks   map[*syntax.BlockStmt]bool
 	stubEnd        map[*syntax.Name]int
 	armResult      map[*syntax.ReturnStmt]types2.Type
+	switchZeros    map[syntax.Expr]syntax.Expr
 	wrapSpan       map[syntax.Expr]span
 	wrapOwner      map[syntax.Expr]int
 	wrapSeq        int
@@ -339,6 +341,7 @@ type fileLower struct {
 	groupPlans         map[*syntax.BlockStmt]groupFrame
 	groupRecvSelects   map[*syntax.SelectStmt]bool
 	groupClosures      *groupClosureRegistry
+	tupleFramePrefixes map[syntax.Node]ctTuplePrefixes
 	groupJoins         map[syntax.Stmt]bool
 	funcs              map[*syntax.BlockStmt]*funcLower
 	unwindFlags        map[*syntax.BlockStmt]string // armed deferred literal body -> return flag of its errdefer frame.
@@ -930,7 +933,7 @@ func (fl *fileLower) newSite(pos syntax.Pos, line uint) string {
 }
 
 // lowerFile lowers every function body of one file.
-func (fl *fileLower) lowerFile() {
+func (fl *fileLower) lowerFile(src []byte) []Edit {
 	fl.collectInterpKinds() // interpolation operand kinds before any rewrite.
 	fl.lowerComptime()      // comptime generic retirement, then const for unrolling, before any rewrite.
 	fl.eraseConstForUnions()
@@ -968,25 +971,11 @@ func (fl *fileLower) lowerFile() {
 
 	fl.lowerStaticJSON() // generated MarshalJSON and UnmarshalJSON; sets needRT and needJSON before the imports.
 	fl.flushTypeImports()
-	if fl.needRT || fl.needRTText || fl.needSimd || fl.needSimdMath || fl.needJSON || fl.needJSONText || fl.needReflect || fl.needBinary {
-		var imps []syntax.Decl
-		pos := fl.file.Pos()
-		for _, spec := range fl.logosImportSpecs() {
-			if spec.need {
-				if spec.path == rtImportPath {
-					fl.rtDeclEmitted = true
-				}
-				imps = append(imps, spec.make(pos))
-			}
-		}
-		fl.file.DeclList = append(imps, fl.file.DeclList...)
-		fl.addHeaderSplice()
-	}
+	fl.addSiteSplice()
 	for _, decl := range fl.siteDecls {
 		fl.file.DeclList = append(fl.file.DeclList, decl)
 	}
 	fl.file.DeclList = append(fl.file.DeclList, fl.constDecls...) // generated const map code.
-	fl.cfDemoteImportsUnusedByGenerated()
 	if fl.constText != "" {
 		fl.add(fl.orig, fl.orig, fl.constText)
 	}
@@ -998,8 +987,17 @@ func (fl *fileLower) lowerFile() {
 	fl.finalizeConstFor()
 	fl.remapRegions()
 	fl.finishConstMapEjectText()
+	native := fl.cfDemoteImportsUnusedByGenerated()
+	var edits []Edit
+	if len(fl.splices) > 0 {
+		edits = editsOf(src, fl.base, fl.splices)
+	}
+	if fl.needRT || fl.needRTText || fl.interpNeedUnsafe || fl.needSimd || fl.needSimdMath || fl.needJSON || fl.needJSONText || fl.needReflect || fl.needBinary {
+		edits = fl.flushLogosImports(src, edits, native)
+	}
 	fl.desugarCtTupleCalls() // tuple-argument comptime calls to statement temporaries, last: ejected text already holds the original shape and no later pass disturbs the anchors.
 	fl.registerCfElems()     // comptime.Elem placeholders to owned-type descriptors, after every pass that may rebuild their nodes.
+	return edits
 }
 
 // genImports tracks synthesized and reused imports for one file being lowered.
@@ -1019,69 +1017,23 @@ type logosImportSpec struct {
 	make  func(syntax.Pos) *syntax.ImportDecl
 }
 
-// rtReferenced reports whether the file's emitted text or mutated tree still
-// references the rt alias, leaving out the declarations in retired and the
-// splices inside their text. Passes set needRT eagerly when they record a
-// reference, but a later removal — a dead const-if branch, a dropped case,
-// a comptime generic that eject deletes — can erase every splice that
-// carried it, and the bare flag would then emit an unused import the build
-// rejects.
-func (fl *fileLower) rtReferenced(retired []*syntax.FuncDecl) bool {
-	needle := rtAlias + "."
-	if strings.Contains(fl.constText, needle) {
-		return true
+func (fl *fileLower) emittedQualifiers(src []byte, edits []Edit) map[string]bool {
+	text, err := ApplyEdits(src, fl.base, edits)
+	if err != nil {
+		base.Fatalf("logos: cannot compose lowered imports: %v", err)
 	}
-	dropped := make([]span, len(retired))
-	for i, fn := range retired {
-		dropped[i] = fl.cfDeclSpan(fn)
+	file, err := syntax.Parse(fl.base, bytes.NewReader(text), nil, nil, 0)
+	if err != nil {
+		base.Fatalf("logos: cannot parse lowered imports: %v", err)
 	}
-	names := func(list []splice) bool {
-		return slices.ContainsFunc(list, func(sp splice) bool {
-			return strings.Contains(sp.text, needle) && !slices.ContainsFunc(dropped, func(s span) bool { return spanInside(sp, s) })
-		})
-	}
-	if names(fl.splices) {
-		return true
-	}
-	for _, r := range fl.regions {
-		if names(r.splices) {
-			return true
-		}
-	}
-	for _, m := range fl.moves {
-		if names(m.inner) {
-			return true
-		}
-	}
-	found := false
-	visit := func(n syntax.Node) bool {
-		if found {
-			return false
-		}
-		switch n := n.(type) {
-		case *syntax.FuncDecl:
-			return !slices.Contains(retired, n)
-		case *syntax.SelectorExpr:
-			if nm, ok := n.X.(*syntax.Name); ok && nm.Value == rtAlias {
-				found = true
-				return false
-			}
-		}
-		return true
-	}
-	syntax.Inspect(fl.file, visit)
-	for _, d := range fl.siteDecls {
-		syntax.Inspect(d, visit)
-	}
-	for _, d := range fl.constDecls {
-		syntax.Inspect(d, visit)
-	}
-	return found
+	return cfFileNamesInUse(file, nil, nil)
 }
 
 func (fl *fileLower) logosImportSpecs() []logosImportSpec {
 	specs := []logosImportSpec{
-		{fl.needRT && fl.rtReferenced(nil), rtAlias, rtImportPath, rtImport},
+		{fl.needRT || fl.needRTText, rtAlias, rtImportPath, rtImport},
+		{fl.interpNeedUnsafe, interpUnsafePkg, "unsafe", interpUnsafeImport},
+		{fl.interpNeedFmt, interpFmtPkg, "fmt", interpFmtImport},
 		{fl.needJSON, jsonAlias, jsonImportPath, jsonImport},
 		{fl.needJSONText, jsontextAlias, jsontextImportPath, jsontextImport},
 		{fl.needReflect, reflectAlias, "reflect", reflectImport},
@@ -1100,11 +1052,7 @@ func (fl *fileLower) getGenImports() *genImports {
 	if fl.genImps != nil {
 		return fl.genImps
 	}
-	used := map[string]bool{
-		interpConvPkg:   true,
-		interpUnsafePkg: true,
-		interpFmtPkg:    true,
-	}
+	used := map[string]bool{interpConvPkg: true}
 	for _, spec := range fl.logosImportSpecs() {
 		used[spec.alias] = true
 	}
@@ -1121,39 +1069,48 @@ func (fl *fileLower) getGenImports() *genImports {
 	return fl.genImps
 }
 
-// addHeaderSplice adds the eject-text edit that spells the rt import and
-// any package-level site variables of a lowered file. The AST side
-// carries the ImportDecl and VarDecls; the rendered text must match so
-// the ejected file compiles standalone. The text is inserted right after
-// the package name token: the scan starts at that token and stops at its
-// end, skipping only comments and automatic semicolons. No statement
-// splice can overlap the zero-width insertion, because every statement
-// begins after the package clause.
-func (fl *fileLower) addHeaderSplice() {
-	off := fl.off(fl.file.PkgName.Pos())
-	ins := -1
-	scanSegment(fl.src, off, len(fl.src), func(t tok) bool {
-		if t.comment || t.auto {
-			return true
-		}
-		ins = t.end
-		return false
-	})
-	if ins < 0 {
-		ins = off
+func (fl *fileLower) flushLogosImports(src []byte, edits []Edit, native map[string]bool) []Edit {
+	emitted := native
+	if base.LogosEject != "" && fl.ejectSites != nil && base.Errors() == 0 {
+		emitted = fl.emittedQualifiers(src, edits)
 	}
+	var decls []syntax.Decl
+	var text strings.Builder
 	for _, spec := range fl.logosImportSpecs() {
-		need := spec.need
-		if spec.path == rtImportPath {
-			need = fl.needRTText || need && (len(fl.ejectRetired) == 0 || fl.rtReferenced(fl.ejectRetired))
-			if spec.need && !need {
-				fl.ejectHideImport(spec.path)
-			}
+		if !spec.need {
+			continue
 		}
-		if need {
-			fl.add(ins, ins, "\n\nimport "+spec.alias+" "+fmt.Sprintf("%q", spec.path))
+		live := emitted[spec.alias] || spec.path == rtImportPath && fl.needRTText
+		if live {
+			fmt.Fprintf(&text, "\n\nimport %s %q", spec.alias, spec.path)
+		}
+		if !native[spec.alias] {
+			continue
+		}
+		decl := spec.make(fl.file.Pos())
+		decls = append(decls, decl)
+		if !live {
+			hideEjectImport(decl)
 		}
 	}
+	insertAt := 0
+	for i, decl := range fl.file.DeclList {
+		if _, ok := decl.(*syntax.ImportDecl); !ok {
+			break
+		}
+		insertAt = i + 1
+	}
+	fl.file.DeclList = slices.Insert(fl.file.DeclList, insertAt, decls...)
+	if text.Len() == 0 {
+		return edits
+	}
+	pos := fl.file.PkgName.Pos()
+	at := syntax.MakePos(fl.base, pos.Line(), pos.Col()+uint(len(fl.file.PkgName.Value)))
+	fl.changed = true
+	return append(edits, Edit{Start: at, End: at, Text: text.String()})
+}
+
+func (fl *fileLower) addSiteSplice() {
 	if len(fl.siteDecls) > 0 {
 		text := "\n\n"
 		for i, decl := range fl.siteDecls {

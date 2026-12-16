@@ -5,8 +5,11 @@
 package logos
 
 import (
+	"cmp"
 	"fmt"
+	"slices"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -248,36 +251,14 @@ func ctTupleContainer(t types2.Type) (bool, bool) {
 // effective receiver is a pointer. Only an all-value path needs the
 // caller's address. It inspects types alone, so callers decide legality
 // and address capture separately.
-func ctGroupPathHasPointer(recvType types2.Type, fields []string) bool {
-	curTyp := recvType
-	for _, f := range fields {
-		curUn := types2.Unalias(curTyp)
-		if _, ok := curUn.(*types2.Pointer); ok {
+func ctGroupPathHasPointer(recvType types2.Type, fields []*types2.Var) bool {
+	if _, ok := types2.Unalias(recvType).(*types2.Pointer); ok {
+		return true
+	}
+	for _, field := range fields {
+		if _, ok := types2.Unalias(field.Type()).(*types2.Pointer); ok {
 			return true
 		}
-		if named, ok := curUn.(*types2.Named); ok {
-			curUn = named.Underlying()
-		}
-		st, ok := curUn.(*types2.Struct)
-		if !ok {
-			return false
-		}
-		next := curTyp
-		found := false
-		for i := 0; i < st.NumFields(); i++ {
-			if st.Field(i).Name() == f {
-				next = st.Field(i).Type()
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-		curTyp = next
-	}
-	if _, ok := types2.Unalias(curTyp).(*types2.Pointer); ok {
-		return true
 	}
 	return false
 }
@@ -288,43 +269,8 @@ func ctGroupPathHasPointer(recvType types2.Type, fields []string) bool {
 // operand is not, and a pointer effective receiver already holds the
 // address the pointer method needs, so only a pure value path falls
 // back to the addressability of recv itself.
-func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2.Type, fields []string) bool {
-	curTyp := recvType
-	resolved := true
-	for _, f := range fields {
-		curUn := types2.Unalias(curTyp)
-		if _, ok := curUn.(*types2.Pointer); ok {
-			return true
-		}
-		if named, ok := curUn.(*types2.Named); ok {
-			curUn = named.Underlying()
-		}
-		st, ok := curUn.(*types2.Struct)
-		if !ok {
-			resolved = false
-			break
-		}
-		next := curTyp
-		found := false
-		for i := 0; i < st.NumFields(); i++ {
-			if st.Field(i).Name() == f {
-				next = st.Field(i).Type()
-				found = true
-				break
-			}
-		}
-		if !found {
-			resolved = false
-			break
-		}
-		curTyp = next
-	}
-	if resolved {
-		if _, ok := types2.Unalias(curTyp).(*types2.Pointer); ok {
-			return true
-		}
-	}
-	return ctTupleAddressable(info, recv)
+func ctGroupProjAddressable(info *types2.Info, recv syntax.Expr, recvType types2.Type, fields []*types2.Var) bool {
+	return ctGroupPathHasPointer(recvType, fields) || ctTupleAddressable(info, recv)
 }
 
 // ctTupleNamer mints temporary names for one instance body, where no file
@@ -349,9 +295,12 @@ func (m *ctTupleNamer) next(prefix string) string {
 // the original shape) and after const-for unrolling (so each copy is
 // desugared with names unique to the file).
 func (fl *fileLower) desugarCtTupleCalls() {
-	info := fl.pkg.info
+	fl.expandCtTuples(fl.file, fl.pkg.info, fl.cswName, fl.ctTupleSpellLowered)
+}
+
+func (fl *fileLower) expandCtTuples(root syntax.Node, info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool)) {
 	var sites []*ctTupleCall
-	syntax.Inspect(fl.file, func(n syntax.Node) bool {
+	syntax.Inspect(root, func(n syntax.Node) bool {
 		if call, ok := n.(*syntax.CallExpr); ok {
 			if site, ok := ctTupleSiteOf(info, call); ok {
 				sites = append(sites, site)
@@ -359,11 +308,29 @@ func (fl *fileLower) desugarCtTupleCalls() {
 		}
 		return true
 	})
+	if len(sites) == 0 {
+		return
+	}
+	original := cfParents(root)
+	parents := original
 	for _, site := range sites {
-		// Outermost first: an outer site moves a whole inner call into a
-		// temporary, and rebuilding the parents below anchors the inner
-		// site at that temporary statement, preserving source order.
-		ctTupleRewrite(site, info, cfParents(fl.file), fl.cswName, fl.ctTupleSpellLowered, func() { fl.changed = true })
+		if parents == nil {
+			parents = cfParents(root)
+		}
+		place := ctTuplePlace(site.call, info, parents, nil)
+		if place.inline() {
+			if !ctTupleCanWrap(site.call, info, original) {
+				fl.cfError(site.tup.Pos(), "tuple argument is not assignable here: expanding the call would move recover into a nested function; assign the results before the call")
+				continue
+			}
+			if !site.wrap(info, fresh, spell) {
+				continue
+			}
+		} else {
+			site.hoist(place, fresh)
+		}
+		fl.changed = true
+		parents = nil
 	}
 }
 
@@ -375,11 +342,259 @@ func (fl *fileLower) desugarCtTupleCalls() {
 func (fl *fileLower) ctTupleSpellLowered(pos syntax.Pos, t types2.Type) (syntax.Expr, bool) {
 	needRT := fl.needRT
 	imports := len(fl.getGenImports().order)
-	native, _, ok := fl.spellLoweredBoth(t, pos)
+	native, _, ok := fl.ctTupleResultSpelling(pos, t, nil)
 	if !ok || fl.needRT != needRT || len(fl.getGenImports().order) != imports {
 		return nil, false
 	}
 	return native, true
+}
+
+func (fl *fileLower) ctTupleResultSpelling(pos syntax.Pos, t types2.Type, origin *types2.Func) (syntax.Expr, string, bool) {
+	scope, at := fl.ejectMethodScope(pos)
+	native, text, ok := fl.spellLoweredBoth(t, pos)
+	if !ok {
+		if !spellableType(t, fl.pkg.tpkg) {
+			return nil, "", false
+		}
+		text = fl.sourceTypeString(t, fl.caseTypeQualifier)
+		native, ok = typeExprAt(text, pos)
+		if !ok {
+			return nil, "", false
+		}
+	}
+	if scope == nil {
+		return native, text, true
+	}
+	if n, ok := native.(*syntax.Name); ok && n.Value != text {
+		return native, text, true
+	}
+	shadowed := func(obj *types2.TypeName) bool {
+		return (obj.Pkg() == nil || obj.Pkg() == fl.pkg.tpkg) && !ctTupleBinds(scope, at, obj)
+	}
+	if target, found := embeddedCaseTarget(t, fl.caseTypeQualifier, shadowed); found {
+		if obj := target.obj; obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope() {
+			if file := fl.pkg.info.Scopes[fl.file]; file == nil || !ctTupleBinds(file, syntax.Pos{}, obj) {
+				return nil, "", false
+			}
+		}
+		target.whole = text
+		alias := fl.captureCaseTypeName(target)
+		return nameOf(pos, alias), alias, true
+	}
+	bind := ctTupleBinding{fl: fl, scope: scope, pos: at, origin: origin}
+	bind.typ(native, t)
+	if bind.failed {
+		return nil, "", false
+	}
+	if bind.changed {
+		text = renderExpr(native)
+	}
+	return native, text, true
+}
+
+type ctTupleBinding struct {
+	fl      *fileLower
+	scope   *types2.Scope
+	pos     syntax.Pos
+	origin  *types2.Func
+	changed bool
+	failed  bool
+}
+
+func ctTupleBinds(scope *types2.Scope, pos syntax.Pos, obj *types2.TypeName) bool {
+	got, ok := scope.LookupParent(obj.Name(), pos).(*types2.TypeName)
+	return ok && (got == obj || types2.Identical(got.Type(), obj.Type()))
+}
+
+func (b *ctTupleBinding) name(expr syntax.Expr, obj *types2.TypeName) {
+	if obj == nil {
+		return
+	}
+	if sel, ok := expr.(*syntax.SelectorExpr); ok {
+		q, ok := sel.X.(*syntax.Name)
+		if ok && obj.Pkg() != nil {
+			alias := b.fl.unshadowedQualifier(obj.Pkg(), q.Value, b.scope, b.pos)
+			if alias != q.Value {
+				q.Value, b.changed = alias, true
+			}
+		}
+		return
+	}
+	n, ok := expr.(*syntax.Name)
+	if !ok || n.Value != obj.Name() || ctTupleBinds(b.scope, b.pos, obj) {
+		return
+	}
+	if pkg := obj.Pkg(); pkg != nil && pkg != b.fl.pkg.tpkg {
+		return
+	}
+	if alias := b.capture(n, obj); alias != "" {
+		n.Value, b.changed = alias, true
+	} else {
+		b.failed = true
+	}
+}
+
+func (b *ctTupleBinding) capture(node *syntax.Name, obj *types2.TypeName) string {
+	file := b.fl.pkg.info.Scopes[b.fl.file]
+	if obj.Pkg() != nil && obj.Parent() != obj.Pkg().Scope() || file != nil && ctTupleBinds(file, syntax.Pos{}, obj) {
+		return b.fl.captureCaseTypeName(caseAliasTarget{obj: obj})
+	}
+	for scope := b.scope; scope != nil && scope != types2.Universe; scope = scope.Parent() {
+		for _, name := range scope.Names() {
+			alt, ok := scope.Lookup(name).(*types2.TypeName)
+			if ok && alt.IsAlias() && types2.Identical(alt.Type(), obj.Type()) && ctTupleBinds(b.scope, b.pos, alt) {
+				return name
+			}
+		}
+	}
+	if obj.Pkg() != nil {
+		return ""
+	}
+	info := b.fl.pkg.info
+	if info.LogosCtBuiltinTypes == nil {
+		info.LogosCtBuiltinTypes = make(map[syntax.Expr]types2.Type)
+	}
+	info.LogosCtBuiltinTypes[node] = obj.Type()
+	name := "_logos_tuple_type_" + obj.Name()
+	if base.LogosEject == "" || b.origin == nil {
+		return name
+	}
+	pkg := b.fl.pkg.tpkg
+	if !ctTupleBinds(pkg.Scope(), syntax.Pos{}, obj) {
+		alias, err := ctEjectBuiltinAlias(pkg, cmp.Or(base.LogosEjectImportPath, pkg.Path()), b.origin, obj)
+		if err != nil {
+			b.fl.cfError(b.pos, "%v", err)
+			return ""
+		}
+		owner := b.origin.Pkg()
+		q := b.fl.ensureEjectImport(owner.Path(), b.pos)
+		if q == "" {
+			return ""
+		}
+		return b.fl.unshadowedQualifier(owner, q, b.scope, b.pos) + "." + alias
+	}
+	if err := ctEjectLocalFile(pkg, b.fl.file, "type "+name+" = "+obj.Name()); err != nil {
+		b.fl.cfError(b.pos, "%v", err)
+		return ""
+	}
+	return name
+}
+
+func (b *ctTupleBinding) typ(expr syntax.Expr, t types2.Type) {
+	expr = syntax.Unparen(expr)
+	switch v := t.(type) {
+	case *types2.ConstView:
+		b.typ(expr, v.Elem)
+	case *types2.ReadonlyDescendants:
+		b.typ(expr, v.Elem)
+	case *types2.Option:
+		if idx, ok := expr.(*syntax.IndexExpr); ok && !types2.LogosOptionIsBare(v.Elem) {
+			expr = idx.Index
+		}
+		b.typ(expr, v.Elem)
+	case *types2.LogosTuple:
+		b.typ(expr, v.Underlying())
+	case *types2.Alias:
+		b.alias(expr, v)
+	default:
+		b.goType(expr, t)
+	}
+}
+
+func (b *ctTupleBinding) alias(expr syntax.Expr, a *types2.Alias) {
+	base := expr
+	idx, indexed := expr.(*syntax.IndexExpr)
+	if indexed {
+		base = idx.X
+	}
+	if sel, ok := base.(*syntax.SelectorExpr); ok {
+		base = sel.Sel
+	}
+	n, named := base.(*syntax.Name)
+	if named && n.Value == a.Obj().Name() && indexed == (a.TypeArgs().Len() != 0) {
+		b.instance(expr, a.Obj(), a.TypeArgs())
+		return
+	}
+	b.typ(expr, types2.Unalias(a))
+}
+
+func (b *ctTupleBinding) instance(expr syntax.Expr, obj *types2.TypeName, args *types2.TypeList) {
+	idx, ok := expr.(*syntax.IndexExpr)
+	if !ok {
+		b.name(expr, obj)
+		return
+	}
+	b.name(idx.X, obj)
+	if list, ok := idx.Index.(*syntax.ListExpr); ok && len(list.ElemList) == args.Len() {
+		for i, arg := range list.ElemList {
+			b.typ(arg, args.At(i))
+		}
+	} else if args.Len() == 1 {
+		b.typ(idx.Index, args.At(0))
+	}
+}
+
+func (b *ctTupleBinding) goType(expr syntax.Expr, t types2.Type) {
+	switch v := t.(type) {
+	case *types2.Basic:
+		obj, _ := types2.Universe.Lookup(v.Name()).(*types2.TypeName)
+		if v.Kind() == types2.UnsafePointer {
+			obj, _ = types2.Unsafe.Scope().Lookup("Pointer").(*types2.TypeName)
+		}
+		b.name(expr, obj)
+	case *types2.TypeParam:
+		b.name(expr, v.Obj())
+	case *types2.Named:
+		b.instance(expr, v.Obj(), v.TypeArgs())
+	case *types2.Map:
+		m := expr.(*syntax.MapType)
+		b.typ(m.Key, v.Key())
+		b.typ(m.Value, v.Elem())
+	case interface{ Elem() types2.Type }:
+		b.element(expr, v.Elem())
+	default:
+		b.fields(expr, t)
+	}
+}
+
+func (b *ctTupleBinding) element(expr syntax.Expr, elem types2.Type) {
+	switch e := expr.(type) {
+	case *syntax.ArrayType:
+		b.typ(e.Elem, elem)
+	case *syntax.SliceType:
+		b.typ(e.Elem, elem)
+	case *syntax.DotsType:
+		b.typ(e.Elem, elem)
+	case *syntax.ChanType:
+		b.typ(e.Elem, elem)
+	case *syntax.Operation:
+		b.typ(e.X, elem)
+	}
+}
+
+func (b *ctTupleBinding) fields(expr syntax.Expr, t types2.Type) {
+	switch v := t.(type) {
+	case *types2.Struct:
+		for i, field := range expr.(*syntax.StructType).FieldList {
+			b.typ(field.Type, v.Field(i).Type())
+		}
+	case *types2.Interface:
+		for i, field := range expr.(*syntax.InterfaceType).MethodList {
+			if i < v.NumExplicitMethods() {
+				b.typ(field.Type, v.ExplicitMethod(i).Type())
+			} else {
+				b.typ(field.Type, v.EmbeddedType(i-v.NumExplicitMethods()))
+			}
+		}
+	case *types2.Signature:
+		fn := expr.(*syntax.FuncType)
+		for i, field := range fn.ParamList {
+			b.typ(field.Type, v.Params().At(i).Type())
+		}
+		for i, field := range fn.ResultList {
+			b.typ(field.Type, v.Results().At(i).Type())
+		}
+	}
 }
 
 // desugarCtTupleBody expands tuple-argument comptime-method calls in one
@@ -388,99 +603,41 @@ func (fl *fileLower) ctTupleSpellLowered(pos syntax.Pos, t types2.Type) (syntax.
 // assigns site keys to the plain calls as usual.
 func desugarCtTupleBody(fl *fileLower, info *types2.Info, mint *ctTupleNamer, roots ...syntax.Node) {
 	spell := func(pos syntax.Pos, t types2.Type) (syntax.Expr, bool) {
+		if spellableType(t, fl.ct.consumer) {
+			return fl.ctCaseTypeExpr(pos, t), true
+		}
 		return fl.ctTypeExpr(pos, t), true
 	}
-	var sites []*ctTupleCall
 	for _, root := range roots {
-		syntax.Inspect(root, func(n syntax.Node) bool {
-			if call, ok := n.(*syntax.CallExpr); ok {
-				if site, ok := ctTupleSiteOf(info, call); ok {
-					sites = append(sites, site)
-				}
-			}
-			return true
-		})
-	}
-	for _, site := range sites {
-		merged := make(map[syntax.Node]syntax.Node)
-		for _, root := range roots {
-			for k, v := range cfParents(root) {
-				merged[k] = v
-			}
-		}
-		ctTupleRewrite(site, info, merged, mint.next, spell, nil)
+		fl.expandCtTuples(root, info, mint.next, spell)
 	}
 }
 
-// ctTupleRewrite rewrites one site into statement temporaries: the receiver,
-// every argument before the tuple, then the tuple itself, then the outer
-// call with the temporaries. fresh mints temporary names; spell renders one
-// call result type for the recheck; changed, when non-nil, records that the
-// tree changed. A site the enclosing statement evaluates conditionally,
-// repeatedly, or not at all wraps into an immediately invoked function at
-// the call site instead, which keeps the expansion inside its original
-// evaluation context. A go or defer statement directly under a label keeps
-// the temporaries in a block under the label instead: wrapping would delay
-// operand evaluation until the goroutine runs or the function returns,
-// while hoisting ahead of the label would evaluate once across gotos.
-func ctTupleRewrite(site *ctTupleCall, info *types2.Info, parents map[syntax.Node]syntax.Node, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
-	list, idx, wrap, lab := ctTuplePlace(site.call, parents)
-	if lab != nil {
-		// The operands of go and defer evaluate when the statement
-		// executes, so the temporaries join the label target in a
-		// block ahead of the statement itself.
-		pos, temps := ctTupleBindTemps(site, fresh)
-		stmt := lab.Stmt
-		if b, ok := stmt.(*syntax.BlockStmt); ok && len(b.List) > 0 {
-			// A previous site under the same label already opened
-			// the block: insert ahead of the statement so the
-			// temporaries keep source order.
-			last := b.List[len(b.List)-1]
-			next := make([]syntax.Stmt, 0, len(b.List)+len(temps))
-			next = append(next, b.List[:len(b.List)-1]...)
-			next = append(next, temps...)
-			next = append(next, last)
-			b.List = next
-		} else {
-			lab.Stmt = blockOf(pos, append(temps, stmt))
-		}
-		if changed != nil {
-			changed()
-		}
-		return true
+func (site *ctTupleCall) hoist(place ctTuplePlacement, fresh func(string) string) {
+	temps := ctTupleBindTemps(site, fresh, place.callbacksInsideOut)
+	if place.block != nil {
+		stmt := *place.block
+		*place.block = blockEndingAt(stmt.Pos(), syntax.EndPos(stmt), append(temps, stmt))
+	} else {
+		*place.list = slices.Insert(*place.list, place.index, temps...)
 	}
-	if !wrap {
-		if list == nil {
-			return false
-		}
-		_, temps := ctTupleBindTemps(site, fresh)
-		// The temporaries evaluate immediately before the statement, which
-		// is also when a go or defer statement captures its operands, so
-		// every slot shares the one insertion.
-		old := len(*list)
-		*list = append(*list, make([]syntax.Stmt, len(temps))...)
-		copy((*list)[idx+len(temps):], (*list)[idx:old])
-		copy((*list)[idx:], temps)
-		if changed != nil {
-			changed()
-		}
-		return true
-	}
-	return ctTupleWrap(site, info, fresh, spell, changed)
 }
 
-// ctTupleBindTemps binds the receiver, every argument before the tuple, and
-// the tuple results to fresh temporaries in evaluation order, and rewrites
-// the call to take the temporaries. The tree keeps the selector form so
-// the finish pass still recognizes the site.
-func ctTupleBindTemps(site *ctTupleCall, fresh func(string) string) (syntax.Pos, []syntax.Stmt) {
+func ctTupleBindTemps(site *ctTupleCall, fresh func(string) string, callbacksInsideOut []*syntax.CallExpr) []syntax.Stmt {
+	temps := make([]syntax.Stmt, 0, len(callbacksInsideOut)+len(site.pre)+2)
+	for _, call := range slices.Backward(callbacksInsideOut) {
+		pos := syntax.StartPos(call.Fun)
+		name := fresh("mtupfun")
+		temps = append(temps, defineOf(pos, []syntax.Expr{nameOf(pos, name)}, []syntax.Expr{call.Fun}))
+		call.Fun = nameOf(pos, name)
+	}
 	pos := site.call.Pos()
 	recvName := nameOf(pos, fresh("mtuprecv"))
 	recvRHS := site.recv
 	if site.recvAddr {
 		recvRHS = addrOf(pos, site.recv)
 	}
-	temps := []syntax.Stmt{defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS})}
+	temps = append(temps, defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS}))
 	newArgs := []syntax.Expr{recvName}
 	for _, arg := range site.pre {
 		name := nameOf(pos, fresh("mtup"))
@@ -502,23 +659,7 @@ func ctTupleBindTemps(site *ctTupleCall, fresh func(string) string) (syntax.Pos,
 		site.sel.X = recvName
 		site.call.ArgList = newArgs[1:]
 	}
-	return pos, temps
-}
-
-// ctTupleTrivialFun reports whether evaluating the function operand of a
-// call has no observable order effects ahead of the call arguments: a plain
-// name, a parenthesized trivial function, or a selection on a trivial base.
-// Anything computed (another call, an index, a literal) may carry effects,
-// so the caller keeps the expansion at the call site instead.
-func ctTupleTrivialFun(fun syntax.Expr) bool {
-	switch fun := syntax.Unparen(fun).(type) {
-	case *syntax.Name:
-		return true
-	case *syntax.SelectorExpr:
-		return ctTupleTrivialFun(fun.X)
-	default:
-		return false
-	}
+	return temps
 }
 
 // ctTupleTrivial reports whether evaluating e has no observable effects that
@@ -546,268 +687,6 @@ func ctTupleTrivial(e syntax.Expr) bool {
 	}
 }
 
-// ctTuplePlace finds where the expansion of call belongs: a statement
-// list holding the statement the temporaries precede, a label whose target
-// takes the temporaries in a block, or an in-place wrap when hoisting
-// would leave the call's evaluation context. A go or defer statement
-// counts as an ordinary statement: its operands evaluate when
-// it executes, so the temporaries go right before it. A go or defer
-// statement directly under a label reports the label instead: wrapping
-// would delay operand evaluation until the goroutine runs or the
-// function returns, while hoisting ahead of the label would evaluate
-// once across gotos. The right operand
-// of && and ||, a select communication, a switch case expression, and a
-// loop condition or post statement evaluate conditionally or repeatedly,
-// so the expansion wraps at the call site instead of hoisting before the
-// statement. Hoisting is also wrong when an enclosing operand evaluates
-// first: a later call argument, the value of a send, or any other
-// non-first element would run after something the hoisted temporaries
-// jump ahead of, so those sites wrap too. An if condition or switch tag
-// evaluates inside the scope of its initializer, so a call there wraps
-// instead of landing ahead of the statement where those names are out of
-// scope. Package-level declarations and detached trees hold no statement
-// and wrap too.
-func ctTuplePlace(call *syntax.CallExpr, parents map[syntax.Node]syntax.Node) (list *[]syntax.Stmt, idx int, wrap bool, lab *syntax.LabeledStmt) {
-	node := syntax.Node(call)
-	conditional := false
-	for {
-		p, found := parents[node]
-		if !found {
-			return nil, 0, true, nil
-		}
-		switch p := p.(type) {
-		case *syntax.BlockStmt:
-			for i, s := range p.List {
-				if syntax.Node(s) == node {
-					if conditional {
-						return nil, 0, true, nil
-					}
-					return &p.List, i, false, nil
-				}
-			}
-			return nil, 0, false, nil
-		case *syntax.CaseClause:
-			for i, s := range p.Body {
-				if syntax.Node(s) == node {
-					if conditional {
-						return nil, 0, true, nil
-					}
-					return &p.Body, i, false, nil
-				}
-			}
-			return nil, 0, true, nil
-		case *syntax.CommClause:
-			for i, s := range p.Body {
-				if syntax.Node(s) == node {
-					if conditional {
-						return nil, 0, true, nil
-					}
-					return &p.Body, i, false, nil
-				}
-			}
-			return nil, 0, true, nil
-		case *syntax.CallExpr:
-			if syntax.Node(p.Fun) == node {
-				node = p
-				continue
-			}
-			at := -1
-			for i, arg := range p.ArgList {
-				if syntax.Node(arg) == node {
-					at = i
-					break
-				}
-			}
-			if at != 0 || !ctTupleTrivialFun(p.Fun) {
-				// A later argument evaluates after every earlier
-				// one, and a computed function value evaluates
-				// before them all: hoisting the temporaries ahead
-				// of the statement would reorder those effects.
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.Operation:
-			if p.Y != nil && syntax.Node(p.Y) == node {
-				if p.Op != syntax.AndAnd && p.Op != syntax.OrOr {
-					// The left operand evaluates first.
-					return nil, 0, true, nil
-				}
-				conditional = true
-			}
-			node = p
-		case *syntax.ListExpr:
-			at := -1
-			for i, e := range p.ElemList {
-				if syntax.Node(e) == node {
-					at = i
-					break
-				}
-			}
-			if at != 0 {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.IndexExpr:
-			if syntax.Node(p.X) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.SliceExpr:
-			if syntax.Node(p.X) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.SelectorExpr:
-			node = p
-		case *syntax.ParenExpr:
-			node = p
-		case *syntax.AssertExpr:
-			node = p
-		case *syntax.KeyValueExpr:
-			if p.Value != nil && syntax.Node(p.Value) == node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.CompositeLit:
-			at := -1
-			for i, e := range p.ElemList {
-				if syntax.Node(e) == node {
-					at = i
-					break
-				}
-			}
-			if at != 0 {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.SendStmt:
-			if p.Chan != nil && syntax.Node(p.Chan) == node {
-				node = p
-				continue
-			}
-			// The channel evaluates before the value.
-			return nil, 0, true, nil
-		case *syntax.AssignStmt:
-			if p.Rhs != nil && syntax.Node(p.Rhs) == node {
-				if !ctTupleTrivial(p.Lhs) {
-					return nil, 0, true, nil
-				}
-				node = p
-				continue
-			}
-			return nil, 0, true, nil
-		case *syntax.ReturnStmt:
-			if p.Results == nil || syntax.Node(p.Results) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.ExprStmt:
-			if syntax.Node(p.X) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.DeclStmt:
-			at := -1
-			for i, d := range p.DeclList {
-				if syntax.Node(d) == node {
-					at = i
-					break
-				}
-			}
-			if at != 0 {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.VarDecl:
-			if p.Values == nil || syntax.Node(p.Values) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.ConstDecl:
-			if p.Values == nil || syntax.Node(p.Values) != node {
-				return nil, 0, true, nil
-			}
-			node = p
-		case *syntax.IfStmt:
-			if p.Init != nil && syntax.Node(p.Init) == node {
-				node = p
-				continue
-			}
-			if p.Cond != nil && syntax.Node(p.Cond) == node {
-				if p.Init != nil {
-					// The temporaries would land ahead of the
-					// if, outside the scope of its initializer.
-					return nil, 0, true, nil
-				}
-				node = p
-				continue
-			}
-			return nil, 0, true, nil
-		case *syntax.SwitchStmt:
-			if p.Init != nil && syntax.Node(p.Init) == node {
-				node = p
-				continue
-			}
-			if p.Tag != nil && syntax.Node(p.Tag) == node {
-				if p.Init != nil {
-					return nil, 0, true, nil
-				}
-				if _, ok := syntax.Unparen(p.Tag).(*syntax.TypeSwitchGuard); ok {
-					return nil, 0, true, nil
-				}
-				node = p
-				continue
-			}
-			return nil, 0, true, nil
-		case *syntax.ForStmt:
-			if p.Init != nil && syntax.Node(p.Init) == node {
-				node = p
-				continue
-			}
-			return nil, 0, true, nil
-		case *syntax.LabeledStmt:
-			// A label is a jump target: temporaries hoisted ahead of it
-			// evaluate once, while a goto back to the label must evaluate
-			// the call again. Expand in place instead, except for a go
-			// or defer statement directly under the label outside any
-			// conditional: wrapping would delay operand evaluation until
-			// the goroutine runs or the function returns, so the caller
-			// hoists the temporaries into a block under the label.
-			if !conditional {
-				if cs, ok := node.(*syntax.CallStmt); ok && (cs.Tok == syntax.Go || cs.Tok == syntax.Defer) {
-					return nil, 0, false, p
-				}
-			}
-			return nil, 0, true, nil
-		case *syntax.Field:
-			// A call in a field holds a default value, which evaluates
-			// per call rather than with the enclosing statement.
-			conditional = true
-			node = p
-		default:
-			node = p
-		}
-	}
-}
-
-// ctTupleWrapMovesRecover reports whether expanding site into an
-// immediately invoked function would move a direct recover call out of
-// its deferred function. The receiver, every argument before the tuple,
-// and the tuple itself all bind inside the closure, so a recover in any
-// of them stops being direct.
-func ctTupleWrapMovesRecover(site *ctTupleCall, info *types2.Info) bool {
-	moved := make([]syntax.Expr, 0, len(site.pre)+2)
-	moved = append(moved, site.recv)
-	moved = append(moved, site.pre...)
-	moved = append(moved, site.tup)
-	for _, e := range moved {
-		if e != nil && ctExprHasDirectRecover(e, info) {
-			return true
-		}
-	}
-	return false
-}
-
 // ctExprHasDirectRecover reports whether e calls the recover builtin
 // outside any function literal. Wrapping e in a generated closure moves
 // that call out of the directly deferred function, so it returns nil
@@ -820,12 +699,16 @@ func ctExprHasDirectRecover(e syntax.Expr, info *types2.Info) bool {
 		if found {
 			return false
 		}
-		if _, ok := n.(*syntax.FuncLit); ok {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
 			return false
 		}
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
 			return true
+		}
+		if unsafeLayoutCall(call, info) {
+			return false
 		}
 		name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
 		if !ok || name.Value != "recover" || len(call.ArgList) != 0 {
@@ -842,22 +725,7 @@ func ctExprHasDirectRecover(e syntax.Expr, info *types2.Info) bool {
 	return found
 }
 
-// ctTupleWrap expands one site into an immediately invoked function at the
-// call site: the receiver, every argument before the tuple, and the tuple
-// results bind inside the closure in evaluation order, and the closure
-// returns the rewritten call, or evaluates it as an expression statement
-// for a void call. The tree keeps the selector form inside the closure so
-// the finish pass still recognizes the site; spell renders one call result
-// type at a time for the recheck. A result with no spelling keeps today's
-// shape so the backend reports the call as before.
-func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool), changed func()) bool {
-	// Moving the operands into the closure moves a direct recover call
-	// out of its deferred function, so it returns nil and the panic
-	// escapes instead of stopping. Keep today's shape so the backend
-	// reports the call instead of miscompiling the recovery.
-	if ctTupleWrapMovesRecover(site, info) {
-		return false
-	}
+func (site *ctTupleCall) wrap(info *types2.Info, fresh func(string) string, spell func(syntax.Pos, types2.Type) (syntax.Expr, bool)) bool {
 	var results []types2.Type
 	switch t := info.TypeOf(site.call).(type) {
 	case *types2.Tuple:
@@ -879,35 +747,9 @@ func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string
 		}
 		fields = append(fields, at(&syntax.Field{Type: e}, pos))
 	}
-	recvName := nameOf(pos, fresh("mtuprecv"))
-	recvRHS := site.recv
-	if site.recvAddr {
-		recvRHS = addrOf(pos, site.recv)
-	}
-	temps := []syntax.Stmt{defineOf(pos, []syntax.Expr{recvName}, []syntax.Expr{recvRHS})}
-	newArgs := []syntax.Expr{recvName}
-	for _, arg := range site.pre {
-		name := nameOf(pos, fresh("mtup"))
-		temps = append(temps, defineOf(pos, []syntax.Expr{name}, []syntax.Expr{arg}))
-		newArgs = append(newArgs, name)
-	}
-	var lhs []syntax.Expr
-	for k := 0; k < site.arity; k++ {
-		lhs = append(lhs, nameOf(pos, fresh("mtup")))
-	}
-	temps = append(temps, defineOf(pos, lhs, []syntax.Expr{site.tup}))
-	newArgs = append(newArgs, lhs...)
+	temps := ctTupleBindTemps(site, fresh, nil)
 	cpy := *site.call
 	inner := &cpy
-	if site.methodExpr {
-		inner.ArgList = newArgs
-	} else {
-		// The call is still a method call until the finish pass
-		// prepends the receiver, so the receiver stays in the
-		// selector and only the plain arguments carry over.
-		site.sel.X = recvName
-		inner.ArgList = newArgs[1:]
-	}
 	tail := syntax.Stmt(returnOf(pos, []syntax.Expr{inner}))
 	if len(results) == 0 {
 		tail = exprStmtOf(pos, inner)
@@ -919,8 +761,5 @@ func ctTupleWrap(site *ctTupleCall, info *types2.Info, fresh func(string) string
 	site.call.Fun = lit
 	site.call.ArgList = nil
 	site.call.HasDots = false
-	if changed != nil {
-		changed()
-	}
 	return true
 }

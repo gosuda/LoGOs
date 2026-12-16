@@ -1,0 +1,1572 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+cd w
+
+# Absent receiver: the optional call argument never runs, so x stays Plain.
+logos run ./absent-nil
+cmp stdout $WANT/absent-nil
+cmp stderr $WANT/empty
+# Present receiver: the argument runs and assigns Plain to x.
+logos run ./absent-present
+cmp stdout $WANT/absent-present
+cmp stderr $WANT/empty
+# unsafe.Sizeof does not evaluate its operand, so x stays Plain.
+logos run ./size-valid
+cmp stdout $WANT/size-valid
+cmp stderr $WANT/empty
+# The first parallel RHS element snapshots x before the switch assigns Box.
+logos run ./firstcopy
+cmp stdout $WANT/firstcopy
+cmp stderr $WANT/empty
+# Swap through assignment snapshots both sources before either store.
+logos run ./swap-assign
+cmp stdout $WANT/swap-assign
+cmp stderr $WANT/empty
+# Swap through a var declaration snapshots both sources too.
+logos run ./swap-var
+cmp stdout $WANT/swap-var
+cmp stderr $WANT/empty
+# The unconditional loop body runs, assigns Plain, then returns. The
+# tail assertion is checked against that body state, not zero iterations.
+logos run ./deadloop
+cmp stdout $WANT/deadloop
+cmp stderr $WANT/empty
+
+logos run ./flow
+cmp stdout $WANT/flow
+cmp stderr $WANT/empty
+
+logos run ./paths
+cmp stdout $WANT/paths
+cmp stderr $WANT/empty
+
+# Ejected programs must print the same independent answers.
+logos eject -o $WORK/out
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./absent-nil
+cmp stdout $WANT/absent-nil
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./absent-present
+cmp stdout $WANT/absent-present
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./size-valid
+cmp stdout $WANT/size-valid
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./firstcopy
+cmp stdout $WANT/firstcopy
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./swap-assign
+cmp stdout $WANT/swap-assign
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./swap-var
+cmp stdout $WANT/swap-var
+cmp stderr $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./deadloop
+cmp stdout $WANT/deadloop
+cmp stderr $WANT/empty
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./flow
+cmp stdout $WANT/flow
+cmp stderr $WANT/empty
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./paths
+cmp stdout $WANT/paths
+cmp stderr $WANT/empty
+
+# Reversed definite Box cases must refuse with method_value on both
+# commands, and eject must not publish a partial tree.
+cd $ROOT/bad-absent-present
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-absent-present-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-absent-present-out
+
+cd $ROOT/bad-absent-nil
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-absent-nil-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-absent-nil-out
+
+cd $ROOT/bad-size
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-size-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-size-out
+
+cd $ROOT/bad-spelling
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-spelling-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-spelling-out
+
+cd $ROOT/bad-firstcopy
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-firstcopy-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-firstcopy-out
+
+cd $ROOT/bad-swap
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-swap-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-swap-out
+
+cd $ROOT/bad-deadloop
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/bad-deadloop-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/bad-deadloop-out
+
+cd $ROOT/bad-flow
+cp $ROOT/guard-present main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/guard-present-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/guard-present-out
+
+cp $ROOT/guard-negated main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/guard-negated-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/guard-negated-out
+
+cp $ROOT/nested main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/nested-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/nested-out
+
+cp $ROOT/operand main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/operand-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/operand-out
+
+cp $ROOT/after-return main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/after-return-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/after-return-out
+
+cp $ROOT/after-panic main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/after-panic-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/after-panic-out
+
+cp $ROOT/fresh main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/fresh-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/fresh-out
+
+cp $ROOT/address main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/address-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/address-out
+
+cp $ROOT/dead-return-control main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/dead-return-control-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/dead-return-control-out
+
+cp $ROOT/dead-return-continue main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/dead-return-continue-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/dead-return-continue-out
+
+cp $ROOT/nested-dead main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/nested-dead-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/nested-dead-out
+
+cp $ROOT/false-break main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/false-break-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/false-break-out
+
+cp $ROOT/callback-definite main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/callback-definite-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/callback-definite-out
+
+cp $ROOT/callback-present main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/callback-present-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/callback-present-out
+
+cp $ROOT/callback-absent main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/callback-absent-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/callback-absent-out
+
+cp $ROOT/copied-callback-present main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/copied-callback-present-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/copied-callback-present-out
+
+cp $ROOT/copied-callback-absent main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/copied-callback-absent-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/copied-callback-absent-out
+
+cp $ROOT/prepared-present main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/prepared-present-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/prepared-present-out
+
+cp $ROOT/prepared-absent main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/prepared-absent-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/prepared-absent-out
+
+# A default on N leaves F absent in the shared runtime arm.
+cp $ROOT/arm-default main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/arm-default-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/arm-default-out
+
+cp $ROOT/dead-arm main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/dead-arm-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/dead-arm-out
+
+# Each reversed assignment must expose Box.M at its own assertion.
+cp $ROOT/field-set main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/field-set-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/field-set-out
+
+cp $ROOT/field-clear main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/field-clear-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/field-clear-out
+
+cp $ROOT/field-copy main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/field-copy-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/field-copy-out
+
+cp $ROOT/field-swap main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/field-swap-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/field-swap-out
+
+cp $ROOT/struct-keyed main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/struct-keyed-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/struct-keyed-out
+
+cp $ROOT/struct-positional main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/struct-positional-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/struct-positional-out
+
+cp $ROOT/struct-copy main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+echo
+! logos eject -o $WORK/struct-copy-out
+stderr '\[comptime::method_value\].*\bM\b'
+stderr -count=1 '\.lgo:[0-9]+:[0-9]+:'
+! stderr 'internal compiler error|panic:|fatal error:|cannot call'
+! exists $WORK/struct-copy-out
+
+-- want/paths --
+7 0 9
+2 7 0 7
+7
+4 7
+0 7
+1 7
+0 7
+4 5 0 7
+4 7
+4 7
+4 7
+7
+7
+-- want/flow --
+7
+7
+7
+7
+7
+-- want/empty --
+-- want/absent-nil --
+7
+-- want/absent-present --
+7
+-- want/size-valid --
+7
+-- want/firstcopy --
+7
+-- want/swap-assign --
+7
+-- want/swap-var --
+7
+7
+true
+-- want/deadloop --
+start
+-- w/go.mod --
+module example.com/methodevaluation
+
+go 1.27
+-- w/absent-nil/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int      { return 7 }
+func (Plain) F(int) int   { return 0 }
+func main() {
+	var p Plain? = nil
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	fmt.Println(x.(I).M())
+}
+-- w/absent-present/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) F(int) int { return 0 }
+func main() {
+	var q Plain? = Plain{}
+	x := any(Box[int]{})
+	_ = q?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(x.(I).M())
+}
+-- w/size-valid/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"unsafe"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Plain{})
+	_ = unsafe.Sizeof(switch x = any(Box[int]{}); true { default => 1 })
+	fmt.Println(x.(I).M())
+}
+-- w/firstcopy/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) Read() int { return 0 }
+
+type Reader interface{ Read() int }
+
+func main() {
+	x := any(Plain{})
+	y, _ := x.(Reader), switch x = any(Box[int]{}); true { default => 0 }
+	fmt.Println(y.(I).M())
+}
+-- w/swap-assign/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Plain{})
+	y := any(Box[int]{})
+	x, y = y, x
+	fmt.Println(y.(I).M())
+}
+-- w/swap-var/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func (Plain) Read() int { return 0 }
+type Reader interface{ Read() int }
+func main() {
+	x := any(Plain{})
+	y := any(Box[int]{})
+	var p, q = y, x
+	_ = p
+	fmt.Println(q.(I).M())
+	var first, _ = x.(Reader), switch x = any(Box[int]{}); true { default => 0 }
+	fmt.Println(first.(I).M())
+	_, overwritten := x.(Box[int])
+	fmt.Println(overwritten)
+}
+-- w/deadloop/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Box[int]{})
+	fmt.Println("start")
+	for {
+		x = any(Plain{})
+		return
+	}
+	_ = x.(I)
+}
+-- bad-absent-present/go.mod --
+module example.com/badabsentpresent
+
+go 1.27
+-- bad-absent-present/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) F(int) int { return 0 }
+func main() {
+	var p Plain? = Plain{}
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	fmt.Println(x.(I).M())
+}
+-- bad-absent-nil/go.mod --
+module example.com/badabsentnil
+
+go 1.27
+-- bad-absent-nil/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) F(int) int { return 0 }
+func main() {
+	var p Plain? = nil
+	x := any(Box[int]{})
+	_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(x.(I).M())
+}
+-- bad-size/go.mod --
+module example.com/badsize
+
+go 1.27
+-- bad-size/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"unsafe"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Box[int]{})
+	_ = unsafe.Sizeof(switch x = any(Plain{}); true { default => 1 })
+	fmt.Println(x.(I).M())
+}
+-- bad-spelling/go.mod --
+module example.com/badspelling
+
+go 1.27
+-- bad-spelling/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+
+func Sizeof(v any) int { return 0 }
+func main() {
+	x := any(Plain{})
+	_ = Sizeof(switch x = any(Box[int]{}); true { default => 1 })
+	fmt.Println(x.(I).M())
+}
+-- bad-firstcopy/go.mod --
+module example.com/badfirstcopy
+
+go 1.27
+-- bad-firstcopy/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) Read() int { return 0 }
+
+func (Box[T]) Read() int { return 0 }
+
+type Reader interface{ Read() int }
+
+func main() {
+	x := any(Box[int]{})
+	y, _ := x.(Reader), switch x = any(Plain{}); true { default => 0 }
+	fmt.Println(y.(I).M())
+}
+-- bad-swap/go.mod --
+module example.com/badswap
+
+go 1.27
+-- bad-swap/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Plain{})
+	y := any(Box[int]{})
+	x, y = y, x
+	fmt.Println(x.(I).M())
+}
+-- bad-deadloop/go.mod --
+module example.com/baddeadloop
+
+go 1.27
+-- bad-deadloop/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+func main() {
+	x := any(Plain{})
+	for {
+		x = any(Box[int]{})
+		return
+	}
+	_ = x.(I)
+	fmt.Println("unreachable")
+}
+-- w/flow/main.lgo --
+package main
+
+import (
+	"comptime"
+	"flag"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) F(int) int { return 0 }
+
+func guard(p Plain?) {
+	x := any(Plain{})
+	if p == nil {
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		fmt.Println(x.(I).M())
+	} else {
+		_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+		fmt.Println(x.(I).M())
+		p = nil
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		fmt.Println(x.(I).M())
+	}
+}
+
+func main() {
+	guard(nil)
+	guard(Plain{})
+	var inner int?
+	var outer (int?)? = inner
+	x := any(Plain{})
+	_ = outer ?? switch x = any(Box[int]{}); true { default => inner }
+	fmt.Println(x.(I).M())
+
+	flags := flag.NewFlagSet("empty", flag.ContinueOnError)
+	var p *flag.Flag? = flags.Lookup("missing")
+	fallback := new(flag.Flag)
+	x = any(Box[int]{})
+	_ = p ?? switch x = any(Plain{}); true { default => fallback }
+	fmt.Println(x.(I).M())
+	for {
+		if false {
+			x = any(Box[int]{})
+			break
+		}
+		x = any(Plain{})
+		return
+	}
+	_ = x.(I)
+}
+-- w/paths/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type I interface{ M() int }
+type Box[T any] struct{}
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+type Plain struct{}
+func (Plain) M() int { return 7 }
+type Holder struct { F (func(int) int)? }
+
+type DefaultHolder struct { N int = 7; F (func(int) int)? }
+
+func defaultArm[T any]() {
+	const switch T {
+	case int, string:
+		h := DefaultHolder{}
+		var p DefaultHolder? = h
+		x := any(Plain{})
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		fmt.Println(x.(I).M())
+	}
+}
+
+func run[T any](p Holder?) int {
+	const if comptime.IsStruct[T]() {
+		x := any(Plain{})
+		if p != nil {
+			_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+			return x.(I).M()
+		}
+	}
+	return 0
+}
+
+func replace[T any](p Holder?) int {
+	const if comptime.IsStruct[T]() {
+		x := any(Box[int]{})
+		if p != nil {
+			n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+			p = Holder{}
+			_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+			return n + x.(I).M()
+		}
+	}
+	return 0
+}
+
+func callbacks[T any]() {
+	const if comptime.IsStruct[T]() {
+		var p Holder? = Holder{F: func(n int) int { return n + 1 }}
+		x := any(Box[int]{})
+		n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+		a := x.(I).M()
+		p = Holder{}
+		m := p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		fmt.Println(n, a, m, x.(I).M())
+		alias := &p
+		*alias = Holder{F: func(n int) int { return n }}
+		x = any(Box[int]{})
+		_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+		fmt.Println(x.(I).M())
+	}
+}
+
+func copiedPresent() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	var p Holder? = Holder{F: cb}
+	cb = nil
+	x := any(Box[int]{})
+	n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func copiedAbsent() {
+	var cb (func(int) int)?
+	var p Holder? = Holder{F: cb}
+	cb = func(n int) int { return n }
+	x := any(Plain{})
+	n := p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func dormant() {
+	x := any(Plain{})
+	for {
+		if false {
+			x = any(Box[int]{})
+			return
+		}
+		continue
+		x = any(Box[int]{})
+	}
+	_ = x.(I)
+}
+
+func fieldSet() {
+	h := Holder{F: nil}
+	h.F = func(n int) int { return n }
+	var p Holder? = h
+	x := any(Box[int]{})
+	n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func fieldClear() {
+	h := Holder{F: func(n int) int { return n }}
+	h.F = nil
+	var p Holder? = h
+	x := any(Plain{})
+	n := p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func fieldSwap() {
+	a := Holder{}
+	b := Holder{F: func(n int) int { return n + 3 }}
+	c := Holder{}
+	c.F = b.F
+	a.F, b.F = b.F, a.F
+	var saved Holder? = c
+	var present Holder? = a
+	var absent Holder? = b
+	x := any(Box[int]{})
+	n := saved?.F(1) ?? 0
+	m := present?.F(switch x = any(Plain{}); true { default => 2 }) ?? 0
+	k := absent?.F(switch x = any(Box[int]{}); true { default => 3 }) ?? 0
+	fmt.Println(n, m, k, x.(I).M())
+}
+
+func structKeyed() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	var h Holder = struct{ F (func(int) int)? }{F: cb}
+	var p Holder? = h
+	cb = nil
+	x := any(Box[int]{})
+	n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func structPositional() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	var h Holder = struct{ F (func(int) int)? }{cb}
+	var p Holder? = h
+	cb = nil
+	x := any(Box[int]{})
+	n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func structCopy() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	h := struct{ F (func(int) int)? }{F: cb}
+	var j Holder = h
+	var p Holder? = j
+	cb = nil
+	x := any(Box[int]{})
+	n := p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	fmt.Println(n, x.(I).M())
+}
+
+func main() {
+	h := Holder{F: func(n int) int { return n + 1 }}
+	fmt.Println(run[struct{}](Holder{}), run[struct{}](nil), replace[struct{}](h))
+	callbacks[struct{}]()
+	copiedPresent()
+	copiedAbsent()
+	fieldSet()
+	fieldClear()
+	fieldSwap()
+	structKeyed()
+	structPositional()
+	structCopy()
+	x := any(Box[int]{})
+	for {
+		switch {
+		case true:
+			x = any(Plain{})
+			break
+		default:
+			return
+		}
+		break
+	}
+	fmt.Println(x.(I).M())
+	defaultArm[int]()
+}
+-- bad-flow/go.mod --
+module example.com/badflow
+
+go 1.27
+-- bad-flow/types.lgo --
+package main
+
+import "comptime"
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int    { return 7 }
+func (Plain) F(int) int { return 0 }
+-- guard-present --
+package main
+
+func run(p Plain?) {
+	x := any(Plain{})
+	if p != nil {
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		_ = x.(I)
+	}
+}
+
+func main() { run(Plain{}) }
+-- guard-negated --
+package main
+
+func run(p Plain?) {
+	x := any(Plain{})
+	if !(nil == p) {
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		_ = x.(I)
+	}
+}
+
+func main() { run(Plain{}) }
+-- nested --
+package main
+
+func main() {
+	var inner int?
+	var outer (int?)? = inner
+	x := any(Box[int]{})
+	_ = outer ?? switch x = any(Plain{}); true { default => inner }
+	_ = x.(I)
+}
+-- operand --
+package main
+
+import "unsafe"
+
+func main() {
+	x := any(Plain{})
+	_ = unsafe.Sizeof([2]any{switch x = any(Box[int]{}); true { default => 0 }, x.(I)})
+}
+-- after-return --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	for {
+		return
+		x = any(Plain{})
+	}
+	_ = x.(I)
+}
+-- fresh --
+package main
+
+func main() {
+	ptr := new(Plain)
+	var p *Plain? = ptr
+	x := any(Box[int]{})
+	_ = p ?? switch x = any(Plain{}); true { default => ptr }
+	_ = x.(I)
+}
+-- address --
+package main
+
+func main() {
+	obj := Plain{}
+	var p *Plain? = &obj
+	x := any(Box[int]{})
+	_ = p ?? switch x = any(Plain{}); true { default => &obj }
+	_ = x.(I)
+}
+-- after-panic --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	for {
+		panic("stop")
+		x = any(Plain{})
+	}
+	_ = x.(I)
+}
+-- dead-return-control --
+package main
+
+func dormant() {
+	x := any(Box[int]{})
+	for { continue }
+	_ = x.(I)
+}
+func main() {}
+-- dead-return-continue --
+package main
+
+func dormant() {
+	x := any(Box[int]{})
+	for {
+		if false {
+			x = any(Plain{})
+			return
+		}
+		continue
+	}
+	_ = x.(I)
+}
+func main() {}
+-- nested-dead --
+package main
+
+func main() {
+	x := any(Plain{})
+	return
+	for {
+		x = any(Box[int]{})
+		if false {
+			x = any(Plain{})
+			return
+		}
+		continue
+		x = any(Plain{})
+	}
+	_ = x.(I)
+}
+-- false-break --
+package main
+
+func dormant() {
+	x := any(Box[int]{})
+	for {
+		if false {
+			x = any(Plain{})
+			break
+		}
+		continue
+	}
+	_ = x.(I)
+}
+func main() {}
+-- field-set --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	h := Holder{F: nil}
+	h.F = func(n int) int { return n }
+	var p Holder? = h
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- field-clear --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	h := Holder{F: func(n int) int { return n }}
+	h.F = nil
+	var p Holder? = h
+	x := any(Box[int]{})
+	_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- field-copy --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	a := Holder{}
+	b := Holder{F: func(n int) int { return n }}
+	a.F = b.F
+	var p Holder? = a
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- field-swap --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	a := Holder{F: func(n int) int { return n }}
+	b := Holder{}
+	a.F, b.F = b.F, a.F
+	var p Holder? = b
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- struct-keyed --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	var h Holder = struct{ F (func(int) int)? }{F: cb}
+	var p Holder? = h
+	cb = nil
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- struct-positional --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	var h Holder = struct{ F (func(int) int)? }{cb}
+	var p Holder? = h
+	cb = nil
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- struct-copy --
+package main
+
+type Holder struct{ F (func(int) int)? }
+
+func main() {
+	var cb (func(int) int)? = func(n int) int { return n + 3 }
+	h := struct{ F (func(int) int)? }{F: cb}
+	var j Holder = h
+	var p Holder? = j
+	cb = nil
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- arm-default --
+package main
+
+type DefaultHolder struct { N int = 7; F (func(int) int)? }
+
+func run[T any]() {
+	const switch T {
+	case int, string:
+		h := DefaultHolder{}
+		var p DefaultHolder? = h
+		x := any(Box[int]{})
+		_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+		_ = x.(I)
+	}
+}
+func main() { run[int]() }
+-- dead-arm --
+package main
+
+func main() {
+	x := any(Plain{})
+	for {
+		if false {
+			x = any(Box[int]{})
+			_ = x.(I)
+			return
+		}
+		break
+	}
+}
+-- callback-present --
+package main
+
+type Holder struct { F (func(int) int)? }
+
+func main() {
+	var p Holder? = Holder{F: func(n int) int { return n }}
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- callback-absent --
+package main
+
+type Holder struct { F (func(int) int)? }
+
+func main() {
+	var p Holder? = Holder{}
+	x := any(Box[int]{})
+	_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- copied-callback-present --
+package main
+
+type Holder struct { F (func(int) int)? }
+
+func main() {
+	var cb (func(int) int)? = func(n int) int { return n }
+	var p Holder? = Holder{F: cb}
+	x := any(Plain{})
+	_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- copied-callback-absent --
+package main
+
+type Holder struct { F (func(int) int)? }
+
+func main() {
+	var cb (func(int) int)?
+	var p Holder? = Holder{F: cb}
+	x := any(Box[int]{})
+	_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+	_ = x.(I)
+}
+-- prepared-present --
+package main
+
+import "comptime"
+
+type Holder struct { F (func(int) int)? }
+
+func run[T any]() {
+	const if comptime.IsStruct[T]() {
+		var p Holder? = Holder{F: func(n int) int { return n }}
+		x := any(Plain{})
+		_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+		_ = x.(I)
+	}
+}
+func main() { run[struct{}]() }
+-- prepared-absent --
+package main
+
+import "comptime"
+
+type Holder struct { F (func(int) int)? }
+
+func run[T any]() {
+	const if comptime.IsStruct[T]() {
+		var p Holder? = Holder{}
+		x := any(Box[int]{})
+		_ = p?.F(switch x = any(Plain{}); true { default => 1 }) ?? 0
+		_ = x.(I)
+	}
+}
+func main() { run[struct{}]() }
+-- callback-definite --
+package main
+
+import "comptime"
+
+type Holder struct { F (func(int) int)? }
+
+func run[T any](p Holder?) {
+	const if comptime.IsStruct[T]() {
+		x := any(Box[int]{})
+		if p != nil {
+			_ = p?.F(switch x = any(Box[int]{}); true { default => 1 }) ?? 0
+			_ = x.(I)
+		}
+	}
+}
+func main() { run[struct{}](Holder{}) }

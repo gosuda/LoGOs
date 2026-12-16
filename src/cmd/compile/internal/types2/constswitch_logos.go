@@ -127,7 +127,9 @@ func (check *Checker) logosConstSwitch(ctxt stmtContext, s *syntax.ConstSwitchSt
 			continue
 		}
 		for _, info := range live {
+			binding := check.logosCtAssertions.enterCase(check.Info, s, info, len(live))
 			check.logosConstCaseBody(inner, c, info, c.Body, tag, narrow)
+			check.logosCtAssertions.leaveCase(binding)
 		}
 	}
 }
@@ -194,6 +196,7 @@ func (check *Checker) logosConstDefault(ctxt stmtContext, s *syntax.ConstSwitchS
 			inner &= ^(breakOk | continueOk)
 			check.openScope(s, "const switch case")
 			defer check.closeScope()
+			check.logosCtAssertions.enterCase(check.Info, s, info, 1)
 			check.stmtList(inner, c.Body)
 			return
 		}

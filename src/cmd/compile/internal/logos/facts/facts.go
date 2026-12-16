@@ -119,6 +119,7 @@ type Facts struct {
 	DualUse           []string
 	Deriveds          []string
 	CheckedUnionTypes bool
+	CtMethodTable     bool
 	GoPackage         bool
 }
 
@@ -128,7 +129,7 @@ func (f *Facts) empty() bool {
 		len(f.ConstFuncs) == 0 && len(f.Defaults) == 0 &&
 		len(f.Locks) == 0 && len(f.AllocFrees) == 0 && len(f.JsonMetas) == 0 &&
 		len(f.JsonKeys) == 0 && len(f.UnionMembers) == 0 && len(f.BareUnions) == 0 && len(f.DualUse) == 0 &&
-		!f.CheckedUnionTypes && len(f.ConstMaps) == 0 && len(f.ConstComps) == 0 && len(f.Deriveds) == 0 && !f.GoPackage
+		!f.CheckedUnionTypes && !f.CtMethodTable && len(f.ConstMaps) == 0 && len(f.ConstComps) == 0 && len(f.Deriveds) == 0 && !f.GoPackage
 }
 
 type DefaultFact struct {
@@ -290,6 +291,9 @@ func Encode(fp goobj.FingerprintType, f *Facts) []byte {
 		}
 		if f.CheckedUnionTypes {
 			recs = append(recs, factRecord{line: "union-types 1"})
+		}
+		if f.CtMethodTable {
+			recs = append(recs, factRecord{line: "ct-methods 1"})
 		}
 		recs = append(recs, f.jsonRecords()...)
 	}
@@ -667,6 +671,14 @@ func Decode(data []byte) (*Facts, error) {
 				return nil, err
 			}
 			f.AllocFrees = append(f.AllocFrees, AllocFreeFact{Object: fields[1]})
+		case strings.HasPrefix(line, "ct-methods "):
+			if line != "ct-methods 1" {
+				return nil, fmt.Errorf("logos facts line %d: unsupported comptime method table %q", ln, line)
+			}
+			if err := d.dup(ln, "ct-methods", "", "ct-methods"); err != nil {
+				return nil, err
+			}
+			f.CtMethodTable = true
 		case strings.HasPrefix(line, "union-types "):
 			if line != "union-types 1" {
 				return nil, fmt.Errorf("logos facts line %d: unsupported checked union types record %q", ln, line)

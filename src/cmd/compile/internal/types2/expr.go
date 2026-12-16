@@ -1054,6 +1054,11 @@ func (check *Checker) nonGeneric(T *target, x *operand) {
 		}
 	case *Signature:
 		if t.tparams != nil {
+			if check.conf.Logos && t.recvold != nil && check.logosCtUninstantiatedMethodValue(x) {
+				x.invalidate()
+				x.typ_ = Typ[Invalid]
+				return
+			}
 			if enableReverseTypeInference && T != nil {
 				check.funcInst(T, x.Pos(), x, nil, true)
 				return
@@ -1376,7 +1381,7 @@ func (check *Checker) typeAssertion(e syntax.Expr, x *operand, T Type, typeSwitc
 	check.logosRecordAssertTarget(e, x, T) // logos T-201 hook: generic assertion effects.
 	var cause string
 	if check.assertableTo(x.typ(), T, &cause) {
-		check.logosCtDeferInterfaceFormation(x.Pos(), x.typ(), T)
+		check.logosCtDeferInterfaceAssertion(x, T)
 		return // success
 	}
 

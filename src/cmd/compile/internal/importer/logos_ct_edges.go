@@ -36,6 +36,7 @@ const (
 // generic. origin must belong to the post-overlay packages map and match idx.
 // A non-nil decoder is positioned at the comptime syntax template.
 func ReadLogosCtEdges(ctxt *types2.Context, packages map[string]*types2.Package, input pkgbits.PkgDecoder, idx pkgbits.Index, origin *types2.Func) ([]types2.LogosCtEdge, *pkgbits.Decoder) {
+	assert(origin.Signature().Recv() == nil)
 	pr := pkgReader{PkgDecoder: input, ctxt: ctxt, imports: packages, enableAlias: true}
 	r := reader{Decoder: pr.NewDecoder(pkgbits.SectionObjDict, idx, pkgbits.SyncObject1), p: &pr}
 
@@ -59,14 +60,7 @@ func ReadLogosCtEdges(ctxt *types2.Context, packages map[string]*types2.Package,
 	}
 	r.Bool() // concrete instance
 	template := r.Bool()
-	for range r.Len() {
-		r.Len() // exact-function slot
-		r.typInfo()
-	}
-	for range r.Len() {
-		r.Len() // forwarding slot
-		r.Len() // semantic edge ordinal
-	}
+	r.skipLogosCtSlots()
 
 	var edges []types2.LogosCtEdge
 	if n := r.Len(); n != 0 {
@@ -297,6 +291,17 @@ func (r *logosCtEdgeReader) semanticLocal() *types2.Named {
 		types2.LogosCtSetLocal(t, underlying, methods)
 	}
 	return t
+}
+
+func (r *reader) skipLogosCtSlots() {
+	for range r.Len() {
+		r.Len() // exact-function slot
+		r.typInfo()
+	}
+	for range r.Len() {
+		r.Len() // forwarding slot
+		r.Len() // semantic edge ordinal
+	}
 }
 
 func (r *reader) skipLogosCtRuntimeDict(nparams int) {

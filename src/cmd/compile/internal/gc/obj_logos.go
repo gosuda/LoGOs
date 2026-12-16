@@ -11,37 +11,16 @@ import (
 	"cmd/internal/bio"
 )
 
-func anyFnFact(pred func(*facts.FnFact) bool) bool {
-	f := facts.Current()
+func hasGoArchiveFacts(f *facts.Facts) bool {
 	if f == nil {
 		return false
 	}
-	for i := range f.Fns {
-		if pred(&f.Fns[i]) {
-			return true
-		}
-	}
-	return false
-}
-
-func hasLogosAssertFacts() bool {
-	return anyFnFact(func(fn *facts.FnFact) bool { return fn.HasAssert })
-}
-
-func hasLogosLintFacts() bool {
-	if f := facts.Current(); f != nil && (len(f.AllocFrees) != 0 || len(f.Locks) != 0) {
+	if f.CtMethodTable || len(f.AllocFrees) != 0 || len(f.Locks) != 0 {
 		return true
 	}
-	return anyFnFact(func(fn *facts.FnFact) bool { return fn.AlwaysNilError })
-}
-
-func hasLogosConstFacts() bool {
-	f := facts.Current()
-	if f == nil {
-		return false
-	}
 	for i := range f.Fns {
-		if f.Fns[i].ParamMutated != "" {
+		fn := &f.Fns[i]
+		if fn.HasAssert || fn.AlwaysNilError || fn.ParamMutated != "" {
 			return true
 		}
 	}
@@ -49,10 +28,11 @@ func hasLogosConstFacts() bool {
 }
 
 func writeLogosFacts(bout *bio.Writer) {
-	if !base.Logos && !wasmyield.Active() && !hasLogosAssertFacts() && !hasLogosLintFacts() && !hasLogosConstFacts() {
+	f := facts.Current()
+	if !base.Logos && !wasmyield.Active() && !hasGoArchiveFacts(f) {
 		return
 	}
 	start := startArchiveEntry(bout)
-	bout.Write(facts.Encode(base.Ctxt.Fingerprint, facts.Current()))
+	bout.Write(facts.Encode(base.Ctxt.Fingerprint, f))
 	finishArchiveEntry(bout, start, facts.MemberName)
 }

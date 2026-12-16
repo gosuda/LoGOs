@@ -36,6 +36,19 @@ exec $GOROOT/bin/gofmt -l .
 ! stdout .
 cd ../..
 
+cd private
+logos run .
+cmp stdout ../private.want
+logos eject -o ../ejected
+cd ../ejected
+exists main.go
+! exists main.lgo
+! exists hidden
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout ../private.want
+exec $GOROOT/bin/gofmt -l .
+! stdout .
+
 -- a/go.mod --
 module example.com/switchexprresulttypes
 
@@ -44,3 +57,210 @@ go 1.27
 module example.com/switchexproptionarms
 
 go 1.27
+-- private/go.mod --
+module example.com/private
+
+go 1.27
+
+require example.com/sample/hidden v0.0.0
+
+replace example.com/sample/hidden => ../hidden
+-- hidden/go.mod --
+module example.com/sample/hidden
+
+go 1.27
+-- hidden/value.go --
+package hidden
+
+type value int
+
+var Trace string
+
+func New() value {
+	Trace += "N"
+	return 9
+}
+
+func Make(label string, n int) value {
+	Trace += label
+	return value(n)
+}
+
+func Read(v value) int { return int(v) }
+
+type box struct{ Token value }
+
+func Load(err error) (box, error) {
+	Trace += "L"
+	return box{11}, err
+}
+
+func Return() box {
+	Trace += "R"
+	return box{7}
+}
+
+func Part[A, B any](v B) B {
+	Trace += "P"
+	return v
+}
+
+func Values() map[int]value {
+	Trace += "V"
+	return map[int]value{1: 17, 2: 23}
+}
+
+func Pick[A, B any](a A, m map[int]B) B {
+	Trace += "K"
+	return m[any(a).(int)]
+}
+
+type list []value
+
+func List() list {
+	Trace += "L"
+	return list{29, 31}
+}
+
+func Get[T any](s []T, i int) T {
+	Trace += "G"
+	return s[i]
+}
+-- private/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+
+	"example.com/sample/hidden"
+)
+
+func mark(label string, n int) int {
+	hidden.Trace += label
+	return n
+}
+
+func choose(n int) {
+	hidden.Trace = ""
+	result := n != 0 && hidden.Read(switch mark("T", n) {
+	case mark("A", 1) => hidden.Make("X", 1)
+	case mark("B", 2) => switch mark("I", n) {
+		case 2 => hidden.Make("Y", 2)
+		default => hidden.Make("Z", -1)
+	}
+	default => hidden.Make("D", 3)
+	}) == n
+	fmt.Println(n, result, hidden.Trace+"!")
+}
+
+func factory(use bool) {
+	hidden.Trace = ""
+	v := switch f := hidden.New; use {
+	case true => f()
+	default => hidden.Make("D", 4)
+	}
+	fmt.Println(hidden.Read(v), hidden.Trace)
+}
+
+func late(n int) int {
+	return hidden.Read(switch n { default => saved })
+}
+
+func load() (int, error) {
+	return mark("I", 1), nil
+}
+
+func lateTry() (int, error) {
+	return hidden.Read(switch n := load()?; n { default => saved }), nil
+}
+
+var saved = hidden.Make("", 13)
+
+func token(err error) (int, error) {
+	return hidden.Read(switch b := hidden.Load(err)?; mark("T", 1) {
+	default => b.Token
+	}), nil
+}
+
+func compactToken(err error) (int, error) {
+	return hidden.Read(switch b := hidden.Load(err)?;mark("C", 1) {
+	default => b.Token
+	}), nil
+}
+
+func picks() {
+	hidden.Trace = ""
+	m := hidden.Values()
+	first := switch true { default => hidden.Pick[int](1, m) }
+	fmt.Println(hidden.Read(first), hidden.Trace)
+	hidden.Trace = ""
+	second := switch mark("T", 2) { default => hidden.Pick[int](2, hidden.Values()) }
+	fmt.Println(hidden.Read(second), hidden.Trace)
+}
+
+func main() {
+	v := switch true { default => hidden.New() }
+	fmt.Println(hidden.Read(v), hidden.Trace)
+	choose(0)
+	choose(1)
+	choose(2)
+	choose(3)
+	factory(true)
+	factory(false)
+	hidden.Trace = ""
+	only := switch f := hidden.New; true { default => f() }
+	fmt.Println(hidden.Read(only), hidden.Trace)
+	hidden.Trace = ""
+	fmt.Println(late(2))
+	x, err := lateTry()
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(x, hidden.Trace)
+	hidden.Trace = ""
+	x, err = token(nil)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(x, hidden.Trace)
+	hidden.Trace = ""
+	want := errors.New("load failed")
+	_, err = token(want)
+	fmt.Println(err == want, hidden.Trace)
+	hidden.Trace = ""
+	part := switch b := hidden.Return(); true { default => hidden.Part[int](b.Token) }
+	fmt.Println(hidden.Read(part), hidden.Trace)
+	picks()
+	hidden.Trace = ""
+	x, err = compactToken(nil)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(x, hidden.Trace)
+	hidden.Trace = ""
+	_, err = compactToken(want)
+	fmt.Println(err == want, hidden.Trace)
+	hidden.Trace = ""
+	elem := switch mark("T", 1) { default => hidden.Get(hidden.List(), 1) }
+	fmt.Println(hidden.Read(elem), hidden.Trace)
+}
+-- private.want --
+9 N
+0 false !
+1 true TAX!
+2 true TABIY!
+3 true TABD!
+9 N
+4 D
+9 N
+13
+13 I
+11 LT
+true L
+7 RP
+17 VK
+23 TVK
+11 LC
+true L
+31 TLG

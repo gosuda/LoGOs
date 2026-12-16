@@ -1,0 +1,379 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+env WANT=$ROOT/want
+
+# unsafe.Sizeof and unsafe.Alignof never evaluate their operand. A tuple
+# argument to a generic callback inside either layout call must therefore
+# stay unexecuted, even when the type parameter makes the layout result
+# nonconstant in the generic body. The paired ordinary calls below share
+# the Sizeof spelling but are evaluated calls, so their pair must run.
+cd w
+logos run .
+cmp stderr $WANT/layout
+cmp stdout $WANT/empty
+
+logos run ./hidden
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+# Imported methods return []int and int whether or not the caller hides int.
+logos run ./qualified
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+logos run ./declared
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+logos run ./unshadowed
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+# The ejected program must give the same answers under upstream Go.
+logos eject -o $WORK/out
+exists $WORK/out/main.go
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $WANT/layout
+cmp stdout $WANT/empty
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./hidden
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+grep 'int\.Sprint' hidden/main.go
+! grep 'func\(\) (\(\[\]int\)|\[\]int|\(int\)|int) ' hidden/main.go
+
+exec env -u GOROOT $UPROOT1273/bin/go run ./qualified
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./declared
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./unshadowed
+cmp stderr $WANT/hidden
+cmp stdout $WANT/empty
+
+cd $ROOT/bad
+! logos build -o $WORK/badbin$GOEXE .
+stderr 'main\.lgo:[0-9]+:.*not assignable'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/badbin$GOEXE
+! logos run .
+stderr 'main\.lgo:[0-9]+:.*not assignable'
+! stderr 'internal compiler error|panic:|fatal error:'
+cmp stdout $WANT/empty
+! logos eject -o $WORK/badout
+stderr 'main\.lgo:[0-9]+:.*not assignable'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/badout
+
+-- bad/go.mod --
+module example.com/evaluatedlayout
+
+go 1.27
+-- bad/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type N int
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() { return 0 }
+	return int(n) + a + b
+}
+
+func pair(_ any) (int, int) { return 3, 4 }
+
+func main() {
+	defer func() {
+		fmt.Println(0, N(6).Sum[byte](pair(recover())))
+	}()
+	panic("boom")
+}
+
+-- want/empty --
+-- want/layout --
+1
+1
+1
+1
+1
+1
+1
+1
+1
+262
+evaluated
+9
+evaluated
+shadow
+100
+-- want/hidden --
+1 1
+-- w/hidden/zdefs.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Slice[T any](a, b int) []int {
+	const if comptime.IsStruct[T]() { return []int{a} }
+	return []int{a, b}
+}
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() { return 0 }
+	return a + b
+}
+
+func pair() (int, int) {
+	println("evaluated")
+	return 3, 4
+}
+-- w/hidden/main.lgo --
+package main
+
+import (
+	int "fmt"
+	"unsafe"
+)
+
+var _ = int.Sprint
+
+func sizes[T any](n N, f func(any) T) (uintptr, uintptr) {
+	return unsafe.Sizeof(f(n.Slice[byte](pair()))), unsafe.Alignof(f(n.Sum[byte](pair())))
+}
+
+func main() {
+	a, b := sizes[byte](6, func(any) byte { return 0 })
+	println(a, b)
+}
+-- w/p/defs.lgo --
+package p
+
+import "comptime"
+
+type N int
+
+func (n N) Slice[T any](a, b int) []int {
+	const if comptime.IsStruct[T]() { return []int{a} }
+	return []int{a, b}
+}
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() { return 0 }
+	return a + b
+}
+
+func Pair() (int, int) {
+	println("evaluated")
+	return 3, 4
+}
+-- w/qualified/main.lgo --
+package main
+
+import (
+	int "fmt"
+	"unsafe"
+
+	"example.com/methodlayout/p"
+)
+
+func sizes[T any](n p.N, f func(any) T) (uintptr, uintptr) {
+	return unsafe.Sizeof(f(n.Slice[byte](p.Pair()))), unsafe.Alignof(f(n.Sum[byte](p.Pair())))
+}
+
+func main() {
+	a, b := sizes[byte](6, func(any) byte { return 0 })
+	println(int.Sprint(a, b))
+}
+-- w/declared/main.lgo --
+package main
+
+import (
+	"unsafe"
+
+	"example.com/methodlayout/p"
+)
+
+type int string
+
+func sizes[T any](n p.N, f func(any) T) (uintptr, uintptr) {
+	return unsafe.Sizeof(f(n.Slice[byte](p.Pair()))), unsafe.Alignof(f(n.Sum[byte](p.Pair())))
+}
+
+func main() {
+	a, b := sizes[byte](6, func(any) byte { return 0 })
+	println(a, b)
+}
+-- w/unshadowed/main.lgo --
+package main
+
+import (
+	fmt "fmt"
+	"unsafe"
+
+	"example.com/methodlayout/p"
+)
+
+func sizes[T any](n p.N, f func(any) T) (uintptr, uintptr) {
+	return unsafe.Sizeof(f(n.Slice[byte](p.Pair()))), unsafe.Alignof(f(n.Sum[byte](p.Pair())))
+}
+
+func main() {
+	a, b := sizes[byte](6, func(any) byte { return 0 })
+	println(fmt.Sprint(a, b))
+}
+-- w/go.mod --
+module example.com/methodlayout
+
+go 1.27
+-- w/alias.lgo --
+package main
+
+import (
+	int "fmt"
+	"unsafe"
+)
+
+var _ = int.Sprint
+
+func sameAlias[T any](n N, f func(SavedInt) T) uintptr {
+	type int = SavedInt
+	var _ int
+	return unsafe.Sizeof(f(n.Sum[byte](pair())))
+}
+
+-- w/conversion.lgo --
+package main
+
+import uint16 "fmt"
+
+func converted(n N) {
+	println(uint16.Sprint(n.Widen[byte](256)))
+}
+
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"unsafe"
+	u "unsafe"
+)
+
+type N int
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() { return 0 }
+	return int(n) + a + b
+}
+
+type SavedInt = int
+
+func (n N) Widen[T any](v uint16) uint16 {
+	const if comptime.IsStruct[T]() { return 0 }
+	return uint16(n) + v
+}
+
+func (n N) Slice[T any](a, b int) []int {
+	const if comptime.IsStruct[T]() { return []int{a} }
+	return []int{b}
+}
+
+func aggregate[T any](n N, f func([]int) T) uintptr {
+	int := 0
+	_ = int
+	return unsafe.Sizeof(f(n.Slice[byte](recoverPair(recover()))))
+}
+
+func preparedAggregate[T any](n N, f func([]int) T) uintptr {
+	const if comptime.IsStruct[T]() { return 0 }
+	int := 0
+	_ = int
+	return unsafe.Alignof(f(n.Slice[byte](recoverPair(recover()))))
+}
+
+func pair() (int, int) {
+	println("evaluated")
+	return 3, 4
+}
+
+func size[T any](n N, f func(int) T) uintptr {
+	return unsafe.Sizeof(f(n.Sum[int](pair())))
+}
+
+func align[T any](n N, f func(int) T) uintptr {
+	return unsafe.Alignof(f(n.Sum[int](pair())))
+}
+
+func shadowedResult[T any](n N, f func(int) T) uintptr {
+	int := 0
+	_ = int
+	return unsafe.Sizeof(f(n.Sum[byte](pair())))
+}
+
+func recoverPair(_ any) (int, int) {
+	println("entered")
+	return 3, 4
+}
+
+func skippedRecover[T any](n N, f func(int) T) uintptr {
+	return unsafe.Sizeof(f(n.Sum[int](recoverPair(recover()))))
+}
+
+func prepared[T any](n N, f func(int) T) uintptr {
+	const if comptime.IsStruct[T]() { return 0 }
+	int := 0
+	_ = int
+	return unsafe.Alignof(f(n.Sum[byte](recoverPair(recover()))))
+}
+
+type Record[T any] struct {
+	A T
+	B byte
+}
+
+func offset[T any](n N, f func(int) Record[T]) uintptr {
+	return u.Offsetof(f(n.Sum[int](pair())).B)
+}
+
+func evalNamed[T any](n N, Sizeof func(int) T) T {
+	return Sizeof(n.Sum[int](pair()))
+}
+
+type Shadow struct{}
+
+func (Shadow) Sizeof(v int) int {
+	println("shadow")
+	return v + 100
+}
+
+func evalShadow(n N, f func(int) int) int {
+	return Shadow{}.Sizeof(f(n.Sum[int](pair())))
+}
+
+func main() {
+	println(size[byte](6, func(int) byte { return 0 }))
+	println(align[byte](6, func(int) byte { return 0 }))
+	println(shadowedResult[byte](6, func(int) byte { return 0 }))
+	println(skippedRecover[byte](6, func(int) byte { return 0 }))
+	println(prepared[byte](6, func(int) byte { return 0 }))
+	println(offset[byte](6, func(int) Record[byte] {
+		println("evaluated")
+		return Record[byte]{}
+	}))
+	println(aggregate[byte](6, func([]int) byte { return 0 }))
+	println(preparedAggregate[byte](6, func([]int) byte { return 0 }))
+	println(sameAlias[byte](6, func(SavedInt) byte { return 0 }))
+	converted(6)
+	println(evalNamed[byte](6, func(int) byte { return 9 }))
+	println(evalShadow(6, func(int) int { return 0 }))
+}

@@ -4,8 +4,13 @@ env GOTOOLCHAIN=local
 cd w
 ! logos run .
 stderr 'not assignable'
+stderr '\brecover\b'
+! stderr 'internal compiler error|panic:|fatal error:'
 ! logos eject -o out
 stderr 'not assignable'
+stderr '\brecover\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists out
 -- w/go.mod --
 module example.com/methodtuplerecover
 

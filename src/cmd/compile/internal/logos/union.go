@@ -68,6 +68,81 @@ func replaceSwitchField(f reflect.Value, repl func(*syntax.SwitchExpr) syntax.Ex
 	}
 }
 
+func (fl optWitnessScope) switchZero(e *syntax.SwitchExpr) syntax.Expr {
+	if zero := fl.switchZeros[e]; zero != nil {
+		return zero
+	}
+	if !fl.site.IsKnown() {
+		fl.site = e.Pos()
+		fl.scope = fl.sortedScopeAt(fl.site)
+	}
+	t := fl.pkg.info.TypeOf(e)
+	if init, ok := e.Init.(*syntax.AssignStmt); ok {
+		values, _ := unlist(init.Rhs)
+		for _, value := range values {
+			if zero := fl.witnessZero(switchInitSource(value), t); zero != nil {
+				return zero
+			}
+		}
+		fl.trackSwitchSources(init, values)
+	}
+	for _, arm := range e.Arms {
+		if zero := fl.witnessZero(arm.Body, t); zero != nil {
+			return zero
+		}
+	}
+	return nil
+}
+
+func (fl *optWitnessScope) trackSwitchSources(init *syntax.AssignStmt, values []syntax.Expr) {
+	if init.Op != syntax.Def {
+		return
+	}
+	if fl.inits == nil {
+		fl.inits = make(map[types2.Object]syntax.Expr)
+	}
+	lhs, _ := unlist(init.Lhs)
+	for i, target := range lhs {
+		name := target.(*syntax.Name)
+		if obj := fl.pkg.info.Defs[name]; obj != nil {
+			fl.inits[obj] = switchInitSource(values[min(i, len(values)-1)])
+		}
+	}
+}
+
+func switchInitSource(expr syntax.Expr) syntax.Expr {
+	if t, ok := syntax.Unparen(expr).(*syntax.TryExpr); ok {
+		return t.X
+	}
+	return expr
+}
+
+func (fl *fileLower) rememberSwitchZero(e syntax.Expr, zero syntax.Expr) syntax.Expr {
+	if fl.switchZeros == nil {
+		fl.switchZeros = make(map[syntax.Expr]syntax.Expr)
+	}
+	fl.switchZeros[e] = zero
+	return zero
+}
+
+type privateSwitchResult struct {
+	zero    syntax.Expr
+	restore syntax.Expr
+	local   string
+}
+
+func (fl *fileLower) privateSwitchResult(e *syntax.SwitchExpr, typ types2.Type) *privateSwitchResult {
+	zero := (optWitnessScope{fileLower: fl}).switchZero(e)
+	if zero == nil {
+		fl.cfError(e.Pos(), "[correctness::union_case_unnameable] cannot infer a visible source for switch result %s", typ)
+		return nil
+	}
+	var binding optBindTypes
+	name := binding.add(typ)
+	body := "(_ " + name + ", x interface{}) (v " + name + ") { var empty interface{}; if x != empty { return x.(" + name + ") }; return }"
+	return &privateSwitchResult{zero: zero, restore: fl.optBindFunc(e.Pos(), &binding, body), local: fl.cswName("switchResult")}
+}
+
 func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 	if isTryInit(e) {
 		base.Fatalf("logos: switch expression at %s reached lowering with a try init", e.Pos().String())
@@ -78,8 +153,13 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 		base.Fatalf("logos: switch expression at %s has no checked type", pos.String())
 	}
 	resultType, text, ok := fl.spellLoweredBoth(typ, pos)
+	var private *privateSwitchResult
 	if !ok {
-		base.Fatalf("logos: switch expression at %s has type %s that cannot be spelled in this file", pos.String(), typ)
+		private = fl.privateSwitchResult(e, typ)
+		if private == nil {
+			return e
+		}
+		resultType, text = at(&syntax.InterfaceType{}, pos), "interface{}"
 	}
 
 	closure := fl.newGroupClosure(e)
@@ -99,10 +179,15 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 		if first == nil {
 			first = &results[i]
 		}
-		ret := at(&syntax.ReturnStmt{Results: arm.Body}, arm.Arrow)
-		results[i].prefix = closure.prefix(ret)
-		fl.recordArmResult(ret, typ)
-		var result syntax.Stmt = ret
+		var result syntax.Stmt
+		if private != nil {
+			result = assignOf(arm.Arrow, []syntax.Expr{nameOf(arm.Arrow, private.local)}, []syntax.Expr{arm.Body})
+		} else {
+			ret := at(&syntax.ReturnStmt{Results: arm.Body}, arm.Arrow)
+			fl.recordArmResult(ret, typ)
+			result = ret
+		}
+		results[i].prefix = closure.prefix(result)
 		if b := results[i].bind; b != nil {
 			result = blockOf(arm.Arrow, append(b.stmts(arm.Arrow), result))
 		}
@@ -123,9 +208,18 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 	body := []syntax.Stmt{sw}
 	unreachable := fmt.Sprintf("%q", fmt.Sprintf("logos: switch expression at %s:%d matched no arm", fl.baseName, pos.Line()))
 	if !hasDefaultArm(e) {
-		body = append(body, exprStmtOf(e.Rbrace, callOf(e.Rbrace, nameOf(e.Rbrace, "panic"), []syntax.Expr{
+		fail := exprStmtOf(e.Rbrace, callOf(e.Rbrace, nameOf(e.Rbrace, "panic"), []syntax.Expr{
 			litOf(e.Rbrace, unreachable, syntax.StringLit),
-		})))
+		}))
+		if private != nil {
+			sw.Body = append(sw.Body, at(&syntax.CaseClause{Body: []syntax.Stmt{fail}, Colon: e.Rbrace}, e.Rbrace))
+		} else {
+			body = append(body, fail)
+		}
+	}
+	if private != nil {
+		init := defineOf(pos, []syntax.Expr{nameOf(pos, private.local)}, []syntax.Expr{private.zero})
+		body = []syntax.Stmt{init, sw, returnOf(e.Rbrace, []syntax.Expr{nameOf(e.Rbrace, private.local)})}
 	}
 
 	signature := at(&syntax.FuncType{
@@ -134,10 +228,20 @@ func (fl *fileLower) lowerSwitchExpr(e *syntax.SwitchExpr) syntax.Expr {
 	}, pos)
 	lit := at(&syntax.FuncLit{Type: signature, Body: at(&syntax.BlockStmt{List: body, Rbrace: e.Rbrace}, pos)}, pos)
 
-	fl.spliceSwitchExpr(e, switchExprText{text: text, unreachable: unreachable, results: results, closure: closure, wrap: wrap})
+	fl.spliceSwitchExpr(e, switchExprText{text: text, unreachable: unreachable, results: results, closure: closure, wrap: wrap, private: private})
 	call := callOf(pos, lit, nil)
+	r := span{start: fl.off(e.Pos()), end: fl.off(e.Rbrace) + 1}
+	closure.bind(call, r, wrap)
+	if private != nil {
+		if closure != nil {
+			fl.addFirst(r.start, renderExpr(private.restore)+"("+renderExpr(private.zero)+", ")
+			fl.addAfterExpression(r.end, ")")
+		}
+		call = callOf(pos, private.restore, []syntax.Expr{private.zero, call})
+		fl.rememberSwitchZero(call, private.zero)
+	}
 	fl.carryType(call, e)
-	closure.bind(call, span{start: fl.off(e.Pos()), end: fl.off(e.Rbrace) + 1}, wrap)
+	fl.wrapSpan[call] = r
 	return call
 }
 
@@ -156,15 +260,25 @@ type switchExprText struct {
 	results     []siteResult
 	closure     *groupClosure
 	wrap        int
+	private     *privateSwitchResult
 }
 
 func (fl *fileLower) spliceSwitchExpr(e *syntax.SwitchExpr, output switchExprText) {
 	text, results, closure := output.text, output.results, output.closure
 	head := fl.off(e.Pos())
+	init, store := "", "return "
+	prefix, suffix := "", ""
+	if p := output.private; p != nil {
+		zero := renderExpr(p.zero)
+		init = p.local + " := " + zero + "; "
+		store = p.local + " = "
+		prefix = renderExpr(p.restore) + "(" + zero + ", "
+		suffix = ")"
+	}
 	if closure == nil {
-		fl.add(head, head+len("switch"), "func() "+text+" { switch")
+		fl.add(head, head+len("switch"), prefix+"func() "+text+" { "+init+"switch")
 	} else {
-		fl.addOwned(output.wrap, head, head, closure.head("func() "+text, []string{text})+" { "+closure.prefix(nil))
+		fl.addOwned(output.wrap, head, head, closure.head("func() "+text, []string{text})+" { "+init+closure.prefix(nil))
 	}
 	lastBindingEnd := ""
 	for i, arm := range e.Arms {
@@ -185,11 +299,12 @@ func (fl *fileLower) spliceSwitchExpr(e *syntax.SwitchExpr, output switchExprTex
 			open += b.open() + " "
 		}
 		if bytes.IndexByte(fl.src[after:result], '\n') >= 0 {
-			fl.add(arrow, result, open+results[i].prefix+"return ")
+			fl.add(arrow, after, open)
+			fl.addFirst(result, results[i].prefix+store)
 		} else {
-			fl.add(arrow, after, open+results[i].prefix+"return")
+			fl.add(arrow, after, open+results[i].prefix+store)
 		}
-		if closure != nil {
+		if closure != nil && output.private == nil {
 			closure.armEnd(fl.exprEndNested(result))
 		}
 		if b == nil {
@@ -202,8 +317,11 @@ func (fl *fileLower) spliceSwitchExpr(e *syntax.SwitchExpr, output switchExprTex
 		}
 	}
 	brace := fl.off(e.Rbrace)
+	if output.private != nil && !hasDefaultArm(e) {
+		lastBindingEnd += "; default: panic(" + output.unreachable + ")"
+	}
 	if closure == nil {
-		fl.add(brace, brace+1, lastBindingEnd+"}"+output.afterSwitch(e))
+		fl.add(brace, brace+1, lastBindingEnd+"}"+output.afterSwitch(e)+suffix)
 		return
 	}
 	fl.addAfterExpression(brace, lastBindingEnd)
@@ -211,6 +329,9 @@ func (fl *fileLower) spliceSwitchExpr(e *syntax.SwitchExpr, output switchExprTex
 }
 
 func (output switchExprText) afterSwitch(e *syntax.SwitchExpr) string {
+	if p := output.private; p != nil {
+		return "; return " + p.local + output.closure.success() + " }()"
+	}
 	if hasDefaultArm(e) {
 		return " }()"
 	}
@@ -218,15 +339,15 @@ func (output switchExprText) afterSwitch(e *syntax.SwitchExpr) string {
 }
 
 func firstTokenStart(src []byte, from int) int {
-	start := len(src)
-	scanSegment(src, from, len(src), func(t tok) bool {
-		if t.comment || t.auto {
-			return true
+	s := closeScanner{src: src, i: from}
+	for s.i < len(src) {
+		if isSpace(src[s.i]) {
+			s.i++
+		} else if !s.skipComment() {
+			break
 		}
-		start = t.start
-		return false
-	})
-	return start
+	}
+	return s.i
 }
 
 func (fl *fileLower) importNames() map[*types2.Package]string {
@@ -385,6 +506,13 @@ func (fl *fileLower) flushTypeImports() {
 	for _, r := range fl.regions {
 		for _, sp := range r.splices {
 			if len(sp.text) > 0 {
+				ejectTexts = append(ejectTexts, sp.text)
+			}
+		}
+	}
+	for _, m := range fl.moves {
+		for _, sp := range m.inner {
+			if sp.text != "" {
 				ejectTexts = append(ejectTexts, sp.text)
 			}
 		}

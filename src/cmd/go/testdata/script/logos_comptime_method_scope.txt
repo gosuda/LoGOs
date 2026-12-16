@@ -1,0 +1,331 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env WANT=$PWD/want
+
+# A tuple argument belongs to the expression that consumes it. Only the
+# absent key calls pair, and each lambda call uses its own argument.
+cd w
+logos run ./fallback
+cmp stderr $WANT/fallback
+cmp stdout $WANT/empty
+cp stderr $WORK/fallback.txt
+logos run ./lambda
+cmp stderr $WANT/lambda
+cmp stdout $WANT/empty
+cp stderr $WORK/lambda.txt
+
+# A forward goto may skip the defer and its operands. No new variable
+# may come into scope at the target.
+logos run ./jump
+cmp stderr $WANT/jump
+cmp stdout $WANT/empty
+cp stderr $WORK/jump.txt
+
+# The group captures Show's value receiver before pair mutates the box.
+# A nested multi-result method supplies both arguments to Report.
+logos run ./changed-receiver
+cmp stderr $WANT/changed-receiver
+cmp stdout $WANT/empty
+cp stderr $WORK/changed-receiver.txt
+logos run ./nested-tuple
+cmp stderr $WANT/nested-tuple
+cmp stdout $WANT/empty
+cp stderr $WORK/nested-tuple.txt
+
+# A method can name its receiver and arguments independently, even
+# though the specialized function has a single parameter list.
+logos run ./parameters
+cmp stderr $WANT/parameters
+cmp stdout $WANT/empty
+
+# Removing a generic declaration must leave its neighbors and comments intact.
+logos run ./separators
+cmp stderr $WANT/separators
+cmp stdout $WANT/empty
+
+# Run the ejected programs with upstream Go, not the fork's Go driver.
+logos eject -o $WORK/out
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run ./fallback
+cmp stderr $WORK/fallback.txt
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./lambda
+cmp stderr $WORK/lambda.txt
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./jump
+cmp stderr $WORK/jump.txt
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./changed-receiver
+cmp stderr $WORK/changed-receiver.txt
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./nested-tuple
+cmp stderr $WORK/nested-tuple.txt
+cmp stdout $WANT/empty
+exec env -u GOROOT $UPROOT1273/bin/go run ./parameters
+cmp stderr $WANT/parameters
+cmp stdout $WANT/empty
+grep '/\* Base price excludes tax\. \*/' separators/main.go
+exec env -u GOROOT $UPROOT1273/bin/go run ./separators
+cmp stderr $WANT/separators
+cmp stdout $WANT/empty
+
+-- w/go.mod --
+module example.com/methodscope
+
+go 1.27
+
+-- w/fallback/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() {
+		return 42
+	}
+	return int(n) + a + b
+}
+
+func pair() (int, int) {
+	println("evaluated")
+	return 3, 4
+}
+
+func f(m map[int]int, n N) int {
+	return m[0] ?? n.Sum[int](pair())
+}
+
+func main() {
+	println(f(map[int]int{0: 17}, N(6)))
+	println(f(map[int]int{}, N(6)))
+}
+
+-- w/lambda/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Sum[T any](a, b int) int {
+	const if comptime.IsStruct[T]() {
+		return 42
+	}
+	return int(n) + a + b
+}
+
+func pair(x int) (int, int) { return x, x }
+
+func f(n N) {
+	var g func(int) int = x => n.Sum[int](pair(x))
+	println(g(3))
+	println(g(5))
+}
+
+func main() { f(N(6)) }
+
+-- w/jump/main.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Report[T any](a, b int) {
+	const if comptime.IsStruct[T]() {
+		println(n, a, b)
+	}
+}
+
+var calls int
+
+func pair() (int, int) {
+	calls++
+	return 3, 4
+}
+
+func f(n N, skip bool) {
+	if skip {
+		goto done
+	}
+	defer n.Report[struct{}](pair())
+done:
+	return
+}
+
+func main() {
+	f(N(5), true)
+	if calls != 0 {
+		panic("evaluated skipped defer")
+	}
+	f(N(6), false)
+	if calls != 1 {
+		panic("expected one pair")
+	}
+}
+
+-- w/changed-receiver/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type Box[T any] struct{ V int }
+
+func (b Box[T]) Show(v int) {
+	const if comptime.IsStruct[T]() {
+		println(b.V, v)
+	}
+}
+
+func (b Box[T]) Sum(x, y int) int {
+	const if comptime.IsStruct[T]() {
+		return x + y
+	}
+	return -1
+}
+
+func pair(b *Box[struct{}]) (int, int) {
+	b.V = 9
+	return 3, 4
+}
+
+func run(ctx context.Context) error {
+	b := Box[struct{}]{V: 1}
+	go group (ctx) {
+		go b.Show(b.Sum(pair(&b)))
+	}
+	return nil
+}
+
+func main() {
+	if err := run(context.Background()); err != nil {
+		panic(err)
+	}
+}
+
+-- w/nested-tuple/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+)
+
+type N int
+
+func (n N) Pair[T any](x, y int) (int, int) {
+	const if comptime.IsStruct[T]() {
+		return x + int(n), y
+	}
+	return 0, 0
+}
+
+func (n N) Report[T any](x, y int) {
+	const if comptime.IsStruct[T]() {
+		println(n, x, y)
+	}
+}
+
+func pair() (int, int) { return 3, 4 }
+
+func run(ctx context.Context) error {
+	n := N(6)
+	go group (ctx) {
+		go n.Report[struct{}](n.Pair[struct{}](pair()))
+	}
+	return nil
+}
+
+func main() {
+	if err := run(context.Background()); err != nil {
+		panic(err)
+	}
+}
+
+-- w/parameters/main.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{ V int }
+
+func (Box[T]) Echo(x T) T {
+	const if comptime.IsStruct[T]() {
+		panic("unexpected struct")
+	}
+	return x
+}
+
+func (b Box[T]) Scale(T, int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return 3 * b.V
+}
+
+func (Box[T]) Count(first T, rest ...T) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return 1 + len(rest)
+}
+
+func main() {
+	b := Box[string]{V: 7}
+	println(b.Echo("named"), b.Scale("ignored", 4), b.Count("a", "b", "c"))
+}
+
+-- w/separators/main.lgo --
+package main
+
+import "comptime"
+
+func discount[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return 3
+	}
+	return 0
+}; func tax[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return 5
+	}
+	return 2
+} /* Base price excludes tax. */; var price = 17
+
+func main() {
+	println(price, discount[struct{}](), tax[int](), shipping[struct{}]())
+}
+
+func shipping[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return 7
+	}
+	return 0
+};
+
+-- want/empty --
+-- want/fallback --
+17
+evaluated
+13
+-- want/lambda --
+12
+16
+-- want/jump --
+6 3 4
+-- want/changed-receiver --
+1 7
+-- want/nested-tuple --
+6 9 4
+-- want/parameters --
+named 21 3
+-- want/separators --
+17 3 2 7

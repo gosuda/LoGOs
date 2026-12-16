@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"os"
@@ -329,6 +330,131 @@ func TestEmitOwnedCollisions(t *testing.T) {
 			t.Fatalf("emit rejected a legal external-test declaration: %v", err)
 		}
 	})
+}
+
+func TestEmitOwnedConditionalCollisions(t *testing.T) {
+	const off = "!(feature || fallback)"
+	for _, tc := range []struct {
+		name      string
+		generated bool
+		otherCond string
+		laterCond string
+		conflict  string
+	}{
+		{"source disjoint", false, off, "", ""},
+		{"generated disjoint", true, off, "", ""},
+		{"source overlap", false, "!feature", "", "a.go"},
+		{"later source overlap", false, off, "fallback", "b.go"},
+		{"generated overlap", true, "!feature", "", "Clashing"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir, staging, out := t.TempDir(), t.TempDir(), t.TempDir()
+			owner := ownedTestMainPackage(modDir, "example.com/mod/sub", "sub")
+			dir := filepath.Join(out, "sub")
+			write := func(file, cond, body string) {
+				t.Helper()
+				owner.GoFiles = append(owner.GoFiles, file)
+				ownedTestWriteBoth(t, owner.Dir, dir, file, "//go:build "+cond+"\n\npackage sub\n"+body)
+			}
+			request := func(file, body string) logosowned.Request {
+				t.Helper()
+				return ownedTestRequest(t, owner.ImportPath, owner.Name, "package sub\n"+body,
+					[]logosowned.Declaration{{Owner: owner.ImportPath, File: file}})
+			}
+			write("key.go", "feature || fallback", "type Key int\n")
+			reqs := []logosowned.Request{request("key.go", "func Clashing() int { return 1 }\n")}
+			const other = "func Clashing() int { return 2 }\n"
+			if tc.generated {
+				write("a.go", tc.otherCond, "type Other int\n")
+				reqs = append(reqs, request("a.go", other))
+			} else {
+				write("a.go", tc.otherCond, other)
+				if tc.laterCond != "" {
+					write("b.go", tc.laterCond, "func Clashing() int { return 3 }\n")
+				}
+			}
+			writeOwnedSidecar(t, staging, owner.ImportPath, reqs...)
+			_, err := emitOwnedHelpers(t.Context(), ownedTestPlan(modDir, owner), staging, out, map[string]string{})
+			if tc.conflict != "" {
+				if err == nil || !strings.Contains(err.Error(), "Clashing") || !strings.Contains(err.Error(), tc.conflict) {
+					t.Fatalf("want Clashing conflict involving %s, got %v", tc.conflict, err)
+				}
+				if files, err := filepath.Glob(filepath.Join(dir, "logos_owned_*.go")); err != nil || len(files) != 0 {
+					t.Fatalf("helpers after conflict: %v, err: %v", files, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			tags := []string{"feature", "fallback"}
+			assertOwnedHelperCondTable(t, dir, "return 1", tags, func(m map[string]bool) bool {
+				return m["feature"] || m["fallback"]
+			})
+			if tc.generated {
+				assertOwnedHelperCondTable(t, dir, "return 2", tags, func(m map[string]bool) bool {
+					return !m["feature"] && !m["fallback"]
+				})
+			}
+		})
+	}
+}
+
+func TestEmitOwnedFilenameConditions(t *testing.T) {
+	ctxt := build.Default
+	ctxt.GOOS, ctxt.GOARCH, ctxt.BuildTags = "windows", "amd64", nil
+	for _, name := range []string{
+		"a.go", "a.extra_linux.go", "a_linux.extra.go", "a_linux.go",
+		"a.extra_arm64.go", "a_arm64.go", "a_windows_amd64.go", "a_linux_arm64_test.go",
+	} {
+		t.Run(name, func(t *testing.T) {
+			mod, staging, out := t.TempDir(), t.TempDir(), t.TempDir()
+			owner := ownedTestMainPackage(mod, "example.com/mod/sub", "sub")
+			dir := filepath.Join(out, "sub")
+			ownedTestWriteBoth(t, owner.Dir, dir, "key.go", "//go:build !linux && !arm64\n\npackage sub\ntype Key int\n")
+			ownedTestWriteBoth(t, owner.Dir, dir, name, "package sub\nfunc Clashing() int { return 2 }\n")
+			if active, err := ctxt.MatchFile(owner.Dir, "key.go"); err != nil || !active {
+				t.Fatalf("key.go selected=%v, err=%v", active, err)
+			}
+			owner.GoFiles = []string{"key.go"}
+			selected, err := ctxt.MatchFile(owner.Dir, name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selected {
+				owner.GoFiles = append(owner.GoFiles, name)
+			}
+			req := ownedTestRequest(t, owner.ImportPath, owner.Name, "package sub\nfunc Clashing() int { return 1 }\n",
+				[]logosowned.Declaration{{Owner: owner.ImportPath, File: "key.go"}})
+			writeOwnedSidecar(t, staging, owner.ImportPath, req)
+			_, emitErr := emitOwnedHelpers(t.Context(), ownedTestPlan(mod, owner), staging, out, map[string]string{})
+			files, err := filepath.Glob(filepath.Join(dir, "logos_owned_*.go"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if selected {
+				if emitErr == nil || !strings.Contains(emitErr.Error(), "Clashing") || !strings.Contains(emitErr.Error(), name) || len(files) != 0 {
+					t.Fatalf("want Clashing conflict before emission, got %v, helpers=%v", emitErr, files)
+				}
+				return
+			}
+			if emitErr != nil || len(files) != 1 {
+				t.Fatalf("want one helper for disjoint declarations, got %v, helpers=%v", emitErr, files)
+			}
+			other := ctxt
+			other.GOOS, other.GOARCH = "linux", "arm64"
+			for _, profile := range []build.Context{ctxt, other} {
+				source, err := profile.MatchFile(dir, name)
+				if err != nil {
+					t.Fatal(err)
+				}
+				helper, err := profile.MatchFile(dir, filepath.Base(files[0]))
+				if err != nil || source != (profile.GOOS == "linux") || source == helper {
+					t.Fatalf("%s/%s: source=%v, helper=%v, err=%v", profile.GOOS, profile.GOARCH, source, helper, err)
+				}
+			}
+		})
+	}
 }
 
 func TestEmitOwnedRejectsStdlib(t *testing.T) {

@@ -1,0 +1,753 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+
+# SPEC 2.5: the value reaching each assertion is Plain, not a post
+# assignment, an overwritten value or a different binding. The direct
+# call and two present optional calls must account for all three Gets.
+cd w
+logos run .
+cmp stdout ../want.txt
+logos eject -o $WORK/out
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stdout $ROOT/want.txt
+cd $ROOT/w
+
+# A nonempty slice of runtime length reaches the write before the assertion.
+cp ../slice-range.lgo main.lgo
+logos run .
+cmp stderr ../seven.txt
+logos eject -o $WORK/slice-range-out
+cd $WORK/slice-range-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/seven.txt
+cd $ROOT/w
+
+# Both early returns leave Plain in the captured variable on the error path.
+cp ../immediate-explicit.lgo main.lgo
+logos run .
+cmp stderr ../seven.txt
+logos eject -o $WORK/immediate-explicit-out
+cd $WORK/immediate-explicit-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/seven.txt
+cd $ROOT/w
+
+cp ../immediate-try.lgo main.lgo
+logos run .
+cmp stderr ../seven.txt
+logos eject -o $WORK/immediate-try-out
+cd $WORK/immediate-try-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/seven.txt
+cd $ROOT/w
+
+# A present receiver can fail before the Box write in either form.
+cp ../optional-try-present.lgo main.lgo
+logos run .
+cmp stderr ../optional-try-want.txt
+logos eject -o $WORK/optional-try-present-out
+cd $WORK/optional-try-present-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/optional-try-want.txt
+cd $ROOT/w
+
+# A skipped call clears a present option. The Box write cannot run.
+cp ../optional-try-assign.lgo main.lgo
+logos run .
+cmp stderr ../seven.txt
+logos eject -o $WORK/optional-try-assign-out
+cd $WORK/optional-try-assign-out
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/seven.txt
+cd $ROOT/w
+
+# Keep one invalid source in the module at a time. Clear stderr with echo
+# before each refusal so a failure to start cannot reuse a prior diagnostic.
+# The post runs after the body, and the other branch never reaches the use.
+cp ../reversed-post.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/reversed-post-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../branch.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/branch-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# A write in this iteration dominates the assertion even for an outer x.
+cp ../body-write.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/body-write-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# A const-dead address use, an identity conversion and a local copy all
+# leave the same Box behind any as in the unmodified control.
+cp ../dead-arm.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/dead-arm-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../same-value.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/same-value-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../copy-ok.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/copy-ok-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../no-write.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/no-write-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../false-switch.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/false-switch-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/false-switch-out
+
+cp ../empty-range.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/empty-range-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/empty-range-out
+
+# Neither spelling of the empty array can reach the write of Plain.
+cp ../zero-array-concrete.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/zero-array-concrete-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/zero-array-concrete-out
+
+cp ../zero-array-constraint.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/zero-array-constraint-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/zero-array-constraint-out
+
+cp ../called-literal.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/called-literal-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/called-literal-out
+
+cp ../dead-range.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/dead-range-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/dead-range-out
+
+# Absent receivers yield a nil error. Neither ? can skip the Box write.
+cp ../optional-try-skip.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/optional-try-skip-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/optional-try-skip-out
+
+cp ../optional-try-rhs.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/optional-try-rhs-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/optional-try-rhs-out
+
+# The skipped result is as absent as a zero option. Neither guard can return.
+cp ../skip-control.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/skip-control-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/skip-control-out
+
+cp ../skip-guard.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/skip-guard-out
+stderr '\[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+! exists $WORK/skip-guard-out
+
+# Field B is termination-dead, not const-dead. Inference must still
+# reject passing Pick as a function instead of calling it directly.
+rm flow.lgo
+cp ../terminating-iteration.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/terminating-iteration-out
+stderr '\[comptime::method_value\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+# An optional method call forwards T. An importable package cannot export
+# that forwarder, and a recursive call with the same T forms a cycle.
+cp ../optional-export.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::exported_forwarder\].*\bUse\b.*\bT\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/optional-export-out
+stderr '\[comptime::exported_forwarder\].*\bUse\b.*\bT\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../optional-recurse.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::circular_instantiation\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/optional-recurse-out
+stderr '\[comptime::circular_instantiation\]'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+-- want.txt --
+7 7 7 7
+v=2
+2 0 1
+3
+11 -1
+7 7 7
+7
+-- w/go.mod --
+module example.com/methodflow
+
+go 1.27
+-- w/flow.lgo --
+package main
+
+import "comptime"
+
+type I interface{ M() int }
+type Box[T any] struct{}
+
+func (Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+-- w/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+func firstIteration() int {
+	for x := any(Plain{}); ; x = any(Box[int]{}) {
+		return x.(I).M()
+	}
+}
+
+func plain() int {
+	x := any(Plain{})
+	return x.(I).M()
+}
+
+func fresh() int {
+	x := any(Box[int]{})
+	x = any(Plain{})
+	return x.(I).M()
+}
+
+func shadow() int {
+	x := any(Plain{})
+	{
+		x := any(Box[int]{})
+		_ = x
+	}
+	return x.(I).M()
+}
+
+var gets int
+
+func (b Box[T]) Get() int {
+	gets++
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func relay[T any](b Box[T]) string {
+	n := b.Get()
+	return $"v={n}"
+}
+
+func optional[T any](b Box[T]?) int { return b?.Get() ?? 0 }
+
+// Calling a function field with the same name is ordinary runtime
+// recursion, not a circular instantiation of a comptime forwarder.
+type Reader[T any] struct{ Get func() int }
+
+func fromField[T any](b Reader[T]?, again bool) int {
+	if again { return fromField[T](b, false) }
+	return b?.Get() ?? -1
+}
+
+func reachable() {
+	x := any(Plain{})
+Outer:
+	for {
+		switch true {
+		case false:
+			x = any(Box[int]{})
+			break Outer
+		}
+		break
+	}
+	a := x.(I).M()
+	for range 0 { x = any(Box[int]{}); break }
+	b := x.(I).M()
+	x = any(Box[int]{})
+	_ = func() { _ = x.(I) }
+	defer func() { fmt.Println(x.(I).M()) }()
+	func() { x = any(Plain{}); return }()
+	fmt.Println(a, b, x.(I).M())
+}
+
+func main() {
+	fmt.Println(firstIteration(), plain(), fresh(), shadow())
+	fmt.Println(relay(Box[int]{}))
+	fmt.Println(optional[int](Box[int]{}), optional[int](nil), optional[Plain](Box[Plain]{}))
+	fmt.Println(gets)
+	r := Reader[int]{Get: func() int { return 11 }}
+	fmt.Println(fromField[int](r, true), fromField[int](nil, true))
+	reachable()
+}
+-- false-switch.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+Outer:
+	for {
+		switch true {
+		case false:
+			x = any(Plain{})
+			break Outer
+		}
+		break
+	}
+	_ = x.(I)
+}
+-- empty-range.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	for range 0 { x = any(Plain{}); break }
+	_ = x.(I)
+}
+-- zero-array-concrete.lgo --
+package main
+
+func f(a [0]int) {
+	x := any(Box[int]{})
+	for range a { x = any(Plain{}); break }
+	_ = x.(I)
+}
+
+func main() { f([0]int{}) }
+-- zero-array-constraint.lgo --
+package main
+
+func f[A ~[0]int](a A) {
+	x := any(Box[int]{})
+	for range a { x = any(Plain{}); break }
+	_ = x.(I)
+}
+
+func main() { f([0]int{}) }
+-- seven.txt --
+7
+-- slice-range.lgo --
+package main
+
+func f[A ~[]int](a A) {
+	if len(a) == 0 { return }
+	x := any(Box[int]{})
+	for range a { x = any(Plain{}); break }
+	println(x.(I).M())
+}
+
+func main() { f([]int{1}) }
+-- immediate-explicit.lgo --
+package main
+
+import "errors"
+
+func fail() error { return errors.New("stop") }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		if e := fail(); e != nil { return e }
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { println(x.(I).M()) }
+}
+-- immediate-try.lgo --
+package main
+
+import "errors"
+
+func fail() error { return errors.New("stop") }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		fail()?
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { println(x.(I).M()) }
+}
+-- optional-try-want.txt --
+close 7
+number 7
+-- optional-try-present.lgo --
+package main
+
+import "errors"
+
+func (*Plain) Close() error { return errors.New("close") }
+func (*Plain) Number() (int, error) { return 0, errors.New("number") }
+
+func check(p *Plain?) {
+	x := any(Plain{})
+	err := func() error {
+		p?.Close()?
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { println(err.Error(), x.(I).M()) }
+
+	y := any(Plain{})
+	err = func() error {
+		_ = p?.Number()?
+		y = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { println(err.Error(), y.(I).M()) }
+}
+
+func main() { check(&Plain{}) }
+-- optional-try-skip.lgo --
+package main
+
+func (*Plain) Close() error { return nil }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		var p *Plain?
+		p?.Close()?
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { panic(err) }
+	_ = x.(I)
+}
+-- optional-try-rhs.lgo --
+package main
+
+func (*Plain) Number() (int, error) { return 1, nil }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		var p *Plain?
+		_ = p?.Number()?
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { panic(err) }
+	_ = x.(I)
+}
+-- skip-control.lgo --
+package main
+
+func (*Plain) Number() (int, error) { return 1, nil }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		var p *Plain?
+		_ = p?.Number()?
+		var n int?
+		if n != nil { return nil }
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { panic(err) }
+	_ = x.(I)
+}
+-- skip-guard.lgo --
+package main
+
+func (*Plain) Number() (int, error) { return 1, nil }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		var p *Plain?
+		n := p?.Number()?
+		if n != nil { return nil }
+		x = any(Box[int]{})
+		return nil
+	}()
+	if err != nil { panic(err) }
+	_ = x.(I)
+}
+-- optional-try-assign.lgo --
+package main
+
+func (*Plain) Number() (int, error) { return 1, nil }
+
+func main() {
+	x := any(Plain{})
+	err := func() error {
+		var p *Plain?
+		var n int? = 1
+		n = p?.Number()?
+		if n != nil { x = any(Box[int]{}) }
+		return nil
+	}()
+	if err != nil { panic(err) }
+	println(x.(I).M())
+}
+-- called-literal.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	func() { _, ok := x.(I); println(ok) }()
+}
+-- dead-range.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	for range 0 { _ = x.(I) }
+}
+-- reversed-post.lgo --
+package main
+
+func f() int {
+	for x := any(Box[int]{}); ; x = any(Plain{}) {
+		return x.(I).M()
+	}
+}
+
+func main() { println(f()) }
+-- branch.lgo --
+package main
+
+func f(b bool) int {
+	x := any(Box[int]{})
+	if b {
+		x = any(Plain{})
+		return 7
+	} else {
+		return x.(I).M()
+	}
+}
+
+func main() { println(f(false)) }
+-- body-write.lgo --
+package main
+
+func f() int {
+	var x any
+	for {
+		x = any(Box[int]{})
+		return x.(I).M()
+	}
+}
+
+func main() { println(f()) }
+-- dead-arm.lgo --
+package main
+
+func f() int {
+	x := any(Box[int]{})
+	const if false { _ = &x }
+	return x.(I).M()
+}
+
+func main() { println(f()) }
+-- same-value.lgo --
+package main
+
+func f() int {
+	x := any(Box[int]{})
+	x = any(x)
+	return x.(I).M()
+}
+
+func main() { println(f()) }
+-- copy-ok.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{})
+	y := any(x)
+	if m, ok := y.(I); ok {
+		println(m.M())
+	}
+}
+-- no-write.lgo --
+package main
+
+func f() int {
+	x := any(Box[int]{})
+	return x.(I).M()
+}
+
+func main() { println(f()) }
+-- terminating-iteration.lgo --
+package main
+
+import "comptime"
+
+type N int
+
+func (n N) Pick[T any](v T) int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func take(g func(int) int) int { return g(0) }
+
+type Fields struct{ A, B int }
+
+func main() {
+	const for _, f := range comptime.Fields[Fields]() {
+		const if f.Name == "B" { println(take(N(0).Pick)) }
+		return
+	}
+}
+-- optional-export.lgo --
+package example
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func Use[T any](b Box[T]?) int { return b?.Get() ?? 0 }
+-- optional-recurse.lgo --
+package main
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (b Box[T]) Get() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func relay[T any](b Box[T]?, again bool) int {
+	if again { return relay[T](b, false) }
+	return b?.Get() ?? 0
+}
+
+func main() { println(relay[int](Box[int]{}, true)) }

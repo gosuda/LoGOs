@@ -1,0 +1,172 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env ROOT=$PWD
+
+# SPEC 2.5: boxing Box must preserve Read without linking a wrapper for M.
+# Only Plain reaches the calls through I: one Box assignment returns early,
+# the other shadows x, and both swap operands use their old values.
+cd w
+logos run .
+cmp stderr $ROOT/want
+cmp stdout $ROOT/empty
+logos eject -o $WORK/out
+cd $WORK/out
+exists $UPROOT1273/bin/go
+exec env -u GOROOT $UPROOT1273/bin/go version
+stdout '^go version go1\.27\.3 '
+exec env -u GOROOT $UPROOT1273/bin/go run .
+cmp stderr $ROOT/want
+cmp stdout $ROOT/empty
+
+# Reverse the inputs. Now the reboxed value reaching target.(I) is Box.
+cd $ROOT/w
+cp ../bad.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:9:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+echo
+! logos eject -o $WORK/bad-out
+stderr 'main\.lgo:9:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:|relocation target|undefined reference|link:'
+
+cp ../comma-ok.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:5:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/comma-ok-out
+stderr 'main\.lgo:5:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/comma-ok-out
+
+cp ../single.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:5:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/single-out
+stderr 'main\.lgo:5:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/single-out
+
+cp ../local.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr 'main\.lgo:6:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/local-out
+stderr 'main\.lgo:6:[0-9]+: \[comptime::method_value\].*\bM\b'
+! stderr 'internal compiler error|panic:|fatal error:'
+! exists $WORK/local-out
+
+-- empty --
+-- want --
+return true
+0
+shadow true
+7
+direct 13 12
+swap true false true
+dispatch 11 7
+has M false false true
+rebox true 11 false false
+-- w/go.mod --
+module example.com/methodboxing
+
+go 1.27
+-- w/box.lgo --
+package main
+
+import "comptime"
+
+type I interface{ M() int }
+type Reader interface{ Read() int }
+type Box[T any] struct{ V int }
+
+func (b Box[T]) M() int {
+	const if comptime.IsStruct[T]() { return b.V + 1 }
+	return b.V + 2
+}
+
+func (b Box[T]) Read() int { return b.V }
+
+type Plain struct{}
+
+func (Plain) M() int { return 7 }
+-- w/main.lgo --
+package main
+
+func shadow(stop bool) int {
+	x := any(Plain{})
+	if stop {
+		x = any(Box[int]{V: 3})
+		println("return", x == Box[int]{V: 3})
+		return 0
+	} else {
+		x := any(Box[int]{V: 4})
+		println("shadow", x == Box[int]{V: 4})
+	}
+	return x.(I).M()
+}
+
+// An ordinary consumer must not find a runtime M on Box or *Box.
+func hasM(v any) bool {
+	_, ok := v.(I)
+	return ok
+}
+
+func main() {
+	println(shadow(true))
+	println(shadow(false))
+	b := Box[int]{V: 11}
+	println("direct", b.M(), Box[Plain]{V: 11}.M())
+	source := any(Plain{})
+	first := source
+	second := first
+	target := any(b)
+	second, target = target, any(second)
+	println("swap", second == b, second == target, target == source)
+	println("dispatch", second.(Reader).Read(), target.(I).M())
+	println("has M", hasM(second), hasM(&b), hasM(target))
+	r, ok := second.(Reader)
+	missing, found := second.(interface{ Other() })
+	_, implements := missing.(I)
+	println("rebox", ok, r.Read(), found, implements)
+}
+-- comma-ok.lgo --
+package main
+
+func main() {
+	r, ok := any(Box[int]{V: 11}).(Reader)
+	if ok { println(r.(I).M()) }
+}
+-- single.lgo --
+package main
+
+func main() {
+	r := any(Box[int]{V: 11}).(Reader)
+	println(r.(I).M())
+}
+-- local.lgo --
+package main
+
+func main() {
+	x := any(Box[int]{V: 11})
+	var r, ok = x.(Reader)
+	if ok { println(r.(I).M()) }
+}
+-- bad.lgo --
+package main
+
+func main() {
+	source := any(Box[int]{V: 11})
+	first := source
+	second := first
+	target := any(Plain{})
+	second, target = target, any(second)
+	println(second == Plain{}, target.(I).M())
+}
