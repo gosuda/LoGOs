@@ -1,15 +1,24 @@
-name: Proposals
-description: New external API or other notable changes
-title: "proposal: import/path: proposal title"
-labels: ["Proposal"]
+name: LoGOs toolchain proposal
+description: Suggest a change to the SDK, tools, runtime, or libraries.
+title: "proposal: "
+labels: ["enhancement"]
 body:
-  - type: markdown
+  - type: textarea
+    id: problem
     attributes:
-      value: "Our proposal process is documented here: https://go.dev/s/proposal-process"
+      label: What are you trying to do?
+      description: Describe the current behavior and any workaround.
+    validations:
+      required: true
   - type: textarea
     id: proposal-details
     attributes:
-      label: "Proposal Details"
-      description: "Please provide the details of your proposal here."
+      label: What should change?
+      description: Show the proposed command or API and the result you expect.
     validations:
       required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: Compatibility and alternatives
+      description: How would this affect existing Go or LoGOs projects? What other approaches did you consider?

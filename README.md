@@ -1,21 +1,26 @@
 # LoGOs
 
-A drop-in Go compiler and toolchain with optional checked errors, nil-safe option types, closed unions, and one-command ejection to standard Go.
+A drop-in Go compiler with an optional language for checked errors, non-nil pointers, and closed unions.
 
-[![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
+[![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/gosuda/LoGOs)](https://github.com/gosuda/LoGOs/releases/latest) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
-LoGOs is a fork of the Go 1.27.5 toolchain that compiles standard `.go` packages and optional `.lgo` packages. Drop `bin/go` or `bin/logos` into an existing Go project with no syntax changes for stronger optimization, arena allocation, compiler lints, and dependency capability checks. Adopt `.lgo` one module at a time for checked errors, non-nil pointers, unions, and structured concurrency, and run `logos eject` whenever you want plain Go back.
+**[Download the SDK](https://github.com/gosuda/LoGOs/releases/latest)** · [Quick start](#quick-start) · [Language specification](logos-doc/SPEC.md) · [Ask a question](https://github.com/gosuda/LoGOs/discussions)
 
-- **Drop-in Go 1.27.5 compiler.** Built on Go 1.27.5 ([VERSION](VERSION)) and gated by upstream `run.bash`; plain `go` keeps Go semantics, `go version`, and `go help` text while backend, runtime, cgo, and tooling upgrades apply to `.go` packages.
-- **Better Go builds with zero syntax changes.** Standard `.go` modules get `-O=0` through `-O=3` and `-O=s`, `target_cpu`, goroutine-local arenas (`GOEXPERIMENT=logosarena`), SIMD loop vectorization (`GOEXPERIMENT=simd`), `zig cc` fallback, `logos lint`, `//logos:zeroalloc`, and `[capabilities]` audits.
-- **Optional .lgo safety checks.** `?`, `defer f()?`, and `errdefer` check error paths at compile time; `*T` is non-nil, `T?` supports `?.` and `??`, closed unions require exhaustive switches, and `go group` bounds and cancels child goroutines.
-- **Compile-time code generation.** `const if`, `const for`, `const switch`, `const` maps, and static JSON and binary marshalers resolve types during compilation without `reflect`.
-- **Standard Go escape hatch.** `logos eject -o DIR` writes gofmt-clean standard Go with source comments and runtime support packages preserved under `_logos_deps`.
+LoGOs is a fork of [Go 1.27.5](VERSION). The SDK includes both `go` and `logos`.
+
+- **Keep your Go code.** Run `go test -O=3 ./...` with the SDK's `go` command or `logos lint ./...` in an existing Go module. No source changes are required.
+- **Try LoGOs one module at a time.** Use `logos` to build `.lgo` modules alongside Go dependencies. Each module uses one language.
+- **Return to standard Go.** [Run `logos eject`](#eject-to-standard-go) to write a separate Go module without changing your source files.
+
+In a `.lgo` file, `?` returns the error if `strconv.Atoi` fails. Otherwise, `n` gets the parsed integer.
 
 ```go
 package main
 
-import ("fmt"; "strconv")
+import (
+	"fmt"
+	"strconv"
+)
 
 func double(s string) (int, error) {
 	n := strconv.Atoi(s)?
@@ -29,7 +34,37 @@ Contents: [Install](#install) | [Quick start](#quick-start) | [Features](#featur
 
 ## Install
 
-The repository ships a source build. Build it with Bash and an upstream Go 1.27.5 installation:
+### Prebuilt SDK
+
+[Download the latest SDK](https://github.com/gosuda/LoGOs/releases/latest) for your operating system and processor. Choose a `logos-` archive, not GitHub's **Source code** archive. You do not need an existing Go installation.
+
+| Platform | x86-64 (`amd64`) | ARM64 (`arm64`) |
+| --- | --- | --- |
+| Linux | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-amd64.tar.gz) | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-linux-arm64.tar.gz) |
+| macOS | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-amd64.tar.gz) | [v0.1.0 tar.gz](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-darwin-arm64.tar.gz) |
+| Windows | [v0.1.0 zip](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-amd64.zip) | [v0.1.0 zip](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/logos-0.1.0-windows-arm64.zip) |
+
+Verify the archive against `SHA256SUMS` from the same release before extracting it. The [v0.1.0 release notes](https://github.com/gosuda/LoGOs/releases/tag/v0.1.0) report a smoke test on Linux AMD64. The other builds were cross-compiled and inspected.
+
+**Linux AMD64:** run this in the directory containing the v0.1.0 archive and [SHA256SUMS](https://github.com/gosuda/LoGOs/releases/download/v0.1.0/SHA256SUMS). It installs into a new directory and changes `PATH` only for this shell.
+
+```sh
+archive=logos-0.1.0-linux-amd64.tar.gz
+sdk="$HOME/sdk/LoGOs-0.1.0"
+awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c - &&
+  mkdir -p "$HOME/sdk" &&
+  mkdir "$sdk" &&
+  tar -xzf "$archive" -C "$sdk" --strip-components=1 &&
+  unset GOROOT &&
+  export PATH="$sdk/bin:$PATH" GOTOOLCHAIN=local &&
+  logos version
+```
+
+On other platforms, extract the full archive into a new directory. Keep the SDK together and put its `bin` directory first on `PATH`. Unset any `GOROOT` pointing to another installation. Set `GOTOOLCHAIN=local` for this shell to keep `go` on the SDK toolchain. Run `logos version`, then continue to [Quick start](#quick-start).
+
+### Build from source
+
+To work on the toolchain or try changes since the latest release, use Git, Bash, and upstream Go 1.27.5:
 
 ```sh
 mkdir -p "$HOME/sdk"
@@ -48,13 +83,19 @@ logos version
 `logos version` reports the fork's Go baseline, for example `logos version go1.27.5 linux/amd64`.
 
 - CI bootstraps the fork with upstream Go 1.27.5.
-- If `go` is not on `PATH`, or `command -v go` finds an existing LoGOs build instead of upstream Go, set `GOROOT_BOOTSTRAP=/path/to/go` directly.
+- If `go` is missing from `PATH` or points to LoGOs, set `bootstrap_root` to the absolute path of your upstream Go installation instead of running the two discovery commands.
 - `./make.bash` installs `bin/go` and `bin/logos` inside the checkout. Export `GOROOT`, `PATH`, and `GOTOOLCHAIN=local` in each shell that uses them.
+
+<details>
+<summary>Install locations, module caches, and upgrades</summary>
+
 - `logos install` writes binaries into `GOBIN`, or into the `bin` directory of `logos env GOPATH`. That default `GOPATH` is `~/LoGOs` while plain `go` keeps `~/go`. Add `~/LoGOs/bin` to `PATH` to run installed tools, and note that an earlier `~/go/bin` entry on `PATH` shadows a same-named binary in `~/LoGOs/bin`.
 - `logos` shares Go's user env file, so a saved `GOPATH`, `GOMODCACHE`, or `GOBIN` applies to both commands. By default, `go mod download` and `logos mod download` fill separate caches; run `logos mod download` before offline builds. If `~/LoGOs` is the running toolchain root, `logos` sets no default `GOPATH`, matching Go's rule for `~/go`.
 - [README.go.md](README.go.md) is the retained upstream Go README; it does not document a LoGOs binary installer.
 
 > Upgrade note: an older checkout at `~/LoGOs` sits at the default `GOPATH` of a new toolchain installed elsewhere. `logos install` then writes to `~/LoGOs/bin`, and `logos mod download` and `logos clean -modcache` use `~/LoGOs/pkg/mod`. Move the old checkout out of `~/LoGOs`, or set `GOPATH` (or `GOBIN` and `GOMODCACHE`), before installing or cleaning.
+
+</details>
 
 ## Quick start
 
@@ -408,10 +449,16 @@ logos lint ./...
 
 `logos eject` converts every `.lgo` file into a `.go` file with comments preserved, copies LoGOs dependency modules under `_logos_deps`, and places the shared support module under `_logos_deps/rt` as `github.com/gosuda/loGos/rt`. The output builds with upstream Go 1.27.5 or newer.
 
+From the [quick start](#quick-start) module, write the result to a new directory:
+
 ```sh
-logos eject -o /tmp/logos-hello-go &&
-cd /tmp/logos-hello-go &&
-env -u GOROOT -u GOTOOLCHAIN "$upstream_go" run .
+output=$(mktemp -d) && logos eject -o "$output" && printf '%s\n' "$output"
+```
+
+In a shell with upstream Go on `PATH` and no LoGOs `GOROOT`, change to the printed directory and run:
+
+```sh
+go run .
 ```
 
 Output:
@@ -505,7 +552,7 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | `logos lint [build flags] [--pedantic] [--json-diagnostics] [packages]` | Run compiler lints and escape analysis without emitting binaries. |
 | `logos lsp` | Run the Language Server Protocol proxy over stdio through `gopls`. |
 | `logos next [--fix \| --ai-patch]` | Preview Go-to-LoGOs rewrites or emit migration tasks. |
-| `logos bug` | Open a LoGOs issue report prefilled with `logos version`. |
+| `logos bug` | Opens a report URL containing environment details. To share only selected diagnostics, use the [issue chooser](https://github.com/gosuda/LoGOs/issues/new/choose) instead. |
 
 Run `logos help <command>` for full flag details on any command.
 
@@ -550,7 +597,7 @@ See the full documentation in the repository:
 
 ## Development
 
-Build the toolchain with the commands in [Install](#install), then run focused checks from the repository root:
+Build the toolchain from a [source checkout](#build-from-source), then run focused checks from the repository root:
 
 ```sh
 export GOROOT="$PWD"
@@ -565,9 +612,7 @@ Run `(cd src && ./run.bash --no-rebuild)` for the full regression gate.
 
 ### Contributing
 
-Read [AGENTS.md](AGENTS.md) before opening a pull request. Add new language behavior with a failing test under `test/logos/` or `src/internal/types/testdata/logos/`, pass the focused suite, and keep plain `go` behavior compatible unless a documented exception applies. Format commit subjects with the Go convention `<area>: <lowercase summary>`.
-
-[CONTRIBUTING.md](CONTRIBUTING.md) is the inherited upstream Go contribution guide; the fork-specific workflow lives in [AGENTS.md](AGENTS.md).
+Read [Contributing to LoGOs](CONTRIBUTING.md) for the pull request workflow. [Report a bug](https://github.com/gosuda/LoGOs/issues/new/choose), [ask a question](https://github.com/gosuda/LoGOs/discussions), or [report a security issue privately](SECURITY.md).
 
 ## License
 
