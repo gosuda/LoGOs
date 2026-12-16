@@ -1,4 +1,4 @@
-# LoGOs
+# <a name="logos"></a>![LoGOs](logos-doc/readme-banner.webp)
 
 **A better Go compiler. A modern take on Go.**
 
@@ -628,5 +628,7 @@ Read [Contributing to LoGOs](CONTRIBUTING.md) for the pull request workflow. [Re
 ## License
 
 LoGOs additions and toolchain modifications use the BSD-3-Clause license, matching the standard Go source. See [LICENSE](LICENSE) for the full text.
+
+The banner adapts the Go gopher by [Renee French](https://reneefrench.blogspot.com/), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
 
 [![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)
