@@ -68,8 +68,10 @@ func BuildInit(ld *modload.Loader) {
 	if err := fsys.Init(); err != nil {
 		base.Fatal(err)
 	}
-	if from, replaced := fsys.DirContainsReplacement(cfg.GOMODCACHE); replaced {
-		base.Fatalf("go: overlay contains a replacement for %s. Files beneath GOMODCACHE (%s) must not be replaced.", from, cfg.GOMODCACHE)
+	if cfg.GOMODCACHE != "" {
+		if from, replaced := fsys.DirContainsReplacement(cfg.GOMODCACHE); replaced {
+			base.Fatalf("go: overlay contains a replacement for %s. Files beneath GOMODCACHE (%s) must not be replaced.", from, cfg.GOMODCACHE)
+		}
 	}
 
 	// Make sure -pkgdir is absolute, because we run commands

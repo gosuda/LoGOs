@@ -1,0 +1,58 @@
+# An overlay may change local files, but not the cache, its parents or its contents.
+env GOMODCACHE=$PWD${/}cache
+cd cache2
+! go build -overlay=overlay-beneath.json .
+stderr 'Files beneath GOMODCACHE'
+
+! go build -overlay=overlay-at.json .
+stderr 'Files beneath GOMODCACHE'
+
+! go build -overlay=overlay-above.json .
+stderr 'Files beneath GOMODCACHE'
+
+! go build -overlay=overlay-dotdot.json .
+stderr 'Files beneath GOMODCACHE'
+
+# The cleaned replacement path is in a sibling with the same name prefix.
+go run -overlay=overlay-sibling.json .
+stderr '^overlay$'
+! stderr '^disk$'
+
+# No cache directory means there is nothing to protect.
+env GOMODCACHE=
+env GOPATH=${:}$WORK/ignored
+go env GOMODCACHE
+cmp stdout $WORK/blank
+! stderr .
+
+go run -overlay=overlay.json .
+stderr '^overlay$'
+logos run -overlay=overlay.json .
+stderr '^overlay$'
+
+-- $WORK/blank --
+
+-- cache2/go.mod --
+module example.com/m
+
+go 1.27
+-- cache2/a.go --
+package main
+
+func main() { println("disk") }
+-- cache2/overlay.json --
+{"Replace":{"a.go":"replacement/a.go"}}
+-- cache2/overlay-beneath.json --
+{"Replace":{"../cache/a.go":"replacement/a.go"}}
+-- cache2/overlay-at.json --
+{"Replace":{"../cache":"replacement/a.go"}}
+-- cache2/overlay-above.json --
+{"Replace":{"..":"replacement/a.go"}}
+-- cache2/overlay-dotdot.json --
+{"Replace":{"../cache2/../cache/a.go":"replacement/a.go"}}
+-- cache2/overlay-sibling.json --
+{"Replace":{"../cache/../cache2/a.go":"replacement/a.go"}}
+-- cache2/replacement/a.go --
+package main
+
+func main() { println("overlay") }

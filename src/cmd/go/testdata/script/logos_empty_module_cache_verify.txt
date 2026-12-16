@@ -1,0 +1,126 @@
+# An unusable cache must report its own error even if the working directory
+# contains a file named hash. A missing ziphash requires a real cache path.
+
+[GOOS:windows] env USERPROFILE=$WORK/home
+[GOOS:plan9] env home=$WORK/home
+[!GOOS:windows] [!GOOS:plan9] env HOME=$WORK/home
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env GOMODCACHE=
+env GOPATH=${:}$WORK/ignored
+
+go env GOMODCACHE
+cmp stdout $WORK/blank
+! stderr .
+logos env GOMODCACHE
+cmp stdout $WORK/blank
+! stderr .
+cd m
+! go mod verify
+stderr '^example\.com/d v1\.0\.0: module cache not found: neither GOMODCACHE nor GOPATH is set$'
+! stderr 'missing ziphash'
+! logos mod verify
+stderr '^example\.com/d v1\.0\.0: module cache not found: neither GOMODCACHE nor GOPATH is set$'
+! stderr 'missing ziphash'
+
+env GOMODCACHE=relative
+! go mod verify
+stderr '^example\.com/d v1\.0\.0: GOMODCACHE entry is relative; must be absolute path: "relative"'
+! stderr 'missing ziphash'
+! logos mod verify
+stderr '^example\.com/d v1\.0\.0: GOMODCACHE entry is relative; must be absolute path: "relative"'
+! stderr 'missing ziphash'
+
+env GOMODCACHE=$WORK/file
+! go mod verify
+stderr '^example\.com/d v1\.0\.0: could not create module cache: .* is not a directory$'
+! stderr 'missing ziphash'
+! logos mod verify
+stderr '^example\.com/d v1\.0\.0: could not create module cache: .* is not a directory$'
+! stderr 'missing ziphash'
+
+# The same replaced dependency verifies once a cache is configured.
+env GOMODCACHE=$WORK/cache
+go mod verify
+stdout '^all modules verified$'
+logos mod verify
+stdout '^all modules verified$'
+
+# A module with no dependencies needs no cache.
+env GOMODCACHE=
+cd ../empty
+go mod verify
+stdout '^all modules verified$'
+logos mod verify
+stdout '^all modules verified$'
+
+# Configured but undownloaded: nothing to verify, and no zip is fetched.
+env GOPATH=$WORK/gopath
+env GOMODCACHE=$WORK/cache
+cd ../q
+go mod verify
+stdout '^all modules verified$'
+! exists $GOMODCACHE/cache/download/rsc.io/quote/@v/v1.1.0.zip
+logos mod verify
+stdout '^all modules verified$'
+! exists $GOMODCACHE/cache/download/rsc.io/quote/@v/v1.1.0.zip
+
+# Downloaded, then the ziphash alone is removed from a populated cache:
+# that is a real missing ziphash, not a missing cache.
+go mod download rsc.io/quote
+exists $GOMODCACHE/cache/download/rsc.io/quote/@v/v1.1.0.ziphash
+go mod verify
+stdout '^all modules verified$'
+rm $GOMODCACHE/cache/download/rsc.io/quote/@v/v1.1.0.ziphash
+! go mod verify
+stderr '^rsc\.io/quote v1\.1\.0: missing ziphash: open .*[/\\]v1\.1\.0\.ziphash'
+! stderr 'module cache not found'
+! logos mod verify
+stderr '^rsc\.io/quote v1\.1\.0: missing ziphash: open .*[/\\]v1\.1\.0\.ziphash'
+! stderr 'module cache not found'
+
+-- $WORK/blank --
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/d v1.0.0
+
+replace example.com/d => ../d
+-- m/a.go --
+package m
+
+import _ "example.com/d"
+-- m/hash --
+h1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+-- m/relative/keep --
+kept
+-- d/go.mod --
+module example.com/d
+
+go 1.27
+-- d/d.go --
+package d
+-- empty/go.mod --
+module example.com/empty
+
+go 1.27
+-- empty/empty.go --
+package empty
+-- q/go.mod --
+module example.com/q
+
+go 1.27
+
+require rsc.io/quote v1.1.0
+-- q/go.sum --
+rsc.io/quote v1.1.0 h1:a3YaZoizPtXyv6ZsJ74oo2L4/bwOSTKMY7MAyo4O/0c=
+rsc.io/quote v1.1.0/go.mod h1:v83Ri/njykPcgJltBc/gEkJTmjTsNgtO1Y7vyIK1CQA=
+-- q/q.go --
+package q
+
+import _ "rsc.io/quote"
+-- $WORK/file --
+not a directory
