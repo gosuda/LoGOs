@@ -10,7 +10,7 @@ metadata:
 
 # LoGOs
 
-LoGOs is Go with checked error propagation. You write `.lgo` files. The `logos` command checks them, lowers them to plain Go, and builds them with the Go 1.27 backend.
+LoGOs is Go with checked error propagation and a drop-in Go 1.27 compiler. Plain `.go` modules build under `go` or `logos` without `.lgo` syntax and get optimization tiers, arena placement, vectorization, `zig cc` fallback, language-neutral linting, and capability audits. For stricter language checks, write `.lgo` files; `logos` checks them, lowers them to plain Go, and builds them with the Go 1.27 backend.
 
 Coverage: M1 error propagation, M2 closed unions, M3 options and nil flow, M4 interface properties, M5 const composites with CTFE, read-only placement, const views, zero-copy conversions, const maps and `logos/rt.Freeze`, M6 interpolation, address-of, defaults, spread, tuples, lambdas, chains, leading-dot, yield and scope defer, M7 comptime (`const if`, `const for`, `const switch T`, `comptime.ViewAs`), M8 structured concurrency, M9 lints, M10 migration tooling, M11 static JSON, M12 capabilities, M13 optimization tiers (`-O`), M14 fixed-array SIMD, M16 WASM profile, M17 stack sizing, M18 arena allocation, M20 fast cgo, M21 language server (`logos lsp`), M22 zero-allocation enforcement.
 
@@ -21,9 +21,9 @@ Coverage: M1 error propagation, M2 closed unions, M3 options and nil flow, M4 in
 3. Write new code with the "Syntax" tables. Done when each error path uses a shipped form and no hand-written `if err != nil { return ..., err }` remains where `?` applies.
 4. Apply "Best practices". Done when each practice holds.
 5. Lint: run `logos lint ./...` to check against forbidden and denied lint rules. Fix each finding or silence a deny rule with `//logos:allow(<rule>)`.
-6. Build and test: run `logos build ./...` and `logos test ./...`. Done when both exit 0. Fix each diagnostic by its rule ID in the "Diagnostics" table. Tune performance with `-O=0|1|2|3|s` flags or `logos.toml [build] opt_level` and `target_cpu`.
+6. Build and test: run `logos build ./...` and `logos test ./...`. Done when both exit 0. Fix each diagnostic by its rule ID in the "Diagnostics" table. Tune performance with `-O=0|1|2|3|s` flags or `logos.toml [build] opt_level` and `target_cpu`. For run-time concurrency checks (lock inversions, stalled group children, leaks, long holds, unbounded groups), run `logos conc test ./...` or `logos conc run`.
 7. Context lookup: run `logos context <package>#<symbol>` to inspect declaration signatures without function bodies.
-8. Editor setup: run `logos lsp` to launch the language server proxy for gopls with `.lgo` position and overlay mapping.
+8. Editor setup and bug reports: run `logos lsp` to launch the language server proxy for gopls with `.lgo` position and overlay mapping; use `logos bug` to report LoGOs toolchain issues.
 9. When the user needs plain Go, eject (see "Eject"). Done when `go build ./...` and `go test ./...` both exit 0 inside the ejected directory.
 
 ## Module rules

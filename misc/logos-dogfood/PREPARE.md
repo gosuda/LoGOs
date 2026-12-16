@@ -80,9 +80,11 @@ the executable hash that actually ran.
 
 ## CI
 
-The active `.github/workflows/dogfood.yml` verifies the Go and uv distribution
+The `dogfood` job in `.github/workflows/ci.yml` (using `.github/scripts/setup.sh`
+and `.github/scripts/dogfood-*.sh`) verifies the Go and uv distribution
 archives, checks the Python contracts, prepares the reviewed CI manifest,
-rebuilds both products, and executes compile/lint and runtime gates. Its
+reuses the built LoGOs toolchain artifact, builds the pinned gglint revision,
+and executes compile/lint and runtime gates. Its
 [acceptance contract](CI.md) states the exact matrix, capability grants,
 resource profiles, and the separately classified decorder failed-load control.
 

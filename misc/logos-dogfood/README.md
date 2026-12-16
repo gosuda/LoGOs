@@ -307,9 +307,9 @@ All three plugin runs inherit `GOEXPERIMENT=none`. The LoGOs host also uses
 in its private source copy. Its SHA256 is
 `2ae10a1fe10a8e72ac145fc13e7692747bd06c626ec91a403e9c19d4a4a30e21`.
 
-The arena opt-out is required: [`settings.go`](../../src/cmd/go/internal/logos/settings/settings.go#L116-L120)
+The arena opt-out is required: [`settings.go`](../../src/cmd/go/internal/logos/settings/settings.go#L134-L139)
 appends the arena experiment when
-[`anyRootArena`](../../src/cmd/go/internal/logos/settings/settings.go#L276-L286)
+[`anyRootArena`](../../src/cmd/go/internal/logos/settings/settings.go#L311-L322)
 finds no explicit `arena = false`, and
 [`WithArena`](../../src/cmd/go/internal/logos/settings/experiment.go#L14-L16)
 appends it after the caller's experiment value, including `none`. The

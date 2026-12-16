@@ -1,9 +1,11 @@
 # Pinned corpus acceptance
 
-`.github/workflows/dogfood.yml` rebuilds the compiler and executes the corpus on
+The `dogfood` job in `.github/workflows/ci.yml` (backed by `.github/scripts/dogfood-*.sh`)
+reuses the toolchain artifact built by the `build` job and executes the corpus on
 Linux/amd64. It uses the pull request's exact head and a full reviewed gglint
-commit, rather than a moving gglint branch. The independent `logos.yml` workflow
-retains the native unit, script, race, mutation, and full upstream gates.
+commit, rather than a moving gglint branch. The other jobs in `.github/workflows/ci.yml`
+(`unit`, `scripts`, `upstream`, `autovec`, `compiler`, `gates`, `gc`, `ssa`, `cgo`)
+retain the native unit, script, race, mutation, and full upstream gates.
 
 ## Reviewed gglint revision
 

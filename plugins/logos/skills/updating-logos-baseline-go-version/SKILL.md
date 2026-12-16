@@ -22,22 +22,27 @@ This skill edits tracked text files and rebuilds `bin/`. It never edits `src/ven
    Done when the newest stable release, its date, its support state, and its advisory result are written down. When a source is unreachable, mark that item unconfirmed and continue. When an applicable unresolved critical advisory affects the release, report the blocked release and the advisory identifier and stop.
 2. Find the stale mentions. With `n` set to `VERSION` line 1 without `go`, run from the checkout root:
    - `rg -n 'forkVersionPin|upstreamVersionPin' src/cmd/internal/goparity/parity_test.go`
-   - `rg -n 'go1\.[0-9]+\.[0-9]+|1\.[0-9]+\.[0-9]+' README.md`
+   - `rg -n 'go1\.[0-9]+\.[0-9]+|1\.[0-9]+\.[0-9]+' README.md plugins/logos .devin/blueprint.yaml misc/cgo/README.md misc/logos-dogfood/CI.md misc/logos-dogfood/PREPARE.md misc/logos-dogfood/README.md misc/logos-dogfood/prepare.py`
    - `rg -n 'Base: Go|fork of Go|current compiler base|Go baseline: the tree' AGENTS.md logos-doc/SPEC.md logos-doc/IMPLEMENTATION.md`
    - `rg -n 'go1\.[0-9]+\.[0-9]+|"1\.[0-9]+\.[0-9]+"' .github`
    Done when every hit is classed as a baseline site (step 3), a floor or oracle (step 4), or evidence (step 4).
 3. Set the baseline sites to `n`:
    - `src/cmd/internal/goparity/parity_test.go`: `forkVersionPin` and `upstreamVersionPin`. Before you raise `upstreamVersionPin`, run the audit its failure message names (`git diff --stat <old tag> <new oracle tag> -- src test`) and read the result.
-   - `README.md`: the opening `fork of the Go N` declaration, the build sentence `with Bash and an upstream Go N installation`, the `logos version` sample output, the `CI bootstraps the fork with upstream Go N` note, and the `logos eject` sentence `upstream Go N or newer` (it tracks the baseline, not the ejection floor).
+   - `README.md`: the opening `fork of the Go N` declaration, the facts-list `Drop-in Go N compiler` and `Built on Go N` mentions, the Install build sentence `with Bash and an upstream Go N installation`, the `logos version` sample output, the `CI bootstraps the fork with upstream Go N` note, and the `logos eject` sentence `upstream Go N or newer` (it tracks the baseline, not the ejection floor).
    - `AGENTS.md`: the first sentence `fork of Go N`.
    - `logos-doc/SPEC.md`: the header `Base: Go N` and sections 0.1 and 18.1.
    - `logos-doc/IMPLEMENTATION.md`: the G2 baseline line, `Base: Go N` and `fork of Go N` in slice texts, and the compiler-base sentences. State version assertions as the `$GOROOT/VERSION` text, because `src/cmd/go/testdata/script/logos_command.txt` compares against `$GOROOT/VERSION` and not a literal.
-   - `.github/scripts/install-ci-tool.sh` (`release=go<n>`, the `go version go<n>` check, and its checksum), the `go<n>-ci` stock root in `.github/scripts/feature-gate.sh` and `release-acceptance.sh`, and `go-version: "<n>"` in `.github/workflows/*.yml`. Take checksums from `https://go.dev/dl/?mode=json`.
+   - `plugins/logos/skills/building-logos-first-from-go/SKILL.md`: the `for example go<n>` `VERSION` output in step 2.
+   - `.devin/blueprint.yaml`: the `go<n>` bootstrap comments, archive URLs, and Linux and macOS SHA-256 checksums (from `https://go.dev/dl/?mode=json`).
+   - `misc/cgo/README.md` and `misc/logos-dogfood/`: the `Go <n>` bootstrap and stock oracle mentions in `misc/cgo/README.md`, `CI.md`, `PREPARE.md`, and `README.md`, the `/opt/go<n>/bin/go` oracle paths in `PREPARE.md` and `README.md`, and `VERSION = "go<n>"` plus the `go <n>` download module directive in `prepare.py`.
+   - `.github/scripts/install-ci-tool.sh` (`release=go<n>`, the `go version go<n>` check, and its checksum; take checksums from `https://go.dev/dl/?mode=json`).
+   - `.github/scripts/` stock root and version checks: `go<n>-ci` in `bench-autovec.sh`, `dogfood-contracts.sh`, `dogfood-corpus.sh`, `dogfood-replay.sh`, `dogfood-tools.sh`, `feature-gate.sh`, and `release-acceptance.sh`, plus `go version go<n>` in `ssa-av2.sh`.
+   - `.github/workflows/*.yml`: `go-version: "<n>"`, `go version go<n>` in `autovec.yml`, and the `GOVERSION` check in `simd-zero-guards.yml`.
    Done when the drift check of step 2 shows no baseline site naming another release.
 4. Leave these alone:
-   - `go 1.27` in `src/go.mod` and `src/cmd/go.mod`, and the default `"1.27"` in `goVersionOf` (`src/cmd/go/internal/logos/eject/eject.go`): the language line, not a patch pin.
-   - The ejected-code floor of Go 1.27.2 (SPEC 0.3) — `UPROOT1272` and `UPROOT1273`, and their checksum rows in `.github/scripts/install-upstream-oracles.sh` and `.github/workflows/cgo.yml`: ejection oracles that stay old on purpose.
-   - Dated tables, `logos-doc/REDTEAM.md`, `logos-doc/validation/**`, `logos-doc/measurements/**`, and tool facts such as the Go version a linter was built with.
+   - `go 1.27` in `src/go.mod` and `src/cmd/go.mod`, the `Go 1.27` and `go1.27` language-line references in `plugins/logos/skills/logos/SKILL.md`, and the default `"1.27"` in `goVersionOf` (`src/cmd/go/internal/logos/eject/eject.go`): the language line, not a patch pin.
+   - The ejected-code floor of Go 1.27.2 (SPEC 0.3): `UPROOT1272` and `UPROOT1273`, their checksum rows in `.github/scripts/install-upstream-oracles.sh`, the 1.27.2 ejection oracle in `.github/workflows/simd-zero-guards.yml`, and the 1.27.2 and 1.27.3 oracle mentions in `misc/cgo/README.md` and `plugins/logos/skills/dogfooding-logos/SKILL.md` (ejection oracles stay old on purpose).
+   - Dated tables, `logos-doc/REDTEAM.md`, `logos-doc/validation/**`, `logos-doc/measurements/**`, `misc/logos-dogfood/evidence/**`, dogfood fixtures and unit tests (`misc/logos-dogfood/fixtures/**`, `misc/logos-dogfood/test_prepare.py`), and tool or bootstrap facts such as the Go version a linter was built with or `Go 1.26.8` in `building-logos-first-from-go/SKILL.md`.
    Done when no edit touches these.
 5. Rebuild and reinstall. Run only when no test or build job uses `bin/`, because `make.bash` rewrites `bin/` and `pkg/tool/`.
    - Stage 1: `unset GOROOT GOTOOLCHAIN; cd src && GOROOT_BOOTSTRAP="$(go env GOROOT)" ./make.bash` with the new upstream Go first on `PATH`, as a background job with no deadline. Done when the output ends with `Installed commands in <checkout>/bin`.
