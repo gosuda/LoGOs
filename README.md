@@ -1,6 +1,8 @@
 # LoGOs
 
-A drop-in Go compiler with an optional language for checked errors, non-nil pointers, and closed unions.
+**A better Go compiler. A modern take on Go.**
+
+Build your existing Go projects without changing a line of code, or adopt the LoGOs language one module at a time.
 
 [![CI](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/LoGOs/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/gosuda/LoGOs)](https://github.com/gosuda/LoGOs/releases/latest) [![License: BSD-3-Clause](https://img.shields.io/badge/license-BSD--3--Clause-blue.svg?style=flat)](LICENSE)
 
