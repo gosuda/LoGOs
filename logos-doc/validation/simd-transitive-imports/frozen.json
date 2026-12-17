@@ -49,7 +49,7 @@
     },
     {
       "path": "logos-doc/validation/simd-transitive-imports/old-logos_importcfg.go.txt",
-      "sha256": "6440ab3207adf79eadf7424ca5f6c55b465bd4145fff8f42c33a9523e811c762"
+      "sha256": "7d7e2394d7953fd32e0820a6e82b355cf679b0c1793194f7f114e2cf74d3fd03"
     },
     {
       "path": "logos-doc/validation/simd-transitive-imports/old-rewrite.go.txt",

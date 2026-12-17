@@ -43,12 +43,14 @@ Installed cases use eight consumer forms under both fork Go and LoGOs,
 including a type-only wrapper and an explicit internal-import denial.
 
 `frozen.json` binds the old source, tests, actual producer, and original
-hosted failure. The archived importcfg implementation must fail the exact
-amd64 archive-set case. The archived rewriter must fail the exact missing
-binding case. Both failures must be semantic, with exact named events and
-no build failure, skip, crash, timeout, or unrelated diagnostic. Candidate
-acceptance must execute the complete frozen inventory and retain the
-original real-source tagged-method gate.
+hosted failure. The importcfg negative overlay restores the old ownership
+predicate in the current implementation so the overlay compiles after the
+writer helpers were split out; it must fail the exact amd64 archive-set case.
+The archived rewriter must fail the exact missing binding case. Both failures
+must be semantic, with exact named events and no build failure, skip, crash,
+timeout, or unrelated diagnostic. Candidate acceptance must execute the
+complete frozen inventory and retain the original real-source tagged-method
+gate.
 
 ## Status
 
