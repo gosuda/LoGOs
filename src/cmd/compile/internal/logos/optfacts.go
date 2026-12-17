@@ -13,6 +13,7 @@ import (
 
 	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/strcompat"
 )
 
 func optAsOption(t types2.Type) *types2.Option {
@@ -385,7 +386,7 @@ func markOwnersAffected(g *overlayGraph, keys []string) {
 
 func ownerBase(object string) string {
 	base := object
-	if before, _, ok := strings.CutLast(base, "."); ok {
+	if before, _, ok := strcompat.CutLast(base, "."); ok {
 		base = before
 	}
 	if rest, ok := strings.CutPrefix(base, "("); ok {

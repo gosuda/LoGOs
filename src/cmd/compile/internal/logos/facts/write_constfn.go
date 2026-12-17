@@ -18,6 +18,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/logos/strcompat"
 )
 
 func writeConstFuncs(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, f *Facts) {
@@ -655,7 +656,7 @@ func declDeclaresName(d syntax.Decl, name string) bool {
 		}
 		if d.Path != nil {
 			p := unquotePath(d.Path.Value)
-			if _, last, ok := strings.CutLast(p, "/"); ok {
+			if _, last, ok := strcompat.CutLast(p, "/"); ok {
 				return last == name
 			}
 			return p == name

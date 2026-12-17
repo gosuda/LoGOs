@@ -381,11 +381,11 @@ func skipBlankBack(src []byte, off int) int {
 		if off < 2 || src[off-2] != '*' || src[off-1] != '/' {
 			return off
 		}
-		before, _, found := bytes.CutLast(src[:off-2], []byte("/*"))
-		if !found {
+		k := bytes.LastIndex(src[:off-2], []byte("/*"))
+		if k < 0 {
 			return off
 		}
-		off = len(before)
+		off = k
 	}
 }
 

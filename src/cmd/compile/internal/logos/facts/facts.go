@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"cmd/internal/goobj"
+	"cmd/internal/logos/strcompat"
 )
 
 const (
@@ -881,7 +882,7 @@ func ValidObject(s string) bool {
 		return true
 	}
 	// Receiver-local tags leave the method name untagged.
-	recv, method, ok := strings.CutLast(s, ".")
+	recv, method, ok := strcompat.CutLast(s, ".")
 	if !ok || !isIdent(method) {
 		return false
 	}
@@ -897,7 +898,7 @@ func validLegacyObject(s string) bool {
 	if hasTag && !isIdent(tag) {
 		return false
 	}
-	if before, after, ok := strings.CutLast(recv, "."); ok {
+	if before, after, ok := strcompat.CutLast(recv, "."); ok {
 		if !isIdent(after) {
 			return false
 		}

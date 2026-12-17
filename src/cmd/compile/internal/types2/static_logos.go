@@ -6,6 +6,7 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"cmd/internal/logos/strcompat"
 	. "internal/types/errors"
 	"slices"
 	"strconv"
@@ -662,7 +663,7 @@ func logosForeignUnionName(t Type) (logosForeignName, bool) {
 
 func (check *Checker) logosForeignMemberType(member string) (Type, bool) {
 	trimmed, isPtr := strings.CutPrefix(member, "*")
-	pkgPath, typeName, ok := strings.CutLast(trimmed, ".")
+	pkgPath, typeName, ok := strcompat.CutLast(trimmed, ".")
 	if !ok || pkgPath == "" || typeName == "" {
 		return nil, false
 	}

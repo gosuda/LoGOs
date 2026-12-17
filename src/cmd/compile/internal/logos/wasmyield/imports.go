@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"cmd/compile/internal/logos/facts"
+	"cmd/internal/logos/strcompat"
 	"cmd/internal/objabi"
 )
 
@@ -71,7 +72,7 @@ func importedYield(name string) bool {
 }
 
 func splitName(name string) (pkg, object string, ok bool) {
-	dir, file, slashed := strings.CutLast(name, "/")
+	dir, file, slashed := strcompat.CutLast(name, "/")
 	if !slashed {
 		dir, file = "", name
 	}
