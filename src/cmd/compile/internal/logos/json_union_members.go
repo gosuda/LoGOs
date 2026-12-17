@@ -11,6 +11,7 @@ import (
 
 	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/strcompat"
 )
 
 type unionMemberClass struct {
@@ -75,7 +76,7 @@ func qualifierFor(holderPkg *types2.Package) func(*types2.Package) string {
 
 func classifyFactMember(holderPkg *types2.Package, member string, codeQual func(*types2.Package) string) (unionMemberClass, bool) {
 	trimmed, isPtr := strings.CutPrefix(member, "*")
-	pkgPath, typeName, ok := strings.CutLast(trimmed, ".")
+	pkgPath, typeName, ok := strcompat.CutLast(trimmed, ".")
 	if !ok || pkgPath == "" || typeName == "" {
 		return unionMemberClass{}, false
 	}
@@ -131,7 +132,7 @@ func memberPackageFor(holderPkg *types2.Package, path string) *types2.Package {
 	if holderPkg != nil && holderPkg.Path() == path {
 		return nil
 	}
-	_, name, ok := strings.CutLast(path, "/")
+	_, name, ok := strcompat.CutLast(path, "/")
 	if !ok {
 		name = path
 	}

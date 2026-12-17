@@ -9,6 +9,7 @@ import (
 	"cmd/compile/internal/logos/ctfe"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/strcompat"
 	"cmd/internal/logosowned"
 	"crypto/sha256"
 	"encoding/hex"
@@ -223,10 +224,10 @@ func emitOwnedSource(owner, pkg, cond, source string, decls []logosowned.Declara
 }
 
 func ownedDeclBasename(path string) string {
-	if _, last, ok := strings.CutLast(path, "/"); ok {
+	if _, last, ok := strcompat.CutLast(path, "/"); ok {
 		path = last
 	}
-	if _, last, ok := strings.CutLast(path, `\`); ok {
+	if _, last, ok := strcompat.CutLast(path, `\`); ok {
 		path = last
 	}
 	return path

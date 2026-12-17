@@ -4,7 +4,11 @@
 
 package ejectpath
 
-import "strings"
+import (
+	"strings"
+
+	"cmd/internal/logos/strcompat"
+)
 
 const SupportModule = "github.com/gosuda/loGos/rt"
 
@@ -46,6 +50,6 @@ func ImportVisible(from, to string) bool {
 	if to == "internal" || strings.HasPrefix(to, "internal/") {
 		return false
 	}
-	parent, _, found := strings.CutLast(to+"/", "/internal/")
+	parent, _, found := strcompat.CutLast(to+"/", "/internal/")
 	return !found || from == parent || strings.HasPrefix(from, parent+"/")
 }

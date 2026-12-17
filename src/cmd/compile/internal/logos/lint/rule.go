@@ -10,6 +10,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/logos/strcompat"
 )
 
 // Rule is one lint rule.
@@ -164,7 +165,7 @@ func (p *Pass) CallEnd(f *syntax.File, call *syntax.CallExpr) syntax.Pos {
 // _test.go, or _test with a loGo/s extension.
 func IsTestFile(f *syntax.File) bool {
 	name := f.Pos().RelFilename()
-	stem, _, found := strings.CutLast(name, ".")
+	stem, _, found := strcompat.CutLast(name, ".")
 	if !found {
 		stem = name
 	}

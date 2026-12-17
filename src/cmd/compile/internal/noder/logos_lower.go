@@ -42,7 +42,8 @@ func logosEjectCtInstances(pkg *types2.Package, info *types2.Info, files []*synt
 		logosStore.edits = make(map[*syntax.File][]logos.Edit)
 	}
 	if err := logos.EjectCtInstances(pkg, info, files, logosStore.src, logosStore.edits); err != nil {
-		if refusal, ok := errors.AsType[*logos.CtEjectRefusal](err); ok {
+		var refusal *logos.CtEjectRefusal
+		if errors.As(err, &refusal) {
 			base.Errorf("%v", refusal)
 			base.ExitIfErrors()
 		}

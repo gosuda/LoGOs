@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"cmd/compile/internal/syntax"
+	"cmd/internal/logos/strcompat"
 	. "internal/types/errors"
 )
 
@@ -776,7 +777,7 @@ func logosAppendImportedMembers(name logosForeignName, out *[]LogosUnionMember, 
 	visited[key] = true
 	for _, member := range logosLookupImportedUnionMembers(name.pkgPath, name.typeName) {
 		trimmed, ptr := strings.CutPrefix(member.Member, "*")
-		pkgPath, typeName, ok := strings.CutLast(trimmed, ".")
+		pkgPath, typeName, ok := strcompat.CutLast(trimmed, ".")
 		if !ok || pkgPath == "" || typeName == "" {
 			continue
 		}
