@@ -15,7 +15,7 @@ func c[T any](v T) int {
 
 func b[T any](v T) int {
 	_ = v
-	return c[T](v) // ERROR "boom(?s:.*)instantiated here chain_notes_three.lgo:26(?s:.*)instantiated here chain_notes_three.lgo:26(?s:.*)instantiated here chain_notes_three.lgo:18"
+	return c[T](v) // ERROR "boom(?s:.*)instantiated here chain_notes_three.lgo:26(?s:.*)instantiated here chain_notes_three.lgo:23(?s:.*)instantiated here chain_notes_three.lgo:18"
 }
 
 func a[T any](v T) int {
