@@ -139,6 +139,11 @@ proof and lint/race/vet results are recorded in
 correction is a separate test-only change, with its original negative input
 and the specification-based reason preserved there.
 
+`frozen-tests-v3.sha256` is the current compiler-stability manifest. Its only
+change from v2 is the `eject_test.go` environment line that gives the test
+subprocess an isolated temporary GOPATH. The test inputs and semantic
+assertions are unchanged. Neither historical manifest is rewritten.
+
 ### Commands
 
 From `src/`, with the rebuilt fork's `bin` directory first on PATH and
