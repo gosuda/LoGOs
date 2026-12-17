@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/modfile"
+	"golang.org/x/mod/module"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -139,6 +140,12 @@ func runBind(ctx context.Context, _ *base.Command, args []string) {
 	if err := validateBindFlags(&flags); err != nil {
 		base.Fatalf("logos bind: %v", err)
 	}
+	if flags.outDir != "" {
+		if err := ensureSafeEmptyOutDir(flags.outDir); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+	}
+	applyDefaultMobileBuildTarget(flags.target, flags.format)
 
 	schema, targetPkg, allPkgs, modRoots, err := loadAndExtractSchema(ctx, pkgArg)
 	if err != nil {
@@ -160,7 +167,7 @@ func runBind(ctx context.Context, _ *base.Command, args []string) {
 			base.Fatalf("logos bind: %v", err)
 		}
 		bindDir := filepath.Join(flags.emitGo, "_logos_bind")
-		err := emitBindTree(schema, emitTreeOptions{
+		err := emitBindTree(schema, targetPkg, emitTreeOptions{
 			Prefix:        prefix,
 			Target:        flags.target,
 			OutDir:        bindDir,
@@ -177,7 +184,7 @@ func runBind(ctx context.Context, _ *base.Command, args []string) {
 		}
 	}
 
-	err = emitBindTree(schema, emitTreeOptions{
+	err = emitBindTree(schema, targetPkg, emitTreeOptions{
 		Prefix:        prefix,
 		Target:        flags.target,
 		OutDir:        flags.outDir,
@@ -283,9 +290,12 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 	if len(target.GoFiles)+len(target.CgoFiles) == 0 {
 		return nil, nil, nil, nil, fmt.Errorf("package %s has no Go or LoGOs source files", target.ImportPath)
 	}
+	if len(target.CgoFiles) > 0 && !cfg.BuildContext.CgoEnabled {
+		return nil, nil, nil, nil, fmt.Errorf("package %s uses cgo; set CGO_ENABLED=1 to extract bindings", target.ImportPath)
+	}
 
-	// Build export data for transitive dependencies so compile -logos.mode=bind
-	// resolves every imported and synthetic lowering package cleanly.
+	// Build export data for transitive dependencies (and cgo-translated target
+	// files when target uses CgoFiles) so compile -logos.mode=bind resolves cleanly.
 	b := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
 	defer func() {
 		if closeErr := b.Close(); closeErr != nil {
@@ -294,10 +304,11 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 	}()
 	b.IsCmdList = true
 	b.NeedExport = true
+	b.NeedCompiledGoFiles = len(target.CgoFiles) > 0
 	root := &work.Action{Mode: "logos bind deps"}
 	allPkgs := load.PackageList([]*load.Package{target})
 	for _, p := range allPkgs {
-		if p == target {
+		if p == target && len(target.CgoFiles) == 0 {
 			continue
 		}
 		if len(p.GoFiles)+len(p.CgoFiles) > 0 {
@@ -310,7 +321,7 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 
 	exports := make(map[string]string, len(allPkgs))
 	for _, p := range allPkgs {
-		if p.Export != "" {
+		if p != target && p.Export != "" {
 			exports[p.ImportPath] = p.Export
 		}
 	}
@@ -338,12 +349,17 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 		return nil, nil, nil, nil, fmt.Errorf("locate logos executable: %w", err)
 	}
 
-	sources := make([]string, 0, len(target.GoFiles)+len(target.CgoFiles))
-	for _, name := range target.GoFiles {
-		sources = append(sources, filepath.Join(target.Dir, name))
-	}
-	for _, name := range target.CgoFiles {
-		sources = append(sources, filepath.Join(target.Dir, name))
+	var sources []string
+	if len(target.CgoFiles) > 0 {
+		if len(target.CompiledGoFiles) == 0 {
+			return nil, nil, nil, nil, fmt.Errorf("failed to translate cgo files for %s", target.ImportPath)
+		}
+		sources = slices.Clone(target.CompiledGoFiles)
+	} else {
+		sources = make([]string, 0, len(target.GoFiles))
+		for _, name := range target.GoFiles {
+			sources = append(sources, filepath.Join(target.Dir, name))
+		}
 	}
 
 	compileArgs := []string{
@@ -425,10 +441,13 @@ func bindCompileEnv(p *load.Package) []string {
 	return env
 }
 
-func emitBindTree(schema *bindir.Schema, opts emitTreeOptions) error {
+func emitBindTree(schema *bindir.Schema, targetPkg *load.Package, opts emitTreeOptions) error {
 	absOut, err := filepath.Abs(opts.OutDir)
 	if err != nil {
 		return fmt.Errorf("resolve output directory: %w", err)
+	}
+	if err := ensureSafeEmptyOutDir(absOut); err != nil {
+		return err
 	}
 	profile := cmp.Or(opts.MobileProfile, bindir.ProfileApp)
 	bridge, err := GenerateGoBridge(schema, GoBridgeOptions{
@@ -469,7 +488,7 @@ func emitBindTree(schema *bindir.Schema, opts emitTreeOptions) error {
 			return fmt.Errorf("write ejected bridge go.mod: %w", err)
 		}
 	} else {
-		goMod := renderSourceBridgeGoMod(schema.ImportPath)
+		goMod := renderSourceBridgeGoMod(goDir, schema, targetPkg)
 		if err := os.WriteFile(filepath.Join(goDir, "go.mod"), goMod, 0o644); err != nil {
 			return fmt.Errorf("write bridge go.mod: %w", err)
 		}
@@ -538,8 +557,79 @@ func emitBindTree(schema *bindir.Schema, opts emitTreeOptions) error {
 	return nil
 }
 
-func renderSourceBridgeGoMod(importPath string) []byte {
-	return []byte(fmt.Sprintf("module logos.internal/mobilebind\n\ngo 1.27\n\nrequire %s v0.0.0\n", importPath))
+func placeholderModuleVersion(modPath string) string {
+	_, pathMajor, ok := module.SplitPathVersion(modPath)
+	if ok && len(pathMajor) >= 3 && strings.HasPrefix(pathMajor, "/v") {
+		return strings.TrimPrefix(pathMajor, "/") + ".0.0"
+	}
+	return "v0.0.0"
+}
+
+func ensureSafeEmptyOutDir(outDir string) error {
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return fmt.Errorf("resolve output directory: %w", err)
+	}
+	vol := filepath.VolumeName(absOut)
+	rel := strings.TrimPrefix(absOut[len(vol):], string(filepath.Separator))
+	cur := vol + string(filepath.Separator)
+	if rel != "" {
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if part == "" {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			fi, statErr := os.Lstat(cur)
+			if errors.Is(statErr, os.ErrNotExist) {
+				break
+			}
+			if statErr != nil {
+				return fmt.Errorf("inspect output path %s: %w", cur, statErr)
+			}
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing output path %s traversing symbolic link", cur)
+			}
+			if !fi.IsDir() {
+				return fmt.Errorf("output path %s exists and is not a directory", cur)
+			}
+		}
+	}
+	entries, err := os.ReadDir(absOut)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read output directory %s: %w", absOut, err)
+	}
+	if len(entries) > 0 {
+		return fmt.Errorf("output directory %s already exists and is not empty", absOut)
+	}
+	return nil
+}
+
+func renderSourceBridgeGoMod(goDir string, schema *bindir.Schema, targetPkg *load.Package) []byte {
+	modPath := schema.ImportPath
+	modDir := ""
+	if targetPkg != nil && targetPkg.Module != nil && targetPkg.Module.Path != "" {
+		modPath = targetPkg.Module.Path
+		modDir = targetPkg.Module.Dir
+	}
+	ver := placeholderModuleVersion(modPath)
+	var b strings.Builder
+	b.WriteString("module logos.internal/mobilebind\n\ngo 1.27\n\n")
+	fmt.Fprintf(&b, "require %s %s\n", modPath, ver)
+	if modDir != "" {
+		repTarget := modDir
+		if rel, err := filepath.Rel(goDir, modDir); err == nil {
+			repTarget = rel
+		}
+		repTarget = filepath.ToSlash(repTarget)
+		if !strings.HasPrefix(repTarget, ".") && !strings.HasPrefix(repTarget, "/") && !strings.Contains(repTarget, ":") {
+			repTarget = "./" + repTarget
+		}
+		fmt.Fprintf(&b, "\nreplace %s => %s\n", modPath, strconv.Quote(repTarget))
+	}
+	return []byte(b.String())
 }
 
 func renderEjectedBridgeGoMod(ejectedRoot string) ([]byte, error) {
@@ -562,7 +652,7 @@ func renderEjectedBridgeGoMod(ejectedRoot string) ([]byte, error) {
 	var b strings.Builder
 	b.WriteString("module logos.internal/mobilebind\n\n")
 	fmt.Fprintf(&b, "go %s\n\n", goVer)
-	fmt.Fprintf(&b, "require %s v0.0.0\n", mf.Module.Mod.Path)
+	fmt.Fprintf(&b, "require %s %s\n", mf.Module.Mod.Path, placeholderModuleVersion(mf.Module.Mod.Path))
 	for _, req := range mf.Require {
 		fmt.Fprintf(&b, "require %s %s\n", req.Mod.Path, req.Mod.Version)
 	}
@@ -641,7 +731,7 @@ func stageBridgeWorkspace(absOut string, targetPkg *load.Package, modRoots []str
 
 	modStmt := "module logos.internal/mobilebind\n\ngo 1.27\n"
 	if targetPkg != nil && targetPkg.Module != nil && targetPkg.Module.Path != "" {
-		modStmt += fmt.Sprintf("\nrequire %s v0.0.0\n", targetPkg.Module.Path)
+		modStmt += fmt.Sprintf("\nrequire %s %s\n", targetPkg.Module.Path, placeholderModuleVersion(targetPkg.Module.Path))
 	}
 	if err := os.WriteFile(filepath.Join(bridgeDir, "go.mod"), []byte(modStmt), 0o644); err != nil {
 		return "", "", "", fmt.Errorf("write stage go.mod: %w", err)
@@ -713,30 +803,55 @@ func compileBoundArchive(ctx context.Context, prefix, target, buildMode, outDir 
 	return nil
 }
 
+func origGetenv(key string) string {
+	val := ""
+	for _, kv := range cfg.OrigEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if k == key || (runtime.GOOS == "windows" && strings.EqualFold(k, key)) {
+			val = v
+		}
+	}
+	return val
+}
+
+func applyDefaultMobileBuildTarget(target, format string) {
+	if format != "c-shared" && format != "c-archive" {
+		return
+	}
+	goos, goarch := resolveBindTargetOSArch(target)
+	cfg.Goos = goos
+	cfg.Goarch = goarch
+	cfg.BuildContext.GOOS = goos
+	cfg.BuildContext.GOARCH = goarch
+}
+
 func resolveBindTargetOSArch(target string) (string, string) {
-	goos := cfg.Goos
-	goarch := cfg.Goarch
+	goos := origGetenv("GOOS")
+	goarch := origGetenv("GOARCH")
 	switch target {
 	case "android":
-		if os.Getenv("GOOS") == "" {
+		if goos == "" {
 			goos = "android"
 		}
-		if os.Getenv("GOARCH") == "" {
+		if goarch == "" {
 			goarch = "arm64"
 		}
 	case "ios":
-		if os.Getenv("GOOS") == "" {
+		if goos == "" {
 			goos = "ios"
 		}
-		if os.Getenv("GOARCH") == "" {
+		if goarch == "" {
 			goarch = "arm64"
 		}
 	}
 	if goos == "" {
-		goos = runtime.GOOS
+		goos = cmp.Or(cfg.Goos, runtime.GOOS)
 	}
 	if goarch == "" {
-		goarch = runtime.GOARCH
+		goarch = cmp.Or(cfg.Goarch, runtime.GOARCH)
 	}
 	return goos, goarch
 }

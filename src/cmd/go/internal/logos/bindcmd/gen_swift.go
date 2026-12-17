@@ -28,6 +28,7 @@ func GenerateSwift(schema *bindir.Schema, prefix, mobileProfile string) (*Genera
 		return nil, err
 	}
 	p := bindir.DefaultPrefix(prefix)
+	nsName := schemaTopNamespace(schema, p)
 	profile := cmp.Or(mobileProfile, bindir.ProfileApp)
 	cMod := "C" + p + "LogosBind"
 	headerName := "C" + p + ".h"
@@ -256,7 +257,7 @@ private func _invokeLogosFFI(
     }
     return try _unwrapLogosStatus(status, outPtr, outLen)
 }
-`, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, bindir.CFreeSymbol(p))
+`, p, p, p, p, p, p, p, p, p, p, p, p, p, p, nsName, bindir.CFreeSymbol(p))
 
 	if schema.HasStreams() {
 		fmt.Fprintf(&b, `
@@ -299,10 +300,10 @@ private func _invokeLogosCursorFFI(
 	}
 
 	for _, st := range schema.Structs {
-		writeSwiftStruct(&b, p, st)
+		writeSwiftStruct(&b, schema, p, st)
 	}
 	for _, u := range schema.Unions {
-		writeSwiftUnion(&b, p, u)
+		writeSwiftUnion(&b, schema, p, u)
 	}
 	for _, h := range schema.Handles {
 		writeSwiftHandle(&b, schema, p, h)
@@ -316,7 +317,7 @@ private func _invokeLogosCursorFFI(
 	}
 
 	trimSym := bindir.CTrimMemorySymbol(p)
-	fmt.Fprintf(&b, "\npublic enum %s {\n", p)
+	fmt.Fprintf(&b, "\npublic enum %s {\n", nsName)
 	if profile != bindir.ProfileNone {
 		fmt.Fprintf(&b, `    private static let _memoryObserverOnce: Bool = {
         #if canImport(UIKit) && !os(watchOS) && !LOGOS_APP_EXTENSION
@@ -418,26 +419,101 @@ func swiftIdent(name string) string {
 	}
 }
 
-func writeSwiftStruct(b *bytes.Buffer, prefix string, st bindir.StructDecl) {
+func typeReachesInline(schema *bindir.Schema, targetName string, tr bindir.TypeRef, seen map[string]bool) bool {
+	switch tr.Kind {
+	case bindir.KindStruct:
+		if tr.Name == targetName {
+			return true
+		}
+		if seen[tr.Name] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+		}
+		seen[tr.Name] = true
+		for _, st := range schema.Structs {
+			if st.Name == tr.Name {
+				for _, f := range st.Fields {
+					if typeReachesInline(schema, targetName, f.Type, seen) {
+						return true
+					}
+				}
+			}
+		}
+	case bindir.KindUnion:
+		if tr.Name == targetName {
+			return true
+		}
+		if seen[tr.Name] {
+			return false
+		}
+		if seen == nil {
+			seen = make(map[string]bool)
+		}
+		seen[tr.Name] = true
+		for _, u := range schema.Unions {
+			if u.Name == tr.Name {
+				for _, v := range u.Variants {
+					if typeReachesInline(schema, targetName, v.Type, seen) {
+						return true
+					}
+				}
+			}
+		}
+	case bindir.KindOption, bindir.KindNonNilPtr:
+		if tr.Elem != nil {
+			return typeReachesInline(schema, targetName, *tr.Elem, seen)
+		}
+	}
+	return false
+}
+
+func writeSwiftStruct(b *bytes.Buffer, schema *bindir.Schema, prefix string, st bindir.StructDecl) {
 	fmt.Fprintf(b, "\npublic struct %s: Equatable, Sendable {\n", st.Name)
 	var initParams []string
-	for _, f := range st.Fields {
+	recursive := make([]bool, len(st.Fields))
+	for i, f := range st.Fields {
 		fname := swiftIdent(f.Name)
 		ftype := swiftType(f.Type)
-		fmt.Fprintf(b, "    public var %s: %s\n", fname, ftype)
 		initParams = append(initParams, fmt.Sprintf("%s: %s", fname, ftype))
+		if typeReachesInline(schema, st.Name, f.Type, nil) {
+			recursive[i] = true
+			boxName := "_box_" + bindir.LowerCamel(f.Name)
+			if f.Type.Kind == bindir.KindOption && f.Type.Elem != nil {
+				elemType := swiftType(*f.Type.Elem)
+				fmt.Fprintf(b, "    private var %s: [%s]\n", boxName, elemType)
+				fmt.Fprintf(b, "    public var %s: %s {\n        get { %s.first }\n        set { %s = newValue.map { [$0] } ?? [] }\n    }\n",
+					fname, ftype, boxName, boxName)
+			} else {
+				fmt.Fprintf(b, "    private var %s: [%s]\n", boxName, ftype)
+				fmt.Fprintf(b, "    public var %s: %s {\n        get { %s[0] }\n        set { %s = [newValue] }\n    }\n",
+					fname, ftype, boxName, boxName)
+			}
+		} else {
+			fmt.Fprintf(b, "    public var %s: %s\n", fname, ftype)
+		}
 	}
 	fmt.Fprintf(b, "\n    public init(%s) {\n", strings.Join(initParams, ", "))
-	for _, f := range st.Fields {
+	for i, f := range st.Fields {
 		fname := swiftIdent(f.Name)
-		fmt.Fprintf(b, "        self.%s = %s\n", fname, fname)
+		if recursive[i] {
+			boxName := "_box_" + bindir.LowerCamel(f.Name)
+			if f.Type.Kind == bindir.KindOption && f.Type.Elem != nil {
+				fmt.Fprintf(b, "        self.%s = %s.map { [$0] } ?? []\n", boxName, fname)
+			} else {
+				fmt.Fprintf(b, "        self.%s = [%s]\n", boxName, fname)
+			}
+		} else {
+			fmt.Fprintf(b, "        self.%s = %s\n", fname, fname)
+		}
 	}
 	b.WriteString("    }\n\n")
 
 	b.WriteString("    fileprivate func _encode(into w: inout _LogosWireWriter) {\n")
 	b.WriteString("        w.writeByte(0x01)\n")
-	for _, f := range st.Fields {
-		writeSwiftEncode(b, f.Type, "self."+swiftIdent(f.Name), "        ")
+	for i, f := range st.Fields {
+		writeSwiftEncode(b, f.Type, "self."+swiftIdent(f.Name), "        ", fmt.Sprintf("sf%d", i))
 	}
 	b.WriteString("    }\n\n")
 
@@ -454,15 +530,22 @@ func writeSwiftStruct(b *bytes.Buffer, prefix string, st bindir.StructDecl) {
 	b.WriteString("    }\n}\n")
 }
 
-func writeSwiftUnion(b *bytes.Buffer, prefix string, u bindir.UnionDecl) {
-	fmt.Fprintf(b, "\npublic enum %s: Equatable, Sendable {\n", u.Name)
+func writeSwiftUnion(b *bytes.Buffer, schema *bindir.Schema, prefix string, u bindir.UnionDecl) {
+	enumKw := "public enum"
+	for _, v := range u.Variants {
+		if typeReachesInline(schema, u.Name, v.Type, nil) {
+			enumKw = "public indirect enum"
+			break
+		}
+	}
+	fmt.Fprintf(b, "\n%s %s: Equatable, Sendable {\n", enumKw, u.Name)
 	for _, v := range u.Variants {
 		fmt.Fprintf(b, "    case %s(%s)\n", swiftIdent(v.Name), swiftType(v.Type))
 	}
 	b.WriteString("\n    fileprivate func _encode(into w: inout _LogosWireWriter) {\n        switch self {\n")
 	for idx, v := range u.Variants {
 		fmt.Fprintf(b, "        case .%s(let val):\n            w.writeUvarint(%d)\n", swiftIdent(v.Name), idx+1)
-		writeSwiftEncode(b, v.Type, "val", "            ")
+		writeSwiftEncode(b, v.Type, "val", "            ", fmt.Sprintf("uv%d", idx))
 	}
 	b.WriteString("        }\n    }\n\n")
 
@@ -574,8 +657,8 @@ func writeSwiftSyncFunction(b *bytes.Buffer, schema *bindir.Schema, prefix, hand
 	if handle != "" {
 		fmt.Fprintf(b, "%s    w.writeUint64LE(try self._rawHandle())\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeSwiftEncode(b, p.Type, swiftIdent(p.Name), indent+"    ")
+	for i, p := range fn.Params {
+		writeSwiftEncode(b, p.Type, swiftIdent(p.Name), indent+"    ", fmt.Sprintf("p%d", i))
 	}
 	sym := bindir.CSymbol(prefix, handle, fn.Name)
 	if sensitive {
@@ -615,8 +698,8 @@ func writeSwiftAsyncFunction(b *bytes.Buffer, schema *bindir.Schema, prefix, han
 	if handle != "" {
 		fmt.Fprintf(b, "%s    w.writeUint64LE(_recvHandle)\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeSwiftEncode(b, p.Type, swiftIdent(p.Name), indent+"    ")
+	for i, p := range fn.Params {
+		writeSwiftEncode(b, p.Type, swiftIdent(p.Name), indent+"    ", fmt.Sprintf("p%d", i))
 	}
 	fmt.Fprintf(b, "%s    let _reqBytes = w.bytes\n", indent)
 	if sensitive {
@@ -695,8 +778,8 @@ func writeSwiftStreamFunction(b *bytes.Buffer, schema *bindir.Schema, prefix, ha
 	if handle != "" {
 		fmt.Fprintf(b, "%s            openWriter.writeUint64LE(try _recvRes.get())\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeSwiftEncodeWithWriter(b, "openWriter", p.Type, swiftIdent(p.Name), indent+"            ")
+	for i, p := range fn.Params {
+		writeSwiftEncodeWithWriter(b, "openWriter", p.Type, swiftIdent(p.Name), indent+"            ", fmt.Sprintf("sp%d", i))
 	}
 	fmt.Fprintf(b, `%s            let openBytes = try _invokeLogosFFI(openWriter.bytes) { inPtr, inLen, outPtr, outLen in
 %s                %s(inPtr, inLen, outPtr, outLen)
@@ -786,11 +869,11 @@ func writeSwiftDecodeResults(b *bytes.Buffer, prefix string, fn bindir.FuncDecl,
 	}
 }
 
-func writeSwiftEncode(b *bytes.Buffer, tr bindir.TypeRef, expr, indent string) {
-	writeSwiftEncodeWithWriter(b, "w", tr, expr, indent)
+func writeSwiftEncode(b *bytes.Buffer, tr bindir.TypeRef, expr, indent, id string) {
+	writeSwiftEncodeWithWriter(b, "w", tr, expr, indent, id)
 }
 
-func writeSwiftEncodeWithWriter(b *bytes.Buffer, writer string, tr bindir.TypeRef, expr, indent string) {
+func writeSwiftEncodeWithWriter(b *bytes.Buffer, writer string, tr bindir.TypeRef, expr, indent, id string) {
 	switch tr.Kind {
 	case bindir.KindBool:
 		fmt.Fprintf(b, "%s%s.writeBool(%s)\n", indent, writer, expr)
@@ -809,26 +892,35 @@ func writeSwiftEncodeWithWriter(b *bytes.Buffer, writer string, tr bindir.TypeRe
 	case bindir.KindStruct, bindir.KindUnion:
 		fmt.Fprintf(b, "%s%s._encode(into: &%s)\n", indent, expr, writer)
 	case bindir.KindNonNilPtr:
-		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, expr, indent)
+		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, expr, indent, id+"_p")
 	case bindir.KindHandle:
 		if tr.Nullable {
-			fmt.Fprintf(b, "%sif let _h = %s {\n%s    %s.writeByte(1)\n%s    %s.writeUint64LE(try _h._rawHandle())\n%s} else {\n%s    %s.writeByte(0)\n%s}\n",
-				indent, expr, indent, writer, indent, writer, indent, indent, writer, indent)
+			hVar := "_h_" + id
+			fmt.Fprintf(b, "%sif let %s = %s {\n%s    %s.writeByte(1)\n%s    %s.writeUint64LE(try %s._rawHandle())\n%s} else {\n%s    %s.writeByte(0)\n%s}\n",
+				indent, hVar, expr, indent, writer, indent, writer, hVar, indent, indent, writer, indent)
 		} else {
 			fmt.Fprintf(b, "%s%s.writeUint64LE(try %s._rawHandle())\n", indent, writer, expr)
 		}
 	case bindir.KindOption:
-		fmt.Fprintf(b, "%sif let _opt = %s {\n%s    %s.writeByte(1)\n", indent, expr, indent, writer)
-		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, "_opt", indent+"    ")
+		optVar := "_opt_" + id
+		fmt.Fprintf(b, "%sif let %s = %s {\n%s    %s.writeByte(1)\n", indent, optVar, expr, indent, writer)
+		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, optVar, indent+"    ", id+"_o")
 		fmt.Fprintf(b, "%s} else {\n%s    %s.writeByte(0)\n%s}\n", indent, indent, writer, indent)
 	case bindir.KindSlice, bindir.KindArray:
-		fmt.Fprintf(b, "%s%s.writeUvarint(UInt64(%s.count))\n%sfor _el in %s {\n", indent, writer, expr, indent, expr)
-		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, "_el", indent+"    ")
+		slVar := "_sl_" + id
+		elVar := "_el_" + id
+		fmt.Fprintf(b, "%slet %s = %s\n%s%s.writeUvarint(UInt64(%s.count))\n%sfor %s in %s {\n",
+			indent, slVar, expr, indent, writer, slVar, indent, elVar, slVar)
+		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, elVar, indent+"    ", id+"_e")
 		fmt.Fprintf(b, "%s}\n", indent)
 	case bindir.KindMap:
-		fmt.Fprintf(b, "%s%s.writeUvarint(UInt64(%s.count))\n%sfor _k in %s.keys.sorted() {\n", indent, writer, expr, indent, expr)
-		writeSwiftEncodeWithWriter(b, writer, *tr.Key, "_k", indent+"    ")
-		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, expr+"[_k]!", indent+"    ")
+		mVar := "_m_" + id
+		kVar := "_k_" + id
+		vVar := "_v_" + id
+		fmt.Fprintf(b, "%slet %s = %s\n%s%s.writeUvarint(UInt64(%s.count))\n%sfor %s in %s.keys.sorted() {\n%s    let %s: %s = %s[%s]!\n",
+			indent, mVar, expr, indent, writer, mVar, indent, kVar, mVar, indent, vVar, swiftType(*tr.Elem), mVar, kVar)
+		writeSwiftEncodeWithWriter(b, writer, *tr.Key, kVar, indent+"    ", id+"_mk")
+		writeSwiftEncodeWithWriter(b, writer, *tr.Elem, vVar, indent+"    ", id+"_mv")
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
 }

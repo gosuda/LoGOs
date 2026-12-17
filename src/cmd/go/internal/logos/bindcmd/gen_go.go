@@ -1048,7 +1048,12 @@ func writeGoDecodeValue(b *bytes.Buffer, tr bindir.TypeRef, targetVar, zeroRet s
 		b.WriteString("\t\t}\n\t}\n")
 	case bindir.KindSlice:
 		innerVar := targetVar + "_el"
-		fmt.Fprintf(b, "\t{\n\t\tn, err := r.readUvarint()\n\t\tif err != nil {\n\t\t\t%s\n\t\t}\n\t\tif n > uint64(r.remaining()) {\n\t\t\treturn %s, fmt.Errorf(\"slice count %%d exceeds remaining bytes %%d\", n, r.remaining())\n\t\t}\n", retErr, zeroRet)
+		minElem := minTypeWireBytes(*tr.Elem)
+		if minElem > 0 {
+			fmt.Fprintf(b, "\t{\n\t\tn, err := r.readUvarint()\n\t\tif err != nil {\n\t\t\t%s\n\t\t}\n\t\tif n > uint64(r.remaining())/%d {\n\t\t\treturn %s, fmt.Errorf(\"slice count %%d exceeds remaining bytes %%d\", n, r.remaining())\n\t\t}\n", retErr, minElem, zeroRet)
+		} else {
+			fmt.Fprintf(b, "\t{\n\t\tn, err := r.readUvarint()\n\t\tif err != nil {\n\t\t\t%s\n\t\t}\n\t\tif n > 1048576 {\n\t\t\treturn %s, fmt.Errorf(\"zero-wire slice count %%d exceeds 1048576 limit\", n)\n\t\t}\n", retErr, zeroRet)
+		}
 		fmt.Fprintf(b, "\t\tsl := make(%s, 0, preallocCap(n, r.remaining()))\n\t\tfor range int(n) {\n", goTypeExpr(tr))
 		writeGoDecodeValue(b, *tr.Elem, innerVar, zeroRet)
 		fmt.Fprintf(b, "\t\t\tsl = append(sl, %s)\n\t\t}\n\t\t%s = sl\n\t}\n", innerVar, targetVar)
@@ -1068,6 +1073,61 @@ func writeGoDecodeValue(b *bytes.Buffer, tr bindir.TypeRef, targetVar, zeroRet s
 		writeGoDecodeValue(b, *tr.Elem, vVar, zeroRet)
 		fmt.Fprintf(b, "\t\t\tm[%s] = %s\n\t\t}\n\t\t%s = m\n\t}\n", kVar, vVar, targetVar)
 	}
+}
+
+func minTypeWireBytes(tr bindir.TypeRef) uint64 {
+	switch tr.Kind {
+	case bindir.KindInt, bindir.KindUint, bindir.KindFloat64:
+		return 8
+	case bindir.KindFloat32:
+		return 4
+	case bindir.KindHandle:
+		if tr.Nullable {
+			return 1
+		}
+		return 8
+	case bindir.KindNonNilPtr:
+		if tr.Elem == nil {
+			return 1
+		}
+		return minTypeWireBytes(*tr.Elem)
+	case bindir.KindBool, bindir.KindString, bindir.KindBytes, bindir.KindSlice, bindir.KindArray, bindir.KindMap, bindir.KindOption, bindir.KindStruct, bindir.KindUnion:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func schemaTopNamespace(s *bindir.Schema, prefix string) string {
+	p := bindir.DefaultPrefix(prefix)
+	taken := make(map[string]bool)
+	for _, st := range s.Structs {
+		taken[st.Name] = true
+	}
+	for _, u := range s.Unions {
+		taken[u.Name] = true
+	}
+	for _, h := range s.Handles {
+		taken[h.Name] = true
+		for _, m := range h.Methods {
+			if len(m.Results) >= 2 {
+				taken[h.Name+m.Name+"Result"] = true
+			}
+		}
+	}
+	for _, fn := range s.Functions {
+		if len(fn.Results) >= 2 {
+			taken[fn.Name+"Result"] = true
+		}
+	}
+	if !taken[p] {
+		return p
+	}
+	cand := p + "Functions"
+	for taken[cand] {
+		cand += "_"
+	}
+	return cand
 }
 
 func renderBridgeCgoGo(s *bindir.Schema, prefix string) ([]byte, error) {

@@ -5,9 +5,11 @@
 package list
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"internal/logosfile"
 	"os"
@@ -49,28 +51,40 @@ func logosApplyCompiledMobile(pkgs []*load.Package, stage string) {
 		}
 	}
 	if logosLoweredCompiled || os.Getenv("LOGOS_COMPILED_LOWERED") == "1" {
-		logosRewriteCompiledToLowered(pkgs, stage, logosLoweredCacheRoot())
+		cacheRoot, err := logosLoweredCacheRoot()
+		if err != nil {
+			base.Fatalf("go: %v", err)
+		}
+		logosRewriteCompiledToLowered(pkgs, stage, cacheRoot)
 	}
 }
 
-func logosLoweredCacheRoot() string {
+func logosLoweredCacheRoot() (string, error) {
 	dir, _, err := cache.DefaultDir()
-	if err != nil || dir == "" || dir == "off" {
-		return filepath.Join(os.TempDir(), "logos-lowered")
+	if err != nil {
+		return "", fmt.Errorf("locate lowered build cache: %w", err)
 	}
-	return filepath.Join(dir, "logos-lowered")
+	if dir == "" || dir == "off" {
+		return "", errors.New("GOCACHE=off disables -logos-lowered-compiled; use -logos-overlay=FILE instead")
+	}
+	return filepath.Join(dir, "logos-lowered"), nil
 }
 
 func logosPersistLoweredFile(cacheRoot, importPath, origName string, data []byte) (string, error) {
 	sum := sha256.Sum256(append([]byte(importPath+"\x00"+origName+"\x00"), data...))
 	bucket := hex.EncodeToString(sum[:12])
 	dir := filepath.Join(cacheRoot, bucket)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create lowered cache directory: %w", err)
 	}
 	dst := filepath.Join(dir, logosEjectedName(filepath.Base(origName)))
-	if fi, err := os.Stat(dst); err == nil && !fi.IsDir() && fi.Size() == int64(len(data)) {
-		return dst, nil
+	if fi, err := os.Lstat(dst); err == nil {
+		if fi.Mode().IsRegular() && fi.Size() == int64(len(data)) {
+			if existing, readErr := os.ReadFile(dst); readErr == nil && bytes.Equal(existing, data) {
+				return dst, nil
+			}
+		}
+		_ = os.Remove(dst)
 	}
 	tmp, err := os.CreateTemp(dir, ".tmp-*.go")
 	if err != nil {
@@ -88,7 +102,7 @@ func logosPersistLoweredFile(cacheRoot, importPath, origName string, data []byte
 	}
 	if err := os.Rename(tmpName, dst); err != nil {
 		_ = os.Remove(tmpName)
-		if fi, statErr := os.Stat(dst); statErr == nil && !fi.IsDir() {
+		if existing, readErr := os.ReadFile(dst); readErr == nil && bytes.Equal(existing, data) {
 			return dst, nil
 		}
 		return "", fmt.Errorf("commit lowered file: %w", err)

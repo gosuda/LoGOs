@@ -92,7 +92,13 @@ func kotlinIdent(name string) string {
 	}
 }
 
-func kotlinType(tr bindir.TypeRef) string {
+func kotlinTypeQualified(qualPkg string, tr bindir.TypeRef) string {
+	qualify := func(name string) string {
+		if qualPkg == "" {
+			return name
+		}
+		return qualPkg + "." + name
+	}
 	switch tr.Kind {
 	case bindir.KindBool:
 		return "Boolean"
@@ -127,23 +133,27 @@ func kotlinType(tr bindir.TypeRef) string {
 	case bindir.KindBytes:
 		return "ByteArray"
 	case bindir.KindSlice, bindir.KindArray:
-		return "List<" + kotlinType(*tr.Elem) + ">"
+		return "List<" + kotlinTypeQualified(qualPkg, *tr.Elem) + ">"
 	case bindir.KindMap:
-		return "Map<" + kotlinType(*tr.Key) + ", " + kotlinType(*tr.Elem) + ">"
+		return "Map<" + kotlinTypeQualified(qualPkg, *tr.Key) + ", " + kotlinTypeQualified(qualPkg, *tr.Elem) + ">"
 	case bindir.KindStruct, bindir.KindUnion:
-		return tr.Name
+		return qualify(tr.Name)
 	case bindir.KindHandle:
 		if tr.Nullable {
-			return tr.Name + "?"
+			return qualify(tr.Name) + "?"
 		}
-		return tr.Name
+		return qualify(tr.Name)
 	case bindir.KindNonNilPtr:
-		return kotlinType(*tr.Elem)
+		return kotlinTypeQualified(qualPkg, *tr.Elem)
 	case bindir.KindOption:
-		return kotlinType(*tr.Elem) + "?"
+		return kotlinTypeQualified(qualPkg, *tr.Elem) + "?"
 	default:
 		return "ByteArray"
 	}
+}
+
+func kotlinType(tr bindir.TypeRef) string {
+	return kotlinTypeQualified("", tr)
 }
 
 func schemaHasAsyncNonStream(s *bindir.Schema) bool {
@@ -505,7 +515,7 @@ class %sStream<T> internal constructor(
 		writeKotlinStruct(&b, errBase, st)
 	}
 	for _, u := range s.Unions {
-		writeKotlinUnion(&b, errBase, u)
+		writeKotlinUnion(&b, kPkg, errBase, u)
 	}
 	for _, h := range s.Handles {
 		writeKotlinHandle(&b, s, prefix, errBase, jniObj, h)
@@ -516,8 +526,9 @@ class %sStream<T> internal constructor(
 		}
 	}
 
+	nsName := schemaTopNamespace(s, prefix)
 	trimMethod := jniMethodName(bindir.CTrimMemorySymbol(prefix))
-	fmt.Fprintf(&b, "\nobject %s {\n", prefix)
+	fmt.Fprintf(&b, "\nobject %s {\n", nsName)
 	fmt.Fprintf(&b, "    fun trimMemory() {\n        %s.%s()\n    }\n\n", jniObj, trimMethod)
 	b.WriteString("    fun onTrimMemory(level: Int) {\n        if (level >= 10) {\n            trimMemory()\n        }\n    }\n")
 	for _, fn := range s.Functions {
@@ -543,8 +554,8 @@ func writeKotlinStruct(b *bytes.Buffer, errBase string, st bindir.StructDecl) {
 		fmt.Fprintf(b, "\ndata class %s(\n    %s\n) {\n", st.Name, strings.Join(props, ",\n    "))
 	}
 	b.WriteString("    internal fun _encode(w: _LogosWireWriter) {\n        w.writeByte(0x01)\n")
-	for _, f := range st.Fields {
-		writeKotlinEncode(b, f.Type, "this."+kotlinIdent(f.Name), "        ")
+	for i, f := range st.Fields {
+		writeKotlinEncode(b, f.Type, "this."+kotlinIdent(f.Name), "        ", fmt.Sprintf("sf%d", i))
 	}
 	b.WriteString("    }\n\n    companion object {\n")
 	fmt.Fprintf(b, "        internal fun _decode(r: _LogosWireReader): %s {\n", st.Name)
@@ -553,28 +564,33 @@ func writeKotlinStruct(b *bytes.Buffer, errBase string, st bindir.StructDecl) {
 	var args []string
 	for i, f := range st.Fields {
 		vname := fmt.Sprintf("_f%d", i)
-		writeKotlinDecode(b, errBase, f.Type, vname, "            ")
+		writeKotlinDecode(b, "", errBase, f.Type, vname, "            ")
 		args = append(args, vname)
 	}
 	fmt.Fprintf(b, "            return %s(%s)\n        }\n    }\n}\n", st.Name, strings.Join(args, ", "))
 }
 
-func writeKotlinUnion(b *bytes.Buffer, errBase string, u bindir.UnionDecl) {
-	fmt.Fprintf(b, "\nsealed interface %s {\n    internal fun _encode(w: _LogosWireWriter)\n", u.Name)
-	for idx, v := range u.Variants {
-		fmt.Fprintf(b, "\n    data class %s(val value: %s) : %s {\n", v.Name, kotlinType(v.Type), u.Name)
-		fmt.Fprintf(b, "        override fun _encode(w: _LogosWireWriter) {\n            w.writeUvarint(%duL)\n", idx+1)
-		writeKotlinEncode(b, v.Type, "value", "            ")
-		b.WriteString("        }\n    }\n")
+func writeKotlinUnion(b *bytes.Buffer, kPkg, errBase string, u bindir.UnionDecl) {
+	fmt.Fprintf(b, "\nsealed interface %s {\n", u.Name)
+	for _, v := range u.Variants {
+		fmt.Fprintf(b, "    data class %s(val value: %s) : %s\n", v.Name, kotlinTypeQualified(kPkg, v.Type), u.Name)
 	}
 	fmt.Fprintf(b, "\n    companion object {\n        internal fun _decode(r: _LogosWireReader): %s = when (val tag = r.readUvarint()) {\n", u.Name)
 	for idx, v := range u.Variants {
 		fmt.Fprintf(b, "            %duL -> {\n", idx+1)
 		vname := fmt.Sprintf("_u%d", idx)
-		writeKotlinDecode(b, errBase, v.Type, vname, "                ")
+		writeKotlinDecode(b, kPkg, errBase, v.Type, vname, "                ")
 		fmt.Fprintf(b, "                %s(%s)\n            }\n", v.Name, vname)
 	}
 	fmt.Fprintf(b, "            else -> throw %s.WireError(\"%s: unknown union variant $tag\")\n        }\n    }\n}\n", errBase, u.Name)
+
+	fmt.Fprintf(b, "\ninternal fun %s._encode(w: _LogosWireWriter) {\n    when (this) {\n", u.Name)
+	for idx, v := range u.Variants {
+		fmt.Fprintf(b, "        is %s.%s -> {\n            w.writeUvarint(%duL)\n", u.Name, v.Name, idx+1)
+		writeKotlinEncode(b, v.Type, "this.value", "            ", fmt.Sprintf("uv%d", idx))
+		b.WriteString("        }\n")
+	}
+	b.WriteString("    }\n}\n")
 }
 
 func writeKotlinHandle(b *bytes.Buffer, s *bindir.Schema, prefix, errBase, jniObj string, h bindir.HandleDecl) {
@@ -646,8 +662,8 @@ func writeKotlinSyncFunction(b *bytes.Buffer, s *bindir.Schema, prefix, errBase,
 	if handle != "" {
 		fmt.Fprintf(b, "%s    w.writeUint64LE(this._rawHandle())\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ")
+	for i, p := range fn.Params {
+		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ", fmt.Sprintf("p%d", i))
 	}
 	fmt.Fprintf(b, "%s    val reqBytes = w.toByteArray()\n", indent)
 	fmt.Fprintf(b, "%s    var envBytes = ByteArray(0)\n", indent)
@@ -683,8 +699,8 @@ func writeKotlinAsyncFunction(b *bytes.Buffer, s *bindir.Schema, prefix, errBase
 	if handle != "" {
 		fmt.Fprintf(b, "%s    w.writeUint64LE(this._rawHandle())\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ")
+	for i, p := range fn.Params {
+		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ", fmt.Sprintf("p%d", i))
 	}
 	fmt.Fprintf(b, "%s    val reqBytes = w.toByteArray()\n", indent)
 	fmt.Fprintf(b, "%s    return suspendCoroutine { cont ->\n", indent)
@@ -701,7 +717,7 @@ func writeKotlinAsyncFunction(b *bytes.Buffer, s *bindir.Schema, prefix, errBase
 		var rvars []string
 		for i, rt := range fn.Results {
 			vname := fmt.Sprintf("_res%d", i)
-			writeKotlinDecode(b, errBase, rt, vname, indent+"                ")
+			writeKotlinDecode(b, "", errBase, rt, vname, indent+"                ")
 			rvars = append(rvars, vname)
 		}
 		fmt.Fprintf(b, "%s                r.finish()\n", indent)
@@ -746,8 +762,8 @@ func writeKotlinStreamFunction(b *bytes.Buffer, s *bindir.Schema, prefix, errBas
 	if handle != "" {
 		fmt.Fprintf(b, "%s    w.writeUint64LE(this._rawHandle())\n", indent)
 	}
-	for _, p := range fn.Params {
-		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ")
+	for i, p := range fn.Params {
+		writeKotlinEncode(b, p.Type, kotlinIdent(p.Name), indent+"    ", fmt.Sprintf("p%d", i))
 	}
 	fmt.Fprintf(b, "%s    val reqBytes = w.toByteArray()\n", indent)
 	fmt.Fprintf(b, "%s    var envBytes = ByteArray(0)\n", indent)
@@ -769,7 +785,7 @@ func writeKotlinStreamFunction(b *bytes.Buffer, s *bindir.Schema, prefix, errBas
 	fmt.Fprintf(b, "%s        _sensitive = %t,\n", indent, sensitive)
 	fmt.Fprintf(b, "%s        _pullNext = { cid -> %s.%s(cid) },\n", indent, jniObj, jniMethodName(nextSym))
 	fmt.Fprintf(b, "%s        _decodeItem = { r ->\n", indent)
-	writeKotlinDecode(b, errBase, fn.Stream.Item, "_item", indent+"            ")
+	writeKotlinDecode(b, "", errBase, fn.Stream.Item, "_item", indent+"            ")
 	fmt.Fprintf(b, "%s            _item\n", indent)
 	fmt.Fprintf(b, "%s        }\n%s    )\n%s}\n", indent, indent, indent)
 }
@@ -796,7 +812,7 @@ func writeKotlinDecodeResults(b *bytes.Buffer, errBase string, fn bindir.FuncDec
 	var rvars []string
 	for i, rt := range fn.Results {
 		vname := fmt.Sprintf("_res%d", i)
-		writeKotlinDecode(b, errBase, rt, vname, indent)
+		writeKotlinDecode(b, "", errBase, rt, vname, indent)
 		rvars = append(rvars, vname)
 	}
 	fmt.Fprintf(b, "%sr.finish()\n", indent)
@@ -807,7 +823,7 @@ func writeKotlinDecodeResults(b *bytes.Buffer, errBase string, fn bindir.FuncDec
 	}
 }
 
-func writeKotlinEncode(b *bytes.Buffer, tr bindir.TypeRef, expr, indent string) {
+func writeKotlinEncode(b *bytes.Buffer, tr bindir.TypeRef, expr, indent, id string) {
 	switch tr.Kind {
 	case bindir.KindBool:
 		fmt.Fprintf(b, "%sw.writeBool(%s)\n", indent, expr)
@@ -826,31 +842,47 @@ func writeKotlinEncode(b *bytes.Buffer, tr bindir.TypeRef, expr, indent string) 
 	case bindir.KindStruct, bindir.KindUnion:
 		fmt.Fprintf(b, "%s(%s)._encode(w)\n", indent, expr)
 	case bindir.KindNonNilPtr:
-		writeKotlinEncode(b, *tr.Elem, expr, indent)
+		writeKotlinEncode(b, *tr.Elem, expr, indent, id+"_p")
 	case bindir.KindHandle:
 		if tr.Nullable {
-			fmt.Fprintf(b, "%sif (%s == null) {\n%s    w.writeByte(0)\n%s} else {\n%s    w.writeByte(1)\n%s    w.writeUint64LE((%s)._rawHandle())\n%s}\n",
-				indent, expr, indent, indent, indent, indent, expr, indent)
+			hVar := "_h_" + id
+			fmt.Fprintf(b, "%sval %s = %s\n%sif (%s == null) {\n%s    w.writeByte(0)\n%s} else {\n%s    w.writeByte(1)\n%s    w.writeUint64LE(%s._rawHandle())\n%s}\n",
+				indent, hVar, expr, indent, hVar, indent, indent, indent, indent, hVar, indent)
 		} else {
 			fmt.Fprintf(b, "%sw.writeUint64LE((%s)._rawHandle())\n", indent, expr)
 		}
 	case bindir.KindOption:
-		fmt.Fprintf(b, "%sif (%s == null) {\n%s    w.writeByte(0)\n%s} else {\n%s    w.writeByte(1)\n", indent, expr, indent, indent, indent)
-		writeKotlinEncode(b, *tr.Elem, expr, indent+"    ")
+		optVar := "_opt_" + id
+		fmt.Fprintf(b, "%sval %s = %s\n%sif (%s == null) {\n%s    w.writeByte(0)\n%s} else {\n%s    w.writeByte(1)\n",
+			indent, optVar, expr, indent, optVar, indent, indent, indent)
+		writeKotlinEncode(b, *tr.Elem, optVar, indent+"    ", id+"_o")
 		fmt.Fprintf(b, "%s}\n", indent)
 	case bindir.KindSlice, bindir.KindArray:
-		fmt.Fprintf(b, "%sw.writeUvarint((%s).size.toULong())\n%sfor (_el in %s) {\n", indent, expr, indent, expr)
-		writeKotlinEncode(b, *tr.Elem, "_el", indent+"    ")
+		slVar := "_sl_" + id
+		elVar := "_el_" + id
+		fmt.Fprintf(b, "%sval %s = %s\n%sw.writeUvarint(%s.size.toULong())\n%sfor (%s in %s) {\n",
+			indent, slVar, expr, indent, slVar, indent, elVar, slVar)
+		writeKotlinEncode(b, *tr.Elem, elVar, indent+"    ", id+"_e")
 		fmt.Fprintf(b, "%s}\n", indent)
 	case bindir.KindMap:
-		fmt.Fprintf(b, "%sw.writeUvarint((%s).size.toULong())\n%sfor (_k in (%s).keys.sorted()) {\n", indent, expr, indent, expr)
-		writeKotlinEncode(b, *tr.Key, "_k", indent+"    ")
-		writeKotlinEncode(b, *tr.Elem, fmt.Sprintf("(%s).getValue(_k)", expr), indent+"    ")
+		mVar := "_m_" + id
+		kVar := "_k_" + id
+		vVar := "_v_" + id
+		fmt.Fprintf(b, "%sval %s = %s\n%sw.writeUvarint(%s.size.toULong())\n%sfor (%s in %s.keys.sorted()) {\n%s    val %s = %s.getValue(%s)\n",
+			indent, mVar, expr, indent, mVar, indent, kVar, mVar, indent, vVar, mVar, kVar)
+		writeKotlinEncode(b, *tr.Key, kVar, indent+"    ", id+"_mk")
+		writeKotlinEncode(b, *tr.Elem, vVar, indent+"    ", id+"_mv")
 		fmt.Fprintf(b, "%s}\n", indent)
 	}
 }
 
-func writeKotlinDecode(b *bytes.Buffer, errBase string, tr bindir.TypeRef, targetVar, indent string) {
+func writeKotlinDecode(b *bytes.Buffer, qualPkg, errBase string, tr bindir.TypeRef, targetVar, indent string) {
+	qualify := func(name string) string {
+		if qualPkg == "" {
+			return name
+		}
+		return qualPkg + "." + name
+	}
 	switch tr.Kind {
 	case bindir.KindBool:
 		fmt.Fprintf(b, "%sval %s = r.readBool()\n", indent, targetVar)
@@ -889,38 +921,39 @@ func writeKotlinDecode(b *bytes.Buffer, errBase string, tr bindir.TypeRef, targe
 	case bindir.KindBytes:
 		fmt.Fprintf(b, "%sval %s = r.readBytes()\n", indent, targetVar)
 	case bindir.KindStruct, bindir.KindUnion:
-		fmt.Fprintf(b, "%sval %s = %s._decode(r)\n", indent, targetVar, tr.Name)
+		fmt.Fprintf(b, "%sval %s = %s._decode(r)\n", indent, targetVar, qualify(tr.Name))
 	case bindir.KindNonNilPtr:
-		writeKotlinDecode(b, errBase, *tr.Elem, targetVar, indent)
+		writeKotlinDecode(b, qualPkg, errBase, *tr.Elem, targetVar, indent)
 	case bindir.KindHandle:
+		qName := qualify(tr.Name)
 		if tr.Nullable {
-			fmt.Fprintf(b, "%sval %s: %s? = if (r.readBool()) %s(r.readUint64LE()) else null\n", indent, targetVar, tr.Name, tr.Name)
+			fmt.Fprintf(b, "%sval %s: %s? = if (r.readBool()) %s(r.readUint64LE()) else null\n", indent, targetVar, qName, qName)
 		} else {
-			fmt.Fprintf(b, "%sval %s = %s(r.readUint64LE())\n", indent, targetVar, tr.Name)
+			fmt.Fprintf(b, "%sval %s = %s(r.readUint64LE())\n", indent, targetVar, qName)
 		}
 	case bindir.KindOption:
-		fmt.Fprintf(b, "%sval %s: %s = if (r.readBool()) {\n", indent, targetVar, kotlinType(tr))
+		fmt.Fprintf(b, "%sval %s: %s = if (r.readBool()) {\n", indent, targetVar, kotlinTypeQualified(qualPkg, tr))
 		inner := targetVar + "_val"
-		writeKotlinDecode(b, errBase, *tr.Elem, inner, indent+"    ")
+		writeKotlinDecode(b, qualPkg, errBase, *tr.Elem, inner, indent+"    ")
 		fmt.Fprintf(b, "%s    %s\n%s} else null\n", indent, inner, indent)
 	case bindir.KindSlice, bindir.KindArray:
 		cnt := targetVar + "_n"
 		el := targetVar + "_el"
 		listVar := targetVar + "_list"
 		fmt.Fprintf(b, "%sval %s = r.readUvarint().toInt()\n%sval %s = ArrayList<%s>(minOf(%s, 4096))\n%srepeat(%s) {\n",
-			indent, cnt, indent, listVar, kotlinType(*tr.Elem), cnt, indent, cnt)
-		writeKotlinDecode(b, errBase, *tr.Elem, el, indent+"    ")
-		fmt.Fprintf(b, "%s    %s.add(%s)\n%s}\n%sval %s: %s = %s\n", indent, listVar, el, indent, indent, targetVar, kotlinType(tr), listVar)
+			indent, cnt, indent, listVar, kotlinTypeQualified(qualPkg, *tr.Elem), cnt, indent, cnt)
+		writeKotlinDecode(b, qualPkg, errBase, *tr.Elem, el, indent+"    ")
+		fmt.Fprintf(b, "%s    %s.add(%s)\n%s}\n%sval %s: %s = %s\n", indent, listVar, el, indent, indent, targetVar, kotlinTypeQualified(qualPkg, tr), listVar)
 	case bindir.KindMap:
 		cnt := targetVar + "_n"
 		kv := targetVar + "_k"
 		vv := targetVar + "_v"
 		mapVar := targetVar + "_map"
 		fmt.Fprintf(b, "%sval %s = r.readUvarint().toInt()\n%sval %s = LinkedHashMap<%s, %s>(minOf(%s, 4096))\n%srepeat(%s) {\n",
-			indent, cnt, indent, mapVar, kotlinType(*tr.Key), kotlinType(*tr.Elem), cnt, indent, cnt)
-		writeKotlinDecode(b, errBase, *tr.Key, kv, indent+"    ")
-		writeKotlinDecode(b, errBase, *tr.Elem, vv, indent+"    ")
-		fmt.Fprintf(b, "%s    %s[%s] = %s\n%s}\n%sval %s: %s = %s\n", indent, mapVar, kv, vv, indent, indent, targetVar, kotlinType(tr), mapVar)
+			indent, cnt, indent, mapVar, kotlinTypeQualified(qualPkg, *tr.Key), kotlinTypeQualified(qualPkg, *tr.Elem), cnt, indent, cnt)
+		writeKotlinDecode(b, qualPkg, errBase, *tr.Key, kv, indent+"    ")
+		writeKotlinDecode(b, qualPkg, errBase, *tr.Elem, vv, indent+"    ")
+		fmt.Fprintf(b, "%s    %s[%s] = %s\n%s}\n%sval %s: %s = %s\n", indent, mapVar, kv, vv, indent, indent, targetVar, kotlinTypeQualified(qualPkg, tr), mapVar)
 	}
 }
 

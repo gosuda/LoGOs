@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 
+	"cmd/go/internal/load"
+	"cmd/go/internal/modinfo"
 	"cmd/internal/logos/bindir"
 )
 
@@ -230,7 +232,8 @@ func TestGenerateGoBridgeSwiftAndKotlin(t *testing.T) {
 		"data class SignRequest(",
 		"val memo: String?",
 		"sealed interface Outcome",
-		"data class Approved(val value: Approved)",
+		"data class Approved(val value: example.com.wallet.Approved)",
+		"internal fun Outcome._encode(w: _LogosWireWriter)",
 		"class WalletCancelToken",
 		"class WalletStream<T>",
 		"class Signer internal constructor(private var _handle: ULong) : AutoCloseable",
@@ -308,7 +311,7 @@ func TestEmitBindTreePrivacyAndPackaging(t *testing.T) {
 
 	outDir := filepath.Join(t.TempDir(), "out")
 	schema := sampleWalletSchema(false)
-	err = emitBindTree(schema, emitTreeOptions{
+	err = emitBindTree(schema, nil, emitTreeOptions{
 		Prefix:        "Wallet",
 		Target:        "all",
 		OutDir:        outDir,
@@ -317,6 +320,14 @@ func TestEmitBindTreePrivacyAndPackaging(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("emitBindTree: %v", err)
+	}
+	// Re-running emitBindTree on a non-empty -o directory must be refused.
+	if err := emitBindTree(schema, nil, emitTreeOptions{
+		Prefix: "Wallet",
+		Target: "all",
+		OutDir: outDir,
+	}); err == nil {
+		t.Fatal("expected non-empty output directory to be refused")
 	}
 	if err := EmitJNISourceSupport(outDir, "Wallet", "example.com.wallet"); err != nil {
 		t.Fatalf("EmitJNISourceSupport: %v", err)
@@ -413,6 +424,94 @@ func TestEmitBindTreePrivacyAndPackaging(t *testing.T) {
 		"arm64-v8a/libwallet_logos_bind.so",
 		"x86_64/libwallet_logos_bind.so",
 	})
+}
+
+func TestEdgeCasesCollisionsRecursionMapsAndModVersions(t *testing.T) {
+	str := bindir.TypeRef{Kind: bindir.KindString}
+	optStr := bindir.TypeRef{Kind: bindir.KindOption, Elem: &str, Bare: true, GoPtr: true}
+	innerMap := bindir.TypeRef{Kind: bindir.KindMap, Key: &str, Elem: &optStr}
+	outerMap := bindir.TypeRef{Kind: bindir.KindMap, Key: &str, Elem: &innerMap}
+	nodeRef := bindir.TypeRef{Kind: bindir.KindStruct, Name: "Node"}
+	optNode := bindir.TypeRef{Kind: bindir.KindOption, Elem: &nodeRef, Bare: true, GoPtr: true}
+
+	schema := &bindir.Schema{
+		PackageName: "client",
+		ImportPath:  "example.com/sdk/v2/client",
+		Structs: []bindir.StructDecl{
+			{
+				Name: "Node",
+				Fields: []bindir.FieldDecl{
+					{Name: "Label", Type: str},
+					{Name: "Next", Type: optNode},
+				},
+			},
+		},
+		Handles: []bindir.HandleDecl{
+			{Name: "Client"},
+		},
+		Functions: []bindir.FuncDecl{
+			{
+				Name: "NewClient",
+				Params: []bindir.ParamDecl{
+					{Name: "nested", Type: outerMap},
+					{Name: "root", Type: nodeRef},
+				},
+				Results: []bindir.TypeRef{{Kind: bindir.KindHandle, Name: "Client"}},
+			},
+		},
+	}
+
+	sw, err := GenerateSwift(schema, "Client", bindir.ProfileApp)
+	if err != nil {
+		t.Fatalf("GenerateSwift(edge): %v", err)
+	}
+	swiftStr := string(sw.SwiftSource)
+	for _, needle := range []string{
+		"public enum ClientFunctions {",
+		"private var _box_next: [Node]",
+		"public var next: Node?",
+		"for _k_p0 in _m_p0.keys.sorted()",
+		"for _k_p0_mv in _m_p0_mv.keys.sorted()",
+	} {
+		if !strings.Contains(swiftStr, needle) {
+			t.Errorf("Swift edge output missing %q:\n%s", needle, swiftStr)
+		}
+	}
+
+	kt, err := GenerateKotlin(schema, "Client")
+	if err != nil {
+		t.Fatalf("GenerateKotlin(edge): %v", err)
+	}
+	ktStr := string(kt.KotlinSource)
+	for _, needle := range []string{
+		"object ClientFunctions {",
+		"for (_k_p0 in _m_p0.keys.sorted())",
+		"for (_k_p0_mv in _m_p0_mv.keys.sorted())",
+		"val _opt_p0_mv_mv = _v_p0_mv",
+	} {
+		if !strings.Contains(ktStr, needle) {
+			t.Errorf("Kotlin edge output missing %q:\n%s", needle, ktStr)
+		}
+	}
+
+	modDir := t.TempDir()
+	goDir := filepath.Join(t.TempDir(), "out", "go")
+	pkg := &load.Package{
+		PackagePublic: load.PackagePublic{
+			ImportPath: "example.com/sdk/v2/client",
+			Module: &modinfo.ModulePublic{
+				Path: "example.com/sdk/v2",
+				Dir:  modDir,
+			},
+		},
+	}
+	goMod := string(renderSourceBridgeGoMod(goDir, schema, pkg))
+	if !strings.Contains(goMod, "require example.com/sdk/v2 v2.0.0") {
+		t.Fatalf("expected v2.0.0 module requirement in go.mod:\n%s", goMod)
+	}
+	if !strings.Contains(goMod, "replace example.com/sdk/v2 =>") {
+		t.Fatalf("expected local replace directive in go.mod:\n%s", goMod)
+	}
 }
 
 func assertZipEntries(t *testing.T, zipPath string, want []string) {

@@ -54,6 +54,20 @@ func TestLogosLoweredCompiledAndOverlay(t *testing.T) {
 		t.Fatalf("cached lowered content = %q (err=%v), want %q", string(gotBytes), err, loweredBody)
 	}
 
+	// Same-length poisoned file must be rejected by content verification and overwritten.
+	poisoned := strings.Repeat("x", len(loweredBody))
+	if err := os.WriteFile(cachedPath, []byte(poisoned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reverifiedPath, err := logosPersistLoweredFile(cacheRoot, p.ImportPath, "api.lgo", []byte(loweredBody))
+	if err != nil || reverifiedPath != cachedPath {
+		t.Fatalf("reverify logosPersistLoweredFile = (%q, %v)", reverifiedPath, err)
+	}
+	gotBytes, err = os.ReadFile(cachedPath)
+	if err != nil || string(gotBytes) != loweredBody {
+		t.Fatalf("poisoned file survived content check: %q", string(gotBytes))
+	}
+
 	logosRewriteCompiledToLowered([]*load.Package{p}, stage, cacheRoot)
 	if len(p.CompiledGoFiles) != 1 || p.CompiledGoFiles[0] != cachedPath {
 		t.Fatalf("CompiledGoFiles = %v, want [%s]", p.CompiledGoFiles, cachedPath)

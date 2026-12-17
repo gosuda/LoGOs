@@ -46,10 +46,6 @@ func mobileCompiler(goos, goarch, kind string) string {
 }
 
 func androidNDKCompiler(goarch, kind string) string {
-	ndk := cmp.Or(os.Getenv("ANDROID_NDK_HOME"), os.Getenv("ANDROID_NDK_ROOT"))
-	if ndk == "" {
-		return ""
-	}
 	prefix, ok := androidNDKTriplePrefix(goarch)
 	if !ok {
 		return ""
@@ -58,15 +54,20 @@ func androidNDKCompiler(goarch, kind string) string {
 	if kind == "c++" {
 		suffix = "-clang++"
 	}
-	binDir := androidNDKBinDir(ndk)
-	if binDir == "" {
-		return ""
+	requestedAPI := os.Getenv("ANDROID_API")
+	for _, ndk := range []string{os.Getenv("ANDROID_NDK_HOME"), os.Getenv("ANDROID_NDK_ROOT")} {
+		if ndk == "" {
+			continue
+		}
+		binDir := androidNDKBinDir(ndk)
+		if binDir == "" {
+			continue
+		}
+		if exe := findAndroidClangWrapper(binDir, prefix, suffix, requestedAPI); exe != "" {
+			return quoteSingleCommand(exe)
+		}
 	}
-	exe := findAndroidClangWrapper(binDir, prefix, suffix, os.Getenv("ANDROID_API"))
-	if exe == "" {
-		return ""
-	}
-	return quoteSingleCommand(exe)
+	return ""
 }
 
 func androidNDKTriplePrefix(goarch string) (string, bool) {
@@ -107,11 +108,15 @@ func androidNDKHostTags(hostOS, hostArch string) []string {
 // AndroidNDKBinDir returns the LLVM prebuilt bin directory of the configured
 // ANDROID_NDK_HOME or ANDROID_NDK_ROOT toolchain, or "" when unavailable.
 func AndroidNDKBinDir() string {
-	ndk := cmp.Or(os.Getenv("ANDROID_NDK_HOME"), os.Getenv("ANDROID_NDK_ROOT"))
-	if ndk == "" {
-		return ""
+	for _, ndk := range []string{os.Getenv("ANDROID_NDK_HOME"), os.Getenv("ANDROID_NDK_ROOT")} {
+		if ndk == "" {
+			continue
+		}
+		if binDir := androidNDKBinDir(ndk); binDir != "" {
+			return binDir
+		}
 	}
-	return androidNDKBinDir(ndk)
+	return ""
 }
 
 func androidNDKBinDir(ndk string) string {

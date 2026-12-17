@@ -95,6 +95,16 @@ func TestMobileCompilerAndroidNDK(t *testing.T) {
 			t.Fatalf("ANDROID_NDK_ROOT fallback = %q, want %q", got, want21)
 		}
 	})
+
+	t.Run("falls back to ANDROID_NDK_ROOT when ANDROID_NDK_HOME is broken", func(t *testing.T) {
+		t.Setenv("ANDROID_NDK_HOME", filepath.Join(t.TempDir(), "missing-ndk"))
+		t.Setenv("ANDROID_NDK_ROOT", ndk)
+		t.Setenv("ANDROID_API", "")
+		got := mobileCompiler("android", "arm64", "cc")
+		if !strings.Contains(got, want21) {
+			t.Fatalf("broken ANDROID_NDK_HOME fallback = %q, want %q", got, want21)
+		}
+	})
 }
 
 func TestMobileCompilerIOSXcrun(t *testing.T) {
