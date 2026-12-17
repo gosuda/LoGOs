@@ -1,0 +1,258 @@
+[short] skip 'generates and executes mobile bindings across Go and LoGOs modules'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+# 1. Generate Swift, Kotlin, JNI, and Go wire bindings for a .lgo module
+# whose logos.toml forbids cgo in user packages.
+cd wallet
+logos bind -o $WORK/bound ./sdk
+
+exists $WORK/bound/include/CSdk.h
+exists $WORK/bound/ios/Sdk.swift
+exists $WORK/bound/ios/CSdkLogosBind/module.modulemap
+exists $WORK/bound/android/kotlin/example/com/wallet/sdk/Sdk.kt
+exists $WORK/bound/android/jni/sdk_logos_bind_jni.c
+exists $WORK/bound/go/wire.go
+exists $WORK/bound/go/go.mod
+
+# 2. Exercise the generated binary wire dispatchers directly: value structs,
+# slices, options (T?), non-nil *T, closed unions, maps, multi-return tuples,
+# stateful handle lifecycle, error status, panic containment, and post-close
+# handle rejection.
+cp ../harness/wire_test.go $WORK/bound/go/wire_test.go
+cp ../harness/work.txt $WORK/bound/go.work
+env GOWORK=$WORK/bound/go.work
+logos test -C $WORK/bound/go .
+stdout '^ok\s'
+env GOWORK=
+
+# 3. Verify --emit-go produces a standalone pure-Go ejected module plus
+# _logos_bind bridge that compiles and passes with plain Go semantics.
+logos bind --emit-go=$WORK/ejected ./sdk
+exists $WORK/ejected/_logos_bind/go/wire.go
+exists $WORK/ejected/_logos_bind/go/go.mod
+exists $WORK/ejected/_logos_bind/ios/Sdk.swift
+exists $WORK/ejected/_logos_bind/android/kotlin/example/com/wallet/sdk/Sdk.kt
+cp ../harness/wire_test.go $WORK/ejected/_logos_bind/go/wire_test.go
+go test -C $WORK/ejected/_logos_bind/go .
+stdout '^ok\s'
+
+# 4. Verify logos bind also works on a plain .go module (SPEC Sec 0.1).
+cd ../plaingo
+logos bind -target=ios -o $WORK/plainbound ./api
+exists $WORK/plainbound/ios/Api.swift
+exists $WORK/plainbound/go/wire.go
+
+-- wallet/go.mod --
+module example.com/wallet
+
+go 1.27
+-- wallet/logos.toml --
+[build]
+cgo = "forbid"
+-- wallet/sdk/sdk.lgo --
+package sdk
+
+import "errors"
+
+type SignRequest struct {
+	KeyID string
+	Path  []uint32
+	Memo  string?
+	Skip  int `json:"-"`
+}
+
+type Approved struct {
+	Sig  []byte
+	Note string
+}
+
+type Rejected struct {
+	Reason string
+}
+
+type Outcome interface {
+	Approved | Rejected
+}
+
+type Signer struct {
+	prefix []byte
+}
+
+func NewSigner(prefix []byte) (*Signer, error) {
+	if len(prefix) == 0 {
+		return &Signer{prefix: []byte{0}}, errors.New("empty seed prefix")
+	}
+	cp := make([]byte, len(prefix))
+	copy(cp, prefix)
+	return &Signer{prefix: cp}, nil
+}
+
+func (s *Signer) Sign(req *SignRequest) (Outcome, error) {
+	if req.KeyID == "" {
+		return Rejected{Reason: "missing key"}, nil
+	}
+	note := req.Memo ?? "none"
+	out := make([]byte, 0, len(s.prefix)+len(req.KeyID))
+	out = append(out, s.prefix...)
+	out = append(out, req.KeyID...)
+	return Approved{Sig: out, Note: note}, nil
+}
+
+func (s *Signer) Divide(a int64, b int64) int64 {
+	return a / b
+}
+
+func Summarize(tags map[string]int64) (string, int64, error) {
+	var sum int64
+	for _, v := range tags {
+		sum += v
+	}
+	return "total", sum, nil
+}
+-- harness/bridge_mod.txt --
+module logos.internal/mobilebind
+
+go 1.27
+
+require example.com/wallet v0.0.0
+-- harness/work.txt --
+go 1.27
+
+use (
+	./go
+	../gopath/src/wallet
+)
+-- harness/wire_test.go --
+package main
+
+import (
+	"bytes"
+	"testing"
+)
+
+func TestGeneratedWireRoundTrip(t *testing.T) {
+	// 1. Error status from NewSigner(empty).
+	w := &_wireWriter{}
+	w.writeBytes(nil)
+	st, out := _dispatch_Sdk_Fn_NewSigner(w.buf)
+	if st != _bindStatusErr || string(out) != "empty seed prefix" {
+		t.Fatalf("NewSigner(empty) = (%d, %q), want (1, empty seed prefix)", st, string(out))
+	}
+
+	// 2. Valid handle creation.
+	w = &_wireWriter{}
+	w.writeBytes([]byte("sig:"))
+	st, out = _dispatch_Sdk_Fn_NewSigner(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("NewSigner failed: status=%d msg=%s", st, string(out))
+	}
+	r := &_wireReader{data: out}
+	handle, err := r.readUint64LE()
+	if err != nil || handle == 0 || r.finish() != nil {
+		t.Fatalf("bad handle output: handle=%d err=%v", handle, err)
+	}
+
+	// 3. Sign -> Approved union variant with Memo option present.
+	w = &_wireWriter{}
+	w.writeUint64LE(handle)
+	w.writeByte(_bindWireVersion)
+	w.writeString("k1")
+	w.writeUvarint(2)
+	w.writeUint64LE(44)
+	w.writeUint64LE(60)
+	w.writeByte(1)
+	w.writeString("hello")
+	st, out = _dispatch_Sdk_Method_Signer_Sign(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("Sign(Approved) status=%d msg=%s", st, string(out))
+	}
+	r = &_wireReader{data: out}
+	tag, err := r.readUvarint()
+	if err != nil || tag != 1 {
+		t.Fatalf("union tag = %d (err=%v), want 1 (Approved)", tag, err)
+	}
+	ver, _ := r.readByte()
+	sig, _ := r.readBytes()
+	note, _ := r.readString()
+	if ver != 1 || !bytes.Equal(sig, []byte("sig:k1")) || note != "hello" || r.finish() != nil {
+		t.Fatalf("Approved payload = (ver=%d, sig=%q, note=%q)", ver, string(sig), note)
+	}
+
+	// 4. Sign -> Rejected union variant with Memo option absent.
+	w = &_wireWriter{}
+	w.writeUint64LE(handle)
+	w.writeByte(_bindWireVersion)
+	w.writeString("")
+	w.writeUvarint(0)
+	w.writeByte(0)
+	st, out = _dispatch_Sdk_Method_Signer_Sign(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("Sign(Rejected) status=%d msg=%s", st, string(out))
+	}
+	r = &_wireReader{data: out}
+	tag, _ = r.readUvarint()
+	_, _ = r.readByte()
+	reason, _ := r.readString()
+	if tag != 2 || reason != "missing key" {
+		t.Fatalf("Rejected payload = (tag=%d, reason=%q), want (2, missing key)", tag, reason)
+	}
+
+	// 5. Multi-return + map encoding.
+	w = &_wireWriter{}
+	w.writeUvarint(2)
+	w.writeString("a")
+	w.writeInt64LE(15)
+	w.writeString("b")
+	w.writeInt64LE(27)
+	st, out = _dispatch_Sdk_Fn_Summarize(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("Summarize status=%d msg=%s", st, string(out))
+	}
+	r = &_wireReader{data: out}
+	label, _ := r.readString()
+	total, _ := r.readInt64LE()
+	if label != "total" || total != 42 || r.finish() != nil {
+		t.Fatalf("Summarize = (%q, %d), want (total, 42)", label, total)
+	}
+
+	// 6. Panic containment (divide by zero returns status 2 without crashing).
+	w = &_wireWriter{}
+	w.writeUint64LE(handle)
+	w.writeInt64LE(10)
+	w.writeInt64LE(0)
+	st, _ = _dispatch_Sdk_Method_Signer_Divide(w.buf)
+	if st != _bindStatusPanic {
+		t.Fatalf("Divide(10, 0) status = %d, want %d (panic)", st, _bindStatusPanic)
+	}
+
+	// 7. Handle delete and closed-handle rejection (status 3).
+	st, _ = _dispatch_Sdk_HandleDelete_Signer(handle)
+	if st != _bindStatusOK {
+		t.Fatalf("HandleDelete status = %d, want 0", st)
+	}
+	st, _ = _dispatch_Sdk_HandleDelete_Signer(handle)
+	if st != _bindStatusBadHandle {
+		t.Fatalf("second HandleDelete status = %d, want 3", st)
+	}
+}
+-- plaingo/go.mod --
+module example.com/plaingo
+
+go 1.27
+-- plaingo/api/api.go --
+package api
+
+type Config struct {
+	Endpoint string
+	Retries  int32
+}
+
+func Ping(cfg *Config) (string, error) {
+	if cfg == nil {
+		return "default", nil
+	}
+	return cfg.Endpoint, nil
+}

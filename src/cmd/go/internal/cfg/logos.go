@@ -212,6 +212,9 @@ func zigCompiler(cmd, startup, kind string) string {
 	if startup != "" {
 		return cmd
 	}
+	if mobile := mobileCompiler(Goos, Goarch, kind); mobile != "" {
+		return mobile
+	}
 	if compilerOnPath(cmd) {
 		return cmd
 	}

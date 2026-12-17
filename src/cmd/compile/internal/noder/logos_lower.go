@@ -197,6 +197,7 @@ type cvDeclKey struct {
 
 func logosRecheckHook(conf *types2.Config, pkg *types2.Package, info *types2.Info, files []*syntax.File) bool {
 	logosHintsBegin(pkg, info, files)
+	logosBindBegin(pkg, conf.Logos)
 	if conf.Logos {
 		types2.LogosSealExportedReadonly(pkg, info, files)
 		conf.LogosProvenReadonly = logosProvenReadonlyMap(pkg)

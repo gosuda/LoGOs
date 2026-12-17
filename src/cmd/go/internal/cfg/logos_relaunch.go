@@ -22,7 +22,7 @@ import (
 // only under logos. Plain go has no such command and reports it unknown.
 func IsLogosOnlyCommand(name string) bool {
 	switch name {
-	case "lint", "eject", "context", "next", "conc", "lsp":
+	case "lint", "eject", "context", "next", "conc", "lsp", "bind":
 		return true
 	}
 	return false

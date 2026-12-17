@@ -1,0 +1,127 @@
+[!cgo] skip 'cgo is not available'
+[!buildmode:c-shared] stop
+[GOOS:windows] skip 'POSIX sh/cc shared-library consumer'
+[short] skip 'links c-shared library and runs foreign C consumer'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=1
+env CC=
+
+# Build a c-shared mobile FFI library directly from a .lgo module whose own
+# logos.toml keeps cgo = "forbid", and exercise the generated C exports from C.
+cd mod
+logos bind -format=c-shared -o $WORK/out ./calc
+
+exists $WORK/out/include/CCalc.h
+[!GOOS:darwin] exists $WORK/out/lib/libcalc_logos_bind.so
+[GOOS:darwin] exists $WORK/out/lib/libcalc_logos_bind.dylib
+
+[GOOS:linux] exec sh ../c/run_linux.sh $WORK/out
+[GOOS:linux] stdout '^BIND-CSHARED-OK$'
+
+-- mod/go.mod --
+module example.com/bindcshared
+
+go 1.27
+-- mod/logos.toml --
+[build]
+cgo = "forbid"
+-- mod/calc/calc.lgo --
+package calc
+
+type Accumulator struct {
+	base int64
+}
+
+func NewAccumulator(base int64) *Accumulator {
+	return &Accumulator{base: base}
+}
+
+func (a *Accumulator) Add(delta int64) int64 {
+	return a.base + delta
+}
+
+func Div(a int64, b int64) int64 {
+	return a / b
+}
+-- c/consumer.c --
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "CCalc.h"
+
+static void put_u64_le(uint8_t *dst, uint64_t v) {
+	for (int i = 0; i < 8; i++) {
+		dst[i] = (uint8_t)((v >> (i * 8)) & 0xff);
+	}
+}
+
+static uint64_t get_u64_le(const uint8_t *src) {
+	uint64_t v = 0;
+	for (int i = 0; i < 8; i++) {
+		v |= ((uint64_t)src[i]) << (i * 8);
+	}
+	return v;
+}
+
+int main(void) {
+	uint8_t in[16];
+	uint8_t *out = NULL;
+	size_t outLen = 0;
+
+	put_u64_le(in, 40);
+	int32_t st = Calc_Fn_NewAccumulator(in, 8, &out, &outLen);
+	if (st != 0 || outLen != 8) return 1;
+	uint64_t h = get_u64_le(out);
+	Calc_Free(out, outLen);
+
+	put_u64_le(in, h);
+	put_u64_le(in + 8, 2);
+	out = NULL;
+	outLen = 0;
+	st = Calc_Method_Accumulator_Add(in, 16, &out, &outLen);
+	if (st != 0 || outLen != 8 || (int64_t)get_u64_le(out) != 42) return 2;
+	Calc_Free(out, outLen);
+
+	put_u64_le(in, 10);
+	put_u64_le(in + 8, 0);
+	out = NULL;
+	outLen = 0;
+	st = Calc_Fn_Div(in, 16, &out, &outLen);
+	if (st != 2) return 3;
+	Calc_Free(out, outLen);
+
+	out = NULL;
+	outLen = 0;
+	st = Calc_HandleDelete_Accumulator(h, &out, &outLen);
+	if (st != 0) return 4;
+	Calc_Free(out, outLen);
+
+	out = NULL;
+	outLen = 0;
+	st = Calc_HandleDelete_Accumulator(h, &out, &outLen);
+	if (st != 3) return 5;
+	Calc_Free(out, outLen);
+
+	printf("BIND-CSHARED-OK\n");
+	return 0;
+}
+-- c/run_linux.sh --
+#!/bin/sh
+set -e
+OUT="$1"
+CCBIN=""
+for c in cc gcc clang; do
+	if command -v "$c" >/dev/null 2>&1; then
+		CCBIN="$c"
+		break
+	fi
+done
+if [ -z "$CCBIN" ]; then
+	echo "no C compiler" >&2
+	exit 1
+fi
+"$CCBIN" -o "$OUT/consumer" ../c/consumer.c -I"$OUT/include" -L"$OUT/lib" -lcalc_logos_bind "-Wl,-rpath,$OUT/lib"
+exec "$OUT/consumer"

@@ -557,6 +557,7 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | Command | Purpose |
 | --- | --- |
 | `logos build [-O=0..3\|s] [--pedantic] [--json-diagnostics] [-wasm-loader=bool] [--emit-go=DIR]` | Compile packages with optimization, lint, WASM loader, or eject flags. |
+| `logos bind [-target=all\|ios\|android] [-format=source\|c-shared\|c-archive] [-o DIR] [--emit-go=DIR] [pkg]` | Generate zero-reflection mobile FFI bridges and Swift/Kotlin bindings. |
 | `logos conc run\|test [-stall d] [-hold d] [-shake [seed]] [--json-diagnostics] [--fix \| --ai-patch]` | Monitor a running program or tests for concurrency faults. |
 | `logos context <pkg>#<symbol>` | Print one declaration and one level of signatures without bodies. |
 | `logos eject [-o DIR]` | Write a standalone standard Go copy of the main module to `DIR`. |
