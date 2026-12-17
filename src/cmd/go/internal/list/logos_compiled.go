@@ -36,6 +36,7 @@ func init() {
 	if cfg.Logos {
 		CmdList.Flag.BoolVar(&settings.CommandLine.JSON, "json-diagnostics", false, "")
 	}
+	logosRegisterCompiledMobileFlags()
 }
 
 func logosArmCompiled() {
@@ -101,6 +102,7 @@ func logosFillCompiled(pkgs []*load.Package) {
 			overlayReplaces = ov.Replace
 		}
 	}
+	logosApplyCompiledMobile(pkgs, logosStage)
 }
 
 var exportsOf map[string]string

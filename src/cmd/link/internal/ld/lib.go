@@ -1994,6 +1994,7 @@ func (ctxt *Link) hostlink() {
 		argv = append(argv, p)
 		checkStatic(p)
 	}
+	argv = logosAndroidLinkerArgs(buildcfg.GOOS, ctxt.Arch.PtrSize, argv)
 	if ctxt.HeadType == objabi.Hwindows {
 		// use gcc linker script to work around gcc bug
 		// (see https://golang.org/issue/20183 for details).

@@ -758,7 +758,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		}()
 
 		b.IsCmdList = true
-		b.NeedExport = *listExport
+		b.NeedExport = *listExport || logosWantLoweredCompiled()
 		b.NeedCompiledGoFiles = *listCompiled
 		if cfg.BuildCover {
 			load.PrepareForCoverageBuild(moduleLoader, pkgs)

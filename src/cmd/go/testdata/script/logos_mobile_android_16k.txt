@@ -1,0 +1,195 @@
+[short] skip 'verifies mobile NDK toolchain discovery and lowered go/packages output'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# 1. Verify ANDROID_NDK_HOME discovery selects the lowest installed API >= 21
+# target clang wrapper for GOOS=android CGo builds when CC is unset.
+cd mkndk
+go run . $WORK/ndk
+
+cd ../cgoapp
+env ANDROID_NDK_HOME=$WORK/ndk
+env ANDROID_API=
+env CGO_ENABLED=1
+env CC=
+env GOOS=android
+env GOARCH=arm64
+go build -n .
+stderr 'aarch64-linux-android21-clang'
+! stderr 'aarch64-linux-android20-clang'
+
+env ANDROID_API=24
+go build -n .
+stderr 'aarch64-linux-android24-clang'
+
+env GOARCH=amd64
+env ANDROID_API=
+go build -n .
+stderr 'x86_64-linux-android21-clang'
+
+# Reset host target environment.
+env ANDROID_NDK_HOME=
+env ANDROID_API=
+env CGO_ENABLED=0
+env GOOS=$GOHOSTOS
+env GOARCH=$GOHOSTARCH
+
+# 2. Verify LOGOS_COMPILED_LOWERED=1 and -logos-overlay expose valid Go 1.27
+# sources to standard go/parser consumers without mutating default list output.
+cd ../app
+logos list -compiled -f '{{.CompiledGoFiles}}' ./lib
+stdout 'api\.lgo'
+
+env LOGOS_COMPILED_LOWERED=1
+logos list -compiled -f '{{.CompiledGoFiles}}' ./lib
+stdout 'api\.go'
+! stdout 'api\.lgo'
+cp stdout $WORK/lowered_files.txt
+env LOGOS_COMPILED_LOWERED=
+
+logos list -compiled -logos-overlay=$WORK/lowered_overlay.json ./lib
+exists $WORK/lowered_overlay.json
+
+cd ../checkparse
+go run . $WORK/lowered_files.txt $WORK/lowered_overlay.json
+stdout '^PARSE-LOWERED-OK$'
+
+-- mkndk/go.mod --
+module example.com/mkndk
+
+go 1.27
+-- mkndk/main.go --
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+)
+
+func hostTag() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "windows-x86_64"
+	case "darwin":
+		if runtime.GOARCH == "arm64" {
+			return "darwin-arm64"
+		}
+		return "darwin-x86_64"
+	default:
+		if runtime.GOARCH == "arm64" {
+			return "linux-aarch64"
+		}
+		return "linux-x86_64"
+	}
+}
+
+func main() {
+	root := os.Args[1]
+	bin := filepath.Join(root, "toolchains", "llvm", "prebuilt", hostTag(), "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		panic(err)
+	}
+	ext := ""
+	body := "#!/bin/sh\nexit 0\n"
+	if runtime.GOOS == "windows" {
+		ext = ".cmd"
+		body = "@echo off\r\nexit /b 0\r\n"
+	}
+	for _, stem := range []string{
+		"aarch64-linux-android20-clang",
+		"aarch64-linux-android21-clang",
+		"aarch64-linux-android24-clang",
+		"x86_64-linux-android21-clang",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, stem+ext), []byte(body), 0o755); err != nil {
+			panic(err)
+		}
+	}
+}
+-- cgoapp/go.mod --
+module example.com/cgoapp
+
+go 1.27
+-- cgoapp/main.go --
+package main
+
+import "C"
+
+func main() {}
+-- app/go.mod --
+module example.com/mobile16k
+
+go 1.27
+-- app/logos.toml --
+[build]
+cgo = "forbid"
+-- app/lib/api.lgo --
+package lib
+
+import "strconv"
+
+func ParseTwice(raw string) (int, error) {
+	n := strconv.Atoi(raw)?
+	return n * 2, nil
+}
+-- checkparse/go.mod --
+module example.com/checkparse
+
+go 1.27
+-- checkparse/main.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"go/parser"
+	"go/token"
+	"os"
+	"strings"
+)
+
+func main() {
+	rawList, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		panic(err)
+	}
+	trimmed := strings.TrimSpace(string(rawList))
+	trimmed = strings.TrimPrefix(trimmed, "[")
+	trimmed = strings.TrimSuffix(trimmed, "]")
+	if trimmed == "" {
+		panic("empty CompiledGoFiles")
+	}
+	fset := token.NewFileSet()
+	if _, err := parser.ParseFile(fset, trimmed, nil, parser.AllErrors); err != nil {
+		fmt.Fprintf(os.Stderr, "parse lowered CompiledGoFiles %s: %v\n", trimmed, err)
+		os.Exit(1)
+	}
+
+	ovBytes, err := os.ReadFile(os.Args[2])
+	if err != nil {
+		panic(err)
+	}
+	var ov struct {
+		Replace map[string]string `json:"Replace"`
+	}
+	if err := json.Unmarshal(ovBytes, &ov); err != nil {
+		panic(err)
+	}
+	if len(ov.Replace) != 1 {
+		fmt.Fprintf(os.Stderr, "overlay entries = %d, want 1\n", len(ov.Replace))
+		os.Exit(1)
+	}
+	for orig, dst := range ov.Replace {
+		if !strings.HasSuffix(orig, "api.lgo") || !strings.HasSuffix(dst, "api.go") {
+			fmt.Fprintf(os.Stderr, "unexpected mapping %s -> %s\n", orig, dst)
+			os.Exit(1)
+		}
+		if _, err := parser.ParseFile(fset, dst, nil, parser.AllErrors); err != nil {
+			fmt.Fprintf(os.Stderr, "parse overlay target %s: %v\n", dst, err)
+			os.Exit(1)
+		}
+	}
+	fmt.Println("PARSE-LOWERED-OK")
+}
