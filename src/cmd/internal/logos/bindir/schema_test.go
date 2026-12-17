@@ -25,6 +25,21 @@ func TestDefaultPrefixAndSymbols(t *testing.T) {
 	if got := CFreeSymbol("wallet"); got != "Wallet_Free" {
 		t.Fatalf("CFreeSymbol = %q, want Wallet_Free", got)
 	}
+	if got := CNewTaskSymbol("wallet"); got != "Wallet_NewTask" {
+		t.Fatalf("CNewTaskSymbol = %q, want Wallet_NewTask", got)
+	}
+	if got := CCancelTaskSymbol("wallet"); got != "Wallet_CancelTask" {
+		t.Fatalf("CCancelTaskSymbol = %q, want Wallet_CancelTask", got)
+	}
+	if got := CStreamNextSymbol("wallet", "Client", "Events"); got != "Wallet_StreamNext_Method_Client_Events" {
+		t.Fatalf("CStreamNextSymbol = %q", got)
+	}
+	if got := CStreamCloseSymbol("wallet"); got != "Wallet_StreamClose" {
+		t.Fatalf("CStreamCloseSymbol = %q", got)
+	}
+	if got := CTrimMemorySymbol("wallet"); got != "Wallet_TrimMemory" {
+		t.Fatalf("CTrimMemorySymbol = %q", got)
+	}
 }
 
 func TestLowerCamel(t *testing.T) {

@@ -104,6 +104,16 @@ func androidNDKHostTags(hostOS, hostArch string) []string {
 	}
 }
 
+// AndroidNDKBinDir returns the LLVM prebuilt bin directory of the configured
+// ANDROID_NDK_HOME or ANDROID_NDK_ROOT toolchain, or "" when unavailable.
+func AndroidNDKBinDir() string {
+	ndk := cmp.Or(os.Getenv("ANDROID_NDK_HOME"), os.Getenv("ANDROID_NDK_ROOT"))
+	if ndk == "" {
+		return ""
+	}
+	return androidNDKBinDir(ndk)
+}
+
 func androidNDKBinDir(ndk string) string {
 	prebuilt := filepath.Join(ndk, "toolchains", "llvm", "prebuilt")
 	for _, tag := range androidNDKHostTags(runtime.GOOS, runtime.GOARCH) {

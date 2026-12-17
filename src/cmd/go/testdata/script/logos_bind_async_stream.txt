@@ -1,0 +1,266 @@
+[short] skip 'generates and executes async, streaming, zero-copy, and sensitive mobile bindings'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+# 1. Bind a .lgo package with context cancellation, iter.Seq / iter.Seq2 streams,
+# escape-proven zero-copy const []byte, //logos:sensitive zeroization, and
+# -format=jni-source -mobile-profile=extension.
+cd app
+logos bind -format=jni-source -mobile-profile=extension -o $WORK/bound ./stream
+
+exists $WORK/bound/go/wire.go
+exists $WORK/bound/go/mobile_slog_android.go
+exists $WORK/bound/go/mobile_slog_darwin.go
+exists $WORK/bound/android/jni/CMakeLists.txt
+exists $WORK/bound/android/proguard-rules.pro
+exists $WORK/bound/ios/Stream.swift
+exists $WORK/bound/ios/PrivacyInfo.xcprivacy
+
+grep 'readBytesBorrowed' $WORK/bound/go/wire.go
+grep 'SetMemoryLimit\(24 << 20\)' $WORK/bound/go/wire.go
+grep 'NSPrivacyAccessedAPICategorySystemBootTime' $WORK/bound/ios/PrivacyInfo.xcprivacy
+! grep 'NSPrivacyAccessedAPICategoryFileTimestamp' $WORK/bound/ios/PrivacyInfo.xcprivacy
+
+# 2. Execute the generated wire, async task registry, stream cursors, zero-copy
+# const []byte reader, sensitive buffer wiping, and TrimMemory hooks.
+cp ../harness/async_stream_test.go $WORK/bound/go/async_stream_test.go
+cp ../harness/work.txt $WORK/bound/go.work
+env GOWORK=$WORK/bound/go.work
+logos test -C $WORK/bound/go .
+stdout '^ok\s'
+env GOWORK=
+
+# 3. Verify reachability-driven iOS PrivacyInfo.xcprivacy adds FileTimestamp when
+# os is imported, and omits PrivacyInfo.xcprivacy when -ios-privacy=false.
+logos bind -target=ios -o $WORK/osbound ./files
+exists $WORK/osbound/ios/PrivacyInfo.xcprivacy
+grep 'NSPrivacyAccessedAPICategoryFileTimestamp' $WORK/osbound/ios/PrivacyInfo.xcprivacy
+
+logos bind -target=ios -ios-privacy=false -o $WORK/nopriv ./files
+! exists $WORK/nopriv/ios/PrivacyInfo.xcprivacy
+
+# 4. Verify --emit-go round-trip preserves async, streaming, and sensitive behavior.
+logos bind --emit-go=$WORK/ejected ./stream
+cp ../harness/async_stream_test.go $WORK/ejected/_logos_bind/go/async_stream_test.go
+go test -C $WORK/ejected/_logos_bind/go .
+stdout '^ok\s'
+
+-- app/go.mod --
+module example.com/asyncapp
+
+go 1.27
+-- app/logos.toml --
+[build]
+cgo = "forbid"
+-- app/stream/stream.lgo --
+package stream
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"strconv"
+)
+
+func WaitCancel(ctx context.Context, label string) (string, error) {
+	<-ctx.Done()
+	return "", errors.New(label + ":" + ctx.Err().Error())
+}
+
+func CountUp(limit int64) iter.Seq[int64] {
+	for i := range limit {
+		yield i
+	}
+}
+
+func WatchItems(ctx context.Context, failAt int64) iter.Seq2[string, error] {
+	var i int64
+	for i < 10 {
+		if ctx.Err() != nil {
+			yield "", ctx.Err()
+			return
+		}
+		if i == failAt {
+			yield "", errors.New("boom")
+			return
+		}
+		yield "item-"+strconv.FormatInt(i, 10), nil
+		i++
+	}
+}
+
+func FastDigest(payload const []byte) uint64 {
+	var acc uint64
+	for _, b := range payload {
+		acc = acc*131 + uint64(b)
+	}
+	return acc
+}
+
+//logos:sensitive
+func WipeSecret(secret []byte) int64 {
+	return int64(len(secret))
+}
+-- app/files/files.lgo --
+package files
+
+import "os"
+
+func TempDir() string {
+	return os.TempDir()
+}
+-- harness/work.txt --
+go 1.27
+
+use (
+	./go
+	../gopath/src/app
+)
+-- harness/async_stream_test.go --
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAsyncCancelStreamsZeroCopyAndSensitive(t *testing.T) {
+	// 1. Pre-entry cancellation before _dispatch runs.
+	preID := _newTask()
+	_cancelTask(preID)
+	w := &_wireWriter{}
+	w.writeUint64LE(preID)
+	w.writeString("pre")
+	st, out := _dispatch_Stream_Fn_WaitCancel(w.buf)
+	if st != _bindStatusErr || !strings.Contains(string(out), "pre:context canceled") {
+		t.Fatalf("pre-canceled WaitCancel = (%d, %q)", st, string(out))
+	}
+
+	// 2. Mid-flight cancellation unblocks blocked goroutine.
+	liveID := _newTask()
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		_cancelTask(liveID)
+	}()
+	w = &_wireWriter{}
+	w.writeUint64LE(liveID)
+	w.writeString("live")
+	st, out = _dispatch_Stream_Fn_WaitCancel(w.buf)
+	if st != _bindStatusErr || !strings.Contains(string(out), "live:context canceled") {
+		t.Fatalf("mid-flight WaitCancel = (%d, %q)", st, string(out))
+	}
+
+	// 3. iter.Seq pull cursor to EOF + idempotent StreamClose.
+	w = &_wireWriter{}
+	w.writeInt64LE(3)
+	st, out = _dispatch_Stream_Fn_CountUp(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("CountUp open failed: %d %s", st, string(out))
+	}
+	r := &_wireReader{data: out}
+	cid, err := r.readUint64LE()
+	if err != nil || r.finish() != nil {
+		t.Fatalf("decode cursor: %v", err)
+	}
+	var got []int64
+	for {
+		st, out = _dispatch_Stream_StreamNext_Fn_CountUp(cid)
+		if st != _bindStatusOK {
+			t.Fatalf("StreamNext status=%d msg=%s", st, string(out))
+		}
+		sr := &_wireReader{data: out}
+		has, err := sr.readBool()
+		if err != nil {
+			t.Fatalf("readBool: %v", err)
+		}
+		if !has {
+			break
+		}
+		v, err := sr.readInt64LE()
+		if err != nil || sr.finish() != nil {
+			t.Fatalf("read item: %v", err)
+		}
+		got = append(got, v)
+	}
+	if len(got) != 3 || got[0] != 0 || got[1] != 1 || got[2] != 2 {
+		t.Fatalf("CountUp items = %v, want [0 1 2]", got)
+	}
+	// StreamClose after natural EOF must be idempotent.
+	if st, _ := _dispatch_Stream_StreamClose(cid); st != _bindStatusOK {
+		t.Fatalf("idempotent StreamClose after EOF status = %d, want 0", st)
+	}
+
+	// 4. iter.Seq2 mid-stream error propagation and early StreamClose.
+	streamTask := _newTask()
+	w = &_wireWriter{}
+	w.writeUint64LE(streamTask)
+	w.writeInt64LE(2)
+	st, out = _dispatch_Stream_Fn_WatchItems(w.buf)
+	if st != _bindStatusOK {
+		t.Fatalf("WatchItems open failed: %d %s", st, string(out))
+	}
+	r = &_wireReader{data: out}
+	cid2, _ := r.readUint64LE()
+	for idx := range 2 {
+		st, out = _dispatch_Stream_StreamNext_Fn_WatchItems(cid2)
+		if st != _bindStatusOK {
+			t.Fatalf("WatchItems[%d] unexpected status=%d msg=%s", idx, st, string(out))
+		}
+	}
+	st, out = _dispatch_Stream_StreamNext_Fn_WatchItems(cid2)
+	if st != _bindStatusErr || string(out) != "boom" {
+		t.Fatalf("WatchItems error step = (%d, %q), want (1, boom)", st, string(out))
+	}
+
+	// Open another WatchItems and close early after 1 item.
+	streamTask2 := _newTask()
+	w = &_wireWriter{}
+	w.writeUint64LE(streamTask2)
+	w.writeInt64LE(99)
+	_, out = _dispatch_Stream_Fn_WatchItems(w.buf)
+	r = &_wireReader{data: out}
+	cid3, _ := r.readUint64LE()
+	st, _ = _dispatch_Stream_StreamNext_Fn_WatchItems(cid3)
+	if st != _bindStatusOK {
+		t.Fatalf("WatchItems early pull status=%d", st)
+	}
+	if st, _ := _dispatch_Stream_StreamClose(cid3); st != _bindStatusOK {
+		t.Fatalf("WatchItems early close status=%d", st)
+	}
+
+	// 5. Escape-proven zero-copy const []byte: 64 KiB input does not allocate a 64 KiB copy.
+	bigPayload := bytes.Repeat([]byte{0x5a}, 64<<10)
+	w = &_wireWriter{}
+	w.writeBytes(bigPayload)
+	digestWire := w.buf
+	allocs := testing.AllocsPerRun(50, func() {
+		st, out := _dispatch_Stream_Fn_FastDigest(digestWire)
+		if st != _bindStatusOK || len(out) != 8 {
+			t.Fatalf("FastDigest failed: %d len=%d", st, len(out))
+		}
+	})
+	if allocs > 2 {
+		t.Fatalf("FastDigest allocs = %v, want <= 2 (zero-copy input)", allocs)
+	}
+
+	// 6. //logos:sensitive wipes input wire buffer on return.
+	w = &_wireWriter{}
+	w.writeBytes([]byte("top-secret-key-material"))
+	secWire := bytesClone(w.buf)
+	st, _ = _dispatch_Stream_Fn_WipeSecret(secWire)
+	if st != _bindStatusOK {
+		t.Fatalf("WipeSecret status = %d", st)
+	}
+	for i, b := range secWire {
+		if b != 0 {
+			t.Fatalf("sensitive wire byte %d not zeroed: 0x%02x", i, b)
+		}
+	}
+
+	// 7. TrimMemory executes cleanly.
+	_dispatch_Stream_TrimMemory()
+}

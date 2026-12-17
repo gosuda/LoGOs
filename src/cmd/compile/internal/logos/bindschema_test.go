@@ -13,7 +13,7 @@ import (
 	"cmd/internal/logos/bindir"
 )
 
-func typecheckSourceForBind(t *testing.T, filename, src string, isLogos bool) *types2.Package {
+func typecheckPkgForBind(t *testing.T, pkgPath, filename, src string, isLogos bool) *types2.Package {
 	t.Helper()
 	var mode syntax.Mode
 	if isLogos {
@@ -36,11 +36,16 @@ func typecheckSourceForBind(t *testing.T, filename, src string, isLogos bool) *t
 		Defs:  make(map[*syntax.Name]types2.Object),
 		Uses:  make(map[*syntax.Name]types2.Object),
 	}
-	pkg, err := conf.Check("example.com/wallet", []*syntax.File{f}, info)
+	pkg, err := conf.Check(pkgPath, []*syntax.File{f}, info)
 	if err != nil {
 		t.Fatalf("check failed: %v", err)
 	}
 	return pkg
+}
+
+func typecheckSourceForBind(t *testing.T, filename, src string, isLogos bool) *types2.Package {
+	t.Helper()
+	return typecheckPkgForBind(t, "example.com/wallet", filename, src, isLogos)
 }
 
 func TestExtractBindSchemaLogos(t *testing.T) {
@@ -123,6 +128,99 @@ func Verify(msg const []byte, tags map[string]int64) bool {
 	if schema.Functions[0].Name != "NewSigner" || schema.Functions[0].Results[0].Kind != bindir.KindHandle || schema.Functions[0].Results[0].Nullable {
 		t.Fatalf("NewSigner result = %+v, want non-nullable Signer handle", schema.Functions[0])
 	}
+	if !schema.Functions[1].Params[0].ConstViewBytes {
+		t.Fatalf("expected Verify msg const []byte to set ConstViewBytes: %+v", schema.Functions[1].Params[0])
+	}
+	ApplyBindEscapeFacts(schema, map[string][]bool{"Verify": {true, false}})
+	if !schema.Functions[1].Params[0].ZeroCopy {
+		t.Fatalf("expected Verify msg const []byte to promote ZeroCopy when non-escaping")
+	}
+}
+
+func TestExtractBindSchemaAsyncStreamAndSensitive(t *testing.T) {
+	ctxPkg := typecheckPkgForBind(t, "context", "context.go", "package context\ntype Context interface{ Done() <-chan struct{} }\n", false)
+	iterPkg := typecheckPkgForBind(t, "iter", "iter.go", "package iter\ntype Seq[V any] func(yield func(V) bool)\ntype Seq2[K, V any] func(yield func(K, V) bool)\n", false)
+
+	const src = `package stream
+
+import (
+	"context"
+	"iter"
+)
+
+//logos:sensitive
+type KeyShare struct {
+	Raw []byte
+}
+
+//logos:sensitive
+func ImportShare(ctx context.Context, share KeyShare) (string, error) {
+	return "ok", nil
+}
+
+func WatchRounds(ctx context.Context, count int32) iter.Seq2[int64, error] {
+	yield int64(count), nil
+}
+
+func Numbers(limit int32) iter.Seq[int32] {
+	yield limit
+}
+`
+	f, err := syntax.Parse(syntax.NewFileBase("stream.lgo"), strings.NewReader(src), func(err error) {
+		t.Fatalf("parse error: %v", err)
+	}, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := types2.Config{
+		Logos: true,
+		Importer: stubBindImporter(map[string]*types2.Package{
+			"context": ctxPkg,
+			"iter":    iterPkg,
+		}),
+		Error: func(err error) { t.Fatalf("typecheck: %v", err) },
+	}
+	info := &types2.Info{
+		Types: make(map[syntax.Expr]types2.TypeAndValue),
+		Defs:  make(map[*syntax.Name]types2.Object),
+		Uses:  make(map[*syntax.Name]types2.Object),
+	}
+	pkg, err := conf.Check("example.com/stream", []*syntax.File{f}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirs := ScanBindDirectives([]*syntax.File{f}, map[*syntax.File][]byte{f: []byte(src)})
+	schema := ExtractBindSchemaWithDirectives(pkg, true, dirs)
+	if !schema.HasAsync() || !schema.HasStreams() {
+		t.Fatalf("expected HasAsync and HasStreams on schema: %+v", schema)
+	}
+	if len(schema.Structs) != 1 || !schema.Structs[0].Sensitive {
+		t.Fatalf("expected sensitive KeyShare struct: %+v", schema.Structs)
+	}
+	if len(schema.Functions) != 3 {
+		t.Fatalf("Functions = %+v, want 3", schema.Functions)
+	}
+	imp := schema.Functions[0]
+	if imp.Name != "ImportShare" || !imp.HasContext || !imp.Sensitive || len(imp.Params) != 1 {
+		t.Fatalf("ImportShare = %+v", imp)
+	}
+	num := schema.Functions[1]
+	if num.Name != "Numbers" || num.Stream == nil || num.Stream.HasError {
+		t.Fatalf("Numbers = %+v", num)
+	}
+	watch := schema.Functions[2]
+	if watch.Name != "WatchRounds" || !watch.HasContext || watch.Stream == nil || !watch.Stream.HasError {
+		t.Fatalf("WatchRounds = %+v", watch)
+	}
+}
+
+type stubBindImporter map[string]*types2.Package
+
+func (m stubBindImporter) Import(path string) (*types2.Package, error) {
+	if p, ok := m[path]; ok {
+		return p, nil
+	}
+	return nil, nil
 }
 
 func TestExtractBindSchemaPlainGoPointerIsOptional(t *testing.T) {

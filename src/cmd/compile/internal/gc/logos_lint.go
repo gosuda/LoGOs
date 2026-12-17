@@ -16,6 +16,7 @@ func logosLintAfterEscape() {
 		logosStopAfterEscape()
 	}
 	if base.LogosMode == "bind" {
+		noder.LogosBindWrite()
 		logosStopAfterEscape()
 	}
 	if base.LogosLintOnly {

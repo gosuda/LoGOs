@@ -2,8 +2,8 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bindcmd implements logos bind: static binary FFI bridge and
-// idiomatic Swift/Kotlin mobile binding generation for Go and LoGOs packages.
+// Package bindcmd implements logos bind: static binary FFI bridge, idiomatic
+// Swift/Kotlin mobile binding generation, and multi-arch xcframework/aar packaging.
 package bindcmd
 
 import (
@@ -35,24 +35,45 @@ import (
 
 // CmdBind implements the logos bind subcommand.
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target=all|ios|android] [-format=source|c-shared|c-archive] [-o DIR] [-prefix PREFIX] [--emit-go=DIR] [package]",
-	Short:     "generate native mobile FFI bridges and Swift/Kotlin bindings",
+	UsageLine: "logos bind [-target=all|ios|android] [-format=source|jni-source|c-shared|c-archive|xcframework|aar] [-mobile-profile=none|app|extension] [-o DIR] [-prefix PREFIX] [--emit-go=DIR] [package]",
+	Short:     "generate native mobile FFI bridges, Swift/Kotlin bindings, and xcframework/aar archives",
 	Long: `
 Bind extracts the exported types, options, closed unions, stateful handles,
-and functions of a Go or LoGOs package and generates a zero-reflection static
-binary FFI bridge alongside idiomatic Swift (iOS) and Kotlin + JNI (Android)
-bindings.
+async context functions, and iter.Seq/iter.Seq2 streams of a Go or LoGOs
+package and generates a zero-reflection static binary FFI bridge alongside
+idiomatic Swift (iOS) and Kotlin + JNI (Android) bindings.
 
 Flags:
 
 	-target=all|ios|android
 		select host bindings to emit (default "all").
-	-format=source|c-shared|c-archive
+	-format=source|jni-source|c-shared|c-archive|xcframework|aar
 		"source" writes the Go CGo bridge, C header, and Swift/Kotlin
-		sources into -o DIR. "c-shared" and "c-archive" additionally
-		compile the shared library or static archive into DIR/lib.
+		sources into -o DIR. "jni-source" adds Android CMakeLists.txt
+		and ProGuard rules. "c-shared" and "c-archive" compile the
+		single-slice shared library or static archive into DIR/lib.
+		"xcframework" builds multi-arch Apple static slices into
+		DIR/<Prefix>LogosBind.xcframework (+ SwiftPM Package.swift).
+		"aar" builds multi-ABI Android shared libraries into DIR/<lib>.aar
+		and emits unstripped symbols to DIR/native-debug-symbols.zip.
+	-mobile-profile=none|app|extension
+		configure mobile GOMAXPROCS/GOMEMLIMIT tuning, TrimMemory hooks,
+		and non-intrusive log/slog forwarding (default "app"; "extension"
+		tunes memory limits for iOS App Extension Jetsam budgets).
+	-android-abis LIST
+		comma-separated Android ABIs for -format=aar (default "arm64-v8a,x86_64").
+	-ios-archs LIST
+		comma-separated Apple platform/arch slices for -format=xcframework
+		(default "ios/arm64,ios-simulator/arm64,ios-simulator/amd64").
+	-spm
+		emit SwiftPM Package.swift and Sources/<Prefix> with -format=xcframework
+		(default true).
+	-ios-privacy
+		emit reachability-driven iOS PrivacyInfo.xcprivacy (default true).
+	-ios-privacy-reasons SPEC
+		override or suppress Required Reason API codes ("Category=CODE1;CODE2,Other=none").
 	-o DIR
-		output directory for generated bindings and compiled libraries
+		output directory for generated bindings and compiled archives
 		(required unless --emit-go is set).
 	-prefix PREFIX
 		C/Swift/Kotlin symbol prefix (defaults to the PascalCase package name).
@@ -64,11 +85,17 @@ Flags:
 }
 
 type bindFlags struct {
-	target string
-	format string
-	outDir string
-	prefix string
-	emitGo string
+	target            string
+	format            string
+	mobileProfile     string
+	androidABIs       string
+	iosArchs          string
+	spm               bool
+	iosPrivacy        bool
+	iosPrivacyReasons string
+	outDir            string
+	prefix            string
+	emitGo            string
 }
 
 var flags bindFlags
@@ -78,11 +105,27 @@ func Register(root *base.Command) {
 	CmdBind.Run = runBind
 	CmdBind.Flag.StringVar(&flags.target, "target", "all", "")
 	CmdBind.Flag.StringVar(&flags.format, "format", "source", "")
+	CmdBind.Flag.StringVar(&flags.mobileProfile, "mobile-profile", bindir.ProfileApp, "")
+	CmdBind.Flag.StringVar(&flags.androidABIs, "android-abis", "arm64-v8a,x86_64", "")
+	CmdBind.Flag.StringVar(&flags.iosArchs, "ios-archs", "ios/arm64,ios-simulator/arm64,ios-simulator/amd64", "")
+	CmdBind.Flag.BoolVar(&flags.spm, "spm", true, "")
+	CmdBind.Flag.BoolVar(&flags.iosPrivacy, "ios-privacy", true, "")
+	CmdBind.Flag.StringVar(&flags.iosPrivacyReasons, "ios-privacy-reasons", "", "")
 	CmdBind.Flag.StringVar(&flags.outDir, "o", "", "")
 	CmdBind.Flag.StringVar(&flags.prefix, "prefix", "", "")
 	CmdBind.Flag.StringVar(&flags.emitGo, "emit-go", "", "")
 	base.AddChdirFlag(&CmdBind.Flag)
 	root.Commands = append(root.Commands, CmdBind)
+}
+
+type emitTreeOptions struct {
+	Prefix        string
+	Target        string
+	OutDir        string
+	MobileProfile string
+	Ejected       bool
+	EjectedRoot   string
+	PrivacyXML    []byte
 }
 
 func runBind(ctx context.Context, _ *base.Command, args []string) {
@@ -97,18 +140,36 @@ func runBind(ctx context.Context, _ *base.Command, args []string) {
 		base.Fatalf("logos bind: %v", err)
 	}
 
-	schema, targetPkg, modRoots, err := loadAndExtractSchema(ctx, pkgArg)
+	schema, targetPkg, allPkgs, modRoots, err := loadAndExtractSchema(ctx, pkgArg)
 	if err != nil {
 		base.Fatalf("logos bind: %v", err)
 	}
 	prefix := cmp.Or(flags.prefix, bindir.DefaultPrefix(schema.PackageName))
+
+	var privacyXML []byte
+	if flags.iosPrivacy {
+		entries, err := DetectIOSPrivacyReasons(targetPkg, allPkgs, flags.iosPrivacyReasons)
+		if err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		privacyXML = RenderIOSPrivacyManifest(entries)
+	}
 
 	if flags.emitGo != "" {
 		if err := runEjectSubprocess(ctx, flags.emitGo); err != nil {
 			base.Fatalf("logos bind: %v", err)
 		}
 		bindDir := filepath.Join(flags.emitGo, "_logos_bind")
-		if err := emitBindTree(schema, prefix, flags.target, bindDir, true, flags.emitGo); err != nil {
+		err := emitBindTree(schema, emitTreeOptions{
+			Prefix:        prefix,
+			Target:        flags.target,
+			OutDir:        bindDir,
+			MobileProfile: flags.mobileProfile,
+			Ejected:       true,
+			EjectedRoot:   flags.emitGo,
+			PrivacyXML:    privacyXML,
+		})
+		if err != nil {
 			base.Fatalf("logos bind: %v", err)
 		}
 		if flags.outDir == "" {
@@ -116,12 +177,35 @@ func runBind(ctx context.Context, _ *base.Command, args []string) {
 		}
 	}
 
-	if err := emitBindTree(schema, prefix, flags.target, flags.outDir, false, ""); err != nil {
+	err = emitBindTree(schema, emitTreeOptions{
+		Prefix:        prefix,
+		Target:        flags.target,
+		OutDir:        flags.outDir,
+		MobileProfile: flags.mobileProfile,
+		PrivacyXML:    privacyXML,
+	})
+	if err != nil {
 		base.Fatalf("logos bind: %v", err)
 	}
 
-	if flags.format == "c-shared" || flags.format == "c-archive" {
+	switch flags.format {
+	case "source":
+		return
+	case "jni-source":
+		kotlinPkg := deriveKotlinPackage(schema.ImportPath, schema.PackageName)
+		if err := EmitJNISourceSupport(flags.outDir, prefix, kotlinPkg); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+	case "c-shared", "c-archive":
 		if err := compileBoundArchive(ctx, prefix, flags.target, flags.format, flags.outDir, targetPkg, modRoots); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+	case "aar":
+		if err := buildAndroidAAR(ctx, schema, prefix, flags.outDir, flags.androidABIs, targetPkg, modRoots); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+	case "xcframework":
+		if err := buildIOSXCFramework(ctx, prefix, flags.outDir, flags.iosArchs, flags.spm, privacyXML, targetPkg, modRoots); err != nil {
 			base.Fatalf("logos bind: %v", err)
 		}
 	}
@@ -150,17 +234,42 @@ func validateBindFlags(f *bindFlags) error {
 		return fmt.Errorf("invalid -target %q (want all, ios, or android)", f.target)
 	}
 	switch f.format {
-	case "source", "c-shared", "c-archive":
+	case "source", "jni-source", "c-shared", "c-archive", "xcframework", "aar":
 	default:
-		return fmt.Errorf("invalid -format %q (want source, c-shared, or c-archive)", f.format)
+		return fmt.Errorf("invalid -format %q (want source, jni-source, c-shared, c-archive, xcframework, or aar)", f.format)
+	}
+	profile := cmp.Or(f.mobileProfile, bindir.ProfileApp)
+	switch profile {
+	case bindir.ProfileNone, bindir.ProfileApp, bindir.ProfileExtension:
+	default:
+		return fmt.Errorf("invalid -mobile-profile %q (want none, app, or extension)", f.mobileProfile)
+	}
+	if (f.format == "aar" || f.format == "jni-source") && f.target == "ios" {
+		return fmt.Errorf("-format=%s is incompatible with -target=ios", f.format)
+	}
+	if f.format == "xcframework" && f.target == "android" {
+		return errors.New("-format=xcframework is incompatible with -target=android")
+	}
+	if f.format == "aar" {
+		if _, err := ParseAndroidABIs(f.androidABIs); err != nil {
+			return err
+		}
+	}
+	if f.format == "xcframework" {
+		if _, err := ParseIOSSlices(f.iosArchs); err != nil {
+			return err
+		}
 	}
 	if f.outDir == "" && f.emitGo == "" {
 		return errors.New("missing -o DIR (or --emit-go=DIR)")
 	}
+	if f.outDir == "" && f.format != "source" {
+		return fmt.Errorf("-format=%s requires -o DIR", f.format)
+	}
 	return nil
 }
 
-func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *load.Package, []string, error) {
+func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *load.Package, []*load.Package, []string, error) {
 	moduleLoader := modload.NewLoader()
 	moduleLoader.InitWorkfile()
 	work.BuildInit(moduleLoader)
@@ -168,15 +277,15 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, load.PackageOpts{AutoVCS: false}, []string{pkgArg})
 	load.CheckPackageErrors(pkgs)
 	if len(pkgs) != 1 {
-		return nil, nil, nil, fmt.Errorf("expected one package for %q, found %d", pkgArg, len(pkgs))
+		return nil, nil, nil, nil, fmt.Errorf("expected one package for %q, found %d", pkgArg, len(pkgs))
 	}
 	target := pkgs[0]
 	if len(target.GoFiles)+len(target.CgoFiles) == 0 {
-		return nil, nil, nil, fmt.Errorf("package %s has no Go or LoGOs source files", target.ImportPath)
+		return nil, nil, nil, nil, fmt.Errorf("package %s has no Go or LoGOs source files", target.ImportPath)
 	}
 
 	// Build export data for transitive dependencies so compile -logos.mode=bind
-	// resolves every imported package cleanly.
+	// resolves every imported and synthetic lowering package cleanly.
 	b := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
 	defer func() {
 		if closeErr := b.Close(); closeErr != nil {
@@ -208,7 +317,7 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 
 	stage, err := os.MkdirTemp("", "logosbind-schema-*")
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("create schema work directory: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("create schema work directory: %w", err)
 	}
 	defer func() {
 		_ = os.RemoveAll(stage)
@@ -220,13 +329,13 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 		fmt.Fprintf(&icfg, "packagefile %s=%s\n", imp, exports[imp])
 	}
 	if err := os.WriteFile(importcfg, []byte(icfg.String()), 0o600); err != nil {
-		return nil, nil, nil, fmt.Errorf("write importcfg: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("write importcfg: %w", err)
 	}
 
 	schemaPath := filepath.Join(stage, "schema.json")
 	exe, err := os.Executable()
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("locate logos executable: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("locate logos executable: %w", err)
 	}
 
 	sources := make([]string, 0, len(target.GoFiles)+len(target.CgoFiles))
@@ -253,19 +362,19 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
-		return nil, nil, nil, fmt.Errorf("extract binding schema for %s: %w", target.ImportPath, err)
+		return nil, nil, nil, nil, fmt.Errorf("extract binding schema for %s: %w", target.ImportPath, err)
 	}
 
 	raw, err := os.ReadFile(schemaPath)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("read extracted schema: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("read extracted schema: %w", err)
 	}
 	var schema bindir.Schema
 	if err := json.Unmarshal(raw, &schema); err != nil {
-		return nil, nil, nil, fmt.Errorf("parse extracted schema: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("parse extracted schema: %w", err)
 	}
 	if err := schema.Validate(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 
 	var modRoots []string
@@ -280,7 +389,7 @@ func loadAndExtractSchema(ctx context.Context, pkgArg string) (*bindir.Schema, *
 		modRoots = append(modRoots, target.Module.Dir)
 	}
 	slices.Sort(modRoots)
-	return &schema, target, modRoots, nil
+	return &schema, target, allPkgs, modRoots, nil
 }
 
 func bindCompileEnv(p *load.Package) []string {
@@ -316,12 +425,17 @@ func bindCompileEnv(p *load.Package) []string {
 	return env
 }
 
-func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected bool, ejectedRoot string) error {
-	absOut, err := filepath.Abs(outDir)
+func emitBindTree(schema *bindir.Schema, opts emitTreeOptions) error {
+	absOut, err := filepath.Abs(opts.OutDir)
 	if err != nil {
 		return fmt.Errorf("resolve output directory: %w", err)
 	}
-	bridge, err := GenerateGoBridge(schema, prefix, ejected)
+	profile := cmp.Or(opts.MobileProfile, bindir.ProfileApp)
+	bridge, err := GenerateGoBridge(schema, GoBridgeOptions{
+		Prefix:        opts.Prefix,
+		Ejected:       opts.Ejected,
+		MobileProfile: profile,
+	})
 	if err != nil {
 		return err
 	}
@@ -330,20 +444,24 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 	if err := os.MkdirAll(goDir, 0o755); err != nil {
 		return fmt.Errorf("create bridge directory: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(goDir, "wire.go"), bridge.WireGo, 0o644); err != nil {
-		return fmt.Errorf("write wire.go: %w", err)
+	goFiles := []struct {
+		name string
+		data []byte
+	}{
+		{"wire.go", bridge.WireGo},
+		{"bridge_cgo.go", bridge.BridgeCgoGo},
+		{"handle_cgo.go", bridge.HandleCgoGo},
+		{"handle_nocgo.go", bridge.HandlePure},
+		{"mobile_slog_android.go", bridge.MobileSlogAndroid},
+		{"mobile_slog_darwin.go", bridge.MobileSlogDarwin},
 	}
-	if err := os.WriteFile(filepath.Join(goDir, "bridge_cgo.go"), bridge.BridgeCgoGo, 0o644); err != nil {
-		return fmt.Errorf("write bridge_cgo.go: %w", err)
+	for _, gf := range goFiles {
+		if err := os.WriteFile(filepath.Join(goDir, gf.name), gf.data, 0o644); err != nil {
+			return fmt.Errorf("write %s: %w", gf.name, err)
+		}
 	}
-	if err := os.WriteFile(filepath.Join(goDir, "handle_cgo.go"), bridge.HandleCgoGo, 0o644); err != nil {
-		return fmt.Errorf("write handle_cgo.go: %w", err)
-	}
-	if err := os.WriteFile(filepath.Join(goDir, "handle_nocgo.go"), bridge.HandlePure, 0o644); err != nil {
-		return fmt.Errorf("write handle_nocgo.go: %w", err)
-	}
-	if ejected {
-		goMod, err := renderEjectedBridgeGoMod(ejectedRoot)
+	if opts.Ejected {
+		goMod, err := renderEjectedBridgeGoMod(opts.EjectedRoot)
 		if err != nil {
 			return err
 		}
@@ -357,7 +475,7 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 		}
 	}
 
-	headerName := "C" + bindir.DefaultPrefix(prefix) + ".h"
+	headerName := "C" + bindir.DefaultPrefix(opts.Prefix) + ".h"
 	includeDir := filepath.Join(absOut, "include")
 	if err := os.MkdirAll(includeDir, 0o755); err != nil {
 		return fmt.Errorf("create include directory: %w", err)
@@ -366,8 +484,8 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 		return fmt.Errorf("write C header: %w", err)
 	}
 
-	if target == "all" || target == "ios" {
-		sw, err := GenerateSwift(schema, prefix)
+	if opts.Target == "all" || opts.Target == "ios" {
+		sw, err := GenerateSwift(schema, opts.Prefix, profile)
 		if err != nil {
 			return err
 		}
@@ -376,7 +494,7 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 		if err := os.MkdirAll(cModDir, 0o755); err != nil {
 			return fmt.Errorf("create ios directory: %w", err)
 		}
-		if err := os.WriteFile(filepath.Join(swiftDir, bindir.DefaultPrefix(prefix)+".swift"), sw.SwiftSource, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(swiftDir, bindir.DefaultPrefix(opts.Prefix)+".swift"), sw.SwiftSource, 0o644); err != nil {
 			return fmt.Errorf("write Swift bindings: %w", err)
 		}
 		if err := os.WriteFile(filepath.Join(cModDir, sw.HeaderName), bridge.CHeader, 0o644); err != nil {
@@ -385,10 +503,15 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 		if err := os.WriteFile(filepath.Join(cModDir, "module.modulemap"), sw.ModuleMap, 0o644); err != nil {
 			return fmt.Errorf("write module.modulemap: %w", err)
 		}
+		if len(opts.PrivacyXML) > 0 {
+			if err := os.WriteFile(filepath.Join(swiftDir, "PrivacyInfo.xcprivacy"), opts.PrivacyXML, 0o644); err != nil {
+				return fmt.Errorf("write PrivacyInfo.xcprivacy: %w", err)
+			}
+		}
 	}
 
-	if target == "all" || target == "android" {
-		kt, err := GenerateKotlin(schema, prefix)
+	if opts.Target == "all" || opts.Target == "android" {
+		kt, err := GenerateKotlin(schema, opts.Prefix)
 		if err != nil {
 			return err
 		}
@@ -401,7 +524,7 @@ func emitBindTree(schema *bindir.Schema, prefix, target, outDir string, ejected 
 		if err := os.MkdirAll(jniDir, 0o755); err != nil {
 			return fmt.Errorf("create jni directory: %w", err)
 		}
-		if err := os.WriteFile(filepath.Join(ktDir, bindir.DefaultPrefix(prefix)+".kt"), kt.KotlinSource, 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(ktDir, bindir.DefaultPrefix(opts.Prefix)+".kt"), kt.KotlinSource, 0o644); err != nil {
 			return fmt.Errorf("write Kotlin bindings: %w", err)
 		}
 		if err := os.WriteFile(filepath.Join(jniDir, headerName), bridge.CHeader, 0o644); err != nil {
@@ -459,41 +582,69 @@ func renderEjectedBridgeGoMod(ejectedRoot string) ([]byte, error) {
 	return []byte(b.String()), nil
 }
 
-func compileBoundArchive(ctx context.Context, prefix, target, buildMode, outDir string, targetPkg *load.Package, modRoots []string) error {
-	absOut, err := filepath.Abs(outDir)
+func stageBridgeWorkspace(absOut string, targetPkg *load.Package, modRoots []string, includeJNI bool) (stage, bridgeDir, workPath string, err error) {
+	stage, err = os.MkdirTemp("", "logosbind-build-*")
 	if err != nil {
-		return fmt.Errorf("resolve output directory: %w", err)
+		return "", "", "", fmt.Errorf("create build workspace: %w", err)
 	}
-	stage, err := os.MkdirTemp("", "logosbind-build-*")
-	if err != nil {
-		return fmt.Errorf("create build workspace: %w", err)
-	}
+	cleanupOnErr := true
 	defer func() {
-		_ = os.RemoveAll(stage)
+		if cleanupOnErr {
+			_ = os.RemoveAll(stage)
+		}
 	}()
 
-	bridgeDir := filepath.Join(stage, "bridge")
+	bridgeDir = filepath.Join(stage, "bridge")
 	if err := os.MkdirAll(bridgeDir, 0o755); err != nil {
-		return fmt.Errorf("create stage bridge directory: %w", err)
+		return "", "", "", fmt.Errorf("create stage bridge directory: %w", err)
 	}
 
 	srcGoDir := filepath.Join(absOut, "go")
-	for _, name := range []string{"wire.go", "bridge_cgo.go", "handle_cgo.go", "handle_nocgo.go"} {
-		data, err := os.ReadFile(filepath.Join(srcGoDir, name))
-		if err != nil {
-			return fmt.Errorf("read generated %s: %w", name, err)
+	for _, name := range []string{
+		"wire.go",
+		"bridge_cgo.go",
+		"handle_cgo.go",
+		"handle_nocgo.go",
+		"mobile_slog_android.go",
+		"mobile_slog_darwin.go",
+	} {
+		data, readErr := os.ReadFile(filepath.Join(srcGoDir, name))
+		if readErr != nil {
+			return "", "", "", fmt.Errorf("read generated %s: %w", name, readErr)
 		}
-		if err := os.WriteFile(filepath.Join(bridgeDir, name), data, 0o644); err != nil {
-			return fmt.Errorf("stage %s: %w", name, err)
+		if writeErr := os.WriteFile(filepath.Join(bridgeDir, name), data, 0o644); writeErr != nil {
+			return "", "", "", fmt.Errorf("stage %s: %w", name, writeErr)
+		}
+	}
+
+	if includeJNI {
+		jniSrcDir := filepath.Join(absOut, "android", "jni")
+		if entries, dirErr := os.ReadDir(jniSrcDir); dirErr == nil {
+			for _, ent := range entries {
+				if ent.IsDir() {
+					continue
+				}
+				ext := filepath.Ext(ent.Name())
+				if ext != ".c" && ext != ".h" {
+					continue
+				}
+				data, readErr := os.ReadFile(filepath.Join(jniSrcDir, ent.Name()))
+				if readErr != nil {
+					return "", "", "", fmt.Errorf("read generated JNI %s: %w", ent.Name(), readErr)
+				}
+				if writeErr := os.WriteFile(filepath.Join(bridgeDir, ent.Name()), data, 0o644); writeErr != nil {
+					return "", "", "", fmt.Errorf("stage JNI %s: %w", ent.Name(), writeErr)
+				}
+			}
 		}
 	}
 
 	modStmt := "module logos.internal/mobilebind\n\ngo 1.27\n"
-	if targetPkg.Module != nil && targetPkg.Module.Path != "" {
+	if targetPkg != nil && targetPkg.Module != nil && targetPkg.Module.Path != "" {
 		modStmt += fmt.Sprintf("\nrequire %s v0.0.0\n", targetPkg.Module.Path)
 	}
 	if err := os.WriteFile(filepath.Join(bridgeDir, "go.mod"), []byte(modStmt), 0o644); err != nil {
-		return fmt.Errorf("write stage go.mod: %w", err)
+		return "", "", "", fmt.Errorf("write stage go.mod: %w", err)
 	}
 
 	var workBuf strings.Builder
@@ -502,12 +653,31 @@ func compileBoundArchive(ctx context.Context, prefix, target, buildMode, outDir 
 		fmt.Fprintf(&workBuf, "\t%s\n", strconv.Quote(filepath.ToSlash(r)))
 	}
 	workBuf.WriteString(")\n")
-	workPath := filepath.Join(stage, "go.work")
+	workPath = filepath.Join(stage, "go.work")
 	if err := os.WriteFile(workPath, []byte(workBuf.String()), 0o644); err != nil {
-		return fmt.Errorf("write stage go.work: %w", err)
+		return "", "", "", fmt.Errorf("write stage go.work: %w", err)
 	}
 
+	cleanupOnErr = false
+	return stage, bridgeDir, workPath, nil
+}
+
+func compileBoundArchive(ctx context.Context, prefix, target, buildMode, outDir string, targetPkg *load.Package, modRoots []string) error {
+	absOut, err := filepath.Abs(outDir)
+	if err != nil {
+		return fmt.Errorf("resolve output directory: %w", err)
+	}
 	goos, goarch := resolveBindTargetOSArch(target)
+	includeJNI := buildMode == "c-shared" && (goos == "android" || target == "android")
+
+	stage, bridgeDir, workPath, err := stageBridgeWorkspace(absOut, targetPkg, modRoots, includeJNI)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = os.RemoveAll(stage)
+	}()
+
 	libDir := filepath.Join(absOut, "lib")
 	if err := os.MkdirAll(libDir, 0o755); err != nil {
 		return fmt.Errorf("create lib directory: %w", err)

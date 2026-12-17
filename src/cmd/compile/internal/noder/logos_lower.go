@@ -52,7 +52,7 @@ func logosEjectCtInstances(pkg *types2.Package, info *types2.Info, files []*synt
 }
 
 func logosStashesGo() bool {
-	return base.LogosNextOut != "" || base.LogosLintEnabled() || base.LogosMode == "hints"
+	return base.LogosNextOut != "" || base.LogosLintEnabled() || base.LogosMode == "hints" || base.LogosMode == "bind"
 }
 
 func parseLogosFile(fbase *syntax.PosBase, f *os.File, filename string, errh syntax.ErrorHandler, pragh syntax.PragmaHandler) *syntax.File {
@@ -197,7 +197,7 @@ type cvDeclKey struct {
 
 func logosRecheckHook(conf *types2.Config, pkg *types2.Package, info *types2.Info, files []*syntax.File) bool {
 	logosHintsBegin(pkg, info, files)
-	logosBindBegin(pkg, conf.Logos)
+	logosBindBegin(pkg, files, conf.Logos)
 	if conf.Logos {
 		types2.LogosSealExportedReadonly(pkg, info, files)
 		conf.LogosProvenReadonly = logosProvenReadonlyMap(pkg)

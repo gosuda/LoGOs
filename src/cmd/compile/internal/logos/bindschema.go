@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,24 +14,94 @@ import (
 	"strconv"
 	"strings"
 
+	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/bindir"
 )
 
 const maxBindTypeDepth = 32
 
-type bindExtractor struct {
-	pkg     *types2.Package
-	isLogos bool
-	handles map[string]*types2.Named
-	unions  map[string]*types2.Named
-	structs map[string]*types2.Named
-	skipped []bindir.SkippedDecl
+// BindDirectives holds source-comment annotations extracted for logos bind.
+type BindDirectives struct {
+	SensitiveTypes map[string]bool
+	SensitiveFuncs map[string]bool
 }
 
-// WriteBindSchema extracts the mobile binding schema of pkg and writes JSON to path.
-func WriteBindSchema(pkg *types2.Package, isLogos bool, path string) error {
-	schema := ExtractBindSchema(pkg, isLogos)
+type bindExtractor struct {
+	pkg        *types2.Package
+	isLogos    bool
+	directives BindDirectives
+	handles    map[string]*types2.Named
+	unions     map[string]*types2.Named
+	structs    map[string]*types2.Named
+	skipped    []bindir.SkippedDecl
+}
+
+// ScanBindDirectives scans leading comment blocks of top-level type and
+// function declarations for //logos:sensitive markers.
+func ScanBindDirectives(files []*syntax.File, sources map[*syntax.File][]byte) BindDirectives {
+	d := BindDirectives{
+		SensitiveTypes: make(map[string]bool),
+		SensitiveFuncs: make(map[string]bool),
+	}
+	for _, file := range files {
+		raw := sources[file]
+		if len(raw) == 0 {
+			continue
+		}
+		lines := bytes.Split(raw, []byte("\n"))
+		for _, decl := range file.DeclList {
+			switch td := decl.(type) {
+			case *syntax.TypeDecl:
+				if td.Name != nil && hasSensitiveCommentAbove(lines, int(td.Pos().Line())) {
+					d.SensitiveTypes[td.Name.Value] = true
+				}
+			case *syntax.FuncDecl:
+				recordSensitiveFunc(&d, lines, td)
+			case *syntax.ConstFuncDecl:
+				if td.Func != nil {
+					recordSensitiveFunc(&d, lines, td.Func)
+				}
+			}
+		}
+	}
+	return d
+}
+
+func recordSensitiveFunc(d *BindDirectives, lines [][]byte, fd *syntax.FuncDecl) {
+	if fd == nil || fd.Name == nil {
+		return
+	}
+	if !hasSensitiveCommentAbove(lines, int(fd.Pos().Line())) {
+		return
+	}
+	key := fd.Name.Value
+	if fd.Recv != nil && fd.Recv.Type != nil {
+		if recv := recvBaseType(fd.Recv.Type); recv != "" {
+			key = recv + "." + key
+		}
+	}
+	d.SensitiveFuncs[key] = true
+}
+
+func hasSensitiveCommentAbove(lines [][]byte, declLine1Based int) bool {
+	idx := declLine1Based - 2 // line immediately above decl (0-based)
+	for idx >= 0 {
+		trimmed := strings.TrimSpace(string(lines[idx]))
+		if !strings.HasPrefix(trimmed, "//") {
+			break
+		}
+		directive := strings.TrimSpace(strings.TrimPrefix(trimmed, "//"))
+		if directive == "logos:sensitive" || strings.HasPrefix(directive, "logos:sensitive ") {
+			return true
+		}
+		idx--
+	}
+	return false
+}
+
+// WriteBindSchema marshals schema as indented JSON to path.
+func WriteBindSchema(schema *bindir.Schema, path string) error {
 	data, err := json.MarshalIndent(schema, "", "\t")
 	if err != nil {
 		return fmt.Errorf("marshal bind schema: %w", err)
@@ -42,14 +113,56 @@ func WriteBindSchema(pkg *types2.Package, isLogos bool, path string) error {
 	return nil
 }
 
+// ApplyBindEscapeFacts promotes synchronous non-escaping const []byte
+// parameters to ZeroCopy using post-escape parameter non-escape masks keyed by
+// "Func" or "Handle.Method".
+func ApplyBindEscapeFacts(schema *bindir.Schema, noEscape map[string][]bool) {
+	if schema == nil || len(noEscape) == 0 {
+		return
+	}
+	applyToFunc := func(key string, fd *bindir.FuncDecl) {
+		if fd.HasContext || fd.Stream != nil {
+			return
+		}
+		mask, ok := noEscape[key]
+		if !ok {
+			return
+		}
+		for i := range fd.Params {
+			if !fd.Params[i].ConstViewBytes {
+				continue
+			}
+			if i < len(mask) && mask[i] {
+				fd.Params[i].ZeroCopy = true
+			}
+		}
+	}
+	for i := range schema.Functions {
+		applyToFunc(schema.Functions[i].Name, &schema.Functions[i])
+	}
+	for hi := range schema.Handles {
+		hName := schema.Handles[hi].Name
+		for mi := range schema.Handles[hi].Methods {
+			m := &schema.Handles[hi].Methods[mi]
+			applyToFunc(hName+"."+m.Name, m)
+		}
+	}
+}
+
 // ExtractBindSchema builds a deterministic bindir.Schema from a type-checked package.
 func ExtractBindSchema(pkg *types2.Package, isLogos bool) *bindir.Schema {
+	return ExtractBindSchemaWithDirectives(pkg, isLogos, BindDirectives{})
+}
+
+// ExtractBindSchemaWithDirectives builds a bindir.Schema incorporating comment directives.
+func ExtractBindSchemaWithDirectives(pkg *types2.Package, isLogos bool, directives BindDirectives) *bindir.Schema {
 	ex := &bindExtractor{
-		pkg:     pkg,
-		isLogos: isLogos,
-		handles: make(map[string]*types2.Named),
-		unions:  make(map[string]*types2.Named),
-		structs: make(map[string]*types2.Named),
+		pkg:        pkg,
+		isLogos:    isLogos,
+		directives: directives,
+		handles:    make(map[string]*types2.Named),
+		unions:     make(map[string]*types2.Named),
+		structs:    make(map[string]*types2.Named),
 	}
 	out := &bindir.Schema{
 		PackageName:  pkg.Name(),
@@ -111,8 +224,9 @@ func ExtractBindSchema(pkg *types2.Package, isLogos bool) *bindir.Schema {
 			continue
 		}
 		out.Structs = append(out.Structs, bindir.StructDecl{
-			Name:   name,
-			Fields: fields,
+			Name:      name,
+			Fields:    fields,
+			Sensitive: directives.SensitiveTypes[name],
 		})
 	}
 
@@ -144,6 +258,7 @@ func ExtractBindSchema(pkg *types2.Package, isLogos bool) *bindir.Schema {
 				ex.skip(name+"."+m.Name(), err.Error())
 				continue
 			}
+			fd.Sensitive = directives.SensitiveFuncs[name+"."+m.Name()]
 			methods = append(methods, fd)
 		}
 		slices.SortFunc(methods, func(a, b bindir.FuncDecl) int {
@@ -172,6 +287,7 @@ func ExtractBindSchema(pkg *types2.Package, isLogos bool) *bindir.Schema {
 			ex.skip(name, err.Error())
 			continue
 		}
+		fd.Sensitive = directives.SensitiveFuncs[name]
 		out.Functions = append(out.Functions, fd)
 	}
 
@@ -315,26 +431,45 @@ func (ex *bindExtractor) extractSignature(name string, sig *types2.Signature, is
 		fd.ValueRec = !isPtr
 	}
 	params := sig.Params()
-	for i := range params.Len() {
+	startIdx := 0
+	if params.Len() > 0 && isContextType(params.At(0).Type()) {
+		fd.HasContext = true
+		startIdx = 1
+	}
+	for i := startIdx; i < params.Len(); i++ {
 		p := params.At(i)
+		if isContextType(p.Type()) {
+			return bindir.FuncDecl{}, errors.New("context.Context must be the first parameter")
+		}
 		pname := p.Name()
 		if pname == "" || pname == "_" {
-			pname = "arg" + strconv.Itoa(i)
+			pname = "arg" + strconv.Itoa(i-startIdx)
 		}
 		tr, err := ex.mapType(p.Type(), 0)
 		if err != nil {
 			return bindir.FuncDecl{}, fmt.Errorf("parameter %s: %w", pname, err)
 		}
 		fd.Params = append(fd.Params, bindir.ParamDecl{
-			Name: pname,
-			Type: tr,
+			Name:           pname,
+			Type:           tr,
+			ConstViewBytes: ex.isLogos && isConstViewByteSlice(p.Type()),
 		})
 	}
+
 	results := sig.Results()
 	resEnd := results.Len()
 	if resEnd > 0 && isErrorType(results.At(resEnd-1).Type()) {
 		fd.HasError = true
 		resEnd--
+	}
+	if resEnd == 1 {
+		if stream, ok, err := ex.extractStreamResult(results.At(0).Type()); ok || err != nil {
+			if err != nil {
+				return bindir.FuncDecl{}, err
+			}
+			fd.Stream = stream
+			return fd, nil
+		}
 	}
 	for i := range resEnd {
 		r := results.At(i)
@@ -348,6 +483,53 @@ func (ex *bindExtractor) extractSignature(name string, sig *types2.Signature, is
 		fd.Results = append(fd.Results, tr)
 	}
 	return fd, nil
+}
+
+func (ex *bindExtractor) extractStreamResult(t types2.Type) (*bindir.StreamDecl, bool, error) {
+	t = types2.Unalias(unwrapReadonlyView(t))
+	if opt, ok := t.(*types2.Option); ok {
+		t = types2.Unalias(unwrapReadonlyView(opt.Elem))
+	}
+	named, ok := t.(*types2.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "iter" {
+		return nil, false, nil
+	}
+	targs := named.TypeArgs()
+	switch named.Obj().Name() {
+	case "Seq":
+		if targs.Len() != 1 {
+			return nil, false, errors.New("invalid iter.Seq instantiation")
+		}
+		item, err := ex.mapType(targs.At(0), 0)
+		if err != nil {
+			return nil, false, fmt.Errorf("iter.Seq item: %w", err)
+		}
+		if containsHandleRef(item) {
+			return nil, false, errors.New("iter.Seq of stateful handles is unsupported")
+		}
+		return &bindir.StreamDecl{Item: item, HasError: false}, true, nil
+	case "Seq2":
+		if targs.Len() != 2 {
+			return nil, false, errors.New("invalid iter.Seq2 instantiation")
+		}
+		errArg := types2.Unalias(unwrapReadonlyView(targs.At(1)))
+		if opt, ok := errArg.(*types2.Option); ok {
+			errArg = types2.Unalias(unwrapReadonlyView(opt.Elem))
+		}
+		if !isErrorType(errArg) {
+			return nil, false, errors.New("iter.Seq2 second type argument must be error for mobile streaming")
+		}
+		item, err := ex.mapType(targs.At(0), 0)
+		if err != nil {
+			return nil, false, fmt.Errorf("iter.Seq2 item: %w", err)
+		}
+		if containsHandleRef(item) {
+			return nil, false, errors.New("iter.Seq2 of stateful handles is unsupported")
+		}
+		return &bindir.StreamDecl{Item: item, HasError: true}, true, nil
+	default:
+		return nil, false, nil
+	}
 }
 
 func (ex *bindExtractor) mapType(t types2.Type, depth int) (bindir.TypeRef, error) {
@@ -402,9 +584,6 @@ func (ex *bindExtractor) mapType(t types2.Type, depth int) (bindir.TypeRef, erro
 				return bindir.TypeRef{}, fmt.Errorf("handle type %s must be passed by pointer", name)
 			}
 		}
-		// Defined basic/slice/map/array types in the current package are not
-		// implicitly convertible from raw wire primitives without knowing the
-		// named type; reject named foreign composites cleanly.
 		if _, isBasic := named.Underlying().(*types2.Basic); !isBasic || named.Obj().Pkg() != nil {
 			return bindir.TypeRef{}, fmt.Errorf("unsupported named type %s", types2.TypeString(t, nil))
 		}
@@ -519,6 +698,31 @@ func mapBasicType(b *types2.Basic) (bindir.TypeRef, error) {
 	default:
 		return bindir.TypeRef{}, fmt.Errorf("unsupported basic type %s", b.Name())
 	}
+}
+
+func isContextType(t types2.Type) bool {
+	t = types2.Unalias(unwrapReadonlyView(t))
+	if opt, ok := t.(*types2.Option); ok {
+		t = types2.Unalias(unwrapReadonlyView(opt.Elem))
+	}
+	named, ok := t.(*types2.Named)
+	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
+		return false
+	}
+	return named.Obj().Pkg().Path() == "context" && named.Obj().Name() == "Context"
+}
+
+func isConstViewByteSlice(t types2.Type) bool {
+	cv := constAsView(t)
+	if cv == nil {
+		return false
+	}
+	sl, ok := types2.Unalias(cv.Elem).(*types2.Slice)
+	if !ok {
+		return false
+	}
+	b, ok := types2.Unalias(sl.Elem()).(*types2.Basic)
+	return ok && b.Kind() == types2.Uint8 && isBuiltinType(sl.Elem())
 }
 
 func (ex *bindExtractor) namedInPkg(t types2.Type, table map[string]*types2.Named) (string, bool) {
