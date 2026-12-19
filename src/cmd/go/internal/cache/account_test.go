@@ -264,3 +264,64 @@ func TestScanDiskCacheConcurrentWithWritesAndTrim(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestScanDiskCacheHardLinkDeduplication(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := []byte("hard-linked-payload-0123456789")
+	outID, _, err := c.Put(dummyID(201), bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := c.fileName(outID, "d")
+	info, err := os.Lstat(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, _ := fileStatMeta(info)
+	if !id.valid {
+		t.Skip("filesystem does not expose inode identity for hard-link deduplication")
+	}
+
+	// Place hard link in a later shard/name so the payload is counted first.
+	linkPath := filepath.Join(dir, "ff", "hardlink-copy.tmp")
+	if err := os.Link(payloadPath, linkPath); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+
+	before, err := c.ScanUsage(ScanOptions{})
+	if err != nil {
+		t.Fatalf("ScanUsage before unlink failed: %v", err)
+	}
+	if !before.Complete || before.HardLinksDeduplicated != 1 {
+		t.Fatalf("before: Complete=%v HardLinksDeduplicated=%d, want true / 1", before.Complete, before.HardLinksDeduplicated)
+	}
+	if before.Payloads.Files != 1 || before.Payloads.LogicalBytes != int64(len(data)) {
+		t.Fatalf("before Payloads = %+v, want 1 file / %d bytes", before.Payloads, len(data))
+	}
+	if before.Unclassified.Files != 0 {
+		t.Fatalf("before Unclassified.Files = %d, want 0 (hard link should be deduplicated)", before.Unclassified.Files)
+	}
+
+	if err := os.Remove(linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	after, err := c.ScanUsage(ScanOptions{})
+	if err != nil {
+		t.Fatalf("ScanUsage after unlink failed: %v", err)
+	}
+	if !after.Complete || after.HardLinksDeduplicated != 0 {
+		t.Fatalf("after: Complete=%v HardLinksDeduplicated=%d, want true / 0", after.Complete, after.HardLinksDeduplicated)
+	}
+	if after.Payloads.Files != 1 || after.Payloads.LogicalBytes != int64(len(data)) {
+		t.Fatalf("after Payloads = %+v, want 1 file / %d bytes", after.Payloads, len(data))
+	}
+	if after.Managed.LogicalBytes != before.Managed.LogicalBytes {
+		t.Fatalf("Managed.LogicalBytes changed after removing hard link: before=%d after=%d", before.Managed.LogicalBytes, after.Managed.LogicalBytes)
+	}
+}
