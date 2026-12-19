@@ -8,7 +8,6 @@ package cache
 import (
 	"bytes"
 	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"internal/godebug"
@@ -19,6 +18,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cmd/go/internal/base"
@@ -80,6 +80,7 @@ type Cache interface {
 type DiskCache struct {
 	dir string
 	now func() time.Time
+	lastSnapshot atomic.Pointer[DiskUsageSnapshot]
 }
 
 // Open opens and returns the cache in the given directory.
@@ -232,46 +233,14 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	} else if n < entrySize {
 		return missing(errors.New("entry file incomplete"))
 	}
-	if entry[0] != 'v' || entry[1] != '1' || entry[2] != ' ' || entry[3+hexSize] != ' ' || entry[3+hexSize+1+hexSize] != ' ' || entry[3+hexSize+1+hexSize+1+20] != ' ' || entry[entrySize-1] != '\n' {
-		return missing(errors.New("invalid header"))
-	}
-	eid, entry := entry[3:3+hexSize], entry[3+hexSize:]
-	eout, entry := entry[1:1+hexSize], entry[1+hexSize:]
-	esize, entry := entry[1:1+20], entry[1+20:]
-	etime, entry := entry[1:1+20], entry[1+20:]
-	var buf [HashSize]byte
-	if _, err := hex.Decode(buf[:], eid); err != nil {
-		return missing(fmt.Errorf("decoding ID: %v", err))
-	} else if buf != id {
-		return missing(errors.New("mismatched ID"))
-	}
-	if _, err := hex.Decode(buf[:], eout); err != nil {
-		return missing(fmt.Errorf("decoding output ID: %v", err))
-	}
-	i := 0
-	for i < len(esize) && esize[i] == ' ' {
-		i++
-	}
-	size, err := strconv.ParseInt(string(esize[i:]), 10, 64)
+	ent, err := parseActionEntryBytes(entry[:entrySize], id)
 	if err != nil {
-		return missing(fmt.Errorf("parsing size: %v", err))
-	} else if size < 0 {
-		return missing(errors.New("negative size"))
-	}
-	i = 0
-	for i < len(etime) && etime[i] == ' ' {
-		i++
-	}
-	tm, err := strconv.ParseInt(string(etime[i:]), 10, 64)
-	if err != nil {
-		return missing(fmt.Errorf("parsing timestamp: %v", err))
-	} else if tm < 0 {
-		return missing(errors.New("negative timestamp"))
+		return missing(err)
 	}
 
 	c.markUsed(name)
 
-	return Entry{buf, size, time.Unix(0, tm)}, nil
+	return ent, nil
 }
 
 // GetFile looks up the action ID in the cache and returns
