@@ -225,7 +225,8 @@ func TestRespectSetgidDir(t *testing.T) {
 	// of `(*Shell).ShowCmd` afterwards as a sanity check.
 	cfg.BuildX = true
 	var cmdBuf strings.Builder
-	sh := NewShell("", &load.TextPrinter{Writer: &cmdBuf})
+	workDir := t.TempDir()
+	sh := NewShell(workDir, &load.TextPrinter{Writer: &cmdBuf})
 
 	setgiddir := t.TempDir()
 
@@ -254,9 +255,9 @@ func TestRespectSetgidDir(t *testing.T) {
 		t.Skip("skipping: Chmod ignored ModeSetgid on " + runtime.GOOS)
 	}
 
-	pkgfile, err := os.CreateTemp("", "pkgfile")
+	pkgfile, err := os.CreateTemp(workDir, "pkgfile")
 	if err != nil {
-		t.Fatalf("os.CreateTemp(\"\", \"pkgfile\"): %v", err)
+		t.Fatalf("os.CreateTemp(%q, \"pkgfile\"): %v", workDir, err)
 	}
 	defer os.Remove(pkgfile.Name())
 	defer pkgfile.Close()
@@ -271,4 +272,108 @@ func TestRespectSetgidDir(t *testing.T) {
 	if got != want {
 		t.Fatalf("moveOrCopyFile(%q, %q): want %q, got %q", dirGIDFile, pkgfile.Name(), want, got)
 	}
+}
+
+func TestMoveOrCopyFileOwnership(t *testing.T) {
+	oldBuildX := cfg.BuildX
+	cfg.BuildX = true
+	t.Cleanup(func() { cfg.BuildX = oldBuildX })
+
+	baseDir := t.TempDir()
+	workDir := filepath.Join(baseDir, "work")
+	lookalikeDir := filepath.Join(baseDir, "work-other")
+	extCacheDir := filepath.Join(baseDir, "extcache")
+	dstDir := filepath.Join(baseDir, "dst")
+	for _, d := range []string{workDir, lookalikeDir, extCacheDir, dstDir} {
+		if err := os.MkdirAll(d, 0o777); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	content := []byte("archive-content-457")
+
+	t.Run("external_cache_is_copied_and_preserved", func(t *testing.T) {
+		src := filepath.Join(extCacheDir, "pkg.a")
+		dst := filepath.Join(dstDir, "ext.a")
+		if err := os.WriteFile(src, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		sh := NewShell(workDir, &load.TextPrinter{Writer: &buf})
+		if err := sh.moveOrCopyFile(dst, src, 0o666, true); err != nil {
+			t.Fatalf("moveOrCopyFile: %v", err)
+		}
+		if got, err := os.ReadFile(src); err != nil || string(got) != string(content) {
+			t.Fatalf("external source was not preserved: got=%q err=%v", got, err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || string(got) != string(content) {
+			t.Fatalf("destination mismatch: got=%q err=%v", got, err)
+		}
+		if want := sh.fmtCmd("", "cp %s %s", src, dst); strings.TrimSpace(buf.String()) != want {
+			t.Fatalf("got cmd %q, want %q", strings.TrimSpace(buf.String()), want)
+		}
+	})
+
+	t.Run("workdir_prefix_lookalike_is_copied", func(t *testing.T) {
+		src := filepath.Join(lookalikeDir, "pkg.a")
+		dst := filepath.Join(dstDir, "lookalike.a")
+		if err := os.WriteFile(src, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		sh := NewShell(workDir, &load.TextPrinter{Writer: &buf})
+		if err := sh.moveOrCopyFile(dst, src, 0o666, true); err != nil {
+			t.Fatalf("moveOrCopyFile: %v", err)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Fatalf("lookalike source was moved: %v", err)
+		}
+		if want := sh.fmtCmd("", "cp %s %s", src, dst); strings.TrimSpace(buf.String()) != want {
+			t.Fatalf("got cmd %q, want %q", strings.TrimSpace(buf.String()), want)
+		}
+	})
+
+	t.Run("empty_workdir_copies_source", func(t *testing.T) {
+		src := filepath.Join(workDir, "empty.a")
+		dst := filepath.Join(dstDir, "empty.a")
+		if err := os.WriteFile(src, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		sh := NewShell("", &load.TextPrinter{Writer: &buf})
+		if err := sh.moveOrCopyFile(dst, src, 0o666, true); err != nil {
+			t.Fatalf("moveOrCopyFile: %v", err)
+		}
+		if _, err := os.Stat(src); err != nil {
+			t.Fatalf("source was moved with empty workDir: %v", err)
+		}
+	})
+
+	t.Run("workdir_file_move_on_unix_copy_on_windows", func(t *testing.T) {
+		src := filepath.Join(workDir, "owned.a")
+		dst := filepath.Join(dstDir, "owned.a")
+		if err := os.WriteFile(src, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		var buf strings.Builder
+		sh := NewShell(workDir, &load.TextPrinter{Writer: &buf})
+		if err := sh.moveOrCopyFile(dst, src, 0o666, true); err != nil {
+			t.Fatalf("moveOrCopyFile: %v", err)
+		}
+		if runtime.GOOS == "windows" {
+			if _, err := os.Stat(src); err != nil {
+				t.Fatalf("expected copy on windows, source missing: %v", err)
+			}
+			if want := sh.fmtCmd("", "cp %s %s", src, dst); strings.TrimSpace(buf.String()) != want {
+				t.Fatalf("got cmd %q, want %q", strings.TrimSpace(buf.String()), want)
+			}
+		} else {
+			if _, err := os.Stat(src); !os.IsNotExist(err) {
+				t.Fatalf("expected move on %s, source still exists: err=%v", runtime.GOOS, err)
+			}
+			if want := sh.fmtCmd("", "mv %s %s", src, dst); strings.TrimSpace(buf.String()) != want {
+				t.Fatalf("got cmd %q, want %q", strings.TrimSpace(buf.String()), want)
+			}
+		}
+	})
 }
