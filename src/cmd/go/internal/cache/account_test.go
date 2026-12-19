@@ -373,3 +373,61 @@ func TestScanDiskCacheHardLinkProtectedLaterAlias(t *testing.T) {
 		t.Fatalf("Protected = %+v, want 1 file / %d bytes", snap.Protected, len(data))
 	}
 }
+
+func TestScanDiskCacheHardLinkUnmanagedFirstProtected(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Place managed payload in shard "ff" so unmanaged "00/alias.tmp" is scanned first.
+	var outID OutputID
+	outID[0] = 0xff
+	outID[HashSize-1] = 0x02
+	payloadPath := c.fileName(outID, "d")
+	data := []byte("unmanaged-first-hardlink-payload")
+	if err := os.WriteFile(payloadPath, data, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, _ := fileStatMeta(info)
+	if !id.valid {
+		t.Skip("filesystem does not expose inode identity for hard-link deduplication")
+	}
+
+	aliasPath := filepath.Join(dir, "00", "alias.tmp")
+	if err := os.Link(payloadPath, aliasPath); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+
+	snap, err := c.ScanUsage(ScanOptions{
+		IsProtected: func(path string, _ fs.FileInfo) bool {
+			return path == payloadPath
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanUsage failed: %v", err)
+	}
+	if !snap.Complete || snap.HardLinksDeduplicated != 1 {
+		t.Fatalf("Complete=%v HardLinksDeduplicated=%d, want true / 1", snap.Complete, snap.HardLinksDeduplicated)
+	}
+	if snap.Unmanaged.Files != 0 || snap.Unmanaged.LogicalBytes != 0 {
+		t.Fatalf("Unmanaged = %+v, want 0 files / 0 bytes after promotion", snap.Unmanaged)
+	}
+	if snap.Unclassified.Files != 0 || snap.Unclassified.LogicalBytes != 0 {
+		t.Fatalf("Unclassified = %+v, want 0 files / 0 bytes after promotion", snap.Unclassified)
+	}
+	if snap.Payloads.Files != 1 || snap.Payloads.LogicalBytes != int64(len(data)) {
+		t.Fatalf("Payloads = %+v, want 1 file / %d bytes", snap.Payloads, len(data))
+	}
+	if snap.Managed.Files != 1 || snap.Managed.LogicalBytes != int64(len(data)) {
+		t.Fatalf("Managed = %+v, want 1 file / %d bytes", snap.Managed, len(data))
+	}
+	if snap.Protected.Files != 1 || snap.Protected.LogicalBytes != int64(len(data)) {
+		t.Fatalf("Protected = %+v, want 1 file / %d bytes", snap.Protected, len(data))
+	}
+}

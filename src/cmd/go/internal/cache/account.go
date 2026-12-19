@@ -26,7 +26,12 @@ type fileIdentity struct {
 }
 
 type fileSeenState struct {
-	protected bool
+	bucket         *UsageCounts
+	managed        bool
+	protected      bool
+	logical        int64
+	allocated      int64
+	allocSupported bool
 }
 
 // errMalformedActionEntry marks an action file that was read from disk but
@@ -56,6 +61,12 @@ func (u *UsageCounts) add(logical, allocated int64, allocSupported bool) {
 	if !allocSupported {
 		u.AllocatedEstimated = true
 	}
+}
+
+func (u *UsageCounts) sub(logical, allocated int64) {
+	u.Files--
+	u.LogicalBytes -= logical
+	u.AllocatedBytes -= allocated
 }
 
 // DiskUsageSnapshot is a point-in-time, read-only accounting snapshot of a
@@ -454,10 +465,21 @@ func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState,
 	if id.valid {
 		if state, dup := seen[id]; dup {
 			snap.HardLinksDeduplicated++
+			if managed && !state.managed {
+				// Promote an unmanaged-first hard link into the managed bucket
+				// so Managed (and Managed - Protected) stay consistent.
+				state.bucket.sub(state.logical, state.allocated)
+				snap.Unmanaged.sub(state.logical, state.allocated)
+				bucket.add(state.logical, state.allocated, state.allocSupported)
+				snap.Managed.add(state.logical, state.allocated, state.allocSupported)
+				state.bucket = bucket
+				state.managed = true
+				seen[id] = state
+			}
 			if managed && !state.protected && isProtected != nil && isProtected(path, info) {
 				state.protected = true
 				seen[id] = state
-				snap.Protected.add(logical, allocated, allocSupported)
+				snap.Protected.add(state.logical, state.allocated, state.allocSupported)
 			}
 			return
 		}
@@ -474,6 +496,13 @@ func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState,
 		snap.Unmanaged.add(logical, allocated, allocSupported)
 	}
 	if id.valid {
-		seen[id] = fileSeenState{protected: protected}
+		seen[id] = fileSeenState{
+			bucket:         bucket,
+			managed:        managed,
+			protected:      protected,
+			logical:        logical,
+			allocated:      allocated,
+			allocSupported: allocSupported,
+		}
 	}
 }
