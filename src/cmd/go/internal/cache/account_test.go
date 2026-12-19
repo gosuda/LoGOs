@@ -1,0 +1,266 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cache
+
+import (
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestScanDiskCacheNonexistentStaysAbsent(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	snap, err := ScanDiskCache(missing, ScanOptions{})
+	if err == nil {
+		t.Fatalf("ScanDiskCache(%q) succeeded, want error", missing)
+	}
+	if snap.Complete {
+		t.Fatalf("snap.Complete = true on missing root, want false")
+	}
+	if snap.CanAuthorizeEviction() {
+		t.Fatalf("CanAuthorizeEviction() = true on missing root, want false")
+	}
+	if _, statErr := os.Lstat(missing); !os.IsNotExist(statErr) {
+		t.Fatalf("missing root was modified or created: %v", statErr)
+	}
+}
+
+func TestScanDiskCacheAccountingAndCategories(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.now = func() time.Time { return now }
+
+	// Two action IDs sharing the same output payload.
+	sharedData := []byte("shared payload bytes 0123456789")
+	out1, _, err := c.Put(dummyID(1), bytes.NewReader(sharedData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, _, err := c.Put(dummyID(2), bytes.NewReader(sharedData))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out1 != out2 {
+		t.Fatalf("expected identical output IDs for shared payload")
+	}
+
+	// Empty payload.
+	if _, _, err := c.Put(dummyID(3), bytes.NewReader(nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Executable entry.
+	exeData := []byte("fake executable binary contents")
+	exeOut, _, err := c.PutExecutable(dummyID(4), "tool", bytes.NewReader(exeData))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Incomplete action record.
+	badAction := c.fileName(dummyID(5), "a")
+	if err := os.WriteFile(badAction, []byte("v1 truncated"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	// Action record pointing to missing target.
+	if err := c.putIndexEntry(dummyID(6), dummyID(999), 42, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unreferenced payload.
+	orphanOut := dummyID(888)
+	orphanPath := c.fileName(orphanOut, "d")
+	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fuzz data (unmanaged).
+	fuzzFile := filepath.Join(c.FuzzDir(), "pkg", "corpus")
+	if err := os.MkdirAll(filepath.Dir(fuzzFile), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	fuzzData := []byte("fuzz-seed-data")
+	if err := os.WriteFile(fuzzFile, fuzzData, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unclassified files (unmanaged).
+	readmeData := []byte("readme")
+	if err := os.WriteFile(filepath.Join(dir, "README"), readmeData, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	unknownInShard := filepath.Join(dir, "00", "notes.tmp")
+	unknownData := []byte("tmp")
+	if err := os.WriteFile(unknownInShard, unknownData, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set an old mtime on one action file and verify scan does NOT refresh it.
+	oldTime := now.Add(-48 * time.Hour).Truncate(time.Second)
+	a1Path := c.fileName(dummyID(1), "a")
+	if err := os.Chtimes(a1Path, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Optional symlink test (skipped if OS denies unprivileged symlink creation).
+	outside := filepath.Join(t.TempDir(), "outside.bin")
+	if err := os.WriteFile(outside, []byte("should-not-be-counted"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	symlinkAdded := false
+	if err := os.Symlink(outside, filepath.Join(dir, "00", "link-d")); err == nil {
+		symlinkAdded = true
+	}
+
+	// Mark executable as protected.
+	exePath := filepath.Join(c.fileName(exeOut, "d"), "tool")
+	snap, err := c.ScanUsage(ScanOptions{
+		Now: func() time.Time { return now },
+		IsProtected: func(path string, _ fs.FileInfo) bool {
+			return path == exePath
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanUsage failed: %v", err)
+	}
+	if !snap.Complete || !snap.CanAuthorizeEviction() {
+		t.Fatalf("expected complete snapshot, got Complete=%v Errors=%v", snap.Complete, snap.ScanErrors)
+	}
+
+	// Verify actions (dummy 1, 2, 3, 4, 5[incomplete], 6[missing target] = 6 files).
+	if snap.Actions.Files != 6 {
+		t.Fatalf("Actions.Files = %d, want 6", snap.Actions.Files)
+	}
+	// Verify payloads (sharedData counted once + empty payload + orphan = 3 files).
+	if snap.Payloads.Files != 3 {
+		t.Fatalf("Payloads.Files = %d, want 3", snap.Payloads.Files)
+	}
+	wantPayloadBytes := int64(len(sharedData) + len("orphan"))
+	if snap.Payloads.LogicalBytes != wantPayloadBytes {
+		t.Fatalf("Payloads.LogicalBytes = %d, want %d", snap.Payloads.LogicalBytes, wantPayloadBytes)
+	}
+	if snap.Executables.Files != 1 || snap.Executables.LogicalBytes != int64(len(exeData)) {
+		t.Fatalf("Executables = %+v, want 1 file / %d bytes", snap.Executables, len(exeData))
+	}
+	if snap.Fuzz.Files != 1 || snap.Fuzz.LogicalBytes != int64(len(fuzzData)) {
+		t.Fatalf("Fuzz = %+v, want 1 file / %d bytes", snap.Fuzz, len(fuzzData))
+	}
+	if snap.Unclassified.Files != 2 || snap.Unclassified.LogicalBytes != int64(len(readmeData)+len(unknownData)) {
+		t.Fatalf("Unclassified = %+v, want 2 files / %d bytes", snap.Unclassified, len(readmeData)+len(unknownData))
+	}
+	if snap.Managed.Files != snap.Actions.Files+snap.Payloads.Files+snap.Executables.Files {
+		t.Fatalf("Managed.Files = %d, want sum of managed categories", snap.Managed.Files)
+	}
+	if snap.Unmanaged.Files != snap.Fuzz.Files+snap.Unclassified.Files {
+		t.Fatalf("Unmanaged.Files = %d, want sum of unmanaged categories", snap.Unmanaged.Files)
+	}
+	if snap.Protected.Files != 1 || snap.Protected.LogicalBytes != int64(len(exeData)) {
+		t.Fatalf("Protected = %+v, want 1 file / %d bytes", snap.Protected, len(exeData))
+	}
+	if snap.IncompleteEntries != 1 {
+		t.Fatalf("IncompleteEntries = %d, want 1", snap.IncompleteEntries)
+	}
+	if snap.MissingTargets != 1 {
+		t.Fatalf("MissingTargets = %d, want 1", snap.MissingTargets)
+	}
+	if snap.UnreferencedPayloads != 1 {
+		t.Fatalf("UnreferencedPayloads = %d, want 1", snap.UnreferencedPayloads)
+	}
+	if symlinkAdded && snap.SymlinksSkipped != 1 {
+		t.Fatalf("SymlinksSkipped = %d, want 1", snap.SymlinksSkipped)
+	}
+	if runtime.GOOS == "windows" && !snap.Managed.AllocatedEstimated {
+		t.Fatalf("expected AllocatedEstimated=true on windows")
+	}
+
+	// Verify mtime was NOT refreshed by ScanUsage.
+	info, err := os.Stat(a1Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(oldTime) {
+		t.Fatalf("ScanUsage refreshed mtime: got %v, want %v", info.ModTime(), oldTime)
+	}
+
+	// Verify LastUsageSnapshot was stored and a subsequent failed scan does not replace it.
+	last, ok := c.LastUsageSnapshot()
+	if !ok || !last.Complete {
+		t.Fatalf("LastUsageSnapshot() = (%v, %v), want complete snapshot", last.Complete, ok)
+	}
+	cBad := &DiskCache{dir: filepath.Join(t.TempDir(), "gone"), now: c.now}
+	cBad.lastSnapshot.Store(&last)
+	if _, err := cBad.ScanUsage(ScanOptions{}); err == nil {
+		t.Fatalf("expected error scanning gone directory")
+	}
+	stillLast, ok := cBad.LastUsageSnapshot()
+	if !ok || stillLast.Root != last.Root || !stillLast.Complete {
+		t.Fatalf("failed scan overwrote LastUsageSnapshot: got (%+v, %v)", stillLast, ok)
+	}
+}
+
+func TestScanDiskCacheConcurrentWithWritesAndTrim(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+
+	// Writer goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			payload := []byte(fmt.Sprintf("payload-%d", i))
+			_, _, _ = c.Put(dummyID(100+i), bytes.NewReader(payload))
+		}
+		close(stop)
+	}()
+
+	// Scanner goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				snap, _ := c.ScanUsage(ScanOptions{})
+				if !snap.Complete && snap.CanAuthorizeEviction() {
+					t.Errorf("incomplete snapshot authorized eviction")
+				}
+			}
+		}
+	}()
+
+	// Trimmer goroutine.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = c.Trim()
+			}
+		}
+	}()
+
+	wg.Wait()
+}
