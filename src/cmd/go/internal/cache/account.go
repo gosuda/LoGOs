@@ -1,0 +1,448 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cache
+
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// fileIdentity uniquely identifies a stored file on filesystems that expose
+// device and inode numbers.
+type fileIdentity struct {
+	dev   uint64
+	ino   uint64
+	valid bool
+}
+
+// UsageCounts holds file count, logical byte count, and allocated byte count
+// for one cache category. When AllocatedEstimated is true, AllocatedBytes fell
+// back to logical file sizes because the platform or filesystem did not report
+// block allocation.
+type UsageCounts struct {
+	Files              int64
+	LogicalBytes       int64
+	AllocatedBytes     int64
+	AllocatedEstimated bool
+}
+
+func (u *UsageCounts) add(logical, allocated int64, allocSupported bool) {
+	u.Files++
+	u.LogicalBytes += logical
+	u.AllocatedBytes += allocated
+	if !allocSupported {
+		u.AllocatedEstimated = true
+	}
+}
+
+// DiskUsageSnapshot is a point-in-time, read-only accounting snapshot of a
+// local disk cache directory.
+//
+// Each stored file is counted once. Managed bytes (Actions, Payloads,
+// Executables) are kept separate from Protected (a subset of Managed) and
+// Unmanaged (Fuzz, Unclassified). MissingTargets, UnreferencedPayloads, and
+// IncompleteEntries are snapshot observations only and must not be treated as
+// proof of safe deletion without fresh checks.
+type DiskUsageSnapshot struct {
+	Root       string
+	ScannedAt  time.Time
+	Complete   bool
+	ScanErrors []string
+
+	Actions      UsageCounts
+	Payloads     UsageCounts
+	Executables  UsageCounts
+	Fuzz         UsageCounts
+	Unclassified UsageCounts
+
+	Managed   UsageCounts
+	Protected UsageCounts
+	Unmanaged UsageCounts
+
+	SymlinksSkipped       int64
+	HardLinksDeduplicated int64
+	MissingTargets        int64
+	UnreferencedPayloads  int64
+	IncompleteEntries     int64
+}
+
+// CanAuthorizeEviction reports whether this snapshot is complete enough to
+// inform cache eviction or admission policies. An incomplete or failed scan
+// never authorizes deletion.
+func (s *DiskUsageSnapshot) CanAuthorizeEviction() bool {
+	return s != nil && s.Complete && len(s.ScanErrors) == 0
+}
+
+// ScanOptions configures a read-only cache disk usage scan.
+type ScanOptions struct {
+	// IsProtected, if non-nil, classifies whether a managed cache file is
+	// protected from eviction. Protected files are still counted once inside
+	// Managed and additionally tallied in Protected.
+	IsProtected func(path string, info fs.FileInfo) bool
+
+	// Now provides the snapshot timestamp. Defaults to time.Now.
+	Now func() time.Time
+}
+
+// ScanUsage performs a read-only accounting scan of c's directory without
+// initializing subdirectories, refreshing mtimes, following symlinks, or
+// trimming entries. Only a complete snapshot replaces the cached last snapshot.
+func (c *DiskCache) ScanUsage(opts ScanOptions) (DiskUsageSnapshot, error) {
+	if opts.Now == nil {
+		opts.Now = c.now
+	}
+	snap, err := ScanDiskCache(c.dir, opts)
+	if err == nil && snap.Complete {
+		copySnap := snap
+		c.lastSnapshot.Store(&copySnap)
+	}
+	return snap, err
+}
+
+// LastUsageSnapshot returns the most recent complete usage snapshot recorded
+// for c, if any.
+func (c *DiskCache) LastUsageSnapshot() (DiskUsageSnapshot, bool) {
+	p := c.lastSnapshot.Load()
+	if p == nil {
+		return DiskUsageSnapshot{}, false
+	}
+	return *p, true
+}
+
+// ScanDiskCache performs a read-only disk usage scan of dir.
+//
+// It does not create dir or any subdirectories, does not call markUsed or
+// os.Chtimes, does not follow symlinks, and does not modify or delete any
+// files. A nonexistent root returns an error and leaves the filesystem
+// untouched.
+func ScanDiskCache(dir string, opts ScanOptions) (DiskUsageSnapshot, error) {
+	now := time.Now
+	if opts.Now != nil {
+		now = opts.Now
+	}
+	snap := DiskUsageSnapshot{
+		Root:      dir,
+		ScannedAt: now(),
+	}
+
+	rootInfo, err := os.Lstat(dir)
+	if err != nil {
+		snap.recordError(dir, err)
+		return snap, err
+	}
+	if rootInfo.Mode()&fs.ModeSymlink != 0 {
+		err := &fs.PathError{Op: "scan", Path: dir, Err: errors.New("cache root is a symlink")}
+		snap.SymlinksSkipped++
+		snap.recordError(dir, err)
+		return snap, err
+	}
+	if !rootInfo.IsDir() {
+		err := &fs.PathError{Op: "scan", Path: dir, Err: errors.New("not a directory")}
+		snap.recordError(dir, err)
+		return snap, err
+	}
+
+	topEntries, err := os.ReadDir(dir)
+	if err != nil {
+		snap.recordError(dir, err)
+		return snap, nil
+	}
+
+	seenFiles := make(map[fileIdentity]struct{})
+	referencedOutputs := make(map[OutputID]int64)
+	presentOutputs := make(map[OutputID]struct{})
+
+	for _, de := range topEntries {
+		name := de.Name()
+		full := filepath.Join(dir, name)
+		info, err := os.Lstat(full)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				snap.recordError(full, err)
+			}
+			continue
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			snap.SymlinksSkipped++
+			continue
+		}
+
+		switch {
+		case name == "fuzz" && info.IsDir():
+			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
+				addUniqueFile(&snap, seenFiles, &snap.Fuzz, false, false, path, fi, opts.IsProtected)
+			}, &snap)
+
+		case isHexShardName(name) && info.IsDir():
+			scanHexShard(full, &snap, seenFiles, referencedOutputs, presentOutputs, opts.IsProtected)
+
+		case info.IsDir():
+			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
+				addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, false, path, fi, opts.IsProtected)
+			}, &snap)
+
+		default:
+			addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, false, full, info, opts.IsProtected)
+		}
+	}
+
+	for outID, refCount := range referencedOutputs {
+		if _, ok := presentOutputs[outID]; !ok {
+			snap.MissingTargets += refCount
+		}
+	}
+	for outID := range presentOutputs {
+		if _, ok := referencedOutputs[outID]; !ok {
+			snap.UnreferencedPayloads++
+		}
+	}
+
+	snap.Complete = len(snap.ScanErrors) == 0
+	return snap, nil
+}
+
+func (s *DiskUsageSnapshot) recordError(path string, err error) {
+	s.ScanErrors = append(s.ScanErrors, fmt.Sprintf("%s: %v", path, err))
+}
+
+func isHexShardName(name string) bool {
+	if len(name) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseOutputIDName(name string) (OutputID, bool) {
+	if !strings.HasSuffix(name, "-d") {
+		return OutputID{}, false
+	}
+	hexPart := strings.TrimSuffix(name, "-d")
+	if len(hexPart) != hexSize {
+		return OutputID{}, false
+	}
+	var out OutputID
+	if _, err := hex.Decode(out[:], []byte(hexPart)); err != nil {
+		return OutputID{}, false
+	}
+	return out, true
+}
+
+func parseActionIDName(name string) (ActionID, bool) {
+	if !strings.HasSuffix(name, "-a") {
+		return ActionID{}, false
+	}
+	hexPart := strings.TrimSuffix(name, "-a")
+	if len(hexPart) != hexSize {
+		return ActionID{}, false
+	}
+	var id ActionID
+	if _, err := hex.Decode(id[:], []byte(hexPart)); err != nil {
+		return ActionID{}, false
+	}
+	return id, true
+}
+
+// readActionEntryReadOnly parses a v1 action entry file without calling
+// markUsed or mutating mtime.
+func readActionEntryReadOnly(path string, expectedID ActionID) (Entry, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return Entry{}, err
+	}
+	defer f.Close()
+
+	entry := make([]byte, entrySize+1)
+	if n, err := io.ReadFull(f, entry); n > entrySize {
+		return Entry{}, errors.New("too long")
+	} else if err != io.ErrUnexpectedEOF {
+		if err == io.EOF {
+			return Entry{}, errors.New("file is empty")
+		}
+		return Entry{}, err
+	} else if n < entrySize {
+		return Entry{}, errors.New("entry file incomplete")
+	}
+	return parseActionEntryBytes(entry[:entrySize], expectedID)
+}
+
+func parseActionEntryBytes(entry []byte, expectedID ActionID) (Entry, error) {
+	if len(entry) != entrySize {
+		return Entry{}, errors.New("invalid entry size")
+	}
+	if entry[0] != 'v' || entry[1] != '1' || entry[2] != ' ' || entry[3+hexSize] != ' ' || entry[3+hexSize+1+hexSize] != ' ' || entry[3+hexSize+1+hexSize+1+20] != ' ' || entry[entrySize-1] != '\n' {
+		return Entry{}, errors.New("invalid header")
+	}
+	eid, rest := entry[3:3+hexSize], entry[3+hexSize:]
+	eout, rest := rest[1:1+hexSize], rest[1+hexSize:]
+	esize, rest := rest[1:1+20], rest[1+20:]
+	etime := rest[1 : 1+20]
+
+	var buf [HashSize]byte
+	if _, err := hex.Decode(buf[:], eid); err != nil {
+		return Entry{}, fmt.Errorf("decoding ID: %v", err)
+	} else if buf != expectedID {
+		return Entry{}, errors.New("mismatched ID")
+	}
+	if _, err := hex.Decode(buf[:], eout); err != nil {
+		return Entry{}, fmt.Errorf("decoding output ID: %v", err)
+	}
+	i := 0
+	for i < len(esize) && esize[i] == ' ' {
+		i++
+	}
+	size, err := strconv.ParseInt(string(esize[i:]), 10, 64)
+	if err != nil {
+		return Entry{}, fmt.Errorf("parsing size: %v", err)
+	} else if size < 0 {
+		return Entry{}, errors.New("negative size")
+	}
+	i = 0
+	for i < len(etime) && etime[i] == ' ' {
+		i++
+	}
+	tm, err := strconv.ParseInt(string(etime[i:]), 10, 64)
+	if err != nil {
+		return Entry{}, fmt.Errorf("parsing timestamp: %v", err)
+	} else if tm < 0 {
+		return Entry{}, errors.New("negative timestamp")
+	}
+	return Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, nil
+}
+
+func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]struct{}, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, isProtected func(string, fs.FileInfo) bool) {
+	entries, err := os.ReadDir(subdir)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			snap.recordError(subdir, err)
+		}
+		return
+	}
+
+	for _, de := range entries {
+		name := de.Name()
+		full := filepath.Join(subdir, name)
+		info, err := os.Lstat(full)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				snap.recordError(full, err)
+			}
+			continue
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			snap.SymlinksSkipped++
+			continue
+		}
+
+		if id, ok := parseActionIDName(name); ok && info.Mode().IsRegular() {
+			addUniqueFile(snap, seenFiles, &snap.Actions, true, false, full, info, isProtected)
+			ent, err := readActionEntryReadOnly(full, id)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					snap.IncompleteEntries++
+				}
+				continue
+			}
+			referencedOutputs[ent.OutputID]++
+			continue
+		}
+
+		if outID, ok := parseOutputIDName(name); ok {
+			if info.IsDir() {
+				presentOutputs[outID] = struct{}{}
+				var fileCount int
+				scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
+					fileCount++
+					addUniqueFile(snap, seenFiles, &snap.Executables, true, false, path, fi, isProtected)
+				}, snap)
+				if fileCount != 1 {
+					snap.IncompleteEntries++
+				}
+				continue
+			}
+			if info.Mode().IsRegular() {
+				presentOutputs[outID] = struct{}{}
+				addUniqueFile(snap, seenFiles, &snap.Payloads, true, false, full, info, isProtected)
+				continue
+			}
+		}
+
+		if info.IsDir() {
+			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
+				addUniqueFile(snap, seenFiles, &snap.Unclassified, false, false, path, fi, isProtected)
+			}, snap)
+			continue
+		}
+		addUniqueFile(snap, seenFiles, &snap.Unclassified, false, false, full, info, isProtected)
+	}
+}
+
+func scanTreeReadOnly(root string, visit func(path string, info fs.FileInfo), snap *DiskUsageSnapshot) {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			snap.recordError(root, err)
+		}
+		return
+	}
+	for _, de := range entries {
+		full := filepath.Join(root, de.Name())
+		info, err := os.Lstat(full)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				snap.recordError(full, err)
+			}
+			continue
+		}
+		if info.Mode()&fs.ModeSymlink != 0 {
+			snap.SymlinksSkipped++
+			continue
+		}
+		if info.IsDir() {
+			scanTreeReadOnly(full, visit, snap)
+			continue
+		}
+		if info.Mode().IsRegular() {
+			visit(full, info)
+		}
+	}
+}
+
+func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]struct{}, bucket *UsageCounts, managed bool, _ bool, path string, info fs.FileInfo, isProtected func(string, fs.FileInfo) bool) {
+	if !info.Mode().IsRegular() {
+		return
+	}
+	id, allocated, allocSupported := fileStatMeta(info)
+	if id.valid {
+		if _, dup := seen[id]; dup {
+			snap.HardLinksDeduplicated++
+			return
+		}
+		seen[id] = struct{}{}
+	}
+	logical := info.Size()
+	bucket.add(logical, allocated, allocSupported)
+	if managed {
+		snap.Managed.add(logical, allocated, allocSupported)
+		if isProtected != nil && isProtected(path, info) {
+			snap.Protected.add(logical, allocated, allocSupported)
+		}
+	} else {
+		snap.Unmanaged.add(logical, allocated, allocSupported)
+	}
+}
