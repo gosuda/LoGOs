@@ -2071,6 +2071,7 @@ func BuildInstallFunc(b *Builder, ctx context.Context, a *Action) (err error) {
 
 	a1 := a.Deps[0]
 	a.buildID = a1.buildID
+	a.exportID = a1.exportID
 	if a.json != nil {
 		a.json.BuildID = a.buildID
 	}
