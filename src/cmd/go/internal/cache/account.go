@@ -25,6 +25,19 @@ type fileIdentity struct {
 	valid bool
 }
 
+type fileSeenState struct {
+	protected bool
+}
+
+// errMalformedActionEntry marks an action file that was read from disk but
+// contained invalid or incomplete metadata, distinguishing it from filesystem
+// I/O or permission errors.
+var errMalformedActionEntry = errors.New("malformed action entry")
+
+func malformedActionError(err error) error {
+	return fmt.Errorf("%w: %v", errMalformedActionEntry, err)
+}
+
 // UsageCounts holds file count, logical byte count, and allocated byte count
 // for one cache category. When AllocatedEstimated is true, AllocatedBytes fell
 // back to logical file sizes because the platform or filesystem did not report
@@ -158,7 +171,7 @@ func ScanDiskCache(dir string, opts ScanOptions) (DiskUsageSnapshot, error) {
 		return snap, err
 	}
 
-	seenFiles := make(map[fileIdentity]struct{})
+	seenFiles := make(map[fileIdentity]fileSeenState)
 	referencedOutputs := make(map[OutputID]int64)
 	presentOutputs := make(map[OutputID]struct{})
 
@@ -269,16 +282,20 @@ func readActionEntryReadOnly(path string, expectedID ActionID) (Entry, error) {
 
 	entry := make([]byte, entrySize+1)
 	if n, err := io.ReadFull(f, entry); n > entrySize {
-		return Entry{}, errors.New("too long")
+		return Entry{}, malformedActionError(errors.New("too long"))
 	} else if err != io.ErrUnexpectedEOF {
 		if err == io.EOF {
-			return Entry{}, errors.New("file is empty")
+			return Entry{}, malformedActionError(errors.New("file is empty"))
 		}
 		return Entry{}, err
 	} else if n < entrySize {
-		return Entry{}, errors.New("entry file incomplete")
+		return Entry{}, malformedActionError(errors.New("entry file incomplete"))
 	}
-	return parseActionEntryBytes(entry[:entrySize], expectedID)
+	ent, err := parseActionEntryBytes(entry[:entrySize], expectedID)
+	if err != nil {
+		return Entry{}, malformedActionError(err)
+	}
+	return ent, nil
 }
 
 func parseActionEntryBytes(entry []byte, expectedID ActionID) (Entry, error) {
@@ -325,7 +342,7 @@ func parseActionEntryBytes(entry []byte, expectedID ActionID) (Entry, error) {
 	return Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, nil
 }
 
-func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]struct{}, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, isProtected func(string, fs.FileInfo) bool) {
+func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]fileSeenState, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, isProtected func(string, fs.FileInfo) bool) {
 	entries, err := os.ReadDir(subdir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -353,8 +370,13 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 			addUniqueFile(snap, seenFiles, &snap.Actions, true, full, info, isProtected)
 			ent, err := readActionEntryReadOnly(full, id)
 			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
+				if errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				if errors.Is(err, errMalformedActionEntry) {
 					snap.IncompleteEntries++
+				} else {
+					snap.recordError(full, err)
 				}
 				continue
 			}
@@ -423,26 +445,35 @@ func scanTreeReadOnly(root string, visit func(path string, info fs.FileInfo), sn
 	}
 }
 
-func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]struct{}, bucket *UsageCounts, managed bool, path string, info fs.FileInfo, isProtected func(string, fs.FileInfo) bool) {
+func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState, bucket *UsageCounts, managed bool, path string, info fs.FileInfo, isProtected func(string, fs.FileInfo) bool) {
 	if !info.Mode().IsRegular() {
 		return
 	}
 	id, allocated, allocSupported := fileStatMeta(info)
+	logical := info.Size()
 	if id.valid {
-		if _, dup := seen[id]; dup {
+		if state, dup := seen[id]; dup {
 			snap.HardLinksDeduplicated++
+			if managed && !state.protected && isProtected != nil && isProtected(path, info) {
+				state.protected = true
+				seen[id] = state
+				snap.Protected.add(logical, allocated, allocSupported)
+			}
 			return
 		}
-		seen[id] = struct{}{}
 	}
-	logical := info.Size()
 	bucket.add(logical, allocated, allocSupported)
+	protected := false
 	if managed {
 		snap.Managed.add(logical, allocated, allocSupported)
 		if isProtected != nil && isProtected(path, info) {
+			protected = true
 			snap.Protected.add(logical, allocated, allocSupported)
 		}
 	} else {
 		snap.Unmanaged.add(logical, allocated, allocSupported)
+	}
+	if id.valid {
+		seen[id] = fileSeenState{protected: protected}
 	}
 }

@@ -325,3 +325,51 @@ func TestScanDiskCacheHardLinkDeduplication(t *testing.T) {
 		t.Fatalf("Managed.LogicalBytes changed after removing hard link: before=%d after=%d", before.Managed.LogicalBytes, after.Managed.LogicalBytes)
 	}
 }
+
+func TestScanDiskCacheHardLinkProtectedLaterAlias(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	data := []byte("protected-hard-linked-payload-012345")
+	outID, _, err := c.Put(dummyID(301), bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := c.fileName(outID, "d")
+	info, err := os.Lstat(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _, _ := fileStatMeta(info)
+	if !id.valid {
+		t.Skip("filesystem does not expose inode identity for hard-link deduplication")
+	}
+
+	// Create a second managed output path in shard "ff" hard-linked to the same inode.
+	var laterOut OutputID
+	laterOut[0] = 0xff
+	laterOut[HashSize-1] = 0x01
+	laterPath := c.fileName(laterOut, "d")
+	if err := os.Link(payloadPath, laterPath); err != nil {
+		t.Skipf("os.Link unsupported: %v", err)
+	}
+
+	// Protect only the later alias; Protected must still count the file once.
+	snap, err := c.ScanUsage(ScanOptions{
+		IsProtected: func(path string, _ fs.FileInfo) bool {
+			return path == laterPath
+		},
+	})
+	if err != nil {
+		t.Fatalf("ScanUsage failed: %v", err)
+	}
+	if !snap.Complete || snap.HardLinksDeduplicated != 1 {
+		t.Fatalf("Complete=%v HardLinksDeduplicated=%d, want true / 1", snap.Complete, snap.HardLinksDeduplicated)
+	}
+	if snap.Protected.Files != 1 || snap.Protected.LogicalBytes != int64(len(data)) {
+		t.Fatalf("Protected = %+v, want 1 file / %d bytes", snap.Protected, len(data))
+	}
+}

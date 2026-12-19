@@ -438,9 +438,6 @@ func (c *DiskCache) Trim() error {
 		subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
 		c.trimSubdir(subdir, cutoff)
 	}
-	// Record a read-only snapshot using the shared accounting logic.
-	// Ignore errors so a partial scan never fails Trim or authorizes deletion.
-	_, _ = c.ScanUsage(ScanOptions{Now: func() time.Time { return now }})
 
 	return nil
 }
