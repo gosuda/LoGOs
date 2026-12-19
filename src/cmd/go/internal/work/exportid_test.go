@@ -145,3 +145,70 @@ func TestReadArchiveExportIDIgnoresHeaderBuildID(t *testing.T) {
 		t.Fatalf("export IDs differed only by header build id: %q vs %q", id1, id2)
 	}
 }
+
+func TestReadArchiveExportIDIncludesLogosMember(t *testing.T) {
+	oldToolchain := cfg.BuildToolchainName
+	cfg.BuildToolchainName = "gc"
+	t.Cleanup(func() { cfg.BuildToolchainName = oldToolchain })
+
+	dir := t.TempDir()
+	a1 := filepath.Join(dir, "logos1.a")
+	a2 := filepath.Join(dir, "logos2.a")
+	a3 := filepath.Join(dir, "logos3.a")
+	pkgdef := "go object windows amd64 go1.27\nbuild id \"aaa/111\"\n\n$$B\nexport-bytes\n"
+	if err := os.WriteFile(a1, buildTestArchive([][2]string{
+		{"__.PKGDEF", pkgdef},
+		{"_go_.o", "obj-v1"},
+		{"__.LOGOS", "comptime template v1"},
+	}), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	// Changing only _go_.o must preserve the export ID.
+	if err := os.WriteFile(a2, buildTestArchive([][2]string{
+		{"__.PKGDEF", pkgdef},
+		{"_go_.o", "obj-v2-different-length"},
+		{"__.LOGOS", "comptime template v1"},
+	}), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	// Changing __.LOGOS with identical __.PKGDEF must change the export ID.
+	if err := os.WriteFile(a3, buildTestArchive([][2]string{
+		{"__.PKGDEF", pkgdef},
+		{"_go_.o", "obj-v1"},
+		{"__.LOGOS", "comptime template v2"},
+	}), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	id1, ok1 := readArchiveExportID(a1)
+	id2, ok2 := readArchiveExportID(a2)
+	id3, ok3 := readArchiveExportID(a3)
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatalf("readArchiveExportID failed: ok1=%v ok2=%v ok3=%v", ok1, ok2, ok3)
+	}
+	if id1 != id2 {
+		t.Fatalf("export IDs differed when only _go_.o changed: %q vs %q", id1, id2)
+	}
+	if id1 == id3 {
+		t.Fatalf("expected different export ID after __.LOGOS changed: %q", id1)
+	}
+}
+
+func TestReadArchiveExportIDOversizedHeader(t *testing.T) {
+	oldToolchain := cfg.BuildToolchainName
+	cfg.BuildToolchainName = "gc"
+	t.Cleanup(func() { cfg.BuildToolchainName = oldToolchain })
+
+	var buf bytes.Buffer
+	buf.WriteString(arMagic)
+	fmt.Fprintf(&buf, "%-16s%-12d%-6d%-6d%-8o%-10d`\n", "__.PKGDEF", 0, 0, 0, 0o644, 9999999999)
+	buf.WriteString("tiny")
+
+	p := filepath.Join(t.TempDir(), "oversized.a")
+	if err := os.WriteFile(p, buf.Bytes(), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := readArchiveExportID(p); ok {
+		t.Fatalf("expected false for oversized __.PKGDEF header")
+	}
+}
