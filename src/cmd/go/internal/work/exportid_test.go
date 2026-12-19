@@ -201,7 +201,7 @@ func TestReadArchiveExportIDOversizedHeader(t *testing.T) {
 
 	var buf bytes.Buffer
 	buf.WriteString(arMagic)
-	fmt.Fprintf(&buf, "%-16s%-12d%-6d%-6d%-8o%-10d`\n", "__.PKGDEF", 0, 0, 0, 0o644, 9999999999)
+	fmt.Fprintf(&buf, "%-16s%-12d%-6d%-6d%-8o%-10d`\n", "__.PKGDEF", 0, 0, 0, 0o644, int64(9999999999))
 	buf.WriteString("tiny")
 
 	p := filepath.Join(t.TempDir(), "oversized.a")
