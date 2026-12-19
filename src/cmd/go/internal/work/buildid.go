@@ -496,6 +496,11 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 				a.json.BuildID = a.buildID
 			}
 			a.built = target
+			if a.Mode == "build" {
+				if eid, ok := readArchiveExportID(target); ok {
+					a.exportID = eid
+				}
+			}
 			// Poison a.Target to catch uses later in the build.
 			a.Target = "DO NOT USE - " + a.Mode
 			return true
@@ -595,6 +600,11 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 			a.built = file
 			a.Target = "DO NOT USE - using cache"
 			a.buildID = buildID
+			if a.Mode == "build" {
+				if eid, ok := readArchiveExportID(file); ok {
+					a.exportID = eid
+				}
+			}
 			if a.json != nil {
 				a.json.BuildID = a.buildID
 			}
@@ -719,6 +729,11 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 
 	// Replace with new content-based ID.
 	a.buildID = newID
+	if a.Mode == "build" {
+		if eid, ok := readArchiveExportID(target); ok {
+			a.exportID = eid
+		}
+	}
 	if a.json != nil {
 		a.json.BuildID = a.buildID
 	}

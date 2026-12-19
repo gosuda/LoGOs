@@ -180,7 +180,7 @@ func writeLogosSynthActionID(h io.Writer, synth []*Action) {
 		line = append(line[:0], "synthimport "...)
 		line = append(line, a1.Package.ImportPath...)
 		line = append(line, ' ')
-		line = append(line, contentID(a1.buildID)...)
+		line = append(line, a1.compileInputID()...)
 		line = append(line, '\n')
 		h.Write(line)
 	}

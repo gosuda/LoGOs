@@ -111,6 +111,7 @@ type Action struct {
 	cachedExecutable string         // the cached executable, if CacheExecutable was set
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
+	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
 
 	IgnoreFail      bool // whether to run f even if dependencies fail
