@@ -13,6 +13,7 @@ import re
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
 import tomllib
 from dataclasses import asdict, dataclass
@@ -714,7 +715,12 @@ def arguments() -> argparse.Namespace:
         "--out", type=Path, required=True, help="new evidence directory"
     )
     parser.add_argument(
-        "--cache-root", type=Path, help="reusable isolated build caches"
+        "--cache-root",
+        type=Path,
+        help=(
+            "reusable isolated build caches; by default a temporary per-run "
+            "cache is used and removed at exit"
+        ),
     )
     parser.add_argument(
         "--only", action="append", default=[], help="case id; repeat to select cases"
@@ -735,6 +741,13 @@ def arguments() -> argparse.Namespace:
 
 def main() -> int:
     args = arguments()
+    if args.cache_root is not None:
+        return replay(args, args.cache_root.resolve())
+    with tempfile.TemporaryDirectory(prefix="logos-dogfood-") as temporary:
+        return replay(args, Path(temporary) / "cache")
+
+
+def replay(args: argparse.Namespace, caches: Path) -> int:
     if args.timeout <= 0 or args.jobs <= 0:
         raise ValueError("timeout and jobs must be positive")
     manifest: Path = args.manifest.resolve()
@@ -754,7 +767,6 @@ def main() -> int:
         raise ValueError("evidence already exists; choose a new --out directory")
     modules: Path = args.module_cache.resolve()
     source_root: Path = args.source_root.resolve()
-    caches: Path = (args.cache_root or out / "cache").resolve()
     binaries = {
         name: path.resolve() if path else None
         for name, path in (

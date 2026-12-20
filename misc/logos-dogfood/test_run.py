@@ -574,5 +574,325 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual((self.work / "logos.toml").read_bytes(), original)
 
 
+FAKE_GO = """\
+#!/usr/bin/env python3
+import json
+import os
+import signal
+import sys
+from pathlib import Path
+
+
+def claim(gate: Path) -> Path | None:
+    for slot in sorted(gate.glob("slot-*")):
+        try:
+            os.close(os.open(slot / "claimed", os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            continue
+        return slot
+    return None
+
+
+def rendezvous(gate: Path, cache: Path) -> None:
+    signal.alarm(120)
+    slot = claim(gate)
+    if slot is None:
+        sys.exit(3)
+    ready = os.open(slot / "ready", os.O_WRONLY | os.O_NONBLOCK)
+    try:
+        os.write(ready, f"{os.getpid()} {cache}\\n".encode())
+    finally:
+        os.close(ready)
+    release = os.open(slot / "release", os.O_RDONLY)
+    try:
+        os.read(release, 1)
+    finally:
+        os.close(release)
+
+
+args = sys.argv[1:]
+if args[:1] == ["version"]:
+    print("go version go1.27.5 dogfood-fake")
+elif args[:2] == ["env", "-json"]:
+    values = {
+        "GOROOT": "/nonexistent/goroot",
+        "GOTOOLDIR": "/nonexistent/goroot/pkg/tool",
+    }
+    print(json.dumps({key: values.get(key, "") for key in args[2:]}))
+elif args and args[0] in ("build", "test"):
+    cache = Path(os.environ["GOCACHE"])
+    cache.mkdir(parents=True, exist_ok=True)
+    gate = os.environ.get("GO_GATE_DIR")
+    if gate is not None:
+        rendezvous(Path(gate), cache)
+    marker = cache / "compiled.marker"
+    hit = marker.exists()
+    marker.write_text("compiled\\n")
+    with (cache / "invocations.log").open("a") as log:
+        log.write(("hit" if hit else "miss") + "\\n")
+    trace = Path(os.environ["GOMODCACHE"]) / "cache-trace.log"
+    with trace.open("a") as log:
+        log.write(
+            os.getcwd()
+            + " "
+            + os.environ["GOCACHE"]
+            + " "
+            + ("hit" if hit else "miss")
+            + "\\n"
+        )
+    sys.exit(int(os.environ.get("FAKE_GO_FAIL", "0")))
+else:
+    sys.exit(2)
+"""
+
+GATE_TIMEOUT = 60
+
+
+class Rendezvous:
+    """FIFO gate: each fake build announces its pid and cache, then parks until released."""
+
+    def __init__(self, directory: Path, slots: int) -> None:
+        self.directory = directory
+        self.fds: list[tuple[int, int]] = []
+        for index in range(slots):
+            slot = directory / f"slot-{index}"
+            slot.mkdir(parents=True)
+            os.mkfifo(slot / "ready")
+            os.mkfifo(slot / "release")
+            ready = os.open(slot / "ready", os.O_RDONLY | os.O_NONBLOCK)
+            release = os.open(slot / "release", os.O_RDWR | os.O_NONBLOCK)
+            self.fds.append((ready, release))
+
+    @property
+    def env(self) -> dict[str, str]:
+        return {"GO_GATE_DIR": str(self.directory)}
+
+    def await_ready(self, index: int) -> tuple[int, Path]:
+        import select
+
+        ready, _ = self.fds[index]
+        readable, _, _ = select.select([ready], [], [], GATE_TIMEOUT)
+        if not readable:
+            raise TimeoutError(f"build {index} did not reach the gate")
+        pid, _, cache = os.read(ready, 4096).decode().partition(" ")
+        return int(pid), Path(cache.strip())
+
+    def release(self, index: int) -> None:
+        _, release = self.fds[index]
+        os.write(release, b"g")
+
+    def close(self) -> None:
+        for ready, release in self.fds:
+            os.close(ready)
+            os.close(release)
+
+
+@unittest.skipUnless(os.name == "posix", "replay subprocesses require POSIX exec")
+class ReplayCacheTests(unittest.TestCase):
+    """Implicit caches belong to one run; explicit roots and evidence persist."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir()
+        fixture = self.root / "fixture"
+        source = fixture / "source"
+        source.mkdir(parents=True)
+        (source / "go.mod").write_text("module example.com/replay\n")
+        (source / "main.go").write_text("package replay\n")
+        modules = fixture / "modules"
+        modules.mkdir()
+        (modules / "sentinel.txt").write_text("module cache sentinel\n")
+        digest = tree_hash(source, ("go.mod", "main.go"))
+        entry = {
+            "source_kind": "local",
+            "source": "source",
+            "module": "example.com/replay",
+            "upstream": "https://example.com/replay",
+            "cohort": "reference",
+            "backend": "go-only",
+            "cgo": 0,
+            "operation": "build",
+            "sum": digest,
+        }
+        (fixture / "manifest.json").write_text(
+            json.dumps([{"id": "alpha", **entry}, {"id": "beta", **entry}])
+        )
+        self.fixture = fixture
+        self.go = self.root / "fake-go"
+        self.go.write_text(FAKE_GO)
+        self.go.chmod(0o755)
+        prior = self.root / "prior-evidence"
+        prior.mkdir()
+        (prior / "sentinel.txt").write_text("prior evidence sentinel\n")
+
+    def environment(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        return {**os.environ, "TMPDIR": str(self.tmp), **(extra or {})}
+
+    def command(self, out: Path, *extra: str) -> list[str]:
+        return [
+            sys.executable,
+            str(Path(__file__).with_name("run.py")),
+            "--manifest",
+            str(self.fixture / "manifest.json"),
+            "--go-oracle",
+            str(self.go),
+            "--go-candidate",
+            str(self.go),
+            "--source-root",
+            str(self.root),
+            "--module-cache",
+            str(self.fixture / "modules"),
+            "--stage",
+            "oracle",
+            "--out",
+            str(out),
+            *extra,
+        ]
+
+    def replay(
+        self, out: Path, *extra: str, env: dict[str, str] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            self.command(out, *extra),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            env=self.environment(env),
+        )
+
+    def spawn(
+        self, out: Path, env: dict[str, str] | None = None
+    ) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            self.command(out),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=self.environment(env),
+        )
+
+    def trace(self) -> list[tuple[str, str, str]]:
+        lines = (self.fixture / "modules" / "cache-trace.log").read_text().splitlines()
+        rows: list[tuple[str, str, str]] = []
+        for line in lines:
+            work, _, outcome = line.rpartition(" ")
+            cwd, _, gocache = work.rpartition(" ")
+            rows.append((cwd, gocache, outcome))
+        return rows
+
+    def assert_released(self, caches: set[Path]) -> None:
+        self.assertEqual(list(self.tmp.iterdir()), [])
+        for cache in caches:
+            self.assertFalse(cache.exists())
+
+    def test_implicit_cache_reused_within_run_then_released(self) -> None:
+        out = self.root / "evidence"
+        gate = Rendezvous(self.root / "gate", 2)
+        process = self.spawn(out, gate.env)
+        self.addCleanup(process.kill)
+        try:
+            for index in range(2):
+                _, cache = gate.await_ready(index)
+                self.assertTrue(cache.is_dir())
+                gate.release(index)
+            _, stderr = process.communicate(timeout=120)
+        finally:
+            gate.close()
+        self.assertEqual(process.returncode, 0, stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        self.assertFalse((out / "cache").exists())
+        rows = self.trace()
+        self.assertEqual(len(rows), 2)
+        caches = {Path(gocache) for _, gocache, _ in rows}
+        self.assertEqual(len(caches), 1)
+        self.assertTrue(next(iter(caches)).is_relative_to(self.tmp))
+        self.assertTrue(all(cwd.startswith(str(out / "work")) for cwd, _, _ in rows))
+        self.assertEqual([outcome for _, _, outcome in rows], ["miss", "hit"])
+        self.assert_released(caches)
+
+    def test_failed_run_releases_implicit_cache_and_preserves_evidence(self) -> None:
+        out = self.root / "evidence"
+        result = self.replay(out, env={"FAKE_GO_FAIL": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        self.assertEqual(report["counts"]["upstream-failed"], 2)
+        self.assertFalse((out / "cache").exists())
+        self.assert_released({Path(gocache) for _, gocache, _ in self.trace()})
+        self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
+        self.assertTrue((self.fixture / "modules" / "sentinel.txt").exists())
+
+    def test_interrupt_releases_implicit_cache(self) -> None:
+        out = self.root / "evidence"
+        gate = Rendezvous(self.root / "gate", 1)
+        process = self.spawn(out, gate.env)
+        self.addCleanup(process.kill)
+        try:
+            pid, cache = gate.await_ready(0)
+            self.assertTrue(cache.is_dir())
+            process.send_signal(signal.SIGINT)
+            process.communicate(timeout=60)
+        finally:
+            gate.close()
+        self.assertNotEqual(process.returncode, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertFalse((out / "cache").exists())
+        self.assertTrue((out / "report.json").exists())
+        self.assert_released({cache})
+        self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
+
+    def test_concurrent_replays_use_separate_temporary_caches(self) -> None:
+        outs = [self.root / "evidence-1", self.root / "evidence-2"]
+        gates = [Rendezvous(self.root / f"gate-{index}", 2) for index in range(2)]
+        processes = [self.spawn(out, gate.env) for out, gate in zip(outs, gates)]
+        for process in processes:
+            self.addCleanup(process.kill)
+        try:
+            for index in range(2):
+                for gate in gates:
+                    gate.await_ready(index)
+                for gate in gates:
+                    gate.release(index)
+            outputs = [process.communicate(timeout=120) for process in processes]
+        finally:
+            for gate in gates:
+                gate.close()
+        self.assertTrue(all(process.returncode == 0 for process in processes), outputs)
+        rows = self.trace()
+        self.assert_released({Path(gocache) for _, gocache, _ in rows})
+        per_out: dict[str, list[tuple[str, str]]] = {}
+        for cwd, gocache, outcome in rows:
+            owner = next(out for out in outs if cwd.startswith(str(out / "work")))
+            per_out.setdefault(str(owner), []).append((gocache, outcome))
+        self.assertEqual(len(per_out), 2)
+        caches = {gocache for runs in per_out.values() for gocache, _ in runs}
+        self.assertEqual(len(caches), 2)
+        for runs in per_out.values():
+            self.assertEqual(len({gocache for gocache, _ in runs}), 1)
+            self.assertEqual(sorted(outcome for _, outcome in runs), ["hit", "miss"])
+        self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
+
+    def test_explicit_cache_root_persists_across_runs(self) -> None:
+        cache_root = self.root / "explicit-cache"
+        cache_root.mkdir()
+        sentinel = cache_root / "sentinel.txt"
+        sentinel.write_text("explicit cache sentinel\n")
+        for name in ("evidence-1", "evidence-2"):
+            result = self.replay(self.root / name, "--cache-root", str(cache_root))
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sentinel.read_text(), "explicit cache sentinel\n")
+        self.assertTrue((cache_root / "oracle").is_dir())
+        invocations = (cache_root / "oracle" / "invocations.log").read_text().split()
+        self.assertEqual(invocations, ["miss", "hit", "hit", "hit"])
+        self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
+        self.assertTrue((self.fixture / "modules" / "sentinel.txt").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
