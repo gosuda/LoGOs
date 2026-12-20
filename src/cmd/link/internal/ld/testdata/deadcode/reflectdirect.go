@@ -4,7 +4,10 @@
 
 package main
 
-import "reflect"
+import (
+	"fmt"
+	"reflect"
+)
 
 type Target struct{}
 
@@ -14,5 +17,9 @@ func (Target) Unrelated() int { return 2 }
 func main() {
 	var t Target
 	v := reflect.ValueOf(t)
-	_ = v.MethodByName("Wanted").Call(nil)
+	out := v.MethodByName("Wanted").Call(nil)
+	if len(out) != 1 || out[0].Int() != 1 {
+		panic(fmt.Sprintf("got %v, want 1", out))
+	}
+	fmt.Println("ok")
 }
