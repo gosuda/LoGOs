@@ -377,28 +377,13 @@ func schemeEnd(s string) int {
 }
 
 func (b URI) resolveParsed(r URI) URI {
-	if r.Scheme != "" {
+	if r.Scheme != "" || r.HasAuthority || r.HasHost || r.HasUser || r.HasPassword || r.HasPort {
+		scheme := b.Scheme
+		if r.Scheme != "" {
+			scheme = r.Scheme
+		}
 		return slashForAuthority(URI{
-			Scheme:       r.Scheme,
-			User:         r.User,
-			Password:     r.Password,
-			Host:         r.Host,
-			Port:         r.Port,
-			Path:         Encoded(removeDotSegments(renderEncoded(r.Path, isPathChar))),
-			Query:        r.Query,
-			Fragment:     r.Fragment,
-			HasUser:      r.HasUser,
-			HasPassword:  r.HasPassword,
-			HasHost:      r.HasHost,
-			HasPort:      r.HasPort,
-			HasAuthority: r.HasAuthority,
-			HasQuery:     r.HasQuery,
-			HasFragment:  r.HasFragment,
-		})
-	}
-	if r.HasAuthority || r.HasHost || r.HasUser || r.HasPassword || r.HasPort {
-		return slashForAuthority(URI{
-			Scheme:       b.Scheme,
+			Scheme:       scheme,
 			User:         r.User,
 			Password:     r.Password,
 			Host:         r.Host,
