@@ -242,7 +242,7 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	}
 
 	c.markUsed(name)
-	if !verify {
+	if !verify && c.evict.enabled.Load() {
 		c.markOutputReused(ent.OutputID)
 	}
 
@@ -443,6 +443,7 @@ func (c *DiskCache) Trim() error {
 		subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
 		c.trimSubdir(subdir, cutoff)
 	}
+	c.pruneOrphanReuseMarkers(cutoff)
 
 	return nil
 }
@@ -586,6 +587,10 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 	var out OutputID
 	h.Sum(out[:0])
 
+	// Coordinate output reuse/creation and index entry publication with Evict.
+	unlockPut := c.acquirePutLock()
+	defer unlockPut()
+
 	// Copy to cached output file (if not already present).
 	fileMode := fs.FileMode(0o666)
 	if executableName != "" {
@@ -660,6 +665,11 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 			var out2 OutputID
 			h.Sum(out2[:0])
 			if out == out2 {
+				now := c.now()
+				os.Chtimes(name, now, now)
+				if executableName != "" {
+					os.Chtimes(c.fileName(out, "d"), now, now)
+				}
 				return nil
 			}
 		}
@@ -686,6 +696,11 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// File now exists with correct size.
 		// Only one possible zero-length file, so contents are OK too.
 		// Early return here makes sure there's a "last byte" for code below.
+		now := c.now()
+		os.Chtimes(name, now, now)
+		if executableName != "" {
+			os.Chtimes(c.fileName(out, "d"), now, now)
+		}
 		return nil
 	}
 

@@ -14,6 +14,9 @@ import (
 func tryLockFileExclusive(*os.File) (bool, error) {
 	return false, errors.ErrUnsupported
 }
+func lockFileShared(*os.File) error {
+	return errors.ErrUnsupported
+}
 
 func unlockFile(*os.File) error {
 	return errors.ErrUnsupported

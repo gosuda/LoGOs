@@ -17,7 +17,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"cmd/go/internal/lockedfile"
 )
+
+// tryLockExclusive is overridden only in tests to simulate unsupported locks.
+var tryLockExclusive = tryLockFileExclusive
 
 const (
 	defaultEvictTriggerRatio   = 0.90
@@ -122,16 +127,19 @@ type evictPersistedState struct {
 	lastSweepAt          time.Time
 	lastManagedBytes     int64
 	lastReclaimedBytes   int64
+	pendingWrittenBytes  int64
 	consecutiveFruitless int
 	backoffUntil         time.Time
 	lastProtectedShare   float64
 }
 
 type evictState struct {
+	enabled  atomic.Bool
 	policyMu sync.RWMutex
 	policy   EvictPolicy
 
 	sweepMu      sync.Mutex
+	putRW        sync.RWMutex
 	writtenBytes atomic.Int64
 
 	reusedMu   sync.RWMutex
@@ -223,9 +231,19 @@ func (c *DiskCache) BeginActiveLease() *ActiveLease {
 
 // SetEvictPolicy sets the budget-triggered eviction policy invoked by Trim.
 func (c *DiskCache) SetEvictPolicy(policy EvictPolicy) {
+	enabled := policy.SoftBudgetBytes > 0
 	c.evict.policyMu.Lock()
 	c.evict.policy = policy
 	c.evict.policyMu.Unlock()
+	c.evict.enabled.Store(enabled)
+	if enabled {
+		// Pre-create evict.lock so concurrent Put calls in this or other
+		// processes coordinate immediately before the first Evict sweep.
+		lockPath := filepath.Join(c.dir, evictLockFileName)
+		if f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666); err == nil {
+			_ = f.Close()
+		}
+	}
 }
 
 // LastEvictResult returns the most recent Evict result recorded for c, if any.
@@ -251,11 +269,44 @@ func (c *DiskCache) recordEvictWrite(size int64) {
 	}
 }
 
+// acquirePutLock holds an in-process and cross-process shared lock across
+// output reuse/creation and action index publication so Evict cannot delete
+// an existing output while Put is attaching a new action to it. When eviction
+// is disabled and evict.lock does not exist, it avoids creating the lock file.
+func (c *DiskCache) acquirePutLock() func() {
+	c.evict.putRW.RLock()
+	lockPath := filepath.Join(c.dir, evictLockFileName)
+	var (
+		f   *os.File
+		err error
+	)
+	if c.evict.enabled.Load() {
+		f, err = os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
+	} else {
+		f, err = os.Open(lockPath)
+	}
+	if err != nil {
+		return c.evict.putRW.RUnlock
+	}
+	if lockErr := lockFileShared(f); lockErr != nil {
+		_ = f.Close()
+		return c.evict.putRW.RUnlock
+	}
+	return func() {
+		_ = unlockFile(f)
+		_ = f.Close()
+		c.evict.putRW.RUnlock()
+	}
+}
+
 func (c *DiskCache) reuseMarkerPath(out OutputID) string {
 	return filepath.Join(c.dir, evictReuseDirName, fmt.Sprintf("%02x", out[0]), fmt.Sprintf("%x", out))
 }
 
 func (c *DiskCache) markOutputReused(out OutputID) {
+	if !c.evict.enabled.Load() {
+		return
+	}
 	c.evict.reusedMu.RLock()
 	_, seen := c.evict.reusedSeen[out]
 	c.evict.reusedMu.RUnlock()
@@ -309,8 +360,19 @@ func (c *DiskCache) evictIfConfigured() {
 	}
 	norm := policy.normalized()
 	now := c.now()
-	state := c.readEvictState()
-	written := c.evict.writtenBytes.Load()
+	delta := c.evict.writtenBytes.Swap(0)
+	var state evictPersistedState
+	if delta > 0 {
+		var ok bool
+		state, ok = c.addPendingEvictWrites(delta)
+		if !ok {
+			state = c.readEvictState()
+			state.pendingWrittenBytes += delta
+			c.evict.writtenBytes.Add(delta)
+		}
+	} else {
+		state = c.readEvictState()
+	}
 
 	if !norm.IgnoreBackoff && !state.backoffUntil.IsZero() && now.Before(state.backoffUntil) {
 		c.recordEvictResult(EvictResult{
@@ -319,7 +381,7 @@ func (c *DiskCache) evictIfConfigured() {
 		})
 		return
 	}
-	if norm.WriteCheckInterval > 0 && !state.lastSweepAt.IsZero() && written < norm.WriteCheckInterval && now.Sub(state.lastSweepAt) < trimInterval {
+	if norm.WriteCheckInterval > 0 && !state.lastSweepAt.IsZero() && state.pendingWrittenBytes < norm.WriteCheckInterval && now.Sub(state.lastSweepAt) < trimInterval {
 		c.recordEvictResult(EvictResult{
 			SkippedReason: "write-interval",
 			BackoffUntil:  state.backoffUntil,
@@ -468,31 +530,38 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 	}
 	defer c.evict.sweepMu.Unlock()
 
+	// Lock ordering: sweepMu -> putRW -> evict.lock -> evict-state.txt.
+	c.evict.putRW.Lock()
+	defer c.evict.putRW.Unlock()
+
 	lockPath := filepath.Join(c.dir, evictLockFileName)
 	lockFile, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
-	if err == nil {
-		locked, lockErr := tryLockFileExclusive(lockFile)
-		if lockErr != nil && !errors.Is(lockErr, errors.ErrUnsupported) {
-			_ = lockFile.Close()
-			res := EvictResult{SkippedReason: "lock-error"}
-			c.recordEvictResult(res)
-			return res, lockErr
-		}
-		if lockErr == nil && !locked {
-			_ = lockFile.Close()
-			res := EvictResult{SkippedReason: "lock-busy"}
-			c.recordEvictResult(res)
-			return res, nil
-		}
-		if locked {
-			defer func() {
-				_ = unlockFile(lockFile)
-				_ = lockFile.Close()
-			}()
-		} else {
-			_ = lockFile.Close()
-		}
+	if err != nil {
+		res := EvictResult{SkippedReason: "lock-error"}
+		c.recordEvictResult(res)
+		return res, err
 	}
+	locked, lockErr := tryLockExclusive(lockFile)
+	if lockErr != nil {
+		_ = lockFile.Close()
+		reason := "lock-error"
+		if errors.Is(lockErr, errors.ErrUnsupported) {
+			reason = "lock-unsupported"
+		}
+		res := EvictResult{SkippedReason: reason}
+		c.recordEvictResult(res)
+		return res, lockErr
+	}
+	if !locked {
+		_ = lockFile.Close()
+		res := EvictResult{SkippedReason: "lock-busy"}
+		c.recordEvictResult(res)
+		return res, nil
+	}
+	defer func() {
+		_ = unlockFile(lockFile)
+		_ = lockFile.Close()
+	}()
 
 	state := c.readEvictState()
 	if !policy.IgnoreBackoff && !state.backoffUntil.IsZero() && now.Before(state.backoffUntil) {
@@ -504,8 +573,8 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 		return res, nil
 	}
 
-	c.evict.writtenBytes.Store(0)
-
+	flushedBefore := state.pendingWrittenBytes
+	localDelta := c.evict.writtenBytes.Swap(0)
 	triggerBytes := int64(float64(policy.SoftBudgetBytes) * policy.TriggerRatio)
 	targetBytes := int64(float64(policy.SoftBudgetBytes) * policy.TargetRatio)
 	mixedCutoff := now.Add(-policy.MixedVersionGrace)
@@ -548,6 +617,9 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 	}
 
 	if scanErr != nil || !snap.CanAuthorizeEviction() {
+		if localDelta > 0 {
+			c.evict.writtenBytes.Add(localDelta)
+		}
 		res.SkippedReason = "incomplete-scan"
 		c.recordEvictResult(res)
 		return res, scanErr
@@ -561,7 +633,7 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 		state.lastProtectedShare = res.ProtectedShare
 		state.consecutiveFruitless = 0
 		state.backoffUntil = time.Time{}
-		_ = c.writeEvictState(state)
+		_ = c.commitEvictState(state, flushedBefore)
 		c.recordEvictResult(res)
 		return res, nil
 	}
@@ -572,7 +644,7 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 	if idx.malformedActions > 0 {
 		res.SkippedReason = "malformed-entries"
 		res.SkippedIncomplete = idx.malformedActions
-		c.finishFruitlessSweep(&state, &res, policy, now)
+		c.finishFruitlessSweep(&state, flushedBefore, &res, policy, now)
 		return res, nil
 	}
 
@@ -818,7 +890,7 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 
 	if totalReclaimed == 0 && estimatedManaged >= triggerBytes {
 		res.SkippedReason = "no-reclaimable"
-		c.finishFruitlessSweep(&state, &res, policy, now)
+		c.finishFruitlessSweep(&state, flushedBefore, &res, policy, now)
 		return res, nil
 	}
 
@@ -828,12 +900,12 @@ func (c *DiskCache) Evict(policy EvictPolicy) (EvictResult, error) {
 	state.lastProtectedShare = res.ProtectedShare
 	state.consecutiveFruitless = 0
 	state.backoffUntil = time.Time{}
-	_ = c.writeEvictState(state)
+	_ = c.commitEvictState(state, flushedBefore)
 	c.recordEvictResult(res)
 	return res, nil
 }
 
-func (c *DiskCache) finishFruitlessSweep(state *evictPersistedState, res *EvictResult, policy EvictPolicy, now time.Time) {
+func (c *DiskCache) finishFruitlessSweep(state *evictPersistedState, flushedBefore int64, res *EvictResult, policy EvictPolicy, now time.Time) {
 	state.lastSweepAt = now
 	state.lastManagedBytes = res.ManagedBytesAfter
 	state.lastReclaimedBytes = 0
@@ -855,7 +927,7 @@ func (c *DiskCache) finishFruitlessSweep(state *evictPersistedState, res *EvictR
 		state.backoffUntil = time.Time{}
 		res.BackoffUntil = time.Time{}
 	}
-	_ = c.writeEvictState(*state)
+	_ = c.commitEvictState(*state, flushedBefore)
 
 	if policy.DebugLog != nil {
 		policy.DebugLog(fmt.Sprintf(
@@ -1083,11 +1155,51 @@ func (c *DiskCache) pruneStaleReuseMarkers(present map[OutputID]*evictOutputEntr
 	return removed
 }
 
-func (c *DiskCache) readEvictState() evictPersistedState {
-	data, err := os.ReadFile(filepath.Join(c.dir, evictStateFileName))
+// pruneOrphanReuseMarkers cleans reuse markers whose corresponding output file
+// no longer exists and whose marker mtime is older than cutoff. Called during
+// age-based Trim even when budget eviction is disabled.
+func (c *DiskCache) pruneOrphanReuseMarkers(cutoff time.Time) {
+	reuseRoot := filepath.Join(c.dir, evictReuseDirName)
+	shards, err := os.ReadDir(reuseRoot)
 	if err != nil {
-		return evictPersistedState{}
+		return
 	}
+	for _, sh := range shards {
+		if !isHexShardName(sh.Name()) || !sh.IsDir() {
+			continue
+		}
+		subdir := filepath.Join(reuseRoot, sh.Name())
+		entries, err := os.ReadDir(subdir)
+		if err != nil {
+			continue
+		}
+		for _, de := range entries {
+			name := de.Name()
+			if len(name) != hexSize {
+				continue
+			}
+			var out OutputID
+			if _, err := hex.Decode(out[:], []byte(name)); err != nil {
+				continue
+			}
+			if _, err := os.Lstat(c.fileName(out, "d")); err == nil || !errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			full := filepath.Join(subdir, name)
+			info, err := os.Lstat(full)
+			if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+				continue
+			}
+			if os.Remove(full) == nil {
+				c.evict.reusedMu.Lock()
+				delete(c.evict.reusedSeen, out)
+				c.evict.reusedMu.Unlock()
+			}
+		}
+	}
+}
+
+func parseEvictState(data []byte) evictPersistedState {
 	var st evictPersistedState
 	for _, line := range strings.Split(string(data), "\n") {
 		k, v, ok := strings.Cut(strings.TrimSpace(line), "=")
@@ -1107,6 +1219,10 @@ func (c *DiskCache) readEvictState() evictPersistedState {
 			if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 				st.lastReclaimedBytes = n
 			}
+		case "pendingWrittenBytes":
+			if n, err := strconv.ParseInt(v, 10, 64); err == nil && n >= 0 {
+				st.pendingWrittenBytes = n
+			}
 		case "consecutiveFruitless":
 			if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 				st.consecutiveFruitless = n
@@ -1124,7 +1240,7 @@ func (c *DiskCache) readEvictState() evictPersistedState {
 	return st
 }
 
-func (c *DiskCache) writeEvictState(st evictPersistedState) error {
+func formatEvictState(st evictPersistedState) []byte {
 	var lastSweepNS, backoffNS int64
 	if !st.lastSweepAt.IsZero() {
 		lastSweepNS = st.lastSweepAt.UnixNano()
@@ -1132,28 +1248,46 @@ func (c *DiskCache) writeEvictState(st evictPersistedState) error {
 	if !st.backoffUntil.IsZero() {
 		backoffNS = st.backoffUntil.UnixNano()
 	}
-	content := fmt.Sprintf(
-		"lastSweepAt=%d\nlastManagedBytes=%d\nlastReclaimedBytes=%d\nconsecutiveFruitless=%d\nbackoffUntil=%d\nlastProtectedShare=%.6f\n",
-		lastSweepNS, st.lastManagedBytes, st.lastReclaimedBytes, st.consecutiveFruitless, backoffNS, st.lastProtectedShare,
+	return fmt.Appendf(
+		nil,
+		"lastSweepAt=%d\nlastManagedBytes=%d\nlastReclaimedBytes=%d\npendingWrittenBytes=%d\nconsecutiveFruitless=%d\nbackoffUntil=%d\nlastProtectedShare=%.6f\n",
+		lastSweepNS, st.lastManagedBytes, st.lastReclaimedBytes, st.pendingWrittenBytes, st.consecutiveFruitless, backoffNS, st.lastProtectedShare,
 	)
-	target := filepath.Join(c.dir, evictStateFileName)
-	tmp, err := os.CreateTemp(c.dir, "evict-state-*.tmp")
+}
+
+func (c *DiskCache) readEvictState() evictPersistedState {
+	data, err := lockedfile.Read(filepath.Join(c.dir, evictStateFileName))
 	if err != nil {
-		return err
+		data, err = os.ReadFile(filepath.Join(c.dir, evictStateFileName))
+		if err != nil {
+			return evictPersistedState{}
+		}
 	}
-	tmpName := tmp.Name()
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
+	return parseEvictState(data)
+}
+
+func (c *DiskCache) addPendingEvictWrites(delta int64) (evictPersistedState, bool) {
+	var updated evictPersistedState
+	err := lockedfile.Transform(filepath.Join(c.dir, evictStateFileName), func(data []byte) ([]byte, error) {
+		st := parseEvictState(data)
+		st.pendingWrittenBytes += delta
+		updated = st
+		return formatEvictState(st), nil
+	})
+	if err != nil {
+		return evictPersistedState{}, false
 	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return updated, true
+}
+
+func (c *DiskCache) commitEvictState(st evictPersistedState, flushedBefore int64) error {
+	return lockedfile.Transform(filepath.Join(c.dir, evictStateFileName), func(data []byte) ([]byte, error) {
+		cur := parseEvictState(data)
+		remaining := cur.pendingWrittenBytes - flushedBefore
+		if remaining < 0 {
+			remaining = 0
+		}
+		st.pendingWrittenBytes = remaining
+		return formatEvictState(st), nil
+	})
 }

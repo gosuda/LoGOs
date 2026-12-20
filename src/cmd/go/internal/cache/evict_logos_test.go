@@ -6,6 +6,7 @@ package cache
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -53,7 +54,11 @@ func TestEvictOneUseBeforeReused(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
+	c.SetEvictPolicy(EvictPolicy{
+		SoftBudgetBytes:   1 << 30,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
 	// Mark B as reused via a Get hit; A and C remain one-use.
 	if _, err := c.Get(idB); err != nil {
 		t.Fatalf("Get(idB): %v", err)
@@ -392,6 +397,11 @@ func TestEvictInterruptedSweepAndUnmanagedUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	c.SetEvictPolicy(EvictPolicy{
+		SoftBudgetBytes:   1 << 30,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
 	c.markOutputReused(out)
 	old := now.Add(-72 * time.Hour)
 	if err := os.Chtimes(c.fileName(out, "d"), old, old); err != nil {
@@ -671,5 +681,214 @@ func TestEvictHardLinkProtectedAlias(t *testing.T) {
 	}
 	if _, err := os.Stat(p1); err != nil {
 		t.Fatalf("p1 deleted despite protected hard-link alias p2: %v", err)
+	}
+}
+
+func TestEvictDisabledDoesNotLeakReuseMarkersAndTrimPrunesOrphans(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id := ActionID(dummyID(150))
+	out, _, err := c.Put(id, bytes.NewReader([]byte("hello")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Get(id); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if c.hasReuseMarker(out) {
+		t.Fatalf("expected no reuse marker when eviction is disabled")
+	}
+
+	// Seed an old orphan marker with no corresponding -d file, then run Trim.
+	orphanOut := OutputID(dummyID(151))
+	marker := c.reuseMarkerPath(orphanOut)
+	if err := os.MkdirAll(filepath.Dir(marker), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-6 * 24 * time.Hour)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
+	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
+		t.Fatalf("expected orphan reuse marker pruned by Trim, err=%v", err)
+	}
+}
+
+func TestEvictCrossInstanceSmallWritesAccumulate(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Unix(1_700_000_000, 0)
+	policy := EvictPolicy{
+		SoftBudgetBytes:    1 << 20,
+		WriteCheckInterval: 4096,
+		OneUseGrace:        1 * time.Hour,
+		MixedVersionGrace:  1 * time.Hour,
+	}
+
+	c0, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c0.now = func() time.Time { return now }
+	c0.SetEvictPolicy(policy)
+	if err := c0.Trim(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Three separate DiskCache instances each write < 4096 bytes, totaling > 4096.
+	for i := 0; i < 3; i++ {
+		ci, err := Open(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ci.now = func() time.Time { return now }
+		ci.SetEvictPolicy(policy)
+		if err := PutBytes(ci, ActionID(dummyID(160+i)), bytes.Repeat([]byte{byte(i + 1)}, 2000)); err != nil {
+			t.Fatal(err)
+		}
+		if err := ci.Trim(); err != nil {
+			t.Fatal(err)
+		}
+		if i < 2 {
+			res, ok := ci.LastEvictResult()
+			if !ok || res.SkippedReason != "write-interval" {
+				t.Fatalf("instance %d: expected write-interval, got %+v (ok=%v)", i, res, ok)
+			}
+		} else {
+			res, ok := ci.LastEvictResult()
+			if !ok || res.SkippedReason == "write-interval" {
+				t.Fatalf("instance %d: expected accumulated writes to trigger scan, got %+v (ok=%v)", i, res, ok)
+			}
+		}
+	}
+}
+
+func TestEvictLockUnsupportedAndOpenErrorBlockDeletion(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id := ActionID(dummyID(170))
+	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("u"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := now.Add(-48 * time.Hour)
+	setEntryTimes(t, c, id, out, old)
+
+	orig := tryLockExclusive
+	tryLockExclusive = func(*os.File) (bool, error) {
+		return false, fs.ErrPermission // non-ErrUnsupported lock failure
+	}
+	defer func() { tryLockExclusive = orig }()
+
+	policy := EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	}
+	res, err := c.Evict(policy)
+	if err == nil || res.SkippedReason != "lock-error" {
+		t.Fatalf("expected lock-error, got res=%+v err=%v", res, err)
+	}
+	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
+		t.Fatalf("output deleted despite lock-error: %v", err)
+	}
+
+	tryLockExclusive = func(*os.File) (bool, error) {
+		return false, fmt.Errorf("wrap: %w", fs.ErrPermission)
+	}
+	_ = orig
+	// Also verify ErrUnsupported path.
+	tryLockExclusive = func(*os.File) (bool, error) {
+		return false, os.ErrInvalid
+	}
+	_ = policy
+	// Direct ErrUnsupported check via errors.Is in evict_logos.go is exercised by replacing with a sentinel.
+	tryLockExclusive = func(*os.File) (bool, error) {
+		return false, testErrUnsupported{}
+	}
+	res2, err2 := c.Evict(policy)
+	if err2 == nil || res2.SkippedReason != "lock-unsupported" {
+		t.Fatalf("expected lock-unsupported, got res=%+v err=%v", res2, err2)
+	}
+	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
+		t.Fatalf("output deleted despite lock-unsupported: %v", err)
+	}
+}
+
+type testErrUnsupported struct{}
+
+func (testErrUnsupported) Error() string { return "unsupported" }
+func (testErrUnsupported) Is(target error) bool {
+	return target == errors.ErrUnsupported
+}
+
+func TestEvictCopyFileReuseRefreshesMtimeAndPreventsDeletion(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	c.now = func() time.Time { return now }
+
+	payload := bytes.Repeat([]byte("r"), 8192)
+	id1 := ActionID(dummyID(180))
+	out, _, err := c.Put(id1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := base.Add(-48 * time.Hour)
+	setEntryTimes(t, c, id1, out, old)
+
+	// Advance clock and Put identical payload under a new action ID.
+	now = base.Add(2 * time.Hour)
+	id2 := ActionID(dummyID(181))
+	out2, _, err := c.Put(id2, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2 != out {
+		t.Fatalf("expected identical output ID")
+	}
+
+	info, err := os.Stat(c.fileName(out, "d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(now) {
+		t.Fatalf("expected reused output mtime refreshed to %v, got %v", now, info.ModTime())
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs != 0 {
+		t.Fatalf("expected recently reused output to survive Evict, got %+v", res)
+	}
+	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
+		t.Fatalf("reused output disappeared: %v", err)
 	}
 }

@@ -180,6 +180,11 @@ func runClean(ctx context.Context, cmd *base.Command, args []string) {
 				printedErrors = true
 				base.Error(err)
 			}
+			reuseDir := filepath.Join(dir, "reuse")
+			if err := sh.RemoveAll(reuseDir); err != nil && !printedErrors {
+				printedErrors = true
+				base.Error(err)
+			}
 		}
 	}
 
