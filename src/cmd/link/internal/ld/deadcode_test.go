@@ -32,8 +32,8 @@ func TestDeadcode(t *testing.T) {
 		{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
 		{"globalmap", []string{"main.small", "main.effect"},
 			[]string{"main.large"}},
-		{"reflectindirect", []string{"type:.namedata.KeepLocal.", "type:.namedata.KeepGlobal.", "type:.namedata.KeepLit.", "type:.namedata.KeepTable."}, []string{"main.Dead.Unused"}},
-		{"reflectindirect_method", []string{"type:.namedata.KeepIndexed."}, []string{"main.Dead.Unused"}},
+		{"reflectindirect", []string{"main.Target.KeepLocal", "main.Target.KeepGlobal", "main.Target.KeepLit", "main.Target.KeepTable"}, []string{"main.Dead.Unused", "main.Target.hidden"}},
+		{"reflectindexed", []string{"main.Target.KeepFirst", "main.Target.KeepSecond", "main.Target.KeepThird"}, []string{"main.Target.hidden"}},
 		{"reflectdirect", []string{"main.Target.Wanted"}, []string{"main.Target.Unrelated"}},
 	}
 	for _, test := range tests {
@@ -47,7 +47,7 @@ func TestDeadcode(t *testing.T) {
 				t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
 			}
 			for _, pos := range test.pos {
-				if !bytes.Contains(out, []byte(pos+" -> ")) && !bytes.Contains(out, []byte(pos+"\n")) {
+				if !bytes.Contains(out, []byte(pos+"\n")) {
 					t.Errorf("%s should be reachable. Output:\n%s", pos, out)
 				}
 			}
@@ -57,5 +57,46 @@ func TestDeadcode(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDeadcodeExec(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveExec(t)
+	t.Parallel()
+
+	tmpdir := t.TempDir()
+
+	for _, src := range []string{"reflectindirect", "reflectindexed", "reflectdirect"} {
+		for _, inline := range []bool{true, false} {
+			name := src
+			if !inline {
+				name += "_noinline"
+			}
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+
+				file := filepath.Join("testdata", "deadcode", src+".go")
+				exe := filepath.Join(tmpdir, name+".exe")
+
+				args := []string{"build", "-o", exe}
+				if !inline {
+					args = append(args, "-gcflags=-l")
+				}
+				args = append(args, file)
+
+				cmd := testenv.Command(t, testenv.GoToolPath(t), args...)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
+				}
+				out, err := testenv.Command(t, exe).CombinedOutput()
+				if err != nil {
+					t.Fatalf("%s: %v:\n%s", exe, err, out)
+				}
+				if string(out) != "ok\n" {
+					t.Errorf("%s: output %q, want %q", exe, out, "ok\n")
+				}
+			})
+		}
 	}
 }

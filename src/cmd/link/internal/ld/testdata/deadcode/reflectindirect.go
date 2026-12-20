@@ -4,18 +4,22 @@
 
 package main
 
-import "reflect"
+import (
+	"fmt"
+	"reflect"
+)
 
 type Target struct{}
 
-func (Target) KeepLocal() int  { println("KeepLocal"); return 1 }
-func (Target) KeepGlobal() int { println("KeepGlobal"); return 2 }
-func (Target) KeepLit() int    { println("KeepLit"); return 3 }
-func (Target) KeepTable() int  { println("KeepTable"); return 4 }
+func (Target) KeepLocal() int  { return 1 }
+func (Target) KeepGlobal() int { return 2 }
+func (Target) KeepLit() int    { return 3 }
+func (Target) KeepTable() int  { return 4 }
+func (Target) hidden() int     { return 5 }
 
 type Dead struct{}
 
-func (Dead) Unused() int { println("Unused"); return 99 }
+func (Dead) Unused() int { return 99 }
 
 type holder struct {
 	fn func(reflect.Value, string) reflect.Value
@@ -27,18 +31,28 @@ var dispatchTable = []func(reflect.Value, string) reflect.Value{
 	reflect.Value.MethodByName,
 }
 
+func check(v reflect.Value, want int64) {
+	out := v.Call(nil)
+	if len(out) != 1 || out[0].Int() != want {
+		panic(fmt.Sprintf("got %v, want %d", out, want))
+	}
+}
+
 func main() {
 	var t Target
 	v := reflect.ValueOf(t)
 
-	localFn := reflect.Value.MethodByName
-	_ = localFn(v, "KeepLocal").Call(nil)
-	_ = pkgMethodByName(v, "KeepGlobal").Call(nil)
+	check(pkgMethodByName(v, "KeepGlobal"), 2)
 
 	h := holder{fn: reflect.Value.MethodByName}
-	_ = h.fn(v, "KeepLit").Call(nil)
-	_ = dispatchTable[0](v, "KeepTable").Call(nil)
+	check(h.fn(v, "KeepLit"), 3)
+
+	check(dispatchTable[0](v, "KeepTable"), 4)
+	localFn := reflect.Value.MethodByName
+	check(localFn(v, "KeepLocal"), 1)
 
 	var d *Dead
 	_ = d
+
+	fmt.Println("ok")
 }
