@@ -29,7 +29,7 @@ func MarshalOption[T any](v rt.Option[T]) ([]byte, error) {
 		const switch T {
 		case jsonv2.MarshalerTo:
 			var buf bytes.Buffer
-			if err := v.Value.MarshalJSONTo(jsontext.NewEncoder(&buf)); err != nil {
+			if err := v.Value.MarshalJSONTo(jsontext.NewEncoder(&buf, stdjson.DefaultOptionsV1())); err != nil {
 				return stdjson.Marshal(v.Value)
 			}
 			out, cerr := compact.Escaped(buf.Bytes())
