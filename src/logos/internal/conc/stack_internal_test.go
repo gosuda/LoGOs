@@ -5,6 +5,9 @@
 package conc
 
 import (
+	"fmt"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -73,5 +76,259 @@ func TestStacksOfReadsEachGoroutineOfADump(t *testing.T) {
 	}
 	if ids != 3 {
 		t.Errorf("the dump gave %d goroutines, want 3", ids)
+	}
+}
+
+func leakWitnessModulePath(t *testing.T) string {
+	t.Helper()
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		t.Fatal("the test binary records no build information; cannot name its main module")
+	}
+	if info.Main.Path != "" {
+		return info.Main.Path
+	}
+	if pkg, ok := strings.CutSuffix(info.Path, ".test"); ok && pkg != "" {
+		return pkg
+	}
+	t.Fatalf("the test binary records no main module (Main=%+v) and no test main package path (Path=%q)", info.Main, info.Path)
+	return ""
+}
+
+func leakWitnessToolchainSources(t *testing.T, value string) {
+	t.Helper()
+	saved := toolchainSources
+	toolchainSources = value
+	t.Cleanup(func() { toolchainSources = saved })
+}
+
+func leakWitnessSitePC() uintptr {
+	pc, _, _, _ := runtime.Caller(1)
+	return pc
+}
+
+func TestTrimpathOutsideToolchainAdmitsMainModuleFiles(t *testing.T) {
+	leakWitnessToolchainSources(t, "")
+	module := leakWitnessModulePath(t)
+	tests := []struct {
+		name string
+		file string
+		want bool
+	}{
+		{"main package file", module + "/main.go", true},
+		{"nested package file", module + "/internal/queue/next.go", true},
+		{"prefix sibling module", module + "2/queue/queue.go", false},
+		{"hyphen prefix sibling module", module + "-other/main.go", false},
+		{"dependency module", "dep.example.com/lib@v1.2.3/lib.go", false},
+		{"runtime file", "runtime/proc.go", false},
+		{"toolchain package file", "logos/rt/group.go", false},
+	}
+	for _, tt := range tests {
+		if outsideToolchain(tt.file) != tt.want {
+			t.Errorf("%s: outsideToolchain(%q) = %v, want %v: a -trimpath build records no source directory, but files in the main module still count as written by the user", tt.name, tt.file, !tt.want, tt.want)
+		}
+	}
+}
+
+func TestTrimpathChildFindingAttributesMainModuleFrames(t *testing.T) {
+	leakWitnessToolchainSources(t, "")
+	sitePC := leakWitnessSitePC()
+	site := at(sitePC, "the group started this child here")
+	module := leakWitnessModulePath(t)
+	dump := `goroutine 7 [chan receive, 2 minutes]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	runtime/proc.go:461 +0xce
+dep.example.com/lib.Block(...)
+	dep.example.com/lib@v1.2.3/lib.go:31 +0x45
+main.worker(...)
+	` + module + `/main.go:22 +0x45
+`
+	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump)
+	if f.rule != "conc::group_child_stalled" {
+		t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
+	}
+	if len(f.positions) != 2 {
+		t.Fatalf("positions = %+v, want the innermost main-module frame and the spawn site %+v", f.positions, site)
+	}
+	innermost := f.positions[0]
+	if innermost.file != module+"/main.go" || innermost.line != 22 {
+		t.Errorf("positions[0] = %+v, want innermost main-module frame %s/main.go:22; the dependency frame above it is skipped", innermost, module)
+	}
+	if !strings.Contains(innermost.role, "chan receive") {
+		t.Errorf("positions[0].role = %q, want a role describing the goroutine state \"chan receive\"", innermost.role)
+	}
+	if f.positions[1] != site {
+		t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+	}
+}
+
+func TestTrimpathChildFindingWithoutAMainModuleFrameKeepsOnlyTheSpawnSite(t *testing.T) {
+	leakWitnessToolchainSources(t, "")
+	sitePC := leakWitnessSitePC()
+	site := at(sitePC, "the group started this child here")
+	module := leakWitnessModulePath(t)
+	dump := `goroutine 7 [chan receive, 2 minutes]:
+runtime.gopark(0x0?, 0x0?, 0x0?, 0x0?, 0x0?)
+	runtime/proc.go:461 +0xce
+dep.example.com/lib.Block(...)
+	dep.example.com/lib@v1.2.3/lib.go:31 +0x45
+queue.Next(...)
+	` + module + `2/queue/queue.go:31 +0x45
+`
+	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump)
+	if f.rule != "conc::group_child_stalled" {
+		t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
+	}
+	if len(f.positions) != 1 || f.positions[0] != site {
+		t.Errorf("positions = %+v, want only the spawn site %+v: dependency and prefix-sibling frames are not main-module frames", f.positions, site)
+	}
+}
+
+func leakWitnessStack(t *testing.T) []uintptr {
+	t.Helper()
+	var pcs []uintptr
+	leakWitnessMain(&pcs)
+	if len(pcs) < 4 {
+		t.Fatalf("got %d PCs, want the witness frames", len(pcs))
+	}
+	return pcs[:4]
+}
+
+func TestLeakSitesClassifiesTrimmedAndRecordedFrames(t *testing.T) {
+	pcs := leakWitnessStack(t)
+	var stack strings.Builder
+	for i, pc := range pcs {
+		if i > 0 {
+			stack.WriteByte(' ')
+		}
+		fmt.Fprintf(&stack, "0x%x", pc)
+	}
+	stackText := stack.String()
+	entry := func(pc uintptr) (file string, line int) {
+		t.Helper()
+		fn := runtime.FuncForPC(pc)
+		if fn == nil {
+			t.Fatalf("no function for PC %#x", pc)
+		}
+		file, line = fn.FileLine(fn.Entry())
+		return file, line
+	}
+	waitFile, waitLine := entry(pcs[2])
+	startFile, startLine := entry(pcs[3])
+
+	t.Run("trimmed", func(t *testing.T) {
+		leakWitnessToolchainSources(t, "")
+		sites, found := (leakWatch{written: outsideToolchain}).leakSites(stackText)
+		if found || sites != (leakSites{}) {
+			t.Errorf("leakSites = %+v, %v; want no position: a -trimpath build records no source directory, so no frame is the user's", sites, found)
+		}
+	})
+	t.Run("recorded prefix", func(t *testing.T) {
+		leakWitnessToolchainSources(t, "/usr/lib/logos/src/")
+		sites, found := (leakWatch{written: outsideToolchain}).leakSites(stackText)
+		if !found {
+			t.Fatalf("leakSites(%q) found no user frame", stackText)
+		}
+		wantWait := position{file: waitFile, line: waitLine, role: "the goroutine waits here, in " + runtime.FuncForPC(pcs[1]).Name()}
+		if sites[0] != wantWait {
+			t.Errorf("wait position = %+v, want %+v", sites[0], wantWait)
+		}
+		wantStart := position{file: startFile, line: startLine, role: "the goroutine runs the function that starts here"}
+		if sites[1] != wantStart {
+			t.Errorf("origin position = %+v, want %+v", sites[1], wantStart)
+		}
+	})
+	if sites, found := (leakWatch{written: outsideToolchain}).leakSites("not-a-pc"); found || sites != (leakSites{}) {
+		t.Errorf("leakSites of a malformed stack = %+v, %v; want no position", sites, found)
+	}
+}
+
+//go:noinline
+//line /usr/lib/logos/src/runtime/proc.go:461
+func leakWitnessRuntime(pcs *[]uintptr) {
+	var buf [8]uintptr
+	n := runtime.Callers(1, buf[:])
+	*pcs = append((*pcs)[:0], buf[:n]...)
+}
+
+//go:noinline
+//line /usr/lib/logos/src/runtime/proc.go:461
+func leakWitnessToolchain(pcs *[]uintptr) { leakWitnessRuntime(pcs) }
+
+//go:noinline
+//line /home/dev/jobs/queue/queue.go:31
+func leakWitnessWait(pcs *[]uintptr) { leakWitnessToolchain(pcs) }
+
+//go:noinline
+//line /home/dev/jobs/main.go:22
+func leakWitnessMain(pcs *[]uintptr) { leakWitnessWait(pcs) }
+
+func TestModuleOfBuildInfo(t *testing.T) {
+	tests := []struct {
+		name string
+		info *debug.BuildInfo
+		want string
+	}{
+		{"no build information", nil, ""},
+		{"main module takes precedence over the package path", &debug.BuildInfo{Path: "example.com/other.test", Main: debug.Module{Path: "example.com/jobs"}}, "example.com/jobs"},
+		{"test package path without a main module", &debug.BuildInfo{Path: "example.com/jobs.test"}, "example.com/jobs"},
+		{"main module without a package path", &debug.BuildInfo{Main: debug.Module{Path: "example.com/jobs"}}, "example.com/jobs"},
+		{"no module or package path", &debug.BuildInfo{}, ""},
+	}
+	for _, tt := range tests {
+		if got := moduleOfBuildInfo(tt.info); got != tt.want {
+			t.Errorf("%s: moduleOfBuildInfo(%+v) = %q, want %q", tt.name, tt.info, got, tt.want)
+		}
+	}
+}
+
+func TestInModuleAdmitsOnlyExecutableModuleFiles(t *testing.T) {
+	module := leakWitnessModulePath(t)
+	tests := []struct {
+		name   string
+		file   string
+		module string
+		want   bool
+	}{
+		{"main package file", module + "/main.go", module, true},
+		{"at sign in file name", module + "/pkg/worker@debug.go", module, true},
+		{"at sign in versioned file name", module + "@v1.2.3/pkg/worker@debug.go", module, true},
+		{"at sign in version", module + "@v1@debug/pkg/worker.go", module, false},
+		{"nested package file", module + "/internal/queue/next.go", module, true},
+		{"prefix sibling module", module + "2/queue/queue.go", module, false},
+		{"hyphen prefix sibling module", module + "-other/main.go", module, false},
+		{"dependency module", "dep.example.com/lib@v1.2.3/lib.go", module, false},
+		{"runtime file", "runtime/proc.go", module, false},
+		{"toolchain package file", "logos/rt/group.go", module, false},
+		{"the module path itself is not a file in it", module, module, false},
+		{"no module admits no file", module + "/main.go", "", false},
+	}
+	for _, tt := range tests {
+		if inModule(tt.file, tt.module) != tt.want {
+			t.Errorf("%s: inModule(%q, %q) = %v, want %v: only files belonging to the executable module are in it", tt.name, tt.file, tt.module, !tt.want, tt.want)
+		}
+	}
+}
+
+func TestTrimmedSourceOwnership(t *testing.T) {
+	const main = "example.com/jobs"
+	s := sourcesOfBuildInfo(&debug.BuildInfo{
+		Main: debug.Module{Path: main, Version: "v1.2.3"},
+		Deps: []*debug.Module{{Path: main + "/plugin", Version: "v1.2.3"}},
+	})
+	for file, want := range map[string]bool{
+		main + "@v1.2.3/cmd/main.go":     true,
+		main + "/plugin@v1.2.3/block.go": false,
+		main + "/plugin/block.go":        false,
+		main + "/plugins/block.go":       true,
+		main + "2@v1.2.3/main.go":        false,
+	} {
+		if s.owns(file) != want {
+			t.Errorf("ownership of %q: want %t", file, want)
+		}
+	}
+	pkg := sourcesOfBuildInfo(&debug.BuildInfo{Path: main})
+	if !pkg.owns(main+"/main.go") || pkg.owns(main+"/plugin/block.go") || pkg.owns(main+"2/main.go") || pkg.owns("runtime/proc.go") {
+		t.Error("without module metadata only files directly in the executable package should count")
 	}
 }
