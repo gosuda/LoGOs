@@ -6,6 +6,7 @@ package cache
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
@@ -17,8 +18,8 @@ import (
 )
 
 type trackingReadSeeker struct {
-	*bytes.Reader
-	reads atomic.Int64
+	Reader *bytes.Reader
+	reads  atomic.Int64
 }
 
 func (r *trackingReadSeeker) Read(p []byte) (int, error) {
@@ -26,9 +27,9 @@ func (r *trackingReadSeeker) Read(p []byte) (int, error) {
 	r.reads.Add(int64(n))
 	return n, err
 }
-func (r *trackingReadSeeker) WriteTo(w io.Writer) (int64, error) {
-	var buf [32 * 1024]byte
-	return io.CopyBuffer(w, struct{ io.Reader }{r}, buf[:])
+
+func (r *trackingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return r.Reader.Seek(offset, whence)
 }
 
 // growingReadSeeker reports a smaller size on SeekEnd than Read actually yields
@@ -161,6 +162,35 @@ func TestPutOptionalFreeSpaceAboveBelowAndRecovery(t *testing.T) {
 	if got, _, err := GetBytes(c2, id2); err != nil || !bytes.Equal(got, payload2) {
 		t.Fatalf("GetBytes(id2) after recovery failed: len=%d err=%v", len(got), err)
 	}
+}
+
+func TestTrackingReadSeekerObservesHashedBytes(t *testing.T) {
+	payload := []byte("hashing must not bypass the read counter")
+	want := sha256.Sum256(payload)
+
+	t.Run("tracking", func(t *testing.T) {
+		r := &trackingReadSeeker{Reader: bytes.NewReader(payload)}
+		h := sha256.New()
+		n, err := copyToHash(h, r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(h.Sum(nil), want[:]) || r.reads.Load() != int64(len(payload)) || n != int64(len(payload)) {
+			t.Fatalf("hashed %x, counted %d bytes, n=%d; want %x, %d bytes", h.Sum(nil), r.reads.Load(), n, want, len(payload))
+		}
+	})
+
+	t.Run("blocking", func(t *testing.T) {
+		br := &blockingReadSeeker{Reader: bytes.NewReader(payload)}
+		h := sha256.New()
+		n, err := copyToHash(h, br)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(h.Sum(nil), want[:]) || br.reads.Load() != int64(len(payload)) || n != int64(len(payload)) {
+			t.Fatalf("hashed %x, counted %d bytes, n=%d; want %x, %d bytes", h.Sum(nil), br.reads.Load(), n, want, len(payload))
+		}
+	})
 }
 
 func TestPutOptionalUnknownFreeSpaceNotZero(t *testing.T) {
@@ -296,7 +326,7 @@ func TestPutOptionalFileGrowsAfterInitialSeek(t *testing.T) {
 }
 
 type blockingReadSeeker struct {
-	*bytes.Reader
+	Reader  *bytes.Reader
 	once    sync.Once
 	onFirst func()
 	gate    <-chan struct{}
@@ -315,6 +345,10 @@ func (r *blockingReadSeeker) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.reads.Add(int64(n))
 	return n, err
+}
+
+func (r *blockingReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	return r.Reader.Seek(offset, whence)
 }
 
 func TestPutOptionalConcurrent(t *testing.T) {
