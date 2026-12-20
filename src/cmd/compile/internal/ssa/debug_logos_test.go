@@ -5,6 +5,7 @@
 package ssa
 
 import (
+	"bytes"
 	"cmd/compile/internal/ir"
 	"cmd/internal/src"
 	"slices"
@@ -162,77 +163,168 @@ func TestBuildDwarfLocSharePlan(t *testing.T) {
 	c := testConfig(t)
 	f := c.config.NewFunc(c.Frontend(), new(Cache))
 	b := f.NewBlock(BlockPlain)
+	b.Kind = BlockRet
 	f.Entry = b
 
 	v1 := b.NewValue0(src.NoXPos, OpArgIntReg, c.config.Types.Int64)
 	v2 := b.NewValue0(src.NoXPos, OpArgIntReg, c.config.Types.Int64)
+	spill := b.NewValue1(src.NoXPos, OpStoreReg, c.config.Types.Int64, v1)
+	vRet := b.NewValue0(src.NoXPos, OpInitMem, c.config.Types.Int64)
+	b.SetControl(vRet)
+
+	reg0 := &c.config.registers[0]
+	reg1 := &c.config.registers[1]
+	f.setHome(v1, reg0)
+	f.setHome(v2, reg1)
+	f.setHome(spill, LocalSlot{Type: c.config.Types.Int64, Off: 32})
 
 	nRep := &ir.Name{}
 	nAlias := &ir.Name{}
 	nDiffOrder := &ir.Name{}
 	nDiffSize := &ir.Name{}
 	nVarDef := &ir.Name{}
+	nMultiRep := &ir.Name{}
+	nMultiAlias := &ir.Name{}
+	nMultiDiffSize := &ir.Name{}
 
 	slotRep := LocalSlot{N: nRep, Type: c.config.Types.Int64, Off: 0}
 	slotAlias := LocalSlot{N: nAlias, Type: c.config.Types.Int64, Off: 0}
 	slotDiffOrder := LocalSlot{N: nDiffOrder, Type: c.config.Types.Int64, Off: 0}
 	slotDiffSize := LocalSlot{N: nDiffSize, Type: c.config.Types.Int32, Off: 0}
 	slotVarDef := LocalSlot{N: nVarDef, Type: c.config.Types.Int64, Off: 0}
+	slotMultiRep0 := LocalSlot{N: nMultiRep, Type: c.config.Types.Int64, Off: 0}
+	slotMultiRep1 := LocalSlot{N: nMultiRep, Type: c.config.Types.Int32, Off: 8}
+	slotMultiAlias0 := LocalSlot{N: nMultiAlias, Type: c.config.Types.Int64, Off: 0}
+	slotMultiAlias1 := LocalSlot{N: nMultiAlias, Type: c.config.Types.Int32, Off: 8}
+	slotMultiDiff0 := LocalSlot{N: nMultiDiffSize, Type: c.config.Types.Int32, Off: 0}
+	slotMultiDiff1 := LocalSlot{N: nMultiDiffSize, Type: c.config.Types.Int64, Off: 8}
+
+	f.Names = []*LocalSlot{
+		&slotRep,
+		&slotAlias,
+		&slotDiffOrder,
+		&slotDiffSize,
+		&slotVarDef,
+		&slotMultiRep0,
+		&slotMultiRep1,
+		&slotMultiAlias0,
+		&slotMultiAlias1,
+		&slotMultiDiff0,
+		&slotMultiDiff1,
+	}
 
 	f.NamedValues[slotRep] = []*Value{v1, v2}
 	f.NamedValues[slotAlias] = []*Value{v1, v2}
 	f.NamedValues[slotDiffOrder] = []*Value{v2, v1}
 	f.NamedValues[slotDiffSize] = []*Value{v1, v2}
 	f.NamedValues[slotVarDef] = []*Value{v1, v2}
+	f.NamedValues[slotMultiRep0] = []*Value{v1}
+	f.NamedValues[slotMultiRep1] = []*Value{v2}
+	f.NamedValues[slotMultiAlias0] = []*Value{v1}
+	f.NamedValues[slotMultiAlias1] = []*Value{v2}
+	f.NamedValues[slotMultiDiff0] = []*Value{v1}
+	f.NamedValues[slotMultiDiff1] = []*Value{v2}
 
-	state := &debugState{
-		vars: []*ir.Name{nRep, nAlias, nDiffOrder, nDiffSize, nVarDef},
-		slots: []LocalSlot{
-			slotRep,
-			slotAlias,
-			slotDiffOrder,
-			slotDiffSize,
-			slotVarDef,
-		},
-		varSlots: [][]SlotID{
+	varDefNames := map[*ir.Name]bool{nVarDef: true}
+
+	newState := func() *debugState {
+		vars := []*ir.Name{nRep, nAlias, nDiffOrder, nDiffSize, nVarDef, nMultiRep, nMultiAlias, nMultiDiffSize}
+		slots := make([]LocalSlot, len(f.Names))
+		for i, s := range f.Names {
+			slots[i] = *s
+		}
+		varSlots := [][]SlotID{
 			{0},
 			{1},
 			{2},
 			{3},
 			{4},
-		},
-		lists: [][]LocListEntry{
-			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x50}}},
-			nil,
-			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x51}}},
-			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x52}}},
-			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x53}}},
-		},
+			{5, 6},
+			{7, 8},
+			{9, 10},
+		}
+		slotVars := make([]VarID, len(slots))
+		for varID, parts := range varSlots {
+			for _, sid := range parts {
+				slotVars[sid] = VarID(varID)
+			}
+		}
+		state := &debugState{
+			f:           f,
+			ctxt:        c.config.ctxt,
+			registers:   c.config.registers,
+			vars:        vars,
+			slots:       slots,
+			varSlots:    varSlots,
+			slotVars:    slotVars,
+			stackOffset: func(s LocalSlot) int32 { return int32(s.Off) },
+		}
+		state.initializeCache(f, len(vars), len(slots))
+		return state
 	}
 
-	varDefNames := map[*ir.Name]bool{nVarDef: true}
-	plan := buildDwarfLocSharePlan(f, state, varDefNames)
+	// Run with sharing enabled (skips alias valueNames before liveness/list gen).
+	shared := newState()
+	plan := buildDwarfLocSharePlanAndValueNames(f, shared, varDefNames)
 
-	if got := plan.aliases[VarID(1)]; got != VarID(0) {
-		t.Fatalf("alias var 1 rep = %d, want 0", got)
+	if !plan.isAlias(1) {
+		t.Fatalf("expected var 1 (alias) to be aliased to var 0")
 	}
-	if _, ok := plan.aliases[VarID(2)]; ok {
-		t.Fatalf("diff-order var 2 should not share with var 0")
+	if !plan.isAlias(6) {
+		t.Fatalf("expected var 6 (multi-piece alias) to be aliased to var 5")
 	}
-	if _, ok := plan.aliases[VarID(3)]; ok {
-		t.Fatalf("diff-size var 3 should not share with var 0")
-	}
-	if _, ok := plan.aliases[VarID(4)]; ok {
-		t.Fatalf("OpVarDef var 4 should not share with var 0")
+	for _, vid := range []VarID{0, 2, 3, 4, 5, 7} {
+		if plan.isAlias(vid) {
+			t.Fatalf("var %d should not be aliased", vid)
+		}
 	}
 
-	applyDwarfLocSharePlan(state, plan)
-	if len(state.lists[1]) != 1 || state.lists[1][0].Expr[0] != 0x50 {
-		t.Fatalf("lists[1] = %+v, want cloned lists[0]", state.lists[1])
+	// Confirm alias SlotIDs (1, 7, 8) were never inserted into state.valueNames.
+	for _, v := range []*Value{v1, v2} {
+		for _, sid := range shared.valueNames[v.ID] {
+			if sid == 1 || sid == 7 || sid == 8 {
+				t.Fatalf("alias slot %d present in valueNames[%v]", sid, v)
+			}
+		}
 	}
-	// Mutating representative Expr must not mutate alias Expr.
-	state.lists[0][0].Expr[0] = 0x99
-	if state.lists[1][0].Expr[0] != 0x50 {
-		t.Fatalf("alias Expr aliased representative slice: got 0x%x, want 0x50", state.lists[1][0].Expr[0])
+
+	blockLocs := shared.liveness()
+	shared.buildLocationLists(blockLocs)
+	if len(shared.lists[1]) != 0 || len(shared.lists[6]) != 0 {
+		t.Fatalf("alias lists should be empty before applyDwarfLocSharePlan: len(1)=%d len(6)=%d", len(shared.lists[1]), len(shared.lists[6]))
+	}
+	applyDwarfLocSharePlan(shared, plan)
+
+	// Confirm zero-copy slice sharing between representative and alias.
+	if len(shared.lists[0]) == 0 || &shared.lists[1][0] != &shared.lists[0][0] {
+		t.Fatalf("expected var 1 to share backing slice with var 0")
+	}
+	if len(shared.lists[5]) == 0 || &shared.lists[6][0] != &shared.lists[5][0] {
+		t.Fatalf("expected var 6 to share backing slice with var 5")
+	}
+
+	// Run unshared baseline and require identical location lists for every variable.
+	base := newState()
+	for varID := range base.vars {
+		addValueNamesForVar(f, base, VarID(varID), nil)
+	}
+	baseBlockLocs := base.liveness()
+	base.buildLocationLists(baseBlockLocs)
+
+	for varID := range base.vars {
+		want := base.lists[varID]
+		got := shared.lists[varID]
+		if len(got) != len(want) {
+			t.Fatalf("var %d: len(lists) = %d, want %d", varID, len(got), len(want))
+		}
+		for i := range want {
+			if got[i].StartBlock != want[i].StartBlock ||
+				got[i].StartValue != want[i].StartValue ||
+				got[i].EndBlock != want[i].EndBlock ||
+				got[i].EndValue != want[i].EndValue ||
+				!bytes.Equal(got[i].Expr, want[i].Expr) {
+				t.Fatalf("var %d entry %d: got %+v, want %+v", varID, i, got[i], want[i])
+			}
+		}
 	}
 }
