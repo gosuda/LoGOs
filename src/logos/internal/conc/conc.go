@@ -186,6 +186,9 @@ func (m *monitor) forget(key uintptr) {
 	delete(m.order, key)
 	delete(m.alive, key)
 	delete(m.holding, key)
+	for _, g := range m.pending[key] {
+		delete(m.waiting, g)
+	}
 	delete(m.pending, key)
 }
 
