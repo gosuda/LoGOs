@@ -1114,13 +1114,30 @@ func (state *debugState) processValue(v *Value, vSlots []SlotID, vReg *Register)
 	case v.Op == OpStoreReg:
 		home := state.f.getHome(v.ID).(LocalSlot)
 		stackOffset := state.stackOffset(home)<<1 | 1
+		if len(v.Args) == 0 {
+			break
+		}
+		srcReg, ok := state.f.getHome(v.Args[0].ID).(*Register)
+		if !ok {
+			if state.loggingLevel > 1 {
+				state.logf("at %v: unexpected spill of non-register value %v\n", v, v.Args[0])
+			}
+			break
+		}
+		srcRegBit := RegisterSet(1) << uint8(srcReg.num)
 		for _, slot := range vSlots {
 			last := locs.slots[slot]
 			if last.absent() {
 				if state.loggingLevel > 1 {
-					state.logf("at %v: unexpected spill of unnamed register %s\n", v, vReg)
+					state.logf("at %v: unexpected spill of unnamed register %s\n", v, srcReg)
 				}
-				break
+				continue
+			}
+			if last.Registers&srcRegBit == 0 {
+				if state.loggingLevel > 1 {
+					state.logf("at %v: skipping spill of %v not in %s (in %v)\n", v, state.slots[slot], srcReg, state.LocString(last))
+				}
+				continue
 			}
 
 			setSlot(slot, VarLoc{last.Registers, StackOffset(stackOffset)})
