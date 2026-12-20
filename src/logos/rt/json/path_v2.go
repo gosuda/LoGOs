@@ -243,21 +243,8 @@ func QuotedFrom[T any, PT interface {
 	}
 	tok := s.data[s.start:s.end]
 	dec := jsontext.NewDecoder(bytes.NewReader(tok), stdjson.DefaultOptionsV1())
-	err := dst.UnmarshalJSONFrom(dec)
-	if errors.Is(err, errors.ErrUnsupported) {
-		if dec.InputOffset() != 0 {
-			s.save(errors.New("unsupported calls must not read or write any tokens"))
-			return true
-		}
-		s.pos = s.start
-		return false
-	}
-	if err == nil && dec.InputOffset() != int64(len(tok)) {
-		s.save(errors.New("must read or write exactly one value"))
-		return true
-	}
-	s.saveMethodError(err)
-	return true
+	handled, _ := finishQuotedFrom(s, tok, dec, dst.UnmarshalJSONFrom(dec))
+	return handled
 }
 
 func QuotedFromPtr[E any, T interface {
@@ -276,24 +263,31 @@ func QuotedFromPtr[E any, T interface {
 		*dst = new(E)
 	}
 	dec := jsontext.NewDecoder(bytes.NewReader(tok), stdjson.DefaultOptionsV1())
-	err := (*dst).UnmarshalJSONFrom(dec)
-	if errors.Is(err, errors.ErrUnsupported) {
-		if dec.InputOffset() != 0 {
-			s.save(errors.New("unsupported calls must not read or write any tokens"))
-			return true
-		}
-		s.pos = s.start
+	handled, clear := finishQuotedFrom(s, tok, dec, (*dst).UnmarshalJSONFrom(dec))
+	if !handled {
 		return false
 	}
-	if err == nil && dec.InputOffset() != int64(len(tok)) {
-		s.save(errors.New("must read or write exactly one value"))
-		return true
-	}
-	s.saveMethodError(err)
-	if err == nil && bytes.Equal(tok, quotedNullLiteral) {
+	if clear {
 		*dst = nil
 	}
 	return true
+}
+
+func finishQuotedFrom(s *Scanner, tok []byte, dec *jsontext.Decoder, err error) (handled, clear bool) {
+	if errors.Is(err, errors.ErrUnsupported) {
+		if dec.InputOffset() != 0 {
+			s.save(errors.New("unsupported calls must not read or write any tokens"))
+			return true, false
+		}
+		s.pos = s.start
+		return false, false
+	}
+	if err == nil && dec.InputOffset() != int64(len(tok)) {
+		s.save(errors.New("must read or write exactly one value"))
+		return true, false
+	}
+	s.saveMethodError(err)
+	return true, err == nil && bytes.Equal(tok, quotedNullLiteral)
 }
 
 func (s *Scanner) saveMethodError(err error) {
