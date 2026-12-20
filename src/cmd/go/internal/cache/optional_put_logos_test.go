@@ -26,6 +26,10 @@ func (r *trackingReadSeeker) Read(p []byte) (int, error) {
 	r.reads.Add(int64(n))
 	return n, err
 }
+func (r *trackingReadSeeker) WriteTo(w io.Writer) (int64, error) {
+	var buf [32 * 1024]byte
+	return io.CopyBuffer(w, struct{ io.Reader }{r}, buf[:])
+}
 
 // growingReadSeeker reports a smaller size on SeekEnd than Read actually yields
 // to exercise the post-hash re-check in PutOptional.
