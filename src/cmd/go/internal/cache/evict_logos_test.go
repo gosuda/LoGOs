@@ -1,0 +1,675 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package cache
+
+import (
+	"bytes"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func setEntryTimes(t *testing.T, c *DiskCache, id ActionID, out OutputID, when time.Time) {
+	t.Helper()
+	for _, p := range []string{c.fileName(id, "a"), c.fileName(out, "d")} {
+		if err := os.Chtimes(p, when, when); err != nil {
+			t.Fatalf("Chtimes(%s): %v", p, err)
+		}
+	}
+}
+
+func TestEvictOneUseBeforeReused(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	c.now = func() time.Time { return now }
+
+	payloadA := bytes.Repeat([]byte("a"), 8192)
+	payloadB := bytes.Repeat([]byte("b"), 8192)
+	payloadC := bytes.Repeat([]byte("c"), 8192)
+
+	idA, idB, idC := ActionID(dummyID(1)), ActionID(dummyID(2)), ActionID(dummyID(3))
+	outA, _, err := c.Put(idA, bytes.NewReader(payloadA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outB, _, err := c.Put(idB, bytes.NewReader(payloadB))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outC, _, err := c.Put(idC, bytes.NewReader(payloadC))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Mark B as reused via a Get hit; A and C remain one-use.
+	if _, err := c.Get(idB); err != nil {
+		t.Fatalf("Get(idB): %v", err)
+	}
+	if !c.hasReuseMarker(outB) {
+		t.Fatalf("expected reuse marker for outB")
+	}
+
+	// Age A oldest, B slightly newer (or same age), C newest; all past grace.
+	setEntryTimes(t, c, idA, outA, base.Add(-10*time.Hour))
+	setEntryTimes(t, c, idB, outB, base.Add(-12*time.Hour)) // oldest overall, but reused!
+	setEntryTimes(t, c, idC, outC, base.Add(-6*time.Hour))
+
+	snap, err := ScanDiskCache(dir, ScanOptions{ManagedOnly: true, Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Budget sized so evicting ~1/3 of managed bytes satisfies target ratio (0.75 * budget).
+	budget := snap.Managed.AllocatedBytes
+	policy := EvictPolicy{
+		SoftBudgetBytes:   budget,
+		TriggerRatio:      0.90,
+		TargetRatio:       0.75,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	}
+
+	res, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if !res.Triggered {
+		t.Fatalf("expected eviction to trigger: %+v", res)
+	}
+	if res.OneUseReclaimedBytes == 0 || res.ReusedReclaimedBytes != 0 {
+		t.Fatalf("expected one-use reclaimed before reused, got %+v", res)
+	}
+	// A (oldest one-use) must be gone; B (reused, even though older) must survive.
+	if _, err := c.Get(idA); err == nil {
+		t.Fatalf("expected one-use entry A to be evicted")
+	}
+	// Check survival with os.Stat so markUsed does not refresh idB's mtime
+	// into MixedVersionGrace before Phase 2.
+	if _, err := os.Stat(c.fileName(idB, "a")); err != nil {
+		t.Fatalf("expected reused entry B action to survive Phase 1: %v", err)
+	}
+	if _, err := os.Stat(c.fileName(outB, "d")); err != nil {
+		t.Fatalf("expected reused entry B output to survive Phase 1: %v", err)
+	}
+
+	// Phase 2: shrink budget sharply so remaining reused entry B must be reclaimed too.
+	policy.SoftBudgetBytes = 1024
+	policy.IgnoreBackoff = true
+	res2, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict phase 2: %v", err)
+	}
+	if res2.ReusedReclaimedBytes == 0 {
+		t.Fatalf("expected Phase 2 to reclaim stale reused entry B, got %+v", res2)
+	}
+	if _, err := c.Get(idB); err == nil {
+		t.Fatalf("expected reused entry B to be evicted in Phase 2")
+	}
+	if c.hasReuseMarker(outB) {
+		t.Fatalf("expected reuse marker for outB to be removed after eviction")
+	}
+}
+
+func TestEvictSharedPayloadProtectedByNewerAction(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+
+	shared := bytes.Repeat([]byte("s"), 8192)
+	idOld, idFresh := ActionID(dummyID(11)), ActionID(dummyID(12))
+	out1, _, err := c.Put(idOld, bytes.NewReader(shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2, _, err := c.Put(idFresh, bytes.NewReader(shared))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out1 != out2 {
+		t.Fatalf("expected shared OutputID")
+	}
+
+	// Only idOld and -d look old; idFresh is still inside the grace window.
+	oldTime := base.Add(-48 * time.Hour)
+	if err := os.Chtimes(c.fileName(idOld, "a"), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(c.fileName(out1, "d"), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs != 0 || res.ReclaimedActions != 0 {
+		t.Fatalf("shared payload with fresh action must not be evicted: %+v", res)
+	}
+	if _, err := os.Stat(c.fileName(out1, "d")); err != nil {
+		t.Fatalf("shared payload missing: %v", err)
+	}
+	if _, err := c.Get(idFresh); err != nil {
+		t.Fatalf("fresh action lost: %v", err)
+	}
+}
+
+func TestEvictSingleLargeBuildBackoffAndProtectedShare(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	big := bytes.Repeat([]byte("L"), 16384)
+	if err := PutBytes(c, ActionID(dummyID(21)), big); err != nil {
+		t.Fatal(err)
+	}
+
+	var debugMsgs []string
+	var deferReasons []string
+	policy := EvictPolicy{
+		SoftBudgetBytes:     4096, // smaller than the single build; must never be raised
+		OneUseGrace:         1 * time.Hour,
+		MixedVersionGrace:   24 * time.Hour,
+		FruitlessBackoffMin: 5 * time.Minute,
+		FruitlessBackoffMax: 30 * time.Minute,
+		DebugLog:            func(msg string) { debugMsgs = append(debugMsgs, msg) },
+		DeferOptionalWrites: func(reason string) { deferReasons = append(deferReasons, reason) },
+	}
+
+	res, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if !res.Triggered || res.SkippedReason != "no-reclaimable" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if res.ProtectedShare <= 0.99 {
+		t.Fatalf("expected ~100%% protected share, got %.4f", res.ProtectedShare)
+	}
+	if len(debugMsgs) != 1 || !strings.Contains(debugMsgs[0], "share=") {
+		t.Fatalf("expected debug log with protected share, got %v", debugMsgs)
+	}
+	if len(deferReasons) != 1 || deferReasons[0] != "no-reclaimable" {
+		t.Fatalf("expected DeferOptionalWrites callback, got %v", deferReasons)
+	}
+	if policy.SoftBudgetBytes != 4096 {
+		t.Fatalf("SoftBudgetBytes mutated to %d", policy.SoftBudgetBytes)
+	}
+
+	// Immediate retry must back off without rescanning.
+	now = now.Add(1 * time.Minute)
+	resBackoff, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict during backoff: %v", err)
+	}
+	if resBackoff.SkippedReason != "backoff" {
+		t.Fatalf("expected backoff, got %+v", resBackoff)
+	}
+
+	// Advance past first backoff (5m): second fruitless sweep backs off 10m.
+	now = now.Add(5 * time.Minute)
+	res2, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict after first backoff: %v", err)
+	}
+	if res2.SkippedReason != "no-reclaimable" {
+		t.Fatalf("expected sweep after backoff, got %+v", res2)
+	}
+	if got, want := res2.BackoffUntil.Sub(now), 10*time.Minute; got != want {
+		t.Fatalf("exponential backoff = %v, want %v", got, want)
+	}
+}
+
+func TestEvictActiveLeaseProtectsLongRunningCommand(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t0 := time.Unix(1_700_000_000, 0)
+	now := t0
+	c.now = func() time.Time { return now }
+
+	idActive, idOld := ActionID(dummyID(31)), ActionID(dummyID(32))
+	outActive, _, err := c.Put(idActive, bytes.NewReader(bytes.Repeat([]byte("A"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	outOld, _, err := c.Put(idOld, bytes.NewReader(bytes.Repeat([]byte("O"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// idOld predates the lease by more than mtimeInterval (1h).
+	setEntryTimes(t, c, idOld, outOld, t0.Add(-6*time.Hour))
+
+	// Simulate a long-running command or `list -export` consumer starting at t0.
+	lease := c.BeginActiveLease()
+	defer lease.Close()
+
+	// Jump clock far past MixedVersionGrace.
+	now = t0.Add(48 * time.Hour)
+	policy := EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	}
+	res, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs == 0 {
+		t.Fatalf("expected old pre-lease entry to be reclaimed: %+v", res)
+	}
+	if _, err := os.Stat(c.fileName(outOld, "d")); !os.IsNotExist(err) {
+		t.Fatalf("expected outOld removed, err=%v", err)
+	}
+	if _, err := os.Stat(c.fileName(outActive, "d")); err != nil {
+		t.Fatalf("active lease failed to protect outActive: %v", err)
+	}
+
+	// Closing the lease allows outActive to be reclaimed on the next sweep.
+	if err := lease.Close(); err != nil {
+		t.Fatalf("lease.Close: %v", err)
+	}
+	policy.IgnoreBackoff = true
+	res2, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict after lease close: %v", err)
+	}
+	if res2.ReclaimedOutputs == 0 {
+		t.Fatalf("expected outActive reclaimed after lease close: %+v", res2)
+	}
+	if _, err := os.Stat(c.fileName(outActive, "d")); !os.IsNotExist(err) {
+		t.Fatalf("expected outActive removed after lease close, err=%v", err)
+	}
+}
+
+func TestEvictMixedVersionGraceWindow(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id := ActionID(dummyID(41))
+	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("m"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Older than OneUseGrace (1h) but newer than default MixedVersionGrace (24h).
+	setEntryTimes(t, c, id, out, now.Add(-6*time.Hour))
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes: 1024,
+		OneUseGrace:     1 * time.Hour,
+		// MixedVersionGrace left 0 => defaults to 24h for stock/older tools without leases.
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.SkippedReason != "no-reclaimable" || res.ReclaimedOutputs != 0 {
+		t.Fatalf("expected mixed-version grace to protect 6h-old entry: %+v", res)
+	}
+	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
+		t.Fatalf("entry missing despite mixed-version grace: %v", err)
+	}
+}
+
+func TestEvictMalformedActionBlocksPayloadDeletion(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id := ActionID(dummyID(51))
+	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("v"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setEntryTimes(t, c, id, out, now.Add(-72*time.Hour))
+
+	badPath := c.fileName(ActionID(dummyID(52)), "a")
+	if err := os.WriteFile(badPath, []byte("corrupt-index"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.SkippedReason != "malformed-entries" || res.ReclaimedOutputs != 0 {
+		t.Fatalf("expected malformed index to block deletion, got %+v", res)
+	}
+	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
+		t.Fatalf("payload deleted despite malformed index: %v", err)
+	}
+}
+
+func TestEvictInterruptedSweepAndUnmanagedUntouched(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	// Simulate an interrupted sweep: old orphan -d with no -a, plus stale reuse marker.
+	id := ActionID(dummyID(61))
+	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("o"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.markOutputReused(out)
+	old := now.Add(-72 * time.Hour)
+	if err := os.Chtimes(c.fileName(out, "d"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.fileName(id, "a")); err != nil {
+		t.Fatal(err)
+	}
+
+	staleOut := OutputID(dummyID(62))
+	c.markOutputReused(staleOut)
+	if err := os.Chtimes(c.reuseMarkerPath(staleOut), old, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unmanaged files: fuzz, unknown dir, and optional symlink.
+	fuzzFile := filepath.Join(c.FuzzDir(), "pkg", "corpus")
+	if err := os.MkdirAll(filepath.Dir(fuzzFile), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fuzzFile, []byte("fuzz-data"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	otherFile := filepath.Join(dir, "custom", "keep.txt")
+	if err := os.MkdirAll(filepath.Dir(otherFile), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherFile, []byte("keep"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.bin")
+	if err := os.WriteFile(outside, []byte("outside"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "00", fmt.Sprintf("%x-d", dummyID(63)))
+	linkAdded := os.Symlink(outside, linkPath) == nil
+
+	// ManagedOnly scan skips fuzz and custom directories.
+	managedSnap, err := ScanDiskCache(dir, ScanOptions{ManagedOnly: true, Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if managedSnap.Fuzz.Files != 0 || managedSnap.Unclassified.Files != 0 {
+		t.Fatalf("ManagedOnly scan should skip unmanaged dirs, got Fuzz=%d Unclassified=%d", managedSnap.Fuzz.Files, managedSnap.Unclassified.Files)
+	}
+	fullSnap, err := c.ScanUsage(ScanOptions{Now: c.now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fullSnap.Fuzz.Files != 1 {
+		t.Fatalf("full scan expected Fuzz.Files=1, got %d", fullSnap.Fuzz.Files)
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs != 1 {
+		t.Fatalf("expected orphan output reclaimed, got %+v", res)
+	}
+	if res.ReclaimedMarkers < 1 {
+		t.Fatalf("expected stale reuse marker pruned, got %+v", res)
+	}
+	if _, err := os.Stat(fuzzFile); err != nil {
+		t.Fatalf("fuzz file touched: %v", err)
+	}
+	if _, err := os.Stat(otherFile); err != nil {
+		t.Fatalf("unclassified file touched: %v", err)
+	}
+	if linkAdded {
+		if _, err := os.Stat(outside); err != nil {
+			t.Fatalf("symlink target touched: %v", err)
+		}
+		if _, err := os.Lstat(linkPath); err != nil {
+			t.Fatalf("symlink itself removed: %v", err)
+		}
+	}
+}
+
+func TestEvictWriteCheckIntervalOnTrim(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+	c.SetEvictPolicy(EvictPolicy{
+		SoftBudgetBytes:    1 << 20,
+		WriteCheckInterval: 4096,
+		OneUseGrace:        1 * time.Hour,
+		MixedVersionGrace:  1 * time.Hour,
+	})
+
+	if err := PutBytes(c, ActionID(dummyID(71)), bytes.Repeat([]byte("w"), 1024)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	first, ok := c.LastEvictResult()
+	if !ok || first.SkippedReason != "below-trigger" {
+		t.Fatalf("expected first Trim sweep below-trigger, got %+v (ok=%v)", first, ok)
+	}
+
+	// Small write below WriteCheckInterval should skip rescanning on exit.
+	if err := PutBytes(c, ActionID(dummyID(72)), bytes.Repeat([]byte("x"), 512)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	second, ok := c.LastEvictResult()
+	if !ok || second.SkippedReason != "write-interval" {
+		t.Fatalf("expected second Trim to skip via write-interval, got %+v (ok=%v)", second, ok)
+	}
+
+	// Writing >= WriteCheckInterval triggers a new scan.
+	if err := PutBytes(c, ActionID(dummyID(73)), bytes.Repeat([]byte("y"), 5000)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	third, ok := c.LastEvictResult()
+	if !ok || third.SkippedReason != "below-trigger" {
+		t.Fatalf("expected third Trim to rescan, got %+v (ok=%v)", third, ok)
+	}
+}
+
+func TestEvictExecutableDir(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id := ActionID(dummyID(81))
+	out, _, err := c.PutExecutable(id, "demo", bytes.NewReader(bytes.Repeat([]byte("E"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeDir := c.fileName(out, "d")
+	exeFile := filepath.Join(exeDir, "demo")
+	old := now.Add(-48 * time.Hour)
+	for _, p := range []string{c.fileName(id, "a"), exeFile, exeDir} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs != 1 || res.ReclaimedActions != 1 {
+		t.Fatalf("expected executable dir reclaimed, got %+v", res)
+	}
+	if _, err := os.Stat(exeDir); !os.IsNotExist(err) {
+		t.Fatalf("expected exeDir deleted, err=%v", err)
+	}
+}
+
+func TestEvictConcurrentReadersAndCoalescing(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	for i := 0; i < 12; i++ {
+		id := ActionID(dummyID(100 + i))
+		data := bytes.Repeat([]byte{byte(i + 1)}, 2048)
+		out, _, err := c.Put(id, bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i < 6 {
+			setEntryTimes(t, c, id, out, now.Add(-48*time.Hour))
+		}
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				lease := c.BeginActiveLease()
+				id := ActionID(dummyID(106 + (n+j)%6))
+				if _, err := c.Get(id); err != nil {
+					t.Errorf("fresh entry disappeared under concurrent eviction: %v", err)
+				}
+				_ = lease.Close()
+			}
+		}(g)
+	}
+	for s := 0; s < 4; s++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.Evict(EvictPolicy{
+				SoftBudgetBytes:   4096,
+				OneUseGrace:       1 * time.Hour,
+				MixedVersionGrace: 1 * time.Hour,
+				IgnoreBackoff:     true,
+			})
+		}()
+	}
+	wg.Wait()
+}
+
+func TestEvictHardLinkProtectedAlias(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("skipping inode hard-link test on windows")
+	}
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	id1 := ActionID(dummyID(140))
+	out1, _, err := c.Put(id1, bytes.NewReader(bytes.Repeat([]byte("H"), 8192)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p1 := c.fileName(out1, "d")
+	info1, err := os.Lstat(p1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, _, _ := fileStatMeta(info1)
+	if !fid.valid {
+		t.Skip("filesystem does not expose inode identity")
+	}
+
+	out2 := OutputID(dummyID(141))
+	p2 := c.fileName(out2, "d")
+	if err := os.Link(p1, p2); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	old := now.Add(-48 * time.Hour)
+	for _, p := range []string{c.fileName(id1, "a"), p1, p2} {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := c.Evict(EvictPolicy{
+		SoftBudgetBytes:   1024,
+		OneUseGrace:       1 * time.Hour,
+		MixedVersionGrace: 1 * time.Hour,
+		IsProtected: func(path string, _ fs.FileInfo) bool {
+			return path == p2
+		},
+	})
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if res.ReclaimedOutputs != 0 {
+		t.Fatalf("hard-linked output with protected alias must not be deleted: %+v", res)
+	}
+	if _, err := os.Stat(p1); err != nil {
+		t.Fatalf("p1 deleted despite protected hard-link alias p2: %v", err)
+	}
+}

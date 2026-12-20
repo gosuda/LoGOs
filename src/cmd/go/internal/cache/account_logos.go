@@ -114,6 +114,11 @@ type ScanOptions struct {
 	// Managed and additionally tallied in Protected.
 	IsProtected func(path string, info fs.FileInfo) bool
 
+	// ManagedOnly, when true, scans only the 256 hex shard directories and
+	// skips fuzz, active leases, reuse markers, and other top-level unmanaged
+	// entries.
+	ManagedOnly bool
+
 	// Now provides the snapshot timestamp. Defaults to time.Now.
 	Now func() time.Time
 }
@@ -150,6 +155,10 @@ func (c *DiskCache) LastUsageSnapshot() (DiskUsageSnapshot, bool) {
 // files. A nonexistent root returns an error and leaves the filesystem
 // untouched.
 func ScanDiskCache(dir string, opts ScanOptions) (DiskUsageSnapshot, error) {
+	return scanDiskCache(dir, opts, nil)
+}
+
+func scanDiskCache(dir string, opts ScanOptions, idx *evictScanIndex) (DiskUsageSnapshot, error) {
 	now := time.Now
 	if opts.Now != nil {
 		now = opts.Now
@@ -188,6 +197,9 @@ func ScanDiskCache(dir string, opts ScanOptions) (DiskUsageSnapshot, error) {
 
 	for _, de := range topEntries {
 		name := de.Name()
+		if opts.ManagedOnly && !isHexShardName(name) {
+			continue
+		}
 		full := filepath.Join(dir, name)
 		info, err := os.Lstat(full)
 		if err != nil {
@@ -202,21 +214,24 @@ func ScanDiskCache(dir string, opts ScanOptions) (DiskUsageSnapshot, error) {
 		}
 
 		switch {
+		case isHexShardName(name) && info.IsDir():
+			scanHexShard(full, &snap, seenFiles, referencedOutputs, presentOutputs, opts, idx)
+
+		case opts.ManagedOnly:
+			continue
+
 		case name == "fuzz" && info.IsDir():
 			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
-				addUniqueFile(&snap, seenFiles, &snap.Fuzz, false, path, fi, opts.IsProtected)
+				addUniqueFile(&snap, seenFiles, &snap.Fuzz, false, path, fi, opts.IsProtected, nil)
 			}, &snap)
-
-		case isHexShardName(name) && info.IsDir():
-			scanHexShard(full, &snap, seenFiles, referencedOutputs, presentOutputs, opts.IsProtected)
 
 		case info.IsDir():
 			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
-				addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, path, fi, opts.IsProtected)
+				addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, path, fi, opts.IsProtected, nil)
 			}, &snap)
 
 		default:
-			addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, full, info, opts.IsProtected)
+			addUniqueFile(&snap, seenFiles, &snap.Unclassified, false, full, info, opts.IsProtected, nil)
 		}
 	}
 
@@ -353,7 +368,7 @@ func parseActionEntryBytes(entry []byte, expectedID ActionID) (Entry, error) {
 	return Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, nil
 }
 
-func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]fileSeenState, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, isProtected func(string, fs.FileInfo) bool) {
+func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]fileSeenState, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, opts ScanOptions, idx *evictScanIndex) {
 	entries, err := os.ReadDir(subdir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -378,7 +393,7 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 		}
 
 		if id, ok := parseActionIDName(name); ok && info.Mode().IsRegular() {
-			addUniqueFile(snap, seenFiles, &snap.Actions, true, full, info, isProtected)
+			fileID, allocated, allocSupported, protected := addUniqueFile(snap, seenFiles, &snap.Actions, true, full, info, opts.IsProtected, idx)
 			ent, err := readActionEntryReadOnly(full, id)
 			if err != nil {
 				if errors.Is(err, os.ErrNotExist) {
@@ -386,12 +401,29 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 				}
 				if errors.Is(err, errMalformedActionEntry) {
 					snap.IncompleteEntries++
+					if idx != nil {
+						idx.malformedActions++
+					}
 				} else {
 					snap.recordError(full, err)
 				}
 				continue
 			}
 			referencedOutputs[ent.OutputID]++
+			if idx != nil {
+				idx.recordAction(evictActionEntry{
+					id:             id,
+					path:           full,
+					outputID:       ent.OutputID,
+					size:           ent.Size,
+					entryTime:      ent.Time,
+					modTime:        info.ModTime(),
+					fileID:         fileID,
+					allocated:      allocated,
+					allocSupported: allocSupported,
+					protected:      protected,
+				})
+			}
 			continue
 		}
 
@@ -399,29 +431,70 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 			if info.IsDir() {
 				presentOutputs[outID] = struct{}{}
 				var fileCount int
+				var innerFiles []evictExecFile
+				var dirProtected bool
 				scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
 					fileCount++
-					addUniqueFile(snap, seenFiles, &snap.Executables, true, path, fi, isProtected)
+					fileID, allocated, allocSupported, prot := addUniqueFile(snap, seenFiles, &snap.Executables, true, path, fi, opts.IsProtected, idx)
+					if prot {
+						dirProtected = true
+					}
+					if idx != nil {
+						innerFiles = append(innerFiles, evictExecFile{
+							path:           path,
+							modTime:        fi.ModTime(),
+							fileID:         fileID,
+							allocated:      allocated,
+							allocSupported: allocSupported,
+							protected:      prot,
+						})
+					}
 				}, snap)
 				if fileCount != 1 {
 					snap.IncompleteEntries++
+				}
+				if idx != nil {
+					idx.recordOutput(&evictOutputEntry{
+						id:         outID,
+						path:       full,
+						isDir:      true,
+						modTime:    info.ModTime(),
+						execFiles:  innerFiles,
+						incomplete: fileCount != 1,
+						protected:  dirProtected,
+					})
 				}
 				continue
 			}
 			if info.Mode().IsRegular() {
 				presentOutputs[outID] = struct{}{}
-				addUniqueFile(snap, seenFiles, &snap.Payloads, true, full, info, isProtected)
+				fileID, allocated, allocSupported, protected := addUniqueFile(snap, seenFiles, &snap.Payloads, true, full, info, opts.IsProtected, idx)
+				if idx != nil {
+					idx.recordOutput(&evictOutputEntry{
+						id:             outID,
+						path:           full,
+						isDir:          false,
+						modTime:        info.ModTime(),
+						fileID:         fileID,
+						allocated:      allocated,
+						allocSupported: allocSupported,
+						protected:      protected,
+					})
+				}
 				continue
 			}
 		}
 
+		if opts.ManagedOnly {
+			continue
+		}
 		if info.IsDir() {
 			scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
-				addUniqueFile(snap, seenFiles, &snap.Unclassified, false, path, fi, isProtected)
+				addUniqueFile(snap, seenFiles, &snap.Unclassified, false, path, fi, opts.IsProtected, nil)
 			}, snap)
 			continue
 		}
-		addUniqueFile(snap, seenFiles, &snap.Unclassified, false, full, info, isProtected)
+		addUniqueFile(snap, seenFiles, &snap.Unclassified, false, full, info, opts.IsProtected, nil)
 	}
 }
 
@@ -456,9 +529,9 @@ func scanTreeReadOnly(root string, visit func(path string, info fs.FileInfo), sn
 	}
 }
 
-func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState, bucket *UsageCounts, managed bool, path string, info fs.FileInfo, isProtected func(string, fs.FileInfo) bool) {
+func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState, bucket *UsageCounts, managed bool, path string, info fs.FileInfo, isProtected func(string, fs.FileInfo) bool, idx *evictScanIndex) (fileIdentity, int64, bool, bool) {
 	if !info.Mode().IsRegular() {
-		return
+		return fileIdentity{}, 0, false, false
 	}
 	id, allocated, allocSupported := fileStatMeta(info)
 	logical := info.Size()
@@ -481,7 +554,10 @@ func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState,
 				seen[id] = state
 				snap.Protected.add(state.logical, state.allocated, state.allocSupported)
 			}
-			return
+			if idx != nil && managed {
+				idx.recordInodeLink(id, state.allocated, state.allocSupported, state.protected)
+			}
+			return id, state.allocated, state.allocSupported, state.protected
 		}
 	}
 	bucket.add(logical, allocated, allocSupported)
@@ -491,6 +567,9 @@ func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState,
 		if isProtected != nil && isProtected(path, info) {
 			protected = true
 			snap.Protected.add(logical, allocated, allocSupported)
+		}
+		if idx != nil && id.valid {
+			idx.recordInodeLink(id, allocated, allocSupported, protected)
 		}
 	} else {
 		snap.Unmanaged.add(logical, allocated, allocSupported)
@@ -505,4 +584,5 @@ func addUniqueFile(snap *DiskUsageSnapshot, seen map[fileIdentity]fileSeenState,
 			allocSupported: allocSupported,
 		}
 	}
+	return id, allocated, allocSupported, protected
 }
