@@ -768,7 +768,12 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 			if a.output == nil {
 				panic("internal error: a.output not set")
 			}
-			outputID, _, err := c.Put(a.actionID, r)
+			var outputID cache.OutputID
+			if dc, ok := c.(*cache.DiskCache); !b.NeedExport && ok {
+				outputID, _, err = dc.PutOptional(a.actionID, r)
+			} else {
+				outputID, _, err = c.Put(a.actionID, r)
+			}
 			r.Close()
 			if err == nil && cfg.BuildX {
 				sh.ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, c.OutputFile(outputID))))
