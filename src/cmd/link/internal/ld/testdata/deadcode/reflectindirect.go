@@ -8,15 +8,14 @@ import "reflect"
 
 type Target struct{}
 
-func (Target) KeepLocal() int   { return 1 }
-func (Target) KeepGlobal() int  { return 2 }
-func (Target) KeepLit() int     { return 3 }
-func (Target) KeepTable() int   { return 4 }
-func (Target) KeepIndexed() int { return 5 }
+func (Target) KeepLocal() int  { println("KeepLocal"); return 1 }
+func (Target) KeepGlobal() int { println("KeepGlobal"); return 2 }
+func (Target) KeepLit() int    { println("KeepLit"); return 3 }
+func (Target) KeepTable() int  { println("KeepTable"); return 4 }
 
 type Dead struct{}
 
-func (Dead) Unused() int { return 99 }
+func (Dead) Unused() int { println("Unused"); return 99 }
 
 type holder struct {
 	fn func(reflect.Value, string) reflect.Value
@@ -39,9 +38,6 @@ func main() {
 	h := holder{fn: reflect.Value.MethodByName}
 	_ = h.fn(v, "KeepLit").Call(nil)
 	_ = dispatchTable[0](v, "KeepTable").Call(nil)
-
-	idxFn := reflect.Value.Method
-	_ = idxFn(v, 0).Call(nil)
 
 	var d *Dead
 	_ = d

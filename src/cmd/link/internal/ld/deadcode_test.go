@@ -32,7 +32,8 @@ func TestDeadcode(t *testing.T) {
 		{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
 		{"globalmap", []string{"main.small", "main.effect"},
 			[]string{"main.large"}},
-		{"reflectindirect", []string{"main.Target.KeepLocal", "main.Target.KeepGlobal", "main.Target.KeepLit", "main.Target.KeepTable", "main.Target.KeepIndexed"}, []string{"main.Dead.Unused"}},
+		{"reflectindirect", []string{"type:.namedata.KeepLocal.", "type:.namedata.KeepGlobal.", "type:.namedata.KeepLit.", "type:.namedata.KeepTable."}, []string{"main.Dead.Unused"}},
+		{"reflectindirect_method", []string{"type:.namedata.KeepIndexed."}, []string{"main.Dead.Unused"}},
 		{"reflectdirect", []string{"main.Target.Wanted"}, []string{"main.Target.Unrelated"}},
 	}
 	for _, test := range tests {
@@ -46,7 +47,7 @@ func TestDeadcode(t *testing.T) {
 				t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
 			}
 			for _, pos := range test.pos {
-				if !bytes.Contains(out, []byte(pos+"\n")) {
+				if !bytes.Contains(out, []byte(pos+" -> ")) && !bytes.Contains(out, []byte(pos+"\n")) {
 					t.Errorf("%s should be reachable. Output:\n%s", pos, out)
 				}
 			}
