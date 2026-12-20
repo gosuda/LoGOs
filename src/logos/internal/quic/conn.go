@@ -342,11 +342,6 @@ func (c *Conn) loop(now time.Time) {
 			m.recycle()
 		case timerEvent:
 			// A connection timer has expired.
-			if c.idleAdvance(now) {
-				// The connection idle timer has expired.
-				c.abortImmediately(now, errIdleTimeout)
-				return
-			}
 			c.loss.advance(now, c.handleAckOrLoss)
 			if c.lifetimeAdvance(now) {
 				// The connection has completed the draining period,
@@ -363,6 +358,12 @@ func (c *Conn) loop(now time.Time) {
 			m(now, nextTimeout, c)
 		default:
 			panic(fmt.Sprintf("quic: unrecognized conn message %T", m))
+		}
+		// Idle deadline passed and no packet from peer restarted it;
+		// close before next send, which would restart the expired timer.
+		if c.idleAdvance(now) {
+			c.abortImmediately(now, errIdleTimeout)
+			return
 		}
 	}
 }
