@@ -607,8 +607,7 @@ func BuildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset func(
 		state.varParts[topSlot.N] = append(state.varParts[topSlot.N], SlotID(i))
 	}
 
-	// Recreate the LocalSlot for each stack-only variable.
-	// This would probably be better as an output from stackframe.
+	varDefNames := make(map[*ir.Name]bool)
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			if v.Op == OpVarDef {
@@ -616,6 +615,7 @@ func BuildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset func(
 				if ir.IsSynthetic(n) || !IsVarWantedForDebug(n) {
 					continue
 				}
+				varDefNames[n] = true
 
 				if _, ok := state.varParts[n]; !ok {
 					slot := LocalSlot{N: n, Type: v.Type, Off: 0}
@@ -667,6 +667,8 @@ func BuildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset func(
 
 	blockLocs := state.liveness()
 	state.buildLocationLists(blockLocs)
+	sharePlan := buildDwarfLocSharePlan(f, state, varDefNames)
+	applyDwarfLocSharePlan(state, sharePlan)
 
 	// Populate "rval" with what we've computed.
 	rval.Slots = state.slots

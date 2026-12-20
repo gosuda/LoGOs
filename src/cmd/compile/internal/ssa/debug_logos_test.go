@@ -5,6 +5,7 @@
 package ssa
 
 import (
+	"cmd/compile/internal/ir"
 	"cmd/internal/src"
 	"slices"
 	"testing"
@@ -154,5 +155,84 @@ func TestProcessValueStoreReg(t *testing.T) {
 			slices.Reverse(rev)
 			run(t, rev)
 		})
+	}
+}
+
+func TestBuildDwarfLocSharePlan(t *testing.T) {
+	c := testConfig(t)
+	f := c.config.NewFunc(c.Frontend(), new(Cache))
+	b := f.NewBlock(BlockPlain)
+	f.Entry = b
+
+	v1 := b.NewValue0(src.NoXPos, OpArgIntReg, c.config.Types.Int64)
+	v2 := b.NewValue0(src.NoXPos, OpArgIntReg, c.config.Types.Int64)
+
+	nRep := &ir.Name{}
+	nAlias := &ir.Name{}
+	nDiffOrder := &ir.Name{}
+	nDiffSize := &ir.Name{}
+	nVarDef := &ir.Name{}
+
+	slotRep := LocalSlot{N: nRep, Type: c.config.Types.Int64, Off: 0}
+	slotAlias := LocalSlot{N: nAlias, Type: c.config.Types.Int64, Off: 0}
+	slotDiffOrder := LocalSlot{N: nDiffOrder, Type: c.config.Types.Int64, Off: 0}
+	slotDiffSize := LocalSlot{N: nDiffSize, Type: c.config.Types.Int32, Off: 0}
+	slotVarDef := LocalSlot{N: nVarDef, Type: c.config.Types.Int64, Off: 0}
+
+	f.NamedValues[slotRep] = []*Value{v1, v2}
+	f.NamedValues[slotAlias] = []*Value{v1, v2}
+	f.NamedValues[slotDiffOrder] = []*Value{v2, v1}
+	f.NamedValues[slotDiffSize] = []*Value{v1, v2}
+	f.NamedValues[slotVarDef] = []*Value{v1, v2}
+
+	state := &debugState{
+		vars: []*ir.Name{nRep, nAlias, nDiffOrder, nDiffSize, nVarDef},
+		slots: []LocalSlot{
+			slotRep,
+			slotAlias,
+			slotDiffOrder,
+			slotDiffSize,
+			slotVarDef,
+		},
+		varSlots: [][]SlotID{
+			{0},
+			{1},
+			{2},
+			{3},
+			{4},
+		},
+		lists: [][]LocListEntry{
+			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x50}}},
+			nil,
+			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x51}}},
+			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x52}}},
+			{{StartBlock: 1, StartValue: 1, EndBlock: 2, EndValue: 2, Expr: []byte{0x53}}},
+		},
+	}
+
+	varDefNames := map[*ir.Name]bool{nVarDef: true}
+	plan := buildDwarfLocSharePlan(f, state, varDefNames)
+
+	if got := plan.aliases[VarID(1)]; got != VarID(0) {
+		t.Fatalf("alias var 1 rep = %d, want 0", got)
+	}
+	if _, ok := plan.aliases[VarID(2)]; ok {
+		t.Fatalf("diff-order var 2 should not share with var 0")
+	}
+	if _, ok := plan.aliases[VarID(3)]; ok {
+		t.Fatalf("diff-size var 3 should not share with var 0")
+	}
+	if _, ok := plan.aliases[VarID(4)]; ok {
+		t.Fatalf("OpVarDef var 4 should not share with var 0")
+	}
+
+	applyDwarfLocSharePlan(state, plan)
+	if len(state.lists[1]) != 1 || state.lists[1][0].Expr[0] != 0x50 {
+		t.Fatalf("lists[1] = %+v, want cloned lists[0]", state.lists[1])
+	}
+	// Mutating representative Expr must not mutate alias Expr.
+	state.lists[0][0].Expr[0] = 0x99
+	if state.lists[1][0].Expr[0] != 0x50 {
+		t.Fatalf("alias Expr aliased representative slice: got 0x%x, want 0x50", state.lists[1][0].Expr[0])
 	}
 }
