@@ -126,22 +126,8 @@ func (w *StreamWriter) Flush() error {
 // WriteAll writes all of p, flushing as needed. A fixed Writer that
 // cannot hold the rest reports ErrWriteFailed.
 func WriteAll(w Writer, p []byte) error {
-	for len(p) > 0 {
-		q := w.Reserve(len(p))
-		if len(q) == 0 {
-			if err := w.Flush(); err != nil {
-				return err
-			}
-			q = w.Reserve(len(p))
-			if len(q) == 0 {
-				return ErrWriteFailed
-			}
-		}
-		c := copy(q, p)
-		w.Commit(c)
-		p = p[c:]
-	}
-	return nil
+	_, err := streamWrite(w, p)
+	return err
 }
 
 const streamChunk = 8192
@@ -182,8 +168,7 @@ func Stream(r Reader, w Writer, l Limit) (int64, error) {
 }
 
 // streamWrite commits p to w, flushing as needed, and reports the bytes
-// committed before the first failure. Unlike WriteAll it advances past
-// a partial commit instead of leaving the caller at the chunk start.
+// committed before the first failure.
 func streamWrite(w Writer, p []byte) (int, error) {
 	moved := 0
 	for len(p) > 0 {
