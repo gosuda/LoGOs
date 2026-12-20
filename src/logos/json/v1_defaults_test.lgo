@@ -1,0 +1,179 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package json_test
+
+import (
+	"bytes"
+	stdjson "encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+	"time"
+
+	twinjson "logos/json"
+	rt "logos/rt"
+)
+
+type v1NilSlice struct {
+	Values []int32 `json:"values"`
+}
+
+func (v v1NilSlice) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1NilSlice
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1NilMap struct {
+	M map[string]int `json:"m"`
+}
+
+func (v v1NilMap) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1NilMap
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1Escapes struct {
+	S string `json:"s"`
+}
+
+func (v v1Escapes) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1Escapes
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1Bytes struct {
+	B []byte `json:"b"`
+}
+
+func (v v1Bytes) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1Bytes
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1Inner struct {
+	X int `json:"x"`
+}
+
+type v1Embedded struct {
+	*v1Inner
+	Y string `json:"y"`
+}
+
+func (v v1Embedded) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1Embedded
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1Duration struct {
+	D time.Duration `json:"d"`
+}
+
+func (v v1Duration) MarshalJSONTo(out *jsontext.Encoder) error {
+	type raw v1Duration
+	return jsonv2.MarshalEncode(out, raw(v), jsonv2.Deterministic(true))
+}
+
+type v1DecodeBox struct {
+	Values []int32 `json:"values"`
+}
+
+func (b *v1DecodeBox) UnmarshalJSONFrom(dec *jsontext.Decoder) error {
+	type raw v1DecodeBox
+	return jsonv2.UnmarshalDecode(dec, (*raw)(b))
+}
+
+func TestV1DefaultsDelegatedMarshal(t *testing.T) {
+	checkV1Marshal(t, "nil slice", v1NilSlice{})
+	checkV1Marshal(t, "empty slice", v1NilSlice{Values: []int32{}})
+	checkV1Marshal(t, "nil map", v1NilMap{})
+	checkV1Marshal(t, "escapes", v1Escapes{S: "<>&\u2028\u2029"})
+	checkV1Marshal(t, "invalid utf-8", v1Escapes{S: "a\xffb"})
+	checkV1Marshal(t, "nil bytes", v1Bytes{})
+	checkV1Marshal(t, "bytes", v1Bytes{B: []byte("hi")})
+	checkV1Marshal(t, "embedded pointer", v1Embedded{v1Inner: &v1Inner{X: 7}, Y: "y"})
+	checkV1Marshal(t, "duration", v1Duration{D: 1500 * time.Millisecond})
+}
+
+func TestV1DefaultsDelegatedMarshalOption(t *testing.T) {
+	cases := []v1NilSlice{{}, {Values: []int32{1}}}
+	for _, v := range cases {
+		want, wantErr := stdjson.Marshal(v)
+		got, gotErr := twinjson.MarshalOption(rt.Option[v1NilSlice]{Value: v, Present: true})
+		if gotErr != nil || wantErr != nil {
+			checkV1Errors(t, "option", gotErr, wantErr)
+		} else {
+			checkV1Bytes(t, "option", got, want)
+		}
+	}
+}
+
+func TestV1DefaultsDelegatedUnmarshal(t *testing.T) {
+	for _, in := range []string{`{"VALUES":[1,2]}`, `{"values":null}`, `{"values":[]}`} {
+		var want v1DecodeBox
+		wantErr := stdjson.Unmarshal([]byte(in), &want)
+		got, gotErr := twinjson.Unmarshal[v1DecodeBox]([]byte(in))
+		if gotErr != nil || wantErr != nil {
+			checkV1Errors(t, "unmarshal "+in, gotErr, wantErr)
+			continue
+		}
+		if !slices.Equal(got.Values, want.Values) || (got.Values == nil) != (want.Values == nil) {
+			t.Errorf("unmarshal %s: got %#v, want %#v", in, got.Values, want.Values)
+		}
+	}
+}
+
+func TestV1DefaultsDelegatedMarshalWriteFailingWriter(t *testing.T) {
+	v := v1NilSlice{}
+	want, err := stdjson.Marshal(v)
+	if err != nil {
+		t.Fatalf("oracle Marshal: %v", err)
+	}
+	out := &twinFailingWriter{err: io.ErrClosedPipe}
+	err = twinjson.MarshalWrite(out, v)
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Errorf("MarshalWrite error %v, want %v", err, io.ErrClosedPipe)
+	}
+	if out.writes != 1 {
+		t.Errorf("MarshalWrite writes %d, want 1", out.writes)
+	}
+	if !bytes.Equal(out.data, want) {
+		t.Errorf("MarshalWrite bytes:\n got  %s\n want %s", out.data, want)
+	}
+}
+
+func checkV1Marshal[T any](t *testing.T, name string, v T) {
+	t.Helper()
+	want, wantErr := stdjson.Marshal(v)
+	got, gotErr := twinjson.Marshal(v)
+	if gotErr != nil || wantErr != nil {
+		checkV1Errors(t, name+" Marshal", gotErr, wantErr)
+	} else {
+		checkV1Bytes(t, name+" Marshal", got, want)
+	}
+	var buf bytes.Buffer
+	writeErr := twinjson.MarshalWrite(&buf, v)
+	if writeErr != nil || wantErr != nil {
+		checkV1Errors(t, name+" MarshalWrite", writeErr, wantErr)
+	} else {
+		checkV1Bytes(t, name+" MarshalWrite", buf.Bytes(), want)
+	}
+}
+
+func checkV1Errors(t *testing.T, name string, gotErr error, wantErr error) {
+	t.Helper()
+	if (gotErr == nil) != (wantErr == nil) {
+		t.Errorf("%s: err = %v, want %v", name, gotErr, wantErr)
+	}
+}
+
+func checkV1Bytes(t *testing.T, name string, got []byte, want []byte) {
+	t.Helper()
+	if !bytes.Equal(got, want) {
+		t.Errorf("%s:\n got  %s\n want %s", name, got, want)
+	}
+}

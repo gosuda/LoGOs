@@ -37,7 +37,7 @@ func Marshal[T any](v T) ([]byte, error) {
 		const switch T {
 		case jsonv2.MarshalerTo:
 			var buf bytes.Buffer
-			if err := v.MarshalJSONTo(jsontext.NewEncoder(&buf)); err != nil {
+			if err := v.MarshalJSONTo(jsontext.NewEncoder(&buf, stdjson.DefaultOptionsV1())); err != nil {
 				return stdjson.Marshal(v)
 			}
 			out, cerr := compact.Escaped(buf.Bytes())
@@ -108,7 +108,7 @@ func MarshalWrite[T any](out io.Writer, in T) error {
 		const switch T {
 		case jsonv2.MarshalerTo:
 			var buf bytes.Buffer
-			if err := in.MarshalJSONTo(jsontext.NewEncoder(&buf)); err == nil {
+			if err := in.MarshalJSONTo(jsontext.NewEncoder(&buf, stdjson.DefaultOptionsV1())); err == nil {
 				eb, cerr := compact.Escaped(buf.Bytes())
 				if cerr == nil {
 					_, werr := out.Write(eb)
