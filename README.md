@@ -603,6 +603,7 @@ See the full documentation in the repository:
 
 - [Language specification](logos-doc/SPEC.md): normative contract for all language forms, `logos.toml`, and ejection.
 - [Implementation plan and milestone map](logos-doc/IMPLEMENTATION.md): shipped slices, gates, and build-plan details.
+- [Build and compiler proposals](logos-doc/BUILD-PROPOSALS.md): proposed changes and the checks that distinguish them from existing behavior.
 - [AGENTS.md](AGENTS.md): repository commands, test entry points, and fork workflow.
 - [Upstream Go README](README.go.md): retained README for the upstream Go base.
 
