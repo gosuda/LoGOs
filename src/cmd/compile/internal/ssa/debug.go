@@ -607,13 +607,18 @@ func BuildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset func(
 		state.varParts[topSlot.N] = append(state.varParts[topSlot.N], SlotID(i))
 	}
 
-	varDefNames := make(map[*ir.Name]bool)
+	// Recreate the LocalSlot for each stack-only variable.
+	// This would probably be better as an output from stackframe.
+	var varDefNames map[*ir.Name]bool
 	for _, b := range f.Blocks {
 		for _, v := range b.Values {
 			if v.Op == OpVarDef {
 				n := v.Aux.(*ir.Name)
 				if ir.IsSynthetic(n) || !IsVarWantedForDebug(n) {
 					continue
+				}
+				if varDefNames == nil {
+					varDefNames = make(map[*ir.Name]bool)
 				}
 				varDefNames[n] = true
 
@@ -656,18 +661,10 @@ func BuildFuncDebug(ctxt *obj.Link, f *Func, loggingLevel int, stackOffset func(
 
 	state.initializeCache(f, len(state.varParts), len(state.slots))
 
-	for i, slot := range f.Names {
-		if ir.IsSynthetic(slot.N) || !IsVarWantedForDebug(slot.N) {
-			continue
-		}
-		for _, value := range f.NamedValues[*slot] {
-			state.valueNames[value.ID] = append(state.valueNames[value.ID], SlotID(i))
-		}
-	}
+	sharePlan := buildDwarfLocSharePlanAndValueNames(f, state, varDefNames)
 
 	blockLocs := state.liveness()
 	state.buildLocationLists(blockLocs)
-	sharePlan := buildDwarfLocSharePlan(f, state, varDefNames)
 	applyDwarfLocSharePlan(state, sharePlan)
 
 	// Populate "rval" with what we've computed.
