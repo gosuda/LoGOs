@@ -32,6 +32,18 @@ func tryLockFileExclusive(f *os.File) (bool, error) {
 	}
 	return false, err
 }
+func lockFileShared(f *os.File) error {
+	const allBytes = ^uint32(0)
+	ol := new(syscall.Overlapped)
+	return windows.LockFileEx(
+		syscall.Handle(f.Fd()),
+		0,
+		0,
+		allBytes,
+		allBytes,
+		ol,
+	)
+}
 
 func unlockFile(f *os.File) error {
 	const allBytes = ^uint32(0)
