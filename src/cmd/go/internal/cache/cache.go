@@ -80,6 +80,7 @@ type DiskCache struct {
 	dir          string
 	now          func() time.Time
 	lastSnapshot atomic.Pointer[DiskUsageSnapshot]
+	evict        evictState
 }
 
 // Open opens and returns the cache in the given directory.
@@ -225,6 +226,9 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	}
 
 	c.markUsed(c.fileName(id, "a"))
+	if !verify {
+		c.markOutputReused(ent.OutputID)
+	}
 
 	return ent, nil
 }
@@ -346,6 +350,7 @@ func (c *DiskCache) Close() error { return c.Trim() }
 // Trim removes old cache entries that are likely not to be reused.
 func (c *DiskCache) Trim() error {
 	now := c.now()
+	c.evictIfConfigured()
 
 	// We maintain in dir/trim.txt the time of the last completed cache trim.
 	// If the cache has been trimmed recently enough, do nothing.
@@ -553,6 +558,7 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 	}
 
 	// Add to cache index.
+	c.recordEvictWrite(size)
 	return out, size, c.putIndexEntry(id, out, size, allowVerify)
 }
 
