@@ -1,0 +1,52 @@
+env GO111MODULE=off
+[short] skip
+[!cgo] skip
+[!compiler:gc] skip
+[!exec:cc] skip
+
+# pkg is a cgo package whose dynimport step links the .syso files of its
+# transitive dependency dep. Changing only dep/p.syso leaves dep's export data
+# unchanged, so pkg must not be reused from a warm cache with stale dynamic
+# imports.
+cc -c -o dep/p.syso v1.c
+go list -trimpath -export -f '{{.BuildID}}' pkg
+cp stdout first
+go list -trimpath -export -f '{{.BuildID}}' pkg
+cmp stdout first
+
+cc -c -o dep/p.syso v2.c
+go list -trimpath -export -f '{{.BuildID}}' pkg
+! cmp stdout first
+cp stdout warm
+
+env GOCACHE=$WORK/clean
+go list -trimpath -export -f '{{.BuildID}}' pkg
+cmp stdout warm
+
+-- pkg/pkg.go --
+package pkg
+
+// extern int f(void);
+import "C"
+
+import "mid"
+
+func Call() int {
+	return int(C.f()) + mid.Value
+}
+-- mid/mid.go --
+package mid
+
+import _ "dep"
+
+var Value = 1
+-- dep/dep.go --
+package dep
+-- v1.c --
+#include <stdio.h>
+
+int f(void) { return puts("x"); }
+-- v2.c --
+#include <stdio.h>
+
+int f(void) { return putchar('x'); }

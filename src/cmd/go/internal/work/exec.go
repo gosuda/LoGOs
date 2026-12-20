@@ -28,7 +28,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -463,6 +462,13 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 			hash := b.fileHash(path)
 			inputs = append(inputs, inputFile{path: path, hash: hash})
 			fmt.Fprintf(h, "file %s %s\n", file, hash)
+		}
+	}
+	if cfg.BuildToolchainName == "gc" && (p.UsesCgo() || p.UsesSwig()) {
+		for _, path := range dynimportSysoFiles(a) {
+			hash := b.fileHash(path)
+			inputs = append(inputs, inputFile{path: path, hash: hash})
+			fmt.Fprintf(h, "dynsyso %s\n", hash)
 		}
 	}
 	for _, a1 := range a.Deps {
@@ -3390,6 +3396,27 @@ func flagsNotCompatibleWithInternalLinking(sourceList []string, flagListList [][
 	return false
 }
 
+func dynimportSysoFiles(root *Action) []string {
+	var files []string
+	seen := make(map[*Action]bool)
+	var gather func(*Action)
+	gather = func(a *Action) {
+		if seen[a] {
+			return
+		}
+		seen[a] = true
+		if p := a.Package; p != nil {
+			files = append(files, mkAbsFiles(p.Dir, p.SysoFiles)...)
+		}
+		for _, dep := range a.Deps {
+			gather(dep)
+		}
+	}
+	gather(root)
+	slices.Sort(files)
+	return slices.Compact(files)
+}
+
 // dynimport creates a Go source file named importGo containing
 // //go:cgo_import_dynamic directives for each symbol or library
 // dynamically imported by the object files outObj.
@@ -3405,25 +3432,7 @@ func (b *Builder) dynimport(a *Action, objdir, importGo, cgoExe string, cflags, 
 		return "", "", err
 	}
 
-	// Gather .syso files from this package and all (transitive) dependencies.
-	var syso []string
-	seen := make(map[*Action]bool)
-	var gatherSyso func(*Action)
-	gatherSyso = func(a1 *Action) {
-		if seen[a1] {
-			return
-		}
-		seen[a1] = true
-		if p1 := a1.Package; p1 != nil {
-			syso = append(syso, mkAbsFiles(p1.Dir, p1.SysoFiles)...)
-		}
-		for _, a2 := range a1.Deps {
-			gatherSyso(a2)
-		}
-	}
-	gatherSyso(a)
-	sort.Strings(syso)
-	str.Uniq(&syso)
+	syso := dynimportSysoFiles(a)
 	if !cfg.BuildN {
 		for _, f := range syso {
 			if err := checkLinkerInputFile(".syso", f); err != nil {
