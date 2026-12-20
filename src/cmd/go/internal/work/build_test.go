@@ -350,6 +350,13 @@ func TestMoveOrCopyFileOwnership(t *testing.T) {
 	})
 
 	t.Run("workdir_file_move_on_unix_copy_on_windows", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			if fi, err := os.Stat(dstDir); err == nil && fi.Mode()&fs.ModeSetgid != 0 {
+				if err := os.Chmod(dstDir, fi.Mode().Perm()); err != nil {
+					t.Fatalf("clearing setgid bit on %q: %v", dstDir, err)
+				}
+			}
+		}
 		src := filepath.Join(workDir, "owned.a")
 		dst := filepath.Join(dstDir, "owned.a")
 		if err := os.WriteFile(src, content, 0o644); err != nil {
