@@ -32,6 +32,8 @@ func TestDeadcode(t *testing.T) {
 		{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
 		{"globalmap", []string{"main.small", "main.effect"},
 			[]string{"main.large"}},
+		{"reflectindirect", []string{"main.Target.KeepLocal", "main.Target.KeepGlobal", "main.Target.KeepLit", "main.Target.KeepTable", "main.Target.KeepIndexed"}, []string{"main.Dead.Unused"}},
+		{"reflectdirect", []string{"main.Target.Wanted"}, []string{"main.Target.Unrelated"}},
 	}
 	for _, test := range tests {
 		t.Run(test.src, func(t *testing.T) {

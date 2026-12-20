@@ -290,6 +290,9 @@ func WriteFuncSyms() {
 		}
 		objw.SymPtr(sf, 0, target, 0)
 		objw.Global(sf, int32(types.PtrSize), obj.DUPOK|obj.RODATA)
+		if s.Pkg.Path == "reflect" && (s.Name == "Value.Method" || s.Name == "Value.MethodByName") {
+			sf.Set(obj.AttrReflectMethod, true)
+		}
 	}
 }
 
