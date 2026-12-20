@@ -77,8 +77,8 @@ type Cache interface {
 
 // A Cache is a package cache, backed by a file system directory tree.
 type DiskCache struct {
-	dir string
-	now func() time.Time
+	dir          string
+	now          func() time.Time
 	lastSnapshot atomic.Pointer[DiskUsageSnapshot]
 }
 
