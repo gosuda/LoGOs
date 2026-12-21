@@ -1327,7 +1327,7 @@ func (fc *funcLower) ensureNamed() {
 		if sp.name != nil && sp.name.Value != "_" {
 			continue
 		}
-		spelling := fc.errSpelling()
+		spelling := "_logos_err"
 		if !sp.isErr {
 			spelling = fmt.Sprintf("_logos_r%d", count)
 			count++
@@ -1335,11 +1335,6 @@ func (fc *funcLower) ensureNamed() {
 		fc.renameResult(sp, spelling)
 	}
 	fc.errName = namedValue(fc.specs[len(fc.specs)-1].name)
-}
-
-// errSpelling returns the synthetic error result name.
-func (fc *funcLower) errSpelling() string {
-	return "_logos_err"
 }
 
 // renameResult assigns a synthetic name to one result in the tree and text.
