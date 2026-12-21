@@ -354,6 +354,19 @@ echo
 stderr '\[comptime::circular_instantiation\] F\[int\] -> A\[int\] -> F\[int\]'
 ! stderr 'internal compiler error|panic:|fatal error:'
 
+# F forwards T to G, but G recurses on concrete F[int]. The cycle must name G.
+cp ../forward-via-concrete.lgo main.lgo
+echo
+! logos build -o $devnull .
+stderr '\[comptime::circular_instantiation\] F\[int\] -> G\[int\] -> F\[int\]'
+! stderr 'F\[int\] -> F\[int\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+echo
+! logos eject -o $WORK/forward-via-concrete-out
+stderr '\[comptime::circular_instantiation\] F\[int\] -> G\[int\] -> F\[int\]'
+! stderr 'F\[int\] -> F\[int\]'
+! stderr 'internal compiler error|panic:|fatal error:'
+
 -- want.txt --
 7 7 7 7
 v=2
@@ -903,6 +916,24 @@ func F[T any](again bool) int {
 }
 
 func A[T any]() int { return F[T](false) }
+
+func main() { println(F[int](true)) }
+-- forward-via-concrete.lgo --
+package main
+
+import "comptime"
+
+func leaf[T any]() int {
+	const if comptime.IsStruct[T]() { return 1 }
+	return 2
+}
+
+func F[T any](again bool) int {
+	if again { return G[T]() }
+	return leaf[T]()
+}
+
+func G[T any]() int { return F[int](false) }
 
 func main() { println(F[int](true)) }
 -- optional-recurse.lgo --
