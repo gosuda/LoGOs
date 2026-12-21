@@ -5,6 +5,7 @@
 package list
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"internal/logosfile"
@@ -16,15 +17,20 @@ import (
 	"strings"
 
 	"cmd/go/internal/base"
+	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/load"
 	"cmd/go/internal/logos/config"
 	"cmd/go/internal/logos/settings"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/robustio"
 )
 
-var logosStage string
+var (
+	logosStage          string
+	logosImplicitExport bool
+)
 
 type logosLoweredFile struct {
 	File         string          `json:",omitempty"`
@@ -45,9 +51,13 @@ func logosArmCompiled() {
 	if !cfg.Logos || !*listCompiled {
 		return
 	}
+	logosImplicitExport = !*listExport && !*listFind && (cfg.Goos == "android" || cfg.Goos == "ios")
+	if logosImplicitExport {
+		*listExport = true
+	}
 	dir, err := os.MkdirTemp("", "logoslist")
 	if err != nil {
-		return
+		base.Fatalf("logos list: creating lowering directory: %v", err)
 	}
 	logosStage = dir
 	base.AtExit(func() {
@@ -58,12 +68,24 @@ func logosArmCompiled() {
 }
 
 func logosListPackage(p *load.Package) any {
+	if logosImplicitExport {
+		p.Export, p.BuildID = "", ""
+	}
 	if logosStage == "" || p.Standard {
 		return &p.PackagePublic
 	}
 	out := &logosPackage{PackagePublic: &p.PackagePublic}
-	out.LogosFiles = logosFiles(p, logosStage)
-	if !p.DepOnly {
+	var err error
+	out.LogosFiles, err = logosFiles(p, logosStage)
+	if err != nil {
+		if !*listE {
+			base.Fatalf("logos list: %v", err)
+		}
+		p.Error = &load.PackageError{Err: err}
+		p.Incomplete = true
+		p.CompiledGoFiles = nil
+	}
+	if !p.DepOnly && (!listJson || listJsonFields.needAny("LogosHints")) {
 		out.LogosHints = logosHints(p, logosStage)
 	}
 	if p.Error != nil {
@@ -107,25 +129,75 @@ var exportsOf map[string]string
 
 var overlayReplaces map[string]string
 
-func logosFiles(p *load.Package, stage string) []logosLoweredFile {
-	dir := filepath.Join(stage, filepath.FromSlash(p.ImportPath))
+func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
+	importPath, _, _ := strings.Cut(p.ImportPath, " [")
+	dir := filepath.Join(stage, filepath.FromSlash(importPath))
+	names := p.GoFiles
+	publish := p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil
+	if publish {
+		names = p.CompiledGoFiles
+	}
 	var out []logosLoweredFile
-	for _, name := range p.GoFiles {
+	for i, name := range names {
 		if !logosfile.Is(name) {
 			continue
 		}
-		lowered := filepath.Join(dir, logosEjectedName(name))
+		baseName := logosEjectedName(filepath.Base(name))
+		lowered := filepath.Join(dir, baseName)
 		text, err := os.ReadFile(lowered)
 		if err != nil {
+			if publish {
+				return nil, fmt.Errorf("reading lowered %s: %w", name, err)
+			}
+			continue
+		}
+		if publish {
+			path, err := logosPersistLowered(p.ImportPath, baseName, text)
+			if err != nil {
+				return nil, fmt.Errorf("persisting lowered %s: %w", name, err)
+			}
+			p.CompiledGoFiles[i] = path
+		}
+		if listJson && !listJsonFields.needAny("LogosFiles") {
 			continue
 		}
 		raw, err := os.ReadFile(lowered + editmap.Suffix)
-		if err != nil {
-			continue
+		if err == nil {
+			out = append(out, logosLoweredFile{File: name, LogosLowered: string(text), LogosEditMap: json.RawMessage(raw)})
 		}
-		out = append(out, logosLoweredFile{File: name, LogosLowered: string(text), LogosEditMap: json.RawMessage(raw)})
 	}
-	return out
+	return out, nil
+}
+
+func logosPersistLowered(pkg, name string, text []byte) (string, error) {
+	cacheDir, _, err := cache.DefaultDir()
+	if err != nil {
+		return "", err
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%s/%s\x00%s\x00", cfg.Goos, cfg.Goarch, pkg)
+	h.Write(text)
+	dir := filepath.Join(cacheDir, "logos-lowered", fmt.Sprintf("%x", h.Sum(nil)))
+	out := filepath.Join(dir, name)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return "", err
+	}
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(text)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := robustio.Rename(tmp.Name(), out); err != nil {
+		return "", err
+	}
+	return out, nil
 }
 
 func logosEjectedName(name string) string {
