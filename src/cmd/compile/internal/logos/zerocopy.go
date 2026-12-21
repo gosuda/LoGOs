@@ -13,31 +13,14 @@ import (
 )
 
 type zeroCopy struct {
-	fl      *fileLower
-	info    *types2.Info
-	ok      map[*types2.Var]bool
-	seen    map[*types2.Var]bool
-	pkgVars map[*types2.Var]bool
+	fl          *fileLower
+	info        *types2.Info
+	conversions map[*syntax.CallExpr]types2.BasicKind
 }
 
 func (fl *fileLower) lowerZeroCopy() {
-	z := &zeroCopy{
-		fl:      fl,
-		info:    fl.pkg.info,
-		ok:      make(map[*types2.Var]bool),
-		seen:    make(map[*types2.Var]bool),
-		pkgVars: make(map[*types2.Var]bool),
-	}
-	for _, decl := range fl.file.DeclList {
-		if vd, ok := decl.(*syntax.VarDecl); ok {
-			for _, name := range vd.NameList {
-				if v, ok := z.info.Defs[name].(*types2.Var); ok {
-					z.pkgVars[v] = true
-				}
-			}
-		}
-	}
-	syntax.Inspect(fl.file, func(n syntax.Node) bool { z.collect(n); return true })
+	z := &zeroCopy{fl: fl, info: fl.pkg.info}
+	z.conversions = z.byteConversions(fl.file)
 	syntax.Inspect(fl.file, func(n syntax.Node) bool { return z.visit(n) })
 	z.eraseSurvivingConstFuns()
 }
@@ -71,109 +54,6 @@ func (z *zeroCopy) eraseConstFun(e syntax.Expr) syntax.Expr {
 func (z *zeroCopy) visit(n syntax.Node) bool {
 	z.rewriteNode(n)
 	return true
-}
-
-func (z *zeroCopy) collect(n syntax.Node) {
-	switch n := n.(type) {
-	case *syntax.VarDecl:
-		if len(n.NameList) != 1 {
-			return
-		}
-		v, ok := z.info.Defs[n.NameList[0]].(*types2.Var)
-		if !ok || !z.isViewBytes(v.Type()) {
-			return
-		}
-		z.setVar(v, z.provOf(n.Values))
-	case *syntax.AssignStmt:
-		if n.Op != 0 && n.Op != syntax.Def {
-			return
-		}
-		lhs := unlistExpr(n.Lhs)
-		vals := unlistExpr(n.Rhs)
-		if len(lhs) != 1 {
-			return
-		}
-		name, ok := syntax.Unparen(lhs[0]).(*syntax.Name)
-		if !ok {
-			return
-		}
-		var v *types2.Var
-		if n.Op == syntax.Def {
-			v, _ = z.info.Defs[name].(*types2.Var)
-		} else {
-			v, _ = z.info.ObjectOf(name).(*types2.Var)
-		}
-		if v == nil || !z.isViewBytes(v.Type()) {
-			return
-		}
-		var rhs syntax.Expr
-		if len(vals) == 1 {
-			rhs = vals[0]
-		}
-		z.setVar(v, z.provOf(rhs))
-	}
-}
-
-func (z *zeroCopy) setVar(v *types2.Var, p bool) {
-	if z.pkgVars[v] {
-		return
-	}
-	if !z.seen[v] {
-		z.seen[v] = true
-		z.ok[v] = p
-		return
-	}
-	z.ok[v] = z.ok[v] && p
-}
-
-func (z *zeroCopy) provOf(e syntax.Expr) bool {
-	if e == nil {
-		return false
-	}
-	switch n := syntax.Unparen(e).(type) {
-	case *syntax.CallExpr:
-		return z.convProv(n)
-	case *syntax.CompositeLit:
-		return z.isByteSlice(z.info.TypeOf(n))
-	case *syntax.Name:
-		return z.varProv(n)
-	}
-	return false
-}
-
-func (z *zeroCopy) convProv(call *syntax.CallExpr) bool {
-	switch syntax.Unparen(call.Fun).(type) {
-	case *syntax.ConstType:
-		if !z.isViewBytesCall(call) || len(call.ArgList) != 1 {
-			return false
-		}
-		return z.stringOrVarProv(call.ArgList[0])
-	case *syntax.SliceType:
-		if !z.isByteSlice(z.info.TypeOf(call)) || len(call.ArgList) != 1 {
-			return false
-		}
-		return z.stringOrVarProv(call.ArgList[0])
-	}
-	return false
-}
-
-func (z *zeroCopy) stringOrVarProv(e syntax.Expr) bool {
-	a := syntax.Unparen(e)
-	if z.isStringType(z.info.TypeOf(a)) {
-		return true
-	}
-	if name, ok := a.(*syntax.Name); ok {
-		return z.varProv(name)
-	}
-	return false
-}
-
-func (z *zeroCopy) varProv(name *syntax.Name) bool {
-	v, ok := z.info.ObjectOf(name).(*types2.Var)
-	if !ok || z.pkgVars[v] || !z.isViewBytes(v.Type()) {
-		return false
-	}
-	return z.ok[v]
 }
 
 func (z *zeroCopy) rewriteNode(n syntax.Node) {
@@ -286,8 +166,8 @@ func (z *zeroCopy) rewriteCall(e syntax.Expr) (syntax.Expr, bool) {
 		if !z.isStringType(z.info.TypeOf(call)) || len(call.ArgList) != 1 {
 			return nil, false
 		}
-		arg, ok := syntax.Unparen(call.ArgList[0]).(*syntax.Name)
-		if !ok || !z.varProv(arg) {
+		arg := syntax.Unparen(call.ArgList[0])
+		if z.conversions[call] != types2.String || !z.isViewBytes(z.info.TypeOf(arg)) {
 			return nil, false
 		}
 		return z.stringOfSlice(call, arg), true
@@ -372,13 +252,52 @@ func (z *zeroCopy) isStringType(t types2.Type) bool {
 }
 
 type ctByteOrigin struct {
-	local   bool
+	defined bool
 	blocked bool
 	inputs  []syntax.Expr
 }
 
 func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr]types2.BasicKind {
 	z := zeroCopy{info: info}
+	return z.byteConversions(root)
+}
+
+func (z *zeroCopy) replacesIncoming(body *syntax.BlockStmt, v *types2.Var) bool {
+	for _, stmt := range body.List {
+		var dst *syntax.Name
+		switch s := stmt.(type) {
+		case *syntax.AssignStmt:
+			dst = z.byteDestination(s, v)
+		case *syntax.DeclStmt, *syntax.ExprStmt:
+		default:
+			return false
+		}
+		readsIncoming := false
+		syntax.Inspect(stmt, func(n syntax.Node) bool {
+			if name, ok := n.(*syntax.Name); ok && name != dst && z.info.Uses[name] == v {
+				readsIncoming = true
+			}
+			return !readsIncoming
+		})
+		if readsIncoming || dst != nil {
+			return !readsIncoming
+		}
+	}
+	return false
+}
+
+func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *syntax.Name {
+	for _, lhs := range unlistExpr(assign.Lhs) {
+		if id, ok := syntax.Unparen(lhs).(*syntax.Name); ok && z.info.Uses[id] == v {
+			return id
+		}
+	}
+	return nil
+}
+
+func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
+	info := z.info
+	needsPackage := false
 	origins := make(map[*types2.Var]ctByteOrigin)
 	readonlyCalls := make(map[*syntax.CallExpr]types2.BasicKind)
 	var strings []*syntax.CallExpr
@@ -388,7 +307,7 @@ func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr
 			return
 		}
 		origin := origins[v]
-		origin.local = origin.local || info.Defs[lhs] == v
+		origin.defined = origin.defined || info.Defs[lhs] == v
 		origin.blocked = origin.blocked || unknown
 		if rhs != nil && !info.Types[rhs].IsNil() {
 			origin.inputs = append(origin.inputs, rhs)
@@ -412,8 +331,30 @@ func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr
 			write(id, src, !paired)
 		}
 	}
-	syntax.Inspect(root, func(n syntax.Node) bool {
+	entry := func(ft *syntax.FuncType, body *syntax.BlockStmt) {
+		if body == nil {
+			return
+		}
+		for _, param := range ft.ParamList {
+			v, ok := info.Defs[param.Name].(*types2.Var)
+			if ok && z.isViewBytes(v.Type()) && z.replacesIncoming(body, v) {
+				origin := origins[v]
+				origin.defined = true
+				origins[v] = origin
+			}
+		}
+	}
+	collect := func(n syntax.Node) bool {
 		switch n := n.(type) {
+		case *syntax.FuncDecl:
+			entry(n.Type, n.Body)
+		case *syntax.FuncLit:
+			entry(n.Type, n.Body)
+		case *syntax.Name:
+			if z.fl != nil && !needsPackage {
+				v, ok := info.ObjectOf(n).(*types2.Var)
+				needsPackage = ok && v.Parent() == z.fl.pkg.tpkg.Scope() && z.isViewBytes(v.Type())
+			}
 		case *syntax.VarDecl:
 			rhs := unlistExpr(n.Values)
 			for i, id := range n.NameList {
@@ -434,12 +375,20 @@ func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr
 		case *syntax.CallExpr:
 			if z.ctStringBytes(n, false) {
 				readonlyCalls[n] = types2.Uint8
-			} else if tv := info.Types[n.Fun]; tv.IsType() && z.isStringType(tv.Type) && len(n.ArgList) == 1 && !n.HasDots {
+			} else if z.isStringType(info.TypeOf(n.Fun)) && len(n.ArgList) == 1 && !n.HasDots {
 				strings = append(strings, n)
 			}
 		}
 		return true
-	})
+	}
+	syntax.Inspect(root, collect)
+	if needsPackage {
+		for _, file := range z.fl.pkg.files {
+			if file != root {
+				syntax.Inspect(file, collect)
+			}
+		}
+	}
 	proven := make(map[*types2.Var]bool)
 	var stable func(syntax.Expr) bool
 	stable = func(e syntax.Expr) bool {
@@ -454,7 +403,7 @@ func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr
 				}
 				proven[obj] = false
 				o := origins[obj]
-				if !o.local || o.blocked {
+				if !o.defined || o.blocked || obj.Exported() && obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope() {
 					return false
 				}
 				for _, input := range o.inputs {
@@ -471,9 +420,7 @@ func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr
 			if readonlyCalls[x] == types2.Uint8 {
 				return true
 			}
-			fun := info.Types[x.Fun]
-			return fun.IsType() && z.isViewBytes(fun.Type) && len(x.ArgList) == 1 &&
-				z.isViewBytes(info.TypeOf(x.ArgList[0])) && stable(x.ArgList[0])
+			return len(x.ArgList) == 1 && z.isViewBytes(info.TypeOf(x.Fun)) && stable(x.ArgList[0])
 		case *syntax.SliceExpr:
 			return stable(x.X)
 		}
@@ -491,8 +438,8 @@ func (z *zeroCopy) ctStringBytes(call *syntax.CallExpr, readonlySink bool) bool 
 	if len(call.ArgList) != 1 || call.HasDots {
 		return false
 	}
-	fun := z.info.Types[call.Fun]
-	if !fun.IsType() || !(z.isViewBytes(fun.Type) || readonlySink && z.isByteSlice(fun.Type)) {
+	fun := z.info.TypeOf(call.Fun)
+	if !(z.isViewBytes(fun) || readonlySink && z.isByteSlice(fun)) {
 		return false
 	}
 	return z.isStringType(z.info.TypeOf(call.ArgList[0]))
