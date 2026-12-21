@@ -7,7 +7,7 @@
 
 package conc
 
-func isStandardSourceDir(dir string) bool {
+func isStandardSourceDir(dir string, isLGO bool) bool {
 	switch dir {
 	case "archive/tar":
 		return true
@@ -578,21 +578,21 @@ func isStandardSourceDir(dir string) bool {
 	case "logos/ascii":
 		return true
 	case "logos/binary":
-		return true
+		return isLGO
 	case "logos/crypto/phc":
 		return true
 	case "logos/db":
-		return true
+		return isLGO
 	case "logos/encoding/base64":
 		return true
 	case "logos/enum":
 		return true
 	case "logos/expect":
-		return true
+		return isLGO
 	case "logos/expect/internal/unitsa":
-		return true
+		return isLGO
 	case "logos/expect/internal/unitsb":
-		return true
+		return isLGO
 	case "logos/internal/conc":
 		return true
 	case "logos/internal/quic":
@@ -602,11 +602,11 @@ func isStandardSourceDir(dir string) bool {
 	case "logos/io":
 		return true
 	case "logos/json":
-		return true
+		return isLGO
 	case "logos/json/internal/compact":
-		return true
+		return isLGO
 	case "logos/json/internal/stream":
-		return true
+		return isLGO
 	case "logos/leak":
 		return true
 	case "logos/linux":
@@ -626,7 +626,7 @@ func isStandardSourceDir(dir string) bool {
 	case "logos/rt/json":
 		return true
 	case "logos/slog":
-		return true
+		return isLGO
 	case "logos/strconv":
 		return true
 	case "logos/sync":

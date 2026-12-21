@@ -560,3 +560,36 @@ main.worker(...)
 		}
 	})
 }
+
+// TestTrimmedPlainGoLogosFrame covers a trimmed plain Go application
+// in a dotless main module named logos with main package
+// logos/cmd/app. The application contains its own Go package at
+// logos/slog, so a frame in the plain Go file logos/slog/user.go is
+// a frame the user wrote, unlike the shipped logos/slog frames in
+// .lgo files skipped by TestTrimmedShippedLogosFrame. The innermost
+// user frame of that goroutine must be logos/slog/user.go:47.
+func TestTrimmedPlainGoLogosFrame(t *testing.T) {
+	info := &debug.BuildInfo{
+		Path: "logos/cmd/app",
+		Main: debug.Module{Path: "logos", Version: "(devel)"},
+	}
+	classifier := sourceClassifier{sources: sourcesOfBuildInfo(info)}
+	dump := `goroutine 7 [chan receive, 2 minutes]:
+logos/slog.Log(...)
+	logos/slog/user.go:47 +0x45
+main.worker(...)
+	logos/cmd/app/main.go:22 +0x45
+`
+	want := position{file: "logos/slog/user.go", line: 47}
+	for stack := range stacksOf(dump) {
+		if stack.id != 7 {
+			continue
+		}
+		got, ok := stack.innermost(classifier.written)
+		if !ok || got != want {
+			t.Errorf("innermost = %+v, %t, want %+v, true: logos/slog.Log at logos/slog/user.go:47 is a plain Go file in the user's logos/slog package, so it must be selected instead of skipping to main.worker at logos/cmd/app/main.go:22 as the shipped .lgo frames are skipped", got, ok, want)
+		}
+		return
+	}
+	t.Fatal("the dump gave no goroutine 7")
+}

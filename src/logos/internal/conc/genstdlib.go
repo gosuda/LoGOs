@@ -18,8 +18,9 @@ import (
 	"strings"
 )
 
-func standardDirs(src string) ([]string, error) {
-	found := make(map[string]bool)
+func standardDirs(src string) (map[string]bool, error) {
+	// A directory with only LoGOs sources is absent from plain Go builds.
+	hasGo := make(map[string]bool)
 	entries, err := os.ReadDir(src)
 	if err != nil {
 		return nil, err
@@ -48,19 +49,23 @@ func standardDirs(src string) ([]string, error) {
 				return nil
 			}
 			name := d.Name()
-			if name[0] == '.' || name[0] == '_' ||
-				(!strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, ".lgo")) || strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, "_test.lgo") {
+			if name[0] == '.' || name[0] == '_' {
 				return nil
 			}
-			found[filepath.ToSlash(filepath.Dir(rel))] = true
+			ext := filepath.Ext(name)
+			if (ext != ".go" && ext != ".lgo") || strings.HasSuffix(strings.TrimSuffix(name, ext), "_test") {
+				return nil
+			}
+			dir := filepath.ToSlash(filepath.Dir(rel))
+			hasGo[dir] = hasGo[dir] || ext == ".go"
 			return nil
 		})
 		if err != nil {
 			return nil, err
 		}
 	}
-	delete(found, ".")
-	return slices.Sorted(maps.Keys(found)), nil
+	delete(hasGo, ".")
+	return hasGo, nil
 }
 
 const header = `// Copyright 2026 The Go Authors. All rights reserved.
@@ -74,14 +79,18 @@ package conc
 
 `
 
-func generate(dirs []string) []byte {
+func generate(hasGo map[string]bool) []byte {
 	var b strings.Builder
 	b.WriteString(header)
-	b.WriteString("func isStandardSourceDir(dir string) bool {\n\tswitch dir {\n")
-	for _, dir := range dirs {
+	b.WriteString("func isStandardSourceDir(dir string, isLGO bool) bool {\n\tswitch dir {\n")
+	for _, dir := range slices.Sorted(maps.Keys(hasGo)) {
 		b.WriteString("\tcase ")
 		b.WriteString(strconv.Quote(dir))
-		b.WriteString(":\n\t\treturn true\n")
+		if hasGo[dir] {
+			b.WriteString(":\n\t\treturn true\n")
+		} else {
+			b.WriteString(":\n\t\treturn isLGO\n")
+		}
 	}
 	b.WriteString("\t}\n\treturn false\n}\n")
 	return []byte(b.String())

@@ -138,7 +138,7 @@ func (s trimmedSources) owns(file string) bool {
 	if i := strings.LastIndexByte(file, '/'); i >= 0 {
 		dir = file[:i]
 	}
-	if dir != s.pkg && isStandardSourceDir(dir) {
+	if dir != s.pkg && isStandardSourceDir(dir, strings.HasSuffix(file, ".lgo")) {
 		return false
 	}
 	return true
