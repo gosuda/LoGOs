@@ -136,6 +136,7 @@ var valueFlags = map[string]bool{
 	"-debug-actiongraph":    true,
 	"-debug-runtime-trace":  true,
 	"-debug-trace":          true,
+	"-explain-cache":        true,
 	"-bench":                true,
 	"-benchtime":            true,
 	"-blockprofile":         true,

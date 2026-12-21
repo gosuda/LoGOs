@@ -133,6 +133,30 @@ cp stderr $WORK/diagnostic
 cmp stderr $WORK/diagnostic
 ! stdout .
 
+# A trace name given as its own word must not stand in for the LoGOs
+# package after it, whether or not that file exists yet. The workspace has
+# no logos.toml: its root module holds only Go and its nested native
+# module only LoGOs, so stock go must find the LoGOs target itself while
+# the plain Go package still runs under stock go.
+cd ../unmarked
+go run -explain-cache $WORK/sep-a ./native
+stderr 'PRIVATE_SOURCE_A'
+exists $WORK/sep-a
+cp $WORK/sep-a $WORK/sep-hit
+go run -explain-cache $WORK/sep-hit ./native
+stderr 'PRIVATE_SOURCE_A'
+go explain-cache $WORK/sep-a $WORK/sep-hit
+stdout '^link example.com/unmarked/native: same action; outcome absent -> link-hit$'
+go run -explain-cache=$WORK/sep-eq ./native
+stderr 'PRIVATE_SOURCE_A'
+exists $WORK/sep-eq
+go run .
+stderr 'PRIVATE_PLAIN_GO'
+! go run -explain-cache $WORK/sep-plain .
+stderr 'flag provided but not defined: -explain-cache'
+! stderr 'PRIVATE_PLAIN_GO'
+! exists $WORK/sep-plain
+
 # Exercise the go entry point with native sources. It switches drivers for
 # the build and the comparison, but not for ordinary help and version.
 cd ../native
@@ -211,6 +235,31 @@ const Value = 446
 package bad
 
 var _ = missing446
+-- PRIVATE_PATH_446/unmarked/go.mod --
+module example.com/unmarked
+
+go 1.27
+-- PRIVATE_PATH_446/unmarked/go.work --
+go 1.27
+
+use (
+	.
+	./native
+)
+-- PRIVATE_PATH_446/unmarked/main.go --
+package main
+
+func main() { println("PRIVATE_PLAIN_GO") }
+-- PRIVATE_PATH_446/unmarked/native/go.mod --
+module example.com/unmarked/native
+
+go 1.27
+-- PRIVATE_PATH_446/unmarked/native/main.lgo --
+package main
+
+var message = "PRIVATE_SOURCE_A"
+
+func main() { println(message) }
 -- PRIVATE_PATH_446/native/go.mod --
 module example.com/native
 
