@@ -16,14 +16,11 @@ import (
 	"internal/lazytemplate"
 	"maps"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
-	"weak"
 
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
@@ -486,14 +483,8 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		// Set TestmainGo even if it is empty: the presence of a TestmainGo
 		// indicates that this package is, in fact, a test main.
 		pmain.Internal.TestmainGo = &data
-		if err == nil && pmain.Error == nil && (ptest != p || pxtest != nil) {
-			archive := &TestArchive{Source: p, TestImports: rawTestImports, XTestImports: rawXTestImports, main: data, cover: cover, importTest: t.ImportTest}
-			if ptest != p {
-				archive.register(ptest.Internal.Build)
-			}
-			if pxtest != nil {
-				archive.register(pxtest.Internal.Build)
-			}
+		if err == nil && pmain.Error == nil {
+			t.registerTestArchive(ptest, pxtest, rawTestImports, rawXTestImports, data)
 		}
 	}
 
@@ -691,56 +682,6 @@ func isTest(name, prefix string) bool {
 	}
 	rune, _ := utf8.DecodeRuneInString(name[len(prefix):])
 	return !unicode.IsLower(rune)
-}
-
-// TestArchive records the discovery inputs shared by the two variants of a test.
-type TestArchive struct {
-	Source                    *Package
-	TestImports, XTestImports []string
-	main                      []byte
-	cover                     *TestCover
-	importTest                bool
-}
-
-var testArchives sync.Map
-
-// Copies of a variant share its Build pointer. Keep discovery available until
-// the last copy is gone, without rooting the variant in the registry.
-func (a *TestArchive) register(b *build.Package) {
-	key := weak.Make(b)
-	testArchives.Store(key, a)
-	runtime.AddCleanup(b, func(key weak.Pointer[build.Package]) {
-		testArchives.Delete(key)
-	}, key)
-}
-
-func (p *Package) TestArchive() *TestArchive {
-	v, _ := testArchives.Load(weak.Make(p.Internal.Build))
-	runtime.KeepAlive(p)
-	a, _ := v.(*TestArchive)
-	return a
-}
-
-func (a *TestArchive) CheckDiscovery(fresh *build.Package) error {
-	if !slices.Equal(a.Source.TestGoFiles, fresh.TestGoFiles) ||
-		!slices.Equal(a.Source.XTestGoFiles, fresh.XTestGoFiles) {
-		return errors.New("test source files changed")
-	}
-	t, err := loadTestFuncs(a.Source)
-	if err != nil {
-		return err
-	}
-	t.Cover = a.cover
-	t.ImportTest = a.importTest
-	t.ImportXtest = len(fresh.XTestGoFiles) != 0
-	main, err := formatTestmain(t)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(main, a.main) {
-		return errors.New("test discovery changed")
-	}
-	return nil
 }
 
 // loadTestFuncs returns the testFuncs describing the tests that will be run.
