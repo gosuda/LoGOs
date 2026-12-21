@@ -600,12 +600,13 @@ func (s *scanState) assignTasks() {
 	for _, rel := range s.order {
 		w := s.files[rel]
 		if w == nil {
+			instruction := "This file was not checked in the active Go build and has no known working build configuration. Convert it to .lgo by hand."
 			w = &fileWork{tasks: []wireTask{{
 				Category:    "ai-patch",
 				Rule:        "unchecked-file",
 				StartLine:   1,
 				EndLine:     1,
-				Instruction: "This file was not checked in the active Go build. Review its build constraints and convert it to .lgo by hand.",
+				Instruction: instruction,
 			}}}
 		}
 		slices.SortFunc(w.tasks, func(a, b wireTask) int {
@@ -616,6 +617,16 @@ func (s *scanState) assignTasks() {
 			)
 		})
 		for _, t := range w.tasks {
+			verifyCmd := "logos build ./..."
+			if t.Rule == "unchecked-file" {
+				const regularVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in GoFiles or CgoFiles, then run logos build . using the same matching settings for both commands"
+				const testVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in TestGoFiles or XTestGoFiles, then run logos test -c . to compile only, using the same matching settings for both commands"
+				if strings.HasSuffix(rel, "_test.go") {
+					verifyCmd = testVerifyCmd
+				} else {
+					verifyCmd = regularVerifyCmd
+				}
+			}
 			task := planTask{
 				Category:  t.Category,
 				File:      lgoName(rel),
@@ -623,7 +634,7 @@ func (s *scanState) assignTasks() {
 				Rule:      t.Rule,
 				FuncSig:   t.FuncSig,
 				AiInstr:   t.Instruction,
-				VerifyCmd: "logos build ./...",
+				VerifyCmd: verifyCmd,
 			}
 			if seen[task] {
 				continue
