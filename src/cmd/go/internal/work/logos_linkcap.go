@@ -6,6 +6,7 @@ package work
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -69,6 +70,30 @@ func logosSnapshotLinkPolicy(ld *modload.Loader, a *Action) error {
 	}
 	a.logosLinkPolicy = snapshot
 	return nil
+}
+
+// logosCaptureLinkPolicy snapshots the link policy for a. When the
+// Builder allows errors (go list -e), it binds a snapshot failure to
+// the link action instead of aborting graph construction, so
+// Builder.Do records it on the package when no load error is present
+// (only one package per module claims a malformed configuration error)
+// and keeps the existing load error otherwise; the listing then emits
+// JSON instead of aborting. The compile dependency normally fails
+// first on the package load error (checkCacheForBuild returns
+// p.Error), so the link is skipped via Failed propagation. The actor
+// guards the cache-hit path where compilation succeeds from cache
+// before that check: the link must still fail rather than run with a
+// missing policy. Otherwise, it calls base.Fatal(err).
+func logosCaptureLinkPolicy(b *Builder, ld *modload.Loader, a *Action) {
+	if err := logosSnapshotLinkPolicy(ld, a); err != nil {
+		if b.AllowErrors {
+			a.Actor = ActorFunc(func(_ *Builder, _ context.Context, _ *Action) error {
+				return err
+			})
+			return
+		}
+		base.Fatal(err)
+	}
 }
 
 func logosAllowlistSet(patterns []string) []string {

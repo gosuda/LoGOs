@@ -6,7 +6,6 @@ package load
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -144,7 +143,10 @@ func reportLogosCapabilities(sev capabilities.Severity, violations []capabilitie
 	for carrier, msgs := range msgsByCarrier {
 		text := strings.Join(msgs, "\n")
 		if jsonOut {
-			carrier.Error = &PackageError{Err: errors.New(text)}
+			// Records are already formatted for stderr; the
+			// rawStderrError tag keeps the JSON build printer
+			// from escaping them into stdout build-output.
+			carrier.Error = &PackageError{Err: &rawStderrError{text: text}}
 		} else {
 			// A command-line package has an empty ImportStack, so
 			// PackageError would drop the path prefix; put it in the

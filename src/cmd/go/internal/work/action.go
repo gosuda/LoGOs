@@ -985,9 +985,7 @@ func (b *Builder) LinkAction(s *modload.Loader, mode, depMode BuildMode, p *load
 		// dependencies of a (except a1) must have completed building and have
 		// recorded their build IDs.
 		a1.Deps = append(a1.Deps, &Action{Mode: "nop", Deps: a.Deps[1:]})
-		if err := logosSnapshotLinkPolicy(s, a); err != nil {
-			base.Fatal(err)
-		}
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
 
@@ -1232,9 +1230,7 @@ func (b *Builder) linkSharedAction(s *modload.Loader, mode, depMode BuildMode, s
 			}
 		}
 		b.addTransitiveLinkDeps(s, a, a1, shlib)
-		if err := logosSnapshotLinkPolicy(s, a); err != nil {
-			base.Fatal(err)
-		}
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
 
