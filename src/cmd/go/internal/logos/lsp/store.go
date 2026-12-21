@@ -148,6 +148,14 @@ func (s *store) unitFor(path string) *unit {
 	return s.units[filepath.Dir(path)]
 }
 
+// An importer retains its dependencies for pruning, but cannot replace or
+// invalidate a mapping claimed by the package's own lowering. A failed
+// package may not have produced a path list yet.
+func (s *store) canPublishLocked(u *unit, path string) bool {
+	owner := s.unitFor(path)
+	return owner == nil || owner == u || !owner.retry && !owner.paths[path]
+}
+
 func (s *store) unitNeed() map[string]bool {
 	need := make(map[string]bool)
 	for _, u := range s.units {
@@ -283,6 +291,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	u.diagVersions = versions
 	u.hintsOK = false
 	u.gen++
+	previous := u.paths
 	u.paths = make(map[string]bool, len(low.Files)+len(low.Missing))
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -293,6 +302,9 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 			continue
 		}
 		u.paths[f.Path] = true
+		if !p.st.canPublishLocked(u, f.Path) {
+			continue
+		}
 		if lw == nil {
 			p.staleLocked(f.Path)
 			continue
@@ -304,9 +316,19 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	}
 	for _, path := range low.Missing {
 		u.paths[path] = true
-		p.staleLocked(path)
+		if p.st.canPublishLocked(u, path) {
+			p.staleLocked(path)
+		}
 	}
-	p.pruneLocked(p.st.unitNeed())
+	// An importer can still retain a file that disappeared from this package
+	// or that it published before this package's first failed lowering.
+	need := p.st.unitNeed()
+	for path := range need {
+		if (u.retry || previous[path]) && !u.paths[path] && p.st.unitFor(path) == u {
+			p.staleLocked(path)
+		}
+	}
+	p.pruneLocked(need)
 	return true
 }
 
