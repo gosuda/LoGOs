@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"internal/testenv"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -122,6 +123,7 @@ func TestCompilerOutputVerify(t *testing.T) {
 		testCompilerOutputVerify(t)
 		return
 	}
+	testenv.MustHaveExec(t)
 	env := make([]string, 0, len(os.Environ())+2)
 	for _, kv := range os.Environ() {
 		if strings.HasPrefix(kv, "GODEBUG=") {
