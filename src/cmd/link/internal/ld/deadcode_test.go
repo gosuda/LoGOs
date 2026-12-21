@@ -34,6 +34,7 @@ var deadcodeTests = []struct {
 		" -> main.indexed <ReflectMethod>",
 		" -> main.called <ReflectMethod>",
 	}, nil},
+	{"ifacemethod9", []string{" -> main.S.M", " -> main.S.N"}, nil},
 	{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
 	{"globalmap", []string{"main.small", "main.effect"},
 		[]string{"main.large"}},
@@ -87,7 +88,7 @@ func TestDeadcodeExec(t *testing.T) {
 	for _, test := range deadcodeTests {
 		src := test.src
 		switch src {
-		case "reflectindirect", "reflectindexed", "reflectdirect", "ifacemethod7", "ifacemethod8":
+		case "reflectindirect", "reflectindexed", "reflectdirect", "ifacemethod7", "ifacemethod8", "ifacemethod9":
 		default:
 			continue
 		}
@@ -117,7 +118,7 @@ func TestDeadcodeExec(t *testing.T) {
 					checkDeadcode(t, out, test.pos, test.neg)
 				}
 				var runArgs []string
-				if src == "ifacemethod8" {
+				if src == "ifacemethod8" || src == "ifacemethod9" {
 					runArgs = []string{"N"}
 				}
 				out, err = testenv.Command(t, exe, runArgs...).CombinedOutput()

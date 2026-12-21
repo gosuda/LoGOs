@@ -10,10 +10,20 @@ import (
 	"cmd/compile/internal/ir"
 )
 
+// staticMethodName looks up arg in the pre-walk staticMethodNames map.
 func staticMethodName(arg ir.Node) (string, bool) {
+	if arg == nil || staticMethodNames == nil {
+		return "", false
+	}
+	name, ok := staticMethodNames[arg]
+	return name, ok
+}
+
+// staticMethodNamePreWalk runs only in analyzePreWalk, before walk mutates fn.
+func staticMethodNamePreWalk(arg ir.Node, ro *ir.ReassignOracle) (string, bool) {
 	for n := arg; n != nil; {
 		if ir.IsConst(n, constant.String) {
-			if n == arg || ir.StaticValue(arg) == n {
+			if n == arg || ro.StaticValue(arg) == n {
 				return constant.StringVal(n.Val()), true
 			}
 			break
