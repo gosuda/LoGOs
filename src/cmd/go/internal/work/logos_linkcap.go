@@ -150,8 +150,10 @@ func logosTestPackageOrigin(p *load.Package) string {
 	return ""
 }
 
+func logosJSONLink() bool { return cfg.Logos && settings.Current().JSON }
+
 func (sh *Shell) runLink(dir, desc string, env []string, cmdargs ...any) error {
-	if !cfg.BuildJSON || !cfg.Logos || !settings.Current().JSON {
+	if !logosJSONLink() {
 		return sh.run(dir, desc, env, cmdargs...)
 	}
 
@@ -188,9 +190,17 @@ func (sh *Shell) emitLinkDiagnostics(stream []byte) []byte {
 			text = append(text, line...)
 			continue
 		}
-		sh.printLock.Lock()
-		os.Stderr.Write(append(bytes.TrimSuffix(line, []byte("\n")), '\n'))
-		sh.printLock.Unlock()
+		line = append(bytes.TrimSuffix(line, []byte("\n")), '\n')
+		if sh.action != nil && sh.action.Mode == "link" && sh.action.output != nil {
+			sh.linkDiagnostics = append(sh.linkDiagnostics, line...)
+		}
+		sh.writeLinkDiagnostics(line)
 	}
 	return text
+}
+
+func (sh *Shell) writeLinkDiagnostics(data []byte) {
+	sh.printLock.Lock()
+	defer sh.printLock.Unlock()
+	os.Stderr.Write(data)
 }

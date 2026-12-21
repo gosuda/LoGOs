@@ -31,8 +31,9 @@ import (
 // Shell tracks context related to running commands, and form a tree much like
 // context.Context.
 type Shell struct {
-	action       *Action // nil for the root shell
-	*shellShared         // per-Builder state shared across Shells
+	action          *Action // nil for the root shell
+	linkDiagnostics []byte
+	*shellShared    // per-Builder state shared across Shells
 }
 
 // shellShared is Shell state shared across all Shells derived from a single
