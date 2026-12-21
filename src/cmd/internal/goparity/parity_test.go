@@ -2491,6 +2491,13 @@ func TestParityMutants(t *testing.T) {
 			if ferr != nil {
 				t.Fatalf("mutant %s: %v", m.id, ferr)
 			}
+			clean, cerr := mb.cleanExpect(t, m.expect)
+			if cerr != nil {
+				t.Fatalf("mutant %s: clean baseline: %v", m.id, cerr)
+			}
+			if corpusDefect(clean) {
+				t.Fatalf("mutant %s unevaluable: %s already red under %s without the mutant (%s)", m.id, m.expect, m.cfg, obsDesc(clean))
+			}
 			red := corpusDefect(fobs)
 			if upOn {
 				ub, err := upOnce.build(t, cfg.upstream)
@@ -2500,10 +2507,6 @@ func TestParityMutants(t *testing.T) {
 				uobs, uerr := runBinary(filepath.Join(ub.outDir, m.expect), "4", cfg.args)
 				if uerr != nil {
 					t.Fatalf("mutant %s: upstream run: %v", m.id, uerr)
-				}
-				clean, cerr := mb.cleanExpect(t, m.expect)
-				if cerr != nil {
-					t.Fatalf("mutant %s: clean baseline: %v", m.id, cerr)
 				}
 				if !obsEqual(clean, uobs) {
 					t.Errorf("mutant %s unevaluable: %s already red under %s without the mutant (clean %s vs upstream %s)", m.id, m.expect, m.cfg, obsDesc(clean), obsDesc(uobs))
