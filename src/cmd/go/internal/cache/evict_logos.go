@@ -430,6 +430,9 @@ func CleanReuseMarkers(dir string, dryRun bool, report func(path string, isDir b
 				return false
 			}
 			err = parent.Remove(name)
+			if isDir && errors.Is(err, fs.ErrExist) {
+				return false
+			}
 		}
 		record(err)
 		return err == nil || errors.Is(err, fs.ErrNotExist)

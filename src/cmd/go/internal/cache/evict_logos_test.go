@@ -1072,6 +1072,44 @@ func TestEvictCopyFileReusePermissionDeniedChtimes(t *testing.T) {
 	}
 }
 
+func TestCleanReuseMarkersConcurrentShardWrite(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, evictReuseDirName)
+	shard := filepath.Join(root, "02")
+	original := filepath.Join(shard, fmt.Sprintf("%x", OutputID{2}))
+	fresh := filepath.Join(shard, fmt.Sprintf("%x", OutputID{2, 1}))
+	if err := os.MkdirAll(shard, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("old"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		if !isDir {
+			return
+		}
+		switch path {
+		case shard:
+			// Repopulate the shard after enumeration, just before removal.
+			if err := os.WriteFile(fresh, []byte("new"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		case root:
+			t.Errorf("reported removal of %s despite a nonempty shard", root)
+		}
+	})
+	if err != nil {
+		t.Errorf("CleanReuseMarkers with concurrent shard write: %v", err)
+	}
+	if _, err := os.Lstat(original); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("original marker not removed: %v", err)
+	}
+	if got, err := os.ReadFile(fresh); err != nil || string(got) != "new" {
+		t.Errorf("new marker = %q, %v; want %q, nil", got, err, "new")
+	}
+}
+
 func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	dir := t.TempDir()
 	reuseDir := filepath.Join(dir, evictReuseDirName)
