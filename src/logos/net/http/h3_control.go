@@ -84,17 +84,8 @@ func startH3Control(ctx context.Context, conn *quic.Conn, maxFieldSectionSize ui
 	}
 	control.goAway <- h3ControlMaxVarint
 
-	var wire [14]byte
-	initial := appendH3Varint(wire[:0], h3ControlUniControl)
-	initial = appendH3FrameHeader(initial, h3ControlFrameSettings, 0)
-	headerLen := len(initial)
-	initial = appendH3Varint(initial, h3SettingEnableConnectProtocol)
-	initial = appendH3Varint(initial, 1)
-	if maxFieldSectionSize != h3UnlimitedFieldSectionSize {
-		initial = appendH3Varint(initial, h3SettingMaxFieldSectionSize)
-		initial = appendH3Varint(initial, maxFieldSectionSize)
-	}
-	initial[headerLen-1] = byte(len(initial) - headerLen)
+	var wire [12]byte
+	initial := appendH3ControlPreface(wire[:0], maxFieldSectionSize)
 	if err := control.write(setupCtx, initial); err != nil {
 		if control.aborted == nil {
 			stream.Reset(uint64(h3ControlClosedCriticalStream))
@@ -104,6 +95,20 @@ func startH3Control(ctx context.Context, conn *quic.Conn, maxFieldSectionSize ui
 	control.watchDone = make(chan struct{})
 	go control.watchLocal()
 	return control, nil
+}
+
+func appendH3ControlPreface(dst []byte, maxFieldSectionSize uint64) []byte {
+	initial := appendH3Varint(dst, h3ControlUniControl)
+	initial = appendH3FrameHeader(initial, h3ControlFrameSettings, 0)
+	headerLen := len(initial)
+	// Unlike HTTP/2, H3Server has no handler opt-in for extended CONNECT.
+	// Omit ENABLE_CONNECT_PROTOCOL to match the documented 501 response.
+	if maxFieldSectionSize != h3UnlimitedFieldSectionSize {
+		initial = appendH3Varint(initial, h3SettingMaxFieldSectionSize)
+		initial = appendH3Varint(initial, maxFieldSectionSize)
+	}
+	initial[headerLen-1] = byte(len(initial) - headerLen)
+	return initial
 }
 
 func (c *h3Control) watchLocal() {

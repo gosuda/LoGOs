@@ -16,6 +16,23 @@ import (
 	"time"
 )
 
+func TestH3ControlServerSettings(t *testing.T) {
+	// The control stream SETTINGS must omit ENABLE_CONNECT_PROTOCOL (0x08)
+	// while extended CONNECT returns 501.
+	for _, tc := range []struct {
+		limit uint64
+		want  string
+	}{
+		{h3UnlimitedFieldSectionSize, "\x00\x04\x00"},
+		{512, "\x00\x04\x03\x06\x42\x00"},
+	} {
+		got := appendH3ControlPreface(nil, tc.limit)
+		if string(got) != tc.want {
+			t.Errorf("appendH3ControlPreface(nil, %d) = % x, want % x", tc.limit, got, tc.want)
+		}
+	}
+}
+
 func TestH3ControlPeerFrameErrors(t *testing.T) {
 	const initial = "\x04\x00"
 	const priority = "\x80\x0f\x07\x00"
