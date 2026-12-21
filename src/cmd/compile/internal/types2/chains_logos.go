@@ -5,8 +5,6 @@
 package types2
 
 import (
-	"slices"
-
 	"cmd/compile/internal/syntax"
 	. "internal/types/errors"
 )
@@ -239,8 +237,66 @@ func (check *Checker) logosChainCall(x *operand, call *syntax.CallExpr) bool {
 	return true
 }
 
-func (check *Checker) logosChainRoots(e syntax.Expr) []logosWritePath {
-	return []logosWritePath{check.logosWritePath(e)}
+type logosChainProtection struct {
+	receiver, param logosWritePath
+	produced        bool
+}
+
+func (check *Checker) logosChainRoots(e syntax.Expr) logosChainProtection {
+	if call, ok := syntax.Unparen(e).(*syntax.CallExpr); ok {
+		sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
+		if ok && logosChainMethods[sel.Sel.Value] && check.Info.Selections[sel] == nil {
+			roots := check.logosChainRoots(sel.X)
+			if sel.Sel.Value == "map" && len(call.ArgList) == 1 {
+				same := Identical(check.Info.TypeOf(sel.X), check.Info.TypeOf(call))
+				roots.produced = check.logosChainProduces(call.ArgList[0], !same || roots.produced, roots.produced)
+			}
+			return roots
+		}
+	}
+	return logosChainProtection{receiver: check.logosWritePath(e)}
+}
+
+func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned bool) bool {
+	lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr)
+	if !ok {
+		return callOwned
+	}
+	made := func(e syntax.Expr) bool {
+		switch x := syntax.Unparen(e).(type) {
+		case *syntax.Name:
+			return paramOwned && check.Info.Uses[x] == check.Info.Defs[lam.Params[0]]
+		case *syntax.CompositeLit:
+			return true
+		case *syntax.Operation:
+			_, lit := syntax.Unparen(x.X).(*syntax.CompositeLit)
+			return x.Op == syntax.And && x.Y == nil && lit
+		case *syntax.TryExpr:
+			return callOwned
+		case *syntax.CallExpr:
+			if name, ok := syntax.Unparen(x.Fun).(*syntax.Name); ok {
+				if b, ok := check.Info.Uses[name].(*Builtin); ok {
+					return b.Name() == "new"
+				}
+			}
+			return callOwned && !check.Info.Types[x.Fun].IsType()
+		}
+		return false
+	}
+	if body, ok := lam.Body.(syntax.Expr); ok {
+		return made(body)
+	}
+	produced := true
+	syntax.Inspect(lam.Body, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		case *syntax.ReturnStmt:
+			produced = produced && n.Results != nil && made(n.Results)
+		}
+		return produced
+	})
+	return produced
 }
 
 func (check *Checker) logosChainSlice(rx *operand, method string) (*Slice, bool) {
@@ -396,21 +452,21 @@ func (check *Checker) logosChainIntArg(arg syntax.Expr, method string) bool {
 	return true
 }
 
-func (check *Checker) logosChainPred(arg syntax.Expr, elem Type, method string, roots []logosWritePath) (Type, bool, bool) {
+func (check *Checker) logosChainPred(arg syntax.Expr, elem Type, method string, roots logosChainProtection) (Type, bool, bool) {
 	if lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr); ok {
 		return check.logosChainLambda(lam, elem, logosPredKind, roots)
 	}
 	return check.logosChainFuncArg(arg, elem, Typ[Bool], method)
 }
 
-func (check *Checker) logosChainMapArg(arg syntax.Expr, elem Type, roots []logosWritePath) (Type, bool, bool) {
+func (check *Checker) logosChainMapArg(arg syntax.Expr, elem Type, roots logosChainProtection) (Type, bool, bool) {
 	if lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr); ok {
 		return check.logosChainLambda(lam, elem, logosMapKind, roots)
 	}
 	return check.logosChainFuncInfer(arg, elem)
 }
 
-func (check *Checker) logosChainKeyArg(arg syntax.Expr, elem Type, roots []logosWritePath) (Type, bool, bool) {
+func (check *Checker) logosChainKeyArg(arg syntax.Expr, elem Type, roots logosChainProtection) (Type, bool, bool) {
 	if lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr); ok {
 		return check.logosChainLambda(lam, elem, logosKeyKind, roots)
 	}
@@ -492,7 +548,7 @@ func (check *Checker) logosChainNestedTry(body syntax.Node) {
 	})
 }
 
-func (check *Checker) logosChainLambda(lam *syntax.LambdaExpr, elem Type, kind logosChainKind, roots []logosWritePath) (Type, bool, bool) {
+func (check *Checker) logosChainLambda(lam *syntax.LambdaExpr, elem Type, kind logosChainKind, roots logosChainProtection) (Type, bool, bool) {
 	if check.logosInPlace == nil {
 		check.logosInPlace = make(map[*syntax.LambdaExpr]bool)
 	}
@@ -507,11 +563,11 @@ func (check *Checker) logosChainLambda(lam *syntax.LambdaExpr, elem Type, kind l
 	scope.isFunc = true
 	p := NewParam(name.Pos(), check.pkg, name.Value, elem)
 	check.declare(scope, name, p, name.Pos())
-	merged := append(slices.Clone(roots), logosWritePath{root: p})
+	roots.param = logosWritePath{root: p}
 	saved := check.environment
 	check.environment = environment{decl: check.decl, scope: scope, version: check.version, iota: check.iota, sig: check.sig}
 	defer func() { check.environment = saved }()
-	defer check.logosChainNoMutate(merged, lam.Body)
+	defer check.logosChainNoMutate(roots, lam.Body)
 	if block, ok := lam.Body.(*syntax.BlockStmt); ok {
 		u, isTry, ok := check.logosChainBlock(lam, scope, elem, kind, block)
 		check.usage(scope)
@@ -693,7 +749,7 @@ func (check *Checker) logosChainBlockTryForms(block *syntax.BlockStmt) {
 	})
 }
 
-func (check *Checker) logosChainNoMutate(roots []logosWritePath, body syntax.Node) {
+func (check *Checker) logosChainNoMutate(roots logosChainProtection, body syntax.Node) {
 	syntax.Inspect(body, func(n syntax.Node) bool {
 		var targets []syntax.Expr
 		switch n := n.(type) {
@@ -717,7 +773,30 @@ func (check *Checker) logosChainNoMutate(roots []logosWritePath, body syntax.Nod
 	})
 }
 
-func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots []logosWritePath) {
+func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots logosChainProtection) {
+	if sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr); ok {
+		selection := check.Info.Selections[sel]
+		if selection == nil || selection.Kind() == FieldVal {
+			return
+		}
+		method := selection.Obj().(*Func)
+		if !method.hasPtrRecv() {
+			return
+		}
+		recv := sel.X
+		if selection.Kind() == MethodExpr {
+			if len(call.ArgList) == 0 {
+				return
+			}
+			recv = call.ArgList[0]
+		}
+		path := check.logosWritePath(recv)
+		protected := logosWriteHits(roots.receiver, path) || !roots.produced && logosWriteHits(roots.param, path)
+		if protected && !check.logosReceiverReadonly(method) {
+			check.errorf(recv, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
+		}
+		return
+	}
 	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
 	if !ok || len(call.ArgList) == 0 {
 		return
@@ -729,8 +808,8 @@ func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots []logo
 	}
 }
 
-func logosChainHits(target logosWritePath, roots []logosWritePath) bool {
-	return slices.ContainsFunc(roots, func(root logosWritePath) bool { return logosWriteHits(root, target) })
+func logosChainHits(target logosWritePath, roots logosChainProtection) bool {
+	return logosWriteHits(roots.receiver, target) || logosWriteHits(roots.param, target)
 }
 
 func (check *Checker) logosChainFuncArg(arg syntax.Expr, elem, want Type, method string) (Type, bool, bool) {

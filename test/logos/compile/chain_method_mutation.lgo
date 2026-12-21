@@ -1,0 +1,32 @@
+// errorcheck
+
+package p
+
+type counter struct{ n int }
+
+func (c *counter) bump() bool {
+	c.n++
+	return true
+}
+
+func (c counter) positive() bool { return c.n > 0 }
+func (c *counter) Close() error  { return nil }
+
+func borrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		x.bump() // ERROR "const_view_mutation"
+		xs[0].bump() // ERROR "const_view_mutation"
+		return x.positive()
+	})
+}
+
+func forwarded(xs []*counter) []*counter {
+	return xs.map(x => x).filter(x => x.bump()) // ERROR "const_view_mutation"
+}
+
+func owned(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).map(x => {
+		x.bump()
+		return x
+	})
+}
