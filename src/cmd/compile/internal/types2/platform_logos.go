@@ -449,13 +449,28 @@ func (check *Checker) logosIsGoObj(obj Object) bool {
 	return logosIsCgoName(obj.Name()) || logosGoModePos(obj.Pos())
 }
 
+// logosNameObj returns the object denoted by id. Recorded bindings
+// survive scope exit, so lexical lookup is only for names with no
+// recorded binding.
+func (check *Checker) logosNameObj(id *syntax.Name) Object {
+	if id == nil {
+		return nil
+	}
+	if check.Info != nil {
+		if obj := check.ObjectOf(id); obj != nil {
+			return obj
+		}
+	}
+	return check.lookup(id.Value)
+}
+
 // logosFuncOfExpr resolves e to the *Func it denotes, looking through
 // parentheses and generic instantiations, or nil for func values,
 // builtins, and anything else without a declared function object.
 func (check *Checker) logosFuncOfExpr(e syntax.Expr) *Func {
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.Name:
-		if obj := check.lookup(e.Value); obj != nil {
+		if obj := check.logosNameObj(e); obj != nil {
 			if fn, ok := obj.(*Func); ok {
 				return fn
 			}
@@ -465,7 +480,7 @@ func (check *Checker) logosFuncOfExpr(e syntax.Expr) *Func {
 		return check.logosFuncOfExpr(e.X)
 	case *syntax.SelectorExpr:
 		if xn, ok := syntax.Unparen(e.X).(*syntax.Name); ok {
-			if obj := check.lookup(xn.Value); obj != nil {
+			if obj := check.logosNameObj(xn); obj != nil {
 				if pn, ok := obj.(*PkgName); ok && pn.imported != nil {
 					if exp := pn.imported.scope.Lookup(e.Sel.Value); exp != nil {
 						if fn, ok := exp.(*Func); ok {
@@ -500,7 +515,7 @@ func (check *Checker) logosCalleeIsGo(call *syntax.CallExpr) bool {
 	}
 	if sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr); ok {
 		if xn, ok := syntax.Unparen(sel.X).(*syntax.Name); ok {
-			if obj := check.lookup(xn.Value); obj != nil {
+			if obj := check.logosNameObj(xn); obj != nil {
 				if pn, ok := obj.(*PkgName); ok {
 					if pn.imported == nil {
 						return false
@@ -518,7 +533,7 @@ func (check *Checker) logosCalleeIsGo(call *syntax.CallExpr) bool {
 		return check.logosIsGoObj(fn)
 	}
 	if name, ok := syntax.Unparen(call.Fun).(*syntax.Name); ok {
-		if obj := check.lookup(name.Value); obj != nil {
+		if obj := check.logosNameObj(name); obj != nil {
 			if v, ok := obj.(*Var); ok && check.logosDerivedVar[v] {
 				return true
 			}
@@ -743,7 +758,7 @@ func (check *Checker) logosReceiverTypeArgs(call *syntax.CallExpr) []Type {
 func (check *Checker) logosCallIsConversion(e *syntax.CallExpr) bool {
 	fun := syntax.Unparen(e.Fun)
 	if name, ok := fun.(*syntax.Name); ok {
-		if obj := check.lookup(name.Value); obj != nil {
+		if obj := check.logosNameObj(name); obj != nil {
 			if _, ok := obj.(*TypeName); ok {
 				return true
 			}
@@ -752,7 +767,7 @@ func (check *Checker) logosCallIsConversion(e *syntax.CallExpr) bool {
 	}
 	if sel, ok := fun.(*syntax.SelectorExpr); ok {
 		if xn, ok := syntax.Unparen(sel.X).(*syntax.Name); ok {
-			if obj := check.lookup(xn.Value); obj != nil {
+			if obj := check.logosNameObj(xn); obj != nil {
 				if pn, ok := obj.(*PkgName); ok && pn.imported != nil {
 					if exp := pn.imported.scope.Lookup(sel.Sel.Value); exp != nil {
 						if _, ok := exp.(*TypeName); ok {
@@ -815,7 +830,7 @@ func (check *Checker) logosExprDerived(e syntax.Expr) bool {
 		if e.Value == "_" {
 			return false
 		}
-		obj := check.lookup(e.Value)
+		obj := check.logosNameObj(e)
 		v, ok := obj.(*Var)
 		if !ok {
 			return false
@@ -839,7 +854,7 @@ func (check *Checker) logosExprDerived(e syntax.Expr) bool {
 			}
 		}
 		if xn, ok := syntax.Unparen(e.X).(*syntax.Name); ok {
-			if obj := check.lookup(xn.Value); obj != nil {
+			if obj := check.logosNameObj(xn); obj != nil {
 				if pn, ok := obj.(*PkgName); ok && pn.imported != nil {
 					if exp := pn.imported.scope.Lookup(e.Sel.Value); exp != nil {
 						return check.logosIsGoPkg(pn.imported) || check.logosImportedDerived(exp)
@@ -953,7 +968,7 @@ func (check *Checker) logosExprIsPlatform(e syntax.Expr) bool {
 		}
 	}
 	if name, ok := syntax.Unparen(e).(*syntax.Name); ok {
-		if obj := check.lookup(name.Value); obj != nil {
+		if obj := check.logosNameObj(name); obj != nil {
 			if v, ok := obj.(*Var); ok {
 				return check.logosPlatformVar[v]
 			}
