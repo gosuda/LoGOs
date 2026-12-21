@@ -6,7 +6,9 @@ package ld
 
 import (
 	"bytes"
+	"fmt"
 	"internal/testenv"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -98,5 +100,96 @@ func TestDeadcodeExec(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDeadcodeSavedReflect(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveExec(t)
+	t.Parallel()
+	common, err := os.ReadFile(filepath.Join("testdata", "deadcode", "savedreflect.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, accessor := range []struct{ method, argType, arg string }{
+		{"Method", "int", "index"},
+		{"MethodByName", "string", "name"},
+	} {
+		for _, form := range []struct{ name, source string }{
+			{"local", `
+func lookup(v reflect.Value, index int, name string) reflect.Value {
+	saved := reflect.Value.%[1]s
+	return saved(v, %[3]s)
+}`},
+			{"package", `
+var saved = reflect.Value.%[1]s
+
+func lookup(v reflect.Value, index int, name string) reflect.Value {
+	return saved(v, %[3]s)
+}`},
+			{"table", `
+var table = []struct {
+	saved func(reflect.Value, %[2]s) reflect.Value
+}{{saved: reflect.Value.%[1]s}}
+
+func lookup(v reflect.Value, index int, name string) reflect.Value {
+	return table[0].saved(v, %[3]s)
+}`},
+		} {
+			t.Run(form.name+"/"+accessor.method, func(t *testing.T) {
+				t.Parallel()
+				src := filepath.Join(t.TempDir(), "main.go")
+				program := fmt.Appendf(common[:len(common):len(common)], form.source, accessor.method, accessor.argType, accessor.arg)
+				if err := os.WriteFile(src, program, 0666); err != nil {
+					t.Fatal(err)
+				}
+				checkSavedReflect(t, src)
+			})
+		}
+	}
+}
+
+func checkSavedReflect(t *testing.T, src string) {
+	t.Helper()
+	for _, inline := range []bool{true, false} {
+		name := "default"
+		if !inline {
+			name = "noinline"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			exe := filepath.Join(t.TempDir(), "main.exe")
+			args := []string{"build", "-ldflags=-dumpdep", "-o", exe}
+			if !inline {
+				args = append(args, "-gcflags=-l")
+			}
+			args = append(args, src)
+			cmd := testenv.Command(t, testenv.GoToolPath(t), args...)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
+			}
+			reachable := false
+			for line := range bytes.Lines(out) {
+				_, dst, ok := bytes.Cut(line, []byte(" -> "))
+				if !ok {
+					continue
+				}
+				dst, _, _ = bytes.Cut(bytes.TrimSpace(dst), []byte(" <"))
+				if string(dst) == "main.sample.Keep" {
+					reachable = true
+				}
+			}
+			if !reachable {
+				t.Errorf("main.sample.Keep should be reachable. Output:\n%s", out)
+			}
+			out, err = testenv.Command(t, exe, "Keep").CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s: %v:\n%s", exe, err, out)
+			}
+			if string(out) != "savedreflect: ok 17\n" {
+				t.Errorf("%s: output %q, want %q", exe, out, "savedreflect: ok 17\n")
+			}
+		})
 	}
 }
