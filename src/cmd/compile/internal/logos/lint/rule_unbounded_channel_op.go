@@ -50,7 +50,6 @@ type chanUnit struct {
 	file     *syntax.File
 	root     syntax.Node
 	free     bool
-	segment  bool
 	loops    int
 	lits     int
 	depth    int
@@ -319,7 +318,7 @@ func (u *chanUnit) visit(n syntax.Node) bool {
 		u.selectStmt(n)
 		return false
 	case *syntax.GroupChild:
-		u.child(n.Body, false)
+		u.child(n.Body)
 		return false
 	case *syntax.CallExpr:
 		if stageOf(u.pass, n) != nil {
@@ -426,13 +425,13 @@ func (u *chanUnit) once(body syntax.Node) {
 	u.free = outer
 }
 
-func (u *chanUnit) child(body syntax.Node, segment bool) {
-	outer, outerSegment := u.free, u.segment
-	u.free, u.segment = true, segment
+func (u *chanUnit) child(body syntax.Node) {
+	outer := u.free
+	u.free = true
 	u.depth++
 	u.walk(body)
 	u.depth--
-	u.free, u.segment = outer, outerSegment
+	u.free = outer
 }
 
 // bodyTop walks the direct statements of a for body in order. A Reset call
@@ -467,7 +466,7 @@ func (u *chanUnit) segmentCall(call *syntax.CallExpr) {
 	for _, arg := range call.ArgList {
 		if lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr); ok {
 			u.lits++
-			u.child(lam.Body, true)
+			u.child(lam.Body)
 			u.lits--
 			continue
 		}
@@ -499,17 +498,14 @@ func (u *chanUnit) topReset(st syntax.Stmt) *types2.Var {
 
 func (u *chanUnit) selectStmt(s *syntax.SelectStmt) {
 	outer := u.free
-	// Stage cancellation bounds the select, not evaluation of its operands.
 	covered := outer || u.selectCovered(s)
-	operandFree := outer && !u.segment
 	for _, cc := range s.Body {
 		u.free = covered
 		operands := u.comm(cc.Comm)
-		u.free = operandFree
+		u.free = outer
 		for _, x := range operands {
 			u.walk(x)
 		}
-		u.free = outer
 		for _, st := range cc.Body {
 			u.walk(st)
 		}
