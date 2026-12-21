@@ -1,0 +1,69 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+logos run .
+stdout '^struct scalar$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run .
+stdout '^struct scalar$'
+cd ..
+
+cp direct.txt main.lgo
+! logos eject -o invalid
+stderr '\[comptime::generic_targ\]'
+
+-- go.mod --
+module example.com/inferred
+
+go 1.27
+-- main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/inferred/kind"
+)
+
+type record struct{ N int }
+
+func forward[T any](x T) string {
+	return kind.Name(x)
+}
+
+func main() {
+	fmt.Println(forward(record{}), forward(7))
+}
+-- kind/kind.lgo --
+package kind
+
+import "comptime"
+
+func Name[T any](x T) string {
+	const if comptime.IsStruct[T]() {
+		return "struct"
+	} else {
+		return "scalar"
+	}
+}
+-- direct.txt --
+package main
+
+import (
+	"comptime"
+	"example.com/inferred/kind"
+)
+
+func direct[T any](x T) string {
+	const if comptime.IsStruct[T]() {
+		return kind.Name[T](x)
+	} else {
+		return kind.Name(x)
+	}
+}
+
+func forward[T any](x T) string { return direct[T](x) }
+
+func main() {
+	_ = forward(7)
+}
