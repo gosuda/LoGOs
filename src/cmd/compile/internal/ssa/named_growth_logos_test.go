@@ -88,16 +88,26 @@ func logosAssertGrowth(t *testing.T, prev, cur logosGrowthStats) {
 	if cur.distributions <= prev.distributions || cur.visits <= prev.visits || cur.rewrites <= prev.rewrites || cur.rounds > prev.rounds {
 		t.Fatalf("growth contract violated on doubling: prev %+v cur %+v", prev, cur)
 	}
+	// Rewrites are 3*depth-2, so doubling needs +2 slack (2*prev+2).
+	if cur.visits > 2*prev.visits+2 || cur.rewrites > 2*prev.rewrites+2 ||
+		cur.distributions > 2*prev.distributions+2 || cur.peakSlots > 2*prev.peakSlots+2 ||
+		cur.final > 2*prev.final+2 {
+		t.Fatalf("growth exceeds doubling bound: prev %+v cur %+v", prev, cur)
+	}
 }
 
 func TestLogosNamedMulAddGrowth(t *testing.T) {
 	typ := logosNamedIntType("GrowthRoot", testTypes.Int64)
 	other := logosNamedIntType("GrowthFactor", testTypes.Int64)
 	ops := logosMulAddOps{OpConst64, OpAdd64, OpMul64}
-	prevByArch := make(map[string]logosGrowthStats)
-	prevMixedByArch := make(map[string]logosGrowthStats)
+	type growthPrev struct {
+		depth       int
+		same, mixed logosGrowthStats
+	}
+	prevByArch := make(map[string]growthPrev)
 	firstByDepth := make(map[int]logosGrowthStats)
-	for _, depth := range []int{4, 8, 16, 32} {
+	depths := []int{4, 8, 16, 32}
+	for depthIndex, depth := range depths {
 		for _, arch := range []string{"amd64", "arm64"} {
 			t.Run(fmt.Sprintf("%s/depth%d", arch, depth), func(t *testing.T) {
 				sameStats, sameOps, sameType := logosGrowthCase(t, arch, logosMulAddCase{ops, typ, typ, 3, 5, depth})
@@ -118,14 +128,19 @@ func TestLogosNamedMulAddGrowth(t *testing.T) {
 				} else {
 					firstByDepth[depth] = sameStats
 				}
-				if prev, ok := prevByArch[arch]; ok {
-					logosAssertGrowth(t, prev, sameStats)
+				// Measure a missing predecessor at depth/2.
+				if depthIndex > 0 {
+					prev, ok := prevByArch[arch]
+					if !ok || prev.depth != depth/2 {
+						prevSame, _, _ := logosGrowthCase(t, arch, logosMulAddCase{ops, typ, typ, 3, 5, depth / 2})
+						prevMixed, _, _ := logosGrowthCase(t, arch, logosMulAddCase{ops, typ, other, 3, 5, depth / 2})
+						prev = growthPrev{depth: depth / 2, same: prevSame, mixed: prevMixed}
+						prevByArch[arch] = prev
+					}
+					logosAssertGrowth(t, prev.same, sameStats)
+					logosAssertGrowth(t, prev.mixed, mixedStats)
 				}
-				if prevMixed, ok := prevMixedByArch[arch]; ok {
-					logosAssertGrowth(t, prevMixed, mixedStats)
-				}
-				prevByArch[arch] = sameStats
-				prevMixedByArch[arch] = mixedStats
+				prevByArch[arch] = growthPrev{depth: depth, same: sameStats, mixed: mixedStats}
 			})
 		}
 	}
