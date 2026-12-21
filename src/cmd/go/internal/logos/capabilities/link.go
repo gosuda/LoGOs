@@ -47,21 +47,31 @@ func PolicyForLink(cf *config.File, mainModules []string) *LinkPolicy {
 	return p
 }
 
-var cgoAllowedSet = struct {
+type pathSet struct {
 	sync.Mutex
 	byPath map[string]bool
-}{byPath: make(map[string]bool)}
+}
+
+func (s *pathSet) add(path string) {
+	s.Lock()
+	defer s.Unlock()
+	s.byPath[path] = true
+}
+
+func (s *pathSet) sorted() []string {
+	s.Lock()
+	defer s.Unlock()
+	return slices.Sorted(maps.Keys(s.byPath))
+}
+
+var cgoAllowedSet = pathSet{byPath: make(map[string]bool)}
 
 func NoteCgoAllowed(importPath string) {
-	cgoAllowedSet.Lock()
-	defer cgoAllowedSet.Unlock()
-	cgoAllowedSet.byPath[importPath] = true
+	cgoAllowedSet.add(importPath)
 }
 
 func CgoAllowed() []string {
-	cgoAllowedSet.Lock()
-	defer cgoAllowedSet.Unlock()
-	return slices.Sorted(maps.Keys(cgoAllowedSet.byPath))
+	return cgoAllowedSet.sorted()
 }
 
 func NestedModuleRoots(mainModules, buildModules []string) []string {
@@ -89,24 +99,17 @@ func NestedModuleRoots(mainModules, buildModules []string) []string {
 	return out
 }
 
-var buildModulesSet = struct {
-	sync.Mutex
-	byPath map[string]bool
-}{byPath: make(map[string]bool)}
+var buildModulesSet = pathSet{byPath: make(map[string]bool)}
 
 func NoteBuildModule(modulePath string) {
 	if modulePath == "" {
 		return
 	}
-	buildModulesSet.Lock()
-	defer buildModulesSet.Unlock()
-	buildModulesSet.byPath[modulePath] = true
+	buildModulesSet.add(modulePath)
 }
 
 func BuildModules() []string {
-	buildModulesSet.Lock()
-	defer buildModulesSet.Unlock()
-	return slices.Sorted(maps.Keys(buildModulesSet.byPath))
+	return buildModulesSet.sorted()
 }
 
 func HashLinkPolicy(h io.Writer, policy []byte) error {
