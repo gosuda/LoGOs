@@ -131,3 +131,66 @@ func borrowedViaClosureRebind(xs []*counter) []*counter {
 		return x
 	})
 }
+
+func freshConvergentChainLocals(xs []*counter) []*counter {
+	return xs.map(x => {
+		c0 := &counter{n: 0}
+		c1 := c0
+		if x.positive() {
+			c1 = c0
+		}
+		c2 := c1
+		if x.positive() {
+			c2 = c1
+		}
+		c3 := c2
+		if x.positive() {
+			c3 = c2
+		}
+		c4 := c3
+		if x.positive() {
+			c4 = c3
+		}
+		c5 := c4
+		if x.positive() {
+			c5 = c4
+		}
+		return c5
+	}).map(x => {
+		x.bump()
+		return x
+	})
+}
+
+func mixedBorrowedConvergentChainLocals(xs []*counter) []*counter {
+	return xs.map(x => {
+		c0 := &counter{n: 0}
+		if x.positive() {
+			c0 = x
+		}
+		c1 := c0
+		if x.positive() {
+			c1 = c0
+		}
+		c2 := c1
+		if x.positive() {
+			c2 = c1
+		}
+		c3 := c2
+		if x.positive() {
+			c3 = c2
+		}
+		c4 := c3
+		if x.positive() {
+			c4 = c3
+		}
+		c5 := c4
+		if x.positive() {
+			c5 = c4
+		}
+		return c5
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}

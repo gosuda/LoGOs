@@ -257,6 +257,14 @@ func (check *Checker) logosChainRoots(e syntax.Expr) logosChainProtection {
 	return logosChainProtection{receiver: check.logosWritePath(e)}
 }
 
+type logosChainMadeState int
+
+const (
+	logosChainMadeInProgress logosChainMadeState = iota
+	logosChainMadeProven
+	logosChainMadeFailed
+)
+
 func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned bool) bool {
 	lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr)
 	if !ok {
@@ -370,8 +378,9 @@ func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned 
 			return true
 		})
 	}
-	var made func(e syntax.Expr, visiting map[Object]bool) bool
-	made = func(e syntax.Expr, visiting map[Object]bool) bool {
+	stateByObj := make(map[Object]logosChainMadeState)
+	var made func(e syntax.Expr) bool
+	made = func(e syntax.Expr) bool {
 		if e == nil {
 			return false
 		}
@@ -394,22 +403,26 @@ func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned 
 			if !defined[obj] || escaped[obj] {
 				return false
 			}
-			if visiting[obj] {
-				return false
+			if state, ok := stateByObj[obj]; ok {
+				return state == logosChainMadeProven
 			}
 			rhsList, ok := assignByObj[obj]
 			if !ok || len(rhsList) == 0 {
 				return false
 			}
-			visiting[obj] = true
+			stateByObj[obj] = logosChainMadeInProgress
 			producedByObj := true
 			for _, entry := range rhsList {
-				if entry == nil || !made(entry, visiting) {
+				if entry == nil || !made(entry) {
 					producedByObj = false
 					break
 				}
 			}
-			delete(visiting, obj)
+			if producedByObj {
+				stateByObj[obj] = logosChainMadeProven
+			} else {
+				stateByObj[obj] = logosChainMadeFailed
+			}
 			return producedByObj
 		case *syntax.CompositeLit:
 			return true
@@ -432,7 +445,7 @@ func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned 
 		returns = []syntax.Expr{body}
 	}
 	for _, result := range returns {
-		if !made(result, make(map[Object]bool)) {
+		if !made(result) {
 			return false
 		}
 	}
