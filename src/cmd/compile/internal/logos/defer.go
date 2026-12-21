@@ -368,24 +368,21 @@ func planTypeDecls(plan *callPlan, tw *twin) []syntax.Stmt {
 	return decls
 }
 
-func (fc *funcLower) checkPair(plan *callPlan, cpos syntax.Pos) ([]syntax.Stmt, []syntax.Stmt, *twin) {
+func (fc *funcLower) checkPair(plan *callPlan, cpos syntax.Pos, n int) ([]syntax.Stmt, []syntax.Stmt, *twin) {
 	fc.fl.needRT = true
 	tw := &twin{}
 	funN, argN, _, _ := fc.planUses(plan, nil)
 	funT, argT, _, _ := fc.planUses(plan, tw)
-	inner := "_logos_e"
-	joinN := joinAssign(cpos, fc.errName, inner)
-	callN := callOf(cpos, funN, argN)
-	callN.HasDots = plan.dots
-	checkN := ifOf(cpos, defineOf(cpos, []syntax.Expr{nameOf(cpos, inner)}, []syntax.Expr{callN}), notNil(cpos, nameOf(cpos, inner)), joinN)
-	joinT := joinAssign(cpos, fc.errName, inner)
-	callT := callOf(cpos, funT, argT)
-	callT.HasDots = plan.dots
-	checkT := ifOf(cpos, defineOf(cpos, []syntax.Expr{nameOf(cpos, inner)}, []syntax.Expr{callT}), notNil(cpos, nameOf(cpos, inner)), joinT)
+	checked := func(fun syntax.Expr, args []syntax.Expr) syntax.Stmt {
+		call := callOf(cpos, fun, args)
+		call.HasDots = plan.dots
+		const inner = "_logos_e"
+		return errCheckInitOf(cpos, blankNames(cpos, n), call, nameOf(cpos, inner), joinAssign(cpos, fc.errName, inner))
+	}
 	native, text := planTypeDecls(plan, nil), planTypeDecls(plan, tw)
 	native = append(native, fc.definePieces(plan, nil, cpos)...)
 	text = append(text, fc.definePieces(plan, tw, cpos)...)
-	return append(native, checkN), append(text, checkT), tw
+	return append(native, checked(funN, argN)), append(text, checked(funT, argT)), tw
 }
 
 // definePieces binds the captured operands so the ejected evaluation
@@ -807,12 +804,24 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	if !ok {
 		return []syntax.Stmt{s}
 	}
-	_, textStmts, tw := fc.checkPair(plan, cpos)
-	headN := []syntax.Stmt{deferOf(cpos, callOf(cpos, rtSel(cpos, "DeferTry"), []syntax.Expr{addrOf(cpos, nameOf(cpos, fc.errName)), call}))}
-	closureT := deferClosure(cpos, []syntax.Stmt{textStmts[len(textStmts)-1]})
-	headT := append(slices.Clone(textStmts[:len(textStmts)-1]), deferOf(cpos, callOf(cpos, closureT, nil)))
-	if plan.isMethod && plan.recv.nilCheck {
-		headT = spliceRecvCheck(headT, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
+	n := fc.callResults(call)
+	native, textStmts, tw := fc.checkPair(plan, cpos, n)
+	// Capture operands now, but run the checked call only at function exit.
+	delayed := func(stmts []syntax.Stmt) []syntax.Stmt {
+		last := len(stmts) - 1
+		closure := deferClosure(cpos, []syntax.Stmt{stmts[last]})
+		stmts[last] = deferOf(cpos, callOf(cpos, closure, nil))
+		if plan.isMethod && plan.recv.nilCheck {
+			stmts = spliceRecvCheck(stmts, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
+		}
+		return stmts
+	}
+	headT := delayed(textStmts)
+	var headN []syntax.Stmt
+	if n == 0 {
+		headN = []syntax.Stmt{deferOf(cpos, callOf(cpos, rtSel(cpos, "DeferTry"), []syntax.Expr{addrOf(cpos, nameOf(cpos, fc.errName)), call}))}
+	} else {
+		headN = delayed(native)
 	}
 	fc.spliceCall(stmtOff, spanEnd, plan, scoped(cpos, headT), tw)
 	return scoped(cpos, headN)
@@ -1069,7 +1078,7 @@ func (fc *funcLower) lowerErrdeferTry(s *syntax.ErrdeferStmt, t *syntax.TryExpr,
 		return []syntax.Stmt{s}
 	}
 	spanEnd := skipCloseParens(fl.src, fl.off(t.Pos())+1)
-	native, textStmts, tw := fc.checkPair(plan, cpos)
+	native, textStmts, tw := fc.checkPair(plan, cpos, fc.callResults(call))
 	bodyN := []syntax.Stmt{native[len(native)-1]}
 	bodyT := []syntax.Stmt{textStmts[len(textStmts)-1]}
 	headN := append(slices.Clone(native[:len(native)-1]), fc.guardedDefer(cpos, bodyN, nil)[0])

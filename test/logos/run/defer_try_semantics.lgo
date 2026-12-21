@@ -689,6 +689,15 @@ func joinLogos() (err error) {
 	return errFirst
 }
 
+func pairFailure(e error) (int, error) { return 42, e }
+
+func joinPairLogos() (err error) {
+	e := errSecond
+	defer pairFailure(e)?
+	e = errFirst
+	return e
+}
+
 func joinHand() (err error) {
 	defer func() {
 		if e := failSecond(); e != nil {
@@ -973,6 +982,7 @@ func sortedCopy(vs []string) []string {
 //logos:allow(correctness::unbounded_channel_op)
 //logos:allow(slop::discarded_error)
 func main() {
+	joinCase("defer-pair", joinPairLogos)
 	orderCase("loop3", func() error { return loop3Logos(4) }, func() error { return loop3Hand(4) })
 	orderCase("range-int", func() error { return rangeIntLogos(4) }, func() error { return rangeIntHand(4) })
 	orderCase("range-slice", func() error { return rangeSliceLogos([]int{3, 1, 2}) }, func() error { return rangeSliceHand([]int{3, 1, 2}) })
