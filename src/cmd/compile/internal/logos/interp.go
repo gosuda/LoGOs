@@ -431,7 +431,10 @@ func interpAppendScalar(pos syntax.Pos, names interpNames, kind types2.LogosInte
 		}
 	case types2.LogosInterpBool:
 		helper = "AppendBool"
-		args = []syntax.Expr{buf, callOf(pos, names.builtin(pos, "bool"), []syntax.Expr{value})}
+		// Comparing with untyped true yields an untyped boolean even for
+		// defined types, without looking up either bool or true in user scope.
+		truth := at(&syntax.Operation{Op: syntax.Eql, X: litOf(pos, "0", syntax.IntLit), Y: litOf(pos, "0", syntax.IntLit)}, pos)
+		args = []syntax.Expr{buf, at(&syntax.Operation{Op: syntax.Eql, X: value, Y: at(&syntax.ParenExpr{X: truth}, pos)}, pos)}
 	default:
 		base.Fatalf("logos: unexpected scalar interpolation kind %d", kind)
 	}
