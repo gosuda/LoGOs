@@ -1,0 +1,316 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok errdefer-present-sees-registration-x$'
+stdout '^ok errdefer-absent-keeps-primary$'
+stdout '^ok errdefer-arg-bump-sees-bumped-x$'
+stdout '^ok errdefer-arg-absent-skips-bump$'
+stdout '^ok errdefer-success-does-not-run$'
+stdout '^ok scope-present-sees-registration-x$'
+stdout '^ok scope-absent-skips$'
+stdout '^ok scope-arg-bump-sees-bumped-x$'
+stdout '^ok scope-arg-absent-skips-bump$'
+stdout '^ok boxed-pointer-mutates-owner$'
+stdout '^ok boxed-absent-skips$'
+stdout '^ok boxed-errdefer-mutates-owner$'
+stdout '^ok boxed-errdefer-absent-keeps-primary$'
+stdout '^ok boxed-scope-mutates-owner$'
+stdout '^ok boxed-scope-absent-skips$'
+stdout '^ok funcfield-present-ok$'
+stdout '^ok funcfield-present-error-joins$'
+stdout '^ok funcfield-absent-hook-skips-arg$'
+stdout '^ok funcfield-absent-holder-skips-arg$'
+stdout '^ok funcfield-errdefer-joins-primary$'
+stdout '^ok funcfield-errdefer-absent-keeps-primary$'
+stdout '^ok funcfield-errdefer-nil-holder-skips-arg$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+var errPrimary = errors.New("primary")
+var errCleanupSentinel = errors.New("cleanup")
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+// Holder cleanup records the argument it was deferred with.
+type Holder struct {
+	seen  int
+	calls int
+}
+
+func (h *Holder) Cleanup(v int, _ ...int) error {
+	h.calls++
+	h.seen = v
+	return nil
+}
+
+var bumpCalls int
+
+func bumpX(x *int) int {
+	bumpCalls++
+	*x += 1
+	return *x
+}
+
+// errdefer: the argument is read where errdefer is written, so the
+// later bumpX call must not change what Cleanup sees.
+func errCleanup(h *Holder?) (err error) {
+	x := 1
+	errdefer h?.Cleanup(x)?
+	bumpX(&x)
+	return errPrimary
+}
+
+func errCleanupOK(h *Holder?) (err error) {
+	x := 1
+	errdefer h?.Cleanup(x)?
+	bumpX(&x)
+	return nil
+}
+
+// The bump runs while the Cleanup arguments are evaluated at
+// registration, so Cleanup sees the bumped value 2, not the
+// pre-bump 1. An absent holder skips argument evaluation entirely.
+func errCleanupArg(h *Holder?) (err error) {
+	x := 1
+	errdefer h?.Cleanup(x, bumpX(&x))?
+	return errPrimary
+}
+
+//logos:allow(slop::discarded_error)
+func scopeCleanup(h *Holder?) error {
+	x := 1
+	{
+		scope defer h?.Cleanup(x)
+		bumpX(&x)
+	}
+	return nil
+}
+
+// Scope defer evaluates its argument where it is written, like
+// errdefer above: a present holder sees the bumped value, an absent
+// holder skips argument evaluation entirely.
+//logos:allow(slop::discarded_error)
+func scopeCleanupArg(h *Holder?) error {
+	x := 1
+	{
+		scope defer h?.Cleanup(bumpX(&x))
+	}
+	return nil
+}
+
+// Boxed value option with a pointer receiver: Bump must mutate the
+// value inside the caller's original option, not a captured copy.
+// The option storage is therefore the named result, returned with a
+// bare return, so the deferred Bump writes into the returned value
+// instead of a copy captured before the defer runs.
+type Counter struct{ n int }
+
+func (c *Counter) Bump() error {
+	c.n++
+	return nil
+}
+
+// Tick returns nothing because scope defer has no try form for Bump's error.
+func (c *Counter) Tick() {
+	c.n++
+}
+
+func bumpBoxed(present bool) (ob Counter?, err error) {
+	if present {
+		ob = Counter{n: 1}
+	}
+	defer ob?.Bump()?
+	return
+}
+
+// The errdefer Bump runs because err is primary, and its mutation
+// lands in the caller's field in place, so the caller reads its
+// own storage after the error return rather than a result value
+// paired with the error.
+type BoxedCounter struct { ob Counter? }
+
+func bumpBoxedErrdefer(s *BoxedCounter, present bool) (err error) {
+	if present {
+		s.ob = Counter{n: 1}
+	}
+	errdefer s.ob?.Bump()?
+	return errPrimary
+}
+
+// The scope defer runs at block exit, before the bare return, so
+// Tick writes into the named result before the caller reads it.
+func bumpBoxedScope(present bool) (ob Counter?, err error) {
+	if present {
+		ob = Counter{n: 1}
+	}
+	{
+		scope defer ob?.Tick()
+	}
+	return
+}
+
+// The errdefer storage is caller-owned, so it is read directly
+// after the error return.
+func checkBoxedDeferCallbacks() {
+	storageErr := &BoxedCounter{}
+	errErr := bumpBoxedErrdefer(storageErr, true)
+	ovErr := storageErr.ob ?? Counter{}
+	check("boxed-errdefer-mutates-owner", errors.Is(errErr, errPrimary) && ovErr.n == 2)
+
+	storageAbsent := &BoxedCounter{}
+	errErrAbsent := bumpBoxedErrdefer(storageAbsent, false)
+	check("boxed-errdefer-absent-keeps-primary", errors.Is(errErrAbsent, errPrimary) && storageAbsent.ob == nil)
+
+	obScope, errScope := bumpBoxedScope(true)
+	ovScope := Counter{}
+	if errScope == nil {
+		ovScope = obScope ?? Counter{}
+	}
+	check("boxed-scope-mutates-owner", errScope == nil && ovScope.n == 2)
+
+	obScopeAbsent, errScopeAbsent := bumpBoxedScope(false)
+	check("boxed-scope-absent-skips", errScopeAbsent == nil && obScopeAbsent == nil)
+}
+
+// Optional function field on an optional holder.
+type Job struct {
+	Hook (func(int) error)?
+}
+
+var hookSeen int
+var hookCalls int
+var argEvals int
+
+func hookArg() int {
+	argEvals++
+	return 7
+}
+
+func okHook(v int) error {
+	hookCalls++
+	hookSeen = v
+	return nil
+}
+
+func badHook(v int) error {
+	hookCalls++
+	hookSeen = v
+	return errCleanupSentinel
+}
+
+func jobWithHook(h func(int) error) *Job {
+	return &Job{Hook: h}
+}
+
+func deferHook(j *Job?) (err error) {
+	defer j?.Hook(hookArg())?
+	return nil
+}
+
+func errdeferHook(j *Job?) (err error) {
+	errdefer j?.Hook(hookArg())?
+	return errPrimary
+}
+
+func checkFuncFieldCallbacks() {
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	check("funcfield-present-ok", deferHook(jobWithHook(okHook)) == nil && hookCalls == 1 && hookSeen == 7 && argEvals == 1)
+
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	herr := deferHook(jobWithHook(badHook))
+	check("funcfield-present-error-joins", errors.Is(herr, errCleanupSentinel) && hookCalls == 1 && hookSeen == 7 && argEvals == 1)
+
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	check("funcfield-absent-hook-skips-arg", deferHook(&Job{}) == nil && hookCalls == 0 && argEvals == 0)
+
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	check("funcfield-absent-holder-skips-arg", deferHook(nil) == nil && hookCalls == 0 && argEvals == 0)
+
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	jerr := errdeferHook(jobWithHook(badHook))
+	check("funcfield-errdefer-joins-primary", errors.Is(jerr, errPrimary) && errors.Is(jerr, errCleanupSentinel) && hookCalls == 1 && hookSeen == 7 && argEvals == 1)
+
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	kerr := errdeferHook(&Job{})
+	check("funcfield-errdefer-absent-keeps-primary", errors.Is(kerr, errPrimary) && !errors.Is(kerr, errCleanupSentinel) && hookCalls == 0 && argEvals == 0)
+	hookCalls, hookSeen, argEvals = 0, 0, 0
+	nerr := errdeferHook(nil)
+	check("funcfield-errdefer-nil-holder-skips-arg", errors.Is(nerr, errPrimary) && !errors.Is(nerr, errCleanupSentinel) && hookCalls == 0 && argEvals == 0)
+}
+
+func main() {
+	h := &Holder{}
+	err := errCleanup(h)
+	check("errdefer-present-sees-registration-x", errors.Is(err, errPrimary) && h.calls == 1 && h.seen == 1)
+	absentErr := errCleanup(nil)
+	check("errdefer-absent-keeps-primary", errors.Is(absentErr, errPrimary) && !errors.Is(absentErr, errCleanupSentinel))
+	bumpCalls = 0
+	hArg := &Holder{}
+	argErr := errCleanupArg(hArg)
+	check("errdefer-arg-bump-sees-bumped-x", errors.Is(argErr, errPrimary) && bumpCalls == 1 && hArg.calls == 1 && hArg.seen == 2)
+	bumpCalls = 0
+	absentArgErr := errCleanupArg(nil)
+	check("errdefer-arg-absent-skips-bump", errors.Is(absentArgErr, errPrimary) && !errors.Is(absentArgErr, errCleanupSentinel) && bumpCalls == 0)
+	h2 := &Holder{}
+	check("errdefer-success-does-not-run", errCleanupOK(h2) == nil && h2.calls == 0)
+
+	h3 := &Holder{}
+	check("scope-present-sees-registration-x", scopeCleanup(h3) == nil && h3.calls == 1 && h3.seen == 1)
+	check("scope-absent-skips", scopeCleanup(nil) == nil)
+	bumpCalls = 0
+	hScopeArg := &Holder{}
+	scopeArgErr := scopeCleanupArg(hScopeArg)
+	check("scope-arg-bump-sees-bumped-x", scopeArgErr == nil && bumpCalls == 1 && hScopeArg.calls == 1 && hScopeArg.seen == 2)
+	bumpCalls = 0
+	scopeAbsentErr := scopeCleanupArg(nil)
+	check("scope-arg-absent-skips-bump", scopeAbsentErr == nil && bumpCalls == 0)
+
+	ob, berr := bumpBoxed(true)
+	ov := Counter{}
+	if berr == nil {
+		ov = ob ?? Counter{}
+	}
+	check("boxed-pointer-mutates-owner", berr == nil && ov.n == 2)
+	obAbsent, berrAbsent := bumpBoxed(false)
+	check("boxed-absent-skips", berrAbsent == nil && obAbsent == nil)
+
+	checkBoxedDeferCallbacks()
+
+	checkFuncFieldCallbacks()
+
+	if failed {
+		os.Exit(1)
+	}
+}
