@@ -45,7 +45,7 @@ export async function instantiateLogos(bytes, imports, {argv,env,exit}={}) {
    }
   };
  }
- return {instance,exports,exitCode};
+ return {instance,exports,get exitCode(){return exitCode}};
 }
 `
 

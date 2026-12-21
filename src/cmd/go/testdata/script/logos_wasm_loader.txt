@@ -16,6 +16,7 @@ cp $GOROOT/lib/wasm/wasm_exec.js goimpl/wasm_exec.js
 
 cd gomod
 go build -o startup.wasm ./startup
+go build -o delayed.wasm ./delayed
 exec node ../startup.mjs
 stdout '^guest one two: configured$'
 stdout '^js: $'
@@ -321,10 +322,24 @@ func init() {
 
 func main() {}
 
+-- gomod/delayed/main.go --
+package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	time.Sleep(50 * time.Millisecond)
+	os.Exit(7)
+}
+
 -- startup.mjs --
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { instantiateLogos } from "./gomod/startup.loader.mjs";
+import { instantiateLogos as instantiateDelayed } from "./gomod/delayed.loader.mjs";
 
 const bytes = readFileSync("startup.wasm");
 const codes = [];
@@ -336,6 +351,20 @@ const guest = await instantiateLogos(bytes, {}, {
 assert.deepEqual(codes, [3]);
 assert.equal(guest.exitCode, 3);
 assert.equal((await instantiateLogos(bytes, {})).exitCode, 3);
+const delayedBytes = readFileSync("delayed.wasm");
+const delayedCodes = [];
+let signalDelayedExit;
+const delayedExited = new Promise(resolve => { signalDelayedExit = resolve; });
+const delayedGuest = await instantiateDelayed(delayedBytes, {}, {
+  exit: code => {
+    delayedCodes.push(code);
+    signalDelayedExit(code);
+  },
+});
+assert.equal(delayedGuest.exitCode, undefined);
+assert.equal(await delayedExited, 7);
+assert.deepEqual(delayedCodes, [7]);
+assert.equal(delayedGuest.exitCode, 7);
 
 -- arglimit.mjs --
 import assert from "node:assert/strict";
