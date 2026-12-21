@@ -556,21 +556,66 @@ func TestGroupPanicStackGrows(t *testing.T) {
 	})
 }
 
+func checkAbandonment(t *testing.T, err, cause error) {
+	t.Helper()
+	v := reflect.ValueOf(err)
+	if v.Kind() != reflect.Pointer || v.IsNil() || err == cause || !errors.Is(err, cause) || errors.Unwrap(err) != cause {
+		t.Fatalf("WaitContext = %#v, want a distinct non-nil pointer wrapping %v", err, cause)
+	}
+	if got, want := err.Error(), "logos: Group.WaitContext abandoned: "+cause.Error(); got != want {
+		t.Errorf("WaitContext error = %q, want %q", got, want)
+	}
+}
+
+func checkWaitMarker(t *testing.T, g *Group, err error, want bool) {
+	t.Helper()
+	p, ok := any(g).(interface{ WaitAbandoned(error) bool })
+	if !ok {
+		t.Fatal("*Group lacks WaitAbandoned(error) bool")
+	}
+	if got := p.WaitAbandoned(err); got != want {
+		t.Errorf("WaitAbandoned(%#v) = %t, want %t", err, got, want)
+	}
+}
+
+func startGroupWait(t *testing.T, wait func() error) <-chan error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- wait() }()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		t.Fatalf("wait returned %v before the last child exited or the bound expired", err)
+	default:
+	}
+	return done
+}
+
+func groupWaitResult(t *testing.T, done <-chan error) error {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case err := <-done:
+		return err
+	default:
+		t.Fatal("wait did not return")
+		return nil
+	}
+}
+
 // WaitContext joins every child and reports what Wait would report when
-// the wait context outlives the children: the first error wins, the
-// child context is cancelled at join, and a later Wait panics.
+// the wait context outlives the children: the first error wins, and a later Wait panics.
 func TestGroupWaitContextJoinsChildren(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		g, gctx := NewGroup(t.Context(), 0)
-		g.Go(func(ctx context.Context) error { return errGroupSecond })
-		g.Go(func(ctx context.Context) error { return errGroupFirst })
-		if err := g.WaitContext(t.Context()); err != errGroupFirst && err != errGroupSecond {
-			t.Fatalf("WaitContext = %v, want a child error", err)
-		}
-		select {
-		case <-gctx.Done():
-		default:
-			t.Fatal("child context not cancelled at WaitContext join")
+		g, _ := NewGroup(t.Context(), 0)
+		second := make(chan error, 1)
+		defer close(second)
+		g.Go(func(context.Context) error { return <-second })
+		g.Go(func(context.Context) error { return errGroupFirst })
+		done := startGroupWait(t, func() error { return g.WaitContext(t.Context()) })
+		second <- errGroupSecond
+		if err := groupWaitResult(t, done); !errors.Is(err, errGroupFirst) {
+			t.Fatalf("WaitContext = %v, want first completion %v", err, errGroupFirst)
 		}
 		func() {
 			defer func() {
@@ -583,28 +628,43 @@ func TestGroupWaitContextJoinsChildren(t *testing.T) {
 	})
 }
 
-// WaitContext returns the group error, not the wait context error, when
-// the last child exits before the bound: the join completes under the
-// bound instead of abandoning it.
+func TestGroupWaitContextCancelsOnSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, gctx := NewGroup(t.Context(), 0)
+		g.Go(func(context.Context) error { return nil })
+		synctest.Wait()
+		if gctx.Err() != nil {
+			t.Fatal("child context cancelled before WaitContext join")
+		}
+		if err := g.WaitContext(t.Context()); err != nil {
+			t.Fatalf("WaitContext = %v, want nil", err)
+		}
+		select {
+		case <-gctx.Done():
+		default:
+			t.Fatal("child context not cancelled at WaitContext join")
+		}
+	})
+}
+
 func TestGroupWaitContextErrorBeforeBound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g, _ := NewGroup(t.Context(), 0)
 		g.Go(func(ctx context.Context) error { return errGroupFirst })
 		waitCtx, cancel := context.WithCancel(t.Context())
-		defer cancel()
+		synctest.Wait()
+		cancel()
 		if err := g.WaitContext(waitCtx); err != errGroupFirst {
 			t.Fatalf("WaitContext = %v, want %v", err, errGroupFirst)
 		}
 	})
 }
 
-// WaitContext stops waiting when the wait context ends first: it returns
-// the wait context error, the child keeps running under the group
-// context, and a later Wait completes the join.
 func TestGroupWaitContextBoundedReturn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g, _ := NewGroup(t.Context(), 0)
-		release := make(chan struct{})
+		release := make(chan struct{}, 1)
+		defer close(release)
 		var exited atomic.Bool
 		g.Go(func(ctx context.Context) error {
 			defer exited.Store(true)
@@ -616,48 +676,21 @@ func TestGroupWaitContextBoundedReturn(t *testing.T) {
 			}
 		})
 		waitCtx, cancel := context.WithCancel(t.Context())
-		done := make(chan error, 1)
-		go func() { done <- g.WaitContext(waitCtx) }()
-		synctest.Wait()
-		select {
-		case err := <-done:
-			close(release)
-			t.Fatalf("WaitContext returned %v before the wait context ended", err)
-		default:
-		}
+		defer cancel()
+		done := startGroupWait(t, func() error { return g.WaitContext(waitCtx) })
 		cancel()
-		synctest.Wait()
-		var waitErr error
-		var waitErrSet bool
-		select {
-		case waitErr = <-done:
-			waitErrSet = true
-		default:
-		}
-		stillRunning := !exited.Load()
-		// Submit the next child while the first is still parked, so the
-		// Go-after-abandoned-WaitContext submission is covered with a
-		// running child, not left to whether the first exited first.
-		var ran atomic.Bool
-		func() {
-			// Release only after the submission, and even if Go panics,
-			// so a panic cannot leave a parked goroutine for synctest to
-			// trip on.
-			defer close(release)
-			g.Go(func(ctx context.Context) error {
-				ran.Store(true)
-				return nil
-			})
-		}()
-		if !waitErrSet {
-			t.Fatal("WaitContext did not return after the wait context ended")
-		}
-		if waitErr != context.Canceled {
-			t.Fatalf("WaitContext = %v, want context.Canceled", waitErr)
-		}
-		if !stillRunning {
+		waitErr := groupWaitResult(t, done)
+		checkAbandonment(t, waitErr, context.Canceled)
+		checkWaitMarker(t, g, waitErr, true)
+		if exited.Load() {
 			t.Fatal("child exited when WaitContext gave up; want it still running")
 		}
+		var ran atomic.Bool
+		g.Go(func(ctx context.Context) error {
+			ran.Store(true)
+			return nil
+		})
+		release <- struct{}{}
 		synctest.Wait()
 		if err := g.Wait(); err != nil {
 			t.Fatalf("later Wait = %v, want nil", err)
@@ -697,9 +730,8 @@ func TestGroupWaitContextPrecancelled(t *testing.T) {
 		// Unblock the child before any assertion can fail the test, so a
 		// failure cannot leave a parked goroutine for synctest to trip on.
 		close(release)
-		if err != context.Canceled {
-			t.Fatalf("WaitContext = %v, want context.Canceled", err)
-		}
+		checkAbandonment(t, err, context.Canceled)
+		checkWaitMarker(t, g, err, true)
 		if groupCancelled {
 			t.Fatal("precancelled WaitContext cancelled the group context")
 		}
@@ -731,4 +763,124 @@ func TestGroupWaitContextAfterWaitPanics(t *testing.T) {
 		}()
 		_ = g.WaitContext(t.Context())
 	})
+}
+
+func TestGroupWaitContextDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, gctx := NewGroup(t.Context(), 0)
+		child := make(chan error, 1)
+		defer close(child)
+		g.Go(func(context.Context) error { return <-child })
+		ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, errGroupSecond)
+		defer cancel()
+		done := startGroupWait(t, func() error { return g.WaitContext(ctx) })
+		<-ctx.Done()
+		err := groupWaitResult(t, done)
+		checkAbandonment(t, err, context.DeadlineExceeded)
+		checkWaitMarker(t, g, err, true)
+		if gctx.Err() != nil {
+			t.Fatal("deadline cancelled the child context")
+		}
+		child <- nil
+		if got := g.WaitContext(t.Context()); got != nil {
+			t.Fatalf("later WaitContext = %v, want nil", got)
+		}
+		if gctx.Err() != context.Canceled {
+			t.Fatal("successful WaitContext did not cancel the child context")
+		}
+		checkWaitMarker(t, g, err, false)
+	})
+}
+
+func TestGroupWaitContextMarkerLifetime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, _ := NewGroup(t.Context(), 0)
+		child := make(chan error, 1)
+		defer close(child)
+		g.Go(func(context.Context) error { return <-child })
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		first := g.WaitContext(ctx)
+		checkAbandonment(t, first, context.Canceled)
+		checkWaitMarker(t, g, first, true)
+		checkWaitMarker(t, g, context.Canceled, false)
+		checkWaitMarker(t, g, fmt.Errorf("caller: %w", first), false)
+
+		next, stop := context.WithCancel(t.Context())
+		defer stop()
+		done := startGroupWait(t, func() error { return g.WaitContext(next) })
+		checkWaitMarker(t, g, first, false)
+		checkWaitMarker(t, g, nil, false)
+		typedNil := reflect.Zero(reflect.TypeOf(first)).Interface().(error)
+		checkWaitMarker(t, g, typedNil, false)
+		stop()
+		second := groupWaitResult(t, done)
+		checkAbandonment(t, second, context.Canceled)
+		checkWaitMarker(t, g, second, true)
+		checkWaitMarker(t, g, first, false)
+
+		done = startGroupWait(t, g.Wait)
+		checkWaitMarker(t, g, second, false)
+		child <- second
+		if got := groupWaitResult(t, done); got != second {
+			t.Fatalf("Wait = %#v, want the child's exact error %#v", got, second)
+		}
+		checkWaitMarker(t, g, second, false)
+	})
+}
+
+func TestGroupWaitContextMarkerOwnership(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g, _ := NewGroup(t.Context(), 0)
+		other, _ := NewGroup(t.Context(), 0)
+		child := make(chan error, 1)
+		defer close(child)
+		otherChild := make(chan error, 1)
+		defer close(otherChild)
+		g.Go(func(context.Context) error { return <-child })
+		other.Go(func(context.Context) error { return <-otherChild })
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		a, b := g.WaitContext(ctx), other.WaitContext(ctx)
+		checkAbandonment(t, a, context.Canceled)
+		checkAbandonment(t, b, context.Canceled)
+		checkWaitMarker(t, g, a, true)
+		checkWaitMarker(t, g, b, false)
+		checkWaitMarker(t, other, b, true)
+		checkWaitMarker(t, other, a, false)
+
+		otherChild <- a
+		if got := other.WaitContext(t.Context()); got != a {
+			t.Fatalf("other WaitContext = %#v, want the child's exact error %#v", got, a)
+		}
+		checkWaitMarker(t, other, a, false)
+		checkWaitMarker(t, g, a, true)
+
+		done := startGroupWait(t, func() error { return g.WaitContext(t.Context()) })
+		child <- context.Canceled
+		got := groupWaitResult(t, done)
+		if got != context.Canceled {
+			t.Fatalf("WaitContext = %#v, want the child's bare context.Canceled", got)
+		}
+		checkWaitMarker(t, g, got, false)
+		checkWaitMarker(t, g, a, false)
+	})
+}
+
+func TestZeroGroupJoinPanicsRecoverably(t *testing.T) {
+	for name, join := range map[string]func(*Group) error{
+		"Wait":        (*Group).Wait,
+		"WaitContext": func(g *Group) error { return g.WaitContext(context.Background()) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var g Group
+			defer func() {
+				if r := recover(); r != "logos: Group used without NewGroup" {
+					t.Fatalf("recovered %v, want the NewGroup panic", r)
+				}
+			}()
+			join(&g)
+			t.Fatal("join of a zero Group returned")
+		})
+	}
 }

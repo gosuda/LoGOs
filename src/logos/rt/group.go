@@ -19,12 +19,41 @@ type Group struct {
 	mu         sync.Mutex
 	cond       sync.Cond
 	live       int
+	slot       uint32
 	waited     bool
 	joined     bool
+	abandoned  *WaitAbandonedError
 	first      error
-	slot       uint32
 	parentStop func() bool
 	parentDone chan struct{}
+}
+
+// WaitAbandonedError wraps the wait context's error when WaitContext
+// stops waiting with children still live.
+type WaitAbandonedError struct {
+	cause error
+}
+
+func (e *WaitAbandonedError) Error() string {
+	const msg = "logos: Group.WaitContext abandoned"
+	if e.cause != nil {
+		if text := e.cause.Error(); text != "" {
+			return msg + ": " + text
+		}
+	}
+	return msg
+}
+
+func (e *WaitAbandonedError) Unwrap() error { return e.cause }
+
+// WaitAbandoned reports whether err is the exact error returned by
+// this group's most recent abandoned wait. The join owner must check
+// it before starting another Wait or WaitContext.
+func (g *Group) WaitAbandoned(err error) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	e, _ := err.(*WaitAbandonedError)
+	return e != nil && e == g.abandoned
 }
 
 // PanicError is the error of a group child that panicked: Value is the
@@ -150,7 +179,7 @@ func (g *Group) childDone() {
 // reports the first child error or panic. The caller holds no lock and
 // has already marked the join complete.
 func (g *Group) finishJoin() error {
-	if (g.parentStop != nil || g.ctx == nil) && !g.parentStop() {
+	if g.parentStop != nil && !g.parentStop() {
 		<-g.parentDone
 	}
 	monitorJoined(g)
@@ -167,52 +196,53 @@ func (g *Group) finishJoin() error {
 // goes back to the runtime only then. A second Wait panics with
 // "logos: Group.Wait called twice".
 func (g *Group) Wait() error {
-	g.mu.Lock()
-	if g.waited {
-		g.mu.Unlock()
-		panic("logos: Group.Wait called twice")
-	}
-	g.waited = true
-	g.live--
-	for g.live > 0 {
-		g.cond.Wait()
-	}
-	g.joined = true
-	g.mu.Unlock()
-	return g.finishJoin()
+	return g.waitJoin(nil)
 }
 
-// WaitContext joins every child and reports what Wait would report. If
-// ctx ends first, it stops waiting and returns ctx.Err(): the children
-// keep running under the group context, the slot stays with the group,
-// and a later Wait completes the join. A WaitContext that runs to
-// completion joins like Wait, and any Wait or WaitContext after a
-// completed join panics with "logos: Group.Wait called twice".
+// WaitContext joins every child and reports what Wait would report.
+// If ctx ends while children remain live, it returns a *WaitAbandonedError
+// wrapping ctx.Err(). The children keep their context and runtime slot,
+// and a later Wait or WaitContext can complete the join. Use WaitAbandoned
+// to distinguish this result from a child's error. After a completed join,
+// either wait method panics with "logos: Group.Wait called twice".
 func (g *Group) WaitContext(ctx context.Context) error {
+	return g.waitJoin(ctx)
+}
+
+func (g *Group) waitJoin(ctx context.Context) error {
+	if g.ctx == nil {
+		panic("logos: Group used without NewGroup")
+	}
 	g.mu.Lock()
 	if g.waited {
 		g.mu.Unlock()
 		panic("logos: Group.Wait called twice")
 	}
+	g.abandoned = nil
 	g.waited = true
 	g.live--
-	stop := context.AfterFunc(ctx, func() {
-		g.mu.Lock()
-		defer g.mu.Unlock()
-		g.cond.Broadcast()
-	})
+	var stop func() bool
+	if ctx != nil {
+		stop = context.AfterFunc(ctx, func() {
+			g.mu.Lock()
+			defer g.mu.Unlock()
+			g.cond.Broadcast()
+		})
+		defer stop()
+	}
 	for g.live > 0 {
-		if ctx.Err() != nil {
+		if ctx != nil && ctx.Err() != nil {
+			cause := ctx.Err()
 			g.live++
 			g.waited = false
+			err := &WaitAbandonedError{cause: cause}
+			g.abandoned = err
 			g.mu.Unlock()
-			stop()
-			return ctx.Err()
+			return err
 		}
 		g.cond.Wait()
 	}
 	g.joined = true
 	g.mu.Unlock()
-	stop()
 	return g.finishJoin()
 }
