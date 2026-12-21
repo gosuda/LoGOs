@@ -53,6 +53,84 @@ logos list ./link/../mod
 [GOOS:windows] stdout '^example.com/sibling$'
 [!GOOS:windows] stdout '^example.com/member$'
 
+# ../mod and ./../mod name the same physical member from a symlinked
+# working directory. A missing leaf stays below its physical parent and is
+# reported by list -e beside the remaining packages, never as the lexical
+# sibling lexonly.
+cp member.mod real/mod/go.mod
+cp spelling.work go.work
+cd link
+go list ../mod
+stdout '^example.com/sibling$'
+logos list ../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list ./../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list -e -json ../lexonly ../mod
+[!GOOS:windows] stdout 'real/lexonly: directory not found'
+[!GOOS:windows] stdout '"ImportPath": "example.com/member"'
+cd ..
+logos list -e -json ./link/../lexonly ./mod
+[!GOOS:windows] stdout 'real/lexonly: directory not found'
+stdout '"ImportPath": "example.com/sibling"'
+
+# A missing directory before .. stays an error; plain Go cleans it lexically.
+go list ./absent/../mod
+stdout '^example.com/sibling$'
+[!GOOS:windows] ! logos list ./absent/../mod
+[!GOOS:windows] stderr 'resolving directory .*cannot resolve "\.\." after a missing directory'
+
+# Recursive cleanup from a symlinked working directory walks the physical
+# tree, keeps live members, and drops a deleted member named through its
+# physical parent even though a lexical sibling of that name exists.
+cp cleanup.work go.work
+cd link
+logos work use -r ../mods
+cd ..
+grep '\./real/mods/a$' go.work
+[!GOOS:windows] ! grep 'gone' go.work
+
+# A deleted member that remains after cleanup fails the command.
+cp cleanup.work go.work
+[GOOS:windows] logos work use
+[!GOOS:windows] ! logos work use
+[!GOOS:windows] stderr 'resolving workspace member \./link/\.\./mods/gone'
+[!GOOS:windows] grep 'gone' go.work
+[!GOOS:windows] ! logos work use ./link/../mods/gone
+[!GOOS:windows] stderr 'real/mods/gone does not exist'
+
+# A symlink cycle before .. stays an error.
+[!GOOS:windows] symlink loop -> loop
+[!GOOS:windows] ! logos list ./loop/../mod
+[!GOOS:windows] stderr 'resolving directory'
+[!GOOS:windows] ! stderr 'missing directory'
+
+-- member.mod --
+module example.com/member
+
+go 1.23
+-- spelling.work --
+go 1.23
+
+use ./mod
+use ./real/mod
+-- cleanup.work --
+go 1.23
+
+use ./real/mods/a
+use ./link/../mods/gone
+-- real/mods/a/go.mod --
+module example.com/a
+
+go 1.23
+-- mods/gone/go.mod --
+module example.com/gone
+
+go 1.23
+-- lexonly/lex.go --
+package lexonly
 -- caller.work --
 go 1.23
 

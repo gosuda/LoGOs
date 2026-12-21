@@ -11,6 +11,7 @@ import (
 	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/str"
 	"cmd/internal/pkgpattern"
+	"errors"
 	"fmt"
 	"go/build"
 	"io/fs"
@@ -501,14 +502,14 @@ func CleanPatterns(patterns []string) []string {
 			v = a[i:]
 		}
 
-		if cfg.Logos && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && (strings.Contains(p, "/../") || strings.HasSuffix(p, "/..")) {
+		if cfg.Logos && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && hasDotDotElem(p) {
 			dir, suffix := p, ""
 			if prefix, _, wildcard := strings.Cut(p, "..."); wildcard {
 				dir, _ = filepath.Split(prefix)
 				suffix = p[len(dir):]
 			}
 			root, err := settings.WorkspaceMemberRoot(base.Cwd(), dir)
-			if err != nil {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				base.Fatalf("go: resolving directory %s: %v", dir, err)
 			}
 			p = filepath.Join(root, suffix)
@@ -537,6 +538,10 @@ func CleanPatterns(patterns []string) []string {
 		out = append(out, p+v)
 	}
 	return out
+}
+
+func hasDotDotElem(p string) bool {
+	return p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, "/../") || strings.HasSuffix(p, "/..")
 }
 
 // IsStandardImportPath reports whether $GOROOT/src/path should be considered

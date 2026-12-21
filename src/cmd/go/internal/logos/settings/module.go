@@ -6,6 +6,7 @@ package settings
 
 import (
 	"errors"
+	"fmt"
 	"internal/logosfile"
 	"io/fs"
 	"os"
@@ -64,7 +65,10 @@ func ModuleAt(root string) *Module {
 }
 
 // WorkspaceMemberRoot resolves a go.work use path without loading module policy.
-// On failure it returns the uncleaned path together with the resolution error.
+// A directory missing below an existing physical parent resolves to that
+// parent joined with the missing components, together with an error that
+// matches fs.ErrNotExist. Every other failure returns the uncleaned path with
+// an error that does not match fs.ErrNotExist.
 func WorkspaceMemberRoot(workDir, path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		path = workDir + string(filepath.Separator) + filepath.FromSlash(path)
@@ -76,27 +80,43 @@ func WorkspaceMemberRoot(workDir, path string) (string, error) {
 	if !errors.Is(err, fs.ErrNotExist) {
 		return root, err
 	}
-
-	prefix, leaf, ok := strings.CutLast(path, "/../")
-	if !ok {
-		return root, err
+	candidate, err := missingLeafRoot(path, err)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return candidate, err
 	}
-	parent, parentErr := canonicalModuleRoot(prefix + "/..")
-	if parentErr != nil {
-		return root, parentErr
-	}
-	candidate := filepath.Join(parent, leaf)
 	if _, replaced := fsys.DirContainsReplacement(candidate); !replaced {
-		return root, err
+		return candidate, err
 	}
 	dir, statErr := fsys.IsDir(candidate)
 	if statErr != nil {
-		return root, statErr
+		return candidate, statErr
 	}
 	if !dir {
-		return root, err
+		return candidate, err
 	}
 	return candidate, nil
+}
+
+// Only components after the last ".." may be missing: cleaning a ".." past
+// a missing directory would select a lexical sibling the kernel never reaches.
+func missingLeafRoot(path string, notExist error) (string, error) {
+	elems := strings.Split(path, "/")
+	dotdot := 0
+	for i, elem := range elems {
+		if elem == ".." {
+			dotdot = i
+		}
+	}
+	for i := len(elems) - 1; i > dotdot; i-- {
+		parent, err := canonicalModuleRoot(strings.Join(elems[:i], "/"))
+		if err == nil {
+			return filepath.Join(parent, strings.Join(elems[i:], "/")), notExist
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return path, err
+		}
+	}
+	return path, fmt.Errorf("%v: cannot resolve \"..\" after a missing directory", notExist)
 }
 
 func canonicalModuleRoot(root string) (string, error) {

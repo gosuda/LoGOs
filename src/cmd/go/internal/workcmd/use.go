@@ -8,6 +8,7 @@ package workcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -85,22 +86,21 @@ func runUse(ctx context.Context, cmd *base.Command, args []string) {
 func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.WorkFile, args []string) {
 	workDir := filepath.Dir(gowork) // absolute, since gowork itself is absolute
 
-	memberRoot := func(dir string) string {
+	memberRoot := func(dir string) (string, error) {
 		if cfg.Logos {
-			root, err := settings.WorkspaceMemberRoot(workDir, dir)
-			if err != nil {
-				base.Fatalf("go: resolving workspace member %s: %v", dir, err)
-			}
-			return root
+			return settings.WorkspaceMemberRoot(workDir, dir)
 		}
 		if filepath.IsAbs(dir) {
-			return filepath.Clean(dir)
+			return filepath.Clean(dir), nil
 		}
-		return filepath.Join(workDir, dir)
+		return filepath.Join(workDir, dir), nil
 	}
 	haveDirs := make(map[string][]string) // absolute → original(s)
 	for _, use := range wf.Use {
-		abs := memberRoot(use.Path)
+		abs, err := memberRoot(use.Path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			base.Fatalf("go: resolving workspace member %s: %v", use.Path, err)
+		}
 		haveDirs[abs] = append(haveDirs[abs], use.Path)
 	}
 
@@ -140,12 +140,14 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	}
 
 	for _, useDir := range args {
+		walkDir := useDir
 		if cfg.Logos && filepath.Separator != '\\' && strings.Contains(useDir, "..") {
 			root, err := settings.WorkspaceMemberRoot(base.Cwd(), useDir)
-			if err != nil {
+			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				sw.Error(err)
 				continue
 			}
+			walkDir = root
 			if filepath.IsAbs(useDir) {
 				useDir = root
 			} else if rel, err := filepath.Rel(base.Cwd(), root); err == nil {
@@ -178,7 +180,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		// If the root itself is a symlink to a directory,
 		// we want to follow it (see https://go.dev/issue/50807).
 		// Add a trailing separator to force that to happen.
-		fsys.WalkDir(str.WithFilePathSeparator(useDir), func(path string, d fs.DirEntry, err error) error {
+		walkErr := fsys.WalkDir(str.WithFilePathSeparator(walkDir), func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -194,9 +196,16 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 			if d.Name() == "vendor" {
 				return filepath.SkipDir
 			}
+			if walkDir != useDir {
+				path = filepath.Join(useDir, strings.TrimPrefix(path, walkDir))
+			}
 			lookDir(path)
 			return nil
 		})
+		if walkErr != nil && cfg.Logos {
+			sw.Error(walkErr)
+			continue
+		}
 
 		// Remove entries for subdirectories that no longer exist.
 		// Because they don't exist, they will be skipped by Walk.
@@ -235,7 +244,11 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		if use.Path == "" { // deleted
 			continue
 		}
-		abs := memberRoot(use.Path)
+		abs, err := memberRoot(use.Path)
+		if err != nil {
+			sw.Error(fmt.Errorf("resolving workspace member %s: %w", use.Path, err))
+			continue
+		}
 		_, mf, err := modload.ReadModFile(filepath.Join(abs, "go.mod"), nil)
 		if err != nil {
 			sw.Error(err)
