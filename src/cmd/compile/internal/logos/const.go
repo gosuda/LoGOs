@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"bytes"
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
@@ -29,8 +30,6 @@ import (
 // base, where a textual len(base) would evaluate the base twice)
 // becomes a closure call binding the base once, so the trapping check
 // runs after the base, low, high, and max operands have all evaluated.
-// Comments between `const` and its element do not survive the splice;
-// comment-bearing programs still lower.
 
 // eraseConstViews rewrites every const view type of one file to its
 // element and bounds the recorded slice expressions. Every const view
@@ -378,20 +377,14 @@ type constBoundArg struct {
 // caller-frame semantics for operations like recover().
 func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) syntax.Expr {
 	pos := s.Pos()
-	baseStart := fl.off(leftmostOf(s))
-	kStart := -1
-	for _, ix := range s.Index {
-		if ix != nil {
-			kStart = fl.off(leftmostOf(ix))
-			break
-		}
-	}
-	lbrack := fl.findLbrack(baseStart, kStart)
-	rbrack := fl.findRbrack(kStart)
+	baseStart := fl.exprStart(s.X)
+	lbrack := fl.off(s.Pos())
+	rbrack := fl.findRbrack(lbrack + 1)
 	baseText := fl.textOf(span{start: baseStart, end: lbrack})
 	three := s.Index[2] != nil
 
 	var bounds []constBoundArg
+	var kept [3]span
 	for i := range s.Index {
 		if s.Index[i] == nil {
 			continue
@@ -405,13 +398,14 @@ func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) synta
 			}
 			typ = spelled
 		}
-		from := fl.off(leftmostOf(s.Index[i]))
+		sp := fl.exprSpan(s.Index[i])
+		kept[len(bounds)] = sp
 		bounds = append(bounds, constBoundArg{
 			index: i,
 			name:  fmt.Sprintf("%s%d", constClosureParam, i),
 			typ:   typ,
 			expr:  s.Index[i],
-			arg:   fl.textOf(span{start: from, end: fl.exprEnd(from)}),
+			arg:   fl.textOf(sp),
 		})
 	}
 
@@ -466,17 +460,22 @@ func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) synta
 	}
 	bracketText := "[" + idxTexts[0] + ":" + idxTexts[1] + ":" + idxTexts[2] + "]"
 
+	var gapComments otext
+	if bytes.IndexByte(fl.src[lbrack+1:rbrack], '/') >= 0 {
+		gapComments = leftoverComments(fl, span{start: lbrack + 1, end: rbrack}, kept[:len(bounds)])
+	}
 	var parts []otext
 	parts = append(parts, gen("func("+constClosureParam+" "+paramText))
 	for _, b := range bounds {
 		parts = append(parts, gen(", "+b.name+" "+b.typ))
 	}
-	parts = append(parts, gen(") "+resText+" { return "+targetText+bracketText+" }("), baseText)
+	parts = append(parts, gen(") "+resText+" { return "+targetText+bracketText+" }("), gapComments, baseText)
 	for _, b := range bounds {
 		parts = append(parts, gen(", "), b.arg)
 	}
 	parts = append(parts, gen(")"))
 
+	fl.wrapSpan[out] = span{start: baseStart, end: rbrack + 1}
 	fl.addT(baseStart, rbrack+1, cat(parts...))
 	return out
 }
