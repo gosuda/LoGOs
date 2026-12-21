@@ -237,7 +237,7 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 	if len(pkgs) == 0 {
 		base.Fatalf("no packages to %s", cmd.Name())
 	}
-	vetLogos := cmd == CmdVet && cfg.Logos
+	vetLogos := cfg.Logos
 	firstProduction := -1
 	if vetLogos {
 		firstProduction = slices.IndexFunc(pkgs, isLogosProductionPackage)
