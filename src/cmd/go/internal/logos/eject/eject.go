@@ -417,9 +417,19 @@ func mkdirEjectStaging(out string) string {
 	if filepath.Separator == '/' && !filepath.IsAbs(tmp) {
 		tmp = base.Cwd() + "/" + tmp
 	}
-	parent, err := filepath.EvalSymlinks(tmp)
-	if err != nil {
-		base.Fatalf("logos eject: resolve temporary directory: %v", err)
+	parent := os.TempDir()
+	if filepath.Separator == '/' {
+		// Resolve symlinks before Join or Abs can collapse a following "..".
+		tmp := parent
+		if !filepath.IsAbs(tmp) {
+			tmp = base.Cwd() + "/" + tmp
+		}
+		resolved, err := filepath.EvalSymlinks(tmp)
+		if err != nil {
+			base.Fatalf("logos eject: resolve temporary directory: %v", err)
+		}
+		parent = resolved
+	}
 	}
 	if outInfo, err := os.Stat(out); err == nil && outInfo.IsDir() {
 		if tmpInfo, err := os.Stat(parent); err == nil && os.SameFile(tmpInfo, outInfo) {
