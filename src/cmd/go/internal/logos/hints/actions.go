@@ -15,6 +15,12 @@ import (
 
 const DiagnosticVersion = "1.0"
 
+// compilerColumnSentinel is the column the compiler records when a column
+// does not fit in a position. It is not a real column, and column 0 is
+// unknown. A replacement edit needs both ends strictly inside that range;
+// do not guess the rest of the expression.
+const compilerColumnSentinel = 255
+
 type Span struct {
 	StartLine int `json:"start_line"`
 	StartCol  int `json:"start_col"`
@@ -86,6 +92,9 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 			if d.RuleID == "portability::atomic_plain_int64" {
 				continue
 			}
+			if f.InsertBeforeLine == 0 && !spanColumnsExact(d.Span) {
+				continue
+			}
 			edit := TextEdit{Range: span, NewText: f.Replacement}
 			if f.InsertBeforeLine != 0 {
 				if hasDirective && f.InsertBeforeLine >= directives.boundary {
@@ -106,6 +115,10 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		}
 	}
 	return actions
+}
+
+func spanColumnsExact(s Span) bool {
+	return s.StartCol > 0 && s.StartCol < compilerColumnSentinel && s.EndCol > 0 && s.EndCol < compilerColumnSentinel
 }
 
 func (x lineIndex) spanRange(s Span) (Range, bool) {

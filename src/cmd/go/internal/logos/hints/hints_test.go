@@ -563,3 +563,58 @@ func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
 		}
 	})
 }
+
+func TestCodeActionsRejectInexactColumns(t *testing.T) {
+	src := []byte("package p\n\t" + strings.Repeat("a", 400) + "\nfunc keep() error {\n\treturn f()\n}\n")
+	idx := newLineIndex(src)
+	if _, ok := idx.position(2, compilerColumnSentinel); !ok {
+		t.Fatal("the sentinel column does not resolve, so the gate would not be what refuses the edit")
+	}
+	boundary, ok := idx.spanRange(Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel - 1})
+	if !ok {
+		t.Fatal("the last exact column does not resolve")
+	}
+	neighbor, ok := idx.spanRange(Span{StartLine: 4, StartCol: 9, EndLine: 4, EndCol: 12})
+	if !ok {
+		t.Fatal("the neighbor columns do not resolve")
+	}
+	insertAt, ok := idx.position(3, 1)
+	if !ok {
+		t.Fatal("the insert line does not resolve")
+	}
+	diag := func(name string, span Span, fixes ...Fix) Diagnostic {
+		return Diagnostic{
+			File: "/w/long.lgo", SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::err_chain_reset",
+			Message: name, Span: span, AutofixCandidates: fixes,
+		}
+	}
+	guess := func(text string) Fix { return Fix{Description: "replace with " + text, Replacement: text} }
+	refused := []Diagnostic{
+		diag("end saturated", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel}, guess("WRONG-GUESS"), Fix{Description: "insert before", Replacement: "x\n", InsertBeforeLine: 3}),
+		diag("start saturated", Span{StartLine: 2, StartCol: compilerColumnSentinel, EndLine: 2, EndCol: 300}, guess("START-GUESS")),
+		diag("truncated", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: 337}, guess("TRUNC-GUESS")),
+		diag("unknown", Span{StartLine: 2, StartCol: 0, EndLine: 2, EndCol: 4}, guess("UNK-GUESS")),
+	}
+	offered := []Diagnostic{
+		diag("boundary", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel - 1}, guess("BOUNDARY")),
+		diag("neighbor", Span{StartLine: 4, StartCol: 9, EndLine: 4, EndCol: 12}, Fix{Description: "add ? to propagate the error", Replacement: "f()?"}),
+	}
+	want := map[string]TextEdit{
+		"insert before (review before applying)":                {Range: Range{Start: insertAt, End: insertAt}, NewText: "x\n"},
+		"replace with BOUNDARY (review before applying)":        {Range: boundary, NewText: "BOUNDARY"},
+		"add ? to propagate the error (review before applying)": {Range: neighbor, NewText: "f()?"},
+	}
+	actions := CodeActions(append(refused, offered...), src, wholeFile)
+	if len(actions) != len(want) {
+		t.Fatalf("CodeActions: %d actions, want %d: %+v", len(actions), len(want), actions)
+	}
+	for _, a := range actions {
+		preview, ok := want[a.Title]
+		if !ok {
+			t.Errorf("unexpected action %+v", a)
+			continue
+		}
+		checkEdit(t, a, preview)
+		delete(want, a.Title)
+	}
+}
