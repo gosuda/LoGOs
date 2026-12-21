@@ -117,8 +117,8 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// Write action graph, without timing information, in case we fail and exit early.
 	writeActionGraph := func() {
 		if file := cfg.DebugActiongraph; file != "" {
-			if strings.HasSuffix(file, ".go") {
-				// Do not overwrite Go source code in:
+			if strings.HasSuffix(file, ".go") || logosfile.Is(file) {
+				// Do not overwrite Go or LoGOs source code in:
 				//	go build -debug-actiongraph x.go
 				base.Fatalf("go: refusing to write action graph to %v\n", file)
 			}
