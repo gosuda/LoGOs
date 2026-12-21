@@ -144,6 +144,25 @@ func (s *store) dropUnitLocked(dir string) {
 	delete(s.units, dir)
 }
 
+// reviveVirtualLocked touches the unit for a Logos document whose
+// virtual path matches virt, reporting whether such a document exists.
+// Caller must hold s.mu.
+func (s *store) reviveVirtualLocked(virt string) bool {
+	for path := range s.docs {
+		if isLogosPath(path) && virtualPath(path) == virt {
+			s.touchLocked(path)
+			return true
+		}
+	}
+	for path := range s.oversized {
+		if isLogosPath(path) && virtualPath(path) == virt {
+			s.touchLocked(path)
+			return true
+		}
+	}
+	return false
+}
+
 func (s *store) unitFor(path string) *unit {
 	return s.units[filepath.Dir(path)]
 }
@@ -288,7 +307,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	defer p.mu.Unlock()
 	for _, f := range low.Files {
 		lw, ok := fresh[f.Path]
-		if !ok || lw != nil && (p.st.docs[lw.virt] != nil || p.st.oversized[lw.virt] != nil) {
+		if !ok || lw != nil && (p.st.docs[lw.virt] != nil || p.st.oversized[lw.virt] != nil || p.untrackedReservedLocked(lw.virt)) {
 			delete(p.files, f.Path)
 			continue
 		}

@@ -85,7 +85,8 @@ type Proxy struct {
 	tasks   sync.WaitGroup
 	hintSem chan struct{}
 	st      store
-	// Only clientLoop accesses versions of Go documents outside the store.
+	// untrackedGo holds versions of Go documents outside the store,
+	// keyed by normalized path for file URIs, and is guarded by mu.
 	untrackedGo map[string]int
 
 	mu            sync.Mutex

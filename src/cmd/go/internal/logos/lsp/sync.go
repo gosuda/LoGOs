@@ -189,7 +189,7 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 
 // untrackedDocument classifies a URI without admitting it to the workspace.
 // File aliases share a version; other schemes keep their own URI identity.
-func untrackedDocument(uri string) (goKey string, forward bool) {
+func (p *Proxy) untrackedDocument(uri string) (goKey string, forward bool) {
 	if len(uri) >= 5 && strings.EqualFold(uri[:5], "file:") {
 		path, err := uriPath(uri)
 		if err != nil || isLogosPath(path) {
@@ -198,7 +198,10 @@ func untrackedDocument(uri string) (goKey string, forward bool) {
 		if isGoPath(path) {
 			return path, true
 		}
-		return "", false
+		if p.contain(path) == "" {
+			return "", false
+		}
+		return "", true
 	}
 	// Opaque URIs such as untitled:foo.lgo have no URL.Path.
 	name, _, _ := strings.Cut(uri, "?")
@@ -213,6 +216,64 @@ func untrackedDocument(uri string) (goKey string, forward bool) {
 	return "", true
 }
 
+func (p *Proxy) reserveUntrackedGo(path string, version int) {
+	if path == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.untrackedGo == nil {
+		p.untrackedGo = make(map[string]int)
+	}
+	p.untrackedGo[path] = version
+}
+
+func (p *Proxy) deleteUntrackedGo(path string) {
+	if path == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.untrackedGo, path)
+}
+
+func (p *Proxy) hasUntrackedGo(path string) bool {
+	if path == "" {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	_, ok := p.untrackedGo[path]
+	return ok
+}
+
+// untrackedReservedLocked reports whether path is reserved by an
+// outside-root user Go buffer. The caller must hold p.mu.
+func (p *Proxy) untrackedReservedLocked(path string) bool {
+	_, ok := p.untrackedGo[path]
+	return ok
+}
+
+// releaseUntrackedGoOnClose removes an outside-root Go reservation and
+// marks any still-open Logos sibling unit dirty, letting a subsequent
+// request restore the virtual URI. The caller captures key/reserved
+// before forwarding (forwardDocument may itself delete an untracked
+// reservation) and calls this after forwarding, so the forwarded
+// didClose precedes any virtual didOpen restored by a subsequent
+// request. It locks st.mu before p.mu, matching apply/releaseVirtual.
+// No virtual open is sent here.
+func (p *Proxy) releaseUntrackedGoOnClose(key string, reserved bool) {
+	if !reserved || key == "" {
+		return
+	}
+	p.st.mu.Lock()
+	p.mu.Lock()
+	delete(p.untrackedGo, key)
+	p.st.reviveVirtualLocked(key)
+	p.mu.Unlock()
+	p.st.mu.Unlock()
+}
+
 func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 	if path != "" {
 		if !isLogosPath(path) {
@@ -220,21 +281,24 @@ func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 		}
 		return
 	}
-	key, forward := untrackedDocument(uri)
+	key, forward := p.untrackedDocument(uri)
 	if !forward {
 		return
 	}
 	if key != "" {
 		switch m.Method {
 		case "textDocument/didOpen":
-			p.untrackedGo[key] = version
+			p.reserveUntrackedGo(key, version)
 		case "textDocument/didChange":
+			p.mu.Lock()
 			if last, open := p.untrackedGo[key]; !open || version <= last {
+				p.mu.Unlock()
 				return
 			}
 			p.untrackedGo[key] = version
+			p.mu.Unlock()
 		case "textDocument/didClose":
-			delete(p.untrackedGo, key)
+			p.deleteUntrackedGo(key)
 		}
 	}
 	p.send(p.server, m)
@@ -250,12 +314,16 @@ func (p *Proxy) didOpen(m *message) {
 	// An explicit open supplies the source for lowering even outside the
 	// workspace. Other notifications can then find it through st.open.
 	path, err := uriPath(item.URI)
+	goPath := ""
+	if err == nil && isGoPath(path) {
+		goPath = path
+	}
 	if err != nil || !trackedPath(path) {
 		path = ""
 	} else if isGoPath(path) && !p.st.open(path) {
 		path = p.contain(path)
 	}
-	delete(p.untrackedGo, path)
+	p.deleteUntrackedGo(path)
 	if path != "" {
 		if len(item.Text) > maxDocBytes {
 			p.logf("didOpen: ignoring oversized document %s", path)
@@ -266,8 +334,14 @@ func (p *Proxy) didOpen(m *message) {
 			p.st.setDoc(item.URI, path, item.Version, newText([]byte(item.Text)))
 		}
 	}
-	if isGoPath(path) {
-		p.releaseVirtual(path)
+	if goPath != "" {
+		if path == "" {
+			// An outside-root Go buffer reserves its normalized URI
+			// before a virtual sibling is released here or assigned
+			// later in apply, so lowering cannot overwrite it.
+			p.reserveUntrackedGo(goPath, item.Version)
+		}
+		p.releaseVirtual(goPath)
 	}
 	p.forwardDocument(m, path, item.URI, item.Version)
 }
@@ -295,7 +369,7 @@ func (p *Proxy) didChange(m *message) {
 	}
 	path := p.docPath(params.TextDocument.URI)
 	// Adding a workspace folder does not supply the missing open text.
-	if _, outside := p.untrackedGo[path]; outside {
+	if p.hasUntrackedGo(path) {
 		path = ""
 	}
 	if path != "" && !p.st.change(path, params.TextDocument.Version, params.ContentChanges) {
@@ -359,12 +433,14 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
-	delete(p.untrackedGo, path)
+	goKey, _ := p.untrackedDocument(params.TextDocument.URI)
+	goReserved := p.hasUntrackedGo(goKey)
 	unsaved := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
 	p.mu.Unlock()
 	p.forwardDocument(m, path, params.TextDocument.URI, 0)
+	p.releaseUntrackedGoOnClose(goKey, goReserved)
 	if unsaved {
 		p.ensure(ctx)
 	}
