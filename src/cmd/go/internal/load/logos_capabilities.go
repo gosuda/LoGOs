@@ -28,8 +28,12 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 	all := PackageList(selected)
 	checkLogosModules(ctx, ld, all)
 	checkLogosCapabilities(ld, selected, all)
-	noteLogosBuildModules(all)
 	if cfg.Logos {
+		for _, p := range all {
+			if p.Module != nil {
+				capabilities.NoteBuildModule(p.Module.Path)
+			}
+		}
 		// These checks run after load propagated its errors. PackageList is
 		// in postorder, so each importer sees its dependencies' final state.
 		// Keep each diagnostic on the package that owns it.
@@ -40,17 +44,6 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 					break
 				}
 			}
-		}
-	}
-}
-
-func noteLogosBuildModules(all []*Package) {
-	if !cfg.Logos {
-		return
-	}
-	for _, p := range all {
-		if p.Module != nil {
-			capabilities.NoteBuildModule(p.Module.Path)
 		}
 	}
 }
