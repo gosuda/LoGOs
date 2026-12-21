@@ -50,6 +50,12 @@ func invokeValue(m reflect.Method, f reflect.Value) bool {
 	return true
 }
 
+func invokeMethod(m reflect.Method) bool {
+	if m.Index != 0 || m.Name != "M" { panic("wrong Type method") }
+	m.Func.Interface().(func(T))(T(41))
+	return true
+}
+
 func main() {
 	if reflect.TypeOf(target).NumMethod() != 1 { panic("wrong method count") }
 	want := test()
@@ -291,6 +297,151 @@ func test() int {
 	out[0].Interface().(reflect.Value).Call(nil)
 	return 1
 }`},
+		{"pointer-write", `
+//go:noinline
+func replace(p *any) { *p = reflect.ValueOf(target).Methods() }
+
+func test() int {
+	var x any = func() {}
+	replace(&x)
+	reflect.ValueOf(x).Call([]reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"captured-write", `
+func test() int {
+	var x any = func() {}
+	set := func() { x = reflect.ValueOf(target).Methods() }
+	set()
+	reflect.ValueOf(x).Call([]reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"interface-dynamic", `
+type Iter func(func(reflect.Method, reflect.Value) bool)
+func (Iter) String() string { return "methods" }
+type stringer interface{ String() string }
+
+func test() int {
+	var s stringer = Iter(reflect.ValueOf(target).Methods())
+	reflect.ValueOf(s).Call([]reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"package-call", `
+var call = reflect.Value.Call
+
+func test() int {
+	call(reflect.ValueOf(reflect.ValueOf(target).Methods()), []reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"package-bound-call", `
+var call func([]reflect.Value) []reflect.Value
+
+func test() int {
+	call = reflect.ValueOf(reflect.ValueOf(target).Methods()).Call
+	call([]reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"interface-call", `
+type caller interface{ Call([]reflect.Value) []reflect.Value }
+var saved caller
+
+func test() int {
+	saved = reflect.ValueOf(reflect.ValueOf(target).Methods())
+	saved.Call([]reflect.Value{reflect.ValueOf(invokeValue)})
+	return 1
+}`},
+		{"reflect-call-call", `
+func test() int {
+	seq := reflect.ValueOf(reflect.ValueOf(target).Methods())
+	args := reflect.ValueOf([]reflect.Value{reflect.ValueOf(invokeValue)})
+	reflect.ValueOf(reflect.Value.Call).Call([]reflect.Value{reflect.ValueOf(seq), args})
+	return 1
+}`},
+		{"seq", `
+func test() int {
+	for m := range reflect.ValueOf(reflect.TypeOf(target).Methods()).Seq() {
+		invokeMethod(m.Interface().(reflect.Method))
+	}
+	return 1
+}`},
+		{"seq2", `
+func test() int {
+	for m, f := range reflect.ValueOf(reflect.ValueOf(target).Methods()).Seq2() {
+		invokeValue(m.Interface().(reflect.Method), f.Interface().(reflect.Value))
+	}
+	return 1
+}`},
+		{"package-seq2", `
+var seq2 = reflect.Value.Seq2
+
+func test() int {
+	for m, f := range seq2(reflect.ValueOf(reflect.ValueOf(target).Methods())) {
+		invokeValue(m.Interface().(reflect.Method), f.Interface().(reflect.Value))
+	}
+	return 1
+}`},
+		{"interface-seq", `
+type sequencer interface{ Seq() iter.Seq[reflect.Value] }
+var saved sequencer
+
+func test() int {
+	saved = reflect.ValueOf(reflect.TypeOf(target).Methods())
+	for m := range saved.Seq() {
+		invokeMethod(m.Interface().(reflect.Method))
+	}
+	return 1
+}`},
+		{"generic-iterator", `
+//go:noinline
+func each[E any](seq iter.Seq[E], f func(E) bool) {
+	for e := range seq {
+		if !f(e) { return }
+	}
+}
+
+func test() int {
+	each(reflect.TypeOf(target).Methods(), invokeMethod)
+	return 1
+}`},
+		{"generic-iterator2", `
+//go:noinline
+func each2[K, V any](seq iter.Seq2[K, V], f func(K, V) bool) {
+	for k, v := range seq {
+		if !f(k, v) { return }
+	}
+}
+
+func test() int {
+	each2(reflect.ValueOf(target).Methods(), invokeValue)
+	return 1
+}`},
+		{"unrelated-seq", `
+type S struct{}
+func (S) Methods() int { return 73 }
+var sink any
+
+func test() int {
+	n := 0
+	for range reflect.ValueOf([]int{1, 2}).Seq() {
+		n++
+	}
+	out := reflect.ValueOf(S{}).MethodByName("Methods").Call(nil)
+	if n != 2 || out[0].Int() != 73 { panic("wrong S.Methods result") }
+	sink = V{reflect.ValueOf(target)}
+	return 0
+}`},
+		{"unrelated-call", `
+type S struct{}
+func (S) Methods() int { return 73 }
+var sink any
+
+func test() int {
+	var x any = func() int { return 73 }
+	out := reflect.ValueOf(x).Call([]reflect.Value{})
+	if out[0].Int() != 73 { panic("wrong func result") }
+	if reflect.ValueOf(S{}).MethodByName("Methods").Call(nil)[0].Int() != 73 { panic("wrong S.Methods result") }
+	sink = V{reflect.ValueOf(target)}
+	return 0
+}`},
 	}
 
 	for _, test := range tests {
@@ -325,7 +476,7 @@ func runMethodsIterator(t *testing.T, src, name string, flags ...string) {
 	if bytes.Contains(out, []byte("main.T.M\n")) != want {
 		t.Errorf("main.T.M reachable: want %v", want)
 	}
-	if (name == "unrelated" || name == "unrelated-embedded") && !bytes.Contains(out, []byte("main.S.Methods\n")) {
+	if (name == "unrelated" || name == "unrelated-embedded" || name == "unrelated-seq" || name == "unrelated-call") && !bytes.Contains(out, []byte("main.S.Methods\n")) {
 		t.Error("main.S.Methods should be reachable")
 	}
 	if name == "unrelated-pointer" && !bytes.Contains(out, []byte("main.(*P).Methods\n")) {

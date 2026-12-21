@@ -45,24 +45,113 @@ func callsMethodsIterator(t *types.Type) bool {
 }
 
 func isMethodsIterator(t *types.Type) bool {
+	p, ok := yieldParams(t)
+	return ok && (len(p) == 1 || len(p) == 2 && isReflectType(p[1].Type, "Value")) && isReflectType(p[0].Type, "Method")
+}
+
+// yieldParams returns the parameters of yield when t has the form
+// func(yield func(...) bool).
+func yieldParams(t *types.Type) ([]*types.Field, bool) {
 	if t.Kind() != types.TFUNC || t.NumParams() != 1 || t.NumResults() != 0 {
-		return false
+		return nil, false
 	}
 	yield := t.Param(0).Type
 	if yield.Kind() != types.TFUNC || yield.NumResults() != 1 || yield.Result(0).Type.Kind() != types.TBOOL {
+		return nil, false
+	}
+	return yield.Params(), true
+}
+
+// isReflectType reports whether t is the reflect type name or a generic
+// shape that can stand for it in an instantiated body.
+func isReflectType(t *types.Type, name string) bool {
+	if !t.IsShape() {
+		s := t.Sym()
+		return s != nil && types.ReflectSymName(s) == name
+	}
+	if !t.IsStruct() {
 		return false
 	}
-	switch yield.NumParams() {
-	case 2:
-		if s := yield.Param(1).Type.Sym(); s == nil || types.ReflectSymName(s) != "Value" {
+	switch name {
+	case "Method":
+		return t.NumFields() == 5 && isReflectType(t.Field(2).Type, "Type") && isReflectType(t.Field(3).Type, "Value")
+	case "Value":
+		if t.NumFields() != 3 {
 			return false
 		}
-	case 1:
-	default:
-		return false
+		s := t.Field(2).Type.Sym()
+		return s != nil && types.ReflectSymName(s) == "flag"
 	}
-	s := yield.Param(0).Type.Sym()
-	return s != nil && types.ReflectSymName(s) == "Method"
+	return false
+}
+
+// reflectValueMethod returns the reflect.Value method, Call, Seq or Seq2,
+// that invokes its receiver and has signature t once skip leading
+// parameters are dropped, or "" if there is none.
+func reflectValueMethod(t *types.Type, skip int) string {
+	if t.Kind() != types.TFUNC || t.NumResults() != 1 {
+		return ""
+	}
+	r := t.Result(0).Type
+	switch t.NumParams() - skip {
+	case 0:
+		return valueIteratorMethod(r)
+	case 1:
+		if isValueSlice(t.Param(skip).Type) && isValueSlice(r) {
+			return "Call"
+		}
+	}
+	return ""
+}
+
+// valueIteratorMethod returns "Seq" or "Seq2" when t is the iterator
+// type returned by the reflect.Value method of that name.
+func valueIteratorMethod(t *types.Type) string {
+	p, ok := yieldParams(t)
+	if !ok {
+		return ""
+	}
+	for _, f := range p {
+		if !isReflectType(f.Type, "Value") {
+			return ""
+		}
+	}
+	switch len(p) {
+	case 1:
+		return "Seq"
+	case 2:
+		return "Seq2"
+	}
+	return ""
+}
+
+func isValueSlice(t *types.Type) bool {
+	return t.Kind() == types.TSLICE && isReflectType(t.Elem(), "Value")
+}
+
+// isReflectInvoker reports whether a function of type t can be a
+// reflect.Value Call, Seq or Seq2 method value or method expression,
+// whose invocation runs a function held in a reflect.Value.
+func isReflectInvoker(t *types.Type) bool {
+	if reflectValueMethod(t, 0) != "" {
+		return true
+	}
+	return t.Kind() == types.TFUNC && t.NumParams() > 0 && isReflectType(t.Param(0).Type, "Value") && reflectValueMethod(t, 1) != ""
+}
+
+// markFuncValueCall marks the current function when it calls a Methods
+// iterator directly, or calls a function value that may be a saved
+// reflect.Value invoker. Static callees are compiled and marked on
+// their own; reflect's own invokers are attributed to their callers.
+func markFuncValueCall(n *ir.CallExpr) {
+	if isMethodsForwarder(ir.CurFunc) {
+		return
+	}
+	t := n.Fun.Type()
+	if !isMethodsIterator(t) && (base.Ctxt.Pkgpath == "reflect" || ir.StaticCalleeName(n.Fun) != nil || !isReflectInvoker(t)) {
+		return
+	}
+	ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 }
 
 func unrelatedMethodsLookup(call *ir.CallExpr, dot *ir.SelectorExpr) bool {
@@ -172,38 +261,40 @@ const (
 	recvLookup
 )
 
+// markReflectValueCall marks the current function when it calls
+// reflect.Value's Call, Seq or Seq2, directly or through an interface,
+// unless the receiver is known not to hold a Methods iterator.
 func markReflectValueCall(n *ir.CallExpr) {
 	if base.Ctxt.Pkgpath == "reflect" || isMethodsIteratorBody(ir.CurFunc) {
 		return
 	}
 	dot, ok := n.Fun.(*ir.SelectorExpr)
-	if !ok || dot.Op() != ir.OMETHEXPR || dot.Sel.Name != "Call" || dot.Selection == nil {
+	if !ok || dot.Selection == nil {
 		return
 	}
-	t := dot.Selection.Type
-	if t.NumParams() != 1 || t.NumResults() != 1 {
+	name := reflectValueMethod(dot.Selection.Type, 0)
+	if name == "" || name != dot.Sel.Name {
 		return
 	}
-	isValSlice := func(tt *types.Type) bool {
-		if tt.Kind() != types.TSLICE {
-			return false
+	args := n.Args
+	if dot.Op() == ir.OMETHEXPR {
+		recv := dot.X.Type()
+		if recv.IsPtr() {
+			recv = recv.Elem()
 		}
-		s := tt.Elem().Sym()
-		return s != nil && types.ReflectSymName(s) == "Value"
+		if !isReflectType(recv, "Value") {
+			return
+		}
+		switch classifyCallReceiver(args[0], n, 0) {
+		case recvLookup, recvNonIterator:
+			return
+		}
+		args = args[1:]
 	}
-	if !isValSlice(t.Param(0).Type) || !isValSlice(t.Result(0).Type) {
+	if name == "Call" && args[0].Op() == ir.ONIL {
 		return
 	}
-	if len(n.Args) != 2 || n.Args[1].Op() == ir.ONIL {
-		return
-	}
-	receiver := n.Args[0]
-	switch classifyCallReceiver(receiver, n, 0) {
-	case recvLookup, recvNonIterator:
-		return
-	default:
-		ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
-	}
+	ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 }
 
 func classifyCallReceiver(expr ir.Node, call *ir.CallExpr, depth int) recvClass {
@@ -247,30 +338,40 @@ func classifyValueOfArg(arg ir.Node, call *ir.CallExpr, depth int) recvClass {
 	if arg == nil || depth > 4 {
 		return recvUntraceable
 	}
-	if isMethodsIterator(arg.Type()) {
-		return recvIterator
+	if t := arg.Type(); !t.IsInterface() {
+		return classifyDynamicType(t)
 	}
-	if arg.Type().Kind() == types.TFUNC {
-		return recvNonIterator
-	}
-	if arg.Type().Kind() != types.TINTER {
-		return recvNonIterator
-	}
-	if ct := valueOfConcreteType(arg); ct != nil {
-		if ct.Kind() == types.TFUNC && isMethodsIterator(ct) {
-			return recvIterator
+	switch a := arg.(type) {
+	case *ir.ConvExpr:
+		return classifyValueOfArg(a.X, call, depth+1)
+	case *ir.BinaryExpr:
+		if ct := valueOfConcreteType(a); ct != nil {
+			return classifyDynamicType(ct)
 		}
-		return recvNonIterator
-	}
-	if name, ok := arg.(*ir.Name); ok {
-		if rhs := findAssignRHS(name, call); rhs != nil {
+	case *ir.Name:
+		if a.Class != ir.PAUTO && a.Class != ir.PPARAM || a.Addrtaken() || a.IsClosureVar() {
+			return recvUntraceable
+		}
+		if rhs := findAssignRHS(a, call); rhs != nil {
 			return classifyValueOfArg(rhs, call, depth+1)
 		}
-		if inner := valueOfArgument(name, call); inner != nil {
+		if inner := valueOfArgument(a, call); inner != nil {
 			return classifyValueOfArg(inner, call, depth+1)
 		}
 	}
 	return recvUntraceable
+}
+
+// classifyDynamicType classifies a reflect.Value receiver holding a
+// value of concrete type t.
+func classifyDynamicType(t *types.Type) recvClass {
+	switch {
+	case isMethodsIterator(t):
+		return recvIterator
+	case isReflectInvoker(t):
+		return recvUntraceable
+	}
+	return recvNonIterator
 }
 
 func isValueOfCall(call *ir.CallExpr) bool {
@@ -278,35 +379,52 @@ func isValueOfCall(call *ir.CallExpr) bool {
 	return ok && fn.Class == ir.PFUNC && types.ReflectSymName(fn.Sym()) == "ValueOf"
 }
 
+// findAssignRHS returns the value stored in recv by its reaching
+// definition at before: the last assignment preceding before in
+// traversal order, provided it dominates before and no later
+// assignment reaches before. Order reuses temporaries across
+// statements, so earlier assignments are killed rather than counted.
 func findAssignRHS(recv *ir.Name, before ir.Node) ir.Node {
 	if ir.CurFunc == nil {
 		return nil
 	}
 	var rhs, assign ir.Node
-	count := 0
 	ir.Any(ir.CurFunc, func(n ir.Node) bool {
-		switch as := n.(type) {
-		case *ir.AssignStmt:
-			if as.X == recv {
-				count++
-				rhs = as.Y
-				assign = as
-			}
-		case *ir.AssignListStmt:
-			for i, l := range as.Lhs {
-				if l == recv && i < len(as.Rhs) {
-					count++
-					rhs = as.Rhs[i]
-					assign = as
-				}
-			}
+		if y, ok := assignedValue(n, recv); ok {
+			rhs, assign = y, n
 		}
 		return n == before
 	})
-	if count != 1 || assign == nil || !assignDominates(assign, before) || assignAfterTargetReaches(recv, before) {
+	if rhs == nil || !assignDominates(assign, before) || assignAfterTargetReaches(recv, before) {
 		return nil
 	}
 	return rhs
+}
+
+// assignedValue reports whether n assigns recv and returns the
+// assigned expression, or nil when recv is not assigned one expression.
+func assignedValue(n ir.Node, recv *ir.Name) (ir.Node, bool) {
+	switch as := n.(type) {
+	case *ir.AssignStmt:
+		if as.X == recv {
+			return as.Y, true
+		}
+	case *ir.AssignListStmt:
+		var rhs ir.Node
+		found := false
+		for i, l := range as.Lhs {
+			if l != recv {
+				continue
+			}
+			rhs = nil
+			if !found && len(as.Lhs) == len(as.Rhs) {
+				rhs = as.Rhs[i]
+			}
+			found = true
+		}
+		return rhs, found
+	}
+	return nil, false
 }
 
 // assignDominates reports whether executing assign is guaranteed before
@@ -362,55 +480,66 @@ func gotoEntersBetween(assign, target ir.Node) bool {
 }
 
 func dominatesInList(list ir.Nodes, assign, target ir.Node) bool {
-	ti := -1
 	for i, stmt := range list {
-		if containsNode(stmt, target) {
-			ti = i
-			break
+		if !containsNode(stmt, target) {
+			continue
 		}
-	}
-	if ti < 0 {
-		return false
-	}
-	for i := 0; i < ti; i++ {
-		if list[i] == assign {
+		if runsInList(list[:i], assign) {
 			return true
 		}
+		return dominatesInNode(stmt, assign, target)
 	}
-	return dominatesInNode(list[ti], assign, target)
+	return false
 }
 
+// dominatesInNode reports whether assign runs before every execution of
+// target inside n. A node's init list runs before the rest of the node.
 func dominatesInNode(n ir.Node, assign, target ir.Node) bool {
-	switch s := n.(type) {
-	case *ir.BlockStmt:
-		return dominatesInList(s.List, assign, target)
-	case *ir.IfStmt:
-		return dominatesInList(s.Body, assign, target) || dominatesInList(s.Else, assign, target)
-	case *ir.ForStmt:
-		return dominatesInList(s.Body, assign, target)
-	case *ir.RangeStmt:
-		return dominatesInList(s.Body, assign, target)
-	case *ir.CaseClause:
-		return dominatesInList(s.Body, assign, target)
-	case *ir.CommClause:
-		return dominatesInList(s.Body, assign, target)
-	case *ir.SwitchStmt:
-		if dominatesInList(s.Compiled, assign, target) {
+	if n == target {
+		return false
+	}
+	init := n.Init()
+	if listContains(init, target) {
+		return dominatesInList(init, assign, target)
+	}
+	if runsInList(init, assign) {
+		return true
+	}
+	for _, list := range childStmtLists(n) {
+		if listContains(list, target) {
+			return dominatesInList(list, assign, target)
+		}
+	}
+	dominates := false
+	ir.DoChildren(n, func(c ir.Node) bool {
+		if !containsNode(c, target) {
+			return false
+		}
+		dominates = dominatesInNode(c, assign, target)
+		return true
+	})
+	return dominates
+}
+
+// runsInList reports whether completing list executes assign: assign
+// is one of its statements, or sits in the init list or block body
+// that such a statement runs unconditionally.
+func runsInList(list ir.Nodes, assign ir.Node) bool {
+	for _, stmt := range list {
+		if stmt == assign || runsInList(stmt.Init(), assign) {
 			return true
 		}
-		for _, c := range s.Cases {
-			if dominatesInList(c.Body, assign, target) {
-				return true
-			}
-		}
-	case *ir.SelectStmt:
-		if dominatesInList(s.Compiled, assign, target) {
+		if b, ok := stmt.(*ir.BlockStmt); ok && runsInList(b.List, assign) {
 			return true
 		}
-		for _, c := range s.Cases {
-			if dominatesInList(c.Body, assign, target) {
-				return true
-			}
+	}
+	return false
+}
+
+func listContains(list ir.Nodes, target ir.Node) bool {
+	for _, n := range list {
+		if containsNode(n, target) {
+			return true
 		}
 	}
 	return false
@@ -427,7 +556,7 @@ func assignAfterTargetReaches(recv *ir.Name, target ir.Node) bool {
 		return false
 	}
 	targetLoops := make(map[ir.Node]bool)
-	loopsContaining(ir.CurFunc.Body, target, nil, targetLoops)
+	loopsContaining(ir.CurFunc, target, nil, targetLoops)
 	if len(targetLoops) == 0 {
 		return false
 	}
@@ -438,18 +567,8 @@ func assignAfterTargetReaches(recv *ir.Name, target ir.Node) bool {
 			targetIdx = idx
 		}
 		if targetIdx >= 0 && idx > targetIdx {
-			switch as := n.(type) {
-			case *ir.AssignStmt:
-				if as.X == recv {
-					postAssigns = append(postAssigns, as)
-				}
-			case *ir.AssignListStmt:
-				for i, l := range as.Lhs {
-					if l == recv && i < len(as.Rhs) {
-						postAssigns = append(postAssigns, as)
-						break
-					}
-				}
+			if _, ok := assignedValue(n, recv); ok {
+				postAssigns = append(postAssigns, n)
 			}
 		}
 		idx++
@@ -457,7 +576,7 @@ func assignAfterTargetReaches(recv *ir.Name, target ir.Node) bool {
 	})
 	for _, pa := range postAssigns {
 		loops := make(map[ir.Node]bool)
-		loopsContaining(ir.CurFunc.Body, pa, nil, loops)
+		loopsContaining(ir.CurFunc, pa, nil, loops)
 		for l := range loops {
 			if targetLoops[l] {
 				return true
@@ -467,21 +586,21 @@ func assignAfterTargetReaches(recv *ir.Name, target ir.Node) bool {
 	return false
 }
 
-func loopsContaining(list ir.Nodes, target ir.Node, stack []ir.Node, out map[ir.Node]bool) {
-	for _, stmt := range list {
-		if !containsNode(stmt, target) {
-			continue
+// loopsContaining adds to out every loop enclosing target below n,
+// including loops reached through init lists and expressions.
+func loopsContaining(n, target ir.Node, stack []ir.Node, out map[ir.Node]bool) bool {
+	if n == target {
+		for _, l := range stack {
+			out[l] = true
 		}
-		if isLoopStmt(stmt) {
-			stack = append(stack, stmt)
-			for _, l := range stack {
-				out[l] = true
-			}
-		}
-		for _, child := range childStmtLists(stmt) {
-			loopsContaining(child, target, stack, out)
-		}
+		return true
 	}
+	if isLoopStmt(n) {
+		stack = append(stack, n)
+	}
+	return ir.DoChildren(n, func(c ir.Node) bool {
+		return loopsContaining(c, target, stack, out)
+	})
 }
 
 func isLoopStmt(n ir.Node) bool {

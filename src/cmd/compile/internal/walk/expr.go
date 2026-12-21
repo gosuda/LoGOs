@@ -584,8 +584,8 @@ func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 		// call reflect.(*rtype).Method.
 		usemethod(n)
 		markReflectValueCall(n)
-	} else if isMethodsIterator(n.Fun.Type()) && !isMethodsForwarder(ir.CurFunc) {
-		ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+	} else {
+		markFuncValueCall(n)
 	}
 	if n.Op() == ir.OCALLINTER {
 		reflectdata.MarkUsedIfaceMethod(n)
