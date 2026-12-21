@@ -262,10 +262,155 @@ func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned 
 	if !ok {
 		return callOwned
 	}
-	made := func(e syntax.Expr) bool {
+	var paramObj Object
+	if len(lam.Params) > 0 {
+		paramObj = check.Info.Defs[lam.Params[0]]
+	}
+	assignByObj := make(map[Object][]syntax.Expr)
+	defined := make(map[Object]bool)
+	escaped := make(map[Object]bool)
+	resolve := func(name *syntax.Name) Object {
+		if obj := check.Info.Defs[name]; obj != nil {
+			return obj
+		}
+		return check.Info.Uses[name]
+	}
+	var returns []syntax.Expr
+	if lam.Body != nil {
+		syntax.Inspect(lam.Body, func(n syntax.Node) bool {
+			switch n := n.(type) {
+			case *syntax.FuncLit, *syntax.LambdaExpr:
+				syntax.Inspect(n, func(inner syntax.Node) bool {
+					name, ok := inner.(*syntax.Name)
+					if !ok {
+						return true
+					}
+					if obj := resolve(name); obj != nil {
+						escaped[obj] = true
+					}
+					return true
+				})
+				return false
+			case *syntax.AssignStmt:
+				lhs := syntax.UnpackListExpr(n.Lhs)
+				rhs := syntax.UnpackListExpr(n.Rhs)
+				for i, le := range lhs {
+					name, ok := syntax.Unparen(le).(*syntax.Name)
+					if !ok {
+						continue
+					}
+					obj := resolve(name)
+					if obj == nil {
+						continue
+					}
+					if check.Info.Defs[name] != nil {
+						defined[obj] = true
+					}
+					var entry syntax.Expr
+					if n.Op == 0 || n.Op == syntax.Def {
+						if len(rhs) == 1 {
+							entry = rhs[0]
+						} else if i < len(rhs) {
+							entry = rhs[i]
+						}
+					}
+					assignByObj[obj] = append(assignByObj[obj], entry)
+				}
+			case *syntax.VarDecl:
+				vals := syntax.UnpackListExpr(n.Values)
+				for i, name := range n.NameList {
+					obj := resolve(name)
+					if obj == nil {
+						continue
+					}
+					if check.Info.Defs[name] != nil {
+						defined[obj] = true
+					}
+					var entry syntax.Expr
+					if len(vals) == 1 {
+						entry = vals[0]
+					} else if i < len(vals) {
+						entry = vals[i]
+					}
+					assignByObj[obj] = append(assignByObj[obj], entry)
+				}
+			case *syntax.RangeClause:
+				if n.Lhs != nil {
+					for _, le := range syntax.UnpackListExpr(n.Lhs) {
+						name, ok := syntax.Unparen(le).(*syntax.Name)
+						if !ok {
+							continue
+						}
+						obj := resolve(name)
+						if obj == nil {
+							continue
+						}
+						if check.Info.Defs[name] != nil {
+							defined[obj] = true
+						}
+						assignByObj[obj] = append(assignByObj[obj], nil)
+					}
+				}
+			case *syntax.Operation:
+				if n.Op == syntax.And && n.Y == nil && n.X != nil {
+					if name, ok := syntax.Unparen(n.X).(*syntax.Name); ok {
+						if obj := resolve(name); obj != nil {
+							escaped[obj] = true
+						}
+					}
+				}
+			case *syntax.ReturnStmt:
+				results := syntax.UnpackListExpr(n.Results)
+				if len(results) == 1 {
+					returns = append(returns, results[0])
+				} else {
+					returns = append(returns, nil)
+				}
+			}
+			return true
+		})
+	}
+	var made func(e syntax.Expr, visiting map[Object]bool) bool
+	made = func(e syntax.Expr, visiting map[Object]bool) bool {
+		if e == nil {
+			return false
+		}
 		switch x := syntax.Unparen(e).(type) {
 		case *syntax.Name:
-			return paramOwned && check.Info.Uses[x] == check.Info.Defs[lam.Params[0]]
+			if paramObj != nil && check.Info.Uses[x] == paramObj {
+				return paramOwned
+			}
+			obj := check.Info.Uses[x]
+			if obj == nil {
+				return false
+			}
+			v, ok := obj.(*Var)
+			if !ok {
+				return false
+			}
+			if v.IsField() {
+				return false
+			}
+			if !defined[obj] || escaped[obj] {
+				return false
+			}
+			if visiting[obj] {
+				return false
+			}
+			rhsList, ok := assignByObj[obj]
+			if !ok || len(rhsList) == 0 {
+				return false
+			}
+			visiting[obj] = true
+			producedByObj := true
+			for _, entry := range rhsList {
+				if entry == nil || !made(entry, visiting) {
+					producedByObj = false
+					break
+				}
+			}
+			delete(visiting, obj)
+			return producedByObj
 		case *syntax.CompositeLit:
 			return true
 		case *syntax.Operation:
@@ -284,19 +429,14 @@ func (check *Checker) logosChainProduces(arg syntax.Expr, callOwned, paramOwned 
 		return false
 	}
 	if body, ok := lam.Body.(syntax.Expr); ok {
-		return made(body)
+		returns = []syntax.Expr{body}
 	}
-	produced := true
-	syntax.Inspect(lam.Body, func(n syntax.Node) bool {
-		switch n := n.(type) {
-		case *syntax.FuncLit, *syntax.LambdaExpr:
+	for _, result := range returns {
+		if !made(result, make(map[Object]bool)) {
 			return false
-		case *syntax.ReturnStmt:
-			produced = produced && n.Results != nil && made(n.Results)
 		}
-		return produced
-	})
-	return produced
+	}
+	return true
 }
 
 func (check *Checker) logosChainSlice(rx *operand, method string) (*Slice, bool) {
@@ -792,8 +932,12 @@ func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots logosC
 		}
 		path := check.logosWritePath(recv)
 		protected := logosWriteHits(roots.receiver, path) || !roots.produced && logosWriteHits(roots.param, path)
-		if protected && !check.logosReceiverReadonly(method) {
-			check.errorf(recv, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
+		if protected {
+			if check.logosSamePackagePointerMethod(method) {
+				check.logosDeferChainReadonlyCheck(method, recv.Pos(), method.Name())
+			} else if !check.logosReceiverReadonly(method) {
+				check.errorf(recv, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
+			}
 		}
 		return
 	}

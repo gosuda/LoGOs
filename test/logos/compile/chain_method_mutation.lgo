@@ -30,3 +30,104 @@ func owned(xs []int) []*counter {
 		return x
 	})
 }
+
+func borrowedLaterReadonly(xs []*counter) []*counter {
+	return xs.filter(x => {
+		return x.laterPositive()
+	})
+}
+
+func borrowedLaterMutator(xs []*counter) []*counter {
+	return xs.filter(x => {
+		x.laterBump() // ERROR "const_view_mutation"
+		return x.positive()
+	})
+}
+
+func ownedViaLocal(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		return c
+	}).map(x => {
+		x.bump()
+		return x
+	})
+}
+
+func borrowedViaLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		y := x
+		return y
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedReturns(xs []*counter) []*counter {
+	return xs.map(x => {
+		if x.positive() {
+			return x
+		}
+		return &counter{n: 0}
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		if x.positive() {
+			c = x
+		}
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedInputs(ns []int, xs []*counter) []*counter {
+	return ns.map(n => {
+		if n > 0 {
+			return &counter{n: n}
+		}
+		return xs[0]
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func (c *counter) laterPositive() bool { return c.n > 0 }
+
+func (c *counter) laterBump() bool {
+	c.n++
+	return true
+}
+
+func borrowedViaEscapedLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		p := &c
+		*p = x
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func borrowedViaClosureRebind(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		rebind := func() { c = x }
+		rebind()
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}

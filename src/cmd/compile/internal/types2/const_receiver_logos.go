@@ -1350,6 +1350,48 @@ func (check *Checker) logosDeferReadonlyCheck(fn *Func, pos syntax.Pos, baseExpr
 	})
 }
 
+func (check *Checker) logosSamePackagePointerMethod(fn *Func) bool {
+	if check == nil || check.pkg == nil || fn == nil {
+		return false
+	}
+	decl := fn.Origin()
+	if decl == nil {
+		return false
+	}
+	if decl.Pkg() != check.pkg {
+		return false
+	}
+	return decl.hasPtrRecv()
+}
+
+type logosChainReadonlyDeferred struct {
+	check *Checker
+	fn    *Func
+	pos   syntax.Pos
+	name  string
+}
+
+func (d *logosChainReadonlyDeferred) cleanup() {
+	if d == nil || d.check == nil || d.fn == nil {
+		return
+	}
+	if !d.check.logosReceiverReadonly(d.fn) {
+		d.check.errorf(d.pos, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, d.name)
+	}
+}
+
+func (check *Checker) logosDeferChainReadonlyCheck(fn *Func, pos syntax.Pos, name string) {
+	if check == nil || fn == nil {
+		return
+	}
+	check.needsCleanup(&logosChainReadonlyDeferred{
+		check: check,
+		fn:    fn,
+		pos:   pos,
+		name:  name,
+	})
+}
+
 func (check *Checker) logosReadonlySelect(x *operand, e *syntax.SelectorExpr, name string) bool {
 	if !check.conf.Logos || x.mode() == typexpr || !x.isValid() {
 		return false
