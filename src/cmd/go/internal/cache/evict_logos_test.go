@@ -1009,3 +1009,203 @@ func TestEvictPutOptionalCoordinatesAndTracksWrites(t *testing.T) {
 		t.Fatalf("expected output reused via PutOptional to survive Evict, got %+v", evRes)
 	}
 }
+
+func TestEvictCopyFileReusePermissionDeniedChtimes(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return now }
+
+	payload := bytes.Repeat([]byte("s"), 4096)
+	exePayload := bytes.Repeat([]byte("e"), 4096)
+	id1 := ActionID(dummyID(201))
+	out1, _, err := c.Put(id1, bytes.NewReader(payload))
+	if err != nil {
+		t.Fatal(err)
+	}
+	exeID1 := ActionID(dummyID(202))
+	if _, _, err := c.PutExecutable(exeID1, "tool", bytes.NewReader(exePayload)); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := chtimesFunc
+	defer func() { chtimesFunc = orig }()
+	chtimesFunc = func(name string, atime, mtime time.Time) error {
+		return &fs.PathError{Op: "chtimes", Path: name, Err: fs.ErrPermission}
+	}
+
+	// Non-owner rebuilds producing identical bytes must still succeed for
+	// regular, executable, and zero-size payloads when Chtimes returns EPERM.
+	out2, _, err := c.Put(ActionID(dummyID(203)), bytes.NewReader(payload))
+	if err != nil || out2 != out1 {
+		t.Fatalf("Put reuse with EPERM Chtimes failed: out=%x err=%v", out2, err)
+	}
+	if _, _, err := c.PutExecutable(ActionID(dummyID(204)), "tool", bytes.NewReader(exePayload)); err != nil {
+		t.Fatalf("PutExecutable reuse with EPERM Chtimes failed: %v", err)
+	}
+	if _, _, err := c.Put(ActionID(dummyID(205)), bytes.NewReader(nil)); err != nil {
+		t.Fatalf("Put zero-byte with EPERM Chtimes failed: %v", err)
+	}
+
+	// os.ErrNotExist during refresh on an existing regular payload must fall
+	// through and rewrite cleanly rather than failing.
+	calls := 0
+	chtimesFunc = func(name string, atime, mtime time.Time) error {
+		calls++
+		if calls == 1 {
+			_ = os.Remove(name)
+			return &fs.PathError{Op: "chtimes", Path: name, Err: os.ErrNotExist}
+		}
+		return orig(name, atime, mtime)
+	}
+	if _, _, err := c.Put(ActionID(dummyID(206)), bytes.NewReader(payload)); err != nil {
+		t.Fatalf("Put reuse with disappeared output failed: %v", err)
+	}
+	if calls < 2 {
+		t.Fatalf("expected rewrite after disappeared payload, chtimes calls = %d", calls)
+	}
+	got, err := os.ReadFile(c.fileName(out1, "d"))
+	if err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("rewritten payload mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	reuseDir := filepath.Join(dir, evictReuseDirName)
+
+	var out00, out01, out02 OutputID
+	out00[0], out00[HashSize-1] = 0x00, 0xaa
+	out01[0], out01[HashSize-1] = 0x01, 0xbb
+	out02[0], out02[HashSize-1] = 0x02, 0xcc
+
+	valid00 := filepath.Join(reuseDir, "00", fmt.Sprintf("%x", out00))
+	wrongShard00 := filepath.Join(reuseDir, "00", fmt.Sprintf("%x", out01))
+	keep00 := filepath.Join(reuseDir, "00", "keep.txt")
+	upper01 := filepath.Join(reuseDir, "01", strings.ToUpper(fmt.Sprintf("%x", out01)))
+	valid02 := filepath.Join(reuseDir, "02", fmt.Sprintf("%x", out02))
+	manifest := filepath.Join(reuseDir, "manifest.json")
+
+	for _, p := range []string{valid00, wrongShard00, keep00, upper01, valid02, manifest} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("x"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Dry-run (-n) reports only recognized markers and empty marker dirs.
+	var dry []string
+	if err := CleanReuseMarkers(dir, func(path string) error {
+		dry = append(dry, path)
+		return nil
+	}); err != nil {
+		t.Fatalf("CleanReuseMarkers dry-run: %v", err)
+	}
+	wantDry := []string{valid00, valid02, filepath.Join(reuseDir, "02")}
+	if strings.Join(dry, "|") != strings.Join(wantDry, "|") {
+		t.Fatalf("dry-run targets = %v, want %v", dry, wantDry)
+	}
+
+	// Real run removes only valid markers and emptied shard 02.
+	if err := CleanReuseMarkers(dir, os.Remove); err != nil {
+		t.Fatalf("CleanReuseMarkers: %v", err)
+	}
+	for _, removed := range wantDry {
+		if _, err := os.Lstat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed, err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{wrongShard00, keep00, upper01, manifest, reuseDir} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("unrelated path %s was removed: %v", kept, err)
+		}
+	}
+
+	// When reuse/ contains only valid markers, shard dir and reuse/ are both removed.
+	onlyDir := t.TempDir()
+	onlyMarker := filepath.Join(onlyDir, evictReuseDirName, "02", fmt.Sprintf("%x", out02))
+	if err := os.MkdirAll(filepath.Dir(onlyMarker), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(onlyMarker, nil, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := CleanReuseMarkers(onlyDir, os.Remove); err != nil {
+		t.Fatalf("CleanReuseMarkers only-markers: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(onlyDir, evictReuseDirName)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty reuse/ root removed, err=%v", err)
+	}
+}
+
+func TestEvictGetCoordinatesWithExclusiveLock(t *testing.T) {
+	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	c.now = func() time.Time { return base }
+
+	id := ActionID(dummyID(210))
+	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("g"), 4096)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := base.Add(-48 * time.Hour)
+	setEntryTimes(t, c, id, out, old)
+
+	// Hold the exclusive eviction lock, start Get, delete both files under the
+	// lock, then release: Get must block until release and observe a miss.
+	c.evict.putRW.Lock()
+	done := make(chan error, 1)
+	go func() {
+		_, gerr := c.Get(id)
+		done <- gerr
+	}()
+	select {
+	case gerr := <-done:
+		c.evict.putRW.Unlock()
+		t.Fatalf("Get completed while exclusive eviction lock was held: err=%v", gerr)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if err := os.Remove(c.fileName(id, "a")); err != nil {
+		c.evict.putRW.Unlock()
+		t.Fatal(err)
+	}
+	if err := os.Remove(c.fileName(out, "d")); err != nil {
+		c.evict.putRW.Unlock()
+		t.Fatal(err)
+	}
+	c.evict.putRW.Unlock()
+
+	if gerr := <-done; gerr == nil {
+		t.Fatalf("expected Get to miss after coordinated eviction deleted the entry")
+	}
+
+	// A successful Get refreshes both action and payload mtimes before returning.
+	id2 := ActionID(dummyID(211))
+	out2, _, err := c.Put(id2, bytes.NewReader(bytes.Repeat([]byte("h"), 4096)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setEntryTimes(t, c, id2, out2, old)
+	if _, err := c.Get(id2); err != nil {
+		t.Fatalf("Get(id2): %v", err)
+	}
+	for _, p := range []string{c.fileName(id2, "a"), c.fileName(out2, "d")} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !fi.ModTime().Equal(base) {
+			t.Fatalf("%s mtime = %v, want %v after Get", p, fi.ModTime(), base)
+		}
+	}
+}

@@ -180,8 +180,15 @@ func runClean(ctx context.Context, cmd *base.Command, args []string) {
 				printedErrors = true
 				base.Error(err)
 			}
-			reuseDir := filepath.Join(dir, "reuse")
-			if err := sh.RemoveAll(reuseDir); err != nil && !printedErrors {
+			if err := cache.CleanReuseMarkers(dir, func(path string) error {
+				if cfg.BuildN || cfg.BuildX {
+					sh.ShowCmd("", "rm %s", path)
+				}
+				if cfg.BuildN {
+					return nil
+				}
+				return os.Remove(path)
+			}); err != nil && !printedErrors {
 				printedErrors = true
 				base.Error(err)
 			}

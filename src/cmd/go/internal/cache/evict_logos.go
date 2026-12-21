@@ -21,8 +21,12 @@ import (
 	"cmd/go/internal/lockedfile"
 )
 
-// tryLockExclusive is overridden only in tests to simulate unsupported locks.
-var tryLockExclusive = tryLockFileExclusive
+// tryLockExclusive and chtimesFunc are overridden only in tests to simulate
+// unsupported locks or timestamp update errors.
+var (
+	tryLockExclusive = tryLockFileExclusive
+	chtimesFunc      = os.Chtimes
+)
 
 const (
 	defaultEvictTriggerRatio   = 0.90
@@ -270,14 +274,18 @@ func (c *DiskCache) recordEvictWrite(size int64) {
 }
 
 // acquirePutLock holds an in-process and cross-process shared lock across
-// output reuse/creation and action index publication so Evict cannot delete
-// an existing output while Put is attaching a new action to it. Writers join
+// cache lookups, output reuse/creation, and action index publication so Evict
+// cannot delete an existing output while Get or Put is using it. Writers join
 // the lock even when eviction is disabled locally so another process starting
 // its first Evict sweep cannot race with an already-running writer.
 func (c *DiskCache) acquirePutLock() func() {
 	c.evict.putRW.RLock()
 	lockPath := filepath.Join(c.dir, evictLockFileName)
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
+	if err != nil && errors.Is(err, fs.ErrPermission) {
+		// Allow read-only shared-cache callers to join an existing lock file.
+		f, err = os.Open(lockPath)
+	}
 	if err != nil {
 		return c.evict.putRW.RUnlock
 	}
@@ -290,6 +298,134 @@ func (c *DiskCache) acquirePutLock() func() {
 		_ = f.Close()
 		c.evict.putRW.RUnlock()
 	}
+}
+
+// refreshOutputTime updates path's timestamps to now. It reports missing=true
+// when the path no longer exists so copyFile can recreate it, and treats
+// permission errors (such as EPERM on a group-writable shared-cache file owned
+// by another user) as best-effort no-ops.
+func refreshOutputTime(path string, now time.Time) (missing bool, err error) {
+	if err := chtimesFunc(path, now, now); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		if errors.Is(err, fs.ErrPermission) {
+			return false, nil
+		}
+		return false, err
+	}
+	return false, nil
+}
+
+func isLowerHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// CleanReuseMarkers removes recognized build-cache reuse marker files
+// (dir/reuse/<2-hex>/<64-hex>) and empties their shard/root directories with
+// non-recursive removals, leaving unrelated files untouched. It invokes remove
+// for each target file or directory path so callers can honor -n and -x.
+func CleanReuseMarkers(dir string, remove func(path string) error) error {
+	reuseRoot := filepath.Join(dir, evictReuseDirName)
+	topEntries, err := os.ReadDir(reuseRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var firstErr error
+	record := func(e error) {
+		if e != nil && !errors.Is(e, os.ErrNotExist) && firstErr == nil {
+			firstErr = e
+		}
+	}
+	removeDirIfEmpty := func(path string) {
+		if err := remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			if rem, rerr := os.ReadDir(path); rerr != nil || len(rem) == 0 {
+				record(err)
+			}
+		}
+	}
+
+	keptTop := false
+	removedAnyShard := false
+	for _, sh := range topEntries {
+		if !isHexShardName(sh.Name()) {
+			keptTop = true
+			continue
+		}
+		subdir := filepath.Join(reuseRoot, sh.Name())
+		info, err := os.Lstat(subdir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				keptTop = true
+				record(err)
+			}
+			continue
+		}
+		if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
+			keptTop = true
+			continue
+		}
+		entries, err := os.ReadDir(subdir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				keptTop = true
+				record(err)
+			}
+			continue
+		}
+		removedAny := false
+		keptOther := false
+		for _, de := range entries {
+			name := de.Name()
+			if len(name) != hexSize || !isLowerHexString(name) {
+				keptOther = true
+				continue
+			}
+			var out OutputID
+			if _, err := hex.Decode(out[:], []byte(name)); err != nil || !idMatchesShard(out[0], sh.Name()) {
+				keptOther = true
+				continue
+			}
+			full := filepath.Join(subdir, name)
+			fi, err := os.Lstat(full)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					keptOther = true
+					record(err)
+				}
+				continue
+			}
+			if !fi.Mode().IsRegular() {
+				keptOther = true
+				continue
+			}
+			if err := remove(full); err != nil {
+				keptOther = true
+				record(err)
+			} else {
+				removedAny = true
+			}
+		}
+		if removedAny && !keptOther {
+			removeDirIfEmpty(subdir)
+			removedAnyShard = true
+		} else {
+			keptTop = true
+		}
+	}
+	if removedAnyShard && !keptTop {
+		removeDirIfEmpty(reuseRoot)
+	}
+	return firstErr
 }
 
 func (c *DiskCache) reuseMarkerPath(out OutputID) string {

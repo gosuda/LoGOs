@@ -527,3 +527,68 @@ func TestScanDiskCacheExecutableDirLayoutValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestScanDiskCacheMisplacedShardEntries(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var actionID ActionID
+	actionID[0] = 0x10
+	actionID[HashSize-1] = 0x01
+
+	var targetOut OutputID
+	targetOut[0] = 0x01
+	targetOut[HashSize-1] = 0x02
+
+	if err := c.putIndexEntry(actionID, targetOut, 16, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Place the output payload in the wrong shard ("00" instead of "01").
+	wrongOutPath := filepath.Join(dir, "00", fmt.Sprintf("%x-d", targetOut))
+	wrongOutData := []byte("misplaced-output")
+	if err := os.WriteFile(wrongOutPath, wrongOutData, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also place an action-shaped file in the wrong shard ("00" instead of "02").
+	var wrongActionID ActionID
+	wrongActionID[0] = 0x02
+	wrongActionID[HashSize-1] = 0x03
+	wrongActionPath := filepath.Join(dir, "00", fmt.Sprintf("%x-a", wrongActionID))
+	if err := os.WriteFile(wrongActionPath, []byte("bad"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	full, err := ScanDiskCache(dir, ScanOptions{})
+	if err != nil {
+		t.Fatalf("ScanDiskCache full: %v", err)
+	}
+	if !full.Complete {
+		t.Fatalf("expected Complete=true, got errors=%v", full.ScanErrors)
+	}
+	if full.MissingTargets != 1 {
+		t.Fatalf("MissingTargets = %d, want 1 (misplaced output must not count as present)", full.MissingTargets)
+	}
+	if full.MisplacedEntries != 2 {
+		t.Fatalf("MisplacedEntries = %d, want 2", full.MisplacedEntries)
+	}
+	if full.Payloads.Files != 0 || full.Actions.Files != 1 {
+		t.Fatalf("Payloads.Files=%d Actions.Files=%d, want 0 / 1", full.Payloads.Files, full.Actions.Files)
+	}
+	if full.Unclassified.Files != 2 {
+		t.Fatalf("Unclassified.Files = %d, want 2", full.Unclassified.Files)
+	}
+
+	managed, err := ScanDiskCache(dir, ScanOptions{ManagedOnly: true})
+	if err != nil {
+		t.Fatalf("ScanDiskCache ManagedOnly: %v", err)
+	}
+	if managed.MissingTargets != 1 || managed.MisplacedEntries != 2 || managed.Payloads.Files != 0 {
+		t.Fatalf("ManagedOnly = MissingTargets:%d Misplaced:%d Payloads:%d, want 1 / 2 / 0",
+			managed.MissingTargets, managed.MisplacedEntries, managed.Payloads.Files)
+	}
+}

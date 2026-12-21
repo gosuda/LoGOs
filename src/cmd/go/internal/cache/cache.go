@@ -216,6 +216,13 @@ type Entry struct {
 
 // get is Get but does not respect verify mode, so that Put can use it.
 func (c *DiskCache) get(id ActionID) (Entry, error) {
+	unlock := c.acquirePutLock()
+	defer unlock()
+	return c.getLocked(id)
+}
+
+// getLocked performs an action lookup while the caller holds acquirePutLock.
+func (c *DiskCache) getLocked(id ActionID) (Entry, error) {
 	missing := func(reason error) (Entry, error) {
 		return Entry{}, &entryNotFoundError{Err: reason}
 	}
@@ -242,8 +249,13 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	}
 
 	c.markUsed(name)
-	if !verify && c.evict.enabled.Load() {
-		c.markOutputReused(ent.OutputID)
+	if !verify {
+		// Refresh the target output before releasing the shared lookup lock so
+		// a concurrent Evict sweep cannot remove an admitted hit's payload.
+		c.markUsed(c.fileName(ent.OutputID, "d"))
+		if c.evict.enabled.Load() {
+			c.markOutputReused(ent.OutputID)
+		}
 	}
 
 	return ent, nil
@@ -495,7 +507,7 @@ func (c *DiskCache) putIndexEntry(id ActionID, out OutputID, size int64, allowVe
 	// in some cases but the check is also useful for shaking out real bugs.
 	entry := fmt.Sprintf("v1 %x %x %20d %20d\n", id, out, size, time.Now().UnixNano())
 	if verify && allowVerify {
-		old, err := c.get(id)
+		old, err := c.getLocked(id)
 		if err == nil && (old.OutputID != out || old.Size != size) {
 			// panic to show stack trace, so we can see what code is generating this cache entry.
 			msg := fmt.Sprintf("go: internal cache error: cache verify failed: id=%x changed:<<<\n%s\n>>>\nold: %x %d\nnew: %x %d", id, reverseHash(id), out, size, old.OutputID, old.Size)
@@ -669,15 +681,27 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		}
 		if matched {
 			now := c.now()
-			if err := os.Chtimes(name, now, now); err == nil {
+			missing, err := refreshOutputTime(name, now)
+			if err != nil {
+				return err
+			}
+			if !missing {
 				if executableName != "" {
-					if err := os.Chtimes(c.fileName(out, "d"), now, now); err != nil {
-						return err
+					dir := c.fileName(out, "d")
+					dirMissing, dirErr := refreshOutputTime(dir, now)
+					if dirErr != nil {
+						return dirErr
+					}
+					if dirMissing {
+						if mkErr := os.Mkdir(dir, 0o777); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
+							return mkErr
+						}
+						missing = true
 					}
 				}
-				return nil
-			} else if !errors.Is(err, os.ErrNotExist) {
-				return err
+				if !missing {
+					return nil
+				}
 			}
 		}
 		// Hash did not match or output disappeared underfoot. Fall through and rewrite file.
@@ -704,12 +728,20 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// Only one possible zero-length file, so contents are OK too.
 		// Early return here makes sure there's a "last byte" for code below.
 		now := c.now()
-		if err := os.Chtimes(name, now, now); err != nil {
+		missing, err := refreshOutputTime(name, now)
+		if err != nil {
 			return err
 		}
+		if missing {
+			return os.ErrNotExist
+		}
 		if executableName != "" {
-			if err := os.Chtimes(c.fileName(out, "d"), now, now); err != nil {
-				return err
+			dirMissing, dirErr := refreshOutputTime(c.fileName(out, "d"), now)
+			if dirErr != nil {
+				return dirErr
+			}
+			if dirMissing {
+				return os.ErrNotExist
 			}
 		}
 		return nil
@@ -758,7 +790,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		os.Remove(name)
 		return err
 	}
-	os.Chtimes(name, c.now(), c.now()) // mainly for tests
+	chtimesFunc(name, c.now(), c.now()) // mainly for tests
 
 	return nil
 }

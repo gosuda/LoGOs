@@ -74,9 +74,9 @@ func (u *UsageCounts) sub(logical, allocated int64) {
 //
 // Each stored file is counted once. Managed bytes (Actions, Payloads,
 // Executables) are kept separate from Protected (a subset of Managed) and
-// Unmanaged (Fuzz, Unclassified). MissingTargets, UnreferencedPayloads, and
-// IncompleteEntries are snapshot observations only and must not be treated as
-// proof of safe deletion without fresh checks.
+// Unmanaged (Fuzz, Unclassified). MissingTargets, UnreferencedPayloads,
+// MisplacedEntries, and IncompleteEntries are snapshot observations only and
+// must not be treated as proof of safe deletion without fresh checks.
 type DiskUsageSnapshot struct {
 	Root       string
 	ScannedAt  time.Time
@@ -97,6 +97,7 @@ type DiskUsageSnapshot struct {
 	HardLinksDeduplicated int64
 	MissingTargets        int64
 	UnreferencedPayloads  int64
+	MisplacedEntries      int64
 	IncompleteEntries     int64
 }
 
@@ -368,7 +369,13 @@ func parseActionEntryBytes(entry []byte, expectedID ActionID) (Entry, error) {
 	return Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, nil
 }
 
+func idMatchesShard(firstByte byte, shardName string) bool {
+	const hexDigits = "0123456789abcdef"
+	return len(shardName) == 2 && shardName[0] == hexDigits[firstByte>>4] && shardName[1] == hexDigits[firstByte&0x0f]
+}
+
 func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIdentity]fileSeenState, referencedOutputs map[OutputID]int64, presentOutputs map[OutputID]struct{}, opts ScanOptions, idx *evictScanIndex) {
+	shardName := filepath.Base(subdir)
 	entries, err := os.ReadDir(subdir)
 	if err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
@@ -376,7 +383,6 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 		}
 		return
 	}
-
 	for _, de := range entries {
 		name := de.Name()
 		full := filepath.Join(subdir, name)
@@ -393,42 +399,48 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 		}
 
 		if id, ok := parseActionIDName(name); ok && info.Mode().IsRegular() {
-			fileID, allocated, allocSupported, protected := addUniqueFile(snap, seenFiles, &snap.Actions, true, full, info, opts.IsProtected, idx)
-			ent, err := readActionEntryReadOnly(full, id)
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
+			if !idMatchesShard(id[0], shardName) {
+				snap.MisplacedEntries++
+			} else {
+				fileID, allocated, allocSupported, protected := addUniqueFile(snap, seenFiles, &snap.Actions, true, full, info, opts.IsProtected, idx)
+				ent, err := readActionEntryReadOnly(full, id)
+				if err != nil {
+					if errors.Is(err, os.ErrNotExist) {
+						continue
+					}
+					if errors.Is(err, errMalformedActionEntry) {
+						snap.IncompleteEntries++
+						if idx != nil {
+							idx.malformedActions++
+						}
+					} else {
+						snap.recordError(full, err)
+					}
 					continue
 				}
-				if errors.Is(err, errMalformedActionEntry) {
-					snap.IncompleteEntries++
-					if idx != nil {
-						idx.malformedActions++
-					}
-				} else {
-					snap.recordError(full, err)
+				referencedOutputs[ent.OutputID]++
+				if idx != nil {
+					idx.recordAction(evictActionEntry{
+						id:             id,
+						path:           full,
+						outputID:       ent.OutputID,
+						size:           ent.Size,
+						entryTime:      ent.Time,
+						modTime:        info.ModTime(),
+						fileID:         fileID,
+						allocated:      allocated,
+						allocSupported: allocSupported,
+						protected:      protected,
+					})
 				}
 				continue
 			}
-			referencedOutputs[ent.OutputID]++
-			if idx != nil {
-				idx.recordAction(evictActionEntry{
-					id:             id,
-					path:           full,
-					outputID:       ent.OutputID,
-					size:           ent.Size,
-					entryTime:      ent.Time,
-					modTime:        info.ModTime(),
-					fileID:         fileID,
-					allocated:      allocated,
-					allocSupported: allocSupported,
-					protected:      protected,
-				})
-			}
-			continue
 		}
 
-		if outID, ok := parseOutputIDName(name); ok {
-			if info.IsDir() {
+		if outID, ok := parseOutputIDName(name); ok && (info.IsDir() || info.Mode().IsRegular()) {
+			if !idMatchesShard(outID[0], shardName) {
+				snap.MisplacedEntries++
+			} else if info.IsDir() {
 				presentOutputs[outID] = struct{}{}
 				var innerFiles []evictExecFile
 				var dirProtected bool
@@ -463,8 +475,7 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 					})
 				}
 				continue
-			}
-			if info.Mode().IsRegular() {
+			} else if info.Mode().IsRegular() {
 				presentOutputs[outID] = struct{}{}
 				fileID, allocated, allocSupported, protected := addUniqueFile(snap, seenFiles, &snap.Payloads, true, full, info, opts.IsProtected, idx)
 				if idx != nil {
