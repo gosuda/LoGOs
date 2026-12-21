@@ -116,6 +116,7 @@ func TestBootstrapCommandSelection(t *testing.T) {
 		{"cross", true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", "")
 			stage3, host, target := bootstrapInstallArgs(tt.cross)
 			check(t, "stage3", stage3, toolchainSet, true)
 			check(t, "host", host, toolsSet, false)
