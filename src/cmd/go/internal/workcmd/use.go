@@ -13,13 +13,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"cmd/go/internal/base"
-	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/gover"
-	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modload"
 	"cmd/go/internal/str"
 	"cmd/go/internal/toolchain"
@@ -86,18 +83,9 @@ func runUse(ctx context.Context, cmd *base.Command, args []string) {
 func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.WorkFile, args []string) {
 	workDir := filepath.Dir(gowork) // absolute, since gowork itself is absolute
 
-	memberRoot := func(dir string) (string, error) {
-		if cfg.Logos {
-			return settings.WorkspaceMemberRoot(workDir, dir)
-		}
-		if filepath.IsAbs(dir) {
-			return filepath.Clean(dir), nil
-		}
-		return filepath.Join(workDir, dir), nil
-	}
 	haveDirs := make(map[string][]string) // absolute → original(s)
 	for _, use := range wf.Use {
-		abs, err := memberRoot(use.Path)
+		abs, err := useMemberRoot(workDir, use.Path)
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			base.Fatalf("go: resolving workspace member %s: %v", use.Path, err)
 		}
@@ -140,23 +128,10 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	}
 
 	for _, useDir := range args {
-		walkDir := useDir
-		if cfg.Logos && filepath.Separator != '\\' && strings.Contains(useDir, "..") {
-			root, redirected, err := settings.RedirectedRoot(base.Cwd(), useDir)
-			if err != nil {
-				sw.Error(err)
-				continue
-			}
-			if redirected {
-				walkDir = root
-				if filepath.IsAbs(useDir) {
-					useDir = root
-				} else if rel, err := filepath.Rel(base.Cwd(), root); err == nil {
-					useDir = rel
-				} else {
-					useDir = root
-				}
-			}
+		useDir, walkDir, err := logosUseArg(useDir)
+		if err != nil {
+			sw.Error(err)
+			continue
 		}
 		absArg, _ := pathRel(workDir, useDir)
 
@@ -196,17 +171,14 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 				}
 				return nil
 			}
-			if path != walkRoot && d.Name() == "vendor" {
+			dir, skip := useWalkDir(path, d.Name(), walkRoot, walkDir, useDir)
+			if skip {
 				return filepath.SkipDir
 			}
-			if walkDir != useDir {
-				path = filepath.Join(useDir, strings.TrimPrefix(path, walkDir))
-			}
-			lookDir(path)
+			lookDir(dir)
 			return nil
 		})
-		if walkErr != nil && cfg.Logos {
-			sw.Error(walkErr)
+		if logosWalkFailed(sw, walkErr) {
 			continue
 		}
 
@@ -247,7 +219,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		if use.Path == "" { // deleted
 			continue
 		}
-		abs, err := memberRoot(use.Path)
+		abs, err := useMemberRoot(workDir, use.Path)
 		if err != nil {
 			sw.Error(fmt.Errorf("resolving workspace member %s: %w", use.Path, err))
 			continue
@@ -258,9 +230,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 			continue
 		}
 		goV = gover.Max(goV, gover.FromGoMod(mf))
-		if cfg.Logos && use.ModulePath == "" && mf.Module != nil {
-			use.ModulePath = mf.Module.Mod.Path
-		}
+		logosRecordModulePath(use, mf)
 	}
 	sw.Switch(ctx)
 	base.ExitIfErrors()

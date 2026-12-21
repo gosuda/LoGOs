@@ -24,6 +24,15 @@ grep '\./a$' ../go.work
 grep '\./b$' ../go.work
 ! grep 'vendor/c' ../go.work
 
+# Plain go also walks an explicitly named vendor root, skips only its vendor
+# descendants, and keeps the live member already listed under the root.
+cd ../../../pvroot
+go work use -r vendor
+grep '\./vendor/a$' go.work
+grep '\./vendor/b$' go.work
+! grep 'vendor/vendor/c' go.work
+cd ../vroot/vendor/a
+
 # A parent wildcard names the root explicitly even inside a hidden module,
 # and mixed separators are normalized before the directory is resolved.
 env GOWORK=off
@@ -44,6 +53,48 @@ env GO111MODULE=off
 logos list ../pkg
 stdout 'gpoff/pkg$'
 env GO111MODULE=
+cd $WORK/gopath/src/caller
+
+# A parent wildcard is anchored at the invoking directory. From a member
+# directly under the workspace root, from a nested member, and from an
+# outside sibling member, ../ and ./../ name the workspace root, and the
+# union keeps only the members below it, never the sibling wsx whose name
+# merely extends ws.
+env GOWORK=$WORK/gopath/src/ws/go.work
+cd $WORK/gopath/src/ws/a
+logos list ../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+cd ../b/inner
+logos list ../../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+cd ../../../wsx
+logos list ../ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+env GOWORK=
 cd $WORK/gopath/src/caller
 
 # Plain Go cleans link/.. lexically. LoGOs must compile the physical member
@@ -138,11 +189,58 @@ cp cleanup.work go.work
 [!GOOS:windows] stderr 'resolving directory'
 [!GOOS:windows] ! stderr 'missing directory'
 
+-- pvroot/go.work --
+go 1.23
+
+use ./vendor/b
+-- pvroot/vendor/a/go.mod --
+module example.com/pva
+
+go 1.23
+-- pvroot/vendor/b/go.mod --
+module example.com/pvb
+
+go 1.23
+-- pvroot/vendor/vendor/c/go.mod --
+module example.com/pvc
+
+go 1.23
 -- vroot/vendor/go.work --
 go 1.23
 
 use ./a
 use ./b
+-- ws/go.work --
+go 1.23
+
+use ./a
+use ./b
+use ./b/inner
+use ../wsx
+-- ws/a/go.mod --
+module example.com/wsa
+
+go 1.23
+-- ws/a/a.go --
+package wsa
+-- ws/b/go.mod --
+module example.com/wsb
+
+go 1.23
+-- ws/b/b.go --
+package wsb
+-- ws/b/inner/go.mod --
+module example.com/wsinner
+
+go 1.23
+-- ws/b/inner/inner.go --
+package wsinner
+-- wsx/go.mod --
+module example.com/wsx
+
+go 1.23
+-- wsx/x.go --
+package wsx
 -- vroot/vendor/a/go.mod --
 module example.com/va
 

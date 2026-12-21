@@ -920,25 +920,26 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 }
 
 // MemberPatternRest roots the fixed part pre of a workspace-root ...
-// pattern in the member with the given root, workDir naming the workspace
-// root. A relative pre names a subtree of every member; an absolute or
-// ..-prefixed pre names one filesystem subtree, which the member keeps
-// only when they overlap.
-func MemberPatternRest(workDir, root, pre string) (string, bool) {
-	if pre == "" || pre == "." || strings.HasPrefix(pre, "./") {
-		rel := strings.TrimPrefix(pre, "./")
-		if rel == "." {
-			rel = ""
+// pattern in the member with the given root, patternDir naming the
+// absolute directory part of pre as resolved from the invoking directory,
+// which is the workspace root. A pre whose directory part is the invoking
+// directory names the same subtree of every member. Any other pre, such as
+// ../ from a member directly under the root, ./../ from the same place, or
+// an absolute path, names the one physical subtree below patternDir, which
+// the member keeps only when they overlap.
+func MemberPatternRest(patternDir, root, pre string) (string, bool) {
+	dir, elem := path.Split(pre)
+	if dir == "" || (!filepath.IsAbs(filepath.FromSlash(pre)) && path.Clean(dir) == ".") {
+		if elem == "." {
+			elem = ""
 		}
-		return rel, true
+		return elem, true
 	}
-	var dir string
-	if filepath.IsAbs(filepath.FromSlash(pre)) {
-		dir = filepath.ToSlash(filepath.Clean(filepath.FromSlash(pre)))
-	} else {
-		dir = filepath.ToSlash(filepath.Join(workDir, filepath.FromSlash(pre)))
+	target := path.Join(filepath.ToSlash(patternDir), elem)
+	if elem == "" && !strings.HasSuffix(target, "/") {
+		target += "/"
 	}
-	return WorkspaceMemberRest(dir, filepath.ToSlash(filepath.Clean(root)))
+	return WorkspaceMemberRest(target, filepath.ToSlash(filepath.Clean(root)))
 }
 
 // WorkspaceMemberRest roots the fixed part dir of a workspace-root ...
