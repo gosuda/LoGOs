@@ -39,13 +39,8 @@ func logosReadonlyBase(T Type) (base Type, descendants bool, readonly bool) {
 	return T, false, false
 }
 
-func logosElementsAreCopies(container Type) bool {
-	c := logosAsConstView(container)
-	return c != nil && c.ConstMap
-}
-
 func logosReadonlyProject(container, projected Type, throughReference bool) Type {
-	if logosElementsAreCopies(container) {
+	if c := logosAsConstView(container); c != nil && c.ConstMap {
 		return projected
 	}
 	_, descendants, readonly := logosReadonlyBase(container)

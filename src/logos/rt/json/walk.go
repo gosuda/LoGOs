@@ -500,30 +500,30 @@ func appendHonored(buf []byte, rv reflect.Value) ([]byte, error) {
 	return appendMarshaled(buf, addrWalkInterface(rv))
 }
 
-func addrWalkInterface(rv reflect.Value) any {
+func walkMethodTarget(rv reflect.Value) (useAddr, ok bool) {
 	t := rv.Type()
 	for _, iface := range walkMethodTypes {
 		if t.Implements(iface) {
-			return rv.Interface()
+			return false, true
 		}
 		if t.Kind() != reflect.Pointer && rv.CanAddr() && reflect.PointerTo(t).Implements(iface) {
-			return rv.Addr().Interface()
+			return true, true
 		}
+	}
+	return false, false
+}
+
+func addrWalkInterface(rv reflect.Value) any {
+	useAddr, _ := walkMethodTarget(rv)
+	if useAddr {
+		return rv.Addr().Interface()
 	}
 	return rv.Interface()
 }
 
 func hasJSONMethod(rv reflect.Value) bool {
-	t := rv.Type()
-	for _, iface := range walkMethodTypes {
-		if t.Implements(iface) {
-			return true
-		}
-		if t.Kind() != reflect.Pointer && rv.CanAddr() && reflect.PointerTo(t).Implements(iface) {
-			return true
-		}
-	}
-	return false
+	_, ok := walkMethodTarget(rv)
+	return ok
 }
 
 func sliceElemHasJSONMethod(elem reflect.Type) bool {

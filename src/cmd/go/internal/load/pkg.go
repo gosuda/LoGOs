@@ -241,6 +241,7 @@ type PackageInternal struct {
 	OrigImportPath    string              // original import path before adding '_test' suffix
 	PGOProfile        string              // path to PGO profile
 	ForMain           string              // the main package if this package is built specifically for it
+	VetPGOOrigin      *Package            // original of a test dependency split solely for an explicit vet/fix profile
 
 	Asmflags   []string // -asmflags for this package
 	Gcflags    []string // -gcflags for this package
@@ -1945,7 +1946,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 	// Build augmented import list to add implicit dependencies.
 	// Be careful not to add imports twice, just to avoid confusion.
 	importPaths := p.Imports
-	addedLogosRT := false
+	canPruneLogosRT := false
 	addImport := func(path string, forCompiler bool) {
 		for _, p := range importPaths {
 			if path == p {
@@ -1982,7 +1983,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		if needsLogosRT(p) {
 			n := len(importPaths)
 			addImport("logos/rt", true)
-			addedLogosRT = len(importPaths) > n && !p.IsLogos()
+			canPruneLogosRT = len(importPaths) > n && !p.IsLogos()
 		}
 
 		// Fixed-array SIMD lowers through simd/archsimd when
@@ -2146,8 +2147,8 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		}
 	}
 	p.Internal.Imports = imports
-	if addedLogosRT {
-		pruneRedundantLogosRT(p)
+	if EmitsWasmLoader(p) {
+		pruneRedundantLogosRT(p, canPruneLogosRT)
 	}
 	addLogosRTForGoImporter(ld, ctx, opts, p)
 	checkLogosConfig(ld, p)
