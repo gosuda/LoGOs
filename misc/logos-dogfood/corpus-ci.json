@@ -477,7 +477,7 @@
     "module": "example.com/logos-dogfood/semantics",
     "upstream": "local",
     "revision": "",
-    "sum": "h1:5bxcmSfapVVogS3lzaRg8TvRIYv9reGXamM+Bau4Hic=",
+    "sum": "h1:8MobuibNaKAC8gIzdW0SEuIdDzcB8LdejpB4Po/1qc4=",
     "cohort": "stress",
     "backend": "go-only",
     "cgo": 0,
