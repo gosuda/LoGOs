@@ -91,6 +91,18 @@ stderr -count=1 'unauthorized_reflect.*reaches ''reflect\.ValueOf'''
 cp stderr stream
 exec $WORK/decode$GOEXE deny capabilities::unauthorized_reflect example.com/provider/look reflect.TypeOf reflect.ValueOf
 
+# The linker stops after 21 denials. Its final unpositioned error is a separate record.
+exec $WORK/decode$GOEXE generate
+! logos build -o $WORK/many$GOEXE ./many
+! stdout .
+stderr -count=21 'ERROR \[capabilities::unauthorized_reflect\]: .*reaches ''reflect\.TypeOf'''
+stderr -count=1 'link(\.exe)?: too many errors\r?$'
+! stderr '"schema_version"'
+! logos build --json-diagnostics -o $WORK/many$GOEXE ./many
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny capabilities::unauthorized_reflect many
+
 # Keep the same cache and output. Replay warnings across both mode transitions.
 cp warn.toml logos.toml
 logos lint --json-diagnostics ./linted
@@ -179,11 +191,42 @@ func (d diagnostic) matches(severity, rule, source string) bool {
 	file := filepath.Base(*d.File)
 	line, col, offset := *d.Span["start_line"], *d.Span["start_col"], *d.Span["byte_offset"]
 	switch rule {
+	case "":
+		if source == "" {
+			return *d.File == "" && d.Message == "too many errors" && d.Note == "" &&
+				len(d.Fixes) == 0 && *d.Origin.Expr == "" && *d.Origin.Line == 0 && *d.Origin.Type == ""
+		}
 	case "capabilities::unauthorized_unsafe":
 		return file == "read.go" && strings.Contains(d.Message, source) && strings.Contains(d.Note, "example.com/stream/reader")
 	case "capabilities::unauthorized_reflect":
-		return strings.Contains(d.Message, source) && strings.Contains(d.Note, source) &&
-			(file == "inspect.go" || file == "look.go") && line > 0
+		caller := "inspect.go"
+		if source != "example.com/provider/look" {
+			caller = "main.go"
+		}
+		dep := filepath.Base(source) + ".go"
+		heading, trace, ok := strings.Cut(d.Note, "\n")
+		if !ok || heading != "ERROR [capabilities::unauthorized_reflect]: "+d.Message ||
+			!strings.Contains(d.Message, source) || (file != caller && file != dep) || line == 0 {
+			return false
+		}
+		_, chain, ok := strings.Cut(trace, "Reachability Call Chain (cmd/link deadcode audit):")
+		if !ok {
+			return false
+		}
+		_, frame, ok := strings.Cut(chain, source+".Both()")
+		if !ok {
+			return false
+		}
+		_, tail, ok := strings.Cut(frame, dep+":")
+		if !ok {
+			return false
+		}
+		_, help, ok := strings.Cut(tail, `Remove the dependency or explicitly authorize "`)
+		if !ok {
+			return false
+		}
+		target, _, ok := strings.Cut(help, `" under 'reflect_allowlist' in logos.toml.`)
+		return ok && target != "" && !strings.ContainsAny(target, "\"\n")
 	case "capabilities::unauthorized_exec":
 		// Locate the first source frame, not the dependency named in the help text.
 		client, spawn := strings.Index(d.Note, "client.go:"), strings.Index(d.Note, "spawn.go:")
@@ -210,8 +253,43 @@ func (d diagnostic) matches(severity, rule, source string) bool {
 	return true
 }
 
+func leaves() []string {
+	names := make([]string, 24)
+	for i := range names {
+		names[i] = "leaf" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+	}
+	return names
+}
+
+func generate() {
+	write := func(dir, file, text string) {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var imports, calls strings.Builder
+	for _, name := range leaves() {
+		write(filepath.Join("..", "provider", name), name+".go", "package "+name+`
+import "reflect"
+var Type reflect.Type
+//go:noinline
+func Both(x any) { Type = reflect.TypeOf(x) }
+`)
+		imports.WriteString("import \"example.com/provider/" + name + "\"\n")
+		calls.WriteString(name + ".Both(17)\n")
+	}
+	write("many", "main.go", "package main\n"+imports.String()+"func main() {\n"+calls.String()+"}\n")
+}
+
 func main() {
 	log.SetFlags(0)
+	if os.Args[1] == "generate" {
+		generate()
+		return
+	}
 	data, err := os.ReadFile("stream")
 	if err != nil {
 		log.Fatal(err)
@@ -228,7 +306,13 @@ func main() {
 		rule = ""
 	}
 	lines := bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
-	if want := max(1, len(markers)); len(lines) != want {
+	want := max(1, len(markers))
+	var providers []string
+	if source == "many" {
+		want = 22
+		providers = leaves()
+	}
+	if len(lines) != want {
 		log.Fatalf("%s: want %d stderr records, got %d:\n%s", source, want, len(lines), data)
 	}
 	for i, line := range lines {
@@ -236,8 +320,23 @@ func main() {
 		if err := json.Unmarshal(line, &d, json.RejectUnknownMembers(true)); err != nil {
 			log.Fatalf("stderr line %d: %v: %s", i+1, err, line)
 		}
-		if !d.matches(severity, rule, source) {
-			log.Fatalf("stderr line %d: want %s %q from %s, got %s", i+1, severity, rule, source, line)
+		expectedRule, expectedSource := rule, source
+		if source == "many" {
+			if i == want-1 {
+				expectedRule, expectedSource = "", ""
+			} else {
+				j := slices.IndexFunc(providers, func(name string) bool {
+					return strings.Contains(d.Message, "example.com/provider/"+name)
+				})
+				if j < 0 || !strings.Contains(d.Message, "reaches 'reflect.TypeOf'") {
+					log.Fatalf("unexpected or duplicate provider denial: %s", line)
+				}
+				expectedSource = "example.com/provider/" + providers[j]
+				providers = slices.Delete(providers, j, j+1)
+			}
+		}
+		if !d.matches(severity, expectedRule, expectedSource) {
+			log.Fatalf("stderr line %d: want %s %q from %s, got %s", i+1, severity, expectedRule, expectedSource, line)
 		}
 		if len(markers) != 0 {
 			j := slices.IndexFunc(markers, func(s string) bool { return strings.Contains(d.Message, s) })
