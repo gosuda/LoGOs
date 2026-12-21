@@ -28,6 +28,15 @@ stdout -count=1 'group_child_stalled'
 stdout '^ok '
 stdout '\[conc::group_child_stalled\]'
 
+# Trimmed paths still identify the blocked child and its spawn separately.
+env GOFLAGS=-trimpath
+! logos conc run -stall 200ms ./ignores
+stdout '^example.com/jobs/ignores/main\.lgo:15: \[conc::group_child_stalled\]'
+stdout '^\texample.com/jobs/ignores/main\.lgo:15: the child is here now, in the state: sleep$'
+stdout '^\texample.com/jobs/ignores/main\.lgo:22: the group started this child here$'
+stdout -count=1 'group_child_stalled'
+env GOFLAGS=
+
 # A child that another child started is watched in the same way.
 ! logos conc run -stall 200ms ./nested
 stdout '^jobs done: first job failed$'
