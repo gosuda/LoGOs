@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -53,13 +55,39 @@ func (c *DiskCache) LastUsageSnapshot() (DiskUsageSnapshot, bool) {
 
 func (c *DiskCache) reportUsage(now, cutoff time.Time) {
 	s, err := c.ScanUsage(ScanOptions{
-		Now: func() time.Time { return now },
-		IsProtected: func(_ string, info fs.FileInfo) bool {
-			return !info.ModTime().Before(cutoff)
-		},
+		Now:         func() time.Time { return now },
+		IsProtected: c.survivesTrim(cutoff),
 	})
 	fmt.Fprintf(os.Stderr, "cache usage: complete=%t actions=%+v payloads=%+v executables=%+v fuzz=%+v unclassified=%+v managed=%+v protected=%+v unmanaged=%+v missingTargets=%d unreferencedPayloads=%d incompleteEntries=%d symlinksSkipped=%d hardLinksDeduplicated=%d scanErrors=%d\n",
 		err == nil && s.Complete, s.Actions, s.Payloads, s.Executables, s.Fuzz, s.Unclassified,
 		s.Managed, s.Protected, s.Unmanaged, s.MissingTargets, s.UnreferencedPayloads,
 		s.IncompleteEntries, s.SymlinksSkipped, s.HardLinksDeduplicated, len(s.ScanErrors))
+}
+
+// survivesTrim reports whether Trim with cutoff keeps the entry holding a file.
+// Trim and OutputFile age an executable by its -d directory, not its contents.
+func (c *DiskCache) survivesTrim(cutoff time.Time) func(string, fs.FileInfo) bool {
+	return func(path string, info fs.FileInfo) bool {
+		if entry, ok := c.executableEntry(path); ok {
+			var err error
+			if info, err = os.Lstat(entry); err != nil {
+				return false
+			}
+		}
+		return !info.ModTime().Before(cutoff)
+	}
+}
+
+func (c *DiskCache) executableEntry(path string) (string, bool) {
+	rel, err := filepath.Rel(c.dir, path)
+	if err != nil {
+		return "", false
+	}
+	sep := string(filepath.Separator)
+	shard, rest, _ := strings.Cut(rel, sep)
+	name, _, inside := strings.Cut(rest, sep)
+	if !inside || !strings.HasSuffix(name, "-d") {
+		return "", false
+	}
+	return filepath.Join(c.dir, shard, name), true
 }

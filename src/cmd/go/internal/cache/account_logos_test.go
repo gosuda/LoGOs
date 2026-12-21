@@ -230,3 +230,78 @@ func TestScanDiskCacheMalformedExecutable(t *testing.T) {
 		})
 	}
 }
+
+func TestScanDiskCacheProtectionMatchesTrimForExecutables(t *testing.T) {
+	previous := DebugTest
+	defer func() { DebugTest = previous }()
+	DebugTest = true
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(1700000000, 0)
+	c.now = func() time.Time { return start }
+	put := func(id int, data string) (OutputID, string, string) {
+		t.Helper()
+		out, _, err := c.PutExecutable(dummyID(id), "tool", strings.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := c.fileName(out, "d")
+		return out, dir, filepath.Join(dir, "tool")
+	}
+	usedOut, usedDir, usedTool := put(1, "executable reused after five days")
+	_, staleDir, staleTool := put(2, "stale")
+	old := start.Add(-10 * 24 * time.Hour)
+	for path, mtime := range map[string]time.Time{usedTool: old, staleTool: start} {
+		if err := os.Chtimes(path, mtime, mtime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, path := range []string{usedDir, staleDir} {
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := c.OutputFile(usedOut); got != usedTool {
+		t.Fatalf("OutputFile = %q, want %q", got, usedTool)
+	}
+	mtime := func(path string) time.Time {
+		t.Helper()
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.ModTime()
+	}
+	if !mtime(usedDir).Equal(start) || !mtime(usedTool).Equal(old) || !mtime(staleDir).Equal(old) || !mtime(staleTool).Equal(start) {
+		t.Fatal("fixture needs a refreshed directory holding an old file and an old directory holding a fresh file")
+	}
+
+	cutoff := start.Add(-trimLimit - mtimeInterval)
+	c.reportUsage(start, cutoff)
+	before, ok := c.LastUsageSnapshot()
+	if !ok || !before.Complete || before.Executables.Files != 2 {
+		t.Fatalf("debug report before Trim = %+v (published=%t), want both executables", before, ok)
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(usedTool); err != nil {
+		t.Fatalf("Trim removed the executable refreshed by OutputFile: %v", err)
+	}
+	if _, err := os.Lstat(staleDir); !os.IsNotExist(err) {
+		t.Fatalf("Trim kept the old executable entry holding a fresh file: %v", err)
+	}
+	after, err := ScanDiskCache(c.dir, ScanOptions{})
+	if err != nil || !after.Complete || after.Executables.Files != 1 {
+		t.Fatalf("scan after Trim = %+v, %v", after, err)
+	}
+	if before.Protected != after.Managed {
+		t.Errorf("Protected before Trim = %+v, want the managed files Trim kept: %+v", before.Protected, after.Managed)
+	}
+	report, ok := c.LastUsageSnapshot()
+	if !ok || !report.Complete || report.Protected != report.Managed || report.Managed != after.Managed {
+		t.Errorf("debug Trim report = %+v (published=%t), want every surviving managed file protected: %+v", report, ok, after.Managed)
+	}
+}
