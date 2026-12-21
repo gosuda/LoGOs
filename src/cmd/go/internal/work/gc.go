@@ -11,12 +11,10 @@ import (
 	"internal/platform"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
-	"time"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -53,111 +51,6 @@ func pkgPath(a *Action) string {
 		ppath = "main"
 	}
 	return ppath
-}
-
-var openExportPipe func(string) (*os.File, *os.File, error)
-
-func (b *Builder) watchExport(a *Action, path string) func() {
-	r, w, err := openExportPipe(a.Objdir + "export.fifo")
-	if err != nil {
-		return nil
-	}
-	done := make(chan struct{})
-	buildID := a.buildID
-	go func() {
-		defer close(done)
-		var signal [1]byte
-		if _, err := io.ReadFull(r, signal[:]); err != nil || signal[0] != '\n' {
-			return
-		}
-		id, ok := readArchiveExportID(path)
-		if !ok {
-			return
-		}
-		b.exec.Lock()
-		if a.early.ctx.Err() == nil {
-			if view := a.early.view; view != nil && view.built == "" {
-				view.buildID = buildID
-				b.releaseExport(view, path, id, nil)
-			}
-		}
-		b.exec.Unlock()
-	}()
-	return func() {
-		w.Write([]byte{0})
-		w.Close()
-		<-done
-		r.Close()
-		os.Remove(r.Name())
-	}
-}
-
-func (sh *Shell) runEarlyCompiler(a *Action, args []any) ([]byte, error) {
-	argv := str.StringList(args...)
-	for _, arg := range argv {
-		if strings.HasPrefix(arg, "@") {
-			return nil, fmt.Errorf("invalid command-line argument %s in command: %s", arg, joinUnambiguously(argv))
-		}
-	}
-	if cfg.BuildX {
-		sh.ShowCmd(base.Cwd(), "%s", joinUnambiguously(str.StringList(cfgChangedEnv, argv)))
-	}
-	cmd := exec.CommandContext(a.early.ctx, argv[0], argv[1:]...)
-	cmd.Dir = base.Cwd()
-	cmd.Env = append(cmd.Environ(), "TOOLEXEC_IMPORTPATH="+a.Package.Desc())
-	cmd.Env = append(cmd.Env, cfgChangedEnv...)
-	cleanup := passLongArgsInResponseFiles(cmd)
-	defer cleanup()
-	start := time.Now()
-	out, err := cmd.CombinedOutput()
-	if a.json != nil {
-		aj := a.json
-		aj.Cmd = append(aj.Cmd, joinUnambiguously(argv))
-		aj.CmdReal += time.Since(start)
-		if ps := cmd.ProcessState; ps != nil {
-			aj.CmdUser += ps.UserTime()
-			aj.CmdSys += ps.SystemTime()
-		}
-	}
-	if err != nil {
-		return out, fmt.Errorf("%s: %w", argv[0], err)
-	}
-	return out, nil
-}
-
-func joinCompilerArchives(archive, export, object string) error {
-	x, err := os.Open(export)
-	if err != nil {
-		return err
-	}
-	defer x.Close()
-	o, err := os.Open(object)
-	if err != nil {
-		return err
-	}
-	defer o.Close()
-	var magic [len(arMagic)]byte
-	if _, err := io.ReadFull(o, magic[:]); err != nil || string(magic[:]) != arMagic {
-		return fmt.Errorf("invalid compiler object archive %s", object)
-	}
-	info, err := o.Stat()
-	if err != nil {
-		return err
-	}
-	size := info.Size() - int64(len(magic))
-	name, n, ok := readArchiveMemberHeader(o, size)
-	if !ok || name != "_go_.o" || n == 0 || arHeaderSize+n+n%2 != size {
-		return fmt.Errorf("invalid compiler object member in %s", object)
-	}
-	dst, err := os.OpenFile(archive, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0666)
-	if err != nil {
-		return err
-	}
-	_, err = io.Copy(dst, io.MultiReader(x, io.NewSectionReader(o, int64(len(magic)), size)))
-	if closeErr := dst.Close(); err == nil {
-		err = closeErr
-	}
-	return err
 }
 
 func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg []byte, symabis string, asmhdr bool, pgoProfile string, gofiles []string) (ofile string, output []byte, err error) {
