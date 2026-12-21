@@ -191,6 +191,37 @@ func (s *store) unitNeed() map[string]bool {
 	return need
 }
 
+// The caller holds st.mu and p.mu, in that order. Tracked documents
+// take precedence over reservations for the same normalized path.
+func (p *Proxy) compilerDocsLocked(yield func(string, *text, int) bool) {
+	for path, doc := range p.st.docs {
+		if !yield(path, doc.text, doc.version) {
+			return
+		}
+	}
+	for path, doc := range p.untrackedGo {
+		if doc == nil || doc.text == nil || !filepath.IsAbs(path) || p.st.docs[path] != nil {
+			continue
+		}
+		if !yield(path, doc.text, doc.version) {
+			return
+		}
+	}
+}
+
+func (p *Proxy) compilerBuffersLocked() (map[string][]byte, map[string]int) {
+	buffers := make(map[string][]byte, len(p.st.docs))
+	versions := make(map[string]int, len(p.st.docs))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.compilerDocsLocked(func(path string, t *text, version int) bool {
+		buffers[path] = t.data
+		versions[path] = version
+		return true
+	})
+	return buffers, versions
+}
+
 func (p *Proxy) ensure(ctx context.Context) {
 	for first := true; ctx.Err() == nil; first = false {
 		select {
@@ -228,24 +259,7 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
-		buffers := make(map[string][]byte, len(p.st.docs))
-		versions := make(map[string]int, len(p.st.docs))
-		for path, doc := range p.st.docs {
-			buffers[path] = doc.text.data
-			versions[path] = doc.version
-		}
-		p.mu.Lock()
-		for path, doc := range p.untrackedGo {
-			if doc == nil || doc.text == nil || !filepath.IsAbs(path) {
-				continue
-			}
-			if _, ok := buffers[path]; ok {
-				continue
-			}
-			buffers[path] = doc.text.data
-			versions[path] = doc.version
-		}
-		p.mu.Unlock()
+		buffers, versions := p.compilerBuffersLocked()
 		p.st.mu.Unlock()
 
 		low, diags, err := p.compile(ctx, dir, buffers)
