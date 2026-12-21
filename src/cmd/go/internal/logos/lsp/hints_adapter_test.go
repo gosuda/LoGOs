@@ -225,6 +225,29 @@ func TestCodeActionsAdapterSkipsBadLines(t *testing.T) {
 	}
 }
 
+func TestCodeActionsAdapterEdits(t *testing.T) {
+	const src = "package p\nfunc name(u *User?) string {\n\tlog()\n\treturn \"𝄞\" + u.Name\n}\n"
+	const diag = `{"schema_version":"1.0","severity":"deny","rule_id":"correctness::nil_deref_unproven","file":"/w/user #1.lgo","message":"possible nil dereference of u","span":{"start_line":4,"start_col":18,"end_line":4,"end_col":24},"autofix_candidates":[{"description":"use a default","replacement":"(u?.Name ?? \"\")"},{"description":"guard u","insert_before_line":3,"replacement":"\tif u == nil { return \"\" }\n"}]}`
+	actions, err := codeActionsAdapter([][]byte{[]byte(diag)}, []byte(src), toJSON(t, span(Position{Line: 3, Character: 15}, 6)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []hints.TextEdit{
+		{Range: hints.Range{Start: hints.Position{Line: 3, Character: 15}, End: hints.Position{Line: 3, Character: 21}}, NewText: `(u?.Name ?? "")`},
+		{Range: hints.Range{Start: hints.Position{Line: 2}, End: hints.Position{Line: 2}}, NewText: "\tif u == nil { return \"\" }\n"},
+	}
+	if len(actions) != len(want) {
+		t.Fatalf("want replacement and insertion, got %+v", actions)
+	}
+	const uri = "file:///w/user%20%231.lgo"
+	for i, action := range actions {
+		changes := action.Edit.Changes
+		if edits := changes[uri]; len(changes) != 1 || len(edits) != 1 || edits[0] != want[i] {
+			t.Errorf("action %d changes = %+v, want %s: %+v", i, changes, uri, want[i])
+		}
+	}
+}
+
 func TestCodeActionsAdapterNoGuidance(t *testing.T) {
 	start, rng := nameSpan(t)
 	good := autofixLine(t, fixDiag{Schema: "1.0", File: "/w/fixes.lgo", Start: start, Len: len("u.Name"), Description: "fix", Replacement: "x"})
