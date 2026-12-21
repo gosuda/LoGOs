@@ -1161,8 +1161,7 @@ func usemethod(n *ir.CallExpr) {
 		base.FatalfAt(dot.Pos(), "usemethod: unexpected dot.Op() %s", dot.Op())
 	}
 
-	if ir.IsConst(targetName, constant.String) {
-		name := constant.StringVal(targetName.Val())
+	if name, ok := staticMethodName(targetName); ok {
 		ir.CurFunc.LSym.AddRel(base.Ctxt, obj.Reloc{
 			Type: objabi.R_USENAMEDMETHOD,
 			Sym:  staticdata.StringSymNoCommon(name),

@@ -11,32 +11,58 @@ import (
 	"testing"
 )
 
+var deadcodeTests = []struct {
+	src      string
+	pos, neg []string // positive and negative patterns
+}{
+	{"reflectcall", nil, []string{"main.T.M"}},
+	{"typedesc", nil, []string{"type:main.T"}},
+	{"ifacemethod", nil, []string{"main.T.M"}},
+	{"ifacemethod2", []string{"main.T.M"}, nil},
+	{"ifacemethod3", []string{"main.S.M"}, nil},
+	{"ifacemethod4", nil, []string{"main.T.M"}},
+	{"ifacemethod5", []string{"main.S.M"}, nil},
+	{"ifacemethod6", []string{"main.S.M"}, []string{"main.S.N"}},
+	{"ifacemethod7", []string{" -> main.S.M"}, []string{"main.S.N"}},
+	{"ifacemethod8", []string{
+		" -> main.S.M",
+		" -> main.S.N",
+		" -> main.branch <ReflectMethod>",
+		" -> main.reassigned <ReflectMethod>",
+		" -> main.alias <ReflectMethod>",
+		" -> main.captured <ReflectMethod>",
+		" -> main.indexed <ReflectMethod>",
+		" -> main.called <ReflectMethod>",
+	}, nil},
+	{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
+	{"globalmap", []string{"main.small", "main.effect"},
+		[]string{"main.large"}},
+	{"reflectindirect", []string{"main.Target.KeepLocal", "main.Target.KeepGlobal", "main.Target.KeepLit", "main.Target.KeepTable"}, []string{"main.Dead.Unused", "main.Target.hidden"}},
+	{"reflectindexed", []string{"main.Target.KeepFirst", "main.Target.KeepSecond", "main.Target.KeepThird"}, []string{"main.Target.hidden"}},
+	{"reflectdirect", []string{"main.Target.Wanted"}, []string{"main.Target.Unrelated"}},
+}
+
+func checkDeadcode(t *testing.T, out []byte, positive, negative []string) {
+	t.Helper()
+	for _, pos := range positive {
+		if !bytes.Contains(out, []byte(pos+"\n")) {
+			t.Errorf("%s should be reachable. Output:\n%s", pos, out)
+		}
+	}
+	for _, neg := range negative {
+		if bytes.Contains(out, []byte(neg+"\n")) {
+			t.Errorf("%s should not be reachable. Output:\n%s", neg, out)
+		}
+	}
+}
+
 func TestDeadcode(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	t.Parallel()
 
 	tmpdir := t.TempDir()
 
-	tests := []struct {
-		src      string
-		pos, neg []string // positive and negative patterns
-	}{
-		{"reflectcall", nil, []string{"main.T.M"}},
-		{"typedesc", nil, []string{"type:main.T"}},
-		{"ifacemethod", nil, []string{"main.T.M"}},
-		{"ifacemethod2", []string{"main.T.M"}, nil},
-		{"ifacemethod3", []string{"main.S.M"}, nil},
-		{"ifacemethod4", nil, []string{"main.T.M"}},
-		{"ifacemethod5", []string{"main.S.M"}, nil},
-		{"ifacemethod6", []string{"main.S.M"}, []string{"main.S.N"}},
-		{"structof_funcof", []string{"main.S.M"}, []string{"main.S.N"}},
-		{"globalmap", []string{"main.small", "main.effect"},
-			[]string{"main.large"}},
-		{"reflectindirect", []string{"main.Target.KeepLocal", "main.Target.KeepGlobal", "main.Target.KeepLit", "main.Target.KeepTable"}, []string{"main.Dead.Unused", "main.Target.hidden"}},
-		{"reflectindexed", []string{"main.Target.KeepFirst", "main.Target.KeepSecond", "main.Target.KeepThird"}, []string{"main.Target.hidden"}},
-		{"reflectdirect", []string{"main.Target.Wanted"}, []string{"main.Target.Unrelated"}},
-	}
-	for _, test := range tests {
+	for _, test := range deadcodeTests {
 		t.Run(test.src, func(t *testing.T) {
 			t.Parallel()
 			src := filepath.Join("testdata", "deadcode", test.src+".go")
@@ -46,16 +72,7 @@ func TestDeadcode(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
 			}
-			for _, pos := range test.pos {
-				if !bytes.Contains(out, []byte(pos+"\n")) {
-					t.Errorf("%s should be reachable. Output:\n%s", pos, out)
-				}
-			}
-			for _, neg := range test.neg {
-				if bytes.Contains(out, []byte(neg+"\n")) {
-					t.Errorf("%s should not be reachable. Output:\n%s", neg, out)
-				}
-			}
+			checkDeadcode(t, out, test.pos, test.neg)
 		})
 	}
 }
@@ -67,7 +84,13 @@ func TestDeadcodeExec(t *testing.T) {
 
 	tmpdir := t.TempDir()
 
-	for _, src := range []string{"reflectindirect", "reflectindexed", "reflectdirect"} {
+	for _, test := range deadcodeTests {
+		src := test.src
+		switch src {
+		case "reflectindirect", "reflectindexed", "reflectdirect", "ifacemethod7", "ifacemethod8":
+		default:
+			continue
+		}
 		for _, inline := range []bool{true, false} {
 			name := src
 			if !inline {
@@ -81,15 +104,23 @@ func TestDeadcodeExec(t *testing.T) {
 
 				args := []string{"build", "-o", exe}
 				if !inline {
-					args = append(args, "-gcflags=-l")
+					args = append(args, "-gcflags=-l", "-ldflags=-dumpdep")
 				}
 				args = append(args, file)
 
 				cmd := testenv.Command(t, testenv.GoToolPath(t), args...)
-				if out, err := cmd.CombinedOutput(); err != nil {
+				out, err := cmd.CombinedOutput()
+				if err != nil {
 					t.Fatalf("%v: %v:\n%s", cmd.Args, err, out)
 				}
-				out, err := testenv.Command(t, exe).CombinedOutput()
+				if !inline {
+					checkDeadcode(t, out, test.pos, test.neg)
+				}
+				var runArgs []string
+				if src == "ifacemethod8" {
+					runArgs = []string{"N"}
+				}
+				out, err = testenv.Command(t, exe, runArgs...).CombinedOutput()
 				if err != nil {
 					t.Fatalf("%s: %v:\n%s", exe, err, out)
 				}
