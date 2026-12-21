@@ -142,6 +142,8 @@ func LogosClearErasedAnonReadonly() {
 	erasedAnonReadonly = nil
 }
 func (fl *fileLower) eraseConstViews() {
+	recorded := fl.pkg.info.LogosConstSlices
+	var meta map[*syntax.SliceExpr]constSliceMeta
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		replaceFieldExprs(n, anyInterfaceFields, func(e syntax.Expr) syntax.Expr {
 			fl.eraseConstIn(&e)
@@ -155,12 +157,12 @@ func (fl *fileLower) eraseConstViews() {
 				f.Const = false
 			}
 		}
+		if e, ok := n.(*syntax.SliceExpr); ok && recorded[e] && e.Pos().FileBase() == fl.base {
+			meta = fl.boundAndCollectConstSlice(e, meta)
+		}
 		return true
 	})
-	for e := range fl.pkg.info.LogosConstSlices {
-		fl.boundConstSlice(e)
-	}
-	fl.wrapConstSlices()
+	fl.wrapConstSlices(meta)
 	fl.recordConstViewDecls()
 }
 
@@ -248,31 +250,39 @@ type constSliceMeta struct {
 	resType    types2.Type
 }
 
+func (fl *fileLower) boundAndCollectConstSlice(s *syntax.SliceExpr, meta map[*syntax.SliceExpr]constSliceMeta) map[*syntax.SliceExpr]constSliceMeta {
+	fl.boundConstSlice(s)
+	if !fl.pkg.info.LogosConstSlices[s] {
+		return meta
+	}
+	if !fl.constSliceIsWrappable(s) {
+		delete(fl.pkg.info.LogosConstSlices, s)
+		return meta
+	}
+	if meta == nil {
+		meta = make(map[*syntax.SliceExpr]constSliceMeta)
+	}
+	var m constSliceMeta
+	m.baseType = fl.pkg.info.TypeOf(syntax.Unparen(s.X))
+	m.resType = fl.pkg.info.TypeOf(s)
+	for i, ix := range s.Index {
+		if ix != nil {
+			m.boundTypes[i] = fl.pkg.info.TypeOf(syntax.Unparen(ix))
+		}
+	}
+	meta[s] = m
+	return meta
+}
+
 // wrapConstSlices wraps every slice the max splice cannot cover:
 // three-index slices and compound bases. Original checked types are
 // snapshotted before the walk so nested slice mutations never leave an
 // enclosing target with synthetic, unrecorded child types. A single
 // post-order walk wraps inner slices before outer ones so nested
 // splices compose without overlap.
-func (fl *fileLower) wrapConstSlices() {
-	if len(fl.pkg.info.LogosConstSlices) == 0 {
+func (fl *fileLower) wrapConstSlices(meta map[*syntax.SliceExpr]constSliceMeta) {
+	if len(meta) == 0 {
 		return
-	}
-	meta := make(map[*syntax.SliceExpr]constSliceMeta, len(fl.pkg.info.LogosConstSlices))
-	for e := range fl.pkg.info.LogosConstSlices {
-		s, ok := e.(*syntax.SliceExpr)
-		if !ok || !fl.constSliceIsView(s) || !fl.constSliceIsWrappable(s) {
-			continue
-		}
-		var m constSliceMeta
-		m.baseType = fl.pkg.info.TypeOf(syntax.Unparen(s.X))
-		m.resType = fl.pkg.info.TypeOf(s)
-		for i, ix := range s.Index {
-			if ix != nil {
-				m.boundTypes[i] = fl.pkg.info.TypeOf(syntax.Unparen(ix))
-			}
-		}
-		meta[s] = m
 	}
 	var stack []syntax.Node
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
@@ -285,7 +295,6 @@ func (fl *fileLower) wrapConstSlices() {
 		fl.replaceConstSlice(top, meta)
 		return true
 	})
-	clear(fl.pkg.info.LogosConstSlices)
 }
 
 // replaceConstSlice checks whether n holds a recorded const slice in
@@ -316,12 +325,13 @@ func (fl *fileLower) replaceConstSliceField(f reflect.Value, meta map[*syntax.Sl
 			return
 		}
 		if e, ok := f.Interface().(syntax.Expr); ok {
-			if s, ok := syntax.Unparen(e).(*syntax.SliceExpr); ok && fl.pkg.info.LogosConstSlices[s] {
-				delete(fl.pkg.info.LogosConstSlices, s)
+			if s, ok := syntax.Unparen(e).(*syntax.SliceExpr); ok {
 				m, ok := meta[s]
 				if !ok {
 					return
 				}
+				delete(meta, s)
+				delete(fl.pkg.info.LogosConstSlices, s)
 				f.Set(reflect.ValueOf(fl.wrapConstSlice(s, m)))
 			}
 		}
