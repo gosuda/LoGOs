@@ -1,0 +1,23 @@
+# The preview must describe the same non-recursive operations as the real run.
+env GOCACHE=$WORK/cache
+env MARKER=0200000000000000000000000000000000000000000000000000000000000000
+mkdir $GOCACHE/reuse/00
+mkdir $GOCACHE/reuse/02
+cp data $GOCACHE/reuse/02/$MARKER
+
+go clean -cache -n
+stdout '^rm .*reuse[/\\]02[/\\]02[0-9a-f]{62}$'
+stdout '^rmdir .*reuse[/\\]00$'
+stdout '^rmdir .*reuse[/\\]02$'
+stdout '^rmdir .*reuse$'
+exists $GOCACHE/reuse/00 $GOCACHE/reuse/02/$MARKER
+
+go clean -cache -x
+stdout '^rm .*reuse[/\\]02[/\\]02[0-9a-f]{62}$'
+stdout '^rmdir .*reuse[/\\]00$'
+stdout '^rmdir .*reuse[/\\]02$'
+stdout '^rmdir .*reuse$'
+! exists $GOCACHE/reuse
+
+-- data --
+marker

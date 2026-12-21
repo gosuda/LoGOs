@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"internal/testenv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -1098,9 +1099,8 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 
 	// Dry-run (-n) reports only recognized markers and empty marker dirs.
 	var dry []string
-	if err := CleanReuseMarkers(dir, func(path string) error {
+	if err := CleanReuseMarkers(dir, true, func(path string, isDir bool) {
 		dry = append(dry, path)
-		return nil
 	}); err != nil {
 		t.Fatalf("CleanReuseMarkers dry-run: %v", err)
 	}
@@ -1110,7 +1110,7 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	}
 
 	// Real run removes only valid markers and emptied shard 02.
-	if err := CleanReuseMarkers(dir, os.Remove); err != nil {
+	if err := CleanReuseMarkers(dir, false, nil); err != nil {
 		t.Fatalf("CleanReuseMarkers: %v", err)
 	}
 	for _, removed := range wantDry {
@@ -1133,7 +1133,7 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	if err := os.WriteFile(onlyMarker, nil, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := CleanReuseMarkers(onlyDir, os.Remove); err != nil {
+	if err := CleanReuseMarkers(onlyDir, false, nil); err != nil {
 		t.Fatalf("CleanReuseMarkers only-markers: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(onlyDir, evictReuseDirName)); !os.IsNotExist(err) {
@@ -1252,6 +1252,121 @@ func TestEvictFirstSweepCoordinatesWithCacheIO(t *testing.T) {
 	}
 }
 
+func TestReuseCleanupSkipsSymlinkRoot(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	var out OutputID
+	out[0] = 0x02
+	marker := filepath.Join(other, "02", fmt.Sprintf("%x", out))
+	if err := os.Mkdir(filepath.Dir(marker), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("preserve")
+	if err := os.WriteFile(marker, want, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(dir, evictReuseDirName)); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := old.Add(time.Hour)
+	if err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		t.Fatalf("unexpected cleanup target: %s", path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.pruneOrphanReuseMarkers(cutoff)
+	if n := c.pruneStaleReuseMarkers(nil, cutoff, time.Time{}, false); n != 0 {
+		t.Fatalf("pruned %d markers through an unrecognized root", n)
+	}
+	c.removeReuseMarker(out)
+	got, err := os.ReadFile(marker)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("marker changed: %q, %v", got, err)
+	}
+}
+
+func TestReusePruneRequiresCanonicalMarker(t *testing.T) {
+	for _, mode := range []string{"orphan", "stale"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := OutputID{0x02, 0xab}
+			valid := c.reuseMarkerPath(out)
+			wrong := filepath.Join(c.dir, evictReuseDirName, "03", filepath.Base(valid))
+			upper := filepath.Join(filepath.Dir(valid), strings.ToUpper(filepath.Base(valid)))
+			old := time.Unix(1_700_000_000, 0)
+			for _, path := range []string{valid, wrong, upper} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o666); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// On case-insensitive filesystems the uppercase name aliases valid.
+			entries, err := os.ReadDir(filepath.Dir(valid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cutoff := old.Add(time.Hour)
+			if mode == "orphan" {
+				c.pruneOrphanReuseMarkers(cutoff)
+			} else if n := c.pruneStaleReuseMarkers(nil, cutoff, time.Time{}, false); n != 1 {
+				t.Errorf("removed %d markers, want one", n)
+			}
+			if _, err := os.Lstat(valid); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("canonical marker still present: %v", err)
+			}
+			if _, err := os.Lstat(wrong); err != nil {
+				t.Errorf("misplaced marker lost: %v", err)
+			}
+			if len(entries) == 2 {
+				if _, err := os.Lstat(upper); err != nil {
+					t.Errorf("uppercase marker lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanReuseAlreadyEmpty(t *testing.T) {
+	for _, name := range []string{"root", "shard"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, evictReuseDirName)
+			path := root
+			if name == "shard" {
+				path = filepath.Join(root, "00")
+			}
+			if err := os.MkdirAll(path, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := CleanReuseMarkers(dir, false, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(root); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("expected empty root removed: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestEvictRewriteMissingExecutableDirectory(t *testing.T) {
 	c, err := Open(t.TempDir())
 	if err != nil {
@@ -1289,5 +1404,47 @@ func TestEvictRewriteMissingExecutableDirectory(t *testing.T) {
 	}
 	if ent, err := c.Get(id); err != nil || ent.OutputID != out {
 		t.Fatalf("Get = %+v, %v", ent, err)
+	}
+}
+
+func TestCleanReuseMarkerDirectoryReplacement(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	if runtime.GOOS == "js" || runtime.GOOS == "windows" {
+		t.Skip("requires renaming an open directory with a stable directory handle")
+	}
+	dir, other := t.TempDir(), t.TempDir()
+	root := filepath.Join(dir, evictReuseDirName)
+	name := fmt.Sprintf("%x", OutputID{2})
+	for _, base := range []string{root, other} {
+		shard := filepath.Join(base, "02")
+		if err := os.MkdirAll(shard, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(shard, name), []byte("keep"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := filepath.Join(dir, "moved")
+	err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		if !isDir {
+			if err := os.Rename(root, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, root); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(moved, "02", name)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("original marker not removed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(other, "02", name)); err != nil || string(got) != "keep" {
+		t.Fatalf("replacement target = %q, %v", got, err)
+	}
+	if info, err := os.Lstat(root); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("replacement symlink missing: %v", err)
 	}
 }
