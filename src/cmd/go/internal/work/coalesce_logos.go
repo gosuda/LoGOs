@@ -23,6 +23,7 @@ import (
 	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
+	"cmd/go/internal/load"
 	"cmd/internal/buildid"
 )
 
@@ -157,7 +158,7 @@ func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cac
 	if readErr != nil || fresh != id || fresh == a.actionID {
 		return fresh, readErr
 	}
-	if err := verifyFreshDirectives(a); err != nil {
+	if err := verifyFreshArchiveMetadata(a.Package); err != nil {
 		return fresh, err
 	}
 	candidate := &inputSnapshot{files: files}
@@ -174,28 +175,53 @@ func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cac
 	return fresh, nil
 }
 
-func verifyFreshDirectives(a *Action) error {
-	p := a.Package
-	fresh, err := cfg.BuildContext.ImportDir(p.Dir, 0)
+func verifyFreshArchiveMetadata(p *load.Package) error {
+	fresh, err := freshArchiveBuild(p)
 	if err != nil {
 		return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
 	}
-	var orig []build.Directive
-	if p.Internal.Build != nil {
-		orig = p.Internal.Build.Directives
-	}
-	if !slices.Equal(directiveTexts(fresh.Directives), directiveTexts(orig)) {
+	orig := p.Internal.Build
+	if orig == nil || orig.Name != fresh.Name || orig.BinaryOnly != fresh.BinaryOnly ||
+		!slices.EqualFunc(orig.Directives, fresh.Directives, func(a, b build.Directive) bool {
+			return a.Text == b.Text
+		}) {
 		return fmt.Errorf("input changed during build: %s", p.ImportPath)
 	}
-	return nil
-}
-
-func directiveTexts(ds []build.Directive) []string {
-	texts := make([]string, len(ds))
-	for i, d := range ds {
-		texts[i] = d.Text
+	for _, field := range [...]struct{ loaded, current []string }{
+		{orig.Imports, fresh.Imports},
+		{orig.GoFiles, fresh.GoFiles},
+		{orig.CgoFiles, fresh.CgoFiles},
+		{orig.CFiles, fresh.CFiles},
+		{orig.CXXFiles, fresh.CXXFiles},
+		{orig.MFiles, fresh.MFiles},
+		{orig.HFiles, fresh.HFiles},
+		{orig.FFiles, fresh.FFiles},
+		{orig.SFiles, fresh.SFiles},
+		{orig.SwigFiles, fresh.SwigFiles},
+		{orig.SwigCXXFiles, fresh.SwigCXXFiles},
+		{orig.SysoFiles, fresh.SysoFiles},
+		{orig.CgoCFLAGS, fresh.CgoCFLAGS},
+		{orig.CgoCPPFLAGS, fresh.CgoCPPFLAGS},
+		{orig.CgoCXXFLAGS, fresh.CgoCXXFLAGS},
+		{orig.CgoFFLAGS, fresh.CgoFFLAGS},
+		{orig.CgoLDFLAGS, fresh.CgoLDFLAGS},
+		{orig.CgoPkgConfig, fresh.CgoPkgConfig},
+		{orig.EmbedPatterns, fresh.EmbedPatterns},
+	} {
+		if !slices.Equal(field.loaded, field.current) {
+			return fmt.Errorf("input changed during build: %s", p.ImportPath)
+		}
 	}
-	return texts
+	for _, pattern := range fresh.EmbedPatterns {
+		files, err := load.ResolveEmbed(p.Dir, []string{pattern})
+		if err != nil {
+			return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
+		}
+		if !slices.Equal(files, p.Internal.Embed[pattern]) {
+			return fmt.Errorf("input changed during build: %s", p.ImportPath)
+		}
+	}
+	return nil
 }
 
 func (b *Builder) recheckArchive(dc *cache.DiskCache, a *Action, id cache.ActionID) (bool, error) {
