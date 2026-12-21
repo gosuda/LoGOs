@@ -233,6 +233,14 @@ func testCompilerOutputVerifyAfterNormalSilent(t *testing.T) {
 		if _, _, err := c.Put(id, SilentArchive{ReadSeeker: bytes.NewReader([]byte("object"))}); err != nil {
 			t.Fatal(err)
 		}
+		avail := defaultMinFreeBytes - 1
+		configureFreeSpaceForTest(c, defaultMinFreeBytes, 0, defaultLargeWriteBytes, func(string) (uint64, bool) {
+			return avail, true
+		})
+		if _, _, err := c.PutOptional(dummyID(26), SilentArchive{ReadSeeker: bytes.NewReader([]byte("object"))}); !errors.Is(err, ErrSkipped) {
+			t.Fatalf("low-space silent archive: %v, want ErrSkipped", err)
+		}
+		avail = defaultMinFreeBytes + 1<<20
 		id = dummyID(22)
 		if _, _, err := c.PutOptional(id, SilentArchive{ReadSeeker: bytes.NewReader([]byte("object"))}); err != nil {
 			t.Fatal(err)
@@ -269,6 +277,11 @@ func testCompilerOutputVerifyAfterNormalSilent(t *testing.T) {
 			}
 		}()
 		return panicMsg
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(26), []byte("diagnostic"))
+	}); panicMsg != "" {
+		t.Fatalf("diagnostic output after skipped silent archive: panic = %q, want no panic", panicMsg)
 	}
 	if panicMsg := capture(func() error {
 		return PutCompilerOutput(c, dummyID(23), []byte("diagnostic"))
