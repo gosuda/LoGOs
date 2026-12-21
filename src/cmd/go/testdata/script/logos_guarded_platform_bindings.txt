@@ -1,0 +1,367 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd app
+logos run .
+stdout '^private: 42$'
+stdout '^shadow: 42 true$'
+stdout '^named: 42 main.B true$'
+stdout '^select: 42 main.B true$'
+stdout '^select-nil: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
+stdout '^private-nil: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+$'
+stdout '^recover-call: 42 7$'
+stdout '^recover-map: 42 true$'
+stdout '^propagation: true true 0$'
+stdout '^success: true true 2$'
+stdout '^recover-short: 42 true$'
+stdout '^recover-field: 42 main\.B true$'
+stdout '^recover-init: 42 true$'
+stdout '^recover-post: 42 true$'
+stdout '^shadow-map: true 42 true true 3$'
+stdout '^shadow-field: 42 main\.B true 1$'
+stdout '^shadow-return: 42 true$'
+cp stdout $WORK/bindings.txt
+logos eject -o ../out
+cd ../out
+go run .
+cmp stdout $WORK/bindings.txt
+cd ../capp
+[cgo] env CGO_ENABLED=1
+[cgo] ! logos build -o $WORK/capp.bin .
+[cgo] stderr 'main\.lgo:16:20: \[correctness::cgo_file_logos_syntax\] files that import "C" must use Go syntax only$'
+[cgo] ! stderr 'illegal character'
+cd ../cuse
+[cgo] logos run .
+[cgo] stdout '^c-success: 42$'
+[cgo] stdout '^c-errno: true$'
+[cgo] stdout '^c-nil-errno: logos: nil from Go value stored into non-nil .* at main\.lgo:10$'
+[cgo] stdout '^c-nil: logos: nil from Go value stored into non-nil .* at main\.lgo:10$'
+[cgo] cp stdout $WORK/errno.txt
+[cgo] logos eject -o ../cout
+[cgo] cd ../cout
+[cgo] go run .
+[cgo] cmp stdout $WORK/errno.txt
+
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/lib v1.0.0
+replace example.com/lib => ../lib
+-- lib/go.mod --
+module example.com/lib
+
+go 1.27
+-- lib/lib.go --
+package lib
+
+import "os"
+
+type hidden struct{ x int }
+var Files = map[string]*os.File{"key": os.Stdout}
+var value = 42
+var Values = map[any]*int{"key": &value, 7: &value}
+
+func Pair(ok bool) (*int, hidden) {
+	if ok { return &value, hidden{} }
+	return nil, hidden{}
+}
+func PairErr(k int) (*int, error) {
+	return Values[k], nil
+}
+func Recover(key any) (*int, int) { return Values[key], 7 }
+func Channel(valid bool) chan *int {
+	ch := make(chan *int, 1)
+	if valid { ch <- &value } else { ch <- nil }
+	return ch
+}
+-- app/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"example.com/lib"
+)
+
+type B bool
+
+type holder struct {
+	p  *int
+	ok B
+}
+
+func recoverShort() {
+	defer func() {
+		p := new(int)
+		p, found := lib.Values[recover()]
+		fmt.Println("recover-short:", *p, found)
+	}()
+	panic("key")
+}
+
+func recoverField() {
+	defer func() {
+		h := &holder{p: new(int)}
+		h.p, h.ok = lib.Values[recover()]
+		fmt.Printf("recover-field: %d %T %v\n", *h.p, h.ok, h.ok)
+	}()
+	panic("key")
+}
+
+func recoverInit() {
+	defer func() {
+		p := new(int)
+		var ok B
+		if p, ok = lib.Values[recover()]; ok {
+			fmt.Println("recover-init:", *p, ok)
+		}
+	}()
+	panic("key")
+}
+
+func recoverPost() {
+	defer func() {
+		p := new(int)
+		var ok B
+		for n := 0; n < 1; p, ok = lib.Values[recover()] {
+			n++
+		}
+		fmt.Println("recover-post:", *p, ok)
+	}()
+	panic("key")
+}
+
+func shadowMap() {
+	want := os.Stdout
+	f := os.Stderr
+	p := new(int)
+	var ok, found B
+	{
+		os, int := 1, 2
+		f, ok = lib.Files["key"]
+		p, found = lib.Values["key"]
+		fmt.Println("shadow-map:", f == want, *p, ok, found, os+int)
+	}
+}
+
+func shadowField() {
+	h := &holder{p: new(int)}
+	{
+		type B int
+		var n B = 1
+		h.p, h.ok = lib.Values["key"]
+		fmt.Printf("shadow-field: %d %T %v %d\n", *h.p, h.ok, h.ok, n)
+	}
+}
+
+func shadowReturn() (*int, error) {
+	int := 7
+	return lib.PairErr(int)
+}
+
+func private(valid bool) (msg string) {
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r) }
+	}()
+	p := new(int)
+	p, _ = lib.Pair(valid)
+	return fmt.Sprint(*p)
+}
+
+func shadow() {
+	p := new(int)
+	var err error
+	error := 1
+	p, err = lib.PairErr(7)
+	fmt.Println("shadow:", *p, err == nil && error == 1)
+}
+
+func receive(valid bool) (msg string) {
+	p := new(int)
+	before := p
+	var ok B
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r, " unchanged=", p == before && !ok) }
+	}()
+	ch := lib.Channel(valid)
+	select {
+	case p, ok = <-ch:
+		return fmt.Sprintf("%d %T %v", *p, ok, ok)
+	default:
+		return "missed"
+	}
+}
+
+func recoverCall() {
+	defer func() {
+		p := new(int)
+		var n int
+		p, n = lib.Recover(recover())
+		fmt.Println("recover-call:", *p, n)
+	}()
+	panic("key")
+}
+
+func recoverMap() {
+	defer func() {
+		p := new(int)
+		var ok B
+		p, ok = lib.Values[recover()]
+		fmt.Println("recover-map:", *p, ok)
+	}()
+	panic("key")
+}
+
+func load(fail bool) (int, error) {
+	if fail { return 0, errors.New("load failed") }
+	return 7, nil
+}
+
+var continued int
+
+func propagation(fail bool) error {
+	p := new(int)
+	var err error
+	p, err = lib.PairErr(switch k := load(fail)?; k { default => k })
+	continued++
+	if *p != 42 { panic("wrong result") }
+	return err
+}
+
+func lookup(fail bool) error {
+	p := new(int)
+	var ok B
+	p, ok = lib.Values[switch k := load(fail)?; k { default => k }]
+	continued++
+	if !ok || *p != 42 { panic("wrong lookup") }
+	return nil
+}
+
+func main() {
+	fmt.Println("private:", private(true))
+	fmt.Println("private-nil:", private(false))
+	shadow()
+	p := new(int)
+	var ok B
+	p, ok = lib.Values["key"]
+	fmt.Printf("named: %d %T %v\n", *p, ok, ok)
+	fmt.Println("select:", receive(true))
+	fmt.Println("select-nil:", receive(false))
+	recoverCall()
+	recoverMap()
+	callErr, lookupErr := propagation(true), lookup(true)
+	fmt.Println("propagation:", callErr != nil, lookupErr != nil, continued)
+	callErr, lookupErr = propagation(false), lookup(false)
+	fmt.Println("success:", callErr == nil, lookupErr == nil, continued)
+	recoverShort()
+	recoverField()
+	recoverInit()
+	recoverPost()
+	shadowMap()
+	shadowField()
+	rp, rerr := shadowReturn()
+	if rerr != nil { panic(rerr) }
+	fmt.Println("shadow-return:", *rp, rerr == nil)
+}
+-- capp/go.mod --
+module example.com/capp
+
+go 1.27
+-- capp/logos.toml --
+[build]
+cgo = "allow"
+-- capp/main.lgo --
+package main
+
+/*
+#include <errno.h>
+static int value = 42;
+static int *getptr(int mode) {
+	errno = mode == 1 ? EINVAL : 0;
+	return mode == 0 ? &value : 0;
+}
+*/
+import "C"
+import "fmt"
+
+func get(mode C.int) error {
+	p := new(C.int)
+	p = C.getptr(mode)?
+	fmt.Println("c-success:", *p)
+	return nil
+}
+
+func main() {
+	if err := get(0); err != nil { panic(err) }
+	fmt.Println("c-errno:", get(1) != nil)
+	defer func() {
+		if r := recover(); r != nil { fmt.Println("c-nil:", r) }
+	}()
+	if err := get(2); err != nil { panic(err) }
+}
+-- cbridge/go.mod --
+module example.com/cbridge
+
+go 1.27
+-- cbridge/bridge.go --
+package cbridge
+
+/*
+#include <errno.h>
+static int value = 42;
+static int *getptr(int mode) {
+	errno = mode == 1 || mode == 3 ? EINVAL : 0;
+	return mode < 2 ? &value : 0;
+}
+*/
+import "C"
+import "syscall"
+
+const InvalidArgument = syscall.Errno(C.EINVAL)
+
+func GetPtr(mode int) (*int, error) {
+	p, err := C.getptr(C.int(mode))
+	if p == nil { return nil, err }
+	v := int(*p)
+	return &v, err
+}
+-- cuse/go.mod --
+module example.com/cuse
+
+go 1.27
+
+require example.com/cbridge v1.0.0
+replace example.com/cbridge => ../cbridge
+-- cuse/logos.toml --
+[build]
+cgo = "allow"
+-- cuse/main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/cbridge"
+)
+
+func get(mode int) error {
+	p := new(int)
+	p = cbridge.GetPtr(mode)?
+	fmt.Println("c-success:", *p)
+	return nil
+}
+
+func store(mode int) (msg string) {
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r) }
+	}()
+	return fmt.Sprint("returned ", get(mode))
+}
+
+func main() {
+	if err := get(0); err != nil { panic(err) }
+	fmt.Println("c-errno:", get(1) == cbridge.InvalidArgument)
+	fmt.Println("c-nil-errno:", store(3))
+	fmt.Println("c-nil:", store(2))
+}

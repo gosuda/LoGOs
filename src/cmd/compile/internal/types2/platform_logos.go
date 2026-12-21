@@ -531,7 +531,7 @@ func (check *Checker) logosCalleeIsGo(call *syntax.CallExpr) bool {
 						return true
 					}
 					exp := pn.imported.scope.Lookup(sel.Sel.Value)
-					return check.logosImportedDerived(exp)
+					return check.logosImportedProvenance(exp) != logosProvNone
 				}
 			}
 		}
@@ -541,7 +541,7 @@ func (check *Checker) logosCalleeIsGo(call *syntax.CallExpr) bool {
 	}
 	if name, ok := syntax.Unparen(call.Fun).(*syntax.Name); ok {
 		if obj := check.logosNameObj(name); obj != nil {
-			if v, ok := obj.(*Var); ok && check.logosDerivedVar[v] {
+			if v, ok := obj.(*Var); ok && (check.logosDerivedVar[v] || check.logosImportedProvenance(v) != logosProvNone) {
 				return true
 			}
 		}

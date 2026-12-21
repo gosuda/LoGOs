@@ -187,6 +187,7 @@ func (w ctWalker) stmt(s syntax.Stmt) ([]syntax.Stmt, syntax.Stmt) {
 		w.expandTypeSwitchCases(s)
 		return pre, s
 	case *syntax.SelectStmt:
+		w.capturePlatformSelect(s)
 		return w.ctChainSelect(s), s
 	case *syntax.LabeledStmt:
 		return w.labeled(s)
@@ -202,6 +203,40 @@ func (w ctWalker) stmt(s syntax.Stmt) ([]syntax.Stmt, syntax.Stmt) {
 		w.reject(s, fmt.Sprintf("unsupported statement %T in native lowering", s))
 	}
 	return nil, s
+}
+
+func (w ctWalker) capturePlatformSelect(s *syntax.SelectStmt) {
+	for _, clause := range s.Body {
+		as, ok := clause.Comm.(*syntax.AssignStmt)
+		if !ok {
+			continue
+		}
+		check, checked := w.fl.pkg.info.LogosChecks[as.Rhs]
+		if !checked {
+			continue
+		}
+		pos := as.Rhs.Pos()
+		temps := make([]syntax.Expr, len(syntax.UnpackListExpr(as.Lhs)))
+		values := make([]syntax.Expr, len(temps))
+		for i := range temps {
+			name := w.nextArg()
+			temps[i], values[i] = nameOf(pos, name), nameOf(pos, name)
+		}
+		clause.Comm = defineOf(pos, temps, []syntax.Expr{as.Rhs})
+		values[0] = w.checkedPlatformValue(values[0], platformResult(check, 0))
+		if len(values) == 2 {
+			values[1] = platformOK(pos, values[1])
+		}
+		as.Rhs = listOf(pos, values)
+		clause.Body = append([]syntax.Stmt{as}, clause.Body...)
+	}
+}
+
+func (w ctWalker) checkedPlatformValue(value syntax.Expr, typ types2.Type) syntax.Expr {
+	pos := value.Pos()
+	return callOf(pos, w.fl.ctPkgSelector(pos, rtImportPath, "MustNonNil"), []syntax.Expr{
+		value, litOf(pos, staticTypeNameLit(typ), syntax.StringLit), addrOf(pos, w.fl.ctTrySite(pos)),
+	})
 }
 
 func (w ctWalker) simple(s syntax.SimpleStmt) []syntax.Stmt {
@@ -294,6 +329,13 @@ func (w ctWalker) assignValues(s *syntax.AssignStmt) []syntax.Stmt {
 		if i < len(slots) {
 			return w.optionOperand(old, keys[slots[i]])
 		}
+		if len(values) == 1 {
+			if check, ok := w.fl.pkg.info.LogosChecks[old]; ok {
+				if tuple, ok := w.fl.pkg.info.TypeOf(old).(*types2.Tuple); ok {
+					return w.platformAssignment(old, tuple, check, target)
+				}
+			}
+		}
 		e, steps := w.checkedOperand(old, target(i-len(slots)))
 		if len(values) == 1 {
 			return w.optionMultiSink(old, e, steps, target)
@@ -301,6 +343,30 @@ func (w ctWalker) assignValues(s *syntax.AssignStmt) []syntax.Stmt {
 		return e, steps
 	})
 	return append(lhsPre, pre...)
+}
+
+func (w ctWalker) platformAssignment(old syntax.Expr, tuple *types2.Tuple, check types2.LogosCheck, target func(int) types2.Type) (syntax.Expr, []syntax.Stmt) {
+	pos := old.Pos()
+	_, call := syntax.Unparen(old).(*syntax.CallExpr)
+	e, pre := w.expr(old)
+	lhs := make([]syntax.Expr, tuple.Len())
+	values := make([]syntax.Expr, tuple.Len())
+	for i := range lhs {
+		name := w.nextArg()
+		lhs[i] = nameOf(pos, name)
+		var value syntax.Expr = nameOf(pos, name)
+		if !call && i == 1 {
+			value = platformOK(pos, value)
+		}
+		if typ := platformResult(check, i); typ != nil {
+			value = w.checkedPlatformValue(value, typ)
+		}
+		if dst := target(i); dst != nil {
+			value = w.ctOptionValueFrom(value, tuple.At(i).Type(), dst)
+		}
+		values[i] = value
+	}
+	return listOf(pos, values), append(pre, defineOf(pos, lhs, []syntax.Expr{e}))
 }
 
 func (w ctWalker) optionKeys(keys map[*syntax.Expr]types2.Type, target syntax.Expr) map[*syntax.Expr]types2.Type {
@@ -627,6 +693,13 @@ func (w ctWalker) optionOperand(old syntax.Expr, typ types2.Type) (syntax.Expr, 
 }
 
 func (w ctWalker) checkedOperand(old syntax.Expr, typ types2.Type) (syntax.Expr, []syntax.Stmt) {
+	if check, ok := w.fl.pkg.info.LogosChecks[old]; ok {
+		if tuple, ok := w.fl.pkg.info.TypeOf(old).(*types2.Tuple); ok {
+			if _, call := syntax.Unparen(old).(*syntax.CallExpr); !call {
+				return w.platformAssignment(old, tuple, check, func(int) types2.Type { return nil })
+			}
+		}
+	}
 	e, pre := w.expr(old)
 	return w.optionConversion(old, w.ctPlatformOperand(old, e), typ), pre
 }

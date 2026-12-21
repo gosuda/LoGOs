@@ -8,6 +8,13 @@ cd w
 logos build -o $WORK/bin/callee$GOEXE ./l/cmd
 exec $WORK/bin/callee$GOEXE
 stdout '^ordinary: gadget$'
+stdout '^imported-ok: gadget$'
+stdout '^imported-fallback: local$'
+stdout '^imported-map: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-nil: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-pair: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-arg: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-go-arg: go:nil$'
 stdout '^mixed-ok: gadget$'
 stdout '^all-go-nil: go:nil$'
 stdout '^all-go-store: no-panic$'
@@ -42,6 +49,17 @@ func Lookup(name string) *Item {
 		return &Item{Name: "gadget"}
 	}
 	return nil
+}
+
+var Lookups = map[string]func(string) *Item{"lookup": Lookup}
+
+func Pair(name string) (*Item, int) {
+	return Lookup(name), 7
+}
+
+func Name(it *Item) string {
+	if it == nil { return "go:nil" }
+	return it.Name
 }
 
 -- w/g/describe/describe.go --
@@ -83,6 +101,32 @@ type Node struct {
 	P *item.Item
 }
 
+-- w/l/exported/exported.lgo --
+package exported
+
+import "example.com/g/item"
+
+func localLookup(name string) *item.Item { return &item.Item{Name: name} }
+func localPair(name string) (*item.Item, int) { return localLookup(name), 3 }
+func ignore(it *item.Item) string { return "ignored" }
+
+var Selected = item.Lookups["lookup"] ?? localLookup
+var Fallback = item.Lookups["missing"] ?? localLookup
+
+var Mixed = switch 1 {
+	case 1 => item.Lookup
+	default => localLookup
+}
+var MixedPair = switch 1 {
+	case 1 => item.Pair
+	default => localPair
+}
+var MixedName = switch 1 {
+	case 1 => ignore
+	default => item.Name
+}
+var GoName = item.Name
+
 -- w/l/cmd/main.lgo --
 package main
 
@@ -90,6 +134,7 @@ import (
 	"fmt"
 
 	"example.com/g/describe"
+	"example.com/l/exported"
 	"example.com/g/item"
 	"example.com/l/node"
 )
@@ -180,8 +225,34 @@ func tryMixedIgnored() (msg string) {
 	return fmt.Sprintf("no-panic tag=%d p=%s", tag, describe.NameOf(got))
 }
 
+func observe(f func() string) (msg string) {
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r) }
+	}()
+	return f()
+}
+
+func imported(name string) string {
+	var p *item.Item = exported.Mixed(name)
+	return item.Name(p)
+}
+
 func main() {
 	fmt.Println("ordinary:", describe.NameOf(describeLocal(item.Lookup("x"))))
+	fmt.Println("imported-ok:", imported("x"))
+	fmt.Println("imported-fallback:", item.Name(exported.Fallback("local")))
+	fmt.Println("imported-map:", observe(func() string {
+		var p *item.Item = exported.Selected("missing")
+		return item.Name(p)
+	}))
+	fmt.Println("imported-nil:", observe(func() string { return imported("missing") }))
+	fmt.Println("imported-pair:", observe(func() string {
+		p := new(item.Item)
+		p, _ = exported.MixedPair("missing")
+		return item.Name(p)
+	}))
+	fmt.Println("imported-arg:", observe(func() string { return exported.MixedName(item.Lookup("missing")) }))
+	fmt.Println("imported-go-arg:", exported.GoName(item.Lookup("missing")))
 
 	mixed := switch 1 {
 	case 1 => describeLocal

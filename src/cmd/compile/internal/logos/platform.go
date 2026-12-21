@@ -24,9 +24,10 @@ import (
 // comments and formatting.
 
 type platformJob struct {
-	expr syntax.Expr
-	span span
-	set  func(syntax.Expr)
+	expr   syntax.Expr
+	span   span
+	set    func(syntax.Expr)
+	okDest syntax.Expr
 }
 
 // lowerPlatform wraps every recorded platform store of this file.
@@ -35,9 +36,17 @@ func (fl *fileLower) lowerPlatform() {
 	if len(checks) == 0 {
 		return
 	}
+	h := tryHoist{fl: fl}
+	for e := range checks {
+		if e.Pos().FileBase() == fl.file.Pos().FileBase() && h.hasSwitch(e) {
+			fl.hoistTryInits()
+			break
+		}
+	}
+	captured := fl.capturePlatformBindings()
 	var jobs []platformJob
 	collect := func(e syntax.Expr, set func(syntax.Expr)) {
-		if _, ok := checks[e]; !ok {
+		if _, ok := checks[e]; !ok || captured[e] {
 			return
 		}
 		sp, ok := fl.platformSpan(e)
@@ -62,11 +71,14 @@ func (fl *fileLower) lowerPlatform() {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
 			collectSingle(n.Rhs, func(e syntax.Expr) { n.Rhs = e })
+			if lhs := syntax.UnpackListExpr(n.Lhs); len(lhs) == 2 && len(jobs) != 0 && jobs[len(jobs)-1].expr == n.Rhs {
+				jobs[len(jobs)-1].okDest = lhs[1]
+			}
 		case *syntax.VarDecl:
 			collectSingle(n.Values, func(e syntax.Expr) { n.Values = e })
 		case *syntax.TryExpr:
 			call := syntax.Unparen(n.X)
-			if _, ok := checks[call]; ok {
+			if _, ok := checks[call]; ok && !captured[call] {
 				jobs = append(jobs, platformJob{expr: call, span: span{start: fl.exprStart(n.X), end: fl.off(n.Pos())}, set: func(e syntax.Expr) { n.X = e }})
 			}
 		case *syntax.CallExpr:
@@ -98,7 +110,11 @@ func (fl *fileLower) lowerPlatform() {
 		pos := j.expr.Pos()
 		site := fl.newSite(pos, pos.Line())
 		if tuple, ok := fl.pkg.info.TypeOf(j.expr).(*types2.Tuple); ok {
-			fl.wrapPlatformTuple(j, tuple, checks[j.expr], site)
+			if _, call := syntax.Unparen(j.expr).(*syntax.CallExpr); call {
+				fl.wrapPlatformCall(j, tuple, checks[j.expr], site)
+			} else {
+				fl.wrapPlatformComma(j, checks[j.expr], site)
+			}
 			continue
 		}
 		inner := fl.lazyText(j.span)
@@ -115,47 +131,315 @@ func (fl *fileLower) lowerPlatform() {
 	}
 }
 
-func (fl *fileLower) wrapPlatformTuple(j platformJob, tuple *types2.Tuple, check types2.LogosCheck, site string) {
+func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check types2.LogosCheck, site string) {
 	pos := j.expr.Pos()
-	n := tuple.Len()
-	results := make([]*syntax.Field, n)
-	types := make([]string, n)
-	names := make([]string, n)
-	lhs := make([]syntax.Expr, n)
-	values := make([]syntax.Expr, n)
-	returns := make([]string, n)
-	for i := range n {
-		typ := types2.Default(tuple.At(i).Type())
-		native, text, ok := fl.spellLoweredBoth(typ, pos)
-		if !ok {
-			base.Errorf("%s: logos: cannot name result type %s for non-nil store", pos.String(), typ)
-			return
-		}
-		results[i] = at(&syntax.Field{Type: native}, pos)
-		types[i] = text
-		name := fmt.Sprintf("_logos_platform%d", i)
-		names[i] = name
-		lhs[i] = nameOf(pos, name)
-		values[i] = nameOf(pos, name)
-		returns[i] = name
+	name := site + "_check"
+	sig := at(&syntax.FuncType{}, pos)
+	fn := at(&syntax.FuncDecl{Name: nameOf(pos, name), Type: sig}, pos)
+	values := make([]syntax.Expr, tuple.Len())
+	for i := range values {
+		t := fmt.Sprintf("T%d", i)
+		v := fmt.Sprintf("v%d", i)
+		var bound syntax.Expr = at(&syntax.InterfaceType{}, pos)
+		values[i] = nameOf(pos, v)
 		if target := platformResult(check, i); target != nil {
-			label := staticTypeNameLit(target)
-			values[i] = callOf(pos, rtSel(pos, "MustNonNil"), []syntax.Expr{
-				values[i],
-				litOf(pos, label, syntax.StringLit),
-				addrOf(pos, nameOf(pos, site)),
-			})
-			returns[i] = rtAlias + ".MustNonNil(" + name + ", " + label + ", &" + site + ")"
+			elem := fmt.Sprintf("E%d", i)
+			fn.TParamList = append(fn.TParamList, at(&syntax.Field{Name: nameOf(pos, elem), Type: bound}, pos))
+			ptr := at(&syntax.Operation{Op: syntax.Mul, X: nameOf(pos, elem)}, pos)
+			bound = at(&syntax.Operation{Op: syntax.Tilde, X: ptr}, pos)
+			values[i] = platformChecked(pos, values[i], target, site)
 		}
+		fn.TParamList = append(fn.TParamList, at(&syntax.Field{Name: nameOf(pos, t), Type: bound}, pos))
+		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, v), Type: nameOf(pos, t)}, pos))
+		sig.ResultList = append(sig.ResultList, at(&syntax.Field{Type: nameOf(pos, t)}, pos))
 	}
-	out := platformTupleCall(j.expr, results, lhs, values)
+	fn.Body = blockOf(pos, []syntax.Stmt{returnOf(pos, values)})
+	fl.addPlatformHelper(fn)
+	out := callOf(pos, nameOf(pos, name), []syntax.Expr{j.expr})
 	j.set(out)
 	fl.wrapSpan[out] = j.span
 	fl.carryType(out, j.expr)
-	fl.addT(j.span.start, j.span.end, cat(
-		gen("func() ("+strings.Join(types, ", ")+") { "+strings.Join(names, ", ")+" := "),
-		fl.lazyText(j.span),
-		gen("; return "+strings.Join(returns, ", ")+" }()")))
+	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), fl.lazyText(j.span), gen(")")))
+}
+
+func (fl *fileLower) addPlatformHelper(fn *syntax.FuncDecl) {
+	fl.constDecls = append(fl.constDecls, fn)
+	var buf strings.Builder
+	buf.WriteByte('\n')
+	_, _ = syntax.Fprint(&buf, fn, 0)
+	buf.WriteByte('\n')
+	fl.constText += buf.String()
+}
+
+func platformChecked(pos syntax.Pos, value syntax.Expr, target types2.Type, site string) syntax.Expr {
+	return callOf(pos, rtSel(pos, "MustNonNil"), []syntax.Expr{
+		value, litOf(pos, staticTypeNameLit(target), syntax.StringLit), addrOf(pos, nameOf(pos, site)),
+	})
+}
+
+func platformOK(pos syntax.Pos, value syntax.Expr) syntax.Expr {
+	one := litOf(pos, "1", syntax.IntLit)
+	truth := at(&syntax.Operation{Op: syntax.Eql, X: one, Y: litOf(pos, "1", syntax.IntLit)}, pos)
+	return at(&syntax.Operation{Op: syntax.Eql, X: value, Y: at(&syntax.ParenExpr{X: truth}, pos)}, pos)
+}
+
+func (fl *fileLower) capturePlatformBindings() map[syntax.Expr]bool {
+	checks := fl.pkg.info.LogosChecks
+	captured := make(map[syntax.Expr]bool)
+	syntax.Inspect(fl.file, func(n syntax.Node) bool {
+		clause, ok := n.(*syntax.CommClause)
+		if !ok {
+			return true
+		}
+		s, ok := clause.Comm.(*syntax.AssignStmt)
+		if !ok {
+			return true
+		}
+		if check, ok := checks[s.Rhs]; ok {
+			captured[s.Rhs] = true
+			clause.Body = slices.Insert(clause.Body, 0, syntax.Stmt(fl.capturePlatformBinding(s, clause, check)))
+		}
+		return true
+	})
+	return captured
+}
+
+func (fl *fileLower) capturePlatformBinding(s *syntax.AssignStmt, clause *syntax.CommClause, check types2.LogosCheck) *syntax.AssignStmt {
+	pos := s.Rhs.Pos()
+	site := fl.newSite(pos, pos.Line())
+	lhs := syntax.UnpackListExpr(s.Lhs)
+	names := make([]string, len(lhs))
+	temps := make([]syntax.Expr, len(lhs))
+	values := make([]syntax.Expr, len(lhs))
+	for i := range lhs {
+		names[i] = fmt.Sprintf("%s_value%d", site, i)
+		temps[i] = nameOf(pos, names[i])
+		values[i] = nameOf(pos, names[i])
+	}
+	values[0] = platformChecked(pos, values[0], platformResult(check, 0), site)
+	if len(values) == 2 {
+		values[1] = platformOK(pos, values[1])
+	}
+	start := fl.off(syntax.StartPos(s))
+	op := fl.off(s.Pos())
+	lhsText := fl.lazyText(span{start: start, end: op})
+	store := at(&syntax.AssignStmt{Lhs: s.Lhs, Op: s.Op, Rhs: listOf(pos, values)}, pos)
+	opText := "= "
+	width := 1
+	if s.Op == syntax.Def {
+		opText = ":= "
+		width = 2
+	}
+	s.Lhs, s.Op = listOf(pos, temps), syntax.Def
+	fl.add(start, op+width, strings.Join(names, ", ")+" :=")
+	body := fl.off(clause.Colon) + 1
+	fl.addT(body, body, cat(gen(" "), lhsText, gen(opText+renderExpr(store.Rhs)+"; ")))
+	return store
+}
+
+type commaShape struct {
+	value    string
+	tparams  []*syntax.Field
+	params   []*syntax.Field
+	op       syntax.Expr
+	operand  syntax.Expr
+	key      syntax.Expr
+	asserted syntax.Expr
+}
+
+type commaOK struct {
+	truth, falsity syntax.Expr
+	typeArg        syntax.Expr
+	typeText       string
+}
+
+type platformSyntax struct{ pos syntax.Pos }
+
+func (b platformSyntax) name(s string) syntax.Expr { return nameOf(b.pos, s) }
+
+func (b platformSyntax) field(name string, typ syntax.Expr) *syntax.Field {
+	f := at(&syntax.Field{Type: typ}, b.pos)
+	if name != "" {
+		f.Name = nameOf(b.pos, name)
+	}
+	return f
+}
+
+func (b platformSyntax) anyType() syntax.Expr { return at(&syntax.InterfaceType{}, b.pos) }
+
+func (b platformSyntax) tilde(x syntax.Expr) syntax.Expr {
+	return at(&syntax.Operation{Op: syntax.Tilde, X: x}, b.pos)
+}
+
+func (b platformSyntax) pointer() syntax.Expr {
+	return b.tilde(at(&syntax.Operation{Op: syntax.Mul, X: b.name("E")}, b.pos))
+}
+
+func (fl *fileLower) platformCommaShape(e syntax.Expr, b platformSyntax) (commaShape, bool) {
+	switch e := e.(type) {
+	case *syntax.AssertExpr:
+		return commaShape{
+			value:    "T",
+			tparams:  []*syntax.Field{b.field("T", b.pointer()), b.field("O", b.anyType()), b.field("E", b.anyType())},
+			params:   []*syntax.Field{b.field("x", b.anyType())},
+			op:       at(&syntax.AssertExpr{X: b.name("x"), Type: b.name("T")}, b.pos),
+			operand:  e.X,
+			asserted: e.Type,
+		}, true
+	case *syntax.Operation:
+		if e.Op != syntax.Recv || e.Y != nil {
+			base.Fatalf("%s: logos: unexpected comma-ok operation %v", b.pos.String(), e.Op)
+		}
+		return commaShape{
+			value:   "V",
+			tparams: []*syntax.Field{b.field("O", b.anyType()), b.field("V", b.pointer()), b.field("E", b.anyType())},
+			params:  []*syntax.Field{b.field("c", at(&syntax.ChanType{Dir: syntax.RecvOnly, Elem: b.name("V")}, b.pos))},
+			op:      at(&syntax.Operation{Op: syntax.Recv, X: b.name("c")}, b.pos),
+			operand: e.X,
+		}, true
+	case *syntax.IndexExpr:
+		if !fl.predeclaredVisible("comparable") {
+			base.Errorf("%s: logos: cannot check comma-ok map index while comparable is redeclared", b.pos.String())
+			return commaShape{}, false
+		}
+		mapType := at(&syntax.MapType{Key: b.name("K"), Value: b.name("V")}, b.pos)
+		return commaShape{
+			value:   "V",
+			tparams: []*syntax.Field{b.field("O", b.anyType()), b.field("M", b.tilde(mapType)), b.field("K", b.name("comparable")), b.field("V", b.pointer()), b.field("E", b.anyType())},
+			params:  []*syntax.Field{b.field("m", b.name("M"))},
+			op:      at(&syntax.IndexExpr{X: b.name("m"), Index: b.name("k")}, b.pos),
+			operand: e.X,
+			key:     e.Index,
+		}, true
+	}
+	base.Fatalf("%s: logos: unexpected comma-ok operand %T", b.pos.String(), e)
+	return commaShape{}, false
+}
+
+func (fl *fileLower) platformCommaHelper(shape commaShape, check types2.LogosCheck, site string, b platformSyntax) string {
+	name := site + "_check"
+	pos := b.pos
+	sig := at(&syntax.FuncType{ParamList: append(shape.params, b.field("t", b.name("O")), b.field("f", b.name("O")))}, pos)
+	fn := at(&syntax.FuncDecl{Name: nameOf(pos, name), TParamList: shape.tparams, Type: sig}, pos)
+	results := func() []*syntax.Field {
+		return []*syntax.Field{b.field("", b.name(shape.value)), b.field("", b.name("O"))}
+	}
+	body := []syntax.Stmt{
+		defineOf(pos, []syntax.Expr{b.name("v"), b.name("ok")}, []syntax.Expr{shape.op}),
+		at(&syntax.AssignStmt{Lhs: b.name("v"), Rhs: platformChecked(pos, b.name("v"), platformResult(check, 0), site)}, pos),
+		ifOf(pos, nil, b.name("ok"), []syntax.Stmt{returnOf(pos, []syntax.Expr{b.name("v"), b.name("t")})}),
+		returnOf(pos, []syntax.Expr{b.name("v"), b.name("f")}),
+	}
+	sig.ResultList = results()
+	if shape.key != nil {
+		lookup := func() *syntax.FuncType {
+			return at(&syntax.FuncType{ParamList: []*syntax.Field{b.field("k", b.name("K"))}, ResultList: results()}, pos)
+		}
+		sig.ResultList = []*syntax.Field{b.field("", lookup())}
+		body = []syntax.Stmt{returnOf(pos, []syntax.Expr{at(&syntax.FuncLit{Type: lookup(), Body: blockOf(pos, body)}, pos)})}
+	}
+	fn.Body = blockOf(pos, body)
+	fl.addPlatformHelper(fn)
+	return name
+}
+
+// wrapPlatformComma keeps comma-ok operands at their original site and
+// passes them to a generic helper that returns both checked results, so
+// scope, evaluation order, recover and error propagation are unchanged.
+func (fl *fileLower) wrapPlatformComma(j platformJob, check types2.LogosCheck, site string) {
+	b := platformSyntax{pos: j.expr.Pos()}
+	ok, spelled := fl.platformCommaOK(j.okDest, b.pos)
+	if !spelled {
+		base.Errorf("%s: logos: cannot name comma-ok result type %s for non-nil store", b.pos.String(), fl.pkg.info.TypeOf(j.okDest))
+		return
+	}
+	comma := syntax.Unparen(j.expr)
+	shape, valid := fl.platformCommaShape(comma, b)
+	if !valid {
+		return
+	}
+	name := fl.platformCommaHelper(shape, check, site, b)
+	var typeArgs []syntax.Expr
+	var typeTexts []string
+	if shape.asserted != nil {
+		typeArgs = append(typeArgs, shape.asserted)
+		typeTexts = append(typeTexts, fl.copyRegion(fl.exprSpan(shape.asserted)))
+	}
+	if ok.typeArg != nil {
+		typeArgs = append(typeArgs, ok.typeArg)
+		typeTexts = append(typeTexts, ok.typeText)
+	}
+	fun := b.name(name)
+	head := name
+	if len(typeArgs) != 0 {
+		fun = at(&syntax.IndexExpr{X: fun, Index: listOf(b.pos, typeArgs)}, b.pos)
+		head += "[" + strings.Join(typeTexts, ", ") + "]"
+	}
+	text := []otext{gen(head + "("), fl.lazyText(fl.platformOperandSpan(comma, shape.operand)), gen(", " + renderExpr(ok.truth) + ", " + renderExpr(ok.falsity) + ")")}
+	out := callOf(b.pos, fun, []syntax.Expr{shape.operand, ok.truth, ok.falsity})
+	if shape.key != nil {
+		text = append(text, gen("("), fl.lazyText(fl.exprSpan(shape.key)), gen(")"))
+		out = callOf(b.pos, out, []syntax.Expr{shape.key})
+	}
+	j.set(out)
+	fl.wrapSpan[out] = j.span
+	fl.carryType(out, j.expr)
+	fl.addT(j.span.start, j.span.end, cat(text...))
+}
+
+// platformOperandSpan is the operand's own span: the generic end scanner
+// runs on through the index or assertion the operand heads, which would
+// splice the whole comma-ok expression in as the map or interface operand.
+func (fl *fileLower) platformOperandSpan(comma, operand syntax.Expr) span {
+	if _, recv := comma.(*syntax.Operation); recv {
+		return fl.exprSpan(operand)
+	}
+	if ws, ok := fl.wrapSpan[operand]; ok {
+		return ws
+	}
+	start := fl.exprStart(operand)
+	return span{start: start, end: lastTokenEnd(fl.src, start, fl.off(comma.Pos()))}
+}
+
+// platformCommaOK types the ok result as its destination without spelling
+// a shadowable type unless no destination variable can witness it.
+func (fl *fileLower) platformCommaOK(dest syntax.Expr, pos syntax.Pos) (commaOK, bool) {
+	untyped := func(op syntax.Operator) syntax.Expr {
+		return at(&syntax.Operation{Op: op, X: litOf(pos, "1", syntax.IntLit), Y: litOf(pos, "1", syntax.IntLit)}, pos)
+	}
+	plain := commaOK{truth: untyped(syntax.Eql), falsity: untyped(syntax.Neq)}
+	if dest == nil {
+		return plain, true
+	}
+	info := fl.pkg.info
+	name, isName := syntax.Unparen(dest).(*syntax.Name)
+	if isName && (name.Value == "_" || info.Defs[name] != nil) {
+		return plain, true
+	}
+	t := info.TypeOf(dest)
+	_, param := types2.Unalias(t).(*types2.TypeParam)
+	if types2.Identical(t, types2.Typ[types2.Bool]) || !param && types2.IsInterface(t) {
+		return plain, true
+	}
+	if isName {
+		witness := func(op syntax.Operator) syntax.Expr {
+			not := at(&syntax.Operation{Op: syntax.Not, X: nameOf(pos, name.Value)}, pos)
+			return at(&syntax.Operation{Op: op, X: nameOf(pos, name.Value), Y: not}, pos)
+		}
+		return commaOK{truth: witness(syntax.OrOr), falsity: witness(syntax.AndAnd)}, true
+	}
+	typeArg, typeText, ok := fl.unionCaseType(t, pos)
+	plain.typeArg, plain.typeText = typeArg, typeText
+	return plain, ok
+}
+
+func (fl *fileLower) predeclaredVisible(name string) bool {
+	scope := fl.pkg.info.Scopes[fl.file]
+	if scope == nil {
+		scope = fl.pkg.tpkg.Scope()
+	}
+	obj := scope.LookupParent(name, syntax.Pos{})
+	return obj != nil && obj.Parent() == types2.Universe
 }
 
 func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
