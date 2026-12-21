@@ -89,9 +89,9 @@ func (m *ejectImporter) ImportFrom(path, srcDir string, mode types2.ImportMode) 
 func TestEjectUnionComment(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
 		{"single", "A | B", "// loGo/s union: A | B"},
-		{"multiple", "A | B; B | C", "// loGo/s union: A | B | B | C"},
-		{"nested", "interface { A | B }\nB | C", "// loGo/s union: A | B | B | C"},
-		{"multiline", "A |\n\tB\nB | C", "// loGo/s union: A |\n// \tB | B | C"},
+		{"multiple", "A | B; B | C", "// loGo/s union: A | B; B | C"},
+		{"nested", "interface { A | B }\nB | C", "// loGo/s union: A | B; B | C"},
+		{"multiline", "A |\n\tB\nB | C", "// loGo/s union: A |\n// \tB; B | C"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := []byte(`package main

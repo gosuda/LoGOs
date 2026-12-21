@@ -732,7 +732,7 @@ func unionSplices(info *types2.Info, ud *unionDecl, data []byte) ([]splice, bool
 		end++
 	}
 	end = extendPastLineComment(data, end)
-	comment := "\n// loGo/s union: " + strings.ReplaceAll(strings.Join(terms, " | "), "\n", "\n// ") + "\n"
+	comment := "\n// loGo/s union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
 	return append(splices, splice{start: end, end: end, text: comment}), true
 }
 
