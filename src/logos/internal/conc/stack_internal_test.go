@@ -410,3 +410,93 @@ func TestTrimmedReplacedDependency(t *testing.T) {
 		})
 	}
 }
+
+// TestTrimmedStandardFrameInDotlessModule covers a dotless main module
+// named sync, whose trimmed paths overlap the standard library sync
+// package. The child finding must use the frames in the dump: the
+// standard sync.(*WaitGroup).Wait frame at sync/waitgroup.go:206 is not
+// a frame the user wrote, so the finding identifies main.worker at
+// sync/cmd/app/main.go:22 instead.
+func TestTrimmedStandardFrameInDotlessModule(t *testing.T) {
+	info := &debug.BuildInfo{
+		Path: "sync/cmd/app",
+		Main: debug.Module{Path: "sync", Version: "(devel)"},
+	}
+	classifier := sourceClassifier{sources: sourcesOfBuildInfo(info)}
+	sitePC := leakWitnessSitePC()
+	site := at(sitePC, "the group started this child here")
+
+	t.Run("standard sync frame is skipped to the main package frame", func(t *testing.T) {
+		dump := `goroutine 7 [sync.WaitGroup.Wait, 2 minutes]:
+sync.(*WaitGroup).Wait(...)
+	sync/waitgroup.go:206 +0x45
+main.worker(...)
+	sync/cmd/app/main.go:22 +0x45
+`
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
+		if f.rule != "conc::group_child_stalled" {
+			t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
+		}
+		if len(f.positions) != 2 {
+			t.Fatalf("positions = %+v, want sync/cmd/app/main.go:22 and the spawn site %+v", f.positions, site)
+		}
+		if f.positions[0].file != "sync/cmd/app/main.go" || f.positions[0].line != 22 {
+			t.Errorf("positions[0] = %+v, want sync/cmd/app/main.go:22: sync.(*WaitGroup).Wait at sync/waitgroup.go:206 is a standard library frame, so the finding must skip it to main.worker instead of reporting the standard library frame", f.positions[0])
+		}
+		if !strings.Contains(f.positions[0].role, "sync.WaitGroup.Wait") {
+			t.Errorf("positions[0].role = %q, want a role describing the goroutine state \"sync.WaitGroup.Wait\"", f.positions[0].role)
+		}
+		if f.positions[1] != site {
+			t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+		}
+	})
+
+	t.Run("internal queue subpackage of the dotless sync module is still the user's frame", func(t *testing.T) {
+		dump := `goroutine 7 [chan receive, 2 minutes]:
+sync/internal/queue.(*Queue).Next(...)
+	sync/internal/queue/queue.go:31 +0x45
+main.worker(...)
+	sync/cmd/app/main.go:22 +0x45
+`
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
+		if len(f.positions) != 2 {
+			t.Fatalf("positions = %+v, want sync/internal/queue/queue.go:31 and the spawn site %+v", f.positions, site)
+		}
+		if f.positions[0].file != "sync/internal/queue/queue.go" || f.positions[0].line != 31 {
+			t.Errorf("positions[0] = %+v, want sync/internal/queue/queue.go:31: a subpackage of the dotless sync module outside the main package is still written by the user", f.positions[0])
+		}
+		if f.positions[1] != site {
+			t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+		}
+	})
+
+	jobsDump := `goroutine 7 [chan receive, 2 minutes]:
+main.worker(...)
+	jobs/main.go:22 +0x45
+`
+
+	t.Run("unrelated dotless jobs frame is not in the sync module", func(t *testing.T) {
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(jobsDump, classifier.written)
+		if len(f.positions) != 1 || f.positions[0] != site {
+			t.Errorf("positions = %+v, want only the spawn site %+v: main.worker at jobs/main.go is not a file in the sync module", f.positions, site)
+		}
+	})
+
+	t.Run("dotless jobs module still owns jobs/main.go", func(t *testing.T) {
+		jobsInfo := &debug.BuildInfo{
+			Path: "jobs/cmd/app",
+			Main: debug.Module{Path: "jobs", Version: "(devel)"},
+		}
+		jobsClassifier := sourceClassifier{sources: sourcesOfBuildInfo(jobsInfo)}
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(jobsDump, jobsClassifier.written)
+		if len(f.positions) != 2 {
+			t.Fatalf("positions = %+v, want jobs/main.go:22 and the spawn site %+v", f.positions, site)
+		}
+		if f.positions[0].file != "jobs/main.go" || f.positions[0].line != 22 {
+			t.Errorf("positions[0] = %+v, want jobs/main.go:22: a dotless jobs module still owns its main package file", f.positions[0])
+		}
+		if f.positions[1] != site {
+			t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+		}
+	})
+}

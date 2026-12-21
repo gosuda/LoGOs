@@ -134,6 +134,13 @@ func (s trimmedSources) owns(file string) bool {
 			return false
 		}
 	}
+	dir := ""
+	if i := strings.LastIndexByte(file, '/'); i >= 0 {
+		dir = file[:i]
+	}
+	if dir != s.pkg && isStandardSourceDir(dir) {
+		return false
+	}
 	return true
 }
 
