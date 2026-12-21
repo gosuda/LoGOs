@@ -18,6 +18,7 @@ cd lgo
 logos build -o app.wasm .
 exists app.wasm
 exists app.loader.mjs
+exec node ../arglimit.mjs
 exec node ../check.mjs app.wasm app.loader.mjs text
 stdout '^loader-ok$'
 cp app.loader.mjs ../lgo.loader.mjs
@@ -309,6 +310,28 @@ cmp wasi.loader.mjs ../lgo.loader.mjs
 exec node ../wasi.mjs wasi.wasm wasi.loader.mjs
 stdout '^wasi-ok$'
 cd ..
+
+-- arglimit.mjs --
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import "./lgo/wasm_exec.js";
+
+const go = new Go();
+go.importObject.host = { add: (a, b) => a + b };
+const { instance } = await WebAssembly.instantiate(await readFile("app.wasm"), go.importObject);
+const memory = new Uint8Array(instance.exports.mem.buffer, 4096, 8192 + 64);
+const before = memory.slice();
+go.argv = ["app"];
+// 8 aligned argv bytes, 8152 env bytes and four 8-byte pointers exactly
+// reach the forbidden boundary. One extra byte crosses it after alignment.
+for (const extra of ["", "x"]) {
+  go.env = { K: "é".repeat(4074) + "x" + extra };
+  await assert.rejects(go.run(instance), {
+    message: "total length of command line and environment variables exceeds limit",
+  });
+  assert.deepEqual(memory, before);
+  assert.equal(go._inst, undefined);
+}
 
 -- check.mjs --
 import { readFileSync, statSync } from "node:fs";
