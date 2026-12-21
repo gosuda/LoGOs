@@ -136,3 +136,99 @@ func TestToolchainIsBootstrapped(t *testing.T) {
 		}
 	}
 }
+
+// TestBootstrapInstallGoRootArchives verifies that std archives are
+// installed only on explicit installgoroot=all, only in the final install
+// (native host or cross target), and that the last GODEBUG value wins.
+func TestBootstrapInstallGoRootArchives(t *testing.T) {
+	toolchainSet := slices.Clone(toolchain)
+	slices.Sort(toolchainSet)
+	stage3Want := append([]string{"-a"}, toolchainSet...)
+	toolsSet := slices.Clone(toolsToInstall)
+	slices.Sort(toolsSet)
+	toolsWithStdSet := append(slices.Clone(toolsSet), "std")
+	slices.Sort(toolsWithStdSet)
+
+	countOf := func(list []string, want string) int {
+		n := 0
+		for _, s := range list {
+			if s == want {
+				n++
+			}
+		}
+		return n
+	}
+
+	check := func(t *testing.T, stage string, args, want []string) {
+		t.Helper()
+		if want == nil {
+			if args != nil {
+				t.Errorf("%s: unexpected install %v, want none", stage, args)
+			}
+			return
+		}
+		gotSet := slices.Clone(args)
+		slices.Sort(gotSet)
+		wantSet := slices.Clone(want)
+		slices.Sort(wantSet)
+		if !slices.Equal(gotSet, wantSet) {
+			t.Errorf("%s: installing %v, want exactly %v", stage, gotSet, wantSet)
+		}
+	}
+
+	for _, tt := range []struct {
+		name    string
+		cross   bool
+		godebug string
+		wantStd bool
+	}{
+		{"native/default", false, "", false},
+		{"native/installgoroot=all", false, "installgoroot=all", true},
+		{"native/installgoroot=all,installgoroot=0", false, "installgoroot=all,installgoroot=0", false},
+		{"native/installgoroot=0,installgoroot=all", false, "installgoroot=0,installgoroot=all", true},
+		{"cross/default", true, "", false},
+		{"cross/installgoroot=all", true, "installgoroot=all", true},
+		{"cross/installgoroot=all,installgoroot=0", true, "installgoroot=all,installgoroot=0", false},
+		{"cross/installgoroot=0,installgoroot=all", true, "installgoroot=0,installgoroot=all", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("GODEBUG", tt.godebug)
+			stage3, host, target := bootstrapInstallArgs(tt.cross)
+
+			check(t, "stage3", stage3, stage3Want)
+			if got := countOf(stage3, "std"); got != 0 {
+				t.Errorf("stage3: contains %d %q entries, want 0: %v", got, "std", stage3)
+			}
+
+			wantHost := toolsSet
+			if !tt.cross && tt.wantStd {
+				wantHost = toolsWithStdSet
+			}
+			check(t, "host", host, wantHost)
+
+			var wantTarget []string
+			if tt.cross {
+				wantTarget = toolsSet
+				if tt.wantStd {
+					wantTarget = toolsWithStdSet
+				}
+			}
+			check(t, "target", target, wantTarget)
+
+			wantHostStd := 0
+			if !tt.cross && tt.wantStd {
+				wantHostStd = 1
+			}
+			if got := countOf(host, "std"); got != wantHostStd {
+				t.Errorf("host: contains %d %q entries, want %d: %v", got, "std", wantHostStd, host)
+			}
+			wantTargetStd := 0
+			if tt.cross && tt.wantStd {
+				wantTargetStd = 1
+			}
+			if got := countOf(target, "std"); got != wantTargetStd {
+				t.Errorf("target: contains %d %q entries, want %d: %v", got, "std", wantTargetStd, target)
+			}
+		})
+	}
+}

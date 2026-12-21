@@ -1425,13 +1425,48 @@ var (
 // the same restored GOEXPERIMENT as toolchain2, absorbing any
 // effective-set divergence. The tools passes carry no -a, so the
 // compiler is not rebuilt mid-pass.
+//
+// If the rightmost installgoroot setting in GODEBUG is
+// installgoroot=all, the final tools selection also includes "std": it is
+// appended to a clone of toolsToInstall for host on a native build
+// and for target on a cross build. Stage3, the non-opt-in defaults,
+// and the shared toolsToInstall slice are left untouched.
+// cmdbootstrap strips "std" from that selection and installs it separately
+// after the staleness checks, using the final go command: installing the std
+// archives during the tools pass leaves GOROOT dependency archives on disk
+// that the toolchain binaries were not linked against, so the toolchain
+// checks then report the toolchain commands stale.
 func bootstrapInstallArgs(cross bool) (stage3, host, target []string) {
 	stage3 = append([]string{"-a"}, toolchain...)
 	host = toolsToInstall
 	if cross {
 		target = toolsToInstall
 	}
+	installStd := false
+	for _, field := range strings.Split(os.Getenv("GODEBUG"), ",") {
+		name, value, ok := strings.Cut(field, "=")
+		if ok && name == "installgoroot" {
+			installStd = value == "all"
+		}
+	}
+	if installStd {
+		if cross {
+			target = append(slices.Clone(toolsToInstall), "std")
+		} else {
+			host = append(slices.Clone(toolsToInstall), "std")
+		}
+	}
 	return
+}
+
+// withoutStd removes the std target from a bootstrap install selection,
+// reporting whether it was present. cmdbootstrap installs std separately,
+// after the staleness checks.
+func withoutStd(targets []string) ([]string, bool) {
+	if !slices.Contains(targets, "std") {
+		return targets, false
+	}
+	return slices.DeleteFunc(slices.Clone(targets), func(target string) bool { return target == "std" }), true
 }
 
 // The bootstrap command builds and installs the host and target commands.
@@ -1605,6 +1640,9 @@ func cmdbootstrap() {
 		xprintf("\n")
 	}
 	stage3, host, target := bootstrapInstallArgs(goos != oldgoos || goarch != oldgoarch)
+	host, hostStd := withoutStd(host)
+	target, targetStd := withoutStd(target)
+	installStd := hostStd || targetStd
 	xprintf("Building Go toolchain3 using go_bootstrap and Go toolchain2.\n")
 	goInstall(toolenv(), goBootstrap, stage3...)
 	if debug {
@@ -1656,6 +1694,10 @@ func cmdbootstrap() {
 		run("", ShowOutput|CheckExit, pathf("%s/compile", tooldir), "-V=full")
 		checkNotStale(toolenv(), goBootstrap, toolchain...)
 		copyfile(pathf("%s/compile4", tooldir), pathf("%s/compile", tooldir), writeExec)
+	}
+	if installStd {
+		xprintf("Installing std for %s/%s.\n", goos, goarch)
+		goInstall(toolenv(), gorootBinGo, "std")
 	}
 
 	// Check that there are no new files in $GOROOT/bin other than
