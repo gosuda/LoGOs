@@ -116,6 +116,12 @@ func (f reflectionSizeFixture) build(t *testing.T, v reflectionLookup, flags str
 	return exe, out
 }
 
+func reflectionPayloadDependency(dumpdep []byte, method, payload string) bool {
+	return bytes.Contains(dumpdep, []byte("\n"+method+" -> "+payload+"\n")) ||
+		(bytes.Contains(dumpdep, []byte("\n"+method+" -> "+"TOC."+payload+"\n")) &&
+			bytes.Contains(dumpdep, []byte("\n"+"TOC."+payload+" -> "+payload+"\n")))
+}
+
 func (f reflectionSizeFixture) checkSymbols(t *testing.T, v reflectionLookup) {
 	t.Helper()
 	exe, deps := f.build(t, v, "-dumpdep")
@@ -131,8 +137,77 @@ func (f reflectionSizeFixture) checkSymbols(t *testing.T, v reflectionLookup) {
 				t.Errorf("%s: -dumpdep reaches %s = %t, want %t", v.name, sym, got, want)
 			}
 		}
-		if want && !bytes.Contains(deps, []byte("\n"+method+" -> "+payload+"\n")) {
+		if want && !reflectionPayloadDependency(deps, method, payload) {
 			t.Errorf("%s: missing -dumpdep edge %s -> %s", v.name, method, payload)
+		}
+	}
+}
+
+func TestReflectionPayloadDependency(t *testing.T) {
+	const method = "main.Target.Alpha"
+	const payload = "main.AlphaPayload"
+	const toc = "TOC.main.AlphaPayload"
+	tests := []struct {
+		name    string
+		dumpdep string
+		want    bool
+	}{
+		{
+			name:    "direct edge",
+			dumpdep: "\n" + method + " -> " + payload + "\n",
+			want:    true,
+		},
+		{
+			name: "two edges via TOC.main.AlphaPayload",
+			dumpdep: "\n" + method + " -> " + toc + "\n" +
+				toc + " -> " + payload + "\n",
+			want: true,
+		},
+		{
+			name:    "missing second hop",
+			dumpdep: "\n" + method + " -> " + toc + "\n",
+			want:    false,
+		},
+		{
+			name: "wrong payload after TOC.main.AlphaPayload",
+			dumpdep: "\n" + method + " -> " + toc + "\n" +
+				toc + " -> main.BetaPayload\n",
+			want: false,
+		},
+		{
+			name: "unrelated method via TOC.main.AlphaPayload",
+			dumpdep: "\nmain.Target.Beta -> " + toc + "\n" +
+				toc + " -> " + payload + "\n",
+			want: false,
+		},
+		{
+			name: "same-name substring method",
+			dumpdep: "\nmain.Target.AlphaExtra -> " + toc + "\n" +
+				toc + " -> " + payload + "\n",
+			want: false,
+		},
+		{
+			name: "same-name substring payload",
+			dumpdep: "\n" + method + " -> " + toc + "\n" +
+				toc + " -> main.AlphaPayloadExtra\n",
+			want: false,
+		},
+		{
+			name: "two edges via unrelated .TOC.main.AlphaPayload anchor",
+			dumpdep: "\n" + method + " -> .TOC.main.AlphaPayload\n" +
+				".TOC.main.AlphaPayload -> " + payload + "\n",
+			want: false,
+		},
+		{
+			name: "two edges via TOC.main.BetaPayload anchor",
+			dumpdep: "\n" + method + " -> TOC.main.BetaPayload\n" +
+				"TOC.main.BetaPayload -> " + payload + "\n",
+			want: false,
+		},
+	}
+	for _, tc := range tests {
+		if got := reflectionPayloadDependency([]byte(tc.dumpdep), method, payload); got != tc.want {
+			t.Errorf("%s: reflectionPayloadDependency(%q) = %t, want %t", tc.name, tc.dumpdep, got, tc.want)
 		}
 	}
 }
