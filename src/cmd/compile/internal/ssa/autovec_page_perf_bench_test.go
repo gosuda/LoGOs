@@ -69,7 +69,7 @@ func BenchmarkSequentialMatch(b *testing.B) {
 				if h == last {
 					break
 				}
-				if p := autovecMatch(f, h); p != nil {
+				if p, _ := autovecMatch(f, h); p != nil {
 					p.rewrite()
 				}
 			}
@@ -79,8 +79,8 @@ func BenchmarkSequentialMatch(b *testing.B) {
 			f.Sdom()
 			b.ReportAllocs()
 			for b.Loop() {
-				if autovecMatch(f, last) == nil {
-					b.Fatal("last loop did not match")
+				if p, reason := autovecMatch(f, last); p == nil {
+					b.Fatalf("last loop did not match: %s", reason)
 				}
 			}
 		})
@@ -94,9 +94,9 @@ func BenchmarkPageRewrite(b *testing.B) {
 	for b.Loop() {
 		var h *Block
 		f, h = pageBenchLoops(c, cache, 1, 32)
-		p := autovecMatch(f, h)
+		p, reason := autovecMatch(f, h)
 		if p == nil {
-			b.Fatal("shared expression did not match")
+			b.Fatalf("shared expression did not match: %s", reason)
 		}
 		p.rewrite()
 	}

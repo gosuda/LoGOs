@@ -2837,6 +2837,13 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	if id, ok := b.gccCompilerIDCache[compiler]; ok {
 		return id, ok
 	}
+	remember := func(id cache.ActionID) (cache.ActionID, bool) {
+		if b.gccCompilerIDCache == nil {
+			b.gccCompilerIDCache = make(map[string]cache.ActionID)
+		}
+		b.gccCompilerIDCache[compiler] = id
+		return id, true
+	}
 
 	// We hash the compiler's full path to get a cache entry key.
 	// That cache entry holds a validation description,
@@ -2861,26 +2868,29 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	fmt.Fprintf(h, "gccCompilerID %q", exe)
 	key := h.Sum()
 	data, _, err := cache.GetBytes(cache.Default(), key)
-	if err == nil && len(data) > len(id) {
-		stats := strings.Split(string(data[:len(data)-len(id)]), "\x00")
-		if len(stats)%2 != 0 {
+	if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
+		stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
+		if len(stats) != 2 && len(stats) != 4 {
 			goto Miss
 		}
-		for i := 0; i+2 <= len(stats); i++ {
+		if stats[0] != exe || len(stats) == 4 && stats[2] == exe {
+			goto Miss
+		}
+		for i := 0; i < len(stats); i += 2 {
 			info, err := os.Stat(stats[i])
 			if err != nil || statString(info) != stats[i+1] {
 				goto Miss
 			}
 		}
-		copy(id[:], data[len(data)-len(id):])
-		return id, true
+		copy(id[:], data[n:])
+		return remember(id)
 	Miss:
 	}
 
 	// Validation failed. Compute a new description (in buf) and compiler ID (in h).
 	// For now, there are only at most two filenames in the stat information.
 	// The first one is the compiler executable we invoke.
-	// The second is the underlying compiler as reported by -v -###
+	// The second is the underlying compiler as reported by -###
 	// (see b.gccToolID implementation in buildid.go).
 	toolID, exe2, err := b.gccToolID(compiler, "c")
 	if err != nil {
@@ -2909,11 +2919,7 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	buf.Write(id[:])
 
 	cache.PutBytes(cache.Default(), key, buf.Bytes())
-	if b.gccCompilerIDCache == nil {
-		b.gccCompilerIDCache = make(map[string]cache.ActionID)
-	}
-	b.gccCompilerIDCache[compiler] = id
-	return id, true
+	return remember(id)
 }
 
 // gccArchArgs returns arguments to pass to gcc based on the architecture.

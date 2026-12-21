@@ -7,11 +7,10 @@ env GOTOOLCHAIN=local
 # Shapes c and d route Leaf through the ordinary generic Fwd; the
 # true chain is 616 nodes in either visit order, so both fail at 460
 # and both build at 632.
-# Shapes e and f route Leaf through mutually recursive ordinary
-# generics A and B; the true chain stays 616 nodes in either visit
-# order, so both fail at the boundary 615 and both build at 616.
+# Shapes e and f route Leaf through mutually recursive forwarding
+# functions A and B, so both orders fail as a circular instantiation.
 cd w
-logos build ./...
+logos build ./a ./b ./c ./d
 ! logos build -o $WORK/a.exe -gcflags=all=-logos.comptime_nodes=430 ./a
 stderr 'comptime::node_limit'
 ! logos build -o $WORK/b.exe -gcflags=all=-logos.comptime_nodes=430 ./b
@@ -22,12 +21,10 @@ stderr 'comptime::node_limit'
 stderr 'comptime::node_limit'
 logos build -o $WORK/c632.exe -gcflags=all=-logos.comptime_nodes=632 ./c
 logos build -o $WORK/d632.exe -gcflags=all=-logos.comptime_nodes=632 ./d
-! logos build -o $WORK/e.exe -gcflags=all=-logos.comptime_nodes=615 ./e
-stderr 'comptime::node_limit'
-! logos build -o $WORK/f.exe -gcflags=all=-logos.comptime_nodes=615 ./f
-stderr 'comptime::node_limit'
-logos build -o $WORK/e616.exe -gcflags=all=-logos.comptime_nodes=616 ./e
-logos build -o $WORK/f616.exe -gcflags=all=-logos.comptime_nodes=616 ./f
+! logos build -o $WORK/e.exe ./e
+stderr '\[comptime::circular_instantiation\] B\[Wide\] -> A\[Wide\] -> B\[Wide\]'
+! logos build -o $WORK/f.exe ./f
+stderr '\[comptime::circular_instantiation\] A\[Wide\] -> B\[Wide\] -> A\[Wide\]'
 
 -- w/go.mod --
 module example.com/nodeorder

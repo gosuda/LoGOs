@@ -56,7 +56,7 @@ jobs:
       - id: route
         run: GITHUB_SHA="${{ github.event.pull_request.head.sha || github.sha }}" bash .github/scripts/route.sh
         env:
-          INPUT_SUITES: ${{ inputs.suites || 'all' }}
+          INPUT_SUITES: ${{ inputs.suites }}
           PUSH_BEFORE_SHA: ${{ github.event.before }}
           PUSH_AFTER_SHA: ${{ github.event.after }}
 

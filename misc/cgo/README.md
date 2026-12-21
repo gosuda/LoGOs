@@ -110,6 +110,72 @@ This job checks measurement admission and the latency threshold. It does not
 manufacture a floor or grant G6 promotion without the remaining evidence
 required by logos-doc/IMPLEMENTATION.md.
 
+## Matched latency baseline
+
+`latency.mjs` measures `BenchmarkCgoOptNocallback` in
+`cmd/cgo/internal/testlogos`. Each iteration calls
+`callSlowNocallback(value & 1023, 1)` and uses the result as the next input.
+The Go benchmark stores the final result in a sink. Both builds call the same
+C function, `int slow_nocallback(int, int)`, which adds its arguments. It has
+`#cgo nocallback`, not `noescape`. The baseline uses
+`nologoscgoopt,nologosfastcgo` and the candidate uses
+`logoscgoopt,nologosfastcgo`. Both run with `GOMAXPROCS=1`.
+
+The lower bound remains unresolved. A C-only call or a fastcall wrapper would
+omit work required by the ordinary cgo ABI: the runtime transition, callback
+guard, result-frame store and return, and scheduler and GC coordination. This
+scalar workload passes no Go pointer. It neither relaxes ordinary pointer
+lifetime rules nor measures the cost of passing a pointer. Run the focused
+correctness checks separately. This comparison changes no runtime default,
+reference band or promotion criterion.
+
+After building the fork, set `HOME`, `PATH`, `RUNNER_TEMP` and `TASKSET`.
+`TASKSET` must name a verified taskset executable inside `RUNNER_TEMP`. Use a
+new evidence directory outside the checkout for each invocation. The smoke
+command builds both binaries and checks one 1,000-call row from each on an
+allowed CPU. It skips calibration and source fingerprinting and never scores
+the timings.
+
+    node --test misc/cgo/latency.test.mjs
+    node misc/cgo/latency.mjs --smoke "$RUNNER_TEMP/cgo-evidence/smoke-01"
+
+For evidence, use a clean checkout and reserve a physical core on a controlled
+Linux host. Keep other work off its SMT siblings. Affinity alone does not
+reserve the core. Set `CPU` to one allowed logical CPU on that core and record
+the isolation and frequency policy with the results. Do not set a threshold
+from a shared host.
+
+    node misc/cgo/latency.mjs --cpu "$CPU" "$RUNNER_TEMP/cgo-evidence/latency-01"
+
+Two-second pilots select a shared call count. Fixed pilots must reach one
+second of useful work on both builds. The command freezes that count, runs
+three warmup pairs and then ten timed pairs by default. `--warmups` and
+`--pairs` can increase these counts. The first build alternates between
+pairs. A timed row below one second blocks the campaign. Start a fresh one
+with a new count rather than replacing samples or pairing across campaigns.
+
+`builds.json` records the source and toolchain fingerprint, binary hashes,
+sizes, experiment settings and CPU topology. `runs.jsonl` keeps each row,
+including warmups and outliers, with its order and command log path.
+`summary.json` reports the timed distributions, sample SD / median, signed
+pairs and verdict. Latency is the Go benchmark's `ns/op`, excluding process
+startup. Useful seconds equal the frozen count times `ns/op` divided by 1e9.
+Each difference is **baseline minus candidate** in ns/op. Positive means
+the enabled build took less time.
+
+A sample SD above 20% of either build's median gives `noise-blocked`, an
+inconclusive result. The command then runs `perf stat` separately for CPU
+time, migrations, context switches and cycles. Check the diagnostic logs
+and the before/after frequency, thermal and cgroup counters. Missing counters
+are null, not zero. A failed diagnostic cannot establish the cause of noise.
+
+To report a direction, all pairs must agree. Both the median difference and
+the entire two-sided 95% paired t interval for the mean must lie beyond the
+larger build SD on that side of zero. The interval uses `pairs - 1` degrees
+of freedom, conservatively capped at 30. Otherwise the result is
+`inconclusive-difference-within-noise`. This is a matched reference
+measurement, not the separate hyperfine promotion gate.
+
 ## Reproduction
 
 After building the fork, set HOME, PATH, RUNNER_TEMP, and UPROOT1274 to the stock
