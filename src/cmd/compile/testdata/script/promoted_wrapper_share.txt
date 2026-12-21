@@ -18,19 +18,12 @@ stderr -count=1 'main\.\(\*E\)\.Add STEXT'
 ! stderr 'main\.\(\*C\)\.Add STEXT'
 ! stderr 'main\.\(\*D\)\.Add STEXT'
 
-# Each real call site, whether CALL, BL, or a tail-call branch,
-# carries one `rel R_CALL*` relocation to its target symbol in the
-# -S dump. The R_CALL prefix covers the per-architecture spellings
-# (R_CALL, R_CALLARM, R_CALLARM64, R_CALLPOWER, R_CALLLOONG64).
-# Counting these relocations rather than every mention avoids
-# matching the STEXT definition or TEXT/FUNCDATA lines that also
-# name the symbol. The shared offset-0 (*S).Add wrapper must show
-# two call relocations (one from useA, one from useB), and each
-# distinct wrapper exactly one.
-stderr -count=2 'R_CALL.*\.embed\.1\.0\.main\.\(\*S\)\.Add'
-stderr -count=1 'R_CALL.*\.embed\.1\.0\.main\.\(\*U\)\.Add'
-stderr -count=1 'R_CALL.*\.embed\.1\.8\.main\.\(\*S\)\.Add'
-stderr -count=1 'R_CALL.*main\.\(\*E\)\.Add'
+# Direct-call relocations only: t= excludes R_METHODOFF, R_ADDR, R_CALLIND.
+# Shared offset-0 (*S).Add has two call sites; each other wrapper has one.
+stderr -count=2 't=R_(CALL(ARM64|ARM|LOONG64|MIPS|POWER)?|RISCV_CALL|RISCV_JAL) main\.\.embed\.1\.0\.main\.\(\*S\)\.Add\+'
+stderr -count=1 't=R_(CALL(ARM64|ARM|LOONG64|MIPS|POWER)?|RISCV_CALL|RISCV_JAL) main\.\.embed\.1\.0\.main\.\(\*U\)\.Add\+'
+stderr -count=1 't=R_(CALL(ARM64|ARM|LOONG64|MIPS|POWER)?|RISCV_CALL|RISCV_JAL) main\.\.embed\.1\.8\.main\.\(\*S\)\.Add\+'
+stderr -count=1 't=R_(CALL(ARM64|ARM|LOONG64|MIPS|POWER)?|RISCV_CALL|RISCV_JAL) main\.\(\*E\)\.Add\+'
 
 # The linked binary likewise contains each distinct wrapper once and
 # no per-receiver wrappers for A, B, C, or D. The $ anchor excludes
