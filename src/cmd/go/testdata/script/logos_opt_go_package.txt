@@ -2,7 +2,7 @@ env GOPROXY=off
 env GOTOOLCHAIN=local
 
 # Row O-A03: the -O level effects reach Go packages, under logos and plain go.
-# The -O=3 budgets below come from the flagsFor registry; -O=2 is the
+# The -O=3 budgets below come from the optLevelFlags registry; -O=2 is the
 # second tier so both non-default tiers are pinned on a Go package.
 cd gomod
 logos build -a -x -O=3 .

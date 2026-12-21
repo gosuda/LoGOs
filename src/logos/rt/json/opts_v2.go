@@ -159,15 +159,7 @@ func callerOptionsAreDefaultMasked(opts jsontext.Options, want *optionsLayout, w
 }
 
 func optionsEqualV1DefaultByReflection(rv reflect.Value) bool {
-	return optionsEqualDefaultByReflection(rv, v1DefaultOptions)
-}
-
-func optionsEqualV2DefaultByReflection(rv reflect.Value) bool {
-	return optionsEqualDefaultByReflection(rv, v2DefaultOptions)
-}
-
-func optionsEqualDefaultByReflection(rv reflect.Value, wantAny any) bool {
-	return optionsEqualDefaultByReflectionMasked(rv, wantAny, v1CallOptionMask)
+	return optionsEqualDefaultByReflectionMasked(rv, v1DefaultOptions, v1CallOptionMask)
 }
 
 func optionsEqualDefaultByReflectionMasked(rv reflect.Value, wantAny any, mask uint64) bool {
