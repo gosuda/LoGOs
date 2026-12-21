@@ -262,11 +262,14 @@ func TestLinknameMismatchDottedImport(t *testing.T) {
 	const src = `package p
 import _ "unsafe"
 
-//go:linkname bad github.com/foo/bar.v2.Fn
+//go:linkname bad github.com/foo/bar%2ev2.Fn
 func bad(n int)
 
-//go:linkname good github.com/foo/bar.v2.Fn
+//go:linkname good github.com/foo/bar%2ev2.Fn
 func good()
+
+//go:linkname raw github.com/foo/bar.v2.Fn
+func raw(n int)
 `
 	in := checkSrc(t, KindGo, "x.go", src)
 	dep := types2.NewPackage("github.com/foo/bar.v2", "bar")

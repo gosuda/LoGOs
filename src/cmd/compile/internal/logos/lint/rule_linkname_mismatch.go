@@ -11,6 +11,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/objabi"
 )
 
 // linknameMismatch is correctness::linkname_mismatch (SPEC Sec 1.2): a
@@ -94,17 +95,15 @@ func reportLinknameMismatch(pass *Pass, locals map[string]types2.Object, ln link
 	if !pos.IsKnown() {
 		pos = ln.Pos
 	}
-	imported := packageInImportGraph(pass, ln.Remote)
+	imported, remote := packageInImportGraph(pass, ln.Remote)
 	if imported == nil {
 		return
 	}
-	pkgPath := imported.Path()
-	remote := ln.Remote[len(pkgPath)+1:]
 	target := linkedSymbol(imported, remote)
 	if target == nil && pass.in.Importer != nil {
 		// A package reached only transitively carries just the objects the
 		// intermediate package references; import it in full for the rest.
-		if full, err := pass.in.Importer.Import(pkgPath); err == nil {
+		if full, err := pass.in.Importer.Import(imported.Path()); err == nil {
 			target = linkedSymbol(full, remote)
 		}
 	}
@@ -137,11 +136,12 @@ func methodExpressionType(t types2.Type) types2.Type {
 	return types2.NewSignatureType(nil, nil, nil, types2.NewTuple(vars...), sig.Results(), sig.Variadic())
 }
 
-func packageInImportGraph(pass *Pass, remote string) *types2.Package {
+func packageInImportGraph(pass *Pass, remote string) (*types2.Package, string) {
 	if pass.in.Pkg == nil {
-		return nil
+		return nil, ""
 	}
 	var longest *types2.Package
+	var symbol string
 	seen := make(map[*types2.Package]bool)
 	queue := slices.Clone(pass.in.Pkg.Imports())
 	for len(queue) > 0 {
@@ -151,18 +151,19 @@ func packageInImportGraph(pass *Pass, remote string) *types2.Package {
 			continue
 		}
 		seen[imp] = true
-		path := imp.Path()
-		if len(remote) > len(path) && remote[len(path)] == '.' && strings.HasPrefix(remote, path) {
-			if !strings.Contains(remote[len(path)+1:], ".") {
-				return imp
+		rest, ok := strings.CutPrefix(remote, objabi.PathToPrefix(imp.Path()))
+		if ok && strings.HasPrefix(rest, ".") {
+			name := rest[1:]
+			if !strings.Contains(name, ".") {
+				return imp, name
 			}
-			if longest == nil || len(path) > len(longest.Path()) {
-				longest = imp
+			if longest == nil || len(name) < len(symbol) {
+				longest, symbol = imp, name
 			}
 		}
 		queue = append(queue, imp.Imports()...)
 	}
-	return longest
+	return longest, symbol
 }
 
 // linkedSymbol resolves name in pkg: a plain function or variable, or a
