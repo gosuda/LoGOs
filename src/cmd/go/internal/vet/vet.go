@@ -239,7 +239,10 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 	}
 	vetLogos := cfg.Logos
 	firstProduction := -1
-	if vetLogos {
+	// Vet stops on a production error. Fix schedules production packages
+	// alongside independent targets after filtering out ineligible packages.
+	fixLogos := vetLogos && cmd.Name() == "fix"
+	if vetLogos && !fixLogos {
 		firstProduction = slices.IndexFunc(pkgs, isLogosProductionPackage)
 	}
 	var buildCache cache.Cache
@@ -293,6 +296,12 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 				continue
 			}
 		}
+		production := fixLogos && isLogosProductionPackage(p)
+		if production {
+			// VetLogos compiles LoGOs sources without running the analyzer.
+			// Keep the production build even when tests create a variant.
+			addVetAction(p)
+		}
 		_, ptest, pxtest, perr := load.TestPackagesFor(moduleLoader, ctx, pkgOpts, p, nil)
 		if perr != nil {
 			base.Errorf("%v", perr.Error)
@@ -304,7 +313,9 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 		}
 		if len(ptest.GoFiles) > 0 || len(ptest.CgoFiles) > 0 {
 			// The test package includes all the files of primary package.
-			addVetAction(ptest)
+			if !production || ptest != p {
+				addVetAction(ptest)
+			}
 		}
 		if pxtest != nil {
 			addVetAction(pxtest)
