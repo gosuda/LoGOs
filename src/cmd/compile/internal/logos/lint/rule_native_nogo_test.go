@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"cmd/compile/internal/types2"
 	"internal/testenv"
 )
 
@@ -253,6 +254,29 @@ var keep = sync.Mutex{}
 				t.Errorf("results = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestLinknameMismatchDottedImport(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	const src = `package p
+import _ "unsafe"
+
+//go:linkname bad github.com/foo/bar.v2.Fn
+func bad(n int)
+
+//go:linkname good github.com/foo/bar.v2.Fn
+func good()
+`
+	in := checkSrc(t, KindGo, "x.go", src)
+	dep := types2.NewPackage("github.com/foo/bar.v2", "bar")
+	good := in.Pkg.Scope().Lookup("good").(*types2.Func)
+	dep.Scope().Insert(types2.NewFunc(good.Pos(), dep, "Fn", good.Signature()))
+	in.Pkg.SetImports(append(in.Pkg.Imports(), dep))
+	got := summarize(Run(in))
+	want := []string{"5 correctness::linkname_mismatch deny"}
+	if !slices.Equal(got, want) {
+		t.Errorf("results = %q, want %q", got, want)
 	}
 }
 

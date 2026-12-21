@@ -14,7 +14,7 @@ import (
 )
 
 // linknameMismatch is correctness::linkname_mismatch (SPEC Sec 1.2): a
-// //go:linkname local pkg.name whose pkg is a direct import of this package,
+// //go:linkname local pkg.name whose pkg is in this package's import graph,
 // whose symbol is visible in that import's export data, and whose signature
 // differs from the local declaration. A remote the import graph cannot
 // resolve is not checked, because there is no export data to compare.
@@ -94,14 +94,12 @@ func reportLinknameMismatch(pass *Pass, locals map[string]types2.Object, ln link
 	if !pos.IsKnown() {
 		pos = ln.Pos
 	}
-	pkgPath, remote, ok := strings.Cut(ln.Remote, ".")
-	if !ok {
-		return
-	}
-	imported := packageInImportGraph(pass, pkgPath)
+	imported := packageInImportGraph(pass, ln.Remote)
 	if imported == nil {
 		return
 	}
+	pkgPath := imported.Path()
+	remote := ln.Remote[len(pkgPath)+1:]
 	target := linkedSymbol(imported, remote)
 	if target == nil && pass.in.Importer != nil {
 		// A package reached only transitively carries just the objects the
@@ -139,10 +137,11 @@ func methodExpressionType(t types2.Type) types2.Type {
 	return types2.NewSignatureType(nil, nil, nil, types2.NewTuple(vars...), sig.Results(), sig.Variadic())
 }
 
-func packageInImportGraph(pass *Pass, path string) *types2.Package {
+func packageInImportGraph(pass *Pass, remote string) *types2.Package {
 	if pass.in.Pkg == nil {
 		return nil
 	}
+	var longest *types2.Package
 	seen := make(map[*types2.Package]bool)
 	queue := slices.Clone(pass.in.Pkg.Imports())
 	for len(queue) > 0 {
@@ -152,12 +151,18 @@ func packageInImportGraph(pass *Pass, path string) *types2.Package {
 			continue
 		}
 		seen[imp] = true
-		if imp.Path() == path {
-			return imp
+		path := imp.Path()
+		if len(remote) > len(path) && remote[len(path)] == '.' && strings.HasPrefix(remote, path) {
+			if !strings.Contains(remote[len(path)+1:], ".") {
+				return imp
+			}
+			if longest == nil || len(path) > len(longest.Path()) {
+				longest = imp
+			}
 		}
 		queue = append(queue, imp.Imports()...)
 	}
-	return nil
+	return longest
 }
 
 // linkedSymbol resolves name in pkg: a plain function or variable, or a
