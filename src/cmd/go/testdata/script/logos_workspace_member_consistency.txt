@@ -60,6 +60,19 @@ cd $WORK/gopath/src/caller
 # outside sibling member, ../ and ./../ name the workspace root, and the
 # union keeps only the members below it, never the sibling wsx whose name
 # merely extends ws.
+env GOWORK=$WORK/gopath/src/vws/go.work
+cd $WORK/gopath/src
+logos list -mod=readonly ./vws/v...
+stdout '^example.com/viewer$'
+! stdout 'example.com/tools|example.com/nested'
+logos list -mod=readonly $WORK/gopath/src/vws/v.../tool
+stdout '^example.com/viewer/tool$'
+! stdout 'example.com/tools|example.com/nested'
+logos list -mod=readonly ./vws/vendor/...
+stdout '^example.com/tools/tool$'
+! stdout 'example.com/viewer'
+logos list -mod=readonly $WORK/gopath/src/vws/vendor/tool
+stdout '^example.com/tools/tool$'
 env GOWORK=$WORK/gopath/src/ws/go.work
 cd $WORK/gopath/src
 logos list ./ws/...
@@ -224,6 +237,32 @@ go 1.23
 
 use ./a
 use ./b
+-- vws/go.work --
+go 1.23
+
+use ./viewer
+use ./vendor
+use ./vendor/nested
+-- vws/viewer/go.mod --
+module example.com/viewer
+
+go 1.23
+-- vws/viewer/viewer.go --
+package viewer
+-- vws/viewer/tool/tool.go --
+package tool
+-- vws/vendor/go.mod --
+module example.com/tools
+
+go 1.23
+-- vws/vendor/tool/tool.go --
+package tool
+-- vws/vendor/nested/go.mod --
+module example.com/nested
+
+go 1.23
+-- vws/vendor/nested/nested.go --
+package nested
 -- ws/go.work --
 go 1.23
 

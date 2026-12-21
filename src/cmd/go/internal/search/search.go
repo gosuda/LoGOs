@@ -316,6 +316,17 @@ func (m *Match) MatchDirs(modRoots []string) {
 	i := strings.Index(cleanPattern, "...")
 	dir, _ := filepath.Split(cleanPattern[:i])
 
+	m.matchDirs(modRoots, dir, prefix, match)
+}
+
+// MatchWorkspaceMember scans a member root using the original absolute
+// workspace pattern's predicate, even when the wildcard spans the root.
+func (m *Match) MatchWorkspaceMember(root string, match func(string) bool) {
+	m.Dirs = []string{}
+	m.matchDirs([]string{root}, root, "", match)
+}
+
+func (m *Match) matchDirs(modRoots []string, dir, prefix string, match func(string) bool) {
 	// pattern begins with ./ or ../.
 	// path.Clean will discard the ./ but not the ../.
 	// We need to preserve the ./ for pattern matching

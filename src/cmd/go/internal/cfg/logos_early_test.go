@@ -643,6 +643,35 @@ func TestWorkspaceWildcardFromParent(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWildcardVendorMember(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	work := filepath.Join(ws, "go.work")
+	t.Setenv("GOWORK", work)
+	writeFile(t, work, "go 1.27\n\nuse (\n\t./viewer\n\t./vendor\n\t./vendor/nested\n)\n")
+	writeGoModule(t, filepath.Join(ws, "viewer"), "example.com/viewer")
+	writeFile(t, filepath.Join(ws, "vendor", "go.mod"), "module example.com/tools\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(ws, "vendor", "tool", "tool.lgo"), "package tool\n")
+	writeLogosModule(t, filepath.Join(ws, "vendor", "nested"), "example.com/nested")
+	t.Chdir(parent)
+	for _, prefix := range []string{"./ws/", filepath.ToSlash(ws) + "/"} {
+		for _, pattern := range []string{"...", "v...", "v.../tool", "v.../nested"} {
+			if patternMeetsLogos(prefix + pattern) {
+				t.Errorf("%s matched a package beneath vendor", prefix+pattern)
+			}
+		}
+		for _, pattern := range []string{"vendor/...", "vendor/tool/..."} {
+			if !patternMeetsLogos(prefix + pattern) {
+				t.Errorf("%s missed the explicitly named vendor subtree", prefix+pattern)
+			}
+		}
+	}
+	writeFile(t, filepath.Join(ws, "viewer", "tool", "tool.lgo"), "package tool\n")
+	if !patternMeetsLogos("./ws/v.../tool") {
+		t.Error("partial wildcard missed viewer/tool")
+	}
+}
+
 func TestParentWildcardMeetsLogos(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/w\n\ngo 1.27\n")

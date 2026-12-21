@@ -96,6 +96,11 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 		return false
 	}
 	pre = cfg.WorkspacePatternPrefix(cwd, absDir, pre)
+	var match func(string) bool
+	if filepath.IsAbs(filepath.FromSlash(pre)) {
+		// A member is a walk root, not a literal part of the wildcard.
+		match = pkgpattern.MatchPattern(filepath.ToSlash(filepath.Clean(pre + "..." + suffix)))
+	}
 
 	seen := make(map[string]bool)
 	m.Dirs = []string{}
@@ -104,12 +109,21 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 			continue
 		}
 		mr = filepath.Clean(mr)
-		sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
-		if !ok {
-			continue
+		var subMatch *search.Match
+		if match != nil {
+			if _, ok := cfg.MemberPatternRest(absDir, mr, pre); !ok {
+				continue
+			}
+			subMatch = search.NewMatch(m.Pattern())
+			subMatch.MatchWorkspaceMember(mr, match)
+		} else {
+			sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
+			if !ok {
+				continue
+			}
+			subMatch = search.NewMatch(sub)
+			subMatch.MatchDirs([]string{mr})
 		}
-		subMatch := search.NewMatch(sub)
-		subMatch.MatchDirs([]string{mr})
 		m.Errs = append(m.Errs, subMatch.Errs...)
 		for _, d := range subMatch.Dirs {
 			if !seen[d] {
@@ -162,9 +176,7 @@ func memberSubPattern(ld *Loader, pre, suffix, mr, absDir string) (string, bool)
 	// still matches cmdtool for ./cmd..., instead of narrowing to
 	// cmd/... .
 	wild := "..."
-	// When the prefix already matched the member name, start the walk
-	// at the member, not its parent (which skips nested modules).
-	if strings.HasSuffix(pre, "/") || rest == "" && suffix == "" && filepath.IsAbs(filepath.FromSlash(pre)) {
+	if strings.HasSuffix(pre, "/") {
 		wild = "/..."
 	}
 	return filepath.ToSlash(filepath.Clean(base + wild + suffix)), true

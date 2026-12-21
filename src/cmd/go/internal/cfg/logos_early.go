@@ -892,6 +892,12 @@ func localPatternMeetsLogos(p string) bool {
 func workspacePatternMeetsLogos(s logosScope, p, cwd string) bool {
 	pre, suffix, _ := strings.Cut(filepath.ToSlash(p), "...")
 	pre = WorkspacePatternPrefix(cwd, s.workDir, pre)
+	var match, treeCanMatch func(string) bool
+	if filepath.IsAbs(filepath.FromSlash(pre)) {
+		pattern := filepath.ToSlash(filepath.Clean(pre + "..." + suffix))
+		match = pkgpattern.MatchPattern(pattern)
+		treeCanMatch = pkgpattern.TreeCanMatchPattern(pattern)
+	}
 	for _, m := range s.members {
 		root := m.root
 		if !filepath.IsAbs(root) {
@@ -901,7 +907,11 @@ func workspacePatternMeetsLogos(s logosScope, p, cwd string) bool {
 		if !ok {
 			continue
 		}
-		if memberTreeMeetsLogos(root, rest, suffix, pre) {
+		if match != nil {
+			if walkLocalLogos(root, "", "", true, match, treeCanMatch, parseLogosIgnorePatterns(root), root) {
+				return true
+			}
+		} else if memberTreeMeetsLogos(root, rest, suffix, pre) {
 			return true
 		}
 	}
