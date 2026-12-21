@@ -177,22 +177,15 @@ func (fc *funcLower) calleeFunc(fun syntax.Expr) (*types2.Func, bool) {
 func genericTarget(fc *funcLower, fun syntax.Expr) bool {
 	// Both indexing and instantiation use IndexExpr. Only a generic
 	// function can remain at the call for argument type inference.
-	return typeParamCount(fc, fun) > 0
-}
-
-func typeParamCount(fc *funcLower, fun syntax.Expr) int {
 	if index, ok := syntax.Unparen(fun).(*syntax.IndexExpr); ok {
 		fun = index.X
 	}
 	fn, ok := fc.calleeFunc(fun)
 	if !ok {
-		return 0
+		return false
 	}
 	sig, ok := fn.Type().(*types2.Signature)
-	if !ok || sig.TypeParams() == nil {
-		return 0
-	}
-	return sig.TypeParams().Len()
+	return ok && sig.TypeParams() != nil && sig.TypeParams().Len() > 0
 }
 
 func (fc *funcLower) planScopeCall(call *syntax.CallExpr) (*callPlan, bool) {
