@@ -1,0 +1,203 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok scope-nil-inner-panics-before-arg$'
+stdout '^ok plain-defer-oracle-agrees$'
+stdout '^ok scope-initialized-runs-at-block-exit$'
+stdout '^ok scope-nil-interface-panics-after-arg$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/m/lib v0.0.0
+
+replace example.com/m/lib v0.0.0 => ../lib
+
+-- lib/go.mod --
+module example.com/m/lib
+
+go 1.27
+
+-- lib/lib.go --
+package lib
+
+import "strconv"
+
+type i interface {
+	M(int) error
+}
+
+type impl struct{}
+
+func (*impl) M(a int) error {
+	Calls++
+	Seen = a
+	Note("m:" + strconv.Itoa(a))
+	return nil
+}
+
+type inner struct {
+	i
+}
+
+type H struct {
+	*inner
+}
+
+var (
+	Calls  int
+	Seen   int
+	Events []string
+)
+
+func Reset() {
+	Calls = 0
+	Seen = 0
+	Events = nil
+}
+
+func Note(s string) {
+	Events = append(Events, s)
+}
+
+func Get() *H {
+	Note("get")
+	return &H{}
+}
+
+func GetInitialized() *H {
+	Note("get-initialized")
+	return &H{inner: &inner{i: &impl{}}}
+}
+
+func GetNilInterface() *H {
+	Note("get-nil-interface")
+	return &H{inner: &inner{}}
+}
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+
+	"example.com/m/lib"
+)
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+func arg() int {
+	lib.Note("arg")
+	return 42
+}
+
+func sameEvents(want ...string) bool {
+	if len(lib.Events) != len(want) {
+		return false
+	}
+	for idx, w := range want {
+		if lib.Events[idx] != w {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for idx, w := range want {
+		if got[idx] != w {
+			return false
+		}
+	}
+	return true
+}
+
+//logos:allow(slop::discarded_error)
+func scopeNilInner() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		scope defer lib.Get().M(arg())
+		lib.Note("after")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func plainNilInner() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	defer lib.Get().M(arg())
+	lib.Note("after")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func scopeInitialized() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		scope defer lib.GetInitialized().M(arg())
+		lib.Note("body")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func scopeNilInterface() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		scope defer lib.GetNilInterface().M(arg())
+		lib.Note("after")
+	}
+	lib.Note("after-block")
+	return
+}
+
+func main() {
+	lib.Reset()
+	scopePanicked := scopeNilInner()
+	scopeEvents := append([]string(nil), lib.Events...)
+	check("scope-nil-inner-panics-before-arg", scopePanicked && sameEvents("get"))
+
+	lib.Reset()
+	plainPanicked := plainNilInner()
+	check("plain-defer-oracle-agrees", plainPanicked && sameStrings(scopeEvents, lib.Events))
+
+	lib.Reset()
+	initPanicked := scopeInitialized()
+	check("scope-initialized-runs-at-block-exit", !initPanicked && lib.Calls == 1 && lib.Seen == 42 && sameEvents("get-initialized", "arg", "body", "m:42", "after-block"))
+
+	lib.Reset()
+	ifacePanicked := scopeNilInterface()
+	check("scope-nil-interface-panics-after-arg", ifacePanicked && lib.Calls == 0 && sameEvents("get-nil-interface", "arg"))
+
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -16,6 +16,8 @@ import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/objabi"
+	"cmd/internal/src"
 )
 
 // isGeneratedFile reports whether name is a compiler-generated input:
@@ -246,6 +248,7 @@ type fileLower struct {
 	orig         int
 	start        []int
 	base         *syntax.PosBase
+	posBases     map[*syntax.PosBase]*src.PosBase
 	baseName     string
 	cgoSource    bool
 	splices      []splice
@@ -351,6 +354,51 @@ type fileLower struct {
 // off converts a valid file position to a byte offset.
 func (fl *fileLower) off(pos syntax.Pos) int {
 	return fl.start[pos.Line()-1] + int(pos.Col()) - 1
+}
+
+func (fl *fileLower) makeXPos(pos syntax.Pos) src.XPos {
+	if !pos.IsKnown() || base.Ctxt == nil || pos.Base() == nil {
+		return src.NoXPos
+	}
+	return base.Ctxt.PosTable.XPos(src.MakePos(fl.makeSrcPosBase(pos.Base()), pos.Line(), pos.Col()))
+}
+
+func (fl *fileLower) makeSrcPosBase(b0 *syntax.PosBase) *src.PosBase {
+	if b1, ok := fl.posBases[b0]; ok {
+		return b1
+	}
+	if fl.posBases == nil {
+		fl.posBases = make(map[*syntax.PosBase]*src.PosBase)
+	}
+	fn := b0.Filename()
+	absfn := fn
+	if !b0.Trimmed() {
+		dir := ""
+		if b0.IsFileBase() {
+			dir = base.Ctxt.Pathname
+		}
+		absfn = objabi.AbsFile(dir, fn, base.Flag.TrimPath)
+	}
+	var b1 *src.PosBase
+	if b0.IsFileBase() {
+		b1 = src.NewFileBase(fn, absfn)
+	} else {
+		p0 := b0.Pos()
+		p1 := src.MakePos(fl.makeSrcPosBase(p0.Base()), p0.Line(), p0.Col())
+		b1 = src.NewLinePragmaBase(p1, fn, absfn, b0.Line(), b0.Col())
+	}
+	fl.posBases[b0] = b1
+	return b1
+}
+
+func (fl *fileLower) reportForbid(rule string, start, end syntax.Pos, format string, args ...any) {
+	base.LogosReport(base.LogosDiag{
+		Rule:     rule,
+		Severity: "forbid",
+		Pos:      fl.makeXPos(start),
+		End:      fl.makeXPos(end),
+		Message:  fmt.Sprintf(format, args...),
+	})
 }
 
 // appendSplice records one replacement splice in its narrowest owner: a
