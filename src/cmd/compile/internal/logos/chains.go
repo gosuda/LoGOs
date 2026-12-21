@@ -786,11 +786,12 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 			}
 			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), rhs, param)
 		case *syntax.VarDecl:
-			names := make([]syntax.Expr, len(n.NameList))
+			rhs := syntax.UnpackListExpr(n.Values)
 			for i, name := range n.NameList {
-				names[i] = name
+				if w := fl.localWriteTarget(writes, name); w != nil && n.Values != nil {
+					w.forms = append(w.forms, fl.writeForm(rhs, i, len(n.NameList), param))
+				}
 			}
-			fl.recordWrites(writes, names, syntax.UnpackListExpr(n.Values), param)
 		case *syntax.RangeClause:
 			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), nil, param)
 		}
@@ -807,22 +808,28 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 
 func (fl *fileLower) recordWrites(writes map[types2.Object]*localWrites, lhs, rhs []syntax.Expr, param string) {
 	for i, l := range lhs {
-		name, ok := syntax.Unparen(l).(*syntax.Name)
-		if !ok || name.Value == "_" {
-			continue
+		if w := fl.localWriteTarget(writes, l); w != nil {
+			w.forms = append(w.forms, fl.writeForm(rhs, i, len(lhs), param))
 		}
-		obj := fl.pkg.info.ObjectOf(name)
-		if obj == nil {
-			continue
-		}
-		w := writes[obj]
-		if w == nil {
-			w = &localWrites{}
-			writes[obj] = w
-		}
-		w.defined = w.defined || fl.pkg.info.Defs[name] != nil
-		w.forms = append(w.forms, fl.writeForm(rhs, i, len(lhs), param))
 	}
+}
+
+func (fl *fileLower) localWriteTarget(writes map[types2.Object]*localWrites, l syntax.Expr) *localWrites {
+	name, ok := syntax.Unparen(l).(*syntax.Name)
+	if !ok || name.Value == "_" {
+		return nil
+	}
+	obj := fl.pkg.info.ObjectOf(name)
+	if obj == nil {
+		return nil
+	}
+	w := writes[obj]
+	if w == nil {
+		w = &localWrites{}
+		writes[obj] = w
+	}
+	w.defined = w.defined || fl.pkg.info.Defs[name] != nil
+	return w
 }
 
 func (fl *fileLower) writeForm(rhs []syntax.Expr, i, n int, param string) resultForm {

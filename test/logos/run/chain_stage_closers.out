@@ -1,5 +1,6 @@
 ok closers-delivered-stay-open
 ok closers-filter-drop-closed-once
+ok closers-bare-local-drop-once
 ok closers-filter-only-slice
 ok closers-filter-only-slice-unordered
 ok closers-filter-only-chan

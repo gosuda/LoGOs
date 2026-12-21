@@ -133,6 +133,17 @@ func caseFilterDropClosesOnceDeliveredStayOpen(ctx context.Context) {
 	check("closers-filter-drop-closed-once", fmt.Sprint(counts(&closes)) == fmt.Sprint(want), counts(&closes), want)
 }
 
+func caseBareLocalDrop(ctx context.Context) {
+	reset()
+	got, err := []int{0, 1, 2, 3, 4, 5}.group(ctx, limit = 3).map(id => {
+		var h any
+		h = open(id)
+		return h
+	}).filter(h => false)
+	want := []int64{1, 1, 1, 1, 1, 1}
+	check("closers-bare-local-drop-once", err == nil && len(got) == 0 && fmt.Sprint(counts(&closes)) == fmt.Sprint(want), counts(&closes), want)
+}
+
 func caseFilterOnlySlice(ctx context.Context) {
 	reset()
 	got, err := items().group(ctx, limit = 3).filter(i => i.id%2 == 0)
@@ -589,6 +600,7 @@ func caseTakeDrop(ctx context.Context) {
 func main() {
 	ctx := context.Background()
 	caseFilterDropClosesOnceDeliveredStayOpen(ctx)
+	caseBareLocalDrop(ctx)
 	caseFilterOnlySlice(ctx)
 	caseFilterOnlySliceUnordered(ctx)
 	caseFilterOnlyChan(ctx)
