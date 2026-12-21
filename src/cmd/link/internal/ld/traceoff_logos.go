@@ -10,22 +10,6 @@ import (
 	"strings"
 )
 
-// Execution-tracer trim for wasm.
-//
-// A wasm binary that links neither the runtime/trace package nor any other
-// caller of the tracer's writer hooks can never start a trace: no linked
-// code starts one. The writer backend (about sixty kilobytes of scheduler,
-// GC, allocator and memory-profiling hooks plus the generation, buffer and
-// CPU-reader machinery behind them) is then dead weight pulled in only
-// through direct calls from always-linked core runtime paths.
-//
-// traceOffTrim rewrites those direct calls to the matching traceOff stubs
-// in the runtime (same signature, zero behavior) before the dead-code flood,
-// so the backend drops out like any other unreachable code. Programs that
-// link runtime/trace, call runtime.StartTrace/StopTrace/ReadTrace, or reach
-// a hook from outside the runtime (for example through //go:linkname) keep
-// every edge and link exactly as before.
-
 // traceOffHook names a writer hook and its zero-behavior stub.
 type traceOffHook struct {
 	hook string
@@ -91,131 +75,111 @@ var traceOffAnchors = []string{
 	"runtime/trace.NewTask",
 }
 
-func traceOffTrim(d *deadcodePass) {
+type traceOffCall struct {
+	src  loader.Sym
+	idx  int
+	hook loader.Sym
+}
+
+type traceOffPlan struct {
+	stubs map[loader.Sym]loader.Sym
+	calls []traceOffCall
+}
+
+func (d *deadcodePass) deferTraceHooks() {
 	if d.ctxt.HeadType != objabi.Hjs && d.ctxt.HeadType != objabi.Hwasip1 {
 		return
 	}
 	ldr := d.ldr
 	for _, a := range traceOffAnchors {
-		if ldr.Lookup(a, 0) != 0 || (abiInternalVer != 0 && ldr.Lookup(a, abiInternalVer) != 0) {
+		if ldr.Lookup(a, 0) != 0 || ldr.Lookup(a, abiInternalVer) != 0 {
 			return
 		}
 	}
-	if hasTraceControlRef(d) {
-		return
-	}
 
-	stubFor := make(map[string]string, len(traceOffHooks))
+	plan := &traceOffPlan{stubs: make(map[loader.Sym]loader.Sym)}
 	for _, h := range traceOffHooks {
-		stubFor[h.hook] = h.stub
+		for _, version := range []int{0, abiInternalVer} {
+			hook := ldr.Lookup(h.hook, version)
+			if hook == 0 {
+				continue
+			}
+			stub := ldr.Lookup(h.stub, version)
+			if stub == 0 {
+				stub = ldr.Lookup(h.stub, 0)
+			}
+			plan.stubs[hook] = stub
+		}
 	}
-	type rewrite struct {
-		src  loader.Sym
-		idx  int
-		stub loader.Sym
-	}
-	var rewrites []rewrite
-	n := ldr.NSym()
-	for i := 1; i < n; i++ {
+	for i, n := 1, ldr.NSym(); i < n; i++ {
 		s := loader.Sym(i)
-		if !ldr.SymType(s).IsText() {
+		if ldr.SymType(s).IsText() && !plan.collect(ldr, s) {
+			return
+		}
+	}
+	d.traceOff = plan
+}
+
+func (p *traceOffPlan) collect(ldr *loader.Loader, s loader.Sym) bool {
+	relocs := ldr.Relocs(s)
+	for i := 0; i < relocs.Count(); i++ {
+		r := relocs.At(i)
+		if !r.Type().IsDirectCall() {
 			continue
 		}
-		relocs := ldr.Relocs(s)
-		if relocs.Count() == 0 {
+		stub, hook := p.stubs[r.Sym()]
+		if !hook {
 			continue
 		}
 		pkg := ldr.SymPkg(s)
 		if pkg == "" {
-			name := ldr.SymName(s)
-			if k := strings.Index(name, "."); k >= 0 {
-				pkg = name[:k]
-			}
+			pkg, _, _ = strings.Cut(ldr.SymName(s), ".")
 		}
-		for j := 0; j < relocs.Count(); j++ {
-			r := relocs.At(j)
-			if !r.Type().IsDirectCall() {
-				continue
-			}
-			stubName, ok := stubFor[ldr.SymName(r.Sym())]
-			if !ok {
-				continue
-			}
-			if pkg != "" && pkg != "runtime" {
-				// Reached from outside the runtime (for example through
-				// //go:linkname): the tracer may be driven there.
-				return
-			}
-			ver := ldr.SymVersion(r.Sym())
-			stub := ldr.Lookup(stubName, ver)
-			if stub == 0 {
-				stub = ldr.Lookup(stubName, 0)
-			}
-			if stub == 0 {
-				continue
-			}
-			rewrites = append(rewrites, rewrite{src: s, idx: j, stub: stub})
+		if pkg != "runtime" {
+			return false
+		}
+		if !r.Weak() && stub != 0 {
+			p.calls = append(p.calls, traceOffCall{src: s, idx: i, hook: r.Sym()})
 		}
 	}
-	bySrc := make(map[loader.Sym]*loader.SymbolBuilder)
-	for _, w := range rewrites {
-		su := bySrc[w.src]
-		if su == nil {
-			su = ldr.MakeSymbolUpdater(w.src)
-			bySrc[w.src] = su
+	return true
+}
+
+func (d *deadcodePass) resolveTraceHooks() {
+	plan := d.traceOff
+	d.traceOff = nil
+	ldr := d.ldr
+	if hasTraceControlRef(ldr) {
+		for _, call := range plan.calls {
+			if ldr.AttrReachable(call.src) {
+				d.mark(call.hook, call.src)
+			}
 		}
-		su.SetRelocSym(w.idx, w.stub)
+		return
+	}
+
+	var src loader.Sym
+	var su *loader.SymbolBuilder
+	for _, call := range plan.calls {
+		if src != call.src {
+			src = call.src
+			su = ldr.MakeSymbolUpdater(src)
+		}
+		stub := plan.stubs[call.hook]
+		su.SetRelocSym(call.idx, stub)
 		if d.ctxt.Debugvlog > 1 {
-			d.ctxt.Logf("traceoff: rewrite %s ref to %s\n", ldr.SymName(w.src), ldr.SymName(w.stub))
+			d.ctxt.Logf("traceoff: rewrite %s ref to %s\n", ldr.SymName(src), ldr.SymName(stub))
 		}
-	}
-	// Mark the stubs reachable; everything they replace drops out in the flood.
-	seen := make(map[loader.Sym]bool)
-	for _, w := range rewrites {
-		if !seen[w.stub] {
-			seen[w.stub] = true
-			d.mark(w.stub, 0)
+		if ldr.AttrReachable(src) {
+			d.mark(stub, src)
 		}
 	}
 }
 
-// hasTraceControlRef reports whether any linked code references one of
-// the public tracing controls. Only text symbols are examined: data
-// references made by the toolchain itself (notably DWARF line tables,
-// which are loaded with the objects) must not count, while any genuine
-// use — a direct call or a function value taken in code — always emits
-// a reloc from a text symbol. A package-level variable initialized
-// with a control, never called, is not detected; calling one always is.
-// References from the controls' own bodies do not count: the plumbing
-// is reachable only when user code reaches a control first.
-func hasTraceControlRef(d *deadcodePass) bool {
-	ldr := d.ldr
-	// Match by name across every symbol version: the controls live
-	// in the always-linked runtime package, whose versioning the
-	// trim must not assume.
-	controls := make(map[loader.Sym]bool)
-	n := ldr.NSym()
-	for i := 1; i < n; i++ {
-		s := loader.Sym(i)
-		switch ldr.SymName(s) {
-		case "runtime.ReadTrace", "runtime.StartTrace", "runtime.StopTrace":
-			controls[s] = true
-		}
-	}
-	if len(controls) == 0 {
-		return false
-	}
-	for i := 1; i < n; i++ {
-		s := loader.Sym(i)
-		if controls[s] {
-			continue
-		}
-		if !ldr.SymType(s).IsText() {
-			continue
-		}
-		relocs := ldr.Relocs(s)
-		for j := 0; j < relocs.Count(); j++ {
-			if controls[relocs.At(j).Sym()] {
+func hasTraceControlRef(ldr *loader.Loader) bool {
+	for _, name := range []string{"runtime.StartTrace", "runtime.ReadTrace", "runtime.StopTrace"} {
+		for _, version := range []int{0, abiInternalVer} {
+			if s := ldr.Lookup(name, version); s != 0 && ldr.AttrReachable(s) {
 				return true
 			}
 		}

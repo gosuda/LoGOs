@@ -133,14 +133,17 @@ func checkLogosCgo(ld *modload.Loader, p *Package) {
 	} else {
 		root = logosConfigRootForPackage(ld, p)
 	}
-	if root == "" || !settings.ModuleAt(root).Logos() {
+	if root == "" {
+		return
+	}
+	m := settings.ModuleAt(root)
+	if !m.Logos() {
 		return
 	}
 	swigCgo := p.UsesSwig() && settings.Current().Cgo.RaceRuntimeOnly
 	if !p.UsesCgo() && !swigCgo && !logosCgoHidden(p) {
 		return
 	}
-	m := settings.ModuleAt(root)
 	if m.Err != nil || m.File == nil {
 		return
 	}

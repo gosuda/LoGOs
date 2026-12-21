@@ -5,92 +5,83 @@
 package logos
 
 import (
-	"errors"
+	"bytes"
+	"internal/testenv"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"cmd/compile/internal/syntax"
-	"cmd/compile/internal/types2"
 )
 
-func lowerSpreadSrc(t *testing.T, src string) (printed, ejected string) {
+func checkSpreadProgram(t *testing.T, source, want string) {
 	t.Helper()
-	dir := t.TempDir()
-	path := filepath.Join(dir, "spread.lgo")
-	if err := os.WriteFile(path, []byte(src), 0666); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var perrs []error
-	f, err := syntax.ParseFile(path, func(err error) { perrs = append(perrs, err) }, nil, syntax.CheckBranches|syntax.LogosMode)
-	if err != nil {
-		t.Fatal(errors.Join(append(perrs, err)...))
-	}
-	imp := newTestImporter(t)
-	info := &types2.Info{
-		Defs:       make(map[*syntax.Name]types2.Object),
-		Uses:       make(map[*syntax.Name]types2.Object),
-		Types:      make(map[syntax.Expr]types2.TypeAndValue),
-		Selections: make(map[*syntax.SelectorExpr]*types2.Selection),
-		Scopes:     make(map[syntax.Node]*types2.Scope),
-	}
-	var cerrs []error
-	conf := types2.Config{
-		Importer: imp,
-		Error:    func(err error) { cerrs = append(cerrs, err) },
-		Logos:    true,
-	}
-	files := []*syntax.File{f}
-	pkg, _ := conf.Check("main", files, info)
-	if err := errors.Join(cerrs...); err != nil {
-		t.Fatalf("type check: %v", err)
-	}
-	changed, edits := Lower(pkg, info, files, map[*syntax.File][]byte{f: data})
+	data := []byte(source)
+	base := syntax.NewFileBase("spread.lgo")
+	file := ejectParse(t, base, data, syntax.CheckBranches|syntax.LogosMode)
+	pkg, info := ejectCheck(t, file)
+	changed, edits := Lower(pkg, info, []*syntax.File{file}, map[*syntax.File][]byte{file: data})
 	if !changed {
-		t.Fatalf("Lower reported no change for spread source")
+		t.Fatal("Lower reported no change for spread source")
 	}
-	out, err := ApplyEdits(data, f.Pos().FileBase(), edits[f])
+	var lowered bytes.Buffer
+	if _, err := syntax.Fprint(&lowered, file, 0); err != nil {
+		t.Fatal(err)
+	}
+	ejected, err := ApplyEdits(data, base, edits[file])
 	if err != nil {
 		t.Fatal(err)
 	}
-	var buf strings.Builder
-	if _, err := syntax.Fprint(&buf, f, 0); err != nil {
-		t.Fatal(err)
+	for _, result := range []struct {
+		name string
+		code []byte
+	}{{"lowered", lowered.Bytes()}, {"ejected", ejected}} {
+		t.Run(result.name, func(t *testing.T) {
+			ejectParse(t, syntax.NewFileBase(result.name+".go"), result.code, 0)
+			testenv.MustHaveGoBuild(t)
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "main.go"), result.code, 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := testenv.Command(t, testenv.GoToolPath(t), "run", "main.go")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local")
+			got, err := cmd.CombinedOutput()
+			if err != nil || string(got) != want {
+				t.Fatalf("spread program: %v, got %q, want %q\n%s", err, got, want, result.code)
+			}
+		})
 	}
-	return buf.String(), string(out)
 }
 
 func TestSpreadSourceEvaluatedOnce(t *testing.T) {
-	printed, ejected := lowerSpreadSrc(t, `package main
+	checkSpreadProgram(t, `package main
 
 type State struct {
 	A int
 	B int
 }
 
-func get() State { return State{A: 1, B: 2} }
+var calls int
+
+func get() State {
+	calls++
+	return State{A: 1, B: 2}
+}
 
 func build() State {
 	return State{A: 9, ..get()}
 }
-`)
-	for _, out := range []string{printed, ejected} {
-		if n := strings.Count(out, ":= get()"); n != 1 {
-			t.Errorf("source evaluated %d times; want 1:\n%s", n, out)
-		}
-		if n := strings.Count(out, "get()"); n != 2 {
-			t.Errorf("found %d get() spellings; want 2 (declaration plus one call):\n%s", n, out)
-		}
-	}
+
+func main() {
+	v := build()
+	println(v.A, v.B, calls)
+}
+`, "9 2 1\n")
 }
 
 func TestSpreadNoSurvivors(t *testing.T) {
-	printed, _ := lowerSpreadSrc(t, `package main
+	checkSpreadProgram(t, `package main
 
 type State struct {
 	A int
@@ -100,11 +91,10 @@ type State struct {
 func build(s State) State {
 	return State{B: 3, ..s}
 }
-`)
-	if strings.Contains(printed, "..") {
-		t.Errorf("lowered tree keeps spread syntax:\n%s", printed)
-	}
-	if !strings.Contains(printed, "= s") {
-		t.Errorf("lowered tree drops the spread source:\n%s", printed)
-	}
+
+func main() {
+	v := build(State{A: 11, B: 7})
+	println(v.A, v.B)
+}
+`, "11 3\n")
 }

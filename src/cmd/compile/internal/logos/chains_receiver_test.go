@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +35,31 @@ func firstMapCall(t *testing.T, expr string) (*fileLower, *syntax.CallExpr) {
 		t.Fatalf("no .map call in %q", expr)
 	}
 	return &fileLower{src: data, start: editmap.LineStarts(data)}, found
+}
+
+func TestChainOutermostOrder(t *testing.T) {
+	const width = 256
+	src := "package p\nvar _ = f(" + strings.Repeat("xs.map(g).map(h),", width) + ")\n"
+	file, err := syntax.Parse(syntax.NewFileBase("wide.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fl := &fileLower{src: []byte(src), start: editmap.LineStarts([]byte(src))}
+	args := file.DeclList[0].(*syntax.VarDecl).Values.(*syntax.CallExpr).ArgList
+	var all, want []*syntax.CallExpr
+	for _, arg := range args {
+		outer := arg.(*syntax.CallExpr)
+		inner := outer.Fun.(*syntax.SelectorExpr).X.(*syntax.CallExpr)
+		all = append(all, outer, inner)
+		want = append(want, outer)
+	}
+	slices.Reverse(all)
+	equalSpan := *want[0]
+	all = append(all, &equalSpan)
+	want = slices.Insert(want, 1, &equalSpan)
+	if got := fl.outermostChains(all); !slices.Equal(got, want) {
+		t.Fatalf("outer calls differ from source order: got %d, want %d", len(got), len(want))
+	}
 }
 
 func TestChainReceiverSpan(t *testing.T) {
