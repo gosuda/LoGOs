@@ -1045,13 +1045,6 @@ func walkLocalLogos(dir, cwd, prefix string, absolute bool, match, treeCanMatch 
 	return false
 }
 
-// TreeHoldsLogosOnly reports whether root or any directory below it holds
-// LoGOs sources and no .go files, skipping nested modules. It shares the
-// rule with the early walk.
-func TreeHoldsLogosOnly(root string) bool {
-	return treeHoldsLogosOnly(root, nil)
-}
-
 // memberRootSet maps every scope member root for nested-module skipping.
 func memberRootSet(s logosScope) map[string]bool {
 	roots := make(map[string]bool, len(s.members))
@@ -1059,43 +1052,4 @@ func memberRootSet(s logosScope) map[string]bool {
 		roots[m.root] = true
 	}
 	return roots
-}
-
-// treeHoldsLogosOnly reports whether root or any directory below it holds
-// LoGOs sources and no .go files. Nested modules are skipped, except scope
-// members. Dot, underscore, and testdata trees are skipped, matching the
-// package walk. Reads go through the overlay-aware file system.
-func treeHoldsLogosOnly(root string, memberRoots map[string]bool) bool {
-	if st, err := fsys.Stat(root); err != nil || !st.IsDir() {
-		return false
-	}
-	stack := []string{root}
-	for len(stack) > 0 {
-		d := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		fis, err := fsys.ReadDir(d)
-		if err != nil {
-			continue
-		}
-		if dirEntriesHoldOnlyLogosSources(fis, d) {
-			return true
-		}
-		for _, fi := range fis {
-			if !fi.IsDir() {
-				continue
-			}
-			name := fi.Name()
-			if strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") || name == "testdata" {
-				continue
-			}
-			sub := filepath.Join(d, name)
-			if sub != root && !memberRoots[sub] {
-				if st, err := fsys.Stat(filepath.Join(sub, "go.mod")); err == nil && !st.IsDir() {
-					continue
-				}
-			}
-			stack = append(stack, sub)
-		}
-	}
-	return false
 }

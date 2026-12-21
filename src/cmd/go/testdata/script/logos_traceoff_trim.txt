@@ -1,5 +1,5 @@
-# CI installs the pinned Node runtime; only executing the iterator
-# programs below needs it. Every build-only check runs unconditionally,
+# CI installs the pinned Node runtime; only executing the programs below
+# needs it. Every build-only check runs unconditionally,
 # so a host without Node still verifies when the linker trims or
 # retains tracing.
 
@@ -32,6 +32,10 @@ stderr 'traceoff: rewrite .* ref to runtime\.traceOffGoSwitch'
 stderr 'traceoff: rewrite .* ref to runtime\.traceOffGoCreateSyscall'
 stderr 'traceoff: rewrite runtime\.dropm ref to runtime\.traceOffLocker'
 
+# Keep DWARF and an unused function value. Neither can start a trace.
+logos build -trimpath -buildvcs=false -gcflags=all=-l -ldflags='-v -v' -o $WORK/unused.wasm ./unused
+stderr '(?m)^traceoff: rewrite runtime\.newproc1 ref to runtime\.traceOffGoCreate$'
+
 # A program that starts, drains and stops a trace directly through
 # the runtime package (without importing runtime/trace) keeps every
 # edge: no rewrite may happen.
@@ -43,6 +47,17 @@ logos build -trimpath -buildvcs=false -gcflags=all=-l -ldflags='-s -w -v -v' -o 
 logos build -trimpath -buildvcs=false -gcflags=all=-l -ldflags='-s -w -v -v' -o $WORK/tracedvia.wasm ./tracedvia
 ! stderr 'traceoff: rewrite '
 
+# The same holds when StartTrace is reached only through an indirect
+# package variable, and when a direct call is the counterpart; both
+# drain concurrently and stop from another goroutine.
+logos build -trimpath -buildvcs=false -gcflags=all=-l -ldflags='-s -w -v -v' -o $WORK/tracedindirect.wasm ./tracedindirect
+! stderr 'traceoff: rewrite '
+
+# A direct StartTrace paired with the same concurrent drain-and-stop
+# helper likewise keeps every edge.
+logos build -trimpath -buildvcs=false -gcflags=all=-l -ldflags='-s -w -v -v' -o $WORK/traceddirect.wasm ./traceddirect
+! stderr 'traceoff: rewrite '
+
 # A program that only pulls iterators keeps the trim, and the pull
 # coroutine's GoSwitch call is rewritten to its stub.
 logos build -trimpath -buildvcs=false -ldflags='-s -w -v -v' -o $WORK/pull.wasm ./pull
@@ -52,13 +67,23 @@ stderr 'traceoff: rewrite .* ref to runtime\.traceOffGoSwitch'
 logos build -trimpath -buildvcs=false -ldflags='-s -w -v -v' -o $WORK/pull2.wasm ./pull2
 stderr 'traceoff: rewrite .* ref to runtime\.traceOffGoSwitch'
 
-# Only executing the iterator programs needs Node; the rewrite decisions
-# above are already pinned without it.
+# Only executing the traced and iterator programs needs Node; the rewrite
+# decisions above are already pinned without it.
 [!exec:node] skip 'node is required to execute js/wasm binaries'
 exec node --stack-size=8192 $GOROOT/lib/wasm/wasm_exec_node.js $WORK/pull.wasm
 cmp stdout pull.stdout
 exec node --stack-size=8192 $GOROOT/lib/wasm/wasm_exec_node.js $WORK/pull2.wasm
 cmp stdout pull2.stdout
+exec node --stack-size=8192 $GOROOT/lib/wasm/wasm_exec_node.js $WORK/traceddirect.wasm
+cp stdout $WORK/direct.trace
+go tool trace -d=wire $WORK/direct.trace
+stdout '(?m)^GoCreate '
+stdout '(?m)^GoStart '
+exec node --stack-size=8192 $GOROOT/lib/wasm/wasm_exec_node.js $WORK/tracedindirect.wasm
+cp stdout $WORK/indirect.trace
+go tool trace -d=wire $WORK/indirect.trace
+stdout '(?m)^GoCreate '
+stdout '(?m)^GoStart '
 
 -- traceoff/go.mod --
 module example.com/traceoff
@@ -72,6 +97,87 @@ go 1.27
 0 x
 1 x
 2 x
+-- traceoff/unused/main.lgo --
+package main
+
+import "runtime"
+
+var unused = runtime.StartTrace
+
+func main() {}
+-- traceoff/tracecheck/tracecheck.lgo --
+package tracecheck
+
+import (
+	"context"
+	"os"
+	"runtime"
+)
+
+var (
+	readTrace = runtime.ReadTrace
+	stopTrace = runtime.StopTrace
+)
+
+func Drain() error {
+	result := make(chan error, 1)
+	ctx := context.Background()
+	go group (ctx) {
+		go {
+			var writeErr error
+			for {
+				buf := readTrace()
+				if buf == nil {
+					break
+				}
+				if writeErr == nil {
+					_, writeErr = os.Stdout.Write(buf)
+				}
+			}
+			result <- writeErr
+		}
+		go {
+			stopTrace()
+		}
+	}
+	return <-result
+}
+-- traceoff/traceddirect/main.lgo --
+package main
+
+import (
+	"runtime"
+
+	"example.com/traceoff/tracecheck"
+)
+
+func main() {
+	if err := runtime.StartTrace(); err != nil {
+		panic(err)
+	}
+	if err := tracecheck.Drain(); err != nil {
+		panic(err)
+	}
+}
+-- traceoff/tracedindirect/main.lgo --
+package main
+
+import (
+	"runtime"
+
+	"example.com/traceoff/tracecheck"
+)
+
+var startTrace = runtime.StartTrace
+
+func main() {
+	if err := startTrace(); err != nil {
+		panic(err)
+	}
+	if err := tracecheck.Drain(); err != nil {
+		panic(err)
+	}
+}
 -- traceoff/plain/main.lgo --
 package main
 

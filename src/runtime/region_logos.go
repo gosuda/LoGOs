@@ -93,7 +93,11 @@ func logosRegionReleaseChunks(rec *logosRegion) {
 	rec.chunk = nil
 	for c != nil {
 		next := c.next
+		size := c.scanBase - c.scanCur
 		c.popScan(c.scanBase)
+		if size != 0 {
+			memclrNoHeapPointers(unsafe.Add(unsafe.Pointer(c), logosArenaChunkBytes-size), size)
+		}
 		if raceenabled && c.noscanCur > c.noscanBase {
 			racefree(unsafe.Pointer(c.noscanBase), c.noscanCur-c.noscanBase)
 		}
