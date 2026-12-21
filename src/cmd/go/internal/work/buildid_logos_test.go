@@ -5,10 +5,14 @@
 package work
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"internal/bisect"
 	"internal/testenv"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,9 +26,15 @@ import (
 
 func runCacheReasonChild(t *testing.T, run string) []byte {
 	t.Helper()
+	return runCacheReasonChildIn(t, run, t.TempDir())
+}
+
+func runCacheReasonChildIn(t *testing.T, run, dir string, env ...string) []byte {
+	t.Helper()
 	cmd := testenv.Command(t, testenv.Executable(t), "-test.run="+run)
 	cmd.Env = append(cmd.Environ(), "GO_TEST_LOGOS_CACHE_CHILD=1",
-		"GOROOT="+testenv.GOROOT(t), "GOENV=off", "GOCACHE="+t.TempDir(), "GOCACHEPROG=")
+		"GOROOT="+testenv.GOROOT(t), "GOENV=off", "GOCACHE="+dir, "GOCACHEPROG=")
+	cmd.Env = append(cmd.Env, env...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("cache decision subprocess: %v\n%s", err, out)
@@ -234,5 +244,138 @@ func testCacheMissCounters(t *testing.T, id cache.ActionID, wantReason string) {
 	}
 	if got := afterRecompile - beforeRecompile; got != 1 {
 		t.Errorf("stdlib recompile counter delta = %d, want 1", got)
+	}
+}
+
+func TestRequiredArchiveExport(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	for _, name := range []string{"required-success", "required-write-failure", "optional-success", "optional-write-failure"} {
+		t.Run(name, func(t *testing.T) {
+			if os.Getenv("GO_TEST_LOGOS_CACHE_CHILD") == "1" {
+				runRequiredArchiveExportChild(t, name)
+				return
+			}
+			dir := t.TempDir()
+			run := "^TestRequiredArchiveExport$/^" + name + "$"
+			work := "GO_TEST_ARCHIVE_DIR=" + t.TempDir()
+			if strings.HasPrefix(name, "optional-") {
+				runCacheReasonChildIn(t, run, dir, work, "GODEBUG=gocacheverify=1", "GO_TEST_ARCHIVE_READ=0")
+				runCacheReasonChildIn(t, run, dir, work, "GODEBUG=", "GO_TEST_ARCHIVE_READ=1")
+				return
+			}
+			runCacheReasonChildIn(t, run, dir, work, "GODEBUG=", "GO_TEST_ARCHIVE_READ=0")
+		})
+	}
+}
+
+func compileExport(t *testing.T, id string) string {
+	t.Helper()
+	dir := os.Getenv("GO_TEST_ARCHIVE_DIR")
+	src, target := filepath.Join(dir, "p.go"), filepath.Join(dir, "p.a")
+	if err := os.WriteFile(src, []byte("package p\nconst Answer = 42\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "tool", "compile", "-p", "p", "-buildid", id, "-o", target, src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("compile: %v\n%s", err, out)
+	}
+	return target
+}
+
+func runRequiredArchiveExportChild(t *testing.T, name string) {
+	t.Helper()
+	b := NewBuilder(t.TempDir(), nil)
+	defer b.Close()
+	b.NeedExport = !strings.HasPrefix(name, "optional-")
+	h := cache.NewHash("build")
+	fmt.Fprintln(h, name)
+	id := cache.ActionID(h.Sum())
+	if os.Getenv("GO_TEST_ARCHIVE_READ") == "1" {
+		checkArchiveReader(t, b, id)
+		return
+	}
+	a := &Action{Mode: "build", Package: &load.Package{}}
+	if b.useCache(a, id, "", false) {
+		t.Fatal("unexpected hit in a fresh cache")
+	}
+	target := compileExport(t, a.buildID)
+	index := filepath.Join(os.Getenv("GOCACHE"), fmt.Sprintf("%02x", id[0]), fmt.Sprintf("%x-a", id))
+	blocked := strings.HasSuffix(name, "-write-failure")
+	if blocked {
+		if err := os.Mkdir(index, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	err := b.updateBuildID(a, target)
+	if b.NeedExport && blocked {
+		if pe, ok := errors.AsType[*os.PathError](err); !ok || pe.Path != index {
+			t.Fatalf("required export lost the index write error: %v", err)
+		}
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	checkArchiveResult(t, b, a, target)
+	if !b.NeedExport {
+		if _, err := cache.Default().Get(id); !errors.Is(err, cache.ErrVerifyMode) {
+			t.Fatalf("optional cache lookup = %v, want %v", err, cache.ErrVerifyMode)
+		}
+		cachedArchivePath(t, target)
+	}
+}
+
+func cachedArchivePath(t *testing.T, target string) string {
+	t.Helper()
+	workBytes, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := cache.Default().OutputFile(cache.OutputID(sha256.Sum256(workBytes)))
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, workBytes) {
+		t.Fatalf("cached archive %q does not match %q: %v", path, target, err)
+	}
+	return path
+}
+
+func checkArchiveReader(t *testing.T, b *Builder, id cache.ActionID) {
+	t.Helper()
+	if _, err := cache.Default().Get(id); errors.Is(err, cache.ErrVerifyMode) {
+		t.Fatal("warm reader still in verification mode")
+	}
+	a := &Action{Mode: "build", Package: &load.Package{}}
+	wantHit := !strings.HasSuffix(t.Name(), "-write-failure")
+	if hit := b.useCache(a, id, "", false); hit != wantHit {
+		t.Fatalf("warm cache hit = %v, want %v", hit, wantHit)
+	}
+	if wantHit {
+		target := filepath.Join(os.Getenv("GO_TEST_ARCHIVE_DIR"), "p.a")
+		checkArchiveResult(t, b, a, target)
+		if want := cachedArchivePath(t, target); a.built != want {
+			t.Fatalf("warm archive = %q, want %q", a.built, want)
+		}
+	}
+}
+
+func checkArchiveResult(t *testing.T, b *Builder, a *Action, target string) {
+	t.Helper()
+	if got, err := buildid.ReadFile(target); err != nil || got == "" || got != a.buildID {
+		t.Fatalf("work archive ID = %q, %v; want %q", got, err, a.buildID)
+	}
+	if !b.NeedExport || strings.HasSuffix(t.Name(), "-write-failure") {
+		if a.Package.Export != "" || a.Package.BuildID != "" {
+			t.Fatalf("unexpected export %q, ID %q", a.Package.Export, a.Package.BuildID)
+		}
+		return
+	}
+	want, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(a.Package.Export)
+	if err != nil || !bytes.Equal(got, want) || a.Package.BuildID != a.buildID {
+		t.Fatalf("bad export %q (ID %q): %v", a.Package.Export, a.Package.BuildID, err)
+	}
+	warm := &Action{Mode: "build", Package: &load.Package{}}
+	if !b.useCache(warm, a.actionID, "", false) || warm.built != a.Package.Export || warm.buildID != a.buildID {
+		t.Fatalf("warm hit = %q (%q), want %q (%q)", warm.built, warm.buildID, a.Package.Export, a.buildID)
 	}
 }
