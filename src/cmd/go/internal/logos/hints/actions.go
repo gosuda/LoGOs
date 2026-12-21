@@ -53,8 +53,9 @@ func DecodeDiagnostic(line []byte) (Diagnostic, error) {
 func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 	idx := newLineIndex(src)
 	hasDirective := bytes.Contains(src, []byte("line "))
+	var remaps []lineRemap
 	if hasDirective {
-		src = maskInterpolationText(src)
+		src, remaps = maskInterpolationText(src)
 	}
 	var boundaryFile string
 	var directives directiveMap
@@ -70,7 +71,7 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		if hasDirective {
 			if d.File != boundaryFile {
 				boundaryFile = d.File
-				directives = scanDirectives(src, d.File, len(idx.starts)+1)
+				directives = scanDirectives(src, d.File, len(idx.starts)+1, remaps)
 			}
 			if !directives.physical(idx, d.Span) {
 				continue
