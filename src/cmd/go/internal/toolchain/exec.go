@@ -8,7 +8,7 @@ package toolchain
 
 import (
 	"cmd/go/internal/base"
-	"cmd/go/internal/cfg"
+	"cmd/go/internal/logos/settings"
 	"fmt"
 	"internal/godebug"
 	"os"
@@ -23,7 +23,7 @@ import (
 // gotoolchain found in $PATH.
 func execGoToolchain(gotoolchain, dir, exe string) {
 	os.Setenv(targetEnv, gotoolchain)
-	cfg.DropLogosExperiments()
+	os.Setenv("GOEXPERIMENT", settings.DropLogosExperiments(os.Getenv("GOEXPERIMENT")))
 	if dir == "" {
 		os.Unsetenv("GOROOT")
 	} else {
