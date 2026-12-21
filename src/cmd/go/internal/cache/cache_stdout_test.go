@@ -179,6 +179,129 @@ func testCompilerOutputVerify(t *testing.T) {
 	}
 }
 
+const compilerOutputVerifyAfterNormalSilentHelperEnv = "GO_CACHE_COMPILER_OUTPUT_VERIFY_AFTER_NORMAL_SILENT_HELPER"
+const compilerOutputVerifyAfterNormalSilentDirEnv = "GO_CACHE_COMPILER_OUTPUT_VERIFY_AFTER_NORMAL_SILENT_DIR"
+
+// TestCompilerOutputVerifyAfterNormalSilent exercises cache verification in a
+// fresh process after silent compiles were recorded in normal mode against
+// the same cache directory.
+func TestCompilerOutputVerifyAfterNormalSilent(t *testing.T) {
+	if os.Getenv(compilerOutputVerifyAfterNormalSilentHelperEnv) == "1" {
+		testCompilerOutputVerifyAfterNormalSilent(t)
+		return
+	}
+	testenv.MustHaveExec(t)
+	cacheDir := t.TempDir()
+	for _, godebug := range []string{"GODEBUG=gocacheverify=0", "GODEBUG=gocacheverify=1"} {
+		env := make([]string, 0, len(os.Environ())+3)
+		for _, kv := range os.Environ() {
+			if strings.HasPrefix(kv, "GODEBUG=") || strings.HasPrefix(kv, compilerOutputVerifyHelperEnv+"=") || strings.HasPrefix(kv, compilerOutputVerifyAfterNormalSilentHelperEnv+"=") || strings.HasPrefix(kv, compilerOutputVerifyAfterNormalSilentDirEnv+"=") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		env = append(env, godebug, compilerOutputVerifyAfterNormalSilentHelperEnv+"=1", compilerOutputVerifyAfterNormalSilentDirEnv+"="+cacheDir)
+		cmd := exec.Command(os.Args[0], "-test.run", "^TestCompilerOutputVerifyAfterNormalSilent$", "-test.v", "-test.count=1")
+		cmd.Env = env
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("verify-after-normal-silent helper (%s): %v\n%s", godebug, err, out)
+		}
+		if !strings.Contains(string(out), "--- PASS: TestCompilerOutputVerifyAfterNormalSilent") {
+			t.Fatalf("verify-after-normal-silent helper did not run TestCompilerOutputVerifyAfterNormalSilent (%s):\n%s", godebug, out)
+		}
+	}
+}
+
+func testCompilerOutputVerifyAfterNormalSilent(t *testing.T) {
+	t.Helper()
+	initEnv()
+	cacheDir := os.Getenv(compilerOutputVerifyAfterNormalSilentDirEnv)
+	if cacheDir == "" {
+		t.Fatal("cache dir env missing")
+	}
+	c, err := Open(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !verify {
+		// Normal mode: record silent compiles for dummyID(21) and
+		// dummyID(22). Zero-diagnostic compiles wrap the main archive
+		// in SilentArchive so Put/PutOptional record known silence in
+		// the main entry and no separate stdout index is written.
+		id := dummyID(21)
+		if _, _, err := c.Put(id, SilentArchive{ReadSeeker: bytes.NewReader([]byte("object"))}); err != nil {
+			t.Fatal(err)
+		}
+		id = dummyID(22)
+		if _, _, err := c.PutOptional(id, SilentArchive{ReadSeeker: bytes.NewReader([]byte("object"))}); err != nil {
+			t.Fatal(err)
+		}
+		// Record diagnostic output for dummyID(24), then evict
+		// only its diagnostic index, keeping the main output.
+		id = dummyID(24)
+		if err := PutCompilerOutput(c, id, []byte("diagnostic")); err != nil {
+			t.Fatal(err)
+		}
+		if err := PutBytes(c, id, []byte("object")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(c.fileName(Subkey(id, "stdout"), "a")); err != nil {
+			t.Fatal(err)
+		}
+		// Legacy ordinary primary for dummyID(25) with no diagnostic
+		// history: no PutCompilerOutput call.
+		if err := PutBytes(c, dummyID(25), []byte("object")); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	capture := func(put func() error) string {
+		var panicMsg string
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicMsg = fmt.Sprint(r)
+				}
+			}()
+			if err := put(); err != nil {
+				panicMsg = err.Error()
+			}
+		}()
+		return panicMsg
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(23), []byte("diagnostic"))
+	}); panicMsg != "" {
+		t.Fatalf("fresh diagnostic output: panic = %q, want no panic", panicMsg)
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(24), []byte("diagnostic"))
+	}); panicMsg != "" {
+		t.Fatalf("diagnostic output after evicted diagnostic index: panic = %q, want no panic", panicMsg)
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(25), []byte("diagnostic"))
+	}); panicMsg != "" {
+		t.Fatalf("diagnostic output after legacy ordinary primary with no diagnostic history: panic = %q, want no panic", panicMsg)
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(22), []byte("diagnostic"))
+	}); !strings.Contains(panicMsg, "cache verify failed") {
+		t.Fatalf("diagnostic output after PutOptional-written silent entry: panic = %q, want cache verification failure", panicMsg)
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(22), nil)
+	}); panicMsg != "" {
+		t.Fatalf("silent output after normal silent compile: panic = %q, want no panic", panicMsg)
+	}
+	if panicMsg := capture(func() error {
+		return PutCompilerOutput(c, dummyID(21), []byte("diagnostic"))
+	}); !strings.Contains(panicMsg, "cache verify failed") {
+		t.Fatalf("diagnostic output after normal silent compile: panic = %q, want cache verification failure", panicMsg)
+	}
+}
+
 func BenchmarkCompilerOutputLookup(b *testing.B) {
 	for _, name := range []string{"stored-empty", "omitted"} {
 		b.Run(name, func(b *testing.B) {

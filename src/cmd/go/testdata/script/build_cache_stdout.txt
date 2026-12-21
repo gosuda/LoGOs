@@ -49,6 +49,20 @@ env GODEBUG=gocacheverify=1
 stderr 'cache verify failed'
 cmp $COMPILE_ID first-id
 
+env GOCACHE=$WORK/gocache-fresh
+mkdir $GOCACHE
+env GODEBUG=gocacheverify=0
+env DIAGNOSTICS=off
+rm $COMPILE_ID
+go build -toolexec=$TOOLEXEC f.go
+! stderr '.'
+mv $COMPILE_ID fresh-id
+env DIAGNOSTICS=on
+env GODEBUG=gocacheverify=1
+! go build -toolexec=$TOOLEXEC f.go
+stderr 'cache verify failed'
+cmp $COMPILE_ID fresh-id
+
 -- toolexec.sh --
 #!/bin/sh
 set -e
