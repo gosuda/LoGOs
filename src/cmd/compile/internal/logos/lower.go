@@ -79,7 +79,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	// lowering a declaration file rewrites a const view's
 	// []byte(string) initializer to a generated helper call, which
 	// would hide the original conversion from later files.
-	shared.zeroCopyConversions = packageByteConversions(shared)
+	shared.zeroCopyConversions, shared.zeroCopyProven = packageByteConversions(shared)
 	shared.importedMaps = map[*types2.Var]*constMapGen{}
 	shared.importedDone = map[string]bool{}
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
@@ -218,14 +218,20 @@ type packageLower struct {
 	// lowers and shared by every file of this single lowering
 	// invocation.
 	zeroCopyConversions map[*syntax.CallExpr]types2.BasicKind
-	ctExp               *cfExpander
-	jsonHelpers         map[string]*jsonHelperDef
-	jsonHelperSeq       int
-	jsonUnionKeys       map[string]bool
-	freezeCopiers       []freezeEntry
-	freezeSeq           int
-	factoryPlan         map[string]string
-	defaults            structDefaultState
+	// zeroCopyProven holds the per-variable stability verdicts
+	// computed with zeroCopyConversions before any file lowers;
+	// checked const for copies add their fresh variables' verdicts
+	// so nested copies reuse them instead of rescanning lowered
+	// initializers.
+	zeroCopyProven map[*types2.Var]bool
+	ctExp          *cfExpander
+	jsonHelpers    map[string]*jsonHelperDef
+	jsonHelperSeq  int
+	jsonUnionKeys  map[string]bool
+	freezeCopiers  []freezeEntry
+	freezeSeq      int
+	factoryPlan    map[string]string
+	defaults       structDefaultState
 	// Struct-default fill state, shared across files: inDefault marks
 	// literals inside a field default's subtree, defInside maps such a
 	// literal to the enclosing defaulted-field keys, and defEdges holds

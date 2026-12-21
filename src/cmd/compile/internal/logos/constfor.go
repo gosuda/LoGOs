@@ -685,6 +685,7 @@ func (fl *fileLower) reparseTopCopy(text otext, cf *syntax.ConstForStmt, fctx cf
 	fl.miniCheckCopies(blocks, cf, fctx, source)
 	region.blocks = blocks
 	stmts := fn.Body.List
+	fl.transferZeroCopyConversions(stmts)
 	fl.ejectCfElems(stmts)
 	pairs := fl.pairNestedSiteKeys(cf, fctx.iteration, stmts, source)
 	if base.LogosEject != "" && len(pairs) != 0 {

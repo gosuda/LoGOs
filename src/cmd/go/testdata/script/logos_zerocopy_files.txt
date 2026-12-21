@@ -21,6 +21,10 @@ stdout '^ok consumerfirst-alias$'
 stdout '^ok samefile-value$'
 stdout '^ok samefile-no-alloc$'
 stdout '^ok samefile-alias$'
+stdout '^ok loopfields-value$'
+stdout '^ok loopfields-no-alloc$'
+stdout '^ok loopfields-alias$'
+stdout '^ok loopfields-mutable-snapshot$'
 stdout '^ok mutable-source-snapshot$'
 stdout '^ok mutable-conversion-allocates$'
 
@@ -39,6 +43,7 @@ import (
 
 	"example.com/zerocopyfiles/consumerfirst"
 	"example.com/zerocopyfiles/declfirst"
+	"example.com/zerocopyfiles/loopfields"
 	"example.com/zerocopyfiles/samefile"
 )
 
@@ -69,6 +74,12 @@ func main() {
 		sink = samefile.String()
 	}) == 0)
 	check("samefile-alias", samefile.SameBacking())
+	check("loopfields-value", loopfields.String() == "hello world, zero copy me")
+	check("loopfields-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = loopfields.String()
+	}) == 0)
+	check("loopfields-alias", loopfields.SameBacking())
+	check("loopfields-mutable-snapshot", loopfields.MutableStable())
 	mut := []byte("hello world, zero copy me")
 	var mv const []byte = mut
 	snap := string(mv)
@@ -131,4 +142,53 @@ func String() string { return string(view) }
 
 func SameBacking() bool {
 	return unsafe.StringData(String()) == unsafe.StringData(text)
+}
+
+-- m/loopfields/a.lgo --
+package loopfields
+
+type Entry struct {
+	A int
+	B string
+	C bool
+	D int
+}
+
+var text = "hello world, zero copy me"
+
+var view const []byte = const []byte(text)
+
+-- m/loopfields/b.lgo --
+package loopfields
+
+import (
+	"comptime"
+	"unsafe"
+)
+
+var sink string
+
+var mutSink string
+
+func String() string {
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		sink = string(view)
+	}
+	return sink
+}
+
+func SameBacking() bool {
+	return unsafe.StringData(String()) == unsafe.StringData(text)
+}
+
+func MutableStable() bool {
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		mut := []byte("hello world, zero copy me")
+		var mv const []byte = mut
+		mutSink = string(mv)
+		mut[0] = 'X'
+	}
+	return mutSink == "hello world, zero copy me"
 }

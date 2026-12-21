@@ -299,13 +299,42 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 // decisions from the original syntax before any file lowers, so a
 // declaration file lowered first cannot hide its initializer from
 // consumer files. It must not recognize the generated helper by name.
-func packageByteConversions(pkg *packageLower) map[*syntax.CallExpr]types2.BasicKind {
+func packageByteConversions(pkg *packageLower) (map[*syntax.CallExpr]types2.BasicKind, map[*types2.Var]bool) {
 	z := &zeroCopy{fl: &fileLower{pkg: pkg}, info: pkg.info}
 	roots := make([]syntax.Node, len(pkg.files))
 	for i, file := range pkg.files {
 		roots[i] = file
 	}
-	return z.byteConversionsIn(roots)
+	return z.byteConversionsProven(roots, nil)
+}
+
+// transferZeroCopyConversions recomputes zero-copy decisions for a
+// reparsed const-for-copy body. A checked const for copy is reparsed, so
+// its fresh call nodes are absent from the pointer-keyed package
+// decisions; recomputing over the fresh copy with only the pre-lowering
+// proven verdicts as seed (never rescanning a lowered initializer)
+// records decisions for the fresh nodes lowerZeroCopy consumes, per
+// iteration, while variables the package scan already judged (including
+// mutable ones) keep that verdict.
+func (fl *fileLower) transferZeroCopyConversions(stmts []syntax.Stmt) {
+	roots := make([]syntax.Node, len(stmts))
+	for i, stmt := range stmts {
+		roots[i] = stmt
+	}
+	z := zeroCopy{info: fl.pkg.info}
+	calls, proven := z.byteConversionsProven(roots, fl.pkg.zeroCopyProven)
+	if fl.pkg.zeroCopyConversions == nil {
+		fl.pkg.zeroCopyConversions = make(map[*syntax.CallExpr]types2.BasicKind)
+	}
+	for call, kind := range calls {
+		fl.pkg.zeroCopyConversions[call] = kind
+	}
+	if fl.pkg.zeroCopyProven == nil {
+		fl.pkg.zeroCopyProven = make(map[*types2.Var]bool)
+	}
+	for v, ok := range proven {
+		fl.pkg.zeroCopyProven[v] = ok
+	}
 }
 
 func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
@@ -313,6 +342,11 @@ func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2
 }
 
 func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
+	calls, _ := z.byteConversionsProven(roots, nil)
+	return calls
+}
+
+func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.Var]bool) (map[*syntax.CallExpr]types2.BasicKind, map[*types2.Var]bool) {
 	info := z.info
 	needsPackage := false
 	origins := make(map[*types2.Var]ctByteOrigin)
@@ -414,7 +448,10 @@ func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]t
 			}
 		}
 	}
-	proven := make(map[*types2.Var]bool)
+	proven := make(map[*types2.Var]bool, len(seed))
+	for v, ok := range seed {
+		proven[v] = ok
+	}
 	var stable func(syntax.Expr) bool
 	stable = func(e syntax.Expr) bool {
 		switch x := syntax.Unparen(e).(type) {
@@ -456,7 +493,7 @@ func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]t
 			readonlyCalls[call] = types2.String
 		}
 	}
-	return readonlyCalls
+	return readonlyCalls, proven
 }
 
 func (z *zeroCopy) ctStringBytes(call *syntax.CallExpr, readonlySink bool) bool {
