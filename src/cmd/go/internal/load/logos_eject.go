@@ -45,7 +45,13 @@ func logosEjectGcflags(p *Package) []string {
 		return nil
 	}
 	p.Internal.LogosEject = true
-	return logosEmissionFlags(p.ImportPath)
+	flags := logosEmissionFlags(p.ImportPath)
+	// An external test compiles in its owner's directory, so generated
+	// imports must be visible from the owner, not the synthetic _test path.
+	if owner, ok := strings.CutSuffix(p.ImportPath, "_test"); ok && owner == p.ForTest {
+		flags[1] = "-logos.eject_importpath=" + owner
+	}
+	return flags
 }
 
 func logosEjectCheckFlags(p *Package) []string {

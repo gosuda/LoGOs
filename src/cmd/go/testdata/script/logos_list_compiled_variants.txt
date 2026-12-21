@@ -5,10 +5,24 @@ go build -o $WORK/split$GOEXE split.go
 env GOCACHE=$WORK/gocache
 env CGO_ENABLED=0
 cd variants
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/variants_test \[example.com/variants.test\]"'
+! stderr 'eject_import_visibility'
 logos eject -o out
 cd out
 exists external_test.go internal_test.go
+grep '"example.com/variants/internal/probe"' external_test.go
 go test .
+cd ../..
+
+# An external test lives in its owner's directory, so a generated import
+# is visible from the owner path, never from the synthetic _test path.
+cd prefix/a
+logos test -count=1 .
+stdout '^ok'
+! logos eject -o out
+stderr '\[portability::eject_import_visibility\].*cannot import package example\.com/prefix/a_test/internal/q from example\.com/prefix/a$'
+! exists out/a_test.go
 cd ../..
 
 env GOOS=android
@@ -146,9 +160,27 @@ func Probe[T any]() bool {
 -- variants/owner.lgo --
 package variants
 
-import "example.com/variants/lib"
+import (
+	"example.com/variants/internal/probe"
+	"example.com/variants/lib"
+)
 
 func Production() bool { return lib.Probe[int]() }
+
+func Seed() probe.N { return 3 }
+-- variants/internal/probe/probe.lgo --
+package probe
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
 -- variants/internal_test.lgo --
 package variants
 
@@ -168,4 +200,49 @@ func TestBoth(t *testing.T) {
 	if variants.Production() || variants.Internal() {
 		t.Fatal("unexpected struct")
 	}
+}
+
+func TestInternalMethod(t *testing.T) {
+	if got := variants.Seed().Get[int](); got != 23 {
+		t.Fatalf("Get = %d, want 23", got)
+	}
+}
+-- prefix/go.mod --
+module example.com/prefix
+
+go 1.27
+-- prefix/a/a.lgo --
+package a
+-- prefix/a/a_test.lgo --
+package a_test
+
+import (
+	"testing"
+
+	"example.com/prefix/a_test/sub"
+)
+
+func TestShadow(t *testing.T) {
+	if got := sub.Make().Get[int](); got != 23 {
+		t.Fatalf("Get = %d, want 23", got)
+	}
+}
+-- prefix/a_test/sub/sub.lgo --
+package sub
+
+import "example.com/prefix/a_test/internal/q"
+
+func Make() q.N { return 3 }
+-- prefix/a_test/internal/q/q.lgo --
+package q
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
 }

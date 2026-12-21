@@ -131,6 +131,10 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 				logosExportError(p, err)
 				continue
 			}
+			if err := logosLoweredImports(p, original); err != nil {
+				logosExportError(p, err)
+				continue
+			}
 		}
 		if logosImplicitExport {
 			continue
@@ -158,10 +162,6 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 				return strings.HasPrefix(flag, "-logos.eject=") || strings.HasPrefix(flag, "-logos.eject_importpath=")
 			})
 			owner.GoFiles = logosExportGoFiles(p, original)
-			if err := logosLoweredImports(&owner, original); err != nil {
-				logosExportError(p, err)
-				continue
-			}
 		}
 		owners = append(owners, &owner)
 		rebuilt[p] = &owner
@@ -207,14 +207,22 @@ func logosLoweredImports(p *load.Package, original []string) error {
 	if len(needed) == 0 {
 		return nil
 	}
-	// Resolve against this variant's rebuilt closure, not a global import-path index.
-	imports := slices.Clip(p.Internal.Imports)
-	for _, dep := range load.PackageList(imports) {
+	// Resolve against this variant's closure, not a global import-path index.
+	// The edges are published in Imports via CompiledImports, and rebuilt
+	// owners pick up the replacement export of each added dependency.
+	var added []*load.Package
+	for _, dep := range load.PackageList(p.Internal.Imports) {
 		if needed[dep.ImportPath] {
-			imports = append(imports, dep)
+			added = append(added, dep)
 			delete(needed, dep.ImportPath)
 		}
 	}
-	p.Internal.Imports = imports
+	slices.SortFunc(added, func(a, b *load.Package) int { return strings.Compare(a.ImportPath, b.ImportPath) })
+	p.Internal.Imports = append(slices.Clip(p.Internal.Imports), added...)
+	compiled := slices.Clip(p.Internal.CompiledImports)
+	for _, dep := range added {
+		compiled = append(compiled, dep.ImportPath)
+	}
+	p.Internal.CompiledImports = compiled
 	return nil
 }
