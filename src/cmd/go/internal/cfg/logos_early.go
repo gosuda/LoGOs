@@ -920,26 +920,36 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 }
 
 // MemberPatternRest roots the fixed part pre of a workspace-root ...
-// pattern in the member with the given root, patternDir naming the
-// absolute directory part of pre as resolved from the invoking directory,
-// which is the workspace root. A pre whose directory part is the invoking
-// directory names the same subtree of every member. Any other pre, such as
-// ../ from a member directly under the root, ./../ from the same place, or
-// an absolute path, names the one physical subtree below patternDir, which
-// the member keeps only when they overlap.
+// pattern in the member with the given root. A pre that is neither
+// absolute nor climbs above the invoking directory after cleaning, such as
+// ./cmd or ./cmd/, names the same subtree of every member, so its cleaned
+// relative form is the remainder and patternDir is not consulted. Any
+// other pre, such as ../ from a member directly under the root, ./../ from
+// the same place, or an absolute path, names one physical subtree:
+// patternDir is the absolute directory holding the component that carries
+// ..., as package discovery resolves it, and the member keeps that subtree
+// only when they overlap. patternDir is cleaned in the host's path syntax,
+// so a volume such as a //server/share prefix keeps the form the member
+// roots have.
 func MemberPatternRest(patternDir, root, pre string) (string, bool) {
 	dir, elem := path.Split(pre)
-	if dir == "" || (!filepath.IsAbs(filepath.FromSlash(pre)) && path.Clean(dir) == ".") {
-		if elem == "." {
-			elem = ""
+	rel := path.Clean(dir)
+	if !path.IsAbs(pre) && !filepath.IsAbs(filepath.FromSlash(pre)) && rel != ".." && !strings.HasPrefix(rel, "../") {
+		switch {
+		case rel == "." && elem == ".":
+			return "", true
+		case rel == ".":
+			return elem, true
+		case elem == "":
+			return rel, true
 		}
-		return elem, true
+		return rel + "/" + elem, true
 	}
-	target := path.Join(filepath.ToSlash(patternDir), elem)
-	if elem == "" && !strings.HasSuffix(target, "/") {
+	target := filepath.ToSlash(filepath.Clean(filepath.FromSlash(patternDir)))
+	if !strings.HasSuffix(target, "/") {
 		target += "/"
 	}
-	return WorkspaceMemberRest(target, filepath.ToSlash(filepath.Clean(root)))
+	return WorkspaceMemberRest(target+elem, filepath.ToSlash(filepath.Clean(root)))
 }
 
 // WorkspaceMemberRest roots the fixed part dir of a workspace-root ...
@@ -947,13 +957,18 @@ func MemberPatternRest(patternDir, root, pre string) (string, bool) {
 // under dir or extends dir, and the remainder of dir under the member
 // otherwise. ok is false when they are disjoint. A member key that extends
 // dir mid-component still counts: the ... wildcard matches it, as in
-// ./cmd... naming cmdtool.
+// ./cmd... naming cmdtool. A member key that already ends in a slash,
+// such as / or C:/, is its own directory prefix.
 func WorkspaceMemberRest(dir, key string) (rest string, ok bool) {
+	under := key
+	if !strings.HasSuffix(under, "/") {
+		under += "/"
+	}
 	switch {
 	case dir == key || strings.HasPrefix(key, dir):
 		return "", true
-	case strings.HasPrefix(dir, key+"/"):
-		return strings.TrimPrefix(dir, key+"/"), true
+	case strings.HasPrefix(dir, under):
+		return dir[len(under):], true
 	default:
 		return "", false
 	}

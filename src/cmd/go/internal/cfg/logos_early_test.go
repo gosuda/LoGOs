@@ -769,3 +769,74 @@ func TestLocalPatternPrunesUnrelated(t *testing.T) {
 		t.Errorf("patternMeetsLogos(./cmd...) = false, want true")
 	}
 }
+
+func TestMemberPatternRest(t *testing.T) {
+	cases := []struct {
+		name, patternDir, root, pre, rest string
+		ok                                bool
+	}{
+		{"dot partial", "/elsewhere", "/w/l", "./cmd", "cmd", true},
+		{"dot slash", "/elsewhere", "/w/l", "./cmd/", "cmd", true},
+		{"dot nested", "/elsewhere", "/w/l", "./a/b/", "a/b", true},
+		{"dot nested partial", "/elsewhere", "/w/l", "./a/b", "a/b", true},
+		{"dot root", "/elsewhere", "/w/l", "./", "", true},
+		{"bare", "/elsewhere", "/w/l", "", "", true},
+		{"dot climb back", "/elsewhere", "/w/l", "./a/../", "", true},
+		{"parent covers member", "/w", "/w/l", "../", "", true},
+		{"dot parent covers member", "/w", "/w/l", "./../", "", true},
+		{"parent excludes sibling tree", "/w", "/wx/l", "../", "", false},
+		{"dot climbs out", "/w", "/w/l", "./a/../../", "", true},
+		{"parent partial extends member", "/w", "/w/cmdtool", "../cmd", "", true},
+		{"parent partial excludes member", "/w", "/w/l", "../cmd", "", false},
+		{"parent into member", "/w/l/cmd", "/w/l", "../l/cmd/", "cmd/", true},
+		{"absolute covers member", "/w", "/w/l", "/w/", "", true},
+		{"absolute trailing patternDir", "/w/", "/w/l", "/w/", "", true},
+		{"absolute into member", "/w/l/cmd", "/w/l", "/w/l/cmd/", "cmd/", true},
+		{"absolute excludes sibling", "/w", "/wx/l", "/w/", "", false},
+		{"posix root", "/", "/w/l", "/", "", true},
+		{"posix root member", "/w", "/", "/w/", "w/", true},
+		{"share root", "//server/share", "//server/share/ws/app", "//server/share/", "", true},
+		{"share root other share", "//server/share", "//server/other/ws/app", "//server/share/", "", false},
+		{"share workspace", "//server/share/ws", "//server/share/ws/app", "//server/share/ws/", "", true},
+		{"share workspace sibling", "//server/share/ws", "//server/share/wsx/app", "//server/share/ws/", "", false},
+		{"share workspace other share", "//server/share/ws", "//server/other/ws/app", "//server/share/ws/", "", false},
+		{"share partial", "//server/share", "//server/share/wsx/app", "//server/share/ws", "", true},
+		{"share member subpath", "//server/share/ws/app/cmd", "//server/share/ws/app", "//server/share/ws/app/cmd/", "cmd/", true},
+		{"share parent", "//server/share/ws", "//server/share/ws/app", "../", "", true},
+		{"share parent sibling", "//server/share/ws", "//server/share/wsx/app", "../", "", false},
+	}
+	for _, c := range cases {
+		rest, ok := MemberPatternRest(c.patternDir, filepath.FromSlash(c.root), c.pre)
+		if rest != c.rest || ok != c.ok {
+			t.Errorf("%s: MemberPatternRest(%q, %q, %q) = %q, %v, want %q, %v", c.name, c.patternDir, c.root, c.pre, rest, ok, c.rest, c.ok)
+		}
+	}
+}
+
+func TestWorkspaceMemberRestSlashKeys(t *testing.T) {
+	cases := []struct {
+		dir, key, rest string
+		ok             bool
+	}{
+		{"/", "/", "", true},
+		{"/", "/w/l", "", true},
+		{"/w/l/cmd", "/", "w/l/cmd", true},
+		{"C:/", "C:/ws", "", true},
+		{"C:/ws/app/", "C:/", "ws/app/", true},
+		{"C:/ws", "D:/ws", "", false},
+		{"C:/ws/", "C:/ws/app", "", true},
+		{"C:/ws/", "C:/wsx/app", "", false},
+		{"/w/l/cmd", "/w/l/", "cmd", true},
+		{"/w/l/", "/w/l", "", true},
+		{"/w/l/cmd/", "/w/l", "cmd/", true},
+		{"/w/lx/", "/w/l", "", false},
+		{"//server/share/ws/", "//server/share/ws/app", "", true},
+		{"//server/share/ws/", "//server/other/ws/app", "", false},
+	}
+	for _, c := range cases {
+		rest, ok := WorkspaceMemberRest(c.dir, c.key)
+		if rest != c.rest || ok != c.ok {
+			t.Errorf("WorkspaceMemberRest(%q, %q) = %q, %v, want %q, %v", c.dir, c.key, rest, ok, c.rest, c.ok)
+		}
+	}
+}
