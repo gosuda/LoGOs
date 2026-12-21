@@ -271,6 +271,12 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	writeActionGraph()
 }
 
+func linkOnlyVCS(p *load.Package) bool {
+	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
+		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
+}
+
 // buildActionID computes the action ID for a build action and returns the
 // synthesized transitive archives and input hashes it included in the ID.
 func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
@@ -368,7 +374,11 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 		}
 	}
 	if p.Internal.BuildInfo != nil {
-		fmt.Fprintf(h, "modinfo %q\n", p.Internal.BuildInfo.String())
+		info := p.Internal.BuildInfo
+		if p.Internal.BuildInfoNoVCS != nil && linkOnlyVCS(p) {
+			info = p.Internal.BuildInfoNoVCS
+		}
+		fmt.Fprintf(h, "modinfo %q\n", info.String())
 	}
 
 	// loGo/s runtime hook selection: hashed only for the producer whose
@@ -1676,6 +1686,10 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 	// Toolchain-dependent configuration, shared with b.linkSharedActionID.
 	b.printLinkerConfig(h, p)
 
+	if p.Internal.BuildInfo != nil && linkOnlyVCS(p) {
+		writeLinkModInfo(h, p)
+	}
+
 	// Input files.
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
@@ -1803,12 +1817,16 @@ func (b *Builder) writeLinkImportcfg(a *Action, file string) error {
 			fmt.Fprintf(&icfg, "packageshlib %s=%s\n", p1.ImportPath, p1.Shlib)
 		}
 	}
-	info := ""
-	if a.Package.Internal.BuildInfo != nil {
-		info = a.Package.Internal.BuildInfo.String()
-	}
-	fmt.Fprintf(&icfg, "modinfo %q\n", modload.ModInfoData(info))
+	writeLinkModInfo(&icfg, a.Package)
 	return b.Shell(a).writeFile(file, icfg.Bytes())
+}
+
+func writeLinkModInfo(w io.Writer, p *load.Package) {
+	info := ""
+	if p.Internal.BuildInfo != nil {
+		info = p.Internal.BuildInfo.String()
+	}
+	fmt.Fprintf(w, "modinfo %q\n", modload.ModInfoData(info))
 }
 
 // PkgconfigCmd returns a pkg-config binary name
