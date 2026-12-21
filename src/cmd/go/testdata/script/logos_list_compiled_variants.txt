@@ -4,6 +4,13 @@ env GOENV=off
 go build -o $WORK/split$GOEXE split.go
 env GOCACHE=$WORK/gocache
 env CGO_ENABLED=0
+cd variants
+logos eject -o out
+cd out
+exists external_test.go internal_test.go
+go test .
+cd ../..
+
 env GOOS=android
 env GOARCH=arm64
 cd sdk
@@ -121,3 +128,44 @@ var TestOnly int
 package sdk
 
 var _ func(TestOnly) TestOnly = InternalAnswer
+-- variants/go.mod --
+module example.com/variants
+
+go 1.27
+-- variants/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+func Probe[T any]() bool {
+	const if comptime.IsStruct[T]() {
+		return true
+	}
+	return false
+}
+-- variants/owner.lgo --
+package variants
+
+import "example.com/variants/lib"
+
+func Production() bool { return lib.Probe[int]() }
+-- variants/internal_test.lgo --
+package variants
+
+import "example.com/variants/lib"
+
+func Internal() bool { return lib.Probe[string]() }
+-- variants/external_test.lgo --
+package variants_test
+
+import (
+	"testing"
+
+	"example.com/variants"
+)
+
+func TestBoth(t *testing.T) {
+	if variants.Production() || variants.Internal() {
+		t.Fatal("unexpected struct")
+	}
+}

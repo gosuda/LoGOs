@@ -8,10 +8,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/parser"
+	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"cmd/go/internal/base"
@@ -155,6 +158,10 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 				return strings.HasPrefix(flag, "-logos.eject=") || strings.HasPrefix(flag, "-logos.eject_importpath=")
 			})
 			owner.GoFiles = logosExportGoFiles(p, original)
+			if err := logosLoweredImports(&owner, original); err != nil {
+				logosExportError(p, err)
+				continue
+			}
 		}
 		owners = append(owners, &owner)
 		rebuilt[p] = &owner
@@ -174,4 +181,40 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 			p.Export, p.BuildID = owner.Export, owner.BuildID
 		}
 	}
+}
+
+func logosLoweredImports(p *load.Package, original []string) error {
+	needed := make(map[string]bool)
+	for i, path := range p.CompiledGoFiles {
+		if i < len(original) && path == original[i] {
+			continue
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, parser.ImportsOnly)
+		if err != nil {
+			return fmt.Errorf("reading lowered imports for %s: %w", p.Desc(), err)
+		}
+		for _, spec := range file.Imports {
+			name, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return fmt.Errorf("reading import %s in %s: %w", spec.Path.Value, path, err)
+			}
+			needed[name] = true
+		}
+	}
+	for _, dep := range p.Internal.Imports {
+		delete(needed, dep.ImportPath)
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	// Resolve against this variant's rebuilt closure, not a global import-path index.
+	imports := slices.Clip(p.Internal.Imports)
+	for _, dep := range load.PackageList(imports) {
+		if needed[dep.ImportPath] {
+			imports = append(imports, dep)
+			delete(needed, dep.ImportPath)
+		}
+	}
+	p.Internal.Imports = imports
+	return nil
 }
