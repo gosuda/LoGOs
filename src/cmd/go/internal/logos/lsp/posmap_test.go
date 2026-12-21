@@ -478,14 +478,20 @@ func TestTextOffsetsUseUTF16(t *testing.T) {
 
 func TestApplyChangesIncremental(t *testing.T) {
 	tx := newText([]byte("héllo\nworld\n"))
-	tx = applyChanges(tx, []contentChange{
+	tx, ok := applyChanges(tx, []contentChange{
 		{Range: &Range{Start: Position{0, 1}, End: Position{0, 2}}, Text: "e"},
 		{Range: &Range{Start: Position{1, 0}, End: Position{1, 0}}, Text: ">> "},
 	})
+	if !ok {
+		t.Fatal("range changes were rejected")
+	}
 	if got := string(tx.data); got != "hello\n>> world\n" {
 		t.Errorf("after range changes: %q", got)
 	}
-	tx = applyChanges(tx, []contentChange{{Text: "new"}})
+	tx, ok = applyChanges(tx, []contentChange{{Text: "new"}})
+	if !ok {
+		t.Fatal("whole-text change was rejected")
+	}
 	if got := string(tx.data); got != "new" {
 		t.Errorf("after whole-text change: %q", got)
 	}

@@ -203,15 +203,9 @@ func ejectToDir(ctx context.Context, out string) {
 	work.BuildInit(moduleLoader)
 	var staging, stateDir string
 	if isEjectVariant() && os.Getenv("LOGOSEJECT_STATE") == "1" {
-		stateDir = variantStatePath(out)
-		if err := os.Mkdir(stateDir, 0700); err != nil {
-			base.Fatalf("logos eject: make variant state: %v", err)
-		}
-		staging = filepath.Join(stateDir, "staging")
-		if err := os.Mkdir(staging, 0700); err != nil {
-			base.Fatalf("logos eject: make variant staging: %v", err)
-		}
+		stateDir, staging = prepareVariantStateDir(out)
 	} else {
+		checkEjectOut(out)
 		var err error
 		staging, err = os.MkdirTemp("", "logoseject")
 		if err != nil {
@@ -287,6 +281,19 @@ func ejectToDir(ctx context.Context, out string) {
 		_ = os.RemoveAll(variantStatePath(dir))
 	}
 	runEjectGofmt(ctx)
+}
+
+func prepareVariantStateDir(out string) (stateDir, staging string) {
+	checkEjectOut(out)
+	stateDir = variantStatePath(out)
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		base.Fatalf("logos eject: make variant state: %v", err)
+	}
+	staging = filepath.Join(stateDir, "staging")
+	if err := os.Mkdir(staging, 0700); err != nil {
+		base.Fatalf("logos eject: make variant staging: %v", err)
+	}
+	return stateDir, staging
 }
 
 var ejectGofmtFiles []string
@@ -381,7 +388,8 @@ func gofmtBinary() string {
 
 // checkEjectOut rejects an output directory that exists and is not
 // empty. It runs before any loading or building, so a rejected eject
-// costs nothing and changes nothing.
+// costs nothing and changes nothing, and again immediately before
+// the tree is written.
 func checkEjectOut(out string) {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
@@ -889,6 +897,9 @@ func withoutEjectFlags(flags []string) []string {
 // Test roots reach the support closure through plan.testRoots, which
 // ejectSupportRoots seeds from the arranged plan.
 func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string) {
+	// Loading and compiling take long enough for the destination to
+	// change, so the entry refusal alone is not enough.
+	checkEjectOut(out)
 	abs, err := filepath.Abs(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)

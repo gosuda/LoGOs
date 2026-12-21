@@ -229,13 +229,10 @@ func (m *Map) OriginalOffset(o int, e Edge) (int, bool) {
 		if last.Orig < 0 {
 			return m.SrcLen, false
 		}
-		if end := last.Orig + last.Len; end == m.SrcLen {
+		if end := last.Orig + last.Len; e == Trailing || end == m.SrcLen {
 			return end, false
-		} else if e == Trailing {
-			return end, false
-		} else {
-			return m.SrcLen, false
 		}
+		return m.SrcLen, false
 	}
 	prevEnd := 0
 	for i, s := range m.Segments {

@@ -24,10 +24,6 @@ var shakeSeed = sync.OnceValue(func() uint64 {
 	return v
 })
 
-func ShakeSeed() uint64 {
-	return shakeSeed()
-}
-
 func ShakeYields(seed, goid, n uint64) int {
 	if seed == 0 {
 		return 0

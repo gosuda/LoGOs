@@ -27,6 +27,7 @@ type unit struct {
 	paths map[string]bool
 	diags []Diagnostic
 	dirty bool
+	retry bool
 
 	diagVersions map[string]int
 
@@ -37,14 +38,16 @@ type unit struct {
 }
 
 type store struct {
-	mu      sync.Mutex
-	docs    map[string]*document
-	units   map[string]*unit
-	flights map[string]chan struct{}
+	mu        sync.Mutex
+	docs      map[string]*document
+	oversized map[string]*document
+	units     map[string]*unit
+	flights   map[string]chan struct{}
 }
 
 func (s *store) init() {
 	s.docs = make(map[string]*document)
+	s.oversized = make(map[string]*document)
 	s.units = make(map[string]*unit)
 	s.flights = make(map[string]chan struct{})
 }
@@ -52,13 +55,27 @@ func (s *store) init() {
 func (s *store) open(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.docs[path] != nil
+	return s.docs[path] != nil || s.oversized[path] != nil
 }
 
 func (s *store) setDoc(uri, path string, version int, t *text) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.docs[path] = &document{uri: uri, version: version, text: t}
+	s.putLocked(path, &document{uri: uri, version: version, text: t})
+}
+
+func (s *store) putLocked(path string, doc *document) {
+	if doc.text == nil {
+		s.oversized[path] = doc
+		if s.docs[path] != nil {
+			delete(s.docs, path)
+			s.touchLocked(path)
+			s.dropUnitLocked(filepath.Dir(path))
+		}
+		return
+	}
+	delete(s.oversized, path)
+	s.docs[path] = doc
 	s.touchLocked(path)
 }
 
@@ -67,33 +84,36 @@ func (s *store) change(path string, version int, changes []contentChange) bool {
 	defer s.mu.Unlock()
 	doc := s.docs[path]
 	if doc == nil {
+		doc = s.oversized[path]
+	}
+	if doc == nil || version <= doc.version {
 		return false
 	}
-	if version <= doc.version {
+	next, ok := applyChanges(doc.text, changes)
+	if !ok {
 		return false
 	}
-	next := applyChanges(doc.text, changes)
-	if len(next.data) > maxDocBytes {
+	if next == nil && !isGoPath(path) {
 		return false
 	}
-	doc.text = next
-	doc.version = version
-	s.touchLocked(path)
+	doc.text, doc.version = next, version
+	s.putLocked(path, doc)
 	return true
 }
 
 func (s *store) forget(path string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	doc := s.docs[path]
+	delete(s.oversized, path)
 	if doc == nil {
+		s.mu.Unlock()
 		return false
 	}
-	unsaved := isLogosPath(path) && !diskEqual(path, doc.text.data)
 	delete(s.docs, path)
 	s.touchLocked(path)
 	s.dropUnitLocked(filepath.Dir(path))
-	return unsaved
+	s.mu.Unlock()
+	return isLogosPath(path) && !diskEqual(path, doc.text.data)
 }
 
 func diskEqual(path string, data []byte) bool {
@@ -137,17 +157,19 @@ func (s *store) unitNeed() map[string]bool {
 }
 
 func (p *Proxy) ensure(ctx context.Context) {
-	for {
+	for first := true; ctx.Err() == nil; first = false {
 		select {
-		case <-ctx.Done():
+		case <-p.done:
 			return
 		default:
 		}
-
 		p.st.mu.Lock()
+		if first {
+			p.st.admitRetriesLocked()
+		}
 		var dir string
 		for _, d := range slices.Sorted(maps.Keys(p.st.units)) {
-			if u := p.st.units[d]; u.dirty {
+			if p.st.units[d].dirty || p.st.flights[d] != nil {
 				dir = d
 				break
 			}
@@ -156,38 +178,49 @@ func (p *Proxy) ensure(ctx context.Context) {
 			p.st.mu.Unlock()
 			return
 		}
-		if done, ok := p.st.flights[dir]; ok {
+		if done := p.st.flights[dir]; done != nil {
 			p.st.mu.Unlock()
 			select {
 			case <-done:
 			case <-ctx.Done():
+				return
+			case <-p.done:
 				return
 			}
 			continue
 		}
 		done := make(chan struct{})
 		p.st.flights[dir] = done
+		u := p.st.units[dir]
+		u.dirty, u.retry = false, false
+		buffers := make(map[string][]byte, len(p.st.docs))
+		versions := make(map[string]int, len(p.st.docs))
+		for path, doc := range p.st.docs {
+			buffers[path] = doc.text.data
+			versions[path] = doc.version
+		}
 		p.st.mu.Unlock()
 
-		p.compileUnit(ctx, dir)
+		low, diags, err := p.compile(ctx, dir, buffers)
+		if p.apply(u, low, diags, versions) {
+			p.recordLowering(dir, err)
+			p.syncGopls()
+			p.publishAll()
+		}
 
 		p.st.mu.Lock()
 		delete(p.st.flights, dir)
-		p.st.mu.Unlock()
 		close(done)
+		p.st.mu.Unlock()
 	}
 }
 
-func (p *Proxy) compileUnit(ctx context.Context, dir string) {
-	buffers, versions := p.takeDirty(dir)
-	if buffers == nil {
-		return
+func (s *store) admitRetriesLocked() {
+	for dir, u := range s.units {
+		if u.retry && s.flights[dir] == nil {
+			u.dirty = true
+		}
 	}
-	low, diags, lerr := p.compile(ctx, dir, buffers)
-	p.recordLowering(dir, lerr)
-	p.apply(dir, low, diags, versions)
-	p.syncGopls()
-	p.publishAll()
 }
 
 func (p *Proxy) recordLowering(dir string, lerr error) {
@@ -203,29 +236,6 @@ func (p *Proxy) recordLowering(dir string, lerr error) {
 	}
 }
 
-func (p *Proxy) takeDirty(dir string) (map[string][]byte, map[string]int) {
-	p.stopMu.Lock()
-	stopped := p.stopped
-	p.stopMu.Unlock()
-	if stopped {
-		return nil, nil
-	}
-	p.st.mu.Lock()
-	defer p.st.mu.Unlock()
-	u := p.st.units[dir]
-	if u == nil || !u.dirty {
-		return nil, nil
-	}
-	u.dirty = false
-	buffers := make(map[string][]byte, len(p.st.docs))
-	versions := make(map[string]int, len(p.st.docs))
-	for path, doc := range p.st.docs {
-		buffers[path] = doc.text.data
-		versions[path] = doc.version
-	}
-	return buffers, versions
-}
-
 func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, []Diagnostic, error) {
 	low, err := p.opts.Compiler.Lower(ctx, dir, buffers)
 	if err != nil {
@@ -239,13 +249,29 @@ func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]by
 	return low, diags, nil
 }
 
-func (p *Proxy) apply(dir string, low *Lowering, diags []Diagnostic, versions map[string]int) {
-	p.st.mu.Lock()
-	u := p.st.units[dir]
-	if u == nil {
-		p.st.mu.Unlock()
-		return
+func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[string]int) bool {
+	fresh := make(map[string]*lowered)
+	if low != nil {
+		for _, f := range low.Files {
+			virt := virtualPath(f.Path)
+			if _, err := os.Lstat(virt); !os.IsNotExist(err) {
+				continue
+			}
+			pm, err := newPosMap(f.Src, f.Out, f.Map)
+			if err != nil {
+				p.logf("%v", err)
+				fresh[f.Path] = nil
+				continue
+			}
+			fresh[f.Path] = &lowered{src: f.Path, virt: virt, pm: pm}
+		}
 	}
+	p.st.mu.Lock()
+	defer p.st.mu.Unlock()
+	if p.st.units[u.dir] != u || u.dirty {
+		return false
+	}
+	u.retry = low == nil
 	if low == nil {
 		low = &Lowering{Dirs: slices.Collect(maps.Keys(u.dirs)), Missing: slices.Collect(maps.Keys(u.paths))}
 	}
@@ -258,43 +284,30 @@ func (p *Proxy) apply(dir string, low *Lowering, diags []Diagnostic, versions ma
 	u.hintsOK = false
 	u.gen++
 	u.paths = make(map[string]bool, len(low.Files)+len(low.Missing))
-	fresh := make(map[string]*lowered, len(low.Files))
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	for _, f := range low.Files {
+		lw, ok := fresh[f.Path]
+		if !ok || lw != nil && (p.st.docs[lw.virt] != nil || p.st.oversized[lw.virt] != nil) {
+			delete(p.files, f.Path)
+			continue
+		}
 		u.paths[f.Path] = true
-		pm, err := newPosMap(f.Src, f.Out, f.Map)
-		if err != nil {
-			p.logf("%v", err)
-			fresh[f.Path] = nil
+		if lw == nil {
+			p.staleLocked(f.Path)
 			continue
 		}
 		doc := p.st.docs[f.Path]
-		fresh[f.Path] = &lowered{
-			src:   f.Path,
-			virt:  virtualPath(f.Path),
-			pm:    pm,
-			fresh: doc == nil || bytes.Equal(doc.text.data, f.Src),
-			gen:   u.gen,
-		}
+		lw.fresh = doc == nil || bytes.Equal(doc.text.data, f.Src)
+		lw.gen = u.gen
+		p.files[f.Path] = lw
 	}
 	for _, path := range low.Missing {
 		u.paths[path] = true
-	}
-	need := p.st.unitNeed()
-	p.st.mu.Unlock()
-
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	for path, lw := range fresh {
-		if lw == nil {
-			p.staleLocked(path)
-			continue
-		}
-		p.files[path] = lw
-	}
-	for _, path := range low.Missing {
 		p.staleLocked(path)
 	}
-	p.pruneLocked(need)
+	p.pruneLocked(p.st.unitNeed())
+	return true
 }
 
 type snapshotCountsResult struct {

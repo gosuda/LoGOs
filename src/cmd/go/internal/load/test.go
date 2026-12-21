@@ -22,8 +22,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/modload"
+	"cmd/go/internal/search"
 	"cmd/go/internal/str"
 	"cmd/go/internal/trace"
 )
@@ -505,6 +507,10 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 // This may happen if both -coverpkg and the command line patterns include
 // multiple main packages.
 func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
+	shareVetPGO := (cfg.CmdName == "vet" || cfg.CmdName == "fix") &&
+		preal.Internal.PGOProfile != "" && cfg.BuildPGO != "auto" &&
+		!search.IsStandardImportPath(preal.ImportPath)
+
 	// The "test copy" of preal is ptest.
 	// For each package that depends on preal, make a "test copy"
 	// that depends on ptest. And so on, up the dependency tree.
@@ -513,6 +519,8 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		if p == preal {
 			continue
 		}
+		original := p
+		profileOnly := shareVetPGO && p.Internal.PGOProfile == "" && p.Name != "main"
 		// Copy on write.
 		didSplit := p == pmain || p == pxtest || p == ptest
 		split := func() {
@@ -541,6 +549,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		// Update p.Internal.Imports to use test copies.
 		for i, imp := range p.Internal.Imports {
 			if p1 := testCopy[imp]; p1 != nil && p1 != imp {
+				profileOnly = profileOnly && p1.Internal.VetPGOOrigin == imp
 				split()
 
 				// If the test dependencies cause a cycle with pmain, this is
@@ -563,6 +572,9 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		// is built with PGO.
 		if preal.Internal.PGOProfile != "" && p.Internal.PGOProfile == "" {
 			split()
+		}
+		if profileOnly && p != original {
+			p.Internal.VetPGOOrigin = original
 		}
 	}
 
