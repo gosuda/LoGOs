@@ -183,6 +183,11 @@ func initEnv() {
 	if gocacheverify.Value() == "1" {
 		gocacheverify.IncNonDefault()
 		verify = true
+		hashDebug.Lock()
+		if hashDebug.m == nil {
+			hashDebug.m = make(map[[HashSize]byte]string)
+		}
+		hashDebug.Unlock()
 	}
 	if gocachehash.Value() == "1" {
 		gocachehash.IncNonDefault()
@@ -628,7 +633,20 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 func PutBytes(c Cache, id ActionID, data []byte) error {
 	_, _, err := c.Put(id, bytes.NewReader(data))
 	return err
+}
 
+// PutCompilerOutput caches diagnostics for a compile action.
+// A missing stdout entry replays as silence. Remove only the index,
+// since other actions may still need the same output file.
+func PutCompilerOutput(c Cache, actionID ActionID, data []byte) error {
+	id := Subkey(actionID, "stdout")
+	if dc, ok := c.(*DiskCache); ok && len(data) == 0 && !verify {
+		err := os.Remove(dc.fileName(id, "a"))
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+	}
+	return PutBytes(c, id, data)
 }
 
 func copyFilePrefix(w io.Writer, file io.ReadSeeker, n int64) error {

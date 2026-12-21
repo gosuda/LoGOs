@@ -697,7 +697,7 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// Cache output from compile/link, even if we don't do the rest.
 	switch a.Mode {
 	case "build":
-		cache.PutBytes(c, cache.Subkey(a.actionID, "stdout"), a.output)
+		cache.PutCompilerOutput(c, a.actionID, a.output)
 	case "link":
 		// Even though we don't cache the binary, cache the linker text output.
 		// We might notice that an installed binary is up-to-date but still
