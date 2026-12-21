@@ -62,6 +62,15 @@ func ModuleAt(root string) *Module {
 	return m
 }
 
+// WorkspaceMemberRoot resolves a go.work use path without loading module policy.
+// On failure it returns the uncleaned path together with the resolution error.
+func WorkspaceMemberRoot(workDir, path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		path = workDir + string(filepath.Separator) + filepath.FromSlash(path)
+	}
+	return canonicalModuleRoot(path)
+}
+
 func canonicalModuleRoot(root string) (string, error) {
 	if root == "" {
 		return "", nil

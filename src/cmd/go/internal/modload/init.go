@@ -28,6 +28,7 @@ import (
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/gover"
 	"cmd/go/internal/lockedfile"
+	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modfetch"
 	"cmd/go/internal/search"
 
@@ -807,7 +808,12 @@ func LoadWorkFile(path string) (workFile *modfile.WorkFile, modRoots []string, e
 	seen := map[string]bool{}
 	for _, d := range wf.Use {
 		modRoot := d.Path
-		if !filepath.IsAbs(modRoot) {
+		if cfg.Logos {
+			modRoot, err = settings.WorkspaceMemberRoot(workDir, d.Path)
+			if err != nil {
+				return nil, nil, fmt.Errorf("error loading go.work:\n%s:%d: resolving workspace member %s: %w", base.ShortPath(path), d.Syntax.Start.Line, d.Path, err)
+			}
+		} else if !filepath.IsAbs(modRoot) {
 			modRoot = filepath.Join(workDir, modRoot)
 		}
 

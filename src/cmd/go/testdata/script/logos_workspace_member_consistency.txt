@@ -1,0 +1,62 @@
+# Without a symlink, both commands should compile the same workspace member.
+mkdir real/sub
+cd caller
+go run .
+stdout '^physical$'
+logos run .
+stdout '^physical$'
+
+# Plain Go cleans link/.. lexically. LoGOs must compile the physical member
+# whose settings it reads, even when both modules declare the same path.
+[!symlink] stop
+cd ..
+symlink link -> real/sub
+cp linked.work go.work
+cd caller
+go run .
+stdout '^lexical$'
+logos run .
+stdout '^physical$'
+
+-- go.work --
+go 1.23
+
+use ./caller
+use ./real/sub/../mod
+-- linked.work --
+go 1.23
+
+use ./caller
+use ./link/../mod
+-- caller/go.mod --
+module example.com/caller
+
+go 1.23
+-- caller/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/member"
+)
+
+func main() {
+	fmt.Println(member.Value)
+}
+-- mod/go.mod --
+module example.com/member
+
+go 1.23
+-- mod/member.go --
+package member
+
+const Value = "lexical"
+-- real/mod/go.mod --
+module example.com/member
+
+go 1.23
+-- real/mod/member.go --
+package member
+
+const Value = "physical"
