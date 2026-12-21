@@ -1,0 +1,128 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package quic
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// newIdleConnPair returns an established connection pair over in-memory
+// sockets. Both sides negotiate a two second idle timeout.
+func newIdleConnPair(t *testing.T) (ctx context.Context, serverConn, clientConn *Conn) {
+	t.Helper()
+	ctx = endpointLifecycleContext(t)
+	serverConfig, clientConfig := endpointLifecycleTLS(t)
+	serverConfig.MaxIdleTimeout = 2 * time.Second
+	serverPC := newEndpointLifecycleSocket(ctx, 1234)
+	clientPC := newEndpointLifecycleSocket(ctx, 1235)
+	serverPC.peer = clientPC
+	clientPC.peer = serverPC
+	server := openEndpointLifecycle(t, serverPC, serverConfig)
+	client := openEndpointLifecycle(t, clientPC, nil)
+	clientConn, err := client.Dial(ctx, "udp", server.LocalAddr().String(), clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn, err = server.Accept(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	synctest.Wait()
+	return ctx, serverConn, clientConn
+}
+
+// holdConnLoop blocks c's loop inside a queued func until release is called.
+// It returns the idle deadline the loop holds at that moment.
+func holdConnLoop(t *testing.T, ctx context.Context, c *Conn) (deadline time.Time, release func()) {
+	t.Helper()
+	held := make(chan struct{})
+	idleDeadline := make(chan time.Time, 1)
+	c.sendMsg(func(_ time.Time, c *Conn) {
+		idleDeadline <- c.idle.idleTimeout
+		<-held
+	})
+	return endpointLifecycleReceive(t, ctx, idleDeadline), func() { close(held) }
+}
+
+// A send must not restart an idle timer that has already expired.
+// The loop is held past the deadline with a stream write queued behind it.
+func TestConnIdleDeadlinePrecedesQueuedSend(t *testing.T) {
+	for _, expired := range []bool{false, true} {
+		name := "before deadline"
+		if expired {
+			name = "at deadline"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, serverConn, clientConn := newIdleConnPair(t)
+				stream, err := serverConn.NewSendOnlyStream(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+
+				deadline, release := holdConnLoop(t, ctx, serverConn)
+				writeResult := make(chan error, 1)
+				serverConn.sendMsg(func(_ time.Time, _ *Conn) {
+					_, err := stream.Write([]byte("x"))
+					if err == nil {
+						err = stream.Flush()
+					}
+					writeResult <- err
+				})
+				if expired {
+					time.Sleep(time.Until(deadline))
+				}
+				release()
+
+				if !expired {
+					if err := endpointLifecycleReceive(t, ctx, writeResult); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := clientConn.AcceptStream(ctx); err != nil {
+						t.Fatalf("stream before idle deadline: %v", err)
+					}
+					return
+				}
+				observe, cancel := context.WithDeadline(ctx, deadline.Add(time.Millisecond))
+				defer cancel()
+				if err := serverConn.Wait(observe); !errors.Is(err, errIdleTimeout) {
+					t.Fatalf("Wait after idle deadline = %v, want idle timeout", err)
+				}
+			})
+		})
+	}
+}
+
+// A packet from the peer that reached the connection before the idle
+// deadline restarts the timer, even when the loop handles it late.
+func TestConnIdleDeadlineYieldsToQueuedPeerPacket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, serverConn, clientConn := newIdleConnPair(t)
+		deadline, release := holdConnLoop(t, ctx, serverConn)
+
+		stream, err := clientConn.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		time.Sleep(time.Until(deadline))
+		release()
+
+		if _, err := serverConn.AcceptStream(ctx); err != nil {
+			t.Fatalf("stream queued before the idle deadline: %v", err)
+		}
+	})
+}
