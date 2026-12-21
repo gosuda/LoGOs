@@ -6,6 +6,7 @@ package eject
 
 import (
 	"bytes"
+	"context"
 	"internal/testenv"
 	"os"
 	"path/filepath"
@@ -424,4 +425,86 @@ func TestCopyDataFileAvoidsSiblingAlias(t *testing.T) {
 	if !strings.Contains(string(got), `ejectedhttp2.RequireExtendedConnect("s", s)`) {
 		t.Errorf("delegation does not use the reserved alias:\n%s", got)
 	}
+}
+
+func TestEjectWriteRechecksDestination(t *testing.T) {
+	const (
+		childMain = "LOGOS_TEST_EJECT_WRITE_RECHECKS_DESTINATION_MAIN"
+		childOut  = "LOGOS_TEST_EJECT_WRITE_RECHECKS_DESTINATION_OUT"
+	)
+	if outDir := os.Getenv(childOut); outDir != "" {
+		if isEjectVariant() {
+			ejectToDir(context.Background(), outDir)
+			return
+		}
+		plan := &ejectPlan{main: &ejectModule{dir: os.Getenv(childMain)}}
+		writeEjectedTree(context.Background(), plan, t.TempDir(), outDir)
+		return
+	}
+
+	mainDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(mainDir, "go.mod"), []byte("module example.com/ejectrecheck\n\ngo 1.27\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("LOGOSEJECT_IN_VARIANT", "")
+	t.Setenv("LOGOSEJECT_STATE", "")
+	sentinel := []byte("sentinel\n")
+	refuse := func(t *testing.T, outDir, sentinelPath, want string) {
+		t.Helper()
+		if err := os.WriteFile(sentinelPath, sentinel, 0666); err != nil {
+			t.Fatal(err)
+		}
+		cmd := testenv.Command(t, testenv.Executable(t), "-test.run=^TestEjectWriteRechecksDestination$")
+		cmd.Env = append(cmd.Environ(), childMain+"="+mainDir, childOut+"="+outDir)
+		output, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(output), "logos eject: "+outDir+": "+want) {
+			t.Errorf("eject = %v, want refusal %q\n%s", err, want, output)
+		}
+		got, err := os.ReadFile(sentinelPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, sentinel) {
+			t.Errorf("sentinel = %q, want %q", got, sentinel)
+		}
+	}
+
+	t.Run("ReplacedByFile", func(t *testing.T) {
+		outDir := t.TempDir()
+		checkEjectOut(outDir)
+		if err := os.Remove(outDir); err != nil {
+			t.Fatal(err)
+		}
+		refuse(t, outDir, outDir, "not a directory")
+	})
+
+	populated := func(t *testing.T) string {
+		t.Helper()
+		outDir := filepath.Join(t.TempDir(), "out")
+		if err := os.Mkdir(outDir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		checkEjectOut(outDir)
+		refuse(t, outDir, filepath.Join(outDir, "sentinel.txt"), "directory is not empty")
+		entries, err := os.ReadDir(outDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != "sentinel.txt" {
+			t.Errorf("destination listing changed: %v", entries)
+		}
+		return outDir
+	}
+	t.Run("PopulatedDirectory", func(t *testing.T) {
+		populated(t)
+	})
+	t.Run("BeforeVariantState", func(t *testing.T) {
+		t.Setenv("LOGOSEJECT_IN_VARIANT", "1")
+		t.Setenv("LOGOSEJECT_STATE", "1")
+		outDir := populated(t)
+		if _, err := os.Lstat(variantStatePath(outDir)); !os.IsNotExist(err) {
+			t.Errorf("variant state should not exist after refusal: Lstat error = %v", err)
+		}
+	})
 }
