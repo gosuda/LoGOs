@@ -351,6 +351,42 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 			}
 		}
 	}
+	// An exported alias in an imported package can spell a type whose
+	// own name is not spellable here, such as an unexported type from
+	// that package. The packages imported in this file appear in the
+	// scope chain as PkgName objects; qualify the alias with the
+	// import's local name, provided that name still denotes the import
+	// at pos. Dot-imported aliases are found above as unqualified
+	// names, and a blank import cannot qualify a name.
+	for env := scope; env != nil && env != types2.Universe; env = env.Parent() {
+		for _, name := range env.Names() {
+			pkgName, ok := env.Lookup(name).(*types2.PkgName)
+			if !ok || pkgName.Name() == "_" || pkgName.Name() == "." || scope.LookupParent(name, pos) != pkgName {
+				continue
+			}
+			imported := pkgName.Imported()
+			if imported == nil {
+				continue
+			}
+			iscope := imported.Scope()
+			if iscope == nil {
+				continue
+			}
+			for _, aliasName := range iscope.Names() {
+				obj, ok := iscope.Lookup(aliasName).(*types2.TypeName)
+				if !ok || !obj.IsAlias() || !obj.Exported() {
+					continue
+				}
+				if alias, ok := obj.Type().(*types2.Alias); ok && alias.TypeParams() != nil && alias.TypeParams().Len() != 0 {
+					continue
+				}
+				if types2.Identical(obj.Type(), t) {
+					qualified := pkgName.Name() + "." + aliasName
+					return selOf(pos, nameOf(pos, pkgName.Name()), aliasName), qualified, true
+				}
+			}
+		}
+	}
 	return nil, "", false
 }
 
@@ -391,29 +427,40 @@ func (fc *funcLower) projectPrivateInterface(plan *callPlan, pointer bool) {
 		deref := at(&syntax.Operation{Op: syntax.Mul, X: nameOf(pos, base)}, pos)
 		plan.early = append(plan.early, assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{addrOf(pos, deref)}))
 	}
+	var rethrowFun syntax.Expr
+	var guard syntax.Stmt
 	if fl.ct != nil {
 		plan.early = append(plan.early,
 			typedVarDecl(pos, nameOf(pos, tmp), fl.ctTypeExpr(pos, sig)),
 			typedVarDecl(pos, nameOf(pos, fault), at(&syntax.InterfaceType{}, pos)))
+		recoverFault := assignOf(pos, []syntax.Expr{nameOf(pos, fault)}, []syntax.Expr{callOf(pos, fl.ctBuiltin(pos, "recover"), nil)})
+		guard = deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{recoverFault}), nil))
+		rethrowFun = fl.ctBuiltin(pos, "panic")
 	} else {
 		fl.pkg.siteSeq++
 		slot := fmt.Sprintf("_logos_slot%d", fl.pkg.siteSeq)
+		fl.pkg.siteSeq++
+		recoverFn := fmt.Sprintf("_logos_recover%d", fl.pkg.siteSeq)
+		fl.pkg.siteSeq++
+		throwFn := fmt.Sprintf("_logos_throw%d", fl.pkg.siteSeq)
 		names, fn, _ := methodShape(sig)
 		constraint := "T interface { " + plan.method + strings.TrimPrefix(fn, "func") + " }"
 		if len(names) != 0 {
 			constraint = strings.Join(names, ", ") + " interface{}, " + constraint
 		}
 		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](_ *T) (f %s, p interface{}) { return }\n", slot, constraint, fn))
+		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(dst *interface{}) { *dst = recover() }\n", recoverFn))
+		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(v interface{}) { panic(v) }\n", throwFn))
 		init := callOf(pos, nameOf(pos, slot), []syntax.Expr{addrOf(pos, nameOf(pos, base))})
 		plan.early = append(plan.early, defineOf(pos, []syntax.Expr{nameOf(pos, tmp), nameOf(pos, fault)}, []syntax.Expr{init}))
+		guard = deferOf(pos, callOf(pos, nameOf(pos, recoverFn), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
+		rethrowFun = nameOf(pos, throwFn)
 	}
-	recoverFault := assignOf(pos, []syntax.Expr{nameOf(pos, fault)}, []syntax.Expr{callOf(pos, nameOf(pos, "recover"), nil)})
-	guard := deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{recoverFault}), nil))
 	project := assignOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{selOf(pos, nameOf(pos, base), plan.method)})
 	read := deferClosure(pos, []syntax.Stmt{guard, project})
 	plan.recv.bindEarly = true
 	plan.early = append(plan.early, exprStmtOf(pos, callOf(pos, read, nil)))
-	rethrow := exprStmtOf(pos, callOf(pos, nameOf(pos, "panic"), []syntax.Expr{nameOf(pos, fault)}))
+	rethrow := exprStmtOf(pos, callOf(pos, rethrowFun, []syntax.Expr{nameOf(pos, fault)}))
 	plan.checkFault = ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), []syntax.Stmt{rethrow})
 	plan.fun.expr, plan.fun.text = nameOf(pos, tmp), gen(tmp)
 }
