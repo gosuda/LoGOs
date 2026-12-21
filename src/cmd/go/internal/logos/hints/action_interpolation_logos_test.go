@@ -6,6 +6,42 @@ package hints
 
 import "testing"
 
+func TestCodeActionsInterpolationDirectiveScope(t *testing.T) {
+	const prefix = `package p
+func run() error {
+	g()
+	_ = $"{/*line other.lgo:20:1*/1}"
+`
+	d := Diagnostic{
+		File: "/w/main.lgo", SchemaVersion: DiagnosticVersion, Severity: "deny", RuleID: "slop::discarded_error",
+		Span:              Span{StartLine: 3, StartCol: 2, EndLine: 3, EndCol: 5},
+		AutofixCandidates: []Fix{{Description: "add ? to propagate the error", Replacement: "f()?"}},
+	}
+	src := []byte(prefix + `//line :3:1
+	f()
+	return nil
+}
+`)
+	if actions := CodeActions([]Diagnostic{d}, src, wholeFile); len(actions) != 0 {
+		t.Fatalf("unnamed directive maps f() onto g() at 3:2-3:5: %+v", actions)
+	}
+
+	src = []byte(prefix + `//line other.lgo:3:1
+	f()
+	return nil
+}
+`)
+	d.AutofixCandidates[0].Replacement = "g()?"
+	actions := CodeActions([]Diagnostic{d}, src, wholeFile)
+	if len(actions) != 1 {
+		t.Fatalf("want one physical g() edit, got %+v", actions)
+	}
+	checkEdit(t, actions[0], TextEdit{
+		Range:   Range{Start: Position{Line: 2, Character: 1}, End: Position{Line: 2, Character: 4}},
+		NewText: "g()?",
+	})
+}
+
 func TestCodeActionsNestedInterpolationRemap(t *testing.T) {
 	d := Diagnostic{
 		File: "/w/main.lgo", SchemaVersion: DiagnosticVersion, Severity: "deny", RuleID: "slop::discarded_error",

@@ -57,7 +57,7 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		src = maskInterpolationText(src)
 	}
 	var boundaryFile string
-	var boundary int
+	var directives directiveMap
 	var actions []CodeAction
 	for _, d := range diags {
 		span, ok := idx.spanRange(d.Span)
@@ -67,15 +67,14 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		if len(d.AutofixCandidates) == 0 || d.File == "" {
 			continue
 		}
-		if d.File != boundaryFile {
-			boundaryFile = d.File
-			boundary = len(idx.starts) + 1
-			if hasDirective {
-				boundary = remapBoundary(src, d.File, boundary)
+		if hasDirective {
+			if d.File != boundaryFile {
+				boundaryFile = d.File
+				directives = scanDirectives(src, d.File, len(idx.starts)+1)
 			}
-		}
-		if d.Span.StartLine >= boundary || d.Span.EndLine >= boundary {
-			continue
+			if !directives.physical(idx, d.Span) {
+				continue
+			}
 		}
 		path := filepath.ToSlash(d.File)
 		if !strings.HasPrefix(path, "/") {
@@ -88,7 +87,7 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 			}
 			edit := TextEdit{Range: span, NewText: f.Replacement}
 			if f.InsertBeforeLine != 0 {
-				if f.InsertBeforeLine >= boundary {
+				if hasDirective && f.InsertBeforeLine >= directives.boundary {
 					continue
 				}
 				at, ok := idx.position(f.InsertBeforeLine, 1)
