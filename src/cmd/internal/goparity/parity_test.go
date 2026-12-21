@@ -2159,6 +2159,9 @@ func parseMutant(data string) (mutant, error) {
 	if m.old == "" || m.new == "" {
 		return m, errors.New("empty old or new edit")
 	}
+	if m.old == m.new {
+		return m, errors.New("identical old and new edits")
+	}
 	return m, nil
 }
 
@@ -2351,6 +2354,16 @@ func TestParityEveryAttackHasAMutant(t *testing.T) {
 	}
 }
 
+func TestParseMutantRejectsNoOp(t *testing.T) {
+	const prefix = "kind: runtime\nfile: src/runtime/malloc.go\nexpect: at22_scan_span\nconfig: K1\n-- old --\nreturn true\n-- new --\n"
+	if _, err := parseMutant(prefix + "return false\n"); err != nil {
+		t.Fatalf("distinct edit rejected: %v", err)
+	}
+	if _, err := parseMutant(prefix + "return true\n"); err == nil {
+		t.Fatal("accepted identical old and new edits")
+	}
+}
+
 func TestParityMutantProbesDefined(t *testing.T) {
 	fork := forkTool(t)
 	progs := corpusPrograms(t)
@@ -2375,6 +2388,9 @@ func TestParityMutantProbesDefined(t *testing.T) {
 			src, err := os.ReadFile(target)
 			if err != nil {
 				t.Fatalf("reading mutant target: %v", err)
+			}
+			if m.old == m.new {
+				t.Errorf("mutant %s: identical old and new edits in %s", m.id, m.file)
 			}
 			if n := strings.Count(string(src), m.old); n != 1 {
 				t.Errorf("mutant %s: old text occurs %d times in %s: stale probe", m.id, n, m.file)
@@ -2499,7 +2515,7 @@ func TestParityMutants(t *testing.T) {
 			}
 			if !red {
 				if !upOn {
-					t.Skipf("mutant %s: cannot evaluate detection with the upstream oracle off: the fork stayed green under %s, so a surviving mutant is indistinguishable from an equivalent one", m.id, m.cfg)
+					t.Fatalf("mutant %s unevaluable: %s stayed green under %s with the upstream oracle off", m.id, m.expect, m.cfg)
 				}
 				t.Errorf("mutant %s survived: %s stayed green under %s (exit %d)", m.id, m.expect, m.cfg, fobs.exit)
 			}
