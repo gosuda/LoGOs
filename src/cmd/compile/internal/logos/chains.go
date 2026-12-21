@@ -2226,7 +2226,7 @@ func (fl *fileLower) ctChainCall(e syntax.Expr) bool {
 	if info.TypeOf(call) == nil || info.Selections[sel] != nil || info.Types[sel.X].IsType() {
 		return false
 	}
-	recv := ctChainBaseType(parResult(info.TypeOf(sel.X)))
+	recv := stripTypeWrappers(parResult(info.TypeOf(sel.X)))
 	if _, ok := recv.(*types2.Slice); !ok {
 		return false
 	}
@@ -2234,7 +2234,7 @@ func (fl *fileLower) ctChainCall(e syntax.Expr) bool {
 	return obj == nil
 }
 
-func ctChainBaseType(t types2.Type) types2.Type {
+func stripTypeWrappers(t types2.Type) types2.Type {
 	for {
 		switch u := types2.Unalias(t).(type) {
 		case *types2.ConstView:
@@ -2248,7 +2248,7 @@ func ctChainBaseType(t types2.Type) types2.Type {
 }
 
 func ctChainElem(t types2.Type) types2.Type {
-	if s, ok := ctChainBaseType(parResult(t)).(*types2.Slice); ok {
+	if s, ok := stripTypeWrappers(parResult(t)).(*types2.Slice); ok {
 		return s.Elem()
 	}
 	return nil
@@ -2723,7 +2723,7 @@ func (ce *chainSyntax) collects() bool {
 }
 
 func (ce *chainSyntax) integerSum() bool {
-	b, ok := ctChainBaseType(ce.outT).(*types2.Basic)
+	b, ok := stripTypeWrappers(ce.outT).(*types2.Basic)
 	return ok && b.Info()&types2.IsInteger != 0
 }
 
@@ -3053,7 +3053,7 @@ func (g groupChainSyntax) sequence() syntax.Expr {
 		verb += "Unordered"
 	}
 	var discard string
-	switch t := ctChainBaseType(g.stage.resT); {
+	switch t := stripTypeWrappers(g.stage.resT); {
 	case !plainMethodSet(t):
 		discard = "CloseResultIfCloser"
 	case types2.Implements(t, closerInterface()):
