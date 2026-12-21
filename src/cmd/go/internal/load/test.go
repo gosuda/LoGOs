@@ -242,6 +242,7 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		}
 		ptest.Internal.ForceLibrary = true
 		ptest.Internal.BuildInfo = nil
+		ptest.Internal.BuildInfoNoVCS = nil
 		ptest.Internal.Build = new(build.Package)
 		*ptest.Internal.Build = *p.Internal.Build
 		m := map[string][]token.Position{}
@@ -534,6 +535,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 			p = p1
 			p.Target = ""
 			p.Internal.BuildInfo = nil
+			p.Internal.BuildInfoNoVCS = nil
 			p.Internal.ForceLibrary = true
 			p.Internal.PGOProfile = preal.Internal.PGOProfile
 		}

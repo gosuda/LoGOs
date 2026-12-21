@@ -236,6 +236,7 @@ type PackageInternal struct {
 	GobinSubdir       bool                // install target would be subdir of GOBIN
 	InternalImportOk  bool                // this package may be imported even though it is internal
 	BuildInfo         *debug.BuildInfo    // add this info to package main
+	BuildInfoNoVCS    *debug.BuildInfo    // build info before stamping the revision and main module version, if stamped for gc
 	TestmainGo        *[]byte             // content for _testmain.go
 	Embed             map[string][]string // //go:embed comment mapping
 	OrigImportPath    string              // original import path before adding '_test' suffix
@@ -2604,6 +2605,7 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 		setPkgErrorf("error obtaining VCS status: %v\n\tUse -buildvcs=false to disable VCS stamping.", err)
 	}
 
+	var noVCS *debug.BuildInfo
 	var repoDir string
 	var vcsCmd *vcs.Cmd
 	var err error
@@ -2686,6 +2688,11 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 			return
 		}
 
+		if cfg.BuildToolchainName == "gc" {
+			beforeVCS := *info
+			info.Settings = slices.Clip(info.Settings)
+			noVCS = &beforeVCS
+		}
 		appendSetting("vcs", vcsCmd.Cmd)
 		if st.Revision != "" {
 			appendSetting("vcs.revision", st.Revision)
@@ -2724,8 +2731,8 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 		}
 	}
 omitVCS:
-
 	p.Internal.BuildInfo = info
+	p.Internal.BuildInfoNoVCS = noVCS
 }
 
 // SafeArg reports whether arg is a "safe" command-line argument,
@@ -3120,15 +3127,20 @@ func setPGOProfilePath(pkgs []*Package) {
 			return
 		}
 
+		pgo := file
 		if cfg.BuildTrimpath {
-			appendBuildSetting(p.Internal.BuildInfo, "-pgo", filepath.Base(file))
-		} else {
-			appendBuildSetting(p.Internal.BuildInfo, "-pgo", file)
+			pgo = filepath.Base(file)
 		}
-		// Adding -pgo breaks the sort order in BuildInfo.Settings. Restore it.
-		slices.SortFunc(p.Internal.BuildInfo.Settings, func(x, y debug.BuildSetting) int {
-			return strings.Compare(x.Key, y.Key)
-		})
+		for _, info := range []*debug.BuildInfo{p.Internal.BuildInfo, p.Internal.BuildInfoNoVCS} {
+			if info == nil {
+				continue
+			}
+			appendBuildSetting(info, "-pgo", pgo)
+			// Adding -pgo breaks the sort order in BuildInfo.Settings. Restore it.
+			slices.SortFunc(info.Settings, func(x, y debug.BuildSetting) int {
+				return strings.Compare(x.Key, y.Key)
+			})
+		}
 	}
 
 	switch cfg.BuildPGO {
