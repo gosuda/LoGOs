@@ -14,6 +14,9 @@ stderr 'bound false: true'
 stderr 'bound true: false'
 stderr 'direct false: true'
 stderr 'direct true: false'
+# Function signatures require identical result types, not just assignable layouts.
+cd ../consumer
+logos build .
 
 -- src/go.mod --
 module example.com/optfuncvalue
@@ -38,6 +41,8 @@ func IsNil(v int?) bool {
 package use
 
 import "example.com/optfuncvalue/beta"
+
+var GetOpt = beta.GetOpt
 
 // This package spells no option type and uses no option expression,
 // so lowering makes no edit and the inferred function value type
@@ -70,3 +75,24 @@ func main() {
 	show("direct false", use.Direct(false))
 	show("direct true", use.Direct(true))
 }
+
+-- consumer/go.mod --
+module example.com/consumer
+
+go 1.27
+
+require example.com/optfuncvalue v0.0.0
+replace example.com/optfuncvalue => ../src
+
+-- consumer/consumer.go --
+package consumer
+
+import (
+	"logos/rt"
+
+	"example.com/optfuncvalue/beta"
+	"example.com/optfuncvalue/use"
+)
+
+var _ func(bool) rt.Option[int] = beta.GetOpt
+var _ func(bool) rt.Option[int] = use.GetOpt

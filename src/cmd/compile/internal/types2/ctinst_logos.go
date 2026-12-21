@@ -179,6 +179,7 @@ func (check *Checker) logosCtDrain(forwards map[*Func]logosCtForwardKind) {
 }
 
 type logosCtFrame struct {
+	origin   *Func
 	comptime bool
 	targs    []Type
 }
@@ -293,7 +294,9 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 	if i, ok := w.active[key]; ok {
 		var labels []string
 		for _, frame := range w.stack[i:] {
-			if frame.comptime {
+			if w.forwards[frame.origin] != logosCtNotForwarded {
+				labels = append(labels, frame.origin.Name()+"["+logosCtLabel(frame.targs)+"]")
+			} else if frame.comptime {
 				labels = append(labels, logosCtLabel(frame.targs))
 			}
 		}
@@ -320,7 +323,7 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 	id := hex.EncodeToString(sum[:])
 	w.seen[key] = id
 	w.active[key] = len(w.stack)
-	w.stack = append(w.stack, logosCtFrame{comptime: comptime || w.forwards[origin] == logosCtMethodForward, targs: targs})
+	w.stack = append(w.stack, logosCtFrame{origin: origin, comptime: comptime, targs: targs})
 	defer func() {
 		w.stack = w.stack[:len(w.stack)-1]
 		delete(w.active, key)
