@@ -431,7 +431,7 @@ func interpAppendScalar(pos syntax.Pos, names interpNames, kind types2.LogosInte
 		}
 	case types2.LogosInterpBool:
 		helper = "AppendBool"
-		args = []syntax.Expr{buf, value}
+		args = []syntax.Expr{buf, callOf(pos, names.builtin(pos, "bool"), []syntax.Expr{value})}
 	default:
 		base.Fatalf("logos: unexpected scalar interpolation kind %d", kind)
 	}
