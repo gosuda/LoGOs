@@ -574,11 +574,7 @@ var hooks = map[string]hookInfo{
 	"strings.EqualFold": {paramType: types.TSTRING, argsNum: 2, runtimeFunc: "libfuzzerHookEqualFold"},
 }
 
-// walkCall walks an OCALLFUNC or OCALLINTER node.
-func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
-	if n.Op() == ir.OCALLMETH {
-		base.FatalfAt(n.Pos(), "OCALLMETH missed by typecheck")
-	}
+func markCallMethods(n *ir.CallExpr) {
 	if n.Op() == ir.OCALLINTER || n.Fun.Op() == ir.OMETHEXPR {
 		// We expect both interface call reflect.Type.Method and concrete
 		// call reflect.(*rtype).Method.
@@ -590,6 +586,14 @@ func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 	if n.Op() == ir.OCALLINTER {
 		reflectdata.MarkUsedIfaceMethod(n)
 	}
+}
+
+// walkCall walks an OCALLFUNC or OCALLINTER node.
+func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
+	if n.Op() == ir.OCALLMETH {
+		base.FatalfAt(n.Pos(), "OCALLMETH missed by typecheck")
+	}
+	markCallMethods(n)
 
 	if n.Op() == ir.OCALLFUNC && n.Fun.Op() == ir.OCLOSURE {
 		directClosureCall(n)
@@ -1109,10 +1113,6 @@ func usemethod(n *ir.CallExpr) {
 		}
 	}
 
-	if isMethodsForwarder(ir.CurFunc) {
-		return
-	}
-
 	dot, ok := n.Fun.(*ir.SelectorExpr)
 	if !ok {
 		return
@@ -1175,7 +1175,7 @@ func usemethod(n *ir.CallExpr) {
 
 	if ir.IsConst(targetName, constant.String) {
 		name := constant.StringVal(targetName.Val())
-		if name == "Methods" && !unrelatedMethodsLookup(n, dot) && !isMethodsForwarder(ir.CurFunc) {
+		if name == "Methods" && !(dot.Op() == ir.OMETHEXPR && isReflectType(dot.X.Type(), "Value") && unrelatedMethodsLookup(n, name)) {
 			ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 		}
 		ir.CurFunc.LSym.AddRel(base.Ctxt, obj.Reloc{

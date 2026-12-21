@@ -5,6 +5,7 @@
 package walk
 
 import (
+	"go/constant"
 	"strings"
 
 	"cmd/compile/internal/base"
@@ -30,14 +31,6 @@ func isMethodsIteratorBody(fn *ir.Func) bool {
 		return true
 	}
 	return false
-}
-
-func isMethodsForwarder(fn *ir.Func) bool {
-	if fn == nil || fn.Sym() == nil {
-		return false
-	}
-	r := fn.Type().Recv()
-	return fn.Wrapper() && r != nil && !r.Type.IsInterface() && strings.HasSuffix(fn.Sym().Name, ".Methods")
 }
 
 func callsMethodsIterator(t *types.Type) bool {
@@ -136,7 +129,14 @@ func isReflectInvoker(t *types.Type) bool {
 	if reflectValueMethod(t, 0) != "" {
 		return true
 	}
-	return t.Kind() == types.TFUNC && t.NumParams() > 0 && isReflectType(t.Param(0).Type, "Value") && reflectValueMethod(t, 1) != ""
+	if t.Kind() != types.TFUNC || t.NumParams() == 0 {
+		return false
+	}
+	recv := t.Param(0).Type
+	if recv.IsPtr() {
+		recv = recv.Elem()
+	}
+	return isReflectType(recv, "Value") && reflectValueMethod(t, 1) != ""
 }
 
 // markFuncValueCall marks the current function when it calls a Methods
@@ -144,9 +144,6 @@ func isReflectInvoker(t *types.Type) bool {
 // reflect.Value invoker. Static callees are compiled and marked on
 // their own; reflect's own invokers are attributed to their callers.
 func markFuncValueCall(n *ir.CallExpr) {
-	if isMethodsForwarder(ir.CurFunc) {
-		return
-	}
 	t := n.Fun.Type()
 	if !isMethodsIterator(t) && (base.Ctxt.Pkgpath == "reflect" || ir.StaticCalleeName(n.Fun) != nil || !isReflectInvoker(t)) {
 		return
@@ -154,14 +151,9 @@ func markFuncValueCall(n *ir.CallExpr) {
 	ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 }
 
-func unrelatedMethodsLookup(call *ir.CallExpr, dot *ir.SelectorExpr) bool {
-	if dot.Op() != ir.OMETHEXPR {
-		return false
-	}
-	if sym := dot.X.Type().Sym(); sym == nil || types.ReflectSymName(sym) != "Value" {
-		return false
-	}
-	typ := valueOfConcreteType(valueOfArgument(call.Args[0], call))
+func unrelatedMethodsLookup(call *ir.CallExpr, name string) bool {
+	arg, _ := valueOfArgument(call.Args[0], call)
+	typ := valueOfConcreteType(arg)
 	if typ == nil || typ.IsInterface() || typ.HasShape() {
 		return false
 	}
@@ -174,8 +166,11 @@ func unrelatedMethodsLookup(call *ir.CallExpr, dot *ir.SelectorExpr) bool {
 		if m.Sym == nil || !m.IsMethod() || !types.IsMethodApplicable(typ, m) {
 			continue
 		}
-		if m.Sym.Name == "Methods" {
-			return !callsMethodsIterator(m.Type)
+		if m.Sym.Name == name {
+			if name == "Methods" {
+				return !callsMethodsIterator(m.Type)
+			}
+			return reflectValueMethod(m.Type, 0) != name
 		}
 	}
 	return false
@@ -202,54 +197,54 @@ func valueOfConcreteType(arg ir.Node) *types.Type {
 	return nil
 }
 
-func valueOfArgument(expr ir.Node, lookup *ir.CallExpr) ir.Node {
+// valueOfArgument returns the operand of the reflect.ValueOf call that
+// produced expr and the node at which that operand was captured, so
+// the operand's own definitions are resolved there rather than at at.
+func valueOfArgument(expr, at ir.Node) (ir.Node, ir.Node) {
 	for depth := 0; depth <= 4; depth++ {
 		switch recv := expr.(type) {
 		case *ir.CallExpr:
 			if isValueOfCall(recv) && len(recv.Args) == 1 {
-				return recv.Args[0]
+				return recv.Args[0], at
 			}
-			return nil
+			return nil, nil
 		case *ir.Name:
 			if recv.Class == ir.PAUTO && recv.Pos().IsKnown() {
-				if arg := inlinedValueOfArgument(recv); arg != nil {
-					return arg
+				if arg, def := inlinedValueOfArgument(recv, at); arg != nil {
+					return arg, def
 				}
 			}
 			if !ir.IsAutoTmp(recv) {
-				return nil
+				return nil, nil
 			}
-			expr = findAssignRHS(recv, lookup)
+			expr, at = findAssignRHS(recv, at)
 		default:
-			return nil
+			return nil, nil
 		}
 	}
-	return nil
+	return nil, nil
 }
 
-func inlinedValueOfArgument(recv *ir.Name) ir.Node {
+// inlinedValueOfArgument returns the operand stored in the formal of the
+// inlined reflect.ValueOf call that produced recv, and the assignment
+// that captured it. Walk replaces the formal's OAS2 definition, so the
+// formal's reaching assignment is located in the current tree.
+func inlinedValueOfArgument(recv *ir.Name, at ir.Node) (ir.Node, ir.Node) {
 	pos := base.Ctxt.PosTable.Pos(recv.Pos())
 	if pos.Base() == nil {
-		return nil
+		return nil, nil
 	}
 	idx := pos.Base().InliningIndex()
 	if idx < 0 || base.Ctxt.InlTree.InlinedFunction(idx).Name != "reflect.ValueOf" {
-		return nil
+		return nil, nil
 	}
 	for _, param := range ir.CurFunc.Dcl {
 		if !param.InlFormal() || !param.Type().IsEmptyInterface() || base.Ctxt.PosTable.Pos(param.Pos()).Base().InliningIndex() != idx {
 			continue
 		}
-		switch def := param.Defn.(type) {
-		case *ir.AssignStmt:
-			return def.Y
-		case *ir.AssignListStmt:
-			if len(def.Rhs) == 1 {
-				return def.Rhs[0]
-			}
-		}
+		return findAssignRHS(param, at)
 	}
-	return nil
+	return nil, nil
 }
 
 type recvClass int
@@ -276,7 +271,6 @@ func markReflectValueCall(n *ir.CallExpr) {
 	if name == "" || name != dot.Sel.Name {
 		return
 	}
-	args := n.Args
 	if dot.Op() == ir.OMETHEXPR {
 		recv := dot.X.Type()
 		if recv.IsPtr() {
@@ -285,19 +279,18 @@ func markReflectValueCall(n *ir.CallExpr) {
 		if !isReflectType(recv, "Value") {
 			return
 		}
-		switch classifyCallReceiver(args[0], n, 0) {
+		switch classifyCallReceiver(n.Args[0], n, 0) {
 		case recvLookup, recvNonIterator:
 			return
 		}
-		args = args[1:]
-	}
-	if name == "Call" && args[0].Op() == ir.ONIL {
-		return
 	}
 	ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 }
 
-func classifyCallReceiver(expr ir.Node, call *ir.CallExpr, depth int) recvClass {
+// classifyCallReceiver classifies the reflect.Value expr as evaluated at
+// at. A copied value is resolved at the node that captured it, so a
+// later redefinition of its source does not change the result.
+func classifyCallReceiver(expr ir.Node, at ir.Node, depth int) recvClass {
 	if expr == nil || depth > 4 {
 		return recvUntraceable
 	}
@@ -306,11 +299,11 @@ func classifyCallReceiver(expr ir.Node, call *ir.CallExpr, depth int) recvClass 
 		if e.Class != ir.PAUTO || e.Addrtaken() || e.IsClosureVar() {
 			return recvUntraceable
 		}
-		if rhs := findAssignRHS(e, call); rhs != nil {
-			return classifyCallReceiver(rhs, call, depth+1)
+		if rhs, assign := findAssignRHS(e, at); rhs != nil {
+			return classifyCallReceiver(rhs, assign, depth+1)
 		}
-		if arg := valueOfArgument(e, call); arg != nil {
-			return classifyValueOfArg(arg, call, depth+1)
+		if arg, def := valueOfArgument(e, at); arg != nil {
+			return classifyValueOfArg(arg, def, depth+1)
 		}
 		return recvUntraceable
 	case *ir.CallExpr:
@@ -320,21 +313,33 @@ func classifyCallReceiver(expr ir.Node, call *ir.CallExpr, depth int) recvClass 
 		}
 		if fn, ok := callee.(*ir.Name); ok && fn.Class == ir.PFUNC {
 			switch types.ReflectSymName(fn.Sym()) {
-			case "Value.Method", "Value.MethodByName":
+			case "Value.Method":
+				return recvUntraceable
+			case "Value.MethodByName":
+				if len(e.Args) != 2 || !ir.IsConst(e.Args[1], constant.String) {
+					return recvUntraceable
+				}
+				name := constant.StringVal(e.Args[1].Val())
+				switch name {
+				case "Call", "Seq", "Seq2":
+					if !unrelatedMethodsLookup(e, name) {
+						return recvUntraceable
+					}
+				}
 				return recvLookup
 			}
 		}
 		if isValueOfCall(e) && len(e.Args) == 1 {
-			return classifyValueOfArg(e.Args[0], call, depth+1)
+			return classifyValueOfArg(e.Args[0], at, depth+1)
 		}
 		return recvUntraceable
 	case *ir.ConvExpr:
-		return classifyCallReceiver(e.X, call, depth+1)
+		return classifyCallReceiver(e.X, at, depth+1)
 	}
 	return recvUntraceable
 }
 
-func classifyValueOfArg(arg ir.Node, call *ir.CallExpr, depth int) recvClass {
+func classifyValueOfArg(arg ir.Node, at ir.Node, depth int) recvClass {
 	if arg == nil || depth > 4 {
 		return recvUntraceable
 	}
@@ -343,7 +348,7 @@ func classifyValueOfArg(arg ir.Node, call *ir.CallExpr, depth int) recvClass {
 	}
 	switch a := arg.(type) {
 	case *ir.ConvExpr:
-		return classifyValueOfArg(a.X, call, depth+1)
+		return classifyValueOfArg(a.X, at, depth+1)
 	case *ir.BinaryExpr:
 		if ct := valueOfConcreteType(a); ct != nil {
 			return classifyDynamicType(ct)
@@ -352,11 +357,11 @@ func classifyValueOfArg(arg ir.Node, call *ir.CallExpr, depth int) recvClass {
 		if a.Class != ir.PAUTO && a.Class != ir.PPARAM || a.Addrtaken() || a.IsClosureVar() {
 			return recvUntraceable
 		}
-		if rhs := findAssignRHS(a, call); rhs != nil {
-			return classifyValueOfArg(rhs, call, depth+1)
+		if rhs, assign := findAssignRHS(a, at); rhs != nil {
+			return classifyValueOfArg(rhs, assign, depth+1)
 		}
-		if inner := valueOfArgument(a, call); inner != nil {
-			return classifyValueOfArg(inner, call, depth+1)
+		if inner, def := valueOfArgument(a, at); inner != nil {
+			return classifyValueOfArg(inner, def, depth+1)
 		}
 	}
 	return recvUntraceable
@@ -380,31 +385,41 @@ func isValueOfCall(call *ir.CallExpr) bool {
 }
 
 // findAssignRHS returns the value stored in recv by its reaching
-// definition at before: the last assignment preceding before in
-// traversal order, provided it dominates before and no later
-// assignment reaches before. Order reuses temporaries across
-// statements, so earlier assignments are killed rather than counted.
-func findAssignRHS(recv *ir.Name, before ir.Node) ir.Node {
+// definition at before, and the assignment that stored it: the last
+// assignment preceding before in traversal order, provided it
+// dominates before and no later assignment reaches before. Order
+// reuses temporaries across statements, so earlier assignments are
+// killed rather than counted. When before is itself an assignment, its
+// operands are evaluated before its stores, so it never defines recv
+// at before.
+func findAssignRHS(recv *ir.Name, before ir.Node) (ir.Node, ir.Node) {
 	if ir.CurFunc == nil {
-		return nil
+		return nil, nil
 	}
 	var rhs, assign ir.Node
 	ir.Any(ir.CurFunc, func(n ir.Node) bool {
+		if n == before {
+			return true
+		}
 		if y, ok := assignedValue(n, recv); ok {
 			rhs, assign = y, n
 		}
-		return n == before
+		return false
 	})
 	if rhs == nil || !assignDominates(assign, before) || assignAfterTargetReaches(recv, before) {
-		return nil
+		return nil, nil
 	}
-	return rhs
+	return rhs, assign
 }
 
 // assignedValue reports whether n assigns recv and returns the
 // assigned expression, or nil when recv is not assigned one expression.
 func assignedValue(n ir.Node, recv *ir.Name) (ir.Node, bool) {
 	switch as := n.(type) {
+	case *ir.RangeStmt:
+		if as.Key == recv || as.Value == recv {
+			return nil, true
+		}
 	case *ir.AssignStmt:
 		if as.X == recv {
 			return as.Y, true

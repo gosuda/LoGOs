@@ -442,6 +442,170 @@ func test() int {
 	sink = V{reflect.ValueOf(target)}
 	return 0
 }`},
+		{"range-value", `
+func test() int {
+	var x any = func() {}
+	for _, x = range []any{reflect.TypeOf(target).Methods()} {
+		reflect.ValueOf(x).Call([]reflect.Value{reflect.ValueOf(invokeMethod)})
+	}
+	return 1
+}`},
+		{"range-key", `
+func test() int {
+	v := reflect.ValueOf(func() {})
+	for v = range map[reflect.Value]bool{reflect.ValueOf(reflect.TypeOf(target).Methods()): true} {
+		v.Call([]reflect.Value{reflect.ValueOf(invokeMethod)})
+	}
+	return 1
+}`},
+		{"bound-call", `
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	call := reflect.ValueOf(v).MethodByName("Call")
+	args := []reflect.Value{reflect.ValueOf(invokeMethod)}
+	call.Call([]reflect.Value{reflect.ValueOf(args)})
+	return 1
+}`},
+		{"indexed-call", `
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	m, ok := reflect.TypeOf(v).MethodByName("Call")
+	if !ok { panic("missing Call") }
+	call := reflect.ValueOf(v).Method(m.Index)
+	args := []reflect.Value{reflect.ValueOf(invokeMethod)}
+	call.Call([]reflect.Value{reflect.ValueOf(args)})
+	return 1
+}`},
+		{"bound-seq", `
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	seq := reflect.ValueOf(v).MethodByName("Seq").Call(nil)[0]
+	for m := range seq.Interface().(iter.Seq[reflect.Value]) {
+		invokeMethod(m.Interface().(reflect.Method))
+	}
+	return 1
+}`},
+		{"bound-seq2", `
+func test() int {
+	v := reflect.ValueOf(reflect.ValueOf(target).Methods())
+	seq := reflect.ValueOf(v).MethodByName("Seq2").Call(nil)[0]
+	for m, f := range seq.Interface().(iter.Seq2[reflect.Value, reflect.Value]) {
+		if m.Interface().(reflect.Method).Name != "M" { panic("wrong method") }
+		f.Interface().(reflect.Value).Interface().(func())()
+	}
+	return 1
+}`},
+		{"pointer-call", `
+var call = (*reflect.Value).Call
+
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	call(&v, []reflect.Value{reflect.ValueOf(invokeMethod)})
+	return 1
+}`},
+		{"pointer-seq", `
+var seq = (*reflect.Value).Seq
+
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	for m := range seq(&v) {
+		invokeMethod(m.Interface().(reflect.Method))
+	}
+	return 1
+}`},
+		{"pointer-seq2", `
+var seq = (*reflect.Value).Seq2
+
+func test() int {
+	v := reflect.ValueOf(reflect.ValueOf(target).Methods())
+	for m, f := range seq(&v) {
+		if m.Interface().(reflect.Method).Name != "M" { panic("wrong method") }
+		f.Interface().(reflect.Value).Interface().(func())()
+	}
+	return 1
+}`},
+		{"direct-embedded-tail-call", `
+type Caller interface{ Call([]reflect.Value) []reflect.Value }
+type W struct{ Caller }
+
+func test() int {
+	w := W{reflect.ValueOf(reflect.TypeOf(target).Methods())}
+	(*W).Call(&w, []reflect.Value{reflect.ValueOf(invokeMethod)})
+	return 1
+}`},
+		{"embedded-tail-call", `
+type Caller interface{ Call([]reflect.Value) []reflect.Value }
+type W struct{ Caller }
+var invoke = (*W).Call
+
+func test() int {
+	w := W{reflect.ValueOf(reflect.TypeOf(target).Methods())}
+	invoke(&w, []reflect.Value{reflect.ValueOf(invokeMethod)})
+	return 1
+}`},
+		{"user-methods-wrapper", `
+type S struct{}
+func (S) Methods(seq iter.Seq[reflect.Method], yield func(reflect.Method) bool) { seq(yield) }
+var consume = (*S).Methods
+
+func test() int {
+	consume(&S{}, reflect.TypeOf(target).Methods(), invokeMethod)
+	return 1
+}`},
+		{"unrelated-invoker-name", `
+type S struct{}
+func (S) Call(i int) int { return i + 1 }
+
+func test() int {
+	out := reflect.ValueOf(S{}).MethodByName("Call").Call([]reflect.Value{reflect.ValueOf(72)})
+	if out[0].Int() != 73 { panic("wrong Call result") }
+	return 0
+}`},
+		{"saved-overwritten", `
+func test() int {
+	var x any = reflect.TypeOf(target).Methods()
+	v := reflect.ValueOf(x)
+	x = func() {}
+	v.Call([]reflect.Value{reflect.ValueOf(invokeMethod)})
+	if _, ok := x.(func()); !ok { panic("x not overwritten") }
+	return 1
+}`},
+		{"saved-interface-overwritten", `
+func test() int {
+	var x any = reflect.ValueOf(target).Methods()
+	y := x
+	x = func() {}
+	v := reflect.ValueOf(y)
+	y = 42
+	v.Call([]reflect.Value{reflect.ValueOf(func(m reflect.Method, f reflect.Value) bool {
+		if m.Name != "M" { panic("wrong method") }
+		f.Interface().(func())()
+		return true
+	})})
+	if _, ok := x.(func()); !ok || y != 42 { panic("sources not overwritten") }
+	return 1
+}`},
+		{"saved-copy-overwritten", `
+func test() int {
+	var x any = reflect.TypeOf(target).Methods()
+	v := reflect.ValueOf(x)
+	w := v
+	x = func() {}
+	v = reflect.ValueOf(x)
+	w.Call([]reflect.Value{reflect.ValueOf(invokeMethod)})
+	if _, ok := x.(func()); !ok || v.Kind() != reflect.Func { panic("x not overwritten") }
+	return 1
+}`},
+		{"unrelated-overwritten", `
+func test() int {
+	var x any = func() int { return 73 }
+	v := reflect.ValueOf(x)
+	x = reflect.TypeOf(target).Methods()
+	out := v.Call([]reflect.Value{})
+	if out[0].Int() != 73 { panic("wrong func result") }
+	if _, ok := x.(iter.Seq[reflect.Method]); !ok { panic("x not overwritten") }
+	return 0
+}`},
 	}
 
 	for _, test := range tests {
