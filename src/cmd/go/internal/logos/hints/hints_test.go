@@ -55,7 +55,7 @@ func loadFixture(t *testing.T, path string) fixture {
 func importConfig(t *testing.T, dir string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), testenv.GoToolPath(t), "list", "-export", "-deps",
-		"-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "logos/rt", "strconv")
+		"-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "logos/rt", "strconv", "sync/atomic")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -469,4 +469,95 @@ func TestCodeActionsUTF16(t *testing.T) {
 	if got != want || want.Start.Character != 13 {
 		t.Errorf("diagnostic range %+v, want %+v (character 13)", got, want)
 	}
+}
+
+func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
+	writeFixture := func(t *testing.T, name, src string) fixture {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(src), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return fixture{path: path, src: []byte(src)}
+	}
+	byRule := func(t *testing.T, diags []Diagnostic, rule string) []Diagnostic {
+		t.Helper()
+		var out []Diagnostic
+		for _, d := range diags {
+			if d.RuleID == rule {
+				out = append(out, d)
+			}
+		}
+		if len(out) != 1 {
+			t.Fatalf("diagnostics with rule %q: %+v", rule, diags)
+		}
+		return out
+	}
+
+	// The `ok` finding precedes the directive in the same source, so its
+	// physical span stays valid and must keep both nil fixes. The remapped
+	// finding's logical span lands on the keepB/keepLongerName declaration
+	// as a physical line, so offering it would overwrite unrelated source.
+	for _, tt := range []struct {
+		name     string
+		src      string
+		spanLine int
+	}{
+		{"line", "package p\n\ntype User struct{ Name string }\n\nfunc ok(u *User?) string {\n\treturn u.Name\n}\n\n//line remapped.lgo:12\nfunc name(u *User?) string {\n\treturn u.Name\n}\nfunc keepB() string {\n\treturn \"b-victim\"\n}\n", 13},
+		{"line column", "package p\n\ntype User struct{ Name string }\n\nfunc ok(u *User?) string {\n\treturn u.Name\n}\n\n//line remapped.lgo:20:5\nfunc name(u *User?) string {\n\treturn u.Name\n}\n\nfunc keepB() string {\n\treturn \"b\"\n}\n\nfunc keepC() string {\n\treturn \"c\"\n}\nfunc keepLongerName() string {\n\treturn \"victim\"\n}\n", 21},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := writeFixture(t, "remapped.lgo", tt.src)
+			diags := diagnostics(t, f)
+			var okDiag, badDiag *Diagnostic
+			count := 0
+			for i := range diags {
+				d := &diags[i]
+				if d.RuleID != "correctness::nil_deref_unproven" {
+					continue
+				}
+				count++
+				switch d.Span.StartLine {
+				case 6:
+					okDiag = d
+				case tt.spanLine:
+					badDiag = d
+				}
+			}
+			if count != 2 || okDiag == nil || badDiag == nil || len(badDiag.AutofixCandidates) != 2 {
+				t.Fatalf("diagnostics %+v, want physical line 6 and remapped line %d nil findings with 2 fixes", diags, tt.spanLine)
+			}
+			okRange := Range{Start: startOf(t, f.src, "\treturn u.Name"), End: endOf(t, f.src, "\treturn u.Name")}
+			okActions := CodeActions([]Diagnostic{*okDiag}, f.src, okRange)
+			want := map[string]TextEdit{"use optional chaining with a ?? default (review before applying)": {Range: Range{Start: startOf(t, f.src, "u.Name"), End: endOf(t, f.src, "u.Name")}, NewText: `(u?.Name ?? "")`}, "return early when u is nil (review before applying)": {Range: Range{Start: okRange.Start, End: okRange.Start}, NewText: "\tif u == nil {\n\t\treturn \"\"\n\t}\n"}}
+			if len(okActions) != len(want) {
+				t.Fatalf("CodeActions before the directive: %d actions, want %d: %+v", len(okActions), len(want), okActions)
+			}
+			for _, a := range okActions {
+				preview, ok := want[a.Title]
+				if !ok {
+					t.Errorf("action before the directive %+v", a)
+					continue
+				}
+				checkEdit(t, a, preview)
+				delete(want, a.Title)
+			}
+			if actions := CodeActions([]Diagnostic{*badDiag}, f.src, wholeFile); len(actions) != 0 {
+				t.Errorf("CodeActions for remapped span offered %d edits, first %+v; want none", len(actions), actions[0])
+			}
+		})
+	}
+
+	t.Run("atomic declaration", func(t *testing.T) {
+		src := "package p\n\nimport \"sync/atomic\"\n\nvar plain int64\n\nfunc reads() int64 {\n\treturn atomic.LoadInt64(&plain)\n}\n"
+		f := writeFixture(t, "atomic.lgo", src)
+		diags := byRule(t, diagnostics(t, f), "portability::atomic_plain_int64")
+		d := diags[0]
+		if d.Span.StartLine != 5 || len(d.AutofixCandidates) != 1 || d.AutofixCandidates[0].Description != "declare plain as atomic.Int64" || d.AutofixCandidates[0].Replacement != "atomic.Int64" {
+			t.Fatalf("diagnostic %+v, want the single declaration fix on line 5", d)
+		}
+		if actions := CodeActions(diags, f.src, wholeFile); len(actions) != 0 {
+			t.Errorf("CodeActions offered %d edits for the declaration fix, want none leaving no obsolete atomic call: %+v", len(actions), actions)
+		}
+	})
 }
