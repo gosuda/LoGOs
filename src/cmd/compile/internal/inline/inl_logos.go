@@ -29,11 +29,8 @@ func logosBudgetFor(fn *ir.Func, def int32) int32 {
 		// nosplit function past the 792-byte StackNosplit chain limit.
 		return def
 	}
-	if logosRecursiveMarks[fn] {
-		if base.Debug.InlRecursiveBudget != 0 {
-			return int32(base.Debug.InlRecursiveBudget)
-		}
-		return def
+	if base.Debug.InlRecursiveBudget != 0 && logosRecursiveMarks[fn] {
+		return int32(base.Debug.InlRecursiveBudget)
 	}
 	return int32(base.Debug.InlBudget)
 }

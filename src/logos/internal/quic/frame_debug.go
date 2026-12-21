@@ -15,7 +15,6 @@ import (
 // used for debug logs and testing but not the primary serving path.
 type debugFrame interface {
 	String() string
-	write(w *packetWriter) bool
 	LogValue() slog.Value
 }
 
@@ -75,7 +74,6 @@ func parseDebugFrame(b []byte) (f debugFrame, n int) {
 // debugFramePadding is a sequence of PADDING frames.
 type debugFramePadding struct {
 	size int
-	to   int // alternate for writing packets: pad to
 }
 
 func parseDebugFramePadding(b []byte) (f debugFramePadding, n int) {
@@ -88,20 +86,6 @@ func parseDebugFramePadding(b []byte) (f debugFramePadding, n int) {
 
 func (f debugFramePadding) String() string {
 	return fmt.Sprintf("PADDING*%v", f.size)
-}
-
-func (f debugFramePadding) write(w *packetWriter) bool {
-	if w.avail() == 0 {
-		return false
-	}
-	if f.to > 0 {
-		w.appendPaddingTo(f.to)
-		return true
-	}
-	for i := 0; i < f.size && w.avail() > 0; i++ {
-		w.b = append(w.b, frameTypePadding)
-	}
-	return true
 }
 
 func (f debugFramePadding) LogValue() slog.Value {
@@ -120,10 +104,6 @@ func parseDebugFramePing(b []byte) (f debugFramePing, n int) {
 
 func (f debugFramePing) String() string {
 	return "PING"
-}
-
-func (f debugFramePing) write(w *packetWriter) bool {
-	return w.appendPingFrame()
 }
 
 func (f debugFramePing) LogValue() slog.Value {
@@ -165,10 +145,6 @@ func (f debugFrameAck) String() string {
 		s += fmt.Sprintf(" ECN=[%d,%d,%d]", f.ecn.t0, f.ecn.t1, f.ecn.ce)
 	}
 	return s
-}
-
-func (f debugFrameAck) write(w *packetWriter) bool {
-	return w.appendAckFrame(rangeset[packetNumber](f.ranges), f.ackDelay, f.ecn)
 }
 
 func (f debugFrameAck) LogValue() slog.Value {
@@ -242,10 +218,6 @@ func (f debugFrameResetStream) String() string {
 	return fmt.Sprintf("RESET_STREAM ID=%v Code=%v FinalSize=%v", f.id, f.code, f.finalSize)
 }
 
-func (f debugFrameResetStream) write(w *packetWriter) bool {
-	return w.appendResetStreamFrame(f.id, f.code, f.finalSize)
-}
-
 func (f debugFrameResetStream) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "reset_stream"),
@@ -267,10 +239,6 @@ func parseDebugFrameStopSending(b []byte) (f debugFrameStopSending, n int) {
 
 func (f debugFrameStopSending) String() string {
 	return fmt.Sprintf("STOP_SENDING ID=%v Code=%v", f.id, f.code)
-}
-
-func (f debugFrameStopSending) write(w *packetWriter) bool {
-	return w.appendStopSendingFrame(f.id, f.code)
 }
 
 func (f debugFrameStopSending) LogValue() slog.Value {
@@ -296,12 +264,6 @@ func (f debugFrameCrypto) String() string {
 	return fmt.Sprintf("CRYPTO Offset=%v Length=%v", f.off, len(f.data))
 }
 
-func (f debugFrameCrypto) write(w *packetWriter) bool {
-	b, added := w.appendCryptoFrame(f.off, len(f.data))
-	copy(b, f.data)
-	return added
-}
-
 func (f debugFrameCrypto) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "crypto"),
@@ -322,10 +284,6 @@ func parseDebugFrameNewToken(b []byte) (f debugFrameNewToken, n int) {
 
 func (f debugFrameNewToken) String() string {
 	return fmt.Sprintf("NEW_TOKEN Token=%x", f.token)
-}
-
-func (f debugFrameNewToken) write(w *packetWriter) bool {
-	return w.appendNewTokenFrame(f.token)
 }
 
 func (f debugFrameNewToken) LogValue() slog.Value {
@@ -356,12 +314,6 @@ func (f debugFrameStream) String() string {
 	return fmt.Sprintf("STREAM ID=%v%v Offset=%v Length=%v", f.id, fin, f.off, len(f.data))
 }
 
-func (f debugFrameStream) write(w *packetWriter) bool {
-	b, added := w.appendStreamFrame(f.id, f.off, len(f.data), f.fin)
-	copy(b, f.data)
-	return added
-}
-
 func (f debugFrameStream) LogValue() slog.Value {
 	var fin slog.Attr
 	if f.fin {
@@ -390,10 +342,6 @@ func (f debugFrameMaxData) String() string {
 	return fmt.Sprintf("MAX_DATA Max=%v", f.max)
 }
 
-func (f debugFrameMaxData) write(w *packetWriter) bool {
-	return w.appendMaxDataFrame(f.max)
-}
-
 func (f debugFrameMaxData) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "max_data"),
@@ -414,10 +362,6 @@ func parseDebugFrameMaxStreamData(b []byte) (f debugFrameMaxStreamData, n int) {
 
 func (f debugFrameMaxStreamData) String() string {
 	return fmt.Sprintf("MAX_STREAM_DATA ID=%v Max=%v", f.id, f.max)
-}
-
-func (f debugFrameMaxStreamData) write(w *packetWriter) bool {
-	return w.appendMaxStreamDataFrame(f.id, f.max)
 }
 
 func (f debugFrameMaxStreamData) LogValue() slog.Value {
@@ -443,10 +387,6 @@ func (f debugFrameMaxStreams) String() string {
 	return fmt.Sprintf("MAX_STREAMS Type=%v Max=%v", f.streamType, f.max)
 }
 
-func (f debugFrameMaxStreams) write(w *packetWriter) bool {
-	return w.appendMaxStreamsFrame(f.streamType, f.max)
-}
-
 func (f debugFrameMaxStreams) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "max_streams"),
@@ -467,10 +407,6 @@ func parseDebugFrameDataBlocked(b []byte) (f debugFrameDataBlocked, n int) {
 
 func (f debugFrameDataBlocked) String() string {
 	return fmt.Sprintf("DATA_BLOCKED Max=%v", f.max)
-}
-
-func (f debugFrameDataBlocked) write(w *packetWriter) bool {
-	return w.appendDataBlockedFrame(f.max)
 }
 
 func (f debugFrameDataBlocked) LogValue() slog.Value {
@@ -495,10 +431,6 @@ func (f debugFrameStreamDataBlocked) String() string {
 	return fmt.Sprintf("STREAM_DATA_BLOCKED ID=%v Max=%v", f.id, f.max)
 }
 
-func (f debugFrameStreamDataBlocked) write(w *packetWriter) bool {
-	return w.appendStreamDataBlockedFrame(f.id, f.max)
-}
-
 func (f debugFrameStreamDataBlocked) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "stream_data_blocked"),
@@ -520,10 +452,6 @@ func parseDebugFrameStreamsBlocked(b []byte) (f debugFrameStreamsBlocked, n int)
 
 func (f debugFrameStreamsBlocked) String() string {
 	return fmt.Sprintf("STREAMS_BLOCKED Type=%v Max=%v", f.streamType, f.max)
-}
-
-func (f debugFrameStreamsBlocked) write(w *packetWriter) bool {
-	return w.appendStreamsBlockedFrame(f.streamType, f.max)
 }
 
 func (f debugFrameStreamsBlocked) LogValue() slog.Value {
@@ -551,10 +479,6 @@ func (f debugFrameNewConnectionID) String() string {
 	return fmt.Sprintf("NEW_CONNECTION_ID Seq=%v Retire=%v ID=%x Token=%x", f.seq, f.retirePriorTo, f.connID, f.token[:])
 }
 
-func (f debugFrameNewConnectionID) write(w *packetWriter) bool {
-	return w.appendNewConnectionIDFrame(f.seq, f.retirePriorTo, f.connID, f.token)
-}
-
 func (f debugFrameNewConnectionID) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "new_connection_id"),
@@ -579,10 +503,6 @@ func (f debugFrameRetireConnectionID) String() string {
 	return fmt.Sprintf("RETIRE_CONNECTION_ID Seq=%v", f.seq)
 }
 
-func (f debugFrameRetireConnectionID) write(w *packetWriter) bool {
-	return w.appendRetireConnectionIDFrame(f.seq)
-}
-
 func (f debugFrameRetireConnectionID) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "retire_connection_id"),
@@ -604,10 +524,6 @@ func (f debugFramePathChallenge) String() string {
 	return fmt.Sprintf("PATH_CHALLENGE Data=%x", f.data)
 }
 
-func (f debugFramePathChallenge) write(w *packetWriter) bool {
-	return w.appendPathChallengeFrame(f.data)
-}
-
 func (f debugFramePathChallenge) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "path_challenge"),
@@ -627,10 +543,6 @@ func parseDebugFramePathResponse(b []byte) (f debugFramePathResponse, n int) {
 
 func (f debugFramePathResponse) String() string {
 	return fmt.Sprintf("PATH_RESPONSE Data=%x", f.data)
-}
-
-func (f debugFramePathResponse) write(w *packetWriter) bool {
-	return w.appendPathResponseFrame(f.data)
 }
 
 func (f debugFramePathResponse) LogValue() slog.Value {
@@ -663,10 +575,6 @@ func (f debugFrameConnectionCloseTransport) String() string {
 	return s
 }
 
-func (f debugFrameConnectionCloseTransport) write(w *packetWriter) bool {
-	return w.appendConnectionCloseTransportFrame(f.code, f.frameType, f.reason)
-}
-
 func (f debugFrameConnectionCloseTransport) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "connection_close"),
@@ -695,10 +603,6 @@ func (f debugFrameConnectionCloseApplication) String() string {
 	return s
 }
 
-func (f debugFrameConnectionCloseApplication) write(w *packetWriter) bool {
-	return w.appendConnectionCloseApplicationFrame(f.code, f.reason)
-}
-
 func (f debugFrameConnectionCloseApplication) LogValue() slog.Value {
 	return slog.GroupValue(
 		slog.String("frame_type", "connection_close"),
@@ -717,10 +621,6 @@ func parseDebugFrameHandshakeDone(b []byte) (f debugFrameHandshakeDone, n int) {
 
 func (f debugFrameHandshakeDone) String() string {
 	return "HANDSHAKE_DONE"
-}
-
-func (f debugFrameHandshakeDone) write(w *packetWriter) bool {
-	return w.appendHandshakeDoneFrame()
 }
 
 func (f debugFrameHandshakeDone) LogValue() slog.Value {

@@ -95,8 +95,10 @@ func TestWithArena(t *testing.T) {
 	}{
 		{"emptyBase", "", "logosarena"},
 		{"keepsUserExperiments", "nojsonv2", "nojsonv2,logosarena"},
-		{"reappendStaysEnabled", "logosarena", "logosarena,logosarena"},
-		{"winsOverEarlierNegation", "nologosarena", "nologosarena,logosarena"},
+		{"arenaMovesLast", "logosarena,nojsonv2", "nojsonv2,logosarena"},
+		{"reappendStaysEnabled", "logosarena", "logosarena"},
+		{"replacesEarlierNegation", "nologosarena", "logosarena"},
+		{"repeatedMixedPolarityKeepsUnrelated", "logosarena,nojsonv2,nologosarena,jsonv2,logosarena", "nojsonv2,jsonv2,logosarena"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

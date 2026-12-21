@@ -5,6 +5,7 @@
 package goparity
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -58,13 +59,32 @@ func ledgerPathExists(p string) bool {
 	return err == nil && len(matches) > 0
 }
 
-func TestRedteamLedgerRows(t *testing.T) {
-	seen := make(map[string]bool)
-	for _, r := range ledgerRows(t) {
-		if seen[r.id] {
-			t.Errorf("%s appears twice", r.id)
+func checkLedgerIDs(rows []ledgerRow) error {
+	seen := make(map[string]string)
+	for _, r := range rows {
+		if _, ok := seen[r.id]; ok {
+			return fmt.Errorf("%s appears twice", r.id)
 		}
-		seen[r.id] = true
+		seen[r.id] = r.status
+	}
+	for _, id := range []string{"#216", "#217", "#218", "#226"} {
+		status, ok := seen[id]
+		if !ok {
+			return fmt.Errorf("missing required ledger row %s", id)
+		}
+		if status != "blocked" && status != "tested" {
+			return fmt.Errorf("%s: got status %q, want blocked or tested", id, status)
+		}
+	}
+	return nil
+}
+
+func TestRedteamLedgerRows(t *testing.T) {
+	rows := ledgerRows(t)
+	if err := checkLedgerIDs(rows); err != nil {
+		t.Error(err)
+	}
+	for _, r := range rows {
 		if !slices.Contains(ledgerStatuses, r.status) {
 			t.Errorf("%s: status %q is not one of %v", r.id, r.status, ledgerStatuses)
 			continue
@@ -86,6 +106,42 @@ func TestRedteamLedgerRows(t *testing.T) {
 					t.Errorf("%s: a blocked row lacks %q", r.id, want)
 				}
 			}
+		}
+	}
+}
+
+func TestRedteamLedgerRequiredRows(t *testing.T) {
+	rows := []ledgerRow{
+		{id: "#216", status: "tested"},
+		{id: "#217", status: "blocked"},
+		{id: "#218", status: "tested"},
+		{id: "#226", status: "blocked"},
+	}
+	if err := checkLedgerIDs(rows); err != nil {
+		t.Errorf("checkLedgerIDs(synthetic rows) = %v, want nil", err)
+	}
+	checkErr := func(name string, got []ledgerRow, id string) {
+		t.Helper()
+		err := checkLedgerIDs(got)
+		if err == nil {
+			t.Errorf("%s: checkLedgerIDs = nil, want error mentioning %s", name, id)
+			return
+		}
+		if !strings.Contains(err.Error(), id) {
+			t.Errorf("%s: checkLedgerIDs error %v does not mention %s", name, err, id)
+		}
+	}
+	for i, r := range rows {
+		omitted := slices.Concat(rows[:i], rows[i+1:])
+		checkErr(fmt.Sprintf("omitting %s", r.id), omitted, r.id)
+
+		duplicated := append(slices.Clone(rows), r)
+		checkErr(fmt.Sprintf("duplicating %s", r.id), duplicated, r.id)
+
+		for _, status := range []string{"planned", "satisfied upstream", "unknown"} {
+			replaced := slices.Clone(rows)
+			replaced[i].status = status
+			checkErr(fmt.Sprintf("replacing %s status with %s", r.id, status), replaced, r.id)
 		}
 	}
 }

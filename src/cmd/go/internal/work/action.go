@@ -39,9 +39,10 @@ import (
 // It does not hold per-package state, because we
 // build packages in parallel, and the builder is shared.
 type Builder struct {
-	WorkDir            string                    // the temporary work directory (ends in filepath.Separator)
-	getVendorDir       func() string             // TODO(jitsu): remove this after we eliminate global module state
-	actionCache        map[cacheKey]*Action      // a cache of already-constructed actions
+	WorkDir            string               // the temporary work directory (ends in filepath.Separator)
+	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
+	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
+	vetPGOActions      map[cacheKey]*Action
 	flagCache          map[[2]string]bool        // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
@@ -295,6 +296,11 @@ func NewBuilder(workDir string, getVendorDir func() string) *Builder {
 	b.logosRuntimeHooks = true
 
 	b.actionCache = make(map[cacheKey]*Action)
+	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 && cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+		if tool, err := base.ToolPath(cfg.CmdName); err == nil && tool == VetTool {
+			b.vetPGOActions = make(map[cacheKey]*Action)
+		}
+	}
 	b.gccToolIDCache = make(map[string]string)
 	b.buildIDCache = make(map[string]string)
 
@@ -451,10 +457,16 @@ func readpkglist(s *modload.Loader, shlibpath string) (pkgs []*load.Package) {
 // TODO(rsc): Change the second key from *load.Package to interface{},
 // to make the caching in linkShared less awkward?
 func (b *Builder) cacheAction(mode string, p *load.Package, f func() *Action) *Action {
-	a := b.actionCache[cacheKey{mode, p}]
+	actions := b.actionCache
+	if b.vetPGOActions != nil && p != nil && p.Internal.VetPGOOrigin != nil {
+		actions = b.vetPGOActions
+		p = p.Internal.VetPGOOrigin
+	}
+	key := cacheKey{mode, p}
+	a := actions[key]
 	if a == nil {
 		a = f()
-		b.actionCache[cacheKey{mode, p}] = a
+		actions[key] = a
 	}
 	return a
 }

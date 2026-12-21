@@ -42,7 +42,8 @@ cd ..
 cd default
 env GOEXPERIMENT=nologosarena
 logos build -x -o $WORK/neg.bin .
-stderr 'GOEXPERIMENT=nologosarena,logosarena'
+stderr 'GOEXPERIMENT=logosarena'
+! stderr 'nologosarena'
 env GOEXPERIMENT=
 cd ..
 
