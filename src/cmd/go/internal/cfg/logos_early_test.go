@@ -623,6 +623,26 @@ func TestWorkspaceWildcardPartialComponent(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWildcardFromParent(t *testing.T) {
+	parent := t.TempDir()
+	work := filepath.Join(parent, "ws", "go.work")
+	t.Setenv("GOWORK", work)
+	writeFile(t, work, "go 1.27\n\nuse (\n\t./app\n\t../wsx\n)\n")
+	writeGoModule(t, filepath.Join(parent, "ws", "app"), "example.com/app")
+	writeLogosModule(t, filepath.Join(parent, "wsx"), "example.com/wsx")
+	t.Chdir(parent)
+	if patternMeetsLogos("./ws/...") {
+		t.Error("./ws/... matched the sibling wsx")
+	}
+	writeFile(t, filepath.Join(parent, "ws", "app", "cmdtool", "tool.lgo"), "package cmdtool\n")
+	if !patternMeetsLogos("./ws/...") {
+		t.Error("./ws/... missed app/cmdtool")
+	}
+	if patternMeetsLogos("./ws/cmd...") {
+		t.Error("./ws/cmd... was rebased into app")
+	}
+}
+
 func TestParentWildcardMeetsLogos(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/w\n\ngo 1.27\n")

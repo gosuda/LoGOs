@@ -61,6 +61,20 @@ cd $WORK/gopath/src/caller
 # union keeps only the members below it, never the sibling wsx whose name
 # merely extends ws.
 env GOWORK=$WORK/gopath/src/ws/go.work
+cd $WORK/gopath/src
+logos list ./ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./ws/a...
+stdout '^example.com/wsa$'
+! stdout 'example.com/wsb|example.com/wsinner|example.com/wsx'
+cd ws
+logos list ./cmd...
+stdout '^example.com/wsa/cmdtool$'
+! logos list ./cmd/...
+! stdout 'example.com/wsa/cmdtool'
 cd $WORK/gopath/src/ws/a
 logos list ../...
 stdout '^example.com/wsa$'
@@ -223,6 +237,8 @@ module example.com/wsa
 go 1.23
 -- ws/a/a.go --
 package wsa
+-- ws/a/cmdtool/c.go --
+package cmdtool
 -- ws/b/go.mod --
 module example.com/wsb
 

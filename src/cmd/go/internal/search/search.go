@@ -8,7 +8,6 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
-	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/str"
 	"cmd/internal/pkgpattern"
 	"fmt"
@@ -509,22 +508,7 @@ func CleanPatterns(patterns []string) []string {
 			p = strings.ReplaceAll(p, `\`, `/`)
 		}
 
-		// GOPATH mode accepts local directories only in their relative
-		// spelling, so only module mode follows a redirecting symlink.
-		if cfg.Logos && cfg.ModulesEnabled && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && hasDotDotElem(p) {
-			dir, suffix := p, ""
-			if prefix, _, wildcard := strings.Cut(p, "..."); wildcard {
-				dir, _ = filepath.Split(prefix)
-				suffix = p[len(dir):]
-			}
-			root, redirected, err := settings.RedirectedRoot(base.Cwd(), dir)
-			if err != nil {
-				base.Fatalf("go: resolving directory %s: %v", dir, err)
-			}
-			if redirected {
-				p = filepath.Join(root, suffix)
-			}
-		}
+		p = logosRedirectPattern(p)
 
 		if filepath.IsAbs(p) {
 			p = filepath.Clean(p)
@@ -541,10 +525,6 @@ func CleanPatterns(patterns []string) []string {
 		out = append(out, p+v)
 	}
 	return out
-}
-
-func hasDotDotElem(p string) bool {
-	return p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, "/../") || strings.HasSuffix(p, "/..")
 }
 
 // IsStandardImportPath reports whether $GOROOT/src/path should be considered

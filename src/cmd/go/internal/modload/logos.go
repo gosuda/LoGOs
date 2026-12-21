@@ -61,8 +61,8 @@ func logosDirHasGoFiles(dir string) (bool, error) {
 	return false, firstErr
 }
 
-// matchLogosWorkspaceRoot handles logos-only wildcard patterns issued
-// from the go.work directory itself, which contains workspace modules
+// matchLogosWorkspaceRoot handles logos-only wildcard patterns whose
+// scan starts at the go.work directory, which contains workspace modules
 // but is not inside any of them. Upstream matchLocalDirs rejects such
 // patterns before any scan runs, and the per-directory walk skips
 // nested modules, so neither path can enumerate the workspace members.
@@ -90,6 +90,12 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 
 	patternSlash := filepath.ToSlash(m.Pattern())
 	pre, suffix, _ := strings.Cut(patternSlash, "...")
+	cwd, err := os.Getwd()
+	if err != nil {
+		m.Errs = append(m.Errs, err)
+		return false
+	}
+	pre = cfg.WorkspacePatternPrefix(cwd, absDir, pre)
 
 	seen := make(map[string]bool)
 	m.Dirs = []string{}
@@ -156,7 +162,9 @@ func memberSubPattern(ld *Loader, pre, suffix, mr, absDir string) (string, bool)
 	// still matches cmdtool for ./cmd..., instead of narrowing to
 	// cmd/... .
 	wild := "..."
-	if strings.HasSuffix(pre, "/") {
+	// When the prefix already matched the member name, start the walk
+	// at the member, not its parent (which skips nested modules).
+	if strings.HasSuffix(pre, "/") || rest == "" && suffix == "" && filepath.IsAbs(filepath.FromSlash(pre)) {
 		wild = "/..."
 	}
 	return filepath.ToSlash(filepath.Clean(base + wild + suffix)), true

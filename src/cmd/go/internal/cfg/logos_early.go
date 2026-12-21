@@ -855,7 +855,7 @@ func localPatternMeetsLogos(p string) bool {
 	ownerRoot := ""
 	if len(s.members) != 0 {
 		if s.workDir != "" && filepath.Clean(abs) == filepath.Clean(s.workDir) {
-			return workspacePatternMeetsLogos(s, p)
+			return workspacePatternMeetsLogos(s, p, cwd)
 		}
 		// Mirror the loader guard: a local wildcard outside the main
 		// modules matches nothing.
@@ -887,22 +887,11 @@ func localPatternMeetsLogos(p string) bool {
 	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, treeCanMatch, ignore, ownerRoot)
 }
 
-// workspacePatternMeetsLogos unions the workspace members for a ...-style
-// pattern issued from the go.work directory itself, mirroring
-// matchLogosWorkspaceRoot: each member is walked with the member-rooted
-// form of the pattern, which keeps the prefix before ... so the union
-// walks the same subtree in every member instead of widening to ... . A
-// trailing slash in the argument does not survive into the member pattern,
-// whose names never carry one. The walk of a member never enters this
-// union again, so a member whose root is the go.work directory ends the
-// walk.
-func workspacePatternMeetsLogos(s logosScope, p string) bool {
-	slash := filepath.ToSlash(p)
-	pre, suffix, _ := strings.Cut(slash, "...")
-	cwd, err := os.Getwd()
-	if err != nil {
-		return false
-	}
+// workspacePatternMeetsLogos walks each member once, even if the workspace
+// directory is itself a member.
+func workspacePatternMeetsLogos(s logosScope, p, cwd string) bool {
+	pre, suffix, _ := strings.Cut(filepath.ToSlash(p), "...")
+	pre = WorkspacePatternPrefix(cwd, s.workDir, pre)
 	for _, m := range s.members {
 		root := m.root
 		if !filepath.IsAbs(root) {
@@ -917,6 +906,17 @@ func workspacePatternMeetsLogos(s logosScope, p string) bool {
 		}
 	}
 	return false
+}
+
+// WorkspacePatternPrefix preserves member-relative wildcards only when
+// invoked at the workspace root. Otherwise the scan already resolved to
+// workDir, so only the partial component before ... remains to append.
+func WorkspacePatternPrefix(cwd, workDir, pre string) string {
+	if filepath.Clean(cwd) == filepath.Clean(workDir) || !isLocalPattern(pre) {
+		return pre
+	}
+	_, elem := path.Split(pre)
+	return strings.TrimSuffix(filepath.ToSlash(filepath.Clean(workDir)), "/") + "/" + elem
 }
 
 // MemberPatternRest roots the fixed part pre of a workspace-root ...
