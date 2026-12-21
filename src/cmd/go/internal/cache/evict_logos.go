@@ -317,6 +317,37 @@ func refreshOutputTime(path string, now time.Time) (missing bool, err error) {
 	return false, nil
 }
 
+// refreshCachedOutput refreshes a verified output and its executable directory.
+// A missing path requests a rewrite. An empty output has no bytes left to
+// write, so its caller must propagate the miss instead of publishing the ID.
+func (c *DiskCache) refreshCachedOutput(name, executableName string, out OutputID) (bool, error) {
+	now := c.now()
+	missing, err := refreshOutputTime(name, now)
+	if err != nil || executableName == "" {
+		return !missing && err == nil, err
+	}
+	dir := c.fileName(out, "d")
+	if !missing {
+		missing, err = refreshOutputTime(dir, now)
+		if err != nil || !missing {
+			return err == nil, err
+		}
+	}
+	// The enclosing directory may have vanished along with its child.
+	if err := os.Mkdir(dir, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+func (c *DiskCache) refreshEmptyOutput(name, executableName string, out OutputID) error {
+	present, err := c.refreshCachedOutput(name, executableName, out)
+	if err == nil && !present {
+		return os.ErrNotExist
+	}
+	return err
+}
+
 func isLowerHexString(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]

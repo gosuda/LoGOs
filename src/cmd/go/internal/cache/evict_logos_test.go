@@ -1251,3 +1251,43 @@ func TestEvictFirstSweepCoordinatesWithCacheIO(t *testing.T) {
 		})
 	}
 }
+
+func TestEvictRewriteMissingExecutableDirectory(t *testing.T) {
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data := []byte("tool")
+	out, _, err := c.PutExecutable(ActionID(dummyID(220)), "tool", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := c.fileName(out, "d")
+	path := filepath.Join(dir, "tool")
+	orig := chtimesFunc
+	defer func() { chtimesFunc = orig }()
+	removed := false
+	chtimesFunc = func(name string, atime, mtime time.Time) error {
+		if name == path && !removed {
+			removed = true
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return orig(name, atime, mtime)
+	}
+	id := ActionID(dummyID(221))
+	if _, _, err := c.PutExecutable(id, "tool", bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if !removed || err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("removed=%v, payload=%q, err=%v", removed, got, err)
+	}
+	if ent, err := c.Get(id); err != nil || ent.OutputID != out {
+		t.Fatalf("Get = %+v, %v", ent, err)
+	}
+}

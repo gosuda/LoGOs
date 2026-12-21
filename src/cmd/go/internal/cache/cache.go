@@ -680,28 +680,12 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 			matched = out == out2
 		}
 		if matched {
-			now := c.now()
-			missing, err := refreshOutputTime(name, now)
+			reusable, err := c.refreshCachedOutput(name, executableName, out)
 			if err != nil {
 				return err
 			}
-			if !missing {
-				if executableName != "" {
-					dir := c.fileName(out, "d")
-					dirMissing, dirErr := refreshOutputTime(dir, now)
-					if dirErr != nil {
-						return dirErr
-					}
-					if dirMissing {
-						if mkErr := os.Mkdir(dir, 0o777); mkErr != nil && !errors.Is(mkErr, fs.ErrExist) {
-							return mkErr
-						}
-						missing = true
-					}
-				}
-				if !missing {
-					return nil
-				}
+			if reusable {
+				return nil
 			}
 		}
 		// Hash did not match or output disappeared underfoot. Fall through and rewrite file.
@@ -727,24 +711,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// File now exists with correct size.
 		// Only one possible zero-length file, so contents are OK too.
 		// Early return here makes sure there's a "last byte" for code below.
-		now := c.now()
-		missing, err := refreshOutputTime(name, now)
-		if err != nil {
-			return err
-		}
-		if missing {
-			return os.ErrNotExist
-		}
-		if executableName != "" {
-			dirMissing, dirErr := refreshOutputTime(c.fileName(out, "d"), now)
-			if dirErr != nil {
-				return dirErr
-			}
-			if dirMissing {
-				return os.ErrNotExist
-			}
-		}
-		return nil
+		return c.refreshEmptyOutput(name, executableName, out)
 	}
 
 	// From here on, if any of the I/O writing the file fails,
