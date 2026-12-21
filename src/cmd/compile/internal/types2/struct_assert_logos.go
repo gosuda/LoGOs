@@ -30,9 +30,7 @@ func (check *Checker) logosAssertedStruct(e *syntax.AssertedStruct, def *TypeNam
 	for i, a := range e.Asserts {
 		asserts[i] = check.typ(a)
 	}
-	if check.conf.Logos {
-		check.logosRecordConforms(def, asserts)
-	}
+	check.logosRecordConforms(def, asserts)
 	check.later(func() {
 		check.logosCheckAsserts(e, def, asserts)
 	}).describef(e, "check struct assertions of %s", def.name)
