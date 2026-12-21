@@ -1,0 +1,109 @@
+# Promoted pointer-method wrappers reached through embedded values at a
+# fixed offset share one .embed symbol per (derefs, offset, target).
+# Equivalent receivers must share; different targets, offsets, and the
+# embedded-pointer path must not.
+
+go build -gcflags=-S -o x.exe x.go
+
+# Exactly one definition for the shared wrapper used by both A and B
+# (offset 0, target (*S).Add), one for the distinct target (*U).Add at
+# offset 0, and one for (*S).Add at offset 8 (D). E embeds *S, so its
+# wrapper stays per-receiver: (*E).Add.
+stderr -count=1 '\.embed\.1\.0\.main\.\(\*S\)\.Add STEXT'
+stderr -count=1 '\.embed\.1\.0\.main\.\(\*U\)\.Add STEXT'
+stderr -count=1 '\.embed\.1\.8\.main\.\(\*S\)\.Add STEXT'
+stderr -count=1 'main\.\(\*E\)\.Add STEXT'
+! stderr 'main\.\(\*A\)\.Add STEXT'
+! stderr 'main\.\(\*B\)\.Add STEXT'
+! stderr 'main\.\(\*C\)\.Add STEXT'
+! stderr 'main\.\(\*D\)\.Add STEXT'
+
+# Each real call site, whether CALL, BL, or a tail-call branch,
+# carries one `rel R_CALL*` relocation to its target symbol in the
+# -S dump. The R_CALL prefix covers the per-architecture spellings
+# (R_CALL, R_CALLARM, R_CALLARM64, R_CALLPOWER, R_CALLLOONG64).
+# Counting these relocations rather than every mention avoids
+# matching the STEXT definition or TEXT/FUNCDATA lines that also
+# name the symbol. The shared offset-0 (*S).Add wrapper must show
+# two call relocations (one from useA, one from useB), and each
+# distinct wrapper exactly one.
+stderr -count=2 'R_CALL.*\.embed\.1\.0\.main\.\(\*S\)\.Add'
+stderr -count=1 'R_CALL.*\.embed\.1\.0\.main\.\(\*U\)\.Add'
+stderr -count=1 'R_CALL.*\.embed\.1\.8\.main\.\(\*S\)\.Add'
+stderr -count=1 'R_CALL.*main\.\(\*E\)\.Add'
+
+# The linked binary likewise contains each distinct wrapper once and
+# no per-receiver wrappers for A, B, C, or D. The $ anchor excludes
+# any ABI0 alias line.
+go tool nm x.exe
+stdout -count=1 '\.embed\.1\.0\.main\.\(\*S\)\.Add$'
+stdout -count=1 '\.embed\.1\.0\.main\.\(\*U\)\.Add$'
+stdout -count=1 '\.embed\.1\.8\.main\.\(\*S\)\.Add$'
+stdout -count=1 'main\.\(\*E\)\.Add$'
+! stdout 'main\.\(\*A\)\.Add'
+! stdout 'main\.\(\*B\)\.Add'
+! stdout 'main\.\(\*C\)\.Add'
+! stdout 'main\.\(\*D\)\.Add'
+
+-- x.go --
+package main
+
+type S int
+
+//go:noinline
+func (s *S) Add(n int) int {
+	*s += S(n)
+	return int(*s)
+}
+
+type U int
+
+//go:noinline
+func (u *U) Add(n int) int {
+	*u += U(n)
+	return int(*u)
+}
+
+type Pad struct{ x int64 }
+
+// A and B promote (*S).Add at offset 0 through an embedded value:
+// their pointer wrappers are equivalent and must share one symbol.
+type A struct{ S }
+type B struct{ S }
+
+// C promotes (*U).Add at offset 0: same method name and offset as
+// A and B, but a distinct target in the same package.
+type C struct{ U }
+
+// D promotes (*S).Add at offset 8: same target as A and B,
+// different offset.
+type D struct {
+	Pad
+	S
+}
+
+// E promotes (*S).Add through an embedded pointer, which needs a
+// load of the embedded pointer rather than a fixed adjustment, so
+// it must keep its own per-receiver wrapper.
+type E struct{ *S }
+
+//go:noinline
+func useA(a *A) int { return (*A).Add(a, 1) }
+
+//go:noinline
+func useB(b *B) int { return (*B).Add(b, 1) }
+
+//go:noinline
+func useC(c *C) int { return (*C).Add(c, 1) }
+
+//go:noinline
+func useD(d *D) int { return (*D).Add(d, 1) }
+
+//go:noinline
+func useE(e *E) int { return (*E).Add(e, 1) }
+
+func main() {
+	s := S(5)
+	println(useA(&A{S: 1}) + useB(&B{S: 2}) + useC(&C{U: 3}) +
+		useD(&D{Pad{0}, 4}) + useE(&E{S: &s}))
+}
