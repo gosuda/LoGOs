@@ -112,8 +112,9 @@ type receiverDecision struct {
 	earlyInterface, ordered           bool
 	interfacePath                     []string
 	suffix                            []capturePiece
-	infer, refused                    bool
+	infer, refused, generic           bool
 	outerPointer                      bool
+	outerType                         types2.Type
 }
 
 func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt *types2.Option, end int) receiverDecision {
@@ -145,24 +146,27 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 		return receiverDecision{}
 	}
 	d := receiverDecision{promoted: len(index) > 1, ordered: fc.groupHasCall(operand) || fc.groupHasRecv(operand)}
-	if !d.promoted {
+	if !d.promoted && opt == nil {
 		return d
 	}
-	d.outerPointer = isPtrType(outer)
-	d.accessible = true
-	d.earlyInterface = d.ordered && methodRecvIsInterface(obj)
-	for _, i := range index[:len(index)-1] {
-		t := stripTypeWrappers(outer)
-		if ptr, ok := t.(*types2.Pointer); ok {
-			t = stripTypeWrappers(ptr.Elem())
+	if d.promoted {
+		d.outerType = outer
+		d.outerPointer = isPtrType(outer)
+		d.accessible = true
+		d.earlyInterface = d.ordered && methodRecvIsInterface(obj)
+		for _, i := range index[:len(index)-1] {
+			t := stripTypeWrappers(outer)
+			if ptr, ok := t.(*types2.Pointer); ok {
+				t = stripTypeWrappers(ptr.Elem())
+			}
+			field := t.Underlying().(*types2.Struct).Field(i)
+			if d.earlyInterface && (fl.ct != nil || opt != nil) {
+				d.interfacePath = append(d.interfacePath, field.Name())
+			}
+			d.accessible = d.accessible && (field.Pkg() == fl.pkg.tpkg || field.Exported())
+			d.embeddedPtr = d.embeddedPtr || isPtrType(field.Type())
+			outer = field.Type()
 		}
-		field := t.Underlying().(*types2.Struct).Field(i)
-		if d.earlyInterface && (fl.ct != nil || opt != nil) {
-			d.interfacePath = append(d.interfacePath, field.Name())
-		}
-		d.accessible = d.accessible && (field.Pkg() == fl.pkg.tpkg || field.Exported())
-		d.embeddedPtr = d.embeddedPtr || isPtrType(field.Type())
-		outer = field.Type()
 	}
 	explicit := 0
 	if idx, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
@@ -174,13 +178,14 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 			count = sig.TypeParams().Len()
 		}
 	}
+	d.generic = count > 0
 	// Optional cleanup binds a method value even for an accessible path.
 	// Only an ordinary accessible scope call retains the selector at exit.
 	if (mode != deferScope || opt != nil || !d.accessible) && explicit < count {
 		suffix, ok := fc.inferredTypeArgs(call.Fun, explicit)
 		d.suffix, d.infer = suffix, !ok
 	}
-	if mode == deferScope {
+	if !d.promoted || mode == deferScope {
 		return d
 	}
 	var rule, message string
@@ -216,7 +221,7 @@ func (d receiverDecision) projectInterface(base syntax.Expr) syntax.Expr {
 // copy holds the selected receiver alone. A path through an unexported
 // field of another package binds a method value from the operand
 // instead, which copies the selected receiver without naming the path.
-func (fc *funcLower) planMethodRecv(plan *callPlan, call *syntax.CallExpr, sel *syntax.SelectorExpr, s *types2.Selection, d receiverDecision) {
+func (fc *funcLower) planMethodRecv(pos syntax.Pos, plan *callPlan, call *syntax.CallExpr, sel *syntax.SelectorExpr, s *types2.Selection, d receiverDecision) {
 	fl := fc.fl
 	receiverCall := *call
 	receiverCall.Fun = sel
@@ -261,7 +266,7 @@ func (fc *funcLower) planMethodRecv(plan *callPlan, call *syntax.CallExpr, sel *
 	plan.inferMethod = d.infer
 	fc.materializePromoted(plan, call)
 	if d.earlyInterface && len(call.ArgList) != 0 && (outerIsPtr || addrable || d.embeddedPtr) {
-		fc.projectPrivateInterface(plan, outerIsPtr)
+		fc.projectPrivateInterface(pos, plan, d)
 	}
 }
 
@@ -413,22 +418,49 @@ func methodShape(sig *types2.Signature) (typeNames []string, fn string, witnesse
 	return
 }
 
-// The private interface field cannot be selected by name. Only the method
-// value snapshots it without copying its siblings. Its implicit nil check
-// would run too soon, so isolate that selection and rethrow its panic after
-// evaluating the arguments. The base is already evaluated outside the guard.
-func (fc *funcLower) projectPrivateInterface(plan *callPlan, pointer bool) {
+func (plan *callPlan) checkPrivatePath(pos syntax.Pos, get, stopAtArgs, catch syntax.Expr) syntax.Stmt {
+	recv := callOf(pos, get, nil)
+	invoke := callOf(pos, selOf(pos, recv, plan.method), []syntax.Expr{callOf(pos, stopAtArgs, nil)})
+	body := deferClosure(pos, []syntax.Stmt{deferOf(pos, callOf(pos, catch, nil)), deferOf(pos, invoke)})
+	return exprStmtOf(pos, callOf(pos, body, nil))
+}
+
+func (fc *funcLower) ctPrivatePathCheck(pos syntax.Pos, plan *callPlan, outer types2.Type, fault string, sig *types2.Signature) []syntax.Stmt {
 	fl := fc.fl
-	pos := plan.fun.expr.Pos()
+	result := func(t types2.Type) *syntax.Field {
+		return at(&syntax.Field{Type: fl.ctTypeExpr(pos, t)}, pos)
+	}
+	get := at(&syntax.FuncLit{
+		Type: at(&syntax.FuncType{ResultList: []*syntax.Field{result(outer)}}, pos),
+		Body: blockOf(pos, []syntax.Stmt{at(&syntax.ReturnStmt{Results: nameOf(pos, plan.recv.single)}, pos)}),
+	}, pos)
+	stopType := at(&syntax.FuncType{}, pos)
+	for i := range sig.Params().Len() {
+		stopType.ResultList = append(stopType.ResultList, result(sigParamType(sig, i, sig.Params().Len(), false)))
+	}
+	stop := callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
+	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop)})}, pos)
+	got := callOf(pos, fl.ctBuiltin(pos, "recover"), nil)
+	missed := at(&syntax.Operation{Op: syntax.Neq, X: got, Y: addrOf(pos, nameOf(pos, fault))}, pos)
+	raise := exprStmtOf(pos, callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{nameOf(pos, fault)}))
+	catch := deferClosure(pos, []syntax.Stmt{ifOf(pos, nil, missed, []syntax.Stmt{raise})})
+	return []syntax.Stmt{plan.checkPrivatePath(pos, get, stopAtArgs, catch)}
+}
+
+// Anchor the probe's scopes at the capture statement, not the selector:
+// the argument bindings and guard that follow use the statement position.
+func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d receiverDecision) {
+	fl := fc.fl
 	base := plan.recv.single
 	tmp, fault := fc.nextFun(), fc.nextFun()
 	sig := fc.callSignature(plan)
-	if pointer {
+	if d.outerPointer {
 		deref := at(&syntax.Operation{Op: syntax.Mul, X: nameOf(pos, base)}, pos)
 		plan.early = append(plan.early, assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{addrOf(pos, deref)}))
 	}
 	var rethrowFun syntax.Expr
 	var guard syntax.Stmt
+	var pathCheck []syntax.Stmt
 	if fl.ct != nil {
 		plan.early = append(plan.early,
 			typedVarDecl(pos, nameOf(pos, tmp), fl.ctTypeExpr(pos, sig)),
@@ -436,6 +468,9 @@ func (fc *funcLower) projectPrivateInterface(plan *callPlan, pointer bool) {
 		recoverFault := assignOf(pos, []syntax.Expr{nameOf(pos, fault)}, []syntax.Expr{callOf(pos, fl.ctBuiltin(pos, "recover"), nil)})
 		guard = deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{recoverFault}), nil))
 		rethrowFun = fl.ctBuiltin(pos, "panic")
+		if d.embeddedPtr {
+			pathCheck = fc.ctPrivatePathCheck(pos, plan, d.outerType, fault, sig)
+		}
 	} else {
 		fl.pkg.siteSeq++
 		slot := fmt.Sprintf("_logos_slot%d", fl.pkg.siteSeq)
@@ -455,11 +490,31 @@ func (fc *funcLower) projectPrivateInterface(plan *callPlan, pointer bool) {
 		plan.early = append(plan.early, defineOf(pos, []syntax.Expr{nameOf(pos, tmp), nameOf(pos, fault)}, []syntax.Expr{init}))
 		guard = deferOf(pos, callOf(pos, nameOf(pos, recoverFn), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
 		rethrowFun = nameOf(pos, throwFn)
+		if d.embeddedPtr {
+			fl.pkg.siteSeq++
+			factory := fmt.Sprintf("_logos_path%d", fl.pkg.siteSeq)
+			params := strings.Join(names[:sig.Params().Len()], ", ")
+			fl.addGeneratedDecls(pos, fmt.Sprintf(`func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {
+	return func() T { return *base }, func() (%s) { panic(fault) }, func() {
+		if recover() != fault { panic(*fault) }
+	}
+}
+`, factory, constraint, params, params))
+			get, stop, catch := fc.nextFun(), fc.nextFun(), fc.nextFun()
+			projection := callOf(pos, nameOf(pos, factory), []syntax.Expr{addrOf(pos, nameOf(pos, base)), addrOf(pos, nameOf(pos, fault))})
+			pathCheck = []syntax.Stmt{
+				defineOf(pos, tempNodes(pos, []string{get, stop, catch}), []syntax.Expr{projection}),
+				plan.checkPrivatePath(pos, nameOf(pos, get), nameOf(pos, stop), nameOf(pos, catch)),
+			}
+		}
 	}
 	project := assignOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{selOf(pos, nameOf(pos, base), plan.method)})
 	read := deferClosure(pos, []syntax.Stmt{guard, project})
 	plan.recv.bindEarly = true
 	plan.early = append(plan.early, exprStmtOf(pos, callOf(pos, read, nil)))
+	if pathCheck != nil {
+		plan.early = append(plan.early, ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), pathCheck))
+	}
 	rethrow := exprStmtOf(pos, callOf(pos, rethrowFun, []syntax.Expr{nameOf(pos, fault)}))
 	plan.checkFault = ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), []syntax.Stmt{rethrow})
 	plan.fun.expr, plan.fun.text = nameOf(pos, tmp), gen(tmp)
@@ -497,7 +552,7 @@ func (fc *funcLower) bindInferredMethod(plan *callPlan, call *syntax.CallExpr) {
 	plan.fun.text = cat(text, gen(")"))
 }
 
-func (w ctWalker) capturePromoted(call, signature *syntax.CallExpr, pre []syntax.Stmt, d receiverDecision) []syntax.Stmt {
+func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallExpr, pre []syntax.Stmt, d receiverDecision) []syntax.Stmt {
 	sel := syntax.Unparen(unindexedCallee(call.Fun)).(*syntax.SelectorExpr)
 	var plan callPlan
 	original, _, ok := w.methodSelection(signature)
@@ -514,7 +569,10 @@ func (w ctWalker) capturePromoted(call, signature *syntax.CallExpr, pre []syntax
 			plan.isMethod, plan.method = true, sel.Sel.Value
 			plan.recv.single = sel.X.(*syntax.Name).Value
 			plan.fun = capturePiece{expr: sel, capture: true, typ: w.fl.pkg.info.TypeOf(signature.Fun)}
-			w.projectPrivateInterface(&plan, pointer)
+			if !pointer && (address || !ok) {
+				d.outerType = types2.NewPointer(d.outerType)
+			}
+			w.projectPrivateInterface(pos, &plan, d)
 			pre = append(pre, plan.early...)
 			call.Fun = plan.fun.expr
 		}
