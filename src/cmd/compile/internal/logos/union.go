@@ -610,8 +610,69 @@ func spellableType(typ types2.Type, self *types2.Package) bool {
 }
 
 func hoistableType(typ types2.Type, self *types2.Package) bool {
-	return typeNamesAllow(typ, func(obj *types2.TypeName) bool {
-		return spellableObject(obj, self) && (obj.Pkg() == nil || obj.Parent() == obj.Pkg().Scope())
+	return typeObjectsAllow(typ, func(obj types2.Object) bool {
+		if !spellableObject(obj, self) {
+			return false
+		}
+		name, ok := obj.(*types2.TypeName)
+		if !ok {
+			return true
+		}
+		if _, isTP := name.Type().(*types2.TypeParam); isTP {
+			return true
+		}
+		return name.Pkg() == nil || name.Parent() == name.Pkg().Scope()
+	})
+}
+
+func (fl *fileLower) plannedQualifier(p *types2.Package) (string, bool) {
+	if fl.genImps != nil {
+		if q, found := fl.genImps.qual[p.Path()]; found {
+			if existing, ok := fl.existingImportName(p.Path()); ok && existing == q {
+				return q, false
+			}
+			for prior, pq := range fl.importNames() {
+				if prior.Path() == p.Path() && pq == q {
+					return q, false
+				}
+			}
+			return q, true
+		}
+	}
+	for prior, q := range fl.importNames() {
+		if prior.Path() == p.Path() && q != "" {
+			return q, false
+		}
+	}
+	if existing, ok := fl.existingImportName(p.Path()); ok && existing != "" {
+		return existing, false
+	}
+	return "", true
+}
+
+func (fl *fileLower) spellableAt(typ types2.Type, pos syntax.Pos) bool {
+	scope := fl.sortedScopeAt(pos)
+	if scope == nil {
+		return false
+	}
+	return typeObjectsAllow(typ, func(obj types2.Object) bool {
+		if !spellableObject(obj, fl.pkg.tpkg) {
+			return false
+		}
+		name, ok := obj.(*types2.TypeName)
+		if !ok {
+			return true
+		}
+		pkg := name.Pkg()
+		if pkg == nil || pkg == fl.pkg.tpkg {
+			return scope.LookupParent(name.Name(), pos) == types2.Object(name)
+		}
+		q, synth := fl.plannedQualifier(pkg)
+		if synth {
+			return q == "" || scope.LookupParent(q, pos) == nil
+		}
+		pn, ok := scope.LookupParent(q, pos).(*types2.PkgName)
+		return ok && pn.Imported() != nil && pn.Imported().Path() == pkg.Path()
 	})
 }
 
@@ -642,7 +703,26 @@ func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 		}
 		seen[t] = true
 		switch t := t.(type) {
-		case *types2.Basic, *types2.TypeParam:
+		case *types2.Basic:
+			// A predeclared basic type is spelled by its universe
+			// name, so it must be checked like any other type name.
+			if t.Kind() == types2.Invalid {
+				return false
+			}
+			if t.Kind() == types2.UnsafePointer {
+				if obj := types2.Unsafe.Scope().Lookup("Pointer"); obj != nil {
+					return allow(obj)
+				}
+				return true
+			}
+			if obj := types2.Universe.Lookup(t.Name()); obj != nil {
+				return allow(obj)
+			}
+			return true
+		case *types2.TypeParam:
+			if obj := t.Obj(); obj != nil {
+				return allow(obj)
+			}
 			return true
 		case *types2.Alias:
 			if obj := t.Obj(); obj != nil && !allow(obj) {
@@ -684,12 +764,8 @@ func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 			return true
 		case *types2.Interface:
 			for i := range t.NumExplicitMethods() {
-				if !allow(t.ExplicitMethod(i)) {
-					return false
-				}
-			}
-			for i := range t.NumMethods() {
-				if !walk(t.Method(i).Type()) {
+				m := t.ExplicitMethod(i)
+				if !allow(m) || !walk(m.Type()) {
 					return false
 				}
 			}
@@ -702,6 +778,13 @@ func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 		case *types2.Struct:
 			for i := range t.NumFields() {
 				if f := t.Field(i); !allow(f) || !walk(f.Type()) {
+					return false
+				}
+			}
+			return true
+		case *types2.Union:
+			for i := range t.Len() {
+				if !walk(t.Term(i).Type()) {
 					return false
 				}
 			}
