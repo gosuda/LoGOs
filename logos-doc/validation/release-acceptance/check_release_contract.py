@@ -132,7 +132,8 @@ def check(root: Path) -> dict[str, object]:
 
     closure = mapping(jobs.get("closure"), "closure")
     require("release-acceptance.sh closure" in runs(closure), "full release closure must be reported independently")
-    require("216|217|218|226" in function(source, "closure_gate"), "closure must retain exactly the four historic blocked exceptions")
+    body = function(source, "closure_gate")
+    require("required=([216]=0 [217]=0 [218]=0 [226]=0)" in body and "required[$id] != 1" in body, "closure must require each historic parity row exactly once")
     for name in ("optimization", "parity", "repro-a", "repro-b", "runtimes"):
         require("closure" not in str(mapping(jobs[name], name).get("needs", "")), f"{name} must remain independent of blocked binding closure")
     require(mapping(document.get("concurrency"), "concurrency").get("cancel-in-progress") == "false", "later branch updates must not erase an in-progress release proof")
