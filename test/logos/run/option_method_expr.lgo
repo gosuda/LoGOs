@@ -22,9 +22,26 @@ type Box struct{ V int }
 
 func (b Box) Add(o int?, d int) int { return b.V + (o ?? d) }
 
-func pair() (Box, int) { return Box{V: 10}, 7 }
+var pairCalls, ptrCalls, outerCalls int
+
+func pair() (Box, int) {
+	pairCalls++
+	return Box{V: 10}, 7
+}
 
 func (b Box) Plus(o int?) int { return b.V + (o ?? 0) }
+
+type Outer struct{ Box }
+
+func pairPtr() (*Box, int) {
+	ptrCalls++
+	return &Box{V: 12}, 7
+}
+
+func pairOuter() (Outer, int) {
+	outerCalls++
+	return Outer{Box: Box{V: 14}}, 7
+}
 
 func plus(b Box, o int?) int { return b.Plus(o) }
 
@@ -37,7 +54,17 @@ func main() {
 	check("some-value", gotS == 13, gotS, 13)
 	plain := plus(pair())
 	check("plain-pair", plain == 17, plain, 17)
+	if pairCalls != 1 {
+		panic("plain call must evaluate pair once")
+	}
+	pairCalls = 0
 	method := Box.Plus(pair())
+	if (*Box).Plus(pairPtr()) != 19 || Outer.Plus(pairOuter()) != 21 {
+		panic("tuple wrapper changed the method expression receiver")
+	}
+	if pairCalls != 1 || ptrCalls != 1 || outerCalls != 1 {
+		panic("method expressions must evaluate each tuple once")
+	}
 	check("method-pair", method == 17, method, 17)
 	if failed {
 		os.Exit(1)
