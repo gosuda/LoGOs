@@ -1,0 +1,268 @@
+# Only the explicit comparison command prints a report. Ordinary Go help
+# and version must not change even inside a LoGOs module.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+go help build
+! stdout 'explain-cache'
+cp stdout $WORK/go-help
+go version
+stdout '^go version '
+cp stdout $WORK/go-version
+logos help build
+stdout '[-]explain-cache file'
+stdout 'logos explain-cache old-trace new-trace'
+go help explain-cache
+stdout '^usage: logos explain-cache \[old-trace new-trace\]'
+logos help explain-cache
+stdout '^usage: logos explain-cache \[old-trace new-trace\]'
+! logos explain-cache only-one
+stderr 'usage: logos explain-cache'
+! logos build -explain-cache=
+stderr 'trace file name is empty'
+
+[compiler:gccgo] skip 'checks gc tool invocations and archive headers'
+[GODEBUG:gocacheverify=1] skip 'needs ordinary cache hits'
+go build -o $WORK/damage$GOEXE damage.go
+
+# Never damage a shared cache. With -trimpath the -ldflags value is not
+# embedded in the main package build info, so a -X edit only relinks.
+env GOCACHE=$WORK/cache
+env GOFLAGS=-trimpath
+mkdir $WORK/PRIVATE_ENV_446
+env GOTMPDIR=$WORK/PRIVATE_ENV_446
+cd PRIVATE_PATH_446/plain
+
+# Capture an unrelated real trace for the no-prior-action case.
+logos build -x -explain-cache=$WORK/leaf ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+! stdout .
+logos build -x -explain-cache=$WORK/leaf-hit ./leaf
+! stderr 'compile(\.exe"?)? .*leaf\.go'
+logos explain-cache $WORK/leaf $WORK/leaf-hit
+stdout '^build example.com/plain/leaf: same action; outcome absent -> hit$'
+
+# The Go-source main package and linker are cold, then both are skipped
+# because the output binary is current. An edit followed by a revert must
+# reuse the old archive but relink over the intervening binary.
+logos build -x -explain-cache=$WORK/a -o $WORK/plain$GOEXE .
+! stdout .
+stderr 'compile(\.exe"?)? .*main\.go'
+stderr 'link(\.exe"?)? -'
+logos explain-cache $WORK/leaf $WORK/a
+stdout '^build example.com/plain: no prior action; observed absent$'
+stdout '^link example.com/plain: no prior action; observed absent$'
+! stdout 'action changed'
+logos build -x -explain-cache=$WORK/warm -o $WORK/plain$GOEXE .
+! stdout .
+! stderr '(compile|link)(\.exe"?)? -'
+logos explain-cache $WORK/a $WORK/warm
+stdout '^build example.com/plain: same action; outcome absent -> installed$'
+stdout '^link example.com/plain: same action; outcome absent -> installed$'
+# `go run` sets no package target, so no installed binary can match.
+# Its first run caches the executable (CacheExecutable), and the second
+# run must report link-hit on the link record only.
+logos run -explain-cache=$WORK/run-a .
+stderr 'PRIVATE_SOURCE_A'
+logos run -explain-cache=$WORK/run-hit .
+stderr 'PRIVATE_SOURCE_A'
+logos explain-cache $WORK/run-a $WORK/run-hit
+stdout '^link example.com/plain: same action; outcome absent -> link-hit$'
+replace PRIVATE_SOURCE_A PRIVATE_SOURCE_B main.go
+logos build -x -explain-cache=$WORK/b -o $WORK/plain$GOEXE .
+stderr 'compile(\.exe"?)? .*main\.go'
+stderr 'link(\.exe"?)? -'
+logos explain-cache $WORK/a $WORK/b
+stdout '^build example.com/plain: action changed; first changed group sources; observed absent$'
+stdout '^link example.com/plain: action changed; first changed group deps; observed absent$'
+replace PRIVATE_SOURCE_B PRIVATE_SOURCE_A main.go
+logos build -x -explain-cache=$WORK/back -o $WORK/plain$GOEXE .
+! stderr 'compile(\.exe"?)? .*main\.go'
+stderr 'link(\.exe"?)? -'
+logos explain-cache $WORK/a $WORK/back
+stdout '^build example.com/plain: same action; outcome absent -> hit$'
+logos build -o $WORK/plain-normal$GOEXE .
+! stdout .
+cmp -q $WORK/plain$GOEXE $WORK/plain-normal$GOEXE
+logos build -x -explain-cache=$WORK/flags -ldflags=-X=main.message=PRIVATE_FLAG_446 -o $WORK/plain$GOEXE .
+! stderr 'compile(\.exe"?)? -'
+stderr 'link(\.exe"?)? -'
+logos explain-cache $WORK/back $WORK/flags
+stdout '^link example.com/plain: action changed; first changed group flags; observed absent$'
+! stdout 'PRIVATE_|main\.go'
+! stdout $WORK
+
+# Lose the payload, not its index. A short archive and a full-size archive
+# with an unreadable build ID must not be mistaken for cold action keys.
+logos list -export -f '{{.Export}}' ./leaf
+cp stdout $WORK/archive
+exec $WORK/damage$GOEXE $WORK/archive remove
+logos build -x -explain-cache=$WORK/missing ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+logos explain-cache $WORK/leaf-hit $WORK/missing
+stdout '^build example.com/plain/leaf: same action; outcome hit -> missing$'
+exec $WORK/damage$GOEXE $WORK/archive truncate
+logos build -x -explain-cache=$WORK/short ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+logos explain-cache $WORK/leaf-hit $WORK/short
+stdout '^build example.com/plain/leaf: same action; outcome hit -> incomplete$'
+exec $WORK/damage$GOEXE $WORK/archive corrupt
+logos build -x -explain-cache=$WORK/bad-id ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+logos explain-cache $WORK/leaf-hit $WORK/bad-id
+stdout '^build example.com/plain/leaf: same action; outcome hit -> invalid-id$'
+logos build -a -x -explain-cache=$WORK/forced ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+logos explain-cache $WORK/leaf-hit $WORK/forced
+stdout '^build example.com/plain/leaf: same action; outcome hit -> bypass$'
+
+# Verification also runs the compiler despite an intact cache entry.
+env SAVED_GODEBUG=$GODEBUG
+env GODEBUG=$GODEBUG,gocacheverify=1
+logos build -x -explain-cache=$WORK/verify ./leaf
+stderr 'compile(\.exe"?)? .*leaf\.go'
+env GODEBUG=$SAVED_GODEBUG
+logos explain-cache $WORK/leaf-hit $WORK/verify
+stdout '^build example.com/plain/leaf: same action; outcome hit -> bypass$'
+
+# Enabling tracing must not replace compiler diagnostics or add chatter.
+! logos build ./bad
+stderr 'undefined: missing446'
+cp stderr $WORK/diagnostic
+! logos build -explain-cache=$WORK/failed ./bad
+cmp stderr $WORK/diagnostic
+! stdout .
+
+# Exercise the go entry point with native sources. It switches drivers for
+# the build and the comparison, but not for ordinary help and version.
+cd ../native
+go help build
+cmp stdout $WORK/go-help
+go version
+cmp stdout $WORK/go-version
+go build -x -explain-cache=$WORK/native-a -o $WORK/native$GOEXE .
+! stdout .
+stderr 'compile(\.exe"?)? .*main\.lgo'
+stderr 'link(\.exe"?)? -'
+go build -x -explain-cache=$WORK/native-warm -o $WORK/native$GOEXE .
+! stdout .
+! stderr '(compile|link)(\.exe"?)? -'
+go explain-cache $WORK/native-a $WORK/native-warm
+stdout '^build example.com/native: same action; outcome absent -> installed$'
+stdout '^link example.com/native: same action; outcome absent -> installed$'
+replace PRIVATE_SOURCE_A PRIVATE_SOURCE_B main.lgo
+go build -x -explain-cache=$WORK/native-b -o $WORK/native$GOEXE .
+stderr 'compile(\.exe"?)? .*main\.lgo'
+stderr 'link(\.exe"?)? -'
+go explain-cache $WORK/native-a $WORK/native-b
+stdout '^build example.com/native: action changed; first changed group sources; observed absent$'
+stdout '^link example.com/native: action changed; first changed group deps; observed absent$'
+replace PRIVATE_SOURCE_B PRIVATE_SOURCE_A main.lgo
+go build -x -explain-cache=$WORK/native-back -o $WORK/native$GOEXE .
+! stderr 'compile(\.exe"?)? .*main\.lgo'
+stderr 'link(\.exe"?)? -'
+go explain-cache $WORK/native-a $WORK/native-back
+stdout '^build example.com/native: same action; outcome absent -> hit$'
+
+# A separately linked normal build must have the same bytes and build ID.
+# No default trace or history should appear alongside the sources.
+find . -name '*'
+cp stdout $WORK/before
+go build -o $WORK/normal$GOEXE .
+! stdout .
+! stderr .
+find . -name '*'
+cmp stdout $WORK/before
+find $GOCACHE -name '*explain*' -o -name '*.trace'
+! stdout .
+cmp -q $WORK/native$GOEXE $WORK/normal$GOEXE
+go tool buildid $WORK/normal$GOEXE
+stdout .
+cp stdout $WORK/id
+go tool buildid $WORK/native$GOEXE
+cmp stdout $WORK/id
+go build -x -explain-cache=$WORK/native-flags -ldflags=-X=main.message=PRIVATE_FLAG_446 -o $WORK/native$GOEXE .
+! stderr 'compile(\.exe"?)? -'
+stderr 'link(\.exe"?)? -'
+go explain-cache $WORK/native-back $WORK/native-flags
+stdout '^link example.com/native: action changed; first changed group flags; observed absent$'
+! stdout 'PRIVATE_|main\.lgo'
+! stdout $WORK
+cat $WORK/a $WORK/b $WORK/flags $WORK/native-a $WORK/native-b $WORK/native-flags $WORK/failed
+! stdout 'PRIVATE_|main\.(lgo|go)|missing446'
+! stdout $WORK
+! stdout $GOROOT
+
+-- PRIVATE_PATH_446/plain/go.mod --
+module example.com/plain
+
+go 1.27
+-- PRIVATE_PATH_446/plain/main.go --
+package main
+
+var message = "PRIVATE_SOURCE_A"
+
+func main() { println(message) }
+-- PRIVATE_PATH_446/plain/leaf/leaf.go --
+package leaf
+
+const Value = 446
+-- PRIVATE_PATH_446/plain/bad/bad.go --
+package bad
+
+var _ = missing446
+-- PRIVATE_PATH_446/native/go.mod --
+module example.com/native
+
+go 1.27
+-- PRIVATE_PATH_446/native/logos.toml --
+[project]
+-- PRIVATE_PATH_446/native/main.lgo --
+package main
+
+var message = "PRIVATE_SOURCE_A"
+
+func main() { println(message) }
+-- damage.go --
+package main
+
+import (
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func main() {
+	data, err := os.ReadFile(os.Args[1])
+	check(err)
+	cache := os.Getenv("GOCACHE")
+	name, err := filepath.Rel(cache, strings.TrimSpace(string(data)))
+	check(err)
+	root, err := os.OpenRoot(cache)
+	check(err)
+	defer root.Close()
+	if os.Args[2] == "remove" {
+		check(root.Remove(name))
+		return
+	}
+	f, err := root.OpenFile(name, os.O_WRONLY, 0)
+	check(err)
+	switch os.Args[2] {
+	case "truncate":
+		check(f.Truncate(1))
+	case "corrupt":
+		// Overwrite the first ar member header, preserving the file size.
+		_, err := f.WriteAt(make([]byte, 60), 8)
+		check(err)
+	default:
+		log.Fatal("unknown damage mode")
+	}
+	check(f.Close())
+}
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
