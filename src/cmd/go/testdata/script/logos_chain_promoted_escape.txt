@@ -1,0 +1,319 @@
+exec $GOROOT/bin/logos$GOEXE run .
+stdout '^replacement: seen=1 delivered=0 closes=0$'
+stdout '^embedded-value: seen=1 delivered=0 closes=0$'
+stdout '^embedded-pointer: seen=1 delivered=0 closes=0$'
+stdout '^delegating: seen=1 delivered=0 closes=0$'
+stdout '^pointer-only: seen=1 delivered=0 closes=0$'
+stdout '^manual: seen=1 delivered=0 closes=0$'
+stdout '^nested-probe: attempts=1 delivered=0 closes=1$'
+stdout '^explicit: attempts=1 delivered=0 closes=1$'
+stdout '^rejected: attempts=1 delivered=0 closes=1$'
+stdout '^retry: attempts=2 delivered=1 before=0 after=1$'
+stdout '^declaration: delivered=0 closes=1,1$'
+stdout '^assignment: delivered=0 closes=1,1$'
+stdout '^alias: seen=1 delivered=0 closes=0$'
+
+-- go.mod --
+module example.com/promoted
+
+go 1.27
+-- logos.toml --
+-- main.lgo --
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+)
+
+type probe struct{ attempts atomic.Int64 }
+
+var unavailable = errors.New("unavailable")
+
+func (p *probe) check() error {
+	if p.attempts.Add(1) == 1 {
+		return unavailable
+	}
+	return nil
+}
+
+type resource struct {
+	*probe
+	closes *atomic.Int64
+	err error
+}
+
+func (r resource) Close() error {
+	r.closes.Add(1)
+	return nil
+}
+
+func (r *resource) replace(other resource) { *r = other }
+
+type wrapper struct{ resource }
+type outer struct{ *resource }
+type delegating struct{ *resource }
+
+func (d delegating) Close() error { return d.resource.Close() }
+
+type pointerResource resource
+
+func (r *pointerResource) Close() error {
+	r.closes.Add(1)
+	return nil
+}
+
+func (r *pointerResource) replace(other pointerResource) { *r = other }
+
+type pointerOuter struct{ *pointerResource }
+
+func (o pointerOuter) Close() error { return o.pointerResource.Close() }
+
+type state struct{ closes *atomic.Int64 }
+
+func (s *state) replace(other state) { *s = other }
+
+type manual struct{ *state }
+
+func (r manual) Close() error {
+	r.closes.Add(1)
+	return nil
+}
+
+func main() {
+	ctx := context.Background()
+	replacement(ctx)
+	embeddedValue(ctx)
+	embeddedPointer(ctx)
+	delegatedReplacement(ctx)
+	pointerReplacement(ctx)
+	manualReplacement(ctx)
+	nestedProbe(ctx)
+	explicit(ctx)
+	p := &probe{}
+	promoted(ctx, p, "rejected")
+	promoted(ctx, p, "retry")
+	declaration(ctx)
+	assignment(ctx)
+	alias(ctx)
+}
+
+func replacement(ctx context.Context) {
+	var seen, borrowedCloses atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &borrowedCloses}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := resource{probe: &probe{}, closes: new(atomic.Int64)}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("replacement: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), borrowedCloses.Load())
+}
+
+func embeddedValue(ctx context.Context) {
+	var seen, borrowedCloses atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &borrowedCloses}
+	wrapped, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := wrapper{resource{probe: &probe{}, closes: new(atomic.Int64)}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("embedded-value: seen=%d delivered=%d closes=%d\n", seen.Load(), len(wrapped), borrowedCloses.Load())
+}
+
+func embeddedPointer(ctx context.Context) {
+	var seen, borrowedCloses atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &borrowedCloses}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := outer{&resource{probe: &probe{}, closes: new(atomic.Int64)}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("embedded-pointer: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), borrowedCloses.Load())
+}
+
+func delegatedReplacement(ctx context.Context) {
+	var seen, closes atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &closes}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := delegating{&resource{probe: &probe{}, closes: new(atomic.Int64)}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("delegating: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), closes.Load())
+}
+
+func pointerReplacement(ctx context.Context) {
+	var seen, closes atomic.Int64
+	borrowed := pointerResource{probe: &probe{}, closes: &closes}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := pointerOuter{&pointerResource{probe: &probe{}, closes: new(atomic.Int64)}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("pointer-only: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), closes.Load())
+}
+
+func manualReplacement(ctx context.Context) {
+	var seen, closes atomic.Int64
+	borrowed := state{closes: &closes}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := manual{&state{closes: new(atomic.Int64)}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => {
+		if r.closes == borrowed.closes {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("manual: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), closes.Load())
+}
+
+func nestedProbe(ctx context.Context) {
+	var closes atomic.Int64
+	p := &probe{}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := delegating{&resource{probe: p, closes: &closes}}
+		r.err = r.check()
+		return r
+	}).filter(r => r.err != unavailable)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("nested-probe: attempts=%d delivered=%d closes=%d\n", p.attempts.Load(), len(got), closes.Load())
+}
+
+func explicit(ctx context.Context) {
+	var closes atomic.Int64
+	p := &probe{}
+	out, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := resource{probe: p, closes: &closes}
+		r.err = r.probe.check()
+		return r
+	}).filter(r => r.err != unavailable)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("explicit: attempts=%d delivered=%d closes=%d\n", p.attempts.Load(), len(out), closes.Load())
+}
+
+func promoted(ctx context.Context, p *probe, label string) {
+	var closes atomic.Int64
+	out, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := resource{probe: p, closes: &closes}
+		r.err = r.check()
+		return r
+	}).filter(r => {
+		if r.err != nil && r.err != unavailable {
+			panic(r.err)
+		}
+		return r.err == nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	before := closes.Load()
+	if len(out) == 0 {
+		fmt.Printf("%s: attempts=%d delivered=0 closes=%d\n", label, p.attempts.Load(), before)
+		return
+	}
+	if err := out[0].Close(); err != nil {
+		panic(err)
+	}
+	fmt.Printf("%s: attempts=%d delivered=%d before=%d after=%d\n", label, p.attempts.Load(), len(out), before, closes.Load())
+}
+
+func makeResource(id int, closes *[2]atomic.Int64) resource {
+	return resource{probe: &probe{}, closes: &closes[id]}
+}
+
+func declaration(ctx context.Context) {
+	var closes [2]atomic.Int64
+	out, err := []int{0, 1}.group(ctx, limit = 1).map(id => {
+		r := makeResource(id, &closes)
+		var _ = &r
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("declaration: delivered=%d closes=%d,%d\n", len(out), closes[0].Load(), closes[1].Load())
+}
+
+func assignment(ctx context.Context) {
+	var closes [2]atomic.Int64
+	out, err := []int{0, 1}.group(ctx, limit = 1).map(id => {
+		r := makeResource(id, &closes)
+		_ = &r
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("assignment: delivered=%d closes=%d,%d\n", len(out), closes[0].Load(), closes[1].Load())
+}
+
+func alias(ctx context.Context) {
+	var seen, closes atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &closes}
+	out, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := resource{probe: &probe{}, closes: new(atomic.Int64)}
+		var _, ptr = &r, &r
+		*ptr = borrowed
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("alias: seen=%d delivered=%d closes=%d\n", seen.Load(), len(out), closes.Load())
+}

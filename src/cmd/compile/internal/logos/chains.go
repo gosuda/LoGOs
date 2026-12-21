@@ -819,7 +819,7 @@ func (fl *fileLower) inspectLive(n syntax.Node, f func(syntax.Node) bool) {
 	})
 }
 
-func recordDiscardedAddresses(discarded map[*syntax.Operation]bool, lhs, rhs []syntax.Expr) {
+func recordDiscardedAddresses[E syntax.Expr](discarded map[*syntax.Operation]bool, lhs []E, rhs []syntax.Expr) {
 	if len(lhs) != len(rhs) {
 		return
 	}
@@ -856,9 +856,107 @@ func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[t
 	if _, ptr := types2.Unalias(obj.Type()).(*types2.Pointer); ptr {
 		return
 	}
+	if fl.independentPromotedReceiver(obj.Type(), fn) {
+		return
+	}
 	if w := fl.localWriteTarget(writes, sel.X); w != nil {
 		w.escaped = true
 	}
+}
+
+func (fl *fileLower) independentPromotedReceiver(t types2.Type, fn *types2.Func) bool {
+	method, index, indirect := types2.LookupFieldOrMethod(t, true, fn.Pkg(), fn.Name())
+	if method != fn || !indirect || len(index) <= 1 {
+		return false
+	}
+	return fl.closeAvoidsReceiver(t, index[:len(index)-1])
+}
+
+func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int) bool {
+	method, index, _ := types2.LookupFieldOrMethod(t, true, nil, "Close")
+	fn, ok := method.(*types2.Func)
+	if !ok {
+		return false
+	}
+	for _, field := range index[:len(index)-1] {
+		if len(path) == 0 {
+			return false
+		}
+		if field != path[0] {
+			return true
+		}
+		path = path[1:]
+	}
+	if len(path) == 0 || fn.Pkg() != fl.pkg.tpkg {
+		return false
+	}
+	for _, file := range fl.pkg.files {
+		for _, decl := range file.DeclList {
+			d, ok := decl.(*syntax.FuncDecl)
+			if ok && fl.pkg.info.Defs[d.Name] == fn && d.Body != nil {
+				return fl.closeBodyAvoidsReceiver(d, path)
+			}
+		}
+	}
+	return false
+}
+
+func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int) bool {
+	recv := fl.pkg.info.Defs[d.Name].Type().(*types2.Signature).Recv()
+	if recv == nil {
+		return false
+	}
+	independent := true
+	fl.inspectLive(d.Body, func(n syntax.Node) bool {
+		if !independent {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.Name:
+			independent = fl.pkg.info.Uses[n] != recv
+		case *syntax.SelectorExpr:
+			base := n
+			for {
+				parent, ok := syntax.Unparen(base.X).(*syntax.SelectorExpr)
+				if !ok {
+					break
+				}
+				base = parent
+			}
+			if fl.nameObject(base.X) == recv {
+				independent = fl.disjointCloseSelection(n, recv.Type(), path)
+				return false
+			}
+		}
+		return true
+	})
+	return independent
+}
+
+func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.Type, path []int) bool {
+	var selectors []*syntax.SelectorExpr
+	for sel != nil {
+		selectors = append(selectors, sel)
+		sel, _ = syntax.Unparen(sel.X).(*syntax.SelectorExpr)
+	}
+	for i, s := range slices.Backward(selectors) {
+		obj, index, _ := types2.LookupFieldOrMethod(t, true, fl.pkg.tpkg, s.Sel.Value)
+		field, ok := obj.(*types2.Var)
+		if !ok {
+			return i < len(selectors)-1 && s.Sel.Value == "Close" && fl.closeAvoidsReceiver(t, path)
+		}
+		for _, j := range index {
+			if j != path[0] {
+				return true
+			}
+			path = path[1:]
+			if len(path) == 0 {
+				return false
+			}
+		}
+		t = field.Type()
+	}
+	return false
 }
 
 func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[types2.Object][]resultForm {
@@ -876,6 +974,7 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 			recordDiscardedAddresses(observed, lhs, rhs)
 		case *syntax.VarDecl:
 			rhs := syntax.UnpackListExpr(n.Values)
+			recordDiscardedAddresses(observed, n.NameList, rhs)
 			for i, name := range n.NameList {
 				w := fl.localWriteTarget(writes, name)
 				if w == nil {
