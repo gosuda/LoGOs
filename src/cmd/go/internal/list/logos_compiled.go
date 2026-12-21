@@ -5,15 +5,19 @@
 package list
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"go/scanner"
+	"go/token"
 	"internal/logosfile"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"cmd/go/internal/base"
@@ -152,7 +156,8 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 			continue
 		}
 		if publish {
-			path, err := logosPersistLowered(p.ImportPath, baseName, text)
+			rebased := logosRebaseLineDirectives(text, p.Dir, name)
+			path, err := logosPersistLowered(p.ImportPath, baseName, p.Dir, rebased)
 			if err != nil {
 				return nil, fmt.Errorf("persisting lowered %s: %w", name, err)
 			}
@@ -169,20 +174,20 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 	return out, nil
 }
 
-func logosPersistLowered(pkg, name string, text []byte) (string, error) {
+func logosPersistLowered(pkg, name, dir string, text []byte) (string, error) {
 	cacheDir, _, err := cache.DefaultDir()
 	if err != nil {
 		return "", err
 	}
 	h := sha256.New()
-	fmt.Fprintf(h, "%s/%s\x00%s\x00", cfg.Goos, cfg.Goarch, pkg)
+	fmt.Fprintf(h, "%s/%s\x00%s\x00%s\x00", cfg.Goos, cfg.Goarch, pkg, dir)
 	h.Write(text)
-	dir := filepath.Join(cacheDir, "logos-lowered", fmt.Sprintf("%x", h.Sum(nil)))
-	out := filepath.Join(dir, name)
-	if err := os.MkdirAll(dir, 0o777); err != nil {
+	hashDir := filepath.Join(cacheDir, "logos-lowered", fmt.Sprintf("%x", h.Sum(nil)))
+	out := filepath.Join(hashDir, name)
+	if err := os.MkdirAll(hashDir, 0o777); err != nil {
 		return "", err
 	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	tmp, err := os.CreateTemp(hashDir, ".tmp-*")
 	if err != nil {
 		return "", err
 	}
@@ -198,6 +203,57 @@ func logosPersistLowered(pkg, name string, text []byte) (string, error) {
 		return "", err
 	}
 	return out, nil
+}
+
+func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
+	source := name
+	if !filepath.IsAbs(source) {
+		source = filepath.Join(dir, source)
+	}
+	source = filepath.Clean(source)
+	prefix := "//line " + filepath.Base(source) + ":"
+	replacement := "//line " + source + ":"
+	fs := token.NewFileSet()
+	file := fs.AddFile("", -1, len(text))
+	var sc scanner.Scanner
+	sc.Init(file, text, nil, scanner.ScanComments)
+	var buf bytes.Buffer
+	last := 0
+	for {
+		pos, tok, lit := sc.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok != token.COMMENT {
+			continue
+		}
+		off := file.Offset(pos)
+		if off != 0 && text[off-1] != '\n' {
+			continue
+		}
+		rest, ok := strings.CutPrefix(lit, prefix)
+		if !ok {
+			continue
+		}
+		line, col, ok := strings.Cut(rest, ":")
+		if !ok || line == "" || col == "" {
+			continue
+		}
+		if _, err := strconv.Atoi(line); err != nil || line[0] < '0' || line[0] > '9' {
+			continue
+		}
+		if _, err := strconv.Atoi(col); err != nil || col[0] < '0' || col[0] > '9' {
+			continue
+		}
+		buf.Write(text[last:off])
+		buf.WriteString(replacement)
+		last = off + len(prefix)
+	}
+	if buf.Len() == 0 {
+		return text
+	}
+	buf.Write(text[last:])
+	return buf.Bytes()
 }
 
 func logosEjectedName(name string) string {
