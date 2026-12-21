@@ -278,10 +278,7 @@ func withLinkshared(cmd []string) []string {
 }
 
 func logosGoBuildCmd(gcflags, file string, buildFlags, optFlags []string) []string {
-	cmd := []string{goTool, "build", gcflags, "-o", "a.exe"}
-	if *linkshared {
-		cmd = append(cmd, "-linkshared")
-	}
+	cmd := withLinkshared([]string{goTool, "build", gcflags, "-o", "a.exe"})
 	cmd = append(cmd, optFlags...)
 	cmd = append(cmd, buildFlags...)
 	cmd = append(cmd, file)

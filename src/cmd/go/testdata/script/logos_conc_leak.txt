@@ -15,9 +15,44 @@ logos lint ./...
 [race] [cgo] logos test -race -count=1 ./leaks
 [race] [cgo] stdout '^ok '
 
+# The progress hook and the fast post-schedule checks compile only into
+# a build with the logostestprogress tag. Without the tag,
+# LOGOSCONC_TESTPROGRESS has no effect: the file it names keeps its
+# bytes, and a leak that starts after the last timed check is not
+# reported because post-schedule checks keep their minute spacing. The
+# ordinary spacing itself is proven synchronously in the conc unit test,
+# not by sleeping here.
+cp notes.txt $WORK/untouched.txt
+env LOGOSCONC_TESTPROGRESS=$WORK/untouched.txt
+logos conc run ./idle
+stdout '^idle$'
+cmp $WORK/untouched.txt notes.txt
+env LOGOSCONC_TESTRUN='two words'
+logos conc run ./idle
+stdout '^idle$'
+cmp $WORK/untouched.txt notes.txt
+! logos conc run -tags=logostestprogress ./idle
+stderr 'LOGOSCONC_TESTRUN must be one word'
+env LOGOSCONC_TESTRUN=
+env LOGOSCONC_TESTPROGRESS=
+
+# The monitored steps below rendezvous with the leak watch through this
+# file: each fixture waits until its child is parked on the channel and
+# the requested number of whole checks that started after that point
+# have written their findings. The tagged legs pass the build tag that
+# compiles the hook; the plain legs above prove it stays out otherwise.
+# Each run gets its own token in LOGOSCONC_TESTRUN, and every line
+# carries it, so no fixture accepts a line that an earlier step left,
+# even one written by a process that had the same PID.
+env LOGOSCONC_TESTPROGRESS=$WORK/progress
+
 # The monitor names the statement where the goroutine waits and the
-# function that the goroutine runs, while the program still runs.
-! logos conc run ./leaks
+# function that the goroutine runs, while the program still runs. The
+# fixture waits for two completed post-park checks, so a detector that
+# reports the same leak on every scan gives two findings and fails the
+# count below.
+env LOGOSCONC_TESTRUN=leaks-run
+! logos conc run -tags=logostestprogress ./leaks
 stdout '^served$'
 stdout '^.*legacy[/\\]feed\.go:6: \[conc::goroutine_leak\] a goroutine waits, and no goroutine that can run reaches what it waits for; it never ends$'
 stdout '^\t.*feed\.go:6: the goroutine waits here, in runtime\.chanrecv1$'
@@ -25,15 +60,68 @@ stdout '^\t.*feed\.go:5: the goroutine runs the function that starts here$'
 stdout '^\tfix: '
 stdout -count=1 'goroutine_leak'
 
-! logos conc test -count=1 ./leaks
+env LOGOSCONC_TESTRUN=leaks-test
+! logos conc test -count=1 -tags=logostestprogress ./leaks
 stdout '^ok '
-stdout '\[conc::goroutine_leak\]'
+stdout -count=1 '\[conc::goroutine_leak\]'
 
 # A goroutine that the program can still wake is not a leak.
-logos conc run ./stops
+env LOGOSCONC_TESTRUN=stops
+logos conc run -tags=logostestprogress ./stops
 stdout '^served$'
 ! stderr .
 ! stdout 'conc::'
+
+# A leak planted after the six timed checks finished is found by a
+# post-schedule check. The fixture waits for the six completions before
+# it plants the leak, then for the park and one more completed check,
+# so no leg decides by elapsed time.
+env LOGOSCONC_TESTRUN=late
+! logos conc run -tags=logostestprogress ./late
+stdout '^late$'
+stdout '^.*late[/\\]late\.go:10: \[conc::goroutine_leak\] '
+stdout -count=1 'goroutine_leak'
+
+# The watch arms a new check after each post-schedule check. The
+# goroutine of this fixture parks after the timed schedule and gets one
+# check that finds nothing, because the program still holds its
+# channel; it then wakes and parks on a channel that nothing reaches,
+# which only a check armed after the first one can find.
+env LOGOSCONC_TESTRUN=again
+! logos conc run -tags=logostestprogress ./again
+stdout '^again$'
+stdout '^.*again[/\\]again\.go:10: \[conc::goroutine_leak\] '
+stdout -count=1 'goroutine_leak'
+
+# A publication the monitor cannot write fails the run instead of
+# letting a fixture wait on a stale line.
+env LOGOSCONC_TESTPROGRESS=$WORK/no-such-dir/progress
+env LOGOSCONC_TESTRUN=badprog
+! logos conc run -tags=logostestprogress ./badprog
+stderr 'logos conc progress'
+env LOGOSCONC_TESTPROGRESS=$WORK/progress
+
+# A waiter that parks two seconds in still gets its post-park check:
+# the barrier waits for the park, not for a fixed schedule.
+env LOGOSCONC_TESTRUN=slow
+! logos conc run -tags=logostestprogress ./slow
+stdout '^served$'
+stdout '^.*slow[/\\]feed\.go:9: \[conc::goroutine_leak\] '
+stdout -count=1 'goroutine_leak'
+
+# With a short barrier deadline the fixtures prove they fail closed:
+# a plain build has no monitor, so no progress ever arrives for a probe
+# that waits on no parked goroutine, while a child that never parks on
+# a channel receive never satisfies the park barrier.
+env LOGOSCONC_BARRIER_DEADLINE=5s
+env LOGOSCONC_TESTRUN=noprog
+! logos run ./noprog
+stderr 'barrier: timed out waiting for 1 monitor checks'
+env LOGOSCONC_TESTRUN=never
+! logos conc run -tags=logostestprogress ./never
+stderr 'barrier: timed out waiting for example\.com/feeds/never\.Run\.func1 to park'
+env LOGOSCONC_BARRIER_DEADLINE=
+env LOGOSCONC_TESTPROGRESS=
 
 # The monitor does not keep a deadlocked program alive: the runtime ends
 # it with its own error, as in a plain build.
@@ -42,11 +130,35 @@ stderr 'all goroutines are asleep - deadlock!'
 ! stderr 'conc::'
 ! stdout .
 
-# The test binary of a Go module links the monitor too.
+# The test binary of a Go module links the monitor too, and it reports
+# the one leak of the package once.
+env LOGOSCONC_TESTPROGRESS=$WORK/progress
 cd ../feeds
-! logos conc test -count=1 ./legacy
+env LOGOSCONC_TESTRUN=legacy
+! logos conc test -count=1 -tags=logostestprogress ./legacy
 stdout '^ok '
 stdout '^.*legacy[/\\]feed\.go:6: \[conc::goroutine_leak\] '
+stdout -count=1 '\[conc::goroutine_leak\]'
+
+# The barrier counts a goroutine as parked only by the frames of its own
+# stack, the outer frames of a stack too deep to print whole included,
+# and only by the full name of the function: a child that it started, a
+# function whose name only begins with the name, or the same name in
+# another package never stands in for it. It counts a progress line only
+# with the PID of its process and the token of its run.
+go test -count=1 ./barrier
+stdout '^ok '
+
+# -trimpath replaces the filesystem path with the module path.
+env GOFLAGS=-trimpath
+! logos conc test -count=1 ./legacy
+stdout '^ok '
+stdout '^example\.com/feeds/legacy/feed\.go:6: \[conc::goroutine_leak\] a goroutine waits, and no goroutine that can run reaches what it waits for; it never ends$'
+stdout '^\texample\.com/feeds/legacy/feed\.go:6: the goroutine waits here, in runtime\.chanrecv1$'
+stdout '^\texample\.com/feeds/legacy/feed\.go:5: the goroutine runs the function that starts here$'
+stdout '^\tfix: '
+stdout -count=1 'goroutine_leak'
+env GOFLAGS=
 
 -- app/go.mod --
 module example.com/app
@@ -60,6 +172,332 @@ replace example.com/feeds => ../feeds
 module example.com/feeds
 
 go 1.27
+-- app/notes.txt --
+these bytes belong to the fixture
+-- feeds/barrier/barrier.go --
+package barrier
+
+import (
+	"os"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const timedLeakChecks = 6
+
+// Await blocks until name is parked on a channel receive and checks
+// whole leak checks that started after that point have completed. It
+// returns at once when the monitor progress file is not named. The
+// deadline only fails the fixture: a missing monitor or a child that
+// never parks reports through the panic, never a silent pass.
+func Await(name string, checks int) {
+	path := os.Getenv("LOGOSCONC_TESTPROGRESS")
+	if path == "" {
+		return
+	}
+	run := os.Getenv("LOGOSCONC_TESTRUN")
+	checks = max(checks, 1)
+	deadline := time.Now().Add(barrierDeadline())
+	buf := make([]byte, 64<<10)
+	for !parked(name, &buf) {
+		if time.Now().After(deadline) {
+			panic("barrier: timed out waiting for " + name + " to park on a channel receive")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var baseline uint64
+	for {
+		started, _, ok := progress(path, run)
+		if ok {
+			baseline = started
+			break
+		}
+		if time.Now().After(deadline) {
+			panic("barrier: timed out waiting for monitor progress from this process")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	for {
+		started, done, ok := progress(path, run)
+		if ok && done >= baseline+uint64(checks) {
+			return
+		}
+		if time.Now().After(deadline) {
+			panic("barrier: timed out waiting for " + strconv.Itoa(checks) + " monitor checks after " + name + " parked")
+		}
+		if ok && done >= timedLeakChecks && started == done {
+			runtime.GC()
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// AwaitScans blocks until n whole leak checks have completed in this
+// process. Unlike Await it waits on no parked goroutine: the late-leak
+// fixture calls it before its leak exists, and the missing-monitor
+// probe calls it to prove that no monitor publishes. It returns at once
+// when the monitor progress file is not named. The deadline only fails
+// the fixture, never passes it silently.
+func AwaitScans(n int) {
+	path := os.Getenv("LOGOSCONC_TESTPROGRESS")
+	if path == "" {
+		return
+	}
+	run := os.Getenv("LOGOSCONC_TESTRUN")
+	deadline := time.Now().Add(barrierDeadline())
+	for {
+		_, done, ok := progress(path, run)
+		if ok && done >= uint64(n) {
+			return
+		}
+		if time.Now().After(deadline) {
+			panic("barrier: timed out waiting for " + strconv.Itoa(n) + " monitor checks")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func barrierDeadline() time.Duration {
+	d, err := time.ParseDuration(os.Getenv("LOGOSCONC_BARRIER_DEADLINE"))
+	if err != nil || d <= 0 {
+		return 2 * time.Minute
+	}
+	return d
+}
+
+// parked reports whether a goroutine that runs name waits on a channel
+// receive. name is the full name of a function as the runtime prints
+// it, with its import path, so the same name in another package is
+// another function. A goroutine runs name when a frame of its own stack
+// is that function. The "created by" trailer names the parent, so a
+// child that name started never counts for it, and a function whose
+// name only begins with name is another function.
+func parked(name string, buf *[]byte) bool {
+	for {
+		n := runtime.Stack(*buf, true)
+		if n < len(*buf) {
+			for record := range strings.SplitSeq(string((*buf)[:n]), "\n\n") {
+				status, funcs, ok := parseRecord(record)
+				if ok && strings.HasPrefix(status, "chan receive") && slices.Contains(funcs, name) {
+					return true
+				}
+			}
+			return false
+		}
+		*buf = make([]byte, len(*buf)*2)
+	}
+}
+
+// parseRecord reads one goroutine of a runtime.Stack dump: the header
+// "goroutine <id> ... [<status>, ...]:", then two lines for each frame,
+// the function with its arguments and then a tab and its file, then the
+// "created by" trailer and, with tracebackancestors, the frames of the
+// ancestors. Neither of the last two belongs to this goroutine. Of a
+// stack of more than 100 frames the runtime prints the innermost and
+// the outermost 50, with the line "...<n> frames elided..." between
+// them; the frames it elides are not in funcs. ok is false for a record
+// of another shape.
+func parseRecord(record string) (status string, funcs []string, ok bool) {
+	header, frames, _ := strings.Cut(record, "\n")
+	if !strings.HasPrefix(header, "goroutine ") {
+		return "", nil, false
+	}
+	_, inner, opened := strings.Cut(header, " [")
+	inner, _, closed := strings.Cut(inner, "]")
+	if !opened || !closed {
+		return "", nil, false
+	}
+	status, _, _ = strings.Cut(inner, ",")
+	lines := strings.Split(strings.TrimSuffix(frames, "\n"), "\n")
+	for i := 0; i < len(lines) && lines[i] != ""; i++ {
+		line := lines[i]
+		if strings.HasPrefix(line, "created by ") || strings.HasPrefix(line, "[originating from goroutine ") {
+			break
+		}
+		if middle, elided := strings.CutPrefix(line, "..."); elided {
+			count, elided := strings.CutSuffix(middle, " frames elided...")
+			if _, err := strconv.Atoi(count); !elided || err != nil {
+				return "", nil, false
+			}
+			continue
+		}
+		fn, _, call := strings.CutLast(line, "(")
+		if !call || i+1 == len(lines) || !strings.HasPrefix(lines[i+1], "\t") {
+			return "", nil, false
+		}
+		funcs = append(funcs, fn)
+		i++
+	}
+	return status, funcs, true
+}
+
+// progress reads the "<pid> <run> <started> <done>" line the monitor
+// writes. ok is false for a missing file, a torn line, a line of another
+// process, or a line of another run: the harness gives each run its own
+// token, so a line that an earlier run left never counts, even when
+// that run had the PID of this process.
+func progress(path, run string) (started, done uint64, ok bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, 0, false
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) != 4 || fields[0] != strconv.Itoa(os.Getpid()) || fields[1] != run {
+		return 0, 0, false
+	}
+	s, err := strconv.ParseUint(fields[2], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	d, err := strconv.ParseUint(fields[3], 10, 64)
+	if err != nil {
+		return 0, 0, false
+	}
+	return s, d, true
+}
+-- feeds/barrier/barrier_test.go --
+package barrier
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// spawn starts a goroutine that sleeps and that starts a child, which
+// waits on a receive of release.
+func spawn(release chan int) {
+	go func() {
+		go func() {
+			<-release
+		}()
+		time.Sleep(time.Hour)
+	}()
+}
+
+func TestParkedCountsOnlyTheGoroutineThatRunsTheFunction(t *testing.T) {
+	release := make(chan int)
+	defer close(release)
+	spawn(release)
+	buf := make([]byte, 64<<10)
+	for deadline := time.Now().Add(time.Minute); !parked("example.com/feeds/barrier.spawn.func1.1", &buf); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the child of barrier.spawn.func1 never parked on its receive")
+		}
+	}
+	if parked("example.com/feeds/barrier.spawn.func1", &buf) {
+		t.Fatal("barrier.spawn.func1 sleeps, yet the parked child that it started counted for it")
+	}
+	if parked("barrier.spawn.func1.1", &buf) {
+		t.Fatal("barrier.spawn.func1.1 counted without its import path, so a function of that name in any package named barrier would count")
+	}
+}
+
+// spawnDeep starts a goroutine that calls deep, which recurses depth
+// frames and then waits on a receive of release.
+func spawnDeep(depth int, release chan int) {
+	go func() {
+		deep(depth, release)
+	}()
+}
+
+func deep(depth int, release chan int) {
+	if depth > 0 {
+		deep(depth-1, release)
+		return
+	}
+	<-release
+}
+
+// TestParkedReadsTheOuterFramesOfADeepStack parks a goroutine 150
+// frames deep, which the runtime prints with its middle frames elided.
+// The function that the goroutine runs is its outermost frame, after
+// the elision line. The test waits for the park by the plain text of
+// the dump, with no parser, and only then asks parked.
+func TestParkedReadsTheOuterFramesOfADeepStack(t *testing.T) {
+	release := make(chan int)
+	defer close(release)
+	spawnDeep(150, release)
+	dump := make([]byte, 1<<20)
+	var record string
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		record = deepRecord(dump)
+		if header, _, _ := strings.Cut(record, "\n"); strings.Contains(header, " [chan receive") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the deep goroutine never parked on its receive; its record:\n%s", record)
+		}
+	}
+	if !strings.Contains(record, " frames elided...\n") {
+		t.Fatalf("the runtime printed every frame of the deep goroutine, so this test reads no elision line:\n%s", record)
+	}
+	buf := make([]byte, 64<<10)
+	if !parked("example.com/feeds/barrier.spawnDeep.func1", &buf) {
+		t.Fatal("barrier.spawnDeep.func1 is parked on its receive 150 frames deep, yet it did not count")
+	}
+}
+
+// deepRecord returns the record of the goroutine that spawnDeep started,
+// found by its outermost function, or "" while it has none.
+func deepRecord(buf []byte) string {
+	n := runtime.Stack(buf, true)
+	for record := range strings.SplitSeq(string(buf[:n]), "\n\n") {
+		if strings.Contains(record, "\nexample.com/feeds/barrier.spawnDeep.func1(") {
+			return record
+		}
+	}
+	return ""
+}
+
+// TestAwaitScansCountsOnlyALineOfThisProcessAndRun plants each line in
+// the progress file before AwaitScans reads it, with no monitor in this
+// test binary: only the line with this PID and this run's token may let
+// it return; every other line, a stale one of an earlier run with this
+// PID included, must leave it to its deadline.
+func TestAwaitScansCountsOnlyALineOfThisProcessAndRun(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "progress")
+	t.Setenv("LOGOSCONC_TESTPROGRESS", path)
+	t.Setenv("LOGOSCONC_TESTRUN", "this-run")
+	t.Setenv("LOGOSCONC_BARRIER_DEADLINE", "200ms")
+	pid := os.Getpid()
+	for _, tc := range []struct {
+		line   string
+		counts bool
+	}{
+		{fmt.Sprintf("%d this-run 7 7\n", pid), true},
+		{fmt.Sprintf("%d earlier-run 7 7\n", pid), false},
+		{fmt.Sprintf("%d 7 7\n", pid), false},
+		{fmt.Sprintf("%d this-run 7 7\n", pid+1), false},
+		{fmt.Sprintf("%d this-run 0 0\n", pid), false},
+	} {
+		if err := os.WriteFile(path, []byte(tc.line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		failure := awaitScans(1)
+		if counts := failure == nil; counts != tc.counts {
+			t.Errorf("line %q: counted %v, want %v (panic: %v)", tc.line, counts, tc.counts, failure)
+		}
+		if failure != nil && !strings.Contains(fmt.Sprint(failure), "barrier: timed out waiting for 1 monitor checks") {
+			t.Errorf("line %q: panic %v, want the deadline", tc.line, failure)
+		}
+	}
+}
+
+// awaitScans returns what AwaitScans(n) panicked with, or nil when it
+// returned.
+func awaitScans(n int) (failure any) {
+	defer func() { failure = recover() }()
+	AwaitScans(n)
+	return nil
+}
 -- feeds/legacy/feed.go --
 package legacy
 
@@ -74,12 +512,13 @@ package legacy
 
 import (
 	"testing"
-	"time"
+
+	"example.com/feeds/barrier"
 )
 
 func TestSubscribe(t *testing.T) {
 	Subscribe()
-	time.Sleep(300 * time.Millisecond)
+	barrier.Await("example.com/feeds/legacy.Subscribe.func1", 1)
 }
 -- feeds/tidy/feed.go --
 package tidy
@@ -91,6 +530,44 @@ func Subscribe() (stop func()) {
 	}()
 	return func() { close(updates) }
 }
+-- feeds/slow/feed.go --
+package slow
+
+import "time"
+
+func Subscribe() {
+	updates := make(chan int)
+	go func() {
+		time.Sleep(2 * time.Second)
+		<-updates
+	}()
+}
+-- feeds/late/late.go --
+package late
+
+// Plant starts a goroutine that waits on a channel nothing reaches, so
+// no goroutine that can run reaches what it waits for. The caller waits
+// for the park and its post-schedule check through the progress
+// barrier, never a fixed sleep.
+func Plant() {
+	go func() {
+		ch := make(chan int)
+		<-ch
+	}()
+}
+-- feeds/again/again.go --
+package again
+
+// Run starts a goroutine that waits on wake, which the caller still
+// holds, so the wait is no leak. Once wake closes, the goroutine
+// waits on a channel that nothing reaches.
+func Run(wake chan int) {
+	go func() {
+		<-wake
+		lost := make(chan int)
+		<-lost
+	}()
+}
 -- feeds/gate/gate.go --
 package gate
 
@@ -99,19 +576,146 @@ var open = make(chan int)
 func Pass() {
 	<-open
 }
--- app/leaks/main.lgo --
+-- feeds/never/never.go --
+package never
+
+import "time"
+
+// Run starts a goroutine that sleeps and never waits on a channel
+// receive, so the barrier's park check can never see it parked.
+func Run() {
+	go func() {
+		time.Sleep(time.Hour)
+	}()
+}
+-- app/idle/main.lgo --
 package main
 
 import (
 	"fmt"
 	"time"
+)
 
+func main() {
+	time.Sleep(500 * time.Millisecond)
+	fmt.Println("idle")
+}
+-- app/late/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/barrier"
+	"example.com/feeds/late"
+)
+
+func main() {
+	// The leak must not exist before the watch has finished its timed
+	// schedule: six completed checks prove that, whatever the load.
+	barrier.AwaitScans(6)
+	late.Plant()
+	// One completed check after the park proves the post-schedule path
+	// found the leak; the barrier drives collections while it waits.
+	barrier.Await("example.com/feeds/late.Plant.func1", 1)
+	fmt.Println("late")
+}
+-- app/again/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/again"
+	"example.com/feeds/barrier"
+)
+
+func main() {
+	// Both parks come after the timed schedule. The first gets a check
+	// that finds nothing, since this function still holds wake; the
+	// second needs a check that the watch armed after that one.
+	barrier.AwaitScans(6)
+	wake := make(chan int)
+	again.Run(wake)
+	barrier.Await("example.com/feeds/again.Run.func1", 1)
+	close(wake)
+	barrier.Await("example.com/feeds/again.Run.func1", 1)
+	fmt.Println("again")
+}
+-- app/never/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/barrier"
+	"example.com/feeds/never"
+)
+
+func main() {
+	never.Run()
+	barrier.Await("example.com/feeds/never.Run.func1", 1)
+	fmt.Println("done")
+}
+-- app/noprog/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/barrier"
+)
+
+func main() {
+	// A plain build has no monitor, so no progress ever arrives. This
+	// probe waits on no parked goroutine: it fails only when the monitor
+	// is missing, never when a child is slow to park.
+	barrier.AwaitScans(1)
+	fmt.Println("done")
+}
+-- app/badprog/main.lgo --
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	// The monitor publishes its first check long before this sleep ends;
+	// with an unwritable progress file that publication fails the run.
+	// The sleep is a cap only: the verdict never depends on its length.
+	time.Sleep(60 * time.Second)
+	fmt.Println("done")
+}
+-- app/slow/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/barrier"
+	"example.com/feeds/slow"
+)
+
+func main() {
+	slow.Subscribe()
+	barrier.Await("example.com/feeds/slow.Subscribe.func1", 1)
+	fmt.Println("served")
+}
+-- app/leaks/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/feeds/barrier"
 	"example.com/feeds/legacy"
 )
 
 func serve() {
 	legacy.Subscribe()
-	time.Sleep(800 * time.Millisecond)
+	barrier.Await("example.com/feeds/legacy.Subscribe.func1", 2)
 }
 
 func main() {
@@ -131,14 +735,14 @@ package main
 
 import (
 	"fmt"
-	"time"
 
+	"example.com/feeds/barrier"
 	"example.com/feeds/tidy"
 )
 
 func main() {
 	stop := tidy.Subscribe()
-	time.Sleep(800 * time.Millisecond)
+	barrier.Await("example.com/feeds/tidy.Subscribe.func1", 1)
 	stop()
 	fmt.Println("served")
 }
