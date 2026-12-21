@@ -62,6 +62,50 @@ func TestBinaryBulkWidth(t *testing.T) {
 	}
 }
 
+func TestBinaryBulkSliceAllocation(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	program := `package main
+import _logos_bunsafe "unsafe"
+
+const limit = (1 << 20) / 8
+
+func check(count, short int) {
+	src := make([]byte, count*8-short)
+	for i := range src { src[i] = byte(i+1) }
+	var dst []uint64
+	var off int
+	initialCap := -1
+	ok := func(_logos_src []byte, _logos_n uint64, _logos_v *[]uint64, _logos_off *int) bool {
+		copy := func(d, s []byte) int {
+			if initialCap < 0 { initialCap = cap(dst) }
+			return copy(d, s)
+		}
+		` + bulkSliceDecode("[]uint64", 8, "return false") + `
+		return true
+	}(src, uint64(count), &dst, &off)
+	if initialCap < 0 || initialCap > limit { panic("initial allocation exceeds 1 MiB") }
+	if ok != (short == 0) || off != len(src)/8*8 || len(dst) != off/8 { panic("wrong progress") }
+	for i, b := range _logos_bunsafe.Slice((*byte)(_logos_bunsafe.Pointer(&dst[0])), off) {
+		if b != src[i] { panic("wrong payload") }
+	}
+}
+
+func main() {
+	for _, count := range []int{limit-1, limit, limit+1, 2*limit+1} {
+		check(count, 0)
+		check(count, 1)
+	}
+}`
+	path := filepath.Join(t.TempDir(), "main.go")
+	if err := os.WriteFile(path, []byte(program), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := testenv.Command(t, testenv.GoToolPath(t), "run", path)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bulk decode: %v\n%s", err, out)
+	}
+}
+
 func TestBinaryBulkEjectedWire(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	dir := filepath.Join(testenv.GOROOT(t), "test", "logos", "run")
