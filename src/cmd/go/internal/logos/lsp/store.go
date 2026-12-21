@@ -121,18 +121,25 @@ func diskEqual(path string, data []byte) bool {
 	return err == nil && bytes.Equal(disk, data)
 }
 
-func (s *store) touchLocked(path string) {
-	dir := filepath.Dir(path)
-	if s.units[dir] == nil {
-		s.units[dir] = &unit{dir: dir}
-	}
+func (s *store) dirtyDirLocked(dir string) bool {
+	matched := false
 	for _, u := range s.units {
 		if u.dir == dir || u.dirs[dir] {
 			u.dirty = true
 			u.gen++
 			u.hintsOK = false
+			matched = true
 		}
 	}
+	return matched
+}
+
+func (s *store) touchLocked(path string) {
+	dir := filepath.Dir(path)
+	if s.units[dir] == nil {
+		s.units[dir] = &unit{dir: dir}
+	}
+	s.dirtyDirLocked(dir)
 }
 
 func (s *store) dropUnitLocked(dir string) {
@@ -146,7 +153,10 @@ func (s *store) dropUnitLocked(dir string) {
 
 // reviveVirtualLocked touches the unit for a Logos document whose
 // virtual path matches virt, reporting whether such a document exists.
-// Caller must hold s.mu.
+// If no open document matches, it falls back to dirtying the dir of
+// virt, so a never-opened disk sibling lowered by an existing unit is
+// restored on the next request without creating a unit for an
+// unobserved outside package. Caller must hold s.mu.
 func (s *store) reviveVirtualLocked(virt string) bool {
 	for path := range s.docs {
 		if isLogosPath(path) && virtualPath(path) == virt {
@@ -160,7 +170,7 @@ func (s *store) reviveVirtualLocked(virt string) bool {
 			return true
 		}
 	}
-	return false
+	return s.dirtyDirLocked(filepath.Dir(virt))
 }
 
 func (s *store) unitFor(path string) *unit {
