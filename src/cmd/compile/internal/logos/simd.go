@@ -94,9 +94,6 @@ func (fl *fileLower) simdShapeOf(at *types2.Array, typ types2.Type) *simdShape {
 	if !ok {
 		return nil
 	}
-	if fl.ct != nil && simdWordKind(b.Kind()) {
-		lane.width = types2.SizesFor("gc", buildcfg.GOARCH).Sizeof(b)
-	}
 	n := at.Len()
 	if n < 1 || n&(n-1) != 0 || n > 64/lane.width {
 		return nil

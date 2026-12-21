@@ -23,12 +23,6 @@ import (
 // line may set (the key is unregistered, so the build rejects it).
 const h2extendedConnectMethod = "EnableHTTP2ExtendedConnect"
 
-// h2SupportImport is the local name and path the rewrite uses for the
-// ejected support module. The support package owns the os, strings and
-// GODEBUG parsing privately, so rewritten call sites stay correct when
-// the file aliases os or strings or declares those names itself.
-const h2SupportImport = `ejectedhttp "github.com/gosuda/loGos/rt/logos/net/http"`
-
 // h2ExtendedConnectEdits rewrites direct EnableHTTP2ExtendedConnect calls to
 // a call into the ejected support module, which fails fast unless the stock
 // process-global GODEBUG=http2xconnect=1 was in effect at process startup.
@@ -248,9 +242,6 @@ func h2ExtendedConnectEdits(fset *token.FileSet, data []byte, f *ast.File, extra
 // name. The default alias keeps the historical spelling; a fresh alias
 // from h2SupportLocal carries the same path.
 func h2SupportImportFor(local string) string {
-	if local == "ejectedhttp" {
-		return h2SupportImport
-	}
 	return local + " " + strconv.Quote(rtModulePath+"/logos/net/http")
 }
 
