@@ -97,6 +97,22 @@ func WorkspaceMemberRoot(workDir, path string) (string, error) {
 	return candidate, nil
 }
 
+// RedirectedRoot reports the physical root of path, relative to workDir, and
+// whether a symlink makes path denote a directory other than its lexical
+// clean. When redirected is false callers keep their own spelling. A missing
+// leaf is not an error here; every other resolution failure is.
+func RedirectedRoot(workDir, path string) (root string, redirected bool, err error) {
+	root, err = WorkspaceMemberRoot(workDir, path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return root, false, err
+	}
+	lexical := filepath.Clean(filepath.FromSlash(path))
+	if !filepath.IsAbs(lexical) {
+		lexical = filepath.Join(workDir, lexical)
+	}
+	return root, root != lexical, nil
+}
+
 // Only components after the last ".." may be missing: cleaning a ".." past
 // a missing directory would select a lexical sibling the kernel never reaches.
 func missingLeafRoot(path string, notExist error) (string, error) {

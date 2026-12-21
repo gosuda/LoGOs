@@ -15,6 +15,37 @@ stdout '^example.com/virtual$'
 ! exists ../virtual
 cd ../caller
 
+# Without a symlink, parent-relative arguments keep their spelling.
+# An explicitly named root called vendor is still scanned, its vendor
+# descendants are not, and live members survive the rescan.
+cd ../vroot/vendor/a
+logos work use -r ..
+grep '\./a$' ../go.work
+grep '\./b$' ../go.work
+! grep 'vendor/c' ../go.work
+
+# A parent wildcard names the root explicitly even inside a hidden module,
+# and mixed separators are normalized before the directory is resolved.
+env GOWORK=off
+cd ../../../.project/sub
+logos list ../...
+stdout '^example.com/project$'
+stdout '^example.com/project/sub$'
+logos list '..\lib\sub'
+stdout '^example.com/project/lib/sub$'
+env GOWORK=
+
+# GOPATH mode loads ../pkg outside GOPATH as a local directory.
+cd ../..
+mkdir $WORK/gpoff/pkg $WORK/gpoff/cmd
+cp gpoff.src $WORK/gpoff/pkg/p.go
+cd $WORK/gpoff/cmd
+env GO111MODULE=off
+logos list ../pkg
+stdout 'gpoff/pkg$'
+env GO111MODULE=
+cd $WORK/gopath/src/caller
+
 # Plain Go cleans link/.. lexically. LoGOs must compile the physical member
 # whose settings it reads, even when both modules declare the same path.
 [!symlink] stop
@@ -107,6 +138,35 @@ cp cleanup.work go.work
 [!GOOS:windows] stderr 'resolving directory'
 [!GOOS:windows] ! stderr 'missing directory'
 
+-- vroot/vendor/go.work --
+go 1.23
+
+use ./a
+use ./b
+-- vroot/vendor/a/go.mod --
+module example.com/va
+
+go 1.23
+-- vroot/vendor/b/go.mod --
+module example.com/vb
+
+go 1.23
+-- vroot/vendor/vendor/c/go.mod --
+module example.com/vc
+
+go 1.23
+-- .project/go.mod --
+module example.com/project
+
+go 1.23
+-- .project/project.go --
+package project
+-- .project/sub/sub.go --
+package sub
+-- .project/lib/sub/lib.go --
+package sub
+-- gpoff.src --
+package pkg
 -- member.mod --
 module example.com/member
 

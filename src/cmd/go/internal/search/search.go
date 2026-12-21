@@ -11,7 +11,6 @@ import (
 	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/str"
 	"cmd/internal/pkgpattern"
-	"errors"
 	"fmt"
 	"go/build"
 	"io/fs"
@@ -502,37 +501,41 @@ func CleanPatterns(patterns []string) []string {
 			v = a[i:]
 		}
 
-		if cfg.Logos && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && hasDotDotElem(p) {
+		// Arguments may be either file paths or import paths.
+		// As a courtesy to Windows developers, rewrite \ to /
+		// in arguments that look like import paths.
+		// Don't replace slashes in absolute paths.
+		if !filepath.IsAbs(p) {
+			p = strings.ReplaceAll(p, `\`, `/`)
+		}
+
+		// GOPATH mode accepts local directories only in their relative
+		// spelling, so only module mode follows a redirecting symlink.
+		if cfg.Logos && cfg.ModulesEnabled && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && hasDotDotElem(p) {
 			dir, suffix := p, ""
 			if prefix, _, wildcard := strings.Cut(p, "..."); wildcard {
 				dir, _ = filepath.Split(prefix)
 				suffix = p[len(dir):]
 			}
-			root, err := settings.WorkspaceMemberRoot(base.Cwd(), dir)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			root, redirected, err := settings.RedirectedRoot(base.Cwd(), dir)
+			if err != nil {
 				base.Fatalf("go: resolving directory %s: %v", dir, err)
 			}
-			p = filepath.Join(root, suffix)
+			if redirected {
+				p = filepath.Join(root, suffix)
+			}
 		}
 
-		// Arguments may be either file paths or import paths.
-		// As a courtesy to Windows developers, rewrite \ to /
-		// in arguments that look like import paths.
-		// Don't replace slashes in absolute paths.
 		if filepath.IsAbs(p) {
 			p = filepath.Clean(p)
-		} else {
-			p = strings.ReplaceAll(p, `\`, `/`)
-
+		} else if strings.HasPrefix(p, "./") {
 			// Put argument in canonical form, but preserve leading ./.
-			if strings.HasPrefix(p, "./") {
-				p = "./" + path.Clean(p)
-				if p == "./." {
-					p = "."
-				}
-			} else {
-				p = path.Clean(p)
+			p = "./" + path.Clean(p)
+			if p == "./." {
+				p = "."
 			}
+		} else {
+			p = path.Clean(p)
 		}
 
 		out = append(out, p+v)

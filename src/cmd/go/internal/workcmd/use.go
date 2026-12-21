@@ -142,18 +142,20 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	for _, useDir := range args {
 		walkDir := useDir
 		if cfg.Logos && filepath.Separator != '\\' && strings.Contains(useDir, "..") {
-			root, err := settings.WorkspaceMemberRoot(base.Cwd(), useDir)
-			if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			root, redirected, err := settings.RedirectedRoot(base.Cwd(), useDir)
+			if err != nil {
 				sw.Error(err)
 				continue
 			}
-			walkDir = root
-			if filepath.IsAbs(useDir) {
-				useDir = root
-			} else if rel, err := filepath.Rel(base.Cwd(), root); err == nil {
-				useDir = rel
-			} else {
-				useDir = root
+			if redirected {
+				walkDir = root
+				if filepath.IsAbs(useDir) {
+					useDir = root
+				} else if rel, err := filepath.Rel(base.Cwd(), root); err == nil {
+					useDir = rel
+				} else {
+					useDir = root
+				}
 			}
 		}
 		absArg, _ := pathRel(workDir, useDir)
@@ -180,7 +182,8 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		// If the root itself is a symlink to a directory,
 		// we want to follow it (see https://go.dev/issue/50807).
 		// Add a trailing separator to force that to happen.
-		walkErr := fsys.WalkDir(str.WithFilePathSeparator(walkDir), func(path string, d fs.DirEntry, err error) error {
+		walkRoot := str.WithFilePathSeparator(walkDir)
+		walkErr := fsys.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -193,7 +196,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 				}
 				return nil
 			}
-			if d.Name() == "vendor" {
+			if path != walkRoot && d.Name() == "vendor" {
 				return filepath.SkipDir
 			}
 			if walkDir != useDir {
