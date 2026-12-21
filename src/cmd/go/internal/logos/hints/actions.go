@@ -8,8 +8,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"go/scanner"
-	"go/token"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -54,10 +52,12 @@ func DecodeDiagnostic(line []byte) (Diagnostic, error) {
 // CodeActions offers each compiler candidate as a quick fix for review.
 func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 	idx := newLineIndex(src)
-	boundary := remapBoundary(src)
-	if boundary == 0 {
-		boundary = len(idx.starts) + 1
+	hasDirective := bytes.Contains(src, []byte("line "))
+	if hasDirective {
+		src = maskInterpolationText(src)
 	}
+	var boundaryFile string
+	var boundary int
 	var actions []CodeAction
 	for _, d := range diags {
 		span, ok := idx.spanRange(d.Span)
@@ -66,6 +66,13 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		}
 		if len(d.AutofixCandidates) == 0 || d.File == "" {
 			continue
+		}
+		if d.File != boundaryFile {
+			boundaryFile = d.File
+			boundary = len(idx.starts) + 1
+			if hasDirective {
+				boundary = remapBoundary(src, d.File, boundary)
+			}
 		}
 		if d.Span.StartLine >= boundary || d.Span.EndLine >= boundary {
 			continue
@@ -113,34 +120,4 @@ func lspDiagnostic(d Diagnostic, span Range) LSPDiagnostic {
 		severity = 2
 	}
 	return LSPDiagnostic{Range: span, Severity: severity, Code: d.RuleID, Source: "logos", Message: d.Message}
-}
-
-func remapBoundary(src []byte) int {
-	if !bytes.Contains(src, []byte("line ")) {
-		return 0
-	}
-	fset := token.NewFileSet()
-	file := fset.AddFile("", -1, len(src))
-	var sc scanner.Scanner
-	sc.Init(file, src, nil, 0)
-	boundary := 0
-	for {
-		pos, tok, _ := sc.Scan()
-		if tok == token.EOF {
-			break
-		}
-		phys := file.PositionFor(pos, false)
-		adj := file.PositionFor(pos, true)
-		if phys == adj {
-			continue
-		}
-		b := phys.Line
-		if adj.Line < b {
-			b = adj.Line
-		}
-		if boundary == 0 || b < boundary {
-			boundary = b
-		}
-	}
-	return boundary
 }
