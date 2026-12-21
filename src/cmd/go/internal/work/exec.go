@@ -307,7 +307,9 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
 	fmt.Fprintf(h, "import %q\n", p.ImportPath)
 	fmt.Fprintf(h, "omitdebug %v standard %v local %v prefix %q\n", p.Internal.OmitDebug, p.Standard, p.Internal.Local, p.Internal.LocalPrefix)
-	if cfg.BuildTrimpath && !invariant {
+	if invariant {
+		fmt.Fprintln(h, "trimpath-goroot-canonical")
+	} else if cfg.BuildTrimpath {
 		fmt.Fprintln(h, "trimpath")
 	}
 	if p.Internal.ForceLibrary {
