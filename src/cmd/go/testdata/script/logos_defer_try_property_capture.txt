@@ -1,0 +1,89 @@
+# A property read calls its getter before the next argument mutates the field.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+cp stdout $WORK/native.txt
+logos eject -o out
+exists out/main.go
+cd out
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+cmp stdout ../want.txt
+
+-- m/go.mod --
+module example.com/propertycapture
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type Window interface{ P int }
+type box struct : Window { value int }
+
+func (b *box) P() int {
+	fmt.Println("get", b.value)
+	return b.value
+}
+
+func (b *box) SetP(v int) { b.value = v }
+
+var current = &box{value: 7}
+
+func bump() int {
+	current.value++
+	fmt.Println("bump", current.value)
+	return current.value
+}
+
+func cleanup(before, after int) (int, error) {
+	fmt.Println("cleanup", before, after)
+	return 42, fmt.Errorf("closed")
+}
+
+func ordinary(w Window) error {
+	_, err := cleanup(w.P, bump())
+	return err
+}
+
+func checked(w Window) (err error) {
+	defer cleanup(w.P, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func compound(w Window) (err error) {
+	stable := &box{value: 5}
+	defer cleanup(w.P + stable.value, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func main() {
+	fmt.Println("ordinary", ordinary(current))
+	current.value = 7
+	fmt.Println("checked", checked(current))
+	current.value = 7
+	fmt.Println("compound", compound(current))
+}
+
+-- m/want.txt --
+get 7
+bump 8
+cleanup 7 8
+ordinary closed
+get 7
+bump 8
+body 8
+cleanup 7 8
+checked closed
+get 7
+bump 8
+body 8
+cleanup 12 8
+compound closed

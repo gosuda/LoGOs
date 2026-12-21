@@ -41,6 +41,30 @@ func isLogosDeferTry(n *ir.GoDeferStmt) bool {
 	return logosfile.Is(base.Ctxt.OutermostPos(n.Pos()).RelFilename())
 }
 
+func markTupleDeferTry(n *ir.GoDeferStmt, call *ir.CallExpr) {
+	clo, ok := call.Fun.(*ir.ClosureExpr)
+	if !ok || clo.Func.Wrapper() || n.DeferAt != nil {
+		return
+	}
+	marked := false
+	var result *ir.Name
+	for _, cv := range clo.Func.ClosureVars {
+		name := cv.Canonical()
+		if name.Class == ir.PAUTO && name.Curfn == ir.CurFunc && name.Sym() != nil && name.Sym().Name == "·logosCheckedTuple" {
+			marked = true
+		}
+		if name.Class == ir.PPARAMOUT && name.Curfn == ir.CurFunc && name.Type() == types.ErrorType {
+			if result != nil {
+				return
+			}
+			result = name
+		}
+	}
+	if marked {
+		n.DeferTry = result
+	}
+}
+
 func normalizeDeferTryCall(n *ir.GoDeferStmt, outer ir.Node, init *ir.Nodes) bool {
 	init.Append(ir.TakeInit(outer)...)
 	ocall, ok := outer.(*ir.CallExpr)

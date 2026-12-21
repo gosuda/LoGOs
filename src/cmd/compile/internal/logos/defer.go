@@ -430,7 +430,7 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 			kind[j] = pieceAlone
 			continue
 		}
-		if fc.groupHasCall(piece.expr) || fc.groupHasRecv(piece.expr) {
+		if fc.groupHasCall(piece.expr) || fc.groupHasRecv(piece.expr) || fc.groupHasGetter(piece.expr) {
 			kind[j] = pieceCall
 			continue
 		}
@@ -625,10 +625,20 @@ func fixedLayout(t types2.Type) bool {
 	return true
 }
 
-// groupHasRecv reports whether e contains a channel receive outside a
-// nested function literal. Receives block and observe channel state, so
-// a deferred operand holding one keeps its position among the ordered
-// captures instead of moving to the plain reads at the end.
+func (fc *funcLower) groupHasGetter(e syntax.Expr) bool {
+	found := false
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if _, literal := n.(*syntax.FuncLit); literal || found {
+			return false
+		}
+		if sel, ok := n.(*syntax.SelectorExpr); ok {
+			_, _, _, found = fc.fl.propSelOf(sel)
+		}
+		return !found
+	})
+	return found
+}
+
 func (fc *funcLower) groupHasRecv(e syntax.Expr) bool {
 	found := false
 	syntax.Inspect(e, func(n syntax.Node) bool {
@@ -788,6 +798,23 @@ func valList(piece capturePiece, tw *twin) []syntax.Expr {
 	return []syntax.Expr{tw.mark(piece.expr.Pos(), text)}
 }
 
+func closureDefer(pos syntax.Pos, body []syntax.Stmt) syntax.Stmt {
+	return deferOf(pos, callOf(pos, deferClosure(pos, body), nil))
+}
+
+// The unspellable, zero-sized capture identifies a checked tuple wrapper
+// in unified IR before its body is available to typecheck.
+func checkedTupleDefer(pos syntax.Pos, body []syntax.Stmt) syntax.Stmt {
+	if base.LogosEject != "" {
+		return closureDefer(pos, body)
+	}
+	const marker = "·logosCheckedTuple"
+	decl := typedVarDecl(pos, nameOf(pos, marker), at(&syntax.StructType{}, pos))
+	use := assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{nameOf(pos, marker)})
+	deferred := closureDefer(pos, append([]syntax.Stmt{use}, body...))
+	return blockOf(pos, []syntax.Stmt{decl, deferred})
+}
+
 func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *syntax.CallExpr) []syntax.Stmt {
 	fl := fc.fl
 	fc.fl.needRT = true
@@ -804,21 +831,20 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	n := fc.callResults(call)
 	native, textStmts, tw := fc.checkPair(plan, cpos, n)
 	// Capture operands now, but run the checked call only at function exit.
-	delayed := func(stmts []syntax.Stmt) []syntax.Stmt {
+	delayed := func(stmts []syntax.Stmt, wrap func(syntax.Pos, []syntax.Stmt) syntax.Stmt) []syntax.Stmt {
 		last := len(stmts) - 1
-		closure := deferClosure(cpos, []syntax.Stmt{stmts[last]})
-		stmts[last] = deferOf(cpos, callOf(cpos, closure, nil))
+		stmts[last] = wrap(cpos, []syntax.Stmt{stmts[last]})
 		if plan.isMethod && plan.recv.nilCheck {
 			stmts = spliceRecvCheck(stmts, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
 		}
 		return stmts
 	}
-	headT := delayed(textStmts)
+	headT := delayed(textStmts, closureDefer)
 	var headN []syntax.Stmt
 	if n == 0 {
 		headN = []syntax.Stmt{deferOf(cpos, callOf(cpos, rtSel(cpos, "DeferTry"), []syntax.Expr{addrOf(cpos, nameOf(cpos, fc.errName)), call}))}
 	} else {
-		headN = delayed(native)
+		headN = delayed(native, checkedTupleDefer)
 	}
 	fc.spliceCall(stmtOff, spanEnd, plan, scoped(cpos, headT), tw)
 	return scoped(cpos, headN)
@@ -838,14 +864,40 @@ func (fc *funcLower) optBindAfterArgs(w optDeferGoWork) bool {
 	return !isPtrType(sig.Recv().Type()) && isPtrType(outer)
 }
 
+func (fc *funcLower) captureGuardedMethod(g *optCallGuard, w optDeferGoWork) syntax.Expr {
+	sel, ok := g.fun.(*syntax.SelectorExpr)
+	if !ok || len(g.pre) != 0 || base.LogosEject != "" {
+		return nil
+	}
+	outer := optElemBase(w.ox.Elem)
+	obj, index, _ := types2.LookupFieldOrMethod(outer, true, fc.fl.pkg.tpkg, w.osel.Sel.Value)
+	fn, ok := obj.(*types2.Func)
+	if !ok || len(index) != 1 {
+		return nil
+	}
+	if _, iface := outer.Underlying().(*types2.Interface); iface {
+		return nil
+	}
+	return optReceiverValue(sel.X, outer, fn)
+}
+
 func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGoWork, pos syntax.Pos, whole span) []syntax.Stmt {
 	fl := fc.fl
 	g := fl.optGuard(call, w.osel, w.ox, w.lv)
+	n := fc.callResults(call)
+	var receiver syntax.Expr
+	if n > 0 {
+		receiver = fc.captureGuardedMethod(&g, w)
+	}
 	g.captureCallee(fl)
 	bindText := g.text
 	bindAfterArgs := fc.optBindAfterArgs(w)
 	g.splitTuple(fl, call, fl.moveOptReceiver, nil)
 	call.Fun = g.fun
+	if receiver != nil {
+		g.pre[0].(*syntax.AssignStmt).Rhs = receiver
+		call.Fun = selOf(w.osel.Pos(), g.fun, w.osel.Sel.Value)
+	}
 	define, recv, captured := w.bindReceiver(fl, func(r span, _ string) otext { return fl.lazyText(r) }, "")
 	pre, declarations := fc.captureOptArgs(call, g.argsBound)
 	g.pre = append(g.pre, pre...)
@@ -858,11 +910,10 @@ func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGo
 	prefix := leftoverComments(fl, whole, []span{recv, args})
 	tw := &twin{}
 	invoke := tw.mark(pos, cat(gen(g.callee), fl.lazyText(args)))
-	n := fc.callResults(call)
-	checked := func(expr syntax.Expr) syntax.Stmt {
+	checked := func(expr syntax.Expr) []syntax.Stmt {
 		err := "_logos_e"
 		check := errCheckInitOf(pos, blankNames(pos, n), expr, nameOf(pos, err), joinAssign(pos, fc.errName, err))
-		return deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{check}), nil))
+		return []syntax.Stmt{check}
 	}
 	head := cat(g.text, gen(declarations))
 	if bindAfterArgs && g.argsBound {
@@ -871,12 +922,12 @@ func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGo
 		head = cat(gen(declarations), bindText)
 	}
 	fl.addT(whole.start, whole.end, cat(prefix, gen("if "+w.lv+" := "), captured, gen("; "+g.test+" { "), head,
-		renderText([]syntax.Stmt{checked(invoke)}, tw.subs), gen(" }")))
+		renderText([]syntax.Stmt{closureDefer(pos, checked(invoke))}, tw.subs), gen(" }")))
 	var deferred syntax.Stmt
 	if n == 0 {
 		deferred = deferOf(pos, callOf(pos, rtSel(pos, "DeferTry"), []syntax.Expr{addrOf(pos, nameOf(pos, fc.errName)), call}))
 	} else {
-		deferred = checked(call)
+		deferred = checkedTupleDefer(pos, checked(call))
 	}
 	return []syntax.Stmt{ifOf(pos, define, g.cond, append(g.pre, deferred))}
 }
@@ -1043,6 +1094,9 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		}
 		if conditional {
 			return fc.guardedDefer(cpos, []syntax.Stmt{action}, body)
+		}
+		if tw == nil && slot == "" && w.isTry && fc.callResults(call) > 0 {
+			return append(body, checkedTupleDefer(cpos, []syntax.Stmt{action}))
 		}
 		closure := deferClosure(cpos, []syntax.Stmt{action})
 		if slot != "" {
@@ -1471,7 +1525,14 @@ func (w ctWalker) cleanupDeferSyntax(stmt syntax.Stmt, call *syntax.CallExpr, n 
 	pos := stmt.Pos()
 	rt := func(name string) syntax.Expr { return w.fl.ctPkgSelector(pos, rtImportPath, name) }
 	target := func() syntax.Expr { return addrOf(pos, nameOf(pos, w.errName)) }
-	pre := w.cleanupCapture(call, lower, d)
+	capture := w.cleanupCapture
+	if propagates && !conditional && n > 0 && base.LogosEject == "" {
+		try := syntax.Unparen(stmt.(*syntax.CallStmt).Call).(*syntax.TryExpr)
+		if _, optional := syntax.Unparen(syntax.Unparen(try.X).(*syntax.CallExpr).Fun).(*syntax.OptSelectExpr); optional {
+			capture = w.checkedTupleCapture
+		}
+	}
+	pre := capture(call, lower, d)
 	if propagates && !conditional && n == 0 && base.LogosEject == "" {
 		deferred := deferOf(pos, callOf(pos, rt("DeferTry"), []syntax.Expr{target(), call}))
 		deferred.DeferAt = stmt.(*syntax.CallStmt).DeferAt
@@ -1492,6 +1553,9 @@ func (w ctWalker) cleanupDeferSyntax(stmt syntax.Stmt, call *syntax.CallExpr, n 
 		guard := at(&syntax.Operation{Op: syntax.OrOr, X: aborted, Y: failed}, pos)
 		body = []syntax.Stmt{ifOf(pos, nil, guard, body)}
 	}
+	if propagates && !conditional && n > 0 && stmt.(*syntax.CallStmt).DeferAt == nil {
+		return append(pre, checkedTupleDefer(pos, body))
+	}
 	deferred := deferOf(pos, callOf(pos, deferClosure(pos, body), nil))
 	if s, ok := stmt.(*syntax.CallStmt); ok {
 		deferred.DeferAt = s.DeferAt
@@ -1503,6 +1567,27 @@ func (w ctWalker) deferredChainSyntax() chainSyntaxLower {
 	lower := w.chain()
 	lower.capture = true
 	return lower
+}
+
+func (w ctWalker) checkedTupleCapture(call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
+	sel, ok := call.Fun.(*syntax.SelectorExpr)
+	if !ok || d.promoted || w.fl.optDeferGoPend[call].argsBound || w.fl.ctChainCall(call) {
+		return w.cleanupCapture(call, lower, d)
+	}
+	s := w.fl.pkg.info.Selections[sel]
+	if s == nil || s.Kind() != types2.MethodVal || len(s.Index()) != 1 {
+		return w.cleanupCapture(call, lower, d)
+	}
+	fn := s.Obj().(*types2.Func)
+	if _, iface := s.Recv().Underlying().(*types2.Interface); iface || w.fl.directOptMethod(sel, fn) {
+		return w.cleanupCapture(call, lower, d)
+	}
+	signature := *call
+	recv, pre := lower(sel.X)
+	recv = optReceiverValue(recv, s.Recv(), fn)
+	pre = append(pre, w.funcLower.cleanupBind(&recv))
+	call.Fun = selOf(sel.Pos(), recv, sel.Sel.Value)
+	return w.captureCleanupArgs(call, &signature, pre)
 }
 
 func (w ctWalker) cleanupCapture(call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
