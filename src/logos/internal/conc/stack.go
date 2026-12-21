@@ -21,7 +21,11 @@ const maxStackDump = 8 << 20
 // toolchainSources is the directory prefix of the source files of the
 // toolchain, as this binary records them. It is empty when the binary
 // records no directory, as in a -trimpath build; the monitor then
-// uses the executable's recorded module or package path instead.
+// uses the executable's recorded module or package path instead. It
+// is set once at initialization and never reassigned. The background
+// leak goroutine reads the production classifier concurrently, so tests
+// must not replace it; they build an explicit sourceClassifier value
+// instead.
 var toolchainSources = func() string {
 	const self = "logos/internal/conc/stack.go"
 	_, file, _, _ := runtime.Caller(0)
@@ -33,25 +37,58 @@ var toolchainSources = func() string {
 }()
 
 type trimmedSources struct {
-	main   string
-	pkg    string
+	main, pkg string
+	// nested holds the file prefixes of nested dependencies in the
+	// form this binary records them, each ending in "/".
 	nested []string
 }
 
-var executableSources = sync.OnceValue(func() trimmedSources {
+// sourceClassifier decides whether a file in a stack trace was written
+// by the user. A sourceClassifier is immutable after construction, so
+// it can be shared safely; productionClassifier is the immutable
+// instance retained as the default.
+type sourceClassifier struct {
+	prefix  string
+	sources trimmedSources
+}
+
+func (c sourceClassifier) written(file string) bool {
+	if c.prefix != "" {
+		return !strings.HasPrefix(file, c.prefix)
+	}
+	return c.sources.owns(file)
+}
+
+var productionClassifier = sync.OnceValue(func() sourceClassifier {
 	info, _ := debug.ReadBuildInfo()
-	return sourcesOfBuildInfo(info)
+	return sourceClassifier{prefix: toolchainSources, sources: sourcesOfBuildInfo(info)}
 })
 
 func sourcesOfBuildInfo(info *debug.BuildInfo) trimmedSources {
 	s := trimmedSources{main: moduleOfBuildInfo(info)}
-	if s.main == "" && info != nil {
-		s.pkg = info.Path
+	if info != nil {
+		s.pkg = strings.TrimSuffix(info.Path, ".test")
 	}
 	if s.main != "" {
 		for _, dep := range info.Deps {
-			if strings.HasPrefix(dep.Path, s.main+"/") {
-				s.nested = append(s.nested, dep.Path)
+			if dep == nil {
+				continue
+			}
+			eff := dep
+			if dep.Replace != nil {
+				eff = dep.Replace
+			}
+			if strings.HasPrefix(dep.Path, s.main+"/") || strings.HasPrefix(eff.Path, s.main+"/") {
+				if len(eff.Version) >= 2 && eff.Version[0] == 'v' && '0' <= eff.Version[1] && eff.Version[1] <= '9' {
+					s.nested = append(s.nested, eff.Path+"@"+eff.Version+"/")
+				} else {
+					if dep.Path != "" {
+						s.nested = append(s.nested, dep.Path+"/")
+					}
+					if eff.Path != dep.Path && eff.Path != "" {
+						s.nested = append(s.nested, eff.Path+"/")
+					}
+				}
 			}
 		}
 	}
@@ -101,23 +138,22 @@ func (s trimmedSources) owns(file string) bool {
 	if !inModule(file, s.main) {
 		return false
 	}
-	for _, dep := range s.nested {
-		if inModule(file, dep) {
+	for _, prefix := range s.nested {
+		if strings.HasPrefix(file, prefix) {
 			return false
 		}
 	}
 	return true
 }
 
-// outsideToolchain reports whether the user wrote file. With a recorded
-// toolchainSources, it is a file outside that prefix. A trimmed build
-// records no such prefix, so a file counts only when it is under the
-// main module or, without module metadata, directly in the main package.
+// outsideToolchain reports whether the user wrote file. It uses the
+// immutable production classifier, retained as the default classifier.
+// With a recorded toolchainSources prefix, it is a file outside that
+// prefix. A trimmed build records no such prefix, so a file counts
+// only when it is under the main module or, without module metadata,
+// directly in the main package.
 func outsideToolchain(file string) bool {
-	if toolchainSources != "" {
-		return !strings.HasPrefix(file, toolchainSources)
-	}
-	return executableSources().owns(file)
+	return productionClassifier().written(file)
 }
 
 // goroutineStack is the text of one goroutine in a dump of the runtime.

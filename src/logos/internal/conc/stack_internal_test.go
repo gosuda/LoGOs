@@ -95,11 +95,16 @@ func leakWitnessModulePath(t *testing.T) string {
 	return ""
 }
 
-func leakWitnessToolchainSources(t *testing.T, value string) {
+func leakWitnessClassifier(t *testing.T, prefix string) sourceClassifier {
 	t.Helper()
-	saved := toolchainSources
-	toolchainSources = value
-	t.Cleanup(func() { toolchainSources = saved })
+	if prefix != "" {
+		return sourceClassifier{prefix: prefix}
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok || info == nil {
+		t.Fatal("the test binary records no build information; cannot construct its source classifier")
+	}
+	return sourceClassifier{sources: sourcesOfBuildInfo(info)}
 }
 
 func leakWitnessSitePC() uintptr {
@@ -108,7 +113,7 @@ func leakWitnessSitePC() uintptr {
 }
 
 func TestTrimpathOutsideToolchainAdmitsMainModuleFiles(t *testing.T) {
-	leakWitnessToolchainSources(t, "")
+	classifier := leakWitnessClassifier(t, "")
 	module := leakWitnessModulePath(t)
 	tests := []struct {
 		name string
@@ -124,14 +129,14 @@ func TestTrimpathOutsideToolchainAdmitsMainModuleFiles(t *testing.T) {
 		{"toolchain package file", "logos/rt/group.go", false},
 	}
 	for _, tt := range tests {
-		if outsideToolchain(tt.file) != tt.want {
-			t.Errorf("%s: outsideToolchain(%q) = %v, want %v: a -trimpath build records no source directory, but files in the main module still count as written by the user", tt.name, tt.file, !tt.want, tt.want)
+		if classifier.written(tt.file) != tt.want {
+			t.Errorf("%s: written(%q) = %v, want %v: a -trimpath build records no source directory, but files in the main module still count as written by the user", tt.name, tt.file, !tt.want, tt.want)
 		}
 	}
 }
 
 func TestTrimpathChildFindingAttributesMainModuleFrames(t *testing.T) {
-	leakWitnessToolchainSources(t, "")
+	classifier := leakWitnessClassifier(t, "")
 	sitePC := leakWitnessSitePC()
 	site := at(sitePC, "the group started this child here")
 	module := leakWitnessModulePath(t)
@@ -143,7 +148,7 @@ dep.example.com/lib.Block(...)
 main.worker(...)
 	` + module + `/main.go:22 +0x45
 `
-	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump)
+	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
 	if f.rule != "conc::group_child_stalled" {
 		t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
 	}
@@ -163,7 +168,7 @@ main.worker(...)
 }
 
 func TestTrimpathChildFindingWithoutAMainModuleFrameKeepsOnlyTheSpawnSite(t *testing.T) {
-	leakWitnessToolchainSources(t, "")
+	classifier := leakWitnessClassifier(t, "")
 	sitePC := leakWitnessSitePC()
 	site := at(sitePC, "the group started this child here")
 	module := leakWitnessModulePath(t)
@@ -175,7 +180,7 @@ dep.example.com/lib.Block(...)
 queue.Next(...)
 	` + module + `2/queue/queue.go:31 +0x45
 `
-	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump)
+	f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
 	if f.rule != "conc::group_child_stalled" {
 		t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
 	}
@@ -217,15 +222,15 @@ func TestLeakSitesClassifiesTrimmedAndRecordedFrames(t *testing.T) {
 	startFile, startLine := entry(pcs[3])
 
 	t.Run("trimmed", func(t *testing.T) {
-		leakWitnessToolchainSources(t, "")
-		sites, found := (leakWatch{written: outsideToolchain}).leakSites(stackText)
+		classifier := leakWitnessClassifier(t, "")
+		sites, found := (leakWatch{written: classifier.written}).leakSites(stackText)
 		if found || sites != (leakSites{}) {
 			t.Errorf("leakSites = %+v, %v; want no position: a -trimpath build records no source directory, so no frame is the user's", sites, found)
 		}
 	})
 	t.Run("recorded prefix", func(t *testing.T) {
-		leakWitnessToolchainSources(t, "/usr/lib/logos/src/")
-		sites, found := (leakWatch{written: outsideToolchain}).leakSites(stackText)
+		classifier := leakWitnessClassifier(t, "/usr/lib/logos/src/")
+		sites, found := (leakWatch{written: classifier.written}).leakSites(stackText)
 		if !found {
 			t.Fatalf("leakSites(%q) found no user frame", stackText)
 		}
@@ -319,7 +324,7 @@ func TestTrimmedSourceOwnership(t *testing.T) {
 	for file, want := range map[string]bool{
 		main + "@v1.2.3/cmd/main.go":     true,
 		main + "/plugin@v1.2.3/block.go": false,
-		main + "/plugin/block.go":        false,
+		main + "/plugin/block.go":        true,
 		main + "/plugins/block.go":       true,
 		main + "2@v1.2.3/main.go":        false,
 	} {
@@ -330,5 +335,43 @@ func TestTrimmedSourceOwnership(t *testing.T) {
 	pkg := sourcesOfBuildInfo(&debug.BuildInfo{Path: main})
 	if !pkg.owns(main+"/main.go") || pkg.owns(main+"/plugin/block.go") || pkg.owns(main+"2/main.go") || pkg.owns("runtime/proc.go") {
 		t.Error("without module metadata only files directly in the executable package should count")
+	}
+}
+
+func TestTrimmedVersionedNestedDependencyAcceptsBareLocalSubpackage(t *testing.T) {
+	const main = "example.com/jobs"
+	s := sourcesOfBuildInfo(&debug.BuildInfo{
+		Main: debug.Module{Path: main, Version: "(devel)"},
+		Deps: []*debug.Module{{Path: main + "/plugin", Version: "v1.2.3"}},
+	})
+	if !s.owns(main + "/plugin/local/block.go") {
+		t.Error("owns(example.com/jobs/plugin/local/block.go) = false, want true: a bare file under a (devel) main module is a main-module file when the nested dependency is versioned, since its files carry the @v1.2.3 form")
+	}
+	if s.owns(main + "/plugin@v1.2.3/local/block.go") {
+		t.Error("owns(example.com/jobs/plugin@v1.2.3/local/block.go) = true, want false: a versioned nested dependency file is not a main-module file")
+	}
+}
+
+func TestTrimmedUnversionedNestedDependencyRejectsBareLocalSubpackage(t *testing.T) {
+	const main = "example.com/jobs"
+	s := sourcesOfBuildInfo(&debug.BuildInfo{
+		Main: debug.Module{Path: main, Version: "(devel)"},
+		Deps: []*debug.Module{{Path: main + "/plugin", Version: ""}},
+	})
+	if s.owns(main + "/plugin/local/block.go") {
+		t.Error("owns(example.com/jobs/plugin/local/block.go) = true, want false: a bare file under an unversioned local nested dependency belongs to that dependency, not the main module")
+	}
+}
+
+func TestTrimmedDotlessMainModuleOwnsPackagesOutsideMainPackage(t *testing.T) {
+	s := sourcesOfBuildInfo(&debug.BuildInfo{
+		Path: "jobs/cmd/app",
+		Main: debug.Module{Path: "jobs", Version: "(devel)"},
+	})
+	if !s.owns("jobs/cmd/app/main.go") {
+		t.Error("owns(jobs/cmd/app/main.go) = false, want true: a dotless module's main package is the user's")
+	}
+	if !s.owns("jobs/internal/queue/queue.go") {
+		t.Error("owns(jobs/internal/queue/queue.go) = false, want true: a dotless module's library packages outside the main package are the user's")
 	}
 }
