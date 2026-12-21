@@ -92,7 +92,7 @@ func (b overlapBuild) command(ctx context.Context, t *testing.T, parallel, out s
 	testenv.CleanCmdEnv(cmd)
 	cmd.Env = append(cmd.Env, "GOROOT="+testenv.GOROOT(t), "GOENV=off", "GOFLAGS=", "GOWORK=off",
 		"GOTOOLCHAIN=local", "GOPROXY=off", "CGO_ENABLED=0", "GOCACHEPROG=", "GOCACHE="+cache,
-		"GOSSAFUNC=Probe", "GOSSADIR="+filepath.Join(b.dir, "ssa"))
+		"GOSSAFUNC=Probe", "GOSSADIR="+filepath.Join(b.dir, "ssa"), "GODEBUG=goexportoverlap=1")
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	return cmd

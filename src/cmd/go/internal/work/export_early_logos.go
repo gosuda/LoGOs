@@ -7,6 +7,7 @@ package work
 import (
 	"context"
 	"fmt"
+	"internal/godebug"
 	"io"
 	"os"
 	"os/exec"
@@ -20,8 +21,10 @@ import (
 	"cmd/go/internal/str"
 )
 
+var goexportoverlap = godebug.New("#goexportoverlap")
+
 func (b *Builder) canOverlapCompiles() bool {
-	if openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
+	if goexportoverlap.Value() != "1" || openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
 		cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
 		cfg.Logos || b.VetLogos || b.IsCmdList || b.NeedExport || b.NeedCompiledGoFiles || b.AllowErrors ||
 		cfg.DebugActiongraph != "" || strings.Contains(os.Args[0], "go_bootstrap") {
@@ -73,14 +76,9 @@ func (a *Action) bindExportViews(ctx context.Context, i int) {
 	}
 }
 
-func prepareEarlyCompiles(ctx context.Context, all []*Action) context.CancelFunc {
+func prepareEarlyCompiles(ctx context.Context, all []*Action) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
-	// The listener below depends on the signal handler closing
-	// base.Interrupted, and the derived early contexts are what kill a
-	// compiler blocked on the SSA gate/export FIFO. Without
-	// StartSigHandlers, SIGINT kills the go process by signal and
-	// orphans any such compiler.
 	base.StartSigHandlers()
 	go func() {
 		defer close(done)
@@ -101,7 +99,7 @@ func prepareEarlyCompiles(ctx context.Context, all []*Action) context.CancelFunc
 			}
 		}
 	}
-	return func() {
+	return ctx, func() {
 		cancel()
 		<-done
 	}

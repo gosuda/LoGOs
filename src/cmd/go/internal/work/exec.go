@@ -111,8 +111,11 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// dependency order traversal.
 	all := actionList(root)
 	if b.canOverlapCompiles() {
-		stop := prepareEarlyCompiles(ctx, all)
+		var stop context.CancelFunc
+		ctx, stop = prepareEarlyCompiles(ctx, all)
 		defer stop()
+		b.backgroundSh.buildCtx = ctx
+		defer func() { b.backgroundSh.buildCtx = nil }()
 	}
 	for i, a := range all {
 		a.priority = i

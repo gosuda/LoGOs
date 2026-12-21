@@ -7,16 +7,25 @@ cd ordinary
 [!short] go build -p=1 -buildvcs=false -o $WORK/go-serial$GOEXE ./app
 go build -a -x -p=1 -o $WORK/serial.a ./consumer
 ! stderr ' -exportpipe '
+env GODEBUG=
+go build -a -x -p=4 -o $WORK/parallel-default.a ./consumer
+! stderr ' -exportpipe '
+cmp -q $WORK/serial.a $WORK/parallel-default.a
+env GODEBUG=goexportoverlap=1
 go build -a -x -p=4 -o $WORK/parallel.a ./consumer
 [GOOS:windows] ! stderr ' -exportpipe '
 [GOOS:plan9] ! stderr ' -exportpipe '
+[!GOOS:windows] [!GOOS:plan9] stderr ' -exportpipe '
 cmp -q $WORK/serial.a $WORK/parallel.a
+env GODEBUG=
 
 ! go build -a -p=1 ./broken
 stderr 'cannot use .* as string'
 cp stderr $WORK/serial.err
+env GODEBUG=goexportoverlap=1
 ! go build -a -p=4 ./broken
 cmp stderr $WORK/serial.err
+env GODEBUG=
 
 [short] stop 'links executables and compares an independent cold cache'
 go vet -p=4 ./consumer
@@ -57,11 +66,13 @@ exec $WORK/std-serial$GOEXE
 stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
 env GOCACHE=$WORK/std-parallel-cache
 mkdir $GOCACHE
+env GODEBUG=goexportoverlap=1
 go build -a -x -trimpath -buildvcs=false -p=4 -o $WORK/std-parallel$GOEXE ./app
 [!GOOS:plan9] [!GOOS:windows] stderr ' -exportpipe '
 exec $WORK/std-parallel$GOEXE
 stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
 cmp -q $WORK/std-serial$GOEXE $WORK/std-parallel$GOEXE
+env GODEBUG=
 env GOCACHE=$SHAREDCACHE
 
 -- ordinary/go.mod --
