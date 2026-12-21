@@ -5,6 +5,7 @@ cd bindings
 logos build -o $WORK/native$GOEXE .
 exec $WORK/native$GOEXE
 stdout '^default bindings preserved$'
+stdout '^box alias defaults preserved$'
 cp stdout $WORK/native.txt
 logos eject -o $WORK/ejected
 cd $WORK/ejected
@@ -47,6 +48,17 @@ stdout '^go version go1\.27\.2 '
 exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/legacy21-ejected-bin$GOEXE .
 exec $WORK/legacy21-ejected-bin$GOEXE
 cmp stdout $WORK/legacy21-native.txt
+
+cd $GOPATH/src/origins
+logos build -o $WORK/origins-native$GOEXE .
+exec $WORK/origins-native$GOEXE
+stdout '^declaration and storage checks passed$'
+cp stdout $WORK/origins.txt
+logos eject -o $WORK/origins-ejected
+cd $WORK/origins-ejected
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/origins-ejected-bin$GOEXE .
+exec $WORK/origins-ejected-bin$GOEXE
+cmp stdout $WORK/origins.txt
 
 -- bindings/go.mod --
 module example.com/defaultbindings
@@ -125,12 +137,41 @@ func HasStatus(status any) bool {
 	v, ok := status.(code)
 	return ok && v == 9
 }
+
+type Pair[T any] struct {
+	N int = 7
+	V T
+}
+
+type Box[T any] struct {
+	N int = amount
+	V T
+	hidden int = 29
+	Items []T = []T{}
+	Values []int = []int{amount}
+	Nested Pair[T] = Pair[T]{}
+}
+
+type IntBox = Box[int]
+type Boxes []Box[int]
+type DerivedBoxes Boxes
+
+func (b Box[T]) Hidden() int {
+	return b.hidden
+}
+
+func MakeIntBox() IntBox {
+	const amount = 99
+	_ = amount
+	return IntBox{}
+}
 -- bindings/bridge/bridge.lgo --
 package bridge
 
 import "example.com/defaultbindings/producer"
 
 type Public producer.Options
+type IntBox = producer.Box[int]
 -- bindings/a_main.lgo --
 package main
 
@@ -239,9 +280,44 @@ func checkShadowedAndSdkRows() {
 	}
 }
 
+type boxSource struct { N int; Values []int }
+
+func checkBoxAliases() {
+	alias := renamed.IntBox{}
+	if alias.N != 17 || alias.V != 0 || alias.Hidden() != 29 || alias.Items == nil || len(alias.Items) != 0 || len(alias.Values) != 1 || alias.Values[0] != 17 || alias.Nested.N != 7 || alias.Nested.V != 0 {
+		panic("box alias lost literal defaults")
+	}
+	bridged := bridge.IntBox{}
+	if bridged.N != 17 || bridged.Hidden() != 29 || bridged.Items == nil || len(bridged.Values) != 1 || bridged.Values[0] != 17 || bridged.Nested.N != 7 {
+		panic("bridged box alias lost literal defaults")
+	}
+	made := renamed.MakeIntBox()
+	if made.N != 17 || made.Hidden() != 29 || made.Items == nil || len(made.Values) != 1 || made.Values[0] != 17 || made.Nested.N != 7 {
+		panic("box constructor captured use-site amount or lost defaults")
+	}
+	override := renamed.IntBox{N: 0}
+	if override.N != 0 || override.Hidden() != 29 || override.Items == nil || len(override.Values) != 1 || override.Values[0] != 17 || override.Nested.N != 7 {
+		panic("box alias lost explicit zero or remaining defaults")
+	}
+	source := boxSource{N: 41, Values: []int{5}}
+	spread := renamed.IntBox{..source}
+	if spread.N != 41 || len(spread.Values) != 1 || spread.Values[0] != 5 || spread.Hidden() != 29 || spread.Items == nil || spread.Nested.N != 7 {
+		panic("box alias spread lost copied fields or defaults")
+	}
+	boxes := renamed.DerivedBoxes{{}, {N: 0, Values: []int{8}}}
+	if boxes[0].N != 17 || boxes[0].Hidden() != 29 || boxes[0].Items == nil || len(boxes[0].Values) != 1 || boxes[0].Values[0] != 17 || boxes[0].Nested.N != 7 || boxes[1].N != 0 || boxes[1].Hidden() != 29 || len(boxes[1].Values) != 1 || boxes[1].Values[0] != 8 {
+		panic("derived box collection lost defaults or explicit fields")
+	}
+	alias.Values[0] = 99
+	if alias.Values[0] != 99 || bridged.Values[0] != 17 || made.Values[0] != 17 || boxes[0].Values[0] != 17 {
+		panic("box alias default slices share mutable storage")
+	}
+}
+
 func main() {
 	checkAnonymousRows()
 	checkShadowedAndSdkRows()
+	checkBoxAliases()
 	if ((renamed.Overlay{Count: 0}).Count ?? -1) != 0 {
 		panic("option overlay lost explicit zero")
 	}
@@ -283,6 +359,7 @@ func main() {
 	}
 	local()
 	fmt.Println("default bindings preserved")
+	fmt.Println("box alias defaults preserved")
 }
 
 func local() {
@@ -783,4 +860,200 @@ func main() {
 		panic("transitive collection lost a private named type default or explicit zero")
 	}
 	fmt.Println("legacy generic defaults preserved")
+}
+
+-- origins/go.mod --
+module example.com/defaultorigins
+
+go 1.27
+
+-- origins/producer/slots.lgo --
+package producer
+
+const hidden = 17
+const index = 1
+
+type Indexed struct {
+	Values [2]int = [2]int{index: hidden}
+	Half float64 = 1.0 / 2
+}
+
+-- origins/universe/values.lgo --
+package universe
+
+type bool = int
+const true = 7
+
+type Value struct {
+	First int = 17
+	Second int = 31
+	Unused map[int]int
+}
+
+func Check() {
+	a := Value{}
+	b := Value{First: 23}
+	if a.First != 17 || a.Second != 31 || b.First != 23 || b.Second != 31 {
+		panic("package universe names")
+	}
+}
+
+-- origins/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/defaultorigins/producer"
+	"example.com/defaultorigins/universe"
+)
+
+const hidden = 99
+const index = 0
+const count = 17
+
+type Config struct {
+	N int = count
+	Items []int = []int{count}
+	Values [3]int = [...]int{count, 2, 3}
+}
+
+type Rows []Config
+type Alias = Config
+type AliasRows []Alias
+type Anonymous = struct{ Count int = count }
+
+type Base[Element any] struct {
+	Count int = count
+	Value Element
+	Items []Element = []Element{}
+}
+type Middle[Item any] Base[Item]
+type Leaf[Value any] Middle[Value]
+
+type LocalShadow struct {
+	First int = 17
+	Second int = 31
+	Unused map[int]int
+}
+
+func localTypes() {
+	type Local Config
+	type Ref = Local
+	a := Local{}
+	explicit := Local{N: 23}
+	var b *Local = &Ref{}
+	var exact Local = a
+	var _ *Local = &a
+	var _ *Local = &explicit
+	if exact.N != 17 || b.N != 17 || explicit.N != 23 {
+		panic("function-local derived defaults")
+	}
+	want := [3]int{17, 2, 3}
+	override := [3]int{7, 8, 9}
+	if a.Values != want || b.Values != want || (Config{Values: override}).Values != override {
+		panic("inferred array default or override")
+	}
+	if a.Items[0] != 17 || explicit.Items[0] != 17 || b.Items[0] != 17 {
+		panic("wrong inherited slice element")
+	}
+	a.Items[0], a.Values[0] = 99, 99
+	if explicit.Items[0] != 17 || b.Items[0] != 17 || b.Values[0] != 17 {
+		panic("shared local storage")
+	}
+	const localCount = 17
+	var inline = struct{ Count int = localCount }{}
+	const count = 99
+	if inline.Count != 17 || (Anonymous{}).Count != 17 {
+		panic("anonymous default captured a constructor binding")
+	}
+}
+
+func value(c Config) int { return c.N }
+
+func implicitTypes() {
+	Config, Alias := 0, 0
+	_, _ = Config, Alias
+	a := Rows{{}, {N: 23}}
+	b := AliasRows{{}, {N: 29}}
+	var rows Rows = a
+	var aliases AliasRows = b
+	var _ *Rows = &a
+	var _ *AliasRows = &b
+	if value(rows[0]) != 17 || value(rows[1]) != 23 || value(aliases[0]) != 17 || value(aliases[1]) != 29 {
+		panic("implicit element type shadow")
+	}
+}
+
+func addressTypes() {
+	new := 0
+	_ = new
+	var a *Config = &Config{}
+	var b *Config = &Config{N: 23}
+	var rows []*Config = []*Config{{}, {N: 29}}
+	if a.N != 17 || b.N != 23 || rows[0].N != 17 || rows[1].N != 29 {
+		panic("addressable literal captured new")
+	}
+	a.N = 41
+	a.Items[0] = 99
+	if b.N != 23 || rows[0].N != 17 || b.Items[0] != 17 || rows[0].Items[0] != 17 || rows[1].Items[0] != 17 {
+		panic("shared pointer default")
+	}
+	rows[0].Items[0] = 55
+	if rows[0].Items[0] != 55 || rows[1].Items[0] != 17 || a.Items[0] != 99 || b.Items[0] != 17 || b.N != 23 || rows[1].N != 29 {
+		panic("shared pointer storage")
+	}
+}
+
+func genericTypes() {
+	var a Leaf[string] = Leaf[string]{}
+	var b Leaf[int] = Leaf[int]{Count: 23}
+	var c Base[int] = Base[int]{Value: 2}
+	var d Base[string] = Base[string]{Value: "a"}
+	var e Base[int] = Base[int]{Value: 3, Count: 23}
+	if a.Count != 17 || b.Count != 23 || c.Count != 17 || d.Count != 17 || e.Count != 23 ||
+		a.Items == nil || b.Items == nil || c.Items == nil || d.Items == nil || e.Items == nil ||
+		c.Value != 2 || d.Value != "a" || e.Value != 3 {
+		panic("generic origin or zero slice")
+	}
+	a.Items = append(a.Items, "text")
+	b.Items = append(b.Items, 3)
+	if a.Items[0] != "text" || b.Items[0] != 3 || len(c.Items) != 0 || len(d.Items) != 0 {
+		panic("shared generic storage")
+	}
+	type Box[T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10 any] struct {
+		Count int = 17
+		Items []T10 = []T10{}
+	}
+	box := Box[int, int, int, int, int, int, int, int, int, int, string]{}
+	var _ *Box[int, int, int, int, int, int, int, int, int, int, string] = &box
+	var items []string = box.Items
+	if box.Count != 17 || items == nil || len(items) != 0 {
+		panic("local generic lost its final parameter")
+	}
+}
+
+func universeNames() {
+	type bool = int
+	const true = 7
+	_ = true
+	a := LocalShadow{}
+	b := LocalShadow{First: 23}
+	if a.First != 17 || a.Second != 31 || b.First != 23 || b.Second != 31 {
+		panic("function universe names")
+	}
+	universe.Check()
+}
+
+func main() {
+	v := producer.Indexed{}
+	if v.Values != [2]int{0, 17} || v.Half != 0.5 {
+		panic("imported array key or value captured the consumer")
+	}
+	localTypes()
+	implicitTypes()
+	addressTypes()
+	genericTypes()
+	universeNames()
+	fmt.Println("declaration and storage checks passed")
 }

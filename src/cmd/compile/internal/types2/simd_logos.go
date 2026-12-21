@@ -46,23 +46,16 @@ func logosSimdShapeOf(typ Type) (logosSimdShape, bool) {
 	return logosSimdShape{elem: b, typ: at.Elem(), len: at.Len()}, true
 }
 
-func (check *Checker) logosSimdSize(sh logosSimdShape) int64 {
+func logosSimdSize(sh logosSimdShape) int64 {
 	var width int64
 	switch sh.elem.Kind() {
-	case Int, Uint, Uintptr:
-		width = 8
-		if check.conf.Sizes != nil {
-			if w := check.conf.Sizes.Sizeof(Typ[Int]); w == 4 || w == 8 {
-				width = w
-			}
-		}
 	case Int8, Uint8:
 		width = 1
 	case Int16, Uint16:
 		width = 2
 	case Int32, Uint32, Float32:
 		width = 4
-	case Int64, Uint64, Float64:
+	case Int, Uint, Uintptr, Int64, Uint64, Float64:
 		width = 8
 	default:
 		return logosSimdMaxBytes + 1
@@ -94,7 +87,7 @@ func (check *Checker) logosSimdBinary(x *operand, e syntax.Expr, op syntax.Opera
 	if !logosSimdOpPair(op, sh.elem.Kind()) {
 		return false
 	}
-	if size := check.logosSimdSize(sh); size > logosSimdMaxBytes {
+	if size := logosSimdSize(sh); size > logosSimdMaxBytes {
 		check.errorf(x, MismatchedTypes, "%s %s is %d bytes; element-wise operators need at most 64", logosSimdTooLargeRule, x.typ(), size)
 		x.invalidate()
 		return true
@@ -159,7 +152,7 @@ func (check *Checker) logosSimdCall(x *operand, call *syntax.CallExpr) bool {
 		fail()
 		return true
 	}
-	if size := check.logosSimdSize(sh); size > logosSimdMaxBytes {
+	if size := logosSimdSize(sh); size > logosSimdMaxBytes {
 		check.errorf(sel.Sel, MismatchedTypes, "%s %s is %d bytes; reductions need at most 64", logosSimdTooLargeRule, rx.typ(), size)
 		fail()
 		return true

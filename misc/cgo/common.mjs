@@ -89,7 +89,7 @@ export function run(command, args, { env, cwd = root, log, allowFailure = false,
     }
     throw new Error(command + " exited " + result.status + "; see " + log);
   }
-  return { status: result.status, stdout: result.stdout || "", stderr: result.stderr || "" };
+  return { status: result.status, pid: result.pid ?? null, stdout: result.stdout || "", stderr: result.stderr || "" };
 }
 
 export function sha256(path) {
