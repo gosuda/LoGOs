@@ -1,6 +1,15 @@
 ok closers-delivered-stay-open
 ok closers-filter-drop-closed-once
 ok closers-bare-local-drop-once
+ok closers-conditional-bare-local-left-open
+ok closers-unconditional-value-bare-local-drop-once
+ok closers-both-branch-bare-local-drop-once
+ok closers-early-return-bare-local-drop-once
+ok closers-early-return-bare-local-left-open
+ok closers-loop-break-bare-local-drop-once
+ok closers-loop-zero-bare-local-left-open
+ok closers-switch-bare-local-drop-once
+ok closers-switch-no-default-bare-local-left-open
 ok closers-filter-only-slice
 ok closers-filter-only-slice-unordered
 ok closers-filter-only-chan

@@ -723,6 +723,7 @@ func (fl *fileLower) chainOpSpans(op *chainOp) {
 
 type localWrites struct {
 	defined bool
+	bare    bool
 	forms   []resultForm
 }
 
@@ -788,8 +789,14 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 		case *syntax.VarDecl:
 			rhs := syntax.UnpackListExpr(n.Values)
 			for i, name := range n.NameList {
-				if w := fl.localWriteTarget(writes, name); w != nil && n.Values != nil {
+				w := fl.localWriteTarget(writes, name)
+				if w == nil {
+					continue
+				}
+				if n.Values != nil {
 					w.forms = append(w.forms, fl.writeForm(rhs, i, len(n.NameList), param))
+				} else {
+					w.bare = true
 				}
 			}
 		case *syntax.RangeClause:
@@ -798,12 +805,361 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 		return true
 	})
 	locals := make(map[types2.Object][]resultForm)
+	proven := fl.guaranteedAtReturns(body)
 	for obj, w := range writes {
-		if w.defined {
-			locals[obj] = w.forms
+		if !w.defined {
+			continue
 		}
+		forms := w.forms
+		if w.bare && !proven[obj] {
+			forms = append([]resultForm{formBorrowed}, forms...)
+		}
+		locals[obj] = forms
 	}
 	return locals
+}
+
+func (fl *fileLower) nameObject(e syntax.Expr) types2.Object {
+	name, ok := syntax.Unparen(e).(*syntax.Name)
+	if !ok || name.Value == "_" {
+		return nil
+	}
+	return fl.pkg.info.ObjectOf(name)
+}
+
+// guaranteedAtReturns reports, per local, whether every return of that
+// local is preceded on all paths by a plain assignment to it. Only such
+// locals may drop the zero-value form of a bare declaration.
+func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]bool {
+	returned := make(map[types2.Object]bool)
+	unguarded := make(map[types2.Object]bool)
+	escaped := false
+
+	type breakFrame struct {
+		label  string
+		isLoop bool
+		breaks []map[types2.Object]bool
+	}
+	var stack []*breakFrame
+
+	markReturns := func(results syntax.Expr, g map[types2.Object]bool) {
+		for _, r := range syntax.UnpackListExpr(results) {
+			obj := fl.nameObject(r)
+			if obj == nil {
+				continue
+			}
+			returned[obj] = true
+			if !g[obj] {
+				unguarded[obj] = true
+			}
+		}
+	}
+	addName := func(e syntax.Expr, g map[types2.Object]bool) {
+		if obj := fl.nameObject(e); obj != nil {
+			g[obj] = true
+		}
+	}
+	addAssign := func(s *syntax.AssignStmt, g map[types2.Object]bool) {
+		if s.Op == 0 || s.Op == syntax.Def {
+			for _, l := range syntax.UnpackListExpr(s.Lhs) {
+				addName(l, g)
+			}
+		}
+	}
+	addSimple := func(s syntax.SimpleStmt, g map[types2.Object]bool) {
+		switch s := s.(type) {
+		case *syntax.AssignStmt:
+			addAssign(s, g)
+		case *syntax.RangeClause:
+			if s.Lhs != nil {
+				for _, l := range syntax.UnpackListExpr(s.Lhs) {
+					addName(l, g)
+				}
+			}
+		}
+	}
+	clone := func(g map[types2.Object]bool) map[types2.Object]bool {
+		out := make(map[types2.Object]bool, len(g))
+		for obj := range g {
+			out[obj] = true
+		}
+		return out
+	}
+	intersect := func(a, b map[types2.Object]bool) map[types2.Object]bool {
+		out := make(map[types2.Object]bool)
+		for obj := range a {
+			if b[obj] {
+				out[obj] = true
+			}
+		}
+		return out
+	}
+	intersectAll := func(exits []map[types2.Object]bool) map[types2.Object]bool {
+		out := exits[0]
+		for _, e := range exits[1:] {
+			out = intersect(out, e)
+		}
+		return out
+	}
+	findFrame := func(label string, loopsOnly bool) *breakFrame {
+		for i := len(stack) - 1; i >= 0; i-- {
+			if loopsOnly && !stack[i].isLoop {
+				continue
+			}
+			if label == "" || stack[i].label == label {
+				return stack[i]
+			}
+		}
+		return nil
+	}
+
+	var walkStmt func(s syntax.Stmt, g map[types2.Object]bool, label string) (map[types2.Object]bool, bool)
+	var walkList func(list []syntax.Stmt, g map[types2.Object]bool) (map[types2.Object]bool, bool)
+	walkList = func(list []syntax.Stmt, g map[types2.Object]bool) (map[types2.Object]bool, bool) {
+		for _, s := range list {
+			var term bool
+			g, term = walkStmt(s, g, "")
+			if term {
+				return g, true
+			}
+		}
+		return g, false
+	}
+	// Assigning in some cases is not definite, so case exits are intersected.
+	type switchCase struct {
+		body      []syntax.Stmt
+		isDefault bool
+	}
+	var walkCases func(label string, g map[types2.Object]bool, cases []switchCase) (map[types2.Object]bool, bool)
+	walkCases = func(label string, g map[types2.Object]bool, cases []switchCase) (map[types2.Object]bool, bool) {
+		frame := &breakFrame{label: label}
+		stack = append(stack, frame)
+		hasDefault := false
+		var exits []map[types2.Object]bool
+		for _, c := range cases {
+			if c.isDefault {
+				hasDefault = true
+			}
+			if cg, term := walkList(c.body, clone(g)); !term {
+				exits = append(exits, cg)
+			}
+		}
+		stack = stack[:len(stack)-1]
+		exits = append(exits, frame.breaks...)
+		if !hasDefault {
+			exits = append(exits, clone(g))
+		}
+		if len(exits) == 0 {
+			return g, false
+		}
+		return intersectAll(exits), false
+	}
+	walkStmt = func(s syntax.Stmt, g map[types2.Object]bool, label string) (map[types2.Object]bool, bool) {
+		switch s := s.(type) {
+		case nil:
+			return g, false
+		case *syntax.BlockStmt:
+			if s == nil {
+				return g, false
+			}
+			return walkList(s.List, g)
+		case *syntax.GroupStmt:
+			if s.Body == nil {
+				return g, false
+			}
+			return walkStmt(s.Body, g, "")
+		case *syntax.LabeledStmt:
+			name := ""
+			if s.Label != nil {
+				name = s.Label.Value
+			}
+			return walkStmt(s.Stmt, g, name)
+		case *syntax.AssignStmt:
+			addAssign(s, g)
+			return g, false
+		case *syntax.DeclStmt:
+			for _, d := range s.DeclList {
+				if vd, ok := d.(*syntax.VarDecl); ok && vd.Values != nil {
+					for _, name := range vd.NameList {
+						addName(name, g)
+					}
+				}
+			}
+			return g, false
+		case *syntax.ReturnStmt:
+			markReturns(s.Results, g)
+			return g, true
+		case *syntax.BranchStmt:
+			switch s.Tok {
+			case syntax.Break:
+				name := ""
+				if s.Label != nil {
+					name = s.Label.Value
+				}
+				if f := findFrame(name, false); f != nil {
+					f.breaks = append(f.breaks, clone(g))
+				} else {
+					escaped = true
+				}
+			case syntax.Continue:
+				name := ""
+				if s.Label != nil {
+					name = s.Label.Value
+				}
+				if findFrame(name, true) == nil {
+					escaped = true
+				}
+			case syntax.Fallthrough:
+				// The next case is walked with the entry set, so a
+				// fallthrough path never adds guards.
+			default:
+				escaped = true
+			}
+			return g, true
+		case *syntax.IfStmt:
+			if s.Init != nil {
+				addSimple(s.Init, g)
+			}
+			thenG, thenTerm := walkStmt(s.Then, clone(g), "")
+			if s.Else == nil {
+				return g, false
+			}
+			elseG, elseTerm := walkStmt(s.Else, clone(g), "")
+			return intersect(thenG, elseG), thenTerm && elseTerm
+		case *syntax.ConstIfStmt:
+			thenG, thenTerm := walkStmt(s.Then, clone(g), "")
+			if s.Else == nil {
+				return g, false
+			}
+			elseG, elseTerm := walkStmt(s.Else, clone(g), "")
+			return intersect(thenG, elseG), thenTerm && elseTerm
+		case *syntax.ForStmt:
+			frame := &breakFrame{label: label, isLoop: true}
+			stack = append(stack, frame)
+			bodyG := clone(g)
+			preExit := clone(g)
+			isRange := false
+			switch init := s.Init.(type) {
+			case *syntax.RangeClause:
+				isRange = true
+				if init.Lhs != nil {
+					for _, l := range syntax.UnpackListExpr(init.Lhs) {
+						addName(l, bodyG)
+					}
+				}
+			case *syntax.AssignStmt:
+				addAssign(init, bodyG)
+				addAssign(init, preExit)
+			}
+			if s.Body != nil {
+				walkStmt(s.Body, bodyG, "")
+			}
+			stack = stack[:len(stack)-1]
+			var exits []map[types2.Object]bool
+			if s.Cond != nil || isRange {
+				exits = append(exits, preExit)
+			}
+			exits = append(exits, frame.breaks...)
+			if len(exits) == 0 {
+				return preExit, false
+			}
+			return intersectAll(exits), false
+		case *syntax.SwitchStmt:
+			if s.Init != nil {
+				addSimple(s.Init, g)
+			}
+			cases := make([]switchCase, len(s.Body))
+			for i, c := range s.Body {
+				cases[i] = switchCase{body: c.Body, isDefault: c.Cases == nil}
+			}
+			return walkCases(label, g, cases)
+		case *syntax.ConstSwitchStmt:
+			cases := make([]switchCase, len(s.Cases))
+			for i, c := range s.Cases {
+				cases[i] = switchCase{body: c.Body, isDefault: c.Default}
+			}
+			return walkCases(label, g, cases)
+		case *syntax.SelectStmt:
+			frame := &breakFrame{label: label}
+			stack = append(stack, frame)
+			var exits []map[types2.Object]bool
+			for _, c := range s.Body {
+				cg := clone(g)
+				if c.Comm != nil {
+					addSimple(c.Comm, cg)
+				}
+				if cg, term := walkList(c.Body, cg); !term {
+					exits = append(exits, cg)
+				}
+			}
+			stack = stack[:len(stack)-1]
+			exits = append(exits, frame.breaks...)
+			if len(exits) == 0 {
+				return g, false
+			}
+			return intersectAll(exits), false
+		default:
+			var branches []*syntax.BranchStmt
+			syntax.Inspect(s, func(n syntax.Node) bool {
+				switch n := n.(type) {
+				case *syntax.FuncLit, *syntax.LambdaExpr:
+					return false
+				case *syntax.ReturnStmt:
+					markReturns(n.Results, g)
+				case *syntax.BranchStmt:
+					branches = append(branches, n)
+				}
+				return true
+			})
+			if len(branches) != 0 {
+				visited := make(map[syntax.Stmt]bool)
+				syntax.Inspect(s, func(n syntax.Node) bool {
+					switch n.(type) {
+					case *syntax.FuncLit, *syntax.LambdaExpr:
+						return false
+					}
+					if st, ok := n.(syntax.Stmt); ok {
+						visited[st] = true
+					}
+					return true
+				})
+				for _, br := range branches {
+					if br.Tok == syntax.Fallthrough {
+						continue
+					}
+					if br.Target != nil && visited[br.Target] {
+						continue
+					}
+					escaped = true
+				}
+			}
+			return g, false
+		}
+	}
+	g := make(map[types2.Object]bool)
+	if blk, ok := body.(*syntax.BlockStmt); ok {
+		walkList(blk.List, g)
+	} else if stmt, ok := body.(syntax.Stmt); ok {
+		walkStmt(stmt, g, "")
+	} else {
+		syntax.Inspect(body, func(n syntax.Node) bool {
+			switch n := n.(type) {
+			case *syntax.FuncLit, *syntax.LambdaExpr:
+				return false
+			case *syntax.ReturnStmt:
+				markReturns(n.Results, g)
+			}
+			return true
+		})
+	}
+	if escaped {
+		return make(map[types2.Object]bool)
+	}
+	proven := make(map[types2.Object]bool)
+	for obj := range returned {
+		proven[obj] = !unguarded[obj]
+	}
+	return proven
 }
 
 func (fl *fileLower) recordWrites(writes map[types2.Object]*localWrites, lhs, rhs []syntax.Expr, param string) {
