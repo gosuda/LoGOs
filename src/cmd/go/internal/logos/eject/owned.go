@@ -572,7 +572,7 @@ func ownedDeclarationCondition(plan *ejectPlan, declOwner, declFile string) (con
 	if err != nil {
 		return nil, false, fmt.Errorf("condition of %s: %v", original, err)
 	}
-	return cond, isTest, nil
+	return cond, isTest || strings.HasSuffix(logosStem(original), "_test"), nil
 }
 
 func ownedSelectedFile(pkg *load.Package, declFile string) (string, bool, error) {

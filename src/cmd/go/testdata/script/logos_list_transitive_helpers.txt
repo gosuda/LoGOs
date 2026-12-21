@@ -23,6 +23,7 @@ stdout 'middle\.Convert_logosct_'
 stdout '^sdk calls example\.com/mobile/lib\.Read_logosct_\w+$'
 stdout '^sdk imports example\.com/mobile/lib$'
 stdout '^sdk imports example\.com/mobile/middle$'
+stdout '^sdk hints example\.com/mobile/sdk$'
 go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
 go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
 go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
@@ -41,6 +42,7 @@ stdout 'middle\.Convert_logosct_'
 stdout '^sdk calls example\.com/mobile/lib\.Read_logosct_\w+$'
 stdout '^sdk imports example\.com/mobile/lib$'
 stdout '^sdk imports example\.com/mobile/middle$'
+stdout '^sdk hints example\.com/mobile/sdk$'
 go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
 go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
 go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
@@ -159,6 +161,7 @@ func main() {
 			ImportPath, Export       string
 			CompiledGoFiles, Imports []string
 			ImportMap                map[string]string
+			LogosHints               json.RawMessage
 			Incomplete               bool
 			Error                    *struct{ Err string }
 			DepsErrors               []struct{ Err string }
@@ -181,6 +184,15 @@ func main() {
 			log.Fatalf("invalid or duplicate package: %+v", p)
 		}
 		seen[name] = true
+		if name == "sdk" {
+			var hints struct {
+				Package string `json:"package"`
+			}
+			if json.Unmarshal(p.LogosHints, &hints) != nil || hints.Package != p.ImportPath {
+				log.Fatalf("%s: hint compilation did not keep native exports", p.ImportPath)
+			}
+			fmt.Printf("sdk hints %s\n", hints.Package)
+		}
 		if hasDup(p.Imports) {
 			log.Fatalf("%s: duplicate Imports %v", p.ImportPath, p.Imports)
 		}

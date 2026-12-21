@@ -15,16 +15,53 @@ grep '"example.com/variants/internal/probe"' external_test.go
 go test .
 cd ../..
 
-# An external test lives in its owner's directory, so a generated import
-# is visible from the owner path, never from the synthetic _test path.
+# Native listing accepts an import visible only from the synthetic test
+# path. Verified ejection must check the physical owner instead.
 cd prefix/a
 logos test -count=1 .
 stdout '^ok'
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/prefix/a_test \[example.com/prefix/a.test\]"'
+! stderr 'eject_import_visibility'
 ! logos eject -o out
 stderr '\[portability::eject_import_visibility\].*cannot import package example\.com/prefix/a_test/internal/q from example\.com/prefix/a$'
 ! exists out/a_test.go
 cd ../..
 
+# A shadowed predeclared name moves a local external specialization into
+# its own helper. The helper belongs to the synthetic test package, and
+# its imports are legal from both that path and the owner directory.
+# The standalone compiler and the listed testing archive must use the same ABI.
+env priorAMD64=$GOAMD64
+env priorARM64=$GOARM64
+env GOAMD64=v1
+env GOARM64=v8.0
+cd shadow
+logos list -test -deps -compiled -export -json=ImportPath,CompiledGoFiles,Export .
+stdout '"ImportPath": "example.com/shadow_test \[example.com/shadow.test\]"'
+! stderr 'no owner for logos-owned helper'
+! stderr 'eject_import_visibility'
+cp stdout variants.json
+exec $WORK/split$GOEXE external
+go tool compile -p example.com/shadow_test -importcfg external.cfg -o $WORK/external.o @external.args ../check/external.go
+
+logos list -test -deps -compiled -export -json=ImportPath,CompiledGoFiles,Export .
+cp stdout variants.json
+exec $WORK/split$GOEXE external
+go tool compile -p example.com/shadow_test -importcfg external.cfg -o $WORK/external-warm.o @external.args ../check/external.go
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/shadow_test \[example.com/shadow.test\]"'
+! stderr 'no owner for logos-owned helper'
+! stderr 'eject_import_visibility'
+logos test -count=1 .
+stdout '^ok'
+logos eject -o out
+cd out
+go test .
+cd ../..
+
+env GOAMD64=$priorAMD64
+env GOARM64=$priorARM64
 env GOOS=android
 env GOARCH=arm64
 cd sdk
@@ -69,6 +106,12 @@ func main() {
 		"example.com/sdk":                        "prod.args",
 		"example.com/sdk [example.com/sdk.test]": "internal.args",
 	}
+	if len(os.Args) == 2 {
+		want = map[string]string{
+			"example.com/shadow_test [example.com/shadow.test]": "external.args",
+			"testing": "external.cfg",
+		}
+	}
 	f, err := os.Open("variants.json")
 	if err != nil {
 		log.Fatal(err)
@@ -79,6 +122,7 @@ func main() {
 		var p struct {
 			ImportPath      string
 			CompiledGoFiles []string
+			Export          string
 		}
 		if err := dec.Decode(&p); err == io.EOF {
 			break
@@ -90,8 +134,12 @@ func main() {
 			continue
 		}
 		var args bytes.Buffer
-		for _, file := range p.CompiledGoFiles {
-			fmt.Fprintf(&args, "%q\n", file)
+		if p.ImportPath == "testing" {
+			fmt.Fprintf(&args, "packagefile testing=%s\n", p.Export)
+		} else {
+			for _, file := range p.CompiledGoFiles {
+				fmt.Fprintf(&args, "%q\n", file)
+			}
 		}
 		if err := os.WriteFile(name, args.Bytes(), 0666); err != nil {
 			log.Fatal(err)
@@ -245,4 +293,41 @@ func (n N) Get[T any]() int {
 		return int(n) + 10
 	}
 	return int(n) + 20
+}
+-- check/external.go --
+package shadow_test
+
+import "testing"
+
+var _ func(*testing.T) = TestLocal
+-- shadow/go.mod --
+module example.com/shadow
+
+go 1.27
+-- shadow/logos.toml --
+[build]
+target_cpu = "baseline"
+arena = false
+-- shadow/shadow.lgo --
+package shadow
+-- shadow/external_test.lgo --
+package shadow_test
+
+import (
+	len "testing"
+
+	"comptime"
+)
+
+func local[T any](value T) T {
+	const if comptime.IsStruct[T]() {
+		return value
+	}
+	return value
+}
+
+func TestLocal(t *len.T) {
+	if local[int](1) != 1 {
+		t.Fatal(local[int](1))
+	}
 }

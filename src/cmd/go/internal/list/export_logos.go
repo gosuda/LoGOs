@@ -26,6 +26,12 @@ import (
 var logosVariantDirs map[*load.Package]string
 var logosPrepared map[*load.Package][]logosLoweredFile
 
+// logosNativeExports keeps the native archive of each package whose
+// published export was replaced by a lowered rebuild. Hint compilation
+// reads the original .lgo sources, which need the comptime declarations
+// the lowered archives retire.
+var logosNativeExports map[*load.Package]string
+
 func logosStageDir(p *load.Package, stage string) string {
 	if dir := logosVariantDirs[p]; dir != "" {
 		return dir
@@ -101,6 +107,7 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 	}
 	logosPrepared = make(map[*load.Package][]logosLoweredFile)
 	logosOwnedReqs = make(map[*load.Package][]logosowned.Request)
+	logosNativeExports = make(map[*load.Package]string)
 	graph := load.PackageList(pkgs)
 	for _, p := range graph {
 		if logosPublishLowered(p) {
@@ -159,7 +166,7 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 		if publish {
 			owner.Internal.LogosEject = false
 			owner.Internal.Gcflags = slices.DeleteFunc(slices.Clone(p.Internal.Gcflags), func(flag string) bool {
-				return strings.HasPrefix(flag, "-logos.eject=") || strings.HasPrefix(flag, "-logos.eject_importpath=")
+				return strings.HasPrefix(flag, "-logos.eject=") || strings.HasPrefix(flag, "-logos.eject_importpath=") || strings.HasPrefix(flag, "-logos.eject_visiblefrom=")
 			})
 			owner.GoFiles = logosExportGoFiles(p, original)
 		}
@@ -178,6 +185,7 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 		} else if owner.Export == "" {
 			logosExportError(p, fmt.Errorf("%s: missing lowered export data", p.Desc()))
 		} else {
+			logosNativeExports[p] = p.Export
 			p.Export, p.BuildID = owner.Export, owner.BuildID
 		}
 	}

@@ -949,7 +949,7 @@ func stripEjectCopies(builds []testBuild) {
 func withoutEjectFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
-		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") {
+		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") || strings.HasPrefix(f, "-logos.eject_visiblefrom=") {
 			continue
 		}
 		out = append(out, f)

@@ -6,6 +6,7 @@ package list
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -127,7 +128,7 @@ func logosFillCompiled(pkgs []*load.Package) {
 	}
 	exportsOf = make(map[string]string, len(pkgs))
 	for _, q := range pkgs {
-		exportsOf[q.ImportPath] = q.Export
+		exportsOf[q.ImportPath] = cmp.Or(logosNativeExports[q], q.Export)
 	}
 	overlayReplaces = nil
 	if data, err := os.ReadFile(fsys.OverlayFile); err == nil {
