@@ -271,20 +271,13 @@ func (c *DiskCache) recordEvictWrite(size int64) {
 
 // acquirePutLock holds an in-process and cross-process shared lock across
 // output reuse/creation and action index publication so Evict cannot delete
-// an existing output while Put is attaching a new action to it. When eviction
-// is disabled and evict.lock does not exist, it avoids creating the lock file.
+// an existing output while Put is attaching a new action to it. Writers join
+// the lock even when eviction is disabled locally so another process starting
+// its first Evict sweep cannot race with an already-running writer.
 func (c *DiskCache) acquirePutLock() func() {
 	c.evict.putRW.RLock()
 	lockPath := filepath.Join(c.dir, evictLockFileName)
-	var (
-		f   *os.File
-		err error
-	)
-	if c.evict.enabled.Load() {
-		f, err = os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
-	} else {
-		f, err = os.Open(lockPath)
-	}
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
 	if err != nil {
 		return c.evict.putRW.RUnlock
 	}

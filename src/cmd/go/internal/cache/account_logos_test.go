@@ -157,8 +157,9 @@ func TestScanDiskCacheAccountingAndCategories(t *testing.T) {
 	if snap.Fuzz.Files != 1 || snap.Fuzz.LogicalBytes != int64(len(fuzzData)) {
 		t.Fatalf("Fuzz = %+v, want 1 file / %d bytes", snap.Fuzz, len(fuzzData))
 	}
-	if snap.Unclassified.Files != 2 || snap.Unclassified.LogicalBytes != int64(len(readmeData)+len(unknownData)) {
-		t.Fatalf("Unclassified = %+v, want 2 files / %d bytes", snap.Unclassified, len(readmeData)+len(unknownData))
+	// README, 00/notes.tmp, and the 0-byte evict.lock created by Put.
+	if snap.Unclassified.Files != 3 || snap.Unclassified.LogicalBytes != int64(len(readmeData)+len(unknownData)) {
+		t.Fatalf("Unclassified = %+v, want 3 files / %d bytes", snap.Unclassified, len(readmeData)+len(unknownData))
 	}
 	if snap.Managed.Files != snap.Actions.Files+snap.Payloads.Files+snap.Executables.Files {
 		t.Fatalf("Managed.Files = %d, want sum of managed categories", snap.Managed.Files)
@@ -303,8 +304,10 @@ func TestScanDiskCacheHardLinkDeduplication(t *testing.T) {
 	if before.Payloads.Files != 1 || before.Payloads.LogicalBytes != int64(len(data)) {
 		t.Fatalf("before Payloads = %+v, want 1 file / %d bytes", before.Payloads, len(data))
 	}
-	if before.Unclassified.Files != 0 {
-		t.Fatalf("before Unclassified.Files = %d, want 0 (hard link should be deduplicated)", before.Unclassified.Files)
+	// Only the 0-byte evict.lock created by Put should appear in Unclassified;
+	// the hard link itself must be deduplicated against the managed payload.
+	if before.Unclassified.Files != 1 || before.Unclassified.LogicalBytes != 0 {
+		t.Fatalf("before Unclassified = %+v, want 1 file / 0 bytes (evict.lock only)", before.Unclassified)
 	}
 
 	if err := os.Remove(linkPath); err != nil {
@@ -429,5 +432,98 @@ func TestScanDiskCacheHardLinkUnmanagedFirstProtected(t *testing.T) {
 	}
 	if snap.Protected.Files != 1 || snap.Protected.LogicalBytes != int64(len(data)) {
 		t.Fatalf("Protected = %+v, want 1 file / %d bytes", snap.Protected, len(data))
+	}
+}
+
+func TestScanDiskCacheExecutableDirLayoutValidation(t *testing.T) {
+	cases := []struct {
+		name           string
+		setup          func(t *testing.T, dir string)
+		wantIncomplete int64
+		wantExecFiles  int64
+	}{
+		{
+			name: "clean_single_regular",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("bin"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantIncomplete: 0,
+			wantExecFiles:  1,
+		},
+		{
+			name: "regular_plus_empty_subdir",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("bin"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(filepath.Join(dir, "extra"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantIncomplete: 1,
+			wantExecFiles:  1,
+		},
+		{
+			name: "nested_single_regular",
+			setup: func(t *testing.T, dir string) {
+				sub := filepath.Join(dir, "nested")
+				if err := os.Mkdir(sub, 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(sub, "tool"), []byte("bin"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantIncomplete: 1,
+			wantExecFiles:  1,
+		},
+		{
+			name: "regular_plus_symlink",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "tool"), []byte("bin"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				target := filepath.Join(t.TempDir(), "target")
+				if err := os.WriteFile(target, []byte("x"), 0o666); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "link")); err != nil {
+					t.Skipf("symlink unsupported: %v", err)
+				}
+			},
+			wantIncomplete: 1,
+			wantExecFiles:  1,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			exeDir := c.fileName(OutputID(dummyID(500+i)), "d")
+			if err := os.MkdirAll(exeDir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, exeDir)
+
+			snap, err := ScanDiskCache(dir, ScanOptions{ManagedOnly: true})
+			if err != nil {
+				t.Fatalf("ScanDiskCache: %v", err)
+			}
+			if !snap.Complete {
+				t.Fatalf("expected Complete=true, got errors=%v", snap.ScanErrors)
+			}
+			if snap.IncompleteEntries != tc.wantIncomplete {
+				t.Fatalf("IncompleteEntries = %d, want %d", snap.IncompleteEntries, tc.wantIncomplete)
+			}
+			if snap.Executables.Files != tc.wantExecFiles {
+				t.Fatalf("Executables.Files = %d, want %d", snap.Executables.Files, tc.wantExecFiles)
+			}
+		})
 	}
 }

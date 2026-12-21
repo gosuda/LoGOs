@@ -658,22 +658,29 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 	}
 	if err == nil && info.Size() == size {
 		// Check hash.
+		matched := false
 		if f, err := os.Open(name); err == nil {
 			h := sha256.New()
 			copyToHash(h, f)
 			f.Close()
 			var out2 OutputID
 			h.Sum(out2[:0])
-			if out == out2 {
-				now := c.now()
-				os.Chtimes(name, now, now)
+			matched = out == out2
+		}
+		if matched {
+			now := c.now()
+			if err := os.Chtimes(name, now, now); err == nil {
 				if executableName != "" {
-					os.Chtimes(c.fileName(out, "d"), now, now)
+					if err := os.Chtimes(c.fileName(out, "d"), now, now); err != nil {
+						return err
+					}
 				}
 				return nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
 			}
 		}
-		// Hash did not match. Fall through and rewrite file.
+		// Hash did not match or output disappeared underfoot. Fall through and rewrite file.
 	}
 
 	// Copy file to cache directory.
@@ -697,9 +704,13 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 		// Only one possible zero-length file, so contents are OK too.
 		// Early return here makes sure there's a "last byte" for code below.
 		now := c.now()
-		os.Chtimes(name, now, now)
+		if err := os.Chtimes(name, now, now); err != nil {
+			return err
+		}
 		if executableName != "" {
-			os.Chtimes(c.fileName(out, "d"), now, now)
+			if err := os.Chtimes(c.fileName(out, "d"), now, now); err != nil {
+				return err
+			}
 		}
 		return nil
 	}

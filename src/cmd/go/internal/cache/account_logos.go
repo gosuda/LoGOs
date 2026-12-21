@@ -430,11 +430,9 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 		if outID, ok := parseOutputIDName(name); ok {
 			if info.IsDir() {
 				presentOutputs[outID] = struct{}{}
-				var fileCount int
 				var innerFiles []evictExecFile
 				var dirProtected bool
-				scanTreeReadOnly(full, func(path string, fi fs.FileInfo) {
-					fileCount++
+				validLayout := scanExecutableDirReadOnly(full, func(path string, fi fs.FileInfo) {
 					fileID, allocated, allocSupported, prot := addUniqueFile(snap, seenFiles, &snap.Executables, true, path, fi, opts.IsProtected, idx)
 					if prot {
 						dirProtected = true
@@ -450,7 +448,7 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 						})
 					}
 				}, snap)
-				if fileCount != 1 {
+				if !validLayout {
 					snap.IncompleteEntries++
 				}
 				if idx != nil {
@@ -460,7 +458,7 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 						isDir:      true,
 						modTime:    info.ModTime(),
 						execFiles:  innerFiles,
-						incomplete: fileCount != 1,
+						incomplete: !validLayout,
 						protected:  dirProtected,
 					})
 				}
@@ -496,6 +494,45 @@ func scanHexShard(subdir string, snap *DiskUsageSnapshot, seenFiles map[fileIden
 		}
 		addUniqueFile(snap, seenFiles, &snap.Unclassified, false, full, info, opts.IsProtected, nil)
 	}
+}
+
+// scanExecutableDirReadOnly recursively accounts for bytes under an executable
+// output directory while validating that its immediate layout matches what
+// DiskCache.OutputFile accepts (exactly one regular file child).
+func scanExecutableDirReadOnly(root string, visit func(path string, info fs.FileInfo), snap *DiskUsageSnapshot) bool {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			snap.recordError(root, err)
+		}
+		return false
+	}
+	immediateCount := 0
+	immediateRegular := false
+	for _, de := range entries {
+		full := filepath.Join(root, de.Name())
+		info, err := os.Lstat(full)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				snap.recordError(full, err)
+			}
+			continue
+		}
+		immediateCount++
+		if info.Mode()&fs.ModeSymlink != 0 {
+			snap.SymlinksSkipped++
+			continue
+		}
+		if info.IsDir() {
+			scanTreeReadOnly(full, visit, snap)
+			continue
+		}
+		if info.Mode().IsRegular() {
+			immediateRegular = true
+			visit(full, info)
+		}
+	}
+	return immediateCount == 1 && immediateRegular
 }
 
 func scanTreeReadOnly(root string, visit func(path string, info fs.FileInfo), snap *DiskUsageSnapshot) {

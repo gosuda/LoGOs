@@ -27,8 +27,35 @@ func setEntryTimes(t *testing.T, c *DiskCache, id ActionID, out OutputID, when t
 	}
 }
 
+// requireEvictLockSupport skips tests that require working cross-process
+// exclusive file locks on targets where evict_lock_other_logos.go returns
+// errors.ErrUnsupported (such as AIX, Solaris, and Plan 9).
+func requireEvictLockSupport(t *testing.T, dir string) {
+	t.Helper()
+	lockPath := filepath.Join(dir, evictLockFileName)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
+	if err != nil {
+		t.Fatalf("open lock file: %v", err)
+	}
+	locked, lockErr := tryLockFileExclusive(f)
+	if locked {
+		_ = unlockFile(f)
+	}
+	_ = f.Close()
+	if errors.Is(lockErr, errors.ErrUnsupported) {
+		t.Skipf("skipping: exclusive eviction locks are unsupported (%v)", lockErr)
+	}
+	if lockErr != nil {
+		t.Fatalf("probe exclusive lock: %v", lockErr)
+	}
+	if !locked {
+		t.Fatalf("probe exclusive lock unexpectedly busy")
+	}
+}
+
 func TestEvictOneUseBeforeReused(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -129,6 +156,7 @@ func TestEvictOneUseBeforeReused(t *testing.T) {
 
 func TestEvictSharedPayloadProtectedByNewerAction(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -180,6 +208,7 @@ func TestEvictSharedPayloadProtectedByNewerAction(t *testing.T) {
 
 func TestEvictSingleLargeBuildBackoffAndProtectedShare(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -250,6 +279,7 @@ func TestEvictSingleLargeBuildBackoffAndProtectedShare(t *testing.T) {
 
 func TestEvictActiveLeaseProtectsLongRunningCommand(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -314,6 +344,7 @@ func TestEvictActiveLeaseProtectsLongRunningCommand(t *testing.T) {
 
 func TestEvictMixedVersionGraceWindow(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -347,6 +378,7 @@ func TestEvictMixedVersionGraceWindow(t *testing.T) {
 
 func TestEvictMalformedActionBlocksPayloadDeletion(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -384,6 +416,7 @@ func TestEvictMalformedActionBlocksPayloadDeletion(t *testing.T) {
 
 func TestEvictInterruptedSweepAndUnmanagedUntouched(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -487,6 +520,7 @@ func TestEvictInterruptedSweepAndUnmanagedUntouched(t *testing.T) {
 
 func TestEvictWriteCheckIntervalOnTrim(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -538,6 +572,7 @@ func TestEvictWriteCheckIntervalOnTrim(t *testing.T) {
 
 func TestEvictExecutableDir(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -577,6 +612,7 @@ func TestEvictExecutableDir(t *testing.T) {
 
 func TestEvictConcurrentReadersAndCoalescing(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -631,6 +667,7 @@ func TestEvictHardLinkProtectedAlias(t *testing.T) {
 		t.Skip("skipping inode hard-link test on windows")
 	}
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -728,6 +765,7 @@ func TestEvictDisabledDoesNotLeakReuseMarkersAndTrimPrunesOrphans(t *testing.T) 
 
 func TestEvictCrossInstanceSmallWritesAccumulate(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	now := time.Unix(1_700_000_000, 0)
 	policy := EvictPolicy{
 		SoftBudgetBytes:    1 << 20,
@@ -841,6 +879,7 @@ func (testErrUnsupported) Is(target error) bool {
 
 func TestEvictCopyFileReuseRefreshesMtimeAndPreventsDeletion(t *testing.T) {
 	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -890,5 +929,83 @@ func TestEvictCopyFileReuseRefreshesMtimeAndPreventsDeletion(t *testing.T) {
 	}
 	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
 		t.Fatalf("reused output disappeared: %v", err)
+	}
+}
+
+func TestEvictPutOptionalCoordinatesAndTracksWrites(t *testing.T) {
+	dir := t.TempDir()
+	requireEvictLockSupport(t, dir)
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1_700_000_000, 0)
+	now := base
+	c.now = func() time.Time { return now }
+	c.freeSpace.availableFn = func(string) (uint64, bool) { return 1 << 40, true }
+
+	policy := EvictPolicy{
+		SoftBudgetBytes:    1 << 20,
+		WriteCheckInterval: 4096,
+		OneUseGrace:        1 * time.Hour,
+		MixedVersionGrace:  1 * time.Hour,
+	}
+	c.SetEvictPolicy(policy)
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+
+	// PutOptional write >= WriteCheckInterval triggers a new Trim scan.
+	payload := bytes.Repeat([]byte("p"), 5000)
+	out, size, err := c.PutOptional(ActionID(dummyID(190)), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("PutOptional: %v", err)
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("size = %d, want %d", size, len(payload))
+	}
+	if err := c.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	res, ok := c.LastEvictResult()
+	if !ok || res.SkippedReason != "below-trigger" {
+		t.Fatalf("expected PutOptional write to trigger Trim scan (below-trigger), got %+v (ok=%v)", res, ok)
+	}
+
+	// Age output past grace, then reuse identical bytes via PutOptional from a
+	// separate DiskCache instance whose local eviction policy is disabled.
+	old := base.Add(-48 * time.Hour)
+	setEntryTimes(t, c, ActionID(dummyID(190)), out, old)
+
+	now = base.Add(2 * time.Hour)
+	writer, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer.now = func() time.Time { return now }
+	writer.freeSpace.availableFn = func(string) (uint64, bool) { return 1 << 40, true }
+	out2, _, err := writer.PutOptional(ActionID(dummyID(191)), bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("writer.PutOptional: %v", err)
+	}
+	if out2 != out {
+		t.Fatalf("expected identical output ID")
+	}
+	info, err := os.Stat(c.fileName(out, "d"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(now) {
+		t.Fatalf("expected PutOptional reuse mtime refreshed to %v, got %v", now, info.ModTime())
+	}
+	// Ensure eviction respects the refreshed output mtime.
+	policy.SoftBudgetBytes = 1024
+	policy.IgnoreBackoff = true
+	evRes, err := c.Evict(policy)
+	if err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	if evRes.ReclaimedOutputs != 0 {
+		t.Fatalf("expected output reused via PutOptional to survive Evict, got %+v", evRes)
 	}
 }

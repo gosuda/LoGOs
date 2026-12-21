@@ -180,6 +180,9 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 	var out OutputID
 	h.Sum(out[:0])
 
+	unlockPut := c.acquirePutLock()
+	defer unlockPut()
+
 	if err := c.copyFile(file, "", out, size, 0o666); err != nil {
 		invalidate = true
 		return out, size, err
@@ -188,6 +191,7 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 		invalidate = true
 		return out, size, err
 	}
+	c.recordEvictWrite(size)
 	written = uint64(size)
 	return out, size, nil
 }
