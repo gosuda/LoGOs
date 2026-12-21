@@ -1,0 +1,110 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+stdout '^ok$'
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run .
+stdout '^ok$'
+cd ..
+
+# Reverse the file order: the long file first, the short file second.
+mv a_short.lgo tmp_short.lgo
+mv z_main.lgo a_main.lgo
+mv tmp_short.lgo z_short.lgo
+logos run .
+stdout '^ok$'
+logos eject -o out2
+cd out2
+exec env -u GOROOT $UPROOT1272/bin/go run .
+stdout '^ok$'
+
+-- m/go.mod --
+module example.com/constsliceowners
+
+go 1.27
+
+-- m/a_short.lgo --
+package main
+
+func shortValue() int {
+	return 42
+}
+
+-- m/z_main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+)
+
+func backing() []byte {
+	b := make([]byte, 3, 8)
+	b[0] = 'a'
+	b[1] = 'b'
+	b[2] = 'c'
+	return b
+}
+
+func must(cond bool, msg string) {
+	if !cond {
+		fmt.Println("FAIL", msg)
+		os.Exit(1)
+	}
+}
+
+func trySimple(v const []byte, hi int) (out string, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(runtime.Error); ok {
+				panicked = true
+				out = ""
+			} else {
+				panic(r)
+			}
+		}
+	}()
+	out = string(sliceSimple(v, hi))
+	return out, panicked
+}
+
+func tryTriple(v const []byte, hi int) (out string, panicked bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(runtime.Error); ok {
+				panicked = true
+				out = ""
+			} else {
+				panic(r)
+			}
+		}
+	}()
+	out = string(sliceTriple(v, hi))
+	return out, panicked
+}
+
+func sliceSimple(v const []byte, hi int) const []byte {
+	return v[:hi]
+}
+
+func sliceTriple(v const []byte, hi int) const []byte {
+	return v[0:hi:hi]
+}
+
+func main() {
+	var v const []byte = backing()
+	must(shortValue() == 42, "short file")
+	s, p := trySimple(v, 2)
+	must(!p && s == "ab", "simple within len")
+	s, p = trySimple(v, 5)
+	must(p && s == "", "simple beyond len")
+	s, p = tryTriple(v, 3)
+	must(!p && s == "abc", "triple within len")
+	s, p = tryTriple(v, 5)
+	must(p && s == "", "triple beyond len")
+	fmt.Println("ok")
+}
