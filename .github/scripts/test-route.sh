@@ -100,4 +100,63 @@ GITHUB_EVENT_NAME=workflow_dispatch INPUT_SUITES=gc \
 expect core=true
 expect gc=true
 expect regression=true
+expect build=true
+
+failures=0
+dispatch() {
+  local suites=$1 ci=$2 status=0 flag
+  shift 2
+  : > "$scratch/output"
+  GITHUB_EVENT_NAME=workflow_dispatch INPUT_SUITES="$suites" GITHUB_ACTIONS="$ci" \
+    GITHUB_OUTPUT="$scratch/output" bash "$router" > "$scratch/stdout" 2> "$scratch/stderr" || status=$?
+  if [ "$1" = reject ]; then
+    if [ "$status" -ne 0 ] && [ ! -s "$scratch/output" ] && grep -Fqi -- "$2" "$scratch/stderr"; then
+      return
+    fi
+    printf 'dispatch %q: expected rejection mentioning %q before any output\n' "$suites" "$2" >&2
+  elif [ "$status" -eq 0 ]; then
+    for flag in "$@"; do
+      (expect "$flag") || failures=$((failures + 1))
+    done
+    return
+  else
+    printf 'dispatch %q: unexpected exit %d\n' "$suites" "$status" >&2
+  fi
+  cat "$scratch/stderr" "$scratch/output" >&2
+  failures=$((failures + 1))
+}
+
+dispatch all true core=true ssa=true gc=true compiler=true cgo=true dogfood=true \
+  gate_any=true regression=true build=true bench=false
+dispatch "gates dogfood" true dogfood=true gate_any=true core=false regression=false build=true
+if ! grep -Eq '^gates=fixture-gate[[:space:]]*$' "$scratch/output"; then
+  printf 'dispatch gates dogfood: missing fixture gate\n' >&2
+  failures=$((failures + 1))
+fi
+dispatch "ssa gc" true ssa=true gc=true core=true regression=true compiler=false gates=-
+dispatch "core cgo" true core=true cgo=true regression=true
+for suite in ssa compiler; do
+  dispatch "$suite" true "$suite=true" core=false regression=true
+done
+
+dispatch regression true regression=true core=false build=true
+dispatch compilr true reject compilr
+dispatch "" true reject suites
+dispatch ssaa true reject ssaa
+dispatch "ssa ssaa" true reject ssaa
+dispatch "   " true reject suites
+dispatch bench true reject "bench suite runs only on pull requests"
+dispatch "gc bench" true reject "bench suite runs only on pull requests"
+
+printf 'ssa\n' > .github/scripts/only
+dispatch all false ssa=true build=true gates=- core=false gc=false compiler=false \
+  cgo=false dogfood=false gate_any=false regression=false
+git add .github/scripts/only
+git commit -qm committed-only
+dispatch all true reject .github/scripts/only
+
+if [ "$failures" -ne 0 ]; then
+  printf 'Routing controls failed: %s failure(s).\n' "$failures" >&2
+  exit 1
+fi
 printf 'Routing regression cases passed.\n'
