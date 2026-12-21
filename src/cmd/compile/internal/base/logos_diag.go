@@ -43,6 +43,9 @@ type logosMsg struct {
 }
 
 func LogosReport(d LogosDiag) {
+	if !logosEditable(d.Pos, d.End) {
+		d.Fixes = nil
+	}
 	text := "[" + d.Rule + "] " + d.Message
 	warn := d.Severity == "warn"
 	if warn {
@@ -189,10 +192,7 @@ func logosSpan(pos, end src.XPos) jsonSpan {
 	if !pos.IsKnown() || Ctxt == nil {
 		return jsonSpan{}
 	}
-	if !end.IsKnown() || end.Before(pos) {
-		end = pos
-	}
-	p, e := Ctxt.OutermostPos(pos), Ctxt.OutermostPos(end)
+	p, e := logosBounds(pos, end)
 	s := jsonSpan{
 		StartLine: int(p.RelLine()), StartCol: int(p.RelCol()),
 		EndLine: int(e.RelLine()), EndCol: int(e.RelCol()),
@@ -203,6 +203,30 @@ func logosSpan(pos, end src.XPos) jsonSpan {
 		s.ByteOffset, s.ByteLen = start, max(0, stop-start)
 	}
 	return s
+}
+
+// logosBounds resolves the published ends of a diagnostic span; an unknown
+// or inverted end collapses onto pos.
+func logosBounds(pos, end src.XPos) (src.Pos, src.Pos) {
+	if !end.IsKnown() || end.Before(pos) {
+		end = pos
+	}
+	return Ctxt.OutermostPos(pos), Ctxt.OutermostPos(end)
+}
+
+// logosEditable reports whether the logical span by which autofix edits
+// are addressed is the physical source span the diagnostic was found in:
+// both ends lie in one file and no line directive remaps either of them.
+func logosEditable(pos, end src.XPos) bool {
+	if !pos.IsKnown() || Ctxt == nil {
+		return false
+	}
+	p, e := logosBounds(pos, end)
+	return p.Filename() == e.Filename() && logosUnmapped(p) && logosUnmapped(e)
+}
+
+func logosUnmapped(p src.Pos) bool {
+	return p.RelFilename() == p.Filename() && p.RelLine() == p.Line() && p.RelCol() == p.Col()
 }
 
 var lineStarts = make(map[string][]int)

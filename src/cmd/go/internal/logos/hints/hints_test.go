@@ -524,8 +524,8 @@ func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
 					badDiag = d
 				}
 			}
-			if count != 2 || okDiag == nil || badDiag == nil || len(badDiag.AutofixCandidates) != 2 {
-				t.Fatalf("diagnostics %+v, want physical line 6 and remapped line %d nil findings with 2 fixes", diags, tt.spanLine)
+			if count != 2 || okDiag == nil || badDiag == nil || len(okDiag.AutofixCandidates) != 2 || len(badDiag.AutofixCandidates) != 0 {
+				t.Fatalf("diagnostics %+v, want two fixes on physical line 6 and no fixes on remapped line %d", diags, tt.spanLine)
 			}
 			okRange := Range{Start: startOf(t, f.src, "\treturn u.Name"), End: endOf(t, f.src, "\treturn u.Name")}
 			okActions := CodeActions([]Diagnostic{*okDiag}, f.src, okRange)
@@ -542,7 +542,9 @@ func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
 				checkEdit(t, a, preview)
 				delete(want, a.Title)
 			}
-			if actions := CodeActions([]Diagnostic{*badDiag}, f.src, wholeFile); len(actions) != 0 {
+			remapped := *badDiag
+			remapped.AutofixCandidates = okDiag.AutofixCandidates
+			if actions := CodeActions([]Diagnostic{remapped}, f.src, wholeFile); len(actions) != 0 {
 				t.Errorf("CodeActions for remapped span offered %d edits, first %+v; want none", len(actions), actions[0])
 			}
 		})

@@ -13,6 +13,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"cmd/internal/obj"
+	"cmd/internal/src"
 )
 
 func TestSplitRuleTag(t *testing.T) {
@@ -124,5 +127,61 @@ func TestByteOffset(t *testing.T) {
 	}
 	if _, ok := byteOffset(filepath.Join(t.TempDir(), "missing.go"), 1, 1); ok {
 		t.Error("byteOffset of an unreadable file succeeded")
+	}
+}
+
+func TestLogosReportFixesNeedPhysicalSpan(t *testing.T) {
+	saved := Ctxt
+	Ctxt = new(obj.Link)
+	ResetErrors()
+	t.Cleanup(func() {
+		Ctxt = saved
+		ResetErrors()
+	})
+	mainBase := src.NewFileBase("/w/main.lgo", "/w/main.lgo")
+	otherBase := src.NewFileBase("/w/other.lgo", "/w/other.lgo")
+	toMain := src.NewLinePragmaBase(src.MakePos(otherBase, 7, 1), "/w/main.lgo", "/w/main.lgo", 3, 1)
+	identity := src.NewLinePragmaBase(src.MakePos(mainBase, 10, 1), "/w/main.lgo", "/w/main.lgo", 10, 1)
+	shifted := src.NewLinePragmaBase(src.MakePos(mainBase, 20, 1), "/w/main.lgo", "/w/main.lgo", 30, 1)
+	at := func(b *src.PosBase, line, col uint) src.XPos {
+		return Ctxt.PosTable.XPos(src.MakePos(b, line, col))
+	}
+	for _, tc := range []struct {
+		name               string
+		pos, end           src.XPos
+		startLine, endLine int
+		startCol, endCol   int
+		fixes              int
+	}{
+		{"physical", at(mainBase, 5, 2), at(mainBase, 5, 22), 5, 5, 2, 22, 1},
+		{"identity directive", at(identity, 12, 2), at(identity, 12, 22), 12, 12, 2, 22, 1},
+		{"other file mapped onto main", at(toMain, 7, 2), at(toMain, 7, 22), 3, 3, 2, 22, 0},
+		{"same file remapped", at(shifted, 21, 2), at(shifted, 21, 22), 31, 31, 2, 22, 0},
+		{"only end remapped", at(mainBase, 19, 2), at(shifted, 20, 9), 19, 30, 2, 9, 0},
+	} {
+		LogosReport(LogosDiag{
+			Rule: "slop::discarded_error", Severity: "deny", Pos: tc.pos, End: tc.end, Message: tc.name,
+			Fixes: []LogosFix{{Description: "add ? to propagate the error", Replacement: "f()?"}},
+		})
+		m := record(t, logosRecord(errorMsgs[len(errorMsgs)-1]))
+		if m["file"] != "/w/main.lgo" || m["rule_id"] != "slop::discarded_error" || m["message"] != tc.name {
+			t.Errorf("%s: record = %v", tc.name, m)
+		}
+		span := m["span"].(map[string]any)
+		got := []any{span["start_line"], span["start_col"], span["end_line"], span["end_col"]}
+		want := []any{float64(tc.startLine), float64(tc.startCol), float64(tc.endLine), float64(tc.endCol)}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: span = %v, want %v", tc.name, got, want)
+		}
+		fixes := m["autofix_candidates"].([]any)
+		if len(fixes) != tc.fixes {
+			t.Errorf("%s: autofix_candidates = %v, want %d", tc.name, fixes, tc.fixes)
+		}
+		if tc.fixes > 0 && fixes[0].(map[string]any)["replacement"] != "f()?" {
+			t.Errorf("%s: replacement = %v", tc.name, fixes[0])
+		}
+	}
+	if len(errorMsgs) != 5 || numErrors != 5 {
+		t.Errorf("reported %d diagnostics, %d errors; want 5, 5", len(errorMsgs), numErrors)
 	}
 }

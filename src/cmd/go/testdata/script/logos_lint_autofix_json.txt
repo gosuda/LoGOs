@@ -16,6 +16,13 @@ stderr '"description":"replace the verb with %w"'
 ! stderr 'add \? to propagate the error'
 cd ..
 
+cd mapped
+! logos lint --json-diagnostics ./...
+stderr '"file":"[^"]*main\.lgo","span":\{"start_line":3,"start_col":2,.*os\.Remove\(\\"moved\\"\).*"autofix_candidates":\[\]'
+stderr '"file":"[^"]*main\.lgo","span":\{"start_line":6,"start_col":2,.*os\.Remove\(\\"kept\\"\).*"description":"add \? to propagate the error","replacement":"os\.Remove\(\\"kept\\"\)\?"'
+! stderr '"replacement":"os\.Remove\(\\"moved\\"\)\?"'
+cd ..
+
 -- lgo/go.mod --
 module example.com/goafix
 
@@ -66,4 +73,34 @@ func drop() error {
 
 func main() {
 	fmt.Println(wrap(nil), drop())
+}
+
+-- mapped/go.mod --
+module example.com/goafixmapped
+
+go 1.27
+
+-- mapped/main.lgo --
+package main
+
+import "os"
+
+func keep() error {
+	os.Remove("kept")
+	return nil
+}
+
+func main() {
+	println(keep(), moved())
+}
+
+-- mapped/other.lgo --
+package main
+
+import "os"
+
+func moved() error {
+//line main.lgo:3:1
+	os.Remove("moved")
+	return nil
 }
