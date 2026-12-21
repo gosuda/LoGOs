@@ -44,17 +44,7 @@ cat "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
 grep -F 'child enabled: got false want true' "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
 go test -count=1 -short runtime -run '^TestLogosAutovecPanicOnFault$'
 GOEXPERIMENT=simd GOAMD64=v3 go run ../test/logos/run/autovec_fault.go
-mutation="$RUNNER_TEMP/autovec-shift-mutation"
-mkdir "$mutation"
-"$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'op, scalarCount = p.lane.signedRight, true' 'op, scalarCount = p.lane.right, true' "$mutation" > "$mutation/overlay.json"
-if go test -count=1 -short -overlay="$mutation/overlay.json" cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$' > "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt" 2>&1; then
-  cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-  printf 'signed-shift mutation unexpectedly passed\n' >&2
-  exit 1
-fi
-cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-grep -E 'missing vector operation ShiftAllRightInt(16x8|32x4)' "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-go test -count=1 -short cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$'
+bash ../.github/scripts/ssa-shift-probe.sh
 mutation="$RUNNER_TEMP/autovec-start-mutation"
 mkdir "$mutation"
 "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'OpLeq64U, typ.Bool, count, distance' 'OpLeq64U, typ.Bool, end, distance' "$mutation" > "$mutation/overlay.json"
