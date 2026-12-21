@@ -4,7 +4,11 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { summarize, paired, classify, parseBenchLine, parseCpus } from "./latency.mjs";
+import { summarize, paired, classify, parseBenchLine, parseCpus, runPerfDiagnostic } from "./latency.mjs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { run } from "./common.mjs";
 
 const sample = (nanoseconds, index) => ({ index, nanoseconds });
 
@@ -193,4 +197,41 @@ test("parseCpus accepts indices and ranges and rejects malformed specs", () => {
   for (const bad of ["", "abc", "-1", "5-3", "1,,2", "0x10", "1-", "-2", "9007199254740992", "0-99999999999"]) {
     assert.throws(() => parseCpus(bad), /cpu spec/, bad);
   }
+});
+
+const sleeperArgs = ["-e", "setTimeout(() => {}, 10000);"];
+
+function diagnosticDirectory(t) {
+  const directory = mkdtempSync(join(tmpdir(), "logos-latency-diagnostic-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+test("runPerfDiagnostic returns ETIMEDOUT with null status instead of throwing on timeout", (t) => {
+  const directory = diagnosticDirectory(t);
+  const log = join(directory, "diagnostic-timeout");
+  const timeout = 250;
+  const result = runPerfDiagnostic(process.execPath, sleeperArgs, { env: {}, cwd: directory, log, timeout });
+  assert.equal(result.status, null);
+  assert.equal(result.errorCode, "ETIMEDOUT");
+  assert.equal(JSON.parse(readFileSync(log + ".json", "utf8")).status, null);
+});
+
+test("runPerfDiagnostic returns a nonzero diagnostic exit status without throwing", (t) => {
+  const directory = diagnosticDirectory(t);
+  const log = join(directory, "diagnostic-nonzero");
+  const timeout = 5000;
+  const result = runPerfDiagnostic(process.execPath, ["-e", "process.exit(3);"], { env: {}, cwd: directory, log, timeout });
+  assert.equal(result.status, 3);
+  assert.equal(result.errorCode, null);
+});
+
+test("run() still throws ETIMEDOUT on timeout for ordinary commands", (t) => {
+  const directory = diagnosticDirectory(t);
+  const log = join(directory, "ordinary-timeout");
+  const timeout = 250;
+  assert.throws(
+    () => run(process.execPath, sleeperArgs, { env: {}, cwd: directory, log, timeout }),
+    (error) => error.code === "ETIMEDOUT",
+  );
 });

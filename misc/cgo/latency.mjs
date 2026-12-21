@@ -138,6 +138,16 @@ function benchArgs(iterations) {
     "-test.benchtime=" + benchtime, "-test.benchmem"];
 }
 
+export function runPerfDiagnostic(command, args, options) {
+  try {
+    const result = run(command, args, { ...options, allowFailure: true });
+    return { status: result.status, errorCode: null };
+  } catch (error) {
+    if (error?.code === "ETIMEDOUT") return { status: null, errorCode: "ETIMEDOUT" };
+    throw error;
+  }
+}
+
 function optionalText(path) {
   try {
     return readFileSync(path, "utf8").trim();
@@ -265,10 +275,10 @@ function main() {
     for (const phase of phases) {
       const log = join(directory, phase, "diagnostic");
       const before = cpuSample(cpu);
-      const result = run(taskset, ["-c", String(cpu), "perf", "stat", "-e",
+      const result = runPerfDiagnostic(taskset, ["-c", String(cpu), "perf", "stat", "-e",
         "task-clock,cpu-migrations,context-switches,cycles", "--", builds[phase].binary,
-        ...benchArgs(iterations)], { env: environments[phase], log, timeout: 60000, allowFailure: true });
-      saveJSON(log + "-cpu.json", { before, after: cpuSample(cpu), status: result.status });
+        ...benchArgs(iterations)], { env: environments[phase], log, timeout: 60000 });
+      saveJSON(log + "-cpu.json", { before, after: cpuSample(cpu), status: result.status, errorCode: result.errorCode });
       if (result.status !== 0) console.error("CPU diagnostics unavailable; see " + log + ".stderr");
     }
   }
