@@ -153,7 +153,15 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		info.LogosCtFinish = prepared.finish
 		changed = true
 	}
-	for file, blanks := range unionImportEdits(info, src, edits, unionEdits) {
+	importEdits, err := unionImportEdits(info, src, edits, unionEdits)
+	if err != nil {
+		var pos syntax.Pos
+		if e, ok := err.(*unionImportError); ok {
+			pos, err = e.pos, e.err
+		}
+		base.ErrorfAt(new(fileLower).makeXPos(pos), 0, "logos eject: %v", err)
+	}
+	for file, blanks := range importEdits {
 		edits[file] = append(edits[file], blanks...)
 	}
 	clear(interpKinds) // Kinds of originals a const for replaced are never consumed; drop them with the rest.
