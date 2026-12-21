@@ -104,12 +104,7 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u == nil {
 		return hintsSnapshot{}
 	}
-	buffers := make(map[string][]byte, len(p.st.docs))
-	versions := make(map[string]int, len(p.st.docs))
-	for path, doc := range p.st.docs {
-		buffers[path] = doc.text.data
-		versions[path] = doc.version
-	}
+	buffers, versions := p.st.overlayLocked()
 	if u.hintsOK {
 		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints, buffers: buffers, versions: versions}
 	}

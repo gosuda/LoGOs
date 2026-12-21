@@ -244,6 +244,7 @@ func (p *Proxy) updateOutside(method, key string, id versionedID, changes []cont
 		}
 	case "textDocument/didClose":
 		delete(p.outside, key)
+		p.st.putOutside(key, nil)
 		return doc != nil
 	default:
 		return doc != nil
@@ -254,6 +255,9 @@ func (p *Proxy) updateOutside(method, key string, id versionedID, changes []cont
 	}
 	doc.text, doc.version = next, id.Version
 	p.outside[key] = doc
+	if isLogosPath(key) {
+		p.st.putOutside(key, doc.text)
+	}
 	return true
 }
 
@@ -269,6 +273,7 @@ func (p *Proxy) activateOutside(path string) {
 		if doc.text != nil && isLogosPath(name) && filepath.Dir(name) == dir {
 			p.st.setDoc(doc.uri, name, doc.version, doc.text)
 			delete(p.outside, name)
+			p.st.dropOutside(name)
 		}
 	}
 }
@@ -281,7 +286,10 @@ func (p *Proxy) didOpen(m *message) {
 	}
 	item := params.TextDocument
 	path := p.docPath(item.URI)
-	delete(p.outside, path)
+	if path != "" {
+		delete(p.outside, path)
+		p.st.putOutside(path, nil)
+	}
 	if path != "" {
 		if len(item.Text) > maxDocBytes {
 			p.logf("didOpen: ignoring oversized document %s", path)
@@ -386,7 +394,10 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
-	delete(p.outside, path)
+	if path != "" {
+		delete(p.outside, path)
+		p.st.putOutside(path, nil)
+	}
 	unsaved := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)

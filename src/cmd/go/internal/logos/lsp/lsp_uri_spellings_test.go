@@ -293,6 +293,171 @@ func TestProxyOutsidePackageUsesNewSibling(t *testing.T) {
 	}
 }
 
+func TestProxyOutsideDependencyEdits(t *testing.T) {
+	depDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const depDisk = "package dep\n\nfunc Thing() int { return 1 }\n"
+	depPath := filepath.Join(depDir, "dep.lgo")
+	if err := os.WriteFile(depPath, []byte(depDisk), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.com/dep\n\ngo 1.27\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	unrelatedDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unrelatedPath := filepath.Join(unrelatedDir, "unrelated.lgo")
+	const unrelatedText = "package unrelated\n\nfunc Other() int { return 2 }\n"
+	if err := os.WriteFile(unrelatedPath, []byte(unrelatedText), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	const importer = "package app\n\nimport (\n\t\"os\"\n\n\t\"example.com/dep\"\n)\n\nvar _ = dep.Thing\n\nfunc Read(path string) (string, error) {\n\tdata := os.ReadFile(path)?\n\treturn string(data), nil\n}\n"
+	rec := new(hintsRecorder)
+	f := newFixture(t, map[string]string{
+		"go.mod":  "module example.com/app\n\ngo 1.27\n\nrequire example.com/dep v0.0.0\n\nreplace example.com/dep => " + depDir + "\n",
+		"app.lgo": importer,
+	}, fixtureOptions{
+		Tune: func(f *fixture, o *Options) {
+			f.comp.setClosure(f.root, depDir)
+			o.Hints = rec.serve
+			o.HintsJSON = rec.run
+		},
+	})
+	importerPath := f.path("app.lgo")
+	depURI := pathURI(depPath)
+	unrelatedURI := pathURI(unrelatedPath)
+	importerCompiles := func() []map[string][]byte {
+		dirs := f.comp.lowerCalls()
+		buffers := f.comp.bufferCalls()
+		if len(dirs) != len(buffers) {
+			t.Fatalf("recorded %d compilation dirs and %d buffer sets", len(dirs), len(buffers))
+		}
+		var out []map[string][]byte
+		for i, dir := range dirs {
+			if dir == f.root {
+				out = append(out, buffers[i])
+			}
+		}
+		return out
+	}
+	hoverImporter := func() {
+		operand := shift(findPos(t, importer, "ReadFile(path)?", 0), len("ReadFile("))
+		f.client.call("textDocument/hover", positionParams(f.uri("app.lgo"), operand))
+	}
+	checkUnrelated := func() {
+		t.Helper()
+		for _, dir := range f.comp.lowerCalls() {
+			if dir == unrelatedDir {
+				t.Errorf("unrelated outside open triggered a compilation of %s", unrelatedDir)
+			}
+		}
+		for _, m := range f.received() {
+			if strings.Contains(string(m.Params), unrelatedURI) {
+				t.Errorf("gopls received unrelated outside document %s: %s", m.Method, m.Params)
+			}
+		}
+	}
+
+	hintRuns := 0
+	checkHints := func(wantDep string, wantDepPresent bool) {
+		t.Helper()
+		runs, calls := rec.snapshot()
+		hintRuns++
+		if runs != hintRuns {
+			t.Fatalf("hints runner ran %d times, want %d after the importer hover", runs, hintRuns)
+		}
+		if len(calls) != runs || calls[len(calls)-1].method != "textDocument/hover" {
+			t.Fatalf("hints hook calls = %+v, want one hover call per hints run", calls)
+		}
+		rec.mu.Lock()
+		recorded := rec.buffers[len(rec.buffers)-1]
+		buffers := make(map[string][]byte, len(recorded))
+		for path, data := range recorded {
+			buffers[path] = append([]byte(nil), data...)
+		}
+		rec.mu.Unlock()
+		if got := string(buffers[importerPath]); got != importer {
+			t.Errorf("hints for the importer hover saw importer %q, want %q", got, importer)
+		}
+		if wantDepPresent {
+			if got := string(buffers[depPath]); got != wantDep {
+				t.Errorf("hints for the importer hover saw dependency %q, want %q", got, wantDep)
+			}
+		} else if edited, ok := buffers[depPath]; ok {
+			t.Errorf("hints for the importer hover after dependency close still carried unsaved buffer %q, want no dependency buffer", edited)
+		}
+	}
+
+	// Control: an unrelated outside open compiles nothing and reaches no server.
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: unrelatedURI, LanguageID: "logos", Version: 1, Text: unrelatedText,
+	}})
+	f.sync()
+	if got := f.comp.lowerCalls(); len(got) != 0 {
+		t.Errorf("unrelated outside open triggered compilations %v, want none", got)
+	}
+	checkUnrelated()
+
+	f.open("app.lgo", 1)
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: depURI, LanguageID: "logos", Version: 1, Text: depDisk,
+	}})
+	depEdited1 := depDisk + "// edit1\n"
+	f.client.notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: depURI, Version: 2},
+		ContentChanges: []contentChange{{Text: depEdited1}},
+	})
+	hoverImporter()
+	compiles := importerCompiles()
+	if len(compiles) == 0 {
+		t.Fatal("importer hover triggered no compilation")
+	}
+	if got := string(compiles[0][depPath]); got != depEdited1 {
+		t.Errorf("first importer compilation saw dependency %q, want unsaved edit %q", got, depEdited1)
+	}
+	if got := string(compiles[0][importerPath]); got != importer {
+		t.Errorf("first importer compilation saw importer %q, want %q", got, importer)
+	}
+	f.sync()
+	checkUnrelated()
+	compiled := len(importerCompiles())
+	checkHints(depEdited1, true)
+
+	depEdited2 := depDisk + "// edit2\n"
+	f.client.notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: depURI, Version: 3},
+		ContentChanges: []contentChange{{Text: depEdited2}},
+	})
+	hoverImporter()
+	compiles = importerCompiles()
+	if len(compiles) <= compiled {
+		t.Fatalf("second dependency edit did not invalidate the importer: %d compilations before and after", compiled)
+	}
+	if got := string(compiles[len(compiles)-1][depPath]); got != depEdited2 {
+		t.Errorf("importer compilation after second edit saw dependency %q, want unsaved edit %q", got, depEdited2)
+	}
+	checkHints(depEdited2, true)
+
+	f.client.notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: depURI}})
+	hoverImporter()
+	compiles = importerCompiles()
+	if len(compiles) == 0 {
+		t.Fatal("no importer compilation after dependency close")
+	}
+	last := compiles[len(compiles)-1]
+	if edited, ok := last[depPath]; ok {
+		t.Errorf("importer compilation after dependency close still carried unsaved buffer %q, want the disk dependency", edited)
+	}
+	if got := string(last[importerPath]); got != importer {
+		t.Errorf("importer compilation after dependency close saw importer %q, want %q", got, importer)
+	}
+	checkHints("", false)
+}
+
 func TestProxyOutsideLogosOversizedOpenRecovery(t *testing.T) {
 	f := newFixture(t, nil, fixtureOptions{})
 	path := filepath.Join(t.TempDir(), "outside.lgo")

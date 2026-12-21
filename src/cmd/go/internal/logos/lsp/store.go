@@ -43,6 +43,10 @@ type store struct {
 	oversized map[string]*document
 	units     map[string]*unit
 	flights   map[string]chan struct{}
+
+	// outside holds compiler-only mirrors of open outside .lgo documents,
+	// guarded by mu; never admitted as docs, units, or virtual documents.
+	outside map[string]*text
 }
 
 func (s *store) init() {
@@ -50,6 +54,7 @@ func (s *store) init() {
 	s.oversized = make(map[string]*document)
 	s.units = make(map[string]*unit)
 	s.flights = make(map[string]chan struct{})
+	s.outside = make(map[string]*text)
 }
 
 func (s *store) open(path string) bool {
@@ -65,6 +70,7 @@ func (s *store) setDoc(uri, path string, version int, t *text) {
 }
 
 func (s *store) putLocked(path string, doc *document) {
+	delete(s.outside, path)
 	if doc.text == nil {
 		s.oversized[path] = doc
 		if s.docs[path] != nil {
@@ -105,6 +111,7 @@ func (s *store) forget(path string) bool {
 	s.mu.Lock()
 	doc := s.docs[path]
 	delete(s.oversized, path)
+	delete(s.outside, path)
 	if doc == nil {
 		s.mu.Unlock()
 		return false
@@ -126,13 +133,51 @@ func (s *store) touchLocked(path string) {
 	if s.units[dir] == nil {
 		s.units[dir] = &unit{dir: dir}
 	}
+	s.invalidateLocked(dir, true)
+}
+
+// Outside edits (own=false) skip the unit for dir itself: activateOutside
+// promotes same-directory docs on request.
+func (s *store) invalidateLocked(dir string, own bool) {
 	for _, u := range s.units {
-		if u.dir == dir || u.dirs[dir] {
+		if (u.dirs[dir] && u.dir != dir) || (own && u.dir == dir) {
 			u.dirty = true
 			u.gen++
 			u.hintsOK = false
 		}
 	}
+}
+
+func (s *store) putOutside(path string, t *text) {
+	if path == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outside == nil {
+		s.outside = make(map[string]*text)
+	}
+	if t == nil {
+		if _, ok := s.outside[path]; ok {
+			delete(s.outside, path)
+			s.invalidateLocked(filepath.Dir(path), false)
+		}
+		return
+	}
+	if existing := s.outside[path]; existing != nil && bytes.Equal(existing.data, t.data) {
+		return
+	}
+	s.outside[path] = t
+	s.invalidateLocked(filepath.Dir(path), false)
+}
+
+func (s *store) dropOutside(path string) {
+	if path == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.outside, path)
 }
 
 func (s *store) dropUnitLocked(dir string) {
@@ -154,6 +199,26 @@ func (s *store) unitNeed() map[string]bool {
 		maps.Copy(need, u.paths)
 	}
 	return need
+}
+
+// overlayLocked snapshots buffers and versions for compilation.
+// The caller holds mu. Outside mirrors are compiler input only;
+// workspace documents win, and versions are doc-only (outside mirrors
+// have no version).
+func (s *store) overlayLocked() (buffers map[string][]byte, versions map[string]int) {
+	buffers = make(map[string][]byte, len(s.docs)+len(s.outside))
+	versions = make(map[string]int, len(s.docs))
+	for path, doc := range s.docs {
+		buffers[path] = doc.text.data
+		versions[path] = doc.version
+	}
+	// Outside mirrors are compiler input only; workspace documents win.
+	for path, t := range s.outside {
+		if _, ok := buffers[path]; !ok && t != nil {
+			buffers[path] = t.data
+		}
+	}
+	return buffers, versions
 }
 
 func (p *Proxy) ensure(ctx context.Context) {
@@ -193,12 +258,7 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
-		buffers := make(map[string][]byte, len(p.st.docs))
-		versions := make(map[string]int, len(p.st.docs))
-		for path, doc := range p.st.docs {
-			buffers[path] = doc.text.data
-			versions[path] = doc.version
-		}
+		buffers, versions := p.st.overlayLocked()
 		p.st.mu.Unlock()
 
 		low, diags, err := p.compile(ctx, dir, buffers)
