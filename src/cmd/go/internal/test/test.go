@@ -1930,7 +1930,7 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 		}
 		return false
 	}
-	testInputsID, err := computeTestInputsID(a, data)
+	testInputsID, err := computeTestInputsID(a, data, nil)
 	if err != nil {
 		return false
 	}
@@ -2013,57 +2013,89 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 var errBadTestInputs = errors.New("error parsing test inputs")
 var testlogMagic = []byte("# test log\n") // known to testing/internal/testdeps/deps.go
 
-// computeTestInputsID computes the "test inputs ID"
-// (see comment in tryCacheWithID above) for the
-// test log.
-func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error) {
+type testInputLog struct {
+	root    string
+	prevDir string
+	save    *bytes.Buffer
+}
+
+func (log *testInputLog) parse(line []byte) (op, name string, ok bool) {
+	op, name, ok = strings.Cut(string(line), " ")
+	if !ok {
+		return
+	}
+	switch op {
+	case "getenv":
+	case "chdir":
+		log.prevDir = ""
+	case "stat+", "open+":
+		dir, _ := filepath.Split(name)
+		if log.save != nil || log.prevDir == "" || dir != "" {
+			return "", "", false
+		}
+		return op[:len(op)-1], log.prevDir + name, true
+	case "stat", "open":
+		dir, base := filepath.Split(name)
+		if log.save != nil && len(dir) > 1 && dir == log.prevDir && filepath.VolumeName(base) == "" {
+			log.save.WriteString(op)
+			log.save.WriteString("+ ")
+			log.save.WriteString(base)
+			log.save.WriteByte('\n')
+			return
+		}
+		log.prevDir = dir
+	default:
+		return "", "", false
+	}
+	if log.save != nil {
+		log.save.Write(line)
+		log.save.WriteByte('\n')
+	}
+	return
+}
+
+// A replay log must preserve the spelling and order of file operations even
+// outside the root: any path component could become a symlink into the root.
+// Only the directory prefix shared with the previous file is redundant.
+func computeTestInputsID(a *work.Action, testlog []byte, inputs *bytes.Buffer) (cache.ActionID, error) {
 	testlog = bytes.TrimPrefix(testlog, testlogMagic)
+	log := testInputLog{root: a.Package.Root, save: inputs}
+	if inputs != nil {
+		inputs.Write(testlogMagic)
+	}
 	h := cache.NewHash("testInputs")
-	// The runtime always looks at GODEBUG, without telling us in the testlog.
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
 		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
 	}
 	pwd := a.Package.Dir
-	for _, line := range bytes.Split(testlog, []byte("\n")) {
+	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
 		if len(line) == 0 {
 			continue
 		}
-		s := string(line)
-		op, name, found := strings.Cut(s, " ")
-		if !found {
+		op, name, ok := log.parse(line)
+		if !ok {
 			if cache.DebugTest {
 				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
 			}
 			return cache.ActionID{}, errBadTestInputs
 		}
 		switch op {
-		default:
-			if cache.DebugTest {
-				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
-			}
-			return cache.ActionID{}, errBadTestInputs
 		case "getenv":
 			fmt.Fprintf(h, "env %s %x\n", name, hashGetenv(name))
 		case "chdir":
-			pwd = name // always absolute
+			pwd = name
 			fmt.Fprintf(h, "chdir %s %x\n", name, hashStat(name))
-		case "stat":
+		case "stat", "open":
 			if !filepath.IsAbs(name) {
 				name = filepath.Join(pwd, name)
 			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if log.root == "" || search.InDir(name, log.root) == "" {
+				continue
 			}
-			fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
-		case "open":
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(pwd, name)
-			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if op == "stat" {
+				fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
+				continue
 			}
 			fh, err := hashOpen(name)
 			if err != nil {
@@ -2075,8 +2107,7 @@ func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error)
 			fmt.Fprintf(h, "open %s %x\n", name, fh)
 		}
 	}
-	sum := h.Sum()
-	return sum, nil
+	return h.Sum(), nil
 }
 
 func hashGetenv(name string) cache.ActionID {
@@ -2186,10 +2217,12 @@ func (c *runCache) saveOutput(a *work.Action) {
 		}
 		return
 	}
-	testInputsID, err := computeTestInputsID(a, testlog)
+	inputs := bytes.NewBuffer(testlog[:0])
+	testInputsID, err := computeTestInputsID(a, testlog, inputs)
 	if err != nil {
 		return
 	}
+	testlog = inputs.Bytes()
 	var coverProfile []byte
 	if testCoverProfile != "" {
 		coverProfile, err = os.ReadFile(coverProfTempFile(a))
