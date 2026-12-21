@@ -14,6 +14,13 @@ cp $GOROOT/lib/wasm/wasm_exec.js lgo/wasm_exec.js
 cp $GOROOT/lib/wasm/wasm_exec.js gomod/wasm_exec.js
 cp $GOROOT/lib/wasm/wasm_exec.js goimpl/wasm_exec.js
 
+cd gomod
+go build -o startup.wasm ./startup
+exec node ../startup.mjs
+stdout '^guest one two: configured$'
+stdout '^js: $'
+cd ..
+
 cd lgo
 logos build -o app.wasm .
 exists app.wasm
@@ -297,6 +304,38 @@ cmp wasi.loader.mjs ../lgo.loader.mjs
 exec node ../wasi.mjs wasi.wasm wasi.loader.mjs
 stdout '^wasi-ok$'
 cd ..
+
+-- gomod/startup/main.go --
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func init() {
+	fmt.Printf("%s: %s\n", strings.Join(os.Args, " "), os.Getenv("MESSAGE"))
+	os.Exit(3)
+}
+
+func main() {}
+
+-- startup.mjs --
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { instantiateLogos } from "./gomod/startup.loader.mjs";
+
+const bytes = readFileSync("startup.wasm");
+const codes = [];
+const guest = await instantiateLogos(bytes, {}, {
+  argv: ["guest", "one", "two"],
+  env: { MESSAGE: "configured" },
+  exit: code => codes.push(code),
+});
+assert.deepEqual(codes, [3]);
+assert.equal(guest.exitCode, 3);
+assert.equal((await instantiateLogos(bytes, {})).exitCode, 3);
 
 -- arglimit.mjs --
 import assert from "node:assert/strict";
