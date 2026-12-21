@@ -63,7 +63,7 @@ func handlePanic() {
 
 // Main parses flags and Go source files specified in the command-line
 // arguments, type-checks the parsed Go package, compiles functions to machine
-// code, and finally writes the compiled package definition to disk.
+// code, and writes the package definition and linker object to disk.
 func Main(archInit func(*ssagen.ArchInfo)) {
 	base.Timer.Start("fe", "init")
 	counter.Open()
@@ -86,6 +86,10 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	base.DebugSSA = ssa.PhaseOption
 	base.ParseFlags()
+
+	if base.Flag.ExportPipe != "" && exportPipeOpenFlags == 0 {
+		log.Fatalf("-exportpipe is not supported on this platform")
+	}
 
 	if base.LogosMode == "context" {
 		logos.RunContext()
@@ -283,6 +287,14 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	// and doesn't benefit from dead-coding or inlining.
 	symABIs.GenABIWrappers()
 
+	plainGo := !base.Logos && !wasmyield.Active() && base.LogosMode == "" &&
+		!base.LogosLintEnabled() && !base.LogosAllocFacts && !base.LogosGoFacts
+	// Serial and early-export compiles must number the same provably
+	// queued symbols before either writes exports.
+	if plainGo {
+		preassignSymIdxs(symABIs)
+	}
+
 	deadlocals.Funcs(typecheck.Target.Funcs)
 
 	// Escape analysis.
@@ -311,6 +323,19 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	}
 
 	ir.CurFunc = nil
+
+	signalExport := base.Flag.ExportPipe != ""
+	earlyExport := plainGo && signalExport
+	if earlyExport {
+		base.Timer.Start("fe", "dumpexport")
+		base.ExitIfErrors()
+		queued := reflectdata.RuntimeTypeQueueLen()
+		dumpobj1(base.Flag.LowerO, modeCompilerObj)
+		// WriteExports queuing must not force descriptors the
+		// serial backend would not emit.
+		reflectdata.DiscardRuntimeTypesAfter(queued)
+		notifyExport()
+	}
 
 	reflectdata.WriteBasicTypes()
 
@@ -385,7 +410,11 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	base.Timer.Start("be", "dumpobj")
 	dumpdata()
 	base.Ctxt.NumberSyms()
-	dumpobj()
+	if earlyExport {
+		dumpobj1(base.Flag.LinkObj, modeLinkerObj)
+	} else {
+		dumpobj()
+	}
 	if base.Flag.AsmHdr != "" {
 		dumpasmhdr()
 	}
@@ -399,6 +428,9 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	logopt.FlushLoggedOpts(base.Ctxt, base.Ctxt.Pkgpath)
 	base.ExitIfErrors()
+	if signalExport && !earlyExport {
+		notifyExport()
+	}
 
 	base.FlushErrors()
 	base.Timer.Stop()

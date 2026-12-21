@@ -20,6 +20,7 @@ import (
 	"cmd/internal/objabi"
 	"encoding/json"
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -48,6 +49,33 @@ func dumpobj() {
 	}
 	dumpobj1(base.Flag.LowerO, modeCompilerObj)
 	dumpobj1(base.Flag.LinkObj, modeLinkerObj)
+}
+
+func notifyExport() {
+	base.ExitIfErrors()
+	f, err := os.OpenFile(base.Flag.ExportPipe, exportPipeOpenFlags, 0)
+	if err == nil {
+		var fi os.FileInfo
+		fi, err = f.Stat()
+		if err == nil && fi.Mode()&os.ModeNamedPipe == 0 {
+			err = fmt.Errorf("not a named pipe")
+		}
+		if err == nil {
+			_, err = f.Write([]byte{'\n'})
+		}
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
+		}
+	}
+	if err != nil {
+		base.FlushErrors()
+		fmt.Fprintf(os.Stderr, "can't signal export pipe %s: %v\n", base.Flag.ExportPipe, err)
+		// ErrorExit removes only LowerO, but this late-signal path has already written LinkObj.
+		if base.Flag.LinkObj != "" {
+			os.Remove(base.Flag.LinkObj)
+		}
+		base.ErrorExit()
+	}
 }
 
 func dumpobj1(outfile string, mode int) {

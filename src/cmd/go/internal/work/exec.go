@@ -78,6 +78,125 @@ func actionList(root *Action) []*Action {
 	return all
 }
 
+func (b *Builder) canOverlapCompiles() bool {
+	if openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
+		cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
+		cfg.Logos || b.VetLogos || b.IsCmdList || b.NeedExport || b.NeedCompiledGoFiles || b.AllowErrors ||
+		cfg.DebugActiongraph != "" || strings.Contains(os.Args[0], "go_bootstrap") {
+		return false
+	}
+	switch cfg.BuildBuildmode {
+	case "default", "exe", "archive":
+		return true
+	}
+	return false
+}
+
+func canUseEarlyExports(a *Action) bool {
+	if _, ok := a.Actor.(*buildActor); !ok || !a.needBuild || a.needVet || !a.noSynthOwners {
+		return false
+	}
+	p := a.Package
+	return p.Error == nil && !p.BinaryOnly && p.ImportPath != logosRuntimePkg &&
+		!p.IsLogos() && !p.Internal.LogosEject && !p.Internal.LogosNext && !p.UsesCgo() && !p.UsesSwig() && p.Internal.Cover.Mode == "" &&
+		!p.Internal.Cover.GenMeta && !p.Internal.FuzzInstrument && p.Internal.PGOProfile == "" &&
+		len(p.Internal.Gcflags) == 0 && len(p.GoFiles) != 0 &&
+		len(p.CFiles)+len(p.CXXFiles)+len(p.MFiles)+len(p.FFiles)+len(p.HFiles)+len(p.SFiles)+len(p.SysoFiles) == 0
+}
+
+func (a *Action) enableEarlyCompile(ctx context.Context) {
+	if a.early == nil {
+		ctx, cancel := context.WithCancel(ctx)
+		a.early = &earlyCompile{ctx: ctx, cancel: cancel}
+	}
+}
+
+func (a *Action) bindExportViews(ctx context.Context, i int) {
+	check := a.Deps[i]
+	imports := check.Deps
+	for j, dep := range imports {
+		if !canUseEarlyExports(dep) {
+			continue
+		}
+		dep.enableEarlyCompile(ctx)
+		a.enableEarlyCompile(ctx)
+		if dep.early.view == nil {
+			dep.early.view = &Action{Mode: "build-export", Package: dep.Package}
+		}
+		if a.early.deps == nil {
+			a.early.deps = slices.Clone(a.Deps[:i+1])
+			check.Deps = a.early.deps[:i]
+		}
+		check.Deps[j] = dep.early.view
+	}
+}
+
+func prepareEarlyCompiles(ctx context.Context, all []*Action) context.CancelFunc {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	// The listener below depends on the signal handler closing
+	// base.Interrupted, and the derived early contexts are what kill a
+	// compiler blocked on the SSA gate/export FIFO. Without
+	// StartSigHandlers, SIGINT kills the go process by signal and
+	// orphans any such compiler.
+	base.StartSigHandlers()
+	go func() {
+		defer close(done)
+		select {
+		case <-base.Interrupted:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	for _, a := range all {
+		if !canUseEarlyExports(a) {
+			continue
+		}
+		for i, check := range a.Deps {
+			if check.Mode == "build check cache" {
+				a.bindExportViews(ctx, i)
+				break
+			}
+		}
+	}
+	return func() {
+		cancel()
+		<-done
+	}
+}
+
+func (b *Builder) releaseExport(view *Action, file, exportID string, failed *Action) {
+	view.built, view.exportID = file, exportID
+	for _, check := range view.triggers {
+		if failed != nil {
+			check.Failed = failed
+		}
+		if check.pending--; check.pending == 0 {
+			b.ready.push(check)
+			b.readySema <- true
+		}
+	}
+}
+
+func (b *Builder) completeExport(a *Action) {
+	if a.early == nil {
+		return
+	}
+	view := a.early.view
+	if view != nil && view.built == "" {
+		view.buildID = a.buildID
+		b.releaseExport(view, a.built, a.exportID, a.Failed)
+	}
+	if a.Failed == nil {
+		return
+	}
+	for _, t := range a.triggers {
+		if t.early != nil {
+			t.early.cancel()
+		}
+	}
+}
+
 // Do runs the action graph rooted at root.
 func (b *Builder) Do(ctx context.Context, root *Action) {
 	if !b.IsCmdList {
@@ -110,6 +229,10 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// to do what it would have done first in a simple depth-first
 	// dependency order traversal.
 	all := actionList(root)
+	if b.canOverlapCompiles() {
+		stop := prepareEarlyCompiles(ctx, all)
+		defer stop()
+	}
 	for i, a := range all {
 		a.priority = i
 	}
@@ -196,6 +319,7 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 			}
 		}
 
+		b.completeExport(a)
 		for _, a0 := range a.triggers {
 			if a.Failed != nil {
 				if a0.Mode == "test barrier" {
@@ -792,14 +916,18 @@ func (b *Builder) quietVetCompile(a *Action) bool {
 func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	p := a.Package
 	sh := b.Shell(a)
-	if a.inputSnapshot != nil && !a.needVet {
+	if a.early == nil && a.inputSnapshot != nil && !a.needVet {
 		defer func() { a.inputSnapshot = nil }()
 	}
 
 	var cacheProvider *checkCacheProvider
 	var coverPr *coverProvider
 	var runCgoPr *runCgoProvider
-	for _, dep := range a.Deps {
+	deps := a.Deps
+	if a.early != nil && a.early.deps != nil {
+		deps = a.early.deps
+	}
+	for _, dep := range deps {
 		switch pr := dep.Provider.(type) {
 		case *coverProvider:
 			coverPr = pr
@@ -823,7 +951,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	if need == 0 {
 		return
 	}
-	defer b.flushOutput(a)
+	if a.early == nil {
+		defer b.flushOutput(a)
+	}
 
 	if cfg.BuildN {
 		// In -n mode, print a banner between packages.
@@ -919,7 +1049,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	srcfiles = append(srcfiles, gofiles...)
 	srcfiles = append(srcfiles, sfiles...)
 	srcfiles = append(srcfiles, cfiles...)
-	b.cacheSrcFiles(a, srcfiles)
+	if a.early == nil {
+		b.cacheSrcFiles(a, srcfiles)
+	}
 
 	// Sanity check only, since Package.load already checked as well.
 	if len(gofiles) == 0 {
@@ -962,7 +1094,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 			fmt.Fprintf(&icfg, "importmap %s=%s\n", raw, final)
 		}
 	}
-	for _, a1 := range a.Deps {
+	for _, a1 := range deps {
 		p1 := a1.Package
 		if p1 == nil || p1.ImportPath == "" || a1.built == "" {
 			continue
@@ -994,7 +1126,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 
 	// Find PGO profile if needed.
 	var pgoProfile string
-	for _, a1 := range a.Deps {
+	for _, a1 := range deps {
 		if a1.Mode != "preprocess PGO profile" {
 			continue
 		}
@@ -1139,6 +1271,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		}
 	}
 
+	if a.early != nil {
+		return nil
+	}
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
 	}
@@ -1146,6 +1281,32 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		a.output = nil
 	}
 
+	a.built = objpkg
+	return nil
+}
+
+func (b *Builder) finishEarlyCompile(a *Action) error {
+	defer func() { a.inputSnapshot = nil }()
+	e := a.early
+	if err := e.ctx.Err(); err != nil {
+		return err
+	}
+	defer b.flushOutput(a)
+	if e.err != nil {
+		return e.err
+	}
+	if a.built != "" {
+		if e.replay {
+			showStdout(b, cache.Default(), a, "stdout")
+		}
+		return nil
+	}
+	objpkg := a.Objdir + "_pkg_.a"
+	if err := b.updateBuildID(a, objpkg); err != nil {
+		return err
+	}
+	cache.PutBytes(cache.Default(), cache.Subkey(a.actionID, "stdout"), a.output)
+	b.cacheSrcFiles(a, a.Package.GoFiles)
 	a.built = objpkg
 	return nil
 }

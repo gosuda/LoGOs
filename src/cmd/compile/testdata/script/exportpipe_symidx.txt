@@ -1,0 +1,71 @@
+mkdir serial split
+go tool compile -p p -o serial/p.a p.go
+go tool compile -p p -o split/p.a -linkobj split/p.o p.go
+go tool compile -p main -m -I serial -o serial/main.a main.go
+stdout 'n does not escape'
+cp stdout serial/diagnostics
+go tool compile -p main -m -I split -o split/main.a main.go
+cmp stdout serial/diagnostics
+cmp split/main.a serial/main.a
+
+[!link] stop
+[cross] stop
+[mustlinkext] stop
+go list -p=1 -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' runtime
+cp stdout runtime.cfg
+echo 'packagefile p=serial/p.a'
+cp stdout serial/p.cfg
+cat runtime.cfg serial/p.cfg
+cp stdout serial/importcfg
+go tool link -importcfg serial/importcfg -o serial/main.exe serial/main.a
+exec ./serial/main.exe
+stderr '^42$'
+echo 'packagefile p=split/p.o'
+cp stdout split/p.cfg
+cat runtime.cfg split/p.cfg
+cp stdout split/importcfg
+go tool link -importcfg split/importcfg -o split/main.exe split/main.a
+exec ./split/main.exe
+stderr '^42$'
+
+-- p.go --
+package p
+
+type Node struct {
+	Next *Node
+	Value int
+}
+
+var Offset int
+
+//go:noinline
+func (n *Node) Sum() int {
+	total := 0
+	for ; n != nil; n = n.Next {
+		total += n.Value
+	}
+	return total
+}
+
+//go:noinline
+func Box(n *Node) any { return n }
+
+//go:noinline
+func Probe(v int) int { return v + Offset }
+
+func Bind[T any](v T, f func(T) int) func() int {
+	return func() int { return f(v) }
+}
+-- main.go --
+package main
+
+import "p"
+
+func sum(n *p.Node) int { return n.Sum() }
+
+func main() {
+	n := p.Box(&p.Node{Next: &p.Node{Value: 17}, Value: 23}).(*p.Node)
+	p.Offset = 2
+	f := p.Bind(sum(n), p.Probe)
+	println(f())
+}

@@ -249,9 +249,19 @@ func (ctxt *Link) GCLocalsSym(data []byte) *LSym {
 	})
 }
 
-// Assign index to symbols.
-// asm is set to true if this is called by the assembler (i.e. not the compiler),
-// in which case all the symbols are non-package (for now).
+// NumberSymEarly reserves a package definition's index for export data.
+// The backend will add the definition to Text or Data in its usual order.
+func (ctxt *Link) NumberSymEarly(s *LSym) {
+	if s.PkgIdx != goobj.PkgIdxInvalid || s.Indexed() {
+		panic("NumberSymEarly: symbol " + s.Name + " already numbered")
+	}
+	s.PkgIdx = goobj.PkgIdxSelf
+	s.SymIdx = int32(len(ctxt.defs))
+	s.Set(AttrIndexed, true)
+	ctxt.defs = append(ctxt.defs, s)
+}
+
+// NumberSyms assigns indices to the remaining definitions and references.
 func (ctxt *Link) NumberSyms() {
 	if ctxt.Pkgpath == "" {
 		panic("NumberSyms called without package path")
@@ -287,13 +297,27 @@ func (ctxt *Link) NumberSyms() {
 	ctxt.SEHSyms = nil
 
 	ctxt.pkgIdx = make(map[string]int32)
-	ctxt.defs = []*LSym{}
+	for i, s := range ctxt.defs {
+		if !s.OnList() {
+			panic("preassigned symbol " + s.Name + " was not defined")
+		}
+		if s.ContentAddressable() || ctxt.IsNonPkgSym(s) {
+			panic("preassigned symbol " + s.Name + " is not a package definition")
+		}
+		if s.PkgIdx != goobj.PkgIdxSelf || s.SymIdx != int32(i) || !s.Indexed() {
+			panic("preassigned index changed for " + s.Name)
+		}
+	}
 	ctxt.hashed64defs = []*LSym{}
 	ctxt.hasheddefs = []*LSym{}
 	ctxt.nonpkgdefs = []*LSym{}
 
-	var idx, hashedidx, hashed64idx, nonpkgidx int32
+	var hashedidx, hashed64idx, nonpkgidx int32
+	idx := int32(len(ctxt.defs))
 	ctxt.traverseSyms(traverseDefs|traversePcdata, func(s *LSym) {
+		if s.PkgIdx == goobj.PkgIdxSelf {
+			return
+		}
 		if s.ContentAddressable() {
 			if s.Size <= 8 && len(s.R) == 0 && contentHashSection(s) == 0 {
 				// We can use short hash only for symbols without relocations.
@@ -315,7 +339,7 @@ func (ctxt *Link) NumberSyms() {
 				ctxt.hasheddefs = append(ctxt.hasheddefs, s)
 				hashedidx++
 			}
-		} else if isNonPkgSym(ctxt, s) {
+		} else if ctxt.IsNonPkgSym(s) {
 			s.PkgIdx = goobj.PkgIdxNone
 			s.SymIdx = nonpkgidx
 			if nonpkgidx != int32(len(ctxt.nonpkgdefs)) {
@@ -378,9 +402,8 @@ func (ctxt *Link) NumberSyms() {
 	})
 }
 
-// Returns whether s is a non-package symbol, which needs to be referenced
-// by name instead of by index.
-func isNonPkgSym(ctxt *Link, s *LSym) bool {
+// IsNonPkgSym reports whether s must be referenced by name instead of by index.
+func (ctxt *Link) IsNonPkgSym(s *LSym) bool {
 	if ctxt.IsAsm && !s.Static() {
 		// asm symbols are referenced by name only, except static symbols
 		// which are file-local and can be referenced by index.

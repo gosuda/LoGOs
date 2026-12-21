@@ -1,0 +1,175 @@
+[!compiler:gc] skip 'requires gc archives'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+cd ordinary
+[!short] go build -p=1 -buildvcs=false -o $WORK/go-serial$GOEXE ./app
+go build -a -x -p=1 -o $WORK/serial.a ./consumer
+! stderr ' -exportpipe '
+go build -a -x -p=4 -o $WORK/parallel.a ./consumer
+[GOOS:windows] ! stderr ' -exportpipe '
+[GOOS:plan9] ! stderr ' -exportpipe '
+cmp -q $WORK/serial.a $WORK/parallel.a
+
+! go build -a -p=1 ./broken
+stderr 'cannot use .* as string'
+cp stderr $WORK/serial.err
+! go build -a -p=4 ./broken
+cmp stderr $WORK/serial.err
+
+[short] stop 'links executables and compares an independent cold cache'
+go vet -p=4 ./consumer
+go build -cover -p=4 ./consumer
+env SHAREDCACHE=$GOCACHE
+env GOCACHE=$WORK/parallel-cache
+mkdir $GOCACHE
+go build -p=4 -buildvcs=false -o $WORK/go-parallel$GOEXE ./app
+exec $WORK/go-parallel$GOEXE
+stderr '^42$'
+cmp -q $WORK/go-serial$GOEXE $WORK/go-parallel$GOEXE
+env GOCACHE=$SHAREDCACHE
+
+cd ../methods
+logos build -p=1 -buildvcs=false -o $WORK/serial$GOEXE ./app
+exec $WORK/serial$GOEXE
+stderr '^42 7$'
+logos build -p=1 -o $WORK/producer-serial.a ./producer
+go tool pack p $WORK/producer-serial.a __.LOGOS
+stdout '^fingerprint [0-9a-f]{16}$'
+cp stdout $WORK/serial.facts
+
+env GOCACHE=$WORK/parallel-cache
+logos build -x -p=4 -buildvcs=false -o $WORK/parallel$GOEXE ./app
+stderr 'compile.* -p example\.org/methods/producer '
+exec $WORK/parallel$GOEXE
+stderr '^42 7$'
+cmp -q $WORK/serial$GOEXE $WORK/parallel$GOEXE
+logos build -p=4 -o $WORK/producer-parallel.a ./producer
+go tool pack p $WORK/producer-parallel.a __.LOGOS
+cmp stdout $WORK/serial.facts
+# Cold-cache serial and parallel builds over representative standard packages (generic slices/maps/cmp, intrinsic math/bits, runtime-linked sync) with -a forcing every dependency to rebuild in each fresh cache.
+cd ../stdapp
+env GOCACHE=$WORK/std-serial-cache
+mkdir $GOCACHE
+go build -a -trimpath -buildvcs=false -p=1 -o $WORK/std-serial$GOEXE ./app
+exec $WORK/std-serial$GOEXE
+stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
+env GOCACHE=$WORK/std-parallel-cache
+mkdir $GOCACHE
+go build -a -x -trimpath -buildvcs=false -p=4 -o $WORK/std-parallel$GOEXE ./app
+[!GOOS:plan9] [!GOOS:windows] stderr ' -exportpipe '
+exec $WORK/std-parallel$GOEXE
+stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
+cmp -q $WORK/std-serial$GOEXE $WORK/std-parallel$GOEXE
+env GOCACHE=$SHAREDCACHE
+
+-- ordinary/go.mod --
+module example.org/ordinary
+
+go 1.27
+-- ordinary/producer/p.go --
+package producer
+
+//go:noinline
+func Identity[T any](x T) T { return x }
+-- ordinary/consumer/c.go --
+package consumer
+
+import "example.org/ordinary/producer"
+
+func Answer() int { return producer.Identity(42) }
+-- ordinary/app/main.go --
+package main
+
+import "example.org/ordinary/consumer"
+
+func main() { println(consumer.Answer()) }
+-- ordinary/broken/b.go --
+package broken
+
+import "example.org/ordinary/producer"
+
+var Bad string = producer.Identity(42)
+-- methods/go.mod --
+module example.org/methods
+
+go 1.27
+-- methods/producer/p.lgo --
+package producer
+
+import "comptime"
+
+type Box[T any] struct{}
+
+func (Box[T]) Value() int {
+	const if comptime.IsStruct[T]() { return 42 }
+	return 7
+}
+
+//go:noinline
+func Keep(n int) int { return n }
+-- methods/app/main.lgo --
+package main
+
+import "example.org/methods/producer"
+
+type Local struct{}
+
+func main() {
+	println(producer.Keep(producer.Box[Local]{}.Value()), producer.Box[int]{}.Value())
+}
+-- stdapp/go.mod --
+module example.org/stdapp
+
+go 1.27
+-- stdapp/app/main.go --
+package main
+
+import (
+	"cmp"
+	"fmt"
+	"maps"
+	"math/bits"
+	"reflect"
+	"slices"
+	"sync"
+)
+
+type Box struct {
+	N int
+}
+
+func (b Box) Double() int {
+	return 2 * b.N
+}
+
+func main() {
+	values := []int{7, 3, 9, 3}
+	slices.Sort(values)
+	values = slices.Compact(values)
+
+	m := map[string]int{"b": 2, "a": 1}
+	keys := slices.Sorted(maps.Keys(m))
+	total := 0
+	for _, v := range m {
+		total += v
+	}
+
+	var mu sync.Mutex
+	var once sync.Once
+	answer := 0
+	once.Do(func() {
+		mu.Lock()
+		answer = 40
+		mu.Unlock()
+	})
+	once.Do(func() {})
+	mu.Lock()
+	answer += 2
+	mu.Unlock()
+
+	double := int(reflect.ValueOf(Box{N: 21}).MethodByName("Double").Call(nil)[0].Int())
+
+	fmt.Println(values, keys, total, cmp.Compare(3, 7), bits.OnesCount64(0xff), double, answer)
+}
