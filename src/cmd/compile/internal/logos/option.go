@@ -2115,6 +2115,20 @@ func (fl *fileLower) instCallSig(fun syntax.Expr) *types2.Signature {
 	return sig
 }
 
+func (fl *fileLower) methodExprReceiver(fun syntax.Expr, sig *types2.Signature) types2.Type {
+	if sig == nil || sig.Recv() == nil {
+		return nil
+	}
+	sel := fl.methodExprCallee(fun)
+	if sel == nil {
+		return nil
+	}
+	if choice := fl.pkg.info.Selections[sel]; choice != nil && choice.Kind() == types2.MethodExpr && choice.Recv() != nil {
+		return choice.Recv()
+	}
+	return fl.optType(syntax.Unparen(sel.X))
+}
+
 func (fl *fileLower) callTargets(e *syntax.CallExpr, sig *types2.Signature) []types2.Type {
 	return fl.callTargetsN(e, sig, len(e.ArgList))
 }
@@ -2123,11 +2137,9 @@ func (fl *fileLower) callTargetsN(e *syntax.CallExpr, sig *types2.Signature, n i
 	params := sig.Params()
 	targets := make([]types2.Type, n)
 	shift := 0
-	if fl.methodExprCallee(e.Fun) != nil {
-		if recv := sig.Recv(); recv != nil && n > 0 {
-			targets[0] = recv.Type()
-			shift = 1
-		}
+	if recv := fl.methodExprReceiver(e.Fun, sig); recv != nil && n > 0 {
+		targets[0] = recv
+		shift = 1
 	}
 	for i := shift; i < n; i++ {
 		targets[i] = fl.paramTarget(params, sig.Variadic(), e.HasDots, n, i-shift)
@@ -3369,9 +3381,9 @@ func (w ctWalker) ctOptionTarget(parent syntax.Node, child syntax.Expr, index in
 		if sig == nil {
 			return nil
 		}
-		if w.fl.methodExprCallee(p.Fun) != nil && sig.Recv() != nil {
+		if recv := w.fl.methodExprReceiver(p.Fun, sig); recv != nil {
 			if index == 0 {
-				return sig.Recv().Type()
+				return recv
 			}
 			index--
 		}
