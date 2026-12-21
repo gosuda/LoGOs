@@ -104,8 +104,14 @@ func (s *store) change(path string, version int, changes []contentChange) bool {
 func (s *store) forget(path string) bool {
 	s.mu.Lock()
 	doc := s.docs[path]
+	wasOversized := s.oversized[path] != nil
 	delete(s.oversized, path)
 	if doc == nil {
+		if wasOversized && isGoPath(path) {
+			s.reviveVirtualLocked(path)
+			s.mu.Unlock()
+			return true
+		}
 		s.mu.Unlock()
 		return false
 	}
@@ -228,6 +234,18 @@ func (p *Proxy) ensure(ctx context.Context) {
 			buffers[path] = doc.text.data
 			versions[path] = doc.version
 		}
+		p.mu.Lock()
+		for path, doc := range p.untrackedGo {
+			if doc == nil || doc.text == nil || !filepath.IsAbs(path) {
+				continue
+			}
+			if _, ok := buffers[path]; ok {
+				continue
+			}
+			buffers[path] = doc.text.data
+			versions[path] = doc.version
+		}
+		p.mu.Unlock()
 		p.st.mu.Unlock()
 
 		low, diags, err := p.compile(ctx, dir, buffers)

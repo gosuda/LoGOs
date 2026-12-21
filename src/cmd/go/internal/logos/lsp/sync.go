@@ -189,6 +189,7 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 
 // untrackedDocument classifies a URI without admitting it to the workspace.
 // File aliases share a version; other schemes keep their own URI identity.
+// Local module documents (go.mod/go.work) also forward outside roots.
 func (p *Proxy) untrackedDocument(uri string) (goKey string, forward bool) {
 	if len(uri) >= 5 && strings.EqualFold(uri[:5], "file:") {
 		path, err := uriPath(uri)
@@ -197,6 +198,10 @@ func (p *Proxy) untrackedDocument(uri string) (goKey string, forward bool) {
 		}
 		if isGoPath(path) {
 			return path, true
+		}
+		switch filepath.Base(path) {
+		case "go.mod", "go.work":
+			return "", true
 		}
 		if p.contain(path) == "" {
 			return "", false
@@ -216,16 +221,16 @@ func (p *Proxy) untrackedDocument(uri string) (goKey string, forward bool) {
 	return "", true
 }
 
-func (p *Proxy) reserveUntrackedGo(path string, version int) {
+func (p *Proxy) reserveUntrackedGo(path string, version int, t *text) {
 	if path == "" {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.untrackedGo == nil {
-		p.untrackedGo = make(map[string]int)
+		p.untrackedGo = make(map[string]*untrackedGoDoc)
 	}
-	p.untrackedGo[path] = version
+	p.untrackedGo[path] = &untrackedGoDoc{version: version, text: t}
 }
 
 func (p *Proxy) deleteUntrackedGo(path string) {
@@ -285,23 +290,48 @@ func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 	if !forward {
 		return
 	}
+	invalidate := ""
 	if key != "" {
 		switch m.Method {
 		case "textDocument/didOpen":
-			p.reserveUntrackedGo(key, version)
-		case "textDocument/didChange":
 			p.mu.Lock()
-			if last, open := p.untrackedGo[key]; !open || version <= last {
+			if p.untrackedGo == nil {
+				p.untrackedGo = make(map[string]*untrackedGoDoc)
+			}
+			if _, ok := p.untrackedGo[key]; !ok {
+				p.untrackedGo[key] = &untrackedGoDoc{version: version}
+			}
+			p.mu.Unlock()
+		case "textDocument/didChange":
+			var params didChangeParams
+			if err := json.Unmarshal(m.Params, &params); err != nil {
+				return
+			}
+			p.mu.Lock()
+			doc, open := p.untrackedGo[key]
+			if !open || doc == nil || version <= doc.version {
 				p.mu.Unlock()
 				return
 			}
-			p.untrackedGo[key] = version
+			updated, ok := applyChanges(doc.text, params.ContentChanges)
+			if !ok {
+				p.mu.Unlock()
+				return
+			}
+			doc.text = updated
+			doc.version = version
 			p.mu.Unlock()
+			invalidate = key
 		case "textDocument/didClose":
 			p.deleteUntrackedGo(key)
 		}
 	}
 	p.send(p.server, m)
+	if invalidate != "" {
+		p.st.mu.Lock()
+		p.st.reviveVirtualLocked(invalidate)
+		p.st.mu.Unlock()
+	}
 }
 
 func (p *Proxy) didOpen(m *message) {
@@ -339,7 +369,16 @@ func (p *Proxy) didOpen(m *message) {
 			// An outside-root Go buffer reserves its normalized URI
 			// before a virtual sibling is released here or assigned
 			// later in apply, so lowering cannot overwrite it.
-			p.reserveUntrackedGo(goPath, item.Version)
+			var retained *text
+			if len(item.Text) > maxDocBytes {
+				p.logf("didOpen: ignoring oversized document %s", goPath)
+			} else {
+				retained = newText([]byte(item.Text))
+			}
+			p.reserveUntrackedGo(goPath, item.Version, retained)
+			p.st.mu.Lock()
+			p.st.reviveVirtualLocked(goPath)
+			p.st.mu.Unlock()
 		}
 		p.releaseVirtual(goPath)
 	}
