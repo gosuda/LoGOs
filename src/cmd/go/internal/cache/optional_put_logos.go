@@ -180,6 +180,14 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 	var out OutputID
 	h.Sum(out[:0])
 
+	if c.optionalBudgetEnabled() {
+		unlock, admitted := c.admitOptionalOutput(id, out, size)
+		if !admitted {
+			return OutputID{}, 0, ErrSkipped
+		}
+		defer unlock()
+	}
+
 	if err := c.copyFile(file, "", out, size, 0o666); err != nil {
 		invalidate = true
 		return out, size, err
