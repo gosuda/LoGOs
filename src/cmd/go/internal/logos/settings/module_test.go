@@ -7,6 +7,7 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -201,10 +202,8 @@ func TestModuleAtSymlinkDotDotSelectsPhysicalRoot(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// spelling resolves physically to phys, but filepath.Clean(spelling)
-	// is lex, so a lexical cache key loads lex in place of phys. The
-	// expected policies below are the files written at each root, not
-	// observed through the other spelling.
+	// Windows cleans ".." before following the link; Unix follows the link first.
+	const lexicalParent = runtime.GOOS == "windows"
 	build := func(t *testing.T) (spelling, lex string) {
 		t.Helper()
 		base := t.TempDir()
@@ -225,16 +224,20 @@ func TestModuleAtSymlinkDotDotSelectsPhysicalRoot(t *testing.T) {
 		if got := filepath.Clean(spelling); got != lex {
 			t.Fatalf("fixture: Clean(%q) = %q, want %q", spelling, got, lex)
 		}
-		resolved, err := filepath.EvalSymlinks(spelling)
+		resolved, err := os.Stat(spelling)
 		if err != nil {
 			t.Fatal(err)
 		}
-		wantResolved, err := filepath.EvalSymlinks(phys)
+		wantRoot := phys
+		if lexicalParent {
+			wantRoot = lex
+		}
+		wantResolved, err := os.Stat(wantRoot)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resolved != wantResolved {
-			t.Fatalf("fixture: EvalSymlinks(%q) = %q, want %q", spelling, resolved, wantResolved)
+		if !os.SameFile(resolved, wantResolved) {
+			t.Fatalf("fixture: %q does not identify %q", spelling, wantRoot)
 		}
 		return spelling, lex
 	}
@@ -247,6 +250,10 @@ func TestModuleAtSymlinkDotDotSelectsPhysicalRoot(t *testing.T) {
 	}
 	physPolicy := policy{logos: true, enabled: true, opinion: true, allow: true, msg: ""}
 	lexPolicy := policy{logos: false, enabled: false, opinion: false, allow: false, msg: cgoDeny}
+	spellingPolicy := physPolicy
+	if lexicalParent {
+		spellingPolicy = lexPolicy
+	}
 	check := func(t *testing.T, path string, want policy) *Module {
 		t.Helper()
 		m := ModuleAt(path)
@@ -275,17 +282,17 @@ func TestModuleAtSymlinkDotDotSelectsPhysicalRoot(t *testing.T) {
 			spelling, lex := build(t)
 			var spellingMod, lexMod *Module
 			if tt.spellingFirst {
-				spellingMod = check(t, spelling, physPolicy)
+				spellingMod = check(t, spelling, spellingPolicy)
 				lexMod = check(t, lex, lexPolicy)
 			} else {
 				lexMod = check(t, lex, lexPolicy)
-				spellingMod = check(t, spelling, physPolicy)
+				spellingMod = check(t, spelling, spellingPolicy)
 			}
-			if spellingMod == lexMod {
-				t.Errorf("ModuleAt(%q) and ModuleAt(%q) returned one Module, want distinct roots", spelling, lex)
+			if same := spellingMod == lexMod; same != lexicalParent {
+				t.Errorf("ModuleAt(%q) == ModuleAt(%q): got %v, want %v", spelling, lex, same, lexicalParent)
 			}
 			// Re-loading either spelling must not flip the other root's policy.
-			check(t, spelling, physPolicy)
+			check(t, spelling, spellingPolicy)
 			check(t, lex, lexPolicy)
 		})
 	}

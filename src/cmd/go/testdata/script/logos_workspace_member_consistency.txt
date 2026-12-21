@@ -6,6 +6,15 @@ stdout '^physical$'
 logos run .
 stdout '^physical$'
 
+cd ../overlay
+! exists ../virtual
+go list -overlay=files.json example.com/virtual
+stdout '^example.com/virtual$'
+logos list -overlay=files.json example.com/virtual
+stdout '^example.com/virtual$'
+! exists ../virtual
+cd ../caller
+
 # Plain Go cleans link/.. lexically. LoGOs must compile the physical member
 # whose settings it reads, even when both modules declare the same path.
 [!symlink] stop
@@ -16,8 +25,58 @@ cd caller
 go run .
 stdout '^lexical$'
 logos run .
-stdout '^physical$'
+[GOOS:windows] stdout '^lexical$'
+[!GOOS:windows] stdout '^physical$'
+cd ..
+logos list -f '{{.Dir}}' ./link/../mod
+[GOOS:windows] ! stdout 'real.mod$'
+[GOOS:windows] stdout 'mod$'
+[!GOOS:windows] stdout 'real/mod$'
 
+cp newer.mod real/mod/go.mod
+logos work use
+[GOOS:windows] grep '^go 1\.23$' go.work
+[!GOOS:windows] grep '^go 1\.27$' go.work
+
+cp sibling.mod mod/go.mod
+logos work use ./mod
+[!GOOS:windows] grep '\./link/\.\./mod' go.work
+grep '\./mod$' go.work
+logos list ./link/../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list ./mod
+stdout '^example.com/sibling$'
+cp caller.work go.work
+logos work use ./link/../mod
+logos list ./link/../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+
+-- caller.work --
+go 1.23
+
+use ./caller
+-- overlay/go.work --
+go 1.23
+
+use ../virtual
+-- overlay/files.json --
+{"Replace":{"../virtual/go.mod":"virtual.mod","../virtual/member.go":"member.src"}}
+-- overlay/virtual.mod --
+module example.com/virtual
+
+go 1.23
+-- overlay/member.src --
+package virtual
+-- newer.mod --
+module example.com/member
+
+go 1.27
+-- sibling.mod --
+module example.com/sibling
+
+go 1.23
 -- go.work --
 go 1.23
 

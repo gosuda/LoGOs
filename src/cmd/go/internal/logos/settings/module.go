@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"syscall"
 
+	"cmd/go/internal/fsys"
 	"cmd/go/internal/logos/config"
 )
 
@@ -68,7 +69,34 @@ func WorkspaceMemberRoot(workDir, path string) (string, error) {
 	if !filepath.IsAbs(path) {
 		path = workDir + string(filepath.Separator) + filepath.FromSlash(path)
 	}
-	return canonicalModuleRoot(path)
+	if filepath.Separator == '\\' {
+		return filepath.Clean(path), nil
+	}
+	root, err := canonicalModuleRoot(path)
+	if !errors.Is(err, fs.ErrNotExist) {
+		return root, err
+	}
+
+	prefix, leaf, ok := strings.CutLast(path, "/../")
+	if !ok {
+		return root, err
+	}
+	parent, parentErr := canonicalModuleRoot(prefix + "/..")
+	if parentErr != nil {
+		return root, parentErr
+	}
+	candidate := filepath.Join(parent, leaf)
+	if _, replaced := fsys.DirContainsReplacement(candidate); !replaced {
+		return root, err
+	}
+	dir, statErr := fsys.IsDir(candidate)
+	if statErr != nil {
+		return root, statErr
+	}
+	if !dir {
+		return root, err
+	}
+	return candidate, nil
 }
 
 func canonicalModuleRoot(root string) (string, error) {

@@ -8,6 +8,7 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
+	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/str"
 	"cmd/internal/pkgpattern"
 	"fmt"
@@ -498,6 +499,19 @@ func CleanPatterns(patterns []string) []string {
 		} else {
 			p = a[:i]
 			v = a[i:]
+		}
+
+		if cfg.Logos && filepath.Separator != '\\' && (build.IsLocalImport(p) || filepath.IsAbs(p)) && (strings.Contains(p, "/../") || strings.HasSuffix(p, "/..")) {
+			dir, suffix := p, ""
+			if prefix, _, wildcard := strings.Cut(p, "..."); wildcard {
+				dir, _ = filepath.Split(prefix)
+				suffix = p[len(dir):]
+			}
+			root, err := settings.WorkspaceMemberRoot(base.Cwd(), dir)
+			if err != nil {
+				base.Fatalf("go: resolving directory %s: %v", dir, err)
+			}
+			p = filepath.Join(root, suffix)
 		}
 
 		// Arguments may be either file paths or import paths.

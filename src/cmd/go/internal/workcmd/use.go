@@ -12,10 +12,13 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"cmd/go/internal/base"
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/gover"
+	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modload"
 	"cmd/go/internal/str"
 	"cmd/go/internal/toolchain"
@@ -82,14 +85,22 @@ func runUse(ctx context.Context, cmd *base.Command, args []string) {
 func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.WorkFile, args []string) {
 	workDir := filepath.Dir(gowork) // absolute, since gowork itself is absolute
 
+	memberRoot := func(dir string) string {
+		if cfg.Logos {
+			root, err := settings.WorkspaceMemberRoot(workDir, dir)
+			if err != nil {
+				base.Fatalf("go: resolving workspace member %s: %v", dir, err)
+			}
+			return root
+		}
+		if filepath.IsAbs(dir) {
+			return filepath.Clean(dir)
+		}
+		return filepath.Join(workDir, dir)
+	}
 	haveDirs := make(map[string][]string) // absolute → original(s)
 	for _, use := range wf.Use {
-		var abs string
-		if filepath.IsAbs(use.Path) {
-			abs = filepath.Clean(use.Path)
-		} else {
-			abs = filepath.Join(workDir, use.Path)
-		}
+		abs := memberRoot(use.Path)
 		haveDirs[abs] = append(haveDirs[abs], use.Path)
 	}
 
@@ -129,6 +140,20 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	}
 
 	for _, useDir := range args {
+		if cfg.Logos && filepath.Separator != '\\' && strings.Contains(useDir, "..") {
+			root, err := settings.WorkspaceMemberRoot(base.Cwd(), useDir)
+			if err != nil {
+				sw.Error(err)
+				continue
+			}
+			if filepath.IsAbs(useDir) {
+				useDir = root
+			} else if rel, err := filepath.Rel(base.Cwd(), root); err == nil {
+				useDir = rel
+			} else {
+				useDir = root
+			}
+		}
 		absArg, _ := pathRel(workDir, useDir)
 
 		info, err := fsys.Stat(absArg)
@@ -210,18 +235,16 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		if use.Path == "" { // deleted
 			continue
 		}
-		var abs string
-		if filepath.IsAbs(use.Path) {
-			abs = filepath.Clean(use.Path)
-		} else {
-			abs = filepath.Join(workDir, use.Path)
-		}
+		abs := memberRoot(use.Path)
 		_, mf, err := modload.ReadModFile(filepath.Join(abs, "go.mod"), nil)
 		if err != nil {
 			sw.Error(err)
 			continue
 		}
 		goV = gover.Max(goV, gover.FromGoMod(mf))
+		if cfg.Logos && use.ModulePath == "" && mf.Module != nil {
+			use.ModulePath = mf.Module.Mod.Path
+		}
 	}
 	sw.Switch(ctx)
 	base.ExitIfErrors()

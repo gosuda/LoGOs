@@ -7,6 +7,7 @@ package work
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"cmd/go/internal/logos/settings"
@@ -41,20 +42,25 @@ func TestWorkspaceMemberSymlinkParent(t *testing.T) {
 	if len(roots) != 1 {
 		t.Fatalf("workspaceMemberRoots(%q) = %d roots, want 1", workFile, len(roots))
 	}
-	if allow, _ := settings.ModuleAt(lex).CgoAllow("", "example.com/m"); allow {
+	lexAllow, lexMsg := settings.ModuleAt(lex).CgoAllow("", "example.com/m")
+	if lexAllow || lexMsg == "" {
 		t.Fatalf("fixture: lexical sibling %q allows cgo, want its forbid policy to discriminate", lex)
+	}
+	wantRoot, wantAllow, wantMsg := phys, true, ""
+	if runtime.GOOS == "windows" {
+		wantRoot, wantAllow, wantMsg = lex, false, lexMsg
 	}
 	m := settings.ModuleAt(roots[0])
 	if m.Err != nil || m.File == nil {
-		t.Fatalf("ModuleAt(workspaceMemberRoots(%q)[0]) = {err: %v, file: %v}, want the parsed physical-root file", workFile, m.Err, m.File)
+		t.Fatalf("ModuleAt(%q) = {err: %v, file: %v}, want the parsed file at %q", roots[0], m.Err, m.File, wantRoot)
 	}
-	if !m.Logos() {
-		t.Errorf("workspace member ModuleAt(...).Logos() = false, want true from the physical root (real/mod)")
+	if got := m.Logos(); got != wantAllow {
+		t.Errorf("ModuleAt(%q).Logos() = %v, want %v from %q", roots[0], got, wantAllow, wantRoot)
 	}
-	if enabled, opinion := m.CgoOpinion(""); !enabled || !opinion {
-		t.Errorf("workspace member ModuleAt(...).CgoOpinion(\"\") = (%v, %v), want (true, true) from the physical root's cgo = \"allow\"", enabled, opinion)
+	if enabled, opinion := m.CgoOpinion(""); enabled != wantAllow || opinion != wantAllow {
+		t.Errorf("ModuleAt(%q).CgoOpinion(\"\") = (%v, %v), want (%v, %v) from %q", roots[0], enabled, opinion, wantAllow, wantAllow, wantRoot)
 	}
-	if allow, msg := m.CgoAllow("", "example.com/m"); !allow || msg != "" {
-		t.Errorf("workspace member ModuleAt(...).CgoAllow(\"\", \"example.com/m\") = (%v, %q), want (true, \"\") from the physical root's cgo = \"allow\"; the lexical sibling denies cgo", allow, msg)
+	if allow, msg := m.CgoAllow("", "example.com/m"); allow != wantAllow || msg != wantMsg {
+		t.Errorf("ModuleAt(%q).CgoAllow(\"\", \"example.com/m\") = (%v, %q), want (%v, %q) from %q", roots[0], allow, msg, wantAllow, wantMsg, wantRoot)
 	}
 }
