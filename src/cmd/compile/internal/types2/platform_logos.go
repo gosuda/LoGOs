@@ -368,9 +368,8 @@ func LogosPkgDerived(pkg *Package, name string) bool {
 	return pkg != nil && pkg.logosDerived[name]
 }
 
-// LogosDerivedVarNames returns the sorted names of the package-scope
-// variables stamped holding Go-derived values. The noder carries the
-// names across a logos recheck, which rebuilds the package.
+// LogosDerivedVarNames returns sorted derived fact keys, including the
+// tag for possible derivation, for export and rechecks.
 func LogosDerivedVarNames(pkg *Package) []string {
 	if pkg == nil || len(pkg.logosDerived) == 0 {
 		return nil
@@ -397,16 +396,24 @@ func LogosStampDerived(pkg *Package, names []string) {
 	}
 }
 
-// logosImportedDerived reports whether obj is an exported variable of
-// an imported loGo/s package whose declaration carried a Go-derived
-// initializer. Go-mode objects and same-package vars are answered
-// elsewhere.
+const logosMaybeDerivedTag = "@maybe"
+
 func (check *Checker) logosImportedDerived(obj Object) bool {
+	return check.logosImportedProvenance(obj) == logosProvAll
+}
+
+func (check *Checker) logosImportedProvenance(obj Object) logosProvenance {
 	v, ok := obj.(*Var)
-	if !ok || v.pkg == nil || v.pkg == check.pkg || check.logosIsGoPkg(v.pkg) {
-		return false
+	if !ok || v.pkg == nil || v.pkg == check.pkg || check.logosIsGoPkg(v.pkg) || LogosImportedDerivedVar == nil {
+		return logosProvNone
 	}
-	return LogosImportedDerivedVar != nil && LogosImportedDerivedVar(v.pkg.Path(), v.Name())
+	if LogosImportedDerivedVar(v.pkg.Path(), v.Name()) {
+		return logosProvAll
+	}
+	if LogosImportedDerivedVar(v.pkg.Path(), v.Name()+logosMaybeDerivedTag) {
+		return logosProvMaybe
+	}
+	return logosProvNone
 }
 
 // logosOpaqueReceiver reports whether t is or points to an opaque named
@@ -801,15 +808,12 @@ func (check *Checker) logosMarkDerivedVar(v *Var) {
 		check.logosDerivedVar = make(map[*Var]bool)
 	}
 	check.logosDerivedVar[v] = true
-	// Stamp exported package-scope vars on the package so the facts
-	// writer can carry the marker across imports. A platform-marked
-	// var is only may-be derived and must not carry the definite
-	// package fact.
-	if v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() && !check.logosPlatformVar[v] {
-		if check.pkg.logosDerived == nil {
-			check.pkg.logosDerived = make(map[string]bool)
+	if v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() {
+		name := v.name
+		if check.logosPlatformVar[v] {
+			name += logosMaybeDerivedTag
 		}
-		check.pkg.logosDerived[v.name] = true
+		LogosStampDerived(check.pkg, []string{name})
 	}
 }
 
@@ -877,7 +881,10 @@ func (check *Checker) logosExprProvenance(e syntax.Expr) logosProvenance {
 		if !ok {
 			return logosProvNone
 		}
-		goLeaf := check.logosDerivedVar[v] || (v.pkg != nil && (check.logosIsGoPkg(v.pkg) || check.logosImportedDerived(v)))
+		if prov := check.logosImportedProvenance(v); prov != logosProvNone {
+			return prov
+		}
+		goLeaf := check.logosDerivedVar[v] || check.logosIsGoPkg(v.pkg)
 		if check.logosPlatformVar[v] {
 			if goLeaf {
 				return logosProvMaybe
@@ -909,10 +916,10 @@ func (check *Checker) logosExprProvenance(e syntax.Expr) logosProvenance {
 					if exp == nil {
 						return logosProvNone
 					}
-					if check.logosIsGoPkg(pn.imported) || check.logosImportedDerived(exp) {
+					if check.logosIsGoPkg(pn.imported) {
 						return logosProvAll
 					}
-					return logosProvNone
+					return check.logosImportedProvenance(exp)
 				}
 			}
 		}
@@ -1078,10 +1085,9 @@ func (check *Checker) logosMarkPlatformVar(v *Var) {
 		check.logosPlatformVar = make(map[*Var]bool)
 	}
 	check.logosPlatformVar[v] = true
-	// The platform mark vetoes definite Go memory, so any
-	// definite package fact stamped earlier for this var must go.
-	if check.pkg != nil && v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() {
+	if check.logosDerivedVar[v] && v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() {
 		delete(check.pkg.logosDerived, v.name)
+		check.pkg.logosDerived[v.name+logosMaybeDerivedTag] = true
 	}
 }
 
