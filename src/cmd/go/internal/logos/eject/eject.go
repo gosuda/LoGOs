@@ -201,19 +201,11 @@ func ejectToDir(ctx context.Context, out string) {
 	moduleLoader := modload.NewLoader()
 	moduleLoader.InitWorkfile()
 	work.BuildInit(moduleLoader)
-	// Re-check before the variant state directory mutates the destination.
-	checkEjectOut(out)
 	var staging, stateDir string
 	if isEjectVariant() && os.Getenv("LOGOSEJECT_STATE") == "1" {
-		stateDir = variantStatePath(out)
-		if err := os.Mkdir(stateDir, 0700); err != nil {
-			base.Fatalf("logos eject: make variant state: %v", err)
-		}
-		staging = filepath.Join(stateDir, "staging")
-		if err := os.Mkdir(staging, 0700); err != nil {
-			base.Fatalf("logos eject: make variant staging: %v", err)
-		}
+		stateDir, staging = prepareVariantStateDir(out)
 	} else {
+		checkEjectOut(out)
 		var err error
 		staging, err = os.MkdirTemp("", "logoseject")
 		if err != nil {
@@ -289,6 +281,19 @@ func ejectToDir(ctx context.Context, out string) {
 		_ = os.RemoveAll(variantStatePath(dir))
 	}
 	runEjectGofmt(ctx)
+}
+
+func prepareVariantStateDir(out string) (stateDir, staging string) {
+	checkEjectOut(out)
+	stateDir = variantStatePath(out)
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		base.Fatalf("logos eject: make variant state: %v", err)
+	}
+	staging = filepath.Join(stateDir, "staging")
+	if err := os.Mkdir(staging, 0700); err != nil {
+		base.Fatalf("logos eject: make variant staging: %v", err)
+	}
+	return stateDir, staging
 }
 
 var ejectGofmtFiles []string
