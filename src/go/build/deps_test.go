@@ -891,7 +891,7 @@ var depsRules = `
 	internal/abi, reflect, unsafe
 	< logos/arena;
 
-	iter, os, runtime, runtime/pprof, strconv, strings, sync, time, unicode/utf8, unsafe
+	iter, os, runtime, runtime/debug, runtime/pprof, strconv, strings, sync, time, unicode/utf8, unsafe
 	< logos/internal/conc;
 
 	context, errors, reflect, strings, unsafe, logos/arena, logos/internal/conc
