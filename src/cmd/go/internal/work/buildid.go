@@ -500,6 +500,8 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 				if eid, ok := readArchiveExportID(target); ok {
 					a.exportID = eid
 				}
+			} else if a.Mode == "link" && printOutput {
+				showStdout(b, c, a, "link-stdout")
 			}
 			// Poison a.Target to catch uses later in the build.
 			a.Target = "DO NOT USE - " + a.Mode
@@ -526,12 +528,8 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 				a.buildID = id[1] + buildIDSeparator + id[2]
 				linkID := buildid.HashToString(b.linkActionID(a.triggers[0]))
 				if id[0] == linkID {
-					// Best effort attempt to display output from the compile and link steps.
-					// If it doesn't work, it doesn't work: reusing the cached binary is more
-					// important than reprinting diagnostic information.
 					if printOutput {
-						showStdout(b, c, a, "stdout")      // compile output
-						showStdout(b, c, a, "link-stdout") // link output
+						showStdout(b, c, a, "stdout")
 					}
 
 					// Poison a.Target to catch uses later in the build.
@@ -563,8 +561,8 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		// If it doesn't work, it doesn't work: reusing the test result is more
 		// important than reprinting diagnostic information.
 		if printOutput {
-			showStdout(b, c, a.Deps[0], "stdout")      // compile output
-			showStdout(b, c, a.Deps[0], "link-stdout") // link output
+			showStdout(b, c, a.Deps[0], "stdout") // compile output
+			showStdout(b, c, a, "link-stdout")    // link output
 		}
 
 		// Poison a.Target to catch uses later in the build.
@@ -588,11 +586,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 			if printOutput {
 				switch a.Mode {
 				case "link":
-					// The link output is stored using the build action's action ID.
-					// See corresponding code storing the link output in updateBuildID.
-					for _, a1 := range a.Deps {
-						showStdout(b, c, a1, "link-stdout") // link output
-					}
+					showStdout(b, c, a, "link-stdout") // link output
 				default:
 					showStdout(b, c, a, "stdout") // compile output
 				}
@@ -645,9 +639,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 }
 
 func showStdout(b *Builder, c cache.Cache, a *Action, key string) error {
-	actionID := a.actionID
-
-	stdout, stdoutEntry, err := cache.GetBytes(c, cache.Subkey(actionID, key))
+	stdout, stdoutEntry, err := cache.GetBytes(c, cache.Subkey(a.actionID, key))
 	if err != nil {
 		return err
 	}
@@ -699,17 +691,7 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	case "build":
 		cache.PutBytes(c, cache.Subkey(a.actionID, "stdout"), a.output)
 	case "link":
-		// Even though we don't cache the binary, cache the linker text output.
-		// We might notice that an installed binary is up-to-date but still
-		// want to pretend to have run the linker.
-		// Store it under the main package's action ID
-		// to make it easier to find when that's all we have.
-		for _, a1 := range a.Deps {
-			if p1 := a1.Package; p1 != nil && p1.Name == "main" {
-				cache.PutBytes(c, cache.Subkey(a1.actionID, "link-stdout"), a.output)
-				break
-			}
-		}
+		cache.PutBytes(c, cache.Subkey(a.actionID, "link-stdout"), a.output)
 	}
 
 	// Find occurrences of old ID and compute new content-based ID.

@@ -77,6 +77,24 @@ type testLog struct {
 	mu  sync.Mutex
 	w   *bufio.Writer
 	set bool
+
+	// seen holds entries written since the last chdir. cmd/go hashes
+	// each entry from its op, name and the current directory, so writing
+	// the same entry again adds nothing to the test's inputs. Tests that
+	// stat or read the same files in a loop can otherwise produce logs of
+	// millions of lines, all of which cmd/go reads back and caches.
+	//
+	// Its size is bounded by a constant, so a test that touches millions
+	// of distinct names does not keep them all alive. When full it is
+	// cleared, and entries after that may be written again, which is
+	// harmless.
+	seen map[testLogEntry]bool
+}
+
+const maxTestLogEntries = 15000
+
+type testLogEntry struct {
+	op, name string
 }
 
 func (l *testLog) Getenv(key string) {
@@ -106,6 +124,25 @@ func (l *testLog) add(op, name string) {
 	if l.w == nil {
 		return
 	}
+	if op == "chdir" {
+		// Relative names after this resolve against the new directory.
+		clear(l.seen)
+	} else {
+		e := testLogEntry{op, name}
+		if l.seen[e] {
+			return
+		}
+		if l.seen == nil {
+			l.seen = make(map[testLogEntry]bool)
+		} else if len(l.seen) >= maxTestLogEntries {
+			// Clear the entire map. (Randomly evicting an entry was
+			// found to use more CPU and RSS, presumably because eviction
+			// is costly and vacated entries marked with tombstones can't
+			// always be reused.)
+			clear(l.seen)
+		}
+		l.seen[e] = true
+	}
 	l.w.WriteString(op)
 	l.w.WriteByte(' ')
 	l.w.WriteString(name)
@@ -117,6 +154,7 @@ var log testLog
 func (TestDeps) StartTestLog(w io.Writer) {
 	log.mu.Lock()
 	log.w = bufio.NewWriter(w)
+	clear(log.seen)
 	if !log.set {
 		// Tests that define TestMain and then run m.Run multiple times
 		// will call StartTestLog/StopTestLog multiple times.
@@ -134,6 +172,7 @@ func (TestDeps) StopTestLog() error {
 	defer log.mu.Unlock()
 	err := log.w.Flush()
 	log.w = nil
+	log.seen = nil
 	return err
 }
 

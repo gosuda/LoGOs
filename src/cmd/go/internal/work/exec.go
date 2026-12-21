@@ -117,8 +117,8 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// Write action graph, without timing information, in case we fail and exit early.
 	writeActionGraph := func() {
 		if file := cfg.DebugActiongraph; file != "" {
-			if strings.HasSuffix(file, ".go") {
-				// Do not overwrite Go source code in:
+			if strings.HasSuffix(file, ".go") || logosfile.Is(file) {
+				// Do not overwrite Go or LoGOs source code in:
 				//	go build -debug-actiongraph x.go
 				base.Fatalf("go: refusing to write action graph to %v\n", file)
 			}
@@ -271,6 +271,12 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	writeActionGraph()
 }
 
+func linkOnlyVCS(p *load.Package) bool {
+	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
+		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
+}
+
 // buildActionID computes the action ID for a build action and returns the
 // synthesized transitive archives and input hashes it included in the ID.
 func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
@@ -368,7 +374,11 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 		}
 	}
 	if p.Internal.BuildInfo != nil {
-		fmt.Fprintf(h, "modinfo %q\n", p.Internal.BuildInfo.String())
+		info := p.Internal.BuildInfo
+		if p.Internal.BuildInfoNoVCS != nil && linkOnlyVCS(p) {
+			info = p.Internal.BuildInfoNoVCS
+		}
+		fmt.Fprintf(h, "modinfo %q\n", info.String())
 	}
 
 	// loGo/s runtime hook selection: hashed only for the producer whose
@@ -1665,7 +1675,10 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 
 	// Toolchain-independent configuration.
 	fmt.Fprintf(h, "link\n")
-	fmt.Fprintf(h, "buildmode %s goos %s goarch %s\n", cfg.BuildBuildmode, cfg.Goos, cfg.Goarch)
+	// Hash the resolved buildmode (ldBuildmode), not cfg.BuildBuildmode,
+	// so that -buildmode=default produces the same build ID as the
+	// buildmode it resolves to. See go.dev/issue/63559.
+	fmt.Fprintf(h, "buildmode %s goos %s goarch %s\n", ldBuildmode, cfg.Goos, cfg.Goarch)
 	fmt.Fprintf(h, "import %q\n", p.ImportPath)
 	fmt.Fprintf(h, "omitdebug %v standard %v local %v prefix %q\n", p.Internal.OmitDebug, p.Standard, p.Internal.Local, p.Internal.LocalPrefix)
 	fmt.Fprintf(h, "defaultgodebug %q\n", p.DefaultGODEBUG)
@@ -1675,6 +1688,10 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 
 	// Toolchain-dependent configuration, shared with b.linkSharedActionID.
 	b.printLinkerConfig(h, p)
+
+	if p.Internal.BuildInfo != nil && linkOnlyVCS(p) {
+		writeLinkModInfo(h, p)
+	}
 
 	// Input files.
 	for _, a1 := range a.Deps {
@@ -1803,12 +1820,16 @@ func (b *Builder) writeLinkImportcfg(a *Action, file string) error {
 			fmt.Fprintf(&icfg, "packageshlib %s=%s\n", p1.ImportPath, p1.Shlib)
 		}
 	}
-	info := ""
-	if a.Package.Internal.BuildInfo != nil {
-		info = a.Package.Internal.BuildInfo.String()
-	}
-	fmt.Fprintf(&icfg, "modinfo %q\n", modload.ModInfoData(info))
+	writeLinkModInfo(&icfg, a.Package)
 	return b.Shell(a).writeFile(file, icfg.Bytes())
+}
+
+func writeLinkModInfo(w io.Writer, p *load.Package) {
+	info := ""
+	if p.Internal.BuildInfo != nil {
+		info = p.Internal.BuildInfo.String()
+	}
+	fmt.Fprintf(w, "modinfo %q\n", modload.ModInfoData(info))
 }
 
 // PkgconfigCmd returns a pkg-config binary name
@@ -2818,6 +2839,13 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	if id, ok := b.gccCompilerIDCache[compiler]; ok {
 		return id, ok
 	}
+	remember := func(id cache.ActionID) (cache.ActionID, bool) {
+		if b.gccCompilerIDCache == nil {
+			b.gccCompilerIDCache = make(map[string]cache.ActionID)
+		}
+		b.gccCompilerIDCache[compiler] = id
+		return id, true
+	}
 
 	// We hash the compiler's full path to get a cache entry key.
 	// That cache entry holds a validation description,
@@ -2842,26 +2870,29 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	fmt.Fprintf(h, "gccCompilerID %q", exe)
 	key := h.Sum()
 	data, _, err := cache.GetBytes(cache.Default(), key)
-	if err == nil && len(data) > len(id) {
-		stats := strings.Split(string(data[:len(data)-len(id)]), "\x00")
-		if len(stats)%2 != 0 {
+	if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
+		stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
+		if len(stats) != 2 && len(stats) != 4 {
 			goto Miss
 		}
-		for i := 0; i+2 <= len(stats); i++ {
+		if stats[0] != exe || len(stats) == 4 && stats[2] == exe {
+			goto Miss
+		}
+		for i := 0; i < len(stats); i += 2 {
 			info, err := os.Stat(stats[i])
 			if err != nil || statString(info) != stats[i+1] {
 				goto Miss
 			}
 		}
-		copy(id[:], data[len(data)-len(id):])
-		return id, true
+		copy(id[:], data[n:])
+		return remember(id)
 	Miss:
 	}
 
 	// Validation failed. Compute a new description (in buf) and compiler ID (in h).
 	// For now, there are only at most two filenames in the stat information.
 	// The first one is the compiler executable we invoke.
-	// The second is the underlying compiler as reported by -v -###
+	// The second is the underlying compiler as reported by -###
 	// (see b.gccToolID implementation in buildid.go).
 	toolID, exe2, err := b.gccToolID(compiler, "c")
 	if err != nil {
@@ -2890,11 +2921,7 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	buf.Write(id[:])
 
 	cache.PutBytes(cache.Default(), key, buf.Bytes())
-	if b.gccCompilerIDCache == nil {
-		b.gccCompilerIDCache = make(map[string]cache.ActionID)
-	}
-	b.gccCompilerIDCache[compiler] = id
-	return id, true
+	return remember(id)
 }
 
 // gccArchArgs returns arguments to pass to gcc based on the architecture.

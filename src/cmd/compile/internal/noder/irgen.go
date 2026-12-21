@@ -176,8 +176,8 @@ recheck:
 	}
 	info.LogosCtRecordGlobalRefs(conf.LogosCtUses)
 
-	// The first LoGOs check leaves dead comptime syntax untyped.
-	// The recheck validates the surviving syntax, including emitted copies.
+	// Dead comptime syntax can lack type information. Check only typed
+	// nodes on both passes, including emitted copies on recheck.
 	// Check for anonymous interface cycles (#56103).
 	// TODO(gri) move this code into the type checkers (types2 and go/types)
 	var f cycleFinder
@@ -185,7 +185,7 @@ recheck:
 		syntax.Inspect(file, func(n syntax.Node) bool {
 			if n, ok := n.(*syntax.InterfaceType); ok {
 				typ := n.GetTypeInfo().Type
-				if typ == nil && conf.Logos {
+				if typ == nil {
 					return true
 				}
 				if f.hasCycle(types2.Unalias(typ).(*types2.Interface)) {
@@ -237,7 +237,7 @@ recheck:
 					switch n := n.Type.(type) {
 					case *syntax.MapType:
 						t := n.GetTypeInfo().Type
-						if t == nil && conf.Logos {
+						if t == nil {
 							return true
 						}
 						typ := t.Underlying().(*types2.Map)
@@ -249,7 +249,7 @@ recheck:
 						}
 					case *syntax.ChanType:
 						t := n.GetTypeInfo().Type
-						if t == nil && conf.Logos {
+						if t == nil {
 							return true
 						}
 						typ := t.Underlying().(*types2.Chan)

@@ -10,6 +10,7 @@ logos build -o $WORK/o3$GOEXE -O=3 .
 exec go tool objdump -s 'inlrec\.Drive' $WORK/o3$GOEXE
 stdout 'R_CALL:fmt\.Fprintln'
 stdout 'R_CALL:example\.com/inlrec\.bigEven'
+stdout 'R_CALL:example\.com/inlrec\.mediumEven'
 stdout 'R_CALL:example\.com/inlrec\.bigOdd'
 ! stdout 'R_CALL:example\.com/inlrec\.midBig'
 ! stdout 'R_CALL:example\.com/inlrec\.plainBig'
@@ -23,14 +24,20 @@ stdout 'R_CALL:fmt\.Fprintln'
 ! stdout 'R_CALL:example\.com/inlrec\.bigEven'
 
 # SPEC 1.5 [T-105]: O2 sets budget 120: plainBig inlines, midBig does not.
+# mediumEven costs between 81 and 120, so unlike O3 its call disappears.
 logos build -o $WORK/o2$GOEXE -O=2 .
 exec go tool objdump -s 'inlrec\.Drive' $WORK/o2$GOEXE
+! stdout 'R_CALL:example\.com/inlrec\.mediumEven'
+stdout 'R_CALL:example\.com/inlrec\.mediumOdd'
+! stdout 'drive\.go:.*R_CALL:example\.com/inlrec\.smallEven'
 stdout 'R_CALL:example\.com/inlrec\.midBig'
 ! stdout 'R_CALL:example\.com/inlrec\.plainBig'
 
 # SPEC 1.5 [T-105]: Os sets budget 15: only tiny inlines among these.
 logos build -o $WORK/os$GOEXE -O=s .
 exec go tool objdump -s 'inlrec\.Drive' $WORK/os$GOEXE
+# Match Drive itself, not the recursive call in an inlined smallOdd.
+stdout 'drive\.go:.*R_CALL:example\.com/inlrec\.smallEven'
 stdout 'R_CALL:example\.com/inlrec\.plainBig'
 stdout 'R_CALL:example\.com/inlrec\.midBig'
 stdout 'R_CALL:example\.com/inlrec\.smallPlain'
@@ -69,6 +76,26 @@ func smallOdd(n int) int {
 		return 1
 	}
 	return smallEven(n-1) + 1
+}
+
+func mediumEven(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	a := n + 1
+	b := a * 2
+	c := b - 3
+	d := c + b
+	e := d * a
+	return mediumOdd(n-1) + e
+}
+
+//go:noinline
+func mediumOdd(n int) int {
+	if n <= 0 {
+		return 1
+	}
+	return mediumEven(n-1) + 1
 }
 
 func bigWork(x int) int {
@@ -312,6 +339,7 @@ import "fmt"
 func Drive() {
 	fmt.Println(tiny(41))
 	fmt.Println(smallEven(10), smallOdd(10))
+	fmt.Println(mediumEven(4))
 	fmt.Println(smallPlain(3))
 	fmt.Println(plainBig(3), midBig(3))
 	fmt.Println(bigEven(4), bigOdd(4))
