@@ -375,3 +375,38 @@ func TestTrimmedDotlessMainModuleOwnsPackagesOutsideMainPackage(t *testing.T) {
 		t.Error("owns(jobs/internal/queue/queue.go) = false, want true: a dotless module's library packages outside the main package are the user's")
 	}
 }
+
+func TestTrimmedReplacedDependency(t *testing.T) {
+	const main = "example.com/jobs"
+	tests := []struct {
+		name    string
+		replace *debug.Module
+	}{
+		{"local filesystem replacement", &debug.Module{Path: "./plugin"}},
+		{"different path/version replacement", &debug.Module{Path: "example.com/other/plugin", Version: "v9.9.9"}},
+		{"same path different version replacement", &debug.Module{Path: main + "/plugin", Version: "v9.9.9"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := sourcesOfBuildInfo(&debug.BuildInfo{
+				Main: debug.Module{Path: main, Version: "(devel)"},
+				Deps: []*debug.Module{{Path: main + "/plugin", Version: "v1.2.3", Replace: tt.replace}},
+			})
+			if s.owns(main + "/plugin@v1.2.3/block.go") {
+				t.Error("owns(example.com/jobs/plugin@v1.2.3/block.go) = true, want false: a replaced dependency's file is not a main-module file, since the compiler records the original path@version")
+			}
+			if !s.owns(main + "/plugin/block.go") {
+				t.Error("owns(example.com/jobs/plugin/block.go) = false, want true: the bare form of a replaced versioned dependency's path is a main-module file, since its files carry the @v1.2.3 form")
+			}
+			if !s.owns(main + "/main.go") {
+				t.Error("owns(example.com/jobs/main.go) = false, want true: a bare main package file is a main-module file")
+			}
+			if !s.owns(main + "/plugins/block.go") {
+				t.Error("owns(example.com/jobs/plugins/block.go) = false, want true: a similarly named sibling package is a main-module file")
+			}
+			if !s.owns(main + "/queue/block.go") {
+				t.Error("owns(example.com/jobs/queue/block.go) = false, want true: a distinct sibling package is a main-module file")
+			}
+		})
+	}
+}

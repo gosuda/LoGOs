@@ -74,20 +74,11 @@ func sourcesOfBuildInfo(info *debug.BuildInfo) trimmedSources {
 			if dep == nil {
 				continue
 			}
-			eff := dep
-			if dep.Replace != nil {
-				eff = dep.Replace
-			}
-			if strings.HasPrefix(dep.Path, s.main+"/") || strings.HasPrefix(eff.Path, s.main+"/") {
-				if len(eff.Version) >= 2 && eff.Version[0] == 'v' && '0' <= eff.Version[1] && eff.Version[1] <= '9' {
-					s.nested = append(s.nested, eff.Path+"@"+eff.Version+"/")
+			if strings.HasPrefix(dep.Path, s.main+"/") {
+				if len(dep.Version) >= 2 && dep.Version[0] == 'v' && '0' <= dep.Version[1] && dep.Version[1] <= '9' {
+					s.nested = append(s.nested, dep.Path+"@"+dep.Version+"/")
 				} else {
-					if dep.Path != "" {
-						s.nested = append(s.nested, dep.Path+"/")
-					}
-					if eff.Path != dep.Path && eff.Path != "" {
-						s.nested = append(s.nested, eff.Path+"/")
-					}
+					s.nested = append(s.nested, dep.Path+"/")
 				}
 			}
 		}
