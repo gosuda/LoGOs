@@ -40,11 +40,13 @@ type cfGenericDef struct {
 }
 
 type cfExpander struct {
-	defs     []*cfGenericDef
-	byObj    map[*types2.Func]*cfGenericDef
-	byDecl   map[*syntax.FuncDecl]*cfGenericDef
-	pkgs     map[string]*types2.Package
-	switches map[*syntax.ConstSwitchStmt]ctSwitchSel
+	defs           []*cfGenericDef
+	byObj          map[*types2.Func]*cfGenericDef
+	byDecl         map[*syntax.FuncDecl]*cfGenericDef
+	pkgs           map[string]*types2.Package
+	switches       map[*syntax.ConstSwitchStmt]ctSwitchSel
+	external       map[*types2.Func]bool
+	externalWrites map[*types2.Var]ctByteOrigin
 }
 
 // ctSwitchSel records one const switch's compile-time selection: the
@@ -68,6 +70,9 @@ func newCfExpander(shared *packageLower, files []*syntax.File, src map[*syntax.F
 		}
 		fl := &fileLower{pkg: shared, file: file}
 		exp.cfRegisterDefs(fl.cfCollectGenerics())
+	}
+	if shared.tpkg.Name() != "main" {
+		exp.collectExternalViews(shared)
 	}
 	if base.LogosEjectVerify {
 		shared.checkEjectPromotions()
@@ -1116,6 +1121,9 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, views *ct
 	// usual once the fresh check types the declaration).
 	if info.LogosCtGenerics == nil {
 		info.LogosCtGenerics = generics
+	}
+	if rec.Pkg != consumer || views.pkg.ctExp.external[rec.Origin] {
+		views = nil
 	}
 	fl.lowerCtBody(decl, rec.Sig, views)
 	if ct.err != nil {

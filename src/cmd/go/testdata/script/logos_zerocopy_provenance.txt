@@ -1,0 +1,62 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd m
+logos build -o $WORK/results$GOEXE .
+exec $WORK/results$GOEXE
+stdout '^named results ok$'
+logos eject -o out
+cd out
+go run .
+stdout '^named results ok$'
+
+-- m/go.mod --
+module example.com/results
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"testing"
+	"unsafe"
+)
+
+func immutable(s string) (view const []byte, out string) {
+	view = const []byte(s)
+	out = string(view)
+	return
+}
+
+func mutable(raw []byte) (view const []byte, out string) {
+	view = raw
+	out = string(view)
+	return
+}
+
+func deferred(raw []byte) (view const []byte, out string) {
+	defer func() { out = string(view) }()
+	return raw, ""
+}
+
+var sink string
+
+func main() {
+	s := "string-backed named result"
+	_, got := immutable(s)
+	if got != s || unsafe.StringData(got) != unsafe.StringData(s) {
+		panic("named result lost string backing")
+	}
+	if testing.AllocsPerRun(100, func() { _, sink = immutable(s) }) != 0 {
+		panic("named result allocated")
+	}
+	raw := []byte("mutable result")
+	_, before := mutable(raw)
+	_, delayed := deferred(raw)
+	raw[0] = 'M'
+	if before != "mutable result" || delayed != "mutable result" {
+		panic("named result snapshot changed")
+	}
+	fmt.Println("named results ok")
+}

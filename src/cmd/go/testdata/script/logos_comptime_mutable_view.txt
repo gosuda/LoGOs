@@ -17,6 +17,8 @@ stdout '^ok comptime-mutable-snapshot$'
 stdout '^ok neighbor-value$'
 stdout '^ok neighbor-no-alloc$'
 stdout '^ok neighbor-alias$'
+stdout '^ok importer-snapshot$'
+stdout '^ok shared-instance$'
 
 logos eject -o out
 cd out
@@ -26,6 +28,8 @@ stdout '^ok comptime-mutable-snapshot$'
 stdout '^ok neighbor-value$'
 stdout '^ok neighbor-no-alloc$'
 stdout '^ok neighbor-alias$'
+stdout '^ok importer-snapshot$'
+stdout '^ok shared-instance$'
 
 -- m/go.mod --
 module example.com/comptimemutableview
@@ -39,6 +43,7 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"example.com/comptimemutableview/library"
 )
 
 var sink string
@@ -62,6 +67,13 @@ func main() {
 		sink = Neighbor()
 	}) == 0)
 	check("neighbor-alias", SameNeighborBacking())
+	raw := []byte("importer data")
+	library.Set[int](raw)
+	old := library.Snapshot()
+	plain := library.Plain()
+	raw[0] = 'I'
+	check("importer-snapshot", old == "importer data" && plain == "importer data" && library.Snapshot() == "Importer data")
+	check("shared-instance", library.Local() == "shared text" && library.Shared[int]() == "shared text")
 	if failed {
 		os.Exit(1)
 	}
@@ -111,3 +123,31 @@ func Neighbor() string { return string(neighborView) }
 func SameNeighborBacking() bool {
 	return unsafe.StringData(Neighbor()) == unsafe.StringData(neighborText)
 }
+
+-- m/library/library.lgo --
+package library
+
+import "comptime"
+
+var current const []byte = const []byte("original")
+var shared const []byte = const []byte("shared text")
+
+func Set[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	current = raw
+}
+
+func read[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(current)
+}
+
+func Snapshot() string { return read[int]() }
+func Plain() string { return string(current) }
+
+func Shared[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(shared)
+}
+
+func Local() string { return Shared[int]() }

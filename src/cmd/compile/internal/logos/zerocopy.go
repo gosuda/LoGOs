@@ -9,6 +9,7 @@ import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"fmt"
+	"maps"
 	"reflect"
 )
 
@@ -264,12 +265,83 @@ type ctPackageViews struct {
 	stable    map[*types2.Var]bool
 }
 
+func (exp *cfExpander) blockPackageWrites(pkg *packageLower, lhs syntax.Expr) {
+	z := zeroCopy{info: pkg.info}
+	for _, dst := range unlistExpr(lhs) {
+		id, ok := syntax.Unparen(dst).(*syntax.Name)
+		if !ok {
+			continue
+		}
+		obj := pkg.info.ObjectOf(id)
+		if obj == nil {
+			obj = pkg.tpkg.Scope().Lookup(id.Value)
+		}
+		if v, ok := obj.(*types2.Var); ok && v.Parent() == pkg.tpkg.Scope() && z.isViewBytes(v.Type()) {
+			if exp.externalWrites == nil {
+				exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
+			}
+			exp.externalWrites[v] = ctByteOrigin{blocked: true}
+		}
+	}
+}
+
+func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
+	var pending []*cfGenericDef
+	enqueue := func(def *cfGenericDef) {
+		if !exp.external[def.obj] {
+			if exp.external == nil {
+				exp.external = make(map[*types2.Func]bool)
+			}
+			exp.external[def.obj] = true
+			pending = append(pending, def)
+		}
+	}
+	for _, def := range exp.defs {
+		if def.obj.Exported() {
+			enqueue(def)
+		}
+	}
+	if len(pending) == 0 {
+		return
+	}
+	byName := make(map[string][]*cfGenericDef)
+	for _, def := range exp.defs {
+		byName[def.obj.Name()] = append(byName[def.obj.Name()], def)
+	}
+	for len(pending) != 0 {
+		def := pending[0]
+		pending = pending[1:]
+		syntax.Inspect(def.decl.Body, func(n syntax.Node) bool {
+			switch n := n.(type) {
+			case *syntax.Name:
+				for _, callee := range byName[n.Value] {
+					enqueue(callee)
+				}
+			case *syntax.AssignStmt:
+				if n.Op != syntax.Def {
+					exp.blockPackageWrites(pkg, n.Lhs)
+				}
+			case *syntax.RangeClause:
+				if !n.Def {
+					exp.blockPackageWrites(pkg, n.Lhs)
+				}
+			case *syntax.Operation:
+				if n.Op == syntax.And && n.Y == nil {
+					exp.blockPackageWrites(pkg, n.X)
+				}
+			}
+			return true
+		})
+	}
+}
+
 func (p *ctPackageViews) prove() map[*types2.Var]bool {
 	origins := make(map[*types2.Var]ctByteOrigin, len(p.instances))
 	for id, origin := range p.instances {
 		origin.inputs = origin.inputs[:len(origin.inputs):len(origin.inputs)]
 		origins[id] = origin
 	}
+	maps.Copy(origins, p.pkg.ctExp.externalWrites)
 	z := zeroCopy{info: p.pkg.info}
 	for _, file := range p.pkg.files {
 		for _, decl := range file.DeclList {
@@ -316,6 +388,7 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 }
 
 func packageByteConversions(pkg *packageLower, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
+	maps.Copy(origins, pkg.ctExp.externalWrites)
 	z := zeroCopy{info: pkg.info}
 	roots := make([]syntax.Node, len(pkg.files))
 	for i, file := range pkg.files {
@@ -360,6 +433,23 @@ func (z *zeroCopy) recordPackageView(name *syntax.Name, origins map[*types2.Var]
 		origin.blocked = true
 	}
 	origins[v] = origin
+}
+
+func (z *zeroCopy) collectReturnWrites(body *syntax.BlockStmt, results []syntax.Expr, writeList func([]syntax.Expr, []syntax.Expr)) {
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		if stmt, ok := n.(syntax.Stmt); ok && z.info.LogosConstIfDead[stmt] {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.FuncLit:
+			return false
+		case *syntax.ReturnStmt:
+			if n.Results != nil {
+				writeList(results, unlistExpr(n.Results))
+			}
+		}
+		return true
+	})
 }
 
 func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.Var]ctByteOrigin, readonlyCalls map[*syntax.CallExpr]types2.BasicKind) []*syntax.CallExpr {
@@ -414,6 +504,19 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 				origin.defined = true
 				origins[v] = origin
 			}
+		}
+		var results []syntax.Expr
+		for i, result := range ft.ResultList {
+			if v, ok := info.Defs[result.Name].(*types2.Var); ok && z.isViewBytes(v.Type()) {
+				write(result.Name, nil, false)
+				if results == nil {
+					results = make([]syntax.Expr, len(ft.ResultList))
+				}
+				results[i] = result.Name
+			}
+		}
+		if results != nil {
+			z.collectReturnWrites(body, results, writeList)
 		}
 	}
 	collect := func(n syntax.Node) bool {
