@@ -17,8 +17,9 @@ type ctWalker struct {
 	*funcLower
 }
 
-func (fl *fileLower) lowerCtBody(fn *syntax.FuncDecl, sig *types2.Signature) {
-	fl.ct.byteConversions = ctByteConversions(fn, fl.pkg.info)
+func (fl *fileLower) lowerCtBody(fn *syntax.FuncDecl, sig *types2.Signature, views *ctPackageViews) {
+	z := zeroCopy{info: fl.pkg.info, views: views}
+	fl.ct.byteConversions = z.byteConversions(fn)
 	fl.ctFunction(fn.Type, sig, fn.Body)
 	fl.ct.byteConversions = nil
 	fl.ct.makeLenProducts = nil

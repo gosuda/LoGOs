@@ -15,6 +15,7 @@ import (
 type zeroCopy struct {
 	fl          *fileLower
 	info        *types2.Info
+	views       *ctPackageViews
 	conversions map[*syntax.CallExpr]types2.BasicKind
 }
 
@@ -257,9 +258,28 @@ type ctByteOrigin struct {
 	inputs  []*types2.Var
 }
 
-func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr]types2.BasicKind {
-	z := zeroCopy{info: info}
-	return z.byteConversions(root)
+type ctPackageViews struct {
+	pkg       *packageLower
+	instances map[*types2.Var]ctByteOrigin
+	stable    map[*types2.Var]bool
+}
+
+func (p *ctPackageViews) prove() map[*types2.Var]bool {
+	origins := make(map[*types2.Var]ctByteOrigin, len(p.instances))
+	for id, origin := range p.instances {
+		origin.inputs = origin.inputs[:len(origin.inputs):len(origin.inputs)]
+		origins[id] = origin
+	}
+	z := zeroCopy{info: p.pkg.info}
+	for _, file := range p.pkg.files {
+		for _, decl := range file.DeclList {
+			if fn, ok := decl.(*syntax.FuncDecl); ok && p.pkg.ctExp.byDecl[fn] != nil {
+				continue
+			}
+			z.collectByteOrigins([]syntax.Node{decl}, origins, nil)
+		}
+	}
+	return immutableByteViews(origins)
 }
 
 func (z *zeroCopy) replacesIncoming(body *syntax.BlockStmt, v *types2.Var) bool {
@@ -321,9 +341,29 @@ func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]t
 	return z.byteConversionsProven(roots, make(map[*types2.Var]ctByteOrigin))
 }
 
+func (z *zeroCopy) recordPackageView(name *syntax.Name, origins map[*types2.Var]ctByteOrigin) {
+	v, ok := z.info.ObjectOf(name).(*types2.Var)
+	if !ok || v.Parent() != z.views.pkg.tpkg.Scope() || !z.isViewBytes(v.Type()) {
+		return
+	}
+	origin := origins[v]
+	if origin.defined || origin.blocked {
+		return
+	}
+	if z.views.stable == nil {
+		z.views.stable = z.views.prove()
+	}
+	if z.views.stable[v] {
+		origin.defined = true
+		origin.inputs = append(origin.inputs, nil)
+	} else {
+		origin.blocked = true
+	}
+	origins[v] = origin
+}
+
 func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.Var]ctByteOrigin, readonlyCalls map[*syntax.CallExpr]types2.BasicKind) []*syntax.CallExpr {
 	info := z.info
-	needsPackage := false
 	var strings []*syntax.CallExpr
 	write := func(lhs *syntax.Name, rhs syntax.Expr, unknown bool) {
 		v, ok := info.ObjectOf(lhs).(*types2.Var)
@@ -333,7 +373,10 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 		origin := origins[v]
 		origin.defined = origin.defined || info.Defs[lhs] == v
 		origin.blocked = origin.blocked || unknown
-		if rhs != nil && !info.Types[rhs].IsNil() {
+		if !unknown && (rhs == nil || info.Types[rhs].IsNil()) {
+			// A zero declaration or nil assignment borrows no backing storage.
+			origin.inputs = append(origin.inputs, nil)
+		} else if rhs != nil {
 			dep, stable := z.byteSource(rhs)
 			if call, ok := syntax.Unparen(rhs).(*syntax.CallExpr); ok && z.ctStringBytes(call, true) {
 				stable = true
@@ -395,9 +438,8 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 		case *syntax.FuncLit:
 			entry(n.Type, n.Body)
 		case *syntax.Name:
-			if z.fl != nil && !needsPackage {
-				v, ok := info.ObjectOf(n).(*types2.Var)
-				needsPackage = ok && v.Parent() == z.fl.pkg.tpkg.Scope() && z.isViewBytes(v.Type())
+			if z.views != nil {
+				z.recordPackageView(n, origins)
 			}
 		case *syntax.VarDecl:
 			rhs := unlistExpr(n.Values)
@@ -431,21 +473,6 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 	for _, root := range roots {
 		syntax.Inspect(root, collect)
 	}
-	if needsPackage {
-		collectInstanceByteOrigins(z.fl.pkg.info, origins)
-		scanned := make(map[*syntax.File]bool, len(roots))
-		for _, root := range roots {
-			if file, ok := root.(*syntax.File); ok {
-				scanned[file] = true
-			}
-		}
-		for _, file := range z.fl.pkg.files {
-			if !scanned[file] {
-				pkg := zeroCopy{info: z.fl.pkg.info}
-				pkg.collectByteOrigins([]syntax.Node{file}, origins, nil)
-			}
-		}
-	}
 	return strings
 }
 
@@ -453,6 +480,8 @@ func (z *zeroCopy) byteSource(e syntax.Expr) (*types2.Var, bool) {
 	switch x := syntax.Unparen(e).(type) {
 	case *syntax.Name:
 		switch obj := z.info.ObjectOf(x).(type) {
+		case *types2.Nil:
+			return nil, true
 		case *types2.Const:
 			return nil, z.isViewBytes(obj.Type()) || z.isByteSlice(obj.Type())
 		case *types2.Var:
@@ -476,7 +505,17 @@ func (z *zeroCopy) byteSource(e syntax.Expr) (*types2.Var, bool) {
 func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
 	readonlyCalls := make(map[*syntax.CallExpr]types2.BasicKind)
 	strings := z.collectByteOrigins(roots, origins, readonlyCalls)
+	stable := immutableByteViews(origins)
+	for _, call := range strings {
+		v, ok := z.byteSource(call.ArgList[0])
+		if ok && (v == nil || stable[v]) {
+			readonlyCalls[call] = types2.String
+		}
+	}
+	return readonlyCalls
+}
 
+func immutableByteViews(origins map[*types2.Var]ctByteOrigin) map[*types2.Var]bool {
 	users := make(byteUsers)
 	var immutable []*types2.Var
 	for v, o := range origins {
@@ -499,13 +538,10 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, origins map[*types
 		}
 	}
 	blocked := users.reachable(unknown)
-	for _, call := range strings {
-		v, ok := z.byteSource(call.ArgList[0])
-		if ok && (v == nil || grounded[v] && !blocked[v]) {
-			readonlyCalls[call] = types2.String
-		}
+	for v := range blocked {
+		delete(grounded, v)
 	}
-	return readonlyCalls
+	return grounded
 }
 
 type byteUsers map[*types2.Var][]*types2.Var

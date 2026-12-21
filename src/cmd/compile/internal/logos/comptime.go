@@ -1100,7 +1100,8 @@ type ctPreparedUnit struct {
 	context *ctLowerContext
 }
 
-func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, consumer *types2.Package, generics map[*types2.Func]types2.LogosCtGeneric) (ctPreparedUnit, error) {
+func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, views *ctPackageViews) (ctPreparedUnit, error) {
+	consumer, generics := views.pkg.tpkg, views.pkg.info.LogosCtGenerics
 	ct := &ctLowerContext{owner: rec.Pkg, consumer: consumer, sites: sites, instanceName: rec.Sym}
 	fl := &fileLower{ct: ct, pkg: &packageLower{tpkg: rec.Pkg, info: rec.Info}}
 	decl, info, err := fl.reduceComptimeInstance(rec)
@@ -1116,7 +1117,7 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, consumer 
 	if info.LogosCtGenerics == nil {
 		info.LogosCtGenerics = generics
 	}
-	fl.lowerCtBody(decl, rec.Sig)
+	fl.lowerCtBody(decl, rec.Sig, views)
 	if ct.err != nil {
 		return ctPreparedUnit{}, ct.err
 	}
@@ -1235,7 +1236,9 @@ type ctMethodTarget struct {
 	rec *types2.LogosCtInst
 }
 
-func stageCtPreparedPackage(pkg *types2.Package, info *types2.Info, files []*syntax.File) (*ctPreparedPackage, error) {
+func stageCtPreparedPackage(shared *packageLower, origins map[*types2.Var]ctByteOrigin) (*ctPreparedPackage, error) {
+	pkg, info, files := shared.tpkg, shared.info, shared.files
+	views := ctPackageViews{pkg: shared, instances: origins}
 	p := &ctPreparedPackage{instances: make([]ctPreparedInstance, 0, len(info.LogosCtInst)), files: files}
 	var byScope map[*types2.Scope]*ctPreparedFile
 	for _, key := range slices.Sorted(maps.Keys(info.LogosCtInst)) {
@@ -1255,7 +1258,7 @@ func stageCtPreparedPackage(pkg *types2.Package, info *types2.Info, files []*syn
 				byScope[scope] = file
 			}
 		}
-		unit, err := stageCtPreparedUnit(record, &p.sites, pkg, info.LogosCtGenerics)
+		unit, err := stageCtPreparedUnit(record, &p.sites, &views)
 		if err != nil {
 			return nil, fmt.Errorf("logos: prepare %s: %w", record.Origin, err)
 		}
