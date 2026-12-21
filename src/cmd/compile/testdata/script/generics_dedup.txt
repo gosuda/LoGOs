@@ -48,6 +48,14 @@ go build -gcflags=example/b=-gendwarfinl=2 -o dwarf.exe .
 exec ./dwarf.exe
 stderr '^1 2 3 4 5 ab 6 7 8$'
 
+go build -o default.exe ./storemain
+exec ./default.exe
+stderr '^42$'
+
+go build -gcflags=example/store=-d=maxshapelen=1 -o producer.exe ./storemain
+exec ./producer.exe
+stderr '^42$'
+
 cd native
 exec $GOROOT/bin/logos run ./ctmain
 stderr '^1 2$'
@@ -167,6 +175,24 @@ func main() {
 	s := b.String().(interface{ Unused() string })
 	e := b.Embedded().(interface{ Value() int8 })
 	println(b.Called(), b.Inlined(), b.Value(), b.Expr(), u.Unused(), s.Unused(), e.Value(), b.Read(), method[int]()(a.New(8)))
+}
+-- store/store.go --
+package store
+
+var Result int
+
+type Box[T ~int] struct{ V T }
+
+func New(v int) Box[int] { return Box[int]{v} }
+func (b Box[T]) Store() { Result = int(b.V) }
+-- storemain/main.go --
+package main
+
+import "example/store"
+
+func main() {
+	store.New(42).Store()
+	println(store.Result)
 }
 -- native/go.mod --
 module example.com/native
