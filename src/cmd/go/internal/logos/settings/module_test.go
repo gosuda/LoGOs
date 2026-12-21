@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"cmd/go/internal/logos/config"
@@ -155,6 +156,38 @@ func TestClaimErrorOnce(t *testing.T) {
 	}
 	if again := ModuleAt(root); again.ClaimError() {
 		t.Fatal("ClaimError fired again through the memoized module")
+	}
+}
+
+func TestModuleAtLexicalSpellingsShareOneClaim(t *testing.T) {
+	// Identical invalid files in distinct roots each get their own claim.
+	for range 2 {
+		root := scanTree(t, map[string]string{"logos.toml": "[build]\narena = maybe\n"}, []string{"child"})
+		suffixes := []string{"", "/", "/.", "/child/.."}
+		var ready, wg sync.WaitGroup
+		var claims atomic.Int32
+		ready.Add(len(suffixes))
+		for _, suffix := range suffixes {
+			wg.Go(func() {
+				path := root + filepath.FromSlash(suffix)
+				m := ModuleAt(path)
+				ready.Done()
+				ready.Wait()
+				if m.ClaimError() {
+					claims.Add(1)
+				}
+				if m.Root != root || m.Err == nil {
+					t.Errorf("ModuleAt(%q) = root %q, err %v; want root %q and a parse error", path, m.Root, m.Err, root)
+				}
+			})
+		}
+		wg.Wait()
+		if got := claims.Load(); got != 1 {
+			t.Errorf("ClaimError succeeded %d times for %q, want once", got, root)
+		}
+	}
+	if got := ModuleAt("").Root; got != "" {
+		t.Errorf("ModuleAt(\"\").Root = %q, want the empty sentinel", got)
 	}
 }
 

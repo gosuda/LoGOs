@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,9 @@ var moduleCache = struct {
 var moduleParseCount int
 
 func ModuleAt(root string) *Module {
+	if root != "" {
+		root = filepath.Clean(root)
+	}
 	moduleCache.Lock()
 	defer moduleCache.Unlock()
 	if m, ok := moduleCache.byRoot[root]; ok {
