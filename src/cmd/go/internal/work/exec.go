@@ -1778,7 +1778,7 @@ func (b *Builder) link(ctx context.Context, a *Action) (err error) {
 	}
 
 	if err := BuildToolchain.ld(b, a, a.Target, importcfg, a.Deps[0].built); err != nil {
-		return err
+		return logosLinkError(err)
 	}
 
 	// Update the binary with the final build ID.

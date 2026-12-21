@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -147,4 +148,38 @@ func logosTestPackageOrigin(p *load.Package) string {
 		}
 	}
 	return ""
+}
+
+func logosLinkError(err error) error {
+	if cmd, ok := err.(*cmdError); ok && cfg.BuildJSON && cfg.Logos && settings.Current().JSON && cmd.isDiagnosticStream() {
+		return linkDiagnosticError{cmd}
+	}
+	return err
+}
+
+type linkDiagnosticError struct {
+	*cmdError
+}
+
+func (e linkDiagnosticError) Unwrap() error {
+	return load.RawStderrError(e.text)
+}
+
+func (e *cmdError) isDiagnosticStream() bool {
+	if !logosJSONLines(e.text) {
+		return false
+	}
+	for line := range strings.SplitSeq(strings.TrimSuffix(e.text, "\n"), "\n") {
+		var record struct {
+			SchemaVersion string `json:"schema_version"`
+			Severity      string `json:"severity"`
+			RuleID        string `json:"rule_id"`
+			Message       string `json:"message"`
+		}
+		if json.Unmarshal([]byte(line), &record) != nil || record.SchemaVersion == "" ||
+			record.Severity == "" || record.RuleID == "" || record.Message == "" {
+			return false
+		}
+	}
+	return true
 }
