@@ -59,65 +59,85 @@ func autovec(f *Func) {
 	}
 	// New blocks belong to vector prefixes. Revisit only the original headers, and
 	// obtain fresh dominance information after each accepted rewrite.
+	debug := f.pass != nil && f.pass.debug > 0
 	for _, h := range f.Blocks[:len(f.Blocks)] {
-		p := autovecMatch(f, h)
+		p, reason := autovecMatch(f, h)
 		if p == nil {
+			if debug && autovecLoopHeader(f, h) {
+				f.Warnl(h.Pos, "autovec rejected loop in %s at block %d: %s", f.Name, h.ID, reason)
+			}
 			continue
 		}
 		p.rewrite()
-		if f.pass.debug > 0 {
+		if debug {
 			f.Warnl(p.store.Pos, "autovectorized %d-bit integer loop with %d lanes", p.lane.size*8, 16/p.lane.size)
 		}
 	}
 }
 
-func autovecMatch(f *Func, h *Block) *autovecLoop {
-	if h.Kind != BlockIf || len(h.Preds) != 2 || h.Controls[0].Op != OpLess64 {
-		return nil
+func autovecLoopHeader(f *Func, h *Block) bool {
+	if len(h.Preds) < 2 {
+		return false
+	}
+	dom := f.Sdom()
+	for _, e := range h.Preds {
+		if dom.IsAncestorEq(h, e.b) && dom.IsAncestorEq(f.Entry, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func autovecMatch(f *Func, h *Block) (*autovecLoop, string) {
+	if h.Kind != BlockIf || len(h.Preds) != 2 {
+		return nil, "expected a conditional header with two predecessors"
+	}
+	if h.Controls[0].Op != OpLess64 {
+		return nil, "expected a signed 64-bit less-than test"
 	}
 	index, limit := h.Controls[0].Args[0], h.Controls[0].Args[1]
 	if index.Op != OpPhi || index.Block != h || len(index.Args) != 2 || !index.Type.IsInteger() || index.Type.Size() != 8 {
-		return nil
+		return nil, "index is not a 64-bit header phi"
 	}
 	b := h.Succs[0].b
 	if b == h || b.Kind != BlockPlain || len(b.Preds) != 1 || b.Succs[0].b != h || h.Succs[1].b == h {
-		return nil
+		return nil, "control flow is not a single straight-line loop body"
 	}
 	back := b.Succs[0].i
 	entry := 1 - back
 	start, next := index.Args[entry], index.Args[back]
 	if next.Op != OpAdd64 || next.Block != b {
-		return nil
+		return nil, "induction step is not index + 1"
 	}
 	one := next.Args[1]
 	if next.Args[0] != index {
 		if next.Args[1] != index {
-			return nil
+			return nil, "induction step is not index + 1"
 		}
 		one = next.Args[0]
 	}
 	if one.Op != OpConst64 || one.AuxInt != 1 {
-		return nil
+		return nil, "induction step is not index + 1"
 	}
 	var mem *Value
 	for _, v := range h.Values {
 		if v.Op == OpPhi && v.Type.IsMemory() {
 			if mem != nil {
-				return nil
+				return nil, "expected one loop memory phi"
 			}
 			mem = v
 		}
 	}
 	if mem == nil || len(mem.Args) != 2 {
-		return nil
+		return nil, "expected one loop memory phi"
 	}
 	store := mem.Args[back]
 	if store.Op != OpStore || store.Block != b || store.Args[2] != mem {
-		return nil
+		return nil, "expected a single store consuming loop memory"
 	}
 	t := store.Aux.(*types.Type)
 	if !t.IsInteger() {
-		return nil
+		return nil, "unsupported element type for integer lanes"
 	}
 	var lane autovecLane
 	for _, l := range autovecLanes {
@@ -127,7 +147,7 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 		}
 	}
 	if lane.size == 0 {
-		return nil
+		return nil, "unsupported element type for integer lanes"
 	}
 	p := &autovecLoop{
 		header: h, body: b, predecessor: h.Preds[entry], entryIndex: entry,
@@ -136,13 +156,16 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 		covered: make(map[*Value]bool), dom: f.Sdom(),
 	}
 	if p.inside(p.predecessor.b) || !p.invariant(start) || !p.invariant(limit) || !p.invariant(mem.Args[entry]) {
-		return nil
+		return nil, "start, limit or entry memory is not loop-invariant"
 	}
 	for _, v := range []*Value{index, mem, h.Controls[0], next, one} {
 		p.covered[v] = true
 	}
-	if !p.address(store.Args[0]) || !p.expression(store.Args[1]) {
-		return nil
+	if !p.address(store.Args[0]) {
+		return nil, "store address is not unit stride"
+	}
+	if reason := p.expression(store.Args[1]); reason != "" {
+		return nil, reason
 	}
 	p.covered[store] = true
 	var outsideUses int64
@@ -154,7 +177,7 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 	for _, block := range []*Block{h, b} {
 		for _, v := range block.Values {
 			if !p.covered[v] && !v.isGenericIntConst() {
-				return nil
+				return nil, "loop contains a value outside the store expression"
 			}
 			if v != index && v != mem {
 				outsideUses += int64(v.Uses)
@@ -168,9 +191,9 @@ func autovecMatch(f *Func, h *Block) *autovecLoop {
 		}
 	}
 	if outsideUses != 0 {
-		return nil
+		return nil, "loop value has an outside use"
 	}
-	return p
+	return p, ""
 }
 
 func (p *autovecLoop) inside(b *Block) bool {
@@ -205,81 +228,93 @@ func (p *autovecLoop) address(v *Value) bool {
 	return true
 }
 
-func (p *autovecLoop) expression(v *Value) bool {
+func (p *autovecLoop) expression(v *Value) string {
 	if _, ok := p.ops[v]; ok {
-		return true
+		return ""
 	}
 	if !v.Type.IsInteger() || v.Type.Size() != p.lane.size {
-		return false
+		return "expression does not match the integer lane width"
 	}
 	if v.isGenericIntConst() || p.invariant(v) {
-		p.ops[v] = OpInvalid // An already evaluated scalar, broadcast before the loop.
+		p.ops[v] = OpInvalid
 		p.covered[v] = true
-		return true
+		return ""
 	}
 	if v.Block != p.body {
-		return false
+		return "expression is neither invariant nor defined in the body"
 	}
 	if v.Op == OpLoad {
-		if v.Args[1] != p.mem || !p.address(v.Args[0]) {
-			return false
-		}
-		p.ops[v], p.covered[v] = OpLoad, true
-		base := p.bases[v.Args[0]]
-		for _, source := range p.sources {
-			if source == base {
-				return true
-			}
-		}
-		p.sources = append(p.sources, base)
-		return true
+		return p.matchLoad(v)
 	}
-	var op Op
-	scalarCount := false
-	switch v.Op {
-	case OpNeg8, OpNeg16, OpNeg32, OpNeg64:
-		op = p.lane.sub
-	case OpCom8, OpCom16, OpCom32, OpCom64:
-		op = p.lane.xor
-	case OpLsh8x64:
-		// generic opt canonicalizes byte doubling to a shift.
-		if v.Args[1].Op != OpConst64 || v.Args[1].AuxInt != 1 {
-			return false
+	op, scalarCount := p.lane.operation(v)
+	if op == OpInvalid {
+		if pass := p.header.Func.pass; pass != nil && pass.debug > 0 {
+			return "unsupported operation: " + v.Op.String()
 		}
-		op, scalarCount = p.lane.add, true
-	case OpLsh16x64, OpLsh32x64, OpLsh64x64:
-		op, scalarCount = p.lane.left, true
-	case OpRsh16Ux64, OpRsh32Ux64, OpRsh64Ux64:
-		op, scalarCount = p.lane.right, true
-	case OpRsh16x64, OpRsh32x64:
-		op, scalarCount = p.lane.signedRight, true
-	case OpAdd8, OpAdd16, OpAdd32, OpAdd64:
-		op = p.lane.add
-	case OpSub8, OpSub16, OpSub32, OpSub64:
-		op = p.lane.sub
-	case OpMul16, OpMul32:
-		op = p.lane.mul
-	case OpAnd8, OpAnd16, OpAnd32, OpAnd64:
-		op = p.lane.and
-	case OpOr8, OpOr16, OpOr32, OpOr64:
-		op = p.lane.or
-	case OpXor8, OpXor16, OpXor32, OpXor64:
-		op = p.lane.xor
+		return "unsupported operation"
 	}
-	if op == OpInvalid || !p.expression(v.Args[0]) {
-		return false
+	if reason := p.expression(v.Args[0]); reason != "" {
+		return reason
 	}
 	if scalarCount {
 		count := v.Args[1]
 		if count.Op != OpConst64 || uint64(count.AuxInt) >= uint64(p.lane.size*8) {
-			return false
+			return "shift count is not a constant within the lane width"
 		}
 		p.covered[count] = true
-	} else if len(v.Args) == 2 && !p.expression(v.Args[1]) {
-		return false
+	} else if len(v.Args) == 2 {
+		if reason := p.expression(v.Args[1]); reason != "" {
+			return reason
+		}
 	}
 	p.ops[v], p.covered[v] = op, true
-	return true
+	return ""
+}
+
+func (p *autovecLoop) matchLoad(v *Value) string {
+	if v.Args[1] != p.mem {
+		return "load does not read loop memory"
+	}
+	if !p.address(v.Args[0]) {
+		return "load address is not unit stride"
+	}
+	p.ops[v], p.covered[v] = OpLoad, true
+	base := p.bases[v.Args[0]]
+	for _, source := range p.sources {
+		if source == base {
+			return ""
+		}
+	}
+	p.sources = append(p.sources, base)
+	return ""
+}
+
+func (lane *autovecLane) operation(v *Value) (op Op, scalarCount bool) {
+	switch v.Op {
+	case OpNeg8, OpNeg16, OpNeg32, OpNeg64, OpSub8, OpSub16, OpSub32, OpSub64:
+		return lane.sub, false
+	case OpCom8, OpCom16, OpCom32, OpCom64, OpXor8, OpXor16, OpXor32, OpXor64:
+		return lane.xor, false
+	case OpLsh8x64:
+		if v.Args[1].Op == OpConst64 && v.Args[1].AuxInt == 1 {
+			return lane.add, true
+		}
+	case OpLsh16x64, OpLsh32x64, OpLsh64x64:
+		return lane.left, true
+	case OpRsh16Ux64, OpRsh32Ux64, OpRsh64Ux64:
+		return lane.right, true
+	case OpRsh16x64, OpRsh32x64:
+		return lane.signedRight, true
+	case OpAdd8, OpAdd16, OpAdd32, OpAdd64:
+		return lane.add, false
+	case OpMul16, OpMul32:
+		return lane.mul, false
+	case OpAnd8, OpAnd16, OpAnd32, OpAnd64:
+		return lane.and, false
+	case OpOr8, OpOr16, OpOr32, OpOr64:
+		return lane.or, false
+	}
+	return OpInvalid, false
 }
 
 func (p *autovecLoop) rewrite() {

@@ -33,6 +33,7 @@ type deadcodePass struct {
 	methodsigstmp []methodsig // scratch buffer for decoding method signatures
 	pkginits      []loader.Sym
 	mapinitnoop   loader.Sym
+	traceOff      *traceOffPlan
 }
 
 func (d *deadcodePass) init() {
@@ -259,6 +260,9 @@ func (d *deadcodePass) flood() {
 				continue
 			}
 			rs := r.Sym()
+			if d.traceOff != nil && t.IsDirectCall() && d.traceOff.stubs[rs] != 0 {
+				continue
+			}
 			if isgotype && usedInIface && d.ldr.IsGoType(rs) && !d.ldr.AttrUsedInIface(rs) {
 				// If a type is converted to an interface, it is possible to obtain an
 				// interface with a "child" type of it using reflection (e.g. obtain an
@@ -444,7 +448,7 @@ func deadcode(ctxt *Link) {
 	ldr := ctxt.loader
 	d := deadcodePass{ctxt: ctxt, ldr: ldr}
 	d.init()
-	traceOffTrim(&d) // loGos hook: drop the tracer backend when nothing starts it.
+	d.deferTraceHooks()
 	d.flood()
 
 	if ctxt.DynlinkingGo() {
@@ -467,6 +471,10 @@ func deadcode(ctxt *Link) {
 			}
 		}
 		d.markableMethods = rem
+
+		if d.wq.empty() && d.traceOff != nil {
+			d.resolveTraceHooks()
+		}
 
 		if d.wq.empty() {
 			// No new work was discovered. Done.
