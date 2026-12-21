@@ -261,6 +261,20 @@ func (ctxt *Link) NumberSymEarly(s *LSym) {
 	ctxt.defs = append(ctxt.defs, s)
 }
 
+// FreezeEarlySymIdxs records len(defs) as the early-numbered definition count.
+func (ctxt *Link) FreezeEarlySymIdxs() {
+	ctxt.earlyFreeze = int32(len(ctxt.defs))
+	ctxt.earlyFrozen = true
+}
+
+// IsPostFreezeSelfSym reports whether s is a self symbol numbered at or after the freeze count.
+func (ctxt *Link) IsPostFreezeSelfSym(s *LSym) bool {
+	if !ctxt.earlyFrozen || s == nil {
+		return false
+	}
+	return s.PkgIdx == goobj.PkgIdxSelf && s.SymIdx >= ctxt.earlyFreeze
+}
+
 // NumberSyms assigns indices to the remaining definitions and references.
 func (ctxt *Link) NumberSyms() {
 	if ctxt.Pkgpath == "" {

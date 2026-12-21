@@ -34,6 +34,25 @@ func TestExportPipe(t *testing.T) {
 		requireAbsent(t, "p.a")
 		requireAbsent(t, "p.o")
 	})
+	t.Run("preserve-linkobj", func(t *testing.T) {
+		sentinel := []byte("preexisting linkobj sentinel\n")
+		ctx, cmd := exportPipeProducer(t)
+		if err := os.WriteFile("p.o", sentinel, 0600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := cmd.CombinedOutput()
+		if context.Cause(ctx) != nil || err == nil || !bytes.Contains(out, []byte("can't signal export pipe ready")) {
+			t.Fatalf("early signal failure must preserve preexisting p.o: %v (context: %v)\n%s", err, context.Cause(ctx), out)
+		}
+		requireAbsent(t, "p.a")
+		got, err := os.ReadFile("p.o")
+		if err != nil {
+			t.Fatalf("preexisting p.o removed or unreadable: %v", err)
+		}
+		if !bytes.Equal(got, sentinel) {
+			t.Fatalf("preexisting p.o changed: got %q, want %q", got, sentinel)
+		}
+	})
 	t.Run("success", func(t *testing.T) {
 		ctx, cmd, log := importWhileBackendBlocked(t)
 		drainSSA(ctx, t)

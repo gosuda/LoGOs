@@ -51,7 +51,7 @@ func dumpobj() {
 	dumpobj1(base.Flag.LinkObj, modeLinkerObj)
 }
 
-func notifyExport() {
+func notifyExport(writtenOutput string) {
 	base.ExitIfErrors()
 	f, err := os.OpenFile(base.Flag.ExportPipe, exportPipeOpenFlags, 0)
 	if err == nil {
@@ -70,9 +70,12 @@ func notifyExport() {
 	if err != nil {
 		base.FlushErrors()
 		fmt.Fprintf(os.Stderr, "can't signal export pipe %s: %v\n", base.Flag.ExportPipe, err)
-		// ErrorExit removes only LowerO, but this late-signal path has already written LinkObj.
-		if base.Flag.LinkObj != "" {
-			os.Remove(base.Flag.LinkObj)
+		// ErrorExit removes only LowerO, so also remove writtenOutput.
+		// writtenOutput is removed only when the caller already wrote
+		// it (late signal); the early signal passes "" so a
+		// pre-existing LinkObj is preserved.
+		if writtenOutput != "" {
+			os.Remove(writtenOutput)
 		}
 		base.ErrorExit()
 	}

@@ -334,7 +334,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		// WriteExports queuing must not force descriptors the
 		// serial backend would not emit.
 		reflectdata.DiscardRuntimeTypesAfter(queued)
-		notifyExport()
+		notifyExport("")
 	}
 
 	reflectdata.WriteBasicTypes()
@@ -429,7 +429,7 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	logopt.FlushLoggedOpts(base.Ctxt, base.Ctxt.Pkgpath)
 	base.ExitIfErrors()
 	if signalExport && !earlyExport {
-		notifyExport()
+		notifyExport(base.Flag.LinkObj)
 	}
 
 	base.FlushErrors()

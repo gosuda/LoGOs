@@ -122,6 +122,12 @@ func preassignSymIdxs(symABIs *ssagen.SymABIs) {
 			}
 		}
 	}
+
+	// Freeze the early set so the same descriptor indices are published by
+	// early pre-backend exports and serial post-backend exports; descriptors
+	// first queued by SSA heap allocation stay -1 in both, and actual
+	// object numbering is unchanged.
+	base.Ctxt.FreezeEarlySymIdxs()
 }
 
 func canNumberExportSym(s *obj.LSym) bool {
