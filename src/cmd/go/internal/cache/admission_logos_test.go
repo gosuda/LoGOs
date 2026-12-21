@@ -7,6 +7,8 @@ package cache
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"internal/testenv"
 	"io"
 	"io/fs"
 	"os"
@@ -304,6 +306,262 @@ func TestPutOptionalFailureReleasesReservation(t *testing.T) {
 	}
 }
 
+type gatedCopyReader struct {
+	data    *bytes.Reader
+	starts  int
+	blocked chan struct{}
+	resume  chan error
+}
+
+func (r *gatedCopyReader) Seek(offset int64, whence int) (int64, error) {
+	if offset == 0 && whence == io.SeekStart {
+		r.starts++
+	}
+	return r.data.Seek(offset, whence)
+}
+
+func (r *gatedCopyReader) Read(p []byte) (int, error) {
+	if r.starts == 2 && r.blocked != nil {
+		close(r.blocked)
+		r.blocked = nil
+		if err := <-r.resume; err != nil {
+			return 0, err
+		}
+	}
+	return r.data.Read(p)
+}
+
+func pendingOptionalMarkers(t *testing.T, dir string) int {
+	t.Helper()
+	entries, err := os.ReadDir(filepath.Join(dir, optionalPendingDirName))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return len(entries)
+}
+
+type gatedOptionalPut struct {
+	resume   chan error
+	done     chan error
+	finished bool
+}
+
+func putOptionalAsync(c *DiskCache, id ActionID, r io.ReadSeeker) chan error {
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := c.PutOptional(id, r)
+		done <- err
+	}()
+	return done
+}
+
+func startGatedOptionalPut(t *testing.T, c *DiskCache, id ActionID, data []byte) *gatedOptionalPut {
+	t.Helper()
+	g := &gatedOptionalPut{resume: make(chan error, 1)}
+	reader := &gatedCopyReader{data: bytes.NewReader(data), blocked: make(chan struct{}), resume: g.resume}
+	blocked := reader.blocked
+	g.done = putOptionalAsync(c, id, reader)
+	t.Cleanup(func() {
+		if !g.finished {
+			g.finish(nil)
+		}
+	})
+	select {
+	case <-blocked:
+	case err := <-g.done:
+		g.finished = true
+		t.Fatalf("PutOptional returned before copying: %v", err)
+	}
+	return g
+}
+
+func (g *gatedOptionalPut) finish(err error) error {
+	g.finished = true
+	g.resume <- err
+	return <-g.done
+}
+
+type blockedOptionalPut struct {
+	*gatedOptionalPut
+	cache     *DiskCache
+	dir       string
+	id        ActionID
+	data      []byte
+	probe     ActionID
+	probeSize int64
+}
+
+func startBlockedOptionalPut(t *testing.T) *blockedOptionalPut {
+	t.Helper()
+	dir := t.TempDir()
+	const limit = int64(1 << 20)
+	p := &blockedOptionalPut{
+		cache:     openTrialCache(t, dir, limit, 64),
+		dir:       dir,
+		id:        admissionKey(121),
+		data:      admissionData(64<<10, 8),
+		probe:     admissionKey(123),
+		probeSize: limit - 32<<10,
+	}
+	if _, _, err := p.cache.PutOptional(p.id, bytes.NewReader(p.data)); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("first-seen PutOptional err=%v, want ErrSkipped", err)
+	}
+	p.gatedOptionalPut = startGatedOptionalPut(t, p.cache, p.id, p.data)
+	return p
+}
+
+func (p *blockedOptionalPut) requireIndependentOutputCompletes(t *testing.T) {
+	t.Helper()
+	fastID, fastData := admissionKey(122), admissionData(1<<10, 9)
+	if _, _, err := p.cache.PutOptional(fastID, bytes.NewReader(fastData)); err != nil {
+		t.Fatalf("PutOptional during blocked copy err=%v", err)
+	}
+	select {
+	case err := <-p.done:
+		p.finished = true
+		t.Fatalf("blocked copy finished before the independent output: %v", err)
+	default:
+	}
+	if got, _, err := GetBytes(p.cache, fastID); err != nil || !bytes.Equal(got, fastData) {
+		t.Fatalf("independent GetBytes err=%v equal=%v", err, bytes.Equal(got, fastData))
+	}
+	if n := pendingOptionalMarkers(t, p.dir); n != 1 {
+		t.Fatalf("pending markers during blocked copy = %d, want 1", n)
+	}
+	mustRejectWrite(t, p.cache, p.probe, p.probeSize)
+	mustRejectWrite(t, p.cache, p.probe, p.probeSize)
+}
+
+func TestPutOptionalCopiesOutsideAdmissionLock(t *testing.T) {
+	p := startBlockedOptionalPut(t)
+	p.requireIndependentOutputCompletes(t)
+	if err := p.finish(nil); err != nil {
+		t.Fatalf("blocked PutOptional err=%v", err)
+	}
+	if n := pendingOptionalMarkers(t, p.dir); n != 0 {
+		t.Fatalf("pending markers after commit = %d, want 0", n)
+	}
+	if got, _, err := GetBytes(p.cache, p.id); err != nil || !bytes.Equal(got, p.data) {
+		t.Fatalf("blocked GetBytes err=%v equal=%v", err, bytes.Equal(got, p.data))
+	}
+	mustRejectWrite(t, p.cache, p.probe, p.probeSize)
+}
+
+func TestPutOptionalBlockedCopyFailureReleasesCharge(t *testing.T) {
+	p := startBlockedOptionalPut(t)
+	p.requireIndependentOutputCompletes(t)
+	if err := p.finish(errAdmissionRead); !errors.Is(err, errAdmissionRead) {
+		t.Fatalf("failed copy err=%v, want %v", err, errAdmissionRead)
+	}
+	if n := pendingOptionalMarkers(t, p.dir); n != 0 {
+		t.Fatalf("pending markers after failure = %d, want 0", n)
+	}
+	if _, err := p.cache.Get(p.id); err == nil {
+		t.Fatal("failed copy left an index entry")
+	}
+	mustReserveWrite(t, p.cache, p.probe, p.probeSize)(false, 0)
+}
+
+func TestPutOptionalSameKeyDistinctPayloads(t *testing.T) {
+	for _, firstErr := range []error{nil, errAdmissionRead} {
+		t.Run(fmt.Sprintf("first err %v", firstErr), func(t *testing.T) {
+			const size = 64 << 10
+			dir := t.TempDir()
+			c := openTrialCache(t, dir, 3*size/2, 64)
+			id := admissionKey(131)
+			first, second := admissionData(size, 11), admissionData(size, 12)
+			if _, _, err := c.PutOptional(id, bytes.NewReader(first)); !errors.Is(err, ErrSkipped) {
+				t.Fatalf("first-seen PutOptional err=%v, want ErrSkipped", err)
+			}
+			g := startGatedOptionalPut(t, c, id, first)
+			if _, _, err := c.PutOptional(id, bytes.NewReader(second)); !errors.Is(err, ErrSkipped) {
+				t.Fatalf("distinct payload beside an in-flight reservation err=%v, want ErrSkipped", err)
+			}
+			if n := pendingOptionalMarkers(t, dir); n != 1 {
+				t.Fatalf("pending markers during blocked copy = %d, want 1", n)
+			}
+			if err := g.finish(firstErr); !errors.Is(err, firstErr) {
+				t.Fatalf("first PutOptional err=%v, want %v", err, firstErr)
+			}
+			if n := pendingOptionalMarkers(t, dir); n != 0 {
+				t.Fatalf("pending markers after first writer = %d, want 0", n)
+			}
+			want := first
+			_, _, err := c.PutOptional(id, bytes.NewReader(second))
+			switch {
+			case firstErr == nil && !errors.Is(err, ErrSkipped):
+				t.Fatalf("second payload after first commit err=%v, want ErrSkipped", err)
+			case firstErr != nil && err != nil:
+				t.Fatalf("second payload after first failure err=%v", err)
+			case firstErr != nil:
+				want = second
+			}
+			if got, _, err := GetBytes(c, id); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("surviving GetBytes err=%v equal=%v", err, bytes.Equal(got, want))
+			}
+			if n := pendingOptionalMarkers(t, dir); n != 0 {
+				t.Fatalf("pending markers after second writer = %d, want 0", n)
+			}
+		})
+	}
+}
+
+func TestPutOptionalSameOutputConcurrentWriters(t *testing.T) {
+	tests := []struct {
+		name          string
+		sameKey       bool
+		firstErr      error
+		secondCopyErr error
+	}{
+		{name: "same key both commit", sameKey: true},
+		{name: "same key first fails", sameKey: true, firstErr: errAdmissionRead},
+		{name: "duplicate action first fails", firstErr: errAdmissionRead},
+		{name: "duplicate action second copy fails", secondCopyErr: errAdmissionRead},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			const limit = int64(1 << 20)
+			dir := t.TempDir()
+			c := openTrialCache(t, dir, limit, 64)
+			data := admissionData(64<<10, 13)
+			firstID, secondID := admissionKey(141), admissionKey(141)
+			seen := []ActionID{firstID}
+			if !tt.sameKey {
+				secondID = admissionKey(142)
+				seen = append(seen, secondID)
+			}
+			for _, id := range seen {
+				if _, _, err := c.PutOptional(id, bytes.NewReader(data)); !errors.Is(err, ErrSkipped) {
+					t.Fatalf("first-seen PutOptional err=%v, want ErrSkipped", err)
+				}
+			}
+			first := startGatedOptionalPut(t, c, firstID, data)
+			copyResult := make(chan error, 1)
+			copyResult <- tt.secondCopyErr
+			second := putOptionalAsync(c, secondID, &gatedCopyReader{data: bytes.NewReader(data), blocked: make(chan struct{}), resume: copyResult})
+			if err := first.finish(tt.firstErr); !errors.Is(err, tt.firstErr) {
+				t.Fatalf("first PutOptional err=%v, want %v", err, tt.firstErr)
+			}
+			if err := <-second; err != nil {
+				t.Fatalf("second PutOptional err=%v", err)
+			}
+			if got, _, err := GetBytes(c, secondID); err != nil || !bytes.Equal(got, data) {
+				t.Fatalf("second GetBytes err=%v equal=%v", err, bytes.Equal(got, data))
+			}
+			_, _, err := GetBytes(c, firstID)
+			if indexed := tt.firstErr == nil || tt.sameKey; indexed != (err == nil) {
+				t.Fatalf("first GetBytes err=%v, want indexed=%v", err, indexed)
+			}
+			if n := pendingOptionalMarkers(t, dir); n != 0 {
+				t.Fatalf("pending markers after both writers = %d, want 0", n)
+			}
+			probe, probeSize := admissionKey(143), limit-96<<10
+			mustRejectWrite(t, c, probe, probeSize)
+			mustReserveWrite(t, c, probe, probeSize)(false, 0)
+		})
+	}
+}
+
 func TestPutExecutableMandatoryIgnoresBudget(t *testing.T) {
 	dir := t.TempDir()
 	c := openTrialCache(t, dir, 1024, 64)
@@ -438,10 +696,7 @@ func TestOptionalBudgetCommittedCharges(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			dir := t.TempDir()
 			c := openTrialCache(t, dir, limit, 64)
-			exe, err := os.Executable()
-			if err != nil {
-				t.Fatal(err)
-			}
+			exe := testenv.Executable(t)
 			child := exec.CommandContext(t.Context(), exe, "-test.run=^TestOptionalBudgetCommittedCharges$")
 			child.Env = append(os.Environ(), "LOGOS_OPTIONAL_CHARGE_DIR="+dir)
 			child.Stdout, child.Stderr = os.Stdout, os.Stderr
@@ -504,7 +759,7 @@ func TestOptionalPendingReservationExpires(t *testing.T) {
 	if err := os.MkdirAll(pendingDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	stalePath := filepath.Join(pendingDir, sharedPendingName(admissionKey(91), optionalCharge(31), optionalCopyArchive, "stale.1"))
+	stalePath := filepath.Join(pendingDir, sharedPendingName(admissionKey(91), unknownOutputTag, optionalCharge(31), optionalCopyArchive, "stale.1"))
 	if err := os.WriteFile(stalePath, nil, 0o666); err != nil {
 		t.Fatal(err)
 	}
@@ -582,10 +837,7 @@ func TestOptionalPendingSharedAcrossProcesses(t *testing.T) {
 	dir := t.TempDir()
 	signalDir := t.TempDir()
 	c := openTrialCache(t, dir, 1000, 64)
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	exe := testenv.Executable(t)
 	cmd := exec.Command(exe, "-test.run", "^TestOptionalPendingSharedAcrossProcesses$", "-test.v")
 	cmd.Env = append(os.Environ(),
 		"LOGOS_OPTIONAL_PENDING_HELPER=1",

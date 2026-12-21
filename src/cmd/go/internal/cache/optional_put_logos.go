@@ -180,13 +180,12 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 	var out OutputID
 	h.Sum(out[:0])
 
-	if c.optionalBudgetEnabled() {
-		unlock, admitted := c.admitOptionalOutput(id, out, size)
-		if !admitted {
-			return OutputID{}, 0, ErrSkipped
-		}
-		defer unlock()
+	settle, admitted := c.reserveOptional(id, size, optionalCopyArchive, &out)
+	if !admitted {
+		return OutputID{}, 0, ErrSkipped
 	}
+	stored := false
+	defer func() { settle(stored, size) }()
 
 	if err := c.copyFile(file, "", out, size, 0o666); err != nil {
 		invalidate = true
@@ -197,5 +196,6 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 		return out, size, err
 	}
 	written = uint64(size)
+	stored = true
 	return out, size, nil
 }

@@ -16,7 +16,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"cmd/go/internal/lockedfile"
@@ -30,6 +29,7 @@ const (
 	optionalPendingDirName   = "optional-pending"
 	optionalBudgetLockName   = "optional-budget.lock"
 	optionalPendingTTL       = 45 * time.Second
+	unknownOutputTag         = "x"
 )
 
 type optionalCopyKind int
@@ -50,6 +50,7 @@ type optionalBudget struct {
 	seen             map[ActionID]struct{}
 	ring             []ActionID
 	ringHead         int
+	claims           map[OutputID]*optionalClaim
 }
 
 var (
@@ -57,6 +58,11 @@ var (
 	optionalBudgetRegistry   = make(map[string]*optionalBudget)
 	anyOptionalTrial         atomic.Bool
 )
+
+type optionalClaim struct {
+	sync.Mutex
+	refs int
+}
 
 func releaseOptionalNoop(bool, int64) {}
 
@@ -77,7 +83,7 @@ func sharedOptionalBudget(dir string, create bool) *optionalBudget {
 	if len(optionalBudgetRegistry) >= maxSharedOptionalBudgets {
 		for path, b := range optionalBudgetRegistry {
 			b.mu.Lock()
-			idle := b.pending == 0
+			idle := b.pending == 0 && len(b.claims) == 0
 			b.mu.Unlock()
 			if idle {
 				delete(optionalBudgetRegistry, path)
@@ -151,8 +157,15 @@ func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64) 
 	return used <= b.limit-charge && (payload <= small || seen)
 }
 
-func sharedPendingName(key ActionID, charged int64, kind optionalCopyKind, token string) string {
-	return fmt.Sprintf("%x-%d-%d-%s", key, charged, kind, token)
+func optionalOutputTag(out *OutputID) string {
+	if out == nil {
+		return unknownOutputTag
+	}
+	return hex.EncodeToString(out[:])
+}
+
+func sharedPendingName(key ActionID, tag string, charged int64, kind optionalCopyKind, token string) string {
+	return fmt.Sprintf("%x-%s-%d-%d-%s", key, tag, charged, kind, token)
 }
 
 func optionalOwnerGone(token string) bool {
@@ -161,12 +174,7 @@ func optionalOwnerGone(token string) bool {
 	if err != nil || pid <= 0 {
 		return true
 	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return errors.Is(err, os.ErrProcessDone)
-	}
-	defer p.Release()
-	return errors.Is(p.Signal(syscall.Signal(0)), os.ErrProcessDone)
+	return optionalProcessGone(pid)
 }
 
 func (b *optionalBudget) measureLocked() (int64, error) {
@@ -196,25 +204,27 @@ func (b *optionalBudget) measureLocked() (int64, error) {
 
 type optionalMarker struct {
 	key       ActionID
+	tag       string
 	charge    int64
 	committed bool
 }
 
 func readOptionalMarker(dir string, e fs.DirEntry) (optionalMarker, error) {
 	var m optionalMarker
-	parts := strings.SplitN(e.Name(), "-", 4)
-	if len(parts) != 4 || len(parts[0]) != hexSize {
+	parts := strings.SplitN(e.Name(), "-", 5)
+	if len(parts) != 5 || len(parts[0]) != hexSize || (parts[1] != unknownOutputTag && len(parts[1]) != hexSize) {
 		return m, fmt.Errorf("invalid optional reservation %q", e.Name())
 	}
 	if _, err := hex.Decode(m.key[:], []byte(parts[0])); err != nil {
 		return m, err
 	}
-	n, err := strconv.ParseInt(parts[1], 10, 64)
+	m.tag = parts[1]
+	n, err := strconv.ParseInt(parts[2], 10, 64)
 	if err != nil || n <= 0 {
-		return m, fmt.Errorf("invalid optional charge %q", parts[1])
+		return m, fmt.Errorf("invalid optional charge %q", parts[2])
 	}
 	m.charge = n
-	m.committed = parts[3] == "committed"
+	m.committed = parts[4] == "committed"
 	if m.committed {
 		return m, nil
 	}
@@ -222,13 +232,13 @@ func readOptionalMarker(dir string, e fs.DirEntry) (optionalMarker, error) {
 	if err != nil {
 		return m, err
 	}
-	if time.Since(info.ModTime()) > optionalPendingTTL && optionalOwnerGone(parts[3]) {
+	if time.Since(info.ModTime()) > optionalPendingTTL && optionalOwnerGone(parts[4]) {
 		return optionalMarker{}, os.Remove(filepath.Join(dir, e.Name()))
 	}
 	return m, nil
 }
 
-func (b *optionalBudget) usageLocked(key ActionID) (used, same int64, err error) {
+func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same int64, err error) {
 	used, err = b.measureLocked()
 	if err != nil {
 		return 0, 0, err
@@ -243,67 +253,73 @@ func (b *optionalBudget) usageLocked(key ActionID) (used, same int64, err error)
 		return 0, 0, err
 	}
 	type charge struct{ pending, committed int64 }
-	charges := make(map[ActionID]charge)
+	type owner struct {
+		key ActionID
+		tag string
+	}
+	charges := make(map[owner]charge)
 	for _, e := range entries {
 		m, err := readOptionalMarker(dir, e)
 		if err != nil {
 			return 0, 0, err
 		}
-		cost := charges[m.key]
+		o := owner{m.key, m.tag}
+		cost := charges[o]
 		if m.committed {
 			cost.committed = max(cost.committed, m.charge)
 		} else {
 			cost.pending = max(cost.pending, m.charge)
 		}
-		charges[m.key] = cost
+		charges[o] = cost
 	}
-	for id, cost := range charges {
+	for o, cost := range charges {
 		b.committedTracked = satAddInt64(b.committedTracked, cost.committed)
 		charge := max(cost.pending, cost.committed)
 		used = satAddInt64(used, charge)
-		if id == key {
+		if o == (owner{key, tag}) {
 			same = charge
 		}
 	}
 	return used, same, nil
 }
 
-func (c *DiskCache) admitOptionalOutput(key ActionID, out OutputID, size int64) (func(), bool) {
-	b := c.budget.Load()
+func (b *optionalBudget) claimOutput(out *OutputID) func() {
+	if out == nil {
+		return func() {}
+	}
 	b.mu.Lock()
-	unlockFile, err := b.lock.Lock()
-	if err != nil {
+	cl := b.claims[*out]
+	if cl == nil {
+		if b.claims == nil {
+			b.claims = make(map[OutputID]*optionalClaim)
+		}
+		cl = new(optionalClaim)
+		b.claims[*out] = cl
+	}
+	cl.refs++
+	b.mu.Unlock()
+	cl.Lock()
+	return func() {
+		cl.Unlock()
+		b.mu.Lock()
+		if cl.refs--; cl.refs == 0 {
+			delete(b.claims, *out)
+		}
 		b.mu.Unlock()
-		return nil, false
 	}
-	unlock := func() {
-		unlockFile()
-		b.mu.Unlock()
-	}
-	used, _, err := b.usageLocked(key)
-	if err != nil {
-		unlock()
-		return nil, false
-	}
-	payload, index := size, int64(entrySize)
-	if info, err := os.Stat(c.fileName(out, "d")); err == nil && info.Mode().IsRegular() && info.Size() == size {
-		payload = 0
-	}
-	if info, err := os.Stat(c.fileName(key, "a")); err == nil && info.Mode().IsRegular() && info.Size() == entrySize {
-		index = 0
-	}
-	if payload > math.MaxInt64-index || !b.admitLocked(key, payload, payload+index, used) {
-		unlock()
-		return nil, false
-	}
-	return unlock, true
 }
 
-func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind) (func(bool, int64), bool) {
+func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind, out *OutputID) (settle func(bool, int64), admitted bool) {
 	if !c.optionalBudgetEnabled() {
 		return releaseOptionalNoop, true
 	}
 	b := c.budget.Load()
+	unclaim := sync.OnceFunc(b.claimOutput(out))
+	defer func() {
+		if !admitted {
+			unclaim()
+		}
+	}()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	unlock, err := b.lock.Lock()
@@ -311,23 +327,35 @@ func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyK
 		return releaseOptionalNoop, false
 	}
 	defer unlock()
-	used, same, err := b.usageLocked(key)
-	if size > math.MaxInt64-entrySize {
+	tag := optionalOutputTag(out)
+	used, same, err := b.usageLocked(key, tag)
+	if err != nil || size > math.MaxInt64-entrySize {
 		return releaseOptionalNoop, false
 	}
-	charged := optionalCharge(size)
-	payload := size
+	payload, index := max(size, 0), int64(entrySize)
+	if out != nil {
+		if info, err := os.Stat(c.fileName(*out, "d")); err == nil && info.Mode().IsRegular() && info.Size() == size {
+			payload = 0
+		}
+		if info, err := os.Stat(c.fileName(key, "a")); err == nil && info.Mode().IsRegular() && info.Size() == entrySize {
+			index = 0
+		}
+	}
+	charged, unshared := payload+index, payload
 	if same > 0 {
-		payload = 0
+		unshared = 0
 	}
-	if err != nil || !b.admitLocked(key, payload, max(0, charged-same), used) {
+	if !b.admitLocked(key, unshared, max(0, charged-same), used) {
 		return releaseOptionalNoop, false
+	}
+	if charged == 0 {
+		return func(bool, int64) { unclaim() }, true
 	}
 	dir := filepath.Join(b.dir, optionalPendingDirName)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return releaseOptionalNoop, false
 	}
-	f, err := os.CreateTemp(dir, sharedPendingName(key, charged, kind, strconv.Itoa(os.Getpid())+"."))
+	f, err := os.CreateTemp(dir, sharedPendingName(key, tag, charged, kind, strconv.Itoa(os.Getpid())+"."))
 	if err != nil {
 		return releaseOptionalNoop, false
 	}
@@ -342,6 +370,7 @@ func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyK
 		if !settled.CompareAndSwap(false, true) {
 			return
 		}
+		defer unclaim()
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.pending--
@@ -354,26 +383,31 @@ func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyK
 			os.Remove(path)
 			return
 		}
-		if _, err := os.Stat(c.fileName(key, "a")); os.IsNotExist(err) {
-			dest := filepath.Join(dir, sharedPendingName(key, optionalCharge(actual), kind, "committed"))
-			if err := os.Rename(path, dest); err != nil {
+		_, err = os.Stat(c.fileName(key, "a"))
+		switch {
+		case err == nil:
+			os.Remove(path)
+		case !os.IsNotExist(err):
+			return
+		default:
+			commit := index
+			if payload > 0 {
+				commit = satAddInt64(index, max(payload, actual))
+			}
+			if err := os.Rename(path, filepath.Join(dir, sharedPendingName(key, tag, commit, kind, "committed"))); err != nil {
 				return
 			}
-		} else if err != nil {
-			return
-		} else {
-			os.Remove(path)
 		}
-		if _, _, err := b.usageLocked(key); err != nil {
+		if _, _, err := b.usageLocked(key, tag); err != nil {
 			b.committedTracked = -1
 		}
 	}, true
 }
 
 func (c *DiskCache) reserveOptionalWrite(key ActionID, size int64) (func(bool, int64), bool) {
-	return c.reserveOptional(key, size, optionalCopyArchive)
+	return c.reserveOptional(key, size, optionalCopyArchive, nil)
 }
 
 func (c *DiskCache) reserveOptionalExecutable(key ActionID, size int64) (func(bool, int64), bool) {
-	return c.reserveOptional(key, size, optionalCopyExecutable)
+	return c.reserveOptional(key, size, optionalCopyExecutable, nil)
 }
