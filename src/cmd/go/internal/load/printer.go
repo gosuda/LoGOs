@@ -86,11 +86,6 @@ type rawStderrError struct {
 	text string
 }
 
-// RawStderrError marks preformatted diagnostics for verbatim stderr output.
-func RawStderrError(text string) error {
-	return &rawStderrError{text: text}
-}
-
 func (e *rawStderrError) Error() string {
 	if e == nil {
 		return ""

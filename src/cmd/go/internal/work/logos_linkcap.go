@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
-	"strings"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -150,36 +150,47 @@ func logosTestPackageOrigin(p *load.Package) string {
 	return ""
 }
 
-func logosLinkError(err error) error {
-	if cmd, ok := err.(*cmdError); ok && cfg.BuildJSON && cfg.Logos && settings.Current().JSON && cmd.isDiagnosticStream() {
-		return linkDiagnosticError{cmd}
+func (sh *Shell) runLink(dir, desc string, env []string, cmdargs ...any) error {
+	if !cfg.BuildJSON || !cfg.Logos || !settings.Current().JSON {
+		return sh.run(dir, desc, env, cmdargs...)
 	}
-	return err
-}
 
-type linkDiagnosticError struct {
-	*cmdError
-}
-
-func (e linkDiagnosticError) Unwrap() error {
-	return load.RawStderrError(e.text)
-}
-
-func (e *cmdError) isDiagnosticStream() bool {
-	if !logosJSONLines(e.text) {
-		return false
+	var stderr bytes.Buffer
+	stdout, err := sh.runOutWithStderr(dir, env, &stderr, cmdargs...)
+	hadOutput := len(stdout) != 0 || stderr.Len() != 0
+	out := sh.emitLinkDiagnostics(stdout)
+	text := sh.emitLinkDiagnostics(stderr.Bytes())
+	if len(out) != 0 && len(text) != 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
 	}
-	for line := range strings.SplitSeq(strings.TrimSuffix(e.text, "\n"), "\n") {
+	out = append(out, text...)
+	if err != nil && hadOutput && len(out) == 0 {
+		e := &cmdError{}
+		if p := sh.pkg(); p != nil {
+			e.importPath = p.ImportPath
+		}
+		return e
+	}
+	return sh.reportCmd(desc, dir, out, err)
+}
+
+func (sh *Shell) emitLinkDiagnostics(stream []byte) []byte {
+	text := stream[:0]
+	for line := range bytes.Lines(stream) {
 		var record struct {
 			SchemaVersion string `json:"schema_version"`
 			Severity      string `json:"severity"`
-			RuleID        string `json:"rule_id"`
 			Message       string `json:"message"`
 		}
-		if json.Unmarshal([]byte(line), &record) != nil || record.SchemaVersion == "" ||
-			record.Severity == "" || record.RuleID == "" || record.Message == "" {
-			return false
+		if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("{")) ||
+			json.Unmarshal(line, &record) != nil || record.SchemaVersion != "1.0" ||
+			record.Severity == "" || record.Message == "" {
+			text = append(text, line...)
+			continue
 		}
+		sh.printLock.Lock()
+		os.Stderr.Write(append(bytes.TrimSuffix(line, []byte("\n")), '\n'))
+		sh.printLock.Unlock()
 	}
-	return true
+	return text
 }

@@ -555,7 +555,7 @@ type cmdError struct {
 }
 
 func (e *cmdError) Error() string {
-	if logosJSONLines(e.text) { // loGos hook: JSON diagnostics carry no header line.
+	if e.text == "" || logosJSONLines(e.text) {
 		return e.text
 	}
 	var msg string
@@ -588,6 +588,10 @@ func (sh *Shell) run(dir string, desc string, env []string, cmdargs ...any) erro
 // It returns the command output and any errors that occurred.
 // It accumulates execution time in a.
 func (sh *Shell) runOut(dir string, env []string, cmdargs ...any) ([]byte, error) {
+	return sh.runOutWithStderr(dir, env, nil, cmdargs...)
+}
+
+func (sh *Shell) runOutWithStderr(dir string, env []string, stderr *bytes.Buffer, cmdargs ...any) ([]byte, error) {
 	a := sh.action
 
 	cmdline := str.StringList(cmdargs...)
@@ -632,6 +636,9 @@ func (sh *Shell) runOut(dir string, env []string, cmdargs ...any) ([]byte, error
 	}
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
 	cleanup := passLongArgsInResponseFiles(cmd)
 	defer cleanup()
 	if dir != "." {
