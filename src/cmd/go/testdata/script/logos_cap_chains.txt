@@ -29,7 +29,7 @@ cd ../..
 
 cd d/main
 logos build -o $WORK/bin/cd$GOEXE ./cmd
-stderr 'WARNING \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/ddep'' reaches ''reflect\.New'''
+stderr 'WARNING \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/ddep'' reaches ''reflect\.TypeOf'''
 stderr 'example\.com/ddep\.Count\(\)'
 ! stderr 'ERROR'
 ! stderr 'unauthorized_(cgo|exec|net)'
