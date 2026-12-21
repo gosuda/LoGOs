@@ -22,6 +22,12 @@ type Box struct{ V int }
 
 func (b Box) Add(o int?, d int) int { return b.V + (o ?? d) }
 
+func pair() (Box, int) { return Box{V: 10}, 7 }
+
+func (b Box) Plus(o int?) int { return b.V + (o ?? 0) }
+
+func plus(b Box, o int?) int { return b.Plus(o) }
+
 func main() {
 	var o int?
 	gotN := Box.Add(Box{V: 10}, o, 5)
@@ -29,6 +35,10 @@ func main() {
 	o = 3
 	gotS := Box.Add(Box{V: 10}, o, 5)
 	check("some-value", gotS == 13, gotS, 13)
+	plain := plus(pair())
+	check("plain-pair", plain == 17, plain, 17)
+	method := Box.Plus(pair())
+	check("method-pair", method == 17, method, 17)
 	if failed {
 		os.Exit(1)
 	}

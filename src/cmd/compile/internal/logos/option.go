@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
@@ -235,6 +236,7 @@ func (s *inferredOptionScan) hasTypeParams(params *types2.TypeParamList) bool {
 
 func (fl *fileLower) lowerOptions() {
 	fl.optMemo = make(map[*syntax.OptionType]syntax.Expr)
+	fl.optExprMemo = make(map[syntax.Expr]syntax.Expr)
 	fl.narrowDone = make(map[*syntax.Name]bool)
 	fl.optBodyType = make(map[syntax.Expr]types2.Type)
 	fl.collectOptReturns()
@@ -245,6 +247,7 @@ func (fl *fileLower) lowerOptions() {
 		fl.lowerOptNode(n)
 		return true
 	})
+	fl.optExprMemo = nil
 	fl.rejectCompositeSurvivors()
 }
 
@@ -313,6 +316,24 @@ func (fl *fileLower) lowerOptLambdaBody(lam *syntax.LambdaExpr) {
 	}
 }
 
+var optExprFields sync.Map
+
+func optExprFieldIndices(t reflect.Type) []int {
+	if cached, ok := optExprFields.Load(t); ok {
+		return cached.([]int)
+	}
+	var indices []int
+	for i := range t.NumField() {
+		f := t.Field(i)
+		k := f.Type.Kind()
+		if f.IsExported() && (f.Type == exprType || (k == reflect.Slice || k == reflect.Array) && f.Type.Elem() == exprType) {
+			indices = append(indices, i)
+		}
+	}
+	actual, _ := optExprFields.LoadOrStore(t, indices)
+	return actual.([]int)
+}
+
 func (fl *fileLower) lowerOptFields(n syntax.Node, except string) {
 	v := reflect.ValueOf(n)
 	if v.Kind() != reflect.Pointer || v.IsNil() {
@@ -323,46 +344,47 @@ func (fl *fileLower) lowerOptFields(n syntax.Node, except string) {
 		return
 	}
 	t := v.Type()
-	for i := range v.NumField() {
-		if !t.Field(i).IsExported() {
-			continue
-		}
+	for _, i := range optExprFieldIndices(t) {
 		if except != "" && t.Field(i).Name == except {
 			continue
 		}
-		fl.lowerOptField(v.Field(i), t.Field(i).Type)
+		fl.lowerOptField(v.Field(i))
 	}
 }
 
-func (fl *fileLower) lowerOptField(v reflect.Value, ft reflect.Type) {
-	if ft == exprType {
+func (fl *fileLower) lowerOptField(v reflect.Value) {
+	if v.Kind() == reflect.Interface {
 		if v.IsNil() {
 			return
 		}
 		v.Set(reflect.ValueOf(fl.lowerOptExpr(v.Interface().(syntax.Expr))))
 		return
 	}
-	k := ft.Kind()
-	if (k == reflect.Slice || k == reflect.Array) && ft.Elem() == exprType {
-		for i := range v.Len() {
-			ev := v.Index(i)
-			if ev.IsNil() {
-				continue
-			}
-			ev.Set(reflect.ValueOf(fl.lowerOptExpr(ev.Interface().(syntax.Expr))))
+	for i := range v.Len() {
+		ev := v.Index(i)
+		if ev.IsNil() {
+			continue
 		}
+		ev.Set(reflect.ValueOf(fl.lowerOptExpr(ev.Interface().(syntax.Expr))))
 	}
 }
 
 func (fl *fileLower) lowerOptExpr(e syntax.Expr) (out syntax.Expr) {
+	if e == nil {
+		return nil
+	}
+	if lowered, ok := fl.optExprMemo[e]; ok {
+		return lowered
+	}
 	defer func() {
-		if out != nil && e != nil {
+		if out != nil {
 			fl.carryType(out, e)
+			if fl.optExprMemo != nil && out == e {
+				fl.optExprMemo[e] = out
+			}
 		}
 	}()
 	switch e := e.(type) {
-	case nil:
-		return nil
 	case *syntax.TryExpr:
 		e.X = fl.lowerOptExpr(e.X)
 		return e
@@ -1970,20 +1992,14 @@ func (fl *fileLower) lowerOptCallExpr(e *syntax.CallExpr) syntax.Expr {
 	sig := fl.callSig(e)
 	var targets []types2.Type
 	if sig != nil {
-		targets = fl.callTargets(e, sig)
-	}
-	if len(e.ArgList) == 1 && sig != nil && fl.methodExprCallee(e.Fun) == nil {
-		// A lone multi-result argument fills every parameter; per-element
-		// targets decide which results need an option wrap.
-		if tup, ok := types2.Unalias(fl.optType(e.ArgList[0])).(*types2.Tuple); ok && tup.Len() > 1 {
-			params := sig.Params()
-			ts := make([]types2.Type, tup.Len())
-			for i := range ts {
-				ts[i] = fl.paramTarget(params, sig.Variadic(), e.HasDots, tup.Len(), i)
+		if len(e.ArgList) == 1 {
+			if tup, ok := types2.Unalias(fl.optType(e.ArgList[0])).(*types2.Tuple); ok && tup.Len() > 1 {
+				targets = fl.callTargetsN(e, sig, tup.Len())
+				e.ArgList[0] = fl.wrapTuple(fl.lowerOptExpr(e.ArgList[0]), tupleTypes(tup), targets)
+				return e
 			}
-			e.ArgList[0] = fl.wrapTuple(fl.lowerOptExpr(e.ArgList[0]), tupleTypes(tup), ts)
-			return e
 		}
+		targets = fl.callTargets(e, sig)
 	}
 	for i, a := range e.ArgList {
 		la := fl.lowerOptExpr(a)
@@ -2100,8 +2116,11 @@ func (fl *fileLower) instCallSig(fun syntax.Expr) *types2.Signature {
 }
 
 func (fl *fileLower) callTargets(e *syntax.CallExpr, sig *types2.Signature) []types2.Type {
+	return fl.callTargetsN(e, sig, len(e.ArgList))
+}
+
+func (fl *fileLower) callTargetsN(e *syntax.CallExpr, sig *types2.Signature, n int) []types2.Type {
 	params := sig.Params()
-	n := len(e.ArgList)
 	targets := make([]types2.Type, n)
 	shift := 0
 	if fl.methodExprCallee(e.Fun) != nil {
@@ -2110,7 +2129,7 @@ func (fl *fileLower) callTargets(e *syntax.CallExpr, sig *types2.Signature) []ty
 			shift = 1
 		}
 	}
-	for i := range targets {
+	for i := shift; i < n; i++ {
 		targets[i] = fl.paramTarget(params, sig.Variadic(), e.HasDots, n, i-shift)
 	}
 	return targets

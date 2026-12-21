@@ -284,6 +284,7 @@ type fileLower struct {
 	cswAlias       int // const-switch name counter; file-wide so a const switch inside a function literal cannot reuse an enclosing case's names
 	rodataVars     []rodataVar
 	optMemo        map[*syntax.OptionType]syntax.Expr
+	optExprMemo    map[syntax.Expr]syntax.Expr
 	parenClaims    map[int]bool
 	narrowDone     map[*syntax.Name]bool
 	optDeferGoPend map[*syntax.CallExpr]optDeferGoWork
