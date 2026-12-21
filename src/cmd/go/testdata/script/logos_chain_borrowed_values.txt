@@ -6,6 +6,15 @@ logos build ./reads
 stderr 'const_view_mutation.*bump'
 ! logos build ./unordered
 stderr 'const_view_mutation.*bump'
+! logos build ./stores
+stderr 'const_view_mutation.*bumpStored'
+stderr 'const_view_mutation.*bumpSpread'
+stderr 'const_view_mutation.*bumpPublished'
+stderr 'const_view_mutation.*bumpInner'
+stderr 'const_view_mutation.*bumpWrapped'
+stderr 'const_view_mutation.*bumpContained'
+stderr 'const_view_mutation.*bumpGeneric'
+stderr 'const_view_mutation.*bumpPassed'
 
 -- go.mod --
 module example.com/borrow
@@ -32,6 +41,66 @@ func fresh(ctx context.Context, xs []int) ([]*counter, error) {
 	return xs.group(ctx, limit = 1).map(n => (*counter)(&counter{n: n})).filter(c => c.bump())
 }
 
+type box struct{ item *counter }
+
+type envelope struct {
+	inner *counter
+	n     int
+}
+
+func (e *envelope) bump() bool { e.n++; return true }
+func (e *envelope) innerPositive() bool { return e.inner.n > 0 }
+
+func partial(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bump() && e.innerPositive())
+}
+
+func note(n int) {}
+
+func stored(xs []*counter) []box {
+	return xs.map(x => {
+		b := box{item: &counter{}}
+		b.item = &counter{n: x.n}
+		return b
+	}).filter(b => b.item.bump())
+}
+
+func spread(xs []int) []box {
+	return xs.map(n => box{..box{item: &counter{n: n}}}).filter(b => b.item.bump())
+}
+
+func reported(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		report := func() { note(c.n) }
+		report()
+		return c
+	}).filter(c => c.bump())
+}
+
+func copied(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bump()
+	})
+}
+
+func (c *counter) bumpGeneric[T any](v T) bool { c.n++; return true }
+
+func newCounter(n int) *counter { return &counter{n: n} }
+
+func contained(xs []int) [][]*counter {
+	return xs.map(n => []*counter{&counter{n: n}}).filter(row => row[0].bump())
+}
+
+func generic(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).filter(c => c.bumpGeneric[int](1))
+}
+
+func passed(xs []*counter) []*counter {
+	return xs.filter(x => newCounter(x.n).bump())
+}
+
 -- group/group.lgo --
 package group
 
@@ -54,4 +123,75 @@ func (c *counter) bump() bool { c.n++; return true }
 
 func change(ctx context.Context, xs []counter) ([]counter, error) {
 	return xs.group(ctx, limit = 1).unordered().filter(x => (&xs[0]).bump())
+}
+
+-- stores/stores.lgo --
+package stores
+
+type counter struct{ n int }
+func (c *counter) bumpStored() bool { c.n++; return true }
+func (c *counter) bumpSpread() bool { c.n++; return true }
+func (c *counter) bumpPublished() bool { c.n++; return true }
+func (c *counter) bumpContained() bool { c.n++; return true }
+func (c *counter) bumpGeneric[T any](v T) bool { c.n++; return true }
+func (c *counter) bumpPassed() bool { c.n++; return true }
+
+type box struct{ item *counter }
+
+type envelope struct {
+	inner *counter
+	n     int
+}
+
+func (e *envelope) bumpInner() bool { e.inner.n++; return true }
+func (e *envelope) bumpWrapped() bool { e.inner.n++; return true }
+
+func wrapped(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpWrapped())
+}
+
+var published = &counter{}
+
+func publish(c *counter) { published = c }
+
+func stored(xs []*counter) []box {
+	return xs.map(x => {
+		b := box{item: &counter{}}
+		b.item = x
+		return b
+	}).filter(b => b.item.bumpStored())
+}
+
+func spread(xs []*counter) []box {
+	return xs.map(x => box{..box{item: x}}).filter(b => b.item.bumpSpread())
+}
+
+func shared(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { publish(c) }
+		store()
+		return c
+	}).filter(c => c.bumpPublished())
+}
+
+func copied(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bumpInner()
+	})
+}
+
+func identity(c *counter) *counter { return c }
+
+func contained(xs []*counter) [][]*counter {
+	return xs.map(x => []*counter{x}).filter(row => row[0].bumpContained())
+}
+
+func generic(xs []*counter) []*counter {
+	return xs.filter(x => x.bumpGeneric[int](1))
+}
+
+func passed(xs []*counter) []*counter {
+	return xs.filter(x => identity(x).bumpPassed())
 }

@@ -286,6 +286,22 @@ func distinctOwner(xs []*counter) []*envelope {
 	})
 }
 
+func partialOwner(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpInner()) // ERROR "const_view_mutation"
+}
+
+func partialOwnerOwnParts(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bump() && e.innerPositive())
+}
+
+func partialOwnerFreshSibling(xs []*counter) []pair {
+	return xs.map(x => pair{item: x, spare: &counter{}}).filter(p => p.spare.bump() && p.itemPositive())
+}
+
+func (e *envelope) innerPositive() bool { return e.inner.n > 0 }
+
+func (p *pair) itemPositive() bool { return p.item.n > 0 }
+
 func escapedCapture(xs []int, save **counter) []*counter {
 	return xs.map(n => {
 		c := &counter{n: n}
@@ -293,4 +309,199 @@ func escapedCapture(xs []int, save **counter) []*counter {
 		store()
 		return c
 	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func (e *envelope) bumpInner() bool {
+	e.inner.n++
+	return true
+}
+
+func storedFieldBorrowed(xs []*counter) []*counter {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.counter = x
+		return h.counter
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func replacedFieldBorrowed(xs []*counter) []holder {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.fresh = x
+		return h
+	}).filter(h => h.fresh.bump()) // ERROR "const_view_mutation"
+}
+
+func replacedFieldOwned(xs []*counter) []holder {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.fresh = &counter{n: x.n}
+		return h
+	}).filter(h => h.fresh.bump() && h.bump())
+}
+
+func storedThroughPointer(xs []*counter) []*envelope {
+	return xs.map(x => {
+		e := &envelope{inner: &counter{}}
+		e.inner = x
+		return e
+	}).filter(e => e.inner.bump()) // ERROR "const_view_mutation"
+}
+
+func storedThroughPointerOwned(xs []*counter) []*envelope {
+	return xs.map(x => {
+		e := &envelope{inner: &counter{}}
+		e.inner = &counter{n: x.n}
+		return e
+	}).filter(e => e.inner.bump())
+}
+
+var published = &counter{}
+
+func publish(c *counter) { published = c }
+
+func note(n int) {}
+
+func publishedThroughHelper(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { publish(c) }
+		store()
+		return c
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func scalarThroughHelper(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		report := func() { note(c.n) }
+		report()
+		return c
+	}).filter(c => c.bump())
+}
+
+func copiedScalar(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bump()
+	})
+}
+
+func copiedThroughPointer(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bumpInner() // ERROR "const_view_mutation"
+	})
+}
+
+type box struct{ item *counter }
+
+type pair struct{ item, spare *counter }
+
+func spreadOwned(xs []int) []box {
+	return xs.map(n => box{..box{item: &counter{n: n}}}).filter(b => b.item.bump())
+}
+
+func spreadBorrowed(xs []*counter) []box {
+	return xs.map(x => box{..box{item: x}}).filter(b => b.item.bump()) // ERROR "const_view_mutation"
+}
+
+func spreadOverride(xs []*counter) []pair {
+	return xs.map(x => pair{..pair{item: x, spare: x}, item: &counter{}}).filter(p => {
+		p.item.bump()
+		return p.spare.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func (c *counter) bumpBy[T any](v T) bool {
+	c.n++
+	return true
+}
+
+func identity(c *counter) *counter { return c }
+
+func fresh(n int) *counter { return &counter{n: n} }
+
+func containerBorrowed(xs []*counter) [][]*counter {
+	return xs.map(x => []*counter{x}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func containerOwned(xs []int) [][]*counter {
+	return xs.map(n => []*counter{&counter{n: n}}).filter(row => row[0].bump())
+}
+
+func containerKeyedBorrowed(xs []*counter) []map[string]*counter {
+	return xs.map(x => map[string]*counter{"k": x}).filter(m => {
+		c := m["k"]
+		if c != nil {
+			return c.bump() // ERROR "const_view_mutation"
+		}
+		return false
+	})
+}
+
+func containerRangeBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		for _, c := range [1]*counter{x} {
+			c.bump() // ERROR "const_view_mutation"
+		}
+		return true
+	})
+}
+
+func containerRangeOwned(xs []*counter) []*counter {
+	return xs.filter(x => {
+		for _, c := range []*counter{&counter{n: x.n}} {
+			c.bump()
+		}
+		return true
+	})
+}
+
+func containerStoredBorrowed(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func containerStoredOwned(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = &counter{n: x.n}
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func genericBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => x.bumpBy[int](1)) // ERROR "const_view_mutation"
+}
+
+func genericOwned(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).filter(c => c.bumpBy[int](1))
+}
+
+func passthroughBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => identity(x).bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughOwned(xs []*counter) []*counter {
+	return xs.filter(x => fresh(x.n).bump())
+}
+
+func passthroughWrapped(xs []*counter) []box {
+	return xs.map(x => box{item: identity(x)}).filter(b => b.item.bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughWrappedOwned(xs []int) []box {
+	return xs.map(n => box{item: fresh(n)}).filter(b => b.item.bump())
+}
+
+func passthroughStage(xs []*counter) []*counter {
+	return xs.map(identity).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughStageOwned(xs []int) []*counter {
+	return xs.map(fresh).filter(c => c.bump())
 }
