@@ -577,11 +577,21 @@ func isStandardSourceDir(dir string) bool {
 		return true
 	case "logos/ascii":
 		return true
+	case "logos/binary":
+		return true
 	case "logos/crypto/phc":
+		return true
+	case "logos/db":
 		return true
 	case "logos/encoding/base64":
 		return true
 	case "logos/enum":
+		return true
+	case "logos/expect":
+		return true
+	case "logos/expect/internal/unitsa":
+		return true
+	case "logos/expect/internal/unitsb":
 		return true
 	case "logos/internal/conc":
 		return true
@@ -590,6 +600,12 @@ func isStandardSourceDir(dir string) bool {
 	case "logos/internal/quic/quicwire":
 		return true
 	case "logos/io":
+		return true
+	case "logos/json":
+		return true
+	case "logos/json/internal/compact":
+		return true
+	case "logos/json/internal/stream":
 		return true
 	case "logos/leak":
 		return true
@@ -608,6 +624,8 @@ func isStandardSourceDir(dir string) bool {
 	case "logos/rt":
 		return true
 	case "logos/rt/json":
+		return true
+	case "logos/slog":
 		return true
 	case "logos/strconv":
 		return true

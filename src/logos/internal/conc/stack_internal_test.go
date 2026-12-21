@@ -500,3 +500,63 @@ main.worker(...)
 		}
 	})
 }
+
+// TestTrimmedShippedLogosFrame covers a dotless main module named
+// logos, whose trimmed paths overlap the shipped packages under
+// logos/. The child finding must skip the shipped logos/slog frames
+// at logos/slog/logger.lgo:122 and logos/slog/logger.lgo:77, which
+// the user did not write, and identify main.worker at
+// logos/cmd/app/main.lgo:22 instead. A neighboring application
+// package, logos/slogapp, is still the user's frame.
+func TestTrimmedShippedLogosFrame(t *testing.T) {
+	info := &debug.BuildInfo{
+		Path: "logos/cmd/app",
+		Main: debug.Module{Path: "logos", Version: "(devel)"},
+	}
+	classifier := sourceClassifier{sources: sourcesOfBuildInfo(info)}
+	sitePC := leakWitnessSitePC()
+	site := at(sitePC, "the group started this child here")
+
+	t.Run("shipped logos/slog frame is skipped to the application frame", func(t *testing.T) {
+		dump := `goroutine 7 [chan receive, 2 minutes]:
+logos/slog.(*Logger).log(...)
+	logos/slog/logger.lgo:122 +0x45
+logos/slog.(*Logger).Info(...)
+	logos/slog/logger.lgo:77 +0x45
+main.worker(...)
+	logos/cmd/app/main.lgo:22 +0x45
+`
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
+		if f.rule != "conc::group_child_stalled" {
+			t.Errorf("rule = %q, want conc::group_child_stalled", f.rule)
+		}
+		if len(f.positions) != 2 {
+			t.Fatalf("positions = %+v, want logos/cmd/app/main.lgo:22 and the spawn site %+v", f.positions, site)
+		}
+		if f.positions[0].file != "logos/cmd/app/main.lgo" || f.positions[0].line != 22 {
+			t.Errorf("positions[0] = %+v, want logos/cmd/app/main.lgo:22: logos/slog.(*Logger).log at logos/slog/logger.lgo:122 is a shipped package frame, so the finding must skip it to main.worker instead of reporting the shipped frame", f.positions[0])
+		}
+		if f.positions[1] != site {
+			t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+		}
+	})
+
+	t.Run("neighboring application package is still the user's frame", func(t *testing.T) {
+		dump := `goroutine 7 [chan receive, 2 minutes]:
+logos/slogapp.(*Worker).Run(...)
+	logos/slogapp/worker.lgo:31 +0x45
+main.worker(...)
+	logos/cmd/app/main.lgo:22 +0x45
+`
+		f := stalledChild{goroutine: 7, site: sitePC}.finding(dump, classifier.written)
+		if len(f.positions) != 2 {
+			t.Fatalf("positions = %+v, want logos/slogapp/worker.lgo:31 and the spawn site %+v", f.positions, site)
+		}
+		if f.positions[0].file != "logos/slogapp/worker.lgo" || f.positions[0].line != 31 {
+			t.Errorf("positions[0] = %+v, want logos/slogapp/worker.lgo:31: a neighboring application package of the logos module outside the shipped logos/slog package is still written by the user", f.positions[0])
+		}
+		if f.positions[1] != site {
+			t.Errorf("positions[1] = %+v, want the spawn site %+v second", f.positions[1], site)
+		}
+	})
+}

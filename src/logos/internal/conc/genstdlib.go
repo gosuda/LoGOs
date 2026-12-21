@@ -49,7 +49,7 @@ func standardDirs(src string) ([]string, error) {
 			}
 			name := d.Name()
 			if name[0] == '.' || name[0] == '_' ||
-				!strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				(!strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, ".lgo")) || strings.HasSuffix(name, "_test.go") || strings.HasSuffix(name, "_test.lgo") {
 				return nil
 			}
 			found[filepath.ToSlash(filepath.Dir(rel))] = true
