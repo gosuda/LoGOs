@@ -724,6 +724,7 @@ func (fl *fileLower) chainOpSpans(op *chainOp) {
 type localWrites struct {
 	defined bool
 	bare    bool
+	escaped bool
 	forms   []resultForm
 }
 
@@ -750,13 +751,13 @@ func (fl *fileLower) mapForms(op chainOp) []resultForm {
 	if op.lam == nil {
 		return []resultForm{formCall}
 	}
-	param := op.lam.Params[0].Value
+	paramObj := fl.pkg.info.Defs[op.lam.Params[0]]
 	if body, ok := op.lam.Body.(syntax.Expr); ok {
-		return []resultForm{fl.resultForm(body, param)}
+		return []resultForm{fl.resultForm(body, paramObj)}
 	}
-	locals := fl.localForms(op.lam.Body, param)
+	locals := fl.localForms(op.lam.Body, paramObj)
 	var forms []resultForm
-	syntax.Inspect(op.lam.Body, func(n syntax.Node) bool {
+	fl.inspectLive(op.lam.Body, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.FuncLit, *syntax.LambdaExpr:
 			return false
@@ -768,7 +769,7 @@ func (fl *fileLower) mapForms(op chainOp) []resultForm {
 						continue
 					}
 				}
-				forms = append(forms, fl.resultForm(r, param))
+				forms = append(forms, fl.resultForm(r, paramObj))
 			}
 		}
 		return true
@@ -776,16 +777,58 @@ func (fl *fileLower) mapForms(op chainOp) []resultForm {
 	return forms
 }
 
-func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Object][]resultForm {
+func (fl *fileLower) liveConstSwitchCase(s *syntax.ConstSwitchStmt) (*syntax.ConstSwitchCase, bool) {
+	if fl.pkg.ctExp != nil {
+		if sel, ok := fl.pkg.ctExp.switches[s]; ok {
+			return sel.sel, true
+		}
+	}
+	return types2.LogosConstSelectedCase(fl.pkg.info, s)
+}
+
+func (fl *fileLower) inspectLive(n syntax.Node, f func(syntax.Node) bool) {
+	if fl.pkg.info == nil {
+		syntax.Inspect(n, f)
+		return
+	}
+	syntax.Inspect(n, func(node syntax.Node) bool {
+		if stmt, ok := node.(syntax.Stmt); ok && fl.pkg.info.LogosConstIfDead[stmt] {
+			return false
+		}
+		switch node := node.(type) {
+		case *syntax.ConstIfStmt:
+			if live, known := cfLiveBranch(node, fl.pkg.info); known {
+				if live != nil {
+					fl.inspectLive(live, f)
+				}
+				return false
+			}
+			return f(node)
+		case *syntax.ConstSwitchStmt:
+			if sel, static := fl.liveConstSwitchCase(node); static {
+				if sel != nil {
+					for _, stmt := range sel.Body {
+						fl.inspectLive(stmt, f)
+					}
+				}
+				return false
+			}
+			return f(node)
+		}
+		return f(node)
+	})
+}
+
+func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[types2.Object][]resultForm {
 	writes := make(map[types2.Object]*localWrites)
-	syntax.Inspect(body, func(n syntax.Node) bool {
+	fl.inspectLive(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
 			var rhs []syntax.Expr
 			if n.Op == 0 || n.Op == syntax.Def {
 				rhs = syntax.UnpackListExpr(n.Rhs)
 			}
-			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), rhs, param)
+			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), rhs, paramObj)
 		case *syntax.VarDecl:
 			rhs := syntax.UnpackListExpr(n.Values)
 			for i, name := range n.NameList {
@@ -794,13 +837,24 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 					continue
 				}
 				if n.Values != nil {
-					w.forms = append(w.forms, fl.writeForm(rhs, i, len(n.NameList), param))
+					w.forms = append(w.forms, fl.writeForm(rhs, i, len(n.NameList), paramObj))
 				} else {
 					w.bare = true
 				}
 			}
+		case *syntax.Operation:
+			if n.Op == syntax.And && n.Y == nil {
+				if obj := fl.nameObject(n.X); obj != nil {
+					w := writes[obj]
+					if w == nil {
+						w = &localWrites{}
+						writes[obj] = w
+					}
+					w.escaped = true
+				}
+			}
 		case *syntax.RangeClause:
-			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), nil, param)
+			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), nil, paramObj)
 		}
 		return true
 	})
@@ -811,6 +865,9 @@ func (fl *fileLower) localForms(body syntax.Node, param string) map[types2.Objec
 			continue
 		}
 		forms := w.forms
+		if w.escaped {
+			forms = append(forms, formBorrowed)
+		}
 		if w.bare && !proven[obj] {
 			forms = append([]resultForm{formBorrowed}, forms...)
 		}
@@ -901,6 +958,18 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 		}
 		return out
 	}
+	combineArms := func(thenG map[types2.Object]bool, thenTerm bool, elseG map[types2.Object]bool, elseTerm bool) (map[types2.Object]bool, bool) {
+		switch {
+		case thenTerm && elseTerm:
+			return intersect(thenG, elseG), true
+		case thenTerm:
+			return elseG, false
+		case elseTerm:
+			return thenG, false
+		default:
+			return intersect(thenG, elseG), false
+		}
+	}
 	findFrame := func(label string, loopsOnly bool) *breakFrame {
 		for i := len(stack) - 1; i >= 0; i-- {
 			if loopsOnly && !stack[i].isLoop {
@@ -930,8 +999,8 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 		body      []syntax.Stmt
 		isDefault bool
 	}
-	var walkCases func(label string, g map[types2.Object]bool, cases []switchCase) (map[types2.Object]bool, bool)
-	walkCases = func(label string, g map[types2.Object]bool, cases []switchCase) (map[types2.Object]bool, bool) {
+	var walkCases func(label string, g map[types2.Object]bool, cases []switchCase, certain bool) (map[types2.Object]bool, bool)
+	walkCases = func(label string, g map[types2.Object]bool, cases []switchCase, certain bool) (map[types2.Object]bool, bool) {
 		frame := &breakFrame{label: label}
 		stack = append(stack, frame)
 		hasDefault := false
@@ -950,7 +1019,7 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 			exits = append(exits, clone(g))
 		}
 		if len(exits) == 0 {
-			return g, false
+			return g, certain
 		}
 		return intersectAll(exits), false
 	}
@@ -1025,14 +1094,20 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 				return g, false
 			}
 			elseG, elseTerm := walkStmt(s.Else, clone(g), "")
-			return intersect(thenG, elseG), thenTerm && elseTerm
+			return combineArms(thenG, thenTerm, elseG, elseTerm)
 		case *syntax.ConstIfStmt:
+			if live, known := cfLiveBranch(s, fl.pkg.info); known {
+				if live == nil {
+					return g, false
+				}
+				return walkStmt(live, g, "")
+			}
 			thenG, thenTerm := walkStmt(s.Then, clone(g), "")
 			if s.Else == nil {
 				return g, false
 			}
 			elseG, elseTerm := walkStmt(s.Else, clone(g), "")
-			return intersect(thenG, elseG), thenTerm && elseTerm
+			return combineArms(thenG, thenTerm, elseG, elseTerm)
 		case *syntax.ForStmt:
 			frame := &breakFrame{label: label, isLoop: true}
 			stack = append(stack, frame)
@@ -1072,13 +1147,19 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 			for i, c := range s.Body {
 				cases[i] = switchCase{body: c.Body, isDefault: c.Cases == nil}
 			}
-			return walkCases(label, g, cases)
+			return walkCases(label, g, cases, false)
 		case *syntax.ConstSwitchStmt:
+			if sel, known := fl.liveConstSwitchCase(s); known {
+				if sel == nil {
+					return g, false
+				}
+				return walkCases(label, g, []switchCase{{body: sel.Body, isDefault: true}}, true)
+			}
 			cases := make([]switchCase, len(s.Cases))
 			for i, c := range s.Cases {
 				cases[i] = switchCase{body: c.Body, isDefault: c.Default}
 			}
-			return walkCases(label, g, cases)
+			return walkCases(label, g, cases, false)
 		case *syntax.SelectStmt:
 			frame := &breakFrame{label: label}
 			stack = append(stack, frame)
@@ -1100,7 +1181,7 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 			return intersectAll(exits), false
 		default:
 			var branches []*syntax.BranchStmt
-			syntax.Inspect(s, func(n syntax.Node) bool {
+			fl.inspectLive(s, func(n syntax.Node) bool {
 				switch n := n.(type) {
 				case *syntax.FuncLit, *syntax.LambdaExpr:
 					return false
@@ -1113,7 +1194,7 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 			})
 			if len(branches) != 0 {
 				visited := make(map[syntax.Stmt]bool)
-				syntax.Inspect(s, func(n syntax.Node) bool {
+				fl.inspectLive(s, func(n syntax.Node) bool {
 					switch n.(type) {
 					case *syntax.FuncLit, *syntax.LambdaExpr:
 						return false
@@ -1142,7 +1223,7 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 	} else if stmt, ok := body.(syntax.Stmt); ok {
 		walkStmt(stmt, g, "")
 	} else {
-		syntax.Inspect(body, func(n syntax.Node) bool {
+		fl.inspectLive(body, func(n syntax.Node) bool {
 			switch n := n.(type) {
 			case *syntax.FuncLit, *syntax.LambdaExpr:
 				return false
@@ -1162,10 +1243,10 @@ func (fl *fileLower) guaranteedAtReturns(body syntax.Node) map[types2.Object]boo
 	return proven
 }
 
-func (fl *fileLower) recordWrites(writes map[types2.Object]*localWrites, lhs, rhs []syntax.Expr, param string) {
+func (fl *fileLower) recordWrites(writes map[types2.Object]*localWrites, lhs, rhs []syntax.Expr, paramObj types2.Object) {
 	for i, l := range lhs {
 		if w := fl.localWriteTarget(writes, l); w != nil {
-			w.forms = append(w.forms, fl.writeForm(rhs, i, len(lhs), param))
+			w.forms = append(w.forms, fl.writeForm(rhs, i, len(lhs), paramObj))
 		}
 	}
 }
@@ -1188,20 +1269,20 @@ func (fl *fileLower) localWriteTarget(writes map[types2.Object]*localWrites, l s
 	return w
 }
 
-func (fl *fileLower) writeForm(rhs []syntax.Expr, i, n int, param string) resultForm {
+func (fl *fileLower) writeForm(rhs []syntax.Expr, i, n int, paramObj types2.Object) resultForm {
 	switch {
 	case len(rhs) == n:
-		return fl.resultForm(rhs[i], param)
+		return fl.resultForm(rhs[i], paramObj)
 	case len(rhs) == 1:
-		return fl.resultForm(rhs[0], param)
+		return fl.resultForm(rhs[0], paramObj)
 	}
 	return formBorrowed
 }
 
-func (fl *fileLower) resultForm(e syntax.Expr, param string) resultForm {
+func (fl *fileLower) resultForm(e syntax.Expr, paramObj types2.Object) resultForm {
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.Name:
-		if e.Value == param {
+		if paramObj != nil && fl.nameObject(e) == paramObj {
 			return formParam
 		}
 	case *syntax.CompositeLit:
@@ -1211,18 +1292,18 @@ func (fl *fileLower) resultForm(e syntax.Expr, param string) resultForm {
 			return formMade
 		}
 	case *syntax.TryExpr:
-		return fl.resultForm(e.X, param)
+		return fl.resultForm(e.X, paramObj)
 	case *syntax.CallExpr:
-		return fl.callForm(e, param)
+		return fl.callForm(e, paramObj)
 	}
 	return formBorrowed
 }
 
-func (fl *fileLower) callForm(call *syntax.CallExpr, param string) resultForm {
+func (fl *fileLower) callForm(call *syntax.CallExpr, paramObj types2.Object) resultForm {
 	builtin, isType := typeFlagsOf(fl, call.Fun)
 	switch {
 	case isType && len(call.ArgList) == 1:
-		return fl.resultForm(call.ArgList[0], param)
+		return fl.resultForm(call.ArgList[0], paramObj)
 	case isType:
 		return formBorrowed
 	case builtin:
