@@ -46,9 +46,13 @@ func LintsPackage(p *load.Package) bool {
 		p.Internal.TestmainGo == nil
 }
 
-func logosCompileIsLint(p *load.Package) bool {
-	return settings.Current().LintCmd && LintsPackage(p) && logosGenerates(p) &&
+func logosCmdlineLintTarget(p *load.Package) bool {
+	return settings.Current().LintCmd && LintsPackage(p) &&
 		(p.Internal.CmdlinePkg || p.Internal.CmdlineFiles)
+}
+
+func logosCompileIsLint(p *load.Package) bool {
+	return logosCmdlineLintTarget(p) && logosGenerates(p)
 }
 
 func logosCompileLintOwned(a *Action) bool {
@@ -56,8 +60,7 @@ func logosCompileLintOwned(a *Action) bool {
 		return false
 	}
 	p := a.Package
-	return settings.Current().LintCmd && LintsPackage(p) && !logosGenerates(p) &&
-		(p.Internal.CmdlinePkg || p.Internal.CmdlineFiles)
+	return logosCmdlineLintTarget(p) && !logosGenerates(p)
 }
 
 func logosGenerates(p *load.Package) bool {

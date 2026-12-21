@@ -5,10 +5,302 @@
 package lsp
 
 import (
+	"context"
 	"encoding/json"
+	"io"
+	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 )
+
+type retryCompiler struct {
+	*fakeCompiler
+	calls  atomic.Int32
+	before func(context.Context, int32) error
+}
+
+func (c *retryCompiler) Lower(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, error) {
+	n := c.calls.Add(1)
+	if c.before != nil {
+		if err := c.before(ctx, n); err != nil {
+			return nil, err
+		}
+	}
+	return c.fakeCompiler.Lower(ctx, dir, buffers)
+}
+
+func (c *retryCompiler) wantCalls(t *testing.T, want int32) {
+	t.Helper()
+	if got := c.calls.Load(); got != want {
+		t.Fatalf("lowering attempts = %d, want %d", got, want)
+	}
+}
+
+func TestLowerRetryOnNextTrigger(t *testing.T) {
+	const rel = "a/a.lgo"
+	const hover = "textDocument/hover"
+	for _, trigger := range []string{"clean", "hover", "save", "close"} {
+		t.Run(trigger, func(t *testing.T) {
+			c := &retryCompiler{before: func(_ context.Context, n int32) error {
+				if n == 2 {
+					return errLowerBoom
+				}
+				return nil
+			}}
+			f := newFixture(t, map[string]string{rel: aLgo}, fixtureOptions{
+				Script: func(string) fakeScript { return fakeScript{Echo: true} },
+				Tune: func(f *fixture, o *Options) {
+					c.fakeCompiler = f.comp
+					o.Compiler = c
+				},
+			})
+			uri := f.uri(rel)
+			doc := map[string]any{"textDocument": map[string]any{"uri": uri}}
+			pos := shift(findPos(t, aLgo, "ReadFile(path)?", 0), len("ReadFile("))
+			checkHover := func() {
+				t.Helper()
+				sameJSON(t, "mapped hover", f.client.call(hover, positionParams(uri, pos)), map[string]any{
+					"contents": map[string]any{"kind": "plaintext", "value": "stock hover"},
+					"range":    span(pos, len("path")),
+				})
+			}
+			save := func() {
+				f.client.notify("textDocument/didSave", doc)
+				f.client.call("initialize", map[string]any{"capabilities": map[string]any{}})
+			}
+
+			f.open(rel, 1)
+			checkHover()
+			c.wantCalls(t, 1)
+			if trigger == "clean" {
+				checkHover()
+				c.wantCalls(t, 1)
+				return
+			}
+
+			edited := "// edited\n" + aLgo
+			pos.Line++
+			f.client.notify("textDocument/didChange", map[string]any{
+				"textDocument":   map[string]any{"uri": uri, "version": 2},
+				"contentChanges": []any{map[string]any{"text": edited}},
+			})
+			if trigger == "save" {
+				if err := os.WriteFile(f.path(rel), []byte(edited), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				save()
+			} else {
+				m := f.client.callMessage(hover, positionParams(uri, pos))
+				var failure struct{ Code int }
+				if err := json.Unmarshal(m.Error, &failure); err != nil || failure.Code != codeRequestFailed {
+					t.Fatalf("failed hover: result %s, error %s; want request failed", m.Result, m.Error)
+				}
+			}
+			c.wantCalls(t, 2)
+			if len(f.receivedMethod(hover)) != 1 || len(f.receivedMethod("textDocument/didChange")) != 0 {
+				t.Fatal("failed edit forwarded a hover or virtual document change")
+			}
+
+			switch trigger {
+			case "close":
+				f.client.notify("textDocument/didClose", doc)
+				f.sync()
+				m := f.client.callMessage(hover, positionParams(uri, pos))
+				if len(m.Error) == 0 && string(m.Result) != "null" {
+					t.Fatalf("closed document answered hover: %s", m.Result)
+				}
+				c.wantCalls(t, 2)
+				closed := f.receivedMethod("textDocument/didClose")
+				if len(f.receivedMethod(hover)) != 1 || len(f.receivedMethod("textDocument/didOpen")) != 1 || len(closed) != 1 {
+					t.Fatal("closed virtual document was retained or reopened")
+				}
+				if td, _ := closed[0]["textDocument"].(map[string]any); td["uri"] != f.virtURI(rel) {
+					t.Fatalf("wrong virtual document closed: %v", td)
+				}
+				return
+			case "save":
+				save()
+				c.wantCalls(t, 3)
+			}
+			checkHover()
+			checkHover()
+			c.wantCalls(t, 3)
+		})
+	}
+}
+
+func newRetryProxy(t *testing.T) (*Proxy, *retryCompiler, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "a.lgo")
+	if err := os.WriteFile(path, []byte(aLgo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &retryCompiler{fakeCompiler: newFakeCompiler()}
+	p := newProxy(io.Discard, Options{Compiler: c, Stderr: io.Discard})
+	p.client = &writer{w: io.Discard}
+	p.server = &writer{w: io.Discard}
+	p.st.setDoc(pathURI(path), path, 1, newText([]byte(aLgo)))
+	return p, c, path
+}
+
+func TestLowerRetryPermanentFailureOncePerRequest(t *testing.T) {
+	p, c, path := newRetryProxy(t)
+	for want := int32(1); want <= 3; want++ {
+		ctx, cancel := context.WithCancel(t.Context())
+		c.before = func(_ context.Context, n int32) error {
+			if n > want {
+				cancel()
+			}
+			return errLowerBoom
+		}
+		p.ensure(ctx)
+		cancel()
+		c.wantCalls(t, want)
+		if _, ok := p.target(path); ok {
+			t.Fatal("failed generation has a usable mapping")
+		}
+	}
+}
+
+func (c *retryCompiler) holdNext(outcome error) func() {
+	next := c.calls.Load() + 1
+	gate := make(chan struct{})
+	c.before = func(ctx context.Context, n int32) error {
+		if n != next {
+			return nil
+		}
+		select {
+		case <-gate:
+			return outcome
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return sync.OnceFunc(func() { close(gate) })
+}
+
+func startRetryEnsure(ctx context.Context, p *Proxy, path string) <-chan string {
+	result := make(chan string, 1)
+	go func() {
+		p.ensure(ctx)
+		if lw, ok := p.target(path); ok {
+			result <- string(lw.pm.orig.data)
+		} else {
+			result <- ""
+		}
+	}()
+	synctest.Wait()
+	return result
+}
+
+func TestLowerRetrySharesFlightDespiteCanceledWaiter(t *testing.T) {
+	for _, outcome := range []string{"success", "failure"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, c, path := newRetryProxy(t)
+				c.before = func(_ context.Context, n int32) error {
+					if n == 1 {
+						return errLowerBoom
+					}
+					return nil
+				}
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				p.ensure(ctx)
+				c.wantCalls(t, 1)
+
+				var err error
+				want := aLgo
+				if outcome == "failure" {
+					err, want = errLowerBoom, ""
+				}
+				release := c.holdNext(err)
+				defer release()
+				owner := startRetryEnsure(ctx, p, path)
+				c.wantCalls(t, 2)
+				peer := startRetryEnsure(ctx, p, path)
+				waitCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				waiter := startRetryEnsure(waitCtx, p, path)
+				if len(owner)+len(peer)+len(waiter) != 0 {
+					t.Fatal("caller returned before the retry completed")
+				}
+				cancel()
+				synctest.Wait()
+				if len(waiter) != 1 || <-waiter != "" || len(owner)+len(peer) != 0 {
+					t.Fatal("cancel must release only the canceled waiter, without a mapping")
+				}
+				c.wantCalls(t, 2)
+				release()
+				synctest.Wait()
+				for _, result := range []<-chan string{owner, peer} {
+					if len(result) != 1 || <-result != want {
+						t.Fatalf("caller did not observe the shared %s", outcome)
+					}
+				}
+				c.wantCalls(t, 2)
+			})
+		})
+	}
+}
+
+func TestLowerRetryPreservesNewerEdit(t *testing.T) {
+	for _, outcome := range []string{"success", "failure", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, c, path := newRetryProxy(t)
+				p.ensure(t.Context())
+				if _, ok := p.target(path); !ok {
+					t.Fatal("initial document has no mapping")
+				}
+				edit := func(version int, src string) {
+					t.Helper()
+					if !p.st.change(path, version, []contentChange{{Text: src}}) {
+						t.Fatalf("version %d was refused", version)
+					}
+				}
+				v2 := aLgo + "// v2\n"
+				edit(2, v2)
+				var err error
+				if outcome == "failure" {
+					err = errLowerBoom
+				}
+				release := c.holdNext(err)
+				defer release()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := startRetryEnsure(ctx, p, path)
+				c.wantCalls(t, 2)
+				if len(result) != 0 {
+					t.Fatal("edited lowering was not in flight")
+				}
+				want := v2
+				if outcome == "cancel" {
+					cancel()
+					synctest.Wait()
+					if len(result) != 1 || <-result != "" {
+						t.Fatal("canceled lowering did not return with the old mapping invalidated")
+					}
+					c.wantCalls(t, 2)
+					result = startRetryEnsure(t.Context(), p, path)
+				} else {
+					want = aLgo + "// v3\n"
+					edit(3, want)
+					release()
+					synctest.Wait()
+				}
+				if len(result) != 1 || <-result != want {
+					t.Fatal("request did not return the latest buffer")
+				}
+				p.ensure(t.Context())
+				c.wantCalls(t, 3)
+			})
+		})
+	}
+}
 
 func TestProxyCloseUnsavedDocumentRecompilesRetainedPackage(t *testing.T) {
 	const doc1Disk = `package a

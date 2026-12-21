@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"cmd/go/internal/base"
@@ -75,14 +76,28 @@ func goplsCommand() ([]string, error) {
 }
 
 func goplsEnv(env []string, bin string) []string {
-	out := make([]string, 0, len(env)+1)
+	return goplsEnvForGOOS(env, bin, runtime.GOOS)
+}
+
+func goplsEnvForGOOS(env []string, bin string, goos string) []string {
 	path := bin
+	rest := env[:0:0]
+	pathKey := "PATH"
+	pathListSeparator := ":"
+	switch goos {
+	case "windows":
+		pathListSeparator = ";"
+	case "plan9":
+		pathKey = "path"
+		pathListSeparator = "\x00"
+	}
 	for _, kv := range env {
-		if rest, ok := strings.CutPrefix(kv, "PATH="); ok {
-			path = bin + string(os.PathListSeparator) + rest
+		key, value, ok := strings.Cut(kv, "=")
+		if ok && (key == pathKey || (goos == "windows" && strings.EqualFold(key, pathKey))) {
+			path = bin + pathListSeparator + value
 			continue
 		}
-		out = append(out, kv)
+		rest = append(rest, kv)
 	}
-	return append(out, "PATH="+path)
+	return append(rest, pathKey+"="+path)
 }

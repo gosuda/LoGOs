@@ -14,7 +14,6 @@ const (
 	ContFuncType = 1
 	ContType     = 2
 	ContTag      = 0
-	ContTable    = 1
 
 	BlockContRef = -1
 )
@@ -39,12 +38,10 @@ func newStackSwitch(ctxt *obj.Link, s *obj.LSym) *stackSwitch {
 		return nil
 	}
 	ss := &stackSwitch{ctxt: ctxt, s: s, frame: s.Func().Text}
-	if p := s.Func().Text; p.Link != nil {
-		for q, i := p.Link, 0; q != nil && i < 4; q, i = q.Link, i+1 {
-			if q.Spadj != 0 {
-				ss.frame = q
-				break
-			}
+	for q, i := s.Func().Text.Link, 0; q != nil && i < 4; q, i = q.Link, i+1 {
+		if q.Spadj != 0 {
+			ss.frame = q
+			break
 		}
 	}
 	ss.keepSwitchTargets()
