@@ -843,36 +843,58 @@ func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[t
 	if recv == nil {
 		return
 	}
-	if _, ptr := types2.Unalias(recv.Type()).(*types2.Pointer); !ptr {
+	recvPtr, ok := types2.Unalias(recv.Type()).(*types2.Pointer)
+	if !ok {
 		if addr, ok := syntax.Unparen(sel.X).(*syntax.Operation); ok && addr.Op == syntax.And && addr.Y == nil {
 			observed[addr] = true
 		}
 		return
 	}
-	obj := fl.nameObject(sel.X)
+	root, path := fl.receiverPath(sel)
+	obj := fl.nameObject(root)
 	if obj == nil {
 		return
 	}
 	if _, ptr := types2.Unalias(obj.Type()).(*types2.Pointer); ptr {
 		return
 	}
-	if fl.independentPromotedReceiver(obj.Type(), fn) {
+	if fl.independentReceiver(obj.Type(), path, recvPtr.Elem()) {
 		return
 	}
-	if w := fl.localWriteTarget(writes, sel.X); w != nil {
+	if w := fl.localWriteTarget(writes, root); w != nil {
 		w.escaped = true
 	}
 }
 
-func (fl *fileLower) independentPromotedReceiver(t types2.Type, fn *types2.Func) bool {
-	method, index, indirect := types2.LookupFieldOrMethod(t, true, fn.Pkg(), fn.Name())
-	if method != fn || !indirect || len(index) <= 1 {
-		return false
+func (fl *fileLower) receiverPath(sel *syntax.SelectorExpr) (syntax.Expr, []int) {
+	var path []int
+	for {
+		s := fl.pkg.info.Selections[sel]
+		if s == nil {
+			return nil, nil
+		}
+		path = slices.Concat(s.Index(), path)
+		x, ok := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
+		if !ok {
+			return sel.X, path[:len(path)-1]
+		}
+		sel = x
 	}
-	return fl.closeAvoidsReceiver(t, index[:len(index)-1])
 }
 
-func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int) bool {
+func (fl *fileLower) independentReceiver(t types2.Type, path []int, mutated types2.Type) bool {
+	cur, indirect := t, false
+	for _, i := range path {
+		if _, ptr := cur.Underlying().(*types2.Pointer); ptr {
+			indirect = true
+		}
+		cur = fieldStruct(cur).Field(i).Type()
+	}
+	_, ptr := cur.Underlying().(*types2.Pointer)
+	return (indirect || ptr) && fl.closeAvoidsReceiver(t, path, mutated)
+}
+
+func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int, mutated types2.Type) bool {
 	method, index, _ := types2.LookupFieldOrMethod(t, true, nil, "Close")
 	fn, ok := method.(*types2.Func)
 	if !ok {
@@ -883,9 +905,10 @@ func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int) bool {
 			return false
 		}
 		if field != path[0] {
-			return true
+			return disjointField(t, field, mutated)
 		}
 		path = path[1:]
+		t = fieldStruct(t).Field(field).Type()
 	}
 	if len(path) == 0 || fn.Pkg() != fl.pkg.tpkg {
 		return false
@@ -894,14 +917,14 @@ func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int) bool {
 		for _, decl := range file.DeclList {
 			d, ok := decl.(*syntax.FuncDecl)
 			if ok && fl.pkg.info.Defs[d.Name] == fn && d.Body != nil {
-				return fl.closeBodyAvoidsReceiver(d, path)
+				return fl.closeBodyAvoidsReceiver(d, path, mutated)
 			}
 		}
 	}
 	return false
 }
 
-func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int) bool {
+func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int, mutated types2.Type) bool {
 	recv := fl.pkg.info.Defs[d.Name].Type().(*types2.Signature).Recv()
 	if recv == nil {
 		return false
@@ -924,7 +947,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int) boo
 				base = parent
 			}
 			if fl.nameObject(base.X) == recv {
-				independent = fl.disjointCloseSelection(n, recv.Type(), path)
+				independent = fl.disjointCloseSelection(n, recv.Type(), path, mutated)
 				return false
 			}
 		}
@@ -933,7 +956,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int) boo
 	return independent
 }
 
-func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.Type, path []int) bool {
+func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.Type, path []int, mutated types2.Type) bool {
 	var selectors []*syntax.SelectorExpr
 	for sel != nil {
 		selectors = append(selectors, sel)
@@ -941,20 +964,106 @@ func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.T
 	}
 	for i, s := range slices.Backward(selectors) {
 		obj, index, _ := types2.LookupFieldOrMethod(t, true, fl.pkg.tpkg, s.Sel.Value)
-		field, ok := obj.(*types2.Var)
+		_, ok := obj.(*types2.Var)
 		if !ok {
-			return i < len(selectors)-1 && s.Sel.Value == "Close" && fl.closeAvoidsReceiver(t, path)
+			return i < len(selectors)-1 && s.Sel.Value == "Close" && fl.closeAvoidsReceiver(t, path, mutated)
 		}
 		for _, j := range index {
 			if j != path[0] {
-				return true
+				return disjointField(t, j, mutated)
 			}
 			path = path[1:]
 			if len(path) == 0 {
 				return false
 			}
+			t = fieldStruct(t).Field(j).Type()
 		}
-		t = field.Type()
+	}
+	return false
+}
+
+func fieldStruct(t types2.Type) *types2.Struct {
+	return derefType(t).Underlying().(*types2.Struct)
+}
+
+func derefType(t types2.Type) types2.Type {
+	if p, ok := t.Underlying().(*types2.Pointer); ok {
+		return p.Elem()
+	}
+	return t
+}
+
+// disjointField reports whether field j of t cannot share storage with an
+// object of type mutated or anything reachable from it. Distinct field
+// indices separate only inline storage; pointers may alias across fields.
+func disjointField(t types2.Type, j int, mutated types2.Type) bool {
+	owner := derefType(t)
+	reached, ok := pointees(fieldStruct(owner).Field(j).Type(), nil)
+	if !ok {
+		return false
+	}
+	writable, ok := pointee(mutated, nil)
+	if !ok {
+		return false
+	}
+	for _, w := range writable {
+		if slices.ContainsFunc(reached, func(r types2.Type) bool { return containsValue(r, w) }) {
+			return false
+		}
+	}
+	return !slices.ContainsFunc(writable[1:], func(w types2.Type) bool { return containsValue(w, owner) })
+}
+
+// pointees appends the types reachable from t through indirection and reports
+// false when t may reference storage of arbitrary type.
+func pointees(t types2.Type, out []types2.Type) ([]types2.Type, bool) {
+	switch u := t.Underlying().(type) {
+	case *types2.Basic:
+		return out, u.Kind() != types2.UnsafePointer
+	case *types2.Struct:
+		ok := true
+		for i := 0; ok && i < u.NumFields(); i++ {
+			out, ok = pointees(u.Field(i).Type(), out)
+		}
+		return out, ok
+	case *types2.Array:
+		return pointees(u.Elem(), out)
+	case *types2.Pointer:
+		return pointee(u.Elem(), out)
+	case *types2.Slice:
+		return pointee(u.Elem(), out)
+	case *types2.Chan:
+		return pointee(u.Elem(), out)
+	case *types2.Map:
+		var ok bool
+		if out, ok = pointee(u.Key(), out); !ok {
+			return out, false
+		}
+		return pointee(u.Elem(), out)
+	}
+	return out, false
+}
+
+func pointee(t types2.Type, out []types2.Type) ([]types2.Type, bool) {
+	if slices.ContainsFunc(out, func(seen types2.Type) bool { return types2.Identical(seen, t) }) {
+		return out, true
+	}
+	return pointees(t, append(out, t))
+}
+
+func containsValue(outer, inner types2.Type) bool {
+	if types2.Identical(outer, inner) {
+		return true
+	}
+	switch u := outer.Underlying().(type) {
+	case *types2.Struct:
+		for i := range u.NumFields() {
+			if containsValue(u.Field(i).Type(), inner) {
+				return true
+			}
+		}
+	case *types2.Array:
+		return containsValue(u.Elem(), inner)
 	}
 	return false
 }
