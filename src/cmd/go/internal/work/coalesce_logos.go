@@ -10,9 +10,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/build"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -155,9 +157,45 @@ func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cac
 	if readErr != nil || fresh != id || fresh == a.actionID {
 		return fresh, readErr
 	}
-	a.inputSnapshot = &inputSnapshot{files: files}
+	if err := verifyFreshDirectives(a); err != nil {
+		return fresh, err
+	}
+	candidate := &inputSnapshot{files: files}
+	if err := candidate.captureFileInfo(); err != nil {
+		return fresh, err
+	}
+	prev := a.inputSnapshot
+	a.inputSnapshot = candidate
+	if file := changedInput(a); file != "" {
+		a.inputSnapshot = prev
+		return fresh, fmt.Errorf("input changed during build: %s", file)
+	}
 	check.Provider.(*checkCacheProvider).synth = synth
-	return fresh, a.inputSnapshot.captureFileInfo()
+	return fresh, nil
+}
+
+func verifyFreshDirectives(a *Action) error {
+	p := a.Package
+	fresh, err := cfg.BuildContext.ImportDir(p.Dir, 0)
+	if err != nil {
+		return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
+	}
+	var orig []build.Directive
+	if p.Internal.Build != nil {
+		orig = p.Internal.Build.Directives
+	}
+	if !slices.Equal(directiveTexts(fresh.Directives), directiveTexts(orig)) {
+		return fmt.Errorf("input changed during build: %s", p.ImportPath)
+	}
+	return nil
+}
+
+func directiveTexts(ds []build.Directive) []string {
+	texts := make([]string, len(ds))
+	for i, d := range ds {
+		texts[i] = d.Text
+	}
+	return texts
 }
 
 func (b *Builder) recheckArchive(dc *cache.DiskCache, a *Action, id cache.ActionID) (bool, error) {
@@ -166,13 +204,15 @@ func (b *Builder) recheckArchive(dc *cache.DiskCache, a *Action, id cache.Action
 			return false, nil
 		}
 	}
-	if !b.useCache(a, id, "", !b.quietVetCompile(a)) {
+	rekeyed := id != a.actionID
+	hit := b.useCache(a, id, "", !b.quietVetCompile(a))
+	if !hit && !rekeyed {
 		return false, nil
 	}
 	if file := changedInput(a); file != "" {
 		return false, fmt.Errorf("input changed during build: %s", file)
 	}
-	return true, nil
+	return hit, nil
 }
 
 func lockArchive(ctx context.Context, dir string, id cache.ActionID, deadline time.Time) (func(), error) {

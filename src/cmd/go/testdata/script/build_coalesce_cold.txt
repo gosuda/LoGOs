@@ -228,6 +228,20 @@ func (j *job) finish(want string) {
 	}
 }
 
+func (j *job) finishAny(wants ...string) {
+	err := j.cmd.Wait()
+	j.cancel()
+	if err == nil {
+		panic(fmt.Sprintf("%s: succeeded, want any of %q: %s", j.cmd, wants, &j.log))
+	}
+	for _, want := range wants {
+		if strings.Contains(j.log.String(), want) {
+			return
+		}
+	}
+	panic(fmt.Sprintf("%s: %v, want any of %q: %s", j.cmd, err, wants, &j.log))
+}
+
 func (g *group) close() {
 	for _, j := range g.jobs {
 		if j.cmd.ProcessState == nil {
@@ -395,6 +409,33 @@ func drift(driver string) {
 	g.check(4)
 }
 
+func invalidDebug(driver string) {
+	g := newGroup(driver)
+	defer g.close()
+	g.barrier(2)
+	const path = "leaf/leaf.go"
+	original := read(path)
+	invalid := bytes.Replace(original, []byte("package leaf"), []byte("//go:debug foo=1\n//go:debug foo=0\npackage leaf"), 1)
+	must(os.WriteFile(path, invalid, 0600))
+	must(os.WriteFile(filepath.Join(g.dir, "open"), nil, 0600))
+	g.jobs[0].finishAny("input changed during build", "//go:debug")
+	g.jobs[1].finishAny("input changed during build", "//go:debug")
+	g.assertNoClaims()
+	g.start("./consumer").finishAny("input changed during build", "//go:debug")
+	g.assertNoClaims()
+	must(os.WriteFile(path, original, 0600))
+	compiles := g.count()
+	g.start("./consumer").finish("")
+	if got := g.count(); got != compiles+1 {
+		panic(fmt.Sprintf("recovery: got %d real compiles, want %d", got, compiles+1))
+	}
+	g.start("./consumer").finish("")
+	if got := g.count(); got != compiles+1 {
+		panic(fmt.Sprintf("recovered cache hit: got %d real compiles, want %d", got, compiles+1))
+	}
+	g.assertNoClaims()
+}
+
 func unpublished(driver string) {
 	g := newGroup(driver)
 	var fs syscall.Statfs_t
@@ -468,6 +509,7 @@ func main() {
 		}
 		recovery(driver)
 		drift(driver)
+		invalidDebug(driver)
 		unpublished(driver)
 		excluded(driver)
 	}
