@@ -194,3 +194,103 @@ func mixedBorrowedConvergentChainLocals(xs []*counter) []*counter {
 		return x
 	})
 }
+
+type other counter
+
+func (c *other) bump() bool {
+	c.n++
+	return true
+}
+
+type holder struct {
+	*counter
+	fresh *counter
+}
+
+func borrowedAliases(xs []*counter) []*counter {
+	return xs.filter(x => {
+		y := x
+		y.bump() // ERROR "const_view_mutation"
+		f := y.bump
+		g := f
+		g() // ERROR "const_view_mutation"
+		read := y.laterPositive
+		return read()
+	})
+}
+
+func savedBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		f := x.bump
+		return f() // ERROR "const_view_mutation"
+	})
+}
+
+func addressed(xs []counter) []counter {
+	return xs.filter(x => {
+		(&xs[0]).bump() // ERROR "const_view_mutation"
+		copy := x
+		return copy.bump()
+	})
+}
+
+func convertedBorrow(xs []*counter) []*other {
+	return xs.map(x => (*other)(x)).filter(y => y.bump()) // ERROR "const_view_mutation"
+}
+
+func convertedOwned(xs []int) []*counter {
+	return xs.map(n => (*counter)(&counter{n: n})).map(x => (*counter)(x)).map(c => {
+		f := c.bump
+		f()
+		return c
+	})
+}
+
+func wrapped(xs []*counter) []holder {
+	return xs.map(x => holder{counter: x, fresh: &counter{}}).filter(h => {
+		h.counter.bump() // ERROR "const_view_mutation"
+		h.bump() // ERROR "const_view_mutation"
+		h.fresh.bump()
+		return h.laterPositive()
+	})
+}
+
+func wrappedOwned(xs []int) []holder {
+	return xs.map(n => holder{counter: &counter{n: n}, fresh: &counter{}}).filter(h => h.bump())
+}
+
+func capturedRead(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		read := func() { println(c.n) }
+		read()
+		return c
+	}).map(c => {
+		c.bump()
+		return c
+	})
+}
+
+type envelope struct {
+	inner *counter
+	n int
+}
+
+func (e *envelope) Close() error { return nil }
+func (e *envelope) bump() bool { e.n++; return true }
+
+func distinctOwner(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => {
+		e.bump()
+		return e.inner.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func escapedCapture(xs []int, save **counter) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { *save = c }
+		store()
+		return c
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}

@@ -1,0 +1,57 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+logos build ./reads
+! logos build ./group
+stderr 'const_view_mutation.*bump'
+! logos build ./unordered
+stderr 'const_view_mutation.*bump'
+
+-- go.mod --
+module example.com/borrow
+
+go 1.27
+
+-- reads/reads.lgo --
+package reads
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) positive() bool { return c.n > 0 }
+func (c *counter) bump() bool { c.n++; return true }
+
+func read(ctx context.Context, xs []*counter) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).unordered().filter(x => {
+		read := x.positive
+		return read() && xs[0].positive()
+	})
+}
+
+func fresh(ctx context.Context, xs []int) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).map(n => (*counter)(&counter{n: n})).filter(c => c.bump())
+}
+
+-- group/group.lgo --
+package group
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) bump() bool { c.n++; return true }
+
+func change(ctx context.Context, xs []*counter) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).filter(x => xs[0].bump())
+}
+
+-- unordered/unordered.lgo --
+package unordered
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) bump() bool { c.n++; return true }
+
+func change(ctx context.Context, xs []counter) ([]counter, error) {
+	return xs.group(ctx, limit = 1).unordered().filter(x => (&xs[0]).bump())
+}
