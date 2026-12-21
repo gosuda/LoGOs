@@ -68,7 +68,6 @@ jq -n \
     fullG6: "pending independent admission, floor, and parity review"
   }' >"$run/manifest.json"
 jq -c . "$run/manifest.json" >>"$out/log.jsonl"
-sha256sum "$script" >"$run/harness.sha256"
 
 {
   date -u

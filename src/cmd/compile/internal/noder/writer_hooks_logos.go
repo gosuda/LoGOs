@@ -5,6 +5,7 @@
 package noder
 
 import (
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -14,20 +15,14 @@ normalize:
 	for {
 		switch t := typ.(type) {
 		case *types2.Option:
-			// Options survive in inferred positions (locals, init
-			// statements) when lowering makes no edit and no recheck
-			// runs. Erase them to the instantiated logos/rt.Option[E]
-			// so the reader sees the same named type the import
-			// overlay restores for the referenced declaration; the
-			// anonymous struct stays the layout shape only. When
-			// logos/rt is unreachable, keep the struct erasure.
-			if st != nil {
-				if et := types2.LogosOptionExportType(st.rt, t, st.ctxt); et != nil {
-					typ = et
-					break normalize
-				}
+			if et := types2.LogosOptionExportType(st.rt, t, st.ctxt); et != nil {
+				return et
 			}
-			typ = types2.LogosOptionRepr(t)
+			if !types2.LogosOptionIsBare(t.Elem) {
+				base.Errorf("logos: cannot export %v as logos/rt.Option[%v]", t, t.Elem)
+				base.ErrorExit()
+			}
+			typ = t.Elem
 		case *types2.ConstView:
 			typ = t.Elem
 		case *types2.ReadonlyDescendants:

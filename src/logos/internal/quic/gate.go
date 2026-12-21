@@ -60,16 +60,6 @@ func (g *gate) waitAndLock(ctx context.Context) error {
 	}
 }
 
-// lockIfSet acquires the gate if and only if the condition is set.
-func (g *gate) lockIfSet() (acquired bool) {
-	select {
-	case <-g.set:
-		return true
-	default:
-		return false
-	}
-}
-
 // unlock sets the condition and releases the gate.
 func (g *gate) unlock(set bool) {
 	if set {
@@ -77,10 +67,4 @@ func (g *gate) unlock(set bool) {
 	} else {
 		g.unset <- struct{}{}
 	}
-}
-
-// unlockFunc sets the condition to the result of f and releases the gate.
-// Useful in defers.
-func (g *gate) unlockFunc(f func() bool) {
-	g.unlock(f())
 }

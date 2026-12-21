@@ -5,6 +5,7 @@ cd bindings
 logos build -o $WORK/native$GOEXE .
 exec $WORK/native$GOEXE
 stdout '^default bindings preserved$'
+stdout '^box alias defaults preserved$'
 cp stdout $WORK/native.txt
 logos eject -o $WORK/ejected
 cd $WORK/ejected
@@ -125,12 +126,41 @@ func HasStatus(status any) bool {
 	v, ok := status.(code)
 	return ok && v == 9
 }
+
+type Pair[T any] struct {
+	N int = 7
+	V T
+}
+
+type Box[T any] struct {
+	N int = amount
+	V T
+	hidden int = 29
+	Items []T = []T{}
+	Values []int = []int{amount}
+	Nested Pair[T] = Pair[T]{}
+}
+
+type IntBox = Box[int]
+type Boxes []Box[int]
+type DerivedBoxes Boxes
+
+func (b Box[T]) Hidden() int {
+	return b.hidden
+}
+
+func MakeIntBox() IntBox {
+	const amount = 99
+	_ = amount
+	return IntBox{}
+}
 -- bindings/bridge/bridge.lgo --
 package bridge
 
 import "example.com/defaultbindings/producer"
 
 type Public producer.Options
+type IntBox = producer.Box[int]
 -- bindings/a_main.lgo --
 package main
 
@@ -239,9 +269,44 @@ func checkShadowedAndSdkRows() {
 	}
 }
 
+type boxSource struct { N int; Values []int }
+
+func checkBoxAliases() {
+	alias := renamed.IntBox{}
+	if alias.N != 17 || alias.V != 0 || alias.Hidden() != 29 || alias.Items == nil || len(alias.Items) != 0 || len(alias.Values) != 1 || alias.Values[0] != 17 || alias.Nested.N != 7 || alias.Nested.V != 0 {
+		panic("box alias lost literal defaults")
+	}
+	bridged := bridge.IntBox{}
+	if bridged.N != 17 || bridged.Hidden() != 29 || bridged.Items == nil || len(bridged.Values) != 1 || bridged.Values[0] != 17 || bridged.Nested.N != 7 {
+		panic("bridged box alias lost literal defaults")
+	}
+	made := renamed.MakeIntBox()
+	if made.N != 17 || made.Hidden() != 29 || made.Items == nil || len(made.Values) != 1 || made.Values[0] != 17 || made.Nested.N != 7 {
+		panic("box constructor captured use-site amount or lost defaults")
+	}
+	override := renamed.IntBox{N: 0}
+	if override.N != 0 || override.Hidden() != 29 || override.Items == nil || len(override.Values) != 1 || override.Values[0] != 17 || override.Nested.N != 7 {
+		panic("box alias lost explicit zero or remaining defaults")
+	}
+	source := boxSource{N: 41, Values: []int{5}}
+	spread := renamed.IntBox{..source}
+	if spread.N != 41 || len(spread.Values) != 1 || spread.Values[0] != 5 || spread.Hidden() != 29 || spread.Items == nil || spread.Nested.N != 7 {
+		panic("box alias spread lost copied fields or defaults")
+	}
+	boxes := renamed.DerivedBoxes{{}, {N: 0, Values: []int{8}}}
+	if boxes[0].N != 17 || boxes[0].Hidden() != 29 || boxes[0].Items == nil || len(boxes[0].Values) != 1 || boxes[0].Values[0] != 17 || boxes[0].Nested.N != 7 || boxes[1].N != 0 || boxes[1].Hidden() != 29 || len(boxes[1].Values) != 1 || boxes[1].Values[0] != 8 {
+		panic("derived box collection lost defaults or explicit fields")
+	}
+	alias.Values[0] = 99
+	if alias.Values[0] != 99 || bridged.Values[0] != 17 || made.Values[0] != 17 || boxes[0].Values[0] != 17 {
+		panic("box alias default slices share mutable storage")
+	}
+}
+
 func main() {
 	checkAnonymousRows()
 	checkShadowedAndSdkRows()
+	checkBoxAliases()
 	if ((renamed.Overlay{Count: 0}).Count ?? -1) != 0 {
 		panic("option overlay lost explicit zero")
 	}
@@ -283,6 +348,7 @@ func main() {
 	}
 	local()
 	fmt.Println("default bindings preserved")
+	fmt.Println("box alias defaults preserved")
 }
 
 func local() {
