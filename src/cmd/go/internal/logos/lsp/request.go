@@ -76,6 +76,16 @@ func (p *Proxy) target(path string) (*lowered, bool) {
 	if !isLogosPath(path) {
 		return nil, true
 	}
+	p.st.mu.Lock()
+	defer p.st.mu.Unlock()
+	// An importer can map a definition into an open document, but only
+	// the document's current owner can serve requests originating there.
+	if doc := p.st.docs[path]; doc != nil {
+		owner := p.st.unitFor(path)
+		if owner == nil || p.st.currentPublisherLocked(doc, path) != owner {
+			return nil, false
+		}
+	}
 	lw := p.tables.Load().bySrc[path]
 	return lw, lw != nil && lw.fresh
 }

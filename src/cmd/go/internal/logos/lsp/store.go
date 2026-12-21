@@ -16,9 +16,10 @@ import (
 )
 
 type document struct {
-	uri     string
-	version int
-	text    *text
+	uri       string
+	version   int
+	text      *text
+	publisher string
 }
 
 type unit struct {
@@ -75,6 +76,7 @@ func (s *store) putLocked(path string, doc *document) {
 		return
 	}
 	delete(s.oversized, path)
+	doc.publisher = ""
 	s.docs[path] = doc
 	s.touchLocked(path)
 }
@@ -148,12 +150,12 @@ func (s *store) unitFor(path string) *unit {
 	return s.units[filepath.Dir(path)]
 }
 
-// An importer retains its dependencies for pruning, but cannot replace or
-// invalidate a mapping claimed by the package's own lowering. A failed
-// package may not have produced a path list yet.
-func (s *store) canPublishLocked(u *unit, path string) bool {
-	owner := s.unitFor(path)
-	return owner == nil || owner == u || !owner.retry && !owner.paths[path]
+func (s *store) currentPublisherLocked(doc *document, path string) *unit {
+	u := s.units[doc.publisher]
+	if u == nil || u.dirty || u.retry || !u.paths[path] {
+		return nil
+	}
+	return u
 }
 
 func (s *store) unitNeed() map[string]bool {
@@ -297,35 +299,46 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	defer p.mu.Unlock()
 	for _, f := range low.Files {
 		lw, ok := fresh[f.Path]
+		doc := p.st.docs[f.Path]
+		owner := p.st.unitFor(f.Path)
+		if doc != nil && owner != u {
+			version, captured := versions[f.Path]
+			if !captured || version != doc.version || !bytes.Equal(doc.text.data, f.Src) || p.st.currentPublisherLocked(doc, f.Path) == owner {
+				u.paths[f.Path] = true
+				continue
+			}
+		} else if doc == nil && owner != nil && owner != u && (owner.retry || owner.paths[f.Path]) {
+			u.paths[f.Path] = true
+			continue
+		}
 		if !ok || lw != nil && (p.st.docs[lw.virt] != nil || p.st.oversized[lw.virt] != nil) {
 			delete(p.files, f.Path)
 			continue
 		}
 		u.paths[f.Path] = true
-		if !p.st.canPublishLocked(u, f.Path) {
-			continue
-		}
 		if lw == nil {
-			p.staleLocked(f.Path)
+			p.staleFromLocked(u, f.Path)
 			continue
 		}
-		doc := p.st.docs[f.Path]
-		lw.fresh = doc == nil || bytes.Equal(doc.text.data, f.Src)
+		lw.fresh = doc == nil || owner != u || bytes.Equal(doc.text.data, f.Src)
+		if doc != nil {
+			if lw.fresh {
+				doc.publisher = u.dir
+			} else {
+				doc.publisher = ""
+			}
+		}
 		lw.gen = u.gen
 		p.files[f.Path] = lw
 	}
 	for _, path := range low.Missing {
 		u.paths[path] = true
-		if p.st.canPublishLocked(u, path) {
-			p.staleLocked(path)
-		}
+		p.staleFromLocked(u, path)
 	}
-	// An importer can still retain a file that disappeared from this package
-	// or that it published before this package's first failed lowering.
 	need := p.st.unitNeed()
 	for path := range need {
 		if (u.retry || previous[path]) && !u.paths[path] && p.st.unitFor(path) == u {
-			p.staleLocked(path)
+			p.staleFromLocked(u, path)
 		}
 	}
 	p.pruneLocked(need)
@@ -362,6 +375,18 @@ func (p *Proxy) countSnapshots() snapshotCountsResult {
 		out[dir] = len(set)
 	}
 	return snapshotCountsResult{Dirs: out, DiagCache: len(p.srvDiags)}
+}
+
+func (p *Proxy) staleFromLocked(u *unit, path string) {
+	if doc := p.st.docs[path]; doc != nil {
+		if publisher := p.st.currentPublisherLocked(doc, path); publisher != nil && publisher != u {
+			return
+		}
+		doc.publisher = ""
+	} else if owner := p.st.unitFor(path); owner != nil && owner != u && (owner.retry || owner.paths[path]) {
+		return
+	}
+	p.staleLocked(path)
 }
 
 func (p *Proxy) staleLocked(path string) {
