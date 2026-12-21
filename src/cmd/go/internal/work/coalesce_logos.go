@@ -176,11 +176,42 @@ func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cac
 }
 
 func verifyFreshArchiveMetadata(p *load.Package) error {
-	fresh, err := freshArchiveBuild(p)
+	source := p
+	var test *load.TestArchive
+	if p.ForTest != "" {
+		test = p.TestArchive()
+		if test != nil {
+			source = test.Source
+		} else if p.ImportPath == p.ForTest || p.ImportPath == p.ForTest+"_test" {
+			return fmt.Errorf("input changed during build: %s", p.ImportPath)
+		}
+	}
+	fresh, err := freshArchiveBuild(source)
 	if err != nil {
 		return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
 	}
 	orig := p.Internal.Build
+	if test != nil {
+		if err := test.CheckDiscovery(fresh); err != nil {
+			return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
+		}
+		if p.ImportPath == source.ImportPath {
+			if !slices.Equal(test.TestImports, fresh.TestImports) ||
+				!slices.Equal(orig.TestEmbedPatterns, fresh.TestEmbedPatterns) {
+				return fmt.Errorf("input changed during build: %s", p.ImportPath)
+			}
+			fresh.Directives = append(slices.Clip(fresh.Directives), fresh.TestDirectives...)
+		} else {
+			orig = &build.Package{
+				Name: p.Name, GoFiles: p.GoFiles, Imports: test.XTestImports,
+				Directives: orig.Directives, EmbedPatterns: source.XTestEmbedPatterns,
+			}
+			fresh = &build.Package{
+				Name: fresh.Name + "_test", GoFiles: fresh.XTestGoFiles, Imports: fresh.XTestImports,
+				Directives: fresh.XTestDirectives, EmbedPatterns: fresh.XTestEmbedPatterns,
+			}
+		}
+	}
 	if orig == nil || orig.Name != fresh.Name || orig.BinaryOnly != fresh.BinaryOnly ||
 		!slices.EqualFunc(orig.Directives, fresh.Directives, func(a, b build.Directive) bool {
 			return a.Text == b.Text
@@ -212,7 +243,11 @@ func verifyFreshArchiveMetadata(p *load.Package) error {
 			return fmt.Errorf("input changed during build: %s", p.ImportPath)
 		}
 	}
-	for _, pattern := range fresh.EmbedPatterns {
+	patterns := fresh.EmbedPatterns
+	if test != nil && p.ImportPath == source.ImportPath {
+		patterns = append(slices.Clip(patterns), fresh.TestEmbedPatterns...)
+	}
+	for _, pattern := range patterns {
 		files, err := load.ResolveEmbed(p.Dir, []string{pattern})
 		if err != nil {
 			return fmt.Errorf("input changed during build: %s: %w", p.ImportPath, err)
