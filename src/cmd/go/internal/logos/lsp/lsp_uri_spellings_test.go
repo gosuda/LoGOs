@@ -5,6 +5,7 @@
 package lsp
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -120,6 +121,356 @@ func TestProxyDoesNotForwardForeignLogosNotifications(t *testing.T) {
 	}
 }
 
+func TestProxyWorkspaceWithoutLocalFolders(t *testing.T) {
+	uri := pathURI(filepath.Join(t.TempDir(), "go.mod"))
+	remote := map[string]any{"uri": "https://example.com/project", "name": "remote"}
+	for _, tc := range []struct {
+		name    string
+		initial map[string]any
+		add     []any
+		forward bool
+	}{
+		{"rootless", nil, nil, true},
+		{"remote root", map[string]any{"rootUri": remote["uri"]}, nil, false},
+		{"remote folder", map[string]any{"workspaceFolders": []any{remote}}, nil, false},
+		{"remote added", nil, []any{remote}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newProxy(discardWriter{}, Options{})
+			p.server = &writer{w: discardWriter{}}
+			p.rememberRoots(tc.initial)
+			if tc.add != nil {
+				event, err := encode(map[string]any{"event": map[string]any{"added": tc.add}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.clientNotification(t.Context(), &message{Method: "workspace/didChangeWorkspaceFolders", Params: event})
+			}
+			docParamsForWorkspace := didOpenParams{TextDocument: textDocumentItem{URI: uri, Version: 1, Text: "module example.com/test\n"}}
+			open, err := encode(docParamsForWorkspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.clientNotification(t.Context(), &message{Method: "textDocument/didOpen", Params: open})
+			var forwarded bool
+			for len(p.toServer) != 0 {
+				m := <-p.toServer
+				if m.Method == "textDocument/didOpen" {
+					sameJSON(t, m.Method, m.Params, docParamsForWorkspace)
+					forwarded = true
+				}
+			}
+			if forwarded != tc.forward {
+				t.Errorf("module open forwarded = %v, want %v", forwarded, tc.forward)
+			}
+		})
+	}
+}
+
+func TestProxyAddingRootDoesNotInventOpen(t *testing.T) {
+	f := newFixture(t, nil, fixtureOptions{})
+	dir := pathURI(t.TempDir())
+	uri := dir + "/go.mod"
+	id := docParams{TextDocument: docIdentifier{URI: uri}}
+	open := didOpenParams{TextDocument: textDocumentItem{URI: uri, Version: 1, Text: "module example.com/demo\n"}}
+	f.client.notify("textDocument/didOpen", open)
+	f.client.notify("workspace/didChangeWorkspaceFolders", map[string]any{
+		"event": map[string]any{"added": []any{map[string]any{"uri": dir, "name": "added"}}, "removed": []any{}},
+	})
+	f.client.notify("textDocument/didSave", id)
+	f.client.notify("textDocument/didClose", id)
+	f.client.notify("textDocument/didOpen", open)
+	change := didChangeParams{TextDocument: versionedID{URI: uri, Version: 2}, ContentChanges: []contentChange{{Text: "module example.com/new\n"}}}
+	f.client.notify("textDocument/didChange", change)
+	f.client.notify("textDocument/didSave", id)
+	f.client.notify("textDocument/didClose", id)
+	f.sync()
+	checkModuleSession(t, f.received(), open, change, id)
+}
+
+func TestProxyOpenModuleSurvivesRootRemoval(t *testing.T) {
+	for _, scope := range []string{"one of two", "last"} {
+		t.Run(scope, func(t *testing.T) {
+			f := newFixture(t, nil, fixtureOptions{})
+			dir := f.uri(".")
+			folder := func() []any {
+				return []any{map[string]any{"uri": dir, "name": "module"}}
+			}
+			folders := func(added, removed []any) {
+				f.client.notify("workspace/didChangeWorkspaceFolders", map[string]any{
+					"event": map[string]any{"added": added, "removed": removed},
+				})
+			}
+			if scope == "one of two" {
+				dir = pathURI(t.TempDir())
+				folders(folder(), []any{})
+			}
+			uri := dir + "/go.mod"
+			open := didOpenParams{TextDocument: textDocumentItem{URI: uri, LanguageID: "go.mod", Version: 1, Text: "module example.com/a\n"}}
+			f.client.notify("textDocument/didOpen", open)
+			folders([]any{}, folder())
+			change := didChangeParams{TextDocument: versionedID{URI: uri, Version: 2}, ContentChanges: []contentChange{{Text: "module example.com/b\n"}}}
+			f.client.notify("textDocument/didChange", change)
+			f.client.notify("textDocument/didChange", change)
+			id := docParams{TextDocument: docIdentifier{URI: uri}}
+			f.client.notify("textDocument/didSave", id)
+			f.client.notify("textDocument/didClose", id)
+			f.client.notify("textDocument/didOpen", open)
+			f.sync()
+			checkModuleSession(t, f.received(), open, change, id)
+		})
+	}
+}
+
+func checkModuleSession(t *testing.T, messages []*message, open didOpenParams, change didChangeParams, id docParams) {
+	t.Helper()
+	want := []string{"didOpen", "didChange", "didSave", "didClose"}
+	params := []any{open, change, id, id}
+	var got []string
+	for _, m := range messages {
+		method, ok := strings.CutPrefix(m.Method, "textDocument/")
+		if !ok {
+			continue
+		}
+		if len(got) < len(params) {
+			sameJSON(t, method, m.Params, params[len(got)])
+		}
+		got = append(got, method)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gopls received %v, want %v", got, want)
+	}
+}
+
+func TestProxyOutsidePackageUsesNewSibling(t *testing.T) {
+	for _, order := range []string{"before request", "after request"} {
+		t.Run(order, func(t *testing.T) {
+			f := newFixture(t, nil, fixtureOptions{})
+			dir := t.TempDir()
+			target := filepath.Join(dir, "a.lgo")
+			sibling := filepath.Join(dir, "b.lgo")
+			const edited = "package a\nconst sibling = 7\n"
+			open := func(path, text string) {
+				f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+					URI: pathURI(path), LanguageID: "logos", Version: 1, Text: text,
+				}})
+			}
+			hover := func() {
+				pos := findPos(t, aLgo, "ReadFile(path)?", 0)
+				f.client.call("textDocument/hover", positionParams(pathURI(target), pos))
+				f.sync()
+			}
+			open(target, aLgo)
+			if order == "after request" {
+				hover()
+			}
+			open(sibling, edited)
+			id := docParams{TextDocument: docIdentifier{URI: pathURI(sibling)}}
+			f.client.notify("textDocument/didSave", id)
+			f.client.call("workspace/symbol", map[string]any{"query": "sibling"})
+			for _, input := range f.comp.bufferCalls() {
+				if _, ok := input[sibling]; ok {
+					t.Fatal("unsolicited save activated an outside buffer")
+				}
+			}
+			hover()
+			calls := f.comp.bufferCalls()
+			if len(calls) == 0 {
+				t.Fatal("no compilation for the requested outside package")
+			}
+			last := calls[len(calls)-1]
+			if string(last[target]) != aLgo || string(last[sibling]) != edited {
+				t.Errorf("last compilation did not receive both open buffers: %v", last)
+			}
+			f.client.notify("textDocument/didClose", id)
+			hover()
+			closed := f.comp.bufferCalls()
+			last = closed[len(closed)-1]
+			if _, stale := last[sibling]; stale || string(last[target]) != aLgo {
+				t.Error("hover kept closed edits or dropped the open file")
+			}
+		})
+	}
+}
+
+func TestProxyOutsideLogosOversizedOpenRecovery(t *testing.T) {
+	f := newFixture(t, nil, fixtureOptions{})
+	path := filepath.Join(t.TempDir(), "outside.lgo")
+	if err := os.WriteFile(path, []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uri := pathURI(path)
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "logos", Version: 5, Text: strings.Repeat("x", maxDocBytes+1),
+	}})
+	for _, version := range []int{6, 5} {
+		text := "package stale\n"
+		if version == 6 {
+			text = aLgo
+		}
+		f.client.notify("textDocument/didChange", didChangeParams{
+			TextDocument:   versionedID{URI: uri, Version: version},
+			ContentChanges: []contentChange{{Text: text}},
+		})
+	}
+	pos := findPos(t, aLgo, "ReadFile(path)?", 0)
+	f.client.call("textDocument/hover", positionParams(uri, pos))
+	f.sync()
+	if calls := f.comp.bufferCalls(); len(calls) != 1 || len(calls[0]) != 1 || string(calls[0][path]) != aLgo {
+		t.Fatal("hover did not compile just the bounded replacement")
+	}
+	for _, method := range []string{"textDocument/didOpen", "textDocument/hover"} {
+		msgs := f.receivedMethod(method)
+		if len(msgs) != 1 {
+			t.Fatalf("gopls received %d %s messages, want one", len(msgs), method)
+		}
+		doc, _ := msgs[0]["textDocument"].(map[string]any)
+		if doc["uri"] != pathURI(virtualPath(path)) {
+			t.Errorf("gopls received %s for %v, want the recovered virtual document", method, doc["uri"])
+		}
+	}
+}
+
+func TestProxyWatchedFilesFilterAndInvalidate(t *testing.T) {
+	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{})
+	f.open("a/a.lgo", 1)
+	uri := f.uri("a/a.lgo")
+	hover := positionParams(uri, findPos(t, aLgo, "ReadFile(path)?", 0))
+	f.client.call("textDocument/hover", hover)
+	if got := len(f.comp.lowerCalls()); got != 1 {
+		t.Fatalf("initial hover compiled %d times, want one", got)
+	}
+
+	const method = "workspace/didChangeWatchedFiles"
+	encoded := f.uri("a") + "/a.%6Cgo"
+	// Only a filtered event can invalidate this already clean lowering.
+	f.client.notify(method, map[string]any{"changes": []any{map[string]any{"uri": encoded, "type": 2}}})
+	f.client.call("textDocument/hover", hover)
+	if got := len(f.comp.lowerCalls()); got != 2 {
+		t.Errorf("after encoded .lgo change got %d lowerings, want two", got)
+	}
+
+	goEvent := map[string]any{"uri": f.uri("b/b.go"), "type": 1}
+	modEvent := map[string]any{"uri": f.uri("go.mod"), "type": 3}
+	outsideMod := map[string]any{"uri": pathURI(filepath.Join(t.TempDir(), "go.mod")), "type": 2}
+	f.client.notify(method, map[string]any{"changes": []any{
+		map[string]any{"uri": uri, "type": 2},
+		goEvent,
+		map[string]any{"uri": encoded, "type": 2},
+		map[string]any{"uri": "untitled:notes.lgo", "type": 1},
+		map[string]any{"uri": f.uri("a") + "%2Fother.go", "type": 2},
+		map[string]any{"uri": f.uri("b/b.go") + "?rev=1", "type": 3},
+		modEvent,
+		outsideMod,
+	}})
+	f.sync()
+	var count int
+	for _, m := range f.received() {
+		if m.Method == method {
+			count++
+			sameJSON(t, method, m.Params, map[string]any{"changes": []any{goEvent, modEvent, outsideMod}})
+		}
+	}
+	if count != 1 {
+		t.Errorf("gopls received %d watched-file batches, want one", count)
+	}
+}
+
+func TestProxyOversizedGoBatchRejectsPastEnd(t *testing.T) {
+	f := newFixture(t, map[string]string{"p/p.go": "package p\n"}, fixtureOptions{})
+	uri := f.uri("p/p.go")
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "go", Version: 1, Text: "package p\n",
+	}})
+	id := versionedID{URI: uri, Version: 2}
+	// Line 1 exists in the old document but not in the replacement.
+	past := Position{Line: 1}
+	f.client.notify("textDocument/didChange", didChangeParams{
+		TextDocument: id,
+		ContentChanges: []contentChange{
+			{Text: strings.Repeat("x", maxDocBytes+1)},
+			{Range: &Range{Start: past, End: past}, Text: "invalid"},
+		},
+	})
+	retry := didChangeParams{
+		TextDocument:   id,
+		ContentChanges: []contentChange{{Range: &Range{Start: past, End: past}, Text: "// retry\n"}},
+	}
+	f.client.notify("textDocument/didChange", retry)
+	f.sync()
+	var count int
+	for _, m := range f.received() {
+		if m.Method != "textDocument/didChange" {
+			continue
+		}
+		count++
+		var got didChangeParams
+		if err := jsonv2.Unmarshal(m.Params, &got); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, retry) {
+			t.Errorf("gopls received version %d with %d edits, want only the valid retry", got.TextDocument.Version, len(got.ContentChanges))
+		}
+	}
+	if count != 1 {
+		t.Errorf("gopls received %d changes, want one valid retry", count)
+	}
+}
+
+func TestOutsideGoVersionSurvivesTextLimit(t *testing.T) {
+	p := initProxy(t, t.TempDir())
+	path := filepath.Join(t.TempDir(), "outside.go")
+	uri := pathURI(path)
+	full := strings.Repeat("x", maxDocBytes+1)
+	notify := func(method string, params any) {
+		t.Helper()
+		raw, err := encode(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+	}
+	check := func(version int, want string) {
+		t.Helper()
+		doc := p.outside[path]
+		if doc == nil || doc.version != version || (doc.text == nil) != (want == "") {
+			t.Fatalf("expected version %d, retained text = %v", version, want != "")
+		}
+		if doc.text != nil && string(doc.text.data) != want {
+			t.Fatal("a rejected change replaced the last bounded text")
+		}
+	}
+	notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{URI: uri, LanguageID: "go", Version: 2, Text: full}})
+	check(2, "")
+	edit := func(version int, change contentChange) {
+		notify("textDocument/didChange", didChangeParams{TextDocument: versionedID{URI: uri, Version: version}, ContentChanges: []contentChange{change}})
+	}
+	insert := contentChange{Range: &Range{}, Text: "still oversized"}
+	edit(3, insert)
+	edit(2, contentChange{Text: "stale"})
+	edit(4, contentChange{Range: &Range{Start: Position{Character: 2}, End: Position{Character: 1}}})
+	check(3, "")
+	edit(4, contentChange{Text: "package p"})
+	check(4, "package p")
+	edit(5, contentChange{Range: &Range{}, Text: full})
+	check(5, "")
+	var versions []int
+	for len(p.toServer) != 0 {
+		m := <-p.toServer
+		if m.Method != "textDocument/didChange" {
+			continue
+		}
+		var params didChangeParams
+		if err := jsonv2.Unmarshal(m.Params, &params); err != nil {
+			t.Fatal(err)
+		}
+		versions = append(versions, params.TextDocument.Version)
+	}
+	if !reflect.DeepEqual(versions, []int{3, 4, 5}) {
+		t.Fatalf("gopls received versions %v, want the newer valid changes only", versions)
+	}
+}
+
 func TestProxyOutsideWorkspaceGoVersions(t *testing.T) {
 	f := newFixture(t, map[string]string{"sub/x.lgo": aLgo}, fixtureOptions{})
 	uri := pathURI(filepath.Join(t.TempDir(), "plain.go"))
@@ -149,6 +500,61 @@ func TestProxyOutsideWorkspaceGoVersions(t *testing.T) {
 	}
 	if want := []int{3, 4}; !reflect.DeepEqual(versions, want) {
 		t.Errorf("gopls received didChange versions %v for %q, want %v", versions, uri, want)
+	}
+}
+
+func TestProxyUntrackedGoChangesAreAtomic(t *testing.T) {
+	for _, tc := range []struct{ name, uri string }{
+		{"outside", pathURI(filepath.Join(t.TempDir(), "plain.go"))},
+		{"opaque", "untitled:plain.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, map[string]string{"sub/x.lgo": aLgo}, fixtureOptions{})
+			open := didOpenParams{TextDocument: textDocumentItem{
+				URI: tc.uri, LanguageID: "go", Version: 1, Text: "package plain\n//𝄞x\n",
+			}}
+			f.client.notify("textDocument/didOpen", open)
+
+			// The clef occupies UTF-16 columns [2,4); the last letter is [4,5).
+			edit := func(start, end int, text string) contentChange {
+				return contentChange{Range: &Range{Start: Position{1, start}, End: Position{1, end}}, Text: text}
+			}
+			var want []didChangeParams
+			for i, bad := range [][]contentChange{
+				{edit(5, 4, "inverted")},
+				{edit(3, 4, "split")},
+				{edit(4, 5, ""), edit(4, 5, "past shortened line")},
+			} {
+				id := versionedID{URI: tc.uri, Version: i + 2}
+				f.client.notify("textDocument/didChange", didChangeParams{TextDocument: id, ContentChanges: bad})
+				// A partially committed deletion would make this retry out of bounds.
+				valid := didChangeParams{
+					TextDocument:   id,
+					ContentChanges: []contentChange{edit(4, 5, string('a'+rune(i)))},
+				}
+				f.client.notify("textDocument/didChange", valid)
+				want = append(want, valid)
+			}
+			f.sync()
+
+			var opens, changes int
+			for _, m := range f.received() {
+				switch m.Method {
+				case "textDocument/didOpen":
+					opens++
+					sameJSON(t, "didOpen", m.Params, open)
+				case "textDocument/didChange":
+					if changes >= len(want) {
+						t.Fatalf("unexpected extra didChange: %s", m.Params)
+					}
+					sameJSON(t, "didChange", m.Params, want[changes])
+					changes++
+				}
+			}
+			if opens != 1 || changes != len(want) {
+				t.Errorf("gopls received %d opens and %d changes, want one open and %d valid retries", opens, changes, len(want))
+			}
+		})
 	}
 }
 

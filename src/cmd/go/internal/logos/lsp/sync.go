@@ -49,9 +49,7 @@ type docParams struct {
 }
 
 type watchedParams struct {
-	Changes []struct {
-		URI string `json:"uri"`
-	} `json:"changes"`
+	Changes []json.RawMessage `json:"changes"`
 }
 
 func (p *Proxy) fromClient(ctx context.Context, m *message) {
@@ -119,7 +117,7 @@ func (p *Proxy) docPath(uri string) string {
 func (p *Proxy) contain(path string) string {
 	p.rootsMu.RLock()
 	defer p.rootsMu.RUnlock()
-	if len(p.roots) == 0 {
+	if p.roots == nil {
 		return path
 	}
 	for _, root := range p.roots {
@@ -149,6 +147,9 @@ func (p *Proxy) rememberRoots(params any) {
 		}
 	}
 	var roots []string
+	if len(uris) != 0 || len(folders) != 0 {
+		roots = make([]string, 0, len(uris))
+	}
 	for _, uri := range uris {
 		if path, err := uriPath(uri); err == nil && path != "" {
 			roots = append(roots, path)
@@ -180,6 +181,9 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 			p.roots = slices.DeleteFunc(p.roots, func(root string) bool { return root == path })
 		}
 	}
+	if p.roots == nil && len(params.Event.Added) != 0 {
+		p.roots = make([]string, 0, len(params.Event.Added))
+	}
 	for _, f := range params.Event.Added {
 		if path, err := uriPath(f.URI); err == nil && path != "" && !slices.Contains(p.roots, path) {
 			p.roots = append(p.roots, path)
@@ -188,16 +192,19 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 }
 
 // untrackedDocument classifies a URI without admitting it to the workspace.
-// File aliases share a version; other schemes keep their own URI identity.
-func untrackedDocument(uri string) (goKey string, forward bool) {
+// File aliases share a mirror; other schemes keep their own URI identity.
+func (p *Proxy) untrackedDocument(uri string) (key string, forward bool) {
 	if len(uri) >= 5 && strings.EqualFold(uri[:5], "file:") {
 		path, err := uriPath(uri)
-		if err != nil || isLogosPath(path) {
+		if err != nil {
 			return "", false
 		}
-		if isGoPath(path) {
-			return path, true
+		if !trackedPath(path) && p.outside[path] == nil && p.contain(path) == "" {
+			return "", false
 		}
+		return path, !isLogosPath(path)
+	}
+	if u, err := url.Parse(uri); err != nil || u.Scheme == "" {
 		return "", false
 	}
 	// Opaque URIs such as untitled:foo.lgo have no URL.Path.
@@ -207,37 +214,63 @@ func untrackedDocument(uri string) (goKey string, forward bool) {
 	if err != nil || isLogosPath(name) {
 		return "", false
 	}
-	if isGoPath(name) {
-		return uri, true
-	}
-	return "", true
+	return uri, true
 }
 
-func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
+func (p *Proxy) forwardDocument(m *message, path string, id versionedID, changes []contentChange) {
 	if path != "" {
 		if !isLogosPath(path) {
 			p.send(p.server, m)
 		}
 		return
 	}
-	key, forward := untrackedDocument(uri)
-	if !forward {
+	key, forward := p.untrackedDocument(id.URI)
+	if key != "" && !p.updateOutside(m.Method, key, id, changes) {
 		return
 	}
-	if key != "" {
-		switch m.Method {
-		case "textDocument/didOpen":
-			p.untrackedGo[key] = version
-		case "textDocument/didChange":
-			if last, open := p.untrackedGo[key]; !open || version <= last {
-				return
-			}
-			p.untrackedGo[key] = version
-		case "textDocument/didClose":
-			delete(p.untrackedGo, key)
+	if forward {
+		p.send(p.server, m)
+	}
+}
+
+func (p *Proxy) updateOutside(method, key string, id versionedID, changes []contentChange) bool {
+	doc := p.outside[key]
+	switch method {
+	case "textDocument/didOpen":
+		doc = &document{uri: id.URI}
+	case "textDocument/didChange":
+		if doc == nil || id.Version <= doc.version {
+			return false
+		}
+	case "textDocument/didClose":
+		delete(p.outside, key)
+		return doc != nil
+	default:
+		return doc != nil
+	}
+	next, ok := applyChanges(doc.text, changes)
+	if !ok {
+		return false
+	}
+	doc.text, doc.version = next, id.Version
+	p.outside[key] = doc
+	return true
+}
+
+func (p *Proxy) activateOutside(path string) {
+	if len(p.outside) == 0 || !isLogosPath(path) {
+		return
+	}
+	if doc := p.outside[path]; (doc == nil || doc.text == nil) && !p.st.open(path) {
+		return
+	}
+	dir := filepath.Dir(path)
+	for name, doc := range p.outside {
+		if doc.text != nil && isLogosPath(name) && filepath.Dir(name) == dir {
+			p.st.setDoc(doc.uri, name, doc.version, doc.text)
+			delete(p.outside, name)
 		}
 	}
-	p.send(p.server, m)
 }
 
 func (p *Proxy) didOpen(m *message) {
@@ -247,15 +280,8 @@ func (p *Proxy) didOpen(m *message) {
 		return
 	}
 	item := params.TextDocument
-	// An explicit open supplies the source for lowering even outside the
-	// workspace. Other notifications can then find it through st.open.
-	path, err := uriPath(item.URI)
-	if err != nil || !trackedPath(path) {
-		path = ""
-	} else if isGoPath(path) && !p.st.open(path) {
-		path = p.contain(path)
-	}
-	delete(p.untrackedGo, path)
+	path := p.docPath(item.URI)
+	delete(p.outside, path)
 	if path != "" {
 		if len(item.Text) > maxDocBytes {
 			p.logf("didOpen: ignoring oversized document %s", path)
@@ -269,7 +295,7 @@ func (p *Proxy) didOpen(m *message) {
 	if isGoPath(path) {
 		p.releaseVirtual(path)
 	}
-	p.forwardDocument(m, path, item.URI, item.Version)
+	p.forwardDocument(m, path, versionedID{URI: item.URI, Version: item.Version}, []contentChange{{Text: item.Text}})
 }
 
 func (p *Proxy) releaseVirtual(path string) {
@@ -294,21 +320,22 @@ func (p *Proxy) didChange(m *message) {
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
-	// Adding a workspace folder does not supply the missing open text.
-	if _, outside := p.untrackedGo[path]; outside {
+	// Adding a folder does not move an open mirror into the lowering store.
+	if _, outside := p.outside[path]; outside {
 		path = ""
 	}
 	if path != "" && !p.st.change(path, params.TextDocument.Version, params.ContentChanges) {
 		p.logf("didChange: ignoring change for %s version %d", path, params.TextDocument.Version)
 		return
 	}
-	p.forwardDocument(m, path, params.TextDocument.URI, params.TextDocument.Version)
+	p.forwardDocument(m, path, params.TextDocument, params.ContentChanges)
 }
 
 func applyChanges(t *text, changes []contentChange) (*text, bool) {
-	for _, c := range changes {
+	for i, c := range changes {
+		needText := i+1 < len(changes) && changes[i+1].Range != nil
 		if c.Range == nil {
-			if len(c.Text) > maxDocBytes {
+			if !needText && len(c.Text) > maxDocBytes {
 				t = nil
 			} else {
 				t = newText([]byte(c.Text))
@@ -330,7 +357,7 @@ func applyChanges(t *text, changes []contentChange) (*text, bool) {
 		if !startOK || !endOK {
 			return nil, false
 		}
-		if len(t.data)-(end-start)+len(c.Text) > maxDocBytes {
+		if !needText && len(t.data)-(end-start)+len(c.Text) > maxDocBytes {
 			t = nil
 			continue
 		}
@@ -349,7 +376,7 @@ func (p *Proxy) didSave(ctx context.Context, m *message) {
 	if p.st.open(path) {
 		p.ensure(ctx)
 	}
-	p.forwardDocument(m, path, params.TextDocument.URI, 0)
+	p.forwardDocument(m, path, versionedID{URI: params.TextDocument.URI}, nil)
 }
 
 func (p *Proxy) didClose(ctx context.Context, m *message) {
@@ -359,12 +386,12 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
-	delete(p.untrackedGo, path)
+	delete(p.outside, path)
 	unsaved := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
 	p.mu.Unlock()
-	p.forwardDocument(m, path, params.TextDocument.URI, 0)
+	p.forwardDocument(m, path, versionedID{URI: params.TextDocument.URI}, nil)
 	if unsaved {
 		p.ensure(ctx)
 	}
@@ -382,23 +409,46 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 
 func (p *Proxy) watched(m *message) {
 	var params watchedParams
-	if err := json.Unmarshal(m.Params, &params); err == nil {
-		p.markIfRelevant(params)
+	if err := json.Unmarshal(m.Params, &params); err != nil {
+		p.logf("didChangeWatchedFiles: %v", err)
+		return
+	}
+	kept := params.Changes[:0]
+	relevant := false
+	for _, raw := range params.Changes {
+		var c docIdentifier
+		if err := json.Unmarshal(raw, &c); err != nil {
+			p.logf("watched file: %v", err)
+			continue
+		}
+		if path, err := uriPath(c.URI); err == nil {
+			relevant = relevant || trackedPath(path) || isModuleFile(path)
+			if !isLogosPath(path) {
+				kept = append(kept, raw)
+			}
+		} else if _, forward := p.untrackedDocument(c.URI); forward {
+			kept = append(kept, raw)
+		}
+	}
+	if relevant {
+		p.markDiskChange()
+	}
+	if len(kept) == 0 {
+		return
+	}
+	if len(kept) != len(params.Changes) {
+		params.Changes = kept
+		raw, err := json.Marshal(params)
+		if err != nil {
+			p.logf("watched files: %v", err)
+			return
+		}
+		m.Params = raw
 	}
 	p.send(p.server, m)
 }
 
-func (p *Proxy) markIfRelevant(params watchedParams) {
-	relevant := false
-	for _, c := range params.Changes {
-		path, err := uriPath(c.URI)
-		if err == nil && (trackedPath(path) || isModuleFile(path)) {
-			relevant = true
-		}
-	}
-	if !relevant {
-		return
-	}
+func (p *Proxy) markDiskChange() {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
 	for _, u := range p.st.units {
