@@ -300,6 +300,14 @@ func (fc *funcLower) scopePrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDeferCtx,
 	if !ok {
 		return []syntax.Stmt{sd}
 	}
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		item := scopeItem{armed: fc.nextScope(), pos: pos, hoisted: true}
+		ctx.items = append(ctx.items, item)
+		fc.hoistTemp(item.armed, at(&syntax.FuncType{}, pos), "func()")
+		guard := scopeGuardDefer(pos, item.armed, fc.nextScope())
+		prefix = cat(prefix, renderText([]syntax.Stmt{guard}, nil))
+		return append([]syntax.Stmt{guard}, fc.lowerOptionalCleanup(call, w, sd, item.armed, stmtOff, prefix)...)
+	}
 	recv := fc.groupScopeArgs(sd, call)
 	plan, planned := fc.planScopeCall(call)
 	if !planned {
@@ -327,17 +335,22 @@ func (fc *funcLower) scopePrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDeferCtx,
 	native = append(native, planTypeDecls(plan, nil)...)
 	text = append(text, planTypeDecls(plan, tw)...)
 	if len(capNamesN) > 0 {
-		native = append(native, fc.bindCaptures(pos, plan, capNamesN, capValsN))
-		text = append(text, fc.bindCaptures(pos, plan, capNamesT, capValsT))
+		native = append(native, fc.bindCaptures(pos, plan, nil, capNamesN, capValsN)...)
+		text = append(text, fc.bindCaptures(pos, plan, tw, capNamesT, capValsT)...)
+	}
+	if plan.isMethod && plan.recv.nilCheck {
+		chk := ifaceNilCheckStmt(pos, plan.recv.single, plan.method)
+		native = append(native, chk)
+		text = append(text, chk)
 	}
 	fc.hoistTemp(item.armed, nameOf(pos, "bool"), "bool")
 	native = append(native,
 		assignOf(pos, []syntax.Expr{nameOf(pos, item.armed)}, []syntax.Expr{nameOf(pos, "true")}),
-		guardDefer(pos, capNamesN, guardN),
+		guardDefer(pos, callCaptureNames(plan), guardN),
 	)
 	text = append(text,
 		assignOf(pos, []syntax.Expr{nameOf(pos, item.armed)}, []syntax.Expr{nameOf(pos, "true")}),
-		guardDefer(pos, capNamesT, guardT),
+		guardDefer(pos, callCaptureNames(plan), guardT),
 	)
 	spanEnd := skipCloseParens(fl.src, plan.end)
 	kept := leftoverComments(fl, span{start: stmtOff, end: spanEnd}, planSpans(plan))
@@ -384,6 +397,12 @@ func (fc *funcLower) scopeHoistedPrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDe
 	if !ok {
 		return []syntax.Stmt{sd}
 	}
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		item := scopeItem{armed: fc.nextScope(), pos: pos, hoisted: true}
+		ctx.items = append(ctx.items, item)
+		fc.scopeHoists = append(fc.scopeHoists, item.armed)
+		return fc.lowerOptionalCleanup(call, w, sd, item.armed, stmtOff, prefix)
+	}
 	recv := fc.groupScopeArgs(sd, call)
 	plan, planned := fc.planScopeCall(call)
 	if !planned {
@@ -408,8 +427,13 @@ func (fc *funcLower) scopeHoistedPrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDe
 	native = append(native, planTypeDecls(plan, nil)...)
 	text = append(text, planTypeDecls(plan, tw)...)
 	if len(capNamesN) > 0 {
-		native = append(native, fc.bindCaptures(pos, plan, capNamesN, capValsN))
-		text = append(text, fc.bindCaptures(pos, plan, capNamesT, capValsT))
+		native = append(native, fc.bindCaptures(pos, plan, nil, capNamesN, capValsN)...)
+		text = append(text, fc.bindCaptures(pos, plan, tw, capNamesT, capValsT)...)
+	}
+	if plan.isMethod && plan.recv.nilCheck {
+		chk := ifaceNilCheckStmt(pos, plan.recv.single, plan.method)
+		native = append(native, chk)
+		text = append(text, chk)
 	}
 	native = append(native, assignOf(pos, []syntax.Expr{nameOf(pos, item.armed)}, []syntax.Expr{deferClosure(pos, []syntax.Stmt{exprStmtOf(pos, callN)})}))
 	text = append(text, assignOf(pos, []syntax.Expr{nameOf(pos, item.armed)}, []syntax.Expr{deferClosure(pos, []syntax.Stmt{exprStmtOf(pos, callT)})}))
@@ -424,20 +448,21 @@ type hoistSlot struct {
 	typ  types2.Type
 }
 
-func (fc *funcLower) bindCaptures(pos syntax.Pos, plan *callPlan, names, vals []syntax.Expr) syntax.Stmt {
+func (fc *funcLower) bindCaptures(pos syntax.Pos, plan *callPlan, tw *twin, names, vals []syntax.Expr) []syntax.Stmt {
+	bind := defineOf
 	if fc.hoistPlan(pos, plan) {
-		return assignOf(pos, names, vals)
+		bind = assignOf
 	}
-	return defineOf(pos, names, vals)
+	return fc.captureStmts(pos, plan, tw, names, vals, bind)
 }
 
 func (fc *funcLower) hoistPlan(pos syntax.Pos, plan *callPlan) bool {
 	var vars []hoistedVar
 	for _, slot := range fc.planSlots(plan) {
-		if slot.typ == nil || !hoistableType(slot.typ, fc.fl.pkg.tpkg) {
+		if slot.typ == nil || !hoistableType(slot.typ, fc.fl.pkg.tpkg) || !fc.fl.spellableAt(slot.typ, fc.body.Pos()) {
 			return false
 		}
-		native, eject, ok := fc.fl.spellTypeBoth(slot.typ, pos)
+		native, eject, ok := fc.fl.spellTypeBoth(slot.typ, fc.body.Pos())
 		if !ok {
 			return false
 		}
@@ -450,12 +475,18 @@ func (fc *funcLower) hoistPlan(pos syntax.Pos, plan *callPlan) bool {
 }
 
 func (fc *funcLower) planSlots(plan *callPlan) []hoistSlot {
-	pieces := append([]capturePiece{plan.fun}, plan.args...)
+	head := []capturePiece{plan.fun}
 	if plan.isMethod {
-		pieces[0] = plan.recv
+		head = []capturePiece{plan.recv}
+		if plan.fun.capture {
+			head = append(head, plan.fun)
+		}
+		if plan.hasLate {
+			head = append(head, plan.late)
+		}
 	}
 	var slots []hoistSlot
-	for _, piece := range pieces {
+	for _, piece := range append(head, plan.args...) {
 		slots = append(slots, fc.pieceSlots(piece)...)
 	}
 	return slots
@@ -465,7 +496,10 @@ func (fc *funcLower) pieceSlots(piece capturePiece) []hoistSlot {
 	if !piece.capture {
 		return nil
 	}
-	typ := fc.fl.pkg.info.TypeOf(piece.expr)
+	typ := piece.typ
+	if typ == nil {
+		typ = fc.fl.pkg.info.TypeOf(piece.expr)
+	}
 	if len(piece.multi) > 0 {
 		tup, _ := typ.(*types2.Tuple)
 		slots := make([]hoistSlot, len(piece.multi))
@@ -951,18 +985,19 @@ func (w ctWalker) lowerScopeDeferSyntax(s *syntax.ScopeDeferStmt, lower func(syn
 	}
 	pos := s.Pos()
 	call := syntax.Unparen(s.Call).(*syntax.CallExpr)
+	d := w.deferredReceiver(call, deferScope, nil, 0)
 	if out, ok := w.ctOptionCleanup(call, func(call *syntax.CallExpr) []syntax.Stmt {
-		return w.scopeArmSyntax(pos, slot, ctx, call, lower)
+		return w.scopeArmSyntax(pos, slot, ctx, call, lower, d)
 	}); ok {
 		return []syntax.Stmt{blockEndingAt(pos, syntax.EndPos(s), out)}
 	}
-	return []syntax.Stmt{blockEndingAt(pos, syntax.EndPos(s), w.scopeArmSyntax(pos, slot, ctx, call, lower))}
+	return []syntax.Stmt{blockEndingAt(pos, syntax.EndPos(s), w.scopeArmSyntax(pos, slot, ctx, call, lower, d))}
 }
 
-func (w ctWalker) scopeArmSyntax(pos syntax.Pos, slot scopeItem, ctx *scopeDeferCtx, call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt)) []syntax.Stmt {
+func (w ctWalker) scopeArmSyntax(pos syntax.Pos, slot scopeItem, ctx *scopeDeferCtx, call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
 	callee, _ := syntax.Unparen(call.Fun).(*syntax.Name)
 	recovers := !ctx.repeated && namedValue(callee) == "recover" && isBuiltinExpr(w.funcLower, call.Fun)
-	head := w.cleanupCapture(call, lower)
+	head := w.cleanupCapture(call, lower, d)
 	holder := func() *syntax.Name { return nameOf(pos, slot.armed) }
 	body := []syntax.Stmt{exprStmtOf(pos, call)}
 	if ctx.repeated {

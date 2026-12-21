@@ -251,7 +251,15 @@ func (fl *fileLower) lowerOptions() {
 func (fl *fileLower) lowerOptNode(n syntax.Node) {
 	switch n := n.(type) {
 	case *syntax.CallStmt:
-		if fl.markOptDeferGo(n) {
+		if fl.markOptDeferGo(n.Call, n.Tok) {
+			return
+		}
+	case *syntax.ErrdeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
+			return
+		}
+	case *syntax.ScopeDeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
 			return
 		}
 	case *syntax.CallExpr:
@@ -2332,11 +2340,11 @@ type optDeferGoWork struct {
 	argsBound bool
 }
 
-func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
-	e, ok := syntax.Unparen(s.Call).(*syntax.CallExpr)
+func (fl *fileLower) markOptDeferGo(expr syntax.Expr, tok syntax.Token) bool {
+	e, ok := syntax.Unparen(expr).(*syntax.CallExpr)
 	try := false
-	if t, isTry := syntax.Unparen(s.Call).(*syntax.TryExpr); isTry {
-		if s.Tok != syntax.Defer {
+	if t, isTry := syntax.Unparen(expr).(*syntax.TryExpr); isTry {
+		if tok != syntax.Defer {
 			return false
 		}
 		inner, ok := syntax.Unparen(t.X).(*syntax.CallExpr)
