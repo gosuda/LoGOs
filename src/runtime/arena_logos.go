@@ -112,11 +112,11 @@ func (c *sideStackChunk) popScan(to uintptr) {
 	if to == old {
 		return
 	}
+	// The GC starts at scanCur. Allocations clear popped bytes before reuse.
 	c.scanCur = to
 	if raceenabled {
 		racefree(unsafe.Pointer(old), to-old)
 	}
-	memclrNoHeapPointers(unsafe.Pointer(old), to-old)
 }
 
 func logosArenaAlign(typ *_type) uintptr {

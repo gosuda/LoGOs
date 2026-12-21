@@ -79,6 +79,9 @@ stdout '(?m)^7$'
 stdout '(?m)^recovered: boom$'
 stdout '(?m)^1$'
 stdout '(?m)^done$'
+logos build -wasm-features=stack-switching -o $WORK/stackswitch.wasm ./stackswitch
+exec node --experimental-wasm-wasmfx run.mjs $WORK/stackswitch.wasm
+stdout '(?m)^ok 684 705546$'
 env PATH=$GOROOT${/}bin
 logos build -o $WORK/nopath.wasm .
 exists $WORK/nopath.wasm
@@ -161,3 +164,95 @@ const wasi = new WASI({ version: 'preview1', args: [], env: {}, returnOnExit: tr
 const mod = await WebAssembly.compile(readFileSync(process.argv[2]));
 const inst = await WebAssembly.instantiate(mod, wasi.getImportObject());
 process.exitCode = wasi.start(inst);
+
+-- stackswitch/main.go --
+package main
+
+import "fmt"
+
+const (
+    sequentialLifetimes = 300
+    waveSize = 96
+    waveCount = 3
+    initialWaveSize = 96
+    totalIDs = 684 // initialWaveSize + sequentialLifetimes + waveCount*waveSize; ids 0..683
+)
+
+type report struct {
+    id    int
+    value int
+}
+
+func main() {
+    results := make(chan report)
+    seen := make([]bool, totalIDs)
+    verified := 0
+    valueSum := 0
+    nextID := 0
+
+    check := func(r report) {
+        if r.id < 0 || r.id >= totalIDs {
+            panic(fmt.Sprintf("report id %d out of range 0..683", r.id))
+        }
+        if seen[r.id] {
+            panic(fmt.Sprintf("duplicate report id %d", r.id))
+        }
+        if want := 3*r.id + 7; r.value != want {
+            panic(fmt.Sprintf("report id %d value %d, want %d", r.id, r.value, want))
+        }
+        seen[r.id] = true
+        verified++
+        valueSum += r.value
+    }
+
+    spawnParked := func() chan struct{} {
+        id := nextID
+        nextID++
+        gate := make(chan struct{})
+        go func() {
+            gate <- struct{}{}
+            results <- report{id: id, value: 3*id + 7}
+        }()
+        return gate
+    }
+
+    runSequential := func() {
+        gate := spawnParked()
+        <-gate
+        check(<-results)
+    }
+
+    runWave := func(size int) {
+        gates := make([]chan struct{}, size)
+        for i := range gates {
+            gates[i] = spawnParked()
+        }
+        for _, gate := range gates {
+            <-gate
+        }
+        for i := 0; i < size; i++ {
+            check(<-results)
+        }
+    }
+
+    // An initial parked batch, then the sequential lifetimes, then
+    // the waves. Together these report every id 0..683 exactly once:
+    // 96 + 300 + 3*96 = 684.
+    runWave(initialWaveSize)
+    for i := 0; i < sequentialLifetimes; i++ {
+        runSequential()
+    }
+    for wave := 0; wave < waveCount; wave++ {
+        runWave(waveSize)
+    }
+
+    for id := 0; id <= 683; id++ {
+        if !seen[id] {
+            panic(fmt.Sprintf("missing report id %d", id))
+        }
+    }
+    if verified != totalIDs {
+        panic(fmt.Sprintf("verified %d reports, want %d", verified, totalIDs))
+    }
+    fmt.Println("ok", verified, valueSum)
+}
