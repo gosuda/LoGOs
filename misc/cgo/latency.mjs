@@ -213,7 +213,7 @@ function main() {
     mkdirSync(output);
     const binary = join(output, "testlogos.test");
     run(go, ["test", "-p=1", "-c", "-o", binary, packagePath],
-      { env, cwd: join(root, "src"), log: join(output, "build"), timeout: options.smoke ? 60000 : 1800000 });
+      { env, cwd: join(root, "src"), log: join(output, "build") });
     const listed = run(binary, ["-test.list=^" + benchmarkName + "$"],
       { env, log: join(output, "list"), timeout: 5000 }).stdout.trim().split(/\r?\n/);
     insist(listed.filter((name) => name === benchmarkName).length === 1,
