@@ -254,7 +254,7 @@ func (z *zeroCopy) isStringType(t types2.Type) bool {
 type ctByteOrigin struct {
 	defined bool
 	blocked bool
-	inputs  []syntax.Expr
+	inputs  []*types2.Var
 }
 
 func ctByteConversions(root syntax.Node, info *types2.Info) map[*syntax.CallExpr]types2.BasicKind {
@@ -295,45 +295,21 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 	return nil
 }
 
-// packageByteConversions computes every file's zero-copy conversion
-// decisions from the original syntax before any file lowers, so a
-// declaration file lowered first cannot hide its initializer from
-// consumer files. It must not recognize the generated helper by name.
-func packageByteConversions(pkg *packageLower) (map[*syntax.CallExpr]types2.BasicKind, map[*types2.Var]bool) {
-	z := &zeroCopy{fl: &fileLower{pkg: pkg}, info: pkg.info}
+func packageByteConversions(pkg *packageLower, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
+	z := zeroCopy{info: pkg.info}
 	roots := make([]syntax.Node, len(pkg.files))
 	for i, file := range pkg.files {
 		roots[i] = file
 	}
-	return z.byteConversionsProven(roots, nil)
+	return z.byteConversionsProven(roots, origins)
 }
 
-// transferZeroCopyConversions recomputes zero-copy decisions for a
-// reparsed const-for-copy body. A checked const for copy is reparsed, so
-// its fresh call nodes are absent from the pointer-keyed package
-// decisions; recomputing over the fresh copy with only the pre-lowering
-// proven verdicts as seed (never rescanning a lowered initializer)
-// records decisions for the fresh nodes lowerZeroCopy consumes, per
-// iteration, while variables the package scan already judged (including
-// mutable ones) keep that verdict.
-func (fl *fileLower) transferZeroCopyConversions(stmts []syntax.Stmt) {
-	roots := make([]syntax.Node, len(stmts))
-	for i, stmt := range stmts {
-		roots[i] = stmt
-	}
-	z := zeroCopy{info: fl.pkg.info}
-	calls, proven := z.byteConversionsProven(roots, fl.pkg.zeroCopyProven)
-	if fl.pkg.zeroCopyConversions == nil {
-		fl.pkg.zeroCopyConversions = make(map[*syntax.CallExpr]types2.BasicKind)
-	}
-	for call, kind := range calls {
-		fl.pkg.zeroCopyConversions[call] = kind
-	}
-	if fl.pkg.zeroCopyProven == nil {
-		fl.pkg.zeroCopyProven = make(map[*types2.Var]bool)
-	}
-	for v, ok := range proven {
-		fl.pkg.zeroCopyProven[v] = ok
+func collectInstanceByteOrigins(info *types2.Info, origins map[*types2.Var]ctByteOrigin) {
+	for _, inst := range info.LogosCtInst {
+		if inst.Decl != nil && inst.Info != nil {
+			z := zeroCopy{info: inst.Info}
+			z.collectByteOrigins([]syntax.Node{inst.Decl}, origins, nil)
+		}
 	}
 }
 
@@ -342,15 +318,12 @@ func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2
 }
 
 func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
-	calls, _ := z.byteConversionsProven(roots, nil)
-	return calls
+	return z.byteConversionsProven(roots, make(map[*types2.Var]ctByteOrigin))
 }
 
-func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.Var]bool) (map[*syntax.CallExpr]types2.BasicKind, map[*types2.Var]bool) {
+func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.Var]ctByteOrigin, readonlyCalls map[*syntax.CallExpr]types2.BasicKind) []*syntax.CallExpr {
 	info := z.info
 	needsPackage := false
-	origins := make(map[*types2.Var]ctByteOrigin)
-	readonlyCalls := make(map[*syntax.CallExpr]types2.BasicKind)
 	var strings []*syntax.CallExpr
 	write := func(lhs *syntax.Name, rhs syntax.Expr, unknown bool) {
 		v, ok := info.ObjectOf(lhs).(*types2.Var)
@@ -361,12 +334,17 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.V
 		origin.defined = origin.defined || info.Defs[lhs] == v
 		origin.blocked = origin.blocked || unknown
 		if rhs != nil && !info.Types[rhs].IsNil() {
-			origin.inputs = append(origin.inputs, rhs)
+			dep, stable := z.byteSource(rhs)
+			if call, ok := syntax.Unparen(rhs).(*syntax.CallExpr); ok && z.ctStringBytes(call, true) {
+				stable = true
+				if readonlyCalls != nil {
+					readonlyCalls[call] = types2.Uint8
+				}
+			}
+			origin.blocked = origin.blocked || !stable
+			origin.inputs = append(origin.inputs, dep)
 		}
 		origins[v] = origin
-		if call, ok := syntax.Unparen(rhs).(*syntax.CallExpr); ok && z.ctStringBytes(call, true) {
-			readonlyCalls[call] = types2.Uint8
-		}
 	}
 	writeList := func(lhs, rhs []syntax.Expr) {
 		paired := len(lhs) == len(rhs)
@@ -396,7 +374,22 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.V
 		}
 	}
 	collect := func(n syntax.Node) bool {
+		if stmt, ok := n.(syntax.Stmt); ok && info.LogosConstIfDead[stmt] {
+			return false
+		}
 		switch n := n.(type) {
+		case *syntax.ConstForStmt:
+			loop := info.LogosConstFor[n]
+			if loop == nil || loop.Struct == nil {
+				return true
+			}
+			for _, iteration := range loop.Iterations {
+				if iteration != nil {
+					iter := zeroCopy{info: iteration}
+					iter.collectByteOrigins([]syntax.Node{n.Body}, origins, nil)
+				}
+			}
+			return false
 		case *syntax.FuncDecl:
 			entry(n.Type, n.Body)
 		case *syntax.FuncLit:
@@ -424,6 +417,9 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.V
 				write(id, nil, true)
 			}
 		case *syntax.CallExpr:
+			if readonlyCalls == nil {
+				return true
+			}
 			if z.ctStringBytes(n, false) {
 				readonlyCalls[n] = types2.Uint8
 			} else if z.isStringType(info.TypeOf(n.Fun)) && len(n.ArgList) == 1 && !n.HasDots {
@@ -436,6 +432,7 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.V
 		syntax.Inspect(root, collect)
 	}
 	if needsPackage {
+		collectInstanceByteOrigins(z.fl.pkg.info, origins)
 		scanned := make(map[*syntax.File]bool, len(roots))
 		for _, root := range roots {
 			if file, ok := root.(*syntax.File); ok {
@@ -444,56 +441,86 @@ func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, seed map[*types2.V
 		}
 		for _, file := range z.fl.pkg.files {
 			if !scanned[file] {
-				syntax.Inspect(file, collect)
+				pkg := zeroCopy{info: z.fl.pkg.info}
+				pkg.collectByteOrigins([]syntax.Node{file}, origins, nil)
 			}
 		}
 	}
-	proven := make(map[*types2.Var]bool, len(seed))
-	for v, ok := range seed {
-		proven[v] = ok
-	}
-	var stable func(syntax.Expr) bool
-	stable = func(e syntax.Expr) bool {
-		switch x := syntax.Unparen(e).(type) {
-		case *syntax.Name:
-			switch obj := info.ObjectOf(x).(type) {
-			case *types2.Const:
-				return z.isViewBytes(obj.Type()) || z.isByteSlice(obj.Type())
-			case *types2.Var:
-				if ok, known := proven[obj]; known {
-					return ok
-				}
-				proven[obj] = false
-				o := origins[obj]
-				if !o.defined || o.blocked || obj.Exported() && obj.Pkg() != nil && obj.Parent() == obj.Pkg().Scope() {
-					return false
-				}
-				for _, input := range o.inputs {
-					if !stable(input) {
-						return false
-					}
-				}
-				proven[obj] = true
-				return true
-			}
-		case *syntax.CompositeLit:
-			return z.isByteSlice(info.TypeOf(x)) || z.isViewBytes(info.TypeOf(x))
-		case *syntax.CallExpr:
-			if readonlyCalls[x] == types2.Uint8 {
-				return true
-			}
-			return len(x.ArgList) == 1 && z.isViewBytes(info.TypeOf(x.Fun)) && stable(x.ArgList[0])
-		case *syntax.SliceExpr:
-			return stable(x.X)
+	return strings
+}
+
+func (z *zeroCopy) byteSource(e syntax.Expr) (*types2.Var, bool) {
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.Name:
+		switch obj := z.info.ObjectOf(x).(type) {
+		case *types2.Const:
+			return nil, z.isViewBytes(obj.Type()) || z.isByteSlice(obj.Type())
+		case *types2.Var:
+			return obj, true
 		}
-		return false
+	case *syntax.CompositeLit:
+		return nil, z.isByteSlice(z.info.TypeOf(x)) || z.isViewBytes(z.info.TypeOf(x))
+	case *syntax.CallExpr:
+		if z.ctStringBytes(x, false) {
+			return nil, true
+		}
+		if len(x.ArgList) == 1 && z.isViewBytes(z.info.TypeOf(x.Fun)) {
+			return z.byteSource(x.ArgList[0])
+		}
+	case *syntax.SliceExpr:
+		return z.byteSource(x.X)
 	}
+	return nil, false
+}
+
+func (z *zeroCopy) byteConversionsProven(roots []syntax.Node, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
+	readonlyCalls := make(map[*syntax.CallExpr]types2.BasicKind)
+	strings := z.collectByteOrigins(roots, origins, readonlyCalls)
+
+	users := make(byteUsers)
+	var immutable []*types2.Var
+	for v, o := range origins {
+		if !o.defined || o.blocked || v.Exported() && v.Pkg() != nil && v.Parent() == v.Pkg().Scope() {
+			continue
+		}
+		for _, input := range o.inputs {
+			if input == nil {
+				immutable = append(immutable, v)
+			} else {
+				users[input] = append(users[input], v)
+			}
+		}
+	}
+	grounded := users.reachable(immutable)
+	var unknown []*types2.Var
+	for v := range users {
+		if !grounded[v] {
+			unknown = append(unknown, v)
+		}
+	}
+	blocked := users.reachable(unknown)
 	for _, call := range strings {
-		if stable(call.ArgList[0]) {
+		v, ok := z.byteSource(call.ArgList[0])
+		if ok && (v == nil || grounded[v] && !blocked[v]) {
 			readonlyCalls[call] = types2.String
 		}
 	}
-	return readonlyCalls, proven
+	return readonlyCalls
+}
+
+type byteUsers map[*types2.Var][]*types2.Var
+
+func (users byteUsers) reachable(queue []*types2.Var) map[*types2.Var]bool {
+	seen := make(map[*types2.Var]bool)
+	for len(queue) != 0 {
+		v := queue[0]
+		queue = queue[1:]
+		if !seen[v] {
+			seen[v] = true
+			queue = append(queue, users[v]...)
+		}
+	}
+	return seen
 }
 
 func (z *zeroCopy) ctStringBytes(call *syntax.CallExpr, readonlySink bool) bool {
