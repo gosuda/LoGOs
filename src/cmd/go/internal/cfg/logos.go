@@ -204,6 +204,9 @@ func zigCompiler(cmd, startup, kind string) string {
 	if startup != "" {
 		return cmd
 	}
+	if (Goos == "android" || Goos == "ios") && configuredCompilerOnPath(cmd) {
+		return cmd
+	}
 	if mobile := mobileCompiler(Goos, Goarch, runtime.GOOS+"/"+runtime.GOARCH, kind); mobile != "" {
 		return mobile
 	}
@@ -244,6 +247,23 @@ func compilerOnPath(cmd string) bool {
 		return false
 	}
 	return os.SameFile(want, got)
+}
+
+// configuredCompilerOnPath reports whether cmd is an explicitly configured
+// compiler present on PATH. Bare host fallback names (cc, c++, gcc, g++,
+// clang, clang++) return false so mobile compiler discovery can still run;
+// the discrimination uses the full first quoted word, not its basename, so
+// an explicit path to one of those tools counts as configured.
+func configuredCompilerOnPath(cmd string) bool {
+	args, err := quoted.Split(cmd)
+	if err != nil || len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "cc", "c++", "gcc", "g++", "clang", "clang++":
+		return false
+	}
+	return compilerOnPath(args[0])
 }
 
 var androidTriples = map[string]string{

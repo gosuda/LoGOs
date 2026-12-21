@@ -5,6 +5,7 @@
 package cache
 
 import (
+	"cmd/go/internal/lockedfile"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,11 @@ func (c *DiskCache) trimLowered(cutoff time.Time) {
 	if err != nil || !info.IsDir() {
 		return
 	}
+	lock, err := lockedfile.Edit(filepath.Join(root, ".lock"))
+	if err != nil {
+		return
+	}
+	defer lock.Close()
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return

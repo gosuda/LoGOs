@@ -8,10 +8,13 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"go/parser"
 	"go/scanner"
 	"go/token"
 	"internal/logosfile"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -25,9 +28,12 @@ import (
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/load"
+	"cmd/go/internal/lockedfile"
+
 	"cmd/go/internal/logos/config"
 	"cmd/go/internal/logos/settings"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/logosowned"
 	"cmd/internal/robustio"
 )
 
@@ -71,16 +77,19 @@ func logosArmCompiled() {
 	load.ArmLogosEject(dir, false)
 }
 
+func logosPublishLowered(p *load.Package) bool {
+	return p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil
+}
+
 func logosListPackage(p *load.Package) any {
 	if logosImplicitExport {
 		p.Export, p.BuildID = "", ""
 	}
-	if logosStage == "" || p.Standard {
+	if logosStage == "" || (p.Standard && !logosPublishLowered(p)) {
 		return &p.PackagePublic
 	}
 	out := &logosPackage{PackagePublic: &p.PackagePublic}
-	var err error
-	out.LogosFiles, err = logosFiles(p, logosStage)
+	files, err := logosFiles(p, logosStage)
 	if err != nil {
 		if !*listE {
 			base.Fatalf("logos list: %v", err)
@@ -89,7 +98,10 @@ func logosListPackage(p *load.Package) any {
 		p.Incomplete = true
 		p.CompiledGoFiles = nil
 	}
-	if !p.DepOnly && (!listJson || listJsonFields.needAny("LogosHints")) {
+	if !p.Standard {
+		out.LogosFiles = files
+	}
+	if !p.Standard && !p.DepOnly && (!listJson || listJsonFields.needAny("LogosHints")) {
 		out.LogosHints = logosHints(p, logosStage)
 	}
 	if p.Error != nil {
@@ -115,8 +127,15 @@ func logosFillCompiled(pkgs []*load.Package) {
 		return
 	}
 	exportsOf = make(map[string]string, len(pkgs))
+	logosStagePkgs = nil
+	seen := make(map[string]bool, len(pkgs))
 	for _, q := range pkgs {
 		exportsOf[q.ImportPath] = q.Export
+		importPath, _, _ := strings.Cut(q.ImportPath, " [")
+		if !seen[importPath] {
+			seen[importPath] = true
+			logosStagePkgs = append(logosStagePkgs, importPath)
+		}
 	}
 	overlayReplaces = nil
 	if data, err := os.ReadFile(fsys.OverlayFile); err == nil {
@@ -131,23 +150,44 @@ func logosFillCompiled(pkgs []*load.Package) {
 
 var exportsOf map[string]string
 
+var logosStagePkgs []string
+
 var overlayReplaces map[string]string
 
 func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 	importPath, _, _ := strings.Cut(p.ImportPath, " [")
 	dir := filepath.Join(stage, filepath.FromSlash(importPath))
 	names := p.GoFiles
-	publish := p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil
+	publish := logosPublishLowered(p)
 	if publish {
 		names = p.CompiledGoFiles
+	}
+	var represented map[string]bool
+	if publish {
+		represented = make(map[string]bool)
+		for _, n := range p.GoFiles {
+			represented[filepath.Base(n)] = true
+			represented[logosEjectedName(filepath.Base(n))] = true
+			represented[logosStagedName(p, n)] = true
+		}
+		for _, n := range p.CgoFiles {
+			represented[filepath.Base(n)] = true
+			represented[logosEjectedName(filepath.Base(n))] = true
+			represented[logosStagedName(p, n)] = true
+		}
+		for _, n := range names {
+			represented[filepath.Base(n)] = true
+			represented[logosEjectedName(filepath.Base(n))] = true
+			represented[logosStagedName(p, n)] = true
+		}
 	}
 	var out []logosLoweredFile
 	for i, name := range names {
 		if !logosfile.Is(name) {
 			continue
 		}
-		baseName := logosEjectedName(filepath.Base(name))
-		lowered := filepath.Join(dir, baseName)
+		logicalBase := logosEjectedName(filepath.Base(name))
+		lowered := filepath.Join(dir, logosStagedName(p, name))
 		text, err := os.ReadFile(lowered)
 		if err != nil {
 			if publish {
@@ -157,7 +197,7 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 		}
 		if publish {
 			rebased := logosRebaseLineDirectives(text, p.Dir, name)
-			path, err := logosPersistLowered(p.ImportPath, baseName, p.Dir, rebased)
+			path, err := logosPersistLowered(p.ImportPath, logicalBase, p.Dir, rebased)
 			if err != nil {
 				return nil, fmt.Errorf("persisting lowered %s: %w", name, err)
 			}
@@ -171,7 +211,128 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 			out = append(out, logosLoweredFile{File: name, LogosLowered: string(text), LogosEditMap: json.RawMessage(raw)})
 		}
 	}
+	if publish && p.CompiledGoFiles != nil {
+		if err := logosAppendHelpers(p, stage, importPath, dir, represented); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+var logosOwnedReqs []logosowned.Request
+
+var logosOwnedGathered bool
+
+var logosOwnedGatherErr error
+
+func logosGatherOwnedHelpers(stage string) ([]logosowned.Request, error) {
+	if logosOwnedGathered {
+		return logosOwnedReqs, logosOwnedGatherErr
+	}
+	logosOwnedGathered = true
+	seenPaths := make(map[string]bool)
+	seen := make(map[string]bool)
+	for _, importPath := range logosStagePkgs {
+		path := filepath.Join(stage, filepath.FromSlash(importPath), logosowned.FileName)
+		if seenPaths[path] {
+			continue
+		}
+		seenPaths[path] = true
+		data, err := os.ReadFile(path)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			logosOwnedReqs = nil
+			logosOwnedGatherErr = fmt.Errorf("reading logos-owned helpers %s: %w", path, err)
+			return logosOwnedReqs, logosOwnedGatherErr
+		}
+		reqs, err := logosowned.Decode(data)
+		if err != nil {
+			logosOwnedReqs = nil
+			logosOwnedGatherErr = fmt.Errorf("decoding logos-owned helpers %s: %w", path, err)
+			return logosOwnedReqs, logosOwnedGatherErr
+		}
+		for _, req := range reqs {
+			key := req.Owner + "\x00" + req.Package + "\x00" + req.ID
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			logosOwnedReqs = append(logosOwnedReqs, req)
+		}
+	}
+	return logosOwnedReqs, logosOwnedGatherErr
+}
+
+func logosAppendHelpers(p *load.Package, stage, importPath, dir string, represented map[string]bool) error {
+	reqs, err := logosGatherOwnedHelpers(stage)
+	if err != nil {
+		return err
+	}
+	seen := make(map[string]bool, len(p.CompiledGoFiles))
+	for _, existing := range p.CompiledGoFiles {
+		seen[existing] = true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("reading staged helpers in %s: %w", dir, err)
+		}
+		entries = nil
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") || represented[name] {
+			continue
+		}
+		path := filepath.Join(dir, name)
+		text, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("reading staged helper %s: %w", path, err)
+		}
+		pkgName, err := logosPackageClause(text)
+		if err != nil || pkgName != p.Name {
+			continue
+		}
+		persisted, err := logosPersistLowered(p.ImportPath, name, p.Dir, text)
+		if err != nil {
+			return fmt.Errorf("persisting staged helper %s: %w", name, err)
+		}
+		if seen[persisted] {
+			continue
+		}
+		seen[persisted] = true
+		p.CompiledGoFiles = append(p.CompiledGoFiles, persisted)
+	}
+	seenIDs := make(map[string]bool)
+	for _, req := range reqs {
+		if req.Owner != importPath || req.Package != p.Name || seenIDs[req.ID] {
+			continue
+		}
+		seenIDs[req.ID] = true
+		path, err := logosPersistLowered(p.ImportPath, "logos_owned_"+req.ID+".go", p.Dir, []byte(req.Source))
+		if err != nil {
+			return fmt.Errorf("persisting logos-owned helper %s: %w", req.ID, err)
+		}
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		p.CompiledGoFiles = append(p.CompiledGoFiles, path)
+	}
+	return nil
+}
+
+func logosPackageClause(text []byte) (string, error) {
+	file, err := parser.ParseFile(token.NewFileSet(), "", text, parser.PackageClauseOnly)
+	if err != nil {
+		return "", err
+	}
+	return file.Name.Name, nil
 }
 
 func logosPersistLowered(pkg, name, dir string, text []byte) (string, error) {
@@ -182,7 +343,27 @@ func logosPersistLowered(pkg, name, dir string, text []byte) (string, error) {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s/%s\x00%s\x00%s\x00", cfg.Goos, cfg.Goarch, pkg, dir)
 	h.Write(text)
-	hashDir := filepath.Join(cacheDir, "logos-lowered", fmt.Sprintf("%x", h.Sum(nil)))
+	root := filepath.Join(cacheDir, "logos-lowered")
+	if err := os.MkdirAll(root, 0o777); err != nil {
+		return "", err
+	}
+	guardPath := filepath.Join(root, ".lock")
+	guard, guardErr := lockedfile.OpenFile(guardPath, os.O_RDONLY|os.O_CREATE, 0666)
+	if guardErr != nil {
+		if !errors.Is(guardErr, errors.ErrUnsupported) {
+			return "", guardErr
+		}
+	} else {
+		if fi, statErr := guard.Stat(); statErr != nil || !fi.Mode().IsRegular() {
+			guard.Close()
+			if statErr != nil {
+				return "", statErr
+			}
+			return "", fmt.Errorf("logos-lowered guard %s is not a regular file", guardPath)
+		}
+		defer guard.Close()
+	}
+	hashDir := filepath.Join(root, fmt.Sprintf("%x", h.Sum(nil)))
 	out := filepath.Join(hashDir, name)
 	if err := os.MkdirAll(hashDir, 0o777); err != nil {
 		return "", err
@@ -211,7 +392,10 @@ func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
 		source = filepath.Join(dir, source)
 	}
 	source = filepath.Clean(source)
-	prefix := "//line " + filepath.Base(source) + ":"
+	prefixes := []string{"//line " + filepath.Base(source) + ":"}
+	if actual := fsys.Actual(source); actual != "" && filepath.Base(actual) != filepath.Base(source) {
+		prefixes = append(prefixes, "//line "+filepath.Base(actual)+":")
+	}
 	replacement := "//line " + source + ":"
 	fs := token.NewFileSet()
 	file := fs.AddFile("", -1, len(text))
@@ -231,8 +415,14 @@ func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
 		if off != 0 && text[off-1] != '\n' {
 			continue
 		}
-		rest, ok := strings.CutPrefix(lit, prefix)
-		if !ok {
+		var matched, rest string
+		for _, prefix := range prefixes {
+			if r, ok := strings.CutPrefix(lit, prefix); ok {
+				matched, rest = prefix, r
+				break
+			}
+		}
+		if matched == "" {
 			continue
 		}
 		line, col, ok := strings.Cut(rest, ":")
@@ -247,7 +437,7 @@ func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
 		}
 		buf.Write(text[last:off])
 		buf.WriteString(replacement)
-		last = off + len(prefix)
+		last = off + len(matched)
 	}
 	if buf.Len() == 0 {
 		return text
@@ -258,6 +448,16 @@ func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
 
 func logosEjectedName(name string) string {
 	return strings.TrimSuffix(name, filepath.Ext(name)) + ".go"
+}
+
+func logosStagedName(p *load.Package, name string) string {
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(p.Dir, name)
+	}
+	if actual := fsys.Actual(name); actual != "" {
+		name = actual
+	}
+	return logosEjectedName(filepath.Base(name))
 }
 
 func logosHints(p *load.Package, stage string) json.RawMessage {

@@ -216,3 +216,146 @@ func main() {
 	}
 }
 `
+
+func TestMobileConfiguredCompilerPrecedence(t *testing.T) {
+	if !(runtime.GOOS == "linux" && runtime.GOARCH == "amd64" || runtime.GOOS == "darwin" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64")) {
+		t.Skip("configured mobile compiler precedence requires a linux/amd64, darwin/amd64, or darwin/arm64 host")
+	}
+	testenv.MustHaveSymlink(t)
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("need a C compiler executable for the configured compiler test")
+	}
+	cc, err = filepath.Abs(cc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := t.TempDir()
+	ndkRoot := filepath.Join(tmp, "ndk")
+	ndkBin := filepath.Join(ndkRoot, "toolchains", "llvm", "prebuilt", runtime.GOOS+"-x86_64", "bin")
+	if err := os.MkdirAll(ndkBin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wrappers := map[string]string{
+		"cc":  "aarch64-linux-android21-clang",
+		"c++": "aarch64-linux-android21-clang++",
+	}
+	for _, wrapper := range wrappers {
+		if err := os.Symlink(cc, filepath.Join(ndkBin, wrapper)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	explicitDir := filepath.Join(tmp, "explicit")
+	if err := os.MkdirAll(explicitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	explicitCC := filepath.Join(explicitDir, "explicit-cc")
+	explicitCXX := filepath.Join(explicitDir, "explicit-c++")
+	for _, explicit := range []string{explicitCC, explicitCXX} {
+		if err := os.Symlink(cc, explicit); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := exec.LookPath(explicit); err != nil || got != explicit {
+			t.Fatalf("explicit compiler %q: got %q (%v)", explicit, got, err)
+		}
+	}
+	// explicitDir becomes the whole PATH below, so add generic cc/c++
+	// symlinks beside the explicit ones: the generic cc/c++ defaults are
+	// then valid on-PATH compilers there too. The generic phase below
+	// must still get NDK target discovery for them, which a fix that
+	// merely prefers any on-PATH compiler over the mobile compiler (or
+	// that only passes because cc/c++ were absent from PATH) would fail.
+	// The custom-default phase below is unchanged; it still distinguishes
+	// custom defaults, which must be preserved, from generic ones on the
+	// same PATH.
+	for _, generic := range []string{filepath.Join(explicitDir, "cc"), filepath.Join(explicitDir, "c++")} {
+		if err := os.Symlink(cc, generic); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The custom defaults live beside the explicit and generic ones so PATH
+	// never changes after it is narrowed to explicitDir below:
+	// pathcache.LookPath caches by file string alone for the process
+	// lifetime (verified in src/cmd/internal/pathcache/lookpath.go:
+	// lookPathCache keyed only by file), so a later PATH change could
+	// reuse stale entries; with one PATH for every phase, cached
+	// cc/c++/custom-cc results all describe explicitDir.
+	for _, custom := range []string{filepath.Join(explicitDir, "custom-cc"), filepath.Join(explicitDir, "custom-c++")} {
+		if err := os.Symlink(cc, custom); err != nil {
+			t.Fatal(err)
+		}
+	}
+	savedBuildContext := BuildContext
+	savedGoos, savedGoarch := Goos, Goarch
+	savedLogosInitCC, savedLogosInitCXX := logosInitCC, logosInitCXX
+	t.Cleanup(func() {
+		BuildContext = savedBuildContext
+		Goos, Goarch = savedGoos, savedGoarch
+		logosInitCC, logosInitCXX = savedLogosInitCC, savedLogosInitCXX
+	})
+	BuildContext.CgoEnabled = true
+	Goos, Goarch = "android", "arm64"
+	logosInitCC, logosInitCXX = explicitCC, explicitCXX
+	t.Setenv("PATH", explicitDir)
+	t.Setenv("ANDROID_NDK_HOME", ndkRoot)
+	t.Setenv("ANDROID_NDK_ROOT", "")
+	for _, tc := range []struct{ kind, explicit string }{
+		{"cc", explicitCC},   // via ZigCC
+		{"c++", explicitCXX}, // via ZigCXX
+	} {
+		wrap := ZigCC
+		if tc.kind == "c++" {
+			wrap = ZigCXX
+		}
+		if got := zigCompiler(tc.explicit, tc.explicit, tc.kind); got != tc.explicit {
+			t.Errorf("%s: zigCompiler configured compiler: got %q, want %q", tc.kind, got, tc.explicit)
+		}
+		if got := wrap(tc.explicit); got != tc.explicit {
+			t.Errorf("%s: wrap configured compiler: got %q, want %q", tc.kind, got, tc.explicit)
+		}
+	}
+	logosInitCC, logosInitCXX = "", ""
+	for _, tc := range []struct{ kind, cmd, want string }{
+		{"cc", "cc", filepath.Join(ndkBin, wrappers["cc"])},
+		{"c++", "c++", filepath.Join(ndkBin, wrappers["c++"])},
+	} {
+		wrap := ZigCC
+		if tc.kind == "c++" {
+			wrap = ZigCXX
+		}
+		for _, got := range []string{zigCompiler(tc.cmd, "", tc.kind), wrap(tc.cmd)} {
+			args, err := quoted.Split(got)
+			if err != nil || !slices.Equal(args, []string{tc.want}) {
+				t.Errorf("%s: generic compiler %q: got %q (%v), want one argument %q", tc.kind, tc.cmd, got, err, tc.want)
+			}
+		}
+	}
+	// With empty startup CC/CXX, a custom valid on-PATH build-time compiler
+	// default is returned unchanged via the real ZigCC/ZigCXX paths, while the
+	// generic cc/c++ cases above allow NDK target discovery. PATH stays
+	// explicitDir here, and the generic phase above already re-checks bare
+	// cc/c++ under that same PATH. The last two rows are absolute configured
+	// defaults whose basename is the generic name, so discrimination must be
+	// on the full cmd string, not on basename: a fix that treats any compiler
+	// whose base name is cc/c++ as generic would wrongly replace them with
+	// the NDK wrapper.
+	for _, tc := range []struct{ kind, cmd string }{
+		{"cc", "custom-cc"},
+		{"c++", "custom-c++"},
+		{"cc", explicitCC},
+		{"c++", explicitCXX},
+		{"cc", filepath.Join(explicitDir, "cc")},
+		{"c++", filepath.Join(explicitDir, "c++")},
+	} {
+		if _, err := exec.LookPath(tc.cmd); err != nil {
+			t.Fatalf("%s: custom default %q is not a valid on-PATH compiler: %v", tc.kind, tc.cmd, err)
+		}
+		wrap := ZigCC
+		if tc.kind == "c++" {
+			wrap = ZigCXX
+		}
+		if got := wrap(tc.cmd); got != tc.cmd {
+			t.Errorf("%s: custom default %q: got %q, want unchanged %q (not NDK wrapper %q)", tc.kind, tc.cmd, got, tc.cmd, filepath.Join(ndkBin, wrappers[tc.kind]))
+		}
+	}
+}

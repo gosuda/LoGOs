@@ -157,3 +157,133 @@ func TestDiskCacheTrimLoweredPublication(t *testing.T) {
 	wantContent(freshPath, "package fresh\n")
 	wantContent(notesPath, "notes\n")
 }
+
+func TestTrimLoweredUnavailableGuard(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	root := filepath.Join(dir, "logos-lowered")
+	lockPath := filepath.Join(root, ".lock")
+	lockOccupantPath := filepath.Join(lockPath, "occupant")
+	if err := os.MkdirAll(lockPath, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockOccupantPath, []byte("guard\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	cutoff := time.Unix(1000000000, 0)
+	stale := cutoff.Add(-time.Hour)
+
+	staleDir := filepath.Join(root, strings.Repeat("a", 64))
+	stalePath := filepath.Join(staleDir, "example.go")
+	if err := os.MkdirAll(staleDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(stalePath, []byte("package stale\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(stalePath, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(staleDir, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	emptyDir := filepath.Join(root, strings.Repeat("b", 64))
+	if err := os.MkdirAll(emptyDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(emptyDir, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	// A nonempty directory at .lock makes opening the regular lock file fail, so trim must delete nothing.
+	c.trimLowered(cutoff)
+
+	lockInfo, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lockInfo.IsDir() {
+		t.Fatalf("%s mode = %v, want directory", lockPath, lockInfo.Mode())
+	}
+	data, err := os.ReadFile(lockOccupantPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "guard\n" {
+		t.Fatalf("%s = %q, want %q", lockOccupantPath, data, "guard\n")
+	}
+	data, err = os.ReadFile(stalePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "package stale\n" {
+		t.Fatalf("%s = %q, want %q", stalePath, data, "package stale\n")
+	}
+	staleInfo, err := os.Stat(staleDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !staleInfo.IsDir() {
+		t.Fatalf("%s mode = %v, want directory", staleDir, staleInfo.Mode())
+	}
+	entries, err := os.ReadDir(emptyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("%s entries = %v, want none", emptyDir, entries)
+	}
+
+	tmp, err := os.CreateTemp(emptyDir, ".tmp-*")
+	if err != nil {
+		t.Fatalf("CreateTemp in empty hash dir: %v", err)
+	}
+	tmpPath := tmp.Name()
+	if filepath.Dir(tmpPath) != emptyDir {
+		t.Fatalf("CreateTemp path = %s, want directory %s", tmpPath, emptyDir)
+	}
+	if _, err := tmp.Write([]byte("package published\n")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err = os.ReadFile(tmpPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "package published\n" {
+		t.Fatalf("%s = %q, want %q", tmpPath, data, "package published\n")
+	}
+	if err := os.Remove(tmpPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(emptyDir, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.RemoveAll(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("stat %s: err = %v, want not-exist", lockPath, err)
+	}
+	c.trimLowered(cutoff)
+	for _, path := range []string{stalePath, staleDir, emptyDir} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("stat %s: err = %v, want not-exist", path, err)
+		}
+	}
+	lockInfo, err = os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !lockInfo.Mode().IsRegular() {
+		t.Fatalf("%s mode = %v, want regular file", lockPath, lockInfo.Mode())
+	}
+}

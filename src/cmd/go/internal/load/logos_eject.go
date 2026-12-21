@@ -39,16 +39,24 @@ func logosEjectGcflags(p *Package) []string {
 		// enabling source emission: the check flag runs only the
 		// verifier, and compilation is otherwise native. Listing
 		// lowers nothing for these packages, so it arms no check.
-		if logosEjectVerify && !p.Standard && p.Module != nil {
-			return []string{"-logos.eject_check"}
-		}
-		return nil
+		return logosEjectCheckFlags(p)
 	}
 	if p.Standard && !isEjectableGorootLogos(p.ImportPath) {
 		return nil
 	}
 	p.Internal.LogosEject = true
-	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath)), "-logos.eject_importpath=" + p.ImportPath}
+	return logosEmissionFlags(p.ImportPath)
+}
+
+func logosEjectCheckFlags(p *Package) []string {
+	if logosEjectVerify && !p.Standard && p.Module != nil {
+		return []string{"-logos.eject_check"}
+	}
+	return nil
+}
+
+func logosEmissionFlags(importPath string) []string {
+	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(importPath)), "-logos.eject_importpath=" + importPath}
 	if logosEjectVerify {
 		flags = append(flags, "-logos.eject_verify")
 	}
