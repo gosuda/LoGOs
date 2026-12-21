@@ -198,7 +198,7 @@ func untrackedDocument(uri string) (goKey string, forward bool) {
 		if isGoPath(path) {
 			return path, true
 		}
-		return "", true
+		return "", false
 	}
 	// Opaque URIs such as untitled:foo.lgo have no URL.Path.
 	name, _, _ := strings.Cut(uri, "?")
@@ -247,7 +247,14 @@ func (p *Proxy) didOpen(m *message) {
 		return
 	}
 	item := params.TextDocument
-	path := p.docPath(item.URI)
+	// An explicit open supplies the source for lowering even outside the
+	// workspace. Other notifications can then find it through st.open.
+	path, err := uriPath(item.URI)
+	if err != nil || !trackedPath(path) {
+		path = ""
+	} else if isGoPath(path) && !p.st.open(path) {
+		path = p.contain(path)
+	}
 	delete(p.untrackedGo, path)
 	if path != "" {
 		if len(item.Text) > maxDocBytes {

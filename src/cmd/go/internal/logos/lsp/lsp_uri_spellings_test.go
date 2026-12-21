@@ -97,6 +97,7 @@ func TestProxyDoesNotForwardForeignLogosNotifications(t *testing.T) {
 	// Neither foreign nor ambiguous local URIs may fall through to raw forwarding.
 	base := f.uri("sub")
 	for _, uri := range []string{
+		outside + "/notes.txt",
 		"untitled:foo.lgo",
 		outside + "/foreign.lgo", outside + "/encoded.%6Cgo",
 		base + "%2Fx.lgo", base + "%5cx.lgo", base + "/x.lgo?q=1", base + "/x.lgo#frag",
