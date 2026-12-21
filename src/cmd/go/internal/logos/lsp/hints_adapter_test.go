@@ -172,22 +172,18 @@ func TestProxyHintsEndToEnd(t *testing.T) {
 	var guide struct {
 		Title       string                `json:"title"`
 		Diagnostics []hints.LSPDiagnostic `json:"diagnostics"`
-		Disabled    struct {
-			Reason string `json:"reason"`
-		} `json:"disabled"`
-		Edit    json.RawMessage `json:"edit"`
-		Command json.RawMessage `json:"command"`
-		Data    json.RawMessage `json:"data"`
+		Disabled    json.RawMessage       `json:"disabled"`
+		Edit        json.RawMessage       `json:"edit"`
+		Command     json.RawMessage       `json:"command"`
+		Data        json.RawMessage       `json:"data"`
 	}
 	if err := json.Unmarshal(received[1], &guide); err != nil {
 		t.Fatal(err)
 	}
-	if guide.Edit != nil || guide.Command != nil || guide.Data != nil {
-		t.Errorf("unproved guidance can be applied or resolved: %s", received[1])
+	if guide.Disabled != nil || guide.Command != nil || guide.Data != nil || guide.Title != guideTitle+" (review before applying)" {
+		t.Errorf("want enabled quick fix with review warning: %s", received[1])
 	}
-	if guide.Title != guideTitle || !strings.Contains(guide.Disabled.Reason, guideReplacement) {
-		t.Errorf("guidance lacks a disabled explanation with the proposed replacement: %s", received[1])
-	}
+	sameJSON(t, "quick fix edit", guide.Edit, map[string]any{"changes": map[string]any{f.uri("a/a.lgo"): []any{map[string]any{"range": span(greet, len("u.Greet()")), "newText": guideReplacement}}}})
 	if len(guide.Diagnostics) != 1 || guide.Diagnostics[0].Code != "correctness::nil_deref_unproven" {
 		t.Errorf("guidance lost its diagnostic: %s", received[1])
 	}
@@ -223,7 +219,7 @@ func TestCodeActionsAdapterSkipsBadLines(t *testing.T) {
 	for _, action := range actions {
 		got = append(got, action.Title)
 	}
-	if want := []string{"first fix", "second fix"}; !slices.Equal(got, want) {
+	if want := []string{"first fix (review before applying)", "second fix (review before applying)"}; !slices.Equal(got, want) {
 		t.Errorf("titles = %q, want %q", got, want)
 	}
 }

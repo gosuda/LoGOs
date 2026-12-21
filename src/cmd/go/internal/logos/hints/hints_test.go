@@ -393,6 +393,19 @@ func diagnostics(t *testing.T, f fixture) []Diagnostic {
 	return out
 }
 
+func checkEdit(t *testing.T, a CodeAction, want TextEdit) {
+	t.Helper()
+	data, err := json.Marshal(a)
+	if err != nil || bytes.Contains(data, []byte(`"disabled":`)) || len(a.Edit.Changes) != 1 {
+		t.Fatalf("expected enabled single-file edit: %s (%v)", data, err)
+	}
+	for _, edits := range a.Edit.Changes {
+		if len(edits) != 1 || edits[0] != want {
+			t.Errorf("got edits %+v, want %+v", edits, want)
+		}
+	}
+}
+
 func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 	f := localFixture(t, "fixes.lgo")
 	diags := diagnostics(t, f)
@@ -401,10 +414,7 @@ func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 	}
 	line := Range{Start: startOf(t, f.src, "\treturn u.Name"), End: endOf(t, f.src, "\treturn u.Name")}
 	actions := CodeActions(diags, f.src, line)
-	want := map[string]string{
-		"use optional chaining with a ?? default": `(u?.Name ?? "")`,
-		"return early when u is nil":              "if u == nil {\n\t\treturn \"\"\n\t}",
-	}
+	want := map[string]TextEdit{"use optional chaining with a ?? default (review before applying)": {Range: Range{Start: startOf(t, f.src, "u.Name"), End: endOf(t, f.src, "u.Name")}, NewText: `(u?.Name ?? "")`}, "return early when u is nil (review before applying)": {Range: Range{Start: line.Start, End: line.Start}, NewText: "\tif u == nil {\n\t\treturn \"\"\n\t}\n"}}
 	if len(actions) != len(want) {
 		t.Fatalf("%d actions, want %d: %+v", len(actions), len(want), actions)
 	}
@@ -414,9 +424,8 @@ func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 			t.Errorf("action %+v", a)
 			continue
 		}
-		if !strings.Contains(a.Disabled.Reason, preview) {
-			t.Errorf("%s: guidance %q does not show %q", a.Title, a.Disabled.Reason, preview)
-		}
+		checkEdit(t, a, preview)
+		delete(want, a.Title)
 	}
 }
 
@@ -425,12 +434,12 @@ func TestCodeActionsSuggestErrorPropagation(t *testing.T) {
 	diags := diagnostics(t, f)
 	cursor := startOf(t, f.src, "f()\n\treturn nil")
 	actions := CodeActions(diags, f.src, Range{Start: cursor, End: cursor})
-	if len(actions) != 1 || actions[0].Title != "add ? to propagate the error" {
+	if len(actions) != 1 || actions[0].Title != "add ? to propagate the error (review before applying)" {
 		t.Fatalf("actions %+v", actions)
 	}
-	if reason := actions[0].Disabled.Reason; !strings.Contains(reason, "f()?") {
-		t.Errorf("guidance %q does not show f()?", reason)
-	}
+	end := cursor
+	end.Character += len("f()")
+	checkEdit(t, actions[0], TextEdit{Range: Range{Start: cursor, End: end}, NewText: "f()?"})
 }
 
 func TestCodeActionsOutsideRange(t *testing.T) {
@@ -446,7 +455,7 @@ func TestCodeActionsUTF16(t *testing.T) {
 	src := []byte("x := \"é😀\" + f()\n")
 	at := bytes.Index(src, []byte("f()"))
 	d := Diagnostic{
-		SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::discarded_error",
+		File: "/w/utf16.lgo", SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::discarded_error",
 		Span:              Span{StartLine: 1, StartCol: at + 1, EndLine: 1, EndCol: at + 4},
 		AutofixCandidates: []Fix{{Description: "add ? to propagate the error", Replacement: "f()?"}},
 	}
@@ -456,6 +465,7 @@ func TestCodeActionsUTF16(t *testing.T) {
 	}
 	got := actions[0].Diagnostics[0].Range
 	want := Range{Start: startOf(t, src, "f()"), End: endOf(t, src, "f()")}
+	checkEdit(t, actions[0], TextEdit{Range: want, NewText: "f()?"})
 	if got != want || want.Start.Character != 13 {
 		t.Errorf("diagnostic range %+v, want %+v (character 13)", got, want)
 	}

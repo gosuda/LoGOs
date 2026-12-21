@@ -7,6 +7,9 @@ package hints
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
 )
 
 const DiagnosticVersion = "1.0"
@@ -45,8 +48,7 @@ func DecodeDiagnostic(line []byte) (Diagnostic, error) {
 	return d, nil
 }
 
-// CodeActions presents compiler candidates for manual review. The diagnostic schema
-// carries no proof that a candidate preserves behavior.
+// CodeActions offers each compiler candidate as a quick fix for review.
 func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 	idx := newLineIndex(src)
 	var actions []CodeAction
@@ -55,18 +57,29 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		if !ok || !span.intersects(rng) {
 			continue
 		}
+		if len(d.AutofixCandidates) == 0 || d.File == "" {
+			continue
+		}
+		path := filepath.ToSlash(d.File)
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		uri := (&url.URL{Scheme: "file", Path: path}).String()
 		for _, f := range d.AutofixCandidates {
-			var reason string
-			if f.InsertBeforeLine > 0 {
-				reason = fmt.Sprintf("Not proved safe. Review this insertion before line %d:\n%s", f.InsertBeforeLine, f.Replacement)
-			} else {
-				reason = "Not proved safe. Review this replacement before editing:\n" + f.Replacement
+			edit := TextEdit{Range: span, NewText: f.Replacement}
+			if f.InsertBeforeLine != 0 {
+				at, ok := idx.position(f.InsertBeforeLine, 1)
+				if !ok {
+					continue
+				}
+				// The compiler includes indentation and the trailing newline.
+				edit.Range = Range{Start: at, End: at}
 			}
 			actions = append(actions, CodeAction{
-				Title:       f.Description,
+				Title:       f.Description + " (review before applying)",
 				Kind:        "quickfix",
 				Diagnostics: []LSPDiagnostic{lspDiagnostic(d, span)},
-				Disabled:    CodeActionDisabled{Reason: reason},
+				Edit:        WorkspaceEdit{Changes: map[string][]TextEdit{uri: {edit}}},
 			})
 		}
 	}
