@@ -1121,9 +1121,7 @@ func runBinaryTimeout(path, maxProcs string, budget time.Duration, norm normaliz
 }
 
 func TestRunBinaryTimeoutKillsSleeper(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
@@ -1183,9 +1181,7 @@ func main() {
 }
 
 func TestRunBinaryTimeoutReleasesGrandchildPipe(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	heldFile := filepath.Join(dir, "held.marker")
@@ -1257,9 +1253,7 @@ func main() {
 }
 
 func TestRunGeneratorTimeoutKillsSleeper(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pgid")
