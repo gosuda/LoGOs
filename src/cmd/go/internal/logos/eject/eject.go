@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 
@@ -212,12 +213,13 @@ func ejectToDir(ctx context.Context, out string) {
 		staging = mkdirEjectStaging(out)
 		// base.Fatalf skips defers, so remove the private root at exit too. The private tree holds staging plus all variant scratch.
 		privateRoot := filepath.Dir(staging)
-		base.AtExit(func() { _ = os.RemoveAll(privateRoot) })
-		defer func() {
+		cleanup := sync.OnceFunc(func() {
 			if err := os.RemoveAll(privateRoot); err != nil {
 				base.Errorf("logos eject: %v", err)
 			}
-		}()
+		})
+		base.AtExit(cleanup)
+		defer cleanup()
 	}
 	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
@@ -410,9 +412,17 @@ func checkEjectOut(out string) {
 // When TempDir is out itself, the private tree sits beside out instead.
 // Copies exclude the private root when it sits inside a copied module (see ejectSkipDirs).
 func mkdirEjectStaging(out string) string {
-	parent := ""
+	tmp := os.TempDir()
+	// Resolve symlinks before Join or Abs can collapse a following "..".
+	if filepath.Separator == '/' && !filepath.IsAbs(tmp) {
+		tmp = base.Cwd() + "/" + tmp
+	}
+	parent, err := filepath.EvalSymlinks(tmp)
+	if err != nil {
+		base.Fatalf("logos eject: resolve temporary directory: %v", err)
+	}
 	if outInfo, err := os.Stat(out); err == nil && outInfo.IsDir() {
-		if tmpInfo, err := os.Stat(os.TempDir()); err == nil && os.SameFile(tmpInfo, outInfo) {
+		if tmpInfo, err := os.Stat(parent); err == nil && os.SameFile(tmpInfo, outInfo) {
 			absOut, err := filepath.Abs(out)
 			if err != nil {
 				base.Fatalf("logos eject: %s: %v", out, err)
@@ -429,7 +439,7 @@ func mkdirEjectStaging(out string) string {
 	}
 	staging := filepath.Join(private, "staging")
 	if err := os.Mkdir(staging, 0700); err != nil {
-		_ = os.RemoveAll(private)
+		_ = os.Remove(private)
 		base.Fatalf("logos eject: %v", err)
 	}
 	return staging
