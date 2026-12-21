@@ -6,8 +6,10 @@ package load
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,9 +24,10 @@ import (
 	"cmd/go/internal/modload"
 )
 
-func checkLogosLoaded(ctx context.Context, ld *modload.Loader, all []*Package) {
+func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Package) {
+	all := PackageList(selected)
 	checkLogosModules(ctx, ld, all)
-	checkLogosCapabilities(ld, all)
+	checkLogosCapabilities(ld, selected, all)
 	noteLogosBuildModules(all)
 	if cfg.Logos {
 		// These checks run after load propagated its errors. PackageList is
@@ -52,37 +55,47 @@ func noteLogosBuildModules(all []*Package) {
 	}
 }
 
-func checkLogosCapabilities(ld *modload.Loader, all []*Package) {
+func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 	if !cfg.Logos {
 		return
 	}
-	cf, err := logosConfig(ld)
-	sev := capabilities.Allow
-	var allowlist []string
-	if err == nil && cf != nil {
-		sev = capabilities.Severity(cf.Capabilities.TransitiveUnsafe)
-		allowlist = cf.Capabilities.TransitiveUnsafeAllowlist
+	rootsByOwner := make(map[*settings.Module][]string)
+	for _, p := range selected {
+		if p.Internal.TestmainGo != nil || !capIsMain(p) {
+			continue
+		}
+		m := settings.ModuleAt(logosConfigRootForPackage(ld, p))
+		if m.Err != nil || m.File == nil || capabilities.Severity(m.File.Capabilities.TransitiveUnsafe) == capabilities.Allow {
+			continue
+		}
+		rootsByOwner[m] = append(rootsByOwner[m], p.ImportPath)
 	}
-	if sev == capabilities.Allow {
+	if len(rootsByOwner) == 0 {
 		return
 	}
 	nodes := make([]capabilities.Node, 0, len(all))
+	byPath := make(map[string]*Package, len(all))
 	for _, p := range all {
-		if p.Internal.TestmainGo != nil {
+		if p.Internal.TestmainGo != nil || byPath[p.ImportPath] != nil {
 			continue
 		}
 		nodes = append(nodes, capNode(p))
+		byPath[p.ImportPath] = p
 	}
-	violations := capabilities.Check(sev, allowlist, nodes)
-	if len(violations) == 0 {
-		return
-	}
-	byPath := make(map[string]*Package, len(all))
-	for _, p := range all {
-		if _, ok := byPath[p.ImportPath]; !ok {
-			byPath[p.ImportPath] = p
+	owners := slices.SortedFunc(maps.Keys(rootsByOwner), func(a, b *settings.Module) int {
+		return strings.Compare(a.Root, b.Root)
+	})
+	for _, m := range owners {
+		policy := m.File.Capabilities
+		sev := capabilities.Severity(policy.TransitiveUnsafe)
+		violations := capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, rootsByOwner[m])
+		if len(violations) != 0 {
+			reportLogosCapabilities(sev, violations, byPath)
 		}
 	}
+}
+
+func reportLogosCapabilities(sev capabilities.Severity, violations []capabilities.Violation, byPath map[string]*Package) {
 	jsonOut := settings.Current().JSON
 	if sev == capabilities.Warn {
 		for _, v := range violations {
@@ -96,9 +109,6 @@ func checkLogosCapabilities(ld *modload.Loader, all []*Package) {
 	}
 	msgsByCarrier := make(map[*Package][]string)
 	for _, v := range violations {
-		if jsonOut {
-			fmt.Fprintln(os.Stderr, capabilities.FormatJSON(v, "deny", capSourceFile(byPath[firstChain(v)])))
-		}
 		// Blame the first chain package that does not already carry a
 		// diagnostic, not the first package alphabetically; a package
 		// with an existing error keeps it.
@@ -116,35 +126,31 @@ func checkLogosCapabilities(ld *modload.Loader, all []*Package) {
 				break
 			}
 		}
-		if carrier == nil {
-			carrier = firstMainPackage(all)
+		var record string
+		if jsonOut {
+			record = capabilities.FormatJSON(v, "deny", capSourceFile(byPath[firstChain(v)]))
+		} else {
+			record = capabilities.FormatViolation(v)
 		}
-		if carrier != nil && carrier.Error != nil {
-			// A package that already failed load keeps its diagnostic;
-			// report this violation inline so it is not hidden.
-			if !jsonOut {
-				fmt.Fprintln(os.Stderr, capabilities.FormatViolation(v))
-			}
+		if carrier == nil || carrier.Error != nil {
+			// A package that already failed load keeps its diagnostic,
+			// and a violation with no package to carry it cannot be
+			// stored; report it inline so it is not hidden.
+			fmt.Fprintln(os.Stderr, record)
 			continue
 		}
-		if carrier != nil {
-			msgsByCarrier[carrier] = append(msgsByCarrier[carrier], capabilities.FormatViolation(v))
-		}
+		msgsByCarrier[carrier] = append(msgsByCarrier[carrier], record)
 	}
 	for carrier, msgs := range msgsByCarrier {
 		text := strings.Join(msgs, "\n")
 		if jsonOut {
-			// JSON consumers get the record lines above; the package
-			// error stays one line so the chain/help block never
-			// leaks into the JSON stream.
-			if i := strings.IndexByte(text, '\n'); i >= 0 {
-				text = text[:i]
-			}
+			carrier.Error = &PackageError{Err: errors.New(text)}
+		} else {
+			// A command-line package has an empty ImportStack, so
+			// PackageError would drop the path prefix; put it in the
+			// message instead.
+			carrier.Error = &PackageError{Err: fmt.Errorf("%s: %s", carrier.ImportPath, text)}
 		}
-		// A command-line package has an empty ImportStack, so
-		// PackageError would drop the path prefix; put it in the
-		// message instead.
-		carrier.Error = &PackageError{Err: fmt.Errorf("%s: %s", carrier.ImportPath, text)}
 		carrier.Incomplete = true
 	}
 }
@@ -255,19 +261,4 @@ func capIsMain(p *Package) bool {
 		return true
 	}
 	return p.Module != nil && p.Module.Main
-}
-
-func firstMainPackage(all []*Package) *Package {
-	var mains []*Package
-	for _, p := range all {
-		if p.Internal.TestmainGo != nil || !capIsMain(p) || p.Error != nil {
-			continue
-		}
-		mains = append(mains, p)
-	}
-	if len(mains) == 0 {
-		return nil
-	}
-	slices.SortFunc(mains, func(a, b *Package) int { return strings.Compare(a.ImportPath, b.ImportPath) })
-	return mains[0]
 }

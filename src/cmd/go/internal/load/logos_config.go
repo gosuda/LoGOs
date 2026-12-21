@@ -69,15 +69,23 @@ func checkLogosConfig(ld *modload.Loader, p *Package) {
 	}
 }
 
-func logosConfig(ld *modload.Loader) (*config.File, error) {
-	m := settings.ModuleAt(logosConfigRoot(ld))
-	return m.File, m.Err
-}
-
-func MainModuleLinkPolicy(ld *modload.Loader) (*config.File, []string, error) {
-	cf, err := logosConfig(ld)
-	if err != nil {
-		return nil, nil, err
+func MainModuleLinkPolicy(ld *modload.Loader, p *Package) (*config.File, []string, error) {
+	root := ""
+	if p != nil && p.Internal.TestmainGo != nil {
+		for _, q := range p.Internal.Imports {
+			if q != nil && (p.ImportPath == q.ImportPath+".test" ||
+				q.ForTest != "" && p.ImportPath == q.ForTest+".test" && q.ImportPath == q.ForTest+"_test") {
+				p = q
+				break
+			}
+		}
+	}
+	if p != nil && p.Module != nil {
+		root = logosConfigRootForPackage(ld, p)
+	}
+	m := settings.ModuleAt(root)
+	if m.Err != nil {
+		return nil, nil, m.Err
 	}
 	var mains []string
 	if ld != nil && ld.MainModules != nil {
@@ -86,7 +94,7 @@ func MainModuleLinkPolicy(ld *modload.Loader) (*config.File, []string, error) {
 		}
 	}
 	slices.Sort(mains)
-	return cf, mains, nil
+	return m.File, mains, nil
 }
 
 func logosConfigRootForPackage(ld *modload.Loader, p *Package) string {

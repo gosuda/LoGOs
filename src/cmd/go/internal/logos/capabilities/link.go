@@ -6,7 +6,6 @@ package capabilities
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -16,7 +15,6 @@ import (
 	"strings"
 	"sync"
 
-	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/config"
 )
 
@@ -111,58 +109,29 @@ func BuildModules() []string {
 	return slices.Sorted(maps.Keys(buildModulesSet.byPath))
 }
 
-var linkPolicySnapshot = struct {
-	sync.Mutex
-	set  bool
-	data []byte
-}{}
-
-func SnapshotLinkPolicy(cf *config.File, mainModules []string, err error) {
-	linkPolicySnapshot.Lock()
-	defer linkPolicySnapshot.Unlock()
-	linkPolicySnapshot.set = false
-	linkPolicySnapshot.data = nil
-	if err != nil || cf == nil {
-		return
-	}
-	data, merr := json.Marshal(PolicyForLink(cf, mainModules))
-	if merr != nil {
-		return
-	}
-	linkPolicySnapshot.set = true
-	linkPolicySnapshot.data = data
-}
-
-func HashLinkPolicy(h io.Writer) error {
-	if !cfg.Logos {
+func HashLinkPolicy(h io.Writer, policy []byte) error {
+	if len(policy) == 0 {
 		return nil
 	}
-	linkPolicySnapshot.Lock()
-	data := linkPolicySnapshot.data
-	set := linkPolicySnapshot.set
-	linkPolicySnapshot.Unlock()
-	if !set {
-		return nil
-	}
-	sum := sha256.Sum256(data)
+	sum := sha256.Sum256(policy)
 	_, err := fmt.Fprintf(h, "logoslinkcap %x\n", sum)
 	return err
 }
 
-func AppendLinkCapFlag(ldflags []string, objdir string) []string {
-	if !cfg.Logos {
+func LinkCapFlag(ldflags []string, objdir string, policy []byte) []string {
+	if len(policy) == 0 {
 		return ldflags
 	}
-	linkPolicySnapshot.Lock()
-	data := linkPolicySnapshot.data
-	set := linkPolicySnapshot.set
-	linkPolicySnapshot.Unlock()
-	if !set {
-		return ldflags
+	return append(ldflags, "-logos.cap="+filepath.Join(objdir, "logos-cap.json"))
+}
+
+func AppendLinkCapFlag(ldflags []string, objdir string, policy []byte) ([]string, error) {
+	if len(policy) == 0 {
+		return ldflags, nil
 	}
 	path := filepath.Join(objdir, "logos-cap.json")
-	if err := os.WriteFile(path, data, 0644); err != nil {
-		return ldflags
+	if err := os.WriteFile(path, policy, 0644); err != nil {
+		return ldflags, err
 	}
-	return append(ldflags, "-logos.cap="+path)
+	return append(ldflags, "-logos.cap="+path), nil
 }
