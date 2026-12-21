@@ -667,6 +667,9 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 		return err
 	}
 	ldflags = logosLinkCapFlag(ldflags, root.Objdir, root.Package)
+	if cfg.BuildLinkshared || cfg.BuildBuildmode == "shared" {
+		ldflags = appendGOROOTSharedLibDir(ldflags)
+	}
 
 	// On OS X when using external linking to build a shared library,
 	// the argument passed here to -o ends up recorded in the final
@@ -700,6 +703,23 @@ func linkGOROOT() string {
 	return cfg.GOROOT
 }
 
+// appendGOROOTSharedLibDir adds the GOROOT pkg directory as a -L search
+// path for shared links. linkEnv clears GOROOT under -trimpath, so
+// cmd/link cannot add its default directory itself, and shared links
+// need that directory to resolve basename-only libraries (e.g. the
+// runtime library named in a dependency's deps note). The search path
+// is not recorded in the output.
+func appendGOROOTSharedLibDir(ldflags []string) []string {
+	if !cfg.BuildTrimpath || cfg.GOROOT == "" {
+		return ldflags
+	}
+	suffix := cfg.Goos + "_" + cfg.Goarch
+	if cfg.BuildContext.InstallSuffix != "" {
+		suffix += "_" + cfg.BuildContext.InstallSuffix
+	}
+	return append(ldflags, "-L", filepath.Join(cfg.GOROOT, "pkg", suffix))
+}
+
 func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error {
 	ldflags := []string{"-installsuffix", cfg.BuildContext.InstallSuffix}
 	ldflags = append(ldflags, "-buildmode=shared")
@@ -726,6 +746,7 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 		return err
 	}
 	ldflags = logosLinkCapFlag(ldflags, root.Objdir, root.Package)
+	ldflags = appendGOROOTSharedLibDir(ldflags)
 	for _, d := range toplevelactions {
 		if !strings.HasSuffix(d.Target, ".a") { // omit unsafe etc and actions for other shared libraries
 			continue
