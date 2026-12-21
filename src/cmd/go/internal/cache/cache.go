@@ -81,6 +81,7 @@ type DiskCache struct {
 	dir       string
 	now       func() time.Time
 	freeSpace freeSpaceGuard
+	usage     usageSnapshots
 }
 
 // Open opens and returns the cache in the given directory.
@@ -213,17 +214,25 @@ type Entry struct {
 
 // get is Get but does not respect verify mode, so that Put can use it.
 func (c *DiskCache) get(id ActionID) (Entry, error) {
-	missing := func(reason error) (Entry, error) {
-		return Entry{}, &entryNotFoundError{Err: reason}
-	}
 	name := c.fileName(id, "a")
 	f, err := os.Open(name)
 	if err != nil {
-		return missing(err)
+		return Entry{}, &entryNotFoundError{Err: err}
 	}
 	defer f.Close()
-	entry := make([]byte, entrySize+1) // +1 to detect whether f is too long
-	if n, err := io.ReadFull(f, entry); n > entrySize {
+	e, err := readActionEntry(f, id)
+	if err == nil {
+		c.markUsed(name)
+	}
+	return e, err
+}
+
+func readActionEntry(r io.Reader, id ActionID) (Entry, error) {
+	missing := func(reason error) (Entry, error) {
+		return Entry{}, &entryNotFoundError{Err: reason}
+	}
+	entry := make([]byte, entrySize+1)
+	if n, err := io.ReadFull(r, entry); n > entrySize {
 		return missing(errors.New("too long"))
 	} else if err != io.ErrUnexpectedEOF {
 		if err == io.EOF {
@@ -269,9 +278,6 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	} else if tm < 0 {
 		return missing(errors.New("negative timestamp"))
 	}
-
-	c.markUsed(name)
-
 	return Entry{buf, size, time.Unix(0, tm)}, nil
 }
 
@@ -467,6 +473,9 @@ func (c *DiskCache) Trim() error {
 	for i := 0; i < 256; i++ {
 		subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
 		c.trimSubdir(subdir, cutoff)
+	}
+	if DebugTest {
+		c.reportUsage(now, cutoff)
 	}
 
 	return nil
