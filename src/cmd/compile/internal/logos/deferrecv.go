@@ -42,20 +42,6 @@ func (fc *funcLower) methodSelection(call *syntax.CallExpr) (*syntax.SelectorExp
 	return sel, s, true
 }
 
-func stripTypeWrappers(t types2.Type) types2.Type {
-	for t != nil {
-		switch u := types2.Unalias(t).(type) {
-		case *types2.ConstView:
-			t = u.Elem
-		case *types2.ReadonlyDescendants:
-			t = u.Elem
-		default:
-			return u
-		}
-	}
-	return nil
-}
-
 func isPtrType(t types2.Type) bool {
 	_, ok := stripTypeWrappers(t).(*types2.Pointer)
 	return ok
