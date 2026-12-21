@@ -165,11 +165,6 @@ func hexNibble(c byte) byte {
 	return c - '0'
 }
 
-func logosBearingIface(t Type) bool {
-	u, _ := Unalias(t).Underlying().(*Interface)
-	return u != nil && logosInterfaceHasReadonly(u)
-}
-
 func logosSigErasableQualified(t Type, seen map[Type]bool) bool {
 	sig, _ := Unalias(t).(*Signature)
 	if sig == nil {
@@ -296,7 +291,7 @@ func logosAssertManufacturable(t Type) bool {
 	if _, ok := Unalias(t).(*TypeParam); ok {
 		return false
 	}
-	return logosBearingIface(t) || logosErasableQualified(t, nil)
+	return logosQualifiedIface(t) != nil || logosErasableQualified(t, nil)
 }
 
 func logosConcreteAssertErasable(T Type, cause *string) bool {
@@ -1089,7 +1084,7 @@ func (check *Checker) logosAssertGapOK(V, T Type) bool {
 			return false
 		}
 	}
-	if logosBearingIface(T) && !logosBearingIface(V) || logosErasableQualified(T, nil) {
+	if logosQualifiedIface(T) != nil && logosQualifiedIface(V) == nil || logosErasableQualified(T, nil) {
 		return false
 	}
 	return true

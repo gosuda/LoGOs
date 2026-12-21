@@ -199,7 +199,7 @@ func (g *Group) reportStalled() {
 	}
 	dump := allStacks()
 	for _, child := range stalled {
-		write(child.finding(dump))
+		write(child.finding(dump, outsideToolchain))
 	}
 }
 
@@ -250,13 +250,13 @@ func (g *Group) stallEnd(child groupChild) time.Time {
 	return g.cancelledAt.Add(stallAfter())
 }
 
-func (c stalledChild) finding(dump string) finding {
+func (c stalledChild) finding(dump string, written func(string) bool) finding {
 	positions := []position{at(c.site, "the group started this child here")}
 	for stack := range stacksOf(dump) {
 		if stack.id != c.goroutine {
 			continue
 		}
-		if where, found := stack.innermost(outsideToolchain); found {
+		if where, found := stack.innermost(written); found {
 			where.role = "the child is here now, in the state: " + stack.state
 			positions = []position{where, positions[0]}
 		}

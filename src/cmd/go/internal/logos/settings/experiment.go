@@ -11,8 +11,9 @@ const (
 	preemptibleLoopsExperiment = "preemptibleloops"
 )
 
+// WithArena appends the arena experiment once and last; earlier tokens of it, in either polarity, are dropped.
 func WithArena(raw string) string {
-	return appendExperiment(raw, arenaExperiment)
+	return appendExperiment(dropExperiment(raw, arenaExperiment), arenaExperiment)
 }
 
 func WasmProfileRequested(logos bool, goarch string) bool {
@@ -26,7 +27,7 @@ func PreemptibleDefault(raw, startup string, has, logos bool, goarch string) (wa
 	case want && !has:
 		return appendExperiment(raw, preemptibleLoopsExperiment), true
 	case !want && has && !mentioned:
-		return stripExperiment(raw, preemptibleLoopsExperiment), true
+		return dropExperiment(raw, preemptibleLoopsExperiment), true
 	}
 	return "", false
 }
@@ -48,10 +49,10 @@ func appendExperiment(raw, exp string) string {
 	return raw + "," + exp
 }
 
-func stripExperiment(raw, exp string) string {
+func dropExperiment(raw, name string) string {
 	var kept []string
 	for f := range strings.SplitSeq(raw, ",") {
-		if f != exp {
+		if f != "" && f != name && f != "no"+name {
 			kept = append(kept, f)
 		}
 	}

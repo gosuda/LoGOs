@@ -1,0 +1,3 @@
+ok errdefer-promoted-joins-cleanup-error
+ok errdefer-promoted-plain-keeps-primary
+ok defer-promoted-joins-cleanup-error-on-success
