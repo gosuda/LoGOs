@@ -511,7 +511,19 @@ func bulkSliceEncode(width int) string {
 
 func bulkSliceDecode(name string, width int, fail string) string {
 	view := binaryByteView("_logos_bunsafe.SliceData(*_logos_v)", "_logos_by")
-	return fmt.Sprintf("_logos_m := min(_logos_n, uint64(len(_logos_src)-*_logos_off)/%[1]d); *_logos_v = make(%[2]s, int(_logos_m)); _logos_by := int(_logos_m)*%[1]d; copy(%[3]s, _logos_src[*_logos_off:*_logos_off+_logos_by]); *_logos_off += _logos_by; if _logos_m < _logos_n { %[4]s }", width, name, view, fail)
+	return fmt.Sprintf(`_logos_m := int(min(_logos_n, uint64(len(_logos_src)-*_logos_off)/%[1]d))
+		_logos_first := min(_logos_m, (1<<20)/%[1]d)
+		*_logos_v = make(%[2]s, _logos_first)
+		_logos_by := _logos_first*%[1]d
+		copy(%[3]s, _logos_src[*_logos_off:*_logos_off+_logos_by])
+		*_logos_off += _logos_by
+		if _logos_first < _logos_m {
+			*_logos_v = append(*_logos_v, make(%[2]s, _logos_m-_logos_first)...)
+			_logos_start := _logos_by
+			_logos_by = _logos_m*%[1]d
+			*_logos_off += copy(%[3]s[_logos_start:], _logos_src[*_logos_off:])
+		}
+		if uint64(_logos_m) < _logos_n { %[4]s }`, width, name, view, fail)
 }
 
 func bulkArrayEncode(width int) string {
