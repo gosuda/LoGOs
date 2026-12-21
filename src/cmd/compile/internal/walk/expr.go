@@ -355,7 +355,8 @@ func walkExpr1(n ir.Node, init *ir.Nodes) ir.Node {
 		return walkClosure(n.(*ir.ClosureExpr), init)
 
 	case ir.OMETHVALUE:
-		return walkMethodValue(n.(*ir.SelectorExpr), init)
+		n := n.(*ir.SelectorExpr)
+		return walkMethodValue(n, init)
 
 	case ir.OMOVE2HEAP:
 		n := n.(*ir.MoveToHeapExpr)
@@ -582,6 +583,9 @@ func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 		// We expect both interface call reflect.Type.Method and concrete
 		// call reflect.(*rtype).Method.
 		usemethod(n)
+		markReflectValueCall(n)
+	} else if isMethodsIterator(n.Fun.Type()) && !isMethodsForwarder(ir.CurFunc) {
+		ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
 	}
 	if n.Op() == ir.OCALLINTER {
 		reflectdata.MarkUsedIfaceMethod(n)
@@ -1087,7 +1091,7 @@ func bounded(n ir.Node, max int64) bool {
 	return false
 }
 
-// usemethod checks calls for uses of Method and MethodByName of reflect.Value,
+// usemethod checks calls for uses of Method, MethodByName and Methods of reflect.Value,
 // reflect.Type, reflect.(*rtype), and reflect.(*interfaceType).
 func usemethod(n *ir.CallExpr) {
 	// Don't mark reflect.(*rtype).Method, etc. themselves in the reflect package.
@@ -1105,6 +1109,10 @@ func usemethod(n *ir.CallExpr) {
 		}
 	}
 
+	if isMethodsForwarder(ir.CurFunc) {
+		return
+	}
+
 	dot, ok := n.Fun.(*ir.SelectorExpr)
 	if !ok {
 		return
@@ -1118,6 +1126,10 @@ func usemethod(n *ir.CallExpr) {
 	//	reflect.Value.MethodByName - func(string) reflect.Value
 	methodName := dot.Sel.Name
 	t := dot.Selection.Type
+
+	if methodName == "Method" && isMethodsIteratorBody(ir.CurFunc) {
+		return
+	}
 
 	// Check the number of arguments and return values.
 	if t.NumParams() != 1 || (t.NumResults() != 1 && t.NumResults() != 2) {
@@ -1163,6 +1175,9 @@ func usemethod(n *ir.CallExpr) {
 
 	if ir.IsConst(targetName, constant.String) {
 		name := constant.StringVal(targetName.Val())
+		if name == "Methods" && !unrelatedMethodsLookup(n, dot) && !isMethodsForwarder(ir.CurFunc) {
+			ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+		}
 		ir.CurFunc.LSym.AddRel(base.Ctxt, obj.Reloc{
 			Type: objabi.R_USENAMEDMETHOD,
 			Sym:  staticdata.StringSymNoCommon(name),
