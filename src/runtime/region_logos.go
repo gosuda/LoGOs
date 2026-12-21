@@ -93,7 +93,11 @@ func logosRegionReleaseChunks(rec *logosRegion) {
 	rec.chunk = nil
 	for c != nil {
 		next := c.next
+		size := c.scanBase - c.scanCur
 		c.popScan(c.scanBase)
+		if size != 0 {
+			memclrNoHeapPointers(unsafe.Add(unsafe.Pointer(c), logosArenaChunkBytes-size), size)
+		}
 		if raceenabled && c.noscanCur > c.noscanBase {
 			racefree(unsafe.Pointer(c.noscanBase), c.noscanCur-c.noscanBase)
 		}
@@ -356,24 +360,7 @@ func logosRegionScan(gp *g, gcw *gcWork, state *stackScanState) int64 {
 
 func logosRegionPark(gp *g) {
 	for rec := gp.logosRegions; rec != nil; rec = rec.prev {
-		var prev *sideStackChunk
-		c := rec.chunk
-		for c != nil {
-			next := c.next
-			if c.empty() {
-				if prev == nil {
-					rec.chunk = next
-				} else {
-					prev.next = next
-				}
-				c.popScan(c.scanBase)
-				c.reset()
-				logosArenaRelease(c)
-			} else {
-				prev = c
-			}
-			c = next
-		}
+		rec.chunk = logosArenaPruneEmpty(rec.chunk)
 	}
 }
 

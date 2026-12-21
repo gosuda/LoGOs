@@ -1,0 +1,45 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+logos run .
+stdout '^3 7$'
+logos eject -o out
+cd out
+grep 'type index map\[string\]item' main.go
+grep 'type queue chan index' main.go
+go run .
+stdout '^3 7$'
+
+-- go.mod --
+module example.com/recheck
+
+go 1.27
+-- main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+)
+
+type record struct{ N int }
+
+func size[T any]() int {
+	const if comptime.IsStruct[T]() {
+		type item interface{ Value() int }
+		type index map[string]item
+		type queue chan index
+		return len(index{"one": nil}) + cap(make(queue, 2))
+	} else {
+		return 7
+	}
+}
+
+func main() {
+	const if false {
+		type unused interface{ Value() missing }
+		type index map[missing]unused
+		type queue chan missing
+	}
+	fmt.Println(size[record](), size[int]())
+}
