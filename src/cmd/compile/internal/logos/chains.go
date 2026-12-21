@@ -819,8 +819,51 @@ func (fl *fileLower) inspectLive(n syntax.Node, f func(syntax.Node) bool) {
 	})
 }
 
+func recordDiscardedAddresses(discarded map[*syntax.Operation]bool, lhs, rhs []syntax.Expr) {
+	if len(lhs) != len(rhs) {
+		return
+	}
+	for i, l := range lhs {
+		name, ok := syntax.Unparen(l).(*syntax.Name)
+		if !ok || name.Value != "_" {
+			continue
+		}
+		if addr, ok := syntax.Unparen(rhs[i]).(*syntax.Operation); ok && addr.Op == syntax.And && addr.Y == nil {
+			discarded[addr] = true
+		}
+	}
+}
+
+func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[types2.Object]*localWrites, observed map[*syntax.Operation]bool) {
+	fn, ok := fl.pkg.info.Uses[sel.Sel].(*types2.Func)
+	if !ok {
+		return
+	}
+	recv := fn.Type().(*types2.Signature).Recv()
+	if recv == nil {
+		return
+	}
+	if _, ptr := types2.Unalias(recv.Type()).(*types2.Pointer); !ptr {
+		if addr, ok := syntax.Unparen(sel.X).(*syntax.Operation); ok && addr.Op == syntax.And && addr.Y == nil {
+			observed[addr] = true
+		}
+		return
+	}
+	obj := fl.nameObject(sel.X)
+	if obj == nil {
+		return
+	}
+	if _, ptr := types2.Unalias(obj.Type()).(*types2.Pointer); ptr {
+		return
+	}
+	if w := fl.localWriteTarget(writes, sel.X); w != nil {
+		w.escaped = true
+	}
+}
+
 func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[types2.Object][]resultForm {
 	writes := make(map[types2.Object]*localWrites)
+	observed := make(map[*syntax.Operation]bool)
 	fl.inspectLive(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
@@ -828,7 +871,9 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 			if n.Op == 0 || n.Op == syntax.Def {
 				rhs = syntax.UnpackListExpr(n.Rhs)
 			}
-			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), rhs, paramObj)
+			lhs := syntax.UnpackListExpr(n.Lhs)
+			fl.recordWrites(writes, lhs, rhs, paramObj)
+			recordDiscardedAddresses(observed, lhs, rhs)
 		case *syntax.VarDecl:
 			rhs := syntax.UnpackListExpr(n.Values)
 			for i, name := range n.NameList {
@@ -843,16 +888,13 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 				}
 			}
 		case *syntax.Operation:
-			if n.Op == syntax.And && n.Y == nil {
-				if obj := fl.nameObject(n.X); obj != nil {
-					w := writes[obj]
-					if w == nil {
-						w = &localWrites{}
-						writes[obj] = w
-					}
+			if n.Op == syntax.And && n.Y == nil && !observed[n] {
+				if w := fl.localWriteTarget(writes, n.X); w != nil {
 					w.escaped = true
 				}
 			}
+		case *syntax.SelectorExpr:
+			fl.recordReceiverEscape(n, writes, observed)
 		case *syntax.RangeClause:
 			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), nil, paramObj)
 		}
@@ -861,7 +903,7 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 	locals := make(map[types2.Object][]resultForm)
 	proven := fl.guaranteedAtReturns(body)
 	for obj, w := range writes {
-		if !w.defined {
+		if !w.defined && (obj != paramObj || !w.escaped) {
 			continue
 		}
 		forms := w.forms
