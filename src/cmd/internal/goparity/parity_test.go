@@ -2236,22 +2236,8 @@ func (mb *mutBuild) corpus(t *testing.T, progs []string) {
 	if err := stageCorpus(mb.fork, mb.stage, forkCache(), progs); err != nil {
 		t.Fatalf("staging corpus: %v", err)
 	}
-	if mb.cfg.toml != "" {
-		if err := os.WriteFile(filepath.Join(mb.stage, "logos.toml"), []byte(mb.cfg.toml), 0o644); err != nil {
-			t.Fatalf("writing logos.toml: %v", err)
-		}
-	}
-	for _, s := range corpusFails(t) {
-		data, err := os.ReadFile(filepath.Join("testdata", "fail", s+".go"))
-		if err != nil {
-			t.Fatalf("reading fail corpus %s: %v", s, err)
-		}
-		if err := os.MkdirAll(filepath.Join(mb.stage, s), 0o777); err != nil {
-			t.Fatalf("creating fail stage %s: %v", s, err)
-		}
-		if err := os.WriteFile(filepath.Join(mb.stage, s, "main.go"), data, 0o644); err != nil {
-			t.Fatalf("writing fail stage %s: %v", s, err)
-		}
+	if err := stageFailCorpus(mb.stage, mb.cfg.toml, corpusFails(t)); err != nil {
+		t.Fatalf("staging the fail corpus: %v", err)
 	}
 	mb.env = appendEnv(baseEnv(forkCache(), mb.fork.goroot), mb.cfg.env...)
 	mb.args = slices.Clone(mb.cfg.args)
