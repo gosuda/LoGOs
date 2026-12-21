@@ -1,0 +1,177 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package list
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"cmd/go/internal/base"
+	"cmd/go/internal/load"
+	"cmd/go/internal/work"
+	"cmd/internal/logosowned"
+)
+
+var logosVariantDirs map[*load.Package]string
+var logosPrepared map[*load.Package][]logosLoweredFile
+
+func logosStageDir(p *load.Package, stage string) string {
+	if dir := logosVariantDirs[p]; dir != "" {
+		return dir
+	}
+	path, _, _ := strings.Cut(p.ImportPath, " [")
+	return filepath.Join(stage, filepath.FromSlash(path))
+}
+
+func logosSeparateStages(pkgs []*load.Package) {
+	if logosStage == "" || !*listExport {
+		return
+	}
+	logosVariantDirs = make(map[*load.Package]string)
+	for _, p := range load.PackageList(pkgs) {
+		if !p.Internal.LogosEject || p.Desc() == p.ImportPath {
+			continue
+		}
+		dir := filepath.Join(logosStage, filepath.FromSlash(p.Desc()))
+		flags := slices.Clone(p.Internal.Gcflags)
+		for i, flag := range flags {
+			if strings.HasPrefix(flag, "-logos.eject=") {
+				flags[i] = "-logos.eject=" + dir
+				logosVariantDirs[p] = dir
+			}
+		}
+		p.Internal.Gcflags = flags
+	}
+}
+
+func logosCollectRequests(p *load.Package) error {
+	path := filepath.Join(logosStageDir(p, logosStage), logosowned.FileName)
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("reading logos-owned helpers %s: %w", path, err)
+	}
+	reqs, err := logosowned.Decode(data)
+	if err != nil {
+		return fmt.Errorf("decoding logos-owned helpers %s: %w", path, err)
+	}
+	if len(reqs) == 0 {
+		return nil
+	}
+	owners := make(map[string]*load.Package)
+	for _, dep := range load.PackageList([]*load.Package{p}) {
+		owners[dep.ImportPath] = dep
+	}
+	for _, req := range reqs {
+		owner := owners[req.Owner]
+		if owner == nil || owner.Name != req.Package {
+			return fmt.Errorf("%s: no owner for logos-owned helper %s in %s", p.Desc(), req.ID, req.Owner)
+		}
+		logosOwnedReqs[owner] = append(logosOwnedReqs[owner], req)
+	}
+	return nil
+}
+
+func logosExportError(p *load.Package, err error) {
+	if !*listE {
+		base.Fatalf("logos list: %v", err)
+	}
+	p.Error = &load.PackageError{Err: err}
+	p.Incomplete = true
+	p.CompiledGoFiles = nil
+	p.Export, p.BuildID = "", ""
+}
+
+func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Package) {
+	if logosStage == "" || !*listExport {
+		return
+	}
+	logosPrepared = make(map[*load.Package][]logosLoweredFile)
+	logosOwnedReqs = make(map[*load.Package][]logosowned.Request)
+	graph := load.PackageList(pkgs)
+	for _, p := range graph {
+		if logosPublishLowered(p) {
+			if err := logosCollectRequests(p); err != nil {
+				logosExportError(p, err)
+			}
+		}
+	}
+	if logosImplicitExport {
+		graph = pkgs
+	}
+	var owners []*load.Package
+	rebuilt := make(map[*load.Package]*load.Package)
+	for _, p := range graph {
+		if p.Incomplete || p.Error != nil {
+			continue
+		}
+		publish := logosPublishLowered(p)
+		original := p.CompiledGoFiles
+		if publish {
+			if _, ok := logosPrepared[p]; ok {
+				continue
+			}
+			p.CompiledGoFiles = slices.Clone(original)
+			files, err := logosFiles(p, logosStage)
+			logosPrepared[p] = files
+			if err != nil {
+				logosExportError(p, err)
+				continue
+			}
+		}
+		if logosImplicitExport {
+			continue
+		}
+		var imports []*load.Package
+		for i, dep := range p.Internal.Imports {
+			if replacement := rebuilt[dep]; replacement != nil {
+				if imports == nil {
+					imports = slices.Clone(p.Internal.Imports)
+				}
+				imports[i] = replacement
+			}
+		}
+		if imports == nil && len(p.CompiledGoFiles) == len(original) {
+			continue
+		}
+		owner := *p
+		owner.Export, owner.BuildID = "", ""
+		if imports != nil {
+			owner.Internal.Imports = imports
+		}
+		if publish {
+			owner.Internal.LogosEject = false
+			owner.Internal.Gcflags = slices.DeleteFunc(slices.Clone(p.Internal.Gcflags), func(flag string) bool {
+				return strings.HasPrefix(flag, "-logos.eject=") || strings.HasPrefix(flag, "-logos.eject_importpath=")
+			})
+			owner.GoFiles = logosExportGoFiles(p, original)
+		}
+		owners = append(owners, &owner)
+		rebuilt[p] = &owner
+	}
+	if len(owners) == 0 {
+		return
+	}
+	if err := b.BuildLogosExports(ctx, owners); err != nil {
+		base.Fatal(err)
+	}
+	for p, owner := range rebuilt {
+		if owner.Error != nil {
+			logosExportError(p, owner.Error)
+		} else if owner.Export == "" {
+			logosExportError(p, fmt.Errorf("%s: missing lowered export data", p.Desc()))
+		} else {
+			p.Export, p.BuildID = owner.Export, owner.BuildID
+		}
+	}
+}

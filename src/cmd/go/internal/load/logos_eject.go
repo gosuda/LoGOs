@@ -45,6 +45,11 @@ func logosEjectGcflags(p *Package) []string {
 		return nil
 	}
 	p.Internal.LogosEject = true
+	// Eject collects external test sources under the owner's import path.
+	// Compiled listings instead look up the external package separately.
+	if logosEjectVerify && p.ForTest != "" && p.ImportPath == p.ForTest+"_test" {
+		return logosEmissionFlags(p.ForTest)
+	}
 	return logosEmissionFlags(p.ImportPath)
 }
 

@@ -89,14 +89,13 @@ func logosListPackage(p *load.Package) any {
 		return &p.PackagePublic
 	}
 	out := &logosPackage{PackagePublic: &p.PackagePublic}
-	files, err := logosFiles(p, logosStage)
-	if err != nil {
-		if !*listE {
-			base.Fatalf("logos list: %v", err)
+	files, prepared := logosPrepared[p]
+	var err error
+	if !prepared {
+		files, err = logosFiles(p, logosStage)
+		if err != nil {
+			logosExportError(p, err)
 		}
-		p.Error = &load.PackageError{Err: err}
-		p.Incomplete = true
-		p.CompiledGoFiles = nil
 	}
 	if !p.Standard {
 		out.LogosFiles = files
@@ -127,15 +126,8 @@ func logosFillCompiled(pkgs []*load.Package) {
 		return
 	}
 	exportsOf = make(map[string]string, len(pkgs))
-	logosStagePkgs = nil
-	seen := make(map[string]bool, len(pkgs))
 	for _, q := range pkgs {
 		exportsOf[q.ImportPath] = q.Export
-		importPath, _, _ := strings.Cut(q.ImportPath, " [")
-		if !seen[importPath] {
-			seen[importPath] = true
-			logosStagePkgs = append(logosStagePkgs, importPath)
-		}
 	}
 	overlayReplaces = nil
 	if data, err := os.ReadFile(fsys.OverlayFile); err == nil {
@@ -150,13 +142,10 @@ func logosFillCompiled(pkgs []*load.Package) {
 
 var exportsOf map[string]string
 
-var logosStagePkgs []string
-
 var overlayReplaces map[string]string
 
 func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
-	importPath, _, _ := strings.Cut(p.ImportPath, " [")
-	dir := filepath.Join(stage, filepath.FromSlash(importPath))
+	dir := logosStageDir(p, stage)
 	names := p.GoFiles
 	publish := logosPublishLowered(p)
 	if publish {
@@ -212,64 +201,37 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 		}
 	}
 	if publish && p.CompiledGoFiles != nil {
-		if err := logosAppendHelpers(p, stage, importPath, dir, represented); err != nil {
+		if err := logosAppendHelpers(p, dir, represented); err != nil {
 			return nil, err
 		}
 	}
 	return out, nil
 }
 
-var logosOwnedReqs []logosowned.Request
-
-var logosOwnedGathered bool
-
-var logosOwnedGatherErr error
-
-func logosGatherOwnedHelpers(stage string) ([]logosowned.Request, error) {
-	if logosOwnedGathered {
-		return logosOwnedReqs, logosOwnedGatherErr
+func logosExportGoFiles(p *load.Package, original []string) []string {
+	if len(p.CgoFiles) == 0 {
+		return slices.Clone(p.CompiledGoFiles)
 	}
-	logosOwnedGathered = true
-	seenPaths := make(map[string]bool)
-	seen := make(map[string]bool)
-	for _, importPath := range logosStagePkgs {
-		path := filepath.Join(stage, filepath.FromSlash(importPath), logosowned.FileName)
-		if seenPaths[path] {
+	files := slices.Clone(p.GoFiles)
+	for i, name := range files {
+		if !logosfile.Is(name) {
 			continue
 		}
-		seenPaths[path] = true
-		data, err := os.ReadFile(path)
-		if err != nil {
-			if errors.Is(err, fs.ErrNotExist) {
-				continue
+		base := logosEjectedName(filepath.Base(name))
+		staged := logosStagedName(p, name)
+		for j, input := range original {
+			if logosEjectedName(filepath.Base(input)) == base || logosStagedName(p, input) == staged {
+				files[i] = p.CompiledGoFiles[j]
+				break
 			}
-			logosOwnedReqs = nil
-			logosOwnedGatherErr = fmt.Errorf("reading logos-owned helpers %s: %w", path, err)
-			return logosOwnedReqs, logosOwnedGatherErr
-		}
-		reqs, err := logosowned.Decode(data)
-		if err != nil {
-			logosOwnedReqs = nil
-			logosOwnedGatherErr = fmt.Errorf("decoding logos-owned helpers %s: %w", path, err)
-			return logosOwnedReqs, logosOwnedGatherErr
-		}
-		for _, req := range reqs {
-			key := req.Owner + "\x00" + req.Package + "\x00" + req.ID
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			logosOwnedReqs = append(logosOwnedReqs, req)
 		}
 	}
-	return logosOwnedReqs, logosOwnedGatherErr
+	return append(files, p.CompiledGoFiles[len(original):]...)
 }
 
-func logosAppendHelpers(p *load.Package, stage, importPath, dir string, represented map[string]bool) error {
-	reqs, err := logosGatherOwnedHelpers(stage)
-	if err != nil {
-		return err
-	}
+var logosOwnedReqs map[*load.Package][]logosowned.Request
+
+func logosAppendHelpers(p *load.Package, dir string, represented map[string]bool) error {
 	seen := make(map[string]bool, len(p.CompiledGoFiles))
 	for _, existing := range p.CompiledGoFiles {
 		seen[existing] = true
@@ -309,8 +271,8 @@ func logosAppendHelpers(p *load.Package, stage, importPath, dir string, represen
 		p.CompiledGoFiles = append(p.CompiledGoFiles, persisted)
 	}
 	seenIDs := make(map[string]bool)
-	for _, req := range reqs {
-		if req.Owner != importPath || req.Package != p.Name || seenIDs[req.ID] {
+	for _, req := range logosOwnedReqs[p] {
+		if seenIDs[req.ID] {
 			continue
 		}
 		seenIDs[req.ID] = true

@@ -763,6 +763,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		if cfg.BuildCover {
 			load.PrepareForCoverageBuild(moduleLoader, pkgs)
 		}
+		logosSeparateStages(pkgs)
 		a := &work.Action{}
 		// TODO: Use pkgsFilter?
 		for _, p := range pkgs {
@@ -771,6 +772,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 			}
 		}
 		b.Do(ctx, a)
+		logosPrepareExports(ctx, b, pkgs)
 	}
 
 	for _, p := range pkgs {

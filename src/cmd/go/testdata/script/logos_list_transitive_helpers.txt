@@ -1,0 +1,157 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env CGO_ENABLED=0
+go build -o $WORK/collect$GOEXE collect.go
+
+env GOOS=android
+env GOARCH=arm64
+env GOARM64=v8.2,lse
+env GOCACHE=$WORK/android-cache
+cd mobile
+
+# Both lib and middle own helpers. Compile only after list has exited, and
+# never substitute a locally compiled object for a published archive.
+logos list -export -deps -compiled -json ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+stdout 'lib\.Probe_logosct_'
+stdout 'middle\.Convert_logosct_'
+go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
+go tool compile -p consumer -importcfg importcfg -o consumer.o ../consumer.go
+
+# A warm listing must independently publish the entire chain again.
+logos list -export -deps -compiled -json ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+stdout 'lib\.Probe_logosct_'
+stdout 'middle\.Convert_logosct_'
+go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
+go tool compile -p consumer -importcfg importcfg -o consumer.o ../consumer.go
+
+-- mobile/go.mod --
+module example.com/mobile
+
+go 1.27
+-- mobile/logos.toml --
+[build]
+cgo = "forbid"
+-- mobile/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+type Value int
+
+func Probe[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + 41
+}
+-- mobile/middle/middle.lgo --
+package middle
+
+import (
+	"comptime"
+	"example.com/mobile/lib"
+)
+
+type Result struct { Value lib.Value }
+
+func Lookup(key int) Result { return Result{Value: lib.Value(lib.Probe[int](key))} }
+
+func Convert[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + 1
+}
+-- mobile/sdk/sdk.lgo --
+package sdk
+
+import "example.com/mobile/middle"
+
+func Answer(key int) middle.Result { return middle.Lookup(middle.Convert[int](key)) }
+-- consumer.go --
+package consumer
+
+import (
+	"example.com/mobile/lib"
+	"example.com/mobile/middle"
+	"example.com/mobile/sdk"
+)
+
+var _ func(int) middle.Result = sdk.Answer
+var _ lib.Value = sdk.Answer(0).Value
+-- collect.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"strings"
+)
+
+func main() {
+	f, err := os.Open("listing")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	var cfg strings.Builder
+	seen := make(map[string]bool)
+	for dec.More() {
+		var p struct {
+			ImportPath, Export string
+			CompiledGoFiles    []string
+			Incomplete         bool
+			Error              *struct{ Err string }
+			DepsErrors         []struct{ Err string }
+		}
+		if err := dec.Decode(&p); err != nil {
+			log.Fatal(err)
+		}
+		if p.Incomplete || p.Error != nil || len(p.DepsErrors) != 0 {
+			log.Fatalf("%s: incomplete=%v error=%v deps=%v", p.ImportPath, p.Incomplete, p.Error, p.DepsErrors)
+		}
+		if p.Export != "" {
+			fmt.Fprintf(&cfg, "packagefile %s=%s\n", p.ImportPath, p.Export)
+		}
+		name, local := strings.CutPrefix(p.ImportPath, "example.com/mobile/")
+		if !local {
+			continue
+		}
+		if seen[name] || p.Export == "" || len(p.CompiledGoFiles) == 0 {
+			log.Fatalf("invalid or duplicate package: %+v", p)
+		}
+		seen[name] = true
+		var args strings.Builder
+		for _, path := range p.CompiledGoFiles {
+			src, err := os.ReadFile(path)
+			if err != nil {
+				log.Fatal(err)
+			}
+			fmt.Printf("%s\n", src)
+			fmt.Fprintf(&args, "%q\n", path)
+		}
+		if err := os.WriteFile(name+".args", []byte(args.String()), 0600); err != nil {
+			log.Fatal(err)
+		}
+	}
+	for _, name := range []string{"lib", "middle", "sdk"} {
+		if !seen[name] {
+			log.Fatalf("missing package %s", name)
+		}
+	}
+	if err := os.WriteFile("importcfg", []byte(cfg.String()), 0600); err != nil {
+		log.Fatal(err)
+	}
+}
