@@ -194,7 +194,6 @@ type scanState struct {
 	order    []string
 	tasks    []planTask
 	snapshot *moduleSnapshot
-	moddir   string
 }
 
 func scanModule(ctx context.Context, moddir string) *scanState {
@@ -244,7 +243,7 @@ func scanModule(ctx context.Context, moddir string) *scanState {
 			base.Fatalf("logos next: %v", err)
 		}
 	}
-	state := &scanState{files: map[string]*fileWork{}, snapshot: snapshot, moddir: moddir}
+	state := &scanState{files: map[string]*fileWork{}, snapshot: snapshot}
 	buildNextRoots(moduleLoader, ctx, roots)
 	buildNextTests(moduleLoader, ctx, opts, roots)
 	state.readSidecar(sidecar, moddir)
@@ -422,9 +421,8 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 		}
 		checkSpans(rel, w.data, w.edits)
 		s.files[rel] = w
-		s.order = append(s.order, rel)
 	}
-	slices.Sort(s.order)
+	s.order = slices.Sorted(maps.Values(known))
 	s.checkRenameOrder()
 	s.assignTasks()
 }
@@ -601,6 +599,15 @@ func (s *scanState) assignTasks() {
 	n := 0
 	for _, rel := range s.order {
 		w := s.files[rel]
+		if w == nil {
+			w = &fileWork{tasks: []wireTask{{
+				Category:    "ai-patch",
+				Rule:        "unchecked-file",
+				StartLine:   1,
+				EndLine:     1,
+				Instruction: "This file was not checked in the active Go build. Review its build constraints and convert it to .lgo by hand.",
+			}}}
+		}
 		slices.SortFunc(w.tasks, func(a, b wireTask) int {
 			return cmp.Or(
 				cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.EndLine, b.EndLine),
@@ -630,18 +637,8 @@ func (s *scanState) assignTasks() {
 }
 
 func (s *scanState) checkRenameOrder() {
-	var all []string
-	if s.snapshot != nil {
-		for rel := range s.snapshot.sources {
-			all = append(all, rel)
-		}
-	} else {
-		for _, rel := range walkGoFiles(s.moddir) {
-			all = append(all, rel)
-		}
-	}
 	dirs := make(map[string][]string)
-	for _, rel := range all {
+	for _, rel := range s.order {
 		dir := filepath.Dir(rel)
 		dirs[dir] = append(dirs[dir], rel)
 	}
@@ -892,7 +889,7 @@ func (s *scanState) printDiff() {
 	shown := false
 	for _, rel := range s.order {
 		w := s.files[rel]
-		if len(w.edits) == 0 {
+		if w == nil || len(w.edits) == 0 {
 			continue
 		}
 		shown = true

@@ -27,6 +27,11 @@ cmp skipped.go ../extra/skipped.go
 ! exists a.lgo
 ! exists skipped.lgo
 ! exists next_tasks.json
+logos next --ai-patch
+grep 'skipped\.lgo' next_tasks.json
+cmp skipped.go ../extra/skipped.go
+! exists skipped.lgo
+rm next_tasks.json
 rm skipped.go
 
 # A local replacement is staged from its saved bytes: --fix proves the
