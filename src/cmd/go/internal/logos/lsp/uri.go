@@ -24,6 +24,9 @@ func uriPath(uri string) (string, error) {
 	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
 		return "", fmt.Errorf("%q is not a local file URI", uri)
 	}
+	if u.User != nil || !strings.HasPrefix(u.Path, "/") || strings.ContainsAny(uri, "?#") || strings.ContainsAny(u.Path, "\\\x00") || strings.Contains(strings.ToLower(u.RawPath), "%2f") {
+		return "", fmt.Errorf("%q is not an unambiguous file URI", uri)
+	}
 	p := u.Path
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 		p = p[1:]
