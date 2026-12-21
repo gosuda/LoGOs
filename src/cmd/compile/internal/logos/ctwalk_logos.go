@@ -776,7 +776,10 @@ func (w ctWalker) expr(e syntax.Expr) (syntax.Expr, []syntax.Stmt) {
 		}
 		return n, pre
 	case *syntax.TryExpr:
-		return n, w.expressions(&n.X)
+		original := syntax.Unparen(n.X)
+		pre := w.expressions(&n.X)
+		n.X = w.ctPlatformOperand(original, n.X)
+		return n, pre
 	case *syntax.IndexExpr:
 		return n, w.expressions(&n.X, &n.Index)
 	case *syntax.SliceExpr:

@@ -102,10 +102,6 @@ func TestPlatformSpanEnclosesOperand(t *testing.T) {
 	}
 }
 
-// platformCommaOkSource assigns one map lookup to two destinations. The
-// lookup stays a two-result form: wrapping it in the single-result
-// MustNonNil call would not compile. A single-destination store of a
-// platform field still checks.
 const platformCommaOkSource = `package main
 
 type Holder struct {
@@ -140,9 +136,6 @@ func f() {
 }
 `
 
-// TestPlatformCommaOkKeepsTwoResults lowers a comma-ok assignment of a
-// platform map element and asserts the lookup is left intact while the
-// single-destination field store still checks.
 func TestPlatformCommaOkKeepsTwoResults(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "platform_commaok.lgo")
 	if err := os.WriteFile(path, []byte(platformCommaOkSource), 0666); err != nil {
@@ -183,55 +176,30 @@ func TestPlatformCommaOkKeepsTwoResults(t *testing.T) {
 		t.Fatalf("ApplyEdits: %v", err)
 	}
 	reparseLowered(t, "platform_commaok.lgo", out)
-	// A reparse alone cannot show the comma-ok assignment stayed
-	// two-valued, so inspect the native tree as well: a multi-destination
-	// assignment keeps its bare lookup, while the single-destination store
-	// of the other field is a MustNonNil call.
-	isMustNonNil := func(e syntax.Expr) bool {
-		call, ok := syntax.Unparen(e).(*syntax.CallExpr)
-		if !ok {
-			return false
-		}
-		sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
-		return ok && sel.Sel.Value == "MustNonNil"
-	}
-	sawCommaOk := false
-	sawWrappedSingle := false
+	var lookup, checked bool
 	syntax.Inspect(f, func(n syntax.Node) bool {
-		as, ok := n.(*syntax.AssignStmt)
-		if !ok {
-			return true
-		}
-		if lhs, ok := as.Lhs.(*syntax.ListExpr); ok && len(lhs.ElemList) == 2 {
-			// Only the exact lookup shape counts: generated code
-			// holds other two-destination assignments, and a later
-			// two-destination assignment over plain names must not
-			// satisfy this check if the lookup is dropped.
-			a, aok := lhs.ElemList[0].(*syntax.Name)
-			b, bok := lhs.ElemList[1].(*syntax.Name)
-			if aok && bok && a.Value == "v" && b.Value == "ok" {
-				if _, isIdx := syntax.Unparen(as.Rhs).(*syntax.IndexExpr); isIdx {
-					sawCommaOk = true
-				} else {
-					t.Errorf("native tree lost the v, ok = p.m[0] shape")
-				}
+		switch n := n.(type) {
+		case *syntax.AssignStmt:
+			if _, ok := syntax.Unparen(n.Rhs).(*syntax.IndexExpr); ok && len(syntax.UnpackListExpr(n.Lhs)) == 2 {
+				lookup = true
 			}
-			return true
-		}
-		if isMustNonNil(as.Rhs) {
-			sawWrappedSingle = true
+		case *syntax.ReturnStmt:
+			if n.Results == nil {
+				return true
+			}
+			values := syntax.UnpackListExpr(n.Results)
+			if len(values) == 2 && strings.Contains(renderExpr(values[0]), "MustNonNil(") {
+				checked = true
+			}
 		}
 		return true
 	})
-	if !sawCommaOk {
-		t.Errorf("native tree lost the comma-ok assignment")
-	}
-	if !sawWrappedSingle {
-		t.Errorf("native tree misses the wrapped single-destination store")
+	if !lookup || !checked {
+		t.Errorf("native tree must bind both lookup results and check the pointer before returning them")
 	}
 	text := string(out)
-	if strings.Contains(text, "ok = _logos_rt.MustNonNil") {
-		t.Errorf("lowered text wraps the comma-ok lookup:\n%s", text)
+	if strings.Count(text, "p.m[0]") != 1 || !strings.Contains(text, ":= p.m[0]; return _logos_rt.MustNonNil(") {
+		t.Errorf("eject must check the value of a single comma-ok lookup:\\n%s", text)
 	}
 	if !strings.Contains(text, "_logos_rt.MustNonNil(p.q") {
 		t.Errorf("lowered text misses the single-destination check:\n%s", text)

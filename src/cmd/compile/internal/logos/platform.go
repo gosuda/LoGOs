@@ -5,9 +5,13 @@
 package logos
 
 import (
+	"fmt"
 	"slices"
+	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
 )
 
 // This file lowers M3-S5 platform-pointer stores (SPEC T-202): every
@@ -57,26 +61,13 @@ func (fl *fileLower) lowerPlatform() {
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
-			// A single value feeding several destinations is the
-			// comma-ok shape: wrapping it in the single-result
-			// MustNonNil call would not compile, so the lookup
-			// stays as is. Positions nested inside still lower.
-			if l, ok := n.Lhs.(*syntax.ListExpr); ok && len(l.ElemList) > 1 {
-				if _, ok := n.Rhs.(*syntax.ListExpr); !ok {
-					break
-				}
-			}
 			collectSingle(n.Rhs, func(e syntax.Expr) { n.Rhs = e })
 		case *syntax.VarDecl:
-			if n.Values != nil {
-				// Same comma-ok shape as above: `var v, ok = m[k]`
-				// keeps the two-result lookup.
-				if len(n.NameList) > 1 {
-					if _, ok := n.Values.(*syntax.ListExpr); !ok {
-						break
-					}
-				}
-				collectSingle(n.Values, func(e syntax.Expr) { n.Values = e })
+			collectSingle(n.Values, func(e syntax.Expr) { n.Values = e })
+		case *syntax.TryExpr:
+			call := syntax.Unparen(n.X)
+			if _, ok := checks[call]; ok {
+				jobs = append(jobs, platformJob{expr: call, span: span{start: fl.exprStart(n.X), end: fl.off(n.Pos())}, set: func(e syntax.Expr) { n.X = e }})
 			}
 		case *syntax.CallExpr:
 			collectList(n.ArgList, func(i int, e syntax.Expr) { n.ArgList[i] = e })
@@ -104,9 +95,13 @@ func (fl *fileLower) lowerPlatform() {
 		return a.span.start - b.span.start
 	})
 	for _, j := range jobs {
-		inner := fl.lazyText(j.span)
 		pos := j.expr.Pos()
 		site := fl.newSite(pos, pos.Line())
+		if tuple, ok := fl.pkg.info.TypeOf(j.expr).(*types2.Tuple); ok {
+			fl.wrapPlatformTuple(j, tuple, checks[j.expr], site)
+			continue
+		}
+		inner := fl.lazyText(j.span)
 		name := staticTypeNameLit(fl.pkg.info.TypeOf(j.expr))
 		wrapped := callOf(pos, rtSel(pos, "MustNonNil"), []syntax.Expr{
 			j.expr,
@@ -120,10 +115,57 @@ func (fl *fileLower) lowerPlatform() {
 	}
 }
 
+func (fl *fileLower) wrapPlatformTuple(j platformJob, tuple *types2.Tuple, check types2.LogosCheck, site string) {
+	pos := j.expr.Pos()
+	n := tuple.Len()
+	results := make([]*syntax.Field, n)
+	types := make([]string, n)
+	names := make([]string, n)
+	lhs := make([]syntax.Expr, n)
+	values := make([]syntax.Expr, n)
+	returns := make([]string, n)
+	for i := range n {
+		typ := types2.Default(tuple.At(i).Type())
+		native, text, ok := fl.spellLoweredBoth(typ, pos)
+		if !ok {
+			base.Errorf("%s: logos: cannot name result type %s for non-nil store", pos.String(), typ)
+			return
+		}
+		results[i] = at(&syntax.Field{Type: native}, pos)
+		types[i] = text
+		name := fmt.Sprintf("_logos_platform%d", i)
+		names[i] = name
+		lhs[i] = nameOf(pos, name)
+		values[i] = nameOf(pos, name)
+		returns[i] = name
+		if target := platformResult(check, i); target != nil {
+			label := staticTypeNameLit(target)
+			values[i] = callOf(pos, rtSel(pos, "MustNonNil"), []syntax.Expr{
+				values[i],
+				litOf(pos, label, syntax.StringLit),
+				addrOf(pos, nameOf(pos, site)),
+			})
+			returns[i] = rtAlias + ".MustNonNil(" + name + ", " + label + ", &" + site + ")"
+		}
+	}
+	out := platformTupleCall(j.expr, results, lhs, values)
+	j.set(out)
+	fl.wrapSpan[out] = j.span
+	fl.carryType(out, j.expr)
+	fl.addT(j.span.start, j.span.end, cat(
+		gen("func() ("+strings.Join(types, ", ")+") { "+strings.Join(names, ", ")+" := "),
+		fl.lazyText(j.span),
+		gen("; return "+strings.Join(returns, ", ")+" }()")))
+}
+
 func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
 	fl := w.fl
-	if _, checked := fl.pkg.info.LogosChecks[original]; !checked {
+	check, checked := fl.pkg.info.LogosChecks[original]
+	if !checked {
 		return lowered
+	}
+	if tuple, ok := fl.pkg.info.TypeOf(original).(*types2.Tuple); ok {
+		return w.ctPlatformTuple(original.Pos(), lowered, tuple, check)
 	}
 	pos := original.Pos()
 	return callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "MustNonNil"), []syntax.Expr{
@@ -131,6 +173,42 @@ func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
 		litOf(pos, staticTypeNameLit(fl.pkg.info.TypeOf(original)), syntax.StringLit),
 		addrOf(pos, fl.ctTrySite(pos)),
 	})
+}
+
+func (w ctWalker) ctPlatformTuple(pos syntax.Pos, lowered syntax.Expr, tuple *types2.Tuple, check types2.LogosCheck) syntax.Expr {
+	fl := w.fl
+	n := tuple.Len()
+	results := make([]*syntax.Field, n)
+	lhs := make([]syntax.Expr, n)
+	values := make([]syntax.Expr, n)
+	for i := range n {
+		typ := types2.Default(tuple.At(i).Type())
+		results[i] = at(&syntax.Field{Type: fl.ctTypeExpr(pos, typ)}, pos)
+		name := w.nextArg()
+		lhs[i] = nameOf(pos, name)
+		values[i] = nameOf(pos, name)
+		if target := platformResult(check, i); target != nil {
+			values[i] = callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "MustNonNil"), []syntax.Expr{values[i], litOf(pos, staticTypeNameLit(target), syntax.StringLit), addrOf(pos, fl.ctTrySite(pos))})
+		}
+	}
+	return platformTupleCall(lowered, results, lhs, values)
+}
+
+func platformTupleCall(expr syntax.Expr, results []*syntax.Field, lhs, values []syntax.Expr) syntax.Expr {
+	pos := expr.Pos()
+	sig := at(&syntax.FuncType{ResultList: results}, pos)
+	body := blockOf(pos, []syntax.Stmt{
+		defineOf(pos, lhs, []syntax.Expr{expr}),
+		returnOf(pos, values),
+	})
+	return callOf(pos, at(&syntax.FuncLit{Type: sig, Body: body}, pos), nil)
+}
+
+func platformResult(check types2.LogosCheck, i int) types2.Type {
+	if i == 0 && check.Target != nil {
+		return check.Target
+	}
+	return check.Results[i]
 }
 
 // platformSpan resolves the exact source span of a recorded expression.

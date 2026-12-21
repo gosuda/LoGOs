@@ -332,7 +332,8 @@ func (check *Checker) logosNilToNonNil(x *operand, T Type, slot assignmentSlot) 
 // non-nil Target. The lowering wraps the key in
 // _logos_rt.MustNonNil(expr, "<type>", &site).
 type LogosCheck struct {
-	Target Type
+	Target  Type
+	Results map[int]Type
 }
 
 // logosIsCgoName reports whether name is a cgo-generated declaration
@@ -854,6 +855,13 @@ func (check *Checker) logosExprDerived(e syntax.Expr) bool {
 		return check.logosExprDerived(e.X)
 	case *syntax.AssertExpr:
 		return check.logosExprDerived(e.X)
+	case *syntax.SwitchExpr:
+		for _, arm := range e.Arms {
+			if check.logosExprDerived(arm.Body) {
+				return true
+			}
+		}
+		return false
 	case *syntax.KeyValueExpr:
 		return check.logosExprDerived(e.Value)
 	case *syntax.CallExpr:
@@ -952,6 +960,12 @@ func (check *Checker) logosExprIsPlatform(e syntax.Expr) bool {
 		}
 	}
 	switch e := syntax.Unparen(e).(type) {
+	case *syntax.SwitchExpr:
+		for _, arm := range e.Arms {
+			if check.logosExprIsPlatform(arm.Body) {
+				return true
+			}
+		}
 	case *syntax.SelectorExpr:
 		return check.logosExprIsPlatform(e.X)
 	case *syntax.IndexExpr:
@@ -1028,15 +1042,18 @@ func (check *Checker) logosMarkTupleDummies(e syntax.Expr, list []*operand) {
 		}
 		if isGo {
 			check.logosMarkDerivedExpr(item.expr)
+		} else if check.logosCallResultIsTParam(call, i) && check.logosIsNonNilPointer(item.typ()) {
+			check.logosMarkPlatformExpr(item.expr)
+		} else {
 			continue
 		}
-		// Only a result that is itself a type parameter can
-		// substitute to a nilable pointer; a concrete pointer or a
-		// declared *T keeps its non-nil contract. Marked platform,
-		// not derived: the value is not Go memory.
-		if check.logosCallResultIsTParam(call, i) && check.logosIsNonNilPointer(item.typ()) {
-			check.logosMarkPlatformExpr(item.expr)
+		if !check.logosIsNonNilPointer(item.typ()) {
+			continue
 		}
+		if check.logosTupleSources == nil {
+			check.logosTupleSources = make(map[syntax.Expr]logosTupleSource)
+		}
+		check.logosTupleSources[item.expr] = logosTupleSource{e, i}
 	}
 }
 
@@ -1182,52 +1199,9 @@ func (check *Checker) logosInGoCall() bool {
 	return false
 }
 
-// logosIsSharedTupleCall reports whether x is one element decomposed
-// from a multi-valued call sharing the call node: such operands have
-// no syntax of their own and cannot be wrapped.
-func (check *Checker) logosIsSharedTupleCall(x *operand) bool {
-	if x == nil || x.expr == nil {
-		return false
-	}
-	e := syntax.Unparen(x.expr)
-	if _, ok := e.(*syntax.CallExpr); !ok {
-		return false
-	}
-	if check.Info != nil {
-		if t := check.Info.TypeOf(x.expr); t != nil {
-			if tup, ok := t.(*Tuple); ok && tup.Len() > 1 {
-				return true
-			}
-		}
-	}
-	if call, ok := e.(*syntax.CallExpr); ok {
-		if fn := check.logosFuncOfExpr(call.Fun); fn != nil && fn.typ != nil {
-			if sig, ok := fn.typ.(*Signature); ok && sig.results != nil && sig.results.Len() > 1 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// logosContainsNoWrap reports whether e holds a node the MustNonNil
-// lowering cannot enclose: TryExpr (statement lowering owns it),
-// SwitchExpr and AssertedStruct (union lowering owns them), and
-// FuncLit (later passes splice inside it). Such stores stay holes.
-func (check *Checker) logosContainsNoWrap(e syntax.Expr) bool {
-	found := false
-	syntax.Inspect(e, func(n syntax.Node) bool {
-		if found {
-			return false
-		}
-		switch n.(type) {
-		case *syntax.TryExpr, *syntax.SwitchExpr, *syntax.AssertedStruct, *syntax.FuncLit:
-			found = true
-			return false
-		}
-		return true
-	})
-	return found
+type logosTupleSource struct {
+	expr  syntax.Expr
+	index int
 }
 
 // logosRecordCheck records one MustNonNil site, idempotently.
@@ -1237,6 +1211,15 @@ func (check *Checker) logosRecordCheck(e syntax.Expr, T Type) {
 	}
 	if check.Info.LogosChecks == nil {
 		check.Info.LogosChecks = make(map[syntax.Expr]LogosCheck)
+	}
+	if src, ok := check.logosTupleSources[e]; ok {
+		rec := check.Info.LogosChecks[src.expr]
+		if rec.Results == nil {
+			rec.Results = make(map[int]Type)
+			check.Info.LogosChecks[src.expr] = rec
+		}
+		rec.Results[src.index] = T
+		return
 	}
 	if _, ok := check.Info.LogosChecks[e]; ok {
 		return
@@ -1275,12 +1258,6 @@ func (check *Checker) logosPlatformStore(x *operand, T Type) {
 		return
 	}
 	if check.logosGenericArg(T) {
-		return
-	}
-	if check.logosContainsNoWrap(x.expr) {
-		return
-	}
-	if check.logosIsSharedTupleCall(x) {
 		return
 	}
 	check.logosRecordCheck(x.expr, T)
