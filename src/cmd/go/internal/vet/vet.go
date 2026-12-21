@@ -20,7 +20,6 @@ import (
 	"sync"
 
 	"cmd/go/internal/base"
-	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/modload"
@@ -237,27 +236,10 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 	if len(pkgs) == 0 {
 		base.Fatalf("no packages to %s", cmd.Name())
 	}
-	vetLogos := cfg.Logos
-	firstProduction := -1
-	// Vet stops on a production error. Fix schedules production packages
-	// alongside independent targets after filtering out ineligible packages.
-	fixLogos := vetLogos && cmd.Name() == "fix"
-	if vetLogos && !fixLogos {
-		firstProduction = slices.IndexFunc(pkgs, isLogosProductionPackage)
+	b, schedule := prepareLogosVet(ctx, moduleLoader, cmd, pkgs)
+	if b == nil {
+		return
 	}
-	var buildCache cache.Cache
-	if firstProduction >= 0 {
-		buildCache = cache.Default()
-		compileLogosProduction(ctx, moduleLoader, pkgs[firstProduction:])
-		if base.GetExitStatus() != 0 {
-			closeVetCache(buildCache)
-			return
-		}
-	}
-
-	// Build action graph.
-	b := work.NewBuilder("", moduleLoader.VendorDirOrEmpty)
-	b.VetLogos = vetLogos
 	defer func() {
 		if err := b.Close(); err != nil {
 			base.Fatal(err)
@@ -296,12 +278,7 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 				continue
 			}
 		}
-		production := fixLogos && isLogosProductionPackage(p)
-		if production {
-			// VetLogos compiles LoGOs sources without running the analyzer.
-			// Keep the production build even when tests create a variant.
-			addVetAction(p)
-		}
+		production := schedule.addProduction(p, addVetAction)
 		_, ptest, pxtest, perr := load.TestPackagesFor(moduleLoader, ctx, pkgOpts, p, nil)
 		if perr != nil {
 			base.Errorf("%v", perr.Error)
@@ -313,20 +290,13 @@ func run(ctx context.Context, cmd *base.Command, args []string) {
 		}
 		if len(ptest.GoFiles) > 0 || len(ptest.CgoFiles) > 0 {
 			// The test package includes all the files of primary package.
-			if !production || ptest != p {
-				addVetAction(ptest)
-			}
+			addLogosTestVariant(production, ptest, addVetAction)
 		}
 		if pxtest != nil {
 			addVetAction(pxtest)
 		}
 	}
-	if buildCache == nil {
-		b.Do(ctx, root)
-	} else {
-		b.DoWithOpenCache(ctx, root)
-		closeVetCache(buildCache)
-	}
+	schedule.do(ctx, b, root)
 
 	// Apply fixes.
 	//
