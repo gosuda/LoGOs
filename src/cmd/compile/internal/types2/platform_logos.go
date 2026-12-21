@@ -542,6 +542,17 @@ func (check *Checker) logosCalleeIsGo(call *syntax.CallExpr) bool {
 	return false
 }
 
+// logosCalleeDefinitelyGo reports whether call targets a definitely-Go
+// callee. Only definitely-Go callees grant argument exemptions because
+// a may-be-derived func value may denote local code expecting proven
+// non-nil arguments.
+func (check *Checker) logosCalleeDefinitelyGo(call *syntax.CallExpr) bool {
+	if !check.logosCalleeIsGo(call) {
+		return false
+	}
+	return check.logosExprProvenance(call.Fun) != logosProvMaybe
+}
+
 // logosCalleeWasGeneric reports whether call targets a generic function
 // (explicitly or implicitly instantiated) or a method of a generic type
 // whose declared result mentions a receiver type parameter.
@@ -791,8 +802,10 @@ func (check *Checker) logosMarkDerivedVar(v *Var) {
 	}
 	check.logosDerivedVar[v] = true
 	// Stamp exported package-scope vars on the package so the facts
-	// writer can carry the marker across imports.
-	if v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() {
+	// writer can carry the marker across imports. A platform-marked
+	// var is only may-be derived and must not carry the definite
+	// package fact.
+	if v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() && !check.logosPlatformVar[v] {
 		if check.pkg.logosDerived == nil {
 			check.pkg.logosDerived = make(map[string]bool)
 		}
@@ -811,100 +824,163 @@ func (check *Checker) logosMarkDerivedExpr(e syntax.Expr) {
 	check.logosDerivedExpr[e] = true
 }
 
-// logosExprDerived reports whether e denotes a value produced (possibly
-// transitively) by a Go-mode declaration: calls into Go, fields and
-// globals of Go packages, elements of Go-derived containers, and
-// conversions thereof. Inferred variables and tuple dummies consult
-// the Checker maps; everything else resolves on demand.
-func (check *Checker) logosExprDerived(e syntax.Expr) bool {
+// logosProvenance classifies how certainly a value denotes Go-derived
+// memory: none (no Go source), maybe (some denoting value may be
+// Go-derived), or all (every denoting value is Go-derived).
+type logosProvenance int
+
+const (
+	logosProvNone logosProvenance = iota
+	logosProvMaybe
+	logosProvAll
+)
+
+// logosJoinProvenance joins the provenance of alternative values:
+// all+all=all, none+none=none, and any mix is maybe.
+func logosJoinProvenance(a, b logosProvenance) logosProvenance {
+	if a == logosProvAll && b == logosProvAll {
+		return logosProvAll
+	}
+	if a == logosProvNone && b == logosProvNone {
+		return logosProvNone
+	}
+	return logosProvMaybe
+}
+
+// logosExprProvenance reports the provenance of e: whether e denotes a
+// value produced (possibly transitively) by a Go-mode declaration:
+// calls into Go, fields and globals of Go packages, elements of
+// Go-derived containers, and conversions thereof. Inferred variables
+// and tuple dummies consult the Checker maps; everything else resolves
+// on demand. A name or tuple dummy marked both derived and platform is maybe: the
+// platform mark vetoes definite Go memory even though the name reads
+// as derived.
+func (check *Checker) logosExprProvenance(e syntax.Expr) logosProvenance {
 	if e == nil || !check.isLogosFile(e) {
-		return false
+		return logosProvNone
 	}
 	if check.logosDerivedExpr[e] {
-		return true
+		if check.logosPlatformExpr[e] {
+			return logosProvMaybe
+		}
+		return logosProvAll
 	}
 	switch e := syntax.Unparen(e).(type) {
 	case nil:
-		return false
+		return logosProvNone
 	case *syntax.Name:
 		if e.Value == "_" {
-			return false
+			return logosProvNone
 		}
 		obj := check.logosNameObj(e)
 		v, ok := obj.(*Var)
 		if !ok {
-			return false
+			return logosProvNone
 		}
-		if check.logosDerivedVar[v] {
-			return true
+		goLeaf := check.logosDerivedVar[v] || (v.pkg != nil && (check.logosIsGoPkg(v.pkg) || check.logosImportedDerived(v)))
+		if check.logosPlatformVar[v] {
+			if goLeaf {
+				return logosProvMaybe
+			}
+			return logosProvNone
 		}
-		return v.pkg != nil && (check.logosIsGoPkg(v.pkg) || check.logosImportedDerived(v))
+		if goLeaf {
+			return logosProvAll
+		}
+		return logosProvNone
 	case *syntax.SelectorExpr:
 		if check.Info != nil {
 			if sel := check.Selections[e]; sel != nil {
 				if obj := sel.Obj(); obj != nil && check.logosIsGoObj(obj) {
-					return true
+					return logosProvAll
 				}
 				// A field of an opaque (imported or cgo) named type is
 				// platform territory: the zero value may hold a nil
 				// field, so reads keep derivation and its checks.
 				if sel.Kind() == FieldVal && check.logosOpaqueReceiver(sel.Recv()) {
-					return true
+					return logosProvAll
 				}
 			}
 		}
 		if xn, ok := syntax.Unparen(e.X).(*syntax.Name); ok {
 			if obj := check.logosNameObj(xn); obj != nil {
 				if pn, ok := obj.(*PkgName); ok && pn.imported != nil {
-					if exp := pn.imported.scope.Lookup(e.Sel.Value); exp != nil {
-						return check.logosIsGoPkg(pn.imported) || check.logosImportedDerived(exp)
+					exp := pn.imported.scope.Lookup(e.Sel.Value)
+					if exp == nil {
+						return logosProvNone
 					}
-					return false
+					if check.logosIsGoPkg(pn.imported) || check.logosImportedDerived(exp) {
+						return logosProvAll
+					}
+					return logosProvNone
 				}
 			}
 		}
-		return check.logosExprDerived(e.X)
+		return check.logosExprProvenance(e.X)
 	case *syntax.IndexExpr:
-		return check.logosExprDerived(e.X)
+		return check.logosExprProvenance(e.X)
 	case *syntax.SliceExpr:
-		return check.logosExprDerived(e.X)
+		return check.logosExprProvenance(e.X)
 	case *syntax.AssertExpr:
-		return check.logosExprDerived(e.X)
+		return check.logosExprProvenance(e.X)
 	case *syntax.SwitchExpr:
-		for _, arm := range e.Arms {
-			if check.logosExprDerived(arm.Body) {
-				return true
-			}
+		if len(e.Arms) == 0 {
+			return logosProvNone
 		}
-		return false
+		prov := check.logosExprProvenance(e.Arms[0].Body)
+		for _, arm := range e.Arms[1:] {
+			prov = logosJoinProvenance(prov, check.logosExprProvenance(arm.Body))
+		}
+		return prov
 	case *syntax.KeyValueExpr:
-		return check.logosExprDerived(e.Value)
+		return check.logosExprProvenance(e.Value)
 	case *syntax.CallExpr:
 		if check.logosCalleeIsGo(e) {
-			return true
+			if check.logosExprProvenance(e.Fun) == logosProvMaybe {
+				return logosProvMaybe
+			}
+			return logosProvAll
 		}
 		if check.logosCallIsConversion(e) {
 			if len(e.ArgList) == 1 {
-				return check.logosExprDerived(e.ArgList[0])
+				return check.logosExprProvenance(e.ArgList[0])
 			}
-			return false
+			return logosProvNone
 		}
-		return false
+		return logosProvNone
 	case *syntax.Operation:
 		if e.Op == syntax.And && e.Y == nil {
-			return false
+			return logosProvNone
 		}
-		if e.X != nil && check.logosExprDerived(e.X) {
-			return true
+		if e.Y == nil {
+			if e.X == nil {
+				return logosProvNone
+			}
+			return check.logosExprProvenance(e.X)
 		}
-		return e.Y != nil && check.logosExprDerived(e.Y)
+		return logosJoinProvenance(check.logosExprProvenance(e.X), check.logosExprProvenance(e.Y))
 	case *syntax.CoalesceExpr:
-		return check.logosExprDerived(e.X) || check.logosExprDerived(e.Y)
+		return logosJoinProvenance(check.logosExprProvenance(e.X), check.logosExprProvenance(e.Y))
 	case *syntax.OptSelectExpr:
-		return check.logosExprDerived(e.X)
+		return check.logosExprProvenance(e.X)
 	default:
-		return false
+		return logosProvNone
 	}
+}
+
+// logosExprDerived reports whether e denotes a value produced (possibly
+// transitively) by a Go-mode declaration. This is may-be derivation: a
+// switch or coalesce qualifies when any alternative does. Read-side
+// platform checks use it; the Go-memory storage exemption uses
+// logosExprDefinitelyDerived instead.
+func (check *Checker) logosExprDerived(e syntax.Expr) bool {
+	return check.logosExprProvenance(e) != logosProvNone
+}
+
+// logosExprDefinitelyDerived reports whether every value e can denote
+// is Go-derived. It is the storage counterpart of logosExprDerived.
+func (check *Checker) logosExprDefinitelyDerived(e syntax.Expr) bool {
+	return check.logosExprProvenance(e) == logosProvAll
 }
 
 // logosIsDerived reports whether the operand value is Go-derived.
@@ -991,8 +1067,9 @@ func (check *Checker) logosExprIsPlatform(e syntax.Expr) bool {
 	return false
 }
 
-// logosMarkPlatformVar records v as holding a platform pointer from a
-// generic call result.
+// logosMarkPlatformVar records v as holding a platform value (a
+// generic-call result or a may-be Go-derived value such as a mixed
+// switch) that is not definitely Go memory.
 func (check *Checker) logosMarkPlatformVar(v *Var) {
 	if v == nil || v.name == "_" {
 		return
@@ -1001,6 +1078,11 @@ func (check *Checker) logosMarkPlatformVar(v *Var) {
 		check.logosPlatformVar = make(map[*Var]bool)
 	}
 	check.logosPlatformVar[v] = true
+	// The platform mark vetoes definite Go memory, so any
+	// definite package fact stamped earlier for this var must go.
+	if check.pkg != nil && v.pkg == check.pkg && v.parent == check.pkg.scope && v.Exported() {
+		delete(check.pkg.logosDerived, v.name)
+	}
 }
 
 // logosMarkPlatformExpr records a synthetic tuple dummy as holding a
@@ -1016,22 +1098,32 @@ func (check *Checker) logosMarkPlatformExpr(e syntax.Expr) {
 }
 
 // logosInheritPlatform marks an inferred variable from its initializer:
-// `x := <derived>` and tuple dummies inherit derivation, and a derived
-// initializer needs no store check (its type was just inferred). A
-// generic call with pointer result inherits too: the variable holds a
-// platform pointer. It reports true when the caller (initVar) may skip
-// the assignment.
+// a definitely derived initializer marks the variable derived (tuple
+// dummies inherit derivation, and a derived initializer needs no store
+// check because its type was just inferred), while a may-be derived
+// initializer marks the variable both derived and platform and a
+// platform-only initializer marks it platform only: the variable holds
+// a value that can be nil but is not definitely Go memory. It reports
+// true when the caller (initVar) may skip the assignment.
 func (check *Checker) logosInheritPlatform(lhs *Var, x *operand) bool {
 	if lhs == nil || x == nil || !x.isValid() || !check.isLogosFile(lhs) {
 		return false
 	}
-	if check.logosIsDerived(x) {
+	if check.logosExprDefinitelyDerived(x.expr) {
 		check.logosMarkDerivedVar(lhs)
 		return true
 	}
-	if check.logosIsPlatform(x) {
-		// A platform pointer can be nil, but it is not Go memory:
-		// stores through it keep LoGOs's field checks.
+	if check.logosIsDerived(x) {
+		// May-be derived: keep may-be reads, veto definite Go memory.
+		// The value can be nil but is not definitely Go memory, so
+		// stores through it keep their checks.
+		check.logosMarkDerivedVar(lhs)
+		check.logosMarkPlatformVar(lhs)
+		return true
+	}
+	if check.logosExprIsPlatform(x.expr) || check.logosIsPlatform(x) {
+		// Platform only: the value can be nil but is not definitely
+		// Go memory, so stores through it keep their checks.
 		check.logosMarkPlatformVar(lhs)
 		return true
 	}
@@ -1040,8 +1132,10 @@ func (check *Checker) logosInheritPlatform(lhs *Var, x *operand) bool {
 
 // logosMarkTupleDummies marks the synthetic result operands of a
 // multi-valued call: every result of a Go-mode call is Go-derived, and
-// pointer results of a generic call are platform sources. Hooked from
-// multiExpr, which owns the dummy nodes.
+// pointer results of a generic call are platform sources. Results of a
+// may-be Go callee are marked both derived and platform so their
+// provenance stays maybe. Hooked from multiExpr, which owns the dummy
+// nodes.
 func (check *Checker) logosMarkTupleDummies(e syntax.Expr, list []*operand) {
 	if e == nil || len(list) == 0 || !check.isLogosFile(e) {
 		return
@@ -1051,12 +1145,16 @@ func (check *Checker) logosMarkTupleDummies(e syntax.Expr, list []*operand) {
 		return
 	}
 	isGo := check.logosCalleeIsGo(call)
+	maybeGo := isGo && check.logosExprProvenance(call.Fun) == logosProvMaybe
 	for i, item := range list {
 		if item == nil || !item.isValid() || item.expr == nil {
 			continue
 		}
 		if isGo {
 			check.logosMarkDerivedExpr(item.expr)
+			if maybeGo {
+				check.logosMarkPlatformExpr(item.expr)
+			}
 		} else if check.logosCallResultIsTParam(call, i) && check.logosIsNonNilPointer(item.typ()) {
 			check.logosMarkPlatformExpr(item.expr)
 		} else {
@@ -1073,8 +1171,9 @@ func (check *Checker) logosMarkTupleDummies(e syntax.Expr, list []*operand) {
 }
 
 // logosLHSIsGo reports whether an assignment target denotes Go memory
-// (a field or element of a Go-derived value, or through a derived
-// pointer): such stores keep Go's nullable contract and need no check.
+// (a field or element of a definitely Go-derived value, or through a
+// definitely derived pointer): such stores keep Go's nullable contract
+// and need no check.
 func (check *Checker) logosLHSIsGo(lhs syntax.Expr) bool {
 	if lhs == nil || !check.isLogosFile(lhs) {
 		return false
@@ -1090,12 +1189,12 @@ func (check *Checker) logosLHSIsGo(lhs syntax.Expr) bool {
 				}
 			}
 		}
-		return check.logosExprDerived(lhs.X)
+		return check.logosExprDefinitelyDerived(lhs.X)
 	case *syntax.IndexExpr:
-		return check.logosExprDerived(lhs.X)
+		return check.logosExprDefinitelyDerived(lhs.X)
 	case *syntax.Operation:
 		if lhs.Op == syntax.Mul && lhs.Y == nil {
-			return check.logosExprDerived(lhs.X)
+			return check.logosExprDefinitelyDerived(lhs.X)
 		}
 		return false
 	default:
@@ -1184,13 +1283,14 @@ func (check *Checker) logosGenericArg(T Type) bool {
 }
 
 // logosPushGoCall opens a Go-callee argument scope for arguments.
+// Only definitely-Go callees open the scope.
 // logosPopGoCall closes it. Go parameters keep Go's nullable contract:
 // option-to-pointer needs no check and platform stores need none.
 func (check *Checker) logosPushGoCall(call *syntax.CallExpr) {
 	if !check.conf.Logos {
 		return
 	}
-	check.logosGoCall = append(check.logosGoCall, check.logosCalleeIsGo(call))
+	check.logosGoCall = append(check.logosGoCall, check.logosCalleeDefinitelyGo(call))
 }
 
 // logosPopGoCall closes the scope opened by logosPushGoCall.
