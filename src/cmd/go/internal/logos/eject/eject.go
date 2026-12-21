@@ -412,11 +412,6 @@ func checkEjectOut(out string) {
 // When TempDir is out itself, the private tree sits beside out instead.
 // Copies exclude the private root when it sits inside a copied module (see ejectSkipDirs).
 func mkdirEjectStaging(out string) string {
-	tmp := os.TempDir()
-	// Resolve symlinks before Join or Abs can collapse a following "..".
-	if filepath.Separator == '/' && !filepath.IsAbs(tmp) {
-		tmp = base.Cwd() + "/" + tmp
-	}
 	parent := os.TempDir()
 	if filepath.Separator == '/' {
 		// Resolve symlinks before Join or Abs can collapse a following "..".
@@ -429,7 +424,6 @@ func mkdirEjectStaging(out string) string {
 			base.Fatalf("logos eject: resolve temporary directory: %v", err)
 		}
 		parent = resolved
-	}
 	}
 	if outInfo, err := os.Stat(out); err == nil && outInfo.IsDir() {
 		if tmpInfo, err := os.Stat(parent); err == nil && os.SameFile(tmpInfo, outInfo) {
