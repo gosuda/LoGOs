@@ -5,12 +5,15 @@
 package lsp
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"internal/logosfile"
 	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 func uriPath(uri string) (string, error) {
@@ -42,9 +45,17 @@ func pathURI(path string) string {
 	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
+// Keep overlays in the source package for gopls, but give them a private
+// namespace for this session. apply also checks disk and open documents.
+var virtualPrefix = sync.OnceValue(func() string { return "logos_" + rand.Text() + "_" })
+
 func virtualPath(src string) string {
 	base := filepath.Base(src)
-	return filepath.Join(filepath.Dir(src), strings.TrimSuffix(base, filepath.Ext(base))+".go")
+	suffix := ".go"
+	if strings.HasSuffix(strings.TrimSuffix(base, filepath.Ext(base)), "_test") {
+		suffix = "_test.go"
+	}
+	return filepath.Join(filepath.Dir(src), fmt.Sprintf("%s%x%s", virtualPrefix(), sha256.Sum256([]byte(base)), suffix))
 }
 
 func isLogosPath(path string) bool {
