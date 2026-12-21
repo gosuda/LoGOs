@@ -7,6 +7,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -252,4 +253,89 @@ func TestCodeActionsAdapterRejectsBadRange(t *testing.T) {
 	if actions, err := codeActionsAdapter(nil, []byte(adapterSrc), json.RawMessage(`{"start":"here"}`)); err == nil {
 		t.Errorf("adapter result = %+v, want an error for an unreadable range", actions)
 	}
+}
+
+func TestCodeActionsOverlayDiagUsesOriginalFileURI(t *testing.T) {
+	start, rng := nameSpan(t)
+	const replacement = `u?.Name ?? ""`
+	wantRange := span(start, len("u.Name"))
+
+	orig := filepath.Join(t.TempDir(), "a.lgo")
+	if err := os.WriteFile(orig, []byte(adapterSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := newOverlay(map[string][]byte{orig: []byte(adapterSrc)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backing string
+	for back, original := range ov.back {
+		if original == orig {
+			backing = back
+			break
+		}
+	}
+	if backing == "" {
+		t.Fatalf("overlay %v has no backing file for %q", ov.back, orig)
+	}
+	if _, err := os.Stat(backing); err != nil {
+		t.Fatalf("backing file %q: %v", backing, err)
+	}
+
+	checkActions := func(raw []byte) {
+		actions, err := codeActionsAdapter([][]byte{raw}, []byte(adapterSrc), rng)
+		if err != nil {
+			t.Fatalf("codeActionsAdapter: %v", err)
+		}
+		if len(actions) != 1 {
+			t.Fatalf("codeActionsAdapter actions = %+v, want exactly one action", actions)
+		}
+		changes := actions[0].Edit.Changes
+		if len(changes) != 1 {
+			t.Fatalf("action Edit.Changes = %+v, want exactly one key", changes)
+		}
+		edits, ok := changes[pathURI(orig)]
+		if !ok {
+			t.Fatalf("action Edit.Changes = %+v, want key %q", changes, pathURI(orig))
+		}
+		if len(edits) != 1 {
+			t.Fatalf("action edits for %q = %+v, want exactly one edit", pathURI(orig), edits)
+		}
+		expectedRange := hints.Range{Start: hints.Position{Line: wantRange.Start.Line, Character: wantRange.Start.Character}, End: hints.Position{Line: wantRange.End.Line, Character: wantRange.End.Character}}
+		if edits[0].Range != expectedRange {
+			t.Errorf("edit range = %+v, want %+v", edits[0].Range, expectedRange)
+		}
+		if edits[0].NewText != replacement {
+			t.Errorf("edit newText = %q, want %q", edits[0].NewText, replacement)
+		}
+	}
+
+	line := autofixLine(t, fixDiag{Schema: "1.0", File: backing, Start: start, Len: len("u.Name"), Description: "fix", Replacement: replacement})
+	ds := parseCompiledDiags([]byte(line), ov, nil)[filepath.Dir(orig)]
+	if len(ds) != 1 {
+		t.Fatalf("parseCompiledDiags(backing diagnostic) keyed by %q = %+v, want exactly one diagnostic", filepath.Dir(orig), ds)
+	}
+	if ds[0].File != orig {
+		t.Fatalf("parseCompiledDiags(backing diagnostic).File = %q, want original file %q", ds[0].File, orig)
+	}
+
+	if err := ov.release(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backing); !os.IsNotExist(err) {
+		t.Fatalf("backing file %q still exists after release (stat err = %v)", backing, err)
+	}
+	checkActions(ds[0].Raw)
+
+	// Control: a diagnostic already naming the original file must produce
+	// the same single original URI through the same released overlay.
+	line = autofixLine(t, fixDiag{Schema: "1.0", File: orig, Start: start, Len: len("u.Name"), Description: "fix", Replacement: replacement})
+	ds = parseCompiledDiags([]byte(line), ov, nil)[filepath.Dir(orig)]
+	if len(ds) != 1 {
+		t.Fatalf("parseCompiledDiags(original diagnostic) keyed by %q = %+v, want exactly one diagnostic", filepath.Dir(orig), ds)
+	}
+	if ds[0].File != orig {
+		t.Fatalf("parseCompiledDiags(original diagnostic).File = %q, want original file %q", ds[0].File, orig)
+	}
+	checkActions(ds[0].Raw)
 }
