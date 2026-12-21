@@ -6,6 +6,7 @@ package conc
 
 import (
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -67,6 +68,9 @@ func (m *monitor) waiterArrived(g uint64, key uintptr, pc uintptr) {
 		w.pc = pc
 		m.waiting[g] = w
 	} else {
+		if ok {
+			m.removePending(g, w.key)
+		}
 		m.pending[key] = append(m.pending[key], g)
 		m.waiting[g] = pendingWaiter{key: key, pc: pc}
 	}
@@ -79,25 +83,39 @@ func (m *monitor) waiterArrived(g uint64, key uintptr, pc uintptr) {
 	m.reportIfLong(hold)
 }
 
-// holdStarted opens a hold on the lock for goroutine g. Its wait is
-// over; every other outstanding waiter still queues behind it, so the
-// earliest is the waiter of the new hold. The caller holds m.mu.
-func (m *monitor) holdStarted(g uint64, key uintptr, pc uintptr) {
-	hold := lockHold{site: pc, since: time.Now()}
-	delete(m.waiting, g)
+// removePending keeps only live waiters in arrival order. The head and
+// tail (a new arrival overtaking the queue) leave in constant time.
+// The caller found g in waiting for key, so the queue contains g exactly once.
+func (m *monitor) removePending(g uint64, key uintptr) {
 	ws := m.pending[key]
-	// Waiters that already held leave a stale queue entry; the first
-	// live entry is the waiter of the new hold.
-	for len(ws) > 0 {
-		if w, ok := m.waiting[ws[0]]; ok && w.key == key {
-			break
-		}
+	if ws[0] == g {
 		ws = ws[1:]
+	} else {
+		i := len(ws) - 1
+		for ws[i] != g {
+			i--
+		}
+		ws = slices.Delete(ws, i, i+1)
 	}
 	if len(ws) == 0 {
 		delete(m.pending, key)
-	} else {
-		m.pending[key] = ws
+		return
+	}
+	m.pending[key] = ws
+}
+
+// holdStarted opens a hold on the lock for goroutine g. Its wait is
+// over; every other outstanding waiter still queues behind it, so the
+// earliest is the waiter of the new hold. The caller holds m.mu. Its
+// own queue entry leaves with the wait, so a reused goroutine id
+// cannot resurrect it.
+func (m *monitor) holdStarted(g uint64, key uintptr, pc uintptr) {
+	hold := lockHold{site: pc, since: time.Now()}
+	if w, ok := m.waiting[g]; ok {
+		m.removePending(g, w.key)
+		delete(m.waiting, g)
+	}
+	if ws := m.pending[key]; len(ws) != 0 {
 		hold.waiter = m.waiting[ws[0]].pc
 	}
 	m.holding[key] = hold

@@ -80,8 +80,10 @@ uv run --no-project python misc/logos-dogfood/run.py \
 
 Omit `--gglint` to run the three toolchain stages and the built-in lint stage.
 Use a new evidence directory for each invocation; an existing `report.json` is
-never overwritten. Build caches can be reused through `--cache-root`, with
-separate subdirectories for the oracle, fork, logos, and gglint.
+never overwritten. `--cache-root` opts into cross-run reuse of build caches,
+with separate subdirectories for the oracle, fork, logos, and gglint. Without
+`--cache-root`, the runner uses a temporary per-run cache that is removed at
+exit, including after failed cases or handled interrupts.
 
 Repeat `--only CASE` to select cases. Repeat `--stage oracle`, `--stage go`,
 `--stage logos`, `--stage logos-lint`, or `--stage gglint` to select stages. For
