@@ -29,19 +29,23 @@ func TestProcessValueStoreReg(t *testing.T) {
 	srcBit := RegisterSet(1 << 0)
 	otherBit := RegisterSet(1 << 1)
 
+	regs := []Register{{num: 0, name: "R0"}, {num: 1, name: "R1"}}
 	cases := []struct {
-		name  string
-		slots []slotSpec
+		name    string
+		slots   []slotSpec
+		srcHome Location
 	}{
 		{
-			name: "absent_then_matching",
+			name:    "absent_then_matching",
+			srcHome: &regs[0],
 			slots: []slotSpec{
 				{name: "absent", init: VarLoc{}, want: VarLoc{}, chg: false},
 				{name: "match", init: VarLoc{Registers: srcBit}, want: VarLoc{Registers: srcBit, StackOffset: spillStack}, chg: true},
 			},
 		},
 		{
-			name: "other_reg_and_matching",
+			name:    "other_reg_and_matching",
+			srcHome: &regs[0],
 			slots: []slotSpec{
 				{name: "other", init: VarLoc{Registers: otherBit}, want: VarLoc{Registers: otherBit}, chg: false},
 				{name: "other_with_stack", init: VarLoc{Registers: otherBit, StackOffset: oldStack}, want: VarLoc{Registers: otherBit, StackOffset: oldStack}, chg: false},
@@ -49,14 +53,16 @@ func TestProcessValueStoreReg(t *testing.T) {
 			},
 		},
 		{
-			name: "stack_only_and_matching",
+			name:    "stack_only_and_matching",
+			srcHome: &regs[0],
 			slots: []slotSpec{
 				{name: "stack_only", init: VarLoc{StackOffset: oldStack}, want: VarLoc{StackOffset: oldStack}, chg: false},
 				{name: "match", init: VarLoc{Registers: srcBit}, want: VarLoc{Registers: srcBit, StackOffset: spillStack}, chg: true},
 			},
 		},
 		{
-			name: "mixed_multiple_matching_and_multi_reg",
+			name:    "mixed_multiple_matching_and_multi_reg",
+			srcHome: &regs[0],
 			slots: []slotSpec{
 				{name: "absent", init: VarLoc{}, want: VarLoc{}, chg: false},
 				{name: "match_1", init: VarLoc{Registers: srcBit}, want: VarLoc{Registers: srcBit, StackOffset: spillStack}, chg: true},
@@ -66,9 +72,24 @@ func TestProcessValueStoreReg(t *testing.T) {
 				{name: "match_2_old_stack", init: VarLoc{Registers: srcBit, StackOffset: oldStack}, want: VarLoc{Registers: srcBit, StackOffset: spillStack}, chg: true},
 			},
 		},
+		{
+			name:    "non_register_source_local_slot",
+			srcHome: LocalSlot{},
+			slots: []slotSpec{
+				{name: "match", init: VarLoc{Registers: srcBit, StackOffset: oldStack}, want: VarLoc{Registers: srcBit, StackOffset: oldStack}, chg: false},
+				{name: "match_other", init: VarLoc{Registers: srcBit | otherBit, StackOffset: oldStack}, want: VarLoc{Registers: srcBit | otherBit, StackOffset: oldStack}, chg: false},
+			},
+		},
+		{
+			name:    "non_register_source_nil",
+			srcHome: nil,
+			slots: []slotSpec{
+				{name: "match", init: VarLoc{Registers: srcBit, StackOffset: oldStack}, want: VarLoc{Registers: srcBit, StackOffset: oldStack}, chg: false},
+			},
+		},
 	}
 
-	run := func(t *testing.T, specs []slotSpec) {
+	run := func(t *testing.T, specs []slotSpec, srcHome Location) {
 		t.Helper()
 		c := testConfig(t)
 		f := c.config.NewFunc(c.Frontend(), new(Cache))
@@ -78,12 +99,8 @@ func TestProcessValueStoreReg(t *testing.T) {
 		srcVal := b.NewValue0(src.NoXPos, OpArgIntReg, c.config.Types.Int64)
 		storeVal := b.NewValue1(src.NoXPos, OpStoreReg, c.config.Types.Int64, srcVal)
 
-		regs := []Register{
-			{num: 0, name: "R0"},
-			{num: 1, name: "R1"},
-		}
 		spillHome := LocalSlot{Type: c.config.Types.Int64, Off: int64(spillOff)}
-		f.setHome(srcVal, &regs[0])
+		f.setHome(srcVal, srcHome)
 		f.setHome(storeVal, spillHome)
 
 		numSlots := len(specs)
@@ -122,11 +139,17 @@ func TestProcessValueStoreReg(t *testing.T) {
 		}
 
 		wantChanged := false
+		wantChangedCount := 0
 		for _, sp := range specs {
 			if sp.chg {
 				wantChanged = true
-				break
+				wantChangedCount++
 			}
+		}
+
+		wantRegs := make([][]SlotID, len(state.currentState.registers))
+		for i := range wantRegs {
+			wantRegs[i] = slices.Clone(state.currentState.registers[i])
 		}
 
 		gotChanged := state.processValue(storeVal, vSlots, nil)
@@ -145,16 +168,27 @@ func TestProcessValueStoreReg(t *testing.T) {
 				t.Errorf("slot %s (%d): changedVars.contains = %v, want %v", sp.name, i, got, sp.chg)
 			}
 		}
+		if got := state.changedSlots.size(); got != wantChangedCount {
+			t.Errorf("changedSlots.size() = %d, want %d", got, wantChangedCount)
+		}
+		if got := state.changedVars.size(); got != wantChangedCount {
+			t.Errorf("changedVars.size() = %d, want %d", got, wantChangedCount)
+		}
+		for i := range wantRegs {
+			if !slices.Equal(state.currentState.registers[i], wantRegs[i]) {
+				t.Errorf("registers[%d] = %v, want %v", i, state.currentState.registers[i], wantRegs[i])
+			}
+		}
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name+"/forward", func(t *testing.T) {
-			run(t, tc.slots)
+			run(t, tc.slots, tc.srcHome)
 		})
 		t.Run(tc.name+"/reverse", func(t *testing.T) {
 			rev := slices.Clone(tc.slots)
 			slices.Reverse(rev)
-			run(t, rev)
+			run(t, rev, tc.srcHome)
 		})
 	}
 }
