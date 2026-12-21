@@ -164,7 +164,10 @@ func workspaceMemberRoots(workFile string) []string {
 	for _, u := range wf.Use {
 		p := u.Path
 		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, filepath.FromSlash(p))
+			// Concatenate rather than Join so a ".." is not lexically
+			// cleaned away before ModuleAt can resolve a symlink
+			// component in front of it.
+			p = dir + string(filepath.Separator) + filepath.FromSlash(p)
 		}
 		roots = append(roots, p)
 	}

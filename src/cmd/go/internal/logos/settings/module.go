@@ -38,19 +38,72 @@ var moduleCache = struct {
 var moduleParseCount int
 
 func ModuleAt(root string) *Module {
-	if root != "" {
-		root = filepath.Clean(root)
-	}
+	key, resolveErr := canonicalModuleRoot(root)
 	moduleCache.Lock()
 	defer moduleCache.Unlock()
-	if m, ok := moduleCache.byRoot[root]; ok {
+	if m, ok := moduleCache.byRoot[key]; ok {
 		return m
 	}
-	file, err := config.Load(root)
-	m := &Module{Root: root, File: file, Err: err}
-	moduleParseCount++
-	moduleCache.byRoot[root] = m
+	var file *config.File
+	var err error
+	if resolveErr != nil {
+		if errors.Is(resolveErr, fs.ErrNotExist) {
+			file, err = config.Load("")
+			moduleParseCount++
+		} else {
+			err = resolveErr
+		}
+	} else {
+		file, err = config.Load(key)
+		moduleParseCount++
+	}
+	m := &Module{Root: key, File: file, Err: err}
+	moduleCache.byRoot[key] = m
 	return m
+}
+
+func canonicalModuleRoot(root string) (string, error) {
+	if root == "" {
+		return "", nil
+	}
+	// Cheap substring check first: most roots contain no ".." at all,
+	// so avoid allocating a Split just to discover that. Contains may
+	// false-positive (e.g. "a..b"), in which case the Split loop below
+	// still verifies an exact ".." element.
+	if !strings.Contains(root, "..") {
+		return filepath.Clean(root), nil
+	}
+	hasDotDot := false
+	for _, elem := range strings.Split(filepath.ToSlash(root), "/") {
+		if elem == ".." {
+			hasDotDot = true
+			break
+		}
+	}
+	if !hasDotDot {
+		return filepath.Clean(root), nil
+	}
+	// A ".." must be resolved physically before any lexical cleaning: a
+	// symlink in front of it changes which directory the ".." leaves.
+	// On error keep the raw spelling and the resolver's error, so a
+	// missing or invalid prefix never falls back to the lexical tree.
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return root, err
+	}
+	// Prefer the lexical (logical) clean key when it still names the
+	// same directory as root: no symlink traversal across ".." changed
+	// the target, so preserving the caller's spelling is safe. If the
+	// logical and physical targets differ, the ".." crossed a symlink
+	// and left a different directory, so use the physical resolved key
+	// instead so distinct directories are not conflated.
+	clean := filepath.Clean(root)
+	rootInfo, rootErr := os.Stat(root)
+	cleanInfo, cleanErr := os.Stat(clean)
+	if rootErr == nil && cleanErr == nil && rootInfo.IsDir() && cleanInfo.IsDir() && os.SameFile(rootInfo, cleanInfo) {
+		return clean, nil
+	}
+	return filepath.Clean(resolved), nil
 }
 
 func (m *Module) census() (bool, error) {
