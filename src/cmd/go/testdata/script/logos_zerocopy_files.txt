@@ -1,0 +1,134 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A package-level const view built from a package string keeps its
+# zero-copy string backing when the string(view) consumer sits in
+# another file of the package, in either file order. The same-file
+# package is the control that must stay zero-copy, and the mutable
+# source snapshot must copy: its conversion allocates and later
+# writes to the source leave the snapshot unchanged. AllocsPerRun
+# runs against a nonempty string escaping into a package-level sink,
+# so an empty conversion cannot pass by accident.
+cd m
+logos build -o $WORK/zerocopyfiles$GOEXE .
+exec $WORK/zerocopyfiles$GOEXE
+stdout '^ok declfirst-value$'
+stdout '^ok declfirst-no-alloc$'
+stdout '^ok declfirst-alias$'
+stdout '^ok consumerfirst-value$'
+stdout '^ok consumerfirst-no-alloc$'
+stdout '^ok consumerfirst-alias$'
+stdout '^ok samefile-value$'
+stdout '^ok samefile-no-alloc$'
+stdout '^ok samefile-alias$'
+stdout '^ok mutable-source-snapshot$'
+stdout '^ok mutable-conversion-allocates$'
+
+-- m/go.mod --
+module example.com/zerocopyfiles
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+
+	"example.com/zerocopyfiles/consumerfirst"
+	"example.com/zerocopyfiles/declfirst"
+	"example.com/zerocopyfiles/samefile"
+)
+
+var sink string
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	check("declfirst-value", declfirst.String() == "hello world, zero copy me")
+	check("declfirst-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = declfirst.String()
+	}) == 0)
+	check("declfirst-alias", declfirst.SameBacking())
+	check("consumerfirst-value", consumerfirst.String() == "hello world, zero copy me")
+	check("consumerfirst-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = consumerfirst.String()
+	}) == 0)
+	check("consumerfirst-alias", consumerfirst.SameBacking())
+	check("samefile-value", samefile.String() == "hello world, zero copy me")
+	check("samefile-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = samefile.String()
+	}) == 0)
+	check("samefile-alias", samefile.SameBacking())
+	mut := []byte("hello world, zero copy me")
+	var mv const []byte = mut
+	snap := string(mv)
+	mut[0] = 'X'
+	check("mutable-source-snapshot", snap == "hello world, zero copy me")
+	check("mutable-conversion-allocates", testing.AllocsPerRun(100, func() {
+		sink = string(mv)
+	}) >= 1)
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- m/declfirst/a.lgo --
+package declfirst
+
+var text = "hello world, zero copy me"
+
+var view const []byte = const []byte(text)
+
+-- m/declfirst/b.lgo --
+package declfirst
+
+import "unsafe"
+
+func String() string { return string(view) }
+
+func SameBacking() bool {
+	return unsafe.StringData(String()) == unsafe.StringData(text)
+}
+
+-- m/consumerfirst/a.lgo --
+package consumerfirst
+
+import "unsafe"
+
+func String() string { return string(view) }
+
+func SameBacking() bool {
+	return unsafe.StringData(String()) == unsafe.StringData(text)
+}
+
+-- m/consumerfirst/b.lgo --
+package consumerfirst
+
+var text = "hello world, zero copy me"
+
+var view const []byte = const []byte(text)
+
+-- m/samefile/a.lgo --
+package samefile
+
+import "unsafe"
+
+var text = "hello world, zero copy me"
+
+var view const []byte = const []byte(text)
+
+func String() string { return string(view) }
+
+func SameBacking() bool {
+	return unsafe.StringData(String()) == unsafe.StringData(text)
+}

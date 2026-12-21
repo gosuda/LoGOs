@@ -74,6 +74,12 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	f.CtMethodTable = true
 	facts.SetCurrent(f)
 	shared := &packageLower{info: info, tpkg: pkg, files: files, src: src, constMaps: collectConstMaps(files, info)}
+	// Compute the zero-copy conversion decisions now, before any file
+	// lowers, while the original package syntax is still intact:
+	// lowering a declaration file rewrites a const view's
+	// []byte(string) initializer to a generated helper call, which
+	// would hide the original conversion from later files.
+	shared.zeroCopyConversions = packageByteConversions(shared)
 	shared.importedMaps = map[*types2.Var]*constMapGen{}
 	shared.importedDone = map[string]bool{}
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
@@ -207,14 +213,19 @@ type packageLower struct {
 	compositeSeq       int
 	localConstSeq      int
 	importedComposites map[*types2.Var]*importedComposite
-	ctExp              *cfExpander
-	jsonHelpers        map[string]*jsonHelperDef
-	jsonHelperSeq      int
-	jsonUnionKeys      map[string]bool
-	freezeCopiers      []freezeEntry
-	freezeSeq          int
-	factoryPlan        map[string]string
-	defaults           structDefaultState
+	// zeroCopyConversions holds the package-wide immutable
+	// string/bytes conversion decisions computed before any file
+	// lowers and shared by every file of this single lowering
+	// invocation.
+	zeroCopyConversions map[*syntax.CallExpr]types2.BasicKind
+	ctExp               *cfExpander
+	jsonHelpers         map[string]*jsonHelperDef
+	jsonHelperSeq       int
+	jsonUnionKeys       map[string]bool
+	freezeCopiers       []freezeEntry
+	freezeSeq           int
+	factoryPlan         map[string]string
+	defaults            structDefaultState
 	// Struct-default fill state, shared across files: inDefault marks
 	// literals inside a field default's subtree, defInside maps such a
 	// literal to the enclosing defaulted-field keys, and defEdges holds

@@ -20,7 +20,7 @@ type zeroCopy struct {
 
 func (fl *fileLower) lowerZeroCopy() {
 	z := &zeroCopy{fl: fl, info: fl.pkg.info}
-	z.conversions = z.byteConversions(fl.file)
+	z.conversions = fl.pkg.zeroCopyConversions
 	syntax.Inspect(fl.file, func(n syntax.Node) bool { return z.visit(n) })
 	z.eraseSurvivingConstFuns()
 }
@@ -295,7 +295,24 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 	return nil
 }
 
+// packageByteConversions computes every file's zero-copy conversion
+// decisions from the original syntax before any file lowers, so a
+// declaration file lowered first cannot hide its initializer from
+// consumer files. It must not recognize the generated helper by name.
+func packageByteConversions(pkg *packageLower) map[*syntax.CallExpr]types2.BasicKind {
+	z := &zeroCopy{fl: &fileLower{pkg: pkg}, info: pkg.info}
+	roots := make([]syntax.Node, len(pkg.files))
+	for i, file := range pkg.files {
+		roots[i] = file
+	}
+	return z.byteConversionsIn(roots)
+}
+
 func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
+	return z.byteConversionsIn([]syntax.Node{root})
+}
+
+func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]types2.BasicKind {
 	info := z.info
 	needsPackage := false
 	origins := make(map[*types2.Var]ctByteOrigin)
@@ -381,10 +398,18 @@ func (z *zeroCopy) byteConversions(root syntax.Node) map[*syntax.CallExpr]types2
 		}
 		return true
 	}
-	syntax.Inspect(root, collect)
+	for _, root := range roots {
+		syntax.Inspect(root, collect)
+	}
 	if needsPackage {
+		scanned := make(map[*syntax.File]bool, len(roots))
+		for _, root := range roots {
+			if file, ok := root.(*syntax.File); ok {
+				scanned[file] = true
+			}
+		}
 		for _, file := range z.fl.pkg.files {
-			if file != root {
+			if !scanned[file] {
 				syntax.Inspect(file, collect)
 			}
 		}
