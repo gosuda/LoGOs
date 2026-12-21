@@ -274,6 +274,10 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 // buildActionID computes the action ID for a build action and returns the
 // synthesized transitive archives and input hashes it included in the ID.
 func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
+	return b.buildActionIDWithHash(a, b.fileHash)
+}
+
+func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string) (cache.ActionID, []*Action, []inputFile) {
 	p := a.Package
 	h := cache.NewHash("build " + p.ImportPath)
 
@@ -459,14 +463,14 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 			if !filepath.IsAbs(file) {
 				path = filepath.Join(p.Dir, file)
 			}
-			hash := b.fileHash(path)
+			hash := fileHash(path)
 			inputs = append(inputs, inputFile{path: path, hash: hash})
 			fmt.Fprintf(h, "file %s %s\n", file, hash)
 		}
 	}
 	if cfg.BuildToolchainName == "gc" && (p.UsesCgo() || p.UsesSwig()) {
 		for _, path := range dynimportSysoFiles(a) {
-			hash := b.fileHash(path)
+			hash := fileHash(path)
 			inputs = append(inputs, inputFile{path: path, hash: hash})
 			fmt.Fprintf(h, "dynsyso %s\n", hash)
 		}
@@ -477,7 +481,7 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 			fmt.Fprintf(h, "import %s %s\n", p1.ImportPath, a1.compileInputID())
 		}
 		if a1.Mode == "preprocess PGO profile" {
-			fmt.Fprintf(h, "pgofile %s\n", b.fileHash(a1.built))
+			fmt.Fprintf(h, "pgofile %s\n", fileHash(a1.built))
 		}
 	}
 
@@ -787,6 +791,8 @@ func (b *Builder) quietVetCompile(a *Action) bool {
 	return b.VetLogos && !cfg.BuildX && !cfg.BuildN && a.Package.IsLogos()
 }
 
+var coalesceArchive func(context.Context, *Builder, *Action, *Action) (release func(), hit bool, err error)
+
 // build is the action for building a single package.
 // Note that any new influence on this logic must be reported in b.buildActionID above as well.
 func (b *Builder) build(ctx context.Context, a *Action) (err error) {
@@ -796,6 +802,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		defer func() { a.inputSnapshot = nil }()
 	}
 
+	var cacheCheck *Action
 	var cacheProvider *checkCacheProvider
 	var coverPr *coverProvider
 	var runCgoPr *runCgoProvider
@@ -805,12 +812,24 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 			coverPr = pr
 		case *checkCacheProvider:
 			cacheProvider = pr
+			cacheCheck = dep
 		case *runCgoProvider:
 			runCgoPr = pr
 		}
 	}
 	if cacheProvider == nil {
 		base.Fatalf("internal error: could not find checkCacheProvider")
+	}
+
+	if cacheProvider.need == needBuild && coalesceArchive != nil {
+		release, hit, err := coalesceArchive(ctx, b, a, cacheCheck)
+		if release != nil {
+			defer release()
+		}
+		if err != nil || hit {
+			cacheProvider.synth = nil
+			return err
+		}
 	}
 
 	synth := cacheProvider.synth

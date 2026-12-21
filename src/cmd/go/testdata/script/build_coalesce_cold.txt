@@ -1,0 +1,474 @@
+[!GOOS:linux] skip 'observes waiting descriptors in /proc and warm cache events with inotify'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+go build -o $WORK/probe ./probe
+exec $WORK/probe
+
+-- go.mod --
+module example.com/coalesce
+
+go 1.27
+-- leaf/leaf.go --
+package leaf
+const Value = 1
+-- consumer/consumer.go --
+package consumer
+import "example.com/coalesce/leaf"
+const Value = leaf.Value
+-- other/other.go --
+package other
+const Value = 3
+-- cgopkg/cgopkg.go --
+package cgopkg
+
+/*
+int value() { return 1; }
+*/
+import "C"
+
+func Value() int {
+	return int(C.value())
+}
+-- probe/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func until(what string, ready func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	for !ready() {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			panic("timeout waiting for " + what)
+		}
+	}
+}
+
+func tool() {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	pkg := os.Getenv("TOOLEXEC_IMPORTPATH")
+	if filepath.Base(os.Args[1]) != "compile" || len(os.Args) < 3 || os.Args[2] == "-V=full" ||
+		(pkg != "example.com/coalesce/leaf" && pkg != "example.com/coalesce/other" &&
+			pkg != "example.com/coalesce/cgopkg") {
+		return
+	}
+	dir := os.Getenv("BARRIER")
+	marker, err := os.CreateTemp(dir, "compiled-")
+	must(err)
+	must(marker.Close())
+	until("publisher release", func() bool {
+		_, err := os.Stat(filepath.Join(dir, "open"))
+		return err == nil
+	})
+	if os.Getenv("CLAIM_REQUIRED") != "" && !ancestorHasClaim() {
+		panic("CLAIM_REQUIRED: no ancestor holds a build-*-a claim")
+	}
+}
+
+func parentPID(pid int) int {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if !strings.HasPrefix(line, "PPid:") {
+			continue
+		}
+		ppid, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")))
+		if err != nil {
+			return 0
+		}
+		return ppid
+	}
+	return 0
+}
+
+func claimFiles(pid int) []string {
+	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	fds, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var files []string
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if err != nil {
+			continue
+		}
+		if strings.HasPrefix(filepath.Base(path), "build-") && strings.HasSuffix(path, "-a") {
+			files = append(files, path)
+		}
+	}
+	return files
+}
+
+func ancestorHasClaim() bool {
+	for pid := parentPID(os.Getpid()); pid > 0; {
+		if len(claimFiles(pid)) > 0 {
+			return true
+		}
+		next := parentPID(pid)
+		if next == pid {
+			return false
+		}
+		pid = next
+	}
+	return false
+}
+
+func cacheProg() {
+	enc := json.NewEncoder(os.Stdout)
+	if err := enc.Encode(struct {
+		KnownCommands []string
+	}{KnownCommands: []string{"close"}}); err != nil {
+		return
+	}
+	dec := json.NewDecoder(os.Stdin)
+	for {
+		var req struct {
+			ID      int64
+			Command string
+		}
+		if err := dec.Decode(&req); err != nil {
+			return
+		}
+		resp := struct {
+			ID int64
+		}{ID: req.ID}
+		if err := enc.Encode(resp); err != nil {
+			return
+		}
+		if req.Command == "close" {
+			return
+		}
+	}
+}
+
+type group struct {
+	driver, dir, cache string
+	env []string
+	jobs []*job
+}
+
+type job struct {
+	cmd *exec.Cmd
+	log bytes.Buffer
+	out string
+	cancel context.CancelFunc
+}
+
+func newGroup(driver string) *group {
+	dir, err := os.MkdirTemp(os.Getenv("WORK"), "barrier-")
+	must(err)
+	return &group{driver: driver, dir: dir, cache: filepath.Join(dir, "cache")}
+}
+
+func (g *group) start(pkg string, flags ...string) *job {
+	exe, err := os.Executable()
+	must(err)
+	out := filepath.Join(g.dir, strconv.Itoa(len(g.jobs))+".a")
+	args := []string{"build", "-buildvcs=false", "-toolexec="+strconv.Quote(exe), "-o", out}
+	args = append(args, flags...)
+	return g.startArgs(append(args, pkg))
+}
+
+func (g *group) startList(pkg string, flags ...string) *job {
+	exe, err := os.Executable()
+	must(err)
+	args := []string{"list", "-toolexec="+strconv.Quote(exe)}
+	args = append(args, flags...)
+	return g.startArgs(append(args, pkg))
+}
+
+func (g *group) startArgs(args []string) *job {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	j := &job{cancel: cancel, out: filepath.Join(g.dir, strconv.Itoa(len(g.jobs))+".a")}
+	j.cmd = exec.CommandContext(ctx, g.driver, args...)
+	j.cmd.Env = append(os.Environ(), "GOCACHE="+g.cache, "BARRIER="+g.dir)
+	j.cmd.Env = append(j.cmd.Env, g.env...)
+	j.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	j.cmd.Cancel = func() error { return syscall.Kill(-j.cmd.Process.Pid, syscall.SIGKILL) }
+	j.cmd.WaitDelay = 2*time.Second
+	j.cmd.Stdout, j.cmd.Stderr = &j.log, &j.log
+	must(j.cmd.Start())
+	g.jobs = append(g.jobs, j)
+	return j
+}
+
+func (j *job) finish(want string) {
+	err := j.cmd.Wait()
+	j.cancel()
+	if (err != nil) != (want != "") || !strings.Contains(j.log.String(), want) {
+		panic(fmt.Sprintf("%s: %v, want %q: %s", j.cmd, err, want, &j.log))
+	}
+}
+
+func (g *group) close() {
+	for _, j := range g.jobs {
+		if j.cmd.ProcessState == nil {
+			j.cancel()
+			j.cmd.Wait()
+		}
+	}
+}
+
+func (j *job) claim() string {
+	dir := fmt.Sprintf("/proc/%d/fd", j.cmd.Process.Pid)
+	fds, err := os.ReadDir(dir)
+	must(err)
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if err == nil && strings.HasPrefix(filepath.Base(path), "build-") && strings.HasSuffix(path, "-a") {
+			return path
+		}
+	}
+	return ""
+}
+
+func (g *group) count() int {
+	files, err := filepath.Glob(filepath.Join(g.dir, "compiled-*"))
+	must(err)
+	return len(files)
+}
+
+func (g *group) barrier(n int) string {
+	g.start("./consumer")
+	until("first real compile", func() bool { return g.count() == 1 })
+	name := g.jobs[0].claim()
+	if name == "" {
+		panic("producer has no archive claim")
+	}
+	for i := 1; i < n; i++ {
+		g.start("./consumer")
+	}
+	for _, waiter := range g.jobs[1:] {
+		until("same-key waiter", func() bool { return waiter.claim() == name })
+	}
+	return name
+}
+
+func (g *group) release() {
+	must(os.WriteFile(filepath.Join(g.dir, "open"), nil, 0600))
+	for _, j := range g.jobs {
+		if j.cmd.ProcessState == nil {
+			j.finish("")
+		}
+	}
+}
+
+func cacheClaims(cache string) []string {
+	claims, err := filepath.Glob(filepath.Join(cache, "??", "build-*-a"))
+	must(err)
+	return claims
+}
+
+func (g *group) assertNoClaims() {
+	if claims := cacheClaims(g.cache); len(claims) != 0 {
+		panic(fmt.Sprint("claims after exit: ", claims))
+	}
+}
+
+func (g *group) check(want int) {
+	if got := g.count(); got != want {
+		panic(fmt.Sprintf("%s: got %d real compiles, want %d", g.driver, got, want))
+	}
+	if claims := cacheClaims(g.cache); len(claims) != 0 {
+		panic(fmt.Sprint("claims after exit: ", claims))
+	}
+}
+
+func shared(driver string, n int) {
+	g := newGroup(driver)
+	defer g.close()
+	g.barrier(n)
+	g.release()
+	g.check(1)
+	before := cacheClaims(g.cache)
+	fd, err := syscall.InotifyInit1(syscall.IN_NONBLOCK|syscall.IN_CLOEXEC)
+	must(err)
+	defer syscall.Close(fd)
+	for i := 0; i < 256; i++ {
+		dir := filepath.Join(g.cache, fmt.Sprintf("%02x", i))
+		must(os.MkdirAll(dir, 0700))
+		_, err = syscall.InotifyAddWatch(fd, dir, syscall.IN_CREATE)
+		must(err)
+	}
+	g.start("./consumer").finish("")
+	g.check(1)
+	if after := cacheClaims(g.cache); strings.Join(before, "\x00") != strings.Join(after, "\x00") {
+		panic(fmt.Sprintf("warm hit changed cache claims: before %v, after %v", before, after))
+	}
+	var events [4096]byte
+	for {
+		nread, err := syscall.Read(fd, events[:])
+		if err == syscall.EAGAIN {
+			break
+		}
+		must(err)
+		if bytes.Contains(events[:nread], []byte("build-")) {
+			panic("warm hit created a claim")
+		}
+		if nread == 0 {
+			break
+		}
+	}
+}
+
+func recovery(driver string) {
+	g := newGroup(driver)
+	defer g.close()
+	g.barrier(3)
+	g.start("./other")
+	until("disjoint compiler while producer paused", func() bool { return g.count() == 2 })
+	must(g.jobs[1].cmd.Process.Signal(os.Interrupt))
+	g.jobs[1].finishSignal(syscall.SIGINT)
+	must(syscall.Kill(-g.jobs[0].cmd.Process.Pid, syscall.SIGKILL))
+	g.jobs[0].finishSignal(syscall.SIGKILL)
+	until("replacement producer", func() bool { return g.count() == 3 })
+	g.release()
+	g.check(3)
+}
+
+func (j *job) finishSignal(sig syscall.Signal) {
+	err := j.cmd.Wait()
+	j.cancel()
+	if err != nil && j.cmd.ProcessState.Sys().(syscall.WaitStatus).Signal() == sig {
+		return
+	}
+	if sig == syscall.SIGINT && err != nil && strings.Contains(j.log.String(), "context canceled") {
+		return
+	}
+	panic(fmt.Sprintf("driver: %v, want %v: %s", err, sig, &j.log))
+}
+
+func read(name string) []byte {
+	b, err := os.ReadFile(name)
+	must(err)
+	return b
+}
+
+func drift(driver string) {
+	g := newGroup(driver)
+	defer g.close()
+	g.barrier(2)
+	const path = "leaf/leaf.go"
+	original := read(path)
+	must(os.WriteFile(path, bytes.Replace(original, []byte("= 1"), []byte("= 2"), 1), 0600))
+	must(os.WriteFile(filepath.Join(g.dir, "open"), nil, 0600))
+	g.jobs[0].finish("input changed during build")
+	g.jobs[1].finish("")
+	g.check(2)
+	g.start("./consumer").finish("")
+	g.check(2)
+	clean := g.start("./consumer", "-a")
+	clean.finish("")
+	if !bytes.Equal(read(clean.out), read(g.jobs[1].out)) {
+		panic("waiter's archive differs from a clean build")
+	}
+	must(os.WriteFile(path, original, 0600))
+	g.start("./consumer").finish("")
+	g.check(4)
+}
+
+func unpublished(driver string) {
+	g := newGroup(driver)
+	var fs syscall.Statfs_t
+	if syscall.Statfs("/dev/shm", &fs) == nil {
+		free := uint64(fs.Bavail)*uint64(fs.Bsize)
+		if free >= 8<<20 && free < 512<<20 {
+			if dir, err := os.MkdirTemp("/dev/shm", "coalesce-"); err == nil {
+				defer os.RemoveAll(dir)
+				g.cache = dir
+			}
+		}
+	}
+	defer g.close()
+	g.env = append(g.env, "CLAIM_REQUIRED=1")
+	claim := g.barrier(2)
+	if filepath.Dir(g.cache) == g.dir {
+		index := filepath.Join(filepath.Dir(claim), strings.TrimPrefix(filepath.Base(claim), "build-"))
+		must(os.Mkdir(index, 0700))
+	}
+	g.release()
+	g.check(2)
+	g.start("./consumer").finish("")
+	g.check(3)
+}
+
+func excluded(driver string) {
+	exe, err := os.Executable()
+	must(err)
+	run := func(env []string, start func(*group) *job) {
+		g := newGroup(driver)
+		defer g.close()
+		g.env = append(g.env, env...)
+		start(g)
+		until("paused excluded compile", func() bool { return g.count() == 1 })
+		g.assertNoClaims()
+		g.release()
+		g.check(1)
+	}
+	run([]string{"GODEBUG=gocacheverify=1"}, func(g *group) *job {
+		return g.start("./consumer")
+	})
+	run([]string{"GOCACHEPROG=" + exe, "COALESCE_CACHEPROG=1"}, func(g *group) *job {
+		return g.start("./consumer")
+	})
+	run(nil, func(g *group) *job {
+		return g.startList("./consumer", "-export")
+	})
+	run(nil, func(g *group) *job {
+		return g.startList("./consumer", "-export", "-compiled")
+	})
+	if _, err := exec.LookPath("gcc"); err == nil {
+		run([]string{"CGO_ENABLED=1"}, func(g *group) *job {
+			return g.start("./cgopkg")
+		})
+	}
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		tool()
+		return
+	}
+	if os.Getenv("COALESCE_CACHEPROG") == "1" {
+		cacheProg()
+		return
+	}
+	goexe := os.Getenv("TESTGO_EXE")
+	for _, driver := range []string{goexe, filepath.Join(filepath.Dir(goexe), "logos")} {
+		for _, n := range []int{1, 2, 4, 8} {
+			shared(driver, n)
+		}
+		recovery(driver)
+		drift(driver)
+		unpublished(driver)
+		excluded(driver)
+	}
+}

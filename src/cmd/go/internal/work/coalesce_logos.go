@@ -1,0 +1,273 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd
+
+package work
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"time"
+
+	"cmd/go/internal/base"
+	"cmd/go/internal/cache"
+	"cmd/go/internal/cfg"
+	"cmd/go/internal/fsys"
+	"cmd/internal/buildid"
+)
+
+func init() {
+	coalesceArchive = coalesceColdArchive
+}
+
+var (
+	checkVerifyMode sync.Once
+	verifyMode      bool
+)
+
+func localArchiveCache(b *Builder, a *Action) *cache.DiskCache {
+	if cfg.BuildA || cfg.BuildN || cfg.BuildToolchainName != "gc" || b.IsCmdList || b.NeedExport || b.NeedCompiledGoFiles || logosNoCacheReason(a) != "" {
+		return nil
+	}
+	if !ordinaryArchive(a) {
+		return nil
+	}
+	dc, ok := cache.Default().(*cache.DiskCache)
+	if !ok {
+		return nil
+	}
+	checkVerifyMode.Do(func() {
+		_, err := dc.Get(a.actionID)
+		verifyMode = errors.Is(err, cache.ErrVerifyMode)
+	})
+	if verifyMode {
+		return nil
+	}
+	return dc
+}
+
+func ordinaryArchive(a *Action) bool {
+	p := a.Package
+	return a.Mode == "build" && !a.needVet && a.inputSnapshot != nil && !p.UsesCgo() && !p.UsesSwig() &&
+		p.Internal.Cover.Mode == "" && len(p.Internal.Gcflags) == 0 && os.Getenv("GOSSAFUNC") == "" && os.Getenv("GOCOMPILEDEBUG") == ""
+}
+
+const archiveElectionLimit = 30 * time.Second
+
+func coalesceColdArchive(ctx context.Context, b *Builder, a, check *Action) (release func(), hit bool, err error) {
+	dc := localArchiveCache(b, a)
+	if dc == nil {
+		return nil, false, nil
+	}
+	dir, _, err := cache.DefaultDir()
+	if err != nil {
+		return nil, false, err
+	}
+	id := a.actionID
+	deadline := time.Now().Add(archiveElectionLimit)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	backoff := time.Millisecond
+	for {
+		release, err = lockArchive(ctx, dir, id, deadline)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return nil, false, nil
+			}
+			if errors.Is(err, context.Canceled) {
+				return nil, false, err
+			}
+			return nil, false, nil
+		}
+		fresh, err := b.refreshArchiveInputs(check, a, id)
+		if err != nil {
+			return release, false, err
+		}
+		if fresh == id {
+			hit, err = b.recheckArchive(dc, a, id)
+			if err != nil {
+				return release, hit, err
+			}
+			if hit {
+				if release != nil {
+					release()
+				}
+				return nil, true, nil
+			}
+			if release != nil {
+				return release, false, nil
+			}
+			// Cache is still cold and we do not own the lock; back off and retry until the deadline.
+			if !time.Now().Before(deadline) {
+				return nil, false, nil
+			}
+			delay := backoff + rand.N(backoff)
+			backoff = min(2*backoff, 20*time.Millisecond)
+			delay = min(delay, time.Until(deadline))
+			if delay <= 0 {
+				return nil, false, nil
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					return nil, false, nil
+				}
+				return nil, false, ctx.Err()
+			case <-base.Interrupted:
+				timer.Stop()
+				return nil, false, context.Canceled
+			case <-timer.C:
+			}
+			continue
+		}
+		if id != a.actionID {
+			return release, false, fmt.Errorf("input changed during build: %s", a.Package.ImportPath)
+		}
+		if release != nil {
+			release()
+			release = nil
+		}
+		id = fresh
+	}
+}
+
+func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cache.ActionID, error) {
+	var readErr error
+	fresh, synth, files := b.buildActionIDWithHash(check, func(path string) string {
+		sum, err := cache.ReadFileHash(fsys.Actual(path))
+		if err != nil {
+			readErr = fmt.Errorf("input changed during build: %s: %w", path, err)
+			return ""
+		}
+		return buildid.HashToString(sum)
+	})
+	if readErr != nil || fresh != id || fresh == a.actionID {
+		return fresh, readErr
+	}
+	a.inputSnapshot = &inputSnapshot{files: files}
+	check.Provider.(*checkCacheProvider).synth = synth
+	return fresh, a.inputSnapshot.captureFileInfo()
+}
+
+func (b *Builder) recheckArchive(dc *cache.DiskCache, a *Action, id cache.ActionID) (bool, error) {
+	if id == a.actionID {
+		if _, err := dc.Get(id); err != nil {
+			return false, nil
+		}
+	}
+	if !b.useCache(a, id, "", !b.quietVetCompile(a)) {
+		return false, nil
+	}
+	if file := changedInput(a); file != "" {
+		return false, fmt.Errorf("input changed during build: %s", file)
+	}
+	return true, nil
+}
+
+func lockArchive(ctx context.Context, dir string, id cache.ActionID, deadline time.Time) (func(), error) {
+	name := filepath.Join(dir, fmt.Sprintf("%02x", id[0]), fmt.Sprintf("build-%x-a", id))
+	backoff := time.Millisecond
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-base.Interrupted:
+			return nil, context.Canceled
+		default:
+		}
+		if err := os.MkdirAll(filepath.Dir(name), 0777); err != nil {
+			return nil, err
+		}
+		f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0666)
+		if err != nil {
+			return nil, err
+		}
+		owned, err := waitArchiveLock(ctx, f, deadline)
+		if !owned {
+			f.Close()
+			return nil, err
+		}
+		held, err1 := f.Stat()
+		if err1 != nil {
+			f.Close()
+			return nil, err1
+		}
+		current, err2 := os.Stat(name)
+		if err2 != nil && !errors.Is(err2, os.ErrNotExist) {
+			f.Close()
+			return nil, err2
+		}
+		if err2 != nil || !os.SameFile(held, current) {
+			// Stale inode: close and reopen the claim path after backing off.
+			f.Close()
+			delay := backoff + rand.N(backoff)
+			backoff = min(2*backoff, 20*time.Millisecond)
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				return nil, nil
+			}
+			delay = min(delay, remaining)
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-base.Interrupted:
+				timer.Stop()
+				return nil, context.Canceled
+			case <-timer.C:
+			}
+			continue
+		}
+		return func() {
+			os.Remove(name)
+			f.Close()
+		}, nil
+	}
+}
+
+func waitArchiveLock(ctx context.Context, f *os.File, deadline time.Time) (bool, error) {
+	var timer *time.Timer
+	for backoff := time.Millisecond; ; backoff = min(2*backoff, 20*time.Millisecond) {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return true, nil
+		}
+		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+			return false, err
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, nil
+		}
+		delay := backoff + rand.N(backoff)
+		if delay > remaining {
+			delay = remaining
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			timer.Reset(delay)
+		}
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, ctx.Err()
+		case <-base.Interrupted:
+			timer.Stop()
+			return false, context.Canceled
+		case <-timer.C:
+		}
+	}
+}
