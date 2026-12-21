@@ -6,6 +6,8 @@ package lsp
 
 import (
 	"bytes"
+	"cmd/go/internal/cfg"
+	"cmd/go/internal/str"
 	"context"
 	"encoding/json"
 	"maps"
@@ -30,6 +32,9 @@ type unit struct {
 	retry bool
 
 	diagVersions map[string]int
+
+	// outsideUsed records mirrors admitted by the latest consumer overlay; guarded by store.mu.
+	outsideUsed map[string]bool
 
 	gen int
 
@@ -133,14 +138,16 @@ func (s *store) touchLocked(path string) {
 	if s.units[dir] == nil {
 		s.units[dir] = &unit{dir: dir}
 	}
-	s.invalidateLocked(dir, true)
+	s.invalidateLocked(dir, "", true)
 }
 
-// Outside edits (own=false) skip the unit for dir itself: activateOutside
-// promotes same-directory docs on request.
-func (s *store) invalidateLocked(dir string, own bool) {
+// invalidateLocked requires the caller to hold s.mu (caller-holds-mu).
+// Own edits dirty only their unit; outside edits dirty a unit when
+// path is in u.outsideUsed or when the unit is a tracked importer of
+// dir.
+func (s *store) invalidateLocked(dir, path string, own bool) {
 	for _, u := range s.units {
-		if (u.dirs[dir] && u.dir != dir) || (own && u.dir == dir) {
+		if (own && u.dir == dir) || (u.dirs[dir] && u.dir != dir) || (path != "" && u.outsideUsed[path]) {
 			u.dirty = true
 			u.gen++
 			u.hintsOK = false
@@ -160,7 +167,7 @@ func (s *store) putOutside(path string, t *text) {
 	if t == nil {
 		if _, ok := s.outside[path]; ok {
 			delete(s.outside, path)
-			s.invalidateLocked(filepath.Dir(path), false)
+			s.invalidateLocked(filepath.Dir(path), path, false)
 		}
 		return
 	}
@@ -168,7 +175,7 @@ func (s *store) putOutside(path string, t *text) {
 		return
 	}
 	s.outside[path] = t
-	s.invalidateLocked(filepath.Dir(path), false)
+	s.invalidateLocked(filepath.Dir(path), path, false)
 }
 
 func (s *store) dropOutside(path string) {
@@ -178,6 +185,17 @@ func (s *store) dropOutside(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.outside, path)
+}
+
+// pruneOutsideUsedLocked deletes used paths outside u.dir/u.dirs.
+// The caller holds mu.
+func (s *store) pruneOutsideUsedLocked(u *unit) {
+	for path := range u.outsideUsed {
+		dir := filepath.Dir(path)
+		if dir != u.dir && !u.dirs[dir] {
+			delete(u.outsideUsed, path)
+		}
+	}
 }
 
 func (s *store) dropUnitLocked(dir string) {
@@ -201,21 +219,55 @@ func (s *store) unitNeed() map[string]bool {
 	return need
 }
 
+// inModCache reports whether path is under cfg.GOMODCACHE. An empty
+// modcache matches nothing (an empty prefix would match everything in
+// str.HasFilePathPrefix), and a sibling such as "modcache-outside"
+// does not match: str.HasFilePathPrefix is the same separator-aware
+// comparison used for cfg.GOMODCACHE in modindex.
+func inModCache(path string) bool {
+	modcache := cfg.GOMODCACHE
+	if modcache == "" {
+		return false
+	}
+	return str.HasFilePathPrefix(filepath.Clean(path), filepath.Clean(modcache))
+}
+
 // overlayLocked snapshots buffers and versions for compilation.
-// The caller holds mu. Outside mirrors are compiler input only;
-// workspace documents win, and versions are doc-only (outside mirrors
-// have no version).
-func (s *store) overlayLocked() (buffers map[string][]byte, versions map[string]int) {
+// The caller holds mu. A non-nil consumer's outsideUsed is cleared
+// and rebuilt under mu during the outside loop: all admitted mirrors
+// are recorded while the consumer's flight is pending, and otherwise
+// only same-directory and tracked-importer mirrors are recorded. A
+// nil consumer leaves consumer state intact.
+func (s *store) overlayLocked(consumer *unit) (buffers map[string][]byte, versions map[string]int) {
+	if consumer != nil {
+		clear(consumer.outsideUsed)
+	}
+	pending := consumer != nil && s.flights[consumer.dir] != nil
 	buffers = make(map[string][]byte, len(s.docs)+len(s.outside))
 	versions = make(map[string]int, len(s.docs))
 	for path, doc := range s.docs {
-		buffers[path] = doc.text.data
 		versions[path] = doc.version
+		if inModCache(path) {
+			continue
+		}
+		buffers[path] = doc.text.data
 	}
 	// Outside mirrors are compiler input only; workspace documents win.
 	for path, t := range s.outside {
+		if inModCache(path) {
+			continue
+		}
 		if _, ok := buffers[path]; !ok && t != nil {
 			buffers[path] = t.data
+			if consumer != nil {
+				dir := filepath.Dir(path)
+				if pending || dir == consumer.dir || consumer.dirs[dir] {
+					if consumer.outsideUsed == nil {
+						consumer.outsideUsed = make(map[string]bool)
+					}
+					consumer.outsideUsed[path] = true
+				}
+			}
 		}
 	}
 	return buffers, versions
@@ -258,7 +310,7 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
-		buffers, versions := p.st.overlayLocked()
+		buffers, versions := p.st.overlayLocked(u)
 		p.st.mu.Unlock()
 
 		low, diags, err := p.compile(ctx, dir, buffers)
@@ -339,6 +391,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	for _, d := range low.Dirs {
 		u.dirs[d] = true
 	}
+	p.st.pruneOutsideUsedLocked(u)
 	u.diags = diags
 	u.diagVersions = versions
 	u.hintsOK = false

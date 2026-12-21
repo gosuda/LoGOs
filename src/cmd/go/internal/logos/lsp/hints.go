@@ -104,7 +104,11 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u == nil {
 		return hintsSnapshot{}
 	}
-	buffers, versions := p.st.overlayLocked()
+	consumer := u
+	if u.hintsOK {
+		consumer = nil
+	}
+	buffers, versions := p.st.overlayLocked(consumer)
 	if u.hintsOK {
 		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints, buffers: buffers, versions: versions}
 	}

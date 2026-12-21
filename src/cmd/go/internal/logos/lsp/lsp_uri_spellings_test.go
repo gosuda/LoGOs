@@ -293,6 +293,77 @@ func TestProxyOutsidePackageUsesNewSibling(t *testing.T) {
 	}
 }
 
+func TestProxyPathlessSymbolConsumesOutsideSiblingThenCloseDropsIt(t *testing.T) {
+	f := newFixture(t, nil, fixtureOptions{})
+	dir := t.TempDir()
+	target := filepath.Join(dir, "a.lgo")
+	sibling := filepath.Join(dir, "b.lgo")
+	const siblingText = "package a\nconst sibling = 7\n"
+	const targetEdited = aLgo + "// a-edit\n"
+	open := func(path, text string) {
+		f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+			URI: pathURI(path), LanguageID: "logos", Version: 1, Text: text,
+		}})
+	}
+	hoverTarget := func(text string) {
+		pos := findPos(t, text, "ReadFile(path)?", 0)
+		f.client.call("textDocument/hover", positionParams(pathURI(target), pos))
+		f.sync()
+	}
+
+	open(target, aLgo)
+	hoverTarget(aLgo)
+	calls := f.comp.bufferCalls()
+	if len(calls) == 0 {
+		t.Fatal("hover activating a.lgo compiled nothing")
+	}
+	if got := string(calls[len(calls)-1][target]); got != aLgo {
+		t.Errorf("activation compilation saw a.lgo %q, want %q", got, aLgo)
+	}
+	if _, ok := calls[len(calls)-1][sibling]; ok {
+		t.Error("activation compilation saw the sibling before it opened")
+	}
+	activated := len(calls)
+
+	open(sibling, siblingText)
+	f.sync()
+	if got := len(f.comp.bufferCalls()); got != activated {
+		t.Errorf("opening the sibling caused %d compilations, want none (no unsolicited activation)", got-activated)
+	}
+
+	f.client.notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: pathURI(target), Version: 2},
+		ContentChanges: []contentChange{{Text: targetEdited}},
+	})
+	f.client.call("workspace/symbol", map[string]any{"query": "sibling"})
+	calls = f.comp.bufferCalls()
+	if len(calls) <= activated {
+		t.Fatal("pathless workspace/symbol compiled nothing for the edited a.lgo")
+	}
+	consumedCount := len(calls)
+	if string(calls[consumedCount-1][target]) != targetEdited {
+		t.Errorf("pathless compilation saw a.lgo %q, want the edit %q", calls[consumedCount-1][target], targetEdited)
+	}
+	if string(calls[consumedCount-1][sibling]) != siblingText {
+		t.Fatalf("pathless compilation did not consume the unpromoted sibling: %v", calls[consumedCount-1])
+	}
+
+	f.client.notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: pathURI(sibling)}})
+	hoverTarget(targetEdited)
+	calls = f.comp.bufferCalls()
+	if len(calls) <= consumedCount {
+		t.Fatalf("hover after closing the sibling reused the consumed compilation %v, want a fresh one without it", calls[consumedCount-1])
+	}
+	for i, input := range calls[consumedCount:] {
+		if stale, ok := input[sibling]; ok {
+			t.Errorf("compilation %d after the sibling close reused its unsaved text %q", consumedCount+i, stale)
+		}
+		if got := string(input[target]); got != targetEdited {
+			t.Errorf("compilation %d after the sibling close saw a.lgo %q, want the edit %q", consumedCount+i, got, targetEdited)
+		}
+	}
+}
+
 func TestProxyOutsideDependencyEdits(t *testing.T) {
 	depDir, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
