@@ -379,48 +379,39 @@ func storeFloat64Value[T ~float64](dst *T, src driver.Value) error {
 	return nil
 }
 
-func storeBytesValue(dst *[]byte, src driver.Value) error {
+func driverBytes(src driver.Value) ([]byte, bool) {
 	switch s := src.(type) {
 	case nil:
-		*dst = nil
-		return nil
+		return nil, true
 	case string:
-		*dst = []byte(s)
-		return nil
+		return []byte(s), true
 	case []byte:
-		*dst = bytes.Clone(s)
-		return nil
+		return bytes.Clone(s), true
 	case time.Time:
-		*dst = s.AppendFormat(make([]byte, 0, len(time.RFC3339Nano)), time.RFC3339Nano)
-		return nil
+		return s.AppendFormat(make([]byte, 0, len(time.RFC3339Nano)), time.RFC3339Nano), true
 	}
 	if b, ok := appendNumericValue(nil, src); ok {
-		*dst = b
-		return nil
+		return b, true
 	}
-	return unsupportedScan(dst, src)
+	return nil, false
+}
+
+func storeBytesValue(dst *[]byte, src driver.Value) error {
+	b, ok := driverBytes(src)
+	if !ok {
+		return unsupportedScan(dst, src)
+	}
+	*dst = b
+	return nil
 }
 
 func storeRawValue(dst *sql.RawBytes, src driver.Value) error {
-	switch s := src.(type) {
-	case nil:
-		*dst = nil
-		return nil
-	case string:
-		*dst = sql.RawBytes(s)
-		return nil
-	case []byte:
-		*dst = sql.RawBytes(bytes.Clone(s))
-		return nil
-	case time.Time:
-		*dst = sql.RawBytes(s.AppendFormat(make([]byte, 0, len(time.RFC3339Nano)), time.RFC3339Nano))
-		return nil
+	b, ok := driverBytes(src)
+	if !ok {
+		return unsupportedScan(dst, src)
 	}
-	if b, ok := appendNumericValue(nil, src); ok {
-		*dst = sql.RawBytes(b)
-		return nil
-	}
-	return unsupportedScan(dst, src)
+	*dst = sql.RawBytes(b)
+	return nil
 }
 
 func storeUUIDValue(dst *uuid.UUID, src driver.Value) error {
