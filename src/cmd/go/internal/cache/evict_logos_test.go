@@ -28,20 +28,18 @@ func setEntryTimes(t *testing.T, c *DiskCache, id ActionID, out OutputID, when t
 }
 
 // requireEvictLockSupport skips tests that require working cross-process
-// exclusive file locks on targets where evict_lock_other_logos.go returns
+// shared and exclusive file locks on targets where evict_lock_other_logos.go returns
 // errors.ErrUnsupported (such as AIX, Solaris, and Plan 9).
 func requireEvictLockSupport(t *testing.T, dir string) {
 	t.Helper()
-	lockPath := filepath.Join(dir, evictLockFileName)
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
+	// Probe the same filesystem without creating the production lock file.
+	f, err := os.CreateTemp(dir, "evict-lock-probe-")
 	if err != nil {
-		t.Fatalf("open lock file: %v", err)
+		t.Fatalf("open lock probe: %v", err)
 	}
+	defer os.Remove(f.Name())
+	defer f.Close()
 	locked, lockErr := tryLockFileExclusive(f)
-	if locked {
-		_ = unlockFile(f)
-	}
-	_ = f.Close()
 	if errors.Is(lockErr, errors.ErrUnsupported) {
 		t.Skipf("skipping: exclusive eviction locks are unsupported (%v)", lockErr)
 	}
@@ -50,6 +48,17 @@ func requireEvictLockSupport(t *testing.T, dir string) {
 	}
 	if !locked {
 		t.Fatalf("probe exclusive lock unexpectedly busy")
+	}
+	if err := unlockFile(f); err != nil {
+		t.Fatalf("unlock probe: %v", err)
+	}
+	if err := lockFileShared(f); errors.Is(err, errors.ErrUnsupported) {
+		t.Skipf("skipping: shared eviction locks are unsupported (%v)", err)
+	} else if err != nil {
+		t.Fatalf("probe shared lock: %v", err)
+	}
+	if err := unlockFile(f); err != nil {
+		t.Fatalf("unlock shared probe: %v", err)
 	}
 }
 
@@ -755,7 +764,14 @@ func TestEvictDisabledDoesNotLeakReuseMarkersAndTrimPrunesOrphans(t *testing.T) 
 	if err := os.Chtimes(marker, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Trim(); err != nil {
+	if err := c.Trim(); errors.Is(err, errors.ErrUnsupported) {
+		// The trim.txt lock is independent of the eviction lock. Trim must
+		// stop before deleting anything if this lock is unavailable.
+		if _, err := os.Lstat(marker); err != nil {
+			t.Fatalf("marker lost after unsupported Trim: %v", err)
+		}
+		return
+	} else if err != nil {
 		t.Fatalf("Trim: %v", err)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
@@ -830,51 +846,33 @@ func TestEvictLockUnsupportedAndOpenErrorBlockDeletion(t *testing.T) {
 	setEntryTimes(t, c, id, out, old)
 
 	orig := tryLockExclusive
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, fs.ErrPermission // non-ErrUnsupported lock failure
-	}
 	defer func() { tryLockExclusive = orig }()
-
 	policy := EvictPolicy{
 		SoftBudgetBytes:   1024,
-		OneUseGrace:       1 * time.Hour,
-		MixedVersionGrace: 1 * time.Hour,
+		OneUseGrace:       time.Hour,
+		MixedVersionGrace: time.Hour,
 	}
-	res, err := c.Evict(policy)
-	if err == nil || res.SkippedReason != "lock-error" {
-		t.Fatalf("expected lock-error, got res=%+v err=%v", res, err)
+	for _, tc := range []struct {
+		cause  error
+		reason string
+	}{
+		{fs.ErrPermission, "lock-error"},
+		{os.ErrInvalid, "lock-error"},
+		{errors.ErrUnsupported, "lock-unsupported"},
+	} {
+		tryLockExclusive = func(*os.File) (bool, error) {
+			return false, fmt.Errorf("lock: %w", tc.cause)
+		}
+		res, err := c.Evict(policy)
+		if !errors.Is(err, tc.cause) || res.SkippedReason != tc.reason || res.Triggered {
+			t.Fatalf("Evict with %v = %+v, %v", tc.cause, res, err)
+		}
+		for _, path := range []string{c.fileName(id, "a"), c.fileName(out, "d")} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("entry lost after %v: %v", tc.cause, err)
+			}
+		}
 	}
-	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
-		t.Fatalf("output deleted despite lock-error: %v", err)
-	}
-
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, fmt.Errorf("wrap: %w", fs.ErrPermission)
-	}
-	_ = orig
-	// Also verify ErrUnsupported path.
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, os.ErrInvalid
-	}
-	_ = policy
-	// Direct ErrUnsupported check via errors.Is in evict_logos.go is exercised by replacing with a sentinel.
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, testErrUnsupported{}
-	}
-	res2, err2 := c.Evict(policy)
-	if err2 == nil || res2.SkippedReason != "lock-unsupported" {
-		t.Fatalf("expected lock-unsupported, got res=%+v err=%v", res2, err2)
-	}
-	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
-		t.Fatalf("output deleted despite lock-unsupported: %v", err)
-	}
-}
-
-type testErrUnsupported struct{}
-
-func (testErrUnsupported) Error() string { return "unsupported" }
-func (testErrUnsupported) Is(target error) bool {
-	return target == errors.ErrUnsupported
 }
 
 func TestEvictCopyFileReuseRefreshesMtimeAndPreventsDeletion(t *testing.T) {
@@ -1143,69 +1141,113 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	}
 }
 
-func TestEvictGetCoordinatesWithExclusiveLock(t *testing.T) {
-	dir := t.TempDir()
-	requireEvictLockSupport(t, dir)
-	c, err := Open(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	base := time.Unix(1_700_000_000, 0)
-	c.now = func() time.Time { return base }
-
-	id := ActionID(dummyID(210))
-	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("g"), 4096)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	old := base.Add(-48 * time.Hour)
-	setEntryTimes(t, c, id, out, old)
-
-	// Hold the exclusive eviction lock, start Get, delete both files under the
-	// lock, then release: Get must block until release and observe a miss.
-	c.evict.putRW.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, gerr := c.Get(id)
-		done <- gerr
-	}()
-	select {
-	case gerr := <-done:
-		c.evict.putRW.Unlock()
-		t.Fatalf("Get completed while exclusive eviction lock was held: err=%v", gerr)
-	case <-time.After(30 * time.Millisecond):
-	}
-	if err := os.Remove(c.fileName(id, "a")); err != nil {
-		c.evict.putRW.Unlock()
-		t.Fatal(err)
-	}
-	if err := os.Remove(c.fileName(out, "d")); err != nil {
-		c.evict.putRW.Unlock()
-		t.Fatal(err)
-	}
-	c.evict.putRW.Unlock()
-
-	if gerr := <-done; gerr == nil {
-		t.Fatalf("expected Get to miss after coordinated eviction deleted the entry")
-	}
-
-	// A successful Get refreshes both action and payload mtimes before returning.
-	id2 := ActionID(dummyID(211))
-	out2, _, err := c.Put(id2, bytes.NewReader(bytes.Repeat([]byte("h"), 4096)))
-	if err != nil {
-		t.Fatal(err)
-	}
-	setEntryTimes(t, c, id2, out2, old)
-	if _, err := c.Get(id2); err != nil {
-		t.Fatalf("Get(id2): %v", err)
-	}
-	for _, p := range []string{c.fileName(id2, "a"), c.fileName(out2, "d")} {
-		fi, err := os.Stat(p)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !fi.ModTime().Equal(base) {
-			t.Fatalf("%s mtime = %v, want %v after Get", p, fi.ModTime(), base)
-		}
+// The clock hook runs after the existing payload or action has been read,
+// but before its timestamp is refreshed. The two DiskCache values share only
+// the on-disk lock, not putRW. No goroutine or sleep is needed.
+func TestEvictFirstSweepCoordinatesWithCacheIO(t *testing.T) {
+	for _, op := range []string{"put", "optional", "get"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			requireEvictLockSupport(t, dir)
+			actor, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sweeper, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1_700_000_000, 0)
+			old := now.Add(-48 * time.Hour)
+			actor.now = func() time.Time { return old }
+			sweeper.now = func() time.Time { return now }
+			payload := bytes.Repeat([]byte("g"), 8192)
+			seedID := ActionID(dummyID(210))
+			out, _, err := actor.Put(seedID, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			setEntryTimes(t, actor, seedID, out, old)
+			// Only the isolated fixture is quiescent here. Restore the initial
+			// no-lock-file state; production must never remove a live lock file.
+			lockPath := filepath.Join(dir, evictLockFileName)
+			if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(lockPath); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected absent lock before I/O: %v", err)
+			}
+			policy := EvictPolicy{
+				SoftBudgetBytes:   1024,
+				OneUseGrace:       time.Hour,
+				MixedVersionGrace: time.Hour,
+			}
+			// Keep actor eviction disabled throughout. Only the sweep explicitly
+			// requests eviction, after the actor enters the critical section.
+			swept := false
+			actor.now = func() time.Time {
+				if !swept {
+					swept = true
+					if actor.evict.putRW.TryLock() {
+						actor.evict.putRW.Unlock()
+						t.Fatal("local sweep lock was available during I/O")
+					}
+					res, err := sweeper.Evict(policy)
+					if err != nil || res.Triggered || res.SkippedReason != "lock-busy" {
+						t.Fatalf("first sweep during %s = %+v, %v; want lock-busy", op, res, err)
+					}
+				}
+				return now
+			}
+			id := seedID
+			if op != "get" {
+				id = ActionID(dummyID(211))
+				put := actor.Put
+				if op == "optional" {
+					actor.freeSpace.availableFn = func(string) (uint64, bool) { return 1 << 40, true }
+					put = actor.PutOptional
+				}
+				got, _, err := put(id, bytes.NewReader(payload))
+				if err != nil || got != out {
+					t.Fatalf("Put = %x, %v; want %x", got, err, out)
+				}
+				if !swept {
+					t.Fatal("sweep hook did not run during Put")
+				}
+				info, err := os.Stat(actor.fileName(out, "d"))
+				if err != nil || !info.ModTime().Equal(now) {
+					t.Fatalf("payload timestamp before Get: %v, %v", info, err)
+				}
+			}
+			ent, err := actor.Get(id)
+			if err != nil || ent.OutputID != out {
+				t.Fatalf("Get = %+v, %v; want output %x", ent, err, out)
+			}
+			if !swept {
+				t.Fatal("sweep hook did not run")
+			}
+			got, err := os.ReadFile(actor.fileName(out, "d"))
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("payload after I/O = %d bytes, %v", len(got), err)
+			}
+			for _, path := range []string{actor.fileName(id, "a"), actor.fileName(out, "d")} {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !info.ModTime().Equal(now) {
+					t.Fatalf("%s mtime = %v, want %v", path, info.ModTime(), now)
+				}
+			}
+			// Positive control: once I/O returns, the same cache can sweep.
+			sweeper.now = func() time.Time { return now.Add(48 * time.Hour) }
+			res, err := sweeper.Evict(policy)
+			if err != nil || !res.Triggered || res.ReclaimedOutputs != 1 {
+				t.Fatalf("sweep after %s = %+v, %v; want one reclaimed output", op, res, err)
+			}
+			if _, err := actor.Get(id); err == nil {
+				t.Fatal("Get succeeded after eviction")
+			}
+		})
 	}
 }
