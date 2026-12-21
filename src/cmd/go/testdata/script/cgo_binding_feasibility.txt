@@ -3,6 +3,9 @@
 # cgobindings mode, so the probe records that a consumer that imports "C"
 # still needs a working C compiler, and that the conventional cgo control
 # agrees with C's own sizeof and offsetof for a struct with padding.
+# On Darwin the library gets explicit @rpath/libx.so install name so dyld
+# resolves it through the consumer rpath.
+# On Linux plain -shared linkage is unchanged.
 
 [!cgo] skip 'cgo is not available'
 [!GOOS:linux] [!GOOS:darwin] skip 'POSIX shared-library consumer'
@@ -13,7 +16,8 @@ env GOTOOLCHAIN=local
 env CGO_ENABLED=1
 
 # Generation: a compiler builds the library once.
-cc -fPIC -shared -o ctrl/libx.so lib/x.c
+[GOOS:linux] cc -fPIC -shared -o ctrl/libx.so lib/x.c
+[GOOS:darwin] cc -fPIC -dynamiclib -install_name @rpath/libx.so -o ctrl/libx.so lib/x.c
 
 # Control: conventional cgo, linked against the same library.
 cd ctrl
@@ -21,11 +25,17 @@ go run .
 stdout '^add=3 addf=3.5 pairsize=\d+ pairoffc=\d+ sum=-7$'
 cd ..
 
-# Negative control: a package that imports "C" cannot be built when the
-# configured C compiler is unusable, so no binary is produced.
+# Negative control: a positive build with a working compiler proves the
+# fixture is good; discard that binary, change only CC to false,
+# and require cgo to die on that compiler with no output produced.
 cd nocc
-env CC=/bin/false
+env CC=cc
+go build -o $WORK/nocc$GOEXE .
+exists $WORK/nocc$GOEXE
+rm $WORK/nocc$GOEXE
+env CC=false
 ! go build -o $WORK/nocc$GOEXE .
+stderr 'cgo: exit status 2'
 ! exists $WORK/nocc$GOEXE
 cd ..
 
