@@ -441,7 +441,7 @@ func (z *zeroCopy) collectReturnWrites(body *syntax.BlockStmt, results []syntax.
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.FuncLit:
+		case *syntax.FuncLit, *syntax.LambdaExpr:
 			return false
 		case *syntax.ReturnStmt:
 			if n.Results != nil {

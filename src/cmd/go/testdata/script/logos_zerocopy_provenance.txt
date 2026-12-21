@@ -18,7 +18,9 @@ go 1.27
 package main
 
 import (
+	"comptime"
 	"fmt"
+	"strings"
 	"testing"
 	"unsafe"
 )
@@ -40,6 +42,23 @@ func deferred(raw []byte) (view const []byte, out string) {
 	return raw, ""
 }
 
+func apply(f func(string) []byte, s string) []byte { return f(s) }
+
+func lambdaResult[T any](s string) (view const []byte) {
+	_ = comptime.SizeOf[T]()
+	raw := apply(x => { return []byte(x) }, s)
+	raw[0] = 'L'
+	return
+}
+
+func lambdaUnrelated(s string) (view const []byte, out string) {
+	var callback func() int = () => { return 1 }
+	view = const []byte(s)
+	out = string(view)
+	_ = callback()
+	return
+}
+
 var sink string
 
 func main() {
@@ -57,6 +76,18 @@ func main() {
 	raw[0] = 'M'
 	if before != "mutable result" || delayed != "mutable result" {
 		panic("named result snapshot changed")
+	}
+	text := strings.Clone("lambda result")
+	lambdaResult[int](text)
+	if text != "lambda result" {
+		panic("lambda result aliased its string")
+	}
+	_, shared := lambdaUnrelated(s)
+	if shared != s || unsafe.StringData(shared) != unsafe.StringData(s) {
+		panic("unrelated lambda lost string backing")
+	}
+	if testing.AllocsPerRun(100, func() { _, sink = lambdaUnrelated(s) }) != 0 {
+		panic("unrelated lambda allocated")
 	}
 	fmt.Println("named results ok")
 }
