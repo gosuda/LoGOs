@@ -9,6 +9,7 @@ import (
 	"internal/testenv"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -205,4 +206,48 @@ func TestProxyUnsavedCloseRefreshesCompilerResults(t *testing.T) {
 		t.Fatalf("hover after discarding sibling overlay = %s", got)
 	}
 	wantRuns(2)
+}
+
+func TestProxySavedCloseKeepsSiblingCompilerDiagnostics(t *testing.T) {
+	f := newFixture(t, map[string]string{
+		"a/a.lgo":       aLgo,
+		"a/sibling.lgo": "package a\n\nconst siblingValue = 1\n",
+	}, fixtureOptions{})
+	aPath := f.path("a/a.lgo")
+	f.comp.setDiagnostics(filepath.Dir(aPath), compilerDiag(t, diagSpec{
+		Path: aPath, Severity: "deny", Message: "compiler: sibling diag",
+		Start: [2]int{1, 1}, End: [2]int{1, 8},
+	}))
+	f.open("a/a.lgo", 1)
+	f.open("a/sibling.lgo", 1)
+	f.client.call("logos/snapshotCounts", map[string]any{})
+	f.client.notification(func(m map[string]any) bool {
+		return m["uri"] == f.uri("a/a.lgo") && strings.Contains(string(toJSON(t, m["diagnostics"])), "compiler: sibling diag")
+	})
+	if got := len(f.comp.lowerCalls()); got != 1 {
+		t.Fatalf("lowerings = %d, want 1", got)
+	}
+	f.sync()
+	f.client.mu.Lock()
+	marker := len(f.client.msgs)
+	f.client.mu.Unlock()
+	f.client.notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: f.uri("a/sibling.lgo")}})
+	f.sync()
+	if got := len(f.comp.lowerCalls()); got != 1 {
+		t.Fatalf("saved close recompiled: lowerings = %d, want 1", got)
+	}
+	f.client.mu.Lock()
+	after := slices.Clone(f.client.msgs[marker:])
+	f.client.mu.Unlock()
+	for _, m := range after {
+		if m.Method != "textDocument/publishDiagnostics" {
+			continue
+		}
+		v, err := decode(m.Params)
+		root, _ := v.(map[string]any)
+		if err != nil || root == nil || root["uri"] != f.uri("a/a.lgo") {
+			continue
+		}
+		t.Errorf("saved close republished a/a.lgo diagnostics: %v", root["diagnostics"])
+	}
 }
