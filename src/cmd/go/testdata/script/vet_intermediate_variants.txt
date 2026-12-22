@@ -13,12 +13,17 @@ cp cycle log/cycle_test.go
 ! go vet ./log
 stderr 'import cycle not allowed in test'
 rm log/cycle_test.go
+! go vet -printf ./reuse/relay ./reuse/log
+stderr -count=1 'external_test.go:.*Report format %d'
+! go vet -printf ./assign/relay ./assign/log
+stderr -count=1 'external_test.go:.*Report format %d'
+go vet ./onlytest
 
 # Each external test imports helper, which imports all N roots. With an
 # explicit profile, even test-only dependencies unrelated to the roots
 # are split. A copy of the real analyzer at a custom tool path exercises
 # the full graph: N helpers, N shared packages and N leaves. The builtin
-# tools must retain all N helpers but only one shared package and leaf.
+# tools analyze the helper, shared package and leaf once each.
 [short] stop
 [compiler:gccgo] stop
 env TOOLDIR=$GOROOT/pkg/tool/${GOOS}_${GOARCH}
@@ -31,6 +36,18 @@ cp stderr full.diag
 cmp stderr full.diag
 go build -o $WORK/graph$GOEXE graph.go
 exec $WORK/graph$GOEXE generate 8
+go vet -vettool=$WORK/fullvet$GOEXE -a -work -debug-actiongraph=plainfull.json ./roots/...
+exec $WORK/graph$GOEXE plainfull 8 plainfull.json
+go vet -a -work -debug-actiongraph=plain.json ./roots/...
+exec $WORK/graph$GOEXE plain 8 plain.json
+go vet -debug-actiongraph=plainwarm.json ./roots/...
+exec $WORK/graph$GOEXE plainwarm 8 plainwarm.json
+! go fix -fixtool=$WORK/fullfix$GOEXE -diff ./roots/...
+stdout -count=1 '\+var _ any'
+cp stdout plain.diff
+! go fix -a -work -diff -debug-actiongraph=plain.json ./roots/...
+cmp stdout plain.diff
+exec $WORK/graph$GOEXE plain 8 plain.json
 go vet -vettool=$WORK/fullvet$GOEXE -a -work -pgo=profile -debug-actiongraph=full.json ./roots/...
 exec $WORK/graph$GOEXE full 8 full.json
 go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
@@ -53,9 +70,13 @@ go fix -diff -pgo=profile ./roots/...
 ! stdout .
 
 exec $WORK/graph$GOEXE generate 32
+go vet -a -work -debug-actiongraph=plain.json ./roots/...
+exec $WORK/graph$GOEXE plain 32 plain.json
 go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
 exec $WORK/graph$GOEXE cold 32 vet.json
 exec $WORK/graph$GOEXE generate 128
+go vet -a -work -debug-actiongraph=plain.json ./roots/...
+exec $WORK/graph$GOEXE plain 128 plain.json
 go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
 exec $WORK/graph$GOEXE cold 128 vet.json
 
@@ -109,6 +130,77 @@ package log_test
 import "example.org/relay"
 
 func probe() { relay.Report("%d", "text") }
+-- reuse/log/log.go --
+package log
+
+import "fmt"
+
+func Write(format string, a ...any) { fmt.Printf(format, a...) }
+-- reuse/log/export_test.go --
+package log
+
+const TestOnly = 1
+-- reuse/relay/relay.go --
+package relay
+
+import "example.org/reuse/log"
+
+func Report(format string, a ...any) { log.Write(format, a...) }
+-- reuse/log/external_test.go --
+package log_test
+
+import (
+	"example.org/reuse/log"
+	"example.org/reuse/relay"
+)
+
+func probe() { relay.Report("%d", "text") }
+
+var _ = log.TestOnly
+-- assign/log/log.go --
+package log
+
+var Write = func(format string, a ...any) {}
+-- assign/log/export_test.go --
+package log
+
+import "fmt"
+
+func init() {
+	Write = func(format string, a ...any) { fmt.Printf(format, a...) }
+}
+-- assign/relay/relay.go --
+package relay
+
+import "example.org/assign/log"
+
+func Report(format string, a ...any) { log.Write(format, a...) }
+-- assign/log/external_test.go --
+package log_test
+
+import "example.org/assign/relay"
+
+func probe() { relay.Report("%d", "text") }
+-- onlytest/only.go --
+package onlytest
+
+func Value() int { return 3 }
+-- onlytest/export_test.go --
+package onlytest
+
+func OnlyInTest() int { return Value() }
+-- onlytest/external_test.go --
+package onlytest_test
+
+import "example.org/onlytest/helper"
+
+var _ = helper.Sum()
+-- onlytest/helper/helper.go --
+package helper
+
+import "example.org/onlytest"
+
+func Sum() int { return onlytest.OnlyInTest() }
 -- profile --
 -- leaf/leaf.go --
 package leaf
@@ -198,7 +290,7 @@ func main() {
 			continue
 		}
 		runs += len(a.Cmd)
-		if mode != "warm" {
+		if !strings.HasSuffix(mode, "warm") {
 			_, err := os.Stat(filepath.Join(a.Objdir, "vet.out"))
 			check(err)
 		}
@@ -216,16 +308,20 @@ func main() {
 			leaves++
 		}
 	}
-	copies := 1
-	if mode == "full" {
-		copies = n
-	}
-	wantRuns := 4*n + 2*copies
-	if mode == "warm" {
+	shape := map[string]struct{ builds, facts, helpers, shared int }{
+		"full": {6 * n, 4 * n, n, n},
+		"cold": {4*n + 5, n + 3, 1, 1},
+		"warm": {4*n + 5, n + 3, 1, 1},
+		"plainfull": {4*n + 2, 2*n + 2, n, 1},
+		"plain": {4*n + 3, n + 3, 1, 1},
+		"plainwarm": {4*n + 3, n + 3, 1, 1},
+	}[mode]
+	wantRuns := 2*n + shape.facts
+	if strings.HasSuffix(mode, "warm") {
 		wantRuns = 0
 	}
 	fmt.Printf("%s N=%d builds=%d runs=%d fact-only=%d roots=%d helpers=%d shared=%d leaves=%d\n", mode, n, builds, runs, facts, roots, helpers, shared, leaves)
-	if roots != 2*n || facts != 2*n+2*copies || helpers != n || shared != copies || leaves != copies || builds != 4*n+2*copies || runs != wantRuns {
+	if roots != 2*n || facts != shape.facts || helpers != shape.helpers || shared != shape.shared || leaves != shape.shared || builds != shape.builds || runs != wantRuns {
 		log.Fatal("unexpected analysis graph")
 	}
 }

@@ -43,6 +43,7 @@ type Builder struct {
 	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
 	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
 	vetPGOActions      map[cacheKey]*Action
+	shareVetFacts      bool
 	flagCache          map[cache.ActionID]bool   // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
@@ -296,9 +297,12 @@ func NewBuilder(workDir string, getVendorDir func() string) *Builder {
 	b.logosRuntimeHooks = true
 
 	b.actionCache = make(map[cacheKey]*Action)
-	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 && cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 {
 		if tool, err := base.ToolPath(cfg.CmdName); err == nil && tool == VetTool {
-			b.vetPGOActions = make(map[cacheKey]*Action)
+			b.shareVetFacts = true
+			if cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+				b.vetPGOActions = make(map[cacheKey]*Action)
+			}
 		}
 	}
 	b.gccToolIDCache = make(map[string]string)
@@ -909,6 +913,9 @@ func (b *Builder) VetAction(s *modload.Loader, mode, depMode BuildMode, needFix 
 }
 
 func (b *Builder) vetAction(s *modload.Loader, mode, depMode BuildMode, p *load.Package) *Action {
+	if b.shareVetFacts && p.Internal.VetFactsOrigin != nil {
+		p = p.Internal.VetFactsOrigin
+	}
 	// Construct vet action.
 	a := b.cacheAction("vet", p, func() *Action {
 		compileMode := mode | ModeVetOnly
