@@ -136,6 +136,11 @@ type Func struct {
 	NumDefers  int32 // number of defer calls in the function
 	NumReturns int32 // number of explicit returns in the function
 
+	// NumPreWalkNodes is the number of IR nodes in the function body,
+	// counted by walk's pre-walk analysis. The backend queue schedules
+	// larger functions first using it.
+	NumPreWalkNodes int32
+
 	// NWBRCalls records the LSyms of functions called by this
 	// function for go:nowritebarrierrec analysis. Only filled in
 	// if nowritebarrierrecCheck != nil.

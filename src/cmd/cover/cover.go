@@ -69,14 +69,17 @@ func usage() {
 }
 
 var (
-	mode             = flag.String("mode", "", "coverage mode: set, count, atomic")
-	varVar           = flag.String("var", "GoCover", "name of coverage variable to generate")
-	output           = flag.String("o", "", "file for output")
-	outfilelist      = flag.String("outfilelist", "", "file containing list of output files (one per line) if -pkgcfg is in use")
-	htmlOut          = flag.String("html", "", "generate HTML representation of coverage profile")
-	funcOut          = flag.String("func", "", "output coverage profile information for each function")
-	pkgcfg           = flag.String("pkgcfg", "", "enable full-package instrumentation mode using params from specified config file")
-	pkgconfig        covcmd.CoverPkgConfig
+	mode        = flag.String("mode", "", "coverage mode: set, count, atomic")
+	varVar      = flag.String("var", "GoCover", "name of coverage variable to generate")
+	output      = flag.String("o", "", "file for output")
+	outfilelist = flag.String("outfilelist", "", "file containing list of output files (one per line) if -pkgcfg is in use")
+	htmlOut     = flag.String("html", "", "generate HTML representation of coverage profile")
+	funcOut     = flag.String("func", "", "output coverage profile information for each function")
+	pkgcfg      = flag.String("pkgcfg", "", "enable full-package instrumentation mode using params from specified config file")
+	pkgconfig   struct {
+		covcmd.CoverPkgConfig
+		Overlay map[string]string
+	}
 	outputfiles      []string // list of *.cover.go instrumented outputs to write, one per input (set when -pkgcfg is in use)
 	profile          string   // The profile to read; the value of -html or -func
 	counterStmt      func(*File, string) string
@@ -785,8 +788,15 @@ func annotate(names []string) {
 
 func (p *Package) annotateFile(name string, fd io.Writer) {
 	fset := token.NewFileSet()
-	content, err := os.ReadFile(name)
+	actual, ok := pkgconfig.Overlay[name]
+	if !ok {
+		actual = name
+	}
+	content, err := os.ReadFile(actual)
 	if err != nil {
+		if pe, ok := err.(*os.PathError); ok {
+			pe.Path = name
+		}
 		log.Fatalf("cover: %s: %s", name, err)
 	}
 	parsedFile, err := parser.ParseFile(fset, name, content, parser.ParseComments|parser.SkipObjectResolution)
