@@ -25,6 +25,15 @@ grep '^example.com/m/a/main.go:3\.[0-9]+,3\.[0-9]+ 1 1$' profile
 grep '^example.com/m/b/main.go:4\.[0-9]+,4\.[0-9]+ 1 1$' profile
 ! grep 'backing|first.go|second.go' profile
 
+go tool cover -overlay=overlay.json -func=profile
+stdout 'example\.com/m/a/main\.go:3:\s+value\s+100\.0%'
+stdout 'example\.com/m/b/main\.go:4:\s+value\s+100\.0%'
+! stdout 'example\.com/m/a/main\.go:3:\s+main\s'
+go tool cover -overlay=overlay.json -html=profile -o=cover.html
+grep 'return 2' cover.html
+grep 'return 3' cover.html
+! grep 'return 1' cover.html
+
 # Change only the backing bytes. A warm build must agree with a fresh one.
 cp changed backing/first.go
 go build -overlay=overlay.json -cover -o app$GOEXE ./a
