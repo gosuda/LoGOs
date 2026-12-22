@@ -115,7 +115,7 @@ func (l *testLog) Chdir(name string) {
 
 // add adds the (op, name) pair to the test log.
 func (l *testLog) add(op, name string) {
-	if strings.Contains(name, "\n") || name == "" {
+	if name == "" {
 		return
 	}
 
@@ -142,6 +142,10 @@ func (l *testLog) add(op, name string) {
 			clear(l.seen)
 		}
 		l.seen[e] = true
+	}
+	if strings.Contains(name, "\n") {
+		l.w.WriteString("invalid newline\n")
+		return
 	}
 	l.w.WriteString(op)
 	l.w.WriteByte(' ')
