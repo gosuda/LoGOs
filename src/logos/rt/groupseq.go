@@ -284,9 +284,12 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
+	returned := false
 	defer func() {
+		if returned {
+			return
+		}
 		switch p := recover().(type) {
-		case nil:
 		case stageClosePanic:
 			s.mu.Lock()
 			s.closePanic = p.value
@@ -301,6 +304,7 @@ func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it group
 	if it.err == ErrNotOwned {
 		it.err, it.unowned = nil, true
 	}
+	returned = true
 	return it
 }
 
