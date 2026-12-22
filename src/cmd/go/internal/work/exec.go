@@ -802,7 +802,7 @@ func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofi
 			sourceFile = filepath.Join(p.Dir, file)
 			coverFile = objdir + file
 		}
-		coverFile = strings.TrimSuffix(coverFile, ".go") + ".cover.go"
+		coverFile = coverSourceName(coverFile)
 		infiles = append(infiles, sourceFile)
 		outfiles = append(outfiles, coverFile)
 		if i < len(gofiles) {
@@ -2302,7 +2302,7 @@ func (b *Builder) cover(a *Action, infiles, outfiles []string, varName string, m
 	pkgcfg := a.Objdir + "pkgcfg.txt"
 	covoutputs := a.Objdir + "coveroutfiles.txt"
 	odir := filepath.Dir(outfiles[0])
-	cv := filepath.Join(odir, "covervars.go")
+	cv := filepath.Join(odir, "covervars"+filepath.Ext(outfiles[0]))
 	outfiles = append([]string{cv}, outfiles...)
 	if err := b.writeCoverPkgInputs(a, pkgcfg, covoutputs, outfiles); err != nil {
 		return nil, err

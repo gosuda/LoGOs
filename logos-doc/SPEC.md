@@ -35,6 +35,7 @@ The `go` command MUST keep Go language semantics, so every valid Go program MUST
 The `go version` output and the `go help` output, including every help topic, MUST stay the upstream text [T-0.1].
 Plain `go` MUST select improvements through flags and `GOEXPERIMENT` and MUST read no `logos.toml` [T-0.1][R-U1].
 Test processes started by either `go test` or `logos test` MUST preserve the caller's inherited `GOEXPERIMENT`, including absence, explicit empty values, and explicit experiment tokens. The test-input cache MUST hash that inherited value and its presence. LoGo/s build defaults apply to compilation and MUST NOT rewrite this user-process environment. [T-0.1]
+`logos test` supports statement coverage for Go files and Go-compatible `.lgo` source. Profiles MUST use the original source names and ranges. The coverage tool cannot map native syntax such as `strconv.Atoi(s)?` to source statements. If a selected package requires that syntax to be parsed for instrumentation, the command MUST identify the source location and fail rather than skip the package. Run `logos test` without coverage flags, or use `-coverpkg` to select only compatible packages.
 A flag that plain `go` gains MUST stay absent from the help text, so that text stays byte-identical to upstream [T-0.1][R-U1].
 The `logos` command MUST build Go modules with Go language semantics [T-0.1].
 Under `logos`, a Go-module build MUST set the `logos` build tag and, with the default arena enablement, the `goexperiment.logosarena` build tag [T-0.1].

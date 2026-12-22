@@ -833,7 +833,7 @@ func (b *Builder) cgoAction(p *load.Package, objdir string, deps []*Action, hasC
 		if hasCover {
 			cgoFiles = slices.Clone(cgoFiles)
 			for i := range cgoFiles {
-				cgoFiles[i] = strings.TrimSuffix(cgoFiles[i], ".go") + ".cover.go"
+				cgoFiles[i] = coverSourceName(cgoFiles[i])
 			}
 		}
 		cfiles := []string{"_cgo_export.c"}
