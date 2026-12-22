@@ -257,8 +257,19 @@ def rewrite_log(command: dict[str, object], name: str, text: str) -> None:
 
 class SavedReferenceTests(unittest.TestCase):
     def test_saved_reference(self) -> None:
-        for defect in ("independent", "same", "alias", "wrapper", "missing", "compile", "link"):
-            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+        for defect in (
+            "independent",
+            "same",
+            "alias",
+            "wrapper",
+            "missing",
+            "compile",
+            "link",
+        ):
+            with (
+                self.subTest(defect=defect),
+                tempfile.TemporaryDirectory() as directory,
+            ):
                 root = Path(directory).resolve()
                 stock = installed_driver(root / "stock")
                 candidate: Path | None = None

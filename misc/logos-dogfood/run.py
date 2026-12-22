@@ -707,7 +707,6 @@ def installation(
             or str(root) != identity["goroot"]
             or binary != binary.resolve(strict=True)
             or not directory.resolve(strict=True).is_relative_to(root.resolve())
-            or (role == "oracle" and root.resolve() != binary.parent.parent)
         ):
             raise ValueError(f"invalid {role} installation")
         installed = obj(identity["tools"])

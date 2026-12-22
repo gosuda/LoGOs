@@ -848,6 +848,35 @@ class ReplayCacheTests(unittest.TestCase):
                         "build started before reference validation",
                     )
 
+    def test_external_oracle_launcher_preflight(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        out = self.root / "launcher-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--stage",
+            "logos",
+            "--logos",
+            str(logos),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.trace()), 6)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        self.assertEqual(
+            report["tools"]["oracle"]["path"], str(launcher.resolve())
+        )
+
     def test_single_driver_unverified(self) -> None:
         out = self.root / "single"
         result = self.replay(out)
