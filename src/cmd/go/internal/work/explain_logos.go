@@ -25,6 +25,7 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/modload"
 	"cmd/internal/buildid"
 	"cmd/internal/objabi"
 
@@ -70,6 +71,7 @@ type explainTrace struct {
 var explainState struct {
 	sync.Mutex
 	file    string
+	loader  *modload.Loader
 	inputs  map[cache.ActionID]map[string]string
 	records map[string]explainRecord
 }
@@ -182,6 +184,27 @@ func explainImportPath(s string) bool {
 	return !strings.HasPrefix(s, "_/") && module.CheckImportPath(s) == nil
 }
 
+func explainNamedFiles(dir string) string {
+	dir = filepath.Clean(dir)
+	name := "local\x00" + dir
+	ld := explainState.loader
+	if ld == nil || ld.MainModules == nil {
+		return name
+	}
+	var root string
+	for _, m := range ld.MainModules.Versions() {
+		base := ld.MainModules.ModRoot(m)
+		if len(base) <= len(root) {
+			continue
+		}
+		if rel, err := filepath.Rel(base, dir); err == nil && filepath.IsLocal(rel) {
+			root = base
+			name = "module\x00" + m.Path + "\x00" + filepath.ToSlash(rel)
+		}
+	}
+	return name
+}
+
 func explainKey(a *Action) string {
 	mode := a.Mode
 	var name string
@@ -193,6 +216,10 @@ func explainKey(a *Action) string {
 		mode = "link-shared"
 		name = filepath.Base(a.Target)
 	default:
+		if p := a.Package; p.Internal.CmdlineFiles {
+			name = explainNamedFiles(p.Dir)
+			break
+		}
 		name = a.Package.Desc()
 		if explainImportPath(name) {
 			return mode + " " + name
@@ -234,7 +261,81 @@ func explainAuxiliary(a *Action) {
 	explainState.records[key] = r
 }
 
+func explainCheckTargets(actions []*Action) {
+	file := explainState.file
+	info, err := os.Lstat(file)
+	if err == nil {
+		if !info.Mode().IsRegular() {
+			explainState.file = ""
+			base.Fatalf("logos: refusing to overwrite cache explain destination")
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		explainState.file = ""
+		base.Fatalf("logos: cannot inspect cache explain destination")
+	}
+	parent, _ := os.Stat(filepath.Dir(file))
+	for _, a := range actions {
+		if a.Target == "" {
+			continue
+		}
+		if info != nil {
+			if target, err := os.Stat(a.Target); err == nil && os.SameFile(info, target) {
+				explainState.file = ""
+				base.Fatalf("logos: cache explain destination conflicts with build output")
+			}
+		}
+		if filepath.Base(file) == filepath.Base(a.Target) {
+			dir, _ := os.Stat(filepath.Dir(a.Target))
+			if filepath.Clean(file) == filepath.Clean(a.Target) || os.SameFile(parent, dir) {
+				explainState.file = ""
+				base.Fatalf("logos: cache explain destination conflicts with build output")
+			}
+		}
+	}
+}
+
+func writeExplainTrace(file string, data []byte) error {
+	info, err := os.Lstat(file)
+	if errors.Is(err, os.ErrNotExist) {
+		f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		_, err = f.Write(data)
+		return errors.Join(err, f.Close())
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return os.ErrExist
+	}
+	if _, err := readExplainTrace(file); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(filepath.Dir(file), ".explain-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err == nil {
+		current, statErr := os.Lstat(file)
+		if statErr != nil || !os.SameFile(info, current) {
+			err = os.ErrExist
+		} else {
+			err = os.Rename(f.Name(), file)
+		}
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
+}
+
 func explainFlush() {
+	if !explainEnabled() {
+		return
+	}
 	explainState.Lock()
 	t := explainTrace{Version: explainCacheVersion, Records: make([]explainRecord, 0, len(explainState.records))}
 	for _, r := range explainState.records {
@@ -244,7 +345,7 @@ func explainFlush() {
 	slices.SortFunc(t.Records, func(x, y explainRecord) int { return strings.Compare(x.Key, y.Key) })
 	data, err := json.MarshalIndent(t, "", "\t")
 	if err == nil {
-		err = os.WriteFile(explainState.file, append(data, '\n'), 0o600)
+		err = writeExplainTrace(explainState.file, append(data, '\n'))
 	}
 	if err != nil {
 		base.Errorf("logos: cannot write cache explain trace")

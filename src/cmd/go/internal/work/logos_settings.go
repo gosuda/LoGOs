@@ -23,6 +23,9 @@ import (
 var logosSettingsErr error
 
 func refreshLogosPolicy(ld *modload.Loader) {
+	if explainEnabled() {
+		explainState.loader = ld
+	}
 	f := settings.CommandLine
 	f.Logos, f.Env, f.Roots = cfg.Logos, cfg.LogosStartupEnv(), logosMainRoots(ld)
 	f.GOROOTSrc = cfg.GOROOTsrc

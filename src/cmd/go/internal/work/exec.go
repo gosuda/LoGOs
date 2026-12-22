@@ -110,6 +110,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// to do what it would have done first in a simple depth-first
 	// dependency order traversal.
 	all := actionList(root)
+	if explainEnabled() {
+		explainCheckTargets(all)
+	}
 	for i, a := range all {
 		a.priority = i
 	}

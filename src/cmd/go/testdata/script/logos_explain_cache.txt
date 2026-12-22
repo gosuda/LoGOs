@@ -133,6 +133,59 @@ cp stderr $WORK/diagnostic
 cmp stderr $WORK/diagnostic
 ! stdout .
 
+logos build .
+cp plain$GOEXE $WORK/original$GOEXE
+! logos build -explain-cache plain$GOEXE .
+stderr 'cache explain destination conflicts with build output'
+cmp -q plain$GOEXE $WORK/original$GOEXE
+exec ./plain$GOEXE
+stderr 'PRIVATE_SOURCE_A'
+! logos build -o $WORK/original$GOEXE -explain-cache $WORK/original$GOEXE .
+stderr 'cache explain destination conflicts with build output'
+cmp -q plain$GOEXE $WORK/original$GOEXE
+mkdir $WORK/out
+! logos build -o $WORK/out -explain-cache $WORK/out/plain$GOEXE .
+stderr 'cache explain destination conflicts with build output'
+! exists $WORK/out/plain$GOEXE
+logos build -o $WORK/out -explain-cache $WORK/out/neighbor .
+cmp -q plain$GOEXE $WORK/out/plain$GOEXE
+logos explain-cache $WORK/out/neighbor $WORK/out/neighbor
+stdout '^link example.com/plain: unchanged'
+[symlink] symlink alias -> plain$GOEXE
+[symlink] ! logos build -explain-cache alias .
+[symlink] stderr 'refusing to overwrite cache explain destination'
+cmp -q plain$GOEXE $WORK/original$GOEXE
+! logos build -explain-cache missing/plain$GOEXE .
+stderr 'cannot write cache explain trace'
+! stderr 'panic:|conflicts with build output'
+! exists missing/plain$GOEXE
+cmp -q plain$GOEXE $WORK/original$GOEXE
+cp main.go $WORK/source
+! logos build -explain-cache main.go ./leaf
+stderr 'cannot write cache explain trace'
+cmp main.go $WORK/source
+
+logos build -explain-cache $WORK/named -o $WORK/named-bin$GOEXE main.go
+mkdir ../relocated
+cp main.go ../relocated/main.go
+cp go.mod ../relocated/go.mod
+cd ../relocated
+replace PRIVATE_SOURCE_A PRIVATE_SOURCE_C main.go
+logos build -explain-cache $WORK/moved -o $WORK/moved-bin$GOEXE main.go
+logos explain-cache $WORK/named $WORK/moved
+stdout '^build #[0-9a-f]+: action changed;'
+stdout '^link #[0-9a-f]+: action changed;'
+! stdout 'PRIVATE_|main\.go'
+replace example.com/plain example.com/other go.mod
+logos build -explain-cache $WORK/other -o $WORK/other-bin$GOEXE main.go
+logos explain-cache $WORK/moved $WORK/other
+stdout '^build #[0-9a-f]+: no prior action;'
+stdout '^link #[0-9a-f]+: no prior action;'
+stdout '^build #[0-9a-f]+: absent from new trace$'
+stdout '^link #[0-9a-f]+: absent from new trace$'
+cat $WORK/named $WORK/moved $WORK/other
+! stdout 'PRIVATE_|main\.go'
+! stdout $WORK
 # A trace name given as its own word must not stand in for the LoGOs
 # package after it, whether or not that file exists yet. The workspace has
 # no logos.toml: its root module holds only Go and its nested native
