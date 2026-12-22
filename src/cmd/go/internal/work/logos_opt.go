@@ -5,6 +5,7 @@
 package work
 
 import (
+	"internal/buildcfg"
 	"os"
 	"strings"
 
@@ -14,8 +15,24 @@ import (
 )
 
 func logosAddOptFlag(cmd *base.Command) {
-	cmd.Flag.StringVar(&settings.CommandLine.Opt, "O", "", "")
+	cmd.Flag.Var(optFlag{&settings.CommandLine}, "O", "")
 	logosAddExplainFlag(cmd)
+}
+
+type optFlag struct{ f *settings.Flags }
+
+func (o optFlag) String() string {
+	if o.f == nil {
+		return ""
+	}
+	return o.f.Opt
+}
+
+func (o optFlag) Get() any { return o.f.Opt }
+
+func (o optFlag) Set(level string) error {
+	o.f.Opt, o.f.OptSet = level, true
+	return nil
 }
 
 func logosApplyOpt() {
@@ -25,12 +42,32 @@ func logosApplyOpt() {
 	}
 	forcedGcflags = append(forcedGcflags, s.Gcflags...)
 	logosApplyLoopStride()
-	if s.GOAMD64 != "" {
-		logosSetArchLevel("GOAMD64", s.GOAMD64)
+	variant := os.Getenv("LOGOSEJECT_IN_VARIANT") != ""
+	if !variant {
+		if s.GOAMD64 != "" {
+			logosSetArchLevel("GOAMD64", s.GOAMD64)
+		}
+		if s.GOARM64 != "" {
+			logosSetArchLevel("GOARM64", s.GOARM64)
+		}
 	}
-	if s.GOARM64 != "" {
-		logosSetArchLevel("GOARM64", s.GOARM64)
+	if variant || !s.Logos || (cfg.Goarch != "amd64" && cfg.Goarch != "arm64") {
+		return
 	}
+
+	// Explicit environment levels leave the corresponding settings field empty.
+	// Use the effective level, replacing the architecture tags from startup.
+	_, level, _ := cfg.GetArchEnv()
+	tags, err := buildcfg.GOGOARCHTags(cfg.Goarch, level)
+	if err != nil {
+		base.Fatal(err)
+	}
+	for _, tag := range cfg.BuildContext.ToolTags {
+		if !strings.HasPrefix(tag, buildcfg.GOARCH+".") && !strings.HasPrefix(tag, cfg.Goarch+".") {
+			tags = append(tags, tag)
+		}
+	}
+	cfg.BuildContext.ToolTags = tags
 }
 
 var logosTargetArchEnv []string

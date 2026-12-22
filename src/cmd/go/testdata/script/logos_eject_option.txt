@@ -11,6 +11,7 @@ stdout '^chainnil: bob anon anon anon$'
 stdout '^log ann$'
 stdout '^once: hi ann anon ann 4$'
 stdout '^nested: true true 3$'
+stdout '^narrowed: -1 1 42$'
 cp stdout $WORK/eject-stdout.txt
 
 logos eject -o out
@@ -160,6 +161,13 @@ func OnceOf() string {
 	return fmt.Sprintf("%s %s %s %d", call, absent, field, recvCalls)
 }
 
+func increment(x int?) int {
+	if x == nil {
+		return -1
+	}
+	return x + 1
+}
+
 func main() {
 	fmt.Println("eject ok: " + G(&User{Name: "gadget"}))
 	fmt.Printf("options: %t %t %d %t\n", F() != nil, len(H() ?? []int{9}) == 1, I() ?? 0, None() == nil)
@@ -169,6 +177,7 @@ func main() {
 	VoidOf(&User{Name: "ann"})
 	fmt.Printf("once: %s\n", OnceOf())
 	fmt.Printf("nested: %t %t %d\n", N() != nil, (N() ?? I()) == nil, (NSome() ?? I()) ?? 0)
+	fmt.Println("narrowed:", increment(nil), increment(0), increment(41))
 }
 
 type A struct{}

@@ -3,8 +3,16 @@ set -euo pipefail
 
 # Each invocation owns one hosted job. Tests, their exclusions, and the source
 # tree are inputs, never edited here. This script is not a release waiver.
-mode=${1:?expected matrix, parity, repro, compare, runtimes, closure, or retain}
+mode=${1:?expected matrix, parity, repro, compare, runtimes, closure, retain, sdk-plan, sdk, or sdk-table}
 shift
+case "$mode" in
+  sdk-plan|sdk|sdk-table)
+    : "${GITHUB_WORKSPACE:?}" "${RUNNER_TEMP:?}"
+    TESTED_REVISION="${TESTED_REVISION:-$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD)}"
+    export TESTED_REVISION
+    exec python3 -B "$GITHUB_WORKSPACE/logos-doc/validation/release-acceptance/sdk_archive.py" "$mode" "$@"
+    ;;
+esac
 : "${RUNNER_TEMP:?}"
 : "${GITHUB_WORKSPACE:?}"
 : "${GITHUB_JOB:?}"

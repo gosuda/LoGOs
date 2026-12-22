@@ -5,24 +5,18 @@
 from __future__ import annotations
 
 import argparse
-import shutil
+import tempfile
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import cast
 
+from replay_backends import Replay, RuntimeResult, assess_runtime, read_cases
 from run import (
-    Assessment,
-    Case,
-    assess_build,
     copy_source,
-    decode,
     environment,
     execute,
     file_hash,
     git,
-    obj,
     save_report,
-    string,
     toolchain_identity,
     verify_source,
 )
@@ -60,14 +54,10 @@ def main() -> int:
     if target.exists():
         raise ValueError("report already exists; use a fresh output directory")
     manifest = ROOT / "corpus.json"
-    data = decode(manifest.read_text())
-    if not isinstance(data, list):
-        raise TypeError("manifest must be an array")
-    cases = [Case.parse(value) for value in cast(list[object], data)]
-    selected = [case for case in cases if case.id == "purego-ffi"]
-    if len(selected) != 1:
+    selected = read_cases(manifest).get("purego-ffi")
+    if selected is None:
         raise ValueError("manifest must contain exactly one purego-ffi case")
-    case = replace(selected[0], id="purego-ffi-focused", patterns=(".",))
+    case = replace(selected, id="purego-ffi-focused", patterns=(".",))
     source = verify_source(
         case, args.source_root.resolve(), args.module_cache.resolve(), ROOT
     )
@@ -81,7 +71,7 @@ def main() -> int:
         "complete": False,
         "scope": "eight selected upstream FFI tests; full suite remains separate",
         "case": asdict(case),
-        "source_case_id": selected[0].id,
+        "source_case_id": selected.id,
         "source_digest": source.digest,
         "expected_top_level_tests": TESTS,
         "manifest_sha256": file_hash(manifest),
@@ -91,13 +81,14 @@ def main() -> int:
         "rows": rows,
     }
     save_report(target, report)
-    baseline = None
+    profile = Replay(case, top_level=tuple((case.module, test) for test in TESTS))
+    baseline: RuntimeResult | None = None
     for name, binary in tools.items():
         env = environment(
             case,
             binary,
             args.module_cache.resolve(),
-            args.cache_root.resolve() / name,
+            args.cache_root.resolve() / case.id / name,
             1,
         )
         env.update(
@@ -108,67 +99,57 @@ def main() -> int:
             PUREGO_TEST_PREBUILT_LIBDIR="",
         )
         identity = toolchain_identity(binary, env, ROOT, out / "tools" / name)
-        work = out / "work"
-        copy_source(source, work)
-        run = execute(
-            (
-                str(binary),
-                "test",
-                "-json",
-                "-count=1",
-                "-short",
-                "-timeout=120s",
-                "-run",
-                "^(" + "|".join(TESTS) + ")$",
-                ".",
-            ),
-            work,
-            env,
-            out / name,
-            600,
-        )
-        assessment = assess_build(run, name, baseline)
-        events = [
-            obj(decode(line)) for line in Path(run.stdout).read_text().splitlines()
-        ]
-        test_events = [event for event in events if "Test" in event]
-        started = sorted(
-            string(event["Test"])
-            for event in test_events
-            if event["Action"] == "run" and "/" not in string(event["Test"])
-        )
-        passed = sorted(
-            string(event["Test"])
-            for event in test_events
-            if event["Action"] == "pass" and "/" not in string(event["Test"])
-        )
-        incomplete = [
-            event for event in test_events if event["Action"] in ("fail", "skip")
-        ]
-        exact = started == sorted(TESTS) and passed == sorted(TESTS) and not incomplete
-        if assessment.status == "pass" and not exact:
-            assessment = Assessment(
-                "upstream-failed" if name == "oracle" else "candidate-failed",
-                "selected tests did not all execute and pass without skips",
+        with tempfile.TemporaryDirectory(dir=out) as temporary:
+            work = Path(temporary) / "work"
+            copy_source(source, work)
+            run = execute(
+                (
+                    str(binary),
+                    "test",
+                    "-json",
+                    "-count=1",
+                    "-short",
+                    "-timeout=120s",
+                    "-run",
+                    "^(" + "|".join(TESTS) + ")$",
+                    ".",
+                ),
+                work,
+                env,
+                out / name,
+                600,
             )
+        result = assess_runtime(run, name, profile, baseline)
         if name == "oracle":
-            baseline = assessment
+            baseline = result
+        events = result.events
+        started = [] if events is None else [
+            test for _, test in events.started if "/" not in test
+        ]
+        passed = [] if events is None else [
+            test for _, test in events.passed if "/" not in test
+        ]
+        incomplete = [] if events is None else [
+            {"Package": package, "Test": test, "Action": action}
+            for action, pairs in (("fail", events.failures), ("skip", events.skips))
+            for package, test in pairs
+        ]
         row: dict[str, object] = {
             "stage": name,
             "tool_sha256": file_hash(binary),
             "tool_identity": identity,
             "run": asdict(run),
-            "assessment": asdict(assessment),
+            "assessment": asdict(result.assessment),
+            "event_error": result.event_error,
             "started": started,
             "passed": passed,
             "failed_or_skipped": incomplete,
-            "exact_execution": exact,
-            "status": "pass" if assessment.status == "pass" and exact else "failed",
+            "exact_execution": events is not None and not incomplete,
+            "status": "pass" if result.accepted else "failed",
         }
         rows.append(row)
         save_report(target, report)
         print(f"{name}: {row['status']}", flush=True)
-        shutil.rmtree(work)
     report["complete"] = True
     save_report(target, report)
     return int(any(row["status"] != "pass" for row in rows))
