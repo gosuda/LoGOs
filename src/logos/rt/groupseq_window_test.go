@@ -267,6 +267,7 @@ type delayedAfterFunc struct {
 type delayedParentContext struct {
 	context.Context
 	done      chan struct{}
+	err       error
 	afters    []delayedAfterFunc
 	nextAfter int
 }
@@ -278,6 +279,9 @@ func (p *delayedParentContext) Done() <-chan struct{} {
 func (p *delayedParentContext) Err() error {
 	select {
 	case <-p.done:
+		if p.err != nil {
+			return p.err
+		}
 		return context.Canceled
 	default:
 		return nil
@@ -337,6 +341,32 @@ func TestGroupSeqEarlierFailureSurvivesParentCancelBeforeGroupCancel(t *testing.
 		d := finished(t, c)
 		if len(d.rs) != 0 || d.pan != nil || !errors.Is(d.err, readErr) {
 			t.Fatalf("results = %v, panic = %v, err = %v, want no values, no panic and read failure", d.rs, d.pan, d.err)
+		}
+	})
+}
+
+func TestGroupSeqUnorderedDeadlineSurvivesTeardownBeforePropagation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := &delayedParentContext{Context: context.Background(), done: make(chan struct{}), err: context.DeadlineExceeded}
+		releaseSource := make(chan struct{})
+		src := func(yield func(int) bool) {
+			if yield(0) {
+				<-releaseSource
+			}
+		}
+		seq := GroupSeqUnordered[int, int, LeaveResultOpen[int]](parent, 2, src, func(ctx context.Context, _ int) (int, bool, error) {
+			<-ctx.Done()
+			return 0, false, ctx.Err()
+		})
+		c := startStage(seq, nil)
+		synctest.Wait()
+		parent.closeDone()
+		close(releaseSource)
+		synctest.Wait()
+		parent.propagate()
+		d := finished(t, c)
+		if len(d.rs) != 0 || d.pan != nil || !errors.Is(d.err, context.DeadlineExceeded) {
+			t.Fatalf("results = %v, panic = %v, err = %v, want no values, no panic and context.DeadlineExceeded", d.rs, d.pan, d.err)
 		}
 	})
 }

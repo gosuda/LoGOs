@@ -107,6 +107,7 @@ type groupStage[S, R any, D Discarder[R]] struct {
 	yield   func(R, error) bool
 	gdone   <-chan struct{}
 	pdone   <-chan struct{}
+	sdone   <-chan struct{}
 	g       *Group
 	cancel  context.CancelFunc
 	wake    chan struct{}
@@ -161,6 +162,7 @@ func (s *groupStage[S, R, D]) start(ctx context.Context, yield func(R, error) bo
 	monitorBounded(g)
 	s.g, s.cancel, s.gdone = g, cancel, gctx.Done()
 	s.pdone = ctx.Done()
+	s.sdone = segCtx.Done()
 	s.wake = make(chan struct{}, 1)
 	s.cond.L = &s.mu
 	s.buf = make(map[int]groupItem[R])
@@ -422,6 +424,11 @@ func (s *groupStage[S, R, D]) conclude(ctx context.Context) {
 func (s *groupStage[S, R, D]) join() error {
 	if !s.joined {
 		s.joined = true
+		select {
+		case <-s.pdone:
+			<-s.sdone
+		default:
+		}
 		s.cancel()
 		s.stopWorkers()
 		s.err = s.g.Wait()
