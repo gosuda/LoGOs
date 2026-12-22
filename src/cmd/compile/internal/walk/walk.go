@@ -477,9 +477,11 @@ var staticMethodNames map[ir.Node]string
 // they don't currently handle transformed assignments (e.g., will
 // complain about 'RHS == nil'). So we build these maps before walk
 // begins.
-func analyzePreWalk(fn *ir.Func) {
+func analyzePreWalk(fn *ir.Func) *staticNameProver {
 	ro := &ir.ReassignOracle{}
 	ro.Init(fn)
+	// prover caches name resolutions; it lives only for this call (see staticNameProver in method_logos.go).
+	prover := newStaticNameProver(ro)
 	sv := make(map[ir.Node]ir.Node)
 	scs := make(map[*ir.Name]*types.Type)
 	smn := make(map[ir.Node]string)
@@ -506,7 +508,7 @@ func analyzePreWalk(fn *ir.Func) {
 			}
 		case ir.OCALLFUNC, ir.OCALLINTER, ir.OCALLMETH:
 			for _, arg := range n.(*ir.CallExpr).Args {
-				if name, ok := staticMethodNamePreWalk(arg, ro); ok {
+				if name, ok := staticMethodNamePreWalk(arg, prover); ok {
 					smn[arg] = name
 				}
 			}
@@ -515,4 +517,5 @@ func analyzePreWalk(fn *ir.Func) {
 	staticValues = sv
 	shapeConvSources = scs
 	staticMethodNames = smn
+	return prover
 }
