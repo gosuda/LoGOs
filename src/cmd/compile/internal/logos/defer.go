@@ -249,11 +249,11 @@ func (fc *funcLower) recvTarget(s *types2.Selection, x syntax.Expr, text otext) 
 	}
 	expr := x
 	for _, fi := range idx[:len(idx)-1] {
-		st := types2.Unalias(typ)
+		st := ctChainBaseType(typ)
 		if ptr, ok := st.(*types2.Pointer); ok {
-			st = types2.Unalias(ptr.Elem())
+			st = ctChainBaseType(ptr.Elem())
 		}
-		strct, ok := st.Underlying().(*types2.Struct)
+		strct, ok := structUnderlying(st).(*types2.Struct)
 		if !ok || fi < 0 || fi >= strct.NumFields() {
 			return x, text, nil
 		}

@@ -302,6 +302,15 @@ func TestGoPackageRecord(t *testing.T) {
 	}
 }
 
+func TestFieldAccessorRoundTrip(t *testing.T) {
+	fp := goobj.FingerprintType{}
+	in := &facts.Facts{GoPackage: true, Fns: []facts.FnFact{{Object: "Handle.Label", Readonly: true, FieldAccessor: true}, {Object: "Handle.Refresh", Readonly: true}}}
+	back, err := facts.Decode(facts.Encode(fp, in))
+	if err != nil || !reflect.DeepEqual(back, in) {
+		t.Fatalf("field accessor and readonly facts = %+v, %v", back, err)
+	}
+}
+
 func TestGoPackageRecordSingular(t *testing.T) {
 	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
 	enc := string(facts.Encode(fp, &facts.Facts{GoPackage: true}))

@@ -107,7 +107,7 @@ func (fl *fileLower) lowerStaticJSONType(td *syntax.TypeDecl) {
 	if !jsonOK {
 		fields = binaryFields
 	}
-	js := fl.buildJSONStruct(td.Name.Value, named.Underlying().(*types2.Struct), fields)
+	js := fl.buildJSONStruct(td.Name.Value, structUnderlying(named).(*types2.Struct), fields)
 	js.pos = td.Pos()
 	hasOptionUnsafeMarshal := false
 	hasOptionUnsafeUnmarshal := false
@@ -483,11 +483,17 @@ var unmarshalMethodNames = []string{
 }
 
 func unaliasConstView(t types2.Type) types2.Type {
-	u := types2.Unalias(t)
-	if cv, ok := u.(*types2.ConstView); ok {
-		return types2.Unalias(cv.Elem)
+	for {
+		u := types2.Unalias(t)
+		switch v := u.(type) {
+		case *types2.ConstView:
+			t = v.Elem
+		case *types2.ReadonlyDescendants:
+			t = v.Elem
+		default:
+			return u
+		}
 	}
-	return u
 }
 
 func hasMethodNamed(t types2.Type, names []string) bool {
@@ -911,7 +917,7 @@ func (fl *fileLower) helperEligibleType(t types2.Type) *types2.Named {
 	if !ok || named.TypeArgs().Len() != 0 {
 		return nil
 	}
-	if _, ok := named.Underlying().(*types2.Struct); !ok {
+	if _, ok := structUnderlying(named).(*types2.Struct); !ok {
 		return nil
 	}
 	if named.Obj().Pkg() != fl.pkg.tpkg {

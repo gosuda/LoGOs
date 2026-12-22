@@ -840,7 +840,7 @@ func jsonDeref(t types2.Type) types2.Type {
 }
 
 func isJSONStruct(t types2.Type) bool {
-	_, ok := t.Underlying().(*types2.Struct)
+	_, ok := structUnderlying(t).(*types2.Struct)
 	return ok
 }
 
@@ -862,7 +862,7 @@ func (sc *jsonFieldScan) consider(lv jsonFieldLevel, i int, ft types2.Type) {
 	index := append(slices.Clone(lv.index), i)
 	path := append(slices.Clone(lv.path), sf)
 	if name == "" && sf.Embedded() && isJSONStruct(ft) {
-		sc.embed(jsonFieldLevel{st: ft.Underlying().(*types2.Struct), key: jsonTypeKey(ft), index: index, path: path})
+		sc.embed(jsonFieldLevel{st: structUnderlying(ft).(*types2.Struct), key: jsonTypeKey(ft), index: index, path: path})
 		return
 	}
 	f := jsonEncField{

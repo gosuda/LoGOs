@@ -681,7 +681,7 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		return nil, site
 	}
 	u, _ := ctLiteralType(lit, t)
-	st, _ := u.Underlying().(*types2.Struct)
+	st, _ := structUnderlying(u).(*types2.Struct)
 	if st == nil {
 		if named, ok := u.(*types2.Named); ok && !keysOnly {
 			fl.pkg.recordDefaultElements(named, nil)
@@ -895,7 +895,7 @@ func (w ctWalker) ctStructDefault(lit *syntax.CompositeLit) (syntax.Expr, []synt
 	}
 	pre := w.literalValues(lit)
 	if len(pre) != 0 {
-		st := elem.Underlying().(*types2.Struct)
+		st := structUnderlying(elem).(*types2.Struct)
 		var defaults []syntax.Stmt
 		for _, el := range fields {
 			pair := el.(*syntax.KeyValueExpr)
@@ -982,7 +982,7 @@ type ctDefaultFields struct {
 }
 
 func (w ctWalker) ctStructDefaultFields(lit *syntax.CompositeLit, concrete, semantic types2.Type, active *ctDefaultUse) ctDefaultFields {
-	st, _ := concrete.Underlying().(*types2.Struct)
+	st, _ := structUnderlying(concrete).(*types2.Struct)
 	if st == nil || (len(lit.ElemList) != 0 && lit.NKeys == 0 && !w.fl.hasSpread(lit)) {
 		return ctDefaultFields{}
 	}
@@ -1102,8 +1102,8 @@ type structDefaultSource struct {
 }
 
 func structDefaultRecords(info *types2.Info, t types2.Type) structDefaultSource {
-	st, _ := t.Underlying().(*types2.Struct)
-	n, _ := t.(*types2.Named)
+	st, _ := structUnderlying(t).(*types2.Struct)
+	n, _ := ctDefaultBase(t).(*types2.Named)
 	if n == nil {
 		return structDefaultSource{checked: info.LogosFieldDefaults[st]}
 	}
@@ -1113,11 +1113,11 @@ func structDefaultRecords(info *types2.Info, t types2.Type) structDefaultSource 
 		}
 		rhs, _ := types2.Unalias(info.LogosCtNamedRHS(n)).(*types2.Named)
 		if rhs == nil {
-			origin, _ := n.Origin().Underlying().(*types2.Struct)
+			origin, _ := structUnderlying(n.Origin()).(*types2.Struct)
 			if defs := info.LogosFieldDefaults[origin]; len(defs) != 0 {
 				return structDefaultSource{named: n, checked: defs}
 			}
-			concrete, _ := n.Underlying().(*types2.Struct)
+			concrete, _ := structUnderlying(n).(*types2.Struct)
 			if defs := info.LogosFieldDefaults[concrete]; len(defs) != 0 {
 				return structDefaultSource{named: n, checked: defs}
 			}

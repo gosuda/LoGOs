@@ -234,7 +234,7 @@ func ctEmbeddingReceiver(obj types2.Object) *types2.TypeName {
 	if named, ok := t.(*types2.Named); ok && named.Obj() != recv {
 		return nil
 	}
-	st, ok := t.Underlying().(*types2.Struct)
+	st, ok := structUnderlying(t).(*types2.Struct)
 	if !ok {
 		return nil
 	}
