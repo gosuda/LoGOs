@@ -20,6 +20,8 @@ stdout '^field: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:
 stdout '^literal: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 stdout '^slice: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 stdout '^callback: runtime: function marked with #cgo nocallback called back into Go$'
+stdout '^pair: 42 true$'
+stdout '^paired: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -116,6 +118,9 @@ func main() {
 	fmt.Println("literal:", caught(LiteralNil))
 	fmt.Println("slice:", caught(SliceNil))
 	fmt.Println("callback:", caught(Callback))
+	value, ok := Pair()
+	fmt.Println("pair:", value, ok)
+	fmt.Println("paired:", caught(PairNil))
 }
 
 -- m/cbridge.lgo --
@@ -175,6 +180,20 @@ func PointerArg() int { return int(*pointer()) }
 func Errno() (int, bool) {
 	v, err := C.failure()
 	return int(v), err != nil
+}
+
+func Pair() (int, bool) {
+	var p *C.struct_item = C.found()
+	var err error
+	p, err = C.found()
+	return int(p.value), err == nil
+}
+
+func PairNil() {
+	var p *C.struct_item = C.found()
+	var err error
+	p, err = C.missing()
+	_, _ = p, err
 }
 
 func Nilable() bool {

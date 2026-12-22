@@ -4,6 +4,7 @@ cd app
 logos run .
 stdout '^hidden-index: 42 lib\.hiddenBool true$'
 stdout '^hidden-pointer: 42 lib\.hiddenBool true$'
+stdout '^hidden-coalesce: 42 lib\.hiddenBool true$'
 stdout '^hidden-missing: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
 cp stdout $WORK/hidden.txt
 logos eject -o ../out
@@ -47,6 +48,15 @@ func indexDest() string {
 	return fmt.Sprintf("%d %T %v", *p, flags[0], flags[0])
 }
 
+func coalesceDest() string {
+	flags := lib.HiddenFlags()
+	offsets := map[string]int{}
+	var idx int?
+	p := new(int)
+	p, flags[(idx ?? offsets["key"] ?? 0)] = lib.Values["key"]
+	return fmt.Sprintf("%d %T %v", *p, flags[0], flags[0])
+}
+
 func pointerDest() string {
 	okp := lib.HiddenFlagPtr()
 	p := new(int)
@@ -68,5 +78,6 @@ func missing() (msg string) {
 func main() {
 	fmt.Println("hidden-index:", indexDest())
 	fmt.Println("hidden-pointer:", pointerDest())
+	fmt.Println("hidden-coalesce:", coalesceDest())
 	fmt.Println("hidden-missing:", missing())
 }

@@ -245,11 +245,11 @@ func TestPlatformTryCgoKeepsTwoResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	text := string(out)
-	if n := strings.Count(text, "_check(C.getptr(0))"); n != 1 {
-		t.Errorf("lowered text has %d occurrences of %q, want 1:\n%s", n, "_check(C.getptr(0))", text)
+	if n := strings.Count(text, "C.getptr(0)"); n != 2 {
+		t.Errorf("lowered text has %d occurrences of %q, want 2:\n%s", n, "C.getptr(0)", text)
 	}
 	for _, want := range []string{
-		"p, _logos_e0 = _logos_site0_check(C.getptr(0))",
+		"p, _logos_e0 = _logos_site0_check(func() (*C.int, error) { v0, v1 := C.getptr(0); return v0, v1 }())",
 		"(v0 T0, v1 T1) (T0, T1)",
 		"q, _ := C.getptr(0)",
 	} {

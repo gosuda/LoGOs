@@ -24,11 +24,11 @@ import (
 // comments and formatting.
 
 type platformJob struct {
-	expr   syntax.Expr
-	span   span
-	set    func(syntax.Expr)
-	okDest syntax.Expr
-	pair   bool
+	expr  syntax.Expr
+	span  span
+	set   func(syntax.Expr)
+	store *syntax.AssignStmt
+	pair  bool
 }
 
 // lowerPlatform wraps every recorded platform store of this file.
@@ -73,7 +73,7 @@ func (fl *fileLower) lowerPlatform() {
 		case *syntax.AssignStmt:
 			collectSingle(n.Rhs, func(e syntax.Expr) { n.Rhs = e })
 			if lhs := syntax.UnpackListExpr(n.Lhs); len(lhs) == 2 && len(jobs) != 0 && jobs[len(jobs)-1].expr == n.Rhs {
-				jobs[len(jobs)-1].okDest = lhs[1]
+				jobs[len(jobs)-1].store = n
 				jobs[len(jobs)-1].pair = true
 			}
 		case *syntax.VarDecl:
@@ -204,7 +204,29 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 			out.SetTypeInfo(ntv)
 		}
 	}
-	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), fl.lazyText(j.span), gen(")")))
+	arg := fl.lazyText(j.span)
+	if fl.cgoSource && tuple.Len() == 2 && fl.platformCgoCall(j.expr) {
+		result := fl.sourceTypeString(tuple.At(0).Type(), fl.typeQualifier())
+		arg = cat(gen("func() ("+result+", error) { v0, v1 := "), arg, gen("; return v0, v1 }()"))
+	}
+	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), arg, gen(")")))
+}
+
+func (fl *fileLower) platformCgoCall(e syntax.Expr) bool {
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
+	if !ok {
+		return false
+	}
+	x, ok := sel.X.(*syntax.Name)
+	if !ok || x.Value != "C" {
+		return false
+	}
+	_, ok = fl.pkg.info.Uses[x].(*types2.PkgName)
+	return ok
 }
 
 func (fl *fileLower) addPlatformHelper(fn *syntax.FuncDecl) {
@@ -296,6 +318,7 @@ type commaOK struct {
 	truth, falsity syntax.Expr
 	typeArg        syntax.Expr
 	typeText       string
+	witness        *syntax.Operation
 }
 
 type platformSyntax struct{ pos syntax.Pos }
@@ -404,9 +427,13 @@ func (fl *fileLower) platformCommaHelper(shape commaShape, check types2.LogosChe
 // scope, evaluation order, recover and error propagation are unchanged.
 func (fl *fileLower) wrapPlatformComma(j platformJob, check types2.LogosCheck, site string) {
 	b := platformSyntax{pos: j.expr.Pos()}
-	ok, spelled := fl.platformCommaOK(j.okDest, b.pos)
+	var dest syntax.Expr
+	if j.store != nil {
+		dest = syntax.UnpackListExpr(j.store.Lhs)[1]
+	}
+	ok, spelled := fl.platformCommaOK(dest, b.pos)
 	if !spelled {
-		base.Errorf("%s: logos: cannot name comma-ok result type %s for non-nil store", b.pos.String(), fl.pkg.info.TypeOf(j.okDest))
+		base.Errorf("%s: logos: cannot name comma-ok result type %s for non-nil store", b.pos.String(), fl.pkg.info.TypeOf(dest))
 		return
 	}
 	comma := syntax.Unparen(j.expr)
@@ -434,7 +461,11 @@ func (fl *fileLower) wrapPlatformComma(j platformJob, check types2.LogosCheck, s
 		args = append(args, rtSel(b.pos, "Lookup"))
 		text = append(text, gen(", "+rtAlias+".Lookup"))
 	}
-	text = append(text, gen(", "+renderExpr(ok.truth)+", "+renderExpr(ok.falsity)+")"))
+	truth := renderExpr(ok.truth)
+	if ok.witness != nil {
+		truth = renderExpr(ok.witness.X) + " || " + fl.platformWitness(j.store, ok.witness)
+	}
+	text = append(text, gen(", "+truth+", "+renderExpr(ok.falsity)+")"))
 	out := callOf(b.pos, fun, append(args, ok.truth, ok.falsity))
 	if shape.key != nil {
 		text = append(text, gen("("), fl.lazyText(fl.exprSpan(shape.key)), gen(")"))
@@ -492,9 +523,20 @@ func (fl *fileLower) platformCommaOK(dest syntax.Expr, pos syntax.Pos) (commaOK,
 		plain.typeArg, plain.typeText = typeArg, typeText
 		return plain, true
 	}
-	plain.truth = at(&syntax.Operation{Op: syntax.OrOr, X: plain.truth, Y: platformOKDest(dest, pos)}, pos)
-	plain.falsity = at(&syntax.Operation{Op: syntax.AndAnd, X: plain.falsity, Y: platformOKDest(dest, pos)}, pos)
+	witness := at(&syntax.Operation{Op: syntax.OrOr, X: plain.truth, Y: untyped(syntax.Eql)}, pos)
+	plain.truth, plain.witness = witness, witness
 	return plain, true
+}
+
+func (fl *fileLower) platformWitness(store *syntax.AssignStmt, truth *syntax.Operation) string {
+	start := fl.exprStart(syntax.UnpackListExpr(store.Lhs)[1])
+	r := span{start: start, end: lastTokenEnd(fl.src, start, fl.off(store.Pos()))}
+	mark := fl.copyRegion(r)
+	fl.add(r.start, r.end, mark)
+	fl.platformWitnesses = append(fl.platformWitnesses, func() {
+		truth.Y = platformOKDest(syntax.UnpackListExpr(store.Lhs)[1], truth.Pos())
+	})
+	return mark
 }
 
 func platformOKDest(dest syntax.Expr, pos syntax.Pos) syntax.Expr {
