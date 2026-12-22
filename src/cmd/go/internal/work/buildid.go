@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -712,7 +713,7 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// Cache output from compile/link, even if we don't do the rest.
 	switch a.Mode {
 	case "build":
-		cache.PutBytes(c, cache.Subkey(a.actionID, "stdout"), a.output)
+		cache.PutCompilerOutput(c, a.actionID, a.output)
 	case "link":
 		cache.PutBytes(c, cache.Subkey(a.actionID, "link-stdout"), a.output)
 	}
@@ -774,10 +775,14 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 				panic("internal error: a.output not set")
 			}
 			var outputID cache.OutputID
+			var file io.ReadSeeker = r
+			if _, ok := c.(*cache.DiskCache); ok && len(a.output) == 0 {
+				file = cache.SilentArchive{ReadSeeker: r}
+			}
 			if dc, ok := c.(*cache.DiskCache); !b.NeedExport && ok {
-				outputID, _, err = dc.PutOptional(a.actionID, r)
+				outputID, _, err = dc.PutOptional(a.actionID, file)
 			} else {
-				outputID, _, err = c.Put(a.actionID, r)
+				outputID, _, err = c.Put(a.actionID, file)
 			}
 			r.Close()
 			if err == nil && cfg.BuildX {

@@ -152,7 +152,9 @@ func (e *entryNotFoundError) Unwrap() error {
 }
 
 const (
-	// action entry file is "v1 <hex id> <hex out> <decimal size space-padded to 20 bytes> <unixnano space-padded to 20 bytes>\n"
+	// action entry file is the fixed-width record
+	// "v1 <hex id> <hex out> <decimal size space-padded to 20 bytes> <unixnano space-padded to 20 bytes>\n",
+	// or "s1 ..." with identical layout and length for a silent compiler main archive.
 	hexSize   = HashSize * 2
 	entrySize = 2 + 1 + hexSize + 1 + hexSize + 1 + 20 + 1 + 20 + 1
 )
@@ -186,6 +188,11 @@ func initEnv() {
 	if gocacheverify.Value() == "1" {
 		gocacheverify.IncNonDefault()
 		verify = true
+		hashDebug.Lock()
+		if hashDebug.m == nil {
+			hashDebug.m = make(map[[HashSize]byte]string)
+		}
+		hashDebug.Unlock()
 	}
 	if gocachehash.Value() == "1" {
 		gocachehash.IncNonDefault()
@@ -216,8 +223,25 @@ type Entry struct {
 
 // get is Get but does not respect verify mode, so that Put can use it.
 func (c *DiskCache) get(id ActionID) (Entry, error) {
-	missing := func(reason error) (Entry, error) {
-		return Entry{}, &entryNotFoundError{Err: reason}
+	parsed, err := c.getParsed(id)
+	if err != nil {
+		return Entry{}, err
+	}
+	return parsed.Entry, nil
+}
+
+// parsedEntry is a cache entry together with metadata decoded from its
+// on-disk record. silent is set only by s1 records and never by legacy
+// v1 records.
+type parsedEntry struct {
+	Entry
+	silent bool
+}
+
+// getParsed is get but also reports whether the entry is silent.
+func (c *DiskCache) getParsed(id ActionID) (parsedEntry, error) {
+	missing := func(reason error) (parsedEntry, error) {
+		return parsedEntry{}, &entryNotFoundError{Err: reason}
 	}
 	name := c.fileName(id, "a")
 	f, err := os.Open(name)
@@ -236,9 +260,10 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 	} else if n < entrySize {
 		return missing(errors.New("entry file incomplete"))
 	}
-	if entry[0] != 'v' || entry[1] != '1' || entry[2] != ' ' || entry[3+hexSize] != ' ' || entry[3+hexSize+1+hexSize] != ' ' || entry[3+hexSize+1+hexSize+1+20] != ' ' || entry[entrySize-1] != '\n' {
+	if !((entry[0] == 'v' || entry[0] == 's') && entry[1] == '1') || entry[2] != ' ' || entry[3+hexSize] != ' ' || entry[3+hexSize+1+hexSize] != ' ' || entry[3+hexSize+1+hexSize+1+20] != ' ' || entry[entrySize-1] != '\n' {
 		return missing(errors.New("invalid header"))
 	}
+	silent := entry[0] == 's' && entry[1] == '1'
 	eid, entry := entry[3:3+hexSize], entry[3+hexSize:]
 	eout, entry := entry[1:1+hexSize], entry[1+hexSize:]
 	esize, entry := entry[1:1+20], entry[1+20:]
@@ -275,7 +300,7 @@ func (c *DiskCache) get(id ActionID) (Entry, error) {
 
 	c.markUsed(name)
 
-	return Entry{buf, size, time.Unix(0, tm)}, nil
+	return parsedEntry{Entry: Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, silent: silent}, nil
 }
 
 // GetFile looks up the action ID in the cache and returns
@@ -510,6 +535,14 @@ func (c *DiskCache) trimSubdir(subdir string, cutoff time.Time) {
 // putIndexEntry adds an entry to the cache recording that executing the action
 // with the given id produces an output with the given output id (hash) and size.
 func (c *DiskCache) putIndexEntry(id ActionID, out OutputID, size int64, allowVerify bool) error {
+	policy := putOrdinary
+	if !allowVerify {
+		policy = putNoVerify
+	}
+	return c.writeIndexEntry(id, out, size, policy)
+}
+
+func (c *DiskCache) writeIndexEntry(id ActionID, out OutputID, size int64, policy putPolicy) error {
 	// Note: We expect that for one reason or another it may happen
 	// that repeating an action produces a different output hash
 	// (for example, if the output contains a time stamp or temp dir name).
@@ -521,13 +554,11 @@ func (c *DiskCache) putIndexEntry(id ActionID, out OutputID, size int64, allowVe
 	// in verify mode we are double-checking that the cache entries
 	// are entirely reproducible. As just noted, this may be unrealistic
 	// in some cases but the check is also useful for shaking out real bugs.
-	entry := fmt.Sprintf("v1 %x %x %20d %20d\n", id, out, size, time.Now().UnixNano())
-	if verify && allowVerify {
+	entry := fmt.Sprintf("%s %x %x %20d %20d\n", policy.version(), id, out, size, time.Now().UnixNano())
+	if verify && policy.allowVerify() {
 		old, err := c.get(id)
 		if err == nil && (old.OutputID != out || old.Size != size) {
-			// panic to show stack trace, so we can see what code is generating this cache entry.
-			msg := fmt.Sprintf("go: internal cache error: cache verify failed: id=%x changed:<<<\n%s\n>>>\nold: %x %d\nnew: %x %d", id, reverseHash(id), out, size, old.OutputID, old.Size)
-			panic(msg)
+			panicCacheVerifyMismatch(id, out, size, old)
 		}
 	}
 	file := c.fileName(id, "a")
@@ -563,6 +594,12 @@ func (c *DiskCache) putIndexEntry(id ActionID, out OutputID, size int64, allowVe
 	return nil
 }
 
+func panicCacheVerifyMismatch(id ActionID, out OutputID, size int64, old Entry) {
+	// panic to show stack trace, so we can see what code is generating this cache entry.
+	msg := fmt.Sprintf("go: internal cache error: cache verify failed: id=%x changed:<<<\n%s\n>>>\nold: %x %d\nnew: %x %d", id, reverseHash(id), out, size, old.OutputID, old.Size)
+	panic(msg)
+}
+
 // noVerifyReadSeeker is an io.ReadSeeker wrapper sentinel type
 // that says that Cache.Put should skip the verify check
 // (from GODEBUG=goverifycache=1).
@@ -570,14 +607,63 @@ type noVerifyReadSeeker struct {
 	io.ReadSeeker
 }
 
+// SilentArchive is a value marker for a compiler main archive produced
+// with zero diagnostics. It is preserved by DiskCache.Put/PutOptional
+// as an s1 action record.
+type SilentArchive struct {
+	io.ReadSeeker
+}
+
+// putPolicy identifies how an entry is recorded by DiskCache.Put and
+// related helpers: whether it is an ordinary ("v1") or quiet/silent
+// ("s1") entry, and whether the verify check is allowed for it. The
+// quiet and no-verify properties are independent bits, so they can be
+// combined (for example, putQuiet|putNoVerify == putQuietNoVerify).
+type putPolicy int
+
+const (
+	putOrdinary putPolicy = iota
+	putQuiet
+	putNoVerify
+	putQuietNoVerify
+)
+
+// version returns the on-disk record version for this policy: "s1" for
+// quiet (silent) entries and "v1" for ordinary entries.
+func (p putPolicy) version() string {
+	if p&putQuiet != 0 {
+		return "s1"
+	}
+	return "v1"
+}
+
+// allowVerify reports whether this policy permits the
+// GODEBUG=gocacheverify=1 check for the entry.
+func (p putPolicy) allowVerify() bool {
+	return p&putNoVerify == 0
+}
+
+// unwrapPutReader unwraps the PutNoVerify-outside-SilentArchive nesting
+// the public helpers produce, returning the inner reader and the
+// putPolicy for any markers that were present.
+func unwrapPutReader(file io.ReadSeeker) (io.ReadSeeker, putPolicy) {
+	var policy putPolicy
+	if r, ok := file.(noVerifyReadSeeker); ok {
+		policy = putNoVerify
+		file = r.ReadSeeker
+	}
+	if r, ok := file.(SilentArchive); ok {
+		policy |= putQuiet
+		file = r.ReadSeeker
+	}
+	return file, policy
+}
+
 // Put stores the given output in the cache as the output for the action ID.
 // It may read file twice. The content of file must not change between the two passes.
 func (c *DiskCache) Put(id ActionID, file io.ReadSeeker) (OutputID, int64, error) {
-	wrapper, isNoVerify := file.(noVerifyReadSeeker)
-	if isNoVerify {
-		file = wrapper.ReadSeeker
-	}
-	return c.put(id, "", file, !isNoVerify)
+	file, policy := unwrapPutReader(file)
+	return c.put(id, "", file, policy)
 }
 
 // PutExecutable is used to store the output as the output for the action ID into a
@@ -587,11 +673,8 @@ func (c *DiskCache) PutExecutable(id ActionID, name string, file io.ReadSeeker) 
 	if name == "" {
 		panic("PutExecutable called without a name")
 	}
-	wrapper, isNoVerify := file.(noVerifyReadSeeker)
-	if isNoVerify {
-		file = wrapper.ReadSeeker
-	}
-	return c.put(id, name, file, !isNoVerify)
+	file, policy := unwrapPutReader(file)
+	return c.put(id, name, file, policy&^putQuiet)
 }
 
 // PutNoVerify is like Put but disables the verify check
@@ -602,7 +685,7 @@ func PutNoVerify(c Cache, id ActionID, file io.ReadSeeker) (OutputID, int64, err
 	return c.Put(id, noVerifyReadSeeker{file})
 }
 
-func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, allowVerify bool) (OutputID, int64, error) {
+func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, policy putPolicy) (OutputID, int64, error) {
 	// Compute output ID.
 	h := sha256.New()
 	if _, err := file.Seek(0, 0); err != nil {
@@ -625,14 +708,46 @@ func (c *DiskCache) put(id ActionID, executableName string, file io.ReadSeeker, 
 	}
 
 	// Add to cache index.
-	return out, size, c.putIndexEntry(id, out, size, allowVerify)
+	return out, size, c.writeIndexEntry(id, out, size, policy)
 }
 
 // PutBytes stores the given bytes in the cache as the output for the action ID.
 func PutBytes(c Cache, id ActionID, data []byte) error {
 	_, _, err := c.Put(id, bytes.NewReader(data))
 	return err
+}
 
+// PutCompilerOutput caches diagnostics for a compile action.
+// A missing stdout entry replays as silence. Remove only the index,
+// since other actions may still need the same output file.
+func PutCompilerOutput(c Cache, actionID ActionID, data []byte) error {
+	id := Subkey(actionID, "stdout")
+	if dc, ok := c.(*DiskCache); ok && len(data) == 0 && !verify {
+		err := os.Remove(dc.fileName(id, "a"))
+		if err == nil || errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+	}
+	// In verify mode, a missing stdout entry for a known silent main
+	// action implicitly represents empty output, so storing non-empty
+	// output triggers the usual verify mismatch panic. Missing stdout
+	// plus a legacy, non-silent, or missing main entry is unknown and
+	// invents no mismatch.
+	if dc, ok := c.(*DiskCache); ok && verify && len(data) > 0 {
+		panicIfDiagnosticsAfterSilent(dc, actionID, id, data)
+	}
+	return PutBytes(c, id, data)
+}
+
+func panicIfDiagnosticsAfterSilent(c *DiskCache, actionID, stdoutID ActionID, data []byte) {
+	if _, err := c.get(stdoutID); !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	parsed, err := c.getParsed(actionID)
+	if err != nil || !parsed.silent {
+		return
+	}
+	panicCacheVerifyMismatch(stdoutID, OutputID(sha256.Sum256(data)), int64(len(data)), Entry{OutputID: OutputID(sha256.Sum256(nil))})
 }
 
 func copyFilePrefix(w io.Writer, file io.ReadSeeker, n int64) error {
