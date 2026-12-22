@@ -90,8 +90,16 @@ func TestTempRootLogosFile(t *testing.T) {
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = resolved
 	}
-	path := filepath.Join(dir, "logoslsp-temp-root.lgo")
-	if err := os.WriteFile(path, []byte(aLgo), 0o666); err != nil {
+	f, err := os.CreateTemp(dir, "logoslsp-temp-root-*.lgo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := f.Name()
+	if _, err := f.WriteString(aLgo); err != nil {
+		f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 	defer os.Remove(path)
@@ -117,6 +125,7 @@ func TestSymlinkedStandaloneDirUnsavedLogos(t *testing.T) {
 	if err := os.MkdirAll(target, 0o777); err != nil {
 		t.Fatal(err)
 	}
+	testenv.MustHaveSymlink(t)
 	link := filepath.Join(root, "link")
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
@@ -130,5 +139,73 @@ func TestSymlinkedStandaloneDirUnsavedLogos(t *testing.T) {
 	}
 	if len(low.Files) != 1 || len(low.Missing) != 0 {
 		t.Fatalf("Lower of an unsaved file in a symlinked module-free directory = %+v, want the one file lowered", low)
+	}
+}
+
+func TestExplicitWorkspaceGoTargetLowersLogosDependency(t *testing.T) {
+	_, tc := realWorkspace(t)
+	t.Setenv("GO111MODULE", "on")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workPath := filepath.Join(root, "go.work")
+	writeFallbackFile(t, workPath, "go 1.27\n\nuse (\n\t./app\n\t./lib\n)\n")
+	t.Setenv("GOWORK", workPath)
+	appDir := filepath.Join(root, "app")
+	writeFallbackFile(t, filepath.Join(appDir, "go.mod"), "module example.com/app\n\ngo 1.27\n")
+	writeFallbackFile(t, filepath.Join(appDir, "app.go"), "package app\n\nimport \"example.com/lib\"\n\nvar _ = lib.Base\n")
+	writeFallbackFile(t, filepath.Join(root, "lib", "go.mod"), "module example.com/lib\n\ngo 1.27\n")
+	libPath := filepath.Join(root, "lib", "lib.lgo")
+	writeFallbackFile(t, libPath, "package lib\n\nfunc Base() int { return 1 }\n")
+
+	low, err := tc.Lower(t.Context(), appDir, nil)
+	if err != nil {
+		t.Fatalf("Lower of a Go target importing a Logos dependency in an explicit workspace = %v, want a lowering", err)
+	}
+	if len(low.Files) != 1 || len(low.Missing) != 0 || low.UnresolvedImport {
+		t.Fatalf("Lower of a Go target importing a Logos dependency in an explicit workspace = %+v, want the lib.lgo file lowered with no missing or unresolved imports", low)
+	}
+	if low.Files[0].Path != libPath {
+		t.Fatalf("Lower of a Go target importing a Logos dependency in an explicit workspace = %+v, want the file at %s", low, libPath)
+	}
+}
+
+func TestExplicitWorkspaceExcludedModuleUsesRealModule(t *testing.T) {
+	_, tc := realWorkspace(t)
+	t.Setenv("GO111MODULE", "on")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	workPath := filepath.Join(root, "go.work")
+	writeFallbackFile(t, workPath, "go 1.27\n\nuse ./selected\n")
+	t.Setenv("GOWORK", workPath)
+	writeFallbackFile(t, filepath.Join(root, "selected", "go.mod"), "module example.com/selected\n\ngo 1.27\n")
+	writeFallbackFile(t, filepath.Join(root, "tools", "go.mod"), "module example.com/tools\n\ngo 1.27\n")
+	utilPath := filepath.Join(root, "tools", "util", "util.lgo")
+	writeFallbackFile(t, utilPath, "package util\n\nfunc Value() int { return 1 }\n")
+	toolDir := filepath.Join(root, "tools", "cmd", "tool")
+	mainPath := filepath.Join(toolDir, "main.lgo")
+	writeFallbackFile(t, mainPath, "package main\n\nimport \"example.com/tools/util\"\n\nfunc main() {\n\t_ = util.Value()\n}\n")
+
+	low, err := tc.Lower(t.Context(), toolDir, nil)
+	if err != nil {
+		t.Fatalf("Lower in a module excluded from an explicit workspace = %v, want a lowering", err)
+	}
+	if len(low.Files) != 2 || len(low.Missing) != 0 || low.UnresolvedImport {
+		t.Fatalf("Lower in a module excluded from an explicit workspace = %+v, want the main.lgo and util.lgo files lowered with no missing or unresolved imports", low)
+	}
+	var sawMain, sawUtil bool
+	for _, file := range low.Files {
+		if file.Path == mainPath {
+			sawMain = true
+		}
+		if file.Path == utilPath {
+			sawUtil = true
+		}
+	}
+	if !sawMain || !sawUtil {
+		t.Fatalf("Lower in a module excluded from an explicit workspace = %+v, want the files at %s and %s", low, mainPath, utilPath)
 	}
 }

@@ -189,12 +189,33 @@ func virtualGoMod(dir string, buffers map[string][]byte, force bool) (string, []
 	if !hasLogos {
 		return "", nil, false, nil
 	}
-	if _, err := os.Lstat(filepath.Join(absDir, "go.mod")); err == nil {
-		return "", nil, false, nil
-	} else if !os.IsNotExist(err) {
+	if found, err := enclosingGoMod(absDir); err != nil {
 		return "", nil, false, err
+	} else if found {
+		return "", nil, false, nil
+	}
+	if found, err := enclosingGoMod(cleanDir); err != nil {
+		return "", nil, false, err
+	} else if found {
+		return "", nil, false, nil
 	}
 	return filepath.Join(absDir, "go.mod"), []byte("module logoslsp.local\n\ngo " + logosGoVersionLine() + "\n"), true, nil
+}
+
+func enclosingGoMod(dir string) (bool, error) {
+	abs := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(abs, "go.mod")); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return false, nil
+		}
+		abs = parent
+	}
 }
 
 func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout, stderr []byte, err error) {
@@ -343,20 +364,54 @@ func atTempRoot(dir string) bool {
 	return canonicalDir(dir) == canonicalDir(os.TempDir())
 }
 
+func runQuality(last *listRun, dir string) (clean, found bool, logos int) {
+	if last == nil {
+		return false, false, 0
+	}
+	clean = true
+	target := canonicalDir(dir)
+	for _, p := range last.pkgs {
+		logos += len(p.LogosFiles)
+		if p.Standard {
+			continue
+		}
+		if p.Error != nil && p.Error.Err != "" {
+			clean = false
+		}
+		for _, depErr := range p.DepsErrors {
+			if depErr != nil && depErr.Err != "" {
+				clean = false
+			}
+		}
+		if p.Dir == "" {
+			continue
+		}
+		if canonicalDir(p.Dir) == target {
+			found = true
+		}
+	}
+	clean = clean && found
+	return clean, found, logos
+}
+
 func usableRun(last *listRun, dir string) bool {
 	if last == nil {
 		return false
 	}
-	target := canonicalDir(dir)
-	for _, p := range last.pkgs {
-		if p.Dir == "" || p.Standard {
-			continue
-		}
-		if canonicalDir(p.Dir) == target && len(p.LogosFiles) > 0 {
-			return true
-		}
+	clean, _, _ := runQuality(last, dir)
+	return clean
+}
+
+func betterRun(a, b *listRun, dir string) bool {
+	aClean, aFound, aLogos := runQuality(a, dir)
+	bClean, bFound, bLogos := runQuality(b, dir)
+	if aClean != bClean {
+		return aClean
 	}
-	return false
+	if aFound != bFound {
+		return aFound
+	}
+	return aLogos > bLogos
 }
 
 func logosGoVersionLine() string {
@@ -415,8 +470,11 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 		if err != nil {
 			continue
 		}
-		last = run
+		if last == nil || betterRun(run, last, dir) {
+			last = run
+		}
 		if usableRun(run, dir) {
+			last = run
 			break
 		}
 	}
