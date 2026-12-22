@@ -177,6 +177,15 @@ func checkLogosTestCapabilities(ld *modload.Loader, p, ptest, pxtest, pmain *Pac
 		}
 	}
 	reportLogosCapabilities(sev, violations, byPath, m.Root)
+	if pmain != nil && carrierPkg != nil && carrierPkg.Incomplete {
+		affected := map[*Package]bool{carrierPkg: true}
+		for _, q := range PackageList([]*Package{pmain}) {
+			if slices.ContainsFunc(q.Internal.Imports, func(dep *Package) bool { return affected[dep] }) {
+				affected[q] = true
+				q.Incomplete = true
+			}
+		}
+	}
 }
 
 func reportLogosCapabilities(sev capabilities.Severity, violations []capabilities.Violation, byPath map[string]*Package, ownerRoot string) {
