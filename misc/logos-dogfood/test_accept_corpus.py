@@ -5,8 +5,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+import unittest
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from accept_corpus import CELLS, LOAD_MESSAGE, LOAD_PATH, accept, objects
@@ -226,6 +230,120 @@ def rewrite_log(command: dict[str, object], name: str, text: str) -> None:
     path = Path(str(command[name]))
     path.write_text(text)
     command[name + "_sha256"] = file_hash(path)
+
+
+class IndependentLogTests(unittest.TestCase):
+    def test_log_aliases_are_rejected(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        cases = manifest_cases()
+        report = complete_report(root)
+        self.assertTrue(accept(report, cases, root)["accepted"])
+        native = cell(report, "fixture-semantics", "logos-lint")
+        basic = cell(report, "fixture-semantics", "gglint", "basic")
+        strict = cell(report, "fixture-semantics", "gglint", "strict")
+        oracle = cell(report, "fixture-semantics", "oracle")
+        control = cell(report, "decorder", "oracle")
+        for alias, source, target, stream in (
+            ("native-repeat", native["run"], native["repeat"], "stdout"),
+            ("basic-repeat", basic["run"], basic["repeat"], "stdout"),
+            ("symlink", basic["run"], basic["repeat"], "stdout"),
+            ("hardlink", basic["run"], basic["repeat"], "stdout"),
+            ("streams", native["run"], native["run"], "stderr"),
+            ("modes", basic["run"], strict["run"], "stderr"),
+            ("stages", native["run"], oracle["run"], "stdout"),
+            ("cases", native["run"], control["run"], "stdout"),
+        ):
+            with self.subTest(alias=alias), patch.dict(obj(target)), ExitStack() as restore:
+                source_stream = "stdout" if alias == "streams" else stream
+                original = Path(str(obj(source)[source_stream]))
+                command = obj(target)
+                duplicate = Path(str(command[stream]))
+                self.assertEqual(file_hash(original), command[stream + "_sha256"])
+                backup = root / "saved-log"
+                duplicate.rename(backup)
+                restore.callback(backup.replace, duplicate)
+                if alias == "symlink":
+                    duplicate.symlink_to(original)
+                elif alias == "hardlink":
+                    duplicate.hardlink_to(original)
+                else:
+                    command[stream] = str(original)
+                with self.assertRaises(ValueError):
+                    accept(report, cases, root)
+
+    def test_probe_streams_are_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = complete_report(root)
+            cases = manifest_cases()
+            tools = root / "tools"
+            tools.mkdir()
+            version = asdict(run_record(tools, "oracle", "go version\n", "", 0))
+            identity = asdict(run_record(tools, "oracle-identity", '{"GOROOT":"/go","GOTOOLDIR":"/go/pkg/tool"}\n', "", 0))
+            host = asdict(run_record(tools, "go-env", '{"GOOS":"linux"}\n', "", 0))
+            report["versions"] = {
+                "oracle": {
+                    "run": version,
+                    "text": "go version",
+                    "toolchain": {"run": identity, "goroot": "/go"},
+                }
+            }
+            report["go_environment"] = {"run": host, "text": '{"GOOS":"linux"}\n'}
+            stage = obj(cell(report, "fixture-semantics", "oracle")["run"])
+            for label, probe in (("version", version), ("toolchain", identity), ("go_environment", host)):
+                for stream in ("stdout", "stderr"):
+                    with self.subTest(probe=label, stream=stream):
+                        path = Path(str(probe[stream]))
+                        rewrite_log(stage, stream, path.read_text())
+                        self.assertTrue(accept(report, cases, root)["accepted"])
+                        with (
+                            patch.dict(stage, {stream: str(path)}),
+                            self.assertRaisesRegex(ValueError, "reused log file"),
+                        ):
+                            accept(report, cases, root)
+                        with (
+                            patch.dict(probe, {stream + "_sha256": "0" * 64}),
+                            self.assertRaisesRegex(ValueError, "log hash differs"),
+                        ):
+                            accept(report, cases, root)
+
+    def test_saved_policy_cannot_share_a_stage_log(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = complete_report(root)
+            positive, control = manifest_cases()
+            source = root / "reviewed.toml"
+            source.write_text('[capabilities]\ntransitive_net_allowlist = ["net/http"]\n')
+            saved = root / "inputs" / control.id / "logos.toml"
+            saved.parent.mkdir(parents=True)
+            saved.write_bytes(source.read_bytes())
+            digest = file_hash(source)
+            control = replace(control, logos_policy=source.name, logos_policy_sha256=digest)
+            row = objects(report["cases"])[1]
+            obj(row["case"]).update(logos_policy=source.name, logos_policy_sha256=digest)
+            policy = {"source_path": str(source), "saved_path": str(saved), "sha256": digest}
+            row["logos_policy"] = policy
+            for stage in ("logos", "logos-lint"):
+                cell(report, control.id, stage)["inputs"] = {
+                    "effective_source_digest": "h1:" + "A" * 43 + "=",
+                    "policy_sha256": digest,
+                }
+            oracle = obj(cell(report, positive.id, "oracle")["run"])
+            rewrite_log(oracle, "stdout", source.read_text())
+            cases = (positive, control)
+            self.assertTrue(accept(report, cases, root)["accepted"])
+            original = Path(str(oracle["stdout"]))
+            with (
+                patch.dict(policy, saved_path=str(original)),
+                self.assertRaisesRegex(ValueError, "reused log file"),
+            ):
+                accept(report, cases, root)
+            saved.unlink()
+            saved.hardlink_to(original)
+            with self.assertRaisesRegex(ValueError, "reused log file"):
+                accept(report, cases, root)
 
 
 def test_complete_evidence_keeps_failed_load_separate(tmp_path: Path) -> None:

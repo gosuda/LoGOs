@@ -619,6 +619,12 @@ elif args[:2] == ["env", "-json"]:
         "GOTOOLDIR": "/nonexistent/goroot/pkg/tool",
     }
     print(json.dumps({key: values.get(key, "") for key in args[2:]}))
+elif args[:1] == ["run"]:
+    trace = Path(os.environ["GOCACHE"]) / "lint-runs"
+    with trace.open("a") as log:
+        log.write("x")
+    mode = args[args.index("-mode") + 1]
+    print(json.dumps({"mode": mode, "findings": []}), " " * trace.stat().st_size)
 elif args and args[0] in ("build", "test"):
     cache = Path(os.environ["GOCACHE"])
     cache.mkdir(parents=True, exist_ok=True)
@@ -788,6 +794,55 @@ class ReplayCacheTests(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
         for cache in caches:
             self.assertFalse(cache.exists())
+
+    def test_mode_logs_survive_replay(self) -> None:
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                out = self.root / ("duplicate" if duplicate else "distinct")
+                result = self.replay(
+                    out, "--gglint", str(self.go), "--stage", "gglint",
+                    "--mode", "basic", "--mode", "strict",
+                    *(("--mode", "basic") if duplicate else ()),
+                )
+                if duplicate and result.returncode:
+                    self.assertIn("mode", result.stderr.lower())
+                    self.assertFalse(out.exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_mode_evidence(out)
+
+    def assert_mode_evidence(self, out: Path) -> None:
+        report = json.loads((out / "report.json").read_text())
+        runs = [report["go_environment"]["run"]]
+        for version in report["versions"].values():
+            runs.append(version["run"])
+            if "toolchain" in version:
+                runs.append(version["toolchain"]["run"])
+        self.assertEqual(len(report["cases"]), 2)
+        for row in report["cases"]:
+            for entry in row["stages"]:
+                runs.append(entry["run"])
+                if entry["stage"] == "gglint":
+                    runs.append(entry["repeat"])
+        self.assert_log_files(runs)
+        self.assertEqual(report["modes"], ["basic", "strict"])
+        for row in report["cases"]:
+            self.assertEqual(
+                [(entry["stage"], entry["mode"]) for entry in row["stages"]],
+                [("oracle", ""), ("gglint", "basic"), ("gglint", "strict")],
+            )
+
+    def assert_log_files(self, runs: list[dict[str, str]]) -> None:
+        identities: set[tuple[int, int]] = set()
+        for run in runs:
+            for stream in ("stdout", "stderr"):
+                path = Path(run[stream])
+                info = path.stat()
+                identity = (info.st_dev, info.st_ino)
+                with self.subTest(path=path):
+                    self.assertEqual(file_hash(path), run[stream + "_sha256"])
+                    self.assertNotIn(identity, identities)
+                identities.add(identity)
 
     def test_implicit_cache_reused_within_run_then_released(self) -> None:
         out = self.root / "evidence"
