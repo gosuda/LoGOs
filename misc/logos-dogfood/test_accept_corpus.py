@@ -503,6 +503,19 @@ def test_gglint_path_must_name_stock_go_bin_not_launcher_dir(tmp_path: Path) -> 
         tmp_path,
         tmp_path / "tools" / "oracle-launcher-identity",
     )
+    for case in manifest_cases():
+        oracle_entry = cell(report, case.id, "oracle")
+        oracle_command = obj(oracle_entry["run"])
+        oracle_argv = list(strings(oracle_command["command"]))
+        oracle_argv[0] = str(launcher_resolved)
+        oracle_command["command"] = oracle_argv
+        oracle_environment = obj(oracle_command["environment"])
+        oracle_environment["PATH"] = ":".join(
+            [
+                str(launcher_resolved.parent),
+                *str(oracle_environment["PATH"]).split(":")[1:],
+            ]
+        )
     entry = cell(report, "fixture-semantics", "gglint", "basic")
     command = obj(entry["run"])
     environment = obj(command["environment"])
