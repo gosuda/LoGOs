@@ -11,7 +11,6 @@ import (
 	"internal/godebug"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 
@@ -198,8 +197,9 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		case "chdir", "stat", "open":
 			if op == "chdir" {
 				pwd = name
-			} else if !filepath.IsAbs(name) {
-				in.name = filepath.Join(pwd, name)
+			} else if in.name, ok = testInputPath(pwd, name, a.Package.Root); !ok {
+				in.name, in.err = string(line), errBadTestInputs
+				return cache.ActionID{}, flush()
 			}
 			pending.Add(1)
 			jobs <- in

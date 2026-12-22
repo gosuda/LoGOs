@@ -2037,8 +2037,12 @@ func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []by
 			pwd = name
 			fmt.Fprintf(h, "chdir %s %x\n", name, hashStat(name))
 		case "stat", "open":
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(pwd, name)
+			name, ok := testInputPath(pwd, name, a.Package.Root)
+			if !ok {
+				if cache.DebugTest {
+					fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
+				}
+				return cache.ActionID{}, errBadTestInputs
 			}
 			if log.root == "" || search.InDir(name, log.root) == "" {
 				continue
