@@ -1,0 +1,489 @@
+# Experiment for issue 433: bindings for one fixed C library are generated
+# with a C compiler, and linux/amd64 consumers build them with CC=/bin/false
+# and the internal linker. gen/main.go is the generator; it is a test fixture,
+# not a public build mode.
+
+[!GOOS:linux] skip 'the generated bindings are linux/amd64 only'
+[!GOARCH:amd64] skip 'the generated bindings are linux/amd64 only'
+[!cgo] skip 'generation needs cgo -godefs'
+[!exec:cc] skip 'generation needs a C compiler'
+[!exec:/bin/false] skip 'no /bin/false'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=1
+
+# Generation, including a second set from a header with one more declaration.
+mkdir lib2
+cp lib/types.go lib2/types.go
+cp lib/x.c lib2/x.c
+cp lib/x.h lib2/x.h
+replace '#endif' 'int Unused(void);\n#endif' lib2/x.h
+cd gen
+go run . ../lib ../xbind
+go run . ../lib2 $WORK/stale
+cd ..
+
+# Control: conventional cgo over the same C source.
+cd ctrl
+go run .
+stdout '^add=3 addf=3.5 pairsize=16 pairoffc=8 sum=-7 a=3 b=-4 c=-6$'
+cp stdout $WORK/want.txt
+cd ..
+
+# With a C compiler, anything that brings in runtime/cgo switches the build to
+# external linking, where the host linker resolves the object symbols.
+cd consumer
+go build -ldflags=-linkmode=external -o $WORK/ext$GOEXE .
+exec $WORK/ext$GOEXE
+cmp stdout $WORK/want.txt
+go build -o $WORK/withnet$GOEXE ./withnet
+exec $WORK/withnet$GOEXE
+stderr '^3$'
+[!short] [race] go build -race -o $WORK/race$GOEXE .
+[!short] [race] exec $WORK/race$GOEXE
+[!short] [race] cmp stdout $WORK/want.txt
+
+env CGO_ENABLED=0
+go build -o $WORK/withnet$GOEXE ./withnet
+! go build -asan -o $WORK/asan$GOEXE .
+stderr '-asan requires cgo'
+cd ..
+
+env CC=/bin/false
+
+cd ctrl
+env CGO_ENABLED=1
+! go build -o $WORK/ctrl$GOEXE .
+stderr 'cgo: exit status'
+cd ..
+
+# Plain Go consumer: every cgo mode runs the generated files.
+cd consumer
+env CGO_ENABLED=0
+go list -f '{{.GoFiles}} {{.SFiles}} {{.SysoFiles}} {{.CgoFiles}}' example.com/xbind
+stdout '^\[bind_linux_amd64.go types_linux_amd64.go\] \[bind_linux_amd64.s\] \[xlib_linux_amd64.syso xwrap_linux_amd64.syso\] \[\]$'
+go run .
+cmp stdout $WORK/want.txt
+env CGO_ENABLED=1
+go run .
+cmp stdout $WORK/want.txt
+env CGO_ENABLED=
+go run .
+cmp stdout $WORK/want.txt
+
+# The library object is an input of the build cache.
+env CGO_ENABLED=0
+cp ../xbind/xlib_linux_amd64.syso $WORK/xlib.orig
+cc -c -O2 -fpie -fno-stack-protector -DBIAS=100 -o ../xbind/xlib_linux_amd64.syso ../lib/x.c
+go run .
+stdout '^add=103 addf=3.5 '
+cp $WORK/xlib.orig ../xbind/xlib_linux_amd64.syso
+go run .
+cmp stdout $WORK/want.txt
+
+# A wrapper object from another generation does not link.
+cp ../xbind/xwrap_linux_amd64.syso $WORK/xwrap.orig
+cp $WORK/stale/xwrap_linux_amd64.syso ../xbind/xwrap_linux_amd64.syso
+! go build -o $WORK/stale$GOEXE .
+stderr 'relocation target xbind_[0-9a-f]+_[A-Za-z]+ not defined'
+cp $WORK/xwrap.orig ../xbind/xwrap_linux_amd64.syso
+
+# A Go layout that differs from the C layout does not compile.
+cp ../xbind/types_linux_amd64.go $WORK/types.orig
+replace 'float64' 'float32' ../xbind/types_linux_amd64.go
+! go build -o $WORK/layout$GOEXE .
+stderr 'overflows uintptr'
+cp $WORK/types.orig ../xbind/types_linux_amd64.go
+
+# A C source beside the bindings is refused with cgo on. With cgo off the go
+# command drops it without a diagnostic, as for any package.
+cp $WORK/gopath/src/extra.c ../xbind/extra.c
+env CGO_ENABLED=1
+! go build -o $WORK/mixed$GOEXE .
+stderr 'C source files not allowed when not using cgo or SWIG: extra.c'
+env CGO_ENABLED=0
+go build -o $WORK/mixed$GOEXE .
+rm ../xbind/extra.c
+
+# Unsupported targets have no files to build.
+env GOARCH=arm64
+! go build -o $WORK/arm64$GOEXE .
+stderr 'build constraints exclude all Go files'
+env GOARCH=amd64
+env GOOS=darwin
+! go build -o $WORK/darwin$GOEXE .
+stderr 'build constraints exclude all Go files'
+env GOOS=linux
+
+# External linking and the race detector need a C toolchain.
+! go build -ldflags=-linkmode=external -o $WORK/ext$GOEXE .
+stderr 'requires external \(cgo\) linking, but cgo is not enabled'
+! go build -race -o $WORK/race$GOEXE .
+stderr '-race requires cgo'
+env CGO_ENABLED=1
+[race] ! go build -race -o $WORK/race$GOEXE .
+[race] stderr 'runtime/cgo'
+cd ..
+
+# The [build] cgo policy of a LoGOs module governs import "C" only, so it
+# does not see the bindings under any value.
+env CGO_ENABLED=
+cd app
+logos run .
+cmp stdout $WORK/want.txt
+! logos build ./ctl
+stderr '\[restriction::cgo_usage\] cgo is disabled'
+
+cp $WORK/gopath/src/forbid.toml logos.toml
+logos run .
+cmp stdout $WORK/want.txt
+! logos build ./ctl
+stderr '\[restriction::cgo_usage\]'
+
+cp $WORK/gopath/src/restricted.toml logos.toml
+logos run .
+cmp stdout $WORK/want.txt
+! logos build ./ctl
+stderr '\[restriction::cgo_usage\] package example\.com/app/ctl uses cgo and is not in cgo_allowlist'
+
+cp $WORK/gopath/src/allow.toml logos.toml
+logos run .
+cmp stdout $WORK/want.txt
+! logos build ./ctl
+stderr 'cgo: exit status'
+
+# The capability audit does see the assembly and the objects.
+cp $WORK/gopath/src/deny.toml logos.toml
+! logos build -o $WORK/deny$GOEXE .
+stderr '\[capabilities::unclassified_assembly\].*example\.com/xbind'
+cp $WORK/gopath/src/allowlisted.toml logos.toml
+logos run .
+cmp stdout $WORK/want.txt
+
+cp $WORK/gopath/src/forbid.toml logos.toml
+[race] ! logos build -race -o $WORK/logosrace$GOEXE .
+[race] stderr 'runtime/cgo'
+
+# The ejected tree builds the same bindings with plain go.
+rm ctl
+logos eject -o out
+exists out/main.go
+cd out
+env CGO_ENABLED=0
+go run .
+cmp stdout $WORK/want.txt
+
+-- lib/x.h --
+#ifndef X_H
+#define X_H
+typedef struct {
+	int a;
+	short b;
+	double c;
+} Pair;
+int Add(int a, int b);
+double AddF(float a, double b);
+int PairSum(Pair p);
+Pair MakePair(int a, short b, double c);
+long PairSize(void);
+long PairOffC(void);
+#endif
+
+-- lib/x.c --
+#include <stddef.h>
+#include "x.h"
+
+#ifndef BIAS
+#define BIAS 0
+#endif
+
+int Add(int a, int b) { return a + b + BIAS; }
+double AddF(float a, double b) { return (double)a + b; }
+int PairSum(Pair p) { return p.a + p.b + (int)p.c; }
+Pair MakePair(int a, short b, double c) { Pair p = {a, b, c}; return p; }
+long PairSize(void) { return (long)sizeof(Pair); }
+long PairOffC(void) { return (long)offsetof(Pair, c); }
+
+-- lib/types.go --
+package xbind
+
+/*
+#include <stddef.h>
+#include "x.h"
+enum { offPairB = offsetof(Pair, b), offPairC = offsetof(Pair, c) };
+*/
+import "C"
+
+type Pair C.Pair
+
+const (
+	SizeofPair    = C.sizeof_Pair
+	OffsetofPairB = C.offPairB
+	OffsetofPairC = C.offPairC
+)
+
+-- gen/go.mod --
+module example.com/gen
+
+go 1.27
+
+-- gen/main.go --
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"debug/elf"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type function struct {
+	name   string
+	params []string
+	result string
+}
+
+var functions = []function{
+	{"Add", []string{"int32", "int32"}, "int32"},
+	{"AddF", []string{"float32", "float64"}, "float64"},
+	{"PairSum", []string{"Pair"}, "int32"},
+	{"MakePair", []string{"int32", "int16", "float64"}, "Pair"},
+	{"PairSize", nil, "int64"},
+	{"PairOffC", nil, "int64"},
+}
+
+var cTypes = map[string]string{"int16": "short", "int32": "int", "int64": "long", "float32": "float", "float64": "double", "Pair": "Pair"}
+
+const generated = "// Code generated by the cgo binding experiment; DO NOT EDIT.\n\n"
+
+const trampoline = `
+TEXT ·call%s(SB), 0, $4096-8
+	MOVQ a+0(FP), DI
+	LEAQ %s(SB), SI
+	LEAQ 4080(SP), AX
+	ANDQ $~15, AX
+	MOVQ SP, R12
+	MOVQ AX, SP
+	CALL %s(SB)
+	MOVQ R12, SP
+	RET
+`
+
+func main() {
+	lib := check(filepath.Abs(os.Args[1]))
+	out := check(filepath.Abs(os.Args[2]))
+	work := check(os.MkdirTemp("", "xbind"))
+	defer os.RemoveAll(work)
+	must(os.MkdirAll(out, 0o777))
+
+	digest := sha256.New()
+	digest.Write(check(os.ReadFile(filepath.Join(lib, "x.h"))))
+	digest.Write(check(os.ReadFile(filepath.Join(lib, "x.c"))))
+	fmt.Fprint(digest, functions)
+	id := digest.Sum(nil)[:8]
+
+	var bind, asm, wrap bytes.Buffer
+	bind.WriteString(generated + "package xbind\n\nimport \"unsafe\"\n\n")
+	for _, layout := range []string{"Sizeof(Pair{})-SizeofPair", "Offsetof(Pair{}.B)-OffsetofPairB", "Offsetof(Pair{}.C)-OffsetofPairC"} {
+		fmt.Fprintf(&bind, "var _ = [1]byte{}[unsafe.%s]\n", layout)
+	}
+	asm.WriteString(generated + "#include \"textflag.h\"\n")
+	wrap.WriteString("#include \"x.h\"\n")
+	for _, f := range functions {
+		symbol := fmt.Sprintf("xbind_%x_%s", id, f.name)
+		var params, values, fields, args []string
+		for i, t := range f.params {
+			p := fmt.Sprintf("p%d", i)
+			params = append(params, p+" "+t)
+			values = append(values, p+": "+p)
+			fields = append(fields, cTypes[t]+" "+p+";")
+			args = append(args, "a->"+p)
+		}
+		fmt.Fprintf(&bind, "\ntype frame%s struct {\n%s\nr %s\n}\n", f.name, strings.Join(params, "\n"), f.result)
+		fmt.Fprintf(&bind, "\n//go:noescape\nfunc call%s(a *frame%[1]s)\n", f.name)
+		fmt.Fprintf(&bind, "\nfunc %s(%s) %s {\na := frame%[1]s{%[4]s}\ncall%[1]s(&a)\nreturn a.r\n}\n", f.name, strings.Join(params, ", "), f.result, strings.Join(values, ", "))
+		fmt.Fprintf(&asm, trampoline, f.name, f.name, symbol)
+		fmt.Fprintf(&wrap, "\ntypedef struct { %s %s r; } frame%s;\nvoid %s(frame%[3]s *a, __typeof__(%[3]s) *f) { a->r = f(%[5]s); }\n",
+			strings.Join(fields, " "), cTypes[f.result], f.name, symbol, strings.Join(args, ", "))
+	}
+
+	types := run(lib, "go", "tool", "cgo", "-objdir", work, "-godefs", "--", "-I"+lib, "types.go")
+	write(filepath.Join(out, "types_linux_amd64.go"), types)
+	write(filepath.Join(out, "bind_linux_amd64.go"), bind.Bytes())
+	write(filepath.Join(out, "bind_linux_amd64.s"), asm.Bytes())
+	source := filepath.Join(work, "wrap.c")
+	write(source, wrap.Bytes())
+
+	cc := strings.Fields(os.Getenv("CC"))
+	if len(cc) == 0 {
+		cc = []string{"cc"}
+	}
+	cc = append(cc, "-c", "-O2", "-fpie", "-fno-stack-protector", "-fno-builtin",
+		"-fno-asynchronous-unwind-tables", "-Wframe-larger-than=1024", "-Werror", "-I"+lib, "-o")
+	for object, source := range map[string]string{
+		"xlib_linux_amd64.syso":  filepath.Join(lib, "x.c"),
+		"xwrap_linux_amd64.syso": source,
+	} {
+		object = filepath.Join(out, object)
+		run(work, cc[0], append(cc[1:len(cc):len(cc)], object, source)...)
+		requireNoRelocations(object)
+	}
+}
+
+func requireNoRelocations(object string) {
+	file := check(elf.Open(object))
+	defer file.Close()
+	for _, s := range file.Sections {
+		if (s.Type == elf.SHT_RELA || s.Type == elf.SHT_REL) && file.Sections[s.Info].Flags&elf.SHF_ALLOC != 0 {
+			panic(object + ": " + s.Name + ": a static internal link drops these relocations")
+		}
+	}
+}
+
+func run(dir, name string, args ...string) []byte {
+	cmd := exec.Command(name, args...)
+	cmd.Dir = dir
+	cmd.Stderr = os.Stderr
+	return check(cmd.Output())
+}
+
+func write(file string, data []byte) {
+	must(os.WriteFile(file, data, 0o666))
+}
+
+func check[T any](v T, err error) T {
+	must(err)
+	return v
+}
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+-- ctrl/go.mod --
+module example.com/ctrl
+
+go 1.27
+
+-- ctrl/main.go --
+package main
+
+/*
+#cgo CFLAGS: -I${SRCDIR}/../lib
+#include "x.c"
+*/
+import "C"
+
+import "fmt"
+
+func main() {
+	p := C.MakePair(3, -4, -6)
+	fmt.Printf("add=%d addf=%g pairsize=%d pairoffc=%d sum=%d a=%d b=%d c=%g\n",
+		C.Add(1, 2), float64(C.AddF(1.5, 2)), C.PairSize(), C.PairOffC(), C.PairSum(p), p.a, p.b, float64(p.c))
+}
+
+-- xbind/go.mod --
+module example.com/xbind
+
+go 1.27
+
+-- consumer/go.mod --
+module example.com/consumer
+
+go 1.27
+
+require example.com/xbind v0.0.0
+
+replace example.com/xbind => ../xbind
+
+-- consumer/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/xbind"
+)
+
+func main() {
+	p := xbind.MakePair(3, -4, -6)
+	fmt.Printf("add=%d addf=%g pairsize=%d pairoffc=%d sum=%d a=%d b=%d c=%g\n",
+		xbind.Add(1, 2), xbind.AddF(1.5, 2), xbind.PairSize(), xbind.PairOffC(), xbind.PairSum(p), p.A, p.B, p.C)
+}
+
+-- consumer/withnet/main.go --
+package main
+
+import (
+	_ "net"
+
+	"example.com/xbind"
+)
+
+func main() { println(xbind.Add(1, 2)) }
+
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/xbind v0.0.0
+
+replace example.com/xbind => ../xbind
+
+-- app/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/xbind"
+)
+
+func main() {
+	p := xbind.MakePair(3, -4, -6)
+	fmt.Printf("add=%d addf=%g pairsize=%d pairoffc=%d sum=%d a=%d b=%d c=%g\n",
+		xbind.Add(1, 2), xbind.AddF(1.5, 2), xbind.PairSize(), xbind.PairOffC(), xbind.PairSum(p), p.A, p.B, p.C)
+}
+
+-- app/ctl/ctl.lgo --
+package ctl
+
+/*
+static int answer(void) { return 42; }
+*/
+import "C"
+
+func Answer() int { return int(C.answer()) }
+
+-- forbid.toml --
+[build]
+cgo = "forbid"
+
+-- restricted.toml --
+[build]
+cgo = "restricted"
+cgo_allowlist = ["example.com/other/**"]
+
+-- allow.toml --
+[build]
+cgo = "allow"
+
+-- deny.toml --
+[capabilities]
+transitive_unsafe = "deny"
+
+-- allowlisted.toml --
+[capabilities]
+transitive_unsafe = "deny"
+transitive_unsafe_allowlist = ["example.com/xbind/**"]
+
+-- extra.c --
+int unused;
