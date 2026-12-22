@@ -26,6 +26,8 @@ type Lowering struct {
 	Files []LoweredFile
 
 	Missing []string
+
+	UnresolvedImport bool
 }
 
 type LoweredFile struct {
