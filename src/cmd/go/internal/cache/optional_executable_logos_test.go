@@ -8,10 +8,10 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"errors"
+	"internal/testenv"
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync/atomic"
 	"testing"
 )
@@ -748,9 +748,7 @@ func TestPutExecutableOptionalSightingsDoNotChargeBudget(t *testing.T) {
 }
 
 func TestPutExecutableOptionalSymlinkedCacheDirCountsUsage(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlinked cache directories are not supported on Windows")
-	}
+	testenv.MustHaveSymlink(t)
 	const limit = int64(1 << 20)
 	base := t.TempDir()
 	realDir := filepath.Join(base, "real")
