@@ -526,7 +526,7 @@ func (fl *fileLower) constLength(pos syntax.Pos, arg *syntax.Name) (syntax.Expr,
 	if fl.builtinVisible("len") {
 		return callOf(pos, nameOf(pos, "len"), []syntax.Expr{arg}), "len(" + arg.Value + ")"
 	}
-	fl.needReflect = true
+	fl.ensureReflect(pos)
 	value := callOf(pos, selOf(pos, nameOf(pos, reflectAlias), "ValueOf"), []syntax.Expr{arg})
 	return callOf(pos, selOf(pos, value, "Len"), nil), reflectAlias + ".ValueOf(" + arg.Value + ").Len()"
 }
