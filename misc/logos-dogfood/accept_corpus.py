@@ -27,6 +27,7 @@ from run import (
     logos_records,
     obj,
     save_report,
+    stock_go_bin,
     string,
     strings,
     verify_policy,
@@ -196,6 +197,7 @@ def check_invocation(
     tools: dict[str, Path],
     jobs: int,
     root: Path,
+    oracle_bin: Path,
 ) -> None:
     """Bind coverage labels to the actual driver, patterns, tags, and cgo mode."""
     require(
@@ -243,16 +245,21 @@ def check_invocation(
         all(command.environment.get(key) == value for key, value in required.items()),
         "recorded build environment differs from the case",
     )
-    driver = tools["oracle"] if stage == "gglint" else binary
+    expected = oracle_bin if stage == "gglint" else binary.parent
     require(
-        command.environment.get("PATH", "").split(os.pathsep)[0] == str(driver.parent),
+        command.environment.get("PATH", "").split(os.pathsep)[0] == str(expected),
         "toolchain PATH differs from the requested driver",
     )
     require("GOEXPERIMENT" not in command.environment, "unexpected experiment override")
 
 
 def check_case(
-    row: dict[str, object], case: Case, root: Path, tools: dict[str, Path], jobs: int
+    row: dict[str, object],
+    case: Case,
+    root: Path,
+    tools: dict[str, Path],
+    jobs: int,
+    oracle_bin: Path,
 ) -> dict[str, int]:
     require(Case.parse(row.get("case")) == case, "case differs from the manifest")
     require(row.get("status") == "finished", "case did not finish")
@@ -273,7 +280,7 @@ def check_case(
     for entry, (stage, mode) in zip(entries, CELLS, strict=True):
         check_inputs(entry.get("inputs"), case, stage, digest)
         command = read_run(entry.get("run"), root)
-        check_invocation(command, case, stage, mode, tools, jobs, root)
+        check_invocation(command, case, stage, mode, tools, jobs, root, oracle_bin)
         lint = stage in ("logos-lint", "gglint")
         assessment = (
             assess_lint(command, stage, mode)
@@ -303,7 +310,9 @@ def check_case(
                     entry["repeat_inputs"] == entry["inputs"], "repeat input changed"
                 )
                 repeat = read_run(entry.get("repeat"), root)
-                check_invocation(repeat, case, stage, mode, tools, jobs, root)
+                check_invocation(
+                    repeat, case, stage, mode, tools, jobs, root, oracle_bin
+                )
                 require(
                     (repeat.command, repeat.cwd, repeat.environment)
                     == (command.command, command.cwd, command.environment),
@@ -357,6 +366,7 @@ def accept(
     )
     require(report.get("reference", "verified") == "verified", "unverified reference")
     check_reference(report, ("go", "logos"), root)
+    oracle_bin = stock_go_bin(report, root)
     lint = obj(obj(report["tools"])["gglint"])
     require(
         file_hash(tools["gglint"]) == sha256(lint.get("sha256")),
@@ -366,7 +376,9 @@ def accept(
     require(len(rows) == len(cases), "incomplete case coverage")
     counts: dict[str, int] = {}
     for row, case in zip(rows, cases, strict=True):
-        for status, count in check_case(row, case, root, tools, jobs).items():
+        for status, count in check_case(
+            row, case, root, tools, jobs, oracle_bin
+        ).items():
             counts[status] = counts.get(status, 0) + count
     require(report.get("counts") == counts, "summary counts differ from raw evidence")
     return {

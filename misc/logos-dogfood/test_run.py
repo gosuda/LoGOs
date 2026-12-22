@@ -877,6 +877,77 @@ class ReplayCacheTests(unittest.TestCase):
             report["tools"]["oracle"]["path"], str(launcher.resolve())
         )
 
+    def test_external_oracle_launcher_gglint_uses_stock_go(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        gglint_log = self.root / "gglint-paths.log"
+        gglint = self.root / "fake-gglint"
+        gglint.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import os\n"
+            "import shutil\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"STOCK_GO = Path({str(stock.resolve())!r})\n"
+            f"LOG = Path({str(gglint_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['version'] or '--version' in args or '-version' in args:\n"
+            "    print('fake gglint version 0.0.0')\n"
+            "elif args[:1] == ['run']:\n"
+            "    with LOG.open('a') as log:\n"
+            "        log.write(os.environ.get('PATH', '') + '\\n')\n"
+            "    found = shutil.which('go')\n"
+            "    if found is None or Path(found).resolve() != STOCK_GO:\n"
+            "        sys.exit(2)\n"
+            "    mode = 'basic'\n"
+            "    for index, arg in enumerate(args):\n"
+            "        if arg in ('--mode', '-mode') and len(args) > index + 1:\n"
+            "            mode = args[index + 1]\n"
+            "        elif arg.startswith('--mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg.startswith('-mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg in ('basic', 'standard', 'strict'):\n"
+            "            mode = arg\n"
+            "    print(json.dumps({'mode': mode, 'findings': []}))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        gglint.chmod(0o755)
+        out = self.root / "gglint-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--mode",
+            "basic",
+            "--stage",
+            "gglint",
+            "--gglint",
+            str(gglint),
+            env={
+                "PATH": f"{candidate.parent}{os.pathsep}{os.environ['PATH']}"
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        recorded = gglint_log.read_text().splitlines()
+        self.assertTrue(recorded)
+        for recorded_path in recorded:
+            self.assertEqual(
+                recorded_path.split(os.pathsep)[0],
+                str(stock.parent.resolve()),
+            )
+
     def test_single_driver_unverified(self) -> None:
         out = self.root / "single"
         result = self.replay(out)

@@ -484,3 +484,32 @@ def test_coverage_labels_cannot_replace_actual_invocations(
         obj(entry["repeat"])["cwd"] = command["cwd"]
     with pytest.raises(ValueError):
         accept(report, manifest_cases(), tmp_path)
+
+
+def test_gglint_path_must_name_stock_go_bin_not_launcher_dir(tmp_path: Path) -> None:
+    report = complete_report(tmp_path)
+    oracle_path = Path(str(obj(obj(report["tools"])["oracle"])["path"]))
+    launcher = tmp_path / "launcher" / "go1.27.5"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_bytes(oracle_path.read_bytes())
+    launcher.chmod(0o755)
+    launcher_resolved = launcher.resolve()
+    oracle_tool = obj(obj(report["tools"])["oracle"])
+    oracle_tool["path"] = str(launcher_resolved)
+    oracle_tool["sha256"] = file_hash(launcher_resolved)
+    obj(obj(report["versions"])["oracle"])["toolchain"] = toolchain_identity(
+        launcher_resolved,
+        {},
+        tmp_path,
+        tmp_path / "tools" / "oracle-launcher-identity",
+    )
+    entry = cell(report, "fixture-semantics", "gglint", "basic")
+    command = obj(entry["run"])
+    environment = obj(command["environment"])
+    environment["PATH"] = ":".join(
+        [str(launcher_resolved.parent), *str(environment["PATH"]).split(":")[1:]]
+    )
+    if "repeat" in entry:
+        obj(obj(entry["repeat"])["environment"])["PATH"] = environment["PATH"]
+    with pytest.raises((ValueError, TypeError)):
+        accept(report, manifest_cases(), tmp_path)

@@ -731,12 +731,26 @@ def check_reference(
             raise ValueError(f"{role} shares the stock Go installation")
 
 
+def stock_go_bin(report: dict[str, object], evidence: Path) -> Path:
+    root = installation(report, "oracle", evidence)[0]
+    binary = root / "bin" / ("go.exe" if os.name == "nt" else "go")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing or changed executable: {binary}")
+    return binary.parent.resolve()
+
+
 def environment(
-    case: Case, binary: Path, modules: Path, cache: Path, jobs: int
+    case: Case,
+    binary: Path,
+    modules: Path,
+    cache: Path,
+    jobs: int,
+    path_entry: Path | None = None,
 ) -> dict[str, str]:
     cache.mkdir(parents=True, exist_ok=True)
+    entries = (path_entry or binary.parent, os.environ.get("PATH", ""))
     return {
-        "PATH": f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PATH": os.pathsep.join(map(str, entries)),
         "GOCACHE": str(cache),
         "GOMODCACHE": str(modules),
         "GOPATH": str(cache.parent / "gopath"),
@@ -906,6 +920,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
     if "oracle" in stages and candidates:
         check_reference(report, candidates, out)
         report["reference"] = "verified"
+    oracle_bin = stock_go_bin(report, out) if "gglint" in stages else None
     oracle_binary = binaries["oracle"]
     assert oracle_binary is not None
     host_env = execute(
@@ -973,7 +988,14 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     inputs = prepare_source(source, work, stage, policy)
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
-                    env = environment(case, driver, modules, caches / tool, args.jobs)
+                    env = environment(
+                        case,
+                        driver,
+                        modules,
+                        caches / tool,
+                        args.jobs,
+                        path_entry=oracle_bin if stage == "gglint" else None,
+                    )
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
                     if stage == "gglint":
                         config = out / "config" / f"{case.id}.toml"
