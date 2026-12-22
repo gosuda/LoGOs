@@ -443,8 +443,29 @@ func (fl *fileLower) platformCommaOK(dest syntax.Expr, pos syntax.Pos) (commaOK,
 		return plain, true
 	}
 	typeArg, typeText, ok := fl.unionCaseType(t, pos)
-	plain.typeArg, plain.typeText = typeArg, typeText
-	return plain, ok
+	if ok {
+		plain.typeArg, plain.typeText = typeArg, typeText
+		return plain, true
+	}
+	plain.truth = at(&syntax.Operation{Op: syntax.OrOr, X: plain.truth, Y: platformOKDest(dest, pos)}, pos)
+	plain.falsity = at(&syntax.Operation{Op: syntax.AndAnd, X: plain.falsity, Y: platformOKDest(dest, pos)}, pos)
+	return plain, true
+}
+
+func platformOKDest(dest syntax.Expr, pos syntax.Pos) syntax.Expr {
+	switch dest := syntax.Unparen(dest).(type) {
+	case *syntax.Name:
+		return nameOf(pos, dest.Value)
+	case *syntax.IndexExpr:
+		return at(&syntax.IndexExpr{X: dest.X, Index: dest.Index}, pos)
+	case *syntax.SelectorExpr:
+		return at(&syntax.SelectorExpr{X: dest.X, Sel: nameOf(pos, dest.Sel.Value)}, pos)
+	case *syntax.Operation:
+		if dest.Op == syntax.Mul && dest.Y == nil {
+			return at(&syntax.Operation{Op: syntax.Mul, X: dest.X}, pos)
+		}
+	}
+	return dest
 }
 
 func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
@@ -467,6 +488,7 @@ func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
 func (w ctWalker) ctPlatformTuple(pos syntax.Pos, lowered syntax.Expr, tuple *types2.Tuple, check types2.LogosCheck) syntax.Expr {
 	fl := w.fl
 	n := tuple.Len()
+	params := make([]*syntax.Field, n)
 	results := make([]*syntax.Field, n)
 	lhs := make([]syntax.Expr, n)
 	values := make([]syntax.Expr, n)
@@ -475,22 +497,20 @@ func (w ctWalker) ctPlatformTuple(pos syntax.Pos, lowered syntax.Expr, tuple *ty
 		results[i] = at(&syntax.Field{Type: fl.ctTypeExpr(pos, typ)}, pos)
 		name := w.nextArg()
 		lhs[i] = nameOf(pos, name)
+		params[i] = at(&syntax.Field{Name: lhs[i].(*syntax.Name), Type: fl.ctTypeExpr(pos, typ)}, pos)
 		values[i] = nameOf(pos, name)
 		if target := platformResult(check, i); target != nil {
 			values[i] = callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "MustNonNil"), []syntax.Expr{values[i], litOf(pos, staticTypeNameLit(target), syntax.StringLit), addrOf(pos, fl.ctTrySite(pos))})
 		}
 	}
-	return platformTupleCall(lowered, results, lhs, values)
+	return platformTupleCall(lowered, params, results, values)
 }
 
-func platformTupleCall(expr syntax.Expr, results []*syntax.Field, lhs, values []syntax.Expr) syntax.Expr {
+func platformTupleCall(expr syntax.Expr, params, results []*syntax.Field, values []syntax.Expr) syntax.Expr {
 	pos := expr.Pos()
-	sig := at(&syntax.FuncType{ResultList: results}, pos)
-	body := blockOf(pos, []syntax.Stmt{
-		defineOf(pos, lhs, []syntax.Expr{expr}),
-		returnOf(pos, values),
-	})
-	return callOf(pos, at(&syntax.FuncLit{Type: sig, Body: body}, pos), nil)
+	sig := at(&syntax.FuncType{ParamList: params, ResultList: results}, pos)
+	body := blockOf(pos, []syntax.Stmt{returnOf(pos, values)})
+	return callOf(pos, at(&syntax.FuncLit{Type: sig, Body: body}, pos), []syntax.Expr{syntax.Unparen(expr)})
 }
 
 func platformResult(check types2.LogosCheck, i int) types2.Type {

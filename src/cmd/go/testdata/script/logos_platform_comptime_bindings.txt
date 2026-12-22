@@ -1,0 +1,150 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd app
+logos run .
+stdout '^ct-post: \[10 20 30\]$'
+stdout '^ct-post-label: 30$'
+stdout '^ct-recover-call: 42 7$'
+stdout '^ct-recover-var: 42 7$'
+stdout '^ct-recover-return: 42 7$'
+stdout '^ct-select: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+$'
+stdout '^ct-try: logos: nil from Go value stored into non-nil \*os\.File at main\.lgo:[0-9]+$'
+cp stdout $WORK/bindings.txt
+logos eject -o ../out
+cd ../out
+go run .
+cmp stdout $WORK/bindings.txt
+
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/lib v1.0.0
+replace example.com/lib => ../lib
+-- lib/go.mod --
+module example.com/lib
+
+go 1.27
+-- lib/lib.go --
+package lib
+
+var value = 42
+var Values = map[any]*int{"key": &value}
+
+func Recover(key any) (*int, int) { return Values[key], 7 }
+func Channel(valid bool) chan *int {
+	ch := make(chan *int, 1)
+	if valid { ch <- &value } else { ch <- nil }
+	return ch
+}
+-- app/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"os"
+	"example.com/lib"
+)
+
+func showPair(p *int, n int) { fmt.Println("ct-recover-call:", *p, n) }
+
+func ctPost[T any]() []func() int {
+	_ = comptime.SizeOf[T]()
+	a, b, c := new(int), new(int), new(int)
+	*a, *b, *c = 10, 20, 30
+	m := map[int]*int{0: b, 1: c, 2: a}
+	k := 0
+	key := func() int { v := k; k++; return v }
+	var fs []func() int
+	var ok bool
+	for q, n := a, 0; n < 3; q, ok = m[key()] {
+		fs = append(fs, func() int { return *q })
+		n++
+	}
+	return fs
+}
+
+func ctPostLabel[T any]() int {
+	_ = comptime.SizeOf[T]()
+	a, b, c := new(int), new(int), new(int)
+	*a, *b, *c = 10, 20, 30
+	m := map[int]*int{0: b, 1: c, 2: a}
+	var ok bool
+	result := 0
+outer:
+	for q, n := a, 0; n < 2; q, ok = m[n] {
+		n++
+		if n == 1 { continue outer }
+		result = *q
+	}
+	return result
+}
+
+func ctRecoverCall[T any]() {
+	_ = comptime.SizeOf[T]()
+	defer func() { showPair(lib.Recover(recover())) }()
+	panic("key")
+}
+
+func ctRecoverVar[T any]() {
+	_ = comptime.SizeOf[T]()
+	defer func() {
+		var p, n = lib.Recover(recover())
+		fmt.Println("ct-recover-var:", *p, n)
+	}()
+	panic("key")
+}
+
+func ctRecoverReturn[T any]() {
+	_ = comptime.SizeOf[T]()
+	defer func() {
+		p, n := func() (p *int, n int) { return lib.Recover(recover()) }()
+		fmt.Println("ct-recover-return:", *p, n)
+	}()
+	panic("key")
+}
+
+func ctSelect[T any]() (msg string) {
+	_ = comptime.SizeOf[T]()
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r) }
+	}()
+	p := new(int)
+	var ok bool
+	select {
+	case p, ok = <-lib.Channel(false):
+		return fmt.Sprintf("no panic %d %v", *p, ok)
+	default:
+		return "missed"
+	}
+}
+
+func ctTry[T any]() error {
+	_ = comptime.SizeOf[T]()
+	f := new(os.File)
+	f = os.Open("")?
+	return f.Close()
+}
+
+func runTry() {
+	defer func() {
+		if r := recover(); r != nil { fmt.Println("ct-try:", r) }
+	}()
+	err := ctTry[int]()
+	fmt.Println("ct-try-err:", err)
+}
+
+func main() {
+	fs := ctPost[int]()
+	vals := []int{}
+	for _, f := range fs { vals = append(vals, f()) }
+	fmt.Println("ct-post:", vals)
+	fmt.Println("ct-post-label:", ctPostLabel[int]())
+	ctRecoverCall[int]()
+	ctRecoverVar[int]()
+	ctRecoverReturn[int]()
+	fmt.Println("ct-select:", ctSelect[int]())
+	runTry()
+}
