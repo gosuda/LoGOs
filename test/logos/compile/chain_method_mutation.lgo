@@ -1260,3 +1260,68 @@ func aliasedParts(xs []*int, c *counter) []*int {
 	return xs.filter(x => c.bump()) // ERROR "const_view_mutation"
 }
 
+type intHolder struct{ ptr *int }
+
+func (h *intHolder) bumpPtr() bool {
+	*h.ptr++
+	return true
+}
+
+func addressedElement(xs []int) []int {
+	h := intHolder{ptr: &xs[0]}
+	return xs.filter(n => h.bumpPtr()) // ERROR "const_view_mutation"
+}
+
+func spreadLiteral(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{...rowHolder{row: row}}
+		h.row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func reslicedCapture(xs []*counter) []*counter {
+	ys := xs
+	return xs.filter(x => {
+		ys = ys[:1]
+		return ys[0].bump() // ERROR "const_view_mutation"
+	})
+}
+
+type labeledCounter struct {
+	n int "label"
+}
+
+func (c *labeledCounter) bumpLabeled() bool {
+	c.n++
+	return true
+}
+
+func taggedAlias(xs []counter) []counter {
+	p := (*labeledCounter)(&xs[0])
+	return xs.filter(x => p.bumpLabeled()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) resetAfterRead() bool {
+	n := p.spare.n
+	p.spare = &counter{n: n}
+	return p.spare.bump()
+}
+
+func readThenReset(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: x}).filter(p => p.resetAfterRead())
+}
+
+func selectRebind(xs []*counter, in, out chan bool) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		select {
+		case <-in:
+			p.spare.bump() // ERROR "const_view_mutation"
+		case out <- p.rebindSpare():
+		default:
+		}
+		return true
+	})
+}
+

@@ -831,7 +831,7 @@ func (check *Checker) logosChainLinkValue(s *logosChainScan, dst Object, prefix 
 		return
 	}
 	for _, src := range check.logosChainSources(s, expr) {
-		root, path, _, ok := check.logosChainStoreTarget(src)
+		root, path, ok := check.logosChainAliasTarget(s, src)
 		if !ok {
 			continue
 		}
@@ -852,7 +852,7 @@ func (check *Checker) logosChainLinkFields(s *logosChainScan, dst Object, prefix
 func (check *Checker) logosChainLinkShared(s *logosChainScan, into logosChainLink, src syntax.Expr, t Type) {
 	slots := logosChainLeafPaths(t, nil)
 	for _, from := range check.logosChainSources(s, src) {
-		root, base, _, ok := check.logosChainStoreTarget(from)
+		root, base, ok := check.logosChainAliasTarget(s, from)
 		if !ok {
 			continue
 		}
@@ -860,6 +860,30 @@ func (check *Checker) logosChainLinkShared(s *logosChainScan, into logosChainLin
 			s.links = append(s.links, logosChainLink{alias: into.alias, aliasPath: slices.Concat(into.aliasPath, slot), root: root, path: slices.Concat(base, into.path, slot)})
 		}
 	}
+}
+
+func (check *Checker) logosChainAliasTarget(s *logosChainScan, e syntax.Expr) (Object, []int, bool) {
+	if root, path, _, ok := check.logosChainStoreTarget(e); ok {
+		return root, path, true
+	}
+	var path []int
+	for e != nil {
+		switch x := syntax.Unparen(e).(type) {
+		case *syntax.CompositeLit:
+			root := NewVar(x.Pos(), check.pkg, "", check.Info.TypeOf(x))
+			check.logosChainLinkLiteral(s, root, nil, x)
+			return root, path, true
+		case *syntax.SelectorExpr:
+			if sel := check.Info.Selections[x]; sel == nil || sel.Kind() != FieldVal {
+				return nil, nil, false
+			}
+			path = slices.Concat(check.Info.Selections[x].Index(), path)
+		case *syntax.IndexExpr:
+			path = slices.Concat([]int{logosChainElem}, path)
+		}
+		e = check.logosChainStorageOf(syntax.Unparen(e))
+	}
+	return nil, nil, false
 }
 
 func (check *Checker) logosChainLinkSpread(s *logosChainScan, into logosChainLink, src syntax.Expr, t Type) {
@@ -1325,6 +1349,9 @@ func (check *Checker) logosChainNewStorage(e syntax.Expr) bool {
 		if !ok {
 			return fresh
 		}
+		if at := check.logosChainAddressed(x); at != nil && check.logosWritePath(at).root != nil {
+			fresh = false
+		}
 		if LogosReferenceFree(check.Info.TypeOf(x)) {
 			return false
 		}
@@ -1336,6 +1363,24 @@ func (check *Checker) logosChainNewStorage(e syntax.Expr) bool {
 		return fresh
 	})
 	return fresh
+}
+
+func (check *Checker) logosChainAddressed(e syntax.Expr) syntax.Expr {
+	switch x := e.(type) {
+	case *syntax.Operation:
+		if x.Y == nil && x.Op == syntax.And {
+			return x.X
+		}
+	case *syntax.SliceExpr:
+		if _, ok := check.logosUnderlying(x.X).(*Array); ok {
+			return x.X
+		}
+	case *syntax.SelectorExpr:
+		if sel := check.Info.Selections[x]; sel != nil && sel.Kind() == MethodVal && sel.Obj().(*Func).hasPtrRecv() {
+			return x.X
+		}
+	}
+	return nil
 }
 
 func (check *Checker) logosChainRunsCode(e syntax.Expr) bool {
@@ -1366,15 +1411,22 @@ func (check *Checker) logosChainOrderedCalls(body syntax.Node) map[*syntax.CallE
 		return nil
 	}
 	ordered := make(map[*syntax.CallExpr]bool)
-	syntax.Inspect(body, func(n syntax.Node) bool {
+	var visit func(syntax.Node) bool
+	visit = func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.ForStmt, *syntax.ConstForStmt, *syntax.FuncLit, *syntax.LambdaExpr, *syntax.CallStmt, *syntax.ErrdeferStmt, *syntax.ScopeDeferStmt:
+			return false
+		case *syntax.CommClause:
+			if n.Comm != nil {
+				syntax.Inspect(n.Comm, visit)
+			}
 			return false
 		case *syntax.CallExpr:
 			ordered[n] = !slices.ContainsFunc(n.ArgList, check.logosChainRunsCode)
 		}
 		return true
-	})
+	}
+	syntax.Inspect(body, visit)
 	return ordered
 }
 
@@ -1580,13 +1632,20 @@ func (f *logosChainFlow) lookup(obj Object) *logosChainValue {
 	if !bound && f.scan != nil && !f.scan.defined[obj] && len(f.scan.assigned[obj]) == 0 && len(f.scan.stored[obj]) != 0 {
 		return nil
 	}
-	if bound || (f.scan != nil && f.scan.tracks(obj)) {
-		v := logosChainFresh
-		if bound {
-			v = f.bound[obj]
-		}
-		return f.summarize(obj, v)
+	if bound {
+		return f.summarize(obj, f.bound[obj])
 	}
+	if f.scan == nil || !f.scan.tracks(obj) {
+		return f.captured(obj)
+	}
+	result, _ := obj.(*Var)
+	if f.scan.defined[obj] || slices.Contains(f.namedResults, result) {
+		return f.summarize(obj, logosChainFresh)
+	}
+	return f.summarize(obj, f.captured(obj))
+}
+
+func (f *logosChainFlow) captured(obj Object) *logosChainValue {
 	if f.outer != nil {
 		return f.outer(obj)
 	}
@@ -2841,7 +2900,7 @@ func logosChainOutsideElems(target, elem Type, seen map[Type]bool) bool {
 
 func logosChainHolds(outer, part Type) bool {
 	u := logosChainUnder(outer)
-	if Identical(u, logosChainUnder(part)) {
+	if IdenticalIgnoreTags(u, logosChainUnder(part)) {
 		return true
 	}
 	switch u := u.(type) {
@@ -2860,7 +2919,7 @@ func logosChainHolds(outer, part Type) bool {
 func logosChainHoldsArray(t, elem Type) bool {
 	switch u := logosChainUnder(t).(type) {
 	case *Array:
-		return Identical(logosChainUnder(u.Elem()), logosChainUnder(elem)) || logosChainHoldsArray(u.Elem(), elem)
+		return IdenticalIgnoreTags(logosChainUnder(u.Elem()), logosChainUnder(elem)) || logosChainHoldsArray(u.Elem(), elem)
 	case *Struct:
 		for i := range u.NumFields() {
 			if logosChainHoldsArray(u.Field(i).Type(), elem) {
@@ -2911,6 +2970,7 @@ func (check *Checker) logosChainOwnStorage(fn *Func, summary *logosChainValue, s
 	v := &logosChainRecvView{check: check, recv: recv, summary: summary, slots: slots, tainted: make(map[Object]bool), seen: seen, assigned: scan.assigned}
 	v.flow = check.logosChainFlow(scan)
 	v.flow.param = recv
+	v.flow.namedResults = logosChainNamedResults(sig)
 	if slots {
 		v.replaced(body)
 	}
@@ -2944,6 +3004,9 @@ func (v *logosChainRecvView) allowed(body *syntax.BlockStmt) bool {
 
 func (v *logosChainRecvView) replaced(body *syntax.BlockStmt) {
 	for _, stmt := range body.List {
+		if v.scalarDecl(stmt) {
+			continue
+		}
 		as, ok := stmt.(*syntax.AssignStmt)
 		if !ok || as.Op != 0 || !v.check.logosChainNewStorage(as.Rhs) {
 			return
@@ -2958,6 +3021,40 @@ func (v *logosChainRecvView) replaced(body *syntax.BlockStmt) {
 		}
 		v.summary = logosChainSet(v.summary, path, logosChainFresh)
 	}
+}
+
+func (v *logosChainRecvView) scalarDecl(stmt syntax.Stmt) bool {
+	names, values := logosChainDeclParts(stmt)
+	retains := func(e syntax.Expr) bool {
+		name, ok := e.(*syntax.Name)
+		if !ok {
+			return true
+		}
+		obj := v.check.Info.ObjectOf(name)
+		return obj != nil && !logosReferenceFree(obj.Type())
+	}
+	return len(names) != 0 && !slices.ContainsFunc(names, retains) && !slices.ContainsFunc(values, v.check.logosChainRunsCode)
+}
+
+func logosChainDeclParts(stmt syntax.Stmt) (names, values []syntax.Expr) {
+	switch s := stmt.(type) {
+	case *syntax.AssignStmt:
+		if s.Op == syntax.Def {
+			return syntax.UnpackListExpr(s.Lhs), syntax.UnpackListExpr(s.Rhs)
+		}
+	case *syntax.DeclStmt:
+		for _, decl := range s.DeclList {
+			d, ok := decl.(*syntax.VarDecl)
+			if !ok {
+				return nil, nil
+			}
+			for _, name := range d.NameList {
+				names = append(names, name)
+			}
+			values = append(values, syntax.UnpackListExpr(d.Values)...)
+		}
+	}
+	return names, values
 }
 
 func (v *logosChainRecvView) borrowsStore(st logosChainStore) bool {

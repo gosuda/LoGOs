@@ -1230,11 +1230,18 @@ func (s *logosRecvScan) rangeClause(rc *syntax.RangeClause) {
 			}
 		}
 	}
-	for _, e := range syntax.UnpackListExpr(rc.Lhs) {
+	for i, e := range syntax.UnpackListExpr(rc.Lhs) {
+		tainted := xTainted && !LogosReferenceFree(s.check.Info.TypeOf(e))
+		if i == 0 {
+			switch s.check.logosUnderlying(rc.X).(type) {
+			case *Basic, *Slice, *Array, *Pointer:
+				tainted = false
+			}
+		}
 		name, ok := syntax.Unparen(e).(*syntax.Name)
 		if !ok {
 			s.exprEffects(e)
-			s.store(e, xTainted)
+			s.store(e, tainted)
 			continue
 		}
 		if name == nil || name.Value == "_" {
@@ -1242,18 +1249,18 @@ func (s *logosRecvScan) rangeClause(rc *syntax.RangeClause) {
 		}
 		obj, isVar := s.resolve(name).(*Var)
 		if !isVar || obj == nil || obj.IsField() {
-			if xTainted {
+			if tainted {
 				s.markRoot()
 			}
 			continue
 		}
 		if s.isPackageVar(obj) {
-			if xTainted {
+			if tainted {
 				s.markRoot()
 			}
 			continue
 		}
-		if xTainted && s.varTypeBearing(obj) {
+		if tainted && s.varTypeBearing(obj) {
 			s.taintVar(obj)
 		}
 	}
