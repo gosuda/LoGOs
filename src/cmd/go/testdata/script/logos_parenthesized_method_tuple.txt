@@ -1,0 +1,86 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+stdout '^plain-compatible: 17 1$'
+stdout '^plain-boxed: 17 1$'
+stdout '^callee-compatible: 17 1$'
+stdout '^callee-boxed: 17 1$'
+stdout '^receiver-compatible: 17 1$'
+stdout '^receiver-boxed: 17 1$'
+cp stdout $WORK/parenthesized-tuple-stdout.txt
+
+logos eject -o out
+exists out/main.go
+exists out/go.mod
+grep '_logos_rt\.Option' out/main.go
+! grep 'int\?' out/main.go
+cd out
+go build ./...
+go run .
+cmp stdout $WORK/parenthesized-tuple-stdout.txt
+# SPEC 0.3: ejected output builds with upstream go1.27.2 from $UPROOT1272.
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/parenthesized-tuple-stdout.txt
+cd ..
+cd out
+go vet ./...
+exec $GOROOT/bin/gofmt -l .
+! stdout .
+cd ..
+cd ..
+
+-- m/go.mod --
+module example.com/parenthesizedtuple
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type Box struct {
+	V int
+}
+
+func (b Box) Add(o int) int {
+	return b.V + o
+}
+
+func (b Box) Plus(o int?) int {
+	return b.V + (o ?? 0)
+}
+
+var pairCalls int
+
+func pair() (Box, int) {
+	pairCalls++
+	return Box{V: 10}, 7
+}
+
+func check(label string, got int) {
+	if got != 17 || pairCalls != 1 {
+		panic(fmt.Sprintf("%s: got %d calls %d want 17 1", label, got, pairCalls))
+	}
+	fmt.Println(label+":", got, pairCalls)
+}
+
+func main() {
+	pairCalls = 0
+	check("plain-compatible", Box.Add(pair()))
+	pairCalls = 0
+	check("plain-boxed", Box.Plus(pair()))
+	pairCalls = 0
+	check("callee-compatible", Box.Add((pair)()))
+	pairCalls = 0
+	check("callee-boxed", Box.Plus((pair)()))
+	pairCalls = 0
+	check("receiver-compatible", (Box).Add(pair()))
+	pairCalls = 0
+	check("receiver-boxed", (Box).Plus(pair()))
+}

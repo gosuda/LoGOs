@@ -1,0 +1,36 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Valid logos.toml: the main package lists with -export and no Error.
+logos list -e -export -json .
+stdout '"ImportPath": "example\.com/caplisterror"'
+stdout '"Name": "main"'
+! stdout '"Error":'
+
+# Malformed logos.toml: -e must emit this package JSON with Error and exit 0, not abort the process.
+cp logos.toml.bad logos.toml
+logos list -e -export -json .
+stdout '"ImportPath": "example\.com/caplisterror"'
+stdout '"Name": "main"'
+stdout '"Error":'
+stdout '"Err": "[^"]*logos\.toml:'
+! stderr '.'
+
+# The same malformed file without -e must fail.
+! logos list -export -json .
+stderr 'logos\.toml:'
+
+-- go.mod --
+module example.com/caplisterror
+
+go 1.27
+-- main.go --
+package main
+
+func main() {}
+-- logos.toml --
+[capabilities]
+transitive_unsafe = "deny"
+-- logos.toml.bad --
+[capabilities
+transitive_unsafe = "deny

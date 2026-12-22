@@ -1,0 +1,483 @@
+# Section 14 applies to diagnostics on stderr, not package data or child output.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=off
+go build -o $WORK/decode$GOEXE decode.go
+
+cd app
+
+logos build --json-diagnostics -o $WORK/clean$GOEXE ./clean
+! stdout .
+! stderr .
+logos lint --json-diagnostics ./clean
+! stdout .
+! stderr .
+logos list -json --json-diagnostics ./clean
+! stderr .
+cp stdout stream
+exec $WORK/decode$GOEXE list
+
+logos run ./clean
+! stdout .
+cmp stderr child.err
+logos test -count=1 -v -run '^TestChild$' ./clean
+stdout -count=1 '^child\.go:7:4: result 42$'
+! stdout '"schema_version"'
+! stderr .
+
+# Untagged compiler errors still need an explicit empty rule and source spans.
+! logos build --json-diagnostics ./broken
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny - broken.go absentA absentB
+! logos build --json-diagnostics ./syntax
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny - syntax.go 'syntax error'
+! logos build --json-diagnostics ./overflow
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny - limit.go miss01 miss02 miss03 miss04 miss05 miss06 miss07 miss08 miss09 miss10 'too many errors'
+
+# A single escape warning, with no link or inline diagnostics, in both cache orders.
+logos build -gcflags=-m ./heap
+stderr -count=1 'warn\.go:7:2: .*payload'
+! stderr '"schema_version"'
+logos build -gcflags=-m --json-diagnostics ./heap
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn - warn.go payload
+logos build -gcflags=-m ./heap
+stderr -count=1 'warn\.go:7:2: .*payload'
+! stderr '"schema_version"'
+logos build -gcflags=-m --json-diagnostics ./heap
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn - warn.go payload
+
+# This Go package compiles. Only the lint pass rejects the ignored error.
+logos build --json-diagnostics ./linted
+! stderr .
+! logos lint --json-diagnostics ./linted
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny slop::discarded_error lint.go
+
+# Both graphs build with grants. The reader is a library: no linker runs.
+logos build --json-diagnostics ./reader
+! stderr .
+logos build --json-diagnostics -o $WORK/client$GOEXE ./client
+! stderr .
+cp deny.toml logos.toml
+! logos build --json-diagnostics ./reader
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny capabilities::unauthorized_unsafe example.com/provider/layout
+
+# Loading and compiling the exec dependency is legal. Linking its live call is not.
+logos build --json-diagnostics example.com/provider/spawn
+! stderr .
+! logos build --json-diagnostics -o $WORK/client$GOEXE ./client
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny capabilities::unauthorized_exec example.com/provider/spawn os.StartProcess os.startProcess syscall.StartProcess
+
+# Distinct sinks of the same dependency must survive in both formats.
+! logos build -o $WORK/inspect$GOEXE ./inspect
+stderr -count=1 'unauthorized_reflect.*reaches ''reflect\.TypeOf'''
+stderr -count=1 'unauthorized_reflect.*reaches ''reflect\.ValueOf'''
+! logos build --json-diagnostics -o $WORK/inspect$GOEXE ./inspect
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny capabilities::unauthorized_reflect example.com/provider/look reflect.TypeOf reflect.ValueOf
+
+# The linker stops after 21 denials. Its final unpositioned error is a separate record.
+exec $WORK/decode$GOEXE generate
+! logos build -o $WORK/many$GOEXE ./many
+! stdout .
+stderr -count=21 'ERROR \[capabilities::unauthorized_reflect\]: .*reaches ''reflect\.TypeOf'''
+stderr -count=1 'link(\.exe)?: too many errors\r?$'
+! stderr '"schema_version"'
+! logos build --json-diagnostics -o $WORK/many$GOEXE ./many
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE deny capabilities::unauthorized_reflect many
+
+# Keep the same cache and output. Replay warnings across both mode transitions.
+cp warn.toml logos.toml
+logos lint --json-diagnostics ./linted
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn slop::discarded_error lint.go
+logos lint ./linted
+stderr -count=1 '\[slop::discarded_error\]'
+! stderr '"schema_version"'
+logos lint --json-diagnostics ./linted
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn slop::discarded_error lint.go
+
+logos build -o $WORK/client$GOEXE ./client
+stderr -count=3 '\[capabilities::unauthorized_exec\]'
+stderr -count=1 'unauthorized_exec.*reaches ''os\.StartProcess'''
+stderr -count=1 'unauthorized_exec.*reaches ''os\.startProcess'''
+stderr -count=1 'unauthorized_exec.*reaches ''syscall\.StartProcess'''
+! stderr '"schema_version"'
+logos build --json-diagnostics -o $WORK/client$GOEXE ./client
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn capabilities::unauthorized_exec example.com/provider/spawn os.StartProcess os.startProcess syscall.StartProcess
+logos build --json-diagnostics -o $WORK/client$GOEXE ./client
+! stdout .
+cp stderr stream
+exec $WORK/decode$GOEXE warn capabilities::unauthorized_exec example.com/provider/spawn os.StartProcess os.startProcess syscall.StartProcess
+logos build -o $WORK/client$GOEXE ./client
+stderr -count=3 '\[capabilities::unauthorized_exec\]'
+stderr -count=1 'unauthorized_exec.*reaches ''os\.StartProcess'''
+stderr -count=1 'unauthorized_exec.*reaches ''os\.startProcess'''
+stderr -count=1 'unauthorized_exec.*reaches ''syscall\.StartProcess'''
+! stderr '"schema_version"'
+
+-- decode.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+type diagnostic struct {
+	Version  string          `json:"schema_version"`
+	Severity string          `json:"severity"`
+	Rule     *string         `json:"rule_id"`
+	File     *string         `json:"file"`
+	Message  string          `json:"message"`
+	Note     string          `json:"note"`
+	Span     map[string]*int `json:"span"`
+	Origin   struct {
+		Expr *string `json:"origin_expr"`
+		Line *int    `json:"origin_line"`
+		Type *string `json:"inferred_type"`
+	} `json:"provenance"`
+	Fixes []struct {
+		Description *string `json:"description"`
+		Replacement *string `json:"replacement"`
+		Before      int     `json:"insert_before_line"`
+		Note        string  `json:"note"`
+	} `json:"autofix_candidates"`
+}
+
+func (d diagnostic) matches(severity, rule, source string) bool {
+	if d.Version != "1.0" || d.Severity != severity || d.Rule == nil || *d.Rule != rule ||
+		d.File == nil || strings.TrimSpace(d.Message) == "" || d.Fixes == nil || len(d.Span) != 6 ||
+		d.Origin.Expr == nil || d.Origin.Line == nil || d.Origin.Type == nil {
+		return false
+	}
+	for _, f := range d.Fixes {
+		if f.Description == nil || f.Replacement == nil {
+			return false
+		}
+	}
+	for _, key := range []string{"start_line", "start_col", "end_line", "end_col", "byte_offset", "byte_len"} {
+		if n := d.Span[key]; n == nil || *n < 0 || (*d.File == "" && *n != 0) {
+			return false
+		}
+	}
+	file := filepath.Base(*d.File)
+	line, col, offset := *d.Span["start_line"], *d.Span["start_col"], *d.Span["byte_offset"]
+	switch rule {
+	case "":
+		if source == "" {
+			return *d.File == "" && d.Message == "too many errors" && d.Note == "" &&
+				len(d.Fixes) == 0 && *d.Origin.Expr == "" && *d.Origin.Line == 0 && *d.Origin.Type == ""
+		}
+	case "capabilities::unauthorized_unsafe":
+		return file == "read.go" && strings.Contains(d.Message, source) && strings.Contains(d.Note, "example.com/stream/reader")
+	case "capabilities::unauthorized_reflect":
+		caller := "inspect.go"
+		if source != "example.com/provider/look" {
+			caller = "main.go"
+		}
+		dep := filepath.Base(source) + ".go"
+		heading, trace, ok := strings.Cut(d.Note, "\n")
+		if !ok || heading != "ERROR [capabilities::unauthorized_reflect]: "+d.Message ||
+			!strings.Contains(d.Message, source) || (file != caller && file != dep) || line == 0 {
+			return false
+		}
+		_, chain, ok := strings.Cut(trace, "Reachability Call Chain (cmd/link deadcode audit):")
+		if !ok {
+			return false
+		}
+		_, frame, ok := strings.Cut(chain, source+".Both()")
+		if !ok {
+			return false
+		}
+		_, tail, ok := strings.Cut(frame, dep+":")
+		if !ok {
+			return false
+		}
+		_, help, ok := strings.Cut(tail, `Remove the dependency or explicitly authorize "`)
+		if !ok {
+			return false
+		}
+		target, _, ok := strings.Cut(help, `" under 'reflect_allowlist' in logos.toml.`)
+		return ok && target != "" && !strings.ContainsAny(target, "\"\n")
+	case "capabilities::unauthorized_exec":
+		// Locate the first source frame, not the dependency named in the help text.
+		client, spawn := strings.Index(d.Note, "client.go:"), strings.Index(d.Note, "spawn.go:")
+		if spawn < 0 || !strings.Contains(d.Note, source) {
+			return false
+		}
+		if client >= 0 && client < spawn {
+			return file == "client.go" && line == 5
+		}
+		return file == "spawn.go" && line == 6
+	}
+	if file != source || line == 0 || col == 0 {
+		return false
+	}
+	switch source {
+	case "broken.go":
+		return col == 9 && ((line == 3 && offset == 24 && strings.Contains(d.Message, "absentA")) ||
+			(line == 4 && offset == 40 && strings.Contains(d.Message, "absentB")))
+	case "lint.go":
+		return line == 6 && col == 2 && offset == 43
+	case "warn.go":
+		return line == 7 && col == 2
+	}
+	return true
+}
+
+func leaves() []string {
+	names := make([]string, 24)
+	for i := range names {
+		names[i] = "leaf" + string(rune('0'+i/10)) + string(rune('0'+i%10))
+	}
+	return names
+}
+
+func generate() {
+	write := func(dir, file, text string) {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			log.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, file), []byte(text), 0644); err != nil {
+			log.Fatal(err)
+		}
+	}
+	var imports, calls strings.Builder
+	for _, name := range leaves() {
+		write(filepath.Join("..", "provider", name), name+".go", "package "+name+`
+import "reflect"
+var Type reflect.Type
+//go:noinline
+func Both(x any) { Type = reflect.TypeOf(x) }
+`)
+		imports.WriteString("import \"example.com/provider/" + name + "\"\n")
+		calls.WriteString(name + ".Both(17)\n")
+	}
+	write("many", "main.go", "package main\n"+imports.String()+"func main() {\n"+calls.String()+"}\n")
+}
+
+func main() {
+	log.SetFlags(0)
+	if os.Args[1] == "generate" {
+		generate()
+		return
+	}
+	data, err := os.ReadFile("stream")
+	if err != nil {
+		log.Fatal(err)
+	}
+	if os.Args[1] == "list" {
+		var p struct{ ImportPath, Name string }
+		if err := json.Unmarshal(data, &p); err != nil || p.ImportPath != "example.com/stream/clean" || p.Name != "main" {
+			log.Fatalf("expected one clean package on stdout: %v\n%s", err, data)
+		}
+		return
+	}
+	severity, rule, source, markers := os.Args[1], os.Args[2], os.Args[3], os.Args[4:]
+	if rule == "-" {
+		rule = ""
+	}
+	lines := bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
+	want := max(1, len(markers))
+	var providers []string
+	if source == "many" {
+		want = 22
+		providers = leaves()
+	}
+	if len(lines) != want {
+		log.Fatalf("%s: want %d stderr records, got %d:\n%s", source, want, len(lines), data)
+	}
+	for i, line := range lines {
+		var d diagnostic
+		if err := json.Unmarshal(line, &d, json.RejectUnknownMembers(true)); err != nil {
+			log.Fatalf("stderr line %d: %v: %s", i+1, err, line)
+		}
+		expectedRule, expectedSource := rule, source
+		if source == "many" {
+			if i == want-1 {
+				expectedRule, expectedSource = "", ""
+			} else {
+				j := slices.IndexFunc(providers, func(name string) bool {
+					return strings.Contains(d.Message, "example.com/provider/"+name)
+				})
+				if j < 0 || !strings.Contains(d.Message, "reaches 'reflect.TypeOf'") {
+					log.Fatalf("unexpected or duplicate provider denial: %s", line)
+				}
+				expectedSource = "example.com/provider/" + providers[j]
+				providers = slices.Delete(providers, j, j+1)
+			}
+		}
+		if !d.matches(severity, expectedRule, expectedSource) {
+			log.Fatalf("stderr line %d: want %s %q from %s, got %s", i+1, severity, expectedRule, expectedSource, line)
+		}
+		if len(markers) != 0 {
+			j := slices.IndexFunc(markers, func(s string) bool { return strings.Contains(d.Message, s) })
+			if j < 0 {
+				log.Fatalf("unexpected or duplicate message %q; still need %q", d.Message, markers)
+			}
+			markers = slices.Delete(markers, j, j+1)
+		}
+	}
+}
+-- app/go.mod --
+module example.com/stream
+
+go 1.27
+
+require example.com/provider v0.0.0
+replace example.com/provider => ../provider
+-- app/logos.toml --
+[capabilities]
+transitive_unsafe = "allow"
+transitive_exec = "allow"
+[lints]
+slop = "deny"
+-- app/deny.toml --
+[capabilities]
+transitive_unsafe = "deny"
+transitive_exec = "deny"
+transitive_reflect = "deny"
+-- app/warn.toml --
+[capabilities]
+transitive_exec = "warn"
+[lints]
+slop = "warn"
+-- app/clean/main.go --
+package main
+
+func main() {
+	println("child.go:7:4: result", 6*7)
+}
+-- app/clean/main_test.go --
+package main
+
+import "testing"
+
+func TestChild(t *testing.T) { main() }
+-- app/child.err --
+child.go:7:4: result 42
+-- app/broken/broken.go --
+package broken
+
+var _ = absentA
+var _ = absentB
+-- app/syntax/syntax.go --
+package syntax
+
+func incomplete() {
+-- app/overflow/limit.go --
+package overflow
+
+func missing() {
+	_ = miss01
+	_ = miss02
+	_ = miss03
+	_ = miss04
+	_ = miss05
+	_ = miss06
+	_ = miss07
+	_ = miss08
+	_ = miss09
+	_ = miss10
+	_ = miss11
+}
+-- app/heap/warn.go --
+package heap
+
+var Ref *int
+
+//go:noinline
+func Save() {
+	payload := 9
+	Ref = &payload
+}
+-- app/linted/lint.go --
+package linted
+
+import "os"
+
+func Run() {
+	os.Chdir(".")
+}
+-- app/reader/read.go --
+package reader
+
+import "example.com/provider/layout"
+
+const Alignment = layout.Alignment
+-- app/client/client.go --
+package main
+
+import "example.com/provider/spawn"
+
+func main() {
+	if err := spawn.Run(); err != nil {
+		panic(err)
+	}
+}
+-- app/inspect/inspect.go --
+package main
+
+import "example.com/provider/look"
+
+func main() { look.Both(17) }
+-- provider/look/look.go --
+package look
+
+import "reflect"
+
+var Type reflect.Type
+var Value reflect.Value
+
+//go:noinline
+func Both(x any) {
+	Type = reflect.TypeOf(x)
+	Value = reflect.ValueOf(x)
+}
+-- provider/go.mod --
+module example.com/provider
+
+go 1.27
+-- provider/layout/layout.go --
+package layout
+
+import "unsafe"
+
+const Alignment = unsafe.Alignof(int64(0))
+-- provider/spawn/spawn.go --
+package spawn
+
+import "os/exec"
+
+//go:noinline
+func Run() error {
+	return exec.Command("not-executed").Run()
+}

@@ -29,9 +29,22 @@ const (
 // Logos selects LoGOs language mode. DirectLogos also selects the logos
 // workspace defaults, which a go command switching language must not use.
 var (
-	Logos       = strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") == "logos"
+	Logos       = selectLogosDriver()
 	DirectLogos = Logos && os.Getenv(logosRelaunchEnv) != logosRelaunchVal
 )
+
+// Select the driver before package initialization derives build defaults and
+// registers flags. For "logos go", the selector becomes Go's argv[0].
+func selectLogosDriver() bool {
+	if strings.TrimSuffix(filepath.Base(os.Args[0]), ".exe") != "logos" {
+		return false
+	}
+	if len(os.Args) > 1 && os.Args[1] == "go" && os.Getenv(logosRelaunchEnv) != logosRelaunchVal {
+		os.Args = os.Args[1:]
+		return false
+	}
+	return true
+}
 
 func init() {
 	if os.Getenv(logosRelaunchEnv) == logosRelaunchVal {

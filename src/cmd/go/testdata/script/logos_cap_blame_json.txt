@@ -1,5 +1,6 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
+go build -o $WORK/check$GOEXE check.go
 
 cd main
 ! logos build ./z/importer
@@ -11,6 +12,45 @@ stderr '"schema_version":"1\.0"'
 stderr '"rule_id":"capabilities::unauthorized_unsafe"'
 stderr '"severity":"deny"'
 ! stderr 'Import chain \(cmd/go capabilities audit\)'
+! stderr 'ERROR \[capabilities::'
+cp stderr stream
+exec $WORK/check$GOEXE
+
+! logos build --json-diagnostics ./z/importer
+! stderr 'ERROR \[capabilities::'
+cp stderr stream
+exec $WORK/check$GOEXE
+
+-- check.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"os"
+)
+
+func main() {
+	data, err := os.ReadFile("stream")
+	if err != nil {
+		log.Fatal(err)
+	}
+	// This graph has exactly one violation. Reject extra carrier lines.
+	if bytes.Contains(bytes.TrimSuffix(data, []byte("\n")), []byte("\n")) {
+		log.Fatalf("expected one diagnostic line: %s", data)
+	}
+	var record struct {
+		Rule     string `json:"rule_id"`
+		Severity string `json:"severity"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
+		log.Fatal(err)
+	}
+	if record.Rule != "capabilities::unauthorized_unsafe" || record.Severity != "deny" {
+		log.Fatalf("unexpected diagnostic: %s", data)
+	}
+}
 
 -- extunsafe/go.mod --
 module example.com/extunsafe

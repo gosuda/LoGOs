@@ -18,6 +18,7 @@ import (
 	"internal/coverage"
 	"internal/coverage/encodemeta"
 	"internal/coverage/slicewriter"
+	"internal/logosfile"
 	"io"
 	"log"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 
+	"cmd/compile/logosparse"
 	"cmd/internal/edit"
 	"cmd/internal/objabi"
 	"cmd/internal/telemetry/counter"
@@ -789,6 +791,14 @@ func (p *Package) annotateFile(name string, fd io.Writer) {
 	}
 	parsedFile, err := parser.ParseFile(fset, name, content, parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
+		if errs, ok := err.(scanner.ErrorList); ok && logosfile.Is(name) && logosparse.Valid(name, content) {
+			pos := errs[0].Pos
+			near := ""
+			if pos.Offset < len(content) && content[pos.Offset] == '?' {
+				near = " near '?'"
+			}
+			log.Fatalf("cover: %s: coverage requires Go-compatible LoGOs syntax%s; run without -cover, -coverprofile and -coverpkg, or select only compatible packages with -coverpkg", pos, near)
+		}
 		log.Fatalf("cover: %s: %s", name, err)
 	}
 
