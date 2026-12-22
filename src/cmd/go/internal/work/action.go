@@ -551,8 +551,9 @@ func (p *pgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 }
 
 type checkCacheProvider struct {
-	need  uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
-	synth []*Action
+	need                uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
+	synth               []*Action
+	pcCFLAGS, pcLDFLAGS []string
 }
 
 // The actor to check the cache to determine what work needs to be done for the action.
@@ -629,7 +630,7 @@ func (c runCgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	if need == 0 {
 		return nil
 	}
-	return b.runCgo(ctx, a)
+	return b.runCgo(ctx, a, cacheProvider.pcCFLAGS, cacheProvider.pcLDFLAGS)
 }
 
 type cgoCompileActor struct {

@@ -773,6 +773,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		}
 		b.Do(ctx, a)
 		logosPrepareExports(ctx, b, pkgs)
+		logosPropagateIncomplete(pkgs)
 	}
 
 	for _, p := range pkgs {
