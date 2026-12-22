@@ -1,0 +1,112 @@
+# Use ordinary Go defer as the oracle: a plain field load is not a getter call.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run ordinary.go
+cp stdout $WORK/ordinary.txt
+
+cd m
+logos run .
+cmp stdout $WORK/ordinary.txt
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/ordinary.txt
+
+-- ordinary.go --
+package main
+
+import "fmt"
+
+type box struct{ value int }
+
+func (b *box) P() int {
+	fmt.Println("get", b.value)
+	return b.value
+}
+
+var b = &box{value: 7}
+
+func bump() int {
+	b.value++
+	return b.value
+}
+
+func cleanup(x, y int) (int, error) {
+	fmt.Println("cleanup", x, y)
+	return 42, fmt.Errorf("closed")
+}
+
+func field() {
+	defer cleanup(b.value, bump())
+	fmt.Println("field", b.value)
+	b.value = 99
+}
+
+func getter() {
+	defer cleanup(bump(), b.P())
+	fmt.Println("getter", b.value)
+	b.value = 99
+}
+
+func main() {
+	field()
+	b.value = 7
+	getter()
+}
+
+-- m/go.mod --
+module example.com/plainfield
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type Window interface{ P int }
+type box struct : Window { value int }
+
+func (b *box) P() int {
+	fmt.Println("get", b.value)
+	return b.value
+}
+
+func (b *box) SetP(v int) { b.value = v }
+
+var b = &box{value: 7}
+
+func bump() int {
+	b.value++
+	return b.value
+}
+
+func cleanup(x, y int) (int, error) {
+	fmt.Println("cleanup", x, y)
+	return 42, fmt.Errorf("closed")
+}
+
+func field() (err error) {
+	defer cleanup(b.value, bump())?
+	fmt.Println("field", b.value)
+	b.value = 99
+	return nil
+}
+
+func getter(w Window) (err error) {
+	defer cleanup(bump(), w.P)?
+	fmt.Println("getter", b.value)
+	b.value = 99
+	return nil
+}
+
+func main() {
+	if err := field(); err == nil || err.Error() != "closed" {
+		panic("field: missing cleanup error")
+	}
+	b.value = 7
+	if err := getter(b); err == nil || err.Error() != "closed" {
+		panic("getter: missing cleanup error")
+	}
+}

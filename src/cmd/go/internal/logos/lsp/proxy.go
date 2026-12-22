@@ -76,12 +76,14 @@ type untrackedDoc struct {
 }
 
 type pending struct {
-	method string
-	path   string
-	lw     *lowered
-	tb     *tables
-	params json.RawMessage
-	edits  map[string]editRevision
+	method     string
+	path       string
+	lw         *lowered
+	tb         *tables
+	params     json.RawMessage
+	fixVersion int
+	fixHas     bool
+	edits      map[string]editRevision
 }
 
 type Proxy struct {

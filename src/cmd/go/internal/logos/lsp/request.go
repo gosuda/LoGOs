@@ -151,6 +151,11 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 	switch m.Method {
 	case "textDocument/codeAction", "textDocument/rename":
 		pend.edits = p.editSnapshot(tb)
+	default:
+		if _, compilerHints := p.opts.Compiler.(*toolchain); compilerHints && servesHints(m.Method) && p.opts.Hints != nil {
+			snapshot := p.hintsState(path)
+			pend.fixVersion, pend.fixHas = snapshot.gen, snapshot.hit
+		}
 	}
 	if !p.track(m.ID, pend) {
 		p.fail(m.ID, codeRequestFailed, "too many pending requests")
@@ -403,49 +408,86 @@ func (p *Proxy) serverDiagnostics(m *message) {
 		return
 	}
 	list, _ := root["diagnostics"].([]any)
-	items, _ := json.Marshal(root["diagnostics"])
 	version, hasVer := number(root["version"])
 	path := p.docPath(uri)
+	p.pub.Lock()
+	defer p.pub.Unlock()
+
 	p.st.mu.Lock()
-	_, openDoc := p.st.docs[path]
-	p.st.mu.Unlock()
-	live := openDoc || p.tables.Load().byVirt[path] != nil
 	p.mu.Lock()
-	if len(list) == 0 && !live {
+	tb := p.tables.Load()
+	lw := tb.byVirt[path]
+	if virtPath, err := uriPath(uri); err == nil && virtPath != "" {
+		lw = tb.byVirt[virtPath]
+		if lw != nil {
+			path = virtPath
+		}
+	}
+	doc := p.st.docs[path]
+	if doc == nil {
+		doc = p.st.oversized[path]
+	}
+	// Bind unversioned reports to the revision at receipt. Closed files
+	// have no local revision; their reports apply only while closed.
+	live := lw != nil || doc != nil
+	current := 0
+	if lw != nil {
+		vd := p.virt[path]
+		if vd == nil || vd.lw != lw {
+			p.mu.Unlock()
+			p.st.mu.Unlock()
+			return
+		}
+		current = vd.version
+		uri = lw.virtURI()
+	} else if doc != nil {
+		current = doc.version
+		uri = doc.uri
+	}
+	if live && hasVer && version != current {
+		p.mu.Unlock()
+		p.st.mu.Unlock()
+		return
+	}
+	if len(list) == 0 {
 		delete(p.srvDiags, uri)
 	} else {
-		p.srvDiags[uri] = serverDiags{version: version, hasVer: hasVer, raw: items}
+		items, _ := json.Marshal(list)
+		p.srvDiags[uri] = serverDiags{version: current, hasVer: live, raw: items}
 	}
 	over := len(p.srvDiags) > maxDiagURIs
 	p.mu.Unlock()
-	if over {
-		p.evictDiags(uri)
-	}
-	tb := p.tables.Load()
-	if lw := tb.lookup(tb.byVirt, uri); lw != nil {
+	p.st.mu.Unlock()
+	if lw != nil {
 		uri = lw.srcURI()
 	}
-	p.publish(uri)
+	p.publishLocked(uri)
+	if over {
+		p.evictDiags()
+	}
 }
 
-func (p *Proxy) evictDiags(except string) {
+func (p *Proxy) evictDiags() {
 	p.st.mu.Lock()
-	open := make(map[string]bool, len(p.st.docs))
-	for _, doc := range p.st.docs {
-		open[doc.uri] = true
-	}
-	p.st.mu.Unlock()
-	tb := p.tables.Load()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	tb := p.tables.Load()
+	var cleared []string
 	for uri := range p.srvDiags {
-		if uri == except || open[uri] {
-			continue
+		if len(p.srvDiags) <= maxDiagURIs {
+			break
 		}
-		if path, err := uriPath(uri); err == nil && tb.byVirt[path] != nil {
+		path, _ := uriPath(uri)
+		if p.st.docs[path] != nil || p.st.oversized[path] != nil || tb.byVirt[path] != nil {
 			continue
 		}
 		delete(p.srvDiags, uri)
-		delete(p.sent, uri)
+		if _, sent := p.sent[uri]; sent {
+			cleared = append(cleared, uri)
+		}
+	}
+	p.mu.Unlock()
+	p.st.mu.Unlock()
+	for _, uri := range cleared {
+		p.publishLocked(uri)
 	}
 }
