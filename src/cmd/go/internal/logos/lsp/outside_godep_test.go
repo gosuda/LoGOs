@@ -283,3 +283,46 @@ func Value() ([]int, error) {
 	}
 	t.Errorf("missing allocation hint for returned slice: %s", inlay)
 }
+
+func TestOutsideGoDependencyOpenedAfterFailedHover(t *testing.T) {
+	t.Setenv("GOWORK", "off")
+	_, tc := realWorkspace(t)
+	f := newFixture(t, nil, fixtureOptions{
+		Script: func(string) fakeScript {
+			return fakeScript{Responses: map[string]json.RawMessage{
+				"textDocument/hover": json.RawMessage(`{"contents":"outside"}`),
+			}}
+		},
+		Tune: func(f *fixture, o *Options) { o.Compiler = tc },
+	})
+
+	const app = "package app\n\nimport \"example.com/outside/dep\"\n\nfunc Value() int {\n\treturn dep.OnlyUnsaved()\n}\n"
+	const dep = "package dep\n\nfunc OnlyUnsaved() int { return 42 }\n"
+
+	outside := writeOutsideModules(t, "dep", map[string]string{
+		"app/app.lgo": app,
+	})
+	appPath := filepath.Join(outside, "app", "app.lgo")
+	depPath := filepath.Join(outside, "dep", "dep.go")
+	appURI, depURI := pathURI(appPath), pathURI(depPath)
+	virtPath := virtualPath(appPath)
+
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: appURI, LanguageID: "logos", Version: 1, Text: app,
+	}})
+	pos := findPos(t, app, "dep.OnlyUnsaved", 0)
+	f.client.callMessage("textDocument/hover", positionParams(appURI, pos))
+	f.sync()
+
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: depURI, LanguageID: "go", Version: 1, Text: dep,
+	}})
+	if got := f.client.call("textDocument/hover", positionParams(appURI, pos)); !strings.Contains(string(got), `"outside"`) {
+		t.Fatalf("hover using dep.OnlyUnsaved opened after a failed hover answered %s, want the lowered document", got)
+	}
+	f.sync()
+	texts := virtualTexts(f, virtPath)
+	if len(texts) == 0 || !strings.Contains(texts[len(texts)-1], "dep.OnlyUnsaved()") {
+		t.Fatalf("gopls received no lowering using the dep buffer opened after a failed hover: %q", texts)
+	}
+}
