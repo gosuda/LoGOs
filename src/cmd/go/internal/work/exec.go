@@ -779,11 +779,7 @@ func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofi
 			sourceFile = filepath.Join(p.Dir, file)
 			coverFile = objdir + file
 		}
-		if stem, _, ok := logosfile.Split(coverFile); ok {
-			coverFile = stem + ".cover" + logosfile.Canonical
-		} else {
-			coverFile = strings.TrimSuffix(coverFile, ".go") + ".cover.go"
-		}
+		coverFile = coverSourceName(coverFile)
 		infiles = append(infiles, sourceFile)
 		outfiles = append(outfiles, coverFile)
 		if i < len(gofiles) {

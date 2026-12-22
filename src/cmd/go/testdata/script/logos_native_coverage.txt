@@ -76,6 +76,13 @@ stdout '^--- PASS: TestBad '
 go run ../../check.go deps.cover example.com/plain ../../plain/plain.go example.com/m/compat ../compat/adjust.lgo
 cmp parse.lgo original
 cmp ../compat/adjust.lgo ../compat/original
+[cgo] cd ../cgobridge
+[cgo] cp bridge.lgo original
+[cgo] logos test -count=1 -coverprofile=out.cover .
+[cgo] go run ../../check.go out.cover example.com/m/cgobridge bridge.lgo
+[cgo] logos tool cover -func=out.cover
+[cgo] stdout 'bridge\.lgo:[0-9]+:.*Answer.*100\.0%'
+[cgo] cmp bridge.lgo original
 
 -- check.go --
 package main
@@ -150,6 +157,10 @@ go 1.27
 
 require example.com/plain v0.0.0
 replace example.com/plain => ../plain
+-- m/logos.toml --
+[build]
+cgo = "restricted"
+cgo_allowlist = ["example.com/m/cgobridge"]
 -- m/group/group.lgo --
 package group
 
@@ -252,5 +263,21 @@ func TestGood(t *testing.T) {
 func TestBad(t *testing.T) {
 	if _, err := Parse("bad"); !errors.Is(err, strconv.ErrSyntax) {
 		t.Fatalf("got %v, want syntax error", err)
+	}
+}
+-- m/cgobridge/bridge.lgo --
+package cgobridge
+
+import "C"
+
+func Answer() int { return int(C.int(42)) }
+-- m/cgobridge/bridge_test.lgo --
+package cgobridge
+
+import "testing"
+
+func TestAnswer(t *testing.T) {
+	if Answer() != 42 {
+		t.Fatal("wrong answer")
 	}
 }
