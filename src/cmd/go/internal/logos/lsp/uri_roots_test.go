@@ -70,35 +70,53 @@ func TestRootSeparatorsTrackDocuments(t *testing.T) {
 	dir := t.TempDir()
 	root := filepath.Join(dir, "work")
 	for _, tt := range []struct {
-		name string
-		root string
-		path string
-		want bool
+		name      string
+		root      string
+		path      string
+		contained bool
+		want      bool
 	}{
 		{
-			name: "filesystem root",
-			root: filepath.VolumeName(dir) + string(os.PathSeparator),
-			path: filepath.Join(dir, "a.lgo"),
-			want: true,
+			name:      "filesystem root",
+			root:      filepath.VolumeName(dir) + string(os.PathSeparator),
+			path:      filepath.Join(dir, "a.lgo"),
+			contained: true,
+			want:      true,
 		},
 		{
-			name: "trailing separator",
-			root: root + "/",
-			path: filepath.Join(root, "a.lgo"),
-			want: true,
+			name:      "trailing separator",
+			root:      root + "/",
+			path:      filepath.Join(root, "a.lgo"),
+			contained: true,
+			want:      true,
 		},
 		{
-			name: "sibling prefix",
-			root: root,
-			path: filepath.Join(dir, "workspace", "a.lgo"),
-			want: false,
+			name:      "sibling prefix",
+			root:      root,
+			path:      filepath.Join(dir, "workspace", "a.lgo"),
+			contained: false,
+			want:      true,
+		},
+		{
+			name:      "sibling prefix go buffer",
+			root:      root,
+			path:      filepath.Join(dir, "workspace", "a.go"),
+			contained: false,
+			want:      false,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			p := initProxy(t, tt.root)
 			uri := pathURI(tt.path)
+			lang := "logos"
+			if filepath.Ext(tt.path) == ".go" {
+				lang = "go"
+			}
+			if got := p.docPath(uri); (got != "") != tt.contained {
+				t.Errorf("docPath before open(%q) = %q, want contained = %v", uri, got, tt.contained)
+			}
 			raw, err := encode(didOpenParams{TextDocument: textDocumentItem{
-				URI: uri, LanguageID: "logos", Version: 1, Text: "package p\n",
+				URI: uri, LanguageID: lang, Version: 1, Text: "package p\n",
 			}})
 			if err != nil {
 				t.Fatal(err)
@@ -127,8 +145,12 @@ func TestWorkspaceFolderChangesUpdateTrackedRoots(t *testing.T) {
 		t.Helper()
 		path := filepath.Join(added, name)
 		uri := pathURI(path)
+		lang := "logos"
+		if filepath.Ext(name) == ".go" {
+			lang = "go"
+		}
 		notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
-			URI: uri, LanguageID: "logos", Version: 1, Text: "package added\n",
+			URI: uri, LanguageID: lang, Version: 1, Text: "package added\n",
 		}})
 		if got := p.docPath(uri); (got != "") != wantTracked {
 			t.Errorf("docPath(%q) = %q, want tracked = %v", uri, got, wantTracked)
@@ -137,16 +159,28 @@ func TestWorkspaceFolderChangesUpdateTrackedRoots(t *testing.T) {
 			t.Errorf("open(%q) = %v, want %v", path, got, wantTracked)
 		}
 	}
+	unopened := func(name string, wantContained bool) {
+		t.Helper()
+		if got := p.docPath(pathURI(filepath.Join(added, name))); (got != "") != wantContained {
+			t.Errorf("docPath(%q) = %q, want contained = %v", pathURI(filepath.Join(added, name)), got, wantContained)
+		}
+	}
 	folder := map[string]any{"uri": pathURI(added), "name": "added"}
-	open("before.lgo", false)
+	unopened("unopened-before.lgo", false)
+	open("before.lgo", true)
+	open("before.go", false)
 	notify("workspace/didChangeWorkspaceFolders", map[string]any{
 		"event": map[string]any{"added": []any{folder, folder}, "removed": []any{}},
 	})
+	unopened("unopened-during.lgo", true)
 	open("during.lgo", true)
+	open("during.go", true)
 	notify("workspace/didChangeWorkspaceFolders", map[string]any{
 		"event": map[string]any{"added": []any{}, "removed": []any{folder}},
 	})
-	open("after.lgo", false)
+	unopened("unopened-after.lgo", false)
+	open("after.lgo", true)
+	open("after.go", false)
 	if got := p.docPath(pathURI(filepath.Join(root, "still.lgo"))); got == "" {
 		t.Fatal("removing the added folder also removed the initial workspace root")
 	}
@@ -200,10 +234,25 @@ func TestOpenDocumentSurvivesWorkspaceFolderRemoval(t *testing.T) {
 		t.Error("closed document from the removed workspace folder is still tracked")
 	}
 	newPath := filepath.Join(removed, "new.lgo")
+	newURI := pathURI(newPath)
+	if got := p.docPath(newURI); got != "" {
+		t.Fatalf("docPath(%q) = %q, want empty for unopened document in the removed workspace folder", newURI, got)
+	}
 	notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
-		URI: pathURI(newPath), LanguageID: "logos", Version: 1, Text: "package newdoc\n",
+		URI: newURI, LanguageID: "logos", Version: 1, Text: "package newdoc\n",
 	}})
-	if p.st.open(newPath) {
-		t.Error("new document in the removed workspace folder was tracked")
+	if !p.st.open(newPath) {
+		t.Error("explicit .lgo document in the removed workspace folder was not tracked")
+	}
+	newGoPath := filepath.Join(removed, "new.go")
+	newGoURI := pathURI(newGoPath)
+	if got := p.docPath(newGoURI); got != "" {
+		t.Fatalf("docPath(%q) = %q, want empty for unopened document in the removed workspace folder", newGoURI, got)
+	}
+	notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: newGoURI, LanguageID: "go", Version: 1, Text: "package newdoc\n",
+	}})
+	if p.st.open(newGoPath) {
+		t.Error("new .go document in the removed workspace folder was tracked")
 	}
 }
