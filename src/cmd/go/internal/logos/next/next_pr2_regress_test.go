@@ -78,6 +78,11 @@ func TestAssignTasksStandaloneVerifyCmd(t *testing.T) {
 	if strings.Contains(verify, "logos list") {
 		t.Fatalf("standalone verification_cmd = %q, must not prescribe a directory build", verify)
 	}
+	for _, want := range []string{"package directory", "target", "tags", "matching settings"} {
+		if !strings.Contains(verify, want) {
+			t.Fatalf("standalone verification_cmd = %q, want substring %q", verify, want)
+		}
+	}
 
 	member := &scanState{
 		files: map[string]*fileWork{},
@@ -89,6 +94,36 @@ func TestAssignTasksStandaloneVerifyCmd(t *testing.T) {
 	}
 	if verify := member.tasks[0].VerifyCmd; !strings.Contains(verify, "logos list -json .") || !strings.Contains(verify, "logos build .") {
 		t.Fatalf("member verification_cmd = %q, want directory verification", verify)
+	}
+}
+
+func TestAssignTasksStandaloneVerifyCmdSubdirShellQuote(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		rel     string
+		want    string
+		notWant string
+	}{
+		{"subdir uses basename", "tools/gen.go", "logos build -o <temporary-output> gen.lgo", "tools/gen.lgo"},
+		{"semicolon is shell-quoted", "gen;touch pwned.go", "logos build -o <temporary-output> 'gen;touch pwned.lgo'", ""},
+		{"single quote and substitution are shell-quoted", "gen'$(touch pwned).go", `logos build -o <temporary-output> 'gen'"'"'$(touch pwned).lgo'`, ""},
+	} {
+		state := &scanState{
+			files:      map[string]*fileWork{},
+			order:      []string{tc.rel},
+			standalone: map[string]bool{tc.rel: true},
+		}
+		state.assignTasks()
+		if len(state.tasks) != 1 {
+			t.Fatalf("%s: tasks = %d, want 1", tc.name, len(state.tasks))
+		}
+		verify := state.tasks[0].VerifyCmd
+		if !strings.Contains(verify, tc.want) {
+			t.Fatalf("%s: verification_cmd = %q, want substring %q", tc.name, verify, tc.want)
+		}
+		if tc.notWant != "" && strings.Contains(verify, tc.notWant) {
+			t.Fatalf("%s: verification_cmd = %q, must not contain %q", tc.name, verify, tc.notWant)
+		}
 	}
 }
 
@@ -106,9 +141,55 @@ func TestIsStandaloneTool(t *testing.T) {
 		{"negated ignore", "//go:build !ignore\n\npackage main\n\nfunc main() {}\n", false},
 		{"ignore-like tag", "//go:build ignorefoo\n\npackage main\n\nfunc main() {}\n", false},
 		{"constraint after the package clause", "package main\n\n//go:build ignore\n", false},
+		{"legacy line without separating blank line", "// +build ignore\npackage main\n\nfunc main() {}\n", false},
+		{"modern constraint overrides legacy ignore", "//go:build linux\n// +build ignore\n\npackage main\n", false},
+		{"modern ignore overrides legacy linux", "//go:build ignore\n// +build linux\n\npackage main\n", true},
+		{"modern constraint after blank line overrides legacy ignore", "// +build ignore\n\n//go:build linux\n\npackage main\n", false},
+		{"ignore and windows", "//go:build ignore && windows\n\npackage main\n", true},
+		{"go:build inside block comment", "/*\n//go:build ignore\n*/\n\npackage main\n", false},
 	} {
 		if got := isStandaloneTool([]byte(tc.src)); got != tc.want {
 			t.Fatalf("%s: isStandaloneTool = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestWalkGoFilesSkipsSymlinkToDirectory(t *testing.T) {
+	dir := t.TempDir()
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(dir, "go.mod"), "module example.com/root\n\ngo 1.22\n")
+	write(filepath.Join(dir, "a.go"), "package root\n")
+	write(filepath.Join(dir, "assets", "file.txt"), "asset\n")
+	if err := os.Symlink(filepath.Join(dir, "assets"), filepath.Join(dir, "alias.go")); err != nil {
+		t.Skipf("cannot create symlink to directory: %v", err)
+	}
+	if err := os.Symlink("a.go", filepath.Join(dir, "link.go")); err != nil {
+		t.Skipf("cannot create symlink to file: %v", err)
+	}
+
+	known := walkGoFiles(dir)
+	if len(known) != 2 {
+		t.Fatalf("known = %#v, want exactly [a.go link.go]", known)
+	}
+	seen := map[string]bool{}
+	for _, rel := range known {
+		seen[rel] = true
+		if rel == "alias.go" || rel == filepath.Join("alias.go") {
+			t.Fatalf("included symlink to directory, rel=%s known=%#v", rel, known)
+		}
+	}
+	if !seen["a.go"] || !seen["link.go"] {
+		t.Fatalf("known = %#v, want exactly [a.go link.go]", known)
+	}
+	if seen["alias.go"] {
+		t.Fatalf("known = %#v, must not contain alias.go", known)
 	}
 }

@@ -549,6 +549,13 @@ func walkNextCollect(known map[string]string, moddir, path string) error {
 	if err != nil {
 		return err
 	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
 	modReal, err := filepath.EvalSymlinks(moddir)
 	if err != nil {
 		return err
@@ -647,7 +654,7 @@ func (s *scanState) assignTasks() {
 				if strings.HasSuffix(rel, "_test.go") {
 					verifyCmd = testVerifyCmd
 				} else if s.standalone[rel] {
-					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation", filepath.ToSlash(lgoName(rel)))
+					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; work from the converted file's package directory, retain the original invocation's target, tags, and other required build settings, and verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation using those same matching settings", shellQuoteWord(lgoName(filepath.Base(rel))))
 				} else {
 					verifyCmd = regularVerifyCmd
 				}
@@ -672,40 +679,101 @@ func (s *scanState) assignTasks() {
 	}
 }
 
-// isStandaloneTool reports whether source is a standalone tool: a
-// package main file whose build constraint requires the "ignore" tag.
-// Such files are excluded from package builds and run by naming the
-// file, so a directory build cannot verify the converted file when
-// the directory also holds a library package.
+// isStandaloneTool reports whether source is a standalone tool: a package
+// main file whose effective build constraint requires the "ignore" tag.
+// Such files are excluded from package builds and run by naming the file,
+// so a directory build cannot verify the converted file when the directory
+// also holds a library package.
 func isStandaloneTool(source []byte) bool {
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "", source, parser.PackageClauseOnly|parser.ParseComments)
 	if err != nil || f.Name.Name != "main" {
 		return false
 	}
-	for _, group := range f.Comments {
-		for _, c := range group.List {
-			if c.Pos() >= f.Package {
-				continue
-			}
-			fields := strings.Fields(strings.TrimPrefix(c.Text, "//"))
-			if len(fields) < 2 {
-				continue
-			}
-			switch fields[0] {
-			case "go:build":
-				expr, err := constraint.Parse(c.Text)
-				if err == nil && requiresIgnoreTag(expr) {
-					return true
-				}
-			case "+build":
-				if requiresIgnorePlusBuild(fields[1:]) {
-					return true
-				}
-			}
+	trimmed, goBuild, ok := standaloneHeader(source)
+	if !ok {
+		return false
+	}
+	if goBuild != nil {
+		expr, err := constraint.Parse(string(goBuild))
+		return err == nil && requiresIgnoreTag(expr)
+	}
+	for len(trimmed) > 0 {
+		line := trimmed
+		trimmed = nil
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, trimmed = line[:i], line[i+1:]
+		}
+		text := string(bytes.TrimSpace(line))
+		if !constraint.IsPlusBuild(text) {
+			continue
+		}
+		expr, err := constraint.Parse(text)
+		if err == nil && requiresIgnoreTag(expr) {
+			return true
 		}
 	}
 	return false
+}
+
+func standaloneHeader(content []byte) (trimmed, goBuild []byte, ok bool) {
+	end := 0
+	p := content
+	ended := false
+	inSlashStar := false
+Lines:
+	for len(p) > 0 {
+		line := p
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, p = line[:i], p[i+1:]
+		} else {
+			p = p[len(p):]
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 && !ended {
+			end = len(content) - len(p)
+			continue Lines
+		}
+		if !bytes.HasPrefix(line, []byte("//")) {
+			ended = true
+		}
+		if !inSlashStar && isGoBuildLine(line) {
+			if goBuild != nil {
+				return nil, nil, false
+			}
+			goBuild = line
+		}
+	Comments:
+		for len(line) > 0 {
+			if inSlashStar {
+				if i := bytes.Index(line, []byte("*/")); i >= 0 {
+					inSlashStar = false
+					line = bytes.TrimSpace(line[i+len("*/"):])
+					continue Comments
+				}
+				continue Lines
+			}
+			if bytes.HasPrefix(line, []byte("//")) {
+				continue Lines
+			}
+			if bytes.HasPrefix(line, []byte("/*")) {
+				inSlashStar = true
+				line = bytes.TrimSpace(line[len("/*"):])
+				continue Comments
+			}
+			break Lines
+		}
+	}
+	return content[:end], goBuild, true
+}
+
+func isGoBuildLine(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("//go:build")) {
+		return false
+	}
+	line = bytes.TrimSpace(line)
+	rest := line[len("//go:build"):]
+	return len(rest) == 0 || len(bytes.TrimSpace(rest)) < len(rest)
 }
 
 // requiresIgnoreTag reports whether the constraint expression requires
@@ -720,26 +788,6 @@ func requiresIgnoreTag(x constraint.Expr) bool {
 		return requiresIgnoreTag(e.X) && requiresIgnoreTag(e.Y)
 	}
 	return false
-}
-
-// requiresIgnorePlusBuild reports whether a "// +build" line requires
-// the "ignore" tag in every space-separated alternative.
-func requiresIgnorePlusBuild(options []string) bool {
-	if len(options) == 0 {
-		return false
-	}
-	for _, option := range options {
-		requires := false
-		for _, tag := range strings.Split(option, ",") {
-			if tag == "ignore" {
-				requires = true
-			}
-		}
-		if !requires {
-			return false
-		}
-	}
-	return true
 }
 
 func (s *scanState) checkRenameOrder() {
@@ -801,6 +849,23 @@ func newLines(s string) int {
 
 func lgoName(rel string) string {
 	return strings.TrimSuffix(rel, ".go") + logosfile.Canonical
+}
+
+func shellQuoteWord(s string) string {
+	safe := s != ""
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			continue
+		}
+		if !strings.ContainsRune("@%_+=:,./-", r) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
 func (s *scanState) planData() []byte {

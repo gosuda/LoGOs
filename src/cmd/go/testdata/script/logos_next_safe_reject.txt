@@ -57,9 +57,9 @@ grep 'skipped\.lgo' next_tasks.json
 # beside the package sample library in this directory) cannot be
 # selected by a directory build: without the ignore tag logos list
 # omits it, and with the tag package loading rejects main beside
-# sample. checktasks therefore requires named-file verification for
-# gen.lgo instead, while the package sample skipped files keep
-# directory verification.
+# sample. checktasks therefore requires named-file verification from
+# its package directory with matching settings for gen.lgo instead,
+# while the package sample skipped files keep directory verification.
 # The nested windows external test is excluded on every host,
 # Windows included, by its windows and ignore constraints.
 go run ../checktasks.go
@@ -84,6 +84,12 @@ rm skipped_test.go
 rm skipped_external_test.go
 rm gen.go
 rm nested
+[symlink] mkdir assets
+[symlink] symlink alias.go -> assets
+[symlink] logos next --ai-patch
+[symlink] ! grep 'alias\.lgo' next_tasks.json
+[symlink] rm alias.go next_tasks.json
+[symlink] rm assets
 
 # A local replacement is staged from its saved bytes: --fix proves the
 # conversion against that frozen copy and changes neither module. An entry
@@ -362,7 +368,7 @@ func main() {
 	for _, t := range byFile["gen.lgo"] {
 		v := t.VerifyCmd
 		lv := strings.ToLower(v)
-		for _, need := range []string{"manual", "standalone", "logos build -o <temporary-output> gen.lgo", "companion"} {
+		for _, need := range []string{"manual", "standalone", "logos build -o <temporary-output> gen.lgo", "companion", "package directory", "target", "tags", "matching settings"} {
 			if !strings.Contains(lv, need) { fail("gen.lgo: verification_cmd lacks %q (verification_cmd = %q)", need, v) }
 		}
 		if strings.Contains(lv, "logos list") || strings.Contains(v, "logos build .") || strings.Contains(v, "./...") { fail("gen.lgo: verification_cmd = %q, must not prescribe a directory build", v) }
