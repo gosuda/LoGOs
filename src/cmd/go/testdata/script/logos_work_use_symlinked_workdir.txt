@@ -28,10 +28,33 @@ logos work use ./child
 grep '\./child$' go.work
 logos work edit -dropuse=child
 ! grep 'child' go.work
+cp $WORK/gopath/src/skipped.work go.work
+logos work use -r .
+grep '\./child$' go.work
+grep '\./vendor/dep$' go.work
+! grep 'gone' go.work
+cp $WORK/gopath/src/child.work go.work
+logos work use -overlay=$WORK/gopath/src/hide.json ./child
+grep '\./child$' go.work
+logos work use -r -overlay=$WORK/gopath/src/hide.json ./child
+grep '\./child$' go.work
 
 -- sub.work --
 go 1.23
 
+-- skipped.work --
+go 1.23
+
+use (
+	./gone
+	./vendor/dep
+)
+-- child.work --
+go 1.23
+
+use ./child
+-- hide.json --
+{"Replace": {"child/go.mod": ""}}
 -- mod/go.mod --
 module example.com/sibling
 
@@ -54,3 +77,10 @@ module example.com/child
 go 1.23
 -- real/sub/child/child.go --
 package child
+-- real/sub/vendor/dep/go.mod --
+module example.com/dep
+
+go 1.23
+-- real/sub/vendor/dep/dep.go --
+package dep
+

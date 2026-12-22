@@ -110,10 +110,11 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		file := filepath.Join(absDir, "go.mod")
 		fi, err := fsys.Stat(file)
 		if err != nil {
-			if os.IsNotExist(err) {
-				keepDirs[keyDir] = ""
-			} else {
+			switch {
+			case !os.IsNotExist(err):
 				sw.Error(err)
+			case !logosLiveMember(workDir, dir):
+				keepDirs[keyDir] = ""
 			}
 			return
 		}
@@ -189,8 +190,8 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		_, canonicalArg := pathRel(workDir, useDir)
 		canonicalArg = logosUseCanonical(workDir, absArg, canonicalArg)
 		argRoot := logosUseRoot(workDir, absArg, canonicalArg)
-		for absDir := range haveDirs {
-			if str.HasFilePathPrefix(absDir, absArg) || str.HasFilePathPrefix(absDir, argRoot) {
+		for absDir, dirs := range haveDirs {
+			if str.HasFilePathPrefix(absDir, absArg) || str.HasFilePathPrefix(absDir, argRoot) && !logosLiveMember(workDir, dirs[0]) {
 				if _, ok := keepDirs[absDir]; !ok {
 					keepDirs[absDir] = "" // Mark for deletion.
 				}

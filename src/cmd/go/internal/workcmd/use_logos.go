@@ -12,6 +12,7 @@ import (
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/fsys"
 	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modload"
 	"cmd/go/internal/toolchain"
@@ -141,4 +142,16 @@ func logosUseRoot(workDir, absDir, dir string) string {
 		return absDir
 	}
 	return root
+}
+
+func logosLiveMember(workDir, dir string) bool {
+	if !cfg.Logos {
+		return false
+	}
+	root, err := useMemberRoot(workDir, dir)
+	if err != nil {
+		return false
+	}
+	fi, err := fsys.Stat(filepath.Join(root, "go.mod"))
+	return err == nil && fi.Mode().IsRegular()
 }
