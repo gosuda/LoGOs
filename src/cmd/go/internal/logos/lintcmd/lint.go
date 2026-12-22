@@ -85,7 +85,9 @@ func runLint(ctx context.Context, cmd *base.Command, args []string) {
 		// the external test package.
 		_, ptest, pxtest, perr := load.TestPackagesFor(moduleLoader, ctx, pkgOpts, p, nil)
 		if perr != nil {
-			base.Errorf("logos lint: %v", perr.Error)
+			if !load.LogosReportJSONError(perr) {
+				base.Errorf("logos lint: %v", perr.Error)
+			}
 			if work.LintsPackage(p) {
 				root.Deps = append(root.Deps, b.LintAction(p))
 			}

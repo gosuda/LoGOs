@@ -685,7 +685,10 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 	if err != nil {
 		return err
 	}
-	ldflags = logosLinkCapFlag(ldflags, root.Objdir, root.Package)
+	ldflags, err = logosLinkCapFlag(ldflags, root)
+	if err != nil {
+		return err
+	}
 	if cfg.BuildLinkshared || cfg.BuildBuildmode == "shared" {
 		ldflags = appendGOROOTSharedLibDir(ldflags)
 	}
@@ -713,7 +716,7 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 	if sh.buildCtx != nil {
 		env = append(env, "TMPDIR="+root.Objdir)
 	}
-	return sh.run(dir, root.Package.ImportPath, env, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
+	return sh.runLink(dir, root.Package.ImportPath, env, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
 }
 
 func linkEnv() []string {
@@ -771,7 +774,10 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	if err != nil {
 		return err
 	}
-	ldflags = logosLinkCapFlag(ldflags, root.Objdir, root.Package)
+	ldflags, err = logosLinkCapFlag(ldflags, root)
+	if err != nil {
+		return err
+	}
 	ldflags = appendGOROOTSharedLibDir(ldflags)
 	for _, d := range toplevelactions {
 		if !strings.HasSuffix(d.Target, ".a") { // omit unsafe etc and actions for other shared libraries
@@ -793,7 +799,7 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	// the output file path is recorded in the .gnu.version_d section.
 	dir, targetPath := filepath.Split(targetPath)
 
-	return b.Shell(root).run(dir, targetPath, linkEnv(), cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags)
+	return b.Shell(root).runLink(dir, targetPath, linkEnv(), cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags)
 }
 
 func (gcToolchain) cc(b *Builder, a *Action, ofile, cfile string) error {

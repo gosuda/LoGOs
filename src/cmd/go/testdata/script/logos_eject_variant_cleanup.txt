@@ -1,0 +1,94 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+cd m
+go build -o $WORK/check$GOEXE ../check.go
+mkdir $WORK/scratch
+cp ../marker $WORK/scratch/logoseject-variant-neighbor
+env TMPDIR=$WORK/scratch
+env TMP=$WORK/scratch
+env TEMP=$WORK/scratch
+
+# Both exports must retain their own helper state through emission.
+logos eject -o $WORK/plain &
+logos build -overlay=overlay.json -emit-go=$WORK/overlay . &
+wait
+grep 'First' $WORK/plain/first.go
+grep 'Second' $WORK/plain/second.go
+grep 'First' $WORK/overlay/first.go
+grep 'Replacement' $WORK/overlay/second.go
+exec $WORK/check$GOEXE $WORK/scratch
+cmp ../marker $WORK/scratch/logoseject-variant-neighbor
+
+# The alpha helper has already finished when the zulu helper fails.
+cp second.lgo ../good
+cp ../bad second.lgo
+! logos eject -o $WORK/failed
+stderr 'undefined: missingSecond'
+stderr 'variant eject .*tags="zulu" failed:'
+exec $WORK/check$GOEXE $WORK/scratch
+cmp ../marker $WORK/scratch/logoseject-variant-neighbor
+
+cp ../good second.lgo
+cp ../bad .overlay/second.lgo
+! logos build -overlay=overlay.json -emit-go=$WORK/failed-overlay .
+stderr 'undefined: missingSecond'
+stderr 'variant eject .*tags="zulu" failed:'
+exec $WORK/check$GOEXE $WORK/scratch
+cmp ../marker $WORK/scratch/logoseject-variant-neighbor
+
+-- marker --
+keep
+-- m/go.mod --
+module example.com/cleanup
+
+go 1.27
+-- m/main.lgo --
+package main
+
+func main() {}
+-- m/first.lgo --
+//go:build alpha
+
+package main
+
+func First() {}
+-- m/second.lgo --
+//go:build zulu
+
+package main
+
+func Second() {}
+-- m/overlay.json --
+{"Replace":{"second.lgo":".overlay/second.lgo"}}
+-- m/.overlay/second.lgo --
+//go:build zulu
+
+package main
+
+func Replacement() {}
+-- bad --
+//go:build zulu
+
+package main
+
+func Second() { missingSecond() }
+-- check.go --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	entries, err := os.ReadDir(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if len(entries) != 1 || entries[0].Name() != "logoseject-variant-neighbor" {
+		fmt.Fprintln(os.Stderr, "unexpected scratch contents:", entries)
+		os.Exit(1)
+	}
+}
