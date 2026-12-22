@@ -136,6 +136,7 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 			return
 		}
 	}
+	p.activateOutside(path)
 	p.ensure(ctx)
 	p.work.Lock()
 	defer p.work.Unlock()
