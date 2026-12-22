@@ -43,7 +43,7 @@ type Builder struct {
 	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
 	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
 	vetPGOActions      map[cacheKey]*Action
-	flagCache          map[[2]string]bool        // a cache of supported compiler flags
+	flagCache          map[cache.ActionID]bool   // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
 	IsCmdList           bool // running as part of go list; set p.Stale and additional fields below
@@ -114,6 +114,7 @@ type Action struct {
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
+	logosLinkPolicy  []byte
 
 	IgnoreFail              bool // whether to run f even if dependencies fail
 	buggyInstall            bool // is this a buggy install (see -linkshared)?
@@ -554,8 +555,9 @@ func (p *pgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 }
 
 type checkCacheProvider struct {
-	need  uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
-	synth []*Action
+	need                uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
+	synth               []*Action
+	pcCFLAGS, pcLDFLAGS []string
 }
 
 // The actor to check the cache to determine what work needs to be done for the action.
@@ -632,7 +634,7 @@ func (c runCgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	if need == 0 {
 		return nil
 	}
-	return b.runCgo(ctx, a)
+	return b.runCgo(ctx, a, cacheProvider.pcCFLAGS, cacheProvider.pcLDFLAGS)
 }
 
 type cgoCompileActor struct {
@@ -834,7 +836,7 @@ func (b *Builder) cgoAction(p *load.Package, objdir string, deps []*Action, hasC
 		if hasCover {
 			cgoFiles = slices.Clone(cgoFiles)
 			for i := range cgoFiles {
-				cgoFiles[i] = strings.TrimSuffix(cgoFiles[i], ".go") + ".cover.go"
+				cgoFiles[i] = coverSourceName(cgoFiles[i])
 			}
 		}
 		cfiles := []string{"_cgo_export.c"}
@@ -999,9 +1001,9 @@ func (b *Builder) LinkAction(s *modload.Loader, mode, depMode BuildMode, p *load
 		// dependencies of a (except a1) must have completed building and have
 		// recorded their build IDs.
 		a1.Deps = append(a1.Deps, &Action{Mode: "nop", Deps: a.Deps[1:]})
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	if mode == ModeInstall || mode == ModeBuggyInstall {
 		a = b.installAction(a, mode)
@@ -1244,9 +1246,9 @@ func (b *Builder) linkSharedAction(s *modload.Loader, mode, depMode BuildMode, s
 			}
 		}
 		b.addTransitiveLinkDeps(s, a, a1, shlib)
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	// Install result.
 	if (mode == ModeInstall || mode == ModeBuggyInstall) && a.Actor != nil {
