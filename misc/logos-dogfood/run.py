@@ -781,6 +781,9 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         raise ValueError("duplicate manifest id or unknown --only id")
     if args.only:
         cases = tuple(case for case in cases if case.id in args.only)
+    modes: tuple[str, ...] = tuple(
+        dict.fromkeys(args.mode or ("basic", "standard", "strict"))
+    )
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     report_path = out / "report.json"
@@ -801,7 +804,6 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         stage for stage in STAGES if stage != "gglint" or args.gglint is not None
     )
     stages = tuple(stage for stage in STAGES if stage in selected)
-    modes: tuple[str, ...] = tuple(args.mode or ("basic", "standard", "strict"))
     rows: list[dict[str, object]] = []
     report: dict[str, object] = {
         "schema_version": 1,
