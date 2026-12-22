@@ -282,11 +282,11 @@ func linkOnlyVCS(p *load.Package) bool {
 
 // buildActionID computes the action ID for a build action and returns the
 // synthesized transitive archives and input hashes it included in the ID.
-func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
+func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile, []string, []string, error) {
 	return b.buildActionIDWithHash(a, b.fileHash)
 }
 
-func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string) (cache.ActionID, []*Action, []inputFile) {
+func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string) (cache.ActionID, []*Action, []inputFile, []string, []string, error) {
 	p := a.Package
 	keyHash := newActionHash("build " + p.ImportPath)
 	h := keyHash.group("paths")
@@ -376,6 +376,15 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 			}
 		}
 		// TODO(rsc): Should we include the SWIG version?
+	}
+	var pcCFLAGS, pcLDFLAGS []string
+	if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) {
+		var err error
+		pcCFLAGS, pcLDFLAGS, err = b.getPkgConfigFlags(a, p)
+		if err != nil {
+			return cache.ActionID{}, nil, nil, nil, nil, err
+		}
+		fmt.Fprintf(keyHash.group("flags"), "pkg-config --cflags %q\npkg-config --libs %q\n", pcCFLAGS, pcLDFLAGS)
 	}
 	if p.Internal.Cover.Mode != "" {
 		coverID := b.toolID("cover")
@@ -516,7 +525,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 	synth := logosSynthImports(a)
 	writeLogosSynthActionID(h, synth) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
 
-	return keyHash.sum(), synth, inputs
+	return keyHash.sum(), synth, inputs, pcCFLAGS, pcLDFLAGS, nil
 }
 
 // needCgoHdr reports whether the actions triggered by this one
@@ -621,24 +630,31 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 	}()
 
+	freshnessOnly := b.IsCmdList && !b.NeedExport && !b.NeedCompiledGoFiles && need == 0
 	var pcCFLAGS, pcLDFLAGS []string
 	var synth []*Action
 	var inputs []inputFile
 	if !p.BinaryOnly {
+		if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) && p.Error != nil {
+			if !freshnessOnly {
+				return nil, p.Error
+			}
+			p.Stale = true
+			p.StaleReason = p.Error.Error()
+			return &checkCacheProvider{need: 0}, nil
+		}
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
 		// which are the actual package dependencies, rather than the buildAction's dependencies
 		// which also includes this action and the cover action.
 		var actionID cache.ActionID
-		actionID, synth, inputs = b.buildActionID(a)
-		if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) {
-			if p.Error != nil {
-				return nil, p.Error
-			}
-			pcCFLAGS, pcLDFLAGS, err = b.getPkgConfigFlags(a, p)
-			if err != nil {
+		actionID, synth, inputs, pcCFLAGS, pcLDFLAGS, err = b.buildActionID(a)
+		if err != nil {
+			if !freshnessOnly {
 				return nil, err
 			}
-			actionID = cache.Subkey(actionID, fmt.Sprintf("pkg-config --cflags %q\npkg-config --libs %q", pcCFLAGS, pcLDFLAGS))
+			p.Stale = true
+			p.StaleReason = err.Error()
+			return &checkCacheProvider{need: 0}, nil
 		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.

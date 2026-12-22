@@ -60,11 +60,29 @@ stderr 'compile.*-p example\.org/cache/answer '
 cmp calls pair
 rm calls
 
+# A cache trace for a pkg-config package stays readable, and a resolver
+# cflags change shows up as a change in the flags group.
+cp one cflags
+cp libs1 libs
+logos build -explain-cache=$WORK/pc-a ./answer
+cmp calls pair
+rm calls
+cp two cflags
+logos build -explain-cache=$WORK/pc-b ./answer
+cmp calls pair
+rm calls
+logos explain-cache $WORK/pc-a $WORK/pc-b
+stdout '^build example\.org/cache/answer: action changed; first changed group flags;'
+
 # A cached archive must not mask resolution or validation errors.
 rm libs
 ! go build ./answer
 stderr 'answer metadata unavailable'
 cmp calls pair
+go list -json ./answer
+stdout '"Stale": true'
+! go list -export -json ./answer
+stderr 'answer metadata unavailable'
 cp invalid libs
 ! go build ./answer
 stderr 'invalid flag in pkg-config --libs: -fplugin=bad'
