@@ -132,6 +132,7 @@ func (s *store) forget(path string) bool {
 		for _, u := range s.units {
 			if u.dir == dir || u.dirs[dir] {
 				u.gen++
+				s.lastPublishedGen = max(s.lastPublishedGen, u.gen)
 				if u.dirty {
 					u.hints, u.hintsOK = nil, false
 					u.diags, u.diagVersions = nil, nil
