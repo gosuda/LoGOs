@@ -1355,30 +1355,35 @@ func (cg *chainGen) prodType(op chainOp) types2.Type {
 
 func (cg *chainGen) blockProdType(block *syntax.BlockStmt) types2.Type {
 	var first types2.Type
-	for _, s := range block.List {
-		ret, ok := s.(*syntax.ReturnStmt)
-		if !ok {
-			continue
+	syntax.Inspect(block, func(n syntax.Node) bool {
+		if first != nil {
+			return false
 		}
-		for _, res := range syntax.UnpackListExpr(ret.Results) {
-			t := cg.fl.pkg.info.TypeOf(res)
-			if t == nil {
-				t, _ = cg.fl.optBodyType[res]
-			}
-			if t == nil {
-				continue
-			}
-			if b, ok := t.(*types2.Basic); ok && b.Kind() == types2.UntypedNil {
-				continue
-			}
-			if isUntypedBasic(t) {
-				t = defaultBasicType(t)
-			}
-			if first == nil {
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr, *syntax.GroupChild:
+			return false
+		case *syntax.ReturnStmt:
+			for _, res := range syntax.UnpackListExpr(n.Results) {
+				t := cg.fl.pkg.info.TypeOf(res)
+				if t == nil {
+					t, _ = cg.fl.optBodyType[res]
+				}
+				if t == nil {
+					continue
+				}
+				if b, ok := t.(*types2.Basic); ok && b.Kind() == types2.UntypedNil {
+					continue
+				}
+				if isUntypedBasic(t) {
+					t = defaultBasicType(t)
+				}
 				first = t
+				return false
 			}
+			return false
 		}
-	}
+		return true
+	})
 	return first
 }
 

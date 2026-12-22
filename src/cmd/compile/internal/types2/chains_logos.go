@@ -243,6 +243,7 @@ type logosChainProtection struct {
 	receiver, param logosWritePath
 	produced        *logosChainValue
 	scan            *logosChainScan
+	src             syntax.Expr
 }
 
 func (check *Checker) logosChainConversion(call *syntax.CallExpr) bool {
@@ -270,7 +271,7 @@ func (check *Checker) logosChainRoots(e syntax.Expr) logosChainProtection {
 }
 
 // A nil value is borrowed. Fields not listed on a produced value are owned.
-// Field logosChainElem summarizes the elements and keys of a container.
+// Field logosChainElem summarizes container elements and map values. Field logosChainKey summarizes map keys.
 type logosChainValue struct {
 	fields map[int]*logosChainValue
 }
@@ -278,6 +279,7 @@ type logosChainValue struct {
 var logosChainFresh = &logosChainValue{}
 
 const logosChainElem = -1
+const logosChainKey = -2
 
 var logosChainElemPath = []int{logosChainElem}
 
@@ -319,50 +321,122 @@ func logosChainMerge(a, b *logosChainValue) *logosChainValue {
 }
 
 type logosChainStore struct {
-	path []int
-	rhs  syntax.Expr
+	path     []int
+	rhs      syntax.Expr
+	fromElem bool
 }
 
-// logosChainScan holds a lambda body's bindings. Stores into a local's own
-// fields stay with that local; every other reference-bearing store is shared.
+type logosChainUse struct {
+	expr syntax.Expr
+	slot int
+}
+
 type logosChainScan struct {
 	assigned map[Object][]syntax.Expr
 	stored   map[Object][]logosChainStore
-	ranged   map[Object][]syntax.Expr
-	shared   []syntax.Expr
+	ranged   map[Object][]logosChainUse
 	defined  map[Object]bool
 	escaped  map[Object]bool
 	returns  []syntax.Expr
+	parent   map[Object]Object
+	active   map[syntax.Node]bool
+	calls    map[*syntax.CallExpr][]syntax.Expr
+	links    []logosChainLink
+}
+
+type logosChainLink struct {
+	alias     Object
+	aliasPath []int
+	root      Object
+	path      []int
+}
+
+func (s *logosChainScan) forwardStores(obj Object, st logosChainStore, seen map[int]bool) {
+	root := s.find(obj)
+	s.stored[obj] = append(s.stored[obj], st)
+	for i, link := range s.links {
+		if seen[i] || s.find(link.alias) != root {
+			continue
+		}
+		n := len(link.aliasPath)
+		if n != 0 && (len(st.path) <= n || !slices.Equal(st.path[:n], link.aliasPath)) {
+			continue
+		}
+		next := st
+		next.path = slices.Concat(link.path, st.path[n:])
+		seen[i] = true
+		s.forwardStores(link.root, next, seen)
+		delete(seen, i)
+	}
 }
 
 func (s *logosChainScan) local(obj Object, value func(syntax.Expr) *logosChainValue) *logosChainValue {
 	v := logosChainResults(s.assigned[obj], value)
-	for _, x := range s.ranged[obj] {
+	for _, use := range s.ranged[obj] {
 		if v == nil {
 			return nil
 		}
-		v = logosChainMerge(v, value(x).project(logosChainElemPath))
+		v = logosChainMerge(v, value(use.expr).project([]int{use.slot}))
 	}
-	for _, st := range s.stored[obj] {
+	for _, st := range s.stores(obj) {
 		if v == nil {
 			return nil
 		}
 		var f *logosChainValue
 		if st.rhs != nil {
-			f = value(st.rhs)
+			if st.fromElem {
+				f = value(st.rhs).project(logosChainElemPath)
+			} else {
+				f = value(st.rhs)
+			}
 		}
 		v = logosChainMerge(v, logosChainAt(st.path, f))
 	}
 	return v
 }
 
-func (s *logosChainScan) leaks(value func(syntax.Expr) *logosChainValue) bool {
-	for _, rhs := range s.shared {
-		if rhs == nil || !value(rhs).owned() {
-			return true
+func (s *logosChainScan) tracks(obj Object) bool {
+	if obj == nil {
+		return false
+	}
+	return s.defined[obj] || len(s.assigned[obj]) > 0 || len(s.stored[obj]) > 0 || len(s.ranged[obj]) > 0
+}
+
+func (s *logosChainScan) unite(a, b Object) {
+	if a == nil || b == nil {
+		return
+	}
+	ra := s.find(a)
+	rb := s.find(b)
+	if ra == rb {
+		return
+	}
+	if s.parent == nil {
+		s.parent = make(map[Object]Object)
+	}
+	s.parent[ra] = rb
+}
+
+func (s *logosChainScan) find(obj Object) Object {
+	root := obj
+	for {
+		parent, ok := s.parent[root]
+		if !ok || parent == nil {
+			return root
+		}
+		root = parent
+	}
+}
+
+func (s *logosChainScan) stores(obj Object) []logosChainStore {
+	var out []logosChainStore
+	root := s.find(obj)
+	for other, list := range s.stored {
+		if s.find(other) == root {
+			out = append(out, list...)
 		}
 	}
-	return false
+	return out
 }
 
 func (v *logosChainValue) owned() bool {
@@ -399,6 +473,21 @@ func (check *Checker) logosChainCapture(escaped map[Object]bool, lhs, rhs []synt
 	}
 }
 
+func logosChainSelector(fun syntax.Expr) *syntax.SelectorExpr {
+	fun = syntax.Unparen(fun)
+	if ix, ok := fun.(*syntax.IndexExpr); ok {
+		fun = syntax.Unparen(ix.X)
+	}
+	switch f := fun.(type) {
+	case *syntax.SelectorExpr:
+		return f
+	case *syntax.OptSelectExpr:
+		return (*syntax.SelectorExpr)(f)
+	default:
+		return nil
+	}
+}
+
 func (check *Checker) logosChainCallCapture(escaped map[Object]bool, call *syntax.CallExpr) {
 	if check.logosChainConversion(call) {
 		return
@@ -408,7 +497,7 @@ func (check *Checker) logosChainCallCapture(escaped map[Object]bool, call *synta
 			return
 		}
 	}
-	if sel := logosCallSelector(call.Fun); sel != nil && check.logosChainPassesReceiver(sel) {
+	if sel := logosChainSelector(call.Fun); sel != nil && check.logosChainPassesReceiver(sel) {
 		check.logosChainPublishRoot(escaped, sel.X)
 	}
 	for _, arg := range call.ArgList {
@@ -448,6 +537,20 @@ func (check *Checker) logosChainPublishRoot(escaped map[Object]bool, e syntax.Ex
 	}
 }
 
+func (check *Checker) logosChainNameRoot(e syntax.Expr) Object {
+	for e != nil {
+		switch x := syntax.Unparen(e).(type) {
+		case *syntax.Name:
+			return check.Info.Uses[x]
+		case *syntax.CompositeLit:
+			return nil
+		default:
+			e = check.logosChainStorageOf(x)
+		}
+	}
+	return nil
+}
+
 func (check *Checker) logosChainStorageOf(e syntax.Expr) syntax.Expr {
 	switch x := e.(type) {
 	case *syntax.SelectorExpr:
@@ -485,16 +588,35 @@ func (check *Checker) logosChainPublishElems(escaped map[Object]bool, lit *synta
 }
 
 func (check *Checker) logosChainBindings(body syntax.Node) *logosChainScan {
+	return check.logosChainScanBody(body, nil, nil)
+}
+
+func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, active map[syntax.Node]bool) *logosChainScan {
 	s := &logosChainScan{
 		assigned: make(map[Object][]syntax.Expr),
 		stored:   make(map[Object][]logosChainStore),
-		ranged:   make(map[Object][]syntax.Expr),
+		ranged:   make(map[Object][]logosChainUse),
 		defined:  make(map[Object]bool),
 		escaped:  make(map[Object]bool),
 	}
 	if body == nil {
 		return s
 	}
+	if sig != nil {
+		if sig.Recv() != nil {
+			s.defined[sig.Recv()] = true
+		}
+		for i := range sig.Params().Len() {
+			s.defined[sig.Params().At(i)] = true
+		}
+	}
+	s.calls = make(map[*syntax.CallExpr][]syntax.Expr)
+	if active == nil {
+		active = make(map[syntax.Node]bool)
+	}
+	s.active = active
+	active[body] = true
+	defer delete(active, body)
 	var visit func(syntax.Node, bool) bool
 	visit = func(n syntax.Node, nested bool) bool {
 		switch n.(type) {
@@ -509,11 +631,26 @@ func (check *Checker) logosChainBindings(body syntax.Node) *logosChainScan {
 		return true
 	}
 	syntax.Inspect(body, func(n syntax.Node) bool { return visit(n, false) })
+	if len(s.links) != 0 {
+		stored := s.stored
+		s.stored = make(map[Object][]logosChainStore)
+		seen := make(map[int]bool)
+		for obj, stores := range stored {
+			for _, st := range stores {
+				s.forwardStores(obj, st, seen)
+			}
+		}
+	}
+	for obj := range s.escaped {
+		s.escaped[s.find(obj)] = true
+	}
 	return s
 }
 
 func (check *Checker) logosChainBind(s *logosChainScan, n syntax.Node, nested bool) {
 	switch n := n.(type) {
+	case *syntax.SwitchStmt:
+		check.logosChainBindSwitch(s, n)
 	case *syntax.AssignStmt:
 		check.logosChainAssign(s, n, nested)
 	case *syntax.VarDecl:
@@ -529,14 +666,15 @@ func (check *Checker) logosChainBind(s *logosChainScan, n syntax.Node, nested bo
 		}
 	case *syntax.RangeClause:
 		ranged := check.logosChainIndexable(n.X)
-		for _, le := range syntax.UnpackListExpr(n.Lhs) {
+		lhs := syntax.UnpackListExpr(n.Lhs)
+		for i, le := range lhs {
 			name, ok := syntax.Unparen(le).(*syntax.Name)
 			if !ranged || !ok {
 				check.logosChainBindTarget(s, le, nil)
 				continue
 			}
 			if obj := check.logosChainDefine(s, name); obj != nil {
-				s.ranged[obj] = append(s.ranged[obj], n.X)
+				s.ranged[obj] = append(s.ranged[obj], logosChainUse{expr: n.X, slot: check.logosChainRangeSlot(n.X, i, len(lhs))})
 			}
 		}
 	case *syntax.Operation:
@@ -549,6 +687,7 @@ func (check *Checker) logosChainBind(s *logosChainScan, n syntax.Node, nested bo
 			}
 		}
 	case *syntax.CallExpr:
+		check.logosChainCallEffects(s, n)
 		if nested {
 			check.logosChainCallCapture(s.escaped, n)
 		}
@@ -596,16 +735,90 @@ func (check *Checker) logosChainBindTarget(s *logosChainScan, lhs, rhs syntax.Ex
 	if LogosReferenceFree(check.Info.TypeOf(lhs)) {
 		return
 	}
-	if root, path := check.logosChainOwnPath(lhs); root != nil {
+	root, path, extra, ok := check.logosChainStoreTarget(lhs)
+	if ok {
+		check.logosChainLinkValue(s, root, path, rhs)
+	}
+	if ix, ok := syntax.Unparen(lhs).(*syntax.IndexExpr); ok {
+		if _, slice := check.logosUnderlying(ix.X).(*Slice); slice {
+			if check.logosChainStoreElements(s, ix.X, logosChainStore{rhs: rhs}) {
+				return
+			}
+		}
+	}
+	if ok && root != nil && (s.tracks(root) || len(path) != 0) {
 		s.stored[root] = append(s.stored[root], logosChainStore{path: path, rhs: rhs})
+		s.stored[root] = append(s.stored[root], extra...)
 		return
 	}
-	s.shared = append(s.shared, rhs)
+	if rhs != nil {
+		check.logosChainPublish(s.escaped, rhs)
+	}
+	if obj := check.logosChainNameRoot(lhs); obj != nil && s.defined[obj] {
+		s.escaped[obj] = true
+	}
 }
 
 func (check *Checker) logosChainBindName(s *logosChainScan, name *syntax.Name, entry syntax.Expr) {
 	if obj := check.logosChainDefine(s, name); obj != nil {
 		s.assigned[obj] = append(s.assigned[obj], entry)
+		check.logosChainLinkValue(s, obj, nil, entry)
+	}
+}
+
+func (check *Checker) logosChainLinkValue(s *logosChainScan, dst Object, prefix []int, expr syntax.Expr) {
+	if expr == nil {
+		return
+	}
+	base := syntax.Unparen(expr)
+	if op, ok := base.(*syntax.Operation); ok && op.Y == nil && op.Op == syntax.And {
+		base = syntax.Unparen(op.X)
+	}
+	if lit, ok := base.(*syntax.CompositeLit); ok {
+		check.logosChainLinkLiteral(s, dst, prefix, lit)
+		return
+	}
+	if !logosChainSharesStorage(check.Info.TypeOf(expr)) {
+		return
+	}
+	for _, src := range check.logosChainSources(s, expr) {
+		root, path, _, ok := check.logosChainStoreTarget(src)
+		if !ok {
+			continue
+		}
+		if len(prefix) == 0 && len(path) == 0 {
+			s.unite(dst, root)
+		} else {
+			s.links = append(s.links, logosChainLink{alias: dst, aliasPath: prefix, root: root, path: path})
+		}
+	}
+}
+
+func (check *Checker) logosChainLinkLiteral(s *logosChainScan, dst Object, prefix []int, lit *syntax.CompositeLit) {
+	t := check.logosUnderlying(lit)
+	if ptr, ok := t.(*Pointer); ok {
+		t = ptr.Elem().Underlying()
+	}
+	st, _ := t.(*Struct)
+	_, isMap := t.(*Map)
+	link := func(slot int, value syntax.Expr) {
+		check.logosChainLinkValue(s, dst, append(slices.Clone(prefix), slot), value)
+	}
+	for i, el := range lit.ElemList {
+		slot := logosChainElem
+		if st != nil {
+			slot = i
+		}
+		if kv, ok := el.(*syntax.KeyValueExpr); ok {
+			if key, ok := kv.Key.(*syntax.Name); ok && st != nil {
+				slot = logosChainFieldIndex(st, key.Value)
+			}
+			if isMap {
+				link(logosChainKey, kv.Key)
+			}
+			el = kv.Value
+		}
+		link(slot, el)
 	}
 }
 
@@ -630,92 +843,676 @@ func (check *Checker) logosChainIndexable(x syntax.Expr) bool {
 	return false
 }
 
-// logosChainOwnPath returns the local and field path of a store that writes
-// only that local's own storage, or nil if the store crosses a reference.
-func (check *Checker) logosChainOwnPath(e syntax.Expr) (Object, []int) {
-	var path []int
-	for {
-		switch x := syntax.Unparen(e).(type) {
-		case *syntax.Name:
-			return check.Info.Uses[x], path
-		case *syntax.SelectorExpr:
-			sel := check.Info.Selections[x]
-			if sel == nil || sel.Kind() != FieldVal || sel.Indirect() {
-				return nil, nil
-			}
-			path = slices.Concat(sel.Index(), path)
-			e = x.X
-		default:
-			return nil, nil
+func (check *Checker) logosChainRangeSlot(x syntax.Expr, index, _ int) int {
+	if _, ok := check.logosUnderlying(x).(*Map); ok && index == 0 {
+		return logosChainKey
+	}
+	return logosChainElem
+}
+
+func logosChainSharesStorage(t Type) bool {
+	if t == nil {
+		return false
+	}
+	switch Unalias(t).Underlying().(type) {
+	case *Slice, *Map, *Pointer, *Chan:
+		return true
+	}
+	return false
+}
+
+func (check *Checker) logosChainBindSwitch(s *logosChainScan, n *syntax.SwitchStmt) {
+	guard, ok := n.Tag.(*syntax.TypeSwitchGuard)
+	if !ok || guard.Lhs == nil || check.Info == nil {
+		return
+	}
+	for _, clause := range n.Body {
+		obj := check.Info.Implicits[clause]
+		if obj == nil {
+			continue
 		}
+		s.assigned[obj] = append(s.assigned[obj], guard.X)
+		s.defined[obj] = true
 	}
 }
 
-type logosChainProducedFlow struct {
-	check  *Checker
-	scan   *logosChainScan
-	leaked bool
-	memo   map[Object]*logosChainValue
-}
-
-func (f *logosChainProducedFlow) made(e syntax.Expr) *logosChainValue {
+func (check *Checker) logosChainSources(s *logosChainScan, e syntax.Expr) []syntax.Expr {
 	if e == nil {
 		return nil
 	}
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.SliceExpr:
+		return check.logosChainSources(s, x.X)
+	case *syntax.CallExpr:
+		if check.logosChainConversion(x) {
+			return check.logosChainSources(s, x.ArgList[0])
+		}
+		return check.logosChainCallEffects(s, x)
+	}
+	return []syntax.Expr{e}
+}
+
+func (check *Checker) logosChainCallEffects(s *logosChainScan, call *syntax.CallExpr) []syntax.Expr {
+	if src, ok := s.calls[call]; ok {
+		return src
+	}
+	s.calls[call] = nil
+	if check.logosChainConversion(call) {
+		return nil
+	}
+	fun := syntax.Unparen(call.Fun)
+	if name, ok := fun.(*syntax.Name); ok {
+		if _, ok := check.Info.Uses[name].(*Builtin); ok {
+			check.logosChainBindCopy(s, call)
+			return nil
+		}
+		if values := s.assigned[check.Info.Uses[name]]; len(values) == 1 && values[0] != nil {
+			fun = syntax.Unparen(values[0])
+		}
+	}
+	var effect *logosChainEffect
+	for i, arg := range call.ArgList {
+		if !logosChainSharesStorage(check.Info.TypeOf(arg)) {
+			continue
+		}
+		for _, src := range check.logosChainSources(s, arg) {
+			root, path, _, ok := check.logosChainStoreTarget(src)
+			if !ok || !s.tracks(root) {
+				continue
+			}
+			if effect == nil {
+				effect = check.logosChainEffectOf(s, fun, call)
+			}
+			if effect.record(s, logosChainLink{root: root, path: path}, i) {
+				s.calls[call] = append(s.calls[call], src)
+			}
+		}
+	}
+	return s.calls[call]
+}
+
+type logosChainEffect struct {
+	check *Checker
+	scan  *logosChainScan
+	sig   *Signature
+	call  *syntax.CallExpr
+}
+
+func (check *Checker) logosChainEffectOf(s *logosChainScan, fun syntax.Expr, call *syntax.CallExpr) *logosChainEffect {
+	e := &logosChainEffect{check: check, call: call}
+	var body *syntax.BlockStmt
+	if fn := check.logosChainFuncObj(fun); fn != nil {
+		fn = fn.Origin()
+		e.sig, _ = fn.Type().(*Signature)
+		body = check.logosChainMethodBody(fn)
+	} else if lit, ok := fun.(*syntax.FuncLit); ok {
+		e.sig, _ = check.Info.TypeOf(lit).(*Signature)
+		body = lit.Body
+	}
+	if e.sig == nil || body == nil || s.active[body] {
+		return e
+	}
+	params := e.sig.Params().Len()
+	if params == len(call.ArgList) || (e.sig.Variadic() && len(call.ArgList) >= params-1) {
+		e.scan = check.logosChainScanBody(body, e.sig, s.active)
+	}
+	return e
+}
+
+func (e *logosChainEffect) record(s *logosChainScan, dst logosChainLink, i int) bool {
+	stores, aliases := e.parameter(i)
+	for _, st := range stores {
+		st.path = slices.Concat(dst.path, st.path)
+		s.stored[dst.root] = append(s.stored[dst.root], st)
+	}
+	return aliases
+}
+
+func logosChainVariadicStores(stores []logosChainStore) []logosChainStore {
+	through := stores[:0]
+	for _, st := range stores {
+		if len(st.path) == 0 {
+			return []logosChainStore{{}}
+		}
+		if len(st.path) > 1 && st.path[0] == logosChainElem {
+			st.path = st.path[1:]
+			through = append(through, st)
+		}
+	}
+	return through
+}
+
+func (e *logosChainEffect) parameter(i int) ([]logosChainStore, bool) {
+	if e.scan == nil {
+		return []logosChainStore{{}}, false
+	}
+	last := e.sig.Params().Len() - 1
+	expanded := e.sig.Variadic() && !e.call.HasDots
+	param := e.sig.Params().At(min(i, last))
+	root := e.scan.find(param)
+	if e.scan.escaped[root] {
+		return []logosChainStore{{}}, false
+	}
+	stores := e.scan.stores(param)
+	if expanded && i >= last {
+		stores = logosChainVariadicStores(stores)
+	}
+	for j, st := range stores {
+		name, ok := st.rhs.(*syntax.Name)
+		if !ok {
+			continue
+		}
+		for k := range e.call.ArgList {
+			if expanded && k >= last {
+				break
+			}
+			if e.check.Info.Uses[name] == e.sig.Params().At(k) {
+				stores[j].rhs = e.call.ArgList[k]
+				break
+			}
+		}
+	}
+	for _, result := range e.scan.returns {
+		for _, src := range e.check.logosChainSources(e.scan, result) {
+			obj, _, _, ok := e.check.logosChainStoreTarget(src)
+			if ok && e.scan.find(obj) == root {
+				return stores, true
+			}
+		}
+	}
+	return stores, slices.ContainsFunc(logosChainNamedResults(e.sig), func(result *Var) bool {
+		return e.scan.find(result) == root
+	})
+}
+
+func (check *Checker) logosChainBindCopy(s *logosChainScan, call *syntax.CallExpr) {
+	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+	if !ok || len(call.ArgList) < 2 {
+		return
+	}
+	b, ok := check.Info.Uses[name].(*Builtin)
+	if !ok || b.Name() != "copy" {
+		return
+	}
+	dst, src := call.ArgList[0], call.ArgList[1]
+	if slice, ok := check.logosUnderlying(dst).(*Slice); ok && logosReferenceFree(slice.Elem()) {
+		return
+	}
+	if !check.logosChainStoreElements(s, dst, logosChainStore{rhs: src, fromElem: true}) {
+		check.logosChainPublish(s.escaped, src)
+	}
+}
+
+func (check *Checker) logosChainStoreElements(s *logosChainScan, dst syntax.Expr, st logosChainStore) bool {
+	targets := check.logosChainSources(s, dst)
+	tracked := len(targets) != 0
+	for _, target := range targets {
+		root, path, _, ok := check.logosChainStoreTarget(target)
+		if !ok || !s.tracks(root) {
+			tracked = false
+			continue
+		}
+		st.path = append(path, logosChainElem)
+		s.stored[root] = append(s.stored[root], st)
+	}
+	return tracked
+}
+
+func (check *Checker) logosChainStoreTarget(e syntax.Expr) (Object, []int, []logosChainStore, bool) {
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.Name:
+		obj := check.Info.Uses[x]
+		return obj, nil, nil, obj != nil
+	case *syntax.SelectorExpr:
+		sel := check.Info.Selections[x]
+		if sel == nil || sel.Kind() != FieldVal {
+			return nil, nil, nil, false
+		}
+		obj, path, extra, ok := check.logosChainStoreTarget(x.X)
+		if !ok {
+			return nil, nil, nil, false
+		}
+		return obj, append(path, sel.Index()...), extra, true
+	case *syntax.IndexExpr:
+		obj, path, extra, ok := check.logosChainStoreTarget(x.X)
+		if !ok {
+			return nil, nil, nil, false
+		}
+		if _, isMap := check.logosUnderlying(x.X).(*Map); isMap {
+			extra = append(extra, logosChainStore{path: append(slices.Clone(path), logosChainKey), rhs: x.Index})
+		}
+		return obj, append(path, logosChainElem), extra, true
+	case *syntax.SliceExpr:
+		return check.logosChainStoreTarget(x.X)
+	case *syntax.Operation:
+		if x.Y == nil && (x.Op == syntax.Mul || x.Op == syntax.And) {
+			return check.logosChainStoreTarget(x.X)
+		}
+	case *syntax.CallExpr:
+		if check.logosChainConversion(x) && len(x.ArgList) == 1 {
+			return check.logosChainStoreTarget(x.ArgList[0])
+		}
+	}
+	return nil, nil, nil, false
+}
+
+type logosChainFlow struct {
+	check        *Checker
+	scan         *logosChainScan
+	memo         map[Object]*logosChainValue
+	recv         logosWritePath
+	param        Object
+	produced     *logosChainValue
+	bound        map[Object]*logosChainValue
+	outer        func(Object) *logosChainValue
+	activeFn     map[*Func]bool
+	activeNode   map[syntax.Node]bool
+	namedResults []*Var
+}
+
+func (check *Checker) logosChainFlow(scan *logosChainScan) *logosChainFlow {
+	return &logosChainFlow{
+		check:      check,
+		scan:       scan,
+		memo:       make(map[Object]*logosChainValue),
+		bound:      make(map[Object]*logosChainValue),
+		activeFn:   make(map[*Func]bool),
+		activeNode: make(map[syntax.Node]bool),
+	}
+}
+
+func (f *logosChainFlow) value(e syntax.Expr) *logosChainValue {
+	if e == nil {
+		return nil
+	}
+	if call, ok := syntax.Unparen(e).(*syntax.CallExpr); ok {
+		return f.call(call)
+	}
+	path := f.check.logosWritePath(e)
+	if f.recv.root != nil && path.root == f.recv.root {
+		if logosWriteHits(f.recv, path) {
+			return nil
+		}
+		return logosChainFresh
+	}
 	name, ok := syntax.Unparen(e).(*syntax.Name)
 	if !ok {
-		return f.check.logosChainOperand(e, f.made)
+		return f.check.logosChainOperand(e, f.value)
 	}
-	obj := f.check.Info.Uses[name]
-	if v, known := f.memo[obj]; known {
+	if obj := f.check.Info.Uses[name]; obj == f.param && f.param != nil {
+		return f.produced
+	}
+	return f.lookup(f.check.Info.Uses[name])
+}
+
+func (f *logosChainFlow) lookup(obj Object) *logosChainValue {
+	if obj == nil {
+		return nil
+	}
+	if v, ok := f.memo[obj]; ok {
 		return v
 	}
-	if f.leaked || !f.scan.defined[obj] || f.scan.escaped[obj] {
+	if obj == f.param && f.param != nil {
+		return f.produced
+	}
+	if f.scan != nil && f.scan.escaped[f.scan.find(obj)] {
 		return nil
 	}
-	f.memo[obj] = nil
-	f.memo[obj] = f.scan.local(obj, f.made)
-	return f.memo[obj]
-}
-
-func (check *Checker) logosChainProduces(arg syntax.Expr, paramOwned *logosChainValue) *logosChainValue {
-	lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr)
-	if !ok {
-		return check.logosChainMapsDeclared(arg, paramOwned)
+	_, bound := f.bound[obj]
+	if !bound && f.scan != nil && !f.scan.defined[obj] && len(f.scan.assigned[obj]) == 0 && len(f.scan.stored[obj]) != 0 {
+		return nil
 	}
-	scan := check.logosChainBindings(lam.Body)
-	var param Object
-	if len(lam.Params) > 0 {
-		param = check.Info.Defs[lam.Params[0]]
-	}
-	flow := func(leaked bool) *logosChainProducedFlow {
-		f := &logosChainProducedFlow{check: check, scan: scan, leaked: leaked, memo: make(map[Object]*logosChainValue)}
-		if param != nil {
-			f.memo[param] = paramOwned
+	if bound || (f.scan != nil && f.scan.tracks(obj)) {
+		f.memo[obj] = nil
+		v := f.scan.local(obj, f.value)
+		if bound {
+			v = logosChainMerge(f.bound[obj], v)
 		}
-		return f
+		f.memo[obj] = v
+		return v
 	}
-	f := flow(false)
-	if scan.leaks(f.made) {
-		f = flow(true)
+	if f.outer != nil {
+		return f.outer(obj)
 	}
-	if body, ok := lam.Body.(syntax.Expr); ok {
-		return f.made(body)
-	}
-	return logosChainResults(scan.returns, f.made)
-}
-
-// logosChainMapsDeclared summarizes a map stage whose function is not a
-// lambda: its result may alias the element it receives.
-func (check *Checker) logosChainMapsDeclared(fn syntax.Expr, paramOwned *logosChainValue) *logosChainValue {
-	sig, _ := check.logosUnderlying(fn).(*Signature)
-	if sig == nil || sig.Params().Len() != 1 || !check.logosChainDeclaredCallee(fn) {
-		return nil
-	}
-	if paramOwned.owned() || LogosReferenceFree(sig.Params().At(0).Type()) {
+	if logosReferenceFree(obj.Type()) {
 		return logosChainFresh
 	}
 	return nil
+}
+
+func (f *logosChainFlow) child(scan *logosChainScan, bound map[Object]*logosChainValue, named []*Var) *logosChainFlow {
+	return &logosChainFlow{
+		check:        f.check,
+		scan:         scan,
+		memo:         make(map[Object]*logosChainValue),
+		recv:         f.recv,
+		bound:        bound,
+		outer:        f.lookup,
+		activeFn:     f.activeFn,
+		activeNode:   f.activeNode,
+		namedResults: named,
+	}
+}
+
+func (check *Checker) logosChainProduces(arg syntax.Expr, paramOwned *logosChainValue) *logosChainValue {
+	switch arg := syntax.Unparen(arg).(type) {
+	case *syntax.LambdaExpr:
+		return check.logosChainLambdaProduces(arg, paramOwned)
+	case *syntax.FuncLit:
+		return check.logosChainFuncLitProduces(arg, paramOwned)
+	default:
+		return check.logosChainDeclaredProduces(arg, paramOwned)
+	}
+}
+
+func (check *Checker) logosChainLambdaProduces(lam *syntax.LambdaExpr, paramOwned *logosChainValue) *logosChainValue {
+	scan := check.logosChainBindings(lam.Body)
+	flow := check.logosChainFlow(scan)
+	if len(lam.Params) > 0 {
+		if p := check.Info.Defs[lam.Params[0]]; p != nil {
+			flow.bound[p] = paramOwned
+		}
+	}
+	if body, ok := lam.Body.(syntax.Expr); ok {
+		return flow.value(body)
+	}
+	return flow.returns(scan.returns)
+}
+
+func (check *Checker) logosChainFuncLitProduces(lit *syntax.FuncLit, paramOwned *logosChainValue) *logosChainValue {
+	sig, _ := check.Info.TypeOf(lit).(*Signature)
+	if sig == nil || sig.Params() == nil || sig.Params().Len() != 1 || lit.Body == nil {
+		return nil
+	}
+	scan := check.logosChainBindings(lit.Body)
+	flow := check.logosChainFlow(scan)
+	flow.bound[sig.Params().At(0)] = paramOwned
+	flow.namedResults = logosChainNamedResults(sig)
+	return flow.returns(scan.returns)
+}
+
+func (check *Checker) logosChainDeclaredProduces(fn syntax.Expr, paramOwned *logosChainValue) *logosChainValue {
+	obj := check.logosChainFuncObj(fn)
+	if obj == nil {
+		return nil
+	}
+	obj = obj.Origin()
+	sig, _ := obj.Type().(*Signature)
+	body := check.logosChainMethodBody(obj)
+	if sig == nil || sig.Params() == nil || sig.Params().Len() != 1 || body == nil {
+		return nil
+	}
+	scan := check.logosChainBindings(body)
+	flow := check.logosChainFlow(scan)
+	flow.activeFn[obj] = true
+	flow.bound[sig.Params().At(0)] = paramOwned
+	flow.namedResults = logosChainNamedResults(sig)
+	return flow.returns(scan.returns)
+}
+
+func logosChainNamedResults(sig *Signature) []*Var {
+	if sig == nil || sig.Results() == nil {
+		return nil
+	}
+	var named []*Var
+	for i := range sig.Results().Len() {
+		r := sig.Results().At(i)
+		if r.Name() != "" && r.Name() != "_" {
+			named = append(named, r)
+		}
+	}
+	return named
+}
+
+func (f *logosChainFlow) returns(exprs []syntax.Expr) *logosChainValue {
+	if len(exprs) == 0 {
+		return f.namedResult()
+	}
+	v := logosChainFresh
+	for _, expr := range exprs {
+		if expr == nil {
+			v = logosChainMerge(v, f.namedResult())
+		} else {
+			v = logosChainMerge(v, f.value(expr))
+		}
+		if v == nil {
+			return nil
+		}
+	}
+	return v
+}
+
+func (f *logosChainFlow) namedResult() *logosChainValue {
+	if len(f.namedResults) == 0 {
+		return nil
+	}
+	v := logosChainFresh
+	for _, r := range f.namedResults {
+		v = logosChainMerge(v, f.lookup(r))
+	}
+	return v
+}
+
+func (check *Checker) logosChainFuncObj(fn syntax.Expr) *Func {
+	fn = syntax.Unparen(fn)
+	if ix, ok := fn.(*syntax.IndexExpr); ok {
+		fn = syntax.Unparen(ix.X)
+	}
+	if sel, ok := fn.(*syntax.SelectorExpr); ok && check.logosQualified(sel) {
+		fn = sel.Sel
+	}
+	name, ok := fn.(*syntax.Name)
+	if !ok {
+		return nil
+	}
+	obj, _ := check.Info.Uses[name].(*Func)
+	return obj
+}
+
+func (f *logosChainFlow) call(call *syntax.CallExpr) *logosChainValue {
+	if f.check.logosChainConversion(call) {
+		return f.value(call.ArgList[0])
+	}
+	if LogosReferenceFree(f.check.Info.TypeOf(call)) {
+		return logosChainFresh
+	}
+	if name, ok := syntax.Unparen(call.Fun).(*syntax.Name); ok {
+		if b, ok := f.check.Info.Uses[name].(*Builtin); ok {
+			return f.builtin(b.Name(), call)
+		}
+	}
+	return f.callee(call)
+}
+
+func (f *logosChainFlow) builtin(name string, call *syntax.CallExpr) *logosChainValue {
+	switch name {
+	case "make":
+		return logosChainFresh
+	case "new":
+		if len(call.ArgList) == 1 && !f.check.logosChainIsType(call.ArgList[0]) {
+			return f.value(call.ArgList[0])
+		}
+		return logosChainFresh
+	case "append":
+		for _, arg := range call.ArgList {
+			if !f.check.logosChainRef(arg, f.value).owned() {
+				return nil
+			}
+		}
+		return logosChainFresh
+	default:
+		return nil
+	}
+}
+
+func (check *Checker) logosChainIsType(e syntax.Expr) bool {
+	if check.Info != nil && check.Info.Types[e].IsType() {
+		return true
+	}
+	return e.GetTypeInfo().IsType()
+}
+
+type logosChainArgs struct {
+	list   []syntax.Expr
+	spread bool
+}
+
+func (f *logosChainFlow) callee(call *syntax.CallExpr) *logosChainValue {
+	fun := syntax.Unparen(call.Fun)
+	if ix, ok := fun.(*syntax.IndexExpr); ok {
+		fun = syntax.Unparen(ix.X)
+	}
+	args := logosChainArgs{call.ArgList, call.HasDots}
+	switch fun := fun.(type) {
+	case *syntax.FuncLit:
+		return f.funcLit(fun, nil, args)
+	case *syntax.LambdaExpr:
+		return f.lambda(fun, call.ArgList)
+	case *syntax.Name:
+		return f.namedCallee(fun, args)
+	case *syntax.SelectorExpr:
+		return f.selectedCallee(fun, args)
+	case *syntax.OptSelectExpr:
+		return f.selectedCallee((*syntax.SelectorExpr)(fun), args)
+	default:
+		return nil
+	}
+}
+
+func (f *logosChainFlow) namedCallee(name *syntax.Name, args logosChainArgs) *logosChainValue {
+	switch obj := f.check.Info.Uses[name].(type) {
+	case *Func:
+		return f.declared(obj, nil, args)
+	case *Var:
+		return f.localFunc(obj, args)
+	default:
+		return nil
+	}
+}
+
+func (f *logosChainFlow) selectedCallee(sel *syntax.SelectorExpr, args logosChainArgs) *logosChainValue {
+	if f.check.logosQualified(sel) {
+		fn, _ := f.check.Info.Uses[sel.Sel].(*Func)
+		return f.declared(fn, nil, args)
+	}
+	selection := f.check.Info.Selections[sel]
+	if selection == nil {
+		return nil
+	}
+	fn, _ := selection.Obj().(*Func)
+	if fn == nil {
+		return nil
+	}
+	recv := sel.X
+	if selection.Kind() == MethodExpr {
+		if len(args.list) == 0 {
+			return nil
+		}
+		recv = args.list[0]
+		args.list = args.list[1:]
+	}
+	return f.declared(fn, f.value(recv), args)
+}
+
+func (f *logosChainFlow) localFunc(v *Var, args logosChainArgs) *logosChainValue {
+	if f.scan == nil || f.scan.escaped[v] || len(f.scan.assigned[v]) != 1 {
+		return nil
+	}
+	switch lit := syntax.Unparen(f.scan.assigned[v][0]).(type) {
+	case *syntax.FuncLit:
+		return f.funcLit(lit, nil, args)
+	case *syntax.LambdaExpr:
+		return f.lambda(lit, args.list)
+	default:
+		return nil
+	}
+}
+
+func (f *logosChainFlow) declared(fn *Func, recv *logosChainValue, args logosChainArgs) *logosChainValue {
+	if fn == nil {
+		return nil
+	}
+	fn = fn.Origin()
+	if f.activeFn[fn] {
+		return nil
+	}
+	sig, _ := fn.Type().(*Signature)
+	body := f.check.logosChainMethodBody(fn)
+	if sig == nil || body == nil {
+		return nil
+	}
+	f.activeFn[fn] = true
+	defer delete(f.activeFn, fn)
+	return f.signature(body, sig, recv, args)
+}
+
+func (f *logosChainFlow) funcLit(lit *syntax.FuncLit, recv *logosChainValue, args logosChainArgs) *logosChainValue {
+	if lit == nil || lit.Body == nil || f.activeNode[lit] {
+		return nil
+	}
+	sig, _ := f.check.Info.TypeOf(lit).(*Signature)
+	if sig == nil {
+		return nil
+	}
+	f.activeNode[lit] = true
+	defer delete(f.activeNode, lit)
+	return f.signature(lit.Body, sig, recv, args)
+}
+
+func (f *logosChainFlow) lambda(lam *syntax.LambdaExpr, args []syntax.Expr) *logosChainValue {
+	if lam == nil || f.activeNode[lam] {
+		return nil
+	}
+	f.activeNode[lam] = true
+	defer delete(f.activeNode, lam)
+	scan := f.check.logosChainBindings(lam.Body)
+	bound := make(map[Object]*logosChainValue)
+	for i, p := range lam.Params {
+		obj := f.check.Info.Defs[p]
+		if obj == nil {
+			continue
+		}
+		bound[obj] = f.arg(args, i)
+	}
+	child := f.child(scan, bound, nil)
+	if body, ok := lam.Body.(syntax.Expr); ok {
+		return child.value(body)
+	}
+	return child.returns(scan.returns)
+}
+
+func (f *logosChainFlow) signature(body syntax.Node, sig *Signature, recv *logosChainValue, args logosChainArgs) *logosChainValue {
+	scan := f.check.logosChainBindings(body)
+	bound := make(map[Object]*logosChainValue)
+	if sig.Recv() != nil {
+		bound[sig.Recv()] = recv
+	}
+	if ps := sig.Params(); ps != nil {
+		for i := range ps.Len() {
+			p := ps.At(i)
+			if logosReferenceFree(p.Type()) {
+				bound[p] = logosChainFresh
+				continue
+			}
+			if sig.Variadic() && i == ps.Len()-1 && !args.spread && i < len(args.list) {
+				bound[p] = logosChainAt(logosChainElemPath, logosChainResults(args.list[i:], f.value))
+			} else {
+				bound[p] = f.arg(args.list, i)
+			}
+		}
+	}
+	child := f.child(scan, bound, logosChainNamedResults(sig))
+	if expr, ok := body.(syntax.Expr); ok {
+		return child.value(expr)
+	}
+	return child.returns(scan.returns)
+}
+
+func (f *logosChainFlow) arg(args []syntax.Expr, i int) *logosChainValue {
+	if i >= len(args) {
+		return nil
+	}
+	return f.value(args[i])
 }
 
 func logosChainResults(results []syntax.Expr, made func(syntax.Expr) *logosChainValue) *logosChainValue {
@@ -762,9 +1559,9 @@ func (check *Checker) logosChainRef(e syntax.Expr, value func(syntax.Expr) *logo
 	return value(e)
 }
 
-// logosChainCallValue owns a call result only when the call allocates, the
-// result holds no references, or every reference the result could alias is
-// owned: the callee's storage, a reference receiver and each argument.
+// logosChainCallValue: a call result is fresh only for a reference-free
+// type, `make`, `new(T)`, or `new(expr)` carrying the expression's provenance.
+// Other calls are borrowed on this path; the flow proves callee bodies.
 func (check *Checker) logosChainCallValue(call *syntax.CallExpr, value func(syntax.Expr) *logosChainValue) *logosChainValue {
 	if check.logosChainConversion(call) {
 		return value(call.ArgList[0])
@@ -772,58 +1569,25 @@ func (check *Checker) logosChainCallValue(call *syntax.CallExpr, value func(synt
 	if LogosReferenceFree(check.Info.TypeOf(call)) {
 		return logosChainFresh
 	}
-	if name, ok := syntax.Unparen(call.Fun).(*syntax.Name); ok {
-		if b, ok := check.Info.Uses[name].(*Builtin); ok && b.Name() != "append" {
-			if b.Name() == "new" || b.Name() == "make" {
-				return logosChainFresh
-			}
-			return nil
-		}
-	}
-	if !check.logosChainCalleeOwned(call.Fun, value) {
+	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+	if !ok {
 		return nil
 	}
-	for _, arg := range call.ArgList {
-		if !check.logosChainRef(arg, value).owned() {
-			return nil
-		}
-	}
-	return logosChainFresh
-}
-
-func (check *Checker) logosChainCalleeOwned(fun syntax.Expr, value func(syntax.Expr) *logosChainValue) bool {
-	sel := logosCallSelector(fun)
-	selection := check.Info.Selections[sel]
-	switch {
-	case selection == nil && check.logosChainDeclaredCallee(fun):
-		return true
-	case selection == nil, selection.Kind() == FieldVal:
-		return check.logosChainRef(fun, value).owned()
-	case selection.Kind() == MethodVal && check.logosChainPassesReceiver(sel):
-		return check.logosChainRef(sel.X, value).owned()
-	}
-	return true
-}
-
-// logosChainDeclaredCallee reports whether fun names a declared function or
-// builtin, which carries no storage of its own.
-func (check *Checker) logosChainDeclaredCallee(fun syntax.Expr) bool {
-	fun = syntax.Unparen(fun)
-	if ix, ok := fun.(*syntax.IndexExpr); ok {
-		fun = syntax.Unparen(ix.X)
-	}
-	if sel, ok := fun.(*syntax.SelectorExpr); ok && check.logosQualified(sel) {
-		fun = sel.Sel
-	}
-	name, ok := fun.(*syntax.Name)
+	b, ok := check.Info.Uses[name].(*Builtin)
 	if !ok {
-		return false
+		return nil
 	}
-	switch check.Info.Uses[name].(type) {
-	case *Func, *Builtin:
-		return true
+	switch b.Name() {
+	case "make":
+		return logosChainFresh
+	case "new":
+		if len(call.ArgList) == 1 && !check.logosChainIsType(call.ArgList[0]) {
+			return value(call.ArgList[0])
+		}
+		return logosChainFresh
+	default:
+		return nil
 	}
-	return false
 }
 
 func (check *Checker) logosChainLiteral(lit *syntax.CompositeLit, value func(syntax.Expr) *logosChainValue) *logosChainValue {
@@ -875,18 +1639,41 @@ func (check *Checker) logosChainLiteral(lit *syntax.CompositeLit, value func(syn
 // logosChainElems summarizes a slice, array or map literal: its new backing
 // store is owned, while its elements and map keys keep their own ownership.
 func (check *Checker) logosChainElems(lit *syntax.CompositeLit, t Type, value func(syntax.Expr) *logosChainValue) *logosChainValue {
-	_, keyed := t.(*Map)
+	_, isMap := t.(*Map)
 	elem := logosChainFresh
+	key := logosChainFresh
 	for _, el := range lit.ElemList {
+		if sp, ok := el.(*syntax.SpreadExpr); ok {
+			src := value(sp.X)
+			elem = logosChainMerge(elem, src.project(logosChainElemPath))
+			if isMap {
+				key = logosChainMerge(key, src.project([]int{logosChainKey}))
+			}
+			continue
+		}
 		if kv, ok := el.(*syntax.KeyValueExpr); ok {
-			if keyed {
-				elem = logosChainMerge(elem, check.logosChainRef(kv.Key, value))
+			if isMap {
+				key = logosChainMerge(key, check.logosChainRef(kv.Key, value))
 			}
 			el = kv.Value
 		}
 		elem = logosChainMerge(elem, check.logosChainRef(el, value))
 	}
-	return logosChainAt(logosChainElemPath, elem)
+	if !isMap {
+		return logosChainAt(logosChainElemPath, elem)
+	}
+	return logosChainPut(logosChainPut(logosChainFresh, logosChainKey, key), logosChainElem, elem)
+}
+
+func logosChainPut(v *logosChainValue, slot int, field *logosChainValue) *logosChainValue {
+	if field.owned() {
+		return v
+	}
+	if v == logosChainFresh {
+		v = &logosChainValue{fields: make(map[int]*logosChainValue)}
+	}
+	v.fields[slot] = field
+	return v
 }
 
 func logosChainFieldIndex(st *Struct, name string) int {
@@ -928,6 +1715,7 @@ func (check *Checker) logosChainSlice(rx *operand, method string) (*Slice, bool)
 func (check *Checker) logosChainMethod(x *operand, call *syntax.CallExpr, sel *syntax.SelectorExpr, elem Type) {
 	method := sel.Sel.Value
 	roots := check.logosChainRoots(sel.X)
+	roots.src = sel.X
 	fail := func() {
 		x.mode_ = invalid
 		x.expr = call
@@ -1181,7 +1969,7 @@ func (check *Checker) logosChainLambda(lam *syntax.LambdaExpr, elem Type, kind l
 	saved := check.environment
 	check.environment = environment{decl: check.decl, scope: scope, version: check.version, iota: check.iota, sig: check.sig}
 	defer func() { check.environment = saved }()
-	defer check.logosChainNoMutate(roots, lam.Body)
+	check.needsCleanup(&logosChainMutateDeferred{check: check, src: roots.src, param: p, body: lam.Body})
 	if block, ok := lam.Body.(*syntax.BlockStmt); ok {
 		u, isTry, ok := check.logosChainBlock(lam, scope, elem, kind, block)
 		check.usage(scope)
@@ -1392,7 +2180,9 @@ func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots logosC
 	if check.logosChainConversion(call) {
 		return
 	}
-	check.logosChainMethodsCalled(call.Fun, call, roots, make(map[Object]bool))
+	check.logosChainMethodsCalled(call.Fun, roots.scan.assigned, make(map[Object]bool), func(sel *syntax.SelectorExpr) {
+		check.logosChainMethodReceiver(sel, call, roots)
+	})
 	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
 	if !ok || len(call.ArgList) == 0 {
 		return
@@ -1404,7 +2194,7 @@ func (check *Checker) logosChainMutatingCall(call *syntax.CallExpr, roots logosC
 	}
 }
 
-func (check *Checker) logosChainMethodsCalled(fun syntax.Expr, call *syntax.CallExpr, roots logosChainProtection, seen map[Object]bool) {
+func (check *Checker) logosChainMethodsCalled(fun syntax.Expr, assigned map[Object][]syntax.Expr, seen map[Object]bool, visit func(*syntax.SelectorExpr)) {
 	if fun == nil {
 		return
 	}
@@ -1415,16 +2205,16 @@ func (check *Checker) logosChainMethodsCalled(fun syntax.Expr, call *syntax.Call
 			return
 		}
 		seen[obj] = true
-		for _, rhs := range roots.scan.assigned[obj] {
-			check.logosChainMethodsCalled(rhs, call, roots, seen)
+		for _, rhs := range assigned[obj] {
+			check.logosChainMethodsCalled(rhs, assigned, seen, visit)
 		}
 	case *syntax.CallExpr:
 		if check.logosChainConversion(f) {
-			check.logosChainMethodsCalled(f.ArgList[0], call, roots, seen)
+			check.logosChainMethodsCalled(f.ArgList[0], assigned, seen, visit)
 		}
 	default:
-		if sel := logosCallSelector(f); sel != nil {
-			check.logosChainMethodReceiver(sel, call, roots)
+		if sel := logosChainSelector(f); sel != nil {
+			visit(sel)
 		}
 	}
 }
@@ -1450,9 +2240,13 @@ func (check *Checker) logosChainMethodReceiver(f *syntax.SelectorExpr, call *syn
 	if v.owned() {
 		return
 	}
+	local := check.logosChainOwnReceiver(recv, selection, roots)
+	if local && LogosReferenceFree(selection.Recv()) {
+		return
+	}
 	if check.logosSamePackagePointerMethod(method) {
-		if v != nil || check.logosChainOwnReceiver(recv, selection, roots) {
-			check.needsCleanup(&logosChainOwnDeferred{check: check, fn: method, pos: call.Pos()})
+		if v != nil || local {
+			check.needsCleanup(&logosChainOwnDeferred{check: check, fn: method, pos: call.Pos(), summary: v, slots: true})
 		} else {
 			check.logosDeferChainReadonlyCheck(method, call.Pos(), method.Name())
 		}
@@ -1461,50 +2255,11 @@ func (check *Checker) logosChainMethodReceiver(f *syntax.SelectorExpr, call *syn
 	}
 }
 
-type logosChainReceiverFlow struct {
-	check  *Checker
-	roots  logosChainProtection
-	leaked bool
-	memo   map[Object]*logosChainValue
-}
-
-func (f *logosChainReceiverFlow) value(e syntax.Expr) *logosChainValue {
-	if e == nil {
-		return logosChainFresh
-	}
-	path := f.check.logosWritePath(e)
-	if path.root != nil && path.root == f.roots.receiver.root {
-		if logosWriteHits(f.roots.receiver, path) {
-			return nil
-		}
-		return logosChainFresh
-	}
-	name, ok := syntax.Unparen(e).(*syntax.Name)
-	if !ok {
-		return f.check.logosChainOperand(e, f.value)
-	}
-	if path.root == f.roots.param.root && path.root != nil {
-		return f.roots.produced
-	}
-	if v, known := f.memo[path.root]; known {
-		return v
-	}
-	if LogosReferenceFree(f.check.Info.TypeOf(name)) {
-		return logosChainFresh
-	}
-	if f.leaked {
-		return nil
-	}
-	f.memo[path.root] = logosChainFresh
-	f.memo[path.root] = f.roots.scan.local(path.root, f.value)
-	return f.memo[path.root]
-}
-
 func (check *Checker) logosChainReceiverValue(recv syntax.Expr, roots logosChainProtection, fields []int) *logosChainValue {
-	flow := &logosChainReceiverFlow{check: check, roots: roots, memo: make(map[Object]*logosChainValue)}
-	if roots.scan.leaks(flow.value) {
-		flow = &logosChainReceiverFlow{check: check, roots: roots, leaked: true, memo: make(map[Object]*logosChainValue)}
-	}
+	flow := check.logosChainFlow(roots.scan)
+	flow.recv = roots.receiver
+	flow.param = roots.param.root
+	flow.produced = roots.produced
 	return flow.value(recv).project(fields)
 }
 
@@ -1541,15 +2296,13 @@ func logosChainEmbedsOwn(t Type, index []int) bool {
 	return true
 }
 
-// logosChainOwnStorage reports whether fn, called on a receiver whose own
-// storage is a fresh copy, writes no storage reachable through that receiver's
-// references.
-func (check *Checker) logosChainOwnStorage(fn *Func, seen map[*Func]bool) bool {
+func (check *Checker) logosChainOwnStorage(fn *Func, summary *logosChainValue, slots bool, seen map[*Func]bool) bool {
 	fn = fn.Origin()
 	if seen[fn] {
 		return true
 	}
 	seen[fn] = true
+	defer delete(seen, fn)
 	if check.logosReceiverReadonly(fn) {
 		return true
 	}
@@ -1559,23 +2312,219 @@ func (check *Checker) logosChainOwnStorage(fn *Func, seen map[*Func]bool) bool {
 		return false
 	}
 	recv := sig.Recv()
-	own := true
+	scan := check.logosChainScanBody(body, sig, nil)
+	v := &logosChainRecvView{check: check, recv: recv, summary: summary, slots: slots, tainted: make(map[Object]bool), seen: seen, assigned: scan.assigned}
+	v.flow = check.logosChainFlow(scan)
+	v.flow.param = recv
+	v.propagateBorrows(scan.stores(recv))
+	ok := true
 	syntax.Inspect(body, func(n syntax.Node) bool {
-		if !own {
+		if !ok {
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.SelectorExpr:
-			if name, ok := syntax.Unparen(n.X).(*syntax.Name); ok && check.Info.Uses[name] == recv {
-				own = check.logosChainOwnSelect(n, seen)
-				return false
+		case *syntax.AssignStmt:
+			if n.Op == syntax.Def {
+				return true
 			}
-		case *syntax.Name:
-			own = check.Info.Uses[n] != recv
+			for _, lhs := range syntax.UnpackListExpr(n.Lhs) {
+				if !v.write(lhs) {
+					ok = false
+				}
+			}
+		case *syntax.CallExpr:
+			if !v.call(n) {
+				ok = false
+			}
 		}
-		return own
+		return ok
 	})
-	return own
+	return ok
+}
+
+func (v *logosChainRecvView) propagateBorrows(stores []logosChainStore) {
+	for changed := true; changed; {
+		changed = false
+		v.flow.produced = v.summary
+		clear(v.flow.memo)
+		for _, st := range stores {
+			if v.summary.project(st.path) == nil {
+				continue
+			}
+			if st.rhs == nil || v.borrows(st.rhs) || !v.flow.value(st.rhs).owned() {
+				v.summary = logosChainMerge(v.summary, logosChainAt(st.path, nil))
+				changed = true
+			}
+		}
+		for obj, sources := range v.assigned {
+			if v.tainted[obj] || (v.flow.lookup(obj).owned() && !slices.ContainsFunc(sources, v.borrows)) {
+				continue
+			}
+			v.tainted[obj] = true
+			changed = true
+		}
+	}
+}
+
+func (v *logosChainRecvView) borrows(e syntax.Expr) bool {
+	check := v.check
+	if e == nil || LogosReferenceFree(check.Info.TypeOf(e)) {
+		return false
+	}
+	if sel := logosChainSelector(e); sel != nil {
+		if selection := check.Info.Selections[sel]; selection != nil && selection.Kind() == MethodVal {
+			return v.borrows(sel.X)
+		}
+	}
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.Name:
+		obj := check.Info.Uses[x]
+		if v.tainted[obj] {
+			return true
+		}
+		return obj == v.recv && (!v.slots || !v.summary.owned())
+	case *syntax.CallExpr:
+		if check.logosChainConversion(x) && len(x.ArgList) == 1 {
+			return v.borrows(x.ArgList[0])
+		}
+	}
+	obj, path, _, ok := check.logosChainStoreTarget(e)
+	if ok && obj == v.recv {
+		return !v.summary.project(path).owned()
+	}
+	return ok && v.tainted[obj]
+}
+
+func logosChainContainer(e syntax.Expr) syntax.Expr {
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.SelectorExpr:
+		return x.X
+	case *syntax.IndexExpr:
+		return x.X
+	case *syntax.SliceExpr:
+		return x.X
+	case *syntax.Operation:
+		if x.Y == nil && x.Op == syntax.Mul {
+			return x.X
+		}
+	}
+	return nil
+}
+
+func (v *logosChainRecvView) storageOwned(e syntax.Expr) bool {
+	switch x := syntax.Unparen(e).(type) {
+	case *syntax.Name:
+		obj := v.check.Info.Uses[x]
+		if obj == v.recv {
+			return v.slots
+		}
+		if v.flow.scan.defined[obj] && logosChainSharesStorage(obj.Type()) {
+			return v.flow.lookup(obj) != nil
+		}
+		return obj != nil && !v.tainted[obj]
+	case *syntax.Operation:
+		if x.Y == nil && x.Op == syntax.Mul {
+			if name, ok := syntax.Unparen(x.X).(*syntax.Name); ok && v.check.Info.Uses[name] == v.recv {
+				return v.slots
+			}
+		}
+	}
+	obj, path, _, ok := v.check.logosChainStoreTarget(e)
+	if ok && obj == v.recv {
+		return v.summary.project(path) != nil
+	}
+	if ok && v.tainted[obj] {
+		return v.flow.value(e) != nil
+	}
+	return !v.check.logosChainMentions(e, v.recv, v.tainted)
+}
+
+func (v *logosChainRecvView) write(lhs syntax.Expr) bool {
+	if !v.check.logosChainMentions(lhs, v.recv, v.tainted) {
+		return true
+	}
+	if name, ok := syntax.Unparen(lhs).(*syntax.Name); ok {
+		obj := v.check.Info.Uses[name]
+		if obj == v.recv {
+			return true
+		}
+		return !v.tainted[obj]
+	}
+	base := logosChainContainer(lhs)
+	if base == nil {
+		return false
+	}
+	return v.storageOwned(base)
+}
+
+func (check *Checker) logosChainMentions(e syntax.Expr, recv *Var, tainted map[Object]bool) bool {
+	found := false
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		name, ok := n.(*syntax.Name)
+		if !ok || found {
+			return !found
+		}
+		obj := check.Info.Uses[name]
+		if obj == recv || tainted[obj] {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+type logosChainRecvView struct {
+	check    *Checker
+	recv     *Var
+	summary  *logosChainValue
+	slots    bool
+	tainted  map[Object]bool
+	seen     map[*Func]bool
+	assigned map[Object][]syntax.Expr
+	flow     *logosChainFlow
+}
+
+func (v *logosChainRecvView) call(call *syntax.CallExpr) bool {
+	if v.check.logosChainConversion(call) {
+		return true
+	}
+	valid := true
+	v.check.logosChainMethodsCalled(call.Fun, v.assigned, make(map[Object]bool), func(sel *syntax.SelectorExpr) {
+		selection := v.check.Info.Selections[sel]
+		if selection == nil || selection.Kind() == FieldVal {
+			return
+		}
+		recv := sel.X
+		if selection.Kind() == MethodExpr && len(call.ArgList) > 0 {
+			recv = call.ArgList[0]
+		}
+		if !v.method(selection, recv) {
+			valid = false
+		}
+	})
+	if !valid {
+		return false
+	}
+	for _, arg := range call.ArgList {
+		if v.borrows(arg) {
+			return false
+		}
+	}
+	return true
+}
+
+func (v *logosChainRecvView) method(selection *Selection, recvExpr syntax.Expr) bool {
+	method, _ := selection.Obj().(*Func)
+	if method == nil {
+		return false
+	}
+	index := selection.Index()
+	proj := v.flow.value(recvExpr).project(index[:len(index)-1])
+	if proj.owned() {
+		return true
+	}
+	slots := proj != nil || (logosChainEmbedsOwn(selection.Recv(), index[:len(index)-1]) && v.storageOwned(recvExpr))
+	return v.check.logosChainOwnStorage(method, proj, slots, v.seen)
 }
 
 func (check *Checker) logosChainMethodBody(fn *Func) *syntax.BlockStmt {
@@ -1589,43 +2538,34 @@ func (check *Checker) logosChainMethodBody(fn *Func) *syntax.BlockStmt {
 	return di.fdecl.Body
 }
 
-func (check *Checker) logosChainOwnSelect(sel *syntax.SelectorExpr, seen map[*Func]bool) bool {
-	s := check.Info.Selections[sel]
-	if s == nil {
-		return false
-	}
-	t := s.Recv()
-	if p, ok := logosChainUnder(t).(*Pointer); ok {
-		t = p.Elem()
-	}
-	index := s.Index()
-	if !logosChainEmbedsOwn(t, index[:len(index)-1]) {
-		return false
-	}
-	switch s.Kind() {
-	case FieldVal:
-		return logosReferenceFree(s.Obj().Type())
-	case MethodVal:
-		m, _ := s.Obj().(*Func)
-		if m == nil {
-			return false
-		}
-		sig, _ := m.Type().(*Signature)
-		return sig != nil && sig.Recv() != nil && (logosReferenceFree(sig.Recv().Type()) || check.logosChainOwnStorage(m, seen))
-	}
-	return false
-}
-
 type logosChainOwnDeferred struct {
-	check *Checker
-	fn    *Func
-	pos   syntax.Pos
+	check   *Checker
+	fn      *Func
+	pos     syntax.Pos
+	summary *logosChainValue
+	slots   bool
 }
 
 func (d *logosChainOwnDeferred) cleanup() {
-	if !d.check.logosChainOwnStorage(d.fn, make(map[*Func]bool)) {
+	if !d.check.logosChainOwnStorage(d.fn, d.summary, d.slots, make(map[*Func]bool)) {
 		d.check.errorf(d.pos, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, d.fn.Name())
 	}
+}
+
+type logosChainMutateDeferred struct {
+	check *Checker
+	src   syntax.Expr
+	param Object
+	body  syntax.Node
+}
+
+func (d *logosChainMutateDeferred) cleanup() {
+	if d == nil || d.check == nil || d.body == nil {
+		return
+	}
+	roots := d.check.logosChainRoots(d.src)
+	roots.param = logosWritePath{root: d.param}
+	d.check.logosChainNoMutate(roots, d.body)
 }
 
 func logosChainHits(target logosWritePath, roots logosChainProtection) bool {
