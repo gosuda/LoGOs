@@ -228,6 +228,13 @@ func simdFloatMath(sh *simdShape) (toBits, fromBits string, bitsType types2.Type
 	return "Float64bits", "Float64frombits", bitsType
 }
 
+func simdFloatRtBits(sh *simdShape) (toBits, fromBits string) {
+	if sh.lane.width == 4 {
+		return "Float32Bits", "Float32FromBits"
+	}
+	return "Float64Bits", "Float64FromBits"
+}
+
 func (fl *fileLower) simdScalarBody(sh *simdShape, op syntax.Operator) string {
 	laneText := func(i int64) string {
 		return fmt.Sprintf("_logos_a[%d] %s _logos_b[%d]", i, simdOps[op].text, i)
@@ -238,18 +245,18 @@ func (fl *fileLower) simdScalarBody(sh *simdShape, op syntax.Operator) string {
 		}
 	}
 	if sh.lane.isFloat && simdFloatBitwiseOp(op) {
-		fl.needSimdMath = true
 		bits, from, bitsType := simdFloatMath(sh)
-		input := logosSimdMathAlias + "." + bits + "("
-		output := logosSimdMathAlias + "." + from + "("
-		closeCall := ")"
 		if bitsType != nil {
-			input += sh.elem + "("
-			output = sh.elemSpell + "(" + output
-			closeCall = "))"
-		}
-		laneText = func(i int64) string {
-			return fmt.Sprintf("%s%s_logos_a[%d]%s %s %s_logos_b[%d]%s%s", output, input, i, closeCall, simdOps[op].text, input, i, closeCall, closeCall)
+			fl.needRT = true
+			toRt, fromRt := simdFloatRtBits(sh)
+			laneText = func(i int64) string {
+				return fmt.Sprintf("%s.%s(_logos_a[%d], %s.%s(_logos_a[%d]) %s %s.%s(_logos_b[%d]))", rtAlias, fromRt, i, rtAlias, toRt, i, simdOps[op].text, rtAlias, toRt, i)
+			}
+		} else {
+			fl.needSimdMath = true
+			laneText = func(i int64) string {
+				return fmt.Sprintf("%s.%s(%s.%s(_logos_a[%d]) %s %s.%s(_logos_b[%d]))", logosSimdMathAlias, from, logosSimdMathAlias, bits, i, simdOps[op].text, logosSimdMathAlias, bits, i)
+			}
 		}
 	}
 	var lanes []string
@@ -640,26 +647,36 @@ func (fl *fileLower) ctSIMDScalar(pos syntax.Pos, sh *simdShape, op syntax.Opera
 	elem := sh.arr.Elem()
 	bitwise := sh.lane.isFloat && simdFloatBitwiseOp(op)
 	var toBits, fromBits string
+	var toRt, fromRt string
 	var bitsType types2.Type
 	if bitwise {
 		toBits, fromBits, bitsType = simdFloatMath(sh)
+		if bitsType != nil {
+			toRt, fromRt = simdFloatRtBits(sh)
+		}
 	}
+	useRT := bitwise && bitsType != nil
 	lanes := make([]syntax.Expr, sh.len)
 	for i := range sh.len {
 		a, b := ctSIMDIndex(pos, ctSIMDLeft, i), ctSIMDIndex(pos, ctSIMDRight, i)
 		if bitwise {
-			if bitsType != nil {
-				a = callOf(pos, fl.ctTypeExpr(pos, bitsType), []syntax.Expr{a})
-				b = callOf(pos, fl.ctTypeExpr(pos, bitsType), []syntax.Expr{b})
+			if useRT {
+				a = callOf(pos, fl.ctPkgSelector(pos, rtImportPath, toRt), []syntax.Expr{a})
+				b = callOf(pos, fl.ctPkgSelector(pos, rtImportPath, toRt), []syntax.Expr{b})
+			} else {
+				a = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, toBits), []syntax.Expr{a})
+				b = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, toBits), []syntax.Expr{b})
 			}
-			a = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, toBits), []syntax.Expr{a})
-			b = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, toBits), []syntax.Expr{b})
 		}
 		var value syntax.Expr = at(&syntax.Operation{Op: op, X: a, Y: b}, pos)
 		if bitwise {
-			value = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, fromBits), []syntax.Expr{value})
+			if useRT {
+				value = callOf(pos, fl.ctPkgSelector(pos, rtImportPath, fromRt), []syntax.Expr{ctSIMDIndex(pos, ctSIMDLeft, i), value})
+			} else {
+				value = callOf(pos, fl.ctPkgSelector(pos, logosSimdMathPath, fromBits), []syntax.Expr{value})
+			}
 		}
-		if bitsType != nil || sh.lane.isFloat && op == syntax.Mul {
+		if !useRT && (bitsType != nil || sh.lane.isFloat && op == syntax.Mul) {
 			value = callOf(pos, fl.ctTypeExpr(pos, elem), []syntax.Expr{value})
 		}
 		lanes[i] = value

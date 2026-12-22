@@ -63,6 +63,19 @@ func main() {
 			check64(i, op, want, [3]float64{float64(r[op][i]), float64(s[op][i]), plain[op][i]})
 		}
 	}
+	sh32 := shadow32(a, b)
+	sh64 := shadow64(c, d)
+	for i := range x {
+		if got := math.Float32bits(float32(sh32[i])); got != x[i] | y[i] {
+			panic(fmt.Sprintf("shadow32 lane %d: %#x want %#x", i, got, x[i] | y[i]))
+		}
+		if got := math.Float64bits(float64(sh64[i])); got != u[i] | v[i] {
+			panic(fmt.Sprintf("shadow64 lane %d: %#x want %#x", i, got, u[i] | v[i]))
+		}
+	}
+	if shadowCalled {
+		panic("shadowCalled")
+	}
 	fmt.Println("float bits ok")
 }
 
@@ -91,10 +104,26 @@ func ordinary32(a, b [4]Lane32) [3][4]Lane32 {
 func ordinary64(a, b [4]Lane64) [3][4]Lane64 {
 	return [3][4]Lane64{a & b, a | b, a ^ b}
 }
+
+var shadowCalled bool
+
+func shadow32(a, b [4]Lane32) [4]Lane32 {
+	float32 := func(x Lane32) float32 { shadowCalled = true; return 0 }
+	_ = float32
+	return a | b
+}
+
+func shadow64(a, b [4]Lane64) [4]Lane64 {
+	float64 := func(x Lane64) float64 { shadowCalled = true; return 0 }
+	_ = float64
+	return a | b
+}
 -- m/specialized.lgo --
 package main
 
 func specialized32[T any](a, b [4]Lane32) [3][4]Lane32 {
+	float32 := func(x Lane32) float32 { shadowCalled = true; return 0 }
+	_ = float32
 	const switch T {
 	case int:
 		return [3][4]Lane32{a & b, a | b, a ^ b}
@@ -103,6 +132,8 @@ func specialized32[T any](a, b [4]Lane32) [3][4]Lane32 {
 }
 
 func specialized64[T any](a, b [4]Lane64) [3][4]Lane64 {
+	float64 := func(x Lane64) float64 { shadowCalled = true; return 0 }
+	_ = float64
 	const switch T {
 	case int:
 		return [3][4]Lane64{a & b, a | b, a ^ b}
