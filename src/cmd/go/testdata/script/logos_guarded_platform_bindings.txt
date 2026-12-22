@@ -6,6 +6,10 @@ stdout '^private: 42$'
 stdout '^shadow: 42 true$'
 stdout '^named: 42 main.B true$'
 stdout '^select: 42 main.B true$'
+stdout '^ordered: 42 main\.B true$'
+stdout '^key: 42 main\.B true 1$'
+stdout '^missing: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
+stdout '^present-nil: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
 stdout '^select-nil: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
 stdout '^private-nil: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+$'
 stdout '^recover-call: 42 7$'
@@ -20,10 +24,15 @@ stdout '^shadow-map: true 42 true true 3$'
 stdout '^shadow-field: 42 main\.B true 1$'
 stdout '^shadow-return: 42 true$'
 cp stdout $WORK/bindings.txt
+[race] [cgo] env CGO_ENABLED=1
+[race] [cgo] logos run -race .
+[race] [cgo] cmp stdout $WORK/bindings.txt
 logos eject -o ../out
 cd ../out
 go run .
 cmp stdout $WORK/bindings.txt
+[race] [cgo] go run -race .
+[race] [cgo] cmp stdout $WORK/bindings.txt
 cd ../capp
 [cgo] env CGO_ENABLED=1
 [cgo] ! logos build -o $WORK/capp.bin .
@@ -62,6 +71,19 @@ var Files = map[string]*os.File{"key": os.Stdout}
 var value = 42
 var Values = map[any]*int{"key": &value, 7: &value}
 
+type Key uint16
+type Table map[Key]*int
+var Entries = Table{1: &value, 2: nil}
+
+func Send[B ~bool](ok *B) <-chan *int {
+	ch := make(chan *int)
+	go func() {
+		*ok = false
+		ch <- &value
+	}()
+	return ch
+}
+
 func Pair(ok bool) (*int, hidden) {
 	if ok { return &value, hidden{} }
 	return nil, hidden{}
@@ -79,6 +101,7 @@ func Channel(valid bool) chan *int {
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -86,6 +109,33 @@ import (
 )
 
 type B bool
+
+var comparable = 1
+
+func ordered() {
+	result, err := []int{0}.group(context.Background(), limit = 1).map(i => {
+		p := new(int)
+		var ok B
+		ch := lib.Send(&ok)
+		p, ok = <-ch
+		return fmt.Sprintf("ordered: %d %T %v", *p, ok, ok)
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(result[0])
+}
+
+func entry(k lib.Key) (msg string) {
+	p := new(int)
+	before := p
+	var ok B
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r, " unchanged=", p == before && !ok) }
+	}()
+	p, ok = lib.Entries[k]
+	return fmt.Sprintf("%d %T %v %d", *p, ok, ok, comparable)
+}
 
 type holder struct {
 	p  *int
@@ -247,6 +297,12 @@ func main() {
 	var ok B
 	p, ok = lib.Values["key"]
 	fmt.Printf("named: %d %T %v\n", *p, ok, ok)
+	ordered()
+	p, ok = lib.Entries[1]
+	if !ok || *p != 42 { panic("untyped key") }
+	fmt.Println("key:", entry(1))
+	fmt.Println("missing:", entry(3))
+	fmt.Println("present-nil:", entry(2))
 	fmt.Println("select:", receive(true))
 	fmt.Println("select-nil:", receive(false))
 	recoverCall()

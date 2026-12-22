@@ -275,7 +275,7 @@ func (b platformSyntax) pointer() syntax.Expr {
 	return b.tilde(at(&syntax.Operation{Op: syntax.Mul, X: b.name("E")}, b.pos))
 }
 
-func (fl *fileLower) platformCommaShape(e syntax.Expr, b platformSyntax) (commaShape, bool) {
+func platformCommaShape(e syntax.Expr, b platformSyntax) commaShape {
 	switch e := e.(type) {
 	case *syntax.AssertExpr:
 		return commaShape{
@@ -285,7 +285,7 @@ func (fl *fileLower) platformCommaShape(e syntax.Expr, b platformSyntax) (commaS
 			op:       at(&syntax.AssertExpr{X: b.name("x"), Type: b.name("T")}, b.pos),
 			operand:  e.X,
 			asserted: e.Type,
-		}, true
+		}
 	case *syntax.Operation:
 		if e.Op != syntax.Recv || e.Y != nil {
 			base.Fatalf("%s: logos: unexpected comma-ok operation %v", b.pos.String(), e.Op)
@@ -296,24 +296,26 @@ func (fl *fileLower) platformCommaShape(e syntax.Expr, b platformSyntax) (commaS
 			params:  []*syntax.Field{b.field("c", at(&syntax.ChanType{Dir: syntax.RecvOnly, Elem: b.name("V")}, b.pos))},
 			op:      at(&syntax.Operation{Op: syntax.Recv, X: b.name("c")}, b.pos),
 			operand: e.X,
-		}, true
-	case *syntax.IndexExpr:
-		if !fl.predeclaredVisible("comparable") {
-			base.Errorf("%s: logos: cannot check comma-ok map index while comparable is redeclared", b.pos.String())
-			return commaShape{}, false
 		}
-		mapType := at(&syntax.MapType{Key: b.name("K"), Value: b.name("V")}, b.pos)
+	case *syntax.IndexExpr:
+		// Infer K from the map through rt.Lookup before passing a key
+		// that may be assignable to K without being identical to it.
+		option := at(&syntax.IndexExpr{X: rtSel(b.pos, "Option"), Index: b.name("V")}, b.pos)
+		lookup := at(&syntax.FuncType{
+			ParamList:  []*syntax.Field{b.field("", b.name("M")), b.field("", b.name("K"))},
+			ResultList: []*syntax.Field{b.field("", option)},
+		}, b.pos)
 		return commaShape{
 			value:   "V",
-			tparams: []*syntax.Field{b.field("O", b.anyType()), b.field("M", b.tilde(mapType)), b.field("K", b.name("comparable")), b.field("V", b.pointer()), b.field("E", b.anyType())},
-			params:  []*syntax.Field{b.field("m", b.name("M"))},
-			op:      at(&syntax.IndexExpr{X: b.name("m"), Index: b.name("k")}, b.pos),
+			tparams: []*syntax.Field{b.field("O", b.anyType()), b.field("M", b.anyType()), b.field("K", b.anyType()), b.field("V", b.pointer()), b.field("E", b.anyType())},
+			params:  []*syntax.Field{b.field("m", b.name("M")), b.field("lookup", lookup)},
+			op:      callOf(b.pos, b.name("lookup"), []syntax.Expr{b.name("m"), b.name("k")}),
 			operand: e.X,
 			key:     e.Index,
-		}, true
+		}
 	}
 	base.Fatalf("%s: logos: unexpected comma-ok operand %T", b.pos.String(), e)
-	return commaShape{}, false
+	return commaShape{}
 }
 
 func (fl *fileLower) platformCommaHelper(shape commaShape, check types2.LogosCheck, site string, b platformSyntax) string {
@@ -324,12 +326,21 @@ func (fl *fileLower) platformCommaHelper(shape commaShape, check types2.LogosChe
 	results := func() []*syntax.Field {
 		return []*syntax.Field{b.field("", b.name(shape.value)), b.field("", b.name("O"))}
 	}
-	body := []syntax.Stmt{
-		defineOf(pos, []syntax.Expr{b.name("v"), b.name("ok")}, []syntax.Expr{shape.op}),
+	body := make([]syntax.Stmt, 0, 5)
+	values := []syntax.Expr{shape.op}
+	if shape.key != nil {
+		body = append(body, defineOf(pos, []syntax.Expr{b.name("entry")}, []syntax.Expr{shape.op}))
+		values = []syntax.Expr{
+			at(&syntax.SelectorExpr{X: b.name("entry"), Sel: nameOf(pos, "Value")}, pos),
+			at(&syntax.SelectorExpr{X: b.name("entry"), Sel: nameOf(pos, "Present")}, pos),
+		}
+	}
+	body = append(body,
+		defineOf(pos, []syntax.Expr{b.name("v"), b.name("ok")}, values),
 		at(&syntax.AssignStmt{Lhs: b.name("v"), Rhs: platformChecked(pos, b.name("v"), platformResult(check, 0), site)}, pos),
 		ifOf(pos, nil, b.name("ok"), []syntax.Stmt{returnOf(pos, []syntax.Expr{b.name("v"), b.name("t")})}),
 		returnOf(pos, []syntax.Expr{b.name("v"), b.name("f")}),
-	}
+	)
 	sig.ResultList = results()
 	if shape.key != nil {
 		lookup := func() *syntax.FuncType {
@@ -354,10 +365,7 @@ func (fl *fileLower) wrapPlatformComma(j platformJob, check types2.LogosCheck, s
 		return
 	}
 	comma := syntax.Unparen(j.expr)
-	shape, valid := fl.platformCommaShape(comma, b)
-	if !valid {
-		return
-	}
+	shape := platformCommaShape(comma, b)
 	name := fl.platformCommaHelper(shape, check, site, b)
 	var typeArgs []syntax.Expr
 	var typeTexts []string
@@ -375,8 +383,14 @@ func (fl *fileLower) wrapPlatformComma(j platformJob, check types2.LogosCheck, s
 		fun = at(&syntax.IndexExpr{X: fun, Index: listOf(b.pos, typeArgs)}, b.pos)
 		head += "[" + strings.Join(typeTexts, ", ") + "]"
 	}
-	text := []otext{gen(head + "("), fl.lazyText(fl.platformOperandSpan(comma, shape.operand)), gen(", " + renderExpr(ok.truth) + ", " + renderExpr(ok.falsity) + ")")}
-	out := callOf(b.pos, fun, []syntax.Expr{shape.operand, ok.truth, ok.falsity})
+	args := []syntax.Expr{shape.operand}
+	text := []otext{gen(head + "("), fl.lazyText(fl.platformOperandSpan(comma, shape.operand))}
+	if shape.key != nil {
+		args = append(args, rtSel(b.pos, "Lookup"))
+		text = append(text, gen(", "+rtAlias+".Lookup"))
+	}
+	text = append(text, gen(", "+renderExpr(ok.truth)+", "+renderExpr(ok.falsity)+")"))
+	out := callOf(b.pos, fun, append(args, ok.truth, ok.falsity))
 	if shape.key != nil {
 		text = append(text, gen("("), fl.lazyText(fl.exprSpan(shape.key)), gen(")"))
 		out = callOf(b.pos, out, []syntax.Expr{shape.key})
@@ -422,24 +436,15 @@ func (fl *fileLower) platformCommaOK(dest syntax.Expr, pos syntax.Pos) (commaOK,
 		return plain, true
 	}
 	if isName {
-		witness := func(op syntax.Operator) syntax.Expr {
-			not := at(&syntax.Operation{Op: syntax.Not, X: nameOf(pos, name.Value)}, pos)
-			return at(&syntax.Operation{Op: op, X: nameOf(pos, name.Value), Y: not}, pos)
-		}
-		return commaOK{truth: witness(syntax.OrOr), falsity: witness(syntax.AndAnd)}, true
+		// The unreachable operand supplies the type without reading the
+		// destination before a receive has synchronized with its sender.
+		plain.truth = at(&syntax.Operation{Op: syntax.OrOr, X: plain.truth, Y: nameOf(pos, name.Value)}, pos)
+		plain.falsity = at(&syntax.Operation{Op: syntax.AndAnd, X: plain.falsity, Y: nameOf(pos, name.Value)}, pos)
+		return plain, true
 	}
 	typeArg, typeText, ok := fl.unionCaseType(t, pos)
 	plain.typeArg, plain.typeText = typeArg, typeText
 	return plain, ok
-}
-
-func (fl *fileLower) predeclaredVisible(name string) bool {
-	scope := fl.pkg.info.Scopes[fl.file]
-	if scope == nil {
-		scope = fl.pkg.tpkg.Scope()
-	}
-	obj := scope.LookupParent(name, syntax.Pos{})
-	return obj != nil && obj.Parent() == types2.Universe
 }
 
 func (w ctWalker) ctPlatformOperand(original, lowered syntax.Expr) syntax.Expr {
