@@ -63,10 +63,17 @@ func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte, sa
 			}
 		}
 	}
+	var id cache.ActionID
+	var err error
 	if n == 1 {
-		return computeTestInputsIDSerial(ctx, a, testlog, save...)
+		id, err = computeTestInputsIDSerial(ctx, a, testlog, save...)
+	} else {
+		id, err = computeTestInputsIDParallel(ctx, a, testlog, n, save...)
 	}
-	return computeTestInputsIDParallel(ctx, a, testlog, n, save...)
+	if err == nil && len(save) != 0 && save[0] != nil {
+		omitSkippedTestInputs(a.Package.Root, a.Package.Dir, save[0])
+	}
+	return id, err
 }
 
 func fullTestInputWindow(ctx context.Context, log []byte) bool {
@@ -86,7 +93,7 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 			return false
 		}
 		switch string(op) {
-		case "open", "open+", "stat", "stat+", "chdir":
+		case "open", "open+", "stat", "stat+", "chdir", "skip":
 			files++
 			if files == testInputWindow {
 				return true
@@ -107,6 +114,14 @@ type testInput struct {
 }
 
 func (in *testInput) resolve(root string) {
+	if in.op == "skip" {
+		if root != "" && !testInputDirSkipped(in.name, root) {
+			in.err = errTestInputsMoved
+		} else {
+			in.skip = true
+		}
+		return
+	}
 	check := in.check
 	if check == "" {
 		check = in.name
@@ -198,12 +213,14 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		in := &inputs[len(inputs)-1]
 		switch op {
 		case "getenv":
-		case "chdir", "stat", "open":
+		case "chdir", "stat", "open", "skip":
 			if op == "chdir" {
 				pwd = name
-			} else if in.name, in.check, ok = testInputPath(pwd, name, a.Package.Root); !ok {
-				in.name, in.err = string(line), errBadTestInputs
-				return cache.ActionID{}, flush()
+			} else if op != "skip" {
+				if in.name, in.check, ok = testInputPath(pwd, name, a.Package.Root); !ok {
+					in.name, in.err = string(line), errBadTestInputs
+					return cache.ActionID{}, flush()
+				}
 			}
 			pending.Add(1)
 			jobs <- in

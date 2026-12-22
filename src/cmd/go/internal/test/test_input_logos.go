@@ -6,13 +6,21 @@ package test
 
 import (
 	"bytes"
+	"errors"
+	"io/fs"
+	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+
+	"cmd/go/internal/search"
 )
 
-// A replay log must preserve the spelling and order of file operations even
-// outside the root: any path component could become a symlink into the root.
-// Only the directory prefix shared with the previous file is redundant.
+const testInputOmitMin = 32
+
+var errTestInputsMoved = errors.New("omitted test inputs may now be under the module root")
+
 type testInputLog struct {
 	root    string
 	prevDir string
@@ -34,7 +42,7 @@ func (log *testInputLog) parse(line []byte) (op, name string, ok bool) {
 		return
 	}
 	switch op {
-	case "getenv":
+	case "getenv", "skip":
 	case "chdir":
 		log.prevDir = ""
 	case "stat+", "open+":
@@ -61,4 +69,91 @@ func (log *testInputLog) parse(line []byte) (op, name string, ok bool) {
 		log.save.WriteByte('\n')
 	}
 	return
+}
+
+func omitSkippedTestInputs(root, dir string, saved *bytes.Buffer) {
+	if root == "" {
+		return
+	}
+	lines := bytes.TrimPrefix(saved.Bytes(), testlogMagic)
+	counts := make(map[string]int)
+	eachTestInput(lines, dir, func(_, _, parent string) {
+		if parent != "" {
+			counts[parent]++
+		}
+	})
+	maps.DeleteFunc(counts, func(parent string, n int) bool {
+		return n < testInputOmitMin || !testInputDirSkipped(parent, root)
+	})
+	if len(counts) == 0 {
+		return
+	}
+	out := new(bytes.Buffer)
+	log := newTestInputLog(root, []*bytes.Buffer{out})
+	for _, parent := range slices.Sorted(maps.Keys(counts)) {
+		log.parse([]byte("skip " + parent))
+	}
+	eachTestInput(lines, dir, func(op, name, parent string) {
+		if _, ok := counts[parent]; !ok {
+			log.parse([]byte(op + " " + name))
+		}
+	})
+	saved.Reset()
+	saved.Write(out.Bytes())
+}
+
+func eachTestInput(lines []byte, pwd string, visit func(op, name, parent string)) {
+	var log testInputLog
+	for line := range bytes.SplitSeq(lines, []byte("\n")) {
+		op, name, ok := log.parse(line)
+		if !ok {
+			continue
+		}
+		parent := ""
+		switch op {
+		case "chdir":
+			pwd = name
+		case "stat", "open":
+			path := name
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(pwd, path)
+			}
+			if d := filepath.Dir(path); d != path && filepath.IsAbs(path) && path == filepath.Clean(path) && !hasDotDotElement(name) {
+				parent = d
+			}
+		}
+		visit(op, name, parent)
+	}
+}
+
+func testInputDirSkipped(dir, root string) bool {
+	xroot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		xroot = root
+	}
+	if search.InDir(dir, root) != "" || search.InDir(filepath.Dir(root), dir) == "." || search.InDir(filepath.Dir(xroot), dir) == "." {
+		return false
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		return errors.Is(err, fs.ErrNotExist)
+	}
+	if !info.IsDir() {
+		return true
+	}
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	entries, err := f.ReadDir(-1)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 && search.InDir(filepath.Join(dir, e.Name()), root) != "" {
+			return false
+		}
+	}
+	return true
 }

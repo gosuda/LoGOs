@@ -212,6 +212,114 @@ func TestCompactInheritedInputs(t *testing.T) {
 	}
 }
 
+func TestCompactOmittedDirectory(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	inside := filepath.Join(a.Package.Dir, "input")
+	if err := os.WriteFile(inside, []byte("inside"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(inside, old, old); err != nil {
+		t.Fatal(err)
+	}
+	log := func(dir string) []byte {
+		raw := fmt.Appendf(nil, "%sstat input\ngetenv COMPACT_ENV\nstat %s\n", testlogMagic, filepath.Join(dir, filepath.Base(a.Package.Dir)))
+		for i := range 2000 {
+			raw = fmt.Appendf(raw, "stat %s\n", filepath.Join(dir, fmt.Sprintf("f%05d", i)))
+		}
+		return raw
+	}
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.Mkdir(dir, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejected := func(t *testing.T, saved []byte) {
+		t.Helper()
+		if id, err := computeTestInputsID(t.Context(), a, saved, nil); err != errTestInputsMoved || id != (cache.ActionID{}) {
+			t.Fatalf("replay: ID %x, error %v; want zero ID, %v", id, err, errTestInputsMoved)
+		}
+	}
+	same := func(t *testing.T, raw, saved []byte) {
+		t.Helper()
+		if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want {
+			t.Fatalf("compact replay ID %x, raw %x", got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		move func(t *testing.T, dir string)
+		miss bool
+	}{
+		{"removed", func(t *testing.T, dir string) {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"symlink outside", func(t *testing.T, dir string) {
+			symlink(t, t.TempDir(), filepath.Join(dir, "f00007"))
+		}, false},
+		{"missing name into root", func(t *testing.T, dir string) {
+			symlink(t, inside, filepath.Join(dir, "f00007"))
+		}, true},
+		{"directory into root", func(t *testing.T, dir string) {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, a.Package.Dir, dir)
+		}, true},
+		{"directory onto root parent", func(t *testing.T, dir string) {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, filepath.Dir(a.Package.Dir), dir)
+		}, true},
+		{"parent into root", func(t *testing.T, dir string) {
+			if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
+				t.Fatal(err)
+			}
+			mkdir(t, filepath.Join(a.Package.Dir, filepath.Base(dir)))
+			symlink(t, a.Package.Dir, filepath.Dir(dir))
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "parent", "dir")
+			mkdir(t, filepath.Dir(dir))
+			mkdir(t, dir)
+			raw := log(dir)
+			saved := compactInputs(t, a, raw)
+			const block = 4096
+			if len(raw) <= 16*block || len(saved) > block {
+				t.Fatalf("saved %d of %d bytes, want one %d-byte block", len(saved), len(raw), block)
+			}
+			tc.move(t, dir)
+			if tc.miss {
+				rejected(t, saved)
+			} else {
+				same(t, raw, saved)
+			}
+		})
+	}
+	t.Run("already linked into root", func(t *testing.T) {
+		dir := t.TempDir()
+		symlink(t, inside, filepath.Join(dir, "f00007"))
+		raw := log(dir)
+		saved := compactInputs(t, a, raw)
+		if !bytes.Contains(saved, []byte("stat+ f00007\n")) {
+			t.Fatalf("link record omitted: %q", saved[:min(len(saved), 200)])
+		}
+		same(t, raw, saved)
+	})
+}
+
 func TestCompactInputErrors(t *testing.T) {
 	a := compactAction(t.TempDir())
 	file := filepath.Join(a.Package.Dir, "recent")
