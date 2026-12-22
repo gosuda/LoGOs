@@ -70,7 +70,7 @@ func (fl *fileLower) lowerMakeLen() {
 }
 
 func (fl *fileLower) isMakeCall(c *syntax.CallExpr) bool {
-	name, ok := c.Fun.(*syntax.Name)
+	name, ok := syntax.Unparen(c.Fun).(*syntax.Name)
 	if !ok {
 		return false
 	}
@@ -107,18 +107,10 @@ func lenProduct(n syntax.Node) (*syntax.Operation, bool) {
 		return nil, false
 	}
 	tv := op.GetTypeInfo()
-	if tv.Value != nil || !isIntegerType(tv.Type) {
+	if tv.Value != nil || tv.Type == nil || !types2.AllInteger(tv.Type) {
 		return nil, false
 	}
 	return op, true
-}
-
-func isIntegerType(t types2.Type) bool {
-	if t == nil {
-		return false
-	}
-	b, ok := types2.Unalias(t).Underlying().(*types2.Basic)
-	return ok && b.Info()&types2.IsInteger != 0
 }
 
 // spliceMakeLen wraps the product in _logos_rt.MulLen without covering the
