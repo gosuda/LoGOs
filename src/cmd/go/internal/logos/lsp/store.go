@@ -80,6 +80,11 @@ func (s *store) putLocked(path string, doc *document) {
 }
 
 func (s *store) change(path string, version int, changes []contentChange) bool {
+	_, _, ok := s.changeText(path, version, changes)
+	return ok
+}
+
+func (s *store) changeText(path string, version int, changes []contentChange) (*text, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc := s.docs[path]
@@ -87,18 +92,18 @@ func (s *store) change(path string, version int, changes []contentChange) bool {
 		doc = s.oversized[path]
 	}
 	if doc == nil || version <= doc.version {
-		return false
+		return nil, false, false
 	}
-	next, ok := applyChanges(doc.text, changes)
+	next, ok, bare := applyChangesBareCR(doc.text, changes)
 	if !ok {
-		return false
+		return nil, false, false
 	}
 	if next == nil && !isGoPath(path) {
-		return false
+		return nil, false, false
 	}
 	doc.text, doc.version = next, version
 	s.putLocked(path, doc)
-	return true
+	return next, bare, true
 }
 
 func (s *store) forget(path string) bool {

@@ -5,6 +5,7 @@
 package lsp
 
 import (
+	"slices"
 	"sort"
 	"unicode/utf8"
 
@@ -109,6 +110,283 @@ func (t *text) replace(start, end int, repl string) *text {
 	data = append(data, repl...)
 	data = append(data, t.data[end:]...)
 	return newText(data)
+}
+
+type piece struct {
+	orig     bool
+	text     string
+	lo, hi   int
+	ends     []int
+	endsOK   bool
+	breaks   int
+	breaksOK bool
+}
+
+type batch struct {
+	orig       []byte
+	origStarts []int
+	pieces     []piece
+	total      int
+	has        bool
+}
+
+func newBatch(t *text) *batch {
+	b := &batch{}
+	if t == nil {
+		return b
+	}
+	b.orig = t.data
+	b.origStarts = t.starts
+	b.has = true
+	b.total = len(t.data)
+	if len(t.data) > 0 {
+		b.pieces = []piece{{orig: true, hi: len(t.data)}}
+	}
+	return b
+}
+
+func (b *batch) pieceByte(p *piece, i int) byte {
+	if p.orig {
+		return b.orig[p.lo+i]
+	}
+	return p.text[p.lo+i]
+}
+
+func (b *batch) breakEnds(p *piece) []int {
+	if p.orig {
+		return b.origStarts
+	}
+	return p.ends
+}
+
+func (b *batch) underlyingLen(p *piece) int {
+	if p.orig {
+		return len(b.orig)
+	}
+	return len(p.text)
+}
+
+func (b *batch) underlyingByte(p *piece, i int) byte {
+	if p.orig {
+		return b.orig[i]
+	}
+	return p.text[i]
+}
+
+func (b *batch) ensureEnds(p *piece) {
+	if p.orig || p.endsOK {
+		return
+	}
+	ends := []int{}
+	s := p.text
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			ends = append(ends, i+1)
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				ends = append(ends, i+2)
+				i++
+			} else {
+				ends = append(ends, i+1)
+			}
+		}
+	}
+	p.ends = ends
+	p.endsOK = true
+}
+
+func (b *batch) breakSpan(p *piece) (int, int, bool) {
+	b.ensureEnds(p)
+	ends := b.breakEnds(p)
+	lo := sort.SearchInts(ends, p.lo+1)
+	hi := sort.SearchInts(ends, p.hi+1)
+	trailing := p.hi > p.lo && p.hi < b.underlyingLen(p) && b.underlyingByte(p, p.hi-1) == '\r' && b.underlyingByte(p, p.hi) == '\n'
+	return lo, hi, trailing
+}
+
+func (b *batch) pieceBreaks(p *piece) int {
+	if p.breaksOK {
+		return p.breaks
+	}
+	lo, hi, trailing := b.breakSpan(p)
+	p.breaks = hi - lo
+	if trailing {
+		p.breaks++
+	}
+	p.breaksOK = true
+	return p.breaks
+}
+
+func (b *batch) pieceBreakEnd(p *piece, j int) int {
+	lo, hi, _ := b.breakSpan(p)
+	if j < hi-lo {
+		return b.breakEnds(p)[lo+j] - p.lo
+	}
+	return p.hi - p.lo
+}
+
+func (b *batch) startsLF(p *piece) bool {
+	return p.hi > p.lo && b.pieceByte(p, 0) == '\n'
+}
+
+func (b *batch) endsCR(p *piece) bool {
+	return p.hi > p.lo && b.pieceByte(p, p.hi-p.lo-1) == '\r'
+}
+
+func (b *batch) lineStart(line int) (int, bool) {
+	if line == 0 {
+		return 0, true
+	}
+	breaks := 0
+	off := 0
+	for i := range b.pieces {
+		p := &b.pieces[i]
+		eff := b.pieceBreaks(p)
+		skip := false
+		if i > 0 && b.endsCR(&b.pieces[i-1]) && b.startsLF(p) {
+			eff--
+			skip = true
+		}
+		if line > breaks && line <= breaks+eff {
+			j := line - breaks - 1
+			if skip {
+				j++
+			}
+			return off + b.pieceBreakEnd(p, j), true
+		}
+		breaks += eff
+		off += p.hi - p.lo
+	}
+	return b.total, false
+}
+
+func (b *batch) byteAt(off int) byte {
+	for i := range b.pieces {
+		p := &b.pieces[i]
+		if n := p.hi - p.lo; off < n {
+			return b.pieceByte(p, off)
+		} else {
+			off -= n
+		}
+	}
+	return 0
+}
+
+func (b *batch) breakLenBefore(off int) int {
+	if off >= 2 && b.byteAt(off-2) == '\r' && b.byteAt(off-1) == '\n' {
+		return 2
+	}
+	return 1
+}
+
+func (b *batch) sliceBytes(start, end int) []byte {
+	out := make([]byte, 0, max(end-start, 0))
+	off := 0
+	for i := range b.pieces {
+		p := &b.pieces[i]
+		pieceStart, pieceEnd := off, off+p.hi-p.lo
+		if pieceEnd > start && pieceStart < end {
+			lo := max(start, pieceStart) - pieceStart
+			hi := min(end, pieceEnd) - pieceStart
+			if p.orig {
+				out = append(out, b.orig[p.lo+lo:p.lo+hi]...)
+			} else {
+				out = append(out, p.text[p.lo+lo:p.lo+hi]...)
+			}
+		}
+		off = pieceEnd
+		if off >= end {
+			break
+		}
+	}
+	return out
+}
+
+func (b *batch) checkedOffset(pos Position) (int, bool) {
+	if pos.Line < 0 {
+		return 0, false
+	}
+	start, ok := b.lineStart(pos.Line)
+	if !ok {
+		return b.total, false
+	}
+	end := b.total
+	if next, has := b.lineStart(pos.Line + 1); has {
+		end = next - b.breakLenBefore(next)
+	}
+	data := b.sliceBytes(start, end)
+	units := 0
+	i := 0
+	for i < len(data) && units < pos.Character {
+		r, size := utf8.DecodeRune(data[i:])
+		units += utf16Len(r)
+		i += size
+	}
+	return start + i, units == pos.Character
+}
+
+func (b *batch) setFull(s string) {
+	b.pieces = nil
+	if len(s) > 0 {
+		b.pieces = []piece{{text: s, hi: len(s)}}
+	}
+	b.total = len(s)
+	b.has = true
+}
+
+func (b *batch) splitAt(off int) int {
+	if off <= 0 {
+		return 0
+	}
+	if off >= b.total {
+		return len(b.pieces)
+	}
+	acc := 0
+	for i := range b.pieces {
+		p := b.pieces[i]
+		n := p.hi - p.lo
+		if off == acc {
+			return i
+		}
+		if off < acc+n {
+			cut := off - acc
+			left := p
+			left.hi = p.lo + cut
+			left.breaks, left.breaksOK = 0, false
+			right := p
+			right.lo = p.lo + cut
+			right.breaks, right.breaksOK = 0, false
+			b.pieces[i] = left
+			b.pieces = slices.Insert(b.pieces, i+1, right)
+			return i + 1
+		}
+		acc += n
+	}
+	return len(b.pieces)
+}
+
+func (b *batch) replaceRange(start, end int, repl string) {
+	i := b.splitAt(start)
+	j := b.splitAt(end)
+	b.pieces = slices.Delete(b.pieces, i, j)
+	if len(repl) > 0 {
+		b.pieces = slices.Insert(b.pieces, i, piece{text: repl, hi: len(repl)})
+	}
+	b.total += len(repl) - (end - start)
+}
+
+func (b *batch) materialize() []byte {
+	data := make([]byte, 0, b.total)
+	for i := range b.pieces {
+		p := &b.pieces[i]
+		if p.orig {
+			data = append(data, b.orig[p.lo:p.hi]...)
+		} else {
+			data = append(data, p.text[p.lo:p.hi]...)
+		}
+	}
+	return data
 }
 
 func utf16Len(r rune) int {
