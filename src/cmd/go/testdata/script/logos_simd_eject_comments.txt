@@ -1,0 +1,56 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOEXPERIMENT=
+
+cd bad
+! logos build .
+stderr 'bad\.lgo:5:8: invalid argument: index 2 out of bounds'
+
+cd ../m
+logos run .
+cmp stdout ../want
+logos eject -o out
+cd out
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout ../../want
+
+# The ordered match requires every marker; the total rules out duplicates.
+grep -count=13 '(/\*[A-L]\*/|// M)' main.go
+grep '(?s)/\*A\*/.*/\*B\*/.*/\*C\*/.*/\*D\*/.*/\*E\*/.*/\*F\*/.*/\*G\*/.*/\*H\*/.*/\*I\*/.*/\*J\*/.*/\*K\*/.*/\*L\*/.*// M\n' main.go
+
+-- bad/go.mod --
+module example.com/bad
+
+go 1.27
+-- bad/bad.lgo --
+package bad
+
+func add(a [4]float64, rows [2][4]float64) [4]float64 {
+	return a /*left*/ + // right operand
+		rows[2]
+}
+-- m/go.mod --
+module example.com/simdcomments
+
+go 1.27
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+func main() {
+	a := [4]float64{1, 2, 3, 4}
+	b := [4]float64{2, 3, 4, 5}
+	pair := a /*A*/ + /*B*/ b
+	dot := a.dot(/*C*/ b /*D*/)
+	sum := a.sum(/*E*/)
+	lo := a.min(/*F*/)
+	hi := b.max(/*G*/)
+	nested := (/*H*/ a /*I*/ + /*J*/ b /*K*/).dot(/*L*/ // M
+		b)
+	fmt.Println(pair, dot, sum, lo, hi, nested)
+}
+-- want --
+[3 5 7 9] 40 10 1 5 94

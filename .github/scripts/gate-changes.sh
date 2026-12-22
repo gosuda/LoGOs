@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
-# Classify the pull-request diff into gate names. Prints one gate per line on
-# stdout. On push or workflow_dispatch all gates are emitted; every gate body
-# still verifies its own contract, so an over-wide trigger only costs time.
 set -euo pipefail
 
-base=${1:-}
-if [[ -z $base ]]; then
-  # workflow_dispatch and push: run every gate.
+nul_paths_file=${1:-}
+if [[ -z $nul_paths_file ]]; then
   printf '%s\n' deferred-callees generic-type-arguments simd-host json-profiles
   exit 0
 fi
-head=${GITHUB_SHA:?}
-git -c protocol.version=2 fetch --no-tags --depth=1 origin "$base"
-changed=$(git diff --name-only "$base" "$head")
 
-any() { grep -Eq "$1" <<< "$changed"; }
+any() {
+  LC_ALL=C grep -zE "$1" -- "$nul_paths_file" >/dev/null || {
+    local status=$?
+    if [ "$status" -ne 1 ]; then exit "$status"; fi
+    return 1
+  }
+}
 
 # Shared infrastructure that every gate depends on. Both workflow twins
 # count: a change to either feature-gates.yml must run every gate.

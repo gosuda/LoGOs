@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Exercise push routing against real Git histories without fetching the network.
 set -euo pipefail
 router=$(realpath "$(dirname "$0")/route.sh")
 scratch=$(mktemp -d)
@@ -79,6 +78,85 @@ for before in 0000000000000000000000000000000000000000 1111111111111111111111111
   expect gate_any=true
   expect build=true
 done
+
+cp "$(dirname "$router")/gate-changes.sh" .github/scripts/gate-changes.sh
+git config diff.renames true
+ssa=src/cmd/compile/internal/ssa
+mkdir -p "$ssa" misc/cgo
+printf 'package ssa\n' > "$ssa/probe.go"
+printf 'cgo probe\n' > misc/cgo/probe
+git add .
+git commit -qm pr-base
+git branch routing-base
+git mv "$ssa/probe.go" docs/probe.go
+git mv misc/cgo/probe docs/probe
+git commit -qm move-out
+
+run_pr() {
+  local sha
+  sha=$(git rev-parse HEAD)
+  : > "$scratch/output"
+  : > "$scratch/trace"
+  GIT_TRACE="$scratch/trace" GITHUB_EVENT_NAME=pull_request GITHUB_BASE_REF=routing-base \
+    GITHUB_SHA="$sha" GITHUB_OUTPUT="$scratch/output" bash "$router" > "$scratch/stdout" 2> "$scratch/stderr"
+}
+
+for move in out in; do
+  if [ "$move" = in ]; then
+    git branch -f routing-base HEAD
+    mkdir -p "$ssa" misc/cgo
+    git mv docs/probe.go "$ssa/probe.go"
+    git mv docs/probe misc/cgo/probe
+    git commit -qm move-in
+  fi
+  run_pr
+  expect core=true
+  expect ssa=true
+  expect compiler=true
+  expect cgo=true
+  expect dogfood=true
+  expect gate_any=true
+  grep -Eq '^gates=simd-host[[:space:]]*$' "$scratch/output"
+  if [ "$(grep -c 'built-in: git diff ' "$scratch/trace")" -ne 1 ]; then
+    printf 'Expected one shared PR diff for move %s\n' "$move" >&2
+    exit 1
+  fi
+  run_push "$(git rev-parse routing-base)" "$(git rev-parse HEAD)"
+  expect cgo=true
+  expect ssa=false
+  expect compiler=false
+  expect dogfood=false
+  expect gate_any=false
+done
+
+for name in café.go $'line\nbreak.go'; do
+  git branch -f routing-base HEAD
+  printf 'package cgo\n' > "misc/cgo/$name"
+  printf 'package ssa\n' > "$ssa/$name"
+  unwatched_dir=$'docs/line\nsrc/runtime'
+  mkdir -p "$unwatched_dir"
+  printf '%s\n' "$name" > "$unwatched_dir/probe.go"
+  git add .
+  git commit -qm path-bytes
+  for quote in true false; do
+    git config core.quotePath "$quote"
+    run_pr
+    expect cgo=true
+    expect ssa=true
+    expect gc=false
+    grep -Eq '^gates=simd-host[[:space:]]*$' "$scratch/output"
+    run_push "$(git rev-parse routing-base)" "$(git rev-parse HEAD)"
+    expect cgo=true
+    expect ssa=false
+  done
+done
+
+git config diff.algorithm invalid
+if run_pr || ! grep -Fqi 'diff.algorithm' "$scratch/stderr"; then
+  printf 'Expected PR routing to propagate the Git diff failure\n' >&2
+  exit 1
+fi
+git config --unset diff.algorithm
 
 # A forced update need not have a common ancestor with the previous tip.
 git checkout -q --orphan replacement
