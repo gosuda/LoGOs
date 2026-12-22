@@ -1275,7 +1275,7 @@ func addressedElement(xs []int) []int {
 func spreadLiteral(xs []*counter) [][]*counter {
 	return xs.map(x => {
 		row := []*counter{&counter{}}
-		h := rowHolder{...rowHolder{row: row}}
+		h := rowHolder{..rowHolder{row: row}}
 		h.row[0] = x
 		return row
 	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
