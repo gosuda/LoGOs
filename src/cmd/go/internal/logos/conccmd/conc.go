@@ -513,16 +513,38 @@ func withMonitorTag(tags string) string {
 }
 
 type findingLine struct {
-	Rule      string `json:"rule"`
-	Message   string `json:"message"`
-	Positions []struct {
-		File string `json:"file"`
-		Line int    `json:"line"`
-		Role string `json:"role"`
+	Rule       string `json:"rule"`
+	Message    string `json:"message"`
+	Incomplete bool   `json:"incomplete"`
+	Positions  []struct {
+		File    string `json:"file"`
+		FileRef *int   `json:"file_ref"`
+		Line    int    `json:"line"`
+		Role    string `json:"role"`
 	} `json:"positions"`
 	Fix struct {
 		Hint string `json:"hint"`
 	} `json:"fix"`
+}
+
+func decodeFinding(line string) (findingLine, bool) {
+	var f findingLine
+	if !strings.HasSuffix(line, "\n") || len(line) > maxFindingLine || json.Unmarshal([]byte(line), &f) != nil || f.Rule == "" || len(f.Positions) == 0 {
+		return findingLine{}, false
+	}
+	for i := range f.Positions {
+		p := &f.Positions[i]
+		if ref := p.FileRef; ref != nil {
+			if p.File != "" || *ref < 0 || *ref >= i {
+				return findingLine{}, false
+			}
+			p.File = f.Positions[*ref].File
+		}
+		if p.File == "" || p.Role == "" {
+			return findingLine{}, false
+		}
+	}
+	return f, true
 }
 
 // endOfFindings ends the stream. The monitor never writes an empty
@@ -616,11 +638,10 @@ type diagnostic struct {
 }
 
 func printFinding(w io.Writer, line string, asJSON bool) {
-	var f findingLine
+	f, ok := decodeFinding(line)
 	var d diagnostic
 	d.SchemaVersion, d.Severity, d.AutofixCandidates = "1.0", "deny", []struct{}{}
-	complete := strings.HasSuffix(line, "\n")
-	if !complete || len(line) > maxFindingLine || json.Unmarshal([]byte(line), &f) != nil || f.Rule == "" || len(f.Positions) == 0 {
+	if !ok {
 		d.Message = fmt.Sprintf("logos conc: malformed finding (%d bytes)", len(line))
 	} else {
 		var note strings.Builder

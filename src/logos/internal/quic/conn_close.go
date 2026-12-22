@@ -111,6 +111,9 @@ func (c *Conn) setState(now time.Time, state connState) {
 
 // handshakeDone is called when the TLS handshake completes.
 func (c *Conn) handshakeDone() {
+	if !c.isAlive() {
+		return
+	}
 	close(c.lifetime.readyc)
 }
 

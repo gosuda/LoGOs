@@ -1,0 +1,164 @@
+# Verbose linker output belongs in build events, even when the linker
+# also emits a raw diagnostic on stderr. Exercise both exit paths.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=off
+go build -o $WORK/check$GOEXE check.go
+cd main
+
+# A warning must not fail the link or disappear with successful tool output.
+cp ../warn.toml logos.toml
+logos build -json --json-diagnostics -ldflags=-v -o $WORK/warn$GOEXE ./linked
+cp stdout events
+cp stderr stream
+exec $WORK/check$GOEXE warn events
+
+logos build --json-diagnostics -ldflags=-v -o $WORK/plainwarn$GOEXE ./linked
+! stdout .
+cp stderr stream
+exec $WORK/check$GOEXE warn plain
+
+# A denial must not drag the diagnostic into the verbose build output.
+cp ../deny.toml logos.toml
+! logos build -json --json-diagnostics -ldflags=-v -o $WORK/deny$GOEXE ./linked
+cp stdout events
+cp stderr stream
+exec $WORK/check$GOEXE deny events
+
+! logos build --json-diagnostics -ldflags=-v -o $WORK/plaindeny$GOEXE ./linked
+! stdout .
+cp stderr stream
+exec $WORK/check$GOEXE deny plain
+
+-- check.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"log"
+	"os"
+	"strings"
+)
+
+func main() {
+	severity := os.Args[1]
+	stream, err := os.ReadFile("stream")
+	if err != nil {
+		log.Fatal(err)
+	}
+	// Without -json, ordinary linker text shares stderr with the record.
+	plain := os.Args[2] == "plain"
+	if plain {
+		var diagnostic []byte
+		trace := false
+		for line := range bytes.Lines(stream) {
+			if json.Valid(line) {
+				if diagnostic != nil {
+					log.Fatalf("multiple stderr records: %s", stream)
+				}
+				diagnostic = line
+				continue
+			}
+			if bytes.Contains(line, []byte("schema_version")) || bytes.Contains(line, []byte("capabilities::unauthorized_reflect")) {
+				log.Fatalf("wrapped diagnostic on stderr: %s", line)
+			}
+			if bytes.Contains(line, []byte("build mode:")) {
+				trace = true
+			}
+		}
+		if !trace || diagnostic == nil {
+			log.Fatalf("missing linker trace or diagnostic: %s", stream)
+		}
+		stream = diagnostic
+	}
+	var record struct {
+		SchemaVersion string `json:"schema_version"`
+		Rule          string `json:"rule_id"`
+		Severity      string `json:"severity"`
+		Message       string `json:"message"`
+	}
+	if bytes.Contains(bytes.TrimSuffix(stream, []byte("\n")), []byte("\n")) ||
+		json.Unmarshal(stream, &record) != nil || record.SchemaVersion != "1.0" ||
+		record.Rule != "capabilities::unauthorized_reflect" || record.Severity != severity ||
+		!strings.Contains(record.Message, "example.com/linkprovider/look") ||
+		!strings.Contains(record.Message, "reaches 'reflect.TypeOf'") {
+		log.Fatalf("want one raw %s diagnostic on stderr, got: %s", severity, stream)
+	}
+
+	if plain {
+		return
+	}
+	events, err := os.ReadFile("events")
+	if err != nil {
+		log.Fatal(err)
+	}
+	const mainPath = "example.com/linkblame/linked"
+	trace, failed := false, false
+	for line := range bytes.SplitSeq(bytes.TrimSuffix(events, []byte("\n")), []byte("\n")) {
+		var event struct {
+			ImportPath string
+			Action     string
+			Output     string
+		}
+		if err := json.Unmarshal(line, &event); err != nil {
+			log.Fatalf("invalid build event: %v: %s", err, line)
+		}
+		if strings.Contains(event.Output, "schema_version") || strings.Contains(event.Output, record.Rule) ||
+			strings.Contains(event.Output, record.Message) {
+			log.Fatalf("diagnostic leaked into stdout: %s", line)
+		}
+		switch event.Action {
+		case "build-output":
+			if event.ImportPath == mainPath && strings.Contains(event.Output, "build mode:") {
+				trace = true
+			}
+		case "build-fail":
+			if event.ImportPath != mainPath || failed {
+				log.Fatalf("unexpected failure: %s", line)
+			}
+			failed = true
+		default:
+			log.Fatalf("unexpected build event: %s", line)
+		}
+	}
+	if !trace || failed != (severity == "deny") {
+		log.Fatalf("%s: linker trace=%t, build-fail=%t; stdout: %s", severity, trace, failed, events)
+	}
+}
+
+-- linkprovider/go.mod --
+module example.com/linkprovider
+
+go 1.27
+-- linkprovider/look/look.go --
+package look
+
+import "reflect"
+
+var Type reflect.Type
+
+//go:noinline
+func Both(x any) {
+	Type = reflect.TypeOf(x)
+}
+-- main/go.mod --
+module example.com/linkblame
+
+go 1.27
+
+require example.com/linkprovider v0.0.0
+
+replace example.com/linkprovider => ../linkprovider
+-- warn.toml --
+[capabilities]
+transitive_reflect = "warn"
+-- deny.toml --
+[capabilities]
+transitive_reflect = "deny"
+-- main/linked/main.go --
+package main
+
+import "example.com/linkprovider/look"
+
+func main() { look.Both(17) }
