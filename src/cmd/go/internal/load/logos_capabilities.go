@@ -30,8 +30,12 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 	all := PackageList(selected)
 	checkLogosModules(ctx, ld, all)
 	checkLogosCapabilities(ld, selected, all)
-	noteLogosBuildModules(all)
 	if cfg.Logos {
+		for _, p := range all {
+			if p.Module != nil {
+				capabilities.NoteBuildModule(p.Module.Path)
+			}
+		}
 		// These checks run after load propagated its errors. PackageList is
 		// in postorder, so each importer sees its dependencies' final state.
 		// Keep each diagnostic on the package that owns it.
@@ -42,17 +46,6 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 					break
 				}
 			}
-		}
-	}
-}
-
-func noteLogosBuildModules(all []*Package) {
-	if !cfg.Logos {
-		return
-	}
-	for _, p := range all {
-		if p.Module != nil {
-			capabilities.NoteBuildModule(p.Module.Path)
 		}
 	}
 }
@@ -184,6 +177,15 @@ func checkLogosTestCapabilities(ld *modload.Loader, p, ptest, pxtest, pmain *Pac
 		}
 	}
 	reportLogosCapabilities(sev, violations, byPath, m.Root)
+	if pmain != nil && carrierPkg != nil && carrierPkg.Incomplete {
+		affected := map[*Package]bool{carrierPkg: true}
+		for _, q := range PackageList([]*Package{pmain}) {
+			if slices.ContainsFunc(q.Internal.Imports, func(dep *Package) bool { return affected[dep] }) {
+				affected[q] = true
+				q.Incomplete = true
+			}
+		}
+	}
 }
 
 func reportLogosCapabilities(sev capabilities.Severity, violations []capabilities.Violation, byPath map[string]*Package, ownerRoot string) {

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/hints"
 )
 
@@ -142,6 +143,58 @@ func TestProxyHintsHook(t *testing.T) {
 	rec.mu.Unlock()
 	res = f.client.call("textDocument/inlayHint", inlayParams)
 	sameJSON(t, "inlay hints when the hook fails", res, []any{map[string]any{"position": origData, "label": ": []byte"}})
+}
+
+func TestProxyHintsWithCachedGoFileOpen(t *testing.T) {
+	modcache := t.TempDir()
+	oldGOMODCACHE := cfg.GOMODCACHE
+	cfg.GOMODCACHE = modcache
+	t.Cleanup(func() { cfg.GOMODCACHE = oldGOMODCACHE })
+	t.Setenv("GOMODCACHE", modcache)
+	depPath := filepath.Join(modcache, "example.com", "dep@v1.0.0", "dep.go")
+	depSrc := "package dep\n\nvar X = 1\n"
+	if err := os.MkdirAll(filepath.Dir(depPath), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(depPath, []byte(depSrc), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	rec := new(hintsRecorder)
+	f := hintsFixture(t, rec)
+	f.client.notify("textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": pathURI(depPath), "languageId": "go", "version": 1, "text": depSrc},
+	})
+	aURI := f.uri("a/a.lgo")
+	origData := shift(findPos(t, aLgo, "data", 0), len("data"))
+	origCall := span(findPos(t, aLgo, "os.ReadFile", 0), len("os.ReadFile"))
+	inlayParams := map[string]any{
+		"textDocument": map[string]any{"uri": aURI},
+		"range":        Range{Start: Position{Line: 0}, End: Position{Line: 8}},
+	}
+	res := f.client.call("textDocument/inlayHint", inlayParams)
+	sameJSON(t, "inlay hints", res, []any{
+		map[string]any{"position": origData, "label": ": []byte"},
+		map[string]any{"position": Position{Line: 5, Character: 5}, "label": "/* narrowed: *User */"},
+	})
+	hoverParams := positionParams(aURI, shift(findPos(t, aLgo, "os.ReadFile", 0), 1))
+	res = f.client.call("textDocument/hover", hoverParams)
+	sameJSON(t, "hover", res, map[string]any{
+		"contents": map[string]any{"kind": "markdown", "value": "gopls hover\n\n---\n\nFixed: 12B + dynamic"},
+		"range":    origCall,
+	})
+	runs, _ := rec.snapshot()
+	if runs != 1 {
+		t.Errorf("the hints runner ran %d times for two requests, want once", runs)
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if len(rec.buffers) == 0 {
+		t.Fatal("the hints runner never ran")
+	}
+	last := rec.buffers[len(rec.buffers)-1]
+	if _, ok := last[depPath]; ok {
+		t.Errorf("the hints runner got the cached file %s in buffers %v, want it excluded", depPath, last)
+	}
 }
 
 func TestProxyHintsOnGoDocuments(t *testing.T) {

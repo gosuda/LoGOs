@@ -1642,7 +1642,9 @@ func cmdbootstrap() {
 	}
 	if installStd {
 		xprintf("Installing std for %s/%s.\n", goos, goarch)
-		goInstall(bootstrapStdEnv(), gorootBinGo, "std")
+		goInstall(nil, gorootBinGo, "std")
+		checkNotStale(nil, goBootstrap, "std")
+		checkNotStale(nil, gorootBinGo, "std")
 	}
 
 	// Check that there are no new files in $GOROOT/bin other than
