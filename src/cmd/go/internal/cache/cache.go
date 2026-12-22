@@ -468,6 +468,7 @@ func (c *DiskCache) Trim() error {
 		subdir := filepath.Join(c.dir, fmt.Sprintf("%02x", i))
 		c.trimSubdir(subdir, cutoff)
 	}
+	c.trimLowered(cutoff)
 
 	return nil
 }

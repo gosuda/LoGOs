@@ -39,16 +39,32 @@ func logosEjectGcflags(p *Package) []string {
 		// enabling source emission: the check flag runs only the
 		// verifier, and compilation is otherwise native. Listing
 		// lowers nothing for these packages, so it arms no check.
-		if logosEjectVerify && !p.Standard && p.Module != nil {
-			return []string{"-logos.eject_check"}
-		}
-		return nil
+		return logosEjectCheckFlags(p)
 	}
 	if p.Standard && !isEjectableGorootLogos(p.ImportPath) {
 		return nil
 	}
 	p.Internal.LogosEject = true
-	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(p.ImportPath)), "-logos.eject_importpath=" + p.ImportPath}
+	flags := logosEmissionFlags(p.ImportPath)
+	// An external test keeps its synthetic _test path as the identity of
+	// its generated helpers, but it compiles in its owner's directory:
+	// ejection requires generated imports visible from the owner, while
+	// listing also accepts the synthetic path the native build resolves.
+	if owner, ok := strings.CutSuffix(p.ImportPath, "_test"); ok && owner == p.ForTest {
+		flags = append(flags, "-logos.eject_visiblefrom="+owner)
+	}
+	return flags
+}
+
+func logosEjectCheckFlags(p *Package) []string {
+	if logosEjectVerify && !p.Standard && p.Module != nil {
+		return []string{"-logos.eject_check"}
+	}
+	return nil
+}
+
+func logosEmissionFlags(importPath string) []string {
+	flags := []string{"-logos.eject=" + filepath.Join(logosEjectDir, filepath.FromSlash(importPath)), "-logos.eject_importpath=" + importPath}
 	if logosEjectVerify {
 		flags = append(flags, "-logos.eject_verify")
 	}

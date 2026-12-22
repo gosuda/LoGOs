@@ -1,0 +1,23 @@
+
+env GOCACHE=$WORK/fresh-gocache
+
+mkdir $GOCACHE/logos-lowered/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef $GOCACHE/fuzz
+cp lowered.go $GOCACHE/logos-lowered/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+cp keep.txt $GOCACHE/fuzz/keep.txt
+
+exists $GOCACHE/logos-lowered/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lowered.go
+cmp $GOCACHE/logos-lowered/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lowered.go lowered.go
+exists $GOCACHE/fuzz/keep.txt
+cmp $GOCACHE/fuzz/keep.txt keep.txt
+
+go clean -cache
+
+! exists $GOCACHE/logos-lowered/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/lowered.go
+! exists $GOCACHE/logos-lowered
+exists $GOCACHE/fuzz/keep.txt
+cmp $GOCACHE/fuzz/keep.txt keep.txt
+
+-- lowered.go --
+package lowered
+-- keep.txt --
+unrelated cache data

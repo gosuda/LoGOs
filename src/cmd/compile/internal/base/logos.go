@@ -10,6 +10,9 @@ var LogosEject string
 
 var LogosEjectImportPath string
 
+// LogosEjectVisibleFrom is the physical owner path of an external test.
+var LogosEjectVisibleFrom string
+
 // LogosEjectVerify runs the eject portability verifier on packages
 // compiled with -logos.eject. Emission alone (logos list -export
 // -compiled) lowers without requiring upstream portability, so only
@@ -74,6 +77,7 @@ func logosRegisterFlags() {
 	flag.BoolVar(&LogosGoFacts, "logos.gofacts", false, "record per-parameter mutation facts for Go packages")
 	flag.StringVar(&LogosEject, "logos.eject", "", "write ejected Go sources to `directory`")
 	flag.StringVar(&LogosEjectImportPath, "logos.eject_importpath", "", "set the import path of the ejected package")
+	flag.StringVar(&LogosEjectVisibleFrom, "logos.eject_visiblefrom", "", "check generated test imports from the owner's import path")
 	flag.BoolVar(&LogosEjectVerify, "logos.eject_verify", false, "verify ejected portability for -logos.eject output")
 	flag.BoolVar(&LogosEjectCheck, "logos.eject_check", false, "verify ejected portability without emitting sources")
 	flag.BoolVar(&LogosEjectCheckPortability, "logos.eject_check_portability", false, "verify ejected portability without the rewrite-ambiguity refusal")

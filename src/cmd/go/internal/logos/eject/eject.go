@@ -42,6 +42,7 @@ import (
 	"cmd/go/internal/work"
 	"cmd/internal/logos/editmap"
 	"cmd/internal/logos/ejectpath"
+	"cmd/internal/logosowned"
 	"cmd/internal/sys"
 )
 
@@ -258,11 +259,12 @@ func ejectToDir(ctx context.Context, out string) {
 	// the export leaves behind keep the portability check only; the
 	// text rewrite never touches their files.
 	downgradeEjectCheckFlags(plan, out)
-	makeEjectStagingDirs(plan, staging, builds)
+	testStages := makeEjectStagingDirs(plan, staging, builds)
 	buildEjectRoots(moduleLoader, ctx, phaseOneRoots(plan))
 	if len(builds) > 0 {
 		stripEjectCopies(builds)
 		buildEjectRoots(moduleLoader, ctx, testBuildMains(builds))
+		mergeTestStages(testStages)
 	}
 	if stateDir != "" {
 		writeVariantState(plan, stateDir)
@@ -783,10 +785,12 @@ func collectTestBuilds(moduleLoader *modload.Loader, ctx context.Context, opts l
 	return builds
 }
 
+type testStage struct{ dir, owner string }
+
 // makeEjectStagingDirs creates one staging directory per emission
 // target, including test variants, so the compiler always finds its
 // -logos.eject directory.
-func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) {
+func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) []testStage {
 	mkdir := func(importPath string) {
 		if err := os.MkdirAll(filepath.Join(staging, filepath.FromSlash(importPath)), 0777); err != nil {
 			base.Fatalf("logos eject: %v", err)
@@ -798,10 +802,51 @@ func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) {
 	for _, p := range plan.gorootLogos {
 		mkdir(p.ImportPath)
 	}
+	var stages []testStage
 	for _, t := range builds {
 		for _, p := range []*load.Package{t.ptest, t.pxtest} {
-			if p != nil {
-				mkdir(p.ImportPath)
+			if p == nil || p.ForTest == "" || !p.Internal.LogosEject {
+				continue
+			}
+			mkdir(p.ForTest)
+			dir, err := os.MkdirTemp(staging, ".test-")
+			if err != nil {
+				base.Fatalf("logos eject: stage %s: %v", p.Desc(), err)
+			}
+			flags := slices.Clone(p.Internal.Gcflags)
+			for i, flag := range flags {
+				if strings.HasPrefix(flag, "-logos.eject=") {
+					flags[i] = "-logos.eject=" + dir
+				}
+			}
+			p.Internal.Gcflags = flags
+			stages = append(stages, testStage{dir, filepath.Join(staging, filepath.FromSlash(p.ForTest))})
+		}
+	}
+	return stages
+}
+
+// Publish the internal build's source and edit maps together, followed by
+// external tests. gatherOwnedRequests walks all stages, including production.
+func mergeTestStages(stages []testStage) {
+	for _, stage := range stages {
+		entries, err := os.ReadDir(stage.dir)
+		if err != nil {
+			base.Fatalf("logos eject: read test staging: %v", err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == logosowned.FileName {
+				continue
+			}
+			dst := filepath.Join(stage.owner, name)
+			if strings.HasSuffix(name, ".go") {
+				if err := os.Remove(dst + editmap.Suffix); err != nil && !os.IsNotExist(err) {
+					base.Fatalf("logos eject: remove old edit map: %v", err)
+				}
+			}
+			if err := os.Rename(filepath.Join(stage.dir, name), dst); err != nil {
+				base.Fatalf("logos eject: merge test emission: %v", err)
 			}
 		}
 	}
@@ -883,13 +928,11 @@ func stripEjectCopies(builds []testBuild) {
 	var mains []*load.Package
 	for _, t := range builds {
 		mains = append(mains, t.main)
-		if t.ptest != nil {
+		if t.ptest != nil && t.ptest.ForTest != "" {
 			keep[t.ptest] = true
-			t.ptest.Internal.LogosEject = true
 		}
 		if t.pxtest != nil {
 			keep[t.pxtest] = true
-			t.pxtest.Internal.LogosEject = true
 		}
 	}
 	for _, p := range load.PackageList(mains) {
@@ -906,7 +949,7 @@ func stripEjectCopies(builds []testBuild) {
 func withoutEjectFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
-		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") {
+		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") || strings.HasPrefix(f, "-logos.eject_visiblefrom=") {
 			continue
 		}
 		out = append(out, f)
