@@ -214,9 +214,8 @@ func TestProxyKeepsRealGoSiblingUnshadowed(t *testing.T) {
 			if realOpens != 1 {
 				t.Errorf("gopls received %d opens with the real Go source, want 1", realOpens)
 			}
-			// A collision may be rejected instead of assigning another virtual path.
-			if tt.goFile == "a/plain.go" && !edited {
-				t.Error("gopls did not receive the edited lowering for the distinct document")
+			if !edited {
+				t.Error("gopls did not receive the edited lowering alongside the real Go document")
 			}
 		})
 	}

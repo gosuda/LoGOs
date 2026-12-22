@@ -507,6 +507,7 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		if err == nil && pmain.Error == nil {
 			t.registerTestArchive(ptest, pxtest, rawTestImports, rawXTestImports, data)
 		}
+		checkLogosTestCapabilities(ld, p, ptest, pxtest, pmain)
 	}
 
 	if done != nil {
