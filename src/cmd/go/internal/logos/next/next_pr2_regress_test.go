@@ -60,3 +60,55 @@ func TestWalkGoFilesSkipsNestedModule(t *testing.T) {
 		t.Fatalf("rels=%#v, want [a.go]", rels)
 	}
 }
+
+func TestAssignTasksStandaloneVerifyCmd(t *testing.T) {
+	standalone := &scanState{
+		files:      map[string]*fileWork{},
+		order:      []string{"gen.go"},
+		standalone: map[string]bool{"gen.go": true},
+	}
+	standalone.assignTasks()
+	if len(standalone.tasks) != 1 {
+		t.Fatalf("standalone tasks = %d, want 1", len(standalone.tasks))
+	}
+	verify := standalone.tasks[0].VerifyCmd
+	if !strings.Contains(verify, "logos build -o <temporary-output> gen.lgo") {
+		t.Fatalf("standalone verification_cmd = %q, want named-file build of gen.lgo", verify)
+	}
+	if strings.Contains(verify, "logos list") {
+		t.Fatalf("standalone verification_cmd = %q, must not prescribe a directory build", verify)
+	}
+
+	member := &scanState{
+		files: map[string]*fileWork{},
+		order: []string{"skipped.go"},
+	}
+	member.assignTasks()
+	if len(member.tasks) != 1 {
+		t.Fatalf("member tasks = %d, want 1", len(member.tasks))
+	}
+	if verify := member.tasks[0].VerifyCmd; !strings.Contains(verify, "logos list -json .") || !strings.Contains(verify, "logos build .") {
+		t.Fatalf("member verification_cmd = %q, want directory verification", verify)
+	}
+}
+
+func TestIsStandaloneTool(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"generator beside a library", "//go:build ignore\n\npackage main\n\nfunc main() {}\n", true},
+		{"legacy build line", "// +build ignore\n\npackage main\n\nfunc main() {}\n", true},
+		{"ignored library file", "//go:build ignore\n\npackage sample\n", false},
+		{"ordinary main package", "package main\n\nfunc main() {}\n", false},
+		{"main for another target", "//go:build linux\n\npackage main\n\nfunc main() {}\n", false},
+		{"negated ignore", "//go:build !ignore\n\npackage main\n\nfunc main() {}\n", false},
+		{"ignore-like tag", "//go:build ignorefoo\n\npackage main\n\nfunc main() {}\n", false},
+		{"constraint after the package clause", "package main\n\n//go:build ignore\n", false},
+	} {
+		if got := isStandaloneTool([]byte(tc.src)); got != tc.want {
+			t.Fatalf("%s: isStandaloneTool = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

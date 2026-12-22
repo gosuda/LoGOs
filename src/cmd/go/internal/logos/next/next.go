@@ -13,6 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"internal/logosfile"
 	"io"
 	"maps"
@@ -190,10 +193,11 @@ func runNext(ctx context.Context, cmd *base.Command, args []string) {
 }
 
 type scanState struct {
-	files    map[string]*fileWork
-	order    []string
-	tasks    []planTask
-	snapshot *moduleSnapshot
+	files      map[string]*fileWork
+	order      []string
+	tasks      []planTask
+	snapshot   *moduleSnapshot
+	standalone map[string]bool
 }
 
 func scanModule(ctx context.Context, moddir string) *scanState {
@@ -424,6 +428,25 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 	}
 	s.order = slices.Sorted(maps.Values(known))
 	s.checkRenameOrder()
+	s.standalone = make(map[string]bool)
+	for _, rel := range s.order {
+		if s.files[rel] != nil || strings.HasSuffix(rel, "_test.go") {
+			continue
+		}
+		var data []byte
+		if s.snapshot != nil {
+			data = s.snapshot.sources[rel].data
+		} else {
+			var err error
+			data, err = os.ReadFile(filepath.Join(moddir, rel))
+			if err != nil {
+				base.Fatalf("logos next: %v", err)
+			}
+		}
+		if isStandaloneTool(data) {
+			s.standalone[rel] = true
+		}
+	}
 	s.assignTasks()
 }
 
@@ -623,6 +646,8 @@ func (s *scanState) assignTasks() {
 				const testVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in TestGoFiles or XTestGoFiles, then run logos test -c . to compile only, using the same matching settings for both commands"
 				if strings.HasSuffix(rel, "_test.go") {
 					verifyCmd = testVerifyCmd
+				} else if s.standalone[rel] {
+					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation", filepath.ToSlash(lgoName(rel)))
 				} else {
 					verifyCmd = regularVerifyCmd
 				}
@@ -645,6 +670,76 @@ func (s *scanState) assignTasks() {
 			s.tasks = append(s.tasks, task)
 		}
 	}
+}
+
+// isStandaloneTool reports whether source is a standalone tool: a
+// package main file whose build constraint requires the "ignore" tag.
+// Such files are excluded from package builds and run by naming the
+// file, so a directory build cannot verify the converted file when
+// the directory also holds a library package.
+func isStandaloneTool(source []byte) bool {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", source, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil || f.Name.Name != "main" {
+		return false
+	}
+	for _, group := range f.Comments {
+		for _, c := range group.List {
+			if c.Pos() >= f.Package {
+				continue
+			}
+			fields := strings.Fields(strings.TrimPrefix(c.Text, "//"))
+			if len(fields) < 2 {
+				continue
+			}
+			switch fields[0] {
+			case "go:build":
+				expr, err := constraint.Parse(c.Text)
+				if err == nil && requiresIgnoreTag(expr) {
+					return true
+				}
+			case "+build":
+				if requiresIgnorePlusBuild(fields[1:]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// requiresIgnoreTag reports whether the constraint expression requires
+// the special "ignore" build tag.
+func requiresIgnoreTag(x constraint.Expr) bool {
+	switch e := x.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == "ignore"
+	case *constraint.AndExpr:
+		return requiresIgnoreTag(e.X) || requiresIgnoreTag(e.Y)
+	case *constraint.OrExpr:
+		return requiresIgnoreTag(e.X) && requiresIgnoreTag(e.Y)
+	}
+	return false
+}
+
+// requiresIgnorePlusBuild reports whether a "// +build" line requires
+// the "ignore" tag in every space-separated alternative.
+func requiresIgnorePlusBuild(options []string) bool {
+	if len(options) == 0 {
+		return false
+	}
+	for _, option := range options {
+		requires := false
+		for _, tag := range strings.Split(option, ",") {
+			if tag == "ignore" {
+				requires = true
+			}
+		}
+		if !requires {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *scanState) checkRenameOrder() {
