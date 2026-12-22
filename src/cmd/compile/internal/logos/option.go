@@ -2859,6 +2859,16 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 	if !need {
 		return v
 	}
+	for i := range n {
+		rt := targets[i]
+		if rt == nil {
+			rt = recs[i]
+		}
+		wrap, _ := fl.needsWrap(v, recs[i], targets[i])
+		if !spellableType(rt, fl.pkg.tpkg) || wrap && !spellableType(recs[i], fl.pkg.tpkg) {
+			return fl.wrapTupleGeneric(v, recs, targets)
+		}
+	}
 	pos := v.Pos()
 	params := make([]*syntax.Field, n)
 	results := make([]*syntax.Field, n)
@@ -2913,12 +2923,86 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 		}),
 	}, pos)
 	out := callOf(pos, lit, []syntax.Expr{v})
+	fl.finishTupleWrap(v, out, "func("+strings.Join(pTexts, ", ")+") ("+strings.Join(rTexts, ", ")+") { return "+strings.Join(retTexts, ", ")+" }(", resultVars)
+	return out
+}
+
+func (fl *fileLower) wrapTupleGeneric(v syntax.Expr, recs, targets []types2.Type) syntax.Expr {
+	pos := v.Pos()
+	name := fmt.Sprintf("_logos_wrap%d", fl.pkg.siteSeq)
+	fl.pkg.siteSeq++
+	spell := func(t types2.Type) syntax.Expr {
+		typ, _, ok := fl.spellLoweredBoth(t, pos)
+		if !ok {
+			base.Fatalf("logos: cannot spell type %s of the option wrap at %s", t, pos.String())
+		}
+		return typ
+	}
+	sig := at(&syntax.FuncType{}, pos)
+	fn := at(&syntax.FuncDecl{Name: nameOf(pos, name), Type: sig}, pos)
+	rets := make([]syntax.Expr, len(recs))
+	resultVars := make([]*types2.Var, len(recs))
+	for i := range recs {
+		rt := targets[i]
+		if rt == nil {
+			rt = recs[i]
+		}
+		resultVars[i] = types2.NewParam(pos, fl.pkg.tpkg, "", rt)
+		tmp := fmt.Sprintf(optWrapTemp, i)
+		elem := fmt.Sprintf("_logos_T%d", i)
+		wrap, _ := fl.needsWrap(v, recs[i], targets[i])
+		var opt *types2.Option
+		if _, named := types2.Unalias(rt).(*types2.Named); wrap && !named {
+			opt = fl.asOption(rt)
+		}
+		var constraint, param, result syntax.Expr
+		switch {
+		case !wrap:
+			constraint = at(&syntax.InterfaceType{}, pos)
+			result = nameOf(pos, elem)
+			rets[i] = nameOf(pos, tmp)
+		case opt != nil && types2.Identical(opt.Elem, recs[i]):
+			fl.needRT = true
+			constraint = at(&syntax.InterfaceType{}, pos)
+			option := func() syntax.Expr {
+				return at(&syntax.IndexExpr{X: rtSel(pos, "Option"), Index: nameOf(pos, elem)}, pos)
+			}
+			result = option()
+			rets[i] = at(&syntax.CompositeLit{
+				Type: option(),
+				ElemList: []syntax.Expr{
+					at(&syntax.KeyValueExpr{Key: nameOf(pos, "Value"), Value: nameOf(pos, tmp)}, pos),
+					at(&syntax.KeyValueExpr{Key: nameOf(pos, "Present"), Value: nameOf(pos, "true")}, pos),
+				},
+				NKeys:  2,
+				Rbrace: pos,
+			}, pos)
+		default:
+			if opt != nil && types2.IsInterface(opt.Elem) {
+				constraint = spell(opt.Elem)
+			} else {
+				param = spell(recs[i])
+			}
+			result = spell(rt)
+			rets[i], _, _ = fl.wrapParts(nameOf(pos, tmp), recs[i], targets[i], pos)
+		}
+		if constraint != nil {
+			fn.TParamList = append(fn.TParamList, at(&syntax.Field{Name: nameOf(pos, elem), Type: constraint}, pos))
+			param = nameOf(pos, elem)
+		}
+		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, tmp), Type: param}, pos))
+		sig.ResultList = append(sig.ResultList, at(&syntax.Field{Type: result}, pos))
+	}
+	fn.Body = blockOf(pos, []syntax.Stmt{returnOf(pos, rets)})
+	fl.addPlatformHelper(fn)
+	out := callOf(pos, nameOf(pos, name), []syntax.Expr{v})
+	fl.finishTupleWrap(v, out, name+"(", resultVars)
+	return out
+}
+
+func (fl *fileLower) finishTupleWrap(v, out syntax.Expr, head string, resultVars []*types2.Var) {
 	vs := fl.wrapSpanOf(v)
-	fl.addT(vs.start, vs.end, cat(
-		gen("func("+strings.Join(pTexts, ", ")+") ("+strings.Join(rTexts, ", ")+") { return "+strings.Join(retTexts, ", ")+" }("),
-		fl.lazyText(vs),
-		gen(")"),
-	))
+	fl.addT(vs.start, vs.end, cat(gen(head), fl.lazyText(vs), gen(")")))
 	fl.wrapSpan[out] = vs
 	fl.wrapOwner[out] = fl.nextWrapID()
 	wrappedResults := types2.NewTuple(resultVars...)
@@ -2931,7 +3015,6 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 		tv.Type = wrappedResults
 		out.SetTypeInfo(tv)
 	}
-	return out
 }
 
 func (fl *fileLower) lowerOptReturn(s *syntax.ReturnStmt) {
