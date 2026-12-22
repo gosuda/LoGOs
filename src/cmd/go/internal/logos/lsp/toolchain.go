@@ -16,8 +16,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"cmd/go/internal/cfg"
@@ -30,6 +32,13 @@ type compiledPkg struct {
 	LogosFiles []compiledFile
 	LogosHints json.RawMessage
 	LogosDiags []json.RawMessage
+	Error      *compiledPkgError
+	DepsErrors []*compiledPkgError
+}
+
+type compiledPkgError struct {
+	Pos string `json:"Pos"`
+	Err string `json:"Err"`
 }
 
 type compiledFile struct {
@@ -110,11 +119,170 @@ func (ov *overlay) source(file string) string {
 	return file
 }
 
+func canonicalPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return abs
+	}
+	return filepath.Join(parent, filepath.Base(abs))
+}
+
+func canonicalDir(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(abs))
+	if err != nil {
+		return abs
+	}
+	return filepath.Join(parent, filepath.Base(abs))
+}
+
+// virtualGoMod returns a virtual go.mod for a module-free directory containing
+// loGo/s sources. cmd/go supports an overlay-only go.mod, so the real directory,
+// its siblings and assets stay in place.
+func virtualGoMod(dir string, buffers map[string][]byte, force bool) (string, []byte, bool, error) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		absDir = filepath.Clean(dir)
+	}
+	cleanDir := canonicalDir(dir)
+	hasLogos := false
+	for path := range buffers {
+		canonical := canonicalPath(path)
+		canonicalDir := filepath.Dir(canonical)
+		base := filepath.Base(canonical)
+		if base == "go.mod" || base == "go.work" && !force {
+			prefix := canonicalDir
+			if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+				prefix += string(filepath.Separator)
+			}
+			if canonicalDir == cleanDir || strings.HasPrefix(cleanDir, prefix) {
+				return "", nil, false, nil
+			}
+		}
+		if canonicalDir == cleanDir && logosfile.Is(base) {
+			hasLogos = true
+		}
+	}
+	if !hasLogos {
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			return "", nil, false, err
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if logosfile.Is(entry.Name()) {
+				hasLogos = true
+			}
+		}
+	}
+	if !hasLogos {
+		return "", nil, false, nil
+	}
+	if found, err := enclosingGoMod(absDir); err != nil {
+		return "", nil, false, err
+	} else if found {
+		return "", nil, false, nil
+	}
+	if found, err := enclosingGoMod(cleanDir); err != nil {
+		return "", nil, false, err
+	} else if found {
+		return "", nil, false, nil
+	}
+	return filepath.Join(absDir, "go.mod"), []byte("module logoslsp.local\n\ngo " + logosGoVersionLine() + "\n"), true, nil
+}
+
+func enclosingGoMod(dir string) (bool, error) {
+	abs := filepath.Clean(dir)
+	for {
+		if _, err := os.Lstat(filepath.Join(abs, "go.mod")); err == nil {
+			return true, nil
+		} else if !os.IsNotExist(err) {
+			return false, err
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return false, nil
+		}
+		abs = parent
+	}
+}
+
+func moduleRunDir(dir string, buffers map[string][]byte) (string, map[string][]byte, map[string]string) {
+	canonical := canonicalDir(dir)
+	if dirHasModuleContext(dir) || gopathAutoPreserve(dir) || !dirHasModuleContext(canonical) {
+		return dir, buffers, nil
+	}
+	lexical := filepath.Clean(dir)
+	spelled := map[string]string{canonical: lexical}
+	rekeyed := make(map[string][]byte, len(buffers))
+	for _, path := range slices.Sorted(maps.Keys(buffers)) {
+		target := canonicalPath(path)
+		parent := filepath.Dir(path)
+		if _, ok := rekeyed[target]; ok && parent != lexical {
+			continue
+		}
+		rekeyed[target] = buffers[path]
+		if _, ok := spelled[filepath.Dir(target)]; !ok {
+			spelled[filepath.Dir(target)] = parent
+		}
+	}
+	return canonical, rekeyed, spelled
+}
+
+func (r *listRun) respell(spelled map[string]string) {
+	for i := range r.pkgs {
+		if to, ok := spelled[filepath.Clean(r.pkgs[i].Dir)]; ok {
+			r.pkgs[i].Dir = to
+		}
+	}
+	diags := make(map[string][]Diagnostic, len(r.diags))
+	for dir, list := range r.diags {
+		if to, ok := spelled[dir]; ok {
+			dir = to
+			for i := range list {
+				list[i].File = filepath.Join(to, filepath.Base(list[i].File))
+				list[i].Raw = remapRawFile(list[i].Raw, list[i].File)
+			}
+		}
+		diags[dir] = append(diags[dir], list...)
+	}
+	r.diags = diags
+	for backing, path := range r.back {
+		if to, ok := spelled[filepath.Dir(path)]; ok {
+			r.back[backing] = filepath.Join(to, filepath.Base(path))
+		}
+	}
+	hints := make(map[string]json.RawMessage, len(r.hints))
+	for dir, report := range r.hints {
+		if to, ok := spelled[dir]; ok {
+			dir = to
+		}
+		hints[dir] = report
+	}
+	r.hints = hints
+}
+
 func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout, stderr []byte, err error) {
+	return t.runWithEnv(ctx, dir, nil, args...)
+}
+
+func (t *toolchain) runWithEnv(ctx context.Context, dir string, extra []string, args ...string) (stdout, stderr []byte, err error) {
 	cmd := exec.CommandContext(ctx, t.exe, args...)
 	cmd.Args[0] = "logos"
 	cmd.Dir = dir
-	cmd.Env = cfg.SelfEnv(cmd.Environ())
+	cmd.Env = append(cfg.SelfEnv(cmd.Environ()), extra...)
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	err = cmd.Run()
@@ -135,6 +303,202 @@ func runKey(dir string, buffers map[string][]byte) string {
 		h.Write(buffers[path])
 	}
 	return string(h.Sum(nil))
+}
+
+func dirHasModuleContext(dir string) bool {
+	if strings.EqualFold(cfg.Getenv("GO111MODULE"), "off") {
+		return true
+	}
+	if strings.Contains(cfg.Getenv("GOFLAGS"), "-modfile") {
+		return true
+	}
+	searchWork := true
+	switch cfg.Getenv("GOWORK") {
+	case "off":
+		searchWork = false
+	case "", "auto":
+		// Keep searching upward for a go.work file.
+	default:
+		return true
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return true
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(abs, "go.mod")); err == nil {
+			return true
+		} else if err != nil && !os.IsNotExist(err) {
+			return true
+		}
+		if searchWork {
+			if _, err := os.Stat(filepath.Join(abs, "go.work")); err == nil {
+				return true
+			} else if err != nil && !os.IsNotExist(err) {
+				return true
+			}
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return false
+		}
+		abs = parent
+	}
+}
+
+func dirWithin(dir, root string) bool {
+	dir = filepath.Clean(dir)
+	root = filepath.Clean(root)
+	if dir == root {
+		return true
+	}
+	prefix := root
+	if !strings.HasSuffix(prefix, string(filepath.Separator)) {
+		prefix += string(filepath.Separator)
+	}
+	return strings.HasPrefix(dir, prefix)
+}
+
+func workspaceOnlyContext(dir string) bool {
+	if strings.EqualFold(cfg.Getenv("GO111MODULE"), "off") {
+		return false
+	}
+	if strings.Contains(cfg.Getenv("GOFLAGS"), "-modfile") {
+		return false
+	}
+	switch cfg.Getenv("GOWORK") {
+	case "off":
+		return false
+	case "", "auto":
+		// Keep searching upward for a go.work file.
+	default:
+		return true
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return false
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(abs, "go.mod")); err == nil {
+			return false
+		} else if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		if _, err := os.Stat(filepath.Join(abs, "go.work")); err == nil {
+			return true
+		} else if err != nil && !os.IsNotExist(err) {
+			return false
+		}
+		parent := filepath.Dir(abs)
+		if parent == abs {
+			return false
+		}
+		abs = parent
+	}
+}
+
+func inGopathSrc(dir string) bool {
+	canonical := canonicalDir(dir)
+	for _, gopath := range filepath.SplitList(cfg.Getenv("GOPATH")) {
+		if gopath == "" {
+			continue
+		}
+		src := filepath.Join(gopath, "src")
+		canonicalSrc := canonicalDir(src)
+		if dirWithin(dir, src) || dirWithin(canonical, src) || dirWithin(dir, canonicalSrc) || dirWithin(canonical, canonicalSrc) {
+			return true
+		}
+	}
+	return false
+}
+
+func gopathAutoPreserve(dir string) bool {
+	return strings.EqualFold(cfg.Getenv("GO111MODULE"), "auto") && !dirHasModuleContext(dir) && inGopathSrc(dir)
+}
+
+func atTempRoot(dir string) bool {
+	return canonicalDir(dir) == canonicalDir(os.TempDir())
+}
+
+func runQuality(last *listRun, dir string) (clean, found bool, logos int) {
+	if last == nil {
+		return false, false, 0
+	}
+	clean = true
+	target := canonicalDir(dir)
+	for _, p := range last.pkgs {
+		logos += len(p.LogosFiles)
+		if p.Standard {
+			continue
+		}
+		if p.Error != nil && p.Error.Err != "" {
+			clean = false
+		}
+		for _, depErr := range p.DepsErrors {
+			if depErr != nil && depErr.Err != "" {
+				clean = false
+			}
+		}
+		if p.Dir == "" {
+			continue
+		}
+		if canonicalDir(p.Dir) == target {
+			found = true
+		}
+	}
+	clean = clean && found
+	return clean, found, logos
+}
+
+func usableRun(last *listRun, dir string) bool {
+	if last == nil {
+		return false
+	}
+	clean, _, _ := runQuality(last, dir)
+	return clean
+}
+
+func betterRun(a, b *listRun, dir string) bool {
+	aClean, aFound, aLogos := runQuality(a, dir)
+	bClean, bFound, bLogos := runQuality(b, dir)
+	if aClean != bClean {
+		return aClean
+	}
+	if aFound != bFound {
+		return aFound
+	}
+	return aLogos > bLogos
+}
+
+func logosGoVersionLine() string {
+	v := strings.TrimSpace(runtime.Version())
+	for {
+		if strings.HasPrefix(v, "devel ") {
+			v = strings.TrimSpace(strings.TrimPrefix(v, "devel "))
+			continue
+		}
+		if strings.HasPrefix(v, "go") {
+			v = strings.TrimPrefix(v, "go")
+			continue
+		}
+		break
+	}
+	end := 0
+	for end < len(v) && ((v[end] >= '0' && v[end] <= '9') || v[end] == '.') {
+		end++
+	}
+	v = strings.Trim(v[:end], ".")
+	parts := strings.Split(v, ".")
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "1.27"
+	}
+	return parts[0] + "." + parts[1]
+}
+
+type runAttempt struct {
+	env             []string
+	forceVirtual    bool
+	suppressVirtual bool
 }
 
 func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
@@ -160,8 +524,55 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	return last, nil
 }
 
-func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]byte) (run *listRun, err error) {
-	ov, err := newOverlay(buffers)
+func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
+	runDir, runBuffers, spelled := moduleRunDir(dir, buffers)
+	attempts := []runAttempt{{}}
+	if atTempRoot(runDir) {
+		attempts = append(attempts, runAttempt{env: []string{"GO111MODULE=off", "GOWORK=off"}, suppressVirtual: true})
+	} else if workspaceOnlyContext(runDir) {
+		attempts = append(attempts, runAttempt{env: []string{"GOWORK=off"}, forceVirtual: true})
+	} else if gopathAutoPreserve(runDir) {
+		attempts = append(attempts, runAttempt{forceVirtual: true})
+	}
+	var last *listRun
+	var err error
+	for _, att := range attempts {
+		var run *listRun
+		run, err = t.attemptRun(ctx, runDir, runBuffers, att)
+		if err != nil {
+			continue
+		}
+		if last == nil || betterRun(run, last, runDir) {
+			last = run
+		}
+		if usableRun(run, runDir) {
+			last = run
+			break
+		}
+	}
+	if last == nil {
+		return nil, err
+	}
+	last.respell(spelled)
+	return last, nil
+}
+
+func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[string][]byte, att runAttempt) (run *listRun, err error) {
+	overlayBuffers := buffers
+	if !att.suppressVirtual && (att.forceVirtual || (!dirHasModuleContext(dir) && !gopathAutoPreserve(dir))) {
+		path, data, ok, verr := virtualGoMod(dir, buffers, att.forceVirtual)
+		if verr != nil {
+			return nil, verr
+		}
+		if ok {
+			overlayBuffers = make(map[string][]byte, len(buffers)+1)
+			maps.Copy(overlayBuffers, buffers)
+			if _, exists := overlayBuffers[path]; !exists {
+				overlayBuffers[path] = data
+			}
+		}
+	}
+	ov, err := newOverlay(overlayBuffers)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +581,8 @@ func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]b
 			err = rerr
 		}
 	}()
-	stdout, stderr, err := t.run(ctx, dir, "list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay="+ov.json, ".")
+	var stdout, stderr []byte
+	stdout, stderr, err = t.runWithEnv(ctx, dir, att.env, "list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay="+ov.json, ".")
 	if err != nil {
 		return nil, err
 	}
@@ -251,6 +663,14 @@ func (last *listRun) lowering(buffers map[string][]byte) *Lowering {
 	for _, p := range last.pkgs {
 		if p.Standard {
 			continue
+		}
+		if p.Error != nil && p.Error.Err != "" {
+			low.UnresolvedImport = true
+		}
+		for _, depErr := range p.DepsErrors {
+			if depErr != nil && depErr.Err != "" {
+				low.UnresolvedImport = true
+			}
 		}
 		low.Dirs = append(low.Dirs, filepath.Clean(p.Dir))
 		names := make(map[string]compiledFile, len(p.LogosFiles))
