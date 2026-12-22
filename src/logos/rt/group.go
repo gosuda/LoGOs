@@ -145,17 +145,21 @@ func (g *Group) run(f func(context.Context) error) {
 	defer g.childDone()
 	logosTagGroup(g.slot)
 	defer logosTagGroup(0)
-	if err := childError(g.ctx, f); err != nil {
+	if err := childError(g.ctx, f, g.fail); err != nil {
 		g.fail(err)
 	}
 }
 
 // A recovered panic(nil) returns to run, but Goexit only runs the defers.
-func childError(ctx context.Context, f func(context.Context) error) (err error) {
+func childError(ctx context.Context, f func(context.Context) error, fail func(error)) (err error) {
 	returned := false
 	defer func() {
 		if !returned {
-			err = &PanicError{Value: recover(), Stack: stackTrace()}
+			if p := recover(); p != nil {
+				fail(&PanicError{Value: p, Stack: stackTrace()})
+			} else {
+				err = &PanicError{Value: p, Stack: stackTrace()}
+			}
 		}
 	}()
 	err = f(ctx)

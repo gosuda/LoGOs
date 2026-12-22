@@ -120,6 +120,31 @@ func runPanicJobs(t *testing.T, boundary string, jobs []int, work func(context.C
 	return result, err
 }
 
+func TestGroupStageGoexitCleanupPanic(t *testing.T) {
+	for _, boundary := range []string{"GroupSeq", "GroupSeqUnordered", "GroupChan", "GroupChanUnordered"} {
+		t.Run(boundary, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				work := func(ctx context.Context, i int) (int, bool, error) {
+					defer panic("cleanup failed")
+					runtime.Goexit()
+					return 0, false, nil
+				}
+				_, err := runPanicJobs(t, boundary, []int{0}, work)
+				p, ok := err.(*PanicError)
+				if !ok || p == nil {
+					t.Fatalf("got %T, want *PanicError", err)
+				}
+				if p.Value != "cleanup failed" {
+					t.Errorf("panic value = %v (%T), want %q", p.Value, p.Value, "cleanup failed")
+				}
+				if !bytes.Contains(p.Stack, []byte("TestGroupStageGoexitCleanupPanic")) {
+					t.Errorf("stack does not contain test name:\n%s", p.Stack)
+				}
+			})
+		})
+	}
+}
+
 func panicStage(ctx context.Context, boundary string, jobs []int, work func(context.Context, int) (int, bool, error)) iter.Seq2[int, error] {
 	switch boundary {
 	case "GroupSeq", "GroupSeqUnordered":

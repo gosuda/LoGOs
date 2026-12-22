@@ -85,11 +85,12 @@ func GroupChanUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int
 }
 
 type groupItem[R any] struct {
-	idx     int
-	keep    bool
-	unowned bool
-	r       R
-	err     error
+	idx      int
+	keep     bool
+	unowned  bool
+	finished bool
+	r        R
+	err      error
 }
 
 type groupJob[S any] struct {
@@ -278,7 +279,9 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 		if it.err != nil && s.completion {
 			return it.err
 		}
-		s.finish(it)
+		if !it.finished {
+			s.finish(it)
+		}
 	}
 }
 
@@ -298,6 +301,13 @@ func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it group
 			s.cancel()
 		default:
 			it.err = &PanicError{Value: p, Stack: stackTrace()}
+			if p != nil {
+				it.finished = true
+				s.finish(it)
+				if s.completion {
+					s.g.fail(it.err)
+				}
+			}
 		}
 	}()
 	it.r, it.keep, it.err = s.f(ctx, j.v)
