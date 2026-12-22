@@ -346,6 +346,9 @@ func buildNextTestMain(ctx context.Context, moduleLoader *modload.Loader, opts l
 	}
 	pmain, _, _, perr := load.TestPackagesFor(moduleLoader, ctx, opts, p, nil)
 	if perr != nil {
+		if load.LogosReportJSONError(perr) {
+			base.ExitIfErrors()
+		}
 		base.Fatalf("logos next: %v", perr)
 	}
 	if pmain == nil {

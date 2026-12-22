@@ -1,0 +1,311 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=$PWD/go.work
+mkdir $WORK/bin
+
+# A malformed logos.toml fails only the affected module's test binaries.
+# The parse error is printed once, healthy workspace modules still run,
+# and -json test events are still emitted for every package.
+! logos test ./...
+stderr -count=1 'logos\.toml'
+stdout 'ok\s+example\.com/good\s'
+stdout 'FAIL\s+example\.com/bad/p1\s+\[(setup|build) failed\]'
+stdout 'FAIL\s+example\.com/bad/p2\s+\[(setup|build) failed\]'
+! stdout 'ok\s+example\.com/bad'
+
+! logos test -json ./...
+stdout -count=1 'logos\.toml'
+stdout '"Action":"pass","Package":"example\.com/good"'
+stdout '"Action":"fail","Package":"example\.com/bad/p1"'
+stdout '"Action":"fail","Package":"example\.com/bad/p2"'
+
+env GOWORK=off
+
+# A linker that fails after printing only a warning record still
+# reports the failure itself, in text and --json-diagnostics modes.
+# A denial record suppresses the plain failure line.
+cd warnmod
+go build -o $WORK/failtop$GOEXE ./cmd/failtop
+logos build --json-diagnostics -o $WORK/warnbin$GOEXE .
+stderr -count=1 '^\{.*capabilities::unauthorized_reflect.*\}$'
+stderr -count=1 '"severity":"warn"'
+
+env GOCACHE=$WORK/warncache
+! logos build --json-diagnostics -toolexec=$WORK/failtop$GOEXE -o $WORK/failbin$GOEXE .
+stderr -count=1 '^\{.*capabilities::unauthorized_reflect.*\}$'
+stderr -count=1 'exit status 1'
+
+! logos build -toolexec=$WORK/failtop$GOEXE -o $WORK/failbin$GOEXE .
+stderr -count=1 'capabilities::unauthorized_reflect'
+
+! logos build -json --json-diagnostics -toolexec=$WORK/failtop$GOEXE -o $WORK/failbin$GOEXE .
+stderr -count=1 '^\{.*capabilities::unauthorized_reflect.*\}$'
+stdout -count=1 'exit status 1'
+
+cp deny.toml logos.toml
+! logos build --json-diagnostics -toolexec=$WORK/failtop$GOEXE -o $WORK/failbin$GOEXE .
+stderr -count=1 '^\{.*capabilities::unauthorized_reflect.*\}$'
+stderr -count=1 '"severity":"deny"'
+! stderr 'exit status 1'
+cd ..
+
+# A shared library built from named files belongs to the module that
+# contains them, so the linker receives that module's logos.toml
+# policy instead of the built-in defaults. The -toolexec helper records the -logos.cap file the linker received; the package-pattern build is the control.
+mkdir $WORK/caps
+cd caphelper
+go build -o $WORK/caphelper$GOEXE .
+cd ..
+cd sharedlib
+env CAPLOG=$WORK/caps/package.log
+[buildmode:shared] ? logos build -x -buildmode=shared -toolexec=$WORK/caphelper$GOEXE .
+[buildmode:shared] stderr '-logos\.cap='
+env CAPLOG=$WORK/caps/named.log
+[buildmode:shared] grep '"transitive_exec":"allow"' $WORK/caps/package.log
+[buildmode:shared] ? logos build -x -buildmode=shared -toolexec=$WORK/caphelper$GOEXE lib.lgo
+[buildmode:shared] stderr '-logos\.cap='
+[buildmode:shared] grep '"transitive_exec":"allow"' $WORK/caps/named.log
+[buildmode:shared] ! grep '"transitive_exec":"deny"' $WORK/caps/named.log
+cd ..
+
+-- go.work --
+go 1.27
+
+use (
+	./bad
+	./good
+)
+-- bad/go.mod --
+module example.com/bad
+
+go 1.27
+-- bad/logos.toml --
+[capabilities
+transitive_net = "allow"
+-- bad/p1/p1.go --
+package p1
+
+func Answer() int { return 1 }
+-- bad/p1/p1_test.go --
+package p1
+
+import "testing"
+
+func TestAnswer(t *testing.T) {
+	if Answer() != 1 {
+		t.Fatal("want 1")
+	}
+}
+-- bad/p2/p2.go --
+package p2
+
+func Answer() int { return 2 }
+-- bad/p2/p2_test.go --
+package p2
+
+import "testing"
+
+func TestAnswer(t *testing.T) {
+	if Answer() != 2 {
+		t.Fatal("want 2")
+	}
+}
+-- good/go.mod --
+module example.com/good
+
+go 1.27
+-- good/good.go --
+package good
+
+func Answer() int { return 3 }
+-- good/good_test.go --
+package good
+
+import "testing"
+
+func TestAnswer(t *testing.T) {
+	if Answer() != 3 {
+		t.Fatal("want 3")
+	}
+}
+-- warnmod/go.mod --
+module example.com/warnmod
+
+go 1.27
+require example.com/warnprovider v0.0.0
+replace example.com/warnprovider => ../warnprovider
+-- warnmod/logos.toml --
+[capabilities]
+transitive_reflect = "warn"
+-- warnmod/deny.toml --
+[capabilities]
+transitive_reflect = "deny"
+-- warnmod/main.go --
+package main
+
+import "example.com/warnprovider/look"
+
+func main() { look.Both(17) }
+-- warnprovider/go.mod --
+module example.com/warnprovider
+
+go 1.27
+-- warnprovider/look/look.go --
+package look
+
+import "reflect"
+
+var Type reflect.Type
+
+//go:noinline
+func Both(x any) {
+	Type = reflect.TypeOf(x)
+}
+-- warnmod/cmd/failtop/main.go --
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+func main() {
+	tool, args := os.Args[1], os.Args[2:]
+	cmd := exec.Command(tool, args...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	err := cmd.Run()
+	if len(args) > 0 && args[0] == "-V=full" {
+		if err != nil {
+			os.Exit(1)
+		}
+		return
+	}
+	if filepath.Base(tool) == "link" {
+		os.Exit(1)
+	}
+	if err != nil {
+		os.Exit(1)
+	}
+}
+-- sharedlib/go.mod --
+module example.com/sharedlib
+
+go 1.27
+-- sharedlib/logos.toml --
+[capabilities]
+transitive_exec = "allow"
+-- sharedlib/lib.lgo --
+package sharedlib
+
+import "syscall"
+
+//go:noinline
+func Run() error {
+	return syscall.Exec("/bin/true", nil, nil)
+}
+-- caphelper/go.mod --
+module caphelper
+
+go 1.27
+-- caphelper/main.go --
+package main
+
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+func isLinkTool(tool string) bool {
+	base := filepath.Base(tool)
+	base = strings.TrimSuffix(base, ".exe")
+	return base == "link"
+}
+
+func isVersionQuery(args []string) bool {
+	for _, arg := range args {
+		if arg == "-V" || strings.HasPrefix(arg, "-V=") {
+			return true
+		}
+	}
+	return false
+}
+
+func capFilePath(args []string) string {
+	for i, arg := range args {
+		trimmed := strings.TrimLeft(arg, "-")
+		if trimmed == "logos.cap" {
+			if i+1 < len(args) {
+				return args[i+1]
+			}
+			return ""
+		}
+		if strings.HasPrefix(trimmed, "logos.cap=") {
+			return strings.TrimPrefix(trimmed, "logos.cap=")
+		}
+	}
+	return ""
+}
+
+func record(capPath string) {
+	logPath := os.Getenv("CAPLOG")
+	if logPath == "" {
+		return
+	}
+	var content []byte
+	if capPath != "" {
+		if data, err := os.ReadFile(capPath); err != nil {
+			content = []byte("unreadable: " + err.Error() + "\n")
+		} else if len(data) > 0 {
+			content = data
+			if !bytes.HasSuffix(content, []byte("\n")) {
+				content = append(content, '\n')
+			}
+		}
+	}
+	if len(content) == 0 {
+		content = []byte("none\n")
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "caphelper: %v\n", err)
+		return
+	}
+	if _, err := f.Write(content); err != nil {
+		fmt.Fprintf(os.Stderr, "caphelper: %v\n", err)
+	}
+	if err := f.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "caphelper: %v\n", err)
+	}
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "caphelper: no tool to run")
+		os.Exit(1)
+	}
+	tool := os.Args[1]
+	args := os.Args[2:]
+	if isLinkTool(tool) && !isVersionQuery(args) {
+		record(capFilePath(args))
+	}
+	cmd := exec.Command(tool, args...)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		if exitErr, ok := err.(*exec.ExitError); ok {
+			if code := exitErr.ExitCode(); code > 0 {
+				os.Exit(code)
+			}
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "caphelper: %v\n", err)
+		os.Exit(1)
+	}
+}

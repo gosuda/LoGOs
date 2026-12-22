@@ -40,3 +40,14 @@ func SetUnboundedAt(count int) int {
 	unboundedAt = count
 	return old
 }
+
+// HoldWatchdog models an armed timer whose callback has been dispatched
+// but has not yet entered the group. Call before advancing the fake clock.
+func (g *Group) HoldWatchdog() func() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.watchdog.Stop() {
+		panic("watchdog already fired")
+	}
+	return g.reportStalled
+}

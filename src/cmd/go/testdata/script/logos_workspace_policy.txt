@@ -1,0 +1,215 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=$PWD/go.work
+mkdir $WORK/bin $WORK/plain b/bridge
+cp a/bridge/bridge.go b/bridge/bridge.go
+env UNSAFE='Transitive dependency ''example.com/dep'' imports ''unsafe'''
+env EXEC='Transitive dependency ''example.com/dep'' reaches ''os.startProcess'''
+
+# Both mains reach dep through the other member. The bridge imports unsafe
+# too: it is first party, but it is neither a policy root nor a traversal stop.
+cp allow.toml a/logos.toml
+cp unsafe.toml b/logos.toml
+logos build -o $WORK/bin/ ./a
+! stderr 'capabilities::'
+! logos build -o $WORK/bin/ ./a ./b
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+stderr -count=1 'capabilities::'
+stderr '1\. example\.com/b\s+2\.\s+-> example\.com/a/bridge\s+3\.\s+-> example\.com/dep\s+4\.\s+-> unsafe'
+! logos build -o $WORK/bin/ ./b ./a
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+stderr '1\. example\.com/b\s+2\.\s+-> example\.com/a/bridge'
+cd a
+! logos build -o $WORK/bin/ ../b
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+cd ../b
+logos build -o $WORK/bin/ ../a
+! stderr 'capabilities::'
+cd ..
+
+# Swap only the policies. The previously permitted target now owns the error.
+cp unsafe.toml a/logos.toml
+cp allow.toml b/logos.toml
+logos build -o $WORK/bin/ ./b
+! stderr 'capabilities::'
+! logos build -o $WORK/bin/ ./b ./a
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+stderr -count=1 'capabilities::'
+stderr '1\. example\.com/a\s+2\.\s+-> example\.com/b/bridge\s+3\.\s+-> example\.com/dep\s+4\.\s+-> unsafe'
+! logos build -o $WORK/bin/ ./a ./b
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+stderr '1\. example\.com/a\s+2\.\s+-> example\.com/b/bridge'
+cd b
+! logos build -o $WORK/bin/ ../a
+stderr -count=1 'ERROR \[capabilities::unauthorized_unsafe\]: '$UNSAFE
+cd ../a
+logos build -o $WORK/bin/ ../b
+! stderr 'capabilities::'
+cd ..
+
+# Introduce the exec sink only after the load checks. Warm both links under
+# allow, then change only b's policy. Both packages must still load.
+cp exec.src dep/dep.go
+cp allow.toml a/logos.toml
+cd a
+logos build -o $WORK/bin/ . ../b
+! stderr 'capabilities::'
+cd ..
+cp exec.toml b/logos.toml
+logos list ./a ./b
+! stderr 'capabilities::'
+logos build -o $WORK/bin/ ./a
+! stderr 'capabilities::'
+! logos build -o $WORK/bin/ ./a ./b
+stderr '^# example\.com/b$'
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+! logos build -o $WORK/bin/ ./b ./a
+stderr '^# example\.com/b$'
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+cd a
+! logos build -o $WORK/bin/ ../b
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+cd ../b
+logos build -o $WORK/bin/ ../a
+! stderr 'capabilities::'
+logos test -c -o $WORK/bin/a.test$GOEXE ../a
+! stderr 'capabilities::'
+cd ..
+
+# Reuse the outputs and cache, including the synthetic test main. No binary runs.
+cp exec.toml a/logos.toml
+cp allow.toml b/logos.toml
+logos list ./b ./a
+! stderr 'capabilities::'
+logos build -o $WORK/bin/ ./b
+! stderr 'capabilities::'
+! logos build -o $WORK/bin/ ./b ./a
+stderr '^# example\.com/a$'
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+! logos build -o $WORK/bin/ ./a ./b
+stderr '^# example\.com/a$'
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+cd b
+! logos build -o $WORK/bin/ ../a
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+! logos test -c -o $WORK/bin/a.test$GOEXE ../a
+stderr -count=1 'ERROR \[capabilities::unauthorized_exec\]: '$EXEC
+cd ../a
+logos build -o $WORK/bin/ ../b
+! stderr 'capabilities::'
+cd ../plainmod
+env GOWORK=off
+go build -o $WORK/plain/plainmod$GOEXE .
+! stderr 'capabilities::'
+
+-- go.work --
+go 1.27
+
+use (
+	./a
+	./b
+)
+
+replace example.com/dep => ./dep
+
+-- allow.toml --
+[capabilities]
+transitive_unsafe = "allow"
+transitive_exec = "allow"
+
+-- unsafe.toml --
+[capabilities]
+transitive_unsafe = "deny"
+transitive_exec = "allow"
+
+-- exec.toml --
+[capabilities]
+transitive_unsafe = "allow"
+transitive_exec = "deny"
+
+-- a/go.mod --
+module example.com/a
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+-- b/go.mod --
+module example.com/b
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+-- a/main.go --
+package main
+
+import "example.com/b/bridge"
+
+func main() { bridge.Run() }
+
+-- b/main.go --
+package main
+
+import "example.com/a/bridge"
+
+func main() { bridge.Run() }
+
+-- a/bridge/bridge.go --
+package bridge
+
+import (
+	_ "unsafe"
+
+	"example.com/dep"
+)
+
+//go:noinline
+func Run() { dep.Run() }
+
+-- a/main_test.go --
+package main_test
+
+import (
+	"testing"
+
+	"example.com/b/bridge"
+)
+
+func TestBridge(t *testing.T) { bridge.Run() }
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/dep.go --
+package dep
+
+import "unsafe"
+
+func Run() { println(unsafe.Sizeof(uintptr(0))) }
+
+-- exec.src --
+package dep
+
+import "os/exec"
+
+//go:noinline
+func Run() { _ = exec.Command("true").Run() }
+
+-- plainmod/go.mod --
+module example.com/plainmod
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep => ../dep
+
+-- plainmod/main.go --
+package main
+
+import "example.com/dep"
+
+func main() { dep.Run() }

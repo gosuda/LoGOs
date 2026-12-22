@@ -36,19 +36,19 @@ func TestWasmLoaderRegistered(t *testing.T) {
 func TestWasmLoaderContract(t *testing.T) {
 	for _, part := range []string{
 		`import "./wasm_exec.js";`,
-		"export async function instantiateLogos(wasmBytes, imports)",
-		"const getMem = () => new Uint8Array((wasmExports.mem ?? wasmExports.memory).buffer);",
-		"throw new Error(readErrorString(wasmExports, getMem))",
-		"wasmExports._logos_errmsg_ptr()",
-		"wasmExports._logos_errmsg_len()",
-		"wasmExports._logos_scratch_alloc(",
-		"wasmExports._logos_scratch_reset(",
+		"export async function instantiateLogos(bytes, imports, {argv,env,exit}={})",
+		"const getMem = () => new Uint8Array((w.mem ?? w.memory).buffer);",
+		"throw new Error(new TextDecoder().decode(",
+		"w._logos_errmsg_ptr()",
+		"w._logos_errmsg_len()",
+		"w._logos_scratch_alloc(",
+		"w._logos_scratch_reset(",
 	} {
 		if !strings.Contains(cfg.WasmLoader, part) {
 			t.Errorf("loader lacks %q", part)
 		}
 	}
-	if n := strings.Count(cfg.WasmLoader, "wasmExports.mem"); n != 2 {
+	if n := strings.Count(cfg.WasmLoader, "w.mem"); n != 2 {
 		t.Errorf("loader names the memory export in %d places, want only the getMem closure", n)
 	}
 	if n := strings.Count(cfg.WasmLoader, "getMem()"); n < 3 {
