@@ -1098,3 +1098,32 @@ func TestOptionalPendingSharedAcrossProcesses(t *testing.T) {
 	}
 	mustReserveWrite(t, c, probe, 700)(false, 0)
 }
+
+func TestRecordOptionalSightingBoundedHistory(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 1<<20, 2)
+	keys := []ActionID{admissionKey(201), admissionKey(202), admissionKey(203)}
+	now := time.Now()
+	for i, key := range keys {
+		c.recordExecutableSighting(key, 100000)
+		matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%x-*", key)))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("sighting %d files = %v, err = %v, want 1", i, matches, err)
+		}
+		when := now.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(matches[0], when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, "*")); err != nil || len(matches) != 2 {
+		t.Fatalf("sighting files after bound = %v, err = %v, want 2", matches, err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%x-*", keys[0]))); err != nil || len(matches) != 0 {
+		t.Fatalf("oldest sighting files = %v, err = %v, want none", matches, err)
+	}
+	release, admitted := c.reserveOptionalExecutable(keys[2], 100000)
+	if !admitted {
+		t.Fatal("newest sighting did not admit reserve")
+	}
+	release(false, 0)
+}

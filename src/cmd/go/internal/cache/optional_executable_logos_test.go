@@ -350,7 +350,7 @@ func openExecutableTrialCache(t *testing.T, dir string, limit int64) *DiskCache 
 func TestPutExecutableOptionalBudgetTrialSharedBudget(t *testing.T) {
 	dir := t.TempDir()
 	const payloadSize = 256 << 10
-	const limit = int64(7) * (int64(payloadSize) + int64(entrySize))
+	const limit = int64(4) * (int64(payloadSize) + int64(entrySize))
 
 	c1 := openExecutableTrialCache(t, dir, limit)
 
@@ -399,8 +399,7 @@ func TestPutExecutableOptionalBudgetTrialSharedBudget(t *testing.T) {
 		}
 	}
 
-	// First sighting of a large executable is refused; the repeat stores it.
-	// The repeat sighting is admitted and commits its payload plus one entrySize.
+	// First sighting of a large executable is refused; the repeat stores it within one payload-plus-entry charge.
 	id1 := ActionID(dummyID(730))
 	payload1 := bytes.Repeat([]byte("a"), payloadSize)
 	wantSkipped(c1, id1, payload1)
@@ -488,7 +487,7 @@ func TestPutExecutableOptionalBudgetTrialSmallFirstSeen(t *testing.T) {
 func TestPutExecutableOptionalBudgetTrialGrowthCommitsActualOnce(t *testing.T) {
 	dir := t.TempDir()
 	// The limit admits two 256 KiB commits at their actual size.
-	c := openExecutableTrialCache(t, dir, 3*((256<<10)+int64(entrySize)))
+	c := openExecutableTrialCache(t, dir, 2*((256<<10)+int64(entrySize)))
 
 	// The estimate (100 bytes) is small, but the hashed payload is
 	// 256 KiB. Admission is re-checked at the actual size on growth, and
@@ -549,7 +548,7 @@ func TestPutExecutableOptionalBudgetTrialGrowthCommitsActualOnce(t *testing.T) {
 func TestPutExecutableOptionalBudgetTrialIdenticalPayloadChargesPayload(t *testing.T) {
 	dir := t.TempDir()
 	const payloadSize = 256 << 10
-	limit := int64(4*payloadSize) + 4*int64(entrySize)
+	limit := int64(2*payloadSize) + 2*int64(entrySize)
 	c := openExecutableTrialCache(t, dir, limit)
 
 	wantSkipped := func(id ActionID, payload []byte) {
@@ -585,7 +584,7 @@ func TestPutExecutableOptionalBudgetTrialIdenticalPayloadChargesPayload(t *testi
 	wantStored(id1, payload)
 
 	// Same payload and name under a different ActionID: the executable
-	// output already exists and is retained, but this commit charges
+	// output already exists and is retained, but admission charges
 	// the full payload again.
 	inner := filepath.Join(c.fileName(sha256.Sum256(payload), "d"), "tool")
 	before, err := os.Stat(inner)
@@ -611,7 +610,7 @@ func TestPutExecutableOptionalBudgetTrialIdenticalPayloadChargesPayload(t *testi
 
 func TestPutExecutableOptionalBudgetTrialIndexFailureRetainsPayloadOnce(t *testing.T) {
 	const size = 64 << 10
-	c := openExecutableTrialCache(t, t.TempDir(), 2*(size+int64(entrySize)))
+	c := openExecutableTrialCache(t, t.TempDir(), 2*size+int64(entrySize))
 	id := ActionID(dummyID(780))
 	data := bytes.Repeat([]byte("x"), size)
 	put := func() error {
@@ -659,11 +658,8 @@ func TestPutExecutableOptionalBudgetTrialIndexFailureRetainsPayloadOnce(t *testi
 func TestPutExecutableOptionalBudgetTrialSameSizeMismatchChargesPayload(t *testing.T) {
 	dir := t.TempDir()
 	const payloadSize = 256 << 10
-	// Limit carries payload+entry for the seeded payload put, then
-	// payloadSize for a second distinct payload (payloadSize-entrySize
-	// bytes plus entrySize), filling the budget exactly only if the
-	// same-size mismatch put is charged for the payload it rewrites.
-	c := openExecutableTrialCache(t, dir, int64(4*payloadSize)+2*int64(entrySize))
+	// The seeded payload occupies the budget, then the same-size rewrite and one smaller payload fill it.
+	c := openExecutableTrialCache(t, dir, int64(2*payloadSize)+2*int64(entrySize))
 
 	payload := bytes.Repeat([]byte("a"), payloadSize)
 	out := OutputID(sha256.Sum256(payload))
@@ -721,4 +717,31 @@ func TestPutExecutableOptionalBudgetTrialSameSizeMismatchChargesPayload(t *testi
 	id3 := ActionID(dummyID(772))
 	wantSkipped(id3, payload3)
 	wantSkipped(id3, payload3)
+}
+
+func TestPutExecutableOptionalSightingsDoNotChargeBudget(t *testing.T) {
+	dir := t.TempDir()
+	const payloadSize = 256 << 10
+	c := openExecutableTrialCache(t, dir, int64(payloadSize)+int64(entrySize))
+	for i := range 4 {
+		id := ActionID(dummyID(790 + i))
+		payload := bytes.Repeat([]byte{byte('b' + i)}, payloadSize)
+		if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(payload)); !errors.Is(err, ErrSkipped) {
+			t.Fatalf("one-use sighting %d err = %v, want ErrSkipped", i, err)
+		}
+		if _, err := c.Get(id); err == nil {
+			t.Fatalf("one-use sighting %d left an index entry", i)
+		}
+	}
+	payload := bytes.Repeat([]byte("a"), payloadSize)
+	id := ActionID(dummyID(795))
+	if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(payload)); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("first sighting err = %v, want ErrSkipped", err)
+	}
+	if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(payload)); err != nil {
+		t.Fatalf("repeat sighting after one-use sightings err = %v, want stored", err)
+	}
+	if got, _, err := GetBytes(c, id); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("GetBytes after repeat err = %v, equal = %v", err, bytes.Equal(got, payload))
+	}
 }

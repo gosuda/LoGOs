@@ -803,38 +803,3 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 
 	return nil
 }
-
-func (b *Builder) cacheLinkExecutable(a *Action, target string, dc *cache.DiskCache) {
-	if a == nil || a.Mode != "link" || dc == nil || !(a.CacheExecutable || a.CacheExecutableOptional) {
-		return
-	}
-	a.cachedExecutable = ""
-	r, err := os.Open(target)
-	if err != nil {
-		return
-	}
-	defer r.Close()
-	if a.output == nil {
-		panic("internal error: a.output not set")
-	}
-	name := "executable"
-	if a.Package != nil {
-		name = a.Package.Internal.ExeName
-		if name == "" {
-			name = a.Package.DefaultExecName()
-		}
-	}
-	var outputID cache.OutputID
-	if a.CacheExecutable {
-		outputID, _, err = dc.PutExecutable(a.actionID, name+cfg.ExeSuffix, r)
-	} else {
-		outputID, _, err = dc.PutExecutableOptional(a.actionID, name+cfg.ExeSuffix, r)
-	}
-	if err != nil {
-		return
-	}
-	a.cachedExecutable = dc.OutputFile(outputID)
-	if cfg.BuildX && b != nil {
-		b.Shell(a).ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, a.cachedExecutable)))
-	}
-}

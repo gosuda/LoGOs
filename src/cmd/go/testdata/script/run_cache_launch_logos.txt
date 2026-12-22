@@ -61,13 +61,13 @@ exec ./genpad$GOEXE probe/pad.go 5242880
 exec ./genpad$GOEXE native/pad.lgo 5242880
 mkdir $WORK/coff $WORK/con $WORK/clogon
 env GOCACHE=$WORK/coff
-env GOLOGOS_RUN_CACHE_TRIAL_BYTES=
+env LOGOS_RUN_CACHE_TRIAL_BYTES=
 go run ./probe off
 stdout '^A \["off"\]$'
 exec ./exebytes$GOEXE $WORK/coff
 stdout '^[1-9][0-9]*$'
 env GOCACHE=$WORK/con
-env GOLOGOS_RUN_CACHE_TRIAL_BYTES=1073741824
+env LOGOS_RUN_CACHE_TRIAL_BYTES=1073741824
 go run ./probe first
 stdout '^A \["first"\]$'
 exec ./exebytes$GOEXE $WORK/con

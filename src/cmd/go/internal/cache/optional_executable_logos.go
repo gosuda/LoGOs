@@ -16,7 +16,7 @@ import (
 // into the shared optional-cache trial budget. Its value is the budget
 // limit in bytes. Unset, empty, unparsable, or non-positive means the
 // trial is off and run executables follow the plain PutExecutable path.
-const RunCacheTrialEnv = "GOLOGOS_RUN_CACHE_TRIAL_BYTES"
+const RunCacheTrialEnv = "LOGOS_RUN_CACHE_TRIAL_BYTES"
 
 // RunCacheTrialLimit returns the trial budget limit in bytes enabled by
 // RunCacheTrialEnv, or 0 when the trial is off.
@@ -42,9 +42,7 @@ func (c *DiskCache) configureOptionalTrialFromEnv() {
 }
 
 func (c *DiskCache) recordExecutableSighting(id ActionID, size int64) {
-	if settle, admitted := c.reserveOptionalExecutable(id, size); admitted {
-		settle(true, size)
-	}
+	c.recordOptionalSighting(id, size)
 }
 
 func executableEstimateSize(file io.ReadSeeker) (int64, error) {
