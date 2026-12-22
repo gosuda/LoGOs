@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strings"
 	"time"
@@ -87,13 +88,16 @@ func prepareEarlyCompiles(ctx context.Context, all []*Action) (context.Context, 
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	base.StartSigHandlers()
+	terminated := make(chan os.Signal, 1)
+	notifyTermination(terminated)
 	go func() {
 		defer close(done)
 		select {
 		case <-base.Interrupted:
-			cancel()
+		case <-terminated:
 		case <-ctx.Done():
 		}
+		cancel()
 	}()
 	for _, a := range all {
 		if !canUseEarlyExports(a) {
@@ -109,7 +113,17 @@ func prepareEarlyCompiles(ctx context.Context, all []*Action) (context.Context, 
 	return ctx, func() {
 		cancel()
 		<-done
+		signal.Stop(terminated)
 	}
+}
+
+func (sh *Shell) command(path string, args ...string) *exec.Cmd {
+	if sh.buildCtx == nil {
+		return exec.Command(path, args...)
+	}
+	cmd := exec.CommandContext(sh.buildCtx, path, args...)
+	cancelProcessGroup(cmd)
+	return cmd
 }
 
 func (b *Builder) releaseExport(view *Action, file, exportID string, failed *Action) {
@@ -181,8 +195,8 @@ func (b *Builder) watchExport(a *Action, path string) func() {
 	buildID := a.buildID
 	go func() {
 		defer close(done)
-		var signal [1]byte
-		if _, err := io.ReadFull(r, signal[:]); err != nil || signal[0] != '\n' {
+		var ready [1]byte
+		if _, err := io.ReadFull(r, ready[:]); err != nil || ready[0] != '\n' {
 			return
 		}
 		id, ok := readArchiveExportID(path)

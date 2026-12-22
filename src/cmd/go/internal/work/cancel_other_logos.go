@@ -6,6 +6,11 @@
 
 package work
 
-import "os/exec"
+import (
+	"os"
+	"os/exec"
+)
 
 func cancelProcessGroup(cmd *exec.Cmd) {}
+
+func notifyTermination(c chan<- os.Signal) {}

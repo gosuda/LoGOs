@@ -7,9 +7,19 @@
 package work
 
 import (
+	"os"
 	"os/exec"
+	"os/signal"
 	"syscall"
 )
+
+func notifyTermination(c chan<- os.Signal) {
+	for _, sig := range []os.Signal{syscall.SIGHUP, syscall.SIGTERM} {
+		if !signal.Ignored(sig) {
+			signal.Notify(c, sig)
+		}
+	}
+}
 
 func cancelProcessGroup(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {

@@ -267,6 +267,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 				case <-base.Interrupted:
 					base.SetExitStatus(1)
 					return
+				case <-ctx.Done():
+					base.SetExitStatus(1)
+					return
 				}
 			}
 		}()
@@ -2897,7 +2900,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	if cfg.BuildX {
 		sh.ShowCmd(b.WorkDir, "%s || true", joinUnambiguously(cmdArgs))
 	}
-	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd := sh.command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Dir = b.WorkDir
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()

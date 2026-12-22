@@ -221,7 +221,7 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 	// version strings. Use -x to set the language. Pretend to
 	// compile an empty file on standard input.
 	cmdline := str.StringList(cfg.BuildToolexec, name, "-###", "-x", language, "-c", "-")
-	cmd := exec.Command(cmdline[0], cmdline[1:]...)
+	cmd := b.backgroundSh.command(cmdline[0], cmdline[1:]...)
 	// Force untranslated output so that we see the string "version".
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
