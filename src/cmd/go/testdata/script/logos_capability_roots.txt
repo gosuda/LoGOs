@@ -1,0 +1,204 @@
+# Named-file builds resolve the linker policy of the main module
+# containing the working directory, and a load-time denial is recorded
+# on every selected test package that reaches it.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/bin
+
+# Inside a module, the grant allows the exec dependency and the
+# explicit reflect denial refuses the reflect dependency.
+cd named
+cp ../files/execmain.lgo .
+cp ../files/reflectmain.go .
+logos run execmain.lgo
+stdout '^exec ok$'
+! logos build -o $WORK/bin/rdep$GOEXE reflectmain.go
+stderr 'ERROR \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/rdep'' reaches ''reflect\.TypeOf'''
+cd ..
+
+# The same files outside a module keep the defaults: exec denied,
+# reflect warned.
+env GO111MODULE=off
+env GOPATH=$WORK/gopath
+cd files
+! logos build -o $WORK/bin/noexec$GOEXE execmain.lgo
+stderr 'ERROR \[capabilities::unauthorized_exec\]: Transitive dependency ''example\.com/execdep'' reaches ''(os|syscall)\.[Ss]tartProcess'''
+logos build -o $WORK/bin/noreflect$GOEXE reflectmain.go
+stderr 'WARNING \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/rdep'' reaches ''reflect\.TypeOf'''
+exec $WORK/bin/noreflect$GOEXE
+stdout '^1$'
+cd ..
+env GO111MODULE=''
+
+# Two test packages reaching the denied dependency through a shared
+# first-party package both fail; an unrelated one passes.
+cd shared
+! logos test ./a ./b ./c
+stderr -count=1 'example\.com/shared/a: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+stderr -count=1 'example\.com/shared/b: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+stderr '1\. example\.com/shared/a'
+stderr '1\. example\.com/shared/b'
+stderr '\-> example\.com/shared/lib'
+! stderr 'example\.com/shared/c: ERROR'
+stdout '^FAIL\s+example\.com/shared/a \[setup failed\]$'
+stdout '^FAIL\s+example\.com/shared/b \[setup failed\]$'
+stdout '^ok\s+example\.com/shared/c\s'
+! stdout '^FAIL\s+example\.com/shared/c \[setup failed\]$'
+cd ..
+
+-- files/execmain.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/execdep"
+)
+
+func main() {
+	dep.Init()
+	fmt.Println("exec ok")
+}
+
+-- files/reflectmain.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/rdep"
+)
+
+func main() { fmt.Println(dep.Count()) }
+
+-- named/go.mod --
+module example.com/named
+
+go 1.27
+
+require (
+	example.com/execdep v0.0.0
+	example.com/rdep v0.0.0
+)
+
+replace example.com/execdep => ../example.com/execdep
+
+replace example.com/rdep => ../example.com/rdep
+
+-- named/logos.toml --
+[capabilities]
+transitive_exec = "allow"
+transitive_reflect = "deny"
+
+-- example.com/execdep/go.mod --
+module example.com/execdep
+
+go 1.27
+
+-- example.com/execdep/dep.go --
+package dep
+
+import "os/exec"
+
+//go:noinline
+func Init() {
+	cmd := exec.Command("echo", "hi")
+	_ = cmd.Run()
+}
+
+-- example.com/rdep/go.mod --
+module example.com/rdep
+
+go 1.27
+
+-- example.com/rdep/dep.go --
+package dep
+
+import "encoding/json"
+
+//go:noinline
+func Count() int {
+	var m map[string]int
+	if err := json.Unmarshal([]byte(`{"x":1}`), &m); err != nil {
+		return -1
+	}
+	return len(m)
+}
+
+-- shared/go.mod --
+module example.com/shared
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep => ../dep
+
+-- shared/logos.toml --
+[capabilities]
+transitive_unsafe = "deny"
+
+-- shared/lib/lib.go --
+package lib
+
+import "example.com/dep"
+
+//go:noinline
+func Answer() int { return dep.Answer() }
+
+-- shared/a/a.go --
+package a
+
+import "example.com/shared/lib"
+
+func A() int { return lib.Answer() }
+
+-- shared/a/a_test.go --
+package a
+
+import "testing"
+
+func TestA(t *testing.T) { _ = A() }
+
+-- shared/b/b.go --
+package b
+
+import "example.com/shared/lib"
+
+func B() int { return lib.Answer() }
+
+-- shared/b/b_test.go --
+package b
+
+import "testing"
+
+func TestB(t *testing.T) { _ = B() }
+
+-- shared/c/c.go --
+package c
+
+func C() int { return 42 }
+
+-- shared/c/c_test.go --
+package c
+
+import "testing"
+
+func TestC(t *testing.T) {
+	if C() != 42 {
+		t.Fatal(C())
+	}
+}
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/dep.go --
+package dep
+
+import "unsafe"
+
+//go:noinline
+func Answer() int { return int(unsafe.Sizeof(uintptr(0))) }
