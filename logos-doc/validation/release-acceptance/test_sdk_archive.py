@@ -1,0 +1,387 @@
+"""Local release-executor probes. A built checkout is needed only for the positive case."""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TypedDict
+from unittest import mock
+
+import sdk_archive
+
+ROOT = Path(__file__).resolve().parents[3]
+
+
+class Command(TypedDict):
+    cwd: str
+    stdout: str
+    stderr: str
+    exit_code: int
+    argv: list[str]
+
+
+class Receipt(TypedDict):
+    revision: str
+    host: str
+    target: str
+    archive: str
+    status: str
+    failure: str
+    sha256: str
+    mode: str
+    cold: dict[str, str]
+    warm: dict[str, str]
+    commands: dict[str, Command]
+
+
+class SDKArchiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.work = Path(sandbox.name)
+        self.evidence = self.work / 'logos-release-sdk/evidence'
+        if 'TESTED_REVISION' in os.environ:
+            self.revision = os.environ['TESTED_REVISION']
+        else:
+            self.revision = subprocess.check_output(
+                ['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True
+            ).strip()
+        self.env = dict(os.environ, GITHUB_WORKSPACE=str(ROOT), RUNNER_TEMP=str(self.work),
+                        TESTED_REVISION=self.revision, GITHUB_JOB='sdk', GOENV='off',
+                        GOPROXY='off', GOTOOLCHAIN='local')
+        self.candidate = Path(self.env.pop('GOROOT', str(ROOT))).resolve()
+        if 'UPROOT1274' in self.env:
+            upstream = Path(self.env['UPROOT1274']).resolve()
+            self.env['PATH'] = os.pathsep.join((str(upstream / 'bin'), self.env['PATH']))
+            self.stock = upstream / 'bin/go'
+        else:
+            stock = shutil.which('go')
+            if stock is None:
+                self.fail('set UPROOT1274 or put upstream Go on PATH')
+            self.stock = Path(stock).resolve()
+        system, arch, root = subprocess.check_output(
+            [self.stock, 'env', 'GOHOSTOS', 'GOHOSTARCH', 'GOROOT'], env=self.env, text=True
+        ).splitlines()
+        self.target = f'{system}/{arch}'
+        self.tools = Path('pkg/tool') / f'{system}_{arch}'
+        self.upstream = Path(root).resolve()
+        if 'UPROOT1274' in self.env:
+            self.assertEqual(self.upstream, Path(self.env['UPROOT1274']).resolve())
+        self.assertNotEqual(self.upstream, self.candidate)
+        self.assertEqual(self.stock.resolve(), (self.upstream / 'bin/go').resolve())
+        self.archive = self.work / f'logos-0.1.0-{system}-{arch}.tar.gz'
+        self.sums = self.work / 'SHA256SUMS'
+
+    def without_compiler(self) -> str:
+        members = {f'bin/{driver}': self.upstream / 'bin/go' for driver in ('go', 'logos')}
+        for tool in ('asm', 'link'):
+            members[str(self.tools / tool)] = self.upstream / self.tools / tool
+        return self.package(members)
+
+    def package(self, members: dict[str, Path]) -> str:
+        with tarfile.open(self.archive, 'w:gz', compresslevel=1, dereference=True) as sdk:
+            for name, path in members.items():
+                sdk.add(path, arcname=f'logos/{name}')
+        with self.archive.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        self.sums.write_text(f'{digest}  {self.archive.name}\n', encoding='ascii')
+        return digest
+
+    def qualify(self, expected: str) -> Receipt:
+        result = subprocess.run(
+            ['bash', ROOT / '.github/scripts/release-acceptance.sh', 'sdk',
+             self.archive, self.sums, self.target], cwd=self.work,
+            env=dict(self.env, GOROOT=str(self.upstream), GOTOOLCHAIN='auto',
+                     GOCACHE=str(self.work / 'inherited-cache')),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
+        )
+        self.assertEqual(result.returncode == 0, expected == 'passed', result.stdout)
+        receipt = self.evidence / 'sdk.json'
+        self.assertTrue(receipt.is_file(), result.stdout)
+        report: Receipt = json.loads(receipt.read_text(encoding='utf-8'))
+        self.assertEqual(report['revision'], self.revision)
+        self.assertEqual(report['host'], self.target)
+        self.assertEqual(report['target'], self.target)
+        self.assertEqual(report['archive'], self.archive.name)
+        self.assertEqual(report['status'], expected)
+        return report
+
+    def test_unavailable_hosts(self) -> None:
+        receipts = self.work / 'receipts'
+        receipts.mkdir()
+        subprocess.run(
+            ['bash', ROOT / '.github/scripts/release-acceptance.sh', 'sdk-table', receipts],
+            env=self.env, cwd=self.work, check=True,
+        )
+        table = json.loads((self.evidence / 'sdk-table.json').read_text(encoding='utf-8'))
+        self.assertEqual(set(table), {f'{system}/{arch}' for system in ('linux', 'darwin', 'windows')
+                                      for arch in ('amd64', 'arm64')})
+        for row in table.values():
+            self.assertEqual(row['status'], 'unverified')
+
+    def combine(self, *reports: Mapping[str, object], expected: int = 0) -> dict[str, dict[str, object]]:
+        receipts = Path(tempfile.mkdtemp(dir=self.work))
+        for index, report in enumerate(reports):
+            (receipts / f'{index}.json').write_text(json.dumps(report), encoding='utf-8')
+        result = subprocess.run(
+            ['bash', ROOT / '.github/scripts/release-acceptance.sh', 'sdk-table', receipts],
+            env=self.env, cwd=self.work, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        return json.loads((self.evidence / 'sdk-table.json').read_text(encoding='utf-8'))
+
+    def test_table_boundaries(self) -> None:
+        report: Receipt = {
+            'revision': self.revision, 'target': 'linux/amd64', 'host': 'linux/amd64',
+            'archive': 'logos-0.1.0-linux-amd64.tar.gz', 'sha256': '1' * 64,
+            'mode': 'inspection', 'commands': {}, 'status': 'passed', 'failure': '',
+            'cold': {}, 'warm': {},
+        }
+        emulated: Receipt = {**report, 'mode': 'emulation', 'host': 'darwin/arm64'}
+        row = self.combine(report, emulated)['linux/amd64']
+        self.assertEqual(row['status'], 'unverified')
+        self.assertEqual(row['inspection'], report)
+        self.assertEqual(row['emulation'], emulated)
+        failed: Receipt = {**report, 'mode': 'native', 'status': 'failed', 'failure': 'missing compiler'}
+        row = self.combine(failed, report, expected=1)['linux/amd64']
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(row['native'], failed)
+        self.assertNotIn('inspection', self.combine(report, report, expected=1)['linux/amd64'])
+        wrong: Receipt = {**report, 'revision': ('0' if self.revision[0] != '0' else '1') + self.revision[1:]}
+        self.assertNotIn('inspection', self.combine(wrong, expected=1)['linux/amd64'])
+        for key in report.keys() - {'cold', 'warm'}:
+            with self.subTest(missing=key):
+                partial: dict[str, object] = dict(report)
+                del partial[key]
+                self.assertNotIn('inspection', self.combine(partial, expected=1)['linux/amd64'])
+
+    def job_table(self, reports: dict[str, Receipt | None], expected: int,
+                  *, result_status: str = 'success') -> dict[str, dict[str, object]]:
+        script = ROOT / '.github/scripts/release-acceptance.sh'
+        hosts = [{'runner': 'depot-' + key.replace('/', '-'), 'system': key.split('/')[0],
+                  'arch': key.split('/')[1]} for key in reports]
+        output = self.work / 'plan'
+        output.write_text('', encoding='utf-8')
+        subprocess.run(['bash', script, 'sdk-plan'], cwd=self.work, check=True,
+                       env=dict(self.env, SDK_DEPOT_HOSTS=json.dumps(hosts), GITHUB_OUTPUT=str(output)))
+        plan = output.read_text(encoding='utf-8').strip().removeprefix('hosts=')
+        jobs = {'sdk-plan': {'result': 'success', 'outputs': {'hosts': plan}}}
+        for key in json.loads(plan):
+            target = key.replace('_', '/')
+            report = reports.get(target)
+            jobs['sdk-' + key.replace('_', '-')] = {
+                'result': result_status if target in reports else 'skipped',
+                'outputs': {'receipt': json.dumps(report)} if report else {},
+            }
+        result = subprocess.run(['bash', script, 'sdk-table', '--jobs'], cwd=self.work,
+                                env=dict(self.env, SDK_JOBS=json.dumps(jobs), SDK_VERSION='0.1.0'),
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+        return json.loads((self.evidence / 'sdk-table.json').read_text(encoding='utf-8'))
+
+    def test_configured_missing_receipt(self) -> None:
+        rows = self.job_table({'linux/amd64': None}, 1)
+        self.assertEqual(rows['linux/amd64']['status'], 'failed')
+        failure = rows['linux/amd64']['failure']
+        if not isinstance(failure, str):
+            self.fail(f'expected a failure summary, got {failure!r}')
+        self.assertIn('missing', failure)
+        self.assertEqual(rows['windows/arm64']['status'], 'unverified')
+
+    def test_failed_job_retains_native_history(self) -> None:
+        self.without_compiler()
+        report = self.qualify('failed')
+        row = self.job_table({self.target: report}, 1, result_status='failure')[self.target]
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(row['native'], report)
+        self.assertIn('compile', str(row['failure']))
+
+    def test_unusable_runner(self) -> None:
+        for status in ('skipped', 'cancelled', 'failure'):
+            with self.subTest(status=status):
+                row = self.job_table({self.target: None}, 1, result_status=status)[self.target]
+                self.assertEqual(row['status'], 'unverified')
+                self.assertEqual(row['job_result'], status)
+                self.assertNotIn('native', row)
+
+    def test_installer_failure(self) -> None:
+        subprocess.run(
+            [sys.executable, '-B', Path(__file__).with_name('sdk_archive.py'), 'sdk-failure'],
+            cwd=self.work, check=True,
+            env=dict(self.env, GITHUB_JOB='sdk-' + self.target.replace('/', '-'), SDK_VERSION='0.1.0',
+                     SDK_STOCK_OUTCOME='failure', SDK_QUALIFY_OUTCOME='skipped'),
+        )
+        report = json.loads((self.evidence / 'sdk.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['stage'], 'install-stock')
+        self.assertEqual(report['commands']['install-stock']['outcome'], 'failure')
+        row = self.job_table({self.target: report}, 1, result_status='failure')[self.target]
+        self.assertEqual(row['status'], 'unverified')
+        self.assertEqual(row['inspection'], report)
+
+    def test_release_download_failures(self) -> None:
+        release = self.work / 'repo/releases/download/v0.1.0'
+        release.mkdir(parents=True)
+        sums = release / 'SHA256SUMS'
+        for stage in ('download-sums', 'verify-sums', 'download-archive'):
+            with self.subTest(stage=stage):
+                if stage != 'download-sums':
+                    sums.write_bytes(b'wrong manifest')
+                pin = hashlib.sha256(b'wrong manifest').hexdigest() if stage == 'download-archive' else '0' * 64
+                result = subprocess.run(
+                    ['bash', ROOT / '.github/scripts/release-acceptance.sh', 'sdk',
+                     self.archive, self.sums, self.target, '--release'],
+                    env=dict(self.env, SDK_VERSION='0.1.0', SDK_SUMS_SHA256=pin,
+                             GITHUB_SERVER_URL=self.work.as_uri(), GITHUB_REPOSITORY='repo'),
+                    cwd=self.work, capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                report = json.loads((self.evidence / 'sdk.json').read_text(encoding='utf-8'))
+                self.assertEqual(report['stage'], stage)
+                commands = report['commands']
+                if stage != 'download-sums':
+                    self.assertEqual(commands['download-sums']['exit_code'], 0)
+                if stage == 'verify-sums':
+                    self.assertNotIn('download-archive', commands)
+                    self.assertIn('digest mismatch', report['failure'])
+                else:
+                    self.assertNotEqual(commands[stage]['exit_code'], 0)
+                row = self.job_table({self.target: report}, 1, result_status='failure')[self.target]
+                self.assertEqual(row['inspection'], report)
+                self.assertEqual(row['failure'], report['failure'])
+                self.assertEqual(row['status'], 'unverified')
+
+    def test_timeout_preserves_previous_result(self) -> None:
+        self.evidence.mkdir(parents=True)
+        report = sdk_archive.initial_report(self.revision, self.archive.name, self.target)
+        qualification = sdk_archive.Qualification(report, self.evidence)
+        qualification.execute('first', sys.executable, '-c', 'print(42)', cwd=self.work)
+        with self.assertRaisesRegex(ValueError, 'timed out'):
+            qualification.execute('blocked', sys.executable, '-c',
+                                'import threading; threading.Event().wait()', cwd=self.work, timeout=0)
+        saved = json.loads((self.evidence / 'sdk.json').read_text(encoding='utf-8'))
+        self.assertEqual(saved['stage'], 'blocked')
+        self.assertEqual(saved['commands']['first']['stdout'], '42')
+        self.assertEqual(saved['commands']['first']['exit_code'], 0)
+        self.assertEqual(saved['commands']['blocked']['outcome'], 'timeout')
+        self.assertIsNone(saved['commands']['blocked']['exit_code'])
+        row = self.job_table({self.target: saved}, 1, result_status='failure')[self.target]
+        self.assertEqual(row['inspection'], saved)
+        self.assertIn('timed out', str(row['failure']))
+
+    def test_digest_precedes_extraction(self) -> None:
+        self.without_compiler()
+        self.archive.write_bytes(b'not a gzip stream')
+        report = self.qualify('failed')
+        self.assertRegex(report['failure'], r'(?i)digest|sha256|checksum')
+        self.assertEqual(report['sha256'], hashlib.sha256(b'not a gzip stream').hexdigest())
+
+    def test_missing_compiler_with_system_go(self) -> None:
+        subprocess.run(['go', 'tool', 'compile', '-V'], env=self.env, check=True)
+        digest = self.without_compiler()
+        report = self.qualify('failed')
+        self.assertEqual(report['sha256'], digest)
+        self.assertIn('compile', report['failure'])
+
+    def test_missing_gofmt_with_system_go(self) -> None:
+        members = ('bin/go', 'bin/logos', 'src', 'lib', 'go.env', 'VERSION', 'pkg/include', self.tools)
+        digest = self.package({str(name): self.candidate / name for name in members})
+        report = self.qualify('failed')
+        self.assertEqual(report['sha256'], digest)
+        self.assertIn('gofmt', report['failure'])
+
+    def test_formatter_probe_under_windows_text_mode(self) -> None:
+        sdk = self.work.resolve() / 'sdk'
+        tools = sdk / self.tools
+        for tool in (*(tools / name for name in ('compile', 'asm', 'link')),
+                     *(sdk / 'bin' / name for name in ('go', 'logos', 'gofmt'))):
+            path = tool.with_name(tool.name + sdk_archive.EXE)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            path.chmod(0o755)
+        self.evidence.mkdir(parents=True)
+        report = sdk_archive.initial_report(self.revision, self.archive.name, self.target)
+        write_text = Path.write_text
+
+        def windows_text(path: Path, data: str, encoding: str | None = None,
+                         errors: str | None = None, newline: str | None = None) -> int:
+            return write_text(path, data, encoding=encoding, errors=errors,
+                              newline='\r\n' if newline is None else newline)
+
+        def tool(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            output = ''
+            if argv[1] == 'env':
+                output = '\n'.join([str(sdk), str(tools), *self.target.split('/')])
+            elif argv[1] == '-l' and b'\r' in Path(argv[2]).read_bytes():
+                output = argv[2]
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        with mock.patch.object(Path, 'write_text', windows_text), \
+                mock.patch.object(subprocess, 'run', tool), \
+                self.assertRaisesRegex(ValueError, 'unexpected Go version'):
+            sdk_archive.smoke(sdk, self.work, report, self.evidence)
+
+    def test_native_relocation(self) -> None:
+        members = ('bin/go', 'bin/logos', 'bin/gofmt', 'src', 'lib', 'go.env', 'VERSION', 'pkg/include', self.tools)
+        digest = self.package({str(name): self.candidate / name for name in members})
+        report = self.qualify('passed')
+        self.assertEqual(report['sha256'], digest)
+        self.assertEqual(report['mode'], 'native')
+        cold, warm = report['cold'], report['warm']
+        original = Path(cold['root'])
+        self.assertIn(' ', str(original.relative_to(self.work)))
+        self.assertFalse(original.exists())
+        self.assertNotEqual(cold['root'], warm['root'])
+        self.assertEqual(cold['cache'], warm['cache'])
+        self.assertNotEqual(Path(cold['cache']), self.work / 'inherited-cache')
+        self.assertTrue(cold['empty_caches'])
+        for phase in (cold, warm):
+            root = Path(phase['root'])
+            self.assertTrue(root.is_relative_to(self.work))
+            self.assertEqual(Path(phase['goroot']), root)
+            self.assertEqual(Path(phase['tooldir']), root / self.tools)
+            for driver in ('go', 'logos', 'gofmt'):
+                self.assertEqual(Path(phase[driver]), root / 'bin' / driver)
+        for step in ('go-version', 'logos-version', 'plain-run', 'logos-run',
+                     'logos-error', 'eject', 'stock-build', 'warm-build'):
+            self.assertEqual(report['commands'][step]['exit_code'], 0, step)
+        self.assertEqual(Path(report['commands']['stock-build']['argv'][0]).resolve(),
+                         self.stock.resolve())
+        system, arch = self.target.split('/')
+        other_arch = 'arm64' if arch == 'amd64' else 'amd64'
+        other = f'{system}/{other_arch}'
+        second: Receipt = json.loads(json.dumps(report).replace(self.target, other)
+                            .replace(f'{system}_{arch}', f'{system}_{other_arch}')
+                            .replace(f'{system}-{arch}', f'{system}-{other_arch}')
+                            .replace(f'{system}\\n{arch}', f'{system}\\n{other_arch}'))
+        second['sha256'] = '2' * 64
+        rows = self.job_table({self.target: report, other: second}, 0)
+        for target, record in ((self.target, report), (other, second)):
+            self.assertEqual(rows[target]['status'], 'passed')
+            self.assertEqual(rows[target]['native'], record)
+        rows = self.job_table({self.target: report, other: None}, 1)
+        self.assertEqual(rows[self.target]['native'], report)
+        self.assertEqual(rows[other]['status'], 'failed')
+        for phase_name in ('cold', 'warm'):
+            for field in ('root', 'cache', 'empty_caches', 'goroot', 'tooldir', 'go', 'logos', 'gofmt'):
+                with self.subTest(phase=phase_name, missing=field):
+                    broken: Receipt = json.loads(json.dumps(report))
+                    details = broken['cold'] if phase_name == 'cold' else broken['warm']
+                    del details[field]
+                    self.assertNotIn('native', self.combine(broken, expected=1)[self.target])
+        for step in ('stock-version', 'stock-compiler', 'stock-env', 'warm-logos-env', 'cold-go-env', 'warm-build',
+                     'cold-gofmt', 'warm-gofmt'):
+            with self.subTest(step=step):
+                broken = json.loads(json.dumps(report))
+                broken['commands'][step]['argv'][0] = 'go'
+                self.assertNotIn('native', self.combine(broken, expected=1)[self.target])
+        report['commands']['stock-version']['stdout'] = f'go version go0.0.0 {self.target}'
+        self.assertNotIn('native', self.combine(report, expected=1)[self.target])

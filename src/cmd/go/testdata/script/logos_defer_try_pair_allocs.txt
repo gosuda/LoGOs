@@ -1,0 +1,80 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+logos test -count=1 -v ./...
+stdout '^--- PASS: TestDeferTryPairAllocs '
+stdout '^ok\s+example\.com/deferpairalloc'
+
+-- go.mod --
+module example.com/deferpairalloc
+
+go 1.27
+
+-- cleanup.lgo --
+package deferpairalloc
+
+import "errors"
+
+var errCleanup = errors.New("cleanup failed")
+var next, failAt int
+
+//go:noinline
+func cleanup(i int) error {
+	next--
+	if i != next {
+		panic("cleanup out of order")
+	}
+	if i == failAt {
+		return errCleanup
+	}
+	return nil
+}
+
+//go:noinline
+func cleanupPair(i int) (int, error) {
+	return i + 1, cleanup(i)
+}
+
+func single(n int) (err error) {
+	for i := 0; i < n; i++ {
+		defer cleanup(i)?
+	}
+	return nil
+}
+
+func pair(n int) (err error) {
+	for i := 0; i < n; i++ {
+		defer cleanupPair(i)?
+	}
+	return nil
+}
+
+-- cleanup_test.lgo --
+package deferpairalloc
+
+import "testing"
+
+func TestDeferTryPairAllocs(t *testing.T) {
+	failAt = 1
+	next = 4
+	if err := pair(4); err != errCleanup || next != 0 {
+		t.Fatalf("pair cleanup: err = %v, remaining = %d, want cleanup error and 0", err, next)
+	}
+
+	// AllocsPerRun warms each loop at its measured depth before counting.
+	failAt = -1
+	allocs := func(run func(int) error, n int) float64 {
+		return testing.AllocsPerRun(200, func() {
+			next = n
+			if err := run(n); err != nil || next != 0 {
+				t.Fatalf("depth %d: err = %v, remaining = %d, want nil and 0", n, err, next)
+			}
+		})
+	}
+	oneSmall, oneLarge := allocs(single, 8), allocs(single, 128)
+	pairSmall, pairLarge := allocs(pair, 8), allocs(pair, 128)
+	// A fixed cost per invocation is fine; a closure per defer adds 120.
+	if oneLarge > oneSmall || pairLarge > pairSmall {
+		t.Fatalf("allocations at depths 8 and 128: single %g -> %g, pair %g -> %g; want no growth after warmup", oneSmall, oneLarge, pairSmall, pairLarge)
+	}
+}

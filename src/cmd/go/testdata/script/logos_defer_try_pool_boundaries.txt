@@ -1,0 +1,115 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+logos test -count=1 -v ./...
+stdout '^--- PASS: TestGuardedTupleCleanup '
+stdout '^--- PASS: TestUserCleanupPolicy '
+stdout '^--- PASS: TestCheckedTuplePoolGrowth '
+stdout '^ok\s+example\.com/poolboundaries'
+
+-- go.mod --
+module example.com/poolboundaries
+
+go 1.27
+
+-- cleanup.lgo --
+package poolboundaries
+
+import "errors"
+
+var errCleanup = errors.New("cleanup")
+var errTranslated = errors.New("translated")
+var produced, remaining, failAt int
+
+type resource struct{}
+
+var live resource
+
+func args(i int) (int, int) {
+	produced++
+	return i, i + 1
+}
+
+//go:noinline
+func (r *resource) Close(i, tag int) (int, error) {
+	if r != &live || tag != i+1 || remaining != i+1 {
+		panic("wrong receiver, tuple or cleanup order")
+	}
+	remaining--
+	if i == failAt {
+		return tag, errCleanup
+	}
+	return tag, nil
+}
+
+func plain(n int) (err error) {
+	for i := 0; i < n; i++ {
+		defer live.Close(args(i))?
+	}
+	return nil
+}
+
+func guarded(r *resource?, n int) (err error) {
+	for i := 0; i < n; i++ {
+		defer r?.Close(args(i))?
+	}
+	return nil
+}
+
+func user(n int, translate bool) (err error) {
+	for i := 0; i < n; i++ {
+		defer (func(i, tag int) {
+			if _, e := live.Close(i, tag); e != nil && translate {
+				err = errTranslated
+			}
+		})(args(i))
+	}
+	return nil
+}
+
+-- cleanup_test.lgo --
+package poolboundaries
+
+import "testing"
+
+func TestGuardedTupleCleanup(t *testing.T) {
+	produced, remaining, failAt = 0, 4, 1
+	if err := guarded(&live, 4); err != errCleanup || produced != 4 || remaining != 0 {
+		t.Fatalf("present: err=%v produced=%d remaining=%d", err, produced, remaining)
+	}
+	produced, remaining = 0, 0
+	if err := guarded(nil, 4); err != nil || produced != 0 || remaining != 0 {
+		t.Fatalf("absent: err=%v produced=%d remaining=%d", err, produced, remaining)
+	}
+}
+
+func TestUserCleanupPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		translate bool
+		want error
+	}{{false, nil}, {true, errTranslated}} {
+		produced, remaining, failAt = 0, 4, 1
+		if err := user(4, tc.translate); err != tc.want || produced != 4 || remaining != 0 {
+			t.Fatalf("translate=%t: err=%v, want %v; produced=%d remaining=%d", tc.translate, err, tc.want, produced, remaining)
+		}
+	}
+}
+
+func TestCheckedTuplePoolGrowth(t *testing.T) {
+	failAt = -1
+	allocs := func(run func(int) error, n int) float64 {
+		// AllocsPerRun warms the pool at this depth before counting.
+		return testing.AllocsPerRun(200, func() {
+			produced, remaining = 0, n
+			if err := run(n); err != nil || produced != n || remaining != 0 {
+				t.Fatalf("depth %d: err=%v produced=%d remaining=%d", n, err, produced, remaining)
+			}
+		})
+	}
+	present := func(n int) error { return guarded(&live, n) }
+	plainSmall, plainLarge := allocs(plain, 8), allocs(plain, 128)
+	guardSmall, guardLarge := allocs(present, 8), allocs(present, 128)
+	if plainLarge > plainSmall || guardLarge > guardSmall {
+		t.Fatalf("allocations grew from depth 8 to 128: plain %g -> %g, guarded %g -> %g", plainSmall, plainLarge, guardSmall, guardLarge)
+	}
+}
