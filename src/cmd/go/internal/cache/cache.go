@@ -84,6 +84,7 @@ type DiskCache struct {
 	freeSpace freeSpaceGuard
 	usage     usageSnapshots
 	budget    atomic.Pointer[optionalBudget]
+	sweep     *reuseSweeper
 }
 
 // Open opens and returns the cache in the given directory.
@@ -443,7 +444,10 @@ func (c *DiskCache) markUsed(file string) (isDir bool) {
 	return info.IsDir()
 }
 
-func (c *DiskCache) Close() error { return c.Trim() }
+func (c *DiskCache) Close() error {
+	c.finishReuseSweep()
+	return c.Trim()
+}
 
 // Trim removes old cache entries that are likely not to be reused.
 func (c *DiskCache) Trim() error {
@@ -563,7 +567,7 @@ func (c *DiskCache) writeIndexEntry(id ActionID, out OutputID, size int64, polic
 	// in verify mode we are double-checking that the cache entries
 	// are entirely reproducible. As just noted, this may be unrealistic
 	// in some cases but the check is also useful for shaking out real bugs.
-	entry := fmt.Sprintf("%s %x %x %20d %20d\n", policy.version(), id, out, size, time.Now().UnixNano())
+	entry := fmt.Sprintf("%s %x %x %20d %20d\n", policy.version(), id, out, size, c.now().UnixNano())
 	if verify && policy.allowVerify() {
 		old, err := c.get(id)
 		if err == nil && (old.OutputID != out || old.Size != size) {
@@ -812,6 +816,7 @@ func (c *DiskCache) copyFile(file io.ReadSeeker, executableName string, out Outp
 			var out2 OutputID
 			h.Sum(out2[:0])
 			if out == out2 {
+				c.keepReused(out)
 				return nil
 			}
 		}

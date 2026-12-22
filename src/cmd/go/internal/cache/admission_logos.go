@@ -190,18 +190,8 @@ func (b *optionalBudget) walkLocked(visit func(path string, size int64)) error {
 	if b.measure != nil {
 		return b.measure(visit)
 	}
-	return filepath.WalkDir(b.dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			visit(path, info.Size())
-		}
-		return nil
+	return listManagedFiles(b.dir, func(f managedFile) {
+		visit(f.path, f.size.logical)
 	})
 }
 
@@ -374,6 +364,7 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 	if err != nil {
 		return optionalReservation{}, false
 	}
+	c.noteFootprint(used)
 	missing := m.payload
 	if m.tag != unknownOutputTag {
 		if missing = max(0, m.payload-present); missing == 0 {

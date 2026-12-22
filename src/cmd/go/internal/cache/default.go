@@ -58,6 +58,7 @@ func initDefaultCache() Cache {
 		return startCacheProg(cfg.GOCACHEPROG, diskCache)
 	}
 
+	diskCache.configureCacheBudgetFromEnv()
 	return diskCache
 }
 
