@@ -994,8 +994,20 @@ func (ctxt *Link) pclntab(container loader.Bitmap) *pclntab {
 func expandGoroot(s string) string {
 	const n = len("$GOROOT")
 	if len(s) >= n+1 && s[:n] == "$GOROOT" && (s[n] == '/' || s[n] == '\\') {
+		rel := s[n:]
+		// Symbolic $GOROOT paths may use the Windows
+		// filepath.Join backslash form even when tested/run
+		// on Unix, where filepath.ToSlash does not rewrite
+		// backslashes; normalize them to forward slashes.
+		if strings.IndexByte(rel, '\\') >= 0 {
+			rel = strings.ReplaceAll(rel, "\\", "/")
+		}
 		if final := buildcfg.GOROOT; final != "" {
-			return filepath.ToSlash(filepath.Join(final, s[n:]))
+			return filepath.ToSlash(filepath.Join(final, rel))
+		}
+		// Without GOROOT, as with -trimpath, trim to the import path.
+		if rest, ok := strings.CutPrefix(rel[1:], "src/"); ok {
+			return rest
 		}
 	}
 	return s

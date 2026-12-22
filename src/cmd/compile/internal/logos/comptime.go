@@ -311,10 +311,31 @@ func (fl *fileLower) cfBlankImportText(imp *syntax.ImportDecl) {
 	}
 }
 
+func (fl *fileLower) ensureReflect(pos syntax.Pos) bool {
+	if fl.pkg.ctExp == nil {
+		fl.pkg.ctExp = &cfExpander{pkgs: make(map[string]*types2.Package)}
+	}
+	if fl.pkg.ctExp.pkgs == nil {
+		fl.pkg.ctExp.pkgs = make(map[string]*types2.Package)
+	}
+	if fl.pkg.ctExp.pkgs["reflect"] == nil {
+		pkg, err := fl.cfLoadPackage("reflect")
+		if err != nil {
+			fl.cfError(pos, "[comptime::reflect] cannot import reflect: %v", err)
+			return false
+		}
+		fl.pkg.ctExp.pkgs["reflect"] = pkg
+	}
+	fl.needReflect = true
+	return true
+}
+
 func (fl *fileLower) cfRuntimeBindings() types2.LogosTypeBindings {
 	bind := types2.LogosTypeBindings{Types: fl.cfElemTypes()}
-	if fl.needReflect {
-		bind.Pkgs = map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}
+	if fl.pkg.ctExp != nil {
+		if pkg := fl.pkg.ctExp.pkgs["reflect"]; pkg != nil {
+			bind.Pkgs = map[string]*types2.Package{reflectAlias: pkg}
+		}
 	}
 	return bind
 }

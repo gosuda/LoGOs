@@ -399,6 +399,27 @@ func TestGroupGoexitChildJoins(t *testing.T) {
 		if err := g.Wait(); err != nil {
 			t.Fatalf("Wait = %v, want nil", err)
 		}
+		g2, _ := NewGroup(t.Context(), 2)
+		g2.Go(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		g2.Go(func(ctx context.Context) error {
+			defer func() { panic("cleanup failed") }()
+			runtime.Goexit()
+			return nil
+		})
+		err := g2.Wait()
+		pe, ok := errors.AsType[*PanicError](err)
+		if !ok {
+			t.Fatalf("Wait = %v (%T), want *PanicError", err, err)
+		}
+		if pe.Value != "cleanup failed" {
+			t.Fatalf("PanicError.Value = %v, want cleanup failed", pe.Value)
+		}
+		if !bytes.Contains(pe.Stack, []byte("TestGroupGoexitChildJoins")) {
+			t.Fatalf("PanicError.Stack = %s, want it to contain TestGroupGoexitChildJoins", pe.Stack)
+		}
 	})
 }
 

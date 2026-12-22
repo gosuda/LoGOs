@@ -79,18 +79,18 @@ func overlayFiles(args []string) (map[string]string, bool) {
 func collectStalledFixes(raw string, overlay map[string]string) []stalledFix {
 	var out []stalledFix
 	seen := map[string]bool{}
-	for _, text := range strings.Split(raw, "\n") {
-		if text == "" {
-			continue
+	for text := range strings.Lines(raw) {
+		if text == endOfFindings {
+			break
 		}
-		var f findingLine
-		if err := json.Unmarshal([]byte(text), &f); err != nil {
-			continue
-		}
-		if f.Rule != "conc::group_child_stalled" || len(f.Positions) == 0 {
+		f, ok := decodeFinding(text)
+		if !ok || f.Incomplete || f.Rule != "conc::group_child_stalled" {
 			continue
 		}
 		pos := f.Positions[0]
+		if pos.Role == "the group started this child here" {
+			continue
+		}
 		key := fmt.Sprintf("%s:%d", pos.File, pos.Line)
 		if seen[key] {
 			continue
