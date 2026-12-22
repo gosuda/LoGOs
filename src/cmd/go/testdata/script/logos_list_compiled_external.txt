@@ -1,0 +1,174 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+
+# Build the checker on the host before GOOS/GOARCH below retarget it.
+# The checker reads one CompiledGoFiles entry and fails unless it names
+# a readable .go source, in the wanted package, declaring the wanted
+# name. An original .lgo path fails the extension check, and a path
+# whose lowered text still carries LoGOs syntax fails to parse.
+go build -o $WORK/check$GOEXE check.go
+
+# Mobile target with no SDK: android/arm64, cgo off, library packages
+# only. With -compiled and no -export, android/ios listing implies
+# export, which is what persists lowered sources and rewrites
+# CompiledGoFiles to name them.
+env GOOS=android
+env GOARCH=arm64
+
+# External-only variant of logos_list_compiled_packages.txt. The
+# fork standard package probe lives in that script, where its first
+# assertion stops the script. This script runs the external test
+# probe on its own, so its result is independent of that failure.
+# The sdk fixture lives at the real $GOPATH/src/example.com/sdk path,
+# matching its module and import path element for element, and the Dir
+# assertion below proves the loaded package directory is that real src
+# path.
+#
+# Assertion: an external test package (package sdk_test in
+# sdk_test.lgo) carrying LoGOs-specific syntax, the assignment form of
+# the ? error operator. Listed with -test on the same mobile target,
+# the sdk_test package's CompiledGoFiles must name its lowered
+# sdk_test.go source, in template and in JSON alike, and that source
+# must parse with TestParse declared.
+# Wrong result: the sdk_test entry is empty or omitted in JSON, or it
+# names the original sdk_test.lgo, which no Go parser can read.
+cd $GOPATH/src/example.com/sdk
+# The sdk_test package Dir must end in src/example.com/sdk under
+# GOPATH. Wrong result: Dir is some other work directory outside
+# GOPATH/src.
+logos list -test -compiled -f '{{if eq .Name "sdk_test"}}{{.Dir}}{{end}}' .
+stdout 'src[/\\]example\.com[/\\]sdk$'
+logos list -test -compiled -f '{{if eq .Name "sdk_test"}}{{index .CompiledGoFiles 0}}{{end}}' .
+stdout 'sdk_test\.go$'
+! stdout '\.lgo'
+cp stdout $WORK/xtest.path
+exec $WORK/check$GOEXE $WORK/xtest.path sdk_test.go TestParse
+
+logos list -test -compiled -json=ImportPath,CompiledGoFiles,Error .
+stdout '"ImportPath": "example.com/sdk_test'
+stdout 'sdk_test\.go"'
+! stdout '\.lgo'
+! stdout '"Error"'
+cd $GOPATH/src
+-- check.go --
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) != 4 {
+		fail("usage: check <path-file> <want-base> <want-decl>")
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fail("read %s: %v", os.Args[1], err)
+	}
+	path := strings.TrimSpace(string(data))
+	if path == "" {
+		fail("empty compiled file path in %s", os.Args[1])
+	}
+	if filepath.Ext(path) != ".go" {
+		fail("compiled file %q: extension %s, want .go", path, filepath.Ext(path))
+	}
+	if filepath.Base(path) != os.Args[2] {
+		fail("compiled file %q: base %s, want %s", path, filepath.Base(path), os.Args[2])
+	}
+	fs := token.NewFileSet()
+	f, err := parser.ParseFile(fs, path, nil, 0)
+	if err != nil {
+		fail("parse %s: %v", path, err)
+	}
+	want := os.Args[3]
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Name.Name == want {
+				return
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch s := spec.(type) {
+				case *ast.TypeSpec:
+					if s.Name.Name == want {
+						return
+					}
+				case *ast.ValueSpec:
+					for _, n := range s.Names {
+						if n.Name == want {
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+	fail("%s: declaration %s not found", path, want)
+}
+
+-- $GOPATH/src/example.com/sdk/go.mod --
+module example.com/sdk
+
+go 1.27
+-- $GOPATH/src/example.com/sdk/logos.toml --
+[build]
+cgo = "forbid"
+-- $GOPATH/src/example.com/sdk/sdk.lgo --
+package sdk
+
+import "strconv"
+
+func Parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return n, nil
+}
+-- $GOPATH/src/example.com/sdk/sdk_test.lgo --
+package sdk_test
+
+import (
+	"strconv"
+	"testing"
+
+	"example.com/sdk"
+)
+
+func parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return n, nil
+}
+
+func TestParse(t *testing.T) {
+	n, err := parse("42")
+	if err != nil {
+		t.Fatalf("parse(42): %v", err)
+	}
+	if n != 42 {
+		t.Fatalf("parse(42) = %d", n)
+	}
+	n, err = sdk.Parse("7")
+	if err != nil {
+		t.Fatalf("sdk.Parse(7): %v", err)
+	}
+	if n != 7 {
+		t.Fatalf("sdk.Parse(7) = %d", n)
+	}
+}

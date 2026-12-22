@@ -1,0 +1,84 @@
+// run
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+type Node struct {
+	P *flag.Flag
+}
+
+func makeNode(p *flag.Flag) *Node { return &Node{P: p} }
+
+func shadowedMissing() {
+	q := flag.CommandLine
+	_ = q
+	p := switch q := makeNode(flag.Lookup("have")); 1 {
+	case 1 => q
+	default => &Node{P: flag.Lookup("have")}
+	}
+	p.P = flag.Lookup("missing") // site:shadow
+	panic(p.P.Name)
+}
+
+func renamedMissing() {
+	q := flag.CommandLine
+	_ = q
+	p := switch r := makeNode(flag.Lookup("have")); 1 {
+	case 1 => r
+	default => &Node{P: flag.Lookup("have")}
+	}
+	p.P = flag.Lookup("missing") // site:renamed
+	panic(p.P.Name)
+}
+
+func shadowedGood() {
+	q := flag.CommandLine
+	p := switch q := makeNode(flag.Lookup("have")); 1 {
+	case 1 => q
+	default => &Node{P: flag.Lookup("have")}
+	}
+	if q != flag.CommandLine {
+		panic(fmt.Sprintf("shadowed good: outer q changed"))
+	}
+	p.P = flag.Lookup("have")
+	if p.P.Name != "have" {
+		panic(fmt.Sprintf("shadowed good: got %v, want have", p.P.Name))
+	}
+}
+
+func check(name, typ string, run func()) {
+	_, file, _, _ := runtime.Caller(0)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		panic(err)
+	}
+	for i, line := range strings.Split(string(b), "\n") {
+		if strings.HasSuffix(line, "// site:"+name) {
+			want := "logos: nil from Go value stored into non-nil " + typ + " at " + filepath.Base(file) + ":" + strconv.Itoa(i+1)
+			defer func() {
+				if got := recover(); got != want {
+					panic(fmt.Sprintf("%s: got %v, want %s", name, got, want))
+				}
+			}()
+			run()
+			return
+		}
+	}
+	panic(name)
+}
+
+func main() {
+	flag.String("have", "HAVE", "")
+	check("shadow", "*flag.Flag", shadowedMissing)
+	check("renamed", "*flag.Flag", renamedMissing)
+	shadowedGood()
+}

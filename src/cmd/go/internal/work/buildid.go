@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strings"
@@ -455,6 +456,11 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		a.buildID = actionID + buildIDSeparator + mainpkg.buildID + buildIDSeparator + contentID
 	}
 
+	outcome := outcomeAbsent
+	if explainEnabled() {
+		key := explainKey(a)
+		defer func() { b.explainRecordAction(a, key, outcome) }()
+	}
 	// If user requested -a or a logos no-cache mode, force a rebuild.
 	var bypassReason string
 	if cfg.BuildA {
@@ -463,6 +469,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		bypassReason = logosNoCacheReason(a)
 	}
 	if bypassReason != "" {
+		outcome = outcomeBypass
 		if p := a.Package; p != nil && !p.Stale {
 			p.Stale = true
 			p.StaleReason = bypassReason
@@ -491,18 +498,18 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	if target != "" {
 		buildID, _ := buildid.ReadFile(target)
 		if strings.HasPrefix(buildID, actionID+buildIDSeparator) {
+			outcome = outcomeInstalled
 			a.buildID = buildID
 			if a.json != nil {
 				a.json.BuildID = a.buildID
 			}
 			a.built = target
-			if printOutput && a.Mode == "link" && logosJSONLink() {
-				showJSONLinkOutput(b, c, a)
-			}
 			if a.Mode == "build" {
 				if eid, ok := readArchiveExportID(target); ok {
 					a.exportID = eid
 				}
+			} else if a.Mode == "link" && printOutput {
+				showLinkOutput(b, c, a)
 			}
 			// Poison a.Target to catch uses later in the build.
 			a.Target = "DO NOT USE - " + a.Mode
@@ -514,8 +521,9 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		// as up-to-date as well. See "Build IDs" comment above.
 		// TODO(rsc): Rewrite this code to use a TryCache func on the link action.
 		if b.useInstalledMain(a, buildID, actionID) {
+			outcome = outcomeInstalled
 			if printOutput {
-				b.showInstalledMainOutput(c, a)
+				showStdout(b, c, a, "stdout")
 			}
 			return true
 		}
@@ -532,16 +540,13 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	// We avoid the nested build ID problem in the previous special case
 	// by recording the test results in the cache under the action ID half.
 	if ra := testRunAction(a); ra != nil && ra.TryCache != nil && ra.TryCache(b, ra, a) {
+		outcome = outcomeTestHit
 		// Best effort attempt to display output from the compile and link steps.
 		// If it doesn't work, it doesn't work: reusing the test result is more
 		// important than reprinting diagnostic information.
 		if printOutput {
 			showStdout(b, c, a.Deps[0], "stdout") // compile output
-			if logosJSONLink() {
-				showJSONLinkOutput(b, c, a)
-			} else {
-				showStdout(b, c, a.Deps[0], "link-stdout")
-			}
+			showLinkOutput(b, c, a)
 		}
 
 		// Poison a.Target to catch uses later in the build.
@@ -551,9 +556,16 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	}
 
 	// Check to see if the action output is cached.
-	file, _, err := cache.GetFile(c, actionHash)
+	var file string
+	var err error
+	if explainEnabled() {
+		file, outcome, err = explainLookup(c, actionHash)
+	} else {
+		file, _, err = cache.GetFile(c, actionHash)
+	}
 	if err == nil {
 		if a.Mode == "preprocess PGO profile" {
+			outcome = outcomeHit
 			// Preprocessed PGO profiles don't embed a build ID, so
 			// skip the build ID lookup.
 			// TODO(prattmic): better would be to add a build ID to the format.
@@ -561,19 +573,18 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 			a.Target = "DO NOT USE - using cache"
 			return true
 		}
+		outcome = outcomeInvalidID
 		if buildID, err := buildid.ReadFile(file); err == nil {
+			if explainEnabled() && strings.HasPrefix(buildID, actionID+buildIDSeparator) && len(buildID) > len(actionID)+1 {
+				outcome = outcomeHit
+				if a.Mode == "link" || a.Mode == "go build -buildmode=shared" {
+					outcome = outcomeLinkHit
+				}
+			}
 			if printOutput {
 				switch a.Mode {
 				case "link":
-					if logosJSONLink() {
-						showJSONLinkOutput(b, c, a)
-						break
-					}
-					// The link output is stored using the build action's action ID.
-					// See corresponding code storing the link output in updateBuildID.
-					for _, a1 := range a.Deps {
-						showStdout(b, c, a1, "link-stdout") // link output
-					}
+					showLinkOutput(b, c, a)
 				default:
 					showStdout(b, c, a, "stdout") // compile output
 				}
@@ -652,22 +663,15 @@ func (b *Builder) useInstalledMain(a *Action, buildID, actionID string) bool {
 	return true
 }
 
-func (b *Builder) showInstalledMainOutput(c cache.Cache, a *Action) {
-	showStdout(b, c, a, "stdout")
-	if !logosJSONLink() {
-		showStdout(b, c, a, "link-stdout")
+func showLinkOutput(b *Builder, c cache.Cache, a *Action) {
+	if logosJSONLink() {
+		showStdout(b, c, a, "link-diagnostics")
 	}
-}
-
-func showJSONLinkOutput(b *Builder, c cache.Cache, a *Action) {
-	showStdout(b, c, a, "link-diagnostics")
 	showStdout(b, c, a, "link-stdout")
 }
 
 func showStdout(b *Builder, c cache.Cache, a *Action, key string) error {
-	actionID := a.actionID
-
-	stdout, stdoutEntry, err := cache.GetBytes(c, cache.Subkey(actionID, key))
+	stdout, stdoutEntry, err := cache.GetBytes(c, cache.Subkey(a.actionID, key))
 	if err != nil {
 		return err
 	}
@@ -721,25 +725,13 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// Cache output from compile/link, even if we don't do the rest.
 	switch a.Mode {
 	case "build":
-		cache.PutBytes(c, cache.Subkey(a.actionID, "stdout"), a.output)
+		cache.PutCompilerOutput(c, a.actionID, a.output)
 	case "link":
 		if logosJSONLink() {
 			cache.PutBytes(c, cache.Subkey(a.actionID, "link-diagnostics"), sh.linkDiagnostics)
-			cache.PutBytes(c, cache.Subkey(a.actionID, "link-stdout"), a.output)
 			sh.linkDiagnostics = nil
-			break
 		}
-		// Even though we don't cache the binary, cache the linker text output.
-		// We might notice that an installed binary is up-to-date but still
-		// want to pretend to have run the linker.
-		// Store it under the main package's action ID
-		// to make it easier to find when that's all we have.
-		for _, a1 := range a.Deps {
-			if p1 := a1.Package; p1 != nil && p1.Name == "main" {
-				cache.PutBytes(c, cache.Subkey(a1.actionID, "link-stdout"), a.output)
-				break
-			}
-		}
+		cache.PutBytes(c, cache.Subkey(a.actionID, "link-stdout"), a.output)
 	}
 
 	// Find occurrences of old ID and compute new content-based ID.
@@ -799,10 +791,14 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 				panic("internal error: a.output not set")
 			}
 			var outputID cache.OutputID
+			var file io.ReadSeeker = r
+			if _, ok := c.(*cache.DiskCache); ok && len(a.output) == 0 {
+				file = cache.SilentArchive{ReadSeeker: r}
+			}
 			if dc, ok := c.(*cache.DiskCache); !b.NeedExport && ok {
-				outputID, _, err = dc.PutOptional(a.actionID, r)
+				outputID, _, err = dc.PutOptional(a.actionID, file)
 			} else {
-				outputID, _, err = c.Put(a.actionID, r)
+				outputID, _, err = c.Put(a.actionID, file)
 			}
 			r.Close()
 			if err == nil && cfg.BuildX {

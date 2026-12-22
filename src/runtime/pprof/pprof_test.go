@@ -374,11 +374,13 @@ func TestCPUProfileRecursion(t *testing.T) {
 	}
 }
 
+//go:noinline
 func recursionCaller(x int) int {
 	y := recursionCallee(3, x)
 	return y
 }
 
+//go:noinline
 func recursionCallee(n, x int) int {
 	if n == 0 {
 		return 1

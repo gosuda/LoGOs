@@ -115,6 +115,33 @@ func (b *Builder) BackgroundShell() *Shell {
 	return b.backgroundSh
 }
 
+// srcInsideWork reports whether src is a regular file located strictly
+// inside this shell's work directory. Symlinks are resolved on both paths
+// so a file reached through a symlink that leaves the work directory is not
+// considered inside it.
+func (sh *Shell) srcInsideWork(src string) bool {
+	if sh.workDir == "" {
+		return false
+	}
+	workDir, err := filepath.EvalSymlinks(sh.workDir)
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(src)
+	if err != nil {
+		return false
+	}
+	lfi, err := os.Lstat(src)
+	if err != nil || !lfi.Mode().IsRegular() {
+		return false
+	}
+	fi, err := os.Stat(src)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	return resolved != workDir && str.HasFilePathPrefix(resolved, workDir)
+}
+
 // moveOrCopyFile is like 'mv src dst' or 'cp src dst'.
 func (sh *Shell) moveOrCopyFile(dst, src string, perm fs.FileMode, force bool) error {
 	if cfg.BuildN {
@@ -152,6 +179,14 @@ func (sh *Shell) moveOrCopyFile(dst, src string, perm fs.FileMode, force bool) e
 		if fi.IsDir() && (fi.Mode()&fs.ModeSetgid) != 0 {
 			return sh.CopyFile(dst, src, perm, force)
 		}
+	}
+
+	// Only a regular file owned by this build's work directory may be
+	// moved; anything else, including sources reached through symlinks
+	// outside the work directory, must be copied so the original is
+	// preserved for later readers.
+	if !sh.srcInsideWork(src) {
+		return sh.CopyFile(dst, src, perm, force)
 	}
 
 	// The perm argument is meant to be adjusted according to umask,

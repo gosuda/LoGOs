@@ -1,0 +1,39 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+stdout '^0123456789 10 14 9$'
+cp stdout $WORK/native.txt
+logos eject -o out
+exists out/main.go
+grep -count=1 'SLICEGAP_ALPHA' out/main.go
+grep -count=1 'SLICEGAP_BETA \] :' out/main.go
+grep -count=1 'SLICEGAP_GAMMA' out/main.go
+grep -count=1 'SLICEGAP_DELTA' out/main.go
+cd out
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+cd ..
+
+-- m/go.mod --
+module example.com/constslicegaps
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+func Clip(t const []byte, hi, mx int) const []byte {
+	return t[ /*SLICEGAP_ALPHA*/ : // SLICEGAP_BETA ] :
+		hi : /*SLICEGAP_GAMMA*/ mx /*SLICEGAP_DELTA*/ ]
+}
+func main() {
+	got := Clip(const []byte("0123456789ABCDEF"), 10, 14)
+	fmt.Println(string(got), len(got), cap(got), int(got[9]-'0'))
+}
