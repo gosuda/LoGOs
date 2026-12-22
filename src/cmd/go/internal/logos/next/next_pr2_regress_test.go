@@ -107,6 +107,7 @@ func TestAssignTasksStandaloneVerifyCmdSubdirShellQuote(t *testing.T) {
 		{"subdir uses basename", "tools/gen.go", "logos build -o <temporary-output> gen.lgo", "tools/gen.lgo"},
 		{"semicolon is shell-quoted", "gen;touch pwned.go", "logos build -o <temporary-output> 'gen;touch pwned.lgo'", ""},
 		{"single quote and substitution are shell-quoted", "gen'$(touch pwned).go", `logos build -o <temporary-output> 'gen'"'"'$(touch pwned).lgo'`, ""},
+		{"non-ASCII filename is not shell-quoted", "générateur.go", "logos build -o <temporary-output> générateur.lgo", "'générateur.lgo'"},
 	} {
 		state := &scanState{
 			files:      map[string]*fileWork{},
@@ -123,6 +124,11 @@ func TestAssignTasksStandaloneVerifyCmdSubdirShellQuote(t *testing.T) {
 		}
 		if tc.notWant != "" && strings.Contains(verify, tc.notWant) {
 			t.Fatalf("%s: verification_cmd = %q, must not contain %q", tc.name, verify, tc.notWant)
+		}
+		for _, want := range []string{"POSIX shell quoting", "Windows Command Prompt"} {
+			if !strings.Contains(verify, want) {
+				t.Fatalf("%s: verification_cmd = %q, want substring %q", tc.name, verify, want)
+			}
 		}
 	}
 }
@@ -147,9 +153,31 @@ func TestIsStandaloneTool(t *testing.T) {
 		{"modern constraint after blank line overrides legacy ignore", "// +build ignore\n\n//go:build linux\n\npackage main\n", false},
 		{"ignore and windows", "//go:build ignore && windows\n\npackage main\n", true},
 		{"go:build inside block comment", "/*\n//go:build ignore\n*/\n\npackage main\n", false},
+		{"UTF-8 BOM before generator constraint", "\xef\xbb\xbf//go:build ignore\n\npackage main\n\nfunc main() {}\n", true},
 	} {
 		if got := isStandaloneTool([]byte(tc.src)); got != tc.want {
 			t.Fatalf("%s: isStandaloneTool = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestShellQuoteWord(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		word    string
+		want    string
+		notWant string
+	}{
+		{"non-ASCII unquoted", "générateur.lgo", "générateur.lgo", "'générateur.lgo'"},
+		{"space/semicolon/substitution single-quoted", "gen file;$(touch pwned).lgo", "'gen file;$(touch pwned).lgo'", `"`},
+		{"embedded single quote escaped", "gen'file.lgo", `'gen'"'"'file.lgo'`, ""},
+	} {
+		got := shellQuoteWord(tc.word)
+		if got != tc.want {
+			t.Fatalf("%s: shellQuoteWord(%q) = %q, want %q", tc.name, tc.word, got, tc.want)
+		}
+		if tc.notWant != "" && strings.Contains(got, tc.notWant) {
+			t.Fatalf("%s: shellQuoteWord(%q) = %q, must not contain %q", tc.name, tc.word, got, tc.notWant)
 		}
 	}
 }

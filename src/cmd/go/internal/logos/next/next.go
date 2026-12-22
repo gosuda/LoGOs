@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"cmd/go/internal/base"
@@ -654,7 +655,7 @@ func (s *scanState) assignTasks() {
 				if strings.HasSuffix(rel, "_test.go") {
 					verifyCmd = testVerifyCmd
 				} else if s.standalone[rel] {
-					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; work from the converted file's package directory, retain the original invocation's target, tags, and other required build settings, and verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation using those same matching settings", shellQuoteWord(lgoName(filepath.Base(rel))))
+					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; work from the converted file's package directory, retain the original invocation's target, tags, and other required build settings, and verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation using those same matching settings (the filename is shown with POSIX shell quoting when needed; in Windows Command Prompt, pass the exact filename in double quotes instead of single quotes)", shellQuoteWord(lgoName(filepath.Base(rel))))
 				} else {
 					verifyCmd = regularVerifyCmd
 				}
@@ -685,6 +686,7 @@ func (s *scanState) assignTasks() {
 // so a directory build cannot verify the converted file when the directory
 // also holds a library package.
 func isStandaloneTool(source []byte) bool {
+	source = bytes.TrimPrefix(source, []byte("\xef\xbb\xbf"))
 	fset := token.NewFileSet()
 	f, err := parser.ParseFile(fset, "", source, parser.PackageClauseOnly|parser.ParseComments)
 	if err != nil || f.Name.Name != "main" {
@@ -854,7 +856,7 @@ func lgoName(rel string) string {
 func shellQuoteWord(s string) string {
 	safe := s != ""
 	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 			continue
 		}
 		if !strings.ContainsRune("@%_+=:,./-", r) {
