@@ -139,6 +139,14 @@ type Action struct {
 	traceSpan    *trace.Span
 }
 
+// DepsReady reports whether all of a's dependencies have finished successfully.
+// The scheduler publishes their results under b.exec before decrementing pending.
+func (b *Builder) DepsReady(a *Action) bool {
+	b.exec.Lock()
+	defer b.exec.Unlock()
+	return a.pending == 0 && a.Failed == nil
+}
+
 // BuildActionID returns the action ID section of a's build ID.
 func (a *Action) BuildActionID() string { return actionID(a.buildID) }
 
