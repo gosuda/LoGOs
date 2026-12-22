@@ -162,15 +162,23 @@ func FormatViolation(v Violation) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "ERROR [capabilities::%s]: Transitive dependency '%s' %s\n", v.Rule, v.Dep, ruleDetail[v.Rule])
 	b.WriteString("  --> Import chain (cmd/go capabilities audit):\n")
-	for i, frame := range v.Chain {
+	writeChain(&b, v.Chain, "   ")
+	b.WriteString(helpLine(v.Dep))
+	return b.String()
+}
+
+func writeChain(b *strings.Builder, chain []string, prefix string) {
+	for i, frame := range chain {
 		if i == 0 {
-			fmt.Fprintf(&b, "   %d. %s\n", i+1, frame)
+			fmt.Fprintf(b, "%s%d. %s\n", prefix, i+1, frame)
 			continue
 		}
-		fmt.Fprintf(&b, "   %d.   -> %s\n", i+1, frame)
+		fmt.Fprintf(b, "%s%d.   -> %s\n", prefix, i+1, frame)
 	}
-	fmt.Fprintf(&b, " = Help: Remove the dependency or explicitly authorize \"%s/**\" under 'transitive_unsafe_allowlist' in logos.toml.", v.Dep)
-	return b.String()
+}
+
+func helpLine(dep string) string {
+	return fmt.Sprintf(" = Help: Remove the dependency or explicitly authorize \"%s/**\" under 'transitive_unsafe_allowlist' in logos.toml.", dep)
 }
 
 func FormatWarning(v Violation) string {
@@ -213,14 +221,8 @@ type jsonRecord struct {
 // anchor an editor diagnostic.
 func FormatJSON(v Violation, severity, file string) string {
 	var note strings.Builder
-	for i, frame := range v.Chain {
-		if i == 0 {
-			fmt.Fprintf(&note, "%d. %s\n", i+1, frame)
-			continue
-		}
-		fmt.Fprintf(&note, "%d.   -> %s\n", i+1, frame)
-	}
-	fmt.Fprintf(&note, " = Help: Remove the dependency or explicitly authorize \"%s/**\" under 'transitive_unsafe_allowlist' in logos.toml.", v.Dep)
+	writeChain(&note, v.Chain, "")
+	note.WriteString(helpLine(v.Dep))
 	rec := jsonRecord{
 		SchemaVersion:     "1.0",
 		Severity:          severity,

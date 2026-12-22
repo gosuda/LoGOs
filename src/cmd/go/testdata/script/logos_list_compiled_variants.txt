@@ -1,0 +1,333 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+go build -o $WORK/split$GOEXE split.go
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+cd variants
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/variants_test \[example.com/variants.test\]"'
+! stderr 'eject_import_visibility'
+logos eject -o out
+cd out
+exists external_test.go internal_test.go
+grep '"example.com/variants/internal/probe"' external_test.go
+go test .
+cd ../..
+
+# Native listing accepts an import visible only from the synthetic test
+# path. Verified ejection must check the physical owner instead.
+cd prefix/a
+logos test -count=1 .
+stdout '^ok'
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/prefix/a_test \[example.com/prefix/a.test\]"'
+! stderr 'eject_import_visibility'
+! logos eject -o out
+stderr '\[portability::eject_import_visibility\].*cannot import package example\.com/prefix/a_test/internal/q from example\.com/prefix/a$'
+! exists out/a_test.go
+cd ../..
+
+# A shadowed predeclared name moves a local external specialization into
+# its own helper. The helper belongs to the synthetic test package, and
+# its imports are legal from both that path and the owner directory.
+# The standalone compiler and the listed testing archive must use the same ABI.
+env priorAMD64=$GOAMD64
+env priorARM64=$GOARM64
+env GOAMD64=v1
+env GOARM64=v8.0
+cd shadow
+logos list -test -deps -compiled -export -json=ImportPath,CompiledGoFiles,Export .
+stdout '"ImportPath": "example.com/shadow_test \[example.com/shadow.test\]"'
+! stderr 'no owner for logos-owned helper'
+! stderr 'eject_import_visibility'
+cp stdout variants.json
+exec $WORK/split$GOEXE external
+go tool compile -p example.com/shadow_test -importcfg external.cfg -o $WORK/external.o @external.args ../check/external.go
+
+logos list -test -deps -compiled -export -json=ImportPath,CompiledGoFiles,Export .
+cp stdout variants.json
+exec $WORK/split$GOEXE external
+go tool compile -p example.com/shadow_test -importcfg external.cfg -o $WORK/external-warm.o @external.args ../check/external.go
+logos list -test -compiled -export -json=ImportPath .
+stdout '"ImportPath": "example.com/shadow_test \[example.com/shadow.test\]"'
+! stderr 'no owner for logos-owned helper'
+! stderr 'eject_import_visibility'
+logos test -count=1 .
+stdout '^ok'
+logos eject -o out
+cd out
+go test .
+cd ../..
+
+env GOAMD64=$priorAMD64
+env GOARM64=$priorARM64
+env GOOS=android
+env GOARCH=arm64
+cd sdk
+
+# Take both variants from one listing. Compile outside the module after
+# list has removed its staging tree, before another list can replace files.
+logos list -test -compiled -export -json=ImportPath,CompiledGoFiles .
+cd ..
+cp stdout variants.json
+exec $WORK/split$GOEXE
+
+# A leaked test specialization needs TestOnly as a type. A leaked test
+# source would supply it, so reserve that name in the production check.
+go tool compile -o $WORK/prod.o @prod.args check/common.go check/prod.go
+
+# The internal variant must include both callers and their specializations.
+go tool compile -o $WORK/internal.o @internal.args check/common.go check/internal.go
+
+# Android also lowers for export when -export is implicit.
+cd sdk
+logos list -test -compiled -json=ImportPath,CompiledGoFiles .
+cd ..
+cp stdout variants.json
+exec $WORK/split$GOEXE
+go tool compile -o $WORK/prod.o @prod.args check/common.go check/prod.go
+go tool compile -o $WORK/internal.o @internal.args check/common.go check/internal.go
+
+-- split.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+)
+
+func main() {
+	want := map[string]string{
+		"example.com/sdk":                        "prod.args",
+		"example.com/sdk [example.com/sdk.test]": "internal.args",
+	}
+	if len(os.Args) == 2 {
+		want = map[string]string{
+			"example.com/shadow_test [example.com/shadow.test]": "external.args",
+			"testing": "external.cfg",
+		}
+	}
+	f, err := os.Open("variants.json")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	for {
+		var p struct {
+			ImportPath      string
+			CompiledGoFiles []string
+			Export          string
+		}
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			log.Fatal(err)
+		}
+		name, ok := want[p.ImportPath]
+		if !ok {
+			continue
+		}
+		var args bytes.Buffer
+		if p.ImportPath == "testing" {
+			fmt.Fprintf(&args, "packagefile testing=%s\n", p.Export)
+		} else {
+			for _, file := range p.CompiledGoFiles {
+				fmt.Fprintf(&args, "%q\n", file)
+			}
+		}
+		if err := os.WriteFile(name, args.Bytes(), 0666); err != nil {
+			log.Fatal(err)
+		}
+		delete(want, p.ImportPath)
+	}
+	for path := range want {
+		log.Fatalf("missing variant %q", path)
+	}
+}
+-- sdk/go.mod --
+module example.com/sdk
+
+go 1.27
+-- sdk/logos.toml --
+[build]
+cgo = "forbid"
+-- sdk/sdk.lgo --
+package sdk
+
+import "comptime"
+
+type Shared struct{ N int }
+
+func Probe[T any](value T) T {
+	const if comptime.IsStruct[T]() {
+		return value
+	}
+	panic("not a struct")
+}
+
+func Answer(value Shared) Shared { return Probe[Shared](value) }
+-- sdk/sdk_test.lgo --
+package sdk
+
+type TestOnly struct{ S string }
+
+func InternalAnswer(value TestOnly) TestOnly { return Probe[TestOnly](value) }
+-- check/common.go --
+package sdk
+
+var _ func(Shared) Shared = Answer
+-- check/prod.go --
+package sdk
+
+var TestOnly int
+-- check/internal.go --
+package sdk
+
+var _ func(TestOnly) TestOnly = InternalAnswer
+-- variants/go.mod --
+module example.com/variants
+
+go 1.27
+-- variants/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+func Probe[T any]() bool {
+	const if comptime.IsStruct[T]() {
+		return true
+	}
+	return false
+}
+-- variants/owner.lgo --
+package variants
+
+import (
+	"example.com/variants/internal/probe"
+	"example.com/variants/lib"
+)
+
+func Production() bool { return lib.Probe[int]() }
+
+func Seed() probe.N { return 3 }
+-- variants/internal/probe/probe.lgo --
+package probe
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+-- variants/internal_test.lgo --
+package variants
+
+import "example.com/variants/lib"
+
+func Internal() bool { return lib.Probe[string]() }
+-- variants/external_test.lgo --
+package variants_test
+
+import (
+	"testing"
+
+	"example.com/variants"
+)
+
+func TestBoth(t *testing.T) {
+	if variants.Production() || variants.Internal() {
+		t.Fatal("unexpected struct")
+	}
+}
+
+func TestInternalMethod(t *testing.T) {
+	if got := variants.Seed().Get[int](); got != 23 {
+		t.Fatalf("Get = %d, want 23", got)
+	}
+}
+-- prefix/go.mod --
+module example.com/prefix
+
+go 1.27
+-- prefix/a/a.lgo --
+package a
+-- prefix/a/a_test.lgo --
+package a_test
+
+import (
+	"testing"
+
+	"example.com/prefix/a_test/sub"
+)
+
+func TestShadow(t *testing.T) {
+	if got := sub.Make().Get[int](); got != 23 {
+		t.Fatalf("Get = %d, want 23", got)
+	}
+}
+-- prefix/a_test/sub/sub.lgo --
+package sub
+
+import "example.com/prefix/a_test/internal/q"
+
+func Make() q.N { return 3 }
+-- prefix/a_test/internal/q/q.lgo --
+package q
+
+import "comptime"
+
+type N int
+
+func (n N) Get[T any]() int {
+	const if comptime.IsStruct[T]() {
+		return int(n) + 10
+	}
+	return int(n) + 20
+}
+-- check/external.go --
+package shadow_test
+
+import "testing"
+
+var _ func(*testing.T) = TestLocal
+-- shadow/go.mod --
+module example.com/shadow
+
+go 1.27
+-- shadow/logos.toml --
+[build]
+target_cpu = "baseline"
+arena = false
+-- shadow/shadow.lgo --
+package shadow
+-- shadow/external_test.lgo --
+package shadow_test
+
+import (
+	len "testing"
+
+	"comptime"
+)
+
+func local[T any](value T) T {
+	const if comptime.IsStruct[T]() {
+		return value
+	}
+	return value
+}
+
+func TestLocal(t *len.T) {
+	if local[int](1) != 1 {
+		t.Fatal(local[int](1))
+	}
+}

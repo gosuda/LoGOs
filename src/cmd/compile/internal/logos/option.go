@@ -251,7 +251,15 @@ func (fl *fileLower) lowerOptions() {
 func (fl *fileLower) lowerOptNode(n syntax.Node) {
 	switch n := n.(type) {
 	case *syntax.CallStmt:
-		if fl.markOptDeferGo(n) {
+		if fl.markOptDeferGo(n.Call, n.Tok) {
+			return
+		}
+	case *syntax.ErrdeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
+			return
+		}
+	case *syntax.ScopeDeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
 			return
 		}
 	case *syntax.CallExpr:
@@ -2000,18 +2008,8 @@ func (fl *fileLower) lowerOptCallExpr(e *syntax.CallExpr) syntax.Expr {
 // visible: calling through a view is unqualified at the call site, so the
 // argument wrapping needs the same unqualified signature.
 func optSigType(t types2.Type) *types2.Signature {
-	for {
-		u := types2.Unalias(t)
-		switch q := u.(type) {
-		case *types2.ConstView:
-			t = q.Elem
-		case *types2.ReadonlyDescendants:
-			t = q.Elem
-		default:
-			sig, _ := u.(*types2.Signature)
-			return sig
-		}
-	}
+	sig, _ := stripTypeWrappers(t).(*types2.Signature)
+	return sig
 }
 
 func (fl *fileLower) callSig(e *syntax.CallExpr) *types2.Signature {
@@ -2342,11 +2340,11 @@ type optDeferGoWork struct {
 	argsBound bool
 }
 
-func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
-	e, ok := syntax.Unparen(s.Call).(*syntax.CallExpr)
+func (fl *fileLower) markOptDeferGo(expr syntax.Expr, tok syntax.Token) bool {
+	e, ok := syntax.Unparen(expr).(*syntax.CallExpr)
 	try := false
-	if t, isTry := syntax.Unparen(s.Call).(*syntax.TryExpr); isTry {
-		if s.Tok != syntax.Defer {
+	if t, isTry := syntax.Unparen(expr).(*syntax.TryExpr); isTry {
+		if tok != syntax.Defer {
 			return false
 		}
 		inner, ok := syntax.Unparen(t.X).(*syntax.CallExpr)

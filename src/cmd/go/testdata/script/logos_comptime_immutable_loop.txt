@@ -1,0 +1,99 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# An outer view assigned an iteration-local immutable string-backed
+# view on every const-for iteration takes the no-copy path at the
+# after-loop string conversion: it allocates nothing and aliases the
+# package string bytes. The mutable branch is the control: its view
+# is backed by a mutable slice, so the after-loop conversion must
+# copy. The copy does not alias the mutable backing retained
+# outside the loop, and is unchanged when that backing is later
+# written. AllocsPerRun runs against a nonempty string escaping into
+# a package-level sink, so an empty conversion cannot pass by
+# accident.
+cd m
+logos build -o $WORK/immutableloop$GOEXE .
+exec $WORK/immutableloop$GOEXE
+stdout '^ok immutable-value$'
+stdout '^ok immutable-no-alloc$'
+stdout '^ok immutable-alias$'
+stdout '^ok mutable-value$'
+stdout '^ok mutable-not-alias$'
+stdout '^ok mutable-source-mutation-isolated$'
+
+-- m/go.mod --
+module example.com/immutableloop
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"os"
+	"testing"
+	"unsafe"
+)
+
+type Entry struct {
+	A int
+	B string
+	C bool
+	D int
+}
+
+var text = "hello world, zero copy me"
+
+var sink string
+
+var mutBacking []byte
+
+func ImmutableString() string {
+	var outer const []byte
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		var view const []byte = const []byte(text)
+		outer = view
+	}
+	return string(outer)
+}
+
+func MutableString() string {
+	var outer const []byte
+	mut := []byte("hello world, zero copy me")
+	mutBacking = mut
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		var view const []byte = mut
+		outer = view
+	}
+	return string(outer)
+}
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	check("immutable-value", ImmutableString() == "hello world, zero copy me")
+	check("immutable-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = ImmutableString()
+	}) == 0)
+	sink = ImmutableString()
+	check("immutable-alias", unsafe.StringData(sink) == unsafe.StringData(text))
+	mutResult := MutableString()
+	check("mutable-value", mutResult == "hello world, zero copy me")
+	check("mutable-not-alias", unsafe.StringData(mutResult) != unsafe.SliceData(mutBacking))
+	mutBacking[0] = 'Y'
+	check("mutable-source-mutation-isolated", mutResult == "hello world, zero copy me")
+	if failed {
+		os.Exit(1)
+	}
+}

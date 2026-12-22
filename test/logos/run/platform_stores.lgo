@@ -1,0 +1,101 @@
+// run
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+)
+
+func tupleStore() {
+	f := new(os.File)
+	var err error
+	f, err = os.Open("") // site:tuple
+	panic(fmt.Sprint(f, err))
+}
+
+func reusedTupleStore() {
+	f := new(os.File)
+	f, err := os.Open("") // site:reusedTuple
+	panic(fmt.Sprint(f, err))
+}
+
+func tryStore() error {
+	f := new(os.File)
+	f = os.Open("")? // site:try
+	return f.Close()
+}
+
+func mapStore() {
+	m := maps.Clone(map[int]*flag.Flag{})
+	m[0] = flag.Lookup("missing")
+	v := new(flag.Flag)
+	var ok bool
+	v, ok = m[0] // site:map
+	panic(fmt.Sprint(v, ok))
+}
+
+func reusedMapStore() {
+	m := maps.Clone(map[int]*flag.Flag{})
+	m[0] = flag.Lookup("missing")
+	v := new(flag.Flag)
+	v, ok := m[0] // site:reusedMap
+	panic(fmt.Sprint(v, ok))
+}
+
+func freshMapStore() {
+	m := maps.Clone(map[int]*flag.Flag{})
+	m[0] = flag.Lookup("missing")
+	v, ok := m[0]
+	if !ok || v != nil {
+		panic(fmt.Sprintf("fresh map lookup: got (%v, %v), want (nil, true)", v, ok))
+	}
+}
+
+func switchStore() {
+	var v *flag.Flag = switch 1 { case 1 => flag.Lookup("missing"); default => new(flag.Flag) } // site:switch
+	panic(v.Name)
+}
+
+func literalStore() {
+	var v *flag.Flag = flag.Lookup(func() string { return "missing" }()) // site:literal
+	panic(v.Name)
+}
+
+func check(name, typ string, run func()) {
+	_, file, _, _ := runtime.Caller(0)
+	b, err := os.ReadFile(file)
+	if err != nil {
+		panic(err)
+	}
+	for i, line := range strings.Split(string(b), "\n") {
+		if strings.HasSuffix(line, "// site:"+name) {
+			want := "logos: nil from Go value stored into non-nil " + typ + " at " + filepath.Base(file) + ":" + strconv.Itoa(i+1)
+			defer func() {
+				if got := recover(); got != want {
+					panic(fmt.Sprintf("%s: got %v, want %s", name, got, want))
+				}
+			}()
+			run()
+			return
+		}
+	}
+	panic(name)
+}
+
+func main() {
+	check("tuple", "*os.File", tupleStore)
+	check("reusedTuple", "*os.File", reusedTupleStore)
+	check("try", "*os.File", func() { panic(tryStore()) })
+	check("map", "*flag.Flag", mapStore)
+	check("reusedMap", "*flag.Flag", reusedMapStore)
+	freshMapStore()
+	check("switch", "*flag.Flag", switchStore)
+	check("literal", "*flag.Flag", literalStore)
+}

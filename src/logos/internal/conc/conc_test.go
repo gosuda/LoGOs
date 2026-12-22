@@ -400,9 +400,13 @@ func TestGroupChildThatOutlivesCancellationIsReportedOncePerSpawnStatement(t *te
 		if f.Rule != "conc::group_child_stalled" || !strings.Contains(f.Message, "within "+stall.String()+" after") || f.Fix.Hint == "" || f.Pid != os.Getpid() {
 			t.Errorf("finding = %+v", f)
 		}
-		// This file is below the toolchain sources, so the finding has no
-		// frame of the child and names the spawn statement only.
-		if len(f.Positions) != 1 || f.Positions[0].Line != line {
+		// With -trimpath the test binary identifies this package as its own.
+		_, file, _, _ := runtime.Caller(0)
+		if file == "logos/internal/conc/conc_test.go" {
+			if len(f.Positions) != 2 || f.Positions[0].File != file || f.Positions[0].Line != line || !strings.Contains(f.Positions[0].Role, "state: chan receive") || f.Positions[1].File != file || f.Positions[1].Line != line || f.Positions[1].Role != "the group started this child here" {
+				t.Errorf("positions = %+v, want the blocked receive then the spawn at %s:%d", f.Positions, file, line)
+			}
+		} else if len(f.Positions) != 1 || f.Positions[0].Line != line {
 			t.Errorf("positions = %+v, want line %d only", f.Positions, line)
 		}
 		close(release)

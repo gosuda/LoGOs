@@ -45,6 +45,7 @@ func emitOwnedHelpers(ctx context.Context, plan *ejectPlan, staging, out string,
 
 	dests := make([]*ownedDest, 0, len(reqs))
 	copiedRT := false
+	plan.privateRoot = filepath.Dir(staging)
 	for i := range reqs {
 		req := &reqs[i]
 		dest, rt, err := resolveOwnedDestination(plan, req, out, abs, ejected)
@@ -276,7 +277,7 @@ func ownedOutputRoots(plan *ejectPlan, owner *load.Package, out, abs string, eje
 	}
 	dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 	ejected[m.path] = dst
-	usesRT = copyModuleTree(m.dir, dst, ejectSkipDir(m.dir, abs, out))
+	usesRT = copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out))
 	plan.deps = append(plan.deps, m)
 	slices.SortFunc(plan.deps, func(a, b *ejectModule) int { return strings.Compare(a.path, b.path) })
 	return dst, m.dir, usesRT
@@ -571,7 +572,7 @@ func ownedDeclarationCondition(plan *ejectPlan, declOwner, declFile string) (con
 	if err != nil {
 		return nil, false, fmt.Errorf("condition of %s: %v", original, err)
 	}
-	return cond, isTest, nil
+	return cond, isTest || strings.HasSuffix(logosStem(original), "_test"), nil
 }
 
 func ownedSelectedFile(pkg *load.Package, declFile string) (string, bool, error) {

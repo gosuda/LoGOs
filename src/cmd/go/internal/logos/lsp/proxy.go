@@ -56,6 +56,14 @@ type virtDoc struct {
 	version int
 }
 
+// untrackedGoDoc retains an explicitly opened outside-root Go buffer
+// for compiler overlays only; text is nil when oversized or when no
+// file path keys a compiler buffer.
+type untrackedGoDoc struct {
+	version int
+	text    *text
+}
+
 type serverDiags struct {
 	version int
 	hasVer  bool
@@ -87,6 +95,11 @@ type Proxy struct {
 	st      store
 	// Only clientLoop accesses mirrors outside the lowering store.
 	outside map[string]*document
+	// untrackedGo holds Go documents outside the store, guarded by mu
+	// and keyed by normalized path for file URIs and by URI for opaque
+	// schemes; text overlays compiler buffers without admitting
+	// workspace sources.
+	untrackedGo map[string]*untrackedGoDoc
 
 	mu            sync.Mutex
 	files         map[string]*lowered
@@ -122,20 +135,21 @@ func newProxy(out io.Writer, opts Options) *Proxy {
 		opts.Stderr = os.Stderr
 	}
 	p := &Proxy{
-		opts:     opts,
-		client:   &writer{w: out},
-		files:    make(map[string]*lowered),
-		virt:     make(map[string]*virtDoc),
-		outside:  make(map[string]*document),
-		pending:  make(map[string]pending),
-		srvDiags: make(map[string]serverDiags),
-		sent:     make(map[string]string),
-		lowerErr: make(map[string]error),
-		toClient: make(chan *message, outboxCap),
-		toServer: make(chan *message, outboxCap),
-		done:     make(chan struct{}),
-		hintSem:  make(chan struct{}, maxHintTasks),
-		settled:  make(chan struct{}, 1),
+		opts:        opts,
+		client:      &writer{w: out},
+		files:       make(map[string]*lowered),
+		virt:        make(map[string]*virtDoc),
+		outside:     make(map[string]*document),
+		untrackedGo: make(map[string]*untrackedGoDoc),
+		pending:     make(map[string]pending),
+		srvDiags:    make(map[string]serverDiags),
+		sent:        make(map[string]string),
+		lowerErr:    make(map[string]error),
+		toClient:    make(chan *message, outboxCap),
+		toServer:    make(chan *message, outboxCap),
+		done:        make(chan struct{}),
+		hintSem:     make(chan struct{}, maxHintTasks),
+		settled:     make(chan struct{}, 1),
 	}
 	p.st.init()
 	p.tables.Store(&tables{})

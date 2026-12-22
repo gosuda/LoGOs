@@ -160,32 +160,28 @@ func (f *File) Format() []byte {
 // at their defaults and nil allowlists so Format output re-parses to an
 // equal File.
 func writeCapabilities(b *strings.Builder, c Capabilities) {
+	var body strings.Builder
 	sev := func(key, v, def string) {
 		if v != "" && v != def {
-			b.WriteString(key)
-			b.WriteString(" = ")
-			appendQuoted(b, v)
-			b.WriteByte('\n')
+			body.WriteString(key)
+			body.WriteString(" = ")
+			appendQuoted(&body, v)
+			body.WriteByte('\n')
 		}
 	}
-	emit := c.TransitiveReflect != "" && c.TransitiveReflect != "warn" ||
-		c.TransitiveExec != "" && c.TransitiveExec != "deny" ||
-		c.TransitiveNet != "" && c.TransitiveNet != "deny" ||
-		c.TransitiveUnsafe != "" && c.TransitiveUnsafe != "allow" ||
-		c.ReflectAllowlist != nil || c.TransitiveExecAllowlist != nil ||
-		c.TransitiveNetAllowlist != nil || c.TransitiveUnsafeAllowlist != nil
-	if !emit {
-		return
-	}
-	b.WriteString("[capabilities]\n")
 	sev("transitive_reflect", c.TransitiveReflect, "warn")
 	sev("transitive_exec", c.TransitiveExec, "deny")
 	sev("transitive_net", c.TransitiveNet, "deny")
 	sev("transitive_unsafe", c.TransitiveUnsafe, "allow")
-	writeStringArray(b, "reflect_allowlist", c.ReflectAllowlist)
-	writeStringArray(b, "transitive_exec_allowlist", c.TransitiveExecAllowlist)
-	writeStringArray(b, "transitive_net_allowlist", c.TransitiveNetAllowlist)
-	writeStringArray(b, "transitive_unsafe_allowlist", c.TransitiveUnsafeAllowlist)
+	writeStringArray(&body, "reflect_allowlist", c.ReflectAllowlist)
+	writeStringArray(&body, "transitive_exec_allowlist", c.TransitiveExecAllowlist)
+	writeStringArray(&body, "transitive_net_allowlist", c.TransitiveNetAllowlist)
+	writeStringArray(&body, "transitive_unsafe_allowlist", c.TransitiveUnsafeAllowlist)
+	if body.Len() == 0 {
+		return
+	}
+	b.WriteString("[capabilities]\n")
+	b.WriteString(body.String())
 }
 
 func writeStringArray(b *strings.Builder, key string, vs []string) {

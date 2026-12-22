@@ -5,6 +5,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -108,7 +109,7 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u.hintsOK {
 		consumer = nil
 	}
-	buffers, versions := p.st.overlayLocked(consumer)
+	buffers, versions := p.overlayLocked(consumer)
 	if u.hintsOK {
 		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints, buffers: buffers, versions: versions}
 	}
@@ -118,32 +119,34 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 func (p *Proxy) hintsFresh(st hintsSnapshot) bool {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hintsFreshLocked(st)
+}
+
+func (p *Proxy) hintsFreshLocked(st hintsSnapshot) bool {
 	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
 		return false
 	}
-	return versionsEqualLocked(p.st.docs, st.versions)
-}
-
-func versionsEqualLocked(docs map[string]*document, versions map[string]int) bool {
-	if len(versions) != len(docs) {
-		return false
-	}
-	for path, version := range versions {
-		doc := docs[path]
-		if doc == nil || doc.version != version {
+	remaining := len(st.versions)
+	p.compilerDocsLocked(func(path string, t *text, version int) bool {
+		v, ok := st.versions[path]
+		if !ok || v != version || !bytes.Equal(st.buffers[path], t.data) {
+			remaining = -1
 			return false
 		}
-	}
-	return true
+		remaining--
+		return true
+	})
+	return remaining == 0
 }
 
 func (p *Proxy) storeHints(st hintsSnapshot, hints json.RawMessage) {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
-	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
-		return
-	}
-	if !versionsEqualLocked(p.st.docs, st.versions) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hintsFreshLocked(st) {
 		return
 	}
 	st.unit.hints, st.unit.hintsOK = hints, true

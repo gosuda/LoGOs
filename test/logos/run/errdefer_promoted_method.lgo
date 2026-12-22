@@ -1,0 +1,53 @@
+// run
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"syscall"
+)
+
+var primary = errors.New("primary")
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+func errdeferPromoted() (err error) {
+	var c net.UnixConn
+	errdefer c.Close()?
+	return primary
+}
+
+//logos:allow(slop::discarded_error)
+func errdeferPlainPromoted() (err error) {
+	var c net.UnixConn
+	errdefer c.Close()
+	return primary
+}
+
+func deferPromotedOnSuccess() (err error) {
+	var c net.UnixConn
+	defer c.Close()?
+	return nil
+}
+
+func main() {
+	err := errdeferPromoted()
+	check("errdefer-promoted-joins-cleanup-error", errors.Is(err, primary) && errors.Is(err, syscall.EINVAL))
+	check("errdefer-promoted-plain-keeps-primary", errors.Is(errdeferPlainPromoted(), primary))
+	check("defer-promoted-joins-cleanup-error-on-success", errors.Is(deferPromotedOnSuccess(), syscall.EINVAL))
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -175,6 +175,11 @@ func runClean(ctx context.Context, cmd *base.Command, args []string) {
 				}
 			}
 
+			if err := sh.RemoveAll(filepath.Join(dir, "logos-lowered")); err != nil && !printedErrors {
+				printedErrors = true
+				base.Error(err)
+			}
+
 			logFile := filepath.Join(dir, "log.txt")
 			if err := sh.RemoveAll(logFile); err != nil && !printedErrors {
 				printedErrors = true
