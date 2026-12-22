@@ -688,16 +688,34 @@ def oracle_query(binary: Path, cwd: Path, log: Path) -> tuple[Run, dict[str, obj
     run = execute(
         (str(binary), "env", "-json", *ORACLE_ENV_KEYS, "GOVERSION"),
         cwd,
-        {"GOENV": "off"},
+        {
+            "GOENV": "off",
+            "GOTOOLCHAIN": "local",
+            "GOWORK": "off",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTELEMETRY": "off",
+        },
         log,
         30,
     )
     if run.error or run.timed_out or run.returncode != 0:
-        return run, {}
+        raise ValueError("oracle query failed")
     try:
-        return run, obj(decode(Path(run.stdout).read_text()))
-    except (OSError, TypeError, ValueError, UnicodeError):
-        return run, {}
+        values = obj(decode(Path(run.stdout).read_text()))
+    except (OSError, TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("oracle query returned invalid output") from exc
+    if (
+        any(
+            key not in values or not isinstance(values[key], str)
+            for key in (*ORACLE_ENV_KEYS, "GOVERSION")
+        )
+        or not values["GOOS"]
+        or not values["GOARCH"]
+        or not values["GOVERSION"]
+    ):
+        raise ValueError("oracle query returned incomplete output")
+    return run, values
 
 
 def with_arena(raw: str) -> str:
@@ -734,17 +752,24 @@ def target_profile(
     arch = os.environ.get("GOARCH") or profile.get("GOARCH", "")
     if arch in TUNING:
         key, default = TUNING[arch]
-        if key in os.environ:
+        if os.environ.get(key):
             profile[key] = os.environ[key]
-        elif "GOARCH" in os.environ:
-            profile[key] = default
         else:
             value = source.get(key)
-            if isinstance(value, str):
+            if isinstance(value, str) and value:
                 profile[key] = value
-    for key in ("GOOS", "GOARCH", *CGO_OPTIONS):
-        if key in os.environ:
+            else:
+                profile[key] = default
+    for key in ("GOOS", "GOARCH"):
+        if os.environ.get(key):
             profile[key] = os.environ[key]
+    for key in CGO_OPTIONS:
+        if os.environ.get(key):
+            profile[key] = os.environ[key]
+        elif key in os.environ:
+            value = source.get(key)
+            if isinstance(value, str) and (value or key == "CGO_CPPFLAGS"):
+                profile[key] = value
     return profile
 
 
@@ -959,9 +984,18 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
                     experiment = target_profile(case, oracle_env)["GOEXPERIMENT"]
+                    effective_experiment = experiment
                     if stage in ("logos", "logos-lint") and arena_enabled(work):
-                        experiment = with_arena(experiment)
-                    env = environment(case, driver, modules, caches / tool, args.jobs, oracle_env, experiment)
+                        effective_experiment = with_arena(experiment)
+                    env = environment(
+                        case,
+                        driver,
+                        modules,
+                        caches / tool,
+                        args.jobs,
+                        oracle_env,
+                        experiment,
+                    )
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
                     if stage == "gglint":
                         config = out / "config" / f"{case.id}.toml"
@@ -1016,6 +1050,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     entry: dict[str, object] = {
                         "stage": stage,
                         "mode": mode,
+                        "effective_goexperiment": effective_experiment,
                         "inputs": inputs,
                         "run": asdict(run),
                         "assessment": asdict(assessment),

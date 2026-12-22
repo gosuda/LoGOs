@@ -32,6 +32,7 @@ from run import (
     compare_repeats,
     execute,
     file_hash,
+    oracle_query,
     prepare_source,
     target_profile,
     tree_hash,
@@ -632,6 +633,63 @@ class TargetProfileTests(unittest.TestCase):
         self.assertEqual(profile["CC"], "clang")
         self.assertNotIn("GOARM64", profile)
 
+    def test_blank_overrides_keep_oracle_defaults(self) -> None:
+        oracle = {
+            "GOOS": "linux",
+            "GOARCH": "amd64",
+            "GOAMD64": "v3",
+            "CC": "gcc",
+            "CXX": "g++",
+            "CGO_CPPFLAGS": "",
+        }
+        env = {
+            "GOARCH": "",
+            "GOAMD64": "",
+            "CC": "",
+            "CXX": "",
+            "CGO_CPPFLAGS": "",
+            "GOOS": "linux",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOARCH"], "amd64")
+        self.assertEqual(profile["GOAMD64"], "v3")
+        self.assertEqual(profile["CC"], "gcc")
+        self.assertEqual(profile["CXX"], "g++")
+        self.assertEqual(profile["CGO_CPPFLAGS"], "")
+        self.assertEqual(profile["GOOS"], "linux")
+        self.assertNotIn("GOARM64", profile)
+
+    def test_blank_amd64_uses_oracle_tuning_or_default(self) -> None:
+        oracle = {
+            "GOARCH": "amd64",
+        }
+        env = {
+            "GOARCH": "amd64",
+            "GOAMD64": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOAMD64"], "v1")
+        env = {
+            "GOAMD64": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOAMD64"], "v1")
+
+    def test_blank_wasm_keeps_empty_default(self) -> None:
+        oracle = {
+            "GOARCH": "wasm",
+        }
+        env = {
+            "GOARCH": "wasm",
+            "GOWASM": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOWASM"], "")
+
     def test_no_guess_without_oracle_or_env(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             profile = target_profile(self.case(), {})
@@ -656,6 +714,91 @@ class TargetProfileTests(unittest.TestCase):
             self.assertTrue(arena_enabled(Path(temporary)))
             config.write_text("[build]\narena = false\n")
             self.assertFalse(arena_enabled(Path(temporary)))
+
+
+class OracleQueryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.log = self.root / "probe-environment.log"
+
+    def make_binary(self, text: str) -> Path:
+        binary = self.root / "fake-go"
+        binary.write_text(f"#!/bin/sh\n{text}\n")
+        binary.chmod(0o755)
+        return binary
+
+    def test_probe_environment_is_pinned(self) -> None:
+        expected = {
+            "GOENV": "off",
+            "GOTOOLCHAIN": "local",
+            "GOWORK": "off",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTELEMETRY": "off",
+        }
+        script = (
+            f"exec {sys.executable} - \"$@\" <<'PY'\n"
+            "import json, os, sys\n"
+            f"log = {str(self.log)!r}\n"
+            "pinned = ('GOENV', 'GOTOOLCHAIN', 'GOWORK', 'GOPROXY', "
+            "'GOSUMDB', 'GOTELEMETRY')\n"
+            "with open(log, 'w', encoding='utf-8') as stream:\n"
+            "    for name in pinned:\n"
+            "        if name in os.environ:\n"
+            "            stream.write(name + '=' + os.environ[name] + '\\n')\n"
+            "values = dict(os.environ)\n"
+            "values.update({\n"
+            "    'GOVERSION': 'go1.27.5',\n"
+            "    'GOOS': values.get('GOOS', 'linux'),\n"
+            "    'GOARCH': values.get('GOARCH', 'amd64'),\n"
+            "    'GOAMD64': values.get('GOAMD64', 'v1'),\n"
+            "    'GOARM': values.get('GOARM', '0'),\n"
+            "    'GOARM64': values.get('GOARM64', 'v8.0'),\n"
+            "    'GOWASM': values.get('GOWASM', '0'),\n"
+            "    'GOROOT': values.get('GOROOT', '/nonexistent/goroot'),\n"
+            "    'GOTOOLDIR': values.get('GOTOOLDIR', '/nonexistent/tools'),\n"
+            "    'GOEXPERIMENT': values.get('GOEXPERIMENT', ''),\n"
+            "    'CGO_ENABLED': values.get('CGO_ENABLED', '0'),\n"
+            "})\n"
+            "args = sys.argv[1:]\n"
+            "keys = []\n"
+            "if args[:2] == ['env', '-json']:\n"
+            "    keys = [arg for arg in args[2:] if not arg.startswith('-')]\n"
+            "if args[:1] == ['version']:\n"
+            "    print('go version ' + values['GOVERSION'])\n"
+            "elif keys:\n"
+            "    print(json.dumps({key: values.get(key, '') for key in keys}))\n"
+            "else:\n"
+            "    print(json.dumps(values))\n"
+            "PY"
+        )
+        binary = self.make_binary(script)
+        polluted = {name: "polluted" for name in expected}
+        with patch.dict(os.environ, polluted):
+            run, values = oracle_query(binary, self.root, self.log)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(values["GOVERSION"], "go1.27.5")
+        self.assertEqual(
+            self.log.read_text(),
+            "".join(f"{name}={value}\n" for name, value in expected.items()),
+        )
+
+    def test_query_failure_raises(self) -> None:
+        binary = self.make_binary("echo 'query failed' >&2; exit 3")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
+
+    def test_query_invalid_output_raises(self) -> None:
+        binary = self.make_binary("echo 'not json'")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
+
+    def test_query_incomplete_raises(self) -> None:
+        binary = self.make_binary("echo '{}'")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
 
 
 FAKE_GO = """\
@@ -701,6 +844,9 @@ elif args[:2] == ["env", "-json"]:
     values = {
         "GOROOT": "/nonexistent/goroot",
         "GOTOOLDIR": "/nonexistent/goroot/pkg/tool",
+        "GOOS": "linux",
+        "GOARCH": "amd64",
+        "GOVERSION": "go1.27.5",
     }
     print(json.dumps({key: values.get(key, "") for key in args[2:]}))
 elif args and args[0] in ("build", "test"):
@@ -724,6 +870,9 @@ elif args and args[0] in ("build", "test"):
             + ("hit" if hit else "miss")
             + "\\n"
         )
+    probe = Path(os.environ["GOMODCACHE"]) / "experiments.log"
+    with probe.open("a") as fh:
+        fh.write(os.environ.get("GOEXPERIMENT", "") + "\\n")
     sys.exit(int(os.environ.get("FAKE_GO_FAIL", "0")))
 else:
     sys.exit(2)
@@ -910,6 +1059,34 @@ class ReplayCacheTests(unittest.TestCase):
         self.assert_released({Path(gocache) for _, gocache, _ in self.trace()})
         self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
         self.assertTrue((self.fixture / "modules" / "sentinel.txt").exists())
+
+    def test_launch_environment_keeps_base_experiment(self) -> None:
+        out = self.root / "evidence"
+        result = self.replay(out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        experiments = (
+            self.fixture / "modules" / "experiments.log"
+        ).read_text().splitlines()
+        self.assertEqual(experiments, ["", ""])
+
+    def test_launch_environment_keeps_base_experiment_for_logos_stage(self) -> None:
+        out = self.root / "evidence"
+        result = self.replay(out, "--stage", "logos", "--logos", str(self.go))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        experiments = (
+            self.fixture / "modules" / "experiments.log"
+        ).read_text().splitlines()
+        self.assertEqual(experiments, ["", "", "", ""])
+        effective = [
+            entry["effective_goexperiment"]
+            for case in report["cases"]
+            for entry in case["stages"]
+        ]
+        self.assertEqual(effective, ["", "logosarena", "", "logosarena"])
 
     def test_interrupt_releases_implicit_cache(self) -> None:
         out = self.root / "evidence"

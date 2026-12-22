@@ -21,6 +21,7 @@ from run import (
     Assessment,
     Case,
     Run,
+    arena_enabled,
     assess_build,
     assess_lint,
     compare_repeats,
@@ -201,6 +202,8 @@ def check_invocation(
     root: Path,
     target: dict[str, str],
     attempt: str,
+    effective: str,
+    arena: bool | None,
 ) -> None:
     """Bind coverage labels to the actual driver, patterns, tags, and cgo mode."""
     require(
@@ -250,11 +253,19 @@ def check_invocation(
         require(env.get(key) == value, f"{cell}: {key} differs from the case")
     require("GOEXPERIMENT" in env, f"{cell}: missing GOEXPERIMENT")
     base = target.get("GOEXPERIMENT", "")
-    allowed = {base}
-    if stage in ("logos", "logos-lint"):
-        allowed.add(with_arena(base))
     require(
-        env["GOEXPERIMENT"] in allowed,
+        env["GOEXPERIMENT"] == base,
+        f"{cell}: GOEXPERIMENT differs from {case.id}/oracle/run",
+    )
+    logos_stage = stage in ("logos", "logos-lint")
+    if arena is None:
+        allowed_effective = {base, with_arena(base)} if logos_stage else {base}
+    elif logos_stage and arena:
+        allowed_effective = {with_arena(base)}
+    else:
+        allowed_effective = {base}
+    require(
+        effective in allowed_effective,
         f"{cell}: GOEXPERIMENT differs from {case.id}/oracle/run",
     )
     if case.cgo:
@@ -294,10 +305,12 @@ def check_case(
     digest = content_digest(row.get("source_digest"))
     if case.source_kind != "git":
         require(digest == case.sum, "source checksum differs from the pin")
+    arena: bool | None = None
     if case.logos_policy:
         policy = obj(row.get("logos_policy"))
         require(policy.get("sha256") == case.logos_policy_sha256, "policy pin differs")
-        checked_log(policy.get("saved_path"), case.logos_policy_sha256, root)
+        saved = checked_log(policy.get("saved_path"), case.logos_policy_sha256, root)
+        arena = arena_enabled(saved.parent)
     entries = objects(row.get("stages"))
     require(
         tuple((entry.get("stage"), entry.get("mode")) for entry in entries) == CELLS,
@@ -311,7 +324,20 @@ def check_case(
         command = read_run(entry.get("run"), root)
         if stage == "oracle":
             target = command.environment
-        check_invocation(command, case, stage, mode, tools, jobs, root, target, "run")
+        effective = string(entry.get("effective_goexperiment"))
+        check_invocation(
+            command,
+            case,
+            stage,
+            mode,
+            tools,
+            jobs,
+            root,
+            target,
+            "run",
+            effective,
+            arena,
+        )
         lint = stage in ("logos-lint", "gglint")
         assessment = (
             assess_lint(command, stage, mode)
@@ -342,7 +368,17 @@ def check_case(
                 )
                 repeat = read_run(entry.get("repeat"), root)
                 check_invocation(
-                    repeat, case, stage, mode, tools, jobs, root, target, "repeat"
+                    repeat,
+                    case,
+                    stage,
+                    mode,
+                    tools,
+                    jobs,
+                    root,
+                    target,
+                    "repeat",
+                    effective,
+                    arena,
                 )
                 require(
                     (repeat.command, repeat.cwd, repeat.environment)

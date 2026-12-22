@@ -180,6 +180,7 @@ def complete_report(root: Path) -> dict[str, object]:
             entry: dict[str, object] = {
                 "stage": stage,
                 "mode": mode,
+                "effective_goexperiment": "",
                 "inputs": inputs,
                 "run": asdict(command),
                 "assessment": asdict(assessment),
@@ -406,16 +407,44 @@ class EffectiveTargetTests(TestCase):
 
     def test_logos_experiment_is_explicit_and_bounded(self) -> None:
         report = complete_report(self.root)
-        logos = obj(
-            obj(cell(report, "fixture-semantics", "logos")["run"])["environment"]
-        )
-        with patch.dict(logos, {"GOEXPERIMENT": "logosarena"}):
-            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
-        with patch.dict(logos, {"GOEXPERIMENT": "none"}), self.assertRaises(ValueError):
+        logos_entry = cell(report, "fixture-semantics", "logos")
+        logos = obj(obj(logos_entry["run"])["environment"])
+        with (
+            patch.dict(logos, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
             accept(report, manifest_cases(), self.root)
-        go = obj(obj(cell(report, "fixture-semantics", "go")["run"])["environment"])
+        with patch.dict(logos_entry, {"effective_goexperiment": "logosarena"}):
+            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        lint_entry = cell(report, "fixture-semantics", "logos-lint")
+        self.assertIn("repeat", lint_entry)
+        with patch.dict(lint_entry, {"effective_goexperiment": "logosarena"}):
+            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        with (
+            patch.dict(lint_entry, {"effective_goexperiment": "none"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        with (
+            patch.dict(logos_entry, {"effective_goexperiment": "none"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        lint = obj(obj(lint_entry["run"])["environment"])
+        with (
+            patch.dict(lint, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        go_entry = cell(report, "fixture-semantics", "go")
+        go = obj(obj(go_entry["run"])["environment"])
         with (
             patch.dict(go, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        with (
+            patch.dict(go_entry, {"effective_goexperiment": "logosarena"}),
             self.assertRaises(ValueError),
         ):
             accept(report, manifest_cases(), self.root)
