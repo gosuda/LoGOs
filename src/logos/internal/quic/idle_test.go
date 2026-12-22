@@ -8,6 +8,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -15,12 +17,12 @@ import (
 
 // newIdleConnPair returns an established connection pair over in-memory
 // sockets. Both sides negotiate a two second idle timeout.
-func newIdleConnPair(t *testing.T) (ctx context.Context, serverConn, clientConn *Conn) {
+func newIdleConnPair(t *testing.T) (ctx context.Context, serverConn, clientConn *Conn, serverPC *endpointLifecycleSocket) {
 	t.Helper()
 	ctx = endpointLifecycleContext(t)
 	serverConfig, clientConfig := endpointLifecycleTLS(t)
 	serverConfig.MaxIdleTimeout = 2 * time.Second
-	serverPC := newEndpointLifecycleSocket(ctx, 1234)
+	serverPC = newEndpointLifecycleSocket(ctx, 1234)
 	clientPC := newEndpointLifecycleSocket(ctx, 1235)
 	serverPC.peer = clientPC
 	clientPC.peer = serverPC
@@ -35,7 +37,7 @@ func newIdleConnPair(t *testing.T) (ctx context.Context, serverConn, clientConn 
 		t.Fatal(err)
 	}
 	synctest.Wait()
-	return ctx, serverConn, clientConn
+	return ctx, serverConn, clientConn, serverPC
 }
 
 // holdConnLoop blocks c's loop inside a queued func until release is called.
@@ -61,7 +63,7 @@ func TestConnIdleDeadlinePrecedesQueuedSend(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, serverConn, clientConn := newIdleConnPair(t)
+				ctx, serverConn, clientConn, _ := newIdleConnPair(t)
 				stream, err := serverConn.NewSendOnlyStream(ctx)
 				if err != nil {
 					t.Fatal(err)
@@ -106,7 +108,7 @@ func TestConnIdleDeadlinePrecedesQueuedSend(t *testing.T) {
 // deadline restarts the timer, even when the loop handles it late.
 func TestConnIdleDeadlineYieldsToQueuedPeerPacket(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, serverConn, clientConn := newIdleConnPair(t)
+		ctx, serverConn, clientConn, _ := newIdleConnPair(t)
 		deadline, release := holdConnLoop(t, ctx, serverConn)
 
 		stream, err := clientConn.NewSendOnlyStream(ctx)
@@ -131,7 +133,7 @@ func TestConnIdleDeadlineYieldsToQueuedPeerPacket(t *testing.T) {
 
 func TestConnIdleDeadlineWakeAheadOfPeerPacket(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx, serverConn, clientConn := newIdleConnPair(t)
+		ctx, serverConn, clientConn, _ := newIdleConnPair(t)
 
 		outbound, err := serverConn.NewSendOnlyStream(ctx)
 		if err != nil {
@@ -174,6 +176,57 @@ func TestConnIdleDeadlineWakeAheadOfPeerPacket(t *testing.T) {
 		}
 		if string(buf) != "peer" {
 			t.Fatalf("read %q, want %q", buf, "peer")
+		}
+	})
+}
+
+func TestConnIdleDeadlineLatePeerPacketBehindDroppedPacket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, serverConn, clientConn, serverPC := newIdleConnPair(t)
+		deadline, release := holdConnLoop(t, ctx, serverConn)
+
+		var cid []byte
+		for _, id := range serverConn.connIDState.local {
+			if serverConn.endpoint.connsMap.byConnID[string(id.cid)] == serverConn {
+				cid = id.cid
+				break
+			}
+		}
+		if cid == nil {
+			t.Fatal("no local conn ID routes to the server conn")
+		}
+		forged := make([]byte, 1+len(cid)+8)
+		forged[0] = 0x40
+		copy(forged[1:], cid)
+		wrongAddr := net.UDPAddrFromAddrPort(netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 9}), 9999))
+		serverPC.in <- endpointLifecyclePacket{bytes: forged, from: wrongAddr}
+		synctest.Wait()
+		serverPC.in <- endpointLifecyclePacket{bytes: forged, from: wrongAddr}
+		synctest.Wait()
+
+		stream, err := clientConn.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Write([]byte("peer")); err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		time.Sleep(time.Until(deadline) + 100*time.Millisecond)
+		release()
+		synctest.Wait()
+
+		select {
+		case <-serverConn.donec:
+		default:
+			t.Fatal("server conn revived by a peer packet queued after the idle deadline behind dropped packets")
+		}
+		if err := serverConn.Wait(ctx); !errors.Is(err, errIdleTimeout) {
+			t.Fatalf("Wait after idle deadline = %v, want idle timeout", err)
 		}
 	})
 }

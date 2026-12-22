@@ -40,8 +40,8 @@ type Conn struct {
 	lifetime     lifetimeState
 	idle         idleState
 	peerMu       sync.Mutex
-	peerPending  int
-	peerEarliest time.Time
+	peerArrivals []peerArrival
+	peerSeq      uint64
 	connIDState  connIDState
 	loss         lossState
 	streams      streamsState
@@ -305,11 +305,11 @@ func (c *Conn) loop(now time.Time) {
 
 	for c.lifetime.state != connStateDone {
 		now = time.Now()
-		if c.idleExpired(now) && !c.hasPendingPreIdlePeerPacket(now) && c.idleAdvance(now) {
+		peerPending := c.hasPendingPreIdlePeerPacket(now)
+		if !peerPending && c.idleAdvance(now) {
 			c.abortImmediately(now, errIdleTimeout)
 			return
 		}
-		peerPending := c.hasPendingPreIdlePeerPacket(now)
 		var sendTimeout time.Time
 		if !peerPending {
 			sendTimeout = c.maybeSend(now) // try sending
@@ -351,6 +351,10 @@ func (c *Conn) loop(now time.Time) {
 			}
 			m = <-c.msgc
 			now = time.Now()
+		}
+		if c.idleExpired(now) && !c.hasPendingPreIdlePeerPacket(now) && c.idleAdvance(now) {
+			c.abortImmediately(now, errIdleTimeout)
+			return
 		}
 		if _, ok := m.(*datagram); ok {
 			c.peerDatagramDequeued()
@@ -394,24 +398,39 @@ func (c *Conn) loop(now time.Time) {
 	}
 }
 
-func (c *Conn) queuePeerDatagram(now time.Time) {
+type peerArrival struct {
+	seq uint64
+	at  time.Time
+}
+
+func (c *Conn) queuePeerDatagram(now time.Time) uint64 {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
-	if c.peerPending == 0 {
-		c.peerEarliest = now
-	}
-	c.peerPending++
+	c.peerSeq++
+	c.peerArrivals = append(c.peerArrivals, peerArrival{seq: c.peerSeq, at: now})
+	return c.peerSeq
 }
 
 func (c *Conn) peerDatagramDequeued() {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
-	if c.peerPending == 0 {
+	if len(c.peerArrivals) == 0 {
 		return
 	}
-	c.peerPending--
-	if c.peerPending == 0 {
-		c.peerEarliest = time.Time{}
+	c.peerArrivals[0] = peerArrival{}
+	c.peerArrivals = c.peerArrivals[1:]
+}
+
+func (c *Conn) peerDatagramDropped(seq uint64) {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	for i, a := range c.peerArrivals {
+		if a.seq == seq {
+			copy(c.peerArrivals[i:], c.peerArrivals[i+1:])
+			c.peerArrivals[len(c.peerArrivals)-1] = peerArrival{}
+			c.peerArrivals = c.peerArrivals[:len(c.peerArrivals)-1]
+			return
+		}
 	}
 }
 
@@ -425,7 +444,7 @@ func (c *Conn) hasPendingPreIdlePeerPacket(now time.Time) bool {
 	}
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
-	return c.peerPending > 0 && !c.peerEarliest.IsZero() && !c.peerEarliest.After(c.idle.idleTimeout)
+	return len(c.peerArrivals) > 0 && !c.peerArrivals[0].at.After(c.idle.idleTimeout)
 }
 
 func (c *Conn) cleanup() {
