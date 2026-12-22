@@ -86,6 +86,86 @@ func TestAdvStaleGoChangeNotForwarded(t *testing.T) {
 	}
 }
 
+func TestAdvGoMirrorVersionsAcrossSizeLimit(t *testing.T) {
+	const rel = "p/p.go"
+	const recovered = "package p\n// recovered\n"
+	insert := &Range{}
+	for _, tc := range []struct {
+		name  string
+		size  int
+		first contentChange
+	}{
+		{"oversizedOpen", maxDocBytes + 1, contentChange{Range: insert, Text: "x"}},
+		{"growPastLimit", maxDocBytes, contentChange{Range: &Range{End: Position{Character: 1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, map[string]string{rel: "package p\n"}, fixtureOptions{})
+			uri := f.uri(rel)
+			initial := strings.Repeat("x", tc.size)
+			f.openText(rel, 1, initial)
+			change := func(version int, r *Range, text string) {
+				f.client.notify("textDocument/didChange", didChangeParams{
+					TextDocument:   versionedID{URI: uri, Version: version},
+					ContentChanges: []contentChange{{Range: r, Text: text}},
+				})
+			}
+			change(2, tc.first.Range, tc.first.Text)
+			change(3, insert, "z")
+			change(4, insert, "y")
+			change(4, insert, "duplicate")
+			change(3, insert, "stale")
+			change(5, insert, "n")
+			change(6, nil, recovered)
+			change(6, nil, "duplicate")
+			change(5, nil, "stale")
+			change(7, insert, "// v7\n")
+			doc := docParams{TextDocument: docIdentifier{URI: uri}}
+			f.client.notify("textDocument/didSave", doc)
+			f.client.notify("textDocument/didClose", doc)
+			change(8, insert, "after close")
+			f.sync()
+
+			wantText := map[int]string{2: tc.first.Text, 3: "z", 4: "y", 5: "n", 6: recovered, 7: "// v7\n"}
+			var versions []int
+			var opens, closes int
+			for _, m := range f.received() {
+				switch m.Method {
+				case "textDocument/didOpen":
+					opens++
+					var p didOpenParams
+					if err := json.Unmarshal(m.Params, &p); err != nil {
+						t.Fatal(err)
+					}
+					if td := p.TextDocument; td.URI != uri || td.Version != 1 || td.Text != initial {
+						t.Errorf("didOpen for %q version %d, %d bytes; want %q version 1, original %d bytes", td.URI, td.Version, len(td.Text), uri, tc.size)
+					}
+				case "textDocument/didChange":
+					var p didChangeParams
+					if err := json.Unmarshal(m.Params, &p); err != nil {
+						t.Fatal(err)
+					}
+					v := p.TextDocument.Version
+					versions = append(versions, v)
+					if p.TextDocument.URI != uri || len(p.ContentChanges) != 1 || p.ContentChanges[0].Text != wantText[v] {
+						t.Errorf("gopls received the wrong edit for version %d of %s", v, uri)
+					}
+				case "textDocument/didClose":
+					closes++
+					sameJSON(t, "didClose", m.Params, doc)
+				}
+			}
+			want := []int{2, 3, 4, 5, 6, 7}
+			if opens != 1 || closes != 1 || !slices.Equal(versions, want) {
+				t.Errorf("gopls saw %d opens, changes %v, %d closes; want one open, changes %v, one close", opens, versions, closes, want)
+			}
+			calls := f.comp.bufferCalls()
+			if len(calls) == 0 || string(calls[len(calls)-1][f.path(rel)]) != "// v7\n"+recovered {
+				t.Error("save did not send the recovered text with the incremental edit to the compiler")
+			}
+		})
+	}
+}
+
 func TestAdvCloseUnknownPathIsQuiet(t *testing.T) {
 	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{
 		Script: func(string) fakeScript {
@@ -161,8 +241,7 @@ func TestAdvUntrackedURINotLowered(t *testing.T) {
 	if want := []string{f.virtURI("a/a.lgo")}; !slices.Equal(lowered, want) {
 		t.Errorf("lowered documents opened in gopls = %v, want %v", lowered, want)
 	}
-	slices.Sort(forwarded)
-	if want := []string{f.uri("a/note.txt"), "untracked-scheme:a/a.lgo"}; !slices.Equal(forwarded, want) {
+	if want := []string{f.uri("a/note.txt")}; !slices.Equal(forwarded, want) {
 		t.Errorf("untracked documents forwarded to gopls = %v, want %v", forwarded, want)
 	}
 }

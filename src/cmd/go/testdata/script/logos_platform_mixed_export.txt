@@ -1,0 +1,92 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/bin
+
+# A package-level switch over local and Go-derived arms is may-be
+# derived: its export fact must not mark the exported var definitely
+# Go, or a consumer store into its non-nil field skips MustNonNil.
+# The all-Go Pure var keeps the exemption as the no-panic control.
+cd w
+logos build ./...
+logos build -o $WORK/bin/mixed$GOEXE ./cmd
+exec $WORK/bin/mixed$GOEXE
+stdout '^mixed-store: logos: nil from Go value stored into non-nil \*flag\.Flag at main\.lgo:[0-9]+$'
+stdout '^pure-store: no-panic$'
+stdout '^pure-nil: true$'
+stdout '^mixed-unchanged: true$'
+cd ..
+
+-- w/go.mod --
+module example.com/l
+
+go 1.27
+
+-- w/mixed/mixed.lgo --
+package mixed
+
+import (
+	"flag"
+	"slices"
+)
+
+type Node struct {
+	P *flag.Flag
+}
+
+func makeNode(p *flag.Flag) *Node { return &Node{P: p} }
+
+func lookupHave() *flag.Flag {
+	flag.String("have", "HAVE", "")
+	return flag.Lookup("have")
+}
+
+var haveFlag = lookupHave()
+
+var goNode = slices.Clone([]*Node{makeNode(haveFlag)})[0]
+
+var Mixed = switch 1 {
+case 1 => makeNode(haveFlag)
+default => goNode
+}
+
+var Pure = switch 1 {
+case 1 => goNode
+default => goNode
+}
+
+-- w/cmd/main.lgo --
+package main
+
+import (
+	"flag"
+	"fmt"
+
+	"example.com/l/mixed"
+)
+
+func tryMixed() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	mixed.Mixed.P = flag.Lookup("missing")
+	return "no-panic"
+}
+
+func tryPure() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	mixed.Pure.P = flag.Lookup("missing")
+	return "no-panic"
+}
+
+func main() {
+	fmt.Println("mixed-store:", tryMixed())
+	fmt.Println("pure-store:", tryPure())
+	fmt.Println("pure-nil:", mixed.Pure.P == nil)
+	fmt.Println("mixed-unchanged:", mixed.Mixed.P != nil && mixed.Mixed.P.Name == "have")
+}

@@ -22,8 +22,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/modload"
+	"cmd/go/internal/search"
 	"cmd/go/internal/str"
 	"cmd/go/internal/trace"
 )
@@ -242,6 +244,7 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		}
 		ptest.Internal.ForceLibrary = true
 		ptest.Internal.BuildInfo = nil
+		ptest.Internal.BuildInfoNoVCS = nil
 		ptest.Internal.Build = new(build.Package)
 		*ptest.Internal.Build = *p.Internal.Build
 		m := map[string][]token.Position{}
@@ -303,6 +306,26 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		}
 		if pxtestNeedsPtest {
 			pxtest.Internal.Imports = append(pxtest.Internal.Imports, ptest)
+		}
+		// The external package may use a different language than its owner.
+		// Generate its flags before list decorates the import path.
+		external := logosEjectGcflags(pxtest)
+		if p.Internal.LogosEject || pxtest.Internal.LogosEject {
+			var owner []string
+			if p.Internal.LogosEject {
+				owner = logosEmissionFlags(p.ImportPath)
+			} else {
+				owner = logosEjectCheckFlags(p)
+			}
+			flags := p.Internal.Gcflags
+			start, end := len(flags), len(flags)
+			for i := len(flags) - len(owner); len(owner) > 0 && i >= 0; i-- {
+				if slices.Equal(flags[i:i+len(owner)], owner) {
+					start, end = i, i+len(owner)
+					break
+				}
+			}
+			pxtest.Internal.Gcflags = slices.Concat(flags[:start], external, flags[end:])
 		}
 	}
 	addLogosRTXTestImport(ld, ctx, opts, pre, pxtest)
@@ -481,6 +504,9 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		// Set TestmainGo even if it is empty: the presence of a TestmainGo
 		// indicates that this package is, in fact, a test main.
 		pmain.Internal.TestmainGo = &data
+		if err == nil && pmain.Error == nil {
+			t.registerTestArchive(ptest, pxtest, rawTestImports, rawXTestImports, data)
+		}
 	}
 
 	if done != nil {
@@ -505,6 +531,10 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 // This may happen if both -coverpkg and the command line patterns include
 // multiple main packages.
 func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
+	shareVetPGO := (cfg.CmdName == "vet" || cfg.CmdName == "fix") &&
+		preal.Internal.PGOProfile != "" && cfg.BuildPGO != "auto" &&
+		!search.IsStandardImportPath(preal.ImportPath)
+
 	// The "test copy" of preal is ptest.
 	// For each package that depends on preal, make a "test copy"
 	// that depends on ptest. And so on, up the dependency tree.
@@ -513,6 +543,8 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		if p == preal {
 			continue
 		}
+		original := p
+		profileOnly := shareVetPGO && p.Internal.PGOProfile == "" && p.Name != "main"
 		// Copy on write.
 		didSplit := p == pmain || p == pxtest || p == ptest
 		split := func() {
@@ -534,6 +566,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 			p = p1
 			p.Target = ""
 			p.Internal.BuildInfo = nil
+			p.Internal.BuildInfoNoVCS = nil
 			p.Internal.ForceLibrary = true
 			p.Internal.PGOProfile = preal.Internal.PGOProfile
 		}
@@ -541,6 +574,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		// Update p.Internal.Imports to use test copies.
 		for i, imp := range p.Internal.Imports {
 			if p1 := testCopy[imp]; p1 != nil && p1 != imp {
+				profileOnly = profileOnly && p1.Internal.VetPGOOrigin == imp
 				split()
 
 				// If the test dependencies cause a cycle with pmain, this is
@@ -563,6 +597,9 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		// is built with PGO.
 		if preal.Internal.PGOProfile != "" && p.Internal.PGOProfile == "" {
 			split()
+		}
+		if profileOnly && p != original {
+			p.Internal.VetPGOOrigin = original
 		}
 	}
 

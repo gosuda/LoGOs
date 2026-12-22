@@ -1,0 +1,37 @@
+# The arena experiment is named once in the experiment list, whatever the
+# user set before. An earlier arena token, in either polarity, is replaced,
+# and the arena stays last so the list keeps one order.
+env GOENV=off
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOEXPERIMENT=
+
+cd mod
+
+logos env GOEXPERIMENT
+stdout '^logosarena$'
+
+env GOEXPERIMENT=logosarena
+logos env GOEXPERIMENT
+stdout '^logosarena$'
+! stdout 'logosarena.*logosarena'
+
+env GOEXPERIMENT=nologosarena
+logos env GOEXPERIMENT
+stdout '^logosarena$'
+
+env GOEXPERIMENT=logosarena,nojsonv2
+logos env GOEXPERIMENT
+stdout '^nojsonv2,logosarena$'
+
+-- mod/go.mod --
+module example.com/arena
+
+go 1.27
+
+-- mod/main.lgo --
+package main
+
+import "fmt"
+
+func main() { fmt.Println("arena") }

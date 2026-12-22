@@ -1,0 +1,80 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A failed LoGOs compile must not suppress an independent Go fix.
+cp good/good.go original
+! logos fix -any -diff ./lgo/bad ./good
+stderr 'bad\.lgo:7:1: missing return'
+stdout '^\-var Value interface\{\}$'
+stdout '^\+var Value any$'
+cmp good/good.go original
+
+! logos fix -any ./good ./lgo/bad
+stderr 'bad\.lgo:7:1: missing return'
+cmp good/good.go fixed
+
+# Apply mode excludes a named non-main module before scheduling builds.
+cp original good/good.go
+logos fix -any example.com/dep ./good
+cmp good/good.go fixed
+
+# The same package must still compile when a main-module target imports it.
+! logos fix -any ./lgo/usesdep example.com/dep
+stderr 'dep\.lgo:7:1: missing return'
+
+-- go.work --
+go 1.27
+
+use (
+	./good
+	./lgo
+)
+-- good/go.mod --
+module example.com/good
+
+go 1.27
+-- lgo/go.mod --
+module example.com/lgo
+
+go 1.27
+
+require example.com/dep v0.0.0
+replace example.com/dep => ../dep
+-- lgo/logos.toml --
+[build]
+-- good/good.go --
+package good
+
+var Value interface{}
+-- fixed --
+package good
+
+var Value any
+-- lgo/bad/bad.lgo --
+package bad
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+-- dep/logos.toml --
+[build]
+-- dep/dep.lgo --
+package dep
+
+func Broken() string {
+	if true {
+		return "a"
+	}
+}
+-- lgo/usesdep/usesdep.lgo --
+package usesdep
+
+import "example.com/dep"
+
+func Value() string { return dep.Broken() }

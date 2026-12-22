@@ -23,6 +23,9 @@ import (
 var logosSettingsErr error
 
 func refreshLogosPolicy(ld *modload.Loader) {
+	if explainEnabled() {
+		explainState.loader = ld
+	}
 	f := settings.CommandLine
 	f.Logos, f.Env, f.Roots = cfg.Logos, cfg.LogosStartupEnv(), logosMainRoots(ld)
 	f.GOROOTSrc = cfg.GOROOTsrc
@@ -162,11 +165,8 @@ func workspaceMemberRoots(workFile string) []string {
 	dir := filepath.Dir(workFile)
 	var roots []string
 	for _, u := range wf.Use {
-		p := u.Path
-		if !filepath.IsAbs(p) {
-			p = filepath.Join(dir, filepath.FromSlash(p))
-		}
-		roots = append(roots, p)
+		resolvedOrRawRoot, _ := settings.WorkspaceMemberRoot(dir, u.Path)
+		roots = append(roots, resolvedOrRawRoot)
 	}
 	return roots
 }

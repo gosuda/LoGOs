@@ -16,3 +16,10 @@ ok nested-conversion-value
 ok conversion-argument-order
 ok empty-and-nil-view-strings
 ok call-result-mutable-conversion-isolated
+ok direct-view-no-alloc
+ok direct-view-alias
+ok package-string-no-alloc
+ok package-string-alias
+ok package-composite-no-alloc
+ok package-composite-alias
+ok package-reassignment-copies

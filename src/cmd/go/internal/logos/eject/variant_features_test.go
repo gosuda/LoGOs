@@ -110,7 +110,7 @@ func TestVariantFeatureSelectionReachesHelper(t *testing.T) {
 				t.Fatal("no context for a valid target feature constraint")
 			}
 			contexts := variantContextsForFiles([]inactiveFile{{pkg: &load.Package{PackagePublic: load.PackagePublic{Dir: dir}}, name: name}})
-			outs := spawnVariantEjects(context.Background(), contexts)
+			outs := spawnVariantEjects(context.Background(), contexts, filepath.Join(t.TempDir(), "staging"))
 			for _, out := range outs {
 				t.Cleanup(func() {
 					if err := os.RemoveAll(out); err != nil {

@@ -5,11 +5,16 @@ import (
 	"fmt"
 	"os"
 	"testing"
+	"unsafe"
 )
 
 var zbSinkB const []byte
 var zbSinkS string
 var zbSinkC string
+var zbText = "package string"
+var zbStringView const []byte = const []byte(zbText)
+var zbCompositeView const []byte = []byte{'a', 'b', 'c'}
+var zbReassigned const []byte = []byte{'a', 'b', 'c'}
 
 type zbString string
 
@@ -29,6 +34,13 @@ func zbComposite() string {
 	return string(c)
 }
 
+func parameterSnapshot(b const []byte, replace bool) string {
+	if replace {
+		b, _ = const []byte("new"), 0
+	}
+	return string(b)
+}
+
 func main() {
 	failed := false
 	check := func(name string, ok bool) {
@@ -43,6 +55,27 @@ func main() {
 	var b const []byte = const []byte(s)
 	zbCheckViews(s, b, check)
 	zbCheckExpressions(s, b, check)
+	check("direct-view-no-alloc", testing.AllocsPerRun(100, func() {
+		zbSinkS = string(const []byte(s))
+	}) == 0)
+	check("direct-view-alias", unsafe.StringData(zbSinkS) == unsafe.StringData(s))
+	check("package-string-no-alloc", testing.AllocsPerRun(100, func() {
+		zbSinkS = string(zbStringView)
+	}) == 0)
+	check("package-string-alias", unsafe.StringData(zbSinkS) == unsafe.StringData(zbText))
+	check("package-composite-no-alloc", testing.AllocsPerRun(100, func() {
+		zbSinkS = string(zbCompositeView)
+	}) == 0)
+	check("package-composite-alias", unsafe.StringData(zbSinkS) == unsafe.SliceData(zbCompositeView))
+	mutable := []byte("abc")
+	before, after := parameterSnapshot(mutable, false), parameterSnapshot(mutable, true)
+	zbReassigned, _ = mutable, 0
+	zbSinkS = string(zbReassigned)
+	mutable[0] = 'X'
+	if before != "abc" || after != "new" {
+		panic("conditional reassignment exposed the incoming slice")
+	}
+	check("package-reassignment-copies", zbSinkS == "abc")
 	if failed {
 		os.Exit(1)
 	}

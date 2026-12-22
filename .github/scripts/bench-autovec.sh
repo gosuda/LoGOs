@@ -20,9 +20,9 @@ tar -xzf "$RUNNER_TEMP/$archive.tar.gz" -C "$RUNNER_TEMP"
 printf '%s\n' "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"; . .github/scripts/env.sh
 git worktree add --quiet --detach "$RUNNER_TEMP/autovec-base" "$AUTOVEC_BASE_SHA"
 (cd "$RUNNER_TEMP/autovec-base/src" && GOROOT_BOOTSTRAP="$RUNNER_TEMP/go1.27.5-ci" ./make.bash)
+src=$GITHUB_WORKSPACE/src/cmd/compile/internal/ssa/testdata/autovec_bench_test.go
 for benchmark in BenchmarkAutovecFixedPoint BenchmarkAutovecStartFixed BenchmarkAutovecStartVariable; do
   run="$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$benchmark"
-  src=$GITHUB_WORKSPACE/src/cmd/compile/internal/ssa/testdata/autovec_bench_test.go
   bash test/logos/bench/autovec_measure.sh "$run" "$benchmark" "$RUNNER_TEMP/autovec-base/bin/go" "$GITHUB_WORKSPACE/bin/go" "$src" "$AUTOVEC_BASE_SHA" "$AUTOVEC_CAND_SHA"
   n=$(jq -er 'select(.event == "measurement") | .iterations' "$AUTOVEC_OUT_ROOT/$run/events.jsonl")
   AUTOVEC_FIXED_N="$n" bash test/logos/bench/autovec_measure.sh "$run-integration" "$benchmark" "$RUNNER_TEMP/autovec-base/bin/go" "$GITHUB_WORKSPACE/bin/go" "$src" "$AUTOVEC_BASE_SHA" "$AUTOVEC_CAND_SHA"

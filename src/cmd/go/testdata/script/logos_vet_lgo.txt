@@ -11,6 +11,26 @@ cd lgo
 logos vet ./good
 ! stderr .
 
+# cgo rewrites the LoGOs source into Go. The malformed tag would trigger
+# structtag if vet analyzed that generated file.
+[cgo] logos vet -structtag ./cgogood
+[cgo] ! stderr .
+[cgo] ! stdout .
+[cgo] ! logos vet ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stderr 'vet:'
+
+# The LoGOs production compile runs first, so cgobad fails with the
+# compiler diagnostic and cgogood compiles cleanly; the fix tool
+# must not report the type error itself.
+[cgo] logos fix ./cgogood
+[cgo] ! stderr .
+[cgo] ! stdout .
+[cgo] ! logos fix ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stdout .
+[cgo] ! stderr 'fix:'
+
 # A LoGOs package that does not compile: vet fails with the compiler's
 # diagnostic at file:line, and runs no analyzer on the LoGOs sources.
 ! logos vet ./bad
@@ -61,6 +81,27 @@ use (
 module example.com/lgo
 
 go 1.27
+
+-- lgo/logos.toml --
+[build]
+cgo = "restricted"
+cgo_allowlist = ["example.com/lgo/cgogood", "example.com/lgo/cgobad"]
+
+-- lgo/cgogood/good.lgo --
+package cgogood
+
+import "C"
+
+type Record struct {
+	Value C.int `invalid`
+}
+
+-- lgo/cgobad/broken.lgo --
+package cgobad
+
+import "C"
+
+func Broken() C.int { return missingValue }
 
 -- lgo/bad/bad.lgo --
 package bad

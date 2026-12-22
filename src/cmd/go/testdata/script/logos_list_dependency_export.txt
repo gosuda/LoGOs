@@ -1,0 +1,93 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env CGO_ENABLED=0
+go build -o $WORK/collect$GOEXE collect.go
+
+env GOOS=android
+env GOARCH=arm64
+env GOARM64=v8.2,lse
+cd mobile
+# Take both sides of the import from one listing. A separate build of lib
+# would not necessarily include the specialization requested by sdk.
+logos list -export -deps -compiled -f '{{if eq .ImportPath "example.com/mobile/lib"}}packagefile {{.ImportPath}}={{.Export}}{{else if eq .ImportPath "example.com/mobile/sdk"}}{{range .CompiledGoFiles}}{{printf "%s\n" .}}{{end}}{{end}}' ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+stdout 'lib\.Probe_logosct_'
+
+# After staging is gone, check ordinary exports first, then the lowered call.
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o control.o ../control.go
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
+
+-- mobile/go.mod --
+module example.com/mobile
+
+go 1.27
+-- mobile/logos.toml --
+[build]
+cgo = "forbid"
+-- mobile/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+type Value int
+const Base Value = 41
+
+func Probe[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + int(Base)
+}
+-- mobile/sdk/sdk.lgo --
+package sdk
+
+import "example.com/mobile/lib"
+
+func Answer(key int) int { return lib.Probe[int](key) }
+-- control.go --
+package sdk
+
+import "example.com/mobile/lib"
+
+const _ lib.Value = lib.Base
+-- collect.go --
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+	"strings"
+)
+
+func main() {
+	data, err := os.ReadFile("listing")
+	if err != nil {
+		log.Fatal(err)
+	}
+	var cfg, args strings.Builder
+	for line := range strings.Lines(string(data)) {
+		name := strings.TrimRight(line, "\r\n")
+		if name == "" {
+			continue
+		}
+		if strings.HasPrefix(name, "packagefile ") {
+			fmt.Fprintln(&cfg, name)
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Printf("%s\n", src)
+		fmt.Fprintf(&args, "%q\n", name)
+	}
+	if err := os.WriteFile("importcfg", []byte(cfg.String()), 0600); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile("sdk.args", []byte(args.String()), 0600); err != nil {
+		log.Fatal(err)
+	}
+}

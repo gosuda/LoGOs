@@ -46,9 +46,13 @@ func LintsPackage(p *load.Package) bool {
 		p.Internal.TestmainGo == nil
 }
 
-func logosCompileIsLint(p *load.Package) bool {
-	return settings.Current().LintCmd && LintsPackage(p) && logosGenerates(p) &&
+func logosCmdlineLintTarget(p *load.Package) bool {
+	return settings.Current().LintCmd && LintsPackage(p) &&
 		(p.Internal.CmdlinePkg || p.Internal.CmdlineFiles)
+}
+
+func logosCompileIsLint(p *load.Package) bool {
+	return logosCmdlineLintTarget(p) && logosGenerates(p)
 }
 
 func logosCompileLintOwned(a *Action) bool {
@@ -56,8 +60,7 @@ func logosCompileLintOwned(a *Action) bool {
 		return false
 	}
 	p := a.Package
-	return settings.Current().LintCmd && LintsPackage(p) && !logosGenerates(p) &&
-		(p.Internal.CmdlinePkg || p.Internal.CmdlineFiles)
+	return logosCmdlineLintTarget(p) && !logosGenerates(p)
 }
 
 func logosGenerates(p *load.Package) bool {
@@ -153,6 +156,11 @@ func logosLintFlags(sh *Shell, a *Action) ([]string, error) {
 		return nil, err
 	}
 	flags = append(flags, "-logos.cfg="+file)
+	cgoback, err := logosCgoBackFlags(sh, a)
+	if err != nil {
+		return nil, err
+	}
+	flags = append(flags, cgoback...)
 	if _, ok := a.Actor.(lintActor); ok {
 		flags = append(flags, "-logos.lintonly")
 	} else if logosCompileIsLint(a.Package) {
@@ -161,6 +169,39 @@ func logosLintFlags(sh *Shell, a *Action) ([]string, error) {
 		flags = append(flags, "-logos.lintowned")
 	}
 	return flags, nil
+}
+
+func logosCgoBackFlags(sh *Shell, a *Action) ([]string, error) {
+	p := a.Package
+	if p == nil || fsys.OverlayFile == "" || len(p.CgoFiles) == 0 {
+		return nil, nil
+	}
+	back := make(map[string]string)
+	for _, name := range p.CgoFiles {
+		logical := mkAbs(p.Dir, name)
+		if !fsys.Replaced(logical) {
+			continue
+		}
+		actual := fsys.Actual(logical)
+		if actual == "" || actual == logical {
+			continue
+		}
+		// This key is the absolute logical path cmd/cgo records in its
+		// line directive, not the backing path and not a -trimpath rewrite.
+		back[logical] = actual
+	}
+	if len(back) == 0 {
+		return nil, nil
+	}
+	js, err := json.Marshal(back)
+	if err != nil {
+		return nil, fmt.Errorf("cgo overlay backing map: %w", err)
+	}
+	file := a.Objdir + "logos.cgoback.json"
+	if err := sh.writeFile(file, js); err != nil {
+		return nil, err
+	}
+	return []string{"-logos.cgoback=" + file}, nil
 }
 
 func logosGoFactsFlags(p *load.Package) []string {
