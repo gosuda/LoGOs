@@ -270,6 +270,8 @@ func consume(ctx context.Context, p helper.Pair, own bool) error {
 			break
 		}
 	} else {
+		false := true
+		_ = false
 		for range xs.group(ctx, limit = 2).filter(r => p.Keep(r)?) {
 			break
 		}

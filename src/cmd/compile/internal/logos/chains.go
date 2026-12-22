@@ -2500,6 +2500,21 @@ func (ce *chainSyntax) op(op syntax.Operator, x, y syntax.Expr) *syntax.Operatio
 	return at(&syntax.Operation{Op: op, X: x, Y: y}, ce.cg.pos)
 }
 
+func (ce *chainSyntax) boolExpr(b bool) syntax.Expr {
+	if b {
+		return ce.op(syntax.Eql, ce.number(0), ce.number(0))
+	}
+	return ce.op(syntax.Eql, ce.number(0), ce.number(1))
+}
+
+func (ce *chainSyntax) trueExpr() syntax.Expr {
+	return ce.boolExpr(true)
+}
+
+func (ce *chainSyntax) falseExpr() syntax.Expr {
+	return ce.boolExpr(false)
+}
+
 func (ce *chainSyntax) call(fn syntax.Expr, args ...syntax.Expr) *syntax.CallExpr {
 	return callOf(ce.cg.pos, fn, args)
 }
@@ -3145,7 +3160,15 @@ func (g groupChainSyntax) worker() *syntax.FuncLit {
 }
 
 func (g groupChainSyntax) workerResult(value syntax.Expr, keep, owned bool, err syntax.Expr) *syntax.ReturnStmt {
-	return returnOf(g.cg.pos, []syntax.Expr{value, g.builtin(strconv.FormatBool(keep)), g.builtin(strconv.FormatBool(owned)), err})
+	keepExpr := g.falseExpr()
+	if keep {
+		keepExpr = g.trueExpr()
+	}
+	ownedExpr := g.falseExpr()
+	if owned {
+		ownedExpr = g.trueExpr()
+	}
+	return returnOf(g.cg.pos, []syntax.Expr{value, keepExpr, ownedExpr, err})
 }
 
 func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, []syntax.Stmt) {
@@ -3169,8 +3192,8 @@ func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, 
 	if examined {
 		open := next + "_open"
 		guard := g.cond(g.name(open), g.workerClose(cur, in))
-		stmts = append([]syntax.Stmt{g.define(open, g.builtin("true")), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
-		stmts = append(stmts, g.assign(g.name(open), g.builtin("false")))
+		stmts = append([]syntax.Stmt{g.define(open, g.trueExpr()), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
+		stmts = append(stmts, g.assign(g.name(open), g.falseExpr()))
 	}
 	return g.name(next), stmts
 }

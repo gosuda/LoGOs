@@ -275,6 +275,9 @@ func (cg *chainGen) parOpName(i int) string {
 	return fmt.Sprintf("%s_c%d", cg.prefix, i)
 }
 
+const parTrueText = "0 == 0"
+const parFalseText = "0 == 1"
+
 func (cg *chainGen) parChild(st *parStage) otext {
 	p := cg.prefix
 	ps := p + "_ps"
@@ -296,7 +299,11 @@ func (cg *chainGen) parChild(st *parStage) otext {
 		line, cur = cg.parStep(st, i, cur)
 		parts = append(parts, gen(line+"; "))
 	}
-	parts = append(parts, gen(fmt.Sprintf("return %s, true, %t, nil }", cur, st.ownedOut)))
+	owned := parFalseText
+	if st.ownedOut {
+		owned = parTrueText
+	}
+	parts = append(parts, gen(fmt.Sprintf("return %s, %s, %s, nil }", cur, parTrueText, owned)))
 	return cat(parts...)
 }
 
@@ -335,9 +342,13 @@ func (cg *chainGen) parCloseOne(i int, v string, t types2.Type) string {
 
 func (cg *chainGen) parDrop(st *parStage, i int, cur string) string {
 	if !parMapAfter(st.seg, i) {
-		return fmt.Sprintf("return %s, false, %t, nil", cur, st.owned[i])
+		owned := parFalseText
+		if st.owned[i] {
+			owned = parTrueText
+		}
+		return fmt.Sprintf("return %s, %s, %s, nil", cur, parFalseText, owned)
 	}
-	drop := "return " + cg.zeroText(st.resT) + ", false, false, nil"
+	drop := "return " + cg.zeroText(st.resT) + ", " + parFalseText + ", " + parFalseText + ", nil"
 	if st.owned[i] {
 		return cg.parCloseOne(i, cur, st.inType(i)) + "; " + drop
 	}
@@ -350,7 +361,7 @@ func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string)
 	fn := cg.parOpName(i)
 	errN := p + "_e"
 	zero := cg.zeroText(st.resT)
-	fail := "return " + zero + ", false, false, " + errN
+	fail := "return " + zero + ", " + parFalseText + ", " + parFalseText + ", " + errN
 	if op.method == "filter" {
 		keep := fmt.Sprintf("%s_k%d", p, i)
 		call := fmt.Sprintf("%s := %s(%s)", keep, fn, cur)
@@ -359,7 +370,7 @@ func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string)
 		}
 		if st.owned[i] && logosMayBeCloser(st.inType(i)) {
 			open := fmt.Sprintf("%s_ko%d", p, i)
-			call = fmt.Sprintf("%[1]s := true; defer func() { if %[1]s { %[2]s } }(); %[3]s; %[1]s = false", open, cg.parCloseOne(i, cur, st.inType(i)), call)
+			call = fmt.Sprintf("%[1]s := %[4]s; defer func() { if %[1]s { %[2]s } }(); %[3]s; %[1]s = %[5]s", open, cg.parCloseOne(i, cur, st.inType(i)), call, parTrueText, parFalseText)
 		}
 		return fmt.Sprintf("%s; if !%s { %s }", call, keep, cg.parDrop(st, i, cur)), cur
 	}
