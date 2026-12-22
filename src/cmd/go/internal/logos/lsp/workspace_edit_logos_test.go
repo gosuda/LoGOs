@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -105,15 +106,20 @@ func (c workspaceEditCase) check(t *testing.T) {
 func backendEditVersions(t *testing.T, p *Proxy, method string, backend []string) []int {
 	opened := make(map[string]int)
 	forwarded := false
+	var drained []string
 	for len(p.toServer) != 0 {
 		m := <-p.toServer
+		summary := m.Method + " id=" + string(m.ID)
 		if m.Method == "textDocument/didOpen" {
 			var doc didOpenParams
 			if err := json.Unmarshal(m.Params, &doc); err != nil {
 				t.Fatal(err)
 			}
 			opened[doc.TextDocument.URI] = doc.TextDocument.Version
+			version, _ := json.Marshal(doc.TextDocument.Version)
+			summary += " uri=" + doc.TextDocument.URI + " version=" + string(version)
 		}
+		drained = append(drained, summary)
 		if m.Method == method && string(m.ID) == "7" {
 			forwarded = true
 		}
@@ -125,7 +131,7 @@ func backendEditVersions(t *testing.T, p *Proxy, method string, backend []string
 	for _, uri := range backend[:2] {
 		v, ok := opened[uri]
 		if !ok {
-			t.Fatalf("backend never opened %s", uri)
+			t.Fatalf("backend never opened %s; drained: %s", uri, strings.Join(drained, ", "))
 		}
 		revisions = append(revisions, v)
 	}
@@ -180,4 +186,87 @@ func (c workspaceEditCase) checkReply(t *testing.T, p *Proxy, want any) {
 		return
 	}
 	t.Fatal("no response to workspace edit request")
+}
+
+func TestProxyWorkspaceEditSnapshotOutsideRoot(t *testing.T) {
+	for _, method := range []string{"textDocument/codeAction", "textDocument/rename"} {
+		for _, form := range []string{"changes", "documentChanges"} {
+			for _, event := range []string{"fresh", "changeB", "reopenB", "closeB"} {
+				t.Run(method+"/"+form+"/"+event, func(t *testing.T) {
+					outsideRootCase{method, form, event}.check(t)
+				})
+			}
+		}
+	}
+}
+
+type outsideRootCase struct{ method, form, event string }
+
+func (c outsideRootCase) check(t *testing.T) {
+	wc := workspaceEditCase{ext: "lgo", method: c.method, form: c.form, event: c.event}
+	p := newProxy(io.Discard, Options{Compiler: newFakeCompiler(), CodeActions: codeActionsAdapter})
+	p.server = &writer{w: io.Discard}
+	notify := func(method string, params any) {
+		p.fromClient(t.Context(), &message{Method: method, Params: toJSON(t, params)})
+	}
+	dir := t.TempDir()
+	root := filepath.Join(dir, "app")
+	lib := filepath.Join(dir, "lib")
+	for _, d := range []string{root, lib} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.rememberRoots(map[string]any{"workspaceFolders": []any{map[string]any{"uri": pathURI(root)}}})
+	low, _, _ := lowerQuestion([]byte(aLgo))
+	src := aLgo
+	operand := func(text string) Range {
+		return span(shift(findPos(t, text, "ReadFile(path)", 0), len("ReadFile(")), len("path"))
+	}
+	aPath := filepath.Join(root, "a.lgo")
+	bPath := filepath.Join(lib, "b.go")
+	bText := "package lib\n\nvar ReadFile = 1\n"
+	for path, text := range map[string]string{aPath: src, bPath: bText} {
+		if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	uris := []string{pathURI(aPath), pathURI(bPath)}
+	backend := []string{pathURI(filepath.Join(root, "a.go")), uris[1]}
+	versions := []int{31, 42}
+	openB := func(text string) {
+		notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+			"uri": uris[1], "version": versions[1], "languageId": "go", "text": text,
+		}})
+	}
+	notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
+		"uri": uris[0], "version": versions[0], "languageId": "lgo", "text": src,
+	}})
+	openB(bText)
+	params := map[string]any{"textDocument": map[string]any{"uri": uris[0]}}
+	if c.method == "textDocument/codeAction" {
+		params["range"] = operand(src)
+		params["context"] = map[string]any{"diagnostics": []any{}}
+	} else {
+		params["position"] = operand(src).Start
+		params["newName"] = "filePath"
+	}
+	id := json.RawMessage("7")
+	p.fromClient(t.Context(), &message{ID: id, Method: c.method, Params: toJSON(t, params)})
+	revisions := backendEditVersions(t, p, c.method, backend)
+	reply := toJSON(t, wc.result(backend, revisions, operand(string(low))))
+	switch c.event {
+	case "changeB":
+		notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": uris[1], "version": versions[1] + 1},
+			"contentChanges": []any{map[string]any{"text": "// shifted\n" + bText}},
+		})
+	case "reopenB":
+		notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uris[1]}})
+		openB("// reopened\n" + bText)
+	case "closeB":
+		notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uris[1]}})
+	}
+	p.fromServer(t.Context(), &message{ID: id, Result: reply})
+	wc.checkReply(t, p, wc.result(uris, versions, operand(src)))
 }

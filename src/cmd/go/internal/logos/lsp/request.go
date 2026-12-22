@@ -172,6 +172,14 @@ func (p *Proxy) editSnapshot(tb *tables) map[string]editRevision {
 			revs[path] = rev
 		}
 	}
+	p.untrackedMu.Lock()
+	for path, entry := range p.untrackedGo {
+		if _, ok := revs[path]; ok {
+			continue
+		}
+		revs[path] = editRevision{version: entry.version, gen: entry.gen, untracked: true}
+	}
+	p.untrackedMu.Unlock()
 	return revs
 }
 
@@ -185,16 +193,32 @@ func (p *Proxy) virtualVersionLocked(lw *lowered) int {
 	return 0
 }
 
-func (pend pending) currentSourceLocked(s *store, path string, version any) bool {
-	doc := s.docs[path]
+func (p *Proxy) currentSourceLocked(pend pending, path string, version any) bool {
+	doc := p.st.docs[path]
 	if doc == nil {
-		doc = s.oversized[path]
+		doc = p.st.oversized[path]
 	}
 	rev := pend.edits[path]
 	if doc != rev.doc || doc != nil && doc.version != rev.version {
 		return false
 	}
 	if lw := pend.tb.bySrc[path]; lw != nil && !lw.fresh {
+		return false
+	}
+	p.untrackedMu.Lock()
+	entry, present := p.untrackedGo[path]
+	p.untrackedMu.Unlock()
+	if rev.untracked {
+		if doc != nil || !present || entry.gen != rev.gen || entry.version != rev.version {
+			return false
+		}
+		if version == nil {
+			return true
+		}
+		v, ok := number(version)
+		return ok && v == rev.version
+	}
+	if present && doc == nil {
 		return false
 	}
 	if version == nil || doc == nil {
@@ -204,10 +228,10 @@ func (pend pending) currentSourceLocked(s *store, path string, version any) bool
 	return ok && v == rev.version
 }
 
-func (pend pending) validEditLocked(s *store, edit map[string]any) bool {
+func (p *Proxy) validEditLocked(pend pending, edit map[string]any) bool {
 	target := func(uri string, version any) bool {
 		path, err := uriPath(uri)
-		return err == nil && pend.currentSourceLocked(s, path, version)
+		return err == nil && p.currentSourceLocked(pend, path, version)
 	}
 	changes, _ := edit["changes"].(map[string]any)
 	for uri := range changes {
@@ -237,10 +261,10 @@ func (pend pending) validEditLocked(s *store, edit map[string]any) bool {
 func (p *Proxy) currentEdits(pend pending, result any) any {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
-	current := pend.currentSourceLocked(&p.st, pend.path, nil)
+	current := p.currentSourceLocked(pend, pend.path, nil)
 	if pend.method == "textDocument/rename" {
 		edit, _ := result.(map[string]any)
-		if !current || !pend.validEditLocked(&p.st, edit) {
+		if !current || !p.validEditLocked(pend, edit) {
 			return nil
 		}
 		return result
@@ -255,7 +279,7 @@ func (p *Proxy) currentEdits(pend pending, result any) any {
 	kept := actions[:0]
 	for _, action := range actions {
 		obj, _ := action.(map[string]any)
-		if edit, ok := obj["edit"].(map[string]any); ok && !pend.validEditLocked(&p.st, edit) {
+		if edit, ok := obj["edit"].(map[string]any); ok && !p.validEditLocked(pend, edit) {
 			continue
 		}
 		kept = append(kept, action)

@@ -63,9 +63,16 @@ type serverDiags struct {
 }
 
 type editRevision struct {
-	doc     *document
+	doc       *document
+	version   int
+	virtual   int
+	untracked bool
+	gen       int
+}
+
+type untrackedDoc struct {
 	version int
-	virtual int
+	gen     int
 }
 
 type pending struct {
@@ -87,11 +94,12 @@ type Proxy struct {
 
 	pub sync.Mutex
 
-	tasks   sync.WaitGroup
-	hintSem chan struct{}
-	st      store
-	// Only clientLoop accesses versions of Go documents outside the store.
-	untrackedGo    map[string]int
+	tasks          sync.WaitGroup
+	hintSem        chan struct{}
+	st             store
+	untrackedMu    sync.Mutex
+	untrackedGo    map[string]untrackedDoc
+	untrackedSeq   int
 	plaintextHover bool
 
 	mu            sync.Mutex
@@ -132,7 +140,7 @@ func newProxy(out io.Writer, opts Options) *Proxy {
 		client:      &writer{w: out},
 		files:       make(map[string]*lowered),
 		virt:        make(map[string]*virtDoc),
-		untrackedGo: make(map[string]int),
+		untrackedGo: make(map[string]untrackedDoc),
 		pending:     make(map[string]pending),
 		srvDiags:    make(map[string]serverDiags),
 		sent:        make(map[string]string),

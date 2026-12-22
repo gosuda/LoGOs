@@ -228,17 +228,40 @@ func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 	if key != "" {
 		switch m.Method {
 		case "textDocument/didOpen":
-			p.untrackedGo[key] = version
+			p.untrackedMu.Lock()
+			p.untrackedSeq++
+			p.untrackedGo[key] = untrackedDoc{version: version, gen: p.untrackedSeq}
+			p.untrackedMu.Unlock()
 		case "textDocument/didChange":
-			if last, open := p.untrackedGo[key]; !open || version <= last {
+			p.untrackedMu.Lock()
+			entry, open := p.untrackedGo[key]
+			if !open || version <= entry.version {
+				p.untrackedMu.Unlock()
 				return
 			}
-			p.untrackedGo[key] = version
+			entry.version = version
+			p.untrackedGo[key] = entry
+			p.untrackedMu.Unlock()
 		case "textDocument/didClose":
+			p.untrackedMu.Lock()
 			delete(p.untrackedGo, key)
+			p.untrackedMu.Unlock()
 		}
 	}
 	p.send(p.server, m)
+}
+
+func (p *Proxy) forgetUntracked(key string) {
+	p.untrackedMu.Lock()
+	delete(p.untrackedGo, key)
+	p.untrackedMu.Unlock()
+}
+
+func (p *Proxy) untrackedEntry(key string) (untrackedDoc, bool) {
+	p.untrackedMu.Lock()
+	defer p.untrackedMu.Unlock()
+	entry, ok := p.untrackedGo[key]
+	return entry, ok
 }
 
 func (p *Proxy) didOpen(m *message) {
@@ -249,7 +272,7 @@ func (p *Proxy) didOpen(m *message) {
 	}
 	item := params.TextDocument
 	path := p.docPath(item.URI)
-	delete(p.untrackedGo, path)
+	p.forgetUntracked(path)
 	if path != "" {
 		if len(item.Text) > maxDocBytes {
 			p.logf("didOpen: ignoring oversized document %s", path)
@@ -289,7 +312,7 @@ func (p *Proxy) didChange(m *message) {
 	}
 	path := p.docPath(params.TextDocument.URI)
 	// Adding a workspace folder does not supply the missing open text.
-	if _, outside := p.untrackedGo[path]; outside {
+	if _, outside := p.untrackedEntry(path); outside {
 		path = ""
 	}
 	if path != "" {
@@ -420,7 +443,7 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
-	delete(p.untrackedGo, path)
+	p.forgetUntracked(path)
 	unsaved := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
