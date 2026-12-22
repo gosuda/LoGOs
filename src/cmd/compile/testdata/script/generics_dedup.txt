@@ -59,6 +59,8 @@ stderr '^42$'
 cd native
 exec $GOROOT/bin/logos run ./ctmain
 stderr '^1 2$'
+exec $GOROOT/bin/logos run ./mixedmain
+stderr '^42 7 9$'
 
 -- go.mod --
 module example
@@ -208,6 +210,8 @@ type Single struct{ A int }
 
 func New() Box[Single] { return Box[Single]{} }
 
+func (b Box[T]) Value() T { return b.V }
+
 func (b Box[T]) Count() int {
 	n := 0
 	const for _, field := range comptime.Fields[T]() {
@@ -224,5 +228,29 @@ import "example.com/native/ct"
 type Pair struct{ A, B int }
 
 func main() {
+	b := ct.Box[ct.Single]{V: ct.Single{A: 42}}
+	if b.Value().A != 42 {
+		panic("lost ordinary method on comptime receiver")
+	}
 	println(ct.New().Count(), ct.Box[Pair]{}.Count())
+}
+-- native/mixed/mixed.lgo --
+package mixed
+
+const Small = map[string]int{"a": 7}
+const Big = map[string]int{"b": 9}
+
+type Box[T any] struct{ V T }
+
+func New(v int) Box[int] { return Box[int]{V: v} }
+
+//go:noinline
+func (b Box[T]) Value() T { return b.V }
+-- native/mixedmain/main.lgo --
+package main
+
+import "example.com/native/mixed"
+
+func main() {
+	println(mixed.New(42).Value(), mixed.Small["a"] ?? -1, mixed.Big["b"] ?? -1)
 }

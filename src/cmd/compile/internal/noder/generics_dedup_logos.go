@@ -15,20 +15,24 @@ import (
 // each package can be compiled with a different -d=maxshapelen.
 var importedShapes = make(map[string]bool)
 
-func (pr *pkgReader) readImportedShapes() {
-	if int(pr.NumElems(pkgbits.SectionMeta)) <= int(pkgbits.PrivateRootIdx)+1 {
-		return
+// The public root references packages and objects, never comptime metadata.
+// Its optional SectionMeta reference identifies the shape table without
+// changing either root's payload. Older archives have no such reference.
+func (root *reader) readImportedShapes() {
+	for _, ref := range root.Relocs {
+		if ref.Kind != pkgbits.SectionMeta {
+			continue
+		}
+		r := root.p.newReader(pkgbits.SectionMeta, ref.Idx, pkgbits.SyncPrivate)
+		for range r.Len() {
+			importedShapes[r.String()] = true
+		}
+		r.Sync(pkgbits.SyncEOF)
+		assert(r.Data.Len() == 0)
 	}
-	r := pr.newReader(pkgbits.SectionMeta, pkgbits.PrivateRootIdx+1, pkgbits.SyncPrivate)
-	for i, n := 0, r.Len(); i < n; i++ {
-		importedShapes[r.String()] = true
-	}
-	r.Sync(pkgbits.SyncEOF)
 }
 
-// Keep the index separate from the private root so older export data
-// supplies no evidence rather than being interpreted as a match.
-func (l *linker) writeImportedShapes() {
+func (l *linker) writeImportedShapes(root *pkgbits.Encoder) {
 	var shapes []string
 	for _, fn := range typecheck.Target.Funcs {
 		if fn.OClosure == nil && fn.LSym != nil && fn.LSym.Func() != nil {
@@ -40,13 +44,12 @@ func (l *linker) writeImportedShapes() {
 	if len(shapes) != 0 {
 		slices.Sort(shapes)
 		w := l.pw.NewEncoder(pkgbits.SectionMeta, pkgbits.SyncPrivate)
-		assert(w.Idx == pkgbits.PrivateRootIdx+1)
 		w.Len(len(shapes))
 		for _, name := range shapes {
 			w.String(name)
 		}
 		w.Sync(pkgbits.SyncEOF)
-		w.Flush()
+		root.Relocs = append(root.Relocs, pkgbits.RefTableEntry{Kind: pkgbits.SectionMeta, Idx: w.Flush()})
 	}
 }
 
