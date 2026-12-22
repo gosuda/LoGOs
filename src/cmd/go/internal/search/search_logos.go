@@ -11,10 +11,38 @@ import (
 	"internal/logosfile"
 	"path/filepath"
 	"strconv"
+	"strings"
 
+	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
+	"cmd/go/internal/logos/settings"
 )
+
+func logosRedirectPattern(p string) string {
+	// GOPATH mode accepts local directories only in their relative
+	// spelling, so only module mode follows a redirecting symlink.
+	if !cfg.Logos || !cfg.ModulesEnabled || filepath.Separator == '\\' || !(build.IsLocalImport(p) || filepath.IsAbs(p)) || !hasDotDotElem(p) {
+		return p
+	}
+	dir, suffix := p, ""
+	if prefix, _, wildcard := strings.Cut(p, "..."); wildcard {
+		dir, _ = filepath.Split(prefix)
+		suffix = p[len(dir):]
+	}
+	root, redirected, err := settings.RedirectedRoot(base.Cwd(), dir)
+	if err != nil {
+		base.Fatalf("go: resolving directory %s: %v", dir, err)
+	}
+	if redirected {
+		return filepath.Join(root, suffix)
+	}
+	return p
+}
+
+func hasDotDotElem(p string) bool {
+	return p == ".." || strings.HasPrefix(p, "../") || strings.Contains(p, "/../") || strings.HasSuffix(p, "/..")
+}
 
 // logosKeepCgoOnly reports whether a wildcard match must keep a directory
 // whose ImportDir failed with NoGoError. In logos mode a package whose

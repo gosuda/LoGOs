@@ -113,28 +113,25 @@ func NewRequest(owner, pkg, source string, declarations []Declaration) (Request,
 	}, nil
 }
 
+func compareDeclarations(a, b Declaration) int {
+	if c := strings.Compare(a.Owner, b.Owner); c != 0 {
+		return c
+	}
+	return strings.Compare(a.File, b.File)
+}
+
 // canonicalizeDeclarations validates every declaration and returns the
 // sorted, deduplicated list. A non-nil empty input stays a non-nil
 // empty output so Encode renders [] rather than null.
 func canonicalizeDeclarations(decls []Declaration) ([]Declaration, error) {
-	if decls == nil {
-		return nil, fmt.Errorf("missing declarations array")
-	}
 	for i := range decls {
 		if err := checkDeclaration(&decls[i]); err != nil {
 			return nil, fmt.Errorf("declaration %d: %v", i, err)
 		}
 	}
 	out := slices.Clone(decls)
-	slices.SortFunc(out, func(a, b Declaration) int {
-		if c := strings.Compare(a.Owner, b.Owner); c != 0 {
-			return c
-		}
-		return strings.Compare(a.File, b.File)
-	})
-	out = slices.CompactFunc(out, func(a, b Declaration) bool {
-		return a.Owner == b.Owner && a.File == b.File
-	})
+	slices.SortFunc(out, compareDeclarations)
+	out = slices.Compact(out)
 	if out == nil {
 		out = []Declaration{}
 	}
@@ -211,12 +208,7 @@ func checkRequest(r *Request) error {
 		}
 	}
 	// Declarations must already be canonical: sorted and deduplicated.
-	if !slices.IsSortedFunc(r.Declarations, func(a, b Declaration) int {
-		if c := strings.Compare(a.Owner, b.Owner); c != 0 {
-			return c
-		}
-		return strings.Compare(a.File, b.File)
-	}) {
+	if !slices.IsSortedFunc(r.Declarations, compareDeclarations) {
 		return fmt.Errorf("declarations not canonical (sorted)")
 	}
 	for i := 1; i < len(r.Declarations); i++ {

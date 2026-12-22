@@ -838,10 +838,6 @@ type constMapParts struct {
 	bearing  bool
 }
 
-func (fl *fileLower) constMapText(g *constMapGen, pos syntax.Pos) string {
-	return fl.buildConstMapParts(g, pos).text
-}
-
 func (fl *fileLower) buildConstMapParts(g *constMapGen, pos syntax.Pos) constMapParts {
 	elem := constMapElem(g.obj.Type())
 	mt, ok := elem.Underlying().(*types2.Map)

@@ -7,6 +7,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -172,22 +173,18 @@ func TestProxyHintsEndToEnd(t *testing.T) {
 	var guide struct {
 		Title       string                `json:"title"`
 		Diagnostics []hints.LSPDiagnostic `json:"diagnostics"`
-		Disabled    struct {
-			Reason string `json:"reason"`
-		} `json:"disabled"`
-		Edit    json.RawMessage `json:"edit"`
-		Command json.RawMessage `json:"command"`
-		Data    json.RawMessage `json:"data"`
+		Disabled    json.RawMessage       `json:"disabled"`
+		Edit        json.RawMessage       `json:"edit"`
+		Command     json.RawMessage       `json:"command"`
+		Data        json.RawMessage       `json:"data"`
 	}
 	if err := json.Unmarshal(received[1], &guide); err != nil {
 		t.Fatal(err)
 	}
-	if guide.Edit != nil || guide.Command != nil || guide.Data != nil {
-		t.Errorf("unproved guidance can be applied or resolved: %s", received[1])
+	if guide.Disabled != nil || guide.Command != nil || guide.Data != nil || guide.Title != guideTitle+" (review before applying)" {
+		t.Errorf("want enabled quick fix with review warning: %s", received[1])
 	}
-	if guide.Title != guideTitle || !strings.Contains(guide.Disabled.Reason, guideReplacement) {
-		t.Errorf("guidance lacks a disabled explanation with the proposed replacement: %s", received[1])
-	}
+	sameJSON(t, "quick fix edit", guide.Edit, map[string]any{"changes": map[string]any{f.uri("a/a.lgo"): []any{map[string]any{"range": span(greet, len("u.Greet()")), "newText": guideReplacement}}}})
 	if len(guide.Diagnostics) != 1 || guide.Diagnostics[0].Code != "correctness::nil_deref_unproven" {
 		t.Errorf("guidance lost its diagnostic: %s", received[1])
 	}
@@ -223,8 +220,31 @@ func TestCodeActionsAdapterSkipsBadLines(t *testing.T) {
 	for _, action := range actions {
 		got = append(got, action.Title)
 	}
-	if want := []string{"first fix", "second fix"}; !slices.Equal(got, want) {
+	if want := []string{"first fix (review before applying)", "second fix (review before applying)"}; !slices.Equal(got, want) {
 		t.Errorf("titles = %q, want %q", got, want)
+	}
+}
+
+func TestCodeActionsAdapterEdits(t *testing.T) {
+	const src = "package p\nfunc name(u *User?) string {\n\tlog()\n\treturn \"𝄞\" + u.Name\n}\n"
+	const diag = `{"schema_version":"1.0","severity":"deny","rule_id":"correctness::nil_deref_unproven","file":"/w/user #1.lgo","message":"possible nil dereference of u","span":{"start_line":4,"start_col":18,"end_line":4,"end_col":24},"autofix_candidates":[{"description":"use a default","replacement":"(u?.Name ?? \"\")"},{"description":"guard u","insert_before_line":3,"replacement":"\tif u == nil { return \"\" }\n"}]}`
+	actions, err := codeActionsAdapter([][]byte{[]byte(diag)}, []byte(src), toJSON(t, span(Position{Line: 3, Character: 15}, 6)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []hints.TextEdit{
+		{Range: hints.Range{Start: hints.Position{Line: 3, Character: 15}, End: hints.Position{Line: 3, Character: 21}}, NewText: `(u?.Name ?? "")`},
+		{Range: hints.Range{Start: hints.Position{Line: 2}, End: hints.Position{Line: 2}}, NewText: "\tif u == nil { return \"\" }\n"},
+	}
+	if len(actions) != len(want) {
+		t.Fatalf("want replacement and insertion, got %+v", actions)
+	}
+	const uri = "file:///w/user%20%231.lgo"
+	for i, action := range actions {
+		changes := action.Edit.Changes
+		if edits := changes[uri]; len(changes) != 1 || len(edits) != 1 || edits[0] != want[i] {
+			t.Errorf("action %d changes = %+v, want %s: %+v", i, changes, uri, want[i])
+		}
 	}
 }
 
@@ -256,4 +276,89 @@ func TestCodeActionsAdapterRejectsBadRange(t *testing.T) {
 	if actions, err := codeActionsAdapter(nil, []byte(adapterSrc), json.RawMessage(`{"start":"here"}`)); err == nil {
 		t.Errorf("adapter result = %+v, want an error for an unreadable range", actions)
 	}
+}
+
+func TestCodeActionsOverlayDiagUsesOriginalFileURI(t *testing.T) {
+	start, rng := nameSpan(t)
+	const replacement = `u?.Name ?? ""`
+	wantRange := span(start, len("u.Name"))
+
+	orig := filepath.Join(t.TempDir(), "a.lgo")
+	if err := os.WriteFile(orig, []byte(adapterSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ov, err := newOverlay(map[string][]byte{orig: []byte(adapterSrc)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var backing string
+	for back, original := range ov.back {
+		if original == orig {
+			backing = back
+			break
+		}
+	}
+	if backing == "" {
+		t.Fatalf("overlay %v has no backing file for %q", ov.back, orig)
+	}
+	if _, err := os.Stat(backing); err != nil {
+		t.Fatalf("backing file %q: %v", backing, err)
+	}
+
+	checkActions := func(raw []byte) {
+		actions, err := codeActionsAdapter([][]byte{raw}, []byte(adapterSrc), rng)
+		if err != nil {
+			t.Fatalf("codeActionsAdapter: %v", err)
+		}
+		if len(actions) != 1 {
+			t.Fatalf("codeActionsAdapter actions = %+v, want exactly one action", actions)
+		}
+		changes := actions[0].Edit.Changes
+		if len(changes) != 1 {
+			t.Fatalf("action Edit.Changes = %+v, want exactly one key", changes)
+		}
+		edits, ok := changes[pathURI(orig)]
+		if !ok {
+			t.Fatalf("action Edit.Changes = %+v, want key %q", changes, pathURI(orig))
+		}
+		if len(edits) != 1 {
+			t.Fatalf("action edits for %q = %+v, want exactly one edit", pathURI(orig), edits)
+		}
+		expectedRange := hints.Range{Start: hints.Position{Line: wantRange.Start.Line, Character: wantRange.Start.Character}, End: hints.Position{Line: wantRange.End.Line, Character: wantRange.End.Character}}
+		if edits[0].Range != expectedRange {
+			t.Errorf("edit range = %+v, want %+v", edits[0].Range, expectedRange)
+		}
+		if edits[0].NewText != replacement {
+			t.Errorf("edit newText = %q, want %q", edits[0].NewText, replacement)
+		}
+	}
+
+	line := autofixLine(t, fixDiag{Schema: "1.0", File: backing, Start: start, Len: len("u.Name"), Description: "fix", Replacement: replacement})
+	ds := parseCompiledDiags([]byte(line), ov, nil)[filepath.Dir(orig)]
+	if len(ds) != 1 {
+		t.Fatalf("parseCompiledDiags(backing diagnostic) keyed by %q = %+v, want exactly one diagnostic", filepath.Dir(orig), ds)
+	}
+	if ds[0].File != orig {
+		t.Fatalf("parseCompiledDiags(backing diagnostic).File = %q, want original file %q", ds[0].File, orig)
+	}
+
+	if err := ov.release(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(backing); !os.IsNotExist(err) {
+		t.Fatalf("backing file %q still exists after release (stat err = %v)", backing, err)
+	}
+	checkActions(ds[0].Raw)
+
+	// Control: a diagnostic already naming the original file must produce
+	// the same single original URI through the same released overlay.
+	line = autofixLine(t, fixDiag{Schema: "1.0", File: orig, Start: start, Len: len("u.Name"), Description: "fix", Replacement: replacement})
+	ds = parseCompiledDiags([]byte(line), ov, nil)[filepath.Dir(orig)]
+	if len(ds) != 1 {
+		t.Fatalf("parseCompiledDiags(original diagnostic) keyed by %q = %+v, want exactly one diagnostic", filepath.Dir(orig), ds)
+	}
+	if ds[0].File != orig {
+		t.Fatalf("parseCompiledDiags(original diagnostic).File = %q, want original file %q", ds[0].File, orig)
+	}
+	checkActions(ds[0].Raw)
 }

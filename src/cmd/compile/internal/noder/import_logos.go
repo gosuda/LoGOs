@@ -254,7 +254,7 @@ func readImportFileImpl(m *gcimports, path string) (pkg1 *types.Pkg, pkg2 *types
 			return
 		}
 	} else if pkg2 != nil && logosFacts != nil {
-		if pkg2, err = applyLogosReadonlyForGoImporter(path, pkg2, packages, logosFacts); err != nil {
+		if pkg2, err = applyLogosReadonlyForGoImporter(pkg2, logosFacts); err != nil {
 			undo()
 			return
 		}
