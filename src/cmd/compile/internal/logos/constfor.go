@@ -1718,16 +1718,10 @@ func (c *cfLeaf) subTagGet(call *syntax.CallExpr) (matched, descend bool) {
 		}
 	}
 	s, e := c.at(fact.Receiver)
-	if !c.fl.needReflect {
-		pkg, err := c.fl.cfLoadPackage("reflect")
-		if err != nil {
-			c.fl.cfError(call.Pos(), "[comptime::generic_import] cannot load reflect for a dynamic struct tag lookup: %v", err)
-			return true, false
-		}
-		c.fl.pkg.ctExp.pkgs["reflect"] = pkg
+	if !c.fl.ensureReflect(call.Pos()) {
+		return true, false
 	}
 	c.add(s, e, reflectAlias+".StructTag("+strconv.Quote(fact.Tag)+")")
-	c.fl.needReflect = true
 	return true, true
 }
 

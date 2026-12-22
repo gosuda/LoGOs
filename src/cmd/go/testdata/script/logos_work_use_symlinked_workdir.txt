@@ -1,0 +1,86 @@
+[!symlink] skip 'requires symlinks'
+[GOOS:windows] skip 'Windows resolves .. before following directory symlinks'
+
+env GOPROXY=off
+mkdir real/sub
+symlink link -> real/sub
+cp sub.work real/sub/go.work
+cd link
+logos work use ../mod
+grep '\.\./mod$' go.work
+! grep 'real/mod' go.work
+logos list ../mod
+stdout '^example\.com/member$'
+logos list -f '{{.Dir}}' ../mod
+stdout 'real/mod$'
+logos list ../mod/...
+stdout '^example\.com/member$'
+cd $WORK/gopath/src/real/sub
+env GOWORK=$WORK/gopath/src/link/go.work
+logos work edit -use=$WORK/gopath/src/link/child
+logos work use ./child
+grep '\./child$' go.work
+! grep 'link/child' go.work
+logos list $WORK/gopath/src/link/child
+stdout '^example\.com/child$'
+cp $WORK/gopath/src/sub.work go.work
+logos work use ./child
+grep '\./child$' go.work
+logos work edit -dropuse=child
+! grep 'child' go.work
+cp $WORK/gopath/src/skipped.work go.work
+logos work use -r .
+grep '\./child$' go.work
+grep '\./vendor/dep$' go.work
+! grep 'gone' go.work
+cp $WORK/gopath/src/child.work go.work
+logos work use -overlay=$WORK/gopath/src/hide.json ./child
+grep '\./child$' go.work
+logos work use -r -overlay=$WORK/gopath/src/hide.json ./child
+grep '\./child$' go.work
+
+-- sub.work --
+go 1.23
+
+-- skipped.work --
+go 1.23
+
+use (
+	./gone
+	./vendor/dep
+)
+-- child.work --
+go 1.23
+
+use ./child
+-- hide.json --
+{"Replace": {"child/go.mod": ""}}
+-- mod/go.mod --
+module example.com/sibling
+
+go 1.23
+-- mod/member.go --
+package member
+
+const Value = "lexical"
+-- real/mod/go.mod --
+module example.com/member
+
+go 1.23
+-- real/mod/member.go --
+package member
+
+const Value = "physical"
+-- real/sub/child/go.mod --
+module example.com/child
+
+go 1.23
+-- real/sub/child/child.go --
+package child
+-- real/sub/vendor/dep/go.mod --
+module example.com/dep
+
+go 1.23
+-- real/sub/vendor/dep/dep.go --
+package dep
+

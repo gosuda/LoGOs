@@ -58,6 +58,10 @@ func Join(a, b error) error {
 	return errors.Join(a, b)
 }
 
+func CopyArg[T any](v T) T {
+	return v
+}
+
 // Context aliases context.Context so lowered code spells the group
 // context without importing context itself.
 type Context = context.Context

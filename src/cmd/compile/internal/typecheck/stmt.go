@@ -203,6 +203,9 @@ func tcGoDefer(n *ir.GoDeferStmt) {
 	call := normalizeGoDeferCall(n.Pos(), n.Op(), n.Call, n.PtrInit())
 	call.GoDefer = true
 	n.Call = call
+	if n.Op() == ir.ODEFER {
+		markTupleDeferTry(n, call)
+	}
 }
 
 // normalizeGoDeferCall normalizes call into a normal function call
