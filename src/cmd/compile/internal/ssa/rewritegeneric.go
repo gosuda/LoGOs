@@ -19295,7 +19295,7 @@ func rewriteValuegeneric_OpMul16(v *Value) bool {
 		break
 	}
 	// match: (Mul16 <t> c0:(Const16 [c]) a0:(Add16 d0:(Const16 [d]) x))
-	// cond: !isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
+	// cond: a0.Uses == 1 && !isPowerOfTwo(uint16(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
 	// result: (Add16 (Const16 <t> [c*d]) (Mul16 <t> (Const16 <t> [c]) x))
 	for {
 		t := v.Type
@@ -19319,7 +19319,7 @@ func rewriteValuegeneric_OpMul16(v *Value) bool {
 				}
 				d := auxIntToInt16(d0.AuxInt)
 				x := a0_1
-				if !(!isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
+				if !(a0.Uses == 1 && !isPowerOfTwo(uint16(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
 					continue
 				}
 				v.reset(OpAdd16)
@@ -19548,7 +19548,7 @@ func rewriteValuegeneric_OpMul32(v *Value) bool {
 		break
 	}
 	// match: (Mul32 <t> c0:(Const32 [c]) a0:(Add32 d0:(Const32 [d]) x))
-	// cond: !isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
+	// cond: a0.Uses == 1 && !isPowerOfTwo(uint32(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
 	// result: (Add32 (Const32 <t> [c*d]) (Mul32 <t> (Const32 <t> [c]) x))
 	for {
 		t := v.Type
@@ -19572,7 +19572,7 @@ func rewriteValuegeneric_OpMul32(v *Value) bool {
 				}
 				d := auxIntToInt32(d0.AuxInt)
 				x := a0_1
-				if !(!isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
+				if !(a0.Uses == 1 && !isPowerOfTwo(uint32(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
 					continue
 				}
 				v.reset(OpAdd32)
@@ -19962,7 +19962,7 @@ func rewriteValuegeneric_OpMul64(v *Value) bool {
 		break
 	}
 	// match: (Mul64 <t> c0:(Const64 [c]) a0:(Add64 d0:(Const64 [d]) x))
-	// cond: !isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
+	// cond: a0.Uses == 1 && !isPowerOfTwo(uint64(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
 	// result: (Add64 (Const64 <t> [c*d]) (Mul64 <t> (Const64 <t> [c]) x))
 	for {
 		t := v.Type
@@ -19986,7 +19986,7 @@ func rewriteValuegeneric_OpMul64(v *Value) bool {
 				}
 				d := auxIntToInt64(d0.AuxInt)
 				x := a0_1
-				if !(!isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
+				if !(a0.Uses == 1 && !isPowerOfTwo(uint64(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
 					continue
 				}
 				v.reset(OpAdd64)
@@ -20376,7 +20376,7 @@ func rewriteValuegeneric_OpMul8(v *Value) bool {
 		break
 	}
 	// match: (Mul8 <t> c0:(Const8 [c]) a0:(Add8 d0:(Const8 [d]) x))
-	// cond: !isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
+	// cond: a0.Uses == 1 && !isPowerOfTwo(uint8(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()
 	// result: (Add8 (Const8 <t> [c*d]) (Mul8 <t> (Const8 <t> [c]) x))
 	for {
 		t := v.Type
@@ -20400,7 +20400,7 @@ func rewriteValuegeneric_OpMul8(v *Value) bool {
 				}
 				d := auxIntToInt8(d0.AuxInt)
 				x := a0_1
-				if !(!isPowerOfTwo(c) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
+				if !(a0.Uses == 1 && !isPowerOfTwo(uint8(c)) && !t.IsPtrShaped() && !c0.Type.IsPtrShaped() && c0.Type.Size() == t.Size() && c0.Type.IsSigned() == t.IsSigned() && !a0.Type.IsPtrShaped() && a0.Type.Size() == t.Size() && a0.Type.IsSigned() == t.IsSigned() && !d0.Type.IsPtrShaped() && d0.Type.Size() == t.Size() && d0.Type.IsSigned() == t.IsSigned() && !x.Type.IsPtrShaped() && x.Type.Size() == t.Size() && x.Type.IsSigned() == t.IsSigned()) {
 					continue
 				}
 				v.reset(OpAdd8)

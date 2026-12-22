@@ -1,0 +1,107 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok generic-errdefer-present-infers-int$'
+stdout '^ok generic-errdefer-absent-skips$'
+stdout '^ok generic-errdefer-success-does-not-run$'
+stdout '^ok generic-scope-present-infers-int$'
+stdout '^ok generic-scope-absent-skips$'
+stdout '^ok generic-defer-present-infers-int$'
+stdout '^ok generic-defer-absent-skips$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+var errPrimary = errors.New("primary")
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+// V cleanup records the inferred type and value of its argument.
+type V struct {
+	calls    int
+	seen     any
+	seenType string
+}
+
+func (v *V) M[T any](x T) error {
+	v.calls++
+	v.seen = x
+	v.seenType = fmt.Sprintf("%T", []T{})
+	return nil
+}
+
+func errdeferGeneric(v *V?) (err error) {
+	errdefer v?.M(42)?
+	return errPrimary
+}
+
+func errdeferGenericOK(v *V?) (err error) {
+	errdefer v?.M(42)?
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func scopeGeneric(v *V?) error {
+	{
+		scope defer v?.M(42)
+	}
+	return nil
+}
+
+func deferGeneric(v *V?) (err error) {
+	defer v?.M(42)?
+	return nil
+}
+
+func main() {
+	vg := &V{}
+	err := errdeferGeneric(vg)
+	check("generic-errdefer-present-infers-int", errors.Is(err, errPrimary) && vg.calls == 1 && vg.seen == 42 && vg.seenType == "[]int")
+	check("generic-errdefer-absent-skips", errors.Is(errdeferGeneric(nil), errPrimary))
+
+	vgOK := &V{}
+	check("generic-errdefer-success-does-not-run", errdeferGenericOK(vgOK) == nil && vgOK.calls == 0)
+
+	vgScope := &V{}
+	check("generic-scope-present-infers-int", scopeGeneric(vgScope) == nil && vgScope.calls == 1 && vgScope.seen == 42 && vgScope.seenType == "[]int")
+	check("generic-scope-absent-skips", scopeGeneric(nil) == nil)
+
+	vgDefer := &V{}
+	check("generic-defer-present-infers-int", deferGeneric(vgDefer) == nil && vgDefer.calls == 1 && vgDefer.seen == 42 && vgDefer.seenType == "[]int")
+	check("generic-defer-absent-skips", deferGeneric(nil) == nil)
+
+	if failed {
+		os.Exit(1)
+	}
+}

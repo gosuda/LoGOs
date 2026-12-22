@@ -292,12 +292,23 @@ func (w *logosCtWork) visit(edge LogosCtEdge, pos syntax.Pos) string {
 		check.logosCtNotes = check.logosCtNotes[:len(check.logosCtNotes)-1]
 	}()
 	if i, ok := w.active[key]; ok {
+		cycle := w.stack[i:]
+		genuine := false
+		for _, frame := range cycle {
+			if w.forwards[frame.origin] != logosCtNotForwarded || frame.comptime {
+				genuine = true
+			}
+		}
 		var labels []string
-		for _, frame := range w.stack[i:] {
-			if w.forwards[frame.origin] != logosCtNotForwarded {
-				labels = append(labels, frame.origin.Name()+"["+logosCtLabel(frame.targs)+"]")
-			} else if frame.comptime {
-				labels = append(labels, logosCtLabel(frame.targs))
+		if genuine {
+			// Ordinary mutual recursion alone is not flagged; ordinary
+			// frames are named only in a genuine cycle.
+			for _, frame := range cycle {
+				if w.forwards[frame.origin] == logosCtNotForwarded && frame.comptime {
+					labels = append(labels, logosCtLabel(frame.targs))
+				} else {
+					labels = append(labels, frame.origin.Name()+"["+logosCtLabel(frame.targs)+"]")
+				}
 			}
 		}
 		if len(labels) != 0 {

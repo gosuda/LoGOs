@@ -1,0 +1,72 @@
+# logos fix compiles LoGOs packages in -diff and -json modes: a cgo LoGOs
+# package that does not compile fails with the compiler's diagnostic, and a
+# package that compiles passes. The Go fix analyzer never runs on LoGOs
+# sources, including when the named package is first reached as a dependency
+# of an earlier target.
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Good package controls: both modes succeed and print nothing. The invalid
+# struct tag would trigger structtag if the generated file were analyzed.
+[cgo] logos fix -diff ./cgogood
+[cgo] ! stdout .
+[cgo] ! stderr .
+[cgo] logos fix -json ./cgogood
+[cgo] ! stdout .
+[cgo] ! stderr .
+
+# Standalone bad package: each mode fails independently with the compiler
+# diagnostic, not an analyzer diagnostic from the generated file.
+[cgo] ! logos fix -diff ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stdout .
+[cgo] ! stderr 'fix:'
+[cgo] ! logos fix -json ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stdout .
+[cgo] ! stderr 'fix:'
+
+# Dependency-first ordering: cgobad is also named after a target that imports
+# it. Both modes still fail with the compiler diagnostic.
+[cgo] ! logos fix -diff ./usesbad ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stdout .
+[cgo] ! stderr 'fix:'
+[cgo] ! logos fix -json ./usesbad ./cgobad
+[cgo] stderr 'broken\.lgo:5:.*undefined: missingValue'
+[cgo] ! stdout .
+[cgo] ! stderr 'fix:'
+
+-- go.mod --
+module example.com/lgo
+
+go 1.27
+
+-- logos.toml --
+[build]
+cgo = "restricted"
+cgo_allowlist = ["example.com/lgo/cgogood", "example.com/lgo/cgobad", "example.com/lgo/usesbad"]
+
+-- cgogood/good.lgo --
+package cgogood
+
+import "C"
+
+type Record struct {
+	Value C.int `invalid`
+}
+
+-- cgobad/broken.lgo --
+package cgobad
+
+import "C"
+
+func Broken() C.int { return missingValue }
+
+-- usesbad/usesbad.lgo --
+package usesbad
+
+import "example.com/lgo/cgobad"
+
+func Value() int { return int(cgobad.Broken()) }
