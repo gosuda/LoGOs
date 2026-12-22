@@ -639,6 +639,15 @@ func g() int { return 5 }
 }
 `,
 		},
+		{
+			name: "interp_earlier_hole",
+			compute: `func compute() (int, error) {
+	state := 1
+	s := $"{state}:{step()?}"
+	return len(s), nil
+}
+`,
+		},
 	}
 
 	for _, tc := range tests {

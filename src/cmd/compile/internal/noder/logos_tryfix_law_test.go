@@ -401,7 +401,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_scope",
+		name:  "if_init_scope",
+		offer: true,
 		broken: `func run11() (string, error) {
 	out := "neg"
 	if x := 5; f(x)? > 0 {
@@ -448,7 +449,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_call",
+		name:  "if_init_call",
+		offer: true,
 		broken: `func run13() (string, error) {
 	out := "neg"
 	if x := c(); f(x)? > 0 {
@@ -471,7 +473,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_else_uses",
+		name:  "if_init_else_uses",
+		offer: true,
 		broken: `func run14() (string, error) {
 	out := ""
 	if x := 5; f(x)? > 100 {
@@ -567,7 +570,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_assign",
+		name:  "if_init_assign",
+		offer: true,
 		broken: `func run18() (string, error) {
 	out := "neg"
 	x := 2

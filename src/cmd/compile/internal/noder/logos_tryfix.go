@@ -185,7 +185,7 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 		tup, _ := checkedCallResult(info, call)
 		p.tries[i] = trySite{expr: c.expr, call: call, tup: tup, argPos: c.argPos}
 	}
-	if ifInitFeedsTries(info, stmt, p.tries) {
+	if interpOrderBlocksSplit(stmt, p.tries, src) {
 		p.tries = nil
 		return p
 	}
@@ -193,38 +193,43 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 	return p
 }
 
-func ifInitFeedsTries(info *types2.Info, stmt syntax.Stmt, tries []trySite) bool {
-	ifs, ok := stmt.(*syntax.IfStmt)
-	if !ok || ifs.Init == nil {
-		return false
-	}
-	as, ok := ifs.Init.(*syntax.AssignStmt)
-	if !ok {
-		return true
-	}
-	written := map[types2.Object]bool{}
-	for _, l := range syntax.UnpackListExpr(as.Lhs) {
-		name, ok := syntax.Unparen(l).(*syntax.Name)
+func interpOrderBlocksSplit(stmt syntax.Stmt, tries []trySite, src []byte) bool {
+	blocked := false
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if blocked {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
+		ie, ok := n.(*syntax.InterpExpr)
 		if !ok {
 			return true
 		}
-		if obj := cmp.Or(info.Defs[name], info.Uses[name]); obj != nil {
-			written[obj] = true
-		}
-	}
-	for _, t := range tries {
-		reads := false
-		syntax.Inspect(t.call, func(n syntax.Node) bool {
-			if name, ok := n.(*syntax.Name); ok && written[info.Uses[name]] {
-				reads = true
+		for _, hole := range ie.Exprs {
+			if _, isLit := syntax.Unparen(hole).(*syntax.BasicLit); isLit {
+				continue
 			}
-			return !reads
-		})
-		if reads {
-			return true
+			holeStart, ok1 := tryOffset(src, syntax.StartPos(hole))
+			if !ok1 {
+				blocked = true
+				return false
+			}
+			for _, t := range tries {
+				if syntax.Unparen(hole) == syntax.Node(t.expr) {
+					continue
+				}
+				tryStart, ok2 := tryOffset(src, syntax.StartPos(t.expr))
+				if !ok2 || holeStart < tryStart {
+					blocked = true
+					return false
+				}
+			}
 		}
-	}
-	return false
+		return true
+	})
+	return blocked
 }
 
 func planOrderOK(stmt syntax.Stmt, tries []trySite, src []byte) bool {
@@ -675,6 +680,18 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	}
 	indent := string(r.src[indentStart:start])
 	stmtSrc := string(r.src[start:stmtEnd])
+	lead, initSemi := indent, -1
+	if ifs, ok := r.stmt.(*syntax.IfStmt); ok && ifs.Init != nil {
+		initEnd, ok := splitStmtEnd(r.src, ifs.Init)
+		if !ok || initEnd < start || initEnd > stmtEnd {
+			return lint.Result{}, false
+		}
+		semi := strings.IndexByte(stmtSrc[initEnd-start:], ';')
+		if semi < 0 || strings.TrimSpace(stmtSrc[initEnd-start:initEnd-start+semi]) != "" {
+			return lint.Result{}, false
+		}
+		lead, initSemi = indent+"\t", initEnd-start+semi
+	}
 	type seg struct {
 		relStart, relEnd int
 		callStart        int
@@ -775,7 +792,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		}
 		cand := false
 		for _, sg := range segs {
-			if e <= start+sg.relStart {
+			if e <= start+sg.relStart && (e > start+initSemi || sg.relEnd <= initSemi) {
 				cand = true
 				break
 			}
@@ -844,7 +861,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 				callSrc = callSrc[:inner.relStart-ex.relStart] + inner.bind + callSrc[inner.relEnd-ex.relStart:]
 			}
 		}
-		ex.hoist = ex.bind + " := " + callSrc + "\n" + indent
+		ex.hoist = ex.bind + " := " + callSrc + "\n" + lead
 	}
 	for i := range segs {
 		sg := &segs[i]
@@ -881,7 +898,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			}
 			callSrc = callSrc[:inner.relStart-sg.callStart] + inner.bind + callSrc[inner.relEnd-sg.callStart:]
 		}
-		sg.hoist = sg.bind + " := " + callSrc + sg.gap + "\n" + indent
+		sg.hoist = sg.bind + " := " + callSrc + sg.gap + "\n" + lead
 	}
 	for i := range segs {
 		segs[i].top = true
@@ -904,10 +921,6 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		items = append(items, hoistItem{end: ex.relEnd, text: ex.hoist})
 	}
 	slices.SortFunc(items, func(a, b hoistItem) int { return cmp.Compare(a.end, b.end) })
-	var hoist strings.Builder
-	for _, it := range items {
-		hoist.WriteString(it.text)
-	}
 	type restSeg struct {
 		relStart, relEnd int
 		names            string
@@ -932,15 +945,38 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		rests = append(rests, restSeg{relStart: ex.relStart, relEnd: ex.relEnd, names: ex.bind})
 	}
 	slices.SortFunc(rests, func(a, b restSeg) int { return cmp.Compare(a.relStart, b.relStart) })
-	var rest strings.Builder
-	prev := 0
-	for _, rs := range rests {
-		rest.WriteString(stmtSrc[prev:rs.relStart])
-		rest.WriteString(rs.names)
-		prev = rs.relEnd
+	hoisted := func(from, to int) string {
+		var b strings.Builder
+		for _, it := range items {
+			if from < it.end && it.end <= to {
+				b.WriteString(it.text)
+			}
+		}
+		return b.String()
 	}
-	rest.WriteString(stmtSrc[prev:])
-	replacement := hoist.String() + rest.String()
+	rewritten := func(from, to int) string {
+		var b strings.Builder
+		prev := from
+		for _, rs := range rests {
+			if rs.relStart < from || rs.relEnd > to {
+				continue
+			}
+			b.WriteString(stmtSrc[prev:rs.relStart])
+			b.WriteString(rs.names)
+			prev = rs.relEnd
+		}
+		b.WriteString(stmtSrc[prev:to])
+		return b.String()
+	}
+	var replacement string
+	if initSemi < 0 {
+		replacement = hoisted(0, len(stmtSrc)) + rewritten(0, len(stmtSrc))
+	} else {
+		initText := strings.TrimSpace(rewritten(len("if"), initSemi))
+		condText := strings.TrimLeft(rewritten(initSemi+1, len(stmtSrc)), " \t\r\n")
+		replacement = "{\n" + lead + hoisted(0, initSemi) + initText + "\n" + lead +
+			hoisted(initSemi, len(stmtSrc)) + "if " + condText + "\n" + indent + "}"
+	}
 	first := r.tries[0]
 	endLine, endCol := offsetLineCol(r.src, stmtEnd)
 	return lint.Result{
