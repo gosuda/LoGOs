@@ -9,7 +9,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -64,7 +63,11 @@ func (c workspaceEditCase) check(t *testing.T) {
 			t.Fatal(err)
 		}
 		uris = append(uris, pathURI(path))
-		backend = append(backend, pathURI(filepath.Join(dir, name+".go")))
+		if ext == "lgo" {
+			backend = append(backend, pathURI(virtualPath(path)))
+		} else {
+			backend = append(backend, pathURI(path))
+		}
 		open(i, src)
 	}
 	params := map[string]any{"textDocument": map[string]any{"uri": uris[0]}}
@@ -106,20 +109,15 @@ func (c workspaceEditCase) check(t *testing.T) {
 func backendEditVersions(t *testing.T, p *Proxy, method string, backend []string) []int {
 	opened := make(map[string]int)
 	forwarded := false
-	var drained []string
 	for len(p.toServer) != 0 {
 		m := <-p.toServer
-		summary := m.Method + " id=" + string(m.ID)
 		if m.Method == "textDocument/didOpen" {
 			var doc didOpenParams
 			if err := json.Unmarshal(m.Params, &doc); err != nil {
 				t.Fatal(err)
 			}
 			opened[doc.TextDocument.URI] = doc.TextDocument.Version
-			version, _ := json.Marshal(doc.TextDocument.Version)
-			summary += " uri=" + doc.TextDocument.URI + " version=" + string(version)
 		}
-		drained = append(drained, summary)
 		if m.Method == method && string(m.ID) == "7" {
 			forwarded = true
 		}
@@ -131,7 +129,7 @@ func backendEditVersions(t *testing.T, p *Proxy, method string, backend []string
 	for _, uri := range backend[:2] {
 		v, ok := opened[uri]
 		if !ok {
-			t.Fatalf("backend never opened %s; drained: %s", uri, strings.Join(drained, ", "))
+			t.Fatalf("backend never opened %s", uri)
 		}
 		revisions = append(revisions, v)
 	}
@@ -139,13 +137,20 @@ func backendEditVersions(t *testing.T, p *Proxy, method string, backend []string
 }
 
 func (c workspaceEditCase) result(targets []string, revisions []int, r Range) any {
-	edits := []any{map[string]any{"range": r, "newText": "filePath"}}
+	return c.resultWithRanges(targets, revisions, []Range{r, r})
+}
+
+func (c workspaceEditCase) resultWithRanges(targets []string, revisions []int, ranges []Range) any {
 	workspace := map[string]any{}
 	if c.form == "changes" {
-		workspace[c.form] = map[string]any{targets[0]: edits, targets[1]: edits}
+		workspace[c.form] = map[string]any{
+			targets[0]: []any{map[string]any{"range": ranges[0], "newText": "filePath"}},
+			targets[1]: []any{map[string]any{"range": ranges[1], "newText": "filePath"}},
+		}
 	} else {
 		var changes []any
 		for i, uri := range targets[:2] {
+			edits := []any{map[string]any{"range": ranges[i], "newText": "filePath"}}
 			changes = append(changes, map[string]any{
 				"textDocument": map[string]any{"uri": uri, "version": revisions[i]},
 				"edits":        edits,
@@ -232,7 +237,7 @@ func (c outsideRootCase) check(t *testing.T) {
 		}
 	}
 	uris := []string{pathURI(aPath), pathURI(bPath)}
-	backend := []string{pathURI(filepath.Join(root, "a.go")), uris[1]}
+	backend := []string{pathURI(virtualPath(aPath)), uris[1]}
 	versions := []int{31, 42}
 	openB := func(text string) {
 		notify("textDocument/didOpen", map[string]any{"textDocument": map[string]any{
@@ -268,5 +273,5 @@ func (c outsideRootCase) check(t *testing.T) {
 		notify("textDocument/didClose", map[string]any{"textDocument": map[string]any{"uri": uris[1]}})
 	}
 	p.fromServer(t.Context(), &message{ID: id, Result: reply})
-	wc.checkReply(t, p, wc.result(uris, versions, operand(src)))
+	wc.checkReply(t, p, wc.resultWithRanges(uris, versions, []Range{operand(src), operand(string(low))}))
 }
