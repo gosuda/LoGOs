@@ -139,22 +139,6 @@ func bootstrapInstallSelection(cross bool) (stage3, host, target []string, insta
 	return stage3, host, target, installStd
 }
 
-// bootstrapStdEnv returns the environment for installing std
-// separately with the final go command.
-//
-// toolenv forces CGO_ENABLED=0 only so command binaries are static,
-// and that forcing must not apply to the final std archive install.
-// Dropping the CGO_ENABLED entry lets the final go command inherit
-// the user's explicit CGO_ENABLED or, when unset, cmd/go's own
-// default for the host/target (including cross). The release
-// GOFLAGS (-trimpath etc.) from toolenv are retained for
-// reproducible std archives. CC for host/target is already in the
-// process environment (set before the target pass), so no compiler
-// env is overridden here.
-func bootstrapStdEnv() []string {
-	return slices.DeleteFunc(toolenv(), func(env string) bool { return strings.HasPrefix(env, "CGO_ENABLED=") })
-}
-
 func installLogos() {
 	dir := gorootBin
 	suffix := exe

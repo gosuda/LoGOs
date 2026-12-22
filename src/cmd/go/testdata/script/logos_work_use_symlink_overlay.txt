@@ -1,0 +1,27 @@
+[!symlink] skip 'requires symlinks'
+[GOOS:windows] skip 'Windows resolves .. before following directory symlinks'
+
+env GOPROXY=off
+mkdir real/sub
+symlink link -> real/sub
+cp sub.work real/sub/go.work
+cd link
+logos work use -overlay=$WORK/gopath/src/overlay.json ../virtual
+grep '\.\./virtual$' go.work
+! grep 'real/virtual' go.work
+logos list -overlay=$WORK/gopath/src/overlay.json ../virtual
+stdout '^example\.com/virtual$'
+logos list -overlay=$WORK/gopath/src/overlay.json -f '{{.Dir}}' ../virtual
+stdout 'real/virtual$'
+
+-- sub.work --
+go 1.23
+
+-- overlay.json --
+{"Replace": {"../real/virtual/go.mod": "../virtual.mod", "../real/virtual/virtual.go": "../virtual.go"}}
+-- virtual.mod --
+module example.com/virtual
+
+go 1.23
+-- virtual.go --
+package virtual

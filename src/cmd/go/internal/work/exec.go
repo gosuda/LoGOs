@@ -2343,7 +2343,7 @@ func (b *Builder) cover(a *Action, infiles, outfiles []string, varName string, m
 	odir := filepath.Dir(outfiles[0])
 	cv := filepath.Join(odir, "covervars"+filepath.Ext(outfiles[0]))
 	outfiles = append([]string{cv}, outfiles...)
-	if err := b.writeCoverPkgInputs(a, pkgcfg, covoutputs, outfiles); err != nil {
+	if err := b.writeCoverPkgInputs(a, pkgcfg, covoutputs, infiles, outfiles); err != nil {
 		return nil, err
 	}
 	args := []string{base.Tool("cover"),
@@ -2360,7 +2360,7 @@ func (b *Builder) cover(a *Action, infiles, outfiles []string, varName string, m
 	return outfiles, nil
 }
 
-func (b *Builder) writeCoverPkgInputs(a *Action, pconfigfile string, covoutputsfile string, outfiles []string) error {
+func (b *Builder) writeCoverPkgInputs(a *Action, pconfigfile string, covoutputsfile string, infiles, outfiles []string) error {
 	sh := b.Shell(a)
 	p := a.Package
 	p.Internal.Cover.Cfg = a.Objdir + "coveragecfg"
@@ -2381,7 +2381,19 @@ func (b *Builder) writeCoverPkgInputs(a *Action, pconfigfile string, covoutputsf
 	if a.Package.Module != nil {
 		pcfg.ModulePath = a.Package.Module.Path
 	}
-	data, err := json.Marshal(pcfg)
+	var overlay map[string]string
+	for _, name := range infiles {
+		if actual := fsys.Actual(name); actual != name {
+			if overlay == nil {
+				overlay = make(map[string]string)
+			}
+			overlay[name] = actual
+		}
+	}
+	data, err := json.Marshal(struct {
+		covcmd.CoverPkgConfig
+		Overlay map[string]string `json:",omitempty"`
+	}{pcfg, overlay})
 	if err != nil {
 		return err
 	}
