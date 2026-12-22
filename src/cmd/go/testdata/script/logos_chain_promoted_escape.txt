@@ -838,8 +838,7 @@ func fieldWriteBorrowed(ctx context.Context) {
 	got, err := []int{0}.group(ctx, limit = 1).map(id => {
 		f := openFile()
 		recordFile(&opened, f)
-		var w tracked
-		w = tracked{file: f}
+		w := tracked{file: f}
 		w.file = borrowed
 		return w
 	}).filter(w => w.file != borrowed)
@@ -855,8 +854,7 @@ func plainFieldMetadata(ctx context.Context) {
 	got, err := []int{0}.group(ctx, limit = 1).map(id => {
 		f := openFile()
 		recordFile(&opened, f)
-		var w tracked
-		w = tracked{file: f}
+		w := tracked{file: f}
 		w.id = 7
 		return w
 	}).filter(w => w.id != 7)
@@ -873,8 +871,7 @@ func valueReceiverAdopt(ctx context.Context) {
 	got, err := []int{0}.group(ctx, limit = 1).map(id => {
 		f := openFile()
 		recordFile(&opened, f)
-		var w valueWrapper
-		w = valueWrapper{&valueHolder{file: f}}
+		w := valueWrapper{h: &valueHolder{file: f}}
 		w.adopt(borrowed)
 		return w
 	}).filter(w => w.h.file != borrowed)
