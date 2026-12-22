@@ -218,11 +218,14 @@ func simdFloatBitsTo(sh *simdShape) string {
 	return "BitsToFloat64"
 }
 
-func simdFloatMath(lane simdLane) (toBits, fromBits string) {
-	if lane.width == 4 {
-		return "Float32bits", "Float32frombits"
+func simdFloatMath(sh *simdShape) (toBits, fromBits string, bitsType types2.Type) {
+	if !sh.exact {
+		bitsType = sh.arr.Elem().Underlying()
 	}
-	return "Float64bits", "Float64frombits"
+	if sh.lane.width == 4 {
+		return "Float32bits", "Float32frombits", bitsType
+	}
+	return "Float64bits", "Float64frombits", bitsType
 }
 
 func (fl *fileLower) simdScalarBody(sh *simdShape, op syntax.Operator) string {
@@ -236,9 +239,17 @@ func (fl *fileLower) simdScalarBody(sh *simdShape, op syntax.Operator) string {
 	}
 	if sh.lane.isFloat && simdFloatBitwiseOp(op) {
 		fl.needSimdMath = true
-		bits, from := simdFloatMath(sh.lane)
+		bits, from, bitsType := simdFloatMath(sh)
+		input := logosSimdMathAlias + "." + bits + "("
+		output := logosSimdMathAlias + "." + from + "("
+		closeCall := ")"
+		if bitsType != nil {
+			input += sh.elem + "("
+			output = sh.elemSpell + "(" + output
+			closeCall = "))"
+		}
 		laneText = func(i int64) string {
-			return fmt.Sprintf("%s.%s(%s.%s(_logos_a[%d]) %s %s.%s(_logos_b[%d]))", logosSimdMathAlias, from, logosSimdMathAlias, bits, i, simdOps[op].text, logosSimdMathAlias, bits, i)
+			return fmt.Sprintf("%s%s_logos_a[%d]%s %s %s_logos_b[%d]%s%s", output, input, i, closeCall, simdOps[op].text, input, i, closeCall, closeCall)
 		}
 	}
 	var lanes []string
@@ -631,10 +642,7 @@ func (fl *fileLower) ctSIMDScalar(pos syntax.Pos, sh *simdShape, op syntax.Opera
 	var toBits, fromBits string
 	var bitsType types2.Type
 	if bitwise {
-		toBits, fromBits = simdFloatMath(sh.lane)
-		if !sh.exact {
-			bitsType = elem.Underlying()
-		}
+		toBits, fromBits, bitsType = simdFloatMath(sh)
 	}
 	lanes := make([]syntax.Expr, sh.len)
 	for i := range sh.len {
