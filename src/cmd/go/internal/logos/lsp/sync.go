@@ -321,7 +321,7 @@ func (p *Proxy) updateOutside(method, key string, id versionedID, changes []cont
 			return false
 		}
 		if doc != nil && (filepath.Base(key) == "go.mod" || filepath.Base(key) == "go.work") {
-			doc.uri = ""
+			doc.uri, doc.text = "", nil
 			return true
 		}
 		delete(p.outside, key)
