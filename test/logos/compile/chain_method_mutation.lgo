@@ -917,3 +917,57 @@ func variadicFresh(xs []*counter) []*counter {
 func variadicSpreadFresh(xs []*counter) []*counter {
 	return xs.map(x => pickCounter([]*counter{&counter{}, &counter{n: x.n}}...)).filter(c => c.bump())
 }
+
+type rowHolder struct{ row []*counter }
+
+func holderStructCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		copied := h
+		copied.row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func holderStructCopyOwned(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		copied := h
+		copied.row[0] = &counter{n: x.n}
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func arrayCopyStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		arr := [1][]*counter{{&counter{}}}
+		copied := arr
+		copied[0][0] = x
+		return arr[0]
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) rebindSpare() bool {
+	p.spare = p.inner
+	return true
+}
+
+func reboundSpare(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		p.rebindSpare()
+		return p.spare.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func reboundSpareFresh(xs []int) []*pocket {
+	return xs.map(n => &pocket{inner: &counter{n: n}, spare: &counter{}}).filter(p => {
+		p.rebindSpare()
+		return p.spare.bump()
+	})
+}
+
+func newParamCopy(xs []counter) []*counter {
+	return xs.map(x => new(x)).filter(c => c.bump())
+}
