@@ -5,12 +5,14 @@
 package test
 
 import (
+	"bytes"
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 )
 
@@ -69,11 +71,62 @@ func mergeCoverProfile(file string) {
 		base.Errorf("test wrote malformed coverage profile %s: header %q, expected %q: %v", file, string(buf), expect, err)
 		return
 	}
-	_, err = io.Copy(coverMerge.f, r)
-	if err != nil {
-		base.Errorf("saving coverage profile: %v", err)
-		return
+	appendCoverRows(r)
+}
+
+func mergeCachedCoverProfile(profile []byte) bool {
+	rows, ok := bytes.CutPrefix(profile, []byte("mode: "+cfg.BuildCoverMode+"\n"))
+	if !ok {
+		return false
 	}
+	for rest := rows; len(rest) != 0; {
+		end := bytes.IndexByte(rest, '\n')
+		if end < 0 || !validCoverRow(rest[:end]) {
+			return false
+		}
+		rest = rest[end+1:]
+	}
+	coverMerge.Lock()
+	defer coverMerge.Unlock()
+	return appendCoverRows(bytes.NewReader(rows))
+}
+
+func validCoverRow(row []byte) bool {
+	// Parse from the right: file names may contain spaces and colons.
+	for _, sep := range "  .,.:" {
+		i := bytes.LastIndexByte(row, byte(sep))
+		if i <= 0 {
+			return false
+		}
+		if _, err := strconv.ParseUint(string(row[i+1:]), 10, 32); err != nil {
+			return false
+		}
+		row = row[:i]
+	}
+	return true
+}
+
+// The caller holds coverMerge.Mutex for the entire append and rollback.
+func appendCoverRows(rows io.Reader) bool {
+	f := coverMerge.f
+	offset, seekErr := f.Seek(0, io.SeekCurrent)
+	n, err := io.Copy(f, rows)
+	if err == nil {
+		return true
+	}
+	base.Errorf("saving coverage profile: %v", err)
+	if n != 0 {
+		if seekErr != nil {
+			base.Fatalf("cannot restore coverage profile offset: %v", seekErr)
+		}
+		if err := f.Truncate(offset); err != nil {
+			base.Fatalf("truncating coverage profile: %v", err)
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			base.Fatalf("restoring coverage profile offset: %v", err)
+		}
+	}
+	return false
 }
 
 func closeCoverProfile() {
