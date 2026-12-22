@@ -45,7 +45,7 @@ type Violation struct {
 	Chain []string
 }
 
-func Check(sev Severity, allowlist []string, all []Node) []Violation {
+func Check(sev Severity, allowlist []string, all []Node, roots []string) []Violation {
 	if sev == Allow {
 		return nil
 	}
@@ -57,16 +57,19 @@ func Check(sev Severity, allowlist []string, all []Node) []Violation {
 	}
 	parent := make(map[string]string, len(all))
 	var queue []string
-	for _, n := range all {
-		if n.Main {
-			if _, ok := parent[n.ImportPath]; !ok {
-				parent[n.ImportPath] = ""
-				queue = append(queue, n.ImportPath)
-			}
+	sortedRoots := slices.Clone(roots)
+	slices.Sort(sortedRoots)
+	sortedRoots = slices.Compact(sortedRoots)
+	for _, root := range sortedRoots {
+		if _, ok := byPath[root]; !ok {
+			continue
+		}
+		if _, ok := parent[root]; !ok {
+			parent[root] = ""
+			queue = append(queue, root)
 		}
 	}
 	var out []Violation
-	seen := make(map[string]bool)
 	for len(queue) > 0 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -74,8 +77,7 @@ func Check(sev Severity, allowlist []string, all []Node) []Violation {
 		if !ok {
 			continue
 		}
-		if !exempt(n) && !seen[n.ImportPath] && !Allowlisted(allowlist, n.ImportPath) {
-			seen[n.ImportPath] = true
+		if !exempt(n) && !Allowlisted(allowlist, n.ImportPath) {
 			out = appendViolations(out, n, chainTo(parent, n.ImportPath))
 		}
 		for _, imp := range n.Imports {
