@@ -147,7 +147,10 @@ func TestExplainArchiveHitWithoutVetInputs(t *testing.T) {
 	p := &load.Package{Dir: t.TempDir(), ImportPath: "example/p"}
 	p.Internal.Build = new(build.Package)
 	check := &Action{Mode: "check cache", Package: p}
-	id, _, _ := b.buildActionID(check)
+	id, _, _, _, _, err := b.buildActionID(check)
+	if err != nil {
+		t.Fatal(err)
+	}
 	warmCacheReasonAction(t, id)
 	a := &Action{Mode: "build", Package: p, needVet: true, needBuild: true, Objdir: b.NewObjdir()}
 	pr, err := b.checkCacheForBuild(check, a, "")
@@ -164,7 +167,10 @@ func TestExplainArchiveHitWithoutVetInputs(t *testing.T) {
 	}
 	cfg.BuildA = false
 	p.Internal.Gcflags = []string{"-N"}
-	invalidID, _, _ := b.buildActionID(check)
+	invalidID, _, _, _, _, err := b.buildActionID(check)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := cache.PutBytes(cache.Default(), invalidID, []byte("bad")); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +191,10 @@ func TestExplainLinkOnlyEdit(t *testing.T) {
 	defer b.Close()
 	p := &load.Package{Name: "main", ImportPath: "example/app", Dir: t.TempDir()}
 	main := &Action{Mode: "build", Package: p}
-	mainID, _, _ := b.buildActionID(main)
+	mainID, _, _, _, _, err := b.buildActionID(main)
+	if err != nil {
+		t.Fatal(err)
+	}
 	main.buildID = warmCacheReasonAction(t, mainID)
 	link := &Action{Mode: "link", Package: p, Deps: []*Action{main}}
 	plain := b.linkActionID(link)
@@ -197,7 +206,10 @@ func TestExplainLinkOnlyEdit(t *testing.T) {
 	b.useCache(link, id, "", false)
 	first := explainState.records["link example/app"]
 	p.Internal.Ldflags = []string{"-X", "main.label=sentinel446"}
-	edited, _, _ := b.buildActionID(main)
+	edited, _, _, _, _, err := b.buildActionID(main)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if edited != mainID {
 		t.Fatal("link-only edit changed the compile ID")
 	}
@@ -229,11 +241,17 @@ func TestExplainGroupDigestsOmitRawInputs(t *testing.T) {
 	b := NewBuilder(t.TempDir(), nil)
 	defer b.Close()
 	check := &Action{Mode: "check cache", Package: p}
-	plain, _, _ := b.buildActionID(check)
+	plain, _, _, _, _, err := b.buildActionID(check)
+	if err != nil {
+		t.Fatal(err)
+	}
 	explainState.file = filepath.Join(dir, "trace")
 	trace := func() explainTrace {
 		t.Helper()
-		id, _, _ := b.buildActionID(check)
+		id, _, _, _, _, err := b.buildActionID(check)
+		if err != nil {
+			t.Fatal(err)
+		}
 		a := &Action{Mode: "build", Package: p}
 		b.useCache(a, id, "", false)
 		explainFlush()

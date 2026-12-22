@@ -76,6 +76,7 @@ func TestDeadcodeSize(t *testing.T) {
 
 type reflectionSizeFixture struct {
 	dir      string
+	gcflags  string
 	payloads map[string][]byte
 }
 
@@ -93,7 +94,7 @@ func writeReflectionPayloads(t *testing.T, dir string, growth int) reflectionSiz
 		}
 		payloads[name] = payload
 	}
-	return reflectionSizeFixture{dir, payloads}
+	return reflectionSizeFixture{dir: dir, payloads: payloads}
 }
 
 func runReflectionCommand(t *testing.T, tool string, args ...string) []byte {
@@ -109,8 +110,12 @@ func runReflectionCommand(t *testing.T, tool string, args ...string) []byte {
 func (f reflectionSizeFixture) build(t *testing.T, v reflectionLookup, flags string) (string, []byte) {
 	t.Helper()
 	exe := filepath.Join(f.dir, v.name+".exe")
-	out := runReflectionCommand(t, testenv.GoToolPath(t), "build", "-trimpath", "-ldflags="+flags, "-o", exe,
-		filepath.Join(f.dir, "deadcode_size.go"), filepath.Join(f.dir, "deadcode_size_"+v.name+".go"))
+	args := []string{"build", "-trimpath", "-ldflags=" + flags, "-o", exe}
+	if f.gcflags != "" {
+		args = append(args, "-gcflags="+f.gcflags)
+	}
+	args = append(args, filepath.Join(f.dir, "deadcode_size.go"), filepath.Join(f.dir, "deadcode_size_"+v.name+".go"))
+	out := runReflectionCommand(t, testenv.GoToolPath(t), args...)
 	for _, name := range v.live {
 		got := runReflectionCommand(t, exe, name)
 		if want := f.payloads[name]; !bytes.Equal(got, want) {

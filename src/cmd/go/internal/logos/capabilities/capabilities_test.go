@@ -53,7 +53,7 @@ func TestCheck(t *testing.T) {
 	t.Run("deny reports shortest chain", func(t *testing.T) {
 		got := Check(Deny, nil, nodes(
 			Node{ImportPath: "example.com/long", Imports: []string{"example.com/main/cmd"}, Main: true},
-		))
+		), []string{"example.com/main/cmd"})
 		if len(got) != 1 {
 			t.Fatalf("Check = %v, want one violation", got)
 		}
@@ -78,7 +78,7 @@ func TestCheck(t *testing.T) {
 			{ImportPath: "example.com/dep", Imports: []string{"unsafe"}},
 			{ImportPath: "unsafe", Goroot: true},
 		}
-		got := Check(Deny, nil, all)
+		got := Check(Deny, nil, all, []string{"example.com/main"})
 		if len(got) != 1 {
 			t.Fatalf("Check = %v, want one violation", got)
 		}
@@ -88,12 +88,12 @@ func TestCheck(t *testing.T) {
 		}
 	})
 	t.Run("allow skips walk", func(t *testing.T) {
-		if got := Check(Allow, nil, nodes()); len(got) != 0 {
+		if got := Check(Allow, nil, nodes(), []string{"example.com/main/cmd"}); len(got) != 0 {
 			t.Errorf("Check(allow) = %v, want none", got)
 		}
 	})
 	t.Run("allowlisted dep passes", func(t *testing.T) {
-		got := Check(Deny, []string{"example.com/dep/**"}, nodes())
+		got := Check(Deny, []string{"example.com/dep/**"}, nodes(), []string{"example.com/main/cmd"})
 		if len(got) != 0 {
 			t.Errorf("Check(allowlisted) = %v, want none", got)
 		}
@@ -102,7 +102,7 @@ func TestCheck(t *testing.T) {
 		all := nodes(
 			Node{ImportPath: "example.com/main/self", Imports: []string{"unsafe"}, Main: true},
 		)
-		got := Check(Deny, nil, all)
+		got := Check(Deny, nil, all, []string{"example.com/main/cmd"})
 		for _, v := range got {
 			if v.Dep == "example.com/main/self" || v.Dep == "unsafe" {
 				t.Errorf("blamed exempt package %q", v.Dep)
@@ -116,9 +116,44 @@ func TestCheck(t *testing.T) {
 		all := nodes(
 			Node{ImportPath: "example.com/stray", Imports: []string{"unsafe"}},
 		)
-		got := Check(Deny, nil, all)
+		got := Check(Deny, nil, all, []string{"example.com/main/cmd"})
 		if len(got) != 1 || got[0].Dep != "example.com/dep" {
 			t.Errorf("Check = %v, want only the reachable dep", got)
+		}
+	})
+	t.Run("explicit roots ignore non-root shortcut and sibling", func(t *testing.T) {
+		all := []Node{
+			{ImportPath: "example.com/sibling/cmd", Imports: []string{"example.com/leaf"}, Main: true}, {ImportPath: "example.com/leaf"},
+			{ImportPath: "example.com/other/cmd", Imports: []string{"unsafe", "example.com/dep"}, Main: true, Asm: true},
+			{ImportPath: "example.com/z/cmd", Imports: []string{"example.com/mid"}, Main: true},
+			{ImportPath: "example.com/dep", Imports: []string{"unsafe"}},
+			{ImportPath: "example.com/mid", Imports: []string{"example.com/other/cmd"}},
+			{ImportPath: "example.com/a/cmd", Imports: []string{"example.com/mid"}, Main: true},
+			{ImportPath: "unsafe", Goroot: true},
+		}
+		roots := []string{"example.com/z/cmd", "example.com/sibling/cmd", "example.com/a/cmd"}
+		got := Check(Deny, nil, all, roots)
+		if len(got) != 1 {
+			t.Fatalf("Check = %v, want one violation", got)
+		}
+		v := got[0]
+		if v.Dep != "example.com/dep" {
+			t.Errorf("Dep = %q, want example.com/dep", v.Dep)
+		}
+		if v.Rule != RuleUnsafe {
+			t.Errorf("Rule = %q, want %q", v.Rule, RuleUnsafe)
+		}
+		want := []string{"example.com/a/cmd", "example.com/mid", "example.com/other/cmd", "example.com/dep", "unsafe"}
+		if strings.Join(v.Chain, "\x00") != strings.Join(want, "\x00") {
+			t.Errorf("Chain = %q, want %q", v.Chain, want)
+		}
+		if strings.Join(roots, "\x00") != strings.Join([]string{"example.com/z/cmd", "example.com/sibling/cmd", "example.com/a/cmd"}, "\x00") {
+			t.Errorf("roots = %q, want unchanged", roots)
+		}
+	})
+	t.Run("empty roots seeds nothing", func(t *testing.T) {
+		if got := Check(Deny, nil, nodes(), nil); len(got) != 0 {
+			t.Errorf("Check = %v, want none", got)
 		}
 	})
 }
@@ -134,7 +169,7 @@ func TestCheckAssembly(t *testing.T) {
 	}
 	dep := Node{ImportPath: "example.com/asm", Asm: true}
 	t.Run("assembly dep reported with import chain", func(t *testing.T) {
-		got := Check(Deny, nil, graph(dep))
+		got := Check(Deny, nil, graph(dep), []string{"example.com/main"})
 		if len(got) != 1 {
 			t.Fatalf("Check = %v, want one violation", got)
 		}
@@ -148,17 +183,17 @@ func TestCheckAssembly(t *testing.T) {
 		}
 	})
 	t.Run("allowlisted assembly passes", func(t *testing.T) {
-		if got := Check(Deny, []string{"example.com/asm/**"}, graph(dep)); len(got) != 0 {
+		if got := Check(Deny, []string{"example.com/asm/**"}, graph(dep), []string{"example.com/main"}); len(got) != 0 {
 			t.Errorf("Check(allowlisted) = %v, want none", got)
 		}
 	})
 	t.Run("allow severity skips assembly", func(t *testing.T) {
-		if got := Check(Allow, nil, graph(dep)); len(got) != 0 {
+		if got := Check(Allow, nil, graph(dep), []string{"example.com/main"}); len(got) != 0 {
 			t.Errorf("Check(allow) = %v, want none", got)
 		}
 	})
 	t.Run("standard library and main assembly never blamed", func(t *testing.T) {
-		got := Check(Deny, nil, graph(Node{ImportPath: "example.com/asm"}))
+		got := Check(Deny, nil, graph(Node{ImportPath: "example.com/asm"}), []string{"example.com/main"})
 		if len(got) != 0 {
 			t.Errorf("Check = %v, want none", got)
 		}
@@ -166,7 +201,7 @@ func TestCheckAssembly(t *testing.T) {
 	t.Run("unsafe and assembly in one dependency report both rules", func(t *testing.T) {
 		both := Node{ImportPath: "example.com/asm", Asm: true, Imports: []string{"unsafe"}}
 		all := append(graph(both), Node{ImportPath: "unsafe", Goroot: true})
-		got := Check(Deny, nil, all)
+		got := Check(Deny, nil, all, []string{"example.com/main"})
 		if len(got) != 2 || got[0].Rule == got[1].Rule {
 			t.Errorf("Check = %v, want one unsafe and one assembly violation", got)
 		}
