@@ -113,6 +113,9 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: m.Params}
 	if m.Method == "textDocument/codeAction" {
 		pend.fixVersion, pend.fixHas = p.docVersion(path)
+	} else if _, compilerHints := p.opts.Compiler.(*toolchain); compilerHints && servesHints(m.Method) && p.opts.Hints != nil {
+		snapshot := p.hintsState(path)
+		pend.fixVersion, pend.fixHas = snapshot.gen, snapshot.hit
 	}
 	if !p.track(m.ID, pend) {
 		p.fail(m.ID, codeRequestFailed, "too many pending requests")
