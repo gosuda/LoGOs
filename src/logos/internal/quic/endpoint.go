@@ -354,11 +354,19 @@ func (e *Endpoint) sendConnMsg(c *Conn, m any) bool {
 		return false
 	default:
 	}
+	var peerSeq uint64
+	_, isDatagram := m.(*datagram)
+	if isDatagram {
+		peerSeq = c.queuePeerDatagram(time.Now())
+	}
 	select {
 	case <-c.donec:
 	case <-e.packetClosing:
 	case c.msgc <- m:
 		return true
+	}
+	if isDatagram {
+		c.peerDatagramDropped(peerSeq)
 	}
 	return false
 }

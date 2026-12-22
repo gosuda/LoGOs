@@ -1625,11 +1625,8 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// There may be multiple artifacts in the cache.
 		// We need to retrieve them all, or none:
 		// the effect must be transactional.
-		var (
-			vetxFile   string                           // name of cached .vetx file
-			fixArchive string                           // name of cached .fix.zip file
-			stdout     io.Reader = bytes.NewReader(nil) // cached stdout stream
-		)
+		var fixArchive string
+		var stdout []byte
 
 		// Obtain location of cached .vetx file.
 		vetxFile, _, err := cache.GetFile(c, id)
@@ -1646,20 +1643,15 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 			fixArchive = file
 		}
 
-		// Copy cached .stdout file to stdout.
-		if file, _, err := cache.GetFile(c, stdoutKey); err == nil {
-			f, err := os.Open(file)
-			if err != nil {
-				goto cachemiss
-			}
-			defer f.Close() // ignore error (can't fail)
-			stdout = f
+		stdout, _, err = cache.GetBytes(c, stdoutKey)
+		if err != nil {
+			goto cachemiss
 		}
 
 		// Cache hit: commit transaction.
 		a.built = vetxFile
 		a.FixArchive = fixArchive
-		if err := VetHandleStdout(stdout); err != nil {
+		if err := VetHandleStdout(bytes.NewReader(stdout)); err != nil {
 			return err // internal error (don't fall through to cachemiss)
 		}
 
@@ -1696,31 +1688,48 @@ cachemiss:
 		return fmt.Errorf("input changed during build: %s", file)
 	}
 
-	// Save facts.
-	if f, err := os.Open(vcfg.VetxOutput); err == nil {
-		defer f.Close() // ignore error
+	facts, err := os.Open(vcfg.VetxOutput)
+	if err == nil {
+		defer facts.Close()
 		a.built = vcfg.VetxOutput
-		cache.Default().Put(id, f) // ignore error
 	}
-
-	// Save fix archive (if any).
+	var archive *os.File
 	if a.needFix {
-		if f, err := os.Open(vcfg.FixArchive); err == nil {
-			defer f.Close() // ignore error
+		archive, err = os.Open(vcfg.FixArchive)
+		if err == nil {
+			defer archive.Close()
 			a.FixArchive = vcfg.FixArchive
-			cache.Default().Put(fixArchiveKey, f) // ignore error
 		}
 	}
 
-	// Save stdout.
-	if f, err := os.Open(vcfg.Stdout); err == nil {
-		defer f.Close() // ignore error
-		if err := VetHandleStdout(f); err != nil {
-			return err
+	stdout, err := os.Open(vcfg.Stdout)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
 		}
-		f.Seek(0, io.SeekStart)           // ignore error
-		cache.Default().Put(stdoutKey, f) // ignore error
+		return err
 	}
+	defer stdout.Close()
+	if err := VetHandleStdout(stdout); err != nil {
+		return err
+	}
+
+	if facts == nil || (a.needFix && archive == nil) {
+		return nil
+	}
+	if _, err := stdout.Seek(0, io.SeekStart); err != nil {
+		return nil
+	}
+	c := cache.Default()
+	if _, _, err := c.Put(stdoutKey, stdout); err != nil {
+		return nil
+	}
+	if a.needFix {
+		if _, _, err := c.Put(fixArchiveKey, archive); err != nil {
+			return nil
+		}
+	}
+	c.Put(id, facts)
 
 	return nil
 }
