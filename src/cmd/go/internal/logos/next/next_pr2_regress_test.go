@@ -108,6 +108,7 @@ func TestAssignTasksStandaloneVerifyCmdSubdirShellQuote(t *testing.T) {
 		{"semicolon is shell-quoted", "gen;touch pwned.go", "logos build -o <temporary-output> 'gen;touch pwned.lgo'", ""},
 		{"single quote and substitution are shell-quoted", "gen'$(touch pwned).go", `logos build -o <temporary-output> 'gen'"'"'$(touch pwned).lgo'`, ""},
 		{"non-ASCII filename is not shell-quoted", "générateur.go", "logos build -o <temporary-output> générateur.lgo", "'générateur.lgo'"},
+		{"percent reference is literal in the shown command", "gen%TMP%.go", "logos build -o <temporary-output> gen%TMP%.lgo", ""},
 	} {
 		state := &scanState{
 			files:      map[string]*fileWork{},
@@ -125,7 +126,7 @@ func TestAssignTasksStandaloneVerifyCmdSubdirShellQuote(t *testing.T) {
 		if tc.notWant != "" && strings.Contains(verify, tc.notWant) {
 			t.Fatalf("%s: verification_cmd = %q, must not contain %q", tc.name, verify, tc.notWant)
 		}
-		for _, want := range []string{"POSIX shell quoting", "Windows Command Prompt"} {
+		for _, want := range []string{"POSIX shell quoting", "in PowerShell", "Windows Command Prompt", "filename containing %, which Command Prompt expands even inside double quotes"} {
 			if !strings.Contains(verify, want) {
 				t.Fatalf("%s: verification_cmd = %q, want substring %q", tc.name, verify, want)
 			}
