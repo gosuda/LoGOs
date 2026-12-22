@@ -308,6 +308,21 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 	for _, def := range exp.defs {
 		byName[def.obj.Name()] = append(byName[def.obj.Name()], def)
 	}
+	followed := make(map[*types2.Func]bool)
+	var follow func(obj *types2.Func)
+	follow = func(obj *types2.Func) {
+		generic, ok := pkg.info.LogosCtGenerics[obj]
+		if !ok || followed[obj] {
+			return
+		}
+		followed[obj] = true
+		for _, edge := range generic.Edges {
+			if callee := exp.byObj[edge.Origin]; callee != nil {
+				enqueue(callee)
+			}
+			follow(edge.Origin)
+		}
+	}
 	for len(pending) != 0 {
 		def := pending[0]
 		pending = pending[1:]
@@ -316,6 +331,9 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 			case *syntax.Name:
 				for _, callee := range byName[n.Value] {
 					enqueue(callee)
+				}
+				if obj, ok := pkg.info.ObjectOf(n).(*types2.Func); ok {
+					follow(obj)
 				}
 			case *syntax.AssignStmt:
 				if n.Op != syntax.Def {

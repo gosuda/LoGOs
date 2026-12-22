@@ -1122,7 +1122,13 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, views *ct
 	if info.LogosCtGenerics == nil {
 		info.LogosCtGenerics = generics
 	}
-	if rec.Pkg != consumer || views.pkg.ctExp.external[rec.Origin] {
+	// An instance lowered in the package that declares the views
+	// keeps the package facts: prove() already excludes every view a
+	// consumer-instantiable generic writes. A consumer compile never
+	// sees the defining package's other writers, so it cannot prove a
+	// package-level view stable, and drops the facts; its instances
+	// still prove their own locals from the body alone.
+	if rec.Pkg != consumer {
 		views = nil
 	}
 	fl.lowerCtBody(decl, rec.Sig, views)
