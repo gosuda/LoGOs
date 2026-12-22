@@ -310,12 +310,16 @@ func runEjectGofmt(ctx context.Context) {
 	files = slices.Compact(files)
 	ejectGofmtFiles = nil
 	gofmtFiles(ctx, "-w", files)
-	for range ejectGofmtPasses {
-		files = unformattedFiles(ctx, files)
-		if len(files) == 0 {
+	for rewrites := 0; ; rewrites++ {
+		dirty := unformattedFiles(ctx, files)
+		if len(dirty) == 0 {
 			return
 		}
-		gofmtFiles(ctx, "-w", files)
+		if rewrites == ejectGofmtPasses {
+			const maxPaths = 10
+			base.Fatalf("logos eject: gofmt left %d files unformatted: %q", len(dirty), dirty[:min(len(dirty), maxPaths)])
+		}
+		gofmtFiles(ctx, "-w", dirty)
 	}
 }
 
