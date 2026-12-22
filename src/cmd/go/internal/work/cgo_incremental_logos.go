@@ -389,10 +389,9 @@ func (p *cgoProbe) preamble(cc, machine, options []string, file string) bool {
 	var text strings.Builder
 	for line := range strings.Lines(cgoPreamble(f)) {
 		if s := strings.TrimSpace(line); strings.HasPrefix(s, "#cgo ") || strings.HasPrefix(s, "#cgo\t") {
-			line = ""
+			line = "\n"
 		}
 		text.WriteString(line)
-		text.WriteByte('\n')
 	}
 	return p.dependenciesInput(str.StringList(cc, machine, options, "-x", "c"), "-", []byte(text.String()))
 }

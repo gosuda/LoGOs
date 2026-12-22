@@ -215,6 +215,33 @@ func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
 	}
 }
 
+func TestCgoPreambleProbeContinuedDirective(t *testing.T) {
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		compiler, err = exec.LookPath("gcc")
+	}
+	if err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	inc := filepath.Join(dir, "type.inc")
+	if err := os.WriteFile(inc, []byte("#define CGO_PROBE_TYPE 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "probe.go")
+	src := "package p\n\n/*\n#cgo CFLAGS: -DCGO_PROBE\n#if defined(CGO_PROBE_UNSET) \\\n\t|| !defined(CGO_PROBE_UNSET)\n#include \"type.inc\"\n#endif\n*/\nimport \"C\"\n"
+	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
+	probe := &cgoProbe{dir: dir, paths: make(map[string]bool)}
+	if !probe.preamble([]string{compiler}, nil, nil, file) {
+		t.Fatalf("preamble probe failed for %s", file)
+	}
+	if !probe.paths[inc] {
+		t.Fatalf("probe paths %v do not contain %s", probe.paths, inc)
+	}
+}
+
 func TestCgoPreambleProbeScriptFlags(t *testing.T) {
 	compiler, err := exec.LookPath("cc")
 	if err != nil {
