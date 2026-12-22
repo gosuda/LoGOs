@@ -152,7 +152,7 @@ func TestSymlinkIntoModuleSubdirectoryUsesTargetModule(t *testing.T) {
 	}
 	module := filepath.Join(root, "module")
 	writeFallbackFile(t, filepath.Join(module, "go.mod"), "module example.com/linked\n\ngo 1.27\n")
-	writeFallbackFile(t, filepath.Join(module, "lib", "lib.go"), "package lib\n\nconst Base = 1\n")
+	writeFallbackFile(t, filepath.Join(module, "lib", "lib.lgo"), "package lib\n\nconst Base = 1\n")
 	target := filepath.Join(module, "sub")
 	writeFallbackFile(t, filepath.Join(target, "hello.lgo"), "package sub\n")
 	testenv.MustHaveSymlink(t)
