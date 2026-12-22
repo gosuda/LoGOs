@@ -1,0 +1,109 @@
+# Vet reads excluded files even when the compiler reuses the archive.
+go build -o $WORK/wrap$GOEXE ./wrap
+env GOCACHE=$WORK/warm
+cp good ignored.go
+go vet -directive .
+go vet -x -directive .
+! stderr 'vet\.cfg'
+
+# Establish the diagnostic independently with an empty cache.
+cp bad ignored.go
+env GOCACHE=$WORK/cold
+! go vet -directive .
+stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
+cp stderr want
+env GOCACHE=$WORK/warm
+! go vet -directive .
+cmp stderr want
+! go vet -x -directive .
+! stderr 'vet\.cfg'
+stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
+cp good ignored.go
+env GOCACHE=$WORK/cold
+go vet -directive .
+! stderr .
+env GOCACHE=$WORK/warm
+
+# Adding, renaming and removing an excluded file changes the diagnostic set.
+cp bad extra.go
+! go vet -x -directive .
+! stderr '[\\/]compile(\.exe)? '
+stderr 'extra\.go:3:1: //go:debug directive only valid in package main or test'
+cp extra.go other.go
+rm extra.go
+! go vet -directive .
+stderr 'other\.go:3:1: //go:debug directive only valid in package main or test'
+! stderr 'extra\.go'
+rm other.go
+go vet -directive .
+! stderr .
+
+# Change just the overlay backing file, leaving the on-disk source valid.
+go vet -overlay=overlay.json -directive .
+cp bad overlay/ignored.go
+! go vet -overlay=overlay.json -directive .
+stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
+cp good overlay/ignored.go
+go vet -overlay=overlay.json -directive .
+! stderr .
+
+# The wrapper waits for real vet to finish, then edits before the driver can
+# publish. Restoring the original bytes must still require a fresh analysis.
+env GOCACHE=$WORK/during
+env EDIT=$PWD/ignored.go
+! go vet -toolexec=$WORK/wrap$GOEXE -directive .
+stderr 'input changed during build: .*ignored\.go'
+cmp ignored.go bad
+env EDIT=
+cp good ignored.go
+go vet -x -toolexec=$WORK/wrap$GOEXE -directive .
+stderr 'vet\.cfg'
+go vet -x -toolexec=$WORK/wrap$GOEXE -directive .
+! stderr 'vet\.cfg'
+
+-- go.mod --
+module example.com/ignored
+
+go 1.23
+-- active.go --
+package p
+-- good --
+//go:build ignore
+
+package p
+-- bad --
+//go:build ignore
+
+//go:debug panicnil=1
+package p
+-- overlay.json --
+{"Replace":{"ignored.go":"overlay/ignored.go"}}
+-- overlay/ignored.go --
+//go:build ignore
+
+package p
+-- wrap/main.go --
+package main
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+func main() {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		panic(err)
+	}
+	if path := os.Getenv("EDIT"); path != "" && filepath.Base(os.Args[len(os.Args)-1]) == "vet.cfg" {
+		data, err := os.ReadFile(filepath.Join(filepath.Dir(path), "bad"))
+		if err != nil {
+			panic(err)
+		}
+		if err := os.WriteFile(path, data, 0666); err != nil {
+			panic(err)
+		}
+	}
+}

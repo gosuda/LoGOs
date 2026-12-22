@@ -1418,7 +1418,7 @@ func buildVetConfig(a *Action, srcfiles []string, vetDeps []*Action) {
 		Dir:          a.Package.Dir,
 		GoFiles:      actualFiles(mkAbsFiles(a.Package.Dir, gofiles)),
 		NonGoFiles:   actualFiles(mkAbsFiles(a.Package.Dir, nongofiles)),
-		IgnoredFiles: actualFiles(mkAbsFiles(a.Package.Dir, ignored)),
+		IgnoredFiles: mkAbsFiles(a.Package.Dir, ignored),
 		ImportPath:   a.Package.ImportPath,
 		ImportMap:    make(map[string]string),
 		PackageFile:  make(map[string]string),
@@ -1576,6 +1576,21 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	fmt.Fprintf(h, "vetflags %q\n", vetFlags)
 
 	fmt.Fprintf(h, "pkg %q\n", a.Deps[0].actionID)
+	if len(vcfg.IgnoredFiles) != 0 {
+		// Snapshot logical paths but key both names: vet sees the backing files.
+		a.inputSnapshot = &inputSnapshot{files: make([]inputFile, len(vcfg.IgnoredFiles))}
+		defer func() { a.inputSnapshot = nil }()
+		for i, path := range vcfg.IgnoredFiles {
+			actual := fsys.Actual(path)
+			sum, err := cache.ReadFileHash(actual)
+			if err != nil {
+				return fmt.Errorf("hashing ignored vet input %s: %w", path, err)
+			}
+			vcfg.IgnoredFiles[i] = actual
+			a.inputSnapshot.files[i] = inputFile{path: path, hash: buildid.HashToString(sum)}
+			fmt.Fprintf(h, "ignored %q %q %x\n", path, actual, sum)
+		}
+	}
 	for _, a1 := range a.Deps {
 		if a1.Mode == "vet" && a1.built != "" {
 			fmt.Fprintf(h, "vetout %q %s\n", a1.Package.ImportPath, b.fileHash(a1.built))
@@ -1587,6 +1602,8 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
 		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
 	)
+	cacheDiagnostics := a.inputSnapshot != nil && !a.needFix && !vcfg.VetxOnly &&
+		VetTool == base.Tool("vet") && len(cfg.BuildToolexec) == 0
 
 	// Check the cache; -a forces a rebuild.
 	if !cfg.BuildA {
@@ -1604,6 +1621,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// Obtain location of cached .vetx file.
 		vetxFile, _, err := cache.GetFile(c, id)
 		if err != nil {
+			if cacheDiagnostics {
+				if out, _, err := cache.GetBytes(c, cache.Subkey(id, "diagnostics")); err == nil && len(out) != 0 {
+					return sh.reportCmd(a.Package.ImportPath, a.Package.Dir, out, errors.New("vet diagnostics"))
+				}
+			}
 			goto cachemiss
 		}
 
@@ -1636,6 +1658,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		return nil
 	}
 cachemiss:
+	if a.inputSnapshot != nil {
+		if err := a.inputSnapshot.captureFileInfo(); err != nil {
+			return err
+		}
+	}
 
 	js, err := json.MarshalIndent(vcfg, "", "\t")
 	if err != nil {
@@ -1658,12 +1685,21 @@ cachemiss:
 		panic("VetTool unset")
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg"); err != nil {
-		return err
+	out, runErr := sh.runOut(p.Dir, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg")
+	for _, input := range []*Action{a, a.Deps[0]} {
+		if file := changedInput(input); file != "" {
+			return fmt.Errorf("input changed during build: %s", file)
+		}
 	}
-
-	if file := changedInput(a.Deps[0]); file != "" {
-		return fmt.Errorf("input changed during build: %s", file)
+	if err := sh.reportCmd(p.ImportPath, p.Dir, out, runErr); err != nil {
+		// The standard tool writes facts before reporting findings. Replay
+		// only plain source diagnostics, not tool or analyzer failures.
+		if cacheDiagnostics && vetDiagnostics.FindSubmatch(out) != nil {
+			if _, err := os.Stat(vcfg.VetxOutput); err == nil {
+				cache.Default().Put(cache.Subkey(id, "diagnostics"), bytes.NewReader(out))
+			}
+		}
+		return err
 	}
 
 	// Save facts.
@@ -1694,6 +1730,8 @@ cachemiss:
 
 	return nil
 }
+
+var vetDiagnostics = lazyregexp.New(`^([^\n]+:[0-9]+:[0-9]+: [^\n]+\n)+$`)
 
 var stdoutMu sync.Mutex // serializes concurrent writes (of e.g. JSON values) to stdout
 
