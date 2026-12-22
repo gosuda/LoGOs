@@ -1,0 +1,256 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m/native
+cp parse.lgo original
+cp ../compat/adjust.lgo ../compat/original
+logos test -count=1 -v .
+stdout '^--- PASS: TestGood '
+stdout '^--- PASS: TestBad '
+# Until ? has source mappings, identify the input and how to run the tests.
+cp empty.cover out.cover
+! logos test -count=1 -coverprofile=out.cover .
+stderr 'parse\.lgo.*coverage.*\?.*without -cover'
+! stderr 'illegal character|expected .*, found'
+! stdout 'coverage:'
+cmp out.cover empty.cover
+! logos test -count=1 -coverpkg=./...,example.com/plain -cover .
+stderr 'parse\.lgo.*coverage.*\?.*without -cover'
+! stderr 'illegal character|expected .*, found'
+! stdout 'coverage:'
+cmp parse.lgo original
+cmp ../compat/adjust.lgo ../compat/original
+
+cd ../group
+cp group.lgo original
+logos test -count=1 -v .
+stdout '^--- PASS: TestGroup '
+cp ../native/empty.cover out.cover
+! logos test -count=1 -coverprofile=out.cover .
+stderr 'group\.lgo:6:[0-9]+: .*coverage.*without -cover'
+! stderr 'illegal character|expected |syntax error|expression in go must be function call|other errors'
+! stdout 'coverage:'
+cmp out.cover ../native/empty.cover
+cmp group.lgo original
+! logos test -count=1 -coverpkg=example.com/m/group -cover .
+stderr 'group\.lgo:6:[0-9]+: .*coverage.*without -cover'
+! stderr 'illegal character|expected |syntax error|expression in go must be function call|other errors'
+! stdout 'coverage:'
+cmp group.lgo original
+
+cd ../stray
+cp stray.lgo original
+! logos test -count=1 -cover .
+stderr 'stray\.lgo:3:14: (illegal character|expected operand|syntax error)'
+! stderr 'coverage requires Go-compatible LoGOs syntax|without -cover'
+! stdout 'coverage:'
+cmp stray.lgo original
+
+cd ../broken
+! logos test -count=1 -cover .
+stderr 'broken\.lgo:3:14: expected operand, found \x27\)\x27'
+! stderr 'coverage requires Go-compatible LoGOs syntax'
+! stdout 'coverage:'
+
+cd ../../plain
+logos test -count=1 -coverprofile=out.cover .
+go run ../check.go out.cover example.com/plain plain.go
+logos tool cover -func=out.cover
+stdout 'plain.go:3:.*Double.*100.0%'
+
+cd ../m/compat
+logos test -count=1 -coverprofile=out.cover .
+go run ../../check.go out.cover example.com/m/compat adjust.lgo
+logos tool cover -func=out.cover
+stdout 'adjust.lgo:5:.*Adjust.*100.0%'
+cmp adjust.lgo original
+
+# Native code can run when only its dependencies are selected.
+cd ../native
+logos test -count=1 -v .
+stdout '^--- PASS: TestGood '
+stdout '^--- PASS: TestBad '
+logos test -count=1 -v -coverpkg=example.com/plain,example.com/m/compat -coverprofile=deps.cover .
+stdout '^--- PASS: TestGood '
+stdout '^--- PASS: TestBad '
+go run ../../check.go deps.cover example.com/plain ../../plain/plain.go example.com/m/compat ../compat/adjust.lgo
+cmp parse.lgo original
+cmp ../compat/adjust.lgo ../compat/original
+
+-- check.go --
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+func main() {
+	profile, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	var want []string
+	for i := 2; i < len(os.Args); i += 2 {
+		pkg, name := os.Args[i], os.Args[i+1]
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			log.Fatal(err)
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok {
+				continue
+			}
+			// Each fixture has one return on the same line as the closing brace.
+			start := fset.Position(fn.Body.List[0].Pos())
+			end := fset.Position(fn.Body.End())
+			want = append(want, fmt.Sprintf("%s/%s:%d.%d,%d.%d 1 1",
+				pkg, filepath.Base(name), start.Line, start.Column, end.Line, end.Column))
+		}
+	}
+	text, terminated := strings.CutSuffix(string(profile), "\n")
+	rows := strings.Split(text, "\n")
+	slices.Sort(rows[1:])
+	slices.Sort(want)
+	if !terminated || rows[0] != "mode: set" || !slices.Equal(rows[1:], want) {
+		log.Fatalf("%s: got %q, want mode: set and %q", os.Args[1], profile, want)
+	}
+}
+-- plain/go.mod --
+module example.com/plain
+
+go 1.27
+-- plain/plain.go --
+package plain
+
+func Double(n int) int { return 2 * n }
+-- plain/plain_test.go --
+package plain
+
+import "testing"
+
+func TestDouble(t *testing.T) {
+	if Double(3) != 6 {
+		t.Fatal("wrong double")
+	}
+}
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/plain v0.0.0
+replace example.com/plain => ../plain
+-- m/group/group.lgo --
+package group
+
+import "context"
+
+func Run(ctx context.Context, work func()) error {
+	go group (ctx) {
+		go { work() }
+	}
+	return nil
+}
+-- m/group/group_test.lgo --
+package group
+
+import "testing"
+
+func TestGroup(t *testing.T) {
+	done := false
+	if err := Run(t.Context(), func() { done = true }); err != nil {
+		t.Fatal(err)
+	}
+	if !done {
+		t.Fatal("group returned before work completed")
+	}
+}
+-- m/stray/stray.lgo --
+package stray
+
+var broken = ? )
+-- m/stray/stray_test.lgo --
+package stray
+
+import "testing"
+
+func TestStray(t *testing.T) {
+	t.Fatal("malformed source compiled")
+}
+-- m/broken/broken.lgo --
+package broken
+const punctuation = "?"
+var broken = )
+-- m/broken/broken_test.lgo --
+package broken
+
+import "testing"
+
+func TestBroken(t *testing.T) {
+	t.Fatal("malformed source compiled")
+}
+-- m/compat/adjust.lgo --
+package compat
+
+import "example.com/plain"
+
+func Adjust(n int) int { return plain.Double(n) }
+-- m/compat/adjust_test.lgo --
+package compat
+
+import "testing"
+
+func TestAdjust(t *testing.T) {
+	if Adjust(4) != 8 {
+		t.Fatal("wrong adjustment")
+	}
+}
+-- m/native/empty.cover --
+mode: set
+-- m/native/parse.lgo --
+package native
+
+import (
+	"strconv"
+
+	"example.com/m/compat"
+)
+
+func Parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return compat.Adjust(n), nil
+}
+-- m/native/parse_test.lgo --
+package native
+
+import (
+	"errors"
+	"strconv"
+	"testing"
+)
+
+func TestGood(t *testing.T) {
+	n, err := Parse("21")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 42 {
+		t.Fatalf("got %d, want 42", n)
+	}
+}
+
+func TestBad(t *testing.T) {
+	if _, err := Parse("bad"); !errors.Is(err, strconv.ErrSyntax) {
+		t.Fatalf("got %v, want syntax error", err)
+	}
+}
