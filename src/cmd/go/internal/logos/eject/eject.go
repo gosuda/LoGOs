@@ -984,11 +984,23 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
 	plan.privateRoot = filepath.Dir(staging)
+	abs, err = physicalPath(abs)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	// Resolve only the copy roots. Package emission keeps the loader's module paths.
+	copyModule := func(src, dst string) bool {
+		root, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			base.Fatalf("logos eject: %v", err)
+		}
+		return copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, out))
+	}
 	emitOne := emitPackageGoFiles
 	if isEjectVariant() {
 		emitOne = emitPackageGoFilesVariant
 	}
-	usedRT := copyModuleTree(plan.main.dir, out, plan.ejectSkipDirs(plan.main.dir, abs, out))
+	usedRT := copyModule(plan.main.dir, out)
 	for _, p := range plan.main.pkgs {
 		if emitOne(p, plan, staging, out, plan.main.dir) {
 			usedRT = true
@@ -998,7 +1010,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	for _, m := range plan.deps {
 		dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 		ejected[m.path] = dst
-		if copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out)) {
+		if copyModule(m.dir, dst) {
 			usedRT = true
 		}
 		for _, p := range m.pkgs {
@@ -1648,7 +1660,16 @@ func emitLoweredGoFiles(p *load.Package, plan *ejectPlan, dest emitDest, onMissi
 	if !ejectOwnsLogos(p) {
 		return false
 	}
+	// Resolve symlinks on both sides so a package reached through a
+	// symlinked module root (or a symlinked package dir) still maps
+	// inside the module; fall back to the lexical rel when either
+	// side cannot be resolved.
 	rel, err := filepath.Rel(dest.modRoot, p.Dir)
+	if modPhysical, modErr := physicalPath(dest.modRoot); modErr == nil {
+		if pkgPhysical, pkgErr := physicalPath(p.Dir); pkgErr == nil {
+			rel, err = filepath.Rel(modPhysical, pkgPhysical)
+		}
+	}
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		base.Fatalf("logos eject: package %s outside module", p.ImportPath)
 	}

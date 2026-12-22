@@ -277,7 +277,11 @@ func ownedOutputRoots(plan *ejectPlan, owner *load.Package, out, abs string, eje
 	}
 	dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 	ejected[m.path] = dst
-	usesRT = copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out))
+	root, err := filepath.EvalSymlinks(m.dir)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	usesRT = copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, out))
 	plan.deps = append(plan.deps, m)
 	slices.SortFunc(plan.deps, func(a, b *ejectModule) int { return strings.Compare(a.path, b.path) })
 	return dst, m.dir, usesRT

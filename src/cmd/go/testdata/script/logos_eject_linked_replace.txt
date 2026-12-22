@@ -1,0 +1,186 @@
+[!symlink] skip 'requires directory symlinks'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=off
+
+cd checkout
+symlink linked -> real
+symlink missing -> absent
+symlink real/cycle -> .
+symlink real/external -> ../outside
+cd app
+! logos eject -o $WORK/broken
+stderr 'missing.*(does not exist|no such file|cannot find)'
+! exists $WORK/broken/go.mod
+
+go mod edit -replace=example.com/dep=../real
+logos eject -o $WORK/plain
+env dep=_logos_deps/example.com/dep@v1.0.0
+exists $WORK/plain/$dep/go.mod $WORK/plain/$dep/value.go $WORK/plain/$dep/extra.go
+cmp ../real/message.txt $WORK/plain/$dep/message.txt
+! exists $WORK/plain/$dep/cycle
+! exists $WORK/plain/$dep/external
+
+# The package loader supplies Module.Dir to the dependency copy. Select
+# the output using the physical path, not the replacement's spelling.
+go mod edit -replace=example.com/dep=../linked
+logos list -f '{{.Module.Dir}}' example.com/dep
+stdout '[/\\]linked$'
+logos eject -o ../real/export
+mv ../real/export $WORK/moved
+# A main module reached through a link exports the same tree as the
+# real directory: same file list, same go.mod, and it builds.
+symlink ../applink -> app
+logos eject -o $WORK/fromreal
+cd ../applink
+logos eject -o $WORK/fromlink
+cd $WORK/fromlink
+go run $GOPATH/src/inventory.go $WORK/fromreal
+cp stdout $WORK/fromreal.files
+go run $GOPATH/src/inventory.go .
+cmp stdout $WORK/fromreal.files
+cmp go.mod $WORK/fromreal/go.mod
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+cd $WORK/checkout/app
+cd ../..
+rm checkout
+cd $WORK/moved
+go run $GOPATH/src/inventory.go $WORK/plain
+cp stdout $WORK/plain.files
+go run $GOPATH/src/inventory.go .
+cmp stdout $WORK/plain.files
+cmp $dep/message.txt $WORK/plain/$dep/message.txt
+! exists $dep/export
+! exists $dep/cycle
+! exists $dep/external
+exec env -u GOROOT $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run -tags=extra .
+stdout '^tagged: embedded data$'
+# Owned helper alias in a linked dependency package that the
+# export does not seed: the alias alone cannot build without the copy.
+symlink $WORK/ownedcase/linkedowned -> realowned
+cd $WORK/ownedcase/app
+logos list -f '{{.Module.Dir}}' example.com/owneddep/foreign
+stdout '[/\\]linkedowned$'
+logos run .
+stdout '^V 2 two$'
+cp stdout $WORK/ownednative.txt
+logos eject -o $WORK/ownedout
+cd $WORK/ownedout
+exists _logos_deps/example.com/owneddep@v1.0.0/foreign/foreign.go
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/ownednative.txt
+
+-- inventory.go --
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+)
+
+func main() {
+	err := fs.WalkDir(os.DirFS(os.Args[1]), ".", func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			fmt.Println(path)
+		}
+		return err
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+-- checkout/app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/dep v1.0.0
+replace example.com/dep => ../missing
+-- checkout/app/main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/dep"
+)
+
+func main() { fmt.Print(dep.Value()) }
+-- checkout/real/go.mod --
+module example.com/dep
+
+go 1.27
+-- checkout/real/value.lgo --
+package dep
+
+func Value() string { return prefix + message }
+-- checkout/real/embed.lgo --
+package dep
+
+import _ "embed"
+
+//go:embed message.txt
+var message string
+
+var prefix string
+-- checkout/real/extra.lgo --
+//go:build extra
+
+package dep
+
+func init() { prefix = "tagged: " }
+-- checkout/real/message.txt --
+embedded data
+-- checkout/outside/secret.txt --
+not part of the module
+-- ownedcase/app/go.mod --
+module example.com/ownedapp
+
+go 1.27
+
+require example.com/owneddep v1.0.0
+replace example.com/owneddep => ../linkedowned
+-- ownedcase/app/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+
+	"example.com/owneddep/foreign"
+)
+
+type holder struct {
+	V foreign.Values
+}
+
+func main() {
+	h := holder{V: foreign.Make()}
+	const for _, f := range comptime.Fields[holder]() {
+		var x comptime.Elem[f.Type]
+		x = h.[f][1]
+		fmt.Println(f.Name, x.A, x.B)
+	}
+}
+-- ownedcase/realowned/go.mod --
+module example.com/owneddep
+
+go 1.27
+-- ownedcase/realowned/foreign/foreign.go --
+package foreign
+
+type hidden struct {
+	A int
+	B string
+	c bool
+}
+
+type Values [2]hidden
+
+func Make() Values {
+	return Values{{A: 1, B: "one", c: true}, {A: 2, B: "two"}}
+}
