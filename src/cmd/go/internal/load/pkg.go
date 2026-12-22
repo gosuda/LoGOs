@@ -3030,7 +3030,7 @@ func PackagesAndErrors(ld *modload.Loader, ctx context.Context, opts PackageOpts
 			if fi, err := fsys.Stat(p); err == nil && !fi.IsDir() {
 				pkgs := []*Package{GoFilesPackage(ld, ctx, opts, patterns)}
 				setPGOProfilePath(pkgs)
-				checkLogosLoaded(ctx, ld, PackageList(pkgs))
+				checkLogosLoaded(ctx, ld, pkgs)
 				return pkgs
 			}
 		}
@@ -3117,7 +3117,7 @@ func PackagesAndErrors(ld *modload.Loader, ctx context.Context, opts PackageOpts
 
 	setPGOProfilePath(pkgs)
 
-	checkLogosLoaded(ctx, ld, PackageList(pkgs))
+	checkLogosLoaded(ctx, ld, pkgs)
 
 	return pkgs
 }

@@ -5,12 +5,16 @@
 package lsp
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"internal/logosfile"
+	"internal/syslist"
 	"net/url"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 )
 
 func uriPath(uri string) (string, error) {
@@ -56,10 +60,38 @@ func pathURI(path string) string {
 	return (&url.URL{Scheme: "file", Path: p}).String()
 }
 
+// Keep overlays in the source package for gopls, but give them a private
+// namespace for this session. apply also checks disk and open documents.
+var virtualPrefix = sync.OnceValue(func() string { return "logos_" + rand.Text() + "_" })
+
 func virtualPath(src string) string {
 	src = canonicalPath(src)
 	base := filepath.Base(src)
-	return filepath.Join(filepath.Dir(src), strings.TrimSuffix(base, filepath.Ext(base))+".go")
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+
+	// Mirror go/build's goodOSArchFile: only a known GOOS and/or GOARCH
+	// after the first "_" constrains the file, and a trailing "_test"
+	// token (on the part before the first ".") does not participate.
+	// A name with no "_" such as "linux" is therefore unrestricted.
+	platform := ""
+	name, _, _ := strings.Cut(stem, ".")
+	if i := strings.Index(name, "_"); i >= 0 {
+		parts := strings.Split(name[i:], "_")
+		if parts[len(parts)-1] == "test" {
+			parts = parts[:len(parts)-1]
+		}
+		if n := len(parts); n >= 2 && syslist.KnownOS[parts[n-2]] && syslist.KnownArch[parts[n-1]] {
+			platform = "_" + parts[n-2] + "_" + parts[n-1]
+		} else if n >= 1 && (syslist.KnownOS[parts[n-1]] || syslist.KnownArch[parts[n-1]]) {
+			platform = "_" + parts[n-1]
+		}
+	}
+
+	suffix := platform + ".go"
+	if strings.HasSuffix(stem, "_test") {
+		suffix = platform + "_test.go"
+	}
+	return filepath.Join(filepath.Dir(src), fmt.Sprintf("%s%x%s", virtualPrefix(), sha256.Sum256([]byte(base)), suffix))
 }
 
 func isLogosPath(path string) bool {
