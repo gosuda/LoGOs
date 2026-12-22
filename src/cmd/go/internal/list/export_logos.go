@@ -103,6 +103,24 @@ func logosExportError(p *load.Package, err error) {
 	p.Export, p.BuildID = "", ""
 }
 
+func logosPropagateIncomplete(pkgs []*load.Package) {
+	for _, p := range load.PackageList(pkgs) {
+		if p.Error != nil {
+			p.Incomplete = true
+			continue
+		}
+		if p.Incomplete {
+			continue
+		}
+		for _, dep := range p.Internal.Imports {
+			if dep.Incomplete || dep.Error != nil {
+				p.Incomplete = true
+				break
+			}
+		}
+	}
+}
+
 func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Package) {
 	if logosStage == "" || !*listExport {
 		return

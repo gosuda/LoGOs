@@ -129,6 +129,31 @@ func prepareFunc(fn *ir.Func) {
 	base.Ctxt.DwTextCount++
 }
 
+// sortCompileQueue orders compilequeue so that popping from the end
+// yields the functions with the most IR nodes first.
+func sortCompileQueue() {
+	slices.SortFunc(compilequeue, func(a, b *ir.Func) int {
+		return cmp.Compare(a.NumPreWalkNodes, b.NumPreWalkNodes)
+	})
+}
+
+// orderCompileQueue orders compilequeue for compilation.
+// It uses measured IR work only under -d=compilequeuework=1,
+// and body length otherwise.
+func orderCompileQueue() {
+	if base.Debug.CompileQueueWork == 1 {
+		sortCompileQueue()
+		return
+	}
+
+	// Compile the longest functions first,
+	// since they're most likely to be the slowest.
+	// This helps avoid stragglers.
+	// Since we remove from the end of the slice queue,
+	// that means shortest to longest.
+	slices.SortFunc(compilequeue, func(a, b *ir.Func) int { return cmp.Compare(len(a.Body), len(b.Body)) })
+}
+
 // compileFunctions compiles all functions in compilequeue.
 // It fans out nBackendWorkers to do the work
 // and waits for them to complete.
@@ -142,14 +167,7 @@ func compileFunctions(profile *pgoir.Profile) {
 		}
 		copy(compilequeue, tmp)
 	} else {
-		// Compile the longest functions first,
-		// since they're most likely to be the slowest.
-		// This helps avoid stragglers.
-		// Since we remove from the end of the slice queue,
-		// that means shortest to longest.
-		slices.SortFunc(compilequeue, func(a, b *ir.Func) int {
-			return cmp.Compare(len(a.Body), len(b.Body))
-		})
+		orderCompileQueue()
 	}
 
 	var mu sync.Mutex

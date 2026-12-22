@@ -38,11 +38,12 @@ type unit struct {
 }
 
 type store struct {
-	mu        sync.Mutex
-	docs      map[string]*document
-	oversized map[string]*document
-	units     map[string]*unit
-	flights   map[string]chan struct{}
+	mu               sync.Mutex
+	docs             map[string]*document
+	oversized        map[string]*document
+	units            map[string]*unit
+	flights          map[string]chan struct{}
+	lastPublishedGen int
 }
 
 func (s *store) init() {
@@ -80,6 +81,11 @@ func (s *store) putLocked(path string, doc *document) {
 }
 
 func (s *store) change(path string, version int, changes []contentChange) bool {
+	_, _, ok := s.changeText(path, version, changes)
+	return ok
+}
+
+func (s *store) changeText(path string, version int, changes []contentChange) (*text, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc := s.docs[path]
@@ -87,18 +93,18 @@ func (s *store) change(path string, version int, changes []contentChange) bool {
 		doc = s.oversized[path]
 	}
 	if doc == nil || version <= doc.version {
-		return false
+		return nil, false, false
 	}
-	next, ok := applyChanges(doc.text, changes)
+	next, ok, bare := applyChangesBareCR(doc.text, changes)
 	if !ok {
-		return false
+		return nil, false, false
 	}
 	if next == nil && !isGoPath(path) {
-		return false
+		return nil, false, false
 	}
 	doc.text, doc.version = next, version
 	s.putLocked(path, doc)
-	return true
+	return next, bare, true
 }
 
 func (s *store) forget(path string) bool {
@@ -109,29 +115,55 @@ func (s *store) forget(path string) bool {
 		s.mu.Unlock()
 		return false
 	}
+	text := doc.text
+	s.mu.Unlock()
+
+	saved := isLogosPath(path) && diskEqual(path, text.data)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur := s.docs[path]
+	if cur == nil {
+		return false
+	}
+	current := cur == doc && cur.text == text
 	delete(s.docs, path)
-	s.touchLocked(path)
 	dir := filepath.Dir(path)
-	s.dropUnitLocked(dir)
-	retireTests := false
-	if u := s.units[dir]; u != nil && isLogosTest(path) {
-		retireTests = true
-		for other := range s.docs {
-			if isLogosTest(other) && filepath.Dir(other) == dir {
-				retireTests = false
-				break
-			}
-		}
-		if retireTests {
-			for src := range u.paths {
-				if isLogosTest(src) {
-					delete(u.paths, src)
+	retired := s.retireTestsLocked(path)
+	if current && saved && !retired {
+		for _, u := range s.units {
+			if u.dir == dir || u.dirs[dir] {
+				u.gen++
+				s.lastPublishedGen = max(s.lastPublishedGen, u.gen)
+				if u.dirty {
+					u.hints, u.hintsOK = nil, false
+					u.diags, u.diagVersions = nil, nil
+				} else {
+					delete(u.diagVersions, path)
 				}
 			}
 		}
+		s.dropUnitLocked(dir)
+		return false
 	}
-	s.mu.Unlock()
-	return retireTests || isLogosPath(path) && !diskEqual(path, doc.text.data)
+	s.touchLocked(path)
+	s.dropUnitLocked(dir)
+	return retired || isLogosPath(path)
+}
+
+func (s *store) retireTestsLocked(path string) bool {
+	dir := filepath.Dir(path)
+	u := s.units[dir]
+	if u == nil || !isLogosTest(path) {
+		return false
+	}
+	for other := range s.docs {
+		if isLogosTest(other) && filepath.Dir(other) == dir {
+			return false
+		}
+	}
+	maps.DeleteFunc(u.paths, func(src string, _ bool) bool { return isLogosTest(src) })
+	return true
 }
 
 func diskEqual(path string, data []byte) bool {
@@ -148,7 +180,8 @@ func (s *store) touchLocked(path string) {
 		if u.dir == dir || u.dirs[dir] {
 			u.dirty = true
 			u.gen++
-			u.hintsOK = false
+			u.hints, u.hintsOK = nil, false
+			u.diags, u.diagVersions = nil, nil
 		}
 	}
 }
@@ -211,6 +244,8 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
+		u.hints, u.hintsOK = nil, false
+		u.diags, u.diagVersions = nil, nil
 		buffers := make(map[string][]byte, len(p.st.docs))
 		versions := make(map[string]int, len(p.st.docs))
 		for path, doc := range p.st.docs {
@@ -219,8 +254,8 @@ func (p *Proxy) ensure(ctx context.Context) {
 		}
 		p.st.mu.Unlock()
 
-		low, diags, err := p.compile(ctx, dir, buffers)
-		if p.apply(u, low, diags, versions) {
+		result, err := p.compile(ctx, dir, buffers)
+		if p.apply(u, result, versions) {
 			p.recordLowering(dir, err)
 			p.syncGopls()
 			p.publishAll()
@@ -254,20 +289,42 @@ func (p *Proxy) recordLowering(dir string, lerr error) {
 	}
 }
 
-func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, []Diagnostic, error) {
+type compileResult struct {
+	low     *Lowering
+	back    map[string]string
+	diags   []Diagnostic
+	hints   json.RawMessage
+	hintsOK bool
+}
+
+func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (compileResult, error) {
+	if tc, ok := p.opts.Compiler.(*toolchain); ok {
+		run, err := tc.load(ctx, dir, buffers)
+		if err != nil {
+			p.logf("lowering %s: %v", dir, err)
+			return compileResult{}, err
+		}
+		dir = filepath.Clean(dir)
+		report, err := run.hints(dir)
+		if err != nil {
+			p.logf("hints for %s: %v", dir, err)
+		}
+		return compileResult{low: run.lowering(buffers), back: run.back, diags: run.diags[dir], hints: report, hintsOK: err == nil}, nil
+	}
 	low, err := p.opts.Compiler.Lower(ctx, dir, buffers)
 	if err != nil {
 		p.logf("lowering %s: %v", dir, err)
-		return nil, nil, err
+		return compileResult{}, err
 	}
 	diags, err := p.opts.Compiler.Diagnose(ctx, dir, buffers)
 	if err != nil {
 		p.logf("diagnosing %s: %v", dir, err)
 	}
-	return low, diags, nil
+	return compileResult{low: low, diags: diags}, nil
 }
 
-func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[string]int) bool {
+func (p *Proxy) apply(u *unit, result compileResult, versions map[string]int) bool {
+	low := result.low
 	fresh := make(map[string]*lowered)
 	if low != nil {
 		for _, f := range low.Files {
@@ -284,6 +341,9 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 			fresh[f.Path] = &lowered{src: f.Path, virt: virt, pm: pm}
 		}
 	}
+	if len(result.hints) != 0 {
+		result.hints = includeCopiedTryOperands(result.hints, u.dir, result.back, fresh)
+	}
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
 	if p.st.units[u.dir] != u || u.dirty {
@@ -297,10 +357,11 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	for _, d := range low.Dirs {
 		u.dirs[d] = true
 	}
-	u.diags = diags
+	u.diags = result.diags
 	u.diagVersions = versions
-	u.hintsOK = false
-	u.gen++
+	u.hints, u.hintsOK = result.hints, result.hintsOK
+	p.st.lastPublishedGen = max(p.st.lastPublishedGen, u.gen) + 1
+	u.gen = p.st.lastPublishedGen
 	u.paths = make(map[string]bool, len(low.Files)+len(low.Missing))
 	p.mu.Lock()
 	defer p.mu.Unlock()

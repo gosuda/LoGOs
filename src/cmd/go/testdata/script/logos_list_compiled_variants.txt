@@ -66,6 +66,8 @@ cd sdk
 logos list -test -compiled -export -json=ImportPath,LogosFiles .
 stdout '"ImportPath": "example.com/sdk \[example.com/sdk.test\]"'
 stdout 'InternalAnswer'
+logos list -test -compiled -json=ImportPath,LogosFiles .
+stdout 'InternalAnswer'
 cd ..
 cd hinttest/app
 logos list -test -export -compiled -json=ImportPath,LogosHints .

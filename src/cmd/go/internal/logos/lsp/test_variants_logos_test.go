@@ -43,7 +43,7 @@ func TestOpenLogosTestVariants(t *testing.T) {
 			f := newFixture(t, files, fixtureOptions{
 				Script: func(root string) fakeScript {
 					return fakeScript{
-						DefinitionURI:  pathURI(filepath.Join(root, "dep", "dep.go")),
+						DefinitionURI:  pathURI(virtualPath(filepath.Join(root, "dep", "dep.lgo"))),
 						DefinitionName: "Value",
 					}
 				},

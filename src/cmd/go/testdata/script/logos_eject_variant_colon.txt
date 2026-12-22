@@ -1,0 +1,53 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+[!GOOS:linux] skip 'colon path and linux/windows fixture only apply on linux'
+
+mkdir $WORK/demo:exports
+cd demo
+logos eject -o $WORK/demo:exports/out
+exists $WORK/demo:exports/out/main.go
+exists $WORK/demo:exports/out/value_linux.go
+exists $WORK/demo:exports/out/value_windows.go
+exists $WORK/demo:exports/out/data.txt
+cd $WORK/demo:exports/out
+go run .
+stdout '^linux:payload$'
+
+-- demo/go.mod --
+module example.com/colon
+
+go 1.27
+
+-- demo/main.lgo --
+package main
+
+import (
+	"fmt"
+	"strings"
+
+	_ "embed"
+)
+
+//go:embed data.txt
+var data string
+
+func main() {
+	fmt.Println(Platform() + ":" + strings.TrimSpace(data))
+}
+
+-- demo/value_linux.lgo --
+package main
+
+func Platform() string {
+	return "linux"
+}
+
+-- demo/value_windows.lgo --
+package main
+
+func Platform() string {
+	return "windows"
+}
+
+-- demo/data.txt --
+payload

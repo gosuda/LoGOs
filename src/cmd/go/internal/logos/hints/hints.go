@@ -89,8 +89,9 @@ type request struct {
 	TextDocument struct {
 		URI string `json:"uri"`
 	} `json:"textDocument"`
-	Range    Range    `json:"range"`
-	Position Position `json:"position"`
+	Range          Range    `json:"range"`
+	Position       Position `json:"position"`
+	PlaintextHover bool     `json:"logosPlaintextHover"`
 }
 
 func Serve(method string, params, report json.RawMessage) (json.RawMessage, error) {
@@ -120,7 +121,7 @@ func serveHover(params, report json.RawMessage) (json.RawMessage, error) {
 	if err != nil {
 		return nil, err
 	}
-	h := HoverAt(r, name, req.Position)
+	h := hoverAt(r, name, req.Position, req.PlaintextHover)
 	if h == nil {
 		return nil, nil
 	}

@@ -44,6 +44,7 @@ type compiledFile struct {
 type listRun struct {
 	key   string
 	pkgs  []compiledPkg
+	back  map[string]string
 	diags map[string][]Diagnostic
 }
 
@@ -152,6 +153,21 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if last != nil && last.key == key {
 		return last, nil
 	}
+	last, err := t.load(ctx, dir, buffers)
+	if err != nil {
+		return nil, err
+	}
+	last.key = key
+	last.back = nil
+	t.mu.Lock()
+	if t.generation == generation {
+		t.last = last
+	}
+	t.mu.Unlock()
+	return last, nil
+}
+
+func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]byte) (run *listRun, err error) {
 	ov, err := newOverlay(buffers)
 	if err != nil {
 		return nil, err
@@ -184,16 +200,11 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if len(pkgs) == 0 {
 		return nil, fmt.Errorf("logos list printed no package: %s", bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
 	}
-	last = &listRun{
-		key:   key,
+	last := &listRun{
 		pkgs:  pkgs,
+		back:  ov.back,
 		diags: parseCompiledDiags(stderr, ov, pkgs),
 	}
-	t.mu.Lock()
-	if t.generation == generation {
-		t.last = last
-	}
-	t.mu.Unlock()
 	return last, nil
 }
 
@@ -237,6 +248,10 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 	if err != nil {
 		return nil, err
 	}
+	return last.lowering(buffers), nil
+}
+
+func (last *listRun) lowering(buffers map[string][]byte) *Lowering {
 	low := &Lowering{}
 	dirs := make(map[string]bool)
 	mapped := make(map[string]bool)
@@ -280,7 +295,7 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 		}
 	}
 	slices.Sort(low.Missing)
-	return low, nil
+	return low
 }
 
 func compiledLoweredFile(path string, f compiledFile, buffers map[string][]byte) (LoweredFile, error) {
@@ -318,6 +333,10 @@ func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]
 	if err != nil {
 		return nil, err
 	}
+	return last.hints(dir)
+}
+
+func (last *listRun) hints(dir string) (json.RawMessage, error) {
 	dir = filepath.Clean(dir)
 	var merged hints.Report
 	var owner string
