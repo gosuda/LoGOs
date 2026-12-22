@@ -23,38 +23,46 @@ stderr 'deferred promoted generic method Show has an inferred type argument'
 ! logos build --json-diagnostics .
 stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
 stderr '"file":"[^"]*main\.lgo"'
+stderr '"start_line":7,"start_col":11,"end_line":7,"end_col":17'
+stderr '"byte_len":6'
 stderr '"message":"deferred promoted generic method Show has an inferred type argument'
 cd ..
 
 cd rshadowparam
-! logos run .
-stderr 'deferred promoted generic method M has an inferred type argument'
-! logos build --json-diagnostics .
-stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
-cd ..
+logos run .
+stdout '^m 1$'
+logos eject -o out
+cd out
+go run .
+stdout '^m 1$'
+cd ../..
 
 cd rshadowpkg
-! logos run .
-stderr 'deferred promoted generic method M has an inferred type argument'
-! logos build --json-diagnostics .
-stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
-cd ..
+logos run .
+stdout '^m 1$'
+logos eject -o out
+cd out
+go run .
+stdout '^m 1$'
+cd ../..
 
 cd rshadowtp
-! logos run .
-stderr 'deferred promoted generic method M has an inferred type argument'
-! logos build --json-diagnostics .
-stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
-stderr '"start_line":19,"start_col":12,"end_line":19,"end_col":15'
-stderr '"byte_len":3'
-cd ..
+logos run .
+stdout '^m 1$'
+logos eject -o out
+cd out
+go run .
+stdout '^m 1$'
+cd ../..
 
 cd rshadowalias
-! logos run .
-stderr 'deferred promoted generic method M has an inferred type argument'
-! logos build --json-diagnostics .
-stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
-cd ..
+logos run .
+stdout '^m 1s$'
+logos eject -o out
+cd out
+go run .
+stdout '^m 1s$'
+cd ../..
 
 cd rifaceptr
 ! logos run .
@@ -68,15 +76,13 @@ stderr '"message":"deferred promoted interface method IM through an embedded poi
 cd ..
 
 cd rwf
-! logos run .
-stderr 'deferred promoted generic method GenM has an inferred type argument'
-! logos build --json-diagnostics .
-stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
-stderr '"file":"[^"]*main\.lgo"'
-stderr '"start_line":19,"start_col":11,"end_line":19,"end_col":17'
-stderr '"byte_len":6'
-stderr '"message":"deferred promoted generic method GenM has an inferred type argument'
-cd ..
+logos run .
+stdout '^genm:1:\{\}$'
+logos eject -o out
+cd out
+go run .
+stdout '^genm:1:\{\}$'
+cd ../..
 
 cd variants
 logos run .
@@ -128,6 +134,7 @@ call 1 old
 swap
 recovered
 [pair move:1]
+gen 1 {}
 -- variants/main.lgo --
 package main
 
@@ -203,6 +210,7 @@ import (
 	"fmt"
 	"io"
 
+	"example.com/dep/hidden"
 	"example.com/dep/lib"
 )
 
@@ -248,6 +256,20 @@ func private(h *lib.Holder) error {
 	return io.EOF
 }
 
+type V3 int
+
+func (v V3) GenM[T any](x T) error { fmt.Println("gen", v, x); return nil }
+
+type H3 struct{ *V3 }
+
+func inferred[T any](h H3) error {
+	const if comptime.IsStruct[T]() {
+		errdefer h.GenM(hidden.New())?
+		*h.V3 = 9
+	}
+	return io.EOF
+}
+
 //logos:allow(slop::discarded_error)
 func ordered() {
 	_ = atRegistration[struct{}](&H2{1}, &Mid{E(1)}, lib.NewHolder())
@@ -257,6 +279,8 @@ func ordered() {
 	_ = optional(&Mid{})
 	_ = private(lib.NewHolder())
 	fmt.Println(lib.Log)
+	one := V3(1)
+	_ = inferred[struct{}](H3{&one})
 }
 -- variants/refused.txt --
 package main
@@ -276,22 +300,16 @@ import (
 	"example.com/dep/hidden"
 )
 
-type V struct{}
-
-func (V) GenM[T any](v T) error { return nil }
-
-type H struct{ *V }
-
-func live[T any](h Outer, v H) error {
+func live[T any](h Outer, v hidden.Outer) error {
 	const if comptime.IsStruct[T]() {
 		defer h.IM("checked")?
-		errdefer v.GenM(hidden.New())?
+		errdefer v.Show(hidden.New())?
 	}
 	return nil
 }
 
 //logos:allow(slop::discarded_error)
-func init() { _ = live[struct{}](Outer{&Mid{E(1)}}, H{&V{}}) }
+func init() { _ = live[struct{}](Outer{&Mid{E(1)}}, hidden.NewOuter()) }
 
 -- m/want.txt --
 ok nil-holder-errdefer-args-before-nil-check holder,pair,recovered
@@ -1211,6 +1229,14 @@ type token struct{}
 
 func New() token { return token{} }
 
+type inner struct{}
+
+func (inner) Show[T any](v T) error { return nil }
+
+type Outer struct{ inner }
+
+func NewOuter() Outer { return Outer{} }
+
 -- rsecret/go.mod --
 module example.com/rsecret
 
@@ -1249,12 +1275,16 @@ replace example.com/dep v0.0.0 => ../dep
 -- rshadowparam/main.lgo --
 package main
 
-import "example.com/dep/lib"
+import (
+	"fmt"
+
+	"example.com/dep/lib"
+)
 
 type shV struct{}
 
 func (shV) M[T any](v T) error {
-	lib.Ev("m")
+	fmt.Println("m", v)
 	return nil
 }
 
@@ -1283,12 +1313,16 @@ replace example.com/dep v0.0.0 => ../dep
 -- rshadowpkg/main.lgo --
 package main
 
-import "example.com/dep/lib"
+import (
+	"fmt"
+
+	"example.com/dep/lib"
+)
 
 type shV struct{}
 
 func (shV) M[T any](v T) error {
-	lib.Ev("m")
+	fmt.Println("m", v)
 	return nil
 }
 
@@ -1323,12 +1357,16 @@ replace example.com/dep v0.0.0 => ../dep
 -- rshadowtp/main.lgo --
 package main
 
-import "example.com/dep/lib"
+import (
+	"fmt"
+
+	"example.com/dep/lib"
+)
 
 type shV struct{}
 
 func (shV) M[A any](v A) error {
-	lib.Ev("m")
+	fmt.Println("m", v)
 	return nil
 }
 
@@ -1362,6 +1400,7 @@ replace example.com/dep v0.0.0 => ../dep
 package main
 
 import (
+	"fmt"
 	tm "time"
 
 	"example.com/dep/lib"
@@ -1370,7 +1409,7 @@ import (
 type shV struct{}
 
 func (shV) M[T any](v T) error {
-	lib.Ev("m")
+	fmt.Println("m", v)
 	return nil
 }
 
@@ -1436,6 +1475,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 
 	"example.com/dep/hidden"
 )
@@ -1444,13 +1484,17 @@ var errFail = errors.New("fail")
 
 type V struct{ N int }
 
-func (V) GenM[T any](v T) error { return nil }
+func (x V) GenM[T any](v T) error {
+	fmt.Printf("genm:%d:%v\n", x.N, v)
+	return nil
+}
 
 type HPtr struct{ *V }
 
 func bad() (err error) {
 	h := HPtr{&V{1}}
 	errdefer h.GenM(hidden.New())?
+	h.V.N = 2
 	return errFail
 }
 

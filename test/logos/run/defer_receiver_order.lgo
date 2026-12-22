@@ -122,6 +122,60 @@ func neighborPromoted() (err error) {
 	return errPrimary
 }
 
+type pv struct{ N int }
+
+func (pv pv) GenM[T any](v T) error {
+	note(fmt.Sprintf("genm:%d:%v", pv.N, v))
+	return nil
+}
+
+func (pv) Pair[A, B any](v B) error {
+	note(fmt.Sprintf("pair:%v", v))
+	return nil
+}
+
+type ptrHolder struct{ *pv }
+
+type valHolder struct{ pv }
+
+type midH struct{ valHolder }
+
+func promotedPtrHidden() (err error) {
+	b := &pv{N: 1}
+	h := ptrHolder{b}
+	errdefer h.GenM(7)?
+	h.pv = &pv{N: 2}
+	b.N = 99
+	note("body")
+	return errPrimary
+}
+
+func promotedTypeParam() (err error) {
+	type T = any
+	var x T = 7
+	h := valHolder{pv: pv{N: 1}}
+	errdefer h.GenM(x)?
+	h.pv.N = 99
+	note("body")
+	return errPrimary
+}
+
+func promotedShadowAlias(tm int) (err error) {
+	h := valHolder{pv: pv{N: 1}}
+	errdefer h.GenM(argI())?
+	h.pv.N = tm
+	note("body")
+	return errPrimary
+}
+
+func promotedPartial() (err error) {
+	h := midH{valHolder: valHolder{pv: pv{N: 1}}}
+	errdefer h.Pair[int](7)?
+	h.pv.N = 99
+	note("body")
+	return errPrimary
+}
+
 func optErrdefer() (err error) {
 	var ov *V? = &V{}
 	errdefer ov?.M(argI())?
@@ -189,7 +243,7 @@ type outerA struct {
 
 func mkOuter() outerA {
 	note("recv")
-	return outerA{innerA: &innerA{}}
+	return outerA{}
 }
 
 func embeddedPanicOrder() {
@@ -205,6 +259,56 @@ func embeddedPanicOrder() {
 	note("unreachable")
 }
 
+func mkOuterNilIface() outerA {
+	note("recv")
+	return outerA{innerA: &innerA{}}
+}
+
+func embeddedNilIfaceOrder() {
+	var rec any
+	defer func() {
+		if rec != nil {
+			note("panic:" + fmt.Sprint(rec))
+		}
+	}()
+	defer rt.RecoverInto(&rec)
+	//logos:allow(slop::discarded_error)
+	scope defer mkOuterNilIface().M(argI())
+	note("unreachable")
+}
+
+type aliasKey struct{ n int }
+
+type aliasKeyA = aliasKey
+
+type aliasKeys = []aliasKey
+
+type aliasOther struct{ n int }
+
+type aliasBox[T any] struct{ v T }
+
+func boxedByKey() map[aliasKey]aliasBox[int] {
+	return map[aliasKey]aliasBox[int]{{1}: {2}}
+}
+
+func keysByOther() map[aliasOther]aliasKeys {
+	return map[aliasOther]aliasKeys{{3}: {{4}}}
+}
+
+func aliasKeepsInstance(aliasKey int) (err error) {
+	var oh *holder? = &holder{box: &box{tag: "opt"}}
+	errdefer oh?.Show(boxedByKey())?
+	note("body")
+	return errPrimary
+}
+
+func aliasSearchEnds(aliasKey int, aliasOther int) (err error) {
+	var oh *holder? = &holder{box: &box{tag: "opt"}}
+	errdefer oh?.Show(keysByOther())?
+	note("body")
+	return errPrimary
+}
+
 func main() {
 	ctx := context.Background()
 
@@ -212,6 +316,26 @@ func main() {
 	err := neighborPromoted()
 	check("neighbor-promoted", errors.Is(err, errPrimary), fmt.Sprint(err))
 	expect("neighbor-promoted-events", "body,show:before:7")
+
+	reset()
+	err = promotedPtrHidden()
+	check("promoted-ptr-hidden", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-ptr-hidden-events", "body,genm:1:7")
+
+	reset()
+	err = promotedTypeParam()
+	check("promoted-type-param", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-type-param-events", "body,genm:1:7")
+
+	reset()
+	err = promotedShadowAlias(99)
+	check("promoted-shadow-alias", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-shadow-alias-events", "arg,body,genm:1:42")
+
+	reset()
+	err = promotedPartial()
+	check("promoted-partial", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-partial-events", "body,pair:7")
 
 	reset()
 	err = aliasSlice()
@@ -240,6 +364,20 @@ func main() {
 	reset()
 	embeddedPanicOrder()
 	expect("embedded-panic-before-arg", "recv,panic:runtime error: invalid memory address or nil pointer dereference")
+
+	reset()
+	embeddedNilIfaceOrder()
+	expect("embedded-nil-iface-after-arg", "recv,arg,panic:runtime error: invalid memory address or nil pointer dereference")
+
+	reset()
+	err = aliasKeepsInstance(0)
+	check("alias-instance-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("alias-instance", "body,show:opt:map[{1}:{2}]")
+
+	reset()
+	err = aliasSearchEnds(0, 0)
+	check("alias-search-ends-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("alias-search-ends", "body,show:opt:map[{3}:[{4}]]")
 
 	if failed {
 		os.Exit(1)
