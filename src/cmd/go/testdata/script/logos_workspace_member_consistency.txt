@@ -1,0 +1,505 @@
+# Without a symlink, both commands should compile the same workspace member.
+mkdir real/sub
+cd caller
+go run .
+stdout '^physical$'
+logos run .
+stdout '^physical$'
+
+cd ../overlay
+! exists ../virtual
+go list -overlay=files.json example.com/virtual
+stdout '^example.com/virtual$'
+logos list -overlay=files.json example.com/virtual
+stdout '^example.com/virtual$'
+! exists ../virtual
+cd ../caller
+
+# Without a symlink, parent-relative arguments keep their spelling.
+# An explicitly named root called vendor is still scanned, its vendor
+# descendants are not, and live members survive the rescan.
+cd ../vroot/vendor/a
+logos work use -r ..
+grep '\./a$' ../go.work
+grep '\./b$' ../go.work
+! grep 'vendor/c' ../go.work
+
+# Plain go also walks an explicitly named vendor root, skips only its vendor
+# descendants, and keeps the live member already listed under the root.
+cd ../../../pvroot
+go work use -r vendor
+grep '\./vendor/a$' go.work
+grep '\./vendor/b$' go.work
+! grep 'vendor/vendor/c' go.work
+cd ../vroot/vendor/a
+
+# A parent wildcard names the root explicitly even inside a hidden module,
+# and mixed separators are normalized before the directory is resolved.
+env GOWORK=off
+cd ../../../.project/sub
+logos list ../...
+stdout '^example.com/project$'
+stdout '^example.com/project/sub$'
+logos list '..\lib\sub'
+stdout '^example.com/project/lib/sub$'
+env GOWORK=
+
+# GOPATH mode loads ../pkg outside GOPATH as a local directory.
+cd ../..
+mkdir $WORK/gpoff/pkg $WORK/gpoff/cmd
+cp gpoff.src $WORK/gpoff/pkg/p.go
+cd $WORK/gpoff/cmd
+env GO111MODULE=off
+logos list ../pkg
+stdout 'gpoff/pkg$'
+env GO111MODULE=
+cd $WORK/gopath/src/caller
+
+cd $WORK/gopath/src/repo
+env GOWORK=$WORK/gopath/src/repo/testdata/ws/go.work
+logos list ./testdata/ws/...
+stdout '^example.com/outer/testdata/ws/tool$'
+stdout '^example.com/extra$'
+! stdout 'hidden|outside|unlisted|fixture'
+logos list ./testdata/ws/t...
+stdout '^example.com/outer/testdata/ws/tool$'
+! stdout 'example.com/extra|hidden|outside|unlisted|fixture'
+
+logos list $WORK/gopath/src/repo/testdata/ws/...
+stdout '^example.com/outer/testdata/ws/tool$'
+stdout '^example.com/extra$'
+! stdout 'hidden|outside|unlisted|fixture'
+logos list ./testdata/ws/app...
+stdout '^example.com/outer/testdata/ws/application$'
+! stdout 'fixture'
+cd testdata/ws/extra
+logos list ../...
+stdout '^example.com/extra$'
+stdout '^example.com/outer/testdata/ws/tool$'
+! stdout 'fixture|unlisted'
+cd ../../..
+logos list ./testdata/ws/apps/_private/lib/...
+stdout '^example.com/fixture-deep$'
+
+# A parent wildcard is anchored at the invoking directory. From a member
+# directly under the workspace root, from a nested member, and from an
+# outside sibling member, ../ and ./../ name the workspace root, and the
+# union keeps only the members below it, never the sibling wsx whose name
+# merely extends ws.
+env GOWORK=$WORK/gopath/src/vws/go.work
+cd $WORK/gopath/src
+logos list -mod=readonly ./vws/v...
+stdout '^example.com/viewer$'
+! stdout 'example.com/tools|example.com/nested'
+logos list -mod=readonly $WORK/gopath/src/vws/v.../tool
+stdout '^example.com/viewer/tool$'
+! stdout 'example.com/tools|example.com/nested'
+logos list -mod=readonly ./vws/vendor/...
+stdout '^example.com/tools/tool$'
+! stdout 'example.com/viewer'
+logos list -mod=readonly $WORK/gopath/src/vws/vendor/tool
+stdout '^example.com/tools/tool$'
+env GOWORK=$WORK/gopath/src/ws/go.work
+cd $WORK/gopath/src
+logos list ./ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./ws/a...
+stdout '^example.com/wsa$'
+! stdout 'example.com/wsb|example.com/wsinner|example.com/wsx'
+cd ws
+logos list ./...
+stdout '^example.com/wsa$'
+! stdout 'example.com/fixture-relative'
+logos list ./cmd...
+stdout '^example.com/wsa/cmdtool$'
+! logos list ./cmd/...
+! stdout 'example.com/wsa/cmdtool'
+cd $WORK/gopath/src/ws/a
+logos list ../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+cd ../b/inner
+logos list ../../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../../...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+cd ../../../wsx
+logos list ../ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+logos list ./../ws/...
+stdout '^example.com/wsa$'
+stdout '^example.com/wsb$'
+stdout '^example.com/wsinner$'
+! stdout 'example.com/wsx'
+env GOWORK=
+cd $WORK/gopath/src/caller
+
+# Plain Go cleans link/.. lexically. LoGOs must compile the physical member
+# whose settings it reads, even when both modules declare the same path.
+[!symlink] stop
+cd ..
+symlink link -> real/sub
+cp linked.work go.work
+cd caller
+go run .
+stdout '^lexical$'
+logos run .
+[GOOS:windows] stdout '^lexical$'
+[!GOOS:windows] stdout '^physical$'
+cd ..
+logos list -f '{{.Dir}}' ./link/../mod
+[GOOS:windows] ! stdout 'real.mod$'
+[GOOS:windows] stdout 'mod$'
+[!GOOS:windows] stdout 'real/mod$'
+
+cp newer.mod real/mod/go.mod
+logos work use
+[GOOS:windows] grep '^go 1\.23$' go.work
+[!GOOS:windows] grep '^go 1\.27$' go.work
+
+cp sibling.mod mod/go.mod
+logos work use ./mod
+[!GOOS:windows] grep '\./link/\.\./mod' go.work
+grep '\./mod$' go.work
+logos list ./link/../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list ./mod
+stdout '^example.com/sibling$'
+cp caller.work go.work
+logos work use ./link/../mod
+logos list ./link/../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+
+# ../mod and ./../mod name the same physical member from a symlinked
+# working directory. A missing leaf stays below its physical parent and is
+# reported by list -e beside the remaining packages, never as the lexical
+# sibling lexonly.
+cp member.mod real/mod/go.mod
+cp spelling.work go.work
+cd link
+go list ../mod
+stdout '^example.com/sibling$'
+logos list ../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list ./../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list -e -json ../lexonly ../mod
+[!GOOS:windows] stdout 'real/lexonly: directory not found'
+[!GOOS:windows] stdout '"ImportPath": "example.com/member"'
+cd ..
+logos list -e -json ./link/../lexonly ./mod
+[!GOOS:windows] stdout 'real/lexonly: directory not found'
+stdout '"ImportPath": "example.com/sibling"'
+
+# A missing directory before .. stays an error; plain Go cleans it lexically.
+go list ./absent/../mod
+stdout '^example.com/sibling$'
+[!GOOS:windows] ! logos list ./absent/../mod
+[!GOOS:windows] stderr 'resolving directory .*cannot resolve "\.\." after a missing directory'
+
+# Recursive cleanup from a symlinked working directory walks the physical
+# tree, keeps live members, and drops a deleted member named through its
+# physical parent even though a lexical sibling of that name exists.
+cp cleanup.work go.work
+cd link
+logos work use -r ../mods
+cd ..
+grep '\./real/mods/a$' go.work
+[!GOOS:windows] ! grep 'gone' go.work
+
+# A deleted member that remains after cleanup fails the command.
+cp cleanup.work go.work
+[GOOS:windows] logos work use
+[!GOOS:windows] ! logos work use
+[!GOOS:windows] stderr 'resolving workspace member \./link/\.\./mods/gone'
+[!GOOS:windows] grep 'gone' go.work
+[!GOOS:windows] ! logos work use ./link/../mods/gone
+[!GOOS:windows] stderr 'real/mods/gone does not exist'
+
+# A symlink cycle before .. stays an error.
+[!GOOS:windows] symlink loop -> loop
+[!GOOS:windows] ! logos list ./loop/../mod
+[!GOOS:windows] stderr 'resolving directory'
+[!GOOS:windows] ! stderr 'missing directory'
+
+-- repo/go.mod --
+module example.com/outer
+
+go 1.23
+-- repo/outside/outside.go --
+package outside
+-- repo/testdata/ws/go.work --
+go 1.23
+
+use ../..
+use ./extra
+use ./.hidden
+use ./_private
+use ./testdata
+use ./apps/_private/lib
+-- repo/testdata/ws/application/app.go --
+package application
+-- repo/testdata/ws/.hidden/go.mod --
+module example.com/fixture-dot
+
+go 1.23
+-- repo/testdata/ws/_private/go.mod --
+module example.com/fixture-private
+
+go 1.23
+-- repo/testdata/ws/_private/private.go --
+package private
+-- repo/testdata/ws/testdata/go.mod --
+module example.com/fixture-testdata
+
+go 1.23
+-- repo/testdata/ws/apps/_private/lib/go.mod --
+module example.com/fixture-deep
+
+go 1.23
+-- repo/testdata/ws/apps/_private/lib/lib.go --
+package lib
+-- repo/testdata/ws/tool/tool.go --
+package tool
+-- repo/testdata/ws/testdata/hidden.go --
+package hidden
+-- repo/testdata/ws/_hidden/hidden.go --
+package hidden
+-- repo/testdata/ws/.hidden/hidden.go --
+package hidden
+-- repo/testdata/ws/unlisted/go.mod --
+module example.com/unlisted
+
+go 1.23
+-- repo/testdata/ws/unlisted/unlisted.go --
+package unlisted
+-- repo/testdata/ws/extra/go.mod --
+module example.com/extra
+
+go 1.23
+-- repo/testdata/ws/extra/extra.go --
+package extra
+-- pvroot/go.work --
+go 1.23
+
+use ./vendor/b
+-- pvroot/vendor/a/go.mod --
+module example.com/pva
+
+go 1.23
+-- pvroot/vendor/b/go.mod --
+module example.com/pvb
+
+go 1.23
+-- pvroot/vendor/vendor/c/go.mod --
+module example.com/pvc
+
+go 1.23
+-- vroot/vendor/go.work --
+go 1.23
+
+use ./a
+use ./b
+-- vws/go.work --
+go 1.23
+
+use ./viewer
+use ./vendor
+use ./vendor/nested
+-- vws/viewer/go.mod --
+module example.com/viewer
+
+go 1.23
+-- vws/viewer/viewer.go --
+package viewer
+-- vws/viewer/tool/tool.go --
+package tool
+-- vws/vendor/go.mod --
+module example.com/tools
+
+go 1.23
+-- vws/vendor/tool/tool.go --
+package tool
+-- vws/vendor/nested/go.mod --
+module example.com/nested
+
+go 1.23
+-- vws/vendor/nested/nested.go --
+package nested
+-- ws/go.work --
+go 1.23
+
+use ./a
+use ./b
+use ./b/inner
+use ../wsx
+use ./apps/.hidden/lib
+-- ws/apps/.hidden/lib/go.mod --
+module example.com/fixture-relative
+
+go 1.23
+-- ws/apps/.hidden/lib/lib.go --
+package lib
+-- ws/a/go.mod --
+module example.com/wsa
+
+go 1.23
+-- ws/a/a.go --
+package wsa
+-- ws/a/cmdtool/c.go --
+package cmdtool
+-- ws/b/go.mod --
+module example.com/wsb
+
+go 1.23
+-- ws/b/b.go --
+package wsb
+-- ws/b/inner/go.mod --
+module example.com/wsinner
+
+go 1.23
+-- ws/b/inner/inner.go --
+package wsinner
+-- wsx/go.mod --
+module example.com/wsx
+
+go 1.23
+-- wsx/x.go --
+package wsx
+-- vroot/vendor/a/go.mod --
+module example.com/va
+
+go 1.23
+-- vroot/vendor/b/go.mod --
+module example.com/vb
+
+go 1.23
+-- vroot/vendor/vendor/c/go.mod --
+module example.com/vc
+
+go 1.23
+-- .project/go.mod --
+module example.com/project
+
+go 1.23
+-- .project/project.go --
+package project
+-- .project/sub/sub.go --
+package sub
+-- .project/lib/sub/lib.go --
+package sub
+-- gpoff.src --
+package pkg
+-- member.mod --
+module example.com/member
+
+go 1.23
+-- spelling.work --
+go 1.23
+
+use ./mod
+use ./real/mod
+-- cleanup.work --
+go 1.23
+
+use ./real/mods/a
+use ./link/../mods/gone
+-- real/mods/a/go.mod --
+module example.com/a
+
+go 1.23
+-- mods/gone/go.mod --
+module example.com/gone
+
+go 1.23
+-- lexonly/lex.go --
+package lexonly
+-- caller.work --
+go 1.23
+
+use ./caller
+-- overlay/go.work --
+go 1.23
+
+use ../virtual
+-- overlay/files.json --
+{"Replace":{"../virtual/go.mod":"virtual.mod","../virtual/member.go":"member.src"}}
+-- overlay/virtual.mod --
+module example.com/virtual
+
+go 1.23
+-- overlay/member.src --
+package virtual
+-- newer.mod --
+module example.com/member
+
+go 1.27
+-- sibling.mod --
+module example.com/sibling
+
+go 1.23
+-- go.work --
+go 1.23
+
+use ./caller
+use ./real/sub/../mod
+-- linked.work --
+go 1.23
+
+use ./caller
+use ./link/../mod
+-- caller/go.mod --
+module example.com/caller
+
+go 1.23
+-- caller/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/member"
+)
+
+func main() {
+	fmt.Println(member.Value)
+}
+-- mod/go.mod --
+module example.com/member
+
+go 1.23
+-- mod/member.go --
+package member
+
+const Value = "lexical"
+-- real/mod/go.mod --
+module example.com/member
+
+go 1.23
+-- real/mod/member.go --
+package member
+
+const Value = "physical"

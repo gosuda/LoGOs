@@ -34,7 +34,31 @@ type leakWatch struct {
 	// written reports whether the user wrote the source file.
 	written func(file string) bool
 	spacing time.Duration
+	// progress receives check progress. Its path is empty outside
+	// builds with the test-progress tag.
+	progress progressFile
+	// clock tells the watch the time and lets it sleep.
+	clock leakClock
 }
+
+// progressFile names the file that receives check progress and the
+// token of the run, which each line carries, so a reader that knows
+// the token of its run rejects a line that an earlier run left.
+type progressFile struct{ path, run string }
+
+// leakClock tells the watch the time and lets it sleep. The watch of
+// init reads the system clock; a test drives a clock of its own.
+type leakClock interface {
+	Now() time.Time
+	SleepUntil(t time.Time)
+}
+
+// systemClock is the clock of the program.
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
+
+func (systemClock) SleepUntil(t time.Time) { time.Sleep(time.Until(t)) }
 
 // leakSites holds the two positions of a leak finding.
 type leakSites [2]position
@@ -51,18 +75,18 @@ var leaks = struct {
 }
 
 func init() {
-	go leakWatch{written: outsideToolchain, spacing: leakCheckSpacing}.run()
+	go newLeakWatch().run()
 }
 
 func (w leakWatch) run() {
-	start := time.Now()
+	start := w.clock.Now()
 	wait := firstLeakCheck
 	for range timedLeakChecks {
-		time.Sleep(time.Until(start.Add(2*wait - firstLeakCheck)))
+		w.clock.SleepUntil(start.Add(2*wait - firstLeakCheck))
 		w.report()
 		wait *= 2
 	}
-	w.checkAfterCollection(time.Now())
+	w.checkAfterCollection(w.clock.Now())
 }
 
 // checkAfterCollection runs one check after the next collection that
@@ -70,13 +94,13 @@ func (w leakWatch) run() {
 // after that check.
 func (w leakWatch) checkAfterCollection(last time.Time) {
 	runtime.AddCleanup(new(collectionMark), func(last time.Time) {
-		if time.Since(last) < w.spacing {
+		if w.clock.Now().Sub(last) < w.spacing {
 			w.checkAfterCollection(last)
 			return
 		}
 		go func() {
 			w.report()
-			w.checkAfterCollection(time.Now())
+			w.checkAfterCollection(w.clock.Now())
 		}()
 	}, last)
 }
@@ -86,6 +110,8 @@ func (w leakWatch) checkAfterCollection(last time.Time) {
 // of positions that has none yet. The profile has one line of the form
 // `<count> @ <pc> <pc> ...` for each stack of leaked goroutines.
 func (w leakWatch) report() {
+	seq := beginLeakProgress(w.progress)
+	defer finishLeakProgress(w.progress, seq)
 	var profile strings.Builder
 	if err := pprof.Lookup("goroutineleak").WriteTo(&profile, 1); err != nil {
 		return

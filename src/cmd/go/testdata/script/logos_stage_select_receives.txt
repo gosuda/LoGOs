@@ -1,0 +1,112 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd stage
+logos test -v -count=1 .
+stdout '--- PASS: TestStageSendValue'
+stdout '--- PASS: TestStageReceiveChannel'
+
+-- stage/go.mod --
+module example.com/stage
+
+go 1.27
+
+require example.com/check v0.0.0
+
+replace example.com/check => ./check
+
+-- stage/stage.lgo --
+package stage
+
+import "context"
+
+func sendValue(ctx context.Context, entered, exited chan struct{}) error {
+	var in, out chan int
+	xs := []int{1}
+	_, err := xs.group(ctx, limit = 1).map(x => {
+		defer close(exited)
+		close(entered)
+		select {
+		case out <- <-in:
+		default:
+			panic("skipped send value")
+		}
+		return x
+	})
+	return err
+}
+
+func receiveChannel(ctx context.Context, entered, exited chan struct{}) error {
+	var sources chan chan int
+	xs := []int{1}
+	_, err := xs.group(ctx, limit = 1).map(x => {
+		y := x
+		defer close(exited)
+		close(entered)
+		select {
+		case y = <-(<-sources):
+		default:
+			panic("skipped receive channel")
+		}
+		return y
+	})
+	return err
+}
+
+-- stage/stage_test.lgo --
+package stage
+
+import (
+	"testing"
+
+	"example.com/check"
+)
+
+func TestStageSendValue(t *testing.T) {
+	check.Cancellation(t, sendValue)
+}
+
+func TestStageReceiveChannel(t *testing.T) {
+	check.Cancellation(t, receiveChannel)
+}
+
+-- stage/check/go.mod --
+module example.com/check
+
+go 1.27
+
+-- stage/check/check.go --
+package check
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+)
+
+func Cancellation(t *testing.T, run func(context.Context, chan struct{}, chan struct{}) error) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		entered := make(chan struct{})
+		exited := make(chan struct{})
+		result := make(chan error, 1)
+		go func() { result <- run(ctx, entered, exited) }()
+		<-entered
+		synctest.Wait()
+		select {
+		case <-exited:
+			t.Fatal("worker left before cancellation")
+		default:
+		}
+		cancel()
+		if err := <-result; !errors.Is(err, context.Canceled) {
+			t.Fatalf("stage returned %v, want cancellation", err)
+		}
+		select {
+		case <-exited:
+		default:
+			t.Fatal("stage returned before worker exit")
+		}
+	})
+}

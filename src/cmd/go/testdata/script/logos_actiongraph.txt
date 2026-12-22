@@ -1,0 +1,56 @@
+# Keep source files outside the package so only the graph writer sees them.
+cp original $WORK/save.go
+cp original $WORK/save.lgo
+cp original $WORK/save.⚡️
+
+! go build -debug-actiongraph=$WORK/save.go .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.go
+! go build -debug-actiongraph=$WORK/save.lgo .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.lgo
+! go build -debug-actiongraph=$WORK/save.⚡️ .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.⚡️
+! go build -debug-actiongraph=$WORK/new.📜 .
+stderr 'refusing to write action graph'
+! exists $WORK/new.📜
+
+! logos build -debug-actiongraph=$WORK/save.go .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.go
+! logos build -debug-actiongraph=$WORK/save.lgo .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.lgo
+! logos build -debug-actiongraph=$WORK/save.⚡️ .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.⚡️
+! logos build -debug-actiongraph=$WORK/new.📜 .
+stderr 'refusing to write action graph'
+! exists $WORK/new.📜
+
+# A completed action distinguishes the final graph from the initial graph.
+logos build -debug-actiongraph=$WORK/graph.json .
+grep '"Package": "example.com/graph"' $WORK/graph.json
+grep '"TimeDone": "[1-9]' $WORK/graph.json
+
+# Even a broken build must refuse the destination before compilation.
+cp broken input.go
+! go build -debug-actiongraph=$WORK/broken.json .
+stderr 'undefined: missing'
+grep '"TimeDone": "[1-9]' $WORK/broken.json
+! go build -debug-actiongraph=$WORK/save.lgo .
+stderr 'refusing to write action graph'
+cmp original $WORK/save.lgo
+
+-- go.mod --
+module example.com/graph
+
+go 1.27
+-- input.go --
+package graph
+-- original --
+package original
+-- broken --
+package graph
+var _ = missing

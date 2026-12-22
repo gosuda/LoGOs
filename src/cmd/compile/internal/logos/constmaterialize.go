@@ -396,6 +396,13 @@ func BuildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 	return buildMatLiteral(v, t, pos)
 }
 
+func matLit(elems []syntax.Expr, t types2.Type, pos syntax.Pos) syntax.Expr {
+	lit := &syntax.CompositeLit{ElemList: elems, Rbrace: pos}
+	lit.SetPos(pos)
+	stampMatValue(lit, t, nil)
+	return lit
+}
+
 func buildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 	if v.IsNilValue() || v.Type() != nil && v.Type().Impure != "" {
 		return matNil(t, pos)
@@ -420,10 +427,7 @@ func buildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 			}
 			elems[i] = e
 		}
-		lit := &syntax.CompositeLit{ElemList: elems, Rbrace: pos}
-		lit.SetPos(pos)
-		stampMatValue(lit, t, nil)
-		return lit
+		return matLit(elems, t, pos)
 	case *types2.Array:
 		array := v.Elems()
 		if int64(len(array)) != u.Len() {
@@ -437,10 +441,7 @@ func buildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 			}
 			elems[i] = e
 		}
-		lit := &syntax.CompositeLit{ElemList: elems, Rbrace: pos}
-		lit.SetPos(pos)
-		stampMatValue(lit, t, nil)
-		return lit
+		return matLit(elems, t, pos)
 	case *types2.Slice:
 		backing, lo, length, cap_, ok := v.SliceHeader()
 		if !ok {
@@ -460,10 +461,7 @@ func buildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 				}
 				elems[i] = e
 			}
-			lit := &syntax.CompositeLit{ElemList: elems, Rbrace: pos}
-			lit.SetPos(pos)
-			stampMatValue(lit, t, nil)
-			return lit
+			return matLit(elems, t, pos)
 		}
 		acc := backing[lo:cap_]
 		elems := make([]syntax.Expr, len(acc))
@@ -474,9 +472,7 @@ func buildMatLiteral(v ctfe.Value, t types2.Type, pos syntax.Pos) syntax.Expr {
 			}
 			elems[i] = e
 		}
-		backingLit := &syntax.CompositeLit{ElemList: elems, Rbrace: pos}
-		backingLit.SetPos(pos)
-		stampMatValue(backingLit, t, nil)
+		backingLit := matLit(elems, t, pos)
 		bound := func(n int) syntax.Expr {
 			s := strconv.Itoa(n)
 			b := &syntax.BasicLit{Value: s, Kind: syntax.IntLit}

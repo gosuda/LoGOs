@@ -1,0 +1,184 @@
+[!GOOS:linux] skip 'observes same-key archive waiters through /proc'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+go build -o $WORK/probe ./probe
+exec $WORK/probe unchanged
+exec $WORK/probe internal-body
+exec $WORK/probe external-body
+exec $WORK/probe internal-add
+exec $WORK/probe external-add
+
+-- go.mod --
+module example.com/discovery
+
+go 1.27
+-- subject/subject.go --
+package subject
+-- probe/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const source = "discovery_test.go"
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func until(what string, ready func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(25 * time.Second)
+	defer timeout.Stop()
+	for !ready() {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			panic("timeout waiting for " + what)
+		}
+	}
+}
+
+func tool(dir string) {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	if filepath.Base(os.Args[1]) != "compile" {
+		return
+	}
+	for _, arg := range os.Args[2:] {
+		if filepath.Base(arg) == source {
+			f, err := os.CreateTemp(dir, "compiled-")
+			must(err)
+			must(f.Close())
+			until("release", func() bool {
+				_, err := os.Stat(filepath.Join(dir, "release"))
+				return err == nil
+			})
+			return
+		}
+	}
+}
+
+type job struct {
+	cmd *exec.Cmd
+	log bytes.Buffer
+}
+
+func start(ctx context.Context, dir string) *job {
+	exe, err := os.Executable()
+	must(err)
+	cmd := exec.CommandContext(ctx, os.Getenv("TESTGO_EXE"), "test", "-p=1", "-vet=off", "-count=1", "-v", "-toolexec="+strconv.Quote(exe), "./subject")
+	cmd.Env = append(os.Environ(), "DISCOVERY_BARRIER="+dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	j := &job{cmd: cmd}
+	cmd.Stdout, cmd.Stderr = &j.log, &j.log
+	must(cmd.Start())
+	return j
+}
+
+func (j *job) finish(fail bool, want string) {
+	err := j.cmd.Wait()
+	if (err != nil) != fail || !strings.Contains(j.log.String(), want) {
+		panic(fmt.Sprintf("%s: %v, want failure=%t and %q: %s", j.cmd, err, fail, want, &j.log))
+	}
+}
+
+func (j *job) claims() map[string]bool {
+	dir := fmt.Sprintf("/proc/%d/fd", j.cmd.Process.Pid)
+	fds, err := os.ReadDir(dir)
+	must(err)
+	paths := make(map[string]bool)
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if err == nil && strings.HasPrefix(filepath.Base(path), "build-") && strings.HasSuffix(path, "-a") {
+			paths[path] = true
+		}
+	}
+	return paths
+}
+
+func main() {
+	if dir := os.Getenv("DISCOVERY_BARRIER"); dir != "" {
+		tool(dir)
+		return
+	}
+	mode := os.Args[1]
+	dir, err := os.MkdirTemp(os.Getenv("WORK"), "discovery-")
+	must(err)
+	pkg := "subject"
+	if strings.HasPrefix(mode, "external-") {
+		pkg += "_test"
+	}
+	// A unique log value keeps this archive cold without flushing shared dependencies.
+	before := fmt.Sprintf(`package %s
+import "testing"
+func TestExisting(t *testing.T) { t.Log("original body", %q) }
+`, pkg, filepath.Base(dir))
+	file := filepath.Join("subject", source)
+	must(os.WriteFile(file, []byte(before), 0600))
+	count := func() int {
+		files, err := filepath.Glob(filepath.Join(dir, "compiled-*"))
+		must(err)
+		return len(files)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	producer := start(ctx, dir)
+	until("test archive compile", func() bool { return count() == 1 })
+	waiter := start(ctx, dir)
+	until("same-key waiter", func() bool {
+		owned := producer.claims()
+		for path := range waiter.claims() {
+			if owned[path] {
+				return true
+			}
+		}
+		return false
+	})
+	const changed = "input changed during build"
+	switch mode {
+	case "unchanged":
+	case "internal-body", "external-body":
+		must(os.WriteFile(file, []byte(strings.Replace(before, "original body", "updated body", 1)), 0600))
+	case "internal-add", "external-add":
+		must(os.WriteFile(file, []byte(before+`func TestAdded(t *testing.T) { t.Fatal("new test executed") }
+`), 0600))
+	default:
+		panic(mode)
+	}
+	must(os.WriteFile(filepath.Join(dir, "release"), nil, 0600))
+	if mode == "unchanged" {
+		producer.finish(false, "original body")
+		waiter.finish(false, "original body")
+		if count() != 1 {
+			panic("unchanged waiter recompiled the test archive")
+		}
+		return
+	}
+	producer.finish(true, changed)
+	if mode == "internal-body" || mode == "external-body" {
+		waiter.finish(false, "updated body")
+		start(ctx, dir).finish(false, "updated body")
+		return
+	}
+	waiter.finish(true, changed)
+	start(ctx, dir).finish(true, "new test executed")
+	must(os.WriteFile(file, []byte(before), 0600))
+	start(ctx, dir).finish(false, "original body")
+}

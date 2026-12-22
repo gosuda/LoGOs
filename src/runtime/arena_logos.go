@@ -8,7 +8,6 @@ import (
 	"internal/goarch"
 	"internal/goexperiment"
 	"internal/runtime/atomic"
-	"internal/runtime/math"
 	"internal/runtime/sys"
 	"unsafe"
 )
@@ -112,11 +111,11 @@ func (c *sideStackChunk) popScan(to uintptr) {
 	if to == old {
 		return
 	}
+	// The GC starts at scanCur. Allocations clear popped bytes before reuse.
 	c.scanCur = to
 	if raceenabled {
 		racefree(unsafe.Pointer(old), to-old)
 	}
-	memclrNoHeapPointers(unsafe.Pointer(old), to-old)
 }
 
 func logosArenaAlign(typ *_type) uintptr {
@@ -166,24 +165,7 @@ func logosArenaAlloc(typ *_type, size uintptr) unsafe.Pointer {
 }
 
 func logosArenaMakeSlice(typ *_type, len64, cap64 int64) unsafe.Pointer {
-	len := int(len64)
-	if int64(len) != len64 {
-		panicmakeslicelen()
-	}
-
-	cap := int(cap64)
-	if int64(cap) != cap64 {
-		panicmakeslicecap()
-	}
-
-	mem, overflow := math.MulUintptr(typ.Size_, uintptr(cap))
-	if overflow || mem > maxAlloc || len < 0 || len > cap {
-		mem, overflow := math.MulUintptr(typ.Size_, uintptr(len))
-		if overflow || mem > maxAlloc || len < 0 {
-			panicmakeslicelen()
-		}
-		panicmakeslicecap()
-	}
+	mem := logosRegionSliceMem(typ, len64, cap64)
 
 	if typ != nil && typ.Pointers() {
 		return logosArenaAllocScan(typ, mem)
@@ -438,35 +420,23 @@ func logosArenaNewChunk() *sideStackChunk {
 	return c
 }
 
-func logosArenaDrop(gp *g) {
-	c := gp.logosArena
-	gp.logosArena = nil
-	for c != nil {
-		next := c.next
-		c.popScan(c.scanBase)
-		c.reset()
-		logosArenaRelease(c)
-		c = next
-	}
-}
-
 func logosArenaPark(gp *g) {
 	if goexperiment.LogosArena && gp.logosArena != nil {
-		logosArenaParkChain(gp)
+		gp.logosArena = logosArenaPruneEmpty(gp.logosArena)
 	}
 	if goexperiment.LogosArena && gp.logosRegions != nil {
 		logosRegionPark(gp)
 	}
 }
 
-func logosArenaParkChain(gp *g) {
+func logosArenaPruneEmpty(head *sideStackChunk) *sideStackChunk {
 	var prev *sideStackChunk
-	c := gp.logosArena
+	c := head
 	for c != nil {
 		next := c.next
 		if c.empty() {
 			if prev == nil {
-				gp.logosArena = next
+				head = next
 			} else {
 				prev.next = next
 			}
@@ -478,6 +448,7 @@ func logosArenaParkChain(gp *g) {
 		}
 		c = next
 	}
+	return head
 }
 
 func logosArenaExit(gp *g) {
@@ -486,7 +457,15 @@ func logosArenaExit(gp *g) {
 	}
 	gp.logosArenaRetOK = false
 	if gp.logosArena != nil {
-		logosArenaDrop(gp)
+		c := gp.logosArena
+		gp.logosArena = nil
+		for c != nil {
+			next := c.next
+			c.popScan(c.scanBase)
+			c.reset()
+			logosArenaRelease(c)
+			c = next
+		}
 	}
 	if gp.logosRegions != nil || gp.logosRegionFree != nil {
 		logosRegionExit(gp)

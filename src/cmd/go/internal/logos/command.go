@@ -33,11 +33,16 @@ func ConfigureCommand(cmd *base.Command) {
 	lintcmd.Register(cmd)
 	lsp.Register(cmd)
 	next.Register(cmd)
+	// Name derivation uses words before " [" so lookup and help agree on "explain-cache".
+	if rest, ok := strings.CutPrefix(work.CmdExplainCache.UsageLine, "logos explain-cache "); ok && rest != "" && !strings.HasPrefix(rest, "[") {
+		work.CmdExplainCache.UsageLine = "logos explain-cache [" + rest + "]"
+	}
+	cmd.Commands = append(cmd.Commands, work.CmdExplainCache)
 	addPedanticFlag(cmd.Lookup("build"))
 	addPedanticFlag(cmd.Lookup("lint"))
 	addJSONDiagnosticsFlag(cmd.Lookup("build"))
 	addJSONDiagnosticsFlag(cmd.Lookup("lint"))
-	addWasmLoaderHelp(cmd.Lookup("build"))
+	addBuildHelp(cmd.Lookup("build"))
 	restateDefaultGOPATH()
 }
 
@@ -81,10 +86,11 @@ func addJSONDiagnosticsFlag(cmd *base.Command) {
 	addHelp(cmd, "-json-diagnostics", "\n\t-json-diagnostics\n\t\tprint each compiler and lint diagnostic as one JSON object\n\t\tper line on stderr (logos builds only).\n")
 }
 
-func addWasmLoaderHelp(cmd *base.Command) {
+func addBuildHelp(cmd *base.Command) {
 	if cmd == nil {
 		return
 	}
+	addHelp(cmd, "-explain-cache", "\n\t-explain-cache file\n\t\twrite cache lookup outcomes and grouped input fingerprints to file.\n\t\tUse a different file for each build, then compare two files with\n\t\t'logos explain-cache old-trace new-trace'. No history is kept by default.\n")
 	addHelp(cmd, "-wasm-loader", "\n\t-wasm-loader\n\t\twrite <name>.loader.mjs, the wasm host loader, beside the output of a\n\t\tGOARCH=wasm main package when -o names a file with a .wasm suffix.\n\t\tThe default is true; -wasm-loader=false turns it off.\n")
 }
 
