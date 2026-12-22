@@ -43,6 +43,11 @@ var LogosCfg string
 
 var LogosJSON bool
 
+// LogosCgoBack names a JSON object written by the go command. Each key is
+// a cgo line-directive path and each value is the overlay file cmd/cgo
+// read. It is not a -trimpath rewrite.
+var LogosCgoBack string
+
 var LogosLint bool
 
 var LogosLintOnly bool
@@ -61,6 +66,7 @@ func LogosLintEnabled() bool {
 func logosRegisterFlags() {
 	flag.StringVar(&LogosCfg, "logos.cfg", "", "read the lint policy from `file`")
 	flag.BoolVar(&LogosJSON, "logos.json", false, "print diagnostics as JSON lines")
+	flag.StringVar(&LogosCgoBack, "logos.cgoback", "", "read cgo overlay backing paths from `file`")
 	flag.BoolVar(&LogosLint, "logos.lint", false, "lint the Go package while compiling")
 	flag.BoolVar(&LogosLintOnly, "logos.lintonly", false, "lint the package and stop after escape analysis")
 	flag.BoolVar(&LogosLintOwned, "logos.lintowned", false, "leave lint reporting to a separate lint action")
