@@ -1,0 +1,115 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Private distinct const views a and b start from distinct package
+# strings. The parallel assignment a, b = b, a swaps them
+# simultaneously, so string(a) afterwards originates from b's string
+# and string(b) from a's string. Each resulting string must alias
+# that other original immutable storage, checked through
+# unsafe.StringData against the source variable and through an
+# independent literal for its value, and the conversions allocate
+# nothing. The mutable pair has the same swap shape but mutable
+# slice origins, so its conversions must copy: the swapped strings
+# alias neither backing, and writing both backings afterwards leaves
+# the earlier strings unchanged while the backings show the writes.
+# Both the native logos build and the ejected plain Go build are
+# checked against the same literal expectations below.
+cd m
+logos build -o $WORK/comptimeviewswap$GOEXE .
+exec $WORK/comptimeviewswap$GOEXE
+stdout '^ok swap-first-value$'
+stdout '^ok swap-second-value$'
+stdout '^ok swap-first-alias$'
+stdout '^ok swap-second-alias$'
+stdout '^ok swap-no-alloc$'
+stdout '^ok mutable-swap-first-value$'
+stdout '^ok mutable-swap-second-value$'
+stdout '^ok mutable-swap-not-alias$'
+stdout '^ok mutable-backing-written$'
+stdout '^ok mutable-snapshot-isolated$'
+
+logos eject -o out
+cd out
+go run .
+stdout '^ok swap-first-value$'
+stdout '^ok swap-second-value$'
+stdout '^ok swap-first-alias$'
+stdout '^ok swap-second-alias$'
+stdout '^ok swap-no-alloc$'
+stdout '^ok mutable-swap-first-value$'
+stdout '^ok mutable-swap-second-value$'
+stdout '^ok mutable-swap-not-alias$'
+stdout '^ok mutable-backing-written$'
+stdout '^ok mutable-snapshot-isolated$'
+
+-- m/go.mod --
+module example.com/comptimeviewswap
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"unsafe"
+)
+
+var textA = "alpha immutable text"
+
+var textB = "bravo immutable text"
+
+var mutableBackingA = []byte("mutable alpha text")
+
+var mutableBackingB = []byte("mutable bravo text")
+
+var sinkFirst string
+
+var sinkSecond string
+
+func SwappedStrings() (string, string) {
+	var a const []byte = const []byte(textA)
+	var b const []byte = const []byte(textB)
+	a, b = b, a
+	return string(a), string(b)
+}
+
+func MutableSwappedStrings() (string, string) {
+	var a const []byte = mutableBackingA
+	var b const []byte = mutableBackingB
+	a, b = b, a
+	return string(a), string(b)
+}
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	first, second := SwappedStrings()
+	check("swap-first-value", first == "bravo immutable text")
+	check("swap-second-value", second == "alpha immutable text")
+	check("swap-first-alias", unsafe.StringData(first) == unsafe.StringData(textB))
+	check("swap-second-alias", unsafe.StringData(second) == unsafe.StringData(textA))
+	check("swap-no-alloc", testing.AllocsPerRun(100, func() {
+		sinkFirst, sinkSecond = SwappedStrings()
+	}) == 0)
+	mutFirst, mutSecond := MutableSwappedStrings()
+	check("mutable-swap-first-value", mutFirst == "mutable bravo text")
+	check("mutable-swap-second-value", mutSecond == "mutable alpha text")
+	check("mutable-swap-not-alias", unsafe.StringData(mutFirst) != unsafe.SliceData(mutableBackingB) && unsafe.StringData(mutSecond) != unsafe.SliceData(mutableBackingA))
+	mutableBackingA[0] = 'X'
+	mutableBackingB[0] = 'Y'
+	check("mutable-backing-written", string(mutableBackingA) == "Xutable alpha text" && string(mutableBackingB) == "Yutable bravo text")
+	check("mutable-snapshot-isolated", mutFirst == "mutable bravo text" && mutSecond == "mutable alpha text")
+	if failed {
+		os.Exit(1)
+	}
+}
