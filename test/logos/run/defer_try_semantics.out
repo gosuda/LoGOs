@@ -1,3 +1,4 @@
+ok defer-pair
 ok loop3
 ok range-int
 ok range-slice

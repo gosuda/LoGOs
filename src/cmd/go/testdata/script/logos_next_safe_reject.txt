@@ -39,6 +39,7 @@ cmp skipped_external_test.go ../extra/skipped_external_test.go
 mkdir nested
 cp ../extra/nested.go nested/nested.go
 cp ../extra/nested_win_external_windows_test.go nested/win_external_windows_test.go
+cp ../extra/gen.go gen.go
 logos next --ai-patch
 grep 'skipped\.lgo' next_tasks.json
 # Checked tasks keep the bare build verification; unchecked tasks must
@@ -52,6 +53,13 @@ grep 'skipped\.lgo' next_tasks.json
 # logos test -c . for ordinary and external test files (compile only,
 # never run a foreign binary). Opposite-category fields or commands in
 # verification_cmd or ai_instruction, including blended guidance, fail.
+# A standalone tool (package main with a //go:build ignore constraint
+# beside the package sample library in this directory) cannot be
+# selected by a directory build: without the ignore tag logos list
+# omits it, and with the tag package loading rejects main beside
+# sample. checktasks therefore requires named-file verification from
+# its package directory with matching settings for gen.lgo instead,
+# while the package sample skipped files keep directory verification.
 # The nested windows external test is excluded on every host,
 # Windows included, by its windows and ignore constraints.
 go run ../checktasks.go
@@ -60,19 +68,28 @@ cmp skipped.go ../extra/skipped.go
 cmp skipped_cgo.go ../extra/skipped_cgo.go
 cmp skipped_test.go ../extra/skipped_test.go
 cmp skipped_external_test.go ../extra/skipped_external_test.go
+cmp gen.go ../extra/gen.go
 cmp nested/nested.go ../extra/nested.go
 cmp nested/win_external_windows_test.go ../extra/nested_win_external_windows_test.go
 ! exists skipped.lgo
 ! exists skipped_cgo.lgo
 ! exists skipped_test.lgo
 ! exists skipped_external_test.lgo
+! exists gen.lgo
 ! exists nested/win_external_windows_test.lgo
 rm next_tasks.json
 rm skipped.go
 rm skipped_cgo.go
 rm skipped_test.go
 rm skipped_external_test.go
+rm gen.go
 rm nested
+[symlink] mkdir assets
+[symlink] symlink alias.go -> assets
+[symlink] logos next --ai-patch
+[symlink] ! grep 'alias\.lgo' next_tasks.json
+[symlink] rm alias.go next_tasks.json
+[symlink] rm assets
 
 # A local replacement is staged from its saved bytes: --fix proves the
 # conversion against that frozen copy and changes neither module. An entry
@@ -217,6 +234,12 @@ package sample_test
 import "testing"
 
 func TestSkippedExternalHelper(t *testing.T) {}
+-- extra/gen.go --
+//go:build ignore
+
+package main
+
+func main() {}
 -- extra/nested.go --
 package nested
 
@@ -340,6 +363,17 @@ func main() {
 			}
 			if strings.Contains(lv, spec.oppositeCmd) || strings.Contains(la, spec.oppositeCmd) { fail("%s: guidance carries opposite command %q (verification_cmd = %q, ai_instruction = %q)", spec.file, spec.oppositeCmd, v, t.AiInstr) }
 		}
+	}
+	if len(byFile["gen.lgo"]) == 0 { fail("gen.lgo: no task") }
+	for _, t := range byFile["gen.lgo"] {
+		v := t.VerifyCmd
+		lv := strings.ToLower(v)
+		for _, need := range []string{"manual", "standalone", "logos build -o <temporary-output> gen.lgo", "companion", "package directory", "target", "tags", "matching settings"} {
+			if !strings.Contains(lv, need) { fail("gen.lgo: verification_cmd lacks %q (verification_cmd = %q)", need, v) }
+		}
+		if strings.Contains(lv, "logos list") || strings.Contains(v, "logos build .") || strings.Contains(v, "./...") { fail("gen.lgo: verification_cmd = %q, must not prescribe a directory build", v) }
+		la := strings.ToLower(t.AiInstr)
+		if !strings.Contains(la, "convert") || !strings.Contains(la, "by hand") { fail("gen.lgo: ai_instruction = %q, want convert-by-hand guidance", t.AiInstr) }
 	}
 	fmt.Println("checktasks: ok")
 }
