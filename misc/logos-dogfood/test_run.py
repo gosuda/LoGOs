@@ -75,8 +75,12 @@ class EvidenceTests(unittest.TestCase):
             "message": "example finding",
             "file": "sample.go",
             "span": {
-                "start_line": 1, "start_col": 1, "end_line": 1, "end_col": 2,
-                "byte_offset": 0, "byte_len": 1,
+                "start_line": 1,
+                "start_col": 1,
+                "end_line": 1,
+                "end_col": 2,
+                "byte_offset": 0,
+                "byte_len": 1,
             },
             "provenance": {"origin_expr": "", "origin_line": 0, "inferred_type": ""},
             "autofix_candidates": [
@@ -130,7 +134,9 @@ class EvidenceTests(unittest.TestCase):
                         else:
                             fields[key] = change
                         run = self.run_record(0, stderr=json.dumps(record))
-                        self.assertEqual(assess_lint(run, "logos-lint").status, "invalid-report")
+                        self.assertEqual(
+                            assess_lint(run, "logos-lint").status, "invalid-report"
+                        )
                     fields[key] = value
 
     def test_nonzero_empty_lint_is_failure(self) -> None:
@@ -153,7 +159,9 @@ class EvidenceTests(unittest.TestCase):
         )
 
     def test_failed_load_cannot_mask_malformed_lint(self) -> None:
-        error = (Path(__file__).parent / "testdata" / "compiler-error.jsonl").read_text()
+        error = (
+            Path(__file__).parent / "testdata" / "compiler-error.jsonl"
+        ).read_text()
         warning = self.diagnostic(severity="warn")
         warning["span"] = {}
         run = self.run_record(1, stderr=error.rstrip() + "\n" + json.dumps(warning))
@@ -672,6 +680,12 @@ elif args[:2] == ["env", "-json"]:
         "GOTOOLDIR": "/nonexistent/goroot/pkg/tool",
     }
     print(json.dumps({key: values.get(key, "") for key in args[2:]}))
+elif args[:1] == ["run"]:
+    trace = Path(os.environ["GOCACHE"]) / "lint-runs"
+    with trace.open("a") as log:
+        log.write("x")
+    mode = args[args.index("-mode") + 1]
+    print(json.dumps({"mode": mode, "findings": []}), " " * trace.stat().st_size)
 elif args[:2] == ["lint", "--json-diagnostics"]:
     first = Path(__file__).with_name("primary.jsonl")
     repeat = first.with_name("repeat.jsonl")
@@ -847,6 +861,62 @@ class ReplayCacheTests(unittest.TestCase):
         for cache in caches:
             self.assertFalse(cache.exists())
 
+    def test_mode_logs_survive_replay(self) -> None:
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                out = self.root / ("duplicate" if duplicate else "distinct")
+                result = self.replay(
+                    out,
+                    "--gglint",
+                    str(self.go),
+                    "--stage",
+                    "gglint",
+                    "--mode",
+                    "basic",
+                    "--mode",
+                    "strict",
+                    *(("--mode", "basic") if duplicate else ()),
+                )
+                if duplicate and result.returncode:
+                    self.assertIn("mode", result.stderr.lower())
+                    self.assertFalse(out.exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_mode_evidence(out)
+
+    def assert_mode_evidence(self, out: Path) -> None:
+        report = json.loads((out / "report.json").read_text())
+        runs = [report["go_environment"]["run"]]
+        for version in report["versions"].values():
+            runs.append(version["run"])
+            if "toolchain" in version:
+                runs.append(version["toolchain"]["run"])
+        self.assertEqual(len(report["cases"]), 2)
+        for row in report["cases"]:
+            for entry in row["stages"]:
+                runs.append(entry["run"])
+                if entry["stage"] == "gglint":
+                    runs.append(entry["repeat"])
+        self.assert_log_files(runs)
+        self.assertEqual(report["modes"], ["basic", "strict"])
+        for row in report["cases"]:
+            self.assertEqual(
+                [(entry["stage"], entry["mode"]) for entry in row["stages"]],
+                [("oracle", ""), ("gglint", "basic"), ("gglint", "strict")],
+            )
+
+    def assert_log_files(self, runs: list[dict[str, str]]) -> None:
+        identities: set[tuple[int, int]] = set()
+        for run in runs:
+            for stream in ("stdout", "stderr"):
+                path = Path(run[stream])
+                info = path.stat()
+                identity = (info.st_dev, info.st_ino)
+                with self.subTest(path=path):
+                    self.assertEqual(file_hash(path), run[stream + "_sha256"])
+                    self.assertNotIn(identity, identities)
+                identities.add(identity)
+
     def test_invalid_lint_evidence_fails_primary_and_repeat_jobs(self) -> None:
         warning = EvidenceTests.diagnostic(severity="warn")
         valid = json.dumps(warning)
@@ -862,7 +932,13 @@ class ReplayCacheTests(unittest.TestCase):
                 (self.root / "repeat.jsonl").write_text(second)
                 out = self.root / phase
                 job = self.replay(
-                    out, "--only", "alpha", "--stage", "logos-lint", "--logos", str(self.go)
+                    out,
+                    "--only",
+                    "alpha",
+                    "--stage",
+                    "logos-lint",
+                    "--logos",
+                    str(self.go),
                 )
                 report = json.loads((out / "report.json").read_text())
                 stage = report["cases"][0]["stages"][-1]
@@ -871,7 +947,9 @@ class ReplayCacheTests(unittest.TestCase):
                 self.assertEqual(stage["assessment"]["status"], expected)
                 if phase != "primary":
                     self.assertEqual(stage["repeat_assessment"]["status"], expected)
-                self.assertEqual(job.returncode, 0 if phase == "valid" else 1, job.stderr)
+                self.assertEqual(
+                    job.returncode, 0 if phase == "valid" else 1, job.stderr
+                )
                 self.assertEqual(report["counts"], {"pass": 1, expected: 1})
 
     def test_implicit_cache_reused_within_run_then_released(self) -> None:
