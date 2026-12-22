@@ -39,6 +39,7 @@ func (p *Proxy) clientRequest(ctx context.Context, m *message) {
 func (p *Proxy) initialize(m *message) {
 	if params, err := decode(m.Params); err == nil {
 		p.rememberRoots(params)
+		p.plaintextHover = prefersPlaintextHover(params)
 		dropPositionEncodings(params)
 		if raw, err := encode(params); err == nil {
 			m.Params = raw
@@ -46,6 +47,23 @@ func (p *Proxy) initialize(m *message) {
 	}
 	p.addPending(m.ID, pending{method: m.Method})
 	p.send(p.server, m)
+}
+
+func prefersPlaintextHover(params any) bool {
+	root, _ := params.(map[string]any)
+	caps, _ := root["capabilities"].(map[string]any)
+	doc, _ := caps["textDocument"].(map[string]any)
+	hover, _ := doc["hover"].(map[string]any)
+	formats, _ := hover["contentFormat"].([]any)
+	for _, format := range formats {
+		switch format {
+		case "plaintext":
+			return true
+		case "markdown":
+			return false
+		}
+	}
+	return false
 }
 
 func dropPositionEncodings(params any) {
@@ -80,6 +98,20 @@ func (p *Proxy) target(path string) (*lowered, bool) {
 	return lw, lw != nil && lw.fresh
 }
 
+func (p *Proxy) localHintParams(m *message, params any) (json.RawMessage, error) {
+	obj, ok := params.(map[string]any)
+	if !ok || m.Method != "textDocument/hover" || p.opts.Hints == nil {
+		return m.Params, nil
+	}
+	const key = "logosPlaintextHover"
+	if _, supplied := obj[key]; !supplied && !p.plaintextHover {
+		return m.Params, nil
+	}
+	obj[key] = p.plaintextHover
+	defer delete(obj, key)
+	return encode(obj)
+}
+
 func (p *Proxy) request(ctx context.Context, m *message) {
 	params, err := decode(m.Params)
 	if err != nil {
@@ -104,6 +136,12 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 		return
 	}
 	tb := p.tables.Load()
+	localParams, err := p.localHintParams(m, params)
+	if err != nil {
+		p.fail(m.ID, codeRequestFailed, err.Error())
+		return
+	}
+	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: localParams}
 	out := &message{ID: m.ID, Method: m.Method, Params: m.Params}
 	if params != nil {
 		if out.Params, err = encode(tb.toLowered().rewrite(params, lw)); err != nil {
@@ -111,7 +149,6 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 			return
 		}
 	}
-	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: m.Params}
 	if m.Method == "textDocument/codeAction" {
 		pend.fixVersion, pend.fixHas = p.docVersion(path)
 	}

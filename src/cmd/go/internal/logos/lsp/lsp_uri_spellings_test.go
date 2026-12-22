@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -67,11 +68,15 @@ func TestProxyFileURIMappingRejectsAmbiguity(t *testing.T) {
 	dir := filepath.Join(root, "sub")
 	base := pathURI(dir)
 	for _, ext := range []string{".lgo", ".go"} {
+		backslashWant := ""
+		if runtime.GOOS != "windows" {
+			backslashWant = filepath.Join(root, "sub\\x"+ext)
+		}
 		for _, tt := range []struct{ suffix, want string }{
 			{"/%78" + ext, filepath.Join(dir, "x"+ext)},
 			{"/x%20%23" + ext, filepath.Join(dir, "x #"+ext)},
 			{"%2fx" + ext, ""},
-			{"%5Cx" + ext, ""},
+			{"%5Cx" + ext, backslashWant},
 			{"/x" + ext + "?q=1", ""},
 			{"/x" + ext + "#frag", ""},
 		} {
@@ -79,6 +84,71 @@ func TestProxyFileURIMappingRejectsAmbiguity(t *testing.T) {
 				t.Errorf("docPath(%q) = %q, want %q", base+tt.suffix, got, tt.want)
 			}
 		}
+	}
+}
+
+func TestProxyBackslashDirectoryTracksAndForwards(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a backslash is a path separator on Windows, not a name character")
+	}
+	root := t.TempDir()
+	p := initProxy(t, root)
+	notify := func(method string, params any) {
+		t.Helper()
+		raw, err := encode(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+	}
+	forwarded := func(method, uri string) bool {
+		found := false
+		for {
+			select {
+			case m := <-p.toServer:
+				if m.Method != method {
+					continue
+				}
+				var params struct {
+					TextDocument struct {
+						URI string `json:"uri"`
+					} `json:"textDocument"`
+				}
+				if err := jsonv2.Unmarshal(m.Params, &params); err == nil && params.TextDocument.URI == uri {
+					found = true
+				}
+			default:
+				return found
+			}
+		}
+	}
+	path := filepath.Join(root, `back\slash`, "x.go")
+	uri := pathURI(path)
+	if !strings.Contains(uri, "%5C") {
+		t.Fatalf("pathURI(%q) = %q, want a %%5C-encoded backslash", path, uri)
+	}
+	notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "go", Version: 1, Text: "package p\n",
+	}})
+	openForwarded := forwarded("textDocument/didOpen", uri)
+	notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: uri, Version: 2},
+		ContentChanges: []contentChange{{Text: "package p // edited\n"}},
+	})
+	changeForwarded := forwarded("textDocument/didChange", uri)
+	p.st.mu.Lock()
+	var got string
+	var version int
+	tracked := false
+	if doc := p.st.docs[path]; doc != nil {
+		tracked = true
+		version = doc.version
+		got = string(doc.text.data)
+	}
+	oversized := p.st.oversized[path] != nil
+	p.st.mu.Unlock()
+	if !tracked || oversized || version != 2 || got != "package p // edited\n" || !openForwarded || !changeForwarded {
+		t.Errorf("document in backslash directory = tracked %v, oversized %v, version %d, text %q, forwarded open %v, forwarded change %v, want tracked at version 2 with the edited text, forwarded for %q", tracked, oversized, version, got, openForwarded, changeForwarded, uri)
 	}
 }
 
@@ -98,12 +168,16 @@ func TestProxyDoesNotForwardForeignLogosNotifications(t *testing.T) {
 	}
 	// Neither foreign nor ambiguous local URIs may fall through to raw forwarding.
 	base := f.uri("sub")
-	for _, uri := range []string{
+	foreign := []string{
 		outside + "/notes.txt",
 		"untitled:foo.lgo",
 		outside + "/foreign.lgo", outside + "/encoded.%6Cgo",
-		base + "%2Fx.lgo", base + "%5cx.lgo", base + "/x.lgo?q=1", base + "/x.lgo#frag",
-	} {
+		base + "%2Fx.lgo", base + "/x.lgo?q=1", base + "/x.lgo#frag",
+	}
+	if runtime.GOOS == "windows" {
+		foreign = append(foreign, base+"%5cx.lgo")
+	}
+	for _, uri := range foreign {
 		notify(textDocumentItem{URI: uri, LanguageID: "logos", Version: 1, Text: aLgo})
 	}
 	notify(textDocumentItem{URI: goURI, LanguageID: "go", Version: 1, Text: "package plain\n"})

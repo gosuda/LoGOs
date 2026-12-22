@@ -58,7 +58,7 @@ func BenchmarkVetRetention(b *testing.B) {
 			for b.Loop() {
 				for _, vet := range vets {
 					dep := vet.Deps[0]
-					_, _, files := builder.buildActionID(dep)
+					_, _, files, _, _, _ := builder.buildActionID(dep)
 					dep.inputSnapshot = &inputSnapshot{files: files}
 					if err := dep.inputSnapshot.captureFileInfo(); err != nil {
 						b.Fatal(err)

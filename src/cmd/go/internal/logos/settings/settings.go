@@ -31,6 +31,7 @@ type Flags struct {
 	Env          Env
 	Roots        []string
 	Opt          string
+	OptSet       bool
 	Pedantic     bool
 	PedanticSet  bool
 	JSON         bool
@@ -94,7 +95,7 @@ func Load(modRoot string, flags Flags) (*Settings, error) {
 	if flags.Logos {
 		prog = "logos"
 	}
-	if flags.Opt != "" {
+	if flags.OptSet || flags.Opt != "" {
 		if validOptLevel(flags.Opt) {
 			level = flags.Opt
 		} else {

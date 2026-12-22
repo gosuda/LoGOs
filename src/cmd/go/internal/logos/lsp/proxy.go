@@ -99,7 +99,8 @@ type Proxy struct {
 	// and keyed by normalized path for file URIs and by URI for opaque
 	// schemes; text overlays compiler buffers without admitting
 	// workspace sources.
-	untrackedGo map[string]*untrackedGoDoc
+	untrackedGo    map[string]*untrackedGoDoc
+	plaintextHover bool
 
 	mu            sync.Mutex
 	files         map[string]*lowered

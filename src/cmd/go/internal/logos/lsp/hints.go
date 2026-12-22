@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 
 	"cmd/go/internal/logos/hints"
 )
@@ -187,7 +186,14 @@ func mergeHover(base, extra any) any {
 	if bk == "" || bk != ek || !ok1 || !ok2 {
 		return base
 	}
-	bc["value"] = strings.Join([]string{bv, ev}, "\n\n---\n\n")
+	sep := "\n\n---\n\n"
+	if bk == "plaintext" {
+		sep = "\n\n"
+	}
+	bc["value"] = bv + sep + ev
+	if b["range"] == nil && e["range"] != nil {
+		b["range"] = e["range"]
+	}
 	return base
 }
 
