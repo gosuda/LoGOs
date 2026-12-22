@@ -802,7 +802,11 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 				continue
 			}
 			for _, dep := range p.Internal.Imports {
-				exportsOf[dep.ImportPath] = dep.Export
+				export := logosNativeExports[dep]
+				if export == "" {
+					export = dep.Export
+				}
+				exportsOf[dep.ImportPath] = export
 			}
 			testHintsByPackage[p] = logosHints(p, logosStage)
 		}
@@ -977,6 +981,10 @@ func stageLogosTestPackage(p *load.Package) {
 	}
 	if p.Internal.TestmainGo == nil {
 		dir := filepath.Join(logosStage, filepath.FromSlash(p.Desc()))
+		if logosVariantDirs == nil {
+			logosVariantDirs = make(map[*load.Package]string)
+		}
+		logosVariantDirs[p] = dir
 		flags = append(flags, "-logos.eject="+dir, "-logos.eject_importpath="+p.ImportPath)
 		p.Internal.LogosEject = true
 	}

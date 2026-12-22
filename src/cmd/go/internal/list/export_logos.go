@@ -41,10 +41,12 @@ func logosStageDir(p *load.Package, stage string) string {
 }
 
 func logosSeparateStages(pkgs []*load.Package) {
-	if logosStage == "" || !*listExport {
+	if logosStage == "" {
 		return
 	}
-	logosVariantDirs = make(map[*load.Package]string)
+	if logosVariantDirs == nil {
+		logosVariantDirs = make(map[*load.Package]string)
+	}
 	for _, p := range load.PackageList(pkgs) {
 		if !p.Internal.LogosEject || p.Desc() == p.ImportPath {
 			continue
@@ -133,11 +135,11 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 			}
 			p.CompiledGoFiles = slices.Clone(original)
 			files, err := logosFiles(p, logosStage)
-			logosPrepared[p] = files
 			if err != nil {
 				logosExportError(p, err)
 				continue
 			}
+			logosPrepared[p] = files
 			if err := logosLoweredImports(p, original); err != nil {
 				logosExportError(p, err)
 				continue
