@@ -51,3 +51,41 @@ func TestBareCRIsALineEnding(t *testing.T) {
 		t.Errorf("position after a carriage return and newline = %v, want {2 0}", got)
 	}
 }
+
+func TestSplitCRLFBatchedEdits(t *testing.T) {
+	doc := newText([]byte("a\nb"))
+	changed, ok := applyChanges(doc, []contentChange{
+		{
+			Range: &Range{Start: Position{Line: 0, Character: 1}, End: Position{Line: 0, Character: 1}},
+			Text:  "\r",
+		},
+		{
+			Range: &Range{Start: Position{Line: 1, Character: 0}, End: Position{Line: 1, Character: 0}},
+			Text:  "x",
+		},
+	})
+	if !ok {
+		t.Fatal("batched inserts splitting a line ending were rejected")
+	}
+	if got := string(changed.data); got != "a\r\nxb" {
+		t.Errorf("batched inserts = %q, want %q", got, "a\r\nxb")
+	}
+
+	doc = newText([]byte("package p;\rvar X = 1\n"))
+	changed, ok = applyChanges(doc, []contentChange{
+		{
+			Range: &Range{Start: Position{Line: 1, Character: 0}, End: Position{Line: 1, Character: 0}},
+			Text:  "\n",
+		},
+		{
+			Range: &Range{Start: Position{Line: 1, Character: 4}, End: Position{Line: 1, Character: 5}},
+			Text:  "Y",
+		},
+	})
+	if !ok {
+		t.Fatal("batched insert and replace splitting a line ending were rejected")
+	}
+	if got := string(changed.data); got != "package p;\r\nvar Y = 1\n" {
+		t.Errorf("batched insert and replace = %q, want %q", got, "package p;\r\nvar Y = 1\n")
+	}
+}

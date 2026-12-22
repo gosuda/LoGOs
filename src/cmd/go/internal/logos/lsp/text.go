@@ -253,7 +253,11 @@ func (b *batch) lineStart(line int) (int, bool) {
 			if skip {
 				j++
 			}
-			return off + b.pieceBreakEnd(p, j), true
+			end := b.pieceBreakEnd(p, j)
+			if end == p.hi-p.lo && i+1 < len(b.pieces) && b.endsCR(p) && b.startsLF(&b.pieces[i+1]) {
+				end++
+			}
+			return off + end, true
 		}
 		breaks += eff
 		off += p.hi - p.lo
