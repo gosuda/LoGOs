@@ -22,15 +22,23 @@ import (
 	"sync"
 
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/str"
 )
 
 type compiledPkg struct {
 	Dir        string
+	ImportPath string
 	Standard   bool
+	DepOnly    bool
 	GoFiles    []string
 	LogosFiles []compiledFile
 	LogosHints json.RawMessage
 	LogosDiags []json.RawMessage
+	Error      *packageListError
+}
+
+type packageListError struct {
+	Err string
 }
 
 type compiledFile struct {
@@ -181,6 +189,7 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 	root := filepath.Clean(dir)
 	var pkgs []compiledPkg
 	var foundRoot bool
+	var count int
 	dec := json.NewDecoder(bytes.NewReader(stdout))
 	for {
 		var p compiledPkg
@@ -189,10 +198,14 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 		} else if err != nil {
 			return nil, nil, fmt.Errorf("decoding logos list -compiled output: %w", err)
 		}
+		count++
 		if p.Dir == "" {
-			return nil, nil, fmt.Errorf("decoding logos list -compiled output: package %d has no Dir", len(pkgs)+1)
+			if p.DepOnly && p.ImportPath != "" && p.Error != nil && p.Error.Err != "" {
+				continue
+			}
+			return nil, nil, fmt.Errorf("decoding logos list -compiled output: package %d has no Dir", count)
 		}
-		if filepath.Clean(p.Dir) == root {
+		if sameDir(p.Dir, root) {
 			foundRoot = true
 		}
 		pkgs = append(pkgs, p)
@@ -201,6 +214,12 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 		return nil, nil, fmt.Errorf("logos list printed no package for %s: %s", root, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
 	}
 	return pkgs, stderr, nil
+}
+
+func sameDir(a, b string) bool {
+	a = filepath.Clean(a)
+	b = filepath.Clean(b)
+	return str.HasFilePathPrefix(a, b) && str.HasFilePathPrefix(b, a)
 }
 
 func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[string][]Diagnostic {

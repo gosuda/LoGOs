@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -66,6 +67,30 @@ func runListOutcome(mode string) int {
 		}
 		if err := json.NewEncoder(os.Stderr).Encode(map[string]string{
 			"schema_version": "1.0", "file": filepath.Join(dir, "a.lgo"), "message": "declared and not used: x",
+		}); err != nil {
+			return fail(err)
+		}
+		return 0
+	case "missing-import":
+		if err := out.Encode(map[string]any{
+			"ImportPath": "example.com/missing",
+			"DepOnly":    true,
+			"Incomplete": true,
+			"Error": map[string]any{
+				"ImportStack": []string{"example.com/app"},
+				"Pos":         filepath.Join(dir, "a.go") + ":3:8",
+				"Err":         "no required module provides package example.com/missing",
+			},
+		}); err != nil {
+			return fail(err)
+		}
+	case "drive-case":
+		volume := filepath.VolumeName(dir)
+		rootDir := strings.ToUpper(volume) + dir[len(volume):]
+		if err := out.Encode(map[string]any{
+			"Dir":        rootDir,
+			"GoFiles":    []string{"a.lgo"},
+			"LogosDiags": []any{map[string]string{"schema_version": "1.0", "file": filepath.Join(rootDir, "a.lgo"), "message": "unused x"}},
 		}); err != nil {
 			return fail(err)
 		}
@@ -244,5 +269,55 @@ func TestListReturnsOverlayCleanupError(t *testing.T) {
 				t.Errorf("Lower lost primary failure: %v", err)
 			}
 		})
+	}
+}
+
+func TestListAcceptsMissingImportDependency(t *testing.T) {
+	testenv.MustHaveExec(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	t.Setenv(listOutcomeEnv, "missing-import")
+	path := filepath.Join(dir, "a.lgo")
+	buffers := map[string][]byte{path: []byte("package a\nfunc f() { x := 1 }\n")}
+	low, err := newToolchain(exe).Lower(t.Context(), dir, buffers)
+	if err != nil {
+		t.Fatalf("Lower with missing-import dependency: %v", err)
+	}
+	if len(low.Files) != 0 {
+		t.Errorf("Lower.Files = %v; want no files", low.Files)
+	}
+	if !slices.Equal(low.Missing, []string{path}) {
+		t.Errorf("Lower.Missing = %v; want [%s]", low.Missing, path)
+	}
+	depDir := filepath.Join(dir, "dep")
+	if !slices.Equal(low.Dirs, []string{depDir, dir}) {
+		t.Errorf("Lower.Dirs = %v; want [%s %s]", low.Dirs, depDir, dir)
+	}
+}
+
+func TestListAcceptsWindowsDriveCaseRoot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows drive-letter volume names")
+	}
+	testenv.MustHaveExec(t)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	volume := filepath.VolumeName(dir)
+	requested := strings.ToLower(volume) + dir[len(volume):]
+	t.Setenv(listOutcomeEnv, "drive-case")
+	path := filepath.Join(requested, "a.lgo")
+	buffers := map[string][]byte{path: []byte("package a\nfunc f() { x := 1 }\n")}
+	low, err := newToolchain(exe).Lower(t.Context(), requested, buffers)
+	if err != nil {
+		t.Fatalf("Lower with requested dir %s and drive-case root: %v", requested, err)
+	}
+	if len(low.Files) != 0 || len(low.Missing) != 1 || !strings.HasSuffix(low.Missing[0], "a.lgo") {
+		t.Errorf("Lower = %+v; want one missing a.lgo file and no files", low)
 	}
 }

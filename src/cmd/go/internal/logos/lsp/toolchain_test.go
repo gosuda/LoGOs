@@ -114,6 +114,25 @@ func TestToolchainLowersImportedLogosPackage(t *testing.T) {
 	}
 }
 
+func TestToolchainLowersLogosDependencyWithMissingImport(t *testing.T) {
+	root, tc := realWorkspace(t)
+	bDir := filepath.Join(root, "gomod", "b")
+	bPath := filepath.Join(bDir, "b.go")
+	aPath := filepath.Join(root, "lmod", "a", "a.lgo")
+	content := "package b\n\nimport (\n\t_ \"example.com/missing\"\n\t\"example.com/lmod/a\"\n)\n\nvar _ = a.Read\n"
+	if err := os.WriteFile(bPath, []byte(content), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	low, err := tc.Lower(t.Context(), bDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(low.Missing) != 0 || len(low.Files) != 1 || low.Files[0].Path != aPath {
+		t.Fatalf("lowering = %+v, want only %s lowered and nothing missing", low, aPath)
+	}
+}
+
 func TestToolchainWritesNoBinaryForMainPackage(t *testing.T) {
 	root, tc := realWorkspace(t)
 	appDir := filepath.Join(root, "lmod", "app")
@@ -519,5 +538,20 @@ func TestToolchainChildKeepsLogicalPWD(t *testing.T) {
 	}
 	if !slices.Contains(low.Dirs, linkDir) {
 		t.Errorf("closure dirs %v lack %s", low.Dirs, linkDir)
+	}
+}
+
+func TestSameDirWindowsVolumeCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows volume-name case requires Windows")
+	}
+	if !sameDir(`C:\work\app`, `c:\work\app`) {
+		t.Errorf("sameDir(C:\\work\\app, c:\\work\\app) = false, want true")
+	}
+	if sameDir(`C:\Work\app`, `c:\work\app`) {
+		t.Errorf("sameDir(C:\\Work\\app, c:\\work\\app) = true, want false: only the volume name is case-insensitive")
+	}
+	if sameDir(`C:\work\app`, `C:\work\other`) {
+		t.Errorf("sameDir(C:\\work\\app, C:\\work\\other) = true, want false")
 	}
 }
