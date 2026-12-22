@@ -9,7 +9,6 @@ import base64
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import signal
@@ -40,11 +39,9 @@ CGO_OPTIONS = (
     "CC", "CXX", "FC", "PKG_CONFIG", "CGO_CFLAGS", "CGO_CPPFLAGS",
     "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
 )
-TARGET_FIELDS = (
-    "GOOS", "GOARCH", "GOEXPERIMENT", "CGO_ENABLED",
-    *dict.fromkeys(key for key, _ in TUNING.values()),
-    *CGO_OPTIONS,
-)
+TUNING_KEYS = tuple(dict.fromkeys(key for key, _ in TUNING.values()))
+TARGET_FIELDS = ("GOOS", "GOARCH", "GOEXPERIMENT", "CGO_ENABLED", *TUNING_KEYS, *CGO_OPTIONS)
+ORACLE_ENV_KEYS = ("GOOS", "GOARCH", "GOEXPERIMENT", *TUNING_KEYS, *CGO_OPTIONS)
 SUCCESS = {"pass", "clean", "findings"}
 BLOCKERS = (
     "module lookup disabled by GOPROXY=off",
@@ -687,47 +684,83 @@ def toolchain_identity(
     return identity
 
 
-def target_profile(case: Case) -> dict[str, str]:
-    arch = os.environ.get("GOARCH")
-    if not arch:
-        machine = platform.machine().lower()
-        arch = {
-            "x86_64": "amd64", "aarch64": "arm64", "i386": "386",
-            "i686": "386", "x86": "386", "armv7l": "arm", "armv6l": "arm",
-            "loongarch64": "loong64",
-        }.get(machine, machine)
-    profile = {
-        "GOOS": os.environ.get("GOOS") or platform.system().lower(),
-        "GOARCH": arch,
-        "GOEXPERIMENT": "",
-        "CGO_ENABLED": str(case.cgo),
-        **{key: os.environ[key] for key in CGO_OPTIONS if key in os.environ},
-    }
-    if case.cgo:
-        clang = profile["GOOS"] in {"darwin", "ios", "freebsd", "openbsd"}
-        defaults = {
-            "CC": "clang" if clang else "gcc",
-            "CXX": "clang++" if clang else "g++",
-            "FC": "gfortran",
-            "PKG_CONFIG": "pkg-config",
-            "CGO_CFLAGS": "-O2 -g",
-            "CGO_CPPFLAGS": "",
-            "CGO_CXXFLAGS": "-O2 -g",
-            "CGO_FFLAGS": "-O2 -g",
-            "CGO_LDFLAGS": "-O2 -g",
-        }
-        for key, value in defaults.items():
-            profile[key] = profile.get(key) or value
+def oracle_query(binary: Path, cwd: Path, log: Path) -> tuple[Run, dict[str, object]]:
+    run = execute(
+        (str(binary), "env", "-json", *ORACLE_ENV_KEYS, "GOVERSION"),
+        cwd,
+        {"GOENV": "off"},
+        log,
+        30,
+    )
+    if run.error or run.timed_out or run.returncode != 0:
+        return run, {}
+    try:
+        return run, obj(decode(Path(run.stdout).read_text()))
+    except (OSError, TypeError, ValueError, UnicodeError):
+        return run, {}
+
+
+def with_arena(raw: str) -> str:
+    tokens = [
+        token.strip()
+        for token in (raw or "").split(",")
+        if token.strip() and token.strip() not in ("logosarena", "nologosarena")
+    ]
+    tokens.append("logosarena")
+    return ",".join(tokens)
+
+
+def arena_enabled(work: Path) -> bool:
+    try:
+        with (Path(work) / "logos.toml").open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, ValueError):
+        return True
+    build = data.get("build")
+    if not isinstance(build, dict):
+        return True
+    return build.get("arena") is not False
+
+
+def target_profile(
+    case: Case, oracle: dict[str, object] | None = None
+) -> dict[str, str]:
+    profile = {"GOEXPERIMENT": "", "CGO_ENABLED": str(case.cgo)}
+    source = oracle or {}
+    for key in ("GOOS", "GOARCH", "GOEXPERIMENT"):
+        value = source.get(key)
+        if isinstance(value, str) and value:
+            profile[key] = value
+    arch = os.environ.get("GOARCH") or profile.get("GOARCH", "")
     if arch in TUNING:
         key, default = TUNING[arch]
-        profile[key] = os.environ.get(key) or default
+        if key in os.environ:
+            profile[key] = os.environ[key]
+        elif "GOARCH" in os.environ:
+            profile[key] = default
+        else:
+            value = source.get(key)
+            if isinstance(value, str):
+                profile[key] = value
+    for key in ("GOOS", "GOARCH", *CGO_OPTIONS):
+        if key in os.environ:
+            profile[key] = os.environ[key]
     return profile
 
 
 def environment(
-    case: Case, binary: Path, modules: Path, cache: Path, jobs: int
+    case: Case,
+    binary: Path,
+    modules: Path,
+    cache: Path,
+    jobs: int,
+    oracle: dict[str, object] | None = None,
+    experiment: str | None = None,
 ) -> dict[str, str]:
     cache.mkdir(parents=True, exist_ok=True)
+    profile = target_profile(case, oracle)
+    if experiment is not None:
+        profile["GOEXPERIMENT"] = experiment
     return {
         "PATH": f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}",
         "GOCACHE": str(cache),
@@ -739,7 +772,7 @@ def environment(
         "GOPROXY": "off",
         "GOSUMDB": "off",
         "GOTELEMETRY": "off",
-        **target_profile(case),
+        **profile,
         "GOMAXPROCS": str(jobs),
         "GOFLAGS": f"-mod=readonly -buildvcs=false -p={jobs}",
         **{key: os.environ[key] for key in ("GOMEMLIMIT", "TMPDIR") if key in os.environ},
@@ -854,11 +887,14 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         },
     }
     save_report(report_path, report)
+    oracle_binary = binaries["oracle"]
+    assert oracle_binary is not None
+    host_env, oracle_env = oracle_query(oracle_binary, manifest.parent, out / "tools" / "go-env")
     versions: dict[str, object] = {}
     report["versions"] = versions
     for name, binary in binaries.items():
         if binary is not None:
-            env = environment(cases[0], binary, modules, caches / name, args.jobs)
+            env = environment(cases[0], binary, modules, caches / name, args.jobs, oracle_env)
             run = execute(
                 (str(binary), "version"), manifest.parent, env, out / "tools" / name, 30
             )
@@ -873,24 +909,6 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                         binary, env, manifest.parent, out / "tools" / f"{name}-identity"
                     ),
                 }
-    oracle_binary = binaries["oracle"]
-    assert oracle_binary is not None
-    host_env = execute(
-        (
-            str(oracle_binary),
-            "env",
-            "-json",
-            "GOOS",
-            "GOARCH",
-            "CC",
-            "CXX",
-            "GOVERSION",
-        ),
-        manifest.parent,
-        environment(cases[0], oracle_binary, modules, caches / "oracle", args.jobs),
-        out / "tools" / "go-env",
-        30,
-    )
     report["go_environment"] = {
         "run": asdict(host_env),
         "text": Path(host_env.stdout).read_text(errors="replace"),
@@ -940,7 +958,10 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     inputs = prepare_source(source, work, stage, policy)
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
-                    env = environment(case, driver, modules, caches / tool, args.jobs)
+                    experiment = target_profile(case, oracle_env)["GOEXPERIMENT"]
+                    if stage in ("logos", "logos-lint") and arena_enabled(work):
+                        experiment = with_arena(experiment)
+                    env = environment(case, driver, modules, caches / tool, args.jobs, oracle_env, experiment)
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
                     if stage == "gglint":
                         config = out / "config" / f"{case.id}.toml"

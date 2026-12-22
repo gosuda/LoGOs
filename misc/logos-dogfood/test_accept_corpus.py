@@ -303,13 +303,23 @@ class EffectiveTargetTests(TestCase):
         row = objects(report["cases"])[0]
         obj(row["case"])["cgo"] = 1
         attempts = {
-            "/".join(filter(None, (fixture.id, str(entry["stage"]), str(entry["mode"]), attempt))):
-            obj(obj(entry[attempt])["environment"])
+            "/".join(
+                filter(
+                    None, (fixture.id, str(entry["stage"]), str(entry["mode"]), attempt)
+                )
+            ): obj(obj(entry[attempt])["environment"])
             for entry in objects(row["stages"])
-            for attempt in ("run", "repeat") if attempt in entry
+            for attempt in ("run", "repeat")
+            if attempt in entry
         }
-        with patch.dict(os.environ, {"GOOS": "linux", "GOARCH": "amd64"}, clear=True):
-            profile = environment(cases[0], Path(sys.executable), self.root, self.root / "cache", 2)
+        with patch.dict(
+            os.environ,
+            {"GOOS": "linux", "GOARCH": "amd64", **CGO_OVERRIDES},
+            clear=True,
+        ):
+            profile = environment(
+                cases[0], Path(sys.executable), self.root, self.root / "cache", 2
+            )
         for env in attempts.values():
             env["CGO_ENABLED"] = "1"
             for key in CGO_OVERRIDES:
@@ -324,19 +334,30 @@ class EffectiveTargetTests(TestCase):
             **CGO_OVERRIDES,
         }
         for key, value in changes.items():
-            with self.subTest(key=key, defect="absent everywhere"), ExitStack() as stack:
-                for env in attempts.values():
-                    stack.enter_context(patch.dict(env))
-                    del env[key]
-                with self.assertRaisesRegex(ValueError, f"{fixture.id}/oracle/run: .*{key}"):
-                    accept(report, cases, self.root)
+            if key not in CGO_OVERRIDES:
+                with (
+                    self.subTest(key=key, defect="absent everywhere"),
+                    ExitStack() as stack,
+                ):
+                    for env in attempts.values():
+                        stack.enter_context(patch.dict(env))
+                        del env[key]
+                    with self.assertRaisesRegex(
+                        ValueError, f"{fixture.id}/oracle/run: .*{key}"
+                    ):
+                        accept(report, cases, self.root)
             for label, env in attempts.items():
                 for defect in ("absent", "changed"):
-                    with self.subTest(key=key, cell=label, defect=defect), patch.dict(env):
+                    with (
+                        self.subTest(key=key, cell=label, defect=defect),
+                        patch.dict(env),
+                    ):
                         if defect == "absent":
                             del env[key]
                         else:
-                            env[key] = value
+                            env[key] = (
+                                f"{value}-changed" if key in CGO_OVERRIDES else value
+                            )
                         with self.assertRaises(ValueError) as caught:
                             accept(report, cases, self.root)
                         self.assertIn(label, str(caught.exception))
@@ -364,7 +385,9 @@ class EffectiveTargetTests(TestCase):
                     env.update(GOOS="js" if arch == "wasm" else "linux", GOARCH=arch)
                     env[key] = level
                 self.assertIs(accept(report, cases, self.root)["accepted"], True)
-                candidate = obj(obj(cell(report, "decorder", "go")["run"])["environment"])
+                candidate = obj(
+                    obj(cell(report, "decorder", "go")["run"])["environment"]
+                )
                 del candidate[key]
                 with self.assertRaisesRegex(ValueError, f"decorder/go/run: .*{key}"):
                     accept(report, cases, self.root)
@@ -381,16 +404,50 @@ class EffectiveTargetTests(TestCase):
         for detail in ("fixture-semantics", "gglint", "strict", "repeat", "GOAMD64"):
             self.assertIn(detail, str(caught.exception))
 
+    def test_logos_experiment_is_explicit_and_bounded(self) -> None:
+        report = complete_report(self.root)
+        logos = obj(
+            obj(cell(report, "fixture-semantics", "logos")["run"])["environment"]
+        )
+        with patch.dict(logos, {"GOEXPERIMENT": "logosarena"}):
+            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        with patch.dict(logos, {"GOEXPERIMENT": "none"}), self.assertRaises(ValueError):
+            accept(report, manifest_cases(), self.root)
+        go = obj(obj(cell(report, "fixture-semantics", "go")["run"])["environment"])
+        with (
+            patch.dict(go, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+
     def test_default_target_is_explicit(self) -> None:
+        oracle: dict[str, object] = {
+            "GOOS": "solaris",
+            "GOARCH": "arm",
+            "GOARM": "6",
+            "GOEXPERIMENT": "",
+        }
         with patch.dict(os.environ, clear=True):
             profile = environment(
-                manifest_cases()[0], Path(sys.executable), self.root, self.root / "cache", 2
+                manifest_cases()[0],
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
+                oracle,
             )
-        self.assertTrue(profile.get("GOOS"))
-        self.assertTrue(profile.get("GOARCH"))
-        tuning = {"amd64": "GOAMD64", "arm64": "GOARM64"}.get(profile["GOARCH"])
-        if tuning:
-            self.assertTrue(profile.get(tuning))
+            default = environment(
+                manifest_cases()[0],
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
+            )
+        self.assertEqual(profile["GOOS"], oracle["GOOS"])
+        self.assertEqual(profile["GOARCH"], oracle["GOARCH"])
+        self.assertEqual(profile["GOARM"], oracle["GOARM"])
+        self.assertNotIn("GOOS", default)
+        self.assertNotIn("GOARCH", default)
 
     def test_child_target_matches_evidence(self) -> None:
         overrides = {
@@ -414,17 +471,27 @@ class EffectiveTargetTests(TestCase):
         )
         with patch.dict(os.environ, overrides, DOGFOOD_UNRELATED="not evidence"):
             profile = environment(
-                replace(manifest_cases()[0], cgo=1), Path(sys.executable), self.root, self.root / "cache", 2
+                replace(manifest_cases()[0], cgo=1),
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
             )
             explicit = {"GOOS": "linux", "GOARCH": "arm64", "GOARM64": "v8.0"}
-            for label, env in (("bare", {}), ("profile", profile), ("explicit", explicit)):
+            for label, env in (
+                ("bare", {}),
+                ("profile", profile),
+                ("explicit", explicit),
+            ):
                 with self.subTest(label=label):
                     run = execute(command, self.root, env, self.root / label, 5)
                     self.assertEqual(run.returncode, 0, run.error)
                     child = obj(decode(Path(run.stdout).read_text(encoding="utf-8")))
                     self.assertNotIn("DOGFOOD_UNRELATED", run.environment)
                     for field in overrides:
-                        self.assertEqual(child[field], run.environment.get(field), field)
+                        self.assertEqual(
+                            child[field], run.environment.get(field), field
+                        )
                     if label == "bare":
                         self.assertNotEqual(child["GOARM64"], "v8.1")
                     elif label == "explicit":

@@ -25,6 +25,7 @@ from run import (
     Case,
     Run,
     Source,
+    arena_enabled,
     assess_build,
     assess_lint,
     canonical,
@@ -32,9 +33,11 @@ from run import (
     execute,
     file_hash,
     prepare_source,
+    target_profile,
     tree_hash,
     verify_policy,
     verify_source,
+    with_arena,
     within,
 )
 
@@ -572,6 +575,87 @@ class PolicyTests(unittest.TestCase):
             prepare_source(source, self.work, "logos", self.policy)
         self.assertEqual((self.source.path / "logos.toml").read_bytes(), original)
         self.assertEqual((self.work / "logos.toml").read_bytes(), original)
+
+
+class TargetProfileTests(unittest.TestCase):
+    def case(self) -> Case:
+        return Case.parse(
+            {
+                "id": "source",
+                "source_kind": "git",
+                "source": "source",
+                "module": "example.com/source",
+                "upstream": "https://example.com/source",
+                "revision": "a" * 40,
+                "cohort": "reference",
+                "backend": "go-only",
+                "cgo": 1,
+                "operation": "test",
+            }
+        )
+
+    def test_oracle_target_replaces_host_guesses(self) -> None:
+        oracle = {
+            "GOOS": "solaris",
+            "GOARCH": "arm",
+            "GOARM": "6",
+            "GOEXPERIMENT": "jsonv2",
+            "CC": "gcc",
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOOS"], oracle["GOOS"])
+        self.assertEqual(profile["GOARCH"], oracle["GOARCH"])
+        self.assertEqual(profile["GOARM"], oracle["GOARM"])
+        self.assertEqual(profile["GOEXPERIMENT"], oracle["GOEXPERIMENT"])
+        self.assertNotIn("CC", profile)
+        self.assertNotIn("CXX", profile)
+
+    def test_explicit_overrides_win(self) -> None:
+        oracle = {
+            "GOOS": "linux",
+            "GOARCH": "arm64",
+            "GOARM64": "v8.0",
+            "CC": "gcc",
+        }
+        env = {
+            "GOOS": "freebsd",
+            "GOARCH": "amd64",
+            "GOAMD64": "v3",
+            "CC": "clang",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOOS"], "freebsd")
+        self.assertEqual(profile["GOARCH"], "amd64")
+        self.assertEqual(profile["GOAMD64"], "v3")
+        self.assertEqual(profile["CC"], "clang")
+        self.assertNotIn("GOARM64", profile)
+
+    def test_no_guess_without_oracle_or_env(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            profile = target_profile(self.case(), {})
+        self.assertNotIn("GOOS", profile)
+        self.assertNotIn("GOARCH", profile)
+        self.assertNotIn("CC", profile)
+        self.assertEqual(profile["GOEXPERIMENT"], "")
+        self.assertEqual(profile["CGO_ENABLED"], "1")
+
+    def test_with_arena(self) -> None:
+        self.assertEqual(with_arena(""), "logosarena")
+        self.assertEqual(with_arena("jsonv2"), "jsonv2,logosarena")
+        self.assertEqual(with_arena("nologosarena"), "logosarena")
+        self.assertEqual(
+            with_arena("jsonv2,nologosarena"), "jsonv2,logosarena"
+        )
+        self.assertEqual(with_arena("jsonv2,logosarena"), "jsonv2,logosarena")
+
+    def test_arena_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "logos.toml"
+            self.assertTrue(arena_enabled(Path(temporary)))
+            config.write_text("[build]\narena = false\n")
+            self.assertFalse(arena_enabled(Path(temporary)))
 
 
 FAKE_GO = """\

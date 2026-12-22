@@ -32,6 +32,7 @@ from run import (
     string,
     strings,
     verify_policy,
+    with_arena,
 )
 
 MODES = ("basic", "standard", "strict")
@@ -248,20 +249,36 @@ def check_invocation(
     for key, value in required.items():
         require(env.get(key) == value, f"{cell}: {key} differs from the case")
     require("GOEXPERIMENT" in env, f"{cell}: missing GOEXPERIMENT")
+    base = target.get("GOEXPERIMENT", "")
+    allowed = {base}
+    if stage in ("logos", "logos-lint"):
+        allowed.add(with_arena(base))
+    require(
+        env["GOEXPERIMENT"] in allowed,
+        f"{cell}: GOEXPERIMENT differs from {case.id}/oracle/run",
+    )
     if case.cgo:
         for key in CGO_OPTIONS:
+            if key not in target:
+                continue
             require(
                 key in env and (key == "CGO_CPPFLAGS" or bool(env[key].strip())),
                 f"{cell}: missing {key}",
             )
     for key in TARGET_FIELDS:
-        require(env.get(key) == target.get(key), f"{cell}: {key} differs from {case.id}/oracle/run")
+        if key == "GOEXPERIMENT":
+            continue
+        require(
+            env.get(key) == target.get(key),
+            f"{cell}: {key} differs from {case.id}/oracle/run",
+        )
     for key in ("GOOS", "GOARCH"):
         require(bool(env.get(key)), f"{cell}: missing {key}")
     if env["GOARCH"] in TUNING:
         key, default = TUNING[env["GOARCH"]]
-        require(key in env and (bool(env[key]) or not default), f"{cell}: missing {key}")
-    require(not env.get("GOEXPERIMENT"), f"{cell}: unexpected GOEXPERIMENT override")
+        require(
+            key in env and (bool(env[key]) or not default), f"{cell}: missing {key}"
+        )
     driver = tools["oracle"] if stage == "gglint" else binary
     require(
         command.environment.get("PATH", "").split(os.pathsep)[0] == str(driver.parent),
@@ -324,7 +341,9 @@ def check_case(
                     entry["repeat_inputs"] == entry["inputs"], "repeat input changed"
                 )
                 repeat = read_run(entry.get("repeat"), root)
-                check_invocation(repeat, case, stage, mode, tools, jobs, root, target, "repeat")
+                check_invocation(
+                    repeat, case, stage, mode, tools, jobs, root, target, "repeat"
+                )
                 require(
                     (repeat.command, repeat.cwd, repeat.environment)
                     == (command.command, command.cwd, command.environment),
