@@ -106,6 +106,7 @@ type groupStage[S, R any, D Discarder[R]] struct {
 
 	yield   func(R, error) bool
 	gdone   <-chan struct{}
+	pdone   <-chan struct{}
 	g       *Group
 	cancel  context.CancelFunc
 	wake    chan struct{}
@@ -159,21 +160,28 @@ func (s *groupStage[S, R, D]) start(ctx context.Context, yield func(R, error) bo
 	g, gctx := NewGroup(segCtx, 0)
 	monitorBounded(g)
 	s.g, s.cancel, s.gdone = g, cancel, gctx.Done()
+	s.pdone = ctx.Done()
 	s.wake = make(chan struct{}, 1)
 	s.cond.L = &s.mu
 	s.buf = make(map[int]groupItem[R])
+}
+
+func (s *groupStage[S, R, D]) ended() bool {
+	select {
+	case <-s.gdone:
+		return true
+	case <-s.pdone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *groupStage[S, R, D]) live() bool {
 	if s.stopped || s.headErr != nil {
 		return false
 	}
-	select {
-	case <-s.gdone:
-		return false
-	default:
-		return true
-	}
+	return !s.ended()
 }
 
 func (s *groupStage[S, R, D]) pulling() bool {
@@ -209,6 +217,8 @@ func (s *groupStage[S, R, D]) fromChan(src <-chan S) {
 		case <-s.wake:
 		case <-s.gdone:
 			return
+		case <-s.pdone:
+			return
 		}
 	}
 }
@@ -240,6 +250,7 @@ func (s *groupStage[S, R, D]) await() {
 	select {
 	case <-s.wake:
 	case <-s.gdone:
+	case <-s.pdone:
 	}
 }
 
@@ -337,9 +348,7 @@ func (s *groupStage[S, R, D]) finish(it groupItem[R]) {
 	defer s.mu.Unlock()
 	if it.err != nil {
 		if s.failureErr == nil || it.idx < s.failureIdx {
-			select {
-			case <-s.gdone:
-			default:
+			if !s.ended() {
 				s.failureIdx, s.failureErr = it.idx, it.err
 			}
 		}

@@ -258,3 +258,85 @@ func TestGroupSeqDeliversFinishedResultsWhenTheSourceYields(t *testing.T) {
 		})
 	}
 }
+
+type delayedAfterFunc struct {
+	id int
+	f  func()
+}
+
+type delayedParentContext struct {
+	context.Context
+	done      chan struct{}
+	afters    []delayedAfterFunc
+	nextAfter int
+}
+
+func (p *delayedParentContext) Done() <-chan struct{} {
+	return p.done
+}
+
+func (p *delayedParentContext) Err() error {
+	select {
+	case <-p.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func (p *delayedParentContext) AfterFunc(f func()) (stop func() bool) {
+	id := p.nextAfter
+	p.nextAfter++
+	p.afters = append(p.afters, delayedAfterFunc{id: id, f: f})
+	return func() bool {
+		for i, a := range p.afters {
+			if a.id == id {
+				p.afters = slices.Delete(p.afters, i, i+1)
+				return true
+			}
+		}
+		return false
+	}
+}
+
+func (p *delayedParentContext) closeDone() {
+	close(p.done)
+}
+
+func (p *delayedParentContext) propagate() {
+	afters := p.afters
+	p.afters = nil
+	for _, a := range afters {
+		a.f()
+	}
+}
+
+func TestGroupSeqEarlierFailureSurvivesParentCancelBeforeGroupCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		parent := &delayedParentContext{Context: context.Background(), done: make(chan struct{})}
+		readErr := errors.New("read failure")
+		releaseSource := make(chan struct{})
+		src := func(yield func(int) bool) {
+			if yield(0) && yield(1) {
+				<-releaseSource
+			}
+		}
+		seq := GroupSeq[int, int, LeaveResultOpen[int]](parent, 2, src, func(_ context.Context, i int) (int, bool, error) {
+			if i == 0 {
+				<-parent.Done()
+				return 0, false, parent.Err()
+			}
+			return 0, false, readErr
+		})
+		c := startStage(seq, nil)
+		synctest.Wait()
+		parent.closeDone()
+		synctest.Wait()
+		parent.propagate()
+		close(releaseSource)
+		d := finished(t, c)
+		if len(d.rs) != 0 || d.pan != nil || !errors.Is(d.err, readErr) {
+			t.Fatalf("results = %v, panic = %v, err = %v, want no values, no panic and read failure", d.rs, d.pan, d.err)
+		}
+	})
+}
