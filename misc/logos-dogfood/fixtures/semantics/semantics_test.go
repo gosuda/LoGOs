@@ -78,14 +78,26 @@ func TestOverlappingCopyAndAppend(t *testing.T) {
 		}
 	}
 	for n := 0; n <= 33; n++ {
-		xs := make([]int, n, 2*n)
-		for i := range xs {
-			xs[i] = i + 1
-		}
-		xs = append(xs, xs...)
-		for i, v := range xs {
-			if v != i%n+1 {
-				t.Fatalf("append n=%d index=%d: got %d", n, i, v)
+		for _, capacity := range [...]int{2 * n, n} {
+			xs := make([]int, n, capacity)
+			for i := range xs {
+				xs[i] = i + 1
+			}
+			alias := xs
+			xs = append(xs, xs...)
+			if len(xs) != 2*n {
+				t.Fatalf("append n=%d cap=%d: got length %d, want %d", n, capacity, len(xs), 2*n)
+			}
+			for i := range n {
+				if xs[i] != i+1 || xs[n+i] != i+1 {
+					t.Fatalf("append n=%d cap=%d index=%d: got %d and %d, want %d", n, capacity, i, xs[i], xs[n+i], i+1)
+				}
+			}
+			if n > 0 {
+				xs[0] = 0
+				if reused := alias[0] == 0; reused != (capacity == 2*n) {
+					t.Fatalf("append n=%d cap=%d: reused backing array = %t", n, capacity, reused)
+				}
 			}
 		}
 	}

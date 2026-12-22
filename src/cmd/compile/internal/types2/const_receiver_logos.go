@@ -1294,19 +1294,6 @@ func logosMarkReadonlyCapability(fn *Func) {
 	fn.SetLogosReadonly(true)
 }
 
-func logosConcreteReadonlySatisfiedNil(f, m *Func) bool {
-	if !logosIfaceMethodReadonly(m) {
-		return true
-	}
-	if f == nil {
-		return false
-	}
-	if f.LogosReadonly() {
-		return true
-	}
-	return false
-}
-
 func (check *Checker) logosImportedReadonly(fn *Func) bool {
 	if fn == nil {
 		return false

@@ -1,0 +1,146 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Early snapshot of a promoted private interface method with an argument
+# must use the builtin recover and panic, not caller locals with those
+# names. A valid receiver runs cleanup on failure. A nil receiver raises
+# the original panic. Native and ejected runs must match.
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok valid-cleanup$'
+stdout '^ok valid-builtins-unused$'
+stdout '^ok nil-original-panic$'
+stdout '^ok nil-builtins-unused$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"example.com/dep/lib"
+)
+
+var primary = errors.New("primary")
+
+var failed bool
+
+var fakeRecoverCalled bool
+
+var fakePanicCalled bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+func validCase() (err error) {
+	recover := func() any {
+		fakeRecoverCalled = true
+		return "fake-recover"
+	}
+	panic := func(v any) {
+		fakePanicCalled = true
+		_ = v
+	}
+	_ = recover
+	_ = panic
+	errdefer lib.NewIface("valid").Cleanup("arg")?
+	return primary
+}
+
+func nilInner() (err error) {
+	recover := func() any {
+		fakeRecoverCalled = true
+		return "fake-recover"
+	}
+	panic := func(v any) {
+		fakePanicCalled = true
+		_ = v
+	}
+	_ = recover
+	_ = panic
+	errdefer lib.NewNilIface().Cleanup("arg")?
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func nilCase() (panicked bool, recovered any) {
+	defer func() {
+		recovered = recover()
+		panicked = recovered != nil
+	}()
+	_ = nilInner()
+	return false, nil
+}
+
+func main() {
+	err := validCase()
+	check("valid-cleanup", errors.Is(err, primary) && errors.Is(err, lib.ErrClose) && strings.Join(lib.Log, ",") == "cleanup:valid:arg")
+	check("valid-builtins-unused", !fakeRecoverCalled && !fakePanicCalled)
+
+	fakeRecoverCalled = false
+	fakePanicCalled = false
+	lib.Log = nil
+	panicked, recovered := nilCase()
+	check("nil-original-panic", panicked && recovered != nil && fmt.Sprint(recovered) != "fake-recover" && len(lib.Log) == 0)
+	check("nil-builtins-unused", !fakeRecoverCalled && !fakePanicCalled)
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/lib/lib.lgo --
+package lib
+
+import "errors"
+
+var Log []string
+
+var ErrClose = errors.New("close")
+
+type pipe struct{ name string }
+
+func (p *pipe) Cleanup(arg string) error {
+	Log = append(Log, "cleanup:"+p.name+":"+arg)
+	return ErrClose
+}
+
+type closer interface{ Cleanup(string) error }
+
+type Iface struct{ closer }
+
+func NewIface(name string) *Iface { return &Iface{&pipe{name}} }
+
+func NewNilIface() *Iface { return &Iface{} }

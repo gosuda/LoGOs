@@ -1,0 +1,124 @@
+# Repeated reads of a relative name in different directories must remain
+# separate cache inputs. Change files in place so directory mtimes alone
+# cannot account for the misses.
+
+[short] skip
+
+env DEDUP_TEST_ENV=one:$WORK
+go build -o $WORK/stamp$GOEXE ./stamp
+exec $WORK/stamp$GOEXE old first/input.txt second/input.txt
+
+# Inspect the test binary's log as well as cmd/go's interpretation of it.
+go test -c -o $WORK/dedup.test$GOEXE .
+exec $WORK/dedup.test$GOEXE -test.testlogfile=$WORK/inputs.log
+grep -count=2 '^getenv DEDUP_TEST_ENV$' $WORK/inputs.log
+grep -count=2 '^stat input\.txt$' $WORK/inputs.log
+grep -count=2 '^open input\.txt$' $WORK/inputs.log
+
+go test -v .
+! stdout '\(cached\)'
+stdout 'inputs: one:.* first second'
+go test -v .
+stdout '\(cached\)'
+
+env DEDUP_TEST_ENV=two:$WORK
+go test -v .
+! stdout '\(cached\)'
+stdout 'inputs: two:.* first second'
+go test -v .
+stdout '\(cached\)'
+
+cp first_changed.txt first/input.txt
+exec $WORK/stamp$GOEXE old first/input.txt
+go test -v .
+! stdout '\(cached\)'
+stdout 'inputs: two:.* first-updated second'
+go test -v .
+stdout '\(cached\)'
+
+cp second_changed.txt second/input.txt
+exec $WORK/stamp$GOEXE old second/input.txt
+go test -v .
+! stdout '\(cached\)'
+stdout 'inputs: two:.* first-updated second-updated'
+go test -v .
+stdout '\(cached\)'
+stdout 'inputs: two:.* first-updated second-updated'
+go test -v -count=1 .
+! stdout '\(cached\)'
+stdout 'inputs: two:.* first-updated second-updated'
+
+# An open of a too-new file prevents caching, even after a stat of the
+# same name. Neither run may reuse a result.
+exec $WORK/stamp$GOEXE future second/input.txt
+go test -v .
+! stdout '\(cached\)'
+go test -v .
+! stdout '\(cached\)'
+stdout 'inputs: two:.* first-updated second-updated'
+
+-- go.mod --
+module example.com/dedup
+
+go 1.24
+-- dedup_test.go --
+package dedup
+
+import (
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestInputs(t *testing.T) {
+	var env string
+	read := func() string {
+		var data []byte
+		for range 3 {
+			env = os.Getenv("DEDUP_TEST_ENV")
+			if _, err := os.Stat("input.txt"); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			data, err = os.ReadFile("input.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return strings.TrimSpace(string(data))
+	}
+	t.Chdir("first")
+	first := read()
+	if err := os.Chdir("../second"); err != nil {
+		t.Fatal(err)
+	}
+	second := read()
+	t.Logf("inputs: %s %s %s", env, first, second)
+}
+-- stamp/main.go --
+package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	stamp := time.Unix(1_000_000_000, 0)
+	if os.Args[1] == "future" {
+		stamp = time.Now().Add(time.Hour)
+	}
+	for _, name := range os.Args[2:] {
+		if err := os.Chtimes(name, stamp, stamp); err != nil {
+			panic(err)
+		}
+	}
+}
+-- first/input.txt --
+first
+-- second/input.txt --
+second
+-- first_changed.txt --
+first-updated
+-- second_changed.txt --
+second-updated
