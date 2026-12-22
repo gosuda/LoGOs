@@ -50,6 +50,7 @@ type compiledFile struct {
 type listRun struct {
 	key   string
 	pkgs  []compiledPkg
+	back  map[string]string
 	diags map[string][]Diagnostic
 	hints map[string]json.RawMessage
 }
@@ -258,6 +259,11 @@ func (r *listRun) respell(spelled map[string]string) {
 		diags[dir] = append(diags[dir], list...)
 	}
 	r.diags = diags
+	for backing, path := range r.back {
+		if to, ok := spelled[filepath.Dir(path)]; ok {
+			r.back[backing] = filepath.Join(to, filepath.Base(path))
+		}
+	}
 	hints := make(map[string]json.RawMessage, len(r.hints))
 	for dir, report := range r.hints {
 		if to, ok := spelled[dir]; ok {
@@ -504,6 +510,21 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if last != nil && last.key == key {
 		return last, nil
 	}
+	last, err := t.load(ctx, dir, buffers)
+	if err != nil {
+		return nil, err
+	}
+	last.key = key
+	last.back = nil
+	t.mu.Lock()
+	if t.generation == generation {
+		t.last = last
+	}
+	t.mu.Unlock()
+	return last, nil
+}
+
+func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
 	runDir, runBuffers, spelled := moduleRunDir(dir, buffers)
 	attempts := []runAttempt{{}}
 	if atTempRoot(runDir) {
@@ -513,7 +534,7 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	} else if gopathAutoPreserve(runDir) {
 		attempts = append(attempts, runAttempt{forceVirtual: true})
 	}
-	last = nil
+	var last *listRun
 	var err error
 	for _, att := range attempts {
 		var run *listRun
@@ -533,16 +554,10 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 		return nil, err
 	}
 	last.respell(spelled)
-	last.key = key
-	t.mu.Lock()
-	if t.generation == generation {
-		t.last = last
-	}
-	t.mu.Unlock()
 	return last, nil
 }
 
-func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[string][]byte, att runAttempt) (*listRun, error) {
+func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[string][]byte, att runAttempt) (run *listRun, err error) {
 	overlayBuffers := buffers
 	if !att.suppressVirtual && (att.forceVirtual || (!dirHasModuleContext(dir) && !gopathAutoPreserve(dir))) {
 		path, data, ok, verr := virtualGoMod(dir, buffers, att.forceVirtual)
@@ -585,6 +600,7 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 	}
 	last := &listRun{
 		pkgs:  pkgs,
+		back:  ov.back,
 		diags: parseCompiledDiags(stderr, ov, pkgs),
 		hints: make(map[string]json.RawMessage, len(pkgs)),
 	}
@@ -639,6 +655,10 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 	if err != nil {
 		return nil, err
 	}
+	return last.lowering(buffers), nil
+}
+
+func (last *listRun) lowering(buffers map[string][]byte) *Lowering {
 	low := &Lowering{}
 	for _, p := range last.pkgs {
 		if p.Standard {
@@ -675,7 +695,7 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 			low.Files = append(low.Files, file)
 		}
 	}
-	return low, nil
+	return low
 }
 
 func compiledLoweredFile(path string, f compiledFile, buffers map[string][]byte) (LoweredFile, error) {

@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 
 	"cmd/go/internal/logos/hints"
@@ -20,6 +21,61 @@ type HintsFunc func(method string, params, hints json.RawMessage) (json.RawMessa
 type HintsJSONFunc func(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error)
 
 type CodeActionsFunc func(diags [][]byte, src []byte, rng json.RawMessage) ([]hints.CodeAction, error)
+
+func includeCopiedTryOperands(raw json.RawMessage, dir string, back map[string]string, fresh map[string]*lowered) json.RawMessage {
+	report, err := hints.Decode(raw)
+	if err != nil {
+		return raw
+	}
+	changed := false
+	for _, file := range report.Files {
+		path := filepath.Clean(file.File)
+		if source, ok := back[path]; ok {
+			path = source
+		} else if !filepath.IsAbs(path) {
+			if report.Package != "" && filepath.Dir(path) == filepath.FromSlash(report.Package) {
+				path = filepath.Base(path)
+			}
+			path = filepath.Join(dir, path)
+		}
+		if filepath.Dir(path) != dir {
+			continue
+		}
+		lw := fresh[path]
+		if lw == nil || len(file.Sites) == 0 {
+			continue
+		}
+		pm := lw.pm
+		starts := make(map[int]int)
+		for _, segment := range pm.Segments {
+			if segment.Orig >= 0 {
+				starts[segment.Orig+segment.Len] = segment.Orig
+			}
+		}
+		for i := range file.Sites {
+			site := &file.Sites[i]
+			if site.Kind != hints.SiteTry {
+				continue
+			}
+			end, ok := pm.orig.checkedOffset(Position(site.Range.Start))
+			if !ok || end >= len(pm.orig.data) || pm.orig.data[end] != '?' {
+				continue
+			}
+			if start, ok := starts[end]; ok {
+				site.Range.Start = hints.Position(pm.orig.position(start))
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		return raw
+	}
+	return data
+}
 
 func servesHints(method string) bool {
 	return method == "textDocument/inlayHint" || method == "textDocument/hover"
@@ -48,6 +104,9 @@ func (p *Proxy) mergeHints(ctx context.Context, pend pending, result any) any {
 	hints, st, err := p.packageHints(ctx, pend.path)
 	if err != nil {
 		p.logf("hints for %s: %v", pend.path, err)
+		return result
+	}
+	if _, ok := p.opts.Compiler.(*toolchain); ok && (!pend.fixHas || pend.fixVersion != st.gen || pend.lw != nil && p.tables.Load().bySrc[pend.path] != pend.lw) {
 		return result
 	}
 	raw, err := p.opts.Hints(pend.method, pend.params, hints)
@@ -104,6 +163,12 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u == nil {
 		return hintsSnapshot{}
 	}
+	if _, ok := p.opts.Compiler.(*toolchain); ok {
+		if u.dirty || !u.hintsOK {
+			return hintsSnapshot{}
+		}
+		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints}
+	}
 	consumer := u
 	if u.hintsOK {
 		consumer = nil
@@ -126,6 +191,9 @@ func (p *Proxy) hintsFresh(st hintsSnapshot) bool {
 func (p *Proxy) hintsFreshLocked(st hintsSnapshot) bool {
 	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
 		return false
+	}
+	if st.hit && st.versions == nil {
+		return true
 	}
 	remaining := 0
 	for path := range st.versions {
