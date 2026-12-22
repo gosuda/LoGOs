@@ -689,6 +689,26 @@ func joinLogos() (err error) {
 	return errFirst
 }
 
+var pairCalls int
+var pairBodyDone bool
+var pairEarly bool
+
+func pairFailure(e error) (int, error) {
+	pairCalls++
+	if !pairBodyDone {
+		pairEarly = true
+	}
+	return 42, e
+}
+
+func joinPairLogos() (err error) {
+	e := errSecond
+	defer pairFailure(e)?
+	e = errFirst
+	pairBodyDone = true
+	return e
+}
+
 func joinHand() (err error) {
 	defer func() {
 		if e := failSecond(); e != nil {
@@ -705,6 +725,11 @@ func joinHand() (err error) {
 func joinCase(name string, f func() error) {
 	err := f()
 	check(name, errors.Is(err, errFirst) && errors.Is(err, errSecond) && err.Error() == "first\nsecond", fmt.Sprint(err))
+}
+
+func checkPair() {
+	err := joinPairLogos()
+	check("defer-pair", errors.Is(err, errFirst) && errors.Is(err, errSecond) && err.Error() == "first\nsecond" && pairCalls == 1 && !pairEarly, fmt.Sprint(err, " pairCalls=", pairCalls, " pairEarly=", pairEarly))
 }
 
 type typedBox struct{ msg string }
@@ -973,6 +998,7 @@ func sortedCopy(vs []string) []string {
 //logos:allow(correctness::unbounded_channel_op)
 //logos:allow(slop::discarded_error)
 func main() {
+	checkPair()
 	orderCase("loop3", func() error { return loop3Logos(4) }, func() error { return loop3Hand(4) })
 	orderCase("range-int", func() error { return rangeIntLogos(4) }, func() error { return rangeIntHand(4) })
 	orderCase("range-slice", func() error { return rangeSliceLogos([]int{3, 1, 2}) }, func() error { return rangeSliceHand([]int{3, 1, 2}) })

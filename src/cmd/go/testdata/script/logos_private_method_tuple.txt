@@ -1,0 +1,83 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+stdout '^pair: 11:7$'
+stdout '^calls: 1$'
+cp stdout $WORK/privtuple-stdout.txt
+
+logos eject -o out
+exists out/main.go
+exists out/go.mod
+cd out
+go run .
+cmp stdout $WORK/privtuple-stdout.txt
+# SPEC 0.3: ejected output builds with upstream go1.27.2 from $UPROOT1272.
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/privtuple-stdout.txt
+go vet ./...
+exec $GOROOT/bin/gofmt -l .
+! stdout .
+cd ..
+cd ..
+
+-- m/go.mod --
+module example.com/privtuple
+
+go 1.27
+
+require example.com/privdep v0.0.0
+
+replace example.com/privdep v0.0.0 => ../dep
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/privdep/priv"
+)
+
+type Sink struct{}
+
+func (Sink) Consume(v any, o int?) string {
+	n := v.(interface{ Value() int }).Value()
+	return fmt.Sprintf("%d:%d", n, o ?? 0)
+}
+
+func main() {
+	fmt.Println("pair:", Sink{}.Consume(priv.Produce()))
+	fmt.Println("calls:", priv.Calls())
+}
+
+-- dep/go.mod --
+module example.com/privdep
+
+go 1.27
+
+-- dep/priv/priv.lgo --
+package priv
+
+type hidden struct {
+	v int
+}
+
+func (h hidden) Value() int {
+	return h.v
+}
+
+var calls int
+
+func Produce() (hidden, int) {
+	calls++
+	return hidden{v: 11}, 7
+}
+
+func Calls() int {
+	return calls
+}

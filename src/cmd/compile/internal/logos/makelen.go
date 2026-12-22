@@ -22,6 +22,9 @@ func (w ctWalker) ctMakeLen(c *syntax.CallExpr) (syntax.Expr, []syntax.Stmt, boo
 	found := false
 	for _, dim := range dimensions {
 		syntax.Inspect(dim, func(n syntax.Node) bool {
+			if isConstantNode(n) {
+				return false
+			}
 			op, ok := lenProduct(n)
 			if ok {
 				found = true
@@ -70,7 +73,7 @@ func (fl *fileLower) lowerMakeLen() {
 }
 
 func (fl *fileLower) isMakeCall(c *syntax.CallExpr) bool {
-	name, ok := c.Fun.(*syntax.Name)
+	name, ok := syntax.Unparen(c.Fun).(*syntax.Name)
 	if !ok {
 		return false
 	}
@@ -88,6 +91,9 @@ func (fl *fileLower) makeLenProducts() []*syntax.Operation {
 		}
 		for _, arg := range c.ArgList[min(1, len(c.ArgList)):] {
 			syntax.Inspect(arg, func(m syntax.Node) bool {
+				if isConstantNode(m) {
+					return false
+				}
 				if op, ok := lenProduct(m); ok && !seen[op] {
 					seen[op] = true
 					out = append(out, op)
@@ -101,24 +107,24 @@ func (fl *fileLower) makeLenProducts() []*syntax.Operation {
 	return out
 }
 
+func isConstantNode(n syntax.Node) bool {
+	expr, ok := n.(syntax.Expr)
+	if !ok {
+		return false
+	}
+	return expr.GetTypeInfo().Value != nil
+}
+
 func lenProduct(n syntax.Node) (*syntax.Operation, bool) {
 	op, ok := n.(*syntax.Operation)
 	if !ok || op.Op != syntax.Mul || op.Y == nil {
 		return nil, false
 	}
 	tv := op.GetTypeInfo()
-	if tv.Value != nil || !isIntegerType(tv.Type) {
+	if tv.Value != nil || tv.Type == nil || !types2.AllInteger(tv.Type) {
 		return nil, false
 	}
 	return op, true
-}
-
-func isIntegerType(t types2.Type) bool {
-	if t == nil {
-		return false
-	}
-	b, ok := types2.Unalias(t).Underlying().(*types2.Basic)
-	return ok && b.Info()&types2.IsInteger != 0
 }
 
 // spliceMakeLen wraps the product in _logos_rt.MulLen without covering the

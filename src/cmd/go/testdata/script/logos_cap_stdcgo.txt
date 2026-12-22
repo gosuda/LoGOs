@@ -32,9 +32,9 @@ cd ..
 env GOEXPERIMENT=logosfastcgo
 cd fmainok
 logos build -o $WORK/bin/stdcgookfast$GOEXE ./cmdfast
+cd ..
 go tool nm $WORK/bin/stdcgookfast$GOEXE
 stdout 'runtime\.logosCgocallFast'
-cd ..
 env GOEXPERIMENT=
 
 -- main/go.mod --

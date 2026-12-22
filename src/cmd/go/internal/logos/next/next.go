@@ -13,6 +13,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/build/constraint"
+	"go/parser"
+	"go/token"
 	"internal/logosfile"
 	"io"
 	"maps"
@@ -20,6 +23,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"cmd/go/internal/base"
@@ -190,10 +194,11 @@ func runNext(ctx context.Context, cmd *base.Command, args []string) {
 }
 
 type scanState struct {
-	files    map[string]*fileWork
-	order    []string
-	tasks    []planTask
-	snapshot *moduleSnapshot
+	files      map[string]*fileWork
+	order      []string
+	tasks      []planTask
+	snapshot   *moduleSnapshot
+	standalone map[string]bool
 }
 
 func scanModule(ctx context.Context, moddir string) *scanState {
@@ -341,6 +346,9 @@ func buildNextTestMain(ctx context.Context, moduleLoader *modload.Loader, opts l
 	}
 	pmain, _, _, perr := load.TestPackagesFor(moduleLoader, ctx, opts, p, nil)
 	if perr != nil {
+		if load.LogosReportJSONError(perr) {
+			base.ExitIfErrors()
+		}
 		base.Fatalf("logos next: %v", perr)
 	}
 	if pmain == nil {
@@ -424,6 +432,25 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 	}
 	s.order = slices.Sorted(maps.Values(known))
 	s.checkRenameOrder()
+	s.standalone = make(map[string]bool)
+	for _, rel := range s.order {
+		if s.files[rel] != nil || strings.HasSuffix(rel, "_test.go") {
+			continue
+		}
+		var data []byte
+		if s.snapshot != nil {
+			data = s.snapshot.sources[rel].data
+		} else {
+			var err error
+			data, err = os.ReadFile(filepath.Join(moddir, rel))
+			if err != nil {
+				base.Fatalf("logos next: %v", err)
+			}
+		}
+		if isStandaloneTool(data) {
+			s.standalone[rel] = true
+		}
+	}
 	s.assignTasks()
 }
 
@@ -526,6 +553,13 @@ func walkNextCollect(known map[string]string, moddir, path string) error {
 	if err != nil {
 		return err
 	}
+	info, err := os.Stat(real)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
 	modReal, err := filepath.EvalSymlinks(moddir)
 	if err != nil {
 		return err
@@ -623,6 +657,8 @@ func (s *scanState) assignTasks() {
 				const testVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in TestGoFiles or XTestGoFiles, then run logos test -c . to compile only, using the same matching settings for both commands"
 				if strings.HasSuffix(rel, "_test.go") {
 					verifyCmd = testVerifyCmd
+				} else if s.standalone[rel] {
+					verifyCmd = fmt.Sprintf("manual verification required: this file is a standalone tool (package main with a //go:build ignore constraint), so it is not a member of its directory's package and a directory build cannot select it without conflicting with that package; work from the converted file's package directory, retain the original invocation's target, tags, and other required build settings, and verify the converted file by name instead: logos build -o <temporary-output> %s, plus any companion files from the original invocation using those same matching settings (the filename is shown with POSIX shell quoting when needed; in PowerShell, pass the exact filename in single quotes, doubling each single quote it contains; in Windows Command Prompt, pass the exact filename in double quotes, but for a filename containing %%, which Command Prompt expands even inside double quotes, run the command from PowerShell instead)", shellQuoteWord(lgoName(filepath.Base(rel))))
 				} else {
 					verifyCmd = regularVerifyCmd
 				}
@@ -645,6 +681,118 @@ func (s *scanState) assignTasks() {
 			s.tasks = append(s.tasks, task)
 		}
 	}
+}
+
+// isStandaloneTool reports whether source is a standalone tool: a package
+// main file whose effective build constraint requires the "ignore" tag.
+// Such files are excluded from package builds and run by naming the file,
+// so a directory build cannot verify the converted file when the directory
+// also holds a library package.
+func isStandaloneTool(source []byte) bool {
+	source = bytes.TrimPrefix(source, []byte("\xef\xbb\xbf"))
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, "", source, parser.PackageClauseOnly|parser.ParseComments)
+	if err != nil || f.Name.Name != "main" {
+		return false
+	}
+	trimmed, goBuild, ok := standaloneHeader(source)
+	if !ok {
+		return false
+	}
+	if goBuild != nil {
+		expr, err := constraint.Parse(string(goBuild))
+		return err == nil && requiresIgnoreTag(expr)
+	}
+	for len(trimmed) > 0 {
+		line := trimmed
+		trimmed = nil
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, trimmed = line[:i], line[i+1:]
+		}
+		text := string(bytes.TrimSpace(line))
+		if !constraint.IsPlusBuild(text) {
+			continue
+		}
+		expr, err := constraint.Parse(text)
+		if err == nil && requiresIgnoreTag(expr) {
+			return true
+		}
+	}
+	return false
+}
+
+func standaloneHeader(content []byte) (trimmed, goBuild []byte, ok bool) {
+	end := 0
+	p := content
+	ended := false
+	inSlashStar := false
+Lines:
+	for len(p) > 0 {
+		line := p
+		if i := bytes.IndexByte(line, '\n'); i >= 0 {
+			line, p = line[:i], p[i+1:]
+		} else {
+			p = p[len(p):]
+		}
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 && !ended {
+			end = len(content) - len(p)
+			continue Lines
+		}
+		if !bytes.HasPrefix(line, []byte("//")) {
+			ended = true
+		}
+		if !inSlashStar && isGoBuildLine(line) {
+			if goBuild != nil {
+				return nil, nil, false
+			}
+			goBuild = line
+		}
+	Comments:
+		for len(line) > 0 {
+			if inSlashStar {
+				if i := bytes.Index(line, []byte("*/")); i >= 0 {
+					inSlashStar = false
+					line = bytes.TrimSpace(line[i+len("*/"):])
+					continue Comments
+				}
+				continue Lines
+			}
+			if bytes.HasPrefix(line, []byte("//")) {
+				continue Lines
+			}
+			if bytes.HasPrefix(line, []byte("/*")) {
+				inSlashStar = true
+				line = bytes.TrimSpace(line[len("/*"):])
+				continue Comments
+			}
+			break Lines
+		}
+	}
+	return content[:end], goBuild, true
+}
+
+func isGoBuildLine(line []byte) bool {
+	if !bytes.HasPrefix(line, []byte("//go:build")) {
+		return false
+	}
+	line = bytes.TrimSpace(line)
+	rest := line[len("//go:build"):]
+	return len(rest) == 0 || len(bytes.TrimSpace(rest)) < len(rest)
+}
+
+// requiresIgnoreTag reports whether the constraint expression requires
+// the special "ignore" build tag.
+func requiresIgnoreTag(x constraint.Expr) bool {
+	switch e := x.(type) {
+	case *constraint.TagExpr:
+		return e.Tag == "ignore"
+	case *constraint.AndExpr:
+		return requiresIgnoreTag(e.X) || requiresIgnoreTag(e.Y)
+	case *constraint.OrExpr:
+		return requiresIgnoreTag(e.X) && requiresIgnoreTag(e.Y)
+	}
+	return false
 }
 
 func (s *scanState) checkRenameOrder() {
@@ -706,6 +854,23 @@ func newLines(s string) int {
 
 func lgoName(rel string) string {
 	return strings.TrimSuffix(rel, ".go") + logosfile.Canonical
+}
+
+func shellQuoteWord(s string) string {
+	safe := s != ""
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			continue
+		}
+		if !strings.ContainsRune("@%_+=:,./-", r) {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
 func (s *scanState) planData() []byte {
