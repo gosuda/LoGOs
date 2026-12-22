@@ -1,0 +1,99 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=off
+cd main
+cp ../warn.toml logos.toml
+
+# A single reachable reflect sink produces one raw warning, even on an up-to-date build.
+logos build -json --json-diagnostics -o $WORK/app$GOEXE .
+exists $WORK/app$GOEXE
+stderr -count=1 '^\{.*"severity":"warn".*\}$'
+stderr 'capabilities::unauthorized_reflect'
+stderr 'example.com/replayprovider/look'
+stderr 'reflect\.TypeOf'
+! stdout 'schema_version|unauthorized_reflect'
+cp stderr warning
+logos build -json --json-diagnostics -o $WORK/app$GOEXE .
+! stdout 'schema_version|unauthorized_reflect'
+cmp stderr warning
+
+# Changing policy must invalidate the successful link. Restoring it must not replay a denial.
+cp ../deny.toml logos.toml
+! logos build -json --json-diagnostics -o $WORK/app$GOEXE .
+stdout '"Action":"build-fail"'
+! stdout 'schema_version|unauthorized_reflect'
+stderr -count=1 '^\{.*"severity":"deny".*\}$'
+stderr 'capabilities::unauthorized_reflect'
+! stderr '"severity":"warn"'
+cp ../warn.toml logos.toml
+logos build -json --json-diagnostics -o $WORK/app$GOEXE .
+! stdout 'schema_version|unauthorized_reflect'
+cmp stderr warning
+
+# Seed with diagnostics alone. Only ordinary linker text should move to build events.
+logos build --json-diagnostics -ldflags=-v -o $WORK/verbose$GOEXE .
+! stdout .
+stderr 'build mode:'
+stderr -count=1 '^\{.*"severity":"warn".*\}$'
+stderr 'capabilities::unauthorized_reflect'
+logos build -json --json-diagnostics -ldflags=-v -o $WORK/verbose$GOEXE .
+stdout '"Action":"build-output"'
+stdout 'build mode:'
+! stdout 'schema_version|unauthorized_reflect'
+cmp stderr warning
+
+# Reuse the default main target without relinking or repeating either stream.
+logos build --json-diagnostics -ldflags=-v .
+exists replay$GOEXE
+! stdout .
+stderr -count=1 'build mode:'
+stderr -count=1 '^\{.*"severity":"warn".*\}$'
+stderr 'capabilities::unauthorized_reflect'
+cp stderr installed
+logos build --json-diagnostics -ldflags=-v .
+! stdout .
+cmp stderr installed
+logos build --json-diagnostics -ldflags=-v -x .
+! stderr '[/\\]link(\.exe)? -o '
+stderr -count=1 'build mode:'
+stderr -count=1 '^\{.*"severity":"warn".*\}$'
+
+# A verbose link of the same main package must not overwrite the quiet target's output.
+logos build -json --json-diagnostics -o $WORK/app$GOEXE .
+! stdout 'schema_version|unauthorized_reflect|build mode:'
+cmp stderr warning
+
+-- warn.toml --
+[capabilities]
+transitive_reflect = "warn"
+-- deny.toml --
+[capabilities]
+transitive_reflect = "deny"
+-- main/go.mod --
+module example.com/replay
+
+go 1.27
+
+require example.com/replayprovider v0.0.0
+replace example.com/replayprovider => ../provider
+-- main/main.go --
+package main
+
+import "example.com/replayprovider/look"
+
+func main() { look.Inspect(17) }
+-- provider/go.mod --
+module example.com/replayprovider
+
+go 1.27
+-- provider/look/look.go --
+package look
+
+import "reflect"
+
+var Type reflect.Type
+
+//go:noinline
+func Inspect(x any) {
+	Type = reflect.TypeOf(x)
+}
