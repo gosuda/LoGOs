@@ -117,14 +117,20 @@ func StaticCall(s *State, call *ir.CallExpr) {
 		return
 	}
 
+	var promoted *types.Field
 	baseTyp := types.ReceiverBaseType(typ)
 	if baseTyp != nil && !baseTyp.IsInterface() {
 		typecheck.CalcMethods(baseTyp)
 		for _, f := range baseTyp.AllMethods() {
 			if f.Sym == sel.Sel && f.Embedded != 0 && !types.IsInterfaceMethod(f.Type) {
-				return
+				promoted = f
+				break
 			}
 		}
+	}
+
+	if promoted != nil && (typ.IsPtr() && typ.Sym() != nil || !types.IsMethodApplicable(typ, promoted)) {
+		promoted = nil
 	}
 
 	dt := ir.NewTypeAssertExpr(sel.Pos(), sel.X, typ)
@@ -146,6 +152,28 @@ func StaticCall(s *State, call *ir.CallExpr) {
 		// the called function.
 		dt.UseNilPanic = true
 		dt.SetPos(call.Pos())
+	}
+
+	if promoted != nil {
+		fn := typecheck.NewMethodExpr(sel.Pos(), typ, sel.Sel)
+		if base.Flag.LowerM != 0 {
+			base.WarnfAt(call.Pos(), "devirtualizing %v to %v", sel, typ)
+		}
+		args := make([]ir.Node, 1+len(call.Args))
+		args[0] = typecheck.Expr(dt)
+		copy(args[1:], call.Args)
+		call.SetOp(ir.OCALLFUNC)
+		call.Fun = fn
+		call.Args = args
+		types.CheckSize(fn.Type())
+		switch ft := fn.Type(); ft.NumResults() {
+		case 0:
+		case 1:
+			call.SetType(ft.Result(0).Type)
+		default:
+			call.SetType(ft.ResultsTuple())
+		}
+		return
 	}
 
 	x := typecheck.XDotMethod(sel.Pos(), dt, sel.Sel, true)

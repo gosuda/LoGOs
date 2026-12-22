@@ -14,6 +14,16 @@ stderr 'ERROR \[capabilities::unauthorized_exec\]: Transitive dependency ''examp
 stderr 'example\.com/pdep\.\(\*Runner\)\.Run'
 cd ../..
 
+# A benign promoted call whose receiver type is known devirtualizes to
+# its wrapper, so an unrelated dependency type with a matching method
+# that is only boxed in an any does not make the build fail.
+cd benign/main
+logos build -o $WORK/bin/benign$GOEXE ./cmd
+! stderr 'capabilities::'
+[exec:echo] [!GOOS:windows] exec $WORK/bin/benign$GOEXE
+[exec:echo] [!GOOS:windows] stdout '^ok$'
+cd ../..
+
 # Wrappers whose target and owner are in the same package still share one
 # symbol, stay attributed to the dependency, and run when allowlisted.
 cd share/main
@@ -148,3 +158,62 @@ type Task struct{ Base }
 
 func NewJob(args ...string) *Job   { return &Job{args: args} }
 func NewTask(args ...string) *Task { return &Task{args: args} }
+
+-- benign/main/go.mod --
+module example.com/bmain
+
+go 1.27
+
+require example.com/rdep v0.0.0
+
+replace example.com/rdep => ../dep
+
+-- benign/main/logos.toml --
+[capabilities]
+transitive_exec = "deny"
+
+-- benign/main/cmd/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/rdep"
+)
+
+type Base struct{ n int }
+
+//go:noinline
+func (b *Base) RunJob() error { return nil }
+
+type LocalJob struct{ Base }
+
+var boxed any = &rdep.RemoteJob{}
+
+func main() {
+	var i interface{ RunJob() error } = &LocalJob{Base: Base{n: 1}}
+	if err := i.RunJob(); err != nil {
+		panic(err)
+	}
+	if boxed == nil {
+		panic("boxed is nil")
+	}
+	fmt.Println("ok")
+}
+
+-- benign/dep/go.mod --
+module example.com/rdep
+
+go 1.27
+
+-- benign/dep/dep.go --
+package rdep
+
+import "os/exec"
+
+type RemoteJob struct{ Path string }
+
+//go:noinline
+func (r *RemoteJob) RunJob() error {
+	return exec.Command("echo", "hi").Run()
+}
