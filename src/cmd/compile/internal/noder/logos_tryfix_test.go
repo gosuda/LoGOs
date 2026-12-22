@@ -906,6 +906,28 @@ func g1(x int) (int, error) {
 	}
 	return x + 1, nil
 }
+
+type labeller struct{}
+
+func (labeller) Label(s string) string { return s }
+
+func load() (int, error) {
+	calls++
+	if fail {
+		return 0, myErr("boom")
+	}
+	return 42, nil
+}
+
+func fetch() (string, error) {
+	calls++
+	if fail {
+		return "", myErr("boom")
+	}
+	return "x", nil
+}
+
+func sink(i int, s string) int { return i + len(s) }
 `
 	refused := []struct {
 		name      string
@@ -983,6 +1005,12 @@ func g1(x int) (int, error) {
 			wantDiags: 2,
 			wantCand:  0,
 			wantNote:  true,
+		},
+		{
+			name:      "optional_arg_interp_try",
+			compute:   "func compute() (int, error) {\n\tvar p *labeller?\n\tv := sink(load()?, p?.Label($\"{fetch()?}\") ?? \"\")\n\treturn v, nil\n}\n",
+			wantDiags: 2,
+			wantCand:  0,
 		},
 	}
 	for _, tc := range refused {

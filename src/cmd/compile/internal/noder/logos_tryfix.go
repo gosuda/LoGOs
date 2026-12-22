@@ -60,15 +60,15 @@ func logosFlushMisplacedTry(m *posMap, files []*syntax.File, info *types2.Info, 
 			first := multi && !plan.emitted
 			residual := residualArityOK(info, stmt)
 			switch {
-			case first && residual && unconditionalAncestors(stack, stmt) && enclosingReturnsError(info, fn) &&
+			case first && residual && allTriesUnconditional(f, plan.tries, stmt) && enclosingReturnsError(info, fn) &&
 				planOrderOK(stmt, plan.tries, src):
 				plan.emitted = true
-				r, offered = splitResult(splitRequest{info: info, fn: fn, stmt: stmt, src: src, tries: plan.tries})
+				r, offered = splitResult(splitRequest{info: info, fn: fn, file: f, stmt: stmt, src: src, tries: plan.tries})
 			case multi && plan.emitted:
 				r, offered = misplacedTryBare(info, t, "")
 			case plan.ok && len(plan.tries) == 1:
 				if residual && unconditionalAncestors(stack, stmt) && enclosingReturnsError(info, fn) {
-					r, offered = misplacedTryFix(info, fn, stmt, t, src, plan.tries[0])
+					r, offered = misplacedTryFix(info, fn, f, stmt, t, src, plan.tries[0])
 				}
 				if !offered {
 					r, offered = misplacedTryBare(info, t, plan.note)
@@ -235,28 +235,14 @@ func planOrderOK(stmt syntax.Stmt, tries []trySite, src []byte) bool {
 	}
 	ok := true
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
 		if !ok {
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.CallExpr:
-			s, ok1 := tryOffset(src, syntax.StartPos(n))
-			e, ok2 := callEnd(src, n)
-			if !ok1 || !ok2 {
-				ok = false
-				return false
-			}
-			for _, t := range tries {
-				ts, _ := tryOffset(src, syntax.StartPos(t.expr))
-				te, _ := tryOffset(src, syntax.EndPos(t.expr))
-				if s >= ts && e <= te {
-					return true
-				}
-			}
-			if e <= lastStart {
-				ok = false
-				return false
-			}
 		case *syntax.Operation:
 			if n.Op != syntax.Recv {
 				return true
@@ -289,7 +275,7 @@ func findTryStack(f *syntax.File, pos syntax.Pos) []syntax.Node {
 	return stack
 }
 
-func misplacedTryFix(info *types2.Info, fn syntax.Node, stmt syntax.Stmt, t *syntax.TryExpr, src []byte, site trySite) (lint.Result, bool) {
+func misplacedTryFix(info *types2.Info, fn syntax.Node, f *syntax.File, stmt syntax.Stmt, t *syntax.TryExpr, src []byte, site trySite) (lint.Result, bool) {
 	call, ok := syntax.Unparen(t.X).(*syntax.CallExpr)
 	if !ok || call != site.call {
 		return lint.Result{}, false
@@ -302,7 +288,7 @@ func misplacedTryFix(info *types2.Info, fn syntax.Node, stmt syntax.Stmt, t *syn
 	if !splitPreservesOrder(stmt, t, src) {
 		return lint.Result{}, false
 	}
-	r := splitRequest{info: info, fn: fn, stmt: stmt, src: src, tries: []trySite{site}}
+	r := splitRequest{info: info, fn: fn, file: f, stmt: stmt, src: src, tries: []trySite{site}}
 	return splitResult(r)
 }
 
@@ -493,12 +479,22 @@ func unconditionalAncestors(stack []syntax.Node, stmt syntax.Stmt) bool {
 		case *syntax.SelectorExpr, *syntax.IndexExpr,
 			*syntax.SliceExpr, *syntax.AssertExpr, *syntax.ParenExpr,
 			*syntax.CompositeLit, *syntax.KeyValueExpr, *syntax.ListExpr,
-			*syntax.TryExpr, *syntax.Operation, *syntax.CoalesceExpr:
+			*syntax.TryExpr, *syntax.Operation, *syntax.CoalesceExpr, *syntax.InterpExpr, *syntax.AssignStmt:
 		default:
 			return false
 		}
 	}
 	return false
+}
+
+func allTriesUnconditional(f *syntax.File, tries []trySite, stmt syntax.Stmt) bool {
+	for _, site := range tries {
+		_, stack := tryAt(f, site.expr.Pos())
+		if len(stack) == 0 || !unconditionalAncestors(stack, stmt) {
+			return false
+		}
+	}
+	return true
 }
 
 func splitPreservesOrder(stmt syntax.Stmt, t *syntax.TryExpr, src []byte) bool {
@@ -509,24 +505,14 @@ func splitPreservesOrder(stmt syntax.Stmt, t *syntax.TryExpr, src []byte) bool {
 	}
 	ok := true
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
 		if !ok {
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.CallExpr:
-			s, ok1 := tryOffset(src, syntax.StartPos(n))
-			e, ok2 := callEnd(src, n)
-			if !ok1 || !ok2 {
-				ok = false
-				return false
-			}
-			if s >= start && e <= end {
-				return true
-			}
-			if e <= start {
-				ok = false
-				return false
-			}
 		case *syntax.Operation:
 			if n.Op != syntax.Recv {
 				return true
@@ -562,6 +548,7 @@ func enclosingReturnsError(info *types2.Info, fn syntax.Node) bool {
 type splitRequest struct {
 	info  *types2.Info
 	fn    syntax.Node
+	file  *syntax.File
 	stmt  syntax.Stmt
 	src   []byte
 	tries []trySite
@@ -638,6 +625,36 @@ func returnSplitSuffix(r splitRequest) (string, bool) {
 	return "", true
 }
 
+func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr) bool {
+	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+	if !ok || f == nil {
+		return true
+	}
+	obj := info.Uses[name]
+	if obj == nil {
+		return true
+	}
+	var body *syntax.BlockStmt
+	for _, decl := range f.DeclList {
+		if fd, ok := decl.(*syntax.FuncDecl); ok && fd.Name.Pos() == obj.Pos() {
+			body = fd.Body
+			break
+		}
+	}
+	if body == nil {
+		return true
+	}
+	eff := false
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.CallExpr, *syntax.AssignStmt, *syntax.SendStmt:
+			eff = true
+		}
+		return !eff
+	})
+	return eff
+}
+
 func splitResult(r splitRequest) (lint.Result, bool) {
 	startPos := splitStmtStart(r.stmt)
 	start, ok1 := tryOffset(r.src, startPos)
@@ -712,6 +729,123 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		sg.bind = picked
 		sg.names = picked + suffixI
 	}
+	type extraSeg struct {
+		relStart, relEnd int
+		bind             string
+		hoist            string
+		call             *syntax.CallExpr
+	}
+	var extras []extraSeg
+	bail := false
+	syntax.Inspect(r.stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
+		call, isCall := n.(*syntax.CallExpr)
+		if !isCall || bail {
+			return !bail
+		}
+		s, ok1 := tryOffset(r.src, syntax.StartPos(call))
+		e, ok2 := callEnd(r.src, call)
+		if !ok1 || !ok2 {
+			bail = true
+			return false
+		}
+		for _, site := range sites {
+			if site.call == call {
+				return true
+			}
+		}
+		inTry := false
+		for i, sg := range segs {
+			if s < start+sg.callStart || e > start+sg.callEnd {
+				continue
+			}
+			inTry = true
+			for j, other := range segs {
+				if j != i && other.relStart >= sg.callStart && other.relEnd <= sg.callEnd && e <= start+other.relStart {
+					bail = true
+					return false
+				}
+			}
+		}
+		if inTry {
+			return true
+		}
+		cand := false
+		for _, sg := range segs {
+			if e <= start+sg.relStart {
+				cand = true
+				break
+			}
+		}
+		if cand {
+			extras = append(extras, extraSeg{relStart: s - start, relEnd: e - start, call: call})
+		}
+		return true
+	})
+	if bail {
+		return lint.Result{}, false
+	}
+	var maximal []extraSeg
+	for _, ex := range extras {
+		nested := false
+		for _, other := range extras {
+			if other.call != ex.call && other.relStart <= ex.relStart && ex.relEnd <= other.relEnd {
+				nested = true
+				break
+			}
+		}
+		if !nested {
+			maximal = append(maximal, ex)
+		}
+	}
+	extras = maximal
+	for _, ex := range extras {
+		if _, isName := syntax.Unparen(ex.call.Fun).(*syntax.Name); isName && !callHasSideEffects(r.info, r.file, ex.call) {
+			return lint.Result{}, false
+		}
+	}
+	for i := range extras {
+		ex := &extras[i]
+		for j, sg := range segs {
+			if sg.relStart >= ex.relStart && sg.relEnd <= ex.relEnd && sites[j].tup.Len() != 2 {
+				return lint.Result{}, false
+			}
+		}
+		ex.bind = freshNames(used, ex.call, 1)[0]
+		callSrc := stmtSrc[ex.relStart:ex.relEnd]
+		order := make([]int, len(segs))
+		for j := range order {
+			order[j] = j
+		}
+		slices.SortFunc(order, func(a, b int) int { return cmp.Compare(segs[b].relStart, segs[a].relStart) })
+		for _, j := range order {
+			inner := segs[j]
+			if inner.relStart < ex.relStart || inner.relEnd > ex.relEnd {
+				continue
+			}
+			direct := true
+			for _, k := range order {
+				if k == j {
+					continue
+				}
+				mid := segs[k]
+				if mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if mid.relStart <= inner.relStart && inner.relEnd <= mid.relEnd {
+					direct = false
+					break
+				}
+			}
+			if direct {
+				callSrc = callSrc[:inner.relStart-ex.relStart] + inner.bind + callSrc[inner.relEnd-ex.relStart:]
+			}
+		}
+		ex.hoist = ex.bind + " := " + callSrc + "\n" + indent
+	}
 	for i := range segs {
 		sg := &segs[i]
 		callSrc := string(r.src[start+sg.callStart : start+sg.callEnd])
@@ -758,16 +892,52 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			}
 		}
 	}
-	var hoist, rest strings.Builder
-	prev := 0
+	type hoistItem struct {
+		end  int
+		text string
+	}
+	var items []hoistItem
 	for _, sg := range segs {
-		hoist.WriteString(sg.hoist)
+		items = append(items, hoistItem{end: sg.relEnd, text: sg.hoist})
+	}
+	for _, ex := range extras {
+		items = append(items, hoistItem{end: ex.relEnd, text: ex.hoist})
+	}
+	slices.SortFunc(items, func(a, b hoistItem) int { return cmp.Compare(a.end, b.end) })
+	var hoist strings.Builder
+	for _, it := range items {
+		hoist.WriteString(it.text)
+	}
+	type restSeg struct {
+		relStart, relEnd int
+		names            string
+	}
+	var rests []restSeg
+	for _, sg := range segs {
 		if !sg.top {
 			continue
 		}
-		rest.WriteString(stmtSrc[prev:sg.relStart])
-		rest.WriteString(sg.names)
-		prev = sg.relEnd
+		inside := false
+		for _, ex := range extras {
+			if ex.relStart <= sg.relStart && sg.relEnd <= ex.relEnd {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			rests = append(rests, restSeg{relStart: sg.relStart, relEnd: sg.relEnd, names: sg.names})
+		}
+	}
+	for _, ex := range extras {
+		rests = append(rests, restSeg{relStart: ex.relStart, relEnd: ex.relEnd, names: ex.bind})
+	}
+	slices.SortFunc(rests, func(a, b restSeg) int { return cmp.Compare(a.relStart, b.relStart) })
+	var rest strings.Builder
+	prev := 0
+	for _, rs := range rests {
+		rest.WriteString(stmtSrc[prev:rs.relStart])
+		rest.WriteString(rs.names)
+		prev = rs.relEnd
 	}
 	rest.WriteString(stmtSrc[prev:])
 	replacement := hoist.String() + rest.String()

@@ -27,7 +27,14 @@ func BracketEnd(src []byte, open Pos, mode Mode) (Pos, bool) {
 }
 
 func closeEnd(src []byte, open Pos, mode Mode, openTok, closeTok token) (Pos, bool) {
-	from, ok := lineOffset(src, open.Line())
+	if pos, ok := closeEndFrom(src, open, mode, openTok, closeTok, open.Line()); ok {
+		return pos, true
+	}
+	return closeEndFrom(src, open, mode, openTok, closeTok, linebase)
+}
+
+func closeEndFrom(src []byte, open Pos, mode Mode, openTok, closeTok token, startLine uint) (Pos, bool) {
+	from, ok := lineOffset(src, startLine)
 	if !ok {
 		return Pos{}, false
 	}
@@ -35,16 +42,17 @@ func closeEnd(src []byte, open Pos, mode Mode, openTok, closeTok token) (Pos, bo
 	s.init(bytes.NewReader(src[from:]), func(uint, uint, string) {}, uint(mode))
 	depth := 0
 	for s.next(); s.tok != _EOF; s.next() {
+		line := startLine + s.line - linebase
 		if depth == 0 && s.tok == _Literal && s.kind == InterpLit &&
-			interpSpanContains(s.lit, open.Line()+s.line-linebase, s.col, open) {
+			interpSpanContains(s.lit, line, s.col, open) {
 			if s.bad {
 				return Pos{}, false
 			}
-			litPos := MakePos(open.Base(), open.Line()+s.line-linebase, s.col)
+			litPos := MakePos(open.Base(), line, s.col)
 			return interpCloseEnd(s.lit, litPos, open, mode, openTok, closeTok)
 		}
 		if depth == 0 {
-			if s.tok == openTok && s.line == linebase && s.col == open.Col() {
+			if s.tok == openTok && line == open.Line() && s.col == open.Col() {
 				depth = 1
 			}
 			continue
@@ -56,7 +64,7 @@ func closeEnd(src []byte, open Pos, mode Mode, openTok, closeTok token) (Pos, bo
 			depth--
 		}
 		if depth == 0 {
-			return MakePos(open.Base(), open.Line()+s.line-linebase, s.col+1), true
+			return MakePos(open.Base(), line, s.col+1), true
 		}
 	}
 	return Pos{}, false

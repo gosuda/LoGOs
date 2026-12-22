@@ -50,6 +50,8 @@ func TestParenEndLogos(t *testing.T) {
 		{"closure body as argument inside interpolation", "package p\nvar _ = $\"x {f(func() int { return 1 }())} z\"\n", "f(", "}())", false, true},
 		{"no close before hole end", "package p\nvar _ = $\"x {f(y} z)\"\n", "f(", "", false, false},
 		{"opener inside plain string", "package p\nvar _ = \"x f(y) z\"\n", "f(", "", false, false},
+		{"call after multiline raw string in interpolation", "package p\nvar _ = $\"{fmt.Sprint(`prefix\n`, fmt.Errorf(\"wrap: %v\", err))}\"\n", "fmt.Errorf(", "err)", false, true},
+		{"call after multiline raw string", "package p\nvar _ = f(`prefix\n`, g(1))\n", "g(", "1)", false, true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -236,7 +236,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "lambda_before",
+		name:  "lambda_before",
+		offer: true,
 		broken: `func run2() (string, error) {
 	xs := []int{1, 2}
 	n := xs.map(x => f(x)?).sum() + a()?
@@ -312,7 +313,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "closure_before",
+		name:  "closure_before",
+		offer: true,
 		broken: `func run6() (string, error) {
 	v := h2(func() (int, error) {
 		n := b()?
@@ -365,7 +367,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "order_call_first",
+		name:  "order_call_first",
+		offer: true,
 		broken: `func run9() (string, error) {
 	n := c() + a()?
 	return fmt.Sprint(n), nil
