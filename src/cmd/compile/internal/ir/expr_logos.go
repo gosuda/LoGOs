@@ -14,6 +14,10 @@ import (
 // PromotedMethodSym returns the entry point for an unbound method and reports
 // whether its wrapper can be shared. CalcMethods records a fixed adjustment
 // only for promoted pointer methods reached through embedded values.
+// Sharing puts the wrapper in the target method's package and the link-time
+// capability audit attributes a wrapper by its symbol's package, so a wrapper
+// shares only when the receiver type's base package is the target method's
+// package; a wrapper forwarding into another package keeps its own symbol.
 func PromotedMethodSym(recv *types.Type, method *types.Field) (*types.Sym, bool) {
 	if method.Embedded != 1 || !recv.IsPtr() || types.IsInterfaceMethod(method.Type) ||
 		method.Offset == types.BADWIDTH || method.Nname == nil {
@@ -30,6 +34,17 @@ func PromotedMethodSym(recv *types.Type, method *types.Field) (*types.Sym, bool)
 	}
 
 	target := method.Nname.Sym()
+	base := recv
+	for base.IsPtr() {
+		base = base.Elem()
+	}
+	ownerPkg := Pkgs.Go
+	if sym := base.Sym(); sym != nil {
+		ownerPkg = sym.Pkg
+	}
+	if ownerPkg != target.Pkg {
+		return MethodSym(recv, method.Sym), false
+	}
 	var b bytes.Buffer
 	fmt.Fprintf(&b, ".embed.%d%s.%d.", derefs, recvMode, method.Offset)
 	b.WriteString(target.Pkg.Prefix)
