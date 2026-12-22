@@ -60,6 +60,16 @@ func saveAny(v any, n int) (int, error) {
 	return 42, fmt.Errorf("closed")
 }
 
+func saveFirst(n int, v any) error {
+	fmt.Println("cleanup", n, v)
+	return fmt.Errorf("closed")
+}
+
+func saveThree(n int, v any, m int) error {
+	fmt.Println("cleanup", n, v, m)
+	return fmt.Errorf("closed")
+}
+
 func ordinary(w Window) error {
 	_, err := cleanup(w.P, bump())
 	return err
@@ -99,6 +109,34 @@ func boxedRecv() (err error) {
 	return nil
 }
 
+func boxedBeforeCall() (err error) {
+	defer saveAny(any(snap{Reading: readValue(), Version: bump()}), current.value)?
+	return nil
+}
+
+func boxedImplicitBeforeCall() (err error) {
+	defer saveAny(snap{Reading: readValue(), Version: bump()}, current.value)?
+	return nil
+}
+
+func boxedAfter() (err error) {
+	defer saveFirst(readValue()+current.value, any(snap{Reading: bump(), Version: current.value}))?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func boxedAfterImplicit() (err error) {
+	defer saveFirst(readValue()+current.value, snap{Reading: bump(), Version: current.value})?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func boxedBetween() (err error) {
+	defer saveThree(readValue()+current.value, snap{Reading: 1, Version: current.value}, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
 func main() {
 	fmt.Println("ordinary", ordinary(current))
 	current.value = 7
@@ -108,9 +146,19 @@ func main() {
 	current.value = 7
 	fmt.Println("boxed", boxed(current))
 	current.value = 7
+	fmt.Println("boxed-before-call", boxedBeforeCall())
+	current.value = 7
+	fmt.Println("boxed-implicit-before-call", boxedImplicitBeforeCall())
+	current.value = 7
 	fmt.Println("boxed-call", boxedCall())
 	current.value = 7
 	fmt.Println("boxed-recv", boxedRecv())
+	current.value = 7
+	fmt.Println("boxed-after", boxedAfter())
+	current.value = 7
+	fmt.Println("boxed-after-implicit", boxedAfterImplicit())
+	current.value = 7
+	fmt.Println("boxed-between", boxedBetween())
 }
 
 -- m/want.txt --
@@ -135,6 +183,14 @@ cleanup {7 7} 8
 boxed closed
 get 7
 bump 8
+cleanup {7 8} 8
+boxed-before-call closed
+get 7
+bump 8
+cleanup {7 8} 8
+boxed-implicit-before-call closed
+get 7
+bump 8
 body 8
 cleanup {7 7} 8
 boxed-call closed
@@ -142,3 +198,18 @@ bump 8
 body 8
 cleanup {7 7} 8
 boxed-recv closed
+get 7
+bump 8
+body 8
+cleanup 15 {8 8}
+boxed-after closed
+get 7
+bump 8
+body 8
+cleanup 15 {8 8}
+boxed-after-implicit closed
+get 7
+bump 8
+body 8
+cleanup 15 {1 7} 8
+boxed-between closed

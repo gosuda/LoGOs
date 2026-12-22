@@ -422,6 +422,7 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 		argStart = 0
 	}
 	kind := make([]int, len(pieces))
+	boxed := make([]bool, len(pieces))
 	for j, piece := range pieces {
 		if !piece.capture {
 			continue
@@ -435,7 +436,8 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 			param = sigParamType(sig, i, len(plan.args), plan.dots)
 		}
 		if fc.ifaceLitCopy(piece.expr, param) {
-			kind[j] = pieceAlone
+			kind[j] = pieceCall
+			boxed[j] = !fc.ifaceLitExplicit(piece.expr)
 			continue
 		}
 		if fc.groupHasCall(piece.expr) || fc.groupHasRecv(piece.expr) || fc.groupHasGetter(piece.expr) {
@@ -468,8 +470,12 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 			}
 			continue
 		}
+		val := valList(piece, tw)
+		if boxed[j] {
+			val = []syntax.Expr{callOf(cpos, rtSel(cpos, "CopyArg"), val)}
+		}
 		names = append(names, nameList(piece)...)
-		vals = append(vals, valList(piece, tw)...)
+		vals = append(vals, val...)
 	}
 	flush()
 	var pnames, pvals []syntax.Expr
@@ -533,6 +539,22 @@ func sigParamType(sig *types2.Signature, i, nargs int, dots bool) types2.Type {
 		return nil
 	}
 	return params.At(i).Type()
+}
+
+func (fc *funcLower) ifaceLitExplicit(raw syntax.Expr) bool {
+	call, ok := syntax.Unparen(raw).(*syntax.CallExpr)
+	if !ok || len(call.ArgList) != 1 {
+		return false
+	}
+	if _, isType := typeFlagsOf(fc.fl, call.Fun); !isType {
+		return false
+	}
+	t := fc.fl.pkg.info.TypeOf(raw)
+	if t == nil {
+		return false
+	}
+	_, isI := types2.Unalias(t).Underlying().(*types2.Interface)
+	return isI
 }
 
 // ifaceLitCopy reports whether raw captures a composite literal through
