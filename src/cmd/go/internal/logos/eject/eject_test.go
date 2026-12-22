@@ -453,6 +453,80 @@ func TestRebaseAbsoluteReplaceTargets(t *testing.T) {
 	}
 }
 
+func TestLocalReplaceThroughLinkedRoot(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	linkDir := filepath.Join(root, "linked")
+	outDir := filepath.Join(root, "out")
+	for _, d := range []string{filepath.Join(realDir, "testonly"), filepath.Join(outDir, "testonly")} {
+		if err := os.MkdirAll(d, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	for _, tc := range []struct{ name, mod, target string }{
+		{"physical root, linked target", realDir, filepath.Join(linkDir, "testonly")},
+		{"linked root, physical target", linkDir, filepath.Join(realDir, "testonly")},
+	} {
+		gomod := "module example.com/m\n\ngo 1.27\n\nrequire example.com/testonly v0.0.0\n\nreplace example.com/testonly => " + strconv.Quote(tc.target) + "\n"
+		if err := os.WriteFile(filepath.Join(realDir, "go.mod"), []byte(gomod), 0666); err != nil {
+			t.Fatal(err)
+		}
+		if keep := localReplaceDirs(tc.mod); !keep["testonly"] {
+			t.Errorf("%s: localReplaceDirs = %v, want testonly kept", tc.name, keep)
+		}
+		f := parseGoModFile(filepath.Join(tc.mod, "go.mod"))
+		rebaseLocalReplaces(f, tc.mod, outDir, nil)
+		if got := replacePath(f, "example.com/testonly"); got != "./testonly" {
+			t.Errorf("%s: replace = %q, want %q", tc.name, got, "./testonly")
+		}
+	}
+}
+
+func TestCopyPackageLinkFilesExclusions(t *testing.T) {
+	modDir, dstDir := t.TempDir(), t.TempDir()
+	implDir := filepath.Join(modDir, "impl")
+	for name, data := range map[string]string{
+		"go.mod":                 "module example.com/app\n\ngo 1.27\n",
+		"impl/data.txt":          "data\n",
+		"impl/sub/data.txt":      "sub\n",
+		"impl/nested/go.mod":     "module example.com/nested\n\ngo 1.27\n",
+		"impl/nested/data.txt":   "nested\n",
+		"impl/export/data.txt":   "output\n",
+		"impl/.private/data.txt": "private\n",
+	} {
+		path := filepath.Join(modDir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(data), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aliasDir := filepath.Join(modDir, "alias")
+	if err := os.Symlink(implDir, aliasDir); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	p := &load.Package{PackagePublic: load.PackagePublic{
+		ImportPath: "example.com/app/alias",
+		Dir:        aliasDir,
+		Module:     &modinfo.ModulePublic{Path: "example.com/app", Main: true, Dir: modDir},
+	}}
+	copyPackageLinkFiles(p, modDir, dstDir, filepath.Join(aliasDir, "export"), filepath.Join(implDir, ".private"))
+	for _, name := range []string{"data.txt", "sub/data.txt"} {
+		if _, err := os.Stat(filepath.Join(dstDir, "alias", filepath.FromSlash(name))); err != nil {
+			t.Errorf("package file %s not copied: %v", name, err)
+		}
+	}
+	for _, name := range []string{"nested", "export", ".private"} {
+		if _, err := os.Lstat(filepath.Join(dstDir, "alias", name)); !os.IsNotExist(err) {
+			t.Errorf("excluded directory %s copied: %v", name, err)
+		}
+	}
+}
+
 func replacePath(f *modfile.File, old string) string {
 	for _, r := range f.Replace {
 		if r.Old.Path == old {

@@ -283,7 +283,7 @@ func ownedOutputRoots(plan *ejectPlan, owner *load.Package, out, abs string, eje
 	}
 	usesRT = copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, out))
 	for _, p := range m.pkgs {
-		if copyPackageLinkFiles(p, m.dir, dst) {
+		if copyPackageLinkFiles(p, m.dir, dst, abs, plan.privateRoot) {
 			usesRT = true
 		}
 	}
