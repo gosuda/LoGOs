@@ -1,0 +1,211 @@
+# A cached coverage percentage is not a cached profile.
+env GOCACHE=$WORK/cache
+env GODEBUG=gocachetest=1
+cd m
+go test -coverpkg=./... ./p
+stderr 'testcache: m/p: save test ID'
+go test -coverpkg=./... -coverprofile=warm.out ./p
+cp stderr warm.trace
+cp stdout warm.log
+go test -count=1 -coverpkg=./... -coverprofile=forced.out ./p
+grep '^mode: set$' forced.out
+grep '^m/p/p.go:.* 1 1$' forced.out
+grep '^m/q/q.go:.* 1 1$' forced.out
+cmp warm.out forced.out
+! grep '\(cached\)' warm.log
+grep -count=2 'testcache: m/p: test ID .* => input ID ' warm.trace
+grep 'testcache: m/p: save test ID' warm.trace
+
+# Start a distinct test result with the profile first. A summary-only
+# request must leave the profile reusable under another destination.
+go test -run=TestValue -coverpkg=./... -coverprofile=first.out ./p
+stderr 'testcache: m/p: save test ID'
+cmp first.out forced.out
+go test -run=TestValue -coverpkg=./... ./p
+stdout '^ok\s+m/p\s+\(cached\)'
+go test -run=TestValue -coverpkg=./... -coverprofile=second.out ./p
+stdout '^ok\s+m/p\s+\(cached\)'
+stderr 'testcache: m/p: test ID .* => input ID '
+! stderr 'testcache: m/p: save test ID'
+cmp second.out forced.out
+
+# Damage the cached fragment, not the user's destination. Each lookup
+# must miss on both IDs and regenerate the entire profile exactly once.
+go run ../damage.go first.out remove
+go test -run=TestValue -coverpkg=./... -coverprofile=missing.out ./p
+stderr -count=2 'testcache: m/p: test ID .* => input ID '
+stderr 'testcache: m/p: save test ID'
+cmp missing.out forced.out
+go run ../damage.go first.out truncate
+go test -run=TestValue -coverpkg=./... -coverprofile=truncated.out ./p
+stderr -count=2 'testcache: m/p: test ID .* => input ID '
+stderr 'testcache: m/p: save test ID'
+cmp truncated.out forced.out
+go run ../damage.go first.out mode
+go test -run=TestValue -coverpkg=./... -coverprofile=mode.out ./p
+stderr 'testcache: m/p: save test ID'
+cmp mode.out forced.out
+cp stdout result.log
+go run ../damage.go result.log remove
+go test -run=TestValue -coverpkg=./... -coverprofile=no-result.out ./p
+! stdout '\(cached\)'
+stderr -count=2 'testcache: m/p: test output not found:'
+cmp no-result.out forced.out
+
+# Include a package outside p's imports, then move its statement.
+go test -coverpkg=./... -coverprofile=before.out ./p ./other
+grep '^m/other/other.go:2\.' before.out
+cp ../changed.go other/other.go
+go test -coverpkg=./... -coverprofile=after.out ./p ./other
+stderr 'testcache: m/p: save test ID'
+grep '^m/other/other.go:3\.' after.out
+! grep '^m/other/other.go:2\.' after.out
+
+go test -coverpkg=./empty -coverprofile=empty.out ./empty
+stderr 'testcache: m/empty: save test ID'
+cmp empty.out ../header
+go test -coverpkg=./empty -coverprofile=empty-hit.out ./empty
+stdout '^ok\s+m/empty\s+\(cached\)'
+! stderr 'testcache: m/empty: save test ID'
+cmp empty-hit.out ../header
+
+go test -run=TestBadRow -coverprofile=bad.out ./producer
+grep '^m/producer/producer.go:.* 1 1$' bad.out
+grep ' 1 broken$' bad.out
+go test -run=TestBadRow -coverprofile=retry.out ./producer
+! stdout '\(cached\)'
+stderr -count=2 'testcache: m/producer: cached cover profile missing or malformed'
+cmp retry.out bad.out
+
+go test -run=TestMissing -coverprofile=absent.out ./producer
+stderr 'testcache: m/producer: reading cover profile:'
+cmp absent.out ../header
+go test -run=TestMissing -coverprofile=absent-again.out ./producer
+! stdout '\(cached\)'
+stderr 'testcache: m/producer: reading cover profile:'
+cmp absent-again.out ../header
+
+-- header --
+mode: set
+-- m/empty/empty.go --
+package empty
+const Value = 1
+-- m/empty/empty_test.go --
+package empty
+import "testing"
+func TestValue(t *testing.T) {
+	if Value != 1 {
+		t.Fatal("wrong value")
+	}
+}
+-- m/producer/producer.go --
+package producer
+func Value() int { return 1 }
+-- m/producer/producer_test.go --
+package producer
+
+import (
+	"flag"
+	"os"
+	"testing"
+)
+
+func TestBadRow(t *testing.T) { Value() }
+func TestMissing(t *testing.T) { Value() }
+
+func TestMain(m *testing.M) {
+	if code := m.Run(); code != 0 {
+		os.Exit(code)
+	}
+	path := flag.Lookup("test.coverprofile").Value.String()
+	switch flag.Lookup("test.run").Value.String() {
+	case "TestBadRow":
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+		if err != nil {
+			panic(err)
+		}
+		if _, err := f.WriteString("m/producer/producer.go:3.1,3.2 1 broken\n"); err != nil {
+			panic(err)
+		}
+		if err := f.Close(); err != nil {
+			panic(err)
+		}
+	case "TestMissing":
+		if err := os.Remove(path); err != nil {
+			panic(err)
+		}
+	}
+}
+-- m/go.mod --
+module m
+
+go 1.21
+-- m/p/p.go --
+package p
+import "m/q"
+func Value() int { return q.One() }
+-- m/p/p_test.go --
+package p
+import "testing"
+func TestValue(t *testing.T) {
+	if Value() != 1 {
+		t.Fatal("wrong value")
+	}
+}
+-- m/q/q.go --
+package q
+func One() int { return 1 }
+-- m/other/other.go --
+package other
+func Other() int { return 2 }
+-- changed.go --
+package other
+
+func Other() int { return 2 }
+-- damage.go --
+package main
+
+import (
+	"bytes"
+	"io/fs"
+	"log"
+	"os"
+	"path/filepath"
+)
+
+func main() {
+	profile, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	found := false
+	err = filepath.WalkDir(os.Getenv("GOCACHE"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || !d.Type().IsRegular() {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() != int64(len(profile)) {
+			return err
+		}
+		data, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(data, profile) {
+			return err
+		}
+		found = true
+		switch os.Args[2] {
+		case "remove":
+			return os.Remove(path)
+		case "truncate":
+			return os.Truncate(path, int64(len(profile)-1))
+		default:
+			copy(data, "mode: bad")
+			return os.WriteFile(path, data, 0666)
+		}
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !found {
+		log.Fatal("cached profile not found")
+	}
+}
