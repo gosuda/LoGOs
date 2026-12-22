@@ -100,14 +100,18 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 }
 
 type testInput struct {
-	op, name string
-	id       cache.ActionID
-	err      error
-	skip     bool
+	op, name, check string
+	id              cache.ActionID
+	err             error
+	skip            bool
 }
 
 func (in *testInput) resolve(root string) {
-	if in.op != "chdir" && (root == "" || search.InDir(in.name, root) == "") {
+	check := in.check
+	if check == "" {
+		check = in.name
+	}
+	if in.op != "chdir" && (root == "" || search.InDir(check, root) == "") {
 		in.skip = true
 		return
 	}
@@ -197,7 +201,7 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		case "chdir", "stat", "open":
 			if op == "chdir" {
 				pwd = name
-			} else if in.name, ok = testInputPath(pwd, name, a.Package.Root); !ok {
+			} else if in.name, in.check, ok = testInputPath(pwd, name, a.Package.Root); !ok {
 				in.name, in.err = string(line), errBadTestInputs
 				return cache.ActionID{}, flush()
 			}

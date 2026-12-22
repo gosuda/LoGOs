@@ -5,34 +5,36 @@
 package test
 
 import (
+	"cmd/go/internal/search"
 	"path/filepath"
 	"strings"
 )
 
-func testInputPath(pwd, name, root string) (string, bool) {
+func testInputPath(pwd, name, root string) (string, string, bool) {
 	if filepath.IsAbs(name) {
 		if filepath.Separator == '\\' || root == "" {
-			return name, true
+			return name, name, true
 		}
 		return resolveTestInputPath(name, root)
 	}
 	if filepath.Separator == '\\' {
-		return filepath.Join(pwd, name), true
+		path := filepath.Join(pwd, name)
+		return path, path, true
 	}
 	path := strings.TrimSuffix(pwd, "/") + "/" + name
 	if root == "" {
-		return path, true
+		return path, path, true
 	}
 	return resolveTestInputPath(path, root)
 }
 
-func resolveTestInputPath(path, root string) (string, bool) {
+func resolveTestInputPath(path, root string) (string, string, bool) {
 	if !filepath.IsAbs(path) || !hasDotDotElement(path) {
-		return path, true
+		return path, path, true
 	}
 	trimmed := strings.TrimRight(path, "/")
 	if trimmed == "" {
-		return path, true
+		return path, path, true
 	}
 	dir, base := filepath.Split(trimmed)
 	var result string
@@ -53,9 +55,33 @@ func resolveTestInputPath(path, root string) (string, bool) {
 		result += "/"
 	}
 	if hasDotDotElement(result) {
-		return "", false
+		return "", "", false
 	}
-	return result, true
+	if search.InDir(result, root) == "" && pathEscapesRoot(path, root) {
+		return "", "", false
+	}
+	return path, result, true
+}
+
+func pathEscapesRoot(path, root string) bool {
+	if root == "" || !hasDotDotElement(path) {
+		return false
+	}
+	if !lexicallyInRoot(path, root) {
+		return false
+	}
+	return !lexicallyInRoot(filepath.Clean(path), root)
+}
+
+func lexicallyInRoot(path, root string) bool {
+	root = filepath.Clean(root)
+	if path == root {
+		return true
+	}
+	if strings.HasSuffix(root, "/") {
+		return strings.HasPrefix(path, root)
+	}
+	return strings.HasPrefix(path, root+"/")
 }
 
 func resolveLongestExistingPrefix(path string) string {

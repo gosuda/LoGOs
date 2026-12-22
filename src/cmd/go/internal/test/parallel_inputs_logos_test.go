@@ -258,6 +258,56 @@ func TestTestInputParentTraversal(t *testing.T) {
 			t.Fatal("rewriting ..data file in sibling affected ID")
 		}
 	})
+
+	t.Run("AbsoluteSiblingEscape", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "root")
+		shared := filepath.Join(parent, "shared")
+		for _, dir := range []string{root, shared} {
+			if err := os.MkdirAll(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+		}
+		flag := filepath.Join(shared, "flag")
+		writeTestInputFile(t, flag, old)
+		a := testInputAction(root)
+		path := root + "/../shared/flag"
+		body := "stat " + path + "\nopen " + path + "\n"
+		compareTestInputs(t, a, body, errBadTestInputs)
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+		compareTestInputs(t, a, body, errBadTestInputs)
+	})
+
+	t.Run("ParentTraversalPermission", func(t *testing.T) {
+		if runtime.GOOS == "windows" || runtime.GOOS == "plan9" || os.Geteuid() == 0 {
+			t.Skip("test requires permission enforcement for non-root user")
+		}
+		root := t.TempDir()
+		private := filepath.Join(root, "private")
+		if err := os.Mkdir(private, 0777); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(private, 0777) })
+		flag := filepath.Join(root, "flag")
+		writeTestInputFile(t, flag, old)
+		a := testInputAction(root)
+		body := "stat private/../flag\nopen private/../flag\n"
+		id := compareTestInputs(t, a, body, nil)
+		if err := os.Chmod(private, 0000); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) == id {
+			t.Fatal("denying access to private directory did not change ID")
+		}
+		if err := os.Chmod(private, 0777); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) != id {
+			t.Fatal("restoring access to private directory did not restore ID")
+		}
+	})
 }
 
 func TestParallelInputsInheritedEnvironment(t *testing.T) {
