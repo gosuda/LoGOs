@@ -310,12 +310,16 @@ func runEjectGofmt(ctx context.Context) {
 	files = slices.Compact(files)
 	ejectGofmtFiles = nil
 	gofmtFiles(ctx, "-w", files)
-	for range ejectGofmtPasses {
-		files = unformattedFiles(ctx, files)
-		if len(files) == 0 {
+	for rewrites := 0; ; rewrites++ {
+		dirty := unformattedFiles(ctx, files)
+		if len(dirty) == 0 {
 			return
 		}
-		gofmtFiles(ctx, "-w", files)
+		if rewrites == ejectGofmtPasses {
+			const maxPaths = 10
+			base.Fatalf("logos eject: gofmt left %d files unformatted: %q", len(dirty), dirty[:min(len(dirty), maxPaths)])
+		}
+		gofmtFiles(ctx, "-w", dirty)
 	}
 }
 
@@ -2088,13 +2092,24 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 	if err != nil {
 		base.Fatalf("logos eject: find logos binary for variants: %v", err)
 	}
-	var dirs []string
-	for _, vc := range ctxs {
-		dir, err := os.MkdirTemp(filepath.Dir(staging), "logoseject-variant")
-		if err != nil {
+	root, err := os.MkdirTemp(filepath.Dir(staging), "logoseject-variant")
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	// Both the outputs and their sibling state must survive tree emission.
+	// base.Fatalf bypasses defers, so the parent owns the batch until exit.
+	base.AtExit(func() {
+		if err := os.RemoveAll(root); err != nil {
+			base.Errorf("logos eject: remove variant scratch %s: %v", root, err)
+		}
+	})
+	dirs := make([]string, len(ctxs))
+	for i, vc := range ctxs {
+		dir := filepath.Join(root, strconv.Itoa(i))
+		if err := os.Mkdir(dir, 0700); err != nil {
 			base.Fatalf("logos eject: %v", err)
 		}
-		dirs = append(dirs, dir)
+		dirs[i] = dir
 		args := []string{"eject", "-o", dir}
 		if fsys.OverlayFile != "" {
 			args = []string{"build", "-overlay=" + fsys.OverlayFile, "-emit-go=" + dir}
@@ -2136,13 +2151,13 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 // inventories. Each source/context request is dispatched once; a successful
 // helper must supply every requested source. Only its actual dependency loads
 // can extend the census, and every helper uses the normal compiler path.
-func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) []string {
+func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) {
 	visited := map[string]bool{}
-	var outs []string
+	ordinal := 0
 	for {
 		files := collectInactiveLogosFiles(plan, staging)
 		if len(files) == 0 {
-			return outs
+			return
 		}
 		contexts := variantContextsForFiles(files)
 		for _, vc := range contexts {
@@ -2156,8 +2171,8 @@ func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, stag
 		}
 		batch := spawnVariantEjects(ctx, contexts, staging)
 		for _, out := range batch {
-			absorbVariantState(plan, out, staging, len(outs))
-			outs = append(outs, out)
+			absorbVariantState(plan, out, staging, ordinal)
+			ordinal++
 		}
 		for _, f := range files {
 			dst := filepath.Join(staging, filepath.FromSlash(f.pkg.ImportPath), logosStem(f.name)+".go")

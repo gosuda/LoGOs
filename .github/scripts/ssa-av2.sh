@@ -6,10 +6,9 @@
 set -eo pipefail
 . .github/scripts/env.sh; cd src
 go build -o "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/testdata/autovec_overlay.go
+bash ../.github/scripts/ssa-mutations.sh
 mutation="$RUNNER_TEMP/autovec-tail-mutation"
-mkdir "$mutation"
 sha256sum ../test/logos/run/autovec_memory.go cmd/compile/internal/ssa/autovec_logos.go | tee "$RUNNER_TEMP/autovec-evidence/mutation-inputs.sha256"
-"$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'h.SetControl(h.NewValue2(pos, OpLess64,' 'h.SetControl(h.NewValue2(pos, OpLeq64,' "$mutation" > "$mutation/overlay.json"
 go build -overlay="$mutation/overlay.json" -o "$mutation/compile" cmd/compile
 cat > "$mutation/toolexec" <<'WRAPPER'
 #!/usr/bin/env bash
@@ -32,9 +31,7 @@ grep -F 'memoryMap' "$RUNNER_TEMP/autovec-evidence/tail-mutation.txt"
 grep -E 'SIGSEGV|unexpected fault address' "$RUNNER_TEMP/autovec-evidence/tail-mutation.txt"
 "$RUNNER_TEMP/memory"
 mutation="$RUNNER_TEMP/autovec-fault-mutation"
-mkdir "$mutation"
 sha256sum runtime/autovec_logos.go runtime/autovec_logos_test.go | tee "$RUNNER_TEMP/autovec-evidence/fault-mutation-inputs.sha256"
-"$RUNNER_TEMP/autovec-overlay" runtime/autovec_logos.go 'return getg().paniconfault' 'return false' "$mutation" > "$mutation/overlay.json"
 if GOCACHE="$mutation/cache" go test -count=1 -short -overlay="$mutation/overlay.json" runtime -run '^TestLogosAutovecPanicOnFault$' > "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt" 2>&1; then
   cat "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
   printf 'fault-policy mutation unexpectedly passed\n' >&2
@@ -44,10 +41,8 @@ cat "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
 grep -F 'child enabled: got false want true' "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
 go test -count=1 -short runtime -run '^TestLogosAutovecPanicOnFault$'
 GOEXPERIMENT=simd GOAMD64=v3 go run ../test/logos/run/autovec_fault.go
-bash ../.github/scripts/ssa-shift-probe.sh
-mutation="$RUNNER_TEMP/autovec-start-mutation"
-mkdir "$mutation"
-"$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'OpLeq64U, typ.Bool, count, distance' 'OpLeq64U, typ.Bool, end, distance' "$mutation" > "$mutation/overlay.json"
+bash ../.github/scripts/ssa-shift-probe.sh "$RUNNER_TEMP/autovec-signed-shift-mutation/overlay.json"
+mutation="$RUNNER_TEMP/autovec-alias-mutation"
 if go test -count=1 -short -overlay="$mutation/overlay.json" cmd/compile/internal/ssa -run '^TestLogosAutovecInvariantStartAndAliasGuard$' > "$RUNNER_TEMP/autovec-evidence/start-mutation.txt" 2>&1; then
   cat "$RUNNER_TEMP/autovec-evidence/start-mutation.txt"
   printf 'absolute-bound mutation unexpectedly passed\n' >&2

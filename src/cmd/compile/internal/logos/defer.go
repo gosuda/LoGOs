@@ -1141,22 +1141,27 @@ func (fc *funcLower) lowerErrdefer(s *syntax.ErrdeferStmt) []syntax.Stmt {
 		return []syntax.Stmt{s}
 	}
 	tw := &twin{}
-	funN, argN, capNamesN, capValsN := fc.planUses(plan, nil)
-	funT, argT, capNamesT, capValsT := fc.planUses(plan, tw)
-	callN := callOf(cpos, funN, argN)
-	callN.HasDots = plan.dots
-	callT := callOf(cpos, funT, argT)
-	callT.HasDots = plan.dots
-	bodyN := []syntax.Stmt{exprStmtOf(cpos, callN)}
-	bodyT := []syntax.Stmt{exprStmtOf(cpos, callT)}
-	native := append(planTypeDecls(plan, nil), fc.guardedDefer(cpos, bodyN, fc.captureStmts(cpos, plan, nil, capNamesN, capValsN, defineOf))...)
-	if plan.isMethod && plan.recv.nilCheck {
-		native = spliceRecvCheck(native, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
+	build := func(tw *twin) []syntax.Stmt {
+		fun, args, names, vals := fc.planUses(plan, tw)
+		invoke := callOf(cpos, fun, args)
+		invoke.HasDots = plan.dots
+		body := []syntax.Stmt{exprStmtOf(cpos, invoke)}
+		head := planTypeDecls(plan, tw)
+		var binds []syntax.Stmt
+		// A tuple must be the only RHS of its declaration. Keep calls
+		// and plain reads in the same order as the try form.
+		if len(plan.args) == 1 && len(plan.args[0].multi) > 0 {
+			binds = fc.definePieces(plan, tw, cpos)
+		} else {
+			binds = fc.captureStmts(cpos, plan, tw, names, vals, defineOf)
+		}
+		head = append(head, fc.guardedDefer(cpos, body, binds)...)
+		if plan.isMethod && plan.recv.nilCheck {
+			head = spliceRecvCheck(head, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
+		}
+		return head
 	}
-	text := append(planTypeDecls(plan, tw), fc.guardedDefer(cpos, bodyT, fc.captureStmts(cpos, plan, tw, capNamesT, capValsT, defineOf))...)
-	if plan.isMethod && plan.recv.nilCheck {
-		text = spliceRecvCheck(text, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
-	}
+	native, text := build(nil), build(tw)
 	spanEnd := skipCloseParens(fl.src, plan.end)
 	fc.spliceCall(stmtOff, spanEnd, plan, scoped(cpos, text), tw)
 	return scoped(cpos, native)
