@@ -5,14 +5,30 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
 
 import pytest
 from accept_corpus import CELLS, LOAD_MESSAGE, LOAD_PATH, accept, objects
 from hypothesis import given
 from hypothesis import strategies as st
-from run import Assessment, Case, Run, decode, file_hash, obj, strings
+from run import (
+    Assessment,
+    Case,
+    Run,
+    decode,
+    environment,
+    execute,
+    file_hash,
+    obj,
+    strings,
+)
 
 
 def manifest_cases() -> tuple[Case, ...]:
@@ -139,6 +155,14 @@ def complete_report(root: Path) -> dict[str, object]:
             )
             env = {
                 "PATH": f"/tools/{driver}/bin:/usr/bin",
+                "GOCACHE": str(root / "cache" / driver),
+                "GOOS": "linux",
+                **(
+                    {"GOARCH": "arm64", "GOARM64": "v8.0"}
+                    if case.id == "decorder"
+                    else {"GOARCH": "amd64", "GOAMD64": "v1"}
+                ),
+                "GOEXPERIMENT": "",
                 "CGO_ENABLED": str(case.cgo),
                 "GOFLAGS": "-mod=readonly -buildvcs=false -p=2",
                 "GOMAXPROCS": "2",
@@ -220,6 +244,204 @@ def cell(
                 if (entry["stage"], entry["mode"]) == (stage, mode)
             )
     raise AssertionError("fixture cell missing")
+
+
+CGO_OVERRIDES = {
+    "CC": "clang",
+    "CXX": "clang++",
+    "FC": "flang",
+    "PKG_CONFIG": "/tools/pkg-config",
+    "CGO_CFLAGS": "-O3",
+    "CGO_CPPFLAGS": "-DOTHER",
+    "CGO_CXXFLAGS": "-O3",
+    "CGO_FFLAGS": "-O3",
+    "CGO_LDFLAGS": "-lm",
+}
+
+
+class EffectiveTargetTests(TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_distinct_case_targets_and_driver_caches(self) -> None:
+        result = accept(complete_report(self.root), manifest_cases(), self.root)
+        self.assertIs(result["accepted"], True)
+
+    def test_target_drift_identifies_field_and_cell(self) -> None:
+        report = complete_report(self.root)
+        for field, value in {
+            "GOOS": "freebsd",
+            "GOARCH": "arm64",
+            "GOAMD64": "v3",
+            "GOEXPERIMENT": "none",
+            "CGO_ENABLED": "1",
+            "CC": "clang",
+            "CXX": "clang++",
+            "CGO_CFLAGS": "-O3",
+            "CGO_CPPFLAGS": "-DOTHER",
+            "CGO_CXXFLAGS": "-O3",
+            "CGO_LDFLAGS": "-lm",
+            "GOARM64": "v8.1",
+        }.items():
+            case = "decorder" if field == "GOARM64" else "fixture-semantics"
+            entry = cell(report, case, "go")
+            env = obj(obj(entry["run"])["environment"])
+            with self.subTest(field=field), patch.dict(env, {field: value}):
+                with self.assertRaises(ValueError) as caught:
+                    accept(report, manifest_cases(), self.root)
+                message = str(caught.exception)
+                self.assertIn(field, message)
+                self.assertIn(case, message)
+                self.assertRegex(message, r"\bgo\b")
+
+    def test_active_target_evidence(self) -> None:
+        report = complete_report(self.root)
+        fixture, control = manifest_cases()
+        cases = (replace(fixture, cgo=1), control)
+        row = objects(report["cases"])[0]
+        obj(row["case"])["cgo"] = 1
+        attempts = {
+            "/".join(filter(None, (fixture.id, str(entry["stage"]), str(entry["mode"]), attempt))):
+            obj(obj(entry[attempt])["environment"])
+            for entry in objects(row["stages"])
+            for attempt in ("run", "repeat") if attempt in entry
+        }
+        with patch.dict(os.environ, {"GOOS": "linux", "GOARCH": "amd64"}, clear=True):
+            profile = environment(cases[0], Path(sys.executable), self.root, self.root / "cache", 2)
+        for env in attempts.values():
+            env["CGO_ENABLED"] = "1"
+            for key in CGO_OVERRIDES:
+                env[key] = profile[key]
+        self.assertIs(accept(report, cases, self.root)["accepted"], True)
+        changes = {
+            "GOOS": "freebsd",
+            "GOARCH": "s390x",
+            "GOAMD64": "v3",
+            "GOEXPERIMENT": "none",
+            "CGO_ENABLED": "0",
+            **CGO_OVERRIDES,
+        }
+        for key, value in changes.items():
+            with self.subTest(key=key, defect="absent everywhere"), ExitStack() as stack:
+                for env in attempts.values():
+                    stack.enter_context(patch.dict(env))
+                    del env[key]
+                with self.assertRaisesRegex(ValueError, f"{fixture.id}/oracle/run: .*{key}"):
+                    accept(report, cases, self.root)
+            for label, env in attempts.items():
+                for defect in ("absent", "changed"):
+                    with self.subTest(key=key, cell=label, defect=defect), patch.dict(env):
+                        if defect == "absent":
+                            del env[key]
+                        else:
+                            env[key] = value
+                        with self.assertRaises(ValueError) as caught:
+                            accept(report, cases, self.root)
+                        self.assertIn(label, str(caught.exception))
+                        self.assertIn(key, str(caught.exception))
+
+    def test_active_tuning_evidence(self) -> None:
+        report = complete_report(self.root)
+        cases = manifest_cases()
+        entries = objects(objects(report["cases"])[1]["stages"])
+        for arch, key, level, changed in (
+            ("386", "GO386", "sse2", "softfloat"),
+            ("arm", "GOARM", "7", "6"),
+            ("arm64", "GOARM64", "v8.0", "v8.1"),
+            ("mips", "GOMIPS", "hardfloat", "softfloat"),
+            ("mips64", "GOMIPS64", "hardfloat", "softfloat"),
+            ("ppc64", "GOPPC64", "power8", "power9"),
+            ("riscv64", "GORISCV64", "rva20u64", "rva22u64"),
+            ("wasm", "GOWASM", "", "satconv"),
+        ):
+            with self.subTest(arch=arch), ExitStack() as stack:
+                for entry in entries:
+                    env = obj(obj(entry["run"])["environment"])
+                    stack.enter_context(patch.dict(env))
+                    del env["GOARM64"]
+                    env.update(GOOS="js" if arch == "wasm" else "linux", GOARCH=arch)
+                    env[key] = level
+                self.assertIs(accept(report, cases, self.root)["accepted"], True)
+                candidate = obj(obj(cell(report, "decorder", "go")["run"])["environment"])
+                del candidate[key]
+                with self.assertRaisesRegex(ValueError, f"decorder/go/run: .*{key}"):
+                    accept(report, cases, self.root)
+                candidate[key] = changed
+                with self.assertRaisesRegex(ValueError, f"decorder/go/run: .*{key}"):
+                    accept(report, cases, self.root)
+
+    def test_repeat_target_drift(self) -> None:
+        report = complete_report(self.root)
+        entry = cell(report, "fixture-semantics", "gglint", "strict")
+        obj(obj(entry["repeat"])["environment"])["GOAMD64"] = "v2"
+        with self.assertRaises(ValueError) as caught:
+            accept(report, manifest_cases(), self.root)
+        for detail in ("fixture-semantics", "gglint", "strict", "repeat", "GOAMD64"):
+            self.assertIn(detail, str(caught.exception))
+
+    def test_default_target_is_explicit(self) -> None:
+        with patch.dict(os.environ, clear=True):
+            profile = environment(
+                manifest_cases()[0], Path(sys.executable), self.root, self.root / "cache", 2
+            )
+        self.assertTrue(profile.get("GOOS"))
+        self.assertTrue(profile.get("GOARCH"))
+        tuning = {"amd64": "GOAMD64", "arm64": "GOARM64"}.get(profile["GOARCH"])
+        if tuning:
+            self.assertTrue(profile.get(tuning))
+
+    def test_child_target_matches_evidence(self) -> None:
+        overrides = {
+            "GOOS": "linux",
+            "GOARCH": "arm64",
+            "GOARM64": "v8.1",
+            "GOEXPERIMENT": "none",
+            "GOAMD64": "v4",
+            "CGO_ENABLED": "0",
+            "GOFLAGS": "-race",
+            "GOENV": "/other/goenv",
+            "CGO_CFLAGS_ALLOW": ".*",
+            **CGO_OVERRIDES,
+        }
+        command = (
+            sys.executable,
+            "-I",
+            "-c",
+            "import json, os, sys; print(json.dumps({k: os.getenv(k) for k in sys.argv[1:]}))",
+            *overrides,
+        )
+        with patch.dict(os.environ, overrides, DOGFOOD_UNRELATED="not evidence"):
+            profile = environment(
+                replace(manifest_cases()[0], cgo=1), Path(sys.executable), self.root, self.root / "cache", 2
+            )
+            explicit = {"GOOS": "linux", "GOARCH": "arm64", "GOARM64": "v8.0"}
+            for label, env in (("bare", {}), ("profile", profile), ("explicit", explicit)):
+                with self.subTest(label=label):
+                    run = execute(command, self.root, env, self.root / label, 5)
+                    self.assertEqual(run.returncode, 0, run.error)
+                    child = obj(decode(Path(run.stdout).read_text(encoding="utf-8")))
+                    self.assertNotIn("DOGFOOD_UNRELATED", run.environment)
+                    for field in overrides:
+                        self.assertEqual(child[field], run.environment.get(field), field)
+                    if label == "bare":
+                        self.assertNotEqual(child["GOARM64"], "v8.1")
+                    elif label == "explicit":
+                        for key, value in explicit.items():
+                            self.assertEqual(child[key], value, key)
+                    else:
+                        self.assertEqual(child["CGO_ENABLED"], "1")
+                        self.assertEqual(child["GOEXPERIMENT"], "")
+                        self.assertEqual(child["GOENV"], "off")
+                        self.assertIsNone(child["GOAMD64"])
+                        self.assertIsNone(child["CGO_CFLAGS_ALLOW"])
+                        for key, value in CGO_OVERRIDES.items():
+                            self.assertEqual(child[key], value, key)
+                        self.assertTrue(child["GOOS"])
+                        self.assertTrue(child["GOARCH"])
+                        if child["GOARCH"] == "arm64":
+                            self.assertTrue(child["GOARM64"])
 
 
 def rewrite_log(command: dict[str, object], name: str, text: str) -> None:

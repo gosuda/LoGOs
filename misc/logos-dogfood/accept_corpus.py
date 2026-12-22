@@ -13,8 +13,11 @@ from pathlib import Path
 from typing import cast
 
 from run import (
+    CGO_OPTIONS,
     STAGES,
     SUCCESS,
+    TARGET_FIELDS,
+    TUNING,
     Assessment,
     Case,
     Run,
@@ -195,6 +198,8 @@ def check_invocation(
     tools: dict[str, Path],
     jobs: int,
     root: Path,
+    target: dict[str, str],
+    attempt: str,
 ) -> None:
     """Bind coverage labels to the actual driver, patterns, tags, and cgo mode."""
     require(
@@ -238,16 +243,30 @@ def check_invocation(
         "GOSUMDB": "off",
         "GOTELEMETRY": "off",
     }
-    require(
-        all(command.environment.get(key) == value for key, value in required.items()),
-        "recorded build environment differs from the case",
-    )
+    cell = "/".join(part for part in (case.id, stage, mode, attempt) if part)
+    env = command.environment
+    for key, value in required.items():
+        require(env.get(key) == value, f"{cell}: {key} differs from the case")
+    require("GOEXPERIMENT" in env, f"{cell}: missing GOEXPERIMENT")
+    if case.cgo:
+        for key in CGO_OPTIONS:
+            require(
+                key in env and (key == "CGO_CPPFLAGS" or bool(env[key].strip())),
+                f"{cell}: missing {key}",
+            )
+    for key in TARGET_FIELDS:
+        require(env.get(key) == target.get(key), f"{cell}: {key} differs from {case.id}/oracle/run")
+    for key in ("GOOS", "GOARCH"):
+        require(bool(env.get(key)), f"{cell}: missing {key}")
+    if env["GOARCH"] in TUNING:
+        key, default = TUNING[env["GOARCH"]]
+        require(key in env and (bool(env[key]) or not default), f"{cell}: missing {key}")
+    require(not env.get("GOEXPERIMENT"), f"{cell}: unexpected GOEXPERIMENT override")
     driver = tools["oracle"] if stage == "gglint" else binary
     require(
         command.environment.get("PATH", "").split(os.pathsep)[0] == str(driver.parent),
         "toolchain PATH differs from the requested driver",
     )
-    require("GOEXPERIMENT" not in command.environment, "unexpected experiment override")
 
 
 def check_case(
@@ -269,10 +288,13 @@ def check_case(
     )
     counts: dict[str, int] = {}
     oracle: Assessment | None = None
+    target: dict[str, str] = {}
     for entry, (stage, mode) in zip(entries, CELLS, strict=True):
         check_inputs(entry.get("inputs"), case, stage, digest)
         command = read_run(entry.get("run"), root)
-        check_invocation(command, case, stage, mode, tools, jobs, root)
+        if stage == "oracle":
+            target = command.environment
+        check_invocation(command, case, stage, mode, tools, jobs, root, target, "run")
         lint = stage in ("logos-lint", "gglint")
         assessment = (
             assess_lint(command, stage, mode)
@@ -302,7 +324,7 @@ def check_case(
                     entry["repeat_inputs"] == entry["inputs"], "repeat input changed"
                 )
                 repeat = read_run(entry.get("repeat"), root)
-                check_invocation(repeat, case, stage, mode, tools, jobs, root)
+                check_invocation(repeat, case, stage, mode, tools, jobs, root, target, "repeat")
                 require(
                     (repeat.command, repeat.cwd, repeat.environment)
                     == (command.command, command.cwd, command.environment),

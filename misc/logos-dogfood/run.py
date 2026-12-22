@@ -9,6 +9,7 @@ import base64
 import hashlib
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -21,6 +22,29 @@ from pathlib import Path
 from typing import cast
 
 STAGES = ("oracle", "go", "logos", "logos-lint", "gglint")
+TUNING = {
+    "386": ("GO386", "sse2"),
+    "amd64": ("GOAMD64", "v1"),
+    "arm": ("GOARM", "7"),
+    "arm64": ("GOARM64", "v8.0"),
+    "mips": ("GOMIPS", "hardfloat"),
+    "mipsle": ("GOMIPS", "hardfloat"),
+    "mips64": ("GOMIPS64", "hardfloat"),
+    "mips64le": ("GOMIPS64", "hardfloat"),
+    "ppc64": ("GOPPC64", "power8"),
+    "ppc64le": ("GOPPC64", "power8"),
+    "riscv64": ("GORISCV64", "rva20u64"),
+    "wasm": ("GOWASM", ""),
+}
+CGO_OPTIONS = (
+    "CC", "CXX", "FC", "PKG_CONFIG", "CGO_CFLAGS", "CGO_CPPFLAGS",
+    "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
+)
+TARGET_FIELDS = (
+    "GOOS", "GOARCH", "GOEXPERIMENT", "CGO_ENABLED",
+    *dict.fromkeys(key for key, _ in TUNING.values()),
+    *CGO_OPTIONS,
+)
 SUCCESS = {"pass", "clean", "findings"}
 BLOCKERS = (
     "module lookup disabled by GOPROXY=off",
@@ -349,8 +373,11 @@ def execute(
     timed_out = False
     error = ""
     inherited = os.environ.copy()
-    for name in ("GOROOT", "GOEXPERIMENT", "GODEBUG"):
+    for name in ("GOROOT", "GODEBUG", "GOFLAGS", "GOENV", *TARGET_FIELDS):
         inherited.pop(name, None)
+    for name in os.environ:
+        if name.startswith("CGO_"):
+            inherited.pop(name, None)
     inherited.update(env)
     with stdout.open("wb") as out, stderr.open("wb") as err:
         try:
@@ -660,6 +687,43 @@ def toolchain_identity(
     return identity
 
 
+def target_profile(case: Case) -> dict[str, str]:
+    arch = os.environ.get("GOARCH")
+    if not arch:
+        machine = platform.machine().lower()
+        arch = {
+            "x86_64": "amd64", "aarch64": "arm64", "i386": "386",
+            "i686": "386", "x86": "386", "armv7l": "arm", "armv6l": "arm",
+            "loongarch64": "loong64",
+        }.get(machine, machine)
+    profile = {
+        "GOOS": os.environ.get("GOOS") or platform.system().lower(),
+        "GOARCH": arch,
+        "GOEXPERIMENT": "",
+        "CGO_ENABLED": str(case.cgo),
+        **{key: os.environ[key] for key in CGO_OPTIONS if key in os.environ},
+    }
+    if case.cgo:
+        clang = profile["GOOS"] in {"darwin", "ios", "freebsd", "openbsd"}
+        defaults = {
+            "CC": "clang" if clang else "gcc",
+            "CXX": "clang++" if clang else "g++",
+            "FC": "gfortran",
+            "PKG_CONFIG": "pkg-config",
+            "CGO_CFLAGS": "-O2 -g",
+            "CGO_CPPFLAGS": "",
+            "CGO_CXXFLAGS": "-O2 -g",
+            "CGO_FFLAGS": "-O2 -g",
+            "CGO_LDFLAGS": "-O2 -g",
+        }
+        for key, value in defaults.items():
+            profile[key] = profile.get(key) or value
+    if arch in TUNING:
+        key, default = TUNING[arch]
+        profile[key] = os.environ.get(key) or default
+    return profile
+
+
 def environment(
     case: Case, binary: Path, modules: Path, cache: Path, jobs: int
 ) -> dict[str, str]:
@@ -675,26 +739,10 @@ def environment(
         "GOPROXY": "off",
         "GOSUMDB": "off",
         "GOTELEMETRY": "off",
-        "CGO_ENABLED": str(case.cgo),
+        **target_profile(case),
         "GOMAXPROCS": str(jobs),
         "GOFLAGS": f"-mod=readonly -buildvcs=false -p={jobs}",
-        **{
-            key: os.environ[key]
-            for key in (
-                "GOOS",
-                "GOARCH",
-                "GOAMD64",
-                "GOMEMLIMIT",
-                "TMPDIR",
-                "CC",
-                "CXX",
-                "CGO_CFLAGS",
-                "CGO_CPPFLAGS",
-                "CGO_CXXFLAGS",
-                "CGO_LDFLAGS",
-            )
-            if key in os.environ
-        },
+        **{key: os.environ[key] for key in ("GOMEMLIMIT", "TMPDIR") if key in os.environ},
     }
 
 
