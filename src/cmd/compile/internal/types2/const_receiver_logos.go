@@ -1232,7 +1232,12 @@ func (s *logosRecvScan) rangeClause(rc *syntax.RangeClause) {
 	}
 	for _, e := range syntax.UnpackListExpr(rc.Lhs) {
 		name, ok := syntax.Unparen(e).(*syntax.Name)
-		if !ok || name == nil || name.Value == "_" {
+		if !ok {
+			s.exprEffects(e)
+			s.store(e, xTainted)
+			continue
+		}
+		if name == nil || name.Value == "_" {
 			continue
 		}
 		obj, isVar := s.resolve(name).(*Var)
