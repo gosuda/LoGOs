@@ -1,0 +1,123 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+cmp stdout ../control
+logos eject -o ../plain
+cd ../plain
+go run .
+cmp stdout ../control
+
+cd ../m
+cp ../shadow bindings.lgo
+logos run .
+cp stdout ../native
+logos eject -o ../out
+cd ../out
+go run .
+cmp stdout ../shadowed
+cmp ../native ../shadowed
+
+# An integer parameter is a valid user bound, not a callable length.
+cd ../m
+cp ../local bindings.lgo
+logos run .
+cmp stdout ../control
+logos eject -o ../localout
+cd ../localout
+go run .
+cmp stdout ../control
+
+-- control --
+ab panic ab panic ab panic
+1 3 0
+ab 1 3 0
+2 1 3 0
+-- shadowed --
+ab panic ab panic ab panic
+1 3 0
+ab 1 3 0
+4 99 99 3
+-- m/go.mod --
+module example.com/builtins
+
+go 1.27
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"runtime"
+)
+
+var calls int
+
+func view(s const []byte) const []byte { return s }
+
+func check(s const []byte, n, kind int) (result string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(runtime.Error); !ok {
+				panic(r)
+			}
+			result = "panic"
+		}
+	}()
+	switch kind {
+	case 0:
+		return string(s[:n])
+	case 1:
+		return string(view(s)[:n])
+	default:
+		return string(s[:2:n])
+	}
+}
+
+func expanded[T any](s const []byte, n int, a [2]int) {
+	const for _, f := range comptime.Fields[T]() {
+		_ = f.Name
+		fmt.Println(string(s[:n]), a.min(), a.max(), calls)
+	}
+}
+
+func main() {
+	s := []byte("abcd")[:2:4]
+	a := [2]int{3, 1}
+	fmt.Println(check(s, 2, 0), check(s, 3, 0), check(s, 2, 1), check(s, 3, 1), check(s, 2, 2), check(s, 3, 2))
+	lo, hi := reduce(a)
+	fmt.Println(lo, hi, calls)
+	expanded[struct{ X int }](s, 2, a)
+	n, lo, hi := len(s), min(3, 1), max(3, 1)
+	fmt.Println(n, lo, hi, calls)
+}
+-- m/bindings.lgo --
+package main
+
+func reduce(a [2]int) (int, int) { return a.min(), a.max() }
+-- shadow --
+package main
+
+func len(s []byte) int { calls++; return cap(s) }
+func min(x, y int) int { calls++; return 99 }
+func max(x, y int) int { calls++; return 99 }
+
+func reduce(a [2]int) (int, int) {
+	return callbacks(a, min, max)
+}
+
+func callbacks(a [2]int, min, max func(int, int) int) (int, int) {
+	return a.min(), a.max()
+}
+-- local --
+package main
+
+func head(s const []byte, len int) const []byte { return s[:len] }
+
+func reduce(a [2]int) (int, int) {
+	if string(head([]byte("abcd"), 2)) != "ab" {
+		panic("lost user bound")
+	}
+	return a.min(), a.max()
+}
