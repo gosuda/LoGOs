@@ -21,6 +21,7 @@ except ImportError:
     fcntl = None
 
 from run import (
+    ORACLE_ENV_KEYS,
     Assessment,
     Case,
     Run,
@@ -39,6 +40,7 @@ from run import (
     verify_policy,
     verify_source,
     with_arena,
+    with_wasm_preemptible,
     within,
 )
 
@@ -708,6 +710,22 @@ class TargetProfileTests(unittest.TestCase):
         )
         self.assertEqual(with_arena("jsonv2,logosarena"), "jsonv2,logosarena")
 
+    def test_with_wasm_preemptible(self) -> None:
+        wasm = {"GOARCH": "wasm"}
+        self.assertEqual(
+            with_wasm_preemptible("logosarena", wasm),
+            "logosarena,preemptibleloops",
+        )
+        self.assertEqual(
+            with_wasm_preemptible("nopreemptibleloops,logosarena", wasm),
+            "nopreemptibleloops,logosarena",
+        )
+        self.assertEqual(with_wasm_preemptible("none", wasm), "none")
+        self.assertEqual(
+            with_wasm_preemptible("logosarena", {"GOARCH": "amd64"}),
+            "logosarena",
+        )
+
     def test_arena_enabled(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             config = Path(temporary) / "logos.toml"
@@ -784,6 +802,28 @@ class OracleQueryTests(unittest.TestCase):
             self.log.read_text(),
             "".join(f"{name}={value}\n" for name, value in expected.items()),
         )
+
+    def test_query_uses_replay_cache(self) -> None:
+        values = {key: "" for key in ORACLE_ENV_KEYS}
+        values.update(
+            {
+                "GOVERSION": "go1.27.5",
+                "GOOS": "linux",
+                "GOARCH": "amd64",
+                "GOEXPERIMENT": "",
+            }
+        )
+        script = (
+            f"echo \"$GOCACHE\" > {self.log}\n"
+            f"cat <<'JSON'\n{json.dumps(values)}\nJSON"
+        )
+        binary = self.make_binary(script)
+        cache = self.root / "replay-cache"
+        with patch.dict(os.environ, {"GOCACHE": "off"}):
+            run, _ = oracle_query(binary, self.root, self.root / "query-log", cache)
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(self.log.read_text(), str(cache) + "\n")
 
     def test_query_failure_raises(self) -> None:
         binary = self.make_binary("echo 'query failed' >&2; exit 3")

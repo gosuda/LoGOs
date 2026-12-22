@@ -385,6 +385,10 @@ class EffectiveTargetTests(TestCase):
                     del env["GOARM64"]
                     env.update(GOOS="js" if arch == "wasm" else "linux", GOARCH=arch)
                     env[key] = level
+                    if arch == "wasm" and entry["stage"] in ("logos", "logos-lint"):
+                        entry["effective_goexperiment"] = (
+                            "logosarena,preemptibleloops"
+                        )
                 self.assertIs(accept(report, cases, self.root)["accepted"], True)
                 candidate = obj(
                     obj(cell(report, "decorder", "go")["run"])["environment"]
@@ -446,6 +450,36 @@ class EffectiveTargetTests(TestCase):
         with (
             patch.dict(go_entry, {"effective_goexperiment": "logosarena"}),
             self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+
+    def test_wasm_effective_experiment_includes_driver_default(self) -> None:
+        report = complete_report(self.root)
+        stage_entries = [
+            entry
+            for row in objects(report["cases"])
+            for entry in objects(row["stages"])
+        ]
+        for entry in stage_entries:
+            attempts = [obj(entry["run"])]
+            if "repeat" in entry:
+                attempts.append(obj(entry["repeat"]))
+            for attempt in attempts:
+                environment = obj(attempt["environment"])
+                environment["GOARCH"] = "wasm"
+                environment["GOWASM"] = ""
+                environment.pop("GOAMD64", None)
+                environment.pop("GOARM64", None)
+        with self.assertRaisesRegex(ValueError, "GOEXPERIMENT"):
+            accept(report, manifest_cases(), self.root)
+        for entry in stage_entries:
+            if entry["stage"] in ("logos", "logos-lint"):
+                entry["effective_goexperiment"] = "logosarena,preemptibleloops"
+        self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        logos_entry = cell(report, "fixture-semantics", "logos")
+        with (
+            patch.dict(logos_entry, {"effective_goexperiment": "logosarena"}),
+            self.assertRaisesRegex(ValueError, "GOEXPERIMENT"),
         ):
             accept(report, manifest_cases(), self.root)
 

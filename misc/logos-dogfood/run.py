@@ -684,18 +684,24 @@ def toolchain_identity(
     return identity
 
 
-def oracle_query(binary: Path, cwd: Path, log: Path) -> tuple[Run, dict[str, object]]:
+def oracle_query(
+    binary: Path, cwd: Path, log: Path, cache: Path | None = None
+) -> tuple[Run, dict[str, object]]:
+    env = {
+        "GOENV": "off",
+        "GOTOOLCHAIN": "local",
+        "GOWORK": "off",
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOTELEMETRY": "off",
+    }
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        env["GOCACHE"] = str(cache)
     run = execute(
         (str(binary), "env", "-json", *ORACLE_ENV_KEYS, "GOVERSION"),
         cwd,
-        {
-            "GOENV": "off",
-            "GOTOOLCHAIN": "local",
-            "GOWORK": "off",
-            "GOPROXY": "off",
-            "GOSUMDB": "off",
-            "GOTELEMETRY": "off",
-        },
+        env,
         log,
         30,
     )
@@ -718,14 +724,36 @@ def oracle_query(binary: Path, cwd: Path, log: Path) -> tuple[Run, dict[str, obj
     return run, values
 
 
+def experiment_tokens(raw: str) -> list[str]:
+    return [token.strip() for token in (raw or "").split(",") if token.strip()]
+
+
+def append_experiment(raw: str, experiment: str) -> str:
+    tokens = experiment_tokens(raw)
+    tokens.append(experiment)
+    return ",".join(tokens)
+
+
 def with_arena(raw: str) -> str:
     tokens = [
-        token.strip()
-        for token in (raw or "").split(",")
-        if token.strip() and token.strip() not in ("logosarena", "nologosarena")
+        token
+        for token in experiment_tokens(raw)
+        if token not in ("logosarena", "nologosarena")
     ]
     tokens.append("logosarena")
     return ",".join(tokens)
+
+
+def with_wasm_preemptible(raw: str, target: dict[str, str]) -> str:
+    if target.get("GOARCH") != "wasm":
+        return raw
+    tokens = experiment_tokens(raw)
+    if any(
+        token in ("preemptibleloops", "nopreemptibleloops", "none")
+        for token in tokens
+    ):
+        return raw
+    return append_experiment(raw, "preemptibleloops")
 
 
 def arena_enabled(work: Path) -> bool:
@@ -914,7 +942,12 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
     save_report(report_path, report)
     oracle_binary = binaries["oracle"]
     assert oracle_binary is not None
-    host_env, oracle_env = oracle_query(oracle_binary, manifest.parent, out / "tools" / "go-env")
+    host_env, oracle_env = oracle_query(
+        oracle_binary,
+        manifest.parent,
+        out / "tools" / "go-env",
+        caches / "oracle",
+    )
     versions: dict[str, object] = {}
     report["versions"] = versions
     for name, binary in binaries.items():
@@ -983,10 +1016,15 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     inputs = prepare_source(source, work, stage, policy)
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
-                    experiment = target_profile(case, oracle_env)["GOEXPERIMENT"]
+                    profile = target_profile(case, oracle_env)
+                    experiment = profile["GOEXPERIMENT"]
                     effective_experiment = experiment
-                    if stage in ("logos", "logos-lint") and arena_enabled(work):
-                        effective_experiment = with_arena(experiment)
+                    if stage in ("logos", "logos-lint"):
+                        if arena_enabled(work):
+                            effective_experiment = with_arena(effective_experiment)
+                        effective_experiment = with_wasm_preemptible(
+                            effective_experiment, profile
+                        )
                     env = environment(
                         case,
                         driver,

@@ -34,6 +34,7 @@ from run import (
     strings,
     verify_policy,
     with_arena,
+    with_wasm_preemptible,
 )
 
 MODES = ("basic", "standard", "strict")
@@ -258,12 +259,19 @@ def check_invocation(
         f"{cell}: GOEXPERIMENT differs from {case.id}/oracle/run",
     )
     logos_stage = stage in ("logos", "logos-lint")
-    if arena is None:
-        allowed_effective = {base, with_arena(base)} if logos_stage else {base}
-    elif logos_stage and arena:
-        allowed_effective = {with_arena(base)}
+    if not logos_stage:
+        candidates = {base}
+    elif arena is None:
+        candidates = {base, with_arena(base)}
+    elif arena:
+        candidates = {with_arena(base)}
     else:
-        allowed_effective = {base}
+        candidates = {base}
+    allowed_effective = (
+        {with_wasm_preemptible(candidate, target) for candidate in candidates}
+        if logos_stage
+        else candidates
+    )
     require(
         effective in allowed_effective,
         f"{cell}: GOEXPERIMENT differs from {case.id}/oracle/run",

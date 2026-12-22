@@ -503,7 +503,10 @@ def main() -> int:
         before_source = source_identity()
         report["source_before"] = before_source
         _, oracle = oracle_query(
-            tools["oracle"], ROOT, options.out / "tools" / "oracle-env"
+            tools["oracle"],
+            ROOT,
+            options.out / "tools" / "oracle-env",
+            options.cache_root / "oracle",
         )
         before_tools = identities(tools, options, profiles[0], "before", oracle)
         report["tools_before"] = before_tools
