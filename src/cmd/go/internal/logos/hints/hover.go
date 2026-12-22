@@ -17,6 +17,10 @@ var siteTitle = map[string]string{
 }
 
 func HoverAt(r *Report, file string, pos Position) *Hover {
+	return hoverAt(r, file, pos, false)
+}
+
+func hoverAt(r *Report, file string, pos Position, plaintext bool) *Hover {
 	f := r.file(file)
 	if f == nil {
 		return nil
@@ -31,21 +35,29 @@ func HoverAt(r *Report, file string, pos Position) *Hover {
 		return nil
 	}
 	return &Hover{
-		Contents: MarkupContent{Kind: "markdown", Value: hoverText(*best)},
+		Contents: hoverContent(best, plaintext),
 		Range:    &best.Range,
 	}
 }
 
-func hoverText(s Site) string {
+func hoverContent(s *Site, plaintext bool) MarkupContent {
 	var b strings.Builder
-	fmt.Fprintf(&b, "**Lowered** `%s`\n\n", siteTitle[s.Kind])
+	if plaintext {
+		fmt.Fprintf(&b, "Lowered %s\n\n", siteTitle[s.Kind])
+	} else {
+		fmt.Fprintf(&b, "**Lowered** `%s`\n\n", siteTitle[s.Kind])
+	}
 	if s.FixedBytes != nil {
 		fmt.Fprintf(&b, "Fixed: %dB + dynamic\n\n", *s.FixedBytes)
+	}
+	if plaintext {
+		b.WriteString(s.Lowered)
+		return MarkupContent{Kind: "plaintext", Value: b.String()}
 	}
 	fence := "```"
 	for strings.Contains(s.Lowered, fence) {
 		fence += "`"
 	}
 	b.WriteString(fence + "go\n" + s.Lowered + "\n" + fence)
-	return b.String()
+	return MarkupContent{Kind: "markdown", Value: b.String()}
 }

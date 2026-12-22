@@ -632,7 +632,8 @@ type fixture struct {
 }
 
 type fixtureOptions struct {
-	Script func(root string) fakeScript
+	HoverFormats []string
+	Script       func(root string) fakeScript
 
 	Tune func(f *fixture, o *Options)
 }
@@ -675,18 +676,20 @@ func newFixture(t *testing.T, files map[string]string, fo fixtureOptions) *fixtu
 		fo.Tune(f, &opts)
 	}
 	f.client = startProxy(t, opts)
-	f.initialize()
+	f.initialize(fo.HoverFormats)
 	return f
 }
 
-func (f *fixture) initialize() {
+func (f *fixture) initialize(hoverFormats []string) {
 	f.t.Helper()
+	caps := map[string]any{"general": map[string]any{"positionEncodings": []string{"utf-8", "utf-16"}}}
+	if hoverFormats != nil {
+		caps["textDocument"] = map[string]any{"hover": map[string]any{"contentFormat": hoverFormats}}
+	}
 	f.client.call("initialize", map[string]any{
-		"processId": nil,
-		"rootUri":   pathURI(f.root),
-		"capabilities": map[string]any{
-			"general": map[string]any{"positionEncodings": []string{"utf-8", "utf-16"}},
-		},
+		"processId":    nil,
+		"rootUri":      pathURI(f.root),
+		"capabilities": caps,
 	})
 	f.client.notify("initialized", map[string]any{})
 }
@@ -835,7 +838,7 @@ func TestProxyMapsRequestsAndResponses(t *testing.T) {
 
 	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{
 		Script: func(root string) fakeScript {
-			virt := pathURI(filepath.Join(root, "a", "a.go"))
+			virt := pathURI(virtualPath(filepath.Join(root, "a", "a.lgo")))
 			other := pathURI(filepath.Join(root, "b", "b.go"))
 			return fakeScript{Responses: map[string]json.RawMessage{
 				"textDocument/hover": toJSON(t, map[string]any{
@@ -1082,6 +1085,39 @@ func TestProxyEditsUpdateOverlay(t *testing.T) {
 	}
 }
 
+func TestProxyOutsideWorkspaceLogosHover(t *testing.T) {
+	f := newFixture(t, nil, fixtureOptions{
+		Script: func(string) fakeScript {
+			return fakeScript{Responses: map[string]json.RawMessage{
+				"textDocument/hover": json.RawMessage(`{"contents":"outside"}`),
+			}}
+		},
+	})
+	path := filepath.Join(t.TempDir(), "outside.lgo")
+	if err := os.WriteFile(path, []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	uri := pathURI(path)
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "logos", Version: 1, Text: aLgo,
+	}})
+	pos := findPos(t, aLgo, "ReadFile(path)?", 0)
+	if got := f.client.call("textDocument/hover", positionParams(uri, pos)); !bytes.Contains(got, []byte(`"outside"`)) {
+		t.Errorf("hover returned %s, want outside", got)
+	}
+	f.sync()
+	for _, method := range []string{"textDocument/didOpen", "textDocument/hover"} {
+		msgs := f.receivedMethod(method)
+		if len(msgs) != 1 {
+			t.Fatalf("gopls received %d %s messages, want one", len(msgs), method)
+		}
+		doc, _ := msgs[0]["textDocument"].(map[string]any)
+		if want := pathURI(virtualPath(path)); doc["uri"] != want {
+			t.Errorf("gopls received %s for %v, want %s", method, doc["uri"], want)
+		}
+	}
+}
+
 func TestProxyStaleLoweringAnswersNull(t *testing.T) {
 	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{
 		Script: func(root string) fakeScript {
@@ -1276,11 +1312,11 @@ func TestProxySnapshotCountsCarriesDiagCache(t *testing.T) {
 
 func TestProxyMergesDiagnostics(t *testing.T) {
 	var lowCall Range
-	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{
+	f := newFixture(t, map[string]string{"a/a.lgo": aLgo, "a/a.go": "package a\n\nconst Sibling = 42\n"}, fixtureOptions{
 		Script: func(root string) fakeScript {
 			low, _, _ := lowerQuestion([]byte(aLgo))
 			lowCall = span(findPos(t, string(low), "os.ReadFile", 0), len("os.ReadFile"))
-			virt := pathURI(filepath.Join(root, "a", "a.go"))
+			virt := pathURI(virtualPath(filepath.Join(root, "a", "a.lgo")))
 			return fakeScript{Diagnostics: map[string]json.RawMessage{virt: toJSON(t, []any{
 				map[string]any{"range": lowCall, "severity": 1, "message": "gopls: bad call"},
 				map[string]any{
@@ -1304,6 +1340,7 @@ func TestProxyMergesDiagnostics(t *testing.T) {
 		compilerDiag(t, diagSpec{Path: aPath, Severity: "warn", Rule: "style::note", Message: "compiler: warning",
 			Start: [2]int{3, 1}, End: [2]int{3, 7}}),
 	)
+	f.open("a/a.go", 1)
 	f.open("a/a.lgo", 7)
 	f.client.call("textDocument/hover", positionParams(f.uri("a/a.lgo"), Position{}))
 
@@ -1385,7 +1422,7 @@ func TestProxyMixedWorkspaceDefinition(t *testing.T) {
 		Script: func(root string) fakeScript {
 			return fakeScript{Responses: map[string]json.RawMessage{
 				"textDocument/definition": toJSON(t, []any{
-					map[string]any{"uri": pathURI(filepath.Join(root, "lib", "lib.go")), "range": helloLow},
+					map[string]any{"uri": pathURI(virtualPath(filepath.Join(root, "lib", "lib.lgo"))), "range": helloLow},
 				}),
 			}}
 		},
@@ -2310,7 +2347,7 @@ func TestProxyLeavesForeignJSONAlone(t *testing.T) {
 	foreign := map[string]any{"uri": "file:///foreign/x.go", "range": span(Position{Line: 5, Character: 5}, 3), "note": "keep"}
 	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{
 		Script: func(root string) fakeScript {
-			virt := pathURI(filepath.Join(root, "a", "a.go"))
+			virt := pathURI(virtualPath(filepath.Join(root, "a", "a.lgo")))
 			return fakeScript{Responses: map[string]json.RawMessage{
 				"textDocument/definition": toJSON(t, []any{
 					map[string]any{"uri": virt, "range": lowRead},
@@ -2958,7 +2995,7 @@ func TestProxyDefinitionWritesNoBytes(t *testing.T) {
 		Script: func(root string) fakeScript {
 			return fakeScript{Responses: map[string]json.RawMessage{
 				"textDocument/definition": toJSON(t, []any{
-					map[string]any{"uri": pathURI(filepath.Join(root, "lib", "lib.go")), "range": helloLow},
+					map[string]any{"uri": pathURI(virtualPath(filepath.Join(root, "lib", "lib.lgo"))), "range": helloLow},
 					map[string]any{"uri": pathURI(filepath.Join(root, "golib", "g.go")), "range": thing},
 				}),
 			}}

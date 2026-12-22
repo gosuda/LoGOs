@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import cast
 
+from replay_events import Events, Pair, parse_events
 from run import (
     Assessment,
     Case,
@@ -29,7 +30,6 @@ from run import (
     oracle_query,
     prepare_source,
     save_report,
-    string,
     toolchain_identity,
     tree_hash,
     verify_policy,
@@ -68,7 +68,6 @@ MODERNC_EVENTS = (
     "TestBeginMode/delete/exclusive",
     "TestBeginMode/wal/exclusive",
 )
-Pair = tuple[str, str]
 
 
 @dataclass(frozen=True)
@@ -77,6 +76,7 @@ class Replay:
     tests: tuple[str, ...] = ()
     expected: tuple[str, ...] = ()
     required: tuple[Pair, ...] = ()
+    top_level: tuple[Pair, ...] = ()
 
 
 def read_cases(path: Path) -> dict[str, Case]:
@@ -120,70 +120,6 @@ def load_profiles() -> tuple[Replay, ...]:
 
 
 @dataclass(frozen=True)
-class Events:
-    started: tuple[Pair, ...]
-    passed: tuple[Pair, ...]
-    failures: tuple[Pair, ...]
-    skips: tuple[Pair, ...]
-
-
-def parse_events(text: str) -> Events:
-    started: list[Pair] = []
-    passed: list[Pair] = []
-    failures: list[Pair] = []
-    skips: list[Pair] = []
-    actions = {"run", "pause", "cont", "pass", "bench", "fail", "output", "skip"}
-    for line_number, line in enumerate(text.splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            event = obj(decode(line))
-            action = string(event.get("Action"))
-            if action in ("build-output", "build-fail"):
-                package = string(event.get("ImportPath"))
-                if "Test" in event:
-                    raise ValueError("build events must not carry a test name")
-                if action == "build-fail":
-                    failures.append((package, ""))
-                else:
-                    string(event.get("Output"))
-                continue
-            package = string(event.get("Package"))
-            if not package:
-                raise ValueError("test events require a nonempty package")
-            if "Test" not in event:
-                if action not in {"start", "output", "pass", "fail", "skip"}:
-                    raise ValueError("unknown action or missing test name")
-                if action == "fail":
-                    failures.append((package, ""))
-                continue
-            name = string(event["Test"])
-            if not name or action not in actions:
-                raise ValueError(
-                    "test events require package, test name and a known action"
-                )
-            pair = (package, name)
-            if action == "run":
-                started.append(pair)
-            elif action == "pass":
-                passed.append(pair)
-            elif action == "fail":
-                failures.append(pair)
-            elif action == "skip":
-                skips.append(pair)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(
-                f"invalid test event at line {line_number}: {exc}"
-            ) from exc
-    return Events(
-        tuple(sorted(started)),
-        tuple(sorted(passed)),
-        tuple(sorted(failures)),
-        tuple(sorted(skips)),
-    )
-
-
-@dataclass(frozen=True)
 class RuntimeResult:
     profile: Replay
     assessment: Assessment
@@ -221,7 +157,9 @@ def assess_runtime(
     )
     assessment = assess_build(run, stage, oracle)
     try:
-        events = parse_events(Path(run.stdout).read_text())
+        events = parse_events(
+            Path(run.stdout).read_text(encoding="utf-8"), profile.top_level
+        )
     except (UnicodeError, TypeError, ValueError) as exc:
         if assessment.status == "pass":
             assessment = Assessment("invalid-report", str(exc))
@@ -229,7 +167,7 @@ def assess_runtime(
     if assessment.status != "pass":
         return RuntimeResult(profile, assessment, events)
     error = execution_error(profile, events)
-    if not error and stage != "oracle":
+    if not error and stage != "oracle" and not profile.top_level:
         assert baseline is not None and baseline.events is not None
         if (
             events.started != baseline.events.started

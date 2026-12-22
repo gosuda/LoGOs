@@ -1,0 +1,144 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/bin
+
+# A wrapper that forwards into another package keeps its own symbol, so the
+# capability audit still attributes the promoted call to the dependency that
+# declares the outer type.
+cd deny/main
+! logos build -o $WORK/bin/direct$GOEXE ./cmd/direct
+stderr 'ERROR \[capabilities::unauthorized_exec\]: Transitive dependency ''example\.com/pdep'' reaches ''os\.startProcess'''
+stderr 'example\.com/pdep\.Init\(\)'
+! logos build -o $WORK/bin/promoted$GOEXE ./cmd/promoted
+stderr 'ERROR \[capabilities::unauthorized_exec\]: Transitive dependency ''example\.com/pdep'' reaches ''(os\.startProcess|syscall\.StartProcess)'''
+stderr 'example\.com/pdep\.\(\*Runner\)\.Run'
+cd ../..
+
+# Wrappers whose target and owner are in the same package still share one
+# symbol, stay attributed to the dependency, and run when allowlisted.
+cd share/main
+logos build -o $WORK/bin/share$GOEXE ./cmd
+! stderr 'capabilities::'
+[exec:echo] [!GOOS:windows] exec $WORK/bin/share$GOEXE
+[exec:echo] [!GOOS:windows] stdout '^shared-job$'
+[exec:echo] [!GOOS:windows] stdout -count=1 '^shared-task$'
+go tool nm $WORK/bin/share$GOEXE
+stdout -count=1 'example\.com/sdep\.\.embed\.1\.0\.example\.com/sdep\.\(\*Base\)\.Run$'
+! stdout 'example\.com/sdep\.\(\*(Job|Task)\)\.Run'
+cp deny-logos.toml logos.toml
+! logos build -o $WORK/bin/sharedeny$GOEXE ./cmd
+stderr 'ERROR \[capabilities::unauthorized_exec\]: Transitive dependency ''example\.com/sdep'' reaches ''(os\.startProcess|syscall\.StartProcess)'''
+stderr 'example\.com/sdep\.\.embed\.1\.0\.example\.com/sdep\.\(\*Base\)\.Run'
+cd ../..
+
+-- deny/main/go.mod --
+module example.com/pmain
+
+go 1.27
+
+require example.com/pdep v0.0.0
+
+replace example.com/pdep => ../dep
+
+-- deny/main/logos.toml --
+[capabilities]
+transitive_exec = "deny"
+
+-- deny/main/cmd/direct/main.go --
+package main
+
+import "example.com/pdep"
+
+func main() { dep.Init() }
+
+-- deny/main/cmd/promoted/main.go --
+package main
+
+import "example.com/pdep"
+
+func main() {
+	_ = (*dep.Runner).Run(&dep.Runner{Path: "echo", Args: []string{"echo", "hi"}})
+}
+
+-- deny/dep/go.mod --
+module example.com/pdep
+
+go 1.27
+
+-- deny/dep/dep.go --
+package dep
+
+import "os/exec"
+
+// Runner embeds a value whose pointer method it promotes.
+type Runner struct{ exec.Cmd }
+
+//go:noinline
+func Init() {
+	_ = exec.Command("echo", "hi").Run()
+}
+
+-- share/main/go.mod --
+module example.com/smain
+
+go 1.27
+
+require example.com/sdep v0.0.0
+
+replace example.com/sdep => ../dep
+
+-- share/main/logos.toml --
+[capabilities]
+transitive_exec = "deny"
+transitive_exec_allowlist = ["example.com/sdep/**"]
+
+-- share/main/deny-logos.toml --
+[capabilities]
+transitive_exec = "deny"
+
+-- share/main/cmd/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/sdep"
+)
+
+func main() {
+	job, err := (*sdep.Job).Run(sdep.NewJob("shared-job"))
+	if err != nil {
+		panic(err)
+	}
+	task, err := (*sdep.Task).Run(sdep.NewTask("shared-task"))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Print(job, task)
+}
+
+-- share/dep/go.mod --
+module example.com/sdep
+
+go 1.27
+
+-- share/dep/dep.go --
+package sdep
+
+import "os/exec"
+
+// Base declares the pointer method that Job and Task promote at offset 0.
+type Base struct{ args []string }
+
+//go:noinline
+func (b *Base) Run() (string, error) {
+	out, err := exec.Command("echo", b.args...).Output()
+	return string(out), err
+}
+
+type Job struct{ Base }
+
+type Task struct{ Base }
+
+func NewJob(args ...string) *Job   { return &Job{args: args} }
+func NewTask(args ...string) *Task { return &Task{args: args} }

@@ -83,14 +83,38 @@ def content_digest(value: object) -> str:
     return digest
 
 
-def checked_log(value: object, digest: object, root: Path) -> Path:
-    path = Path(string(value)).resolve(strict=True)
-    require(path.is_relative_to(root.resolve()), "log escapes the evidence directory")
-    require(path.is_file() and file_hash(path) == sha256(digest), "log hash differs")
-    return path
+class LogFiles:
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.paths: set[Path] = set()
+        self.identities: set[tuple[int, int]] = set()
+
+    def stream(self, data: dict[str, object], name: str) -> Path:
+        return self.claim(data.get(name), data.get(name + "_sha256"))
+
+    def claim(self, value: object, digest: object) -> Path:
+        path = Path(string(value)).resolve(strict=True)
+        require(path.is_relative_to(self.root), "log escapes the evidence directory")
+        require(
+            path.is_file() and file_hash(path) == sha256(digest), "log hash differs"
+        )
+        info = path.stat()
+        identity = (info.st_dev, info.st_ino)
+        require(
+            path not in self.paths and identity not in self.identities,
+            f"reused log file: {path}",
+        )
+        self.paths.add(path)
+        self.identities.add(identity)
+        return path
+
+    def probe(self, value: object) -> None:
+        data = obj(obj(value).get("run"))
+        self.stream(data, "stdout")
+        self.stream(data, "stderr")
 
 
-def read_run(value: object, root: Path) -> Run:
+def read_run(value: object, logs: LogFiles) -> Run:
     data = obj(value)
     require(data.get("timed_out") is False, "command timed out or lacks timeout state")
     require(data.get("error") == "", "command could not run")
@@ -100,8 +124,8 @@ def read_run(value: object, root: Path) -> Run:
     require(type(elapsed) in (int, float), "invalid elapsed time")
     seconds = float(cast(int | float, elapsed))
     require(math.isfinite(seconds) and seconds >= 0, "invalid elapsed time")
-    out = checked_log(data.get("stdout"), data.get("stdout_sha256"), root)
-    err = checked_log(data.get("stderr"), data.get("stderr_sha256"), root)
+    out = logs.stream(data, "stdout")
+    err = logs.stream(data, "stderr")
     command = strings(data.get("command"))
     require(bool(command), "command is empty")
     return Run(
@@ -114,8 +138,8 @@ def read_run(value: object, root: Path) -> Run:
         seconds,
         str(out),
         str(err),
-        file_hash(out),
-        file_hash(err),
+        string(data["stdout_sha256"]),
+        string(data["stderr_sha256"]),
     )
 
 
@@ -306,7 +330,12 @@ def check_invocation(
 
 
 def check_case(
-    row: dict[str, object], case: Case, root: Path, tools: dict[str, Path], jobs: int
+    row: dict[str, object],
+    case: Case,
+    root: Path,
+    tools: dict[str, Path],
+    jobs: int,
+    logs: LogFiles,
 ) -> dict[str, int]:
     require(Case.parse(row.get("case")) == case, "case differs from the manifest")
     require(row.get("status") == "finished", "case did not finish")
@@ -317,7 +346,7 @@ def check_case(
     if case.logos_policy:
         policy = obj(row.get("logos_policy"))
         require(policy.get("sha256") == case.logos_policy_sha256, "policy pin differs")
-        saved = checked_log(policy.get("saved_path"), case.logos_policy_sha256, root)
+        saved = logs.claim(policy.get("saved_path"), case.logos_policy_sha256)
         arena = arena_enabled(saved.parent)
     entries = objects(row.get("stages"))
     require(
@@ -329,7 +358,7 @@ def check_case(
     target: dict[str, str] = {}
     for entry, (stage, mode) in zip(entries, CELLS, strict=True):
         check_inputs(entry.get("inputs"), case, stage, digest)
-        command = read_run(entry.get("run"), root)
+        command = read_run(entry.get("run"), logs)
         if stage == "oracle":
             target = command.environment
         effective = string(entry.get("effective_goexperiment"))
@@ -374,7 +403,7 @@ def check_case(
                 require(
                     entry["repeat_inputs"] == entry["inputs"], "repeat input changed"
                 )
-                repeat = read_run(entry.get("repeat"), root)
+                repeat = read_run(entry.get("repeat"), logs)
                 check_invocation(
                     repeat,
                     case,
@@ -439,11 +468,19 @@ def accept(
     require(
         set(tools) == {"oracle", "go", "logos", "gglint"}, "incomplete tool identities"
     )
+    logs = LogFiles(root)
+    if "go_environment" in report:
+        logs.probe(report["go_environment"])
+    for version in obj(report.get("versions", {})).values():
+        logs.probe(version)
+        details = obj(version)
+        if "toolchain" in details:
+            logs.probe(details["toolchain"])
     rows = objects(report.get("cases"))
     require(len(rows) == len(cases), "incomplete case coverage")
     counts: dict[str, int] = {}
     for row, case in zip(rows, cases, strict=True):
-        for status, count in check_case(row, case, root, tools, jobs).items():
+        for status, count in check_case(row, case, root, tools, jobs, logs).items():
             counts[status] = counts.get(status, 0) + count
     require(report.get("counts") == counts, "summary counts differ from raw evidence")
     return {

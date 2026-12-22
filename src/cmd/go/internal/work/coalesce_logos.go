@@ -147,7 +147,7 @@ func coalesceColdArchive(ctx context.Context, b *Builder, a, check *Action) (rel
 
 func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cache.ActionID, error) {
 	var readErr error
-	fresh, synth, files := b.buildActionIDWithHash(check, func(path string) string {
+	fresh, synth, files, _, _, pkgErr := b.buildActionIDWithHash(check, func(path string) string {
 		sum, err := cache.ReadFileHash(fsys.Actual(path))
 		if err != nil {
 			readErr = fmt.Errorf("input changed during build: %s: %w", path, err)
@@ -155,6 +155,9 @@ func (b *Builder) refreshArchiveInputs(check, a *Action, id cache.ActionID) (cac
 		}
 		return buildid.HashToString(sum)
 	})
+	if pkgErr != nil {
+		return fresh, pkgErr
+	}
 	if readErr != nil || fresh != id || fresh == a.actionID {
 		return fresh, readErr
 	}
