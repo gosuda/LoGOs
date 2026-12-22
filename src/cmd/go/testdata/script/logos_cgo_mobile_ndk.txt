@@ -1,0 +1,90 @@
+# Inspect the actual C and C++ compile commands without linking a mobile binary.
+[!GOOS:linux] skip
+[!GOARCH:amd64] skip
+[!exec:cc] skip
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env CGO_ENABLED=1
+env GOOS=android
+env GOARCH=arm64
+env CC=
+env CXX=
+env ANDROID_NDK_HOME=$WORK/'mobile ndk'
+env ANDROID_NDK_ROOT=
+env BIN=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+mkdir $BIN
+exec sh -c 'ln -s "$(command -v cc)" "$BIN/aarch64-linux-android21-clang" && ln -s "$(command -v cc)" "$BIN/aarch64-linux-android21-clang++"'
+cd cg
+go build -n .
+stderr 'mobile ndk/.*/aarch64-linux-android21-clang"? .* -c '
+stderr 'mobile ndk/.*/aarch64-linux-android21-clang\+\+"? .* -c .*extra.cc'
+
+env ANDROID_NDK_ROOT=$ANDROID_NDK_HOME
+env ANDROID_NDK_HOME=
+logos build -n .
+stderr 'mobile ndk/.*/aarch64-linux-android21-clang"? .* -c '
+
+# CC and CXX are independent. The process overrides GOENV, which overrides
+# discovery, even though main.invoke also installs compiler defaults.
+env GOENV=$WORK/goenv-user
+env CC='cc -DPROCESS_CC'
+logos build -n .
+stderr 'cc -DPROCESS_CC .* -c '
+stderr 'c\+\+ -DGOENV_CXX .* -c .*extra.cc'
+! stderr 'aarch64-linux-android21-clang'
+! stderr 'GOENV_CC'
+
+env CC=
+env CXX='c++ -DPROCESS_CXX'
+go build -n .
+stderr 'cc -DGOENV_CC .* -c '
+stderr 'c\+\+ -DPROCESS_CXX .* -c .*extra.cc'
+! stderr 'aarch64-linux-android21-clang'
+! stderr 'GOENV_CXX'
+
+env GOOS=ios
+logos build -n .
+stderr 'cc -DGOENV_CC .* -c '
+stderr 'c\+\+ -DPROCESS_CXX .* -c .*extra.cc'
+
+# Toolchain discovery must not authorize cgo in the original LoGOs module.
+env GOOS=android
+env GOENV=off
+env CXX=
+cd ../forbid
+! logos list -compiled -export .
+stderr '\[restriction::cgo_usage\]'
+
+-- cg/go.mod --
+module example.com/cg
+
+go 1.27
+-- cg/cg.go --
+package cg
+
+/*
+int answer(void) { return 42; }
+*/
+import "C"
+
+func Answer() int { return int(C.answer()) }
+-- cg/extra.cc --
+int extra() { return 1; }
+-- $WORK/goenv-user --
+CC=cc -DGOENV_CC
+CXX=c++ -DGOENV_CXX
+-- forbid/go.mod --
+module example.com/forbid
+
+go 1.27
+-- forbid/logos.toml --
+[build]
+cgo = "forbid"
+-- forbid/forbid.lgo --
+package forbid
+
+import "C"
+
+func Value() int { return int(C.int(1)) }

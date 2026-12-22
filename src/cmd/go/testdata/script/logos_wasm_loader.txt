@@ -99,6 +99,9 @@ mkdir helper
 # above are the two accepted ends, and each proper subset below fails
 # the build naming exactly the helpers it lacks.
 cp helpers/no_alloc.txt helper/helper.go
+! go build -o explicit.wasm ./explicit
+stderr 'module graph provides some but not all wasm loader helpers: missing _logos_scratch_alloc$'
+! exists explicit.loader.mjs
 ! go build -x -o app.wasm .
 stderr '_logos_scratch_alloc'
 ! stderr '_logos_scratch_reset|_logos_errmsg_ptr|_logos_errmsg_len'
@@ -186,6 +189,16 @@ stderr '_logos_scratch_alloc'
 stderr 'example.com/dep'
 stderr 'only the main module'
 ! exists logos.loader.mjs
+mv main.go main.lgo
+! logos build -o offender.wasm .
+stderr 'wasm loader helper _logos_scratch_alloc is exported by example\.com/dep'
+stderr 'only the main module'
+! exists offender.loader.mjs
+cd ..
+cd lgopartial
+! logos build -o partial.wasm .
+stderr 'module graph provides some but not all wasm loader helpers: missing _logos_scratch_alloc$'
+! exists partial.loader.mjs
 cd ..
 
 cd lgo
@@ -931,6 +944,40 @@ import _ "example.com/partial/helper"
 func main() {
 	select {}
 }
+
+-- partial/explicit/main.go --
+package main
+
+import (
+	_ "example.com/partial/helper"
+	_ "logos/rt"
+)
+
+func main() {}
+
+-- lgopartial/go.mod --
+module example.com/lgopartial
+
+go 1.27
+
+-- lgopartial/main.lgo --
+package main
+
+import _ "example.com/lgopartial/helper"
+
+func main() {}
+
+-- lgopartial/helper/helper.lgo --
+package helper
+
+//logos:wasmexport _logos_scratch_reset
+func scratchReset(p int32) {}
+
+//logos:wasmexport _logos_errmsg_ptr
+func errmsgPtr() int32 { return 0 }
+
+//logos:wasmexport _logos_errmsg_len
+func errmsgLen() int32 { return 0 }
 
 -- partial/helpers/no_alloc.txt --
 package helper

@@ -1,0 +1,96 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok child-errdefer-present-consumes-once$'
+stdout '^ok child-errdefer-absent-keeps-value$'
+stdout '^ok child-errdefer-absent-consumer-gets-value$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+)
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+// Holder records each value Record was invoked with.
+type Holder struct {
+	seen  int
+	calls int
+}
+
+func (h *Holder) Record(v int) {
+	h.calls++
+	h.seen = v
+}
+
+// The optional errdefer sits in a group child. A present receiver
+// evaluates the receive argument once when the child registers the
+// errdefer. The child exits normally, so the guarded cleanup is not
+// invoked and Record never runs. An absent receiver skips the whole
+// registration, so the receive never runs and the buffered value
+// stays on the channel.
+//logos:allow(correctness::unbounded_channel_op)
+func runGroupChild(ctx context.Context, h *Holder?, ch chan int) error {
+	go group (ctx) {
+		go {
+			errdefer h?.Record(<-ch)
+		}
+	}
+	return nil
+}
+
+//logos:allow(correctness::unbounded_channel_op)
+func main() {
+	ctx := context.Background()
+
+	present := &Holder{}
+	presentCh := make(chan int, 1)
+	presentCh <- 41
+	presentErr := runGroupChild(ctx, present, presentCh)
+	check("child-errdefer-present-consumes-once", presentErr == nil && present.calls == 0 && present.seen == 0 && len(presentCh) == 0)
+
+	absentCh := make(chan int, 1)
+	absentCh <- 41
+	absentErr := runGroupChild(ctx, nil, absentCh)
+	check("child-errdefer-absent-keeps-value", absentErr == nil && len(absentCh) == 1)
+
+	got := -1
+	select {
+	case got = <-absentCh:
+	default:
+	}
+	check("child-errdefer-absent-consumer-gets-value", got == 41 && len(absentCh) == 0)
+
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -7,8 +7,10 @@ package settings
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"cmd/go/internal/logos/config"
@@ -155,6 +157,144 @@ func TestClaimErrorOnce(t *testing.T) {
 	}
 	if again := ModuleAt(root); again.ClaimError() {
 		t.Fatal("ClaimError fired again through the memoized module")
+	}
+}
+
+func TestModuleAtLexicalSpellingsShareOneClaim(t *testing.T) {
+	// Identical invalid files in distinct roots each get their own claim.
+	for range 2 {
+		root := scanTree(t, map[string]string{"logos.toml": "[build]\narena = maybe\n"}, []string{"child"})
+		suffixes := []string{"", "/", "/.", "/child/.."}
+		var ready, wg sync.WaitGroup
+		var claims atomic.Int32
+		ready.Add(len(suffixes))
+		for _, suffix := range suffixes {
+			wg.Go(func() {
+				path := root + filepath.FromSlash(suffix)
+				m := ModuleAt(path)
+				ready.Done()
+				ready.Wait()
+				if m.ClaimError() {
+					claims.Add(1)
+				}
+				if m.Root != root || m.Err == nil {
+					t.Errorf("ModuleAt(%q) = root %q, err %v; want root %q and a parse error", path, m.Root, m.Err, root)
+				}
+			})
+		}
+		wg.Wait()
+		if got := claims.Load(); got != 1 {
+			t.Errorf("ClaimError succeeded %d times for %q, want once", got, root)
+		}
+	}
+	if got := ModuleAt("").Root; got != "" {
+		t.Errorf("ModuleAt(\"\").Root = %q, want the empty sentinel", got)
+	}
+}
+
+func TestModuleAtSymlinkDotDotSelectsPhysicalRoot(t *testing.T) {
+	write := func(t *testing.T, path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Windows cleans ".." before following the link; Unix follows the link first.
+	const lexicalParent = runtime.GOOS == "windows"
+	build := func(t *testing.T) (spelling, lex string) {
+		t.Helper()
+		base := t.TempDir()
+		phys := filepath.Join(base, "real", "other")
+		lex = filepath.Join(base, "other")
+		write(t, filepath.Join(phys, "logos.toml"), "[build]\ncgo = \"allow\"\n")
+		write(t, filepath.Join(phys, "a.lgo"), "package p\n")
+		write(t, filepath.Join(lex, "logos.toml"), "[build]\ncgo = \"forbid\"\n")
+		if err := os.MkdirAll(filepath.Join(base, "real", "sub"), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(base, "real", "sub"), filepath.Join(base, "link")); err != nil {
+			t.Skip("symlink unavailable")
+		}
+		// Concatenated, not filepath.Join: Join would Clean the ".." away
+		// before ModuleAt ever sees it.
+		spelling = base + string(filepath.Separator) + "link" + string(filepath.Separator) + ".." + string(filepath.Separator) + "other"
+		if got := filepath.Clean(spelling); got != lex {
+			t.Fatalf("fixture: Clean(%q) = %q, want %q", spelling, got, lex)
+		}
+		resolved, err := os.Stat(spelling)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantRoot := phys
+		if lexicalParent {
+			wantRoot = lex
+		}
+		wantResolved, err := os.Stat(wantRoot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(resolved, wantResolved) {
+			t.Fatalf("fixture: %q does not identify %q", spelling, wantRoot)
+		}
+		return spelling, lex
+	}
+	type policy struct {
+		logos   bool
+		enabled bool
+		opinion bool
+		allow   bool
+		msg     string
+	}
+	physPolicy := policy{logos: true, enabled: true, opinion: true, allow: true, msg: ""}
+	lexPolicy := policy{logos: false, enabled: false, opinion: false, allow: false, msg: cgoDeny}
+	spellingPolicy := physPolicy
+	if lexicalParent {
+		spellingPolicy = lexPolicy
+	}
+	check := func(t *testing.T, path string, want policy) *Module {
+		t.Helper()
+		m := ModuleAt(path)
+		if m.Err != nil || m.File == nil {
+			t.Fatalf("ModuleAt(%q) = {err: %v, file: %v}, want the parsed file", path, m.Err, m.File)
+		}
+		if got := m.Logos(); got != want.logos {
+			t.Errorf("ModuleAt(%q).Logos() = %v, want %v", path, got, want.logos)
+		}
+		if enabled, opinion := m.CgoOpinion(""); enabled != want.enabled || opinion != want.opinion {
+			t.Errorf("ModuleAt(%q).CgoOpinion(\"\") = (%v, %v), want (%v, %v)", path, enabled, opinion, want.enabled, want.opinion)
+		}
+		if allow, msg := m.CgoAllow("", "example.com/m"); allow != want.allow || msg != want.msg {
+			t.Errorf("ModuleAt(%q).CgoAllow(\"\", \"example.com/m\") = (%v, %q), want (%v, %q)", path, allow, msg, want.allow, want.msg)
+		}
+		return m
+	}
+	for _, tt := range []struct {
+		name          string
+		spellingFirst bool
+	}{
+		{name: "spellingFirst", spellingFirst: true},
+		{name: "cleanFirst", spellingFirst: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			spelling, lex := build(t)
+			var spellingMod, lexMod *Module
+			if tt.spellingFirst {
+				spellingMod = check(t, spelling, spellingPolicy)
+				lexMod = check(t, lex, lexPolicy)
+			} else {
+				lexMod = check(t, lex, lexPolicy)
+				spellingMod = check(t, spelling, spellingPolicy)
+			}
+			if same := spellingMod == lexMod; same != lexicalParent {
+				t.Errorf("ModuleAt(%q) == ModuleAt(%q): got %v, want %v", spelling, lex, same, lexicalParent)
+			}
+			// Re-loading either spelling must not flip the other root's policy.
+			check(t, spelling, spellingPolicy)
+			check(t, lex, lexPolicy)
+		})
 	}
 }
 

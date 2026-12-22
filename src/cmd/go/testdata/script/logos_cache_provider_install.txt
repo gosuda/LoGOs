@@ -1,0 +1,209 @@
+[GOOS:windows] skip 'Windows always copies installed files'
+
+env GO111MODULE=off
+env GOPROXY=off
+env GOTOOLCHAIN=local
+go build -o $WORK/cacheprog$GOEXE ./cacheprog
+mkdir $WORK/provider
+env GOCACHE=$WORK/local
+env CACHE_ARTIFACTS=$WORK/provider
+env GOCACHEPROG=$WORK/cacheprog$GOEXE
+
+go list -export -compiled -f '{{.Export}}' example.com/providerlib
+cp stdout $WORK/go.path
+exec $WORK/cacheprog$GOEXE go $WORK/go.path
+stdout '^go: 2 hits, 2 copies, 0 recompiles$'
+go tool compile -p consumer -importcfg importcfg -o go.o consumer.go
+
+logos list -export -compiled -f '{{.Export}}' example.com/providerlib
+cp stdout $WORK/logos.path
+exec $WORK/cacheprog$GOEXE logos $WORK/logos.path
+stdout '^logos: 2 hits, 2 copies, 0 recompiles$'
+[GOARCH:amd64] env GOAMD64=v3
+[GOARCH:arm64] env GOARM64=v8.2
+logos tool compile -p consumer -importcfg importcfg -o logos.o consumer.go
+
+-- example.com/providerlib/lib.go --
+package providerlib
+
+func Answer() int { return 42 }
+-- consumer.go --
+package consumer
+
+import "example.com/providerlib"
+
+var Answer = providerlib.Answer()
+-- cacheprog/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const pkg = "example.com/providerlib"
+
+var root = os.Getenv("CACHE_ARTIFACTS")
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func main() {
+	if len(os.Args) == 1 {
+		out := json.NewEncoder(os.Stdout)
+		id := serve(out)
+		// Record service completion before the reply can trigger cancellation.
+		_, err := fmt.Fprintln(os.Stderr, "provider loop completed on close")
+		check(err)
+		check(out.Encode(struct{ ID int64 }{id}))
+		return
+	}
+	path, err := os.ReadFile(os.Args[2])
+	check(err)
+	verify(os.Args[1], strings.TrimSpace(string(path)))
+}
+
+func verify(driver, path string) {
+	if filepath.Dir(path) != root {
+		log.Fatalf("export %q is not a provider file", path)
+	}
+	f, err := os.Open(path)
+	check(err)
+	defer f.Close()
+	before, err := f.Stat()
+	check(err)
+	want, err := io.ReadAll(f)
+	check(err)
+	if before.Mode().Perm() != 0444 || len(want) == 0 {
+		log.Fatalf("unexpected initial export: %v", before)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var hits, copies int
+	compiler := regexp.MustCompile(`(^|[[:space:]/"'])compile(["'[:space:]]|$)`)
+	for attempt := 1; attempt <= 2; attempt++ {
+		dir, err := os.MkdirTemp(filepath.Dir(root), "pkgdir")
+		check(err)
+		cmd := exec.CommandContext(ctx, driver, "install", "-x", "-pkgdir="+dir, pkg)
+		trace, err := cmd.CombinedOutput()
+		if err != nil {
+			log.Fatalf("install: %v\n%s", err, trace)
+		}
+		dst := filepath.Join(dir, pkg+".a")
+		var hit, copied, closed int
+		for line := range strings.Lines(string(trace)) {
+			switch strings.TrimSuffix(line, "\n") {
+			case "provider hit " + path:
+				hit++
+			case "cp " + path + " " + dst:
+				copied++
+			case "provider loop completed on close":
+				closed++
+			default:
+				if strings.HasPrefix(line, "cp "+path+" ") {
+					log.Fatalf("%s install %d: unexpected copy: %s", driver, attempt, line)
+				}
+			}
+		}
+		if hit != 1 || copied != 1 || closed != 1 || compiler.Match(trace) {
+			log.Fatalf("%s install %d: want one hit, one copy to %s, one completed close and no compiler invocation\n%s", driver, attempt, dst, trace)
+		}
+		hits += hit
+		copies += copied
+		after, err := os.Stat(path)
+		check(err)
+		if !os.SameFile(before, after) || after.Mode() != before.Mode() {
+			log.Fatalf("install replaced or chmodded the provider archive: %v", after)
+		}
+		probe := dst + ".mode"
+		check(os.WriteFile(probe, nil, 0666))
+		ordinary, err := os.Stat(probe)
+		check(err)
+		check(os.Remove(probe))
+		archive, err := os.Stat(dst)
+		check(err)
+		if got, want := archive.Mode().Perm(), ordinary.Mode().Perm(); got != want {
+			log.Fatalf("%s install %d: archive mode %v, want %v", driver, attempt, got, want)
+		}
+		installed, err := os.ReadFile(dst)
+		check(err)
+		_, err = f.Seek(0, 0)
+		check(err)
+		held, err := io.ReadAll(f)
+		check(err)
+		if !bytes.Equal(want, installed) || !bytes.Equal(want, held) {
+			log.Fatal("installed or held archive differs from the original export")
+		}
+	}
+	check(os.WriteFile("importcfg", []byte("packagefile "+pkg+"="+path+"\n"), 0600))
+	fmt.Printf("%s: %d hits, %d copies, 0 recompiles\n", driver, hits, copies)
+}
+
+func serve(out *json.Encoder) int64 {
+	in := json.NewDecoder(os.Stdin)
+	check(out.Encode(map[string][]string{"KnownCommands": {"get", "put", "close"}}))
+	for {
+		var req struct {
+			ID, BodySize       int64
+			ActionID, OutputID []byte
+			Command            string
+		}
+		check(in.Decode(&req))
+		res := struct {
+			ID       int64
+			Miss     bool
+			OutputID []byte
+			Size     int64
+			DiskPath string
+		}{ID: req.ID}
+		index := filepath.Join(root, hex.EncodeToString(req.ActionID)+".entry")
+		switch req.Command {
+		case "close":
+			return req.ID
+		case "get":
+			id, err := os.ReadFile(index)
+			if errors.Is(err, os.ErrNotExist) {
+				res.Miss = true
+				break
+			}
+			check(err)
+			res.OutputID = id
+			res.DiskPath = filepath.Join(root, hex.EncodeToString(id))
+			info, err := os.Stat(res.DiskPath)
+			check(err)
+			res.Size = info.Size()
+			fmt.Fprintln(os.Stderr, "provider hit", res.DiskPath)
+		case "put":
+			var body []byte
+			if req.BodySize != 0 {
+				check(in.Decode(&body))
+			}
+			res.DiskPath = filepath.Join(root, hex.EncodeToString(req.OutputID))
+			if _, err := os.Stat(res.DiskPath); errors.Is(err, os.ErrNotExist) {
+				check(os.WriteFile(res.DiskPath, body, 0444))
+				check(os.Chmod(res.DiskPath, 0444))
+			} else {
+				check(err)
+			}
+			check(os.WriteFile(index, req.OutputID, 0600))
+		default:
+			log.Fatalf("unexpected request %q", req.Command)
+		}
+		check(out.Encode(res))
+	}
+}

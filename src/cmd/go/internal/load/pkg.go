@@ -236,11 +236,13 @@ type PackageInternal struct {
 	GobinSubdir       bool                // install target would be subdir of GOBIN
 	InternalImportOk  bool                // this package may be imported even though it is internal
 	BuildInfo         *debug.BuildInfo    // add this info to package main
+	BuildInfoNoVCS    *debug.BuildInfo    // build info before stamping the revision and main module version, if stamped for gc
 	TestmainGo        *[]byte             // content for _testmain.go
 	Embed             map[string][]string // //go:embed comment mapping
 	OrigImportPath    string              // original import path before adding '_test' suffix
 	PGOProfile        string              // path to PGO profile
 	ForMain           string              // the main package if this package is built specifically for it
+	VetPGOOrigin      *Package            // original of a test dependency split solely for an explicit vet/fix profile
 
 	Asmflags   []string // -asmflags for this package
 	Gcflags    []string // -gcflags for this package
@@ -1945,7 +1947,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 	// Build augmented import list to add implicit dependencies.
 	// Be careful not to add imports twice, just to avoid confusion.
 	importPaths := p.Imports
-	addedLogosRT := false
+	canPruneLogosRT := false
 	addImport := func(path string, forCompiler bool) {
 		for _, p := range importPaths {
 			if path == p {
@@ -1982,7 +1984,7 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		if needsLogosRT(p) {
 			n := len(importPaths)
 			addImport("logos/rt", true)
-			addedLogosRT = len(importPaths) > n && !p.IsLogos()
+			canPruneLogosRT = len(importPaths) > n && !p.IsLogos()
 		}
 
 		// Fixed-array SIMD lowers through simd/archsimd when
@@ -2146,8 +2148,8 @@ func (p *Package) load(ld *modload.Loader, ctx context.Context, opts PackageOpts
 		}
 	}
 	p.Internal.Imports = imports
-	if addedLogosRT {
-		pruneRedundantLogosRT(p)
+	if EmitsWasmLoader(p) {
+		pruneRedundantLogosRT(p, canPruneLogosRT)
 	}
 	addLogosRTForGoImporter(ld, ctx, opts, p)
 	checkLogosConfig(ld, p)
@@ -2519,6 +2521,9 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 	if buildmode == "default" {
 		if p.Name == "main" {
 			buildmode = "exe"
+			if platform.DefaultPIE(cfg.Goos, cfg.Goarch, cfg.BuildRace) {
+				buildmode = "pie"
+			}
 		} else {
 			buildmode = "archive"
 		}
@@ -2604,6 +2609,7 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 		setPkgErrorf("error obtaining VCS status: %v\n\tUse -buildvcs=false to disable VCS stamping.", err)
 	}
 
+	var noVCS *debug.BuildInfo
 	var repoDir string
 	var vcsCmd *vcs.Cmd
 	var err error
@@ -2686,6 +2692,11 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 			return
 		}
 
+		if cfg.BuildToolchainName == "gc" {
+			beforeVCS := *info
+			info.Settings = slices.Clip(info.Settings)
+			noVCS = &beforeVCS
+		}
 		appendSetting("vcs", vcsCmd.Cmd)
 		if st.Revision != "" {
 			appendSetting("vcs.revision", st.Revision)
@@ -2724,8 +2735,8 @@ func (p *Package) setBuildInfo(ctx context.Context, f *modfetch.Fetcher, autoVCS
 		}
 	}
 omitVCS:
-
 	p.Internal.BuildInfo = info
+	p.Internal.BuildInfoNoVCS = noVCS
 }
 
 // SafeArg reports whether arg is a "safe" command-line argument,
@@ -3120,15 +3131,20 @@ func setPGOProfilePath(pkgs []*Package) {
 			return
 		}
 
+		pgo := file
 		if cfg.BuildTrimpath {
-			appendBuildSetting(p.Internal.BuildInfo, "-pgo", filepath.Base(file))
-		} else {
-			appendBuildSetting(p.Internal.BuildInfo, "-pgo", file)
+			pgo = filepath.Base(file)
 		}
-		// Adding -pgo breaks the sort order in BuildInfo.Settings. Restore it.
-		slices.SortFunc(p.Internal.BuildInfo.Settings, func(x, y debug.BuildSetting) int {
-			return strings.Compare(x.Key, y.Key)
-		})
+		for _, info := range []*debug.BuildInfo{p.Internal.BuildInfo, p.Internal.BuildInfoNoVCS} {
+			if info == nil {
+				continue
+			}
+			appendBuildSetting(info, "-pgo", pgo)
+			// Adding -pgo breaks the sort order in BuildInfo.Settings. Restore it.
+			slices.SortFunc(info.Settings, func(x, y debug.BuildSetting) int {
+				return strings.Compare(x.Key, y.Key)
+			})
+		}
 	}
 
 	switch cfg.BuildPGO {
