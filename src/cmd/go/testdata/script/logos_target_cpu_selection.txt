@@ -4,6 +4,7 @@ env GOPROXY=off
 env GOTOOLCHAIN=local
 env CGO_ENABLED=0
 env GOARCH=amd64
+env GOOS=linux
 env GOAMD64=v3
 env GOFLAGS=-tags=consumer
 env GOEXPERIMENT=loopvar
@@ -25,8 +26,8 @@ exec go version -m $WORK/base$GOEXE
 stdout 'GOAMD64=v1$'
 grep 'cpu641-root-low' $WORK/base$GOEXE
 grep 'cpu641-leaf-low' $WORK/base$GOEXE
-[GOARCH:amd64] exec $WORK/base$GOEXE
-[GOARCH:amd64] stderr '^cpu641-root-low/cpu641-leaf-low$'
+[GOOS:linux] [GOARCH:amd64] exec $WORK/base$GOEXE
+[GOOS:linux] [GOARCH:amd64] stderr '^cpu641-root-low/cpu641-leaf-low$'
 
 # Switch levels and back without clearing the cache or changing GOAMD64.
 cp native logos.toml

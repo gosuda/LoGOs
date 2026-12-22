@@ -26,13 +26,16 @@ func logosApplyOpt() {
 	}
 	forcedGcflags = append(forcedGcflags, s.Gcflags...)
 	logosApplyLoopStride()
-	if s.GOAMD64 != "" {
-		logosSetArchLevel("GOAMD64", s.GOAMD64)
+	variant := os.Getenv("LOGOSEJECT_IN_VARIANT") != ""
+	if !variant {
+		if s.GOAMD64 != "" {
+			logosSetArchLevel("GOAMD64", s.GOAMD64)
+		}
+		if s.GOARM64 != "" {
+			logosSetArchLevel("GOARM64", s.GOARM64)
+		}
 	}
-	if s.GOARM64 != "" {
-		logosSetArchLevel("GOARM64", s.GOARM64)
-	}
-	if !s.Logos || (cfg.Goarch != "amd64" && cfg.Goarch != "arm64") {
+	if variant || !s.Logos || (cfg.Goarch != "amd64" && cfg.Goarch != "arm64") {
 		return
 	}
 
