@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/logosfile"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -117,9 +118,6 @@ func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	err = cmd.Run()
-	if _, ok := errors.AsType[*exec.ExitError](err); ok && ctx.Err() == nil {
-		err = nil
-	}
 	return so.Bytes(), se.Bytes(), err
 }
 
@@ -149,26 +147,12 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if rerr := ov.release(); rerr != nil && err == nil {
-			err = rerr
-		}
-	}()
-	stdout, stderr, err := t.run(ctx, dir, "list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay="+ov.json, ".")
+	pkgs, stderr, err := t.list(ctx, dir, ov)
+	if cleanupErr := ov.release(); cleanupErr != nil {
+		return nil, errors.Join(err, cleanupErr)
+	}
 	if err != nil {
 		return nil, err
-	}
-	var pkgs []compiledPkg
-	dec := json.NewDecoder(bytes.NewReader(stdout))
-	for dec.More() {
-		var p compiledPkg
-		if err := dec.Decode(&p); err != nil {
-			return nil, fmt.Errorf("decoding logos list -compiled output: %v", err)
-		}
-		pkgs = append(pkgs, p)
-	}
-	if len(pkgs) == 0 {
-		return nil, fmt.Errorf("logos list printed no package: %s", bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
 	}
 	last = &listRun{
 		key:   key,
@@ -187,6 +171,36 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	}
 	t.mu.Unlock()
 	return last, nil
+}
+
+func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compiledPkg, []byte, error) {
+	stdout, stderr, err := t.run(ctx, dir, "list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay="+ov.json, ".")
+	if err != nil {
+		return nil, nil, fmt.Errorf("logos list: %w: %s", err, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
+	}
+	root := filepath.Clean(dir)
+	var pkgs []compiledPkg
+	var foundRoot bool
+	dec := json.NewDecoder(bytes.NewReader(stdout))
+	for {
+		var p compiledPkg
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("decoding logos list -compiled output: %w", err)
+		}
+		if p.Dir == "" {
+			return nil, nil, fmt.Errorf("decoding logos list -compiled output: package %d has no Dir", len(pkgs)+1)
+		}
+		if filepath.Clean(p.Dir) == root {
+			foundRoot = true
+		}
+		pkgs = append(pkgs, p)
+	}
+	if !foundRoot {
+		return nil, nil, fmt.Errorf("logos list printed no package for %s: %s", root, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
+	}
+	return pkgs, stderr, nil
 }
 
 func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[string][]Diagnostic {
