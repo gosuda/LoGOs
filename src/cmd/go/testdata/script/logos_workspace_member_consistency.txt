@@ -60,10 +60,26 @@ env GOWORK=$WORK/gopath/src/repo/testdata/ws/go.work
 logos list ./testdata/ws/...
 stdout '^example.com/outer/testdata/ws/tool$'
 stdout '^example.com/extra$'
-! stdout 'hidden|outside|unlisted'
+! stdout 'hidden|outside|unlisted|fixture'
 logos list ./testdata/ws/t...
 stdout '^example.com/outer/testdata/ws/tool$'
-! stdout 'example.com/extra|hidden|outside|unlisted'
+! stdout 'example.com/extra|hidden|outside|unlisted|fixture'
+
+logos list $WORK/gopath/src/repo/testdata/ws/...
+stdout '^example.com/outer/testdata/ws/tool$'
+stdout '^example.com/extra$'
+! stdout 'hidden|outside|unlisted|fixture'
+logos list ./testdata/ws/app...
+stdout '^example.com/outer/testdata/ws/application$'
+! stdout 'fixture'
+cd testdata/ws/extra
+logos list ../...
+stdout '^example.com/extra$'
+stdout '^example.com/outer/testdata/ws/tool$'
+! stdout 'fixture|unlisted'
+cd ../../..
+logos list ./testdata/ws/apps/_private/lib/...
+stdout '^example.com/fixture-deep$'
 
 # A parent wildcard is anchored at the invoking directory. From a member
 # directly under the workspace root, from a nested member, and from an
@@ -94,6 +110,9 @@ logos list ./ws/a...
 stdout '^example.com/wsa$'
 ! stdout 'example.com/wsb|example.com/wsinner|example.com/wsx'
 cd ws
+logos list ./...
+stdout '^example.com/wsa$'
+! stdout 'example.com/fixture-relative'
 logos list ./cmd...
 stdout '^example.com/wsa/cmdtool$'
 ! logos list ./cmd/...
@@ -237,6 +256,32 @@ go 1.23
 
 use ../..
 use ./extra
+use ./.hidden
+use ./_private
+use ./testdata
+use ./apps/_private/lib
+-- repo/testdata/ws/application/app.go --
+package application
+-- repo/testdata/ws/.hidden/go.mod --
+module example.com/fixture-dot
+
+go 1.23
+-- repo/testdata/ws/_private/go.mod --
+module example.com/fixture-private
+
+go 1.23
+-- repo/testdata/ws/_private/private.go --
+package private
+-- repo/testdata/ws/testdata/go.mod --
+module example.com/fixture-testdata
+
+go 1.23
+-- repo/testdata/ws/apps/_private/lib/go.mod --
+module example.com/fixture-deep
+
+go 1.23
+-- repo/testdata/ws/apps/_private/lib/lib.go --
+package lib
 -- repo/testdata/ws/tool/tool.go --
 package tool
 -- repo/testdata/ws/testdata/hidden.go --
@@ -311,6 +356,13 @@ use ./a
 use ./b
 use ./b/inner
 use ../wsx
+use ./apps/.hidden/lib
+-- ws/apps/.hidden/lib/go.mod --
+module example.com/fixture-relative
+
+go 1.23
+-- ws/apps/.hidden/lib/lib.go --
+package lib
 -- ws/a/go.mod --
 module example.com/wsa
 

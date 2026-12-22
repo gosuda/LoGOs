@@ -947,6 +947,9 @@ func MemberPatternRest(patternDir, root, pre string) (string, bool) {
 	dir, elem := path.Split(pre)
 	rel := path.Clean(dir)
 	if !path.IsAbs(pre) && !filepath.IsAbs(filepath.FromSlash(pre)) && rel != ".." && !strings.HasPrefix(rel, "../") {
+		if implicitHiddenMember(patternDir, root) {
+			return "", false
+		}
 		switch {
 		case rel == "." && elem == ".":
 			return "", true
@@ -964,12 +967,28 @@ func MemberPatternRest(patternDir, root, pre string) (string, bool) {
 	return WorkspaceMemberRest(target+elem, filepath.ToSlash(filepath.Clean(root)))
 }
 
+func implicitHiddenMember(patternDir, root string) bool {
+	rel, err := filepath.Rel(filepath.FromSlash(patternDir), root)
+	if err != nil || !filepath.IsLocal(rel) || rel == "." {
+		return false
+	}
+	for elem := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if skipDirElem(elem) {
+			return true
+		}
+	}
+	return false
+}
+
 // WorkspaceMemberScanRoot intersects an absolute wildcard's fixed directory
 // with a member without jumping over another module on the way down.
 func WorkspaceMemberScanRoot(patternDir, root, pre string) (string, bool) {
 	rest, ok := MemberPatternRest(patternDir, root, pre)
-	if !ok || rest == "" {
-		return root, ok
+	if !ok || implicitHiddenMember(patternDir, root) {
+		return "", false
+	}
+	if rest == "" {
+		return root, true
 	}
 	dir := filepath.Clean(patternDir)
 	root = filepath.Clean(root)

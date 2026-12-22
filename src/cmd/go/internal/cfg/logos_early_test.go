@@ -643,6 +643,41 @@ func TestWorkspaceWildcardFromParent(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWildcardImplicitHiddenMember(t *testing.T) {
+	for _, member := range []string{".hidden", "_private", "testdata", "apps/.hidden/lib", "apps/_private/lib", "apps/testdata/lib"} {
+		t.Run(member, func(t *testing.T) {
+			parent := t.TempDir()
+			ws := filepath.Join(parent, "testdata", "ws")
+			work := filepath.Join(ws, "go.work")
+			t.Setenv("GOWORK", work)
+			writeFile(t, work, "go 1.27\n\nuse ./app\nuse ./"+member+"\n")
+			app := filepath.Join(ws, "app")
+			writeGoModule(t, app, "example.com/app")
+			writeLogosModule(t, filepath.Join(ws, member), "example.com/fixture")
+			t.Chdir(parent)
+			for _, prefix := range []string{"./testdata/ws/", filepath.ToSlash(ws) + "/"} {
+				for _, wildcard := range []string{"...", "app...", "_...", "t..."} {
+					if patternMeetsLogos(prefix + wildcard) {
+						t.Errorf("%s matched implicit member %s", prefix+wildcard, member)
+					}
+				}
+			}
+			t.Chdir(ws)
+			if patternMeetsLogos("./...") {
+				t.Errorf("./... matched implicit member %s", member)
+			}
+			t.Chdir(app)
+			if patternMeetsLogos("../...") {
+				t.Errorf("../... matched implicit member %s", member)
+			}
+			writeFile(t, filepath.Join(app, "tool", "main.lgo"), "package tool\n")
+			if !patternMeetsLogos("../...") {
+				t.Error("../... missed app/tool beneath the explicit testdata ancestor")
+			}
+		})
+	}
+}
+
 func TestWorkspaceWildcardEnclosingMember(t *testing.T) {
 	for _, ancestor := range []string{"testdata", "_foo", ".hidden"} {
 		t.Run(ancestor, func(t *testing.T) {
