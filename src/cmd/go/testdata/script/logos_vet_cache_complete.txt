@@ -1,0 +1,184 @@
+# Keep the helper build out of the private cache being damaged.
+cp check.go.txt $WORK/check.go
+go build -o $WORK/check$GOEXE $WORK/check.go
+env GOCACHE=$WORK/cache
+env GOCACHEPROG=
+env COUNT=$WORK/count
+exec $WORK/check$GOEXE
+
+-- go.mod --
+module example.com
+
+go 1.27
+-- bad/bad.go --
+package bad
+
+import "fmt"
+
+func F() { fmt.Printf("%d", "wrong") }
+-- clean/clean.go --
+package clean
+
+func F() {}
+-- fix/fix.go --
+package fix
+
+import "fmt"
+
+func F(s string) string { return fmt.Sprintf(s) }
+-- check.go.txt --
+package main
+
+import (
+	"bytes"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+// Count only actual analysis of the requested package, not tool probes or dependencies.
+func tool() {
+	if os.Getenv("TOOLEXEC_IMPORTPATH") == os.Getenv("TARGET") && filepath.Base(os.Args[len(os.Args)-1]) == "vet.cfg" {
+		f, err := os.OpenFile(os.Getenv("COUNT"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0666)
+		must(err)
+		_, err = f.WriteString("x")
+		must(err)
+		must(f.Close())
+	}
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		if cmd.ProcessState == nil {
+			log.Fatal(err)
+		}
+		os.Exit(cmd.ProcessState.ExitCode())
+	}
+}
+
+type result struct {
+	status int
+	out, err string
+}
+
+func run(pkg, flags string, trace bool) (result, int) {
+	count := os.Getenv("COUNT")
+	must(os.WriteFile(count, nil, 0666))
+	args := []string{"vet", "-toolexec=" + os.Args[0]}
+	args = append(args, strings.Fields(flags)...)
+	cmd := exec.Command("go", append(args, "./"+pkg)...)
+	cmd.Env = append(os.Environ(), "TARGET=example.com/"+pkg)
+	if trace {
+		cmd.Env = append(cmd.Env, "GODEBUG=gocachehash=1")
+	}
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	if err := cmd.Run(); err != nil && cmd.ProcessState == nil {
+		log.Fatal(err)
+	}
+	calls, err := os.ReadFile(count)
+	must(err)
+	return result{cmd.ProcessState.ExitCode(), out.String(), stderr.String()}, len(calls)
+}
+
+// Get the exact action keys from the driver's hash trace. Never remove a
+// shared facts payload: only the requested action's index is manipulated.
+func keys(pkg, flags, subkey string) (facts, index string) {
+	r, _ := run(pkg, flags, true)
+	lookup := func(pattern string) string {
+		m := regexp.MustCompile(pattern + `([0-9a-f]{64})`).FindStringSubmatch(r.err)
+		if m == nil {
+			log.Fatalf("no cache key for %s", pattern)
+		}
+		return m[1]
+	}
+	id := lookup(`HASH\[vet example\.com/` + pkg + `\]: `)
+	sub := lookup(`HASH subkey ` + id + ` [^\n]*?` + regexp.QuoteMeta(subkey) + `[^\n]*? = `)
+	path := func(key string) string { return filepath.Join(os.Getenv("GOCACHE"), key[:2], key+"-a") }
+	return path(id), path(sub)
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		tool()
+		return
+	}
+	for _, flags := range []string{"", "-json"} {
+		// Both modes may share the same underlying -json action.
+		if flags != "" {
+			facts, _ := keys("bad", flags, "stdout")
+			must(os.Remove(facts))
+		}
+		cold, calls := run("bad", flags, false)
+		want := 1
+		stream := cold.err
+		if flags == "-json" {
+			want, stream = 0, cold.out
+		}
+		if cold.status != want || calls != 1 || strings.Count(stream, "fmt.Printf format %d has arg") != 1 {
+			log.Fatalf("cold %s: %+v, calls=%d", flags, cold, calls)
+		}
+		check := func(stage string, wantCalls int) {
+			got, calls := run("bad", flags, false)
+			if got != cold || calls != wantCalls {
+				log.Fatalf("%s %s: got %+v, calls=%d; want %+v, calls=%d", flags, stage, got, calls, cold, wantCalls)
+			}
+		}
+		check("intact", 0)
+		facts, index := keys("bad", flags, "stdout")
+		must(os.Remove(index))
+		_, err := os.Stat(facts)
+		must(err)
+		check("missing stdout index", 1)
+		check("repaired index", 0)
+
+		entry, err := os.ReadFile(index)
+		must(err)
+		payload := strings.Fields(string(entry))[2]
+		must(os.Remove(filepath.Join(os.Getenv("GOCACHE"), payload[:2], payload+"-d")))
+		check("missing stdout payload", 1)
+		check("repaired payload", 0)
+
+		// Force fresh analysis, but make publication of stdout fail even as root.
+		must(os.Remove(facts))
+		must(os.Remove(index))
+		must(os.Mkdir(index, 0777))
+		must(os.WriteFile(filepath.Join(index, "block"), nil, 0666))
+		check("failed stdout write", 1)
+		must(os.Remove(filepath.Join(index, "block")))
+		must(os.Remove(index))
+		check("after failed write", 1)
+		check("repaired write", 0)
+	}
+
+	for _, want := range []int{1, 0} {
+		got, calls := run("clean", "", false)
+		if got != (result{}) || calls != want {
+			log.Fatalf("clean: %+v, calls=%d; want %d", got, calls, want)
+		}
+	}
+	original, err := os.ReadFile("fix/fix.go")
+	must(err)
+	for i, want := range []int{1, 0, 1, 0} {
+		must(os.WriteFile("fix/fix.go", original, 0666))
+		if i == 2 {
+			_, archive := keys("fix", "-fix", "fix.zip")
+			must(os.Remove(archive))
+			must(os.WriteFile("fix/fix.go", original, 0666))
+		}
+		got, calls := run("fix", "-fix", false)
+		fixed, err := os.ReadFile("fix/fix.go")
+		must(err)
+		if got != (result{}) || calls != want || !bytes.Contains(fixed, []byte(`fmt.Sprintf("%s", s)`)) {
+			log.Fatalf("fix %d: %+v, calls=%d; want %d; source=%s", i, got, calls, want, fixed)
+		}
+	}
+}
