@@ -858,9 +858,8 @@ func TestProxyKeepsRealGoSiblingUnshadowed(t *testing.T) {
 			if realOpens != 1 {
 				t.Errorf("gopls received %d opens with the real Go source, want 1", realOpens)
 			}
-			// A collision may be rejected instead of assigning another virtual path.
-			if tt.goFile == "a/plain.go" && !edited {
-				t.Error("gopls did not receive the edited lowering for the distinct document")
+			if !edited {
+				t.Error("gopls did not receive the edited lowering alongside the real Go document")
 			}
 		})
 	}
@@ -874,6 +873,7 @@ func TestProxyUntrackedOutsideGoSiblingNotShadowed(t *testing.T) {
 	}
 	lgoPath := filepath.Join(outside, "a.lgo")
 	siblingGoPath := filepath.Join(outside, "a.go")
+	virtPath := virtualPath(lgoPath)
 	if err := os.WriteFile(lgoPath, []byte(aLgo), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -881,7 +881,7 @@ func TestProxyUntrackedOutsideGoSiblingNotShadowed(t *testing.T) {
 	userGoURI := pathURI(siblingGoPath)
 	const userGo = "package a\n\nfunc UserSibling() int { return 42 }\n"
 
-	inspectSibling := func() (userOpens, siblingOpens, siblingChanges int, lastOpenText string) {
+	inspectSibling := func() (userOpens, siblingOpens, siblingChanges, virtOpens, virtChanges int, lastOpenText, lastVirtText string) {
 		for _, m := range f.received() {
 			if m.Method != "textDocument/didOpen" && m.Method != "textDocument/didChange" {
 				continue
@@ -897,6 +897,15 @@ func TestProxyUntrackedOutsideGoSiblingNotShadowed(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if path == virtPath {
+				if m.Method == "textDocument/didOpen" {
+					virtOpens++
+					lastVirtText = params.TextDocument.Text
+				} else {
+					virtChanges++
+				}
+				continue
+			}
 			if path != siblingGoPath {
 				continue
 			}
@@ -910,7 +919,7 @@ func TestProxyUntrackedOutsideGoSiblingNotShadowed(t *testing.T) {
 				siblingChanges++
 			}
 		}
-		return userOpens, siblingOpens, siblingChanges, lastOpenText
+		return userOpens, siblingOpens, siblingChanges, virtOpens, virtChanges, lastOpenText, lastVirtText
 	}
 
 	// Open the user's unsaved Go sibling first, then the Logos document
@@ -925,33 +934,43 @@ func TestProxyUntrackedOutsideGoSiblingNotShadowed(t *testing.T) {
 	f.client.call("textDocument/hover", positionParams(lgoURI, operand))
 	f.sync()
 
-	userOpens, siblingOpens, siblingChanges, _ := inspectSibling()
+	userOpens, siblingOpens, siblingChanges, virtOpens, virtChanges, _, lastVirtText := inspectSibling()
 	if siblingOpens != 1 || userOpens != 1 {
 		t.Fatalf("gopls received %d opens (%d with the user text) at %q, want exactly one user open", siblingOpens, userOpens, userGoURI)
 	}
 	if siblingChanges != 0 {
 		t.Fatalf("gopls received %d changes at the user Go URI %q, want none overwriting the user document", siblingChanges, userGoURI)
 	}
+	if virtOpens != 1 || virtChanges != 0 {
+		t.Fatalf("gopls received %d opens and %d changes at the virtual URI %q, want exactly one open and no changes", virtOpens, virtChanges, pathURI(virtPath))
+	}
+	if !strings.Contains(lastVirtText, "os.ReadFile(path)") || strings.Contains(lastVirtText, "ReadFile(path)?") {
+		t.Errorf("last open at the virtual URI %q did not receive the lowered text: %q", pathURI(virtPath), lastVirtText)
+	}
 
-	// Once the user Go document is closed, the sibling URI is free for
-	// the virtual lowering of the Logos document.
 	f.client.notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: userGoURI}})
 	f.client.call("textDocument/hover", positionParams(lgoURI, operand))
 	f.sync()
 
-	userOpens, siblingOpens, _, lastOpenText := inspectSibling()
+	userOpens, siblingOpens, siblingChanges, virtOpens, virtChanges, _, lastVirtText = inspectSibling()
 	if userOpens != 1 {
 		t.Errorf("gopls received %d opens with the user Go text, want 1", userOpens)
 	}
-	if siblingOpens != 2 {
-		t.Fatalf("gopls received %d opens at the sibling Go URI %q, want the user open and exactly one restored virtual open", siblingOpens, userGoURI)
+	if siblingOpens != 1 {
+		t.Fatalf("gopls received %d opens at the sibling Go URI %q, want only the user open ever at the sibling URI", siblingOpens, userGoURI)
 	}
-	if !strings.Contains(lastOpenText, "os.ReadFile(path)") || strings.Contains(lastOpenText, "ReadFile(path)?") {
-		t.Errorf("last open at the sibling Go URI %q did not receive the lowered text: %q", userGoURI, lastOpenText)
+	if siblingChanges != 0 {
+		t.Fatalf("gopls received %d changes at the user Go URI %q, want none overwriting the user document", siblingChanges, userGoURI)
+	}
+	if virtOpens != 1 || virtChanges != 0 {
+		t.Fatalf("gopls received %d opens and %d changes at the virtual URI %q, want the virtual document opened once and never restored", virtOpens, virtChanges, pathURI(virtPath))
+	}
+	if !strings.Contains(lastVirtText, "os.ReadFile(path)") || strings.Contains(lastVirtText, "ReadFile(path)?") {
+		t.Errorf("last open at the virtual URI %q did not receive the lowered text: %q", pathURI(virtPath), lastVirtText)
 	}
 }
 
-func TestProxyOutsideDiskSiblingRestored(t *testing.T) {
+func TestProxyOutsideDiskSiblingNotShadowed(t *testing.T) {
 	const userGo = "package a\n\nfunc UserB() int { return 42 }\n"
 	const bLgo = `package a
 
@@ -980,6 +999,8 @@ func ReadB(path string) (string, error) {
 	aURI := pathURI(aPath)
 	bURI := pathURI(bPath)
 	bGoURI := pathURI(bGoPath)
+	virtBPath := virtualPath(bPath)
+	virtBURI := pathURI(virtBPath)
 
 	lowB, _, ok := lowerQuestion([]byte(bLgo))
 	if !ok {
@@ -993,14 +1014,14 @@ func ReadB(path string) (string, error) {
 			return fakeScript{
 				Responses: map[string]json.RawMessage{
 					"textDocument/definition": toJSON(t, []any{
-						map[string]any{"uri": bGoURI, "range": lowRange},
+						map[string]any{"uri": virtBURI, "range": lowRange},
 					}),
 				},
 			}
 		},
 	})
 
-	inspectB := func() (userOpens, opens, changes int, lastOpen string) {
+	inspectB := func() (userOpens, opens, changes, virtOpens, virtChanges int, lastOpen, lastVirt string) {
 		for _, m := range f.received() {
 			if m.Method != "textDocument/didOpen" && m.Method != "textDocument/didChange" {
 				continue
@@ -1016,6 +1037,15 @@ func ReadB(path string) (string, error) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if path == virtBPath {
+				if m.Method == "textDocument/didOpen" {
+					virtOpens++
+					lastVirt = params.TextDocument.Text
+				} else {
+					virtChanges++
+				}
+				continue
+			}
 			if path != bGoPath {
 				continue
 			}
@@ -1029,12 +1059,9 @@ func ReadB(path string) (string, error) {
 				changes++
 			}
 		}
-		return userOpens, opens, changes, lastOpen
+		return userOpens, opens, changes, virtOpens, virtChanges, lastOpen, lastVirt
 	}
 
-	// The user's unsaved b.go exists only as an editor buffer. Opening
-	// a.lgo in the same outside directory lowers its on-disk sibling
-	// b.lgo, but that lowering must not overwrite the reserved b.go.
 	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
 		URI: bGoURI, LanguageID: "go", Version: 1, Text: userGo,
 	}})
@@ -1045,33 +1072,39 @@ func ReadB(path string) (string, error) {
 	f.client.call("textDocument/hover", positionParams(aURI, operand))
 	f.sync()
 
-	userOpens, opens, changes, lastOpen := inspectB()
+	userOpens, opens, changes, virtOpens, virtChanges, _, lastVirt := inspectB()
 	if opens != 1 || userOpens != 1 {
 		t.Fatalf("while b.go was reserved gopls received %d opens (%d with the user text) at %q, want exactly one user open", opens, userOpens, bGoURI)
 	}
-	if changes != 0 || lastOpen != userGo {
-		t.Fatalf("virtual lowering overwrote the reserved b.go: %d changes, last open %q", changes, lastOpen)
+	if changes != 0 {
+		t.Fatalf("virtual lowering overwrote the reserved b.go: %d changes", changes)
+	}
+	if virtOpens != 1 || virtChanges != 0 {
+		t.Fatalf("gopls received %d opens and %d changes at the virtual URI %q, want exactly one open and no changes", virtOpens, virtChanges, virtBURI)
+	}
+	if !strings.Contains(lastVirt, "func ReadB") || !strings.Contains(lastVirt, "os.ReadFile(path)") || strings.Contains(lastVirt, "ReadFile(path)?") {
+		t.Errorf("open at the virtual URI %q is not the b.lgo lowering: %q", virtBURI, lastVirt)
 	}
 
-	// Closing b.go frees its URI. The next request, with no edit and no
-	// watch event, restores the virtual b.go lowering of b.lgo, which
-	// was never opened.
 	f.client.notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: bGoURI}})
 	f.client.call("textDocument/hover", positionParams(aURI, operand))
 	f.sync()
 
-	userOpens, opens, changes, lastOpen = inspectB()
-	if opens != 2 || userOpens != 1 {
-		t.Fatalf("after closing b.go gopls received %d opens (%d with the user text) at %q, want the user open and one restored virtual open", opens, userOpens, bGoURI)
+	userOpens, opens, changes, virtOpens, virtChanges, _, lastVirt = inspectB()
+	if opens != 1 || userOpens != 1 {
+		t.Fatalf("gopls received %d opens (%d with the user text) at %q, want only the user open ever at %q", opens, userOpens, bGoURI, bGoURI)
 	}
 	if changes != 0 {
-		t.Fatalf("restored lowering sent %d changes at %q, want a single virtual open", changes, bGoURI)
+		t.Fatalf("gopls received %d changes at the user Go URI %q, want none overwriting the user document", changes, bGoURI)
 	}
-	if !strings.Contains(lastOpen, "func ReadB") || !strings.Contains(lastOpen, "os.ReadFile(path)") || strings.Contains(lastOpen, "ReadFile(path)?") {
-		t.Errorf("restored open at %q is not the b.lgo lowering: %q", bGoURI, lastOpen)
+	if virtOpens != 1 || virtChanges != 0 {
+		t.Fatalf("gopls received %d opens and %d changes at the virtual URI %q, want the virtual document opened once, never restored", virtOpens, virtChanges, virtBURI)
+	}
+	if !strings.Contains(lastVirt, "func ReadB") || !strings.Contains(lastVirt, "os.ReadFile(path)") || strings.Contains(lastVirt, "ReadFile(path)?") {
+		t.Errorf("open at the virtual URI %q is not the b.lgo lowering: %q", virtBURI, lastVirt)
 	}
 	res := f.client.call("textDocument/definition", positionParams(aURI, operand))
-	sameJSON(t, "definition through the restored sibling", res, []any{
+	sameJSON(t, "definition through the virtual sibling", res, []any{
 		map[string]any{"uri": bURI, "range": wantRange},
 	})
 }

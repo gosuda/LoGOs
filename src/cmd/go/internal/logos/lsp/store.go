@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -24,12 +25,13 @@ type document struct {
 }
 
 type unit struct {
-	dir   string
-	dirs  map[string]bool
-	paths map[string]bool
-	diags []Diagnostic
-	dirty bool
-	retry bool
+	dir        string
+	dirs       map[string]bool
+	paths      map[string]bool
+	diags      []Diagnostic
+	dirty      bool
+	retry      bool
+	unresolved bool
 
 	diagVersions map[string]int
 
@@ -239,7 +241,36 @@ func (s *store) reviveVirtualLocked(virt string) bool {
 			return true
 		}
 	}
-	return s.dirtyDirLocked(filepath.Dir(virt))
+	if s.dirtyDirLocked(filepath.Dir(virt)) {
+		return true
+	}
+	matched := false
+	for _, u := range s.units {
+		if u.retry || u.unresolved || hasUnresolvedImportDiag(u.diags) {
+			u.dirty = true
+			u.gen++
+			u.hintsOK = false
+			matched = true
+		}
+	}
+	return matched
+}
+
+func hasUnresolvedImportDiag(diags []Diagnostic) bool {
+	for _, d := range diags {
+		for _, substr := range []string{
+			"no required module provides package",
+			"no Go files in",
+			"cannot find package",
+			"does not contain package",
+			"is not in std",
+		} {
+			if strings.Contains(d.Message, substr) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *store) unitFor(path string) *unit {
@@ -450,6 +481,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 		return false
 	}
 	u.retry = low == nil
+	u.unresolved = low != nil && low.UnresolvedImport
 	if low == nil {
 		low = &Lowering{Dirs: slices.Collect(maps.Keys(u.dirs)), Missing: slices.Collect(maps.Keys(u.paths))}
 	}

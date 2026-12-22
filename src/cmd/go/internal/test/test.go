@@ -2008,9 +2008,9 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 var errBadTestInputs = errors.New("error parsing test inputs")
 var testlogMagic = []byte("# test log\n") // known to testing/internal/testdeps/deps.go
 
-func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []byte) (cache.ActionID, error) {
+func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []byte, save ...*bytes.Buffer) (cache.ActionID, error) {
+	log := newTestInputLog(a.Package.Root, save)
 	h := cache.NewHash("testInputs")
-	// The runtime always looks at GODEBUG, without telling us in the testlog.
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
 		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
@@ -2023,41 +2023,29 @@ func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []by
 		if len(line) == 0 {
 			continue
 		}
-		s := string(line)
-		op, name, found := strings.Cut(s, " ")
-		if !found {
+		op, name, ok := log.parse(line)
+		if !ok {
 			if cache.DebugTest {
 				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
 			}
 			return cache.ActionID{}, errBadTestInputs
 		}
 		switch op {
-		default:
-			if cache.DebugTest {
-				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
-			}
-			return cache.ActionID{}, errBadTestInputs
 		case "getenv":
 			fmt.Fprintf(h, "env %s %x\n", name, hashGetenv(name))
 		case "chdir":
-			pwd = name // always absolute
+			pwd = name
 			fmt.Fprintf(h, "chdir %s %x\n", name, hashStat(name))
-		case "stat":
+		case "stat", "open":
 			if !filepath.IsAbs(name) {
 				name = filepath.Join(pwd, name)
 			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if log.root == "" || search.InDir(name, log.root) == "" {
+				continue
 			}
-			fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
-		case "open":
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(pwd, name)
-			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if op == "stat" {
+				fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
+				continue
 			}
 			fh, err := hashOpen(name)
 			if err != nil {
@@ -2182,10 +2170,12 @@ func (c *runCache) saveOutput(ctx context.Context, a *work.Action) {
 		}
 		return
 	}
-	testInputsID, err := computeTestInputsID(ctx, a, testlog)
+	inputs := bytes.NewBuffer(testlog[:0])
+	testInputsID, err := computeTestInputsID(ctx, a, testlog, inputs)
 	if err != nil {
 		return
 	}
+	testlog = inputs.Bytes()
 	var coverProfile []byte
 	if testCoverProfile != "" {
 		coverProfile, err = os.ReadFile(coverProfTempFile(a))
