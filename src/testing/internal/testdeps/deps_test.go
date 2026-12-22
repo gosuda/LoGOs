@@ -26,7 +26,6 @@ func TestTestLogDedup(t *testing.T) {
 			l.Stat("b")
 		}
 		l.Open("")
-		l.Open("b\nc")
 		l.Chdir("/x")
 	}
 	if err := l.w.Flush(); err != nil {
@@ -36,6 +35,24 @@ func TestTestLogDedup(t *testing.T) {
 	want := strings.Repeat(inputs+"chdir /x\n", 3)
 	if got := b.String(); got != want {
 		t.Errorf("log:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestTestLogNewline(t *testing.T) {
+	for _, op := range []string{"open", "stat", "chdir", "getenv"} {
+		var b strings.Builder
+		l := &testLog{w: bufio.NewWriter(&b)}
+		l.add(op, "input\nstat forged")
+		if err := l.w.Flush(); err != nil {
+			t.Fatal(err)
+		}
+		got := b.String()
+		if got == "" {
+			t.Errorf("%s: empty output (silently lost dependency)", op)
+		}
+		if strings.Contains(got, "\nstat forged\n") {
+			t.Errorf("%s: output contains forged event %q", op, got)
+		}
 	}
 }
 
