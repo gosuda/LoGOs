@@ -63,6 +63,7 @@ func ctPost[T any]() []func() int {
 		fs = append(fs, func() int { return *q })
 		n++
 	}
+	_ = ok
 	return fs
 }
 
@@ -79,6 +80,7 @@ outer:
 		if n == 1 { continue outer }
 		result = *q
 	}
+	_ = ok
 	return result
 }
 
@@ -100,7 +102,8 @@ func ctRecoverVar[T any]() {
 func ctRecoverReturn[T any]() {
 	_ = comptime.SizeOf[T]()
 	defer func() {
-		p, n := func() (p *int, n int) { return lib.Recover(recover()) }()
+		r := recover()
+		p, n := func() (p *int, n int) { return lib.Recover(r) }()
 		fmt.Println("ct-recover-return:", *p, n)
 	}()
 	panic("key")

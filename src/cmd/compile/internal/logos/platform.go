@@ -28,6 +28,7 @@ type platformJob struct {
 	span   span
 	set    func(syntax.Expr)
 	okDest syntax.Expr
+	pair   bool
 }
 
 // lowerPlatform wraps every recorded platform store of this file.
@@ -73,13 +74,17 @@ func (fl *fileLower) lowerPlatform() {
 			collectSingle(n.Rhs, func(e syntax.Expr) { n.Rhs = e })
 			if lhs := syntax.UnpackListExpr(n.Lhs); len(lhs) == 2 && len(jobs) != 0 && jobs[len(jobs)-1].expr == n.Rhs {
 				jobs[len(jobs)-1].okDest = lhs[1]
+				jobs[len(jobs)-1].pair = true
 			}
 		case *syntax.VarDecl:
 			collectSingle(n.Values, func(e syntax.Expr) { n.Values = e })
+			if len(n.NameList) == 2 && len(jobs) != 0 && jobs[len(jobs)-1].expr == n.Values {
+				jobs[len(jobs)-1].pair = true
+			}
 		case *syntax.TryExpr:
 			call := syntax.Unparen(n.X)
 			if _, ok := checks[call]; ok && !captured[call] {
-				jobs = append(jobs, platformJob{expr: call, span: span{start: fl.exprStart(n.X), end: fl.off(n.Pos())}, set: func(e syntax.Expr) { n.X = e }})
+				jobs = append(jobs, platformJob{expr: call, span: span{start: fl.exprStart(n.X), end: fl.off(n.Pos())}, set: func(e syntax.Expr) { n.X = e }, pair: true})
 			}
 		case *syntax.CallExpr:
 			collectList(n.ArgList, func(i int, e syntax.Expr) { n.ArgList[i] = e })
@@ -109,7 +114,11 @@ func (fl *fileLower) lowerPlatform() {
 	for _, j := range jobs {
 		pos := j.expr.Pos()
 		site := fl.newSite(pos, pos.Line())
-		if tuple, ok := fl.pkg.info.TypeOf(j.expr).(*types2.Tuple); ok {
+		tuple, isTuple := fl.pkg.info.TypeOf(j.expr).(*types2.Tuple)
+		if !isTuple && j.pair {
+			tuple, isTuple = fl.platformTryTuple(j.expr)
+		}
+		if isTuple {
 			if _, call := syntax.Unparen(j.expr).(*syntax.CallExpr); call {
 				fl.wrapPlatformCall(j, tuple, checks[j.expr], site)
 			} else {
@@ -129,6 +138,34 @@ func (fl *fileLower) lowerPlatform() {
 		fl.addT(j.span.start, j.span.end, cat(
 			gen(rtAlias+".MustNonNil("), inner, gen(", "+name+", &"+site+")")))
 	}
+}
+
+func (fl *fileLower) platformTryTuple(e syntax.Expr) (*types2.Tuple, bool) {
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	if _, ok := fl.pkg.info.TypeOf(e).(*types2.Tuple); ok {
+		return nil, false
+	}
+	funTyp := fl.pkg.info.TypeOf(call.Fun)
+	if funTyp == nil {
+		return nil, false
+	}
+	sig, ok := funTyp.Underlying().(*types2.Signature)
+	if !ok || sig.Results().Len() != 1 {
+		return nil, false
+	}
+	errTyp := types2.Universe.Lookup("error").Type()
+	result := sig.Results().At(0).Type()
+	if types2.Identical(result, errTyp) {
+		return nil, false
+	}
+	pos := e.Pos()
+	return types2.NewTuple(
+		types2.NewVar(pos, fl.pkg.tpkg, "", result),
+		types2.NewVar(pos, fl.pkg.tpkg, "", errTyp),
+	), true
 }
 
 func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check types2.LogosCheck, site string) {
@@ -159,6 +196,14 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 	j.set(out)
 	fl.wrapSpan[out] = j.span
 	fl.carryType(out, j.expr)
+	if tv, ok := fl.pkg.info.Types[out]; ok {
+		tv.Type = tuple
+		fl.pkg.info.Types[out] = tv
+		if ntv := out.GetTypeInfo(); ntv.Type != nil {
+			ntv.Type = tuple
+			out.SetTypeInfo(ntv)
+		}
+	}
 	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), fl.lazyText(j.span), gen(")")))
 }
 
