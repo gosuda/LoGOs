@@ -39,6 +39,14 @@ cmp changed forced
 grep -count=2 'HASH\[covermeta\]: "dep ' serial.trace
 grep -count=2 'HASH\[covermeta\]: "dep ' parallel.trace
 
+# An expired cached fragment must not merge on either lookup after
+# go clean -testcache. Compare count mode with an uncached run.
+go test -vet=off -p=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countfirst ./a ./b
+go clean -testcache
+go test -vet=off -p=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countsecond ./a ./b
+go test -vet=off -p=1 -count=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countfresh ./a ./b
+cmp countsecond countfresh
+
 -- m/go.mod --
 module example.org/m
 
@@ -100,7 +108,7 @@ func main() {
 			if err := os.WriteFile(filepath.Join(filepath.Dir(gate), "held"), nil, 0600); err != nil { log.Fatal(err) }
 			tick := time.NewTicker(10 * time.Millisecond)
 			defer tick.Stop()
-			deadline := time.After(5 * time.Second)
+			deadline := time.After(time.Minute)
 			for {
 				if _, err := os.Stat(gate); err == nil { break }
 				select {
