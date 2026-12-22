@@ -1,10 +1,21 @@
-# Vary only the backend worker count. Keep the closures out of line.
+# Vary only the backend worker count and queue ordering. Keep the closures out of line.
 go tool compile -p main -pack -l -c=1 -o main.a main.go
 mv main.a serial.a
 go tool compile -p main -pack -l -c=4 -o main.a main.go
 cmp -q main.a serial.a
+cp main.a default.a
+go tool compile -p main -pack -l -d=compilequeuework=1 -c=1 -o main.a main.go
+mv main.a serial.a
+go tool compile -p main -pack -l -d=compilequeuework=1 -c=4 -o main.a main.go
+cmp -q main.a serial.a
 
 # Each owner and each closure, including the inner one, must emit one body.
+go tool nm default.a
+stdout -count=1 ' T main\.shallow$'
+stdout -count=1 ' T main\.shallow\.func1$'
+stdout -count=1 ' T main\.deep$'
+stdout -count=1 ' T main\.deep\.func1$'
+stdout -count=1 ' T main\.deep\.func1\.1$'
 go tool nm main.a
 stdout -count=1 ' T main\.shallow$'
 stdout -count=1 ' T main\.shallow\.func1$'
@@ -12,12 +23,15 @@ stdout -count=1 ' T main\.deep$'
 stdout -count=1 ' T main\.deep\.func1$'
 stdout -count=1 ' T main\.deep\.func1\.1$'
 
-# Link the archive just compared, not a fresh build of the source.
+# Link the archives just compared, not a fresh build of the source.
 [!link] stop
 [cross] stop
 [mustlinkext] stop
 go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' runtime
 cp stdout importcfg
+go tool link -importcfg importcfg -o main.exe default.a
+exec ./main.exe
+stderr '^6 110$'
 go tool link -importcfg importcfg -o main.exe main.a
 exec ./main.exe
 stderr '^6 110$'
