@@ -94,8 +94,9 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 		if err := os.WriteFile(backing, buffers[path], 0o600); err != nil {
 			return nil, errors.Join(err, os.RemoveAll(root))
 		}
-		replace[path] = backing
-		ov.back[backing] = path
+		cpath := canonicalPath(path)
+		replace[cpath] = backing
+		ov.back[backing] = cpath
 	}
 	data, err := json.Marshal(map[string]map[string]string{"Replace": replace})
 	if err != nil {
@@ -115,7 +116,7 @@ func (ov *overlay) source(file string) string {
 	if path, ok := ov.back[file]; ok {
 		return path
 	}
-	return file
+	return canonicalPath(file)
 }
 
 func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout, stderr []byte, err error) {
@@ -131,7 +132,7 @@ func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout
 
 func runKey(dir string, buffers map[string][]byte) string {
 	h := sha256.New()
-	h.Write([]byte(filepath.Clean(dir)))
+	h.Write([]byte(dir))
 	h.Write([]byte{0})
 	for _, path := range slices.Sorted(maps.Keys(buffers)) {
 		h.Write([]byte(path))
@@ -142,7 +143,22 @@ func runKey(dir string, buffers map[string][]byte) string {
 	return string(h.Sum(nil))
 }
 
+func canonicalBuffers(buffers map[string][]byte) map[string][]byte {
+	for path := range buffers {
+		if canonicalPath(path) != path {
+			out := make(map[string][]byte, len(buffers))
+			for _, path := range slices.Sorted(maps.Keys(buffers)) {
+				out[canonicalPath(path)] = buffers[path]
+			}
+			return out
+		}
+	}
+	return buffers
+}
+
 func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
+	dir = canonicalPath(dir)
+	buffers = canonicalBuffers(buffers)
 	key := runKey(dir, buffers)
 	t.mu.Lock()
 	last := t.last
@@ -170,7 +186,7 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	}
 	for _, p := range pkgs {
 		if len(p.LogosHints) > 0 {
-			last.hints[filepath.Clean(p.Dir)] = p.LogosHints
+			last.hints[p.Dir] = p.LogosHints
 		}
 	}
 	t.mu.Lock()
@@ -186,7 +202,7 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 	if err != nil {
 		return nil, nil, fmt.Errorf("logos list: %w: %s", err, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
 	}
-	root := filepath.Clean(dir)
+	root := canonicalPath(dir)
 	var pkgs []compiledPkg
 	var foundRoot bool
 	var count int
@@ -205,6 +221,7 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 			}
 			return nil, nil, fmt.Errorf("decoding logos list -compiled output: package %d has no Dir", count)
 		}
+		p.Dir = canonicalPath(p.Dir)
 		if sameDir(p.Dir, root) {
 			foundRoot = true
 		}
@@ -217,8 +234,8 @@ func (t *toolchain) list(ctx context.Context, dir string, ov *overlay) ([]compil
 }
 
 func sameDir(a, b string) bool {
-	a = filepath.Clean(a)
-	b = filepath.Clean(b)
+	a = canonicalPath(a)
+	b = canonicalPath(b)
 	return str.HasFilePathPrefix(a, b) && str.HasFilePathPrefix(b, a)
 }
 
@@ -261,6 +278,7 @@ func hasDiagnostic(out []Diagnostic, d Diagnostic) bool {
 }
 
 func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, error) {
+	buffers = canonicalBuffers(buffers)
 	last, err := t.runOnce(ctx, dir, buffers)
 	if err != nil {
 		return nil, err
@@ -323,7 +341,7 @@ func (t *toolchain) Diagnose(ctx context.Context, dir string, buffers map[string
 	if err != nil {
 		return nil, err
 	}
-	return last.diags[filepath.Clean(dir)], nil
+	return last.diags[canonicalPath(dir)], nil
 }
 
 func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error) {
@@ -331,5 +349,5 @@ func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]
 	if err != nil {
 		return nil, err
 	}
-	return last.hints[filepath.Clean(dir)], nil
+	return last.hints[canonicalPath(dir)], nil
 }

@@ -313,11 +313,19 @@ func TestListAcceptsWindowsDriveCaseRoot(t *testing.T) {
 	t.Setenv(listOutcomeEnv, "drive-case")
 	path := filepath.Join(requested, "a.lgo")
 	buffers := map[string][]byte{path: []byte("package a\nfunc f() { x := 1 }\n")}
-	low, err := newToolchain(exe).Lower(t.Context(), requested, buffers)
+	canonicalRoot := strings.ToUpper(volume) + requested[len(volume):]
+	canonicalPath := filepath.Join(canonicalRoot, "a.lgo")
+	ctx := t.Context()
+	tc := newToolchain(exe)
+	low, err := tc.Lower(ctx, requested, buffers)
 	if err != nil {
 		t.Fatalf("Lower with requested dir %s and drive-case root: %v", requested, err)
 	}
-	if len(low.Files) != 0 || len(low.Missing) != 1 || !strings.HasSuffix(low.Missing[0], "a.lgo") {
-		t.Errorf("Lower = %+v; want one missing a.lgo file and no files", low)
+	if len(low.Files) != 0 || !slices.Equal(low.Missing, []string{canonicalPath}) {
+		t.Errorf("Lower = %+v; want [%s] missing and no files", low, canonicalPath)
+	}
+	diags, err := tc.Diagnose(ctx, requested, buffers)
+	if err != nil || len(diags) != 1 || diags[0].File != canonicalPath || diags[0].Message != "unused x" {
+		t.Errorf("Diagnose = %+v, %v; want one diagnostic for %s with message %q", diags, err, canonicalPath, "unused x")
 	}
 }
