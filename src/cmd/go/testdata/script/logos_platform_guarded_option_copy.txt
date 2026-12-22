@@ -1,0 +1,63 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# The guarded copy must pass the int to any, not the option wrapper.
+# Without the guard the same copy must still support an absent value.
+cd m
+logos run .
+stdout '^guarded: int 37$'
+stdout '^absent: string missing$'
+stdout '^unguarded: 37 false -1 false$'
+cp stdout $WORK/native-stdout.txt
+
+logos eject -o out
+cd out
+go run .
+cmp stdout $WORK/native-stdout.txt
+
+-- m/go.mod --
+module example.com/guardedcopy
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type Box struct {
+	Value int?
+}
+
+func identity[T any](v T) T { return v }
+
+func guarded(b *Box) any {
+	p := identity(b)
+	opt := p.Value
+	if opt != nil {
+		cp := opt
+		return cp
+	}
+	return "missing"
+}
+
+func unguarded(b *Box) (int, bool) {
+	p := identity(b)
+	opt := p.Value
+	cp := opt
+	var boxed any = cp
+	_, unwrapped := boxed.(int)
+	return cp ?? -1, unwrapped
+}
+
+func main() {
+	present := &Box{Value: 37}
+	absent := &Box{Value: nil}
+	got := guarded(present)
+	missing := guarded(absent)
+	fmt.Printf("guarded: %T %v\n", got, got)
+	fmt.Printf("absent: %T %v\n", missing, missing)
+	value, valueUnwrapped := unguarded(present)
+	fallback, absentUnwrapped := unguarded(absent)
+	fmt.Println("unguarded:", value, valueUnwrapped, fallback, absentUnwrapped)
+}

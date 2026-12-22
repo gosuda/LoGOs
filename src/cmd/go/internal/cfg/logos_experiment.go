@@ -44,7 +44,3 @@ func RefreshLogosPreemptible() {
 		logosApplyRawExperiment(raw)
 	}
 }
-
-func DropLogosExperiments() {
-	os.Setenv("GOEXPERIMENT", settings.DropLogosExperiments(os.Getenv("GOEXPERIMENT")))
-}

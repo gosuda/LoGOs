@@ -50,6 +50,18 @@ cd ..
 cd ..
 cd ..
 
+cd n/app
+logos build -o $WORK/bin/interopnil-dep$GOEXE .
+! exec $WORK/bin/interopnil-dep$GOEXE
+stdout '^go-typed-nil: -1$'
+stdout '^go-nil-literal: -1$'
+stdout '^go-live: 41$'
+stdout '^dep-live: 41$'
+stderr '^panic: logos: nil from Go value stored into non-nil \*int at main\.go:[0-9]+$'
+! stderr 'nil pointer dereference'
+cd ..
+cd ..
+
 -- w/go.work --
 go 1.27
 
@@ -409,4 +421,55 @@ func main() {
 		_ = p.G(nil)
 		fmt.Println("eject-check: no-panic")
 	}()
+}
+
+-- n/app/go.mod --
+module example.com/nilapp
+
+go 1.27
+
+require example.com/nildep v1.2.3
+
+replace example.com/nildep v1.2.3 => ../dep
+
+-- n/app/main.go --
+package main
+
+import (
+	"fmt"
+
+	"example.com/nilapp/reader"
+	"example.com/nildep/d"
+)
+
+func main() {
+	var nilp *int
+	fmt.Println("go-typed-nil:", reader.Read(nilp))
+	fmt.Println("go-nil-literal:", reader.Read(nil))
+	v := 41
+	fmt.Println("go-live:", reader.Read(&v))
+	fmt.Println("dep-live:", d.Read(&v))
+	fmt.Println("dep-typed-nil:", d.Read(nilp))
+}
+
+-- n/app/reader/reader.go --
+package reader
+
+func Read(p *int) int {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
+
+-- n/dep/go.mod --
+module example.com/nildep
+
+go 1.27
+
+-- n/dep/d/d.lgo --
+package d
+
+func Read(p *int) int {
+	return *p
 }

@@ -1,0 +1,191 @@
+# Issue 63559: default and exe are equivalent on linux/amd64.
+# Use the installed output as the link cache, not a second output path.
+[short] skip 'links binaries'
+[compiler:gccgo] skip
+[!GOOS:linux] skip 'runs linux/amd64 binaries'
+[!GOARCH:amd64] skip 'runs linux/amd64 binaries'
+[cross] skip 'runs native binaries'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+cd gofix
+
+# First compare independent links. Removing the installed target matters
+# even with a fresh GOCACHE: cmd/go checks the target's build ID first.
+env GOCACHE=$WORK/cache-default
+go build -x -buildmode=default -o gofix$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+cp gofix$GOEXE saved
+go tool buildid gofix$GOEXE
+stdout .
+cp stdout saved.id
+go version -m gofix$GOEXE
+stdout '^\tbuild\t-buildmode=exe$'
+! stdout -buildmode=default
+stdout '^\tbuild\tGOOS=linux$'
+cp stdout saved.info
+exec $WORK/gopath/src/gofix/gofix$GOEXE
+rm gofix$GOEXE
+
+env GOCACHE=$WORK/cache-explicit
+go build -x -buildmode=exe -o gofix$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+cmp -q gofix$GOEXE saved
+go tool buildid gofix$GOEXE
+cmp stdout saved.id
+go version -m gofix$GOEXE
+cmp stdout saved.info
+exec $WORK/gopath/src/gofix/gofix$GOEXE
+
+# Alternate spellings without removing the target. An install of the
+# same command must also recognize the existing executable.
+go build -x -o gofix$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q gofix$GOEXE saved
+go tool buildid gofix$GOEXE
+cmp stdout saved.id
+go version -m gofix$GOEXE
+cmp stdout saved.info
+exec $WORK/gopath/src/gofix/gofix$GOEXE
+go build -x -buildmode=default -o gofix$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+env GOBIN=$WORK/gopath/src/gofix
+go install -x -buildmode=exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q gofix$GOEXE saved
+env GOBIN=
+
+# Switching the effective mode must replace the installed binary.
+go build -x -buildmode=pie -o gofix$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+go version -m gofix$GOEXE
+stdout '^\tbuild\t-buildmode=pie$'
+! stdout -buildmode=exe
+go tool buildid gofix$GOEXE
+stdout .
+! cmp -q stdout saved.id
+! cmp -q gofix$GOEXE saved
+
+# Resolution for an executable must not turn a library into a main package.
+go build -buildmode=default -o lib.a ./lib
+go build -buildmode=archive -o archive.a ./lib
+cmp -q lib.a archive.a
+! go build -buildmode=exe -o bad ./lib
+stderr '-buildmode=exe requires exactly one main package'
+
+# Run the same Go input through logos. Compare within this driver, since
+# its linker policy need not match go's.
+logos build -x -o app$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+cp app$GOEXE logos.saved
+go tool buildid app$GOEXE
+stdout .
+cp stdout logos.id
+go version -m app$GOEXE
+stdout '^\tbuild\t-buildmode=exe$'
+cp stdout logos.info
+logos build -x -buildmode=default -o app$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app$GOEXE logos.saved
+logos build -x -buildmode=exe -o app$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app$GOEXE logos.saved
+go tool buildid app$GOEXE
+cmp stdout logos.id
+go version -m app$GOEXE
+cmp stdout logos.info
+
+# A Go invocation in the LoGOs module relaunches as logos. Compare the
+# independently linked outputs before checking in-place reuse.
+cd ../lgo
+env GOCACHE=$WORK/cache-default
+go build -x -buildmode=default -o app$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+cp app$GOEXE saved
+go tool buildid app$GOEXE
+stdout .
+cp stdout saved.id
+go version -m app$GOEXE
+stdout '^\tbuild\t-buildmode=exe$'
+! stdout -buildmode=default
+cp stdout saved.info
+[host-goamd64:v3] exec $WORK/gopath/src/lgo/app$GOEXE
+rm app$GOEXE
+env GOCACHE=$WORK/cache-explicit
+go build -x -buildmode=exe -o app$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+cmp -q app$GOEXE saved
+[host-goamd64:v3] exec $WORK/gopath/src/lgo/app$GOEXE
+logos build -x -o app$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app$GOEXE saved
+logos build -x -buildmode=default -o app$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app$GOEXE saved
+[host-goamd64:v3] exec $WORK/gopath/src/lgo/app$GOEXE
+logos build -x -buildmode=exe -o app$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app$GOEXE saved
+go tool buildid app$GOEXE
+cmp stdout saved.id
+go version -m app$GOEXE
+cmp stdout saved.info
+go build -x -buildmode=pie -o app$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+go version -m app$GOEXE
+stdout '^\tbuild\t-buildmode=pie$'
+go tool buildid app$GOEXE
+stdout .
+! cmp -q stdout saved.id
+! cmp -q app$GOEXE saved
+
+# Keep cgo and the effective mode fixed while enabling -race.
+[!race] stop
+cd ../gofix
+env CGO_ENABLED=1
+go build -o gofix$GOEXE .
+go tool buildid gofix$GOEXE
+stdout .
+cp stdout plain.id
+go build -race -x -o gofix$GOEXE .
+stderr -count=1 'link(\.exe)?"? -o '
+go version -m gofix$GOEXE
+stdout '^\tbuild\t-race=true$'
+stdout '^\tbuild\t-buildmode=exe$'
+cp stdout race.info
+go tool buildid gofix$GOEXE
+stdout .
+! cmp -q stdout plain.id
+cp stdout race.id
+cp gofix$GOEXE race.saved
+go build -race -x -buildmode=default -o gofix$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+go build -race -x -buildmode=exe -o gofix$GOEXE .
+! stderr 'link(\.exe)?"? -o '
+cmp -q gofix$GOEXE race.saved
+go tool buildid gofix$GOEXE
+cmp stdout race.id
+go version -m gofix$GOEXE
+cmp stdout race.info
+
+-- gofix/go.mod --
+module example.com/gofix
+
+go 1.27
+-- gofix/main.go --
+package main
+
+func main() {}
+-- gofix/lib/lib.go --
+package lib
+
+const Value = 1
+-- lgo/go.mod --
+module example.com/lgofix
+
+go 1.27
+-- lgo/main.lgo --
+package main
+
+func main() {}

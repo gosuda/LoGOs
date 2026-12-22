@@ -103,6 +103,7 @@ func (check *Checker) logosTryResults(t *syntax.TryExpr) (results []*operand, ok
 		results[i] = &operand{mode_: value, expr: e, typ_: typ}
 	}
 
+	check.logosMarkTupleDummies(call, results)
 	var tx operand
 	if len(results) == 0 {
 		tx = operand{mode_: novalue, expr: t}

@@ -823,6 +823,11 @@ func (fc *funcLower) groupHoistCall(s *syntax.CallStmt, top groupFrame) ([]synta
 	if !fc.fl.groupNodesHaveRecv(call) {
 		return nil, false
 	}
+	if s.Tok == syntax.Defer && isTry {
+		if _, pending := fc.fl.optDeferGoPend[call]; pending {
+			return fc.lowerDeferTry(s, t, call), true
+		}
+	}
 	if s.Tok == syntax.Defer && !isTry {
 		scanForLiterals(fc.fl, s)
 	}
@@ -854,6 +859,13 @@ func groupDeferredCall(deferred syntax.Expr) (*syntax.CallExpr, bool) {
 func (fc *funcLower) groupHoistDeferredArgs(s syntax.Stmt, deferred syntax.Expr, top groupFrame) ([]syntax.Stmt, bool) {
 	call, ok := groupDeferredCall(deferred)
 	if !ok || !fc.fl.groupNodesHaveRecv(call) {
+		return nil, false
+	}
+	// lowerErrdefer/lowerOptionalCleanup evaluates the receiver once and
+	// evaluates arguments only under the present guard, so hoisting here
+	// would run the receive effects before that guard and consume a
+	// buffered value when the receiver is absent.
+	if _, pending := fc.fl.optDeferGoPend[call]; pending {
 		return nil, false
 	}
 	start := fc.fl.off(s.Pos())

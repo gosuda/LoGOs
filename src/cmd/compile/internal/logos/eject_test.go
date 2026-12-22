@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"cmd/compile/internal/importer"
@@ -119,6 +120,46 @@ func use(u U) { u.M() }
 				t.Fatalf("want %q in:\n%s", tc.want, got)
 			}
 			ejectParse(t, syntax.NewFileBase("union.go"), got, 0)
+		})
+	}
+}
+
+func TestUnionImportEditErrors(t *testing.T) {
+	data := []byte("package p\nimport \"unsafe\"\nvar _ = unsafe.Sizeof(0)\n")
+	base := syntax.NewFileBase("union.go")
+	file := ejectParse(t, base, data, 0)
+	_, info := ejectCheck(t, file)
+	start := syntax.MakePos(base, 3, 9)
+	end := syntax.MakePos(base, 3, 25)
+	erase := Edit{Start: start, End: end}
+	reference := Edit{Start: start, End: end, Text: "unsafe.Sizeof(1)"}
+	for _, tc := range []struct {
+		name    string
+		erase   Edit
+		lowered []Edit
+		want    string
+	}{
+		{"missing start", Edit{End: end}, nil, "union.go:3:25"},
+		{"missing end", Edit{Start: start}, nil, "union.go:3:9"},
+		{"overlap", erase, []Edit{reference, {Start: syntax.MakePos(base, 3, 10), End: end, Text: "0"}}, "overlapping edits"},
+		{"syntax", erase, []Edit{{Start: start, End: end, Text: "unsafe."}}, "parsing lowered union import source"},
+		{"unpositioned", Edit{}, nil, ""},
+		{"generated reference", erase, []Edit{reference}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := unionImportEdits(info, map[*syntax.File][]byte{file: data}, map[*syntax.File][]Edit{file: tc.lowered}, map[*syntax.File][]Edit{file: {tc.erase}})
+			if len(got) != 0 {
+				t.Fatalf("unexpected blank imports: %v", got)
+			}
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "union.go:") {
+				t.Fatalf("got %v, want positioned error containing %q", err, tc.want)
+			}
 		})
 	}
 }

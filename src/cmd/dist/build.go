@@ -53,7 +53,6 @@ var (
 	tooldir          string
 	oldgoos          string
 	oldgoarch        string
-	oldgocache       string
 	exe              string
 	defaultcc        map[string]string
 	defaultcxx       map[string]string
@@ -1418,8 +1417,7 @@ var (
 	toolsToInstall = slices.Concat(binExesIncludedInDistpack, toolsIncludedInDistpack)
 )
 
-// The bootstrap command runs a build from scratch,
-// stopping at having installed the go_bootstrap command.
+// The bootstrap command builds and installs the host and target commands.
 //
 // WARNING: This command runs after cmd/dist is built with the Go bootstrap toolchain.
 // It rebuilds and installs cmd/dist with the new toolchain, so other
@@ -1463,9 +1461,8 @@ func cmdbootstrap() {
 	os.Setenv("GOPROXY", "off")
 
 	// Use a build cache separate from the default user one.
-	// Also one that will be wiped out during startup, so that
-	// make.bash really does start from a clean slate.
-	oldgocache = os.Getenv("GOCACHE")
+	// setup removes it on exit, so build only the packages needed by
+	// the installed commands rather than priming it with all of std.
 	os.Setenv("GOCACHE", pathf("%s/pkg/obj/go-build", goroot))
 
 	// Disable GOEXPERIMENT when building toolchain1 and
@@ -1560,14 +1557,13 @@ func cmdbootstrap() {
 	os.Setenv("CC", compilerEnvLookup("CC", defaultcc, goos, goarch))
 	// Now that cmd/go is in charge of the build process, enable GOEXPERIMENT.
 	os.Setenv("GOEXPERIMENT", goexperiment)
-	// No need to enable PGO for toolchain2.
 	goInstall(toolenv(), goBootstrap, append([]string{"-pgo=off"}, toolchain...)...)
 	if debug {
 		run("", ShowOutput|CheckExit, pathf("%s/compile", tooldir), "-V=full")
 		copyfile(pathf("%s/compile2", tooldir), pathf("%s/compile", tooldir), writeExec)
 	}
 
-	// Toolchain2 should be semantically equivalent to toolchain1,
+	// With default experiments, toolchain2 should be equivalent to toolchain1,
 	// but it was built using the newly built compiler instead of the Go bootstrap compiler,
 	// so it should at the least run faster. Also, toolchain1 had no build IDs
 	// in the binaries, while toolchain2 does. In non-release builds, the
@@ -1583,51 +1579,43 @@ func cmdbootstrap() {
 	//
 	//	toolchain3 = mk(new toolchain, toolchain2, go_bootstrap)
 	//
+	// The toolchain-only toolchain3 pass installs the converged compiler
+	// first; the separate tools pass after it builds the final commands
+	// with that compiler instead of rebuilding it mid-pass.
+	//
 	timelog("build", "toolchain3")
 	if vflag > 0 {
 		xprintf("\n")
 	}
+	stage3, host, target, installStd := bootstrapInstallSelection(goos != oldgoos || goarch != oldgoarch)
 	xprintf("Building Go toolchain3 using go_bootstrap and Go toolchain2.\n")
-	goInstall(toolenv(), goBootstrap, append([]string{"-a"}, toolchain...)...)
+	goInstall(toolenv(), goBootstrap, stage3...)
 	if debug {
 		run("", ShowOutput|CheckExit, pathf("%s/compile", tooldir), "-V=full")
 		copyfile(pathf("%s/compile3", tooldir), pathf("%s/compile", tooldir), writeExec)
 	}
 
-	// Now that toolchain3 has been built from scratch, its compiler and linker
-	// should have accurate build IDs suitable for caching.
-	// Now prime the build cache with the rest of the standard library for
-	// testing, and so that the user can run 'go install std cmd' to quickly
-	// iterate on local changes without waiting for a full rebuild.
-	if _, err := os.Stat(pathf("%s/VERSION", goroot)); err == nil {
-		// If we have a VERSION file, then we use the Go version
-		// instead of build IDs as a cache key, and there is no guarantee
-		// that code hasn't changed since the last time we ran a build
-		// with this exact VERSION file (especially if someone is working
-		// on a release branch). We must not fall back to the shared build cache
-		// in this case. Leave $GOCACHE alone.
-	} else {
-		os.Setenv("GOCACHE", oldgocache)
+	xprintf("Building commands for %s/%s.\n", goos, goarch)
+	goInstall(toolenv(), goBootstrap, host...)
+	if debug {
+		run("", ShowOutput|CheckExit, pathf("%s/compile", tooldir), "-V=full")
+		copyfile(pathf("%s/compile3host", tooldir), pathf("%s/compile", tooldir), writeExec)
 	}
 
-	if goos == oldgoos && goarch == oldgoarch {
-		// Common case - not setting up for cross-compilation.
+	installLogos()
+	if target == nil {
 		timelog("build", "toolchain")
 		if vflag > 0 {
 			xprintf("\n")
 		}
-		xprintf("Building packages and commands for %s/%s.\n", goos, goarch)
+		xprintf("Checking command staleness for %s/%s.\n", goos, goarch)
 	} else {
-		// GOOS/GOARCH does not match GOHOSTOS/GOHOSTARCH.
-		// Finish GOHOSTOS/GOHOSTARCH installation and then
-		// run GOOS/GOARCH installation.
+		// Check the host tools before switching to the target.
 		timelog("build", "host toolchain")
 		if vflag > 0 {
 			xprintf("\n")
 		}
-		xprintf("Building commands for host, %s/%s.\n", goos, goarch)
-		goInstall(toolenv(), goBootstrap, toolsToInstall...)
-		installLogos()
+		xprintf("Checking command staleness for host, %s/%s.\n", goos, goarch)
 		checkNotStale(toolenv(), goBootstrap, toolsToInstall...)
 		checkNotStale(toolenv(), gorootBinGo, toolsToInstall...)
 
@@ -1640,20 +1628,21 @@ func cmdbootstrap() {
 		os.Setenv("GOOS", goos)
 		os.Setenv("GOARCH", goarch)
 		os.Setenv("CC", compilerEnvLookup("CC", defaultcc, goos, goarch))
-		xprintf("Building packages and commands for target, %s/%s.\n", goos, goarch)
+		xprintf("Building commands for target, %s/%s.\n", goos, goarch)
+		goInstall(toolenv(), goBootstrap, target...)
+		installLogos()
 	}
-	goInstall(nil, goBootstrap, "std")
-	goInstall(toolenv(), goBootstrap, toolsToInstall...)
-	installLogos()
 	checkNotStale(toolenv(), goBootstrap, toolchain...)
-	checkNotStale(nil, goBootstrap, "std")
 	checkNotStale(toolenv(), goBootstrap, toolsToInstall...)
-	checkNotStale(nil, gorootBinGo, "std")
 	checkNotStale(toolenv(), gorootBinGo, toolsToInstall...)
 	if debug {
 		run("", ShowOutput|CheckExit, pathf("%s/compile", tooldir), "-V=full")
 		checkNotStale(toolenv(), goBootstrap, toolchain...)
 		copyfile(pathf("%s/compile4", tooldir), pathf("%s/compile", tooldir), writeExec)
+	}
+	if installStd {
+		xprintf("Installing std for %s/%s.\n", goos, goarch)
+		goInstall(bootstrapStdEnv(), gorootBinGo, "std")
 	}
 
 	// Check that there are no new files in $GOROOT/bin other than

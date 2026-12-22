@@ -707,7 +707,6 @@ type jsonHelperDef struct {
 type jsonWalkPlan struct {
 	stateful    bool
 	edges       map[*jsonField]jsonEdge
-	calls       map[*jsonField]string
 	order       []string
 	table       []*types2.Named
 	tableSeen   map[string]bool
@@ -791,7 +790,6 @@ func jsonOptionPayloadIsComposite(elem types2.Type) bool {
 func (fl *fileLower) planJSONWalk(js *jsonStruct, rootNamed *types2.Named) *jsonWalkPlan {
 	plan := &jsonWalkPlan{
 		edges:       make(map[*jsonField]jsonEdge),
-		calls:       make(map[*jsonField]string),
 		tableSeen:   make(map[string]bool),
 		descendSeen: make(map[*types2.Named]bool),
 	}
@@ -802,7 +800,7 @@ func (fl *fileLower) planJSONWalk(js *jsonStruct, rootNamed *types2.Named) *json
 		}
 		plan.stateful = true
 		plan.edges[f] = e
-		plan.calls[f] = fl.planEdgeCall(plan, f, e)
+		fl.planEdgeCall(plan, f, e)
 	}
 	if !plan.stateful {
 		return plan

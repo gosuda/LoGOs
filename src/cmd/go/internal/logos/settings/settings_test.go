@@ -6,6 +6,8 @@ package settings
 
 import (
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -640,5 +642,87 @@ func TestLoadBuildTablesApplyToGoModule(t *testing.T) {
 	}
 	if got.Groups["slop"] != "warn" {
 		t.Errorf("policy slop = %q, want warn for a Go module root", got.Groups["slop"])
+	}
+}
+
+func TestLintPolicyThresholdsRoundTrip(t *testing.T) {
+	root := logosModule(t, `[lints]
+slop = "warn"
+complexity = "deny"
+perf = "allow"
+correctness = "forbid"
+
+[lints.thresholds]
+max_nesting_depth = 007
+max_cognitive_complexity = 010
+max_function_lines = 1
+max_function_params = 42
+max_ctfe_steps = 100000
+`)
+	s, err := Load(root, Flags{Logos: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Module == nil || s.Module.Err != nil {
+		t.Fatalf("Load returned module %+v, want a valid config", s.Module)
+	}
+	var got struct {
+		Groups     map[string]string `json:"groups"`
+		Thresholds map[string]int    `json:"thresholds"`
+	}
+	if err := json.Unmarshal(s.LintPolicy(s.Module), &got); err != nil {
+		t.Fatalf("decoding LintPolicy: %v", err)
+	}
+	for group, want := range map[string]string{
+		"slop": "warn", "complexity": "deny", "perf": "allow", "correctness": "forbid",
+	} {
+		if got.Groups[group] != want {
+			t.Errorf("policy group %q = %q, want %q", group, got.Groups[group], want)
+		}
+	}
+	want := map[string]int{
+		"max_nesting_depth":        7,
+		"max_cognitive_complexity": 10,
+		"max_function_lines":       1,
+		"max_function_params":      42,
+		"max_ctfe_steps":           100000,
+	}
+	if !maps.Equal(got.Thresholds, want) {
+		t.Errorf("policy thresholds = %v, want %v", got.Thresholds, want)
+	}
+}
+
+func TestLintPolicyRejectsInvalidValues(t *testing.T) {
+	const thresholds = "[lints.thresholds]\n"
+	for _, tt := range []struct {
+		name, header, key, value string
+	}{
+		{"zero", thresholds + "max_nesting_depth = 2\n", "max_function_lines", "0"},
+		{"negative", thresholds, "max_ctfe_steps", "-1"},
+		{"overflow", thresholds, "max_ctfe_steps", "999999999999999999999999999999"},
+		{"hex", thresholds, "max_nesting_depth", "0x10"},
+		{"octal", thresholds, "max_cognitive_complexity", "0o17"},
+		{"binary", thresholds, "max_function_params", "0b101"},
+		{"unknownSeverity", "[lints]\n", "slop", `"loud"`},
+		{"loweredForbid", "[lints]\n", "correctness", `"warn"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			line := tt.key + " = " + tt.value
+			root := logosModule(t, tt.header+line+"\n")
+			s, err := Load(root, Flags{Logos: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Module == nil || s.Module.Err == nil {
+				t.Fatalf("Load returned module %+v, want a parse error for %q", s.Module, line)
+			}
+			pos := fmt.Sprintf("logos.toml:%d:%d:", strings.Count(tt.header, "\n")+1, strings.Index(line, tt.value)+1)
+			if got := s.Module.Err.Error(); !strings.HasPrefix(got, pos) || !strings.Contains(got, tt.key) {
+				t.Errorf("Module.Err = %q, want %s naming %q", got, pos, tt.key)
+			}
+			if policy := s.LintPolicy(s.Module); policy != nil {
+				t.Errorf("LintPolicy = %q, want nil for invalid config", policy)
+			}
+		})
 	}
 }

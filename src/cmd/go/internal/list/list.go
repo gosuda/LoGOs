@@ -632,6 +632,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		base.Fatalf("go list -export cannot be used with -find")
 	}
 
+	logosArmCompiled()
 	pkgOpts := load.PackageOpts{
 		IgnoreImports:      *listFind,
 		ModResolveTests:    *listTest,
@@ -639,7 +640,6 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		SuppressBuildInfo:  !*listExport && !listJsonFields.needAny("Stale", "StaleReason"),
 		SuppressEmbedFiles: !*listExport && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
 	}
-	logosArmCompiled()
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, pkgOpts, args)
 	if !*listE {
 		load.ReportLogosModuleDependencyErrors(pkgs)
@@ -763,6 +763,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		if cfg.BuildCover {
 			load.PrepareForCoverageBuild(moduleLoader, pkgs)
 		}
+		logosSeparateStages(pkgs)
 		a := &work.Action{}
 		// TODO: Use pkgsFilter?
 		for _, p := range pkgs {
@@ -771,6 +772,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 			}
 		}
 		b.Do(ctx, a)
+		logosPrepareExports(ctx, b, pkgs)
 	}
 
 	for _, p := range pkgs {

@@ -8,6 +8,7 @@ package workcmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -84,11 +85,9 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 
 	haveDirs := make(map[string][]string) // absolute → original(s)
 	for _, use := range wf.Use {
-		var abs string
-		if filepath.IsAbs(use.Path) {
-			abs = filepath.Clean(use.Path)
-		} else {
-			abs = filepath.Join(workDir, use.Path)
+		abs, err := useMemberRoot(workDir, use.Path)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			base.Fatalf("go: resolving workspace member %s: %v", use.Path, err)
 		}
 		haveDirs[abs] = append(haveDirs[abs], use.Path)
 	}
@@ -129,6 +128,11 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	}
 
 	for _, useDir := range args {
+		useDir, walkDir, err := logosUseArg(useDir)
+		if err != nil {
+			sw.Error(err)
+			continue
+		}
 		absArg, _ := pathRel(workDir, useDir)
 
 		info, err := fsys.Stat(absArg)
@@ -153,7 +157,8 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		// If the root itself is a symlink to a directory,
 		// we want to follow it (see https://go.dev/issue/50807).
 		// Add a trailing separator to force that to happen.
-		fsys.WalkDir(str.WithFilePathSeparator(useDir), func(path string, d fs.DirEntry, err error) error {
+		walkRoot := str.WithFilePathSeparator(walkDir)
+		walkErr := fsys.WalkDir(walkRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
@@ -166,12 +171,16 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 				}
 				return nil
 			}
-			if d.Name() == "vendor" {
+			dir, skip := useWalkDir(path, d.Name(), walkRoot, walkDir, useDir)
+			if skip {
 				return filepath.SkipDir
 			}
-			lookDir(path)
+			lookDir(dir)
 			return nil
 		})
+		if logosWalkFailed(sw, walkErr) {
+			continue
+		}
 
 		// Remove entries for subdirectories that no longer exist.
 		// Because they don't exist, they will be skipped by Walk.
@@ -210,11 +219,10 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 		if use.Path == "" { // deleted
 			continue
 		}
-		var abs string
-		if filepath.IsAbs(use.Path) {
-			abs = filepath.Clean(use.Path)
-		} else {
-			abs = filepath.Join(workDir, use.Path)
+		abs, err := useMemberRoot(workDir, use.Path)
+		if err != nil {
+			sw.Error(fmt.Errorf("resolving workspace member %s: %w", use.Path, err))
+			continue
 		}
 		_, mf, err := modload.ReadModFile(filepath.Join(abs, "go.mod"), nil)
 		if err != nil {
@@ -222,6 +230,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 			continue
 		}
 		goV = gover.Max(goV, gover.FromGoMod(mf))
+		logosRecordModulePath(use, mf)
 	}
 	sw.Switch(ctx)
 	base.ExitIfErrors()
