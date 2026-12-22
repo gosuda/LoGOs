@@ -1,0 +1,91 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok promoted-tuple-present-boxed-first$'
+stdout '^ok promoted-tuple-absent-skips$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+// closer records both arguments it was deferred with.
+type closer struct {
+	boxedSeen int
+	plainSeen int
+	calls     int
+}
+
+func (c *closer) Close(a int?, b int) error {
+	c.calls++
+	c.boxedSeen = a ?? -1
+	c.plainSeen = b
+	return nil
+}
+
+// holder embeds closer, so Close is a promoted method on holder.
+type holder struct {
+	*closer
+}
+
+var pairCalls int
+
+func pair() (int, int) {
+	pairCalls++
+	return 41, 7
+}
+
+// The sole pair() argument expands to both Close parameters: the
+// first raw int must be boxed into the optional int, the second
+// stays plain. A present holder evaluates pair() exactly once; an
+// absent holder evaluates it not at all.
+func deferTuple(p *holder?) (err error) {
+	defer p?.Close(pair())?
+	return nil
+}
+
+func main() {
+	inner := &closer{}
+	h := &holder{closer: inner}
+	pairCalls = 0
+	err := deferTuple(h)
+	check("promoted-tuple-present-boxed-first", err == nil && pairCalls == 1 && inner.calls == 1 && inner.boxedSeen == 41 && inner.plainSeen == 7)
+
+	pairCalls = 0
+	errAbsent := deferTuple(nil)
+	check("promoted-tuple-absent-skips", errAbsent == nil && pairCalls == 0)
+
+	if failed {
+		os.Exit(1)
+	}
+}

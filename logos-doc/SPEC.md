@@ -35,6 +35,7 @@ The `go` command MUST keep Go language semantics, so every valid Go program MUST
 The `go version` output and the `go help` output, including every help topic, MUST stay the upstream text [T-0.1].
 Plain `go` MUST select improvements through flags and `GOEXPERIMENT` and MUST read no `logos.toml` [T-0.1][R-U1].
 Test processes started by either `go test` or `logos test` MUST preserve the caller's inherited `GOEXPERIMENT`, including absence, explicit empty values, and explicit experiment tokens. The test-input cache MUST hash that inherited value and its presence. LoGo/s build defaults apply to compilation and MUST NOT rewrite this user-process environment. [T-0.1]
+`logos test` supports statement coverage for Go files and Go-compatible `.lgo` source. Profiles MUST use the original source names and ranges. The coverage tool cannot map native syntax such as `strconv.Atoi(s)?` to source statements. If a selected package requires that syntax to be parsed for instrumentation, the command MUST identify the source location and fail rather than skip the package. Run `logos test` without coverage flags, or use `-coverpkg` to select only compatible packages.
 A flag that plain `go` gains MUST stay absent from the help text, so that text stays byte-identical to upstream [T-0.1][R-U1].
 The `logos` command MUST build Go modules with Go language semantics [T-0.1].
 Under `logos`, a Go-module build MUST set the `logos` build tag and, with the default arena enablement, the `goexperiment.logosarena` build tag [T-0.1].
@@ -327,7 +328,8 @@ The function, receiver, and arguments of a deferred call MUST be evaluated at th
 An indexed function value MUST be captured at that statement, including when its callee expression is parenthesized. [T-104.2]
 An `errdefer` MUST evaluate the index and function value even when cleanup is skipped after a successful return. [T-104.2]
 A deferred generic method MUST capture its receiver at the statement, including when some or all method type arguments are explicit. A value receiver MUST copy the selected value, including a promoted receiver reached through a pointer; a pointer receiver MUST retain the selected pointer or implicit address. [T-104.2]
-Explicit method type arguments MUST keep their bindings from that statement. Remaining type arguments MUST retain call-argument inference, including an inferred type that the caller cannot name. [T-104.2]
+Explicit method type arguments MUST keep their bindings from that statement. Except for the promoted calls rejected below, remaining type arguments MUST retain call-argument inference, including an inferred type that the caller cannot name. A visible alias for the same type is a valid spelling. [T-104.2]
+A checked or error-conditional defer of a promoted interface method reached through an embedded pointer MUST be rejected with a compile error directing the caller to bind the method value to a variable first; a checked or error-conditional defer of a promoted generic method whose inferred type arguments cannot be spelled at the statement MUST be rejected with a compile error directing the caller to bind the receiver or use a generic helper instead. [T-104.2]
 A `?.` call with an absent receiver MUST skip the call and MUST NOT evaluate its arguments, as an ordinary call and in a `defer` or `go` statement [T-104.3][T-104.2].
 A `?.` call whose method's last result is `error` MUST bind that `error` unwrapped, nil when the receiver is absent; other results wrap as options. [T-104.3]
 A panic while evaluating return values MUST count as failure for `errdefer` [T-104.2].
@@ -1519,6 +1521,8 @@ The first failure in completion order MUST win. [T-206]
 
 `WaitContext(ctx)` MUST join every child and return what `Wait` would return; if `ctx` ends first it MUST stop waiting and return a distinct non-nil `*logos/rt.WaitAbandonedError` wrapping `ctx.Err()`, leaving the children running under the group context and the group joinable by a later `Wait`. [T-206]
 
+`WaitContext` MUST decide between abandonment and completion from the state it observes under the group lock: it returns the abandonment error only when a child is still running at that observation. [T-206]
+
 `WaitAbandoned(err)` MUST report whether `err` is the exact `*logos/rt.WaitAbandonedError` returned by this group's most recent abandoned wait. Starting either wait clears the marker; an observed completed join MUST remain untagged. [T-206]
 
 The context MUST be cancelled at join. [T-206]
@@ -2159,18 +2163,22 @@ The build steps are in IMPLEMENTATION.md, milestone M22. [T-Sec9]
 
 ### 10.1 Static marshaling
 
-For each .lgo struct type with json tags, defaults, or non-nil pointer fields and no embedded fields, the lowering MUST generate a value-receiver MarshalJSON method. [T-Sec10]
+A package-level, non-generic `.lgo` type declared directly as a struct is eligible for static JSON methods if it has a `json` tag, a field default, or a non-nil pointer field and none of the exclusions below apply. [T-Sec10]
+The lowering MUST generate a value-receiver `MarshalJSON` method for each eligible type unless the type already declares `MarshalJSON`. [T-Sec10]
+The lowering MUST skip static JSON generation for generic types (including instantiations), structs containing a lock by value, and structs with a field named `MarshalJSON` or `UnmarshalJSON`. [T-Sec10]
+Duplicate JSON names among visible fields, unsupported or repeated tag options, a trailing comma in a tag, and a `json` tag on an unexported field other than `json:"-"` also exclude the struct. [T-Sec10]
+For excluded types, `json.Marshal` retains ordinary `encoding/json` dispatch, including reflection when no custom method applies. [T-Sec10]
 Field kinds without static support MUST skip generation for that type. [T-Sec10]
-These kinds are interfaces, maps with non-string keys, and embedded structs. [T-Sec10]
+These kinds are interfaces other than supported unions, maps with non-string keys, and embedded fields. [T-Sec10]
 A struct with a field whose JSON tag name `encoding/json` v1 rejects as invalid, such as a name that holds U+2028 or U+2029, MUST skip generation for that type and take the reflective path under both settings of `goexperiment.jsonv2`. [T-Sec10]
 Generated output MUST be byte-identical to encoding/json for the same value under both `goexperiment.jsonv2` and `!goexperiment.jsonv2`; `json.Marshal` on an eligible value MUST return the same bytes as the generated method. [T-Sec10]
 The default build MUST use the fork baseline with `goexperiment.jsonv2` on. [T-Sec10]
 The generator MUST NOT rewrite any call site. [T-Sec10]
-Under `goexperiment.jsonv2`, the lowering MUST also generate a value-receiver MarshalJSONTo method unless the type declares MarshalJSON or MarshalJSONTo. [T-Sec10.2]
+For each eligible struct under `goexperiment.jsonv2`, the lowering MUST also generate a value-receiver MarshalJSONTo method unless the type declares MarshalJSON or MarshalJSONTo. [T-Sec10.2]
 The generated bytes implement the options `json.DefaultOptionsV1()`. [T-Sec10.2]
 MarshalJSONTo MUST use the generated bytes only when the options of the caller equal `json.DefaultOptionsV1()`. [T-Sec10.2]
 For all other options, MarshalJSONTo MUST encode through the reflective encoder of `encoding/json/v2` with the options of the caller. [T-Sec10.2]
-A struct with an option field at any container depth other than a bare pointer option or a union option, unless a named type on the path declares MarshalJSON, MUST NOT encode through the reflective encoder: its MarshalJSONTo MUST use the generated bytes when the caller options are the v1 or v2 defaults and MUST return an `UnsupportedOptions` diagnostic otherwise. A v1 call that differs from the defaults only in struct-tag flags counts as the v1 defaults. [T-Sec10.2]
+An eligible struct with an option field at any container depth other than a bare pointer option or a union option, unless a named type on the path declares MarshalJSON, MUST NOT encode through the reflective encoder: its MarshalJSONTo MUST use the generated bytes when the caller options are the v1 or v2 defaults and MUST return an `UnsupportedOptions` diagnostic otherwise. A v1 call that differs from the defaults only in struct-tag flags counts as the v1 defaults. [T-Sec10.2]
 The fast-path options compare MUST NOT allocate; the reflection fallback used when the layout check fails MAY allocate. [T-Sec10.2]
 The generator emits fixed key literals first, computes a size bound, then fills one buffer from a single make. [T-Sec10]
 The buffer is returned to the caller, so it escapes to the heap. [T-Sec10]
@@ -2190,11 +2198,11 @@ Each instantiation carries its own static helpers. [T-205]
 ### 10.2 Static unmarshaling
 
 For each eligible struct, the lowering generates pointer-receiver UnmarshalJSON. [T-Sec10]
-Under `goexperiment.jsonv2`, the lowering MUST also generate a pointer-receiver UnmarshalJSONFrom method unless the type declares UnmarshalJSON or UnmarshalJSONFrom. [T-Sec10.2]
+For each eligible struct under `goexperiment.jsonv2`, the lowering MUST also generate a pointer-receiver UnmarshalJSONFrom method unless the type declares UnmarshalJSON or UnmarshalJSONFrom. [T-Sec10.2]
 UnmarshalJSONFrom MUST use the generated decoder only when the options of the caller equal `json.DefaultOptionsV1()`. [T-Sec10.2]
 For all other options, such as `RejectUnknownMembers(true)`, UnmarshalJSONFrom MUST decode through the reflective decoder of `encoding/json/v2` with the options of the caller. [T-Sec10.2]
 A semantic error from the reflective path MUST name the declared struct type; a legacy UnmarshalTypeError from that path MUST carry the declared type and struct name. [T-Sec10.2]
-A struct with an option field at any container depth other than a bare pointer option or a union option, unless a named type on the path declares UnmarshalJSON or UnmarshalJSONFrom, MUST NOT use the reflective decoder: its UnmarshalJSONFrom MUST decode through the v1 method when the caller options are the v1 or v2 defaults and MUST return an `UnsupportedOptions` diagnostic otherwise. A v1 call that differs from the defaults only in struct-tag flags counts as the v1 defaults. A struct with a union member at any container depth and no such option field MUST take the same refusal path: the reflective decoder cannot dispatch a union member, so the v1 or v2 defaults decode through the v1 method and any other option returns an `UnsupportedOptions` diagnostic. [T-Sec10.2]
+An eligible struct with an option field at any container depth other than a bare pointer option or a union option, unless a named type on the path declares UnmarshalJSON or UnmarshalJSONFrom, MUST NOT use the reflective decoder: its UnmarshalJSONFrom MUST decode through the v1 method when the caller options are the v1 or v2 defaults and MUST return an `UnsupportedOptions` diagnostic otherwise. A v1 call that differs from the defaults only in struct-tag flags counts as the v1 defaults. An eligible struct with a union member at any container depth and no such option field MUST take the same refusal path: the reflective decoder cannot dispatch a union member, so the v1 or v2 defaults decode through the v1 method and any other option returns an `UnsupportedOptions` diagnostic. [T-Sec10.2]
 For a scalar field with the `,string` option, generated method dispatch MUST follow the active `encoding/json` profile: classic mode unwraps the outer string, while JSONv2 passes the original JSON token and gives `UnmarshalJSONFrom` precedence over `UnmarshalJSON` and `UnmarshalText`. [T-Sec10]
 The compiler MUST select methods by their complete signatures. If a streaming method declines a value without consuming it, the generated decoder MUST call that method only once and then select the remaining method or scalar decoder at compile time; it MUST NOT construct a methodless type at run time. Non-scalar fields MUST use their ordinary fallback because `,string` does not apply to them. [T-Sec10]
 Generated method helper type arguments MUST retain source-valid C selectors when a checked scalar receiver is instantiated with a C type; private cgo-generated type names MUST NOT appear in ejected Go. [T-Sec10]
@@ -2293,7 +2301,14 @@ The prefix from an audit root to a blamed frame MUST remain a shortest rooted pa
 The audit reports one chain per sink and dependency, so a chain through the standard library alone never hides another dependency's chain to the same sink. [T-Sec11]
 A chain blames the dependency frame nearest the sink, and chains of standard-library or first-party frames blame nobody. [T-Sec11]
 The call belongs to the package of the innermost inlined function that contains it, so a dependency function inlined into first-party or standard-library code is still the dependency's frame, and the interface calls and reflective lookups of an inlined function body count as the function's own. [T-Sec11]
-Policy comes from logos.toml capabilities. [T-Sec8][T-Sec11]
+The linker MUST check an executable or test binary against the transitive_reflect, transitive_exec, and transitive_net settings and allowlists of the main module that owns its package, whatever the working directory is. [T-Sec8][T-Sec11]
+A test binary belongs to the module of the tested package. [T-Sec11]
+A program made of named files belongs to a main module when the nearest go.mod above the files is that module's; when that go.mod is not a main module's, the program has no owner. [T-Sec8][T-Sec11]
+Named files with no go.mod above them belong to the only main module of a build without a go.work file, and have no owner otherwise. [T-Sec8][T-Sec11]
+A standard-library package, or a package of a module that is not a main module, has no owner, and a program without an owner MUST use the defaults of Sec 8.4 for these settings. [T-Sec8][T-Sec11]
+A -buildmode=shared library MUST use these settings of the main modules that own its top-level packages, and the build MUST stop before linking with "logos: conflicting workspace capability policies for shared output" when they differ in more than allowlist order or duplicates. [T-Sec11]
+A package whose owner has a logos.toml that does not parse MUST NOT link; named files beside such a file MUST use the defaults of Sec 8.4. [T-Sec8][T-Sec11]
+An explicit transitive_unsafe setting of "deny" or "warn" MUST also cover a dependency that only the test files of a selected main-module package import. [T-Sec11]
 
 ### 11.2 Reachability report
 

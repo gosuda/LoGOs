@@ -3,6 +3,8 @@ name: "autovec stability"
 "on":
   pull_request:
     paths:
+      - ".github/scripts/ssa-shift-probe.sh"
+      - ".github/scripts/ssa-mutations.sh"
       - ".github/workflows/autovec.yml"
       - "src/cmd/compile/internal/ssa/autovec*"
       - "src/cmd/compile/internal/ssa/compile.go"
@@ -116,17 +118,17 @@ jobs:
           GOEXPERIMENT=simd,preemptibleloops GOAMD64=v3 go build -gcflags=-d=ssa/autovec/debug=1 -o "$RUNNER_TEMP/vector-gc" ../test/logos/run/autovec_gc.go 2>&1 | tee "$RUNNER_TEMP/autovec-evidence/gc-vectorization.txt"
           grep -E 'autovec_gc.go:58:.*autovectorized 64-bit integer loop' "$RUNNER_TEMP/autovec-evidence/gc-vectorization.txt"
           GODEBUG=asyncpreemptoff=1 timeout 90s "$RUNNER_TEMP/vector-gc"
-      - name: "Build the mutation overlay helper"
+      - name: "Preflight all autovec mutations"
+        id: "mutations"
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |
           go build -o "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/testdata/autovec_overlay.go
+          bash ../.github/scripts/ssa-mutations.sh
       - name: "Prove the memory test catches a widened tail"
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.mutations.outcome == 'success'"
         run: |
           mutation="$RUNNER_TEMP/autovec-tail-mutation"
-          mkdir "$mutation"
           sha256sum ../test/logos/run/autovec_memory.go cmd/compile/internal/ssa/autovec_logos.go | tee "$RUNNER_TEMP/autovec-evidence/mutation-inputs.sha256"
-          "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'h.SetControl(h.NewValue2(pos, OpLess64,' 'h.SetControl(h.NewValue2(pos, OpLeq64,' "$mutation" > "$mutation/overlay.json"
           go build -overlay="$mutation/overlay.json" -o "$mutation/compile" cmd/compile
           cat > "$mutation/toolexec" <<'WRAPPER'
           #!/usr/bin/env bash
@@ -149,12 +151,10 @@ jobs:
           grep -E 'SIGSEGV|unexpected fault address' "$RUNNER_TEMP/autovec-evidence/tail-mutation.txt"
           "$RUNNER_TEMP/memory"
       - name: "Prove the runtime policy test rejects bypass"
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.mutations.outcome == 'success'"
         run: |
           mutation="$RUNNER_TEMP/autovec-fault-mutation"
-          mkdir "$mutation"
           sha256sum runtime/autovec_logos.go runtime/autovec_logos_test.go | tee "$RUNNER_TEMP/autovec-evidence/fault-mutation-inputs.sha256"
-          "$RUNNER_TEMP/autovec-overlay" runtime/autovec_logos.go 'return getg().paniconfault' 'return false' "$mutation" > "$mutation/overlay.json"
           if GOCACHE="$mutation/cache" go test -count=1 -short -overlay="$mutation/overlay.json" runtime -run '^TestLogosAutovecPanicOnFault$' > "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt" 2>&1; then
             cat "$RUNNER_TEMP/autovec-evidence/fault-mutation.txt"
             printf 'fault-policy mutation unexpectedly passed\n' >&2
@@ -165,25 +165,12 @@ jobs:
           go test -count=1 -short runtime -run '^TestLogosAutovecPanicOnFault$'
           GOEXPERIMENT=simd GOAMD64=v3 go run ../test/logos/run/autovec_fault.go
       - name: "Prove signed-shift tests reject unsigned lowering"
-        if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
-          mutation="$RUNNER_TEMP/autovec-shift-mutation"
-          mkdir "$mutation"
-          "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'op, scalarCount = p.lane.signedRight, true' 'op, scalarCount = p.lane.right, true' "$mutation" > "$mutation/overlay.json"
-          if go test -count=1 -short -overlay="$mutation/overlay.json" cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$' > "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt" 2>&1; then
-            cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-            printf 'signed-shift mutation unexpectedly passed\n' >&2
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-          grep -E 'missing vector operation ShiftAllRightInt(16x8|32x4)' "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-          go test -count=1 -short cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$'
+        if: "!cancelled() && steps.mutations.outcome == 'success'"
+        run: bash ../.github/scripts/ssa-shift-probe.sh "$RUNNER_TEMP/autovec-signed-shift-mutation/overlay.json"
       - name: "Prove the range oracle rejects absolute alias bounds"
-        if: "!cancelled() && steps.build.outcome == 'success'"
+        if: "!cancelled() && steps.mutations.outcome == 'success'"
         run: |
-          mutation="$RUNNER_TEMP/autovec-start-mutation"
-          mkdir "$mutation"
-          "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'OpLeq64U, typ.Bool, count, distance' 'OpLeq64U, typ.Bool, end, distance' "$mutation" > "$mutation/overlay.json"
+          mutation="$RUNNER_TEMP/autovec-alias-mutation"
           if go test -count=1 -short -overlay="$mutation/overlay.json" cmd/compile/internal/ssa -run '^TestLogosAutovecInvariantStartAndAliasGuard$' > "$RUNNER_TEMP/autovec-evidence/start-mutation.txt" 2>&1; then
             cat "$RUNNER_TEMP/autovec-evidence/start-mutation.txt"
             printf 'absolute-bound mutation unexpectedly passed\n' >&2

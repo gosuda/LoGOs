@@ -16,6 +16,8 @@ import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/editmap"
+	"cmd/internal/objabi"
+	"cmd/internal/src"
 )
 
 // isGeneratedFile reports whether name is a compiler-generated input:
@@ -74,6 +76,8 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	f.CtMethodTable = true
 	facts.SetCurrent(f)
 	shared := &packageLower{info: info, tpkg: pkg, files: files, src: src, constMaps: collectConstMaps(files, info)}
+	origins := make(map[*types2.Var]ctByteOrigin)
+	collectInstanceByteOrigins(info, origins)
 	shared.importedMaps = map[*types2.Var]*constMapGen{}
 	shared.importedDone = map[string]bool{}
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
@@ -85,7 +89,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	var prepared *ctPreparedPackage
 	if info.LogosCtImport != nil && len(info.LogosCtInst) != 0 {
 		var err error
-		prepared, err = stageCtPreparedPackage(pkg, info, files)
+		prepared, err = stageCtPreparedPackage(shared, origins)
 		if err != nil {
 			base.Fatalf("%v", err)
 		}
@@ -94,6 +98,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	edits := make(map[*syntax.File][]Edit)
 	tupleFiles := make(map[string]int)
 	changed := false
+	var expanded []*fileLower
 	for _, file := range files {
 		data, ok := src[file]
 		if !ok {
@@ -124,8 +129,14 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		for _, e := range unionEdits[file] {
 			fl.splices = append(fl.splices, splice{start: fl.off(e.Start), end: fl.off(e.End), text: e.Text})
 		}
-		if lowered := fl.lowerFile(data); len(lowered) != 0 {
-			edits[file] = lowered
+		fl.collectInterpKinds()
+		fl.lowerComptime()
+		expanded = append(expanded, fl)
+	}
+	shared.zeroCopyConversions = packageByteConversions(shared, origins)
+	for _, fl := range expanded {
+		if lowered := fl.lowerFile(src[fl.file]); len(lowered) != 0 {
+			edits[fl.file] = lowered
 		}
 		changed = changed || fl.changed
 	}
@@ -151,7 +162,15 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		info.LogosCtFinish = prepared.finish
 		changed = true
 	}
-	for file, blanks := range unionImportEdits(info, src, edits, unionEdits) {
+	importEdits, err := unionImportEdits(info, src, edits, unionEdits)
+	if err != nil {
+		var pos syntax.Pos
+		if e, ok := err.(*unionImportError); ok {
+			pos, err = e.pos, e.err
+		}
+		base.ErrorfAt(new(fileLower).makeXPos(pos), 0, "logos eject: %v", err)
+	}
+	for file, blanks := range importEdits {
 		edits[file] = append(edits[file], blanks...)
 	}
 	clear(interpKinds) // Kinds of originals a const for replaced are never consumed; drop them with the rest.
@@ -207,14 +226,19 @@ type packageLower struct {
 	compositeSeq       int
 	localConstSeq      int
 	importedComposites map[*types2.Var]*importedComposite
-	ctExp              *cfExpander
-	jsonHelpers        map[string]*jsonHelperDef
-	jsonHelperSeq      int
-	jsonUnionKeys      map[string]bool
-	freezeCopiers      []freezeEntry
-	freezeSeq          int
-	factoryPlan        map[string]string
-	defaults           structDefaultState
+	// zeroCopyConversions holds the package-wide immutable
+	// string/bytes conversion decisions computed before any file
+	// lowers and shared by every file of this single lowering
+	// invocation.
+	zeroCopyConversions map[*syntax.CallExpr]types2.BasicKind
+	ctExp               *cfExpander
+	jsonHelpers         map[string]*jsonHelperDef
+	jsonHelperSeq       int
+	jsonUnionKeys       map[string]bool
+	freezeCopiers       []freezeEntry
+	freezeSeq           int
+	factoryPlan         map[string]string
+	defaults            structDefaultState
 	// Struct-default fill state, shared across files: inDefault marks
 	// literals inside a field default's subtree, defInside maps such a
 	// literal to the enclosing defaulted-field keys, and defEdges holds
@@ -246,6 +270,7 @@ type fileLower struct {
 	orig         int
 	start        []int
 	base         *syntax.PosBase
+	posBases     map[*syntax.PosBase]*src.PosBase
 	baseName     string
 	cgoSource    bool
 	splices      []splice
@@ -284,6 +309,7 @@ type fileLower struct {
 	cswAlias       int // const-switch name counter; file-wide so a const switch inside a function literal cannot reuse an enclosing case's names
 	rodataVars     []rodataVar
 	optMemo        map[*syntax.OptionType]syntax.Expr
+	optExprMemo    map[syntax.Expr]syntax.Expr
 	parenClaims    map[int]bool
 	narrowDone     map[*syntax.Name]bool
 	optDeferGoPend map[*syntax.CallExpr]optDeferGoWork
@@ -351,6 +377,51 @@ type fileLower struct {
 // off converts a valid file position to a byte offset.
 func (fl *fileLower) off(pos syntax.Pos) int {
 	return fl.start[pos.Line()-1] + int(pos.Col()) - 1
+}
+
+func (fl *fileLower) makeXPos(pos syntax.Pos) src.XPos {
+	if !pos.IsKnown() || base.Ctxt == nil || pos.Base() == nil {
+		return src.NoXPos
+	}
+	return base.Ctxt.PosTable.XPos(src.MakePos(fl.makeSrcPosBase(pos.Base()), pos.Line(), pos.Col()))
+}
+
+func (fl *fileLower) makeSrcPosBase(b0 *syntax.PosBase) *src.PosBase {
+	if b1, ok := fl.posBases[b0]; ok {
+		return b1
+	}
+	if fl.posBases == nil {
+		fl.posBases = make(map[*syntax.PosBase]*src.PosBase)
+	}
+	fn := b0.Filename()
+	absfn := fn
+	if !b0.Trimmed() {
+		dir := ""
+		if b0.IsFileBase() {
+			dir = base.Ctxt.Pathname
+		}
+		absfn = objabi.AbsFile(dir, fn, base.Flag.TrimPath)
+	}
+	var b1 *src.PosBase
+	if b0.IsFileBase() {
+		b1 = src.NewFileBase(fn, absfn)
+	} else {
+		p0 := b0.Pos()
+		p1 := src.MakePos(fl.makeSrcPosBase(p0.Base()), p0.Line(), p0.Col())
+		b1 = src.NewLinePragmaBase(p1, fn, absfn, b0.Line(), b0.Col())
+	}
+	fl.posBases[b0] = b1
+	return b1
+}
+
+func (fl *fileLower) reportForbid(rule string, start, end syntax.Pos, format string, args ...any) {
+	base.LogosReport(base.LogosDiag{
+		Rule:     rule,
+		Severity: "forbid",
+		Pos:      fl.makeXPos(start),
+		End:      fl.makeXPos(end),
+		Message:  fmt.Sprintf(format, args...),
+	})
 }
 
 // appendSplice records one replacement splice in its narrowest owner: a
@@ -934,8 +1005,6 @@ func (fl *fileLower) newSite(pos syntax.Pos, line uint) string {
 
 // lowerFile lowers every function body of one file.
 func (fl *fileLower) lowerFile(src []byte) []Edit {
-	fl.collectInterpKinds() // interpolation operand kinds before any rewrite.
-	fl.lowerComptime()      // comptime generic retirement, then const for unrolling, before any rewrite.
 	fl.eraseConstForUnions()
 	fl.lowerStructDefaults()
 	fl.scanRodataMarkers() // hand-written //logos:rodata lines.
@@ -1327,7 +1396,7 @@ func (fc *funcLower) ensureNamed() {
 		if sp.name != nil && sp.name.Value != "_" {
 			continue
 		}
-		spelling := fc.errSpelling()
+		spelling := "_logos_err"
 		if !sp.isErr {
 			spelling = fmt.Sprintf("_logos_r%d", count)
 			count++
@@ -1335,11 +1404,6 @@ func (fc *funcLower) ensureNamed() {
 		fc.renameResult(sp, spelling)
 	}
 	fc.errName = namedValue(fc.specs[len(fc.specs)-1].name)
-}
-
-// errSpelling returns the synthetic error result name.
-func (fc *funcLower) errSpelling() string {
-	return "_logos_err"
 }
 
 // renameResult assigns a synthetic name to one result in the tree and text.

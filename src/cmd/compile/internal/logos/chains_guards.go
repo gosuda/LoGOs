@@ -911,7 +911,7 @@ func (ce *chainSyntax) zero(t types2.Type) syntax.Expr {
 
 func (ce *chainSyntax) closeSyntax(value syntax.Expr, t types2.Type) []syntax.Stmt {
 	pos := ce.cg.pos
-	t = ctChainBaseType(t)
+	t = stripTypeWrappers(t)
 	closer := closerInterface()
 	if plainMethodSet(t) {
 		if !types2.Implements(t, closer) {

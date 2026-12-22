@@ -7,6 +7,7 @@ package types2
 import (
 	"cmd/compile/internal/syntax"
 	. "internal/types/errors"
+	"math"
 )
 
 const logosSimdTooLargeRule = "[correctness::simd_array_too_large]"
@@ -46,28 +47,34 @@ func logosSimdShapeOf(typ Type) (logosSimdShape, bool) {
 	return logosSimdShape{elem: b, typ: at.Elem(), len: at.Len()}, true
 }
 
-func (check *Checker) logosSimdSize(sh logosSimdShape) int64 {
+func (check *Checker) logosSimdValidShape(at poser, typ Type, sh logosSimdShape, ops string) bool {
 	var width int64
 	switch sh.elem.Kind() {
-	case Int, Uint, Uintptr:
-		width = 8
-		if check.conf.Sizes != nil {
-			if w := check.conf.Sizes.Sizeof(Typ[Int]); w == 4 || w == 8 {
-				width = w
-			}
-		}
 	case Int8, Uint8:
 		width = 1
 	case Int16, Uint16:
 		width = 2
 	case Int32, Uint32, Float32:
 		width = 4
-	case Int64, Uint64, Float64:
+	case Int, Uint, Uintptr, Int64, Uint64, Float64:
 		width = 8
 	default:
-		return logosSimdMaxBytes + 1
+		check.errorf(at, MismatchedTypes, "%s %s has unsupported SIMD lane type %s", logosSimdTooLargeRule, typ, sh.elem)
+		return false
 	}
-	return sh.len * width
+	if sh.len > logosSimdMaxBytes/width {
+		if sh.len > math.MaxInt64/width {
+			check.errorf(at, MismatchedTypes, "%s %s has %d lanes of width %d bytes; %s need at most 64", logosSimdTooLargeRule, typ, sh.len, width, ops)
+		} else {
+			check.errorf(at, MismatchedTypes, "%s %s is %d bytes; %s need at most 64", logosSimdTooLargeRule, typ, sh.len*width, ops)
+		}
+		return false
+	}
+	if !logosSimdPow2(sh.len) {
+		check.errorf(at, MismatchedTypes, "%s %s has length %d; %s need a power-of-two length", logosSimdShapeRule, typ, sh.len, ops)
+		return false
+	}
+	return true
 }
 
 func logosSimdOpPair(op syntax.Operator, k BasicKind) bool {
@@ -94,13 +101,7 @@ func (check *Checker) logosSimdBinary(x *operand, e syntax.Expr, op syntax.Opera
 	if !logosSimdOpPair(op, sh.elem.Kind()) {
 		return false
 	}
-	if size := check.logosSimdSize(sh); size > logosSimdMaxBytes {
-		check.errorf(x, MismatchedTypes, "%s %s is %d bytes; element-wise operators need at most 64", logosSimdTooLargeRule, x.typ(), size)
-		x.invalidate()
-		return true
-	}
-	if !logosSimdPow2(sh.len) {
-		check.errorf(x, MismatchedTypes, "%s %s has length %d; element-wise operators need a power-of-two length", logosSimdShapeRule, x.typ(), sh.len)
+	if !check.logosSimdValidShape(x, x.typ(), sh, "element-wise operators") {
 		x.invalidate()
 		return true
 	}
@@ -159,13 +160,7 @@ func (check *Checker) logosSimdCall(x *operand, call *syntax.CallExpr) bool {
 		fail()
 		return true
 	}
-	if size := check.logosSimdSize(sh); size > logosSimdMaxBytes {
-		check.errorf(sel.Sel, MismatchedTypes, "%s %s is %d bytes; reductions need at most 64", logosSimdTooLargeRule, rx.typ(), size)
-		fail()
-		return true
-	}
-	if !logosSimdPow2(sh.len) {
-		check.errorf(sel.Sel, MismatchedTypes, "%s %s has length %d; reductions need a power-of-two length", logosSimdShapeRule, rx.typ(), sh.len)
+	if !check.logosSimdValidShape(sel.Sel, rx.typ(), sh, "reductions") {
 		fail()
 		return true
 	}

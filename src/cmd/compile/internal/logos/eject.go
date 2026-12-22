@@ -7,6 +7,7 @@ package logos
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -537,9 +538,17 @@ func EjectUnionEdits(info *types2.Info, files []*syntax.File, src map[*syntax.Fi
 	return unionEjectEdits(info, c, src), nil
 }
 
-func unionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, union map[*syntax.File][]Edit) map[*syntax.File][]Edit {
+type unionImportError struct {
+	pos syntax.Pos
+	err error
+}
+
+func (e *unionImportError) Error() string { return fmt.Sprintf("%v: %v", e.pos, e.err) }
+func (e *unionImportError) Unwrap() error { return e.err }
+
+func unionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, union map[*syntax.File][]Edit) (map[*syntax.File][]Edit, error) {
 	if len(union) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make(map[*syntax.File][]Edit)
 	for file, erasures := range union {
@@ -547,27 +556,55 @@ func unionImportEdits(info *types2.Info, src map[*syntax.File][]byte, lowered, u
 		if !ok {
 			continue
 		}
-		if blanks := blankErasedImports(info, file, data, lowered[file], erasures); len(blanks) > 0 {
+		blanks, err := blankErasedImports(info, file, data, lowered[file], erasures)
+		if err != nil {
+			return nil, err
+		}
+		if len(blanks) > 0 {
 			out[file] = blanks
 		}
 	}
-	return out
+	return out, nil
 }
 
-func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lowered, erasures []Edit) []Edit {
+func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lowered, erasures []Edit) ([]Edit, error) {
 	starts := editmap.LineStarts(data)
-	at := func(p syntax.Pos) int {
-		line := int(p.Line())
-		if !p.IsKnown() || line > len(starts) {
-			return -1
+	fileBase := file.Pos().FileBase()
+	at := func(e Edit) (splice, error) {
+		s, err := resolve(data, starts, fileBase, e)
+		if err != nil {
+			pos := e.Start
+			if !pos.IsKnown() {
+				pos = e.End
+			}
+			return splice{}, &unionImportError{pos, err}
 		}
-		return starts[line-1] + int(p.Col()) - 1
+		return s, nil
 	}
+	unpositioned := func(e Edit) bool { return !e.Start.IsKnown() && !e.End.IsKnown() }
 	var erased [][2]int
 	for _, e := range erasures {
-		if s, t := at(e.Start), at(e.End); e.Text == "" && t > s {
-			erased = append(erased, [2]int{s, t})
+		if unpositioned(e) {
+			continue
 		}
+		s, err := at(e)
+		if err != nil {
+			return nil, err
+		}
+		if e.Text == "" && s.end > s.start {
+			erased = append(erased, [2]int{s.start, s.end})
+		}
+	}
+	if slices.ContainsFunc(lowered, unpositioned) {
+		lowered = slices.DeleteFunc(slices.Clone(lowered), unpositioned)
+	}
+	covered := make([][2]int, len(lowered))
+	for i, e := range lowered {
+		s, err := at(e)
+		if err != nil {
+			return nil, err
+		}
+		covered[i] = [2]int{s.start, s.end}
 	}
 	used := make(map[types2.Object]bool)
 	var visit func(syntax.Node) bool
@@ -579,8 +616,8 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 			syntax.Inspect(n.X, visit)
 			return false
 		case *syntax.Name:
-			off := at(n.Pos())
-			if !slices.ContainsFunc(erased, func(s [2]int) bool { return off >= s[0] && off < s[1] }) {
+			off, err := offsetOf(starts, len(data), n.Pos())
+			if err != nil || !slices.ContainsFunc(erased, func(s [2]int) bool { return off >= s[0] && off < s[1] }) {
 				used[info.Uses[n]] = true
 			}
 		}
@@ -588,32 +625,30 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 	}
 	syntax.Inspect(file, visit)
 	var generated map[string]bool
-	generatedUse := func(local string) bool {
+	generatedUse := func(local string, pos syntax.Pos) (bool, error) {
 		if !slices.ContainsFunc(lowered, func(e Edit) bool { return containsIdent(e.Text, local) }) {
-			return false
+			return false, nil
 		}
 		if generated == nil {
+			text, err := ApplyEdits(data, fileBase, lowered)
+			if err != nil {
+				return false, &unionImportError{pos, fmt.Errorf("applying union import lowering edits: %w", err)}
+			}
+			f, err := parser.ParseFile(token.NewFileSet(), fileBase.Filename(), text, 0)
+			if err != nil {
+				return false, &unionImportError{pos, fmt.Errorf("parsing lowered union import source: %w", err)}
+			}
 			generated = make(map[string]bool)
-			text, err := ApplyEdits(data, file.Pos().FileBase(), lowered)
-			if err != nil {
-				panic("logos: union import edits overlap lowering edits: " + err.Error())
-			}
-			f, err := parser.ParseFile(token.NewFileSet(), "", text, 0)
-			if err != nil {
-				panic("logos: lowered union import source is not Go syntax: " + err.Error())
-			}
-			if f != nil {
-				ast.Inspect(f, func(n ast.Node) bool {
-					if sel, ok := n.(*ast.SelectorExpr); ok {
-						if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
-							generated[id.Name] = true
-						}
+			ast.Inspect(f, func(n ast.Node) bool {
+				if sel, ok := n.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Obj == nil {
+						generated[id.Name] = true
 					}
-					return true
-				})
-			}
+				}
+				return true
+			})
 		}
-		return generated[local]
+		return generated[local], nil
 	}
 	var blanks []splice
 	for _, decl := range file.DeclList {
@@ -632,7 +667,7 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 			continue
 		}
 		local := pn.Name()
-		var kept bool
+		kept := used[pn]
 		if local == "." {
 			for obj := range used {
 				if obj != nil && obj.Pkg() == pn.Imported() && obj.Parent() == pn.Imported().Scope() {
@@ -640,18 +675,28 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 					break
 				}
 			}
-		} else {
-			kept = used[pn] || generatedUse(local)
+		} else if !kept {
+			var err error
+			kept, err = generatedUse(local, imp.Path.Pos())
+			if err != nil {
+				return nil, err
+			}
 		}
 		if kept {
 			continue
 		}
-		start := at(imp.Path.Pos())
-		if imp.LocalPkgName != nil {
-			start = at(imp.LocalPkgName.Pos())
+		start, err := offsetOf(starts, len(data), imp.Path.Pos())
+		if err != nil {
+			return nil, &unionImportError{imp.Path.Pos(), err}
 		}
-		end := at(imp.Path.Pos()) + len(imp.Path.Value)
-		if slices.ContainsFunc(lowered, func(e Edit) bool { return at(e.Start) <= end && at(e.End) >= start }) {
+		end := start + len(imp.Path.Value)
+		if imp.LocalPkgName != nil {
+			start, err = offsetOf(starts, len(data), imp.LocalPkgName.Pos())
+			if err != nil {
+				return nil, &unionImportError{imp.LocalPkgName.Pos(), err}
+			}
+		}
+		if slices.ContainsFunc(covered, func(s [2]int) bool { return s[0] <= end && s[1] >= start }) {
 			continue
 		}
 		if imp.LocalPkgName != nil {
@@ -660,7 +705,7 @@ func blankErasedImports(info *types2.Info, file *syntax.File, data []byte, lower
 			blanks = append(blanks, splice{start: start, end: start, text: "_ "})
 		}
 	}
-	return editsOf(data, file.Pos().FileBase(), blanks)
+	return editsOf(data, fileBase, blanks), nil
 }
 
 func unionEjectEdits(info *types2.Info, c *unionClass, src map[*syntax.File][]byte) map[*syntax.File][]Edit {
@@ -732,7 +777,7 @@ func unionSplices(info *types2.Info, ud *unionDecl, data []byte) ([]splice, bool
 		end++
 	}
 	end = extendPastLineComment(data, end)
-	comment := "\n// LoGOs union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
+	comment := "\n// loGo/s union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
 	return append(splices, splice{start: end, end: end, text: comment}), true
 }
 
@@ -764,7 +809,11 @@ func runtimeInterfaceSplices(info *types2.Info, iface *syntax.InterfaceType, dat
 		if end <= start {
 			return nil, nil
 		}
-		terms = append(terms, string(data[start:end]))
+		termEnd := end
+		if data[end-1] == ';' {
+			termEnd = lastTokenEnd(data, start, end-1)
+		}
+		terms = append(terms, string(data[start:termEnd]))
 		splices = append(splices, splice{start: start, end: end})
 	}
 	return splices, terms

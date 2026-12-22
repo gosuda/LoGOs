@@ -632,6 +632,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		base.Fatalf("go list -export cannot be used with -find")
 	}
 
+	logosArmCompiled()
 	pkgOpts := load.PackageOpts{
 		IgnoreImports:      *listFind,
 		ModResolveTests:    *listTest,
@@ -639,7 +640,6 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		SuppressBuildInfo:  !*listExport && !listJsonFields.needAny("Stale", "StaleReason"),
 		SuppressEmbedFiles: !*listExport && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
 	}
-	logosArmCompiled()
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, pkgOpts, args)
 	if !*listE {
 		load.ReportLogosModuleDependencyErrors(pkgs)
@@ -681,7 +681,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 					var perr *load.Package
 					pmain, ptest, pxtest, perr = load.TestPackagesFor(moduleLoader, ctx, pkgOpts, p, nil)
 					if perr != nil {
-						base.Fatalf("go: can't load test package: %s", perr.Error)
+						load.LogosFatalTestPackageError(perr)
 					}
 				}
 				testPackages = append(testPackages, testPackageSet{p, pmain, ptest, pxtest})
@@ -763,6 +763,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		if cfg.BuildCover {
 			load.PrepareForCoverageBuild(moduleLoader, pkgs)
 		}
+		logosSeparateStages(pkgs)
 		a := &work.Action{}
 		// TODO: Use pkgsFilter?
 		for _, p := range pkgs {
@@ -771,6 +772,8 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 			}
 		}
 		b.Do(ctx, a)
+		logosPrepareExports(ctx, b, pkgs)
+		logosPropagateIncomplete(pkgs)
 	}
 
 	for _, p := range pkgs {

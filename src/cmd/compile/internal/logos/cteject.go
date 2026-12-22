@@ -415,9 +415,9 @@ func (fl *fileLower) ejectMethodScope(pos syntax.Pos) (*types2.Scope, syntax.Pos
 func (fl *fileLower) ejectInstanceName(id string, pos syntax.Pos) string {
 	eject := fl.pkg.ctEjectNames()[id]
 	if owner := fl.pkg.ejectOwners[id]; owner != nil && owner.Path() != fl.pkg.tpkg.Path() {
-		from := cmp.Or(base.LogosEjectImportPath, fl.pkg.tpkg.Path())
-		if base.LogosEject != "" && !ctImportAllowed(fl.pkg.tpkg, from, owner) {
-			fl.cfError(pos, "[portability::eject_import_visibility] comptime method call cannot import package %s from %s", owner.Path(), from)
+		identity := cmp.Or(base.LogosEjectImportPath, fl.pkg.tpkg.Path())
+		if base.LogosEject != "" && !ctImportAllowed(fl.pkg.tpkg, identity, owner) {
+			fl.cfError(pos, "[portability::eject_import_visibility] comptime method call cannot import package %s from %s", owner.Path(), ctEjectVisibleFrom(identity))
 			return eject
 		}
 		if q := fl.ensureEjectImport(owner.Path(), pos); q != "" {
@@ -820,7 +820,7 @@ func ctEjectLocalFile(pkg *types2.Package, file *syntax.File, text string) error
 func ctEjectBuiltinAlias(consumer *types2.Package, from string, origin *types2.Func, obj *types2.TypeName) (string, error) {
 	owner := origin.Pkg()
 	if !ctEjectWritable(owner) || !ctImportAllowed(consumer, from, owner) || !hasLogosFacts(owner) || !ctTupleBinds(owner.Scope(), syntax.Pos{}, obj) {
-		return "", &CtEjectRefusal{origin.Pos(), fmt.Sprintf("[portability::eject_import_visibility] cannot name predeclared type %s in package %s for %s", obj.Name(), from, origin.FullName())}
+		return "", &CtEjectRefusal{origin.Pos(), fmt.Sprintf("[portability::eject_import_visibility] cannot name predeclared type %s in package %s for %s", obj.Name(), ctEjectVisibleFrom(from), origin.FullName())}
 	}
 	name := "Logos_Builtin_" + obj.Name()
 	source := "package " + owner.Name() + "\ntype " + name + " = " + obj.Name() + "\n"

@@ -13,6 +13,7 @@ package eject
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
@@ -30,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"golang.org/x/mod/modfile"
 
@@ -41,6 +43,7 @@ import (
 	"cmd/go/internal/work"
 	"cmd/internal/logos/editmap"
 	"cmd/internal/logos/ejectpath"
+	"cmd/internal/logosowned"
 	"cmd/internal/sys"
 )
 
@@ -160,6 +163,8 @@ type ejectPlan struct {
 	testBuilt  map[*load.Package]bool
 	testRoots  []*load.Package
 	provenance map[string][]*load.Package
+	// privateRoot is Dir(staging); module copies skip it when inside a copied module.
+	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
 	// logos/slog) that the shared support module must materialize beyond
 	// the fixed rt/arena/sync set. Standard packages are never owned, so
@@ -203,30 +208,19 @@ func ejectToDir(ctx context.Context, out string) {
 	work.BuildInit(moduleLoader)
 	var staging, stateDir string
 	if isEjectVariant() && os.Getenv("LOGOSEJECT_STATE") == "1" {
-		stateDir = variantStatePath(out)
-		if err := os.Mkdir(stateDir, 0700); err != nil {
-			base.Fatalf("logos eject: make variant state: %v", err)
-		}
-		staging = filepath.Join(stateDir, "staging")
-		if err := os.Mkdir(staging, 0700); err != nil {
-			base.Fatalf("logos eject: make variant staging: %v", err)
-		}
+		stateDir, staging = prepareVariantStateDir(out)
 	} else {
-		var err error
-		staging, err = os.MkdirTemp("", "logoseject")
-		if err != nil {
-			base.Fatalf("logos eject: %v", err)
-		}
-		// base.Fatalf exits without running defers, so a later cgo
-		// refusal would leak the staging tree. Register the same
-		// cleanup at exit as well as on the normal return path.
-		stagingCopy := staging
-		base.AtExit(func() { _ = os.RemoveAll(stagingCopy) })
-		defer func() {
-			if err := os.RemoveAll(staging); err != nil {
+		checkEjectOut(out)
+		staging = mkdirEjectStaging(out)
+		// base.Fatalf skips defers, so remove the private root at exit too. The private tree holds staging plus all variant scratch.
+		privateRoot := filepath.Dir(staging)
+		cleanup := sync.OnceFunc(func() {
+			if err := os.RemoveAll(privateRoot); err != nil {
 				base.Errorf("logos eject: %v", err)
 			}
-		}()
+		})
+		base.AtExit(cleanup)
+		defer cleanup()
 	}
 	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
@@ -267,26 +261,35 @@ func ejectToDir(ctx context.Context, out string) {
 	// the export leaves behind keep the portability check only; the
 	// text rewrite never touches their files.
 	downgradeEjectCheckFlags(plan, out)
-	makeEjectStagingDirs(plan, staging, builds)
+	testStages := makeEjectStagingDirs(plan, staging, builds)
 	buildEjectRoots(moduleLoader, ctx, phaseOneRoots(plan))
 	if len(builds) > 0 {
 		stripEjectCopies(builds)
 		buildEjectRoots(moduleLoader, ctx, testBuildMains(builds))
+		mergeTestStages(testStages)
 	}
 	if stateDir != "" {
 		writeVariantState(plan, stateDir)
 		return
 	}
-	var variantOuts []string
 	if !isEjectVariant() {
-		variantOuts = stageInactiveVariantsIntoStaging(ctx, plan, staging)
+		stageInactiveVariantsIntoStaging(ctx, plan, staging)
 	}
 	writeEjectedTree(ctx, plan, staging, out)
-	for _, dir := range variantOuts {
-		_ = os.RemoveAll(dir)
-		_ = os.RemoveAll(variantStatePath(dir))
-	}
 	runEjectGofmt(ctx)
+}
+
+func prepareVariantStateDir(out string) (stateDir, staging string) {
+	checkEjectOut(out)
+	stateDir = variantStatePath(out)
+	if err := os.Mkdir(stateDir, 0700); err != nil {
+		base.Fatalf("logos eject: make variant state: %v", err)
+	}
+	staging = filepath.Join(stateDir, "staging")
+	if err := os.Mkdir(staging, 0700); err != nil {
+		base.Fatalf("logos eject: make variant staging: %v", err)
+	}
+	return stateDir, staging
 }
 
 var ejectGofmtFiles []string
@@ -307,12 +310,16 @@ func runEjectGofmt(ctx context.Context) {
 	files = slices.Compact(files)
 	ejectGofmtFiles = nil
 	gofmtFiles(ctx, "-w", files)
-	for range ejectGofmtPasses {
-		files = unformattedFiles(ctx, files)
-		if len(files) == 0 {
+	for rewrites := 0; ; rewrites++ {
+		dirty := unformattedFiles(ctx, files)
+		if len(dirty) == 0 {
 			return
 		}
-		gofmtFiles(ctx, "-w", files)
+		if rewrites == ejectGofmtPasses {
+			const maxPaths = 10
+			base.Fatalf("logos eject: gofmt left %d files unformatted: %q", len(dirty), dirty[:min(len(dirty), maxPaths)])
+		}
+		gofmtFiles(ctx, "-w", dirty)
 	}
 }
 
@@ -381,7 +388,8 @@ func gofmtBinary() string {
 
 // checkEjectOut rejects an output directory that exists and is not
 // empty. It runs before any loading or building, so a rejected eject
-// costs nothing and changes nothing.
+// costs nothing and changes nothing, and again immediately before
+// the tree is written.
 func checkEjectOut(out string) {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
@@ -403,6 +411,48 @@ func checkEjectOut(out string) {
 	if len(entries) > 0 {
 		base.Fatalf("logos eject: %s: directory is not empty", out)
 	}
+}
+
+// mkdirEjectStaging creates the private staging tree and returns its staging subdirectory.
+// Variant scratch sits beside staging under the same private root, so removing Dir(staging) removes all of it.
+// When TempDir is out itself, the private tree sits beside out instead.
+// Copies exclude the private root when it sits inside a copied module (see ejectSkipDirs).
+func mkdirEjectStaging(out string) string {
+	parent := os.TempDir()
+	if filepath.Separator == '/' {
+		// Resolve symlinks before Join or Abs can collapse a following "..".
+		tmp := parent
+		if !filepath.IsAbs(tmp) {
+			tmp = base.Cwd() + "/" + tmp
+		}
+		resolved, err := filepath.EvalSymlinks(tmp)
+		if err != nil {
+			base.Fatalf("logos eject: resolve temporary directory: %v", err)
+		}
+		parent = resolved
+	}
+	if outInfo, err := os.Stat(out); err == nil && outInfo.IsDir() {
+		if tmpInfo, err := os.Stat(parent); err == nil && os.SameFile(tmpInfo, outInfo) {
+			absOut, err := filepath.Abs(out)
+			if err != nil {
+				base.Fatalf("logos eject: %s: %v", out, err)
+			}
+			parent = filepath.Dir(absOut)
+			if parent == absOut {
+				base.Fatalf("logos eject: %s: no staging parent outside %s", out, out)
+			}
+		}
+	}
+	private, err := os.MkdirTemp(parent, ".logoseject")
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	staging := filepath.Join(private, "staging")
+	if err := os.Mkdir(staging, 0700); err != nil {
+		_ = os.Remove(private)
+		base.Fatalf("logos eject: %v", err)
+	}
+	return staging
 }
 
 // arrangeEjectPlan groups the packages reachable from the main module
@@ -753,10 +803,12 @@ func collectTestBuilds(moduleLoader *modload.Loader, ctx context.Context, opts l
 	return builds
 }
 
+type testStage struct{ dir, owner string }
+
 // makeEjectStagingDirs creates one staging directory per emission
 // target, including test variants, so the compiler always finds its
 // -logos.eject directory.
-func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) {
+func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) []testStage {
 	mkdir := func(importPath string) {
 		if err := os.MkdirAll(filepath.Join(staging, filepath.FromSlash(importPath)), 0777); err != nil {
 			base.Fatalf("logos eject: %v", err)
@@ -768,10 +820,51 @@ func makeEjectStagingDirs(plan *ejectPlan, staging string, builds []testBuild) {
 	for _, p := range plan.gorootLogos {
 		mkdir(p.ImportPath)
 	}
+	var stages []testStage
 	for _, t := range builds {
 		for _, p := range []*load.Package{t.ptest, t.pxtest} {
-			if p != nil {
-				mkdir(p.ImportPath)
+			if p == nil || p.ForTest == "" || !p.Internal.LogosEject {
+				continue
+			}
+			mkdir(p.ForTest)
+			dir, err := os.MkdirTemp(staging, ".test-")
+			if err != nil {
+				base.Fatalf("logos eject: stage %s: %v", p.Desc(), err)
+			}
+			flags := slices.Clone(p.Internal.Gcflags)
+			for i, flag := range flags {
+				if strings.HasPrefix(flag, "-logos.eject=") {
+					flags[i] = "-logos.eject=" + dir
+				}
+			}
+			p.Internal.Gcflags = flags
+			stages = append(stages, testStage{dir, filepath.Join(staging, filepath.FromSlash(p.ForTest))})
+		}
+	}
+	return stages
+}
+
+// Publish the internal build's source and edit maps together, followed by
+// external tests. gatherOwnedRequests walks all stages, including production.
+func mergeTestStages(stages []testStage) {
+	for _, stage := range stages {
+		entries, err := os.ReadDir(stage.dir)
+		if err != nil {
+			base.Fatalf("logos eject: read test staging: %v", err)
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			if name == logosowned.FileName {
+				continue
+			}
+			dst := filepath.Join(stage.owner, name)
+			if strings.HasSuffix(name, ".go") {
+				if err := os.Remove(dst + editmap.Suffix); err != nil && !os.IsNotExist(err) {
+					base.Fatalf("logos eject: remove old edit map: %v", err)
+				}
+			}
+			if err := os.Rename(filepath.Join(stage.dir, name), dst); err != nil {
+				base.Fatalf("logos eject: merge test emission: %v", err)
 			}
 		}
 	}
@@ -853,13 +946,11 @@ func stripEjectCopies(builds []testBuild) {
 	var mains []*load.Package
 	for _, t := range builds {
 		mains = append(mains, t.main)
-		if t.ptest != nil {
+		if t.ptest != nil && t.ptest.ForTest != "" {
 			keep[t.ptest] = true
-			t.ptest.Internal.LogosEject = true
 		}
 		if t.pxtest != nil {
 			keep[t.pxtest] = true
-			t.pxtest.Internal.LogosEject = true
 		}
 	}
 	for _, p := range load.PackageList(mains) {
@@ -876,7 +967,7 @@ func stripEjectCopies(builds []testBuild) {
 func withoutEjectFlags(flags []string) []string {
 	out := make([]string, 0, len(flags))
 	for _, f := range flags {
-		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") {
+		if f == "-logos.eject_verify" || strings.HasPrefix(f, "-logos.eject=") || strings.HasPrefix(f, "-logos.eject_importpath=") || strings.HasPrefix(f, "-logos.eject_visiblefrom=") {
 			continue
 		}
 		out = append(out, f)
@@ -889,15 +980,19 @@ func withoutEjectFlags(flags []string) []string {
 // Test roots reach the support closure through plan.testRoots, which
 // ejectSupportRoots seeds from the arranged plan.
 func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string) {
+	// Loading and compiling take long enough for the destination to
+	// change, so the entry refusal alone is not enough.
+	checkEjectOut(out)
 	abs, err := filepath.Abs(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
+	plan.privateRoot = filepath.Dir(staging)
 	emitOne := emitPackageGoFiles
 	if isEjectVariant() {
 		emitOne = emitPackageGoFilesVariant
 	}
-	usedRT := copyModuleTree(plan.main.dir, out, ejectSkipDir(plan.main.dir, abs, out))
+	usedRT := copyModuleTree(plan.main.dir, out, plan.ejectSkipDirs(plan.main.dir, abs, out))
 	for _, p := range plan.main.pkgs {
 		if emitOne(p, plan, staging, out, plan.main.dir) {
 			usedRT = true
@@ -907,7 +1002,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	for _, m := range plan.deps {
 		dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 		ejected[m.path] = dst
-		if copyModuleTree(m.dir, dst, ejectSkipDir(m.dir, abs, out)) {
+		if copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out)) {
 			usedRT = true
 		}
 		for _, p := range m.pkgs {
@@ -1992,18 +2087,29 @@ func inactiveConstraintHint(pkgDir, name string) string {
 // never recurse. Consistency needs idempotent merges: helpers may
 // overlap host outputs, and the main tree merges each helper file
 // exactly once by staging path, so repeated helper content is safe.
-func spawnVariantEjects(ctx context.Context, ctxs []variantCtx) []string {
+func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) []string {
 	exe, err := os.Executable()
 	if err != nil {
 		base.Fatalf("logos eject: find logos binary for variants: %v", err)
 	}
-	var dirs []string
-	for _, vc := range ctxs {
-		dir, err := os.MkdirTemp("", "logoseject-variant")
-		if err != nil {
+	root, err := os.MkdirTemp(filepath.Dir(staging), "logoseject-variant")
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	// Both the outputs and their sibling state must survive tree emission.
+	// base.Fatalf bypasses defers, so the parent owns the batch until exit.
+	base.AtExit(func() {
+		if err := os.RemoveAll(root); err != nil {
+			base.Errorf("logos eject: remove variant scratch %s: %v", root, err)
+		}
+	})
+	dirs := make([]string, len(ctxs))
+	for i, vc := range ctxs {
+		dir := filepath.Join(root, strconv.Itoa(i))
+		if err := os.Mkdir(dir, 0700); err != nil {
 			base.Fatalf("logos eject: %v", err)
 		}
-		dirs = append(dirs, dir)
+		dirs[i] = dir
 		args := []string{"eject", "-o", dir}
 		if fsys.OverlayFile != "" {
 			args = []string{"build", "-overlay=" + fsys.OverlayFile, "-emit-go=" + dir}
@@ -2045,13 +2151,13 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx) []string {
 // inventories. Each source/context request is dispatched once; a successful
 // helper must supply every requested source. Only its actual dependency loads
 // can extend the census, and every helper uses the normal compiler path.
-func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) []string {
+func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) {
 	visited := map[string]bool{}
-	var outs []string
+	ordinal := 0
 	for {
 		files := collectInactiveLogosFiles(plan, staging)
 		if len(files) == 0 {
-			return outs
+			return
 		}
 		contexts := variantContextsForFiles(files)
 		for _, vc := range contexts {
@@ -2063,10 +2169,10 @@ func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, stag
 				visited[key] = true
 			}
 		}
-		batch := spawnVariantEjects(ctx, contexts)
+		batch := spawnVariantEjects(ctx, contexts, staging)
 		for _, out := range batch {
-			absorbVariantState(plan, out, staging, len(outs))
-			outs = append(outs, out)
+			absorbVariantState(plan, out, staging, ordinal)
+			ordinal++
 		}
 		for _, f := range files {
 			dst := filepath.Join(staging, filepath.FromSlash(f.pkg.ImportPath), logosStem(f.name)+".go")
@@ -2121,12 +2227,58 @@ func logosStem(name string) string {
 	return name
 }
 
+// physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
+// Only a missing remainder is re-appended lexically; other resolution errors are returned.
+func physicalPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	rest := ""
+	for cur := abs; ; {
+		resolved, err := filepath.EvalSymlinks(cur)
+		if err == nil {
+			if rest == "" {
+				return resolved, nil
+			}
+			return filepath.Join(resolved, rest), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", err
+		}
+		rest = filepath.Join(filepath.Base(cur), rest)
+		cur = parent
+	}
+}
+
+// ejectInsideRel returns target relative to modDir when the physical
+// target lies inside the physical modDir, reporting a result of "."
+// when the two are the same directory.
+func ejectInsideRel(modDir, target string) (string, bool) {
+	resolve := func(path string) string {
+		physical, err := physicalPath(path)
+		if err != nil {
+			base.Fatalf("logos eject: resolve %s: %v", path, err)
+		}
+		return physical
+	}
+	rel, err := filepath.Rel(resolve(modDir), resolve(target))
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return rel, true
+}
+
 // ejectSkipDir returns the path of out relative to one source module
 // when out sits inside it, so the module copy skips the destination
 // instead of feeding ejected files back into the tree.
 func ejectSkipDir(modDir, outAbs, out string) string {
-	rel, err := filepath.Rel(modDir, outAbs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := ejectInsideRel(modDir, outAbs)
+	if !ok {
 		return ""
 	}
 	if rel == "." {
@@ -2135,10 +2287,31 @@ func ejectSkipDir(modDir, outAbs, out string) string {
 	return rel
 }
 
+// ejectSkipDirs returns the module-relative output and private-root directories the copy must leave out, when either sits inside the module.
+// Membership is physical (see ejectInsideRel), computed once per module.
+func (plan *ejectPlan) ejectSkipDirs(modDir, outAbs, out string) []string {
+	var skips []string
+	add := func(rel string) {
+		if !slices.Contains(skips, rel) {
+			skips = append(skips, rel)
+		}
+	}
+	if skip := ejectSkipDir(modDir, outAbs, out); skip != "" {
+		add(skip)
+	}
+	if plan.privateRoot != "" {
+		if rel, ok := ejectInsideRel(modDir, plan.privateRoot); ok && rel != "." {
+			add(rel)
+		}
+	}
+	return skips
+}
+
 // copyModuleTree copies the non-loGo/s files of one module: every
 // regular file except .git contents, logos.toml files, loGo/s sources
-// (emitted separately), the skip subtree (the destination when it
-// sits inside the module), and files whose nearest enclosing nested
+// (emitted separately), the skipped subtrees (the destination and
+// the private staging tree when either sits inside the module), and
+// files whose nearest enclosing nested
 // module (a directory below the root that holds its own go.mod file) is
 // not a local replace target of this module's go.mod. A foreign
 // nested module is still walked when a kept one lies below it. As in
@@ -2148,7 +2321,7 @@ func ejectSkipDir(modDir, outAbs, out string) string {
 // outside bytes into the tree. It reports whether any copied Go file
 // imports the loGo/s support packages, which the copy remapped to
 // the shared support module.
-func copyModuleTree(srcRoot, dstRoot, skip string) bool {
+func copyModuleTree(srcRoot, dstRoot string, skips []string) bool {
 	uses := false
 	keep := localReplaceDirs(srcRoot)
 	nested := map[string]bool{}
@@ -2164,11 +2337,13 @@ func copyModuleTree(srcRoot, dstRoot, skip string) bool {
 		if rel == "." {
 			return os.MkdirAll(dstRoot, 0777)
 		}
-		if skip != "" && (rel == skip || strings.HasPrefix(rel, skip+string(filepath.Separator))) {
-			if d.IsDir() {
-				return filepath.SkipDir
+		for _, skip := range skips {
+			if skip != "" && (rel == skip || strings.HasPrefix(rel, skip+string(filepath.Separator))) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
 			}
-			return nil
 		}
 		for seg := range strings.SplitSeq(rel, string(filepath.Separator)) {
 			if seg == ".git" {

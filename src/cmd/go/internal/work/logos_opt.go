@@ -14,7 +14,24 @@ import (
 )
 
 func logosAddOptFlag(cmd *base.Command) {
-	cmd.Flag.StringVar(&settings.CommandLine.Opt, "O", "", "")
+	cmd.Flag.Var(optFlag{&settings.CommandLine}, "O", "")
+	logosAddExplainFlag(cmd)
+}
+
+type optFlag struct{ f *settings.Flags }
+
+func (o optFlag) String() string {
+	if o.f == nil {
+		return ""
+	}
+	return o.f.Opt
+}
+
+func (o optFlag) Get() any { return o.f.Opt }
+
+func (o optFlag) Set(level string) error {
+	o.f.Opt, o.f.OptSet = level, true
+	return nil
 }
 
 func logosApplyOpt() {

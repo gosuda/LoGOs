@@ -5,6 +5,7 @@
 package logos
 
 import (
+	"bytes"
 	"fmt"
 	"go/token"
 	"strconv"
@@ -93,9 +94,6 @@ func (fl *fileLower) simdShapeOf(at *types2.Array, typ types2.Type) *simdShape {
 	lane, ok := simdLaneOf(b.Kind())
 	if !ok {
 		return nil
-	}
-	if fl.ct != nil && simdWordKind(b.Kind()) {
-		lane.width = types2.SizesFor("gc", buildcfg.GOARCH).Sizeof(b)
 	}
 	n := at.Len()
 	if n < 1 || n&(n-1) != 0 || n > 64/lane.width {
@@ -696,12 +694,12 @@ func simdChunkAddr(sh *simdShape, v string, c, k int64) string {
 	return fmt.Sprintf("(*[%d]%s)(%s[%d:%d])", k, sh.elem, v, lo, hi)
 }
 
-func simdCallText(sh *simdShape, body string, aText, bText otext) otext {
+func simdCallText(sh *simdShape, body string, args otext) otext {
 	params := "_logos_a, _logos_b " + sh.spell
-	return cat(gen("func("+params+") "+sh.spell+" { "+body+" }("), aText, gen(", "), bText, gen(")"))
+	return cat(gen("func("+params+") "+sh.spell+" { "+body+" }("), args, gen(")"))
 }
 
-func (fl *fileLower) simdElemwiseText(sh *simdShape, op syntax.Operator, aText, bText otext) otext {
+func (fl *fileLower) simdElemwiseText(sh *simdShape, op syntax.Operator, args otext) otext {
 	if vec, chunks, feat, ok := simdVecForm(sh, op); ok {
 		load := logosSimdAlias + ".Load" + vec + "Array"
 		method := simdOps[op].method
@@ -722,11 +720,11 @@ func (fl *fileLower) simdElemwiseText(sh *simdShape, op syntax.Operator, aText, 
 		fl.needSimd = true
 		vecBody := strings.Join(stmts, "; ")
 		if cond := fl.simdGuardCond(feat); cond != "" {
-			return simdCallText(sh, "if "+cond+" { "+vecBody+" } else { "+fl.simdScalarBody(sh, op)+" }", aText, bText)
+			return simdCallText(sh, "if "+cond+" { "+vecBody+" } else { "+fl.simdScalarBody(sh, op)+" }", args)
 		}
-		return simdCallText(sh, vecBody, aText, bText)
+		return simdCallText(sh, vecBody, args)
 	}
-	return simdCallText(sh, fl.simdScalarBody(sh, op), aText, bText)
+	return simdCallText(sh, fl.simdScalarBody(sh, op), args)
 }
 
 func simdReduceBody(v string, n int64, combine func(a, b string) string) string {
@@ -752,14 +750,35 @@ func simdSumBody(v string, n int64) string {
 	return simdReduceBody(v, n, func(a, b string) string { return a + " + " + b })
 }
 
+func (fl *fileLower) simdArgsText(s simdSite) otext {
+	gap := func(start, end int) otext {
+		if start >= end || bytes.IndexByte(fl.src[start:end], '/') < 0 {
+			return otext{}
+		}
+		return leftoverComments(fl, span{start, end}, nil)
+	}
+	var parts [2*3 + 2]otext
+	args := parts[:0]
+	start := s.whole.start
+	var sep otext
+	for _, op := range s.ops {
+		args = append(args, sep, gap(start, op.start), fl.textOf(op))
+		start = op.end
+		sep = gen(", ")
+	}
+	if after := gap(start, s.whole.end); after.s != "" {
+		// A newline in a trailing comment must follow a comma, not the operand.
+		args = append(args, sep, after)
+	}
+	return cat(args...)
+}
+
 func (fl *fileLower) lowerSimdBinary(e *syntax.Operation, s simdSite) {
 	sh := fl.simdArrayShape(fl.pkg.info.TypeOf(e))
 	if sh == nil {
 		return
 	}
-	aText := fl.textOf(s.ops[0])
-	bText := fl.textOf(s.ops[1])
-	text := fl.simdElemwiseText(sh, e.Op, aText, bText)
+	text := fl.simdElemwiseText(sh, e.Op, fl.simdArgsText(s))
 	fl.replaceSimd(e, s.whole, text)
 }
 
@@ -770,19 +789,18 @@ func (fl *fileLower) lowerSimdCall(c *syntax.CallExpr, s simdSite) {
 		return
 	}
 	method := sel.Sel.Value
-	recvText := fl.textOf(s.ops[0])
+	args := fl.simdArgsText(s)
 	var text otext
 	switch method {
 	case "sum":
-		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdSumBody("_logos_a", sh.len)+" }("), recvText, gen(")"))
+		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdSumBody("_logos_a", sh.len)+" }("), args, gen(")"))
 	case "min", "max":
-		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdReduceBody("_logos_a", sh.len, func(a, b string) string { return method + "(" + a + ", " + b + ")" })+" }("), recvText, gen(")"))
+		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdReduceBody("_logos_a", sh.len, func(a, b string) string { return method + "(" + a + ", " + b + ")" })+" }("), args, gen(")"))
 	case "dot":
 		if len(c.ArgList) != 1 {
 			return
 		}
-		argText := fl.textOf(s.ops[1])
-		inner := fl.simdElemwiseText(sh, syntax.Mul, recvText, argText)
+		inner := fl.simdElemwiseText(sh, syntax.Mul, args)
 		text = cat(gen("func(_logos_p "+sh.spell+") "+sh.elemSpell+" { "+simdSumBody("_logos_p", sh.len)+" }("), inner, gen(")"))
 	default:
 		return

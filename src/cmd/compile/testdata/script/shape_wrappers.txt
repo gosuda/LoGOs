@@ -1,0 +1,87 @@
+go run main.go
+go build '-gcflags=-l -S' -o shapes.exe main.go
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.Getter\[go\.shape\.int\]\.Get\(SB\)'
+! stderr 'TEXT\s+main\.(\(\*)?Outer\[go\.shape\.int\]\)?\.(Get|Load)\(SB\)'
+exec ./shapes.exe
+
+-- main.go --
+package main
+
+import "reflect"
+
+type Value struct{ n int }
+
+func (v Value) Get() int { return v.n }
+
+type Pointer struct{ n int }
+
+func (p *Pointer) Load() int {
+	if p == nil {
+		return -1
+	}
+	return p.n
+}
+
+type Outer[T any] struct {
+	Value
+	*Pointer
+	extra T
+}
+
+type Getter[T any] interface{ Get() T }
+
+type Both interface {
+	Getter[int]
+	Load() int
+}
+
+func promoted[T any](o Outer[T]) (int, int) {
+	get, load := Outer[T].Get, o.Load
+	return get(o), load()
+}
+
+func expression[T any]() func(Getter[T]) T { return Getter[T].Get }
+
+func dispatch(b Both) (int, int) { return b.Get(), b.Load() }
+
+func reflected(x any) (int, int) {
+	v := reflect.ValueOf(x)
+	return int(v.MethodByName("Get").Call(nil)[0].Int()), int(v.MethodByName("Load").Call(nil)[0].Int())
+}
+
+func check(get, load int) {
+	if get != 7 || load != 11 {
+		panic("wrong promoted method result")
+	}
+}
+
+func main() {
+	o := Outer[int]{Value{7}, &Pointer{11}, 13}
+	check(o.Get(), o.Load())
+	check(promoted(o))
+	check(dispatch(o))
+	check(dispatch(&o))
+	check(reflected(o))
+	check(reflected(&o))
+	get, load := o.Get, (*Outer[int]).Load
+	check(get(), load(&o))
+	if expression[int]()(o) != 7 {
+		panic("wrong interface method expression result")
+	}
+	var zero Outer[int]
+	var b Both = zero
+	if b.Load() != -1 || Outer[int].Load(zero) != -1 {
+		panic("nil embedded pointer did not reach Load")
+	}
+	defer func() {
+		if recover() == nil {
+			panic("nil outer pointer did not panic")
+		}
+	}()
+	b = (*Outer[int])(nil)
+	b.Get()
+}

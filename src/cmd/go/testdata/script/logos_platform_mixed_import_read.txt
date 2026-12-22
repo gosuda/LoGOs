@@ -1,0 +1,58 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/bin
+
+# The exporter may hold nil. Only the consumer's explicit non-nil
+# initialization should panic, before any use of the local pointer.
+cd w
+logos build ./...
+logos build -o $WORK/bin/read$GOEXE ./cmd
+env MIXED_ARM=lookup
+exec $WORK/bin/read$GOEXE
+stdout '^mixed-read: logos: nil from Go value stored into non-nil \*flag\.Flag at main\.lgo:16$'
+env MIXED_ARM=new
+exec $WORK/bin/read$GOEXE
+stdout '^mixed-read: non-nil=true$'
+cd ..
+
+-- w/go.mod --
+module example.com/l
+
+go 1.27
+
+-- w/pkg/mixed.lgo --
+package pkg
+
+import (
+	"flag"
+	"os"
+)
+
+var Mixed = switch os.Getenv("MIXED_ARM") {
+case "lookup" => flag.Lookup("missing")
+default => new(flag.Flag)
+}
+
+-- w/cmd/main.lgo --
+package main
+
+import (
+	"flag"
+	"fmt"
+
+	"example.com/l/pkg"
+)
+
+func readMixed() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	var p *flag.Flag = pkg.Mixed
+	return fmt.Sprint("non-nil=", p != nil)
+}
+
+func main() {
+	fmt.Println("mixed-read:", readMixed())
+}

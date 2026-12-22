@@ -31,6 +31,7 @@ type Flags struct {
 	Env          Env
 	Roots        []string
 	Opt          string
+	OptSet       bool
 	Pedantic     bool
 	PedanticSet  bool
 	JSON         bool
@@ -94,7 +95,7 @@ func Load(modRoot string, flags Flags) (*Settings, error) {
 	if flags.Logos {
 		prog = "logos"
 	}
-	if flags.Opt != "" {
+	if flags.OptSet || flags.Opt != "" {
 		if validOptLevel(flags.Opt) {
 			level = flags.Opt
 		} else {
@@ -119,7 +120,7 @@ func Load(modRoot string, flags Flags) (*Settings, error) {
 		fallback = strings.TrimPrefix(f.Build.OptLevel, "O")
 	}
 	s.OptLevel = cmp.Or(level, fallback)
-	s.Gcflags = flagsFor(s.OptLevel)
+	s.Gcflags = optLevelFlags[s.OptLevel]
 	if !flags.Logos {
 		s.Experiment = flags.Env.GOEXPERIMENT
 		return s, err
@@ -332,8 +333,4 @@ var optLevelFlags = map[string][]string{
 func validOptLevel(level string) bool {
 	_, ok := optLevelFlags[level]
 	return ok
-}
-
-func flagsFor(level string) []string {
-	return optLevelFlags[level]
 }
