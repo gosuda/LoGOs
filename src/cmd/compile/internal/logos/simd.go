@@ -536,7 +536,7 @@ func (w ctWalker) ctSIMDExpr(e syntax.Expr) (syntax.Expr, []syntax.Stmt, bool) {
 		} else {
 			pre = w.exprList(args)
 		}
-		next = w.fl.ctSIMDInvoke(pos, sh, args, w.fl.ctSIMDReduce(pos, sh.len, method))
+		next = w.fl.ctSIMDInvoke(pos, sh, args, w.fl.ctSIMDReduce(pos, sh, method))
 	default:
 		return e, nil, false
 	}
@@ -660,7 +660,11 @@ func (fl *fileLower) ctSIMDScalar(pos syntax.Pos, sh *simdShape, op syntax.Opera
 	return returnOf(pos, []syntax.Expr{value})
 }
 
-func (fl *fileLower) ctSIMDReduce(pos syntax.Pos, length int64, method string) []syntax.Stmt {
+func (fl *fileLower) ctSIMDReduce(pos syntax.Pos, sh *simdShape, method string) []syntax.Stmt {
+	if method != "sum" && !fl.ctBuiltinVisible(method) {
+		body := simdCompareBody(sh, method)
+		return parseSimdExprFrag("func() { "+body+" }", pos).(*syntax.FuncLit).Body.List
+	}
 	var combine func(start, count int64) syntax.Expr
 	combine = func(start, count int64) syntax.Expr {
 		if count == 1 {
@@ -673,7 +677,7 @@ func (fl *fileLower) ctSIMDReduce(pos syntax.Pos, length int64, method string) [
 		}
 		return callOf(pos, fl.ctBuiltin(pos, method), []syntax.Expr{a, b})
 	}
-	return []syntax.Stmt{returnOf(pos, []syntax.Expr{combine(0, length)})}
+	return []syntax.Stmt{returnOf(pos, []syntax.Expr{combine(0, sh.len)})}
 }
 
 func ctSIMDIndex(pos syntax.Pos, name string, lane int64) syntax.Expr {
@@ -745,6 +749,28 @@ func simdReduceBody(v string, n int64, combine func(a, b string) string) string 
 	return strings.Join(stmts, "; ")
 }
 
+func simdCompareBody(sh *simdShape, method string) string {
+	op := "<"
+	if method == "max" {
+		op = ">"
+	}
+	var body strings.Builder
+	for step := int64(1); step < sh.len; step *= 2 {
+		for i := int64(0); i < sh.len; i += 2 * step {
+			a, b := fmt.Sprintf("%s[%d]", ctSIMDLeft, i), fmt.Sprintf("%s[%d]", ctSIMDLeft, i+step)
+			cond := b + " " + op + " " + a
+			if sh.lane.isFloat {
+				nan := b + " != " + b
+				signedZero := "(" + a + " == 0 && " + b + " == 0 && 1/" + b + " " + op + " 1/" + a + ")"
+				cond += " || " + nan + " || " + signedZero
+			}
+			fmt.Fprintf(&body, "if %s { %s = %s }; ", cond, a, b)
+		}
+	}
+	body.WriteString("return " + ctSIMDLeft + "[0]")
+	return body.String()
+}
+
 func simdSumBody(v string, n int64) string {
 	return simdReduceBody(v, n, func(a, b string) string { return a + " + " + b })
 }
@@ -773,7 +799,15 @@ func (fl *fileLower) lowerSimdCall(c *syntax.CallExpr, s simdSite) {
 	case "sum":
 		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdSumBody("_logos_a", sh.len)+" }("), recvText, gen(")"))
 	case "min", "max":
-		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+simdReduceBody("_logos_a", sh.len, func(a, b string) string { return method + "(" + a + ", " + b + ")" })+" }("), recvText, gen(")"))
+		var body string
+		if fl.builtinVisible(method) {
+			body = simdReduceBody(ctSIMDLeft, sh.len, func(a, b string) string {
+				return method + "(" + a + ", " + b + ")"
+			})
+		} else {
+			body = simdCompareBody(sh, method)
+		}
+		text = cat(gen("func(_logos_a "+sh.spell+") "+sh.elemSpell+" { "+body+" }("), recvText, gen(")"))
 	case "dot":
 		if len(c.ArgList) != 1 {
 			return
