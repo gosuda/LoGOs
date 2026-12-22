@@ -14,6 +14,14 @@ run-name: "M22 acceptance ${{ inputs.revision || github.event.pull_request.head.
         description: "Exact 40-character commit, or empty for this workflow's commit"
         required: false
         type: string
+      sdk_version:
+        description: "Published SDK version without v, for native release qualification only"
+        required: false
+        type: string
+      sdk_sums_sha256:
+        description: "Trusted SHA256 of this release's SHA256SUMS"
+        required: false
+        type: string
 
 permissions:
   contents: "read"
@@ -157,3 +165,124 @@ jobs:
       - name: "Retain closure evidence"
         if: always()
         run: *retain
+
+  sdk-plan:
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != ''
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 10
+    outputs:
+      hosts: "${{ steps.plan.outputs.hosts }}"
+    steps:
+      - name: "Check out the qualification revision"
+        run: *checkout
+      - id: plan
+        env:
+          SDK_DEPOT_HOSTS: ${{ vars.SDK_DEPOT_HOSTS || '[{"runner":"depot-ubuntu-24.04","system":"linux","arch":"amd64"}]' }}
+        run: bash .github/scripts/release-acceptance.sh sdk-plan
+
+  sdk-linux-amd64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).linux_amd64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).linux_amd64 }}"
+    timeout-minutes: 10
+    outputs: &sdk-output
+      receipt: "${{ steps.receipt.outputs.receipt }}"
+    env: &sdk-env
+      SDK_VERSION: "${{ inputs.sdk_version }}"
+      SDK_SUMS_SHA256: "${{ inputs.sdk_sums_sha256 }}"
+    steps: &sdk-steps
+      - name: "Check out the qualification revision"
+        run: *checkout
+      - name: "Install pinned upstream Go"
+        id: stock
+        timeout-minutes: 2
+        run: bash .github/scripts/install-ci-tool.sh go
+      - name: "Verify and exercise the published native archive"
+        id: qualify
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          platform=${GITHUB_JOB#sdk-}
+          SDK_SYSTEM=${platform%-*}
+          SDK_ARCH=${platform##*-}
+          export UPROOT1274="$RUNNER_TEMP/go1.27.5-ci"
+          extension=tar.gz
+          if [[ $SDK_SYSTEM == windows ]]; then extension=zip; fi
+          archive="logos-$SDK_VERSION-$SDK_SYSTEM-$SDK_ARCH.$extension"
+          bash .github/scripts/release-acceptance.sh sdk "$archive" SHA256SUMS "$SDK_SYSTEM/$SDK_ARCH" --release
+      - name: "Retain native command results even on failure"
+        id: receipt
+        if: always()
+        env:
+          SDK_STOCK_OUTCOME: "${{ steps.stock.outcome }}"
+          SDK_QUALIFY_OUTCOME: "${{ steps.qualify.outcome }}"
+        run: |
+          receipt="$RUNNER_TEMP/logos-release-sdk/evidence/sdk.json"
+          if [[ ! -f "$receipt" ]]; then
+            python3 -B logos-doc/validation/release-acceptance/sdk_archive.py sdk-failure
+          fi
+          cat "$receipt"
+          printf 'receipt=' >> "$GITHUB_OUTPUT"
+          cat "$receipt" >> "$GITHUB_OUTPUT"
+
+  sdk-linux-arm64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).linux_arm64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).linux_arm64 }}"
+    timeout-minutes: 10
+    outputs: *sdk-output
+    env: *sdk-env
+    steps: *sdk-steps
+
+  sdk-darwin-amd64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).darwin_amd64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).darwin_amd64 }}"
+    timeout-minutes: 10
+    outputs: *sdk-output
+    env: *sdk-env
+    steps: *sdk-steps
+
+  sdk-darwin-arm64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).darwin_arm64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).darwin_arm64 }}"
+    timeout-minutes: 10
+    outputs: *sdk-output
+    env: *sdk-env
+    steps: *sdk-steps
+
+  sdk-windows-amd64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).windows_amd64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).windows_amd64 }}"
+    timeout-minutes: 10
+    outputs: *sdk-output
+    env: *sdk-env
+    steps: *sdk-steps
+
+  sdk-windows-arm64:
+    needs: sdk-plan
+    if: github.event_name == 'workflow_dispatch' && inputs.sdk_version != '' && fromJSON(needs.sdk-plan.outputs.hosts).windows_arm64 != ''
+    runs-on: "${{ fromJSON(needs.sdk-plan.outputs.hosts).windows_arm64 }}"
+    timeout-minutes: 10
+    outputs: *sdk-output
+    env: *sdk-env
+    steps: *sdk-steps
+
+  sdk-table:
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.sdk_version != ''
+    needs: [sdk-plan, sdk-linux-amd64, sdk-linux-arm64, sdk-darwin-amd64, sdk-darwin-arm64, sdk-windows-amd64, sdk-windows-arm64]
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 10
+    steps:
+      - name: "Check out the qualification revision"
+        run: *checkout
+      - name: "Report every release target, including unavailable hosts"
+        env:
+          SDK_JOBS: "${{ toJSON(needs) }}"
+          SDK_VERSION: "${{ inputs.sdk_version }}"
+        run: bash .github/scripts/release-acceptance.sh sdk-table --jobs
+      - name: "Retain the six-target table"
+        if: always()
+        run: cat "$RUNNER_TEMP/logos-release-sdk/evidence/sdk-table.json"

@@ -73,7 +73,77 @@ def check(root: Path) -> dict[str, object]:
 
     document = mapping(yaml.load(workflow_path.read_text(), Loader=yaml.BaseLoader), "workflow")
     jobs = mapping(document.get("jobs"), "jobs")
+    sdk_path = root / "logos-doc/validation/release-acceptance/sdk_archive.py"
+    require(sdk_path.is_file(), "native archive executor is absent")
     source = script_path.read_text()
+    installer = root / ".github/scripts/install-ci-tool.sh"
+    pins = re.findall(r"^\s*release=(go\d+\.\d+\.\d+)$",
+                      installer.read_text(), re.MULTILINE) if installer.is_file() else []
+    require(len(pins) == 1, "SDK stock version needs one installer pin")
+    require('sdk-plan|sdk|sdk-table)' in source and
+            'exec python3 -B "$GITHUB_WORKSPACE/logos-doc/validation/release-acceptance/sdk_archive.py" "$mode" "$@"' in source,
+            "SDK modes must forward to the checked archive executor")
+    guard = "github.event_name == 'workflow_dispatch' && inputs.sdk_version != ''"
+    plan = mapping(jobs.get("sdk-plan", {}), "sdk-plan")
+    require(plan.get("if") == guard and "vars.SDK_DEPOT_HOSTS" in str(plan)
+            and "release-acceptance.sh sdk-plan" in runs(plan)
+            and plan.get("outputs") == {"hosts": "${{ steps.plan.outputs.hosts }}"},
+            "SDK runner plan must bind explicit release hosts")
+    platforms = [f"sdk-{system}-{arch}" for system in ("linux", "darwin", "windows")
+                 for arch in ("amd64", "arm64")]
+    for name in platforms:
+        job = mapping(jobs.get(name, {}), name)
+        runner = "fromJSON(needs.sdk-plan.outputs.hosts)." + name[4:].replace("-", "_")
+        require(job.get("needs") == "sdk-plan" and "strategy" not in job
+                and job.get("if") == guard + " && " + runner + " != ''"
+                and job.get("runs-on") == "${{ " + runner + " }}", f"{name} needs its own optional runner")
+        require(job.get("outputs") == {"receipt": "${{ steps.receipt.outputs.receipt }}"}
+                and job.get("env") == {"SDK_VERSION": "${{ inputs.sdk_version }}",
+                                      "SDK_SUMS_SHA256": "${{ inputs.sdk_sums_sha256 }}"},
+                f"{name} must bind release inputs and its own receipt")
+        body = runs(job)
+        for fragment in ('git rev-parse HEAD', 'platform=${GITHUB_JOB#sdk-}',
+                         'SDK_SYSTEM=${platform%-*}', 'SDK_ARCH=${platform##*-}',
+                         '$RUNNER_TEMP/logos-release-sdk/evidence/sdk.json', "printf 'receipt='",
+                         'cat "$receipt" >> "$GITHUB_OUTPUT"'):
+            require(fragment in body, f"{name} missing {fragment}")
+        steps = job.get("steps")
+        if not isinstance(steps, list) or len(steps) != 4:
+            failures.append(f"{name} needs checkout, installer, qualification and retention")
+            continue
+        checkout, stock, qualify, receipt = (mapping(step, name) for step in steps)
+        require("git rev-parse HEAD" in str(checkout.get("run"))
+                and stock.get("id") == "stock"
+                and stock.get("run") == "bash .github/scripts/install-ci-tool.sh go"
+                and not any(key in step for step in (stock, qualify)
+                            for key in ("if", "continue-on-error", "env", "shell")),
+                f"{name} must install pinned stock Go unconditionally")
+        script = text(qualify.get("run"), name)
+        require(len(pins) == 1 and qualify.get("id") == "qualify"
+                and script.strip().endswith(
+                    f'export UPROOT1274="$RUNNER_TEMP/{pins[0]}-ci"\n'
+                    'extension=tar.gz\n'
+                    'if [[ $SDK_SYSTEM == windows ]]; then extension=zip; fi\n'
+                    'archive="logos-$SDK_VERSION-$SDK_SYSTEM-$SDK_ARCH.$extension"\n'
+                    'bash .github/scripts/release-acceptance.sh sdk "$archive" SHA256SUMS "$SDK_SYSTEM/$SDK_ARCH" --release'),
+                f"{name} must qualify the release with the installed upstream root")
+        require(receipt.get("id") == "receipt" and receipt.get("if") == "always()"
+                and receipt.get("env") == {"SDK_STOCK_OUTCOME": "${{ steps.stock.outcome }}",
+                                          "SDK_QUALIFY_OUTCOME": "${{ steps.qualify.outcome }}"}
+                and "sdk_archive.py sdk-failure" in str(receipt.get("run")),
+                f"{name} must retain failed receipts")
+    summary = mapping(jobs.get("sdk-table", {}), "sdk-table")
+    require(summary.get("if") == "always() && " + guard and
+            sorted(strings(summary.get("needs", []), "SDK table needs")) == sorted(["sdk-plan", *platforms]),
+            "SDK table must wait for every configured or skipped host")
+    table_steps = summary.get("steps")
+    require(isinstance(table_steps, list) and any(
+            isinstance(step, dict) and step.get("env") == {
+                "SDK_JOBS": "${{ toJSON(needs) }}", "SDK_VERSION": "${{ inputs.sdk_version }}"}
+            and "release-acceptance.sh sdk-table --jobs" in str(step.get("run"))
+            for step in table_steps)
+            and "$RUNNER_TEMP/logos-release-sdk/evidence/sdk-table.json" in runs(summary),
+            "SDK table must consume all job results and retain the six-target report")
     optimization = mapping(jobs.get("optimization"), "optimization")
     strategy = mapping(optimization.get("strategy"), "strategy")
     matrix = mapping(strategy.get("matrix"), "matrix")
@@ -137,7 +207,7 @@ def check(root: Path) -> dict[str, object]:
     for name in ("optimization", "parity", "repro-a", "repro-b", "runtimes"):
         require("closure" not in str(mapping(jobs[name], name).get("needs", "")), f"{name} must remain independent of blocked binding closure")
     require(mapping(document.get("concurrency"), "concurrency").get("cancel-in-progress") == "false", "later branch updates must not erase an in-progress release proof")
-    require(not re.search(r"^\s*uses:", workflow_path.read_text(), re.M), "repository action policy permits shell-only jobs")
+    require(not re.search(r"^\s*(?:-\s*)?uses:", workflow_path.read_text(), re.M), "repository action policy permits shell-only jobs")
     require("src_tree" in function(source, "identity") and "status --porcelain" in function(source, "clean_tip"), "identity must verify the requested source tree and clean checkout")
     require("base64" in function(source, "retain") and "sha256sum" in function(source, "retain"), "recoverable evidence needs a hashed raw-log bundle")
     require("MemAvailable" in function(source, "preflight") and "df -B1" in function(source, "preflight"), "heavy jobs need measured resource preflight")
@@ -146,7 +216,7 @@ def check(root: Path) -> dict[str, object]:
         "failures": failures,
         "input_sha256": {
             str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (workflow_path, script_path, request_path)
+            for path in (workflow_path, script_path, request_path, sdk_path, installer) if path.is_file()
         },
         "boundary": "Static coverage contract only. No hosted job or runtime was executed.",
     }
