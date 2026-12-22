@@ -26,6 +26,9 @@ func (c *runCache) tryLinkResult(ctx context.Context, store cache.Cache, a *work
 	if c.tryCacheWithID(ctx, store, a, id, &c.id1) {
 		return true
 	}
+	if c.covMetaIncomplete {
+		return false
+	}
 	if c.disableCache {
 		return false
 	}

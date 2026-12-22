@@ -1421,6 +1421,8 @@ type runCache struct {
 	id1     cache.ActionID
 	id2     cache.ActionID
 	covMeta cache.ActionID // Hash of writeCoverMetaAct dependencies, for invalidating coverage profiles
+
+	covMetaIncomplete bool
 }
 
 func coverProfTempFile(a *work.Action) string {
@@ -1812,6 +1814,7 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 	// Note: the run action's original deps may be wrapped inside a "test barrier"
 	// action, so we search both a.Deps and any barrier's deps.
 	if len(testCoverPkgs) != 0 {
+		c.covMetaIncomplete = true
 		searchDeps := a.Deps
 		for _, dep := range a.Deps {
 			if dep.Mode == "test barrier" {
@@ -1821,10 +1824,13 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 		}
 		for _, dep := range searchDeps {
 			if dep.Mode == "write coverage meta-data file" {
+				c.covMetaIncomplete = false
 				h := cache.NewHash("covermeta")
 				for _, metaDep := range dep.Deps {
 					if aid := metaDep.BuildActionID(); aid != "" {
 						fmt.Fprintf(h, "dep %s\n", aid)
+					} else {
+						c.covMetaIncomplete = true
 					}
 				}
 				c.covMeta = h.Sum()
@@ -1911,6 +1917,9 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 }
 
 func (c *runCache) tryCacheResult(ctx context.Context, store cache.Cache, a *work.Action, testID cache.ActionID) bool {
+	if c.covMetaIncomplete {
+		return false
+	}
 	// Load list of referenced environment variables and files
 	// from last run of testID, and compute hash of that content.
 	data, _, err := cache.GetBytes(store, testID)
