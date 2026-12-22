@@ -80,10 +80,16 @@ func MainModuleLinkPolicy(ld *modload.Loader, p *Package) (*config.File, []strin
 			}
 		}
 	}
-	if p != nil && p.Module != nil {
+	// A package without module metadata (a named-file build) resolves
+	// through the main module containing the working directory.
+	if p != nil {
 		root = logosConfigRootForPackage(ld, p)
 	}
 	m := settings.ModuleAt(root)
+	if m.Err != nil && p != nil && p.Module == nil {
+		// No package claims a malformed logos.toml for named files.
+		m = settings.ModuleAt("")
+	}
 	if m.Err != nil {
 		return nil, nil, m.Err
 	}

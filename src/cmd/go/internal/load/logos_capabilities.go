@@ -87,9 +87,23 @@ func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 	for _, m := range owners {
 		policy := m.File.Capabilities
 		sev := capabilities.Severity(policy.TransitiveUnsafe)
-		violations := capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, rootsByOwner[m])
-		if len(violations) != 0 {
+		roots := rootsByOwner[m]
+		slices.Sort(roots)
+		roots = slices.Compact(roots)
+		violations := capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, roots)
+		if len(violations) == 0 {
+			continue
+		}
+		if sev == capabilities.Warn {
 			reportLogosCapabilities(sev, violations, byPath)
+			continue
+		}
+		// A denial is recorded as an error on the root heading
+		// the violating chain, so unlike a warning (which is
+		// only printed once), check each root separately to
+		// record it on every selected root that reaches it.
+		for _, root := range roots {
+			reportLogosCapabilities(sev, capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, []string{root}), byPath)
 		}
 	}
 }
