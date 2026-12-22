@@ -472,6 +472,7 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 		}
 		val := valList(piece, tw)
 		if boxed[j] {
+			fc.fl.needRT = true
 			val = []syntax.Expr{callOf(cpos, rtSel(cpos, "CopyArg"), val)}
 		}
 		names = append(names, nameList(piece)...)

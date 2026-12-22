@@ -18,6 +18,20 @@ module example.com/propertycapture
 
 go 1.27
 
+-- m/optional.lgo --
+package main
+
+import "fmt"
+
+type sink struct{}
+
+func (s *sink) Save(v any) { fmt.Println("optional", v) }
+
+func optionalCleanup(s *sink?) {
+	scope defer s?.Save(struct{ A, B int }{1, 2})
+	fmt.Println("optional body")
+}
+
 -- m/main.lgo --
 package main
 
@@ -159,6 +173,7 @@ func main() {
 	fmt.Println("boxed-after-implicit", boxedAfterImplicit())
 	current.value = 7
 	fmt.Println("boxed-between", boxedBetween())
+	optionalCleanup(&sink{})
 }
 
 -- m/want.txt --
@@ -213,3 +228,5 @@ bump 8
 body 8
 cleanup 15 {1 7} 8
 boxed-between closed
+optional body
+optional {1 2}
