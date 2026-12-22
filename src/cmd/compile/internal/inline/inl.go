@@ -1252,9 +1252,7 @@ func mkinlcall(callerfn *ir.Func, n *ir.CallExpr, fn *ir.Func, bigCaller, closur
 			return
 		}
 
-		if callerfn.CompiledByImport() {
-			deferInlSym(callerfn, deferredInlSym{callee: fn, initClosure: true})
-		} else {
+		if !deferClosureInit(callerfn, fn) {
 			ir.InitLSym(fn, true)
 		}
 	}
@@ -1262,9 +1260,7 @@ func mkinlcall(callerfn *ir.Func, n *ir.CallExpr, fn *ir.Func, bigCaller, closur
 	closureInitLSym(n, fn)
 
 	if base.Flag.GenDwarfInl > 0 && !sym.WasInlined() {
-		if callerfn.CompiledByImport() {
-			deferInlSym(callerfn, deferredInlSym{callee: fn})
-		} else {
+		if !deferDwarfPrecursor(callerfn, fn) {
 			base.Ctxt.DwFixups.SetPrecursorFunc(sym, fn)
 			sym.Set(obj.AttrWasInlined, true)
 		}

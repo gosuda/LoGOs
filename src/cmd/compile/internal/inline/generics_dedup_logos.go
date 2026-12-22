@@ -13,12 +13,24 @@ type deferredInlSym struct {
 
 var deferredInlSyms map[*ir.Func][]deferredInlSym
 
-func deferInlSym(callerfn *ir.Func, effect deferredInlSym) {
+func deferClosureInit(callerfn, fn *ir.Func) bool {
+	return deferInlSym(callerfn, deferredInlSym{callee: fn, initClosure: true})
+}
+
+func deferDwarfPrecursor(callerfn, fn *ir.Func) bool {
+	return deferInlSym(callerfn, deferredInlSym{callee: fn})
+}
+
+func deferInlSym(callerfn *ir.Func, effect deferredInlSym) bool {
+	if !callerfn.CompiledByImport() {
+		return false
+	}
 	if deferredInlSyms == nil {
 		deferredInlSyms = make(map[*ir.Func][]deferredInlSym)
 	}
 	outer := callerfn.Outermost()
 	deferredInlSyms[outer] = append(deferredInlSyms[outer], effect)
+	return true
 }
 
 // FlushDeferredSymEffects replays deferred inlining side effects for kept callers in slice

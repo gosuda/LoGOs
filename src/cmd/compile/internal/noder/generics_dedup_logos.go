@@ -84,6 +84,22 @@ func (pri pkgReaderIndex) shapedSibling() *ir.Func {
 	return nil
 }
 
+var comptimeWrapperTypes map[*types.Type]bool
+
+func (r *reader) recordComptimeWrapper(typ *types.Type) {
+	if !r.dict.hasComptime() {
+		return
+	}
+	if comptimeWrapperTypes == nil {
+		comptimeWrapperTypes = make(map[*types.Type]bool)
+	}
+	comptimeWrapperTypes[typ] = true
+}
+
+func clearComptimeWrappers() {
+	comptimeWrapperTypes = nil
+}
+
 // Ownership starts at non-generic imported declarations and follows the
 // types and bodies they instantiate, before inlining alters those edges.
 func findImportedInsts() {

@@ -4394,8 +4394,6 @@ var needWrapperTypes []*types.Type
 // method wrappers, because we found the type in an imported package.
 var haveWrapperTypes []*types.Type
 
-var comptimeWrapperTypes map[*types.Type]bool
-
 // needMethodValueWrappers lists methods for which we may need to
 // generate method value wrappers.
 var needMethodValueWrappers []methodValueWrapper
@@ -4425,12 +4423,7 @@ func (r *reader) needWrapper(typ *types.Type) {
 	// generated method wrappers for it.
 	if r.importedDef() && !forceNeed {
 		haveWrapperTypes = append(haveWrapperTypes, typ)
-		if r.dict.hasComptime() {
-			if comptimeWrapperTypes == nil {
-				comptimeWrapperTypes = make(map[*types.Type]bool)
-			}
-			comptimeWrapperTypes[typ] = true
-		}
+		r.recordComptimeWrapper(typ)
 	} else {
 		needWrapperTypes = append(needWrapperTypes, typ)
 	}
@@ -4466,7 +4459,7 @@ func MakeWrappers(target *ir.Package) {
 		wrapType(typ, target, seen, false)
 	}
 	haveWrapperTypes = nil
-	comptimeWrapperTypes = nil
+	clearComptimeWrappers()
 
 	for _, typ := range needWrapperTypes {
 		wrapType(typ, target, seen, true)
