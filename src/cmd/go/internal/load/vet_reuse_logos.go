@@ -50,7 +50,7 @@ func vetTestAdditions(preal *Package) (map[string]bool, bool) {
 		}
 	}
 	for _, recv := range decls.receivers {
-		if !decls.types[receiverTypeName(recv)] {
+		if len(recv.List) != 1 || !decls.types[receiverTypeName(recv.List[0].Type)] {
 			return nil, false
 		}
 	}
@@ -59,13 +59,16 @@ func vetTestAdditions(preal *Package) (map[string]bool, bool) {
 			return nil, false
 		}
 	}
+	if slices.ContainsFunc(files, containing(referencing(".", decls.names))) {
+		return nil, false
+	}
 	return decls.names, true
 }
 
 type vetDecls struct {
 	names     map[string]bool
 	types     map[string]bool
-	receivers []ast.Expr
+	receivers []*ast.FieldList
 }
 
 func (d *vetDecls) add(decl ast.Decl) {
@@ -82,7 +85,7 @@ func (d *vetDecls) add(decl ast.Decl) {
 func (d *vetDecls) addFunc(decl *ast.FuncDecl) {
 	switch {
 	case decl.Recv != nil:
-		d.receivers = append(d.receivers, decl.Recv.List[0].Type)
+		d.receivers = append(d.receivers, decl.Recv)
 	case decl.Name.Name != "init":
 		d.addName(decl.Name)
 	}
