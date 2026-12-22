@@ -504,6 +504,9 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		// Set TestmainGo even if it is empty: the presence of a TestmainGo
 		// indicates that this package is, in fact, a test main.
 		pmain.Internal.TestmainGo = &data
+		if err == nil && pmain.Error == nil {
+			t.registerTestArchive(ptest, pxtest, rawTestImports, rawXTestImports, data)
+		}
 	}
 
 	if done != nil {
