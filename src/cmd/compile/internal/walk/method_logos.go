@@ -66,29 +66,47 @@ func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]s
 	}
 }
 
-// lookupResult returns the reflect.Method local that as receives from a
-// reflect.Type.MethodByName call with a proven, non-invoking name.
+// lookupResult returns the reflect.Method local that as copies from the result
+// temporaries of a reflect.Type.MethodByName call with a proven, non-invoking
+// name. Unified IR assigns every tuple result through such temporaries.
 func lookupResult(as *ir.AssignListStmt, p *staticNameProver) (*ir.Name, string, bool) {
-	if as.Op() != ir.OAS2FUNC {
+	if as.Op() != ir.OAS2 {
 		return nil, "", false
 	}
 	m, ok := as.Lhs[0].(*ir.Name)
 	if !ok || m.Class != ir.PAUTO || m.Addrtaken() || !isReflectType(m.Type(), "Method") {
 		return nil, "", false
 	}
-	call, ok := as.Rhs[0].(*ir.CallExpr)
-	if !ok || call.Op() != ir.OCALLINTER || len(call.Args) != 1 {
-		return nil, "", false
-	}
-	dot, ok := call.Fun.(*ir.SelectorExpr)
-	if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
-		return nil, "", false
-	}
-	name, ok := staticMethodNamePreWalk(call.Args[0], p)
+	name, ok := typeLookupName(as.Rhs[0], p)
 	if !ok || isInvokingMethodName(name) {
 		return nil, "", false
 	}
 	return m, name, true
+}
+
+// typeLookupName returns the proven name when x is the first result temporary
+// of a reflect.Type.MethodByName call.
+func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
+	for x.Op() == ir.OCONVNOP {
+		x = x.(*ir.ConvExpr).X
+	}
+	tmp, ok := x.(*ir.Name)
+	if !ok || !ir.IsAutoTmp(tmp) {
+		return "", false
+	}
+	tuple, ok := tmp.Defn.(*ir.AssignListStmt)
+	if !ok || tuple.Op() != ir.OAS2FUNC || tuple.Lhs[0] != tmp {
+		return "", false
+	}
+	call, ok := tuple.Rhs[0].(*ir.CallExpr)
+	if !ok || call.Op() != ir.OCALLINTER || len(call.Args) != 1 {
+		return "", false
+	}
+	dot, ok := call.Fun.(*ir.SelectorExpr)
+	if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
+		return "", false
+	}
+	return staticMethodNamePreWalk(call.Args[0], p)
 }
 
 // staticNameProver memoizes proofs that a name is statically defined by a
