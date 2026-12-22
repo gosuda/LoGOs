@@ -401,6 +401,38 @@ race behavior, and ejection. Report unsupported targets and tool requirements.
 [Go's experimental fixture](https://github.com/golang/go/blob/6366987819ac8781ddf9f5108fba8a8b18eb2174/src/cmd/go/testdata/script/cgo_binding.txt#L1-L74)
 is a control, not a public build mode in this fork.
 
+**Result:** feasible for one restricted library on `linux/amd64`, with no
+public mode. The
+[experiment](../src/cmd/go/testdata/script/cgo_binding_pregenerated.txt)
+generates Go declarations, assembly trampolines, and `.syso` objects with a C
+compiler. Plain `go`, `logos`, and an ejected tree then build and run them with
+`CC=/bin/false` and the internal linker. Integer, floating-point, and struct
+results match ordinary cgo over the same C source.
+
+Compatibility gaps:
+
+- Only `linux/amd64` has generated files. Other targets fail with no buildable
+  Go files.
+- External linking needs a C toolchain. This covers `-linkmode=external`,
+  `-race`, and any program that brings in `runtime/cgo`, such as one importing
+  `net` with cgo on. With a C compiler the host linker resolves the object
+  symbols. With `CC=/bin/false`, `-race` fails while building `runtime/cgo`.
+- `-asan` needs cgo. The C object is never instrumented.
+- The `[build] cgo` policy covers `import "C"` only. Under `forbid` and
+  `restricted` the bindings still build. `transitive_unsafe = "deny"` reports
+  the package, and its allowlist admits it.
+- With cgo off, a C source added to the binding package is dropped without a
+  diagnostic. With cgo on it is refused.
+- A call does not enter `runtime.cgocall`. It runs on the goroutine stack, so
+  it must be a short leaf function with a bounded frame: no callbacks, blocking
+  calls, libc, or thread-local storage.
+- A changed header or source changes the wrapper symbol names, so a stale
+  wrapper object does not link. A library object with a different signature is
+  not detected.
+
+The `zig cc` comparison and the separate generation and consumer build costs
+are not yet measured. No invocation latency is claimed.
+
 ### [#434](https://github.com/gosuda/LoGOs/issues/434) Establish a matched nocallback latency baseline
 
 Run `BenchmarkCgoOptNocallback` on a controlled core. Pair `logoscgoopt` on and
