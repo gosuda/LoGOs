@@ -15,6 +15,19 @@ logos list -f '{{.Dir}}' ../mod
 stdout 'real/mod$'
 logos list ../mod/...
 stdout '^example\.com/member$'
+cd $WORK/gopath/src/real/sub
+env GOWORK=$WORK/gopath/src/link/go.work
+logos work edit -use=$WORK/gopath/src/link/child
+logos work use ./child
+grep '\./child$' go.work
+! grep 'link/child' go.work
+logos list $WORK/gopath/src/link/child
+stdout '^example\.com/child$'
+cp $WORK/gopath/src/sub.work go.work
+logos work use ./child
+grep '\./child$' go.work
+logos work edit -dropuse=child
+! grep 'child' go.work
 
 -- sub.work --
 go 1.23
@@ -35,3 +48,9 @@ go 1.23
 package member
 
 const Value = "physical"
+-- real/sub/child/go.mod --
+module example.com/child
+
+go 1.23
+-- real/sub/child/child.go --
+package child

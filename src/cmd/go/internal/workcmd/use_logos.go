@@ -5,12 +5,15 @@
 package workcmd
 
 import (
+	"errors"
+	"io/fs"
 	"path/filepath"
 	"strings"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/settings"
+	"cmd/go/internal/modload"
 	"cmd/go/internal/toolchain"
 
 	"golang.org/x/mod/modfile"
@@ -90,15 +93,15 @@ func logosUseCanonical(workDir, absDir, canonical string) string {
 	if !cfg.Logos || filepath.Separator == '\\' || filepath.IsAbs(canonical) {
 		return canonical
 	}
-	resolvedAbsDir, err := filepath.EvalSymlinks(absDir)
+	resolvedAbsDir, err := logosPartialEval(absDir)
 	if err != nil {
 		return canonical
 	}
 	resolved, _ := settings.WorkspaceMemberRoot(workDir, canonical)
-	if resolvedCanonical, err := filepath.EvalSymlinks(resolved); err == nil && resolvedCanonical == resolvedAbsDir {
+	if resolvedCanonical, err := logosPartialEval(resolved); err == nil && resolvedCanonical == resolvedAbsDir {
 		return canonical
 	}
-	resolvedWorkDir, err := filepath.EvalSymlinks(workDir)
+	resolvedWorkDir, err := logosPartialEval(workDir)
 	if err != nil {
 		return canonical
 	}
@@ -106,5 +109,36 @@ func logosUseCanonical(workDir, absDir, canonical string) string {
 	if err != nil {
 		return canonical
 	}
-	return filepath.ToSlash(rel)
+	return modload.ToDirectoryPath(filepath.ToSlash(rel))
+}
+
+func logosPartialEval(path string) (string, error) {
+	var suffix []string
+	for {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Join(parts...), nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return "", err
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", err
+		}
+		suffix = append([]string{filepath.Base(path)}, suffix...)
+		path = parent
+	}
+}
+
+func logosUseRoot(workDir, absDir, dir string) string {
+	if !cfg.Logos {
+		return absDir
+	}
+	root, err := useMemberRoot(workDir, dir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return absDir
+	}
+	return root
 }
