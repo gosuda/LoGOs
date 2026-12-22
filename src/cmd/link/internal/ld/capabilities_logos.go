@@ -21,6 +21,7 @@ import (
 )
 
 var flagLogosCap = flag.String("logos.cap", "", "read logos capabilities policy from `file` (logos builds only)")
+var flagLogosJSON = flag.Bool("logos.json", false, "emit logos capability diagnostics as JSON lines")
 var flagLogosTestPackage = flag.String("logos.test-package", "", "attribute a synthetic external test package to its origin")
 
 type CapabilityKind uint8
@@ -190,9 +191,7 @@ func logosCapAudit(ctxt *Link, d *deadcodePass) {
 	a.collectImpls(d)
 	a.seedRoots(d)
 	a.flood(d)
-	for _, f := range a.findings() {
-		a.judge(f)
-	}
+	a.report()
 }
 
 func (a *logosCapAuditor) collectImpls(d *deadcodePass) {
@@ -707,17 +706,57 @@ func (a *logosCapAuditor) ruleFor(kind CapabilityKind) capRule {
 
 func (a *logosCapAuditor) emit(word, ruleID, dep, sink string, chain []loader.Sym, help string) {
 	var frames []capFrame
+	var file string
+	var line int
 	for _, s := range chain {
-		if a.ldr.SymType(a.symbol(s)).IsText() {
-			frames = append(frames, a.frameOf(s))
+		sym := a.symbol(s)
+		if !a.ldr.SymType(sym).IsText() {
+			continue
+		}
+		frame := a.frameOf(s)
+		frames = append(frames, frame)
+		if *flagLogosJSON && file == "" && frame.file != "" && frame.file != "unknown" &&
+			a.ldr.SymPkg(sym) != "runtime" && !strings.HasPrefix(frame.name, "runtime.") && !strings.HasPrefix(frame.name, "_rt0_") {
+			file, line = frame.file, frame.line
 		}
 	}
 	report := renderCapReport(word, ruleID, dep, sink, frames, help)
+	if *flagLogosJSON {
+		severity := logosDeny
+		if word == "WARNING" {
+			severity = logosWarn
+		}
+		var err error
+		report, err = logosDiagnosticJSON(severity, "capabilities::"+ruleID, file, line, capMessage(dep, sink), report)
+		if err != nil {
+			Errorf("encoding logos capability diagnostic: %v", err)
+			return
+		}
+	}
 	if word == "ERROR" {
 		Errorf("%s", report)
 		return
 	}
 	fmt.Fprintln(os.Stderr, report)
+}
+
+func logosDiagnosticJSON(severity, ruleID, file string, line int, message, note string) (string, error) {
+	// Match cmd/go's capabilities.FormatJSON. Linker frames have no column or byte range.
+	record, err := json.Marshal(map[string]any{
+		"schema_version": "1.0",
+		"severity":       severity,
+		"rule_id":        ruleID,
+		"file":           file,
+		"span": map[string]int{
+			"start_line": line, "start_col": 0, "end_line": line, "end_col": 0,
+			"byte_offset": 0, "byte_len": 0,
+		},
+		"message":            message,
+		"note":               note,
+		"provenance":         map[string]any{"origin_expr": "", "origin_line": 0, "inferred_type": ""},
+		"autofix_candidates": []any{},
+	})
+	return string(record), err
 }
 
 func (a *logosCapAuditor) role(s loader.Sym) capRole {
@@ -883,9 +922,13 @@ type capFrame struct {
 	line int
 }
 
+func capMessage(dep, sink string) string {
+	return fmt.Sprintf("Transitive dependency '%s' reaches '%s'", dep, sink)
+}
+
 func renderCapReport(word, ruleID, dep, sink string, frames []capFrame, help string) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s [capabilities::%s]: Transitive dependency '%s' reaches '%s'\n", word, ruleID, dep, sink)
+	fmt.Fprintf(&b, "%s [capabilities::%s]: %s\n", word, ruleID, capMessage(dep, sink))
 	b.WriteString("  --> Reachability Call Chain (cmd/link deadcode audit):\n")
 	for i, f := range frames {
 		marker := ""

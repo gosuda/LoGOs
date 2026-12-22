@@ -87,6 +87,43 @@ func (m *ejectImporter) ImportFrom(path, srcDir string, mode types2.ImportMode) 
 	return importer.Import(m.pkgs, path, srcDir, nil)
 }
 
+func TestEjectUnionComment(t *testing.T) {
+	for _, tc := range []struct{ name, fields, want string }{
+		{"single", "A | B", "// loGo/s union: A | B"},
+		{"multiple", "A | B; B | C", "// loGo/s union: A | B; B | C"},
+		{"nested", "interface { A | B }\nB | C", "// loGo/s union: A | B; B | C"},
+		{"multiline", "A |\n\tB\nB | C", "// loGo/s union: A |\n// \tB; B | C"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := []byte(`package main
+type A int
+type B int
+type C int
+func (A) M() {}
+func (B) M() {}
+func (C) M() {}
+type U interface {
+` + tc.fields + `
+M()
+}
+func use(u U) { u.M() }
+`)
+			base := syntax.NewFileBase("union.lgo")
+			file := ejectParse(t, base, src, syntax.LogosMode)
+			_, info := ejectCheck(t, file)
+			edits := unionEjectEdits(info, classifyUnions(info, []*syntax.File{file}), map[*syntax.File][]byte{file: src})
+			got, err := ApplyEdits(src, base, edits[file])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(got, []byte("\n"+tc.want+"\n")) {
+				t.Fatalf("want %q in:\n%s", tc.want, got)
+			}
+			ejectParse(t, syntax.NewFileBase("union.go"), got, 0)
+		})
+	}
+}
+
 func TestUnionImportEditErrors(t *testing.T) {
 	data := []byte("package p\nimport \"unsafe\"\nvar _ = unsafe.Sizeof(0)\n")
 	base := syntax.NewFileBase("union.go")

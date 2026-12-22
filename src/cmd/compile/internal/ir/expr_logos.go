@@ -38,10 +38,11 @@ func PromotedMethodSym(recv *types.Type, method *types.Field) (*types.Sym, bool)
 	for base.IsPtr() {
 		base = base.Elem()
 	}
-	if base.Sym() == nil {
-		return MethodSym(recv, method.Sym), false
+	ownerPkg := Pkgs.Go
+	if sym := base.Sym(); sym != nil {
+		ownerPkg = sym.Pkg
 	}
-	if base.Sym().Pkg == nil || target.Pkg == nil || base.Sym().Pkg.Path != target.Pkg.Path {
+	if ownerPkg != target.Pkg {
 		return MethodSym(recv, method.Sym), false
 	}
 	var b bytes.Buffer

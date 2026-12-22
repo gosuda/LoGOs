@@ -6,8 +6,10 @@ package capabilities
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,16 +17,8 @@ import (
 	"strings"
 	"testing"
 
-	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/config"
 )
-
-func setLogosMode(t *testing.T) {
-	t.Helper()
-	old := cfg.Logos
-	cfg.Logos = true
-	t.Cleanup(func() { cfg.Logos = old })
-}
 
 func testConfigFile() *config.File {
 	return &config.File{Capabilities: config.Capabilities{
@@ -35,6 +29,27 @@ func testConfigFile() *config.File {
 		TransitiveExecAllowlist: []string{"example.com/x/**"},
 	}}
 }
+
+// marshalLinkPolicy marshals PolicyForLink(cfgFile, mains) for tests that
+// compare marshaled or hashed snapshot output against the policy directly.
+func marshalLinkPolicy(t *testing.T, cfgFile *config.File, mains []string) []byte {
+	t.Helper()
+	data, err := json.Marshal(PolicyForLink(cfgFile, mains))
+	if err != nil {
+		t.Fatalf("marshal link policy: %v", err)
+	}
+	return data
+}
+
+// linkPolicySHA256 returns the hex-encoded SHA-256 of marshaled policy
+// data, matching the digest HashLinkPolicy writes for a snapshot.
+func linkPolicySHA256(data []byte) string {
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
 
 func TestPolicyForLinkMainModules(t *testing.T) {
 	mains := []string{"example.com/b", "example.com/a"}
@@ -142,63 +157,132 @@ func TestPolicyForLinkEmitsNestedModules(t *testing.T) {
 	}
 }
 
-func TestSnapshotHashFlagRoundTrip(t *testing.T) {
-	setLogosMode(t)
-	mains := []string{"example.com/m"}
-	SnapshotLinkPolicy(testConfigFile(), mains, nil)
-	var h bytes.Buffer
-	if err := HashLinkPolicy(&h); err != nil {
+func TestHashFlagRoundTrip(t *testing.T) {
+	mainsA := []string{"example.com/m"}
+	mainsB := []string{"example.com/other"}
+	policyA := marshalLinkPolicy(t, testConfigFile(), mainsA)
+	policyB := marshalLinkPolicy(t, testConfigFile(), mainsB)
+
+	var hashBufA, hashBufB bytes.Buffer
+	if err := HashLinkPolicy(&hashBufA, policyA); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(h.String(), "logoslinkcap ") {
-		t.Fatalf("HashLinkPolicy wrote %q, want logoslinkcap prefix", h.String())
+	if err := HashLinkPolicy(&hashBufB, policyB); err != nil {
+		t.Fatal(err)
 	}
-	objdir := t.TempDir()
-	got := AppendLinkCapFlag([]string{"-s"}, objdir)
-	if len(got) != 2 || got[0] != "-s" {
-		t.Fatalf("AppendLinkCapFlag = %q, want [-s -logos.cap=...]", got)
+	hashA := hashBufA.String()
+	hashB := hashBufB.String()
+
+	tests := []struct {
+		policy []byte
+		mains  []string
+	}{
+		{policy: policyA, mains: mainsA},
+		{policy: policyB, mains: mainsB},
 	}
-	path := strings.TrimPrefix(got[1], "-logos.cap=")
-	if filepath.Dir(path) != objdir {
-		t.Fatalf("policy path %q outside objdir %q", path, objdir)
+	for _, tc := range tests {
+		var h bytes.Buffer
+		if err := HashLinkPolicy(&h, tc.policy); err != nil {
+			t.Fatal(err)
+		}
+		wantHash := fmt.Sprintf("logoslinkcap %s\n", linkPolicySHA256(tc.policy))
+		if h.String() != wantHash {
+			t.Fatalf("HashLinkPolicy = %q, want %q", h.String(), wantHash)
+		}
+		objdir := t.TempDir()
+		got, err := AppendLinkCapFlag([]string{"-s"}, objdir, tc.policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) != 2 || got[0] != "-s" {
+			t.Fatalf("AppendLinkCapFlag = %q, want [-s -logos.cap=...]", got)
+		}
+		path := strings.TrimPrefix(got[1], "-logos.cap=")
+		if filepath.Dir(path) != objdir {
+			t.Fatalf("policy path %q outside objdir %q", path, objdir)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(data, tc.policy) {
+			t.Errorf("policy file = %q, want %q", data, tc.policy)
+		}
+		if gotHash := fmt.Sprintf("logoslinkcap %s\n", linkPolicySHA256(data)); gotHash != h.String() {
+			t.Errorf("hash of policy file = %q, want %q", gotHash, h.String())
+		}
+		var back LinkPolicy
+		if err := json.Unmarshal(data, &back); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(back.MainModules, tc.mains) || back.TransitiveExec != "deny" {
+			t.Errorf("round trip = %+v, want MainModules %q and TransitiveExec deny", back, tc.mains)
+		}
 	}
-	data, err := os.ReadFile(path)
+
+	if hashA == hashB {
+		t.Errorf("hashes for different policies are equal: %q", hashA)
+	}
+
+	var h2 bytes.Buffer
+	if err := HashLinkPolicy(&h2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if h2.Len() != 0 {
+		t.Errorf("HashLinkPolicy with nil policy wrote %q, want nothing", h2.String())
+	}
+	objdir2 := t.TempDir()
+	got2, err := AppendLinkCapFlag([]string{"-s"}, objdir2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var back LinkPolicy
-	if err := json.Unmarshal(data, &back); err != nil {
+	if !slices.Equal(got2, []string{"-s"}) {
+		t.Errorf("AppendLinkCapFlag with nil policy = %q, want [-s]", got2)
+	}
+	entries, err := os.ReadDir(objdir2)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Equal(back.MainModules, mains) || back.TransitiveExec != "deny" {
-		t.Errorf("round trip = %+v", back)
+	if len(entries) != 0 {
+		t.Errorf("AppendLinkCapFlag with nil policy wrote %d files, want none", len(entries))
 	}
 }
 
-func TestSnapshotErrorAppendsNothing(t *testing.T) {
-	setLogosMode(t)
-	SnapshotLinkPolicy(nil, nil, errors.New("broken"))
-	var h bytes.Buffer
-	if err := HashLinkPolicy(&h); err != nil {
-		t.Fatal(err)
-	}
-	if h.Len() != 0 {
-		t.Errorf("HashLinkPolicy wrote %q after error snapshot", h.String())
-	}
-	got := AppendLinkCapFlag([]string{"-s"}, t.TempDir())
-	if !slices.Equal(got, []string{"-s"}) {
-		t.Errorf("AppendLinkCapFlag = %q, want unchanged", got)
-	}
-	SnapshotLinkPolicy(testConfigFile(), []string{"example.com/m"}, nil)
-}
-
-func TestSnapshotRecordsCgoAllowed(t *testing.T) {
-	setLogosMode(t)
-	const path = "example.com/cgo-probe"
-	NoteCgoAllowed(path)
-	SnapshotLinkPolicy(testConfigFile(), []string{"example.com/m"}, nil)
+func TestAppendLinkCapFlagErrorBeforeLink(t *testing.T) {
+	policy := marshalLinkPolicy(t, testConfigFile(), []string{"example.com/m"})
 	objdir := t.TempDir()
-	got := AppendLinkCapFlag(nil, objdir)
+	if err := os.Mkdir(filepath.Join(objdir, "logos-cap.json"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := AppendLinkCapFlag([]string{"-s"}, objdir, policy)
+	if err == nil {
+		t.Fatalf("AppendLinkCapFlag err = nil, want error")
+	}
+	if !slices.Equal(got, []string{"-s"}) {
+		t.Errorf("AppendLinkCapFlag = %q, want [-s] (nothing appended)", got)
+	}
+	writerErr := errors.New("writer broken")
+	if gotErr := HashLinkPolicy(errWriter{err: writerErr}, policy); !errors.Is(gotErr, writerErr) {
+		t.Errorf("HashLinkPolicy err = %v, want %v", gotErr, writerErr)
+	}
+}
+
+func TestLinkCapRecordsCgoAllowed(t *testing.T) {
+	cgoAllowedSet.Lock()
+	savedCgo := maps.Clone(cgoAllowedSet.byPath)
+	cgoAllowedSet.Unlock()
+	t.Cleanup(func() {
+		cgoAllowedSet.Lock()
+		cgoAllowedSet.byPath = savedCgo
+		cgoAllowedSet.Unlock()
+	})
+	NoteCgoAllowed("example.com/cgo-probe")
+	policy := marshalLinkPolicy(t, testConfigFile(), []string{"example.com/m"})
+	objdir := t.TempDir()
+	got, err := AppendLinkCapFlag(nil, objdir, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(got) != 1 {
 		t.Fatalf("AppendLinkCapFlag = %q", got)
 	}
@@ -206,12 +290,15 @@ func TestSnapshotRecordsCgoAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !bytes.Equal(data, policy) {
+		t.Errorf("policy file = %q, want %q", data, policy)
+	}
 	var back LinkPolicy
 	if err := json.Unmarshal(data, &back); err != nil {
 		t.Fatal(err)
 	}
-	if !slices.Contains(back.CgoAllowed, path) {
-		t.Errorf("CgoAllowed = %q, missing %q", back.CgoAllowed, path)
+	if !slices.Contains(back.CgoAllowed, "example.com/cgo-probe") {
+		t.Errorf("CgoAllowed = %q, missing %q", back.CgoAllowed, "example.com/cgo-probe")
 	}
 }
 
@@ -307,31 +394,24 @@ func TestPolicyForLinkSharedPluginInternal(t *testing.T) {
 }
 
 func TestLinkPolicyPlainGoUnchanged(t *testing.T) {
-	old := cfg.Logos
-	cfg.Logos = false
-	t.Cleanup(func() { cfg.Logos = old })
-	linkPolicySnapshot.Lock()
-	savedSet, savedData := linkPolicySnapshot.set, linkPolicySnapshot.data
-	linkPolicySnapshot.Unlock()
-	t.Cleanup(func() {
-		linkPolicySnapshot.Lock()
-		linkPolicySnapshot.set, linkPolicySnapshot.data = savedSet, savedData
-		linkPolicySnapshot.Unlock()
-	})
-	SnapshotLinkPolicy(testConfigFile(), []string{"example.com/m"}, nil)
+	// Plain Go actions carry a nil policy because the work snapshot
+	// returns before producing bytes in plain mode.
 	var h bytes.Buffer
-	if err := HashLinkPolicy(&h); err != nil {
+	if err := HashLinkPolicy(&h, nil); err != nil {
 		t.Fatal(err)
 	}
 	if h.Len() != 0 {
-		t.Errorf("HashLinkPolicy outside logos mode wrote %q, want nothing", h.String())
+		t.Errorf("HashLinkPolicy wrote %q, want nothing", h.String())
 	}
 	objdir := t.TempDir()
-	got := AppendLinkCapFlag([]string{"-s"}, objdir)
+	got, err := AppendLinkCapFlag([]string{"-s"}, objdir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !slices.Equal(got, []string{"-s"}) {
-		t.Errorf("AppendLinkCapFlag outside logos mode = %q, want unchanged", got)
+		t.Errorf("AppendLinkCapFlag = %q, want [-s]", got)
 	}
 	if entries, err := os.ReadDir(objdir); err != nil || len(entries) != 0 {
-		t.Errorf("AppendLinkCapFlag outside logos mode wrote %d files, want none (err=%v)", len(entries), err)
+		t.Errorf("AppendLinkCapFlag wrote %d files, want none (err=%v)", len(entries), err)
 	}
 }
