@@ -104,6 +104,7 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	// (not necessarily the directory containing the workfile).
 	lookDir := func(dir string) {
 		absDir, dir := pathRel(workDir, dir)
+		dir = logosUseCanonical(workDir, absDir, dir)
 
 		file := filepath.Join(absDir, "go.mod")
 		fi, err := fsys.Stat(file)

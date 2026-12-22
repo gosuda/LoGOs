@@ -85,3 +85,26 @@ func logosRecordModulePath(use *modfile.Use, mf *modfile.File) {
 		use.ModulePath = mf.Module.Mod.Path
 	}
 }
+
+func logosUseCanonical(workDir, absDir, canonical string) string {
+	if !cfg.Logos || filepath.Separator == '\\' || filepath.IsAbs(canonical) {
+		return canonical
+	}
+	resolvedAbsDir, err := filepath.EvalSymlinks(absDir)
+	if err != nil {
+		return canonical
+	}
+	resolved, _ := settings.WorkspaceMemberRoot(workDir, canonical)
+	if resolvedCanonical, err := filepath.EvalSymlinks(resolved); err == nil && resolvedCanonical == resolvedAbsDir {
+		return canonical
+	}
+	resolvedWorkDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		return canonical
+	}
+	rel, err := filepath.Rel(resolvedWorkDir, resolvedAbsDir)
+	if err != nil {
+		return canonical
+	}
+	return filepath.ToSlash(rel)
+}

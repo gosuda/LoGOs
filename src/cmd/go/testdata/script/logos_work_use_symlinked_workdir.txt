@@ -1,0 +1,37 @@
+[!symlink] skip 'requires symlinks'
+[GOOS:windows] skip 'Windows resolves .. before following directory symlinks'
+
+env GOPROXY=off
+mkdir real/sub
+symlink link -> real/sub
+cp sub.work real/sub/go.work
+cd link
+logos work use ../mod
+grep '\.\./mod$' go.work
+! grep 'real/mod' go.work
+logos list ../mod
+stdout '^example\.com/member$'
+logos list -f '{{.Dir}}' ../mod
+stdout 'real/mod$'
+logos list ../mod/...
+stdout '^example\.com/member$'
+
+-- sub.work --
+go 1.23
+
+-- mod/go.mod --
+module example.com/sibling
+
+go 1.23
+-- mod/member.go --
+package member
+
+const Value = "lexical"
+-- real/mod/go.mod --
+module example.com/member
+
+go 1.23
+-- real/mod/member.go --
+package member
+
+const Value = "physical"
