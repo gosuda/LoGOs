@@ -16,4 +16,11 @@ py $v/tagged-method-facts/check_ci.py --repo "$PWD" --evidence $e/tagged-method 
 py $v/field-offset-lint/field_offset_ci.py --repo "$PWD" --evidence $e/field-offset || fail=1
 py $v/simd-transitive-imports/simd_imports_ci.py --repo "$PWD" --evidence $e/simd-imports || fail=1
 py $v/zero-array-reference-free/zero_array_ci.py --repo "$PWD" --evidence $e/zero-array || fail=1
+(
+  repo_root="$PWD"
+  cd "$v/release-acceptance"
+  export UPROOT1274="$RUNNER_TEMP/go1.27.5-ci" GOROOT="$repo_root"
+  unset TESTED_REVISION
+  py -B -m unittest test_sdk_archive.SDKArchiveTests
+) || fail=1
 exit $fail
