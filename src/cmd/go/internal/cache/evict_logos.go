@@ -317,6 +317,65 @@ func refreshOutputTime(path string, now time.Time) (missing bool, err error) {
 	return false, nil
 }
 
+// refreshCachedOutput refreshes a verified output and its executable directory.
+// A missing path requests a rewrite. An empty output has no bytes left to
+// write, so its caller must propagate the miss instead of publishing the ID.
+func (c *DiskCache) refreshCachedOutput(name, executableName string, out OutputID) (bool, error) {
+	now := c.now()
+	missing, err := refreshOutputTime(name, now)
+	if err != nil || executableName == "" {
+		return !missing && err == nil, err
+	}
+	dir := c.fileName(out, "d")
+	if !missing {
+		missing, err = refreshOutputTime(dir, now)
+		if err != nil || !missing {
+			return err == nil, err
+		}
+	}
+	// The enclosing directory may have vanished along with its child.
+	if err := os.Mkdir(dir, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
+		return false, err
+	}
+	return false, nil
+}
+
+func (c *DiskCache) refreshEmptyOutput(name, executableName string, out OutputID) error {
+	present, err := c.refreshCachedOutput(name, executableName, out)
+	if err == nil && !present {
+		return os.ErrNotExist
+	}
+	return err
+}
+
+// openMarkerDir skips links and non-directories. Compare the opened directory
+// with the one we inspected before using its handle for child operations.
+func openMarkerDir(parent *os.Root, name string) (*os.Root, error) {
+	info, err := parent.Lstat(name)
+	if err != nil || !info.IsDir() {
+		return nil, err
+	}
+	child, err := parent.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := child.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		child.Close()
+		return nil, err
+	}
+	return child, nil
+}
+
+func reuseMarkerID(shard, name string) (OutputID, bool) {
+	var out OutputID
+	if len(name) != hexSize || !strings.HasPrefix(name, shard) || !isLowerHexString(name) {
+		return out, false
+	}
+	_, err := hex.Decode(out[:], []byte(name))
+	return out, err == nil
+}
+
 func isLowerHexString(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -327,103 +386,89 @@ func isLowerHexString(s string) bool {
 	return true
 }
 
-// CleanReuseMarkers removes recognized build-cache reuse marker files
-// (dir/reuse/<2-hex>/<64-hex>) and empties their shard/root directories with
-// non-recursive removals, leaving unrelated files untouched. It invokes remove
-// for each target file or directory path so callers can honor -n and -x.
-func CleanReuseMarkers(dir string, remove func(path string) error) error {
-	reuseRoot := filepath.Join(dir, evictReuseDirName)
-	topEntries, err := os.ReadDir(reuseRoot)
+// CleanReuseMarkers removes canonical marker files and empty directories.
+// report receives each planned removal in order, including during a dry run.
+// Keep the removal itself relative to an open directory, even after reporting.
+func CleanReuseMarkers(dir string, dryRun bool, report func(path string, isDir bool)) error {
+	cache, err := os.OpenRoot(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+		return err
+	}
+	defer cache.Close()
+	root, err := openMarkerDir(cache, evictReuseDirName)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil || root == nil {
+		return err
+	}
+	shards, err := fs.ReadDir(root.FS(), ".")
+	if err != nil {
+		root.Close()
 		return err
 	}
 	var firstErr error
-	record := func(e error) {
-		if e != nil && !errors.Is(e, os.ErrNotExist) && firstErr == nil {
-			firstErr = e
+	record := func(err error) {
+		if err != nil && !errors.Is(err, fs.ErrNotExist) && firstErr == nil {
+			firstErr = err
 		}
 	}
-	removeDirIfEmpty := func(path string) {
-		if err := remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			if rem, rerr := os.ReadDir(path); rerr != nil || len(rem) == 0 {
-				record(err)
+	remove := func(parent *os.Root, name string, isDir bool) bool {
+		if report != nil {
+			report(filepath.Join(parent.Name(), name), isDir)
+		}
+		if dryRun {
+			return true
+		}
+		// Do not remove a replacement link or a different kind of entry.
+		info, err := parent.Lstat(name)
+		if err == nil {
+			if (isDir && !info.IsDir()) || (!isDir && !info.Mode().IsRegular()) {
+				return false
+			}
+			err = parent.Remove(name)
+			if isDir && errors.Is(err, fs.ErrExist) {
+				return false
 			}
 		}
+		record(err)
+		return err == nil || errors.Is(err, fs.ErrNotExist)
 	}
-
-	keptTop := false
-	removedAnyShard := false
-	for _, sh := range topEntries {
-		if !isHexShardName(sh.Name()) {
-			keptTop = true
+	empty := true
+	for _, sh := range shards {
+		if !isHexShardName(sh.Name()) || !sh.IsDir() {
+			empty = false
 			continue
 		}
-		subdir := filepath.Join(reuseRoot, sh.Name())
-		info, err := os.Lstat(subdir)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				keptTop = true
-				record(err)
-			}
+		shard, err := openMarkerDir(root, sh.Name())
+		if err != nil || shard == nil {
+			record(err)
+			empty = false
 			continue
 		}
-		if !info.IsDir() || info.Mode()&fs.ModeSymlink != 0 {
-			keptTop = true
-			continue
-		}
-		entries, err := os.ReadDir(subdir)
-		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
-				keptTop = true
-				record(err)
-			}
-			continue
-		}
-		removedAny := false
-		keptOther := false
+		entries, err := fs.ReadDir(shard.FS(), ".")
+		record(err)
+		shardEmpty := err == nil
 		for _, de := range entries {
-			name := de.Name()
-			if len(name) != hexSize || !isLowerHexString(name) {
-				keptOther = true
+			if _, ok := reuseMarkerID(sh.Name(), de.Name()); !ok || !de.Type().IsRegular() {
+				shardEmpty = false
 				continue
 			}
-			var out OutputID
-			if _, err := hex.Decode(out[:], []byte(name)); err != nil || !idMatchesShard(out[0], sh.Name()) {
-				keptOther = true
-				continue
-			}
-			full := filepath.Join(subdir, name)
-			fi, err := os.Lstat(full)
-			if err != nil {
-				if !errors.Is(err, os.ErrNotExist) {
-					keptOther = true
-					record(err)
-				}
-				continue
-			}
-			if !fi.Mode().IsRegular() {
-				keptOther = true
-				continue
-			}
-			if err := remove(full); err != nil {
-				keptOther = true
-				record(err)
-			} else {
-				removedAny = true
+			if !remove(shard, de.Name(), false) {
+				shardEmpty = false
 			}
 		}
-		if removedAny && !keptOther {
-			removeDirIfEmpty(subdir)
-			removedAnyShard = true
-		} else {
-			keptTop = true
+		shard.Close()
+		if !shardEmpty || !remove(root, sh.Name(), true) {
+			empty = false
 		}
 	}
-	if removedAnyShard && !keptTop {
-		removeDirIfEmpty(reuseRoot)
+	root.Close()
+	if empty {
+		remove(cache, evictReuseDirName, true)
 	}
 	return firstErr
 }
@@ -474,7 +519,29 @@ func (c *DiskCache) hasReuseMarker(out OutputID) bool {
 }
 
 func (c *DiskCache) removeReuseMarker(out OutputID) {
-	_ = os.Remove(c.reuseMarkerPath(out))
+	defer c.forgetReuseMarker(out)
+	cache, err := os.OpenRoot(c.dir)
+	if err != nil {
+		return
+	}
+	defer cache.Close()
+	root, err := openMarkerDir(cache, evictReuseDirName)
+	if err != nil || root == nil {
+		return
+	}
+	defer root.Close()
+	name := hex.EncodeToString(out[:])
+	shard, err := openMarkerDir(root, name[:2])
+	if err != nil || shard == nil {
+		return
+	}
+	defer shard.Close()
+	if info, err := shard.Lstat(name); err == nil && info.Mode().IsRegular() {
+		_ = shard.Remove(name)
+	}
+}
+
+func (c *DiskCache) forgetReuseMarker(out OutputID) {
 	c.evict.reusedMu.Lock()
 	delete(c.evict.reusedSeen, out)
 	c.evict.reusedMu.Unlock()
@@ -1237,8 +1304,35 @@ func parseLeaseFileName(name string) (time.Time, bool) {
 }
 
 func (c *DiskCache) pruneStaleReuseMarkers(present map[OutputID]*evictOutputEntry, mixedCutoff, leaseCutoff time.Time, hasLease bool) int {
-	reuseRoot := filepath.Join(c.dir, evictReuseDirName)
-	shards, err := os.ReadDir(reuseRoot)
+	if hasLease && leaseCutoff.Before(mixedCutoff) {
+		mixedCutoff = leaseCutoff
+	}
+	return c.pruneReuseMarkers(mixedCutoff, func(out OutputID) bool {
+		_, exists := present[out]
+		return !exists
+	})
+}
+
+// Trim also prunes orphan markers when budget eviction is disabled.
+func (c *DiskCache) pruneOrphanReuseMarkers(cutoff time.Time) {
+	c.pruneReuseMarkers(cutoff, func(out OutputID) bool {
+		_, err := os.Lstat(c.fileName(out, "d"))
+		return errors.Is(err, fs.ErrNotExist)
+	})
+}
+
+func (c *DiskCache) pruneReuseMarkers(cutoff time.Time, orphan func(OutputID) bool) int {
+	cache, err := os.OpenRoot(c.dir)
+	if err != nil {
+		return 0
+	}
+	defer cache.Close()
+	root, err := openMarkerDir(cache, evictReuseDirName)
+	if err != nil || root == nil {
+		return 0
+	}
+	defer root.Close()
+	shards, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return 0
 	}
@@ -1247,85 +1341,32 @@ func (c *DiskCache) pruneStaleReuseMarkers(present map[OutputID]*evictOutputEntr
 		if !isHexShardName(sh.Name()) || !sh.IsDir() {
 			continue
 		}
-		subdir := filepath.Join(reuseRoot, sh.Name())
-		entries, err := os.ReadDir(subdir)
+		shard, err := openMarkerDir(root, sh.Name())
+		if err != nil || shard == nil {
+			continue
+		}
+		entries, err := fs.ReadDir(shard.FS(), ".")
 		if err != nil {
+			shard.Close()
 			continue
 		}
 		for _, de := range entries {
-			name := de.Name()
-			if len(name) != hexSize {
+			out, ok := reuseMarkerID(sh.Name(), de.Name())
+			if !ok || !orphan(out) {
 				continue
 			}
-			var out OutputID
-			if _, err := hex.Decode(out[:], []byte(name)); err != nil {
-				continue
-			}
-			if _, exists := present[out]; exists {
-				continue
-			}
-			full := filepath.Join(subdir, name)
-			info, err := os.Lstat(full)
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			mt := info.ModTime()
-			if !mt.Before(mixedCutoff) || (hasLease && !mt.Before(leaseCutoff)) {
-				continue
-			}
-			if os.Remove(full) == nil {
-				removed++
-				c.evict.reusedMu.Lock()
-				delete(c.evict.reusedSeen, out)
-				c.evict.reusedMu.Unlock()
-			}
-		}
-	}
-	return removed
-}
-
-// pruneOrphanReuseMarkers cleans reuse markers whose corresponding output file
-// no longer exists and whose marker mtime is older than cutoff. Called during
-// age-based Trim even when budget eviction is disabled.
-func (c *DiskCache) pruneOrphanReuseMarkers(cutoff time.Time) {
-	reuseRoot := filepath.Join(c.dir, evictReuseDirName)
-	shards, err := os.ReadDir(reuseRoot)
-	if err != nil {
-		return
-	}
-	for _, sh := range shards {
-		if !isHexShardName(sh.Name()) || !sh.IsDir() {
-			continue
-		}
-		subdir := filepath.Join(reuseRoot, sh.Name())
-		entries, err := os.ReadDir(subdir)
-		if err != nil {
-			continue
-		}
-		for _, de := range entries {
-			name := de.Name()
-			if len(name) != hexSize {
-				continue
-			}
-			var out OutputID
-			if _, err := hex.Decode(out[:], []byte(name)); err != nil {
-				continue
-			}
-			if _, err := os.Lstat(c.fileName(out, "d")); err == nil || !errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			full := filepath.Join(subdir, name)
-			info, err := os.Lstat(full)
+			info, err := shard.Lstat(de.Name())
 			if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
 				continue
 			}
-			if os.Remove(full) == nil {
-				c.evict.reusedMu.Lock()
-				delete(c.evict.reusedSeen, out)
-				c.evict.reusedMu.Unlock()
+			if shard.Remove(de.Name()) == nil {
+				removed++
+				c.forgetReuseMarker(out)
 			}
 		}
+		shard.Close()
 	}
+	return removed
 }
 
 func parseEvictState(data []byte) evictPersistedState {

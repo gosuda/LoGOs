@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"internal/testenv"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -28,20 +29,18 @@ func setEntryTimes(t *testing.T, c *DiskCache, id ActionID, out OutputID, when t
 }
 
 // requireEvictLockSupport skips tests that require working cross-process
-// exclusive file locks on targets where evict_lock_other_logos.go returns
+// shared and exclusive file locks on targets where evict_lock_other_logos.go returns
 // errors.ErrUnsupported (such as AIX, Solaris, and Plan 9).
 func requireEvictLockSupport(t *testing.T, dir string) {
 	t.Helper()
-	lockPath := filepath.Join(dir, evictLockFileName)
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o666)
+	// Probe the same filesystem without creating the production lock file.
+	f, err := os.CreateTemp(dir, "evict-lock-probe-")
 	if err != nil {
-		t.Fatalf("open lock file: %v", err)
+		t.Fatalf("open lock probe: %v", err)
 	}
+	defer os.Remove(f.Name())
+	defer f.Close()
 	locked, lockErr := tryLockFileExclusive(f)
-	if locked {
-		_ = unlockFile(f)
-	}
-	_ = f.Close()
 	if errors.Is(lockErr, errors.ErrUnsupported) {
 		t.Skipf("skipping: exclusive eviction locks are unsupported (%v)", lockErr)
 	}
@@ -50,6 +49,17 @@ func requireEvictLockSupport(t *testing.T, dir string) {
 	}
 	if !locked {
 		t.Fatalf("probe exclusive lock unexpectedly busy")
+	}
+	if err := unlockFile(f); err != nil {
+		t.Fatalf("unlock probe: %v", err)
+	}
+	if err := lockFileShared(f); errors.Is(err, errors.ErrUnsupported) {
+		t.Skipf("skipping: shared eviction locks are unsupported (%v)", err)
+	} else if err != nil {
+		t.Fatalf("probe shared lock: %v", err)
+	}
+	if err := unlockFile(f); err != nil {
+		t.Fatalf("unlock shared probe: %v", err)
 	}
 }
 
@@ -755,7 +765,14 @@ func TestEvictDisabledDoesNotLeakReuseMarkersAndTrimPrunesOrphans(t *testing.T) 
 	if err := os.Chtimes(marker, old, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Trim(); err != nil {
+	if err := c.Trim(); errors.Is(err, errors.ErrUnsupported) {
+		// The trim.txt lock is independent of the eviction lock. Trim must
+		// stop before deleting anything if this lock is unavailable.
+		if _, err := os.Lstat(marker); err != nil {
+			t.Fatalf("marker lost after unsupported Trim: %v", err)
+		}
+		return
+	} else if err != nil {
 		t.Fatalf("Trim: %v", err)
 	}
 	if _, err := os.Lstat(marker); !os.IsNotExist(err) {
@@ -830,51 +847,33 @@ func TestEvictLockUnsupportedAndOpenErrorBlockDeletion(t *testing.T) {
 	setEntryTimes(t, c, id, out, old)
 
 	orig := tryLockExclusive
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, fs.ErrPermission // non-ErrUnsupported lock failure
-	}
 	defer func() { tryLockExclusive = orig }()
-
 	policy := EvictPolicy{
 		SoftBudgetBytes:   1024,
-		OneUseGrace:       1 * time.Hour,
-		MixedVersionGrace: 1 * time.Hour,
+		OneUseGrace:       time.Hour,
+		MixedVersionGrace: time.Hour,
 	}
-	res, err := c.Evict(policy)
-	if err == nil || res.SkippedReason != "lock-error" {
-		t.Fatalf("expected lock-error, got res=%+v err=%v", res, err)
+	for _, tc := range []struct {
+		cause  error
+		reason string
+	}{
+		{fs.ErrPermission, "lock-error"},
+		{os.ErrInvalid, "lock-error"},
+		{errors.ErrUnsupported, "lock-unsupported"},
+	} {
+		tryLockExclusive = func(*os.File) (bool, error) {
+			return false, fmt.Errorf("lock: %w", tc.cause)
+		}
+		res, err := c.Evict(policy)
+		if !errors.Is(err, tc.cause) || res.SkippedReason != tc.reason || res.Triggered {
+			t.Fatalf("Evict with %v = %+v, %v", tc.cause, res, err)
+		}
+		for _, path := range []string{c.fileName(id, "a"), c.fileName(out, "d")} {
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("entry lost after %v: %v", tc.cause, err)
+			}
+		}
 	}
-	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
-		t.Fatalf("output deleted despite lock-error: %v", err)
-	}
-
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, fmt.Errorf("wrap: %w", fs.ErrPermission)
-	}
-	_ = orig
-	// Also verify ErrUnsupported path.
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, os.ErrInvalid
-	}
-	_ = policy
-	// Direct ErrUnsupported check via errors.Is in evict_logos.go is exercised by replacing with a sentinel.
-	tryLockExclusive = func(*os.File) (bool, error) {
-		return false, testErrUnsupported{}
-	}
-	res2, err2 := c.Evict(policy)
-	if err2 == nil || res2.SkippedReason != "lock-unsupported" {
-		t.Fatalf("expected lock-unsupported, got res=%+v err=%v", res2, err2)
-	}
-	if _, err := os.Stat(c.fileName(out, "d")); err != nil {
-		t.Fatalf("output deleted despite lock-unsupported: %v", err)
-	}
-}
-
-type testErrUnsupported struct{}
-
-func (testErrUnsupported) Error() string { return "unsupported" }
-func (testErrUnsupported) Is(target error) bool {
-	return target == errors.ErrUnsupported
 }
 
 func TestEvictCopyFileReuseRefreshesMtimeAndPreventsDeletion(t *testing.T) {
@@ -1073,6 +1072,44 @@ func TestEvictCopyFileReusePermissionDeniedChtimes(t *testing.T) {
 	}
 }
 
+func TestCleanReuseMarkersConcurrentShardWrite(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, evictReuseDirName)
+	shard := filepath.Join(root, "02")
+	original := filepath.Join(shard, fmt.Sprintf("%x", OutputID{2}))
+	fresh := filepath.Join(shard, fmt.Sprintf("%x", OutputID{2, 1}))
+	if err := os.MkdirAll(shard, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(original, []byte("old"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		if !isDir {
+			return
+		}
+		switch path {
+		case shard:
+			// Repopulate the shard after enumeration, just before removal.
+			if err := os.WriteFile(fresh, []byte("new"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		case root:
+			t.Errorf("reported removal of %s despite a nonempty shard", root)
+		}
+	})
+	if err != nil {
+		t.Errorf("CleanReuseMarkers with concurrent shard write: %v", err)
+	}
+	if _, err := os.Lstat(original); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("original marker not removed: %v", err)
+	}
+	if got, err := os.ReadFile(fresh); err != nil || string(got) != "new" {
+		t.Errorf("new marker = %q, %v; want %q, nil", got, err, "new")
+	}
+}
+
 func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	dir := t.TempDir()
 	reuseDir := filepath.Join(dir, evictReuseDirName)
@@ -1100,9 +1137,8 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 
 	// Dry-run (-n) reports only recognized markers and empty marker dirs.
 	var dry []string
-	if err := CleanReuseMarkers(dir, func(path string) error {
+	if err := CleanReuseMarkers(dir, true, func(path string, isDir bool) {
 		dry = append(dry, path)
-		return nil
 	}); err != nil {
 		t.Fatalf("CleanReuseMarkers dry-run: %v", err)
 	}
@@ -1112,7 +1148,7 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	}
 
 	// Real run removes only valid markers and emptied shard 02.
-	if err := CleanReuseMarkers(dir, os.Remove); err != nil {
+	if err := CleanReuseMarkers(dir, false, nil); err != nil {
 		t.Fatalf("CleanReuseMarkers: %v", err)
 	}
 	for _, removed := range wantDry {
@@ -1135,7 +1171,7 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	if err := os.WriteFile(onlyMarker, nil, 0o666); err != nil {
 		t.Fatal(err)
 	}
-	if err := CleanReuseMarkers(onlyDir, os.Remove); err != nil {
+	if err := CleanReuseMarkers(onlyDir, false, nil); err != nil {
 		t.Fatalf("CleanReuseMarkers only-markers: %v", err)
 	}
 	if _, err := os.Lstat(filepath.Join(onlyDir, evictReuseDirName)); !os.IsNotExist(err) {
@@ -1143,69 +1179,310 @@ func TestCleanReuseMarkersPreservesUnrelatedFiles(t *testing.T) {
 	}
 }
 
-func TestEvictGetCoordinatesWithExclusiveLock(t *testing.T) {
+// The clock hook runs after the existing payload or action has been read,
+// but before its timestamp is refreshed. The two DiskCache values share only
+// the on-disk lock, not putRW. No goroutine or sleep is needed.
+func TestEvictFirstSweepCoordinatesWithCacheIO(t *testing.T) {
+	for _, op := range []string{"put", "optional", "get"} {
+		t.Run(op, func(t *testing.T) {
+			dir := t.TempDir()
+			requireEvictLockSupport(t, dir)
+			actor, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sweeper, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1_700_000_000, 0)
+			old := now.Add(-48 * time.Hour)
+			actor.now = func() time.Time { return old }
+			sweeper.now = func() time.Time { return now }
+			payload := bytes.Repeat([]byte("g"), 8192)
+			seedID := ActionID(dummyID(210))
+			out, _, err := actor.Put(seedID, bytes.NewReader(payload))
+			if err != nil {
+				t.Fatal(err)
+			}
+			setEntryTimes(t, actor, seedID, out, old)
+			// Only the isolated fixture is quiescent here. Restore the initial
+			// no-lock-file state; production must never remove a live lock file.
+			lockPath := filepath.Join(dir, evictLockFileName)
+			if err := os.Remove(lockPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(lockPath); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("expected absent lock before I/O: %v", err)
+			}
+			policy := EvictPolicy{
+				SoftBudgetBytes:   1024,
+				OneUseGrace:       time.Hour,
+				MixedVersionGrace: time.Hour,
+			}
+			// Keep actor eviction disabled throughout. Only the sweep explicitly
+			// requests eviction, after the actor enters the critical section.
+			swept := false
+			actor.now = func() time.Time {
+				if !swept {
+					swept = true
+					if actor.evict.putRW.TryLock() {
+						actor.evict.putRW.Unlock()
+						t.Fatal("local sweep lock was available during I/O")
+					}
+					res, err := sweeper.Evict(policy)
+					if err != nil || res.Triggered || res.SkippedReason != "lock-busy" {
+						t.Fatalf("first sweep during %s = %+v, %v; want lock-busy", op, res, err)
+					}
+				}
+				return now
+			}
+			id := seedID
+			if op != "get" {
+				id = ActionID(dummyID(211))
+				put := actor.Put
+				if op == "optional" {
+					actor.freeSpace.availableFn = func(string) (uint64, bool) { return 1 << 40, true }
+					put = actor.PutOptional
+				}
+				got, _, err := put(id, bytes.NewReader(payload))
+				if err != nil || got != out {
+					t.Fatalf("Put = %x, %v; want %x", got, err, out)
+				}
+				if !swept {
+					t.Fatal("sweep hook did not run during Put")
+				}
+				info, err := os.Stat(actor.fileName(out, "d"))
+				if err != nil || !info.ModTime().Equal(now) {
+					t.Fatalf("payload timestamp before Get: %v, %v", info, err)
+				}
+			}
+			ent, err := actor.Get(id)
+			if err != nil || ent.OutputID != out {
+				t.Fatalf("Get = %+v, %v; want output %x", ent, err, out)
+			}
+			if !swept {
+				t.Fatal("sweep hook did not run")
+			}
+			got, err := os.ReadFile(actor.fileName(out, "d"))
+			if err != nil || !bytes.Equal(got, payload) {
+				t.Fatalf("payload after I/O = %d bytes, %v", len(got), err)
+			}
+			for _, path := range []string{actor.fileName(id, "a"), actor.fileName(out, "d")} {
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !info.ModTime().Equal(now) {
+					t.Fatalf("%s mtime = %v, want %v", path, info.ModTime(), now)
+				}
+			}
+			// Positive control: once I/O returns, the same cache can sweep.
+			sweeper.now = func() time.Time { return now.Add(48 * time.Hour) }
+			res, err := sweeper.Evict(policy)
+			if err != nil || !res.Triggered || res.ReclaimedOutputs != 1 {
+				t.Fatalf("sweep after %s = %+v, %v; want one reclaimed output", op, res, err)
+			}
+			if _, err := actor.Get(id); err == nil {
+				t.Fatal("Get succeeded after eviction")
+			}
+		})
+	}
+}
+
+func TestReuseCleanupSkipsSymlinkRoot(t *testing.T) {
+	testenv.MustHaveSymlink(t)
 	dir := t.TempDir()
-	requireEvictLockSupport(t, dir)
 	c, err := Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base := time.Unix(1_700_000_000, 0)
-	c.now = func() time.Time { return base }
+	other := t.TempDir()
+	var out OutputID
+	out[0] = 0x02
+	marker := filepath.Join(other, "02", fmt.Sprintf("%x", out))
+	if err := os.Mkdir(filepath.Dir(marker), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	want := []byte("preserve")
+	if err := os.WriteFile(marker, want, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Unix(1_700_000_000, 0)
+	if err := os.Chtimes(marker, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(dir, evictReuseDirName)); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := old.Add(time.Hour)
+	if err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		t.Fatalf("unexpected cleanup target: %s", path)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c.pruneOrphanReuseMarkers(cutoff)
+	if n := c.pruneStaleReuseMarkers(nil, cutoff, time.Time{}, false); n != 0 {
+		t.Fatalf("pruned %d markers through an unrecognized root", n)
+	}
+	c.removeReuseMarker(out)
+	got, err := os.ReadFile(marker)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("marker changed: %q, %v", got, err)
+	}
+}
 
-	id := ActionID(dummyID(210))
-	out, _, err := c.Put(id, bytes.NewReader(bytes.Repeat([]byte("g"), 4096)))
+func TestReusePruneRequiresCanonicalMarker(t *testing.T) {
+	for _, mode := range []string{"orphan", "stale"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := OutputID{0x02, 0xab}
+			valid := c.reuseMarkerPath(out)
+			wrong := filepath.Join(c.dir, evictReuseDirName, "03", filepath.Base(valid))
+			upper := filepath.Join(filepath.Dir(valid), strings.ToUpper(filepath.Base(valid)))
+			old := time.Unix(1_700_000_000, 0)
+			for _, path := range []string{valid, wrong, upper} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, nil, 0o666); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chtimes(path, old, old); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// On case-insensitive filesystems the uppercase name aliases valid.
+			entries, err := os.ReadDir(filepath.Dir(valid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cutoff := old.Add(time.Hour)
+			if mode == "orphan" {
+				c.pruneOrphanReuseMarkers(cutoff)
+			} else if n := c.pruneStaleReuseMarkers(nil, cutoff, time.Time{}, false); n != 1 {
+				t.Errorf("removed %d markers, want one", n)
+			}
+			if _, err := os.Lstat(valid); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("canonical marker still present: %v", err)
+			}
+			if _, err := os.Lstat(wrong); err != nil {
+				t.Errorf("misplaced marker lost: %v", err)
+			}
+			if len(entries) == 2 {
+				if _, err := os.Lstat(upper); err != nil {
+					t.Errorf("uppercase marker lost: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanReuseAlreadyEmpty(t *testing.T) {
+	for _, name := range []string{"root", "shard"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			root := filepath.Join(dir, evictReuseDirName)
+			path := root
+			if name == "shard" {
+				path = filepath.Join(root, "00")
+			}
+			if err := os.MkdirAll(path, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				if err := CleanReuseMarkers(dir, false, nil); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(root); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("expected empty root removed: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestEvictRewriteMissingExecutableDirectory(t *testing.T) {
+	c, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := base.Add(-48 * time.Hour)
-	setEntryTimes(t, c, id, out, old)
-
-	// Hold the exclusive eviction lock, start Get, delete both files under the
-	// lock, then release: Get must block until release and observe a miss.
-	c.evict.putRW.Lock()
-	done := make(chan error, 1)
-	go func() {
-		_, gerr := c.Get(id)
-		done <- gerr
-	}()
-	select {
-	case gerr := <-done:
-		c.evict.putRW.Unlock()
-		t.Fatalf("Get completed while exclusive eviction lock was held: err=%v", gerr)
-	case <-time.After(30 * time.Millisecond):
-	}
-	if err := os.Remove(c.fileName(id, "a")); err != nil {
-		c.evict.putRW.Unlock()
-		t.Fatal(err)
-	}
-	if err := os.Remove(c.fileName(out, "d")); err != nil {
-		c.evict.putRW.Unlock()
-		t.Fatal(err)
-	}
-	c.evict.putRW.Unlock()
-
-	if gerr := <-done; gerr == nil {
-		t.Fatalf("expected Get to miss after coordinated eviction deleted the entry")
-	}
-
-	// A successful Get refreshes both action and payload mtimes before returning.
-	id2 := ActionID(dummyID(211))
-	out2, _, err := c.Put(id2, bytes.NewReader(bytes.Repeat([]byte("h"), 4096)))
+	data := []byte("tool")
+	out, _, err := c.PutExecutable(ActionID(dummyID(220)), "tool", bytes.NewReader(data))
 	if err != nil {
 		t.Fatal(err)
 	}
-	setEntryTimes(t, c, id2, out2, old)
-	if _, err := c.Get(id2); err != nil {
-		t.Fatalf("Get(id2): %v", err)
+	dir := c.fileName(out, "d")
+	path := filepath.Join(dir, "tool")
+	orig := chtimesFunc
+	defer func() { chtimesFunc = orig }()
+	removed := false
+	chtimesFunc = func(name string, atime, mtime time.Time) error {
+		if name == path && !removed {
+			removed = true
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return orig(name, atime, mtime)
 	}
-	for _, p := range []string{c.fileName(id2, "a"), c.fileName(out2, "d")} {
-		fi, err := os.Stat(p)
-		if err != nil {
+	id := ActionID(dummyID(221))
+	if _, _, err := c.PutExecutable(id, "tool", bytes.NewReader(data)); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if !removed || err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("removed=%v, payload=%q, err=%v", removed, got, err)
+	}
+	if ent, err := c.Get(id); err != nil || ent.OutputID != out {
+		t.Fatalf("Get = %+v, %v", ent, err)
+	}
+}
+
+func TestCleanReuseMarkerDirectoryReplacement(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	if runtime.GOOS == "js" || runtime.GOOS == "windows" {
+		t.Skip("requires renaming an open directory with a stable directory handle")
+	}
+	dir, other := t.TempDir(), t.TempDir()
+	root := filepath.Join(dir, evictReuseDirName)
+	name := fmt.Sprintf("%x", OutputID{2})
+	for _, base := range []string{root, other} {
+		shard := filepath.Join(base, "02")
+		if err := os.MkdirAll(shard, 0o777); err != nil {
 			t.Fatal(err)
 		}
-		if !fi.ModTime().Equal(base) {
-			t.Fatalf("%s mtime = %v, want %v after Get", p, fi.ModTime(), base)
+		if err := os.WriteFile(filepath.Join(shard, name), []byte("keep"), 0o666); err != nil {
+			t.Fatal(err)
 		}
+	}
+	moved := filepath.Join(dir, "moved")
+	err := CleanReuseMarkers(dir, false, func(path string, isDir bool) {
+		if !isDir {
+			if err := os.Rename(root, moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(other, root); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(moved, "02", name)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("original marker not removed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(other, "02", name)); err != nil || string(got) != "keep" {
+		t.Fatalf("replacement target = %q, %v", got, err)
+	}
+	if info, err := os.Lstat(root); err != nil || info.Mode()&fs.ModeSymlink == 0 {
+		t.Fatalf("replacement symlink missing: %v", err)
 	}
 }
