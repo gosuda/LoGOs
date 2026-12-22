@@ -1521,6 +1521,8 @@ The first failure in completion order MUST win. [T-206]
 
 `WaitContext(ctx)` MUST join every child and return what `Wait` would return; if `ctx` ends first it MUST stop waiting and return a distinct non-nil `*logos/rt.WaitAbandonedError` wrapping `ctx.Err()`, leaving the children running under the group context and the group joinable by a later `Wait`. [T-206]
 
+`WaitContext` MUST decide between abandonment and completion from the state it observes under the group lock: it returns the abandonment error only when a child is still running at that observation. [T-206]
+
 `WaitAbandoned(err)` MUST report whether `err` is the exact `*logos/rt.WaitAbandonedError` returned by this group's most recent abandoned wait. Starting either wait clears the marker; an observed completed join MUST remain untagged. [T-206]
 
 The context MUST be cancelled at join. [T-206]

@@ -157,13 +157,17 @@ func (g *Group) run(f func(context.Context) error) {
 
 func (g *Group) fail(err error) {
 	g.mu.Lock()
-	defer g.mu.Unlock()
-	if g.first == nil {
-		g.first = err
-		g.cancel()
-		logosCancelGroup(g.slot)
-		monitorCancelled(g)
+	if g.first != nil {
+		g.mu.Unlock()
+		return
 	}
+	g.first = err
+	g.mu.Unlock()
+
+	// The failing child stays live until cancellation returns.
+	g.cancel()
+	logosCancelGroup(g.slot)
+	monitorCancelled(g)
 }
 
 func (g *Group) childDone() {
@@ -183,8 +187,8 @@ func (g *Group) finishJoin() error {
 		<-g.parentDone
 	}
 	monitorJoined(g)
-	logosGroupRelease(g.slot)
 	g.cancel()
+	logosGroupRelease(g.slot)
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.first
@@ -221,26 +225,38 @@ func (g *Group) waitJoin(ctx context.Context) error {
 	g.abandoned = nil
 	g.waited = true
 	g.live--
-	var stop func() bool
+	var cause error
 	if ctx != nil {
-		stop = context.AfterFunc(ctx, func() {
+		g.mu.Unlock()
+		var cancellation error
+		stop := context.AfterFunc(ctx, func() {
+			err := ctx.Err()
 			g.mu.Lock()
-			defer g.mu.Unlock()
+			cancellation = err
 			g.cond.Broadcast()
+			g.mu.Unlock()
 		})
 		defer stop()
-	}
-	for g.live > 0 {
-		if ctx != nil && ctx.Err() != nil {
-			cause := ctx.Err()
-			g.live++
-			g.waited = false
-			err := &WaitAbandonedError{cause: cause}
-			g.abandoned = err
-			g.mu.Unlock()
-			return err
+		cause = ctx.Err()
+		g.mu.Lock()
+		for g.live > 0 && cause == nil && cancellation == nil {
+			g.cond.Wait()
 		}
-		g.cond.Wait()
+		if cause == nil {
+			cause = cancellation
+		}
+	} else {
+		for g.live > 0 {
+			g.cond.Wait()
+		}
+	}
+	if g.live > 0 {
+		g.live++
+		g.waited = false
+		err := &WaitAbandonedError{cause: cause}
+		g.abandoned = err
+		g.mu.Unlock()
+		return err
 	}
 	g.joined = true
 	g.mu.Unlock()
