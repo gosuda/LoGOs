@@ -122,6 +122,21 @@ func isValueSlice(t *types.Type) bool {
 	return t.Kind() == types.TSLICE && isReflectType(t.Elem(), "Value")
 }
 
+func isValueLookupExpr(t *types.Type) bool {
+	if t.Kind() != types.TFUNC || t.NumParams() != 2 || t.NumResults() != 1 || !isReflectType(t.Result(0).Type, "Value") {
+		return false
+	}
+	arg := t.Param(1).Type.Kind()
+	if arg != types.TINT && arg != types.TSTRING {
+		return false
+	}
+	recv := t.Param(0).Type
+	if recv.IsPtr() {
+		return recv.IsShape() || isReflectType(recv.Elem(), "Value")
+	}
+	return isReflectType(recv, "Value")
+}
+
 // isReflectInvoker reports whether a function of type t can be a
 // reflect.Value Call, Seq or Seq2 method value or method expression,
 // whose invocation runs a function held in a reflect.Value.
@@ -145,6 +160,18 @@ func isReflectInvoker(t *types.Type) bool {
 // their own; reflect's own invokers are attributed to their callers.
 func markFuncValueCall(n *ir.CallExpr) {
 	t := n.Fun.Type()
+	if isValueLookupExpr(t) {
+		fn := ir.StaticCalleeName(n.Fun)
+		if fn == nil {
+			ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+			return
+		}
+		switch types.ReflectSymName(fn.Sym()) {
+		case "(*Value).Method", "(*Value).MethodByName", "Value.Method", "Value.MethodByName":
+			ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+			return
+		}
+	}
 	if !isMethodsIterator(t) && (base.Ctxt.Pkgpath == "reflect" || ir.StaticCalleeName(n.Fun) != nil || !isReflectInvoker(t)) {
 		return
 	}
@@ -167,7 +194,10 @@ func unrelatedMethodsLookup(call *ir.CallExpr, name string) bool {
 			continue
 		}
 		if m.Sym.Name == name {
-			if name == "Methods" {
+			switch name {
+			case "Method", "MethodByName":
+				return !isMethodLookup(name, m.Type)
+			case "Methods":
 				return !callsMethodsIterator(m.Type)
 			}
 			return reflectValueMethod(m.Type, 0) != name
@@ -316,17 +346,10 @@ func classifyCallReceiver(expr ir.Node, at ir.Node, depth int) recvClass {
 			case "Value.Method":
 				return recvUntraceable
 			case "Value.MethodByName":
-				if len(e.Args) != 2 || !ir.IsConst(e.Args[1], constant.String) {
-					return recvUntraceable
+				if fixedMethodLookup(e) {
+					return recvLookup
 				}
-				name := constant.StringVal(e.Args[1].Val())
-				switch name {
-				case "Call", "Seq", "Seq2":
-					if !unrelatedMethodsLookup(e, name) {
-						return recvUntraceable
-					}
-				}
-				return recvLookup
+				return recvUntraceable
 			default:
 				if returnsFixedLookups(fn) {
 					return recvLookup
@@ -352,15 +375,19 @@ func returnsFixedLookups(fn *ir.Name) bool {
 		return false
 	}
 	found := false
-	unknown := ir.Any(f, func(n ir.Node) bool {
-		switch n.Op() {
-		case ir.ODEFER, ir.OTAILCALL:
-			return true
-		case ir.ORETURN:
-			found = true
-			return !fixedLookupReturn(f, n.(*ir.ReturnStmt).Results)
-		}
-		return false
+	// Receiver proofs must resolve temporaries in the helper, not its caller.
+	var unknown bool
+	ir.WithFunc(f, func() {
+		unknown = ir.Any(f, func(n ir.Node) bool {
+			switch n.Op() {
+			case ir.ODEFER, ir.OTAILCALL:
+				return true
+			case ir.ORETURN:
+				found = true
+				return !fixedLookupReturn(f, n.(*ir.ReturnStmt).Results)
+			}
+			return false
+		})
 	})
 	return found && !unknown
 }
@@ -402,9 +429,10 @@ func fixedMethodLookup(x ir.Node) bool {
 	if fn == nil || types.ReflectSymName(fn.Sym()) != "Value.MethodByName" {
 		return false
 	}
-	switch constant.StringVal(call.Args[1].Val()) {
-	case "Call", "Seq", "Seq2", "Methods":
-		return false
+	name := constant.StringVal(call.Args[1].Val())
+	switch name {
+	case "Call", "Seq", "Seq2", "Methods", "Method", "MethodByName":
+		return unrelatedMethodsLookup(call, name)
 	}
 	return true
 }
@@ -443,7 +471,7 @@ func classifyDynamicType(t *types.Type) recvClass {
 	switch {
 	case isMethodsIterator(t):
 		return recvIterator
-	case isReflectInvoker(t):
+	case isReflectInvoker(t), isValueLookupExpr(t):
 		return recvUntraceable
 	}
 	return recvNonIterator

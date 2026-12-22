@@ -91,6 +91,185 @@ func main() {
 	tests := []struct {
 		name, program string
 	}{
+		{"direct-type-method", `
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target)).MethodByName("Method")
+	out := v.Call([]reflect.Value{reflect.ValueOf(0)})
+	invokeMethod(out[0].Interface().(reflect.Method))
+	return 1
+}`},
+		{"helper-type-method", `
+//go:noinline
+func lookup(v reflect.Value) reflect.Value {
+	return v.MethodByName("Method")
+}
+
+func test() int {
+	v := lookup(reflect.ValueOf(reflect.TypeOf(target)))
+	out := v.Call([]reflect.Value{reflect.ValueOf(0)})
+	invokeMethod(out[0].Interface().(reflect.Method))
+	return 1
+}`},
+		{"direct-type-method-by-name", `
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target)).MethodByName("MethodByName")
+	out := v.Call([]reflect.Value{reflect.ValueOf("M")})
+	if !out[1].Bool() { panic("missing method") }
+	invokeMethod(out[0].Interface().(reflect.Method))
+	return 1
+}`},
+		{"helper-type-method-by-name", `
+//go:noinline
+func lookup(v reflect.Value) reflect.Value {
+	return v.MethodByName("MethodByName")
+}
+
+func test() int {
+	v := lookup(reflect.ValueOf(reflect.TypeOf(target)))
+	out := v.Call([]reflect.Value{reflect.ValueOf("M")})
+	if !out[1].Bool() { panic("missing method") }
+	invokeMethod(out[0].Interface().(reflect.Method))
+	return 1
+}`},
+		{"direct-value-method", `
+func test() int {
+	v := reflect.ValueOf(reflect.ValueOf(target)).MethodByName("Method")
+	out := v.Call([]reflect.Value{reflect.ValueOf(0)})
+	out[0].Interface().(reflect.Value).Interface().(func())()
+	return 1
+}`},
+		{"helper-value-method-by-name", `
+//go:noinline
+func lookup() reflect.Value {
+	return reflect.ValueOf(reflect.ValueOf(target)).MethodByName("MethodByName")
+}
+
+func test() int {
+	out := lookup().Call([]reflect.Value{reflect.ValueOf("M")})
+	out[0].Interface().(reflect.Value).Interface().(func())()
+	return 1
+}`},
+		{"saved-value-lookup-index", `
+var lookup = reflect.Value.Method
+
+func test() int {
+	lookup(reflect.ValueOf(target), 0).Interface().(func())()
+	return 1
+}`},
+		{"saved-value-lookup-name", `
+var lookup = reflect.Value.MethodByName
+
+func test() int {
+	lookup(reflect.ValueOf(target), "M").Interface().(func())()
+	return 1
+}`},
+		{"generic-pointer-lookup", `
+//go:noinline
+func invoke[P any](lookup func(P, int) reflect.Value, v P) {
+	lookup(v, 0).Interface().(func())()
+}
+
+func test() int {
+	v := reflect.ValueOf(target)
+	invoke((*reflect.Value).Method, &v)
+	return 1
+}`},
+		{"pointer-lookup-index", `
+var lookup = (*reflect.Value).Method
+
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup(&v, 0).Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-name", `
+var lookup = (*reflect.Value).MethodByName
+
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup(&v, "M").Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-reflected", `
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup := reflect.ValueOf((*reflect.Value).Method)
+	out := lookup.Call([]reflect.Value{reflect.ValueOf(&v), reflect.ValueOf(0)})
+	out[0].Interface().(reflect.Value).Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-bound-index", `
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup := (&v).Method
+	lookup(0).Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-bound-name", `
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup := (&v).MethodByName
+	lookup("M").Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-direct", `
+func test() int {
+	v := reflect.ValueOf(target)
+	(*reflect.Value).Method(&v, 0).Interface().(func())()
+	return 1
+}`},
+		{"pointer-lookup-interface-index", `
+type indexer interface { Method(int) reflect.Value }
+
+//go:noinline
+func invoke(x indexer) { x.Method(0).Interface().(func())() }
+
+func test() int {
+	v := reflect.ValueOf(target)
+	invoke(&v)
+	return 1
+}`},
+		{"pointer-lookup-interface-name", `
+type finder interface { MethodByName(string) reflect.Value }
+
+//go:noinline
+func invoke(x finder, name string) { x.MethodByName(name).Interface().(func())() }
+
+func test() int {
+	v := reflect.ValueOf(target)
+	invoke(&v, "M")
+	return 1
+}`},
+		{"typed-lookup-index", `
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup := reflect.ValueOf(&v).MethodByName("Method").Interface().(func(int) reflect.Value)
+	lookup(0).Interface().(func())()
+	return 1
+}`},
+		{"typed-lookup-name", `
+func test() int {
+	v := reflect.ValueOf(target)
+	lookup := reflect.ValueOf(&v).MethodByName("MethodByName").Interface().(func(string) reflect.Value)
+	lookup("M").Interface().(func())()
+	return 1
+}`},
+		{"unrelated-lookup-names", `
+type S struct{}
+func (S) Method(i int) int { return i + 1 }
+func (S) MethodByName(s string) string { return s + "!" }
+
+//go:noinline
+func lookup() reflect.Value {
+	return reflect.ValueOf(S{}).MethodByName("MethodByName")
+}
+
+func test() int {
+	v := reflect.ValueOf(S{}).MethodByName("Method")
+	if v.Call([]reflect.Value{reflect.ValueOf(41)})[0].Int() != 42 { panic("wrong Method") }
+	if lookup().Call([]reflect.Value{reflect.ValueOf("ok")})[0].String() != "ok!" { panic("wrong MethodByName") }
+	return 0
+}`},
 		{"unrelated-fixed-returns", `
 type S int
 func (S) Alpha() int { return 12 }

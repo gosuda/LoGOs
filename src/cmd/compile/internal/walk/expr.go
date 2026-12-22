@@ -1095,6 +1095,44 @@ func bounded(n ir.Node, max int64) bool {
 	return false
 }
 
+// isMethodLookup reports whether the method matches a reflect lookup:
+//
+//	reflect.Type.Method        - func(int) reflect.Method
+//	reflect.Type.MethodByName  - func(string) (reflect.Method, bool)
+//
+//	reflect.Value.Method       - func(int) reflect.Value
+//	reflect.Value.MethodByName - func(string) reflect.Value
+func isMethodLookup(methodName string, t *types.Type) bool {
+	// Check the number of arguments and return values.
+	if t.NumParams() != 1 || (t.NumResults() != 1 && t.NumResults() != 2) {
+		return false
+	}
+
+	// Check the type of the argument.
+	switch pKind := t.Param(0).Type.Kind(); {
+	case methodName == "Method" && pKind == types.TINT,
+		methodName == "MethodByName" && pKind == types.TSTRING:
+
+	default:
+		// not a call to Method or MethodByName of reflect.{Type,Value}.
+		return false
+	}
+
+	// Check that first result type is "reflect.Method" or "reflect.Value".
+	// Note that we have to check sym name and sym package separately, as
+	// we can't check for exact string "reflect.Method" reliably
+	// (e.g., see #19028 and #38515).
+	switch s := t.Result(0).Type.Sym(); {
+	case s != nil && types.ReflectSymName(s) == "Method",
+		s != nil && types.ReflectSymName(s) == "Value":
+
+	default:
+		// not a call to Method or MethodByName of reflect.{Type,Value}.
+		return false
+	}
+	return true
+}
+
 // usemethod checks calls for uses of Method, MethodByName and Methods of reflect.Value,
 // reflect.Type, reflect.(*rtype), and reflect.(*interfaceType).
 func usemethod(n *ir.CallExpr) {
@@ -1108,7 +1146,8 @@ func usemethod(n *ir.CallExpr) {
 			return
 		case fn == "(*interfaceType).Method", fn == "(*interfaceType).MethodByName":
 			return
-		case fn == "Value.Method", fn == "Value.MethodByName":
+		case fn == "Value.Method", fn == "Value.MethodByName",
+			fn == "(*Value).Method", fn == "(*Value).MethodByName":
 			return
 		}
 	}
@@ -1118,12 +1157,6 @@ func usemethod(n *ir.CallExpr) {
 		return
 	}
 
-	// looking for either direct method calls and interface method calls of:
-	//	reflect.Type.Method        - func(int) reflect.Method
-	//	reflect.Type.MethodByName  - func(string) (reflect.Method, bool)
-	//
-	//	reflect.Value.Method       - func(int) reflect.Value
-	//	reflect.Value.MethodByName - func(string) reflect.Value
 	methodName := dot.Sel.Name
 	t := dot.Selection.Type
 
@@ -1131,31 +1164,7 @@ func usemethod(n *ir.CallExpr) {
 		return
 	}
 
-	// Check the number of arguments and return values.
-	if t.NumParams() != 1 || (t.NumResults() != 1 && t.NumResults() != 2) {
-		return
-	}
-
-	// Check the type of the argument.
-	switch pKind := t.Param(0).Type.Kind(); {
-	case methodName == "Method" && pKind == types.TINT,
-		methodName == "MethodByName" && pKind == types.TSTRING:
-
-	default:
-		// not a call to Method or MethodByName of reflect.{Type,Value}.
-		return
-	}
-
-	// Check that first result type is "reflect.Method" or "reflect.Value".
-	// Note that we have to check sym name and sym package separately, as
-	// we can't check for exact string "reflect.Method" reliably
-	// (e.g., see #19028 and #38515).
-	switch s := t.Result(0).Type.Sym(); {
-	case s != nil && types.ReflectSymName(s) == "Method",
-		s != nil && types.ReflectSymName(s) == "Value":
-
-	default:
-		// not a call to Method or MethodByName of reflect.{Type,Value}.
+	if !isMethodLookup(methodName, t) {
 		return
 	}
 
@@ -1175,8 +1184,11 @@ func usemethod(n *ir.CallExpr) {
 
 	if ir.IsConst(targetName, constant.String) {
 		name := constant.StringVal(targetName.Val())
-		if name == "Methods" && !(dot.Op() == ir.OMETHEXPR && isReflectType(dot.X.Type(), "Value") && unrelatedMethodsLookup(n, name)) {
-			ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+		switch name {
+		case "Methods", "Method", "MethodByName":
+			if !(dot.Op() == ir.OMETHEXPR && isReflectType(dot.X.Type(), "Value") && unrelatedMethodsLookup(n, name)) {
+				ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+			}
 		}
 		ir.CurFunc.LSym.AddRel(base.Ctxt, obj.Reloc{
 			Type: objabi.R_USENAMEDMETHOD,
