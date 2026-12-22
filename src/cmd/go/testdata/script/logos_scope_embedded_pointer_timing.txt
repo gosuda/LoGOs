@@ -9,6 +9,7 @@ stdout '^ok scope-nil-inner-panics-before-arg$'
 stdout '^ok plain-defer-oracle-agrees$'
 stdout '^ok scope-initialized-runs-at-block-exit$'
 stdout '^ok scope-nil-interface-panics-after-arg$'
+stdout '^ok comptime-scope-nil-inner-panics-before-arg$'
 cp stdout $WORK/run-stdout.txt
 
 logos eject -o out
@@ -92,6 +93,7 @@ func GetNilInterface() *H {
 package main
 
 import (
+	"comptime"
 	"fmt"
 	"os"
 
@@ -99,6 +101,8 @@ import (
 )
 
 var failed bool
+
+func new() {}
 
 func check(tag string, cond bool) {
 	if !cond {
@@ -179,6 +183,16 @@ func scopeNilInterface() (panicked bool) {
 	return
 }
 
+//logos:allow(slop::discarded_error)
+func comptimeScopeNilInner[T any]() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	const if comptime.IsStruct[T]() {
+		scope defer lib.Get().M(arg())
+		lib.Note("after")
+	}
+	return
+}
+
 func main() {
 	lib.Reset()
 	scopePanicked := scopeNilInner()
@@ -196,6 +210,10 @@ func main() {
 	lib.Reset()
 	ifacePanicked := scopeNilInterface()
 	check("scope-nil-interface-panics-after-arg", ifacePanicked && lib.Calls == 0 && sameEvents("get-nil-interface", "arg"))
+
+	lib.Reset()
+	comptimePanicked := comptimeScopeNilInner[struct{}]()
+	check("comptime-scope-nil-inner-panics-before-arg", comptimePanicked && sameEvents("get"))
 
 	if failed {
 		os.Exit(1)

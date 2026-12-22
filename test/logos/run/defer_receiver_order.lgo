@@ -309,6 +309,20 @@ func aliasSearchEnds(aliasKey int, aliasOther int) (err error) {
 	return errPrimary
 }
 
+func bumpOther(p *pv) aliasOther {
+	p.N = 2
+	return aliasOther{5}
+}
+
+func optValueReceiverCopy(aliasOther int) (err error) {
+	p := &pv{N: 1}
+	var op *pv? = p
+	errdefer op?.GenM(bumpOther(p))?
+	p.N = 99
+	note("body")
+	return errPrimary
+}
+
 func main() {
 	ctx := context.Background()
 
@@ -378,6 +392,11 @@ func main() {
 	err = aliasSearchEnds(0, 0)
 	check("alias-search-ends-err", errors.Is(err, errPrimary), fmt.Sprint(err))
 	expect("alias-search-ends", "body,show:opt:map[{3}:[{4}]]")
+
+	reset()
+	err = optValueReceiverCopy(0)
+	check("opt-generic-value-copy-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("opt-generic-value-copy", "body,genm:2:{5}")
 
 	if failed {
 		os.Exit(1)

@@ -23,3 +23,5 @@ ok alias-instance-err
 ok alias-instance
 ok alias-search-ends-err
 ok alias-search-ends
+ok opt-generic-value-copy-err
+ok opt-generic-value-copy

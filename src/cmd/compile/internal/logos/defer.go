@@ -1088,9 +1088,6 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		if !bindAfterArgs && !directGeneric {
 			body = append(body, bind)
 		}
-		if copyTemp != "" {
-			body = append(body, defineOf(cpos, []syntax.Expr{nameOf(cpos, copyTemp)}, []syntax.Expr{at(&syntax.Operation{Op: syntax.Mul, X: nameOf(cpos, w.lv)}, cpos)}))
-		}
 		if receives == nil {
 			body = append(body, fc.defineOperands(plan, plan.args, sig, tw, cpos)...)
 		} else {
@@ -1117,6 +1114,9 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		}
 		if bindAfterArgs && !directGeneric {
 			body = append(body, bind)
+		}
+		if copyTemp != "" {
+			body = append(body, defineOf(cpos, []syntax.Expr{nameOf(cpos, copyTemp)}, []syntax.Expr{at(&syntax.Operation{Op: syntax.Mul, X: nameOf(cpos, w.lv)}, cpos)}))
 		}
 		invokeFun := syntax.Expr(nameOf(cpos, fTmp))
 		if directGeneric {

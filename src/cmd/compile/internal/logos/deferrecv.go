@@ -623,10 +623,12 @@ func (fc *funcLower) ctPrivatePathCheck(pos syntax.Pos, plan *callPlan, outer ty
 	}, pos)
 	stopType := at(&syntax.FuncType{}, pos)
 	for i := range sig.Params().Len() {
-		stopType.ResultList = append(stopType.ResultList, result(sigParamType(sig, i, sig.Params().Len(), false)))
+		field := result(sigParamType(sig, i, sig.Params().Len(), false))
+		field.Name = nameOf(pos, "_")
+		stopType.ResultList = append(stopType.ResultList, field)
 	}
 	stop := callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "Throw"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
-	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop)})}, pos)
+	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop), at(&syntax.ReturnStmt{}, pos)})}, pos)
 	catch := callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "PathCatch"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
 	return []syntax.Stmt{plan.checkPrivatePath(pos, fc.nextFun(), get, stopAtArgs, catch)}
 }
@@ -672,12 +674,11 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 			fl.pkg.siteSeq++
 			factory := fmt.Sprintf("_logos_path%d", fl.pkg.siteSeq)
 			params := strings.Join(names[:sig.Params().Len()], ", ")
-			parts := make([]string, sig.Params().Len())
-			for i := range parts {
-				parts[i] = fmt.Sprintf("*new(%s)", names[i])
+			results := make([]string, sig.Params().Len())
+			for i := range results {
+				results[i] = "_ " + names[i]
 			}
-			stopBody := "_logos_rt.Throw(fault); return " + strings.Join(parts, ", ")
-			fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {\n\treturn func() T { return *base }, func() (%s) { %s }, _logos_rt.PathCatch(fault)\n}\n", factory, constraint, params, params, stopBody))
+			fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {\n\treturn func() T { return *base }, func() (%s) { _logos_rt.Throw(fault); return }, _logos_rt.PathCatch(fault)\n}\n", factory, constraint, params, strings.Join(results, ", ")))
 			get, stop, catch := fc.nextFun(), fc.nextFun(), fc.nextFun()
 			projection := callOf(pos, nameOf(pos, factory), []syntax.Expr{addrOf(pos, nameOf(pos, base)), addrOf(pos, nameOf(pos, fault))})
 			pathCheck = []syntax.Stmt{
