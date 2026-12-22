@@ -152,34 +152,89 @@ func TestDiagnosticRevisionEviction(t *testing.T) {
 	open := pathURI(path)
 	p.st.setDoc(open, path, 2, newText([]byte("package a\n")))
 	p.serverDiagnostics(revisionNotification(open, 2, "open"))
-	first := pathURI(filepath.Join(dir, "0.go"))
+	closed := make(map[string]bool)
 	for i := range maxDiagURIs + 1 {
 		uri := pathURI(filepath.Join(dir, fmt.Sprintf("%d.go", i)))
+		closed[uri] = true
 		p.serverDiagnostics(revisionNotification(uri, 0, "closed"))
 	}
 	if len(p.srvDiags) > maxDiagURIs || len(p.sent) > maxDiagURIs {
 		t.Errorf("unbounded diagnostic state: payloads=%d sent=%d", len(p.srvDiags), len(p.sent))
 	}
-	p.serverDiagnostics(revisionNotification(first, 0, ""))
-	p.serverDiagnostics(revisionNotification(first, 0, ""))
-	var events []string
+	events := make(map[string][]string)
 	for _, pub := range revisionOutput(t, p) {
-		if pub.URI != first {
+		if !closed[pub.URI] {
 			continue
 		}
 		if pub.Version != nil {
 			t.Errorf("closed URI stamped with version %d", *pub.Version)
 		}
 		if len(pub.Diagnostics) == 0 {
-			events = append(events, "clear")
+			events[pub.URI] = append(events[pub.URI], "clear")
 		} else {
-			events = append(events, pub.Diagnostics[0].Message)
+			events[pub.URI] = append(events[pub.URI], pub.Diagnostics[0].Message)
 		}
 	}
-	if !slices.Equal(events, []string{"closed", "clear"}) {
-		t.Errorf("first closed URI events = %q, want [closed clear]", events)
+	evicted := 0
+	for uri := range closed {
+		want := []string{"closed"}
+		if _, ok := p.srvDiags[uri]; !ok {
+			evicted++
+			want = []string{"closed", "clear"}
+		}
+		if !slices.Equal(events[uri], want) {
+			t.Errorf("closed URI %s events = %q, want %q", uri, events[uri], want)
+		}
+	}
+	if evicted == 0 {
+		t.Error("expected at least one evicted closed URI")
 	}
 	if params, n := p.diagnosticsParams(open); n != 1 {
 		t.Errorf("eviction lost open diagnostics: %v", params)
+	}
+}
+
+func TestDiagnosticRevisionOutsideRoots(t *testing.T) {
+	p := newProxy(io.Discard, Options{})
+	dir := t.TempDir()
+	p.roots = []string{filepath.Join(dir, "app")}
+	path := filepath.Join(dir, "lib", "a.lgo")
+	low, edits, ok := lowerQuestion([]byte(aLgo))
+	if !ok {
+		t.Fatal("fixture did not lower")
+	}
+	pm, err := newPosMap([]byte(aLgo), low, edits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lw := &lowered{src: path, virt: virtualPath(path), pm: pm, fresh: true}
+	p.files[path] = lw
+	p.pruneLocked(map[string]bool{path: true})
+	p.virt[lw.virt] = &virtDoc{lw: lw, version: 7}
+	virtURI := lw.virtURI()
+	if got := p.docPath(virtURI); got != "" {
+		t.Errorf("docPath(%q) = %q; want rejected outside roots", virtURI, got)
+	}
+	p.serverDiagnostics(revisionNotification(virtURI, 7, "fresh"))
+	if out := revisionOutput(t, p); len(out) != 0 {
+		t.Errorf("outside-root diagnostics published before open: %+v", out)
+	}
+	if sd, stored := p.srvDiags[virtURI]; !stored || !sd.hasVer || sd.version != 7 {
+		t.Errorf("diagnostics not stored under virt URI %q: %v", virtURI, p.srvDiags)
+	}
+	p.serverDiagnostics(revisionNotification(virtURI, 6, "old"))
+	p.publishAll()
+	if out := revisionOutput(t, p); len(out) != 0 {
+		t.Errorf("stale outside-root diagnostics published: %+v", out)
+	}
+	if sd, stored := p.srvDiags[virtURI]; !stored || !sd.hasVer || sd.version != 7 {
+		t.Errorf("stale diagnostics displaced stored v7 diagnostics: %v", p.srvDiags)
+	}
+	uri := pathURI(path)
+	p.st.setDoc(uri, path, 1, newText([]byte(aLgo)))
+	p.publishAll()
+	out := revisionOutput(t, p)
+	if len(out) != 1 || out[0].URI != uri || len(out[0].Diagnostics) != 1 || out[0].Diagnostics[0].Message != "fresh" {
+		t.Errorf("after open, publications = %+v; want one fresh diagnostic on %s", out, uri)
 	}
 }

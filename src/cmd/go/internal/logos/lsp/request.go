@@ -232,7 +232,14 @@ func (p *Proxy) serverDiagnostics(m *message) {
 
 	p.st.mu.Lock()
 	p.mu.Lock()
-	lw := p.tables.Load().byVirt[path]
+	tb := p.tables.Load()
+	lw := tb.byVirt[path]
+	if virtPath, err := uriPath(uri); err == nil && virtPath != "" {
+		lw = tb.byVirt[virtPath]
+		if lw != nil {
+			path = virtPath
+		}
+	}
 	doc := p.st.docs[path]
 	if doc == nil {
 		doc = p.st.oversized[path]
