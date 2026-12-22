@@ -214,6 +214,7 @@ func (sh *Shell) runEarlyCompiler(a *Action, args []any) ([]byte, error) {
 		sh.ShowCmd(base.Cwd(), "%s", joinUnambiguously(str.StringList(cfgChangedEnv, argv)))
 	}
 	cmd := exec.CommandContext(a.early.ctx, argv[0], argv[1:]...)
+	cancelProcessGroup(cmd)
 	cmd.Dir = base.Cwd()
 	cmd.Env = append(cmd.Environ(), "TOOLEXEC_IMPORTPATH="+a.Package.Desc())
 	cmd.Env = append(cmd.Env, cfgChangedEnv...)

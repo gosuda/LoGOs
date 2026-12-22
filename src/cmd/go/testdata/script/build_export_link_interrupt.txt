@@ -42,6 +42,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -130,6 +131,21 @@ func run() (result error) {
 	}
 	if exit, ok := errors.AsType[*exec.ExitError](waitErr); !ok || exit.ExitCode() != 1 {
 		return fmt.Errorf("go build after SIGINT: got %v, want exit status 1", waitErr)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
+	var b [1]byte
+	n, err := conn.Read(b[:])
+	switch {
+	case n > 0:
+		return errors.New("external linker still blocked on the gate after the driver exited")
+	case errors.Is(err, io.EOF):
+		fmt.Println("external linker exited with the driver")
+	case err != nil:
+		return fmt.Errorf("external linker still blocked on the gate after the driver exited: %w", err)
+	default:
+		return errors.New("external linker still blocked on the gate after the driver exited")
 	}
 	fmt.Println("go build exited with status 1 after SIGINT to driver only")
 	return checkScratch(false)

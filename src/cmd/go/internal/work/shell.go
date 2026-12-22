@@ -667,6 +667,7 @@ func (sh *Shell) runOut(dir string, env []string, cmdargs ...any) ([]byte, error
 	var cmd *exec.Cmd
 	if sh.buildCtx != nil {
 		cmd = exec.CommandContext(sh.buildCtx, path, cmdline[1:]...)
+		cancelProcessGroup(cmd)
 	} else {
 		cmd = exec.Command(path, cmdline[1:]...)
 	}
