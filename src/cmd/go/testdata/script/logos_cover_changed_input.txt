@@ -92,7 +92,7 @@ func main() {
 	if tool == "check" || tool == "hide" {
 		for line := range strings.Lines(string(read("paths"))) {
 			path := strings.TrimSpace(line)
-			if filepath.IsAbs(path) && strings.HasPrefix(path, os.Getenv("GOCACHE")+string(filepath.Separator)) && bytes.Contains(read(path), []byte("return "+args[0])) {
+			if filepath.IsAbs(path) && strings.HasPrefix(filepath.Clean(path), filepath.Clean(os.Getenv("GOCACHE"))+string(filepath.Separator)) && bytes.Contains(read(path), []byte("return "+args[0])) {
 				if tool == "hide" {
 					must(os.WriteFile(saved+".path", []byte(path), 0600))
 					must(os.Rename(path, saved))
