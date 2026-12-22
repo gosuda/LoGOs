@@ -63,7 +63,7 @@ func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 		if p.Internal.TestmainGo != nil || !capIsMain(p) {
 			continue
 		}
-		m := settings.ModuleAt(logosConfigRootForPackage(ld, p))
+		m := settings.ModuleAt(logosLinkPolicyRoot(ld, p))
 		if m.Err != nil || m.File == nil || capabilities.Severity(m.File.Capabilities.TransitiveUnsafe) == capabilities.Allow {
 			continue
 		}
