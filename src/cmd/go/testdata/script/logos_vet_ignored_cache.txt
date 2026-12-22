@@ -18,7 +18,9 @@ cmp stderr want
 ! go vet -x -directive .
 ! stderr 'vet\.cfg'
 stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
-go vet -a -n -directive .
+! go test -vet=directive .
+stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
+go test -n -vet=directive .
 stderr 'vet\.cfg'
 cp good ignored.go
 env GOCACHE=$WORK/cold
@@ -91,6 +93,12 @@ module example.com/ignored
 go 1.23
 -- active.go --
 package p
+-- active_test.go --
+package p
+
+import "testing"
+
+func TestActive(t *testing.T) {}
 -- good --
 //go:build ignore
 
