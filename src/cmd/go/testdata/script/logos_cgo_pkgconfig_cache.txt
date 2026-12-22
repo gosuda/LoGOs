@@ -1,0 +1,130 @@
+[!cgo] skip 'requires cgo'
+[!compiler:gc] skip 'checks gc compiler invocations'
+[GOOS:windows] skip 'resolver uses /bin/sh'
+[!exec:sh] skip 'resolver uses /bin/sh'
+
+chmod 0755 resolver
+env PKG_CONFIG=$PWD/resolver
+env DATA=$PWD
+
+# Neither ordinary packages nor cgo without a pkg-config directive need a probe.
+go build ./plain ./native
+! exists calls
+
+cp one cflags
+cp libs1 libs
+go build -o app .
+exec ./app
+stdout '^1$'
+cmp calls pair
+rm calls
+
+# Change only resolver data. Force a separate package miss for comparison
+# without rebuilding the standard library or populating the default key.
+cp two cflags
+go build -o app .
+exec ./app
+stdout '^2$'
+cp stdout warm
+cmp calls pair
+rm calls
+go build -gcflags=example.org/cache/answer=-N -o fresh .
+exec ./fresh
+cmp stdout warm
+cmp calls pair
+rm calls
+
+# Quoting changes, but the effective arguments do not.
+cp quoted cflags
+go build -x ./answer
+! stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Reordering just the compiler arguments must invalidate the package.
+cp reversed cflags
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Change only the linker arguments, then only their order.
+cp libs2 libs
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+cp libs3 libs
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# A cached archive must not mask resolution or validation errors.
+rm libs
+! go build ./answer
+stderr 'answer metadata unavailable'
+cmp calls pair
+cp invalid libs
+! go build ./answer
+stderr 'invalid flag in pkg-config --libs: -fplugin=bad'
+
+-- go.mod --
+module example.org/cache
+
+go 1.24
+-- plain/plain.go --
+package plain
+-- native/native.go --
+package native
+import "C"
+-- main.go --
+package main
+
+import (
+	"example.org/cache/answer"
+	"fmt"
+)
+
+func main() { fmt.Println(answer.Value) }
+-- answer/answer.go --
+package answer
+
+// #cgo pkg-config: answer
+import "C"
+
+const Value = C.ANSWER
+-- resolver --
+#!/bin/sh
+set -eu
+cd "$DATA"
+printf '%s\n' "$*" >> calls
+case "$1" in
+--cflags) cat cflags ;;
+--libs)
+	if [ ! -f libs ]; then
+		echo 'answer metadata unavailable' >&2
+		exit 1
+	fi
+	cat libs ;;
+*) exit 1 ;;
+esac
+-- pair --
+--cflags -- answer
+--libs -- answer
+-- one --
+-DANSWER=1 -DEXTRA=3
+-- two --
+-DANSWER=2 -DEXTRA=3
+-- quoted --
+'-DANSWER=2'  -DEXTRA=3
+-- reversed --
+-DEXTRA=3 -DANSWER=2
+-- libs1 --
+-L/first
+-- libs2 --
+-L/first -L/second
+-- libs3 --
+-L/second -L/first
+-- invalid --
+-fplugin=bad

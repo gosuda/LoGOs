@@ -615,6 +615,13 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		bit(needCovMetaFile, needCovMeta) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
+	defer func() {
+		if err != nil && b.IsCmdList && b.NeedError && p.Error == nil {
+			p.Error = &load.PackageError{Err: err}
+		}
+	}()
+
+	var pcCFLAGS, pcLDFLAGS []string
 	var synth []*Action
 	var inputs []inputFile
 	if !p.BinaryOnly {
@@ -623,6 +630,16 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		// which also includes this action and the cover action.
 		var actionID cache.ActionID
 		actionID, synth, inputs = b.buildActionID(a)
+		if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) {
+			if p.Error != nil {
+				return nil, p.Error
+			}
+			pcCFLAGS, pcLDFLAGS, err = b.getPkgConfigFlags(a, p)
+			if err != nil {
+				return nil, err
+			}
+			actionID = cache.Subkey(actionID, fmt.Sprintf("pkg-config --cflags %q\npkg-config --libs %q", pcCFLAGS, pcLDFLAGS))
+		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
@@ -656,12 +673,6 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 		defer b.flushOutput(a)
 	}
-
-	defer func() {
-		if err != nil && b.IsCmdList && b.NeedError && p.Error == nil {
-			p.Error = &load.PackageError{Err: err}
-		}
-	}()
 
 	if p.Error != nil {
 		// Don't try to build anything for packages with errors. There may be a
@@ -732,7 +743,7 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 	if cachedBuild && need != 0 && explainEnabled() {
 		explainAuxiliary(buildAction)
 	}
-	return &checkCacheProvider{need: need, synth: synth}, nil
+	return &checkCacheProvider{need: need, synth: synth, pcCFLAGS: pcCFLAGS, pcLDFLAGS: pcLDFLAGS}, nil
 }
 
 func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofiles []string) (*coverProvider, error) {
@@ -3106,7 +3117,7 @@ func mustGetCoverInfo(a *Action) *coverProvider {
 	panic("unreachable")
 }
 
-func (b *Builder) runCgo(ctx context.Context, a *Action) error {
+func (b *Builder) runCgo(ctx context.Context, a *Action, pcCFLAGS, pcLDFLAGS []string) error {
 	p := a.Package
 	sh := b.Shell(a)
 	objdir := a.Objdir
@@ -3124,11 +3135,6 @@ func (b *Builder) runCgo(ctx context.Context, a *Action) error {
 	if a.Package.Internal.Cover.Mode != "" {
 		cp := mustGetCoverInfo(a)
 		cgofiles = cp.cgoSources
-	}
-
-	pcCFLAGS, pcLDFLAGS, err := b.getPkgConfigFlags(a, p)
-	if err != nil {
-		return err
 	}
 
 	// Run SWIG on each .swig and .swigcxx file.
