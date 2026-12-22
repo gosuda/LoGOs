@@ -643,6 +643,30 @@ func TestWorkspaceWildcardFromParent(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWildcardEnclosingMember(t *testing.T) {
+	for _, ancestor := range []string{"testdata", "_foo", ".hidden"} {
+		t.Run(ancestor, func(t *testing.T) {
+			root := t.TempDir()
+			ws := filepath.Join(root, ancestor, "ws")
+			work := filepath.Join(ws, "go.work")
+			t.Setenv("GOWORK", work)
+			writeFile(t, work, "go 1.27\n\nuse (\n\t../..\n\t./extra\n)\n")
+			writeGoModule(t, root, "example.com/outer")
+			writeGoModule(t, filepath.Join(ws, "extra"), "example.com/extra")
+			writeFile(t, filepath.Join(ws, ancestor, "hidden.lgo"), "package hidden\n")
+			t.Chdir(root)
+			pattern := "./" + ancestor + "/ws/..."
+			if patternMeetsLogos(pattern) {
+				t.Errorf("%s matched an implicit ignored descendant", pattern)
+			}
+			writeFile(t, filepath.Join(ws, "tool", "tool.lgo"), "package tool\n")
+			if !patternMeetsLogos(pattern) {
+				t.Errorf("%s missed the enclosing member's tool", pattern)
+			}
+		})
+	}
+}
+
 func TestWorkspaceWildcardVendorMember(t *testing.T) {
 	parent := t.TempDir()
 	ws := filepath.Join(parent, "ws")

@@ -55,6 +55,16 @@ stdout 'gpoff/pkg$'
 env GO111MODULE=
 cd $WORK/gopath/src/caller
 
+cd $WORK/gopath/src/repo
+env GOWORK=$WORK/gopath/src/repo/testdata/ws/go.work
+logos list ./testdata/ws/...
+stdout '^example.com/outer/testdata/ws/tool$'
+stdout '^example.com/extra$'
+! stdout 'hidden|outside|unlisted'
+logos list ./testdata/ws/t...
+stdout '^example.com/outer/testdata/ws/tool$'
+! stdout 'example.com/extra|hidden|outside|unlisted'
+
 # A parent wildcard is anchored at the invoking directory. From a member
 # directly under the workspace root, from a nested member, and from an
 # outside sibling member, ../ and ./../ name the workspace root, and the
@@ -216,6 +226,37 @@ cp cleanup.work go.work
 [!GOOS:windows] stderr 'resolving directory'
 [!GOOS:windows] ! stderr 'missing directory'
 
+-- repo/go.mod --
+module example.com/outer
+
+go 1.23
+-- repo/outside/outside.go --
+package outside
+-- repo/testdata/ws/go.work --
+go 1.23
+
+use ../..
+use ./extra
+-- repo/testdata/ws/tool/tool.go --
+package tool
+-- repo/testdata/ws/testdata/hidden.go --
+package hidden
+-- repo/testdata/ws/_hidden/hidden.go --
+package hidden
+-- repo/testdata/ws/.hidden/hidden.go --
+package hidden
+-- repo/testdata/ws/unlisted/go.mod --
+module example.com/unlisted
+
+go 1.23
+-- repo/testdata/ws/unlisted/unlisted.go --
+package unlisted
+-- repo/testdata/ws/extra/go.mod --
+module example.com/extra
+
+go 1.23
+-- repo/testdata/ws/extra/extra.go --
+package extra
 -- pvroot/go.work --
 go 1.23
 

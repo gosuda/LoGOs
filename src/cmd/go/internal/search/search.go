@@ -316,17 +316,23 @@ func (m *Match) MatchDirs(modRoots []string) {
 	i := strings.Index(cleanPattern, "...")
 	dir, _ := filepath.Split(cleanPattern[:i])
 
-	m.matchDirs(modRoots, dir, prefix, match)
+	m.matchDirs(modRoots, dir, dirPattern{prefix: prefix, match: match})
 }
 
-// MatchWorkspaceMember scans a member root using the original absolute
+// MatchWorkspaceMember scans dir within root using the original absolute
 // workspace pattern's predicate, even when the wildcard spans the root.
-func (m *Match) MatchWorkspaceMember(root string, match func(string) bool) {
+func (m *Match) MatchWorkspaceMember(root, dir string, match func(string) bool) {
 	m.Dirs = []string{}
-	m.matchDirs([]string{root}, root, "", match)
+	m.matchDirs([]string{root}, dir, dirPattern{match: match, workspaceMember: true})
 }
 
-func (m *Match) matchDirs(modRoots []string, dir, prefix string, match func(string) bool) {
+type dirPattern struct {
+	prefix          string
+	match           func(string) bool
+	workspaceMember bool
+}
+
+func (m *Match) matchDirs(modRoots []string, dir string, pattern dirPattern) {
 	// pattern begins with ./ or ../.
 	// path.Clean will discard the ./ but not the ../.
 	// We need to preserve the ./ for pattern matching
@@ -384,7 +390,7 @@ func (m *Match) matchDirs(modRoots []string, dir, prefix string, match func(stri
 		// Avoid .foo, _foo, and testdata directory trees, but do not avoid "." or "..".
 		_, elem := filepath.Split(path)
 		dot := strings.HasPrefix(elem, ".") && elem != "." && elem != ".."
-		if dot || strings.HasPrefix(elem, "_") || elem == "testdata" {
+		if !(pattern.workspaceMember && top) && (dot || strings.HasPrefix(elem, "_") || elem == "testdata") {
 			return filepath.SkipDir
 		}
 		absPath, err := filepath.Abs(path)
@@ -406,8 +412,8 @@ func (m *Match) matchDirs(modRoots []string, dir, prefix string, match func(stri
 			}
 		}
 
-		name := prefix + filepath.ToSlash(path)
-		if !match(name) {
+		name := pattern.prefix + filepath.ToSlash(path)
+		if !pattern.match(name) {
 			return nil
 		}
 

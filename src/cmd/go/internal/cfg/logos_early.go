@@ -884,6 +884,9 @@ func localPatternMeetsLogos(p string) bool {
 	slashPattern := filepath.ToSlash(cleanPattern)
 	match := pkgpattern.MatchPattern(slashPattern)
 	treeCanMatch := pkgpattern.TreeCanMatchPattern(slashPattern)
+	if skipDirElem(filepath.Base(dir)) {
+		return false
+	}
 	return walkLocalLogos(dir, cwd, prefix, filepath.IsAbs(p), match, treeCanMatch, ignore, ownerRoot)
 }
 
@@ -903,15 +906,14 @@ func workspacePatternMeetsLogos(s logosScope, p, cwd string) bool {
 		if !filepath.IsAbs(root) {
 			root = filepath.Join(cwd, root)
 		}
-		rest, ok := MemberPatternRest(s.workDir, root, pre)
-		if !ok {
-			continue
-		}
 		if match != nil {
-			if walkLocalLogos(root, "", "", true, match, treeCanMatch, parseLogosIgnorePatterns(root), root) {
+			dir, ok := WorkspaceMemberScanRoot(s.workDir, root, pre)
+			if ok && walkLocalLogos(dir, "", "", true, match, treeCanMatch, parseLogosIgnorePatterns(root), root) {
 				return true
 			}
-		} else if memberTreeMeetsLogos(root, rest, suffix, pre) {
+			continue
+		}
+		if rest, ok := MemberPatternRest(s.workDir, root, pre); ok && memberTreeMeetsLogos(root, rest, suffix, pre) {
 			return true
 		}
 	}
@@ -962,6 +964,23 @@ func MemberPatternRest(patternDir, root, pre string) (string, bool) {
 	return WorkspaceMemberRest(target+elem, filepath.ToSlash(filepath.Clean(root)))
 }
 
+// WorkspaceMemberScanRoot intersects an absolute wildcard's fixed directory
+// with a member without jumping over another module on the way down.
+func WorkspaceMemberScanRoot(patternDir, root, pre string) (string, bool) {
+	rest, ok := MemberPatternRest(patternDir, root, pre)
+	if !ok || rest == "" {
+		return root, ok
+	}
+	dir := filepath.Clean(patternDir)
+	root = filepath.Clean(root)
+	for d := dir; d != root; d = filepath.Dir(d) {
+		if st, err := fsys.Stat(filepath.Join(d, "go.mod")); err == nil && !st.IsDir() {
+			return "", false
+		}
+	}
+	return dir, true
+}
+
 // WorkspaceMemberRest roots the fixed part dir of a workspace-root ...
 // pattern in the member keyed by key: it reports "" when the member lies
 // under dir or extends dir, and the remainder of dir under the member
@@ -991,6 +1010,9 @@ func WorkspaceMemberRest(dir, key string) (rest string, ok bool) {
 // inside a path component, the member pattern ends in ... so it still
 // matches cmdtool for ./cmd..., instead of narrowing to cmd/... .
 func memberTreeMeetsLogos(root, rest, suffix, pre string) bool {
+	if skipDirElem(filepath.Base(root)) {
+		return false
+	}
 	base := filepath.ToSlash(filepath.Clean(root))
 	if rest != "" {
 		base += "/" + rest
@@ -1023,10 +1045,10 @@ func walkLocalLogos(dir, cwd, prefix string, absolute bool, match, treeCanMatch 
 		stack = stack[:len(stack)-1]
 		dc := filepath.Clean(d)
 		_, elem := filepath.Split(dc)
-		if skipDirElem(elem) {
+		isTop := dc == top
+		if !isTop && skipDirElem(elem) {
 			continue
 		}
-		isTop := dc == top
 		// A go.mod below the walk root marks another module, whose
 		// packages this pattern never names. It gets its own walk when
 		// it is itself a scope member.

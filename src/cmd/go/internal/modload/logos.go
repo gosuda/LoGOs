@@ -111,11 +111,12 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 		mr = filepath.Clean(mr)
 		var subMatch *search.Match
 		if match != nil {
-			if _, ok := cfg.MemberPatternRest(absDir, mr, pre); !ok {
+			dir, ok := cfg.WorkspaceMemberScanRoot(absDir, mr, pre)
+			if !ok {
 				continue
 			}
 			subMatch = search.NewMatch(m.Pattern())
-			subMatch.MatchWorkspaceMember(mr, match)
+			subMatch.MatchWorkspaceMember(mr, dir, match)
 		} else {
 			sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
 			if !ok {
