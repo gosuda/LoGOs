@@ -299,7 +299,7 @@ type fileLower struct {
 	ejectSites                 map[syntax.Node]bool
 	cfElems                    map[string]*cfElemBridge
 	ctRuntimeUnsafe            bool // the ejected text imports unsafe for a comptime run-time body
-	platformWitnesses          []func()
+	platformFills              []func()
 	// Option lowering state: optMemo pins one lowering per shared
 	// `T?` type node, narrowDone pins rewritten narrowed reads,
 	// wrapSpan remembers original spans of synthetic wrapper tops for
@@ -1067,7 +1067,7 @@ func (fl *fileLower) lowerFile(src []byte) []Edit {
 	}
 	fl.desugarCtTupleCalls() // tuple-argument comptime calls to statement temporaries, last: ejected text already holds the original shape and no later pass disturbs the anchors.
 	fl.registerCfElems()     // comptime.Elem placeholders to owned-type descriptors, after every pass that may rebuild their nodes.
-	for _, fill := range fl.platformWitnesses {
+	for _, fill := range fl.platformFills {
 		fill()
 	}
 	return edits

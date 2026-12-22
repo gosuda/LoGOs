@@ -208,8 +208,25 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 	if fl.cgoSource && tuple.Len() == 2 && fl.platformCgoCall(j.expr) {
 		result := fl.sourceTypeString(tuple.At(0).Type(), fl.typeQualifier())
 		arg = cat(gen("func() ("+result+", error) { v0, v1 := "), arg, gen("; return v0, v1 }()"))
+		fl.platformFills = append(fl.platformFills, func() {
+			out.ArgList[0] = platformCgoPair(out.ArgList[0], result)
+		})
 	}
 	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), arg, gen(")")))
+}
+
+func platformCgoPair(call syntax.Expr, result string) syntax.Expr {
+	pos := call.Pos()
+	sig := at(&syntax.FuncType{ResultList: []*syntax.Field{
+		at(&syntax.Field{Type: mustTypeExprAt(result, pos)}, pos),
+		at(&syntax.Field{Type: nameOf(pos, "error")}, pos),
+	}}, pos)
+	values := []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}
+	body := blockOf(pos, []syntax.Stmt{
+		defineOf(pos, []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}, []syntax.Expr{call}),
+		returnOf(pos, values),
+	})
+	return callOf(pos, at(&syntax.FuncLit{Type: sig, Body: body}, pos), nil)
 }
 
 func (fl *fileLower) platformCgoCall(e syntax.Expr) bool {
@@ -533,7 +550,7 @@ func (fl *fileLower) platformWitness(store *syntax.AssignStmt, truth *syntax.Ope
 	r := span{start: start, end: lastTokenEnd(fl.src, start, fl.off(store.Pos()))}
 	mark := fl.copyRegion(r)
 	fl.add(r.start, r.end, mark)
-	fl.platformWitnesses = append(fl.platformWitnesses, func() {
+	fl.platformFills = append(fl.platformFills, func() {
 		truth.Y = platformOKDest(syntax.UnpackListExpr(store.Lhs)[1], truth.Pos())
 	})
 	return mark
