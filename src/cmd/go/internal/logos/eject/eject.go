@@ -195,6 +195,12 @@ type testBuild struct {
 // work directory and nothing is written into the source tree.
 func ejectToDir(ctx context.Context, out string) {
 	checkEjectOut(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	// Every later step uses the physical destination so staging, skip lists, and writes cannot diverge from the entry check through a link/../out spelling.
+	out = phys
 	if isEjectVariant() {
 		cfg.BuildContext.BuildTags = nil
 		for tag := range strings.SplitSeq(os.Getenv("LOGOSEJECT_TAGS"), ",") {
@@ -390,7 +396,11 @@ func checkEjectOut(out string) {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
 	}
-	st, err := os.Stat(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	st, err := os.Stat(phys)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return
@@ -400,7 +410,7 @@ func checkEjectOut(out string) {
 	if !st.IsDir() {
 		base.Fatalf("logos eject: %s: not a directory", out)
 	}
-	entries, err := os.ReadDir(out)
+	entries, err := os.ReadDir(phys)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -553,7 +563,7 @@ func (plan *ejectPlan) addPackage(p *load.Package) {
 // for the unfiltered rewrites copyModuleTree applies to them. The plan
 // must be final: call only after test dependencies joined it.
 func downgradeEjectCheckFlags(plan *ejectPlan, out string) {
-	absOut, err := filepath.Abs(out)
+	absOut, err := physicalPath(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -979,7 +989,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
 	checkEjectOut(out)
-	abs, err := filepath.Abs(out)
+	abs, err := physicalPath(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -2212,13 +2222,18 @@ func logosStem(name string) string {
 	return name
 }
 
-// physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
-// Only a missing remainder is re-appended lexically; other resolution errors are returned.
+// physicalPath makes path absolute without cleaning and resolves symlinks in the longest existing prefix.
+// Only a missing remainder is re-appended; trimming and re-appending happen at separators without cleaning so a .. after a symlink still traverses the link target. Other resolution errors are returned.
 func physicalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	abs := path
+	if !filepath.IsAbs(abs) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		abs = wd + string(filepath.Separator) + abs
 	}
+	sep := string(filepath.Separator)
 	rest := ""
 	for cur := abs; ; {
 		resolved, err := filepath.EvalSymlinks(cur)
@@ -2226,17 +2241,26 @@ func physicalPath(path string) (string, error) {
 			if rest == "" {
 				return resolved, nil
 			}
-			return filepath.Join(resolved, rest), nil
+			if resolved == sep {
+				return rest, nil
+			}
+			return resolved + rest, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
+		if cur == sep || cur == "/" {
 			return "", err
 		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		idx := strings.LastIndexAny(cur, "/"+sep)
+		if idx < 0 {
+			return "", err
+		}
+		rest = sep + cur[idx+1:] + rest
+		cur = cur[:idx]
+		if cur == "" {
+			cur = sep
+		}
 	}
 }
 
