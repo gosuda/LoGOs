@@ -193,7 +193,7 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 
 // untrackedDocument classifies a URI without admitting it to the workspace.
 // File aliases share a mirror; other schemes keep their own URI identity.
-// Local module documents (go.mod/go.work) also forward outside roots.
+// A local module document (go.mod/go.work) forwards only when already mirrored, when inside a workspace root, or when no roots are known (p.roots == nil). didOpen mirrors an explicitly identified module document (languageId matching the file name) before forwarding, so a first outside-root open identified that way forwards through the mirror; an unidentified fresh outside-root module document with known local roots does not forward, and a re-open of a closed module mirror outside the roots does not forward again.
 func (p *Proxy) untrackedDocument(uri string) (key string, forward bool) {
 	if len(uri) >= 5 && strings.EqualFold(uri[:5], "file:") {
 		path, err := uriPath(uri)
@@ -203,9 +203,9 @@ func (p *Proxy) untrackedDocument(uri string) (key string, forward bool) {
 		switch filepath.Base(path) {
 		case "go.mod", "go.work":
 			p.rootsMu.RLock()
-			localRoots := p.roots == nil || len(p.roots) > 0
+			noRoots := p.roots == nil
 			p.rootsMu.RUnlock()
-			if p.outside[path] != nil || p.contain(path) != "" || localRoots {
+			if p.outside[path] != nil || p.contain(path) != "" || noRoots {
 				return path, true
 			}
 			return "", false
@@ -308,17 +308,27 @@ func (p *Proxy) updateOutside(method, key string, id versionedID, changes []cont
 	doc := p.outside[key]
 	switch method {
 	case "textDocument/didOpen":
+		if doc != nil && doc.uri == "" && p.contain(key) == "" {
+			return false
+		}
 		doc = &document{uri: id.URI}
 	case "textDocument/didChange":
-		if doc == nil || id.Version <= doc.version {
+		if doc == nil || doc.uri == "" || id.Version <= doc.version {
 			return false
 		}
 	case "textDocument/didClose":
+		if doc != nil && doc.uri == "" {
+			return false
+		}
+		if doc != nil && (filepath.Base(key) == "go.mod" || filepath.Base(key) == "go.work") {
+			doc.uri = ""
+			return true
+		}
 		delete(p.outside, key)
 		p.st.putOutside(key, nil)
 		return doc != nil
 	default:
-		return doc != nil
+		return doc != nil && doc.uri != ""
 	}
 	next, ok := applyChanges(doc.text, changes)
 	if !ok {
@@ -368,8 +378,14 @@ func (p *Proxy) didOpen(m *message) {
 	// is mirrored instead; a later request activates it.
 	path, err := uriPath(item.URI)
 	goPath := ""
+	modulePath := ""
 	if err == nil && isGoPath(path) {
 		goPath = path
+	}
+	if err == nil {
+		if base := filepath.Base(path); (base == "go.mod" || base == "go.work") && item.LanguageID == base {
+			modulePath = path
+		}
 	}
 	if err != nil || !trackedPath(path) {
 		path = ""
@@ -407,6 +423,12 @@ func (p *Proxy) didOpen(m *message) {
 			p.reserveUntrackedGo(goPath, item.Version, retained)
 		}
 		p.releaseVirtual(goPath)
+	}
+	if modulePath != "" && p.outside[modulePath] == nil {
+		// An explicitly identified module document is mirrored on open so
+		// untrackedDocument forwards its first outside-root open through
+		// the mirror.
+		p.outside[modulePath] = &document{uri: item.URI}
 	}
 	p.forwardDocument(m, path, versionedID{URI: item.URI, Version: item.Version}, []contentChange{{Text: item.Text}})
 }
