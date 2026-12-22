@@ -63,13 +63,13 @@ cd consumer
 env CGO_ENABLED=0
 go list -f '{{.GoFiles}} {{.SFiles}} {{.SysoFiles}} {{.CgoFiles}}' example.com/xbind
 stdout '^\[bind_linux_amd64.go types_linux_amd64.go\] \[bind_linux_amd64.s\] \[xlib_linux_amd64.syso xwrap_linux_amd64.syso\] \[\]$'
-go run .
+go run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 env CGO_ENABLED=1
-go run .
+go run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 env CGO_ENABLED=
-go run .
+go run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 
 # The library object is an input of the build cache.
@@ -130,25 +130,25 @@ cd ..
 # does not see the bindings under any value.
 env CGO_ENABLED=
 cd app
-logos run .
+logos run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 ! logos build ./ctl
 stderr '\[restriction::cgo_usage\] cgo is disabled'
 
 cp $WORK/gopath/src/forbid.toml logos.toml
-logos run .
+logos run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 ! logos build ./ctl
 stderr '\[restriction::cgo_usage\]'
 
 cp $WORK/gopath/src/restricted.toml logos.toml
-logos run .
+logos run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 ! logos build ./ctl
 stderr '\[restriction::cgo_usage\] package example\.com/app/ctl uses cgo and is not in cgo_allowlist'
 
 cp $WORK/gopath/src/allow.toml logos.toml
-logos run .
+logos run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 ! logos build ./ctl
 stderr 'cgo: exit status'
@@ -158,7 +158,7 @@ cp $WORK/gopath/src/deny.toml logos.toml
 ! logos build -o $WORK/deny$GOEXE .
 stderr '\[capabilities::unclassified_assembly\].*example\.com/xbind'
 cp $WORK/gopath/src/allowlisted.toml logos.toml
-logos run .
+logos run -ldflags=-linkmode=internal .
 cmp stdout $WORK/want.txt
 
 cp $WORK/gopath/src/forbid.toml logos.toml
