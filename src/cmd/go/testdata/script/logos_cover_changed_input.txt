@@ -1,0 +1,141 @@
+env GOPROXY=off
+env CGO_ENABLED=0
+go build -o $WORK/wrap$GOEXE ./wrap
+env GOCACHE=$WORK/private-cache
+env GOFLAGS='-p=1'
+env SOURCE=$PWD/p.go
+env SAVED=$WORK/saved
+
+# With no list to reload, the edit must not look like a cache miss.
+env MODE=edit
+! go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+grep 'return 2' p.go
+stderr 'input changed during build: .*[/\\]p\.go$'
+! stderr 'reading srcfiles list'
+! stdout .
+
+env MODE=clean
+go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+cp stdout paths
+exec $WORK/wrap$GOEXE check 2
+env MODE=hit
+go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+cmp stdout paths
+
+# Hide one generated file but retain the list. Restore it after cover runs,
+# so a second lookup under the old action ID would now succeed with stale data.
+exec $WORK/wrap$GOEXE hide 2
+env MODE=restore-edit
+! go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+grep 'return 3' p.go
+stderr 'input changed during build: .*[/\\]p\.go$'
+! stdout .
+env MODE=clean
+go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+cp stdout paths
+exec $WORK/wrap$GOEXE check 3
+
+# Break the private cache only after instrumentation, without editing input.
+go build -cover -toolexec='"'$WORK/wrap$GOEXE'"' .
+cp four p.go
+env MODE=broken
+! go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' .
+exists $SAVED
+stderr 'srcfiles|[Cc]ach(e|ing) .*([.]go|files)|not a directory|cannot find the path'
+! stderr 'input changed during build'
+rm $GOCACHE
+mv $SAVED $GOCACHE
+
+# A build doesn't require cached source paths. Restore the cache when the
+# compiler starts, after the optional publication has failed.
+env MODE=optional
+go build -cover -toolexec='"'$WORK/wrap$GOEXE'"' .
+exists $WORK/restored
+
+-- go.mod --
+module example.org/changed
+
+go 1.27
+-- p.go --
+package p
+func Value() int { return 1 }
+-- four --
+package p
+func Value() int { return 4 }
+-- wrap/main.go --
+package main
+
+import (
+	"bytes"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+func must(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func read(path string) []byte {
+	b, err := os.ReadFile(path)
+	must(err)
+	return b
+}
+
+func main() {
+	tool, args := os.Args[1], os.Args[2:]
+	saved := os.Getenv("SAVED")
+	if tool == "check" || tool == "hide" {
+		for line := range strings.Lines(string(read("paths"))) {
+			path := strings.TrimSpace(line)
+			if filepath.IsAbs(path) && strings.HasPrefix(path, os.Getenv("GOCACHE")+string(filepath.Separator)) && bytes.Contains(read(path), []byte("return "+args[0])) {
+				if tool == "hide" {
+					must(os.WriteFile(saved+".path", []byte(path), 0600))
+					must(os.Rename(path, saved))
+				}
+				return
+			}
+		}
+		log.Fatal("missing instrumented return ", args[0])
+	}
+
+	mode, cache := os.Getenv("MODE"), os.Getenv("GOCACHE")
+	name := strings.TrimSuffix(filepath.Base(tool), ".exe")
+	target := os.Getenv("TOOLEXEC_IMPORTPATH") == "example.org/changed" && args[0] != "-V=full"
+	if target && name == "compile" && mode == "optional" {
+		must(os.Remove(cache))
+		must(os.Rename(saved, cache))
+		must(os.WriteFile(filepath.Join(filepath.Dir(saved), "restored"), nil, 0600))
+	}
+	cmd := exec.Command(tool, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	if !target || name != "cover" {
+		return
+	}
+	switch mode {
+	case "hit":
+		log.Fatal("unexpected reinstrumentation")
+	case "broken", "optional":
+		must(os.Rename(cache, saved))
+		must(os.WriteFile(cache, nil, 0600))
+	case "edit", "restore-edit":
+		// The real tool has finished reading. Hold the wrapper open until
+		// the editor signals that the new source is visible.
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			value := "2"
+			if mode == "restore-edit" {
+				must(os.Rename(saved, string(read(saved+".path"))))
+				value = "3"
+			}
+			must(os.WriteFile(os.Getenv("SOURCE"), []byte("package p\nfunc Value() int { return "+value+" }\n"), 0600))
+		}()
+		<-done
+	}
+}
