@@ -471,7 +471,12 @@ func analyzePreWalk(fn *ir.Func) {
 	ro.Init(fn)
 	sv := make(map[ir.Node]ir.Node)
 	scs := make(map[*ir.Name]*types.Type)
+	numNodes := 0
+	countNodes := base.Debug.CompileQueueWork == 1
 	ir.Visit(fn, func(n ir.Node) {
+		if countNodes {
+			numNodes++
+		}
 		switch n.Op() {
 		case ir.OCONVIFACE:
 			x := n.(*ir.ConvExpr).X
@@ -496,4 +501,7 @@ func analyzePreWalk(fn *ir.Func) {
 	})
 	staticValues = sv
 	shapeConvSources = scs
+	if countNodes {
+		fn.NumPreWalkNodes = int32(numNodes)
+	}
 }

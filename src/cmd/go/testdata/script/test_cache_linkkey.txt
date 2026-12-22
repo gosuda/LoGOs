@@ -11,6 +11,10 @@ env GOFLAGS=-trimpath
 
 # Both test inputs must be older than the test cache's mtime cutoff.
 sleep 2s
+
+# Forced requests on a fresh cache always link and execute.
+go run repeat.go 1 go test -v -x -count=1 ./p
+
 go test -v -x -ldflags=-v ./p
 stderr -count=1 '[/\\]link(\.exe)?"? -'
 stderr -count=1 ' -test\.paniconexit0\b'
@@ -31,6 +35,9 @@ go test -v -x ./p
 ! stderr '[/\\]link(\.exe)?"? -'
 ! stderr ' -test\.paniconexit0\b'
 stdout 'version1 first one'
+
+# The installed association serves repeats without links, runs or copies.
+go run repeat.go 0 go test -v -x ./p
 
 # Remove just the original link action's log, leaving the binary log intact.
 go run evict.go cold.err
@@ -114,6 +121,84 @@ func TestVersion(t *testing.T) {
 first
 -- p/other.txt --
 replacement
+-- repeat.go --
+package main
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+)
+
+func main() {
+	want, err := strconv.Atoi(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	link := regexp.MustCompile(`[/\\]link(\.exe)?"? -`)
+	run := regexp.MustCompile(` -test\.paniconexit0\b`)
+	before := executables()
+	for i := range 20 {
+		var stdout, stderr bytes.Buffer
+		cmd := exec.Command(os.Args[2], os.Args[3:]...)
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			log.Fatalf("request %d: %v\n%s%s", i, err, &stdout, &stderr)
+		}
+		links := len(link.FindAll(stderr.Bytes(), -1))
+		runs := len(run.FindAll(stderr.Bytes(), -1))
+		cached := bytes.Contains(stdout.Bytes(), []byte("(cached)"))
+		if links != want || runs != want || cached != (want == 0) {
+			log.Fatalf("request %d: links=%d runs=%d cached=%t, want %d links and runs\n%s%s", i, links, runs, cached, want, &stdout, &stderr)
+		}
+	}
+	if after := executables(); want == 0 && after != before {
+		log.Fatalf("cached executables went from %d to %d", before, after)
+	}
+}
+
+func executables() (n int) {
+	err := filepath.WalkDir(os.Getenv("GOCACHE"), func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		found, err := isExecutable(path)
+		if found {
+			n++
+		}
+		return err
+	})
+	if err != nil {
+		log.Fatal(err)
+	}
+	return n
+}
+
+func isExecutable(path string) (bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	size, err := f.Read(head)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, err
+	}
+	for _, magic := range []string{"\x7fELF", "\x00asm", "\xcf\xfa\xed\xfe", "\xce\xfa\xed\xfe", "MZ"} {
+		if bytes.HasPrefix(head[:size], []byte(magic)) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
 -- evict.go --
 package main
 

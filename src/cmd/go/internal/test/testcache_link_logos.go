@@ -78,24 +78,3 @@ func splitTestTime(output []byte, importPath string) (before, after []byte, ok b
 	}
 	return output[:len(output)-len(rest)], rest[end:], true
 }
-
-func (c *runCache) useCachedCoverage(store cache.Cache, a *work.Action, testID, inputsID cache.ActionID) bool {
-	if testCoverProfile == "" && c.covMeta == (cache.ActionID{}) {
-		return true
-	}
-	profile, _, err := cache.GetFile(store, coverProfileAndInputKey(testID, inputsID, c.covMeta))
-	if err != nil {
-		if cache.DebugTest {
-			if testCoverProfile != "" {
-				fmt.Fprintf(os.Stderr, "testcache: %s: cached cover profile missing: %v\n", a.Package.ImportPath, err)
-			} else {
-				fmt.Fprintf(os.Stderr, "testcache: %s: coverage metadata changed, re-running test: %v\n", a.Package.ImportPath, err)
-			}
-		}
-		return false
-	}
-	if testCoverProfile != "" {
-		mergeCoverProfile(profile)
-	}
-	return true
-}

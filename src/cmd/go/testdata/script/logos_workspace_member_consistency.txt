@@ -190,6 +190,10 @@ logos work use ./link/../mod
 logos list ./link/../mod
 [GOOS:windows] stdout '^example.com/sibling$'
 [!GOOS:windows] stdout '^example.com/member$'
+logos list ./link/../mod/...
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+[!GOOS:windows] ! stdout '^example.com/sibling$'
 
 # ../mod and ./../mod name the same physical member from a symlinked
 # working directory. A missing leaf stays below its physical parent and is
@@ -204,6 +208,9 @@ logos list ../mod
 [GOOS:windows] stdout '^example.com/sibling$'
 [!GOOS:windows] stdout '^example.com/member$'
 logos list ./../mod
+[GOOS:windows] stdout '^example.com/sibling$'
+[!GOOS:windows] stdout '^example.com/member$'
+logos list ../mod/...
 [GOOS:windows] stdout '^example.com/sibling$'
 [!GOOS:windows] stdout '^example.com/member$'
 logos list -e -json ../lexonly ../mod

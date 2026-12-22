@@ -86,7 +86,8 @@ type Proxy struct {
 	hintSem chan struct{}
 	st      store
 	// Only clientLoop accesses versions of Go documents outside the store.
-	untrackedGo map[string]int
+	untrackedGo    map[string]int
+	plaintextHover bool
 
 	mu            sync.Mutex
 	files         map[string]*lowered

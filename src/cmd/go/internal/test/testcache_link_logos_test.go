@@ -6,6 +6,8 @@ package test
 
 import (
 	"bytes"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +64,7 @@ func TestCacheLinkResult(t *testing.T) {
 	initial.tryContentResult(t.Context(), store, a, "binary")
 	content := initial.id2
 	put(t, content, log)
-	result := testAndInputKey(content, inputs)
+	result := initial.resultKey(content, inputs)
 	const raw = "message\nok  \texample.org/p\t0.123s\tcoverage: 100.0% of statements\n"
 	const rendered = "message\nok  \texample.org/p\t(cached)\tcoverage: 100.0% of statements\n"
 	put(t, result, []byte(raw))
@@ -109,6 +111,51 @@ func TestCacheLinkResult(t *testing.T) {
 			t.Fatal("published an expired result")
 		}
 	})
+	t.Run("coverage profile", func(t *testing.T) {
+		merged, err := os.Create(filepath.Join(t.TempDir(), "cover.out"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldProfile, oldMode, oldExpire, oldFile := testCoverProfile, cfg.BuildCoverMode, testCacheExpire, coverMerge.f
+		t.Cleanup(func() {
+			testCoverProfile, cfg.BuildCoverMode, testCacheExpire, coverMerge.f = oldProfile, oldMode, oldExpire, oldFile
+			if err := merged.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		testCoverProfile, cfg.BuildCoverMode, coverMerge.f = merged.Name(), "set", merged
+		profile := cache.Subkey(result, "coverprofile")
+		const row = "example.org/p/p.go:1.1,2.2 1 1\n"
+		check := func(name string, hit bool, want string) {
+			t.Helper()
+			var probe runCache
+			if got := probe.tryLinkResult(t.Context(), store, a, "link"); got != hit {
+				t.Fatalf("%s: link hit = %t, want %t", name, got, hit)
+			}
+			if data, err := os.ReadFile(merged.Name()); err != nil || string(data) != want {
+				t.Fatalf("%s: merged profile = %q, %v; want %q", name, data, err, want)
+			}
+		}
+		check("missing profile", false, "")
+		put(t, profile, []byte("mode: set\n"+row+"example.org/p/p.go:3.1,4.2 1 x\n"))
+		check("malformed row", false, "")
+		var rejected runCache
+		rejected.tryLinkResult(t.Context(), store, a, "rejected")
+		rejected.tryContentResult(t.Context(), store, a, "binary")
+		if _, err := store.Get(testResultLinkKey(rejected.id1)); err == nil || rejected.buf != nil {
+			t.Fatal("published a result with a malformed cover profile")
+		}
+		put(t, profile, []byte("mode: set\n"+row))
+		check("valid profile", true, row)
+		old, err := store.Get(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(20 * time.Millisecond)
+		put(t, result, []byte(raw))
+		testCacheExpire = old.Time.Add(time.Nanosecond)
+		check("expired profile", false, row)
+	})
 	t.Run("missing coverage metadata", func(t *testing.T) {
 		probe := runCache{covMeta: cache.ActionID{1}}
 		probe.tryLinkResult(t.Context(), store, a, "cover")
@@ -128,7 +175,7 @@ func TestCacheLinkResult(t *testing.T) {
 		if probe.covMeta == (cache.ActionID{}) {
 			t.Fatal("did not compute coverage metadata")
 		}
-		cache.PutNoVerify(store, coverProfileAndInputKey(content, inputs, probe.covMeta), bytes.NewReader(nil))
+		put(t, probe.resultKey(content, inputs), []byte(raw))
 		var incomplete runCache
 		if incomplete.tryLinkResult(t.Context(), store, aCov, "link") || incomplete.buf != nil {
 			t.Fatal("accepted a hit with incomplete coverage metadata")
