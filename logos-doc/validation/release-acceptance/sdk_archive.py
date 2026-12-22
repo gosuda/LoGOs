@@ -237,7 +237,7 @@ def smoke(root: Path, work: Path, report: Receipt, evidence: Path) -> None:
             raise ValueError(f'expected packaged driver {formatter}')
         info['gofmt'] = str(formatter)
         probe = work / 'gofmt-probe.go'
-        probe.write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+        probe.write_bytes(b'package main\n\nfunc main() {}\n')
         run(f'{phase}-gofmt', work, formatter, '-l', probe, expected='')
 
     identify('cold', root)

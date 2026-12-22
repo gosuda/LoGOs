@@ -12,6 +12,7 @@ import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypedDict
+from unittest import mock
 
 import sdk_archive
 
@@ -296,6 +297,37 @@ class SDKArchiveTests(unittest.TestCase):
         report = self.qualify('failed')
         self.assertEqual(report['sha256'], digest)
         self.assertIn('gofmt', report['failure'])
+
+    def test_formatter_probe_under_windows_text_mode(self) -> None:
+        sdk = self.work.resolve() / 'sdk'
+        tools = sdk / self.tools
+        for tool in (*(tools / name for name in ('compile', 'asm', 'link')),
+                     *(sdk / 'bin' / name for name in ('go', 'logos', 'gofmt'))):
+            path = tool.with_name(tool.name + sdk_archive.EXE)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+            path.chmod(0o755)
+        self.evidence.mkdir(parents=True)
+        report = sdk_archive.initial_report(self.revision, self.archive.name, self.target)
+        write_text = Path.write_text
+
+        def windows_text(path: Path, data: str, encoding: str | None = None,
+                         errors: str | None = None, newline: str | None = None) -> int:
+            return write_text(path, data, encoding=encoding, errors=errors,
+                              newline='\r\n' if newline is None else newline)
+
+        def tool(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            output = ''
+            if argv[1] == 'env':
+                output = '\n'.join([str(sdk), str(tools), *self.target.split('/')])
+            elif argv[1] == '-l' and b'\r' in Path(argv[2]).read_bytes():
+                output = argv[2]
+            return subprocess.CompletedProcess(argv, 0, output, '')
+
+        with mock.patch.object(Path, 'write_text', windows_text), \
+                mock.patch.object(subprocess, 'run', tool), \
+                self.assertRaisesRegex(ValueError, 'unexpected Go version'):
+            sdk_archive.smoke(sdk, self.work, report, self.evidence)
 
     def test_native_relocation(self) -> None:
         members = ('bin/go', 'bin/logos', 'bin/gofmt', 'src', 'lib', 'go.env', 'VERSION', 'pkg/include', self.tools)
