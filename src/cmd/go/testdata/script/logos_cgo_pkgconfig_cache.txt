@@ -85,6 +85,12 @@ go list -e -json ./answer
 stdout '"Stale": true'
 stdout '"Incomplete": true'
 stdout 'answer metadata unavailable'
+go list -e -json .
+stdout '"Incomplete": true'
+stdout 'answer metadata unavailable'
+go list -e -json=Incomplete,Stale .
+stdout '"Incomplete": true'
+! stdout 'DepsErrors'
 ! go list -export -json ./answer
 stderr 'answer metadata unavailable'
 cp invalid libs
