@@ -1,3 +1,4 @@
+[GODEBUG:gocacheverify=1] skip
 # Keep the helper build out of the private cache being damaged.
 cp check.go.txt $WORK/check.go
 mkdir $WORK/'with space'
