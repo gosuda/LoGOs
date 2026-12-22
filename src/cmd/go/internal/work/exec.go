@@ -1750,7 +1750,7 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 	}
 
 	// Toolchain-dependent configuration, shared with b.linkSharedActionID.
-	b.printLinkerConfig(keyHash, p)
+	b.printLinkerConfig(keyHash, a)
 
 	if p.Internal.BuildInfo != nil && linkOnlyVCS(p) {
 		writeLinkModInfo(keyHash.group("stamps"), p)
@@ -1782,7 +1782,7 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 	return keyHash.sum()
 }
 
-func (b *Builder) printLinkerConfig(keyHash actionHash, p *load.Package) {
+func (b *Builder) printLinkerConfig(keyHash actionHash, a *Action) {
 	h := keyHash.group("flags")
 	switch cfg.BuildToolchainName {
 	default:
@@ -1792,10 +1792,10 @@ func (b *Builder) printLinkerConfig(keyHash actionHash, p *load.Package) {
 		linkID := b.toolID("link")
 		keyHash.recordTool("link", linkID)
 		fmt.Fprintf(h, "link %s %q %s\n", linkID, forcedLdflags, ldBuildmode)
-		if p != nil {
-			fmt.Fprintf(h, "linkflags %q\n", p.Internal.Ldflags)
+		if a != nil && a.Package != nil && a.Mode != "go build -buildmode=shared" {
+			fmt.Fprintf(h, "linkflags %q\n", a.Package.Internal.Ldflags)
 		}
-		logosHashLinkPolicy(keyHash.group("policy"), p)
+		logosHashLinkPolicy(keyHash.group("policy"), a)
 
 		// GOARM, GOMIPS, etc.
 		key, val, _ := cfg.GetArchEnv()
@@ -2092,7 +2092,7 @@ func (b *Builder) linkSharedActionID(a *Action) cache.ActionID {
 	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
 
 	// Toolchain-dependent configuration, shared with b.linkActionID.
-	b.printLinkerConfig(keyHash, nil)
+	b.printLinkerConfig(keyHash, a)
 	h = keyHash.group("deps")
 
 	// Input files.

@@ -114,6 +114,7 @@ type Action struct {
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
+	logosLinkPolicy  []byte
 
 	IgnoreFail      bool // whether to run f even if dependencies fail
 	buggyInstall    bool // is this a buggy install (see -linkshared)?
@@ -997,9 +998,9 @@ func (b *Builder) LinkAction(s *modload.Loader, mode, depMode BuildMode, p *load
 		// dependencies of a (except a1) must have completed building and have
 		// recorded their build IDs.
 		a1.Deps = append(a1.Deps, &Action{Mode: "nop", Deps: a.Deps[1:]})
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	if mode == ModeInstall || mode == ModeBuggyInstall {
 		a = b.installAction(a, mode)
@@ -1242,9 +1243,9 @@ func (b *Builder) linkSharedAction(s *modload.Loader, mode, depMode BuildMode, s
 			}
 		}
 		b.addTransitiveLinkDeps(s, a, a1, shlib)
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	// Install result.
 	if (mode == ModeInstall || mode == ModeBuggyInstall) && a.Actor != nil {
