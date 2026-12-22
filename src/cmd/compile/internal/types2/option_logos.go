@@ -105,8 +105,7 @@ func logosOptionRepr(o *Option) Type {
 
 // LogosOptionRepr reports the lowered representation of an option type:
 // the bare payload for nil-admitting payloads, and struct{Value E;
-// Present bool} otherwise (the shape of logos/rt.Option[E]). Export
-// writers erase options to this representation at the package boundary.
+// Present bool} otherwise. This layout is not the Go-facing type of a wrapped option.
 func LogosOptionRepr(o *Option) Type { return logosOptionRepr(o) }
 
 // LogosRTPackage finds the transitive dependency logos/rt of pkg, or nil
@@ -139,12 +138,9 @@ func LogosRTPackage(pkg *Package) *Package {
 	return nil
 }
 
-// LogosOptionExportType reports the Go-facing type to write at the export
-// boundary for o: nil for nil-admitting payloads (the caller keeps the
-// bare payload erasure) and for wrapped options when rt is nil, and the
-// instantiated logos/rt.Option[E] for a wrapped option when rt names the
-// reachable logos/rt package. A nil result means the caller keeps the
-// layout struct shape from LogosOptionRepr.
+// LogosOptionExportType returns the instantiated logos/rt.Option[E] for a
+// wrapped option. A nil result is valid only for a bare option; otherwise
+// the writer must reject the export.
 func LogosOptionExportType(rt *Package, o *Option, ctxt *Context) Type {
 	if o == nil || LogosOptionIsBare(o.Elem) {
 		return nil

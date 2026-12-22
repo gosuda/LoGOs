@@ -1,0 +1,227 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok errdefer-optional-sees-bumped-original$'
+stdout '^ok errdefer-hand-oracle-agrees$'
+stdout '^ok errdefer-absent-skips-evaluation$'
+stdout '^ok scope-optional-sees-bumped-original$'
+stdout '^ok scope-hand-oracle-agrees$'
+stdout '^ok scope-absent-skips-evaluation$'
+stdout '^ok defer-optional-sees-bumped-original$'
+stdout '^ok defer-hand-oracle-agrees$'
+stdout '^ok defer-absent-skips-evaluation$'
+stdout '^ok defer-pair-optional-sees-bumped-original$'
+stdout '^ok defer-pair-hand-oracle-agrees$'
+stdout '^ok defer-pair-absent-skips-evaluation$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+var errPrimary = errors.New("primary")
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+type V struct{ n int }
+
+var seenN int
+var seenArg int
+var seenArg2 int
+var calls int
+var bumpCalls int
+var pairCalls int
+
+// Record has a value receiver, so it runs on the receiver value
+// bound when the defer statement executes.
+func (v V) Record(arg int) {
+	calls++
+	seenN = v.n
+	seenArg = arg
+}
+
+// RecordErr is Record on the try-defer path: it returns error so the
+// deferred call can use the trailing try operator.
+func (v V) RecordErr(arg int) error {
+	calls++
+	seenN = v.n
+	seenArg = arg
+	return nil
+}
+
+func (v V) RecordPair(a, b int) error {
+	calls++
+	seenN = v.n
+	seenArg = a
+	seenArg2 = b
+	return nil
+}
+
+func bump(p *V?) int {
+	bumpCalls++
+	if p != nil {
+		p.n = p.n + 1
+	}
+	return 42
+}
+
+func pair(p *V?) (int, int) {
+	pairCalls++
+	if p != nil {
+		p.n = p.n + 1
+	}
+	return 42, 7
+}
+
+func reset() *V {
+	seenN, seenArg, seenArg2, calls, bumpCalls, pairCalls = 0, 0, 0, 0, 0, 0
+	return &V{n: 1}
+}
+
+// Argument evaluation bumps the original struct from 1 to 2 before
+// the value receiver is bound, so Record sees 2. Rebinding p to a
+// different struct afterwards must not redirect the receiver.
+func errPath(p *V?) (err error) {
+	errdefer p?.Record(bump(p))
+	p = &V{n: 99}
+	return errPrimary
+}
+
+// hand oracle evaluates the argument first, then copies the receiver, as plain defer binds it.
+func errHand(p *V) (err error) {
+	arg := bump(p)
+	recv := *p
+	defer recv.Record(arg)
+	p = &V{n: 99}
+	return errPrimary
+}
+
+func scopePath(p *V?) error {
+	{
+		scope defer p?.Record(bump(p))
+		p = &V{n: 99}
+	}
+	return nil
+}
+
+func scopeHand(p *V) {
+	arg := bump(p)
+	recv := *p
+	defer recv.Record(arg)
+	p = &V{n: 99}
+}
+
+func deferPath(p *V?) error {
+	defer p?.RecordErr(bump(p))?
+	p = &V{n: 99}
+	return nil
+}
+
+// hand oracle evaluates the argument first, then copies the receiver, as plain defer binds it.
+func deferHand(p *V) error {
+	arg := bump(p)
+	recv := *p
+	defer recv.RecordErr(arg)?
+	p = &V{n: 99}
+	return nil
+}
+
+func deferPairPath(p *V?) error {
+	defer p?.RecordPair(pair(p))?
+	p = &V{n: 99}
+	return nil
+}
+
+// hand oracle evaluates the argument first, then copies the receiver, as plain defer binds it.
+func deferPairHand(p *V) error {
+	a, b := pair(p)
+	recv := *p
+	defer recv.RecordPair(a, b)?
+	p = &V{n: 99}
+	return nil
+}
+
+func main() {
+	orig := reset()
+	gotErr := errPath(orig)
+	errN, errArg, errCalls, errBumps := seenN, seenArg, calls, bumpCalls
+	check("errdefer-optional-sees-bumped-original", errors.Is(gotErr, errPrimary) && errN == 2 && errArg == 42 && errCalls == 1 && errBumps == 1 && orig.n == 2)
+
+	origHand := reset()
+	handErr := errHand(origHand)
+	check("errdefer-hand-oracle-agrees", errors.Is(handErr, errPrimary) && seenN == errN && seenArg == errArg && calls == errCalls && bumpCalls == errBumps && origHand.n == 2)
+
+	reset()
+	absentErr := errPath(nil)
+	check("errdefer-absent-skips-evaluation", errors.Is(absentErr, errPrimary) && calls == 0 && bumpCalls == 0)
+
+	origScope := reset()
+	scopeErr := scopePath(origScope)
+	scopeN, scopeArg, scopeCalls, scopeBumps := seenN, seenArg, calls, bumpCalls
+	check("scope-optional-sees-bumped-original", scopeErr == nil && scopeN == 2 && scopeArg == 42 && scopeCalls == 1 && scopeBumps == 1 && origScope.n == 2)
+
+	origScopeHand := reset()
+	scopeHand(origScopeHand)
+	check("scope-hand-oracle-agrees", seenN == scopeN && seenArg == scopeArg && calls == scopeCalls && bumpCalls == scopeBumps && origScopeHand.n == 2)
+
+	reset()
+	check("scope-absent-skips-evaluation", scopePath(nil) == nil && calls == 0 && bumpCalls == 0)
+
+	origDefer := reset()
+	deferErr := deferPath(origDefer)
+	deferN, deferArg, deferCalls, deferBumps := seenN, seenArg, calls, bumpCalls
+	check("defer-optional-sees-bumped-original", deferErr == nil && deferN == 2 && deferArg == 42 && deferCalls == 1 && deferBumps == 1 && origDefer.n == 2)
+
+	origDeferHand := reset()
+	deferHandErr := deferHand(origDeferHand)
+	check("defer-hand-oracle-agrees", deferHandErr == nil && seenN == deferN && seenArg == deferArg && calls == deferCalls && bumpCalls == deferBumps && origDeferHand.n == 2)
+
+	reset()
+	check("defer-absent-skips-evaluation", deferPath(nil) == nil && calls == 0 && bumpCalls == 0)
+
+	origPair := reset()
+	pairErr := deferPairPath(origPair)
+	pairN, pairArg, pairArg2, pairCallCount, pairProdCount := seenN, seenArg, seenArg2, calls, pairCalls
+	check("defer-pair-optional-sees-bumped-original", pairErr == nil && pairN == 2 && pairArg == 42 && pairArg2 == 7 && pairCallCount == 1 && pairProdCount == 1 && origPair.n == 2)
+
+	origPairHand := reset()
+	pairHandErr := deferPairHand(origPairHand)
+	check("defer-pair-hand-oracle-agrees", pairHandErr == nil && seenN == pairN && seenArg == pairArg && seenArg2 == pairArg2 && calls == pairCallCount && pairCalls == pairProdCount && origPairHand.n == 2)
+
+	reset()
+	pairAbsentErr := deferPairPath(nil)
+	check("defer-pair-absent-skips-evaluation", pairAbsentErr == nil && calls == 0 && pairCalls == 0 && bumpCalls == 0)
+
+	if failed {
+		os.Exit(1)
+	}
+}

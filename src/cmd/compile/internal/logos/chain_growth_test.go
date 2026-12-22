@@ -88,6 +88,27 @@ func TestLambdaLowerGrowthBound(t *testing.T) {
 	assertGrowthBound(t, "lambdagrowth.lgo", lambdaGrowthSrc, func(out string) bool { return !strings.Contains(out, "=>") })
 }
 
+func TestChainNestedStatementOwnership(t *testing.T) {
+	const depth = 96
+	src := `package main
+func main() {
+	xs := []int{1, 2}
+` + strings.Repeat("{\n", depth) + `
+	if false {} ` + strings.Repeat("else if false {} ", 32) + `else if func() bool {
+		return len(xs.map(x => x + 1)) > 0
+	}() {
+		func() { _ = xs.map(x => x + 2) }()
+	}
+	for func() bool { return len(xs.map(x => x + 3)) == 0 }() {
+		break
+	}
+` + strings.Repeat("}\n", depth) + "}\n"
+	out := lowerSnippetSrc(t, "nestedchains.lgo", src)
+	if strings.Contains(out, ".map(") || strings.Count(out, "_e := range ") != 3 {
+		t.Fatalf("want one loop per nested chain:\n%s", out)
+	}
+}
+
 func TestChainMultiCallOneLoopShape(t *testing.T) {
 	src := "package main\n\nfunc main() {\nprobeItems := []int{3, 1, 4}\nprobeOut := probeItems.filter(probeX => probeX > 1).map(probeX => probeX * 2).take(2)\n_ = probeOut\n}\n"
 	out := lowerSnippetSrc(t, "chainshape.lgo", src)

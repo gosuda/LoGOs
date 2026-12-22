@@ -1,0 +1,128 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+# Build the checker on the host before GOOS/GOARCH below retarget it.
+go build -o $WORK/check$GOEXE check.go
+
+env CGO_ENABLED=0
+env GOOS=android
+env GOARCH=arm64
+
+mkdir srcsecond
+cp srcfirst/go.mod srcsecond/go.mod
+cp srcfirst/logos.toml srcsecond/logos.toml
+cp srcfirst/pair.lgo srcsecond/pair.lgo
+
+# Two modules with the same path and source share one lowering cache
+# entry. Each compiled file's adjusted positions must name its own
+# pair.lgo at the original lines, not the other module's file.
+cd srcfirst
+logos list -compiled -f '{{index .CompiledGoFiles 0}}' .
+cp stdout $WORK/first.compiled
+exec $WORK/check$GOEXE $WORK/first.compiled pair.lgo
+
+cd ../srcsecond
+logos list -compiled -f '{{index .CompiledGoFiles 0}}' .
+cp stdout $WORK/second.compiled
+exec $WORK/check$GOEXE $WORK/second.compiled pair.lgo
+
+-- check.go --
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func checkPos(fs *token.FileSet, pos token.Pos, file string, line int, what string) {
+	got := fs.PositionFor(pos, true)
+	if got.Filename != file || got.Line != line {
+		fail("%s: adjusted position %s:%d, want %s:%d", what, got.Filename, got.Line, file, line)
+	}
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fail("usage: check <compiled-files> <pair.lgo>")
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fail("read %s: %v", os.Args[1], err)
+	}
+	compiled := strings.TrimSpace(string(data))
+	want, err := filepath.Abs(os.Args[2])
+	if err != nil {
+		fail("abs %s: %v", os.Args[2], err)
+	}
+	fs := token.NewFileSet()
+	f, err := parser.ParseFile(fs, compiled, nil, 0)
+	if err != nil {
+		fail("parse %s: %v", compiled, err)
+	}
+	seen := 0
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "Raw" {
+					continue
+				}
+				checkPos(fs, d.Pos(), want, 3, "Raw")
+				lit, ok := vs.Values[0].(*ast.BasicLit)
+				if !ok {
+					fail("Raw: value is %T, want a string literal", vs.Values[0])
+				}
+				// Raw string content is data, not a directive:
+				// lowering must keep it byte for byte.
+				if lit.Value != "`\n//line pair.lgo:999:1\nstill raw`" {
+					fail("Raw literal changed: got %q, want %q", lit.Value, "`\n//line pair.lgo:999:1\nstill raw`")
+				}
+				seen++
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "Value" {
+				continue
+			}
+			checkPos(fs, d.Pos(), want, 7, "Value")
+			seen++
+		}
+	}
+	if seen != 2 {
+		fail("%s: checked %d declarations, want Raw and Value", compiled, seen)
+	}
+}
+
+-- srcfirst/go.mod --
+module example.com/pair
+
+go 1.27
+-- srcfirst/logos.toml --
+[build]
+cgo = "forbid"
+-- srcfirst/pair.lgo --
+package pair
+
+const Raw = `
+//line pair.lgo:999:1
+still raw`
+
+func Value() int { return 7 }

@@ -254,7 +254,15 @@ func (fl *fileLower) lowerOptions() {
 func (fl *fileLower) lowerOptNode(n syntax.Node) {
 	switch n := n.(type) {
 	case *syntax.CallStmt:
-		if fl.markOptDeferGo(n) {
+		if fl.markOptDeferGo(n.Call, n.Tok) {
+			return
+		}
+	case *syntax.ErrdeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
+			return
+		}
+	case *syntax.ScopeDeferStmt:
+		if fl.markOptDeferGo(n.Call, syntax.Defer) {
 			return
 		}
 	case *syntax.CallExpr:
@@ -1995,7 +2003,13 @@ func (fl *fileLower) lowerOptCallExpr(e *syntax.CallExpr) syntax.Expr {
 		if len(e.ArgList) == 1 {
 			if tup, ok := types2.Unalias(fl.optType(e.ArgList[0])).(*types2.Tuple); ok && tup.Len() > 1 {
 				targets = fl.callTargetsN(e, sig, tup.Len())
-				e.ArgList[0] = fl.wrapTuple(fl.lowerOptExpr(e.ArgList[0]), tupleTypes(tup), targets)
+				arg := fl.lowerOptExpr(e.ArgList[0])
+				if producer, ok := syntax.Unparen(arg).(*syntax.CallExpr); ok && fl.methodExprCallee(producer.Fun) != nil {
+					if consumer, ok := splitCall(fl.src, fl.off(e.Pos())); ok && len(consumer.args) == 1 {
+						fl.wrapSpan[arg] = trimSpan(fl.src, consumer.args[0])
+					}
+				}
+				e.ArgList[0] = fl.wrapTuple(arg, tupleTypes(tup), targets)
 				return e
 			}
 		}
@@ -2016,18 +2030,8 @@ func (fl *fileLower) lowerOptCallExpr(e *syntax.CallExpr) syntax.Expr {
 // visible: calling through a view is unqualified at the call site, so the
 // argument wrapping needs the same unqualified signature.
 func optSigType(t types2.Type) *types2.Signature {
-	for {
-		u := types2.Unalias(t)
-		switch q := u.(type) {
-		case *types2.ConstView:
-			t = q.Elem
-		case *types2.ReadonlyDescendants:
-			t = q.Elem
-		default:
-			sig, _ := u.(*types2.Signature)
-			return sig
-		}
-	}
+	sig, _ := stripTypeWrappers(t).(*types2.Signature)
+	return sig
 }
 
 func (fl *fileLower) callSig(e *syntax.CallExpr) *types2.Signature {
@@ -2116,12 +2120,17 @@ func (fl *fileLower) instCallSig(fun syntax.Expr) *types2.Signature {
 }
 
 func (fl *fileLower) methodExprReceiver(fun syntax.Expr, sig *types2.Signature) types2.Type {
-	if sig.Recv() != nil {
-		if sel := fl.methodExprCallee(fun); sel != nil {
-			return fl.optType(sel.X)
-		}
+	if sig == nil || sig.Recv() == nil {
+		return nil
 	}
-	return nil
+	sel := fl.methodExprCallee(fun)
+	if sel == nil {
+		return nil
+	}
+	if choice := fl.pkg.info.Selections[sel]; choice != nil && choice.Kind() == types2.MethodExpr && choice.Recv() != nil {
+		return choice.Recv()
+	}
+	return fl.optType(syntax.Unparen(sel.X))
 }
 
 func (fl *fileLower) callTargets(e *syntax.CallExpr, sig *types2.Signature) []types2.Type {
@@ -2368,11 +2377,11 @@ type optDeferGoWork struct {
 	argsBound bool
 }
 
-func (fl *fileLower) markOptDeferGo(s *syntax.CallStmt) bool {
-	e, ok := syntax.Unparen(s.Call).(*syntax.CallExpr)
+func (fl *fileLower) markOptDeferGo(expr syntax.Expr, tok syntax.Token) bool {
+	e, ok := syntax.Unparen(expr).(*syntax.CallExpr)
 	try := false
-	if t, isTry := syntax.Unparen(s.Call).(*syntax.TryExpr); isTry {
-		if s.Tok != syntax.Defer {
+	if t, isTry := syntax.Unparen(expr).(*syntax.TryExpr); isTry {
+		if tok != syntax.Defer {
 			return false
 		}
 		inner, ok := syntax.Unparen(t.X).(*syntax.CallExpr)
@@ -2853,6 +2862,7 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 	pos := v.Pos()
 	params := make([]*syntax.Field, n)
 	results := make([]*syntax.Field, n)
+	resultVars := make([]*types2.Var, n)
 	tmps := make([]syntax.Expr, n)
 	rets := make([]syntax.Expr, n)
 	retTexts := make([]string, n)
@@ -2870,8 +2880,14 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 			base.Fatalf("logos: cannot spell type %s of the option wrap at %s", rt, pos.String())
 		}
 		results[i] = at(&syntax.Field{Type: nt}, pos)
+		resultVars[i] = types2.NewParam(pos, fl.pkg.tpkg, "", rt)
 		rTexts[i] = et
 		pt, pet, ok := fl.spellLoweredBoth(recs[i], pos)
+		if !ok && types2.AssignableTo(recs[i], rt) {
+			if wrap, _ := fl.needsWrap(v, recs[i], rt); !wrap {
+				pt, pet, ok = fl.spellLoweredBoth(rt, pos)
+			}
+		}
 		if !ok {
 			base.Fatalf("logos: cannot spell type %s of the option wrap at %s", recs[i], pos.String())
 		}
@@ -2905,8 +2921,16 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 	))
 	fl.wrapSpan[out] = vs
 	fl.wrapOwner[out] = fl.nextWrapID()
-	// The IIFE has no recorded type: carrying v's tuple type onto it would
-	// make a parent multi-result context wrap the call a second time.
+	wrappedResults := types2.NewTuple(resultVars...)
+	if m := fl.pkg.info.Types; m != nil {
+		tv := m[v]
+		tv.Type = wrappedResults
+		m[out] = tv
+	} else {
+		tv := v.GetTypeInfo()
+		tv.Type = wrappedResults
+		out.SetTypeInfo(tv)
+	}
 	return out
 }
 

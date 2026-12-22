@@ -20,3 +20,8 @@ GOEXPERIMENT=logosarena,nogreenteagc $t go test -count=1 -short runtime -run '^T
 # The ejected opt-in guard compiles only under the logosejected tag, so the
 # untagged run never executes it: run the ejected variant explicitly.
 $t go test -count=1 -short -tags logosejected logos/net/http
+# The schedule and publication tests of the conc leak watch compile only
+# under the logostestprogress tag, so the untagged runs never execute
+# them: run the tagged variant explicitly. The wrapper drops
+# LOGOSCONC_TESTPROGRESS, so the watch of init writes no progress.
+$t go test -count=1 -race -tags logostestprogress logos/internal/conc

@@ -1,0 +1,53 @@
+[!symlink] skip 'requires symlinks'
+[GOOS:windows] skip 'Windows resolves .. before following directory symlinks'
+
+env GOPROXY=off
+mkdir real/child
+symlink link -> real/child
+
+# Both roots declare the same module. A clean absolute use selects the local copy.
+echo 'use "'$GOPATH'/src/member"'
+cp stdout use
+cat header use
+cp stdout go.work
+go list -f '{{.ImportPath}} {{.GoFiles}}' example.com/member example.com/member/sub
+stdout '^example\.com/member \[local\.go\]$'
+stdout '^example\.com/member/sub \[local_sub\.go\]$'
+
+# The clean physical directory is the reference for both packages.
+echo 'use "'$GOPATH'/src/real/member"'
+cp stdout use
+cat header use
+cp stdout go.work
+go list -f '{{.ImportPath}} {{.GoFiles}}' example.com/member example.com/member/sub
+cp stdout physical.want
+
+# Write the spelling literally: following link before .. selects real/member.
+# Plain Go cleans link/.. lexically and cannot open the physical member, so exercise this unclean path via the LoGOs driver; clean paths stay on plain Go.
+echo 'use "'$GOPATH'/src/link/../member"'
+cp stdout use
+cat header use
+cp stdout go.work
+logos list -f '{{.ImportPath}} {{.GoFiles}}' example.com/member example.com/member/sub
+stdout '^example\.com/member \[physical\.go\]$'
+stdout '^example\.com/member/sub \[physical_sub\.go\]$'
+cmp stdout physical.want
+
+-- header --
+go 1.22
+-- member/go.mod --
+module example.com/member
+
+go 1.22
+-- member/local.go --
+package member
+-- member/sub/local_sub.go --
+package sub
+-- real/member/go.mod --
+module example.com/member
+
+go 1.22
+-- real/member/physical.go --
+package member
+-- real/member/sub/physical_sub.go --
+package sub

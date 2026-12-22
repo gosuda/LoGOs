@@ -6,16 +6,19 @@ package load
 
 import (
 	"context"
+	"errors"
 	"internal/testenv"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/modinfo"
 	"cmd/go/internal/modload"
 
 	"golang.org/x/mod/module"
@@ -199,6 +202,209 @@ func TestScanModuleKindsDuplicateSiblings(t *testing.T) {
 				}
 			} else if g.carrier.Error != nil || g.carrier.Incomplete {
 				t.Fatalf("pure module error = %v, incomplete = %v; want no error", g.carrier.Error, g.carrier.Incomplete)
+			}
+		})
+	}
+}
+
+func TestLogosConfigErrorClaimCarriers(t *testing.T) {
+	oldLogos := cfg.Logos
+	cfg.Logos = true
+	t.Cleanup(func() { cfg.Logos = oldLogos })
+
+	const (
+		modPath      = "example.com/configclaim"
+		priorPos     = "prior.go:1:1"
+		priorMsg     = "prior load error"
+		configPrefix = "logos.toml:2:9:"
+	)
+
+	for _, tt := range []struct {
+		name     string
+		configAt int
+		build    func(root string, mod *modinfo.ModulePublic) ([]*Package, []error)
+	}{
+		{
+			name:     "prior_error_then_ordinary",
+			configAt: 1,
+			build: func(root string, mod *modinfo.ModulePublic) ([]*Package, []error) {
+				priorErr := errors.New(priorMsg)
+				pkgs := []*Package{
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(0),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(0)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+						Error:      &PackageError{Pos: priorPos, Err: priorErr},
+						Incomplete: true,
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(1),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(1)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(2),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(2)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+				}
+				return pkgs, []error{priorErr, nil, nil}
+			},
+		},
+		{
+			name:     "prior_error_then_nogo",
+			configAt: 1,
+			build: func(root string, mod *modinfo.ModulePublic) ([]*Package, []error) {
+				priorErr := errors.New(priorMsg)
+				pkgs := []*Package{
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(0),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(0)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+						Error:      &PackageError{Pos: priorPos, Err: priorErr},
+						Incomplete: true,
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(1),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(1)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(2),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(2)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+				}
+				noGoErr := &NoGoError{Package: pkgs[1]}
+				pkgs[1].Error = &PackageError{Err: noGoErr}
+				pkgs[1].Incomplete = true
+				return pkgs, []error{priorErr, noGoErr, nil}
+			},
+		},
+		{
+			name:     "ordinary_eligible_first",
+			configAt: 0,
+			build: func(root string, mod *modinfo.ModulePublic) ([]*Package, []error) {
+				pkgs := []*Package{
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(0),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(0)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(1),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(1)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(2),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(2)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+				}
+				noGoErr := &NoGoError{Package: pkgs[1]}
+				pkgs[1].Error = &PackageError{Err: noGoErr}
+				pkgs[1].Incomplete = true
+				return pkgs, []error{nil, noGoErr, nil}
+			},
+		},
+		{
+			name:     "nogo_eligible_first",
+			configAt: 0,
+			build: func(root string, mod *modinfo.ModulePublic) ([]*Package, []error) {
+				pkgs := []*Package{
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(0),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(0)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(1),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(1)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+					{
+						ImportPath: modPath + "/p" + strconv.Itoa(2),
+						Dir:        filepath.Join(root, "p"+strconv.Itoa(2)),
+						Module:     mod,
+						GoFiles:    []string{"p.go"},
+					},
+				}
+				noGoErr := &NoGoError{Package: pkgs[0]}
+				pkgs[0].Error = &PackageError{Err: noGoErr}
+				pkgs[0].Incomplete = true
+				return pkgs, []error{noGoErr, nil, nil}
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := os.WriteFile(filepath.Join(root, "logos.toml"), []byte("[build]\narena = yes\n"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+			mod := &modinfo.ModulePublic{Path: modPath, Main: true, Dir: root}
+			pkgs, sentinels := tt.build(root, mod)
+			for _, p := range pkgs {
+				checkLogosConfig(nil, p)
+			}
+			configCarriers := 0
+			for i, p := range pkgs {
+				msg := ""
+				if p.Error != nil && p.Error.Err != nil {
+					msg = p.Error.Err.Error()
+				}
+				gotConfig := strings.HasPrefix(msg, configPrefix)
+				if gotConfig {
+					configCarriers++
+				}
+				if i == tt.configAt {
+					if !gotConfig {
+						t.Errorf("carrier %d error = %v, want config error at %s", i, p.Error, configPrefix)
+					} else if !strings.Contains(msg, `key "arena"`) {
+						t.Errorf("carrier %d config error = %q, want key %q", i, msg, "arena")
+					}
+					if !p.Incomplete {
+						t.Errorf("carrier %d Incomplete = false, want true after config error", i)
+					}
+					continue
+				}
+				switch sentinels[i].(type) {
+				case nil:
+					if p.Error != nil {
+						t.Errorf("carrier %d error = %v, want nil", i, p.Error)
+					}
+					if p.Incomplete {
+						t.Errorf("carrier %d Incomplete = true, want false", i)
+					}
+				case *NoGoError:
+					if p.Error == nil || p.Error.Err != sentinels[i] {
+						t.Errorf("carrier %d error = %v, want preserved NoGoError", i, p.Error)
+					}
+					if !p.Incomplete {
+						t.Errorf("carrier %d Incomplete = false, want true from NoGoError", i)
+					}
+				default:
+					if p.Error == nil || p.Error.Err != sentinels[i] || p.Error.Pos != priorPos || p.Error.Err.Error() != priorMsg {
+						t.Errorf("carrier %d error = %+v, want preserved prior load error at %s: %s", i, p.Error, priorPos, priorMsg)
+					}
+					if !p.Incomplete {
+						t.Errorf("carrier %d Incomplete = false, want true from prior error", i)
+					}
+				}
+			}
+			if configCarriers != 1 {
+				t.Errorf("carriers with config error = %d, want exactly 1", configCarriers)
 			}
 		})
 	}

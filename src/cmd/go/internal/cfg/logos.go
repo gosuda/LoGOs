@@ -8,12 +8,16 @@ import (
 	"fmt"
 	"internal/logosfile"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 
 	"cmd/go/internal/logos/settings"
+	"cmd/internal/par"
 	"cmd/internal/pathcache"
+	"cmd/internal/quoted"
 )
 
 // logosRelaunchEnv is set by the go command when it starts a logos run. A user variable of another name is never read for it.
@@ -193,24 +197,18 @@ func ApplyLogosEnv(s *settings.Settings) {
 	RefreshLogosPreemptible()
 }
 
-// zigCompiler resolves one C-family compiler command for a cgo build given
-// its current value: the zig fallback "zig <kind> -target <triple>" when
-// cgo is on, the variable was unset in both the process environment and
-// the GOENV file at startup, the current compiler is missing from PATH,
-// and zig is on PATH; otherwise cmd unchanged. kind is "cc" for CC and
-// "c++" for CXX. The startup snapshot tells an injected MkEnv default
-// (which main.invoke writes into the process environment before builds
-// run) from an explicit user setting, so only the former may fall back. It
-// never writes the process environment, so "go env CC" and "go env CXX"
-// keep showing the default or user compiler. It runs under both go and
-// logos for Go and loGo/s packages alike. The triple follows the command
-// target, which ForceHost already reset for host tool builds.
 func zigCompiler(cmd, startup, kind string) string {
 	if !BuildContext.CgoEnabled {
 		return cmd
 	}
 	if startup != "" {
 		return cmd
+	}
+	if (Goos == "android" || Goos == "ios") && configuredCompilerOnPath(cmd) {
+		return cmd
+	}
+	if mobile := mobileCompiler(Goos, Goarch, runtime.GOOS+"/"+runtime.GOARCH, kind); mobile != "" {
+		return mobile
 	}
 	if compilerOnPath(cmd) {
 		return cmd
@@ -249,6 +247,98 @@ func compilerOnPath(cmd string) bool {
 		return false
 	}
 	return os.SameFile(want, got)
+}
+
+// configuredCompilerOnPath reports whether cmd is an explicitly configured
+// compiler present on PATH. Bare host fallback names (cc, c++, gcc, g++,
+// clang, clang++) return false so mobile compiler discovery can still run;
+// the discrimination uses the full first quoted word, not its basename, so
+// an explicit path to one of those tools counts as configured.
+func configuredCompilerOnPath(cmd string) bool {
+	args, err := quoted.Split(cmd)
+	if err != nil || len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "cc", "c++", "gcc", "g++", "clang", "clang++":
+		return false
+	}
+	return compilerOnPath(args[0])
+}
+
+var androidTriples = map[string]string{
+	"386":   "i686-linux-android",
+	"amd64": "x86_64-linux-android",
+	"arm":   "armv7a-linux-androideabi",
+	"arm64": "aarch64-linux-android",
+}
+
+var appleSDKs par.Cache[string, bool]
+
+func iosSDK(arch string) (sdk, clangArch string) {
+	switch arch {
+	case "amd64":
+		return "iphonesimulator", "x86_64"
+	case "arm64":
+		return "iphoneos", "arm64"
+	}
+	return "", ""
+}
+
+func mobileCompiler(goos, goarch, host, kind string) string {
+	tool := "clang"
+	if kind == "c++" {
+		tool = "clang++"
+	}
+	switch goos {
+	case "android":
+		return androidCompiler(goarch, host, tool)
+	case "ios":
+		sdk, arch := iosSDK(goarch)
+		if (host != "darwin/amd64" && host != "darwin/arm64") || sdk == "" {
+			return ""
+		}
+		if !appleSDKs.Do(sdk, func() bool {
+			out, err := exec.Command("xcrun", "--sdk", sdk, "--show-sdk-path").Output()
+			if err != nil {
+				return false
+			}
+			info, err := os.Stat(strings.TrimSpace(string(out)))
+			return err == nil && info.IsDir()
+		}) {
+			return ""
+		}
+		return "xcrun --sdk " + sdk + " " + tool + " -arch " + arch
+	}
+	return ""
+}
+
+func androidCompiler(goarch, host, tool string) string {
+	triple := androidTriples[goarch]
+	if triple == "" {
+		return ""
+	}
+	switch host {
+	case "darwin/amd64", "darwin/arm64", "linux/amd64":
+	default:
+		return ""
+	}
+	hostOS, _, _ := strings.Cut(host, "/")
+	const androidAPI = "21"
+	for _, key := range []string{"ANDROID_NDK_HOME", "ANDROID_NDK_ROOT"} {
+		root := os.Getenv(key)
+		if !filepath.IsAbs(root) {
+			continue
+		}
+		bin := filepath.Join(root, "toolchains", "llvm", "prebuilt", hostOS+"-x86_64", "bin", triple+androidAPI+"-"+tool)
+		if _, err := pathcache.LookPath(bin); err != nil {
+			continue
+		}
+		if cmd, err := quoted.Join([]string{bin}); err == nil {
+			return cmd
+		}
+	}
+	return ""
 }
 
 func ZigCC(cc string) string {
