@@ -61,8 +61,8 @@ func logosDirHasGoFiles(dir string) (bool, error) {
 	return false, firstErr
 }
 
-// matchLogosWorkspaceRoot handles logos-only wildcard patterns issued
-// from the go.work directory itself, which contains workspace modules
+// matchLogosWorkspaceRoot handles logos-only wildcard patterns whose
+// scan starts at the go.work directory, which contains workspace modules
 // but is not inside any of them. Upstream matchLocalDirs rejects such
 // patterns before any scan runs, and the per-directory walk skips
 // nested modules, so neither path can enumerate the workspace members.
@@ -90,6 +90,17 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 
 	patternSlash := filepath.ToSlash(m.Pattern())
 	pre, suffix, _ := strings.Cut(patternSlash, "...")
+	cwd, err := os.Getwd()
+	if err != nil {
+		m.Errs = append(m.Errs, err)
+		return false
+	}
+	pre = cfg.WorkspacePatternPrefix(cwd, absDir, pre)
+	var match func(string) bool
+	if filepath.IsAbs(filepath.FromSlash(pre)) {
+		// A member is a walk root, not a literal part of the wildcard.
+		match = pkgpattern.MatchPattern(filepath.ToSlash(filepath.Clean(pre + "..." + suffix)))
+	}
 
 	seen := make(map[string]bool)
 	m.Dirs = []string{}
@@ -98,12 +109,22 @@ func matchLogosWorkspaceRoot(ld *Loader, m *search.Match, modRoots []string, abs
 			continue
 		}
 		mr = filepath.Clean(mr)
-		sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
-		if !ok {
-			continue
+		var subMatch *search.Match
+		if match != nil {
+			dir, ok := cfg.WorkspaceMemberScanRoot(absDir, mr, pre)
+			if !ok {
+				continue
+			}
+			subMatch = search.NewMatch(m.Pattern())
+			subMatch.MatchWorkspaceMember(mr, dir, match)
+		} else {
+			sub, ok := memberSubPattern(ld, pre, suffix, mr, absDir)
+			if !ok {
+				continue
+			}
+			subMatch = search.NewMatch(sub)
+			subMatch.MatchDirs([]string{mr})
 		}
-		subMatch := search.NewMatch(sub)
-		subMatch.MatchDirs([]string{mr})
 		m.Errs = append(m.Errs, subMatch.Errs...)
 		for _, d := range subMatch.Dirs {
 			if !seen[d] {
