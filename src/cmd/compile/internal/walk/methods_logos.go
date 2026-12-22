@@ -327,6 +327,10 @@ func classifyCallReceiver(expr ir.Node, at ir.Node, depth int) recvClass {
 					}
 				}
 				return recvLookup
+			default:
+				if returnsFixedLookups(fn) {
+					return recvLookup
+				}
 			}
 		}
 		if isValueOfCall(e) && len(e.Args) == 1 {
@@ -337,6 +341,72 @@ func classifyCallReceiver(expr ir.Node, at ir.Node, depth int) recvClass {
 		return classifyCallReceiver(e.X, at, depth+1)
 	}
 	return recvUntraceable
+}
+
+func returnsFixedLookups(fn *ir.Name) bool {
+	f := fn.Func
+	if f == nil || f == ir.CurFunc || fn.Sym().Pkg != types.LocalPkg || len(f.Body) == 0 {
+		return false
+	}
+	if f.Type().NumResults() != 1 || !isReflectType(f.Type().Result(0).Type, "Value") {
+		return false
+	}
+	found := false
+	unknown := ir.Any(f, func(n ir.Node) bool {
+		switch n.Op() {
+		case ir.ODEFER, ir.OTAILCALL:
+			return true
+		case ir.ORETURN:
+			found = true
+			return !fixedLookupReturn(f, n.(*ir.ReturnStmt).Results)
+		}
+		return false
+	})
+	return found && !unknown
+}
+
+func fixedLookupReturn(f *ir.Func, results ir.Nodes) bool {
+	if len(results) == 0 {
+		return false
+	}
+	x := results[len(results)-1]
+	if as, ok := x.(*ir.AssignStmt); ok {
+		dst, ok := as.X.(*ir.Name)
+		if !ok || dst.Class != ir.PPARAMOUT || dst.Addrtaken() {
+			return false
+		}
+		x = as.Y
+	}
+	tmp, ok := x.(*ir.Name)
+	if !ok || !ir.IsAutoTmp(tmp) || tmp.Addrtaken() {
+		return fixedMethodLookup(x)
+	}
+	defined := false
+	unknown := ir.Any(f, func(stmt ir.Node) bool {
+		rhs, assigns := assignedValue(stmt, tmp)
+		if !assigns {
+			return false
+		}
+		defined = true
+		return !fixedMethodLookup(rhs)
+	})
+	return defined && !unknown
+}
+
+func fixedMethodLookup(x ir.Node) bool {
+	call, ok := x.(*ir.CallExpr)
+	if !ok || len(call.Args) != 2 || !ir.IsConst(call.Args[1], constant.String) {
+		return false
+	}
+	fn := ir.StaticCalleeName(call.Fun)
+	if fn == nil || types.ReflectSymName(fn.Sym()) != "Value.MethodByName" {
+		return false
+	}
+	switch constant.StringVal(call.Args[1].Val()) {
+	case "Call", "Seq", "Seq2", "Methods":
+		return false
+	}
+	return true
 }
 
 func classifyValueOfArg(arg ir.Node, at ir.Node, depth int) recvClass {

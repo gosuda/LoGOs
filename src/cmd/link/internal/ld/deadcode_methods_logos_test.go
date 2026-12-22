@@ -18,6 +18,30 @@ func TestDeadcodeMethodsIterator(t *testing.T) {
 	testenv.MustHaveExec(t)
 	t.Parallel()
 
+	t.Run("fixed-lookup-size", func(t *testing.T) {
+		for _, mode := range []string{"default", "noinline"} {
+			t.Run(mode, func(t *testing.T) {
+				dir := t.TempDir()
+				for _, file := range []string{"deadcode_size.go", "deadcode_size_const.go"} {
+					src, err := os.ReadFile(filepath.Join("testdata", "deadcode", file))
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, file), src, 0666); err != nil {
+						t.Fatal(err)
+					}
+				}
+				fixture := writeReflectionPayloads(t, dir, 128<<10)
+				if mode == "noinline" {
+					fixture.gcflags = "-l"
+				}
+				v := reflectionLookup{"const", []string{"Alpha", "Beta"}}
+				fixture.checkSymbols(t, v)
+				fixture.strippedSize(t, v)
+			})
+		}
+	})
+
 	const common = `package main
 
 import (
@@ -67,6 +91,52 @@ func main() {
 	tests := []struct {
 		name, program string
 	}{
+		{"unrelated-fixed-returns", `
+type S int
+func (S) Alpha() int { return 12 }
+func (S) Beta() int { return 34 }
+
+//go:noinline
+func lookup(v reflect.Value, beta bool) reflect.Value {
+	if beta { return v.MethodByName("Beta") }
+	return v.MethodByName("Alpha")
+}
+
+func test() int {
+	for i, want := range []int64{12, 34} {
+		v := lookup(reflect.ValueOf(S(0)), i != 0)
+		if v.Call(nil)[0].Int() != want { panic("wrong lookup") }
+	}
+	return 0
+}`},
+		{"mixed-fixed-bound-seq", `
+//go:noinline
+func lookup(v reflect.Value, fixed bool) reflect.Value {
+	if fixed { return v.MethodByName("Alpha") }
+	return v.MethodByName("Seq")
+}
+
+func test() int {
+	v := reflect.ValueOf(reflect.TypeOf(target).Methods())
+	seq := lookup(reflect.ValueOf(v), false).Call(nil)[0].Interface().(iter.Seq[reflect.Value])
+	for m := range seq { invokeMethod(m.Interface().(reflect.Method)) }
+	return 1
+}`},
+		{"mixed-fixed-overwritten-seq2", `
+//go:noinline
+func lookup(v reflect.Value, fixed bool) reflect.Value {
+	if fixed { return v.MethodByName("Beta") }
+	p := &v
+	*p = reflect.ValueOf(reflect.ValueOf(reflect.ValueOf(target).Methods()).Seq2)
+	return v
+}
+
+func test() int {
+	v := lookup(reflect.ValueOf(target), false)
+	seq := v.Call(nil)[0].Interface().(iter.Seq2[reflect.Value, reflect.Value])
+	for _, f := range seq { f.Interface().(reflect.Value).Interface().(func())() }
+	return 1
+}`},
 		{"unrelated", `
 type S struct{}
 func (S) Methods() int { return 73 }
