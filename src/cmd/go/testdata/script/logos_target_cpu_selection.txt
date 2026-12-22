@@ -1,0 +1,164 @@
+# The resolved level must select the same sources in list and build, including
+# indirect Go imports. Inspect linked markers even when the target cannot run.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOARCH=amd64
+env GOAMD64=v3
+env GOFLAGS=-tags=consumer
+env GOEXPERIMENT=loopvar
+
+# A logos.toml beside go.mod relaunches go list as logos. Test plain Go first.
+go list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[high_amd64.go main.go tags.go\]$'
+stdout '^\[high.go\]$'
+
+cp baseline logos.toml
+go list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[low_amd64.go main.go tags.go\]$'
+stdout '^\[low.go\]$'
+logos list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[low_amd64.go main.go tags.go\]$'
+stdout '^\[low.go\]$'
+logos build -o $WORK/base$GOEXE .
+exec go version -m $WORK/base$GOEXE
+stdout 'GOAMD64=v1$'
+grep 'cpu641-root-low' $WORK/base$GOEXE
+grep 'cpu641-leaf-low' $WORK/base$GOEXE
+[GOARCH:amd64] exec $WORK/base$GOEXE
+[GOARCH:amd64] stderr '^cpu641-root-low/cpu641-leaf-low$'
+
+# Switch levels and back without clearing the cache or changing GOAMD64.
+cp native logos.toml
+logos list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[high_amd64.go main.go tags.go\]$'
+stdout '^\[high.go\]$'
+logos build -o $WORK/high .
+exec go version -m $WORK/high
+stdout 'GOAMD64=v3$'
+grep 'cpu641-root-high' $WORK/high
+grep 'cpu641-leaf-high' $WORK/high
+cp baseline logos.toml
+logos build -o $WORK/again .
+exec go version -m $WORK/again
+stdout 'GOAMD64=v1$'
+grep 'cpu641-root-low' $WORK/again
+grep 'cpu641-leaf-low' $WORK/again
+
+# Deterministic defaults to v3 but honors explicit v1.
+cp deterministic logos.toml
+env GOAMD64=
+logos list -f '{{.GoFiles}}' .
+stdout '^\[high_amd64.go main.go tags.go\]$'
+env GOAMD64=v1
+logos list -f '{{.GoFiles}}' .
+stdout '^\[low_amd64.go main.go tags.go\]$'
+
+env GOAMD64=
+env GOARCH=arm64
+env GOARM64=v8.3
+rm logos.toml
+go list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[high_arm64.go main.go tags.go tier82.go\]$'
+stdout '^\[high.go\]$'
+cp baseline logos.toml
+go list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[low_arm64.go main.go tags.go\]$'
+stdout '^\[low.go\]$'
+logos list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[low_arm64.go main.go tags.go\]$'
+stdout '^\[low.go\]$'
+logos build -o $WORK/arm .
+exec go version -m $WORK/arm
+stdout 'GOARM64=v8\.0$'
+grep 'cpu641-root-low' $WORK/arm
+grep 'cpu641-leaf-low' $WORK/arm
+
+cp native logos.toml
+logos list -f '{{.GoFiles}}' . ./leaf
+stdout '^\[high_arm64.go main.go tags.go tier82.go\]$'
+stdout '^\[high.go\]$'
+logos build -o $WORK/arm-high .
+exec go version -m $WORK/arm-high
+stdout 'GOARM64=v8\.3$'
+grep 'cpu641-root-high' $WORK/arm-high
+grep 'cpu641-leaf-high' $WORK/arm-high
+env GOARM64=
+[!GOARCH:arm64] logos list -f '{{.GoFiles}}' .
+[!GOARCH:arm64] stdout '^\[low_arm64.go main.go tags.go\]$'
+cp deterministic logos.toml
+logos list -f '{{.GoFiles}}' .
+stdout '^\[low_arm64.go main.go tags.go tier82.go\]$'
+env GOARM64=v8.3
+logos list -f '{{.GoFiles}}' .
+stdout '^\[high_arm64.go main.go tags.go tier82.go\]$'
+
+-- go.mod --
+module example.com/cpu
+
+go 1.27
+-- baseline --
+[build]
+target_cpu = "baseline"
+-- native --
+[build]
+target_cpu = "native"
+-- deterministic --
+[build]
+target_cpu = "deterministic"
+-- main.go --
+package main
+
+import "example.com/cpu/middle"
+
+func main() { println(root() + "/" + middle.Marker()) }
+-- tags.go --
+//go:build consumer && goexperiment.loopvar
+
+package main
+-- tier82.go --
+//go:build arm64.v8.2
+
+package main
+-- high_amd64.go --
+//go:build amd64.v3
+
+package main
+
+func root() string { return "cpu641-root-high" }
+-- low_amd64.go --
+//go:build amd64 && !amd64.v3
+
+package main
+
+func root() string { return "cpu641-root-low" }
+-- high_arm64.go --
+//go:build arm64.v8.3
+
+package main
+
+func root() string { return "cpu641-root-high" }
+-- low_arm64.go --
+//go:build arm64 && !arm64.v8.3
+
+package main
+
+func root() string { return "cpu641-root-low" }
+-- middle/middle.go --
+package middle
+
+import "example.com/cpu/leaf"
+
+func Marker() string { return leaf.Marker() }
+-- leaf/high.go --
+//go:build amd64.v3 || arm64.v8.3
+
+package leaf
+
+func Marker() string { return "cpu641-leaf-high" }
+-- leaf/low.go --
+//go:build (amd64 && !amd64.v3) || (arm64 && !arm64.v8.3)
+
+package leaf
+
+func Marker() string { return "cpu641-leaf-low" }
