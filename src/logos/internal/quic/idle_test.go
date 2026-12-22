@@ -5,7 +5,9 @@
 package quic
 
 import (
+	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -229,4 +231,106 @@ func TestConnIdleDeadlineLatePeerPacketBehindDroppedPacket(t *testing.T) {
 			t.Fatalf("Wait after idle deadline = %v, want idle timeout", err)
 		}
 	})
+}
+
+type holdFinalFlightSocket struct {
+	*endpointLifecycleSocket
+	held chan []byte
+}
+
+func (s *holdFinalFlightSocket) WriteTo(b []byte, addr net.Addr) (int, error) {
+	if !s.initialSent.CompareAndSwap(false, true) {
+		select {
+		case s.held <- bytes.Clone(b):
+		default:
+		}
+		return len(b), nil
+	}
+	return s.endpointLifecycleSocket.WriteTo(b, addr)
+}
+
+func TestConnIdleDeadlineExpiredHandshakeNotAccepted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		serverConfig, clientConfig := endpointLifecycleTLS(t)
+		serverConfig.HandshakeTimeout = 5 * time.Second
+		serverConfig.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519}
+		clientConfig.TLSConfig.CurvePreferences = []tls.CurveID{tls.X25519}
+		serverPC := newEndpointLifecycleSocket(ctx, 1234)
+		clientPC := newEndpointLifecycleSocket(ctx, 1235)
+		serverPC.peer = clientPC
+		clientPC.peer = serverPC
+		server := openEndpointLifecycle(t, serverPC, serverConfig)
+		clientSocket := &holdFinalFlightSocket{endpointLifecycleSocket: clientPC, held: make(chan []byte, 16)}
+		client, err := NewEndpoint(clientSocket, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+			defer closeCancel()
+			client.Close(closeCtx)
+		})
+
+		clientConn, err := client.Dial(ctx, "udp", server.LocalAddr().String(), clientConfig)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		var finalFlight [][]byte
+		for len(clientSocket.held) > 0 {
+			finalFlight = append(finalFlight, <-clientSocket.held)
+		}
+
+		server.connsMu.Lock()
+		pending := server.snapshotConnsLocked()
+		server.connsMu.Unlock()
+		if len(pending) != 1 {
+			t.Fatalf("server has %d connections, want one unconfirmed handshake", len(pending))
+		}
+		serverConn := pending[0]
+
+		deadline, release := holdConnLoop(t, ctx, serverConn)
+		time.Sleep(time.Until(deadline) + time.Millisecond)
+		for _, b := range finalFlight {
+			serverPC.in <- endpointLifecyclePacket{bytes: b, from: clientPC.addr}
+		}
+		synctest.Wait()
+		release()
+		synctest.Wait()
+
+		acceptCtx, acceptCancel := context.WithTimeout(ctx, 200*time.Millisecond)
+		defer acceptCancel()
+		if conn, err := server.Accept(acceptCtx); !errors.Is(err, context.DeadlineExceeded) || conn != nil {
+			t.Fatalf("Accept after expired handshake = %v, %v, want no conn", conn, err)
+		}
+		if err := serverConn.Wait(ctx); !errors.Is(err, errHandshakeTimeout) {
+			t.Fatalf("server Wait after expired handshake = %v, want handshake timeout", err)
+		}
+		want := peerTransportError{code: errConnectionRefused, reason: "handshake timeout"}
+		if err := clientConn.Wait(ctx); err != want {
+			t.Fatalf("client Wait after expired handshake = %v, want %v", err, want)
+		}
+	})
+}
+
+func TestPeerDatagramDequeuedReusesQueueStorage(t *testing.T) {
+	var c Conn
+	at := time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC)
+	c.queuePeerDatagram(at)
+	first := &c.peerArrivals[0]
+	c.peerDatagramDequeued()
+	if len(c.peerArrivals) != 0 {
+		t.Fatalf("peerArrivals = %v, want empty", c.peerArrivals)
+	}
+	c.queuePeerDatagram(at.Add(time.Second))
+	if &c.peerArrivals[0] != first {
+		t.Fatal("second queuePeerDatagram allocated new storage instead of reusing dequeued capacity")
+	}
+	third := c.queuePeerDatagram(at.Add(2 * time.Second))
+	c.peerDatagramDequeued()
+	if len(c.peerArrivals) != 1 || c.peerArrivals[0].seq != third {
+		t.Fatalf("peerArrivals after dequeue = %v, want seq %d", c.peerArrivals, third)
+	}
 }

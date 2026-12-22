@@ -209,6 +209,9 @@ func (c *Conn) confirmHandshake(now time.Time) {
 	if c.handshakeConfirmed.isSet() {
 		return // already confirmed
 	}
+	if !c.isAlive() {
+		return
+	}
 	if c.side == serverSide {
 		// When the server confirms the handshake, it sends a HANDSHAKE_DONE.
 		c.handshakeConfirmed.setUnsent()
@@ -417,8 +420,9 @@ func (c *Conn) peerDatagramDequeued() {
 	if len(c.peerArrivals) == 0 {
 		return
 	}
-	c.peerArrivals[0] = peerArrival{}
-	c.peerArrivals = c.peerArrivals[1:]
+	copy(c.peerArrivals, c.peerArrivals[1:])
+	c.peerArrivals[len(c.peerArrivals)-1] = peerArrival{}
+	c.peerArrivals = c.peerArrivals[:len(c.peerArrivals)-1]
 }
 
 func (c *Conn) peerDatagramDropped(seq uint64) {
