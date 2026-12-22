@@ -124,6 +124,8 @@ type groupStage[S, R any, D Discarder[R]] struct {
 	idle       int
 	closed     bool
 	buf        map[int]groupItem[R]
+	failureIdx int
+	failureErr error
 	done       int
 	next       int
 	closePanic any
@@ -334,6 +336,13 @@ func (s *groupStage[S, R, D]) finish(it groupItem[R]) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if it.err != nil {
+		if s.failureErr == nil || it.idx < s.failureIdx {
+			select {
+			case <-s.gdone:
+			default:
+				s.failureIdx, s.failureErr = it.idx, it.err
+			}
+		}
 		s.failKnown.Store(true)
 	}
 	key := it.idx
@@ -351,6 +360,9 @@ func (s *groupStage[S, R, D]) finish(it groupItem[R]) {
 func (s *groupStage[S, R, D]) pop() (groupItem[R], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.live() {
+		return groupItem[R]{}, false
+	}
 	it, ok := s.buf[s.next]
 	if ok {
 		delete(s.buf, s.next)
@@ -360,7 +372,7 @@ func (s *groupStage[S, R, D]) pop() (groupItem[R], bool) {
 }
 
 func (s *groupStage[S, R, D]) flush() {
-	for s.held != 0 && s.live() {
+	for s.held != 0 {
 		it, ok := s.pop()
 		if !ok {
 			return
@@ -391,7 +403,7 @@ func (s *groupStage[S, R, D]) conclude(ctx context.Context) {
 	if s.stopped {
 		return
 	}
-	err = cmp.Or(s.headErr, err, ctx.Err())
+	err = cmp.Or(s.headErr, s.failureErr, err, ctx.Err())
 	if err != nil {
 		var zero R
 		s.yield(zero, err)

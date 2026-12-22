@@ -135,6 +135,91 @@ func TestGroupSeqBlockedSourceDelaysDeliveryAndCancellationUntilItYields(t *test
 	}
 }
 
+func TestGroupSeqFailureBeforeParentCancel(t *testing.T) {
+	child := errors.New("child failure")
+	for name, entry := range map[string]func(context.Context, int, iter.Seq[int], func(context.Context, int) (int, bool, error)) iter.Seq2[int, error]{
+		"ordered":   GroupSeq[int, int, LeaveResultOpen[int]],
+		"unordered": GroupSeqUnordered[int, int, LeaveResultOpen[int]],
+	} {
+		run := func(t *testing.T, callback func(context.Context, int) (int, bool, error)) error {
+			t.Helper()
+			var result stageResult[int]
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				releaseSource := make(chan struct{})
+				src := func(yield func(int) bool) {
+					if yield(1) {
+						<-releaseSource
+					}
+				}
+				c := startStage(entry(ctx, 2, src, callback), nil)
+				synctest.Wait()
+				cancel()
+				close(releaseSource)
+				result = finished(t, c)
+			})
+			if len(result.rs) != 0 || result.pan != nil {
+				t.Fatalf("results = %v, panic = %v, want neither", result.rs, result.pan)
+			}
+			return result.err
+		}
+		t.Run(name+"/error", func(t *testing.T) {
+			err := run(t, func(context.Context, int) (int, bool, error) { return 0, false, child })
+			if !errors.Is(err, child) {
+				t.Fatalf("err = %v, want child failure", err)
+			}
+		})
+		t.Run(name+"/panic", func(t *testing.T) {
+			err := run(t, func(context.Context, int) (int, bool, error) { panic(child) })
+			if p, ok := errors.AsType[*PanicError](err); !ok || p.Value != child {
+				t.Fatalf("err = %v, want PanicError containing the child failure", err)
+			}
+		})
+	}
+}
+
+func TestGroupSeqBufferedFailuresKeepInputOrderOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		first := errors.New("lower index")
+		later := errors.New("higher index")
+		low, high := make(chan struct{}), make(chan struct{})
+		releaseSource := make(chan struct{})
+		src := func(yield func(int) bool) {
+			if yield(0) && yield(1) && yield(2) {
+				<-releaseSource
+			}
+		}
+		seq := GroupSeq[int, int, LeaveResultOpen[int]](ctx, 4, src, func(_ context.Context, i int) (int, bool, error) {
+			switch i {
+			case 0:
+				<-low
+				return 42, true, nil
+			case 1:
+				<-low
+				return 0, false, first
+			default:
+				<-high
+				return 0, false, later
+			}
+		})
+		c := startStage(seq, nil)
+		synctest.Wait()
+		close(high)
+		synctest.Wait()
+		close(low)
+		synctest.Wait()
+		cancel()
+		close(releaseSource)
+		d := finished(t, c)
+		if len(d.rs) != 0 || d.pan != nil || !errors.Is(d.err, first) {
+			t.Fatalf("results = %v, panic = %v, err = %v, want no values, no panic and lower-index failure", d.rs, d.pan, d.err)
+		}
+	})
+}
+
 func TestGroupSeqDeliversFinishedResultsWhenTheSourceYields(t *testing.T) {
 	for name, entry := range map[string]func(context.Context, iter.Seq[int], func(context.Context, int) (int, bool, error)) iter.Seq2[int, error]{
 		"seq": func(ctx context.Context, src iter.Seq[int], f func(context.Context, int) (int, bool, error)) iter.Seq2[int, error] {
