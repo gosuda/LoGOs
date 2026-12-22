@@ -152,7 +152,9 @@ func TestSymlinkIntoModuleSubdirectoryUsesTargetModule(t *testing.T) {
 	}
 	module := filepath.Join(root, "module")
 	writeFallbackFile(t, filepath.Join(module, "go.mod"), "module example.com/linked\n\ngo 1.27\n")
-	writeFallbackFile(t, filepath.Join(module, "lib", "lib.lgo"), "package lib\n\nconst Base = 1\n")
+	libPath := filepath.Join(module, "lib", "lib.lgo")
+	const lib = "package lib\n\nconst Base = 1\n"
+	writeFallbackFile(t, libPath, lib)
 	target := filepath.Join(module, "sub")
 	writeFallbackFile(t, filepath.Join(target, "hello.lgo"), "package sub\n")
 	testenv.MustHaveSymlink(t)
@@ -167,11 +169,15 @@ func TestSymlinkIntoModuleSubdirectoryUsesTargetModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Lower through a symlink into a module = %v, want a lowering", err)
 	}
-	if len(low.Files) != 1 || len(low.Missing) != 0 || low.UnresolvedImport {
-		t.Fatalf("Lower through a symlink into a module = %+v, want the one file lowered with the module import resolved", low)
+	if len(low.Files) != 2 || len(low.Missing) != 0 || low.UnresolvedImport {
+		t.Fatalf("Lower through a symlink into a module = %+v, want the opened file and its module dependency lowered with the import resolved", low)
 	}
-	if low.Files[0].Path != path || string(low.Files[0].Src) != unsaved {
-		t.Fatalf("Lower through a symlink into a module = %s with source %q, want the opened spelling %s and its unsaved text", low.Files[0].Path, low.Files[0].Src, path)
+	sources := make(map[string]string, len(low.Files))
+	for _, file := range low.Files {
+		sources[file.Path] = string(file.Src)
+	}
+	if sources[path] != unsaved || sources[libPath] != lib {
+		t.Fatalf("Lower through a symlink into a module lowered sources %q, want the opened spelling %s with its unsaved text and %s", sources, path, libPath)
 	}
 }
 

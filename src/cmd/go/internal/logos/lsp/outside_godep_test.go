@@ -204,7 +204,8 @@ func Value() ([]int, error) {
 	appPath := filepath.Join(outside, "app", "app.lgo")
 	depPath := filepath.Join(outside, "plain", "p.go")
 	appURI, depURI := pathURI(appPath), pathURI(depPath)
-	updated := strings.Replace(dep, "42", "43", 1)
+	updated := strings.Replace(dep, `(int, error) { return 42`, `(string, error) { return "43"`, 1)
+	restored := strings.Replace(dep, "42", "44", 1)
 	started, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
 	f := newFixture(t, nil, fixtureOptions{
@@ -216,20 +217,15 @@ func Value() ([]int, error) {
 		},
 		Tune: func(f *fixture, o *Options) {
 			o.Compiler = tc
-			o.Hints = hints.Serve
-			o.HintsJSON = func(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error) {
-				want := updated
+			o.Hints = func(method string, params, report json.RawMessage) (json.RawMessage, error) {
 				once.Do(func() {
-					want = dep
 					close(started)
-					select {
-					case <-release:
-					case <-ctx.Done():
-					}
+					<-release
 				})
-				if got := string(buffers[depPath]); got != want {
-					t.Errorf("compiler hint dependency = %q, want %q", got, want)
-				}
+				return hints.Serve(method, params, report)
+			}
+			o.HintsJSON = func(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error) {
+				t.Errorf("a second compiler run for the hints of %s, want the published snapshot", dir)
 				return tc.Hints(ctx, dir, buffers)
 			}
 		},
@@ -249,7 +245,7 @@ func Value() ([]int, error) {
 	params := positionParams(appURI, shift(findPos(t, app, "plain.OnlyUnsaved()?", 0), len("plain.OnlyUnsaved()")))
 	id := f.client.request("textDocument/hover", params)
 	if m := awaitHintsStart(t, f.client, started, id); m != nil {
-		t.Fatalf("hover answered %s (error %s) without running compiler hints", m.Result, m.Error)
+		t.Fatalf("hover answered %s (error %s) without formatting compiler hints", m.Result, m.Error)
 	}
 	f.client.notify("textDocument/didChange", didChangeParams{
 		TextDocument:   versionedID{URI: depURI, Version: 2},
@@ -261,6 +257,14 @@ func Value() ([]int, error) {
 	if !strings.Contains(string(stale.Result), "gopls") || strings.Contains(string(stale.Result), "**Lowered**") {
 		t.Fatalf("superseded hover = %s, want only gopls", stale.Result)
 	}
+	f.client.call("textDocument/hover", params)
+	f.client.notification(func(m map[string]any) bool {
+		return m["uri"] == appURI && strings.Contains(string(toJSON(t, m["diagnostics"])), "type string")
+	})
+	f.client.notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: depURI, Version: 3},
+		ContentChanges: []contentChange{{Text: restored}},
+	})
 	hover := f.client.call("textDocument/hover", params)
 	if !strings.Contains(string(hover), "**Lowered**") || !strings.Contains(string(hover), "plain.OnlyUnsaved") {
 		t.Errorf("hover lacks compiler lowering for the unsaved function: %s", hover)
