@@ -1,10 +1,11 @@
 # Keep the helper build out of the private cache being damaged.
 cp check.go.txt $WORK/check.go
-go build -o $WORK/check$GOEXE $WORK/check.go
+mkdir $WORK/'with space'
+go build -o $WORK/'with space'/check$GOEXE $WORK/check.go
 env GOCACHE=$WORK/cache
 env GOCACHEPROG=
 env COUNT=$WORK/count
-exec $WORK/check$GOEXE
+exec $WORK/'with space'/check$GOEXE
 
 -- go.mod --
 module example.com
@@ -36,6 +37,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -72,7 +74,7 @@ type result struct {
 func run(pkg, flags string, trace bool) (result, int) {
 	count := os.Getenv("COUNT")
 	must(os.WriteFile(count, nil, 0666))
-	args := []string{"vet", "-toolexec=" + os.Args[0]}
+	args := []string{"vet", "-toolexec=" + strconv.Quote(os.Args[0])}
 	args = append(args, strings.Fields(flags)...)
 	cmd := exec.Command("go", append(args, "./"+pkg)...)
 	cmd.Env = append(os.Environ(), "TARGET=example.com/"+pkg)
