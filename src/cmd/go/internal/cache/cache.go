@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"cmd/go/internal/base"
@@ -81,6 +82,7 @@ type DiskCache struct {
 	dir       string
 	now       func() time.Time
 	freeSpace freeSpaceGuard
+	budget    atomic.Pointer[optionalBudget]
 }
 
 // Open opens and returns the cache in the given directory.
@@ -112,6 +114,7 @@ func Open(dir string) (*DiskCache, error) {
 		dir: dir,
 		now: time.Now,
 	}
+	c.attachSharedOptionalBudget()
 	return c, nil
 }
 
