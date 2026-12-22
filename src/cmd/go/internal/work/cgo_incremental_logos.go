@@ -261,22 +261,10 @@ func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
 			return [cache.HashSize]byte{}, false
 		}
 	}
-	if bytes.Contains(src, []byte("__has_include")) && !cgoSystemInclude(path) {
+	if bytes.Contains(src, []byte("__has_include")) {
 		return [cache.HashSize]byte{}, false
 	}
 	return sha256.Sum256(src), true
-}
-
-func cgoSystemInclude(path string) bool {
-	if strings.HasPrefix(path, "/usr/include/") || strings.HasPrefix(path, "/usr/local/include/") {
-		return true
-	}
-	for _, segment := range []string{"/lib/gcc/", "/lib/clang/", "/include-fixed/", "/SDKs/"} {
-		if strings.Contains(path, segment) {
-			return true
-		}
-	}
-	return false
 }
 
 func (c *cgoCache) untracked() *cgoEntry {
@@ -398,28 +386,23 @@ func (p *cgoProbe) preamble(cc, machine, options []string, file string) bool {
 	if err != nil {
 		return false
 	}
-	probe, err := os.CreateTemp("", "cgo-gcc-input-*.c")
-	if err != nil {
-		return false
-	}
-	defer os.Remove(probe.Name())
+	var text strings.Builder
 	for line := range strings.Lines(cgoPreamble(f)) {
 		if s := strings.TrimSpace(line); strings.HasPrefix(s, "#cgo ") || strings.HasPrefix(s, "#cgo\t") {
-			line = "\n"
+			line = ""
 		}
-		if _, err := probe.WriteString(line); err != nil {
-			probe.Close()
-			return false
-		}
+		text.WriteString(line)
+		text.WriteByte('\n')
 	}
-	if probe.Close() != nil {
-		return false
-	}
-	return p.dependencies(str.StringList(cc, machine, options, "-I", "."), probe.Name())
+	return p.dependenciesInput(str.StringList(cc, machine, options, "-x", "c"), "-", []byte(text.String()))
 }
 
 func (p *cgoProbe) dependencies(args []string, source string) bool {
-	if strings.HasPrefix(source, "@") || strings.HasPrefix(source, "-") {
+	return p.dependenciesInput(args, source, nil)
+}
+
+func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte) bool {
+	if strings.HasPrefix(source, "@") || (strings.HasPrefix(source, "-") && !(source == "-" && input != nil)) {
 		return false
 	}
 	filtered := make([]string, 0, len(args))
@@ -434,15 +417,27 @@ func (p *cgoProbe) dependencies(args []string, source string) bool {
 	cmd := exec.Command(args[0], append(args[1:], "-M", "-MT", "cgo", source)...)
 	cmd.Dir = p.dir
 	cmd.Env = append(cmd.Environ(), p.env...)
+	if input != nil {
+		cmd.Stdin = bytes.NewReader(input)
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		return false
 	}
 	deps, ok := cgoDependencyNames(string(out))
-	if !ok || deps[0] != source || filepath.IsAbs(source) && len(deps) == 1 {
+	if !ok {
 		return false
 	}
-	for _, name := range deps[1:] {
+	if input == nil {
+		if deps[0] != source {
+			return false
+		}
+		if len(deps) == 1 && filepath.IsAbs(source) {
+			return false
+		}
+		deps = deps[1:]
+	}
+	for _, name := range deps {
 		path := filepath.Clean(mkAbs(p.dir, name))
 		if !filepath.IsAbs(path) {
 			return false

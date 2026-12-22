@@ -133,11 +133,19 @@ func TestCgoInputHashExternalUntracked(t *testing.T) {
 	if _, ok := cgoInputHash(benign); !ok {
 		t.Errorf("benign external header %s rejected by cgoInputHash", benign)
 	}
-	if !cgoSystemInclude("/usr/lib/gcc/x86_64-linux-gnu/16/include/stddef.h") {
-		t.Error("gcc system header not recognized as system include")
+	sdkDir := filepath.Join(extDir, "SDKs")
+	if err := os.MkdirAll(sdkDir, 0777); err != nil {
+		t.Fatal(err)
 	}
-	if cgoSystemInclude(benign) {
-		t.Errorf("external benign header %s recognized as system include", benign)
+	sdkConfig := filepath.Join(sdkDir, "config.h")
+	if err := os.WriteFile(sdkConfig, []byte("#if __has_include(\"optional.h\")\n#endif\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cgoInputHash(sdkConfig); ok {
+		t.Errorf("%s: cgoInputHash accepted untracked external header", sdkConfig)
+	}
+	if e := c.entry(a, cache.NewHash(t.Name()+"/sdkconfig"), map[string]bool{sdkConfig: true}); e != nil {
+		t.Errorf("%s: entry accepted untracked external header", sdkConfig)
 	}
 }
 
@@ -169,6 +177,41 @@ func TestCgoPreambleProbeTracksInclude(t *testing.T) {
 	}
 	if !probe.paths[inc] {
 		t.Fatalf("probe paths %v do not contain %s", probe.paths, inc)
+	}
+}
+
+func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		compiler, err = exec.LookPath("gcc")
+	}
+	if err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	incDir := t.TempDir()
+	pkgInc := filepath.Join(dir, "config.inc")
+	if err := os.WriteFile(pkgInc, []byte("#define CGO_PROBE_VALUE 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	incInc := filepath.Join(incDir, "config.inc")
+	if err := os.WriteFile(incInc, []byte("#define CGO_PROBE_VALUE 2\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "probe.go")
+	src := "package p\n\n/*\n#include \"config.inc\"\n*/\nimport \"C\"\n"
+	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
+	probe := &cgoProbe{dir: dir, paths: make(map[string]bool)}
+	if !probe.preamble([]string{compiler}, nil, []string{"-I", incDir}, file) {
+		t.Fatalf("preamble probe failed for %s", file)
+	}
+	if !probe.paths[pkgInc] {
+		t.Fatalf("probe paths %v do not contain %s", probe.paths, pkgInc)
+	}
+	if probe.paths[incInc] {
+		t.Fatalf("probe paths %v contain %s, want package copy %s to win quoted search", probe.paths, incInc, pkgInc)
 	}
 }
 
