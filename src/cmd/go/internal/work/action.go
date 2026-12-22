@@ -59,6 +59,7 @@ type Builder struct {
 	// computed outside Do keeps today's behavior; Do re-derives it from the
 	// root action graph before any action ID is computed.
 	logosRuntimeHooks bool
+	exportOverlap     bool
 
 	objdirSeq int // counter for NewObjdir
 	pkgSeq    int

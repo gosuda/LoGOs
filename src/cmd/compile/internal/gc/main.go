@@ -292,9 +292,10 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	plainGo := !base.Logos && !wasmyield.Active() && base.LogosMode == "" &&
 		!base.LogosLintEnabled() && !base.LogosAllocFacts && !base.LogosGoFacts
-	// Serial and early-export compiles must number the same provably
-	// queued symbols before either writes exports.
-	if plainGo {
+	signalExport := base.Flag.ExportPipe != ""
+	earlyExport := plainGo && signalExport
+	symIdxEarly := plainGo && (signalExport || base.Flag.EarlySymIdx)
+	if symIdxEarly {
 		preassignSymIdxs(symABIs)
 	}
 
@@ -327,8 +328,6 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 
 	ir.CurFunc = nil
 
-	signalExport := base.Flag.ExportPipe != ""
-	earlyExport := plainGo && signalExport
 	if earlyExport {
 		base.Timer.Start("fe", "dumpexport")
 		base.ExitIfErrors()

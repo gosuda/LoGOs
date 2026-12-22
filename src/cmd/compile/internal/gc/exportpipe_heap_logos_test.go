@@ -157,7 +157,8 @@ func requireHeapTypeParity(t *testing.T, pkgSrc, mainSrc, inlineCall, heapMove s
 	if err := os.Mkdir("serial", 0700); err != nil {
 		t.Fatal(err)
 	}
-	serial := exportCompiler(ctx, t, "-p", "p", "-o", "serial/p.a", "-linkobj", "serial/p.o", "p.go")
+	// Serial reference in the same symbol-index mode, without -exportpipe.
+	serial := exportCompiler(ctx, t, "-p", "p", "-o", "serial/p.a", "-linkobj", "serial/p.o", "-earlysymidx", "p.go")
 	if out, err := serial.CombinedOutput(); err != nil {
 		t.Fatalf("serial producer: %v\n%s", err, out)
 	}

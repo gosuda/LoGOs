@@ -87,6 +87,10 @@ func (b overlapBuild) command(ctx context.Context, t *testing.T, parallel, out s
 	if parallel == "1" {
 		cache = t.TempDir()
 	}
+	return b.commandWithCache(ctx, t, parallel, cache, out)
+}
+
+func (b overlapBuild) commandWithCache(ctx context.Context, t *testing.T, parallel, cache, out string) *exec.Cmd {
 	cmd := testenv.CommandContext(t, ctx, testenv.GoToolPath(t), "build", "-x", "-p="+parallel, "-o", out, "./consumer")
 	cmd.Dir = b.dir
 	testenv.CleanCmdEnv(cmd)
@@ -300,8 +304,11 @@ func (b overlapBuild) checkRetry(ctx context.Context, t *testing.T, mode string)
 			t.Fatalf("unexpected cache reuse for %s after %s:\n%s", pkg, mode, retry)
 		}
 	}
-	if log, err := b.command(ctx, t, "1", "serial.a").CombinedOutput(); err != nil || bytes.Contains(log, []byte(" -exportpipe ")) {
+	if log, err := b.command(ctx, t, "1", "plain.a").CombinedOutput(); err != nil || bytes.Contains(log, []byte(" -exportpipe ")) {
 		t.Fatalf("serial build: %v\n%s", err, log)
+	}
+	if log, err := b.commandWithCache(ctx, t, "4", t.TempDir(), "reference.a").CombinedOutput(); err != nil {
+		t.Fatalf("reference build: %v\n%s", err, log)
 	}
 	read := func(path string) []byte {
 		t.Helper()
@@ -311,8 +318,8 @@ func (b overlapBuild) checkRetry(ctx context.Context, t *testing.T, mode string)
 		}
 		return archive
 	}
-	want := read(filepath.Join(b.dir, "serial.a"))
+	want := read(filepath.Join(b.dir, "reference.a"))
 	if !bytes.Equal(read(filepath.Join(b.dir, "retry.a")), want) || mode == "success" && !bytes.Equal(read(b.out), want) {
-		t.Fatal("parallel output differs from empty-cache serial build")
+		t.Fatal("parallel output differs from fresh-cache same-mode build")
 	}
 }

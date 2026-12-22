@@ -16,7 +16,9 @@ go build -a -x -p=4 -o $WORK/parallel.a ./consumer
 [GOOS:windows] ! stderr ' -exportpipe '
 [GOOS:plan9] ! stderr ' -exportpipe '
 [!GOOS:windows] [!GOOS:plan9] stderr ' -exportpipe '
-cmp -q $WORK/serial.a $WORK/parallel.a
+# Export archives are mode-specific, so compare two same-mode parallel builds.
+go build -a -x -p=4 -o $WORK/parallel2.a ./consumer
+cmp -q $WORK/parallel.a $WORK/parallel2.a
 env GODEBUG=
 
 ! go build -a -p=1 ./broken
@@ -33,10 +35,12 @@ go build -cover -p=4 ./consumer
 env SHAREDCACHE=$GOCACHE
 env GOCACHE=$WORK/parallel-cache
 mkdir $GOCACHE
+env GODEBUG=goexportoverlap=1
 go build -p=4 -buildvcs=false -o $WORK/go-parallel$GOEXE ./app
 exec $WORK/go-parallel$GOEXE
 stderr '^42$'
 cmp -q $WORK/go-serial$GOEXE $WORK/go-parallel$GOEXE
+env GODEBUG=
 env GOCACHE=$SHAREDCACHE
 
 cd ../methods

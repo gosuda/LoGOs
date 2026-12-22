@@ -102,6 +102,7 @@ type CmdFlags struct {
 	EmbedCfg           func(string) "help:\"read go:embed configuration from `file`\""
 	Env                func(string) "help:\"add `definition` of the form key=value to environment\""
 	ExportPipe         string       "help:\"write a byte to named `pipe` once the export data has been written\""
+	EarlySymIdx        bool         "help:\"preassign symbol indices before backend compilation\""
 	GenDwarfInl        int          "help:\"generate DWARF inline info records\"" // 0=disabled, 1=funcs, 2=funcs+formals/locals
 	GoVersion          string       "help:\"required version of the runtime\""
 	ImportCfg          func(string) "help:\"read import configuration from `file`\""

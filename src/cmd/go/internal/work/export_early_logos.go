@@ -42,6 +42,9 @@ func canUseEarlyExports(a *Action) bool {
 		return false
 	}
 	p := a.Package
+	if p == nil {
+		return false
+	}
 	return p.Error == nil && !p.BinaryOnly && p.ImportPath != logosRuntimePkg &&
 		!p.IsLogos() && !p.Internal.LogosEject && !p.Internal.LogosNext && !p.UsesCgo() && !p.UsesSwig() && p.Internal.Cover.Mode == "" &&
 		!p.Internal.Cover.GenMeta && !p.Internal.FuzzInstrument && p.Internal.PGOProfile == "" &&

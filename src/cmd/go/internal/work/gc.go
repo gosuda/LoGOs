@@ -121,6 +121,9 @@ func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg
 	if symabis != "" {
 		defaultGcFlags = append(defaultGcFlags, "-symabis", symabis)
 	}
+	if b.exportOverlap {
+		defaultGcFlags = append(defaultGcFlags, "-earlysymidx")
+	}
 
 	gcflags := str.StringList(logosForcedGcflags(p), p.Internal.Gcflags)
 	if p.Internal.FuzzInstrument {
