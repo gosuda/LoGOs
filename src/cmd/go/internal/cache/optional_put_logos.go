@@ -122,13 +122,9 @@ func satSub(a, b uint64) uint64 {
 // delegates to Put so determinism verification remains intact. Unknown
 // free-space readings are never treated as zero.
 func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int64, error) {
-	origFile := file
-	wrapper, isNoVerify := file.(noVerifyReadSeeker)
-	if isNoVerify {
-		file = wrapper.ReadSeeker
-	}
-	if verify && !isNoVerify {
-		return c.Put(id, origFile)
+	file, policy := unwrapPutReader(file)
+	if verify && policy.allowVerify() {
+		return c.put(id, "", file, policy)
 	}
 
 	estSize, err := file.Seek(0, io.SeekEnd)
@@ -180,14 +176,23 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 	var out OutputID
 	h.Sum(out[:0])
 
+	settle, admitted := c.reserveOptional(id, size, optionalCopyArchive, &out)
+	if !admitted {
+		return OutputID{}, 0, ErrSkipped
+	}
+	stored := false
+	defer func() { settle(stored, size) }()
+
 	if err := c.copyFile(file, "", out, size, 0o666); err != nil {
 		invalidate = true
 		return out, size, err
 	}
-	if err := c.putIndexEntry(id, out, size, !isNoVerify); err != nil {
+	err = c.writeIndexEntry(id, out, size, policy)
+	if err != nil {
 		invalidate = true
 		return out, size, err
 	}
 	written = uint64(size)
+	stored = true
 	return out, size, nil
 }

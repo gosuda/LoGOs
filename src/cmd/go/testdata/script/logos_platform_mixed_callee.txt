@@ -1,0 +1,274 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/bin
+
+cd w
+# Mixed callee result is may-be Go-derived, so a field store through it keeps
+# the nil-store check; all-Go callee result is definitely Go-derived and exempt.
+logos build -o $WORK/bin/callee$GOEXE ./l/cmd
+exec $WORK/bin/callee$GOEXE
+stdout '^ordinary: gadget$'
+stdout '^imported-ok: gadget$'
+stdout '^imported-fallback: local$'
+stdout '^imported-map: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-nil: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-pair: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-arg: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^imported-go-arg: go:nil$'
+stdout '^mixed-ok: gadget$'
+stdout '^all-go-nil: go:nil$'
+stdout '^all-go-store: no-panic$'
+stdout '^panic-mixed: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+stdout '^all-go-pair-store: no-panic tag=7 p=go:nil$'
+stdout '^panic-mixed-pair: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+ tag=7 p=gadget$'
+stdout '^panic-mixed-arg: logos: nil from Go value stored into non-nil \*item\.Item at main\.lgo:[0-9]+$'
+cd ..
+
+-- w/go.work --
+go 1.27
+
+use (
+	./l
+	./g
+)
+
+-- w/g/go.mod --
+module example.com/g
+
+go 1.27
+
+-- w/g/item/item.go --
+package item
+
+type Item struct {
+	Name string
+}
+
+func Lookup(name string) *Item {
+	if name == "x" {
+		return &Item{Name: "gadget"}
+	}
+	return nil
+}
+
+var Lookups = map[string]func(string) *Item{"lookup": Lookup}
+
+func Pair(name string) (*Item, int) {
+	return Lookup(name), 7
+}
+
+func Name(it *Item) string {
+	if it == nil { return "go:nil" }
+	return it.Name
+}
+
+-- w/g/describe/describe.go --
+package describe
+
+import (
+	"example.com/g/item"
+	"example.com/l/node"
+)
+
+func Describe(it *item.Item) *node.Node {
+	return &node.Node{P: it}
+}
+
+func DescribePair(it *item.Item) (*node.Node, int) {
+	return &node.Node{P: it}, 7
+}
+
+func NameOf(n *node.Node) string {
+	if n == nil || n.P == nil {
+		return "go:nil"
+	}
+	return n.P.Name
+}
+
+-- w/l/go.mod --
+module example.com/l
+
+go 1.27
+
+-- w/l/node/node.lgo --
+package node
+
+import "example.com/g/item"
+
+// P is declared in .lgo, so stores through definitely-derived values stay
+// exempt but stores through may-be-derived values are checked.
+type Node struct {
+	P *item.Item
+}
+
+-- w/l/exported/exported.lgo --
+package exported
+
+import "example.com/g/item"
+
+func localLookup(name string) *item.Item { return &item.Item{Name: name} }
+func localPair(name string) (*item.Item, int) { return localLookup(name), 3 }
+func ignore(it *item.Item) string { return "ignored" }
+
+var Selected = item.Lookups["lookup"] ?? localLookup
+var Fallback = item.Lookups["missing"] ?? localLookup
+
+var Mixed = switch 1 {
+	case 1 => item.Lookup
+	default => localLookup
+}
+var MixedPair = switch 1 {
+	case 1 => item.Pair
+	default => localPair
+}
+var MixedName = switch 1 {
+	case 1 => ignore
+	default => item.Name
+}
+var GoName = item.Name
+
+-- w/l/cmd/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/g/describe"
+	"example.com/l/exported"
+	"example.com/g/item"
+	"example.com/l/node"
+)
+
+func describeLocal(it *item.Item) *node.Node {
+	return &node.Node{P: it}
+}
+
+func describePairLocal(it *item.Item) (*node.Node, int) {
+	return &node.Node{P: it}, 7
+}
+
+func describeIgnoredLocal(it *item.Item) (*node.Node, int) {
+	return &node.Node{P: item.Lookup("x")}, 7
+}
+
+func tryMixed() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	mixed := switch 1 {
+	case 1 => describeLocal
+	default => describe.Describe
+	}
+	got := mixed(item.Lookup("x"))
+	got.P = item.Lookup("missing")
+	return "no-panic"
+}
+
+func tryGo() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	goOnly := switch 2 {
+	case 1 => describe.Describe
+	default => describe.Describe
+	}
+	got := goOnly(item.Lookup("x"))
+	got.P = item.Lookup("missing")
+	return "no-panic"
+}
+
+func tryMixedPair() (msg string) {
+	mixedPair := switch 1 {
+	case 1 => describePairLocal
+	default => describe.DescribePair
+	}
+	got, tag := mixedPair(item.Lookup("x"))
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprintf("%v tag=%d p=%s", r, tag, describe.NameOf(got))
+		}
+	}()
+	got.P = item.Lookup("missing")
+	return fmt.Sprintf("no-panic tag=%d p=%s", tag, describe.NameOf(got))
+}
+
+func tryGoPair() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	goPair := switch 2 {
+	case 1 => describe.DescribePair
+	default => describe.DescribePair
+	}
+	got, tag := goPair(item.Lookup("x"))
+	got.P = item.Lookup("missing")
+	return fmt.Sprintf("no-panic tag=%d p=%s", tag, describe.NameOf(got))
+}
+
+func tryMixedIgnored() (msg string) {
+	defer func() {
+		if r := recover(); r != nil {
+			msg = fmt.Sprint(r)
+		}
+	}()
+	mixedIgnored := switch 1 {
+	case 1 => describeIgnoredLocal
+	default => describe.DescribePair
+	}
+	got, tag := mixedIgnored(item.Lookup("missing"))
+	return fmt.Sprintf("no-panic tag=%d p=%s", tag, describe.NameOf(got))
+}
+
+func observe(f func() string) (msg string) {
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r) }
+	}()
+	return f()
+}
+
+func imported(name string) string {
+	var p *item.Item = exported.Mixed(name)
+	return item.Name(p)
+}
+
+func main() {
+	fmt.Println("ordinary:", describe.NameOf(describeLocal(item.Lookup("x"))))
+	fmt.Println("imported-ok:", imported("x"))
+	fmt.Println("imported-fallback:", item.Name(exported.Fallback("local")))
+	fmt.Println("imported-map:", observe(func() string {
+		var p *item.Item = exported.Selected("missing")
+		return item.Name(p)
+	}))
+	fmt.Println("imported-nil:", observe(func() string { return imported("missing") }))
+	fmt.Println("imported-pair:", observe(func() string {
+		p := new(item.Item)
+		p, _ = exported.MixedPair("missing")
+		return item.Name(p)
+	}))
+	fmt.Println("imported-arg:", observe(func() string { return exported.MixedName(item.Lookup("missing")) }))
+	fmt.Println("imported-go-arg:", exported.GoName(item.Lookup("missing")))
+
+	mixed := switch 1 {
+	case 1 => describeLocal
+	default => describe.Describe
+	}
+	fmt.Println("mixed-ok:", describe.NameOf(mixed(item.Lookup("x"))))
+
+	goOnly := switch 2 {
+	case 1 => describe.Describe
+	default => describe.Describe
+	}
+	fmt.Println("all-go-nil:", describe.NameOf(goOnly(item.Lookup("missing"))))
+
+	fmt.Println("all-go-store:", tryGo())
+	fmt.Println("panic-mixed:", tryMixed())
+	fmt.Println("all-go-pair-store:", tryGoPair())
+	fmt.Println("panic-mixed-pair:", tryMixedPair())
+	fmt.Println("panic-mixed-arg:", tryMixedIgnored())
+}

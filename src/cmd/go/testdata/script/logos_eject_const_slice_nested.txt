@@ -1,0 +1,41 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Nested slicing of a const []byte keeps each gap comment exactly
+# once in the ejected Go. The ejected module prints the native
+# result under go1.27.2.
+cd m
+logos run .
+stdout '^bc$'
+cp stdout $WORK/native.txt
+logos eject -o out
+exists out/main.go
+grep -count=1 'INNER_GAP' out/main.go
+grep -count=1 'OUTER_GAP' out/main.go
+grep -count=1 'INSIDE_OPERAND' out/main.go
+cd out
+go build ./...
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+cd ..
+
+-- m/go.mod --
+module example.com/slicenested
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+func nested(t const []byte, hi, mx, n int) string {
+	return string(t[1:hi /* INNER_GAP */ :mx][: /* OUTER_GAP */ (n /* INSIDE_OPERAND */ + 0)])
+}
+
+func main() {
+	fmt.Println(nested([]byte("abcdef"), 4, 5, 2))
+}

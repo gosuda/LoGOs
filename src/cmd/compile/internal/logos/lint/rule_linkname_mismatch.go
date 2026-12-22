@@ -11,10 +11,11 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"cmd/internal/objabi"
 )
 
 // linknameMismatch is correctness::linkname_mismatch (SPEC Sec 1.2): a
-// //go:linkname local pkg.name whose pkg is a direct import of this package,
+// //go:linkname local pkg.name whose pkg is in this package's import graph,
 // whose symbol is visible in that import's export data, and whose signature
 // differs from the local declaration. A remote the import graph cannot
 // resolve is not checked, because there is no export data to compare.
@@ -94,11 +95,7 @@ func reportLinknameMismatch(pass *Pass, locals map[string]types2.Object, ln link
 	if !pos.IsKnown() {
 		pos = ln.Pos
 	}
-	pkgPath, remote, ok := strings.Cut(ln.Remote, ".")
-	if !ok {
-		return
-	}
-	imported := packageInImportGraph(pass, pkgPath)
+	imported, remote := packageInImportGraph(pass, ln.Remote)
 	if imported == nil {
 		return
 	}
@@ -106,7 +103,7 @@ func reportLinknameMismatch(pass *Pass, locals map[string]types2.Object, ln link
 	if target == nil && pass.in.Importer != nil {
 		// A package reached only transitively carries just the objects the
 		// intermediate package references; import it in full for the rest.
-		if full, err := pass.in.Importer.Import(pkgPath); err == nil {
+		if full, err := pass.in.Importer.Import(imported.Path()); err == nil {
 			target = linkedSymbol(full, remote)
 		}
 	}
@@ -139,10 +136,12 @@ func methodExpressionType(t types2.Type) types2.Type {
 	return types2.NewSignatureType(nil, nil, nil, types2.NewTuple(vars...), sig.Results(), sig.Variadic())
 }
 
-func packageInImportGraph(pass *Pass, path string) *types2.Package {
+func packageInImportGraph(pass *Pass, remote string) (*types2.Package, string) {
 	if pass.in.Pkg == nil {
-		return nil
+		return nil, ""
 	}
+	var longest *types2.Package
+	var symbol string
 	seen := make(map[*types2.Package]bool)
 	queue := slices.Clone(pass.in.Pkg.Imports())
 	for len(queue) > 0 {
@@ -152,12 +151,19 @@ func packageInImportGraph(pass *Pass, path string) *types2.Package {
 			continue
 		}
 		seen[imp] = true
-		if imp.Path() == path {
-			return imp
+		rest, ok := strings.CutPrefix(remote, objabi.PathToPrefix(imp.Path()))
+		if ok && strings.HasPrefix(rest, ".") {
+			name := rest[1:]
+			if !strings.Contains(name, ".") {
+				return imp, name
+			}
+			if longest == nil || len(name) < len(symbol) {
+				longest, symbol = imp, name
+			}
 		}
 		queue = append(queue, imp.Imports()...)
 	}
-	return nil
+	return longest, symbol
 }
 
 // linkedSymbol resolves name in pkg: a plain function or variable, or a

@@ -8,7 +8,6 @@ package goparity
 
 import (
 	"os/exec"
-	"runtime"
 	"syscall"
 	"testing"
 	"time"
@@ -16,9 +15,7 @@ import (
 
 func processGroupKillSupported() bool { return true }
 
-func skipUnsupportedProcessGroupKill(t *testing.T) {
-	t.Skipf("process-group kill is unsupported on %s; a timed-out parity run could leave grandchildren alive", runtime.GOOS)
-}
+func skipUnsupportedProcessGroupKill(t *testing.T) {}
 
 func setNewProcessGroup(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {

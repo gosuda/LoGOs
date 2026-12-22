@@ -70,9 +70,11 @@ func logosSlotTake() uint32 {
 	}
 }
 
+func logosSlotIndexMask(i uint64) (int, uint64) { return int(i / 64), uint64(1) << (i % 64) }
+
 func logosSlotFree(slot uint32) {
 	i := uint64(slot) - 1
-	w, mask := int(i/64), uint64(1)<<(i%64)
+	w, mask := logosSlotIndexMask(i)
 	if slot == 0 || w >= len(logosSlotBits) || logosSlotBits[w]&mask == 0 {
 		throw("logos: release of a group slot that is not held")
 	}
@@ -86,7 +88,7 @@ func logosSlotCancelSet(slot uint32) (mayHaveWaiters bool) {
 		return false
 	}
 	i := uint64(slot) - 1
-	w, mask := int(i/64), uint64(1)<<(i%64)
+	w, mask := logosSlotIndexMask(i)
 	if w >= len(logosSlotCancel) {
 		return true
 	}
@@ -99,7 +101,7 @@ func logosSlotRegister(slot uint32) (canceled bool) {
 		return false
 	}
 	i := uint64(slot) - 1
-	w, mask := int(i/64), uint64(1)<<(i%64)
+	w, mask := logosSlotIndexMask(i)
 	if w >= len(logosSlotCancel) {
 		return false
 	}

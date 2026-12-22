@@ -1,0 +1,106 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+cmp stdout want
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/want --
+explicit nil-pointer true get
+explicit nil-interface true get fixed one two
+explicit valid false get fixed one two body call:fixed[one two] exit
+expanded nil-pointer true get
+expanded nil-interface true get fixed slice
+expanded valid false get fixed slice body call:fixed[one two] exit
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/m/lib v0.0.0
+
+replace example.com/m/lib v0.0.0 => ../lib
+
+-- lib/go.mod --
+module example.com/m/lib
+
+go 1.27
+
+-- lib/lib.go --
+package lib
+
+import "fmt"
+
+type sink interface {
+	M(string, ...string)
+}
+
+type inner struct{ sink }
+type H struct{ *inner }
+type impl struct{}
+
+var Trace string
+
+func (impl) M(fixed string, rest ...string) {
+	Trace += fmt.Sprint(" call:", fixed, rest)
+}
+
+func Get(state string) *H {
+	Trace += "get"
+	switch state {
+	case "nil-pointer":
+		return &H{}
+	case "nil-interface":
+		return &H{&inner{}}
+	default:
+		return &H{&inner{impl{}}}
+	}
+}
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/m/lib"
+)
+
+func arg(s string) string {
+	lib.Trace += " " + s
+	return s
+}
+
+func slice() []string {
+	lib.Trace += " slice"
+	return []string{"one", "two"}
+}
+
+func run(form, state string) (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	if form == "explicit" {
+		scope defer lib.Get(state).M(arg("fixed"), arg("one"), arg("two"))
+		lib.Trace += " body"
+	} else {
+		scope defer lib.Get(state).M(arg("fixed"), slice()...)
+		lib.Trace += " body"
+	}
+	lib.Trace += " exit"
+	return
+}
+
+func main() {
+	for _, form := range []string{"explicit", "expanded"} {
+		for _, state := range []string{"nil-pointer", "nil-interface", "valid"} {
+			lib.Trace = ""
+			panicked := run(form, state)
+			fmt.Println(form, state, panicked, lib.Trace)
+		}
+	}
+}

@@ -249,6 +249,7 @@ const (
 	funcClosureResultsLost                   // closure is called indirectly and we lost track of its results; used by escape analysis
 	funcPackageInit                          // compiler emitted .init func for package
 	funcDeferTryThunk
+	funcCompiledByImport // generic instantiation supplied by an import
 )
 
 type SymAndPos struct {
@@ -268,6 +269,14 @@ func (f *Func) OpenCodedDeferDisallowed() bool { return f.flags&funcOpenCodedDef
 func (f *Func) ClosureResultsLost() bool       { return f.flags&funcClosureResultsLost != 0 }
 func (f *Func) IsPackageInit() bool            { return f.flags&funcPackageInit != 0 }
 func (f *Func) DeferTryThunk() bool            { return f.flags&funcDeferTryThunk != 0 }
+
+// Outermost returns the enclosing top-level function, or f itself for a non-closure.
+func (f *Func) Outermost() *Func {
+	for f != nil && f.ClosureParent != nil {
+		f = f.ClosureParent
+	}
+	return f
+}
 
 func (f *Func) SetDupok(b bool)                    { f.flags.set(funcDupok, b) }
 func (f *Func) SetWrapper(b bool)                  { f.flags.set(funcWrapper, b) }

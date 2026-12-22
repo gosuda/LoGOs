@@ -8,6 +8,10 @@ import "fmt"
 
 type point struct{ X, Y int }
 
+type P struct{}
+
+func (*P) String() string { return "P" }
+
 type shout string
 
 func (s shout) String() string { return string(s) + "!" }
@@ -54,6 +58,14 @@ func okNamedStringer(s shout) string {
 
 func okConst() string {
 	return $"n={42} t={"lit"} f={1.5} b={true}"
+}
+
+func okPointerStringer() string {
+	return $"{&P{}}"
+}
+
+func badPointerStringer() string {
+	return $"{P{}}" /* ERROR "[correctness::interp_type] cannot interpolate value of type P" */
 }
 
 func badStruct(p point) string {
