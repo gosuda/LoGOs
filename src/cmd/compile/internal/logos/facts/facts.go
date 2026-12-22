@@ -50,6 +50,7 @@ type FnFact struct {
 	AlwaysNilError  bool
 	ReceiverMutated bool
 	Readonly        bool
+	FieldAccessor   bool
 	AssertTP        string
 	AssertRTP       string
 	HasAssert       bool
@@ -329,6 +330,9 @@ func (fn FnFact) flags() string {
 	if fn.Readonly {
 		add("Readonly")
 	}
+	if fn.FieldAccessor {
+		add("FieldAccessor")
+	}
 	if fn.HasAssert && fn.AssertTP != "" && fn.AssertRTP != "" {
 		add("AssertTP=" + normHex(fn.AssertTP))
 		add("AssertRTP=" + normHex(fn.AssertRTP))
@@ -354,6 +358,8 @@ func (fn *FnFact) parseFlag(flag string) error {
 		fn.ReceiverMutated = true
 	case "Readonly":
 		fn.Readonly = true
+	case "FieldAccessor":
+		fn.FieldAccessor = true
 	default:
 		if rest, ok := strings.CutPrefix(flag, "ParamMutated="); ok {
 			if !isHexMask(rest) {

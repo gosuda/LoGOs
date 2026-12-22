@@ -25,6 +25,11 @@ stdout '^interior-alias: delivered=0 closes=0,0$'
 stdout '^enclosing-alias: delivered=0 closes=0,0$'
 stdout '^named-file: delivered=0 closed=true$'
 stdout '^imported-change: delivered=0 borrowed-open=true$'
+stdout '^active-slot: delivered=0 borrowed-open=true$'
+stdout '^readonly-alias: delivered=0 borrowed-open=true$'
+stdout '^inline-metadata: delivered=0 closed=true$'
+stdout '^pointer-metadata: delivered=0 closed=true$'
+stdout '^resource-address: delivered=0 borrowed-open=true$'
 
 -- go.mod --
 module example.com/promoted
@@ -44,6 +49,7 @@ import (
 	"os"
 	"sync/atomic"
 
+	"example.com/promoted/active"
 	"example.com/promoted/handles"
 )
 
@@ -211,6 +217,11 @@ func main() {
 	adoptedValue(ctx)
 	adoptedShared(ctx)
 	importedChange(ctx)
+	activeSlot(ctx)
+	readonlyAlias(ctx)
+	inlineMetadata(ctx)
+	pointerMetadata(ctx)
+	resourceAddress(ctx)
 	explicitAddress(ctx)
 	interiorAlias(ctx)
 	enclosingAlias(ctx)
@@ -690,6 +701,138 @@ func enclosingAlias(ctx context.Context) {
 		panic(err)
 	}
 	fmt.Printf("enclosing-alias: delivered=%d closes=%d,%d\n", len(got), enclosingCloses[0].Load(), enclosingCloses[1].Load())
+}
+type slots struct {
+	files [2]*os.File
+	active int
+}
+
+func (s *slots) useFallback() { s.active = 1 }
+
+type slotCloser struct{ h *slots }
+
+func (w slotCloser) Close() error { return w.h.files[w.h.active].Close() }
+
+func activeSlot(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := slotCloser{&slots{files: [2]*os.File{f, borrowed}}}
+		w.h.useFallback()
+		return w
+	}).filter(w => w.h.files[w.h.active] != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("active-slot: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type activeCloser struct{ h *active.Handle }
+
+func (w activeCloser) Close() error { return w.h.File.Close() }
+
+func readonlyAlias(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := activeCloser{&active.Handle{File: f, Next: borrowed, Label: "registered"}}
+		active.Register(w.h)
+		if w.h.Refresh() != "registered" {
+			panic("unexpected label")
+		}
+		return w
+	}).filter(w => w.h.File != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("readonly-alias: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type tracked struct {
+	file *os.File
+	id int
+}
+
+func (w tracked) Close() error { return w.file.Close() }
+
+func inlineMetadata(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := tracked{file: f}
+		if _, err := fmt.Sscan("7", &w.id); err != nil {
+			panic(err)
+		}
+		return w
+	}).filter(w => w.id != 7)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("inline-metadata: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func note(id *int) { *id = 7 }
+
+func pointerMetadata(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := &tracked{file: f}
+		note(&w.id)
+		return w
+	}).filter(w => w.id != 7)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("pointer-metadata: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func replaceFile(dst **os.File, src *os.File) { *dst = src }
+
+func resourceAddress(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := &tracked{file: f}
+		replaceFile(&w.file, borrowed)
+		return w
+	}).filter(w => w.file != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("resource-address: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+-- active/active.lgo --
+package active
+
+import "os"
+
+type Handle struct {
+	File, Next *os.File
+	Label string
+}
+
+var current = &Handle{File: os.Stdin, Next: os.Stdin}
+
+func Register(h *Handle) { current = h }
+
+func (h *Handle) Refresh() string {
+	current.File = current.Next
+	return h.Label
 }
 -- handles/go.mod --
 module example.com/promoted/handles

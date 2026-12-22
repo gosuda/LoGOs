@@ -101,6 +101,7 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 			if name := goAccessorName(pkg, info, d); name != "" {
 				fn := findOrCreateFnFact(f, name)
 				fn.Readonly = true
+				fn.FieldAccessor = true
 				fn.ParamMutated = "0"
 			}
 		}
