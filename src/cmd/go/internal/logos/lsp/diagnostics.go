@@ -37,6 +37,10 @@ func (p *Proxy) publishAll() {
 func (p *Proxy) publish(uri string) {
 	p.pub.Lock()
 	defer p.pub.Unlock()
+	p.publishLocked(uri)
+}
+
+func (p *Proxy) publishLocked(uri string) {
 	params, count := p.diagnosticsParams(uri)
 	raw, err := encode(params)
 	if err != nil {
@@ -67,19 +71,27 @@ func (p *Proxy) diagnosticsParams(uri string) (map[string]any, int) {
 	doc := p.st.docs[path]
 	u := p.st.unitFor(path)
 	extra := p.compilerItems(path, doc, u)
+	if doc == nil {
+		doc = p.st.oversized[path]
+	}
 	open, version := doc != nil, 0
 	var buffer []byte
 	if doc != nil {
 		version = doc.version
-		buffer = doc.text.data
+		if doc.text != nil {
+			buffer = doc.text.data
+		}
 	}
-	p.st.mu.Unlock()
-	tb := p.tables.Load()
 	p.mu.Lock()
+	tb := p.tables.Load()
+	p.st.mu.Unlock()
 	var items []any
 	switch {
 	case !isLogosPath(path):
-		items = decodeItems(p.srvDiags[uri].raw, tb, nil)
+		sd := p.srvDiags[uri]
+		if sd.hasVer == open && (!open || sd.version == version) {
+			items = decodeItems(sd.raw, tb, nil)
+		}
 	case open:
 		items = p.loweredItems(tb, tb.bySrc[path], buffer)
 	}
@@ -98,7 +110,7 @@ func (p *Proxy) loweredItems(tb *tables, lw *lowered, buffer []byte) []any {
 	}
 	sd := p.srvDiags[lw.virtURI()]
 	vd := p.virt[lw.virt]
-	if vd == nil || (sd.hasVer && sd.version != vd.version) {
+	if vd == nil || vd.lw != lw || !sd.hasVer || sd.version != vd.version {
 		return nil
 	}
 	return decodeItems(sd.raw, tb, lw)
