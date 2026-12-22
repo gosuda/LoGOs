@@ -827,3 +827,48 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 		t.Fatalf("pending markers after clear = %d, want 1", len(entries))
 	}
 }
+
+type duringCopyReadSeeker struct {
+	reader  *bytes.Reader
+	rewinds int
+	during  func()
+}
+
+func (r *duringCopyReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if offset == 0 && whence == io.SeekStart {
+		r.rewinds++
+	}
+	return r.reader.Seek(offset, whence)
+}
+
+func (r *duringCopyReadSeeker) Read(p []byte) (int, error) {
+	if during := r.during; r.rewinds == 2 && during != nil {
+		r.during = nil
+		during()
+	}
+	return r.reader.Read(p)
+}
+
+func TestPutExecutableOptionalInFlightOutputsDoNotShareCharge(t *testing.T) {
+	const payloadSize = 256 << 10
+	c := openExecutableTrialCache(t, t.TempDir(), int64(payloadSize)+int64(entrySize))
+	id := ActionID(dummyID(799))
+	first := bytes.Repeat([]byte("a"), payloadSize)
+	second := bytes.Repeat([]byte("b"), payloadSize)
+	if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(first)); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("first sighting err = %v, want ErrSkipped", err)
+	}
+	var secondErr error
+	writing := &duringCopyReadSeeker{reader: bytes.NewReader(first), during: func() {
+		_, _, secondErr = c.PutExecutableOptional(id, "tool", bytes.NewReader(second))
+	}}
+	if _, _, err := c.PutExecutableOptional(id, "tool", writing); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(secondErr, ErrSkipped) {
+		t.Fatalf("second output written during the first err = %v, want ErrSkipped", secondErr)
+	}
+	if _, err := os.Stat(c.fileName(sha256.Sum256(second), "d")); !os.IsNotExist(err) {
+		t.Fatalf("refused output left a target, stat err = %v", err)
+	}
+}
