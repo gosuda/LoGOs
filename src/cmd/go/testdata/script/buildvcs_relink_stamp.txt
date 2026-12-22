@@ -1,0 +1,179 @@
+# An ordinary gc executable can reuse the main archive across VCS stamps.
+[short] skip 'constructs a local git repo'
+[!git] skip
+[!compiler:gc] skip
+
+env GOFLAGS=
+env GOWORK=off
+cd repo
+exec git init
+exec git config user.name 'Go Gopher'
+exec git config user.email 'gopher@golang.org'
+env GIT_COMMITTER_DATE=2022-07-19T11:07:00-04:00
+env GIT_AUTHOR_DATE=$GIT_COMMITTER_DATE
+exec git add .
+exec git commit -m 'initial commit'
+exec git tag v1.0.0
+cp README $WORK/README.clean
+
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+stderr -count=1 '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+stdout '^\tmod\texample\tv1\.0\.0\s'
+stdout '^\tbuild\tvcs\.modified=false$'
+cp stdout $WORK/clean.mod
+exec $WORK/prog$GOEXE
+stdout '^version: v1\.0\.0$'
+stdout '^answer: unset$'
+stdout '^vcs\.modified=false$'
+cp stdout $WORK/clean.run
+
+# Dirtying an unrelated tracked file and then restoring it changes only the link.
+cp ../copy/README README
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+stdout '^\tmod\texample\tv1\.0\.0\+dirty\s'
+stdout '^\tbuild\tvcs\.modified=true$'
+exec $WORK/prog$GOEXE
+stdout '^version: v1\.0\.0\+dirty$'
+stdout '^vcs\.modified=true$'
+
+cp $WORK/README.clean README
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+cmp stdout $WORK/clean.mod
+exec $WORK/prog$GOEXE
+cmp stdout $WORK/clean.run
+
+# A new revision and commit time, but identical files.
+env GIT_COMMITTER_DATE=2022-07-19T11:07:02-04:00
+env GIT_AUTHOR_DATE=$GIT_COMMITTER_DATE
+exec git commit --allow-empty -m 'empty commit'
+exec git rev-parse HEAD
+cp stdout $WORK/head
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+stdout '^\tmod\texample\tv1\.0\.1-0\.20220719150702-[0-9a-f]{12}\s'
+stdout '^\tbuild\tvcs\.revision=[0-9a-f]+$'
+stdout '^\tbuild\tvcs\.time=2022-07-19T15:07:02Z$'
+stdout '^\tbuild\tvcs\.modified=false$'
+exec $WORK/prog$GOEXE revision
+cmp stdout $WORK/head
+
+# Tagging HEAD changes Main.Version without changing any vcs.* setting.
+exec git tag v1.0.1
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+stdout '^\tmod\texample\tv1\.0\.1\s'
+cp stdout $WORK/tagged.mod
+
+# Remove and restore the stamp on the same installed target.
+go build -buildvcs=false -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+stdout '^\tmod\texample\t\(devel\)\s'
+! stdout '^\tbuild\tvcs[.=]'
+exec $WORK/prog$GOEXE
+stdout '^version: \(devel\)$'
+! stdout '^vcs[.=]'
+
+cp ../copy/README README
+go build -buildvcs=false -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+! stderr '[/\\]link(\.exe)?"? -o '
+cp $WORK/README.clean README
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/prog$GOEXE
+cmp stdout $WORK/tagged.mod
+
+# A source edit must still recompile main.
+cp answer.go $WORK/answer.clean
+cp ../copy/answer.go answer.go
+go build -buildvcs=true -x -o $WORK/prog$GOEXE .
+stderr -count=1 '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+exec $WORK/prog$GOEXE
+stdout '^answer: changed$'
+stdout '^vcs\.modified=true$'
+
+# With -trimpath, -ldflags is not recorded in the compile inputs. Give two
+# links of the same archive distinguishable diagnostics, then reuse the first.
+cp $WORK/answer.clean answer.go
+go build -buildvcs=true -trimpath -ldflags=-v -o $WORK/verbose$GOEXE .
+stderr 'symbol table: on'
+cp stderr $WORK/clean.link
+cp ../copy/README README
+go build -buildvcs=true -trimpath -ldflags='-v -s -X=main.answer=42' -x -o $WORK/stripped$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+stderr 'symbol table: off'
+exec $WORK/stripped$GOEXE
+stdout '^answer: 42$'
+stdout '^vcs\.modified=true$'
+cp $WORK/README.clean README
+go build -buildvcs=true -trimpath -ldflags=-v -o $WORK/verbose$GOEXE .
+cmp stderr $WORK/clean.link
+go build -buildvcs=true -trimpath -ldflags=-v -x -o $WORK/verbose$GOEXE .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+! stderr '[/\\]link(\.exe)?"? -o '
+stderr -count=1 'symbol table: on'
+! stderr 'symbol table: off'
+exec $WORK/verbose$GOEXE
+stdout '^answer: unset$'
+stdout '^vcs\.modified=false$'
+
+-- repo/go.mod --
+module example
+
+go 1.18
+-- repo/main.go --
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime/debug"
+)
+
+func main() {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		panic("no build info")
+	}
+	if len(os.Args) == 2 && os.Args[1] == "revision" {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" {
+				fmt.Println(s.Value)
+				return
+			}
+		}
+		panic("no revision")
+	}
+	fmt.Println("version:", info.Main.Version)
+	fmt.Println("answer:", answer)
+	for _, s := range info.Settings {
+		fmt.Println(s.Key + "=" + s.Value)
+	}
+}
+-- repo/answer.go --
+package main
+var answer = "unset"
+-- repo/README --
+hello
+-- copy/README --
+goodbye
+-- copy/answer.go --
+package main
+var answer = "changed"

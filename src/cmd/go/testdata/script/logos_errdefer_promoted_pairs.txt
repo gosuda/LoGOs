@@ -1,0 +1,1460 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+cmp stdout want.txt
+cp stdout run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+! grep '[.]pipe\b' out/main.go
+! grep '[.]inner\b' out/main.go
+cd out
+go run .
+cmp stdout ../run-stdout.txt
+
+cd ../..
+
+cd rsecret
+! logos run .
+stderr 'deferred promoted generic method Show has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+stderr '"file":"[^"]*main\.lgo"'
+stderr '"message":"deferred promoted generic method Show has an inferred type argument'
+cd ..
+
+cd rshadowparam
+! logos run .
+stderr 'deferred promoted generic method M has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+cd ..
+
+cd rshadowpkg
+! logos run .
+stderr 'deferred promoted generic method M has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+cd ..
+
+cd rshadowtp
+! logos run .
+stderr 'deferred promoted generic method M has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+stderr '"start_line":19,"start_col":12,"end_line":19,"end_col":15'
+stderr '"byte_len":3'
+cd ..
+
+cd rshadowalias
+! logos run .
+stderr 'deferred promoted generic method M has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+cd ..
+
+cd rifaceptr
+! logos run .
+stderr 'deferred promoted interface method IM through an embedded pointer'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_iface_ptr"'
+stderr '"file":"[^"]*main\.lgo"'
+stderr '"start_line":19,"start_col":11,"end_line":19,"end_col":15'
+stderr '"byte_len":4'
+stderr '"message":"deferred promoted interface method IM through an embedded pointer'
+cd ..
+
+cd rwf
+! logos run .
+stderr 'deferred promoted generic method GenM has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+stderr '"file":"[^"]*main\.lgo"'
+stderr '"start_line":19,"start_col":11,"end_line":19,"end_col":17'
+stderr '"byte_len":6'
+stderr '"message":"deferred promoted generic method GenM has an inferred type argument'
+cd ..
+
+cd variants
+logos run .
+cmp stdout want.txt
+logos eject -o out
+cd out
+go run .
+cmp stdout ../want.txt
+cd ..
+cp refused.txt refused.lgo
+! logos build --json-diagnostics .
+stderr -count=3 '"rule_id":"correctness::errdefer_promoted_iface_ptr"'
+rm refused.lgo
+cp live.txt live.lgo
+! logos build --json-diagnostics .
+stderr '"rule_id":"correctness::errdefer_promoted_iface_ptr"'
+stderr '"rule_id":"correctness::errdefer_promoted_unspellable"'
+cd ..
+
+-- variants/go.mod --
+module example.com/variants
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+-- variants/want.txt --
+body
+call 1 scope
+after
+call 1 plain
+body
+after
+call 3 checked
+call 3 conditional
+call 3 unchecked
+EOF
+unexpected EOF
+call 1 live
+get
+change
+swap
+call 1 old
+value 7
+[get pair move:1]
+swap
+call 1 old
+swap
+recovered
+[pair move:1]
+-- variants/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"io"
+)
+
+type I interface{ IM(string) error }
+type E int
+
+func (e E) IM(s string) error {
+	fmt.Println("call", e, s)
+	if s == "conditional" {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+type Mid struct{ I }
+type Outer struct{ *Mid }
+
+func label(s string) string { return s }
+
+//logos:allow(slop::discarded_error)
+func plain(h *Outer?) {
+	defer h?.IM(label("plain"))
+	{
+		scope defer h?.IM(label("scope"))
+		fmt.Println("body")
+	}
+	fmt.Println("after")
+}
+
+func missing() string { panic("absent optional receiver evaluated an argument") }
+
+//logos:allow(slop::discarded_error)
+func checked(h *Mid?, absent *Mid?) (err error) {
+	defer absent?.IM(missing())?
+	errdefer absent?.IM(missing())?
+	errdefer absent?.IM(missing())
+	errdefer h?.IM("unchecked")
+	errdefer h?.IM("conditional")?
+	defer h?.IM("checked")?
+	return io.EOF
+}
+
+//logos:allow(slop::discarded_error)
+func dead[T any](h Outer) error {
+	const if comptime.IsStruct[T]() {
+		defer h.IM("dead")?
+	} else {
+		scope defer h.IM("live")
+	}
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	o := &Outer{&Mid{E(1)}}
+	plain(o)
+	plain(nil)
+	fmt.Println(checked(&Mid{E(3)}, nil))
+	_ = dead[int](*o)
+	ordered()
+}
+-- variants/ordered.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"io"
+
+	"example.com/dep/lib"
+)
+
+type V2 int
+
+func (v V2) M(s string) error { fmt.Println(s, v); return nil }
+
+type H2 struct{ V2 }
+
+func get(h *H2) *H2 { fmt.Println("get"); return h }
+
+func change(h *H2) string { h.V2 = 7; fmt.Println("change"); return "value" }
+
+func swap(h *Mid) string { h.I = E(2); fmt.Println("swap"); return "old" }
+
+func getMid(h *Mid) *Mid { return h }
+
+func getOpt(h *Mid) *Mid? { return h }
+
+func privateOpt(h *lib.Holder) *lib.Holder? { return h }
+
+func atRegistration[T any](h *H2, i *Mid, p *lib.Holder) error {
+	const if comptime.IsStruct[T]() {
+		errdefer get(h).M(change(h))?
+		errdefer getMid(i).IM(swap(i))?
+		errdefer lib.GetHolder(p).Move(lib.SwapHolder(p))?
+	}
+	return io.EOF
+}
+
+func optional(h *Mid) (err error) {
+	defer func() {
+		if recover() != nil {
+			fmt.Println("recovered")
+		}
+	}()
+	errdefer getOpt(h)?.IM(swap(h))?
+	return io.EOF
+}
+
+func private(h *lib.Holder) error {
+	errdefer privateOpt(h)?.Move(lib.SwapHolder(h))?
+	return io.EOF
+}
+
+//logos:allow(slop::discarded_error)
+func ordered() {
+	_ = atRegistration[struct{}](&H2{1}, &Mid{E(1)}, lib.NewHolder())
+	fmt.Println(lib.Log)
+	lib.Log = nil
+	_ = optional(&Mid{E(1)})
+	_ = optional(&Mid{})
+	_ = private(lib.NewHolder())
+	fmt.Println(lib.Log)
+}
+-- variants/refused.txt --
+package main
+
+//logos:allow(slop::discarded_error)
+func refused(h *Outer?) error {
+	defer h?.IM("checked")?
+	errdefer h?.IM("conditional")?
+	errdefer h?.IM("unchecked")
+	return nil
+}
+-- variants/live.txt --
+package main
+
+import (
+	"comptime"
+	"example.com/dep/hidden"
+)
+
+type V struct{}
+
+func (V) GenM[T any](v T) error { return nil }
+
+type H struct{ *V }
+
+func live[T any](h Outer, v H) error {
+	const if comptime.IsStruct[T]() {
+		defer h.IM("checked")?
+		errdefer v.GenM(hidden.New())?
+	}
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func init() { _ = live[struct{}](Outer{&Mid{E(1)}}, H{&V{}}) }
+
+-- m/want.txt --
+ok nil-holder-errdefer-args-before-nil-check holder,pair,recovered
+ok replace-pipe-after-statement release:a,err:fail
+ok value-method-through-pointer-pointee-mutation describe:a,err:fail
+ok counted-factory-value-method make:v,body,describe:v,err:fail
+ok pointer-method-addressable-outer release:w,err:fail
+ok scope-defer-private-result-signature body,finish
+ok scope-defer-in-loop it0,finish,it1,finish
+ok scope-defer-shadowed-qualifier shadow
+ok defer-try-success release:v
+ok generic-explicit-instance body,show:a:1,err:fail
+ok generic-inferred-instance body,show:a:2,err:fail
+ok generic-pointee-mutation show:a:3,err:fail
+ok generic-pointer-replaced show:a:4,err:fail
+ok implicit-boxing-before-mutating-argument seen:1,err:fail
+ok partial-explicit-instance-through-pointer m:1,err:fail
+ok interface-through-pointer-replaced-by-argument ifE:1,err:fail
+ok ptr-var-reassigned-val-errdefer val:2,err:fail
+ok ptr-var-reassigned-val-defertry val:2
+ok ptr-var-reassigned-iface-errdefer ifE:2,err:fail
+ok ptr-var-reassigned-iface-defertry ifE:2
+ok partial-explicit-local-prefix pair:Local:int:7,err:fail
+ok partial-explicit-local-prefix-foreign show:a:7,err:fail
+ok inferred-local-type pair:int:Local:7,err:fail
+ok inferred-local-type-foreign show:a:7,err:fail
+ok inferred-import-alias pair:int:time.Duration:1s,err:fail
+ok inferred-import-alias-foreign show:a:1s,err:fail
+ok generic-type-param-unshadowed tp:[]int,err:fail
+ok scope-defer-shadowed-type-param body,tp:[]int,after
+ok scope-defer-embedded-ptr-iface body,im:1,after
+ok scope-defer-unspellable-generic-accessible body,gen:1,after
+ok scope-defer-unspellable-generic-foreign body,show:a:{},after
+ok scope-defer-optional-generic-inferred body,gen:1,after
+ok scope-private-pointer show:a:{},show:c:{}
+ok shadow-saved-type show:a:42,err:fail
+ok private-interface-early get,pair,move:1,err:fail
+ok private-interface-nil get,pair,recovered
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- m/alias.lgo --
+package main
+
+import (
+	"fmt"
+	tm "time"
+
+	"example.com/dep/lib"
+)
+
+type aliasV struct{}
+
+func (aliasV) Pair[A, B any](v B) error {
+	lib.Ev(fmt.Sprintf("pair:%T:%T:%v", *new(A), v, v))
+	return nil
+}
+
+type aliasH struct{ aliasV }
+
+//logos:allow(slop::discarded_error)
+func aliasPlain() error {
+	h := aliasH{}
+	defer h.Pair[int](tm.Second)
+	return lib.Fail
+}
+
+func aliasLogos() (err error) {
+	h := aliasH{}
+	errdefer h.Pair[int](tm.Second)?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func aliasForeignPlain() error {
+	o := lib.NewOuter("a")
+	defer o.Pair[int](tm.Second)
+	return lib.Fail
+}
+
+func aliasForeignLogos() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Pair[int](tm.Second)?
+	return lib.Fail
+}
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"time"
+
+	"example.com/dep/hidden"
+	"example.com/dep/lib"
+)
+
+var failed bool
+
+func check(name, plain, logos string) {
+	if plain != logos {
+		fmt.Printf("FAIL %s: plain=%s logos=%s\n", name, plain, logos)
+		failed = true
+		return
+	}
+	fmt.Printf("ok %s %s\n", name, logos)
+}
+
+func run(f func() error) string {
+	lib.Log = nil
+	if err := f(); err != nil {
+		lib.Ev("err:" + err.Error())
+	}
+	return strings.Join(lib.Log, ",")
+}
+
+//logos:allow(slop::discarded_error)
+func nilHolderPlain() error {
+	defer func() {
+		if recover() != nil {
+			lib.Ev("recovered")
+		}
+	}()
+	defer lib.NilHolder().Move(lib.Pair())
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func nilHolderLogos() (err error) {
+	defer func() {
+		if recover() != nil {
+			lib.Ev("recovered")
+		}
+	}()
+	errdefer lib.NilHolder().Move(lib.Pair())?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func replacePlain() error {
+	p := lib.NewPtr("a")
+	defer p.Release()
+	lib.ReplacePipe(p, "b")
+	return lib.Fail
+}
+
+func replaceLogos() (err error) {
+	p := lib.NewPtr("a")
+	errdefer p.Release()?
+	lib.ReplacePipe(p, "b")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func describePlain() error {
+	p := lib.NewPtr("a")
+	defer p.Describe()
+	lib.RenamePipe(p, "c")
+	return lib.Fail
+}
+
+func describeLogos() (err error) {
+	p := lib.NewPtr("a")
+	errdefer p.Describe()?
+	lib.RenamePipe(p, "c")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func factoryPlain() error {
+	defer lib.MakeVal("v").Describe()
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func factoryLogos() (err error) {
+	errdefer lib.MakeVal("v").Describe()?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func addressablePlain() error {
+	v := lib.NewVal("v")
+	defer v.Release()
+	lib.RenameVal(&v, "w")
+	return lib.Fail
+}
+
+func addressableLogos() (err error) {
+	v := lib.NewVal("v")
+	errdefer v.Release()?
+	lib.RenameVal(&v, "w")
+	return lib.Fail
+}
+
+func finishPlain() error {
+	func() {
+		defer lib.NewWrapper().Finish()
+		lib.Ev("body")
+	}()
+	return nil
+}
+
+func finishLogos() error {
+	func() {
+		scope defer lib.NewWrapper().Finish()
+		lib.Ev("body")
+	}()
+	return nil
+}
+
+func loopPlain() error {
+	for i := range 2 {
+		func() {
+			defer lib.NewWrapper().Finish()
+			lib.Ev(fmt.Sprint("it", i))
+		}()
+	}
+	return nil
+}
+
+func loopLogos() error {
+	for i := range 2 {
+		scope defer lib.NewWrapper().Finish()
+		lib.Ev(fmt.Sprint("it", i))
+	}
+	return nil
+}
+
+type timed struct{ *time.Timer }
+
+//logos:allow(slop::discarded_error)
+func shadowPlain(t timed) error {
+	defer t.Reset(1)
+	lib.Ev("shadow")
+	return nil
+}
+
+func shadowLogos(time timed) error {
+	scope defer time.Reset(1)
+	lib.Ev("shadow")
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func tryPlain() error {
+	v := lib.NewVal("v")
+	defer v.Release()
+	return nil
+}
+
+func tryLogos() error {
+	v := lib.NewVal("v")
+	defer v.Release()?
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func genericExplicitPlain() error {
+	o := lib.NewOuter("a")
+	defer o.Show[int](1)
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func genericExplicitLogos() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show[int](1)?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func genericInferredPlain() error {
+	o := lib.NewOuter("a")
+	defer o.Show(2)
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func genericInferredLogos() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show(2)?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func genericPointeePlain() error {
+	p := lib.NewPtrOuter("a")
+	defer p.Show(3)
+	lib.RenameInner(p, "b")
+	return lib.Fail
+}
+
+func genericPointeeLogos() (err error) {
+	p := lib.NewPtrOuter("a")
+	errdefer p.Show(3)?
+	lib.RenameInner(p, "b")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func genericReplacedPlain() error {
+	p := lib.NewPtrOuter("a")
+	defer p.Show(4)
+	lib.ReplaceInner(p, "b")
+	return lib.Fail
+}
+
+func genericReplacedLogos() (err error) {
+	p := lib.NewPtrOuter("a")
+	errdefer p.Show(4)?
+	lib.ReplaceInner(p, "b")
+	return lib.Fail
+}
+
+var epoch uint64 = 1
+
+var seen uint64
+
+type boxStamp struct{ A, B uint64 }
+
+type boxV struct{}
+
+func (boxV) Save(x any, n int) error {
+	seen = x.(boxStamp).A
+	lib.Ev(fmt.Sprint("seen:", seen))
+	return nil
+}
+
+type boxW struct{ boxV }
+
+func boxAdvance() int {
+	epoch = 2
+	return 0
+}
+
+//logos:allow(slop::discarded_error)
+func boxPlain() error {
+	epoch, seen = 1, 0
+	w := boxW{}
+	defer w.Save(boxStamp{epoch, epoch}, boxAdvance())
+	return lib.Fail
+}
+
+func boxLogos() (err error) {
+	epoch, seen = 1, 0
+	w := boxW{}
+	errdefer w.Save(boxStamp{epoch, epoch}, boxAdvance())?
+	return lib.Fail
+}
+
+type pV struct{ N int }
+
+type pW struct{ *pV }
+
+func (v pV) M[A, B any](B) error {
+	lib.Ev(fmt.Sprint("m:", v.N))
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func pPlain() error {
+	w := pW{&pV{1}}
+	defer w.M[int](7)
+	w.N = 2
+	return lib.Fail
+}
+
+func pLogos() (err error) {
+	w := pW{&pV{1}}
+	errdefer w.M[int](7)?
+	w.N = 2
+	return lib.Fail
+}
+
+type ifI interface{ M(int) error }
+
+type ifE int
+
+func (e ifE) M(int) error {
+	lib.Ev(fmt.Sprint("ifE:", int(e)))
+	return nil
+}
+
+type ifH struct{ ifI }
+
+var ifState = ifH{ifE(1)}
+
+func ifGet() *ifH { return &ifState }
+
+func ifSwap() int {
+	ifState.ifI = ifE(2)
+	return 0
+}
+
+//logos:allow(slop::discarded_error)
+func ifacePlain() error {
+	ifState = ifH{ifE(1)}
+	defer ifGet().M(ifSwap())
+	return lib.Fail
+}
+
+func ifaceLogos() (err error) {
+	ifState = ifH{ifE(1)}
+	errdefer ifGet().M(ifSwap())?
+	return lib.Fail
+}
+
+type ordV struct{ N int }
+
+func (v ordV) Val(int) error {
+	lib.Ev(fmt.Sprint("val:", v.N))
+	return nil
+}
+
+var curV = &ordV{1}
+
+func advV() int {
+	curV = &ordV{2}
+	return 0
+}
+
+//logos:allow(slop::discarded_error)
+func ordValPlain() error {
+	curV = &ordV{1}
+	defer curV.Val(advV())
+	return lib.Fail
+}
+
+func ordValErrdefer() (err error) {
+	curV = &ordV{1}
+	errdefer curV.Val(advV())?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func ordValDeferTryPlain() error {
+	curV = &ordV{1}
+	defer curV.Val(advV())
+	return nil
+}
+
+func ordValDeferTryLogos() error {
+	curV = &ordV{1}
+	defer curV.Val(advV())?
+	return nil
+}
+
+var curHP = &ifH{ifE(1)}
+
+func swapHP() int {
+	curHP = &ifH{ifE(2)}
+	return 0
+}
+
+//logos:allow(slop::discarded_error)
+func ordIfPlain() error {
+	curHP = &ifH{ifE(1)}
+	defer curHP.M(swapHP())
+	return lib.Fail
+}
+
+func ordIfErrdefer() (err error) {
+	curHP = &ifH{ifE(1)}
+	errdefer curHP.M(swapHP())?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func ordIfDeferTryPlain() error {
+	curHP = &ifH{ifE(1)}
+	defer curHP.M(swapHP())
+	return nil
+}
+
+func ordIfDeferTryLogos() error {
+	curHP = &ifH{ifE(1)}
+	defer curHP.M(swapHP())?
+	return nil
+}
+
+type locV struct{}
+
+func (locV) Pair[A, B any](v B) error {
+	an := fmt.Sprintf("%T", *new(A))
+	if i := strings.LastIndex(an, "."); i >= 0 {
+		an = an[i+1:]
+	}
+	bn := fmt.Sprintf("%T", v)
+	if i := strings.LastIndex(bn, "."); i >= 0 {
+		bn = bn[i+1:]
+	}
+	lib.Ev(fmt.Sprintf("pair:%s:%s:%v", an, bn, v))
+	return nil
+}
+
+type locH struct{ locV }
+
+//logos:allow(slop::discarded_error)
+func localPrefixPlain() error {
+	type Local int
+	h := locH{}
+	defer h.Pair[Local](7)
+	return lib.Fail
+}
+
+func localPrefixLogos() (err error) {
+	type Local int
+	h := locH{}
+	errdefer h.Pair[Local](7)?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func localPrefixForeignPlain() error {
+	type Local int
+	o := lib.NewOuter("a")
+	defer o.Pair[Local](7)
+	return lib.Fail
+}
+
+func localPrefixForeignLogos() (err error) {
+	type Local int
+	o := lib.NewOuter("a")
+	errdefer o.Pair[Local](7)?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func inferredLocalPlain() error {
+	type Local int
+	h := locH{}
+	defer h.Pair[int](Local(7))
+	return lib.Fail
+}
+
+func inferredLocalLogos() (err error) {
+	type Local int
+	h := locH{}
+	errdefer h.Pair[int](Local(7))?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func inferredLocalForeignPlain() error {
+	type Local int
+	o := lib.NewOuter("a")
+	defer o.Pair[int](Local(7))
+	return lib.Fail
+}
+
+func inferredLocalForeignLogos() (err error) {
+	type Local int
+	o := lib.NewOuter("a")
+	errdefer o.Pair[int](Local(7))?
+	return lib.Fail
+}
+
+type tpV struct{}
+
+func (tpV) M[A any](x A) error {
+	lib.Ev(fmt.Sprintf("tp:%T", []A{}))
+	return nil
+}
+
+type tpH struct{ tpV }
+
+//logos:allow(slop::discarded_error)
+func tpUnshadowedPlain[T any](x T) error {
+	h := tpH{}
+	defer h.M(x)
+	return lib.Fail
+}
+
+func tpUnshadowedLogos[T any](x T) (err error) {
+	h := tpH{}
+	errdefer h.M(x)?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func tpScopePlain[T any](x T) error {
+	h := tpH{}
+	func() {
+		type T = any
+		_ = T(nil)
+		defer h.M(x)
+		lib.Ev("body")
+	}()
+	lib.Ev("after")
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func tpScopeLogos[T any](x T) error {
+	h := tpH{}
+	{
+		type T = any
+		_ = T(nil)
+		scope defer h.M(x)
+		lib.Ev("body")
+	}
+	lib.Ev("after")
+	return nil
+}
+
+type scI interface{ IM() }
+
+type scE int
+
+func (e scE) IM() { lib.Ev(fmt.Sprint("im:", int(e))) }
+
+type scMid struct{ scI }
+
+type scOuter struct{ *scMid }
+
+func scopeEmbPtrIfacePlain() error {
+	h := scOuter{&scMid{scE(1)}}
+	func() {
+		defer h.IM()
+		lib.Ev("body")
+		h.scMid.scI = scE(2)
+	}()
+	lib.Ev("after")
+	return nil
+}
+
+func scopeEmbPtrIfaceLogos() error {
+	h := scOuter{&scMid{scE(1)}}
+	{
+		scope defer h.IM()
+		lib.Ev("body")
+		h.scMid.scI = scE(2)
+	}
+	lib.Ev("after")
+	return nil
+}
+
+type scGenV struct{ N int }
+
+func (v scGenV) GenM[T any](x T) { lib.Ev(fmt.Sprint("gen:", v.N)) }
+
+type scGenH struct{ *scGenV }
+
+func scopeUnspellableAccPlain() error {
+	h := scGenH{&scGenV{1}}
+	func() {
+		defer h.GenM(hidden.New())
+		lib.Ev("body")
+		h.N = 2
+	}()
+	lib.Ev("after")
+	return nil
+}
+
+func scopeUnspellableAccLogos() error {
+	h := scGenH{&scGenV{1}}
+	{
+		scope defer h.GenM(hidden.New())
+		lib.Ev("body")
+		h.N = 2
+	}
+	lib.Ev("after")
+	return nil
+}
+
+func scopeOptionalGenericPlain() error { h := scGenH{&scGenV{1}}; func(p *scGenH?) { defer p?.GenM(hidden.New()); lib.Ev("body"); h.N = 2 }(&h); lib.Ev("after"); return nil }
+
+func scopeOptionalGenericLogos() error { h := scGenH{&scGenV{1}}; func(p *scGenH?) { scope defer p?.GenM(hidden.New()); lib.Ev("body"); h.N = 2 }(&h); lib.Ev("after"); return nil }
+
+//logos:allow(slop::discarded_error)
+func scopeUnspellableForeignPlain() error {
+	o := lib.NewOuter("a")
+	func() {
+		defer o.Show(hidden.New())
+		lib.Ev("body")
+		o = lib.NewOuter("b")
+	}()
+	lib.Ev("after")
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func scopeUnspellableForeignLogos() error {
+	o := lib.NewOuter("a")
+	{
+		scope defer o.Show(hidden.New())
+		lib.Ev("body")
+		o = lib.NewOuter("b")
+	}
+	lib.Ev("after")
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func privatePtrPlain() error {
+	o := lib.NewPtrOuter("a")
+	func() {
+		defer o.Show(hidden.New())
+		lib.RenameInner(o, "b")
+	}()
+	o = lib.NewPtrOuter("c")
+	func() {
+		defer o.Pair[int](hidden.New())
+		lib.ReplaceInner(o, "d")
+	}()
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func privatePtrScope() error {
+	o := lib.NewPtrOuter("a")
+	{
+		scope defer o.Show(hidden.New())
+		lib.RenameInner(o, "b")
+	}
+	o = lib.NewPtrOuter("c")
+	{
+		scope defer o.Pair[int](hidden.New())
+		lib.ReplaceInner(o, "d")
+	}
+	return nil
+}
+
+//logos:allow(slop::discarded_error)
+func savedPlain[T any](x T) error {
+	o := lib.NewPtrOuter("a")
+	defer o.Show(x)
+	return lib.Fail
+}
+
+func savedLogos[T any](x T) (err error) {
+	o := lib.NewPtrOuter("a")
+	type Saved = T
+	{
+		type T = any
+		_ = T(nil)
+		errdefer o.Show(x)?
+	}
+	return lib.Fail
+}
+
+func recordPanic() {
+	if recover() != nil {
+		lib.Ev("recovered")
+	}
+}
+
+//logos:allow(slop::discarded_error)
+func privateIfacePlain(h *lib.Holder) error {
+	defer recordPanic()
+	defer lib.GetHolder(h).Move(lib.SwapHolder(h))
+	return lib.Fail
+}
+
+func privateIfaceLogos(h *lib.Holder) (err error) {
+	defer recordPanic()
+	errdefer lib.GetHolder(h).Move(lib.SwapHolder(h))?
+	return lib.Fail
+}
+
+//logos:allow(complexity::cognitive_overflow)
+func main() {
+	check("nil-holder-errdefer-args-before-nil-check", run(nilHolderPlain), run(nilHolderLogos))
+	check("replace-pipe-after-statement", run(replacePlain), run(replaceLogos))
+	check("value-method-through-pointer-pointee-mutation", run(describePlain), run(describeLogos))
+	check("counted-factory-value-method", run(factoryPlain), run(factoryLogos))
+	check("pointer-method-addressable-outer", run(addressablePlain), run(addressableLogos))
+	check("scope-defer-private-result-signature", run(finishPlain), run(finishLogos))
+	check("scope-defer-in-loop", run(loopPlain), run(loopLogos))
+	check("scope-defer-shadowed-qualifier", run(func() error { return shadowPlain(timed{time.NewTimer(time.Hour)}) }), run(func() error { return shadowLogos(timed{time.NewTimer(time.Hour)}) }))
+	check("defer-try-success", run(tryPlain), run(tryLogos))
+	check("generic-explicit-instance", run(genericExplicitPlain), run(genericExplicitLogos))
+	check("generic-inferred-instance", run(genericInferredPlain), run(genericInferredLogos))
+	check("generic-pointee-mutation", run(genericPointeePlain), run(genericPointeeLogos))
+	check("generic-pointer-replaced", run(genericReplacedPlain), run(genericReplacedLogos))
+	check("implicit-boxing-before-mutating-argument", run(boxPlain), run(boxLogos))
+	check("partial-explicit-instance-through-pointer", run(pPlain), run(pLogos))
+	check("interface-through-pointer-replaced-by-argument", run(ifacePlain), run(ifaceLogos))
+	check("ptr-var-reassigned-val-errdefer", run(ordValPlain), run(ordValErrdefer))
+	check("ptr-var-reassigned-val-defertry", run(ordValDeferTryPlain), run(ordValDeferTryLogos))
+	check("ptr-var-reassigned-iface-errdefer", run(ordIfPlain), run(ordIfErrdefer))
+	check("ptr-var-reassigned-iface-defertry", run(ordIfDeferTryPlain), run(ordIfDeferTryLogos))
+	check("partial-explicit-local-prefix", run(localPrefixPlain), run(localPrefixLogos))
+	check("partial-explicit-local-prefix-foreign", run(localPrefixForeignPlain), run(localPrefixForeignLogos))
+	check("inferred-local-type", run(inferredLocalPlain), run(inferredLocalLogos))
+	check("inferred-local-type-foreign", run(inferredLocalForeignPlain), run(inferredLocalForeignLogos))
+	check("inferred-import-alias", run(aliasPlain), run(aliasLogos))
+	check("inferred-import-alias-foreign", run(aliasForeignPlain), run(aliasForeignLogos))
+	check("generic-type-param-unshadowed", run(func() error { return tpUnshadowedPlain[int](1) }), run(func() error { return tpUnshadowedLogos[int](1) }))
+	check("scope-defer-shadowed-type-param", run(func() error { return tpScopePlain[int](1) }), run(func() error { return tpScopeLogos[int](1) }))
+	check("scope-defer-embedded-ptr-iface", run(scopeEmbPtrIfacePlain), run(scopeEmbPtrIfaceLogos))
+	check("scope-defer-unspellable-generic-accessible", run(scopeUnspellableAccPlain), run(scopeUnspellableAccLogos))
+	check("scope-defer-unspellable-generic-foreign", run(scopeUnspellableForeignPlain), run(scopeUnspellableForeignLogos))
+	check("scope-defer-optional-generic-inferred", run(scopeOptionalGenericPlain), run(scopeOptionalGenericLogos))
+	check("scope-private-pointer", run(privatePtrPlain), run(privatePtrScope))
+	check("shadow-saved-type", run(func() error { return savedPlain(42) }), run(func() error { return savedLogos(42) }))
+	check("private-interface-early", run(func() error { return privateIfacePlain(lib.NewHolder()) }), run(func() error { return privateIfaceLogos(lib.NewHolder()) }))
+	check("private-interface-nil", run(func() error { return privateIfacePlain(&lib.Holder{}) }), run(func() error { return privateIfaceLogos(&lib.Holder{}) }))
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/lib/lib.lgo --
+package lib
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+var Log []string
+
+func Ev(s string) { Log = append(Log, s) }
+
+var Fail = errors.New("fail")
+
+type pipe struct{ name string }
+
+func (p *pipe) Release() error { Ev("release:" + p.name); return nil }
+
+func (p pipe) Describe() error { Ev("describe:" + p.name); return nil }
+
+type Ptr struct{ *pipe }
+
+type Val struct{ pipe }
+
+func NewPtr(name string) *Ptr { return &Ptr{&pipe{name}} }
+
+func ReplacePipe(p *Ptr, name string) { p.pipe = &pipe{name} }
+
+func RenamePipe(p *Ptr, name string) { p.pipe.name = name }
+
+func NewVal(name string) Val { return Val{pipe{name}} }
+
+func RenameVal(v *Val, name string) { v.pipe.name = name }
+
+func MakeVal(name string) Val { Ev("make:" + name); return Val{pipe{name}} }
+
+type mover interface{ Move(a, b int) error }
+
+type Holder struct{ mover }
+
+type moverID int
+
+func (id moverID) Move(a, b int) error { Ev(fmt.Sprint("move:", id)); return nil }
+
+func NewHolder() *Holder { return &Holder{moverID(1)} }
+
+func GetHolder(h *Holder) *Holder { Ev("get"); return h }
+
+func SwapHolder(h *Holder) (int, int) { h.mover = moverID(2); return Pair() }
+
+func NilHolder() Holder { Ev("holder"); return Holder{} }
+
+func Pair() (int, int) { Ev("pair"); return 1, 2 }
+
+type Base struct{}
+
+func (Base) Finish() struct{ n int } { Ev("finish"); return struct{ n int }{1} }
+
+type Wrapper struct{ Base }
+
+func NewWrapper() Wrapper { return Wrapper{} }
+
+type inner struct{ n string }
+
+func (in inner) Show[T any](v T) error {
+	Ev(fmt.Sprintf("show:%s:%v", in.n, v))
+	return nil
+}
+
+func (in inner) Pair[A, B any](v B) error {
+	Ev(fmt.Sprintf("show:%s:%v", in.n, v))
+	return nil
+}
+
+type Outer struct{ inner }
+
+type PtrOuter struct{ *inner }
+
+func NewOuter(n string) Outer { return Outer{inner{n}} }
+
+func NewPtrOuter(n string) *PtrOuter { return &PtrOuter{&inner{n}} }
+
+func RenameInner(p *PtrOuter, n string) { p.inner.n = n }
+
+func ReplaceInner(p *PtrOuter, n string) { p.inner = &inner{n} }
+
+func Secret() struct{ n int } { return struct{ n int }{7} }
+
+func Dur() time.Duration { return time.Second }
+
+-- dep/hidden/hidden.lgo --
+package hidden
+
+type token struct{}
+
+func New() token { return token{} }
+
+-- rsecret/go.mod --
+module example.com/rsecret
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rsecret/main.lgo --
+package main
+
+import "example.com/dep/lib"
+
+func bad() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show(lib.Secret())?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad()
+}
+
+-- rshadowparam/go.mod --
+module example.com/rshadowparam
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rshadowparam/main.lgo --
+package main
+
+import "example.com/dep/lib"
+
+type shV struct{}
+
+func (shV) M[T any](v T) error {
+	lib.Ev("m")
+	return nil
+}
+
+type shH struct{ shV }
+
+func bad(int bool) (err error) {
+	h := shH{}
+	errdefer h.M(1)?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad(true)
+}
+
+-- rshadowpkg/go.mod --
+module example.com/rshadowpkg
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rshadowpkg/main.lgo --
+package main
+
+import "example.com/dep/lib"
+
+type shV struct{}
+
+func (shV) M[T any](v T) error {
+	lib.Ev("m")
+	return nil
+}
+
+type shH struct{ shV }
+
+type shadowA int
+
+func shadowValue() shadowA {
+	return 1
+}
+
+func bad(shadowA int) (err error) {
+	h := shH{}
+	errdefer h.M(shadowValue())?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad(0)
+}
+
+-- rshadowtp/go.mod --
+module example.com/rshadowtp
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rshadowtp/main.lgo --
+package main
+
+import "example.com/dep/lib"
+
+type shV struct{}
+
+func (shV) M[A any](v A) error {
+	lib.Ev("m")
+	return nil
+}
+
+type shH struct{ shV }
+
+func bad[T any](x T) (err error) {
+	h := shH{}
+	{
+		type T = any
+		_ = T(nil)
+		errdefer h.M(x)?
+	}
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad[int](1)
+}
+
+-- rshadowalias/go.mod --
+module example.com/rshadowalias
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rshadowalias/main.lgo --
+package main
+
+import (
+	tm "time"
+
+	"example.com/dep/lib"
+)
+
+type shV struct{}
+
+func (shV) M[T any](v T) error {
+	lib.Ev("m")
+	return nil
+}
+
+type shH struct{ shV }
+
+var _ = tm.Second
+
+func bad(tm int) (err error) {
+	h := shH{}
+	errdefer h.M(lib.Dur())?
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad(0)
+}
+
+-- rifaceptr/go.mod --
+module example.com/rifaceptr
+
+go 1.27
+
+-- rifaceptr/main.lgo --
+package main
+
+import "errors"
+
+var errFail = errors.New("fail")
+
+type I interface{ IM(string) error }
+
+type E int
+
+func (E) IM(string) error { return nil }
+
+type Mid struct{ I }
+
+type Outer struct{ *Mid }
+
+func bad() (err error) {
+	h := Outer{&Mid{E(1)}}
+	errdefer h.IM("x")?
+	return errFail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad()
+}
+
+-- rwf/go.mod --
+module example.com/rwf
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- rwf/main.lgo --
+package main
+
+import (
+	"errors"
+
+	"example.com/dep/hidden"
+)
+
+var errFail = errors.New("fail")
+
+type V struct{ N int }
+
+func (V) GenM[T any](v T) error { return nil }
+
+type HPtr struct{ *V }
+
+func bad() (err error) {
+	h := HPtr{&V{1}}
+	errdefer h.GenM(hidden.New())?
+	return errFail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad()
+}

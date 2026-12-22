@@ -110,6 +110,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// to do what it would have done first in a simple depth-first
 	// dependency order traversal.
 	all := actionList(root)
+	if explainEnabled() {
+		explainCheckTargets(all)
+	}
 	for i, a := range all {
 		a.priority = i
 	}
@@ -117,8 +120,8 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// Write action graph, without timing information, in case we fail and exit early.
 	writeActionGraph := func() {
 		if file := cfg.DebugActiongraph; file != "" {
-			if strings.HasSuffix(file, ".go") {
-				// Do not overwrite Go source code in:
+			if strings.HasSuffix(file, ".go") || logosfile.Is(file) {
+				// Do not overwrite Go or LoGOs source code in:
 				//	go build -debug-actiongraph x.go
 				base.Fatalf("go: refusing to write action graph to %v\n", file)
 			}
@@ -271,11 +274,32 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	writeActionGraph()
 }
 
+// trimpathInvariant reports whether the gc tools use the same source paths
+// in both modes. Only the canonical GOROOT source tree gets the compiler's
+// implicit $GOROOT rewrite. Keep snapshots, modules and package variants
+// separate. C compilation already maps GOROOT in both modes.
+func trimpathInvariant(p *load.Package) bool {
+	return cfg.BuildToolchainName == "gc" && p.Standard && p.Module == nil &&
+		p.ForTest == "" && p.Internal.ForMain == "" && p.ImportPath == p.Internal.OrigImportPath &&
+		p.Dir == filepath.Join(cfg.GOROOTsrc, p.Internal.OrigImportPath)
+}
+
+func linkOnlyVCS(p *load.Package) bool {
+	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
+		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
+}
+
 // buildActionID computes the action ID for a build action and returns the
 // synthesized transitive archives and input hashes it included in the ID.
-func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile) {
+func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFile, []string, []string, error) {
+	return b.buildActionIDWithHash(a, b.fileHash)
+}
+
+func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string) (cache.ActionID, []*Action, []inputFile, []string, []string, error) {
 	p := a.Package
-	h := cache.NewHash("build " + p.ImportPath)
+	keyHash := newActionHash("build " + p.ImportPath)
+	h := keyHash.group("paths")
 
 	// Configuration independent of compiler toolchain.
 	// Note: buildmode has already been accounted for in buildGcflags
@@ -284,50 +308,33 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 	// If not, the reason is already recorded in buildGcflags.
 	fmt.Fprintf(h, "compile\n")
 
-	// Include information about the origin of the package that
-	// may be embedded in the debug info for the object file.
-	if cfg.BuildTrimpath {
-		// When -trimpath is used with a package built from the module cache,
-		// its debug information refers to the module path and version
-		// instead of the directory.
-		if p.Module != nil {
-			fmt.Fprintf(h, "module %s@%s\n", p.Module.Path, p.Module.Version)
-		}
-	} else if p.Goroot {
-		// The Go compiler always hides the exact value of $GOROOT
-		// when building things in GOROOT.
-		//
-		// The C compiler does not, but for packages in GOROOT we rewrite the path
-		// as though -trimpath were set. This used to be so that we did not invalidate
-		// the build cache (and especially precompiled archive files) when changing
-		// GOROOT_FINAL, but we no longer ship precompiled archive files as of Go 1.20
-		// (https://go.dev/issue/47257) and no longer support GOROOT_FINAL
-		// (https://go.dev/issue/62047).
-		// TODO(bcmills): Figure out whether this behavior is still useful.
-		//
-		// b.WorkDir is always either trimmed or rewritten to
-		// the literal string "/tmp/go-build".
-	} else if !strings.HasPrefix(p.Dir, b.WorkDir) {
-		// -trimpath is not set and no other rewrite rules apply,
-		// so the object file may refer to the absolute directory
-		// containing the package.
+	invariant := trimpathInvariant(p)
+	if cfg.BuildTrimpath && p.Module != nil {
+		fmt.Fprintf(h, "module %s@%s\n", p.Module.Path, p.Module.Version)
+	} else if !cfg.BuildTrimpath && !invariant && !strings.HasPrefix(p.Dir, b.WorkDir) {
 		fmt.Fprintf(h, "dir %s\n", p.Dir)
 	}
 
+	h = keyHash.group("toolchain")
 	if p.Module != nil {
 		fmt.Fprintf(h, "go %s\n", p.Module.GoVersion)
 	}
 	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
+	h = keyHash.group("paths")
 	fmt.Fprintf(h, "import %q\n", p.ImportPath)
 	fmt.Fprintf(h, "omitdebug %v standard %v local %v prefix %q\n", p.Internal.OmitDebug, p.Standard, p.Internal.Local, p.Internal.LocalPrefix)
-	if cfg.BuildTrimpath {
+	if invariant {
+		fmt.Fprintln(h, "trimpath-goroot-canonical")
+	} else if cfg.BuildTrimpath {
 		fmt.Fprintln(h, "trimpath")
 	}
+	h = keyHash.group("flags")
 	if p.Internal.ForceLibrary {
 		fmt.Fprintf(h, "forcelibrary\n")
 	}
 	if len(p.CgoFiles)+len(p.SwigFiles)+len(p.SwigCXXFiles) > 0 {
-		fmt.Fprintf(h, "cgo %q\n", b.toolID("cgo"))
+		tools := keyHash.group("toolchain")
+		fmt.Fprintf(tools, "cgo %q\n", b.toolID("cgo"))
 		cppflags, cflags, cxxflags, fflags, ldflags, _ := b.CFlags(p)
 
 		ccExe := b.ccExe()
@@ -335,32 +342,43 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 		// Include the C compiler tool ID so that if the C
 		// compiler changes we rebuild the package.
 		if ccID, _, err := b.gccToolID(ccExe[0], "c"); err == nil {
-			fmt.Fprintf(h, "CC ID=%q\n", ccID)
+			fmt.Fprintf(tools, "CC ID=%q\n", ccID)
 		} else {
-			fmt.Fprintf(h, "CC ID ERROR=%q\n", err)
+			fmt.Fprintf(tools, "CC ID ERROR=%q\n", err)
 		}
 		if len(p.CXXFiles)+len(p.SwigCXXFiles) > 0 {
 			cxxExe := b.cxxExe()
 			fmt.Fprintf(h, "CXX=%q %q\n", cxxExe, cxxflags)
 			if cxxID, _, err := b.gccToolID(cxxExe[0], "c++"); err == nil {
-				fmt.Fprintf(h, "CXX ID=%q\n", cxxID)
+				fmt.Fprintf(tools, "CXX ID=%q\n", cxxID)
 			} else {
-				fmt.Fprintf(h, "CXX ID ERROR=%q\n", err)
+				fmt.Fprintf(tools, "CXX ID ERROR=%q\n", err)
 			}
 		}
 		if len(p.FFiles) > 0 {
 			fcExe := b.fcExe()
 			fmt.Fprintf(h, "FC=%q %q\n", fcExe, fflags)
 			if fcID, _, err := b.gccToolID(fcExe[0], "f95"); err == nil {
-				fmt.Fprintf(h, "FC ID=%q\n", fcID)
+				fmt.Fprintf(tools, "FC ID=%q\n", fcID)
 			} else {
-				fmt.Fprintf(h, "FC ID ERROR=%q\n", err)
+				fmt.Fprintf(tools, "FC ID ERROR=%q\n", err)
 			}
 		}
 		// TODO(rsc): Should we include the SWIG version?
 	}
+	var pcCFLAGS, pcLDFLAGS []string
+	if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) {
+		var err error
+		pcCFLAGS, pcLDFLAGS, err = b.getPkgConfigFlags(a, p)
+		if err != nil {
+			return cache.ActionID{}, nil, nil, nil, nil, err
+		}
+		fmt.Fprintf(keyHash.group("flags"), "pkg-config --cflags %q\npkg-config --libs %q\n", pcCFLAGS, pcLDFLAGS)
+	}
 	if p.Internal.Cover.Mode != "" {
-		fmt.Fprintf(h, "cover %q %q\n", p.Internal.Cover.Mode, b.toolID("cover"))
+		coverID := b.toolID("cover")
+		keyHash.recordTool("cover", coverID)
+		fmt.Fprintf(h, "cover %q %q\n", p.Internal.Cover.Mode, coverID)
 	}
 	if p.Internal.FuzzInstrument {
 		if fuzzFlags := fuzzInstrumentFlags(); fuzzFlags != nil {
@@ -368,7 +386,11 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 		}
 	}
 	if p.Internal.BuildInfo != nil {
-		fmt.Fprintf(h, "modinfo %q\n", p.Internal.BuildInfo.String())
+		info := p.Internal.BuildInfo
+		if p.Internal.BuildInfoNoVCS != nil && linkOnlyVCS(p) {
+			info = p.Internal.BuildInfoNoVCS
+		}
+		fmt.Fprintf(keyHash.group("stamps"), "modinfo %q\n", info.String())
 	}
 
 	// loGo/s runtime hook selection: hashed only for the producer whose
@@ -376,7 +398,7 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 	// variant). Consumer action IDs pick the change up through runtime's
 	// dependency content ID below.
 	if p.ImportPath == logosRuntimePkg {
-		fmt.Fprintf(h, "logosfeat %v\n", b.logosRuntimeHooks)
+		fmt.Fprintf(keyHash.group("policy"), "logosfeat %v\n", b.logosRuntimeHooks)
 	}
 
 	// Configuration specific to compiler toolchain.
@@ -384,9 +406,13 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 	default:
 		base.Fatalf("buildActionID: unknown build toolchain %q", cfg.BuildToolchainName)
 	case "gc":
-		fmt.Fprintf(h, "compile %s %q %q\n", b.toolID("compile"), logosForcedGcflags(p), p.Internal.Gcflags)
+		compileID := b.toolID("compile")
+		keyHash.recordTool("compile", compileID)
+		fmt.Fprintf(h, "compile %s %q %q\n", compileID, logosForcedGcflags(p), p.Internal.Gcflags)
 		if len(p.SFiles) > 0 {
-			fmt.Fprintf(h, "asm %q %q %q\n", b.toolID("asm"), forcedAsmflags, p.Internal.Asmflags)
+			asmID := b.toolID("asm")
+			keyHash.recordTool("asm", asmID)
+			fmt.Fprintf(h, "asm %q %q %q\n", asmID, forcedAsmflags, p.Internal.Asmflags)
 		}
 
 		// GOARM, GOMIPS, etc.
@@ -419,6 +445,7 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 		if err != nil {
 			base.Fatalf("%v", err)
 		}
+		keyHash.recordTool("compile", id)
 		fmt.Fprintf(h, "compile %s %q %q\n", id, forcedGccgoflags, p.Internal.Gccgoflags)
 		fmt.Fprintf(h, "pkgpath %s\n", gccgoPkgpath(p))
 		fmt.Fprintf(h, "ar %q\n", BuildToolchain.(gccgoToolchain).ar())
@@ -426,14 +453,16 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 			id, _, _ = b.gccToolID(BuildToolchain.compiler(), "assembler-with-cpp")
 			// Ignore error; different assembler versions
 			// are unlikely to make any difference anyhow.
-			fmt.Fprintf(h, "asm %q\n", id)
+			fmt.Fprintf(keyHash.group("toolchain"), "asm %q\n", id)
 		}
 	}
 
+	h = keyHash.group("policy")
 	logosLintActionID(h, a) // loGos hook: lint policy of loGo/s packages.
 	logosWasmActionID(h)    // loGos hook: wasm profile flags.
 
 	// Input files.
+	h = keyHash.group("sources")
 	fileLists := [...][]string{
 		p.GoFiles,
 		p.CgoFiles,
@@ -459,32 +488,33 @@ func (b *Builder) buildActionID(a *Action) (cache.ActionID, []*Action, []inputFi
 			if !filepath.IsAbs(file) {
 				path = filepath.Join(p.Dir, file)
 			}
-			hash := b.fileHash(path)
+			hash := fileHash(path)
 			inputs = append(inputs, inputFile{path: path, hash: hash})
 			fmt.Fprintf(h, "file %s %s\n", file, hash)
 		}
 	}
 	if cfg.BuildToolchainName == "gc" && (p.UsesCgo() || p.UsesSwig()) {
 		for _, path := range dynimportSysoFiles(a) {
-			hash := b.fileHash(path)
+			hash := fileHash(path)
 			inputs = append(inputs, inputFile{path: path, hash: hash})
 			fmt.Fprintf(h, "dynsyso %s\n", hash)
 		}
 	}
+	h = keyHash.group("deps")
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
 		if p1 != nil {
 			fmt.Fprintf(h, "import %s %s\n", p1.ImportPath, a1.compileInputID())
 		}
 		if a1.Mode == "preprocess PGO profile" {
-			fmt.Fprintf(h, "pgofile %s\n", b.fileHash(a1.built))
+			fmt.Fprintf(h, "pgofile %s\n", fileHash(a1.built))
 		}
 	}
 
 	synth := logosSynthImports(a)
 	writeLogosSynthActionID(h, synth) // loGos hook: transitive packages a loGo/s root may synthesize imports of.
 
-	return h.Sum(), synth, inputs
+	return keyHash.sum(), synth, inputs, pcCFLAGS, pcLDFLAGS, nil
 }
 
 // needCgoHdr reports whether the actions triggered by this one
@@ -583,14 +613,45 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		bit(needCovMetaFile, needCovMeta) |
 		bit(needCompiledGoFiles, b.NeedCompiledGoFiles)
 
+	defer func() {
+		if err != nil && b.IsCmdList && b.NeedError && p.Error == nil {
+			p.Error = &load.PackageError{Err: err}
+		}
+	}()
+
+	freshnessOnly := b.IsCmdList && !b.NeedExport && !b.NeedCompiledGoFiles && need == 0
+	var pcCFLAGS, pcLDFLAGS []string
 	var synth []*Action
 	var inputs []inputFile
 	if !p.BinaryOnly {
+		if len(p.CgoPkgConfig) != 0 && (p.UsesCgo() || p.UsesSwig()) && p.Error != nil {
+			if !freshnessOnly {
+				return nil, p.Error
+			}
+			p.Stale = true
+			p.StaleReason = p.Error.Error()
+			if b.AllowErrors {
+				p.Incomplete = true
+			}
+			return &checkCacheProvider{need: 0}, nil
+		}
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
 		// which are the actual package dependencies, rather than the buildAction's dependencies
 		// which also includes this action and the cover action.
 		var actionID cache.ActionID
-		actionID, synth, inputs = b.buildActionID(a)
+		actionID, synth, inputs, pcCFLAGS, pcLDFLAGS, err = b.buildActionID(a)
+		if err != nil {
+			if !freshnessOnly {
+				return nil, err
+			}
+			p.Stale = true
+			p.StaleReason = err.Error()
+			if b.AllowErrors && p.Error == nil {
+				p.Error = &load.PackageError{Err: err}
+				p.Incomplete = true
+			}
+			return &checkCacheProvider{need: 0}, nil
+		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
@@ -624,12 +685,6 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 		defer b.flushOutput(a)
 	}
-
-	defer func() {
-		if err != nil && b.IsCmdList && b.NeedError && p.Error == nil {
-			p.Error = &load.PackageError{Err: err}
-		}
-	}()
 
 	if p.Error != nil {
 		// Don't try to build anything for packages with errors. There may be a
@@ -697,7 +752,10 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		}
 		buildAction.inputSnapshot = snapshot
 	}
-	return &checkCacheProvider{need: need, synth: synth}, nil
+	if cachedBuild && need != 0 && explainEnabled() {
+		explainAuxiliary(buildAction)
+	}
+	return &checkCacheProvider{need: need, synth: synth, pcCFLAGS: pcCFLAGS, pcLDFLAGS: pcLDFLAGS}, nil
 }
 
 func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofiles []string) (*coverProvider, error) {
@@ -744,7 +802,7 @@ func (b *Builder) runCover(a, buildAction *Action, objdir string, gofiles, cgofi
 			sourceFile = filepath.Join(p.Dir, file)
 			coverFile = objdir + file
 		}
-		coverFile = strings.TrimSuffix(coverFile, ".go") + ".cover.go"
+		coverFile = coverSourceName(coverFile)
 		infiles = append(infiles, sourceFile)
 		outfiles = append(outfiles, coverFile)
 		if i < len(gofiles) {
@@ -787,6 +845,8 @@ func (b *Builder) quietVetCompile(a *Action) bool {
 	return b.VetLogos && !cfg.BuildX && !cfg.BuildN && a.Package.IsLogos()
 }
 
+var coalesceArchive func(context.Context, *Builder, *Action, *Action) (release func(), hit bool, err error)
+
 // build is the action for building a single package.
 // Note that any new influence on this logic must be reported in b.buildActionID above as well.
 func (b *Builder) build(ctx context.Context, a *Action) (err error) {
@@ -796,6 +856,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		defer func() { a.inputSnapshot = nil }()
 	}
 
+	var cacheCheck *Action
 	var cacheProvider *checkCacheProvider
 	var coverPr *coverProvider
 	var runCgoPr *runCgoProvider
@@ -805,12 +866,24 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 			coverPr = pr
 		case *checkCacheProvider:
 			cacheProvider = pr
+			cacheCheck = dep
 		case *runCgoProvider:
 			runCgoPr = pr
 		}
 	}
 	if cacheProvider == nil {
 		base.Fatalf("internal error: could not find checkCacheProvider")
+	}
+
+	if cacheProvider.need == needBuild && coalesceArchive != nil {
+		release, hit, err := coalesceArchive(ctx, b, a, cacheCheck)
+		if release != nil {
+			defer release()
+		}
+		if err != nil || hit {
+			cacheProvider.synth = nil
+			return err
+		}
 	}
 
 	synth := cacheProvider.synth
@@ -1451,9 +1524,8 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// Vet config should only be missing if the build failed.
 		return fmt.Errorf("vet config not found")
 	}
-	if len(vcfg.GoFiles) == 0 && a.Package.IsLogos() {
-		// A loGo/s package carries no .go sources for vet to parse;
-		// analysis of its lowered form is a later milestone.
+	if a.Package.IsLogos() {
+		// Generated cgo Go files do not make LoGOs sources eligible for vet.
 		return nil
 	}
 
@@ -1661,22 +1733,31 @@ func copyToStdout(r io.Reader) error {
 // linkActionID computes the action ID for a link action.
 func (b *Builder) linkActionID(a *Action) cache.ActionID {
 	p := a.Package
-	h := cache.NewHash("link " + p.ImportPath)
+	keyHash := newActionHash("link " + p.ImportPath)
+	h := keyHash.group("flags")
 
 	// Toolchain-independent configuration.
 	fmt.Fprintf(h, "link\n")
-	fmt.Fprintf(h, "buildmode %s goos %s goarch %s\n", cfg.BuildBuildmode, cfg.Goos, cfg.Goarch)
+	// Hash the resolved buildmode (ldBuildmode), not cfg.BuildBuildmode,
+	// so that -buildmode=default produces the same build ID as the
+	// buildmode it resolves to. See go.dev/issue/63559.
+	fmt.Fprintf(h, "buildmode %s goos %s goarch %s\n", ldBuildmode, cfg.Goos, cfg.Goarch)
 	fmt.Fprintf(h, "import %q\n", p.ImportPath)
 	fmt.Fprintf(h, "omitdebug %v standard %v local %v prefix %q\n", p.Internal.OmitDebug, p.Standard, p.Internal.Local, p.Internal.LocalPrefix)
-	fmt.Fprintf(h, "defaultgodebug %q\n", p.DefaultGODEBUG)
+	fmt.Fprintf(keyHash.group("stamps"), "defaultgodebug %q\n", p.DefaultGODEBUG)
 	if cfg.BuildTrimpath {
 		fmt.Fprintln(h, "trimpath")
 	}
 
 	// Toolchain-dependent configuration, shared with b.linkSharedActionID.
-	b.printLinkerConfig(h, p)
+	b.printLinkerConfig(keyHash, a)
+
+	if p.Internal.BuildInfo != nil && linkOnlyVCS(p) {
+		writeLinkModInfo(keyHash.group("stamps"), p)
+	}
 
 	// Input files.
+	h = keyHash.group("deps")
 	for _, a1 := range a.Deps {
 		p1 := a1.Package
 		if p1 != nil {
@@ -1698,22 +1779,23 @@ func (b *Builder) linkActionID(a *Action) cache.ActionID {
 		}
 	}
 
-	return h.Sum()
+	return keyHash.sum()
 }
 
-// printLinkerConfig prints the linker config into the hash h,
-// as part of the computation of a linker-related action ID.
-func (b *Builder) printLinkerConfig(h io.Writer, p *load.Package) {
+func (b *Builder) printLinkerConfig(keyHash actionHash, a *Action) {
+	h := keyHash.group("flags")
 	switch cfg.BuildToolchainName {
 	default:
 		base.Fatalf("linkActionID: unknown toolchain %q", cfg.BuildToolchainName)
 
 	case "gc":
-		fmt.Fprintf(h, "link %s %q %s\n", b.toolID("link"), forcedLdflags, ldBuildmode)
-		if p != nil {
-			fmt.Fprintf(h, "linkflags %q\n", p.Internal.Ldflags)
+		linkID := b.toolID("link")
+		keyHash.recordTool("link", linkID)
+		fmt.Fprintf(h, "link %s %q %s\n", linkID, forcedLdflags, ldBuildmode)
+		if a != nil && a.Package != nil && a.Mode != "go build -buildmode=shared" {
+			fmt.Fprintf(h, "linkflags %q\n", a.Package.Internal.Ldflags)
 		}
-		logosHashLinkPolicy(h, p)
+		logosHashLinkPolicy(keyHash.group("policy"), a)
 
 		// GOARM, GOMIPS, etc.
 		key, val, _ := cfg.GetArchEnv()
@@ -1723,13 +1805,7 @@ func (b *Builder) printLinkerConfig(h io.Writer, p *load.Package) {
 			fmt.Fprintf(h, "GOEXPERIMENT=%q\n", cfg.CleanGOEXPERIMENT)
 		}
 
-		// The linker writes source file paths that refer to GOROOT,
-		// but only if -trimpath is not specified (see [gctoolchain.ld] in gc.go).
-		gorootFinal := cfg.GOROOT
-		if cfg.BuildTrimpath {
-			gorootFinal = ""
-		}
-		fmt.Fprintf(h, "GOROOT=%s\n", gorootFinal)
+		fmt.Fprintf(keyHash.group("paths"), "GOROOT=%s\n", linkGOROOT())
 
 		// GO_EXTLINK_ENABLED controls whether the external linker is used.
 		fmt.Fprintf(h, "GO_EXTLINK_ENABLED=%s\n", cfg.Getenv("GO_EXTLINK_ENABLED"))
@@ -1742,6 +1818,7 @@ func (b *Builder) printLinkerConfig(h io.Writer, p *load.Package) {
 		if err != nil {
 			base.Fatalf("%v", err)
 		}
+		keyHash.recordTool("link", id)
 		fmt.Fprintf(h, "link %s %s\n", id, ldBuildmode)
 		// TODO(iant): Should probably include cgo flags here.
 	}
@@ -1803,12 +1880,16 @@ func (b *Builder) writeLinkImportcfg(a *Action, file string) error {
 			fmt.Fprintf(&icfg, "packageshlib %s=%s\n", p1.ImportPath, p1.Shlib)
 		}
 	}
-	info := ""
-	if a.Package.Internal.BuildInfo != nil {
-		info = a.Package.Internal.BuildInfo.String()
-	}
-	fmt.Fprintf(&icfg, "modinfo %q\n", modload.ModInfoData(info))
+	writeLinkModInfo(&icfg, a.Package)
 	return b.Shell(a).writeFile(file, icfg.Bytes())
+}
+
+func writeLinkModInfo(w io.Writer, p *load.Package) {
+	info := ""
+	if p.Internal.BuildInfo != nil {
+		info = p.Internal.BuildInfo.String()
+	}
+	fmt.Fprintf(w, "modinfo %q\n", modload.ModInfoData(info))
 }
 
 // PkgconfigCmd returns a pkg-config binary name
@@ -2003,14 +2084,16 @@ func (b *Builder) installShlibname(ctx context.Context, a *Action) error {
 }
 
 func (b *Builder) linkSharedActionID(a *Action) cache.ActionID {
-	h := cache.NewHash("linkShared")
+	keyHash := newActionHash("linkShared")
+	h := keyHash.group("flags")
 
 	// Toolchain-independent configuration.
 	fmt.Fprintf(h, "linkShared\n")
 	fmt.Fprintf(h, "goos %s goarch %s\n", cfg.Goos, cfg.Goarch)
 
 	// Toolchain-dependent configuration, shared with b.linkActionID.
-	b.printLinkerConfig(h, nil)
+	b.printLinkerConfig(keyHash, a)
+	h = keyHash.group("deps")
 
 	// Input files.
 	for _, a1 := range a.Deps {
@@ -2031,7 +2114,7 @@ func (b *Builder) linkSharedActionID(a *Action) cache.ActionID {
 		fmt.Fprintf(h, "top %s=%s\n", p1.ImportPath, contentID(b.buildID(a1.built)))
 	}
 
-	return h.Sum()
+	return keyHash.sum()
 }
 
 func (b *Builder) linkShared(ctx context.Context, a *Action) (err error) {
@@ -2219,7 +2302,7 @@ func (b *Builder) cover(a *Action, infiles, outfiles []string, varName string, m
 	pkgcfg := a.Objdir + "pkgcfg.txt"
 	covoutputs := a.Objdir + "coveroutfiles.txt"
 	odir := filepath.Dir(outfiles[0])
-	cv := filepath.Join(odir, "covervars.go")
+	cv := filepath.Join(odir, "covervars"+filepath.Ext(outfiles[0]))
 	outfiles = append([]string{cv}, outfiles...)
 	if err := b.writeCoverPkgInputs(a, pkgcfg, covoutputs, outfiles); err != nil {
 		return nil, err
@@ -2818,6 +2901,13 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	if id, ok := b.gccCompilerIDCache[compiler]; ok {
 		return id, ok
 	}
+	remember := func(id cache.ActionID) (cache.ActionID, bool) {
+		if b.gccCompilerIDCache == nil {
+			b.gccCompilerIDCache = make(map[string]cache.ActionID)
+		}
+		b.gccCompilerIDCache[compiler] = id
+		return id, true
+	}
 
 	// We hash the compiler's full path to get a cache entry key.
 	// That cache entry holds a validation description,
@@ -2842,26 +2932,29 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	fmt.Fprintf(h, "gccCompilerID %q", exe)
 	key := h.Sum()
 	data, _, err := cache.GetBytes(cache.Default(), key)
-	if err == nil && len(data) > len(id) {
-		stats := strings.Split(string(data[:len(data)-len(id)]), "\x00")
-		if len(stats)%2 != 0 {
+	if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
+		stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
+		if len(stats) != 2 && len(stats) != 4 {
 			goto Miss
 		}
-		for i := 0; i+2 <= len(stats); i++ {
+		if stats[0] != exe || len(stats) == 4 && stats[2] == exe {
+			goto Miss
+		}
+		for i := 0; i < len(stats); i += 2 {
 			info, err := os.Stat(stats[i])
 			if err != nil || statString(info) != stats[i+1] {
 				goto Miss
 			}
 		}
-		copy(id[:], data[len(data)-len(id):])
-		return id, true
+		copy(id[:], data[n:])
+		return remember(id)
 	Miss:
 	}
 
 	// Validation failed. Compute a new description (in buf) and compiler ID (in h).
 	// For now, there are only at most two filenames in the stat information.
 	// The first one is the compiler executable we invoke.
-	// The second is the underlying compiler as reported by -v -###
+	// The second is the underlying compiler as reported by -###
 	// (see b.gccToolID implementation in buildid.go).
 	toolID, exe2, err := b.gccToolID(compiler, "c")
 	if err != nil {
@@ -2890,11 +2983,7 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	buf.Write(id[:])
 
 	cache.PutBytes(cache.Default(), key, buf.Bytes())
-	if b.gccCompilerIDCache == nil {
-		b.gccCompilerIDCache = make(map[string]cache.ActionID)
-	}
-	b.gccCompilerIDCache[compiler] = id
-	return id, true
+	return remember(id)
 }
 
 // gccArchArgs returns arguments to pass to gcc based on the architecture.
@@ -3034,7 +3123,7 @@ func mustGetCoverInfo(a *Action) *coverProvider {
 	panic("unreachable")
 }
 
-func (b *Builder) runCgo(ctx context.Context, a *Action) error {
+func (b *Builder) runCgo(ctx context.Context, a *Action, pcCFLAGS, pcLDFLAGS []string) error {
 	p := a.Package
 	sh := b.Shell(a)
 	objdir := a.Objdir
@@ -3052,11 +3141,6 @@ func (b *Builder) runCgo(ctx context.Context, a *Action) error {
 	if a.Package.Internal.Cover.Mode != "" {
 		cp := mustGetCoverInfo(a)
 		cgofiles = cp.cgoSources
-	}
-
-	pcCFLAGS, pcLDFLAGS, err := b.getPkgConfigFlags(a, p)
-	if err != nil {
-		return err
 	}
 
 	// Run SWIG on each .swig and .swigcxx file.

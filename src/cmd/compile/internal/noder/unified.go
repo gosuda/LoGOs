@@ -206,6 +206,7 @@ func unified(m posMap, noders []*noder) {
 	r.pkgInit(types.LocalPkg, target)
 
 	readBodies(target, false, nil)
+	findImportedInsts()
 
 	// Check that nothing snuck past typechecking.
 	for _, fn := range target.Funcs {
@@ -442,6 +443,9 @@ func readPackage(pr *pkgReader, importpkg *types.Pkg, localStub bool, ct *logosC
 		}
 
 		r.Sync(pkgbits.SyncEOF)
+		if !localStub && base.Debug.GenericsDedup == 1 {
+			r.readImportedShapes()
+		}
 	}
 
 	if !localStub {
@@ -570,6 +574,9 @@ func writeUnifiedExport(out io.Writer) {
 		}
 
 		w.Sync(pkgbits.SyncEOF)
+		if base.Debug.GenericsDedup == 1 {
+			l.writeImportedShapes(w)
+		}
 		w.Flush()
 	}
 

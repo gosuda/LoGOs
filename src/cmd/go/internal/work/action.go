@@ -39,9 +39,10 @@ import (
 // It does not hold per-package state, because we
 // build packages in parallel, and the builder is shared.
 type Builder struct {
-	WorkDir            string                    // the temporary work directory (ends in filepath.Separator)
-	getVendorDir       func() string             // TODO(jitsu): remove this after we eliminate global module state
-	actionCache        map[cacheKey]*Action      // a cache of already-constructed actions
+	WorkDir            string               // the temporary work directory (ends in filepath.Separator)
+	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
+	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
+	vetPGOActions      map[cacheKey]*Action
 	flagCache          map[[2]string]bool        // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
@@ -113,6 +114,7 @@ type Action struct {
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
+	logosLinkPolicy  []byte
 
 	IgnoreFail      bool // whether to run f even if dependencies fail
 	buggyInstall    bool // is this a buggy install (see -linkshared)?
@@ -294,6 +296,11 @@ func NewBuilder(workDir string, getVendorDir func() string) *Builder {
 	b.logosRuntimeHooks = true
 
 	b.actionCache = make(map[cacheKey]*Action)
+	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 && cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+		if tool, err := base.ToolPath(cfg.CmdName); err == nil && tool == VetTool {
+			b.vetPGOActions = make(map[cacheKey]*Action)
+		}
+	}
 	b.gccToolIDCache = make(map[string]string)
 	b.buildIDCache = make(map[string]string)
 
@@ -450,10 +457,16 @@ func readpkglist(s *modload.Loader, shlibpath string) (pkgs []*load.Package) {
 // TODO(rsc): Change the second key from *load.Package to interface{},
 // to make the caching in linkShared less awkward?
 func (b *Builder) cacheAction(mode string, p *load.Package, f func() *Action) *Action {
-	a := b.actionCache[cacheKey{mode, p}]
+	actions := b.actionCache
+	if b.vetPGOActions != nil && p != nil && p.Internal.VetPGOOrigin != nil {
+		actions = b.vetPGOActions
+		p = p.Internal.VetPGOOrigin
+	}
+	key := cacheKey{mode, p}
+	a := actions[key]
 	if a == nil {
 		a = f()
-		b.actionCache[cacheKey{mode, p}] = a
+		actions[key] = a
 	}
 	return a
 }
@@ -539,8 +552,9 @@ func (p *pgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 }
 
 type checkCacheProvider struct {
-	need  uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
-	synth []*Action
+	need                uint32 // What work do successive actions within this package's build need to do? Combination of need bits used in build actions.
+	synth               []*Action
+	pcCFLAGS, pcLDFLAGS []string
 }
 
 // The actor to check the cache to determine what work needs to be done for the action.
@@ -617,7 +631,7 @@ func (c runCgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	if need == 0 {
 		return nil
 	}
-	return b.runCgo(ctx, a)
+	return b.runCgo(ctx, a, cacheProvider.pcCFLAGS, cacheProvider.pcLDFLAGS)
 }
 
 type cgoCompileActor struct {
@@ -819,7 +833,7 @@ func (b *Builder) cgoAction(p *load.Package, objdir string, deps []*Action, hasC
 		if hasCover {
 			cgoFiles = slices.Clone(cgoFiles)
 			for i := range cgoFiles {
-				cgoFiles[i] = strings.TrimSuffix(cgoFiles[i], ".go") + ".cover.go"
+				cgoFiles[i] = coverSourceName(cgoFiles[i])
 			}
 		}
 		cfiles := []string{"_cgo_export.c"}
@@ -984,9 +998,9 @@ func (b *Builder) LinkAction(s *modload.Loader, mode, depMode BuildMode, p *load
 		// dependencies of a (except a1) must have completed building and have
 		// recorded their build IDs.
 		a1.Deps = append(a1.Deps, &Action{Mode: "nop", Deps: a.Deps[1:]})
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	if mode == ModeInstall || mode == ModeBuggyInstall {
 		a = b.installAction(a, mode)
@@ -1229,9 +1243,9 @@ func (b *Builder) linkSharedAction(s *modload.Loader, mode, depMode BuildMode, s
 			}
 		}
 		b.addTransitiveLinkDeps(s, a, a1, shlib)
+		logosCaptureLinkPolicy(b, s, a)
 		return a
 	})
-	logosSnapshotLinkPolicy(s)
 
 	// Install result.
 	if (mode == ModeInstall || mode == ModeBuggyInstall) && a.Actor != nil {

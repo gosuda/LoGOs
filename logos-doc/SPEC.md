@@ -35,6 +35,7 @@ The `go` command MUST keep Go language semantics, so every valid Go program MUST
 The `go version` output and the `go help` output, including every help topic, MUST stay the upstream text [T-0.1].
 Plain `go` MUST select improvements through flags and `GOEXPERIMENT` and MUST read no `logos.toml` [T-0.1][R-U1].
 Test processes started by either `go test` or `logos test` MUST preserve the caller's inherited `GOEXPERIMENT`, including absence, explicit empty values, and explicit experiment tokens. The test-input cache MUST hash that inherited value and its presence. LoGo/s build defaults apply to compilation and MUST NOT rewrite this user-process environment. [T-0.1]
+`logos test` supports statement coverage for Go files and Go-compatible `.lgo` source. Profiles MUST use the original source names and ranges. The coverage tool cannot map native syntax such as `strconv.Atoi(s)?` to source statements. If a selected package requires that syntax to be parsed for instrumentation, the command MUST identify the source location and fail rather than skip the package. Run `logos test` without coverage flags, or use `-coverpkg` to select only compatible packages.
 A flag that plain `go` gains MUST stay absent from the help text, so that text stays byte-identical to upstream [T-0.1][R-U1].
 The `logos` command MUST build Go modules with Go language semantics [T-0.1].
 Under `logos`, a Go-module build MUST set the `logos` build tag and, with the default arena enablement, the `goexperiment.logosarena` build tag [T-0.1].
@@ -327,7 +328,8 @@ The function, receiver, and arguments of a deferred call MUST be evaluated at th
 An indexed function value MUST be captured at that statement, including when its callee expression is parenthesized. [T-104.2]
 An `errdefer` MUST evaluate the index and function value even when cleanup is skipped after a successful return. [T-104.2]
 A deferred generic method MUST capture its receiver at the statement, including when some or all method type arguments are explicit. A value receiver MUST copy the selected value, including a promoted receiver reached through a pointer; a pointer receiver MUST retain the selected pointer or implicit address. [T-104.2]
-Explicit method type arguments MUST keep their bindings from that statement. Remaining type arguments MUST retain call-argument inference, including an inferred type that the caller cannot name. [T-104.2]
+Explicit method type arguments MUST keep their bindings from that statement. Except for the promoted calls rejected below, remaining type arguments MUST retain call-argument inference, including an inferred type that the caller cannot name. A visible alias for the same type is a valid spelling. [T-104.2]
+A checked or error-conditional defer of a promoted interface method reached through an embedded pointer MUST be rejected with a compile error directing the caller to bind the method value to a variable first; a checked or error-conditional defer of a promoted generic method whose inferred type arguments cannot be spelled at the statement MUST be rejected with a compile error directing the caller to bind the receiver or use a generic helper instead. [T-104.2]
 A `?.` call with an absent receiver MUST skip the call and MUST NOT evaluate its arguments, as an ordinary call and in a `defer` or `go` statement [T-104.3][T-104.2].
 A `?.` call whose method's last result is `error` MUST bind that `error` unwrapped, nil when the receiver is absent; other results wrap as options. [T-104.3]
 A panic while evaluating return values MUST count as failure for `errdefer` [T-104.2].
@@ -1519,6 +1521,8 @@ The first failure in completion order MUST win. [T-206]
 
 `WaitContext(ctx)` MUST join every child and return what `Wait` would return; if `ctx` ends first it MUST stop waiting and return a distinct non-nil `*logos/rt.WaitAbandonedError` wrapping `ctx.Err()`, leaving the children running under the group context and the group joinable by a later `Wait`. [T-206]
 
+`WaitContext` MUST decide between abandonment and completion from the state it observes under the group lock: it returns the abandonment error only when a child is still running at that observation. [T-206]
+
 `WaitAbandoned(err)` MUST report whether `err` is the exact `*logos/rt.WaitAbandonedError` returned by this group's most recent abandoned wait. Starting either wait clears the marker; an observed completed join MUST remain untagged. [T-206]
 
 The context MUST be cancelled at join. [T-206]
@@ -2297,7 +2301,14 @@ The prefix from an audit root to a blamed frame MUST remain a shortest rooted pa
 The audit reports one chain per sink and dependency, so a chain through the standard library alone never hides another dependency's chain to the same sink. [T-Sec11]
 A chain blames the dependency frame nearest the sink, and chains of standard-library or first-party frames blame nobody. [T-Sec11]
 The call belongs to the package of the innermost inlined function that contains it, so a dependency function inlined into first-party or standard-library code is still the dependency's frame, and the interface calls and reflective lookups of an inlined function body count as the function's own. [T-Sec11]
-Policy comes from logos.toml capabilities. [T-Sec8][T-Sec11]
+The linker MUST check an executable or test binary against the transitive_reflect, transitive_exec, and transitive_net settings and allowlists of the main module that owns its package, whatever the working directory is. [T-Sec8][T-Sec11]
+A test binary belongs to the module of the tested package. [T-Sec11]
+A program made of named files belongs to a main module when the nearest go.mod above the files is that module's; when that go.mod is not a main module's, the program has no owner. [T-Sec8][T-Sec11]
+Named files with no go.mod above them belong to the only main module of a build without a go.work file, and have no owner otherwise. [T-Sec8][T-Sec11]
+A standard-library package, or a package of a module that is not a main module, has no owner, and a program without an owner MUST use the defaults of Sec 8.4 for these settings. [T-Sec8][T-Sec11]
+A -buildmode=shared library MUST use these settings of the main modules that own its top-level packages, and the build MUST stop before linking with "logos: conflicting workspace capability policies for shared output" when they differ in more than allowlist order or duplicates. [T-Sec11]
+A package whose owner has a logos.toml that does not parse MUST NOT link; named files beside such a file MUST use the defaults of Sec 8.4. [T-Sec8][T-Sec11]
+An explicit transitive_unsafe setting of "deny" or "warn" MUST also cover a dependency that only the test files of a selected main-module package import. [T-Sec11]
 
 ### 11.2 Reachability report
 

@@ -49,6 +49,14 @@ func afterErrorAction() {
 		panic("error")
 	}
 	if nerrors > 20 && !*flagAllErrors {
+		if *flagLogosJSON {
+			report, err := logosDiagnosticJSON(logosDeny, "", "", 0, "too many errors", "")
+			if err != nil {
+				Exitf("encoding logos diagnostic: %v", err)
+			}
+			fmt.Fprintln(os.Stderr, report)
+			Exit(2)
+		}
 		Exitf("too many errors")
 	}
 }

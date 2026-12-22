@@ -1,0 +1,141 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env CGO_ENABLED=0
+go build -o $WORK/collect$GOEXE collect.go
+
+env GOOS=android
+env GOARCH=arm64
+env GOARM64=v8.2,lse
+cd mobile
+# Keep the three consumers and their actual dependency edges from one graph.
+logos list -test -compiled -export -deps -json=ImportPath,Imports,Export,CompiledGoFiles ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+
+# Each compile must resolve its own lowered calls after staging is gone.
+go tool compile -p example.com/mobile/sdk -importcfg prod.cfg -o prod.o @prod.args ../check/common.go ../check/prod.go
+go tool compile -p example.com/mobile/sdk -importcfg internal.cfg -o internal.o @internal.args ../check/common.go ../check/internal.go
+go tool compile -p example.com/mobile/sdk_test -importcfg external.cfg -o external.o @external.args ../check/external.go
+
+-- mobile/go.mod --
+module example.com/mobile
+
+go 1.27
+-- mobile/logos.toml --
+[build]
+cgo = "forbid"
+-- mobile/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+func Probe[T any](value T) T {
+	const if comptime.IsStruct[T]() {
+		panic("unexpected struct")
+	}
+	return value
+}
+-- mobile/sdk/sdk.lgo --
+package sdk
+
+import "example.com/mobile/lib"
+
+func Answer(value int) int { return lib.Probe[int](value) }
+-- mobile/sdk/sdk_test.lgo --
+package sdk
+
+import "example.com/mobile/lib"
+
+func InternalAnswer(value string) string { return lib.Probe[string](value) }
+-- mobile/sdk/external_test.lgo --
+package sdk_test
+
+import "example.com/mobile/lib"
+
+func ExternalAnswer(value bool) bool { return lib.Probe[bool](value) }
+-- check/common.go --
+package sdk
+
+var _ func(int) int = Answer
+-- check/prod.go --
+package sdk
+
+// Reject internal test sources in the production file set.
+var InternalAnswer int
+-- check/internal.go --
+package sdk
+
+var _ func(string) string = InternalAnswer
+-- check/external.go --
+package sdk_test
+
+var _ func(bool) bool = ExternalAnswer
+-- collect.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"strings"
+)
+
+func main() {
+	f, err := os.Open("listing")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	type pkg struct {
+		ImportPath, Export       string
+		Imports, CompiledGoFiles []string
+	}
+	packages := make(map[string]pkg)
+	dec := json.NewDecoder(f)
+	for {
+		var p pkg
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			log.Fatal(err)
+		}
+		packages[p.ImportPath] = p
+	}
+
+	const sdk = "example.com/mobile/sdk"
+	const lib = "example.com/mobile/lib"
+	const variant = " [" + sdk + ".test]"
+	for path, name := range map[string]string{
+		sdk:                     "prod",
+		sdk + variant:           "internal",
+		sdk + "_test" + variant: "external",
+	} {
+		p := packages[path]
+		if len(p.CompiledGoFiles) == 0 {
+			log.Fatalf("missing compiled files for %s", path)
+		}
+		var archive string
+		for _, dep := range p.Imports {
+			if base, _, _ := strings.Cut(dep, " ["); base == lib {
+				archive = packages[dep].Export
+			}
+		}
+		if archive == "" {
+			log.Fatalf("missing lib export for %s (imports %q)", path, p.Imports)
+		}
+		cfg := "packagefile " + lib + "=" + archive + "\n"
+		if err := os.WriteFile(name+".cfg", []byte(cfg), 0600); err != nil {
+			log.Fatal(err)
+		}
+		var args strings.Builder
+		for _, file := range p.CompiledGoFiles {
+			fmt.Fprintf(&args, "%q\n", file)
+		}
+		if err := os.WriteFile(name+".args", []byte(args.String()), 0600); err != nil {
+			log.Fatal(err)
+		}
+	}
+}

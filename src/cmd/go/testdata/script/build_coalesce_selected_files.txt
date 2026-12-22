@@ -1,0 +1,294 @@
+[!GOOS:linux] skip 'observes waiting descriptors in /proc and cold file-list rebuilds'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+# Warm the standard library and the file list so the group's own
+# GOCACHE only sees command-line-arguments compiles.
+go build -o $WORK/warm main.go
+
+# Build the probe, then run the overlapping file-list builds through it.
+go build -o $WORK/probe ./probe
+exec $WORK/probe
+
+-- go.mod --
+module example.com/coalesce
+
+go 1.27
+-- main.go --
+package main
+
+func main() {
+	println("before")
+}
+-- other.go --
+package other
+
+const Value = 3
+-- old.txt --
+old asset
+-- new.txt --
+new asset
+-- probe/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func until(what string, ready func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	for !ready() {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			panic("timeout waiting for " + what)
+		}
+	}
+}
+
+func tool() {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	pkg := os.Getenv("TOOLEXEC_IMPORTPATH")
+	if filepath.Base(os.Args[1]) != "compile" || len(os.Args) < 3 || os.Args[2] == "-V=full" ||
+		pkg != "command-line-arguments" {
+		return
+	}
+	dir := os.Getenv("BARRIER")
+	marker, err := os.CreateTemp(dir, "compiled-")
+	must(err)
+	must(marker.Close())
+	// Hold both builds until the selected file changes, so the waiter
+	// revalidates inputs while the producer still owns the archive lock.
+	until("publisher release", func() bool {
+		_, err := os.Stat(filepath.Join(dir, "open"))
+		return err == nil
+	})
+}
+
+type group struct {
+	driver, dir, cache string
+	jobs               []*job
+}
+
+type job struct {
+	cmd    *exec.Cmd
+	log    bytes.Buffer
+	out    string
+	cancel context.CancelFunc
+}
+
+func newGroup(driver string) *group {
+	dir, err := os.MkdirTemp(os.Getenv("WORK"), "barrier-")
+	must(err)
+	return &group{driver: driver, dir: dir, cache: filepath.Join(dir, "cache")}
+}
+
+func (g *group) startFiles(files ...string) *job {
+	exe, err := os.Executable()
+	must(err)
+	j := &job{out: filepath.Join(g.dir, strconv.Itoa(len(g.jobs))+".out")}
+	args := []string{"build", "-buildvcs=false", "-o", filepath.Join(g.dir, strconv.Itoa(len(g.jobs))+".out"), "-toolexec=" + strconv.Quote(exe)}
+	return g.startArgs(j, append(args, files...))
+}
+
+func (g *group) startArgs(j *job, args []string) *job {
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	j.cancel = cancel
+	j.out = filepath.Join(g.dir, strconv.Itoa(len(g.jobs))+".out")
+	j.cmd = exec.CommandContext(ctx, g.driver, args...)
+	j.cmd.Env = append(os.Environ(), "GOCACHE="+g.cache, "BARRIER="+g.dir)
+	j.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	j.cmd.Cancel = func() error { return syscall.Kill(-j.cmd.Process.Pid, syscall.SIGKILL) }
+	j.cmd.WaitDelay = 2 * time.Second
+	j.cmd.Stdout, j.cmd.Stderr = &j.log, &j.log
+	must(j.cmd.Start())
+	g.jobs = append(g.jobs, j)
+	return j
+}
+
+func (j *job) finish(want string) {
+	err := j.cmd.Wait()
+	j.cancel()
+	if (err != nil) != (want != "") || !strings.Contains(j.log.String(), want) {
+		panic(fmt.Sprintf("%s: %v, want %q: %s", j.cmd, err, want, &j.log))
+	}
+}
+
+func (g *group) close() {
+	for _, j := range g.jobs {
+		if j.cmd.ProcessState == nil {
+			j.cancel()
+			j.cmd.Wait()
+		}
+	}
+}
+
+func (j *job) claim() string {
+	dir := fmt.Sprintf("/proc/%d/fd", j.cmd.Process.Pid)
+	fds, err := os.ReadDir(dir)
+	must(err)
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if err == nil && strings.HasPrefix(filepath.Base(path), "build-") && strings.HasSuffix(path, "-a") {
+			return path
+		}
+	}
+	return ""
+}
+
+func (g *group) count() int {
+	files, err := filepath.Glob(filepath.Join(g.dir, "compiled-*"))
+	must(err)
+	return len(files)
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		tool()
+		return
+	}
+	// Two overlapping cold `go build main.go` invocations share one
+	// archive key. Change the selected file while both wait; the
+	// sibling package in other.go is never part of the file list, so
+	// its directory-wide package scan must not fail input
+	// revalidation with a spurious "found packages" error.
+	g := newGroup(os.Getenv("TESTGO_EXE"))
+	defer g.close()
+	producer := g.startFiles("main.go")
+	until("first file compile", func() bool { return g.count() == 1 })
+	waiter := g.startFiles("main.go")
+	until("same-key waiter", func() bool {
+		name := producer.claim()
+		return name != "" && waiter.claim() == name
+	})
+	must(os.WriteFile("main.go", []byte("package main\n\nfunc main() {\n\tprintln(\"after\")\n}\n"), 0600))
+	must(os.WriteFile(filepath.Join(g.dir, "open"), nil, 0600))
+	// The producer refreshed inputs before the edit, so its build
+	// fails the post-compile recheck; the waiter rekeys and rebuilds.
+	producer.finish("input changed during build")
+	waiter.finish("")
+	if got := g.count(); got != 2 {
+		panic(fmt.Sprintf("overlap compiles: got %d real compiles, want 2", got))
+	}
+	// Exercise the waiter's rebuilt binary: it must print the edit.
+	out, err := exec.Command(waiter.out).CombinedOutput()
+	must(err)
+	if !bytes.Contains(out, []byte("after")) {
+		panic(fmt.Sprintf("rebuilt binary printed %q, want \"after\"", out))
+	}
+	// The unchanged control: a warm build of the same file list must
+	// not recompile.
+	g.startFiles("main.go").finish("")
+	if got := g.count(); got != 2 {
+		panic(fmt.Sprintf("warm hit recompiled: got %d real compiles, want 2", got))
+	}
+	// A second overlap with no edit must coalesce onto the
+	// producer's archive without recompiling.
+	g = newGroup(os.Getenv("TESTGO_EXE"))
+	defer g.close()
+	producer = g.startFiles("main.go")
+	until("first file compile", func() bool { return g.count() == 1 })
+	waiter = g.startFiles("main.go")
+	until("same-key waiter", func() bool {
+		name := producer.claim()
+		return name != "" && waiter.claim() == name
+	})
+	must(os.WriteFile(filepath.Join(g.dir, "open"), nil, 0600))
+	producer.finish("")
+	waiter.finish("")
+	if got := g.count(); got != 1 {
+		panic(fmt.Sprintf("unchanged overlap compiles: got %d real compiles, want 1", got))
+	}
+	out, err = exec.Command(waiter.out).CombinedOutput()
+	must(err)
+	if !bytes.Contains(out, []byte("after")) {
+		panic(fmt.Sprintf("coalesced binary printed %q, want \"after\"", out))
+	}
+
+	// Keep the standard library warm but give each pair a new barrier
+	// and a distinct cold main.go. A waiter cannot rekey a build whose
+	// loaded metadata no longer describes the selected file.
+	const debugMain = `package main
+
+func main() {
+	defer func() { println(recover() != nil) }()
+	panic(nil)
+}
+`
+	const embedMain = `package main
+
+import _ "embed"
+
+//go:embed %s
+var message string
+
+func main() { print(message) }
+`
+	for _, tc := range []struct {
+		name, before, after, want string
+	}{
+		{
+			"imports",
+			"package main\nfunc main() { println(\"old import\") }\n",
+			"package main\nimport \"fmt\"\nfunc main() { fmt.Println(\"new import\") }\n",
+			"new import\n",
+		},
+		{
+			"directive",
+			"//go:debug panicnil=1\n\n" + debugMain,
+			"//go:debug panicnil=0\n\n" + debugMain,
+			"true\n",
+		},
+		{
+			"embed pattern",
+			fmt.Sprintf(embedMain, "old.txt"),
+			fmt.Sprintf(embedMain, "new.txt"),
+			"new asset\n",
+		},
+	} {
+		pair := newGroup(g.driver)
+		defer pair.close()
+		pair.cache = g.cache
+		must(os.WriteFile("main.go", []byte(tc.before), 0600))
+		producer := pair.startFiles("main.go")
+		until(tc.name+" producer", func() bool { return pair.count() == 1 })
+		waiter := pair.startFiles("main.go")
+		until(tc.name+" same-key waiter", func() bool {
+			name := producer.claim()
+			return name != "" && waiter.claim() == name
+		})
+		must(os.WriteFile("main.go", []byte(tc.after), 0600))
+		must(os.WriteFile(filepath.Join(pair.dir, "open"), nil, 0600))
+		producer.finish("input changed")
+		waiter.finish("input changed")
+
+		retry := pair.startFiles("main.go")
+		retry.finish("")
+		out, err := exec.Command(retry.out).CombinedOutput()
+		must(err)
+		if string(out) != tc.want {
+			panic(fmt.Sprintf("%s retry printed %q, want %q", tc.name, out, tc.want))
+		}
+	}
+}

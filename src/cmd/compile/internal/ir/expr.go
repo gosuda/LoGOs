@@ -583,7 +583,8 @@ func (n *SelectorExpr) FuncName() *Name {
 	if n.Op() != OMETHEXPR {
 		panic(n.no("FuncName"))
 	}
-	fn := NewNameAt(n.Selection.Pos, MethodSym(n.X.Type(), n.Sel), n.Type())
+	sym, _ := PromotedMethodSym(n.X.Type(), n.Selection)
+	fn := NewNameAt(n.Selection.Pos, sym, n.Type())
 	fn.Class = PFUNC
 	if n.Selection.Nname != nil {
 		// TODO(austin): Nname is nil for interface method

@@ -151,10 +151,17 @@ func (g *Group) admit(id uint64, site uintptr) int {
 
 // ChildDone records that the child of the calling goroutine returned.
 func (g *Group) ChildDone() {
+	returned := time.Now()
 	id := goroutineID()
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	child, found := g.children[id]
 	delete(g.children, id)
+	overdue := found && !g.cancelledAt.IsZero() && !g.stallEnd(child).After(returned)
+	g.mu.Unlock()
+
+	if overdue && firstStallAt(keyOf(child.site)) {
+		write(stalledChild{site: child.site}.finding("", outsideToolchain))
+	}
 }
 
 // firstUnboundedAt reports whether the group statement has no finding
@@ -199,7 +206,7 @@ func (g *Group) reportStalled() {
 	}
 	dump := allStacks()
 	for _, child := range stalled {
-		write(child.finding(dump))
+		write(child.finding(dump, outsideToolchain))
 	}
 }
 
@@ -250,13 +257,13 @@ func (g *Group) stallEnd(child groupChild) time.Time {
 	return g.cancelledAt.Add(stallAfter())
 }
 
-func (c stalledChild) finding(dump string) finding {
+func (c stalledChild) finding(dump string, written func(string) bool) finding {
 	positions := []position{at(c.site, "the group started this child here")}
 	for stack := range stacksOf(dump) {
 		if stack.id != c.goroutine {
 			continue
 		}
-		if where, found := stack.innermost(outsideToolchain); found {
+		if where, found := stack.innermost(written); found {
 			where.role = "the child is here now, in the state: " + stack.state
 			positions = []position{where, positions[0]}
 		}

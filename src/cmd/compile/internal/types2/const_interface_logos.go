@@ -120,7 +120,7 @@ func (check *Checker) logosConcreteReadonlySatisfiedAt(V Type, f, m *Func, pos s
 		return false
 	}
 	if check == nil {
-		return logosConcreteReadonlySatisfiedNil(f, m)
+		return f.LogosReadonly()
 	}
 	return check.logosReadonlyProofAt(V, f, m.Name(), pos)
 }
