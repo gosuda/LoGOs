@@ -165,6 +165,33 @@ cp main.go $WORK/source
 stderr 'cannot write cache explain trace'
 cmp main.go $WORK/source
 
+cp $WORK/a $WORK/baseline
+[!GOOS:windows] chmod 0444 $WORK/baseline
+[!GOOS:windows] ! logos build -explain-cache=$WORK/baseline ./leaf
+[!GOOS:windows] stderr 'cannot write cache explain trace'
+[!GOOS:windows] cmp $WORK/baseline $WORK/a
+[!GOOS:windows] exec $WORK/damage$GOEXE $WORK/baseline check-readonly
+cp $WORK/a $WORK/writable
+logos build -explain-cache=$WORK/writable ./leaf
+logos explain-cache $WORK/a $WORK/writable
+stdout '^build example.com/plain/leaf: no prior action;'
+stdout '^build example.com/plain: absent from new trace$'
+cmp $WORK/baseline $WORK/a
+
+cd namedtest
+logos test -explain-cache=ordinary p.go p_test.go
+logos explain-cache ordinary ordinary
+stdout -count=1 '^build #[0-9a-f]+: unchanged'
+logos test -coverpkg=command-line-arguments -explain-cache=trace p.go p_test.go
+logos explain-cache ordinary trace
+stdout -count=2 '^build #[0-9a-f]+:'
+stdout -count=1 '^build #[0-9a-f]+: no prior action;'
+! stdout '^build #[0-9a-f]+: absent from new trace'
+cat ordinary trace
+! stdout 'PRIVATE_|p(_test)?\.go'
+! stdout $WORK
+cd ..
+
 logos build -explain-cache $WORK/named -o $WORK/named-bin$GOEXE main.go
 mkdir ../relocated
 cp main.go ../relocated/main.go
@@ -284,6 +311,20 @@ func main() { println(message) }
 package leaf
 
 const Value = 446
+-- PRIVATE_PATH_446/plain/namedtest/p.go --
+package p
+
+func Value() int { return 446 }
+-- PRIVATE_PATH_446/plain/namedtest/p_test.go --
+package p
+
+import "testing"
+
+func TestValue(t *testing.T) {
+	if Value() != 446 {
+		t.Fatal("wrong value")
+	}
+}
 -- PRIVATE_PATH_446/plain/bad/bad.go --
 package bad
 
@@ -336,6 +377,14 @@ import (
 )
 
 func main() {
+	if os.Args[2] == "check-readonly" {
+		info, err := os.Stat(os.Args[1])
+		check(err)
+		if info.Mode().Perm() != 0444 {
+			log.Fatalf("baseline permissions changed to %v", info.Mode())
+		}
+		return
+	}
 	data, err := os.ReadFile(os.Args[1])
 	check(err)
 	cache := os.Getenv("GOCACHE")

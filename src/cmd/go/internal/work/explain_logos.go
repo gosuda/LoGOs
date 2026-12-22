@@ -217,7 +217,7 @@ func explainKey(a *Action) string {
 		name = filepath.Base(a.Target)
 	default:
 		if p := a.Package; p.Internal.CmdlineFiles {
-			name = explainNamedFiles(p.Dir)
+			name = explainNamedFiles(p.Dir) + "\x00" + p.Desc()
 			break
 		}
 		name = a.Package.Desc()
@@ -312,6 +312,20 @@ func writeExplainTrace(file string, data []byte) error {
 	}
 	if _, err := readExplainTrace(file); err != nil {
 		return err
+	}
+	if info.Mode().Perm()&0222 == 0 {
+		return os.ErrPermission
+	}
+	old, err := os.OpenFile(file, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	opened, err := old.Stat()
+	if err = errors.Join(err, old.Close()); err != nil {
+		return err
+	}
+	if !os.SameFile(info, opened) {
+		return os.ErrExist
 	}
 	f, err := os.CreateTemp(filepath.Dir(file), ".explain-*")
 	if err != nil {
