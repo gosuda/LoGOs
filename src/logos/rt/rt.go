@@ -40,6 +40,18 @@ func DeferTry(errp *error, e error) {
 	*errp = Join(*errp, e)
 }
 
+func RecoverInto(dst *any) { *dst = recover() }
+
+func Throw(v any) { panic(v) }
+
+func PathCatch(fault *any) func() {
+	return func() {
+		if r := recover(); r != fault {
+			panic(r)
+		}
+	}
+}
+
 // Join combines two errors, matching errors.Join semantics. The lowering
 // keeps a nil result alone and calls Join only for two non-nil errors.
 func Join(a, b error) error {

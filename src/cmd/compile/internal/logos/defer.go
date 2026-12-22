@@ -1050,13 +1050,14 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		calleeN = at(&syntax.IndexExpr{X: calleeN, Index: listOf(pos, args)}, pos)
 		calleeT = cat(calleeT, gen("["+strings.Join(names, ", ")+"]"))
 	}
-	if d.infer {
+	directGeneric := d.generic && !d.promoted && !instantiated
+	if d.infer && !directGeneric {
 		plan.fun.expr, plan.fun.text = calleeN, calleeT
 		plan.fun.capture, plan.fun.typ = true, fl.optCallSig(w.osel)
 		fc.bindInferredMethod(plan, call)
 		calleeN, calleeT = plan.fun.expr, plan.fun.text
 	}
-	bindAfterArgs := d.promoted || d.infer || fc.optBindAfterArgs(w)
+	bindAfterArgs := d.promoted || (d.infer && !directGeneric) || fc.optBindAfterArgs(w)
 	fTmp := fc.nextFun()
 	inGuard := func(callee syntax.Expr, args []syntax.Expr, tw *twin) []syntax.Stmt {
 		body := slices.Clone(plan.early)
@@ -1066,7 +1067,7 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 			declPlan.typeArgs = typePieces
 			body = append(body, planTypeDecls(&declPlan, tw)...)
 		}
-		if !bindAfterArgs {
+		if !bindAfterArgs && !directGeneric {
 			body = append(body, bind)
 		}
 		if receives == nil {
@@ -1093,10 +1094,14 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		if plan.checkFault != nil {
 			body = append(body, plan.checkFault)
 		}
-		if bindAfterArgs {
+		if bindAfterArgs && !directGeneric {
 			body = append(body, bind)
 		}
-		invoke := callOf(cpos, nameOf(cpos, fTmp), args)
+		invokeFun := syntax.Expr(nameOf(cpos, fTmp))
+		if directGeneric {
+			invokeFun = callee
+		}
+		invoke := callOf(cpos, invokeFun, args)
 		invoke.HasDots = call.HasDots
 		action := syntax.Stmt(exprStmtOf(cpos, invoke))
 		if w.isTry {

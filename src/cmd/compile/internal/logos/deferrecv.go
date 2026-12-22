@@ -306,6 +306,163 @@ func (fc *funcLower) deferredTypeArg(t types2.Type, pos syntax.Pos) (syntax.Expr
 	return fc.deferredTypeAlias(t, pos)
 }
 
+func aliasRhs(obj *types2.TypeName) types2.Type {
+	if alias, ok := obj.Type().(*types2.Alias); ok {
+		return alias.Rhs()
+	}
+	return obj.Type()
+}
+
+func substituteTypeList(origin types2.Type, args *types2.TypeList, from, to types2.Type) (types2.Type, bool) {
+	list := make([]types2.Type, args.Len())
+	changed := false
+	for i := range list {
+		sub, ok := substituteAliasType(args.At(i), from, to)
+		changed = changed || ok
+		list[i] = sub
+	}
+	if !changed {
+		return origin, false
+	}
+	inst, err := types2.Instantiate(nil, origin, list, false)
+	if err != nil {
+		return origin, false
+	}
+	return inst, true
+}
+
+func substituteTupleAlias(tup *types2.Tuple, from, to types2.Type) (*types2.Tuple, bool) {
+	if tup == nil {
+		return nil, false
+	}
+	vars := make([]*types2.Var, tup.Len())
+	changed := false
+	for i := range vars {
+		v := tup.At(i)
+		sub, ok := substituteAliasType(v.Type(), from, to)
+		changed = changed || ok
+		vars[i] = types2.NewVar(v.Pos(), v.Pkg(), v.Name(), sub)
+	}
+	if !changed {
+		return tup, false
+	}
+	return types2.NewTuple(vars...), true
+}
+
+func typeParamsList(list *types2.TypeParamList) []*types2.TypeParam {
+	if list == nil {
+		return nil
+	}
+	params := make([]*types2.TypeParam, list.Len())
+	for i := range params {
+		params[i] = list.At(i)
+	}
+	return params
+}
+
+func substituteAliasType(t, from, to types2.Type) (types2.Type, bool) {
+	if _, isAlias := t.(*types2.Alias); isAlias && types2.Identical(t, to) {
+		return t, false
+	}
+	if types2.Identical(t, from) {
+		return to, true
+	}
+	switch t := t.(type) {
+	case *types2.Alias:
+		if t.TypeArgs() != nil && t.TypeArgs().Len() > 0 {
+			return substituteTypeList(t.Origin(), t.TypeArgs(), from, to)
+		}
+		return substituteAliasType(types2.Unalias(t), from, to)
+	case *types2.Named:
+		if t.TypeArgs() != nil && t.TypeArgs().Len() > 0 {
+			return substituteTypeList(t.Origin(), t.TypeArgs(), from, to)
+		}
+	case *types2.Pointer:
+		if e, changed := substituteAliasType(t.Elem(), from, to); changed {
+			return types2.NewPointer(e), true
+		}
+	case *types2.Slice:
+		if e, changed := substituteAliasType(t.Elem(), from, to); changed {
+			return types2.NewSlice(e), true
+		}
+	case *types2.Array:
+		if e, changed := substituteAliasType(t.Elem(), from, to); changed {
+			return types2.NewArray(e, t.Len()), true
+		}
+	case *types2.Map:
+		k, kc := substituteAliasType(t.Key(), from, to)
+		v, vc := substituteAliasType(t.Elem(), from, to)
+		if kc || vc {
+			return types2.NewMap(k, v), true
+		}
+	case *types2.Chan:
+		if e, changed := substituteAliasType(t.Elem(), from, to); changed {
+			return types2.NewChan(t.Dir(), e), true
+		}
+	case *types2.Struct:
+		fields := make([]*types2.Var, t.NumFields())
+		tags := make([]string, t.NumFields())
+		changed := false
+		for i := range fields {
+			f := t.Field(i)
+			sub, ok := substituteAliasType(f.Type(), from, to)
+			changed = changed || ok
+			fields[i] = types2.NewField(f.Pos(), f.Pkg(), f.Name(), sub, f.Embedded())
+			tags[i] = t.Tag(i)
+		}
+		if changed {
+			return types2.NewStruct(fields, tags), true
+		}
+	case *types2.Signature:
+		recv := t.Recv()
+		changed := false
+		if recv != nil {
+			if sub, ok := substituteAliasType(recv.Type(), from, to); ok {
+				recv = types2.NewVar(recv.Pos(), recv.Pkg(), recv.Name(), sub)
+				changed = true
+			}
+		}
+		params, pc := substituteTupleAlias(t.Params(), from, to)
+		results, rc := substituteTupleAlias(t.Results(), from, to)
+		if changed || pc || rc {
+			return types2.NewSignatureType(recv, typeParamsList(t.RecvTypeParams()), typeParamsList(t.TypeParams()), params, results, t.Variadic()), true
+		}
+	case *types2.Interface:
+		methods := make([]*types2.Func, t.NumExplicitMethods())
+		changed := false
+		for i := range methods {
+			m := t.ExplicitMethod(i)
+			sig := m.Type().(*types2.Signature)
+			params, pc := substituteTupleAlias(sig.Params(), from, to)
+			results, rc := substituteTupleAlias(sig.Results(), from, to)
+			changed = changed || pc || rc
+			methods[i] = types2.NewFunc(m.Pos(), m.Pkg(), m.Name(), types2.NewSignatureType(nil, nil, typeParamsList(sig.TypeParams()), params, results, sig.Variadic()))
+		}
+		embeddeds := make([]types2.Type, t.NumEmbeddeds())
+		for i := range embeddeds {
+			sub, ok := substituteAliasType(t.EmbeddedType(i), from, to)
+			changed = changed || ok
+			embeddeds[i] = sub
+		}
+		if changed {
+			return types2.NewInterfaceType(methods, embeddeds), true
+		}
+	case *types2.Union:
+		terms := make([]*types2.Term, t.Len())
+		changed := false
+		for i := range terms {
+			term := t.Term(i)
+			sub, ok := substituteAliasType(term.Type(), from, to)
+			changed = changed || ok
+			terms[i] = types2.NewTerm(term.Tilde(), sub)
+		}
+		if changed {
+			return types2.NewUnion(terms), true
+		}
+	}
+	return t, false
+}
+
 func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Expr, string, bool) {
 	fl := fc.fl
 	var scope *types2.Scope
@@ -339,6 +496,14 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 			}
 			if types2.Identical(obj.Type(), t) {
 				return nameOf(pos, name), name, true
+			}
+			if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type()); changed {
+				if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
+					return native, text, true
+				}
+				if native, text, ok := fc.deferredTypeAlias(sub, pos); ok {
+					return native, text, true
+				}
 			}
 		}
 	}
@@ -375,6 +540,14 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 					qualified := pkgName.Name() + "." + aliasName
 					return selOf(pos, nameOf(pos, pkgName.Name()), aliasName), qualified, true
 				}
+				if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type()); changed {
+					if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
+						return native, text, true
+					}
+					if native, text, ok := fc.deferredTypeAlias(sub, pos); ok {
+						return native, text, true
+					}
+				}
 			}
 		}
 	}
@@ -404,10 +577,12 @@ func methodShape(sig *types2.Signature) (typeNames []string, fn string, witnesse
 	return
 }
 
-func (plan *callPlan) checkPrivatePath(pos syntax.Pos, get, stopAtArgs, catch syntax.Expr) syntax.Stmt {
+func (plan *callPlan) checkPrivatePath(pos syntax.Pos, recvTemp string, get, stopAtArgs, catch syntax.Expr) syntax.Stmt {
 	recv := callOf(pos, get, nil)
-	invoke := callOf(pos, selOf(pos, recv, plan.method), []syntax.Expr{callOf(pos, stopAtArgs, nil)})
-	body := deferClosure(pos, []syntax.Stmt{deferOf(pos, callOf(pos, catch, nil)), deferOf(pos, invoke)})
+	bind := defineOf(pos, []syntax.Expr{nameOf(pos, recvTemp)}, []syntax.Expr{recv})
+	load := assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{selOf(pos, nameOf(pos, recvTemp), plan.method)})
+	invoke := callOf(pos, selOf(pos, nameOf(pos, recvTemp), plan.method), []syntax.Expr{callOf(pos, stopAtArgs, nil)})
+	body := deferClosure(pos, []syntax.Stmt{deferOf(pos, callOf(pos, catch, nil)), bind, load, deferOf(pos, invoke)})
 	return exprStmtOf(pos, callOf(pos, body, nil))
 }
 
@@ -426,11 +601,12 @@ func (fc *funcLower) ctPrivatePathCheck(pos syntax.Pos, plan *callPlan, outer ty
 	}
 	stop := callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
 	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop)})}, pos)
-	got := callOf(pos, fl.ctBuiltin(pos, "recover"), nil)
-	missed := at(&syntax.Operation{Op: syntax.Neq, X: got, Y: addrOf(pos, nameOf(pos, fault))}, pos)
-	raise := exprStmtOf(pos, callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{nameOf(pos, fault)}))
-	catch := deferClosure(pos, []syntax.Stmt{ifOf(pos, nil, missed, []syntax.Stmt{raise})})
-	return []syntax.Stmt{plan.checkPrivatePath(pos, get, stopAtArgs, catch)}
+	gotName := fc.nextFun()
+	capture := defineOf(pos, []syntax.Expr{nameOf(pos, gotName)}, []syntax.Expr{callOf(pos, fl.ctBuiltin(pos, "recover"), nil)})
+	missed := at(&syntax.Operation{Op: syntax.Neq, X: nameOf(pos, gotName), Y: addrOf(pos, nameOf(pos, fault))}, pos)
+	raise := exprStmtOf(pos, callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{nameOf(pos, gotName)}))
+	catch := deferClosure(pos, []syntax.Stmt{capture, ifOf(pos, nil, missed, []syntax.Stmt{raise})})
+	return []syntax.Stmt{plan.checkPrivatePath(pos, fc.nextFun(), get, stopAtArgs, catch)}
 }
 
 // Anchor the probe's scopes at the capture statement, not the selector:
@@ -458,39 +634,34 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 			pathCheck = fc.ctPrivatePathCheck(pos, plan, d.outerType, fault, sig)
 		}
 	} else {
+		fl.needRT = true
 		fl.pkg.siteSeq++
 		slot := fmt.Sprintf("_logos_slot%d", fl.pkg.siteSeq)
-		fl.pkg.siteSeq++
-		recoverFn := fmt.Sprintf("_logos_recover%d", fl.pkg.siteSeq)
-		fl.pkg.siteSeq++
-		throwFn := fmt.Sprintf("_logos_throw%d", fl.pkg.siteSeq)
 		names, fn, _ := methodShape(sig)
 		constraint := "T interface { " + plan.method + strings.TrimPrefix(fn, "func") + " }"
 		if len(names) != 0 {
 			constraint = strings.Join(names, ", ") + " interface{}, " + constraint
 		}
 		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](_ *T) (f %s, p interface{}) { return }\n", slot, constraint, fn))
-		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(dst *interface{}) { *dst = recover() }\n", recoverFn))
-		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(v interface{}) { panic(v) }\n", throwFn))
 		init := callOf(pos, nameOf(pos, slot), []syntax.Expr{addrOf(pos, nameOf(pos, base))})
 		plan.early = append(plan.early, defineOf(pos, []syntax.Expr{nameOf(pos, tmp), nameOf(pos, fault)}, []syntax.Expr{init}))
-		guard = deferOf(pos, callOf(pos, nameOf(pos, recoverFn), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
-		rethrowFun = nameOf(pos, throwFn)
+		guard = deferOf(pos, callOf(pos, rtSel(pos, "RecoverInto"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
+		rethrowFun = rtSel(pos, "Throw")
 		if d.embeddedPtr {
 			fl.pkg.siteSeq++
 			factory := fmt.Sprintf("_logos_path%d", fl.pkg.siteSeq)
 			params := strings.Join(names[:sig.Params().Len()], ", ")
-			fl.addGeneratedDecls(pos, fmt.Sprintf(`func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {
-	return func() T { return *base }, func() (%s) { panic(fault) }, func() {
-		if recover() != fault { panic(*fault) }
-	}
-}
-`, factory, constraint, params, params))
+			parts := make([]string, sig.Params().Len())
+			for i := range parts {
+				parts[i] = fmt.Sprintf("*new(%s)", names[i])
+			}
+			stopBody := "_logos_rt.Throw(fault); return " + strings.Join(parts, ", ")
+			fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {\n\treturn func() T { return *base }, func() (%s) { %s }, _logos_rt.PathCatch(fault)\n}\n", factory, constraint, params, params, stopBody))
 			get, stop, catch := fc.nextFun(), fc.nextFun(), fc.nextFun()
 			projection := callOf(pos, nameOf(pos, factory), []syntax.Expr{addrOf(pos, nameOf(pos, base)), addrOf(pos, nameOf(pos, fault))})
 			pathCheck = []syntax.Stmt{
 				defineOf(pos, tempNodes(pos, []string{get, stop, catch}), []syntax.Expr{projection}),
-				plan.checkPrivatePath(pos, nameOf(pos, get), nameOf(pos, stop), nameOf(pos, catch)),
+				plan.checkPrivatePath(pos, fc.nextFun(), nameOf(pos, get), nameOf(pos, stop), nameOf(pos, catch)),
 			}
 		}
 	}
@@ -498,9 +669,7 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 	read := deferClosure(pos, []syntax.Stmt{guard, project})
 	plan.recv.bindEarly = true
 	plan.early = append(plan.early, exprStmtOf(pos, callOf(pos, read, nil)))
-	if pathCheck != nil {
-		plan.early = append(plan.early, ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), pathCheck))
-	}
+	plan.early = append(plan.early, pathCheck...)
 	rethrow := exprStmtOf(pos, callOf(pos, rethrowFun, []syntax.Expr{nameOf(pos, fault)}))
 	plan.checkFault = ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), []syntax.Stmt{rethrow})
 	plan.fun.expr, plan.fun.text = nameOf(pos, tmp), gen(tmp)
