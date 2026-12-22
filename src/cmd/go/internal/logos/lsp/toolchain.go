@@ -18,12 +18,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/logos/hints"
 )
 
 type compiledPkg struct {
+	ImportPath string
 	Dir        string
 	Standard   bool
 	GoFiles    []string
@@ -42,7 +45,6 @@ type listRun struct {
 	key   string
 	pkgs  []compiledPkg
 	diags map[string][]Diagnostic
-	hints map[string]json.RawMessage
 }
 
 type toolchain struct {
@@ -136,6 +138,11 @@ func runKey(dir string, buffers map[string][]byte) string {
 	return string(h.Sum(nil))
 }
 
+func isLogosTest(path string) bool {
+	stem, _, ok := logosfile.Split(path)
+	return ok && strings.HasSuffix(stem, "_test")
+}
+
 func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
 	key := runKey(dir, buffers)
 	t.mu.Lock()
@@ -154,7 +161,14 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 			err = rerr
 		}
 	}()
-	stdout, stderr, err := t.run(ctx, dir, "list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay="+ov.json, ".")
+	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay=" + ov.json}
+	for path := range buffers {
+		if isLogosTest(path) && filepath.Dir(path) == filepath.Clean(dir) {
+			args = append(args, "-test")
+			break
+		}
+	}
+	stdout, stderr, err := t.run(ctx, dir, append(args, ".")...)
 	if err != nil {
 		return nil, err
 	}
@@ -174,12 +188,6 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 		key:   key,
 		pkgs:  pkgs,
 		diags: parseCompiledDiags(stderr, ov, pkgs),
-		hints: make(map[string]json.RawMessage, len(pkgs)),
-	}
-	for _, p := range pkgs {
-		if len(p.LogosHints) > 0 {
-			last.hints[filepath.Clean(p.Dir)] = p.LogosHints
-		}
 	}
 	t.mu.Lock()
 	if t.generation == generation {
@@ -202,7 +210,7 @@ func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[stri
 			d.Raw = remapRawFile(d.Raw, d.File)
 		}
 		dir := filepath.Dir(d.File)
-		if d.RuleID == "" && hasDiagnostic(diags[dir], d) {
+		if hasDiagnostic(diags[dir], d) {
 			return
 		}
 		diags[dir] = append(diags[dir], d)
@@ -219,11 +227,8 @@ func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[stri
 }
 
 func hasDiagnostic(out []Diagnostic, d Diagnostic) bool {
-	if d.RuleID != "" {
-		return false
-	}
 	return slices.ContainsFunc(out, func(e Diagnostic) bool {
-		return e.RuleID == "" && e.File == d.File && e.Span == d.Span && e.Severity == d.Severity && e.Message == d.Message
+		return e.RuleID == d.RuleID && e.File == d.File && e.Span == d.Span && e.Severity == d.Severity && e.Message == d.Message
 	})
 }
 
@@ -233,11 +238,17 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 		return nil, err
 	}
 	low := &Lowering{}
+	dirs := make(map[string]bool)
+	mapped := make(map[string]bool)
 	for _, p := range last.pkgs {
 		if p.Standard {
 			continue
 		}
-		low.Dirs = append(low.Dirs, filepath.Clean(p.Dir))
+		dir := filepath.Clean(p.Dir)
+		if !dirs[dir] {
+			dirs[dir] = true
+			low.Dirs = append(low.Dirs, dir)
+		}
 		names := make(map[string]compiledFile, len(p.LogosFiles))
 		for _, f := range p.LogosFiles {
 			names[f.File] = f
@@ -247,19 +258,28 @@ func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]
 				continue
 			}
 			path := filepath.Join(p.Dir, name)
+			if mapped[path] {
+				continue
+			}
+			mapped[path] = false
 			f, ok := names[name]
 			if !ok {
-				low.Missing = append(low.Missing, path)
 				continue
 			}
 			file, err := compiledLoweredFile(path, f, buffers)
 			if err != nil {
-				low.Missing = append(low.Missing, path)
 				continue
 			}
+			mapped[path] = true
 			low.Files = append(low.Files, file)
 		}
 	}
+	for path, ok := range mapped {
+		if !ok {
+			low.Missing = append(low.Missing, path)
+		}
+	}
+	slices.Sort(low.Missing)
 	return low, nil
 }
 
@@ -298,5 +318,33 @@ func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]
 	if err != nil {
 		return nil, err
 	}
-	return last.hints[filepath.Clean(dir)], nil
+	dir = filepath.Clean(dir)
+	var merged hints.Report
+	var owner string
+	seen := make(map[string]bool)
+	for _, p := range last.pkgs {
+		if filepath.Clean(p.Dir) != dir || len(p.LogosHints) == 0 || bytes.Equal(p.LogosHints, []byte("null")) {
+			continue
+		}
+		report, err := hints.Decode(p.LogosHints)
+		if err != nil {
+			return nil, fmt.Errorf("decoding hints for %s: %w", p.ImportPath, err)
+		}
+		if merged.Version == "" {
+			merged.Version, merged.Package, owner = report.Version, report.Package, p.ImportPath
+		} else if owner != p.ImportPath || merged.Package != report.Package {
+			merged.Package = ""
+		}
+		for _, file := range report.Files {
+			name := filepath.Base(file.File)
+			if !seen[name] {
+				seen[name] = true
+				merged.Files = append(merged.Files, file)
+			}
+		}
+	}
+	if merged.Version == "" {
+		return nil, nil
+	}
+	return json.Marshal(merged)
 }

@@ -111,9 +111,27 @@ func (s *store) forget(path string) bool {
 	}
 	delete(s.docs, path)
 	s.touchLocked(path)
-	s.dropUnitLocked(filepath.Dir(path))
+	dir := filepath.Dir(path)
+	s.dropUnitLocked(dir)
+	retireTests := false
+	if u := s.units[dir]; u != nil && isLogosTest(path) {
+		retireTests = true
+		for other := range s.docs {
+			if isLogosTest(other) && filepath.Dir(other) == dir {
+				retireTests = false
+				break
+			}
+		}
+		if retireTests {
+			for src := range u.paths {
+				if isLogosTest(src) {
+					delete(u.paths, src)
+				}
+			}
+		}
+	}
 	s.mu.Unlock()
-	return isLogosPath(path) && !diskEqual(path, doc.text.data)
+	return retireTests || isLogosPath(path) && !diskEqual(path, doc.text.data)
 }
 
 func diskEqual(path string, data []byte) bool {
