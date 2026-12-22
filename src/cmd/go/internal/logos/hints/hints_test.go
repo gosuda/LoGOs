@@ -55,7 +55,7 @@ func loadFixture(t *testing.T, path string) fixture {
 func importConfig(t *testing.T, dir string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), testenv.GoToolPath(t), "list", "-export", "-deps",
-		"-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "logos/rt", "strconv")
+		"-f", "{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}", "logos/rt", "strconv", "sync/atomic")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
@@ -393,6 +393,19 @@ func diagnostics(t *testing.T, f fixture) []Diagnostic {
 	return out
 }
 
+func checkEdit(t *testing.T, a CodeAction, want TextEdit) {
+	t.Helper()
+	data, err := json.Marshal(a)
+	if err != nil || bytes.Contains(data, []byte(`"disabled":`)) || len(a.Edit.Changes) != 1 {
+		t.Fatalf("expected enabled single-file edit: %s (%v)", data, err)
+	}
+	for _, edits := range a.Edit.Changes {
+		if len(edits) != 1 || edits[0] != want {
+			t.Errorf("got edits %+v, want %+v", edits, want)
+		}
+	}
+}
+
 func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 	f := localFixture(t, "fixes.lgo")
 	diags := diagnostics(t, f)
@@ -401,10 +414,7 @@ func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 	}
 	line := Range{Start: startOf(t, f.src, "\treturn u.Name"), End: endOf(t, f.src, "\treturn u.Name")}
 	actions := CodeActions(diags, f.src, line)
-	want := map[string]string{
-		"use optional chaining with a ?? default": `(u?.Name ?? "")`,
-		"return early when u is nil":              "if u == nil {\n\t\treturn \"\"\n\t}",
-	}
+	want := map[string]TextEdit{"use optional chaining with a ?? default (review before applying)": {Range: Range{Start: startOf(t, f.src, "u.Name"), End: endOf(t, f.src, "u.Name")}, NewText: `(u?.Name ?? "")`}, "return early when u is nil (review before applying)": {Range: Range{Start: line.Start, End: line.Start}, NewText: "\tif u == nil {\n\t\treturn \"\"\n\t}\n"}}
 	if len(actions) != len(want) {
 		t.Fatalf("%d actions, want %d: %+v", len(actions), len(want), actions)
 	}
@@ -414,9 +424,8 @@ func TestCodeActionsSuggestOptionalHandling(t *testing.T) {
 			t.Errorf("action %+v", a)
 			continue
 		}
-		if !strings.Contains(a.Disabled.Reason, preview) {
-			t.Errorf("%s: guidance %q does not show %q", a.Title, a.Disabled.Reason, preview)
-		}
+		checkEdit(t, a, preview)
+		delete(want, a.Title)
 	}
 }
 
@@ -425,12 +434,12 @@ func TestCodeActionsSuggestErrorPropagation(t *testing.T) {
 	diags := diagnostics(t, f)
 	cursor := startOf(t, f.src, "f()\n\treturn nil")
 	actions := CodeActions(diags, f.src, Range{Start: cursor, End: cursor})
-	if len(actions) != 1 || actions[0].Title != "add ? to propagate the error" {
+	if len(actions) != 1 || actions[0].Title != "add ? to propagate the error (review before applying)" {
 		t.Fatalf("actions %+v", actions)
 	}
-	if reason := actions[0].Disabled.Reason; !strings.Contains(reason, "f()?") {
-		t.Errorf("guidance %q does not show f()?", reason)
-	}
+	end := cursor
+	end.Character += len("f()")
+	checkEdit(t, actions[0], TextEdit{Range: Range{Start: cursor, End: end}, NewText: "f()?"})
 }
 
 func TestCodeActionsOutsideRange(t *testing.T) {
@@ -446,7 +455,7 @@ func TestCodeActionsUTF16(t *testing.T) {
 	src := []byte("x := \"é😀\" + f()\n")
 	at := bytes.Index(src, []byte("f()"))
 	d := Diagnostic{
-		SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::discarded_error",
+		File: "/w/utf16.lgo", SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::discarded_error",
 		Span:              Span{StartLine: 1, StartCol: at + 1, EndLine: 1, EndCol: at + 4},
 		AutofixCandidates: []Fix{{Description: "add ? to propagate the error", Replacement: "f()?"}},
 	}
@@ -456,7 +465,156 @@ func TestCodeActionsUTF16(t *testing.T) {
 	}
 	got := actions[0].Diagnostics[0].Range
 	want := Range{Start: startOf(t, src, "f()"), End: endOf(t, src, "f()")}
+	checkEdit(t, actions[0], TextEdit{Range: want, NewText: "f()?"})
 	if got != want || want.Start.Character != 13 {
 		t.Errorf("diagnostic range %+v, want %+v (character 13)", got, want)
+	}
+}
+
+func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
+	writeFixture := func(t *testing.T, name, src string) fixture {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		if err := os.WriteFile(path, []byte(src), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return fixture{path: path, src: []byte(src)}
+	}
+	byRule := func(t *testing.T, diags []Diagnostic, rule string) []Diagnostic {
+		t.Helper()
+		var out []Diagnostic
+		for _, d := range diags {
+			if d.RuleID == rule {
+				out = append(out, d)
+			}
+		}
+		if len(out) != 1 {
+			t.Fatalf("diagnostics with rule %q: %+v", rule, diags)
+		}
+		return out
+	}
+
+	// The `ok` finding precedes the directive in the same source, so its
+	// physical span stays valid and must keep both nil fixes. The remapped
+	// finding's logical span lands on the keepB/keepLongerName declaration
+	// as a physical line, so offering it would overwrite unrelated source.
+	for _, tt := range []struct {
+		name     string
+		src      string
+		spanLine int
+	}{
+		{"line", "package p\n\ntype User struct{ Name string }\n\nfunc ok(u *User?) string {\n\treturn u.Name\n}\n\n//line remapped.lgo:12\nfunc name(u *User?) string {\n\treturn u.Name\n}\nfunc keepB() string {\n\treturn \"b-victim\"\n}\n", 13},
+		{"line column", "package p\n\ntype User struct{ Name string }\n\nfunc ok(u *User?) string {\n\treturn u.Name\n}\n\n//line remapped.lgo:20:5\nfunc name(u *User?) string {\n\treturn u.Name\n}\n\nfunc keepB() string {\n\treturn \"b\"\n}\n\nfunc keepC() string {\n\treturn \"c\"\n}\nfunc keepLongerName() string {\n\treturn \"victim\"\n}\n", 21},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := writeFixture(t, "remapped.lgo", tt.src)
+			diags := diagnostics(t, f)
+			var okDiag, badDiag *Diagnostic
+			count := 0
+			for i := range diags {
+				d := &diags[i]
+				if d.RuleID != "correctness::nil_deref_unproven" {
+					continue
+				}
+				count++
+				switch d.Span.StartLine {
+				case 6:
+					okDiag = d
+				case tt.spanLine:
+					badDiag = d
+				}
+			}
+			if count != 2 || okDiag == nil || badDiag == nil || len(okDiag.AutofixCandidates) != 2 || len(badDiag.AutofixCandidates) != 0 {
+				t.Fatalf("diagnostics %+v, want two fixes on physical line 6 and no fixes on remapped line %d", diags, tt.spanLine)
+			}
+			okRange := Range{Start: startOf(t, f.src, "\treturn u.Name"), End: endOf(t, f.src, "\treturn u.Name")}
+			okActions := CodeActions([]Diagnostic{*okDiag}, f.src, okRange)
+			want := map[string]TextEdit{"use optional chaining with a ?? default (review before applying)": {Range: Range{Start: startOf(t, f.src, "u.Name"), End: endOf(t, f.src, "u.Name")}, NewText: `(u?.Name ?? "")`}, "return early when u is nil (review before applying)": {Range: Range{Start: okRange.Start, End: okRange.Start}, NewText: "\tif u == nil {\n\t\treturn \"\"\n\t}\n"}}
+			if len(okActions) != len(want) {
+				t.Fatalf("CodeActions before the directive: %d actions, want %d: %+v", len(okActions), len(want), okActions)
+			}
+			for _, a := range okActions {
+				preview, ok := want[a.Title]
+				if !ok {
+					t.Errorf("action before the directive %+v", a)
+					continue
+				}
+				checkEdit(t, a, preview)
+				delete(want, a.Title)
+			}
+			remapped := *badDiag
+			remapped.AutofixCandidates = okDiag.AutofixCandidates
+			if actions := CodeActions([]Diagnostic{remapped}, f.src, wholeFile); len(actions) != 0 {
+				t.Errorf("CodeActions for remapped span offered %d edits, first %+v; want none", len(actions), actions[0])
+			}
+		})
+	}
+
+	t.Run("atomic declaration", func(t *testing.T) {
+		src := "package p\n\nimport \"sync/atomic\"\n\nvar plain int64\n\nfunc reads() int64 {\n\treturn atomic.LoadInt64(&plain)\n}\n"
+		f := writeFixture(t, "atomic.lgo", src)
+		diags := byRule(t, diagnostics(t, f), "portability::atomic_plain_int64")
+		d := diags[0]
+		if d.Span.StartLine != 5 || len(d.AutofixCandidates) != 1 || d.AutofixCandidates[0].Description != "declare plain as atomic.Int64" || d.AutofixCandidates[0].Replacement != "atomic.Int64" {
+			t.Fatalf("diagnostic %+v, want the single declaration fix on line 5", d)
+		}
+		if actions := CodeActions(diags, f.src, wholeFile); len(actions) != 0 {
+			t.Errorf("CodeActions offered %d edits for the declaration fix, want none leaving no obsolete atomic call: %+v", len(actions), actions)
+		}
+	})
+}
+
+func TestCodeActionsRejectInexactColumns(t *testing.T) {
+	src := []byte("package p\n\t" + strings.Repeat("a", 400) + "\nfunc keep() error {\n\treturn f()\n}\n")
+	idx := newLineIndex(src)
+	if _, ok := idx.position(2, compilerColumnSentinel); !ok {
+		t.Fatal("the sentinel column does not resolve, so the gate would not be what refuses the edit")
+	}
+	boundary, ok := idx.spanRange(Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel - 1})
+	if !ok {
+		t.Fatal("the last exact column does not resolve")
+	}
+	neighbor, ok := idx.spanRange(Span{StartLine: 4, StartCol: 9, EndLine: 4, EndCol: 12})
+	if !ok {
+		t.Fatal("the neighbor columns do not resolve")
+	}
+	insertAt, ok := idx.position(3, 1)
+	if !ok {
+		t.Fatal("the insert line does not resolve")
+	}
+	diag := func(name string, span Span, fixes ...Fix) Diagnostic {
+		return Diagnostic{
+			File: "/w/long.lgo", SchemaVersion: "1.0", Severity: "deny", RuleID: "slop::err_chain_reset",
+			Message: name, Span: span, AutofixCandidates: fixes,
+		}
+	}
+	guess := func(text string) Fix { return Fix{Description: "replace with " + text, Replacement: text} }
+	refused := []Diagnostic{
+		diag("end saturated", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel}, guess("WRONG-GUESS"), Fix{Description: "insert before", Replacement: "x\n", InsertBeforeLine: 3}),
+		diag("start saturated", Span{StartLine: 2, StartCol: compilerColumnSentinel, EndLine: 2, EndCol: 300}, guess("START-GUESS")),
+		diag("truncated", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: 337}, guess("TRUNC-GUESS")),
+		diag("unknown", Span{StartLine: 2, StartCol: 0, EndLine: 2, EndCol: 4}, guess("UNK-GUESS")),
+	}
+	offered := []Diagnostic{
+		diag("boundary", Span{StartLine: 2, StartCol: 2, EndLine: 2, EndCol: compilerColumnSentinel - 1}, guess("BOUNDARY")),
+		diag("neighbor", Span{StartLine: 4, StartCol: 9, EndLine: 4, EndCol: 12}, Fix{Description: "add ? to propagate the error", Replacement: "f()?"}),
+	}
+	want := map[string]TextEdit{
+		"insert before (review before applying)":                {Range: Range{Start: insertAt, End: insertAt}, NewText: "x\n"},
+		"replace with BOUNDARY (review before applying)":        {Range: boundary, NewText: "BOUNDARY"},
+		"add ? to propagate the error (review before applying)": {Range: neighbor, NewText: "f()?"},
+	}
+	actions := CodeActions(append(refused, offered...), src, wholeFile)
+	if len(actions) != len(want) {
+		t.Fatalf("CodeActions: %d actions, want %d: %+v", len(actions), len(want), actions)
+	}
+	for _, a := range actions {
+		preview, ok := want[a.Title]
+		if !ok {
+			t.Errorf("unexpected action %+v", a)
+			continue
+		}
+		checkEdit(t, a, preview)
+		delete(want, a.Title)
 	}
 }

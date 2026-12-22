@@ -1,0 +1,114 @@
+# Feasibility probe for issue 433. A C library is compiled once with a real
+# compiler and a cgo consumer is checked against it. The fork has no
+# cgobindings mode, so the probe records that a consumer that imports "C"
+# still needs a working C compiler, and that the conventional cgo control
+# agrees with C's own sizeof and offsetof for a struct with padding.
+# On Darwin the library gets explicit @rpath/libx.so install name so dyld
+# resolves it through the consumer rpath.
+# On Linux plain -shared linkage is unchanged.
+
+[!cgo] skip 'cgo is not available'
+[!GOOS:linux] [!GOOS:darwin] skip 'POSIX shared-library consumer'
+[!exec:cc] skip 'no C compiler to generate the library'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=1
+
+# Generation: a compiler builds the library once.
+[GOOS:linux] cc -fPIC -shared -o ctrl/libx.so lib/x.c
+[GOOS:darwin] cc -fPIC -dynamiclib -install_name @rpath/libx.so -o ctrl/libx.so lib/x.c
+
+# Control: conventional cgo, linked against the same library.
+cd ctrl
+go run .
+stdout '^add=3 addf=3.5 pairsize=\d+ pairoffc=\d+ sum=-7$'
+cd ..
+
+# Negative control: a positive build with a working compiler proves the
+# fixture is good; discard that binary, change only CC to false,
+# and require cgo to die on that compiler with no output produced.
+cd nocc
+env CC=cc
+go build -o $WORK/nocc$GOEXE .
+exists $WORK/nocc$GOEXE
+rm $WORK/nocc$GOEXE
+env CC=false
+! go build -o $WORK/nocc$GOEXE .
+stderr 'cgo: exit status 2'
+! exists $WORK/nocc$GOEXE
+cd ..
+
+-- lib/x.h --
+#ifndef X_H
+#define X_H
+typedef struct {
+	int a;
+	short b;
+	double c;
+} Pair;
+int Add(int a, int b);
+double AddF(float a, double b);
+long PairSize(void);
+long PairOffC(void);
+int PairSum(Pair p);
+#endif
+
+-- lib/x.c --
+#include <stddef.h>
+#include "x.h"
+
+int Add(int a, int b) { return a + b; }
+double AddF(float a, double b) { return (double)a + b; }
+long PairSize(void) { return (long)sizeof(Pair); }
+long PairOffC(void) { return (long)offsetof(Pair, c); }
+int PairSum(Pair p) { return p.a + p.b + (int)p.c; }
+
+-- ctrl/go.mod --
+module example.com/ctrl
+
+go 1.27
+
+-- ctrl/main.go --
+package main
+
+/*
+#cgo CFLAGS: -I${SRCDIR}/../lib
+#cgo LDFLAGS: -Wl,-rpath,${SRCDIR} -L${SRCDIR} -lx
+#include "x.h"
+*/
+import "C"
+
+import (
+	"fmt"
+	"unsafe"
+)
+
+func main() {
+	var p C.Pair
+	p.a = 3
+	p.b = -4
+	p.c = -6
+	fmt.Printf("add=%d addf=%g pairsize=%d pairoffc=%d sum=%d\n",
+		C.Add(1, 2), float64(C.AddF(1.5, 2)),
+		int(C.PairSize()), int(C.PairOffC()), int(C.PairSum(p)))
+	if unsafe.Sizeof(p) != uintptr(C.PairSize()) || unsafe.Offsetof(p.c) != uintptr(C.PairOffC()) {
+		panic("Go layout differs from C")
+	}
+}
+
+-- nocc/go.mod --
+module example.com/nocc
+
+go 1.27
+
+-- nocc/main.go --
+package main
+
+// #cgo LDFLAGS: -L${SRCDIR}/../ctrl -lx
+// int Add(int a, int b);
+import "C"
+
+func main() {
+	_ = C.Add(1, 2)
+}

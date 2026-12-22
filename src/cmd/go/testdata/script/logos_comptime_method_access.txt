@@ -4,6 +4,13 @@ env ROOT=$PWD
 env WANT=$ROOT/want
 cd w
 
+! logos build --json-diagnostics .
+stderr '"rule_id":"correctness::errdefer_promoted_unspellable".*"start_line":132,.*"message":"deferred promoted generic method Inspect has an inferred type argument'
+stderr '"rule_id":"correctness::errdefer_promoted_unspellable".*"start_line":248,.*"message":"deferred promoted generic method Close has an inferred type argument'
+! stderr 'cannot use generic function|internal compiler error|panic:'
+cp ../hidden/alias.in ../hidden/alias.go
+cp alias.in alias.lgo
+
 # A promoted ordinary generic method on a private embedded field keeps
 # the original receiver under direct, deferred, and grouped optional
 # calls. Nil suppresses the argument in every form; the pointer method
@@ -192,6 +199,16 @@ ptr 11 3
 evals 3
 val 11 9
 -- want/empty --
+-- hidden/alias.in --
+package hidden
+
+type Public = value
+-- w/alias.in --
+package main
+
+import "example.com/methodaccess/hidden"
+
+type Public = hidden.Public
 -- w/go.mod --
 module example.com/methodaccess
 

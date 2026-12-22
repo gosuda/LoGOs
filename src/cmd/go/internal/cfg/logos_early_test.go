@@ -623,6 +623,114 @@ func TestWorkspaceWildcardPartialComponent(t *testing.T) {
 	}
 }
 
+func TestWorkspaceWildcardFromParent(t *testing.T) {
+	parent := t.TempDir()
+	work := filepath.Join(parent, "ws", "go.work")
+	t.Setenv("GOWORK", work)
+	writeFile(t, work, "go 1.27\n\nuse (\n\t./app\n\t../wsx\n)\n")
+	writeGoModule(t, filepath.Join(parent, "ws", "app"), "example.com/app")
+	writeLogosModule(t, filepath.Join(parent, "wsx"), "example.com/wsx")
+	t.Chdir(parent)
+	if patternMeetsLogos("./ws/...") {
+		t.Error("./ws/... matched the sibling wsx")
+	}
+	writeFile(t, filepath.Join(parent, "ws", "app", "cmdtool", "tool.lgo"), "package cmdtool\n")
+	if !patternMeetsLogos("./ws/...") {
+		t.Error("./ws/... missed app/cmdtool")
+	}
+	if patternMeetsLogos("./ws/cmd...") {
+		t.Error("./ws/cmd... was rebased into app")
+	}
+}
+
+func TestWorkspaceWildcardImplicitHiddenMember(t *testing.T) {
+	for _, member := range []string{".hidden", "_private", "testdata", "apps/.hidden/lib", "apps/_private/lib", "apps/testdata/lib"} {
+		t.Run(member, func(t *testing.T) {
+			parent := t.TempDir()
+			ws := filepath.Join(parent, "testdata", "ws")
+			work := filepath.Join(ws, "go.work")
+			t.Setenv("GOWORK", work)
+			writeFile(t, work, "go 1.27\n\nuse ./app\nuse ./"+member+"\n")
+			app := filepath.Join(ws, "app")
+			writeGoModule(t, app, "example.com/app")
+			writeLogosModule(t, filepath.Join(ws, member), "example.com/fixture")
+			t.Chdir(parent)
+			for _, prefix := range []string{"./testdata/ws/", filepath.ToSlash(ws) + "/"} {
+				for _, wildcard := range []string{"...", "app...", "_...", "t..."} {
+					if patternMeetsLogos(prefix + wildcard) {
+						t.Errorf("%s matched implicit member %s", prefix+wildcard, member)
+					}
+				}
+			}
+			t.Chdir(ws)
+			if patternMeetsLogos("./...") {
+				t.Errorf("./... matched implicit member %s", member)
+			}
+			t.Chdir(app)
+			if patternMeetsLogos("../...") {
+				t.Errorf("../... matched implicit member %s", member)
+			}
+			writeFile(t, filepath.Join(app, "tool", "main.lgo"), "package tool\n")
+			if !patternMeetsLogos("../...") {
+				t.Error("../... missed app/tool beneath the explicit testdata ancestor")
+			}
+		})
+	}
+}
+
+func TestWorkspaceWildcardEnclosingMember(t *testing.T) {
+	for _, ancestor := range []string{"testdata", "_foo", ".hidden"} {
+		t.Run(ancestor, func(t *testing.T) {
+			root := t.TempDir()
+			ws := filepath.Join(root, ancestor, "ws")
+			work := filepath.Join(ws, "go.work")
+			t.Setenv("GOWORK", work)
+			writeFile(t, work, "go 1.27\n\nuse (\n\t../..\n\t./extra\n)\n")
+			writeGoModule(t, root, "example.com/outer")
+			writeGoModule(t, filepath.Join(ws, "extra"), "example.com/extra")
+			writeFile(t, filepath.Join(ws, ancestor, "hidden.lgo"), "package hidden\n")
+			t.Chdir(root)
+			pattern := "./" + ancestor + "/ws/..."
+			if patternMeetsLogos(pattern) {
+				t.Errorf("%s matched an implicit ignored descendant", pattern)
+			}
+			writeFile(t, filepath.Join(ws, "tool", "tool.lgo"), "package tool\n")
+			if !patternMeetsLogos(pattern) {
+				t.Errorf("%s missed the enclosing member's tool", pattern)
+			}
+		})
+	}
+}
+
+func TestWorkspaceWildcardVendorMember(t *testing.T) {
+	parent := t.TempDir()
+	ws := filepath.Join(parent, "ws")
+	work := filepath.Join(ws, "go.work")
+	t.Setenv("GOWORK", work)
+	writeFile(t, work, "go 1.27\n\nuse (\n\t./viewer\n\t./vendor\n\t./vendor/nested\n)\n")
+	writeGoModule(t, filepath.Join(ws, "viewer"), "example.com/viewer")
+	writeFile(t, filepath.Join(ws, "vendor", "go.mod"), "module example.com/tools\n\ngo 1.27\n")
+	writeFile(t, filepath.Join(ws, "vendor", "tool", "tool.lgo"), "package tool\n")
+	writeLogosModule(t, filepath.Join(ws, "vendor", "nested"), "example.com/nested")
+	t.Chdir(parent)
+	for _, prefix := range []string{"./ws/", filepath.ToSlash(ws) + "/"} {
+		for _, pattern := range []string{"...", "v...", "v.../tool", "v.../nested"} {
+			if patternMeetsLogos(prefix + pattern) {
+				t.Errorf("%s matched a package beneath vendor", prefix+pattern)
+			}
+		}
+		for _, pattern := range []string{"vendor/...", "vendor/tool/..."} {
+			if !patternMeetsLogos(prefix + pattern) {
+				t.Errorf("%s missed the explicitly named vendor subtree", prefix+pattern)
+			}
+		}
+	}
+	writeFile(t, filepath.Join(ws, "viewer", "tool", "tool.lgo"), "package tool\n")
+	if !patternMeetsLogos("./ws/v.../tool") {
+		t.Error("partial wildcard missed viewer/tool")
+	}
+}
+
 func TestParentWildcardMeetsLogos(t *testing.T) {
 	root := t.TempDir()
 	writeFile(t, filepath.Join(root, "go.mod"), "module example.com/w\n\ngo 1.27\n")
@@ -767,5 +875,76 @@ func TestLocalPatternPrunesUnrelated(t *testing.T) {
 	// full pattern decides.
 	if !patternMeetsLogos("./cmd...") {
 		t.Errorf("patternMeetsLogos(./cmd...) = false, want true")
+	}
+}
+
+func TestMemberPatternRest(t *testing.T) {
+	cases := []struct {
+		name, patternDir, root, pre, rest string
+		ok                                bool
+	}{
+		{"dot partial", "/elsewhere", "/w/l", "./cmd", "cmd", true},
+		{"dot slash", "/elsewhere", "/w/l", "./cmd/", "cmd", true},
+		{"dot nested", "/elsewhere", "/w/l", "./a/b/", "a/b", true},
+		{"dot nested partial", "/elsewhere", "/w/l", "./a/b", "a/b", true},
+		{"dot root", "/elsewhere", "/w/l", "./", "", true},
+		{"bare", "/elsewhere", "/w/l", "", "", true},
+		{"dot climb back", "/elsewhere", "/w/l", "./a/../", "", true},
+		{"parent covers member", "/w", "/w/l", "../", "", true},
+		{"dot parent covers member", "/w", "/w/l", "./../", "", true},
+		{"parent excludes sibling tree", "/w", "/wx/l", "../", "", false},
+		{"dot climbs out", "/w", "/w/l", "./a/../../", "", true},
+		{"parent partial extends member", "/w", "/w/cmdtool", "../cmd", "", true},
+		{"parent partial excludes member", "/w", "/w/l", "../cmd", "", false},
+		{"parent into member", "/w/l/cmd", "/w/l", "../l/cmd/", "cmd/", true},
+		{"absolute covers member", "/w", "/w/l", "/w/", "", true},
+		{"absolute trailing patternDir", "/w/", "/w/l", "/w/", "", true},
+		{"absolute into member", "/w/l/cmd", "/w/l", "/w/l/cmd/", "cmd/", true},
+		{"absolute excludes sibling", "/w", "/wx/l", "/w/", "", false},
+		{"posix root", "/", "/w/l", "/", "", true},
+		{"posix root member", "/w", "/", "/w/", "w/", true},
+		{"share root", "//server/share", "//server/share/ws/app", "//server/share/", "", true},
+		{"share root other share", "//server/share", "//server/other/ws/app", "//server/share/", "", false},
+		{"share workspace", "//server/share/ws", "//server/share/ws/app", "//server/share/ws/", "", true},
+		{"share workspace sibling", "//server/share/ws", "//server/share/wsx/app", "//server/share/ws/", "", false},
+		{"share workspace other share", "//server/share/ws", "//server/other/ws/app", "//server/share/ws/", "", false},
+		{"share partial", "//server/share", "//server/share/wsx/app", "//server/share/ws", "", true},
+		{"share member subpath", "//server/share/ws/app/cmd", "//server/share/ws/app", "//server/share/ws/app/cmd/", "cmd/", true},
+		{"share parent", "//server/share/ws", "//server/share/ws/app", "../", "", true},
+		{"share parent sibling", "//server/share/ws", "//server/share/wsx/app", "../", "", false},
+	}
+	for _, c := range cases {
+		rest, ok := MemberPatternRest(c.patternDir, filepath.FromSlash(c.root), c.pre)
+		if rest != c.rest || ok != c.ok {
+			t.Errorf("%s: MemberPatternRest(%q, %q, %q) = %q, %v, want %q, %v", c.name, c.patternDir, c.root, c.pre, rest, ok, c.rest, c.ok)
+		}
+	}
+}
+
+func TestWorkspaceMemberRestSlashKeys(t *testing.T) {
+	cases := []struct {
+		dir, key, rest string
+		ok             bool
+	}{
+		{"/", "/", "", true},
+		{"/", "/w/l", "", true},
+		{"/w/l/cmd", "/", "w/l/cmd", true},
+		{"C:/", "C:/ws", "", true},
+		{"C:/ws/app/", "C:/", "ws/app/", true},
+		{"C:/ws", "D:/ws", "", false},
+		{"C:/ws/", "C:/ws/app", "", true},
+		{"C:/ws/", "C:/wsx/app", "", false},
+		{"/w/l/cmd", "/w/l/", "cmd", true},
+		{"/w/l/", "/w/l", "", true},
+		{"/w/l/cmd/", "/w/l", "cmd/", true},
+		{"/w/lx/", "/w/l", "", false},
+		{"//server/share/ws/", "//server/share/ws/app", "", true},
+		{"//server/share/ws/", "//server/other/ws/app", "", false},
+	}
+	for _, c := range cases {
+		rest, ok := WorkspaceMemberRest(c.dir, c.key)
+		if rest != c.rest || ok != c.ok {
+			t.Errorf("WorkspaceMemberRest(%q, %q) = %q, %v, want %q, %v", c.dir, c.key, rest, ok, c.rest, c.ok)
+		}
 	}
 }
