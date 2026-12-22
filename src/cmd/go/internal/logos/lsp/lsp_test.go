@@ -635,7 +635,8 @@ type fixture struct {
 }
 
 type fixtureOptions struct {
-	Script func(root string) fakeScript
+	HoverFormats []string
+	Script       func(root string) fakeScript
 
 	Tune func(f *fixture, o *Options)
 }
@@ -678,18 +679,20 @@ func newFixture(t *testing.T, files map[string]string, fo fixtureOptions) *fixtu
 		fo.Tune(f, &opts)
 	}
 	f.client = startProxy(t, opts)
-	f.initialize()
+	f.initialize(fo.HoverFormats)
 	return f
 }
 
-func (f *fixture) initialize() {
+func (f *fixture) initialize(hoverFormats []string) {
 	f.t.Helper()
+	caps := map[string]any{"general": map[string]any{"positionEncodings": []string{"utf-8", "utf-16"}}}
+	if hoverFormats != nil {
+		caps["textDocument"] = map[string]any{"hover": map[string]any{"contentFormat": hoverFormats}}
+	}
 	f.client.call("initialize", map[string]any{
-		"processId": nil,
-		"rootUri":   pathURI(f.root),
-		"capabilities": map[string]any{
-			"general": map[string]any{"positionEncodings": []string{"utf-8", "utf-16"}},
-		},
+		"processId":    nil,
+		"rootUri":      pathURI(f.root),
+		"capabilities": caps,
 	})
 	f.client.notify("initialized", map[string]any{})
 }
