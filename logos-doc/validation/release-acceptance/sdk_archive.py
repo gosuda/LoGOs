@@ -69,6 +69,7 @@ class Phase(TypedDict, total=False):
     tooldir: str
     go: str
     logos: str
+    gofmt: str
 
 
 class Receipt(TypedDict, total=False):
@@ -228,6 +229,16 @@ def smoke(root: Path, work: Path, report: Receipt, evidence: Path) -> None:
             if values != [str(sdk), str(sdk / tools), *target.split('/')]:
                 raise ValueError(f'{name} resolved outside native SDK: {values}')
             info.update(goroot=values[0], tooldir=values[1])
+        formatter = sdk / 'bin' / ('gofmt' + EXE)
+        if not formatter.is_file() or not os.access(formatter, os.X_OK):
+            raise ValueError(f'missing executable: {formatter}')
+        found = shutil.which('gofmt' + EXE, path=env['PATH'])
+        if not found or Path(found).resolve() != formatter:
+            raise ValueError(f'expected packaged driver {formatter}')
+        info['gofmt'] = str(formatter)
+        probe = work / 'gofmt-probe.go'
+        probe.write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+        run(f'{phase}-gofmt', work, formatter, '-l', probe, expected='')
 
     identify('cold', root)
     go, logos = root / 'bin' / ('go' + EXE), root / 'bin' / ('logos' + EXE)
@@ -381,6 +392,10 @@ def validate_native(receipt: Receipt) -> None:
                 raise ValueError(f'invalid {phase} {driver} driver')
             check(f'{phase}-{driver}-env', work, binary, 'env', 'GOROOT', 'GOTOOLDIR',
                   'GOHOSTOS', 'GOHOSTARCH', expected='\n'.join([str(sdk), str(tools), *target.split('/')]))
+        formatter = sdk / 'bin' / ('gofmt' + suffix)
+        if info['gofmt'] != str(formatter):
+            raise ValueError(f'invalid {phase} gofmt driver')
+        check(f'{phase}-gofmt', work, formatter, '-l', work / 'gofmt-probe.go', expected='')
     go, logos = cold['go'], cold['logos']
     version = check('go-version', work, go, 'version')
     if not version.startswith('go version go') or not version.endswith(' ' + target):

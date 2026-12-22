@@ -290,8 +290,15 @@ class SDKArchiveTests(unittest.TestCase):
         self.assertEqual(report['sha256'], digest)
         self.assertIn('compile', report['failure'])
 
-    def test_native_relocation(self) -> None:
+    def test_missing_gofmt_with_system_go(self) -> None:
         members = ('bin/go', 'bin/logos', 'src', 'lib', 'go.env', 'VERSION', 'pkg/include', self.tools)
+        digest = self.package({str(name): self.candidate / name for name in members})
+        report = self.qualify('failed')
+        self.assertEqual(report['sha256'], digest)
+        self.assertIn('gofmt', report['failure'])
+
+    def test_native_relocation(self) -> None:
+        members = ('bin/go', 'bin/logos', 'bin/gofmt', 'src', 'lib', 'go.env', 'VERSION', 'pkg/include', self.tools)
         digest = self.package({str(name): self.candidate / name for name in members})
         report = self.qualify('passed')
         self.assertEqual(report['sha256'], digest)
@@ -309,7 +316,7 @@ class SDKArchiveTests(unittest.TestCase):
             self.assertTrue(root.is_relative_to(self.work))
             self.assertEqual(Path(phase['goroot']), root)
             self.assertEqual(Path(phase['tooldir']), root / self.tools)
-            for driver in ('go', 'logos'):
+            for driver in ('go', 'logos', 'gofmt'):
                 self.assertEqual(Path(phase[driver]), root / 'bin' / driver)
         for step in ('go-version', 'logos-version', 'plain-run', 'logos-run',
                      'logos-error', 'eject', 'stock-build', 'warm-build'):
@@ -332,13 +339,14 @@ class SDKArchiveTests(unittest.TestCase):
         self.assertEqual(rows[self.target]['native'], report)
         self.assertEqual(rows[other]['status'], 'failed')
         for phase_name in ('cold', 'warm'):
-            for field in ('root', 'cache', 'empty_caches', 'goroot', 'tooldir', 'go', 'logos'):
+            for field in ('root', 'cache', 'empty_caches', 'goroot', 'tooldir', 'go', 'logos', 'gofmt'):
                 with self.subTest(phase=phase_name, missing=field):
                     broken: Receipt = json.loads(json.dumps(report))
                     details = broken['cold'] if phase_name == 'cold' else broken['warm']
                     del details[field]
                     self.assertNotIn('native', self.combine(broken, expected=1)[self.target])
-        for step in ('stock-version', 'stock-compiler', 'stock-env', 'warm-logos-env', 'cold-go-env', 'warm-build'):
+        for step in ('stock-version', 'stock-compiler', 'stock-env', 'warm-logos-env', 'cold-go-env', 'warm-build',
+                     'cold-gofmt', 'warm-gofmt'):
             with self.subTest(step=step):
                 broken = json.loads(json.dumps(report))
                 broken['commands'][step]['argv'][0] = 'go'

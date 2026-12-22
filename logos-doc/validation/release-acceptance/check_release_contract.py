@@ -87,6 +87,7 @@ def check(root: Path) -> dict[str, object]:
     plan = mapping(jobs.get("sdk-plan", {}), "sdk-plan")
     require(plan.get("if") == guard and "vars.SDK_DEPOT_HOSTS" in str(plan)
             and "release-acceptance.sh sdk-plan" in runs(plan)
+            and plan.get("env") == {"TESTED_REVISION": "${{ github.sha }}"}
             and plan.get("outputs") == {"hosts": "${{ steps.plan.outputs.hosts }}"},
             "SDK runner plan must bind explicit release hosts")
     platforms = [f"sdk-{system}-{arch}" for system in ("linux", "darwin", "windows")
@@ -99,7 +100,8 @@ def check(root: Path) -> dict[str, object]:
                 and job.get("runs-on") == "${{ " + runner + " }}", f"{name} needs its own optional runner")
         require(job.get("outputs") == {"receipt": "${{ steps.receipt.outputs.receipt }}"}
                 and job.get("env") == {"SDK_VERSION": "${{ inputs.sdk_version }}",
-                                      "SDK_SUMS_SHA256": "${{ inputs.sdk_sums_sha256 }}"},
+                                      "SDK_SUMS_SHA256": "${{ inputs.sdk_sums_sha256 }}",
+                                      "TESTED_REVISION": "${{ github.sha }}"},
                 f"{name} must bind release inputs and its own receipt")
         body = runs(job)
         for fragment in ('git rev-parse HEAD', 'platform=${GITHUB_JOB#sdk-}',
@@ -133,8 +135,9 @@ def check(root: Path) -> dict[str, object]:
                 and "sdk_archive.py sdk-failure" in str(receipt.get("run")),
                 f"{name} must retain failed receipts")
     summary = mapping(jobs.get("sdk-table", {}), "sdk-table")
-    require(summary.get("if") == "always() && " + guard and
-            sorted(strings(summary.get("needs", []), "SDK table needs")) == sorted(["sdk-plan", *platforms]),
+    require(summary.get("if") == "always() && " + guard
+            and summary.get("env") == {"TESTED_REVISION": "${{ github.sha }}"}
+            and sorted(strings(summary.get("needs", []), "SDK table needs")) == sorted(["sdk-plan", *platforms]),
             "SDK table must wait for every configured or skipped host")
     table_steps = summary.get("steps")
     require(isinstance(table_steps, list) and any(

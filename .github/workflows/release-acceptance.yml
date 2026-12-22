@@ -172,6 +172,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       hosts: "${{ steps.plan.outputs.hosts }}"
+    env:
+      TESTED_REVISION: "${{ github.sha }}"
     steps:
       - name: "Check out the qualification revision"
         run: *checkout
@@ -188,6 +190,7 @@ jobs:
     outputs: &sdk-output
       receipt: "${{ steps.receipt.outputs.receipt }}"
     env: &sdk-env
+      TESTED_REVISION: "${{ github.sha }}"
       SDK_VERSION: "${{ inputs.sdk_version }}"
       SDK_SUMS_SHA256: "${{ inputs.sdk_sums_sha256 }}"
     steps: &sdk-steps
@@ -275,6 +278,8 @@ jobs:
     needs: [sdk-plan, sdk-linux-amd64, sdk-linux-arm64, sdk-darwin-amd64, sdk-darwin-arm64, sdk-windows-amd64, sdk-windows-arm64]
     runs-on: "depot-ubuntu-24.04"
     timeout-minutes: 10
+    env:
+      TESTED_REVISION: "${{ github.sha }}"
     steps:
       - name: "Check out the qualification revision"
         run: *checkout
