@@ -19,6 +19,78 @@ func staticMethodName(arg ir.Node) (string, bool) {
 	return name, ok
 }
 
+// recordFixedMethodVars adds to names each local reflect.Method that only
+// holds results of reflect.Type.MethodByName with a proven, non-invoking name,
+// so that calling its Func field cannot invoke a method lookup.
+func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]string) {
+	fixed := make(map[*ir.Name]string)
+	unknown := make(map[*ir.Name]bool)
+	reject := func(x ir.Node) {
+		if dot, ok := x.(*ir.SelectorExpr); ok && dot.Op() == ir.ODOT && dot.Sel.Name == "Func" {
+			x = dot.X
+		}
+		if m, ok := x.(*ir.Name); ok {
+			unknown[m] = true
+		}
+	}
+	ir.Visit(fn, func(n ir.Node) {
+		switch n := n.(type) {
+		case *ir.AssignStmt:
+			if n.Y != nil {
+				reject(n.X)
+			}
+		case *ir.AssignListStmt:
+			lhs := n.Lhs
+			if m, name, ok := lookupResult(n, p); ok {
+				if m.Defn == n {
+					fixed[m] = name
+				}
+				lhs = lhs[1:]
+			}
+			for _, x := range lhs {
+				reject(x)
+			}
+		case *ir.RangeStmt:
+			reject(n.Key)
+			reject(n.Value)
+		case *ir.ClosureExpr:
+			for _, v := range n.Func.ClosureVars {
+				reject(v.Canonical())
+			}
+		}
+	})
+	for m, name := range fixed {
+		if !unknown[m] {
+			names[m] = name
+		}
+	}
+}
+
+// lookupResult returns the reflect.Method local that as receives from a
+// reflect.Type.MethodByName call with a proven, non-invoking name.
+func lookupResult(as *ir.AssignListStmt, p *staticNameProver) (*ir.Name, string, bool) {
+	if as.Op() != ir.OAS2FUNC {
+		return nil, "", false
+	}
+	m, ok := as.Lhs[0].(*ir.Name)
+	if !ok || m.Class != ir.PAUTO || m.Addrtaken() || !isReflectType(m.Type(), "Method") {
+		return nil, "", false
+	}
+	call, ok := as.Rhs[0].(*ir.CallExpr)
+	if !ok || call.Op() != ir.OCALLINTER || len(call.Args) != 1 {
+		return nil, "", false
+	}
+	dot, ok := call.Fun.(*ir.SelectorExpr)
+	if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
+		return nil, "", false
+	}
+	name, ok := staticMethodNamePreWalk(call.Args[0], p)
+	if !ok || isInvokingMethodName(name) {
+		return nil, "", false
+	}
+	return m, name, true
+}
+
 // staticNameProver memoizes proofs that a name is statically defined by a
 // string constant during a single analyzePreWalk traversal.
 //

@@ -514,6 +514,7 @@ func analyzePreWalk(fn *ir.Func) *staticNameProver {
 			}
 		}
 	})
+	recordFixedMethodVars(fn, prover, smn)
 	staticValues = sv
 	shapeConvSources = scs
 	staticMethodNames = smn
