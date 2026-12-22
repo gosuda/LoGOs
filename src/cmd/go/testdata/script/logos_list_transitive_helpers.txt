@@ -1,0 +1,335 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env CGO_ENABLED=0
+go build -o $WORK/collect$GOEXE collect.go
+
+env GOOS=android
+env GOARCH=arm64
+env GOARM64=v8.2,lse
+env GOCACHE=$WORK/android-cache
+cd mobile
+
+# Both lib and middle own helpers. Compile only after list has exited, and
+# never substitute a locally compiled object for a published archive.
+# Lowered sdk.Read imports lib directly, so the listed edges of sdk must
+# include lib and middle, and each package and the consumer must compile
+# with an importcfg built from those edges alone.
+logos list -export -deps -compiled -json ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+stdout 'lib\.Probe_logosct_'
+stdout 'middle\.Convert_logosct_'
+stdout '^sdk calls example\.com/mobile/lib\.Read_logosct_\w+$'
+stdout '^sdk imports example\.com/mobile/lib$'
+stdout '^sdk imports example\.com/mobile/middle$'
+stdout '^sdk hints example\.com/mobile/sdk$'
+go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
+go tool compile -p consumer -importcfg importcfg -o consumer.o ../consumer.go
+go tool compile -p example.com/mobile/lib -importcfg lib.importcfg -o lib.edges.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg middle.importcfg -o middle.edges.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg sdk.importcfg -o sdk.edges.o @sdk.args
+go tool compile -p consumer -importcfg consumer.importcfg -o consumer.edges.o ../consumer.go
+
+# A warm listing must independently publish the entire chain again.
+logos list -export -deps -compiled -json ./sdk
+cp stdout listing
+exec $WORK/collect$GOEXE
+stdout 'lib\.Probe_logosct_'
+stdout 'middle\.Convert_logosct_'
+stdout '^sdk calls example\.com/mobile/lib\.Read_logosct_\w+$'
+stdout '^sdk imports example\.com/mobile/lib$'
+stdout '^sdk imports example\.com/mobile/middle$'
+stdout '^sdk hints example\.com/mobile/sdk$'
+go tool compile -p example.com/mobile/lib -importcfg importcfg -o lib.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg importcfg -o middle.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg importcfg -o sdk.o @sdk.args
+go tool compile -p consumer -importcfg importcfg -o consumer.o ../consumer.go
+go tool compile -p example.com/mobile/lib -importcfg lib.importcfg -o lib.edges.o @lib.args
+go tool compile -p example.com/mobile/middle -importcfg middle.importcfg -o middle.edges.o @middle.args
+go tool compile -p example.com/mobile/sdk -importcfg sdk.importcfg -o sdk.edges.o @sdk.args
+go tool compile -p consumer -importcfg consumer.importcfg -o consumer.edges.o ../consumer.go
+
+-- mobile/go.mod --
+module example.com/mobile
+
+go 1.27
+-- mobile/logos.toml --
+[build]
+cgo = "forbid"
+-- mobile/lib/lib.lgo --
+package lib
+
+import "comptime"
+
+type Value int
+
+type Box[T any] struct{ Key int }
+
+func (b Box[T]) Read() int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return b.Key
+}
+
+func Probe[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + 41
+}
+-- mobile/middle/middle.lgo --
+package middle
+
+import (
+	"comptime"
+	"example.com/mobile/lib"
+)
+
+type Result struct { Value lib.Value }
+
+type Handle = lib.Box[int]
+
+func Open(key int) Handle { return Handle{Key: key} }
+
+func Lookup(key int) Result { return Result{Value: lib.Value(lib.Probe[int](key))} }
+
+func Convert[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + 1
+}
+-- mobile/sdk/sdk.lgo --
+package sdk
+
+import "example.com/mobile/middle"
+
+func Answer(key int) middle.Result { return middle.Lookup(middle.Convert[int](key)) }
+
+func Read(key int) int { return middle.Open(key).Read() }
+-- consumer.go --
+package consumer
+
+import (
+	"example.com/mobile/lib"
+	"example.com/mobile/middle"
+	"example.com/mobile/sdk"
+)
+
+var _ func(int) middle.Result = sdk.Answer
+var _ lib.Value = sdk.Answer(0).Value
+var _ func(int) int = sdk.Read
+-- collect.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"log"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type listed struct {
+	name      string
+	imports   []string
+	importMap map[string]string
+}
+
+func main() {
+	f, err := os.Open("listing")
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	dec := json.NewDecoder(f)
+	var cfg strings.Builder
+	seen := make(map[string]bool)
+	exports := make(map[string]string)
+	var locals []listed
+	for dec.More() {
+		var p struct {
+			ImportPath, Export       string
+			CompiledGoFiles, Imports []string
+			ImportMap                map[string]string
+			LogosHints               json.RawMessage
+			Incomplete               bool
+			Error                    *struct{ Err string }
+			DepsErrors               []struct{ Err string }
+		}
+		if err := dec.Decode(&p); err != nil {
+			log.Fatal(err)
+		}
+		if p.Incomplete || p.Error != nil || len(p.DepsErrors) != 0 {
+			log.Fatalf("%s: incomplete=%v error=%v deps=%v", p.ImportPath, p.Incomplete, p.Error, p.DepsErrors)
+		}
+		exports[p.ImportPath] = p.Export
+		if p.Export != "" {
+			fmt.Fprintf(&cfg, "packagefile %s=%s\n", p.ImportPath, p.Export)
+		}
+		name, local := strings.CutPrefix(p.ImportPath, "example.com/mobile/")
+		if !local {
+			continue
+		}
+		if seen[name] || p.Export == "" || len(p.CompiledGoFiles) == 0 {
+			log.Fatalf("invalid or duplicate package: %+v", p)
+		}
+		seen[name] = true
+		if name == "sdk" {
+			var hints struct {
+				Package string `json:"package"`
+			}
+			if json.Unmarshal(p.LogosHints, &hints) != nil || hints.Package != p.ImportPath {
+				log.Fatalf("%s: hint compilation did not keep native exports", p.ImportPath)
+			}
+			fmt.Printf("sdk hints %s\n", hints.Package)
+		}
+		if hasDup(p.Imports) {
+			log.Fatalf("%s: duplicate Imports %v", p.ImportPath, p.Imports)
+		}
+		locals = append(locals, listed{name, p.Imports, p.ImportMap})
+		var args strings.Builder
+		for _, path := range p.CompiledGoFiles {
+			src, err := os.ReadFile(path)
+			if err != nil {
+				log.Fatal(err)
+			}
+			fmt.Printf("%s\n", src)
+			checkEdges(p.ImportPath, path, src, p.Imports, p.ImportMap)
+			if name == "sdk" {
+				reportLibCalls(path, src)
+			}
+			fmt.Fprintf(&args, "%q\n", path)
+		}
+		if err := os.WriteFile(name+".args", []byte(args.String()), 0600); err != nil {
+			log.Fatal(err)
+		}
+	}
+	for _, name := range []string{"lib", "middle", "sdk"} {
+		if !seen[name] {
+			log.Fatalf("missing package %s", name)
+		}
+	}
+	if err := os.WriteFile("importcfg", []byte(cfg.String()), 0600); err != nil {
+		log.Fatal(err)
+	}
+	// Per-package importcfgs hold only the listed edges, as a consumer such
+	// as go/packages would resolve them.
+	for _, l := range locals {
+		var edges strings.Builder
+		for src, id := range l.importMap {
+			fmt.Fprintf(&edges, "importmap %s=%s\n", src, id)
+		}
+		for _, id := range l.imports {
+			writeEdge(&edges, exports, l.name, id)
+			if dep, ok := strings.CutPrefix(id, "example.com/mobile/"); ok && l.name == "sdk" {
+				fmt.Printf("sdk imports example.com/mobile/%s\n", dep)
+			}
+		}
+		if err := os.WriteFile(l.name+".importcfg", []byte(edges.String()), 0600); err != nil {
+			log.Fatal(err)
+		}
+		if l.name != "sdk" {
+			continue
+		}
+		var consumer strings.Builder
+		writeEdge(&consumer, exports, "consumer", "example.com/mobile/sdk")
+		for _, id := range l.imports {
+			writeEdge(&consumer, exports, "consumer", id)
+		}
+		if err := os.WriteFile("consumer.importcfg", []byte(consumer.String()), 0600); err != nil {
+			log.Fatal(err)
+		}
+	}
+}
+
+func hasDup(list []string) bool {
+	seen := make(map[string]bool, len(list))
+	for _, s := range list {
+		if seen[s] {
+			return true
+		}
+		seen[s] = true
+	}
+	return false
+}
+
+// checkEdges requires every import of a compiled file to resolve, through
+// ImportMap, to an edge listed in Imports.
+func checkEdges(pkg, path string, src []byte, imports []string, importMap map[string]string) {
+	file, err := parser.ParseFile(token.NewFileSet(), path, src, parser.ImportsOnly)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, imp := range file.Imports {
+		ipath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if ipath == "comptime" {
+			log.Fatalf("%s: %s retained the virtual comptime import", pkg, path)
+		}
+		id := ipath
+		if mapped, ok := importMap[ipath]; ok {
+			id = mapped
+		}
+		if !slices.Contains(imports, id) {
+			log.Fatalf("%s: %s imports %s, missing from Imports %v", pkg, path, ipath, imports)
+		}
+	}
+}
+
+func writeEdge(cfg *strings.Builder, exports map[string]string, from, id string) {
+	if id == "unsafe" || id == "comptime" {
+		return
+	}
+	export := exports[id]
+	if export == "" {
+		log.Fatalf("%s: import edge %s has no listed export", from, id)
+	}
+	fmt.Fprintf(cfg, "packagefile %s=%s\n", id, export)
+}
+
+// reportLibCalls prints each call in sdk whose qualifier is bound by an
+// import of example.com/mobile/lib, whatever local name the import uses.
+func reportLibCalls(path string, src []byte) {
+	file, err := parser.ParseFile(token.NewFileSet(), path, src, 0)
+	if err != nil {
+		log.Fatal(err)
+	}
+	imports := make(map[string]string)
+	for _, imp := range file.Imports {
+		ipath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			log.Fatal(err)
+		}
+		local := ipath[strings.LastIndex(ipath, "/")+1:]
+		if imp.Name != nil {
+			local = imp.Name.Name
+		}
+		imports[local] = ipath
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if x, ok := sel.X.(*ast.Ident); ok && imports[x.Name] == "example.com/mobile/lib" {
+			fmt.Printf("sdk calls example.com/mobile/lib.%s\n", sel.Sel.Name)
+		}
+		return true
+	})
+}

@@ -699,6 +699,57 @@ func segmentSelectOperand(ctx context.Context, xs []int, in, out chan int) ([]in
 		select {
 		case out <- <-in:
 		}
+		select {
+		case out <- <-in:
+		default:
+		}
+		select {
+		case out <- <-in:
+		case <-ctx.Done():
+		}
+		select {
+		case out <- <-in:
+		case <-time.After(time.Second):
+		}
+		select {
+		case out <- x:
+		case <-ctx.Done():
+		}
+		select {
+		case <-ctx.Done():
+			_ = <-in
+		}
+		return x
+	})
+}
+
+func segmentSelectReceive(ctx context.Context, xs []int, sources chan chan int) ([]int, error) {
+	return xs.group(ctx, limit = 2).map(x => {
+		y := x
+		select {
+		case y = <-(<-sources):
+		}
+		return y
+	})
+}
+
+func segmentSelectClosure(ctx context.Context, xs []int, in, out chan int) ([]int, error) {
+	return xs.group(ctx, limit = 2).map(x => {
+		select {
+		case out <- func() int {
+			return <-in // ERROR "unbounded_channel_op"
+		}():
+		}
+		return x
+	})
+}
+
+func userGroupSelect(ctx context.Context, s store, in, out chan int) []int {
+	return s.group(ctx, 2).map(x => {
+		select {
+		case out <- <-in: // ERROR "unbounded_channel_op"
+		default:
+		}
 		return x
 	})
 }
@@ -712,6 +763,21 @@ func groupChildSelectOperand(ctx context.Context, in, out chan int) error {
 		}
 	}
 	return nil
+}
+
+func plainSelectSendOfRecv(ctx context.Context, in, out chan int) {
+	select {
+	case out <- <-in: // ERROR "unbounded_channel_op"
+	case <-ctx.Done():
+	}
+}
+
+func plainSelectDefaultNestedOperands(sources, sinks chan chan int) {
+	select {
+	case <-(<-sources): // ERROR "unbounded_channel_op"
+	case (<-sinks) <- 1: // ERROR "unbounded_channel_op"
+	default:
+	}
 }
 
 func resultValue() int { return 1 }

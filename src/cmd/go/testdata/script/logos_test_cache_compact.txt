@@ -1,0 +1,109 @@
+[!symlink] skip 'requires symlinks'
+[short] skip 'builds and runs test binaries'
+env GOPROXY=off GOTOOLCHAIN=local GOCACHE=$WORK/gocache GOENV=off
+mkdir $GOCACHE
+env OUTSIDE=$PWD/outside
+cd mod
+symlink $OUTSIDE/link -> $OUTSIDE/original
+
+go test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 4 8 -1'
+go test -v .
+stdout '\(cached\)'
+stdout 'sizes: 4 8 -1'
+
+cp replacement input
+go test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 8 -1'
+go test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 8 -1'
+
+logos test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 8 -1'
+logos test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 8 -1'
+
+rm $OUTSIDE/link
+symlink $OUTSIDE/link -> $PWD/input
+go test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+go test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+go test -v -count=1 .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+
+logos test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+logos test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+logos test -v -count=1 .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 -1'
+
+symlink $OUTSIDE/missing -> $PWD/input
+go test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+go test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+go test -v -count=1 .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+
+logos test -v .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+logos test -v .
+stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+logos test -v -count=1 .
+! stdout '\(cached\)'
+stdout 'sizes: 12 12 12'
+
+-- mod/go.mod --
+module example.com/testcachecompact
+
+go 1.27
+-- mod/input --
+one
+-- mod/replacement --
+replacement
+-- outside/original --
+outside
+-- mod/data_test.go --
+package testcachecompact
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestInputs(t *testing.T) {
+	outside := os.Getenv("OUTSIDE")
+	size := func(path string) int64 {
+		info, err := os.Stat(path)
+		if os.IsNotExist(err) {
+			return -1
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	if got := size(filepath.Join(outside, "original")); got != 8 {
+		t.Fatalf("outside original size = %d, want 8", got)
+	}
+	t.Logf("sizes: %d %d %d", size("input"), size(filepath.Join(outside, "link")), size(filepath.Join(outside, "missing")))
+}

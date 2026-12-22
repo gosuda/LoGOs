@@ -1121,9 +1121,7 @@ func runBinaryTimeout(path, maxProcs string, budget time.Duration, norm normaliz
 }
 
 func TestRunBinaryTimeoutKillsSleeper(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
@@ -1183,9 +1181,7 @@ func main() {
 }
 
 func TestRunBinaryTimeoutReleasesGrandchildPipe(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	heldFile := filepath.Join(dir, "held.marker")
@@ -1257,9 +1253,7 @@ func main() {
 }
 
 func TestRunGeneratorTimeoutKillsSleeper(t *testing.T) {
-	if !processGroupKillSupported() {
-		skipUnsupportedProcessGroupKill(t)
-	}
+	skipUnsupportedProcessGroupKill(t)
 	fork := forkTool(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pgid")
@@ -1507,21 +1501,54 @@ func buildAllUpstream(up toolchain, base string, progs []string, ups []upConfig)
 	return results
 }
 
+type upstreamBuild struct {
+	up     toolchain
+	stage  string
+	outDir string
+	progs  []string
+	cfg    upConfig
+}
+
 func buildUpstream(up toolchain, base string, progs []string, u upConfig) buildResult {
-	stage := filepath.Join(base, "up-"+u.id)
-	if err := stageCorpus(up, stage, upCache(), progs); err != nil {
+	b, err := runUpstreamBuild(upstreamBuild{
+		up:     up,
+		stage:  filepath.Join(base, "up-"+u.id),
+		outDir: filepath.Join(base, "out-up-"+u.id),
+		progs:  progs,
+		cfg:    u,
+	}, *releaseFlag || u.id == "U1" || u.id == "U3")
+	if err != nil {
 		return buildResult{err: fmt.Errorf("upstream stage: %w", err)}
 	}
-	env := baseEnv(upCache(), up.goroot)
-	if u.race {
+	return b
+}
+
+func buildUpstreamMutant(up toolchain, base string, progs []string, u upConfig) (buildResult, error) {
+	b, err := runUpstreamBuild(upstreamBuild{
+		up:     up,
+		stage:  filepath.Join(base, "mut-up-"+u.id),
+		outDir: filepath.Join(base, "mut-out-up-"+u.id),
+		progs:  progs,
+		cfg:    u,
+	}, true)
+	if err != nil {
+		return buildResult{}, fmt.Errorf("staging corpus: %w", err)
+	}
+	return b, nil
+}
+
+func runUpstreamBuild(b upstreamBuild, wantCgo bool) (buildResult, error) {
+	if err := stageCorpus(b.up, b.stage, upCache(), b.progs); err != nil {
+		return buildResult{}, err
+	}
+	env := baseEnv(upCache(), b.up.goroot)
+	if b.cfg.race {
 		env = appendEnv(env, "CGO_ENABLED=1")
 	}
-	env = appendEnv(env, u.env...)
-	outDir := filepath.Join(base, "out-up-"+u.id)
-	wantCgo := *releaseFlag || u.id == "U1" || u.id == "U3"
-	sb := stagedBuild{bin: up.bin, stage: stage, outDir: outDir, args: u.args, env: env, progs: progs, wantCgo: wantCgo}
+	env = appendEnv(env, b.cfg.env...)
+	sb := stagedBuild{bin: b.up.bin, stage: b.stage, outDir: b.outDir, args: b.cfg.args, env: env, progs: b.progs, wantCgo: wantCgo}
 	built, out, err := sb.build()
-	return buildResult{outDir: outDir, output: out, err: err, progs: built}
+	return buildResult{outDir: b.outDir, output: out, err: err, progs: built}, nil
 }
 
 func TestStageFailureIsABuildError(t *testing.T) {
@@ -2209,22 +2236,8 @@ func (mb *mutBuild) corpus(t *testing.T, progs []string) {
 	if err := stageCorpus(mb.fork, mb.stage, forkCache(), progs); err != nil {
 		t.Fatalf("staging corpus: %v", err)
 	}
-	if mb.cfg.toml != "" {
-		if err := os.WriteFile(filepath.Join(mb.stage, "logos.toml"), []byte(mb.cfg.toml), 0o644); err != nil {
-			t.Fatalf("writing logos.toml: %v", err)
-		}
-	}
-	for _, s := range corpusFails(t) {
-		data, err := os.ReadFile(filepath.Join("testdata", "fail", s+".go"))
-		if err != nil {
-			t.Fatalf("reading fail corpus %s: %v", s, err)
-		}
-		if err := os.MkdirAll(filepath.Join(mb.stage, s), 0o777); err != nil {
-			t.Fatalf("creating fail stage %s: %v", s, err)
-		}
-		if err := os.WriteFile(filepath.Join(mb.stage, s, "main.go"), data, 0o644); err != nil {
-			t.Fatalf("writing fail stage %s: %v", s, err)
-		}
+	if err := stageFailCorpus(mb.stage, mb.cfg.toml, corpusFails(t)); err != nil {
+		t.Fatalf("staging the fail corpus: %v", err)
 	}
 	mb.env = appendEnv(baseEnv(forkCache(), mb.fork.goroot), mb.cfg.env...)
 	mb.args = slices.Clone(mb.cfg.args)
@@ -2557,19 +2570,10 @@ func (uo *upOnceBuild) build(t *testing.T, uID string) (buildResult, error) {
 	if uo.done == nil {
 		uo.done = map[string]buildResult{}
 	}
-	stage := filepath.Join(uo.base, "mut-up-"+u.id)
-	if err := stageCorpus(uo.up, stage, upCache(), uo.progs); err != nil {
-		return buildResult{}, fmt.Errorf("staging corpus: %w", err)
+	b, err := buildUpstreamMutant(uo.up, uo.base, uo.progs, *u)
+	if err != nil {
+		return buildResult{}, err
 	}
-	env := baseEnv(upCache(), uo.up.goroot)
-	if u.race {
-		env = appendEnv(env, "CGO_ENABLED=1")
-	}
-	env = appendEnv(env, u.env...)
-	outDir := filepath.Join(uo.base, "mut-out-up-"+u.id)
-	sb := stagedBuild{bin: uo.up.bin, stage: stage, outDir: outDir, args: u.args, env: env, progs: uo.progs, wantCgo: true}
-	built, out, err := sb.build()
-	b := buildResult{outDir: outDir, output: out, err: err, progs: built}
 	uo.done[u.id] = b
 	return b, b.err
 }

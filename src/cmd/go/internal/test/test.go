@@ -1319,7 +1319,9 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Deps:       []*work.Action{buildAction},
 			Package:    p,
 			IgnoreFail: true, // run (prepare output) even if build failed
-			TryCache:   rta.c.tryCache,
+			TryCache: func(_ *work.Builder, a, link *work.Action) bool {
+				return rta.c.tryCacheWithID(ctx, a, link.BuildActionID())
+			},
 		}
 		if writeCoverMetaAct != nil {
 			// If writeCoverMetaAct != nil, this indicates that our
@@ -1577,7 +1579,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		// we have different link inputs but the same final binary,
 		// we still reuse the cached test result.
 		// c.saveOutput will store the result under both IDs.
-		r.c.tryCacheWithID(b, a, buildAction.BuildContentID())
+		r.c.tryCacheWithID(ctx, a, buildAction.BuildContentID())
 	}
 	if r.c.buf != nil {
 		if stdout != &buf {
@@ -1740,7 +1742,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			cmd.Stdout.Write([]byte("\n"))
 		}
 		fmt.Fprintf(cmd.Stdout, "ok  \t%s\t%s%s%s\n", a.Package.ImportPath, t, coveragePercentage(out), norun)
-		r.c.saveOutput(a)
+		r.c.saveOutput(ctx, a)
 	} else {
 		if testFailFast {
 			testShouldFailFast.Store(true)
@@ -1785,14 +1787,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 	return nil
 }
 
-// tryCache is called just before the link attempt,
-// to see if the test result is cached and therefore the link is unneeded.
-// It reports whether the result can be satisfied from cache.
-func (c *runCache) tryCache(b *work.Builder, a *work.Action, linkAction *work.Action) bool {
-	return c.tryCacheWithID(b, a, linkAction.BuildActionID())
-}
-
-func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bool {
+func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string) bool {
 	if len(pkgArgs) == 0 {
 		// Caching does not apply to "go test",
 		// only to "go test foo" (including "go test .").
@@ -1930,7 +1925,7 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 		}
 		return false
 	}
-	testInputsID, err := computeTestInputsID(a, data)
+	testInputsID, err := computeTestInputsID(ctx, a, data)
 	if err != nil {
 		return false
 	}
@@ -2013,57 +2008,44 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 var errBadTestInputs = errors.New("error parsing test inputs")
 var testlogMagic = []byte("# test log\n") // known to testing/internal/testdeps/deps.go
 
-// computeTestInputsID computes the "test inputs ID"
-// (see comment in tryCacheWithID above) for the
-// test log.
-func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error) {
-	testlog = bytes.TrimPrefix(testlog, testlogMagic)
+func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []byte, save ...*bytes.Buffer) (cache.ActionID, error) {
+	log := newTestInputLog(a.Package.Root, save)
 	h := cache.NewHash("testInputs")
-	// The runtime always looks at GODEBUG, without telling us in the testlog.
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
 		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
 	}
 	pwd := a.Package.Dir
-	for _, line := range bytes.Split(testlog, []byte("\n")) {
+	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
+		if err := testInputCanceled(ctx); err != nil {
+			return cache.ActionID{}, err
+		}
 		if len(line) == 0 {
 			continue
 		}
-		s := string(line)
-		op, name, found := strings.Cut(s, " ")
-		if !found {
+		op, name, ok := log.parse(line)
+		if !ok {
 			if cache.DebugTest {
 				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
 			}
 			return cache.ActionID{}, errBadTestInputs
 		}
 		switch op {
-		default:
-			if cache.DebugTest {
-				fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", a.Package.ImportPath, line)
-			}
-			return cache.ActionID{}, errBadTestInputs
 		case "getenv":
 			fmt.Fprintf(h, "env %s %x\n", name, hashGetenv(name))
 		case "chdir":
-			pwd = name // always absolute
+			pwd = name
 			fmt.Fprintf(h, "chdir %s %x\n", name, hashStat(name))
-		case "stat":
+		case "stat", "open":
 			if !filepath.IsAbs(name) {
 				name = filepath.Join(pwd, name)
 			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if log.root == "" || search.InDir(name, log.root) == "" {
+				continue
 			}
-			fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
-		case "open":
-			if !filepath.IsAbs(name) {
-				name = filepath.Join(pwd, name)
-			}
-			if a.Package.Root == "" || search.InDir(name, a.Package.Root) == "" {
-				// Do not recheck files outside the module, GOPATH, or GOROOT root.
-				break
+			if op == "stat" {
+				fmt.Fprintf(h, "stat %s %x\n", name, hashStat(name))
+				continue
 			}
 			fh, err := hashOpen(name)
 			if err != nil {
@@ -2075,8 +2057,10 @@ func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error)
 			fmt.Fprintf(h, "open %s %x\n", name, fh)
 		}
 	}
-	sum := h.Sum()
-	return sum, nil
+	if err := testInputCanceled(ctx); err != nil {
+		return cache.ActionID{}, err
+	}
+	return h.Sum(), nil
 }
 
 func hashGetenv(name string) cache.ActionID {
@@ -2169,7 +2153,7 @@ func coverProfileAndInputKey(testID, testInputsID, covMetaID cache.ActionID) cac
 	return cache.Subkey(key, "coverprofile")
 }
 
-func (c *runCache) saveOutput(a *work.Action) {
+func (c *runCache) saveOutput(ctx context.Context, a *work.Action) {
 	if c.id1 == (cache.ActionID{}) && c.id2 == (cache.ActionID{}) {
 		return
 	}
@@ -2186,10 +2170,12 @@ func (c *runCache) saveOutput(a *work.Action) {
 		}
 		return
 	}
-	testInputsID, err := computeTestInputsID(a, testlog)
+	inputs := bytes.NewBuffer(testlog[:0])
+	testInputsID, err := computeTestInputsID(ctx, a, testlog, inputs)
 	if err != nil {
 		return
 	}
+	testlog = inputs.Bytes()
 	var coverProfile []byte
 	if testCoverProfile != "" {
 		coverProfile, err = os.ReadFile(coverProfTempFile(a))

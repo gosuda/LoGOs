@@ -1,0 +1,70 @@
+# Generated boolean conversions must not resolve to a user's local bool.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+cmp stdout ../want
+logos eject -o ../out
+cd ../out
+go run .
+cmp stdout ../want
+
+-- want --
+control=true,false
+callable=true,false calls=0
+parameter=true,false
+comptime=true,false
+-- m/go.mod --
+module example.com/interpshadowbool
+
+go 1.27
+-- m/logos.toml --
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"os"
+)
+
+type flag bool
+
+func control(v flag) string {
+	return $"control={v},{!v}"
+}
+
+func callable(v flag) string {
+	calls := 0
+	bool := func(x flag) bool {
+		calls++
+		return !bool(x)
+	}
+	_ = bool
+	text := $"callable={v},{!v}"
+	return $"{text} calls={calls}"
+}
+
+func parameter(bool int) string {
+	v := flag(bool > 0)
+	return $"parameter={v},{!v}"
+}
+
+func specialized[T any](bool int) string {
+	const if comptime.IsStruct[T]() {
+		return "unexpected struct"
+	} else {
+		v := flag(bool > 0)
+		return $"comptime={v},{!v}"
+	}
+}
+
+func main() {
+	n := len(os.Args)
+	v := flag(n > 0)
+	out := control(v) + "\n" + callable(v) + "\n" + parameter(n) + "\n"
+	out += specialized[flag](n) + "\n"
+	if _, err := os.Stdout.WriteString(out); err != nil {
+		panic(err)
+	}
+}

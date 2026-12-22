@@ -407,7 +407,8 @@
 // The !isPowerOfTwo is a kludge to keep a[i+1] using an index by a multiply,
 // which turns into an index by a shift, which can use a shifted operand on ARM systems.
 (Mul64 <t> c0:(Const64 [c]) a0:(Add64 d0:(Const64 [d]) x))
-	&& !isPowerOfTwo(c)
+	&& a0.Uses == 1
+	&& !isPowerOfTwo(uint64(c))
 	&& !t.IsPtrShaped()
 	&& !c0.Type.IsPtrShaped()
 	&& c0.Type.Size() == t.Size()
@@ -423,7 +424,8 @@
 	&& x.Type.IsSigned() == t.IsSigned()
 	=> (Add64 (Const64 <t> [c*d]) (Mul64 <t> (Const64 <t> [c]) x))
 (Mul32 <t> c0:(Const32 [c]) a0:(Add32 d0:(Const32 [d]) x))
-	&& !isPowerOfTwo(c)
+	&& a0.Uses == 1
+	&& !isPowerOfTwo(uint32(c))
 	&& !t.IsPtrShaped()
 	&& !c0.Type.IsPtrShaped()
 	&& c0.Type.Size() == t.Size()
@@ -439,7 +441,8 @@
 	&& x.Type.IsSigned() == t.IsSigned()
 	=> (Add32 (Const32 <t> [c*d]) (Mul32 <t> (Const32 <t> [c]) x))
 (Mul16 <t> c0:(Const16 [c]) a0:(Add16 d0:(Const16 [d]) x))
-	&& !isPowerOfTwo(c)
+	&& a0.Uses == 1
+	&& !isPowerOfTwo(uint16(c))
 	&& !t.IsPtrShaped()
 	&& !c0.Type.IsPtrShaped()
 	&& c0.Type.Size() == t.Size()
@@ -455,7 +458,8 @@
 	&& x.Type.IsSigned() == t.IsSigned()
 	=> (Add16 (Const16 <t> [c*d]) (Mul16 <t> (Const16 <t> [c]) x))
 (Mul8 <t> c0:(Const8 [c]) a0:(Add8 d0:(Const8 [d]) x))
-	&& !isPowerOfTwo(c)
+	&& a0.Uses == 1
+	&& !isPowerOfTwo(uint8(c))
 	&& !t.IsPtrShaped()
 	&& !c0.Type.IsPtrShaped()
 	&& c0.Type.Size() == t.Size()

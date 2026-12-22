@@ -316,6 +316,23 @@ func (m *Match) MatchDirs(modRoots []string) {
 	i := strings.Index(cleanPattern, "...")
 	dir, _ := filepath.Split(cleanPattern[:i])
 
+	m.matchDirs(modRoots, dir, dirPattern{prefix: prefix, match: match})
+}
+
+// MatchWorkspaceMember scans dir within root using the original absolute
+// workspace pattern's predicate, even when the wildcard spans the root.
+func (m *Match) MatchWorkspaceMember(root, dir string, match func(string) bool) {
+	m.Dirs = []string{}
+	m.matchDirs([]string{root}, dir, dirPattern{match: match, workspaceMember: true})
+}
+
+type dirPattern struct {
+	prefix          string
+	match           func(string) bool
+	workspaceMember bool
+}
+
+func (m *Match) matchDirs(modRoots []string, dir string, pattern dirPattern) {
 	// pattern begins with ./ or ../.
 	// path.Clean will discard the ./ but not the ../.
 	// We need to preserve the ./ for pattern matching
@@ -373,7 +390,7 @@ func (m *Match) MatchDirs(modRoots []string) {
 		// Avoid .foo, _foo, and testdata directory trees, but do not avoid "." or "..".
 		_, elem := filepath.Split(path)
 		dot := strings.HasPrefix(elem, ".") && elem != "." && elem != ".."
-		if dot || strings.HasPrefix(elem, "_") || elem == "testdata" {
+		if !(pattern.workspaceMember && top) && (dot || strings.HasPrefix(elem, "_") || elem == "testdata") {
 			return filepath.SkipDir
 		}
 		absPath, err := filepath.Abs(path)
@@ -395,8 +412,8 @@ func (m *Match) MatchDirs(modRoots []string) {
 			}
 		}
 
-		name := prefix + filepath.ToSlash(path)
-		if !match(name) {
+		name := pattern.prefix + filepath.ToSlash(path)
+		if !pattern.match(name) {
 			return nil
 		}
 
@@ -504,20 +521,22 @@ func CleanPatterns(patterns []string) []string {
 		// As a courtesy to Windows developers, rewrite \ to /
 		// in arguments that look like import paths.
 		// Don't replace slashes in absolute paths.
+		if !filepath.IsAbs(p) {
+			p = strings.ReplaceAll(p, `\`, `/`)
+		}
+
+		p = logosRedirectPattern(p)
+
 		if filepath.IsAbs(p) {
 			p = filepath.Clean(p)
-		} else {
-			p = strings.ReplaceAll(p, `\`, `/`)
-
+		} else if strings.HasPrefix(p, "./") {
 			// Put argument in canonical form, but preserve leading ./.
-			if strings.HasPrefix(p, "./") {
-				p = "./" + path.Clean(p)
-				if p == "./." {
-					p = "."
-				}
-			} else {
-				p = path.Clean(p)
+			p = "./" + path.Clean(p)
+			if p == "./." {
+				p = "."
 			}
+		} else {
+			p = path.Clean(p)
 		}
 
 		out = append(out, p+v)
