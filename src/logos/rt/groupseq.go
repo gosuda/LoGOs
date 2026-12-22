@@ -303,9 +303,11 @@ func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it group
 			it.err = &PanicError{Value: p, Stack: stackTrace()}
 			if p != nil {
 				it.finished = true
-				s.finish(it)
 				if s.completion {
+					s.failKnown.Store(true)
 					s.g.fail(it.err)
+				} else {
+					s.finish(it)
 				}
 			}
 		}
