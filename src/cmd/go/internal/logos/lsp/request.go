@@ -126,6 +126,7 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 			return
 		}
 	}
+	p.activateOutside(path)
 	p.ensure(ctx)
 	p.work.Lock()
 	defer p.work.Unlock()
@@ -177,14 +178,14 @@ func (p *Proxy) editSnapshot(tb *tables) map[string]editRevision {
 			revs[path] = rev
 		}
 	}
-	p.untrackedMu.Lock()
-	for path, entry := range p.untrackedGo {
-		if _, ok := revs[path]; ok {
-			continue
-		}
-		revs[path] = editRevision{version: entry.version, gen: entry.gen, untracked: true}
+	for path, mirror := range p.st.outside {
+		revs[path] = editRevision{mirror: mirror}
 	}
-	p.untrackedMu.Unlock()
+	for path, entry := range p.untrackedGo {
+		if _, ok := revs[path]; !ok {
+			revs[path] = editRevision{untracked: entry}
+		}
+	}
 	return revs
 }
 
@@ -204,26 +205,26 @@ func (p *Proxy) currentSourceLocked(pend pending, path string, version any) bool
 		doc = p.st.oversized[path]
 	}
 	rev := pend.edits[path]
-	if doc != rev.doc || doc != nil && doc.version != rev.version {
+	if doc != rev.doc || doc != nil && doc.version != rev.version || p.st.outside[path] != rev.mirror {
 		return false
 	}
 	if lw := pend.tb.bySrc[path]; lw != nil && !lw.fresh {
 		return false
 	}
-	p.untrackedMu.Lock()
-	entry, present := p.untrackedGo[path]
-	p.untrackedMu.Unlock()
-	if rev.untracked {
-		if doc != nil || !present || entry.gen != rev.gen || entry.version != rev.version {
+	p.mu.Lock()
+	entry := p.untrackedGo[path]
+	p.mu.Unlock()
+	if rev.untracked != nil {
+		if doc != nil || entry != rev.untracked {
 			return false
 		}
 		if version == nil {
 			return true
 		}
 		v, ok := number(version)
-		return ok && v == rev.version
+		return ok && v == entry.version
 	}
-	if present && doc == nil {
+	if entry != nil && doc == nil {
 		return false
 	}
 	if version == nil || doc == nil {
