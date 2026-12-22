@@ -5,11 +5,13 @@
 package load
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 )
 
 var logosEjectDir string
+var logosEjectScratch []string
 
 // logosEjectVerify arms the eject portability verifier alongside
 // emission. Only logos eject and logos build --emit-go set it; logos
@@ -20,11 +22,15 @@ var logosEjectVerify bool
 func ArmLogosEject(dir string, verify bool) {
 	logosEjectDir = dir
 	logosEjectVerify = verify
+	if scratch := os.Getenv("LOGOSEJECT_SCRATCH"); scratch != "" {
+		ArmLogosEjectScratch(scratch)
+	}
 }
 
 func DisarmLogosEject() {
 	logosEjectDir = ""
 	logosEjectVerify = false
+	logosEjectScratch = nil
 }
 
 func logosEjectGcflags(p *Package) []string {
@@ -78,4 +84,60 @@ func logosEmissionFlags(importPath string) []string {
 func isEjectableGorootLogos(path string) bool {
 	rest, ok := strings.CutPrefix(path, "logos/")
 	return ok && rest != ""
+}
+
+func ArmLogosEjectScratch(roots ...string) {
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		root = logosCanonicalPath(root)
+		found := false
+		for _, existing := range logosEjectScratch {
+			if existing == root {
+				found = true
+				break
+			}
+		}
+		if !found {
+			logosEjectScratch = append(logosEjectScratch, root)
+		}
+	}
+}
+
+func logosCanonicalPath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	path = filepath.Clean(path)
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
+func logosEjectScratchPath(path string) bool {
+	if len(logosEjectScratch) == 0 {
+		return false
+	}
+	path = logosCanonicalPath(path)
+	for _, root := range logosEjectScratch {
+		if path == root || strings.HasPrefix(path, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+func logosFilterEjectScratch(match []string) []string {
+	if len(logosEjectScratch) == 0 {
+		return match
+	}
+	out := match[:0]
+	for _, file := range match {
+		if !logosEjectScratchPath(file) {
+			out = append(out, file)
+		}
+	}
+	return out
 }

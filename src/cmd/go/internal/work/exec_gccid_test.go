@@ -30,6 +30,9 @@ func TestMain(m *testing.M) {
 
 func runGccIDDriver() error {
 	if !slices.Equal(os.Args[1:], []string{"-###", "-x", "c", "-c", "-"}) {
+		if os.Getenv("GO_TEST_FLAG_DRIVER") == "1" {
+			return runFlagDriver(os.Args[1:])
+		}
 		return fmt.Errorf("unexpected compiler arguments: %q", os.Args[1:])
 	}
 	f, err := os.OpenFile("probes", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
