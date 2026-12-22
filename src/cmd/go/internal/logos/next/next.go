@@ -194,7 +194,6 @@ type scanState struct {
 	order    []string
 	tasks    []planTask
 	snapshot *moduleSnapshot
-	moddir   string
 }
 
 func scanModule(ctx context.Context, moddir string) *scanState {
@@ -244,7 +243,7 @@ func scanModule(ctx context.Context, moddir string) *scanState {
 			base.Fatalf("logos next: %v", err)
 		}
 	}
-	state := &scanState{files: map[string]*fileWork{}, snapshot: snapshot, moddir: moddir}
+	state := &scanState{files: map[string]*fileWork{}, snapshot: snapshot}
 	buildNextRoots(moduleLoader, ctx, roots)
 	buildNextTests(moduleLoader, ctx, opts, roots)
 	state.readSidecar(sidecar, moddir)
@@ -342,6 +341,9 @@ func buildNextTestMain(ctx context.Context, moduleLoader *modload.Loader, opts l
 	}
 	pmain, _, _, perr := load.TestPackagesFor(moduleLoader, ctx, opts, p, nil)
 	if perr != nil {
+		if load.LogosReportJSONError(perr) {
+			base.ExitIfErrors()
+		}
 		base.Fatalf("logos next: %v", perr)
 	}
 	if pmain == nil {
@@ -422,9 +424,8 @@ func (s *scanState) readSidecar(sidecar, moddir string) {
 		}
 		checkSpans(rel, w.data, w.edits)
 		s.files[rel] = w
-		s.order = append(s.order, rel)
 	}
-	slices.Sort(s.order)
+	s.order = slices.Sorted(maps.Values(known))
 	s.checkRenameOrder()
 	s.assignTasks()
 }
@@ -601,6 +602,16 @@ func (s *scanState) assignTasks() {
 	n := 0
 	for _, rel := range s.order {
 		w := s.files[rel]
+		if w == nil {
+			instruction := "This file was not checked in the active Go build and has no known working build configuration. Convert it to .lgo by hand."
+			w = &fileWork{tasks: []wireTask{{
+				Category:    "ai-patch",
+				Rule:        "unchecked-file",
+				StartLine:   1,
+				EndLine:     1,
+				Instruction: instruction,
+			}}}
+		}
 		slices.SortFunc(w.tasks, func(a, b wireTask) int {
 			return cmp.Or(
 				cmp.Compare(a.StartLine, b.StartLine), cmp.Compare(a.EndLine, b.EndLine),
@@ -609,6 +620,16 @@ func (s *scanState) assignTasks() {
 			)
 		})
 		for _, t := range w.tasks {
+			verifyCmd := "logos build ./..."
+			if t.Rule == "unchecked-file" {
+				const regularVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in GoFiles or CgoFiles, then run logos build . using the same matching settings for both commands"
+				const testVerifyCmd = "manual verification required: work from the converted file's package directory, select the matching target and build constraints, confirm with logos list -json . that the file actually appears in TestGoFiles or XTestGoFiles, then run logos test -c . to compile only, using the same matching settings for both commands"
+				if strings.HasSuffix(rel, "_test.go") {
+					verifyCmd = testVerifyCmd
+				} else {
+					verifyCmd = regularVerifyCmd
+				}
+			}
 			task := planTask{
 				Category:  t.Category,
 				File:      lgoName(rel),
@@ -616,7 +637,7 @@ func (s *scanState) assignTasks() {
 				Rule:      t.Rule,
 				FuncSig:   t.FuncSig,
 				AiInstr:   t.Instruction,
-				VerifyCmd: "logos build ./...",
+				VerifyCmd: verifyCmd,
 			}
 			if seen[task] {
 				continue
@@ -630,18 +651,8 @@ func (s *scanState) assignTasks() {
 }
 
 func (s *scanState) checkRenameOrder() {
-	var all []string
-	if s.snapshot != nil {
-		for rel := range s.snapshot.sources {
-			all = append(all, rel)
-		}
-	} else {
-		for _, rel := range walkGoFiles(s.moddir) {
-			all = append(all, rel)
-		}
-	}
 	dirs := make(map[string][]string)
-	for _, rel := range all {
+	for _, rel := range s.order {
 		dir := filepath.Dir(rel)
 		dirs[dir] = append(dirs[dir], rel)
 	}
@@ -892,7 +903,7 @@ func (s *scanState) printDiff() {
 	shown := false
 	for _, rel := range s.order {
 		w := s.files[rel]
-		if len(w.edits) == 0 {
+		if w == nil || len(w.edits) == 0 {
 			continue
 		}
 		shown = true

@@ -127,14 +127,16 @@ func CalcMethods(t *types.Type) {
 			continue
 		}
 
-		// add it to the base type method list
 		f = f.Copy()
-		f.Embedded = 1 // needs a trampoline
+		f.Embedded = 1
 		for _, d := range path {
 			if d.field.Type.IsPtr() {
 				f.Embedded = 2
 				break
 			}
+		}
+		if f.Embedded == 1 && !types.IsInterfaceMethod(f.Type) {
+			f.Offset = promotedOffset(t, f, path)
 		}
 		ms = append(ms, f)
 	}
@@ -146,6 +148,29 @@ func CalcMethods(t *types.Type) {
 	ms = append(ms, t.Methods()...)
 	slices.SortFunc(ms, types.CompareFields)
 	t.SetAllMethods(ms)
+}
+
+// promotedOffset returns BADWIDTH unless the innermost-first path proves a fixed pointer adjustment.
+func promotedOffset(t *types.Type, method *types.Field, path []dlist) int64 {
+	recv := method.Type.Recv().Type
+	if !recv.IsPtr() || len(path) == 0 || path[0].field.Type != recv.Elem() || method.Type.HasShape() {
+		return types.BADWIDTH
+	}
+
+	namedNonGeneric := func(t *types.Type) bool {
+		return t.Sym() != nil && !t.IsInterface() && !t.HasShape() && !t.IsFullyInstantiated()
+	}
+	if !namedNonGeneric(t) {
+		return types.BADWIDTH
+	}
+	var offset int64
+	for _, d := range path {
+		if d.field.Offset == types.BADWIDTH || !namedNonGeneric(d.field.Type) {
+			return types.BADWIDTH
+		}
+		offset += d.field.Offset
+	}
+	return offset
 }
 
 // adddot1 returns the number of fields or methods named s at depth d in Type t.

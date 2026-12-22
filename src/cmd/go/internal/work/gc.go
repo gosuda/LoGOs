@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 
@@ -275,7 +276,9 @@ func (a *Action) trimpath() string {
 	rewrite := ""
 
 	rewriteDir := a.Package.Dir
-	if cfg.BuildTrimpath {
+	if trimpathInvariant(a.Package) {
+		rewriteDir = filepath.Join("$GOROOT", "src", a.Package.Internal.OrigImportPath)
+	} else if cfg.BuildTrimpath {
 		importPath := a.Package.Internal.OrigImportPath
 		if m := a.Package.Module; m != nil && m.Version != "" {
 			rewriteDir = m.Path + "@" + m.Version + strings.TrimPrefix(importPath, m.Path)
@@ -667,6 +670,9 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 	if err != nil {
 		return err
 	}
+	if cfg.BuildLinkshared || cfg.BuildBuildmode == "shared" {
+		ldflags = appendGOROOTSharedLibDir(ldflags)
+	}
 
 	// On OS X when using external linking to build a shared library,
 	// the argument passed here to -o ends up recorded in the final
@@ -684,14 +690,37 @@ func (gcToolchain) ld(b *Builder, root *Action, targetPath, importcfg, mainpkg s
 		dir, targetPath = filepath.Split(targetPath)
 	}
 
-	env := cfgChangedEnv
-	// When -trimpath is used, GOROOT is cleared
+	return b.Shell(root).runLink(dir, root.Package.ImportPath, linkEnv(), cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
+}
+
+func linkEnv() []string {
+	return append(slices.Clip(cfgChangedEnv), "GOROOT="+linkGOROOT())
+}
+
+// linkGOROOT returns the GOROOT that the linker expands "$GOROOT" to.
+// It is empty with -trimpath, to trim those paths instead.
+func linkGOROOT() string {
 	if cfg.BuildTrimpath {
-		env = append(env, "GOROOT=")
-	} else {
-		env = append(env, "GOROOT="+cfg.GOROOT)
+		return ""
 	}
-	return b.Shell(root).run(dir, root.Package.ImportPath, env, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags, mainpkg)
+	return cfg.GOROOT
+}
+
+// appendGOROOTSharedLibDir adds the GOROOT pkg directory as a -L search
+// path for shared links. linkEnv clears GOROOT under -trimpath, so
+// cmd/link cannot add its default directory itself, and shared links
+// need that directory to resolve basename-only libraries (e.g. the
+// runtime library named in a dependency's deps note). The search path
+// is not recorded in the output.
+func appendGOROOTSharedLibDir(ldflags []string) []string {
+	if !cfg.BuildTrimpath || cfg.GOROOT == "" {
+		return ldflags
+	}
+	suffix := cfg.Goos + "_" + cfg.Goarch
+	if cfg.BuildContext.InstallSuffix != "" {
+		suffix += "_" + cfg.BuildContext.InstallSuffix
+	}
+	return append(ldflags, "-L", filepath.Join(cfg.GOROOT, "pkg", suffix))
 }
 
 func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action, targetPath, importcfg string, allactions []*Action) error {
@@ -723,6 +752,7 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	if err != nil {
 		return err
 	}
+	ldflags = appendGOROOTSharedLibDir(ldflags)
 	for _, d := range toplevelactions {
 		archive := d.Target
 		if !strings.HasSuffix(archive, ".a") { // omit unsafe etc and actions for other shared libraries
@@ -748,7 +778,7 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	// the output file path is recorded in the .gnu.version_d section.
 	dir, targetPath := filepath.Split(targetPath)
 
-	return b.Shell(root).run(dir, targetPath, cfgChangedEnv, cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags)
+	return b.Shell(root).runLink(dir, targetPath, linkEnv(), cfg.BuildToolexec, base.Tool("link"), "-o", targetPath, "-importcfg", importcfg, ldflags)
 }
 
 func (gcToolchain) cc(b *Builder, a *Action, ofile, cfile string) error {

@@ -7,8 +7,10 @@ package conc
 import (
 	"iter"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // maxStackDump bounds the text of one dump of all goroutines, and with
@@ -19,7 +21,11 @@ const maxStackDump = 8 << 20
 // toolchainSources is the directory prefix of the source files of the
 // toolchain, as this binary records them. It is empty when the binary
 // records no directory, as in a -trimpath build; the monitor then
-// cannot tell a toolchain file from a file of the user.
+// uses the executable's recorded module or package path instead. It
+// is set once at initialization and never reassigned. The background
+// leak goroutine reads the production classifier concurrently, so tests
+// must not replace it; they build an explicit sourceClassifier value
+// instead.
 var toolchainSources = func() string {
 	const self = "logos/internal/conc/stack.go"
 	_, file, _, _ := runtime.Caller(0)
@@ -30,10 +36,122 @@ var toolchainSources = func() string {
 	return root
 }()
 
-// outsideToolchain reports whether the user wrote file. With an empty
-// toolchainSources no file counts as written by the user.
+type trimmedSources struct {
+	main, pkg string
+	// nested holds the file prefixes of nested dependencies in the
+	// form this binary records them, each ending in "/".
+	nested []string
+}
+
+// sourceClassifier decides whether a file in a stack trace was written
+// by the user. A sourceClassifier is immutable after construction, so
+// it can be shared safely; productionClassifier is the immutable
+// instance retained as the default.
+type sourceClassifier struct {
+	prefix  string
+	sources trimmedSources
+}
+
+func (c sourceClassifier) written(file string) bool {
+	if c.prefix != "" {
+		return !strings.HasPrefix(file, c.prefix)
+	}
+	return c.sources.owns(file)
+}
+
+var productionClassifier = sync.OnceValue(func() sourceClassifier {
+	info, _ := debug.ReadBuildInfo()
+	return sourceClassifier{prefix: toolchainSources, sources: sourcesOfBuildInfo(info)}
+})
+
+func sourcesOfBuildInfo(info *debug.BuildInfo) trimmedSources {
+	s := trimmedSources{main: moduleOfBuildInfo(info)}
+	if info != nil {
+		s.pkg = strings.TrimSuffix(info.Path, ".test")
+	}
+	if s.main != "" {
+		for _, dep := range info.Deps {
+			if dep == nil {
+				continue
+			}
+			if strings.HasPrefix(dep.Path, s.main+"/") {
+				if len(dep.Version) >= 2 && dep.Version[0] == 'v' && '0' <= dep.Version[1] && dep.Version[1] <= '9' {
+					s.nested = append(s.nested, dep.Path+"@"+dep.Version+"/")
+				} else {
+					s.nested = append(s.nested, dep.Path+"/")
+				}
+			}
+		}
+	}
+	return s
+}
+
+// moduleOfBuildInfo returns the main module path recorded in info.
+// The main module's path is authoritative. The path of the main
+// package is a fallback only for a test binary, whose path carries
+// a ".test" suffix; without that suffix it identifies no module.
+func moduleOfBuildInfo(info *debug.BuildInfo) string {
+	if info == nil {
+		return ""
+	}
+	if info.Main.Path != "" {
+		return info.Main.Path
+	}
+	if strings.HasSuffix(info.Path, ".test") {
+		return strings.TrimSuffix(info.Path, ".test")
+	}
+	return ""
+}
+
+func inModule(file, module string) bool {
+	if module == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(file, module)
+	if !ok {
+		return false
+	}
+	if encoded, versioned := strings.CutPrefix(rest, "@"); versioned {
+		version, name, found := strings.Cut(encoded, "/")
+		return found && len(version) >= 2 && version[0] == 'v' &&
+			'0' <= version[1] && version[1] <= '9' && name != "" && !strings.Contains(version, "@")
+	}
+	return len(rest) > 1 && rest[0] == '/'
+}
+
+// Nested dependencies can have either local or versioned source paths.
+func (s trimmedSources) owns(file string) bool {
+	// Without module metadata the executable identifies only its own package, not subpackages or dependencies.
+	if s.main == "" {
+		i := strings.LastIndexByte(file, '/')
+		return i > 0 && i+1 < len(file) && file[:i] == s.pkg
+	}
+	if !inModule(file, s.main) {
+		return false
+	}
+	for _, prefix := range s.nested {
+		if strings.HasPrefix(file, prefix) {
+			return false
+		}
+	}
+	dir := ""
+	if i := strings.LastIndexByte(file, '/'); i >= 0 {
+		dir = file[:i]
+	}
+	if dir != s.pkg && isStandardSourceDir(dir, strings.HasSuffix(file, ".lgo")) {
+		return false
+	}
+	return true
+}
+
+// outsideToolchain reports whether the user wrote file. It uses the
+// immutable production classifier, retained as the default classifier.
+// With a recorded toolchainSources prefix, it is a file outside that
+// prefix. A trimmed build records no such prefix, so a file counts
+// only when it is under the main module or, without module metadata,
+// directly in the main package.
 func outsideToolchain(file string) bool {
-	return !strings.HasPrefix(file, toolchainSources)
+	return productionClassifier().written(file)
 }
 
 // goroutineStack is the text of one goroutine in a dump of the runtime.

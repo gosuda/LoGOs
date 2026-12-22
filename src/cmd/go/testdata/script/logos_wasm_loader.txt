@@ -14,10 +14,19 @@ cp $GOROOT/lib/wasm/wasm_exec.js lgo/wasm_exec.js
 cp $GOROOT/lib/wasm/wasm_exec.js gomod/wasm_exec.js
 cp $GOROOT/lib/wasm/wasm_exec.js goimpl/wasm_exec.js
 
+cd gomod
+go build -o startup.wasm ./startup
+go build -o delayed.wasm ./delayed
+exec node ../startup.mjs
+stdout '^guest one two: configured$'
+stdout '^js: $'
+cd ..
+
 cd lgo
 logos build -o app.wasm .
 exists app.wasm
 exists app.loader.mjs
+exec node ../arglimit.mjs
 exec node ../check.mjs app.wasm app.loader.mjs text
 stdout '^loader-ok$'
 cp app.loader.mjs ../lgo.loader.mjs
@@ -90,6 +99,9 @@ mkdir helper
 # above are the two accepted ends, and each proper subset below fails
 # the build naming exactly the helpers it lacks.
 cp helpers/no_alloc.txt helper/helper.go
+! go build -o explicit.wasm ./explicit
+stderr 'module graph provides some but not all wasm loader helpers: missing _logos_scratch_alloc$'
+! exists explicit.loader.mjs
 ! go build -x -o app.wasm .
 stderr '_logos_scratch_alloc'
 ! stderr '_logos_scratch_reset|_logos_errmsg_ptr|_logos_errmsg_len'
@@ -177,6 +189,16 @@ stderr '_logos_scratch_alloc'
 stderr 'example.com/dep'
 stderr 'only the main module'
 ! exists logos.loader.mjs
+mv main.go main.lgo
+! logos build -o offender.wasm .
+stderr 'wasm loader helper _logos_scratch_alloc is exported by example\.com/dep'
+stderr 'only the main module'
+! exists offender.loader.mjs
+cd ..
+cd lgopartial
+! logos build -o partial.wasm .
+stderr 'module graph provides some but not all wasm loader helpers: missing _logos_scratch_alloc$'
+! exists partial.loader.mjs
 cd ..
 
 cd lgo
@@ -296,6 +318,88 @@ cmp wasi.loader.mjs ../lgo.loader.mjs
 exec node ../wasi.mjs wasi.wasm wasi.loader.mjs
 stdout '^wasi-ok$'
 cd ..
+
+-- gomod/startup/main.go --
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+)
+
+func init() {
+	fmt.Printf("%s: %s\n", strings.Join(os.Args, " "), os.Getenv("MESSAGE"))
+	os.Exit(3)
+}
+
+func main() {}
+
+-- gomod/delayed/main.go --
+package main
+
+import (
+	"os"
+	"time"
+)
+
+func main() {
+	time.Sleep(50 * time.Millisecond)
+	os.Exit(7)
+}
+
+-- startup.mjs --
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { instantiateLogos } from "./gomod/startup.loader.mjs";
+import { instantiateLogos as instantiateDelayed } from "./gomod/delayed.loader.mjs";
+
+const bytes = readFileSync("startup.wasm");
+const codes = [];
+const guest = await instantiateLogos(bytes, {}, {
+  argv: ["guest", "one", "two"],
+  env: { MESSAGE: "configured" },
+  exit: code => codes.push(code),
+});
+assert.deepEqual(codes, [3]);
+assert.equal(guest.exitCode, 3);
+assert.equal((await instantiateLogos(bytes, {})).exitCode, 3);
+const delayedBytes = readFileSync("delayed.wasm");
+const delayedCodes = [];
+let signalDelayedExit;
+const delayedExited = new Promise(resolve => { signalDelayedExit = resolve; });
+const delayedGuest = await instantiateDelayed(delayedBytes, {}, {
+  exit: code => {
+    delayedCodes.push(code);
+    signalDelayedExit(code);
+  },
+});
+assert.equal(delayedGuest.exitCode, undefined);
+assert.equal(await delayedExited, 7);
+assert.deepEqual(delayedCodes, [7]);
+assert.equal(delayedGuest.exitCode, 7);
+
+-- arglimit.mjs --
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import "./lgo/wasm_exec.js";
+
+const go = new Go();
+go.importObject.host = { add: (a, b) => a + b };
+const { instance } = await WebAssembly.instantiate(await readFile("app.wasm"), go.importObject);
+const memory = new Uint8Array(instance.exports.mem.buffer, 4096, 8192 + 64);
+const before = memory.slice();
+go.argv = ["app"];
+// 8 aligned argv bytes, 8152 env bytes and four 8-byte pointers exactly
+// reach the forbidden boundary. One extra byte crosses it after alignment.
+for (const extra of ["", "x"]) {
+  go.env = { K: "é".repeat(4074) + "x" + extra };
+  await assert.rejects(go.run(instance), {
+    message: "total length of command line and environment variables exceeds limit",
+  });
+  assert.deepEqual(memory, before);
+  assert.equal(go._inst, undefined);
+}
 
 -- check.mjs --
 import { readFileSync, statSync } from "node:fs";
@@ -840,6 +944,40 @@ import _ "example.com/partial/helper"
 func main() {
 	select {}
 }
+
+-- partial/explicit/main.go --
+package main
+
+import (
+	_ "example.com/partial/helper"
+	_ "logos/rt"
+)
+
+func main() {}
+
+-- lgopartial/go.mod --
+module example.com/lgopartial
+
+go 1.27
+
+-- lgopartial/main.lgo --
+package main
+
+import _ "example.com/lgopartial/helper"
+
+func main() {}
+
+-- lgopartial/helper/helper.lgo --
+package helper
+
+//logos:wasmexport _logos_scratch_reset
+func scratchReset(p int32) {}
+
+//logos:wasmexport _logos_errmsg_ptr
+func errmsgPtr() int32 { return 0 }
+
+//logos:wasmexport _logos_errmsg_len
+func errmsgLen() int32 { return 0 }
 
 -- partial/helpers/no_alloc.txt --
 package helper

@@ -1,0 +1,205 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+# Build the helpers on the host before GOOS/GOARCH below retarget them.
+go build -o $WORK/mkoverlay$GOEXE mkoverlay.go
+go build -o $WORK/check$GOEXE check.go
+
+env CGO_ENABLED=0
+env GOOS=android
+env GOARCH=arm64
+
+mkdir before
+cd sdk
+cp go.mod logos.toml api.lgo ../before
+cp ../editor123.lgo ../before/editor123.lgo
+# mkoverlay resolves both relative paths against the sdk working directory,
+# so they name the actual logical $WORK/gopath/src/sdk/api.lgo and backing $WORK/gopath/src/editor123.lgo
+# (the old $WORK/sdk and $WORK/editor123 paths did not exist from the $WORK/gopath/src start dir).
+exec $WORK/mkoverlay$GOEXE api.lgo ../editor123.lgo overlay.json
+exists overlay.json
+exists ../editor123.lgo
+
+# The editor maps api.lgo to a renamed backing file holding edited
+# contents. Mobile list must publish the logical api.go carrying the
+# edited declarations, not editor123.go or the on-disk api.lgo.
+logos list -compiled -export -overlay=overlay.json -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+stdout 'api\.go"'
+! stdout 'editor123|\.lgo'
+cp stdout $WORK/sdk.args
+exec $WORK/check$GOEXE $WORK/sdk.args api.lgo
+go tool compile -o $WORK/sdk.o @$WORK/sdk.args ../check/check.go
+
+logos list -compiled -export -overlay=overlay.json -json=ImportPath,GoFiles,CompiledGoFiles,Error .
+stdout '"ImportPath": "example.com/sdk"'
+stdout '"api\.lgo"'
+stdout 'api\.go"'
+! stdout 'editor123|"Error"'
+
+# The package directory retains the original logical and backing sources.
+! exists api.go
+cmp go.mod ../before/go.mod
+cmp logos.toml ../before/logos.toml
+cmp api.lgo ../before/api.lgo
+cmp ../editor123.lgo ../before/editor123.lgo
+
+-- mkoverlay.go --
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) != 4 {
+		fail("usage: mkoverlay <logical> <backing> <overlay.json>")
+	}
+	logical, err := filepath.Abs(os.Args[1])
+	if err != nil {
+		fail("abs %s: %v", os.Args[1], err)
+	}
+	backing, err := filepath.Abs(os.Args[2])
+	if err != nil {
+		fail("abs %s: %v", os.Args[2], err)
+	}
+	data, err := json.Marshal(struct {
+		Replace map[string]string `json:"Replace"`
+	}{Replace: map[string]string{logical: backing}})
+	if err != nil {
+		fail("marshal overlay: %v", err)
+	}
+	if err := os.WriteFile(os.Args[3], data, 0o666); err != nil {
+		fail("write %s: %v", os.Args[3], err)
+	}
+}
+
+-- check.go --
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package main
+
+import (
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func checkPos(fs *token.FileSet, pos token.Pos, file string, line int, what string) {
+	got := fs.PositionFor(pos, true)
+	if got.Filename != file || got.Line != line {
+		fail("%s: adjusted position %s:%d, want %s:%d", what, got.Filename, got.Line, file, line)
+	}
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fail("usage: check <compiled-files> <api.lgo>")
+	}
+	data, err := os.ReadFile(os.Args[1])
+	if err != nil {
+		fail("read %s: %v", os.Args[1], err)
+	}
+	compiled := strings.Trim(strings.TrimSpace(string(data)), "\"")
+	if filepath.Base(compiled) != "api.go" {
+		fail("compiled file %s: base %q, want logical %q", compiled, filepath.Base(compiled), "api.go")
+	}
+	raw, err := os.ReadFile(compiled)
+	if err != nil {
+		fail("read persisted compiled file %s: %v", compiled, err)
+	}
+	if strings.Contains(string(raw), "editor123") {
+		fail("persisted %s names the overlay backing file editor123.lgo", compiled)
+	}
+	want, err := filepath.Abs(os.Args[2])
+	if err != nil {
+		fail("abs %s: %v", os.Args[2], err)
+	}
+	fs := token.NewFileSet()
+	f, err := parser.ParseFile(fs, compiled, raw, 0)
+	if err != nil {
+		fail("parse %s: %v", compiled, err)
+	}
+	seen := 0
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || vs.Names[0].Name != "Edited" {
+					continue
+				}
+				checkPos(fs, d.Pos(), want, 3, "Edited")
+				lit, ok := vs.Values[0].(*ast.BasicLit)
+				if !ok {
+					fail("Edited: value is %T, want an int literal", vs.Values[0])
+				}
+				if lit.Value != "42" {
+					fail("Edited literal changed: got %q, want %q from the overlay backing file", lit.Value, "42")
+				}
+				seen++
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "Platform" {
+				continue
+			}
+			checkPos(fs, d.Pos(), want, 5, "Platform")
+			seen++
+		}
+	}
+	if seen != 2 {
+		fail("%s: checked %d declarations, want Edited and Platform", compiled, seen)
+	}
+}
+
+-- sdk/go.mod --
+module example.com/sdk
+
+go 1.27
+-- sdk/logos.toml --
+[build]
+cgo = "forbid"
+-- sdk/api.lgo --
+package sdk
+
+type Token struct{ Value string }
+
+func Platform(token *Token?) int { return 1 }
+-- editor123.lgo --
+package sdk
+
+const Edited = 42
+
+func Platform(flags uint32) string { return "edited" }
+-- check/check.go --
+package sdk
+
+var _ func(uint32) string = Platform
+
+const _ = Edited

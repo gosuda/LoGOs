@@ -400,13 +400,66 @@ func TestGroupChildThatOutlivesCancellationIsReportedOncePerSpawnStatement(t *te
 		if f.Rule != "conc::group_child_stalled" || !strings.Contains(f.Message, "within "+stall.String()+" after") || f.Fix.Hint == "" || f.Pid != os.Getpid() {
 			t.Errorf("finding = %+v", f)
 		}
-		// This file is below the toolchain sources, so the finding has no
-		// frame of the child and names the spawn statement only.
-		if len(f.Positions) != 1 || f.Positions[0].Line != line {
+		// With -trimpath the test binary identifies this package as its own.
+		_, file, _, _ := runtime.Caller(0)
+		if file == "logos/internal/conc/conc_test.go" {
+			if len(f.Positions) != 2 || f.Positions[0].File != file || f.Positions[0].Line != line || !strings.Contains(f.Positions[0].Role, "state: chan receive") || f.Positions[1].File != file || f.Positions[1].Line != line || f.Positions[1].Role != "the group started this child here" {
+				t.Errorf("positions = %+v, want the blocked receive then the spawn at %s:%d", f.Positions, file, line)
+			}
+		} else if len(f.Positions) != 1 || f.Positions[0].Line != line {
 			t.Errorf("positions = %+v, want line %d only", f.Positions, line)
 		}
 		close(release)
 		g.join()
+		if got := findingsAt(t, line); len(got) != 1 {
+			t.Errorf("after callback and completion, want one finding, got %+v", got)
+		}
+	})
+}
+
+func TestGroupCompletionBeforeDelayedWatchdog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGroup(2)
+		release := make(chan struct{})
+		var site int
+		for range 2 {
+			site = nextLine()
+			g.spawn(func() { <-release })
+		}
+		synctest.Wait()
+		g.cancelled()
+		deliver := g.record.HoldWatchdog()
+
+		// The other group's children start well after its cancellation.
+		other := newGroup(2)
+		other.cancelled()
+		time.Sleep(2 * stall)
+		early := nextLine()
+		other.spawn(func() { time.Sleep(stall - time.Millisecond) })
+		late := nextLine()
+		other.spawn(func() { time.Sleep(stall + time.Millisecond) })
+		synctest.Wait()
+		deliverOther := other.record.HoldWatchdog()
+		other.join()
+		deliverOther()
+
+		close(release)
+		g.children.Wait()
+		var calls sync.WaitGroup
+		calls.Go(g.join)
+		calls.Go(deliver)
+		calls.Wait()
+		synctest.Wait()
+
+		if got := findingsAt(t, early); len(got) != 0 {
+			t.Errorf("child returned before its own deadline: %+v", got)
+		}
+		for _, line := range []int{site, late} {
+			got := findingsAt(t, line)
+			if len(got) != 1 || got[0].Rule != "conc::group_child_stalled" || len(got[0].Positions) != 1 || got[0].Positions[0].Role != "the group started this child here" {
+				t.Errorf("want one stall with only the spawn at line %d, got %+v", line, got)
+			}
+		}
 	})
 }
 

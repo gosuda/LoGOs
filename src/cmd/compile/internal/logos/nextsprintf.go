@@ -35,9 +35,6 @@ func (s *nextScan) sprintfFile(f *syntax.File) {
 		if !ok {
 			return true
 		}
-		if s.insideLines(int(call.Pos().Line())) {
-			return false
-		}
 		pkg := s.sprintfPkg(call)
 		if pkg == nil {
 			return true

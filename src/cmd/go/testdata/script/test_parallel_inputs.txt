@@ -1,0 +1,50 @@
+[GODEBUG:gocacheverify=1] skip
+
+env GOMAXPROCS=4
+env TEST_INPUT_VALUE=before
+go test -v .
+stdout 'value=before present=false'
+go test -v .
+stdout '\(cached\)'
+
+cp source testdata/item-81
+go test -v .
+! stdout '\(cached\)'
+stdout 'value=before present=true'
+
+env TEST_INPUT_VALUE=after
+go test -v .
+! stdout '\(cached\)'
+stdout 'value=after present=true'
+go test -v .
+stdout '\(cached\)'
+
+-- go.mod --
+module example.org/inputs
+
+go 1.27
+-- source --
+exists
+-- testdata/item-0 --
+exists
+-- inputs_test.go --
+package inputs
+
+import (
+	"fmt"
+	"os"
+	"testing"
+)
+
+func TestInputs(t *testing.T) {
+	t.Chdir("testdata")
+	for i := range 96 {
+		_, err := os.Stat(fmt.Sprintf("item-%d", i))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if i == 81 {
+			t.Logf("value=%s present=%t", os.Getenv("TEST_INPUT_VALUE"), err == nil)
+		}
+	}
+}

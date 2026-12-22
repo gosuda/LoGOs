@@ -1,0 +1,168 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# The int call leaves the string-backed view intact. The struct call
+# replaces it with an uninitialized nil-only view, not a nil literal.
+# Keep the source free of writes across the package, with separate
+# controls for explicit nil, immutable backing and mutable snapshots.
+cd m
+logos build -o $WORK/comptimenilview$GOEXE .
+exec $WORK/comptimenilview$GOEXE
+stdout '^ok dependency-int$'
+stdout '^ok dependency-no-alloc$'
+stdout '^ok dependency-alias$'
+stdout '^ok dependency-struct$'
+stdout '^ok snapshot-value$'
+stdout '^ok snapshot-no-alloc$'
+stdout '^ok snapshot-alias$'
+stdout '^ok neighbor-value$'
+stdout '^ok neighbor-no-alloc$'
+stdout '^ok neighbor-alias$'
+stdout '^ok nil-view-empty$'
+stdout '^ok nil-only-empty$'
+stdout '^ok mutable-value$'
+stdout '^ok mutable-snapshot$'
+
+logos eject -o out
+cd out
+go run .
+stdout '^ok dependency-int$'
+stdout '^ok dependency-no-alloc$'
+stdout '^ok dependency-alias$'
+stdout '^ok dependency-struct$'
+stdout '^ok snapshot-value$'
+stdout '^ok snapshot-no-alloc$'
+stdout '^ok snapshot-alias$'
+stdout '^ok neighbor-value$'
+stdout '^ok neighbor-no-alloc$'
+stdout '^ok neighbor-alias$'
+stdout '^ok nil-view-empty$'
+stdout '^ok nil-only-empty$'
+stdout '^ok mutable-value$'
+stdout '^ok mutable-snapshot$'
+
+-- m/go.mod --
+module example.com/comptimenilview
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"unsafe"
+)
+
+var sink string
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	check("dependency-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = Dependency[int]()
+	}) == 0)
+	check("dependency-int", sink == "dependency-text")
+	check("dependency-alias", unsafe.StringData(sink) == unsafe.StringData(dependencyText))
+	check("dependency-struct", Dependency[struct{}]() == "")
+	check("snapshot-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = Snapshot[int]()
+	}) == 0)
+	check("snapshot-value", sink == "immutable-neighbor-text")
+	check("snapshot-alias", unsafe.StringData(sink) == unsafe.StringData(text))
+	check("neighbor-value", Neighbor() == "immutable-neighbor-text")
+	check("neighbor-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = Neighbor()
+	}) == 0)
+	check("neighbor-alias", SameViewBacking())
+	check("nil-view-empty", Snapshot[struct{ A int }]() == "")
+	check("nil-only-empty", NilView() == "")
+	snap := MutableSnapshot()
+	check("mutable-value", snap == "mutable-neighbor-data")
+	mutableBacking[0] = 'X'
+	check("mutable-snapshot", snap == "mutable-neighbor-data")
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- m/decl.lgo --
+package main
+
+var text = "immutable-neighbor-text"
+
+var neighborView const []byte = const []byte(text)
+
+var directView const []byte = const []byte(text)
+
+var dependencyText = "dependency-text"
+
+var view const []byte = const []byte(dependencyText)
+
+var nilView const []byte
+
+var explicitNil const []byte
+
+var mutableBacking = []byte("mutable-neighbor-data")
+
+var mutableView const []byte = const []byte("mutable-neighbor-data")
+
+-- m/consumer.lgo --
+package main
+
+import (
+	"comptime"
+	"unsafe"
+)
+
+type Entry struct {
+	A int
+	B string
+	C bool
+	D int
+}
+
+var snap string
+
+func Dependency[T any]() string {
+	const if comptime.IsStruct[T]() {
+		view = nilView
+	}
+	return string(view)
+}
+
+func Snapshot[T any]() string {
+	const if comptime.IsStruct[T]() {
+		explicitNil = nil
+		directView = nil
+	} else {
+		explicitNil = nil
+	}
+	return string(directView)
+}
+
+func NilView() string { return string(explicitNil) }
+
+func MutableSnapshot() string {
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		mutableView = mutableBacking
+		snap = string(mutableView)
+	}
+	return snap
+}
+
+func Neighbor() string { return string(neighborView) }
+
+func SameViewBacking() bool {
+	return unsafe.StringData(Neighbor()) == unsafe.StringData(text)
+}

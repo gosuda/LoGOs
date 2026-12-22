@@ -1252,13 +1252,15 @@ func mkinlcall(callerfn *ir.Func, n *ir.CallExpr, fn *ir.Func, bigCaller, closur
 			return
 		}
 
-		ir.InitLSym(fn, true)
+		if !deferClosureInit(callerfn, fn) {
+			ir.InitLSym(fn, true)
+		}
 	}
 
 	closureInitLSym(n, fn)
 
-	if base.Flag.GenDwarfInl > 0 {
-		if !sym.WasInlined() {
+	if base.Flag.GenDwarfInl > 0 && !sym.WasInlined() {
+		if !deferDwarfPrecursor(callerfn, fn) {
 			base.Ctxt.DwFixups.SetPrecursorFunc(sym, fn)
 			sym.Set(obj.AttrWasInlined, true)
 		}

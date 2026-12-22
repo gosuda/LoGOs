@@ -22,6 +22,7 @@ import (
 	"cmd/go/internal/logos/config"
 	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modload"
+	"cmd/go/internal/search"
 	"golang.org/x/mod/module"
 )
 
@@ -46,7 +47,7 @@ func checkLogosConfig(ld *modload.Loader, p *Package) {
 		if p.Error != nil {
 			_, isNoGo = errors.AsType[*NoGoError](p.Error.Err)
 		}
-		if m.ClaimError() && (p.Error == nil || isNoGo) {
+		if (p.Error == nil || isNoGo) && m.ClaimError() {
 			p.Error = &PackageError{Err: m.Err}
 			p.Incomplete = true
 		}
@@ -70,20 +71,10 @@ func checkLogosConfig(ld *modload.Loader, p *Package) {
 }
 
 func MainModuleLinkPolicy(ld *modload.Loader, p *Package) (*config.File, []string, error) {
-	root := ""
-	if p != nil && p.Internal.TestmainGo != nil {
-		for _, q := range p.Internal.Imports {
-			if q != nil && (p.ImportPath == q.ImportPath+".test" ||
-				q.ForTest != "" && p.ImportPath == q.ForTest+".test" && q.ImportPath == q.ForTest+"_test") {
-				p = q
-				break
-			}
-		}
+	m := settings.ModuleAt(logosLinkPolicyRoot(ld, p))
+	if m.Err != nil && logosNamedFilePackage(p) {
+		m = settings.ModuleAt("")
 	}
-	if p != nil && p.Module != nil {
-		root = logosConfigRootForPackage(ld, p)
-	}
-	m := settings.ModuleAt(root)
 	if m.Err != nil {
 		return nil, nil, m.Err
 	}
@@ -95,6 +86,85 @@ func MainModuleLinkPolicy(ld *modload.Loader, p *Package) (*config.File, []strin
 	}
 	slices.Sort(mains)
 	return m.File, mains, nil
+}
+
+// logosLinkPolicyRoot returns the main-module root that owns p, or "" when no main module owns p.
+func logosLinkPolicyRoot(ld *modload.Loader, p *Package) string {
+	if p == nil || p.Standard {
+		return ""
+	}
+	if p.Internal.CmdlineFiles {
+		return logosNamedFilesRoot(ld, p.Dir)
+	}
+	if p.ForTest == "command-line-arguments" {
+		return logosNamedFilesRoot(ld, p.Dir)
+	}
+	if p.Internal.TestmainGo != nil {
+		for _, q := range p.Internal.Imports {
+			if q == nil || q == p {
+				continue
+			}
+			if q.ForTest == "command-line-arguments" {
+				if root := logosNamedFilesRoot(ld, q.Dir); root != "" {
+					return root
+				}
+			}
+			if p.ImportPath == q.ImportPath+".test" || (q.ForTest != "" && p.ImportPath == q.ForTest+".test" && q.ImportPath == q.ForTest+"_test") {
+				if root := logosLinkPolicyRoot(ld, q); root != "" {
+					return root
+				}
+			}
+		}
+	}
+	if p.Module != nil {
+		if ld != nil && ld.MainModules != nil {
+			if root := ld.MainModules.ModRoot(module.Version{Path: p.Module.Path, Version: p.Module.Version}); root != "" {
+				return root
+			}
+		}
+		if p.Module.Main && p.Module.Dir != "" {
+			return p.Module.Dir
+		}
+	}
+	return ""
+}
+
+// logosNamedFilesRoot returns the main-module root that owns the named files in dir, or "" when no main module owns them.
+func logosNamedFilesRoot(ld *modload.Loader, dir string) string {
+	if ld == nil || ld.MainModules == nil || ld.MainModules.Len() == 0 || dir == "" {
+		return ""
+	}
+	if goModPath := modload.FindGoMod(dir); goModPath != "" {
+		goModDir := filepath.Dir(goModPath)
+		for _, mv := range ld.MainModules.Versions() {
+			if root := ld.MainModules.ModRoot(mv); root != "" && search.InDir(goModDir, root) == "." {
+				return root
+			}
+		}
+		return ""
+	}
+	if modload.WorkFilePath(ld) == "" && ld.MainModules.Len() == 1 {
+		return ld.MainModules.ModRoot(ld.MainModules.Versions()[0])
+	}
+	return ""
+}
+
+// logosNamedFilePackage reports whether p is a package made from named files, or a test main for such a package.
+func logosNamedFilePackage(p *Package) bool {
+	if p == nil {
+		return false
+	}
+	if p.Internal.CmdlineFiles {
+		return true
+	}
+	if p.Internal.TestmainGo != nil {
+		for _, q := range p.Internal.Imports {
+			if q != nil && q.ForTest == "command-line-arguments" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func logosConfigRootForPackage(ld *modload.Loader, p *Package) string {
@@ -137,18 +207,24 @@ func checkLogosCgo(ld *modload.Loader, p *Package) {
 		if !p.Internal.CmdlineFiles {
 			return
 		}
-		root = logosConfigRoot(ld)
+		root = logosNamedFilesRoot(ld, p.Dir)
+		if root == "" {
+			root = logosConfigRoot(ld)
+		}
 	} else {
 		root = logosConfigRootForPackage(ld, p)
 	}
-	if root == "" || !settings.ModuleAt(root).Logos() {
+	if root == "" {
+		return
+	}
+	m := settings.ModuleAt(root)
+	if !m.Logos() {
 		return
 	}
 	swigCgo := p.UsesSwig() && settings.Current().Cgo.RaceRuntimeOnly
 	if !p.UsesCgo() && !swigCgo && !logosCgoHidden(p) {
 		return
 	}
-	m := settings.ModuleAt(root)
 	if m.Err != nil || m.File == nil {
 		return
 	}

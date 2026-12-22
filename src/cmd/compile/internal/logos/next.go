@@ -86,7 +86,6 @@ type nextScan struct {
 	starts         []int
 	edits          []NextEdit
 	tasks          []NextTask
-	skip           [][2]int
 	addrTaken      map[types2.Object]bool
 	closureWritten map[types2.Object]bool
 }
@@ -107,7 +106,6 @@ func (s *nextScan) scanFile(f *syntax.File, data []byte, name string) NextFileRe
 	s.starts = editmap.LineStarts(data)
 	s.edits = nil
 	s.tasks = nil
-	s.skip = nil
 	s.initFileFacts(f)
 	for _, decl := range f.DeclList {
 		fn, ok := decl.(*syntax.FuncDecl)
@@ -295,9 +293,6 @@ func (s *nextScan) closures(fn *syntax.FuncDecl, ctx nextCtx) {
 		if !ok || lit.Body == nil {
 			return true
 		}
-		if s.insideLines(int(lit.Pos().Line())) {
-			return false
-		}
 		s.block(lit.Body.List, nextCtx{fn: fn, safeErr: ctx.safeErr})
 		return true
 	})
@@ -325,15 +320,6 @@ func (s *nextScan) safeResults(fn *syntax.FuncDecl) bool {
 		return true
 	})
 	return !bare
-}
-
-func (s *nextScan) insideLines(line int) bool {
-	for _, span := range s.skip {
-		if span[0] <= line && line <= span[1] {
-			return true
-		}
-	}
-	return false
 }
 
 func (s *nextScan) funcLastErr(fn *syntax.FuncDecl) bool {

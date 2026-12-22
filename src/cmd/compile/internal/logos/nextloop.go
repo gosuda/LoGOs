@@ -106,9 +106,6 @@ func (s *nextScan) loopSliceOk(loop *syntax.ForStmt, xs string) bool {
 	if t == nil {
 		return false
 	}
-	if _, ok := t.(*types2.TypeParam); ok {
-		return false
-	}
 	_, ok := t.(*types2.Slice)
 	return ok
 }
