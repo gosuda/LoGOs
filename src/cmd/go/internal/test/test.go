@@ -1319,7 +1319,9 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Deps:       []*work.Action{buildAction},
 			Package:    p,
 			IgnoreFail: true, // run (prepare output) even if build failed
-			TryCache:   rta.c.tryCache,
+			TryCache: func(_ *work.Builder, a, link *work.Action) bool {
+				return rta.c.tryLinkResult(ctx, cache.Default(), a, link.BuildActionID())
+			},
 		}
 		if writeCoverMetaAct != nil {
 			// If writeCoverMetaAct != nil, this indicates that our
@@ -1576,7 +1578,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		// the link output (test binary) content ID makes sure that if
 		// we have different link inputs but the same final binary,
 		// we still reuse the cached test result.
-		r.c.tryContentResult(cache.Default(), a, buildAction.BuildContentID())
+		r.c.tryContentResult(ctx, cache.Default(), a, buildAction.BuildContentID())
 	}
 	if r.c.buf != nil {
 		if stdout != &buf {
@@ -1739,7 +1741,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			cmd.Stdout.Write([]byte("\n"))
 		}
 		fmt.Fprintf(cmd.Stdout, "ok  \t%s\t%s%s%s\n", a.Package.ImportPath, t, coveragePercentage(out), norun)
-		r.c.saveOutput(a)
+		r.c.saveOutput(ctx, a)
 	} else {
 		if testFailFast {
 			testShouldFailFast.Store(true)
@@ -1784,14 +1786,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 	return nil
 }
 
-// tryCache is called just before the link attempt,
-// to see if the test result is cached and therefore the link is unneeded.
-// It reports whether the result can be satisfied from cache.
-func (c *runCache) tryCache(_ *work.Builder, a *work.Action, linkAction *work.Action) bool {
-	return c.tryLinkResult(cache.Default(), a, linkAction.BuildActionID())
-}
-
-func (c *runCache) tryCacheWithID(store cache.Cache, a *work.Action, id string, dst *cache.ActionID) bool {
+func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *work.Action, id string, dst *cache.ActionID) bool {
 	if len(pkgArgs) == 0 {
 		// Caching does not apply to "go test",
 		// only to "go test foo" (including "go test .").
@@ -1912,10 +1907,10 @@ func (c *runCache) tryCacheWithID(store cache.Cache, a *work.Action, id string, 
 		fmt.Fprintf(os.Stderr, "testcache: %s: test ID %x => %x\n", a.Package.ImportPath, id, testID)
 	}
 
-	return c.tryCacheResult(store, a, testID)
+	return c.tryCacheResult(ctx, store, a, testID)
 }
 
-func (c *runCache) tryCacheResult(store cache.Cache, a *work.Action, testID cache.ActionID) bool {
+func (c *runCache) tryCacheResult(ctx context.Context, store cache.Cache, a *work.Action, testID cache.ActionID) bool {
 	// Load list of referenced environment variables and files
 	// from last run of testID, and compute hash of that content.
 	data, _, err := cache.GetBytes(store, testID)
@@ -1929,7 +1924,7 @@ func (c *runCache) tryCacheResult(store cache.Cache, a *work.Action, testID cach
 		}
 		return false
 	}
-	testInputsID, err := computeTestInputsID(a, data)
+	testInputsID, err := computeTestInputsID(ctx, a, data)
 	if err != nil {
 		return false
 	}
@@ -1979,11 +1974,7 @@ func (c *runCache) tryCacheResult(store cache.Cache, a *work.Action, testID cach
 var errBadTestInputs = errors.New("error parsing test inputs")
 var testlogMagic = []byte("# test log\n") // known to testing/internal/testdeps/deps.go
 
-// computeTestInputsID computes the "test inputs ID"
-// (see comment in tryCacheWithID above) for the
-// test log.
-func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error) {
-	testlog = bytes.TrimPrefix(testlog, testlogMagic)
+func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []byte) (cache.ActionID, error) {
 	h := cache.NewHash("testInputs")
 	// The runtime always looks at GODEBUG, without telling us in the testlog.
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
@@ -1991,7 +1982,10 @@ func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error)
 		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
 	}
 	pwd := a.Package.Dir
-	for _, line := range bytes.Split(testlog, []byte("\n")) {
+	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
+		if err := testInputCanceled(ctx); err != nil {
+			return cache.ActionID{}, err
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -2041,8 +2035,10 @@ func computeTestInputsID(a *work.Action, testlog []byte) (cache.ActionID, error)
 			fmt.Fprintf(h, "open %s %x\n", name, fh)
 		}
 	}
-	sum := h.Sum()
-	return sum, nil
+	if err := testInputCanceled(ctx); err != nil {
+		return cache.ActionID{}, err
+	}
+	return h.Sum(), nil
 }
 
 func hashGetenv(name string) cache.ActionID {
@@ -2135,7 +2131,7 @@ func coverProfileAndInputKey(testID, testInputsID, covMetaID cache.ActionID) cac
 	return cache.Subkey(key, "coverprofile")
 }
 
-func (c *runCache) saveOutput(a *work.Action) {
+func (c *runCache) saveOutput(ctx context.Context, a *work.Action) {
 	if c.id1 == (cache.ActionID{}) && c.id2 == (cache.ActionID{}) {
 		return
 	}
@@ -2152,7 +2148,7 @@ func (c *runCache) saveOutput(a *work.Action) {
 		}
 		return
 	}
-	testInputsID, err := computeTestInputsID(a, testlog)
+	testInputsID, err := computeTestInputsID(ctx, a, testlog)
 	if err != nil {
 		return
 	}

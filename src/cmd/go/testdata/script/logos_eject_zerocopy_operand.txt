@@ -33,9 +33,19 @@ go 1.27
 -- m/main.lgo --
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"example.com/zerocopyoperand/shared"
+)
 
 func main() {
+	raw := []byte("abc")
+	shared.View = raw
+	snapshot := shared.Snapshot()
+	raw[0] = 'X'
+	if snapshot != "abc" {
+		panic("an exported view aliased a mutable input")
+	}
 	s := "hello"
 	var b const []byte = const []byte(s)
 	t := string(b) + "!"
@@ -45,3 +55,10 @@ func main() {
 	d := string(b) // comment after a conversion
 	fmt.Println(t, u, n, c, d)
 }
+
+-- m/shared/bytes.lgo --
+package shared
+
+var View const []byte = []byte{'a', 'b', 'c'}
+
+func Snapshot() string { return string(View) }

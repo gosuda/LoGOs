@@ -6,6 +6,7 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"time"
@@ -21,8 +22,8 @@ func testResultLinkKey(linkID cache.ActionID) cache.ActionID {
 	return cache.Subkey(linkID, "test-result-link-v1")
 }
 
-func (c *runCache) tryLinkResult(store cache.Cache, a *work.Action, id string) bool {
-	if c.tryCacheWithID(store, a, id, &c.id1) {
+func (c *runCache) tryLinkResult(ctx context.Context, store cache.Cache, a *work.Action, id string) bool {
+	if c.tryCacheWithID(ctx, store, a, id, &c.id1) {
 		return true
 	}
 	if c.disableCache {
@@ -39,11 +40,11 @@ func (c *runCache) tryLinkResult(store cache.Cache, a *work.Action, id string) b
 	if cache.DebugTest {
 		fmt.Fprintf(os.Stderr, "testcache: %s: test ID %x links to content test ID %x\n", a.Package.ImportPath, c.id1, target)
 	}
-	return c.tryCacheResult(store, a, target)
+	return c.tryCacheResult(ctx, store, a, target)
 }
 
-func (c *runCache) tryContentResult(store cache.Cache, a *work.Action, id string) {
-	if !c.tryCacheWithID(store, a, id, &c.id2) {
+func (c *runCache) tryContentResult(ctx context.Context, store cache.Cache, a *work.Action, id string) {
+	if !c.tryCacheWithID(ctx, store, a, id, &c.id2) {
 		return
 	}
 	if c.id1 == (cache.ActionID{}) || c.id1 == c.id2 {

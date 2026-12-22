@@ -7,6 +7,7 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -186,88 +187,177 @@ func (p *Proxy) changeWorkspaceFolders(raw json.RawMessage) {
 	}
 }
 
-func (p *Proxy) forwardUnlessLogos(m *message, path string) {
-	if !isLogosPath(path) {
-		p.send(p.server, m)
+// untrackedDocument classifies a URI without admitting it to the workspace.
+// File aliases share a version; other schemes keep their own URI identity.
+func untrackedDocument(uri string) (goKey string, forward bool) {
+	if len(uri) >= 5 && strings.EqualFold(uri[:5], "file:") {
+		path, err := uriPath(uri)
+		if err != nil || isLogosPath(path) {
+			return "", false
+		}
+		if isGoPath(path) {
+			return path, true
+		}
+		return "", true
 	}
+	// Opaque URIs such as untitled:foo.lgo have no URL.Path.
+	name, _, _ := strings.Cut(uri, "?")
+	name, _, _ = strings.Cut(name, "#")
+	name, err := url.PathUnescape(name)
+	if err != nil || isLogosPath(name) {
+		return "", false
+	}
+	if isGoPath(name) {
+		return uri, true
+	}
+	return "", true
+}
+
+func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
+	if path != "" {
+		if !isLogosPath(path) {
+			p.send(p.server, m)
+		}
+		return
+	}
+	key, forward := untrackedDocument(uri)
+	if !forward {
+		return
+	}
+	if key != "" {
+		switch m.Method {
+		case "textDocument/didOpen":
+			p.untrackedGo[key] = version
+		case "textDocument/didChange":
+			if last, open := p.untrackedGo[key]; !open || version <= last {
+				return
+			}
+			p.untrackedGo[key] = version
+		case "textDocument/didClose":
+			delete(p.untrackedGo, key)
+		}
+	}
+	p.send(p.server, m)
 }
 
 func (p *Proxy) didOpen(m *message) {
 	var params didOpenParams
 	if err := json.Unmarshal(m.Params, &params); err != nil {
 		p.logf("didOpen: %v", err)
-		p.send(p.server, m)
 		return
 	}
 	item := params.TextDocument
 	path := p.docPath(item.URI)
+	delete(p.untrackedGo, path)
 	if path != "" {
 		if len(item.Text) > maxDocBytes {
 			p.logf("didOpen: ignoring oversized document %s", path)
+			if isGoPath(path) {
+				p.st.setDoc(item.URI, path, item.Version, nil)
+			}
 		} else {
 			p.st.setDoc(item.URI, path, item.Version, newText([]byte(item.Text)))
 		}
 	}
-	p.forwardUnlessLogos(m, path)
+	if isGoPath(path) {
+		p.releaseVirtual(path)
+	}
+	p.forwardDocument(m, path, item.URI, item.Version)
+}
+
+func (p *Proxy) releaseVirtual(path string) {
+	p.st.mu.Lock()
+	p.mu.Lock()
+	lw := p.tables.Load().byVirt[path]
+	if lw != nil {
+		delete(p.files, lw.src)
+		p.pruneLocked(p.st.unitNeed())
+	}
+	p.mu.Unlock()
+	p.st.mu.Unlock()
+	if lw != nil {
+		p.syncGopls()
+	}
 }
 
 func (p *Proxy) didChange(m *message) {
 	var params didChangeParams
 	if err := json.Unmarshal(m.Params, &params); err != nil {
 		p.logf("didChange: %v", err)
-		p.send(p.server, m)
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
+	// Adding a workspace folder does not supply the missing open text.
+	if _, outside := p.untrackedGo[path]; outside {
+		path = ""
+	}
 	if path != "" && !p.st.change(path, params.TextDocument.Version, params.ContentChanges) {
 		p.logf("didChange: ignoring change for %s version %d", path, params.TextDocument.Version)
 		return
 	}
-	p.forwardUnlessLogos(m, path)
+	p.forwardDocument(m, path, params.TextDocument.URI, params.TextDocument.Version)
 }
 
-func applyChanges(t *text, changes []contentChange) *text {
+func applyChanges(t *text, changes []contentChange) (*text, bool) {
 	for _, c := range changes {
 		if c.Range == nil {
-			t = newText([]byte(c.Text))
+			if len(c.Text) > maxDocBytes {
+				t = nil
+			} else {
+				t = newText([]byte(c.Text))
+			}
 			continue
 		}
-		start, end := t.offset(c.Range.Start), t.offset(c.Range.End)
-		if start > end {
+		r := c.Range
+		if r.Start.Line < 0 || r.Start.Character < 0 ||
+			r.End.Line < 0 || r.End.Character < 0 ||
+			r.Start.Line > r.End.Line ||
+			(r.Start.Line == r.End.Line && r.Start.Character > r.End.Character) {
+			return nil, false
+		}
+		if t == nil {
+			continue
+		}
+		start, startOK := t.checkedOffset(r.Start)
+		end, endOK := t.checkedOffset(r.End)
+		if !startOK || !endOK {
+			return nil, false
+		}
+		if len(t.data)-(end-start)+len(c.Text) > maxDocBytes {
+			t = nil
 			continue
 		}
 		t = t.replace(start, end, c.Text)
 	}
-	return t
+	return t, true
 }
 
 func (p *Proxy) didSave(ctx context.Context, m *message) {
 	var params docParams
 	if err := json.Unmarshal(m.Params, &params); err != nil {
 		p.logf("didSave: %v", err)
-		p.send(p.server, m)
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
 	if p.st.open(path) {
 		p.ensure(ctx)
 	}
-	p.forwardUnlessLogos(m, path)
+	p.forwardDocument(m, path, params.TextDocument.URI, 0)
 }
 
 func (p *Proxy) didClose(ctx context.Context, m *message) {
 	var params docParams
 	if err := json.Unmarshal(m.Params, &params); err != nil {
 		p.logf("didClose: %v", err)
-		p.send(p.server, m)
 		return
 	}
 	path := p.docPath(params.TextDocument.URI)
+	delete(p.untrackedGo, path)
 	unsaved := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
 	p.mu.Unlock()
-	p.forwardUnlessLogos(m, path)
+	p.forwardDocument(m, path, params.TextDocument.URI, 0)
 	if unsaved {
 		p.ensure(ctx)
 	}

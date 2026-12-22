@@ -48,7 +48,7 @@ func TestCacheLinkResult(t *testing.T) {
 	}
 	setLinkInput("initial")
 	log := []byte("# test log\ngetenv TEST_LINK_INPUT\n")
-	inputs, err := computeTestInputsID(a, log)
+	inputs, err := computeTestInputsID(t.Context(), a, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +59,7 @@ func TestCacheLinkResult(t *testing.T) {
 		}
 	}
 	var initial runCache
-	initial.tryContentResult(store, a, "binary")
+	initial.tryContentResult(t.Context(), store, a, "binary")
 	content := initial.id2
 	put(t, content, log)
 	result := testAndInputKey(content, inputs)
@@ -71,15 +71,15 @@ func TestCacheLinkResult(t *testing.T) {
 		t.Fatal(err)
 	}
 	var first runCache
-	if first.tryLinkResult(store, a, "link") {
+	if first.tryLinkResult(t.Context(), store, a, "link") {
 		t.Fatal("unpublished link hit")
 	}
-	first.tryContentResult(store, a, "binary")
+	first.tryContentResult(t.Context(), store, a, "binary")
 	if first.buf == nil || first.buf.String() != rendered {
 		t.Fatalf("content probe returned %q, want %q", first.buf, rendered)
 	}
 	var repeat runCache
-	if !repeat.tryLinkResult(store, a, "link") || repeat.buf.String() != rendered {
+	if !repeat.tryLinkResult(t.Context(), store, a, "link") || repeat.buf.String() != rendered {
 		t.Fatalf("link probe returned %q, want %q", repeat.buf, rendered)
 	}
 	if output, entry, err := cache.GetBytes(store, result); err != nil || entry != original || string(output) != raw {
@@ -91,7 +91,7 @@ func TestCacheLinkResult(t *testing.T) {
 	t.Run("changed input", func(t *testing.T) {
 		setLinkInput("changed")
 		defer setLinkInput("initial")
-		if new(runCache).tryLinkResult(store, a, "link") {
+		if new(runCache).tryLinkResult(t.Context(), store, a, "link") {
 			t.Fatal("reused result after environment changed")
 		}
 	})
@@ -99,45 +99,45 @@ func TestCacheLinkResult(t *testing.T) {
 		old := testCacheExpire
 		t.Cleanup(func() { testCacheExpire = old })
 		testCacheExpire = original.Time.Add(time.Nanosecond)
-		if new(runCache).tryLinkResult(store, a, "link") {
+		if new(runCache).tryLinkResult(t.Context(), store, a, "link") {
 			t.Fatal("link resurrected an expired result")
 		}
 		var expired runCache
-		expired.tryLinkResult(store, a, "expired")
-		expired.tryContentResult(store, a, "binary")
+		expired.tryLinkResult(t.Context(), store, a, "expired")
+		expired.tryContentResult(t.Context(), store, a, "binary")
 		if _, err := store.Get(testResultLinkKey(expired.id1)); err == nil {
 			t.Fatal("published an expired result")
 		}
 	})
 	t.Run("missing coverage metadata", func(t *testing.T) {
 		probe := runCache{covMeta: cache.ActionID{1}}
-		probe.tryLinkResult(store, a, "cover")
-		probe.tryContentResult(store, a, "binary")
+		probe.tryLinkResult(t.Context(), store, a, "cover")
+		probe.tryContentResult(t.Context(), store, a, "binary")
 		if _, err := store.Get(testResultLinkKey(probe.id1)); err == nil || probe.buf != nil {
 			t.Fatal("accepted a hit without matching coverage metadata")
 		}
 	})
 	t.Run("broken reference", func(t *testing.T) {
 		var probe runCache
-		probe.tryLinkResult(store, a, "other")
+		probe.tryLinkResult(t.Context(), store, a, "other")
 		key := testResultLinkKey(probe.id1)
 		missing := cache.ActionID{7}
 		for _, ref := range [][]byte{content[:len(content)-1], missing[:], first.id1[:]} {
 			put(t, key, ref)
-			if new(runCache).tryLinkResult(store, a, "other") {
+			if new(runCache).tryLinkResult(t.Context(), store, a, "other") {
 				t.Fatalf("accepted truncated, missing, or chained reference %x", ref)
 			}
 		}
-		probe.tryContentResult(store, a, "binary")
-		if !new(runCache).tryLinkResult(store, a, "other") {
+		probe.tryContentResult(t.Context(), store, a, "binary")
+		if !new(runCache).tryLinkResult(t.Context(), store, a, "other") {
 			t.Fatal("content fallback did not repair the broken reference")
 		}
 	})
 	t.Run("malformed output", func(t *testing.T) {
 		put(t, result, []byte(rendered))
 		var probe runCache
-		probe.tryLinkResult(store, a, "malformed")
-		probe.tryContentResult(store, a, "binary")
+		probe.tryLinkResult(t.Context(), store, a, "malformed")
+		probe.tryContentResult(t.Context(), store, a, "binary")
 		if _, err := store.Get(testResultLinkKey(probe.id1)); err == nil || probe.buf != nil {
 			t.Fatal("accepted rendered text as an original result")
 		}

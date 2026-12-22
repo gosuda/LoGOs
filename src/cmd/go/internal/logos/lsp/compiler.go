@@ -59,3 +59,23 @@ func parseDiagnostic(line []byte) (Diagnostic, bool) {
 	d.Raw = json.RawMessage(bytes.Clone(line))
 	return d, true
 }
+
+// remapRawFile returns raw with its top-level "file" set to file. Values are
+// kept as json.RawMessage, so unknown fields and numeric literals survive
+// byte-for-byte apart from insignificant whitespace; only "file" changes.
+func remapRawFile(raw json.RawMessage, file string) json.RawMessage {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return raw
+	}
+	quoted, err := json.Marshal(file)
+	if err != nil {
+		return raw
+	}
+	fields["file"] = quoted
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
+}

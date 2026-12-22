@@ -1,0 +1,83 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+env GOARCH=arm64
+mkdir before
+cd sdk
+cp go.mod logos.toml common.lgo exports_android.lgo exports_ios.lgo ../before
+
+# Compile the reported files after list has removed its staging directory.
+# The ordinary Go declarations in the checks exercise the lowered signatures.
+env GOOS=android
+logos list -compiled -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+stdout 'exports_android\.go"'
+! stdout '\.lgo|exports_ios'
+cp stdout $WORK/android.args
+go tool compile -o $WORK/android.o @$WORK/android.args ../check/android.go
+cd ..
+go tool compile -o $WORK/android.o @$WORK/android.args check/android.go
+cd sdk
+logos list -compiled -export -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+cmp stdout $WORK/android.args
+go tool compile -o $WORK/android.o @$WORK/android.args ../check/android.go
+
+# Use the same cache for a different target. No iOS SDK or external link is
+# required for a library. The filtered query exercises the go/packages path.
+env GOOS=ios
+go list -compiled -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+stdout 'exports_ios\.go"'
+! stdout '\.lgo|exports_android'
+cp stdout $WORK/ios.args
+go tool compile -o $WORK/ios.o @$WORK/ios.args ../check/ios.go
+go list -compiled -export -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+cmp stdout $WORK/ios.args
+go tool compile -o $WORK/ios.o @$WORK/ios.args ../check/ios.go
+go list -e -compiled -json=ImportPath,GoFiles,CompiledGoFiles,Error .
+stdout '"ImportPath": "example.com/sdk"'
+stdout '"exports_ios\.lgo"'
+stdout 'exports_ios\.go"'
+! stdout '"Error"|exports_android'
+
+# The package directory retains the original source names and contents.
+! exists common.go
+! exists exports_ios.go
+! exists exports_android.go
+cmp go.mod ../before/go.mod
+cmp logos.toml ../before/logos.toml
+cmp common.lgo ../before/common.lgo
+cmp exports_android.lgo ../before/exports_android.lgo
+cmp exports_ios.lgo ../before/exports_ios.lgo
+
+-- sdk/go.mod --
+module example.com/sdk
+
+go 1.27
+-- sdk/logos.toml --
+[build]
+cgo = "forbid"
+-- sdk/common.lgo --
+package sdk
+
+type Token struct{ Value string }
+-- sdk/exports_android.lgo --
+//go:build android && arm64
+
+package sdk
+
+func Platform(token *Token?) int { return 1 }
+-- sdk/exports_ios.lgo --
+//go:build ios && arm64
+
+package sdk
+
+func Platform(flags uint32) string { return "ios" }
+-- check/android.go --
+package sdk
+
+var _ func(*Token) int = Platform
+-- check/ios.go --
+package sdk
+
+var _ func(uint32) string = Platform
