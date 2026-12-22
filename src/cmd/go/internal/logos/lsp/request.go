@@ -39,6 +39,7 @@ func (p *Proxy) clientRequest(ctx context.Context, m *message) {
 func (p *Proxy) initialize(m *message) {
 	if params, err := decode(m.Params); err == nil {
 		p.rememberRoots(params)
+		p.plaintextHover = prefersPlaintextHover(params)
 		dropPositionEncodings(params)
 		if raw, err := encode(params); err == nil {
 			m.Params = raw
@@ -46,6 +47,23 @@ func (p *Proxy) initialize(m *message) {
 	}
 	p.addPending(m.ID, pending{method: m.Method})
 	p.send(p.server, m)
+}
+
+func prefersPlaintextHover(params any) bool {
+	root, _ := params.(map[string]any)
+	caps, _ := root["capabilities"].(map[string]any)
+	doc, _ := caps["textDocument"].(map[string]any)
+	hover, _ := doc["hover"].(map[string]any)
+	formats, _ := hover["contentFormat"].([]any)
+	for _, format := range formats {
+		switch format {
+		case "plaintext":
+			return true
+		case "markdown":
+			return false
+		}
+	}
+	return false
 }
 
 func dropPositionEncodings(params any) {
@@ -90,6 +108,20 @@ func (p *Proxy) target(path string) (*lowered, bool) {
 	return lw, lw != nil && lw.fresh
 }
 
+func (p *Proxy) localHintParams(m *message, params any) (json.RawMessage, error) {
+	obj, ok := params.(map[string]any)
+	if !ok || m.Method != "textDocument/hover" || p.opts.Hints == nil {
+		return m.Params, nil
+	}
+	const key = "logosPlaintextHover"
+	if _, supplied := obj[key]; !supplied && !p.plaintextHover {
+		return m.Params, nil
+	}
+	obj[key] = p.plaintextHover
+	defer delete(obj, key)
+	return encode(obj)
+}
+
 func (p *Proxy) request(ctx context.Context, m *message) {
 	params, err := decode(m.Params)
 	if err != nil {
@@ -113,6 +145,12 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 		return
 	}
 	tb := p.tables.Load()
+	localParams, err := p.localHintParams(m, params)
+	if err != nil {
+		p.fail(m.ID, codeRequestFailed, err.Error())
+		return
+	}
+	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: localParams}
 	out := &message{ID: m.ID, Method: m.Method, Params: m.Params}
 	if params != nil {
 		if out.Params, err = encode(tb.toLowered().rewrite(params, lw)); err != nil {
@@ -120,9 +158,11 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 			return
 		}
 	}
-	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: m.Params}
 	if m.Method == "textDocument/codeAction" {
 		pend.fixVersion, pend.fixHas = p.docVersion(path)
+	} else if _, compilerHints := p.opts.Compiler.(*toolchain); compilerHints && servesHints(m.Method) && p.opts.Hints != nil {
+		snapshot := p.hintsState(path)
+		pend.fixVersion, pend.fixHas = snapshot.gen, snapshot.hit
 	}
 	if !p.track(m.ID, pend) {
 		p.fail(m.ID, codeRequestFailed, "too many pending requests")
@@ -235,49 +275,86 @@ func (p *Proxy) serverDiagnostics(m *message) {
 		return
 	}
 	list, _ := root["diagnostics"].([]any)
-	items, _ := json.Marshal(root["diagnostics"])
 	version, hasVer := number(root["version"])
 	path := p.docPath(uri)
+	p.pub.Lock()
+	defer p.pub.Unlock()
+
 	p.st.mu.Lock()
-	_, openDoc := p.st.docs[path]
-	p.st.mu.Unlock()
-	live := openDoc || p.tables.Load().byVirt[path] != nil
 	p.mu.Lock()
-	if len(list) == 0 && !live {
+	tb := p.tables.Load()
+	lw := tb.byVirt[path]
+	if virtPath, err := uriPath(uri); err == nil && virtPath != "" {
+		lw = tb.byVirt[virtPath]
+		if lw != nil {
+			path = virtPath
+		}
+	}
+	doc := p.st.docs[path]
+	if doc == nil {
+		doc = p.st.oversized[path]
+	}
+	// Bind unversioned reports to the revision at receipt. Closed files
+	// have no local revision; their reports apply only while closed.
+	live := lw != nil || doc != nil
+	current := 0
+	if lw != nil {
+		vd := p.virt[path]
+		if vd == nil || vd.lw != lw {
+			p.mu.Unlock()
+			p.st.mu.Unlock()
+			return
+		}
+		current = vd.version
+		uri = lw.virtURI()
+	} else if doc != nil {
+		current = doc.version
+		uri = doc.uri
+	}
+	if live && hasVer && version != current {
+		p.mu.Unlock()
+		p.st.mu.Unlock()
+		return
+	}
+	if len(list) == 0 {
 		delete(p.srvDiags, uri)
 	} else {
-		p.srvDiags[uri] = serverDiags{version: version, hasVer: hasVer, raw: items}
+		items, _ := json.Marshal(list)
+		p.srvDiags[uri] = serverDiags{version: current, hasVer: live, raw: items}
 	}
 	over := len(p.srvDiags) > maxDiagURIs
 	p.mu.Unlock()
-	if over {
-		p.evictDiags(uri)
-	}
-	tb := p.tables.Load()
-	if lw := tb.lookup(tb.byVirt, uri); lw != nil {
+	p.st.mu.Unlock()
+	if lw != nil {
 		uri = lw.srcURI()
 	}
-	p.publish(uri)
+	p.publishLocked(uri)
+	if over {
+		p.evictDiags()
+	}
 }
 
-func (p *Proxy) evictDiags(except string) {
+func (p *Proxy) evictDiags() {
 	p.st.mu.Lock()
-	open := make(map[string]bool, len(p.st.docs))
-	for _, doc := range p.st.docs {
-		open[doc.uri] = true
-	}
-	p.st.mu.Unlock()
-	tb := p.tables.Load()
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	tb := p.tables.Load()
+	var cleared []string
 	for uri := range p.srvDiags {
-		if uri == except || open[uri] {
-			continue
+		if len(p.srvDiags) <= maxDiagURIs {
+			break
 		}
-		if path, err := uriPath(uri); err == nil && tb.byVirt[path] != nil {
+		path, _ := uriPath(uri)
+		if p.st.docs[path] != nil || p.st.oversized[path] != nil || tb.byVirt[path] != nil {
 			continue
 		}
 		delete(p.srvDiags, uri)
-		delete(p.sent, uri)
+		if _, sent := p.sent[uri]; sent {
+			cleared = append(cleared, uri)
+		}
+	}
+	p.mu.Unlock()
+	p.st.mu.Unlock()
+	for _, uri := range cleared {
+		p.publishLocked(uri)
 	}
 }

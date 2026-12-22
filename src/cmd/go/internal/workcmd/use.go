@@ -104,14 +104,17 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 	// (not necessarily the directory containing the workfile).
 	lookDir := func(dir string) {
 		absDir, dir := pathRel(workDir, dir)
+		dir = logosUseCanonical(workDir, absDir, dir)
+		keyDir := logosUseRoot(workDir, absDir, dir)
 
 		file := filepath.Join(absDir, "go.mod")
 		fi, err := fsys.Stat(file)
 		if err != nil {
-			if os.IsNotExist(err) {
-				keepDirs[absDir] = ""
-			} else {
+			switch {
+			case !os.IsNotExist(err):
 				sw.Error(err)
+			case !logosLiveMember(workDir, dir):
+				keepDirs[keyDir] = ""
 			}
 			return
 		}
@@ -121,10 +124,10 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 			return
 		}
 
-		if dup := keepDirs[absDir]; dup != "" && dup != dir {
+		if dup := keepDirs[keyDir]; dup != "" && dup != dir {
 			base.Errorf(`go: already added "%s" as "%s"`, dir, dup)
 		}
-		keepDirs[absDir] = dir
+		keepDirs[keyDir] = dir
 	}
 
 	for _, useDir := range args {
@@ -184,8 +187,11 @@ func workUse(ctx context.Context, s *modload.Loader, gowork string, wf *modfile.
 
 		// Remove entries for subdirectories that no longer exist.
 		// Because they don't exist, they will be skipped by Walk.
-		for absDir := range haveDirs {
-			if str.HasFilePathPrefix(absDir, absArg) {
+		_, canonicalArg := pathRel(workDir, useDir)
+		canonicalArg = logosUseCanonical(workDir, absArg, canonicalArg)
+		argRoot := logosUseRoot(workDir, absArg, canonicalArg)
+		for absDir, dirs := range haveDirs {
+			if str.HasFilePathPrefix(absDir, absArg) || str.HasFilePathPrefix(absDir, argRoot) && !logosLiveMember(workDir, dirs[0]) {
 				if _, ok := keepDirs[absDir]; !ok {
 					keepDirs[absDir] = "" // Mark for deletion.
 				}

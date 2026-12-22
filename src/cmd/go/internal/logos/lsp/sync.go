@@ -5,6 +5,7 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/url"
@@ -291,21 +292,69 @@ func (p *Proxy) didChange(m *message) {
 	if _, outside := p.untrackedGo[path]; outside {
 		path = ""
 	}
-	if path != "" && !p.st.change(path, params.TextDocument.Version, params.ContentChanges) {
-		p.logf("didChange: ignoring change for %s version %d", path, params.TextDocument.Version)
-		return
+	if path != "" {
+		next, bare, ok := p.st.changeText(path, params.TextDocument.Version, params.ContentChanges)
+		if !ok {
+			p.logf("didChange: ignoring change for %s version %d", path, params.TextDocument.Version)
+			return
+		}
+		if bare && next != nil && isGoPath(path) {
+			if raw, err := encode(didChangeParams{TextDocument: versionedID{URI: params.TextDocument.URI, Version: params.TextDocument.Version}, ContentChanges: []contentChange{{Text: string(next.data)}}}); err == nil {
+				p.send(p.server, &message{Method: m.Method, Params: raw})
+				return
+			}
+		}
 	}
 	p.forwardDocument(m, path, params.TextDocument.URI, params.TextDocument.Version)
 }
 
+func containsBareCR(data []byte) bool {
+	for len(data) > 0 {
+		i := bytes.IndexByte(data, '\r')
+		if i < 0 {
+			return false
+		}
+		if i+1 == len(data) || data[i+1] != '\n' {
+			return true
+		}
+		data = data[i+2:]
+	}
+	return false
+}
+
+func containsBareCRString(s string) bool {
+	for len(s) > 0 {
+		i := strings.IndexByte(s, '\r')
+		if i < 0 {
+			return false
+		}
+		if i+1 == len(s) || s[i+1] != '\n' {
+			return true
+		}
+		s = s[i+2:]
+	}
+	return false
+}
+
 func applyChanges(t *text, changes []contentChange) (*text, bool) {
+	next, ok, _ := applyChangesBareCR(t, changes)
+	return next, ok
+}
+
+func applyChangesBareCR(t *text, changes []contentChange) (*text, bool, bool) {
+	b := newBatch(t)
+	bare := false
+	hadRanged := false
+	docBare := false
+	docBareKnown := false
+	fullText := ""
+	hasFullText := false
 	for _, c := range changes {
 		if c.Range == nil {
-			if len(c.Text) > maxDocBytes {
-				t = nil
-			} else {
-				t = newText([]byte(c.Text))
-			}
+			b.setFull(c.Text)
+			fullText = c.Text
+			hasFullText = true
+			docBare, docBareKnown = false, false
 			continue
 		}
 		r := c.Range
@@ -313,23 +362,42 @@ func applyChanges(t *text, changes []contentChange) (*text, bool) {
 			r.End.Line < 0 || r.End.Character < 0 ||
 			r.Start.Line > r.End.Line ||
 			(r.Start.Line == r.End.Line && r.Start.Character > r.End.Character) {
-			return nil, false
+			return nil, false, false
 		}
-		if t == nil {
+		if !b.has {
 			continue
 		}
-		start, startOK := t.checkedOffset(r.Start)
-		end, endOK := t.checkedOffset(r.End)
+		start, startOK := b.checkedOffset(r.Start)
+		end, endOK := b.checkedOffset(r.End)
 		if !startOK || !endOK {
-			return nil, false
+			return nil, false, false
 		}
-		if len(t.data)-(end-start)+len(c.Text) > maxDocBytes {
-			t = nil
-			continue
+		hadRanged = true
+		if !docBareKnown {
+			if hasFullText {
+				docBare = containsBareCRString(fullText)
+			} else if t != nil {
+				docBare = containsBareCR(t.data)
+			}
+			docBareKnown = true
 		}
-		t = t.replace(start, end, c.Text)
+		if docBare {
+			bare = true
+		}
+		b.replaceRange(start, end, c.Text)
+		hasFullText = false
+		if containsBareCRString(c.Text) {
+			docBare, docBareKnown = true, true
+		}
 	}
-	return t, true
+	if !b.has || b.total > maxDocBytes {
+		return nil, true, bare
+	}
+	data := b.materialize()
+	if hadRanged && containsBareCR(data) {
+		bare = true
+	}
+	return newText(data), true, bare
 }
 
 func (p *Proxy) didSave(ctx context.Context, m *message) {
@@ -361,14 +429,14 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 	if unsaved {
 		p.ensure(ctx)
 	}
-	p.st.mu.Lock()
-	need := p.st.unitNeed()
-	p.st.mu.Unlock()
 	p.work.Lock()
 	defer p.work.Unlock()
+	p.st.mu.Lock()
 	p.mu.Lock()
-	p.pruneLocked(need)
+	p.rehomeLocked()
+	p.pruneLocked(p.st.unitNeed())
 	p.mu.Unlock()
+	p.st.mu.Unlock()
 	p.syncGopls()
 	p.publishAll()
 }

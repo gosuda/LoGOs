@@ -32,18 +32,20 @@ type unit struct {
 
 	diagVersions map[string]int
 
-	gen int
+	gen    int
+	lowGen int
 
 	hints   json.RawMessage
 	hintsOK bool
 }
 
 type store struct {
-	mu        sync.Mutex
-	docs      map[string]*document
-	oversized map[string]*document
-	units     map[string]*unit
-	flights   map[string]chan struct{}
+	mu               sync.Mutex
+	docs             map[string]*document
+	oversized        map[string]*document
+	units            map[string]*unit
+	flights          map[string]chan struct{}
+	lastPublishedGen int
 }
 
 func (s *store) init() {
@@ -82,6 +84,11 @@ func (s *store) putLocked(path string, doc *document) {
 }
 
 func (s *store) change(path string, version int, changes []contentChange) bool {
+	_, _, ok := s.changeText(path, version, changes)
+	return ok
+}
+
+func (s *store) changeText(path string, version int, changes []contentChange) (*text, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc := s.docs[path]
@@ -89,18 +96,18 @@ func (s *store) change(path string, version int, changes []contentChange) bool {
 		doc = s.oversized[path]
 	}
 	if doc == nil || version <= doc.version {
-		return false
+		return nil, false, false
 	}
-	next, ok := applyChanges(doc.text, changes)
+	next, ok, bare := applyChangesBareCR(doc.text, changes)
 	if !ok {
-		return false
+		return nil, false, false
 	}
 	if next == nil && !isGoPath(path) {
-		return false
+		return nil, false, false
 	}
 	doc.text, doc.version = next, version
 	s.putLocked(path, doc)
-	return true
+	return next, bare, true
 }
 
 func (s *store) forget(path string) bool {
@@ -111,11 +118,43 @@ func (s *store) forget(path string) bool {
 		s.mu.Unlock()
 		return false
 	}
-	delete(s.docs, path)
-	s.touchLocked(path)
-	s.dropUnitLocked(filepath.Dir(path))
+	text := doc.text
 	s.mu.Unlock()
-	return isLogosPath(path) && !diskEqual(path, doc.text.data)
+
+	saved := isLogosPath(path) && diskEqual(path, text.data)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if cur := s.docs[path]; cur != doc || cur.text != text {
+		if cur == nil {
+			return false
+		}
+		delete(s.docs, path)
+		s.touchLocked(path)
+		s.dropUnitLocked(filepath.Dir(path))
+		return isLogosPath(path)
+	}
+	delete(s.docs, path)
+	dir := filepath.Dir(path)
+	if saved {
+		for _, u := range s.units {
+			if u.dir == dir || u.dirs[dir] {
+				u.gen++
+				s.lastPublishedGen = max(s.lastPublishedGen, u.gen)
+				if u.dirty {
+					u.hints, u.hintsOK = nil, false
+					u.diags, u.diagVersions = nil, nil
+				} else {
+					delete(u.diagVersions, path)
+				}
+			}
+		}
+		s.dropUnitLocked(dir)
+		return false
+	}
+	s.touchLocked(path)
+	s.dropUnitLocked(dir)
+	return isLogosPath(path)
 }
 
 func diskEqual(path string, data []byte) bool {
@@ -132,7 +171,8 @@ func (s *store) touchLocked(path string) {
 		if u.dir == dir || u.dirs[dir] {
 			u.dirty = true
 			u.gen++
-			u.hintsOK = false
+			u.hints, u.hintsOK = nil, false
+			u.diags, u.diagVersions = nil, nil
 		}
 	}
 }
@@ -167,10 +207,35 @@ func (p *Proxy) currentFilePublisherLocked(path string) *unit {
 	if u == nil {
 		u = p.st.unitFor(path)
 	}
-	if u == nil || lw.gen != u.gen || u.dirty || u.retry || !u.paths[path] {
+	if u == nil || lw.gen != u.lowGen || u.dirty || u.retry || !u.paths[path] {
 		return nil
 	}
 	return u
+}
+
+func (p *Proxy) rehomeLocked() {
+	var dirs []string
+	for path, lw := range p.files {
+		if !lw.fresh || p.st.units[lw.publisher] != nil {
+			continue
+		}
+		if dirs == nil {
+			dirs = slices.Sorted(maps.Keys(p.st.units))
+		}
+		for _, dir := range dirs {
+			u := p.st.units[dir]
+			if u.dirty || u.retry || u.lowGen == 0 || !u.paths[path] {
+				continue
+			}
+			if doc := p.st.docs[path]; doc != nil && doc.publisher == lw.publisher {
+				doc.publisher = dir
+			}
+			next := *lw
+			next.publisher, next.gen = dir, u.lowGen
+			p.files[path] = &next
+			break
+		}
+	}
 }
 
 func (s *store) unitNeed() map[string]bool {
@@ -218,6 +283,9 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
+		u.lowGen = 0
+		u.hints, u.hintsOK = nil, false
+		u.diags, u.diagVersions = nil, nil
 		buffers := make(map[string][]byte, len(p.st.docs))
 		versions := make(map[string]int, len(p.st.docs))
 		for path, doc := range p.st.docs {
@@ -226,8 +294,8 @@ func (p *Proxy) ensure(ctx context.Context) {
 		}
 		p.st.mu.Unlock()
 
-		low, diags, err := p.compile(ctx, dir, buffers)
-		if p.apply(u, low, diags, versions) {
+		result, err := p.compile(ctx, dir, buffers)
+		if p.apply(u, result, versions) {
 			p.recordLowering(dir, err)
 			p.syncGopls()
 			p.publishAll()
@@ -261,20 +329,38 @@ func (p *Proxy) recordLowering(dir string, lerr error) {
 	}
 }
 
-func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, []Diagnostic, error) {
+type compileResult struct {
+	low     *Lowering
+	back    map[string]string
+	diags   []Diagnostic
+	hints   json.RawMessage
+	hintsOK bool
+}
+
+func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (compileResult, error) {
+	if tc, ok := p.opts.Compiler.(*toolchain); ok {
+		run, err := tc.load(ctx, dir, buffers)
+		if err != nil {
+			p.logf("lowering %s: %v", dir, err)
+			return compileResult{}, err
+		}
+		dir = filepath.Clean(dir)
+		return compileResult{low: run.lowering(buffers), back: run.back, diags: run.diags[dir], hints: run.hints[dir], hintsOK: true}, nil
+	}
 	low, err := p.opts.Compiler.Lower(ctx, dir, buffers)
 	if err != nil {
 		p.logf("lowering %s: %v", dir, err)
-		return nil, nil, err
+		return compileResult{}, err
 	}
 	diags, err := p.opts.Compiler.Diagnose(ctx, dir, buffers)
 	if err != nil {
 		p.logf("diagnosing %s: %v", dir, err)
 	}
-	return low, diags, nil
+	return compileResult{low: low, diags: diags}, nil
 }
 
-func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[string]int) bool {
+func (p *Proxy) apply(u *unit, result compileResult, versions map[string]int) bool {
+	low := result.low
 	fresh := make(map[string]*lowered)
 	if low != nil {
 		for _, f := range low.Files {
@@ -291,6 +377,9 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 			fresh[f.Path] = &lowered{src: f.Path, virt: virt, pm: pm}
 		}
 	}
+	if len(result.hints) != 0 {
+		result.hints = includeCopiedTryOperands(result.hints, u.dir, result.back, fresh)
+	}
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
 	if p.st.units[u.dir] != u || u.dirty {
@@ -304,10 +393,12 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	for _, d := range low.Dirs {
 		u.dirs[d] = true
 	}
-	u.diags = diags
+	u.diags = result.diags
 	u.diagVersions = versions
-	u.hintsOK = false
-	u.gen++
+	u.hints, u.hintsOK = result.hints, result.hintsOK
+	p.st.lastPublishedGen = max(p.st.lastPublishedGen, u.gen) + 1
+	u.gen = p.st.lastPublishedGen
+	u.lowGen = u.gen
 	previous := u.paths
 	u.paths = make(map[string]bool, len(low.Files)+len(low.Missing))
 	p.mu.Lock()

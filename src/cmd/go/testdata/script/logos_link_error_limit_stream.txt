@@ -1,0 +1,158 @@
+# The linker stops after printing the 21st error. Its final rule-less
+# diagnostic must travel on the same stream as the ordinary denials.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOWORK=off
+go build -o $WORK/check$GOEXE check.go
+cd main
+exec $WORK/check$GOEXE generate
+
+# Twenty independent sinks must not trigger the limit.
+! logos build -json --json-diagnostics -o $WORK/below$GOEXE ./below
+cp stdout events
+cp stderr stream
+exec $WORK/check$GOEXE below
+
+# One more sink triggers the extra record, not a build-output line.
+! logos build -json --json-diagnostics -o $WORK/limit$GOEXE ./limit
+cp stdout events
+cp stderr stream
+exec $WORK/check$GOEXE limit
+
+-- check.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// Give each reflect.TypeOf call its own provider package so even
+// package-level deduplication cannot collapse two independent sinks.
+func generate() {
+	var imports, calls strings.Builder
+	for i := 1; i <= 21; i++ {
+		pkg := fmt.Sprintf("look%02d", i)
+		writeSource("../linkprovider/"+pkg, "package "+pkg+`
+
+import "reflect"
+
+var Type reflect.Type
+
+//go:noinline
+func Both(x any) {
+	Type = reflect.TypeOf(x)
+}
+`)
+		fmt.Fprintf(&imports, "import %q\n", "example.com/linkprovider/"+pkg)
+		fmt.Fprintf(&calls, "\t%s.Both(17)\n", pkg)
+		if i == 20 {
+			writeSource("below", "package main\n"+imports.String()+"func main() {\n"+calls.String()+"}\n")
+		}
+	}
+	writeSource("limit", "package main\n"+imports.String()+"func main() {\n"+calls.String()+"}\n")
+}
+
+func writeSource(dir, source string) {
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/main.go", []byte(source), 0644); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func lines(name string) [][]byte {
+	data, err := os.ReadFile(name)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return bytes.Split(bytes.TrimSuffix(data, []byte("\n")), []byte("\n"))
+}
+
+func main() {
+	mode := os.Args[1]
+	want := 20
+	switch mode {
+	case "generate":
+		generate()
+		return
+	case "below":
+	case "limit":
+		want = 22
+	default:
+		log.Fatalf("unknown mode %q", mode)
+	}
+
+	stream := lines("stream")
+	if len(stream) != want {
+		log.Fatalf("got %d stderr lines, want %d: %s", len(stream), want, stream)
+	}
+	provider := regexp.MustCompile(`example\.com/linkprovider/look(0[1-9]|1[0-9]|20|21)\b`)
+	seen := make(map[string]bool)
+	for i, line := range stream {
+		var record struct {
+			SchemaVersion string `json:"schema_version"`
+			Rule          string `json:"rule_id"`
+			Severity      string `json:"severity"`
+			Message       string `json:"message"`
+		}
+		if err := json.Unmarshal(line, &record); err != nil {
+			log.Fatalf("stderr line %d: %v: %s", i+1, err, line)
+		}
+		if record.SchemaVersion != "1.0" || record.Severity != "deny" {
+			log.Fatalf("unexpected diagnostic: %s", line)
+		}
+		if i == 21 {
+			if record.Rule != "" || record.Message != "too many errors" {
+				log.Fatalf("expected rule-less error limit diagnostic: %s", line)
+			}
+			continue
+		}
+		pkg := provider.FindString(record.Message)
+		if record.Rule != "capabilities::unauthorized_reflect" || !strings.Contains(record.Message, "reaches 'reflect.TypeOf'") ||
+			pkg == "" || seen[pkg] || (mode == "below" && strings.HasSuffix(pkg, "21")) {
+			log.Fatalf("unexpected or repeated reflection denial: %s", line)
+		}
+		seen[pkg] = true
+	}
+
+	events := lines("events")
+	for i, line := range events {
+		var event struct {
+			Action, ImportPath, Output string
+		}
+		if err := json.Unmarshal(line, &event); err != nil || event.Action == "" {
+			log.Fatalf("invalid stdout event: %v: %s", err, line)
+		}
+		for _, marker := range []string{"schema_version", "capabilities::unauthorized_reflect", "too many errors"} {
+			if bytes.Contains(line, []byte(marker)) || strings.Contains(event.Output, marker) {
+				log.Fatalf("diagnostic in stdout event: %s", line)
+			}
+		}
+		if i == len(events)-1 && (event.Action != "build-fail" || event.ImportPath != "example.com/linkblame/"+mode) {
+			log.Fatalf("expected terminal build-fail for %s: %s", mode, line)
+		}
+	}
+}
+
+-- linkprovider/go.mod --
+module example.com/linkprovider
+
+go 1.27
+-- main/go.mod --
+module example.com/linkblame
+
+go 1.27
+
+require example.com/linkprovider v0.0.0
+
+replace example.com/linkprovider => ../linkprovider
+-- main/logos.toml --
+[capabilities]
+transitive_reflect = "deny"

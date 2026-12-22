@@ -108,7 +108,7 @@ func TestImporterDefinitionAfterDependencyEdit(t *testing.T) {
 	if impUnit.dirty {
 		t.Fatal("the importer unit is dirty, so apply would discard the older recording before the publish check")
 	}
-	if !p.apply(impUnit, oldLow, nil, nil) {
+	if !p.apply(impUnit, compileResult{low: oldLow}, nil) {
 		t.Fatal("the older importer recording was refused")
 	}
 	wantDefinition(helloLowV2, helloV2, "after the older importer recording")

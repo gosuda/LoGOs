@@ -200,7 +200,7 @@ func findPkgs(profiles []*cover.Profile) (map[string]*Pkg, error) {
 	// Note: usually run as "go tool cover" in which case $GOROOT is set,
 	// in which case runtime.GOROOT() does exactly what we want.
 	goTool := filepath.Join(runtime.GOROOT(), "bin/go")
-	cmd := exec.Command(goTool, append([]string{"list", "-e", "-json"}, list...)...)
+	cmd := exec.Command(goTool, append(append([]string{"list", "-e", "-json"}, overlayListArgs()...), list...)...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	stdout, err := cmd.Output()
@@ -226,12 +226,12 @@ func findPkgs(profiles []*cover.Profile) (map[string]*Pkg, error) {
 func findFile(pkgs map[string]*Pkg, file string) (string, error) {
 	if strings.HasPrefix(file, ".") || filepath.IsAbs(file) {
 		// Relative or absolute path.
-		return file, nil
+		return overlayActual(file)
 	}
 	pkg := pkgs[path.Dir(file)]
 	if pkg != nil {
 		if pkg.Dir != "" {
-			return filepath.Join(pkg.Dir, path.Base(file)), nil
+			return overlayActual(filepath.Join(pkg.Dir, path.Base(file)))
 		}
 		if pkg.Error != nil {
 			return "", errors.New(pkg.Error.Err)

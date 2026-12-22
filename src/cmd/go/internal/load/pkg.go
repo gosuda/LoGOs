@@ -2259,6 +2259,7 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 		if err != nil {
 			return nil, nil, err
 		}
+		match = logosFilterEjectScratch(match)
 
 		// Filter list of matches down to the ones that will still exist when
 		// the directory is packaged up as a module. (If p.Dir is in the module cache,
@@ -2334,6 +2335,12 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 				err := fsys.WalkDir(file, func(path string, d fs.DirEntry, err error) error {
 					if err != nil {
 						return err
+					}
+					if logosEjectScratchPath(path) {
+						if d.IsDir() {
+							return fs.SkipDir
+						}
+						return nil
 					}
 					rel := filepath.ToSlash(str.TrimFilePathPrefix(path, pkgdir))
 					name := d.Name()
@@ -3030,7 +3037,7 @@ func PackagesAndErrors(ld *modload.Loader, ctx context.Context, opts PackageOpts
 			if fi, err := fsys.Stat(p); err == nil && !fi.IsDir() {
 				pkgs := []*Package{GoFilesPackage(ld, ctx, opts, patterns)}
 				setPGOProfilePath(pkgs)
-				checkLogosLoaded(ctx, ld, PackageList(pkgs))
+				checkLogosLoaded(ctx, ld, pkgs)
 				return pkgs
 			}
 		}
@@ -3117,7 +3124,7 @@ func PackagesAndErrors(ld *modload.Loader, ctx context.Context, opts PackageOpts
 
 	setPGOProfilePath(pkgs)
 
-	checkLogosLoaded(ctx, ld, PackageList(pkgs))
+	checkLogosLoaded(ctx, ld, pkgs)
 
 	return pkgs
 }
