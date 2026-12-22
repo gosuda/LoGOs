@@ -6,6 +6,7 @@ package rt
 
 import (
 	"context"
+	"errors"
 	"runtime"
 	"slices"
 	"testing"
@@ -94,4 +95,29 @@ func TestGroupStageGoexitSiblings(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestGroupStageGoexitDeferredPanic(t *testing.T) {
+	eachEntry[int, LeaveResultOpen[int]](t, func(t *testing.T, run entryFunc[int]) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		seq := run(ctx, 1, 1, func(context.Context, int) (int, bool, error) {
+			defer func() { panic("cleanup failed") }()
+			runtime.Goexit()
+			return 0, false, nil
+		})
+		out := startStage(seq, nil)
+		synctest.Wait()
+		select {
+		case d := <-out:
+			pe, ok := errors.AsType[*PanicError](d.err)
+			if d.pan != nil || len(d.rs) != 0 || !ok || pe.Value != "cleanup failed" {
+				t.Fatalf("result = %+v, want no panic, no results, and a *PanicError %q", d, "cleanup failed")
+			}
+		default:
+			cancel()
+			finished(t, out)
+			t.Fatal("stage stalled after deferred panic during Goexit until external cancellation")
+		}
+	})
 }

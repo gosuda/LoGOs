@@ -85,11 +85,12 @@ func GroupChanUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int
 }
 
 type groupItem[R any] struct {
-	idx     int
-	keep    bool
-	unowned bool
-	r       R
-	err     error
+	idx       int
+	keep      bool
+	unowned   bool
+	published bool
+	r         R
+	err       error
 }
 
 type groupJob[S any] struct {
@@ -275,6 +276,12 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 			return nil
 		}
 		it := s.call(ctx, j)
+		if it.published {
+			if s.completion {
+				return it.err
+			}
+			continue
+		}
 		if it.err != nil && s.completion {
 			return it.err
 		}
@@ -285,23 +292,29 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
 	returned := false
+	closePanicked := false
+	defer func() {
+		if !returned && !closePanicked {
+			if it.err == nil {
+				it.err = errors.New("logos: group stage callback called runtime.Goexit")
+			}
+			it.published = true
+			if s.completion {
+				s.g.fail(it.err)
+			} else {
+				s.finish(it)
+			}
+		}
+	}()
 	defer func() {
 		switch p := recover().(type) {
 		case nil:
-			if !returned {
-				// Goexit bypasses work, so publish the failure before losing this worker.
-				it.err = errors.New("logos: group stage callback called runtime.Goexit")
-				if s.completion {
-					s.g.fail(it.err)
-				} else {
-					s.finish(it)
-				}
-			}
 		case stageClosePanic:
 			s.mu.Lock()
 			s.closePanic = p.value
 			s.mu.Unlock()
 			it.unowned = true
+			closePanicked = true
 			s.cancel()
 		default:
 			it.err = &PanicError{Value: p, Stack: stackTrace()}
