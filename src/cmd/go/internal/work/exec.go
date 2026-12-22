@@ -1357,6 +1357,7 @@ type vetConfig struct {
 	GoFiles      []string // absolute paths to package source files
 	NonGoFiles   []string // absolute paths to package non-Go files
 	IgnoredFiles []string // absolute paths to ignored source files
+	overlayFiles []string
 
 	Module      *analysis.Module  // module information, if any
 	ImportMap   map[string]string // map import path in source code to package path
@@ -1412,17 +1413,29 @@ func buildVetConfig(a *Action, srcfiles []string, vetDeps []*Action) {
 	// so that vet's error messages will use absolute paths,
 	// so that we can reformat them relative to the directory
 	// in which the go command is invoked.
+	goAbs := mkAbsFiles(a.Package.Dir, gofiles)
+	nonGoAbs := mkAbsFiles(a.Package.Dir, nongofiles)
 	vcfg := &vetConfig{
 		ID:           a.Package.ImportPath,
 		Compiler:     cfg.BuildToolchainName,
 		Dir:          a.Package.Dir,
-		GoFiles:      actualFiles(mkAbsFiles(a.Package.Dir, gofiles)),
-		NonGoFiles:   actualFiles(mkAbsFiles(a.Package.Dir, nongofiles)),
+		GoFiles:      actualFiles(goAbs),
+		NonGoFiles:   actualFiles(nonGoAbs),
 		IgnoredFiles: mkAbsFiles(a.Package.Dir, ignored),
 		ImportPath:   a.Package.ImportPath,
 		ImportMap:    make(map[string]string),
 		PackageFile:  make(map[string]string),
 		Standard:     make(map[string]bool),
+	}
+	for i, logical := range goAbs {
+		if vcfg.GoFiles[i] != logical {
+			vcfg.overlayFiles = append(vcfg.overlayFiles, vcfg.GoFiles[i])
+		}
+	}
+	for i, logical := range nonGoAbs {
+		if vcfg.NonGoFiles[i] != logical {
+			vcfg.overlayFiles = append(vcfg.overlayFiles, vcfg.NonGoFiles[i])
+		}
 	}
 	vcfg.GoVersion = "go" + gover.Local()
 	if a.Package.Module != nil {
@@ -1576,17 +1589,23 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	fmt.Fprintf(h, "vetflags %q\n", vetFlags)
 
 	fmt.Fprintf(h, "pkg %q\n", a.Deps[0].actionID)
+	for _, path := range vcfg.overlayFiles {
+		fmt.Fprintf(h, "overlay %q\n", path)
+	}
+	ignoredUnreadable := false
 	if len(vcfg.IgnoredFiles) != 0 {
 		// Snapshot logical paths but key both names: vet sees the backing files.
 		a.inputSnapshot = &inputSnapshot{files: make([]inputFile, len(vcfg.IgnoredFiles))}
 		defer func() { a.inputSnapshot = nil }()
 		for i, path := range vcfg.IgnoredFiles {
 			actual := fsys.Actual(path)
+			vcfg.IgnoredFiles[i] = actual
 			sum, err := cache.ReadFileHash(actual)
 			if err != nil {
-				return fmt.Errorf("hashing ignored vet input %s: %w", path, err)
+				ignoredUnreadable = true
+				a.inputSnapshot.files[i] = inputFile{path: path}
+				continue
 			}
-			vcfg.IgnoredFiles[i] = actual
 			a.inputSnapshot.files[i] = inputFile{path: path, hash: buildid.HashToString(sum)}
 			fmt.Fprintf(h, "ignored %q %q %x\n", path, actual, sum)
 		}
@@ -1602,11 +1621,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
 		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
 	)
-	cacheDiagnostics := a.inputSnapshot != nil && !a.needFix && !vcfg.VetxOnly &&
+	cacheDiagnostics := a.inputSnapshot != nil && !ignoredUnreadable && !cfg.BuildN && !a.needFix && !vcfg.VetxOnly &&
 		VetTool == base.Tool("vet") && len(cfg.BuildToolexec) == 0
 
 	// Check the cache; -a forces a rebuild.
-	if !cfg.BuildA {
+	if !cfg.BuildA && !ignoredUnreadable {
 		c := cache.Default()
 
 		// There may be multiple artifacts in the cache.
@@ -1706,7 +1725,9 @@ cachemiss:
 	if f, err := os.Open(vcfg.VetxOutput); err == nil {
 		defer f.Close() // ignore error
 		a.built = vcfg.VetxOutput
-		cache.Default().Put(id, f) // ignore error
+		if !ignoredUnreadable {
+			cache.Default().Put(id, f) // ignore error
+		}
 	}
 
 	// Save fix archive (if any).
@@ -1714,7 +1735,9 @@ cachemiss:
 		if f, err := os.Open(vcfg.FixArchive); err == nil {
 			defer f.Close() // ignore error
 			a.FixArchive = vcfg.FixArchive
-			cache.Default().Put(fixArchiveKey, f) // ignore error
+			if !ignoredUnreadable {
+				cache.Default().Put(fixArchiveKey, f) // ignore error
+			}
 		}
 	}
 
@@ -1724,8 +1747,10 @@ cachemiss:
 		if err := VetHandleStdout(f); err != nil {
 			return err
 		}
-		f.Seek(0, io.SeekStart)           // ignore error
-		cache.Default().Put(stdoutKey, f) // ignore error
+		f.Seek(0, io.SeekStart) // ignore error
+		if !ignoredUnreadable {
+			cache.Default().Put(stdoutKey, f) // ignore error
+		}
 	}
 
 	return nil

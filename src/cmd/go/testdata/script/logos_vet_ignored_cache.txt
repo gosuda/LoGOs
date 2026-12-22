@@ -18,6 +18,8 @@ cmp stderr want
 ! go vet -x -directive .
 ! stderr 'vet\.cfg'
 stderr 'ignored\.go:3:1: //go:debug directive only valid in package main or test'
+go vet -a -n -directive .
+stderr 'vet\.cfg'
 cp good ignored.go
 env GOCACHE=$WORK/cold
 go vet -directive .
@@ -61,6 +63,28 @@ stderr 'vet\.cfg'
 go vet -x -toolexec=$WORK/wrap$GOEXE -directive .
 ! stderr 'vet\.cfg'
 
+# Renaming only the overlay backing file for an active file changes vet.
+env GOCACHE=$WORK/warm
+cp helperbad helper_test.go
+cp good ignored.go
+! go test -vet=tests -overlay=overlaytest.json .
+stderr 'Testhelper has malformed name'
+go test -vet=tests -overlay=overlayhelper.json .
+! stderr 'Testhelper'
+rm helper_test.go
+
+# A missing overlay backing file for an excluded file does not block vet.
+[GOOS:windows] skip 'windows suffix file is included on windows'
+go vet -x -printf -overlay=missing.json .
+stderr 'vet\.cfg'
+go vet -x -printf -overlay=missing.json .
+stderr 'vet\.cfg'
+env EDIT=$PWD/ignored.go
+! go vet -overlay=missing.json -toolexec=$WORK/wrap$GOEXE -printf .
+stderr 'input changed during build: .*ignored\.go'
+env EDIT=
+cp good ignored.go
+
 -- go.mod --
 module example.com/ignored
 
@@ -82,6 +106,30 @@ package p
 //go:build ignore
 
 package p
+-- helperbad --
+package p
+
+import "testing"
+
+func Testhelper(t *testing.T) {}
+-- overlaytest.json --
+{"Replace":{"helper_test.go":"overlay/helper_test.go"}}
+-- overlay/helper_test.go --
+package p
+
+import "testing"
+
+func Testhelper(t *testing.T) {}
+-- overlay/helper.go --
+package p
+
+import "testing"
+
+func Testhelper(t *testing.T) {}
+-- overlayhelper.json --
+{"Replace":{"helper_test.go":"overlay/helper.go"}}
+-- missing.json --
+{"Replace":{"optional_windows.go":"overlay/missing_windows.go"}}
 -- wrap/main.go --
 package main
 
