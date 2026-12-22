@@ -46,7 +46,7 @@ func checkLogosConfig(ld *modload.Loader, p *Package) {
 		if p.Error != nil {
 			_, isNoGo = errors.AsType[*NoGoError](p.Error.Err)
 		}
-		if m.ClaimError() && (p.Error == nil || isNoGo) {
+		if (p.Error == nil || isNoGo) && m.ClaimError() {
 			p.Error = &PackageError{Err: m.Err}
 			p.Incomplete = true
 		}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"cmd/internal/logos/ejectpath"
@@ -17,7 +18,7 @@ import (
 
 func (p *ctEjectPrinter) rejectImport(pos syntax.Pos, path string) {
 	if p.visibilityErr == nil {
-		p.visibilityErr = &CtEjectRefusal{pos, fmt.Sprintf("[portability::eject_import_visibility] comptime instance %s (%s) cannot import package %s from %s", p.origin.FullName(), p.own, path, p.importPath)}
+		p.visibilityErr = &CtEjectRefusal{pos, fmt.Sprintf("[portability::eject_import_visibility] comptime instance %s (%s) cannot import package %s from %s", p.origin.FullName(), p.own, path, ctEjectVisibleFrom(p.importPath))}
 	}
 }
 
@@ -68,9 +69,21 @@ func (p *ctEjectPrinter) importAllowed(pkg *types2.Package) bool {
 	return ctImportAllowed(p.consumer, p.importPath, pkg)
 }
 
-func ctImportAllowed(consumer *types2.Package, from string, pkg *types2.Package) bool {
-	return ejectpath.Remap(consumer.Path()) != ejectpath.Remap(pkg.Path()) &&
-		ejectpath.ImportVisible(from, pkg.Path())
+func ctImportAllowed(consumer *types2.Package, identity string, pkg *types2.Package) bool {
+	if ejectpath.Remap(consumer.Path()) == ejectpath.Remap(pkg.Path()) {
+		return false
+	}
+	from := ctEjectVisibleFrom(identity)
+	return ejectpath.ImportVisible(from, pkg.Path()) ||
+		!base.LogosEjectVerify && from != identity && ejectpath.ImportVisible(identity, pkg.Path())
+}
+
+// Helpers printed in another package use that package's own visibility.
+func ctEjectVisibleFrom(identity string) string {
+	if identity == base.LogosEjectImportPath && base.LogosEjectVisibleFrom != "" {
+		return base.LogosEjectVisibleFrom
+	}
+	return identity
 }
 
 func (p *ctEjectPrinter) directReference(pkg *types2.Package, exported bool) bool {

@@ -6,8 +6,10 @@ package logos
 
 import (
 	"errors"
+	"internal/testenv"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -102,141 +104,115 @@ func TestPlatformSpanEnclosesOperand(t *testing.T) {
 	}
 }
 
-// platformCommaOkSource assigns one map lookup to two destinations. The
-// lookup stays a two-result form: wrapping it in the single-result
-// MustNonNil call would not compile. A single-destination store of a
-// platform field still checks.
 const platformCommaOkSource = `package main
+
+import (
+	"fmt"
+	"strings"
+)
 
 type Holder struct {
 	q *int
 	m map[int]*int
 }
 
-type node struct {
-	next *node
-}
+type node struct{ next *node }
 
-func mk[T any]() *T {
-	return new(T)
-}
-
+func mk[T any]() *T { return new(T) }
 func useN(p *node) {}
 
-func f() {
+var calls int
+
+func key(k int) int {
+	calls++
+	return k
+}
+
+func lookup(k int) {
 	p := mk[Holder]()
-	p.m = map[int]*int{}
+	n := 42
+	p.m = map[int]*int{1: &n}
 	v := new(int)
+	before := v
 	var ok bool
-	v, ok = p.m[0]
-	_ = v
-	_ = ok
-	w := new(int)
-	w = p.q
-	_ = w
+	defer func() {
+		if r := recover(); r != nil {
+			if v != before || ok {
+				panic("store before check")
+			}
+			panic(r)
+		}
+	}()
+	defer func() {
+		v, ok = p.m[key(recover().(int))]
+		fmt.Println(*v, ok, calls)
+	}()
+	panic(k)
+}
+
+func expectGuard(run func()) {
+	defer func() {
+		r := recover()
+		if !strings.Contains(fmt.Sprint(r), "logos: nil from Go value stored into non-nil") {
+			panic(fmt.Sprintf("missing nil guard: %v", r))
+		}
+	}()
+	run()
+}
+
+func main() {
+	lookup(1)
+	expectGuard(func() { lookup(2) })
+	fmt.Println("lookups", calls)
+	expectGuard(func() {
+		p := mk[Holder]()
+		w := new(int)
+		w = p.q
+		fmt.Println(w)
+	})
 	g := mk[node]()
-	useN(g.next)
-	useN(mk[node]().next)
+	expectGuard(func() { useN(g.next) })
+	expectGuard(func() { useN(mk[node]().next) })
+	fmt.Println("guarded")
 }
 `
 
-// TestPlatformCommaOkKeepsTwoResults lowers a comma-ok assignment of a
-// platform map element and asserts the lookup is left intact while the
-// single-destination field store still checks.
 func TestPlatformCommaOkKeepsTwoResults(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "platform_commaok.lgo")
-	if err := os.WriteFile(path, []byte(platformCommaOkSource), 0666); err != nil {
-		t.Fatal(err)
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveExec(t)
+	logosTool := wasmLogos(t)
+	dir := t.TempDir()
+	for name, contents := range map[string]string{
+		"go.mod":   "module example.com/platform\n\ngo 1.27\n",
+		"main.lgo": platformCommaOkSource,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var perrs []error
-	f, err := syntax.ParseFile(path, func(err error) { perrs = append(perrs, err) }, nil, syntax.CheckBranches|syntax.LogosMode)
-	if err != nil {
-		t.Fatal(errors.Join(append(perrs, err)...))
+	run := func(t *testing.T, dir, tool string, args ...string) string {
+		t.Helper()
+		cmd := testenv.Command(t, tool, args...)
+		cmd.Dir = dir
+		cmd.Env = append(archDiffEnv(cmd, runtime.GOOS, runtime.GOARCH), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOWORK=off")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s %v: %v\n%s", tool, args, err, out)
+		}
+		return string(out)
 	}
-	info := &types2.Info{
-		Defs:       make(map[*syntax.Name]types2.Object),
-		Uses:       make(map[*syntax.Name]types2.Object),
-		Types:      make(map[syntax.Expr]types2.TypeAndValue),
-		Selections: make(map[*syntax.SelectorExpr]*types2.Selection),
-		Scopes:     make(map[syntax.Node]*types2.Scope),
-	}
-	var cerrs []error
-	conf := types2.Config{
-		Error: func(err error) {
-			if types2.LogosWarnOnly(err) {
-				return
+	for _, mode := range []string{"native", "ejected"} {
+		t.Run(mode, func(t *testing.T) {
+			work, tool := dir, logosTool
+			if mode == "ejected" {
+				work = filepath.Join(t.TempDir(), "out")
+				run(t, dir, logosTool, "eject", "-o", work)
+				tool = testenv.GoToolPath(t)
 			}
-			cerrs = append(cerrs, err)
-		},
-		Logos: true,
-	}
-	data := []byte(platformCommaOkSource)
-	files := []*syntax.File{f}
-	src := map[*syntax.File][]byte{f: data}
-	pkg, _ := conf.Check("main", files, info)
-	if err := errors.Join(cerrs...); err != nil {
-		t.Fatalf("type check: %v", err)
-	}
-	_, edits := Lower(pkg, info, files, src)
-	out, err := ApplyEdits(data, f.Pos().FileBase(), edits[f])
-	if err != nil {
-		t.Fatalf("ApplyEdits: %v", err)
-	}
-	reparseLowered(t, "platform_commaok.lgo", out)
-	// A reparse alone cannot show the comma-ok assignment stayed
-	// two-valued, so inspect the native tree as well: a multi-destination
-	// assignment keeps its bare lookup, while the single-destination store
-	// of the other field is a MustNonNil call.
-	isMustNonNil := func(e syntax.Expr) bool {
-		call, ok := syntax.Unparen(e).(*syntax.CallExpr)
-		if !ok {
-			return false
-		}
-		sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
-		return ok && sel.Sel.Value == "MustNonNil"
-	}
-	sawCommaOk := false
-	sawWrappedSingle := false
-	syntax.Inspect(f, func(n syntax.Node) bool {
-		as, ok := n.(*syntax.AssignStmt)
-		if !ok {
-			return true
-		}
-		if lhs, ok := as.Lhs.(*syntax.ListExpr); ok && len(lhs.ElemList) == 2 {
-			// Only the exact lookup shape counts: generated code
-			// holds other two-destination assignments, and a later
-			// two-destination assignment over plain names must not
-			// satisfy this check if the lookup is dropped.
-			a, aok := lhs.ElemList[0].(*syntax.Name)
-			b, bok := lhs.ElemList[1].(*syntax.Name)
-			if aok && bok && a.Value == "v" && b.Value == "ok" {
-				if _, isIdx := syntax.Unparen(as.Rhs).(*syntax.IndexExpr); isIdx {
-					sawCommaOk = true
-				} else {
-					t.Errorf("native tree lost the v, ok = p.m[0] shape")
-				}
+			const want = "42 true 1\nlookups 2\nguarded\n"
+			if got := run(t, work, tool, "run", "-p=1", "-buildvcs=false", "."); got != want {
+				t.Fatalf("lookup and guard results: got %q, want %q", got, want)
 			}
-			return true
-		}
-		if isMustNonNil(as.Rhs) {
-			sawWrappedSingle = true
-		}
-		return true
-	})
-	if !sawCommaOk {
-		t.Errorf("native tree lost the comma-ok assignment")
-	}
-	if !sawWrappedSingle {
-		t.Errorf("native tree misses the wrapped single-destination store")
-	}
-	text := string(out)
-	if strings.Contains(text, "ok = _logos_rt.MustNonNil") {
-		t.Errorf("lowered text wraps the comma-ok lookup:\n%s", text)
-	}
-	if !strings.Contains(text, "_logos_rt.MustNonNil(p.q") {
-		t.Errorf("lowered text misses the single-destination check:\n%s", text)
-	}
-	if !strings.Contains(text, "_logos_rt.MustNonNil(mk[node]().next") {
-		t.Errorf("lowered text misses the call-rooted check:\n%s", text)
+		})
 	}
 }

@@ -114,6 +114,39 @@ go build ./...
 go run .
 stdout '^eject tmp$'
 
+[GOOS:windows] stop 'symlink followed by .. needs Unix path resolution'
+
+# Following current before .. reaches real/tmp; cleaning first reaches lexical/tmp.
+cd $SRCROOT/m
+mkdir $WORK/real/tmp
+mkdir $WORK/real/dir
+mkdir $WORK/lexical/tmp
+mkdir $WORK/dotdotout
+symlink $WORK/lexical/current -> $WORK/real/dir
+cp go.mod $WORK/real/tmp/neighbor
+cp main.lgo $WORK/lexical/tmp/neighbor
+env GOTMPDIR=$WORK/gotmp
+env TMPDIR=$WORK/lexical/current/../tmp
+logos eject -o $WORK/dotdotout
+env TMPDIR=$WORK/gotmp
+cmp go.mod $WORK/real/tmp/neighbor
+cmp main.lgo $WORK/lexical/tmp/neighbor
+find $WORK/real/tmp -name '*logoseject*'
+! stdout .
+find $WORK/real/tmp -name '*.state'
+! stdout .
+find $WORK/lexical/tmp -name '*logoseject*'
+! stdout .
+find $WORK/lexical/tmp -name '*.state'
+! stdout .
+cd $WORK/dotdotout
+exists go.mod main.go variant_off.go variant_on.go
+grep '^module example\.com/ejecttmpdest$' go.mod
+go run .
+stdout '^eject tmp$'
+go run -tags=logosejecttmpvariant .
+stdout '^eject tmp variant$'
+
 -- m/go.mod --
 module example.com/ejecttmpdest
 

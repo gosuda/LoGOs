@@ -307,6 +307,26 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		if pxtestNeedsPtest {
 			pxtest.Internal.Imports = append(pxtest.Internal.Imports, ptest)
 		}
+		// The external package may use a different language than its owner.
+		// Generate its flags before list decorates the import path.
+		external := logosEjectGcflags(pxtest)
+		if p.Internal.LogosEject || pxtest.Internal.LogosEject {
+			var owner []string
+			if p.Internal.LogosEject {
+				owner = logosEmissionFlags(p.ImportPath)
+			} else {
+				owner = logosEjectCheckFlags(p)
+			}
+			flags := p.Internal.Gcflags
+			start, end := len(flags), len(flags)
+			for i := len(flags) - len(owner); len(owner) > 0 && i >= 0; i-- {
+				if slices.Equal(flags[i:i+len(owner)], owner) {
+					start, end = i, i+len(owner)
+					break
+				}
+			}
+			pxtest.Internal.Gcflags = slices.Concat(flags[:start], external, flags[end:])
+		}
 	}
 	addLogosRTXTestImport(ld, ctx, opts, pre, pxtest)
 	logosLintXTest(p, pxtest)
@@ -484,6 +504,9 @@ func TestPackagesAndErrors(ld *modload.Loader, ctx context.Context, done func(),
 		// Set TestmainGo even if it is empty: the presence of a TestmainGo
 		// indicates that this package is, in fact, a test main.
 		pmain.Internal.TestmainGo = &data
+		if err == nil && pmain.Error == nil {
+			t.registerTestArchive(ptest, pxtest, rawTestImports, rawXTestImports, data)
+		}
 	}
 
 	if done != nil {

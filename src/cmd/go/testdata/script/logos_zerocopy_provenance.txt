@@ -1,0 +1,93 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd m
+logos build -o $WORK/results$GOEXE .
+exec $WORK/results$GOEXE
+stdout '^named results ok$'
+logos eject -o out
+cd out
+go run .
+stdout '^named results ok$'
+
+-- m/go.mod --
+module example.com/results
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"strings"
+	"testing"
+	"unsafe"
+)
+
+func immutable(s string) (view const []byte, out string) {
+	view = const []byte(s)
+	out = string(view)
+	return
+}
+
+func mutable(raw []byte) (view const []byte, out string) {
+	view = raw
+	out = string(view)
+	return
+}
+
+func deferred(raw []byte) (view const []byte, out string) {
+	defer func() { out = string(view) }()
+	return raw, ""
+}
+
+func apply(f func(string) []byte, s string) []byte { return f(s) }
+
+func lambdaResult[T any](s string) (view const []byte) {
+	_ = comptime.SizeOf[T]()
+	raw := apply(x => { return []byte(x) }, s)
+	raw[0] = 'L'
+	return
+}
+
+func lambdaUnrelated(s string) (view const []byte, out string) {
+	var callback func() int = () => { return 1 }
+	view = const []byte(s)
+	out = string(view)
+	_ = callback()
+	return
+}
+
+var sink string
+
+func main() {
+	s := "string-backed named result"
+	_, got := immutable(s)
+	if got != s || unsafe.StringData(got) != unsafe.StringData(s) {
+		panic("named result lost string backing")
+	}
+	if testing.AllocsPerRun(100, func() { _, sink = immutable(s) }) != 0 {
+		panic("named result allocated")
+	}
+	raw := []byte("mutable result")
+	_, before := mutable(raw)
+	_, delayed := deferred(raw)
+	raw[0] = 'M'
+	if before != "mutable result" || delayed != "mutable result" {
+		panic("named result snapshot changed")
+	}
+	text := strings.Clone("lambda result")
+	lambdaResult[int](text)
+	if text != "lambda result" {
+		panic("lambda result aliased its string")
+	}
+	_, shared := lambdaUnrelated(s)
+	if shared != s || unsafe.StringData(shared) != unsafe.StringData(s) {
+		panic("unrelated lambda lost string backing")
+	}
+	if testing.AllocsPerRun(100, func() { _, sink = lambdaUnrelated(s) }) != 0 {
+		panic("unrelated lambda allocated")
+	}
+	fmt.Println("named results ok")
+}

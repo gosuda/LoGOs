@@ -76,6 +76,8 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	f.CtMethodTable = true
 	facts.SetCurrent(f)
 	shared := &packageLower{info: info, tpkg: pkg, files: files, src: src, constMaps: collectConstMaps(files, info)}
+	origins := make(map[*types2.Var]ctByteOrigin)
+	collectInstanceByteOrigins(info, origins)
 	shared.importedMaps = map[*types2.Var]*constMapGen{}
 	shared.importedDone = map[string]bool{}
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
@@ -87,7 +89,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	var prepared *ctPreparedPackage
 	if info.LogosCtImport != nil && len(info.LogosCtInst) != 0 {
 		var err error
-		prepared, err = stageCtPreparedPackage(pkg, info, files)
+		prepared, err = stageCtPreparedPackage(shared, origins)
 		if err != nil {
 			base.Fatalf("%v", err)
 		}
@@ -96,6 +98,7 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	edits := make(map[*syntax.File][]Edit)
 	tupleFiles := make(map[string]int)
 	changed := false
+	var expanded []*fileLower
 	for _, file := range files {
 		data, ok := src[file]
 		if !ok {
@@ -126,8 +129,14 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 		for _, e := range unionEdits[file] {
 			fl.splices = append(fl.splices, splice{start: fl.off(e.Start), end: fl.off(e.End), text: e.Text})
 		}
-		if lowered := fl.lowerFile(data); len(lowered) != 0 {
-			edits[file] = lowered
+		fl.collectInterpKinds()
+		fl.lowerComptime()
+		expanded = append(expanded, fl)
+	}
+	shared.zeroCopyConversions = packageByteConversions(shared, origins)
+	for _, fl := range expanded {
+		if lowered := fl.lowerFile(src[fl.file]); len(lowered) != 0 {
+			edits[fl.file] = lowered
 		}
 		changed = changed || fl.changed
 	}
@@ -217,14 +226,19 @@ type packageLower struct {
 	compositeSeq       int
 	localConstSeq      int
 	importedComposites map[*types2.Var]*importedComposite
-	ctExp              *cfExpander
-	jsonHelpers        map[string]*jsonHelperDef
-	jsonHelperSeq      int
-	jsonUnionKeys      map[string]bool
-	freezeCopiers      []freezeEntry
-	freezeSeq          int
-	factoryPlan        map[string]string
-	defaults           structDefaultState
+	// zeroCopyConversions holds the package-wide immutable
+	// string/bytes conversion decisions computed before any file
+	// lowers and shared by every file of this single lowering
+	// invocation.
+	zeroCopyConversions map[*syntax.CallExpr]types2.BasicKind
+	ctExp               *cfExpander
+	jsonHelpers         map[string]*jsonHelperDef
+	jsonHelperSeq       int
+	jsonUnionKeys       map[string]bool
+	freezeCopiers       []freezeEntry
+	freezeSeq           int
+	factoryPlan         map[string]string
+	defaults            structDefaultState
 	// Struct-default fill state, shared across files: inDefault marks
 	// literals inside a field default's subtree, defInside maps such a
 	// literal to the enclosing defaulted-field keys, and defEdges holds
@@ -990,8 +1004,6 @@ func (fl *fileLower) newSite(pos syntax.Pos, line uint) string {
 
 // lowerFile lowers every function body of one file.
 func (fl *fileLower) lowerFile(src []byte) []Edit {
-	fl.collectInterpKinds() // interpolation operand kinds before any rewrite.
-	fl.lowerComptime()      // comptime generic retirement, then const for unrolling, before any rewrite.
 	fl.eraseConstForUnions()
 	fl.lowerStructDefaults()
 	fl.scanRodataMarkers() // hand-written //logos:rodata lines.
