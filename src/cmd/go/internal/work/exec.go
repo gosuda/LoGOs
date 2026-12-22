@@ -641,6 +641,9 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			}
 			p.Stale = true
 			p.StaleReason = p.Error.Error()
+			if b.AllowErrors {
+				p.Incomplete = true
+			}
 			return &checkCacheProvider{need: 0}, nil
 		}
 		// We pass 'a' (this checkCacheAction) to buildActionID so that we use its dependencies,
@@ -654,6 +657,10 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			}
 			p.Stale = true
 			p.StaleReason = err.Error()
+			if b.AllowErrors && p.Error == nil {
+				p.Error = &load.PackageError{Err: err}
+				p.Incomplete = true
+			}
 			return &checkCacheProvider{need: 0}, nil
 		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {

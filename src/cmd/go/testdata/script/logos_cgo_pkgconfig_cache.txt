@@ -81,6 +81,10 @@ stderr 'answer metadata unavailable'
 cmp calls pair
 go list -json ./answer
 stdout '"Stale": true'
+go list -e -json ./answer
+stdout '"Stale": true'
+stdout '"Incomplete": true'
+stdout 'answer metadata unavailable'
 ! go list -export -json ./answer
 stderr 'answer metadata unavailable'
 cp invalid libs
