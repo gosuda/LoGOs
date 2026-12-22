@@ -1,0 +1,34 @@
+[root] skip 'chmod 0100 does not block root'
+[!symlink] skip 'requires symlinks'
+[GOOS:windows] skip 'Windows resolves .. before following directory symlinks'
+
+env GOPROXY=off
+mkdir real/sub real/mods/a real/mods/blocked
+symlink link -> real/sub
+cp cleanup.work go.work
+cd link
+chmod 0100 ../real/mods/blocked
+! logos work use -r ../mods
+stderr 'permission denied'
+grep 'gone' ../go.work
+grep '\./real/mods/a$' ../go.work
+chmod 0755 ../real/mods/blocked
+cd ..
+
+-- cleanup.work --
+go 1.23
+
+use ./real/mods/a
+use ./link/../mods/gone
+-- real/mods/a/go.mod --
+module example.com/a
+
+go 1.23
+-- real/mods/a/a.go --
+package a
+-- mods/gone/go.mod --
+module example.com/gone
+
+go 1.23
+-- mods/gone/gone.go --
+package gone
