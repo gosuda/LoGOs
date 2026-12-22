@@ -13,7 +13,7 @@ import (
 
 // A concrete instantiation does not establish the spelling of its shape:
 // each package can be compiled with a different -d=maxshapelen.
-var importedShapes = make(map[string]bool)
+var importedShapes map[string]bool
 
 // The public root references packages and objects, never comptime metadata.
 // Its optional SectionMeta reference identifies the shape table without
@@ -22,6 +22,9 @@ func (root *reader) readImportedShapes() {
 	for _, ref := range root.Relocs {
 		if ref.Kind != pkgbits.SectionMeta {
 			continue
+		}
+		if importedShapes == nil {
+			importedShapes = make(map[string]bool)
 		}
 		r := root.p.newReader(pkgbits.SectionMeta, ref.Idx, pkgbits.SyncPrivate)
 		for range r.Len() {
@@ -55,7 +58,7 @@ func (l *linker) writeImportedShapes(root *pkgbits.Encoder) {
 
 func allowGenericsDedup() bool {
 	const defaultMaxShapeLen = 500
-	return !base.Ctxt.Flag_linkshared && !base.Ctxt.Flag_shared &&
+	return base.Debug.GenericsDedup == 1 && !base.Ctxt.Flag_linkshared && !base.Ctxt.Flag_shared &&
 		base.Debug.MaxShapeLen == defaultMaxShapeLen &&
 		!base.Ctxt.IsFIPS() && !base.Flag.CompilingRuntime && !types.IsNoInstrumentPkg(types.LocalPkg) &&
 		!base.Flag.Cfg.Instrumenting && !base.Flag.Cfg.ASanRequested && !base.Flag.Cfg.MSanRequested
@@ -87,7 +90,7 @@ func (pri pkgReaderIndex) shapedSibling() *ir.Func {
 var comptimeWrapperTypes map[*types.Type]bool
 
 func (r *reader) recordComptimeWrapper(typ *types.Type) {
-	if !r.dict.hasComptime() {
+	if base.Debug.GenericsDedup != 1 || !r.dict.hasComptime() {
 		return
 	}
 	if comptimeWrapperTypes == nil {
@@ -97,7 +100,9 @@ func (r *reader) recordComptimeWrapper(typ *types.Type) {
 }
 
 func clearComptimeWrappers() {
-	comptimeWrapperTypes = nil
+	if base.Debug.GenericsDedup == 1 {
+		comptimeWrapperTypes = nil
+	}
 }
 
 // Ownership starts at non-generic imported declarations and follows the

@@ -278,13 +278,6 @@ func (f *Func) Outermost() *Func {
 	return f
 }
 
-// CompiledByImport reports whether f belongs to a generic instantiation
-// supplied by an import. Closures follow their caller, including after inlining.
-func (f *Func) CompiledByImport() bool {
-	f = f.Outermost()
-	return f != nil && f.flags&funcCompiledByImport != 0
-}
-
 func (f *Func) SetDupok(b bool)                    { f.flags.set(funcDupok, b) }
 func (f *Func) SetWrapper(b bool)                  { f.flags.set(funcWrapper, b) }
 func (f *Func) SetABIWrapper(b bool)               { f.flags.set(funcABIWrapper, b) }
@@ -297,7 +290,6 @@ func (f *Func) SetOpenCodedDeferDisallowed(b bool) { f.flags.set(funcOpenCodedDe
 func (f *Func) SetClosureResultsLost(b bool)       { f.flags.set(funcClosureResultsLost, b) }
 func (f *Func) SetIsPackageInit(b bool)            { f.flags.set(funcPackageInit, b) }
 func (f *Func) SetDeferTryThunk(b bool)            { f.flags.set(funcDeferTryThunk, b) }
-func (f *Func) SetCompiledByImport(b bool)         { f.flags.set(funcCompiledByImport, b) }
 
 func (f *Func) SetWBPos(pos src.XPos) {
 	if base.Debug.WB != 0 {

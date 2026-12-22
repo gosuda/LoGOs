@@ -268,7 +268,9 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 	}
 
 	noder.MakeWrappers(typecheck.Target) // must happen after inlining
-	noder.DropUnusedImportedInsts(typecheck.Target)
+	if base.Debug.GenericsDedup == 1 {
+		noder.DropUnusedImportedInsts(typecheck.Target)
+	}
 
 	// Get variable capture right in for loops.
 	var transformed []loopvar.VarAndLoop

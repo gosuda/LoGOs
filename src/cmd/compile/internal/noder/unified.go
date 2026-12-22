@@ -443,7 +443,7 @@ func readPackage(pr *pkgReader, importpkg *types.Pkg, localStub bool, ct *logosC
 		}
 
 		r.Sync(pkgbits.SyncEOF)
-		if !localStub {
+		if !localStub && base.Debug.GenericsDedup == 1 {
 			r.readImportedShapes()
 		}
 	}
@@ -574,7 +574,9 @@ func writeUnifiedExport(out io.Writer) {
 		}
 
 		w.Sync(pkgbits.SyncEOF)
-		l.writeImportedShapes(w)
+		if base.Debug.GenericsDedup == 1 {
+			l.writeImportedShapes(w)
+		}
 		w.Flush()
 	}
 

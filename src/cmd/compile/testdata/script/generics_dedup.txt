@@ -4,7 +4,28 @@ stdout ' T example/a\.Box\[int\]\.Unused$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 ! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
 
-go build -gcflags=-shared=false -o b.a ./b
+go build -o default.a ./b
+go tool nm default.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
+
+go build -gcflags=example/a=-d=genericsdedup=1 -o producer-only.a ./b
+go tool nm producer-only.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+go build -gcflags=example/b=-d=genericsdedup=1 -o consumer-only.a ./b
+go tool nm consumer-only.a
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -o enabled.a ./a
+go tool nm enabled.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -shared=false' -o b.a ./b
 go tool nm b.a
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Called$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Value$'
@@ -20,31 +41,33 @@ stdout ' U example/a\.Box\[int\]\.Unused$'
 ! stdout '[0-9a-f] [^U] .*Box\[go\.shape\.int\]\.Unused'
 ! stdout '[0-9a-f] [^U] .*apply\[go\.shape\.int\]'
 
-go build -gcflags=-d=maxshapelen=499 -o custom.a ./b
+go build -gcflags=example/...=-d=genericsdedup=1 -gcflags=example/b=-d=genericsdedup=1,maxshapelen=499 -o custom.a ./b
 go tool nm custom.a
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Inlined$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
 stdout ' T example/a\.apply\[go\.shape\.int\]\.1$'
 
-go build -tags=runtimefixture -gcflags=-+ -o runtime.a ./b
+go build -tags=runtimefixture -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -+' -o runtime.a ./b
 go tool nm runtime.a
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 
-[GOARCH:amd64] go build -gcflags=-linkshared -o shared.a ./b
+[GOARCH:amd64] go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -linkshared' -o shared.a ./b
 [GOARCH:amd64] go tool nm shared.a
 [GOARCH:amd64] stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 
-go build -ldflags=-strictdups=1 -o prog.exe .
+go build -gcflags=example/...=-d=genericsdedup=1 -ldflags=-strictdups=1 -o prog.exe .
 ! stderr 'duplicate symbol .example/a\.Box\[go\.shape\.int\]\.Unused'
+go tool nm prog.exe
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 exec ./prog.exe
 stderr '^1 2 3 4 5 ab 6 7 8$'
 
-go build -gcflags=example/b=-gendwarfinl=0 -o nodwarf.exe .
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -gendwarfinl=0' -o nodwarf.exe .
 exec ./nodwarf.exe
 stderr '^1 2 3 4 5 ab 6 7 8$'
 
-go build -gcflags=example/b=-gendwarfinl=2 -o dwarf.exe .
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -gendwarfinl=2' -o dwarf.exe .
 exec ./dwarf.exe
 stderr '^1 2 3 4 5 ab 6 7 8$'
 
@@ -52,7 +75,19 @@ go build -o default.exe ./storemain
 exec ./default.exe
 stderr '^42$'
 
-go build -gcflags=example/store=-d=maxshapelen=1 -o producer.exe ./storemain
+go build -gcflags=example/storemain=-d=genericsdedup=1 -o consumer-only.exe ./storemain
+exec ./consumer-only.exe
+stderr '^42$'
+
+go build -gcflags=example/store=-d=genericsdedup=1 -o producer-only.exe ./storemain
+exec ./producer-only.exe
+stderr '^42$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -o enabled.exe ./storemain
+exec ./enabled.exe
+stderr '^42$'
+
+go build -gcflags=example/storemain=-d=genericsdedup=1 -gcflags=example/store=-d=genericsdedup=1,maxshapelen=1 -o producer.exe ./storemain
 exec ./producer.exe
 stderr '^42$'
 
@@ -62,10 +97,18 @@ stderr '^1 2$'
 exec $GOROOT/bin/logos run ./mixedmain
 stderr '^42 7 9$'
 
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./ctmain
+stderr '^1 2$'
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./mixedmain
+stderr '^42 7 9$'
+
 -- go.mod --
 module example
 
 go 1.27
+
+require example/store v0.0.0
+replace example/store => ./store
 -- a/a.go --
 package a
 
@@ -178,6 +221,10 @@ func main() {
 	e := b.Embedded().(interface{ Value() int8 })
 	println(b.Called(), b.Inlined(), b.Value(), b.Expr(), u.Unused(), s.Unused(), e.Value(), b.Read(), method[int]()(a.New(8)))
 }
+-- store/go.mod --
+module example/store
+
+go 1.27
 -- store/store.go --
 package store
 
