@@ -1,0 +1,295 @@
+# A method declared only in an internal test overrides a promoted method.
+# Only the test method is a printf wrapper. Its fact must pass through relay
+# to the external test, even when the ordinary relay is also being vetted.
+! go vet -printf ./relay ./log
+stderr -count=1 'external_test.go:.*Report format %d'
+cp log/export_test.go saved
+cp plain log/export_test.go
+go vet -printf ./relay ./log
+cp saved log/export_test.go
+! go vet -printf ./relay ./log
+stderr -count=1 'external_test.go:.*Report format %d'
+cp cycle log/cycle_test.go
+! go vet ./log
+stderr 'import cycle not allowed in test'
+rm log/cycle_test.go
+
+# Each external test imports helper, which imports all N roots. With an
+# explicit profile, even test-only dependencies unrelated to the roots
+# are split. A copy of the real analyzer at a custom tool path exercises
+# the full graph: N helpers, N shared packages and N leaves. The builtin
+# tools must retain all N helpers but only one shared package and leaf.
+[short] stop
+[compiler:gccgo] stop
+env TOOLDIR=$GOROOT/pkg/tool/${GOOS}_${GOARCH}
+cp $TOOLDIR/vet$GOEXE $WORK/fullvet$GOEXE
+cp $TOOLDIR/fix$GOEXE $WORK/fullfix$GOEXE
+! go vet -vettool=$WORK/fullvet$GOEXE -printf -pgo=profile ./relay ./log
+stderr -count=1 'external_test.go:.*Report format %d'
+cp stderr full.diag
+! go vet -printf -pgo=profile ./relay ./log
+cmp stderr full.diag
+go build -o $WORK/graph$GOEXE graph.go
+exec $WORK/graph$GOEXE generate 8
+go vet -vettool=$WORK/fullvet$GOEXE -a -work -pgo=profile -debug-actiongraph=full.json ./roots/...
+exec $WORK/graph$GOEXE full 8 full.json
+go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
+exec $WORK/graph$GOEXE cold 8 vet.json
+go vet -pgo=profile -debug-actiongraph=warm.json ./roots/...
+exec $WORK/graph$GOEXE warm 8 warm.json
+
+! go fix -fixtool=$WORK/fullfix$GOEXE -diff -pgo=profile ./roots/...
+stdout -count=1 '\+var _ any'
+cp stdout full.diff
+! go fix -a -work -diff -pgo=profile -debug-actiongraph=fix.json ./roots/...
+cmp stdout full.diff
+exec $WORK/graph$GOEXE cold 8 fix.json
+! go fix -diff -pgo=profile -debug-actiongraph=warm.json ./roots/...
+cmp stdout full.diff
+exec $WORK/graph$GOEXE warm 8 warm.json
+go fix -pgo=profile ./roots/...
+grep -count=1 'var _ any' roots/p0/external_test.go
+go fix -diff -pgo=profile ./roots/...
+! stdout .
+
+exec $WORK/graph$GOEXE generate 32
+go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
+exec $WORK/graph$GOEXE cold 32 vet.json
+exec $WORK/graph$GOEXE generate 128
+go vet -a -work -pgo=profile -debug-actiongraph=vet.json ./roots/...
+exec $WORK/graph$GOEXE cold 128 vet.json
+
+cd native
+logos vet -vettool=$WORK/fullvet$GOEXE -pgo=../profile ./a ./b
+logos vet -pgo=../profile ./a ./b
+cp broken a/export_test.lgo
+! logos vet -pgo=../profile ./a ./b
+stderr 'undefined: a.OnlyInTest'
+# The external test for c never names the test-only symbol itself:
+# it reaches it only through c/helper, which calls c.OnlyInTest.
+logos vet -vettool=$WORK/fullvet$GOEXE -pgo=../profile ./c
+logos vet -pgo=../profile ./c
+cp cbroken c/export_test.lgo
+! logos vet -vettool=$WORK/fullvet$GOEXE -pgo=../profile ./c
+stderr 'helper\.lgo:.*undefined: c\.OnlyInTest'
+cp stderr cfull.diag
+! logos vet -pgo=../profile ./c
+stderr 'helper\.lgo:.*undefined: c\.OnlyInTest'
+cmp stderr cfull.diag
+-- go.mod --
+module example.org
+
+go 1.27
+-- log/log.go --
+package log
+
+type Base struct{}
+func (Base) Write(format string, a ...any) {}
+type Logger struct{ Base }
+-- log/export_test.go --
+package log
+
+import "fmt"
+
+func (Logger) Write(format string, a ...any) { fmt.Printf(format, a...) }
+-- plain --
+package log
+-- cycle --
+package log
+import _ "example.org/relay"
+-- relay/relay.go --
+package relay
+
+import "example.org/log"
+
+func Report(format string, a ...any) { log.Logger{}.Write(format, a...) }
+-- log/external_test.go --
+package log_test
+
+import "example.org/relay"
+
+func probe() { relay.Report("%d", "text") }
+-- profile --
+-- leaf/leaf.go --
+package leaf
+
+type Value int
+-- shared/shared.go --
+package shared
+
+import "example.org/leaf"
+
+type Value = leaf.Value
+-- graph.go --
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+func check(err error) {
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+
+func write(path, src string) {
+	check(os.MkdirAll(filepath.Dir(path), 0777))
+	check(os.WriteFile(path, []byte(src), 0666))
+}
+
+func generate(n int) {
+	var imports, vars strings.Builder
+	for i := range n {
+		p := fmt.Sprintf("p%d", i)
+		dir := "roots/" + p
+		write(dir+"/p.go", "package "+p+"\ntype T int\n")
+		write(dir+"/export_test.go", "package "+p+"\nconst TestOnly T = 1\n")
+		src := fmt.Sprintf(`package %[1]s_test
+
+import (
+	"example.org/helper"
+	"example.org/roots/%[1]s"
+)
+
+var _ %[1]s.T = helper.X%[2]d + %[1]s.TestOnly
+`, p, i)
+		if i == 0 {
+			src += "var _ interface{}\n"
+		}
+		write(dir+"/external_test.go", src)
+		fmt.Fprintf(&imports, "import %q\n", "example.org/"+dir)
+		fmt.Fprintf(&vars, "var X%d %s.T\n", i, p)
+	}
+	write("helper/helper.go", "package helper\nimport \"example.org/shared\"\n"+imports.String()+"var _ shared.Value\n"+vars.String())
+}
+
+func main() {
+	mode := os.Args[1]
+	n, err := strconv.Atoi(os.Args[2])
+	check(err)
+	if mode == "generate" {
+		generate(n)
+		return
+	}
+	data, err := os.ReadFile(os.Args[3])
+	check(err)
+	var actions []struct {
+		Package, Mode, Objdir string
+		VetxOnly bool
+		Cmd []string
+	}
+	check(json.Unmarshal(data, &actions))
+	var builds, runs, facts, roots, helpers, shared, leaves int
+	for _, a := range actions {
+		if !strings.HasPrefix(a.Package, "example.org/") {
+			continue
+		}
+		if a.Mode == "build" {
+			builds++
+		}
+		if a.Mode != "vet" {
+			continue
+		}
+		runs += len(a.Cmd)
+		if mode != "warm" {
+			_, err := os.Stat(filepath.Join(a.Objdir, "vet.out"))
+			check(err)
+		}
+		if a.VetxOnly {
+			facts++
+		} else {
+			roots++
+		}
+		switch a.Package {
+		case "example.org/helper":
+			helpers++
+		case "example.org/shared":
+			shared++
+		case "example.org/leaf":
+			leaves++
+		}
+	}
+	copies := 1
+	if mode == "full" {
+		copies = n
+	}
+	wantRuns := 4*n + 2*copies
+	if mode == "warm" {
+		wantRuns = 0
+	}
+	fmt.Printf("%s N=%d builds=%d runs=%d fact-only=%d roots=%d helpers=%d shared=%d leaves=%d\n", mode, n, builds, runs, facts, roots, helpers, shared, leaves)
+	if roots != 2*n || facts != 2*n+2*copies || helpers != n || shared != copies || leaves != copies || builds != 4*n+2*copies || runs != wantRuns {
+		log.Fatal("unexpected analysis graph")
+	}
+}
+-- native/go.mod --
+module example.org/native
+
+go 1.27
+-- native/a/a.lgo --
+package a
+
+func Value() int { return 1 }
+-- native/a/export_test.lgo --
+package a
+
+func OnlyInTest() int { return Value() }
+-- native/b/b.lgo --
+package b
+
+func Value() int { return 2 }
+-- native/helper/helper.lgo --
+package helper
+
+import (
+	"example.org/native/a"
+	"example.org/native/b"
+)
+
+func Sum() int { return a.Value() + b.Value() }
+-- native/a/external_test.lgo --
+package a_test
+
+import (
+	"example.org/native/a"
+	"example.org/native/helper"
+)
+
+var _ = a.OnlyInTest() + helper.Sum()
+-- native/b/external_test.lgo --
+package b_test
+
+import "example.org/native/helper"
+
+var _ = helper.Sum()
+-- native/broken --
+package a
+-- native/c/c.lgo --
+package c
+
+func Value() int { return 3 }
+-- native/c/export_test.lgo --
+package c
+
+func OnlyInTest() int { return Value() }
+-- native/c/external_test.lgo --
+package c_test
+
+import "example.org/native/c/helper"
+
+var _ = helper.Sum()
+-- native/c/helper/helper.lgo --
+package helper
+
+import "example.org/native/c"
+
+func Sum() int { return c.OnlyInTest() }
+-- native/cbroken --
+package c

@@ -1,0 +1,73 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env COMPTIME_IF_SNAPSHOT_RAW=abc
+
+# A private package view starts as const []byte("abc"). The generic
+# set assigns mutable raw backing to the view inside
+# const if comptime.IsStruct[T](), so string(view) must snapshot-copy:
+# editing raw[0] after the conversion leaves the earlier string at
+# abc while raw and view read Xbc. Raw comes from the environment at
+# runtime, and the checks read the values before the edit and after
+# it, so neither outcome is constant-folded. Both the native logos
+# build and the ejected plain Go build are checked against the same
+# literal expectations below.
+cd m
+logos build -o $WORK/comptimeifsnapshot$GOEXE .
+exec $WORK/comptimeifsnapshot$GOEXE
+stdout '^ok comptime-if-before$'
+stdout '^ok comptime-if-snapshot$'
+stdout '^ok comptime-if-after$'
+
+logos eject -o out
+cd out
+go run .
+stdout '^ok comptime-if-before$'
+stdout '^ok comptime-if-snapshot$'
+stdout '^ok comptime-if-after$'
+
+-- m/go.mod --
+module example.com/comptimeifsnapshot
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "comptime"
+
+import (
+	"fmt"
+	"os"
+)
+
+var view const []byte = const []byte("abc")
+
+var sink string
+
+func set[T any](raw []byte) {
+	const if comptime.IsStruct[T]() {
+		view = raw
+	}
+}
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	raw := []byte(os.Getenv("COMPTIME_IF_SNAPSHOT_RAW"))
+	set[struct{}](raw)
+	sink = string(view)
+	check("comptime-if-before", sink == "abc" && string(raw) == "abc")
+	raw[0] = 'X'
+	check("comptime-if-snapshot", sink == "abc")
+	check("comptime-if-after", string(raw) == "Xbc" && string(view) == "Xbc")
+	if failed {
+		os.Exit(1)
+	}
+}

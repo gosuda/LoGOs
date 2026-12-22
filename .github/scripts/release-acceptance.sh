@@ -97,7 +97,7 @@ bootstrap() {
   mkdir "$job_root/tmp" "$job_root/tmp/go-tmp" "$job_root/build-cache" "$job_root/postbuild-cache"
   export TMPDIR="$job_root/tmp" GOTMPDIR="$job_root/tmp/go-tmp"
   # A fresh local cache must not read an inherited remote cache program.
-  export GOCACHE="$job_root/build-cache" GOCACHEPROG= GOENV=off GOTOOLCHAIN=local GOWORK=off GOPATH="$job_root/gopath"
+  export GOCACHE="$job_root/build-cache" GOCACHEPROG='' GOENV=off GOTOOLCHAIN=local GOWORK=off GOPATH="$job_root/gopath"
   export GOMAXPROCS=2 GOGC=50 GOMEMLIMIT=2GiB GOFLAGS=-p=2
   unset GOOS GOARCH GOEXPERIMENT GO_GCFLAGS BOOT_GO_GCFLAGS CGO_ENABLED
   run bootstrap-go bash .github/scripts/install-ci-tool.sh go
@@ -327,21 +327,63 @@ runtime_gate() {
 }
 
 closure_gate() {
-  local status id bad=0 rows=0
-  while IFS=$'\t' read -r id status; do
-    rows=$((rows + 1))
-    case "$status" in
-      tested|'satisfied upstream') ;;
-      blocked)
-        case "$id" in
-          216|217|218|226) ;;
-          *) printf 'M22 closure remains blocked by #%s; retain its mechanism and frozen attacks.\n' "$id"; bad=1 ;;
-        esac
-        ;;
-      *) printf 'M22 closure rejects #%s status %s.\n' "$id" "$status"; bad=1 ;;
-    esac
-  done < <(awk -F ' \\| ' '/^\| #/ {sub(/^\| #/, "", $1); sub(/ \|$/, "", $5); print $1 "\t" $5}' "$repo/logos-doc/REDTEAM.md")
-  test "$rows" -gt 0
+  local -A required=([216]=0 [217]=0 [218]=0 [226]=0)
+  local id status proof path bad=0
+  local pattern='(src|test|lib)/[A-Za-z0-9_./+-]*[A-Za-z0-9_]'
+  while IFS=$'\t' read -r id status proof; do
+    if [[ $id =~ ^[0-9]+$ ]] && [[ -n ${required[$id]+set} ]]; then
+      required[$id]=$((required[$id] + 1))
+      case "$status" in
+        blocked)
+          if [[ $proof != *"Mechanism:"* ]]; then
+            printf 'M22 closure #%s blocked proof requires Mechanism:.\n' "$id"
+            bad=1
+          fi
+          if [[ $proof != *"Gate:"* ]]; then
+            printf 'M22 closure #%s blocked proof requires Gate:.\n' "$id"
+            bad=1
+          fi
+          ;;
+        tested)
+          if [[ $proof =~ $pattern ]]; then
+            while [[ $proof =~ $pattern ]]; do
+              path=${BASH_REMATCH[0]}
+              proof=${proof#*"$path"}
+              if [[ ! -e $repo/$path ]] && ! compgen -G "$repo/$path.*" >/dev/null; then
+                printf 'M22 closure #%s tested proof path %s does not exist.\n' "$id" "$path"
+                bad=1
+              fi
+            done
+          else
+            printf 'M22 closure #%s tested proof requires a src, test, or lib path.\n' "$id"
+            bad=1
+          fi
+          ;;
+        *)
+          printf 'M22 closure rejects #%s status %s.\n' "$id" "$status"
+          bad=1
+          ;;
+      esac
+    else
+      case "$status" in
+        tested|'satisfied upstream') ;;
+        blocked)
+          printf 'M22 closure remains blocked by #%s; retain its mechanism and frozen attacks.\n' "$id"
+          bad=1
+          ;;
+        *)
+          printf 'M22 closure rejects #%s status %s.\n' "$id" "$status"
+          bad=1
+          ;;
+      esac
+    fi
+  done < <(awk -F ' \\| ' '/^\| #/ {sub(/^\| #/, "", $1); sub(/ \|$/, "", $5); print $1 "\t" $5 "\t" $4}' "$repo/logos-doc/REDTEAM.md")
+  for id in "${!required[@]}"; do
+    if (( required[$id] != 1 )); then
+      printf 'M22 closure requires #%s exactly once; found %s.\n' "$id" "${required[$id]}"
+      bad=1
+    fi
+  done
   return "$bad"
 }
 

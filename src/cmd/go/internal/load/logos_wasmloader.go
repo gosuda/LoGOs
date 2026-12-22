@@ -72,7 +72,7 @@ var loaderHelpers = []string{
 	"_logos_errmsg_len",
 }
 
-func pruneRedundantLogosRT(p *Package) {
+func pruneRedundantLogosRT(p *Package, canPrune bool) {
 	scan := graphWasmLoaderHelpers(p)
 	if len(scan.offenders) > 0 {
 		p.Error = &PackageError{Err: fmt.Errorf("%s; only the main module and %s may provide loader helpers", strings.Join(scan.offenders, "; "), logosRTModulePath)}
@@ -84,8 +84,10 @@ func pruneRedundantLogosRT(p *Package) {
 		return
 	}
 	if len(found) == len(loaderHelpers) {
-		p.Internal.Imports = dropLogosRTImport(p.Internal.Imports)
-		p.Internal.CompiledImports = dropLogosRTCompiledImport(p.Internal.CompiledImports)
+		if canPrune {
+			p.Internal.Imports = dropLogosRTImport(p.Internal.Imports)
+			p.Internal.CompiledImports = dropLogosRTCompiledImport(p.Internal.CompiledImports)
+		}
 		return
 	}
 	var missing []string

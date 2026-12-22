@@ -173,12 +173,13 @@ type Checker struct {
 	logosFuncSigs       []*Signature                    // logos hook: enclosing function signature stack (funcBody)
 	logosDerivedVar     map[*Var]bool                   // logos M3-S5 hook: inferred vars holding Go-derived values.
 	logosDerivedExpr    map[syntax.Expr]bool            // logos M3-S5 hook: synthetic tuple dummies from Go/generic calls.
-	logosPlatformVar    map[*Var]bool                   // logos M3-S5 hook: inferred vars holding platform pointers from generic calls (may be nil, not Go memory).
-	logosPlatformExpr   map[syntax.Expr]bool            // logos M3-S5 hook: synthetic tuple dummies holding platform pointers from generic calls.
-	logosGoCall         []bool                          // logos M3-S5 hook: Go-callee argument scope stack.
-	logosGenericCall    []logosGenericScope             // logos M3-S5 hook: generic-callee argument scope stack.
-	logosGoStore        []bool                          // logos M3-S5 hook: assignment-LHS Go-location suppression stack.
-	logosCSwitch        []logosIfaceCase                // logos M7-S4 hook: active interface-case stack for `const switch`.
+	logosTupleSources   map[syntax.Expr]logosTupleSource
+	logosPlatformVar    map[*Var]bool        // logos M3-S5 hook: inferred vars holding platform pointers from generic calls (may be nil, not Go memory).
+	logosPlatformExpr   map[syntax.Expr]bool // logos M3-S5 hook: synthetic tuple dummies holding platform pointers from generic calls.
+	logosGoCall         []bool               // logos M3-S5 hook: Go-callee argument scope stack.
+	logosGenericCall    []logosGenericScope  // logos M3-S5 hook: generic-callee argument scope stack.
+	logosGoStore        []bool               // logos M3-S5 hook: assignment-LHS Go-location suppression stack.
+	logosCSwitch        []logosIfaceCase     // logos M7-S4 hook: active interface-case stack for `const switch`.
 	logosReturnProof    *[]logosReturnStep
 	logosUnionFixed     map[Object]bool
 	logosGroup          []logosGroupFrame       // logos M8-S2 hook: lexical go-group nesting per function.

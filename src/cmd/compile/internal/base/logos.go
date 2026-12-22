@@ -10,6 +10,9 @@ var LogosEject string
 
 var LogosEjectImportPath string
 
+// LogosEjectVisibleFrom is the physical owner path of an external test.
+var LogosEjectVisibleFrom string
+
 // LogosEjectVerify runs the eject portability verifier on packages
 // compiled with -logos.eject. Emission alone (logos list -export
 // -compiled) lowers without requiring upstream portability, so only
@@ -43,6 +46,11 @@ var LogosCfg string
 
 var LogosJSON bool
 
+// LogosCgoBack names a JSON object written by the go command. Each key is
+// a cgo line-directive path and each value is the overlay file cmd/cgo
+// read. It is not a -trimpath rewrite.
+var LogosCgoBack string
+
 var LogosLint bool
 
 var LogosLintOnly bool
@@ -61,6 +69,7 @@ func LogosLintEnabled() bool {
 func logosRegisterFlags() {
 	flag.StringVar(&LogosCfg, "logos.cfg", "", "read the lint policy from `file`")
 	flag.BoolVar(&LogosJSON, "logos.json", false, "print diagnostics as JSON lines")
+	flag.StringVar(&LogosCgoBack, "logos.cgoback", "", "read cgo overlay backing paths from `file`")
 	flag.BoolVar(&LogosLint, "logos.lint", false, "lint the Go package while compiling")
 	flag.BoolVar(&LogosLintOnly, "logos.lintonly", false, "lint the package and stop after escape analysis")
 	flag.BoolVar(&LogosLintOwned, "logos.lintowned", false, "leave lint reporting to a separate lint action")
@@ -68,6 +77,7 @@ func logosRegisterFlags() {
 	flag.BoolVar(&LogosGoFacts, "logos.gofacts", false, "record per-parameter mutation facts for Go packages")
 	flag.StringVar(&LogosEject, "logos.eject", "", "write ejected Go sources to `directory`")
 	flag.StringVar(&LogosEjectImportPath, "logos.eject_importpath", "", "set the import path of the ejected package")
+	flag.StringVar(&LogosEjectVisibleFrom, "logos.eject_visiblefrom", "", "check generated test imports from the owner's import path")
 	flag.BoolVar(&LogosEjectVerify, "logos.eject_verify", false, "verify ejected portability for -logos.eject output")
 	flag.BoolVar(&LogosEjectCheck, "logos.eject_check", false, "verify ejected portability without emitting sources")
 	flag.BoolVar(&LogosEjectCheckPortability, "logos.eject_check_portability", false, "verify ejected portability without the rewrite-ambiguity refusal")

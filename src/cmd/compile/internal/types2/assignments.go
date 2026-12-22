@@ -223,6 +223,9 @@ func (check *Checker) initVar(lhs *Var, x *operand, context string, result resul
 		}
 		check.logosConstInferVar(lhs)           // logos M5-S1 hook: inferred locals copy out of views.
 		if check.logosInheritPlatform(lhs, x) { // logos M3-S5 hook.
+			if copiedNonNil {
+				check.logosPushNarrow([]*Var{lhs})
+			}
 			return
 		}
 	}

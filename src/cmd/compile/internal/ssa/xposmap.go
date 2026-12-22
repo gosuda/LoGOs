@@ -13,42 +13,48 @@ type lineRange struct {
 	first, last uint32
 }
 
+type xposmapFile struct {
+	biasedSparseMap
+	queued bool
+}
+
 // An xposmap is a map from fileindex and line of src.XPos to int32,
 // implemented sparsely to save space (column and statement status are ignored).
 // The sparse skeleton is constructed once, and then reused by ssa phases
 // that (re)move values with statements attached.
 type xposmap struct {
 	// A map from file index to maps from line range to integers (block numbers)
-	maps map[int32]*biasedSparseMap
+	maps  map[int32]*xposmapFile
+	dirty []*xposmapFile
 	// The next two fields provide a single-item cache for common case of repeated lines from same file.
-	lastIndex int32            // -1 means no entry in cache
-	lastMap   *biasedSparseMap // map found at maps[lastIndex]
+	lastIndex int32        // -1 means no entry in cache
+	lastMap   *xposmapFile // map found at maps[lastIndex]
 }
 
 // newXposmap constructs an xposmap valid for inputs which have a file index in the keys of x,
 // and line numbers in the range x[file index].
 // The resulting xposmap will panic if a caller attempts to set or add an XPos not in that range.
 func newXposmap(x map[int]lineRange) *xposmap {
-	maps := make(map[int32]*biasedSparseMap)
+	maps := make(map[int32]*xposmapFile, len(x))
 	for i, p := range x {
-		maps[int32(i)] = newBiasedSparseMap(int(p.first), int(p.last))
+		maps[int32(i)] = &xposmapFile{biasedSparseMap: *newBiasedSparseMap(int(p.first), int(p.last))}
 	}
 	return &xposmap{maps: maps, lastIndex: -1} // zero for the rest is okay
 }
 
 // clear removes data from the map but leaves the sparse skeleton.
 func (m *xposmap) clear() {
-	for _, l := range m.maps {
-		if l != nil {
-			l.clear()
-		}
+	for _, s := range m.dirty {
+		s.clear()
+		s.queued = false
 	}
+	m.dirty = m.dirty[:0]
 	m.lastIndex = -1
 	m.lastMap = nil
 }
 
 // mapFor returns the line range map for a given file index.
-func (m *xposmap) mapFor(index int32) *biasedSparseMap {
+func (m *xposmap) mapFor(index int32) *xposmapFile {
 	if index == m.lastIndex {
 		return m.lastMap
 	}
@@ -66,6 +72,10 @@ func (m *xposmap) set(p src.XPos, v int32) {
 		panic(fmt.Sprintf("xposmap.set(%d), file index not found in map\n", p.FileIndex()))
 	}
 	s.set(p.Line(), v)
+	if !s.queued && s.size() != 0 {
+		m.dirty = append(m.dirty, s)
+		s.queued = true
+	}
 }
 
 // get returns the int32 associated with the file index and line of p.

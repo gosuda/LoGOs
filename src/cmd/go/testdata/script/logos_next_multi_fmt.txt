@@ -49,8 +49,27 @@ func summary(n int, name string) string {
 	return fmt.Sprintf("count=%d item=%s", n, name)
 }
 
+type flag bool
+
+func (f *flag) String() string {
+	if bool(*f) {
+		return "on"
+	}
+	return "off"
+}
+
+func truth(f flag) string {
+	return fmt.Sprintf("truth t=%t v=%v", f, f)
+}
+
+func label(f *flag) string {
+	return fmt.Sprintf("label v=%v", f)
+}
+
 func main() {
-	if _, err := os.Stdout.WriteString(status(true) + "\n" + summary(3, "bolt") + "\n"); err != nil {
+	on := flag(true)
+	off := flag(false)
+	if _, err := os.Stdout.WriteString(status(true) + "\n" + summary(3, "bolt") + "\n" + truth(on) + "\n" + truth(off) + "\n" + label(&on) + "\n" + label(&off) + "\n"); err != nil {
 		panic(err)
 	}
 }
