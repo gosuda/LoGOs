@@ -1,0 +1,277 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package test
+
+import (
+	"bytes"
+	"fmt"
+	"internal/testenv"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"cmd/go/internal/cache"
+	"cmd/go/internal/cfg"
+	"cmd/go/internal/load"
+	"cmd/go/internal/work"
+)
+
+func compactAction(dir string) *work.Action {
+	return &work.Action{Package: &load.Package{PackagePublic: load.PackagePublic{
+		Dir:        dir,
+		Root:       dir,
+		ImportPath: "example.com/pkg",
+	}}}
+}
+
+func inputsID(t testing.TB, a *work.Action, raw []byte, save *bytes.Buffer) cache.ActionID {
+	t.Helper()
+	id, err := computeTestInputsID(t.Context(), a, raw, save)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return id
+}
+
+func compactInputs(t testing.TB, a *work.Action, raw []byte) []byte {
+	t.Helper()
+	inPlace := bytes.Clone(raw)
+	saved := bytes.NewBuffer(inPlace[:0])
+	id := inputsID(t, a, inPlace, saved)
+	if want := inputsID(t, a, raw, nil); id != want {
+		t.Fatalf("save ID %x, raw replay ID %x", id, want)
+	}
+	if got := inputsID(t, a, saved.Bytes(), nil); got != id {
+		t.Fatalf("compact replay ID %x, want %x; log:\n%s", got, id, saved)
+	}
+	return saved.Bytes()
+}
+
+func TestComputeTestInputsIDCompact(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	inside := filepath.Join(a.Package.Dir, "input file")
+	if err := os.WriteFile(inside, []byte("inside"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(inside, old, old); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"missing", "regular", "symlink", "parent symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			outside := t.TempDir()
+			original := filepath.Join(outside, "original")
+			if err := os.WriteFile(original, nil, 0666); err != nil {
+				t.Fatal(err)
+			}
+			link := filepath.Join(outside, "link")
+			path, target := link, inside
+			switch kind {
+			case "regular":
+				if err := os.WriteFile(link, nil, 0666); err != nil {
+					t.Fatal(err)
+				}
+			case "symlink":
+				if err := os.Symlink(original, link); err != nil {
+					t.Fatal(err)
+				}
+			case "parent symlink":
+				if err := os.Symlink(outside, link); err != nil {
+					t.Fatal(err)
+				}
+				path, target = filepath.Join(link, filepath.Base(inside)), a.Package.Dir
+			}
+			raw := fmt.Appendf(nil, "%sstat %s\nopen %s\n", testlogMagic, filepath.Join(filepath.Dir(path), "sibling"), path)
+			saved := compactInputs(t, a, raw)
+			if len(saved) >= len(raw) {
+				t.Fatalf("distinct file records not compacted: %q", saved)
+			}
+			before := inputsID(t, a, saved, nil)
+			if kind != "missing" {
+				if err := os.Remove(link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(target, link); err != nil {
+				t.Fatal(err)
+			}
+			want := inputsID(t, a, raw, nil)
+			if got := inputsID(t, a, saved, nil); got != want || got == before {
+				t.Fatalf("after retarget: compact %x, raw %x, before %x", got, want, before)
+			}
+		})
+	}
+}
+
+func TestComputeTestInputsIDCompactChdir(t *testing.T) {
+	a := compactAction(t.TempDir())
+	sub := filepath.Join(a.Package.Dir, "sub dir")
+	if err := os.Mkdir(sub, 0777); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, "%sstat input\nchdir %s\nstat input\nopen .\nchdir %s\nstat input\n", testlogMagic, sub, a.Package.Dir)
+	saved := compactInputs(t, a, raw)
+	before := inputsID(t, a, saved, nil)
+	if err := os.WriteFile(filepath.Join(sub, "input"), nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want || got == before {
+		t.Fatalf("after directory change: compact %x, raw %x, before %x", got, want, before)
+	}
+}
+
+func TestCompactSymbolicChdir(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	outside := t.TempDir()
+	other := filepath.Join(outside, "other")
+	if err := os.Mkdir(other, 0777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(outside, "working")
+	if err := os.Symlink(other, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(a.Package.Dir, "input"), nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, "%schdir %s\nstat input\nchdir %s\nstat input\n", testlogMagic, link, a.Package.Dir)
+	saved := compactInputs(t, a, raw)
+	before := inputsID(t, a, saved, nil)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a.Package.Dir, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want || got == before {
+		t.Fatalf("after symbolic chdir retarget: compact %x, raw %x, before %x", got, want, before)
+	}
+}
+
+func TestCompactInheritedInputs(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	orig, logos, direct := cfg.OrigEnv, cfg.Logos, cfg.DirectLogos
+	t.Cleanup(func() { cfg.OrigEnv, cfg.Logos, cfg.DirectLogos = orig, logos, direct })
+	a := compactAction(t.TempDir())
+	inside := filepath.Join(a.Package.Dir, "input")
+	if err := os.WriteFile(inside, []byte("inside"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(inside, old, old); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	original := filepath.Join(outside, "original")
+	if err := os.WriteFile(original, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(outside, "link")
+	if err := os.Symlink(original, link); err != nil {
+		t.Fatal(err)
+	}
+	a.Package.Root = ""
+	raw := fmt.Appendf(nil, "%sstat %s\nopen %s\nstat /outside/a\nopen /outside/b\ngetenv COMPACT_ENV\nchdir %s\n", testlogMagic, link, link, a.Package.Dir)
+	for _, driver := range []string{"go", "logos"} {
+		t.Run(driver, func(t *testing.T) {
+			cfg.Logos, cfg.DirectLogos = driver == "logos", driver == "logos"
+			a.Package.Root = ""
+			cfg.OrigEnv = nil
+			saved := compactInputs(t, a, raw)
+			if !bytes.Contains(saved, []byte("stat "+link+"\n")) || !bytes.Contains(saved, []byte("open+ "+filepath.Base(link)+"\n")) {
+				t.Fatalf("rootless saved log missing link records: %q", saved)
+			}
+			before := inputsID(t, a, saved, nil)
+			for _, key := range []string{"COMPACT_ENV", "GODEBUG", "GOPATH"} {
+				cfg.OrigEnv = []string{key + "="}
+				got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil)
+				if got != want || (got != before) != (key != "GOPATH" || cfg.DirectLogos) {
+					t.Errorf("%s set to empty: compact %x, raw %x, before %x", key, got, want, before)
+				}
+			}
+		})
+	}
+	a.Package.Root = ""
+	cfg.OrigEnv = nil
+	saved := compactInputs(t, a, raw)
+	a.Package.Root = a.Package.Dir
+	before := inputsID(t, a, saved, nil)
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(inside, link); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want || got == before {
+		t.Fatalf("after retarget under root: compact %x, raw %x, before %x", got, want, before)
+	}
+}
+
+func TestCompactInputErrors(t *testing.T) {
+	a := compactAction(t.TempDir())
+	file := filepath.Join(a.Package.Dir, "recent")
+	if err := os.WriteFile(file, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(time.Hour)
+	if err := os.Chtimes(file, future, future); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		log  string
+		want error
+	}{
+		{"open recent\nunknown x\n", errFileTooNew},
+		{"unknown x\nopen recent\n", errBadTestInputs},
+		{"stat+ orphan\n", errBadTestInputs},
+		{"stat sub/a\nchdir " + a.Package.Dir + "\nopen+ b\n", errBadTestInputs},
+	} {
+		for _, save := range []*bytes.Buffer{nil, new(bytes.Buffer)} {
+			if id, err := computeTestInputsID(t.Context(), a, []byte(string(testlogMagic)+tc.log), save); err != tc.want || id != (cache.ActionID{}) {
+				t.Errorf("%q: ID %x, error %v; want zero ID, %v", tc.log, id, err, tc.want)
+			}
+		}
+	}
+}
+
+func BenchmarkComputeTestInputsID(b *testing.B) {
+	a := compactAction(b.TempDir())
+	outside := b.TempDir()
+	raw := bytes.Clone(testlogMagic)
+	for i := range 2000 {
+		raw = fmt.Appendf(raw, "stat %s\n", filepath.Join(outside, fmt.Sprintf("f%05d.txt", i)))
+	}
+	saved := compactInputs(b, a, raw)
+	for _, tc := range []struct {
+		name string
+		log  []byte
+	}{
+		{"distinct-raw", raw},
+		{"distinct-compact", saved},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := computeTestInputsID(b.Context(), a, tc.log, nil); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(len(tc.log)), "bytes/log")
+		})
+	}
+	b.Run("save", func(b *testing.B) {
+		var buf bytes.Buffer
+		b.ReportAllocs()
+		for b.Loop() {
+			buf.Reset()
+			if _, err := computeTestInputsID(b.Context(), a, raw, &buf); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

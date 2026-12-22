@@ -1,0 +1,142 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd m
+
+env GOEXPERIMENT=nosimd
+logos run .
+cmp stdout want
+
+env GOEXPERIMENT=simd
+logos run .
+cmp stdout want
+
+env GOEXPERIMENT=
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout ../want
+
+-- m/want --
+float bits ok
+-- m/go.mod --
+module example.com/lanes
+
+go 1.27
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"math"
+)
+
+type Lane32 float32
+type Lane64 float64
+type Alias = float32
+
+func main() {
+	x := [4]uint32{0x80000000, 0x7f800000, 0x7fc01234, 0xffc05678}
+	y := [4]uint32{0x00000000, 0xff800000, 0xffc05678, 0x80000000}
+	u := [4]uint64{0x8000000000000000, 0x7ff0000000000000, 0x7ff8000012345678, 0xfff8000087654321}
+	v := [4]uint64{0, 0xfff0000000000000, 0xfff8000087654321, 0x8000000000000000}
+	var a, b [4]Lane32
+	var c, d [4]Lane64
+	var e, f [4]Alias
+	var g, h [4]float64
+	for i := range x {
+		e[i], f[i] = math.Float32frombits(x[i]), math.Float32frombits(y[i])
+		g[i], h[i] = math.Float64frombits(u[i]), math.Float64frombits(v[i])
+		a[i], b[i] = Lane32(e[i]), Lane32(f[i])
+		c[i], d[i] = Lane64(g[i]), Lane64(h[i])
+	}
+	p, q := ordinary32(a, b), specialized32[int](a, b)
+	r, s := ordinary64(c, d), specialized64[int](c, d)
+	alias := [3][4]Alias{e & f, e | f, e ^ f}
+	plain := [3][4]float64{g & h, g | h, g ^ h}
+	for i := range x {
+		for op, want := range [3]uint32{x[i] & y[i], x[i] | y[i], x[i] ^ y[i]} {
+			check32(i, op, want, [3]float32{float32(p[op][i]), float32(q[op][i]), alias[op][i]})
+		}
+		for op, want := range [3]uint64{u[i] & v[i], u[i] | v[i], u[i] ^ v[i]} {
+			check64(i, op, want, [3]float64{float64(r[op][i]), float64(s[op][i]), plain[op][i]})
+		}
+	}
+	sh32 := shadow32(a, b)
+	sh64 := shadow64(c, d)
+	for i := range x {
+		if got := math.Float32bits(float32(sh32[i])); got != x[i] | y[i] {
+			panic(fmt.Sprintf("shadow32 lane %d: %#x want %#x", i, got, x[i] | y[i]))
+		}
+		if got := math.Float64bits(float64(sh64[i])); got != u[i] | v[i] {
+			panic(fmt.Sprintf("shadow64 lane %d: %#x want %#x", i, got, u[i] | v[i]))
+		}
+	}
+	if shadowCalled {
+		panic("shadowCalled")
+	}
+	fmt.Println("float bits ok")
+}
+
+func check32(i, op int, want uint32, values [3]float32) {
+	for path, got := range values {
+		if bits := math.Float32bits(got); bits != want {
+			panic(fmt.Sprintf("float32 path %d op %d lane %d: %#x want %#x", path, op, i, bits, want))
+		}
+	}
+}
+
+func check64(i, op int, want uint64, values [3]float64) {
+	for path, got := range values {
+		if bits := math.Float64bits(got); bits != want {
+			panic(fmt.Sprintf("float64 path %d op %d lane %d: %#x want %#x", path, op, i, bits, want))
+		}
+	}
+}
+-- m/ordinary.lgo --
+package main
+
+func ordinary32(a, b [4]Lane32) [3][4]Lane32 {
+	return [3][4]Lane32{a & b, a | b, a ^ b}
+}
+
+func ordinary64(a, b [4]Lane64) [3][4]Lane64 {
+	return [3][4]Lane64{a & b, a | b, a ^ b}
+}
+
+var shadowCalled bool
+
+func shadow32(a, b [4]Lane32) [4]Lane32 {
+	float32 := func(x Lane32) float32 { shadowCalled = true; return 0 }
+	_ = float32
+	return a | b
+}
+
+func shadow64(a, b [4]Lane64) [4]Lane64 {
+	float64 := func(x Lane64) float64 { shadowCalled = true; return 0 }
+	_ = float64
+	return a | b
+}
+-- m/specialized.lgo --
+package main
+
+func specialized32[T any](a, b [4]Lane32) [3][4]Lane32 {
+	float32 := func(x Lane32) float32 { shadowCalled = true; return 0 }
+	_ = float32
+	const switch T {
+	case int:
+		return [3][4]Lane32{a & b, a | b, a ^ b}
+	}
+	panic("unexpected specialization")
+}
+
+func specialized64[T any](a, b [4]Lane64) [3][4]Lane64 {
+	float64 := func(x Lane64) float64 { shadowCalled = true; return 0 }
+	_ = float64
+	const switch T {
+	case int:
+		return [3][4]Lane64{a & b, a | b, a ^ b}
+	}
+	panic("unexpected specialization")
+}

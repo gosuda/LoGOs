@@ -11,9 +11,7 @@ import (
 	"internal/godebug"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 
 	"cmd/go/internal/base"
@@ -38,7 +36,7 @@ func testInputCanceled(ctx context.Context) error {
 	}
 }
 
-func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte) (cache.ActionID, error) {
+func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte, save ...*bytes.Buffer) (cache.ActionID, error) {
 	select {
 	case testInputSlots <- struct{}{}:
 	case <-ctx.Done():
@@ -66,9 +64,9 @@ func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte) (c
 		}
 	}
 	if n == 1 {
-		return computeTestInputsIDSerial(ctx, a, testlog)
+		return computeTestInputsIDSerial(ctx, a, testlog, save...)
 	}
-	return computeTestInputsIDParallel(ctx, a, testlog, n)
+	return computeTestInputsIDParallel(ctx, a, testlog, n, save...)
 }
 
 func fullTestInputWindow(ctx context.Context, log []byte) bool {
@@ -88,7 +86,7 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 			return false
 		}
 		switch string(op) {
-		case "open", "stat", "chdir":
+		case "open", "open+", "stat", "stat+", "chdir":
 			files++
 			if files == testInputWindow {
 				return true
@@ -102,14 +100,18 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 }
 
 type testInput struct {
-	op, name string
-	id       cache.ActionID
-	err      error
-	skip     bool
+	op, name, check string
+	id              cache.ActionID
+	err             error
+	skip            bool
 }
 
 func (in *testInput) resolve(root string) {
-	if in.op != "chdir" && (root == "" || search.InDir(in.name, root) == "") {
+	check := in.check
+	if check == "" {
+		check = in.name
+	}
+	if in.op != "chdir" && (root == "" || search.InDir(check, root) == "") {
 		in.skip = true
 		return
 	}
@@ -144,7 +146,7 @@ func writeTestInputs(h io.Writer, pkg string, inputs []testInput) error {
 	return nil
 }
 
-func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []byte, n int) (cache.ActionID, error) {
+func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []byte, n int, save ...*bytes.Buffer) (cache.ActionID, error) {
 	h := cache.NewHash("testInputs")
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
@@ -178,6 +180,7 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		inputs = inputs[:0]
 		return err
 	}
+	log := newTestInputLog(a.Package.Root, save)
 	pwd := a.Package.Dir
 	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
 		if err := testInputCanceled(ctx); err != nil {
@@ -186,10 +189,10 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		if len(line) == 0 {
 			continue
 		}
-		s := string(line)
-		op, name, ok := strings.Cut(s, " ")
+		op, name, ok := log.parse(line)
 		if !ok {
-			op = ""
+			inputs = append(inputs, testInput{name: string(line), err: errBadTestInputs})
+			return cache.ActionID{}, flush()
 		}
 		inputs = append(inputs, testInput{op: op, name: name})
 		in := &inputs[len(inputs)-1]
@@ -198,14 +201,12 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		case "chdir", "stat", "open":
 			if op == "chdir" {
 				pwd = name
-			} else if !filepath.IsAbs(name) {
-				in.name = filepath.Join(pwd, name)
+			} else if in.name, in.check, ok = testInputPath(pwd, name, a.Package.Root); !ok {
+				in.name, in.err = string(line), errBadTestInputs
+				return cache.ActionID{}, flush()
 			}
 			pending.Add(1)
 			jobs <- in
-		default:
-			in.name, in.err = s, errBadTestInputs
-			return cache.ActionID{}, flush()
 		}
 		if len(inputs) == cap(inputs) {
 			if err := flush(); err != nil {

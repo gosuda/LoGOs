@@ -219,15 +219,11 @@ func (fl *fileLower) boundConstSlice(e syntax.Expr) {
 		delete(fl.pkg.info.LogosConstSlices, e)
 		return
 	}
-	lenCall := &syntax.CallExpr{
-		Fun:     nameOf(s.Pos(), "len"),
-		ArgList: []syntax.Expr{nameOf(base.Pos(), base.Value)},
-	}
-	lenCall.SetPos(s.Pos())
-	s.Index[2] = lenCall
+	length, text := fl.constLength(s.Pos(), nameOf(base.Pos(), base.Value))
+	s.Index[2] = length
 	s.Full = true
 	end := fl.exprEndOf(s.Index[1])
-	fl.add(end, end, ":len("+base.Value+")")
+	fl.add(end, end, ":"+text)
 	delete(fl.pkg.info.LogosConstSlices, e)
 }
 
@@ -450,12 +446,19 @@ func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) synta
 		ResultList: []*syntax.Field{at(&syntax.Field{Type: resType}, pos)},
 	}, pos)
 
-	idx, idxTexts := constSliceIndices(s, pos)
+	length, lengthText := fl.constLength(pos, nameOf(pos, constClosureParam))
+	idx, idxTexts := constSliceIndices(s, pos, length, lengthText)
 	body := at(&syntax.SliceExpr{
-		X:     constSliceTarget(s, pos),
+		X:     nameOf(pos, constClosureParam),
 		Index: idx,
 		Full:  true,
 	}, pos)
+	if three {
+		max, _ := fl.constLength(pos, nameOf(pos, constClosureParam))
+		body.X = at(&syntax.SliceExpr{
+			X: body.X, Index: [3]syntax.Expr{nil, length, max}, Full: true,
+		}, pos)
+	}
 	lit := at(&syntax.FuncLit{Type: signature, Body: blockOf(pos, []syntax.Stmt{returnOf(pos, []syntax.Expr{body})})}, pos)
 
 	callArgs := []syntax.Expr{s.X}
@@ -466,7 +469,7 @@ func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) synta
 
 	targetText := constClosureParam
 	if three {
-		targetText = "(" + constClosureParam + "[:len(" + constClosureParam + "):len(" + constClosureParam + ")])"
+		targetText = "(" + constClosureParam + "[:" + lengthText + ":" + lengthText + "])"
 	}
 	bracketText := "[" + idxTexts[0] + ":" + idxTexts[1] + ":" + idxTexts[2] + "]"
 
@@ -490,29 +493,46 @@ func (fl *fileLower) wrapConstSlice(s *syntax.SliceExpr, m constSliceMeta) synta
 	return out
 }
 
-// constLenOf builds len(capture) at pos.
-func constLenOf(pos syntax.Pos) syntax.Expr {
-	return callOf(pos, nameOf(pos, "len"), []syntax.Expr{nameOf(pos, constClosureParam)})
+func (fl *fileLower) ctBuiltinVisible(name string) bool {
+	if fl.ct.owner.Scope().Lookup(name) != nil || fl.ct.consumer != nil && fl.ct.consumer.Scope().Lookup(name) != nil {
+		return false
+	}
+	for id := range fl.pkg.info.Defs {
+		if id.Value == name {
+			return false
+		}
+	}
+	return true
 }
 
-// constSliceTarget builds the base expression inside the closure:
-// three-index slices narrow the capture to its own length so the
-// user's maximum faces the view length, while two-index slices use
-// the capture directly.
-func constSliceTarget(s *syntax.SliceExpr, pos syntax.Pos) syntax.Expr {
-	base := nameOf(pos, constClosureParam)
-	if s.Index[2] != nil {
-		return at(&syntax.SliceExpr{
-			X:     base,
-			Index: [3]syntax.Expr{nil, constLenOf(pos), constLenOf(pos)},
-			Full:  true,
-		}, pos)
+func (fl *fileLower) builtinVisible(name string) bool {
+	if fl.pkg.tpkg.Scope().Lookup(name) != nil {
+		return false
 	}
-	return base
+	for id := range fl.pkg.info.Defs {
+		if id.Value == name && id.Pos().FileBase() == fl.base {
+			return false
+		}
+	}
+	for _, alias := range fl.importNames() {
+		if alias == name {
+			return false
+		}
+	}
+	return true
+}
+
+func (fl *fileLower) constLength(pos syntax.Pos, arg *syntax.Name) (syntax.Expr, string) {
+	if fl.builtinVisible("len") {
+		return callOf(pos, nameOf(pos, "len"), []syntax.Expr{arg}), "len(" + arg.Value + ")"
+	}
+	fl.ensureReflect(pos)
+	value := callOf(pos, selOf(pos, nameOf(pos, reflectAlias), "ValueOf"), []syntax.Expr{arg})
+	return callOf(pos, selOf(pos, value, "Len"), nil), reflectAlias + ".ValueOf(" + arg.Value + ").Len()"
 }
 
 // constSliceIndices builds the lowered indices and their text spellings.
-func constSliceIndices(s *syntax.SliceExpr, pos syntax.Pos) (idx [3]syntax.Expr, texts [3]string) {
+func constSliceIndices(s *syntax.SliceExpr, pos syntax.Pos, length syntax.Expr, lengthText string) (idx [3]syntax.Expr, texts [3]string) {
 	for i := range 2 {
 		if s.Index[i] != nil {
 			name := fmt.Sprintf("%s%d", constClosureParam, i)
@@ -525,8 +545,7 @@ func constSliceIndices(s *syntax.SliceExpr, pos syntax.Pos) (idx [3]syntax.Expr,
 		idx[2] = nameOf(pos, name)
 		texts[2] = name
 	} else {
-		idx[2] = constLenOf(pos)
-		texts[2] = "len(" + constClosureParam + ")"
+		idx[2], texts[2] = length, lengthText
 	}
 	return idx, texts
 }
@@ -644,6 +663,18 @@ func infoHasConstView(info *types2.Info, files []*syntax.File) bool {
 	return false
 }
 
+func (fl *fileLower) ctConstLength(pos syntax.Pos) func() syntax.Expr {
+	visible := fl.ctBuiltinVisible("len")
+	return func() syntax.Expr {
+		arg := nameOf(pos, constClosureParam)
+		if visible {
+			return callOf(pos, fl.ctBuiltin(pos, "len"), []syntax.Expr{arg})
+		}
+		value := callOf(pos, fl.ctPkgSelector(pos, "reflect", "ValueOf"), []syntax.Expr{arg})
+		return callOf(pos, selOf(pos, value, "Len"), nil)
+	}
+}
+
 func (w ctWalker) ctConstSlice(s *syntax.SliceExpr) (syntax.Expr, []syntax.Stmt, bool) {
 	info := w.fl.pkg.info
 	if !info.LogosConstSlices[s] || !w.fl.constSliceIsWrappable(s) {
@@ -680,9 +711,7 @@ func (w ctWalker) ctConstSlice(s *syntax.SliceExpr) (syntax.Expr, []syntax.Stmt,
 		args = append(args, ix)
 		indices[i] = nameOf(pos, name)
 	}
-	length := func() syntax.Expr {
-		return callOf(pos, w.fl.ctBuiltin(pos, "len"), []syntax.Expr{nameOf(pos, constClosureParam)})
-	}
+	length := w.fl.ctConstLength(pos)
 	var target syntax.Expr = nameOf(pos, constClosureParam)
 	if indices[2] == nil {
 		indices[2] = length()
