@@ -186,9 +186,6 @@ func (p *Proxy) mergeCodeActions(pend pending, result any) any {
 		return result
 	}
 	st := p.autofixObserve(pend.path)
-	if pend.fixHas && (!st.open || st.version != pend.fixVersion) {
-		return []any{}
-	}
 	if !st.current || len(st.lines) == 0 {
 		return result
 	}
@@ -214,21 +211,9 @@ func (p *Proxy) mergeCodeActions(pend pending, result any) any {
 	return base
 }
 
-func (p *Proxy) docVersion(path string) (int, bool) {
-	p.st.mu.Lock()
-	defer p.st.mu.Unlock()
-	doc := p.st.docs[path]
-	if doc == nil {
-		return 0, false
-	}
-	return doc.version, true
-}
-
 type autofixState struct {
 	lines   [][]byte
 	src     []byte
-	version int
-	open    bool
 	current bool
 }
 
@@ -239,7 +224,7 @@ func (p *Proxy) autofixObserve(path string) autofixState {
 	if doc == nil {
 		return autofixState{}
 	}
-	st := autofixState{version: doc.version, open: true}
+	var st autofixState
 	if u == nil {
 		return st
 	}

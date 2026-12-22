@@ -111,14 +111,119 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 		}
 	}
 	pend := pending{method: m.Method, path: path, lw: lw, tb: tb, params: m.Params}
-	if m.Method == "textDocument/codeAction" {
-		pend.fixVersion, pend.fixHas = p.docVersion(path)
+	switch m.Method {
+	case "textDocument/codeAction", "textDocument/rename":
+		pend.edits = p.editSnapshot(tb)
 	}
 	if !p.track(m.ID, pend) {
 		p.fail(m.ID, codeRequestFailed, "too many pending requests")
 		return
 	}
 	p.send(p.server, out)
+}
+
+func (p *Proxy) editSnapshot(tb *tables) map[string]editRevision {
+	p.st.mu.Lock()
+	defer p.st.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	revs := make(map[string]editRevision, len(p.st.docs)+len(p.st.oversized))
+	for _, docs := range []map[string]*document{p.st.docs, p.st.oversized} {
+		for path, doc := range docs {
+			rev := editRevision{doc: doc, version: doc.version}
+			rev.virtual = p.virtualVersionLocked(tb.bySrc[path])
+			revs[path] = rev
+		}
+	}
+	return revs
+}
+
+func (p *Proxy) virtualVersionLocked(lw *lowered) int {
+	if lw == nil {
+		return 0
+	}
+	if vd := p.virt[lw.virt]; vd != nil && vd.lw == lw {
+		return vd.version
+	}
+	return 0
+}
+
+func (pend pending) currentSourceLocked(s *store, path string, version any) bool {
+	doc := s.docs[path]
+	if doc == nil {
+		doc = s.oversized[path]
+	}
+	rev := pend.edits[path]
+	if doc != rev.doc || doc != nil && doc.version != rev.version {
+		return false
+	}
+	if lw := pend.tb.bySrc[path]; lw != nil && !lw.fresh {
+		return false
+	}
+	if version == nil || doc == nil {
+		return true
+	}
+	v, ok := number(version)
+	return ok && v == rev.version
+}
+
+func (pend pending) validEditLocked(s *store, edit map[string]any) bool {
+	target := func(uri string, version any) bool {
+		path, err := uriPath(uri)
+		return err == nil && pend.currentSourceLocked(s, path, version)
+	}
+	changes, _ := edit["changes"].(map[string]any)
+	for uri := range changes {
+		if !target(uri, nil) {
+			return false
+		}
+	}
+	entries, _ := edit["documentChanges"].([]any)
+	for _, entry := range entries {
+		op, _ := entry.(map[string]any)
+		if td, ok := op["textDocument"].(map[string]any); ok {
+			uri, _ := td["uri"].(string)
+			if !target(uri, td["version"]) {
+				return false
+			}
+			continue
+		}
+		for _, key := range []string{"uri", "oldUri", "newUri"} {
+			if uri, ok := op[key].(string); ok && !target(uri, nil) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (p *Proxy) currentEdits(pend pending, result any) any {
+	p.st.mu.Lock()
+	defer p.st.mu.Unlock()
+	current := pend.currentSourceLocked(&p.st, pend.path, nil)
+	if pend.method == "textDocument/rename" {
+		edit, _ := result.(map[string]any)
+		if !current || !pend.validEditLocked(&p.st, edit) {
+			return nil
+		}
+		return result
+	}
+	if !current {
+		return []any{}
+	}
+	actions, ok := result.([]any)
+	if !ok {
+		return result
+	}
+	kept := actions[:0]
+	for _, action := range actions {
+		obj, _ := action.(map[string]any)
+		if edit, ok := obj["edit"].(map[string]any); ok && !pend.validEditLocked(&p.st, edit) {
+			continue
+		}
+		kept = append(kept, action)
+	}
+	return kept
 }
 
 func (p *Proxy) absent(m *message, path string) {
@@ -189,7 +294,19 @@ func (p *Proxy) serverResponse(ctx context.Context, m *message) {
 		p.finish(m.ID)
 		return
 	}
-	result = p.finishResult(pend, pend.tb.toSource().rewrite(prepareResult(pend, result), pend.lw))
+	w := pend.tb.toSource()
+	w.edits = pend.edits
+	result = p.finishResult(pend, w.rewrite(prepareResult(pend, result), pend.lw))
+	if pend.edits != nil {
+		result = p.currentEdits(pend, result)
+		p.mu.Lock()
+		_, active := p.pending[string(m.ID)]
+		p.mu.Unlock()
+		if !active {
+			p.fail(m.ID, codeRequestCancelled, "request canceled")
+			return
+		}
+	}
 	if p.opts.Hints != nil && servesHints(pend.method) && p.spawnHints(ctx, m.ID, pend, result) {
 		return
 	}

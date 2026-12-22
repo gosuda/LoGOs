@@ -62,14 +62,19 @@ type serverDiags struct {
 	raw     json.RawMessage
 }
 
+type editRevision struct {
+	doc     *document
+	version int
+	virtual int
+}
+
 type pending struct {
-	method     string
-	path       string
-	lw         *lowered
-	tb         *tables
-	params     json.RawMessage
-	fixVersion int
-	fixHas     bool
+	method string
+	path   string
+	lw     *lowered
+	tb     *tables
+	params json.RawMessage
+	edits  map[string]editRevision
 }
 
 type Proxy struct {
