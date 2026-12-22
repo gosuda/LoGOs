@@ -10,10 +10,22 @@ import (
 	"strings"
 )
 
+// A replay log must preserve the spelling and order of file operations even
+// outside the root: any path component could become a symlink into the root.
+// Only the directory prefix shared with the previous file is redundant.
 type testInputLog struct {
 	root    string
 	prevDir string
 	save    *bytes.Buffer
+}
+
+func newTestInputLog(root string, save []*bytes.Buffer) testInputLog {
+	log := testInputLog{root: root}
+	if len(save) != 0 && save[0] != nil {
+		log.save = save[0]
+		log.save.Write(testlogMagic)
+	}
+	return log
 }
 
 func (log *testInputLog) parse(line []byte) (op, name string, ok bool) {

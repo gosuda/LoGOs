@@ -1,0 +1,62 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+env GOARCH=arm64
+mkdir before
+cd sdk
+cp go.mod logos.toml sdk.lgo ../before
+
+# Answer calls the comptime generic Probe[Shared]. The instance is ownable
+# by package sdk, so lowering prints it in a generated helper file of sdk
+# and rewrites the call to Probe_logosct_<hash>. CompiledGoFiles must carry
+# that helper file: compiling only sdk.go leaves Probe_logosct_<hash>
+# undefined in Answer.
+# Compile the emitted files after list has removed its staging directory,
+# with a plain Go check that exercises the lowered Answer signature.
+env GOOS=android
+logos list -compiled -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+stdout 'sdk\.go"'
+! stdout '\.lgo'
+cp stdout $WORK/sdk.args
+go tool compile -o $WORK/sdk.o @$WORK/sdk.args ../check/sdk.go
+cd ..
+go tool compile -o $WORK/sdk.o @$WORK/sdk.args check/sdk.go
+cd sdk
+logos list -compiled -export -f '{{range .CompiledGoFiles}}{{printf "%q\n" .}}{{end}}' .
+cmp stdout $WORK/sdk.args
+go tool compile -o $WORK/sdk.o @$WORK/sdk.args ../check/sdk.go
+
+# The package directory retains the original source names and contents.
+! exists sdk.go
+cmp go.mod ../before/go.mod
+cmp logos.toml ../before/logos.toml
+cmp sdk.lgo ../before/sdk.lgo
+
+-- sdk/go.mod --
+module example.com/sdk
+
+go 1.27
+-- sdk/logos.toml --
+[build]
+cgo = "forbid"
+-- sdk/sdk.lgo --
+package sdk
+
+import "comptime"
+
+type Shared struct{ N int }
+
+func Probe[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return key + 41
+	}
+	return -1
+}
+
+func Answer(key int) int { return Probe[Shared](key) }
+-- check/sdk.go --
+package sdk
+
+var _ func(int) int = Answer

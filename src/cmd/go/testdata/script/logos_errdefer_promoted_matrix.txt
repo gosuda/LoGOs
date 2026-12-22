@@ -1,0 +1,7937 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Whole evaluation-order matrix for errdefer/defer?/scope-defer on
+# promoted methods: receiver shape x method kind, including pointer-variable
+# and embedded-pointer reassignment from argument calls, distinguishable
+# explicit generic arguments (Gen[any] vs inferred Gen), call bases, and
+# nested-block mutations for scope defer. Each cell compares plain Go defer
+# (oracle) against the LoGOs form, natively and ejected.
+cd m
+
+logos run .
+cmp stdout want.txt
+cp stdout run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout ../run-stdout.txt
+
+-- m/want.txt --
+ok addrV-val-errdefer
+ok addrV-val-defertry
+ok addrV-val-scope
+ok addrV-ptr-errdefer
+ok addrV-ptr-defertry
+ok addrV-ptr-scope
+ok addrV-gen-errdefer
+ok addrV-gen-defertry
+ok addrV-gen-scope
+ok addrV-pgen-errdefer
+ok addrV-pgen-defertry
+ok addrV-pgen-scope
+ok addrV-genExp-errdefer
+ok addrV-genExp-defertry
+ok addrV-genExp-scope
+ok addrV-pgenExp-errdefer
+ok addrV-pgenExp-defertry
+ok addrV-pgenExp-scope
+ok callV-val-errdefer
+ok callV-val-defertry
+ok callV-val-scope
+ok callV-gen-errdefer
+ok callV-gen-defertry
+ok callV-gen-scope
+ok callV-genExp-errdefer
+ok callV-genExp-defertry
+ok callV-genExp-scope
+ok ptrV-val-errdefer
+ok ptrV-val-defertry
+ok ptrV-val-scope
+ok ptrV-ptr-errdefer
+ok ptrV-ptr-defertry
+ok ptrV-ptr-scope
+ok ptrV-gen-errdefer
+ok ptrV-gen-defertry
+ok ptrV-gen-scope
+ok ptrV-pgen-errdefer
+ok ptrV-pgen-defertry
+ok ptrV-pgen-scope
+ok ptrV-genExp-errdefer
+ok ptrV-genExp-defertry
+ok ptrV-genExp-scope
+ok ptrV-pgenExp-errdefer
+ok ptrV-pgenExp-defertry
+ok ptrV-pgenExp-scope
+ok ptrVReassign-val-errdefer
+ok ptrVReassign-val-defertry
+ok ptrVReassign-val-scope
+ok ptrVReassign-ptr-errdefer
+ok ptrVReassign-ptr-defertry
+ok ptrVReassign-ptr-scope
+ok ptrVReassign-gen-errdefer
+ok ptrVReassign-gen-defertry
+ok ptrVReassign-gen-scope
+ok ptrVReassign-pgen-errdefer
+ok ptrVReassign-pgen-defertry
+ok ptrVReassign-pgen-scope
+ok ptrVReassign-genExp-errdefer
+ok ptrVReassign-genExp-defertry
+ok ptrVReassign-genExp-scope
+ok ptrVReassign-pgenExp-errdefer
+ok ptrVReassign-pgenExp-defertry
+ok ptrVReassign-pgenExp-scope
+ok callPtrV-val-errdefer
+ok callPtrV-val-defertry
+ok callPtrV-val-scope
+ok callPtrV-ptr-errdefer
+ok callPtrV-ptr-defertry
+ok callPtrV-ptr-scope
+ok callPtrV-gen-errdefer
+ok callPtrV-gen-defertry
+ok callPtrV-gen-scope
+ok callPtrV-pgen-errdefer
+ok callPtrV-pgen-defertry
+ok callPtrV-pgen-scope
+ok callPtrV-genExp-errdefer
+ok callPtrV-genExp-defertry
+ok callPtrV-genExp-scope
+ok callPtrV-pgenExp-errdefer
+ok callPtrV-pgenExp-defertry
+ok callPtrV-pgenExp-scope
+ok callPtrVReassign-val-errdefer
+ok callPtrVReassign-val-defertry
+ok callPtrVReassign-val-scope
+ok callPtrVReassign-ptr-errdefer
+ok callPtrVReassign-ptr-defertry
+ok callPtrVReassign-ptr-scope
+ok callPtrVReassign-gen-errdefer
+ok callPtrVReassign-gen-defertry
+ok callPtrVReassign-gen-scope
+ok callPtrVReassign-pgen-errdefer
+ok callPtrVReassign-pgen-defertry
+ok callPtrVReassign-pgen-scope
+ok callPtrVReassign-genExp-errdefer
+ok callPtrVReassign-genExp-defertry
+ok callPtrVReassign-genExp-scope
+ok callPtrVReassign-pgenExp-errdefer
+ok callPtrVReassign-pgenExp-defertry
+ok callPtrVReassign-pgenExp-scope
+ok localHV-val-errdefer
+ok localHV-val-defertry
+ok localHV-val-scope
+ok localHV-ptr-errdefer
+ok localHV-ptr-defertry
+ok localHV-ptr-scope
+ok localHV-gen-errdefer
+ok localHV-gen-defertry
+ok localHV-gen-scope
+ok localHV-pgen-errdefer
+ok localHV-pgen-defertry
+ok localHV-pgen-scope
+ok localHV-genExp-errdefer
+ok localHV-genExp-defertry
+ok localHV-genExp-scope
+ok localHV-pgenExp-errdefer
+ok localHV-pgenExp-defertry
+ok localHV-pgenExp-scope
+ok localHP-val-errdefer
+ok localHP-val-defertry
+ok localHP-val-scope
+ok localHP-ptr-errdefer
+ok localHP-ptr-defertry
+ok localHP-ptr-scope
+ok localHP-gen-errdefer
+ok localHP-gen-defertry
+ok localHP-gen-scope
+ok localHP-pgen-errdefer
+ok localHP-pgen-defertry
+ok localHP-pgen-scope
+ok localHP-genExp-errdefer
+ok localHP-genExp-defertry
+ok localHP-genExp-scope
+ok localHP-pgenExp-errdefer
+ok localHP-pgenExp-defertry
+ok localHP-pgenExp-scope
+ok localHPReassignEmb-val-errdefer
+ok localHPReassignEmb-val-defertry
+ok localHPReassignEmb-val-scope
+ok localHPReassignEmb-ptr-errdefer
+ok localHPReassignEmb-ptr-defertry
+ok localHPReassignEmb-ptr-scope
+ok localHPReassignEmb-gen-errdefer
+ok localHPReassignEmb-gen-defertry
+ok localHPReassignEmb-gen-scope
+ok localHPReassignEmb-pgen-errdefer
+ok localHPReassignEmb-pgen-defertry
+ok localHPReassignEmb-pgen-scope
+ok localHPReassignEmb-genExp-errdefer
+ok localHPReassignEmb-genExp-defertry
+ok localHPReassignEmb-genExp-scope
+ok localHPReassignEmb-pgenExp-errdefer
+ok localHPReassignEmb-pgenExp-defertry
+ok localHPReassignEmb-pgenExp-scope
+ok localHI-if-errdefer
+ok localHI-if-defertry
+ok localHI-if-scope
+ok ptrHV-val-errdefer
+ok ptrHV-val-defertry
+ok ptrHV-val-scope
+ok ptrHV-ptr-errdefer
+ok ptrHV-ptr-defertry
+ok ptrHV-ptr-scope
+ok ptrHV-gen-errdefer
+ok ptrHV-gen-defertry
+ok ptrHV-gen-scope
+ok ptrHV-pgen-errdefer
+ok ptrHV-pgen-defertry
+ok ptrHV-pgen-scope
+ok ptrHV-genExp-errdefer
+ok ptrHV-genExp-defertry
+ok ptrHV-genExp-scope
+ok ptrHV-pgenExp-errdefer
+ok ptrHV-pgenExp-defertry
+ok ptrHV-pgenExp-scope
+ok ptrHVReassign-val-errdefer
+ok ptrHVReassign-val-defertry
+ok ptrHVReassign-val-scope
+ok ptrHVReassign-ptr-errdefer
+ok ptrHVReassign-ptr-defertry
+ok ptrHVReassign-ptr-scope
+ok ptrHVReassign-gen-errdefer
+ok ptrHVReassign-gen-defertry
+ok ptrHVReassign-gen-scope
+ok ptrHVReassign-pgen-errdefer
+ok ptrHVReassign-pgen-defertry
+ok ptrHVReassign-pgen-scope
+ok ptrHVReassign-genExp-errdefer
+ok ptrHVReassign-genExp-defertry
+ok ptrHVReassign-genExp-scope
+ok ptrHVReassign-pgenExp-errdefer
+ok ptrHVReassign-pgenExp-defertry
+ok ptrHVReassign-pgenExp-scope
+ok ptrHP-val-errdefer
+ok ptrHP-val-defertry
+ok ptrHP-val-scope
+ok ptrHP-ptr-errdefer
+ok ptrHP-ptr-defertry
+ok ptrHP-ptr-scope
+ok ptrHP-gen-errdefer
+ok ptrHP-gen-defertry
+ok ptrHP-gen-scope
+ok ptrHP-pgen-errdefer
+ok ptrHP-pgen-defertry
+ok ptrHP-pgen-scope
+ok ptrHP-genExp-errdefer
+ok ptrHP-genExp-defertry
+ok ptrHP-genExp-scope
+ok ptrHP-pgenExp-errdefer
+ok ptrHP-pgenExp-defertry
+ok ptrHP-pgenExp-scope
+ok ptrHPReassignVar-val-errdefer
+ok ptrHPReassignVar-val-defertry
+ok ptrHPReassignVar-val-scope
+ok ptrHPReassignVar-ptr-errdefer
+ok ptrHPReassignVar-ptr-defertry
+ok ptrHPReassignVar-ptr-scope
+ok ptrHPReassignVar-gen-errdefer
+ok ptrHPReassignVar-gen-defertry
+ok ptrHPReassignVar-gen-scope
+ok ptrHPReassignVar-pgen-errdefer
+ok ptrHPReassignVar-pgen-defertry
+ok ptrHPReassignVar-pgen-scope
+ok ptrHPReassignVar-genExp-errdefer
+ok ptrHPReassignVar-genExp-defertry
+ok ptrHPReassignVar-genExp-scope
+ok ptrHPReassignVar-pgenExp-errdefer
+ok ptrHPReassignVar-pgenExp-defertry
+ok ptrHPReassignVar-pgenExp-scope
+ok ptrHPReassignEmb-val-errdefer
+ok ptrHPReassignEmb-val-defertry
+ok ptrHPReassignEmb-val-scope
+ok ptrHPReassignEmb-ptr-errdefer
+ok ptrHPReassignEmb-ptr-defertry
+ok ptrHPReassignEmb-ptr-scope
+ok ptrHPReassignEmb-gen-errdefer
+ok ptrHPReassignEmb-gen-defertry
+ok ptrHPReassignEmb-gen-scope
+ok ptrHPReassignEmb-pgen-errdefer
+ok ptrHPReassignEmb-pgen-defertry
+ok ptrHPReassignEmb-pgen-scope
+ok ptrHPReassignEmb-genExp-errdefer
+ok ptrHPReassignEmb-genExp-defertry
+ok ptrHPReassignEmb-genExp-scope
+ok ptrHPReassignEmb-pgenExp-errdefer
+ok ptrHPReassignEmb-pgenExp-defertry
+ok ptrHPReassignEmb-pgenExp-scope
+ok callPtrHPReassignEmb-val-errdefer
+ok callPtrHPReassignEmb-val-defertry
+ok callPtrHPReassignEmb-val-scope
+ok callPtrHPReassignEmb-ptr-errdefer
+ok callPtrHPReassignEmb-ptr-defertry
+ok callPtrHPReassignEmb-ptr-scope
+ok callPtrHPReassignEmb-gen-errdefer
+ok callPtrHPReassignEmb-gen-defertry
+ok callPtrHPReassignEmb-gen-scope
+ok callPtrHPReassignEmb-pgen-errdefer
+ok callPtrHPReassignEmb-pgen-defertry
+ok callPtrHPReassignEmb-pgen-scope
+ok callPtrHPReassignEmb-genExp-errdefer
+ok callPtrHPReassignEmb-genExp-defertry
+ok callPtrHPReassignEmb-genExp-scope
+ok callPtrHPReassignEmb-pgenExp-errdefer
+ok callPtrHPReassignEmb-pgenExp-defertry
+ok callPtrHPReassignEmb-pgenExp-scope
+ok ptrHI-if-errdefer
+ok ptrHI-if-defertry
+ok ptrHI-if-scope
+ok ptrHIReassign-if-errdefer
+ok ptrHIReassign-if-defertry
+ok ptrHIReassign-if-scope
+ok callPtrHI-if-errdefer
+ok callPtrHI-if-defertry
+ok callPtrHI-if-scope
+ok callPtrHIReassign-if-errdefer
+ok callPtrHIReassign-if-defertry
+ok callPtrHIReassign-if-scope
+ok twoHP-val-errdefer
+ok twoHP-val-defertry
+ok twoHP-val-scope
+ok twoHP-ptr-errdefer
+ok twoHP-ptr-defertry
+ok twoHP-ptr-scope
+ok twoHP-gen-errdefer
+ok twoHP-gen-defertry
+ok twoHP-gen-scope
+ok twoHP-pgen-errdefer
+ok twoHP-pgen-defertry
+ok twoHP-pgen-scope
+ok twoHP-genExp-errdefer
+ok twoHP-genExp-defertry
+ok twoHP-genExp-scope
+ok twoHP-pgenExp-errdefer
+ok twoHP-pgenExp-defertry
+ok twoHP-pgenExp-scope
+ok twoHPReassignEmb-val-errdefer
+ok twoHPReassignEmb-val-defertry
+ok twoHPReassignEmb-val-scope
+ok twoHPReassignEmb-ptr-errdefer
+ok twoHPReassignEmb-ptr-defertry
+ok twoHPReassignEmb-ptr-scope
+ok twoHPReassignEmb-gen-errdefer
+ok twoHPReassignEmb-gen-defertry
+ok twoHPReassignEmb-gen-scope
+ok twoHPReassignEmb-pgen-errdefer
+ok twoHPReassignEmb-pgen-defertry
+ok twoHPReassignEmb-pgen-scope
+ok twoHPReassignEmb-genExp-errdefer
+ok twoHPReassignEmb-genExp-defertry
+ok twoHPReassignEmb-genExp-scope
+ok twoHPReassignEmb-pgenExp-errdefer
+ok twoHPReassignEmb-pgenExp-defertry
+ok twoHPReassignEmb-pgenExp-scope
+ok ptrTwoHP-val-errdefer
+ok ptrTwoHP-val-defertry
+ok ptrTwoHP-val-scope
+ok ptrTwoHP-ptr-errdefer
+ok ptrTwoHP-ptr-defertry
+ok ptrTwoHP-ptr-scope
+ok ptrTwoHP-gen-errdefer
+ok ptrTwoHP-gen-defertry
+ok ptrTwoHP-gen-scope
+ok ptrTwoHP-pgen-errdefer
+ok ptrTwoHP-pgen-defertry
+ok ptrTwoHP-pgen-scope
+ok ptrTwoHP-genExp-errdefer
+ok ptrTwoHP-genExp-defertry
+ok ptrTwoHP-genExp-scope
+ok ptrTwoHP-pgenExp-errdefer
+ok ptrTwoHP-pgenExp-defertry
+ok ptrTwoHP-pgenExp-scope
+ok ptrTwoHPReassignVar-val-errdefer
+ok ptrTwoHPReassignVar-val-defertry
+ok ptrTwoHPReassignVar-val-scope
+ok ptrTwoHPReassignVar-ptr-errdefer
+ok ptrTwoHPReassignVar-ptr-defertry
+ok ptrTwoHPReassignVar-ptr-scope
+ok ptrTwoHPReassignVar-gen-errdefer
+ok ptrTwoHPReassignVar-gen-defertry
+ok ptrTwoHPReassignVar-gen-scope
+ok ptrTwoHPReassignVar-pgen-errdefer
+ok ptrTwoHPReassignVar-pgen-defertry
+ok ptrTwoHPReassignVar-pgen-scope
+ok ptrTwoHPReassignVar-genExp-errdefer
+ok ptrTwoHPReassignVar-genExp-defertry
+ok ptrTwoHPReassignVar-genExp-scope
+ok ptrTwoHPReassignVar-pgenExp-errdefer
+ok ptrTwoHPReassignVar-pgenExp-defertry
+ok ptrTwoHPReassignVar-pgenExp-scope
+ok ifaceVar-if-errdefer
+ok ifaceVar-if-defertry
+ok ifaceVar-if-scope
+ok localHGv-gm-errdefer
+ok localHGv-gm-defertry
+ok localHGv-gm-scope
+ok localHGv-gpm-errdefer
+ok localHGv-gpm-defertry
+ok localHGv-gpm-scope
+ok localHGp-gm-errdefer
+ok localHGp-gm-defertry
+ok localHGp-gm-scope
+ok localHGp-gpm-errdefer
+ok localHGp-gpm-defertry
+ok localHGp-gpm-scope
+ok localHGpReassignEmb-gm-errdefer
+ok localHGpReassignEmb-gm-defertry
+ok localHGpReassignEmb-gm-scope
+ok localHGpReassignEmb-gpm-errdefer
+ok localHGpReassignEmb-gpm-defertry
+ok localHGpReassignEmb-gpm-scope
+ok ptrHGp-gm-errdefer
+ok ptrHGp-gm-defertry
+ok ptrHGp-gm-scope
+ok ptrHGp-gpm-errdefer
+ok ptrHGp-gpm-defertry
+ok ptrHGp-gpm-scope
+ok ptrHGpReassignVar-gm-errdefer
+ok ptrHGpReassignVar-gm-defertry
+ok ptrHGpReassignVar-gm-scope
+ok ptrHGpReassignVar-gpm-errdefer
+ok ptrHGpReassignVar-gpm-defertry
+ok ptrHGpReassignVar-gpm-scope
+ok ptrHGI-if-errdefer
+ok ptrHGI-if-defertry
+ok ptrHGI-if-scope
+ok ptrHGIReassign-if-errdefer
+ok ptrHGIReassign-if-defertry
+ok ptrHGIReassign-if-scope
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+)
+
+var log []string
+
+var failed bool
+
+var errFail = errors.New("fail")
+
+func ev(s string) { log = append(log, s) }
+
+func check(name, plain, logos string) {
+	if plain != logos {
+		fmt.Printf("FAIL %s: plain=%s logos=%s\n", name, plain, logos)
+		failed = true
+		return
+	}
+	fmt.Println("ok", name)
+}
+
+func run(f func() error) string {
+	log = nil
+	var retErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				ev("PANIC")
+			}
+		}()
+		retErr = f()
+	}()
+	if retErr != nil {
+		ev("err:" + retErr.Error())
+	}
+	s := fmt.Sprint(log)
+	log = nil
+	return s
+}
+
+func arg(tag string, n int, f func()) int {
+	ev(fmt.Sprintf("arg:%s:%d", tag, n))
+	f()
+	return n
+}
+
+type V struct{ N int }
+
+func (v V) Val(n int) error { ev(fmt.Sprintf("val:%d:%d", v.N, n)); return nil }
+
+func (v *V) Ptr(n int) error { ev(fmt.Sprintf("ptr:%d:%d", v.N, n)); return nil }
+
+func (v V) Gen[T any](x T) error { ev(fmt.Sprintf("gen:%d:%T:%v", v.N, []T{}, x)); return nil }
+
+func (v *V) PGen[T any](x T) error { ev(fmt.Sprintf("pgen:%d:%T:%v", v.N, []T{}, x)); return nil }
+
+type I interface{ If(int) error }
+
+type E int
+
+func (e E) If(n int) error { ev(fmt.Sprintf("if:%d:%d", int(e), n)); return nil }
+
+type HV struct{ V }
+
+type HP struct{ *V }
+
+type HI struct{ I }
+
+type Two struct{ HP }
+
+type G[T any] struct{ N int }
+
+func (g G[T]) GM(x T) error { ev(fmt.Sprintf("gm:%d:%v", g.N, x)); return nil }
+
+func (g *G[T]) GPM(x T) error { ev(fmt.Sprintf("gpm:%d:%v", g.N, x)); return nil }
+
+type HGv struct{ G[int] }
+
+type HGp struct{ *G[int] }
+
+type HGI struct{ I }
+
+var gV = &V{1}
+
+var gHP = &HP{&V{1}}
+
+var gHI = &HI{E(1)}
+
+func mkV() V { ev("mkV"); return V{1} }
+
+func getV() *V { ev("getV"); return gV }
+
+func getHP() *HP { ev("getHP"); return gHP }
+
+func getHI() *HI { ev("getHI"); return gHI }
+
+//logos:allow(slop::discarded_error)
+func c2() error {
+	v := V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c1() (err error) {
+	v := V{1}
+	errdefer v.Val(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c4() error {
+	v := V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c3() error {
+	v := V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c6() error {
+	v := V{1}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c5() error {
+	v := V{1}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c8() error {
+	v := V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c7() (err error) {
+	v := V{1}
+	errdefer v.Ptr(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c10() error {
+	v := V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c9() error {
+	v := V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c12() error {
+	v := V{1}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c11() error {
+	v := V{1}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c14() error {
+	v := V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c13() (err error) {
+	v := V{1}
+	errdefer v.Gen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c16() error {
+	v := V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c15() error {
+	v := V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c18() error {
+	v := V{1}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c17() error {
+	v := V{1}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c20() error {
+	v := V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c19() (err error) {
+	v := V{1}
+	errdefer v.PGen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c22() error {
+	v := V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c21() error {
+	v := V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c24() error {
+	v := V{1}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c23() error {
+	v := V{1}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c26() error {
+	v := V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c25() (err error) {
+	v := V{1}
+	errdefer v.Gen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c28() error {
+	v := V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c27() error {
+	v := V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c30() error {
+	v := V{1}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c29() error {
+	v := V{1}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c32() error {
+	v := V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c31() (err error) {
+	v := V{1}
+	errdefer v.PGen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c34() error {
+	v := V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c33() error {
+	v := V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c36() error {
+	v := V{1}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c35() error {
+	v := V{1}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c38() error {
+	defer mkV().Val(arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c37() (err error) {
+	errdefer mkV().Val(arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c40() error {
+	defer mkV().Val(arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c39() error {
+	defer mkV().Val(arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c42() error {
+	func() {
+		defer mkV().Val(arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c41() error {
+	{
+		scope defer mkV().Val(arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c44() error {
+	defer mkV().Gen(arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c43() (err error) {
+	errdefer mkV().Gen(arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c46() error {
+	defer mkV().Gen(arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c45() error {
+	defer mkV().Gen(arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c48() error {
+	func() {
+		defer mkV().Gen(arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c47() error {
+	{
+		scope defer mkV().Gen(arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c50() error {
+	defer mkV().Gen[any](arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c49() (err error) {
+	errdefer mkV().Gen[any](arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c52() error {
+	defer mkV().Gen[any](arg("a", 7, func() { ev("u") }))
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c51() error {
+	defer mkV().Gen[any](arg("a", 7, func() { ev("u") }))?
+	ev("body")
+	ev("w")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c54() error {
+	func() {
+		defer mkV().Gen[any](arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c53() error {
+	{
+		scope defer mkV().Gen[any](arg("a", 7, func() { ev("u") }))
+		ev("body")
+		ev("w")
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c56() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c55() (err error) {
+	v := &V{1}
+	errdefer v.Val(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c58() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c57() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c60() error {
+	v := &V{1}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c59() error {
+	v := &V{1}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c62() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c61() (err error) {
+	v := &V{1}
+	errdefer v.Ptr(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c64() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c63() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c66() error {
+	v := &V{1}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c65() error {
+	v := &V{1}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c68() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c67() (err error) {
+	v := &V{1}
+	errdefer v.Gen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c70() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c69() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c72() error {
+	v := &V{1}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c71() error {
+	v := &V{1}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c74() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c73() (err error) {
+	v := &V{1}
+	errdefer v.PGen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c76() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c75() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c78() error {
+	v := &V{1}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c77() error {
+	v := &V{1}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c80() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c79() (err error) {
+	v := &V{1}
+	errdefer v.Gen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c82() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c81() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c84() error {
+	v := &V{1}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c83() error {
+	v := &V{1}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c86() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c85() (err error) {
+	v := &V{1}
+	errdefer v.PGen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c88() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c87() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c90() error {
+	v := &V{1}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c89() error {
+	v := &V{1}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.N = 2 }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c92() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c91() (err error) {
+	v := &V{1}
+	errdefer v.Val(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c94() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c93() error {
+	v := &V{1}
+	defer v.Val(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c96() error {
+	v := &V{1}
+	func() {
+		defer v.Val(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c95() error {
+	v := &V{1}
+	{
+		scope defer v.Val(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c98() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c97() (err error) {
+	v := &V{1}
+	errdefer v.Ptr(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c100() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c99() error {
+	v := &V{1}
+	defer v.Ptr(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c102() error {
+	v := &V{1}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c101() error {
+	v := &V{1}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c104() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c103() (err error) {
+	v := &V{1}
+	errdefer v.Gen(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c106() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c105() error {
+	v := &V{1}
+	defer v.Gen(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c108() error {
+	v := &V{1}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c107() error {
+	v := &V{1}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c110() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c109() (err error) {
+	v := &V{1}
+	errdefer v.PGen(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c112() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c111() error {
+	v := &V{1}
+	defer v.PGen(arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c114() error {
+	v := &V{1}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c113() error {
+	v := &V{1}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c116() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c115() (err error) {
+	v := &V{1}
+	errdefer v.Gen[any](arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c118() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c117() error {
+	v := &V{1}
+	defer v.Gen[any](arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c120() error {
+	v := &V{1}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c119() error {
+	v := &V{1}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c122() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c121() (err error) {
+	v := &V{1}
+	errdefer v.PGen[any](arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c124() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v = &V{2} }))
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c123() error {
+	v := &V{1}
+	defer v.PGen[any](arg("a", 7, func() { v = &V{2} }))?
+	ev("body")
+	v.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c126() error {
+	v := &V{1}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c125() error {
+	v := &V{1}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v = &V{2} }))
+		ev("body")
+		v.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c128() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c127() (err error) {
+	gV = &V{1}
+	errdefer getV().Val(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c130() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c129() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c132() error {
+	gV = &V{1}
+	func() {
+		defer getV().Val(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c131() error {
+	gV = &V{1}
+	{
+		scope defer getV().Val(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c134() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c133() (err error) {
+	gV = &V{1}
+	errdefer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c136() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c135() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c138() error {
+	gV = &V{1}
+	func() {
+		defer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c137() error {
+	gV = &V{1}
+	{
+		scope defer getV().Ptr(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c140() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c139() (err error) {
+	gV = &V{1}
+	errdefer getV().Gen(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c142() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c141() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c144() error {
+	gV = &V{1}
+	func() {
+		defer getV().Gen(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c143() error {
+	gV = &V{1}
+	{
+		scope defer getV().Gen(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c146() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c145() (err error) {
+	gV = &V{1}
+	errdefer getV().PGen(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c148() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c147() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c150() error {
+	gV = &V{1}
+	func() {
+		defer getV().PGen(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c149() error {
+	gV = &V{1}
+	{
+		scope defer getV().PGen(arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c152() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c151() (err error) {
+	gV = &V{1}
+	errdefer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c154() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c153() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c156() error {
+	gV = &V{1}
+	func() {
+		defer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c155() error {
+	gV = &V{1}
+	{
+		scope defer getV().Gen[any](arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c158() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c157() (err error) {
+	gV = &V{1}
+	errdefer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c160() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c159() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c162() error {
+	gV = &V{1}
+	func() {
+		defer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c161() error {
+	gV = &V{1}
+	{
+		scope defer getV().PGen[any](arg("a", 7, func() { gV.N = 2 }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c164() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c163() (err error) {
+	gV = &V{1}
+	errdefer getV().Val(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c166() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c165() error {
+	gV = &V{1}
+	defer getV().Val(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c168() error {
+	gV = &V{1}
+	func() {
+		defer getV().Val(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c167() error {
+	gV = &V{1}
+	{
+		scope defer getV().Val(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c170() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c169() (err error) {
+	gV = &V{1}
+	errdefer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c172() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c171() error {
+	gV = &V{1}
+	defer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c174() error {
+	gV = &V{1}
+	func() {
+		defer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c173() error {
+	gV = &V{1}
+	{
+		scope defer getV().Ptr(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c176() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c175() (err error) {
+	gV = &V{1}
+	errdefer getV().Gen(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c178() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c177() error {
+	gV = &V{1}
+	defer getV().Gen(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c180() error {
+	gV = &V{1}
+	func() {
+		defer getV().Gen(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c179() error {
+	gV = &V{1}
+	{
+		scope defer getV().Gen(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c182() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c181() (err error) {
+	gV = &V{1}
+	errdefer getV().PGen(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c184() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c183() error {
+	gV = &V{1}
+	defer getV().PGen(arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c186() error {
+	gV = &V{1}
+	func() {
+		defer getV().PGen(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c185() error {
+	gV = &V{1}
+	{
+		scope defer getV().PGen(arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c188() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c187() (err error) {
+	gV = &V{1}
+	errdefer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c190() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c189() error {
+	gV = &V{1}
+	defer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c192() error {
+	gV = &V{1}
+	func() {
+		defer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c191() error {
+	gV = &V{1}
+	{
+		scope defer getV().Gen[any](arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c194() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c193() (err error) {
+	gV = &V{1}
+	errdefer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c196() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c195() error {
+	gV = &V{1}
+	defer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))?
+	ev("body")
+	gV.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c198() error {
+	gV = &V{1}
+	func() {
+		defer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c197() error {
+	gV = &V{1}
+	{
+		scope defer getV().PGen[any](arg("a", 7, func() { gV = &V{2} }))
+		ev("body")
+		gV.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c200() error {
+	v := HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c199() (err error) {
+	v := HV{V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c202() error {
+	v := HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c201() error {
+	v := HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c204() error {
+	v := HV{V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c203() error {
+	v := HV{V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c206() error {
+	v := HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c205() (err error) {
+	v := HV{V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c208() error {
+	v := HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c207() error {
+	v := HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c210() error {
+	v := HV{V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c209() error {
+	v := HV{V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c212() error {
+	v := HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c211() (err error) {
+	v := HV{V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c214() error {
+	v := HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c213() error {
+	v := HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c216() error {
+	v := HV{V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c215() error {
+	v := HV{V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c218() error {
+	v := HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c217() (err error) {
+	v := HV{V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c220() error {
+	v := HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c219() error {
+	v := HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c222() error {
+	v := HV{V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c221() error {
+	v := HV{V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c224() error {
+	v := HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c223() (err error) {
+	v := HV{V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c226() error {
+	v := HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c225() error {
+	v := HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c228() error {
+	v := HV{V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c227() error {
+	v := HV{V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c230() error {
+	v := HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c229() (err error) {
+	v := HV{V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c232() error {
+	v := HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c231() error {
+	v := HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c234() error {
+	v := HV{V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c233() error {
+	v := HV{V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c236() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c235() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c238() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c237() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c240() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c239() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c242() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c241() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c244() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c243() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c246() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c245() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c248() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c247() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c250() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c249() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c252() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c251() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c254() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c253() (err error) {
+	v := HP{&V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c256() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c255() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c258() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c257() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c260() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c259() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c262() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c261() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c264() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c263() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c266() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c265() (err error) {
+	v := HP{&V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c268() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c267() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c270() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c269() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c272() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c271() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c274() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c273() error {
+	v := HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c276() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c275() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c278() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c277() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c280() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c279() error {
+	v := HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c282() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c281() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c284() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c283() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c286() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c285() error {
+	v := HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c288() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c287() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c290() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c289() (err error) {
+	v := HP{&V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c292() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c291() error {
+	v := HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c294() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c293() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c296() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c295() (err error) {
+	v := HP{&V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c298() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c297() error {
+	v := HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c300() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c299() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c302() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c301() (err error) {
+	v := HP{&V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c304() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c303() error {
+	v := HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c306() error {
+	v := HP{&V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c305() error {
+	v := HP{&V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c308() error {
+	v := HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c307() (err error) {
+	v := HI{E(1)}
+	errdefer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c310() error {
+	v := HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c309() error {
+	v := HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c312() error {
+	v := HI{E(1)}
+	func() {
+		defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c311() error {
+	v := HI{E(1)}
+	{
+		scope defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c314() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c313() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c316() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c315() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c318() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c317() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c320() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c319() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c322() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c321() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c324() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c323() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c326() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c325() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c328() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c327() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c330() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c329() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c332() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c331() (err error) {
+	v := &HV{V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c334() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c333() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c336() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c335() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c338() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c337() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c340() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c339() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c342() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c341() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c344() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c343() (err error) {
+	v := &HV{V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c346() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c345() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c348() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c347() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c350() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c349() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c352() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c351() error {
+	v := &HV{V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c354() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c353() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c356() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c355() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c358() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c357() error {
+	v := &HV{V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c360() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c359() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c362() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c361() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c364() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c363() error {
+	v := &HV{V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c366() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c365() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c368() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c367() (err error) {
+	v := &HV{V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c370() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c369() error {
+	v := &HV{V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c372() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c371() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c374() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c373() (err error) {
+	v := &HV{V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c376() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c375() error {
+	v := &HV{V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c378() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c377() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c380() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c379() (err error) {
+	v := &HV{V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c382() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c381() error {
+	v := &HV{V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))?
+	ev("body")
+	v.V.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c384() error {
+	v := &HV{V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c383() error {
+	v := &HV{V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v = &HV{V{2}} }))
+		ev("body")
+		v.V.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c386() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c385() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c388() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c387() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c390() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c389() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c392() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c391() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c394() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c393() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c396() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c395() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c398() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c397() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c400() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c399() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c402() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c401() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c404() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c403() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c406() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c405() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c408() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c407() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c410() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c409() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c412() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c411() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c414() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c413() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c416() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c415() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c418() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c417() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c420() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c419() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c422() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c421() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c424() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c423() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c426() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c425() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c428() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c427() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c430() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c429() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c432() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c431() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c434() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c433() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c436() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c435() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c438() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c437() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c440() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c439() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c442() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c441() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c444() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c443() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c446() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c445() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c448() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c447() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c450() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c449() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c452() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c451() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c454() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c453() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c456() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c455() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v = &HP{&V{2}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c458() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c457() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c460() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c459() error {
+	v := &HP{&V{1}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c462() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c461() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c464() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c463() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c466() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c465() error {
+	v := &HP{&V{1}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c468() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c467() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c470() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c469() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c472() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c471() error {
+	v := &HP{&V{1}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c474() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c473() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c476() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c475() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c478() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c477() error {
+	v := &HP{&V{1}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c480() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c479() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c482() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c481() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c484() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c483() error {
+	v := &HP{&V{1}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c486() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c485() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c488() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c487() (err error) {
+	v := &HP{&V{1}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c490() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c489() error {
+	v := &HP{&V{1}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c492() error {
+	v := &HP{&V{1}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c491() error {
+	v := &HP{&V{1}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c494() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c493() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c496() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c495() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c498() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c497() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().Val(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c500() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c499() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c502() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c501() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c504() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c503() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().Ptr(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c506() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c505() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c508() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c507() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c510() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c509() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().Gen(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c512() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c511() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c514() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c513() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c516() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c515() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().PGen(arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c518() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c517() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c520() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c519() error {
+	gHP = &HP{&V{1}}
+	defer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c522() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c521() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().Gen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c524() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c523() (err error) {
+	gHP = &HP{&V{1}}
+	errdefer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c526() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c525() error {
+	gHP = &HP{&V{1}}
+	defer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))?
+	ev("body")
+	gHP.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c528() error {
+	gHP = &HP{&V{1}}
+	func() {
+		defer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c527() error {
+	gHP = &HP{&V{1}}
+	{
+		scope defer getHP().PGen[any](arg("a", 7, func() { gHP.V = &V{2} }))
+		ev("body")
+		gHP.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c530() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c529() (err error) {
+	v := &HI{E(1)}
+	errdefer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c532() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c531() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c534() error {
+	v := &HI{E(1)}
+	func() {
+		defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c533() error {
+	v := &HI{E(1)}
+	{
+		scope defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c536() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HI{E(2)} }))
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c535() (err error) {
+	v := &HI{E(1)}
+	errdefer v.If(arg("a", 7, func() { v = &HI{E(2)} }))?
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c538() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HI{E(2)} }))
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c537() error {
+	v := &HI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HI{E(2)} }))?
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c540() error {
+	v := &HI{E(1)}
+	func() {
+		defer v.If(arg("a", 7, func() { v = &HI{E(2)} }))
+		ev("body")
+		v.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c539() error {
+	v := &HI{E(1)}
+	{
+		scope defer v.If(arg("a", 7, func() { v = &HI{E(2)} }))
+		ev("body")
+		v.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c542() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))
+	ev("body")
+	gHI.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c541() (err error) {
+	gHI = &HI{E(1)}
+	errdefer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))?
+	ev("body")
+	gHI.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c544() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))
+	ev("body")
+	gHI.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c543() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))?
+	ev("body")
+	gHI.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c546() error {
+	gHI = &HI{E(1)}
+	func() {
+		defer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))
+		ev("body")
+		gHI.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c545() error {
+	gHI = &HI{E(1)}
+	{
+		scope defer getHI().If(arg("a", 7, func() { gHI.I = E(2) }))
+		ev("body")
+		gHI.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c548() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))
+	ev("body")
+	gHI.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c547() (err error) {
+	gHI = &HI{E(1)}
+	errdefer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))?
+	ev("body")
+	gHI.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c550() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))
+	ev("body")
+	gHI.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c549() error {
+	gHI = &HI{E(1)}
+	defer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))?
+	ev("body")
+	gHI.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c552() error {
+	gHI = &HI{E(1)}
+	func() {
+		defer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))
+		ev("body")
+		gHI.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c551() error {
+	gHI = &HI{E(1)}
+	{
+		scope defer getHI().If(arg("a", 7, func() { gHI = &HI{E(2)} }))
+		ev("body")
+		gHI.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c554() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c553() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c556() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c555() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c558() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c557() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c560() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c559() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c562() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c561() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c564() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c563() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c566() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c565() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c568() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c567() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c570() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c569() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c572() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c571() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c574() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c573() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c576() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c575() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c578() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c577() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c580() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c579() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c582() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c581() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c584() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c583() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c586() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c585() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c588() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c587() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c590() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c589() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c592() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c591() error {
+	v := Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c594() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c593() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c596() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c595() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c598() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c597() error {
+	v := Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c600() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c599() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c602() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c601() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c604() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c603() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c606() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c605() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c608() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c607() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c610() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c609() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c612() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c611() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c614() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c613() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c616() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c615() error {
+	v := Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c618() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c617() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c620() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c619() (err error) {
+	v := Two{HP{&V{1}}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c622() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c621() error {
+	v := Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c624() error {
+	v := Two{HP{&V{1}}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c623() error {
+	v := Two{HP{&V{1}}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V = &V{2} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c626() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c625() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c628() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c627() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c630() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c629() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c632() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c631() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c634() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c633() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c636() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c635() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c638() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c637() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c640() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c639() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c642() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c641() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c644() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c643() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c646() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c645() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c648() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c647() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c650() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c649() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c652() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c651() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c654() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c653() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c656() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c655() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c658() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c657() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c660() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c659() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v.V.N = 2 }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c662() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c661() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c664() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c663() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c666() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c665() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Val(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c668() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c667() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c670() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c669() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c672() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c671() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Ptr(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c674() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c673() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c676() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c675() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c678() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c677() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Gen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c680() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c679() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c682() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c681() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c684() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c683() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.PGen(arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c686() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c685() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c688() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c687() error {
+	v := &Two{HP{&V{1}}}
+	defer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c690() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c689() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.Gen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c692() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c691() (err error) {
+	v := &Two{HP{&V{1}}}
+	errdefer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c694() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c693() error {
+	v := &Two{HP{&V{1}}}
+	defer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))?
+	ev("body")
+	v.V = &V{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c696() error {
+	v := &Two{HP{&V{1}}}
+	func() {
+		defer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c695() error {
+	v := &Two{HP{&V{1}}}
+	{
+		scope defer v.PGen[any](arg("a", 7, func() { v = &Two{HP{&V{2}}} }))
+		ev("body")
+		v.V = &V{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c698() error {
+	v := I(E(1))
+	defer v.If(arg("a", 7, func() { v = E(2) }))
+	ev("body")
+	v = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c697() (err error) {
+	v := I(E(1))
+	errdefer v.If(arg("a", 7, func() { v = E(2) }))?
+	ev("body")
+	v = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c700() error {
+	v := I(E(1))
+	defer v.If(arg("a", 7, func() { v = E(2) }))
+	ev("body")
+	v = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c699() error {
+	v := I(E(1))
+	defer v.If(arg("a", 7, func() { v = E(2) }))?
+	ev("body")
+	v = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c702() error {
+	v := I(E(1))
+	func() {
+		defer v.If(arg("a", 7, func() { v = E(2) }))
+		ev("body")
+		v = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c701() error {
+	v := I(E(1))
+	{
+		scope defer v.If(arg("a", 7, func() { v = E(2) }))
+		ev("body")
+		v = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c704() error {
+	v := HGv{G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c703() (err error) {
+	v := HGv{G[int]{1}}
+	errdefer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c706() error {
+	v := HGv{G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c705() error {
+	v := HGv{G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c708() error {
+	v := HGv{G[int]{1}}
+	func() {
+		defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c707() error {
+	v := HGv{G[int]{1}}
+	{
+		scope defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c710() error {
+	v := HGv{G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c709() (err error) {
+	v := HGv{G[int]{1}}
+	errdefer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G.N = 3
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c712() error {
+	v := HGv{G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c711() error {
+	v := HGv{G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G.N = 3
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c714() error {
+	v := HGv{G[int]{1}}
+	func() {
+		defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G.N = 3
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c713() error {
+	v := HGv{G[int]{1}}
+	{
+		scope defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G.N = 3
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c716() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c715() (err error) {
+	v := HGp{&G[int]{1}}
+	errdefer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c718() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c717() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c720() error {
+	v := HGp{&G[int]{1}}
+	func() {
+		defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c719() error {
+	v := HGp{&G[int]{1}}
+	{
+		scope defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c722() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c721() (err error) {
+	v := HGp{&G[int]{1}}
+	errdefer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c724() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c723() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c726() error {
+	v := HGp{&G[int]{1}}
+	func() {
+		defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c725() error {
+	v := HGp{&G[int]{1}}
+	{
+		scope defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c728() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c727() (err error) {
+	v := HGp{&G[int]{1}}
+	errdefer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c730() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c729() error {
+	v := HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c732() error {
+	v := HGp{&G[int]{1}}
+	func() {
+		defer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c731() error {
+	v := HGp{&G[int]{1}}
+	{
+		scope defer v.GM(arg("a", 7, func() { v.G = &G[int]{2} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c734() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c733() (err error) {
+	v := HGp{&G[int]{1}}
+	errdefer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c736() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c735() error {
+	v := HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c738() error {
+	v := HGp{&G[int]{1}}
+	func() {
+		defer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c737() error {
+	v := HGp{&G[int]{1}}
+	{
+		scope defer v.GPM(arg("a", 7, func() { v.G = &G[int]{2} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c740() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c739() (err error) {
+	v := &HGp{&G[int]{1}}
+	errdefer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c742() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c741() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c744() error {
+	v := &HGp{&G[int]{1}}
+	func() {
+		defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c743() error {
+	v := &HGp{&G[int]{1}}
+	{
+		scope defer v.GM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c746() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c745() (err error) {
+	v := &HGp{&G[int]{1}}
+	errdefer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c748() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c747() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c750() error {
+	v := &HGp{&G[int]{1}}
+	func() {
+		defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c749() error {
+	v := &HGp{&G[int]{1}}
+	{
+		scope defer v.GPM(arg("a", 7, func() { v.G.N = 2 }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c752() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c751() (err error) {
+	v := &HGp{&G[int]{1}}
+	errdefer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c754() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c753() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c756() error {
+	v := &HGp{&G[int]{1}}
+	func() {
+		defer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c755() error {
+	v := &HGp{&G[int]{1}}
+	{
+		scope defer v.GM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c758() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c757() (err error) {
+	v := &HGp{&G[int]{1}}
+	errdefer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c760() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c759() error {
+	v := &HGp{&G[int]{1}}
+	defer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))?
+	ev("body")
+	v.G = &G[int]{9}
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c762() error {
+	v := &HGp{&G[int]{1}}
+	func() {
+		defer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c761() error {
+	v := &HGp{&G[int]{1}}
+	{
+		scope defer v.GPM(arg("a", 7, func() { v = &HGp{&G[int]{2}} }))
+		ev("body")
+		v.G = &G[int]{9}
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c764() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c763() (err error) {
+	v := &HGI{E(1)}
+	errdefer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c766() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c765() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v.I = E(2) }))?
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c768() error {
+	v := &HGI{E(1)}
+	func() {
+		defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c767() error {
+	v := &HGI{E(1)}
+	{
+		scope defer v.If(arg("a", 7, func() { v.I = E(2) }))
+		ev("body")
+		v.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c770() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c769() (err error) {
+	v := &HGI{E(1)}
+	errdefer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))?
+	ev("body")
+	v.I = E(3)
+	return errFail
+}
+//logos:allow(slop::discarded_error)
+func c772() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c771() error {
+	v := &HGI{E(1)}
+	defer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))?
+	ev("body")
+	v.I = E(3)
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c774() error {
+	v := &HGI{E(1)}
+	func() {
+		defer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))
+		ev("body")
+		v.I = E(3)
+	}()
+	ev("after-block")
+	return nil
+}
+//logos:allow(slop::discarded_error)
+func c773() error {
+	v := &HGI{E(1)}
+	{
+		scope defer v.If(arg("a", 7, func() { v = &HGI{E(2)} }))
+		ev("body")
+		v.I = E(3)
+	}
+	ev("after-block")
+	return nil
+}
+//logos:allow(complexity::cognitive_overflow)
+func run0() {
+	check("addrV-val-errdefer", run(c2), run(c1))
+	check("addrV-val-defertry", run(c4), run(c3))
+	check("addrV-val-scope", run(c6), run(c5))
+	check("addrV-ptr-errdefer", run(c8), run(c7))
+	check("addrV-ptr-defertry", run(c10), run(c9))
+	check("addrV-ptr-scope", run(c12), run(c11))
+	check("addrV-gen-errdefer", run(c14), run(c13))
+	check("addrV-gen-defertry", run(c16), run(c15))
+	check("addrV-gen-scope", run(c18), run(c17))
+	check("addrV-pgen-errdefer", run(c20), run(c19))
+	check("addrV-pgen-defertry", run(c22), run(c21))
+	check("addrV-pgen-scope", run(c24), run(c23))
+	check("addrV-genExp-errdefer", run(c26), run(c25))
+	check("addrV-genExp-defertry", run(c28), run(c27))
+	check("addrV-genExp-scope", run(c30), run(c29))
+	check("addrV-pgenExp-errdefer", run(c32), run(c31))
+	check("addrV-pgenExp-defertry", run(c34), run(c33))
+	check("addrV-pgenExp-scope", run(c36), run(c35))
+	check("callV-val-errdefer", run(c38), run(c37))
+	check("callV-val-defertry", run(c40), run(c39))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run1() {
+	check("callV-val-scope", run(c42), run(c41))
+	check("callV-gen-errdefer", run(c44), run(c43))
+	check("callV-gen-defertry", run(c46), run(c45))
+	check("callV-gen-scope", run(c48), run(c47))
+	check("callV-genExp-errdefer", run(c50), run(c49))
+	check("callV-genExp-defertry", run(c52), run(c51))
+	check("callV-genExp-scope", run(c54), run(c53))
+	check("ptrV-val-errdefer", run(c56), run(c55))
+	check("ptrV-val-defertry", run(c58), run(c57))
+	check("ptrV-val-scope", run(c60), run(c59))
+	check("ptrV-ptr-errdefer", run(c62), run(c61))
+	check("ptrV-ptr-defertry", run(c64), run(c63))
+	check("ptrV-ptr-scope", run(c66), run(c65))
+	check("ptrV-gen-errdefer", run(c68), run(c67))
+	check("ptrV-gen-defertry", run(c70), run(c69))
+	check("ptrV-gen-scope", run(c72), run(c71))
+	check("ptrV-pgen-errdefer", run(c74), run(c73))
+	check("ptrV-pgen-defertry", run(c76), run(c75))
+	check("ptrV-pgen-scope", run(c78), run(c77))
+	check("ptrV-genExp-errdefer", run(c80), run(c79))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run2() {
+	check("ptrV-genExp-defertry", run(c82), run(c81))
+	check("ptrV-genExp-scope", run(c84), run(c83))
+	check("ptrV-pgenExp-errdefer", run(c86), run(c85))
+	check("ptrV-pgenExp-defertry", run(c88), run(c87))
+	check("ptrV-pgenExp-scope", run(c90), run(c89))
+	check("ptrVReassign-val-errdefer", run(c92), run(c91))
+	check("ptrVReassign-val-defertry", run(c94), run(c93))
+	check("ptrVReassign-val-scope", run(c96), run(c95))
+	check("ptrVReassign-ptr-errdefer", run(c98), run(c97))
+	check("ptrVReassign-ptr-defertry", run(c100), run(c99))
+	check("ptrVReassign-ptr-scope", run(c102), run(c101))
+	check("ptrVReassign-gen-errdefer", run(c104), run(c103))
+	check("ptrVReassign-gen-defertry", run(c106), run(c105))
+	check("ptrVReassign-gen-scope", run(c108), run(c107))
+	check("ptrVReassign-pgen-errdefer", run(c110), run(c109))
+	check("ptrVReassign-pgen-defertry", run(c112), run(c111))
+	check("ptrVReassign-pgen-scope", run(c114), run(c113))
+	check("ptrVReassign-genExp-errdefer", run(c116), run(c115))
+	check("ptrVReassign-genExp-defertry", run(c118), run(c117))
+	check("ptrVReassign-genExp-scope", run(c120), run(c119))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run3() {
+	check("ptrVReassign-pgenExp-errdefer", run(c122), run(c121))
+	check("ptrVReassign-pgenExp-defertry", run(c124), run(c123))
+	check("ptrVReassign-pgenExp-scope", run(c126), run(c125))
+	check("callPtrV-val-errdefer", run(c128), run(c127))
+	check("callPtrV-val-defertry", run(c130), run(c129))
+	check("callPtrV-val-scope", run(c132), run(c131))
+	check("callPtrV-ptr-errdefer", run(c134), run(c133))
+	check("callPtrV-ptr-defertry", run(c136), run(c135))
+	check("callPtrV-ptr-scope", run(c138), run(c137))
+	check("callPtrV-gen-errdefer", run(c140), run(c139))
+	check("callPtrV-gen-defertry", run(c142), run(c141))
+	check("callPtrV-gen-scope", run(c144), run(c143))
+	check("callPtrV-pgen-errdefer", run(c146), run(c145))
+	check("callPtrV-pgen-defertry", run(c148), run(c147))
+	check("callPtrV-pgen-scope", run(c150), run(c149))
+	check("callPtrV-genExp-errdefer", run(c152), run(c151))
+	check("callPtrV-genExp-defertry", run(c154), run(c153))
+	check("callPtrV-genExp-scope", run(c156), run(c155))
+	check("callPtrV-pgenExp-errdefer", run(c158), run(c157))
+	check("callPtrV-pgenExp-defertry", run(c160), run(c159))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run4() {
+	check("callPtrV-pgenExp-scope", run(c162), run(c161))
+	check("callPtrVReassign-val-errdefer", run(c164), run(c163))
+	check("callPtrVReassign-val-defertry", run(c166), run(c165))
+	check("callPtrVReassign-val-scope", run(c168), run(c167))
+	check("callPtrVReassign-ptr-errdefer", run(c170), run(c169))
+	check("callPtrVReassign-ptr-defertry", run(c172), run(c171))
+	check("callPtrVReassign-ptr-scope", run(c174), run(c173))
+	check("callPtrVReassign-gen-errdefer", run(c176), run(c175))
+	check("callPtrVReassign-gen-defertry", run(c178), run(c177))
+	check("callPtrVReassign-gen-scope", run(c180), run(c179))
+	check("callPtrVReassign-pgen-errdefer", run(c182), run(c181))
+	check("callPtrVReassign-pgen-defertry", run(c184), run(c183))
+	check("callPtrVReassign-pgen-scope", run(c186), run(c185))
+	check("callPtrVReassign-genExp-errdefer", run(c188), run(c187))
+	check("callPtrVReassign-genExp-defertry", run(c190), run(c189))
+	check("callPtrVReassign-genExp-scope", run(c192), run(c191))
+	check("callPtrVReassign-pgenExp-errdefer", run(c194), run(c193))
+	check("callPtrVReassign-pgenExp-defertry", run(c196), run(c195))
+	check("callPtrVReassign-pgenExp-scope", run(c198), run(c197))
+	check("localHV-val-errdefer", run(c200), run(c199))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run5() {
+	check("localHV-val-defertry", run(c202), run(c201))
+	check("localHV-val-scope", run(c204), run(c203))
+	check("localHV-ptr-errdefer", run(c206), run(c205))
+	check("localHV-ptr-defertry", run(c208), run(c207))
+	check("localHV-ptr-scope", run(c210), run(c209))
+	check("localHV-gen-errdefer", run(c212), run(c211))
+	check("localHV-gen-defertry", run(c214), run(c213))
+	check("localHV-gen-scope", run(c216), run(c215))
+	check("localHV-pgen-errdefer", run(c218), run(c217))
+	check("localHV-pgen-defertry", run(c220), run(c219))
+	check("localHV-pgen-scope", run(c222), run(c221))
+	check("localHV-genExp-errdefer", run(c224), run(c223))
+	check("localHV-genExp-defertry", run(c226), run(c225))
+	check("localHV-genExp-scope", run(c228), run(c227))
+	check("localHV-pgenExp-errdefer", run(c230), run(c229))
+	check("localHV-pgenExp-defertry", run(c232), run(c231))
+	check("localHV-pgenExp-scope", run(c234), run(c233))
+	check("localHP-val-errdefer", run(c236), run(c235))
+	check("localHP-val-defertry", run(c238), run(c237))
+	check("localHP-val-scope", run(c240), run(c239))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run6() {
+	check("localHP-ptr-errdefer", run(c242), run(c241))
+	check("localHP-ptr-defertry", run(c244), run(c243))
+	check("localHP-ptr-scope", run(c246), run(c245))
+	check("localHP-gen-errdefer", run(c248), run(c247))
+	check("localHP-gen-defertry", run(c250), run(c249))
+	check("localHP-gen-scope", run(c252), run(c251))
+	check("localHP-pgen-errdefer", run(c254), run(c253))
+	check("localHP-pgen-defertry", run(c256), run(c255))
+	check("localHP-pgen-scope", run(c258), run(c257))
+	check("localHP-genExp-errdefer", run(c260), run(c259))
+	check("localHP-genExp-defertry", run(c262), run(c261))
+	check("localHP-genExp-scope", run(c264), run(c263))
+	check("localHP-pgenExp-errdefer", run(c266), run(c265))
+	check("localHP-pgenExp-defertry", run(c268), run(c267))
+	check("localHP-pgenExp-scope", run(c270), run(c269))
+	check("localHPReassignEmb-val-errdefer", run(c272), run(c271))
+	check("localHPReassignEmb-val-defertry", run(c274), run(c273))
+	check("localHPReassignEmb-val-scope", run(c276), run(c275))
+	check("localHPReassignEmb-ptr-errdefer", run(c278), run(c277))
+	check("localHPReassignEmb-ptr-defertry", run(c280), run(c279))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run7() {
+	check("localHPReassignEmb-ptr-scope", run(c282), run(c281))
+	check("localHPReassignEmb-gen-errdefer", run(c284), run(c283))
+	check("localHPReassignEmb-gen-defertry", run(c286), run(c285))
+	check("localHPReassignEmb-gen-scope", run(c288), run(c287))
+	check("localHPReassignEmb-pgen-errdefer", run(c290), run(c289))
+	check("localHPReassignEmb-pgen-defertry", run(c292), run(c291))
+	check("localHPReassignEmb-pgen-scope", run(c294), run(c293))
+	check("localHPReassignEmb-genExp-errdefer", run(c296), run(c295))
+	check("localHPReassignEmb-genExp-defertry", run(c298), run(c297))
+	check("localHPReassignEmb-genExp-scope", run(c300), run(c299))
+	check("localHPReassignEmb-pgenExp-errdefer", run(c302), run(c301))
+	check("localHPReassignEmb-pgenExp-defertry", run(c304), run(c303))
+	check("localHPReassignEmb-pgenExp-scope", run(c306), run(c305))
+	check("localHI-if-errdefer", run(c308), run(c307))
+	check("localHI-if-defertry", run(c310), run(c309))
+	check("localHI-if-scope", run(c312), run(c311))
+	check("ptrHV-val-errdefer", run(c314), run(c313))
+	check("ptrHV-val-defertry", run(c316), run(c315))
+	check("ptrHV-val-scope", run(c318), run(c317))
+	check("ptrHV-ptr-errdefer", run(c320), run(c319))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run8() {
+	check("ptrHV-ptr-defertry", run(c322), run(c321))
+	check("ptrHV-ptr-scope", run(c324), run(c323))
+	check("ptrHV-gen-errdefer", run(c326), run(c325))
+	check("ptrHV-gen-defertry", run(c328), run(c327))
+	check("ptrHV-gen-scope", run(c330), run(c329))
+	check("ptrHV-pgen-errdefer", run(c332), run(c331))
+	check("ptrHV-pgen-defertry", run(c334), run(c333))
+	check("ptrHV-pgen-scope", run(c336), run(c335))
+	check("ptrHV-genExp-errdefer", run(c338), run(c337))
+	check("ptrHV-genExp-defertry", run(c340), run(c339))
+	check("ptrHV-genExp-scope", run(c342), run(c341))
+	check("ptrHV-pgenExp-errdefer", run(c344), run(c343))
+	check("ptrHV-pgenExp-defertry", run(c346), run(c345))
+	check("ptrHV-pgenExp-scope", run(c348), run(c347))
+	check("ptrHVReassign-val-errdefer", run(c350), run(c349))
+	check("ptrHVReassign-val-defertry", run(c352), run(c351))
+	check("ptrHVReassign-val-scope", run(c354), run(c353))
+	check("ptrHVReassign-ptr-errdefer", run(c356), run(c355))
+	check("ptrHVReassign-ptr-defertry", run(c358), run(c357))
+	check("ptrHVReassign-ptr-scope", run(c360), run(c359))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run9() {
+	check("ptrHVReassign-gen-errdefer", run(c362), run(c361))
+	check("ptrHVReassign-gen-defertry", run(c364), run(c363))
+	check("ptrHVReassign-gen-scope", run(c366), run(c365))
+	check("ptrHVReassign-pgen-errdefer", run(c368), run(c367))
+	check("ptrHVReassign-pgen-defertry", run(c370), run(c369))
+	check("ptrHVReassign-pgen-scope", run(c372), run(c371))
+	check("ptrHVReassign-genExp-errdefer", run(c374), run(c373))
+	check("ptrHVReassign-genExp-defertry", run(c376), run(c375))
+	check("ptrHVReassign-genExp-scope", run(c378), run(c377))
+	check("ptrHVReassign-pgenExp-errdefer", run(c380), run(c379))
+	check("ptrHVReassign-pgenExp-defertry", run(c382), run(c381))
+	check("ptrHVReassign-pgenExp-scope", run(c384), run(c383))
+	check("ptrHP-val-errdefer", run(c386), run(c385))
+	check("ptrHP-val-defertry", run(c388), run(c387))
+	check("ptrHP-val-scope", run(c390), run(c389))
+	check("ptrHP-ptr-errdefer", run(c392), run(c391))
+	check("ptrHP-ptr-defertry", run(c394), run(c393))
+	check("ptrHP-ptr-scope", run(c396), run(c395))
+	check("ptrHP-gen-errdefer", run(c398), run(c397))
+	check("ptrHP-gen-defertry", run(c400), run(c399))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run10() {
+	check("ptrHP-gen-scope", run(c402), run(c401))
+	check("ptrHP-pgen-errdefer", run(c404), run(c403))
+	check("ptrHP-pgen-defertry", run(c406), run(c405))
+	check("ptrHP-pgen-scope", run(c408), run(c407))
+	check("ptrHP-genExp-errdefer", run(c410), run(c409))
+	check("ptrHP-genExp-defertry", run(c412), run(c411))
+	check("ptrHP-genExp-scope", run(c414), run(c413))
+	check("ptrHP-pgenExp-errdefer", run(c416), run(c415))
+	check("ptrHP-pgenExp-defertry", run(c418), run(c417))
+	check("ptrHP-pgenExp-scope", run(c420), run(c419))
+	check("ptrHPReassignVar-val-errdefer", run(c422), run(c421))
+	check("ptrHPReassignVar-val-defertry", run(c424), run(c423))
+	check("ptrHPReassignVar-val-scope", run(c426), run(c425))
+	check("ptrHPReassignVar-ptr-errdefer", run(c428), run(c427))
+	check("ptrHPReassignVar-ptr-defertry", run(c430), run(c429))
+	check("ptrHPReassignVar-ptr-scope", run(c432), run(c431))
+	check("ptrHPReassignVar-gen-errdefer", run(c434), run(c433))
+	check("ptrHPReassignVar-gen-defertry", run(c436), run(c435))
+	check("ptrHPReassignVar-gen-scope", run(c438), run(c437))
+	check("ptrHPReassignVar-pgen-errdefer", run(c440), run(c439))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run11() {
+	check("ptrHPReassignVar-pgen-defertry", run(c442), run(c441))
+	check("ptrHPReassignVar-pgen-scope", run(c444), run(c443))
+	check("ptrHPReassignVar-genExp-errdefer", run(c446), run(c445))
+	check("ptrHPReassignVar-genExp-defertry", run(c448), run(c447))
+	check("ptrHPReassignVar-genExp-scope", run(c450), run(c449))
+	check("ptrHPReassignVar-pgenExp-errdefer", run(c452), run(c451))
+	check("ptrHPReassignVar-pgenExp-defertry", run(c454), run(c453))
+	check("ptrHPReassignVar-pgenExp-scope", run(c456), run(c455))
+	check("ptrHPReassignEmb-val-errdefer", run(c458), run(c457))
+	check("ptrHPReassignEmb-val-defertry", run(c460), run(c459))
+	check("ptrHPReassignEmb-val-scope", run(c462), run(c461))
+	check("ptrHPReassignEmb-ptr-errdefer", run(c464), run(c463))
+	check("ptrHPReassignEmb-ptr-defertry", run(c466), run(c465))
+	check("ptrHPReassignEmb-ptr-scope", run(c468), run(c467))
+	check("ptrHPReassignEmb-gen-errdefer", run(c470), run(c469))
+	check("ptrHPReassignEmb-gen-defertry", run(c472), run(c471))
+	check("ptrHPReassignEmb-gen-scope", run(c474), run(c473))
+	check("ptrHPReassignEmb-pgen-errdefer", run(c476), run(c475))
+	check("ptrHPReassignEmb-pgen-defertry", run(c478), run(c477))
+	check("ptrHPReassignEmb-pgen-scope", run(c480), run(c479))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run12() {
+	check("ptrHPReassignEmb-genExp-errdefer", run(c482), run(c481))
+	check("ptrHPReassignEmb-genExp-defertry", run(c484), run(c483))
+	check("ptrHPReassignEmb-genExp-scope", run(c486), run(c485))
+	check("ptrHPReassignEmb-pgenExp-errdefer", run(c488), run(c487))
+	check("ptrHPReassignEmb-pgenExp-defertry", run(c490), run(c489))
+	check("ptrHPReassignEmb-pgenExp-scope", run(c492), run(c491))
+	check("callPtrHPReassignEmb-val-errdefer", run(c494), run(c493))
+	check("callPtrHPReassignEmb-val-defertry", run(c496), run(c495))
+	check("callPtrHPReassignEmb-val-scope", run(c498), run(c497))
+	check("callPtrHPReassignEmb-ptr-errdefer", run(c500), run(c499))
+	check("callPtrHPReassignEmb-ptr-defertry", run(c502), run(c501))
+	check("callPtrHPReassignEmb-ptr-scope", run(c504), run(c503))
+	check("callPtrHPReassignEmb-gen-errdefer", run(c506), run(c505))
+	check("callPtrHPReassignEmb-gen-defertry", run(c508), run(c507))
+	check("callPtrHPReassignEmb-gen-scope", run(c510), run(c509))
+	check("callPtrHPReassignEmb-pgen-errdefer", run(c512), run(c511))
+	check("callPtrHPReassignEmb-pgen-defertry", run(c514), run(c513))
+	check("callPtrHPReassignEmb-pgen-scope", run(c516), run(c515))
+	check("callPtrHPReassignEmb-genExp-errdefer", run(c518), run(c517))
+	check("callPtrHPReassignEmb-genExp-defertry", run(c520), run(c519))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run13() {
+	check("callPtrHPReassignEmb-genExp-scope", run(c522), run(c521))
+	check("callPtrHPReassignEmb-pgenExp-errdefer", run(c524), run(c523))
+	check("callPtrHPReassignEmb-pgenExp-defertry", run(c526), run(c525))
+	check("callPtrHPReassignEmb-pgenExp-scope", run(c528), run(c527))
+	check("ptrHI-if-errdefer", run(c530), run(c529))
+	check("ptrHI-if-defertry", run(c532), run(c531))
+	check("ptrHI-if-scope", run(c534), run(c533))
+	check("ptrHIReassign-if-errdefer", run(c536), run(c535))
+	check("ptrHIReassign-if-defertry", run(c538), run(c537))
+	check("ptrHIReassign-if-scope", run(c540), run(c539))
+	check("callPtrHI-if-errdefer", run(c542), run(c541))
+	check("callPtrHI-if-defertry", run(c544), run(c543))
+	check("callPtrHI-if-scope", run(c546), run(c545))
+	check("callPtrHIReassign-if-errdefer", run(c548), run(c547))
+	check("callPtrHIReassign-if-defertry", run(c550), run(c549))
+	check("callPtrHIReassign-if-scope", run(c552), run(c551))
+	check("twoHP-val-errdefer", run(c554), run(c553))
+	check("twoHP-val-defertry", run(c556), run(c555))
+	check("twoHP-val-scope", run(c558), run(c557))
+	check("twoHP-ptr-errdefer", run(c560), run(c559))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run14() {
+	check("twoHP-ptr-defertry", run(c562), run(c561))
+	check("twoHP-ptr-scope", run(c564), run(c563))
+	check("twoHP-gen-errdefer", run(c566), run(c565))
+	check("twoHP-gen-defertry", run(c568), run(c567))
+	check("twoHP-gen-scope", run(c570), run(c569))
+	check("twoHP-pgen-errdefer", run(c572), run(c571))
+	check("twoHP-pgen-defertry", run(c574), run(c573))
+	check("twoHP-pgen-scope", run(c576), run(c575))
+	check("twoHP-genExp-errdefer", run(c578), run(c577))
+	check("twoHP-genExp-defertry", run(c580), run(c579))
+	check("twoHP-genExp-scope", run(c582), run(c581))
+	check("twoHP-pgenExp-errdefer", run(c584), run(c583))
+	check("twoHP-pgenExp-defertry", run(c586), run(c585))
+	check("twoHP-pgenExp-scope", run(c588), run(c587))
+	check("twoHPReassignEmb-val-errdefer", run(c590), run(c589))
+	check("twoHPReassignEmb-val-defertry", run(c592), run(c591))
+	check("twoHPReassignEmb-val-scope", run(c594), run(c593))
+	check("twoHPReassignEmb-ptr-errdefer", run(c596), run(c595))
+	check("twoHPReassignEmb-ptr-defertry", run(c598), run(c597))
+	check("twoHPReassignEmb-ptr-scope", run(c600), run(c599))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run15() {
+	check("twoHPReassignEmb-gen-errdefer", run(c602), run(c601))
+	check("twoHPReassignEmb-gen-defertry", run(c604), run(c603))
+	check("twoHPReassignEmb-gen-scope", run(c606), run(c605))
+	check("twoHPReassignEmb-pgen-errdefer", run(c608), run(c607))
+	check("twoHPReassignEmb-pgen-defertry", run(c610), run(c609))
+	check("twoHPReassignEmb-pgen-scope", run(c612), run(c611))
+	check("twoHPReassignEmb-genExp-errdefer", run(c614), run(c613))
+	check("twoHPReassignEmb-genExp-defertry", run(c616), run(c615))
+	check("twoHPReassignEmb-genExp-scope", run(c618), run(c617))
+	check("twoHPReassignEmb-pgenExp-errdefer", run(c620), run(c619))
+	check("twoHPReassignEmb-pgenExp-defertry", run(c622), run(c621))
+	check("twoHPReassignEmb-pgenExp-scope", run(c624), run(c623))
+	check("ptrTwoHP-val-errdefer", run(c626), run(c625))
+	check("ptrTwoHP-val-defertry", run(c628), run(c627))
+	check("ptrTwoHP-val-scope", run(c630), run(c629))
+	check("ptrTwoHP-ptr-errdefer", run(c632), run(c631))
+	check("ptrTwoHP-ptr-defertry", run(c634), run(c633))
+	check("ptrTwoHP-ptr-scope", run(c636), run(c635))
+	check("ptrTwoHP-gen-errdefer", run(c638), run(c637))
+	check("ptrTwoHP-gen-defertry", run(c640), run(c639))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run16() {
+	check("ptrTwoHP-gen-scope", run(c642), run(c641))
+	check("ptrTwoHP-pgen-errdefer", run(c644), run(c643))
+	check("ptrTwoHP-pgen-defertry", run(c646), run(c645))
+	check("ptrTwoHP-pgen-scope", run(c648), run(c647))
+	check("ptrTwoHP-genExp-errdefer", run(c650), run(c649))
+	check("ptrTwoHP-genExp-defertry", run(c652), run(c651))
+	check("ptrTwoHP-genExp-scope", run(c654), run(c653))
+	check("ptrTwoHP-pgenExp-errdefer", run(c656), run(c655))
+	check("ptrTwoHP-pgenExp-defertry", run(c658), run(c657))
+	check("ptrTwoHP-pgenExp-scope", run(c660), run(c659))
+	check("ptrTwoHPReassignVar-val-errdefer", run(c662), run(c661))
+	check("ptrTwoHPReassignVar-val-defertry", run(c664), run(c663))
+	check("ptrTwoHPReassignVar-val-scope", run(c666), run(c665))
+	check("ptrTwoHPReassignVar-ptr-errdefer", run(c668), run(c667))
+	check("ptrTwoHPReassignVar-ptr-defertry", run(c670), run(c669))
+	check("ptrTwoHPReassignVar-ptr-scope", run(c672), run(c671))
+	check("ptrTwoHPReassignVar-gen-errdefer", run(c674), run(c673))
+	check("ptrTwoHPReassignVar-gen-defertry", run(c676), run(c675))
+	check("ptrTwoHPReassignVar-gen-scope", run(c678), run(c677))
+	check("ptrTwoHPReassignVar-pgen-errdefer", run(c680), run(c679))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run17() {
+	check("ptrTwoHPReassignVar-pgen-defertry", run(c682), run(c681))
+	check("ptrTwoHPReassignVar-pgen-scope", run(c684), run(c683))
+	check("ptrTwoHPReassignVar-genExp-errdefer", run(c686), run(c685))
+	check("ptrTwoHPReassignVar-genExp-defertry", run(c688), run(c687))
+	check("ptrTwoHPReassignVar-genExp-scope", run(c690), run(c689))
+	check("ptrTwoHPReassignVar-pgenExp-errdefer", run(c692), run(c691))
+	check("ptrTwoHPReassignVar-pgenExp-defertry", run(c694), run(c693))
+	check("ptrTwoHPReassignVar-pgenExp-scope", run(c696), run(c695))
+	check("ifaceVar-if-errdefer", run(c698), run(c697))
+	check("ifaceVar-if-defertry", run(c700), run(c699))
+	check("ifaceVar-if-scope", run(c702), run(c701))
+	check("localHGv-gm-errdefer", run(c704), run(c703))
+	check("localHGv-gm-defertry", run(c706), run(c705))
+	check("localHGv-gm-scope", run(c708), run(c707))
+	check("localHGv-gpm-errdefer", run(c710), run(c709))
+	check("localHGv-gpm-defertry", run(c712), run(c711))
+	check("localHGv-gpm-scope", run(c714), run(c713))
+	check("localHGp-gm-errdefer", run(c716), run(c715))
+	check("localHGp-gm-defertry", run(c718), run(c717))
+	check("localHGp-gm-scope", run(c720), run(c719))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run18() {
+	check("localHGp-gpm-errdefer", run(c722), run(c721))
+	check("localHGp-gpm-defertry", run(c724), run(c723))
+	check("localHGp-gpm-scope", run(c726), run(c725))
+	check("localHGpReassignEmb-gm-errdefer", run(c728), run(c727))
+	check("localHGpReassignEmb-gm-defertry", run(c730), run(c729))
+	check("localHGpReassignEmb-gm-scope", run(c732), run(c731))
+	check("localHGpReassignEmb-gpm-errdefer", run(c734), run(c733))
+	check("localHGpReassignEmb-gpm-defertry", run(c736), run(c735))
+	check("localHGpReassignEmb-gpm-scope", run(c738), run(c737))
+	check("ptrHGp-gm-errdefer", run(c740), run(c739))
+	check("ptrHGp-gm-defertry", run(c742), run(c741))
+	check("ptrHGp-gm-scope", run(c744), run(c743))
+	check("ptrHGp-gpm-errdefer", run(c746), run(c745))
+	check("ptrHGp-gpm-defertry", run(c748), run(c747))
+	check("ptrHGp-gpm-scope", run(c750), run(c749))
+	check("ptrHGpReassignVar-gm-errdefer", run(c752), run(c751))
+	check("ptrHGpReassignVar-gm-defertry", run(c754), run(c753))
+	check("ptrHGpReassignVar-gm-scope", run(c756), run(c755))
+	check("ptrHGpReassignVar-gpm-errdefer", run(c758), run(c757))
+	check("ptrHGpReassignVar-gpm-defertry", run(c760), run(c759))
+}
+//logos:allow(complexity::cognitive_overflow)
+func run19() {
+	check("ptrHGpReassignVar-gpm-scope", run(c762), run(c761))
+	check("ptrHGI-if-errdefer", run(c764), run(c763))
+	check("ptrHGI-if-defertry", run(c766), run(c765))
+	check("ptrHGI-if-scope", run(c768), run(c767))
+	check("ptrHGIReassign-if-errdefer", run(c770), run(c769))
+	check("ptrHGIReassign-if-defertry", run(c772), run(c771))
+	check("ptrHGIReassign-if-scope", run(c774), run(c773))
+}
+
+//logos:allow(complexity::cognitive_overflow)
+func main() {
+	run0()
+	run1()
+	run2()
+	run3()
+	run4()
+	run5()
+	run6()
+	run7()
+	run8()
+	run9()
+	run10()
+	run11()
+	run12()
+	run13()
+	run14()
+	run15()
+	run16()
+	run17()
+	run18()
+	run19()
+	if failed {
+		os.Exit(1)
+	}
+}

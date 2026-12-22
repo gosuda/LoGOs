@@ -29,7 +29,7 @@ func compactAction(dir string) *work.Action {
 
 func inputsID(t testing.TB, a *work.Action, raw []byte, save *bytes.Buffer) cache.ActionID {
 	t.Helper()
-	id, err := computeTestInputsID(a, raw, save)
+	id, err := computeTestInputsID(t.Context(), a, raw, save)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,7 +232,7 @@ func TestCompactInputErrors(t *testing.T) {
 		{"stat sub/a\nchdir " + a.Package.Dir + "\nopen+ b\n", errBadTestInputs},
 	} {
 		for _, save := range []*bytes.Buffer{nil, new(bytes.Buffer)} {
-			if id, err := computeTestInputsID(a, []byte(string(testlogMagic)+tc.log), save); err != tc.want || id != (cache.ActionID{}) {
+			if id, err := computeTestInputsID(t.Context(), a, []byte(string(testlogMagic)+tc.log), save); err != tc.want || id != (cache.ActionID{}) {
 				t.Errorf("%q: ID %x, error %v; want zero ID, %v", tc.log, id, err, tc.want)
 			}
 		}
@@ -257,7 +257,7 @@ func BenchmarkComputeTestInputsID(b *testing.B) {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := computeTestInputsID(a, tc.log, nil); err != nil {
+				if _, err := computeTestInputsID(b.Context(), a, tc.log, nil); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -269,7 +269,7 @@ func BenchmarkComputeTestInputsID(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			buf.Reset()
-			if _, err := computeTestInputsID(a, raw, &buf); err != nil {
+			if _, err := computeTestInputsID(b.Context(), a, raw, &buf); err != nil {
 				b.Fatal(err)
 			}
 		}

@@ -1,0 +1,135 @@
+# Issue 63559: windows/amd64 defaults to PIE except with -race.
+# Inspect the target using host tools; never execute a cross-built binary.
+[short] skip 'links binaries'
+[compiler:gccgo] skip
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOOS=windows
+env GOARCH=amd64
+cd pie-target
+
+# Independently link each spelling, removing the installed output so
+# that even the target-based cache cannot supply the second binary.
+env GOCACHE=$WORK/cache-default
+go build -x -buildmode=default -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+cp app.exe saved
+go tool buildid app.exe
+stdout .
+cp stdout saved.id
+go version -m app.exe
+stdout '^\tbuild\t-buildmode=pie$'
+! stdout -buildmode=default
+! stdout -buildmode=exe
+stdout '^\tbuild\tGOOS=windows$'
+cp stdout saved.info
+rm app.exe
+
+env GOCACHE=$WORK/cache-explicit
+go build -x -buildmode=pie -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+cmp -q app.exe saved
+go tool buildid app.exe
+cmp stdout saved.id
+go version -m app.exe
+cmp stdout saved.info
+
+# The installed target must survive each change of spelling in place.
+go build -x -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe saved
+go build -x -buildmode=default -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe saved
+go build -x -buildmode=pie -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe saved
+go tool buildid app.exe
+cmp stdout saved.id
+go version -m app.exe
+cmp stdout saved.info
+
+# Explicit exe is not the Windows default. Check the new binary and ID
+# before comparing with the known-good PIE files.
+go build -x -buildmode=exe -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+go version -m app.exe
+stdout '^\tbuild\t-buildmode=exe$'
+! stdout -buildmode=pie
+go tool buildid app.exe
+stdout .
+! cmp -q stdout saved.id
+! cmp -q app.exe saved
+cp stdout exe.id
+
+# Keep the effective mode and output path, but switch targets.
+env GOOS=linux
+go build -x -buildmode=exe -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+go version -m app.exe
+stdout '^\tbuild\tGOOS=linux$'
+go tool buildid app.exe
+stdout .
+! cmp -q stdout exe.id
+env GOOS=windows
+
+# The logos driver must also reuse its own equivalent PIE builds.
+logos build -x -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+cp app.exe logos.saved
+go tool buildid app.exe
+stdout .
+cp stdout logos.id
+go version -m app.exe
+stdout '^\tbuild\tGOOS=windows$'
+stdout '^\tbuild\t-buildmode=pie$'
+cp stdout logos.info
+logos build -x -buildmode=default -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe logos.saved
+logos build -x -buildmode=pie -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe logos.saved
+go tool buildid app.exe
+cmp stdout logos.id
+go version -m app.exe
+cmp stdout logos.info
+
+# Only native Windows builders with race support reach this point.
+# Unlike the non-race default, -race must resolve to exe, not pie.
+[!race] stop
+env CGO_ENABLED=1
+go build -x -race -o app.exe .
+stderr -count=1 'link(\.exe)?"? -o '
+cp app.exe race.saved
+go version -m app.exe
+stdout '^\tbuild\t-race=true$'
+stdout '^\tbuild\t-buildmode=exe$'
+! stdout -buildmode=pie
+cp stdout race.info
+go tool buildid app.exe
+stdout .
+! cmp -q stdout exe.id
+cp stdout race.id
+go build -x -race -buildmode=default -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+go build -x -race -buildmode=exe -o app.exe .
+! stderr 'link(\.exe)?"? -o '
+cmp -q app.exe race.saved
+go tool buildid app.exe
+cmp stdout race.id
+go version -m app.exe
+cmp stdout race.info
+! go build -race -buildmode=pie -o app.exe .
+stderr '-buildmode=pie not supported when -race is enabled'
+
+-- pie-target/go.mod --
+module example.com/pietarget
+
+go 1.27
+-- pie-target/main.go --
+package main
+
+func main() {}

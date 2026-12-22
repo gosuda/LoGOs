@@ -1,0 +1,124 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+
+# Eject of a module whose api package carries an external test
+# package. api_test.lgo uses the LoGOs ? operator, so ejection must
+# lower it, not copy it.
+#
+# Assertion: logos eject -o out writes out/api/api_test.go declaring
+# TestParse, and go test in out runs that external test to PASS
+# through api.Sum, which calls the helper package.
+# Wrong result: eject stops with a missing ejected output error for
+# api_test.lgo, or out/api/api_test.go is absent, so go test in out
+# runs no TestParse at all.
+#
+# The notest module is the control: an ordinary package with no test
+# files ejects to out/plain.go and no test file is invented.
+
+cd withxtest
+logos eject -o out
+exists out/go.mod
+exists out/api/api.go
+exists out/api/api_test.go
+exists out/helper/helper.go
+grep 'package api_test' out/api/api_test.go
+grep 'func TestParse' out/api/api_test.go
+
+cd out
+go test -v -run TestParse ./api
+stdout '--- PASS: TestParse'
+stdout '^PASS$'
+go test ./...
+stdout '^ok\s+example\.com/ejectxtest/api'
+env _LOGOS_SAVED_GOROOT=$GOROOT
+env GOROOT=$UPROOT1272
+exec $UPROOT1272/bin/go test -v -run TestParse ./api
+stdout '--- PASS: TestParse'
+env GOROOT=$_LOGOS_SAVED_GOROOT
+env _LOGOS_SAVED_GOROOT=
+cd ../../notest
+
+logos eject -o out
+exists out/go.mod
+exists out/plain.go
+! exists out/plain_test.go
+grep 'func Parse' out/plain.go
+
+cd out
+go test ./...
+stdout '\[no test files\]'
+
+-- withxtest/go.mod --
+module example.com/ejectxtest
+
+go 1.27
+-- withxtest/helper/helper.lgo --
+package helper
+
+// Add returns a + b.
+func Add(a int, b int) int {
+	return a + b
+}
+-- withxtest/api/api.lgo --
+package api
+
+import (
+	"strconv"
+
+	"example.com/ejectxtest/helper"
+)
+
+// Sum parses s and t and returns their sum.
+func Sum(s string, t string) (int, error) {
+	a := strconv.Atoi(s)?
+	b := strconv.Atoi(t)?
+	return helper.Add(a, b), nil
+}
+-- withxtest/api/api_test.lgo --
+package api_test
+
+import (
+	"strconv"
+	"testing"
+
+	"example.com/ejectxtest/api"
+)
+
+func parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return n, nil
+}
+
+func TestParse(t *testing.T) {
+	n, err := parse("20")
+	if err != nil {
+		t.Fatalf("parse(20): %v", err)
+	}
+	if n != 20 {
+		t.Fatalf("parse(20) = %d", n)
+	}
+	n, err = api.Sum("20", "22")
+	if err != nil {
+		t.Fatalf("api.Sum(20, 22): %v", err)
+	}
+	if n != 42 {
+		t.Fatalf("api.Sum(20, 22) = %d", n)
+	}
+}
+-- notest/go.mod --
+module example.com/plain
+
+go 1.27
+-- notest/plain.lgo --
+package plain
+
+import "strconv"
+
+// Parse parses s as a decimal integer.
+func Parse(s string) (int, error) {
+	n := strconv.Atoi(s)?
+	return n, nil
+}

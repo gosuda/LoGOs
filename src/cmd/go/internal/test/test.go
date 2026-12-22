@@ -1319,7 +1319,9 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Deps:       []*work.Action{buildAction},
 			Package:    p,
 			IgnoreFail: true, // run (prepare output) even if build failed
-			TryCache:   rta.c.tryCache,
+			TryCache: func(_ *work.Builder, a, link *work.Action) bool {
+				return rta.c.tryCacheWithID(ctx, a, link.BuildActionID())
+			},
 		}
 		if writeCoverMetaAct != nil {
 			// If writeCoverMetaAct != nil, this indicates that our
@@ -1577,7 +1579,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		// we have different link inputs but the same final binary,
 		// we still reuse the cached test result.
 		// c.saveOutput will store the result under both IDs.
-		r.c.tryCacheWithID(b, a, buildAction.BuildContentID())
+		r.c.tryCacheWithID(ctx, a, buildAction.BuildContentID())
 	}
 	if r.c.buf != nil {
 		if stdout != &buf {
@@ -1740,7 +1742,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 			cmd.Stdout.Write([]byte("\n"))
 		}
 		fmt.Fprintf(cmd.Stdout, "ok  \t%s\t%s%s%s\n", a.Package.ImportPath, t, coveragePercentage(out), norun)
-		r.c.saveOutput(a)
+		r.c.saveOutput(ctx, a)
 	} else {
 		if testFailFast {
 			testShouldFailFast.Store(true)
@@ -1785,14 +1787,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 	return nil
 }
 
-// tryCache is called just before the link attempt,
-// to see if the test result is cached and therefore the link is unneeded.
-// It reports whether the result can be satisfied from cache.
-func (c *runCache) tryCache(b *work.Builder, a *work.Action, linkAction *work.Action) bool {
-	return c.tryCacheWithID(b, a, linkAction.BuildActionID())
-}
-
-func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bool {
+func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string) bool {
 	if len(pkgArgs) == 0 {
 		// Caching does not apply to "go test",
 		// only to "go test foo" (including "go test .").
@@ -1930,7 +1925,7 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 		}
 		return false
 	}
-	testInputsID, err := computeTestInputsID(a, data, nil)
+	testInputsID, err := computeTestInputsID(ctx, a, data)
 	if err != nil {
 		return false
 	}
@@ -2013,15 +2008,8 @@ func (c *runCache) tryCacheWithID(b *work.Builder, a *work.Action, id string) bo
 var errBadTestInputs = errors.New("error parsing test inputs")
 var testlogMagic = []byte("# test log\n") // known to testing/internal/testdeps/deps.go
 
-// A replay log must preserve the spelling and order of file operations even
-// outside the root: any path component could become a symlink into the root.
-// Only the directory prefix shared with the previous file is redundant.
-func computeTestInputsID(a *work.Action, testlog []byte, inputs *bytes.Buffer) (cache.ActionID, error) {
-	testlog = bytes.TrimPrefix(testlog, testlogMagic)
-	log := testInputLog{root: a.Package.Root, save: inputs}
-	if inputs != nil {
-		inputs.Write(testlogMagic)
-	}
+func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []byte, save ...*bytes.Buffer) (cache.ActionID, error) {
+	log := newTestInputLog(a.Package.Root, save)
 	h := cache.NewHash("testInputs")
 	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
@@ -2029,6 +2017,9 @@ func computeTestInputsID(a *work.Action, testlog []byte, inputs *bytes.Buffer) (
 	}
 	pwd := a.Package.Dir
 	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
+		if err := testInputCanceled(ctx); err != nil {
+			return cache.ActionID{}, err
+		}
 		if len(line) == 0 {
 			continue
 		}
@@ -2065,6 +2056,9 @@ func computeTestInputsID(a *work.Action, testlog []byte, inputs *bytes.Buffer) (
 			}
 			fmt.Fprintf(h, "open %s %x\n", name, fh)
 		}
+	}
+	if err := testInputCanceled(ctx); err != nil {
+		return cache.ActionID{}, err
 	}
 	return h.Sum(), nil
 }
@@ -2159,7 +2153,7 @@ func coverProfileAndInputKey(testID, testInputsID, covMetaID cache.ActionID) cac
 	return cache.Subkey(key, "coverprofile")
 }
 
-func (c *runCache) saveOutput(a *work.Action) {
+func (c *runCache) saveOutput(ctx context.Context, a *work.Action) {
 	if c.id1 == (cache.ActionID{}) && c.id2 == (cache.ActionID{}) {
 		return
 	}
@@ -2177,7 +2171,7 @@ func (c *runCache) saveOutput(a *work.Action) {
 		return
 	}
 	inputs := bytes.NewBuffer(testlog[:0])
-	testInputsID, err := computeTestInputsID(a, testlog, inputs)
+	testInputsID, err := computeTestInputsID(ctx, a, testlog, inputs)
 	if err != nil {
 		return
 	}

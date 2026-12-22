@@ -65,6 +65,10 @@ func normalizeDeferTryCall(n *ir.GoDeferStmt, outer ir.Node, init *ir.Nodes) boo
 	if inner.Type() == nil || inner.Type() != types.ErrorType {
 		return false
 	}
+	init.Append(ir.TakeInit(inner)...)
+	if inner.Op() == ir.OCALLINTER {
+		init.Append(ir.TakeInit(inner.Fun)...)
+	}
 	pos := n.Pos()
 	wrapperFn := ir.NewClosureFunc(pos, pos, ir.ODEFER, types.NewSignature(nil, nil, nil), ir.CurFunc, Target, 0)
 	wrapperFn.DeclareParams(true)

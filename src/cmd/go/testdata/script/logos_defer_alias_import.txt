@@ -1,0 +1,173 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+! stderr 'errdefer_promoted_unspellable'
+cmp stdout want.txt
+logos eject -o out
+! stderr 'errdefer_promoted_unspellable'
+exists out/main.go
+cd out
+go run .
+cmp stdout ../want.txt
+cd ../..
+
+cd neg
+! logos run .
+stderr 'deferred promoted generic method Show has an inferred type argument'
+! logos build --json-diagnostics .
+stderr '"schema_version":"1\.0","severity":"forbid","rule_id":"correctness::errdefer_promoted_unspellable"'
+stderr '"message":"deferred promoted generic method Show has an inferred type argument'
+cd ..
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+-- m/want.txt --
+ok inferred-alias body,show:a:{one},err:fail
+ok explicit-alias body,show:a:{one},err:fail
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	secret "example.com/dep/hidden"
+	"example.com/dep/lib"
+)
+
+var failed bool
+
+func check(name, plain, logos string) {
+	if plain != logos {
+		fmt.Printf("FAIL %s: plain=%s logos=%s\n", name, plain, logos)
+		failed = true
+		return
+	}
+	fmt.Printf("ok %s %s\n", name, logos)
+}
+
+func run(f func() error) string {
+	lib.Log = nil
+	if err := f(); err != nil {
+		lib.Ev("err:" + err.Error())
+	}
+	return strings.Join(lib.Log, ",")
+}
+
+//logos:allow(slop::discarded_error)
+func inferredPlain() error {
+	o := lib.NewOuter("a")
+	defer o.Show(secret.New())
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func inferredLogos() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show(secret.New())?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func explicitPlain() error {
+	o := lib.NewOuter("a")
+	defer o.Show[secret.Token](secret.New())
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func explicitLogos() (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show[secret.Token](secret.New())?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+func main() {
+	check("inferred-alias", run(inferredPlain), run(inferredLogos))
+	check("explicit-alias", run(explicitPlain), run(explicitLogos))
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+-- dep/hidden/hidden.lgo --
+package hidden
+
+type token struct{ n string }
+
+type Token = token
+
+func New() token { return token{"one"} }
+-- dep/lib/lib.lgo --
+package lib
+
+import (
+	"errors"
+	"fmt"
+
+	"example.com/dep/hidden"
+)
+
+var Log []string
+
+func Ev(s string) { Log = append(Log, s) }
+
+var Fail = errors.New("fail")
+
+func MakeToken() hidden.Token { return hidden.New() }
+
+type inner struct{ n string }
+
+func (in inner) Show[T any](v T) error {
+	Ev(fmt.Sprintf("show:%s:%v", in.n, v))
+	return nil
+}
+
+type Outer struct{ inner }
+
+func NewOuter(n string) Outer { return Outer{inner{n}} }
+-- neg/go.mod --
+module example.com/neg
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+-- neg/main.lgo --
+package main
+
+import (
+	secret "example.com/dep/hidden"
+
+	"example.com/dep/lib"
+)
+
+var _ = secret.New
+
+func bad(secret int) (err error) {
+	o := lib.NewOuter("a")
+	errdefer o.Show(lib.MakeToken())?
+	lib.Ev("body")
+	return lib.Fail
+}
+
+//logos:allow(slop::discarded_error)
+func main() {
+	bad(0)
+}

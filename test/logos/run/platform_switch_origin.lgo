@@ -1,0 +1,99 @@
+// run
+
+package main
+
+import (
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+)
+
+type Node struct {
+	P *flag.Flag
+}
+
+func makeNode(p *flag.Flag) *Node { return &Node{P: p} }
+
+func mixedOriginStore() (node *Node, value any) {
+	defer func() {
+		if r := recover(); r != nil {
+			value = r
+		}
+	}()
+	goNode := slices.Clone([]*Node{makeNode(flag.Lookup("have"))})[0]
+	p := switch 1 {
+	case 1 => makeNode(flag.Lookup("have"))
+	default => goNode
+	}
+	node = p
+	p.P = flag.Lookup("missing") // site:origin
+	value = "no panic"
+	return
+}
+
+func goOriginStore() (node *Node, value any) {
+	defer func() {
+		if r := recover(); r != nil {
+			value = r
+		}
+	}()
+	goNode := slices.Clone([]*Node{makeNode(flag.Lookup("have"))})[0]
+	p := switch 1 {
+	case 1 => goNode
+	default => goNode
+	}
+	node = p
+	p.P = flag.Lookup("missing")
+	value = "no panic"
+	return
+}
+
+func markerLine(file, name string) int {
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return -1
+	}
+	needle := "// site" + ":" + name
+	line := -1
+	for i, ln := range strings.Split(string(b), "\n") {
+		if strings.HasSuffix(ln, needle) {
+			if line != -1 {
+				return -1
+			}
+			line = i + 1
+		}
+	}
+	return line
+}
+
+func main() {
+	flag.String("have", "HAVE", "")
+	flag.String("also", "ALSO", "")
+	_, file, _, _ := runtime.Caller(0)
+
+	node, got := mixedOriginStore()
+	want := "logos: nil from Go value stored into non-nil *flag.Flag at " + filepath.Base(file) + ":" + strconv.Itoa(markerLine(file, "origin"))
+	if got != want {
+		panic(fmt.Sprintf("origin: got %v, want %s", got, want))
+	}
+	if node == nil || node.P == nil || node.P.Name != "have" {
+		panic(fmt.Sprintf("origin: pre-existing value changed: %v", node))
+	}
+	node.P = flag.Lookup("also")
+	if node.P.Name != "also" {
+		panic(fmt.Sprintf("origin: non-nil store: got %v, want also", node.P.Name))
+	}
+
+	node, got = goOriginStore()
+	if got != "no panic" {
+		panic(fmt.Sprintf("go-origin: got %v, want no panic", got))
+	}
+	if node == nil || node.P != nil {
+		panic(fmt.Sprintf("go-origin: got %v, want nil P", node))
+	}
+}
