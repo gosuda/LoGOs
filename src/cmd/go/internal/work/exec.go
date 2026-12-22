@@ -2872,7 +2872,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
 	compilerID, cacheOK := b.gccCompilerID(compiler[0])
-	argsWithoutOutput := cmdArgs[:len(cmdArgs)-1]
+	argsWithoutOutput := logosFlagKeyArgs(cmdArgs[:len(cmdArgs)-1], b.WorkDir)
 	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
