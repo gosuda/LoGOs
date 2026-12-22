@@ -5,6 +5,8 @@
 package lsp
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 var errLowerBoom = errors.New("boom")
@@ -81,6 +84,192 @@ func TestOversizedDocumentNotStored(t *testing.T) {
 	p.didOpen(&message{Method: "textDocument/didOpen", Params: raw})
 	if p.st.open("/w/big.lgo") {
 		t.Fatal("didOpen stored a document past the size cap")
+	}
+}
+
+func TestOversizedBatchReturningWithinLimitKeepsBuffer(t *testing.T) {
+	for _, ext := range []string{".lgo", ".go"} {
+		t.Run(ext, func(t *testing.T) {
+			root := t.TempDir()
+			p := initProxy(t, root)
+			notify := func(method string, params any) {
+				t.Helper()
+				raw, err := encode(params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+			}
+			path := filepath.Join(root, "a"+ext)
+			uri := pathURI(path)
+			notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+				URI: uri, LanguageID: "logos", Version: 1, Text: "x",
+			}})
+			notify("textDocument/didChange", didChangeParams{
+				TextDocument: versionedID{URI: uri, Version: 2},
+				ContentChanges: []contentChange{
+					{Range: &Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 1}}, Text: strings.Repeat("y", maxDocBytes+1)},
+					{Range: &Range{Start: Position{Line: 0, Character: maxDocBytes}, End: Position{Line: 0, Character: maxDocBytes + 1}}, Text: ""},
+				},
+			})
+			p.st.mu.Lock()
+			var got string
+			var version int
+			tracked := false
+			if doc := p.st.docs[path]; doc != nil {
+				tracked = true
+				version = doc.version
+				got = string(doc.text.data)
+			}
+			oversized := p.st.oversized[path] != nil
+			p.st.mu.Unlock()
+			if !tracked || oversized {
+				t.Fatalf("document after batch = tracked %v, oversized %v, want tracked only", tracked, oversized)
+			}
+			if want := strings.Repeat("y", maxDocBytes); version != 2 || got != want {
+				t.Errorf("document after batch = version %d, %d bytes, want version 2 with %d bytes of edited text", version, len(got), len(want))
+			}
+		})
+	}
+}
+
+func TestBareCRGoChangeForwardsFullText(t *testing.T) {
+	root := t.TempDir()
+	p := initProxy(t, root)
+	notify := func(method string, params any) {
+		t.Helper()
+		raw, err := encode(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+	}
+	drain := func() []*message {
+		var out []*message
+		for {
+			select {
+			case m := <-p.toServer:
+				out = append(out, m)
+			default:
+				return out
+			}
+		}
+	}
+	lfOffset := func(data []byte, pos Position) int {
+		off := 0
+		for line := 0; line < pos.Line; line++ {
+			i := bytes.IndexByte(data[off:], '\n')
+			if i < 0 {
+				return len(data)
+			}
+			off += i + 1
+		}
+		units := 0
+		for off < len(data) && units < pos.Character && data[off] != '\n' {
+			r, size := utf8.DecodeRune(data[off:])
+			units += utf16Len(r)
+			off += size
+		}
+		return off
+	}
+	path := filepath.Join(root, "a.go")
+	uri := pathURI(path)
+	const open = "package p;\rvar X = 1"
+	const want = "package p;\rvar Y = 2\nvar X = 1"
+	notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "go", Version: 1, Text: open,
+	}})
+	drain()
+	notify("textDocument/didChange", didChangeParams{
+		TextDocument:   versionedID{URI: uri, Version: 2},
+		ContentChanges: []contentChange{{Range: &Range{Start: Position{Line: 1}, End: Position{Line: 1}}, Text: "var Y = 2\n"}},
+	})
+	msgs := drain()
+	p.st.mu.Lock()
+	var got string
+	var version int
+	if doc := p.st.docs[path]; doc != nil {
+		version = doc.version
+		got = string(doc.text.data)
+	}
+	p.st.mu.Unlock()
+	if version != 2 || got != want {
+		t.Fatalf("proxy document = version %d, %q, want version 2, %q", version, got, want)
+	}
+	down := []byte(open)
+	changes := 0
+	for _, m := range msgs {
+		if m.Method != "textDocument/didChange" {
+			continue
+		}
+		changes++
+		var params didChangeParams
+		if err := json.Unmarshal(m.Params, &params); err != nil {
+			t.Fatal(err)
+		}
+		if params.TextDocument.URI != uri || params.TextDocument.Version != 2 {
+			t.Fatalf("downstream URI/version = %q/%d, want %q/2", params.TextDocument.URI, params.TextDocument.Version, uri)
+		}
+		for _, c := range params.ContentChanges {
+			if c.Range == nil {
+				down = []byte(c.Text)
+				continue
+			}
+			s := lfOffset(down, c.Range.Start)
+			e := lfOffset(down, c.Range.End)
+			next := make([]byte, 0, len(down)-(e-s)+len(c.Text))
+			next = append(next, down[:s]...)
+			next = append(next, c.Text...)
+			next = append(next, down[e:]...)
+			down = next
+		}
+	}
+	if changes != 1 {
+		t.Fatalf("downstream didChange count = %d, want 1", changes)
+	}
+	if string(down) != want {
+		t.Errorf("downstream text under LF line indexing = %q, want %q", down, want)
+	}
+}
+
+func TestOversizedBatchStayingOversizedDiscardsBuffer(t *testing.T) {
+	line := strings.Repeat("x", 99) + "\n"
+	doc := newText([]byte(strings.Repeat(line, maxDocBytes/100)))
+	changes := make([]contentChange, 2000)
+	for i := range changes {
+		pos := Position{Line: i, Character: 0}
+		changes[i] = contentChange{Range: &Range{Start: pos, End: pos}, Text: "0123456789"}
+	}
+	next, ok := applyChanges(doc, changes)
+	if !ok {
+		t.Fatal("oversized batch was rejected")
+	}
+	if next != nil {
+		t.Fatalf("document after oversized batch = %d bytes, want discarded", len(next.data))
+	}
+}
+
+func TestOversizedFullReplacementDiscardedAndShrinkKeepsBuffer(t *testing.T) {
+	doc := newText([]byte("package p\n"))
+	next, ok := applyChanges(doc, []contentChange{{Text: strings.Repeat("\n", maxDocBytes+1)}})
+	if !ok {
+		t.Fatal("oversized full replacement was rejected")
+	}
+	if next != nil {
+		t.Fatalf("document after oversized full replacement = %d bytes, want discarded", len(next.data))
+	}
+	next, ok = applyChanges(doc, []contentChange{
+		{Text: strings.Repeat("x", maxDocBytes+1)},
+		{Range: &Range{Start: Position{Line: 0, Character: maxDocBytes}, End: Position{Line: 0, Character: maxDocBytes + 1}}, Text: ""},
+	})
+	if !ok {
+		t.Fatal("shrinking batch was rejected")
+	}
+	if next == nil {
+		t.Fatal("document after shrinking batch = discarded, want kept")
+	}
+	if want := strings.Repeat("x", maxDocBytes); string(next.data) != want {
+		t.Errorf("document after shrinking batch = %d bytes, want %d bytes", len(next.data), len(want))
 	}
 }
 

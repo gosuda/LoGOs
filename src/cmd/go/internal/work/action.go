@@ -43,7 +43,7 @@ type Builder struct {
 	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
 	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
 	vetPGOActions      map[cacheKey]*Action
-	flagCache          map[[2]string]bool        // a cache of supported compiler flags
+	flagCache          map[cache.ActionID]bool   // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
 	IsCmdList           bool // running as part of go list; set p.Stale and additional fields below
