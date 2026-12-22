@@ -645,6 +645,23 @@ else:
     sys.exit(2)
 """
 
+
+def installed_driver(root: Path, name: str = "go") -> Path:
+    binary = root / "bin" / name
+    tools = root / "pkg" / "tool"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    tools.mkdir(parents=True, exist_ok=True)
+    binary.write_text(
+        FAKE_GO.replace("/nonexistent/goroot", str(root)) + f"\n# {name}\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    for tool in ("compile", "link", "asm", "cgo"):
+        (tools / tool).write_text(f"{root}:{tool}", encoding="utf-8")
+        (tools / tool).chmod(0o755)
+    return binary
+
+
 GATE_TIMEOUT = 60
 
 
@@ -788,6 +805,56 @@ class ReplayCacheTests(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
         for cache in caches:
             self.assertFalse(cache.exists())
+
+    def test_independent_reference_preflight(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        alias = self.root / "alias"
+        alias.symlink_to(self.go)
+        wrapper = installed_driver(self.root / "stock", "wrapper")
+        no_compile = installed_driver(self.root / "no-compile")
+        no_link = installed_driver(self.root / "no-link")
+        (no_compile.parent.parent / "pkg" / "tool" / "compile").unlink()
+        (no_link.parent.parent / "pkg" / "tool" / "link").unlink()
+        for label, driver in (
+            ("same", self.go),
+            ("alias", alias),
+            ("wrapper", wrapper),
+            ("missing-compile", no_compile),
+            ("missing-link", no_link),
+            ("independent", candidate),
+        ):
+            with self.subTest(driver=label):
+                (self.fixture / "modules" / "cache-trace.log").unlink(missing_ok=True)
+                result = self.replay(
+                    self.root / f"{label}-result",
+                    "--stage",
+                    "go",
+                    "--go-candidate",
+                    str(driver),
+                    "--stage",
+                    "logos",
+                    "--logos",
+                    str(logos),
+                )
+                if label == "independent":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.trace()), 6)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(
+                        (self.fixture / "modules" / "cache-trace.log").exists(),
+                        "build started before reference validation",
+                    )
+
+    def test_single_driver_unverified(self) -> None:
+        out = self.root / "single"
+        result = self.replay(out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["counts"], {"pass": 2})
+        self.assertIn('"unverified"', json.dumps(report))
 
     def test_implicit_cache_reused_within_run_then_released(self) -> None:
         out = self.root / "evidence"

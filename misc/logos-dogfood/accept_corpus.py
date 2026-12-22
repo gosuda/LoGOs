@@ -20,6 +20,7 @@ from run import (
     Run,
     assess_build,
     assess_lint,
+    check_reference,
     compare_repeats,
     decode,
     file_hash,
@@ -354,6 +355,13 @@ def accept(
     require(
         set(tools) == {"oracle", "go", "logos", "gglint"}, "incomplete tool identities"
     )
+    require(report.get("reference", "verified") == "verified", "unverified reference")
+    check_reference(report, ("go", "logos"), root)
+    lint = obj(obj(report["tools"])["gglint"])
+    require(
+        file_hash(tools["gglint"]) == sha256(lint.get("sha256")),
+        "gglint binary changed",
+    )
     rows = objects(report.get("cases"))
     require(len(rows) == len(cases), "incomplete case coverage")
     counts: dict[str, int] = {}
@@ -415,16 +423,6 @@ def main() -> int:
         report.get("runner_sha256") == file_hash(Path(__file__).with_name("run.py")),
         "runner hash differs",
     )
-    tools = obj(report.get("tools"))
-    require(
-        set(tools) == {"oracle", "go", "logos", "gglint"}, "tool identity is incomplete"
-    )
-    for identity in tools.values():
-        tool = obj(identity)
-        require(
-            file_hash(Path(string(tool.get("path")))) == sha256(tool.get("sha256")),
-            "tool binary changed",
-        )
     result = accept(report, cases, report_path.parent)
     save_report(
         output,

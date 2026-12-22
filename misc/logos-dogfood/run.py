@@ -660,6 +660,78 @@ def toolchain_identity(
     return identity
 
 
+def probe_locations(
+    probe: dict[str, object], binary: Path, evidence: Path
+) -> tuple[Path, Path]:
+    command = (str(binary), "env", "-json", "GOROOT", "GOTOOLDIR")
+    output = Path(string(probe["stdout"])).resolve(strict=True)
+    if (
+        probe["command"] not in (command, list(command))
+        or probe["timed_out"] is not False
+        or probe["error"] != ""
+        or type(probe["returncode"]) is not int
+        or probe["returncode"] != 0
+        or not output.is_relative_to(evidence.resolve())
+        or not output.is_file()
+        or file_hash(output) != probe["stdout_sha256"]
+    ):
+        raise ValueError(f"invalid toolchain probe for {binary}")
+    locations = obj(decode(output.read_text(encoding="utf-8")))
+    return Path(string(locations["GOROOT"])), Path(string(locations["GOTOOLDIR"]))
+
+
+def installed_executable(tool: dict[str, object], path: Path) -> Path:
+    if (
+        tool["path"] != str(path)
+        or not path.is_file()
+        or not os.access(path, os.X_OK)
+        or tool["sha256"] != file_hash(path)
+    ):
+        raise ValueError(f"missing or changed executable: {path}")
+    return path
+
+
+def installation(
+    report: dict[str, object], role: str, evidence: Path
+) -> tuple[Path, ...]:
+    try:
+        driver = obj(obj(report["tools"])[role])
+        binary = installed_executable(driver, Path(string(driver["path"])))
+        version = obj(obj(report["versions"])[role])
+        identity = obj(version["toolchain"])
+        root, directory = probe_locations(obj(identity["run"]), binary, evidence)
+        if (
+            not root.is_absolute()
+            or not directory.is_absolute()
+            or not root.is_dir()
+            or str(root) != identity["goroot"]
+            or binary != binary.resolve(strict=True)
+            or not directory.resolve(strict=True).is_relative_to(root.resolve())
+            or (role == "oracle" and root.resolve() != binary.parent.parent)
+        ):
+            raise ValueError(f"invalid {role} installation")
+        installed = obj(identity["tools"])
+        suffix = ".exe" if os.name == "nt" else ""
+        return (
+            root,
+            binary,
+            installed_executable(obj(installed["compile"]), directory / ("compile" + suffix)),
+            installed_executable(obj(installed["link"]), directory / ("link" + suffix)),
+        )
+    except (KeyError, TypeError, OSError) as exc:
+        raise ValueError(f"incomplete {role} toolchain identity") from exc
+
+
+def check_reference(
+    report: dict[str, object], candidates: tuple[str, ...], evidence: Path
+) -> None:
+    stock = installation(report, "oracle", evidence)
+    for role in candidates:
+        candidate = installation(report, role, evidence)
+        if any(path.samefile(other) for path in candidate for other in stock):
+            raise ValueError(f"{role} shares the stock Go installation")
+
+
 def environment(
     case: Case, binary: Path, modules: Path, cache: Path, jobs: int
 ) -> dict[str, str]:
@@ -784,6 +856,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
     rows: list[dict[str, object]] = []
     report: dict[str, object] = {
         "schema_version": 1,
+        "reference": "unverified",
         "complete": False,
         "runner_sha256": file_hash(Path(__file__)),
         "manifest": str(manifest),
@@ -825,6 +898,15 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                         binary, env, manifest.parent, out / "tools" / f"{name}-identity"
                     ),
                 }
+    candidates = tuple(
+        role
+        for role in ("go", "logos")
+        if binaries[role] is not None
+        and (role in stages or (role == "logos" and "logos-lint" in stages))
+    )
+    if "oracle" in stages and candidates:
+        check_reference(report, candidates, out)
+        report["reference"] = "verified"
     oracle_binary = binaries["oracle"]
     assert oracle_binary is not None
     host_env = execute(

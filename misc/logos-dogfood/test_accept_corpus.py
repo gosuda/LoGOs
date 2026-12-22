@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+import unittest
 from dataclasses import asdict, replace
 from pathlib import Path
 
@@ -12,7 +14,17 @@ import pytest
 from accept_corpus import CELLS, LOAD_MESSAGE, LOAD_PATH, accept, objects
 from hypothesis import given
 from hypothesis import strategies as st
-from run import Assessment, Case, Run, decode, file_hash, obj, strings
+from run import (
+    Assessment,
+    Case,
+    Run,
+    decode,
+    file_hash,
+    obj,
+    strings,
+    toolchain_identity,
+)
+from test_run import installed_driver
 
 
 def manifest_cases() -> tuple[Case, ...]:
@@ -43,11 +55,25 @@ def run_record(root: Path, label: str, stdout: str, stderr: str, code: int) -> R
     )
 
 
-def complete_report(root: Path) -> dict[str, object]:
+def complete_report(root: Path, candidate: Path | None = None) -> dict[str, object]:
     rows: list[dict[str, object]] = []
     counts: dict[str, int] = {}
-    tools = {
-        name: f"/tools/{name}/bin/tool" for name in ("oracle", "go", "logos", "gglint")
+    drivers = {
+        "oracle": installed_driver(root / "stock"),
+        "go": candidate or installed_driver(root / "fork"),
+        "logos": installed_driver(root / "fork", "logos"),
+        "gglint": installed_driver(root / "lint", "gglint"),
+    }
+    tools = {name: str(path.resolve()) for name, path in drivers.items()}
+    versions = {
+        name: {
+            "text": "go version go1.27.5 dogfood-fake",
+            "toolchain": toolchain_identity(
+                path.resolve(), {}, root, root / "tools" / f"{name}-identity"
+            ),
+        }
+        for name, path in drivers.items()
+        if name != "gglint"
     }
     config_dir = root / "config"
     config_dir.mkdir(exist_ok=True)
@@ -138,7 +164,7 @@ def complete_report(root: Path) -> dict[str, object]:
                 else (tools[tool], "build", *case.patterns)
             )
             env = {
-                "PATH": f"/tools/{driver}/bin:/usr/bin",
+                "PATH": f"{Path(tools[driver]).parent}:/usr/bin",
                 "CGO_ENABLED": str(case.cgo),
                 "GOFLAGS": "-mod=readonly -buildvcs=false -p=2",
                 "GOMAXPROCS": "2",
@@ -198,9 +224,10 @@ def complete_report(root: Path) -> dict[str, object]:
                     "case_count": 2,
                     "jobs": 2,
                     "tools": {
-                        name: {"path": path, "sha256": "0" * 64}
+                        name: {"path": path, "sha256": file_hash(Path(path))}
                         for name, path in tools.items()
                     },
+                    "versions": versions,
                     "cases": rows,
                     "counts": counts,
                 }
@@ -226,6 +253,34 @@ def rewrite_log(command: dict[str, object], name: str, text: str) -> None:
     path = Path(str(command[name]))
     path.write_text(text)
     command[name + "_sha256"] = file_hash(path)
+
+
+class SavedReferenceTests(unittest.TestCase):
+    def test_saved_reference(self) -> None:
+        for defect in ("independent", "same", "alias", "wrapper", "missing", "compile", "link"):
+            with self.subTest(defect=defect), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory).resolve()
+                stock = installed_driver(root / "stock")
+                candidate: Path | None = None
+                if defect == "same":
+                    candidate = stock
+                elif defect == "alias":
+                    candidate = root / "alias"
+                    candidate.symlink_to(stock)
+                elif defect == "wrapper":
+                    candidate = installed_driver(root / "stock", "wrapper")
+                report = complete_report(root, candidate)
+                if defect == "independent":
+                    result = accept(report, manifest_cases(), root)
+                    self.assertTrue(result["accepted"])
+                    self.assertEqual(result["incomplete_analysis_cases"], ["decorder"])
+                    continue
+                if defect == "missing":
+                    del report["versions"]
+                elif defect in ("compile", "link"):
+                    (root / "stock" / "pkg" / "tool" / defect).write_bytes(b"replaced")
+                with self.assertRaises(ValueError):
+                    accept(report, manifest_cases(), root)
 
 
 def test_complete_evidence_keeps_failed_load_separate(tmp_path: Path) -> None:
@@ -392,7 +447,7 @@ def test_coverage_labels_cannot_replace_actual_invocations(
     if defect == "driver":
         command["command"] = ["/different/compiler", "build", "."]
     elif defect == "pattern":
-        command["command"] = ["/tools/oracle/bin/tool", "build", "fmt"]
+        command["command"] = [strings(command["command"])[0], "build", "fmt"]
     elif defect == "cgo":
         obj(command["environment"])["CGO_ENABLED"] = "1"
     elif defect in ("tags", "tests"):
