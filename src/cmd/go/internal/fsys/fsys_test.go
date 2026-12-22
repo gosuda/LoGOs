@@ -30,6 +30,12 @@ func TestCmpWindowsVolumeCase(t *testing.T) {
 	if cmp(`C:\work\a.txt`, `c:\work\b.txt`) >= 0 {
 		t.Error("cmp does not order names after an equal-volume prefix")
 	}
+	if cmp(`c:\work\z.txt`, `D:\work\a.txt`) >= 0 {
+		t.Error("cmp does not canonicalize a lowercase drive before a different uppercase drive")
+	}
+	if cmp(`D:\work\a.txt`, `c:\work\z.txt`) <= 0 {
+		t.Error("cmp is not antisymmetric across mixed-drive letter cases")
+	}
 }
 
 func resetForTesting() {
