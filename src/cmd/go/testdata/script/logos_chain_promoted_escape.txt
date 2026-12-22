@@ -16,11 +16,23 @@ stdout '^retry: attempts=2 delivered=1 before=0 after=1$'
 stdout '^declaration: delivered=0 closes=1,1$'
 stdout '^assignment: delivered=0 closes=1,1$'
 stdout '^alias: seen=1 delivered=0 closes=0$'
+stdout '^probed-file: delivered=0 closed=true$'
+stdout '^adopted-file: delivered=0 borrowed-open=true$'
+stdout '^adopted-value: delivered=0 borrowed-open=true$'
+stdout '^adopted-shared: delivered=0 borrowed-open=true$'
+stdout '^explicit-address: seen=1 delivered=0 closes=0$'
+stdout '^interior-alias: delivered=0 closes=0,0$'
+stdout '^enclosing-alias: delivered=0 closes=0,0$'
+stdout '^named-file: delivered=0 closed=true$'
+stdout '^imported-change: delivered=0 borrowed-open=true$'
 
 -- go.mod --
 module example.com/promoted
 
 go 1.27
+
+require example.com/promoted/handles v0.0.0
+replace example.com/promoted/handles => ./handles
 -- logos.toml --
 -- main.lgo --
 package main
@@ -29,7 +41,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync/atomic"
+
+	"example.com/promoted/handles"
 )
 
 type probe struct{ attempts atomic.Int64 }
@@ -105,6 +120,71 @@ type sharedPair struct {
 
 func (s sharedPair) Close() error { return s.other.Close() }
 
+type fileCloser struct{ file *os.File }
+
+func (c fileCloser) Close() error { return c.file.Close() }
+
+type flag struct{ set bool }
+
+func (f *flag) mark() { f.set = true }
+
+type probedFile struct {
+	probe *flag
+	file  *os.File
+}
+
+func (p probedFile) Close() error { return p.file.Close() }
+
+type handle struct{ file *os.File }
+
+type importedCloser struct{ h *handles.Handle }
+
+func (c importedCloser) Close() error { return c.h.File.Close() }
+
+func (h *handle) adopt(other *os.File) { h.file = other }
+
+type handleCloser struct{ h *handle }
+
+func (c handleCloser) Close() error { return c.h.file.Close() }
+
+var shared = openFile()
+
+func (h *handle) adoptShared() { h.file = shared }
+
+func overwrite(dst *resource, src resource) { *dst = src }
+
+type cell struct{ id int }
+
+func (c *cell) replace(other cell) { *c = other }
+
+var interiorCloses, enclosingCloses [2]atomic.Int64
+
+type interiorView struct {
+	*cell
+	other *int
+}
+
+type interiorCloser struct{ interiorView }
+
+func (c interiorCloser) Close() error {
+	interiorCloses[*c.other].Add(1)
+	return nil
+}
+
+type cellBox struct{ inner cell }
+
+type enclosingView struct {
+	*cell
+	box *cellBox
+}
+
+type enclosingCloser struct{ enclosingView }
+
+func (c enclosingCloser) Close() error {
+	enclosingCloses[c.box.inner.id].Add(1)
+	return nil
+}
+
 func main() {
 	ctx := context.Background()
 	replacement(ctx)
@@ -125,6 +205,15 @@ func main() {
 	declaration(ctx)
 	assignment(ctx)
 	alias(ctx)
+	namedFile(ctx)
+	probedFileCase(ctx)
+	adoptedFile(ctx)
+	adoptedValue(ctx)
+	adoptedShared(ctx)
+	importedChange(ctx)
+	explicitAddress(ctx)
+	interiorAlias(ctx)
+	enclosingAlias(ctx)
 }
 
 func replacement(ctx context.Context) {
@@ -416,4 +505,207 @@ func alias(ctx context.Context) {
 		panic(err)
 	}
 	fmt.Printf("alias: seen=%d delivered=%d closes=%d\n", seen.Load(), len(out), closes.Load())
+}
+
+func closed(f *os.File) bool {
+	_, err := f.Stat()
+	return errors.Is(err, os.ErrClosed)
+}
+
+func openFile() *os.File {
+	f, err := os.Open("go.mod")
+	if err != nil {
+		panic(err)
+	}
+	return f
+}
+
+func recordFile(opened *atomic.Pointer[os.File], f *os.File) {
+	if !opened.CompareAndSwap(nil, f) {
+		panic("stage opened more than one file")
+	}
+}
+
+func stageFile(opened *atomic.Pointer[os.File]) *os.File {
+	f := opened.Load()
+	if f == nil {
+		panic("stage never opened a file")
+	}
+	return f
+}
+
+func closeFile(f *os.File) {
+	if err := f.Close(); err != nil {
+		panic(err)
+	}
+}
+
+func namedFile(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := fileCloser{file: f}
+		if w.file.Name() != "go.mod" {
+			panic("unexpected name")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("named-file: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func probedFileCase(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := probedFile{probe: &flag{}, file: f}
+		w.probe.mark()
+		return w
+	}).filter(w => !w.probe.set)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("probed-file: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func adoptedFile(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := handleCloser{&handle{file: f}}
+		w.h.adopt(borrowed)
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("adopted-file: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+func adoptedValue(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := handleCloser{&handle{file: f}}
+		adopt := w.h.adopt
+		adopt(borrowed)
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("adopted-value: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+func importedChange(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := importedCloser{&handles.Handle{File: f, Next: borrowed, Label: "changed"}}
+		if w.h.Name() != "changed" {
+			panic("unexpected label")
+		}
+		return w
+	}).filter(w => w.h.File != borrowed)
+	if err != nil {
+		panic(fmt.Errorf("imported replacement must reach rejection: %w", err))
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("imported-change: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+func adoptedShared(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := handleCloser{&handle{file: f}}
+		w.h.adoptShared()
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("adopted-shared: delivered=%d borrowed-open=%t\n", len(got), !closed(shared))
+}
+
+func explicitAddress(ctx context.Context) {
+	var seen, closes atomic.Int64
+	borrowed := resource{probe: &probe{}, closes: &closes}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := wrapper{resource{probe: &probe{}, closes: new(atomic.Int64)}}
+		overwrite(&r.resource, borrowed)
+		return r
+	}).filter(r => {
+		if r.probe == borrowed.probe {
+			seen.Add(1)
+		}
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("explicit-address: seen=%d delivered=%d closes=%d\n", seen.Load(), len(got), closes.Load())
+}
+
+func interiorAlias(ctx context.Context) {
+	borrowed := cell{id: 1}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		p := &cell{id: 0}
+		r := interiorCloser{interiorView{p, &p.id}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("interior-alias: delivered=%d closes=%d,%d\n", len(got), interiorCloses[0].Load(), interiorCloses[1].Load())
+}
+
+func enclosingAlias(ctx context.Context) {
+	borrowed := cell{id: 1}
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		b := &cellBox{cell{id: 0}}
+		r := enclosingCloser{enclosingView{&b.inner, b}}
+		r.replace(borrowed)
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("enclosing-alias: delivered=%d closes=%d,%d\n", len(got), enclosingCloses[0].Load(), enclosingCloses[1].Load())
+}
+-- handles/go.mod --
+module example.com/promoted/handles
+
+go 1.27
+-- handles/handles.go --
+package handles
+
+import "os"
+
+type Handle struct {
+	File, Next *os.File
+	Label string
+}
+
+func (h *Handle) Name() string {
+	h.File = h.Next
+	return h.Label
 }

@@ -834,7 +834,7 @@ func recordDiscardedAddresses[E syntax.Expr](discarded map[*syntax.Operation]boo
 	}
 }
 
-func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[types2.Object]*localWrites, observed map[*syntax.Operation]bool) {
+func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[types2.Object]*localWrites, observed map[*syntax.Operation]bool, origins map[types2.Object]literalOrigin) {
 	fn, ok := fl.pkg.info.Uses[sel.Sel].(*types2.Func)
 	if !ok {
 		return
@@ -858,7 +858,7 @@ func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[t
 	if _, ptr := types2.Unalias(obj.Type()).(*types2.Pointer); ptr {
 		return
 	}
-	if fl.independentReceiver(obj.Type(), path, recvPtr.Elem()) {
+	if fl.independentReceiver(obj.Type(), fn, receiverWrite{path, recvPtr.Elem(), origins[obj]}) {
 		return
 	}
 	if w := fl.localWriteTarget(writes, root); w != nil {
@@ -882,49 +882,127 @@ func (fl *fileLower) receiverPath(sel *syntax.SelectorExpr) (syntax.Expr, []int)
 	}
 }
 
-func (fl *fileLower) independentReceiver(t types2.Type, path []int, mutated types2.Type) bool {
+// receiverWrite describes a pointer-receiver call on a local: the field path
+// from the local to the receiver, the receiver's pointee type, and the
+// literal origin of the storage currently being inspected.
+type receiverWrite struct {
+	path    []int
+	mutated types2.Type
+	origin  literalOrigin
+}
+
+// independentReceiver reports whether a pointer-receiver call through
+// w.path cannot install caller state into storage that Close reads. The
+// receiver must be reached through a pointer the local already holds, so no
+// address of the local's own storage is created. Then either the callee's
+// source stores only constants, or Close provably avoids the mutated storage.
+func (fl *fileLower) independentReceiver(t types2.Type, fn *types2.Func, w receiverWrite) bool {
 	cur, indirect := t, false
-	for _, i := range path {
+	for _, i := range w.path {
 		if _, ptr := cur.Underlying().(*types2.Pointer); ptr {
 			indirect = true
 		}
 		cur = fieldStruct(cur).Field(i).Type()
 	}
-	_, ptr := cur.Underlying().(*types2.Pointer)
-	return (indirect || ptr) && fl.closeAvoidsReceiver(t, path, mutated)
+	if _, ptr := cur.Underlying().(*types2.Pointer); !indirect && !ptr {
+		return false
+	}
+	if fn.Pkg() != fl.pkg.tpkg && fn.Origin().LogosReadonly() {
+		sig := fn.Type().(*types2.Signature)
+		if sig.Params().Len() == 0 && sig.Results().Len() == 1 && types2.LogosReferenceFree(sig.Results().At(0).Type()) {
+			return true
+		}
+	}
+	return fl.constantStores(fn) || fl.closeAvoidsReceiver(t, w)
 }
 
-func (fl *fileLower) closeAvoidsReceiver(t types2.Type, path []int, mutated types2.Type) bool {
+// constantStores reports whether fn is declared in this package and its body
+// only assigns constants to storage selected from its receiver and returns
+// reference-free values. Such a call installs no argument, captured or
+// package state and exposes no address of the receiver's storage.
+func (fl *fileLower) constantStores(fn *types2.Func) bool {
+	fn = fn.Origin()
+	d := fl.funcDecl(fn)
+	if d == nil || d.Recv == nil || d.Recv.Name == nil {
+		return false
+	}
+	recv, ok := fl.pkg.info.Defs[d.Recv.Name].(*types2.Var)
+	if !ok {
+		return false
+	}
+	return !slices.ContainsFunc(d.Body.List, func(s syntax.Stmt) bool { return !fl.constantStore(s, recv) })
+}
+
+func (fl *fileLower) constantStore(s syntax.Stmt, recv *types2.Var) bool {
+	switch s := s.(type) {
+	case *syntax.AssignStmt:
+		_, namedConst := fl.nameObject(s.Rhs).(*types2.Const)
+		constRHS := s.Rhs == nil || namedConst || fl.pkg.info.Types[s.Rhs].Value != nil
+		return s.Op != syntax.Def && constRHS && fl.selectsFrom(s.Lhs, recv)
+	case *syntax.ReturnStmt:
+		return !slices.ContainsFunc(syntax.UnpackListExpr(s.Results), func(r syntax.Expr) bool {
+			t := fl.pkg.info.Types[r].Type
+			return t == nil || !types2.LogosReferenceFree(t) || (fl.pkg.info.Types[r].Value == nil && !fl.selectsFrom(r, recv))
+		})
+	}
+	return false
+}
+
+// selectsFrom reports whether e is v or a field selection chain rooted at v.
+func (fl *fileLower) selectsFrom(e syntax.Expr, v *types2.Var) bool {
+	for {
+		sel, ok := syntax.Unparen(e).(*syntax.SelectorExpr)
+		if !ok {
+			return fl.nameObject(e) == v
+		}
+		if field, ok := fl.pkg.info.Uses[sel.Sel].(*types2.Var); !ok || !field.IsField() {
+			return false
+		}
+		e = sel.X
+	}
+}
+
+func (fl *fileLower) funcDecl(fn *types2.Func) *syntax.FuncDecl {
+	if fn.Pkg() != fl.pkg.tpkg {
+		return nil
+	}
+	for _, file := range fl.pkg.files {
+		for _, decl := range file.DeclList {
+			d, ok := decl.(*syntax.FuncDecl)
+			if ok && fl.pkg.info.Defs[d.Name] == fn && d.Body != nil {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+func (fl *fileLower) closeAvoidsReceiver(t types2.Type, w receiverWrite) bool {
 	method, index, _ := types2.LookupFieldOrMethod(t, true, nil, "Close")
 	fn, ok := method.(*types2.Func)
 	if !ok {
 		return false
 	}
 	for _, field := range index[:len(index)-1] {
-		if len(path) == 0 {
+		if len(w.path) == 0 {
 			return false
 		}
-		if field != path[0] {
-			return disjointField(t, field, mutated)
+		if field != w.path[0] {
+			return disjointField(t, field, w.mutated, fl.originField(w.origin, t, field))
 		}
-		path = path[1:]
-		t = fieldStruct(t).Field(field).Type()
+		t, w = fl.descend(t, w)
 	}
-	if len(path) == 0 || fn.Pkg() != fl.pkg.tpkg {
-		return false
-	}
-	for _, file := range fl.pkg.files {
-		for _, decl := range file.DeclList {
-			d, ok := decl.(*syntax.FuncDecl)
-			if ok && fl.pkg.info.Defs[d.Name] == fn && d.Body != nil {
-				return fl.closeBodyAvoidsReceiver(d, path, mutated)
-			}
-		}
-	}
-	return false
+	d := fl.funcDecl(fn)
+	return len(w.path) > 0 && d != nil && fl.closeBodyAvoidsReceiver(d, w)
 }
 
-func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int, mutated types2.Type) bool {
+// descend follows the first field of w.path from t.
+func (fl *fileLower) descend(t types2.Type, w receiverWrite) (types2.Type, receiverWrite) {
+	field := w.path[0]
+	return fieldStruct(t).Field(field).Type(), receiverWrite{w.path[1:], w.mutated, fl.originField(w.origin, t, field)}
+}
+
+func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, w receiverWrite) bool {
 	recv := fl.pkg.info.Defs[d.Name].Type().(*types2.Signature).Recv()
 	if recv == nil {
 		return false
@@ -947,7 +1025,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int, mut
 				base = parent
 			}
 			if fl.nameObject(base.X) == recv {
-				independent = fl.disjointCloseSelection(n, recv.Type(), path, mutated)
+				independent = fl.disjointCloseSelection(n, recv.Type(), w)
 				return false
 			}
 		}
@@ -956,7 +1034,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, path []int, mut
 	return independent
 }
 
-func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.Type, path []int, mutated types2.Type) bool {
+func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.Type, w receiverWrite) bool {
 	var selectors []*syntax.SelectorExpr
 	for sel != nil {
 		selectors = append(selectors, sel)
@@ -964,20 +1042,90 @@ func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.T
 	}
 	for i, s := range slices.Backward(selectors) {
 		obj, index, _ := types2.LookupFieldOrMethod(t, true, fl.pkg.tpkg, s.Sel.Value)
-		_, ok := obj.(*types2.Var)
-		if !ok {
-			return i < len(selectors)-1 && s.Sel.Value == "Close" && fl.closeAvoidsReceiver(t, path, mutated)
+		if _, ok := obj.(*types2.Var); !ok {
+			return i < len(selectors)-1 && s.Sel.Value == "Close" && fl.closeAvoidsReceiver(t, w)
 		}
 		for _, j := range index {
-			if j != path[0] {
-				return disjointField(t, j, mutated)
+			if j != w.path[0] {
+				return disjointField(t, j, w.mutated, fl.originField(w.origin, t, j))
 			}
-			path = path[1:]
-			if len(path) == 0 {
+			t, w = fl.descend(t, w)
+			if len(w.path) == 0 {
 				return false
 			}
-			t = fieldStruct(t).Field(j).Type()
 		}
+	}
+	return false
+}
+
+// literalOrigin is the expression that initialized part of a local defined
+// by a composite literal, when no write reaches that part or an enclosing
+// one. whole reports that the expression points to an entire variable or a
+// fresh allocation. The zero value carries no evidence.
+type literalOrigin struct {
+	expr    syntax.Expr
+	written map[syntax.Expr]bool
+	whole   bool
+}
+
+func (fl *fileLower) originField(o literalOrigin, t types2.Type, i int) literalOrigin {
+	lit := originLit(o.expr)
+	if lit == nil {
+		return literalOrigin{}
+	}
+	e := literalElem(lit, fieldStruct(t), i)
+	if e == nil || o.written[e] {
+		return literalOrigin{}
+	}
+	return literalOrigin{e, o.written, fl.wholeObject(e)}
+}
+
+// originLit returns the composite literal e builds, directly or by address.
+func originLit(e syntax.Expr) *syntax.CompositeLit {
+	e = syntax.Unparen(e)
+	if addr, ok := e.(*syntax.Operation); ok && addr.Op == syntax.And && addr.Y == nil {
+		e = syntax.Unparen(addr.X)
+	}
+	lit, _ := e.(*syntax.CompositeLit)
+	return lit
+}
+
+// literalElem returns the element initializing field i of st, or nil when
+// the literal omits it.
+func literalElem(lit *syntax.CompositeLit, st *types2.Struct, i int) syntax.Expr {
+	for k, e := range lit.ElemList {
+		kv, keyed := e.(*syntax.KeyValueExpr)
+		if !keyed {
+			if k == i {
+				return e
+			}
+			continue
+		}
+		if key, ok := kv.Key.(*syntax.Name); ok && key.Value == st.Field(i).Name() {
+			return kv.Value
+		}
+	}
+	return nil
+}
+
+// wholeObject reports whether e points to an entire variable or to a fresh
+// allocation, never into the interior of another object.
+func (fl *fileLower) wholeObject(e syntax.Expr) bool {
+	switch e := syntax.Unparen(e).(type) {
+	case *syntax.Operation:
+		if e.Op != syntax.And || e.Y != nil {
+			return false
+		}
+		x := syntax.Unparen(e.X)
+		if _, ok := x.(*syntax.CompositeLit); ok {
+			return true
+		}
+		_, ok := fl.nameObject(x).(*types2.Var)
+		return ok
+	case *syntax.CallExpr:
+		builtin, _ := typeFlagsOf(fl, e.Fun)
+		name, ok := syntax.Unparen(e.Fun).(*syntax.Name)
+		return builtin && ok && name.Value == "new"
 	}
 	return false
 }
@@ -995,10 +1143,13 @@ func derefType(t types2.Type) types2.Type {
 
 // disjointField reports whether field j of t cannot share storage with an
 // object of type mutated or anything reachable from it. Distinct field
-// indices separate only inline storage; pointers may alias across fields.
-func disjointField(t types2.Type, j int, mutated types2.Type) bool {
+// indices separate only inline storage; pointers may alias across fields,
+// either holding the mutated object inline or pointing into its interior.
+// A pointer field whose origin is a whole object points into no other.
+func disjointField(t types2.Type, j int, mutated types2.Type, origin literalOrigin) bool {
 	owner := derefType(t)
-	reached, ok := pointees(fieldStruct(owner).Field(j).Type(), nil)
+	field := fieldStruct(owner).Field(j).Type()
+	reached, ok := pointees(field, nil)
 	if !ok {
 		return false
 	}
@@ -1006,8 +1157,13 @@ func disjointField(t types2.Type, j int, mutated types2.Type) bool {
 	if !ok {
 		return false
 	}
+	interior := reached
+	if _, ptr := field.Underlying().(*types2.Pointer); ptr && origin.whole {
+		interior = reached[1:]
+	}
 	for _, w := range writable {
-		if slices.ContainsFunc(reached, func(r types2.Type) bool { return containsValue(r, w) }) {
+		if slices.ContainsFunc(reached, func(r types2.Type) bool { return containsValue(r, w) }) ||
+			slices.ContainsFunc(interior, func(r types2.Type) bool { return containsValue(w, r) }) {
 			return false
 		}
 	}
@@ -1068,9 +1224,208 @@ func containsValue(outer, inner types2.Type) bool {
 	return false
 }
 
+// addressRoot returns the expression naming the storage an address operand
+// reaches through field selections and indexing.
+func (fl *fileLower) addressRoot(e syntax.Expr) syntax.Expr {
+	root := syntax.Unparen(e)
+	for {
+		switch x := root.(type) {
+		case *syntax.SelectorExpr:
+			if s := fl.pkg.info.Selections[x]; s == nil || s.Kind() != types2.FieldVal {
+				return nil
+			}
+			root = syntax.Unparen(x.X)
+		case *syntax.IndexExpr:
+			root = syntax.Unparen(x.X)
+		default:
+			return root
+		}
+	}
+}
+
+// originScan finds locals defined by a composite literal whose later uses
+// are field writes, reference-free field reads, method calls or returns, so
+// no copy of their pointers leaves the stage body. Field writes record the
+// literal parts they replace.
+type originScan struct {
+	fl      *fileLower
+	lits    map[types2.Object]*syntax.CompositeLit
+	invalid map[types2.Object]bool
+	written map[syntax.Expr]bool
+	roots   map[*syntax.Name]bool
+	inner   map[*syntax.SelectorExpr]bool
+	calls   map[*syntax.SelectorExpr]bool
+	stores  map[*syntax.SelectorExpr]bool
+}
+
+func (fl *fileLower) literalOrigins(body syntax.Node) map[types2.Object]literalOrigin {
+	s := &originScan{
+		fl:      fl,
+		lits:    make(map[types2.Object]*syntax.CompositeLit),
+		invalid: make(map[types2.Object]bool),
+		written: make(map[syntax.Expr]bool),
+		roots:   make(map[*syntax.Name]bool),
+		inner:   make(map[*syntax.SelectorExpr]bool),
+		calls:   make(map[*syntax.SelectorExpr]bool),
+		stores:  make(map[*syntax.SelectorExpr]bool),
+	}
+	fl.inspectLive(body, s.visit)
+	origins := make(map[types2.Object]literalOrigin)
+	for obj, lit := range s.lits {
+		if !s.invalid[obj] && !s.written[lit] {
+			origins[obj] = literalOrigin{expr: lit, written: s.written}
+		}
+	}
+	return origins
+}
+
+func (s *originScan) visit(n syntax.Node) bool {
+	switch n := n.(type) {
+	case *syntax.AssignStmt:
+		s.assign(n)
+	case *syntax.VarDecl:
+		values := syntax.UnpackListExpr(n.Values)
+		for i, name := range n.NameList {
+			if len(values) == len(n.NameList) {
+				s.define(name, values[i])
+			}
+		}
+	case *syntax.CallExpr:
+		if sel, ok := syntax.Unparen(n.Fun).(*syntax.SelectorExpr); ok {
+			s.calls[sel] = true
+		}
+	case *syntax.ReturnStmt:
+		for _, r := range syntax.UnpackListExpr(n.Results) {
+			if name, ok := syntax.Unparen(r).(*syntax.Name); ok {
+				s.roots[name] = true
+			}
+		}
+	case *syntax.SelectorExpr:
+		s.selection(n)
+	case *syntax.Name:
+		if obj := s.fl.pkg.info.Uses[n]; obj != nil && !s.roots[n] {
+			s.invalid[obj] = true
+		}
+	}
+	return true
+}
+
+func (s *originScan) assign(a *syntax.AssignStmt) {
+	lhs := syntax.UnpackListExpr(a.Lhs)
+	rhs := syntax.UnpackListExpr(a.Rhs)
+	for i, l := range lhs {
+		if a.Op == syntax.Def && len(rhs) == len(lhs) {
+			s.define(l, rhs[i])
+		}
+		if sel, ok := syntax.Unparen(l).(*syntax.SelectorExpr); ok {
+			s.stores[sel] = true
+		}
+	}
+}
+
+func (s *originScan) define(l, value syntax.Expr) {
+	name, ok := syntax.Unparen(l).(*syntax.Name)
+	if !ok {
+		return
+	}
+	obj := s.fl.pkg.info.Defs[name]
+	lit, ok := syntax.Unparen(value).(*syntax.CompositeLit)
+	if obj == nil || !ok {
+		return
+	}
+	s.invalid[obj] = s.invalid[obj] || s.lits[obj] != nil
+	s.lits[obj] = lit
+}
+
+func (s *originScan) selection(sel *syntax.SelectorExpr) {
+	if s.inner[sel] {
+		return
+	}
+	base := sel
+	for {
+		x, ok := syntax.Unparen(base.X).(*syntax.SelectorExpr)
+		if !ok {
+			break
+		}
+		s.inner[x] = true
+		base = x
+	}
+	name, ok := syntax.Unparen(base.X).(*syntax.Name)
+	if !ok {
+		return
+	}
+	obj := s.fl.pkg.info.Uses[name]
+	lit := s.lits[obj]
+	if lit == nil {
+		return
+	}
+	s.roots[name] = true
+	s.invalid[obj] = s.invalid[obj] || !s.contained(sel, obj, lit)
+}
+
+// contained reports whether a selection rooted at a tracked local keeps the
+// local's pointers in the stage body. Pointer-receiver calls are judged by
+// recordReceiverEscape.
+func (s *originScan) contained(sel *syntax.SelectorExpr, obj types2.Object, lit *syntax.CompositeLit) bool {
+	info := s.fl.pkg.info
+	if s.stores[sel] {
+		path := s.fl.fieldPath(sel)
+		markWritten(lit, obj.Type(), path, s.written)
+		return path != nil
+	}
+	if s.calls[sel] {
+		fn, ok := info.Uses[sel.Sel].(*types2.Func)
+		if !ok {
+			return false
+		}
+		recv := fn.Type().(*types2.Signature).Recv().Type()
+		_, ptr := types2.Unalias(recv).(*types2.Pointer)
+		return ptr || types2.LogosReferenceFree(recv)
+	}
+	t := info.Types[sel].Type
+	return t != nil && types2.LogosReferenceFree(t)
+}
+
+func (fl *fileLower) fieldPath(sel *syntax.SelectorExpr) []int {
+	var path []int
+	for {
+		s := fl.pkg.info.Selections[sel]
+		if s == nil || s.Kind() != types2.FieldVal {
+			return nil
+		}
+		path = slices.Concat(s.Index(), path)
+		x, ok := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
+		if !ok {
+			return path
+		}
+		sel = x
+	}
+}
+
+// markWritten records the literal part a field write at path replaces. A
+// write through a pointer element that is not a literal reaches an object
+// outside the local and replaces no part of it.
+func markWritten(e syntax.Expr, t types2.Type, path []int, written map[syntax.Expr]bool) {
+	for _, i := range path {
+		lit := originLit(e)
+		if lit == nil {
+			_, ptr := t.Underlying().(*types2.Pointer)
+			written[e] = written[e] || !ptr
+			return
+		}
+		next := literalElem(lit, fieldStruct(t), i)
+		if next == nil {
+			return
+		}
+		e, t = next, fieldStruct(t).Field(i).Type()
+	}
+	written[e] = true
+}
+
 func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[types2.Object][]resultForm {
 	writes := make(map[types2.Object]*localWrites)
 	observed := make(map[*syntax.Operation]bool)
+	origins := fl.literalOrigins(body)
 	fl.inspectLive(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
 		case *syntax.AssignStmt:
@@ -1097,12 +1452,12 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 			}
 		case *syntax.Operation:
 			if n.Op == syntax.And && n.Y == nil && !observed[n] {
-				if w := fl.localWriteTarget(writes, n.X); w != nil {
+				if w := fl.localWriteTarget(writes, fl.addressRoot(n.X)); w != nil {
 					w.escaped = true
 				}
 			}
 		case *syntax.SelectorExpr:
-			fl.recordReceiverEscape(n, writes, observed)
+			fl.recordReceiverEscape(n, writes, observed, origins)
 		case *syntax.RangeClause:
 			fl.recordWrites(writes, syntax.UnpackListExpr(n.Lhs), nil, paramObj)
 		}
