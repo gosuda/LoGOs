@@ -1002,6 +1002,11 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	}
 	usedRT := copyModule(plan.main.dir, out)
 	for _, p := range plan.main.pkgs {
+		if copyPackageLinkFiles(p, plan.main.dir, out) {
+			usedRT = true
+		}
+	}
+	for _, p := range plan.main.pkgs {
 		if emitOne(p, plan, staging, out, plan.main.dir) {
 			usedRT = true
 		}
@@ -1012,6 +1017,11 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 		ejected[m.path] = dst
 		if copyModule(m.dir, dst) {
 			usedRT = true
+		}
+		for _, p := range m.pkgs {
+			if copyPackageLinkFiles(p, m.dir, dst) {
+				usedRT = true
+			}
 		}
 		for _, p := range m.pkgs {
 			if emitOne(p, plan, staging, dst, m.dir) {
@@ -1656,21 +1666,89 @@ func emitSkipMissing(p *load.Package, name string, ignoredSet map[string]bool, e
 	return true
 }
 
+func modulePackageRel(modRoot string, p *load.Package) (string, bool) {
+	rel, err := filepath.Rel(modRoot, p.Dir)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel, true
+	}
+	modPhysical, modErr := physicalPath(modRoot)
+	if modErr != nil {
+		return "", false
+	}
+	pkgPhysical, pkgErr := physicalPath(p.Dir)
+	if pkgErr != nil {
+		return "", false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || physicalRel == ".." || strings.HasPrefix(physicalRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if p.Module != nil && p.Module.Path != "" {
+		if p.ImportPath == p.Module.Path {
+			return ".", true
+		}
+		if suffix, ok := strings.CutPrefix(p.ImportPath, p.Module.Path+"/"); ok {
+			return filepath.FromSlash(suffix), true
+		}
+	}
+	return physicalRel, true
+}
+
+func copyPackageLinkFiles(p *load.Package, modRoot, dstRoot string) bool {
+	logical, ok := modulePackageRel(modRoot, p)
+	if !ok {
+		return false
+	}
+	modPhysical, err := physicalPath(modRoot)
+	if err != nil {
+		return false
+	}
+	pkgPhysical, err := physicalPath(p.Dir)
+	if err != nil {
+		return false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || logical == physicalRel {
+		return false
+	}
+	uses := false
+	reserveCache := map[string]map[string]bool{}
+	var walk func(srcDir, dstDir string)
+	walk = func(srcDir, dstDir string) {
+		entries, err := os.ReadDir(srcDir)
+		if err != nil {
+			base.Fatalf("logos eject: %v", err)
+		}
+		for _, e := range entries {
+			if e.Name() == ".git" {
+				continue
+			}
+			if e.IsDir() {
+				walk(filepath.Join(srcDir, e.Name()), filepath.Join(dstDir, e.Name()))
+				continue
+			}
+			if !e.Type().IsRegular() || e.Name() == "logos.toml" || logosfile.Is(e.Name()) {
+				continue
+			}
+			fileUses, err := copyDataFile(filepath.Join(srcDir, e.Name()), filepath.Join(dstDir, e.Name()), reserveCache)
+			if err != nil {
+				base.Fatalf("logos eject: %v", err)
+			}
+			if fileUses {
+				uses = true
+			}
+		}
+	}
+	walk(p.Dir, filepath.Join(dstRoot, logical))
+	return uses
+}
+
 func emitLoweredGoFiles(p *load.Package, plan *ejectPlan, dest emitDest, onMissing emitMissingFunc) bool {
 	if !ejectOwnsLogos(p) {
 		return false
 	}
-	// Resolve symlinks on both sides so a package reached through a
-	// symlinked module root (or a symlinked package dir) still maps
-	// inside the module; fall back to the lexical rel when either
-	// side cannot be resolved.
-	rel, err := filepath.Rel(dest.modRoot, p.Dir)
-	if modPhysical, modErr := physicalPath(dest.modRoot); modErr == nil {
-		if pkgPhysical, pkgErr := physicalPath(p.Dir); pkgErr == nil {
-			rel, err = filepath.Rel(modPhysical, pkgPhysical)
-		}
-	}
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := modulePackageRel(dest.modRoot, p)
+	if !ok {
 		base.Fatalf("logos eject: package %s outside module", p.ImportPath)
 	}
 	names, ignoredSet := ejectPackageNames(p, plan)

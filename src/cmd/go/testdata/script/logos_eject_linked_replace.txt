@@ -41,7 +41,7 @@ go run $GOPATH/src/inventory.go .
 cmp stdout $WORK/fromreal.files
 cmp go.mod $WORK/fromreal/go.mod
 exec env -u GOROOT $UPROOT1272/bin/go build ./...
-cd $WORK/checkout/app
+cd $GOPATH/src/checkout/app
 cd ../..
 rm checkout
 cd $WORK/moved
@@ -60,8 +60,8 @@ exec env -u GOROOT $UPROOT1272/bin/go run -tags=extra .
 stdout '^tagged: embedded data$'
 # Owned helper alias in a linked dependency package that the
 # export does not seed: the alias alone cannot build without the copy.
-symlink $WORK/ownedcase/linkedowned -> realowned
-cd $WORK/ownedcase/app
+symlink $GOPATH/src/ownedcase/linkedowned -> realowned
+cd $GOPATH/src/ownedcase/app
 logos list -f '{{.Module.Dir}}' example.com/owneddep/foreign
 stdout '[/\\]linkedowned$'
 logos run .
@@ -70,9 +70,68 @@ cp stdout $WORK/ownednative.txt
 logos eject -o $WORK/ownedout
 cd $WORK/ownedout
 exists _logos_deps/example.com/owneddep@v1.0.0/foreign/foreign.go
+go run $GOPATH/src/inventory.go .
+cp stdout $WORK/ownedout.files
 exec env -u GOROOT $UPROOT1272/bin/go build ./...
 exec env -u GOROOT $UPROOT1272/bin/go run .
 cmp stdout $WORK/ownednative.txt
+# Owned helper alias with the physical replacement spelling
+# exports the same tree as the linked spelling and runs with stock Go.
+cd $GOPATH/src/ownedcase/app
+go mod edit -replace=example.com/owneddep=../realowned
+logos eject -o $WORK/ownedplain
+cd $WORK/ownedplain
+cp $WORK/ownedout.files $WORK/ownedplain.files
+go run $GOPATH/src/inventory.go .
+cmp stdout $WORK/ownedplain.files
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/ownednative.txt
+# The same owned helper export through a linked main module
+# matches the real directory's tree and runs with stock Go.
+cd $GOPATH/src/ownedcase/app
+go mod edit -replace=example.com/owneddep=../linkedowned
+symlink ../ownedapplink -> app
+logos eject -o $WORK/ownedfromreal
+cd ../ownedapplink
+logos eject -o $WORK/ownedfromlink
+cd $WORK/ownedfromlink
+go run $GOPATH/src/inventory.go $WORK/ownedfromreal
+cp stdout $WORK/ownedfromreal.files
+go run $GOPATH/src/inventory.go .
+cmp stdout $WORK/ownedfromreal.files
+cmp go.mod $WORK/ownedfromreal/go.mod
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/ownednative.txt
+# Exporting the owned helper through the linked replacement into
+# the physical directory does not capture the output in the copy.
+cd $GOPATH/src/ownedcase/app
+logos eject -o ../realowned/export
+mv ../realowned/export $WORK/ownedmoved
+rm $GOPATH/src/ownedcase
+cd $WORK/ownedmoved
+exists _logos_deps/example.com/owneddep@v1.0.0/foreign/foreign.go
+! exists _logos_deps/example.com/owneddep@v1.0.0/export
+cp $WORK/ownedout.files $WORK/ownedmoved.files
+go run $GOPATH/src/inventory.go .
+cmp stdout $WORK/ownedmoved.files
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/ownednative.txt
+
+# A package reached through a symlink inside its module keeps its logical import path in the export.
+cd $GOPATH/src/aliascase/app
+symlink ../realdep/alias -> impl
+logos run .
+stdout '^plain:aliased$'
+logos eject -o $WORK/aliasout
+cd $WORK/aliasout
+exists _logos_deps/example.com/aliasdep@v1.0.0/alias/value.go _logos_deps/example.com/aliasdep@v1.0.0/alias/plain.go _logos_deps/example.com/aliasdep@v1.0.0/alias/message.txt
+exists _logos_deps/example.com/aliasdep@v1.0.0/impl/value.go
+exec env -u GOROOT $UPROOT1272/bin/go build example.com/aliasdep/alias example.com/aliasdep/impl
+exec env -u GOROOT $UPROOT1272/bin/go run .
+stdout '^plain:aliased$'
 
 -- inventory.go --
 package main
@@ -184,3 +243,42 @@ type Values [2]hidden
 func Make() Values {
 	return Values{{A: 1, B: "one", c: true}, {A: 2, B: "two"}}
 }
+-- aliascase/app/go.mod --
+module example.com/aliasapp
+
+go 1.27
+
+require example.com/aliasdep v1.0.0
+
+replace example.com/aliasdep => ../realdep
+-- aliascase/app/main.lgo --
+package main
+
+import (
+	"fmt"
+
+	"example.com/aliasdep/alias"
+)
+
+func main() { fmt.Print(alias.Value()) }
+-- aliascase/realdep/go.mod --
+module example.com/aliasdep
+
+go 1.27
+-- aliascase/realdep/impl/value.lgo --
+package alias
+
+func Value() string { return prefix + message }
+-- aliascase/realdep/impl/embed.lgo --
+package alias
+
+import _ "embed"
+
+//go:embed message.txt
+var message string
+-- aliascase/realdep/impl/plain.lgo --
+package alias
+
+var prefix = "plain:"
+-- aliascase/realdep/impl/message.txt --
+aliased

@@ -206,6 +206,69 @@ func TestEmitPackagePlatformFiles(t *testing.T) {
 	}
 }
 
+func TestEmitPackageGoFilesLinkedPackageDir(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		linkedRoot bool
+	}{
+		{"package link", false},
+		{"module root link", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			modDir := t.TempDir()
+			outDir := t.TempDir()
+			staging := t.TempDir()
+			implDir := filepath.Join(modDir, "impl")
+			if err := os.MkdirAll(implDir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			source := "package alias\n\nfunc Value() string { return \"aliased\" }\n"
+			if err := os.WriteFile(filepath.Join(implDir, "value.lgo"), []byte(source), 0666); err != nil {
+				t.Fatal(err)
+			}
+			stagingPkg := filepath.Join(staging, "example.com/app/alias")
+			if err := os.MkdirAll(stagingPkg, 0777); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(stagingPkg, "value.go"), []byte(source), 0666); err != nil {
+				t.Fatal(err)
+			}
+			pkgDir := filepath.Join(modDir, "alias")
+			modRoot := modDir
+			if tc.linkedRoot {
+				linkRoot := filepath.Join(t.TempDir(), "linked")
+				if err := os.Symlink(modDir, linkRoot); err != nil {
+					t.Skipf("symlink: %v", err)
+				}
+				modRoot = linkRoot
+				pkgDir = implDir
+			} else if err := os.Symlink(implDir, pkgDir); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+			p := &load.Package{
+				PackagePublic: load.PackagePublic{
+					ImportPath: "example.com/app/alias",
+					Name:       "alias",
+					Dir:        pkgDir,
+					Module:     &modinfo.ModulePublic{Path: "example.com/app", Main: true, Dir: modRoot},
+					GoFiles:    []string{"value.lgo"},
+				},
+			}
+			plan := &ejectPlan{
+				main:      &ejectModule{dir: modRoot, pkgs: []*load.Package{p}},
+				testBuilt: map[*load.Package]bool{},
+			}
+			emitPackageGoFiles(p, plan, staging, outDir, modRoot)
+			if _, err := os.Stat(filepath.Join(outDir, "alias", "value.go")); err != nil {
+				t.Errorf("alias/value.go missing: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(outDir, "impl", "value.go")); !os.IsNotExist(err) {
+				t.Errorf("impl/value.go emitted, stat err: %v", err)
+			}
+		})
+	}
+}
+
 func TestFindVariantContextPlatformLogosSyntax(t *testing.T) {
 	modDir := t.TempDir()
 	pkgDir := filepath.Join(modDir, "plat")
