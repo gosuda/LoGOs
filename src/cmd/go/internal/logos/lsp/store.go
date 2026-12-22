@@ -158,6 +158,21 @@ func (s *store) currentPublisherLocked(doc *document, path string) *unit {
 	return u
 }
 
+func (p *Proxy) currentFilePublisherLocked(path string) *unit {
+	lw := p.files[path]
+	if lw == nil || !lw.fresh {
+		return nil
+	}
+	u := p.st.units[lw.publisher]
+	if u == nil {
+		u = p.st.unitFor(path)
+	}
+	if u == nil || lw.gen != u.gen || u.dirty || u.retry || !u.paths[path] {
+		return nil
+	}
+	return u
+}
+
 func (s *store) unitNeed() map[string]bool {
 	need := make(map[string]bool)
 	for _, u := range s.units {
@@ -307,7 +322,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 				u.paths[f.Path] = true
 				continue
 			}
-		} else if doc == nil && owner != nil && owner != u && (owner.retry || owner.paths[f.Path]) {
+		} else if doc == nil && owner != nil && owner != u && p.currentFilePublisherLocked(f.Path) == owner {
 			u.paths[f.Path] = true
 			continue
 		}
@@ -329,6 +344,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 			}
 		}
 		lw.gen = u.gen
+		lw.publisher = u.dir
 		p.files[f.Path] = lw
 	}
 	for _, path := range low.Missing {
@@ -383,7 +399,7 @@ func (p *Proxy) staleFromLocked(u *unit, path string) {
 			return
 		}
 		doc.publisher = ""
-	} else if owner := p.st.unitFor(path); owner != nil && owner != u && (owner.retry || owner.paths[path]) {
+	} else if publisher := p.currentFilePublisherLocked(path); publisher != nil && publisher != u {
 		return
 	}
 	p.staleLocked(path)
