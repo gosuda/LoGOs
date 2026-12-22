@@ -745,6 +745,31 @@ func TestTwoGopathShlibs(t *testing.T) {
 	run(t, "executable linked to GOPATH library", "../../bin/exe2")
 }
 
+// Build a GOPATH package (depBase) into a shared library with -trimpath that
+// links against the goroot runtime, another package (dep2) that links against
+// the first, and an executable that links against dep2.
+func TestTrimpathTwoGopathShlibs(t *testing.T) {
+	globalSkip(t)
+	defer func() {
+		goCmd(t, "install", "-buildmode=shared", "-linkshared", "./depBase")
+		goCmd(t, "install", "-buildmode=shared", "-linkshared", "./dep2")
+		goCmd(t, "install", "-linkshared", "./exe2")
+	}()
+	goCmd(t, "install", "-trimpath", "-buildmode=shared", "-linkshared", "./depBase")
+	goCmd(t, "install", "-trimpath", "-buildmode=shared", "-linkshared", "./dep2")
+	goCmd(t, "install", "-trimpath", "-linkshared", "./exe2")
+	depBaseShlib := goCmd(t, "list", "-trimpath", "-buildmode=shared", "-linkshared", "-f", "{{.Shlib}}", "./depBase")
+	dep2Shlib := goCmd(t, "list", "-trimpath", "-buildmode=shared", "-linkshared", "-f", "{{.Shlib}}", "./dep2")
+	AssertIsLinkedTo(t, depBaseShlib, soname)
+	AssertIsLinkedTo(t, dep2Shlib, soname)
+	AssertIsLinkedTo(t, dep2Shlib, filepath.Base(depBaseShlib))
+	AssertIsLinkedTo(t, "../../bin/exe2", soname)
+	AssertIsLinkedTo(t, "../../bin/exe2", filepath.Base(dep2Shlib))
+	AssertHasRPath(t, "../../bin/exe2", gorootInstallDir)
+	AssertHasRPath(t, "../../bin/exe2", filepath.Dir(dep2Shlib))
+	run(t, "executable linked to GOPATH library", "../../bin/exe2")
+}
+
 func TestThreeGopathShlibs(t *testing.T) {
 	globalSkip(t)
 	goCmd(t, "install", "-buildmode=shared", "-linkshared", "./depBase")
