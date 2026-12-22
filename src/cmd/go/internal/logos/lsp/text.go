@@ -22,20 +22,43 @@ type Range struct {
 }
 
 type text struct {
-	data   []byte
-	starts []int
+	data        []byte
+	starts      []int
+	tokenStarts []int
 }
 
 func newText(data []byte) *text {
-	return &text{data: data, starts: editmap.LineStarts(data)}
+	return &text{data: data, starts: lineStarts(data), tokenStarts: editmap.LineStarts(data)}
+}
+
+func lineStarts(data []byte) []int {
+	starts := []int{0}
+	for i := 0; i < len(data); i++ {
+		switch data[i] {
+		case '\n':
+			starts = append(starts, i+1)
+		case '\r':
+			if i+1 < len(data) && data[i+1] == '\n' {
+				starts = append(starts, i+2)
+				i++
+			} else {
+				starts = append(starts, i+1)
+			}
+		}
+	}
+	return starts
 }
 
 func (t *text) lineEnd(line int) int {
+	return t.lineEndIn(t.starts, line)
+}
+
+func (t *text) lineEndIn(starts []int, line int) int {
 	end := len(t.data)
-	if line+1 < len(t.starts) {
-		end = t.starts[line+1] - 1
+	if line+1 < len(starts) {
+		end = starts[line+1] - 1
 	}
-	if end > t.starts[line] && t.data[end-1] == '\r' {
+	if end > starts[line] && t.data[end-1] == '\r' {
 		end--
 	}
 	return end
@@ -70,11 +93,11 @@ func (t *text) position(off int) Position {
 }
 
 func (t *text) lineCol(line, col int) (int, bool) {
-	if line < 1 || line > len(t.starts) || col < 1 {
+	if line < 1 || line > len(t.tokenStarts) || col < 1 {
 		return 0, false
 	}
-	off := t.starts[line-1] + col - 1
-	if off > t.lineEnd(line-1) {
+	off := t.tokenStarts[line-1] + col - 1
+	if off > t.lineEndIn(t.tokenStarts, line-1) {
 		return 0, false
 	}
 	return off, true

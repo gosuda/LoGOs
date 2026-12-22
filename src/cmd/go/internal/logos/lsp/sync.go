@@ -301,11 +301,7 @@ func (p *Proxy) didChange(m *message) {
 func applyChanges(t *text, changes []contentChange) (*text, bool) {
 	for _, c := range changes {
 		if c.Range == nil {
-			if len(c.Text) > maxDocBytes {
-				t = nil
-			} else {
-				t = newText([]byte(c.Text))
-			}
+			t = newText([]byte(c.Text))
 			continue
 		}
 		r := c.Range
@@ -323,11 +319,10 @@ func applyChanges(t *text, changes []contentChange) (*text, bool) {
 		if !startOK || !endOK {
 			return nil, false
 		}
-		if len(t.data)-(end-start)+len(c.Text) > maxDocBytes {
-			t = nil
-			continue
-		}
 		t = t.replace(start, end, c.Text)
+	}
+	if t != nil && len(t.data) > maxDocBytes {
+		return nil, true
 	}
 	return t, true
 }

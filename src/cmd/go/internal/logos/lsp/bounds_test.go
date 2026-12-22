@@ -84,6 +84,52 @@ func TestOversizedDocumentNotStored(t *testing.T) {
 	}
 }
 
+func TestOversizedBatchReturningWithinLimitKeepsBuffer(t *testing.T) {
+	for _, ext := range []string{".lgo", ".go"} {
+		t.Run(ext, func(t *testing.T) {
+			root := t.TempDir()
+			p := initProxy(t, root)
+			notify := func(method string, params any) {
+				t.Helper()
+				raw, err := encode(params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+			}
+			path := filepath.Join(root, "a"+ext)
+			uri := pathURI(path)
+			notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+				URI: uri, LanguageID: "logos", Version: 1, Text: "x",
+			}})
+			notify("textDocument/didChange", didChangeParams{
+				TextDocument: versionedID{URI: uri, Version: 2},
+				ContentChanges: []contentChange{
+					{Range: &Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 0, Character: 1}}, Text: strings.Repeat("y", maxDocBytes+1)},
+					{Range: &Range{Start: Position{Line: 0, Character: maxDocBytes}, End: Position{Line: 0, Character: maxDocBytes + 1}}, Text: ""},
+				},
+			})
+			p.st.mu.Lock()
+			var got string
+			var version int
+			tracked := false
+			if doc := p.st.docs[path]; doc != nil {
+				tracked = true
+				version = doc.version
+				got = string(doc.text.data)
+			}
+			oversized := p.st.oversized[path] != nil
+			p.st.mu.Unlock()
+			if !tracked || oversized {
+				t.Fatalf("document after batch = tracked %v, oversized %v, want tracked only", tracked, oversized)
+			}
+			if want := strings.Repeat("y", maxDocBytes); version != 2 || got != want {
+				t.Errorf("document after batch = version %d, %d bytes, want version 2 with %d bytes of edited text", version, len(got), len(want))
+			}
+		})
+	}
+}
+
 func TestLoweringErrorAnswersRequestFailed(t *testing.T) {
 	f := newFixture(t, map[string]string{"a/a.lgo": aLgo}, fixtureOptions{})
 	f.open("a/a.lgo", 1)
