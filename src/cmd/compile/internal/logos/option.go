@@ -2008,18 +2008,8 @@ func (fl *fileLower) lowerOptCallExpr(e *syntax.CallExpr) syntax.Expr {
 // visible: calling through a view is unqualified at the call site, so the
 // argument wrapping needs the same unqualified signature.
 func optSigType(t types2.Type) *types2.Signature {
-	for {
-		u := types2.Unalias(t)
-		switch q := u.(type) {
-		case *types2.ConstView:
-			t = q.Elem
-		case *types2.ReadonlyDescendants:
-			t = q.Elem
-		default:
-			sig, _ := u.(*types2.Signature)
-			return sig
-		}
-	}
+	sig, _ := stripTypeWrappers(t).(*types2.Signature)
+	return sig
 }
 
 func (fl *fileLower) callSig(e *syntax.CallExpr) *types2.Signature {

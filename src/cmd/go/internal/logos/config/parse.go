@@ -356,7 +356,8 @@ func (p *parser) parseArrayValue(key string) error {
 			return p.errorf(arrStart, "unterminated array")
 		case ']':
 			p.next()
-			return p.assignArray(key, out)
+			p.assignArray(key, out)
+			return nil
 		}
 		elemStart := p.pos
 		c := p.peek()
@@ -387,7 +388,8 @@ func (p *parser) parseArrayValue(key string) error {
 			p.next()
 		case ']':
 			p.next()
-			return p.assignArray(key, out)
+			p.assignArray(key, out)
+			return nil
 		case 0:
 			return p.errorf(arrStart, "unterminated array")
 		default:
@@ -469,7 +471,7 @@ func assignSeverity(c *Capabilities, key, s string) {
 	}
 }
 
-func (p *parser) assignArray(key string, out []string) error {
+func (p *parser) assignArray(key string, out []string) {
 	switch key {
 	case "strict_files":
 		p.file.Project.StrictFiles = out
@@ -484,7 +486,6 @@ func (p *parser) assignArray(key string, out []string) error {
 	case "transitive_unsafe_allowlist":
 		p.file.Capabilities.TransitiveUnsafeAllowlist = out
 	}
-	return nil
 }
 
 func (p *parser) parseString() (string, error) {

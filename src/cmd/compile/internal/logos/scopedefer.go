@@ -304,12 +304,12 @@ func (fc *funcLower) scopePrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDeferCtx,
 		item := scopeItem{armed: fc.nextScope(), pos: pos, hoisted: true}
 		ctx.items = append(ctx.items, item)
 		fc.hoistTemp(item.armed, at(&syntax.FuncType{}, pos), "func()")
-		guard := scopeGuardDefer(pos, item.armed, fc.nextScope())
+		guard := scopeGuardDefer(pos, item.armed, fc.nextScope(), ctx.join)
 		prefix = cat(prefix, renderText([]syntax.Stmt{guard}, nil))
 		return append([]syntax.Stmt{guard}, fc.lowerOptionalCleanup(call, w, sd, item.armed, stmtOff, prefix)...)
 	}
 	recv := fc.groupScopeArgs(sd, call)
-	plan, planned := fc.planScopeCall(call)
+	plan, planned := fc.planScopeCall(pos, call)
 	if !planned {
 		return []syntax.Stmt{sd}
 	}
@@ -404,7 +404,7 @@ func (fc *funcLower) scopeHoistedPrelude(sd *syntax.ScopeDeferStmt, ctx *scopeDe
 		return fc.lowerOptionalCleanup(call, w, sd, item.armed, stmtOff, prefix)
 	}
 	recv := fc.groupScopeArgs(sd, call)
-	plan, planned := fc.planScopeCall(call)
+	plan, planned := fc.planScopeCall(pos, call)
 	if !planned {
 		return []syntax.Stmt{sd}
 	}
@@ -533,12 +533,15 @@ func scopeInLoop(stack []scopeFrame) bool {
 	return false
 }
 
-func scopeGuardDefer(pos syntax.Pos, armed, temp string) *syntax.CallStmt {
+func scopeGuardDefer(pos syntax.Pos, armed, temp string, join *groupFrame) *syntax.CallStmt {
 	body := []syntax.Stmt{
 		defineOf(pos, []syntax.Expr{nameOf(pos, temp)}, []syntax.Expr{nameOf(pos, armed)}),
 		assignOf(pos, []syntax.Expr{nameOf(pos, armed)}, []syntax.Expr{nilOf(pos)}),
-		exprStmtOf(pos, callOf(pos, nameOf(pos, temp), nil)),
 	}
+	if join != nil {
+		body = append(body, groupWaitOnce(pos, join.g, join.j))
+	}
+	body = append(body, exprStmtOf(pos, callOf(pos, nameOf(pos, temp), nil)))
 	return deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{ifOf(pos, nil, notNil(pos, nameOf(pos, armed)), body)}), nil))
 }
 
@@ -560,8 +563,8 @@ func (fc *funcLower) drainScopeHoists(pos syntax.Pos) []syntax.Stmt {
 	for _, armed := range fc.scopeHoists {
 		temp := fc.nextScope()
 		fc.hoistTemp(armed, at(&syntax.FuncType{ParamList: []*syntax.Field{}}, pos), "func()")
-		native = append(native, scopeGuardDefer(pos, armed, temp))
-		text = append(text, scopeGuardDefer(pos, armed, temp))
+		native = append(native, scopeGuardDefer(pos, armed, temp, nil))
+		text = append(text, scopeGuardDefer(pos, armed, temp, nil))
 	}
 	fc.scopeHoists = nil
 	fc.fl.addT(fc.fl.off(pos), fc.fl.off(pos), renderText(text, nil))
@@ -997,7 +1000,7 @@ func (w ctWalker) lowerScopeDeferSyntax(s *syntax.ScopeDeferStmt, lower func(syn
 func (w ctWalker) scopeArmSyntax(pos syntax.Pos, slot scopeItem, ctx *scopeDeferCtx, call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
 	callee, _ := syntax.Unparen(call.Fun).(*syntax.Name)
 	recovers := !ctx.repeated && namedValue(callee) == "recover" && isBuiltinExpr(w.funcLower, call.Fun)
-	head := w.cleanupCapture(call, lower, d)
+	head := w.cleanupCapture(pos, call, lower, d)
 	holder := func() *syntax.Name { return nameOf(pos, slot.armed) }
 	body := []syntax.Stmt{exprStmtOf(pos, call)}
 	if ctx.repeated {

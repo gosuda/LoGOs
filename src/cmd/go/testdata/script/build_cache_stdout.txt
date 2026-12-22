@@ -1,0 +1,87 @@
+[!compiler:gc] skip
+[!exec:sh] skip 'requires a shell for -toolexec'
+[GOOS:windows] skip 'requires executable shell scripts'
+
+env GO111MODULE=off
+env GOCACHE=$WORK/gocache
+env GOCACHEPROG=
+env GODEBUG=gocacheverify=0
+mkdir $GOCACHE
+env TOOLEXEC=$PWD/toolexec.sh
+env COMPILE_ID=$WORK/compile-id
+chmod 0755 toolexec.sh
+
+env DIAGNOSTICS=on
+go build -toolexec=$TOOLEXEC f.go
+stderr -count=1 'f.go:2.*can inline f'
+cp stderr warning
+grep '.+/.+' $COMPILE_ID
+mv $COMPILE_ID first-id
+
+env DIAGNOSTICS=off
+go build -toolexec=$TOOLEXEC f.go
+! exists $COMPILE_ID
+cmp stderr warning
+
+go build -a -toolexec=$TOOLEXEC f.go
+cmp $COMPILE_ID first-id
+rm $COMPILE_ID
+! stderr '.'
+cp stderr silent
+
+env DIAGNOSTICS=on
+go build -toolexec=$TOOLEXEC f.go
+! exists $COMPILE_ID
+cmp stderr silent
+
+go build -a -toolexec=$TOOLEXEC f.go
+cmp $COMPILE_ID first-id
+rm $COMPILE_ID
+cmp stderr warning
+
+env DIAGNOSTICS=off
+go build -toolexec=$TOOLEXEC f.go
+! exists $COMPILE_ID
+cmp stderr warning
+
+env GODEBUG=gocacheverify=1
+! go build -toolexec=$TOOLEXEC f.go
+stderr 'cache verify failed'
+cmp $COMPILE_ID first-id
+
+env GOCACHE=$WORK/gocache-fresh
+mkdir $GOCACHE
+env GODEBUG=gocacheverify=0
+env DIAGNOSTICS=off
+rm $COMPILE_ID
+go build -toolexec=$TOOLEXEC f.go
+! stderr '.'
+mv $COMPILE_ID fresh-id
+env DIAGNOSTICS=on
+env GODEBUG=gocacheverify=1
+! go build -toolexec=$TOOLEXEC f.go
+stderr 'cache verify failed'
+cmp $COMPILE_ID fresh-id
+
+-- toolexec.sh --
+#!/bin/sh
+set -e
+tool=$1
+shift
+prev=
+for arg in "$@"; do
+	if [ "$prev" = -buildid ]; then id=$arg; fi
+	case "$arg" in
+	-buildid=*) id=${arg#-buildid=} ;;
+	f.go|*/f.go)
+		printf '%s\n' "$id" > "$COMPILE_ID"
+		if [ "$DIAGNOSTICS" = on ]; then exec "$tool" -m "$@"; fi
+		;;
+	esac
+	prev=$arg
+done
+exec "$tool" "$@"
+
+-- f.go --
+package p
+func f(x int) int { return x }

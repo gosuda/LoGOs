@@ -42,19 +42,25 @@ func (t *text) lineEnd(line int) int {
 }
 
 func (t *text) offset(p Position) int {
+	off, _ := t.checkedOffset(p)
+	return off
+}
+
+func (t *text) checkedOffset(p Position) (int, bool) {
 	if p.Line < 0 {
-		return 0
+		return 0, false
 	}
 	if p.Line >= len(t.starts) {
-		return len(t.data)
+		return len(t.data), false
 	}
 	off, end := t.starts[p.Line], t.lineEnd(p.Line)
-	for units := 0; off < end && units < p.Character; {
+	units := 0
+	for off < end && units < p.Character {
 		r, size := utf8.DecodeRune(t.data[off:end])
 		units += utf16Len(r)
 		off += size
 	}
-	return off
+	return off, units == p.Character
 }
 
 func (t *text) position(off int) Position {

@@ -76,7 +76,7 @@ func LogosInterpKindOf(T Type) (LogosInterpKind, bool) {
 }
 
 func logosHasStringMethod(T Type) bool {
-	obj, _, _ := LookupFieldOrMethod(T, true, nil, "String")
+	obj, _, _ := LookupFieldOrMethod(T, false, nil, "String")
 	fn, ok := obj.(*Func)
 	if !ok {
 		return false

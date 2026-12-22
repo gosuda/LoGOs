@@ -1,0 +1,237 @@
+[!GOOS:linux] skip 'observes same-key waiters through /proc'
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+go build -o $WORK/probe ./probe
+exec $WORK/probe
+
+-- go.mod --
+module example.com/metadata
+
+go 1.27
+-- leaf/assets/base --
+base
+-- leaf/embed.go --
+package leaf
+
+import "embed"
+
+//go:embed assets/*
+var Files embed.FS
+-- consumer/main.go --
+package main
+
+import "example.com/metadata/leaf"
+
+func main() {
+	print(leaf.Value, ":")
+	entries, err := leaf.Files.ReadDir("assets")
+	if err != nil {
+		panic(err)
+	}
+	for _, entry := range entries {
+		data, err := leaf.Files.ReadFile("assets/" + entry.Name())
+		if err != nil {
+			panic(err)
+		}
+		print(string(data))
+	}
+}
+-- probe/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func until(what string, ready func() bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	timeout := time.NewTimer(15 * time.Second)
+	defer timeout.Stop()
+	for !ready() {
+		select {
+		case <-tick.C:
+		case <-timeout.C:
+			panic("timeout waiting for " + what)
+		}
+	}
+}
+
+func tool() {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	if filepath.Base(os.Args[1]) != "compile" || len(os.Args) < 3 || os.Args[2] == "-V=full" || os.Getenv("TOOLEXEC_IMPORTPATH") != "example.com/metadata/leaf" {
+		return
+	}
+	dir := os.Getenv("BARRIER")
+	must(os.WriteFile(filepath.Join(dir, "compiled"), nil, 0600))
+	until("publisher release", func() bool {
+		_, err := os.Stat(filepath.Join(dir, "open"))
+		return err == nil
+	})
+}
+
+type job struct {
+	cmd *exec.Cmd
+	log bytes.Buffer
+	out string
+}
+
+func (j *job) claim() string {
+	dir := fmt.Sprintf("/proc/%d/fd", j.cmd.Process.Pid)
+	fds, err := os.ReadDir(dir)
+	must(err)
+	for _, fd := range fds {
+		path, err := os.Readlink(filepath.Join(dir, fd.Name()))
+		if err == nil && strings.HasPrefix(filepath.Base(path), "build-") && strings.HasSuffix(path, "-a") {
+			return path
+		}
+	}
+	return ""
+}
+
+type outcome int
+
+const (
+	requireCurrent outcome = iota
+	allowChange
+	requireChange
+)
+
+func (j *job) finish(want string, result outcome) {
+	if err := j.cmd.Wait(); err != nil {
+		if result != requireCurrent && j.cmd.ProcessState.ExitCode() > 0 && strings.Contains(j.log.String(), "input changed during build") {
+			return
+		}
+		panic(fmt.Sprintf("%s: %v: %s", j.cmd, err, &j.log))
+	}
+	if result == requireChange {
+		panic(fmt.Sprintf("%s: accepted stale metadata, want input changed during build", j.out))
+	}
+	got, err := exec.Command(j.out).CombinedOutput()
+	if err != nil || string(got) != want {
+		panic(fmt.Sprintf("%s: %v: got %q, want %q", j.out, err, got, want))
+	}
+}
+
+func overlap(driver string, initial int, change string) {
+	dir, err := os.MkdirTemp(os.Getenv("WORK"), "metadata-"+change+"-")
+	must(err)
+	exe, err := os.Executable()
+	must(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	var jobs []*job
+	defer func() {
+		cancel()
+		for _, j := range jobs {
+			if j.cmd.ProcessState == nil {
+				j.cmd.Wait()
+			}
+		}
+	}()
+	start := func(name string) *job {
+		j := &job{out: filepath.Join(dir, name)}
+		j.cmd = exec.CommandContext(ctx, driver, "build", "-buildvcs=false", "-toolexec="+strconv.Quote(exe), "-o", j.out, "./consumer")
+		j.cmd.Env = append(os.Environ(), "BARRIER="+dir)
+		j.cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		j.cmd.Cancel = func() error { return syscall.Kill(-j.cmd.Process.Pid, syscall.SIGKILL) }
+		j.cmd.WaitDelay = 2*time.Second
+		j.cmd.Stdout, j.cmd.Stderr = &j.log, &j.log
+		must(j.cmd.Start())
+		jobs = append(jobs, j)
+		return j
+	}
+	setValue := func(n int, header, imports string) {
+		src := fmt.Sprintf("%spackage leaf\n%sconst Value = %d\n", header, imports, n)
+		must(os.WriteFile("leaf/value.go", []byte(src), 0600))
+	}
+	setValue(initial, "", "")
+	if change == "pattern" {
+		// Both assets exist before loading; only the pattern changes.
+		must(os.WriteFile("leaf/assets/other", []byte("other\n"), 0600))
+		defer os.Remove("leaf/assets/other")
+	}
+	producer := start("producer")
+	until("first real leaf compile", func() bool {
+		_, err := os.Stat(filepath.Join(dir, "compiled"))
+		return err == nil
+	})
+	claim := producer.claim()
+	if claim == "" {
+		panic("producer has no archive claim")
+	}
+	waiter := start("waiter")
+	until("same-key waiter", func() bool { return waiter.claim() == claim })
+	// Always change a tracked file to force a second election, even when
+	// the new input itself was absent from the original snapshot.
+	var header, imports string
+	want := strconv.Itoa(initial+1) + ":base\n"
+	waiterResult := requireChange
+	switch change {
+	case "value":
+		waiterResult = requireCurrent
+	case "imports":
+		imports = "import _ \"strings\"\n"
+	case "directive":
+		header = "//go:generate echo changed\n"
+	case "pattern":
+		src, err := os.ReadFile("leaf/embed.go")
+		must(err)
+		defer func() { must(os.WriteFile("leaf/embed.go", src, 0600)) }()
+		must(os.WriteFile("leaf/embed.go", bytes.Replace(src, []byte("assets/*"), []byte("assets/base"), 1), 0600))
+	case "asset":
+		must(os.WriteFile("leaf/assets/new", []byte("new\n"), 0600))
+		defer os.Remove("leaf/assets/new")
+		want += "new\n"
+	case "file":
+		must(os.WriteFile("leaf/extra.go", []byte("package leaf\nfunc init() { print(\"extra:\") }\n"), 0600))
+		defer os.Remove("leaf/extra.go")
+		want = "extra:" + want
+	default:
+		panic(change)
+	}
+	setValue(initial+1, header, imports)
+	must(os.WriteFile(filepath.Join(dir, "open"), nil, 0600))
+	producer.finish(want, allowChange)
+	waiter.finish(want, waiterResult)
+	start("retry").finish(want, requireCurrent)
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		tool()
+		return
+	}
+	// Share standard library builds, but give each overlap a cold leaf key.
+	cache, err := os.MkdirTemp(os.Getenv("WORK"), "metadata-cache-")
+	must(err)
+	must(os.Setenv("GOCACHE", cache))
+	goexe := os.Getenv("TESTGO_EXE")
+	warm := exec.Command(goexe, "build", "embed")
+	warm.Stdout, warm.Stderr = os.Stdout, os.Stderr
+	must(warm.Run())
+	initial := 1
+	for _, driver := range []string{goexe, filepath.Join(filepath.Dir(goexe), "logos")} {
+		for _, change := range []string{"value", "asset", "imports", "directive", "pattern", "file"} {
+			overlap(driver, initial, change)
+			initial += 2
+		}
+	}
+}
