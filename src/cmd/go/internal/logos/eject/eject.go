@@ -2222,11 +2222,18 @@ func logosStem(name string) string {
 	return name
 }
 
-// physicalPath makes path absolute without cleaning and resolves symlinks in the longest existing prefix.
-// Only a missing remainder is re-appended; trimming and re-appending happen at separators without cleaning so a .. after a symlink still traverses the link target. Other resolution errors are returned.
+// physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
+// A .. in a missing remainder is cleaned against that prefix, so the result names the directory later writes reach.
 func physicalPath(path string) (string, error) {
+	windows := filepath.Separator == '\\'
 	abs := path
-	if !filepath.IsAbs(abs) {
+	if windows {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+	} else if !filepath.IsAbs(abs) {
 		wd, err := os.Getwd()
 		if err != nil {
 			return "", err
@@ -2234,33 +2241,48 @@ func physicalPath(path string) (string, error) {
 		abs = wd + string(filepath.Separator) + abs
 	}
 	sep := string(filepath.Separator)
-	rest := ""
-	for cur := abs; ; {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if rest == "" {
-				return resolved, nil
+	for {
+		var resolved string
+		rest := ""
+		for cur := abs; ; {
+			var err error
+			resolved, err = filepath.EvalSymlinks(cur)
+			if err == nil {
+				break
 			}
-			if resolved == sep {
-				return rest, nil
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
 			}
-			return resolved + rest, nil
+			if windows {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					return "", err
+				}
+				rest = sep + filepath.Base(cur) + rest
+				cur = parent
+			} else {
+				if cur == sep || cur == "/" {
+					return "", err
+				}
+				idx := strings.LastIndexAny(cur, "/"+sep)
+				if idx < 0 {
+					return "", err
+				}
+				rest = sep + cur[idx+1:] + rest
+				cur = cur[:idx]
+				if cur == "" {
+					cur = sep
+				}
+			}
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
+		cleaned := resolved
+		if rest != "" {
+			cleaned = filepath.Join(resolved, rest)
 		}
-		if cur == sep || cur == "/" {
-			return "", err
+		if cleaned == abs {
+			return cleaned, nil
 		}
-		idx := strings.LastIndexAny(cur, "/"+sep)
-		if idx < 0 {
-			return "", err
-		}
-		rest = sep + cur[idx+1:] + rest
-		cur = cur[:idx]
-		if cur == "" {
-			cur = sep
-		}
+		abs = cleaned
 	}
 }
 
