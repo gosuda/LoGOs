@@ -1,2 +1,4 @@
 ok none-default
 ok some-value
+ok plain-pair
+ok method-pair

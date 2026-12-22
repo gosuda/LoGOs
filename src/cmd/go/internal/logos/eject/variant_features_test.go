@@ -25,6 +25,10 @@ type variantFeatureObservation struct {
 }
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv("LOGOS_TEST_VARIANT_CLEANUP"); mode != "" && len(os.Args) == 4 && os.Args[1] == "eject" {
+		runCleanupVariant(mode, os.Args[3])
+		os.Exit(0)
+	}
 	if os.Getenv("LOGOS_TEST_VARIANT_FEATURES") == "1" && len(os.Args) == 4 && os.Args[1] == "eject" {
 		ctxt := cfg.BuildContext
 		ctxt.BuildTags = nil
