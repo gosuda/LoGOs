@@ -22,6 +22,9 @@ func (w ctWalker) ctMakeLen(c *syntax.CallExpr) (syntax.Expr, []syntax.Stmt, boo
 	found := false
 	for _, dim := range dimensions {
 		syntax.Inspect(dim, func(n syntax.Node) bool {
+			if isConstantNode(n) {
+				return false
+			}
 			op, ok := lenProduct(n)
 			if ok {
 				found = true
@@ -88,6 +91,9 @@ func (fl *fileLower) makeLenProducts() []*syntax.Operation {
 		}
 		for _, arg := range c.ArgList[min(1, len(c.ArgList)):] {
 			syntax.Inspect(arg, func(m syntax.Node) bool {
+				if isConstantNode(m) {
+					return false
+				}
 				if op, ok := lenProduct(m); ok && !seen[op] {
 					seen[op] = true
 					out = append(out, op)
@@ -99,6 +105,14 @@ func (fl *fileLower) makeLenProducts() []*syntax.Operation {
 	})
 	slices.Reverse(out)
 	return out
+}
+
+func isConstantNode(n syntax.Node) bool {
+	expr, ok := n.(syntax.Expr)
+	if !ok {
+		return false
+	}
+	return expr.GetTypeInfo().Value != nil
 }
 
 func lenProduct(n syntax.Node) (*syntax.Operation, bool) {

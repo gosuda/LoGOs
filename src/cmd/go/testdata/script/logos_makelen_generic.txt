@@ -58,6 +58,10 @@ func once[T ~uint8](w, h T) int {
 	return len(make([]byte, left()*right()+T(1)))
 }
 
+func constSize[T ~uint8](rows [][4]byte, w, h T) int {
+	return len(make([]byte, len(rows[w*h]), cap(rows[w*h])))
+}
+
 func report[T ~uint8 | ~uint16](name string, f func(T, T) int, w, h T) {
 	fmt.Print(name, ": ")
 	defer func() {
@@ -80,6 +84,7 @@ func main() {
 	report("once-overflow", once[Pixel], 16, 16)
 	// The array bound inside the make dimension must remain constant.
 	fmt.Println("constant:", len(make([]byte, len([2*3]byte{}))))
+	fmt.Println("constlen:", constSize[uint8](nil, 16, 16))
 }
 -- checked.txt --
 fit: 240
@@ -92,6 +97,7 @@ shadow: 7
 once: LR241
 once-overflow: LRlogos: make length overflow: left() * right()
 constant: 6
+constlen: 4
 -- plain.txt --
 fit: 240
 overflow: 0
@@ -103,3 +109,4 @@ shadow: 7
 once: LR241
 once-overflow: LR1
 constant: 6
+constlen: 4
