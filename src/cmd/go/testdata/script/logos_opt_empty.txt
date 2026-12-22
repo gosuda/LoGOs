@@ -1,0 +1,78 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env LOGOS_OPT_LEVEL=2
+
+# Keep the module unmarked so go does not re-execute as logos.
+! go build -o out$GOEXE -O= .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+! go build -o out$GOEXE -O '' .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+! go build -o out$GOEXE -O=3 -O= .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+
+go help build
+! stdout ' -O[= ]'
+go build -a -n .
+stderr 'compile .* -p main '
+! stderr 'inlbudget|variablemakethreshold'
+go build -a -n -O=0 .
+stderr '-N -l'
+go build -a -n -O=1 .
+stderr 'compile .* -p main '
+! stderr 'inlbudget|variablemakethreshold'
+go build -a -n -O=2 .
+stderr 'inlbudget=120,'
+go build -a -n -O=3 .
+stderr 'inlbudget=400,'
+go build -a -n -O=s .
+stderr 'inlbudget=15\b'
+go build -a -n -O=3 -O=0 .
+stderr '-N -l'
+! stderr 'inlbudget=400,'
+
+# Neither the environment nor the manifest may rescue an empty flag.
+cp manifest logos.toml
+! logos build -o out$GOEXE -O= .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+! logos build -o out$GOEXE -O '' .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+! logos build -o out$GOEXE -O=3 -O= .
+stderr 'invalid -O level "" \(want 0, 1, 2, 3, s\)'
+! exists out$GOEXE
+
+logos build -a -n .
+stderr 'inlbudget=120,'
+logos build -a -n -O=0 .
+stderr '-N -l'
+logos build -a -n -O=1 .
+stderr 'compile .* -p main '
+! stderr 'inlbudget|variablemakethreshold'
+logos build -a -n -O=2 .
+stderr 'inlbudget=120,'
+logos build -a -n -O=3 .
+stderr 'inlbudget=400,'
+logos build -a -n -O=s .
+stderr 'inlbudget=15\b'
+logos build -a -n -O=3 -O=0 .
+stderr '-N -l'
+! stderr 'inlbudget=400,'
+env LOGOS_OPT_LEVEL=
+logos build -a -n .
+stderr 'inlbudget=400,'
+
+-- go.mod --
+module example.com/emptyopt
+
+go 1.27
+-- main.go --
+package main
+
+func main() {}
+-- manifest --
+[build]
+opt_level = "O3"

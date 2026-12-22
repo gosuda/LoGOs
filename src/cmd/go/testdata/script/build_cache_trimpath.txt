@@ -8,9 +8,10 @@ mkdir $GOCACHE
 cd $WORK
 go build -o a.out
 
-# Varying -trimpath should cause a rebuild.
+# Varying -trimpath should rebuild main and relink, but reuse runtime (go.dev/issue/57346).
 go build -x -o a.out -trimpath
 stderr '(compile|gccgo)( |\.exe)'
+[compiler:gc] ! stderr 'compile( |\.exe).* -p runtime '
 stderr 'link( |\.exe)'
 
 # Two distinct versions of the same module with identical content should
@@ -22,6 +23,27 @@ stdout '^example.com/stack@v1.0.0/stack.go$'
 go get example.com/stack@v1.0.1
 go run -trimpath printstack.go
 stdout '^example.com/stack@v1.0.1/stack.go$'
+
+[!compiler:gc] stop
+
+# The linker expands or trims the same symbolic runtime frame. The caller's
+# own source path, in contrast, must be compiled for the requested mode.
+go run ./stdstack
+stdout '/src/runtime/extern\.go$'
+stdout '/stdstack/main\.go$'
+! stdout '\$GOROOT'
+go run -trimpath ./stdstack
+stdout '^runtime/extern\.go$'
+stdout '^m/stdstack/main\.go$'
+! stdout '\$GOROOT'
+logos run ./stdstack
+stdout '/src/runtime/extern\.go$'
+stdout '/stdstack/main\.go$'
+! stdout '\$GOROOT'
+logos run -trimpath ./stdstack
+stdout '^runtime/extern\.go$'
+stdout '^m/stdstack/main\.go$'
+! stdout '\$GOROOT'
 
 -- $WORK/hello.go --
 package main
@@ -40,6 +62,22 @@ import (
 
 func main() {
 	fmt.Println(stack.TopFile())
+}
+-- $WORK/stdstack/main.go --
+package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+func main() {
+	var pc [1]uintptr
+	runtime.Callers(0, pc[:])
+	frame, _ := runtime.CallersFrames(pc[:]).Next()
+	fmt.Println(frame.File)
+	_, file, _, _ := runtime.Caller(0)
+	fmt.Println(file)
 }
 -- $WORK/go.mod --
 module m
