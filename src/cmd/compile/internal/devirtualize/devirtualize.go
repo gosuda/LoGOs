@@ -117,6 +117,16 @@ func StaticCall(s *State, call *ir.CallExpr) {
 		return
 	}
 
+	baseTyp := types.ReceiverBaseType(typ)
+	if baseTyp != nil && !baseTyp.IsInterface() {
+		typecheck.CalcMethods(baseTyp)
+		for _, f := range baseTyp.AllMethods() {
+			if f.Sym == sel.Sel && f.Embedded != 0 && !types.IsInterfaceMethod(f.Type) {
+				return
+			}
+		}
+	}
+
 	dt := ir.NewTypeAssertExpr(sel.Pos(), sel.X, typ)
 
 	if go126ImprovedConcreteTypeAnalysis {
