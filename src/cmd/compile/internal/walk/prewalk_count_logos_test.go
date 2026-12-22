@@ -7,6 +7,7 @@ package walk
 import (
 	"testing"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
 	"cmd/compile/internal/types"
 	"cmd/internal/src"
@@ -31,6 +32,9 @@ func preWalkNestedFn(name string, depth int) *ir.Func {
 
 func TestWalkPreWalkCountNestedNodes(t *testing.T) {
 	defer func() { ir.CurFunc = nil }()
+	oldCompileQueueWork := base.Debug.CompileQueueWork
+	base.Debug.CompileQueueWork = 1
+	defer func() { base.Debug.CompileQueueWork = oldCompileQueueWork }()
 
 	for _, tc := range []struct {
 		name  string
@@ -54,6 +58,9 @@ func TestWalkPreWalkCountNestedNodes(t *testing.T) {
 
 func TestWalkPreWalkCountClosureBodySeparately(t *testing.T) {
 	defer func() { ir.CurFunc = nil }()
+	oldCompileQueueWork := base.Debug.CompileQueueWork
+	base.Debug.CompileQueueWork = 1
+	defer func() { base.Debug.CompileQueueWork = oldCompileQueueWork }()
 
 	sig := types.NewSignature(nil, nil, nil)
 	types.CalcSize(sig)
@@ -81,5 +88,18 @@ func TestWalkPreWalkCountClosureBodySeparately(t *testing.T) {
 	Walk(inner)
 	if inner.NumPreWalkNodes != 10 {
 		t.Fatalf("inner NumPreWalkNodes = %d, want 10", inner.NumPreWalkNodes)
+	}
+}
+
+func TestWalkPreWalkCountSkippedWhenDisabled(t *testing.T) {
+	defer func() { ir.CurFunc = nil }()
+	oldCompileQueueWork := base.Debug.CompileQueueWork
+	base.Debug.CompileQueueWork = 0
+	defer func() { base.Debug.CompileQueueWork = oldCompileQueueWork }()
+
+	fn := preWalkNestedFn("disabled", 8)
+	Walk(fn)
+	if fn.NumPreWalkNodes != 0 {
+		t.Fatalf("disabled: NumPreWalkNodes = %d, want 0", fn.NumPreWalkNodes)
 	}
 }

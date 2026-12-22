@@ -34,42 +34,67 @@ func TestMain(m *testing.M) {
 
 func TestSortCompileQueueLargestFirst(t *testing.T) {
 	oldQueue := compilequeue
+	oldWork := base.Debug.CompileQueueWork
 	t.Cleanup(func() { compilequeue = oldQueue })
+	t.Cleanup(func() { base.Debug.CompileQueueWork = oldWork })
+	base.Debug.CompileQueueWork = 1
 	defer func() { ir.CurFunc = nil }()
 
-	newFunc := func(name string, depth int) *ir.Func {
+	newFunc := func(name string, numStmts, depth int) *ir.Func {
 		fn := ir.NewFunc(src.NoXPos, src.NoXPos, types.LocalPkg.Lookup(name), types.NewSignature(nil, nil, nil))
 		fn.Dcl = []*ir.Name{}
-		body := ir.Nodes{ir.NewReturnStmt(src.NoXPos, nil)}
-		for range depth {
-			blk := ir.NewBlockStmt(src.NoXPos, nil)
-			blk.List = body
-			body = ir.Nodes{blk}
+		var body ir.Nodes
+		for range numStmts {
+			stmt := ir.Nodes{ir.NewReturnStmt(src.NoXPos, nil)}
+			for range depth {
+				blk := ir.NewBlockStmt(src.NoXPos, nil)
+				blk.List = stmt
+				stmt = ir.Nodes{blk}
+			}
+			body = append(body, stmt...)
 		}
 		fn.Body = body
-		if len(fn.Body) != 1 {
-			t.Fatalf("%s: len(Body) = %d, want 1", name, len(fn.Body))
+		if len(fn.Body) != numStmts {
+			t.Fatalf("%s: len(Body) = %d, want %d", name, len(fn.Body), numStmts)
 		}
 		walk.Walk(fn)
 		return fn
 	}
-	shallow := newFunc("shallow", 0)
-	mid := newFunc("mid", 7)
-	deep := newFunc("deep", 32)
+	wide := newFunc("wide", 8, 0)
+	mid := newFunc("mid", 3, 7)
+	deep := newFunc("deep", 1, 32)
 
-	if !(shallow.NumPreWalkNodes < mid.NumPreWalkNodes && mid.NumPreWalkNodes < deep.NumPreWalkNodes) {
-		t.Fatalf("weights shallow=%d mid=%d deep=%d, want strictly increasing",
-			shallow.NumPreWalkNodes, mid.NumPreWalkNodes, deep.NumPreWalkNodes)
+	if !(len(wide.Body) > len(mid.Body) && len(mid.Body) > len(deep.Body)) {
+		t.Fatalf("body lengths wide=%d mid=%d deep=%d, want strictly decreasing",
+			len(wide.Body), len(mid.Body), len(deep.Body))
+	}
+	if !(wide.NumPreWalkNodes < mid.NumPreWalkNodes && mid.NumPreWalkNodes < deep.NumPreWalkNodes) {
+		t.Fatalf("weights wide=%d mid=%d deep=%d, want strictly increasing",
+			wide.NumPreWalkNodes, mid.NumPreWalkNodes, deep.NumPreWalkNodes)
 	}
 
-	compilequeue = []*ir.Func{shallow, deep, mid}
-	sortCompileQueue()
-	slices.Reverse(compilequeue)
-	if !slices.Equal(compilequeue, []*ir.Func{deep, mid, shallow}) {
-		var got []string
-		for _, fn := range compilequeue {
-			got = append(got, ir.FuncName(fn))
-		}
-		t.Fatalf("pop order = %v, want [deep mid shallow]", got)
+	tests := []struct {
+		name    string
+		work    int
+		want    []*ir.Func
+		wantPop string
+	}{
+		{"CompileQueueWork=0", 0, []*ir.Func{wide, mid, deep}, "[wide mid deep]"},
+		{"CompileQueueWork=1", 1, []*ir.Func{deep, mid, wide}, "[deep mid wide]"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			base.Debug.CompileQueueWork = tc.work
+			compilequeue = []*ir.Func{mid, deep, wide}
+			orderCompileQueue()
+			slices.Reverse(compilequeue)
+			if !slices.Equal(compilequeue, tc.want) {
+				var got []string
+				for _, fn := range compilequeue {
+					got = append(got, ir.FuncName(fn))
+				}
+				t.Fatalf("pop order = %v, want %s", got, tc.wantPop)
+			}
+		})
 	}
 }
