@@ -842,6 +842,57 @@ var lawCases = []lawCase{
 }
 `,
 	},
+	{
+		name:  "if_init_comment",
+		offer: true,
+		broken: `func run32() (string, error) {
+	out := "le"
+	if v := c() /* kept; */; a()? > b()?-v {
+		out = "gt"
+	}
+	return out, nil
+}
+`,
+		fixed: `func run32() (string, error) {
+	out := "le"
+	{
+		v := c()
+		x := a()?
+		y := b()?
+		if x > y-v {
+			out = "gt"
+		}
+	}
+	return out, nil
+}
+`,
+	},
+	{
+		name:  "if_init_interp",
+		offer: true,
+		broken: `func run33() (string, error) {
+	n := 3
+	out := "le"
+	if s := $"<{n}>"; a()? < len(s) {
+		out = "gt"
+	}
+	return out, nil
+}
+`,
+		fixed: `func run33() (string, error) {
+	n := 3
+	out := "le"
+	{
+		s := $"<{n}>"
+		x := a()?
+		if x < len(s) {
+			out = "gt"
+		}
+	}
+	return out, nil
+}
+`,
+	},
 }
 
 func TestMisplacedTryCandidateLaw(t *testing.T) {

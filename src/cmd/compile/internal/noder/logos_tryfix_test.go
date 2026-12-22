@@ -937,6 +937,11 @@ func fetch() (string, error) {
 }
 
 func sink(i int, s string) int { return i + len(s) }
+
+func bump() bool {
+	calls++
+	return true
+}
 `
 	refused := []struct {
 		name      string
@@ -1018,6 +1023,18 @@ func sink(i int, s string) int { return i + len(s) }
 		{
 			name:      "optional_arg_interp_try",
 			compute:   "func compute() (int, error) {\n\tvar p *labeller?\n\tv := sink(load()?, p?.Label($\"{fetch()?}\") ?? \"\")\n\treturn v, nil\n}\n",
+			wantDiags: 2,
+			wantCand:  0,
+		},
+		{
+			name:      "short_circuit_call_before_try",
+			compute:   "func compute() (bool, error) {\n\tv := (fail && bump()) == okStep()?\n\treturn v, nil\n}\n",
+			wantDiags: 1,
+			wantCand:  0,
+		},
+		{
+			name:      "short_circuit_call_before_two_tries",
+			compute:   "func compute() (bool, error) {\n\tv := (fail && bump()) == (step()? > step()?)\n\treturn v, nil\n}\n",
 			wantDiags: 2,
 			wantCand:  0,
 		},

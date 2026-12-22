@@ -62,8 +62,11 @@ func logosFlushMisplacedTry(m *posMap, files []*syntax.File, info *types2.Info, 
 			switch {
 			case first && residual && allTriesUnconditional(f, plan.tries, stmt) && enclosingReturnsError(info, fn) &&
 				planOrderOK(stmt, plan.tries, src):
-				plan.emitted = true
 				r, offered = splitResult(splitRequest{info: info, fn: fn, file: f, stmt: stmt, src: src, tries: plan.tries})
+				plan.emitted = offered
+				if !offered {
+					r, offered = misplacedTryBare(info, t, plan.note)
+				}
 			case multi && plan.emitted:
 				r, offered = misplacedTryBare(info, t, "")
 			case plan.ok && len(plan.tries) == 1:
@@ -136,15 +139,7 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 		}
 		sc := false
 		if len(stack) > 0 {
-			inherited := scStack[len(scStack)-1]
-			switch p := stack[len(stack)-1].(type) {
-			case *syntax.Operation:
-				sc = inherited || (n == syntax.Node(p.Y) && (p.Op == syntax.AndAnd || p.Op == syntax.OrOr))
-			case *syntax.CoalesceExpr:
-				sc = inherited || n == syntax.Node(p.Y)
-			default:
-				sc = inherited
-			}
+			sc = scStack[len(scStack)-1] || shortCircuitOperand(stack[len(stack)-1], n)
 		}
 		if t, isTry := n.(*syntax.TryExpr); isTry {
 			argPos := false
@@ -193,7 +188,21 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 	return p
 }
 
+func shortCircuitOperand(parent, child syntax.Node) bool {
+	switch p := parent.(type) {
+	case *syntax.Operation:
+		return child == syntax.Node(p.Y) && (p.Op == syntax.AndAnd || p.Op == syntax.OrOr)
+	case *syntax.CoalesceExpr:
+		return child == syntax.Node(p.Y)
+	}
+	return false
+}
+
 func interpOrderBlocksSplit(stmt syntax.Stmt, tries []trySite, src []byte) bool {
+	initEnd := 0
+	if ifs, ok := stmt.(*syntax.IfStmt); ok && ifs.Init != nil {
+		initEnd, _ = splitStmtEnd(src, ifs.Init)
+	}
 	blocked := false
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
 		if blocked {
@@ -221,7 +230,7 @@ func interpOrderBlocksSplit(stmt syntax.Stmt, tries []trySite, src []byte) bool 
 					continue
 				}
 				tryStart, ok2 := tryOffset(src, syntax.StartPos(t.expr))
-				if !ok2 || holeStart < tryStart {
+				if !ok2 || holeStart < tryStart && (holeStart >= initEnd || tryStart < initEnd) {
 					blocked = true
 					return false
 				}
@@ -502,6 +511,26 @@ func allTriesUnconditional(f *syntax.File, tries []trySite, stmt syntax.Stmt) bo
 	return true
 }
 
+func unconditionallyEvaluated(stmt syntax.Stmt, target syntax.Node) bool {
+	var stack []syntax.Node
+	unconditional := false
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n == target {
+			unconditional = unconditionalAncestors(stack, stmt)
+			for i := 1; i < len(stack); i++ {
+				unconditional = unconditional && !shortCircuitOperand(stack[i-1], stack[i])
+			}
+		}
+		return true
+	})
+	return unconditional
+}
+
 func splitPreservesOrder(stmt syntax.Stmt, t *syntax.TryExpr, src []byte) bool {
 	start, ok1 := tryOffset(src, syntax.StartPos(t))
 	end, ok2 := tryOffset(src, syntax.EndPos(t))
@@ -686,11 +715,11 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		if !ok || initEnd < start || initEnd > stmtEnd {
 			return lint.Result{}, false
 		}
-		semi := strings.IndexByte(stmtSrc[initEnd-start:], ';')
-		if semi < 0 || strings.TrimSpace(stmtSrc[initEnd-start:initEnd-start+semi]) != "" {
+		semi := skipSpaceAndBlockComments(stmtSrc, initEnd-start)
+		if semi >= len(stmtSrc) || stmtSrc[semi] != ';' {
 			return lint.Result{}, false
 		}
-		lead, initSemi = indent+"\t", initEnd-start+semi
+		lead, initSemi = indent+"\t", semi
 	}
 	type seg struct {
 		relStart, relEnd int
@@ -820,6 +849,9 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	}
 	extras = maximal
 	for _, ex := range extras {
+		if !unconditionallyEvaluated(r.stmt, ex.call) {
+			return lint.Result{}, false
+		}
 		if _, isName := syntax.Unparen(ex.call.Fun).(*syntax.Name); isName && !callHasSideEffects(r.info, r.file, ex.call) {
 			return lint.Result{}, false
 		}
@@ -994,6 +1026,21 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			{Description: "Split the expression so `?` ends its own statement.", Replacement: replacement},
 		},
 	}, true
+}
+
+func skipSpaceAndBlockComments(src string, off int) int {
+	for {
+		rest := strings.TrimLeft(src[off:], " \t\r\n")
+		off = len(src) - len(rest)
+		if !strings.HasPrefix(rest, "/*") {
+			return off
+		}
+		end := strings.Index(rest[2:], "*/")
+		if end < 0 {
+			return off
+		}
+		off += end + 4
+	}
 }
 
 func splitStmtStart(s syntax.Stmt) syntax.Pos {
