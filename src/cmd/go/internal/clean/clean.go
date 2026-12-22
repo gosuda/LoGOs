@@ -180,6 +180,13 @@ func runClean(ctx context.Context, cmd *base.Command, args []string) {
 				base.Error(err)
 			}
 
+			if !cfg.BuildN {
+				if err := cache.ClearOptionalSightings(dir); err != nil && !printedErrors {
+					printedErrors = true
+					base.Error(err)
+				}
+			}
+
 			logFile := filepath.Join(dir, "log.txt")
 			if err := sh.RemoveAll(logFile); err != nil && !printedErrors {
 				printedErrors = true

@@ -68,10 +68,25 @@ var (
 func releaseOptionalNoop(bool, int64) {}
 
 func canonicalCacheDir(dir string) string {
-	if abs, err := filepath.Abs(dir); err == nil {
-		return filepath.Clean(abs)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
 	}
-	return filepath.Clean(dir)
+	abs = filepath.Clean(abs)
+	cur := abs
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+	}
 }
 
 func sharedOptionalBudget(dir string, create bool) *optionalBudget {
@@ -591,4 +606,33 @@ func (c *DiskCache) recordOptionalSighting(key ActionID, size int64) {
 		return
 	}
 	f.Close()
+}
+
+func ClearOptionalSightings(dir string) error {
+	canonicalDir := canonicalCacheDir(dir)
+	if _, err := os.Stat(canonicalDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	b := &optionalBudget{dir: canonicalDir, lock: lockedfile.MutexAt(filepath.Join(canonicalDir, optionalBudgetLockName))}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	unlock, err := b.lock.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sightings, err := b.sightingsLocked()
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, s := range sightings {
+		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }

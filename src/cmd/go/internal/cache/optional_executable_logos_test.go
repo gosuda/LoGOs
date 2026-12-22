@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 )
@@ -743,5 +744,87 @@ func TestPutExecutableOptionalSightingsDoNotChargeBudget(t *testing.T) {
 	}
 	if got, _, err := GetBytes(c, id); err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("GetBytes after repeat err = %v, equal = %v", err, bytes.Equal(got, payload))
+	}
+}
+
+func TestPutExecutableOptionalSymlinkedCacheDirCountsUsage(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinked cache directories are not supported on Windows")
+	}
+	const limit = int64(1 << 20)
+	base := t.TempDir()
+	realDir := filepath.Join(base, "real")
+	if err := os.Mkdir(realDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	// Fill the real directory to the trial limit, both at the top
+	// level and inside a shard directory, so the on-disk measurement
+	// sees the full usage however it walks the directory.
+	filler := bytes.Repeat([]byte("f"), int(limit))
+	if err := os.WriteFile(filepath.Join(realDir, "filler"), filler, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	shardDir := filepath.Join(realDir, "aa")
+	if err := os.MkdirAll(shardDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(shardDir, "filler"), filler, 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	linkDir := filepath.Join(base, "link")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	c := openExecutableTrialCache(t, linkDir, limit)
+
+	// Usage measured through the symlink is already at the limit, so
+	// both the first sighting and the repeat sighting are refused.
+	id := ActionID(dummyID(796))
+	payload := bytes.Repeat([]byte("a"), 256<<10)
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(payload)); !errors.Is(err, ErrSkipped) {
+			t.Fatalf("attempt %d err = %v, want ErrSkipped", attempt, err)
+		}
+	}
+	if _, err := c.Get(id); err == nil {
+		t.Fatal("over-budget write through symlinked dir created an index entry")
+	}
+}
+
+func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
+	const payloadSize = 256 << 10
+	dir := t.TempDir()
+	c := openExecutableTrialCache(t, dir, int64(payloadSize)+int64(entrySize))
+	id := ActionID(dummyID(797))
+	payload := bytes.Repeat([]byte("a"), payloadSize)
+
+	if _, _, err := c.PutExecutableOptional(id, "tool", bytes.NewReader(payload)); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("first sighting err = %v, want ErrSkipped", err)
+	}
+	release, admitted := c.reserveOptionalWrite(ActionID(dummyID(798)), 16)
+	if !admitted {
+		t.Fatal("pending reservation rejected")
+	}
+	defer release(false, 0)
+	if err := ClearOptionalSightings(dir); err != nil {
+		t.Fatal(err)
+	}
+	b := c.budget.Load()
+	b.mu.Lock()
+	sightings, err := b.sightingsLocked()
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sightings) != 0 {
+		t.Fatalf("sightings after clear = %d, want 0", len(sightings))
+	}
+	entries, err := os.ReadDir(filepath.Join(dir, optionalPendingDirName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("pending markers after clear = %d, want 1", len(entries))
 	}
 }

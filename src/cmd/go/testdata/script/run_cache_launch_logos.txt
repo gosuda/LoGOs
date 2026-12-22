@@ -87,6 +87,18 @@ stdout '^B \["second"\]$'
 exec ../exebytes$GOEXE $WORK/clogon
 stdout '^[1-9][0-9]*$'
 cd ..
+mkdir $WORK/cclean
+env GOCACHE=$WORK/cclean
+env LOGOS_RUN_CACHE_TRIAL_BYTES=1073741824
+go run ./probe cleanfirst
+stdout '^A \["cleanfirst"\]$'
+exec ./exebytes$GOEXE $WORK/cclean
+stdout '^0$'
+go clean -cache
+go run ./probe cleanfirst
+stdout '^A \["cleanfirst"\]$'
+exec ./exebytes$GOEXE $WORK/cclean
+stdout '^0$'
 find $GOTMPDIR -name 'go-build*' -o -name 'logos-build*'
 ! stdout .
 
