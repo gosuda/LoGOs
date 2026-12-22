@@ -4,7 +4,9 @@
 [GOOS:plan9] skip 'requires Unix path semantics'
 [!symlink] skip 'requires symlinks'
 mkdir nested/sub
+mkdir deep/sub
 symlink alias -> nested/sub
+symlink deepalias -> deep/sub
 env GOTOOLCHAIN=local GOENV=off GOPROXY=off
 exec $GOROOT/bin/go build -o $WORK/check ./check
 exec $WORK/check
@@ -37,6 +39,12 @@ func TestRequired(t *testing.T) {
 		data, err = os.ReadFile("alias/../flag")
 		if err == nil && string(data) != "required" {
 			t.Fatalf("read %q instead of nested file", data)
+		}
+	case "deepalias":
+		var data []byte
+		data, err = os.ReadFile("deepalias/../../flag")
+		if err == nil && string(data) != "required" {
+			t.Fatalf("read %q instead of required file", data)
 		}
 	case "stat":
 		_, err = os.Stat("alias/../flag")
@@ -104,6 +112,7 @@ func main() {
 			for _, tc := range []struct{ kind, file string }{
 				{"open", "nested/flag"},
 				{"stat", "nested/flag"},
+				{"deepalias", "flag"},
 				{"newline", "file\nstat decoy"},
 				{"chdir", "dir\nstat decoy/data/a file"},
 				{"ordinary", "ordinary dir/data/a file"},
@@ -124,7 +133,7 @@ func main() {
 				if out, err := run("test", "."); err != nil || strings.Contains(out, "(cached)") {
 					panic(fmt.Sprintf("%s: want fresh pass, got %v\n%s", key, err, out))
 				}
-				if tc.kind == "ordinary" {
+				if tc.kind == "ordinary" || tc.kind == "deepalias" {
 					if out, err := run("test", "."); err != nil || !strings.Contains(out, "(cached)") {
 						panic(fmt.Sprintf("%s: want cached pass, got %v\n%s", key, err, out))
 					}

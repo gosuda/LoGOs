@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -143,6 +144,120 @@ func TestParallelInputsSymlinks(t *testing.T) {
 		}
 	}
 	compareTestInputs(t, testInputAction(dir), "stat inside\nopen inside\nstat dangling\nopen dangling\nstat "+alias+"\nopen "+alias+"\n", nil)
+}
+
+func TestTestInputParentTraversal(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("test requires symlink parent traversal")
+	}
+	testenv.MustHaveSymlink(t)
+	old := time.Now().Add(-time.Hour)
+
+	t.Run("SiblingDanglingSymlink", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "root")
+		sibling := filepath.Join(parent, "sibling")
+		testdata := filepath.Join(root, "testdata")
+		for _, dir := range []string{testdata, sibling} {
+			if err := os.MkdirAll(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+		}
+		link := filepath.Join(testdata, "link")
+		if err := os.Symlink(filepath.Join(testdata, "missing"), link); err != nil {
+			t.Fatal(err)
+		}
+		a := testInputAction(root)
+		body := fmt.Sprintf("chdir %s\nstat ../%s/testdata/link\n", sibling, filepath.Base(root))
+		id := compareTestInputs(t, a, body, nil)
+		if again := compareTestInputs(t, a, body, nil); again != id {
+			t.Fatal("dangling sibling symlink ID was not stable")
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) == id {
+			t.Fatal("removing dangling sibling symlink did not change ID")
+		}
+	})
+
+	t.Run("AliasInside", func(t *testing.T) {
+		root := t.TempDir()
+		deep := filepath.Join(root, "deep", "sub")
+		if err := os.MkdirAll(deep, 0777); err != nil {
+			t.Fatal(err)
+		}
+		flag := filepath.Join(root, "flag")
+		writeTestInputFile(t, flag, old)
+		alias := filepath.Join(root, "alias")
+		if err := os.Symlink(deep, alias); err != nil {
+			t.Fatal(err)
+		}
+		a := testInputAction(root)
+		body := "open alias/../../flag\nstat alias/../../flag\n"
+		id := compareTestInputs(t, a, body, nil)
+		writeTestInputFile(t, flag, old.Add(-time.Hour))
+		changed := compareTestInputs(t, a, body, nil)
+		if changed == id {
+			t.Fatal("changing flag reached via alias inside root did not change ID")
+		}
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) == changed {
+			t.Fatal("removing flag reached via alias inside root did not change ID")
+		}
+	})
+
+	t.Run("AliasOutside", func(t *testing.T) {
+		root := t.TempDir()
+		outside := t.TempDir()
+		sub := filepath.Join(outside, "sub")
+		if err := os.MkdirAll(sub, 0777); err != nil {
+			t.Fatal(err)
+		}
+		flag := filepath.Join(outside, "flag")
+		writeTestInputFile(t, flag, old)
+		alias := filepath.Join(root, "alias")
+		if err := os.Symlink(sub, alias); err != nil {
+			t.Fatal(err)
+		}
+		a := testInputAction(root)
+		body := "open alias/../flag\nstat alias/../flag\n"
+		id := compareTestInputs(t, a, body, nil)
+		writeTestInputFile(t, flag, old.Add(-time.Hour))
+		if compareTestInputs(t, a, body, nil) != id {
+			t.Fatal("changing outside flag reached via alias affected ID")
+		}
+		if err := os.Remove(flag); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) != id {
+			t.Fatal("removing outside flag reached via alias affected ID")
+		}
+	})
+
+	t.Run("DotDotSubstring", func(t *testing.T) {
+		parent := t.TempDir()
+		root := filepath.Join(parent, "root")
+		sibling := filepath.Join(parent, "sibling")
+		for _, dir := range []string{root, sibling} {
+			if err := os.MkdirAll(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+		}
+		file := filepath.Join(sibling, "..data")
+		writeTestInputFile(t, file, old)
+		a := testInputAction(root)
+		body := fmt.Sprintf("chdir %s\nstat ..data\n", sibling)
+		id := compareTestInputs(t, a, body, nil)
+		if err := os.WriteFile(file, []byte("..data rewritten with different length"), 0666); err != nil {
+			t.Fatal(err)
+		}
+		if compareTestInputs(t, a, body, nil) != id {
+			t.Fatal("rewriting ..data file in sibling affected ID")
+		}
+	})
 }
 
 func TestParallelInputsInheritedEnvironment(t *testing.T) {
