@@ -7,6 +7,7 @@ package quic
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -66,6 +67,7 @@ func TestConnIdleDeadlinePrecedesQueuedSend(t *testing.T) {
 					t.Fatal(err)
 				}
 				synctest.Wait()
+				time.Sleep(time.Second)
 
 				deadline, release := holdConnLoop(t, ctx, serverConn)
 				writeResult := make(chan error, 1)
@@ -123,6 +125,55 @@ func TestConnIdleDeadlineYieldsToQueuedPeerPacket(t *testing.T) {
 
 		if _, err := serverConn.AcceptStream(ctx); err != nil {
 			t.Fatalf("stream queued before the idle deadline: %v", err)
+		}
+	})
+}
+
+func TestConnIdleDeadlineWakeAheadOfPeerPacket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, serverConn, clientConn := newIdleConnPair(t)
+
+		outbound, err := serverConn.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		time.Sleep(time.Second)
+
+		deadline, release := holdConnLoop(t, ctx, serverConn)
+
+		if _, err := outbound.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+		if err := outbound.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		peerStream, err := clientConn.NewSendOnlyStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := peerStream.Write([]byte("peer")); err != nil {
+			t.Fatal(err)
+		}
+		if err := peerStream.Flush(); err != nil {
+			t.Fatal(err)
+		}
+
+		synctest.Wait()
+		time.Sleep(time.Until(deadline) + time.Millisecond)
+		release()
+
+		stream, err := serverConn.AcceptStream(ctx)
+		if err != nil {
+			t.Fatalf("peer packet queued before idle deadline behind wake: %v", err)
+		}
+		buf := make([]byte, 4)
+		if _, err := io.ReadFull(stream, buf); err != nil {
+			t.Fatal(err)
+		}
+		if string(buf) != "peer" {
+			t.Fatalf("read %q, want %q", buf, "peer")
 		}
 	})
 }
