@@ -218,11 +218,7 @@ func ejectToDir(ctx context.Context, out string) {
 	}
 	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
-	scratch := []string{filepath.Dir(staging)}
-	if env := os.Getenv("LOGOSEJECT_SCRATCH"); env != "" {
-		scratch = append(scratch, filepath.SplitList(env)...)
-	}
-	load.ArmLogosEjectScratch(scratch...)
+	load.ArmLogosEjectScratch(filepath.Dir(staging))
 	// Eject builds test variants for every reachable package (see
 	// collectTestBuilds), including the tests of regular dependencies,
 	// so the module loader must resolve test dependencies of those
@@ -471,11 +467,7 @@ func watchEjectPrivate(out, root string) func() {
 }
 
 func ejectScratchEnv(staging string) string {
-	roots := []string{filepath.Dir(staging)}
-	if env := os.Getenv("LOGOSEJECT_SCRATCH"); env != "" {
-		roots = append(roots, filepath.SplitList(env)...)
-	}
-	return strings.Join(roots, string(filepath.ListSeparator))
+	return filepath.Dir(staging)
 }
 
 // arrangeEjectPlan groups the packages reachable from the main module

@@ -23,7 +23,7 @@ func ArmLogosEject(dir string, verify bool) {
 	logosEjectDir = dir
 	logosEjectVerify = verify
 	if scratch := os.Getenv("LOGOSEJECT_SCRATCH"); scratch != "" {
-		ArmLogosEjectScratch(filepath.SplitList(scratch)...)
+		ArmLogosEjectScratch(scratch)
 	}
 }
 
