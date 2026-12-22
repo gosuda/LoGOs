@@ -6,10 +6,12 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"internal/testenv"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -150,6 +152,52 @@ func TestCompactSymbolicChdir(t *testing.T) {
 	}
 	if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want || got == before {
 		t.Fatalf("after symbolic chdir retarget: compact %x, raw %x, before %x", got, want, before)
+	}
+}
+
+func TestCompactSymbolicParentChdir(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("test requires symlink parent traversal")
+	}
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	outside := t.TempDir()
+	target := filepath.Join(outside, "target")
+	if err := os.Mkdir(target, 0777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(outside, "working")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, "%schdir %s/..\n", testlogMagic, link)
+	for i := range testInputOmitMin {
+		raw = fmt.Appendf(raw, "stat data/fixture/f%05d\n", i)
+	}
+	saved := compactInputs(t, a, raw)
+	if bytes.Contains(saved, []byte("skip ")) {
+		t.Fatalf("records below a symbolic parent directory omitted: %q", saved)
+	}
+	before := inputsID(t, a, saved, nil)
+	fixture := filepath.Join(a.Package.Dir, "data", "fixture")
+	if err := os.MkdirAll(fixture, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a.Package.Dir, link); err != nil {
+		t.Fatal(err)
+	}
+	moved, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil)
+	if moved != want || moved == before {
+		t.Fatalf("after fixture moved into module: compact %x, raw %x, before %x", moved, want, before)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "f00000"), []byte("changed"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if got := inputsID(t, a, saved, nil); got == moved {
+		t.Fatal("changing fixture inside module did not change ID")
 	}
 }
 
@@ -318,6 +366,94 @@ func TestCompactOmittedDirectory(t *testing.T) {
 		}
 		same(t, raw, saved)
 	})
+}
+
+func setTestInputDirScan(t *testing.T, batch, limit int) {
+	t.Helper()
+	previousBatch, previousLimit := testInputDirScanBatch, testInputDirScanLimit
+	t.Cleanup(func() { testInputDirScanBatch, testInputDirScanLimit = previousBatch, previousLimit })
+	testInputDirScanBatch, testInputDirScanLimit = batch, limit
+}
+
+type testInputCancelContext struct {
+	context.Context
+	checks int
+}
+
+func (c *testInputCancelContext) Err() error {
+	if c.checks <= 0 {
+		return context.Canceled
+	}
+	c.checks--
+	return nil
+}
+
+func TestCompactOmittedDirectoryScanLimit(t *testing.T) {
+	setTestInputDirScan(t, 8, 24)
+	a := compactAction(t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		files int
+		miss  bool
+	}{
+		{"within limit", testInputDirScanLimit, false},
+		{"over limit", testInputDirScanLimit + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "dir")
+			if err := os.Mkdir(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0666); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw := bytes.Clone(testlogMagic)
+			for i := range testInputOmitMin {
+				raw = fmt.Appendf(raw, "stat %s\n", filepath.Join(dir, fmt.Sprintf("f%05d", i)))
+			}
+			saved := compactInputs(t, a, raw)
+			if got, want := bytes.Contains(saved, []byte("skip "+dir+"\n")), !tc.miss; got != want {
+				t.Fatalf("skip record present %v, want %v; log:\n%s", got, want, saved)
+			}
+			_, err := computeTestInputsID(t.Context(), a, fmt.Appendf(nil, "%sskip %s\n", testlogMagic, dir), nil)
+			if (err == errTestInputsMoved) != tc.miss {
+				t.Fatalf("replay of skip record: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompactOmittedDirectoryScanCanceled(t *testing.T) {
+	setTestInputDirScan(t, 4, 1024)
+	a := compactAction(t.TempDir())
+	dir := filepath.Join(t.TempDir(), "dir")
+	if err := os.Mkdir(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	raw := bytes.Clone(testlogMagic)
+	for i := range testInputOmitMin {
+		name := filepath.Join(dir, fmt.Sprintf("f%05d", i))
+		if err := os.WriteFile(name, nil, 0666); err != nil {
+			t.Fatal(err)
+		}
+		raw = fmt.Appendf(raw, "stat %s\n", name)
+	}
+	for batches := range testInputOmitMin / testInputDirScanBatch {
+		ctx := &testInputCancelContext{Context: t.Context(), checks: batches}
+		if skipped, err := testInputDirSkipped(ctx, dir, a.Package.Dir); skipped || err != context.Canceled {
+			t.Fatalf("canceled after %d batches: skipped %v, %v", batches, skipped, err)
+		}
+	}
+	saved := bytes.NewBuffer(bytes.Clone(raw))
+	ctx := &testInputCancelContext{Context: t.Context(), checks: 1}
+	if err := omitSkippedTestInputs(ctx, a.Package.Dir, a.Package.Dir, saved); err != context.Canceled {
+		t.Fatalf("canceled save: %v", err)
+	}
+	if !bytes.Equal(saved.Bytes(), raw) {
+		t.Fatalf("canceled save rewrote log:\n%s", saved.Bytes())
+	}
 }
 
 func TestCompactInputErrors(t *testing.T) {

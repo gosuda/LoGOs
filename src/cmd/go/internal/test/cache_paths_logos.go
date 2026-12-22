@@ -10,19 +10,19 @@ import (
 	"strings"
 )
 
-func testInputPath(pwd, name, root string) (string, string, bool) {
+func testInputJoin(pwd, name string) string {
 	if filepath.IsAbs(name) {
-		if filepath.Separator == '\\' || root == "" {
-			return name, name, true
-		}
-		return resolveTestInputPath(name, root)
+		return name
 	}
 	if filepath.Separator == '\\' {
-		path := filepath.Join(pwd, name)
-		return path, path, true
+		return filepath.Join(pwd, name)
 	}
-	path := strings.TrimSuffix(pwd, "/") + "/" + name
-	if root == "" {
+	return strings.TrimSuffix(pwd, "/") + "/" + name
+}
+
+func testInputPath(pwd, name, root string) (string, string, bool) {
+	path := testInputJoin(pwd, name)
+	if root == "" || filepath.Separator == '\\' && !filepath.IsAbs(name) {
 		return path, path, true
 	}
 	return resolveTestInputPath(path, root)

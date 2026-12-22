@@ -6,7 +6,9 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -18,6 +20,11 @@ import (
 )
 
 const testInputOmitMin = 32
+
+var (
+	testInputDirScanBatch = 1024
+	testInputDirScanLimit = 1 << 16
+)
 
 var errTestInputsMoved = errors.New("omitted test inputs may now be under the module root")
 
@@ -71,9 +78,9 @@ func (log *testInputLog) parse(line []byte) (op, name string, ok bool) {
 	return
 }
 
-func omitSkippedTestInputs(root, dir string, saved *bytes.Buffer) {
+func omitSkippedTestInputs(ctx context.Context, root, dir string, saved *bytes.Buffer) error {
 	if root == "" {
-		return
+		return nil
 	}
 	lines := bytes.TrimPrefix(saved.Bytes(), testlogMagic)
 	counts := make(map[string]int)
@@ -82,11 +89,22 @@ func omitSkippedTestInputs(root, dir string, saved *bytes.Buffer) {
 			counts[parent]++
 		}
 	})
+	var canceled error
 	maps.DeleteFunc(counts, func(parent string, n int) bool {
-		return n < testInputOmitMin || !testInputDirSkipped(parent, root)
+		if n < testInputOmitMin {
+			return true
+		}
+		skipped, err := testInputDirSkipped(ctx, parent, root)
+		if err != nil {
+			canceled = err
+		}
+		return !skipped
 	})
+	if canceled != nil {
+		return canceled
+	}
 	if len(counts) == 0 {
-		return
+		return nil
 	}
 	out := new(bytes.Buffer)
 	log := newTestInputLog(root, []*bytes.Buffer{out})
@@ -100,6 +118,7 @@ func omitSkippedTestInputs(root, dir string, saved *bytes.Buffer) {
 	})
 	saved.Reset()
 	saved.Write(out.Bytes())
+	return nil
 }
 
 func eachTestInput(lines []byte, pwd string, visit func(op, name, parent string)) {
@@ -114,10 +133,7 @@ func eachTestInput(lines []byte, pwd string, visit func(op, name, parent string)
 		case "chdir":
 			pwd = name
 		case "stat", "open":
-			path := name
-			if !filepath.IsAbs(path) {
-				path = filepath.Join(pwd, path)
-			}
+			path := testInputJoin(pwd, name)
 			if d := filepath.Dir(path); d != path && filepath.IsAbs(path) && path == filepath.Clean(path) && !hasDotDotElement(name) {
 				parent = d
 			}
@@ -126,34 +142,52 @@ func eachTestInput(lines []byte, pwd string, visit func(op, name, parent string)
 	}
 }
 
-func testInputDirSkipped(dir, root string) bool {
+func testInputDirSkipped(ctx context.Context, dir, root string) (bool, error) {
 	xroot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		xroot = root
 	}
 	if search.InDir(dir, root) != "" || search.InDir(filepath.Dir(root), dir) == "." || search.InDir(filepath.Dir(xroot), dir) == "." {
-		return false
+		return false, nil
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return errors.Is(err, fs.ErrNotExist)
+		return errors.Is(err, fs.ErrNotExist), nil
 	}
 	if !info.IsDir() {
-		return true
+		return true, nil
 	}
 	f, err := os.Open(dir)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	defer f.Close()
-	entries, err := f.ReadDir(-1)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 && search.InDir(filepath.Join(dir, e.Name()), root) != "" {
-			return false
+	for n := 0; ; {
+		if err := testInputCanceled(ctx); err != nil {
+			return false, err
+		}
+		entries, err := f.ReadDir(testInputDirScanBatch)
+		for _, e := range entries {
+			if e.Type()&(fs.ModeSymlink|fs.ModeIrregular) != 0 && search.InDir(filepath.Join(dir, e.Name()), root) != "" {
+				return false, nil
+			}
+		}
+		if err != nil {
+			return errors.Is(err, io.EOF), nil
+		}
+		if n += len(entries); n > testInputDirScanLimit {
+			return false, nil
 		}
 	}
-	return true
+}
+
+func checkTestInputDirSkipped(ctx context.Context, dir, root string) error {
+	if root == "" {
+		return nil
+	}
+	skipped, err := testInputDirSkipped(ctx, dir, root)
+	if err == nil && !skipped {
+		err = errTestInputsMoved
+	}
+	return err
 }

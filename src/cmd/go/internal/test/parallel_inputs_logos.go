@@ -71,7 +71,9 @@ func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte, sa
 		id, err = computeTestInputsIDParallel(ctx, a, testlog, n, save...)
 	}
 	if err == nil && len(save) != 0 && save[0] != nil {
-		omitSkippedTestInputs(a.Package.Root, a.Package.Dir, save[0])
+		if err = omitSkippedTestInputs(ctx, a.Package.Root, a.Package.Dir, save[0]); err != nil {
+			id = cache.ActionID{}
+		}
 	}
 	return id, err
 }
@@ -113,13 +115,10 @@ type testInput struct {
 	skip            bool
 }
 
-func (in *testInput) resolve(root string) {
+func (in *testInput) resolve(ctx context.Context, root string) {
 	if in.op == "skip" {
-		if root != "" && !testInputDirSkipped(in.name, root) {
-			in.err = errTestInputsMoved
-		} else {
-			in.skip = true
-		}
+		in.err = checkTestInputDirSkipped(ctx, in.name, root)
+		in.skip = in.err == nil
 		return
 	}
 	check := in.check
@@ -174,7 +173,7 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		workers.Go(func() {
 			for in := range jobs {
 				if testInputCanceled(ctx) == nil {
-					in.resolve(a.Package.Root)
+					in.resolve(ctx, a.Package.Root)
 				}
 				pending.Done()
 			}
