@@ -2298,7 +2298,14 @@ The prefix from an audit root to a blamed frame MUST remain a shortest rooted pa
 The audit reports one chain per sink and dependency, so a chain through the standard library alone never hides another dependency's chain to the same sink. [T-Sec11]
 A chain blames the dependency frame nearest the sink, and chains of standard-library or first-party frames blame nobody. [T-Sec11]
 The call belongs to the package of the innermost inlined function that contains it, so a dependency function inlined into first-party or standard-library code is still the dependency's frame, and the interface calls and reflective lookups of an inlined function body count as the function's own. [T-Sec11]
-Policy comes from logos.toml capabilities. [T-Sec8][T-Sec11]
+The linker MUST check an executable or test binary against the transitive_reflect, transitive_exec, and transitive_net settings and allowlists of the main module that owns its package, whatever the working directory is. [T-Sec8][T-Sec11]
+A test binary belongs to the module of the tested package. [T-Sec11]
+A program made of named files belongs to a main module when the nearest go.mod above the files is that module's; when that go.mod is not a main module's, the program has no owner. [T-Sec8][T-Sec11]
+Named files with no go.mod above them belong to the only main module of a build without a go.work file, and have no owner otherwise. [T-Sec8][T-Sec11]
+A standard-library package, or a package of a module that is not a main module, has no owner, and a program without an owner MUST use the defaults of Sec 8.4 for these settings. [T-Sec8][T-Sec11]
+A -buildmode=shared library MUST use these settings of the main modules that own its top-level packages, and the build MUST stop before linking with "logos: conflicting workspace capability policies for shared output" when they differ in more than allowlist order or duplicates. [T-Sec11]
+A package whose owner has a logos.toml that does not parse MUST NOT link; named files beside such a file MUST use the defaults of Sec 8.4. [T-Sec8][T-Sec11]
+An explicit transitive_unsafe setting of "deny" or "warn" MUST also cover a dependency that only the test files of a selected main-module package import. [T-Sec11]
 
 ### 11.2 Reachability report
 

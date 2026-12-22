@@ -96,16 +96,23 @@ func logosLinkPolicyRoot(ld *modload.Loader, p *Package) string {
 	if p.Internal.CmdlineFiles {
 		return logosNamedFilesRoot(ld, p.Dir)
 	}
+	if p.ForTest == "command-line-arguments" {
+		return logosNamedFilesRoot(ld, p.Dir)
+	}
 	if p.Internal.TestmainGo != nil {
 		for _, q := range p.Internal.Imports {
 			if q == nil || q == p {
 				continue
 			}
 			if q.ForTest == "command-line-arguments" {
-				return logosNamedFilesRoot(ld, q.Dir)
+				if root := logosNamedFilesRoot(ld, q.Dir); root != "" {
+					return root
+				}
 			}
 			if p.ImportPath == q.ImportPath+".test" || (q.ForTest != "" && p.ImportPath == q.ForTest+".test" && q.ImportPath == q.ForTest+"_test") {
-				return logosLinkPolicyRoot(ld, q)
+				if root := logosLinkPolicyRoot(ld, q); root != "" {
+					return root
+				}
 			}
 		}
 	}

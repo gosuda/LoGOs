@@ -681,7 +681,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 					var perr *load.Package
 					pmain, ptest, pxtest, perr = load.TestPackagesFor(moduleLoader, ctx, pkgOpts, p, nil)
 					if perr != nil {
-						base.Fatalf("go: can't load test package: %s", perr.Error)
+						load.LogosFatalTestPackageError(perr)
 					}
 				}
 				testPackages = append(testPackages, testPackageSet{p, pmain, ptest, pxtest})

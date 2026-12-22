@@ -6,7 +6,9 @@ package work
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -16,6 +18,7 @@ import (
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/logos/capabilities"
+	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/modinfo"
 	"cmd/go/internal/modload"
 )
@@ -285,4 +288,120 @@ reflect_allowlist = ["example.com/a/**", "example.com/z/**"]
 		}
 		assertLinkPolicyTestAbsent(t, action)
 	})
+}
+
+func TestLogosSharedLinkOwnersCmdlineFiles(t *testing.T) {
+	mainPkg := linkPolicyTestPackage(t.TempDir(), "example.com/a")
+	cmdlinePkg := &load.Package{PackagePublic: load.PackagePublic{ImportPath: "command-line-arguments"}, Internal: load.PackageInternal{CmdlineFiles: true}}
+	owners := logosSharedLinkOwners([]*Action{
+		{Mode: "build", Package: cmdlinePkg},
+		{Mode: "build", Package: cmdlinePkg},
+		{Mode: "build", Package: mainPkg},
+	})
+	if want := []*load.Package{cmdlinePkg, mainPkg}; !slices.Equal(owners, want) {
+		t.Fatalf("logosSharedLinkOwners(build actions) = %v, want %v", owners, want)
+	}
+}
+
+func TestLogosCaptureLinkPolicyConfigError(t *testing.T) {
+	savedLogos := cfg.Logos
+	cfg.Logos = true
+	t.Cleanup(func() { cfg.Logos = savedLogos })
+	ld := modload.NewLoader()
+	actorErr := func(b *Builder, a *Action) error {
+		logosCaptureLinkPolicy(b, ld, a)
+		if a.Actor == nil {
+			t.Fatalf("logosCaptureLinkPolicy(%s) left Actor nil, want failing actor", a.Package.ImportPath)
+		}
+		return a.Actor.Act(b, context.Background(), a)
+	}
+	const badToml = "[capabilities\ntransitive_net = \"allow\"\n"
+
+	rootClaimed := writeLinkPolicyTestRoot(t, badToml)
+	if !settings.ModuleAt(rootClaimed).ClaimError() {
+		t.Fatal("first ClaimError on claimed root = false, want true")
+	}
+	claimedAction := linkPolicyTestAction(t, linkPolicyTestPackage(rootClaimed, "example.com/sibling"))
+	err := actorErr(&Builder{}, claimedAction)
+	cmdErr, ok := err.(*cmdError)
+	if !ok {
+		t.Fatalf("logosCaptureLinkPolicy(load-claimed sibling) = %T (%v), want *cmdError", err, err)
+	}
+	if cmdErr.Error() != "" || cmdErr.ImportPath() != "example.com/sibling" {
+		t.Fatalf("logosCaptureLinkPolicy(load-claimed sibling) = %q importpath %q, want empty message and %q", cmdErr.Error(), cmdErr.ImportPath(), "example.com/sibling")
+	}
+
+	claimedErr := logosSnapshotLinkPolicy(ld, linkPolicyTestAction(t, linkPolicyTestPackage(rootClaimed, "example.com/probe")))
+	if claimedErr == nil {
+		t.Fatal("logosSnapshotLinkPolicy(claimed root) = nil, want error")
+	}
+	claimingPkg := linkPolicyTestPackage(rootClaimed, "example.com/claiming")
+	claimingPkg.Error = &load.PackageError{Err: claimedErr}
+	claimingAction := linkPolicyTestAction(t, claimingPkg)
+	err = actorErr(&Builder{}, claimingAction)
+	if err != claimedErr {
+		t.Fatalf("logosCaptureLinkPolicy(claiming owner) = %v, want full error %v", err, claimedErr)
+	}
+
+	rootFresh := writeLinkPolicyTestRoot(t, badToml)
+	firstAction := linkPolicyTestAction(t, linkPolicyTestPackage(rootFresh, "example.com/first"))
+	err = actorErr(&Builder{}, firstAction)
+	if err == nil || !strings.Contains(err.Error(), "logos.toml") {
+		t.Fatalf("logosCaptureLinkPolicy(first claim) = %v, want error containing logos.toml", err)
+	}
+	secondAction := linkPolicyTestAction(t, linkPolicyTestPackage(rootFresh, "example.com/second"))
+	err = actorErr(&Builder{}, secondAction)
+	cmdErr, ok = err.(*cmdError)
+	if !ok {
+		t.Fatalf("logosCaptureLinkPolicy(second) = %T (%v), want *cmdError", err, err)
+	}
+	if cmdErr.Error() != "" || cmdErr.ImportPath() != "example.com/second" {
+		t.Fatalf("logosCaptureLinkPolicy(second) = %q importpath %q, want empty message and %q", cmdErr.Error(), cmdErr.ImportPath(), "example.com/second")
+	}
+
+	rootAllow := writeLinkPolicyTestRoot(t, badToml)
+	allowAction := linkPolicyTestAction(t, linkPolicyTestPackage(rootAllow, "example.com/allow"))
+	err = actorErr(&Builder{AllowErrors: true}, allowAction)
+	if err == nil || !strings.Contains(err.Error(), "logos.toml") {
+		t.Fatalf("logosCaptureLinkPolicy(AllowErrors) = %v, want error containing logos.toml", err)
+	}
+}
+
+func TestEmitLinkDiagnosticsDenied(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedStderr := os.Stderr
+	os.Stderr = w
+	defer func() {
+		os.Stderr = savedStderr
+		w.Close()
+		written, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Errorf("reading captured stderr: %v", err)
+			return
+		}
+		for _, severity := range []string{"warn", "deny", "forbid"} {
+			if got := strings.Count(string(written), `"severity":"`+severity+`"`); got != 1 {
+				t.Errorf("captured stderr contains %q %d times, want 1: %q", severity, got, written)
+			}
+		}
+	}()
+	sh := NewShell(t.TempDir(), nil)
+	record := func(severity string) []byte {
+		return []byte(`{"schema_version":"1.0","severity":"` + severity + `","rule_id":"capabilities::x","message":"m"}` + "\n")
+	}
+	if text, denied := sh.emitLinkDiagnostics(record("warn")); denied || len(text) != 0 {
+		t.Fatalf("emitLinkDiagnostics(warn) = %q, %v, want no plain text and denied=false", text, denied)
+	}
+	for _, severity := range []string{"deny", "forbid"} {
+		if text, denied := sh.emitLinkDiagnostics(record(severity)); !denied || len(text) != 0 {
+			t.Fatalf("emitLinkDiagnostics(%s) = %q, %v, want no plain text and denied=true", severity, text, denied)
+		}
+	}
+	if text, denied := sh.emitLinkDiagnostics([]byte("plain\n")); denied || string(text) != "plain\n" {
+		t.Fatalf("emitLinkDiagnostics(plain) = %q, %v, want %q and denied=false", text, denied, "plain\n")
+	}
 }
