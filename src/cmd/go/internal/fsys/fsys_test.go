@@ -20,6 +20,18 @@ import (
 	"testing"
 )
 
+func TestCmpWindowsVolumeCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows volume-name case requires Windows")
+	}
+	if cmp(`C:\work\a.txt`, `c:\work\a.txt`) != 0 {
+		t.Error("cmp treats a drive-letter case difference as a different path")
+	}
+	if cmp(`C:\work\a.txt`, `c:\work\b.txt`) >= 0 {
+		t.Error("cmp does not order names after an equal-volume prefix")
+	}
+}
+
 func resetForTesting() {
 	cwd = sync.OnceValue(cwdOnce)
 	overlay = nil

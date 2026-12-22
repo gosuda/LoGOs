@@ -717,6 +717,11 @@ func (f fakeDir) String() string {
 }
 
 func cmp(x, y string) int {
+	xv, yv := filepath.VolumeName(x), filepath.VolumeName(y)
+	if xv != yv && strings.EqualFold(xv, yv) {
+		x = strings.ToUpper(xv) + x[len(xv):]
+		y = strings.ToUpper(yv) + y[len(yv):]
+	}
 	for i := 0; i < len(x) && i < len(y); i++ {
 		xi := int(x[i])
 		yi := int(y[i])
