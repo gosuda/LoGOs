@@ -430,16 +430,16 @@ func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *
 			kind[j] = pieceAlone
 			continue
 		}
-		if fc.groupHasCall(piece.expr) || fc.groupHasRecv(piece.expr) || fc.groupHasGetter(piece.expr) {
-			kind[j] = pieceCall
-			continue
-		}
 		var param types2.Type
 		if i := j - argStart; i >= 0 {
 			param = sigParamType(sig, i, len(plan.args), plan.dots)
 		}
 		if fc.ifaceLitCopy(piece.expr, param) {
 			kind[j] = pieceAlone
+			continue
+		}
+		if fc.groupHasCall(piece.expr) || fc.groupHasRecv(piece.expr) || fc.groupHasGetter(piece.expr) {
+			kind[j] = pieceCall
 			continue
 		}
 	}

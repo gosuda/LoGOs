@@ -25,6 +25,10 @@ import "fmt"
 
 type Window interface{ P int }
 type box struct : Window { value int }
+type snap struct {
+	Reading int
+	Version int
+}
 
 func (b *box) P() int {
 	fmt.Println("get", b.value)
@@ -41,8 +45,18 @@ func bump() int {
 	return current.value
 }
 
+func readValue() int {
+	fmt.Println("get", current.value)
+	return current.value
+}
+
 func cleanup(before, after int) (int, error) {
 	fmt.Println("cleanup", before, after)
+	return 42, fmt.Errorf("closed")
+}
+
+func saveAny(v any, n int) (int, error) {
+	fmt.Println("cleanup", v, n)
 	return 42, fmt.Errorf("closed")
 }
 
@@ -64,12 +78,39 @@ func compound(w Window) (err error) {
 	return nil
 }
 
+func boxed(w Window) (err error) {
+	defer saveAny(snap{Reading: w.P, Version: current.value}, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func boxedCall() (err error) {
+	defer saveAny(snap{Reading: readValue(), Version: current.value}, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
+func boxedRecv() (err error) {
+	ch := make(chan int, 1)
+	ch <- 7
+	//logos:allow(correctness::unbounded_channel_op)
+	defer saveAny(snap{Reading: <-ch, Version: current.value}, bump())?
+	fmt.Println("body", current.value)
+	return nil
+}
+
 func main() {
 	fmt.Println("ordinary", ordinary(current))
 	current.value = 7
 	fmt.Println("checked", checked(current))
 	current.value = 7
 	fmt.Println("compound", compound(current))
+	current.value = 7
+	fmt.Println("boxed", boxed(current))
+	current.value = 7
+	fmt.Println("boxed-call", boxedCall())
+	current.value = 7
+	fmt.Println("boxed-recv", boxedRecv())
 }
 
 -- m/want.txt --
@@ -87,3 +128,17 @@ bump 8
 body 8
 cleanup 12 8
 compound closed
+get 7
+bump 8
+body 8
+cleanup {7 7} 8
+boxed closed
+get 7
+bump 8
+body 8
+cleanup {7 7} 8
+boxed-call closed
+bump 8
+body 8
+cleanup {7 7} 8
+boxed-recv closed
