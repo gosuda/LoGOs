@@ -992,7 +992,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	srcfiles = append(srcfiles, gofiles...)
 	srcfiles = append(srcfiles, sfiles...)
 	srcfiles = append(srcfiles, cfiles...)
-	b.cacheSrcFiles(a, srcfiles)
+	if err := b.cacheSrcFiles(a, srcfiles); err != nil && need&needCompiledGoFiles != 0 {
+		return err
+	}
 
 	// Sanity check only, since Package.load already checked as well.
 	if len(gofiles) == 0 {
@@ -1295,10 +1297,12 @@ func (b *Builder) loadCachedCgoHdr(a *Action) error {
 	return b.loadCachedObjdirFile(a, c, "_cgo_install.h")
 }
 
-func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
+func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) error {
 	generated := func(file string) bool { return strings.HasPrefix(file, a.Objdir) }
-	if slices.ContainsFunc(srcfiles, generated) && changedInput(a) != "" {
-		return
+	if slices.ContainsFunc(srcfiles, generated) {
+		if path := changedInput(a); path != "" {
+			return fmt.Errorf("input changed during build: %s", path)
+		}
 	}
 	c := cache.Default()
 	var buf bytes.Buffer
@@ -1314,10 +1318,13 @@ func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
 		buf.WriteString(name)
 		buf.WriteString("\n")
 		if err := b.cacheObjdirFile(a, c, name); err != nil {
-			return
+			return fmt.Errorf("caching %s: %w", name, err)
 		}
 	}
-	cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes())
+	if err := cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes()); err != nil {
+		return fmt.Errorf("writing srcfiles list: %w", err)
+	}
+	return nil
 }
 
 func (b *Builder) loadCachedVet(a *Action, vetDeps []*Action) error {
