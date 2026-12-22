@@ -89,7 +89,9 @@ class LogFiles:
     def claim(self, value: object, digest: object) -> Path:
         path = Path(string(value)).resolve(strict=True)
         require(path.is_relative_to(self.root), "log escapes the evidence directory")
-        require(path.is_file() and file_hash(path) == sha256(digest), "log hash differs")
+        require(
+            path.is_file() and file_hash(path) == sha256(digest), "log hash differs"
+        )
         info = path.stat()
         identity = (info.st_dev, info.st_ino)
         require(

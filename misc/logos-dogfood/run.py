@@ -781,7 +781,9 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         raise ValueError("duplicate manifest id or unknown --only id")
     if args.only:
         cases = tuple(case for case in cases if case.id in args.only)
-    modes: tuple[str, ...] = tuple(dict.fromkeys(args.mode or ("basic", "standard", "strict")))
+    modes: tuple[str, ...] = tuple(
+        dict.fromkeys(args.mode or ("basic", "standard", "strict"))
+    )
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     report_path = out / "report.json"

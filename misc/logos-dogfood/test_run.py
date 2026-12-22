@@ -75,8 +75,12 @@ class EvidenceTests(unittest.TestCase):
             "message": "example finding",
             "file": "sample.go",
             "span": {
-                "start_line": 1, "start_col": 1, "end_line": 1, "end_col": 2,
-                "byte_offset": 0, "byte_len": 1,
+                "start_line": 1,
+                "start_col": 1,
+                "end_line": 1,
+                "end_col": 2,
+                "byte_offset": 0,
+                "byte_len": 1,
             },
             "provenance": {"origin_expr": "", "origin_line": 0, "inferred_type": ""},
             "autofix_candidates": [
@@ -130,7 +134,9 @@ class EvidenceTests(unittest.TestCase):
                         else:
                             fields[key] = change
                         run = self.run_record(0, stderr=json.dumps(record))
-                        self.assertEqual(assess_lint(run, "logos-lint").status, "invalid-report")
+                        self.assertEqual(
+                            assess_lint(run, "logos-lint").status, "invalid-report"
+                        )
                     fields[key] = value
 
     def test_nonzero_empty_lint_is_failure(self) -> None:
@@ -153,7 +159,9 @@ class EvidenceTests(unittest.TestCase):
         )
 
     def test_failed_load_cannot_mask_malformed_lint(self) -> None:
-        error = (Path(__file__).parent / "testdata" / "compiler-error.jsonl").read_text()
+        error = (
+            Path(__file__).parent / "testdata" / "compiler-error.jsonl"
+        ).read_text()
         warning = self.diagnostic(severity="warn")
         warning["span"] = {}
         run = self.run_record(1, stderr=error.rstrip() + "\n" + json.dumps(warning))
@@ -858,8 +866,15 @@ class ReplayCacheTests(unittest.TestCase):
             with self.subTest(duplicate=duplicate):
                 out = self.root / ("duplicate" if duplicate else "distinct")
                 result = self.replay(
-                    out, "--gglint", str(self.go), "--stage", "gglint",
-                    "--mode", "basic", "--mode", "strict",
+                    out,
+                    "--gglint",
+                    str(self.go),
+                    "--stage",
+                    "gglint",
+                    "--mode",
+                    "basic",
+                    "--mode",
+                    "strict",
                     *(("--mode", "basic") if duplicate else ()),
                 )
                 if duplicate and result.returncode:
@@ -917,7 +932,13 @@ class ReplayCacheTests(unittest.TestCase):
                 (self.root / "repeat.jsonl").write_text(second)
                 out = self.root / phase
                 job = self.replay(
-                    out, "--only", "alpha", "--stage", "logos-lint", "--logos", str(self.go)
+                    out,
+                    "--only",
+                    "alpha",
+                    "--stage",
+                    "logos-lint",
+                    "--logos",
+                    str(self.go),
                 )
                 report = json.loads((out / "report.json").read_text())
                 stage = report["cases"][0]["stages"][-1]
@@ -926,7 +947,9 @@ class ReplayCacheTests(unittest.TestCase):
                 self.assertEqual(stage["assessment"]["status"], expected)
                 if phase != "primary":
                     self.assertEqual(stage["repeat_assessment"]["status"], expected)
-                self.assertEqual(job.returncode, 0 if phase == "valid" else 1, job.stderr)
+                self.assertEqual(
+                    job.returncode, 0 if phase == "valid" else 1, job.stderr
+                )
                 self.assertEqual(report["counts"], {"pass": 1, expected: 1})
 
     def test_implicit_cache_reused_within_run_then_released(self) -> None:

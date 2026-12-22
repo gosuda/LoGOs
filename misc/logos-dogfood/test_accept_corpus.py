@@ -255,7 +255,11 @@ class IndependentLogTests(unittest.TestCase):
             ("stages", native["run"], oracle["run"], "stdout"),
             ("cases", native["run"], control["run"], "stdout"),
         ):
-            with self.subTest(alias=alias), patch.dict(obj(target)), ExitStack() as restore:
+            with (
+                self.subTest(alias=alias),
+                patch.dict(obj(target)),
+                ExitStack() as restore,
+            ):
                 source_stream = "stdout" if alias == "streams" else stream
                 original = Path(str(obj(source)[source_stream]))
                 command = obj(target)
@@ -281,7 +285,15 @@ class IndependentLogTests(unittest.TestCase):
             tools = root / "tools"
             tools.mkdir()
             version = asdict(run_record(tools, "oracle", "go version\n", "", 0))
-            identity = asdict(run_record(tools, "oracle-identity", '{"GOROOT":"/go","GOTOOLDIR":"/go/pkg/tool"}\n', "", 0))
+            identity = asdict(
+                run_record(
+                    tools,
+                    "oracle-identity",
+                    '{"GOROOT":"/go","GOTOOLDIR":"/go/pkg/tool"}\n',
+                    "",
+                    0,
+                )
+            )
             host = asdict(run_record(tools, "go-env", '{"GOOS":"linux"}\n', "", 0))
             report["versions"] = {
                 "oracle": {
@@ -292,7 +304,11 @@ class IndependentLogTests(unittest.TestCase):
             }
             report["go_environment"] = {"run": host, "text": '{"GOOS":"linux"}\n'}
             stage = obj(cell(report, "fixture-semantics", "oracle")["run"])
-            for label, probe in (("version", version), ("toolchain", identity), ("go_environment", host)):
+            for label, probe in (
+                ("version", version),
+                ("toolchain", identity),
+                ("go_environment", host),
+            ):
                 for stream in ("stdout", "stderr"):
                     with self.subTest(probe=label, stream=stream):
                         path = Path(str(probe[stream]))
@@ -315,15 +331,25 @@ class IndependentLogTests(unittest.TestCase):
             report = complete_report(root)
             positive, control = manifest_cases()
             source = root / "reviewed.toml"
-            source.write_text('[capabilities]\ntransitive_net_allowlist = ["net/http"]\n')
+            source.write_text(
+                '[capabilities]\ntransitive_net_allowlist = ["net/http"]\n'
+            )
             saved = root / "inputs" / control.id / "logos.toml"
             saved.parent.mkdir(parents=True)
             saved.write_bytes(source.read_bytes())
             digest = file_hash(source)
-            control = replace(control, logos_policy=source.name, logos_policy_sha256=digest)
+            control = replace(
+                control, logos_policy=source.name, logos_policy_sha256=digest
+            )
             row = objects(report["cases"])[1]
-            obj(row["case"]).update(logos_policy=source.name, logos_policy_sha256=digest)
-            policy = {"source_path": str(source), "saved_path": str(saved), "sha256": digest}
+            obj(row["case"]).update(
+                logos_policy=source.name, logos_policy_sha256=digest
+            )
+            policy = {
+                "source_path": str(source),
+                "saved_path": str(saved),
+                "sha256": digest,
+            }
             row["logos_policy"] = policy
             for stage in ("logos", "logos-lint"):
                 cell(report, control.id, stage)["inputs"] = {
