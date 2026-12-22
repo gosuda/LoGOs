@@ -109,20 +109,21 @@ type Action struct {
 	Objdir           string         // directory for intermediate objects
 	Target           string         // goal of the action: the created package or executable
 	built            string         // the actual created package or executable
-	cachedExecutable string         // the cached executable, if CacheExecutable was set
+	cachedExecutable string         // set only after a successful executable cache write, empty when the write was skipped or failed.
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
 
-	IgnoreFail      bool // whether to run f even if dependencies fail
-	buggyInstall    bool // is this a buggy install (see -linkshared)?
-	CacheExecutable bool // Whether to cache executables produced by link steps
-	VetxOnly        bool // Mode=="vet": only being called to supply info about dependencies
-	needVet         bool // Mode=="build": need to fill in vet config
-	needBuild       bool // Mode=="build": need to do actual build (can be false if needVet is true)
-	needFix         bool // Mode=="vet": need secondary target, a .zip file containing fixes
-	noSynthOwners   bool
+	IgnoreFail              bool // whether to run f even if dependencies fail
+	buggyInstall            bool // is this a buggy install (see -linkshared)?
+	CacheExecutable         bool // Whether to cache executables produced by link steps
+	CacheExecutableOptional bool // Whether caching the executable is optional: go run requests optional admission via DiskCache.PutExecutableOptional, and a skipped or failed optional write leaves cachedExecutable empty so the work file runs
+	VetxOnly                bool // Mode=="vet": only being called to supply info about dependencies
+	needVet                 bool // Mode=="build": need to fill in vet config
+	needBuild               bool // Mode=="build": need to do actual build (can be false if needVet is true)
+	needFix                 bool // Mode=="vet": need secondary target, a .zip file containing fixes
+	noSynthOwners           bool
 
 	vetCfg     *vetConfig // vet config
 	FixArchive string     // the created .zip file containing fixes (if needFix)
@@ -152,8 +153,10 @@ func (a *Action) BuildID() string { return a.buildID }
 // from Target when the result was cached.
 func (a *Action) BuiltTarget() string { return a.built }
 
-// CachedExecutable returns the cached executable, if CacheExecutable
-// was set and the executable could be cached, and "" otherwise.
+// CachedExecutable returns a path only after a successful write, and
+// "" when caching was not requested, an optional write was skipped
+// or failed, or a mandatory write failed, so callers fall back to
+// BuiltTarget.
 func (a *Action) CachedExecutable() string { return a.cachedExecutable }
 
 // An actionQueue is a priority queue of actions.

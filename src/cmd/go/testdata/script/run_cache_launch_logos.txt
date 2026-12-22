@@ -1,0 +1,200 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOTMPDIR=$WORK/'run work'
+env GOBIN=$WORK/bin
+mkdir $GOTMPDIR
+go build -o ./wrapper$GOEXE wrapper.go
+
+# A wrapper must be able to launch the named executable, whether or not
+# the link was reused. The empty argument must not disappear on either hop.
+cp revA probe/revision.go
+go run -exec=./wrapper$GOEXE ./probe 'two words' '' tail
+stdout '^wrapped probe'${GOEXE}'$'
+stdout '^A \["two words" "" "tail"\]$'
+go run ./probe again
+stdout '^A \["again"\]$'
+! go run ./probe fail
+stdout '^A \["fail"\]$'
+stderr '^exit status:? 7$'
+
+# Neither a different revision nor a later run may replace explicit outputs.
+go install ./probe
+go build -o ./saved$GOEXE ./probe
+cp revB probe/revision.go
+go run ./probe left &
+go run ./probe right &
+wait
+stdout -count=1 '^B \["left"\]$'
+stdout -count=1 '^B \["right"\]$'
+go tool probe tool
+stdout '^B \["tool"\]$'
+exec $GOBIN/probe$GOEXE installed
+stdout '^A \["installed"\]$'
+exec ./saved$GOEXE explicit
+stdout '^A \["explicit"\]$'
+cp revA probe/revision.go
+go run -exec=./wrapper$GOEXE ./probe restored
+stdout '^wrapped probe'${GOEXE}'$'
+stdout '^A \["restored"\]$'
+
+# Named LoGOs sources take their executable name from the first file.
+cp probe/main.go native/signal.lgo
+cp revB native/revision.lgo
+cd native
+logos run signal.lgo revision.lgo first
+stdout '^B \["first"\]$'
+logos run -exec=../wrapper$GOEXE signal.lgo revision.lgo 'two words' '' tail
+stdout '^wrapped signal'${GOEXE}'$'
+stdout '^B \["two words" "" "tail"\]$'
+! logos run signal.lgo revision.lgo fail
+stdout '^B \["fail"\]$'
+stderr '^exit status:? 7$'
+
+# Both successful and failed runs must have released their work directories.
+find $GOTMPDIR -name 'go-build*' -o -name 'logos-build*'
+! stdout .
+# Bytes stored in the cache: first and second launch, trial on and off.
+cd ..
+go build -o ./genpad$GOEXE genpad.go
+go build -o ./exebytes$GOEXE exebytes.go
+exec ./genpad$GOEXE probe/pad.go 5242880
+exec ./genpad$GOEXE native/pad.lgo 5242880
+mkdir $WORK/coff $WORK/con $WORK/clogon
+env GOCACHE=$WORK/coff
+env GOLOGOS_RUN_CACHE_TRIAL_BYTES=
+go run ./probe off
+stdout '^A \["off"\]$'
+exec ./exebytes$GOEXE $WORK/coff
+stdout '^[1-9][0-9]*$'
+env GOCACHE=$WORK/con
+env GOLOGOS_RUN_CACHE_TRIAL_BYTES=1073741824
+go run ./probe first
+stdout '^A \["first"\]$'
+exec ./exebytes$GOEXE $WORK/con
+stdout '^0$'
+go run ./probe second
+stdout '^A \["second"\]$'
+exec ./exebytes$GOEXE $WORK/con
+stdout '^[1-9][0-9]*$'
+env GOCACHE=$WORK/clogon
+cd native
+logos run signal.lgo revision.lgo pad.lgo first
+stdout '^B \["first"\]$'
+exec ../exebytes$GOEXE $WORK/clogon
+stdout '^0$'
+logos run signal.lgo revision.lgo pad.lgo second
+stdout '^B \["second"\]$'
+exec ../exebytes$GOEXE $WORK/clogon
+stdout '^[1-9][0-9]*$'
+cd ..
+find $GOTMPDIR -name 'go-build*' -o -name 'logos-build*'
+! stdout .
+
+-- go.mod --
+module example.com/launch
+
+go 1.27
+
+tool example.com/launch/probe
+-- native/go.mod --
+module example.com/native
+
+go 1.27
+-- revA --
+package main
+
+const revision = "A"
+-- revB --
+package main
+
+const revision = "B"
+-- probe/main.go --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	fmt.Printf("%s %q\n", revision, os.Args[1:])
+	if len(os.Args) == 2 && os.Args[1] == "fail" {
+		os.Exit(7)
+	}
+}
+-- wrapper.go --
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"time"
+)
+
+func main() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	path := os.Args[1]
+	cmd := exec.CommandContext(ctx, path, os.Args[2:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		panic(err)
+	}
+	// The wrapper is still running, so its executable argument must still exist.
+	if _, err := os.Stat(path); err != nil {
+		panic(err)
+	}
+	fmt.Println("wrapped", filepath.Base(path))
+}
+-- genpad.go --
+package main
+
+import (
+	"os"
+	"strconv"
+	"strings"
+)
+
+func main() {
+	n, err := strconv.Atoi(os.Args[2])
+	if err != nil {
+		panic(err)
+	}
+	var b strings.Builder
+	b.WriteString("package main\n\nimport \"os\"\n\nconst pad = \"")
+	b.WriteString(strings.Repeat("x", n))
+	b.WriteString("\"\n\nfunc init() {\n\tif len(os.Args) > 100 {\n\t\tos.Stdout.WriteString(pad)\n\t}\n}\n")
+	if err := os.WriteFile(os.Args[1], []byte(b.String()), 0o644); err != nil {
+		panic(err)
+	}
+}
+-- exebytes.go --
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func main() {
+	var total int64
+	filepath.WalkDir(os.Args[1], func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		parent := filepath.Base(filepath.Dir(path))
+		if len(parent) == 66 && strings.HasSuffix(parent, "-d") {
+			if info, err := d.Info(); err == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	fmt.Println(total)
+}
