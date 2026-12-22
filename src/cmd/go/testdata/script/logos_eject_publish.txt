@@ -133,6 +133,21 @@ env GOROOT=$UPROOT1272
 exec $GOROOT/bin/go$GOEXE version
 stdout '^go version go1\.27\.2 '
 exec $GOROOT/bin/go$GOEXE build ./...
+env GOROOT=$FORKROOT
+cd $WORK/gopath/src/wild
+! exists out
+logos eject -o out
+exists out/embed.go
+exists out/value.go
+cmp out/data.txt data.txt
+cmp out/assets/note.txt assets/note.txt
+exec $REALFMT -l out
+! stdout .
+mkdir emptycwd
+cd emptycwd
+! logos eject -o .
+stderr 'destination is the working directory'
+cd ..
 
 -- source --
 data
@@ -290,3 +305,30 @@ func main() {
 		log.Fatal(err)
 	}
 }
+-- wild/go.mod --
+module example.com/wild
+
+go 1.27
+-- wild/embed.lgo --
+package wild
+
+import (
+	"embed"
+	"io/fs"
+)
+
+//go:embed *
+var Files embed.FS
+
+func Has(name string) bool {
+	_, err := fs.Stat(Files, name)
+	return err == nil
+}
+-- wild/value.lgo --
+package wild
+
+const Value = 42
+-- wild/data.txt --
+payload
+-- wild/assets/note.txt --
+note

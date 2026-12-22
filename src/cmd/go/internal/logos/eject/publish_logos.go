@@ -7,6 +7,7 @@ package eject
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"cmd/go/internal/base"
@@ -52,10 +53,7 @@ func ejectPlacementFor(out string, original os.FileInfo) ejectPlacement {
 	}
 	place := ejectPlacement{abs: abs, target: abs}
 	if original != nil {
-		place.target, err = filepath.EvalSymlinks(abs)
-		if err != nil {
-			base.Fatalf("logos eject: %s: %v", out, err)
-		}
+		place.target = resolveEjectPath(abs)
 	}
 	// Stage missing ancestors too: one rename publishes the first absent
 	// component, and no new parent is visible during the source walk.
@@ -80,6 +78,45 @@ func ejectPlacementFor(out string, original os.FileInfo) ejectPlacement {
 	place.install = filepath.Join(place.parentDir, filepath.Base(place.install))
 	place.target = place.install + place.suffix
 	return place
+}
+
+func resolveEjectPath(path string) string {
+	for range 40 {
+		if resolved, err := filepath.EvalSymlinks(path); err == nil {
+			path = resolved
+		}
+		volume := filepath.VolumeName(path)
+		parts := strings.Split(path[len(volume):], string(filepath.Separator))
+		cur := volume + string(filepath.Separator)
+		changed := false
+		for i, part := range parts {
+			if part == "" {
+				continue
+			}
+			cur = filepath.Join(cur, part)
+			fi, err := os.Lstat(cur)
+			if err != nil {
+				break
+			}
+			if runtime.GOOS != "windows" || fi.Mode()&os.ModeIrregular == 0 {
+				continue
+			}
+			target, err := os.Readlink(cur)
+			if err != nil {
+				break
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			path = filepath.Join(target, filepath.Join(parts[i+1:]...))
+			changed = true
+			break
+		}
+		if !changed {
+			return path
+		}
+	}
+	return path
 }
 
 // beginPublication opens the private tree the running export assembles

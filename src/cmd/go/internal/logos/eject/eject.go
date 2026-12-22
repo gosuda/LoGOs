@@ -165,7 +165,7 @@ type ejectPlan struct {
 	testBuilt   map[*load.Package]bool
 	testRoots   []*load.Package
 	provenance  map[string][]*load.Package
-	// privateRoot is Dir(staging); module copies skip it when inside a copied module.
+	// privateRoot is the publication tree root; module copies skip it when inside a copied module.
 	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
 	// logos/slog) that the shared support module must materialize beyond
@@ -214,34 +214,15 @@ func ejectToDir(ctx context.Context, out string) {
 	} else {
 		checkEjectOut(out)
 		staging = mkdirEjectStaging(out, originalOut)
-		// base.Fatalf skips defers, so remove the private root at exit too. The private tree holds staging plus all variant scratch.
-		privateRoot := filepath.Dir(staging)
-		owner, err := os.Lstat(privateRoot)
-		if err != nil {
-			base.Fatalf("logos eject: %v", err)
-		}
-		cleanup := sync.OnceFunc(func() {
-			fi, err := os.Lstat(privateRoot)
-			if err != nil {
-				if os.IsNotExist(err) {
-					return
-				}
-				base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
-				return
-			}
-			if !os.SameFile(fi, owner) {
-				base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
-				return
-			}
-			if err := os.RemoveAll(privateRoot); err != nil {
-				base.Errorf("logos eject: %v", err)
-			}
-		})
-		base.AtExit(cleanup)
-		defer cleanup()
+		defer watchEjectPrivate(out, filepath.Dir(staging))()
 	}
 	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
+	scratch := []string{filepath.Dir(staging)}
+	if env := os.Getenv("LOGOSEJECT_SCRATCH"); env != "" {
+		scratch = append(scratch, filepath.SplitList(env)...)
+	}
+	load.ArmLogosEjectScratch(scratch...)
 	// Eject builds test variants for every reachable package (see
 	// collectTestBuilds), including the tests of regular dependencies,
 	// so the module loader must resolve test dependencies of those
@@ -415,11 +396,12 @@ func checkEjectOut(out string) os.FileInfo {
 		}
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		st, err = os.Stat(out)
+	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		target, err := os.Stat(out)
 		if err != nil {
 			base.Fatalf("logos eject: %s: %v", out, err)
 		}
+		st = target
 	}
 	if !st.IsDir() {
 		base.Fatalf("logos eject: %s: not a directory", out)
@@ -431,10 +413,23 @@ func checkEjectOut(out string) os.FileInfo {
 	if len(entries) > 0 {
 		base.Fatalf("logos eject: %s: directory is not empty", out)
 	}
+	if cwd, err := os.Getwd(); err == nil {
+		if cst, err := os.Stat(cwd); err == nil && os.SameFile(st, cst) {
+			base.Fatalf("logos eject: %s: destination is the working directory; run eject from its parent directory", out)
+		}
+	}
+	if abs, err := filepath.Abs(out); err == nil {
+		target := abs
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			target = resolved
+		}
+		if isEjectMountPoint(target) {
+			base.Fatalf("logos eject: %s: destination is a mount point; eject to an absent subdirectory of it instead", out)
+		}
+	}
 	return st
 }
 
-// mkdirEjectStaging creates the private tree on the destination's volume, beside the destination's first missing component, and returns its staging subdirectory. Staging, variant scratch and the tree being assembled all live under it, so removing Dir(staging) removes all of it, and publishing out of it is one rename. Copies exclude the private root when it sits inside a copied module (see ejectSkipDirs).
 func mkdirEjectStaging(out string, originalOut os.FileInfo) string {
 	parent := ejectPlacementFor(out, originalOut).parentDir
 	private, err := os.MkdirTemp(parent, ".logoseject")
@@ -447,6 +442,40 @@ func mkdirEjectStaging(out string, originalOut os.FileInfo) string {
 		base.Fatalf("logos eject: %v", err)
 	}
 	return staging
+}
+
+func watchEjectPrivate(out, root string) func() {
+	owner, err := os.Lstat(root)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	cleanup := sync.OnceFunc(func() {
+		fi, err := os.Lstat(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return
+			}
+			base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
+			return
+		}
+		if !os.SameFile(fi, owner) {
+			base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
+			return
+		}
+		if err := os.RemoveAll(root); err != nil {
+			base.Errorf("logos eject: %v", err)
+		}
+	})
+	base.AtExit(cleanup)
+	return cleanup
+}
+
+func ejectScratchEnv(staging string) string {
+	roots := []string{filepath.Dir(staging)}
+	if env := os.Getenv("LOGOSEJECT_SCRATCH"); env != "" {
+		roots = append(roots, filepath.SplitList(env)...)
+	}
+	return strings.Join(roots, string(filepath.ListSeparator))
 }
 
 // arrangeEjectPlan groups the packages reachable from the main module
@@ -2103,12 +2132,12 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 		cmd.Stderr = os.Stderr
 		kept := make([]string, 0, len(os.Environ()))
 		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "GOOS=") || strings.HasPrefix(kv, "GOARCH=") || strings.HasPrefix(kv, "LOGOSEJECT_IN_VARIANT=") || strings.HasPrefix(kv, "LOGOSEJECT_TAGS=") || strings.HasPrefix(kv, "LOGOSEJECT_PACKAGES=") || strings.HasPrefix(kv, "LOGOSEJECT_STATE=") || strings.HasPrefix(kv, "GOEXPERIMENT=") || strings.HasPrefix(kv, "CGO_ENABLED=") || vc.archName != "" && strings.HasPrefix(kv, vc.archName+"=") {
+			if strings.HasPrefix(kv, "GOOS=") || strings.HasPrefix(kv, "GOARCH=") || strings.HasPrefix(kv, "LOGOSEJECT_IN_VARIANT=") || strings.HasPrefix(kv, "LOGOSEJECT_TAGS=") || strings.HasPrefix(kv, "LOGOSEJECT_PACKAGES=") || strings.HasPrefix(kv, "LOGOSEJECT_STATE=") || strings.HasPrefix(kv, "LOGOSEJECT_SCRATCH=") || strings.HasPrefix(kv, "GOEXPERIMENT=") || strings.HasPrefix(kv, "CGO_ENABLED=") || vc.archName != "" && strings.HasPrefix(kv, vc.archName+"=") {
 				continue
 			}
 			kept = append(kept, kv)
 		}
-		env := append(cfg.SelfEnv(kept), "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1")
+		env := append(cfg.SelfEnv(kept), "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1", "LOGOSEJECT_SCRATCH="+ejectScratchEnv(staging))
 		env = append(env, "LOGOSEJECT_PACKAGES="+strings.Join(vc.packages, "\n"))
 		env = append(env, "GOOS="+vc.goos)
 		env = append(env, "GOARCH="+vc.goarch)
