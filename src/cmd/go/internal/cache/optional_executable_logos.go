@@ -120,7 +120,7 @@ func (c *DiskCache) PutExecutableOptional(id ActionID, name string, file io.Read
 		holding = true
 	}
 
-	settle, admitted := c.reserveOptionalExecutable(id, size)
+	settle, admitted := c.reserveOptionalExecutable(id, size, &out)
 	if !admitted {
 		c.recordExecutableSighting(id, size)
 		return OutputID{}, 0, ErrSkipped

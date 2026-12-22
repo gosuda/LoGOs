@@ -413,7 +413,7 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 		b.rememberKeyLocked(m.key)
 	}
 	missing := m.payload
-	if m.tag != unknownOutputTag {
+	if m.tag != unknownOutputTag && m.kind != optionalCopyExecutable {
 		if missing = max(0, m.payload-present); missing == 0 {
 			m.payload = 0
 		}
@@ -500,8 +500,8 @@ func (c *DiskCache) reserveOptionalWrite(key ActionID, size int64) (func(bool, i
 	return c.reserveOptional(key, size, optionalCopyArchive, nil)
 }
 
-func (c *DiskCache) reserveOptionalExecutable(key ActionID, size int64) (func(bool, int64), bool) {
-	return c.reserveOptional(key, size, optionalCopyExecutable, nil)
+func (c *DiskCache) reserveOptionalExecutable(key ActionID, size int64, out *OutputID) (func(bool, int64), bool) {
+	return c.reserveOptional(key, size, optionalCopyExecutable, out)
 }
 
 type optionalSighting struct {

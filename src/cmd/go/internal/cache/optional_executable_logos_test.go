@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"testing"
 )
@@ -96,7 +97,7 @@ func TestPutExecutableOptionalStoresExecutable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o100 == 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("stored executable mode = %v, want owner execute bit", info.Mode())
 	}
 	if got, _, err := GetBytes(c, id); err != nil || !bytes.Equal(got, payload) {
@@ -413,7 +414,7 @@ func TestPutExecutableOptionalBudgetTrialSharedBudget(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm()&0o100 == 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("stored executable mode = %v, want owner execute bit", info.Mode())
 	}
 

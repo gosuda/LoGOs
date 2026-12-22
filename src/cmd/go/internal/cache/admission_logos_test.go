@@ -200,15 +200,36 @@ func TestReserveOptionalHistoryBound(t *testing.T) {
 	mustReserveWrite(t, c, z, 100)(false, 0)
 }
 
+func TestReserveOptionalExecutableSeparatesOutputs(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 1600, 64)
+	key := admissionKey(41)
+	out1 := OutputID(dummyID(9101))
+	out2 := OutputID(dummyID(9102))
+	if release, admitted := c.reserveOptionalExecutable(key, 700, &out1); admitted {
+		release(false, 0)
+		t.Fatal("first-seen executable admitted")
+	}
+	release1, admitted1 := c.reserveOptionalExecutable(key, 700, &out1)
+	if !admitted1 {
+		t.Fatal("second sighting of the first output rejected")
+	}
+	defer release1(false, 0)
+	if release2, admitted2 := c.reserveOptionalExecutable(key, 700, &out2); admitted2 {
+		release2(false, 0)
+		t.Fatal("a distinct concurrent output shared the first output's reservation")
+	}
+}
+
 func TestReserveOptionalExecutableSharesTotal(t *testing.T) {
 	dir := t.TempDir()
 	c := openTrialCache(t, dir, 2000, 64)
 	execKey := admissionKey(31)
-	if release, admitted := c.reserveOptionalExecutable(execKey, 700); admitted {
+	if release, admitted := c.reserveOptionalExecutable(execKey, 700, nil); admitted {
 		release(false, 0)
 		t.Fatal("first-seen executable admitted")
 	}
-	release, admitted := c.reserveOptionalExecutable(execKey, 700)
+	release, admitted := c.reserveOptionalExecutable(execKey, 700, nil)
 	if !admitted {
 		t.Fatal("second-sight executable rejected")
 	}
@@ -1121,7 +1142,7 @@ func TestRecordOptionalSightingBoundedHistory(t *testing.T) {
 	if matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%x-*", keys[0]))); err != nil || len(matches) != 0 {
 		t.Fatalf("oldest sighting files = %v, err = %v, want none", matches, err)
 	}
-	release, admitted := c.reserveOptionalExecutable(keys[2], 100000)
+	release, admitted := c.reserveOptionalExecutable(keys[2], 100000, nil)
 	if !admitted {
 		t.Fatal("newest sighting did not admit reserve")
 	}
