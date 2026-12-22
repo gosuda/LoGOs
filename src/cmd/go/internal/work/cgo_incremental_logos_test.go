@@ -22,6 +22,11 @@ func TestCgoDependencyNames(t *testing.T) {
 	if !ok || !slices.Equal(got, want) {
 		t.Fatalf("got %q, %v; want %q", got, ok, want)
 	}
+	wrappedGot, wrappedOK := cgoDependencyNames("cgo: \\\n /long/path/to/cgo-gcc-input-123.c \\\n nested/type.inc\n")
+	wrappedWant := []string{"/long/path/to/cgo-gcc-input-123.c", "nested/type.inc"}
+	if !wrappedOK || !slices.Equal(wrappedGot, wrappedWant) {
+		t.Fatalf("wrapped: got %q, %v; want %q", wrappedGot, wrappedOK, wrappedWant)
+	}
 	for _, rule := range []string{"", "cgo:", "a.o: a.c", "cgo: a.c\nother: dep", "cgo: a.c $(INPUT)", "cgo: a.c foo\\", "cgo: a.c foo#bar", "cgo: x\x00y"} {
 		if deps, ok := cgoDependencyNames(rule); ok {
 			t.Errorf("accepted ambiguous rule %q as %q", rule, deps)
@@ -88,6 +93,51 @@ func TestCgoCacheInputValidation(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || string(got) != "other" {
 		t.Fatalf("input overwritten: %q, %v", got, err)
+	}
+}
+
+func TestCgoInputHashExternalUntracked(t *testing.T) {
+	pkgDir := t.TempDir()
+	extDir := t.TempDir()
+	p := new(load.Package)
+	p.Dir = pkgDir
+	a := &Action{Package: p, Objdir: t.TempDir() + string(filepath.Separator)}
+	disk, err := cache.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	c := &cgoCache{disk: disk, build: a, inputs: make(map[string][cache.HashSize]byte)}
+	cases := map[string]string{
+		"incbin.h":      ".incbin \"blob.bin\"\n",
+		"embed.h":       "#embed \"blob.bin\"\n",
+		"date.h":        "static const char *date = __DATE__;\n",
+		"has_include.h": "#if __has_include(\"optional.h\")\n#endif\n",
+	}
+	for name, content := range cases {
+		path := filepath.Join(extDir, name)
+		if err := os.WriteFile(path, []byte(content), 0666); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := cgoInputHash(path); ok {
+			t.Errorf("%s: cgoInputHash accepted untracked external header", name)
+		}
+		if e := c.entry(a, cache.NewHash(t.Name()+"/"+name), map[string]bool{path: true}); e != nil {
+			t.Errorf("%s: entry accepted untracked external header", name)
+		}
+	}
+	benign := filepath.Join(extDir, "benign.h")
+	if err := os.WriteFile(benign, []byte("#define BENIGN 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cgoInputHash(benign); !ok {
+		t.Errorf("benign external header %s rejected by cgoInputHash", benign)
+	}
+	if !cgoSystemInclude("/usr/lib/gcc/x86_64-linux-gnu/16/include/stddef.h") {
+		t.Error("gcc system header not recognized as system include")
+	}
+	if cgoSystemInclude(benign) {
+		t.Errorf("external benign header %s recognized as system include", benign)
 	}
 }
 

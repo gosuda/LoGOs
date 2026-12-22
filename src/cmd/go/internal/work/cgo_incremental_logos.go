@@ -167,7 +167,7 @@ func (c *cgoCache) packageID(paths []string, observed map[string][cache.HashSize
 			if err != nil || !info.Mode().IsRegular() {
 				return cache.ActionID{}, false
 			}
-			sum, ok = cgoInputHash(path, c.build.Package.Dir, c.build.Objdir)
+			sum, ok = cgoInputHash(path)
 			if !ok {
 				return cache.ActionID{}, false
 			}
@@ -229,7 +229,7 @@ func (c *cgoCache) entry(a *Action, h *cache.Hash, paths map[string]bool) *cgoEn
 		if err != nil || !info.Mode().IsRegular() {
 			return c.untracked()
 		}
-		sum, ok := cgoInputHash(path, a.Package.Dir, a.Objdir)
+		sum, ok := cgoInputHash(path)
 		if !ok {
 			return c.untracked()
 		}
@@ -251,21 +251,32 @@ func (c *cgoCache) entry(a *Action, h *cache.Hash, paths map[string]bool) *cgoEn
 	return e
 }
 
-func cgoInputHash(path, dir, objdir string) ([cache.HashSize]byte, bool) {
-	if !strings.HasPrefix(path, dir+string(filepath.Separator)) && !strings.HasPrefix(path, objdir) {
-		sum, err := cache.ReadFileHash(path)
-		return sum, err == nil
-	}
+func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return [cache.HashSize]byte{}, false
 	}
-	for _, untracked := range []string{".incbin", "__has_include", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed"} {
+	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed"} {
 		if bytes.Contains(src, []byte(untracked)) {
 			return [cache.HashSize]byte{}, false
 		}
 	}
+	if bytes.Contains(src, []byte("__has_include")) && !cgoSystemInclude(path) {
+		return [cache.HashSize]byte{}, false
+	}
 	return sha256.Sum256(src), true
+}
+
+func cgoSystemInclude(path string) bool {
+	if strings.HasPrefix(path, "/usr/include/") || strings.HasPrefix(path, "/usr/local/include/") {
+		return true
+	}
+	for _, segment := range []string{"/lib/gcc/", "/lib/clang/", "/include-fixed/", "/SDKs/"} {
+		if strings.Contains(path, segment) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *cgoCache) untracked() *cgoEntry {
@@ -446,7 +457,7 @@ func cgoDependencyNames(rule string) ([]string, bool) {
 	if !ok {
 		return nil, false
 	}
-	rule = strings.ReplaceAll(strings.TrimSpace(rule), "\\\n", " ")
+	rule = strings.TrimSpace(strings.ReplaceAll(strings.TrimSpace(rule), "\\\n", " "))
 	if strings.ContainsAny(rule, "\r\n\x00:$#") {
 		return nil, false
 	}
@@ -474,7 +485,7 @@ func (e *cgoEntry) unchanged() bool {
 		var sum [cache.HashSize]byte
 		if e.cache.build != nil {
 			var ok bool
-			sum, ok = cgoInputHash(file, e.cache.build.Package.Dir, e.cache.build.Objdir)
+			sum, ok = cgoInputHash(file)
 			if !ok {
 				return false
 			}
@@ -489,7 +500,10 @@ func (e *cgoEntry) unchanged() bool {
 			return false
 		}
 	}
-	return changedInput(e.cache.build) == ""
+	if changed := changedInput(e.cache.build); changed != "" {
+		return false
+	}
+	return true
 }
 
 func (e *cgoEntry) restore(b *Builder, a *Action, outputs []string) bool {
@@ -506,8 +520,10 @@ func (e *cgoEntry) restore(b *Builder, a *Action, outputs []string) bool {
 		if err == nil {
 			err = b.Shell(a).CopyFile(dst, file, 0666, true)
 		}
+		var sum [cache.HashSize]byte
 		if err == nil {
-			if sum, err := cache.ReadFileHash(dst); err == nil && sum == meta.OutputID {
+			sum, err = cache.ReadFileHash(dst)
+			if err == nil && sum == meta.OutputID {
 				continue
 			}
 		}
