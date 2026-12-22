@@ -29,6 +29,18 @@ stderr 'testcache: m/p: test ID .* => input ID '
 ! stderr 'testcache: m/p: save test ID'
 cmp second.out forced.out
 
+# A profile stored before `go clean -testcache` must not pair with a
+# result refreshed by a summary-only run.
+go clean -testcache
+go test -run=TestValue -coverpkg=./... ./p
+! stdout '\(cached\)'
+stderr 'testcache: m/p: save test ID'
+go test -run=TestValue -coverpkg=./... -coverprofile=expired.out ./p
+! stdout '\(cached\)'
+stderr -count=2 'testcache: m/p: test ID .* => input ID '
+stderr 'testcache: m/p: save test ID'
+cmp expired.out forced.out
+
 # Damage the cached fragment, not the user's destination. Each lookup
 # must miss on both IDs and regenerate the entire profile exactly once.
 go run ../damage.go first.out remove

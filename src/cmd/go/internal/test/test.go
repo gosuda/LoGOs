@@ -1974,8 +1974,8 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 	j += i + len("ok  \t") + 1
 
 	if testCoverProfile != "" {
-		profile, _, err := cache.GetBytes(cache.Default(), cache.Subkey(resultKey, "coverprofile"))
-		if err != nil || !mergeCachedCoverProfile(profile) {
+		profile, profileEntry, err := cache.GetBytes(cache.Default(), cache.Subkey(resultKey, "coverprofile"))
+		if err != nil || profileEntry.Time.Before(testCacheExpire) || !mergeCachedCoverProfile(profile) {
 			if cache.DebugTest {
 				fmt.Fprintf(os.Stderr, "testcache: %s: cached cover profile missing or malformed\n", a.Package.ImportPath)
 			}
