@@ -6,6 +6,7 @@ package rt
 
 import (
 	"context"
+	"internal/testenv"
 	"os"
 	"os/exec"
 	"reflect"
@@ -46,6 +47,7 @@ func TestZeroGroupSubmission(t *testing.T) {
 func TestCopiedGroupOwnership(t *testing.T) {
 	const child = "LOGOS_TEST_COPIED_GROUP"
 	if os.Getenv(child) != "1" {
+		testenv.MustHaveExec(t)
 		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestCopiedGroupOwnership$")
 		cmd.Env = append(os.Environ(), child+"=1")
 		if out, err := cmd.CombinedOutput(); err != nil {
