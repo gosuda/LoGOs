@@ -218,6 +218,56 @@ func enclosingGoMod(dir string) (bool, error) {
 	}
 }
 
+func moduleRunDir(dir string, buffers map[string][]byte) (string, map[string][]byte, map[string]string) {
+	canonical := canonicalDir(dir)
+	if dirHasModuleContext(dir) || gopathAutoPreserve(dir) || !dirHasModuleContext(canonical) {
+		return dir, buffers, nil
+	}
+	lexical := filepath.Clean(dir)
+	spelled := map[string]string{canonical: lexical}
+	rekeyed := make(map[string][]byte, len(buffers))
+	for _, path := range slices.Sorted(maps.Keys(buffers)) {
+		target := canonicalPath(path)
+		parent := filepath.Dir(path)
+		if _, ok := rekeyed[target]; ok && parent != lexical {
+			continue
+		}
+		rekeyed[target] = buffers[path]
+		if _, ok := spelled[filepath.Dir(target)]; !ok {
+			spelled[filepath.Dir(target)] = parent
+		}
+	}
+	return canonical, rekeyed, spelled
+}
+
+func (r *listRun) respell(spelled map[string]string) {
+	for i := range r.pkgs {
+		if to, ok := spelled[filepath.Clean(r.pkgs[i].Dir)]; ok {
+			r.pkgs[i].Dir = to
+		}
+	}
+	diags := make(map[string][]Diagnostic, len(r.diags))
+	for dir, list := range r.diags {
+		if to, ok := spelled[dir]; ok {
+			dir = to
+			for i := range list {
+				list[i].File = filepath.Join(to, filepath.Base(list[i].File))
+				list[i].Raw = remapRawFile(list[i].Raw, list[i].File)
+			}
+		}
+		diags[dir] = append(diags[dir], list...)
+	}
+	r.diags = diags
+	hints := make(map[string]json.RawMessage, len(r.hints))
+	for dir, report := range r.hints {
+		if to, ok := spelled[dir]; ok {
+			dir = to
+		}
+		hints[dir] = report
+	}
+	r.hints = hints
+}
+
 func (t *toolchain) run(ctx context.Context, dir string, args ...string) (stdout, stderr []byte, err error) {
 	return t.runWithEnv(ctx, dir, nil, args...)
 }
@@ -454,26 +504,27 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if last != nil && last.key == key {
 		return last, nil
 	}
+	runDir, runBuffers, spelled := moduleRunDir(dir, buffers)
 	attempts := []runAttempt{{}}
-	if atTempRoot(dir) {
+	if atTempRoot(runDir) {
 		attempts = append(attempts, runAttempt{env: []string{"GO111MODULE=off", "GOWORK=off"}, suppressVirtual: true})
-	} else if workspaceOnlyContext(dir) {
+	} else if workspaceOnlyContext(runDir) {
 		attempts = append(attempts, runAttempt{env: []string{"GOWORK=off"}, forceVirtual: true})
-	} else if gopathAutoPreserve(dir) {
+	} else if gopathAutoPreserve(runDir) {
 		attempts = append(attempts, runAttempt{forceVirtual: true})
 	}
 	last = nil
 	var err error
 	for _, att := range attempts {
 		var run *listRun
-		run, err = t.attemptRun(ctx, dir, buffers, att)
+		run, err = t.attemptRun(ctx, runDir, runBuffers, att)
 		if err != nil {
 			continue
 		}
-		if last == nil || betterRun(run, last, dir) {
+		if last == nil || betterRun(run, last, runDir) {
 			last = run
 		}
-		if usableRun(run, dir) {
+		if usableRun(run, runDir) {
 			last = run
 			break
 		}
@@ -481,6 +532,7 @@ func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string]
 	if last == nil {
 		return nil, err
 	}
+	last.respell(spelled)
 	last.key = key
 	t.mu.Lock()
 	if t.generation == generation {

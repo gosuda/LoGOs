@@ -142,6 +142,39 @@ func TestSymlinkedStandaloneDirUnsavedLogos(t *testing.T) {
 	}
 }
 
+func TestSymlinkIntoModuleSubdirectoryUsesTargetModule(t *testing.T) {
+	_, tc := realWorkspace(t)
+	t.Setenv("GO111MODULE", "on")
+	t.Setenv("GOWORK", "off")
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	module := filepath.Join(root, "module")
+	writeFallbackFile(t, filepath.Join(module, "go.mod"), "module example.com/linked\n\ngo 1.27\n")
+	writeFallbackFile(t, filepath.Join(module, "lib", "lib.go"), "package lib\n\nconst Base = 1\n")
+	target := filepath.Join(module, "sub")
+	writeFallbackFile(t, filepath.Join(target, "hello.lgo"), "package sub\n")
+	testenv.MustHaveSymlink(t)
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(link, "hello.lgo")
+	unsaved := "// unsaved\npackage sub\n\nimport \"example.com/linked/lib\"\n\nvar _ = lib.Base\n"
+
+	low, err := tc.Lower(t.Context(), link, map[string][]byte{path: []byte(unsaved)})
+	if err != nil {
+		t.Fatalf("Lower through a symlink into a module = %v, want a lowering", err)
+	}
+	if len(low.Files) != 1 || len(low.Missing) != 0 || low.UnresolvedImport {
+		t.Fatalf("Lower through a symlink into a module = %+v, want the one file lowered with the module import resolved", low)
+	}
+	if low.Files[0].Path != path || string(low.Files[0].Src) != unsaved {
+		t.Fatalf("Lower through a symlink into a module = %s with source %q, want the opened spelling %s and its unsaved text", low.Files[0].Path, low.Files[0].Src, path)
+	}
+}
+
 func TestExplicitWorkspaceGoTargetLowersLogosDependency(t *testing.T) {
 	_, tc := realWorkspace(t)
 	t.Setenv("GO111MODULE", "on")
