@@ -3,6 +3,7 @@ name: "autovec stability"
 "on":
   pull_request:
     paths:
+      - ".github/scripts/ssa-shift-probe.sh"
       - ".github/workflows/autovec.yml"
       - "src/cmd/compile/internal/ssa/autovec*"
       - "src/cmd/compile/internal/ssa/compile.go"
@@ -166,18 +167,7 @@ jobs:
           GOEXPERIMENT=simd GOAMD64=v3 go run ../test/logos/run/autovec_fault.go
       - name: "Prove signed-shift tests reject unsigned lowering"
         if: "!cancelled() && steps.build.outcome == 'success'"
-        run: |
-          mutation="$RUNNER_TEMP/autovec-shift-mutation"
-          mkdir "$mutation"
-          "$RUNNER_TEMP/autovec-overlay" cmd/compile/internal/ssa/autovec_logos.go 'op, scalarCount = p.lane.signedRight, true' 'op, scalarCount = p.lane.right, true' "$mutation" > "$mutation/overlay.json"
-          if go test -count=1 -short -overlay="$mutation/overlay.json" cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$' > "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt" 2>&1; then
-            cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-            printf 'signed-shift mutation unexpectedly passed\n' >&2
-            exit 1
-          fi
-          cat "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-          grep -E 'missing vector operation ShiftAllRightInt(16x8|32x4)' "$RUNNER_TEMP/autovec-evidence/shift-mutation.txt"
-          go test -count=1 -short cmd/compile/internal/ssa -run '^TestLogosAutovecExpressions$'
+        run: bash ../.github/scripts/ssa-shift-probe.sh
       - name: "Prove the range oracle rejects absolute alias bounds"
         if: "!cancelled() && steps.build.outcome == 'success'"
         run: |

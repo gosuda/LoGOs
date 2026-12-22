@@ -1,0 +1,153 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# A package-level const view starts out string-backed, so the package
+# scan proves it stable. Inside a comptime for copy the view is then
+# replaced with mutable backing storage, and string(view) must copy:
+# writing to the backing after the conversion must leave the earlier
+# snapshot unchanged. The immutable neighbor view is not replaced, so
+# it keeps its zero-copy string backing. Both the native logos build
+# and the ejected plain Go build are checked against the same literal
+# expectations below.
+cd m
+logos build -o $WORK/comptimemutableview$GOEXE .
+exec $WORK/comptimemutableview$GOEXE
+stdout '^ok comptime-mutable-value$'
+stdout '^ok comptime-mutable-snapshot$'
+stdout '^ok neighbor-value$'
+stdout '^ok neighbor-no-alloc$'
+stdout '^ok neighbor-alias$'
+stdout '^ok importer-snapshot$'
+stdout '^ok shared-instance$'
+
+logos eject -o out
+cd out
+go run .
+stdout '^ok comptime-mutable-value$'
+stdout '^ok comptime-mutable-snapshot$'
+stdout '^ok neighbor-value$'
+stdout '^ok neighbor-no-alloc$'
+stdout '^ok neighbor-alias$'
+stdout '^ok importer-snapshot$'
+stdout '^ok shared-instance$'
+
+-- m/go.mod --
+module example.com/comptimemutableview
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+	"testing"
+	"example.com/comptimemutableview/library"
+)
+
+var sink string
+
+func main() {
+	failed := false
+	check := func(name string, ok bool) {
+		if !ok {
+			fmt.Printf("FAIL %s\n", name)
+			failed = true
+			return
+		}
+		fmt.Printf("ok %s\n", name)
+	}
+	snap := Snapshot()
+	check("comptime-mutable-value", snap == "mutable-backing-data")
+	backing[0] = 'X'
+	check("comptime-mutable-snapshot", snap == "mutable-backing-data")
+	check("neighbor-value", Neighbor() == "immutable-neighbor-text")
+	check("neighbor-no-alloc", testing.AllocsPerRun(100, func() {
+		sink = Neighbor()
+	}) == 0)
+	check("neighbor-alias", SameNeighborBacking())
+	raw := []byte("importer data")
+	library.Set[int](raw)
+	old := library.Snapshot()
+	plain := library.Plain()
+	raw[0] = 'I'
+	check("importer-snapshot", old == "importer data" && plain == "importer data" && library.Snapshot() == "Importer data")
+	check("shared-instance", library.Local() == "shared text" && library.Shared[int]() == "shared text")
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- m/decl.lgo --
+package main
+
+var text = "package string data"
+
+var view const []byte = const []byte(text)
+
+var backing = []byte("mutable-backing-data")
+
+var neighborText = "immutable-neighbor-text"
+
+var neighborView const []byte = const []byte(neighborText)
+
+-- m/consumer.lgo --
+package main
+
+import (
+	"comptime"
+	"unsafe"
+)
+
+type Entry struct {
+	A int
+	B string
+	C bool
+	D int
+}
+
+var snap string
+
+func Snapshot() string {
+	const for _, f := range comptime.Fields[Entry]() {
+		_ = f.Name
+		view = backing
+		snap = string(view)
+	}
+	return snap
+}
+
+func Neighbor() string { return string(neighborView) }
+
+func SameNeighborBacking() bool {
+	return unsafe.StringData(Neighbor()) == unsafe.StringData(neighborText)
+}
+
+-- m/library/library.lgo --
+package library
+
+import "comptime"
+
+var current const []byte = const []byte("original")
+var shared const []byte = const []byte("shared text")
+
+func Set[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	current = raw
+}
+
+func read[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(current)
+}
+
+func Snapshot() string { return read[int]() }
+func Plain() string { return string(current) }
+
+func Shared[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(shared)
+}
+
+func Local() string { return Shared[int]() }

@@ -347,7 +347,11 @@ func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[stri
 		if !ok {
 			return
 		}
-		d.File = ov.source(d.File)
+		remapped := ov.source(d.File)
+		if remapped != d.File {
+			d.File = remapped
+			d.Raw = remapRawFile(d.Raw, d.File)
+		}
 		dir := filepath.Dir(d.File)
 		if d.RuleID == "" && hasDiagnostic(diags[dir], d) {
 			return

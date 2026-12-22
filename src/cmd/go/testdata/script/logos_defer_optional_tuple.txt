@@ -1,0 +1,85 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok tuple-present-boxed-first$'
+stdout '^ok tuple-absent-skips$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+// Holder cleanup records both arguments it was deferred with.
+type Holder struct {
+	boxedSeen int
+	plainSeen int
+	calls     int
+}
+
+func (h *Holder) Cleanup(v int?, plain int) error {
+	h.calls++
+	h.boxedSeen = v ?? -1
+	h.plainSeen = plain
+	return nil
+}
+
+var pairCalls int
+
+func pair() (int, int) {
+	pairCalls++
+	return 41, 7
+}
+
+// The sole pair() argument expands to both Cleanup parameters: the
+// first raw int must be boxed into the optional int, the second
+// stays plain. A present holder evaluates pair() exactly once; an
+// absent holder evaluates it not at all.
+func deferTuple(h *Holder?) (err error) {
+	defer h?.Cleanup(pair())?
+	return nil
+}
+
+func main() {
+	h := &Holder{}
+	pairCalls = 0
+	err := deferTuple(h)
+	check("tuple-present-boxed-first", err == nil && pairCalls == 1 && h.calls == 1 && h.boxedSeen == 41 && h.plainSeen == 7)
+
+	pairCalls = 0
+	errAbsent := deferTuple(nil)
+	check("tuple-absent-skips", errAbsent == nil && pairCalls == 0)
+
+	if failed {
+		os.Exit(1)
+	}
+}

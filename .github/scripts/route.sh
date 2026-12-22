@@ -6,8 +6,33 @@
 # old workflow ran when its own file changed.
 set -euo pipefail
 ev=${GITHUB_EVENT_NAME:-}
+only=
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+  tracked=$(git ls-files -- .github/scripts/only)
+  if [[ -n $tracked ]]; then
+    printf 'Remove .github/scripts/only from the commit; suite filters are local only.\n' >&2
+    exit 1
+  fi
+elif [[ -f .github/scripts/only ]]; then
+  only=$(<.github/scripts/only)
+fi
 files=; base=; all=false
 case $ev in
+  workflow_dispatch)
+    suites=${INPUT_SUITES-all}
+    suites=${suites//[[:space:]]/ }
+    read -r -a selected <<< "$suites"
+    if ((${#selected[@]} == 0)); then
+      printf 'Select at least one entry in suites.\n' >&2
+      exit 1
+    fi
+    for suite in "${selected[@]}"; do
+      case $suite in
+        all|core|ssa|gc|gates|compiler|cgo|dogfood|regression) ;;
+        bench) printf 'The bench suite runs only on pull requests.\n' >&2; exit 1 ;;
+        *) printf 'Unknown dispatch suite: %s\n' "$suite" >&2; exit 1 ;;
+      esac
+    done ;;
   pull_request)
   git fetch -q --no-tags --depth=300 origin "$GITHUB_BASE_REF"
   target=$(git rev-parse FETCH_HEAD)
@@ -41,11 +66,9 @@ case $ev in
     fi ;;
 esac
 if grep -Eq '^\.github/scripts/|^\.github/workflows/|^\.depot/workflows/' <<< "$files"; then all=true; fi
-want() { [[ " ${INPUT_SUITES:-all} " == *" all "* || " ${INPUT_SUITES:-all} " == *" $1 "* ]]; }
+want() { [[ " $suites " == *" all "* || " $suites " == *" $1 "* ]]; }
 hit() { [ $all = true ] || grep -Eq "$1" <<< "$files"; }
 any=false
-# Optional .github/scripts/only: space-separated suites to run, to re-validate one suite cheaply (delete it when done)
-only=; if [ -f .github/scripts/only ]; then only=$(cat .github/scripts/only); fi
 in_only() { [ -z "$only" ] || [[ " $only " == *" $1 "* ]]; }
 # flag NAME REGEX [push]: set on pull requests and dispatch; also on pushes when "push" is given.
 flag() {
@@ -71,7 +94,6 @@ flag compiler '^src/(cmd/compile/|cmd/go/|internal/buildcfg/)|^test/logos/|^\.gi
 flag cgo '^misc/cgo/|^src/(cmd/cgo/|runtime/|internal/goexperiment/|internal/buildcfg/|cmd/go/internal/logos/settings/)' push
 flag dogfood '^misc/logos-dogfood/|^src/'
 flag bench '^src/cmd/compile/internal/ssa/(autovec_logos\.go|testdata/autovec_bench_test\.go)$|^test/logos/bench/autovec_measure\.sh$' pr
-if [ "$ev" = workflow_dispatch ] && want bench; then printf 'warning: bench runs on pull requests only; this dispatch runs no benchmark\n' >&2; fi
 gates=
 if [ "$ev" = workflow_dispatch ] || [ $all = true ]; then
   if [ "$ev" != workflow_dispatch ] || want gates; then gates=$(bash .github/scripts/gate-changes.sh "" | tr '\n' ' '); fi
@@ -86,8 +108,9 @@ echo "gate_any=$([ -n "$gates" ] && echo true || echo false)" >> "$GITHUB_OUTPUT
 # manual dispatch too. On pull requests and pushes it follows core; on dispatch
 # a targeted compiler or ssa selection brings it along.
 regression=$core
-if [ "$ev" = workflow_dispatch ] && { want compiler || want ssa; }; then regression=true; fi
+if [ "$ev" = workflow_dispatch ] && { want regression || want compiler || want ssa; }; then regression=true; fi
 if ! in_only regression; then regression=false; fi
+if [ "$regression" = true ]; then any=true; fi
 echo "regression=$regression" >> "$GITHUB_OUTPUT"
 echo "build=$any" >> "$GITHUB_OUTPUT"
 printf 'changed files:\n%s\n--\n' "$files"; cat "$GITHUB_OUTPUT"

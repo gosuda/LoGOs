@@ -225,12 +225,15 @@ func (p *Proxy) reserveUntrackedGo(path string, version int, t *text) {
 	if path == "" {
 		return
 	}
+	p.st.mu.Lock()
+	defer p.st.mu.Unlock()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.untrackedGo == nil {
 		p.untrackedGo = make(map[string]*untrackedGoDoc)
 	}
 	p.untrackedGo[path] = &untrackedGoDoc{version: version, text: t}
+	p.st.reviveVirtualLocked(path)
 }
 
 func (p *Proxy) deleteUntrackedGo(path string) {
@@ -262,8 +265,7 @@ func (p *Proxy) untrackedReservedLocked(path string) bool {
 // releaseUntrackedGoOnClose removes an outside-root Go reservation and
 // marks any still-open Logos sibling unit dirty, letting a subsequent
 // request restore the virtual URI. The caller captures key/reserved
-// before forwarding (forwardDocument may itself delete an untracked
-// reservation) and calls this after forwarding, so the forwarded
+// before forwarding and calls this after forwarding, so the forwarded
 // didClose precedes any virtual didOpen restored by a subsequent
 // request. It locks st.mu before p.mu, matching apply/releaseVirtual.
 // No virtual open is sent here.
@@ -290,7 +292,6 @@ func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 	if !forward {
 		return
 	}
-	invalidate := ""
 	if key != "" {
 		switch m.Method {
 		case "textDocument/didOpen":
@@ -307,31 +308,28 @@ func (p *Proxy) forwardDocument(m *message, path, uri string, version int) {
 			if err := json.Unmarshal(m.Params, &params); err != nil {
 				return
 			}
+			p.st.mu.Lock()
 			p.mu.Lock()
 			doc, open := p.untrackedGo[key]
 			if !open || doc == nil || version <= doc.version {
 				p.mu.Unlock()
+				p.st.mu.Unlock()
 				return
 			}
 			updated, ok := applyChanges(doc.text, params.ContentChanges)
 			if !ok {
 				p.mu.Unlock()
+				p.st.mu.Unlock()
 				return
 			}
 			doc.text = updated
 			doc.version = version
+			p.st.reviveVirtualLocked(key)
 			p.mu.Unlock()
-			invalidate = key
-		case "textDocument/didClose":
-			p.deleteUntrackedGo(key)
+			p.st.mu.Unlock()
 		}
 	}
 	p.send(p.server, m)
-	if invalidate != "" {
-		p.st.mu.Lock()
-		p.st.reviveVirtualLocked(invalidate)
-		p.st.mu.Unlock()
-	}
 }
 
 func (p *Proxy) didOpen(m *message) {
@@ -376,9 +374,6 @@ func (p *Proxy) didOpen(m *message) {
 				retained = newText([]byte(item.Text))
 			}
 			p.reserveUntrackedGo(goPath, item.Version, retained)
-			p.st.mu.Lock()
-			p.st.reviveVirtualLocked(goPath)
-			p.st.mu.Unlock()
 		}
 		p.releaseVirtual(goPath)
 	}
