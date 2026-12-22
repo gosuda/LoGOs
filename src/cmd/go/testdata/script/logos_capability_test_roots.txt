@@ -51,6 +51,10 @@ stderr -count=1 '^\{.*unauthorized_unsafe.*\}$'
 ! logos list -test --json-diagnostics ./x
 stderr -count=1 '^\{.*unauthorized_unsafe.*\}$'
 ! stderr '^go: .*unauthorized_unsafe'
+logos list -e -test -f '{{.ImportPath}} {{.Incomplete}}' ./a ./x ./b
+stdout '^example\.com/m/a\.test true$'
+stdout '^example\.com/m/x\.test true$'
+stdout '^example\.com/m/b\.test false$'
 cd ..
 
 -- dep/go.mod --
