@@ -407,6 +407,45 @@ func TestGroupSeqUnorderedFirstFailureWinsAndCancelsSiblings(t *testing.T) {
 	})
 }
 
+func TestGroupSeqUnorderedSiblingPanicAfterFirstFailureLoses(t *testing.T) {
+	eachStage(t, unorderedStages, func(t *testing.T, run stageFunc) {
+		errFirst := errors.New("first")
+		seq := run(t.Context(), 2, 2, func(ctx context.Context, i int) (int, bool, error) {
+			if i == 0 {
+				<-ctx.Done()
+				panic("late cleanup")
+			}
+			return 0, false, errFirst
+		})
+		d := finished(t, startStage(seq, nil))
+		if _, ok := errors.AsType[*PanicError](d.err); ok {
+			t.Fatalf("err = %v, want %v, not a *PanicError", d.err, errFirst)
+		}
+		if !errors.Is(d.err, errFirst) || len(d.rs) != 0 {
+			t.Fatalf("rs = %v, err = %v, want none, %v", d.rs, d.err, errFirst)
+		}
+	})
+}
+
+func TestGroupSeqUnorderedPanicReportedWithoutBuffering(t *testing.T) {
+	s := newGroupStage[int, int, LeaveResultOpen[int]](1, func(context.Context, int) (int, bool, error) {
+		panic("kapow")
+	})
+	s.completion = true
+	s.start(t.Context(), func(int, error) bool { return true })
+	it := s.call(s.g.ctx, groupJob[int]{idx: 0, v: 0})
+	pe, ok := errors.AsType[*PanicError](it.err)
+	if !ok || pe.Value != "kapow" {
+		t.Fatalf("call err = %v (%T), want *PanicError holding kapow", it.err, it.err)
+	}
+	if len(s.buf) != 0 {
+		t.Fatalf("unordered panic buffered in %d items, want reported directly to the group", len(s.buf))
+	}
+	if err := s.join(); err != pe {
+		t.Fatalf("join err = %v, want the reported panic %v", err, pe)
+	}
+}
+
 func TestGroupSeqChildPanicBecomesPanicError(t *testing.T) {
 	eachStage(t, bothStages, func(t *testing.T, run stageFunc) {
 		seq := run(t.Context(), 2, 2, func(ctx context.Context, i int) (int, bool, error) {
