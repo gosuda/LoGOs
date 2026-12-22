@@ -53,12 +53,22 @@ func loadCoverOverlay() (map[string]string, error) {
 }
 
 func coverAbs(name string) string {
-	if filepath.IsAbs(name) {
-		return filepath.Clean(name)
-	}
 	dir, err := os.Getwd()
 	if err != nil {
 		return filepath.Clean(name)
+	}
+	return coverAbsIn(dir, name)
+}
+
+func coverAbsIn(dir, name string) string {
+	if name == "" {
+		return ""
+	}
+	if filepath.IsAbs(name) {
+		return filepath.Clean(name)
+	}
+	if vol := filepath.VolumeName(dir); vol != "" && (name[0] == '\\' || name[0] == '/') {
+		return filepath.Join(vol, name)
 	}
 	return filepath.Join(dir, name)
 }
