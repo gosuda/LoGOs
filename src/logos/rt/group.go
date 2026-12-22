@@ -11,6 +11,8 @@ import (
 
 // Group is a bound set of goroutines. Build it with NewGroup, spawn
 // children with Go, and join them with Wait or WaitContext.
+// Callers must use the pointer returned by NewGroup and must not copy
+// the initialized Group.
 type Group struct {
 	monitor    monitorState
 	ctx        context.Context
@@ -123,7 +125,17 @@ func (g *Group) GoNested(f func(context.Context) error) {
 	}()
 }
 
+func (g *Group) checkOwner() {
+	if g == nil || g.cond.L == nil {
+		panic("logos: Group used without NewGroup")
+	}
+	if g.cond.L != &g.mu {
+		panic("logos: Group copied after NewGroup")
+	}
+}
+
 func (g *Group) register() {
+	g.checkOwner()
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.joined {
@@ -226,9 +238,7 @@ func (g *Group) WaitContext(ctx context.Context) error {
 }
 
 func (g *Group) waitJoin(ctx context.Context) error {
-	if g.ctx == nil {
-		panic("logos: Group used without NewGroup")
-	}
+	g.checkOwner()
 	g.mu.Lock()
 	if g.waited {
 		g.mu.Unlock()

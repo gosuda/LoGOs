@@ -5,10 +5,12 @@
 package lsp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 
 	"cmd/go/internal/logos/hints"
@@ -19,6 +21,61 @@ type HintsFunc func(method string, params, hints json.RawMessage) (json.RawMessa
 type HintsJSONFunc func(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error)
 
 type CodeActionsFunc func(diags [][]byte, src []byte, rng json.RawMessage) ([]hints.CodeAction, error)
+
+func includeCopiedTryOperands(raw json.RawMessage, dir string, back map[string]string, fresh map[string]*lowered) json.RawMessage {
+	report, err := hints.Decode(raw)
+	if err != nil {
+		return raw
+	}
+	changed := false
+	for _, file := range report.Files {
+		path := filepath.Clean(file.File)
+		if source, ok := back[path]; ok {
+			path = source
+		} else if !filepath.IsAbs(path) {
+			if report.Package != "" && filepath.Dir(path) == filepath.FromSlash(report.Package) {
+				path = filepath.Base(path)
+			}
+			path = filepath.Join(dir, path)
+		}
+		if filepath.Dir(path) != dir {
+			continue
+		}
+		lw := fresh[path]
+		if lw == nil || len(file.Sites) == 0 {
+			continue
+		}
+		pm := lw.pm
+		starts := make(map[int]int)
+		for _, segment := range pm.Segments {
+			if segment.Orig >= 0 {
+				starts[segment.Orig+segment.Len] = segment.Orig
+			}
+		}
+		for i := range file.Sites {
+			site := &file.Sites[i]
+			if site.Kind != hints.SiteTry {
+				continue
+			}
+			end, ok := pm.orig.checkedOffset(Position(site.Range.Start))
+			if !ok || end >= len(pm.orig.data) || pm.orig.data[end] != '?' {
+				continue
+			}
+			if start, ok := starts[end]; ok {
+				site.Range.Start = hints.Position(pm.orig.position(start))
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return raw
+	}
+	data, err := json.Marshal(report)
+	if err != nil {
+		return raw
+	}
+	return data
+}
 
 func servesHints(method string) bool {
 	return method == "textDocument/inlayHint" || method == "textDocument/hover"
@@ -47,6 +104,9 @@ func (p *Proxy) mergeHints(ctx context.Context, pend pending, result any) any {
 	hints, st, err := p.packageHints(ctx, pend.path)
 	if err != nil {
 		p.logf("hints for %s: %v", pend.path, err)
+		return result
+	}
+	if _, ok := p.opts.Compiler.(*toolchain); ok && (!pend.fixHas || pend.fixVersion != st.gen || pend.lw != nil && p.tables.Load().bySrc[pend.path] != pend.lw) {
 		return result
 	}
 	raw, err := p.opts.Hints(pend.method, pend.params, hints)
@@ -103,12 +163,17 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u == nil {
 		return hintsSnapshot{}
 	}
-	buffers := make(map[string][]byte, len(p.st.docs))
-	versions := make(map[string]int, len(p.st.docs))
-	for path, doc := range p.st.docs {
-		buffers[path] = doc.text.data
-		versions[path] = doc.version
+	if _, ok := p.opts.Compiler.(*toolchain); ok {
+		if u.dirty || !u.hintsOK {
+			return hintsSnapshot{}
+		}
+		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints}
 	}
+	consumer := u
+	if u.hintsOK {
+		consumer = nil
+	}
+	buffers, versions := p.overlayLocked(consumer)
 	if u.hintsOK {
 		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints, buffers: buffers, versions: versions}
 	}
@@ -118,32 +183,45 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 func (p *Proxy) hintsFresh(st hintsSnapshot) bool {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hintsFreshLocked(st)
+}
+
+func (p *Proxy) hintsFreshLocked(st hintsSnapshot) bool {
 	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
 		return false
 	}
-	return versionsEqualLocked(p.st.docs, st.versions)
-}
-
-func versionsEqualLocked(docs map[string]*document, versions map[string]int) bool {
-	if len(versions) != len(docs) {
-		return false
+	if st.hit && st.versions == nil {
+		return true
 	}
-	for path, version := range versions {
-		doc := docs[path]
-		if doc == nil || doc.version != version {
-			return false
+	remaining := 0
+	for path := range st.versions {
+		if !inModCache(path) {
+			remaining++
 		}
 	}
-	return true
+	p.compilerDocsLocked(func(path string, t *text, version int) bool {
+		if inModCache(path) {
+			return true
+		}
+		v, ok := st.versions[path]
+		if !ok || v != version || !bytes.Equal(st.buffers[path], t.data) {
+			remaining = -1
+			return false
+		}
+		remaining--
+		return true
+	})
+	return remaining == 0
 }
 
 func (p *Proxy) storeHints(st hintsSnapshot, hints json.RawMessage) {
 	p.st.mu.Lock()
 	defer p.st.mu.Unlock()
-	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
-		return
-	}
-	if !versionsEqualLocked(p.st.docs, st.versions) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.hintsFreshLocked(st) {
 		return
 	}
 	st.unit.hints, st.unit.hintsOK = hints, true
