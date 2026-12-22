@@ -42,9 +42,7 @@ func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]s
 		case *ir.AssignListStmt:
 			lhs := n.Lhs
 			if m, name, ok := lookupResult(n, p); ok {
-				if m.Defn == n {
-					fixed[m] = name
-				}
+				fixed[m] = name
 				lhs = lhs[1:]
 			}
 			for _, x := range lhs {
@@ -70,7 +68,7 @@ func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]s
 // temporaries of a reflect.Type.MethodByName call with a proven, non-invoking
 // name. Unified IR assigns every tuple result through such temporaries.
 func lookupResult(as *ir.AssignListStmt, p *staticNameProver) (*ir.Name, string, bool) {
-	if as.Op() != ir.OAS2 {
+	if as.Op() != ir.OAS2 || len(as.Lhs) == 0 || len(as.Rhs) == 0 {
 		return nil, "", false
 	}
 	m, ok := as.Lhs[0].(*ir.Name)
@@ -95,7 +93,7 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 		return "", false
 	}
 	tuple, ok := tmp.Defn.(*ir.AssignListStmt)
-	if !ok || tuple.Op() != ir.OAS2FUNC || tuple.Lhs[0] != tmp {
+	if !ok || tuple.Op() != ir.OAS2FUNC || len(tuple.Lhs) == 0 || len(tuple.Rhs) == 0 || tuple.Lhs[0] != tmp {
 		return "", false
 	}
 	call, ok := tuple.Rhs[0].(*ir.CallExpr)
