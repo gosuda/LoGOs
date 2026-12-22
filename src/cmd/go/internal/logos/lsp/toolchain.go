@@ -96,6 +96,7 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 		}
 		cpath := canonicalPath(path)
 		replace[cpath] = backing
+		replace[lowerDrivePath(cpath)] = backing
 		ov.back[backing] = cpath
 	}
 	data, err := json.Marshal(map[string]map[string]string{"Replace": replace})

@@ -52,6 +52,15 @@ func canonicalPath(path string) string {
 	return p
 }
 
+func lowerDrivePath(path string) string {
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(path); len(vol) == 2 && vol[1] == ':' {
+			return strings.ToLower(vol) + path[len(vol):]
+		}
+	}
+	return path
+}
+
 func pathURI(path string) string {
 	p := filepath.ToSlash(canonicalPath(path))
 	if !strings.HasPrefix(p, "/") {

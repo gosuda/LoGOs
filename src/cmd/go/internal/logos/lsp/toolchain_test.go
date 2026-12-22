@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -130,6 +131,34 @@ func TestToolchainLowersLogosDependencyWithMissingImport(t *testing.T) {
 	}
 	if len(low.Missing) != 0 || len(low.Files) != 1 || low.Files[0].Path != aPath {
 		t.Fatalf("lowering = %+v, want only %s lowered and nothing missing", low, aPath)
+	}
+}
+
+func TestToolchainLowersUnsavedReplacementUnderLowerCaseDrive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows drive-letter volume names")
+	}
+	root, tc := realWorkspace(t)
+	t.Setenv("GOWORK", "off")
+	target := filepath.Join(root, "lmod")
+	volume := filepath.VolumeName(target)
+	gomod := "module example.com/gomod\n\ngo 1.27\n\nrequire example.com/lmod v0.0.0\n\nreplace example.com/lmod => " +
+		strconv.Quote(strings.ToLower(volume)+target[len(volume):]) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "gomod", "go.mod"), []byte(gomod), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	aPath := canonicalPath(filepath.Join(target, "a", "a.lgo"))
+	buffers := map[string][]byte{aPath: []byte(workspaceA + "\nfunc Unsaved() {}\n")}
+
+	low, err := tc.Lower(t.Context(), filepath.Join(root, "gomod", "b"), buffers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(low.Missing) != 0 || len(low.Files) != 1 || low.Files[0].Path != aPath {
+		t.Fatalf("lowering = %+v, want the one file %s", low, aPath)
+	}
+	if out := string(low.Files[0].Out); !strings.Contains(out, "func Unsaved()") {
+		t.Errorf("lowered text does not hold the unsaved edit:\n%s", out)
 	}
 }
 
