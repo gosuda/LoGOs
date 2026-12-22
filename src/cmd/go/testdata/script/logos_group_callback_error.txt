@@ -1,0 +1,278 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cp want $WORK/expected.txt
+cd m
+logos run .
+cp stdout $WORK/native.txt
+logos eject -o ../out
+cd ../out
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go build -o $WORK/exported$GOEXE .
+exec $WORK/exported$GOEXE
+cmp stdout $WORK/expected.txt
+cmp $WORK/native.txt $WORK/expected.txt
+
+-- want --
+plain map [] true
+plain filter [] true
+ordered map [1] true
+ordered filter [1] true
+unordered map [] true
+unordered filter [] true
+plain map [] true
+plain filter [] true
+ordered map [1] true
+ordered filter [1] true
+unordered map [] true
+unordered filter [] true
+channel map [] true
+channel filter [] true
+channel map [] true
+channel filter [] true
+channel map [1 0 3] true
+channel filter [1 3] true
+failure true 0 0 1 1
+cancel true 0 0 1 1
+break true 0 0 0 1
+-- m/go.mod --
+module example.com/callback
+
+go 1.27
+
+require example.com/helper v0.0.0
+
+replace example.com/helper => ../helper
+-- helper/go.mod --
+module example.com/helper
+
+go 1.27
+-- helper/helper.go --
+package helper
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync/atomic"
+)
+
+var later = errors.New("later failure")
+
+type Probe struct {
+	want              error
+	started, advanced chan struct{}
+	cancelled         bool
+	Values            []int
+}
+
+func (p *Probe) Check(ctx context.Context, x int) (int, error) {
+	if p.started != nil {
+		// With two slots, item 3 can release the sibling only if the
+		// failure was swallowed. Neither outcome requires a timer.
+		switch x {
+		case 1:
+			close(p.started)
+			select {
+			case <-ctx.Done():
+				p.cancelled = true
+				return 0, ctx.Err()
+			case <-p.advanced:
+			}
+		case 2:
+			<-p.started
+		case 3:
+			close(p.advanced)
+		}
+	}
+	switch x {
+	case 2:
+		return 0, p.want
+	case 4:
+		return 0, later
+	}
+	return x, nil
+}
+
+func (p *Probe) Filter(ctx context.Context, x int) (bool, error) {
+	v, err := p.Check(ctx, x)
+	return v > 0, err
+}
+
+type Resource struct {
+	id     int
+	closed *atomic.Int32
+}
+
+func (r *Resource) Close() error {
+	r.closed.Add(1)
+	return nil
+}
+
+type Pair struct {
+	mode    string
+	ready   chan struct{}
+	cancel  context.CancelFunc
+	failure error
+	Items   []*Resource
+}
+
+func (p Pair) Acquire(i int) *Resource {
+	return &Resource{id: i + 1, closed: p.Items[i].closed}
+}
+
+func (p Pair) Keep(r *Resource) (bool, error) {
+	if r.id == 2 {
+		close(p.ready)
+		return true, nil
+	}
+	<-p.ready
+	switch p.mode {
+	case "failure":
+		return false, p.failure
+	case "cancel":
+		p.cancel()
+	}
+	return true, nil
+}
+
+func Run(marker error, chain func(context.Context, *Probe, string, string) error, consume func(context.Context, Pair, bool) error) {
+	wrapped := fmt.Errorf("wrapped: %w", marker)
+	for _, want := range []error{marker, wrapped} {
+		for _, mode := range []string{"plain", "ordered", "unordered"} {
+			for _, op := range []string{"map", "filter"} {
+				p := &Probe{want: want}
+				if mode == "unordered" {
+					p.started, p.advanced = make(chan struct{}), make(chan struct{})
+				}
+				err := chain(context.Background(), p, mode, op)
+				fmt.Println(mode, op, p.Values, err == want && (mode != "unordered" || p.cancelled))
+			}
+		}
+	}
+	for _, want := range []error{marker, wrapped, nil} {
+		for _, op := range []string{"map", "filter"} {
+			p := &Probe{want: want}
+			err := chain(context.Background(), p, "channel", op)
+			fmt.Println("channel", op, p.Values, err == want)
+		}
+	}
+	for _, mode := range []string{"failure", "cancel", "break"} {
+		want := map[string]error{"failure": marker, "cancel": context.Canceled}[mode]
+		fmt.Print(mode)
+		var counts []int32
+		ok := true
+		for _, own := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(context.Background())
+			a, b := &Resource{1, new(atomic.Int32)}, &Resource{2, new(atomic.Int32)}
+			p := Pair{mode, make(chan struct{}), cancel, marker, []*Resource{a, b}}
+			err := consume(ctx, p, own)
+			cancel()
+			ok = ok && err == want
+			counts = append(counts, a.closed.Load(), b.closed.Load())
+		}
+		fmt.Println("", ok, counts[0], counts[1], counts[2], counts[3])
+	}
+}
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"context"
+	"example.com/helper"
+	"logos/rt"
+)
+
+func main() {
+	helper.Run(rt.ErrNotOwned, chain, consume)
+}
+
+func channelChain[T any](ctx context.Context, p *helper.Probe, ch chan int) ([]int, error) {
+	const if comptime.IsStruct[T]() {
+		return ch.group(ctx, limit = 2).map(x => p.Check(ctx, x)?)
+	} else {
+		return ch.group(ctx, limit = 2).filter(x => p.Filter(ctx, x)?)
+	}
+}
+
+func chain(ctx context.Context, p *helper.Probe, mode, op string) error {
+	xs := []int{1, 2, 3, 4}
+	if mode == "plain" {
+		return plainChain(ctx, p, xs, op)
+	}
+	if mode == "channel" {
+		ch := make(chan int, 3)
+		ch <- 1
+		ch <- 2
+		ch <- 3
+		close(ch)
+		var err error
+		if op == "map" {
+			p.Values, err = channelChain[helper.Probe](ctx, p, ch)
+		} else {
+			p.Values, err = channelChain[int](ctx, p, ch)
+		}
+		return err
+	}
+	if mode == "unordered" {
+		return unorderedChain(ctx, p, xs, op)
+	}
+	return orderedChain(ctx, p, xs, op)
+}
+
+func orderedChain(ctx context.Context, p *helper.Probe, xs []int, op string) error {
+	switch op {
+	case "map":
+		for v := range xs.group(ctx, limit = 4).map(x => p.Check(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	case "filter":
+		for v := range xs.group(ctx, limit = 4).filter(x => p.Filter(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	}
+	return nil
+}
+
+func unorderedChain(ctx context.Context, p *helper.Probe, xs []int, op string) error {
+	switch op {
+	case "map":
+		for v := range xs.group(ctx, limit = 2).unordered().map(x => p.Check(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	case "filter":
+		for v := range xs.group(ctx, limit = 2).unordered().filter(x => p.Filter(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	}
+	return nil
+}
+
+func plainChain(ctx context.Context, p *helper.Probe, xs []int, op string) error {
+	switch op {
+	case "map":
+		for v := range xs.map(x => p.Check(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	case "filter":
+		for v := range xs.filter(x => p.Filter(ctx, x)?) {
+			p.Values = append(p.Values, v)
+		}
+	}
+	return nil
+}
+
+func consume(ctx context.Context, p helper.Pair, own bool) error {
+	xs := p.Items
+	if own {
+		ids := []int{0, 1}
+		for range ids.group(ctx, limit = 2).map(i => p.Acquire(i)).filter(r => p.Keep(r)?) {
+			break
+		}
+	} else {
+		for range xs.group(ctx, limit = 2).filter(r => p.Keep(r)?) {
+			break
+		}
+	}
+	return nil
+}

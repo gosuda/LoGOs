@@ -209,9 +209,9 @@ func (cg *chainGen) parSeqText(st *parStage) ([]otext, otext) {
 	fl := cg.fl
 	p := cg.prefix
 	s, r := cg.spellType(st.elemT), cg.spellType(st.resT)
-	verb := "GroupSeq"
+	verb := "GroupSeqStage"
 	if st.source == parChan {
-		verb = "GroupChan"
+		verb = "GroupChanStage"
 	}
 	if st.unordered {
 		verb += "Unordered"
@@ -279,7 +279,7 @@ func (cg *chainGen) parChild(st *parStage) otext {
 	p := cg.prefix
 	ps := p + "_ps"
 	rs := cg.spellType(st.resT)
-	parts := []otext{gen("func(" + parCtxName + " " + rtAlias + ".Context, " + ps + " " + cg.spellType(st.elemT) + ") (" + rs + ", bool, error) { ")}
+	parts := []otext{gen("func(" + parCtxName + " " + rtAlias + ".Context, " + ps + " " + cg.spellType(st.elemT) + ") (" + rs + ", bool, bool, error) { ")}
 	if name, ok := plainContextName(st.ctx); ok {
 		parts = append(parts, gen(name+" := "+parCtxName+"; _ = "+name+"; "))
 	}
@@ -296,11 +296,7 @@ func (cg *chainGen) parChild(st *parStage) otext {
 		line, cur = cg.parStep(st, i, cur)
 		parts = append(parts, gen(line+"; "))
 	}
-	ret := "return " + cur + ", true, nil }"
-	if logosMayBeCloser(st.resT) && !st.ownedOut {
-		ret = "return " + cur + ", true, " + rtAlias + ".ErrNotOwned }"
-	}
-	parts = append(parts, gen(ret))
+	parts = append(parts, gen(fmt.Sprintf("return %s, true, %t, nil }", cur, st.ownedOut)))
 	return cat(parts...)
 }
 
@@ -337,23 +333,15 @@ func (cg *chainGen) parCloseOne(i int, v string, t types2.Type) string {
 	return rtAlias + ".GroupStageClose(func() { " + close + " })"
 }
 
-func (cg *chainGen) parNotOwned(st *parStage) string {
-	return cg.zeroText(st.resT) + ", false, " + rtAlias + ".ErrNotOwned"
-}
-
 func (cg *chainGen) parDrop(st *parStage, i int, cur string) string {
-	closes := st.owned[i] && logosMayBeCloser(st.inType(i))
-	switch {
-	case closes && !parMapAfter(st.seg, i):
-		return "return " + cur + ", false, nil"
-	case closes:
-		return cg.parCloseOne(i, cur, st.inType(i)) + "; return " + cg.parNotOwned(st)
-	case logosMayBeCloser(st.resT):
-		return "return " + cg.parNotOwned(st)
-	case parMapAfter(st.seg, i):
-		return "return " + cg.zeroText(st.resT) + ", false, nil"
+	if !parMapAfter(st.seg, i) {
+		return fmt.Sprintf("return %s, false, %t, nil", cur, st.owned[i])
 	}
-	return "return " + cur + ", false, nil"
+	drop := "return " + cg.zeroText(st.resT) + ", false, false, nil"
+	if st.owned[i] {
+		return cg.parCloseOne(i, cur, st.inType(i)) + "; " + drop
+	}
+	return drop
 }
 
 func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string) {
@@ -362,7 +350,7 @@ func (cg *chainGen) parStep(st *parStage, i int, cur string) (line, next string)
 	fn := cg.parOpName(i)
 	errN := p + "_e"
 	zero := cg.zeroText(st.resT)
-	fail := "return " + zero + ", false, " + errN
+	fail := "return " + zero + ", false, false, " + errN
 	if op.method == "filter" {
 		keep := fmt.Sprintf("%s_k%d", p, i)
 		call := fmt.Sprintf("%s := %s(%s)", keep, fn, cur)
