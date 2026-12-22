@@ -284,9 +284,19 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
+	returned := false
 	defer func() {
 		switch p := recover().(type) {
 		case nil:
+			if !returned {
+				// Goexit bypasses work, so publish the failure before losing this worker.
+				it.err = errors.New("logos: group stage callback called runtime.Goexit")
+				if s.completion {
+					s.g.fail(it.err)
+				} else {
+					s.finish(it)
+				}
+			}
 		case stageClosePanic:
 			s.mu.Lock()
 			s.closePanic = p.value
@@ -298,6 +308,7 @@ func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it group
 		}
 	}()
 	it.r, it.keep, it.err = s.f(ctx, j.v)
+	returned = true
 	if it.err == ErrNotOwned {
 		it.err, it.unowned = nil, true
 	}
