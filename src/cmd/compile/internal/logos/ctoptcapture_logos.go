@@ -348,9 +348,9 @@ func (fl optWitnessScope) optFieldWitness(sel *syntax.SelectorExpr) (syntax.Expr
 	}
 	root, current := s.Recv(), s.Recv()
 	for _, i := range s.Index() {
-		current = ctChainBaseType(current)
+		current = stripTypeWrappers(current)
 		if ptr, ok := current.Underlying().(*types2.Pointer); ok {
-			current = ctChainBaseType(ptr.Elem())
+			current = stripTypeWrappers(ptr.Elem())
 			root = current
 		}
 		st, ok := structUnderlying(current).(*types2.Struct)
@@ -717,7 +717,7 @@ func (fl *fileLower) exportOptReceiver(c *optReceiverCapture, typ types2.Type, i
 	var projected syntax.Expr = nameOf(pos, "_logos_outer")
 	eff := outer
 	for _, i := range index[:len(index)-1] {
-		eff = ctChainBaseType(eff)
+		eff = stripTypeWrappers(eff)
 		if p, ok := types2.Unalias(eff).(*types2.Pointer); ok {
 			eff = p.Elem()
 		}

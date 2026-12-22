@@ -93,9 +93,11 @@ func (fl *fileLower) lowerChainList(list []syntax.Stmt, enc []resultSpec) []synt
 }
 
 func (fl *fileLower) lowerChainPlain(s syntax.Stmt, enc []resultSpec) []syntax.Stmt {
-	out := fl.lowerChainStmt(s, enc)
+	calls, lits := fl.chainsInStmt(s)
+	out := fl.lowerChainStmt(s, calls, enc)
 	out = append(out, s)
 	fl.lowerChainChildren(s, enc)
+	fl.lowerChainLits(lits)
 	return out
 }
 
@@ -224,25 +226,15 @@ func (fl *fileLower) lowerChainChildren(s syntax.Stmt, enc []resultSpec) {
 	}
 	fl.lowerChainElseIf(s, enc)
 	fl.lowerChainConstBodies(s, enc)
-	syntax.Inspect(s, func(n syntax.Node) bool {
-		if lit, ok := n.(*syntax.FuncLit); ok {
-			if fl.transparent[lit] {
-				return true
-			}
-			saved := fl.chainGrp
-			fl.chainGrp = chainGroup{}
-			lit.Body.List = fl.lowerChainList(lit.Body.List, fl.resultSpecs(lit.Type, fl.cfLitSig(lit)))
-			fl.chainGrp = saved
-			return false
-		}
-		if _, ok := n.(*syntax.GroupStmt); ok {
-			return false
-		}
-		if _, ok := n.(*syntax.GroupChild); ok {
-			return false
-		}
-		return true
-	})
+}
+
+func (fl *fileLower) lowerChainLits(lits []*syntax.FuncLit) {
+	for _, lit := range lits {
+		saved := fl.chainGrp
+		fl.chainGrp = chainGroup{}
+		lit.Body.List = fl.lowerChainList(lit.Body.List, fl.resultSpecs(lit.Type, fl.cfLitSig(lit)))
+		fl.chainGrp = saved
+	}
 }
 
 func (fl *fileLower) lowerChainPkgDecl(decl *syntax.VarDecl) {
@@ -270,33 +262,50 @@ func (fl *fileLower) chainsInDecl(decl *syntax.VarDecl) []*syntax.CallExpr {
 }
 
 func (fl *fileLower) outermostChains(all []*syntax.CallExpr) []*syntax.CallExpr {
-	spans := make(map[*syntax.CallExpr]span, len(all))
-	for _, c := range all {
-		cs, ce := fl.chainSpan(c)
-		spans[c] = span{cs, ce}
+	if len(all) < 2 {
+		return all
 	}
-	var outer []*syntax.CallExpr
-	for _, c := range all {
-		contained := false
-		for _, o := range all {
-			if o != c && spans[o].start <= spans[c].start && spans[c].end <= spans[o].end &&
-				(spans[o].start < spans[c].start || spans[c].end < spans[o].end) {
-				contained = true
-				break
-			}
-		}
-		if !contained {
-			outer = append(outer, c)
-		}
+	type candidate struct {
+		span
+		call  *syntax.CallExpr
+		order int
 	}
-	slices.SortStableFunc(outer, func(a, b *syntax.CallExpr) int {
-		return spans[a].start - spans[b].start
+	candidates := make([]candidate, 0, len(all))
+	var receiver syntax.Expr
+	for i, call := range all {
+		nested := receiver == call
+		receiver = nil
+		if sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr); ok {
+			receiver = syntax.Unparen(sel.X)
+		}
+		if nested {
+			continue
+		}
+		start, end := fl.chainSpan(call)
+		candidates = append(candidates, candidate{span{start, end}, call, i})
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		if a.end != b.end {
+			return b.end - a.end
+		}
+		return a.order - b.order
 	})
+	outer := all[:0]
+	widest := candidates[0].span
+	for _, c := range candidates {
+		if c.end <= widest.end && c.span != widest {
+			continue
+		}
+		outer = append(outer, c.call)
+		widest = c.span
+	}
 	return outer
 }
 
-func (fl *fileLower) lowerChainStmt(s syntax.Stmt, enc []resultSpec) []syntax.Stmt {
-	calls := fl.chainsInStmt(s)
+func (fl *fileLower) lowerChainStmt(s syntax.Stmt, calls []*syntax.CallExpr, enc []resultSpec) []syntax.Stmt {
 	if len(calls) == 0 {
 		return nil
 	}
@@ -322,19 +331,20 @@ func (fl *fileLower) lowerChainElseIf(s syntax.Stmt, enc []resultSpec) {
 	if !ok {
 		return
 	}
-	fl.lowerChainElseIfHead(ifs, els, enc)
+	lits := fl.lowerChainElseIfHead(ifs, els, enc)
 	for _, child := range tupleChildLists(els) {
 		*child = fl.lowerChainList(*child, enc)
 	}
 	fl.lowerChainElseIf(els, enc)
+	fl.lowerChainLits(lits)
 }
 
-func (fl *fileLower) lowerChainElseIfHead(ifs *syntax.IfStmt, els *syntax.IfStmt, enc []resultSpec) {
+func (fl *fileLower) lowerChainElseIfHead(ifs *syntax.IfStmt, els *syntax.IfStmt, enc []resultSpec) []*syntax.FuncLit {
 	if els.Init != nil {
 		fl.lowerChainElseIfInit(ifs, els, enc)
-		return
+		return nil
 	}
-	calls := fl.chainsInStmt(els)
+	calls, lits := fl.chainsInStmt(els)
 	var hoists []syntax.Stmt
 	parts := []otext{gen("{ ")}
 	for _, h := range fl.lowerChainUnit(els, calls, enc) {
@@ -342,12 +352,13 @@ func (fl *fileLower) lowerChainElseIfHead(ifs *syntax.IfStmt, els *syntax.IfStmt
 		parts = append(parts, h.text, gen("; "))
 	}
 	if len(hoists) == 0 {
-		return
+		return lits
 	}
 	elsPos := fl.off(syntax.StartPos(els))
 	fl.addT(elsPos, elsPos, cat(parts...))
 	fl.add(fl.off(syntax.EndPos(els)), fl.off(syntax.EndPos(els)), " }")
 	ifs.Else = &syntax.BlockStmt{List: append(hoists, els)}
+	return lits
 }
 
 func (fl *fileLower) lowerChainConstBodies(s syntax.Stmt, enc []resultSpec) {
@@ -436,12 +447,14 @@ func chainPrefix(pos syntax.Pos) string {
 	return fmt.Sprintf("_logos_ch%d_%d", pos.Line(), pos.Col())
 }
 
-func (fl *fileLower) chainsInStmt(s syntax.Stmt) []*syntax.CallExpr {
+func (fl *fileLower) chainsInStmt(s syntax.Stmt) ([]*syntax.CallExpr, []*syntax.FuncLit) {
+	var all []*syntax.CallExpr
 	skip := make(map[syntax.Stmt]bool)
 	nestedChainStmts(s, skip)
-	var all []*syntax.CallExpr
+	var lits []*syntax.FuncLit
 	syntax.Inspect(s, func(n syntax.Node) bool {
 		if lit, ok := n.(*syntax.FuncLit); ok && !fl.transparent[lit] {
+			lits = append(lits, lit)
 			return false
 		}
 		if st, ok := n.(syntax.Stmt); ok && st != s && skip[st] {
@@ -452,12 +465,13 @@ func (fl *fileLower) chainsInStmt(s syntax.Stmt) []*syntax.CallExpr {
 		}
 		return true
 	})
-	return fl.outermostChains(all)
+	return fl.outermostChains(all), lits
 }
 
 func nestedChainStmts(s syntax.Stmt, skip map[syntax.Stmt]bool) {
 	if lab, ok := s.(*syntax.LabeledStmt); ok {
 		nestedChainStmts(lab.Stmt, skip)
+		return
 	}
 	for _, child := range tupleChildLists(s) {
 		for _, st := range *child {
@@ -465,9 +479,8 @@ func nestedChainStmts(s syntax.Stmt, skip map[syntax.Stmt]bool) {
 		}
 	}
 	if ifs, ok := s.(*syntax.IfStmt); ok {
-		for els, ok := ifs.Else.(*syntax.IfStmt); ok; els, ok = els.Else.(*syntax.IfStmt) {
+		if els, ok := ifs.Else.(*syntax.IfStmt); ok {
 			skip[els] = true
-			nestedChainStmts(els, skip)
 		}
 	}
 	markConstGroupLists(s, skip)
@@ -1170,9 +1183,9 @@ func fieldStruct(t types2.Type) *types2.Struct {
 }
 
 func derefType(t types2.Type) types2.Type {
-	t = ctChainBaseType(t)
+	t = stripTypeWrappers(t)
 	if p, ok := t.Underlying().(*types2.Pointer); ok {
-		return ctChainBaseType(p.Elem())
+		return stripTypeWrappers(p.Elem())
 	}
 	return t
 }
@@ -3421,7 +3434,7 @@ func (fl *fileLower) ctChainCall(e syntax.Expr) bool {
 	if info.TypeOf(call) == nil || info.Selections[sel] != nil || info.Types[sel.X].IsType() {
 		return false
 	}
-	recv := ctChainBaseType(parResult(info.TypeOf(sel.X)))
+	recv := stripTypeWrappers(parResult(info.TypeOf(sel.X)))
 	if _, ok := recv.(*types2.Slice); !ok {
 		return false
 	}
@@ -3429,7 +3442,7 @@ func (fl *fileLower) ctChainCall(e syntax.Expr) bool {
 	return obj == nil
 }
 
-func ctChainBaseType(t types2.Type) types2.Type {
+func stripTypeWrappers(t types2.Type) types2.Type {
 	for {
 		switch u := types2.Unalias(t).(type) {
 		case *types2.ConstView:
@@ -3443,7 +3456,7 @@ func ctChainBaseType(t types2.Type) types2.Type {
 }
 
 func ctChainElem(t types2.Type) types2.Type {
-	if s, ok := ctChainBaseType(parResult(t)).(*types2.Slice); ok {
+	if s, ok := stripTypeWrappers(parResult(t)).(*types2.Slice); ok {
 		return s.Elem()
 	}
 	return nil
@@ -3918,7 +3931,7 @@ func (ce *chainSyntax) collects() bool {
 }
 
 func (ce *chainSyntax) integerSum() bool {
-	b, ok := ctChainBaseType(ce.outT).(*types2.Basic)
+	b, ok := stripTypeWrappers(ce.outT).(*types2.Basic)
 	return ok && b.Info()&types2.IsInteger != 0
 }
 
@@ -4248,7 +4261,7 @@ func (g groupChainSyntax) sequence() syntax.Expr {
 		verb += "Unordered"
 	}
 	var discard string
-	switch t := ctChainBaseType(g.stage.resT); {
+	switch t := stripTypeWrappers(g.stage.resT); {
 	case !plainMethodSet(t):
 		discard = "CloseResultIfCloser"
 	case types2.Implements(t, closerInterface()):

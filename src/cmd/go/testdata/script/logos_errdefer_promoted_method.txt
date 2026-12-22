@@ -1,0 +1,160 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok errdefer-value-joins$'
+stdout '^ok errdefer-ptr-joins$'
+stdout '^ok errdefer-iface-joins$'
+stdout '^ok errdefer-plain-keeps-primary$'
+stdout '^ok defer-value-success-joins$'
+stdout '^ok log-order$'
+stdout '^ok errdefer-nil-iface-panics-at-registration$'
+stdout '^ok defer-nil-iface-panics-at-registration$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+! grep '[.]pipe\b' out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+
+-- m/main.lgo --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
+	"example.com/dep/lib"
+)
+
+var primary = errors.New("primary")
+
+var failed bool
+
+func check(tag string, cond bool) {
+	if !cond {
+		fmt.Println("FAIL " + tag)
+		failed = true
+		return
+	}
+	fmt.Println("ok", tag)
+}
+
+func errdeferValue() (err error) {
+	v := lib.NewValue("value")
+	errdefer v.Close()?
+	return primary
+}
+
+//logos:allow(correctness::unclosed_io_closer)
+func errdeferPtr() (err error) {
+	p := lib.NewPtr("ptr")
+	errdefer p.Close()?
+	return primary
+}
+
+//logos:allow(correctness::unclosed_io_closer)
+func errdeferIface() (err error) {
+	i := lib.NewIface("iface")
+	errdefer i.Close()?
+	return primary
+}
+
+//logos:allow(slop::discarded_error)
+func errdeferPlain() (err error) {
+	v := lib.NewValue("plain")
+	errdefer v.Close()
+	return primary
+}
+
+func deferValueSuccess() (err error) {
+	v := lib.NewValue("defer")
+	defer v.Close()?
+	return nil
+}
+
+func nilIfaceErrdefer() (panicked bool, err error) {
+	defer func() { panicked = recover() != nil }()
+	var i lib.Iface
+	errdefer i.Close()?
+	return false, nil
+}
+
+//logos:allow(slop::discarded_error)
+func nilIfaceDefer() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	var i lib.Iface
+	defer i.Close()
+	return false
+}
+
+func main() {
+	e1 := errdeferValue()
+	check("errdefer-value-joins", errors.Is(e1, primary) && errors.Is(e1, lib.ErrClose))
+	e2 := errdeferPtr()
+	check("errdefer-ptr-joins", errors.Is(e2, primary) && errors.Is(e2, lib.ErrClose))
+	e3 := errdeferIface()
+	check("errdefer-iface-joins", errors.Is(e3, primary) && errors.Is(e3, lib.ErrClose))
+	e4 := errdeferPlain()
+	check("errdefer-plain-keeps-primary", errors.Is(e4, primary) && !errors.Is(e4, lib.ErrClose))
+	e5 := deferValueSuccess()
+	check("defer-value-success-joins", errors.Is(e5, lib.ErrClose))
+	check("log-order", strings.Join(lib.Log, ",") == "close:value,close:ptr,close:iface,close:plain,close:defer")
+	p1, pe := nilIfaceErrdefer()
+	check("errdefer-nil-iface-panics-at-registration", pe == nil && p1)
+	check("defer-nil-iface-panics-at-registration", nilIfaceDefer())
+	if failed {
+		os.Exit(1)
+	}
+}
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/lib/lib.lgo --
+package lib
+
+import "errors"
+
+var Log []string
+
+var ErrClose = errors.New("close")
+
+type pipe struct{ name string }
+
+func (p *pipe) Close() error {
+	Log = append(Log, "close:"+p.name)
+	return ErrClose
+}
+
+type closer interface{ Close() error }
+
+type Value struct{ pipe }
+
+type Ptr struct{ *pipe }
+
+type Iface struct{ closer }
+
+func NewValue(name string) Value { return Value{pipe{name}} }
+
+func NewPtr(name string) Ptr { return Ptr{&pipe{name}} }
+
+func NewIface(name string) Iface { return Iface{&pipe{name}} }

@@ -15,6 +15,7 @@ import (
 
 func logosAddOptFlag(cmd *base.Command) {
 	cmd.Flag.StringVar(&settings.CommandLine.Opt, "O", "", "")
+	logosAddExplainFlag(cmd)
 }
 
 func logosApplyOpt() {

@@ -58,3 +58,165 @@ func TestProxyURISpellingsShareOneDocument(t *testing.T) {
 		t.Fatalf("snapshot counts = %+v, want dirs %v with an empty diagnostic cache", got, want)
 	}
 }
+
+func TestProxyFileURIMappingRejectsAmbiguity(t *testing.T) {
+	root := t.TempDir()
+	p := initProxy(t, root)
+	dir := filepath.Join(root, "sub")
+	base := pathURI(dir)
+	for _, ext := range []string{".lgo", ".go"} {
+		for _, tt := range []struct{ suffix, want string }{
+			{"/%78" + ext, filepath.Join(dir, "x"+ext)},
+			{"/x%20%23" + ext, filepath.Join(dir, "x #"+ext)},
+			{"%2fx" + ext, ""},
+			{"%5Cx" + ext, ""},
+			{"/x" + ext + "?q=1", ""},
+			{"/x" + ext + "#frag", ""},
+		} {
+			if got := p.docPath(base + tt.suffix); got != tt.want {
+				t.Errorf("docPath(%q) = %q, want %q", base+tt.suffix, got, tt.want)
+			}
+		}
+	}
+}
+
+func TestProxyDoesNotForwardForeignLogosNotifications(t *testing.T) {
+	f := newFixture(t, map[string]string{"sub/x.lgo": aLgo}, fixtureOptions{})
+	outside := pathURI(t.TempDir())
+	goURI := outside + "/plain.go"
+	notify := func(doc textDocumentItem) {
+		f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: doc})
+		f.client.notify("textDocument/didChange", didChangeParams{
+			TextDocument:   versionedID{URI: doc.URI, Version: 2},
+			ContentChanges: []contentChange{{Text: doc.Text + "// edited\n"}},
+		})
+		id := docParams{TextDocument: docIdentifier{URI: doc.URI}}
+		f.client.notify("textDocument/didSave", id)
+		f.client.notify("textDocument/didClose", id)
+	}
+	// Neither foreign nor ambiguous local URIs may fall through to raw forwarding.
+	base := f.uri("sub")
+	for _, uri := range []string{
+		"untitled:foo.lgo",
+		outside + "/foreign.lgo", outside + "/encoded.%6Cgo",
+		base + "%2Fx.lgo", base + "%5cx.lgo", base + "/x.lgo?q=1", base + "/x.lgo#frag",
+	} {
+		notify(textDocumentItem{URI: uri, LanguageID: "logos", Version: 1, Text: aLgo})
+	}
+	notify(textDocumentItem{URI: goURI, LanguageID: "go", Version: 1, Text: "package plain\n"})
+	notify(textDocumentItem{URI: "untitled:foo.txt", LanguageID: "plaintext", Version: 1, Text: "notes"})
+	f.sync()
+	for _, method := range []string{"didOpen", "didChange", "didSave", "didClose"} {
+		var uris []string
+		for _, params := range f.receivedMethod("textDocument/" + method) {
+			doc, _ := params["textDocument"].(map[string]any)
+			uri, _ := doc["uri"].(string)
+			uris = append(uris, uri)
+		}
+		if want := []string{goURI, "untitled:foo.txt"}; !reflect.DeepEqual(uris, want) {
+			t.Errorf("gopls received %s for %q, want %q", method, uris, want)
+		}
+	}
+}
+
+func TestProxyOutsideWorkspaceGoVersions(t *testing.T) {
+	f := newFixture(t, map[string]string{"sub/x.lgo": aLgo}, fixtureOptions{})
+	uri := pathURI(filepath.Join(t.TempDir(), "plain.go"))
+	f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+		URI: uri, LanguageID: "go", Version: 1, Text: "package plain\n",
+	}})
+	for _, version := range []int{3, 2, 3, 4} {
+		f.client.notify("textDocument/didChange", didChangeParams{
+			TextDocument:   versionedID{URI: uri, Version: version},
+			ContentChanges: []contentChange{{Text: "package plain\n// edited\n"}},
+		})
+	}
+	f.sync()
+
+	var versions []int
+	for _, m := range f.received() {
+		if m.Method != "textDocument/didChange" {
+			continue
+		}
+		var params didChangeParams
+		if err := jsonv2.Unmarshal(m.Params, &params); err != nil {
+			t.Fatal(err)
+		}
+		if params.TextDocument.URI == uri {
+			versions = append(versions, params.TextDocument.Version)
+		}
+	}
+	if want := []int{3, 4}; !reflect.DeepEqual(versions, want) {
+		t.Errorf("gopls received didChange versions %v for %q, want %v", versions, uri, want)
+	}
+}
+
+func TestProxyKeepsRealGoSiblingUnshadowed(t *testing.T) {
+	const realGo = "package a\n\nfunc Sibling() int { return 42 }\n"
+	for _, tt := range []struct{ name, goFile string }{
+		{"distinct", "a/plain.go"},
+		{"same stem", "a/a.go"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, map[string]string{tt.goFile: realGo, "a/a.lgo": aLgo}, fixtureOptions{})
+			f.client.notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+				URI: f.uri(tt.goFile), LanguageID: "go", Version: 1, Text: realGo,
+			}})
+			f.open("a/a.lgo", 1)
+			f.sync()
+			f.client.notify("textDocument/didChange", didChangeParams{
+				TextDocument:   versionedID{URI: f.uri("a/a.lgo"), Version: 2},
+				ContentChanges: []contentChange{{Text: aLgo + "// edited\n"}},
+			})
+			f.sync()
+
+			realOpens := 0
+			var virtual string
+			var edited bool
+			for _, m := range f.received() {
+				if m.Method != "textDocument/didOpen" && m.Method != "textDocument/didChange" {
+					continue
+				}
+				var params struct {
+					TextDocument   textDocumentItem `json:"textDocument"`
+					ContentChanges []contentChange  `json:"contentChanges"`
+				}
+				if err := jsonv2.Unmarshal(m.Params, &params); err != nil {
+					t.Fatal(err)
+				}
+				doc := params.TextDocument
+				path, err := uriPath(doc.URI)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if path == f.path(tt.goFile) {
+					if m.Method != "textDocument/didOpen" || doc.Text != realGo {
+						t.Errorf("lowering overwrote the real Go sibling: %s %s", m.Method, m.Params)
+					} else {
+						realOpens++
+					}
+					continue
+				}
+				text := doc.Text
+				if m.Method == "textDocument/didOpen" {
+					virtual = path
+				} else {
+					if path != virtual || len(params.ContentChanges) != 1 {
+						t.Fatalf("unexpected edit for virtual document %q: %s", virtual, m.Params)
+					}
+					text = params.ContentChanges[0].Text
+					edited = strings.Contains(text, "// edited")
+				}
+				if isLogosPath(path) || !strings.Contains(text, "os.ReadFile(path)") || strings.Contains(text, "ReadFile(path)?") {
+					t.Errorf("gopls received %s for %q without valid lowering: %q", m.Method, doc.URI, text)
+				}
+			}
+			if realOpens != 1 {
+				t.Errorf("gopls received %d opens with the real Go source, want 1", realOpens)
+			}
+			if !edited {
+				t.Error("gopls did not receive the edited lowering alongside the real Go document")
+			}
+		})
+	}
+}

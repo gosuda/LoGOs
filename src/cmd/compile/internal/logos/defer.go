@@ -27,19 +27,35 @@ type capturePiece struct {
 	multi     []string
 	takeAddr  bool
 	takeDeref bool
+	bindEarly bool
 	nilCheck  bool
+	typ       types2.Type // the captured value's type when expr is a synthetic selector
 }
 
 type callPlan struct {
-	fun      capturePiece
-	args     []capturePiece
-	typeArgs []capturePiece
-	dots     bool
-	end      int
-	isMethod bool
-	recv     capturePiece
-	method   string
+	fun         capturePiece
+	args        []capturePiece
+	typeArgs    []capturePiece
+	dots        bool
+	end         int
+	isMethod    bool
+	recv        capturePiece
+	method      string
+	inferMethod bool
+	early       []syntax.Stmt
+	checkFault  syntax.Stmt
+	// late is the dereferenced receiver copy bound after the arguments;
+	// hasLate reports whether the split applies.
+	late    capturePiece
+	hasLate bool
 }
+
+type deferMode int
+
+const (
+	deferErrorChecked deferMode = iota
+	deferScope
+)
 
 func typeFlagsOf(fl *fileLower, e syntax.Expr) (builtin, isType bool) {
 	info := fl.pkg.info
@@ -62,7 +78,7 @@ func isBuiltinExpr(fc *funcLower, e syntax.Expr) bool {
 	return builtin
 }
 
-func (fc *funcLower) planCall(call *syntax.CallExpr) (*callPlan, bool) {
+func (fc *funcLower) planCall(pos syntax.Pos, call *syntax.CallExpr, mode deferMode) (*callPlan, bool) {
 	fl := fc.fl
 	src := fl.src
 	lparen := fl.off(call.Pos())
@@ -81,10 +97,10 @@ func (fc *funcLower) planCall(call *syntax.CallExpr) (*callPlan, bool) {
 		return nil, false
 	}
 	fun.text = fl.lazyText(span{start: fun.start, end: fun.end})
-	if recv, method, ok := fc.methodRecv(call); ok {
+	plan.fun = fun
+	if sel, s, ok := fc.methodSelection(call); ok {
 		plan.isMethod = true
-		plan.recv = recv
-		plan.method = method
+		plan.method = sel.Sel.Value
 		if index, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
 			args := syntax.UnpackListExpr(index.Index)
 			types, ok := splitCall(src, fl.off(index.Pos()))
@@ -103,16 +119,30 @@ func (fc *funcLower) planCall(call *syntax.CallExpr) (*callPlan, bool) {
 				})
 			}
 		}
+		decision := fc.deferredReceiver(call, mode, nil, fun.end)
+		if decision.refused {
+			return nil, false
+		}
+		fc.planMethodRecv(pos, plan, call, sel, s, decision)
 	} else {
 		fun.capture = !isBuiltinExpr(fc, call.Fun) && !genericTarget(fc, call.Fun)
 		if fun.capture {
 			fun.single = fc.nextFun()
 		}
+		plan.fun = fun
 	}
-	plan.fun = fun
+	fc.planArgs(plan, call, split.args)
+	if plan.inferMethod {
+		fc.bindInferredMethod(plan, call)
+	}
+	return plan, true
+}
+
+func (fc *funcLower) planArgs(plan *callPlan, call *syntax.CallExpr, args []span) {
+	fl := fc.fl
 	for i, raw := range call.ArgList {
 		arg := capturePiece{expr: raw}
-		trimmed := trimSpan(src, span{start: split.args[i].start, end: split.args[i].end})
+		trimmed := trimSpan(fl.src, args[i])
 		arg.start = trimmed.start
 		arg.end = trimmed.end
 		arg.text = fl.lazyText(trimmed)
@@ -128,7 +158,6 @@ func (fc *funcLower) planCall(call *syntax.CallExpr) (*callPlan, bool) {
 		}
 		plan.args = append(plan.args, arg)
 	}
-	return plan, true
 }
 
 func (fc *funcLower) calleeFunc(fun syntax.Expr) (*types2.Func, bool) {
@@ -146,9 +175,9 @@ func (fc *funcLower) calleeFunc(fun syntax.Expr) (*types2.Func, bool) {
 }
 
 func genericTarget(fc *funcLower, fun syntax.Expr) bool {
+	// Both indexing and instantiation use IndexExpr. Only a generic
+	// function can remain at the call for argument type inference.
 	if index, ok := syntax.Unparen(fun).(*syntax.IndexExpr); ok {
-		// Both indexing and instantiation use IndexExpr. Only a generic
-		// function can remain at the call for argument type inference.
 		fun = index.X
 	}
 	fn, ok := fc.calleeFunc(fun)
@@ -156,55 +185,65 @@ func genericTarget(fc *funcLower, fun syntax.Expr) bool {
 		return false
 	}
 	sig, ok := fn.Type().(*types2.Signature)
-	if !ok || sig.TypeParams() == nil {
-		return false
-	}
-	return sig.TypeParams().Len() > 0
+	return ok && sig.TypeParams() != nil && sig.TypeParams().Len() > 0
 }
 
-func (fc *funcLower) planScopeCall(call *syntax.CallExpr) (*callPlan, bool) {
-	plan, ok := fc.planCall(call)
-	if ok && plan.fun.capture {
+func (fc *funcLower) planScopeCall(pos syntax.Pos, call *syntax.CallExpr) (*callPlan, bool) {
+	plan, ok := fc.planCall(pos, call, deferScope)
+	if ok && !plan.isMethod && plan.fun.capture {
 		_, static := fc.calleeFunc(plan.fun.expr)
 		plan.fun.capture = !static
 	}
 	return plan, ok
 }
 
-func (fc *funcLower) methodRecv(call *syntax.CallExpr) (capturePiece, string, bool) {
-	fl := fc.fl
-	fun := syntax.Unparen(call.Fun)
-	if index, ok := fun.(*syntax.IndexExpr); ok {
-		fun = syntax.Unparen(index.X)
+func planFunBinding(plan *callPlan, tw *twin) ([]syntax.Expr, []syntax.Expr) {
+	if !plan.isMethod || !plan.fun.capture {
+		return nil, nil
 	}
-	sel, ok := fun.(*syntax.SelectorExpr)
-	if !ok || sel.Sel == nil {
-		return capturePiece{}, "", false
+	return nameList(plan.fun), valList(plan.fun, tw)
+}
+
+// callCaptureNames returns the names the deferred call reads at exit.
+// A materialized method value is called through its own name, so the
+// receiver snapshot is not read again and must not be copied.
+func callCaptureNames(plan *callPlan) []syntax.Expr {
+	var out []syntax.Expr
+	if !plan.isMethod || plan.fun.capture {
+		out = nameList(plan.fun)
+	} else if plan.hasLate {
+		out = nameList(plan.late)
+	} else {
+		out = nameList(plan.recv)
 	}
-	info := fl.pkg.info
-	if info == nil {
-		return capturePiece{}, "", false
+	for _, arg := range plan.args {
+		out = append(out, nameList(arg)...)
 	}
-	s, ok := info.Selections[sel]
-	if !ok || s.Kind() != types2.MethodVal {
-		return capturePiece{}, "", false
+	return out
+}
+
+func (fc *funcLower) captureStmts(pos syntax.Pos, plan *callPlan, tw *twin, names, vals []syntax.Expr, bind func(syntax.Pos, []syntax.Expr, []syntax.Expr) *syntax.AssignStmt) []syntax.Stmt {
+	var out []syntax.Stmt
+	if len(names) > 0 {
+		if plan.isMethod && plan.recv.bindEarly {
+			out = append(out, bind(pos, names[:1], vals[:1]))
+			out = append(out, plan.early...)
+			names, vals = names[1:], vals[1:]
+		}
+		if len(names) > 0 {
+			out = append(out, bind(pos, names, vals))
+		}
 	}
-	receiverCall := *call
-	receiverCall.Fun = sel
-	rspan := fl.receiverSpan(&receiverCall)
-	recv := capturePiece{expr: sel.X, capture: true}
-	recv.start = rspan.start
-	recv.end = rspan.end
-	recv.text = fl.lazyText(rspan)
-	recv.single = fc.nextFun()
-	fc.bindRecv(&recv, s, sel.X)
-	if recv.takeAddr {
-		recv.text = cat(gen("&"), recv.text)
+	if plan.hasLate {
+		out = append(out, bind(pos, nameList(plan.late), valList(plan.late, tw)))
 	}
-	if recv.takeDeref {
-		recv.text = cat(gen("*"), recv.text)
+	if plan.checkFault != nil {
+		out = append(out, plan.checkFault)
 	}
-	return recv, sel.Sel.Value, true
+	if fn, fv := planFunBinding(plan, tw); len(fn) > 0 {
+		out = append(out, bind(pos, fn, fv))
+	}
+	return out
 }
 
 func (fc *funcLower) bindRecv(recv *capturePiece, s *types2.Selection, x syntax.Expr) {
@@ -214,8 +253,9 @@ func (fc *funcLower) bindRecv(recv *capturePiece, s *types2.Selection, x syntax.
 	}
 	recv.expr = effX
 	recv.text = effText
-	if _, isParam := types2.Unalias(effT).(*types2.TypeParam); !isParam {
-		if _, ok := effT.Underlying().(*types2.Interface); ok {
+	recv.typ = effT
+	if _, isParam := stripTypeWrappers(effT).(*types2.TypeParam); !isParam {
+		if _, ok := stripTypeWrappers(effT).Underlying().(*types2.Interface); ok {
 			recv.nilCheck = true
 			return
 		}
@@ -229,7 +269,7 @@ func (fc *funcLower) bindRecv(recv *capturePiece, s *types2.Selection, x syntax.
 		return
 	}
 	_, wantPtr := types2.Unalias(sig.Recv().Type()).(*types2.Pointer)
-	_, havePtr := types2.Unalias(effT).(*types2.Pointer)
+	_, havePtr := stripTypeWrappers(effT).(*types2.Pointer)
 	switch {
 	case wantPtr && !havePtr:
 		recv.takeAddr = true
@@ -249,9 +289,9 @@ func (fc *funcLower) recvTarget(s *types2.Selection, x syntax.Expr, text otext) 
 	}
 	expr := x
 	for _, fi := range idx[:len(idx)-1] {
-		st := ctChainBaseType(typ)
+		st := stripTypeWrappers(typ)
 		if ptr, ok := st.(*types2.Pointer); ok {
-			st = ctChainBaseType(ptr.Elem())
+			st = stripTypeWrappers(ptr.Elem())
 		}
 		strct, ok := structUnderlying(st).(*types2.Struct)
 		if !ok || fi < 0 || fi >= strct.NumFields() {
@@ -351,24 +391,39 @@ func (fc *funcLower) checkPair(plan *callPlan, cpos syntax.Pos) ([]syntax.Stmt, 
 // accepts.
 func (fc *funcLower) definePieces(plan *callPlan, tw *twin, cpos syntax.Pos) []syntax.Stmt {
 	var pieces []capturePiece
-	var argIdx []int
 	if plan.isMethod {
 		pieces = append(pieces, plan.recv)
-		argIdx = append(argIdx, -1)
 	} else if plan.fun.capture {
 		pieces = append(pieces, plan.fun)
-		argIdx = append(argIdx, -1)
 	}
-	for i, arg := range plan.args {
+	for _, arg := range plan.args {
 		pieces = append(pieces, arg)
-		argIdx = append(argIdx, i)
 	}
-	sig := fc.callSignature(plan)
+	out := fc.defineOperands(plan, pieces, fc.callSignature(plan), tw, cpos)
+	// The late dereferenced copy binds after the arguments and
+	// before the method value.
+	if plan.hasLate {
+		out = append(out, defineOf(cpos, nameList(plan.late), valList(plan.late, tw)))
+	}
+	if plan.checkFault != nil {
+		out = append(out, plan.checkFault)
+	}
+	if fn, fv := planFunBinding(plan, tw); len(fn) > 0 {
+		out = append(out, defineOf(cpos, fn, fv))
+	}
+	return out
+}
+
+func (fc *funcLower) defineOperands(plan *callPlan, pieces []capturePiece, sig *types2.Signature, tw *twin, cpos syntax.Pos) []syntax.Stmt {
 	const (
 		piecePure = iota
 		pieceCall
 		pieceAlone
 	)
+	argStart := len(pieces) - len(plan.args)
+	if argStart < 0 {
+		argStart = 0
+	}
 	kind := make([]int, len(pieces))
 	for j, piece := range pieces {
 		if !piece.capture {
@@ -383,13 +438,18 @@ func (fc *funcLower) definePieces(plan *callPlan, tw *twin, cpos syntax.Pos) []s
 			continue
 		}
 		var param types2.Type
-		if argIdx[j] >= 0 {
-			param = sigParamType(sig, argIdx[j], len(plan.args), plan.dots)
+		if i := j - argStart; i >= 0 {
+			param = sigParamType(sig, i, len(plan.args), plan.dots)
 		}
 		if fc.ifaceLitCopy(piece.expr, param) {
 			kind[j] = pieceAlone
 			continue
 		}
+	}
+	// Only an unsplit early-binding receiver (a call-bearing promoted
+	// interface) takes its own statement before the arguments.
+	if argStart != 0 && plan.isMethod && plan.recv.bindEarly && len(kind) > 0 {
+		kind[0] = pieceAlone
 	}
 	var out []syntax.Stmt
 	var names, vals []syntax.Expr
@@ -406,6 +466,9 @@ func (fc *funcLower) definePieces(plan *callPlan, tw *twin, cpos syntax.Pos) []s
 		if kind[j] == pieceAlone {
 			flush()
 			out = append(out, defineOf(cpos, nameList(piece), valList(piece, tw)))
+			if j == 0 && argStart != 0 {
+				out = append(out, plan.early...)
+			}
 			continue
 		}
 		names = append(names, nameList(piece)...)
@@ -429,6 +492,15 @@ func (fc *funcLower) definePieces(plan *callPlan, tw *twin, cpos syntax.Pos) []s
 // callSignature returns the callee signature for a planned call, or nil
 // when the callee is not statically known.
 func (fc *funcLower) callSignature(plan *callPlan) *types2.Signature {
+	// The materialized selector is synthetic and has no checker entry, so
+	// its signature comes from the recorded method value type; implicit
+	// interface boxing of the arguments depends on it.
+	if plan.isMethod && plan.fun.capture {
+		if sig, ok := types2.Unalias(plan.fun.typ).(*types2.Signature); ok {
+			return sig
+		}
+		return nil
+	}
 	if isBuiltinExpr(fc, plan.fun.expr) {
 		return nil
 	}
@@ -618,14 +690,24 @@ func (fc *funcLower) planUses(plan *callPlan, tw *twin) (syntax.Expr, []syntax.E
 	var fun syntax.Expr
 	var args, names, vals []syntax.Expr
 	if plan.isMethod {
-		fun = selOf(plan.fun.expr.Pos(), use(plan.recv, pieceNames(plan.recv)), plan.method)
-		if len(plan.typeArgs) > 0 {
-			pos := syntax.Unparen(plan.fun.expr).Pos()
-			args := make([]syntax.Expr, len(plan.typeArgs))
-			for i, arg := range plan.typeArgs {
-				args[i] = nameOf(arg.expr.Pos(), arg.single)
+		if plan.fun.capture {
+			fun = use(plan.fun, nil)
+		} else {
+			recv := plan.recv
+			recvNames := pieceNames(plan.recv)
+			if plan.hasLate {
+				recv = plan.late
+				recvNames = nil
 			}
-			fun = at(&syntax.IndexExpr{X: fun, Index: listOf(pos, args)}, pos)
+			fun = selOf(plan.fun.expr.Pos(), use(recv, recvNames), plan.method)
+			if len(plan.typeArgs) > 0 {
+				pos := syntax.Unparen(plan.fun.expr).Pos()
+				args := make([]syntax.Expr, len(plan.typeArgs))
+				for i, arg := range plan.typeArgs {
+					args[i] = nameOf(arg.expr.Pos(), arg.single)
+				}
+				fun = at(&syntax.IndexExpr{X: fun, Index: listOf(pos, args)}, pos)
+			}
 		}
 		names = append(names, nameList(plan.recv)...)
 		vals = append(vals, valList(plan.recv, tw)...)
@@ -699,7 +781,14 @@ func valList(piece capturePiece, tw *twin) []syntax.Expr {
 	if tw == nil {
 		return []syntax.Expr{wrapRecv(piece)}
 	}
-	return []syntax.Expr{tw.mark(piece.expr.Pos(), piece.text)}
+	text := piece.text
+	switch {
+	case piece.takeAddr:
+		text = cat(gen("&"), text)
+	case piece.takeDeref:
+		text = cat(gen("*"), text)
+	}
+	return []syntax.Expr{tw.mark(piece.expr.Pos(), text)}
 }
 
 func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *syntax.CallExpr) []syntax.Stmt {
@@ -708,11 +797,10 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	cpos := syntax.StartPos(s)
 	stmtOff := fl.off(cpos)
 	spanEnd := skipCloseParens(fl.src, fl.off(t.Pos())+1)
-	if w, ok := fl.optDeferGoPend[call]; ok && w.isTry {
-		delete(fl.optDeferGoPend, call)
-		return fc.lowerOptDeferTryGuarded(call, w, cpos, span{stmtOff, spanEnd})
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		return fc.lowerOptionalCleanup(call, w, s, "", stmtOff, gen(""))
 	}
-	plan, ok := fc.planCall(call)
+	plan, ok := fc.planCall(cpos, call, deferErrorChecked)
 	if !ok {
 		return []syntax.Stmt{s}
 	}
@@ -727,18 +815,51 @@ func (fc *funcLower) lowerDeferTry(s *syntax.CallStmt, t *syntax.TryExpr, call *
 	return scoped(cpos, headN)
 }
 
-func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGoWork, pos syntax.Pos, whole span) []syntax.Stmt {
+func (fc *funcLower) optBindAfterArgs(w optDeferGoWork) bool {
+	outer := optElemBase(w.ox.Elem)
+	obj, _, _ := types2.LookupFieldOrMethod(outer, true, fc.fl.pkg.tpkg, w.osel.Sel.Value)
+	fn, ok := obj.(*types2.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fn.Type().(*types2.Signature)
+	if !ok || sig.Recv() == nil {
+		return false
+	}
+	return !isPtrType(sig.Recv().Type()) && isPtrType(outer)
+}
+
+func (fc *funcLower) groupCleanupOperand(top groupFrame, pos syntax.Pos, operand *syntax.Expr) *groupHoist {
+	h := fc.newGroupHoist(top, fc.fl.off(pos))
+	h.pos = pos
+	mark := fc.hoistSubMark()
+	*operand = h.expr(*operand)
+	fc.hoistSubEmit(fc.hoistSubTake(mark))
+	return h
+}
+
+func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGoWork, pos syntax.Pos, whole span, leading otext, receive *groupHoist) []syntax.Stmt {
 	fl := fc.fl
 	g := fl.optGuard(call, w.osel, w.ox, w.lv)
 	g.captureCallee(fl)
+	bindText := g.text
+	bindAfterArgs := fc.optBindAfterArgs(w)
+	if receive != nil {
+		g.pre = append(g.pre, receive.native...)
+		g.text = cat(g.text, receive.render())
+	}
 	g.splitTuple(fl, call, fl.moveOptReceiver, nil)
 	call.Fun = g.fun
 	define, recv, captured := w.bindReceiver(fl, func(r span, _ string) otext { return fl.lazyText(r) }, "")
 	pre, declarations := fc.captureOptArgs(call, g.argsBound)
 	g.pre = append(g.pre, pre...)
+	if bindAfterArgs && len(g.pre) > 0 {
+		bind := g.pre[0]
+		g.pre = append(slices.Clone(g.pre[1:]), bind)
+	}
 	lparen, rparen := fl.findCallParens(fl.off(call.Pos()))
 	args := span{lparen, rparen + 1}
-	prefix := leftoverComments(fl, whole, []span{recv, args})
+	prefix := cat(leading, leftoverComments(fl, whole, []span{recv, args}))
 	tw := &twin{}
 	invoke := tw.mark(pos, cat(gen(g.callee), fl.lazyText(args)))
 	n := fc.callResults(call)
@@ -747,8 +868,12 @@ func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGo
 		check := errCheckInitOf(pos, blankNames(pos, n), expr, nameOf(pos, err), joinAssign(pos, fc.errName, err))
 		return deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{check}), nil))
 	}
-	fl.addT(whole.start, whole.end, cat(prefix, gen("if "+w.lv+" := "), captured, gen("; "+g.test+" { "), g.text,
-		gen(declarations), renderText([]syntax.Stmt{checked(invoke)}, tw.subs), gen(" }")))
+	head := cat(g.text, gen(declarations))
+	if bindAfterArgs {
+		head = cat(g.text.slice(len(bindText.s), len(g.text.s)), gen(declarations), bindText)
+	}
+	fl.addT(whole.start, whole.end, cat(prefix, gen("if "+w.lv+" := "), captured, gen("; "+g.test+" { "), head,
+		renderText([]syntax.Stmt{checked(invoke)}, tw.subs), gen(" }")))
 	var deferred syntax.Stmt
 	if n == 0 {
 		deferred = deferOf(pos, callOf(pos, rtSel(pos, "DeferTry"), []syntax.Expr{addrOf(pos, nameOf(pos, fc.errName)), call}))
@@ -756,6 +881,244 @@ func (fc *funcLower) lowerOptDeferTryGuarded(call *syntax.CallExpr, w optDeferGo
 		deferred = checked(call)
 	}
 	return []syntax.Stmt{ifOf(pos, define, g.cond, append(g.pre, deferred))}
+}
+
+func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWork, stmt syntax.Stmt, slot string, stmtOff int, prefix otext) []syntax.Stmt {
+	fl := fc.fl
+	cpos := stmt.Pos()
+	mode := deferErrorChecked
+	if slot != "" {
+		mode = deferScope
+	}
+	d := fc.deferredReceiver(call, mode, w.ox, fl.off(w.osel.Sel.Pos())+len(w.osel.Sel.Value))
+	if d.refused {
+		return nil
+	}
+	delete(fl.optDeferGoPend, call)
+	var before []syntax.Stmt
+	var receives []*groupHoist
+	if top, ok := fc.groupChanTop(); ok {
+		if fl.groupNodesHaveRecv(w.nx) {
+			h := fc.groupCleanupOperand(top, cpos, &w.nx)
+			w.osel.X = w.nx
+			before = h.native
+			prefix = cat(prefix, h.render())
+		}
+		for i, arg := range call.ArgList {
+			if fl.groupNodesHaveRecv(arg) {
+				if receives == nil {
+					receives = make([]*groupHoist, len(call.ArgList))
+				}
+				receives[i] = fc.groupCleanupOperand(top, cpos, &call.ArgList[i])
+			}
+		}
+	}
+	errStmt, conditional := stmt.(*syntax.ErrdeferStmt)
+	if cs, ok := stmt.(*syntax.CallStmt); ok && w.isTry && !conditional && slot == "" && !d.promoted && !d.generic && len(receives) <= 1 {
+		fl.needRT = true
+		var receive *groupHoist
+		if len(receives) == 1 {
+			receive = receives[0]
+		}
+		whole := span{stmtOff, skipCloseParens(fl.src, fl.off(syntax.Unparen(cs.Call).(*syntax.TryExpr).Pos())+1)}
+		return append(before, fc.lowerOptDeferTryGuarded(call, w, syntax.StartPos(cs), whole, prefix, receive)...)
+	}
+	parts, valid := splitCall(fl.src, fl.off(call.Pos()))
+	if !valid || len(parts.args) != len(call.ArgList) {
+		return []syntax.Stmt{stmt}
+	}
+	spanEnd := skipCloseParens(fl.src, parts.end)
+	if w.isTry {
+		fl.needRT = true
+		var expr syntax.Expr
+		if conditional {
+			expr = errStmt.Call
+		} else {
+			expr = stmt.(*syntax.CallStmt).Call
+		}
+		spanEnd = skipCloseParens(fl.src, fl.off(syntax.Unparen(expr).(*syntax.TryExpr).Pos())+1)
+	}
+	pos := w.osel.Pos()
+	method := w.osel.Sel.Value
+	xStart := fl.off(w.rpos)
+	xEnd := lastTokenEnd(fl.src, xStart, fl.off(pos))
+	recvText := fl.lazyText(span{start: xStart, end: xEnd})
+	recvName := nameOf(pos, w.lv)
+	var cond, calleeN syntax.Expr
+	var condT, accSuffix string
+	if types2.LogosOptionIsBare(w.ox.Elem) {
+		cond, condT = notNil(pos, nameOf(pos, w.lv)), w.lv+" != nil"
+		calleeN, accSuffix = fl.selectAccessBare(recvName, w.osel)
+	} else {
+		cond, condT = selOf(pos, nameOf(pos, w.lv), "Present"), w.lv+".Present"
+		calleeN, accSuffix = fl.selectAccessPresent(recvName, w.osel)
+	}
+	if fl.pkg.info != nil {
+		if field, ok := fl.pkg.info.Uses[w.osel.Sel].(*types2.Var); ok && field != nil {
+			if inner := fl.asOption(field.Type()); inner != nil {
+				if types2.LogosOptionIsBare(inner.Elem) {
+					cond = at(&syntax.Operation{Op: syntax.AndAnd, X: cond, Y: notNil(pos, calleeN)}, pos)
+					condT += " && " + w.lv + accSuffix + " != nil"
+				} else {
+					cond = at(&syntax.Operation{Op: syntax.AndAnd, X: cond, Y: selOf(pos, calleeN, "Present")}, pos)
+					condT += " && " + w.lv + accSuffix + ".Present"
+					calleeN = selOf(pos, calleeN, "Value")
+					accSuffix += ".Value"
+				}
+			}
+		}
+	}
+	selEnd := fl.off(w.osel.Sel.Pos()) + len(method)
+	plan := &callPlan{dots: call.HasDots, end: spanEnd, isMethod: true, method: method}
+	plan.fun = capturePiece{expr: call.Fun, start: xStart, end: selEnd}
+	plan.recv = capturePiece{expr: w.nx, capture: true, single: w.lv, start: xStart, end: xEnd, text: recvText}
+	plan.recv.takeAddr = fl.optReceiverAddress(w.osel)
+	fc.planArgs(plan, call, parts.args)
+	tw := &twin{}
+	_, argN, _, _ := fc.planUses(plan, nil)
+	_, argT, _, _ := fc.planUses(plan, tw)
+	sig := fl.optCallSig(w.osel)
+	var boxedN, boxedT []syntax.Stmt
+	if len(plan.args) == 1 && len(plan.args[0].multi) > 0 {
+		piece := plan.args[0]
+		tuple := fl.pkg.info.TypeOf(piece.expr).(*types2.Tuple)
+		for i, raw := range piece.multi {
+			target := fl.paramTarget(sig.Params(), sig.Variadic(), plan.dots, tuple.Len(), i)
+			value, head, tail := fl.wrapParts(argN[i], tuple.At(i).Type(), target, piece.expr.Pos())
+			if value == argN[i] {
+				continue
+			}
+			name := fc.nextArg()
+			boxedN = append(boxedN, defineOf(cpos, []syntax.Expr{nameOf(cpos, name)}, []syntax.Expr{value}))
+			boxedT = append(boxedT, defineOf(cpos, []syntax.Expr{nameOf(cpos, name)}, []syntax.Expr{tw.mark(cpos, gen(head+raw+tail))}))
+			argN[i], argT[i] = nameOf(cpos, name), nameOf(cpos, name)
+		}
+	}
+	calleeT := cat(gen(w.lv), gen(accSuffix))
+	if d.earlyInterface && len(call.ArgList) != 0 {
+		base := calleeN.(*syntax.SelectorExpr).X
+		if d.accessible {
+			tmp := fc.nextFun()
+			plan.early = []syntax.Stmt{defineOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{d.projectInterface(base)})}
+			calleeN, calleeT = selOf(pos, nameOf(pos, tmp), method), gen(tmp+"."+method)
+		} else {
+			plan.fun.capture, plan.fun.typ = true, fl.optCallSig(w.osel)
+			if !types2.LogosOptionIsBare(w.ox.Elem) {
+				plan.recv.single = fc.nextFun()
+				plan.early = []syntax.Stmt{defineOf(pos, nameList(plan.recv), []syntax.Expr{addrOf(pos, base)})}
+			}
+			fc.projectPrivateInterface(cpos, plan, d)
+			calleeN, calleeT = plan.fun.expr, plan.fun.text
+			plan.recv.single = w.lv
+		}
+	}
+	_, isSelector := calleeN.(*syntax.SelectorExpr)
+	instantiated := (d.promoted || d.generic) && isSelector
+	var typePieces []capturePiece
+	if instantiated {
+		if index, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
+			args := syntax.UnpackListExpr(index.Index)
+			types, ok := splitCall(fl.src, fl.off(index.Pos()))
+			if !ok || len(types.args) != len(args) {
+				instantiated = false
+			} else {
+				names := fc.nextTemps(len(args))
+				for i, arg := range args {
+					part := types.args[i]
+					// An earlier type lowering may insert a prefix at this
+					// boundary. It belongs to the type moved into the alias.
+					head := drainOwnedAt(fl.ownerOfInsertion(part.start), part.start, 0)
+					typePieces = append(typePieces, capturePiece{
+						expr: arg, text: cat(head, fl.lazyText(part)), start: part.start,
+						end: part.end, single: names[i],
+					})
+				}
+			}
+		}
+	}
+	if instantiated {
+		typePieces = append(typePieces, d.suffix...)
+	}
+	instantiated = len(typePieces) > 0
+	if instantiated {
+		args := make([]syntax.Expr, len(typePieces))
+		names := make([]string, len(typePieces))
+		for i, piece := range typePieces {
+			args[i] = nameOf(pos, piece.single)
+			names[i] = piece.single
+		}
+		calleeN = at(&syntax.IndexExpr{X: calleeN, Index: listOf(pos, args)}, pos)
+		calleeT = cat(calleeT, gen("["+strings.Join(names, ", ")+"]"))
+	}
+	if d.infer {
+		plan.fun.expr, plan.fun.text = calleeN, calleeT
+		plan.fun.capture, plan.fun.typ = true, fl.optCallSig(w.osel)
+		fc.bindInferredMethod(plan, call)
+		calleeN, calleeT = plan.fun.expr, plan.fun.text
+	}
+	bindAfterArgs := d.promoted || d.infer || fc.optBindAfterArgs(w)
+	fTmp := fc.nextFun()
+	inGuard := func(callee syntax.Expr, args []syntax.Expr, tw *twin) []syntax.Stmt {
+		body := slices.Clone(plan.early)
+		bind := defineOf(cpos, []syntax.Expr{nameOf(cpos, fTmp)}, []syntax.Expr{callee})
+		if instantiated {
+			declPlan := *plan
+			declPlan.typeArgs = typePieces
+			body = append(body, planTypeDecls(&declPlan, tw)...)
+		}
+		if !bindAfterArgs {
+			body = append(body, bind)
+		}
+		if receives == nil {
+			body = append(body, fc.defineOperands(plan, plan.args, sig, tw, cpos)...)
+		} else {
+			for i, arg := range plan.args {
+				if h := receives[i]; h != nil {
+					if tw == nil {
+						body = append(body, h.native...)
+					} else {
+						body = append(body, exprStmtOf(cpos, tw.mark(cpos, h.render())))
+					}
+				}
+				if arg.capture {
+					body = append(body, defineOf(cpos, nameList(arg), valList(arg, tw)))
+				}
+			}
+		}
+		if tw == nil {
+			body = append(body, boxedN...)
+		} else {
+			body = append(body, boxedT...)
+		}
+		if plan.checkFault != nil {
+			body = append(body, plan.checkFault)
+		}
+		if bindAfterArgs {
+			body = append(body, bind)
+		}
+		invoke := callOf(cpos, nameOf(cpos, fTmp), args)
+		invoke.HasDots = call.HasDots
+		action := syntax.Stmt(exprStmtOf(cpos, invoke))
+		if w.isTry {
+			inner := "_logos_e"
+			action = errCheckInitOf(cpos, blankNames(cpos, fc.callResults(call)), invoke, nameOf(cpos, inner), joinAssign(cpos, fc.errName, inner))
+		}
+		if conditional {
+			return fc.guardedDefer(cpos, []syntax.Stmt{action}, body)
+		}
+		closure := deferClosure(cpos, []syntax.Stmt{action})
+		if slot != "" {
+			return append(body, assignOf(cpos, []syntax.Expr{nameOf(cpos, slot)}, []syntax.Expr{closure}))
+		}
+		return append(body, deferOf(cpos, callOf(cpos, closure, nil)))
+	}
+	recvDefN := defineOf(cpos, nameList(plan.recv), valList(plan.recv, nil))
+	recvDefT := defineOf(cpos, nameList(plan.recv), valList(plan.recv, tw))
+	inGuardN := inGuard(calleeN, argN, nil)
+	inGuardT := inGuard(tw.mark(pos, calleeT), argT, tw)
+	kept := leftoverComments(fl, span{start: stmtOff, end: spanEnd}, planSpans(plan))
+	fl.addT(stmtOff, spanEnd, cat(prefix, kept, gen("{ "), renderText([]syntax.Stmt{recvDefT}, tw.subs), gen("if "+condT+" { "), renderText(inGuardT, tw.subs), gen(" } }")))
+	return append(before, scoped(cpos, []syntax.Stmt{recvDefN, ifOf(cpos, nil, cond, inGuardN)})...)
 }
 
 func (fc *funcLower) lowerErrdefer(s *syntax.ErrdeferStmt) []syntax.Stmt {
@@ -770,7 +1133,10 @@ func (fc *funcLower) lowerErrdefer(s *syntax.ErrdeferStmt) []syntax.Stmt {
 	if !ok {
 		return []syntax.Stmt{s}
 	}
-	plan, planned := fc.planCall(call)
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		return fc.lowerOptionalCleanup(call, w, s, "", stmtOff, gen(""))
+	}
+	plan, planned := fc.planCall(cpos, call, deferErrorChecked)
 	if !planned {
 		return []syntax.Stmt{s}
 	}
@@ -783,11 +1149,11 @@ func (fc *funcLower) lowerErrdefer(s *syntax.ErrdeferStmt) []syntax.Stmt {
 	callT.HasDots = plan.dots
 	bodyN := []syntax.Stmt{exprStmtOf(cpos, callN)}
 	bodyT := []syntax.Stmt{exprStmtOf(cpos, callT)}
-	native := append(planTypeDecls(plan, nil), fc.guardedDefer(cpos, bodyN, capNamesN, capValsN)...)
+	native := append(planTypeDecls(plan, nil), fc.guardedDefer(cpos, bodyN, fc.captureStmts(cpos, plan, nil, capNamesN, capValsN, defineOf))...)
 	if plan.isMethod && plan.recv.nilCheck {
 		native = spliceRecvCheck(native, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
 	}
-	text := append(planTypeDecls(plan, tw), fc.guardedDefer(cpos, bodyT, capNamesT, capValsT)...)
+	text := append(planTypeDecls(plan, tw), fc.guardedDefer(cpos, bodyT, fc.captureStmts(cpos, plan, tw, capNamesT, capValsT, defineOf))...)
 	if plan.isMethod && plan.recv.nilCheck {
 		text = spliceRecvCheck(text, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
 	}
@@ -802,7 +1168,10 @@ func (fc *funcLower) lowerErrdeferTry(s *syntax.ErrdeferStmt, t *syntax.TryExpr,
 	if !ok {
 		return []syntax.Stmt{s}
 	}
-	plan, planned := fc.planCall(call)
+	if w, ok := fl.optDeferGoPend[call]; ok {
+		return fc.lowerOptionalCleanup(call, w, s, "", stmtOff, gen(""))
+	}
+	plan, planned := fc.planCall(cpos, call, deferErrorChecked)
 	if !planned {
 		return []syntax.Stmt{s}
 	}
@@ -810,8 +1179,8 @@ func (fc *funcLower) lowerErrdeferTry(s *syntax.ErrdeferStmt, t *syntax.TryExpr,
 	native, textStmts, tw := fc.checkPair(plan, cpos)
 	bodyN := []syntax.Stmt{native[len(native)-1]}
 	bodyT := []syntax.Stmt{textStmts[len(textStmts)-1]}
-	headN := append(slices.Clone(native[:len(native)-1]), fc.guardedDefer(cpos, bodyN, nil, nil)[0])
-	headT := append(slices.Clone(textStmts[:len(textStmts)-1]), fc.guardedDefer(cpos, bodyT, nil, nil)[0])
+	headN := append(slices.Clone(native[:len(native)-1]), fc.guardedDefer(cpos, bodyN, nil)[0])
+	headT := append(slices.Clone(textStmts[:len(textStmts)-1]), fc.guardedDefer(cpos, bodyT, nil)[0])
 	if plan.isMethod && plan.recv.nilCheck {
 		headN = spliceRecvCheck(headN, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
 		headT = spliceRecvCheck(headT, ifaceNilCheckStmt(cpos, plan.recv.single, plan.method))
@@ -820,14 +1189,11 @@ func (fc *funcLower) lowerErrdeferTry(s *syntax.ErrdeferStmt, t *syntax.TryExpr,
 	return scoped(cpos, headN)
 }
 
-func (fc *funcLower) guardedDefer(cpos syntax.Pos, body []syntax.Stmt, capNames, capVals []syntax.Expr) []syntax.Stmt {
+func (fc *funcLower) guardedDefer(cpos syntax.Pos, body []syntax.Stmt, binds []syntax.Stmt) []syntax.Stmt {
 	guarded := guardedJoin(cpos, fc.okName, fc.errName, body)
 	closure := deferClosure(cpos, []syntax.Stmt{guarded})
 	deferStmt := deferOf(cpos, callOf(cpos, closure, nil))
-	if len(capNames) == 0 {
-		return []syntax.Stmt{deferStmt}
-	}
-	return []syntax.Stmt{defineOf(cpos, capNames, capVals), deferStmt}
+	return append(slices.Clone(binds), deferStmt)
 }
 
 func scoped(pos syntax.Pos, stmts []syntax.Stmt) []syntax.Stmt {
@@ -1146,12 +1512,16 @@ func (w ctWalker) lowerCleanupCallSyntax(stmt syntax.Stmt, lower func(syntax.Exp
 		expr = try.X
 	}
 	call := syntax.Unparen(expr).(*syntax.CallExpr)
+	d := w.deferredReceiver(call, deferErrorChecked, nil, 0)
+	if d.refused {
+		return nil
+	}
 	n := 0
 	if propagates {
 		n = w.tryValueCount(try, call)
 	}
 	lowerCall := func(call *syntax.CallExpr) []syntax.Stmt {
-		return w.cleanupDeferSyntax(stmt, call, n, conditional, propagates, lower)
+		return w.cleanupDeferSyntax(stmt, call, n, conditional, propagates, lower, d)
 	}
 	if out, ok := w.ctOptionCleanup(call, lowerCall); ok {
 		return []syntax.Stmt{blockEndingAt(pos, syntax.EndPos(stmt), out)}
@@ -1159,11 +1529,11 @@ func (w ctWalker) lowerCleanupCallSyntax(stmt syntax.Stmt, lower func(syntax.Exp
 	return []syntax.Stmt{blockEndingAt(pos, syntax.EndPos(stmt), lowerCall(call))}
 }
 
-func (w ctWalker) cleanupDeferSyntax(stmt syntax.Stmt, call *syntax.CallExpr, n int, conditional, propagates bool, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt)) []syntax.Stmt {
+func (w ctWalker) cleanupDeferSyntax(stmt syntax.Stmt, call *syntax.CallExpr, n int, conditional, propagates bool, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
 	pos := stmt.Pos()
 	rt := func(name string) syntax.Expr { return w.fl.ctPkgSelector(pos, rtImportPath, name) }
 	target := func() syntax.Expr { return addrOf(pos, nameOf(pos, w.errName)) }
-	pre := w.cleanupCapture(call, lower)
+	pre := w.cleanupCapture(pos, call, lower, d)
 	if propagates && !conditional && n == 0 && base.LogosEject == "" {
 		deferred := deferOf(pos, callOf(pos, rt("DeferTry"), []syntax.Expr{target(), call}))
 		deferred.DeferAt = stmt.(*syntax.CallStmt).DeferAt
@@ -1197,7 +1567,7 @@ func (w ctWalker) deferredChainSyntax() chainSyntaxLower {
 	return lower
 }
 
-func (w ctWalker) cleanupCapture(call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt)) []syntax.Stmt {
+func (w ctWalker) cleanupCapture(pos syntax.Pos, call *syntax.CallExpr, lower func(syntax.Expr) (syntax.Expr, []syntax.Stmt), d receiverDecision) []syntax.Stmt {
 	if w.fl.optDeferGoPend[call].argsBound {
 		return nil
 	}
@@ -1227,6 +1597,9 @@ func (w ctWalker) cleanupCapture(call *syntax.CallExpr, lower func(syntax.Expr) 
 			}
 			pre = append(pre, bind)
 		} else {
+			if d.promoted {
+				return w.capturePromoted(pos, call, &signature, pre, d)
+			}
 			pre = append(pre, fc.cleanupBind(&call.Fun))
 		}
 	} else if !isBuiltinExpr(fc, signature.Fun) && !cleanupStaticFunction(fc, signature.Fun) {

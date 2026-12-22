@@ -59,9 +59,9 @@ func ctGroupRecvFields(recvType types2.Type, sel *syntax.SelectorExpr, info *typ
 	}
 	cur := recvType
 	for _, fi := range path {
-		curUn := ctChainBaseType(cur)
+		curUn := stripTypeWrappers(cur)
 		if ptr, ok := curUn.(*types2.Pointer); ok {
-			curUn = ctChainBaseType(ptr.Elem())
+			curUn = stripTypeWrappers(ptr.Elem())
 		}
 		st, ok := structUnderlying(curUn).(*types2.Struct)
 		if !ok || fi < 0 || fi >= st.NumFields() {
