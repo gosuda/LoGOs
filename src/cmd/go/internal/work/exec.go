@@ -623,6 +623,9 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 		// which also includes this action and the cover action.
 		var actionID cache.ActionID
 		actionID, synth, inputs = b.buildActionID(a)
+		if p.UsesCgo() {
+			buildAction.cgoCache, actionID = b.newCgoCache(buildAction, actionID)
+		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
@@ -630,6 +633,7 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			// Remember that we might have them in cache
 			// and check again after we create a.Objdir.
 			cachedBuild = true
+			buildAction.cgoCache = nil
 			buildAction.output = []byte{} // start saving output in case we miss any cache results
 			need &^= needBuild
 			if b.NeedExport {
@@ -946,6 +950,11 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		}
 		cgoObjects = append(cgoObjects, outObj...)
 		gofiles = append(gofiles, outGo...)
+		if a.cgoCache != nil {
+			if err := a.cgoCache.finish(a); err != nil {
+				return err
+			}
+		}
 
 		switch cfg.BuildBuildmode {
 		case "c-archive", "c-shared":
@@ -2560,16 +2569,28 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		}
 	}
 
-	// Tell gcc to not insert truly random numbers into the build process
-	// this ensures LTO won't create random numbers for symbols.
-	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
-		flags = append(flags, "-frandom-seed="+buildid.HashToString(a.actionID))
-	}
-
 	overlayPath := file
 	if p, ok := a.nonGoOverlay[overlayPath]; ok {
 		overlayPath = p
 	}
+	var entry *cgoEntry
+	if a.cgoCache != nil && filepath.Ext(file) == ".c" {
+		entry = a.cgoCache.object(b, a, compiler, flags, overlayPath)
+		if entry != nil && entry.restore(b, a, []string{outfile}) {
+			return nil
+		}
+	}
+
+	// Tell gcc to not insert truly random numbers into the build process
+	// this ensures LTO won't create random numbers for symbols.
+	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
+		seed := a.actionID
+		if entry != nil {
+			seed = entry.id
+		}
+		flags = append(flags, "-frandom-seed="+buildid.HashToString(seed))
+	}
+
 	output, err := sh.runOut(filepath.Dir(overlayPath), b.cCompilerEnv(), compiler, flags, "-o", outfile, "-c", filepath.Base(overlayPath))
 
 	// On FreeBSD 11, when we pass -g to clang 3.8 it
@@ -2597,6 +2618,9 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		err = errors.New("warning promoted to error")
 	}
 
+	if entry != nil && err == nil && len(output) == 0 {
+		entry.publish([]string{outfile})
+	}
 	return sh.reportCmd("", "", output, err)
 }
 
@@ -3291,8 +3315,20 @@ func (b *Builder) runCgo(ctx context.Context, a *Action) error {
 		cgoflags = append(cgoflags, "-trimpath", strings.Join(trimpath, ";"))
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, cgoenv, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, cgoflags, ldflagsOption, "--", cgoCPPFLAGS, cgoCFLAGS, cgofiles); err != nil {
-		return err
+	var entry *cgoEntry
+	var outputs []string
+	if a.cgoCache != nil {
+		outputs = str.StringList(gofiles, cfiles, objdir+"_cgo_export.h", objdir+"_cgo_main.c")
+		entry = a.cgoCache.generator(b, a, cgoGeneration{cgoenv, cgoflags, ldflagsOption, cgoCPPFLAGS, cgoCFLAGS, cgofiles})
+	}
+	if entry == nil || !entry.restore(b, a, outputs) {
+		out, err := sh.runOut(p.Dir, cgoenv, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, cgoflags, ldflagsOption, "--", cgoCPPFLAGS, cgoCFLAGS, cgofiles)
+		if err := sh.reportCmd(p.ImportPath, p.Dir, out, err); err != nil {
+			return err
+		}
+		if entry != nil && len(out) == 0 {
+			entry.publish(outputs)
+		}
 	}
 
 	a.Provider = &runCgoProvider{
