@@ -105,7 +105,11 @@ func (p *Proxy) hintsState(path string) hintsSnapshot {
 	if u == nil {
 		return hintsSnapshot{}
 	}
-	buffers, versions := p.compilerBuffersLocked()
+	consumer := u
+	if u.hintsOK {
+		consumer = nil
+	}
+	buffers, versions := p.overlayLocked(consumer)
 	if u.hintsOK {
 		return hintsSnapshot{unit: u, gen: u.gen, hit: true, hints: u.hints, buffers: buffers, versions: versions}
 	}
@@ -124,8 +128,16 @@ func (p *Proxy) hintsFreshLocked(st hintsSnapshot) bool {
 	if st.unit == nil || p.st.units[st.unit.dir] != st.unit || st.unit.gen != st.gen {
 		return false
 	}
-	remaining := len(st.versions)
+	remaining := 0
+	for path := range st.versions {
+		if !inModCache(path) {
+			remaining++
+		}
+	}
 	p.compilerDocsLocked(func(path string, t *text, version int) bool {
+		if inModCache(path) {
+			return true
+		}
 		v, ok := st.versions[path]
 		if !ok || v != version || !bytes.Equal(st.buffers[path], t.data) {
 			remaining = -1

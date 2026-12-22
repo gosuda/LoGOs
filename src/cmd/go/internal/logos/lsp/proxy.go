@@ -93,6 +93,8 @@ type Proxy struct {
 	tasks   sync.WaitGroup
 	hintSem chan struct{}
 	st      store
+	// Only clientLoop accesses mirrors outside the lowering store.
+	outside map[string]*document
 	// untrackedGo holds Go documents outside the store, guarded by mu
 	// and keyed by normalized path for file URIs and by URI for opaque
 	// schemes; text overlays compiler buffers without admitting
@@ -137,6 +139,7 @@ func newProxy(out io.Writer, opts Options) *Proxy {
 		client:      &writer{w: out},
 		files:       make(map[string]*lowered),
 		virt:        make(map[string]*virtDoc),
+		outside:     make(map[string]*document),
 		untrackedGo: make(map[string]*untrackedGoDoc),
 		pending:     make(map[string]pending),
 		srvDiags:    make(map[string]serverDiags),

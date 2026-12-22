@@ -6,6 +6,8 @@ package lsp
 
 import (
 	"bytes"
+	"cmd/go/internal/cfg"
+	"cmd/go/internal/str"
 	"context"
 	"encoding/json"
 	"maps"
@@ -33,6 +35,9 @@ type unit struct {
 
 	diagVersions map[string]int
 
+	// outsideUsed records mirrors admitted by the latest consumer overlay; guarded by store.mu.
+	outsideUsed map[string]bool
+
 	gen int
 
 	hints   json.RawMessage
@@ -45,6 +50,10 @@ type store struct {
 	oversized map[string]*document
 	units     map[string]*unit
 	flights   map[string]chan struct{}
+
+	// outside holds compiler-only mirrors of open outside .lgo documents,
+	// guarded by mu; never admitted as docs, units, or virtual documents.
+	outside map[string]*text
 }
 
 func (s *store) init() {
@@ -52,12 +61,13 @@ func (s *store) init() {
 	s.oversized = make(map[string]*document)
 	s.units = make(map[string]*unit)
 	s.flights = make(map[string]chan struct{})
+	s.outside = make(map[string]*text)
 }
 
 func (s *store) open(path string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.docs[path] != nil || s.oversized[path] != nil
+	return s.docs[path] != nil || s.oversized[path] != nil || s.outside[path] != nil
 }
 
 func (s *store) setDoc(uri, path string, version int, t *text) {
@@ -67,6 +77,7 @@ func (s *store) setDoc(uri, path string, version int, t *text) {
 }
 
 func (s *store) putLocked(path string, doc *document) {
+	delete(s.outside, path)
 	if doc.text == nil {
 		s.oversized[path] = doc
 		if s.docs[path] != nil {
@@ -108,6 +119,7 @@ func (s *store) forget(path string) bool {
 	doc := s.docs[path]
 	wasOversized := s.oversized[path] != nil
 	delete(s.oversized, path)
+	delete(s.outside, path)
 	if doc == nil {
 		if wasOversized && isGoPath(path) {
 			s.reviveVirtualLocked(path)
@@ -129,10 +141,22 @@ func diskEqual(path string, data []byte) bool {
 	return err == nil && bytes.Equal(disk, data)
 }
 
-func (s *store) dirtyDirLocked(dir string) bool {
+func (s *store) touchLocked(path string) {
+	dir := filepath.Dir(path)
+	if s.units[dir] == nil {
+		s.units[dir] = &unit{dir: dir}
+	}
+	s.invalidateLocked(dir, "", true)
+}
+
+// invalidateLocked requires the caller to hold s.mu (caller-holds-mu).
+// Own edits dirty only their unit; outside edits dirty a unit when
+// path is in u.outsideUsed or when the unit is a tracked importer of
+// dir. It reports whether any unit matched.
+func (s *store) invalidateLocked(dir, path string, own bool) bool {
 	matched := false
 	for _, u := range s.units {
-		if u.dir == dir || u.dirs[dir] {
+		if (own && u.dir == dir) || (u.dirs[dir] && u.dir != dir) || (path != "" && u.outsideUsed[path]) {
 			u.dirty = true
 			u.gen++
 			u.hintsOK = false
@@ -142,12 +166,51 @@ func (s *store) dirtyDirLocked(dir string) bool {
 	return matched
 }
 
-func (s *store) touchLocked(path string) {
-	dir := filepath.Dir(path)
-	if s.units[dir] == nil {
-		s.units[dir] = &unit{dir: dir}
+// dirtyDirLocked marks dir's unit and tracked importers dirty and
+// reports whether any unit matched.
+func (s *store) dirtyDirLocked(dir string) bool { return s.invalidateLocked(dir, "", true) }
+
+func (s *store) putOutside(path string, t *text) {
+	if path == "" {
+		return
 	}
-	s.dirtyDirLocked(dir)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.outside == nil {
+		s.outside = make(map[string]*text)
+	}
+	if t == nil {
+		if _, ok := s.outside[path]; ok {
+			delete(s.outside, path)
+			s.invalidateLocked(filepath.Dir(path), path, false)
+		}
+		return
+	}
+	if existing := s.outside[path]; existing != nil && bytes.Equal(existing.data, t.data) {
+		return
+	}
+	s.outside[path] = t
+	s.invalidateLocked(filepath.Dir(path), path, false)
+}
+
+func (s *store) dropOutside(path string) {
+	if path == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.outside, path)
+}
+
+// pruneOutsideUsedLocked deletes used paths outside u.dir/u.dirs.
+// The caller holds mu.
+func (s *store) pruneOutsideUsedLocked(u *unit) {
+	for path := range u.outsideUsed {
+		dir := filepath.Dir(path)
+		if dir != u.dir && !u.dirs[dir] {
+			delete(u.outsideUsed, path)
+		}
+	}
 }
 
 func (s *store) dropUnitLocked(dir string) {
@@ -240,16 +303,70 @@ func (p *Proxy) compilerDocsLocked(yield func(string, *text, int) bool) {
 	}
 }
 
-func (p *Proxy) compilerBuffersLocked() (map[string][]byte, map[string]int) {
-	buffers := make(map[string][]byte, len(p.st.docs))
-	versions := make(map[string]int, len(p.st.docs))
+// inModCache reports whether path is under cfg.GOMODCACHE. An empty
+// modcache matches nothing (an empty prefix would match everything in
+// str.HasFilePathPrefix), and a sibling such as "modcache-outside"
+// does not match: str.HasFilePathPrefix is the same separator-aware
+// comparison used for cfg.GOMODCACHE in modcache.
+func inModCache(path string) bool {
+	modcache := cfg.GOMODCACHE
+	if modcache == "" {
+		return false
+	}
+	return str.HasFilePathPrefix(filepath.Clean(path), filepath.Clean(modcache))
+}
+
+// overlayLocked snapshots buffers and versions for compilation.
+// The caller holds st.mu; reservations additionally take p.mu, in
+// that order. A non-nil consumer's outsideUsed is cleared and rebuilt
+// during the outside loop: all admitted mirrors are recorded while
+// the consumer's flight is pending, and otherwise only same-directory
+// and tracked-importer mirrors are recorded. A nil consumer leaves
+// consumer state intact. Tracked documents take precedence over
+// mirrors and reservations for the same path.
+func (p *Proxy) overlayLocked(consumer *unit) (buffers map[string][]byte, versions map[string]int) {
+	if consumer != nil {
+		clear(consumer.outsideUsed)
+	}
+	pending := consumer != nil && p.st.flights[consumer.dir] != nil
+	buffers = make(map[string][]byte, len(p.st.docs)+len(p.st.outside))
+	versions = make(map[string]int, len(p.st.docs))
+	for path, doc := range p.st.docs {
+		versions[path] = doc.version
+		if inModCache(path) {
+			continue
+		}
+		buffers[path] = doc.text.data
+	}
+	// Outside mirrors are compiler input only; workspace documents win.
+	for path, t := range p.st.outside {
+		if inModCache(path) {
+			continue
+		}
+		if _, ok := buffers[path]; !ok && t != nil {
+			buffers[path] = t.data
+			if consumer != nil {
+				dir := filepath.Dir(path)
+				if pending || dir == consumer.dir || consumer.dirs[dir] {
+					if consumer.outsideUsed == nil {
+						consumer.outsideUsed = make(map[string]bool)
+					}
+					consumer.outsideUsed[path] = true
+				}
+			}
+		}
+	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.compilerDocsLocked(func(path string, t *text, version int) bool {
-		buffers[path] = t.data
-		versions[path] = version
-		return true
-	})
+	for path, doc := range p.untrackedGo {
+		if doc == nil || doc.text == nil || !filepath.IsAbs(path) || p.st.docs[path] != nil {
+			continue
+		}
+		versions[path] = doc.version
+		if _, ok := buffers[path]; !ok && !inModCache(path) {
+			buffers[path] = doc.text.data
+		}
+	}
 	return buffers, versions
 }
 
@@ -290,7 +407,7 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
-		buffers, versions := p.compilerBuffersLocked()
+		buffers, versions := p.overlayLocked(u)
 		p.st.mu.Unlock()
 
 		low, diags, err := p.compile(ctx, dir, buffers)
@@ -372,6 +489,7 @@ func (p *Proxy) apply(u *unit, low *Lowering, diags []Diagnostic, versions map[s
 	for _, d := range low.Dirs {
 		u.dirs[d] = true
 	}
+	p.st.pruneOutsideUsedLocked(u)
 	u.diags = diags
 	u.diagVersions = versions
 	u.hintsOK = false

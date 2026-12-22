@@ -94,3 +94,47 @@ func TestOutsideModuleDocumentsForwarded(t *testing.T) {
 		t.Errorf("gopls received %q at untracked non-module URI %q, want none", events, notesURI)
 	}
 }
+
+func TestClosedModuleDocumentDropsBuffer(t *testing.T) {
+	p := initProxy(t, t.TempDir())
+	notify := func(method string, params any) {
+		t.Helper()
+		raw, err := encode(params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.clientNotification(t.Context(), &message{Method: method, Params: raw})
+	}
+	for _, name := range []string{"go.mod", "go.work"} {
+		path := filepath.Join(t.TempDir(), name)
+		uri := pathURI(path)
+		openText := "go 1.25\n"
+		changeText := "go 1.26\n"
+		if name == "go.mod" {
+			openText = "module example.com/outside\n\n" + openText
+			changeText = "module example.com/outside\n\n" + changeText
+		} else {
+			openText += "\nuse .\n"
+			changeText += "\nuse (\n\t./sub\n)\n"
+		}
+		notify("textDocument/didOpen", didOpenParams{TextDocument: textDocumentItem{
+			URI: uri, LanguageID: name, Version: 1, Text: openText,
+		}})
+		notify("textDocument/didChange", didChangeParams{
+			TextDocument:   versionedID{URI: uri, Version: 2},
+			ContentChanges: []contentChange{{Text: changeText}},
+		})
+		doc := p.outside[path]
+		if doc == nil || doc.text == nil || string(doc.text.data) != changeText {
+			t.Fatalf("%s: open document = %v, want retained changed buffer", name, doc)
+		}
+		notify("textDocument/didClose", docParams{TextDocument: docIdentifier{URI: uri}})
+		doc = p.outside[path]
+		if doc == nil {
+			t.Fatalf("%s: closed document sentinel was deleted", name)
+		}
+		if doc.uri != "" || doc.text != nil {
+			t.Errorf("%s: closed document retained uri %q with text, want both cleared", name, doc.uri)
+		}
+	}
+}
