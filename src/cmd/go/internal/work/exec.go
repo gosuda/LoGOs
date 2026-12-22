@@ -418,7 +418,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		compileID := b.toolID("compile")
 		keyHash.recordTool("compile", compileID)
 		fmt.Fprintf(h, "compile %s %q %q\n", compileID, logosForcedGcflags(p), p.Internal.Gcflags)
-		if a.early != nil && a.early.view != nil {
+		if useEarlySymIdx() {
 			fmt.Fprintf(h, "earlysymidx\n")
 		}
 		if len(p.SFiles) > 0 {

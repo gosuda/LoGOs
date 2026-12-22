@@ -122,7 +122,7 @@ func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg
 	if symabis != "" {
 		defaultGcFlags = append(defaultGcFlags, "-symabis", symabis)
 	}
-	if a.early != nil && a.early.view != nil {
+	if useEarlySymIdx() {
 		defaultGcFlags = append(defaultGcFlags, "-earlysymidx")
 	}
 

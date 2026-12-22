@@ -23,6 +23,10 @@ import (
 
 var goexportoverlap = godebug.New("#goexportoverlap")
 
+func useEarlySymIdx() bool {
+	return goexportoverlap.Value() == "1"
+}
+
 func (b *Builder) canOverlapCompiles() bool {
 	if goexportoverlap.Value() != "1" || openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
 		cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
