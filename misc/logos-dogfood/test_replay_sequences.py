@@ -15,22 +15,33 @@ from run import Source, tree_hash
 PUREGO = "github.com/ebitengine/purego"
 
 
-def case_records(package: str, names: tuple[str, ...], fault: str) -> list[dict[str, str]]:
+def case_records(
+    package: str, names: tuple[str, ...], fault: str
+) -> list[dict[str, str]]:
     events: list[dict[str, str]] = []
     for name in names:
         run = {"Package": package, "Action": "run", "Test": name}
         passed = {**run, "Action": "pass"}
         if name == names[0]:
-            events.extend({
-                "missing run": [passed],
-                "duplicate pass": [run, passed, passed],
-                "duplicate pair": [run, passed, run, passed],
-                "reversed": [passed, run],
-            }.get(fault, [run, passed]))
+            events.extend(
+                {
+                    "missing run": [passed],
+                    "duplicate pass": [run, passed, passed],
+                    "duplicate pair": [run, passed, run, passed],
+                    "reversed": [passed, run],
+                }.get(fault, [run, passed])
+            )
         else:
             child = {**run, "Test": name + "/child"}
-            events.extend([run, child, {**child, "Action": "output", "Output": "ok\n"},
-                           {**child, "Action": "pass"}, passed])
+            events.extend(
+                [
+                    run,
+                    child,
+                    {**child, "Action": "output", "Output": "ok\n"},
+                    {**child, "Action": "pass"},
+                    passed,
+                ]
+            )
     return events
 
 
@@ -50,8 +61,18 @@ def stream(package: str, names: tuple[str, ...], fault: str = "") -> str:
     )
 
 
-FAULTS = ("wrong package", "missing run", "duplicate pass", "duplicate pair",
-          "reversed", "no terminal", "fail", "skip", "build-fail", "truncated")
+FAULTS = (
+    "wrong package",
+    "missing run",
+    "duplicate pass",
+    "duplicate pair",
+    "reversed",
+    "no terminal",
+    "fail",
+    "skip",
+    "build-fail",
+    "truncated",
+)
 
 
 class ReplaySequences(unittest.TestCase):
@@ -63,7 +84,11 @@ class ReplaySequences(unittest.TestCase):
         directory.mkdir()
         argv = ["replay_ffi.py"]
         streams = {}
-        for name, option in (("oracle", "go-oracle"), ("go", "go-candidate"), ("logos", "logos")):
+        for name, option in (
+            ("oracle", "go-oracle"),
+            ("go", "go-candidate"),
+            ("logos", "logos"),
+        ):
             tool = directory / name
             tool.write_text('#!/bin/sh\nexec cat "$0.jsonl"\n', encoding="utf-8")
             tool.chmod(0o700)
@@ -87,11 +112,16 @@ class ReplaySequences(unittest.TestCase):
             try:
                 status = ffi.main()
             finally:
-                self.assertFalse((out / "work").exists(), "campaign leaked its work tree")
+                self.assertFalse(
+                    (out / "work").exists(), "campaign leaked its work tree"
+                )
                 for call in copies.call_args_list:
                     work = call.args[1]
                     self.assertFalse(work.exists(), f"leaked work tree: {work}")
-                    self.assertFalse(work.parent.exists(), f"leaked temporary directory: {work.parent}")
+                    self.assertFalse(
+                        work.parent.exists(),
+                        f"leaked temporary directory: {work.parent}",
+                    )
                 self.assertEqual(list(out.glob("tmp*")), [])
         self.assertEqual(copies.call_count, len(streams))
         report = json.loads((out / "report.json").read_text(encoding="utf-8"))
@@ -102,11 +132,15 @@ class ReplaySequences(unittest.TestCase):
         expected = ["failed"] * 3 if stage == "oracle" else ["pass", "failed", "pass"]
         self.assertEqual([row["status"] for row in rows], expected)
         bad = rows[0 if stage == "oracle" else 1]
-        self.assertEqual(Path(bad["run"]["stdout"]).read_bytes(), streams[stage].encode("utf-8"))
+        self.assertEqual(
+            Path(bad["run"]["stdout"]).read_bytes(), streams[stage].encode("utf-8")
+        )
         if fault == "truncated":
             line = streams[stage].count("\n") + 1
             self.assertEqual(bad["assessment"]["status"], "invalid-report")
-            self.assertRegex(bad["event_error"], rf"^invalid test event at line {line}: .+")
+            self.assertRegex(
+                bad["event_error"], rf"^invalid test event at line {line}: .+"
+            )
 
     def test_ffi_candidate_sequences(self) -> None:
         for fault in FAULTS:
@@ -127,21 +161,34 @@ class ReplaySequences(unittest.TestCase):
             (scripts / script.name).symlink_to(script)
         tool = self.root / "bin/logos"
         tool.parent.mkdir()
-        tool.write_text('#!/bin/sh\ncase "$1" in\n test) exec cat events.jsonl;;\n'
-                        ' version|lint|build) exit 0;;\n *) exit 2;;\nesac\n', encoding="utf-8")
+        tool.write_text(
+            '#!/bin/sh\ncase "$1" in\n test) exec cat events.jsonl;;\n'
+            " version|lint|build) exit 0;;\n *) exit 2;;\nesac\n",
+            encoding="utf-8",
+        )
         tool.chmod(0o700)
-        for cohort in ("inventory", "language", "parcel", "readings", "records", "tariffs"):
+        for cohort in (
+            "inventory",
+            "language",
+            "parcel",
+            "readings",
+            "records",
+            "tariffs",
+        ):
             module = scripts / "fixtures" / cohort
             (module / "sub").mkdir(parents=True)
             package = "example.org/" + cohort
             (module / "go.mod").write_text(f"module {package}\n", encoding="utf-8")
             for folder in (module, module / "sub"):
                 (folder / "case_test.lgo").write_text(
-                    'package sample\nimport "testing"\n' + ''.join(
-                        f"func {name}(t *testing.T) {{}}\n" for name in names
-                    ), encoding="utf-8")
+                    'package sample\nimport "testing"\n'
+                    + "".join(f"func {name}(t *testing.T) {{}}\n" for name in names),
+                    encoding="utf-8",
+                )
             (module / "events.jsonl").write_text(
-                stream(package, names) + stream(package + "/sub", names), encoding="utf-8")
+                stream(package, names) + stream(package + "/sub", names),
+                encoding="utf-8",
+            )
         return check
 
     def test_language_package_sequences(self) -> None:
@@ -151,15 +198,46 @@ class ReplaySequences(unittest.TestCase):
         for fault in ("", "missing shared", *FAULTS):
             with self.subTest(fault=fault):
                 selected = names[1:] if fault == "missing shared" else names
-                target.write_text(stream("example.org/inventory", names) +
-                                  stream("example.org/inventory/sub", selected, fault), encoding="utf-8")
-                result = subprocess.run(["bash", str(check)], check=False, capture_output=True,
-                                        text=True, env={**os.environ, "TMPDIR": str(self.root)},
-                                        timeout=10)
+                target.write_text(
+                    stream("example.org/inventory", names)
+                    + stream("example.org/inventory/sub", selected, fault),
+                    encoding="utf-8",
+                )
+                result = subprocess.run(
+                    ["bash", str(check)],
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    env={**os.environ, "TMPDIR": str(self.root)},
+                    timeout=10,
+                )
                 self.assert_language_result(result, fault, target.parent)
 
-    def assert_language_result(self, result: subprocess.CompletedProcess[str], fault: str, module: Path) -> None:
-        self.assertEqual(result.returncode, int(bool(fault)), result.stdout + result.stderr)
+    def test_language_check_without_tomllib(self) -> None:
+        names = ("TestShared", "TestOther")
+        check = self.language_fixture(names)
+        blocker = self.root / "blocker"
+        blocker.mkdir()
+        (blocker / "tomllib.py").write_text(
+            'raise ImportError("tomllib unavailable")\n', encoding="utf-8"
+        )
+        result = subprocess.run(
+            ["bash", str(check)],
+            check=False,
+            capture_output=True,
+            text=True,
+            env={**os.environ, "PYTHONPATH": str(blocker), "TMPDIR": str(self.root)},
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("6 module(s) passed", result.stdout)
+
+    def assert_language_result(
+        self, result: subprocess.CompletedProcess[str], fault: str, module: Path
+    ) -> None:
+        self.assertEqual(
+            result.returncode, int(bool(fault)), result.stdout + result.stderr
+        )
         if fault:
             reason = {
                 "missing shared": "missing run/pass for",

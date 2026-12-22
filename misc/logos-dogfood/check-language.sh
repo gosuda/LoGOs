@@ -69,7 +69,7 @@ for module in "${modules[@]}"; do
 	if ! (cd -- "$script_dir" && python3 - "$module" "$test_output" "${module_test_sources[@]}" <<'PY'
 import sys
 from pathlib import Path
-from replay_backends import check_language
+from replay_events import check_language
 
 try:
     check_language(Path(sys.argv[1]), Path(sys.argv[2]), list(map(Path, sys.argv[3:])))
