@@ -27,10 +27,11 @@ type position struct {
 }
 
 type finding struct {
-	rule      string
-	message   string
-	positions []position
-	hint      string
+	rule       string
+	message    string
+	positions  []position
+	hint       string
+	incomplete bool
 }
 
 var sink struct {
@@ -50,9 +51,12 @@ func write(f finding) {
 			sink.file = file
 		}
 	})
-	line := f.encode(len(f.positions))
-	for kept := len(f.positions) - 1; len(line) > MaxLine && kept >= 0; kept-- {
-		line = f.encode(kept)
+	line := f.encode(nil)
+	if len(line) > MaxLine && len(f.positions) > 1 {
+		line = f.encode(make(map[string]int))
+	}
+	if len(line) > MaxLine {
+		line = f.overflow()
 	}
 	sink.mu.Lock()
 	defer sink.mu.Unlock()
@@ -61,19 +65,45 @@ func write(f finding) {
 	}
 }
 
-func (f finding) encode(positions int) []byte {
+func (f finding) overflow() []byte {
+	f.incomplete = true
+	f.message += " (finding too large; source paths unavailable)"
+	if line := f.encode(nil); len(line) <= MaxLine {
+		return line
+	}
+	return finding{
+		rule:       "conc::finding_too_large",
+		message:    "finding too large; source positions unavailable",
+		positions:  []position{{role: "source unavailable"}},
+		hint:       "inspect the monitored program manually",
+		incomplete: true,
+	}.encode(nil)
+}
+
+func (f finding) encode(files map[string]int) []byte {
 	b := make([]byte, 0, 512)
 	b = append(b, `{"rule":`...)
 	b = appendJSONString(b, f.rule)
 	b = append(b, `,"message":`...)
 	b = appendJSONString(b, f.message)
 	b = append(b, `,"positions":[`...)
-	for i, p := range f.positions[:positions] {
+	for i, p := range f.positions {
 		if i > 0 {
 			b = append(b, ',')
 		}
-		b = append(b, `{"file":`...)
-		b = appendJSONString(b, p.file)
+		if f.incomplete {
+			p.file = "<unavailable>"
+		}
+		if ref, found := files[p.file]; found {
+			b = append(b, `{"file_ref":`...)
+			b = strconv.AppendInt(b, int64(ref), 10)
+		} else {
+			b = append(b, `{"file":`...)
+			b = appendJSONString(b, p.file)
+			if files != nil {
+				files[p.file] = i
+			}
+		}
 		b = append(b, `,"line":`...)
 		b = strconv.AppendInt(b, int64(p.line), 10)
 		b = append(b, `,"role":`...)
@@ -84,6 +114,9 @@ func (f finding) encode(positions int) []byte {
 	b = appendJSONString(b, f.hint)
 	b = append(b, `},"pid":`...)
 	b = strconv.AppendInt(b, int64(os.Getpid()), 10)
+	if f.incomplete {
+		b = append(b, `,"incomplete":true`...)
+	}
 	return append(b, '}', '\n')
 }
 

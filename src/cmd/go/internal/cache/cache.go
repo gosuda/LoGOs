@@ -82,6 +82,7 @@ type DiskCache struct {
 	dir       string
 	now       func() time.Time
 	freeSpace freeSpaceGuard
+	usage     usageSnapshots
 	budget    atomic.Pointer[optionalBudget]
 }
 
@@ -240,17 +241,25 @@ type parsedEntry struct {
 
 // getParsed is get but also reports whether the entry is silent.
 func (c *DiskCache) getParsed(id ActionID) (parsedEntry, error) {
-	missing := func(reason error) (parsedEntry, error) {
-		return parsedEntry{}, &entryNotFoundError{Err: reason}
-	}
 	name := c.fileName(id, "a")
 	f, err := os.Open(name)
 	if err != nil {
-		return missing(err)
+		return parsedEntry{}, &entryNotFoundError{Err: err}
 	}
 	defer f.Close()
-	entry := make([]byte, entrySize+1) // +1 to detect whether f is too long
-	if n, err := io.ReadFull(f, entry); n > entrySize {
+	e, err := readActionEntry(f, id)
+	if err == nil {
+		c.markUsed(name)
+	}
+	return e, err
+}
+
+func readActionEntry(r io.Reader, id ActionID) (parsedEntry, error) {
+	missing := func(reason error) (parsedEntry, error) {
+		return parsedEntry{}, &entryNotFoundError{Err: reason}
+	}
+	entry := make([]byte, entrySize+1)
+	if n, err := io.ReadFull(r, entry); n > entrySize {
 		return missing(errors.New("too long"))
 	} else if err != io.ErrUnexpectedEOF {
 		if err == io.EOF {
@@ -297,10 +306,7 @@ func (c *DiskCache) getParsed(id ActionID) (parsedEntry, error) {
 	} else if tm < 0 {
 		return missing(errors.New("negative timestamp"))
 	}
-
-	c.markUsed(name)
-
-	return parsedEntry{Entry: Entry{OutputID: buf, Size: size, Time: time.Unix(0, tm)}, silent: silent}, nil
+	return parsedEntry{OutputID: buf, Size: size, Time: time.Unix(0, tm), silent: silent}, nil
 }
 
 // GetFile looks up the action ID in the cache and returns
@@ -497,6 +503,9 @@ func (c *DiskCache) Trim() error {
 		c.trimSubdir(subdir, cutoff)
 	}
 	c.trimLowered(cutoff)
+	if DebugTest {
+		c.reportUsage(now, cutoff)
+	}
 
 	return nil
 }

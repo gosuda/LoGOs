@@ -16,7 +16,7 @@ if [[ ${GITHUB_ACTIONS:-} == true ]]; then
 elif [[ -f .github/scripts/only ]]; then
   only=$(<.github/scripts/only)
 fi
-files=; base=; all=false
+range=(); all=false
 case $ev in
   workflow_dispatch)
     suites=${INPUT_SUITES-all}
@@ -41,7 +41,7 @@ case $ev in
   # merge-base must fall back to the saved target tip, never FETCH_HEAD:
   # diffing the tip against itself would route nothing.
   base=$(git merge-base "$target" HEAD 2>/dev/null) || base=$target
-  files=$(git diff --name-only "$base" HEAD) ;;
+  range=("$base" HEAD) ;;
   push)
     before=${PUSH_BEFORE_SHA:-}
     after=${PUSH_AFTER_SHA:-${GITHUB_SHA:-}}
@@ -53,21 +53,26 @@ case $ev in
           all=true
         fi
       done
-      if [ "$all" = false ]; then
-        # Never follow renames here: a push that moves a file out of a
-        # watched path reports only the destination when renames are
-        # detected, and the deleted watched path would silently skip
-        # its suite (for example the cgo checks for misc/cgo/).
-        files=$(git diff --no-renames --name-only "$before" "$after") || all=true
-      fi
+      range=("$before" "$after")
     else
       # Initial pushes and unavailable endpoints must not silently skip code.
       all=true
     fi ;;
 esac
-if grep -Eq '^\.github/scripts/|^\.github/workflows/|^\.depot/workflows/' <<< "$files"; then all=true; fi
+files=$(mktemp)
+trap 'rm -f -- "$files"' EXIT
+if [ "$all" = false ] && ((${#range[@]})); then
+  git diff --no-renames --name-only -z "${range[@]}" > "$files"
+fi
+hit() {
+  [ "$all" = true ] || LC_ALL=C grep -zE "$@" -- "$files" >/dev/null || {
+    local status=$?
+    if [ "$status" -ne 1 ]; then exit "$status"; fi
+    return 1
+  }
+}
+if hit '^\.github/scripts/|^\.github/workflows/|^\.depot/workflows/'; then all=true; fi
 want() { [[ " $suites " == *" all "* || " $suites " == *" $1 "* ]]; }
-hit() { [ $all = true ] || grep -Eq "$1" <<< "$files"; }
 any=false
 in_only() { [ -z "$only" ] || [[ " $only " == *" $1 "* ]]; }
 # flag NAME REGEX [push]: set on pull requests and dispatch; also on pushes when "push" is given.
@@ -83,7 +88,7 @@ flag() {
 # core: every change except docs-only ones (the old logos.yml paths-ignore)
 core=false
 if [ "$ev" = workflow_dispatch ]; then if want core || want gc; then core=true; fi
-elif [ "$all" = true ] || { [ -n "$files" ] && grep -Evq '^(AGENTS|CONTRIBUTING|README|SECURITY)\.md$' <<< "$files"; }; then core=true
+elif hit -v '^(AGENTS|CONTRIBUTING|README|SECURITY)\.md$'; then core=true
 fi
 if ! in_only core; then core=false; fi
 if [ $core = true ]; then any=true; fi
@@ -98,7 +103,7 @@ gates=
 if [ "$ev" = workflow_dispatch ] || [ $all = true ]; then
   if [ "$ev" != workflow_dispatch ] || want gates; then gates=$(bash .github/scripts/gate-changes.sh "" | tr '\n' ' '); fi
 elif [ "$ev" = pull_request ]; then
-  gates=$(bash .github/scripts/gate-changes.sh "$base" | tr '\n' ' ')
+  gates=$(bash .github/scripts/gate-changes.sh "$files" | tr '\n' ' ')
 fi
 if ! in_only gates; then gates=; fi
 if [ -n "$gates" ]; then any=true; fi
@@ -113,4 +118,7 @@ if ! in_only regression; then regression=false; fi
 if [ "$regression" = true ]; then any=true; fi
 echo "regression=$regression" >> "$GITHUB_OUTPUT"
 echo "build=$any" >> "$GITHUB_OUTPUT"
-printf 'changed files:\n%s\n--\n' "$files"; cat "$GITHUB_OUTPUT"
+printf 'changed files:\n'
+while IFS= read -r -d '' path; do printf '%q\n' "$path"; done < "$files"
+printf '%s\n' --
+cat "$GITHUB_OUTPUT"

@@ -1,0 +1,287 @@
+[short] skip
+[!compiler:gc] skip
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GO111MODULE=on
+
+# Compare independent cold archives first. A shared cache alone can hide a
+# key collision. Require actual compiler invocations in both cold builds.
+env GOCACHE=$WORK/plain
+go build -x -o runtime.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+[cgo] go build -x -o cgo.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+go tool buildid runtime.a
+stdout '.+/.+'
+cp stdout runtime.id
+[cgo] go tool buildid cgo.a
+[cgo] stdout '.+/.+'
+[cgo] cp stdout cgo.id
+
+env GOCACHE=$WORK/trim
+go build -trimpath -x -o runtime-trim.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+[cgo] go build -trimpath -x -o cgo-trim.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+cmp -q runtime-trim.a runtime.a
+[cgo] cmp -q cgo-trim.a cgo.a
+
+# Switching in either direction must reuse the same export and build ID.
+go list -x -export -f '{{.BuildID}}' runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp stdout runtime.id
+[cgo] go list -x -export -f '{{.BuildID}}' runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] cmp stdout cgo.id
+go build -x -trimpath runtime
+! stderr 'compile( |\.exe).* -p runtime '
+[cgo] go build -x -trimpath runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+
+env GOCACHE=$WORK/plain
+go list -x -trimpath -export -f '{{.BuildID}}' runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp stdout runtime.id
+[cgo] go list -x -trimpath -export -f '{{.BuildID}}' runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] cmp stdout cgo.id
+go build -x runtime
+! stderr 'compile( |\.exe).* -p runtime '
+[cgo] go build -x runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+
+# A module package with the same name is not the canonical runtime.
+go build -o local.a ./runtime
+go build -x -trimpath -o local-trim.a ./runtime
+stderr 'compile( |\.exe).* -p example.org/m/runtime '
+! cmp -q local-trim.a local.a
+
+# Changing a standard package through an overlay must invalidate the old
+# archive. The backing file's name must not become a source path in it.
+go list -f '{"Replace": { {{printf "%q" (printf "%s/zz_extra.go" .Dir)}}: "overlay/backing.go" }}' runtime
+cp stdout overlay.json
+go build -x -overlay=overlay.json -trimpath -o overlay.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+! cmp -q overlay.a runtime.a
+! grep -q 'backing\.go' overlay.a
+grep -q '\$GOROOT/src/runtime/zz_extra\.go' overlay.a
+
+# A changed overlay must not hit the previous successful compile. Both
+# modes must attribute the same JSON diagnostic to the runtime package.
+cp bad.src overlay/backing.go
+! go build -json -overlay=overlay.json runtime
+stdout '"ImportPath":"runtime","Action":"build-output","Output":".*undefined: missingFromOverlay'
+cp stdout diagnostic.json
+! go build -json -overlay=overlay.json -trimpath runtime
+cmp stdout diagnostic.json
+! logos build -json -overlay=overlay.json runtime
+stdout '"ImportPath":"runtime","Action":"build-output","Output":".*undefined: missingFromOverlay'
+cp stdout logos-diagnostic.json
+! logos build -json -overlay=overlay.json -trimpath runtime
+cmp stdout logos-diagnostic.json
+
+# C headers and flags still distinguish runtime/cgo archives.
+[cgo] go list -f '{"Replace": { {{printf "%q" (printf "%s/zz_extra.h" .Dir)}}: "extra.h" }}' runtime/cgo
+[cgo] cp stdout header.json
+[cgo] go build -x -overlay=header.json -trimpath -o header.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] ! cmp -q header.a cgo.a
+[cgo] env CGO_CPPFLAGS=-DCACHE_TRIMPATH_CONTROL=1
+[cgo] go build -x -trimpath -o flags.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] ! cmp -q flags.a cgo.a
+[cgo] env CGO_CPPFLAGS=
+
+# Exercise the other driver independently: never assume it uses the same
+# instrumentation or tools, nor prime either cache with the go driver.
+env GOCACHE=$WORK/logos-trim
+logos build -x -trimpath -o logos-trim.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+[cgo] logos build -x -trimpath -o logos-cgo-trim.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+go tool buildid logos-trim.a
+stdout '.+/.+'
+cp stdout logos.id
+[cgo] go tool buildid logos-cgo-trim.a
+[cgo] stdout '.+/.+'
+[cgo] cp stdout logos-cgo.id
+
+env GOCACHE=$WORK/logos-plain
+logos build -x -o logos.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+[cgo] logos build -x -o logos-cgo.a runtime/cgo
+[cgo] stderr 'compile( |\.exe).* -p runtime/cgo '
+cmp -q logos.a logos-trim.a
+[cgo] cmp -q logos-cgo.a logos-cgo-trim.a
+logos list -x -trimpath -export -f '{{.BuildID}}' runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp stdout logos.id
+[cgo] logos list -x -trimpath -export -f '{{.BuildID}}' runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] cmp stdout logos-cgo.id
+logos build -x runtime
+! stderr 'compile( |\.exe).* -p runtime '
+[cgo] logos build -x runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+
+env GOCACHE=$WORK/logos-trim
+logos list -x -export -f '{{.BuildID}}' runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp stdout logos.id
+[cgo] logos list -x -export -f '{{.BuildID}}' runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+[cgo] cmp stdout logos-cgo.id
+logos build -x -trimpath runtime
+! stderr 'compile( |\.exe).* -p runtime '
+[cgo] logos build -x -trimpath runtime/cgo
+[cgo] ! stderr 'compile( |\.exe).* -p runtime/cgo '
+
+logos build -trimpath -o logos-local-trim.a ./runtime
+logos build -x -o logos-local.a ./runtime
+stderr 'compile( |\.exe).* -p example.org/m/runtime '
+! cmp -q logos-local.a logos-local-trim.a
+# Race variants: cold plain/trim archives must match and share one cache entry.
+[race] [cgo] env GOCACHE=$WORK/race-plain
+[race] [cgo] go build -x -race -o runtime-race.a runtime
+[race] [cgo] stderr 'compile( |\.exe).* -p runtime '
+[race] [cgo] go tool buildid runtime-race.a
+[race] [cgo] stdout '.+/.+'
+[race] [cgo] cp stdout runtime-race.id
+[race] [cgo] env GOCACHE=$WORK/race-trim
+[race] [cgo] go build -x -race -trimpath -o runtime-race-trim.a runtime
+[race] [cgo] stderr 'compile( |\.exe).* -p runtime '
+[race] [cgo] cmp -q runtime-race-trim.a runtime-race.a
+[race] [cgo] ! cmp -q runtime-race.a runtime.a
+[race] [cgo] env GOCACHE=$WORK/race-plain
+[race] [cgo] go list -x -race -trimpath -export -f '{{.BuildID}}' runtime
+[race] [cgo] ! stderr 'compile( |\.exe).* -p runtime '
+[race] [cgo] cmp stdout runtime-race.id
+[race] [cgo] go build -x -race runtime
+[race] [cgo] ! stderr 'compile( |\.exe).* -p runtime '
+[race] [cgo] env GOCACHE=$WORK/race-trim
+[race] [cgo] go list -x -race -export -f '{{.BuildID}}' runtime
+[race] [cgo] ! stderr 'compile( |\.exe).* -p runtime '
+[race] [cgo] cmp stdout runtime-race.id
+[race] [cgo] go build -x -race -trimpath runtime
+[race] [cgo] ! stderr 'compile( |\.exe).* -p runtime '
+# Cover variants: cold plain/trim archives of cmp must match and share one cache entry.
+env GOCACHE=$WORK/cover-plain
+go build -x -o cmp-plain.a cmp
+stderr 'compile( |\.exe).* -p cmp '
+go build -x -cover -o cmp-cover.a cmp
+stderr 'compile( |\.exe).* -p cmp '
+! cmp -q cmp-cover.a cmp-plain.a
+go tool buildid cmp-cover.a
+stdout '.+/.+'
+cp stdout cmp-cover.id
+env GOCACHE=$WORK/cover-trim
+go build -x -cover -trimpath -o cmp-cover-trim.a cmp
+stderr 'compile( |\.exe).* -p cmp '
+cmp -q cmp-cover-trim.a cmp-cover.a
+env GOCACHE=$WORK/cover-plain
+go list -x -cover -trimpath -export -f '{{.BuildID}}' cmp
+! stderr 'compile( |\.exe).* -p cmp '
+cmp stdout cmp-cover.id
+go build -x -cover cmp
+! stderr 'compile( |\.exe).* -p cmp '
+env GOCACHE=$WORK/cover-trim
+go list -x -cover -export -f '{{.BuildID}}' cmp
+! stderr 'compile( |\.exe).* -p cmp '
+cmp stdout cmp-cover.id
+go build -x -cover -trimpath cmp
+! stderr 'compile( |\.exe).* -p cmp '
+# Shared GOCACHE across drivers, in either order: each driver must match its isolated cold archive and build ID, and unlike IDs must not cross. logos primes go entries, so go after logos may hit a primed go entry without compiling; equivalence to the isolated go control proves it did not reuse the logos artifact.
+env GOCACHE=$WORK/shared-go-first
+go build -x -o shared-go.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+go tool buildid shared-go.a
+stdout '.+/.+'
+cp stdout shared-go.id
+cmp -q shared-go.a runtime.a
+cmp -q shared-go.id runtime.id
+logos build -x -o shared-logos.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+go tool buildid shared-logos.a
+stdout '.+/.+'
+cp stdout shared-logos.id
+cmp -q shared-logos.a logos.a
+cmp -q shared-logos.id logos.id
+! cmp -q shared-go.id shared-logos.id
+! cmp -q shared-go.id logos.id
+! cmp -q shared-logos.id runtime.id
+logos build -x -o shared-logos-again.a runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp -q shared-logos-again.a logos.a
+go tool buildid shared-logos-again.a
+cmp stdout shared-logos.id
+go build -x -o shared-go-again.a runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp -q shared-go-again.a runtime.a
+go tool buildid shared-go-again.a
+cmp stdout shared-go.id
+env GOCACHE=$WORK/shared-logos-first
+logos build -x -o shared2-logos.a runtime
+stderr 'compile( |\.exe).* -p runtime '
+go tool buildid shared2-logos.a
+stdout '.+/.+'
+cp stdout shared2-logos.id
+cmp -q shared2-logos.a logos.a
+cmp -q shared2-logos.id logos.id
+go build -x -o shared2-go.a runtime
+! stderr 'compile( |\.exe).* -p runtime '
+go tool buildid shared2-go.a
+stdout '.+/.+'
+cp stdout shared2-go.id
+cmp -q shared2-go.a runtime.a
+cmp -q shared2-go.id runtime.id
+! cmp -q shared2-go.id shared2-logos.id
+! cmp -q shared2-go.id logos.id
+! cmp -q shared2-logos.id runtime.id
+go build -x -o shared2-go-again.a runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp -q shared2-go-again.a runtime.a
+go tool buildid shared2-go-again.a
+cmp stdout shared2-go.id
+logos build -x -o shared2-logos-again.a runtime
+! stderr 'compile( |\.exe).* -p runtime '
+cmp -q shared2-logos-again.a logos.a
+go tool buildid shared2-logos-again.a
+cmp stdout shared2-logos.id
+
+# A shared link must not restore the build machine's GOROOT.
+[!buildmode:shared] stop
+[!cgo] stop
+env GO111MODULE=off
+env CGO_ENABLED=1
+go install -trimpath -buildmode=shared -pkgdir=$WORK/pkgdir runtime
+go build -trimpath -linkshared -pkgdir=$WORK/pkgdir -o goroot$GOEXE goroot.go
+env GOROOT=
+exec ./goroot$GOEXE
+stderr '^GOROOT=$'
+
+-- go.mod --
+module example.org/m
+
+go 1.23
+-- runtime/local.go --
+package runtime
+
+func Local() int { return 42 }
+-- bad.src --
+package runtime
+var _ = missingFromOverlay
+-- overlay/backing.go --
+package runtime
+
+func ExtraForCacheTest() int { return 42 }
+-- extra.h --
+#define EXTRA_CACHE_HEADER 1
+-- goroot.go --
+package main
+
+import "runtime"
+
+func main() {
+	println("GOROOT=" + runtime.GOROOT())
+}

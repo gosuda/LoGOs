@@ -422,8 +422,11 @@ type Field struct {
 	// the function name node.
 	Nname Object
 
-	// Offset in bytes of this field or method within its enclosing struct
-	// or interface Type. For parameters, this is BADWIDTH.
+	// Offset in bytes of this field within its enclosing struct. For interface
+	// methods, this is the byte offset of the method's entry in an itab's Fun
+	// array. For promoted concrete methods, this is the byte adjustment to
+	// the embedded receiver if the pointer wrapper can be shared, BADWIDTH
+	// otherwise. For parameters, this is BADWIDTH.
 	Offset int64
 }
 

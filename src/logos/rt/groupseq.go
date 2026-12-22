@@ -101,7 +101,6 @@ type groupStage[S, R any, D Discarder[R]] struct {
 	limit      int
 	f          func(context.Context, S) (R, bool, error)
 	completion bool
-	used       atomic.Bool
 	failKnown  atomic.Bool
 
 	yield   func(R, error) bool
@@ -134,7 +133,16 @@ func newGroupStage[S, R any, D Discarder[R]](limit int, f func(context.Context, 
 }
 
 func (s *groupStage[S, R, D]) ranged(ctx context.Context, drive func()) iter.Seq2[R, error] {
+	limit := s.limit
+	var used atomic.Bool
 	return func(yield func(R, error) bool) {
+		if limit <= 0 {
+			panic("logos: group stage limit must be positive")
+		}
+		if !used.CompareAndSwap(false, true) {
+			panic("logos: group stage sequence ranged twice")
+		}
+		defer func() { s, ctx, drive = nil, nil, nil }()
 		s.start(ctx, yield)
 		defer s.join()
 		if s.live() {
@@ -146,12 +154,6 @@ func (s *groupStage[S, R, D]) ranged(ctx context.Context, drive func()) iter.Seq
 }
 
 func (s *groupStage[S, R, D]) start(ctx context.Context, yield func(R, error) bool) {
-	if s.limit <= 0 {
-		panic("logos: group stage limit must be positive")
-	}
-	if s.used.Swap(true) {
-		panic("logos: group stage sequence ranged twice")
-	}
 	s.yield = yield
 	segCtx, cancel := context.WithCancel(ctx)
 	g, gctx := NewGroup(segCtx, 0)
