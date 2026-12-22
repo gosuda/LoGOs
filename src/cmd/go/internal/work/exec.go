@@ -992,7 +992,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	srcfiles = append(srcfiles, gofiles...)
 	srcfiles = append(srcfiles, sfiles...)
 	srcfiles = append(srcfiles, cfiles...)
-	b.cacheSrcFiles(a, srcfiles)
+	if err := b.cacheSrcFiles(a, srcfiles); err != nil && need&needCompiledGoFiles != 0 {
+		return err
+	}
 
 	// Sanity check only, since Package.load already checked as well.
 	if len(gofiles) == 0 {
@@ -1295,10 +1297,12 @@ func (b *Builder) loadCachedCgoHdr(a *Action) error {
 	return b.loadCachedObjdirFile(a, c, "_cgo_install.h")
 }
 
-func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
+func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) error {
 	generated := func(file string) bool { return strings.HasPrefix(file, a.Objdir) }
-	if slices.ContainsFunc(srcfiles, generated) && changedInput(a) != "" {
-		return
+	if slices.ContainsFunc(srcfiles, generated) {
+		if path := changedInput(a); path != "" {
+			return fmt.Errorf("input changed during build: %s", path)
+		}
 	}
 	c := cache.Default()
 	var buf bytes.Buffer
@@ -1314,10 +1318,13 @@ func (b *Builder) cacheSrcFiles(a *Action, srcfiles []string) {
 		buf.WriteString(name)
 		buf.WriteString("\n")
 		if err := b.cacheObjdirFile(a, c, name); err != nil {
-			return
+			return fmt.Errorf("caching %s: %w", name, err)
 		}
 	}
-	cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes())
+	if err := cache.PutBytes(c, cache.Subkey(a.actionID, "srcfiles"), buf.Bytes()); err != nil {
+		return fmt.Errorf("writing srcfiles list: %w", err)
+	}
+	return nil
 }
 
 func (b *Builder) loadCachedVet(a *Action, vetDeps []*Action) error {
@@ -2767,8 +2774,6 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	// just get the results from the global cache.
 	sh := b.BackgroundShell()
 
-	key := [2]string{compiler[0], flag}
-
 	// We used to write an empty C file, but that gets complicated with go
 	// build -n. We tried using a file that does not exist, but that fails on
 	// systems with GCC version 4.2.1; that is the last GPLv2 version of GCC,
@@ -2797,7 +2802,8 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	}
 
 	cmdArgs := str.StringList(compiler, flag)
-	if strings.HasPrefix(flag, "-Wl,") /* linker flag */ {
+	link := strings.HasPrefix(flag, "-Wl,")
+	if link {
 		ldflags, err := buildFlags("LDFLAGS", DefaultCFlags, nil, checkLinkerFlags)
 		if err != nil {
 			return false
@@ -2821,24 +2827,26 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
 	compilerID, cacheOK := b.gccCompilerID(compiler[0])
+	argsWithoutOutput := cmdArgs[:len(cmdArgs)-1]
+	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
 	defer b.exec.Unlock()
-	if b, ok := b.flagCache[key]; ok {
-		return b
+	if supported, ok := b.flagCache[flagID]; ok {
+		return supported
 	}
 	if b.flagCache == nil {
-		b.flagCache = make(map[[2]string]bool)
+		b.flagCache = make(map[cache.ActionID]bool)
 	}
 
-	// Look in build cache.
-	var flagID cache.ActionID
 	if cacheOK {
-		flagID = cache.Subkey(compilerID, "gccSupportsFlag "+flag)
 		if data, _, err := cache.GetBytes(cache.Default(), flagID); err == nil {
-			supported := string(data) == "true"
-			b.flagCache[key] = supported
-			return supported
+			switch string(data) {
+			case "true", "false":
+				supported := string(data) == "true"
+				b.flagCache[flagID] = supported
+				return supported
+			}
 		}
 	}
 
@@ -2848,7 +2856,10 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Dir = b.WorkDir
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
-	out, _ := cmd.CombinedOutput()
+	out, err := cmd.CombinedOutput()
+	if err != nil && (cmd.ProcessState == nil || !cmd.ProcessState.Exited()) {
+		return false
+	}
 	// GCC says "unrecognized command line option".
 	// clang says "unknown argument".
 	// tcc says "unsupported"
@@ -2870,7 +2881,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 		cache.PutBytes(cache.Default(), flagID, []byte(s))
 	}
 
-	b.flagCache[key] = supported
+	b.flagCache[flagID] = supported
 	return supported
 }
 
