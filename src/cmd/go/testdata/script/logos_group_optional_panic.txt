@@ -1,0 +1,144 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+! stdout FAIL
+stdout '^ok group-optional-cleanup-after-children-on-panic$'
+stdout '^ok group-optional-cleanup-after-children-on-return$'
+cp stdout $WORK/run-stdout.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/run-stdout.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+)
+
+var failed bool
+
+func check(name string, cond bool, got, want any) {
+	if !cond {
+		failed = true
+		fmt.Println("FAIL", name+":", "got", got, "want", want)
+		return
+	}
+	fmt.Println("ok", name)
+}
+
+// Holder is the optional cleanup target armed by the group-local
+// scope defer.
+type Holder struct{}
+
+// state is the single object shared by the parent, the child, and
+// the cleanup. Events are recorded in call order. The parent
+// closes release in the group body before panicking or returning.
+// The child waits for release, records child-done, closes done,
+// and returns, so done is closed exactly when the child has
+// completed. sawChild records the cleanup witness: whether done
+// was already closed when cleanup entered.
+type state struct {
+	holder   Holder?
+	release  chan struct{}
+	done     chan struct{}
+	sawChild bool
+	events   []string
+}
+
+func newState() *state {
+	s := &state{release: make(chan struct{}), done: make(chan struct{})}
+	s.holder = Holder{}
+	return s
+}
+
+// Cleanup observes, without blocking, whether the child completed
+// the group join before cleanup ran. A correct join waits for the
+// child to return, and the child closes done before returning, so
+// the witness sees sawChild true deterministically. Cleanup never
+// waits on the child, so it cannot deadlock against a child that
+// has not completed.
+func (h *Holder) Cleanup(s *state) {
+	select {
+	case <-s.done:
+		s.sawChild = true
+	default:
+		s.sawChild = false
+	}
+	s.events = append(s.events, "cleanup")
+}
+
+// Panic control: the parent closes release, then panics. The
+// child observes release, records child-done, closes done, and
+// returns. Panic unwinding reaches the group-local optional
+// cleanup, which joins first, so its witness sees the child
+// complete before cleanup. The deferred recover records recovered
+// last.
+func panicPresent(ctx context.Context, s *state) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.events = append(s.events, "recovered")
+		}
+	}()
+	go group (ctx) {
+		scope defer s.holder?.Cleanup(s)
+		go {
+			<-s.release
+			s.events = append(s.events, "child-done")
+			close(s.done)
+		}
+		close(s.release)
+		panic("body")
+	}
+	return nil
+}
+
+// Return control: the parent closes release, then returns. The
+// child completes, and the same optional cleanup runs after the
+// join on the normal return path.
+func returnPresent(ctx context.Context, s *state) error {
+	go group (ctx) {
+		scope defer s.holder?.Cleanup(s)
+		go {
+			<-s.release
+			s.events = append(s.events, "child-done")
+			close(s.done)
+		}
+		close(s.release)
+		return nil
+	}
+}
+
+func main() {
+	{
+		s := newState()
+		err := panicPresent(context.Background(), s)
+		got := strings.Join(s.events, ",")
+		want := "child-done,cleanup,recovered"
+		check("group-optional-cleanup-after-children-on-panic", err == nil && s.sawChild && got == want, got, want)
+	}
+	{
+		s := newState()
+		err := returnPresent(context.Background(), s)
+		got := strings.Join(s.events, ",")
+		want := "child-done,cleanup"
+		check("group-optional-cleanup-after-children-on-return", err == nil && s.sawChild && got == want, got, want)
+	}
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -1,0 +1,56 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Comments inside const slice bounds survive ejection exactly once.
+# The ejected module prints the same output under Go 1.27.2.
+
+cd r8
+logos run .
+stdout '^bc ab ab$'
+cp stdout $WORK/native.txt
+logos eject -o out
+exists out/main.go
+grep -count=1 'c1' out/main.go
+grep -count=1 'c2' out/main.go
+grep -count=1 'c3' out/main.go
+grep -count=1 'c4' out/main.go
+grep -count=1 'c5' out/main.go
+grep -count=1 'c6' out/main.go
+grep -count=1 'c7' out/main.go
+cd out
+go build ./...
+go run .
+cmp stdout $WORK/native.txt
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+cd ..
+
+-- r8/go.mod --
+module example.com/r8
+
+go 1.27
+-- r8/main.lgo --
+package main
+
+import "fmt"
+
+func Two(t const []byte, lo, hi int) const []byte {
+	return t[ /* c1 */ lo : // c2
+		hi /* c3 */ ]
+}
+
+func Three(t const []byte, lo, hi, mx int) const []byte {
+	return t[lo /* c4 */ : hi : /* c5 */ mx]
+}
+
+func Nested(t const []byte, n, m int) const []byte {
+	return t[:n /* c6 */][: /* c7 */ m]
+}
+
+func main() {
+	b := []byte("abcd")
+	fmt.Println(string(Two(b, 1, 3)), string(Three(b, 0, 2, 3)), string(Nested(b, 3, 2)))
+}

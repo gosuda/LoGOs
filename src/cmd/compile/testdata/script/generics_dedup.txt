@@ -1,0 +1,303 @@
+go build -o a.a ./a
+go tool nm a.a
+stdout ' T example/a\.Box\[int\]\.Unused$'
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
+
+go build -o default.a ./b
+go tool nm default.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
+
+go build -gcflags=example/a=-d=genericsdedup=1 -o producer-only.a ./b
+go tool nm producer-only.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+go build -gcflags=example/b=-d=genericsdedup=1 -o consumer-only.a ./b
+go tool nm consumer-only.a
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -o enabled.a ./a
+go tool nm enabled.a
+stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -shared=false' -o b.a ./b
+go tool nm b.a
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Called$'
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Value$'
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Expr$'
+stdout ' T example/a\.id\[go\.shape\.int\]$'
+stdout ' T example/a\.get\[go\.shape\.int\]\.1$'
+stdout ' T example/a\.Box\[go\.shape\.int8\]\.Value$'
+stdout ' T example/a\.Box\[string\]\.Unused$'
+stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
+stdout ' U example/a\.Box\[int\]\.Unused$'
+! stdout ' T example/a\.Box\[int\]\.Unused$'
+! stdout ' T example/a\.Box\[go\.shape\.int\]\.Inlined$'
+! stdout '[0-9a-f] [^U] .*Box\[go\.shape\.int\]\.Unused'
+! stdout '[0-9a-f] [^U] .*apply\[go\.shape\.int\]'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -gcflags=example/b=-d=genericsdedup=1,maxshapelen=499 -o custom.a ./b
+go tool nm custom.a
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Inlined$'
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
+stdout ' T example/a\.apply\[go\.shape\.int\]\.1$'
+
+go build -tags=runtimefixture -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -+' -o runtime.a ./b
+go tool nm runtime.a
+stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+[GOARCH:amd64] go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -linkshared' -o shared.a ./b
+[GOARCH:amd64] go tool nm shared.a
+[GOARCH:amd64] stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -ldflags=-strictdups=1 -o prog.exe .
+! stderr 'duplicate symbol .example/a\.Box\[go\.shape\.int\]\.Unused'
+go tool nm prog.exe
+stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
+exec ./prog.exe
+stderr '^1 2 3 4 5 ab 6 7 8$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -gendwarfinl=0' -o nodwarf.exe .
+exec ./nodwarf.exe
+stderr '^1 2 3 4 5 ab 6 7 8$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -gendwarfinl=2' -o dwarf.exe .
+exec ./dwarf.exe
+stderr '^1 2 3 4 5 ab 6 7 8$'
+
+go build -o default.exe ./storemain
+exec ./default.exe
+stderr '^42$'
+
+go build -gcflags=example/storemain=-d=genericsdedup=1 -o consumer-only.exe ./storemain
+exec ./consumer-only.exe
+stderr '^42$'
+
+go build -gcflags=example/store=-d=genericsdedup=1 -o producer-only.exe ./storemain
+exec ./producer-only.exe
+stderr '^42$'
+
+go build -gcflags=example/...=-d=genericsdedup=1 -o enabled.exe ./storemain
+exec ./enabled.exe
+stderr '^42$'
+
+go build -gcflags=example/storemain=-d=genericsdedup=1 -gcflags=example/store=-d=genericsdedup=1,maxshapelen=1 -o producer.exe ./storemain
+exec ./producer.exe
+stderr '^42$'
+
+cd native
+exec $GOROOT/bin/logos run ./ctmain
+stderr '^1 2$'
+exec $GOROOT/bin/logos run ./mixedmain
+stderr '^42 7 9$'
+
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./ctmain
+stderr '^1 2$'
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./mixedmain
+stderr '^42 7 9$'
+
+-- go.mod --
+module example
+
+go 1.27
+
+require example/store v0.0.0
+replace example/store => ./store
+-- a/a.go --
+package a
+
+type Box[T any] struct{ V T }
+
+type Reader[T any] interface{ Unused() T }
+
+func New(v int) Box[int] { return Box[int]{v} }
+func New8(v int8) Box[int8] { return Box[int8]{v} }
+func Read(r Reader[int]) int { return r.Unused() }
+
+//go:noinline
+func (b Box[T]) Called() (v T) {
+	defer func() { v = id(get(get(b.V))) }()
+	return
+}
+
+//go:noinline
+func (b Box[T]) Value() T { return b.V }
+
+//go:noinline
+func (b Box[T]) Expr() T { return b.V }
+
+func (b Box[T]) Inlined() T { return b.V }
+
+//go:noinline
+func (b Box[T]) Unused() (v T) {
+	defer func() { v = apply(b.V) }()
+	return
+}
+
+//go:noinline
+func id[T any](v T) T { return v }
+
+func get[T any](v T) (r T) {
+	func() { r = v }()
+	return
+}
+
+func apply[T any](v T) (r T) {
+	func() { r = v }()
+	return
+}
+-- a/swap.go --
+//go:build !runtimefixture
+
+package a
+
+func (b Box[T]) Swap() func(T) T {
+	return func(next T) T {
+		old := b.V
+		b.V = next
+		return old
+	}
+}
+-- b/b.go --
+package b
+
+import "example/a"
+
+func Called() int  { return a.New(1).Called() }
+func Inlined() int { return a.New(2).Inlined() }
+
+var Value = a.New(3).Value
+var expr = a.Box[int].Expr
+
+func Expr() int { return expr(a.New(4)) }
+
+//go:noinline
+func Any() any { return a.New(5) }
+
+//go:noinline
+func String() any { return a.Box[string]{V: "ab"} }
+
+type Emb struct{ a.Box[int8] }
+
+func Embedded() any { return Emb{a.New8(6)} }
+
+//go:noinline
+func reader() a.Reader[int] { return a.New(7) }
+
+func Read() int { return a.Read(reader()) }
+-- b/capture.go --
+//go:build !runtimefixture
+
+package b
+
+import "example/a"
+
+//go:noinline
+func Capture(v int) func(int) int { return a.New(v).Swap() }
+-- main.go --
+package main
+
+import (
+	"example/a"
+	"example/b"
+)
+
+//go:noinline
+func method[T any]() func(a.Box[T]) T { return a.Box[T].Expr }
+
+func main() {
+	x, y := b.Capture(10), b.Capture(20)
+	if x(11) != 10 || y(21) != 20 || x(12) != 11 || y(22) != 21 {
+		panic("lost closure state")
+	}
+	u := b.Any().(interface{ Unused() int })
+	s := b.String().(interface{ Unused() string })
+	e := b.Embedded().(interface{ Value() int8 })
+	println(b.Called(), b.Inlined(), b.Value(), b.Expr(), u.Unused(), s.Unused(), e.Value(), b.Read(), method[int]()(a.New(8)))
+}
+-- store/go.mod --
+module example/store
+
+go 1.27
+-- store/store.go --
+package store
+
+var Result int
+
+type Box[T ~int] struct{ V T }
+
+func New(v int) Box[int] { return Box[int]{v} }
+func (b Box[T]) Store() { Result = int(b.V) }
+-- storemain/main.go --
+package main
+
+import "example/store"
+
+func main() {
+	store.New(42).Store()
+	println(store.Result)
+}
+-- native/go.mod --
+module example.com/native
+
+go 1.27
+-- native/ct/box.lgo --
+package ct
+
+import "comptime"
+
+type Box[T any] struct{ V T }
+type Single struct{ A int }
+
+func New() Box[Single] { return Box[Single]{} }
+
+func (b Box[T]) Value() T { return b.V }
+
+func (b Box[T]) Count() int {
+	n := 0
+	const for _, field := range comptime.Fields[T]() {
+		_ = field.Name
+		n++
+	}
+	return n
+}
+-- native/ctmain/main.lgo --
+package main
+
+import "example.com/native/ct"
+
+type Pair struct{ A, B int }
+
+func main() {
+	b := ct.Box[ct.Single]{V: ct.Single{A: 42}}
+	if b.Value().A != 42 {
+		panic("lost ordinary method on comptime receiver")
+	}
+	println(ct.New().Count(), ct.Box[Pair]{}.Count())
+}
+-- native/mixed/mixed.lgo --
+package mixed
+
+const Small = map[string]int{"a": 7}
+const Big = map[string]int{"b": 9}
+
+type Box[T any] struct{ V T }
+
+func New(v int) Box[int] { return Box[int]{V: v} }
+
+//go:noinline
+func (b Box[T]) Value() T { return b.V }
+-- native/mixedmain/main.lgo --
+package main
+
+import "example.com/native/mixed"
+
+func main() {
+	println(mixed.New(42).Value(), mixed.Small["a"] ?? -1, mixed.Big["b"] ?? -1)
+}

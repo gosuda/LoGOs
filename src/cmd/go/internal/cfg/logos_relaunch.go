@@ -18,11 +18,11 @@ import (
 	"golang.org/x/mod/modfile"
 )
 
-// IsLogosOnlyCommand reports whether name is a subcommand that exists
-// only under logos. Plain go has no such command and reports it unknown.
+// IsLogosOnlyCommand reports whether go should re-execute as logos for
+// this subcommand or its help topic.
 func IsLogosOnlyCommand(name string) bool {
 	switch name {
-	case "lint", "eject", "context", "next", "conc", "lsp":
+	case "lint", "eject", "context", "next", "conc", "lsp", "explain-cache":
 		return true
 	}
 	return false

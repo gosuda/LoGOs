@@ -1433,6 +1433,11 @@ func (dict *readerDict) hasTypeParams() bool {
 	return dict != nil && len(dict.targs) != 0
 }
 
+func (dict *readerDict) hasComptime() bool {
+	return dict != nil && (dict.logosCtBody || dict.logosCtTemplate ||
+		dict.logosCtVariant.p != nil || len(dict.logosCtFuncs) != 0 || len(dict.logosCtSemanticSlots) != 0)
+}
+
 // @@@ Compiler extensions
 
 func (r *reader) funcExt(name *ir.Name, method *types.Sym) {
@@ -4406,7 +4411,7 @@ type methodValueWrapper struct {
 // needWrapper records that wrapper methods may be needed at link
 // time.
 func (r *reader) needWrapper(typ *types.Type) {
-	if typ.IsPtr() || typ.IsKind(types.TFORW) {
+	if typ.IsPtr() || typ.IsKind(types.TFORW) || typ.HasShape() && !typ.IsInterface() {
 		return
 	}
 
@@ -4418,6 +4423,7 @@ func (r *reader) needWrapper(typ *types.Type) {
 	// generated method wrappers for it.
 	if r.importedDef() && !forceNeed {
 		haveWrapperTypes = append(haveWrapperTypes, typ)
+		r.recordComptimeWrapper(typ)
 	} else {
 		needWrapperTypes = append(needWrapperTypes, typ)
 	}
@@ -4453,6 +4459,7 @@ func MakeWrappers(target *ir.Package) {
 		wrapType(typ, target, seen, false)
 	}
 	haveWrapperTypes = nil
+	clearComptimeWrappers()
 
 	for _, typ := range needWrapperTypes {
 		wrapType(typ, target, seen, true)
