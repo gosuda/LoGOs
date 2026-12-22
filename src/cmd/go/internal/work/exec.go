@@ -1482,9 +1482,8 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// Vet config should only be missing if the build failed.
 		return fmt.Errorf("vet config not found")
 	}
-	if len(vcfg.GoFiles) == 0 && a.Package.IsLogos() {
-		// A loGo/s package carries no .go sources for vet to parse;
-		// analysis of its lowered form is a later milestone.
+	if a.Package.IsLogos() {
+		// Generated cgo Go files do not make LoGOs sources eligible for vet.
 		return nil
 	}
 
