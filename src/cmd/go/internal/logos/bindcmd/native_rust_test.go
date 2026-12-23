@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -56,6 +57,36 @@ func Match(in Result) Node { return Node{Value: int64(in.Fn)} }
 	if strings.Contains(libRs, "pub use ffi_rt::Result;") {
 		t.Errorf("Rust lib.rs re-exported ffi_rt::Result despite colliding user Result struct:\n%s", libRs)
 	}
+	if !strings.Contains(libRs, "LD_LIBRARY_PATH") || !strings.Contains(libRs, "does not propagate") {
+		t.Errorf("shared Rust crate lacks downstream loader-path documentation:\n%s", libRs)
+	}
+}
+
+func TestWriteRustSourceRejectsPackagedLibrary(t *testing.T) {
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package p
+func Answer() int32 { return 42 }
+`)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := t.TempDir()
+	libDir := filepath.Join(out, "lib")
+	if err := os.MkdirAll(libDir, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(libDir, "lib"+s.Library+".so")
+	if err := os.WriteFile(stale, []byte("stale"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+	if err := writeRustTarget(out, "source", s, built); err == nil || !strings.Contains(err.Error(), "stale native library") {
+		t.Fatalf("source regeneration error = %v, want stale native library diagnostic", err)
+	}
+	if _, err := os.Stat(filepath.Join(out, "src", "lib.rs")); !os.IsNotExist(err) {
+		t.Fatalf("crate sources were rewritten before rejecting the stale library: %v", err)
+	}
 }
 
 func TestEndToEndBindRustSharedAndStatic(t *testing.T) {
@@ -75,6 +106,19 @@ func TestEndToEndBindRustSharedAndStatic(t *testing.T) {
 	}
 	logos := logosBinary(t)
 	modDir := writeSampleLogosModule(t)
+	vaultFile := filepath.Join(modDir, "vault.lgo")
+	vaultSrc, err := os.ReadFile(vaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultSrc = append(vaultSrc, []byte(`
+func CollisionEcho(fastOut int32, elen int32) int32 {
+	return fastOut + elen
+}
+`)...)
+	if err := os.WriteFile(vaultFile, vaultSrc, 0o666); err != nil {
+		t.Fatal(err)
+	}
 
 	const rustIntegrationTest = `use logos_vault::*;
 use std::collections::BTreeMap;
@@ -87,6 +131,7 @@ fn end_to_end_ffi() {
     // 1. Register-direct scalar fast-path & GoError.
     assert_eq!(fast_mul(6, 7).unwrap(), 42);
     assert_eq!(fast_mul(-11, 4).unwrap(), -44);
+    assert_eq!(collision_echo(40, 2).unwrap(), 42);
 
     let q = safe_div(21.0, 2.0).unwrap();
     assert!((q - 10.5).abs() < 1e-9);
@@ -213,6 +258,40 @@ fn end_to_end_ffi() {
 			out := runBindSubprocess(t, crateDir, cargoBin, "test", "--offline")
 			if !strings.Contains(out, "test end_to_end_ffi ... ok") {
 				t.Fatalf("unexpected cargo test (%s) output:\n%s", mode, out)
+			}
+			if mode == "shared" {
+				consumerDir := filepath.Join(t.TempDir(), "consumer")
+				if err := os.MkdirAll(filepath.Join(consumerDir, "src"), 0o777); err != nil {
+					t.Fatal(err)
+				}
+				manifest := `[package]
+name = "consumer"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+logos-vault = { path = ` + strconv.Quote(crateDir) + ` }
+`
+				if err := os.WriteFile(filepath.Join(consumerDir, "Cargo.toml"), []byte(manifest), 0o666); err != nil {
+					t.Fatal(err)
+				}
+				mainRS := `fn main() {
+    println!("{}", logos_vault::fast_mul(6, 7).unwrap());
+}
+`
+				if err := os.WriteFile(filepath.Join(consumerDir, "src", "main.rs"), []byte(mainRS), 0o666); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.CommandContext(t.Context(), cargoBin, "run", "--offline", "--quiet")
+				cmd.Dir = consumerDir
+				loaderVar := "LD_LIBRARY_PATH"
+				if runtime.GOOS == "darwin" {
+					loaderVar = "DYLD_LIBRARY_PATH"
+				}
+				cmd.Env = append(os.Environ(), loaderVar+"="+filepath.Join(crateDir, "lib"))
+				if out, err := cmd.Output(); err != nil || strings.TrimSpace(string(out)) != "42" {
+					t.Fatalf("downstream shared-library consumer failed: err=%v out=%s", err, out)
+				}
 			}
 		})
 	}

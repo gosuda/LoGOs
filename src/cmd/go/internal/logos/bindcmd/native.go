@@ -295,6 +295,21 @@ func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBu
 
 func writeRustTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
 	art := generateRustBindings(schema, format)
+	if format == "source" {
+		for _, name := range []string{
+			"lib" + schema.Library + ".a",
+			"lib" + schema.Library + ".so",
+			"lib" + schema.Library + ".dylib",
+			schema.Library + ".dll",
+		} {
+			path := filepath.Join(output, "lib", name)
+			if _, err := os.Stat(path); err == nil {
+				return fmt.Errorf("source regeneration found stale native library %s; remove it or use a clean output directory", path)
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
 	err := errors.Join(
 		writeFile(filepath.Join(output, "Cargo.toml"), art.CargoToml),
 		writeFile(filepath.Join(output, "build.rs"), art.BuildRs),
