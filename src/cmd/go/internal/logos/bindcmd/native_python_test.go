@@ -314,6 +314,29 @@ func Answer() int32 { return 42 }
 	}
 }
 
+func TestWritePythonSharedRejectsUserSetupWithPackageMarker(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	out := t.TempDir()
+	customSetup := "# custom user setup\nmarker = \"_logosBindGenerated\"\n"
+	if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(customSetup), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(t.TempDir(), "libsample.so")
+	if err := os.WriteFile(lib, []byte("native library"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{libPath: lib, libName: filepath.Base(lib), goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(out, "shared", s, built); err == nil || !strings.Contains(err.Error(), "not owned by logos bind") {
+		t.Fatalf("shared regeneration error = %v, want ownership diagnostic", err)
+	}
+	data, err := os.ReadFile(filepath.Join(out, "setup.py"))
+	if err != nil || string(data) != customSetup {
+		t.Fatalf("setup.py changed despite ownership rejection: err=%v data=%q", err, data)
+	}
+}
+
 func TestWritePythonSharedRejectsUnknownWheelPlatform(t *testing.T) {
 	if runtime.GOOS == "freebsd" && runtime.GOARCH == "amd64" {
 		t.Skip("host matches the indeterminate target")
