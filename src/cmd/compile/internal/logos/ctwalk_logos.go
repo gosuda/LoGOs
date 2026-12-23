@@ -519,10 +519,10 @@ func (w ctWalker) forStmt(s *syntax.ForStmt) []syntax.Stmt {
 	}
 	if list, handled := w.simpleReplacement(s.Post); handled {
 		s.Post = at(&syntax.EmptyStmt{}, s.Post.Pos())
-		w.ctChainPost(s, list)
+		pre = append(pre, w.ctChainPost(s, list)...)
 	}
 	if post := w.simple(s.Post); len(post) != 0 {
-		w.ctChainPost(s, post)
+		pre = append(pre, w.ctChainPost(s, post)...)
 	}
 	return pre
 }
