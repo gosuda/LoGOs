@@ -216,3 +216,46 @@ func TestPlatformCommaOkKeepsTwoResults(t *testing.T) {
 		})
 	}
 }
+
+func TestPlatformTryCgoKeepsTwoResults(t *testing.T) {
+	src := []byte("package main\nimport \"C\"\nfunc f() error {\nvar p *C.int = new(C.int)\np = C.getptr(0)?\n_ = p\nreturn nil\n}\nfunc g() { q, _ := C.getptr(0); _ = q }\n")
+	generated := []byte("package main\ntype _Ctype_int int32\nfunc _Cfunc_getptr(_Ctype_int) *_Ctype_int { return nil }\n")
+	base := syntax.NewFileBase("main.lgo")
+	file := ejectParse(t, base, src, syntax.LogosMode|syntax.CheckBranches)
+	cgo := ejectParse(t, syntax.NewFileBase("_cgo_gotypes.go"), generated, 0)
+	files := []*syntax.File{cgo, file}
+	info := &types2.Info{
+		Types:      make(map[syntax.Expr]types2.TypeAndValue),
+		Instances:  make(map[*syntax.Name]types2.Instance),
+		Defs:       make(map[*syntax.Name]types2.Object),
+		Uses:       make(map[*syntax.Name]types2.Object),
+		Implicits:  make(map[syntax.Node]types2.Object),
+		Selections: make(map[*syntax.SelectorExpr]*types2.Selection),
+		Scopes:     make(map[syntax.Node]*types2.Scope),
+	}
+	conf := types2.Config{Logos: true, LogosUnions: true}
+	types2.LogosEnableCgo(&conf)
+	pkg, err := conf.Check("example.com/platformtrycgo", files, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edits := Lower(pkg, info, files, map[*syntax.File][]byte{file: src, cgo: generated})
+	out, err := ApplyEdits(src, base, edits[file])
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(out)
+	if n := strings.Count(text, "C.getptr("); n != 2 {
+		t.Errorf("lowered text has %d occurrences of %q, want 2:\n%s", n, "C.getptr(", text)
+	}
+	for _, want := range []string{
+		"p, _logos_e0 = _logos_site0_check(func(_logos_site0_a0 C.int) (*C.int, _logos_site0_error) { v0, v1 := C.getptr(_logos_site0_a0); return v0, v1 }(0))",
+		"type _logos_site0_error = error",
+		"(v0 T0, v1 T1) (T0, T1)",
+		"q, _ := C.getptr(0)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("lowered text missing %q:\n%s", want, text)
+		}
+	}
+}

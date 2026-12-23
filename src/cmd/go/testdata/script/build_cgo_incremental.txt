@@ -1,0 +1,175 @@
+[short] skip
+[!cgo] skip
+[!GOOS:linux] skip
+[!exec:cc] skip
+
+env CC='cc -DSTEP=1'
+env LOGOS_CGO_INCREMENTAL=1
+go build -x -o $WORK/app .
+stderr 'cgo -objdir .* -importpath example.org/incremental '
+stderr ' -c left\.c'
+stderr ' -c right\.c'
+exec $WORK/app
+stdout '^43$'
+
+go build -x -o $WORK/app .
+! stderr 'cgo -objdir | -c |cp .*(_cgo_|_x[0-9]+\.o)'
+
+cp body.next body.go
+go build -x -o $WORK/app .
+! stderr 'cgo -objdir | -c '
+stderr 'cp .*_cgo_gotypes\.go'
+stderr 'cp .*_cgo_main\.o'
+exec $WORK/app
+stdout '^45$'
+
+cp right.next right.c
+go build -x -o $WORK/app .
+stderr ' -c right\.c'
+! stderr 'cgo -objdir | -c (left\.c|_cgo_|.*\.cgo2\.c)'
+exec $WORK/app
+stdout '^55$'
+
+cp nested.next nested/answer.inc
+go build -x -o $WORK/app .
+stderr ' -c left\.c'
+! stderr 'cgo -objdir | -c right\.c'
+exec $WORK/app
+stdout '^57$'
+
+cp shared.next shared.h
+go build -x -o $WORK/app .
+stderr ' -c left\.c'
+! stderr ' -c right\.c'
+! stderr 'cgo -objdir'
+exec $WORK/app
+stdout '^60$'
+
+cp type.next nested/type.inc
+go build -x -o $WORK/app .
+stderr 'cgo -objdir .* -importpath example.org/incremental '
+! stderr ' -c (left|right)\.c'
+exec $WORK/app
+stdout '^64$'
+
+env CC='cc -DSTEP=2'
+go build -x -o $WORK/app .
+stderr 'cgo -objdir .* -importpath example.org/incremental '
+stderr ' -c left\.c'
+stderr ' -c right\.c'
+exec $WORK/app
+stdout '^65$'
+
+env CC=cc
+env CGO_CFLAGS=-DSTEP=3
+go build -x -o $WORK/app .
+stderr 'cgo -objdir .* -importpath example.org/incremental '
+stderr ' -c left\.c'
+stderr ' -c right\.c'
+exec $WORK/app
+stdout '^66$'
+cp stdout $WORK/incremental
+
+mkdir fresh fresh/nested
+cp main.go fresh/main.go
+cp body.go fresh/body.go
+cp left.c fresh/left.c
+cp right.c fresh/right.c
+cp shared.h fresh/shared.h
+cp nested/type.inc fresh/nested/type.inc
+cp nested/answer.inc fresh/nested/answer.inc
+go build -x -o $WORK/fresh ./fresh
+stderr 'cgo -objdir .* -importpath example.org/incremental/fresh '
+stderr ' -c left\.c'
+stderr ' -c right\.c'
+exec $WORK/fresh
+cmp stdout $WORK/incremental
+
+go build -x -o $WORK/exports ./exports
+stderr ' -c caller\.c'
+exec $WORK/exports
+stdout '^4$'
+cp return64.next exports/export.go
+go build -x -o $WORK/exports ./exports
+stderr 'cgo -objdir .* -importpath example.org/incremental/exports '
+stderr ' -c caller\.c'
+exec $WORK/exports
+stdout '^8$'
+
+env LOGOS_CGO_INCREMENTAL=0
+go build -x -o $WORK/app .
+stderr 'cgo -objdir .* -importpath example.org/incremental '
+stderr ' -c left\.c'
+stderr ' -c right\.c'
+exec $WORK/app
+stdout '^66$'
+
+-- go.mod --
+module example.org/incremental
+
+go 1.23
+-- main.go --
+package main
+
+/*
+#include "nested/type.inc"
+int left(void);
+int right(void);
+*/
+import "C"
+import "fmt"
+
+func main() {
+	fmt.Println(body() + int(C.left()) + int(C.right()) + int(C.BONUS))
+}
+-- body.go --
+package main
+func body() int { return 1 }
+-- body.next --
+package main
+func body() int { return 3 }
+-- left.c --
+#include "shared.h"
+int left(void) { return ANSWER + STEP; }
+-- shared.h --
+#define HEADER "nested/answer.inc"
+#include HEADER
+-- shared.next --
+#define ANSWER 25
+-- nested/answer.inc --
+#define ANSWER 20
+-- nested.next --
+#define ANSWER 22
+-- nested/type.inc --
+#define BONUS 1
+-- type.next --
+#define BONUS 5
+-- right.c --
+int right(void) { return 20; }
+-- right.next --
+int right(void) { return 30; }
+-- exports/main.go --
+package main
+
+// int width(void);
+import "C"
+import "fmt"
+
+func main() { fmt.Println(C.width()) }
+-- exports/export.go --
+package main
+
+import "C"
+
+//export Answer
+func Answer() int32 { return 42 }
+-- return64.next --
+package main
+
+import "C"
+
+//export Answer
+func Answer() int64 { return 42 }
+-- exports/caller.c --
+#include "_cgo_export.h"
+int width(void) { return sizeof(Answer()); }

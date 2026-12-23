@@ -1062,7 +1062,7 @@ func (fl *fileLower) lowerCtChainRange(loop *syntax.ForStmt, lower chainSyntaxLo
 	return pre, true
 }
 
-func (w ctWalker) ctChainPost(loop *syntax.ForStmt, pre []syntax.Stmt) {
+func (w ctWalker) ctChainPost(loop *syntax.ForStmt, pre []syntax.Stmt) []syntax.Stmt {
 	pos := loop.Post.Pos()
 	post := loop.Post
 	loop.Post = nil
@@ -1071,52 +1071,21 @@ func (w ctWalker) ctChainPost(loop *syntax.ForStmt, pre []syntax.Stmt) {
 	} else {
 		pre = append(pre, post)
 	}
-	tail := blockOf(pos, pre)
-	jump := at(&syntax.LabeledStmt{Stmt: tail, Label: nameOf(pos, w.fl.cswName("chainpost"))}, pos)
-	loopLabel := ""
-	syntax.Inspect(w.body, func(n syntax.Node) bool {
-		switch n := n.(type) {
-		case *syntax.FuncLit, *syntax.LambdaExpr:
-			return false
-		case *syntax.LabeledStmt:
-			if n.Stmt == loop {
-				loopLabel = n.Label.Value
-				return false
-			}
-		}
-		return loopLabel == ""
-	})
-	changed := false
-	var rewrite func(syntax.Node, *syntax.ForStmt)
-	rewrite = func(root syntax.Node, nearest *syntax.ForStmt) {
-		syntax.Inspect(root, func(n syntax.Node) bool {
-			switch n := n.(type) {
-			case *syntax.FuncLit, *syntax.LambdaExpr:
-				return false
-			case *syntax.ForStmt:
-				if n != root {
-					rewrite(n, n)
-					return false
-				}
-			case *syntax.BranchStmt:
-				if n.Tok != syntax.Continue {
-					return false
-				}
-				if (n.Label == nil && nearest == loop) || (n.Label != nil && n.Label.Value == loopLabel) {
-					n.Tok, n.Target, n.Label = syntax.Goto, jump, nameOf(n.Pos(), jump.Label.Value)
-					changed = true
-				}
-			}
-			return true
-		})
+	first := w.nextArg()
+	guard := ifElseOf(pos, nil, nameOf(pos, first), []syntax.Stmt{assignOf(pos, []syntax.Expr{nameOf(pos, first)}, []syntax.Expr{w.fl.ctBuiltin(pos, "false")})}, blockOf(pos, pre))
+	head := []syntax.Stmt{guard}
+	if loop.Cond != nil {
+		stop := at(&syntax.Operation{Op: syntax.Not, X: loop.Cond}, loop.Cond.Pos())
+		brk := new(syntax.BranchStmt)
+		brk.Tok = syntax.Break
+		brk.Target = loop
+		brk.SetPos(loop.Cond.Pos())
+		head = append(head, ifOf(stop.Pos(), nil, stop, []syntax.Stmt{brk}))
+		loop.Cond = nil
 	}
-	rewrite(loop.Body, loop)
-	var next syntax.Stmt = tail
-	if changed {
-		next = jump
-	}
-	original := blockEndingAt(loop.Body.Pos(), loop.Body.Rbrace, loop.Body.List)
-	loop.Body.List = []syntax.Stmt{original, next}
+	loop.Body.List = append(head, loop.Body.List...)
+	decl := defineOf(loop.Pos(), []syntax.Expr{nameOf(loop.Pos(), first)}, []syntax.Expr{w.fl.ctBuiltin(loop.Pos(), "true")})
+	return []syntax.Stmt{decl}
 }
 
 func (w ctWalker) ctChainCases(s *syntax.SwitchStmt, tagPre []syntax.Stmt) []syntax.Stmt {

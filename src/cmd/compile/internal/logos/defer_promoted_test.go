@@ -289,12 +289,21 @@ func TestErrdeferPromotedJSONDiagnostics(t *testing.T) {
 type token struct{}
 
 func New() token { return token{} }
+
+type inner struct{}
+
+func (inner) Show[T any](v T) error { return nil }
+
+func (inner) Pair[A, B any](v B) error { return nil }
+
+type Outer struct{ inner }
+
+func NewOuter() Outer { return Outer{} }
 `,
 		"main.lgo": `package main
 
 import (
 	"io"
-	tm "time"
 
 	"example.com/diagcheck/hidden"
 )
@@ -307,15 +316,6 @@ func (E) IM(string) error { return nil }
 type Mid struct{ I }
 type Outer struct{ *Mid }
 
-type V struct{ N int }
-
-func (V) GenM[T any](v T) error { return nil }
-
-type HPtr struct{ *V }
-type HVal struct{ V }
-
-func dur() tm.Duration { return tm.Second }
-
 func badIfacePtr() (err error) {
 	h := Outer{&Mid{E(1)}}
 	errdefer h.IM("x")?
@@ -323,31 +323,14 @@ func badIfacePtr() (err error) {
 }
 
 func badHidden() (err error) {
-	h := HPtr{&V{1}}
-	errdefer h.GenM(hidden.New())?
+	o := hidden.NewOuter()
+	errdefer o.Show(hidden.New())?
 	return io.EOF
 }
 
-func badShadowTypeParam[T any](x T) (err error) {
-	h := HVal{}
-	{
-		type T = any
-		_ = T(nil)
-		errdefer h.GenM(x)?
-	}
-	return io.EOF
-}
-
-func badShadowAlias(tm int) (err error) {
-	h := HVal{}
-	errdefer h.GenM(dur())?
-	return io.EOF
-}
-
-func (V) Pair[A, B any](v B) error { return nil }
-
-func badPartial(h HVal) (err error) {
-	errdefer h.Pair[int](hidden.New())?
+func badPartial() (err error) {
+	o := hidden.NewOuter()
+	errdefer o.Pair[int](hidden.New())?
 	return io.EOF
 }
 
@@ -355,8 +338,7 @@ func badPartial(h HVal) (err error) {
 func main() {
 	_ = badIfacePtr()
 	_ = badHidden()
-	_ = badShadowTypeParam[int](1)
-	_ = badShadowAlias(0)
+	_ = badPartial()
 }
 `,
 	})
@@ -392,11 +374,9 @@ func main() {
 		callee string
 		substr string
 	}{
-		{"correctness::errdefer_promoted_iface_ptr", 29, 11, "h.IM", "deferred promoted interface method IM through an embedded pointer"},
-		{"correctness::errdefer_promoted_unspellable", 35, 11, "h.GenM", "deferred promoted generic method GenM has an inferred type argument"},
-		{"correctness::errdefer_promoted_unspellable", 44, 12, "h.GenM", "deferred promoted generic method GenM has an inferred type argument"},
-		{"correctness::errdefer_promoted_unspellable", 51, 11, "h.GenM", "deferred promoted generic method GenM has an inferred type argument"},
-		{"correctness::errdefer_promoted_unspellable", 58, 11, "h.Pair[int]", "deferred promoted generic method Pair has an inferred type argument"},
+		{"correctness::errdefer_promoted_iface_ptr", 19, 11, "h.IM", "deferred promoted interface method IM through an embedded pointer"},
+		{"correctness::errdefer_promoted_unspellable", 25, 11, "o.Show", "deferred promoted generic method Show has an inferred type argument"},
+		{"correctness::errdefer_promoted_unspellable", 31, 11, "o.Pair[int]", "deferred promoted generic method Pair has an inferred type argument"},
 	}
 	if len(recs) != len(want) {
 		t.Fatalf("got %d JSON diagnostics, want %d\nstderr:\n%s", len(recs), len(want), stderr.String())

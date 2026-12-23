@@ -74,7 +74,11 @@ func (p *TextPrinter) Printf(_ *Package, format string, args ...any) {
 }
 
 func (p *TextPrinter) Errorf(_ *Package, format string, args ...any) {
-	fmt.Fprint(p.Writer, ensureNewline(fmt.Sprintf(format, args...)))
+	if text, ok := rawStderrText(args); ok {
+		fmt.Fprint(p.Writer, ensureNewline(text))
+	} else {
+		fmt.Fprint(p.Writer, ensureNewline(fmt.Sprintf(format, args...)))
+	}
 	base.SetExitStatus(1)
 }
 
@@ -93,17 +97,17 @@ func (e *rawStderrError) Error() string {
 	return e.text
 }
 
-func hasRawStderrError(args []any) bool {
+func rawStderrText(args []any) (string, bool) {
 	for _, arg := range args {
 		err, ok := arg.(error)
 		if !ok {
 			continue
 		}
-		if _, ok := errors.AsType[*rawStderrError](err); ok {
-			return true
+		if raw, ok := errors.AsType[*rawStderrError](err); ok {
+			return raw.text, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // A JSONPrinter emits output about a build in JSON format.
@@ -138,11 +142,11 @@ func (p *JSONPrinter) Printf(pkg *Package, format string, args ...any) {
 
 func (p *JSONPrinter) Errorf(pkg *Package, format string, args ...any) {
 	s := ensureNewline(fmt.Sprintf(format, args...))
-	if hasRawStderrError(args) {
+	if text, ok := rawStderrText(args); ok {
 		// The text is already formatted for stderr (for example, a
 		// --json-diagnostics record); write it verbatim rather than
 		// escaping it into a stdout build-output event.
-		fmt.Fprint(os.Stderr, s)
+		fmt.Fprint(os.Stderr, ensureNewline(text))
 	} else {
 		// For clarity, emit each line as a separate output event.
 		for len(s) > 0 {

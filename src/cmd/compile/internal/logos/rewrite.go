@@ -762,8 +762,7 @@ func (w ctWalker) tryPostAssignment(loop *syntax.ForStmt) ([]syntax.Stmt, bool) 
 		}
 		if steps := w.tryPropertyAssignment(post, t, call); steps != nil {
 			loop.Post = at(&syntax.EmptyStmt{}, post.Pos())
-			w.ctChainPost(loop, steps)
-			return nil, true
+			return w.ctChainPost(loop, steps), true
 		}
 	case *syntax.ExprStmt:
 		if _, _, ok := tryExprOf(post); !ok {
@@ -773,8 +772,7 @@ func (w ctWalker) tryPostAssignment(loop *syntax.ForStmt) ([]syntax.Stmt, bool) 
 		return nil, false
 	}
 	if pre := w.simple(post); len(pre) != 0 {
-		w.ctChainPost(loop, pre)
-		return nil, true
+		return w.ctChainPost(loop, pre), true
 	}
 	if decl := w.tryPostSyntax(loop); decl != nil {
 		return []syntax.Stmt{decl}, true

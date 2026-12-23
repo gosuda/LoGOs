@@ -115,6 +115,12 @@ func jsonMemberText(t types2.Type) (string, bool) {
 		ptr = true
 		u = types2.Unalias(p.Elem())
 	}
+	if basic, ok := u.(*types2.Basic); ok {
+		if ptr {
+			return "*" + basic.Name(), true
+		}
+		return basic.Name(), true
+	}
 	named, ok := u.(*types2.Named)
 	if !ok || named.Obj() == nil || named.Obj().Pkg() == nil {
 		return "", false

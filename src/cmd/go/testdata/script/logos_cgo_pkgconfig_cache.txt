@@ -74,6 +74,40 @@ rm calls
 logos explain-cache $WORK/pc-a $WORK/pc-b
 stdout '^build example\.org/cache/answer: action changed; first changed group flags;'
 
+# Cover mode regenerates instrumented cgo sources from the same resolved flags.
+cp one cflags
+go build -cover -o covered .
+exec ./covered
+stdout '^1$'
+cmp calls pair
+rm calls
+cp two cflags
+go build -cover -o covered .
+exec ./covered
+stdout '^2$'
+cmp calls pair
+rm calls
+go build -x -cover -o covered .
+! stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Vet needs only the generated sources and still follows the resolver.
+cp one cflags
+go vet ./vetted
+cmp calls pair
+rm calls
+go vet -x ./vetted
+! stderr 'cgo.* -importpath example\.org/cache/vetted '
+cmp calls pair
+rm calls
+cp text cflags
+! go vet -x ./vetted
+stderr 'cgo.* -importpath example\.org/cache/vetted '
+stderr 'format %d has arg Value of wrong type'
+cmp calls pair
+rm calls
+
 # A cached archive must not mask resolution or validation errors.
 rm libs
 ! go build ./answer
@@ -96,6 +130,33 @@ stderr 'answer metadata unavailable'
 cp invalid libs
 ! go build ./answer
 stderr 'invalid flag in pkg-config --libs: -fplugin=bad'
+
+# A cached c-archive package restores its header, and a resolver change
+# regenerates both the header and the archive.
+[short] stop
+[!buildmode:c-archive] stop
+cp libs1 libs
+rm calls
+cp one cflags
+go build -buildmode=c-archive -o lib.a ./carchive
+exec sh consumer/compile.sh
+exec ./cmain
+stdout '^1$'
+cmp calls pair
+rm calls
+rm lib.a lib.h
+go build -x -buildmode=c-archive -o lib.a ./carchive
+! stderr 'cgo.* -importpath example\.org/cache/carchive '
+exists lib.h
+cmp calls pair
+rm calls
+cp two cflags
+go build -x -buildmode=c-archive -o lib.a ./carchive
+stderr 'cgo.* -importpath example\.org/cache/carchive .*-exportheader'
+exec sh consumer/compile.sh
+exec ./cmain
+stdout '^2$'
+cmp calls pair
 
 -- go.mod --
 module example.org/cache
@@ -122,6 +183,41 @@ package answer
 import "C"
 
 const Value = C.ANSWER
+-- vetted/vetted.go --
+package vetted
+
+// #cgo pkg-config: answer
+import "C"
+
+import "fmt"
+
+const Value = C.ANSWER
+
+func Report() string { return fmt.Sprintf("%d", Value) }
+-- carchive/carchive.go --
+package main
+
+// #cgo pkg-config: answer
+import "C"
+
+//export Answer
+func Answer() C.int { return C.ANSWER }
+
+func main() {}
+-- consumer/consumer.c --
+#include <stdio.h>
+#include "lib.h"
+
+int main(void) {
+	printf("%d\n", Answer());
+	return 0;
+}
+-- consumer/compile.sh --
+#!/bin/sh
+set -e
+CC=$(go env CC)
+GOGCCFLAGS=$(go env GOGCCFLAGS)
+$CC $GOGCCFLAGS -I. -o cmain consumer/consumer.c lib.a -pthread
 -- resolver --
 #!/bin/sh
 set -eu
@@ -148,6 +244,8 @@ esac
 '-DANSWER=2'  -DEXTRA=3
 -- reversed --
 -DEXTRA=3 -DANSWER=2
+-- text --
+'-DANSWER="one"'
 -- libs1 --
 -L/first
 -- libs2 --

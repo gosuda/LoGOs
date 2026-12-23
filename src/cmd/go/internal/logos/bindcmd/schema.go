@@ -8,907 +8,1060 @@ import (
 	"fmt"
 	"go/types"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
-type TypeKind int
+type typeKind int
 
 const (
-	KindBool TypeKind = iota
-	KindInt8
-	KindInt16
-	KindInt32
-	KindInt64
-	KindInt
-	KindUint8
-	KindUint16
-	KindUint32
-	KindUint64
-	KindUint
-	KindFloat32
-	KindFloat64
-	KindString
-	KindBytes
-	KindSlice
-	KindMap
-	KindOption
-	KindStruct
-	KindUnion
-	KindHandle
+	kindBool typeKind = iota + 1
+	kindInt8
+	kindInt16
+	kindInt32
+	kindInt64
+	kindInt
+	kindUint8
+	kindUint16
+	kindUint32
+	kindUint64
+	kindUint
+	kindFloat32
+	kindFloat64
+	kindString
+	kindBytes
+	kindSlice
+	kindArray
+	kindMap
+	kindOption
+	kindNonNilPtr
+	kindStruct
+	kindUnion
+	kindHandle
 )
 
-type OptionRepr int
-
-const (
-	OptStruct OptionRepr = iota // logos/rt.Option[T]
-	OptNil                      // bare Go pointer *T or bare Go union interface
-)
-
-type CloseMode int
-
-const (
-	CloseNone CloseMode = iota
-	CloseVoid
-	CloseError
-)
-
-type Schema struct {
-	Pkg        *types.Package
-	APIName    string
-	Types      []*TypeRef
-	Structs    []*StructDef
-	Unions     []*UnionDef
-	Handles    []*HandleDef
-	Funcs      []*Op
-	AllOps     []*Op
-	HasAsync   bool
-	HasStream  bool
-	HasHandles bool
+type bindType struct {
+	Kind       typeKind
+	Key        string
+	GoRef      types.Type
+	Name       string
+	ArrayLen   int
+	Elem       *bindType
+	MapKey     *bindType
+	Struct     *structDef
+	Union      *unionDef
+	Handle     *handleDef
+	WrappedOpt bool // true for logos/rt.Option[T]; false for pointer-backed *T / *T?
+	Nullable   bool // true for nullable handle pointers (*H in Go or *H? in LoGOs)
 }
 
-type TypeRef struct {
-	ID      int
-	Key     string
-	Kind    TypeKind
-	OptRepr OptionRepr
-	GoType  types.Type
-	KeyType *TypeRef
-	Elem    *TypeRef
-	Struct  *StructDef
-	Union   *UnionDef
-	Handle  *HandleDef
+type structField struct {
+	Name   string
+	GoName string
+	Type   *bindType
+	Boxed  bool // true when inline value layout would form a direct recursive cycle
 }
 
-type StructDef struct {
+type structDef struct {
 	Name   string
 	Named  *types.Named
-	Fields []FieldDef
+	Fields []*structField
 }
 
-type FieldDef struct {
-	GoName string
-	Name   string
-	Type   *TypeRef
+type unionVariant struct {
+	Name  string
+	Index int
+	Type  *bindType
+	Boxed bool
 }
 
-type UnionDef struct {
+type unionDef struct {
 	Name     string
 	Named    *types.Named
-	Variants []VariantDef
+	Variants []*unionVariant
 }
 
-type VariantDef struct {
-	PascalName string
-	CamelName  string
-	GoType     types.Type
-	Type       *TypeRef
+type handleDef struct {
+	Name    string
+	TypeID  int
+	Named   *types.Named
+	Methods []*bindFunc
 }
 
-type HandleDef struct {
-	ID        int
-	Name      string
-	Named     *types.Named
-	CloseMode CloseMode
-	Methods   []*Op
-}
-
-type ParamDef struct {
+type bindParam struct {
 	Name string
-	Type *TypeRef
+	Type *bindType
 }
 
-type StreamDef struct {
-	Elem     *TypeRef
-	Fallible bool
+type streamDef struct {
+	Elem      *bindType
+	WithError bool
 }
 
-type Op struct {
-	ID          int
-	GoName      string
+type bindFunc struct {
 	Name        string
-	Recv        *HandleDef
-	Params      []ParamDef
-	Result      *TypeRef
-	Stream      *StreamDef
+	OpID        int
+	FastSym     string
+	Recv        *handleDef
+	ValueRecv   bool
 	WithContext bool
 	WithError   bool
+	Params      []*bindParam
+	Results     []*bindType
+	Stream      *streamDef
 }
 
-type factLoc struct {
-	pkgPath string
-	object  string
-	path    string
+type nativeSchema struct {
+	PkgName              string
+	ImportPath           string
+	CPrefix              string
+	TypePrefix           string
+	Library              string
+	IsLogos              bool
+	Structs              []*structDef
+	Unions               []*unionDef
+	Handles              []*handleDef
+	Funcs                []*bindFunc
+	AllOps               []*bindFunc
+	HasContext           bool
+	HasStreams           bool
+	PkgImports           map[string]string
+	typeByKey            map[string]*bindType
+	resolvingNamed       map[string]int
+	resolvingCollections map[string]*bindType
+	resolvingValueTypes  int
+	structMap            map[string]*structDef
+	unionMap             map[string]*unionDef
+	handleMap            map[string]*handleDef
+	factsByPath          map[string]*logosPkgFacts
+	importer             types.Importer
 }
 
-func (l factLoc) child(step string) factLoc {
-	if l.path == "" {
-		return factLoc{pkgPath: l.pkgPath, object: l.object, path: step}
+func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPath map[string]*logosPkgFacts, customPrefix string) (*nativeSchema, error) {
+	if factsByPath == nil {
+		factsByPath = map[string]*logosPkgFacts{}
 	}
-	return factLoc{pkgPath: l.pkgPath, object: l.object, path: l.path + "." + step}
-}
-
-type schemaBuilder struct {
-	loaded           *loadedPackage
-	schema           *Schema
-	typesByKey       map[string]*TypeRef
-	structRefs       map[string]*TypeRef
-	unionRefs        map[string]*TypeRef
-	handleRefs       map[string]*TypeRef
-	valueStructs     map[string]bool
-	handleTypes      map[string]bool
-	typeNames        map[string]types.Object
-	resolvingOptions map[string]int
-	typeBoundaries   int
-}
-
-var reservedTypeNames = map[string]bool{
-	"LogosGoError":     true,
-	"LogosGoException": true,
-}
-
-func buildSchema(loaded *loadedPackage) (*Schema, error) {
-	b := &schemaBuilder{
-		loaded:           loaded,
-		schema:           &Schema{Pkg: loaded.pkg},
-		typesByKey:       map[string]*TypeRef{},
-		structRefs:       map[string]*TypeRef{},
-		unionRefs:        map[string]*TypeRef{},
-		handleRefs:       map[string]*TypeRef{},
-		valueStructs:     map[string]bool{},
-		handleTypes:      map[string]bool{},
-		typeNames:        map[string]types.Object{},
-		resolvingOptions: map[string]int{},
+	pkgFacts := factsByPath[pkg.Path()]
+	cPrefix := sanitizeCIdent(customPrefix)
+	typePrefix := pascalIdent(customPrefix)
+	if customPrefix == "" {
+		cPrefix = "logos_" + sanitizeCIdent(strings.ToLower(pkg.Name()))
+		typePrefix = pascalIdent(pkg.Name())
+	}
+	s := &nativeSchema{
+		PkgName:              pkg.Name(),
+		ImportPath:           pkg.Path(),
+		CPrefix:              cPrefix,
+		TypePrefix:           typePrefix,
+		Library:              "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
+		IsLogos:              pkgFacts != nil && pkgFacts.isLogos,
+		PkgImports:           map[string]string{pkg.Path(): "target"},
+		typeByKey:            map[string]*bindType{},
+		resolvingNamed:       map[string]int{},
+		resolvingCollections: map[string]*bindType{},
+		structMap:            map[string]*structDef{},
+		unionMap:             map[string]*unionDef{},
+		handleMap:            map[string]*handleDef{},
+		factsByPath:          factsByPath,
+		importer:             importer,
 	}
 
-	scope := loaded.pkg.Scope()
+	// Pass 1: classify exported non-generic types in target package into
+	// handles vs value structs and closed unions.
+	scope := pkg.Scope()
+	for _, name := range scope.Names() {
+		tn, ok := scope.Lookup(name).(*types.TypeName)
+		if !ok || !tn.Exported() || tn.IsAlias() {
+			continue
+		}
+		named, ok := tn.Type().(*types.Named)
+		if !ok || named.TypeParams().Len() != 0 {
+			continue
+		}
+		if st, ok := named.Underlying().(*types.Struct); ok && isStatefulStruct(named, st) {
+			hd := &handleDef{
+				Name:   name,
+				TypeID: len(s.Handles) + 1,
+				Named:  named,
+			}
+			s.handleMap[name] = hd
+			s.Handles = append(s.Handles, hd)
+		}
+	}
+
+	// Pass 2: extract methods on handles.
+	for _, hd := range s.Handles {
+		for m := range hd.Named.Methods() {
+			if !m.Exported() || isAutoSerializerMethod(m.Name()) {
+				continue
+			}
+			sig := m.Signature()
+			_, ptrRecv := types.Unalias(sig.Recv().Type()).(*types.Pointer)
+			objName := hd.Name + "." + m.Name()
+			if ptrRecv {
+				objName = "(*" + hd.Name + ")." + m.Name()
+			}
+			bf, err := s.extractFunc(m.Name(), sig, pkgFacts, objName)
+			if err != nil {
+				return nil, fmt.Errorf("%s.%s: %w", hd.Name, m.Name(), err)
+			}
+			bf.Recv = hd
+			bf.ValueRecv = !ptrRecv
+			s.assignOp(bf)
+			hd.Methods = append(hd.Methods, bf)
+		}
+		slices.SortFunc(hd.Methods, func(a, b *bindFunc) int {
+			return strings.Compare(a.Name, b.Name)
+		})
+	}
+	// Re-number operations in deterministic order after sorting handle methods.
+	s.AllOps = s.AllOps[:0]
+	for _, hd := range s.Handles {
+		for _, m := range hd.Methods {
+			s.assignOp(m)
+		}
+	}
+
+	// Pass 3: extract top-level exported functions.
 	for _, name := range scope.Names() {
 		fn, ok := scope.Lookup(name).(*types.Func)
 		if !ok || !fn.Exported() {
 			continue
 		}
-		op, err := b.buildOp(fn, nil, name)
+		bf, err := s.extractFunc(fn.Name(), fn.Signature(), pkgFacts, fn.Name())
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
+			return nil, fmt.Errorf("%s: %w", fn.Name(), err)
 		}
-		b.schema.Funcs = append(b.schema.Funcs, op)
+		s.assignOp(bf)
+		s.Funcs = append(s.Funcs, bf)
 	}
 
-	// Drain discovered handle types so methods returning new handle types
-	// transitively bind their method sets as well.
-	for i := 0; ; i++ {
-		if i >= len(b.schema.Handles) {
-			break
-		}
-		if err := b.populateHandleMethods(b.schema.Handles[i]); err != nil {
-			return nil, err
-		}
+	if len(s.AllOps) == 0 {
+		return nil, fmt.Errorf("package %s exports no bindable functions or handle methods", pkg.Path())
 	}
 
-	if len(b.schema.AllOps) == 0 {
-		return nil, fmt.Errorf("package %s exports no bindable functions", loaded.pkg.Path())
-	}
-	b.schema.APIName = b.pickAPIName()
-	return b.schema, nil
+	// Pass 4: canonicalize collection identities completed through recursive
+	// back-references, mark direct recursive struct/union edges for boxed layout
+	// in C/C++/Rust, and order Structs & Unions deterministically.
+	s.refreshCollectionKeys()
+	s.markRecursiveEdges()
+	s.orderDefinitions()
+	return s, nil
 }
 
-func (b *schemaBuilder) pickAPIName() string {
-	name := upperFirst(sanitizeIdent(b.loaded.pkg.Name()))
-	for {
-		if !reservedTypeNames[name] && b.typeNames[name] == nil {
-			return name
+func (s *nativeSchema) assignOp(bf *bindFunc) {
+	bf.OpID = len(s.AllOps)
+	if bf.WithContext {
+		s.HasContext = true
+	}
+	if bf.Stream != nil {
+		s.HasStreams = true
+	}
+	if canUseFastABI(bf) {
+		if bf.Recv != nil {
+			bf.FastSym = fmt.Sprintf("%s_fast_m_%s_%s", s.CPrefix, sanitizeCIdent(bf.Recv.Name), sanitizeCIdent(bf.Name))
+		} else {
+			bf.FastSym = fmt.Sprintf("%s_fast_f_%s", s.CPrefix, sanitizeCIdent(bf.Name))
 		}
-		name += "Bindings"
+	} else {
+		bf.FastSym = ""
 	}
+	s.AllOps = append(s.AllOps, bf)
 }
 
-func (b *schemaBuilder) claimTypeName(named *types.Named) (string, error) {
-	name := named.Obj().Name()
-	if reservedTypeNames[name] {
-		return "", fmt.Errorf("type %s cannot be bound: its name is reserved by the generated runtime", name)
+func canUseFastABI(bf *bindFunc) bool {
+	if bf.WithContext || bf.Stream != nil || len(bf.Results) > 1 {
+		return false
 	}
-	if prev, ok := b.typeNames[name]; ok && prev != named.Obj() {
-		return "", fmt.Errorf("two bound types are named %s", name)
+	for _, p := range bf.Params {
+		if !isFastABIType(p.Type) {
+			return false
+		}
 	}
-	b.typeNames[name] = named.Obj()
-	return name, nil
+	if len(bf.Results) == 1 && !isFastABIType(bf.Results[0]) {
+		return false
+	}
+	return true
 }
 
-func (b *schemaBuilder) buildOp(fn *types.Func, recv *HandleDef, factObject string) (*Op, error) {
-	sig := fn.Signature()
-	if sig.TypeParams().Len() != 0 || sig.Variadic() {
+func isFastABIType(t *bindType) bool {
+	switch t.Kind {
+	case kindBool, kindInt8, kindInt16, kindInt32, kindInt64, kindInt,
+		kindUint8, kindUint16, kindUint32, kindUint64, kindUint,
+		kindFloat32, kindFloat64, kindHandle:
+		return true
+	}
+	return false
+}
+
+func isStatefulStruct(named *types.Named, st *types.Struct) bool {
+	for f := range st.Fields() {
+		if !f.Exported() {
+			return true
+		}
+	}
+	for m := range named.Methods() {
+		if m.Exported() && !isAutoSerializerMethod(m.Name()) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAutoSerializerMethod(name string) bool {
+	switch name {
+	case "MarshalJSON", "UnmarshalJSON", "MarshalBinary", "UnmarshalBinary", "AppendBinary":
+		return true
+	}
+	return false
+}
+
+func (s *nativeSchema) extractFunc(name string, sig *types.Signature, facts *logosPkgFacts, objName string) (*bindFunc, error) {
+	if sig.TypeParams().Len() != 0 || sig.RecvTypeParams().Len() != 0 || sig.Variadic() {
 		return nil, fmt.Errorf("generic and variadic functions cannot be bound")
 	}
-	pkgPath := b.loaded.pkg.Path()
-	if fn.Pkg() != nil {
-		pkgPath = fn.Pkg().Path()
-	}
-
-	op := &Op{
-		ID:     len(b.schema.AllOps),
-		GoName: fn.Name(),
-		Name:   lowerFirst(fn.Name()),
-		Recv:   recv,
-	}
-
+	bf := &bindFunc{Name: name}
 	rawParams := slices.Collect(sig.Params().Variables())
-	paramOffset := 0
+	offset := 0
 	if len(rawParams) > 0 && isNamed(rawParams[0].Type(), "context", "Context") {
-		op.WithContext = true
-		b.schema.HasAsync = true
-		paramOffset = 1
+		bf.WithContext = true
+		offset = 1
 	}
-
-	usedParamNames := map[string]int{}
-	for idx := paramOffset; idx < len(rawParams); idx++ {
-		p := rawParams[idx]
-		loc := factLoc{pkgPath: pkgPath, object: factObject, path: "P" + strconv.Itoa(idx)}
-		tr, err := b.resolveType(p.Type(), loc, false)
+	for i := offset; i < len(rawParams); i++ {
+		p := rawParams[i]
+		if isNamed(p.Type(), "context", "Context") {
+			return nil, fmt.Errorf("parameter %d: context.Context must be the first parameter", i)
+		}
+		path := fmt.Sprintf("P%d", i)
+		bt, err := s.resolveType(p.Type(), facts, objName, path)
 		if err != nil {
-			return nil, fmt.Errorf("parameter %d: %w", idx-paramOffset, err)
+			return nil, fmt.Errorf("parameter %d: %w", i, err)
 		}
-		name := p.Name()
-		if name == "" || name == "_" {
-			name = fmt.Sprintf("arg%d", idx-paramOffset)
+		pname := p.Name()
+		if pname == "" || pname == "_" {
+			pname = fmt.Sprintf("arg%d", i-offset)
 		}
-		if count := usedParamNames[name]; count > 0 {
-			usedParamNames[name] = count + 1
-			name = fmt.Sprintf("%s%d", name, count+1)
-		} else {
-			usedParamNames[name] = 1
-		}
-		op.Params = append(op.Params, ParamDef{Name: name, Type: tr})
+		bf.Params = append(bf.Params, &bindParam{Name: pname, Type: bt})
 	}
 
 	rawResults := slices.Collect(sig.Results().Variables())
-	if n := len(rawResults); n > 0 && isError(rawResults[n-1].Type()) {
-		op.WithError = true
-		rawResults = rawResults[:n-1]
+	resCount := len(rawResults)
+	if resCount > 0 && isError(rawResults[resCount-1].Type()) {
+		bf.WithError = true
+		resCount--
 	}
-	if len(rawResults) > 1 {
-		return nil, fmt.Errorf("at most one result besides a final error can be bound")
-	}
-	if len(rawResults) == 1 {
-		resType := rawResults[0].Type()
-		resLoc := factLoc{pkgPath: pkgPath, object: factObject, path: "R0"}
-		stream, isSeq, err := b.resolveSequence(resType, resLoc)
+	if resCount == 1 {
+		rType := rawResults[0].Type()
+		seq, err := sequenceOf(rType)
 		if err != nil {
 			return nil, err
 		}
-		if isSeq {
-			if op.WithError {
+		if seq != nil {
+			if bf.WithError {
 				return nil, fmt.Errorf("a function returning a sequence cannot also return an error")
 			}
-			op.Stream = stream
-			b.schema.HasStream = true
-		} else {
-			tr, err := b.resolveType(resType, resLoc, false)
+			elemType, err := s.resolveType(seq.elem, facts, objName, "R0.P0.P0")
 			if err != nil {
-				return nil, fmt.Errorf("result: %w", err)
+				return nil, fmt.Errorf("sequence element: %w", err)
 			}
-			op.Result = tr
+			bf.Stream = &streamDef{
+				Elem:      elemType,
+				WithError: strings.Contains(seq.variables, "err"),
+			}
+			return bf, nil
 		}
 	}
-
-	b.schema.AllOps = append(b.schema.AllOps, op)
-	return op, nil
-}
-
-func (b *schemaBuilder) resolveSequence(t types.Type, loc factLoc) (*StreamDef, bool, error) {
-	u := types.Unalias(t)
-	switch {
-	case isNamed(u, "iter", "Seq"):
-		elem := u.(*types.Named).TypeArgs().At(0)
-		// iter.Seq[V] is func(yield func(V) bool), so V sits at P0.P0 in write_opt.
-		tr, err := b.resolveType(elem, loc.child("P0.P0"), false)
+	for i := range resCount {
+		rType := rawResults[i].Type()
+		if isError(rType) {
+			return nil, fmt.Errorf("error result must be last")
+		}
+		bt, err := s.resolveType(rType, facts, objName, fmt.Sprintf("R%d", i))
 		if err != nil {
-			return nil, true, fmt.Errorf("sequence element: %w", err)
+			return nil, fmt.Errorf("result %d: %w", i, err)
 		}
-		return &StreamDef{Elem: tr, Fallible: false}, true, nil
-	case isNamed(u, "iter", "Seq2"):
-		args := u.(*types.Named).TypeArgs()
-		if !isError(args.At(1)) {
-			return nil, true, fmt.Errorf("only iter.Seq2[V, error] can be bound, not %s", t)
+		bf.Results = append(bf.Results, bt)
+	}
+	return bf, nil
+}
+
+func joinFactPath(base, step string) string {
+	if base == "" {
+		return step
+	}
+	return base + "." + step
+}
+
+func resolvedCollectionKey(bt *bindType) (string, bool) {
+	if bt == nil || bt.GoRef == nil {
+		return "", false
+	}
+	typeString := types.TypeString(bt.GoRef, nil)
+	switch bt.Kind {
+	case kindSlice:
+		if bt.Elem == nil {
+			return "", false
 		}
-		tr, err := b.resolveType(args.At(0), loc.child("P0.P0"), false)
-		if err != nil {
-			return nil, true, fmt.Errorf("sequence element: %w", err)
+		return "slice:" + typeString + ":" + bt.Elem.Key, true
+	case kindArray:
+		if bt.Elem == nil {
+			return "", false
 		}
-		return &StreamDef{Elem: tr, Fallible: true}, true, nil
-	}
-	return nil, false, nil
-}
-
-func (b *schemaBuilder) hasOpt(loc factLoc) bool {
-	if loc.pkgPath == "" || loc.object == "" || loc.path == "" {
-		return false
-	}
-	return b.loaded.facts(loc.pkgPath).hasOpt(loc.object, loc.path)
-}
-
-func (b *schemaBuilder) isLogosPkg(pkgPath string) bool {
-	pf := b.loaded.facts(pkgPath)
-	return pf != nil && pf.isLogos
-}
-
-func (b *schemaBuilder) internType(ref *TypeRef) *TypeRef {
-	if existing, ok := b.typesByKey[ref.Key]; ok {
-		return existing
-	}
-	ref.ID = len(b.schema.Types)
-	b.typesByKey[ref.Key] = ref
-	b.schema.Types = append(b.schema.Types, ref)
-	return ref
-}
-
-func (b *schemaBuilder) wrapOption(repr OptionRepr, goType types.Type, inner *TypeRef) (*TypeRef, error) {
-	if inner.Kind == KindOption {
-		return nil, fmt.Errorf("nested option type %s cannot be bound", goType)
-	}
-	tag := "struct"
-	if repr == OptNil {
-		tag = "nil"
-	}
-	return b.internType(&TypeRef{
-		Key:     "opt:" + tag + ":" + inner.Key + ":" + types.TypeString(goType, nil),
-		Kind:    KindOption,
-		OptRepr: repr,
-		GoType:  goType,
-		Elem:    inner,
-	}), nil
-}
-
-func (b *schemaBuilder) enterOptionResolution(key string, t types.Type) (func(), error) {
-	previous, active := b.resolvingOptions[key]
-	if active && b.typeBoundaries == previous {
-		return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
-	}
-	b.resolvingOptions[key] = b.typeBoundaries
-	return func() {
-		if active {
-			b.resolvingOptions[key] = previous
-		} else {
-			delete(b.resolvingOptions, key)
+		return fmt.Sprintf("array:%d:%s:%s", bt.ArrayLen, typeString, bt.Elem.Key), true
+	case kindMap:
+		if bt.MapKey == nil || bt.Elem == nil {
+			return "", false
 		}
-	}, nil
+		return "map:" + typeString + ":" + bt.MapKey.Key + ":" + bt.Elem.Key, true
+	}
+	return "", false
 }
 
-func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*TypeRef, error) {
-	if alias, ok := t.(*types.Alias); ok && alias.Obj().Pkg() != nil {
-		aliasPkg := alias.Obj().Pkg().Path()
-		aliasName := alias.Obj().Name()
-		if b.loaded.facts(aliasPkg).hasOpt(aliasName, "O") {
-			if inOption {
-				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
+// refreshCollectionKeys removes recursion placeholders embedded in completed
+// collection keys and re-indexes the interning map after a back-reference
+// target finishes resolving.
+func (s *nativeSchema) refreshCollectionKeys() {
+	all := map[*bindType]bool{}
+	for _, bt := range s.typeByKey {
+		all[bt] = true
+	}
+	active := map[*bindType]bool{}
+	for _, bt := range s.resolvingCollections {
+		all[bt] = true
+		active[bt] = true
+	}
+	for pass := 0; pass < len(all)+1; pass++ {
+		changed := false
+		for bt := range all {
+			key, ok := resolvedCollectionKey(bt)
+			if ok && key != bt.Key {
+				bt.Key = key
+				changed = true
 			}
-			optionKey := aliasPkg + "." + aliasName
-			leaveOption, err := b.enterOptionResolution(optionKey, t)
-			if err != nil {
-				return nil, err
-			}
-			defer leaveOption()
-			rhs := types.Unalias(t)
-			if elem, isOptStruct := optionElem(rhs); isOptStruct {
-				inner, err := b.resolveType(elem, factLoc{pkgPath: aliasPkg, object: aliasName, path: "O.E"}, true)
-				if err != nil {
-					return nil, err
-				}
-				return b.wrapOption(OptStruct, rhs, inner)
-			}
-			inner, err := b.resolveType(rhs, factLoc{pkgPath: aliasPkg, object: aliasName, path: "O.E"}, true)
-			if err != nil {
-				return nil, err
-			}
-			return b.wrapOption(OptNil, rhs, inner)
+		}
+		if !changed {
+			break
 		}
 	}
-	t = types.Unalias(t)
+	rebuilt := map[string]*bindType{}
+	for bt := range all {
+		if active[bt] || strings.HasPrefix(bt.Key, "resolving:") {
+			continue
+		}
+		if _, exists := rebuilt[bt.Key]; !exists {
+			rebuilt[bt.Key] = bt
+		}
+	}
+	s.typeByKey = rebuilt
+}
 
+func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj, factPath string) (*bindType, error) {
+	t := types.Unalias(raw)
+
+	// 1. Wrapped logos/rt.Option[T]
 	if elem, ok := optionElem(t); ok {
-		if inOption {
-			return nil, fmt.Errorf("nested option type %s cannot be bound", t)
+		if _, nested := optionElem(elem); nested {
+			return nil, fmt.Errorf("nested option %s cannot be bound", t)
 		}
-		inner, err := b.resolveType(elem, loc.child("E"), true)
+		subPath := joinFactPath(factPath, "E")
+		inner, err := s.resolveType(elem, facts, factObj, subPath)
 		if err != nil {
 			return nil, err
 		}
-		return b.wrapOption(OptStruct, t, inner)
+		if inner.Kind == kindOption || inner.Kind == kindHandle {
+			return nil, fmt.Errorf("option of %s cannot be bound", elem)
+		}
+		key := "wopt:" + types.TypeString(t, nil)
+		if prev, ok := s.typeByKey[key]; ok {
+			return prev, nil
+		}
+		bt := &bindType{
+			Kind:       kindOption,
+			Key:        key,
+			GoRef:      t,
+			Elem:       inner,
+			WrappedOpt: true,
+		}
+		s.typeByKey[key] = bt
+		return bt, nil
 	}
 
+	// 2. Pointer types (*Handle, *T? bare option in LoGOs, *T nullable in Go, or non-nil *T in LoGOs)
 	if ptr, ok := t.(*types.Pointer); ok {
-		return b.resolvePointer(ptr, loc, inOption)
+		elemUnaliased := types.Unalias(ptr.Elem())
+		if named, ok := elemUnaliased.(*types.Named); ok && named.Obj().Pkg() != nil && named.Obj().Pkg().Path() == s.ImportPath {
+			if hd, isHandle := s.handleMap[named.Obj().Name()]; isHandle {
+				nullable := !s.IsLogos || facts.hasOpt(factObj, factPath)
+				key := fmt.Sprintf("handle:%s:null=%t", hd.Name, nullable)
+				if prev, ok := s.typeByKey[key]; ok {
+					return prev, nil
+				}
+				bt := &bindType{
+					Kind:     kindHandle,
+					Key:      key,
+					GoRef:    t,
+					Name:     hd.Name,
+					Handle:   hd,
+					Nullable: nullable,
+				}
+				s.typeByKey[key] = bt
+				return bt, nil
+			}
+		}
+
+		isOptPtr := !(facts != nil && facts.isLogos) || facts.hasOpt(factObj, factPath)
+		subStep := "D"
+		if facts != nil && facts.isLogos && isOptPtr {
+			subStep = "E.D"
+		}
+		inner, err := s.resolveType(ptr.Elem(), facts, factObj, joinFactPath(factPath, subStep))
+		if err != nil {
+			return nil, err
+		}
+		if inner.Kind == kindOption || inner.Kind == kindNonNilPtr || inner.Kind == kindHandle {
+			return nil, fmt.Errorf("pointer %s cannot be bound", t)
+		}
+		if isOptPtr {
+			key := "popt:" + types.TypeString(t, nil)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			bt := &bindType{
+				Kind:       kindOption,
+				Key:        key,
+				GoRef:      t,
+				Elem:       inner,
+				WrappedOpt: false,
+			}
+			s.typeByKey[key] = bt
+			return bt, nil
+		}
+		key := "nnptr:" + types.TypeString(t, nil)
+		if prev, ok := s.typeByKey[key]; ok {
+			return prev, nil
+		}
+		bt := &bindType{
+			Kind:  kindNonNilPtr,
+			Key:   key,
+			GoRef: t,
+			Elem:  inner,
+		}
+		s.typeByKey[key] = bt
+		return bt, nil
 	}
 
 	named, isDeclared := t.(*types.Named)
 	if isDeclared {
-		if !bindableNamed(named) {
+		if !bindable(named) {
 			return nil, fmt.Errorf("type %s cannot be bound: it must be an exported, non-generic type", t)
 		}
-		declPkg := named.Obj().Pkg().Path()
-		declName := named.Obj().Name()
-		if b.loaded.facts(declPkg).hasOpt(declName, "O") {
-			if inOption {
-				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
+		if named.Obj().Pkg().Path() == s.ImportPath {
+			if _, isHandle := s.handleMap[named.Obj().Name()]; isHandle {
+				return nil, fmt.Errorf("stateful handle type %s must be passed by pointer (*%s)", named.Obj().Name(), named.Obj().Name())
 			}
-			optionKey := typeID(named)
-			leaveOption, err := b.enterOptionResolution(optionKey, t)
-			if err != nil {
-				return nil, err
-			}
-			defer leaveOption()
-			if valueType := structOptionValue(named); valueType != nil {
-				inner, err := b.resolveType(valueType, factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
-				if err != nil {
-					return nil, err
-				}
-				return b.wrapOption(OptStruct, named, inner)
-			}
-			inner, err := b.resolveType(named.Underlying(), factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
-			if err != nil {
-				return nil, err
-			}
-			return b.wrapOption(OptNil, named, inner)
 		}
+	}
+
+	isNamedCollection := false
+	namedPlaceholderKey := ""
+	if isDeclared {
+		switch t.Underlying().(type) {
+		case *types.Slice:
+			isNamedCollection = true
+			namedPlaceholderKey = "resolving:namedslice:" + types.TypeString(t, nil)
+		case *types.Array:
+			isNamedCollection = true
+			namedPlaceholderKey = "resolving:namedarray:" + types.TypeString(t, nil)
+		case *types.Map:
+			isNamedCollection = true
+			namedPlaceholderKey = "resolving:namedmap:" + types.TypeString(t, nil)
+		}
+	}
+	if isNamedCollection {
+		if s.resolvingCollections == nil {
+			s.resolvingCollections = map[string]*bindType{}
+		}
+		activeKey := "named:" + types.TypeString(t, nil)
+		if depth, active := s.resolvingNamed[activeKey]; active {
+			if s.resolvingValueTypes == depth {
+				return nil, fmt.Errorf("recursive collection type %s cannot be bound", t)
+			}
+			if prev, ok := s.resolvingCollections[namedPlaceholderKey]; ok {
+				return prev, nil
+			}
+			return nil, fmt.Errorf("recursive collection type %s cannot be bound", t)
+		}
+		s.resolvingNamed[activeKey] = s.resolvingValueTypes
+		defer delete(s.resolvingNamed, activeKey)
 	}
 
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
-		kind, ok := basicTypeKinds[u.Kind()]
-		if !ok {
-			return nil, fmt.Errorf("type %s cannot be bound", t)
-		}
-		return b.internType(&TypeRef{
-			Key:    "basic:" + types.TypeString(t, nil),
-			Kind:   kind,
-			GoType: t,
-		}), nil
-
+		return s.resolveBasic(t, u)
 	case *types.Slice:
 		if isByte(u.Elem()) {
-			return b.internType(&TypeRef{
-				Key:    "bytes:" + types.TypeString(t, nil),
-				Kind:   KindBytes,
-				GoType: t,
-			}), nil
+			key := "bytes:" + types.TypeString(t, nil)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			bt := &bindType{Kind: kindBytes, Key: key, GoRef: t}
+			s.typeByKey[key] = bt
+			return bt, nil
 		}
-		elem, err := b.resolveType(u.Elem(), loc.child("E"), false)
+		var pending *bindType
+		if isNamedCollection {
+			pending = &bindType{Kind: kindSlice, Key: namedPlaceholderKey, GoRef: t}
+			s.resolvingCollections[namedPlaceholderKey] = pending
+		}
+		elem, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
 		if err != nil {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
 			return nil, err
 		}
-		return b.internType(&TypeRef{
-			Key:    "slice:" + types.TypeString(t, nil) + ":" + elem.Key,
-			Kind:   KindSlice,
-			GoType: t,
-			Elem:   elem,
-		}), nil
+		if containsHandle(elem) {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
+			return nil, fmt.Errorf("slice of stateful handles %s cannot be bound", t)
+		}
+		key := "slice:" + types.TypeString(t, nil) + ":" + elem.Key
+		if pending != nil {
+			pending.Key = key
+			pending.Elem = elem
+			s.refreshCollectionKeys()
+			key = pending.Key
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
+			return pending, nil
+		}
+		if prev, ok := s.typeByKey[key]; ok {
+			return prev, nil
+		}
+		bt := &bindType{Kind: kindSlice, Key: key, GoRef: t, Elem: elem}
+		s.typeByKey[key] = bt
+		return bt, nil
+
+	case *types.Array:
+		if u.Len() <= 0 {
+			return nil, fmt.Errorf("array %s with non-positive length cannot be bound", t)
+		}
+		var pending *bindType
+		if isNamedCollection {
+			pending = &bindType{Kind: kindArray, Key: namedPlaceholderKey, GoRef: t, ArrayLen: int(u.Len())}
+			s.resolvingCollections[namedPlaceholderKey] = pending
+		}
+		elem, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
+		if err != nil {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
+			return nil, err
+		}
+		if containsHandle(elem) {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
+			return nil, fmt.Errorf("array of stateful handles %s cannot be bound", t)
+		}
+		key := fmt.Sprintf("array:%d:%s:%s", u.Len(), types.TypeString(t, nil), elem.Key)
+		if pending != nil {
+			pending.Key = key
+			pending.Elem = elem
+			s.refreshCollectionKeys()
+			key = pending.Key
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
+			return pending, nil
+		}
+		if prev, ok := s.typeByKey[key]; ok {
+			return prev, nil
+		}
+		bt := &bindType{Kind: kindArray, Key: key, GoRef: t, ArrayLen: int(u.Len()), Elem: elem}
+		s.typeByKey[key] = bt
+		return bt, nil
 
 	case *types.Map:
 		if _, ok := u.Key().Underlying().(*types.Basic); !ok {
 			return nil, fmt.Errorf("map key %s cannot be bound", u.Key())
 		}
-		keyRef, err := b.resolveType(u.Key(), loc.child("K"), false)
+		var pending *bindType
+		if isNamedCollection {
+			pending = &bindType{Kind: kindMap, Key: namedPlaceholderKey, GoRef: t}
+			s.resolvingCollections[namedPlaceholderKey] = pending
+		}
+		mk, err := s.resolveType(u.Key(), facts, factObj, joinFactPath(factPath, "K"))
 		if err != nil {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
 			return nil, err
 		}
-		elemRef, err := b.resolveType(u.Elem(), loc.child("E"), false)
+		if mk.Kind == kindFloat32 || mk.Kind == kindFloat64 {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
+			return nil, fmt.Errorf("floating-point map key %s cannot be bound", u.Key())
+		}
+		mv, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
 		if err != nil {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
 			return nil, err
 		}
-		return b.internType(&TypeRef{
-			Key:     "map:" + types.TypeString(t, nil) + ":" + keyRef.Key + ":" + elemRef.Key,
-			Kind:    KindMap,
-			GoType:  t,
-			KeyType: keyRef,
-			Elem:    elemRef,
-		}), nil
+		if containsHandle(mv) {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
+			return nil, fmt.Errorf("map value containing stateful handle %s cannot be bound", t)
+		}
+		key := "map:" + types.TypeString(t, nil) + ":" + mk.Key + ":" + mv.Key
+		if pending != nil {
+			pending.Key = key
+			pending.MapKey = mk
+			pending.Elem = mv
+			s.refreshCollectionKeys()
+			key = pending.Key
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
+			return pending, nil
+		}
+		if prev, ok := s.typeByKey[key]; ok {
+			return prev, nil
+		}
+		bt := &bindType{Kind: kindMap, Key: key, GoRef: t, MapKey: mk, Elem: mv}
+		s.typeByKey[key] = bt
+		return bt, nil
 
 	case *types.Struct:
 		if !isDeclared {
 			return nil, fmt.Errorf("anonymous struct %s cannot be bound", t)
 		}
-		return b.resolveValueStruct(named, u)
+		return s.resolveStruct(named, u)
 
 	case *types.Interface:
-		if !isDeclared {
-			return nil, fmt.Errorf("interface type %s cannot be bound", t)
+		if isDeclared {
+			return s.resolveUnion(named)
 		}
-		if b.hasOpt(loc) {
-			if inOption {
-				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
-			}
-			unionRef, err := b.resolveUnion(named)
-			if err != nil {
-				return nil, err
-			}
-			return b.wrapOption(OptNil, named, unionRef)
-		}
-		return b.resolveUnion(named)
 	}
-
 	return nil, fmt.Errorf("type %s cannot be bound", t)
 }
 
-func (b *schemaBuilder) resolvePointer(ptr *types.Pointer, loc factLoc, inOption bool) (*TypeRef, error) {
-	elem, ok := types.Unalias(ptr.Elem()).(*types.Named)
-	if !ok || !bindableNamed(elem) {
-		return nil, fmt.Errorf("pointer type %s cannot be bound", ptr)
+func (s *nativeSchema) resolveBasic(t types.Type, u *types.Basic) (*bindType, error) {
+	var kind typeKind
+	switch u.Kind() {
+	case types.Bool:
+		kind = kindBool
+	case types.Int8:
+		kind = kindInt8
+	case types.Int16:
+		kind = kindInt16
+	case types.Int32:
+		kind = kindInt32
+	case types.Int64:
+		kind = kindInt64
+	case types.Int:
+		kind = kindInt
+	case types.Uint8:
+		kind = kindUint8
+	case types.Uint16:
+		kind = kindUint16
+	case types.Uint32:
+		kind = kindUint32
+	case types.Uint64:
+		kind = kindUint64
+	case types.Uint:
+		kind = kindUint
+	case types.Float32:
+		kind = kindFloat32
+	case types.Float64:
+		kind = kindFloat64
+	case types.String:
+		kind = kindString
+	default:
+		return nil, fmt.Errorf("type %s cannot be bound", t)
 	}
-	if _, isStruct := elem.Underlying().(*types.Struct); !isStruct {
-		return nil, fmt.Errorf("pointer type %s cannot be bound", ptr)
+	key := "basic:" + types.TypeString(t, nil)
+	if prev, ok := s.typeByKey[key]; ok {
+		return prev, nil
 	}
-	id := typeID(elem)
-	if b.valueStructs[id] {
-		return nil, fmt.Errorf("type %s cannot be bound as both a value struct and a pointer handle", elem)
-	}
-	h, err := b.ensureHandle(elem)
-	if err != nil {
-		return nil, err
-	}
-	baseRef := b.internType(&TypeRef{
-		Key:    "handle:" + id,
-		Kind:   KindHandle,
-		GoType: ptr,
-		Handle: h,
-	})
-
-	if b.isLogosPkg(loc.pkgPath) {
-		if b.hasOpt(loc) {
-			if inOption {
-				return nil, fmt.Errorf("nested option type %s cannot be bound", ptr)
-			}
-			return b.wrapOption(OptNil, ptr, baseRef)
-		}
-		return baseRef, nil
-	}
-	// Plain Go pointers have no static non-nil proof, so surface them as nullable
-	// handles unless already inside an explicit logos/rt.Option[*T].
-	if inOption {
-		return baseRef, nil
-	}
-	return b.wrapOption(OptNil, ptr, baseRef)
+	bt := &bindType{Kind: kind, Key: key, GoRef: t}
+	s.typeByKey[key] = bt
+	return bt, nil
 }
 
-func (b *schemaBuilder) ensureHandle(named *types.Named) (*HandleDef, error) {
-	id := typeID(named)
-	if ref, ok := b.handleRefs[id]; ok {
-		return ref.Handle, nil
+func (s *nativeSchema) resolveStruct(named *types.Named, u *types.Struct) (*bindType, error) {
+	name := named.Obj().Name()
+	key := "struct:" + types.TypeString(named, nil)
+	if prev, ok := s.typeByKey[key]; ok {
+		return prev, nil
 	}
-	name, err := b.claimTypeName(named)
-	if err != nil {
-		return nil, err
+	if prevDef, exists := s.structMap[name]; exists && !types.Identical(prevDef.Named, named) {
+		return nil, fmt.Errorf("two bound types are named %s", name)
 	}
-	b.handleTypes[id] = true
-	b.schema.HasHandles = true
-	h := &HandleDef{
-		ID:    len(b.schema.Handles),
-		Name:  name,
-		Named: named,
+	if _, clash := s.unionMap[name]; clash {
+		return nil, fmt.Errorf("two bound types are named %s", name)
 	}
-	ref := &TypeRef{
-		Key:    "handle:" + id,
-		Kind:   KindHandle,
-		GoType: types.NewPointer(named),
-		Handle: h,
+	if _, clash := s.handleMap[name]; clash {
+		return nil, fmt.Errorf("two bound types are named %s", name)
 	}
-	b.handleRefs[id] = b.internType(ref)
-	b.schema.Handles = append(b.schema.Handles, h)
-	return h, nil
-}
 
-func (b *schemaBuilder) populateHandleMethods(h *HandleDef) error {
-	mset := types.NewMethodSet(types.NewPointer(h.Named))
-	var funcs []*types.Func
-	for i := range mset.Len() {
-		sel := mset.At(i)
-		// Skip methods promoted from embedded fields to keep receiver facts unambiguous.
-		if len(sel.Index()) > 1 {
-			continue
-		}
-		fn, ok := sel.Obj().(*types.Func)
-		if ok && fn.Exported() {
-			funcs = append(funcs, fn)
-		}
-	}
-	slices.SortFunc(funcs, func(a, c *types.Func) int { return strings.Compare(a.Name(), c.Name()) })
+	sd := &structDef{Name: name, Named: named}
+	bt := &bindType{Kind: kindStruct, Key: key, GoRef: named, Name: name, Struct: sd}
+	// Insert before walking fields so recursive structs (via slice/pointer/option/union) terminate cleanly.
+	s.structMap[name] = sd
+	s.typeByKey[key] = bt
+	s.resolvingValueTypes++
+	defer func() { s.resolvingValueTypes-- }()
 
-	for _, fn := range funcs {
-		sig := fn.Signature()
-		if fn.Name() == "Close" && sig.TypeParams().Len() == 0 && !sig.Variadic() && sig.Params().Len() == 0 {
-			switch sig.Results().Len() {
-			case 0:
-				h.CloseMode = CloseVoid
-				continue
-			case 1:
-				if isError(sig.Results().At(0).Type()) {
-					h.CloseMode = CloseError
-					continue
-				}
-			}
-			return fmt.Errorf("%s.Close: 0-argument Close must return nothing or error", h.Name)
-		}
-		factObj := methodFactObject(h.Named.Obj().Name(), sig.Recv(), fn.Name())
-		op, err := b.buildOp(fn, h, factObj)
-		if err != nil {
-			return fmt.Errorf("%s.%s: %w", h.Name, fn.Name(), err)
-		}
-		h.Methods = append(h.Methods, op)
-	}
-	if h.CloseMode != CloseNone && types.SizesFor("gc", "amd64").Sizeof(h.Named) == 0 {
-		return fmt.Errorf("zero-sized handle type %s with Close cannot be bound: zero-sized pointers do not provide stable ownership identity", h.Name)
-	}
-	return nil
-}
-
-func methodFactObject(typeName string, recv *types.Var, method string) string {
-	if recv != nil {
-		if _, isPtr := types.Unalias(recv.Type()).(*types.Pointer); isPtr {
-			return "(*" + typeName + ")." + method
-		}
-	}
-	return typeName + "." + method
-}
-
-func (b *schemaBuilder) resolveValueStruct(named *types.Named, st *types.Struct) (*TypeRef, error) {
-	b.typeBoundaries++
-	id := typeID(named)
-	if b.handleTypes[id] {
-		return nil, fmt.Errorf("type %s cannot be bound as both a value struct and a pointer handle", named)
-	}
-	if ref, ok := b.structRefs[id]; ok {
-		return ref, nil
-	}
-	name, err := b.claimTypeName(named)
-	if err != nil {
-		return nil, err
-	}
-	b.valueStructs[id] = true
-	def := &StructDef{Name: name, Named: named}
-	ref := b.internType(&TypeRef{
-		Key:    "struct:" + id,
-		Kind:   KindStruct,
-		GoType: named,
-		Struct: def,
-	})
-	b.structRefs[id] = ref
-
-	declPkg := named.Obj().Pkg().Path()
-	for f := range st.Fields() {
+	ownerPkg := named.Obj().Pkg()
+	ownerFacts := s.factsByPath[ownerPkg.Path()]
+	for f := range u.Fields() {
 		if !f.Exported() || f.Embedded() {
+			delete(s.structMap, name)
+			delete(s.typeByKey, key)
 			return nil, fmt.Errorf("struct %s: field %s must be exported and not embedded", name, f.Name())
 		}
-		floc := factLoc{pkgPath: declPkg, object: named.Obj().Name(), path: "F" + f.Name()}
-		ftr, err := b.resolveType(f.Type(), floc, false)
+		ft, err := s.resolveType(f.Type(), ownerFacts, name, "F"+f.Name())
 		if err != nil {
+			delete(s.structMap, name)
+			delete(s.typeByKey, key)
 			return nil, fmt.Errorf("struct %s.%s: %w", name, f.Name(), err)
 		}
-		def.Fields = append(def.Fields, FieldDef{
+		if containsHandle(ft) {
+			delete(s.structMap, name)
+			delete(s.typeByKey, key)
+			return nil, fmt.Errorf("struct %s.%s: value structs cannot hold stateful handles", name, f.Name())
+		}
+		sd.Fields = append(sd.Fields, &structField{
+			Name:   f.Name(),
 			GoName: f.Name(),
-			Name:   lowerFirst(f.Name()),
-			Type:   ftr,
+			Type:   ft,
 		})
 	}
-	b.schema.Structs = append(b.schema.Structs, def)
-	return ref, nil
+	s.Structs = append(s.Structs, sd)
+	return bt, nil
 }
 
-func (b *schemaBuilder) resolveUnion(named *types.Named) (*TypeRef, error) {
-	b.typeBoundaries++
-	id := typeID(named)
-	if ref, ok := b.unionRefs[id]; ok {
-		return ref, nil
+func (s *nativeSchema) resolveUnion(named *types.Named) (*bindType, error) {
+	name := named.Obj().Name()
+	key := "union:" + types.TypeString(named, nil)
+	if prev, ok := s.typeByKey[key]; ok {
+		return prev, nil
 	}
-	declPkg := named.Obj().Pkg().Path()
-	declName := named.Obj().Name()
-	pf := b.loaded.facts(declPkg)
-	var members []string
-	if pf != nil {
-		members = pf.unions[declName]
+	ownerPkg := named.Obj().Pkg()
+	ownerFacts := s.factsByPath[ownerPkg.Path()]
+	if ownerFacts == nil || !ownerFacts.isLogos {
+		return nil, fmt.Errorf("interface %s cannot be bound (only LoGOs closed unions are supported)", named)
 	}
+	members := ownerFacts.unions[name]
 	if len(members) == 0 {
-		if pf != nil && pf.bareUnions[declName] {
-			return nil, fmt.Errorf("closed union %s cannot be bound: variants must be named types", named)
-		}
-		return nil, fmt.Errorf("interface type %s cannot be bound", named)
+		return nil, fmt.Errorf("interface %s cannot be bound: not a closed union", named)
+	}
+	if prevDef, exists := s.unionMap[name]; exists && !types.Identical(prevDef.Named, named) {
+		return nil, fmt.Errorf("two bound types are named %s", name)
+	}
+	if _, clash := s.structMap[name]; clash {
+		return nil, fmt.Errorf("two bound types are named %s", name)
+	}
+	if _, clash := s.handleMap[name]; clash {
+		return nil, fmt.Errorf("two bound types are named %s", name)
 	}
 
-	name, err := b.claimTypeName(named)
-	if err != nil {
-		return nil, err
-	}
-	def := &UnionDef{Name: name, Named: named}
-	ref := b.internType(&TypeRef{
-		Key:    "union:" + id,
-		Kind:   KindUnion,
-		GoType: named,
-		Union:  def,
-	})
-	b.unionRefs[id] = ref
+	ud := &unionDef{Name: name, Named: named}
+	bt := &bindType{Kind: kindUnion, Key: key, GoRef: named, Name: name, Union: ud}
+	s.unionMap[name] = ud
+	s.typeByKey[key] = bt
+	s.resolvingValueTypes++
+	defer func() { s.resolvingValueTypes-- }()
 
-	seenVariant := map[string]bool{}
-	for _, rawMember := range members {
-		mType, mPkgPath, mName, err := b.lookupUnionMember(rawMember)
+	usedNames := map[string]int{}
+	for idx, memberSpec := range members {
+		mt, err := s.lookupUnionMemberType(ownerPkg, memberSpec)
 		if err != nil {
-			return nil, fmt.Errorf("union %s: %w", name, err)
+			delete(s.unionMap, name)
+			delete(s.typeByKey, key)
+			return nil, fmt.Errorf("union %s member %s: %w", name, memberSpec, err)
 		}
-		if seenVariant[mName] {
-			return nil, fmt.Errorf("union %s has duplicate variant name %s", name, mName)
+		if mt.Kind == kindOption || mt.Kind == kindUnion || containsHandle(mt) {
+			delete(s.unionMap, name)
+			delete(s.typeByKey, key)
+			return nil, fmt.Errorf("union %s member %s must be a concrete value type", name, memberSpec)
 		}
-		seenVariant[mName] = true
-		vRef, err := b.resolveType(mType, factLoc{pkgPath: mPkgPath}, false)
-		if err != nil {
-			return nil, fmt.Errorf("union %s variant %s: %w", name, mName, err)
+		vname := variantDisplayName(mt)
+		usedNames[vname]++
+		if usedNames[vname] > 1 {
+			vname = fmt.Sprintf("%s%d", vname, usedNames[vname])
 		}
-		def.Variants = append(def.Variants, VariantDef{
-			PascalName: mName,
-			CamelName:  lowerFirst(mName),
-			GoType:     mType,
-			Type:       vRef,
+		ud.Variants = append(ud.Variants, &unionVariant{
+			Name:  vname,
+			Index: idx,
+			Type:  mt,
 		})
 	}
-	b.schema.Unions = append(b.schema.Unions, def)
-	return ref, nil
+	s.Unions = append(s.Unions, ud)
+	return bt, nil
 }
 
-func (b *schemaBuilder) lookupUnionMember(spec string) (types.Type, string, string, error) {
-	trimmed, isPtr := strings.CutPrefix(spec, "*")
-	dot := strings.LastIndexByte(trimmed, '.')
-	if dot <= 0 || dot == len(trimmed)-1 {
-		return nil, "", "", fmt.Errorf("invalid union member %q", spec)
+func (s *nativeSchema) lookupUnionMemberType(ownerPkg *types.Package, spec string) (*bindType, error) {
+	isPtr := false
+	if strings.HasPrefix(spec, "*") {
+		isPtr = true
+		spec = strings.TrimPrefix(spec, "*")
 	}
-	pkgPath := trimmed[:dot]
-	typeName := trimmed[dot+1:]
-
+	if bObj := types.Universe.Lookup(spec); bObj != nil {
+		t := bObj.Type()
+		if isPtr {
+			t = types.NewPointer(t)
+		}
+		return s.resolveType(t, s.factsByPath[ownerPkg.Path()], "", "")
+	}
+	dot := strings.LastIndexByte(spec, '.')
+	if dot <= 0 {
+		return nil, fmt.Errorf("unrecognized union member %q", spec)
+	}
+	pkgPath, typeName := spec[:dot], spec[dot+1:]
 	var targetPkg *types.Package
-	if pkgPath == b.loaded.pkg.Path() {
-		targetPkg = b.loaded.pkg
-	} else {
-		if b.loaded.importer == nil {
-			return nil, "", "", fmt.Errorf("cannot import union member package %s", pkgPath)
-		}
+	if pkgPath == ownerPkg.Path() {
+		targetPkg = ownerPkg
+	} else if s.importer != nil {
 		var err error
-		targetPkg, err = b.loaded.importer.Import(pkgPath)
+		targetPkg, err = s.importer.Import(pkgPath)
 		if err != nil {
-			return nil, "", "", fmt.Errorf("importing %s: %w", pkgPath, err)
+			return nil, err
 		}
 	}
-	tn, ok := targetPkg.Scope().Lookup(typeName).(*types.TypeName)
-	if !ok || tn == nil {
-		return nil, "", "", fmt.Errorf("package %s has no type %s", pkgPath, typeName)
+	if targetPkg == nil {
+		return nil, fmt.Errorf("package %s not loaded", pkgPath)
 	}
-	t := tn.Type()
+	obj := targetPkg.Scope().Lookup(typeName)
+	if obj == nil {
+		return nil, fmt.Errorf("type %s.%s not found", pkgPath, typeName)
+	}
+	t := obj.Type()
 	if isPtr {
 		t = types.NewPointer(t)
 	}
-	return t, pkgPath, typeName, nil
+	// In LoGOs, union member *T is a non-nil pointer unless declared optional (which closed unions forbid).
+	return s.resolveType(t, s.factsByPath[targetPkg.Path()], "", "")
 }
 
-var basicTypeKinds = map[types.BasicKind]TypeKind{
-	types.Bool:    KindBool,
-	types.Int8:    KindInt8,
-	types.Int16:   KindInt16,
-	types.Int32:   KindInt32,
-	types.Int64:   KindInt64,
-	types.Int:     KindInt,
-	types.Uint8:   KindUint8,
-	types.Uint16:  KindUint16,
-	types.Uint32:  KindUint32,
-	types.Uint64:  KindUint64,
-	types.Uint:    KindUint,
-	types.Float32: KindFloat32,
-	types.Float64: KindFloat64,
-	types.String:  KindString,
-}
-
-func bindableNamed(named *types.Named) bool {
-	obj := named.Obj()
-	return obj != nil && obj.Exported() && obj.Pkg() != nil && named.TypeArgs().Len() == 0
-}
-
-func typeID(named *types.Named) string {
-	return named.Obj().Pkg().Path() + "." + named.Obj().Name()
-}
-
-func isNamed(t types.Type, path, name string) bool {
-	n, ok := types.Unalias(t).(*types.Named)
-	return ok && n.Obj().Name() == name && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == path
-}
-
-func isByte(t types.Type) bool {
-	basic, ok := types.Unalias(t).(*types.Basic)
-	return ok && basic.Kind() == types.Uint8
-}
-
-func isError(t types.Type) bool {
-	return types.Identical(t, types.Universe.Lookup("error").Type())
-}
-
-func optionElem(t types.Type) (types.Type, bool) {
-	if !isNamed(t, "logos/rt", "Option") {
-		return nil, false
+func variantDisplayName(t *bindType) string {
+	if t.Kind == kindNonNilPtr {
+		return "Ptr" + variantDisplayName(t.Elem)
 	}
-	return types.Unalias(t).(*types.Named).TypeArgs().At(0), true
-}
-
-func structOptionValue(named *types.Named) types.Type {
-	st, ok := named.Underlying().(*types.Struct)
-	if !ok || st.NumFields() != 2 {
-		return nil
+	if named, ok := t.GoRef.(*types.Named); ok && named.Obj().Pkg() != nil {
+		return named.Obj().Name()
 	}
-	var valueType types.Type
-	hasValue := false
-	hasPresent := false
-	for i := range st.NumFields() {
-		f := st.Field(i)
-		if !f.Exported() || f.Embedded() {
-			return nil
+	switch t.Kind {
+	case kindStruct:
+		return t.Name
+	case kindBool:
+		return "Bool"
+	case kindInt8:
+		return "Int8"
+	case kindInt16:
+		return "Int16"
+	case kindInt32:
+		return "Int32"
+	case kindInt64:
+		return "Int64"
+	case kindInt:
+		return "Int"
+	case kindUint8:
+		return "Uint8"
+	case kindUint16:
+		return "Uint16"
+	case kindUint32:
+		return "Uint32"
+	case kindUint64:
+		return "Uint64"
+	case kindUint:
+		return "Uint"
+	case kindFloat32:
+		return "Float32"
+	case kindFloat64:
+		return "Float64"
+	case kindString:
+		return "String"
+	case kindBytes:
+		return "Bytes"
+	default:
+		if named, ok := t.GoRef.(*types.Named); ok {
+			return named.Obj().Name()
 		}
-		switch f.Name() {
-		case "Value":
-			valueType = f.Type()
-			hasValue = true
-		case "Present":
-			basic, ok := f.Type().Underlying().(*types.Basic)
-			if !ok || basic.Kind() != types.Bool {
-				return nil
-			}
-			hasPresent = true
-		default:
-			return nil
-		}
+		return "Value"
 	}
-	if !hasValue || !hasPresent {
-		return nil
-	}
-	return valueType
 }
 
-func (t *TypeRef) hasHandle() bool {
-	return t.hasHandleSeen(map[int]bool{})
-}
-
-func (t *TypeRef) hasHandleSeen(seen map[int]bool) bool {
-	if t == nil || seen[t.ID] {
+func containsHandle(t *bindType) bool {
+	if t == nil {
 		return false
 	}
-	seen[t.ID] = true
-	switch t.Kind {
-	case KindHandle:
+	if t.Kind == kindHandle {
 		return true
-	case KindSlice, KindOption:
-		return t.Elem.hasHandleSeen(seen)
-	case KindMap:
-		return t.KeyType.hasHandleSeen(seen) || t.Elem.hasHandleSeen(seen)
-	case KindStruct:
+	}
+	return containsHandle(t.Elem) || containsHandle(t.MapKey)
+}
+
+func (s *nativeSchema) markRecursiveEdges() {
+	for _, sd := range s.Structs {
+		for _, f := range sd.Fields {
+			if inlineReachesStruct(f.Type, sd.Name, map[string]bool{}) {
+				f.Boxed = true
+			}
+		}
+	}
+	for _, ud := range s.Unions {
+		for _, v := range ud.Variants {
+			if inlineReachesUnion(v.Type, ud.Name, map[string]bool{}) {
+				v.Boxed = true
+			}
+		}
+	}
+}
+
+func inlineReachesStruct(t *bindType, target string, visited map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case kindOption, kindNonNilPtr, kindArray:
+		return inlineReachesStruct(t.Elem, target, visited)
+	case kindStruct:
+		if t.Struct.Name == target {
+			return true
+		}
+		key := "S:" + t.Struct.Name
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
 		for _, f := range t.Struct.Fields {
-			if f.Type.hasHandleSeen(seen) {
+			if !f.Boxed && inlineReachesStruct(f.Type, target, visited) {
 				return true
 			}
 		}
-	case KindUnion:
+	case kindUnion:
+		key := "U:" + t.Union.Name
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
 		for _, v := range t.Union.Variants {
-			if v.Type.hasHandleSeen(seen) {
+			if !v.Boxed && inlineReachesStruct(v.Type, target, visited) {
 				return true
 			}
 		}
@@ -916,18 +1069,140 @@ func (t *TypeRef) hasHandleSeen(seen map[int]bool) bool {
 	return false
 }
 
-func lowerFirst(s string) string {
-	if s == "" {
-		return ""
+func inlineReachesUnion(t *bindType, target string, visited map[string]bool) bool {
+	if t == nil {
+		return false
 	}
-	r, n := utf8.DecodeRuneInString(s)
-	return string(unicode.ToLower(r)) + s[n:]
+	switch t.Kind {
+	case kindOption, kindNonNilPtr, kindArray:
+		return inlineReachesUnion(t.Elem, target, visited)
+	case kindUnion:
+		if t.Union.Name == target {
+			return true
+		}
+		key := "U:" + t.Union.Name
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
+		for _, v := range t.Union.Variants {
+			if !v.Boxed && inlineReachesUnion(v.Type, target, visited) {
+				return true
+			}
+		}
+	case kindStruct:
+		key := "S:" + t.Struct.Name
+		if visited[key] {
+			return false
+		}
+		visited[key] = true
+		for _, f := range t.Struct.Fields {
+			if !f.Boxed && inlineReachesUnion(f.Type, target, visited) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
-func upperFirst(s string) string {
-	if s == "" {
-		return ""
+func (s *nativeSchema) orderDefinitions() {
+	slices.SortFunc(s.Structs, func(a, b *structDef) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	slices.SortFunc(s.Unions, func(a, b *unionDef) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+	slices.SortFunc(s.Handles, func(a, b *handleDef) int {
+		return strings.Compare(a.Name, b.Name)
+	})
+}
+
+func (s *nativeSchema) qualifier(p *types.Package) string {
+	if alias, ok := s.PkgImports[p.Path()]; ok {
+		return alias
 	}
-	r, n := utf8.DecodeRuneInString(s)
-	return string(unicode.ToUpper(r)) + s[n:]
+	alias := fmt.Sprintf("p%d", len(s.PkgImports))
+	s.PkgImports[p.Path()] = alias
+	return alias
+}
+
+func (s *nativeSchema) goTypeString(t *bindType) string {
+	return types.TypeString(t.GoRef, s.qualifier)
+}
+
+func sanitizeCIdent(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (b.Len() > 0 && r >= '0' && r <= '9') || r == '_':
+			b.WriteRune(r)
+		case r >= '0' && r <= '9':
+			b.WriteByte('_')
+			b.WriteRune(r)
+		default:
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
+				b.WriteByte('_')
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "pkg"
+	}
+	return out
+}
+
+func pascalIdent(s string) string {
+	clean := sanitizeCIdent(s)
+	var b strings.Builder
+	for part := range strings.SplitSeq(clean, "_") {
+		if part == "" {
+			continue
+		}
+		r, n := utf8.DecodeRuneInString(part)
+		b.WriteRune(unicode.ToUpper(r))
+		b.WriteString(part[n:])
+	}
+	if b.Len() == 0 {
+		return "Pkg"
+	}
+	return b.String()
+}
+
+func snakeIdent(s string) string {
+	if s == "" {
+		return "v"
+	}
+	runes := []rune(s)
+	var b strings.Builder
+	for i, r := range runes {
+		if r == '_' || (!unicode.IsLetter(r) && !unicode.IsDigit(r)) {
+			if b.Len() > 0 && !strings.HasSuffix(b.String(), "_") {
+				b.WriteByte('_')
+			}
+			continue
+		}
+		if unicode.IsUpper(r) {
+			if i > 0 {
+				prev := runes[i-1]
+				nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
+				if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+					if !strings.HasSuffix(b.String(), "_") {
+						b.WriteByte('_')
+					}
+				}
+			}
+			b.WriteRune(unicode.ToLower(r))
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Trim(b.String(), "_")
+	if out == "" {
+		return "v"
+	}
+	if out[0] >= '0' && out[0] <= '9' {
+		return "_" + out
+	}
+	return out
 }

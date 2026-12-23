@@ -6,7 +6,6 @@ package bindcmd
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,49 +17,28 @@ import (
 	"io"
 	"os"
 	"slices"
-	"strconv"
-	"strings"
 )
 
-const (
-	arMagic         = "!<arch>\n"
-	arHeaderSize    = 60
-	logosMemberName = "__.LOGOS"
-)
+const logosMemberName = factsMember
 
 type listedPackage struct {
-	ImportPath string
-	Name       string
-	Dir        string
-	Export     string
-	Standard   bool
-	DepOnly    bool
-	GoFiles    []string
-	Module     *struct {
+	ImportPath      string
+	Name            string
+	Dir             string
+	Export          string
+	Standard        bool
+	DepOnly         bool
+	GoFiles         []string
+	CompiledGoFiles []string
+	ImportMap       map[string]string
+	Module          *struct {
 		Path string
 		Dir  string
 		Main bool
 	}
 }
 
-type unionVariantFact struct {
-	index  int
-	member string
-}
-
-type packageFacts struct {
-	isLogos    bool
-	opts       map[string]map[string]bool
-	unions     map[string][]string
-	bareUnions map[string]bool
-}
-
-func (f *packageFacts) hasOpt(object, path string) bool {
-	if f == nil || !f.isLogos {
-		return false
-	}
-	return f.opts[object][path]
-}
+type packageFacts = logosPkgFacts
 
 type privacyCategory struct {
 	apiType string
@@ -194,7 +172,11 @@ func loadPackageFacts(p *listedPackage) (*packageFacts, error) {
 	if p.Standard || p.Export == "" {
 		return &packageFacts{isLogos: hasLogosSource}, nil
 	}
-	raw, ok, err := readArchiveMember(p.Export, logosMemberName)
+	data, err := os.ReadFile(p.Export)
+	if err != nil {
+		return nil, err
+	}
+	raw, ok, err := extractArchiveMember(data, logosMemberName)
 	if err != nil {
 		return nil, err
 	}
@@ -202,175 +184,4 @@ func loadPackageFacts(p *listedPackage) (*packageFacts, error) {
 		return &packageFacts{isLogos: hasLogosSource}, nil
 	}
 	return parseLogosFacts(raw, hasLogosSource)
-}
-
-func readArchiveMember(archivePath, want string) ([]byte, bool, error) {
-	f, err := os.Open(archivePath)
-	if err != nil {
-		return nil, false, err
-	}
-	defer func() { _ = f.Close() }()
-
-	info, err := f.Stat()
-	if err != nil {
-		return nil, false, err
-	}
-	size := info.Size()
-	if size < int64(len(arMagic)+arHeaderSize) {
-		return nil, false, nil
-	}
-	var magic [len(arMagic)]byte
-	if _, err := io.ReadFull(f, magic[:]); err != nil {
-		return nil, false, err
-	}
-	if string(magic[:]) != arMagic {
-		return nil, false, nil
-	}
-
-	offset := int64(len(arMagic))
-	for offset+arHeaderSize <= size {
-		var hdr [arHeaderSize]byte
-		if _, err := io.ReadFull(f, hdr[:]); err != nil {
-			return nil, false, err
-		}
-		if hdr[58] != '`' || hdr[59] != '\n' {
-			return nil, false, nil
-		}
-		offset += arHeaderSize
-		name := strings.TrimSuffix(strings.TrimSpace(string(hdr[:16])), "/")
-		msize, err := strconv.ParseInt(strings.TrimSpace(string(hdr[48:58])), 10, 64)
-		if err != nil || msize < 0 || offset+msize > size {
-			return nil, false, nil
-		}
-		if name == want {
-			data := make([]byte, msize)
-			if _, err := io.ReadFull(f, data); err != nil {
-				return nil, false, err
-			}
-			return data, true, nil
-		}
-		skip := msize + (msize & 1)
-		if offset+skip > size {
-			skip = msize
-		}
-		if _, err := f.Seek(skip, io.SeekCurrent); err != nil {
-			return nil, false, err
-		}
-		offset += skip
-	}
-	return nil, false, nil
-}
-
-// parseLogosFacts extracts option qualifier paths, closed-union member tables,
-// and Go/LoGOs language provenance from a __.LOGOS archive member while
-// skipping length-prefixed record payloads (constfn, constmap, default, jsonkey).
-func parseLogosFacts(data []byte, hasLogosSource bool) (*packageFacts, error) {
-	pf := &packageFacts{
-		isLogos:    hasLogosSource,
-		opts:       map[string]map[string]bool{},
-		unions:     map[string][]string{},
-		bareUnions: map[string]bool{},
-	}
-	byUnion := map[string][]unionVariantFact{}
-	hasAnyFact := false
-	langGo := false
-
-	rest := data
-	lineNum := 0
-	for len(rest) > 0 {
-		nl := bytes.IndexByte(rest, '\n')
-		var line string
-		if nl < 0 {
-			line = string(rest)
-			rest = nil
-		} else {
-			line = string(rest[:nl])
-			rest = rest[nl+1:]
-		}
-		lineNum++
-		if line == "" || lineNum <= 2 {
-			continue
-		}
-		hasAnyFact = true
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
-			continue
-		}
-
-		if bodyLen, hasBody, err := factPayloadLength(fields); err != nil {
-			return nil, err
-		} else if hasBody {
-			if bodyLen < 0 || bodyLen > len(rest) {
-				return nil, fmt.Errorf("corrupt __.LOGOS payload on line %d", lineNum)
-			}
-			rest = rest[bodyLen:]
-			if len(rest) > 0 && rest[0] == '\n' {
-				rest = rest[1:]
-			}
-			continue
-		}
-
-		switch fields[0] {
-		case "lang":
-			if len(fields) == 2 && fields[1] == "go" {
-				langGo = true
-			}
-		case "opt":
-			if len(fields) == 3 {
-				if pf.opts[fields[1]] == nil {
-					pf.opts[fields[1]] = map[string]bool{}
-				}
-				pf.opts[fields[1]][fields[2]] = true
-			}
-		case "unionbare":
-			if len(fields) == 2 {
-				pf.bareUnions[fields[1]] = true
-			}
-		case "unionmember":
-			if len(fields) == 4 {
-				idx, err := strconv.Atoi(fields[2])
-				if err != nil {
-					return nil, fmt.Errorf("invalid unionmember index %q", fields[2])
-				}
-				byUnion[fields[1]] = append(byUnion[fields[1]], unionVariantFact{index: idx, member: fields[3]})
-			}
-		}
-	}
-
-	if hasAnyFact && !langGo {
-		pf.isLogos = true
-	}
-	if langGo {
-		pf.isLogos = false
-	}
-	for uName, list := range byUnion {
-		slices.SortFunc(list, func(a, b unionVariantFact) int { return cmp.Compare(a.index, b.index) })
-		members := make([]string, len(list))
-		for i, item := range list {
-			members[i] = item.member
-		}
-		pf.unions[uName] = members
-	}
-	return pf, nil
-}
-
-func factPayloadLength(fields []string) (int, bool, error) {
-	switch fields[0] {
-	case "constfn":
-		if len(fields) >= 3 {
-			n, err := strconv.Atoi(fields[2])
-			return n, true, err
-		}
-	case "constmap":
-		if len(fields) >= 3 {
-			n, err := strconv.Atoi(fields[2])
-			return n, true, err
-		}
-	case "default", "jsonkey":
-		if len(fields) >= 4 {
-			n, err := strconv.Atoi(fields[3])
-			return n, true, err
-		}
-	}
-	return 0, false, nil
 }

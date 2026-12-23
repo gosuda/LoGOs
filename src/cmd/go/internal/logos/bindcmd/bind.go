@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bindcmd implements "logos bind" for Android (Kotlin) and iOS (Swift).
+// Package bindcmd implements "logos bind" for native, Android, and iOS targets.
 package bindcmd
 
 import (
@@ -30,11 +30,11 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|ios] [-format fmt] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] -o output package",
-	Short:     "generate native mobile bindings for a package",
+	UsageLine: "logos bind [-target android|ios|c] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] -o output package",
+	Short:     "generate native foreign-language bindings for a package",
 	Long: `
-Bind generates idiomatic Swift (iOS) or Kotlin (Android) bindings for the
-exported API of one .lgo or .go library package and packages the native
+Bind generates idiomatic Swift (iOS), Kotlin (Android), or C11 bindings for
+the exported API of one .lgo or .go library package and packages the native
 libraries they call.
 
 Parameters, fields, and results may be booleans, sized integers, int, uint,
@@ -48,8 +48,11 @@ call wired to task or coroutine cancellation. A result of iter.Seq[V] or
 iter.Seq2[V, error] generates a pull-backed Swift AsyncStream /
 AsyncThrowingStream or Kotlin Flow.
 
-The -target flag selects android or ios. When omitted, ios is inferred from
-an .xcframework output path or an iOS -format, and android is used otherwise.
+The -target flag selects android, ios, or c. When omitted, ios is inferred
+from an .xcframework output path or an iOS -format, and android is used
+otherwise. The c target emits a C11 header, client wrapper, and pkg-config
+metadata over the native two-tier ABI; its formats are shared (default),
+static, and source. -prefix selects the native symbol prefix for C.
 
 The -format flag selects the output layout:
   aar            Android archive compiled with kotlinc (default for android)
@@ -77,6 +80,7 @@ var (
 	bindO         = CmdBind.Flag.String("o", "", "")
 	bindTarget    = CmdBind.Flag.String("target", "", "")
 	bindFormat    = CmdBind.Flag.String("format", "", "")
+	bindPrefix    = CmdBind.Flag.String("prefix", "", "")
 	bindABI       = CmdBind.Flag.String("abi", "", "")
 	bindJavaPkg   = CmdBind.Flag.String("javapkg", "", "")
 	bindSwiftMod  = CmdBind.Flag.String("swiftmod", "", "")
@@ -161,6 +165,25 @@ type preparedPlan struct {
 func runBind(ctx context.Context, cmd *base.Command, args []string) {
 	if len(args) != 1 || *bindO == "" {
 		base.Fatalf("usage: %s", cmd.UsageLine)
+	}
+	if isNativeTarget(canonicalTarget(*bindTarget)) {
+		defer cleanupNormalizedOverlays()
+		if err := initBindOverlay(); err != nil {
+			base.Fatalf("logos bind: loading source overlay: %v", err)
+		}
+		output, err := filepath.Abs(*bindO)
+		if err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		target := canonicalTarget(*bindTarget)
+		format, err := checkNativeFlags(target, *bindFormat)
+		if err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		if err := runNative(ctx, target, format, args[0], output); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		return
 	}
 	opts := options{
 		output:    *bindO,
@@ -590,6 +613,26 @@ func sourceSelectionFromGOFLAGS(flags []string) string {
 		}
 		if strings.HasPrefix(f, "-tags=") || strings.HasPrefix(f, "--tags=") {
 			keep = append(keep, f)
+			continue
+		}
+		if f == "-overlay" || f == "--overlay" {
+			if i+1 < len(flags) {
+				ov := flags[i+1]
+				if abs, err := filepath.Abs(ov); err == nil {
+					ov = abs
+				}
+				keep = append(keep, f, ov)
+				i++
+			}
+			continue
+		}
+		for _, pfx := range []string{"-overlay=", "--overlay="} {
+			if rest, ok := strings.CutPrefix(f, pfx); ok {
+				if abs, err := filepath.Abs(rest); err == nil {
+					rest = abs
+				}
+				keep = append(keep, pfx+rest)
+			}
 		}
 	}
 	if len(keep) == 0 {
@@ -649,8 +692,15 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 		return nil, err
 	}
 	if wf.Go == nil || gover.Compare(wf.Go.Version, gover.Local()) < 0 {
+		origVer := ""
+		if wf.Go != nil {
+			origVer = wf.Go.Version
+		}
 		if err := wf.AddGoStmt(gover.Local()); err != nil {
 			return nil, err
+		}
+		if origVer != "" && !hasGoDebugDefault(wf) {
+			_ = wf.AddGodebug("default", "go"+gover.Lang(origVer))
 		}
 	}
 	baseDir := filepath.Dir(original)

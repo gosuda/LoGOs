@@ -6,13 +6,24 @@ cd m
 logos run .
 ! stdout FAIL
 stdout '^ok scope-nil-inner-panics-before-arg$'
+stdout '^ok scope-local-nil-inner-panics-before-arg$'
+stdout '^ok optional-bare-nil-inner-panics-before-arg$'
+stdout '^ok optional-wrapped-nil-inner-panics-before-arg$'
 stdout '^ok plain-defer-oracle-agrees$'
 stdout '^ok scope-initialized-runs-at-block-exit$'
 stdout '^ok scope-nil-interface-panics-after-arg$'
+stdout '^ok comptime-scope-nil-inner-panics-before-arg$'
+stdout '^ok comptime-local-nil-inner-panics-before-arg$'
+stdout '^ok optional-terminal-nil-pointer-registers$'
+stdout '^ok comptime-accessible-interface-registers$'
+stdout '^ok private-terminal-nil-pointer-registers$'
+stdout '^ok private-terminal-nil-value-panics$'
 cp stdout $WORK/run-stdout.txt
 
 logos eject -o out
 exists out/main.go
+grep 'FollowFields' out/main.go
+! grep 'FollowPointers' out/main.go
 cd out
 go run .
 cmp stdout $WORK/run-stdout.txt
@@ -57,6 +68,68 @@ type H struct {
 	*inner
 }
 
+type Closer struct{}
+
+func (*Closer) Close() error {
+	Calls++
+	Note("close-terminal")
+	return nil
+}
+
+type TerminalNil struct {
+	*Closer
+}
+
+type hiddenCloser struct{}
+
+func (*hiddenCloser) Close() error {
+	Calls++
+	Note("hidden-close")
+	return nil
+}
+
+type HiddenTerminal struct {
+	*hiddenCloser
+}
+
+type hiddenValue struct{}
+
+func (hiddenValue) Close() error {
+	Calls++
+	Note("hidden-value-close")
+	return nil
+}
+
+type HiddenValueTerminal struct {
+	*hiddenValue
+}
+
+type PublicI interface {
+	M(int) error
+}
+
+type PublicImpl struct{}
+
+func (PublicImpl) M(a int) error {
+	Calls++
+	Seen = a
+	Note("public-m:" + strconv.Itoa(a))
+	return nil
+}
+
+type PublicInner struct {
+	PublicI
+}
+
+type PublicOuter struct {
+	*PublicInner
+}
+
+func GetPublic() PublicOuter {
+	Note("get-public")
+	return PublicOuter{PublicInner: &PublicInner{PublicI: PublicImpl{}}}
+}
+
 var (
 	Calls  int
 	Seen   int
@@ -92,6 +165,7 @@ func GetNilInterface() *H {
 package main
 
 import (
+	"comptime"
 	"fmt"
 	"os"
 
@@ -99,6 +173,8 @@ import (
 )
 
 var failed bool
+
+func new() {}
 
 func check(tag string, cond bool) {
 	if !cond {
@@ -150,6 +226,43 @@ func scopeNilInner() (panicked bool) {
 }
 
 //logos:allow(slop::discarded_error)
+func scopeNilInnerLocal() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		h := lib.H{}
+		scope defer h.M(arg())
+		lib.Note("after")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func optionalBareNilInnerLocal() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		h := lib.H{}
+		var oh *lib.H? = &h
+		scope defer oh?.M(arg())
+		lib.Note("after")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func optionalWrappedNilInnerLocal() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		var oh lib.H? = lib.H{}
+		scope defer oh?.M(arg())
+		lib.Note("after")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
 func plainNilInner() (panicked bool) {
 	defer func() { panicked = recover() != nil }()
 	defer lib.Get().M(arg())
@@ -179,11 +292,105 @@ func scopeNilInterface() (panicked bool) {
 	return
 }
 
+//logos:allow(slop::discarded_error)
+func optionalTerminalNil() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		h := lib.TerminalNil{}
+		var oh *lib.TerminalNil? = &h
+		scope defer oh?.Close()
+		lib.Note("body")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func privateTerminalNil() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		h := lib.HiddenTerminal{}
+		scope defer h.Close()
+		lib.Note("body")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func privateTerminalValueNil() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	{
+		h := lib.HiddenValueTerminal{}
+		scope defer h.Close()
+		lib.Note("body")
+	}
+	lib.Note("after-block")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func comptimeAccessibleInterface[T any]() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	const if comptime.IsStruct[T]() {
+		scope defer lib.GetPublic().M(arg())
+		lib.Note("ct-body")
+	}
+	lib.Note("ct-after")
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func comptimeScopeNilInner[T any]() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	const if comptime.IsStruct[T]() {
+		scope defer lib.Get().M(arg())
+		lib.Note("after")
+	}
+	return
+}
+
+//logos:allow(slop::discarded_error)
+func comptimeScopeNilInnerLocal[T any]() (panicked bool) {
+	defer func() { panicked = recover() != nil }()
+	const if comptime.IsStruct[T]() {
+		h := lib.H{}
+		scope defer h.M(arg())
+		lib.Note("after")
+	}
+	return
+}
+
+type embeddedPing struct{}
+
+func (embeddedPing) Ping() {}
+
+type genericHolder[T any] struct {
+	embeddedPing
+	payload T
+}
+
+func genericEmbeddedLayout[T any](h genericHolder[T]) {
+	scope defer h.Ping()
+}
+
 func main() {
 	lib.Reset()
 	scopePanicked := scopeNilInner()
 	scopeEvents := append([]string(nil), lib.Events...)
 	check("scope-nil-inner-panics-before-arg", scopePanicked && sameEvents("get"))
+
+	lib.Reset()
+	localPanicked := scopeNilInnerLocal()
+	check("scope-local-nil-inner-panics-before-arg", localPanicked && sameEvents())
+
+	lib.Reset()
+	optionalBarePanicked := optionalBareNilInnerLocal()
+	check("optional-bare-nil-inner-panics-before-arg", optionalBarePanicked && sameEvents())
+
+	lib.Reset()
+	optionalWrappedPanicked := optionalWrappedNilInnerLocal()
+	check("optional-wrapped-nil-inner-panics-before-arg", optionalWrappedPanicked && sameEvents())
 
 	lib.Reset()
 	plainPanicked := plainNilInner()
@@ -196,6 +403,32 @@ func main() {
 	lib.Reset()
 	ifacePanicked := scopeNilInterface()
 	check("scope-nil-interface-panics-after-arg", ifacePanicked && lib.Calls == 0 && sameEvents("get-nil-interface", "arg"))
+
+	lib.Reset()
+	terminalPanicked := optionalTerminalNil()
+	check("optional-terminal-nil-pointer-registers", !terminalPanicked && lib.Calls == 1 && sameEvents("body", "close-terminal", "after-block"))
+
+	lib.Reset()
+	accessiblePanicked := comptimeAccessibleInterface[struct{}]()
+	check("comptime-accessible-interface-registers", !accessiblePanicked && lib.Calls == 1 && lib.Seen == 42 && sameEvents("get-public", "arg", "ct-body", "public-m:42", "ct-after"))
+
+	lib.Reset()
+	privatePanicked := privateTerminalNil()
+	check("private-terminal-nil-pointer-registers", !privatePanicked && lib.Calls == 1 && sameEvents("body", "hidden-close", "after-block"))
+
+	lib.Reset()
+	privateValuePanicked := privateTerminalValueNil()
+	check("private-terminal-nil-value-panics", privateValuePanicked && lib.Calls == 0 && sameEvents())
+
+	lib.Reset()
+	comptimePanicked := comptimeScopeNilInner[struct{}]()
+	check("comptime-scope-nil-inner-panics-before-arg", comptimePanicked && sameEvents("get"))
+
+	lib.Reset()
+	comptimeLocalPanicked := comptimeScopeNilInnerLocal[struct{}]()
+	check("comptime-local-nil-inner-panics-before-arg", comptimeLocalPanicked && sameEvents())
+
+	genericEmbeddedLayout(genericHolder[int]{})
 
 	if failed {
 		os.Exit(1)

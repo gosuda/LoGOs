@@ -360,6 +360,12 @@ func classifyCallReceiver(expr ir.Node, at ir.Node, depth int) recvClass {
 			return classifyValueOfArg(e.Args[0], at, depth+1)
 		}
 		return recvUntraceable
+	case *ir.SelectorExpr:
+		if m, ok := e.X.(*ir.Name); ok && e.Op() == ir.ODOT && e.Sel.Name == "Func" {
+			if _, ok := staticMethodName(m); ok {
+				return recvLookup
+			}
+		}
 	case *ir.ConvExpr:
 		return classifyCallReceiver(e.X, at, depth+1)
 	}
@@ -422,19 +428,31 @@ func fixedLookupReturn(f *ir.Func, results ir.Nodes) bool {
 
 func fixedMethodLookup(x ir.Node) bool {
 	call, ok := x.(*ir.CallExpr)
-	if !ok || len(call.Args) != 2 || !ir.IsConst(call.Args[1], constant.String) {
+	if !ok || len(call.Args) != 2 {
 		return false
 	}
 	fn := ir.StaticCalleeName(call.Fun)
 	if fn == nil || types.ReflectSymName(fn.Sym()) != "Value.MethodByName" {
 		return false
 	}
-	name := constant.StringVal(call.Args[1].Val())
-	switch name {
-	case "Call", "Seq", "Seq2", "Methods", "Method", "MethodByName":
+	var name string
+	if ir.IsConst(call.Args[1], constant.String) {
+		name = constant.StringVal(call.Args[1].Val())
+	} else if name, ok = staticMethodName(call.Args[1]); !ok {
+		return false
+	}
+	if isInvokingMethodName(name) {
 		return unrelatedMethodsLookup(call, name)
 	}
 	return true
+}
+
+func isInvokingMethodName(name string) bool {
+	switch name {
+	case "Call", "Seq", "Seq2", "Methods", "Method", "MethodByName":
+		return true
+	}
+	return false
 }
 
 func classifyValueOfArg(arg ir.Node, at ir.Node, depth int) recvClass {

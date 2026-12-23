@@ -44,6 +44,7 @@ func ConfigureCommand(cmd *base.Command) {
 	addPedanticFlag(cmd.Lookup("lint"))
 	addJSONDiagnosticsFlag(cmd.Lookup("build"))
 	addJSONDiagnosticsFlag(cmd.Lookup("lint"))
+	addJSONDiagnosticsFlag(cmd.Lookup("test"))
 	addBuildHelp(cmd.Lookup("build"))
 	restateDefaultGOPATH()
 }
