@@ -1,0 +1,137 @@
+mkdir serial split plain
+go tool compile -p p -o serial/p.a -earlysymidx p.go
+go tool compile -p p -o split/p.a -linkobj split/p.o -earlysymidx p.go
+go tool compile -p p -o plain/p.a -linkobj plain/p.o p.go
+go tool compile -p main -m -I serial -o serial/main.a main.go
+stdout 'n does not escape'
+cp stdout serial/diagnostics
+go tool compile -p main -m -I split -o split/main.a main.go
+cmp stdout serial/diagnostics
+cmp split/main.a serial/main.a
+
+[!link] stop
+[cross] stop
+[mustlinkext] stop
+go list -p=1 -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' runtime
+cp stdout runtime.cfg
+echo 'packagefile p=serial/p.a'
+cp stdout serial/p.cfg
+cat runtime.cfg serial/p.cfg
+cp stdout serial/importcfg
+go tool link -importcfg serial/importcfg -o serial/main.exe serial/main.a
+exec ./serial/main.exe
+stderr '^42$'
+echo 'packagefile p=split/p.o'
+cp stdout split/p.cfg
+cat runtime.cfg split/p.cfg
+cp stdout split/importcfg
+go tool link -importcfg split/importcfg -o split/main.exe split/main.a
+exec ./split/main.exe
+stderr '^42$'
+[GOOS:windows] stop
+[GOOS:plan9] stop
+mkdir early
+go build -o exportrun exportrun.go
+exec ./exportrun
+# Pipe and same-mode serial compiles agree; both differ from a plain compile.
+cmp early/p.a split/p.a
+cmp early/p.o split/p.o
+! cmp early/p.o plain/p.o
+go tool compile -p main -m -I early -o early/main.a main.go
+cmp stdout serial/diagnostics
+cmp early/main.a serial/main.a
+echo 'packagefile p=early/p.o'
+cp stdout early/p.cfg
+cat runtime.cfg early/p.cfg
+cp stdout early/importcfg
+go tool link -importcfg early/importcfg -o early/main.exe early/main.a
+exec ./early/main.exe
+stderr '^42$'
+
+-- p.go --
+package p
+
+type Node struct {
+	Next *Node
+	Value int
+}
+
+var Offset int
+
+//go:noinline
+func (n *Node) Sum() int {
+	total := 0
+	for ; n != nil; n = n.Next {
+		total += n.Value
+	}
+	return total
+}
+
+//go:noinline
+func Box(n *Node) any { return n }
+
+//go:noinline
+func Probe(v int) int { return v + Offset }
+
+func Bind[T any](v T, f func(T) int) func() int {
+	return func() int { return f(v) }
+}
+-- main.go --
+package main
+
+import "p"
+
+func sum(n *p.Node) int { return n.Sum() }
+
+func main() {
+	n := p.Box(&p.Node{Next: &p.Node{Value: 17}, Value: 23}).(*p.Node)
+	p.Offset = 2
+	f := p.Bind(sum(n), p.Probe)
+	println(f())
+}
+-- exportrun.go --
+//go:build unix
+
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"syscall"
+)
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	if err := syscall.Mkfifo("early/ready", 0o600); err != nil {
+		return err
+	}
+	pipe, err := os.OpenFile("early/ready", os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer pipe.Close()
+	cmd := exec.Command("go", "tool", "compile", "-p", "p", "-o", "early/p.a", "-linkobj", "early/p.o", "-exportpipe", "early/ready", "p.go")
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	var b [1]byte
+	if _, err := io.ReadFull(pipe, b[:]); err != nil {
+		_ = cmd.Wait()
+		return err
+	}
+	if b[0] != '\n' {
+		_ = cmd.Wait()
+		return fmt.Errorf("exportpipe: got %q, want newline", b[0])
+	}
+	return cmd.Wait()
+}

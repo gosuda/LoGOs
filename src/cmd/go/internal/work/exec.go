@@ -110,6 +110,14 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 	// to do what it would have done first in a simple depth-first
 	// dependency order traversal.
 	all := actionList(root)
+	b.exportOverlap = b.canOverlapCompiles()
+	if b.exportOverlap {
+		var stop context.CancelFunc
+		ctx, stop = prepareEarlyCompiles(ctx, all)
+		defer stop()
+		b.backgroundSh.buildCtx = ctx
+		defer func() { b.backgroundSh.buildCtx = nil }()
+	}
 	if explainEnabled() {
 		explainCheckTargets(all)
 	}
@@ -199,6 +207,7 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 			}
 		}
 
+		b.completeExport(a)
 		for _, a0 := range a.triggers {
 			if a.Failed != nil {
 				if a0.Mode == "test barrier" {
@@ -409,6 +418,9 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		compileID := b.toolID("compile")
 		keyHash.recordTool("compile", compileID)
 		fmt.Fprintf(h, "compile %s %q %q\n", compileID, logosForcedGcflags(p), p.Internal.Gcflags)
+		if b.exportOverlap {
+			fmt.Fprintf(h, "earlysymidx\n")
+		}
 		if len(p.SFiles) > 0 {
 			asmID := b.toolID("asm")
 			keyHash.recordTool("asm", asmID)
@@ -856,7 +868,7 @@ var coalesceArchive func(context.Context, *Builder, *Action, *Action) (release f
 func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	p := a.Package
 	sh := b.Shell(a)
-	if a.inputSnapshot != nil && !a.needVet {
+	if a.early == nil && a.inputSnapshot != nil && !a.needVet {
 		defer func() { a.inputSnapshot = nil }()
 	}
 
@@ -864,7 +876,11 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	var cacheProvider *checkCacheProvider
 	var coverPr *coverProvider
 	var runCgoPr *runCgoProvider
-	for _, dep := range a.Deps {
+	deps := a.Deps
+	if a.early != nil && a.early.deps != nil {
+		deps = a.early.deps
+	}
+	for _, dep := range deps {
 		switch pr := dep.Provider.(type) {
 		case *coverProvider:
 			coverPr = pr
@@ -879,7 +895,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		base.Fatalf("internal error: could not find checkCacheProvider")
 	}
 
-	if cacheProvider.need == needBuild && coalesceArchive != nil {
+	if a.early == nil && cacheProvider.need == needBuild && coalesceArchive != nil {
 		release, hit, err := coalesceArchive(ctx, b, a, cacheCheck)
 		if release != nil {
 			defer release()
@@ -900,7 +916,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	if need == 0 {
 		return
 	}
-	defer b.flushOutput(a)
+	if a.early == nil {
+		defer b.flushOutput(a)
+	}
 
 	if cfg.BuildN {
 		// In -n mode, print a banner between packages.
@@ -1001,8 +1019,10 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	srcfiles = append(srcfiles, gofiles...)
 	srcfiles = append(srcfiles, sfiles...)
 	srcfiles = append(srcfiles, cfiles...)
-	if err := b.cacheSrcFiles(a, srcfiles); err != nil && need&needCompiledGoFiles != 0 {
-		return err
+	if a.early == nil {
+		if err := b.cacheSrcFiles(a, srcfiles); err != nil && need&needCompiledGoFiles != 0 {
+			return err
+		}
 	}
 
 	// Sanity check only, since Package.load already checked as well.
@@ -1046,7 +1066,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 			fmt.Fprintf(&icfg, "importmap %s=%s\n", raw, final)
 		}
 	}
-	for _, a1 := range a.Deps {
+	for _, a1 := range deps {
 		p1 := a1.Package
 		if p1 == nil || p1.ImportPath == "" || a1.built == "" {
 			continue
@@ -1078,7 +1098,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 
 	// Find PGO profile if needed.
 	var pgoProfile string
-	for _, a1 := range a.Deps {
+	for _, a1 := range deps {
 		if a1.Mode != "preprocess PGO profile" {
 			continue
 		}
@@ -1223,6 +1243,9 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		}
 	}
 
+	if a.early != nil {
+		return nil
+	}
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
 	}

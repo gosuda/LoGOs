@@ -12,6 +12,7 @@ import (
 	"cmd/go/internal/str"
 	"cmd/internal/par"
 	"cmd/internal/pathcache"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,8 @@ type Shell struct {
 // shellShared is Shell state shared across all Shells derived from a single
 // root shell (generally a single Builder).
 type shellShared struct {
+	buildCtx context.Context
+
 	workDir string // $WORK, immutable
 
 	printLock sync.Mutex
@@ -666,7 +669,13 @@ func (sh *Shell) runOutWithStderr(dir string, env []string, stderr *bytes.Buffer
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(path, cmdline[1:]...)
+	var cmd *exec.Cmd
+	if sh.buildCtx != nil {
+		cmd = exec.CommandContext(sh.buildCtx, path, cmdline[1:]...)
+		prepareProcessTreeCancel(cmd)
+	} else {
+		cmd = exec.Command(path, cmdline[1:]...)
+	}
 	if cmd.Path != "" {
 		cmd.Args[0] = cmd.Path
 	}

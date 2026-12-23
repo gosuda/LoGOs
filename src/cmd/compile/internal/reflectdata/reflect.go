@@ -932,12 +932,8 @@ func writeType(t *types.Type) *obj.LSym {
 		dextratype(lsym, B, t, dataAdd)
 	}
 
-	// Note: DUPOK is required to ensure that we don't end up with more
-	// than one type descriptor for a given type, if the type descriptor
-	// can be defined in multiple packages, that is, unnamed types,
-	// instantiated types and shape types.
 	dupok := 0
-	if tbase.Sym() == nil || tbase.IsFullyInstantiated() || tbase.HasShape() {
+	if TypeCanBeDupok(tbase) {
 		dupok = obj.DUPOK
 	}
 
@@ -990,6 +986,38 @@ func NeedRuntimeType(t *types.Type) {
 		signatset[t] = struct{}{}
 		signatslice = append(signatslice, typeAndStr{t: t, short: types.TypeSymName(t), regular: t.String()})
 	}
+}
+
+// ForEachRuntimeType visits pending descriptor requests before the backend
+// starts draining the queue.
+func ForEachRuntimeType(fn func(*types.Type)) {
+	for _, ts := range signatslice {
+		fn(ts.t)
+	}
+}
+
+// RuntimeTypeQueueLen returns the number of pending runtime type
+// descriptor requests.
+func RuntimeTypeQueueLen() int {
+	signatmu.Lock()
+	defer signatmu.Unlock()
+	return len(signatslice)
+}
+
+// DiscardRuntimeTypesAfter discards runtime types queued after n,
+// restoring the queue to its earlier state so speculatively queued
+// types can be queued again when genuinely needed.
+func DiscardRuntimeTypesAfter(n int) {
+	signatmu.Lock()
+	defer signatmu.Unlock()
+	if n < 0 || n > len(signatslice) {
+		panic(fmt.Sprintf("reflectdata: DiscardRuntimeTypesAfter(%d): stale snapshot outside [0, %d]", n, len(signatslice)))
+	}
+	for _, ts := range signatslice[n:] {
+		delete(signatset, ts.t)
+	}
+	clear(signatslice[n:])
+	signatslice = signatslice[:n]
 }
 
 func WriteRuntimeTypes() {
@@ -1332,6 +1360,12 @@ func ZeroAddr(size int64) ir.Node {
 	lsym := base.PkgLinksym("go:map", "zero", obj.ABI0)
 	x := ir.NewLinksymExpr(base.Pos, lsym, types.Types[types.TUINT8])
 	return typecheck.Expr(typecheck.NodAddr(x))
+}
+
+// TypeCanBeDupok reports whether multiple packages may define the descriptor
+// for a base type (an unnamed type, an instantiation, or a shape).
+func TypeCanBeDupok(t *types.Type) bool {
+	return t.Sym() == nil || t.IsFullyInstantiated() || t.HasShape()
 }
 
 // NeedEmit reports whether typ is a type that we need to emit code
