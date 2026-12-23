@@ -365,25 +365,74 @@ func writePythonTarget(output, format string, schema *nativeSchema, built *nativ
 	return writeFile(filepath.Join(pkgOut, built.libName), libData)
 }
 
-func writeNodeJSTarget(output, format string, art *nodejsArtifacts, built *nativeBuildOutput) error {
-	err := errors.Join(
-		writeFile(filepath.Join(output, "package.json"), art.PackageJSON),
-		writeFile(filepath.Join(output, "index.js"), art.IndexJS),
-		writeFile(filepath.Join(output, "index.mjs"), art.IndexMJS),
-		writeFile(filepath.Join(output, "index.d.ts"), art.IndexDTS),
-	)
+type nodeJSOutputFile struct {
+	path string
+	data []byte
+}
+
+func nodeJSPackageOwned(output string) (bool, error) {
+	data, err := os.ReadFile(filepath.Join(output, "package.json"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return err
+		return false, err
+	}
+	var manifest struct {
+		LogosBind struct {
+			GeneratedBy string `json:"generatedBy"`
+			Target      string `json:"target"`
+		} `json:"logosBind"`
+	}
+	if err := json.Unmarshal(data, &manifest); err != nil {
+		return false, fmt.Errorf("reading existing Node package manifest: %w", err)
+	}
+	return manifest.LogosBind.GeneratedBy == "logos bind" && manifest.LogosBind.Target == "nodejs", nil
+}
+
+func writeNodeJSTarget(output, format string, art *nodejsArtifacts, built *nativeBuildOutput) error {
+	files := []nodeJSOutputFile{
+		{filepath.Join(output, "package.json"), art.PackageJSON},
+		{filepath.Join(output, "index.js"), art.IndexJS},
+		{filepath.Join(output, "index.mjs"), art.IndexMJS},
+		{filepath.Join(output, "index.d.ts"), art.IndexDTS},
 	}
 	if format == "source" {
-		return errors.Join(
-			writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge),
-			writeFile(filepath.Join(output, "bridge", "napi_shim.c"), art.NapiShimC),
+		files = append(files,
+			nodeJSOutputFile{filepath.Join(output, "bridge", "bridge.go"), built.bridge},
+			nodeJSOutputFile{filepath.Join(output, "bridge", "napi_shim.c"), art.NapiShimC},
 		)
+	} else {
+		libData, err := os.ReadFile(built.libPath)
+		if err != nil {
+			return err
+		}
+		files = append(files, nodeJSOutputFile{filepath.Join(output, art.AddonName), libData})
 	}
-	libData, err := os.ReadFile(built.libPath)
+
+	owned, err := nodeJSPackageOwned(output)
 	if err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(output, art.AddonName), libData)
+	for _, f := range files {
+		info, err := os.Stat(f.path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return fmt.Errorf("refusing to overwrite directory %s", f.path)
+		}
+		if !owned {
+			return fmt.Errorf("refusing to overwrite existing %s: destination is not a logos-generated Node package", f.path)
+		}
+	}
+	for _, f := range files {
+		if err := writeFile(f.path, f.data); err != nil {
+			return err
+		}
+	}
+	return nil
 }

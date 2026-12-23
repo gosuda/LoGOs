@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -53,6 +54,189 @@ func Export(in GoError) Node { return Node{Value: int64(in.Delete)} }
 		if !strings.Contains(dts, want) {
 			t.Errorf("TypeScript index.d.ts missing %q:\n%s", want, dts)
 		}
+	}
+}
+
+func nodeJSTestSchema(t *testing.T, src string) *nativeSchema {
+	t.Helper()
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestNodeJSCodegenAllocatesCollidingNames(t *testing.T) {
+	const src = `package p
+
+type Response struct {
+	URL  string
+	Url  string
+	Url2 string
+}
+
+type FooBar struct{ A string }
+type Foo_Bar struct{ B string }
+
+type Engine struct{ state int }
+
+func (e *Engine) Constructor() {}
+func (e *Engine) Then()       {}
+func (e *Engine) Read()       {}
+func (e *Engine) ReadAsync()  {}
+
+func NewEngine() *Engine { return &Engine{} }
+func Read() int32 { return 1 }
+func ReadAsync() int32 { return 2 }
+func Echo(outBuf string, res string, res0 string) string { return outBuf + res + res0 }
+func MakeResponse() Response { return Response{} }
+func UseFooBar(x FooBar) FooBar { return x }
+func UseFoo_Bar(x Foo_Bar) Foo_Bar { return x }
+`
+	s := nodeJSTestSchema(t, src)
+	art := generateNodeJSBindings(s)
+	js := string(art.IndexJS)
+	dts := string(art.IndexDTS)
+
+	for _, want := range []string{
+		"function echo(outBufFn, resFn, res0Fn)",
+		"const outBuf = _wrapSync",
+		"AbortSignal cannot cancel a synchronous call; use the async binding instead",
+	} {
+		if !strings.Contains(js, want) {
+			t.Errorf("generated index.js missing %q:\n%s", want, js)
+		}
+	}
+	if !strings.Contains(dts, "export declare function echo(outBufFn: string, resFn: string, res0Fn: string): string;") {
+		t.Errorf("generated index.d.ts lacks renamed echo parameters:\n%s", dts)
+	}
+
+	propRE := regexp.MustCompile(`(?m)^  ([A-Za-z_$][A-Za-z0-9_$]*): string;$`)
+	seenProps := map[string]bool{}
+	for _, m := range propRE.FindAllStringSubmatch(dts, -1) {
+		if seenProps[m[1]] {
+			t.Errorf("duplicate TypeScript struct property %q:\n%s", m[1], dts)
+		}
+		seenProps[m[1]] = true
+	}
+	for _, want := range []string{"url", "url2", "url22"} {
+		if !seenProps[want] {
+			t.Errorf("Response property %q missing from generated declarations:\n%s", want, dts)
+		}
+	}
+
+	for _, want := range []string{"export interface FooBar {", "export interface FooBar2 {"} {
+		if !strings.Contains(dts, want) {
+			t.Errorf("distinct Go struct declaration %q missing:\n%s", want, dts)
+		}
+	}
+
+	readRE := regexp.MustCompile(`(?m)^export declare function (read[A-Za-z0-9_]*)\(`)
+	var reads []string
+	seenReads := map[string]bool{}
+	for _, m := range readRE.FindAllStringSubmatch(dts, -1) {
+		if seenReads[m[1]] {
+			t.Errorf("duplicate top-level declaration %q:\n%s", m[1], dts)
+		}
+		seenReads[m[1]] = true
+		reads = append(reads, m[1])
+	}
+	if len(reads) != 4 {
+		t.Errorf("Read/ReadAsync generated %d declarations %v, want 4:\n%s", len(reads), reads, dts)
+	}
+
+	classStart := strings.Index(dts, "export declare class Engine")
+	if classStart < 0 {
+		t.Fatalf("generated declarations lack Engine class:\n%s", dts)
+	}
+	classBody := dts[classStart:]
+	if end := strings.Index(classBody, "}\n"); end >= 0 {
+		classBody = classBody[:end]
+	}
+	for _, forbidden := range []string{"\n  constructor(", "\n  then(", "\n  constructorAsync(", "\n  thenAsync("} {
+		if strings.Contains(classBody, forbidden) {
+			t.Errorf("Engine exposes forbidden method %q:\n%s", forbidden, classBody)
+		}
+	}
+	methodRE := regexp.MustCompile(`(?m)^  (constructor|then)[A-Za-z0-9_]*\(`)
+	var ctorThen []string
+	seenMethods := map[string]bool{}
+	for _, m := range methodRE.FindAllStringSubmatch(classBody, -1) {
+		if seenMethods[m[0]] {
+			t.Errorf("duplicate Engine method declaration %q:\n%s", m[0], classBody)
+		}
+		seenMethods[m[0]] = true
+		ctorThen = append(ctorThen, strings.TrimSpace(m[0]))
+	}
+	if len(ctorThen) != 4 {
+		t.Errorf("Constructor/Then generated %d method declarations %v, want 4:\n%s", len(ctorThen), ctorThen, classBody)
+	}
+
+	if nodeBin, err := exec.LookPath("node"); err == nil {
+		dir := t.TempDir()
+		for _, file := range []struct {
+			name string
+			data []byte
+		}{
+			{"index.js", art.IndexJS},
+			{"index.mjs", art.IndexMJS},
+		} {
+			path := filepath.Join(dir, file.name)
+			if err := os.WriteFile(path, file.data, 0o666); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(nodeBin, "--check", path)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("node --check %s failed: %v\n%s", file.name, err, out)
+			}
+		}
+	}
+}
+
+func TestWriteNodeJSTargetProtectsExistingPackage(t *testing.T) {
+	s := nodeJSTestSchema(t, "package p\nfunc Answer() int32 { return 42 }\n")
+	art := generateNodeJSBindings(s)
+	built := &nativeBuildOutput{bridge: []byte("package main\n")}
+
+	generated := filepath.Join(t.TempDir(), "generated")
+	if err := writeNodeJSTarget(generated, "source", art, built); err != nil {
+		t.Fatalf("initial generated write failed: %v", err)
+	}
+	if err := writeNodeJSTarget(generated, "source", art, built); err != nil {
+		t.Fatalf("regenerating an owned package failed: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		plant func(string)
+	}{
+		{"unrelated manifest", func(dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"user-package"}`), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"unrelated entrypoint", func(dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "index.js"), []byte("module.exports = {};\n"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "pkg")
+			if err := os.MkdirAll(dir, 0o777); err != nil {
+				t.Fatal(err)
+			}
+			tc.plant(dir)
+			err := writeNodeJSTarget(dir, "source", art, built)
+			if err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+				t.Fatalf("writeNodeJSTarget error = %v, want overwrite refusal", err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "index.mjs")); !os.IsNotExist(statErr) {
+				t.Fatalf("refused write still created index.mjs: %v", statErr)
+			}
+		})
 	}
 }
 
@@ -160,6 +344,10 @@ async function main() {
   await assert.rejects(
     () => v.waitForCancelAsync({ signal: ac.signal }),
     (err) => err instanceof v.GoError && err.message.includes("canceled")
+  );
+  assert.throws(
+    () => v.waitForCancel({ signal: AbortSignal.timeout(1) }),
+    (err) => err instanceof TypeError && err.message.includes("use the async binding")
   );
 
   // 8. Sync & for-await async pull streams + iter.Seq2 error propagation.
