@@ -19,24 +19,26 @@ type cArtifacts struct {
 }
 
 type cGen struct {
-	s           *nativeSchema
-	p           string
-	upperP      string
-	typeNames   map[string]string
-	codecIDs    map[string]int
-	fwdDecls    strings.Builder
-	typeDefs    strings.Builder
-	freeProtos  strings.Builder
-	freeDefs    strings.Builder
-	codecProt   strings.Builder
-	codecDefs   strings.Builder
-	extProtos   strings.Builder
-	apiProtos   strings.Builder
-	apiDefs     strings.Builder
-	emittedDef  map[string]bool
-	emittingDef map[string]bool
-	emittedMap  map[string]bool
-	opNames     map[*bindFunc]string
+	s            *nativeSchema
+	p            string
+	upperP       string
+	typeNames    map[string]string
+	codecIDs     map[string]int
+	fwdDecls     strings.Builder
+	typeDefs     strings.Builder
+	freeProtos   strings.Builder
+	freeDefs     strings.Builder
+	codecProt    strings.Builder
+	codecDefs    strings.Builder
+	extProtos    strings.Builder
+	apiProtos    strings.Builder
+	apiDefs      strings.Builder
+	emittedDef   map[string]bool
+	emittingDef  map[string]bool
+	emittedMap   map[string]bool
+	deferredDefs []*bindType
+	opNames      map[*bindFunc]string
+	unionTags    map[string][]string
 }
 
 var cReservedWords = map[string]bool{
@@ -86,6 +88,29 @@ func uniqueCIdents(names []string) []string {
 	return out
 }
 
+func (cg *cGen) unionEnumNames(t *bindType) []string {
+	if cg.unionTags == nil {
+		cg.unionTags = map[string][]string{}
+	}
+	if names, ok := cg.unionTags[t.Key]; ok {
+		return names
+	}
+	upper := strings.ToUpper(strings.TrimSuffix(cg.cTypeName(t), "_t"))
+	used := map[string]bool{upper + "_NONE": true}
+	names := make([]string, len(t.Union.Variants))
+	for i, v := range t.Union.Variants {
+		base := upper + "_" + strings.ToUpper(sanitizeCIdent(v.Name))
+		name := base
+		for suf := 2; used[name]; suf++ {
+			name = fmt.Sprintf("%s_%d", base, suf)
+		}
+		used[name] = true
+		names[i] = name
+	}
+	cg.unionTags[t.Key] = names
+	return names
+}
+
 func generateCBindings(s *nativeSchema) *cArtifacts {
 	cg := &cGen{
 		s:           s,
@@ -97,6 +122,7 @@ func generateCBindings(s *nativeSchema) *cArtifacts {
 		emittingDef: map[string]bool{},
 		emittedMap:  map[string]bool{},
 		opNames:     cSymbolMap(s),
+		unionTags:   map[string][]string{},
 	}
 
 	// Register named structs, unions, and handles upfront.
@@ -140,6 +166,7 @@ func generateCBindings(s *nativeSchema) *cArtifacts {
 			cg.emitTypeDef(op.Stream.Elem)
 		}
 	}
+	cg.flushDeferredDefs()
 	// Deferred map entry bodies (after value structs/unions are complete).
 	for _, op := range s.AllOps {
 		for _, p := range op.Params {
@@ -345,6 +372,27 @@ func (cg *cGen) cFreeFuncName(t *bindType) string {
 	return strings.TrimSuffix(ct, "_t") + "_free"
 }
 
+func exportCCompanionDefinitions(header, source string) string {
+	seen := map[string]bool{}
+	for _, line := range strings.Split(header, "\n") {
+		decl := strings.TrimSpace(line)
+		if !strings.HasSuffix(decl, ");") || strings.HasPrefix(decl, "static ") || strings.HasPrefix(decl, "typedef ") {
+			continue
+		}
+		if !strings.Contains(decl, "(") {
+			continue
+		}
+		if seen[decl] {
+			continue
+		}
+		seen[decl] = true
+		def := "\n" + strings.TrimSuffix(decl, ";") + " {"
+		repl := "\nLOGOS_C_EXPORT " + strings.TrimSuffix(decl, ";") + " {"
+		source = strings.Replace(source, def, repl, 1)
+	}
+	return source
+}
+
 func (cg *cGen) emitTypeDef(t *bindType) {
 	if t == nil {
 		return
@@ -378,8 +426,9 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		}
 		body.WriteString("\tfree(v->data);\n\tv->data = NULL;\n\tv->len = 0;\n}\n")
 		cg.freeDefs.WriteString(body.String())
-		// Now ensure struct/union Elem gets defined as well.
-		cg.emitTypeDef(t.Elem)
+		if t.Elem.Kind == kindStruct || t.Elem.Kind == kindUnion {
+			cg.queueDeferredDef(t.Elem)
+		}
 
 	case kindArray:
 		cg.emitTypeDef(t.Elem)
@@ -396,9 +445,6 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 
 	case kindMap:
 		cg.emitTypeDef(t.MapKey)
-		if t.Elem.Kind != kindStruct && t.Elem.Kind != kindUnion {
-			cg.emitTypeDef(t.Elem)
-		}
 		cg.emittedDef[t.Key] = true
 		ct := cg.cTypeName(t)
 		stem := strings.TrimSuffix(ct, "_t")
@@ -408,7 +454,7 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		fmt.Fprintf(&cg.typeDefs, "typedef struct {\n\t%s *entries;\n\tsize_t len;\n} %s;\n", entryType, ct)
 		fn := cg.cFreeFuncName(t)
 		fmt.Fprintf(&cg.freeProtos, "void %s(%s *v);\n", fn, ct)
-		cg.emitTypeDef(t.Elem)
+		cg.queueDeferredDef(t.Elem)
 
 	case kindOption:
 		cg.emitTypeDef(t.Elem)
@@ -515,8 +561,9 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		}
 		vNames := uniqueCIdents(rawNames)
 		fmt.Fprintf(&cg.typeDefs, "typedef enum {\n\t%s_NONE = 0,\n", strings.ToUpper(uTag))
-		for i, v := range t.Union.Variants {
-			fmt.Fprintf(&cg.typeDefs, "\t%s_%s = %d,\n", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)), i+1)
+		enumNames := cg.unionEnumNames(t)
+		for i := range t.Union.Variants {
+			fmt.Fprintf(&cg.typeDefs, "\t%s = %d,\n", enumNames[i], i+1)
 		}
 		fmt.Fprintf(&cg.typeDefs, "} %s;\n", tagEnum)
 		fmt.Fprintf(&cg.typeDefs, "struct %s {\n\t%s tag;\n\tunion {\n", uTag, tagEnum)
@@ -535,7 +582,7 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 			var fb strings.Builder
 			fmt.Fprintf(&fb, "\nvoid %s(%s *v) {\n\tif (v == NULL) return;\n\tswitch (v->tag) {\n", fn, ct)
 			for i, v := range t.Union.Variants {
-				enumConst := fmt.Sprintf("%s_%s", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)))
+				enumConst := enumNames[i]
 				fmt.Fprintf(&fb, "\tcase %s:\n", enumConst)
 				if v.Boxed {
 					fb.WriteString("\t\tif (v->as." + vNames[i] + " != NULL) {\n")
@@ -560,6 +607,23 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 	default:
 		cg.emittedDef[t.Key] = true
 		_ = cg.cTypeName(t)
+	}
+}
+
+func (cg *cGen) queueDeferredDef(t *bindType) {
+	if t == nil {
+		return
+	}
+	cg.deferredDefs = append(cg.deferredDefs, t)
+}
+
+func (cg *cGen) flushDeferredDefs() {
+	for len(cg.deferredDefs) > 0 {
+		batch := cg.deferredDefs
+		cg.deferredDefs = nil
+		for _, t := range batch {
+			cg.emitTypeDef(t)
+		}
 	}
 }
 
@@ -767,9 +831,10 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		var enc, dec strings.Builder
 		enc.WriteString("\tswitch (v->tag) {\n")
 		dec.WriteString("\tmemset(out, 0, sizeof(*out));\n\tuint32_t tag = 0;\n\tif (!c_r_u32(r, &tag)) return false;\n\tswitch (tag) {\n")
+		enumNames := cg.unionEnumNames(t)
 		for i, v := range t.Union.Variants {
 			vid := cg.ensureCCodec(v.Type)
-			enumConst := fmt.Sprintf("%s_%s", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)))
+			enumConst := enumNames[i]
 			vn := vNames[i]
 			fmt.Fprintf(&enc, "\tcase %s:\n\t\tif (!c_w_u32(w, %du)) return false;\n", enumConst, i+1)
 			if v.Boxed {
@@ -1212,7 +1277,7 @@ func (cg *cGen) renderHeader() string {
 func (cg *cGen) renderSource(hdrBase string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "/* Code generated by logos bind. DO NOT EDIT. */\n#include %q\n#include <stdlib.h>\n\n", hdrBase)
-	b.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LOGOS_MAYBE_UNUSED __attribute__((unused))\n#else\n#define LOGOS_MAYBE_UNUSED\n#endif\n\n")
+	b.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LOGOS_MAYBE_UNUSED __attribute__((unused))\n#else\n#define LOGOS_MAYBE_UNUSED\n#endif\n#if defined(_WIN32)\n#define LOGOS_C_EXPORT __declspec(dllexport)\n#else\n#define LOGOS_C_EXPORT\n#endif\n\n")
 	b.WriteString("#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
 	fmt.Fprintf(&b, "extern void %s_free(void *ptr);\n", cg.p)
 	fmt.Fprintf(&b, "extern int32_t %s_handle_release(uint64_t id, int32_t expected_type, char **err_ptr, size_t *err_len);\n", cg.p)
@@ -1453,7 +1518,7 @@ void __CPREFIX___cancel_close(__CPREFIX___token_t *token) {
 		b.WriteString(cg.codecDefs.String())
 	}
 	b.WriteString(cg.apiDefs.String())
-	return b.String()
+	return exportCCompanionDefinitions(cg.renderHeader(), b.String())
 }
 
 func (cg *cGen) renderPkgConfig() string {

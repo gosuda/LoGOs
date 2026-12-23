@@ -4,9 +4,9 @@ go help
 logos help
 stdout '^\tbind\s+generate native foreign-language bindings for a package'
 go help bind
-stdout 'Bind generates idiomatic Swift \(iOS\), Kotlin \(Android\), or C11 bindings'
+stdout 'Python, or Node\.js bindings'
 logos help bind
-stdout 'Bind generates idiomatic Swift \(iOS\), Kotlin \(Android\), or C11 bindings'
+stdout 'Python, or Node\.js bindings'
 
 # CLI validation works before invoking any target cross-compiler.
 cd mod

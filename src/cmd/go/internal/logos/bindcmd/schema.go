@@ -118,6 +118,7 @@ type nativeSchema struct {
 	CPrefix              string
 	TypePrefix           string
 	Library              string
+	HasCustomPrefix      bool
 	IsLogos              bool
 	Structs              []*structDef
 	Unions               []*unionDef
@@ -145,6 +146,7 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 	pkgFacts := factsByPath[pkg.Path()]
 	cPrefix := sanitizeCIdent(customPrefix)
 	typePrefix := pascalIdent(customPrefix)
+	library := "logos" + sanitizeCIdent(strings.ToLower(pkg.Name()))
 	if customPrefix == "" {
 		cPrefix = "logos_" + sanitizeCIdent(strings.ToLower(pkg.Name()))
 		typePrefix = pascalIdent(pkg.Name())
@@ -154,7 +156,8 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 		ImportPath:           pkg.Path(),
 		CPrefix:              cPrefix,
 		TypePrefix:           typePrefix,
-		Library:              "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
+		Library:              library,
+		HasCustomPrefix:      customPrefix != "",
 		IsLogos:              pkgFacts != nil && pkgFacts.isLogos,
 		PkgImports:           map[string]string{pkg.Path(): "target"},
 		typeByKey:            map[string]*bindType{},
@@ -248,6 +251,23 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 	s.markRecursiveEdges()
 	s.orderDefinitions()
 	return s, nil
+}
+
+func (s *nativeSchema) cppLibrary() string {
+	return s.prefixedLibrary()
+}
+
+func (s *nativeSchema) rustLibrary() string {
+	return s.prefixedLibrary()
+}
+
+func (s *nativeSchema) prefixedLibrary() string {
+	if !s.HasCustomPrefix {
+		return s.Library
+	}
+	// sanitizeCIdent cannot produce "-", so this custom form cannot collide
+	// with the default package-derived library namespace.
+	return s.CPrefix + "-" + s.Library
 }
 
 func (s *nativeSchema) assignOp(bf *bindFunc) {
