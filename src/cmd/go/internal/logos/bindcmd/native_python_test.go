@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"testing"
@@ -59,6 +60,124 @@ func Import(in GoError) Contact { return Email(in.From) }
 	}
 }
 
+func pythonTestSchema(t *testing.T, src string) *nativeSchema {
+	t.Helper()
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestPythonCodegenAllocatesPublicAndLocalNames(t *testing.T) {
+	const src = `package p
+
+type FooBar struct { A int32 }
+type Foo_Bar struct { B int32 }
+
+func UseFooBar(x FooBar) int32 { return x.A }
+func UseFoo_Bar(x Foo_Bar) int32 { return x.B }
+func Load() int32 { return 1 }
+func LoadAsync() int32 { return 2 }
+func Asyncio() int32 { return 3 }
+func Ctypes() int32 { return 4 }
+func Int() int32 { return 5 }
+func Collision(emsg int32, fastOut int32, st int32) int32 { return emsg + fastOut + st }
+`
+	s := pythonTestSchema(t, src)
+	initPy := string(generatePythonBindings(s).InitPy)
+
+	for _, want := range []string{
+		"class FooBar:",
+		"class FooBar_2:",
+		"def use_foo_bar(x: FooBar) -> int:",
+		"def use_foo_bar_2(x: FooBar_2) -> int:",
+		"def collision(emsg_fn: int, fast_out_fn: int, st_fn: int) -> int:",
+		"int(emsg_fn)",
+		"int(fast_out_fn)",
+		"int(st_fn)",
+	} {
+		if !strings.Contains(initPy, want) {
+			t.Errorf("Python __init__.py missing %q:\n%s", want, initPy)
+		}
+	}
+	for _, forbidden := range []string{
+		"\ndef asyncio(", "\ndef ctypes(", "\ndef int(",
+		"\nasync def asyncio(", "\nasync def ctypes(", "\nasync def int(",
+	} {
+		if strings.Contains(initPy, forbidden) {
+			t.Errorf("Python __init__.py shadows a runtime dependency with %q:\n%s", forbidden, initPy)
+		}
+	}
+
+	defRE := regexp.MustCompile(`(?m)^(?:async )?def (load[A-Za-z0-9_]*)\(`)
+	var loadDefs []string
+	seen := map[string]bool{}
+	for _, m := range defRE.FindAllStringSubmatch(initPy, -1) {
+		if seen[m[1]] {
+			t.Errorf("duplicate generated Python definition %q:\n%s", m[1], initPy)
+		}
+		seen[m[1]] = true
+		loadDefs = append(loadDefs, m[1])
+	}
+	if len(loadDefs) != 4 {
+		t.Errorf("Load/LoadAsync generated %d definitions %v, want 4:\n%s", len(loadDefs), loadDefs, initPy)
+	}
+}
+
+func TestPythonWheelUsesBundledPlatformTag(t *testing.T) {
+	const src = `package p
+func Answer() int32 { return 42 }
+`
+	s := pythonTestSchema(t, src)
+	art := generatePythonBindingsForTarget(s, "linux", "amd64")
+	if len(art.SetupPy) == 0 || !strings.Contains(string(art.SetupPy), "linux_x86_64") {
+		t.Fatalf("shared Python artifacts lack linux_x86_64 setup hook: %q", art.SetupPy)
+	}
+	if len(generatePythonBindings(s).SetupPy) != 0 {
+		t.Fatal("source-only Python artifacts must stay platform independent")
+	}
+
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	check := exec.Command(pyBin, "-c", "import setuptools, wheel")
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Skipf("setuptools/wheel unavailable: %v\n%s", err, out)
+	}
+
+	root := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("pyproject.toml", art.PyProjectToml)
+	write("setup.py", art.SetupPy)
+	write(filepath.Join(art.PkgDir, "__init__.py"), art.InitPy)
+	write(filepath.Join(art.PkgDir, "_ffi.py"), art.FfiPy)
+	write(filepath.Join(art.PkgDir, "py.typed"), art.PyTyped)
+
+	cmd := exec.Command(pyBin, "setup.py", "bdist_wheel", "-d", "dist")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building generated wheel failed: %v\n%s", err, out)
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "dist", "*-none-linux_x86_64.whl"))
+	if err != nil || len(matches) != 1 {
+		universal, _ := filepath.Glob(filepath.Join(root, "dist", "*-any.whl"))
+		t.Fatalf("platform wheel matches=%v universal=%v err=%v", matches, universal, err)
+	}
+}
+
 func TestEndToEndBindPython(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping live Python binding test in -short mode")
@@ -79,6 +198,9 @@ func TestEndToEndBindPython(t *testing.T) {
 
 	outDir := filepath.Join(t.TempDir(), "pybind")
 	runBindSubprocess(t, modDir, logos, "bind", "-target", "python", "-o", outDir, ".")
+	if _, err := os.Stat(filepath.Join(outDir, "setup.py")); err != nil {
+		t.Fatalf("shared Python binding output lacks platform-tag setup hook: %v", err)
+	}
 
 	const pyScript = `import asyncio
 import math

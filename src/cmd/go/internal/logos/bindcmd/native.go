@@ -312,6 +312,9 @@ func writeRustTarget(output, format string, schema *nativeSchema, built *nativeB
 
 func writePythonTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
 	art := generatePythonBindings(schema)
+	if format == "shared" {
+		art = generatePythonBindingsForTarget(schema, built.goos, built.goarch)
+	}
 	pkgOut := filepath.Join(output, art.PkgDir)
 	err := errors.Join(
 		writeFile(filepath.Join(output, "pyproject.toml"), art.PyProjectToml),
@@ -319,6 +322,9 @@ func writePythonTarget(output, format string, schema *nativeSchema, built *nativ
 		writeFile(filepath.Join(pkgOut, "_ffi.py"), art.FfiPy),
 		writeFile(filepath.Join(pkgOut, "py.typed"), art.PyTyped),
 	)
+	if err == nil && len(art.SetupPy) != 0 {
+		err = writeFile(filepath.Join(output, "setup.py"), art.SetupPy)
+	}
 	if err != nil {
 		return err
 	}
