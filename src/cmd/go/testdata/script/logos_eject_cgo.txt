@@ -3,6 +3,7 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
 env CGO_ENABLED=1
+env GODEBUG=cgocheck=1
 env GOEXPERIMENT=nologosfastcgo
 
 cd m
@@ -24,6 +25,15 @@ stdout '^pair: 42 true$'
 stdout '^paired: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 stdout '^tuple: 42 true$'
 stdout '^field: 42 true$'
+stdout '^backing: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-count: 1$'
+stdout '^backing-array: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-array-count: 1$'
+stdout '^backing-generic: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-generic-count: 1$'
+stdout '^backing-generic-array: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-generic-array-count: 1$'
+stdout '^multiline: 42 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -127,6 +137,16 @@ func main() {
 	fmt.Println("tuple:", tuple, tupleOK)
 	field, fieldOK := FieldPair()
 	fmt.Println("field:", field, fieldOK)
+	fmt.Println("backing:", caught(BackingPair))
+	fmt.Println("backing-count:", backingCalls)
+	fmt.Println("backing-array:", caught(BackingArrayPair))
+	fmt.Println("backing-array-count:", backingCalls)
+	fmt.Println("backing-generic:", caught(BackingGenericPair))
+	fmt.Println("backing-generic-count:", backingCalls)
+	fmt.Println("backing-generic-array:", caught(BackingGenericArrayPair))
+	fmt.Println("backing-generic-array-count:", backingCalls)
+	multiline, multilineOK := MultilinePair()
+	fmt.Println("multiline:", multiline, multilineOK)
 }
 
 -- m/cbridge.lgo --
@@ -227,6 +247,87 @@ func FieldPair() (int, bool) {
 		return 0, false
 	}
 	if out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+var backingCalls int
+
+func backingIndex() int {
+	backingCalls++
+	return 0
+}
+
+func BackingPair() {
+	value := 1
+	slots := make([]unsafe.Pointer, 2)
+	slots[1] = unsafe.Pointer(&value)
+	slicePtr := &slots
+	backingCalls = 0
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(*slicePtr)[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingArrayPair() {
+	value := 1
+	var slots [2]unsafe.Pointer
+	slots[1] = unsafe.Pointer(&value)
+	arrayPtr := &slots
+	backingCalls = 0
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(*arrayPtr)[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingGenericPair() {
+	value := 1
+	slots := make([]unsafe.Pointer, 2)
+	slots[1] = unsafe.Pointer(&value)
+	backingCalls = 0
+	backingGeneric(slots)
+}
+
+func backingGeneric[S ~[]unsafe.Pointer](slots S) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingGenericArrayPair() {
+	value := 1
+	var slots [2]unsafe.Pointer
+	slots[1] = unsafe.Pointer(&value)
+	backingCalls = 0
+	backingGenericArray(slots)
+}
+
+func backingGenericArray[A ~[2]unsafe.Pointer](slots A) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func MultilinePair() (int, bool) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&struct {
+		value C.int
+	}{value: 3}))
+	if err != nil || out == nil {
 		return 0, false
 	}
 	return int(out.value), true

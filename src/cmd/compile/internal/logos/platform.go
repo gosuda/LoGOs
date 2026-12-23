@@ -314,6 +314,94 @@ func (fl *fileLower) platformCgoAddrArg(e syntax.Expr) (*syntax.Operation, types
 	return op, ptr, true
 }
 
+// platformCgoAddrPlan describes an address passed to C. Indexed addresses
+// are split into backing and index operands so the adapter can rebuild the
+// index expression where cgo can recognize its backing slice or array while
+// the original operands still evaluate once in the caller.
+type platformCgoAddrPlan struct {
+	op           *syntax.Operation
+	ptrType      types2.Type
+	index        *syntax.IndexExpr
+	basePassType types2.Type
+	indexType    types2.Type
+	basePtr      bool
+	explicitBase syntax.Expr
+	arrayValue   bool
+}
+
+func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bool) {
+	op, ptrType, ok := fl.platformCgoAddrArg(e)
+	if !ok {
+		return platformCgoAddrPlan{}, false
+	}
+	plan := platformCgoAddrPlan{op: op, ptrType: ptrType}
+	index, ok := syntax.Unparen(op.X).(*syntax.IndexExpr)
+	if !ok {
+		return plan, true
+	}
+	baseType := fl.pkg.info.TypeOf(index.X)
+	indexType := fl.pkg.info.TypeOf(index.Index)
+	if baseType == nil || indexType == nil {
+		return plan, true
+	}
+	indexType = types2.Default(indexType)
+	if star, ok := syntax.Unparen(index.X).(*syntax.Operation); ok && star.Op == syntax.Mul && star.Y == nil {
+		if ptrType := fl.pkg.info.TypeOf(star.X); ptrType != nil {
+			if ptr, ok := types2.CoreType(ptrType).(*types2.Pointer); ok {
+				switch types2.CoreType(ptr.Elem()).(type) {
+				case *types2.Array, *types2.Slice:
+					plan.index = index
+					plan.basePassType = ptrType
+					plan.indexType = indexType
+					plan.basePtr = true
+					plan.explicitBase = star.X
+					return plan, true
+				}
+			}
+		}
+	}
+	switch t := types2.CoreType(baseType).(type) {
+	case *types2.Slice:
+		plan.basePassType = baseType
+	case *types2.Array:
+		plan.basePassType = types2.NewPointer(baseType)
+		plan.basePtr = true
+		plan.arrayValue = true
+	case *types2.Pointer:
+		if _, ok := types2.CoreType(t.Elem()).(*types2.Array); !ok {
+			return plan, true
+		}
+		plan.basePassType = baseType
+		plan.basePtr = true
+	default:
+		return plan, true
+	}
+	plan.index = index
+	plan.indexType = indexType
+	return plan, true
+}
+
+func platformCgoInnerIndexedAddr(e syntax.Expr, addr *syntax.Operation, baseName, indexName string, basePtr bool, pos syntax.Pos) syntax.Expr {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return at(&syntax.ParenExpr{X: platformCgoInnerIndexedAddr(x.X, addr, baseName, indexName, basePtr, pos)}, x.Pos())
+	case *syntax.CallExpr:
+		if len(x.ArgList) == 1 && !x.HasDots {
+			return at(&syntax.CallExpr{Fun: x.Fun, ArgList: []syntax.Expr{platformCgoInnerIndexedAddr(x.ArgList[0], addr, baseName, indexName, basePtr, pos)}, HasDots: x.HasDots}, x.Pos())
+		}
+	case *syntax.Operation:
+		if x == addr {
+			var base syntax.Expr = nameOf(pos, baseName)
+			if basePtr {
+				base = at(&syntax.ParenExpr{X: at(&syntax.Operation{Op: syntax.Mul, X: base}, pos)}, pos)
+			}
+			index := at(&syntax.IndexExpr{X: base, Index: nameOf(pos, indexName)}, pos)
+			return at(&syntax.Operation{Op: syntax.And, X: index}, pos)
+		}
+	}
+	return nameOf(pos, baseName)
+}
+
 func platformCgoInnerAddr(e syntax.Expr, addr *syntax.Operation, name string, pos syntax.Pos) syntax.Expr {
 	switch x := e.(type) {
 	case *syntax.ParenExpr:
@@ -337,37 +425,70 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 	}
 	pos := call.Pos()
 	actual := slices.Clone(params)
-	argAddr := make([]*syntax.Operation, len(cinner.ArgList))
 	tupleFed := len(cinner.ArgList) == 1 && len(actual) > 1
 	if !tupleFed && len(actual) != len(cinner.ArgList) {
 		return call
 	}
-	if !tupleFed {
-		for i := range cinner.ArgList {
-			if op, ptrType, ok := fl.platformCgoAddrArg(cinner.ArgList[i]); ok {
-				actual[i] = fl.sourceTypeString(ptrType, fl.typeQualifier())
-				argAddr[i] = op
-			}
-		}
+	type pairArg struct {
+		plan      platformCgoAddrPlan
+		hasAddr   bool
+		valueName string
+		baseName  string
+		indexName string
 	}
-	args := make([]syntax.Expr, len(actual))
+	plans := make([]pairArg, len(cinner.ArgList))
 	names := make([]string, len(actual))
 	sig := at(&syntax.FuncType{}, pos)
-	for i := range args {
-		names[i] = fmt.Sprintf("%s_a%d", site, i)
-		args[i] = nameOf(pos, names[i])
-		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, names[i]), Type: mustTypeExprAt(actual[i], pos)}, pos))
+	addParam := func(name, typ string) {
+		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, name), Type: mustTypeExprAt(typ, pos)}, pos))
+	}
+	if tupleFed {
+		for i := range actual {
+			names[i] = fmt.Sprintf("%s_a%d", site, i)
+			addParam(names[i], actual[i])
+		}
+	} else {
+		for i := range cinner.ArgList {
+			plan, ok := fl.platformCgoAddrPlan(cinner.ArgList[i])
+			if ok {
+				plans[i].plan = plan
+				plans[i].hasAddr = true
+			}
+			if ok && plan.index != nil {
+				plans[i].baseName = fmt.Sprintf("%s_b%d", site, i)
+				plans[i].indexName = fmt.Sprintf("%s_i%d", site, i)
+				addParam(plans[i].baseName, fl.sourceTypeString(plan.basePassType, fl.typeQualifier()))
+				addParam(plans[i].indexName, fl.sourceTypeString(plan.indexType, fl.typeQualifier()))
+				continue
+			}
+			typ := actual[i]
+			if ok {
+				typ = fl.sourceTypeString(plan.ptrType, fl.typeQualifier())
+			}
+			plans[i].valueName = fmt.Sprintf("%s_a%d", site, i)
+			addParam(plans[i].valueName, typ)
+		}
 	}
 	sig.ResultList = []*syntax.Field{
 		at(&syntax.Field{Type: mustTypeExprAt(result, pos)}, pos),
 		at(&syntax.Field{Type: nameOf(pos, errorType)}, pos),
 	}
-	innerArgs := make([]syntax.Expr, len(actual))
-	for i := range innerArgs {
-		if !tupleFed && i < len(argAddr) && argAddr[i] != nil {
-			innerArgs[i] = platformCgoInnerAddr(cinner.ArgList[i], argAddr[i], names[i], pos)
-		} else {
-			innerArgs[i] = args[i]
+	var innerArgs []syntax.Expr
+	if tupleFed {
+		innerArgs = make([]syntax.Expr, len(actual))
+		for i := range innerArgs {
+			innerArgs[i] = nameOf(pos, names[i])
+		}
+	} else {
+		innerArgs = make([]syntax.Expr, len(cinner.ArgList))
+		for i := range innerArgs {
+			if plans[i].hasAddr && plans[i].plan.index != nil {
+				innerArgs[i] = platformCgoInnerIndexedAddr(cinner.ArgList[i], plans[i].plan.op, plans[i].baseName, plans[i].indexName, plans[i].plan.basePtr, pos)
+			} else if plans[i].hasAddr {
+				innerArgs[i] = platformCgoInnerAddr(cinner.ArgList[i], plans[i].plan.op, plans[i].valueName, pos)
+			} else {
+				innerArgs[i] = nameOf(pos, plans[i].valueName)
+			}
 		}
 	}
 	inner := at(&syntax.CallExpr{Fun: cinner.Fun, ArgList: innerArgs, HasDots: cinner.HasDots}, pos)
@@ -377,14 +498,25 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 		returnOf(pos, values),
 	})
 	lit := at(&syntax.FuncLit{Type: sig, Body: body}, pos)
-	outerArgs := cinner.ArgList
-	if !tupleFed {
-		outerArgs = make([]syntax.Expr, len(cinner.ArgList))
-		for i := range outerArgs {
-			if i < len(argAddr) && argAddr[i] != nil {
-				outerArgs[i] = argAddr[i]
+	var outerArgs []syntax.Expr
+	if tupleFed {
+		outerArgs = cinner.ArgList
+	} else {
+		for i := range cinner.ArgList {
+			if plans[i].hasAddr && plans[i].plan.index != nil {
+				plan := plans[i].plan
+				base := plan.index.X
+				switch {
+				case plan.explicitBase != nil:
+					base = plan.explicitBase
+				case plan.arrayValue:
+					base = at(&syntax.Operation{Op: syntax.And, X: base}, pos)
+				}
+				outerArgs = append(outerArgs, base, plan.index.Index)
+			} else if plans[i].hasAddr {
+				outerArgs = append(outerArgs, plans[i].plan.op)
 			} else {
-				outerArgs[i] = cinner.ArgList[i]
+				outerArgs = append(outerArgs, cinner.ArgList[i])
 			}
 		}
 	}
@@ -407,60 +539,133 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 	if !tupleFed && len(actual) != len(call.ArgList) {
 		base.Fatalf("logos: cannot spell parameters of the C call at %s", call.Pos().String())
 	}
-	argAddr := make([]bool, len(call.ArgList))
-	opStart := make([]int, len(call.ArgList))
-	opEnd := make([]int, len(call.ArgList))
-	if !tupleFed {
+	type textArg struct {
+		plan       platformCgoAddrPlan
+		hasAddr    bool
+		opStart    int
+		opEnd      int
+		valueName  string
+		baseName   string
+		indexName  string
+		outerBase  otext
+		outerIndex otext
+	}
+	args := make([]textArg, len(call.ArgList))
+	var paramParts []otext
+	names := make([]string, len(actual))
+	addParam := func(name, typ string) {
+		if len(paramParts) != 0 {
+			paramParts = append(paramParts, gen(", "))
+		}
+		paramParts = append(paramParts, gen(name+" "+typ))
+	}
+	if tupleFed {
+		for i := range actual {
+			names[i] = fmt.Sprintf("%s_a%d", site, i)
+			addParam(names[i], actual[i])
+		}
+	} else {
 		for i := range call.ArgList {
-			op, ptrType, ok := fl.platformCgoAddrArg(call.ArgList[i])
+			plan, ok := fl.platformCgoAddrPlan(call.ArgList[i])
 			if !ok {
+				args[i].valueName = fmt.Sprintf("%s_a%d", site, i)
+				addParam(args[i].valueName, actual[i])
 				continue
 			}
-			start := fl.off(op.Pos())
+			start := fl.off(plan.op.Pos())
 			end := fl.unaryOperandEnd(start)
 			if start < argSpans[i].start || end > argSpans[i].end {
+				args[i].valueName = fmt.Sprintf("%s_a%d", site, i)
+				addParam(args[i].valueName, actual[i])
 				continue
 			}
-			actual[i] = fl.sourceTypeString(ptrType, fl.typeQualifier())
-			argAddr[i], opStart[i], opEnd[i] = true, start, end
+			args[i].plan = plan
+			args[i].hasAddr = true
+			args[i].opStart = start
+			args[i].opEnd = end
+			if plan.index != nil {
+				args[i].baseName = fmt.Sprintf("%s_b%d", site, i)
+				args[i].indexName = fmt.Sprintf("%s_i%d", site, i)
+				addParam(args[i].baseName, fl.sourceTypeString(plan.basePassType, fl.typeQualifier()))
+				addParam(args[i].indexName, fl.sourceTypeString(plan.indexType, fl.typeQualifier()))
+				baseStart := fl.exprStart(plan.index.X)
+				baseEnd := fl.off(plan.index.Pos())
+				baseText := fl.lazyText(span{start: baseStart, end: baseEnd}).trim()
+				if plan.explicitBase != nil {
+					start := fl.exprStart(plan.explicitBase)
+					baseText = fl.lazyText(span{start: start, end: fl.unaryOperandEnd(start)}).trim()
+				} else if plan.arrayValue {
+					baseText = cat(gen("&("), baseText, gen(")"))
+				}
+				args[i].outerBase = baseText
+				indexStart := fl.exprStart(plan.index.Index)
+				args[i].outerIndex = fl.lazyText(span{start: indexStart, end: end - 1}).trim()
+				continue
+			}
+			args[i].valueName = fmt.Sprintf("%s_a%d", site, i)
+			addParam(args[i].valueName, fl.sourceTypeString(plan.ptrType, fl.typeQualifier()))
 		}
 	}
 	callee := fl.lazyText(fl.tokenSpan(innerArea.start, lparen)).trim()
 	parts := []otext{gen("func(")}
-	names := make([]string, len(actual))
-	for i := range names {
-		names[i] = fmt.Sprintf("%s_a%d", site, i)
-		if i > 0 {
-			parts = append(parts, gen(", "))
-		}
-		parts = append(parts, gen(names[i]+" "+actual[i]))
-	}
+	parts = append(parts, paramParts...)
 	parts = append(parts, gen(") ("+result+", "+errorType+") { v0, v1 := "), callee, gen("("))
-	for i := range names {
-		if i > 0 {
-			parts = append(parts, gen(", "))
-		}
-		if !tupleFed && i < len(argAddr) && argAddr[i] {
-			prefix := fl.lazyText(span{start: argSpans[i].start, end: opStart[i]}).trim()
-			suffix := fl.lazyText(span{start: opEnd[i], end: argSpans[i].end}).trim()
-			parts = append(parts, cat(prefix, gen("&(*"+names[i]+")"), suffix))
-		} else {
+	if tupleFed {
+		for i := range names {
+			if i > 0 {
+				parts = append(parts, gen(", "))
+			}
 			parts = append(parts, gen(names[i]))
 		}
+	} else {
+		for i := range call.ArgList {
+			if i > 0 {
+				parts = append(parts, gen(", "))
+			}
+			if args[i].hasAddr && args[i].plan.index != nil {
+				prefix := fl.lazyText(span{start: argSpans[i].start, end: args[i].opStart}).trim()
+				suffix := fl.lazyText(span{start: args[i].opEnd, end: argSpans[i].end}).trim()
+				var indexed otext
+				if args[i].plan.basePtr {
+					indexed = gen("&(*" + args[i].baseName + ")[" + args[i].indexName + "]")
+				} else {
+					indexed = gen("&" + args[i].baseName + "[" + args[i].indexName + "]")
+				}
+				parts = append(parts, cat(prefix, indexed, suffix))
+			} else if args[i].hasAddr {
+				prefix := fl.lazyText(span{start: argSpans[i].start, end: args[i].opStart}).trim()
+				suffix := fl.lazyText(span{start: args[i].opEnd, end: argSpans[i].end}).trim()
+				parts = append(parts, cat(prefix, gen("&(*"+args[i].valueName+")"), suffix))
+			} else {
+				parts = append(parts, gen(args[i].valueName))
+			}
+		}
 	}
-	if call.HasDots && len(names) != 0 {
+	if call.HasDots && len(paramParts) != 0 {
 		parts = append(parts, gen("..."))
 	}
 	parts = append(parts, gen("); return v0, v1 }("))
-	for i, part := range argSpans {
+	var outer []otext
+	if tupleFed {
+		for _, part := range argSpans {
+			outer = append(outer, fl.lazyText(part).trim())
+		}
+	} else {
+		for i, part := range argSpans {
+			if args[i].hasAddr && args[i].plan.index != nil {
+				outer = append(outer, args[i].outerBase, args[i].outerIndex)
+			} else if args[i].hasAddr {
+				outer = append(outer, fl.lazyText(span{start: args[i].opStart, end: args[i].opEnd}).trim())
+			} else {
+				outer = append(outer, fl.lazyText(part).trim())
+			}
+		}
+	}
+	for i, arg := range outer {
 		if i > 0 {
 			parts = append(parts, gen(", "))
 		}
-		if !tupleFed && i < len(argAddr) && argAddr[i] {
-			parts = append(parts, fl.lazyText(span{start: opStart[i], end: opEnd[i]}).trim())
-		} else {
-			parts = append(parts, fl.lazyText(part).trim())
-		}
+		parts = append(parts, arg)
 	}
 	parts = append(parts, gen(")"))
 	return cat(parts...)
