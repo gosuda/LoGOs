@@ -319,14 +319,15 @@ func (fl *fileLower) platformCgoAddrArg(e syntax.Expr) (*syntax.Operation, types
 // index expression where cgo can recognize its backing slice or array while
 // the original operands still evaluate once in the caller.
 type platformCgoAddrPlan struct {
-	op           *syntax.Operation
-	ptrType      types2.Type
-	index        *syntax.IndexExpr
-	basePassType types2.Type
-	indexType    types2.Type
-	basePtr      bool
-	explicitBase syntax.Expr
-	arrayValue   bool
+	op            *syntax.Operation
+	ptrType       types2.Type
+	index         *syntax.IndexExpr
+	basePassType  types2.Type
+	indexType     types2.Type
+	basePtr       bool
+	explicitBase  syntax.Expr
+	explicitDeref bool
+	arrayValue    bool
 }
 
 func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bool) {
@@ -335,6 +336,9 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 		return platformCgoAddrPlan{}, false
 	}
 	plan := platformCgoAddrPlan{op: op, ptrType: ptrType}
+	if fl.pkg.info.LogosAddrFresh[op] {
+		return plan, true
+	}
 	index, ok := syntax.Unparen(op.X).(*syntax.IndexExpr)
 	if !ok {
 		return plan, true
@@ -349,7 +353,14 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 		if ptrType := fl.pkg.info.TypeOf(star.X); ptrType != nil {
 			if ptr, ok := types2.CoreType(ptrType).(*types2.Pointer); ok {
 				switch types2.CoreType(ptr.Elem()).(type) {
-				case *types2.Array, *types2.Slice:
+				case *types2.Slice:
+					plan.index = index
+					plan.basePassType = ptr.Elem()
+					plan.indexType = indexType
+					plan.explicitBase = star.X
+					plan.explicitDeref = true
+					return plan, true
+				case *types2.Array:
 					plan.index = index
 					plan.basePassType = ptrType
 					plan.indexType = indexType
@@ -509,6 +520,9 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 				switch {
 				case plan.explicitBase != nil:
 					base = plan.explicitBase
+					if plan.explicitDeref {
+						base = at(&syntax.Operation{Op: syntax.Mul, X: base}, pos)
+					}
 				case plan.arrayValue:
 					base = at(&syntax.Operation{Op: syntax.And, X: base}, pos)
 				}
@@ -594,12 +608,15 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 				if plan.explicitBase != nil {
 					start := fl.exprStart(plan.explicitBase)
 					baseText = fl.lazyText(span{start: start, end: fl.unaryOperandEnd(start)}).trim()
+					if plan.explicitDeref {
+						baseText = cat(gen("*("), baseText, gen(")"))
+					}
 				} else if plan.arrayValue {
 					baseText = cat(gen("&("), baseText, gen(")"))
 				}
 				args[i].outerBase = baseText
 				indexStart := fl.exprStart(plan.index.Index)
-				args[i].outerIndex = fl.lazyText(span{start: indexStart, end: end - 1}).trim()
+				args[i].outerIndex = fl.lazyText(span{start: indexStart, end: fl.exprEndOf(plan.index.Index)}).trim()
 				continue
 			}
 			args[i].valueName = fmt.Sprintf("%s_a%d", site, i)

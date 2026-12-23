@@ -34,6 +34,9 @@ stdout '^backing-generic-count: 1$'
 stdout '^backing-generic-array: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
 stdout '^backing-generic-array-count: 1$'
 stdout '^multiline: 42 true$'
+stdout '^paren-index: 42 true$'
+stdout '^fresh-array: 42 true$'
+stdout '^replace-index: 11 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -147,6 +150,12 @@ func main() {
 	fmt.Println("backing-generic-array-count:", backingCalls)
 	multiline, multilineOK := MultilinePair()
 	fmt.Println("multiline:", multiline, multilineOK)
+	parenIndex, parenIndexOK := ParenIndexPair()
+	fmt.Println("paren-index:", parenIndex, parenIndexOK)
+	freshArray, freshArrayOK := FreshArrayPair()
+	fmt.Println("fresh-array:", freshArray, freshArrayOK)
+	replaceIndex, replaceIndexOK := ReplaceIndexPair()
+	fmt.Println("replace-index:", replaceIndex, replaceIndexOK)
 }
 
 -- m/cbridge.lgo --
@@ -165,6 +174,7 @@ static int failure(void) { errno = EINVAL; return -1; }
 static int pick(int a, int b) { errno = 0; return a + b; }
 struct packet { char bytes[16]; };
 static struct item *read_header(void *p) { errno = 0; return p != 0 ? &present : 0; }
+static int read_item(void *p, int x) { errno = 0; return *(int *)p + x; }
 
 extern int callback(int);
 //logos:cgo_fastcall invoke
@@ -331,6 +341,45 @@ func MultilinePair() (int, bool) {
 		return 0, false
 	}
 	return int(out.value), true
+}
+
+func ParenIndexPair() (int, bool) {
+	slots := make([]C.int, 1)
+	slots[0] = 3
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(slots[0])))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func makeArray() [1]C.int { return [1]C.int{3} }
+
+func FreshArrayPair() (int, bool) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&makeArray()[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func ReplaceIndexPair() (int, bool) {
+	first := []C.int{11}
+	p := &first
+	replace := func() C.int {
+		*p = []C.int{22}
+		return 0
+	}
+	var err error
+	value, err := C.read_item(unsafe.Pointer(&(*p)[0]), replace())
+	if err != nil {
+		return 0, false
+	}
+	return int(value), true
 }
 
 func Nilable() bool {
