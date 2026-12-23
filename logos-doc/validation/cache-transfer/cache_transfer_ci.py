@@ -369,7 +369,7 @@ def summarize(pairs: list[Record]) -> str:
     run_ids = [pair["run_ids"] for pair in pairs]
     if len({run for ids in run_ids if isinstance(ids, list) for run in ids}) != 2 * len(pairs):
         return UNKNOWN
-    for key in ("verdict", "revision", "runner_class", "suite", "go_version", "tool_version",
+    for key in ("verdict", "revision", "runner_class", "producer_runner_class", "suite", "go_version", "tool_version",
                 "probe_evidence", "suite_evidence", "fanout"):
         if any(pair[key] != pairs[0][key] for pair in pairs):
             return UNKNOWN

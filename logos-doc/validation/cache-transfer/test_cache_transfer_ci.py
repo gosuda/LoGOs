@@ -284,6 +284,7 @@ class EvidenceTest(unittest.TestCase):
         second = break_even(self.producer, self.consumer, self.metrics)
         self.assertEqual(summarize([first, second]), "drop_cache_transfer")
         self.assertEqual(summarize([first, dict(second, revision="f" * 40)]), "insufficient_evidence")
+        self.assertEqual(summarize([first, dict(second, producer_runner_class="depot-ubuntu-24.04-2")]), "insufficient_evidence")
 
 
 if __name__ == "__main__":
