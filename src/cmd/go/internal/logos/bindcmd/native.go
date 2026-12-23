@@ -394,7 +394,7 @@ func checkGeneratedWritable(name string, data []byte) error {
 		}
 		return err
 	}
-	if bytes.Equal(existing, data) || isGeneratedText(existing) || bytes.Contains(existing, []byte("\"_logosBindGenerated\"")) {
+	if bytes.Equal(existing, data) || isGeneratedText(existing) || (filepath.Base(name) == "package.json" && bytes.Contains(existing, []byte("\"_logosBindGenerated\""))) {
 		return nil
 	}
 	return fmt.Errorf("%s already exists and is not owned by logos bind", name)
