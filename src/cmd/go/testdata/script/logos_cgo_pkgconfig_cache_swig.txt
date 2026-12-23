@@ -1,0 +1,87 @@
+[!cgo] skip 'requires cgo'
+[!compiler:gc] skip 'checks gc compiler invocations'
+[GOOS:windows] skip 'resolver uses /bin/sh'
+[!exec:sh] skip 'resolver uses /bin/sh'
+[!exec:swig] skip 'requires swig'
+
+chmod 0755 resolver
+env PKG_CONFIG=$PWD/resolver
+env DATA=$PWD
+
+# The package's C interface is SWIG only; the cgo file just carries the
+# pkg-config directive. SWIG finds its interface through the resolved path.
+cp one version
+go build -o app .
+exec ./app
+stdout '^1$'
+cmp calls pair
+rm calls
+
+go build -x ./swigged
+! stderr 'swig .*-intgosize'
+cmp calls pair
+rm calls
+
+cp two version
+go build -x -o app .
+stderr 'swig .*-intgosize .*-I.*v2.* swigged\.swig'
+exec ./app
+stdout '^2$'
+cmp calls pair
+rm calls
+
+# A warm cache must not hide a resolver error.
+rm version
+! go build ./swigged
+stderr 'answer metadata unavailable'
+
+-- go.mod --
+module example.org/cache
+
+go 1.24
+-- main.go --
+package main
+
+import (
+	"example.org/cache/swigged"
+	"fmt"
+)
+
+func main() { fmt.Println(swigged.Answer_value()) }
+-- swigged/swigged.go --
+package swigged
+
+// #cgo pkg-config: answer
+import "C"
+-- swigged/swigged.swig --
+%module swigged
+%include "answer.i"
+-- v1/answer.i --
+%inline %{
+static int answer_value(void) { return 1; }
+%}
+-- v2/answer.i --
+%inline %{
+static int answer_value(void) { return 2; }
+%}
+-- resolver --
+#!/bin/sh
+set -eu
+cd "$DATA"
+printf '%s\n' "$*" >> calls
+if [ ! -f version ]; then
+	echo 'answer metadata unavailable' >&2
+	exit 1
+fi
+case "$1" in
+--cflags) printf -- '-I%s/%s\n' "$DATA" "$(cat version)" ;;
+--libs) ;;
+*) exit 1 ;;
+esac
+-- pair --
+--cflags -- answer
+--libs -- answer
+-- one --
+v1
+-- two --
+v2
