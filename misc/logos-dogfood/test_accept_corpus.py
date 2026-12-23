@@ -5,14 +5,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import tempfile
+import unittest
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from accept_corpus import CELLS, LOAD_MESSAGE, LOAD_PATH, accept, objects
 from hypothesis import given
 from hypothesis import strategies as st
-from run import Assessment, Case, Run, decode, file_hash, obj, strings
+from run import (
+    Assessment,
+    Case,
+    Run,
+    decode,
+    file_hash,
+    obj,
+    strings,
+    toolchain_identity,
+)
+from test_run import installed_driver
 
 
 def manifest_cases() -> tuple[Case, ...]:
@@ -43,11 +57,30 @@ def run_record(root: Path, label: str, stdout: str, stderr: str, code: int) -> R
     )
 
 
-def complete_report(root: Path) -> dict[str, object]:
+def complete_report(root: Path, candidate: Path | None = None) -> dict[str, object]:
     rows: list[dict[str, object]] = []
     counts: dict[str, int] = {}
-    tools = {
-        name: f"/tools/{name}/bin/tool" for name in ("oracle", "go", "logos", "gglint")
+    drivers = {
+        "oracle": installed_driver(root / "stock"),
+        "go": candidate or installed_driver(root / "fork"),
+        "logos": installed_driver(root / "fork", "logos"),
+        "gglint": installed_driver(root / "lint", "gglint"),
+    }
+    tools = {name: str(path.resolve()) for name, path in drivers.items()}
+    versions = {
+        name: {
+            "text": "go version go1.27.5 dogfood-fake",
+            "toolchain": toolchain_identity(
+                path.resolve(), {}, root, root / "tools" / f"{name}-identity"
+            ),
+            "run": asdict(
+                run_record(
+                    root, f"version-{name}", "go version go1.27.5 dogfood-fake\n", "", 0
+                )
+            ),
+        }
+        for name, path in drivers.items()
+        if name != "gglint"
     }
     config_dir = root / "config"
     config_dir.mkdir(exist_ok=True)
@@ -138,7 +171,7 @@ def complete_report(root: Path) -> dict[str, object]:
                 else (tools[tool], "build", *case.patterns)
             )
             env = {
-                "PATH": f"/tools/{driver}/bin:/usr/bin",
+                "PATH": f"{Path(tools[driver]).parent}:/usr/bin",
                 "CGO_ENABLED": str(case.cgo),
                 "GOFLAGS": "-mod=readonly -buildvcs=false -p=2",
                 "GOMAXPROCS": "2",
@@ -198,9 +231,10 @@ def complete_report(root: Path) -> dict[str, object]:
                     "case_count": 2,
                     "jobs": 2,
                     "tools": {
-                        name: {"path": path, "sha256": "0" * 64}
+                        name: {"path": path, "sha256": file_hash(Path(path))}
                         for name, path in tools.items()
                     },
+                    "versions": versions,
                     "cases": rows,
                     "counts": counts,
                 }
@@ -226,6 +260,175 @@ def rewrite_log(command: dict[str, object], name: str, text: str) -> None:
     path = Path(str(command[name]))
     path.write_text(text)
     command[name + "_sha256"] = file_hash(path)
+
+
+class SavedReferenceTests(unittest.TestCase):
+    def test_saved_reference(self) -> None:
+        for defect in (
+            "independent",
+            "same",
+            "alias",
+            "wrapper",
+            "missing",
+            "compile",
+            "link",
+        ):
+            with (
+                self.subTest(defect=defect),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory).resolve()
+                stock = installed_driver(root / "stock")
+                candidate: Path | None = None
+                if defect == "same":
+                    candidate = stock
+                elif defect == "alias":
+                    candidate = root / "alias"
+                    candidate.symlink_to(stock)
+                elif defect == "wrapper":
+                    candidate = installed_driver(root / "stock", "wrapper")
+                report = complete_report(root, candidate)
+                if defect == "independent":
+                    result = accept(report, manifest_cases(), root)
+                    self.assertTrue(result["accepted"])
+                    self.assertEqual(result["incomplete_analysis_cases"], ["decorder"])
+                    continue
+                if defect == "missing":
+                    del report["versions"]
+                elif defect in ("compile", "link"):
+                    (root / "stock" / "pkg" / "tool" / defect).write_bytes(b"replaced")
+                with self.assertRaises(ValueError):
+                    accept(report, manifest_cases(), root)
+
+
+class IndependentLogTests(unittest.TestCase):
+    def test_log_aliases_are_rejected(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        cases = manifest_cases()
+        report = complete_report(root)
+        self.assertTrue(accept(report, cases, root)["accepted"])
+        native = cell(report, "fixture-semantics", "logos-lint")
+        basic = cell(report, "fixture-semantics", "gglint", "basic")
+        strict = cell(report, "fixture-semantics", "gglint", "strict")
+        oracle = cell(report, "fixture-semantics", "oracle")
+        control = cell(report, "decorder", "oracle")
+        for alias, source, target, stream in (
+            ("native-repeat", native["run"], native["repeat"], "stdout"),
+            ("basic-repeat", basic["run"], basic["repeat"], "stdout"),
+            ("symlink", basic["run"], basic["repeat"], "stdout"),
+            ("hardlink", basic["run"], basic["repeat"], "stdout"),
+            ("streams", native["run"], native["run"], "stderr"),
+            ("modes", basic["run"], strict["run"], "stderr"),
+            ("stages", native["run"], oracle["run"], "stdout"),
+            ("cases", native["run"], control["run"], "stdout"),
+        ):
+            with (
+                self.subTest(alias=alias),
+                patch.dict(obj(target)),
+                ExitStack() as restore,
+            ):
+                source_stream = "stdout" if alias == "streams" else stream
+                original = Path(str(obj(source)[source_stream]))
+                command = obj(target)
+                duplicate = Path(str(command[stream]))
+                self.assertEqual(file_hash(original), command[stream + "_sha256"])
+                backup = root / "saved-log"
+                duplicate.rename(backup)
+                restore.callback(backup.replace, duplicate)
+                if alias == "symlink":
+                    duplicate.symlink_to(original)
+                elif alias == "hardlink":
+                    duplicate.hardlink_to(original)
+                else:
+                    command[stream] = str(original)
+                with self.assertRaises(ValueError):
+                    accept(report, cases, root)
+
+    def test_probe_streams_are_independent(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = complete_report(root)
+            cases = manifest_cases()
+            versions = obj(report["versions"])
+            oracle_version = obj(versions["oracle"])
+            version = obj(oracle_version["run"])
+            identity = obj(obj(oracle_version["toolchain"])["run"])
+            host = asdict(run_record(root, "go-env", '{"GOOS":"linux"}\n', "", 0))
+            report["go_environment"] = {"run": host, "text": '{"GOOS":"linux"}\n'}
+            stage = obj(cell(report, "fixture-semantics", "oracle")["run"])
+            for label, probe in (
+                ("version", version),
+                ("toolchain", identity),
+                ("go_environment", host),
+            ):
+                for stream in ("stdout", "stderr"):
+                    with self.subTest(probe=label, stream=stream):
+                        path = Path(str(probe[stream]))
+                        rewrite_log(stage, stream, path.read_text())
+                        self.assertTrue(accept(report, cases, root)["accepted"])
+                        with (
+                            patch.dict(stage, {stream: str(path)}),
+                            self.assertRaisesRegex(ValueError, "reused log file"),
+                        ):
+                            accept(report, cases, root)
+                        message = (
+                            "invalid toolchain probe"
+                            if (label, stream) == ("toolchain", "stdout")
+                            else "log hash differs"
+                        )
+                        with (
+                            patch.dict(probe, {stream + "_sha256": "0" * 64}),
+                            self.assertRaisesRegex(ValueError, message),
+                        ):
+                            accept(report, cases, root)
+
+    def test_saved_policy_cannot_share_a_stage_log(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = complete_report(root)
+            positive, control = manifest_cases()
+            source = root / "reviewed.toml"
+            source.write_text(
+                '[capabilities]\ntransitive_net_allowlist = ["net/http"]\n'
+            )
+            saved = root / "inputs" / control.id / "logos.toml"
+            saved.parent.mkdir(parents=True)
+            saved.write_bytes(source.read_bytes())
+            digest = file_hash(source)
+            control = replace(
+                control, logos_policy=source.name, logos_policy_sha256=digest
+            )
+            row = objects(report["cases"])[1]
+            obj(row["case"]).update(
+                logos_policy=source.name, logos_policy_sha256=digest
+            )
+            policy = {
+                "source_path": str(source),
+                "saved_path": str(saved),
+                "sha256": digest,
+            }
+            row["logos_policy"] = policy
+            for stage in ("logos", "logos-lint"):
+                cell(report, control.id, stage)["inputs"] = {
+                    "effective_source_digest": "h1:" + "A" * 43 + "=",
+                    "policy_sha256": digest,
+                }
+            oracle = obj(cell(report, positive.id, "oracle")["run"])
+            rewrite_log(oracle, "stdout", source.read_text())
+            cases = (positive, control)
+            self.assertTrue(accept(report, cases, root)["accepted"])
+            original = Path(str(oracle["stdout"]))
+            with (
+                patch.dict(policy, saved_path=str(original)),
+                self.assertRaisesRegex(ValueError, "reused log file"),
+            ):
+                accept(report, cases, root)
+            saved.unlink()
+            saved.hardlink_to(original)
+            with self.assertRaisesRegex(ValueError, "reused log file"):
+                accept(report, cases, root)
 
 
 def test_complete_evidence_keeps_failed_load_separate(tmp_path: Path) -> None:
@@ -392,7 +595,7 @@ def test_coverage_labels_cannot_replace_actual_invocations(
     if defect == "driver":
         command["command"] = ["/different/compiler", "build", "."]
     elif defect == "pattern":
-        command["command"] = ["/tools/oracle/bin/tool", "build", "fmt"]
+        command["command"] = [strings(command["command"])[0], "build", "fmt"]
     elif defect == "cgo":
         obj(command["environment"])["CGO_ENABLED"] = "1"
     elif defect in ("tags", "tests"):
@@ -417,4 +620,41 @@ def test_coverage_labels_cannot_replace_actual_invocations(
         obj(entry["repeat"])["environment"] = command["environment"]
         obj(entry["repeat"])["cwd"] = command["cwd"]
     with pytest.raises(ValueError):
+        accept(report, manifest_cases(), tmp_path)
+
+
+def test_gglint_path_must_name_stock_go_bin_not_launcher_dir(tmp_path: Path) -> None:
+    report = complete_report(tmp_path)
+    oracle_path = Path(str(obj(obj(report["tools"])["oracle"])["path"]))
+    launcher = tmp_path / "launcher" / "go1.27.5"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_bytes(oracle_path.read_bytes())
+    launcher.chmod(0o755)
+    launcher_resolved = launcher.resolve()
+    oracle_tool = obj(obj(report["tools"])["oracle"])
+    oracle_tool["path"] = str(launcher_resolved)
+    oracle_tool["sha256"] = file_hash(launcher_resolved)
+    obj(obj(report["versions"])["oracle"])["toolchain"] = toolchain_identity(
+        launcher_resolved,
+        {},
+        tmp_path,
+        tmp_path / "tools" / "oracle-launcher-identity",
+    )
+    for row in objects(report["cases"]):
+        for entry in objects(row["stages"]):
+            if entry["stage"] != "oracle":
+                continue
+            command = obj(entry["run"])
+            command["command"] = [
+                str(launcher_resolved),
+                *strings(command["command"])[1:],
+            ]
+            environment = obj(command["environment"])
+            environment["PATH"] = f"{launcher_resolved.parent}:/usr/bin"
+    accept(report, manifest_cases(), tmp_path)
+    entry = cell(report, "fixture-semantics", "gglint", "basic")
+    path = f"{launcher_resolved.parent}:/usr/bin"
+    obj(obj(entry["run"])["environment"])["PATH"] = path
+    obj(obj(entry["repeat"])["environment"])["PATH"] = path
+    with pytest.raises(ValueError, match="toolchain PATH differs"):
         accept(report, manifest_cases(), tmp_path)

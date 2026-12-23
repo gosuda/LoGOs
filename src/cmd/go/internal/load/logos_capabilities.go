@@ -6,6 +6,7 @@ package load
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -14,7 +15,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
+	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/fsys"
 	"cmd/go/internal/imports"
@@ -27,8 +30,12 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 	all := PackageList(selected)
 	checkLogosModules(ctx, ld, all)
 	checkLogosCapabilities(ld, selected, all)
-	noteLogosBuildModules(all)
 	if cfg.Logos {
+		for _, p := range all {
+			if p.Module != nil {
+				capabilities.NoteBuildModule(p.Module.Path)
+			}
+		}
 		// These checks run after load propagated its errors. PackageList is
 		// in postorder, so each importer sees its dependencies' final state.
 		// Keep each diagnostic on the package that owns it.
@@ -43,15 +50,15 @@ func checkLogosLoaded(ctx context.Context, ld *modload.Loader, selected []*Packa
 	}
 }
 
-func noteLogosBuildModules(all []*Package) {
-	if !cfg.Logos {
-		return
-	}
-	for _, p := range all {
-		if p.Module != nil {
-			capabilities.NoteBuildModule(p.Module.Path)
-		}
-	}
+var logosCapWarnOnce = struct {
+	sync.Mutex
+	seen map[string]bool
+}{
+	seen: make(map[string]bool),
+}
+
+func logosCapWarnKey(ownerRoot string, v capabilities.Violation) string {
+	return strings.Join([]string{ownerRoot, v.Dep, v.Rule}, "\x00")
 }
 
 func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
@@ -72,15 +79,7 @@ func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 	if len(rootsByOwner) == 0 {
 		return
 	}
-	nodes := make([]capabilities.Node, 0, len(all))
-	byPath := make(map[string]*Package, len(all))
-	for _, p := range all {
-		if p.Internal.TestmainGo != nil || byPath[p.ImportPath] != nil {
-			continue
-		}
-		nodes = append(nodes, capNode(p))
-		byPath[p.ImportPath] = p
-	}
+	nodes, byPath := capabilityNodes(all)
 	owners := slices.SortedFunc(maps.Keys(rootsByOwner), func(a, b *settings.Module) int {
 		return strings.Compare(a.Root, b.Root)
 	})
@@ -95,7 +94,7 @@ func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 			continue
 		}
 		if sev == capabilities.Warn {
-			reportLogosCapabilities(sev, violations, byPath)
+			reportLogosCapabilities(sev, violations, byPath, m.Root)
 			continue
 		}
 		// A denial is recorded as an error on the root heading
@@ -103,15 +102,103 @@ func checkLogosCapabilities(ld *modload.Loader, selected, all []*Package) {
 		// only printed once), check each root separately to
 		// record it on every selected root that reaches it.
 		for _, root := range roots {
-			reportLogosCapabilities(sev, capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, []string{root}), byPath)
+			reportLogosCapabilities(sev, capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, []string{root}), byPath, m.Root)
 		}
 	}
 }
 
-func reportLogosCapabilities(sev capabilities.Severity, violations []capabilities.Violation, byPath map[string]*Package) {
+func capabilityNodes(all []*Package) ([]capabilities.Node, map[string]*Package) {
+	nodes := make([]capabilities.Node, 0, len(all))
+	byPath := make(map[string]*Package, len(all))
+	for _, p := range all {
+		if p.Internal.TestmainGo != nil || byPath[p.ImportPath] != nil {
+			continue
+		}
+		nodes = append(nodes, capNode(p))
+		byPath[p.ImportPath] = p
+	}
+	return nodes, byPath
+}
+
+func checkLogosTestCapabilities(ld *modload.Loader, p, ptest, pxtest, pmain *Package) {
+	if !cfg.Logos || p == nil || ptest == nil {
+		return
+	}
+	m := settings.ModuleAt(logosLinkPolicyRoot(ld, p))
+	if m.Err != nil || m.File == nil {
+		return
+	}
+	policy := m.File.Capabilities
+	sev := capabilities.Severity(policy.TransitiveUnsafe)
+	if sev == capabilities.Allow {
+		return
+	}
+	carrierPkg := ptest
+	if ptest == p {
+		carrierPkg = pxtest
+	}
+	if carrierPkg == nil || carrierPkg == p {
+		carrierPkg = pmain
+	}
+	if sev == capabilities.Deny && carrierPkg != nil && carrierPkg.Error != nil {
+		return
+	}
+	// A violation whose target is already reachable through p's
+	// ordinary imports is not specific to the test variant, so
+	// only report targets that testing newly reaches.
+	target := func(v capabilities.Violation) string {
+		return v.Dep + "\x00" + v.Rule
+	}
+	reported := make(map[string]bool)
+	ordinaryNodes, _ := capabilityNodes(PackageList([]*Package{p}))
+	for _, v := range capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, ordinaryNodes, []string{p.ImportPath}) {
+		reported[target(v)] = true
+	}
+	testRoots := []*Package{ptest}
+	if pxtest != nil {
+		testRoots = append(testRoots, pxtest)
+	}
+	nodes, byPath := capabilityNodes(PackageList(testRoots))
+	for i := range nodes {
+		if nodes[i].ImportPath == p.ImportPath {
+			nodes[i].Imports = slices.Concat(ptest.Imports, p.XTestImports)
+			break
+		}
+	}
+	if carrierPkg != nil {
+		byPath[p.ImportPath] = carrierPkg
+	} else {
+		byPath[p.ImportPath] = ptest
+	}
+	var violations []capabilities.Violation
+	for _, v := range capabilities.Check(sev, policy.TransitiveUnsafeAllowlist, nodes, []string{p.ImportPath}) {
+		if !reported[target(v)] {
+			violations = append(violations, v)
+		}
+	}
+	reportLogosCapabilities(sev, violations, byPath, m.Root)
+	if pmain != nil && carrierPkg != nil && carrierPkg.Incomplete {
+		affected := map[*Package]bool{carrierPkg: true}
+		for _, q := range PackageList([]*Package{pmain}) {
+			if slices.ContainsFunc(q.Internal.Imports, func(dep *Package) bool { return affected[dep] }) {
+				affected[q] = true
+				q.Incomplete = true
+			}
+		}
+	}
+}
+
+func reportLogosCapabilities(sev capabilities.Severity, violations []capabilities.Violation, byPath map[string]*Package, ownerRoot string) {
 	jsonOut := settings.Current().JSON
 	if sev == capabilities.Warn {
+		logosCapWarnOnce.Lock()
+		defer logosCapWarnOnce.Unlock()
 		for _, v := range violations {
+			key := logosCapWarnKey(ownerRoot, v)
+			if logosCapWarnOnce.seen[key] {
+				continue
+			}
+			logosCapWarnOnce.seen[key] = true
 			if jsonOut {
 				fmt.Fprintln(os.Stderr, capabilities.FormatJSON(v, "warn", capSourceFile(byPath[firstChain(v)])))
 			} else {
@@ -169,6 +256,25 @@ func reportLogosCapabilities(sev capabilities.Severity, violations []capabilitie
 		}
 		carrier.Incomplete = true
 	}
+}
+
+func LogosReportJSONError(pkg *Package) bool {
+	if !cfg.Logos || !settings.Current().JSON || pkg == nil || pkg.Error == nil {
+		return false
+	}
+	var raw *rawStderrError
+	if !errors.As(pkg.Error, &raw) && !errors.As(pkg.Error.Err, &raw) {
+		return false
+	}
+	DefaultPrinter().Errorf(pkg, "%v", pkg.Error)
+	return true
+}
+
+func LogosFatalTestPackageError(pkg *Package) {
+	if LogosReportJSONError(pkg) {
+		base.ExitIfErrors()
+	}
+	base.Fatalf("go: can't load test package: %v", pkg.Error)
 }
 
 // firstChain names the main-module package heading a violation's

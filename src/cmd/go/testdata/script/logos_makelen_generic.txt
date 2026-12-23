@@ -1,0 +1,112 @@
+# T-303 checks the instantiated operand width, not the width of int.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cp checked/main.lgo plain/main.go
+cd plain
+go run .
+cmp stdout ../plain.txt
+
+cd ../checked
+logos run .
+cp stdout $WORK/native.txt
+logos eject -o out
+cd out
+exec env -u GOROOT $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native.txt
+cmp stdout ../../checked.txt
+
+-- plain/go.mod --
+module example.com/plain
+
+go 1.27
+-- checked/go.mod --
+module example.com/checked
+
+go 1.27
+-- checked/logos.toml --
+[build]
+arena = false
+-- checked/main.lgo --
+package main
+
+import "fmt"
+
+type Pixel uint8
+
+func size[T ~uint8](w, h T) int {
+	return len(make([]byte, w*h))
+}
+
+func capacity[T ~uint8 | ~uint16](w, h T) int {
+	return cap(make([]byte, 0, w*h))
+}
+
+func grouped(w, h uint8) int {
+	return len((make)([]byte, w*h))
+}
+
+func shadow(w, h uint8) int {
+	make := func(base int, n uint8) int { return base + int(n) }
+	return make(7, w*h)
+}
+
+func once[T ~uint8](w, h T) int {
+	left := func() T { fmt.Print("L"); return w }
+	right := func() T { fmt.Print("R"); return h }
+	return len(make([]byte, left()*right()+T(1)))
+}
+
+func constSize[T ~uint8](rows [][4]byte, w, h T) int {
+	return len(make([]byte, len(rows[w*h]), cap(rows[w*h])))
+}
+
+func report[T ~uint8 | ~uint16](name string, f func(T, T) int, w, h T) {
+	fmt.Print(name, ": ")
+	defer func() {
+		if p := recover(); p != nil {
+			fmt.Println(p)
+		}
+	}()
+	fmt.Println(f(w, h))
+}
+
+func main() {
+	report("fit", size[uint8], 15, 16)
+	report("overflow", size[uint8], 16, 16)
+	report("defined", size[Pixel], 16, 16)
+	report("narrow", capacity[uint8], 16, 16)
+	report("wide", capacity[uint16], 16, 16)
+	report("grouped", grouped, 16, 16)
+	report("shadow", shadow, 16, 16)
+	report("once", once[Pixel], 15, 16)
+	report("once-overflow", once[Pixel], 16, 16)
+	// The array bound inside the make dimension must remain constant.
+	fmt.Println("constant:", len(make([]byte, len([2*3]byte{}))))
+	fmt.Println("constlen:", constSize[uint8](nil, 16, 16))
+}
+-- checked.txt --
+fit: 240
+overflow: logos: make length overflow: w * h
+defined: logos: make length overflow: w * h
+narrow: logos: make length overflow: w * h
+wide: 256
+grouped: logos: make length overflow: w * h
+shadow: 7
+once: LR241
+once-overflow: LRlogos: make length overflow: left() * right()
+constant: 6
+constlen: 4
+-- plain.txt --
+fit: 240
+overflow: 0
+defined: 0
+narrow: 0
+wide: 256
+grouped: 0
+shadow: 7
+once: LR241
+once-overflow: LR1
+constant: 6
+constlen: 4

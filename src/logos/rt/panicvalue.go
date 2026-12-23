@@ -11,13 +11,17 @@ import (
 	"unsafe"
 )
 
-func panicValueText(v any) string {
+func panicValueText(v any) (text string) {
 	switch x := v.(type) {
 	case nil:
 		return "<nil>"
 	case error:
+		text = "<panic formatting value>"
+		defer func() { recover() }()
 		return x.Error()
 	case interface{ String() string }:
+		text = "<panic formatting value>"
+		defer func() { recover() }()
 		return x.String()
 	}
 	return kindText(v)

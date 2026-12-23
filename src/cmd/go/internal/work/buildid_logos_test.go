@@ -150,7 +150,10 @@ func testWarmCacheBypass(t *testing.T) {
 			p.Internal.Gcflags = tc.gcflags
 			p.Internal.LogosNext = tc.logosNext
 			check := &Action{Mode: "check cache", Package: p}
-			id, _, _ := b.buildActionID(check)
+			id, _, _, _, _, err := b.buildActionID(check)
+			if err != nil {
+				t.Fatal(err)
+			}
 			buildID := warmCacheReasonAction(t, id)
 			a := &Action{Mode: "build", Package: p}
 			beforeHit, beforeMiss, beforeRecompile := readCacheCounters(t)

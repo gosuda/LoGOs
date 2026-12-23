@@ -18,7 +18,7 @@ import time
 import tomllib
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import cast
+from typing import TypeGuard, cast
 
 STAGES = ("oracle", "go", "logos", "logos-lint", "gglint")
 SUCCESS = {"pass", "clean", "findings"}
@@ -481,38 +481,69 @@ def logos_records(stderr: str) -> list[dict[str, object]]:
     return records
 
 
-def validate_compiler_error(record: dict[str, object]) -> None:
-    """Check the untagged compiler-error shape emitted by base.logosRecord."""
-    fields = {
-        "schema_version",
-        "severity",
-        "rule_id",
-        "file",
-        "span",
-        "message",
-        "provenance",
-        "autofix_candidates",
-    }
+SPAN_FIELDS = (
+    "start_line",
+    "start_col",
+    "end_line",
+    "end_col",
+    "byte_offset",
+    "byte_len",
+)
+
+
+def is_json_array(value: object) -> TypeGuard[list[object]]:
+    return isinstance(value, list)
+
+
+def validate_autofixes(candidates: list[object]) -> None:
+    for item in candidates:
+        fix = obj(item)
+        string(fix.get("description"))
+        string(fix.get("replacement"))
+        if "insert_before_line" in fix and type(fix["insert_before_line"]) is not int:
+            raise ValueError("invalid autofix insert_before_line")
+
+
+def validate_diagnostic(record: dict[str, object]) -> str:
+    if record.get("schema_version") != "1.0":
+        raise ValueError("unsupported diagnostic schema")
+    rule = string(record.get("rule_id"))
+    if rule and not re.fullmatch(r"[^:\s]+::[^:\s]+", rule):
+        raise ValueError("expected a group::name diagnostic rule")
+    if not string(record.get("message")):
+        raise ValueError("empty diagnostic message")
+    string(record.get("file"))
+    if record.get("severity") not in ("warn", "deny", "forbid"):
+        raise ValueError("unknown diagnostic severity")
+
     span = obj(record.get("span"))
+    for field in SPAN_FIELDS:
+        value = span.get(field)
+        if type(value) is not int or value < 0:
+            raise ValueError(f"invalid diagnostic span {field}")
     provenance = obj(record.get("provenance"))
-    span_fields = {
-        "start_line",
-        "start_col",
-        "end_line",
-        "end_col",
-        "byte_offset",
-        "byte_len",
-    }
+    string(provenance.get("origin_expr"))
+    string(provenance.get("inferred_type"))
+    if type(provenance.get("origin_line")) is not int:
+        raise ValueError("invalid diagnostic origin_line")
+    fixes = record.get("autofix_candidates")
+    if not is_json_array(fixes):
+        raise ValueError("autofix_candidates is not an array")
+    validate_autofixes(fixes)
+    if not rule:
+        validate_compiler_error(record, span, provenance)
+    return rule
+
+
+def validate_compiler_error(
+    record: dict[str, object], span: dict[str, object], provenance: dict[str, object]
+) -> None:
+    """Only the exact untagged shape emitted by base.logosRecord explains a failed load."""
     if (
-        set(record) != fields
-        or set(span) != span_fields
-        or any(type(value) is not int or value < 0 for value in span.values())
-    ):
-        raise ValueError("malformed ordinary compiler-error fields")
-    if (
-        record["severity"] != "deny"
+        len(record) != 8
+        or len(span) != len(SPAN_FIELDS)
+        or record["severity"] != "deny"
         or provenance != {"origin_expr": "", "origin_line": 0, "inferred_type": ""}
-        or type(provenance.get("origin_line")) is not int
         or record["autofix_candidates"] != []
         or span["start_line"] != span["end_line"]
         or span["start_col"] != span["end_col"]
@@ -536,17 +567,7 @@ def assess_lint(run: Run, tool: str, mode: str = "") -> Assessment:
                 raise ValueError("logos lint wrote unexpected stdout")
             records = logos_records(stderr)
             for record in records:
-                if record.get("schema_version") != "1.0":
-                    raise ValueError("unsupported diagnostic schema")
-                rule = string(record.get("rule_id"))
-                if not string(record.get("message")):
-                    raise ValueError("empty diagnostic message")
-                string(record.get("file"))
-                obj(record.get("span"))
-                if record.get("severity") not in ("warn", "deny", "forbid"):
-                    raise ValueError("unknown diagnostic severity")
-                if not rule:
-                    validate_compiler_error(record)
+                if not validate_diagnostic(record):
                     compiler_errors = True
             expected = int(
                 any(record["severity"] in ("deny", "forbid") for record in records)
@@ -660,12 +681,97 @@ def toolchain_identity(
     return identity
 
 
+def probe_locations(
+    probe: dict[str, object], binary: Path, evidence: Path
+) -> tuple[Path, Path]:
+    command = (str(binary), "env", "-json", "GOROOT", "GOTOOLDIR")
+    output = Path(string(probe["stdout"])).resolve(strict=True)
+    if (
+        probe["command"] not in (command, list(command))
+        or probe["timed_out"] is not False
+        or probe["error"] != ""
+        or type(probe["returncode"]) is not int
+        or probe["returncode"] != 0
+        or not output.is_relative_to(evidence.resolve())
+        or not output.is_file()
+        or file_hash(output) != probe["stdout_sha256"]
+    ):
+        raise ValueError(f"invalid toolchain probe for {binary}")
+    locations = obj(decode(output.read_text(encoding="utf-8")))
+    return Path(string(locations["GOROOT"])), Path(string(locations["GOTOOLDIR"]))
+
+
+def installed_executable(tool: dict[str, object], path: Path) -> Path:
+    if (
+        tool["path"] != str(path)
+        or not path.is_file()
+        or not os.access(path, os.X_OK)
+        or tool["sha256"] != file_hash(path)
+    ):
+        raise ValueError(f"missing or changed executable: {path}")
+    return path
+
+
+def installation(
+    report: dict[str, object], role: str, evidence: Path
+) -> tuple[Path, ...]:
+    try:
+        driver = obj(obj(report["tools"])[role])
+        binary = installed_executable(driver, Path(string(driver["path"])))
+        version = obj(obj(report["versions"])[role])
+        identity = obj(version["toolchain"])
+        root, directory = probe_locations(obj(identity["run"]), binary, evidence)
+        if (
+            not root.is_absolute()
+            or not directory.is_absolute()
+            or not root.is_dir()
+            or str(root) != identity["goroot"]
+            or binary != binary.resolve(strict=True)
+            or not directory.resolve(strict=True).is_relative_to(root.resolve())
+        ):
+            raise ValueError(f"invalid {role} installation")
+        installed = obj(identity["tools"])
+        suffix = ".exe" if os.name == "nt" else ""
+        return (
+            root,
+            binary,
+            installed_executable(obj(installed["compile"]), directory / ("compile" + suffix)),
+            installed_executable(obj(installed["link"]), directory / ("link" + suffix)),
+        )
+    except (KeyError, TypeError, OSError) as exc:
+        raise ValueError(f"incomplete {role} toolchain identity") from exc
+
+
+def check_reference(
+    report: dict[str, object], candidates: tuple[str, ...], evidence: Path
+) -> None:
+    stock = installation(report, "oracle", evidence)
+    for role in candidates:
+        candidate = installation(report, role, evidence)
+        if any(path.samefile(other) for path in candidate for other in stock):
+            raise ValueError(f"{role} shares the stock Go installation")
+
+
+def stock_go_bin(report: dict[str, object], evidence: Path) -> Path:
+    root = installation(report, "oracle", evidence)[0]
+    binary = root / "bin" / ("go.exe" if os.name == "nt" else "go")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing or changed executable: {binary}")
+    return binary.parent.resolve()
+
+
 def environment(
-    case: Case, binary: Path, modules: Path, cache: Path, jobs: int
+    case: Case,
+    binary: Path,
+    modules: Path,
+    cache: Path,
+    jobs: int,
+    path_entry: Path | None = None,
 ) -> dict[str, str]:
     cache.mkdir(parents=True, exist_ok=True)
+    entries = (path_entry or binary.parent, os.environ.get("PATH", ""))
     return {
-        "PATH": f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PATH": os.pathsep.join(map(str, entries)),
         "GOCACHE": str(cache),
         "GOMODCACHE": str(modules),
         "GOPATH": str(cache.parent / "gopath"),
@@ -760,6 +866,9 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         raise ValueError("duplicate manifest id or unknown --only id")
     if args.only:
         cases = tuple(case for case in cases if case.id in args.only)
+    modes: tuple[str, ...] = tuple(
+        dict.fromkeys(args.mode or ("basic", "standard", "strict"))
+    )
     out: Path = args.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     report_path = out / "report.json"
@@ -780,10 +889,10 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         stage for stage in STAGES if stage != "gglint" or args.gglint is not None
     )
     stages = tuple(stage for stage in STAGES if stage in selected)
-    modes: tuple[str, ...] = tuple(args.mode or ("basic", "standard", "strict"))
     rows: list[dict[str, object]] = []
     report: dict[str, object] = {
         "schema_version": 1,
+        "reference": "unverified",
         "complete": False,
         "runner_sha256": file_hash(Path(__file__)),
         "manifest": str(manifest),
@@ -825,6 +934,16 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                         binary, env, manifest.parent, out / "tools" / f"{name}-identity"
                     ),
                 }
+    candidates = tuple(
+        role
+        for role in ("go", "logos")
+        if binaries[role] is not None
+        and (role in stages or (role == "logos" and "logos-lint" in stages))
+    )
+    if "oracle" in stages and candidates:
+        check_reference(report, candidates, out)
+        report["reference"] = "verified"
+    oracle_bin = stock_go_bin(report, out) if "gglint" in stages else None
     oracle_binary = binaries["oracle"]
     assert oracle_binary is not None
     host_env = execute(
@@ -892,7 +1011,14 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     inputs = prepare_source(source, work, stage, policy)
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
-                    env = environment(case, driver, modules, caches / tool, args.jobs)
+                    env = environment(
+                        case,
+                        driver,
+                        modules,
+                        caches / tool,
+                        args.jobs,
+                        path_entry=oracle_bin if stage == "gglint" else None,
+                    )
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
                     if stage == "gglint":
                         config = out / "config" / f"{case.id}.toml"

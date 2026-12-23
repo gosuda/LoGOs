@@ -29,6 +29,12 @@ env GOAMD64=v1
 cd impossible
 ! logos eject -o out
 stderr 'no build context selects inactive file .*impossible.lgo'
+cd ..
+cd baseline
+logos eject -o out
+exists out/main.go
+exists out/high.go
+cd ..
 
 -- features/go.mod --
 module example.com/features
@@ -84,3 +90,20 @@ func Value() int { return 1 }
 package impossible
 
 func CannotExist() int { return 3 }
+-- baseline/go.mod --
+module example.com/baseline
+
+go 1.27
+-- baseline/logos.toml --
+[build]
+target_cpu = "baseline"
+-- baseline/main.lgo --
+package baseline
+
+func Value() int { return 42 }
+-- baseline/high.lgo --
+//go:build amd64.v3
+
+package baseline
+
+func High() int { return 3 }

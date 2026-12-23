@@ -243,6 +243,7 @@ type PackageInternal struct {
 	PGOProfile        string              // path to PGO profile
 	ForMain           string              // the main package if this package is built specifically for it
 	VetPGOOrigin      *Package            // original of a test dependency split solely for an explicit vet/fix profile
+	VetFactsOrigin    *Package
 
 	Asmflags   []string // -asmflags for this package
 	Gcflags    []string // -gcflags for this package
@@ -2259,6 +2260,7 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 		if err != nil {
 			return nil, nil, err
 		}
+		match = logosFilterEjectScratch(match)
 
 		// Filter list of matches down to the ones that will still exist when
 		// the directory is packaged up as a module. (If p.Dir is in the module cache,
@@ -2334,6 +2336,12 @@ func resolveEmbed(pkgdir string, patterns []string) (files []string, pmap map[st
 				err := fsys.WalkDir(file, func(path string, d fs.DirEntry, err error) error {
 					if err != nil {
 						return err
+					}
+					if logosEjectScratchPath(path) {
+						if d.IsDir() {
+							return fs.SkipDir
+						}
+						return nil
 					}
 					rel := filepath.ToSlash(str.TrimFilePathPrefix(path, pkgdir))
 					name := d.Name()

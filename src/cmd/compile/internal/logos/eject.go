@@ -777,7 +777,7 @@ func unionSplices(info *types2.Info, ud *unionDecl, data []byte) ([]splice, bool
 		end++
 	}
 	end = extendPastLineComment(data, end)
-	comment := "\n// LoGOs union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
+	comment := "\n// loGo/s union: " + strings.ReplaceAll(strings.Join(terms, "; "), "\n", "\n// ") + "\n"
 	return append(splices, splice{start: end, end: end, text: comment}), true
 }
 
@@ -809,7 +809,11 @@ func runtimeInterfaceSplices(info *types2.Info, iface *syntax.InterfaceType, dat
 		if end <= start {
 			return nil, nil
 		}
-		terms = append(terms, string(data[start:end]))
+		termEnd := end
+		if data[end-1] == ';' {
+			termEnd = lastTokenEnd(data, start, end-1)
+		}
+		terms = append(terms, string(data[start:termEnd]))
 		splices = append(splices, splice{start: start, end: end})
 	}
 	return splices, terms
