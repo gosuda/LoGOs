@@ -134,6 +134,7 @@ func Split(s string) (string, int32)     { return s, int32(len(s)) }
 		"(out == NULL ? NULL : &fast_out)",
 		"c_release_discarded_logos_p_handle(tmp.id,",
 		"c_release_discarded_logos_p_handle(tmp.r0.id,",
+		"depth+2u",
 	} {
 		if !strings.Contains(srcText, want) {
 			t.Errorf("C source missing discarded-handle cleanup %q:\n%s", want, srcText)
@@ -182,6 +183,53 @@ func TestNormalizeBindOverlayMakesMappingsAbsolute(t *testing.T) {
 	}
 }
 
+func TestNormalizeOverlayFlagsUsesOnlyEffectiveOverlay(t *testing.T) {
+	defer cleanupNormalizedOverlays()
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "project.json")
+	if err := os.WriteFile(valid, []byte(`{"Replace":{"api.go":"replacement.go"}}`), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.json")
+	flags, err := normalizeOverlayFlags([]string{"-overlay", missing, "-tags=alpha", "-overlay=" + valid})
+	if err != nil {
+		t.Fatalf("effective overlay normalization failed: %v", err)
+	}
+	joined := strings.Join(flags, " ")
+	if strings.Contains(joined, missing) {
+		t.Fatalf("superseded missing overlay retained in %q", joined)
+	}
+	if !strings.Contains(joined, "-tags=alpha") {
+		t.Fatalf("non-overlay flag dropped from %q", joined)
+	}
+	count := 0
+	for _, flag := range flags {
+		if strings.HasPrefix(flag, "-overlay=") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("normalized flags contain %d overlay entries: %q", count, joined)
+	}
+}
+
+func TestNormalizeBindOverlayRejectsInvalidDuplicateKeys(t *testing.T) {
+	defer cleanupNormalizedOverlays()
+	dir := t.TempDir()
+	for name, overlay := range map[string]string{
+		"dup.json":   `{"Replace":{"api.go":"variantA.go","./api.go":"variantB.go"}}`,
+		"empty.json": `{"Replace":{"":"variant.go"}}`,
+	} {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(overlay), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		if normalized, err := normalizeBindOverlay(path); err == nil {
+			t.Fatalf("normalizeBindOverlay(%s) = %q, want validation error", name, normalized)
+		}
+	}
+}
+
 func TestNativeSchemaRejectsRecursiveCollection(t *testing.T) {
 	const src = `package p
 
@@ -193,6 +241,88 @@ func Echo(t Tree) Tree { return t }
 	_, err := extractNativeSchema(bound, imports, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "recursive collection type") {
 		t.Fatalf("recursive collection error = %v", err)
+	}
+}
+
+func TestNativeSchemaAllowsNamedSliceRecursiveThroughStruct(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+	}{
+		{"slice first", `package p
+
+type Nodes []Node
+type Node struct { Children Nodes }
+func Echo(n Nodes) Nodes { return n }
+`},
+		{"struct first", `package p
+
+type Nodes []Node
+type Node struct { Children Nodes }
+func A() Node { return Node{} }
+func Echo(n Nodes) Nodes { return n }
+`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			imports := importer.Default()
+			bound := checkSource(t, imports, tc.src)
+			s, err := extractNativeSchema(bound, imports, nil, "")
+			if err != nil {
+				t.Fatalf("named slice recursive through struct rejected: %v", err)
+			}
+			if len(s.Structs) != 1 {
+				t.Fatalf("schema structs=%d, want 1", len(s.Structs))
+			}
+			bridge, err := generateNativeBridge(s)
+			if err != nil {
+				t.Fatalf("generate native bridge: %v", err)
+			}
+			typecheckStrippedNativeBridge(t, imports, bound, bridge)
+			art := generateCBindings(s)
+			if !strings.Contains(string(art.Header), "children") {
+				t.Fatalf("generated C header lacks recursive children field:\n%s", art.Header)
+			}
+		})
+	}
+}
+
+func TestNativeSchemaRejectsCollectionOnlyCycleInsideStruct(t *testing.T) {
+	const src = `package p
+
+type Tree []Tree
+type Node struct { Children Tree }
+func Echo(n Node) Node { return n }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	_, err := extractNativeSchema(bound, imports, nil, "")
+	if err == nil || !strings.Contains(err.Error(), "recursive collection type") {
+		t.Fatalf("collection-only recursive error = %v", err)
+	}
+}
+
+func TestNativeBridgeReleasesStreamWriterBeforeDemandWait(t *testing.T) {
+	const src = `package p
+
+import "iter"
+
+func Items() iter.Seq[int32] { return nil }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, imports, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := generateNativeBridge(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typecheckStrippedNativeBridge(t, imports, bound, bridge)
+	text := string(bridge)
+	put := strings.Index(text, "logosPutWriter(sw)\n\t\t\t\tif !awaitDemand()")
+	if put < 0 {
+		t.Fatalf("stream writer is not returned before waiting for demand:\n%s", text)
 	}
 }
 
@@ -259,7 +389,7 @@ func typecheckStrippedNativeBridge(t *testing.T, imports types.Importer, bound *
 	}
 	// Strip cgo-dependent runtime/export tail and check all pure-Go generated codecs & dispatch.
 	dispatchIdx := strings.Index(tail, "func logosNativeDispatch(")
-	codecsIdx := strings.Index(tail, "func logosEnc0(")
+	codecsIdx := strings.Index(tail, "\nfunc logosEnc") + 1
 	if dispatchIdx < 0 || codecsIdx < 0 {
 		t.Fatalf("bridge missing codecs or dispatch:\n%s", text)
 	}
@@ -315,7 +445,7 @@ func (*logosWireReader) end() bool { return true }
 func logosRegisterHandle(int, any) uint64 { return 1 }
 func logosLookupHandle(uint64, int) (any, bool) { return nil, false }
 func logosStartTokenContext(uint64) (context.Context, func()) { return context.Background(), func() {} }
-func logosStartStream(uint64, func(context.Context, func(int32, []byte) (bool, bool))) uint64 { return 1 }
+func logosStartStream(uint64, func(context.Context, func(int32, []byte) bool, func() bool)) uint64 { return 1 }
 `
 	pureSrc := head + importsBlock + stubRuntime + codecsPart + tail[dispatchIdx:]
 	fset := token.NewFileSet()
@@ -745,6 +875,20 @@ int main(void) {
 	assert(logos_vault_touch_node(&input_cycle, &touched, &err) == LOGOS_VAULT_ERR_WIRE);
 	assert(err.message != NULL && strstr(err.message, "failed to encode argument 0") != NULL);
 	logos_vault_error_clear(&err);
+
+	enum { chain_ok_nodes = 256, chain_over_nodes = 257 };
+	logos_vault_Node_t *chain = (logos_vault_Node_t *)calloc(chain_over_nodes, sizeof(*chain));
+	assert(chain != NULL);
+	for (size_t i = 0; i + 1 < chain_ok_nodes; i++) {
+		chain[i].next = &chain[i + 1];
+	}
+	assert(logos_vault_touch_node(&chain[0], &touched, &err) == LOGOS_VAULT_OK);
+	assert(touched == 1);
+	chain[chain_ok_nodes - 1].next = &chain[chain_ok_nodes];
+	assert(logos_vault_touch_node(&chain[0], &touched, &err) == LOGOS_VAULT_ERR_WIRE);
+	assert(err.message != NULL && strstr(err.message, "failed to encode argument 0") != NULL);
+	logos_vault_error_clear(&err);
+	free(chain);
 
 	/* 6. Recursive struct, option T?, *Node?, map, and slice */
 	logos_vault_Node_t child = {0};
