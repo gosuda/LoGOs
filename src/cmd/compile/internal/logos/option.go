@@ -2859,17 +2859,17 @@ func (fl *fileLower) wrapTuple(v syntax.Expr, recs, targets []types2.Type) synta
 	if !need {
 		return v
 	}
+	pos := v.Pos()
 	for i := range n {
 		rt := targets[i]
 		if rt == nil {
 			rt = recs[i]
 		}
 		wrap, _ := fl.needsWrap(v, recs[i], targets[i])
-		if !spellableType(rt, fl.pkg.tpkg) || wrap && !spellableType(recs[i], fl.pkg.tpkg) {
+		if !fl.spellableLoweredAt(rt, pos) || wrap && !fl.spellableLoweredAt(recs[i], pos) {
 			return fl.wrapTupleGeneric(v, recs, targets)
 		}
 	}
-	pos := v.Pos()
 	params := make([]*syntax.Field, n)
 	results := make([]*syntax.Field, n)
 	resultVars := make([]*types2.Var, n)
