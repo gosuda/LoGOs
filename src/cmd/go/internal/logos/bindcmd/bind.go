@@ -33,7 +33,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c|cpp|rust|python|nodejs] [-format aar|jni-source|shared|static|addon|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|c|cpp|rust|python|nodejs] [-format aar|jni-source|shared|static|addon|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] [-python-platform tag] -o output package",
 	Short:     "generate native or Android bindings for a package",
 	Long: `
 Bind generates foreign-language bindings for the exported declarations of
@@ -88,13 +88,14 @@ streams.
 }
 
 var (
-	bindO         = CmdBind.Flag.String("o", "", "")
-	bindTarget    = CmdBind.Flag.String("target", "android", "")
-	bindFormat    = CmdBind.Flag.String("format", "", "")
-	bindPrefix    = CmdBind.Flag.String("prefix", "", "")
-	bindABI       = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
-	bindJavaPkg   = CmdBind.Flag.String("javapkg", "", "")
-	bindClasspath = CmdBind.Flag.String("classpath", "", "")
+	bindO              = CmdBind.Flag.String("o", "", "")
+	bindTarget         = CmdBind.Flag.String("target", "android", "")
+	bindFormat         = CmdBind.Flag.String("format", "", "")
+	bindPrefix         = CmdBind.Flag.String("prefix", "", "")
+	bindABI            = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
+	bindJavaPkg        = CmdBind.Flag.String("javapkg", "", "")
+	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
+	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
 )
 
 func Register(root *base.Command) {
