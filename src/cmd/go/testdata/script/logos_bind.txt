@@ -1,0 +1,120 @@
+# Top-level go help stays upstream-clean while logos help and go help bind expose bind.
+go help
+! stdout '^\tbind\s'
+logos help
+stdout '^\tbind\s+generate native mobile bindings for a package'
+go help bind
+stdout 'Bind generates idiomatic Swift \(iOS\) or Kotlin \(Android\) bindings'
+logos help bind
+stdout 'Bind generates idiomatic Swift \(iOS\) or Kotlin \(Android\) bindings'
+
+# CLI validation works before invoking any target cross-compiler.
+cd mod
+! logos bind -target web -o $WORK/bad .
+stderr 'unsupported target "web"'
+! logos bind -target ios -format aar -o $WORK/bad .
+stderr 'unsupported format "aar" for target ios'
+! logos bind -target ios -abi ios-arm64,arm64 -o $WORK/bad .
+stderr 'duplicate ios slice "ios-arm64"'
+
+[short] skip
+[!GOOS:linux] skip
+[!GOARCH:amd64] skip
+[!exec:cc] skip
+
+# End-to-end Android jni-source bind of a [build] cgo = "forbid" .lgo library,
+# verifying 16 KiB ELF PT_LOAD alignment, JNI shim compilation, Kotlin output,
+# and preservation of logos.toml.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOWORK=off
+env CC=
+env CXX=
+env ANDROID_NDK_ROOT=
+env ANDROID_NDK_HOME=$WORK/ndk
+mkdir $WORK/sys/android
+mkdir $ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+cp $WORK/orig/jni.h $WORK/sys/jni.h
+cp $WORK/orig/log.h $WORK/sys/android/log.h
+exec cc -shared -fPIC $WORK/orig/log.c -o $WORK/sys/liblog.so
+exec sh -c 'printf "#!/bin/sh\nexec cc -I\"$WORK/sys\" -L\"$WORK/sys\" \"\$@\"\n" > "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang" && chmod +x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android21-clang"'
+
+cp logos.toml $WORK/logos.toml.before
+logos bind -target android -format jni-source -abi x86_64 -javapkg com.example.calc -o $WORK/android-out .
+cmp logos.toml $WORK/logos.toml.before
+exists $WORK/android-out/jniLibs/x86_64/liblogoscalc.so
+exists $WORK/android-out/kotlin/com/example/calc/Bindings.kt
+grep 'package com\.example\.calc' $WORK/android-out/kotlin/com/example/calc/Bindings.kt
+grep 'sealed interface Outcome' $WORK/android-out/kotlin/com/example/calc/Bindings.kt
+grep 'class Counter internal constructor\(handle: Long\) : AutoCloseable' $WORK/android-out/kotlin/com/example/calc/Bindings.kt
+
+-- mod/go.mod --
+module example.com/calc
+
+go 1.27
+-- mod/logos.toml --
+[build]
+cgo = "forbid"
+-- mod/calc.lgo --
+package calc
+
+type Ready struct{}
+
+type Failure struct {
+	Msg string
+}
+
+type Outcome interface {
+	Ready | Failure
+}
+
+type Counter struct {
+	n int64
+}
+
+func NewCounter(initial int64) *Counter {
+	return &Counter{n: initial}
+}
+
+func (c *Counter) Add(delta int64) Outcome {
+	c.n += delta
+	if c.n < 0 {
+		return Outcome(Failure{Msg: "negative"})
+	}
+	return Outcome(Ready{})
+}
+
+func (c *Counter) Close() {}
+-- $WORK/orig/jni.h --
+typedef void* jobject;
+typedef void* jbyteArray;
+typedef int jint;
+typedef int jsize;
+typedef long long jlong;
+typedef signed char jbyte;
+typedef unsigned char jboolean;
+#define JNIEXPORT __attribute__((visibility("default")))
+#define JNICALL
+#define JNI_ABORT 2
+struct JNINativeInterface {
+	jsize (*GetArrayLength)(const struct JNINativeInterface**, jbyteArray);
+	jbyte* (*GetByteArrayElements)(const struct JNINativeInterface**, jbyteArray, jboolean*);
+	void (*ReleaseByteArrayElements)(const struct JNINativeInterface**, jbyteArray, jbyte*, jint);
+	jbyteArray (*NewByteArray)(const struct JNINativeInterface**, jsize);
+	void (*SetByteArrayRegion)(const struct JNINativeInterface**, jbyteArray, jsize, jsize, const jbyte*);
+};
+typedef const struct JNINativeInterface* JNIEnv;
+-- $WORK/orig/log.h --
+#include <stdarg.h>
+#define ANDROID_LOG_FATAL 7
+int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap);
+-- $WORK/orig/log.c --
+#include <stdarg.h>
+int __android_log_vprint(int prio, const char *tag, const char *fmt, va_list ap) {
+	(void)prio;
+	(void)tag;
+	(void)fmt;
+	(void)ap;
+	return 0;
+}

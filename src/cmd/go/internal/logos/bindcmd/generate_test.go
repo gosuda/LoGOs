@@ -5,204 +5,752 @@
 package bindcmd
 
 import (
-	"go/ast"
-	"go/importer"
-	"go/parser"
-	"go/token"
-	"go/types"
+	"fmt"
 	"internal/testenv"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
 
-func checkSource(t *testing.T, imports types.Importer, src string) *types.Package {
-	t.Helper()
-	testenv.MustHaveGoBuild(t)
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "p.go", src, 0)
-	if err != nil {
-		t.Fatal(err)
+func TestGeneratedBridgeLiveWireExecution(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live CGo bridge wire test in -short mode")
 	}
-	conf := types.Config{Importer: imports}
-	pkg, err := conf.Check("example.com/p", fset, []*ast.File{f}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pkg
+	testenv.MustHaveCGO(t)
+
+	root := t.TempDir()
+	sdkDir := filepath.Join(root, "sdk")
+	writeTestFiles(t, sdkDir, map[string]string{
+		"go.mod":     "module example.com/live\n\ngo 1.27\n",
+		"logos.toml": "[build]\ncgo = \"forbid\"\n",
+		"live.lgo": `package live
+
+import (
+	"context"
+	"errors"
+	"iter"
+	"sync/atomic"
+)
+
+type Ready struct{}
+
+type Pair struct {
+	Label  string
+	Values []int32
+	Scores map[string]uint16
+	Raw    []byte
 }
 
-func TestGeneratedBridgeTypeChecks(t *testing.T) {
-	const src = `package p
+type Failure struct {
+	Code int32
+	Msg  string
+}
+
+type Outcome interface {
+	Ready | Failure
+}
+
+type Vault struct {
+	total    atomic.Int64
+	failNext bool
+}
+
+func OpenVault(initial int64, failOnClose bool) *Vault {
+	v := &Vault{failNext: failOnClose}
+	v.total.Store(initial)
+	return v
+}
+
+func MaybeVault(present bool, initial int64) *Vault? {
+	if !present {
+		return nil
+	}
+	return OpenVault(initial, false)
+}
+
+func (v *Vault) Add(delta int64) int64 {
+	return v.total.Add(delta)
+}
+
+func (v *Vault) Close() error {
+	if v.failNext {
+		return errors.New("close failed")
+	}
+	return nil
+}
+
+type Scalars struct {
+	B   bool
+	I8  int8
+	I16 int16
+	I32 int32
+	I64 int64
+	I   int
+	U8  uint8
+	U16 uint16
+	U32 uint32
+	U64 uint64
+	U   uint
+	F32 float32
+	F64 float64
+}
+
+func EchoScalars(s Scalars) (Scalars, error) {
+	if !s.B {
+		return Scalars{}, errors.New("disabled")
+	}
+	return s, nil
+}
+
+func RoundTripPair(p Pair, bonus int64?) Pair {
+	out := p
+	if b := bonus ?? 0; b != 0 {
+		out.Values = append(out.Values, int32(b))
+	}
+	return out
+}
+
+func FlipOutcome(in Outcome?) Outcome? {
+	if in == nil {
+		return nil
+	}
+	switch v := in.(type) {
+	case Ready:
+		_ = v
+		return Outcome(Failure{Code: 7, Msg: "flipped"})
+	case Failure:
+		return Outcome(Ready{})
+	}
+	return nil
+}
+
+func WaitCancel(ctx context.Context) (string, error) {
+	<-ctx.Done()
+	return "", ctx.Err()
+}
+
+func Numbers(n int) iter.Seq[int64] {
+	for i := range n {
+		yield int64(i * 10)
+	}
+}
+
+func FallibleStream(ctx context.Context, failAt int, blockAfter int) iter.Seq2[int32, error] {
+	for i := 0; ; i++ {
+		if blockAfter >= 0 && i >= blockAfter {
+			<-ctx.Done()
+			return
+		}
+		if i == failAt {
+			yield 0, errors.New("stream boom")
+			return
+		}
+		yield int32(i+1), nil
+	}
+}
+
+func TriggerPanic(msg string) string {
+	panic(msg)
+}
+`,
+	})
+
+	withTestToolchain(t, sdkDir)
+	hostSlice := sliceSpec{name: "host", goos: runtime.GOOS, goarch: runtime.GOARCH}
+	loaded, err := loadSlice(t.Context(), ".", hostSlice)
+	if err != nil {
+		t.Fatalf("loadSlice: %v", err)
+	}
+	plan, err := compilePlan(&config{
+		output: filepath.Join(root, "out"),
+		target: targetIOS,
+		format: "swift-package",
+		slices: []sliceSpec{hostSlice},
+	}, loaded)
+	if err != nil {
+		t.Fatalf("compilePlan: %v", err)
+	}
+
+	if strings.Contains(string(plan.bridge), `"fmt"`) || strings.Contains(string(plan.bridge), `"reflect"`) {
+		t.Fatalf("generated bridge unexpectedly imports fmt or reflect:\n%s", plan.bridge)
+	}
+	if plan.schemaAPI() != "Live" {
+		t.Fatalf("unexpected APIName %q", plan.schemaAPI())
+	}
+
+	schema, err := buildSchema(loaded)
+	if err != nil {
+		t.Fatalf("buildSchema: %v", err)
+	}
+	opIDs := map[string]int{}
+	for _, op := range schema.AllOps {
+		key := op.GoName
+		if op.Recv != nil {
+			key = op.Recv.Name + "." + op.GoName
+		}
+		opIDs[key] = op.ID
+	}
+
+	bridgeDir := filepath.Join(root, "bridge")
+	workData, err := workFileData(bridgeDir, plan.roots)
+	if err != nil {
+		t.Fatalf("workFileData: %v", err)
+	}
+
+	cHarness := fmt.Sprintf(`package main
+
+/*
+#include <stdint.h>
+#include <stdlib.h>
+
+extern void *%[1]s_Call(int32_t op, int64_t token, void *inPtr, int32_t inLen, int32_t *outLen);
+extern void %[1]s_Free(void *ptr);
+
+static void *invoke_abi(int32_t op, int64_t token, void *inPtr, int32_t inLen, int32_t *outLen) {
+	return %[1]s_Call(op, token, inPtr, inLen, outLen);
+}
+
+static void release_abi(void *ptr) {
+	%[1]s_Free(ptr);
+}
+*/
+import "C"
+import "unsafe"
+
+func invokeOverCABI(op int32, token int64, payload []byte) []byte {
+	var inPtr unsafe.Pointer
+	if len(payload) > 0 {
+		inPtr = C.CBytes(payload)
+		defer C.free(inPtr)
+	}
+	var outLen C.int32_t
+	outPtr := C.invoke_abi(C.int32_t(op), C.int64_t(token), inPtr, C.int32_t(len(payload)), &outLen)
+	defer C.release_abi(outPtr)
+	if outPtr == nil || outLen <= 0 {
+		return nil
+	}
+	return C.GoBytes(outPtr, C.int(outLen))
+}
+`, plan.symPrefix)
+
+	wireTest := fmt.Sprintf(`package main
+
+import (
+	"bytes"
+	"math"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	opEchoScalars    = %d
+	opFallibleStream = %d
+	opFlipOutcome    = %d
+	opMaybeVault     = %d
+	opNumbers        = %d
+	opOpenVault      = %d
+	opRoundTripPair  = %d
+	opTriggerPanic   = %d
+	opWaitCancel     = %d
+	opVaultAdd       = %d
+)
+
+func mustOK(t *testing.T, reply []byte) *_logosReader {
+	t.Helper()
+	r := &_logosReader{b: reply}
+	tag := r.get(1)
+	if tag != 0 {
+		msg := string(r.take(r.count()))
+		t.Fatalf("unexpected non-OK tag %%d: %%s", tag, msg)
+	}
+	return r
+}
+
+func mustErr(t *testing.T, reply []byte) string {
+	t.Helper()
+	r := &_logosReader{b: reply}
+	tag := r.get(1)
+	if tag != 1 {
+		t.Fatalf("expected error tag 1, got %%d", tag)
+	}
+	msg := string(r.take(r.count()))
+	r.end()
+	return msg
+}
+
+func TestCABIWireProtocol(t *testing.T) {
+	// 1. Scalars including negative ints and custom NaN bit pattern.
+	u64s := func(v int64) uint64 { return uint64(v) }
+	nanBits := uint64(0x7ff8000000123456)
+	nanVal := math.Float64frombits(nanBits)
+	w := &_logosWriter{}
+	w.put(1, 1)
+	w.put(u64s(-12), 1)
+	w.put(u64s(-3000), 2)
+	w.put(u64s(-70000), 4)
+	w.put(u64s(math.MinInt64), 8)
+	w.put(u64s(-99), 8)
+	w.put(250, 1)
+	w.put(65000, 2)
+	w.put(4000000000, 4)
+	w.put(math.MaxUint64, 8)
+	w.put(42, 8)
+	w.put(uint64(math.Float32bits(-1.5)), 4)
+	w.put(nanBits, 8)
+	r := mustOK(t, invokeOverCABI(opEchoScalars, 0, w.b))
+	if !bytes.Equal(r.take(len(w.b)), w.b) {
+		t.Fatalf("EchoScalars wire round-trip mismatch")
+	}
+	r.end()
+	_ = nanVal
+
+	// 2. Structs, slices, maps, []byte, and OptStruct Some/None.
+	pw := &_logosWriter{}
+	pw.count(4)
+	pw.b = append(pw.b, "demo"...)
+	pw.count(2)
+	pw.put(10, 4)
+	pw.put(u64s(-20), 4)
+	pw.count(1)
+	pw.count(2)
+	pw.b = append(pw.b, "ok"...)
+	pw.put(512, 2)
+	pw.count(3)
+	pw.b = append(pw.b, 1, 2, 3)
+	// bonus: Some(99)
+	pw.put(1, 1)
+	pw.put(99, 8)
+
+	pr := mustOK(t, invokeOverCABI(opRoundTripPair, 0, pw.b))
+	if gotLabel := string(pr.take(pr.count())); gotLabel != "demo" {
+		t.Fatalf("label = %%q, want demo", gotLabel)
+	}
+	if n := pr.count(); n != 3 {
+		t.Fatalf("values len = %%d, want 3", n)
+	}
+	_ = pr.get(4)
+	_ = pr.get(4)
+	if third := int32(pr.get(4)); third != 99 {
+		t.Fatalf("third value = %%d, want 99", third)
+	}
+	if mapLen := pr.count(); mapLen != 1 {
+		t.Fatalf("map len = %%d, want 1", mapLen)
+	}
+	_ = pr.take(pr.count())
+	if score := uint16(pr.get(2)); score != 512 {
+		t.Fatalf("score = %%d, want 512", score)
+	}
+	if raw := pr.take(pr.count()); !bytes.Equal(raw, []byte{1, 2, 3}) {
+		t.Fatalf("raw = %%v, want [1 2 3]", raw)
+	}
+	pr.end()
+
+	// 3. Closed union + unit struct Ready{} + OptNil nil/non-nil.
+	if rNil := mustOK(t, invokeOverCABI(opFlipOutcome, 0, []byte{0})); rNil.get(1) != 0 {
+		t.Fatal("expected nil Outcome? to stay nil")
+	}
+	uw := &_logosWriter{b: []byte{1}}
+	uw.count(0) // variant 0: Ready{} (0-byte unit struct)
+	ur := mustOK(t, invokeOverCABI(opFlipOutcome, 0, uw.b))
+	if ur.get(1) != 1 || ur.count() != 1 {
+		t.Fatal("expected Some(Failure) variant 1")
+	}
+	if code := int32(ur.get(4)); code != 7 {
+		t.Fatalf("Failure.Code = %%d, want 7", code)
+	}
+	if msg := string(ur.take(ur.count())); msg != "flipped" {
+		t.Fatalf("Failure.Msg = %%q, want flipped", msg)
+	}
+	ur.end()
+
+	// 4. Nilable handle (*Vault?) + stateful handle methods + concurrent calls + Close() error + use-after-close.
+	mw := &_logosWriter{}
+	mw.put(0, 1)
+	mw.put(0, 8)
+	mr := mustOK(t, invokeOverCABI(opMaybeVault, 0, mw.b))
+	if mr.get(1) != 0 {
+		t.Fatal("expected MaybeVault(false) == nil")
+	}
+	mr.end()
+
+	vw := &_logosWriter{}
+	vw.put(100, 8)
+	vw.put(1, 1) // failOnClose = true
+	vr := mustOK(t, invokeOverCABI(opOpenVault, 0, vw.b))
+	handleID := int64(vr.get(8))
+	vr.end()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			aw := &_logosWriter{}
+			aw.put(uint64(handleID), 8)
+			aw.put(5, 8)
+			ar := mustOK(t, invokeOverCABI(opVaultAdd, 0, aw.b))
+			_ = ar.get(8)
+			ar.end()
+		}()
+	}
+	wg.Wait()
+
+	aw := &_logosWriter{}
+	aw.put(uint64(handleID), 8)
+	aw.put(0, 8)
+	ar := mustOK(t, invokeOverCABI(opVaultAdd, 0, aw.b))
+	if total := int64(ar.get(8)); total != 140 {
+		t.Fatalf("concurrent Vault total = %%d, want 140", total)
+	}
+	ar.end()
+
+	if errMsg := mustErr(t, invokeOverCABI(-5, handleID, nil)); errMsg != "close failed" {
+		t.Fatalf("Close() error = %%q, want 'close failed'", errMsg)
+	}
+	// Second close is idempotent.
+	mustOK(t, invokeOverCABI(-5, handleID, nil)).end()
+	// Use after close surfaces an error frame instead of crashing.
+	if errMsg := mustErr(t, invokeOverCABI(opVaultAdd, 0, aw.b)); !strings.Contains(errMsg, "Vault handle is closed") {
+		t.Fatalf("use-after-close msg = %%q, want 'Vault handle is closed'", errMsg)
+	}
+
+	// 5. Cancellable context.Context call.
+	tokR := mustOK(t, invokeOverCABI(-4, 0, nil))
+	token := int64(tokR.get(8))
+	tokR.end()
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		invokeOverCABI(-1, token, nil)
+	}()
+	if errMsg := mustErr(t, invokeOverCABI(opWaitCancel, token, nil)); !strings.Contains(errMsg, "canceled") {
+		t.Fatalf("WaitCancel err = %%q, want context canceled", errMsg)
+	}
+	mustOK(t, invokeOverCABI(-6, token, nil)).end()
+
+	// 6. Pull-backed infallible stream (iter.Seq[int64]).
+	nw := &_logosWriter{}
+	nw.put(3, 8)
+	nr := mustOK(t, invokeOverCABI(opNumbers, 0, nw.b))
+	seqHandle := int64(nr.get(8))
+	nr.end()
+	for idx, want := range []int64{0, 10, 20} {
+		itemR := mustOK(t, invokeOverCABI(-2, seqHandle, nil))
+		if got := int64(itemR.get(8)); got != want {
+			t.Fatalf("Numbers[%%d] = %%d, want %%d", idx, got, want)
+		}
+		itemR.end()
+	}
+	if eof := invokeOverCABI(-2, seqHandle, nil); len(eof) != 1 || eof[0] != 2 {
+		t.Fatalf("expected EOF frame [2], got %%v", eof)
+	}
+	mustOK(t, invokeOverCABI(-3, seqHandle, nil)).end()
+
+	// 7. Fallible stream yielding item then error.
+	fw := &_logosWriter{}
+	fw.put(1, 8)            // failAt = 1
+	fw.put(u64s(-1), 8)   // blockAfter = -1
+	fr := mustOK(t, invokeOverCABI(opFallibleStream, 0, fw.b))
+	fHandle := int64(fr.get(8))
+	fr.end()
+	firstItem := mustOK(t, invokeOverCABI(-2, fHandle, nil))
+	if v := int32(firstItem.get(4)); v != 1 {
+		t.Fatalf("first fallible item = %%d, want 1", v)
+	}
+	if errMsg := mustErr(t, invokeOverCABI(-2, fHandle, nil)); errMsg != "stream boom" {
+		t.Fatalf("fallible stream error = %%q, want 'stream boom'", errMsg)
+	}
+	mustOK(t, invokeOverCABI(-3, fHandle, nil)).end()
+
+	// 8. Mid-stream cancellation while blocked on <-ctx.Done() must unblock next() promptly.
+	bw := &_logosWriter{}
+	bw.put(99, 8) // failAt = 99
+	bw.put(0, 8)  // block immediately on pull
+	br := mustOK(t, invokeOverCABI(opFallibleStream, 0, bw.b))
+	bHandle := int64(br.get(8))
+	br.end()
+	done := make(chan []byte, 1)
+	go func() {
+		done <- invokeOverCABI(-2, bHandle, nil)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	mustOK(t, invokeOverCABI(-3, bHandle, nil)).end()
+	select {
+	case reply := <-done:
+		if len(reply) != 1 || reply[0] != 2 {
+			t.Fatalf("blocked pull after stop = %%v, want [2]", reply)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream stop deadlocked while pull was in flight")
+	}
+
+	// 9. Panic recovery without fmt/reflect.
+	panW := &_logosWriter{}
+	panW.count(4)
+	panW.b = append(panW.b, "ouch"...)
+	if errMsg := mustErr(t, invokeOverCABI(opTriggerPanic, 0, panW.b)); errMsg != "panic: ouch" {
+		t.Fatalf("panic recovery = %%q, want 'panic: ouch'", errMsg)
+	}
+}
+`,
+		opIDs["EchoScalars"],
+		opIDs["FallibleStream"],
+		opIDs["FlipOutcome"],
+		opIDs["MaybeVault"],
+		opIDs["Numbers"],
+		opIDs["OpenVault"],
+		opIDs["RoundTripPair"],
+		opIDs["TriggerPanic"],
+		opIDs["WaitCancel"],
+		opIDs["Vault.Add"],
+	)
+
+	if err := os.WriteFile(filepath.Join(root, "go.work"), workData, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeTestFiles(t, bridgeDir, map[string]string{
+		"go.mod":       "module example.com/live/logosbindbridge\n\ngo 1.27\n",
+		"bridge.go":    string(plan.bridge),
+		"c_harness.go": cHarness,
+		"wire_test.go": wireTest,
+	})
+
+	goTool := testenv.GoToolPath(t)
+	cmd := exec.CommandContext(t.Context(), goTool, "test", "-race", "-count=1", ".")
+	cmd.Args[0] = "logos"
+	cmd.Dir = bridgeDir
+	cmd.Env = append(os.Environ(),
+		"GOWORK="+filepath.Join(root, "go.work"),
+		"CGO_ENABLED=1",
+		"GOPROXY=off",
+		"GOTOOLCHAIN=local",
+		"GOENV=off",
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("live CGo bridge wire test failed: %v\n%s", err, out)
+	}
+}
+
+func (p *preparedPlan) schemaAPI() string {
+	const marker = "public enum "
+	s := string(p.swift)
+	_, rest, ok := strings.Cut(s, marker)
+	if !ok {
+		return ""
+	}
+	name, _, _ := strings.Cut(rest, " ")
+	return name
+}
+
+func TestGeneratedKotlinSwiftAndCSyntax(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping codegen test in -short mode")
+	}
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"go.mod":     "module example.com/demo\n\ngo 1.27\n",
+		"logos.toml": "[build]\ncgo = \"forbid\"\n",
+		"demo.lgo": `package demo
 
 import (
 	"context"
 	"iter"
 )
 
-type ID string
-
-type Node struct {
-	ID       ID
-	Weight   float32
-	Children []Node
-	Tags     map[string]uint16
-	Raw      []byte
+type Demo struct {
+	Self string
 }
 
-func Walk(ctx context.Context, n Node, deep bool) (Node, error) { return n, nil }
-func Each(ctx context.Context, n int) iter.Seq2[Node, error]    { return nil }
-func Count(n int8) iter.Seq[int64]                              { return nil }
-func Reset()                                                    {}
-`
-	imports := importer.Default()
-	bound := checkSource(t, imports, src)
-	b, err := generate(bound, "com.example.my_sdk", "logosp")
-	if err != nil {
-		t.Fatal(err)
-	}
+type Ready struct{}
 
-	// Type-check the bridge against the package it binds, with the cgo
-	// export reduced to nothing.
-	bridge, _, ok := strings.Cut(string(b.bridge), "//export LogosBindCall")
-	if !ok {
-		t.Fatal("bridge exports no entry point")
-	}
-	_, dispatch, ok := strings.Cut(string(b.bridge), "func main() {}")
-	if !ok {
-		t.Fatal("bridge has no main function")
-	}
-	bridge = bridge + "func main() {}\n" + dispatch
-	head, tail, ok := strings.Cut(bridge, "import \"C\"")
-	if !ok {
-		t.Fatal("bridge does not use cgo")
-	}
-	bridge = head + strings.Replace(tail, "\t\"unsafe\"\n", "", 1)
-
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "bridge.go", bridge, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conf := types.Config{Importer: sourceImporter{imports, bound}}
-	if _, err := conf.Check("main", fset, []*ast.File{f}, nil); err != nil {
-		t.Fatalf("%v\n%s", err, bridge)
-	}
-
-	bridgeText := string(b.bridge)
-	started := strings.Index(bridgeText, "return logosStart(cancel, func(emit func([]byte) bool) {")
-	factory := strings.Index(bridgeText, "seq := target.Count(a0)")
-	if started < 0 || factory < started {
-		t.Errorf("sequence factory runs before its cancellation handle:\n%s", b.bridge)
-	}
-	if !strings.Contains(string(b.shim), "Java_com_example_my_1sdk_LogosNative_call(") {
-		t.Errorf("JNI symbol does not escape the underscore:\n%s", b.shim)
-	}
-	for _, want := range []string{
-		"suspend fun `walk`(`n`: Node, `deep`: Boolean): Node",
-		"fun `each`(`n`: Long): Flow<Node>",
-		"fun `count`(`n`: Byte): Flow<Long>",
-		"data class Node(val `iD`: String, val `weight`: Float, val `children`: List<Node>, val `tags`: Map<String, UShort>, val `raw`: ByteArray)",
-	} {
-		if !strings.Contains(string(b.kotlin), want) {
-			t.Errorf("Kotlin bindings lack %q:\n%s", want, b.kotlin)
-		}
-	}
+type Box struct {
+	Owner *Session
 }
 
-func TestGeneratedKotlinAvoidsRuntimeNameCollisions(t *testing.T) {
-	const src = `package reader
+type Outcome interface {
+	Ready | Demo | Box
+}
 
-type Writer struct { Value int32 }
+type Session struct {
+	id int
+}
 
-func F(w Writer) Writer { return w }
-`
-	bound := checkSource(t, importer.Default(), src)
-	b, err := generate(bound, "com.example", "logosp")
+func OpenSession(self string) (*Session, error) {
+	_ = self
+	return &Session{id: 1}, nil
+}
+
+func (s *Session) Deinit() {}
+
+func (s *Session) Ping(ctx context.Context, payload Outcome) error {
+	_ = ctx
+	_ = payload
+	return nil
+}
+
+func (s *Session) Close() error { return nil }
+
+func Ticks() iter.Seq[Ready] {
+	yield Ready{}
+}
+
+func Events() iter.Seq2[Outcome, error] {
+	yield Outcome(Ready{}), nil
+}
+`,
+	})
+
+	withTestToolchain(t, dir)
+	hostSlice := sliceSpec{name: "host", goos: runtime.GOOS, goarch: runtime.GOARCH}
+	loaded, err := loadSlice(t.Context(), ".", hostSlice)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("loadSlice: %v", err)
 	}
-	kt := string(b.kotlin)
+
+	androidPlan, err := compilePlan(&config{
+		output:  filepath.Join(dir, "out.aar"),
+		target:  targetAndroid,
+		format:  "aar",
+		slices:  []sliceSpec{hostSlice},
+		javaPkg: "com.my_org.in.demo",
+	}, loaded)
+	if err != nil {
+		t.Fatalf("compilePlan(android): %v", err)
+	}
+
+	kt := string(androidPlan.kotlin)
 	for _, want := range []string{
-		"object Reader {",
-		"data class Writer(",
-		"internal class LogosWriter",
-		"private fun enc0(w: LogosWriter",
+		"package com.my_org.`in`.demo",
+		"class LogosGoException(message: String) : Exception(message)",
+		"class Ready {",
+		"data class Demo(val `self`: String)",
+		"sealed interface Outcome {",
+		"data class Ready(val value: com.my_org.`in`.demo.Ready) : Outcome",
+		"class Session internal constructor(handle: Long) : AutoCloseable {",
+		"java.util.concurrent.atomic.AtomicLong(handle)",
+		"object DemoBindings {",
+		"suspend fun `ping`",
+		"fun `ticks`(): Flow<Ready>",
+		"fun `events`(): Flow<Outcome>",
 	} {
 		if !strings.Contains(kt, want) {
-			t.Errorf("Kotlin bindings lack %q:\n%s", want, kt)
+			t.Errorf("Kotlin output missing %q:\n%s", want, kt)
 		}
 	}
-}
+	if strings.Contains(kt, "Cleaner") {
+		t.Errorf("Kotlin output must not use API 33+ java.lang.ref.Cleaner:\n%s", kt)
+	}
 
-func TestGeneratedKotlinAPIObjectAvoidsDataClassCollision(t *testing.T) {
-	const src = `package p
+	jniC := string(androidPlan.jniShim)
+	wantJNIFn := "Java_com_my_1org_in_demo__1LogosNative_call"
+	if !strings.Contains(jniC, wantJNIFn) {
+		t.Fatalf("JNI shim missing %q:\n%s", wantJNIFn, jniC)
+	}
 
-type P struct { Value int32 }
-
-func F(p P) P { return p }
-`
-	bound := checkSource(t, importer.Default(), src)
-	b, err := generate(bound, "com.example", "logosp")
+	iosPlan, err := compilePlan(&config{
+		output:   filepath.Join(dir, "DemoPkg"),
+		target:   targetIOS,
+		format:   "swift-package",
+		slices:   []sliceSpec{hostSlice},
+		swiftMod: "DemoKit",
+	}, loaded)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("compilePlan(ios): %v", err)
 	}
-	if !strings.Contains(string(b.kotlin), "object PBindings {") {
-		t.Errorf("API object does not avoid the data class:\n%s", b.kotlin)
-	}
-}
 
-func TestGeneratedKotlinAPIObjectAvoidsRuntimeCollision(t *testing.T) {
-	const src = `package logosReader
-
-func F() {}
-`
-	bound := checkSource(t, importer.Default(), src)
-	b, err := generate(bound, "com.example", "logosp")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(b.kotlin), "object LogosReaderBindings {") {
-		t.Errorf("API object does not avoid the runtime class:\n%s", b.kotlin)
-	}
-}
-
-func TestGenerateRejectsRuntimeTypeNames(t *testing.T) {
-	const src = `package p
-
-type LogosWriter struct { Value int32 }
-
-func F(v LogosWriter) LogosWriter { return v }
-`
-	bound := checkSource(t, importer.Default(), src)
-	if _, err := generate(bound, "com.example", "logosp"); err == nil || !strings.Contains(err.Error(), "reserved by the generated runtime") {
-		t.Fatalf("generate error = %v", err)
-	}
-}
-
-type sourceImporter struct {
-	types.Importer
-	bound *types.Package
-}
-
-func (s sourceImporter) Import(path string) (*types.Package, error) {
-	if path == s.bound.Path() {
-		return s.bound, nil
-	}
-	return s.Importer.Import(path)
-}
-
-func TestGenerateRejectsUnsupportedExports(t *testing.T) {
-	for name, decl := range map[string]string{
-		"pointer":       "func F(*int) {}",
-		"interface":     "func F() any { return nil }",
-		"channel":       "func F(chan int) {}",
-		"hidden field":  "type T struct{ n int }\nfunc F(T) {}",
-		"two values":    "func F() (int, int) { return 0, 0 }",
-		"generic":       "func F[T any](T) {}",
-		"nothing bound": "func f() {}",
+	sw := string(iosPlan.swift)
+	for _, want := range []string{
+		"import LogosDemoKitFFI",
+		"public struct LogosGoError: Error, LocalizedError, CustomStringConvertible, Sendable, Equatable",
+		"public struct Ready: Sendable, Equatable {\n    public init() {}\n}",
+		"public struct Demo: Sendable, Equatable {",
+		"public init(`self` _selfVal: String)",
+		"public struct Box: Sendable {",
+		"public indirect enum Outcome: Sendable {",
+		"public final class Session: @unchecked Sendable {",
+		"public func close() throws {",
+		"public func deinit_() {",
+		"public func ping(`payload`: Outcome) async throws",
+		"public enum DemoBindings {",
+		"public static func openSession(`self` _selfArg: String) throws -> Session",
+		"public static func ticks() -> AsyncStream<Ready>",
+		"public static func events() -> AsyncThrowingStream<Outcome, Error>",
+		"private final class _LogosReader: @unchecked Sendable {",
 	} {
-		if _, err := generate(checkSource(t, importer.Default(), "package p\n"+decl), "go.p", "logosp"); err == nil {
-			t.Errorf("%s: %q was bound", name, decl)
+		// Parameter labels without keywords are not backticked, so normalize check for payload/self.
+		check := strings.ReplaceAll(want, "`payload`", "payload")
+		if !strings.Contains(sw, check) {
+			t.Errorf("Swift output missing %q:\n%s", check, sw)
+		}
+	}
+	for _, forbidden := range []string{"try try ", "try! try! ", "public struct Box: Sendable, Equatable", "public indirect enum Outcome: Sendable, Equatable"} {
+		if strings.Contains(sw, forbidden) {
+			t.Errorf("Swift output contains invalid construct %q:\n%s", forbidden, sw)
+		}
+	}
+
+	// Verify distinct import paths with identical short package names get distinct C ABI symbols.
+	otherLoaded := *loaded
+	otherLoaded.importPath = "example.org/other/demo"
+	otherPlan, err := compilePlan(&config{
+		output: filepath.Join(dir, "OtherPkg"),
+		target: targetIOS,
+		format: "swift-package",
+		slices: []sliceSpec{hostSlice},
+	}, &otherLoaded)
+	if err != nil {
+		t.Fatalf("compilePlan(other): %v", err)
+	}
+	if iosPlan.symPrefix == otherPlan.symPrefix {
+		t.Fatalf("duplicate C symbol prefix %q across distinct packages", iosPlan.symPrefix)
+	}
+
+	// Syntax-check generated C header and JNI C shim if a C compiler is available.
+	if cc, err := exec.LookPath("cc"); err == nil {
+		cDir := t.TempDir()
+		headerPath := filepath.Join(cDir, iosPlan.cModule+".h")
+		jniStub := `typedef void* jobject;
+typedef void* jbyteArray;
+typedef int jint;
+typedef int jsize;
+typedef long long jlong;
+typedef signed char jbyte;
+typedef unsigned char jboolean;
+#define JNIEXPORT
+#define JNICALL
+#define JNI_ABORT 2
+struct JNINativeInterface {
+	jsize (*GetArrayLength)(const struct JNINativeInterface**, jbyteArray);
+	jbyte* (*GetByteArrayElements)(const struct JNINativeInterface**, jbyteArray, jboolean*);
+	void (*ReleaseByteArrayElements)(const struct JNINativeInterface**, jbyteArray, jbyte*, jint);
+	jbyteArray (*NewByteArray)(const struct JNINativeInterface**, jsize);
+	void (*SetByteArrayRegion)(const struct JNINativeInterface**, jbyteArray, jsize, jsize, const jbyte*);
+};
+typedef const struct JNINativeInterface* JNIEnv;
+`
+		jniPath := filepath.Join(cDir, "jni_shim.c")
+		if err := os.WriteFile(headerPath, iosPlan.cHeader, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(cDir, "jni.h"), []byte(jniStub), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(jniPath, androidPlan.jniShim, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		for _, args := range [][]string{
+			{"-fsyntax-only", "-Wall", "-Wextra", "-Werror", headerPath},
+			{"-fsyntax-only", "-Wall", "-Wextra", "-Werror", "-I", cDir, jniPath},
+		} {
+			cmd := exec.CommandContext(t.Context(), cc, args...)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("cc %v failed: %v\n%s", args, err, out)
+			}
 		}
 	}
 }
