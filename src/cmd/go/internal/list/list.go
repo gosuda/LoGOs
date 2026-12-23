@@ -642,9 +642,6 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		SuppressEmbedFiles: !*listExport && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
 	}
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, pkgOpts, args)
-	if logosListNeedsLowered(pkgs) {
-		logosResolveEmbeds(pkgs)
-	}
 	if !*listE {
 		load.ReportLogosModuleDependencyErrors(pkgs)
 		w := 0
@@ -746,6 +743,9 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		for _, p := range pkgs {
 			stageLogosTestPackage(p)
 		}
+	}
+	if logosListNeedsLowered(pkgs) {
+		logosResolveEmbeds(pkgs)
 	}
 
 	// Do we need to run a build to gather information?
