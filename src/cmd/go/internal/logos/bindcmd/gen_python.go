@@ -790,7 +790,7 @@ func (g *pyGen) emitWirePyBody(dst *strings.Builder, op *bindFunc, pNames []stri
 	}
 	tokExpr := "0"
 	if op.WithContext {
-		tokExpr = "(0 if token is None else token.raw_id)"
+		tokExpr = "_ffi.cancel_token_id(token)"
 	}
 	fmt.Fprintf(dst, "%spayload = _ffi.wire_call(%d, %s, w.finish())\n", ind, op.OpID, tokExpr)
 	if len(op.Results) == 0 {
@@ -825,7 +825,7 @@ func (g *pyGen) emitStreamPyBody(dst *strings.Builder, op *bindFunc, pNames []st
 	}
 	tokExpr := "0"
 	if op.WithContext {
-		tokExpr = "(0 if token is None else token.raw_id)"
+		tokExpr = "_ffi.cancel_token_id(token)"
 	}
 	fmt.Fprintf(dst, "%spayload = _ffi.wire_call(%d, %s, w.finish())\n%sr = _ffi.WireReader(payload)\n%ssid = r.u64()\n%sr.ensure_end()\n%sreturn _ffi.Stream(sid, _dec_%d)\n",
 		ind, op.OpID, tokExpr, ind, ind, ind, ind, ecid)
@@ -1313,6 +1313,14 @@ class CancelToken:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+def cancel_token_id(token: CancelToken | None) -> int:
+    if token is None:
+        return 0
+    if isinstance(token, CancelToken):
+        return token.raw_id
+    raise TypeError("token must be a CancelToken or None")
 
 
 def _close_stream_quiet(sid: int) -> None:
