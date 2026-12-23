@@ -463,6 +463,34 @@ func TestGroupCompletionBeforeDelayedWatchdog(t *testing.T) {
 	})
 }
 
+func TestGroupDelayedWatchdogBeforeCompletionReportsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGroup(2)
+		release := make(chan struct{})
+		var site int
+		for range 2 {
+			site = nextLine()
+			g.spawn(func() { <-release })
+		}
+		synctest.Wait()
+		g.cancelled()
+		deliver := g.record.HoldWatchdog()
+		time.Sleep(stall)
+		deliver()
+
+		got := findingsAt(t, site)
+		if len(got) != 1 || got[0].Rule != "conc::group_child_stalled" {
+			t.Fatalf("after the held callback, want one stall for the spawn at line %d, got %+v", site, got)
+		}
+
+		close(release)
+		g.join()
+		if got := findingsAt(t, site); len(got) != 1 {
+			t.Errorf("after the overdue children completed, want one finding, got %+v", got)
+		}
+	})
+}
+
 func TestGroupChildThatReturnsBeforeItsStallDurationEndsIsSilent(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		g := newGroup(0)
