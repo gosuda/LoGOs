@@ -5,6 +5,7 @@
 package bindcmd
 
 import (
+	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
@@ -298,6 +299,77 @@ func Echo(n Node) Node { return n }
 	_, err := extractNativeSchema(bound, imports, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "recursive collection type") {
 		t.Fatalf("collection-only recursive error = %v", err)
+	}
+}
+
+func TestNativeSchemaNamedCollectionsKeepPointerProjection(t *testing.T) {
+	const srcTmpl = `package p
+
+type IntList []*int32
+type IntPair [2]*int32
+type IntMap map[string]*int32
+
+func %sList(v IntList) {}
+func %sPair(v IntPair) {}
+func %sMap(v IntMap) {}
+func %sList(v IntList) {}
+func %sPair(v IntPair) {}
+func %sMap(v IntMap) {}
+`
+	for _, tc := range []struct {
+		name     string
+		first    string
+		second   string
+		nullable string
+	}{
+		{name: "nullable first", first: "ANullable", second: "ZNonNil", nullable: "ANullable"},
+		{name: "non-nil first", first: "ANonNil", second: "ZNullable", nullable: "ZNullable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A LoGOs *int32 element is a non-nil pointer unless an opt
+			// fact marks it *int32? (nullable, nil element allowed).
+			factsText := "logos-facts 3\n"
+			for _, suffix := range []string{"List", "Pair", "Map"} {
+				factsText += fmt.Sprintf("opt %s%s P0.E\n", tc.nullable, suffix)
+			}
+			facts, err := parseLogosFacts([]byte(factsText))
+			if err != nil {
+				t.Fatal(err)
+			}
+			imports := importer.Default()
+			src := fmt.Sprintf(srcTmpl, tc.first, tc.first, tc.first, tc.second, tc.second, tc.second)
+			bound := checkSource(t, imports, src)
+			s, err := extractNativeSchema(bound, imports, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nonNilPrefix := tc.first
+			if tc.nullable == tc.first {
+				nonNilPrefix = tc.second
+			}
+			byName := map[string]*bindFunc{}
+			for _, fn := range s.Funcs {
+				byName[fn.Name] = fn
+			}
+			for _, suffix := range []string{"List", "Pair", "Map"} {
+				nullableFn := byName[tc.nullable+suffix]
+				nonNilFn := byName[nonNilPrefix+suffix]
+				if nullableFn == nil || nonNilFn == nil || len(nullableFn.Params) != 1 || len(nonNilFn.Params) != 1 {
+					t.Fatalf("%s funcs = %v, %v", suffix, nullableFn, nonNilFn)
+				}
+				nullable := nullableFn.Params[0].Type
+				nonNil := nonNilFn.Params[0].Type
+				if nullable.Elem == nil || nullable.Elem.Kind != kindOption {
+					t.Fatalf("%s nullable element = %+v, want kindOption", suffix, nullable.Elem)
+				}
+				if nonNil.Elem == nil || nonNil.Elem.Kind != kindNonNilPtr {
+					t.Fatalf("%s non-nil element = %+v, want kindNonNilPtr", suffix, nonNil.Elem)
+				}
+				if nullable == nonNil || nullable.Key == nonNil.Key {
+					t.Fatalf("%s projections interned together: nullable=%p %q nonNil=%p %q", suffix, nullable, nullable.Key, nonNil, nonNil.Key)
+				}
+			}
+		})
 	}
 }
 
