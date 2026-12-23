@@ -779,6 +779,19 @@ func logosAppendImportedMembers(name logosForeignName, out *[]LogosUnionMember, 
 		trimmed, ptr := strings.CutPrefix(member.Member, "*")
 		pkgPath, typeName, ok := strcompat.CutLast(trimmed, ".")
 		if !ok || pkgPath == "" || typeName == "" {
+			if obj := Universe.Lookup(trimmed); obj != nil {
+				if basic, ok := obj.Type().(*Basic); ok {
+					if seen[member.Member] {
+						continue
+					}
+					seen[member.Member] = true
+					memberType := Type(basic)
+					if ptr {
+						memberType = NewPointer(memberType)
+					}
+					*out = append(*out, LogosUnionMember{Type: memberType})
+				}
+			}
 			continue
 		}
 		nested := logosForeignName{pkgPath: pkgPath, typeName: typeName}
