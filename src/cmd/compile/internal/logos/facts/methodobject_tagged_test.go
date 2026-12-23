@@ -120,7 +120,7 @@ func TestTaggedMethodCodecGrammar(t *testing.T) {
 			if got := facts.ValidObject(tc.object); got != tc.valid {
 				t.Fatalf("ValidObject = %v, want %v", got, tc.valid)
 			}
-			wire := "logos-facts 4\nfingerprint 0102030405060708\nfn " + tc.object + " ParamMutated=0\n"
+			wire := "logos-facts 5\nfingerprint 0102030405060708\nfn " + tc.object + " ParamMutated=0\n"
 			out, err := facts.Decode([]byte(wire))
 			if !tc.valid {
 				if err == nil {

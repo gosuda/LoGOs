@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
@@ -56,8 +58,11 @@ func emitConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.
 		if name, ok := receiverPreservedName(pkg, info, d.decl); ok {
 			findOrCreateFnFact(f, name).ReceiverPreserved = true
 		}
-		if name, ok := receiverFieldWriteName(pkg, info, d.decl); ok {
-			findOrCreateFnFact(f, name).ReceiverFieldWrite = true
+		if name, fields, ok := receiverFieldWriteName(pkg, info, d.decl); ok {
+			fn := findOrCreateFnFact(f, name)
+			fn.ReceiverFieldWrite = true
+			fn.ReceiverWriteFields = fields
+			fn.ReceiverWriteFieldsKnown = true
 		}
 	}
 }
@@ -109,8 +114,11 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 			if name, ok := receiverPreservedName(pkg, info, d); ok {
 				findOrCreateFnFact(f, name).ReceiverPreserved = true
 			}
-			if name, ok := receiverFieldWriteName(pkg, info, d); ok {
-				findOrCreateFnFact(f, name).ReceiverFieldWrite = true
+			if name, fields, ok := receiverFieldWriteName(pkg, info, d); ok {
+				fn := findOrCreateFnFact(f, name)
+				fn.ReceiverFieldWrite = true
+				fn.ReceiverWriteFields = fields
+				fn.ReceiverWriteFieldsKnown = true
 			}
 			if len(d.Body.List) != 1 {
 				continue
@@ -154,62 +162,94 @@ func goAccessorName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) 
 // pure builtins. Such a method can copy references into or between receiver
 // fields, but it cannot write through a reference already stored in the
 // receiver or captured input.
-func receiverFieldWriteName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, bool) {
+func receiverFieldWriteName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, string, bool) {
 	obj, ok := lookupConstFunc(info, d, pkg)
 	if !ok || !obj.Exported() {
-		return "", false
+		return "", "", false
 	}
 	sig := obj.Type().(*types2.Signature)
 	if sig.Recv() == nil {
-		return "", false
+		return "", "", false
 	}
 	recv, ok := info.Defs[d.Recv.Name].(*types2.Var)
 	if !ok {
-		return "", false
+		return "", "", false
 	}
+	var paths [][]int
 	for _, stmt := range d.Body.List {
 		switch s := stmt.(type) {
 		case *syntax.AssignStmt:
 			lhs, ok := syntax.Unparen(s.Lhs).(syntax.Expr)
-			if !ok || s.Rhs == nil || !directReceiverField(info, lhs, recv) || !effectFreeExpr(info, s.Rhs) {
-				return "", false
+			path, direct := directReceiverFieldPath(info, lhs, recv)
+			if !ok || s.Rhs == nil || !direct || !effectFreeExpr(info, s.Rhs) {
+				return "", "", false
 			}
+			paths = append(paths, path)
 		case *syntax.ReturnStmt:
 			if s.Results != nil && !effectFreeExpr(info, s.Results) {
-				return "", false
+				return "", "", false
 			}
 		default:
-			return "", false
+			return "", "", false
 		}
 	}
-	return constFuncName(pkg, obj, sig), true
+	return constFuncName(pkg, obj, sig), receiverWriteFields(paths), true
 }
 
-func directReceiverField(info *types2.Info, e syntax.Expr, recv *types2.Var) bool {
+func directReceiverFieldPath(info *types2.Info, e syntax.Expr, recv *types2.Var) ([]int, bool) {
 	sel, ok := syntax.Unparen(e).(*syntax.SelectorExpr)
 	if !ok {
-		return false
+		return nil, false
 	}
 	rooted := false
 	switch base := syntax.Unparen(sel.X).(type) {
 	case *syntax.Name:
 		rooted = info.Uses[base] == recv
 	case *syntax.SelectorExpr:
-		if !directReceiverField(info, base, recv) {
-			return false
+		if _, ok := directReceiverFieldPath(info, base, recv); !ok {
+			return nil, false
 		}
 		if t := info.TypeOf(base); t == nil || isPointerType(t) {
-			return false
+			return nil, false
 		}
 	default:
-		return false
+		return nil, false
 	}
 	if !rooted {
 		if _, ok := syntax.Unparen(sel.X).(*syntax.Name); ok {
-			return false
+			return nil, false
 		}
 	}
-	return inlineReceiverSelection(info, sel, rooted)
+	selection := info.Selections[sel]
+	if selection == nil || !inlineReceiverSelection(info, sel, rooted) {
+		return nil, false
+	}
+	return slices.Clone(selection.Index()), true
+}
+
+func receiverWriteFields(paths [][]int) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	normalized := make([][]int, 0, len(paths))
+	for _, path := range paths {
+		if path != nil {
+			normalized = append(normalized, slices.Clone(path))
+		}
+	}
+	slices.SortFunc(normalized, slices.Compare)
+	out := make([]string, 0, len(normalized))
+	for i, path := range normalized {
+		if i != 0 && slices.Equal(path, normalized[i-1]) {
+			continue
+		}
+		parts := make([]string, len(path))
+		for i, index := range path {
+			parts[i] = strconv.Itoa(index)
+		}
+		out = append(out, strings.Join(parts, "."))
+	}
+	return strings.Join(out, ";")
 }
 
 func inlineReceiverSelection(info *types2.Info, sel *syntax.SelectorExpr, rooted bool) bool {

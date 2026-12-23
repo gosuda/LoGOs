@@ -15,7 +15,7 @@ import (
 )
 
 func dupHead() string {
-	return "logos-facts 4\nfingerprint 0001020304050607\n"
+	return "logos-facts 5\nfingerprint 0001020304050607\n"
 }
 
 func dupBase() string {
@@ -273,7 +273,7 @@ func TestDecodeRejectsMalformedShapes(t *testing.T) {
 
 func TestImportRejectsForgedDuplicate(t *testing.T) {
 	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
-	forged := "logos-facts 4\n" +
+	forged := "logos-facts 5\n" +
 		"fingerprint 0102030405060708\n" +
 		"fn F AlwaysNilError\n" +
 		"fn F MayYield=1\n"
@@ -294,7 +294,7 @@ func TestImportRejectsForgedDuplicate(t *testing.T) {
 
 func TestImportRejectsForgedCompositePath(t *testing.T) {
 	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
-	forged := "logos-facts 4\n" +
+	forged := "logos-facts 5\n" +
 		"fingerprint 0102030405060708\n" +
 		"constcomp M\n" +
 		"constmap M 16 .a[01]\nbearing 0\norder\n\n"
@@ -319,7 +319,7 @@ func FuzzDecode(f *testing.F) {
 		dupHead() + "fn F AlwaysNilError\nfn F MayYield=1\n",
 		dupHead() + "union U A|B\n",
 		"",
-		"logos-facts 4\n",
+		"logos-facts 5\n",
 		dupHead() + "constfn N 4\nwxyz",
 	}
 	for _, s := range seeds {

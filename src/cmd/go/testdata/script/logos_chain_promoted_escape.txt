@@ -55,6 +55,9 @@ stdout '^interior-helper: delivered=0 borrowed-open=true$'
 stdout '^generic-metadata: delivered=0 closed=true$'
 stdout '^imported-getter: delivered=0 closed=true$'
 stdout '^imported-preserved: delivered=0 closed=true$'
+stdout '^imported-scalar-setter: delivered=0$'
+stdout '^deferred-swap: delivered=0$'
+stdout '^recursive-scalar-setter: delivered=0$'
 stdout '^stat-file: delivered=0 closed=true$'
 stdout '^promoted-setter: delivered=0 closes=1$'
 stdout '^promoted-shared: delivered=0 borrowed-open=true$'
@@ -80,6 +83,18 @@ import (
 	"example.com/promoted/active"
 	"example.com/promoted/handles"
 )
+
+type recursiveHolder struct {
+	P     *handles.Counter
+	Depth int
+}
+
+func (h *recursiveHolder) SetDepth(n int) {
+	if n > 0 {
+		h.SetDepth(n - 1)
+	}
+	h.Depth = n
+}
 
 type probe struct{ attempts atomic.Int64 }
 
@@ -297,6 +312,9 @@ func main() {
 	genericMetadata(ctx)
 	importedGetter(ctx)
 	importedPreserved(ctx)
+	importedScalarSetter(ctx)
+	deferredSwap(ctx)
+	recursiveScalarSetter(ctx)
 	statFile(ctx)
 	promotedSetterCase(ctx)
 	promotedSharedCase(ctx)
@@ -1133,6 +1151,42 @@ func importedPreserved(ctx context.Context) {
 	fmt.Printf("imported-preserved: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
 }
 
+func importedScalarSetter(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: &handles.Counter{}}).filter(h => {
+		h.SetLabel(1)
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-scalar-setter: delivered=%d\n", len(got))
+}
+
+func deferredSwap(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: &handles.Counter{}}).filter(h => {
+		defer h.Swap()
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("deferred-swap: delivered=%d\n", len(got))
+}
+
+func recursiveScalarSetter(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &recursiveHolder{P: &handles.Counter{}}).filter(h => {
+		h.SetDepth(2)
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("recursive-scalar-setter: delivered=%d\n", len(got))
+}
+
 func statFile(ctx context.Context) {
 	var opened atomic.Pointer[os.File]
 	got, err := []int{0}.group(ctx, limit = 1).map(id => {
@@ -1276,9 +1330,14 @@ type Counter struct{ N int }
 
 func (c *Counter) Bump() { c.N = 1 }
 
-type Holder struct{ P, Q *Counter }
+type Holder struct {
+	P, Q  *Counter
+	Label int
+}
 
 func (h *Holder) Swap() { h.P = h.Q }
+
+func (h *Holder) SetLabel(n int) { h.Label = n }
 
 var current = &Handle{File: os.Stdin, Next: os.Stdin}
 
@@ -1308,9 +1367,14 @@ type Counter struct{ N int }
 
 func (c *Counter) Bump() { c.N = 1 }
 
-type Holder struct{ P, Q *Counter }
+type Holder struct {
+	P, Q  *Counter
+	Label int
+}
 
 func (h *Holder) Swap() { h.P = h.Q }
+
+func (h *Holder) SetLabel(n int) { h.Label = n }
 
 func (h *Handle) Name() string {
 	h.File = h.Next

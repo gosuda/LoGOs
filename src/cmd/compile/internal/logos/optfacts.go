@@ -56,6 +56,9 @@ func copyFuncReadonly(dst, src *types2.Func) {
 	dst.LogosFieldAccessor = src.Origin().LogosFieldAccessor
 	dst.LogosReceiverPreserved = src.Origin().LogosReceiverPreserved
 	dst.LogosReceiverFieldWrite = src.Origin().LogosReceiverFieldWrite
+	if fields, ok := src.Origin().LogosReceiverWriteFields(); ok {
+		dst.SetLogosReceiverWriteFields(fields)
+	}
 	if src.LogosReadonly() {
 		dst.SetLogosReadonly(true)
 	}
@@ -101,6 +104,8 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 		tp, rtp                   []byte
 		known, readonly, accessor bool
 		preserved, fieldWrite     bool
+		writeFields               string
+		writeFieldsKnown          bool
 	}
 	var pending []annotation
 	for _, rec := range fns {
@@ -108,7 +113,7 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 		if fn == nil || (!rec.HasAssert && !rec.Readonly && !rec.FieldAccessor && !rec.ReceiverPreserved && !rec.ReceiverFieldWrite) {
 			continue
 		}
-		entry := annotation{fn: fn, readonly: rec.Readonly, accessor: rec.FieldAccessor && rec.Readonly && !rec.ReceiverMutated, preserved: rec.ReceiverPreserved, fieldWrite: rec.ReceiverFieldWrite}
+		entry := annotation{fn: fn, readonly: rec.Readonly, accessor: rec.FieldAccessor && rec.Readonly && !rec.ReceiverMutated, preserved: rec.ReceiverPreserved, fieldWrite: rec.ReceiverFieldWrite, writeFields: rec.ReceiverWriteFields, writeFieldsKnown: rec.ReceiverWriteFieldsKnown}
 		if rec.HasAssert {
 			sig := fn.Signature()
 			tp, err := checkedAssertMask(rec.AssertTP, sig.TypeParams().Len())
@@ -138,6 +143,9 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 		}
 		if entry.fieldWrite {
 			entry.fn.LogosReceiverFieldWrite = true
+			if entry.writeFieldsKnown {
+				entry.fn.SetLogosReceiverWriteFields(entry.writeFields)
+			}
 		}
 	}
 	return nil

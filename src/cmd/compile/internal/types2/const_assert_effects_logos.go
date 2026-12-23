@@ -11,7 +11,9 @@ import (
 )
 
 type logosAssertEffects struct {
-	tp, rtp []byte
+	tp, rtp                  []byte
+	receiverWriteFields      string
+	receiverWriteFieldsKnown bool
 }
 
 var logosAssertZero = &logosAssertEffects{}

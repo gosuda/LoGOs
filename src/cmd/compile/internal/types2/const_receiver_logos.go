@@ -1332,6 +1332,21 @@ func logosReceiverFieldWrite(fn *Func) bool {
 	return false
 }
 
+func logosReceiverWriteFields(fn *Func) (string, bool) {
+	if fn == nil {
+		return "", false
+	}
+	if fields, ok := fn.LogosReceiverWriteFields(); ok {
+		return fields, true
+	}
+	if origin := fn.Origin(); origin != nil && origin != fn {
+		if fields, ok := origin.LogosReceiverWriteFields(); ok {
+			return fields, true
+		}
+	}
+	return "", false
+}
+
 type logosCallReadonlyDeferred struct {
 	check    *Checker
 	fn       *Func

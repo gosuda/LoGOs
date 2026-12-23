@@ -254,6 +254,7 @@ type logosChainProtection struct {
 	cutoff          syntax.Pos
 	encl            *syntax.BlockStmt
 	source          Type
+	exitCall        *syntax.CallExpr
 }
 
 func (check *Checker) logosChainConversion(call *syntax.CallExpr) bool {
@@ -360,13 +361,14 @@ func logosChainSet(v *logosChainValue, path []int, f *logosChainValue) *logosCha
 }
 
 type logosChainStore struct {
-	path     []int
-	rhsPath  []int
-	rhs      syntax.Expr
-	fromElem bool
-	pos      syntax.Pos
-	deref    bool
-	exact    bool
+	path      []int
+	rhsPath   []int
+	rhs       syntax.Expr
+	fromElem  bool
+	pos       syntax.Pos
+	deref     bool
+	exact     bool
+	deferCall *syntax.CallExpr
 }
 
 type logosChainUse struct {
@@ -384,6 +386,7 @@ type logosChainScan struct {
 	parent        map[Object]Object
 	active        map[syntax.Node]bool
 	calls         map[*syntax.CallExpr][]syntax.Expr
+	deferred      map[*syntax.CallExpr]bool
 	links         []logosChainLink
 	body          syntax.Node
 	literals      map[*syntax.CompositeLit]Object
@@ -731,6 +734,7 @@ func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, activ
 		}
 	}
 	s.calls = make(map[*syntax.CallExpr][]syntax.Expr)
+	s.deferred = make(map[*syntax.CallExpr]bool)
 	if active == nil {
 		active = make(map[syntax.Node]bool)
 	}
@@ -747,6 +751,11 @@ func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, activ
 			}
 			syntax.Inspect(n, func(inner syntax.Node) bool { return visit(inner, true) })
 			return false
+		}
+		if stmt, ok := n.(*syntax.CallStmt); ok && stmt.Tok == syntax.Defer {
+			if call, ok := syntax.Unparen(stmt.Call).(*syntax.CallExpr); ok {
+				s.deferred[call] = true
+			}
 		}
 		check.logosChainBind(s, n, nested)
 		return true
@@ -1307,15 +1316,16 @@ func (check *Checker) logosChainCallEffects(s *logosChainScan, call *syntax.Call
 }
 
 type logosChainEffect struct {
-	check  *Checker
-	scan   *logosChainScan
-	fn     *Func
-	sig    *Signature
-	body   *syntax.BlockStmt
-	call   *syntax.CallExpr
-	recv   syntax.Expr
-	embed  []int
-	offset int
+	check          *Checker
+	scan           *logosChainScan
+	fn             *Func
+	sig            *Signature
+	body           *syntax.BlockStmt
+	call           *syntax.CallExpr
+	recv           syntax.Expr
+	embed          []int
+	offset         int
+	localRecursion bool
 }
 
 func (check *Checker) logosChainCallRecv(fun syntax.Expr, call *syntax.CallExpr) (syntax.Expr, []int, int) {
@@ -1359,6 +1369,7 @@ func (check *Checker) logosChainEffectOf(s *logosChainScan, fun syntax.Expr, cal
 		body = check.logosChainMethodBody(fn)
 	}
 	if e.sig == nil || body == nil || s.active[body] {
+		e.localRecursion = body != nil && s.active[body] && fn != nil && fn.Pkg() == check.pkg
 		return e
 	}
 	params := e.sig.Params().Len()
@@ -1387,6 +1398,9 @@ func (e *logosChainEffect) replay(s *logosChainScan, dst logosChainLink, stores 
 	for _, st := range stores {
 		st.path = slices.Concat(dst.path, st.path)
 		st.pos = e.call.Pos()
+		if s.deferred[e.call] {
+			st.deferCall = e.call
+		}
 		s.stored[dst.root] = append(s.stored[dst.root], st)
 	}
 }
@@ -1516,10 +1530,18 @@ func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink)
 	}
 	dst.path = slices.Concat(dst.path, e.embed)
 	if e.scan == nil {
-		if e.fn == nil || e.check.logosImportedReadonly(e.fn) {
+		if e.fn == nil || e.check.logosImportedReadonly(e.fn) || e.localRecursion {
 			return false
 		}
-		e.replay(s, dst, logosChainImportedReceiverStores(recv.Type()))
+		var writes [][]int
+		if logosReceiverFieldWrite(e.fn) {
+			if encoded, ok := logosReceiverWriteFields(e.fn); ok {
+				if paths, valid := logosChainWriteFieldPaths(encoded); valid {
+					writes = paths
+				}
+			}
+		}
+		e.replay(s, dst, logosChainImportedReceiverStores(recv.Type(), writes))
 		return false
 	}
 	stores, aliases := e.writes(recv)
@@ -1527,13 +1549,44 @@ func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink)
 	return aliases && e.shares(recv.Type())
 }
 
-func logosChainImportedReceiverStores(t Type) []logosChainStore {
+func logosChainImportedReceiverStores(t Type, writes [][]int) []logosChainStore {
 	slots := logosChainShared(logosChainDeref(t))
 	stores := make([]logosChainStore, 0, len(slots))
 	for _, slot := range slots {
+		if writes != nil && !slices.ContainsFunc(writes, func(write []int) bool { return logosChainPathsOverlap(write, slot) }) {
+			continue
+		}
 		stores = append(stores, logosChainStore{path: slices.Clone(slot)})
 	}
 	return stores
+}
+
+func logosChainWriteFieldPaths(encoded string) ([][]int, bool) {
+	paths := make([][]int, 0)
+	if encoded == "" {
+		return paths, true
+	}
+	for _, text := range strings.Split(encoded, ";") {
+		if text == "" {
+			return nil, false
+		}
+		parts := strings.Split(text, ".")
+		path := make([]int, len(parts))
+		for i, part := range parts {
+			index, err := strconv.Atoi(part)
+			if err != nil || index < 0 || strconv.Itoa(index) != part {
+				return nil, false
+			}
+			path[i] = index
+		}
+		paths = append(paths, path)
+	}
+	return paths, true
+}
+
+func logosChainPathsOverlap(a, b []int) bool {
+	n := min(len(a), len(b))
+	return slices.Equal(a[:n], b[:n])
 }
 
 func (check *Checker) logosChainRebound(s *logosChainScan, obj *Var, body *syntax.BlockStmt) syntax.Pos {
@@ -1835,6 +1888,7 @@ type logosChainFlow struct {
 	activeNode   map[syntax.Node]bool
 	namedResults []*Var
 	cutoff       syntax.Pos
+	exitCall     *syntax.CallExpr
 }
 
 func (check *Checker) logosChainFlow(scan *logosChainScan) *logosChainFlow {
@@ -1895,9 +1949,22 @@ func (f *logosChainFlow) written(obj Object, v *logosChainValue) *logosChainValu
 		add(use.expr.Pos(), func() *logosChainValue { return f.value(use.expr).project([]int{use.slot}) })
 	}
 	for _, st := range f.scan.stores(obj) {
+		if !f.includesStore(st) {
+			continue
+		}
 		add(st.pos, func() *logosChainValue { return logosChainAt(st.path, f.stored(st)) })
 	}
 	return v
+}
+
+func (f *logosChainFlow) includesStore(st logosChainStore) bool {
+	if st.deferCall == nil {
+		return true
+	}
+	if f.exitCall == nil || st.deferCall == f.exitCall {
+		return false
+	}
+	return st.pos.Cmp(f.exitCall.Pos()) > 0
 }
 
 func (f *logosChainFlow) stored(st logosChainStore) *logosChainValue {
@@ -2998,7 +3065,9 @@ func (check *Checker) logosChainNoMutate(roots logosChainProtection, body syntax
 			}
 		case *syntax.CallExpr:
 			at := roots
-			if ordered[n] {
+			if roots.scan.deferred[n] {
+				at.exitCall = n
+			} else if ordered[n] {
 				at.cutoff = n.Pos()
 			}
 			check.logosChainMutatingCall(n, at)
@@ -3108,6 +3177,7 @@ func (check *Checker) logosChainReceiverValue(recv syntax.Expr, roots logosChain
 	flow.param = roots.param.root
 	flow.produced = roots.produced
 	flow.cutoff = roots.cutoff
+	flow.exitCall = roots.exitCall
 	return flow.value(recv).project(fields)
 }
 

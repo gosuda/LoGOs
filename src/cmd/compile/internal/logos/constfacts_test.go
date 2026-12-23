@@ -143,8 +143,14 @@ func (o *Outer) Promoted() {
 	if !fns["(*Box).Rename"].ReceiverFieldWrite {
 		t.Errorf("(*Box).Rename ReceiverFieldWrite = false, want true")
 	}
+	if got := fns["(*Box).Rename"].ReceiverWriteFields; got != "1" || !fns["(*Box).Rename"].ReceiverWriteFieldsKnown {
+		t.Errorf("(*Box).Rename ReceiverWriteFields = %q known=%t, want %q known=true", got, fns["(*Box).Rename"].ReceiverWriteFieldsKnown, "1")
+	}
 	if !count.ReceiverFieldWrite {
 		t.Errorf("(*Box).Count ReceiverFieldWrite = false, want true")
+	}
+	if count.ReceiverWriteFields != "" || !count.ReceiverWriteFieldsKnown {
+		t.Errorf("(*Box).Count ReceiverWriteFields = %q known=%t, want empty known=true", count.ReceiverWriteFields, count.ReceiverWriteFieldsKnown)
 	}
 	if fns["(*Box).Computed"].ReceiverFieldWrite {
 		t.Errorf("(*Box).Computed ReceiverFieldWrite = true, want false")

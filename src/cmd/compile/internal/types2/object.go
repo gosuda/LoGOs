@@ -530,6 +530,26 @@ func (obj *Func) LogosAssertEffects() (tp, rtp []byte, known bool) {
 // only. Callers: the package-end fixpoint on local declarations, and the
 // facts importer on cloned Funcs after a verified record; never
 // speculatively. It does not propagate to Origin or sibling clones.
+func (obj *Func) SetLogosReceiverWriteFields(fields string) {
+	if obj == nil {
+		return
+	}
+	var effects logosAssertEffects
+	if obj.logosAssert != nil {
+		effects = *obj.logosAssert
+	}
+	effects.receiverWriteFields = fields
+	effects.receiverWriteFieldsKnown = true
+	obj.logosAssert = &effects
+}
+
+func (obj *Func) LogosReceiverWriteFields() (string, bool) {
+	if obj == nil || obj.logosAssert == nil || !obj.logosAssert.receiverWriteFieldsKnown {
+		return "", false
+	}
+	return obj.logosAssert.receiverWriteFields, true
+}
+
 func (obj *Func) SetLogosAssertEffects(tp, rtp []byte, known bool) {
 	if obj == nil {
 		return
@@ -538,11 +558,16 @@ func (obj *Func) SetLogosAssertEffects(tp, rtp []byte, known bool) {
 		obj.logosAssert = nil
 		return
 	}
-	if len(tp) == 0 && len(rtp) == 0 {
+	if len(tp) == 0 && len(rtp) == 0 && (obj.logosAssert == nil || !obj.logosAssert.receiverWriteFieldsKnown) {
 		obj.logosAssert = logosAssertZero
 		return
 	}
-	obj.logosAssert = &logosAssertEffects{tp: tp, rtp: rtp}
+	effects := logosAssertEffects{tp: tp, rtp: rtp}
+	if obj.logosAssert != nil {
+		effects.receiverWriteFields = obj.logosAssert.receiverWriteFields
+		effects.receiverWriteFieldsKnown = obj.logosAssert.receiverWriteFieldsKnown
+	}
+	obj.logosAssert = &effects
 }
 
 // SetLogosReadonly sets the loGo/s readonly bit on obj only (no Origin
