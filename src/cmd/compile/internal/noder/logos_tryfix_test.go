@@ -183,6 +183,36 @@ func misplacedTryDiag(t *testing.T, diags []diagRecord) *diagRecord {
 	return found
 }
 
+func applyOnlyMisplacedTryFix(t *testing.T, src string) string {
+	t.Helper()
+	diags, exitCode := compileLgoJSON(t, src)
+	if exitCode == 0 {
+		t.Fatalf("expected compile failure on misplaced '?', got exit code 0")
+	}
+	var fix *diagFix
+	var span diagSpan
+	for i := range diags {
+		if diags[i].RuleID != misplacedTryRuleID {
+			continue
+		}
+		switch len(diags[i].AutofixCandidates) {
+		case 0:
+		case 1:
+			if fix != nil {
+				t.Fatalf("expected one autofix candidate across diagnostics, got another at diag %d", i)
+			}
+			fix = &diags[i].AutofixCandidates[0]
+			span = diags[i].Span
+		default:
+			t.Fatalf("expected at most one autofix candidate per diagnostic, got %+v", diags[i].AutofixCandidates)
+		}
+	}
+	if fix == nil {
+		t.Fatalf("expected one autofix candidate, got none: %+v", diags)
+	}
+	return applyFix(t, src, span, *fix)
+}
+
 func runLgoSource(t *testing.T, src string) {
 	t.Helper()
 	testenv.MustHaveGoRun(t)
@@ -1494,5 +1524,145 @@ func main() {
 	const wantOut = "casd\n6\nca\n0\n"
 	if got != wantOut {
 		t.Fatalf("applied candidate output = %q, want %q\nfixed source:\n%s", got, wantOut, fixedSrc)
+	}
+}
+
+func TestMisplacedTrySplitNestedExtraLevels(t *testing.T) {
+	const src = `package main
+
+var log string
+
+func a() (int, error) {
+	log += "a"
+	return 2, nil
+}
+
+func mid(x int) int {
+	log += "m"
+	return x * 2
+}
+
+func outer(x int) int {
+	log += "o"
+	return x + 10
+}
+
+func d() (int, error) {
+	log += "d"
+	return 3, nil
+}
+
+func compute() (int, error) {
+	v := outer(mid(a()?)) + d()?
+	return v, nil
+}
+
+func main() {
+	v, _ := compute()
+	println(log)
+	println(v)
+}
+`
+	fixedSrc := applyOnlyMisplacedTryFix(t, src)
+	got := runLgoSourceOut(t, fixedSrc)
+	const wantOut = "amod\n17\n"
+	if got != wantOut {
+		t.Fatalf("applied candidate output = %q, want %q\nfixed source:\n%s", got, wantOut, fixedSrc)
+	}
+}
+
+func TestMisplacedTrySplitNestedMultiResultCall(t *testing.T) {
+	const src = `package main
+
+var log string
+
+func pair() (int, int) {
+	log += "p"
+	return 2, 3
+}
+
+func sum(x, y int) int {
+	log += "s"
+	return x + y
+}
+
+func step() (int, error) {
+	log += "t"
+	return 42, nil
+}
+
+func compute() (int, error) {
+	v := sum(pair()) + step()?
+	return v, nil
+}
+
+func main() {
+	v, _ := compute()
+	println(log)
+	println(v)
+}
+`
+	fixedSrc := applyOnlyMisplacedTryFix(t, src)
+	got := runLgoSourceOut(t, fixedSrc)
+	const wantOut = "pst\n47\n"
+	if got != wantOut {
+		t.Fatalf("applied candidate output = %q, want %q\nfixed source:\n%s", got, wantOut, fixedSrc)
+	}
+}
+
+func TestMisplacedTrySplitUnevaluatedAndPointerSpreadRefused(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "unsafe_sizeof_operand",
+			src: `package main
+
+import "unsafe"
+
+func touch() int { return 1 }
+
+func step() (uintptr, error) { return 42, nil }
+
+func compute() (uintptr, error) {
+	v := unsafe.Sizeof(touch()) + step()?
+	return v, nil
+}
+`,
+		},
+		{
+			name: "pointer_spread_source",
+			src: `package main
+
+type State struct{ A int }
+
+var state = State{A: 1}
+
+func prefix() *State { return &state }
+
+func step() (int, error) {
+	state.A = 10
+	return 42, nil
+}
+
+func compute() (int, error) {
+	v := State{..prefix()}.A + step()?
+	return v, nil
+}
+`,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			diags, exitCode := compileLgoJSON(t, tc.src)
+			if exitCode == 0 {
+				t.Fatalf("expected compile failure on misplaced '?', got exit code 0")
+			}
+			d := misplacedTryDiag(t, diags)
+			if len(d.AutofixCandidates) != 0 {
+				t.Fatalf("expected no autofix candidate, got %+v", d.AutofixCandidates)
+			}
+		})
 	}
 }

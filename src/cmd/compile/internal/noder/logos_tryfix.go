@@ -659,6 +659,71 @@ func returnSplitSuffix(r splitRequest) (string, bool) {
 	return "", true
 }
 
+func callObject(info *types2.Info, call *syntax.CallExpr) types2.Object {
+	switch fun := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		return info.Uses[fun]
+	case *syntax.SelectorExpr:
+		return info.Uses[fun.Sel]
+	}
+	return nil
+}
+
+func pureBuiltinCall(info *types2.Info, call *syntax.CallExpr) bool {
+	obj := callObject(info, call)
+	if _, ok := obj.(*types2.Builtin); !ok {
+		return false
+	}
+	switch obj.Name() {
+	case "len", "cap", "min", "max", "real", "imag", "complex", "Sizeof", "Alignof", "Offsetof":
+		return true
+	}
+	return false
+}
+
+func callResultCount(info *types2.Info, call *syntax.CallExpr) int {
+	if tup, ok := info.TypeOf(call).(*types2.Tuple); ok && tup.Len() > 0 {
+		return tup.Len()
+	}
+	return 1
+}
+
+func insidePointerSpread(info *types2.Info, stmt syntax.Stmt, target syntax.Node) bool {
+	var stack []syntax.Node
+	inside := false
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n != target {
+			return true
+		}
+		for _, ancestor := range stack[:len(stack)-1] {
+			spread, ok := ancestor.(*syntax.SpreadExpr)
+			if !ok {
+				continue
+			}
+			typ := info.TypeOf(spread.X)
+			if typ == nil {
+				inside = true
+				continue
+			}
+			if types2.AsPointer(typ) != nil {
+				inside = true
+				continue
+			}
+			if _, isTypeParam := typ.(*types2.TypeParam); isTypeParam {
+				core := types2.CoreType(typ)
+				inside = inside || core == nil || types2.AsPointer(core) != nil
+			}
+		}
+		return true
+	})
+	return inside
+}
+
 func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr) bool {
 	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
 	if !ok || f == nil {
@@ -669,11 +734,7 @@ func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr
 		return true
 	}
 	if _, ok := obj.(*types2.Builtin); ok {
-		switch obj.Name() {
-		case "len", "cap", "min", "max", "real", "imag", "complex":
-			return false
-		}
-		return true
+		return !pureBuiltinCall(info, call)
 	}
 	var body *syntax.BlockStmt
 	for _, decl := range f.DeclList {
@@ -848,7 +909,10 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		return lint.Result{}, false
 	}
 	for _, ex := range extras {
-		if !unconditionallyEvaluated(r.stmt, ex.call) {
+		if !unconditionallyEvaluated(r.stmt, ex.call) || insidePointerSpread(r.info, r.stmt, ex.call) {
+			return lint.Result{}, false
+		}
+		if pureBuiltinCall(r.info, ex.call) {
 			return lint.Result{}, false
 		}
 		if _, isName := syntax.Unparen(ex.call.Fun).(*syntax.Name); isName && !callHasSideEffects(r.info, r.file, ex.call) {
@@ -856,7 +920,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		}
 	}
 	for i := range extras {
-		extras[i].bind = freshNames(used, extras[i].call, 1)[0]
+		extras[i].bind = strings.Join(freshNames(used, extras[i].call, callResultCount(r.info, extras[i].call)), ", ")
 		extras[i].top = true
 		for j := range extras {
 			if j != i && extras[j].relStart <= extras[i].relStart && extras[i].relEnd <= extras[j].relEnd {
@@ -864,6 +928,9 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 				break
 			}
 		}
+	}
+	strictlyContains := func(outerStart, outerEnd, innerStart, innerEnd int) bool {
+		return outerStart <= innerStart && innerEnd <= outerEnd && (outerStart < innerStart || innerEnd < outerEnd)
 	}
 	for i := range extras {
 		ex := &extras[i]
@@ -887,9 +954,17 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 				if k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
 					continue
 				}
-				if mid.relStart <= inner.relStart && inner.relEnd <= mid.relEnd {
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
 					direct = false
 					break
+				}
+			}
+			for k, mid := range extras {
+				if !direct || k == i || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
 				}
 			}
 			if direct {
@@ -905,9 +980,17 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 				if k == i || k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
 					continue
 				}
-				if mid.relStart <= inner.relStart && inner.relEnd <= mid.relEnd {
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
 					direct = false
 					break
+				}
+			}
+			for _, mid := range segs {
+				if !direct || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
 				}
 			}
 			if direct {
