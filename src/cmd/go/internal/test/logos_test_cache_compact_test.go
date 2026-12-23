@@ -186,7 +186,7 @@ func TestCompactSymbolicParentChdir(t *testing.T) {
 	if err := os.Remove(link); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(a.Package.Dir, link); err != nil {
+	if err := os.Symlink(filepath.Join(a.Package.Dir, "data"), link); err != nil {
 		t.Fatal(err)
 	}
 	moved, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil)
