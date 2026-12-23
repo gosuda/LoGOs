@@ -29,7 +29,7 @@ type nativeBuildOutput struct {
 
 func isNativeTarget(target string) bool {
 	switch target {
-	case "c", "cpp", "rust", "python":
+	case "c", "cpp", "rust", "python", "nodejs":
 		return true
 	}
 	return false
@@ -39,6 +39,8 @@ func canonicalTarget(target string) string {
 	switch target {
 	case "c++":
 		return "cpp"
+	case "node":
+		return "nodejs"
 	}
 	return target
 }
@@ -55,6 +57,16 @@ func checkNativeFlags(target, format string) (string, error) {
 	case "python":
 		if format != "shared" && format != "source" {
 			return "", fmt.Errorf("unsupported format %q for target %s (want shared or source)", format, target)
+		}
+	case "nodejs":
+		if format == "addon" {
+			format = "shared"
+		}
+		if format != "shared" && format != "source" {
+			return "", fmt.Errorf("unsupported format %q for target %s (want shared, addon, or source)", format, target)
+		}
+		if format == "shared" && cfg.Goos == "windows" {
+			return "", fmt.Errorf("single-step .node compilation is not supported on windows; use -format source")
 		}
 	default:
 		return "", fmt.Errorf("unsupported target %q", target)
@@ -87,8 +99,21 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 		_ = os.RemoveAll(work)
 	}()
 
+	var nodeArt *nodejsArtifacts
+	if target == "nodejs" {
+		nodeArt = generateNodeJSBindings(schema)
+	}
 	if format != "source" {
-		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, schema.Library, roots, bridgeSrc, nil, nil)
+		var extraFiles map[string][]byte
+		var extraArgs []string
+		if target == "nodejs" {
+			extraFiles = map[string][]byte{"napi_shim.c": nodeArt.NapiShimC}
+			extraArgs = []string{"nodejs-addon"}
+			if goos == "darwin" {
+				extraArgs = append(extraArgs, "-ldflags=-extldflags=-Wl,-undefined,dynamic_lookup")
+			}
+		}
+		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, schema.Library, roots, bridgeSrc, extraFiles, extraArgs)
 		if err != nil {
 			return err
 		}
@@ -105,6 +130,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 		return writeRustTarget(output, format, schema, built)
 	case "python":
 		return writePythonTarget(output, format, schema, built)
+	case "nodejs":
+		return writeNodeJSTarget(output, format, nodeArt, built)
 	default:
 		return fmt.Errorf("unsupported target %q", target)
 	}
@@ -330,4 +357,27 @@ func writePythonTarget(output, format string, schema *nativeSchema, built *nativ
 		return err
 	}
 	return writeFile(filepath.Join(pkgOut, built.libName), libData)
+}
+
+func writeNodeJSTarget(output, format string, art *nodejsArtifacts, built *nativeBuildOutput) error {
+	err := errors.Join(
+		writeFile(filepath.Join(output, "package.json"), art.PackageJSON),
+		writeFile(filepath.Join(output, "index.js"), art.IndexJS),
+		writeFile(filepath.Join(output, "index.mjs"), art.IndexMJS),
+		writeFile(filepath.Join(output, "index.d.ts"), art.IndexDTS),
+	)
+	if err != nil {
+		return err
+	}
+	if format == "source" {
+		return errors.Join(
+			writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge),
+			writeFile(filepath.Join(output, "bridge", "napi_shim.c"), art.NapiShimC),
+		)
+	}
+	libData, err := os.ReadFile(built.libPath)
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(output, art.AddonName), libData)
 }

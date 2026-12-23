@@ -33,7 +33,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c|cpp|rust|python] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|c|cpp|rust|python|nodejs] [-format aar|jni-source|shared|static|addon|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
 	Short:     "generate native or Android bindings for a package",
 	Long: `
 Bind generates foreign-language bindings for the exported declarations of
@@ -69,6 +69,14 @@ Targets:
 		1 KiB scratch buffers, @dataclass(slots=True) types, context
 		managers, asyncio cancellation, and sync/async Stream[T].
 		Supports -format shared (default) and -format source.
+	-target nodejs (or node)
+		Generates a zero-dependency Node-API package (package.json,
+		index.js, index.mjs, index.d.ts, and compiled <lib>.node addon)
+		with register-direct N-API C scalar callbacks, libuv
+		napi_async_work Promise methods, AbortSignal cancellation,
+		FinalizationRegistry + Symbol.dispose handles, and sync/async
+		Stream<T> iterators. Supports -format shared (or addon, default)
+		and -format source.
 
 Native targets support booleans, sized integers, int/uint, floats, strings,
 byte slices, slices, fixed-size arrays, maps with basic keys, exported value
