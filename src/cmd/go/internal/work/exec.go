@@ -295,7 +295,7 @@ func trimpathInvariant(p *load.Package) bool {
 
 func linkOnlyVCS(p *load.Package) bool {
 	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
-		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		(ldBuildmode == "exe" || ldBuildmode == "pie") &&
 		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
 }
 

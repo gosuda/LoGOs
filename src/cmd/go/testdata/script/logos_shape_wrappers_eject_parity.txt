@@ -1,0 +1,108 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+cmp stdout want-stdout.txt
+logos build '-gcflags=-l -S' -o shapes.exe .
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.Getter\[go\.shape\.int\]\.Get\(SB\)'
+! stderr 'TEXT\s+main\.(\(\*)?Outer\[go\.shape\.int\]\)?\.(Get|Load)\(SB\)'
+
+logos eject -o out
+exists out/main.go
+
+cd out
+go run .
+cmp stdout ../want-stdout.txt
+go build '-gcflags=-l -S' -o shapes.exe .
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.Outer\[int\]\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Get\(SB\)'
+stderr -count=1 'TEXT\s+main\.\(\*Outer\[int\]\)\.Load\(SB\)'
+stderr -count=1 'TEXT\s+main\.Getter\[go\.shape\.int\]\.Get\(SB\)'
+! stderr 'TEXT\s+main\.(\(\*)?Outer\[go\.shape\.int\]\)?\.(Get|Load)\(SB\)'
+
+-- m/go.mod --
+module example.com/shapes
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import (
+	"fmt"
+	"reflect"
+)
+
+type Value struct{ n int }
+
+func (v Value) Get() int { return v.n }
+
+type Pointer struct{ n int }
+
+func (p *Pointer) Load() int { return p.n }
+
+type Outer[T any] struct {
+	Value
+	*Pointer
+	extra T
+}
+
+type Getter[T any] interface{ Get() T }
+
+type Both interface {
+	Getter[int]
+	Load() int
+}
+
+func promoted[T any](o Outer[T]) (int, int) {
+	get, load := Outer[T].Get, o.Load
+	return get(o), load()
+}
+
+func expression[T any]() func(Getter[T]) T { return Getter[T].Get }
+
+func dispatch(b Both) (int, int) { return b.Get(), b.Load() }
+
+func reflected(x any) (int, int) {
+	v := reflect.ValueOf(x)
+	return int(v.MethodByName("Get").Call(nil)[0].Int()), int(v.MethodByName("Load").Call(nil)[0].Int())
+}
+
+func report(name string, get, load int) {
+	fmt.Println(name, get, load)
+}
+
+func main() {
+	o := Outer[int]{Value{7}, &Pointer{11}, 13}
+	report("direct", o.Get(), o.Load())
+	get, load := promoted(o)
+	report("promoted", get, load)
+	get, load = dispatch(o)
+	report("value-interface", get, load)
+	get, load = dispatch(&o)
+	report("pointer-interface", get, load)
+	get, load = reflected(o)
+	report("value-reflected", get, load)
+	get, load = reflected(&o)
+	report("pointer-reflected", get, load)
+	bound, expr := o.Get, (*Outer[int]).Load
+	report("bound", bound(), expr(&o))
+	fmt.Println("expression", expression[int]()(o))
+}
+
+-- m/want-stdout.txt --
+direct 7 11
+promoted 7 11
+value-interface 7 11
+pointer-interface 7 11
+value-reflected 7 11
+pointer-reflected 7 11
+bound 7 11
+expression 7

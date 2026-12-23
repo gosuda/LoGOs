@@ -32,6 +32,10 @@ stderr 'inlbudget=15\b'
 go build -a -n -O=3 -O=0 .
 stderr '-N -l'
 ! stderr 'inlbudget=400,'
+go build -a -n -O 3 .
+stderr 'inlbudget=400,'
+go build -a -n -O= -O=3 .
+stderr 'inlbudget=400,'
 
 # Neither the environment nor the manifest may rescue an empty flag.
 cp manifest logos.toml
@@ -61,6 +65,10 @@ stderr 'inlbudget=15\b'
 logos build -a -n -O=3 -O=0 .
 stderr '-N -l'
 ! stderr 'inlbudget=400,'
+logos build -a -n -O 3 .
+stderr 'inlbudget=400,'
+logos build -a -n -O= -O=3 .
+stderr 'inlbudget=400,'
 env LOGOS_OPT_LEVEL=
 logos build -a -n .
 stderr 'inlbudget=400,'
