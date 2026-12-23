@@ -300,6 +300,7 @@ type fileLower struct {
 	cfElems                    map[string]*cfElemBridge
 	ctRuntimeUnsafe            bool // the ejected text imports unsafe for a comptime run-time body
 	platformFills              []func()
+	platformTypeAliases        map[types2.Type]string
 	// Option lowering state: optMemo pins one lowering per shared
 	// `T?` type node, narrowDone pins rewritten narrowed reads,
 	// wrapSpan remembers original spans of synthetic wrapper tops for

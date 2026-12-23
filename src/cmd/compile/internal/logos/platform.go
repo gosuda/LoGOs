@@ -216,6 +216,16 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 			base.Fatalf("logos: cannot spell parameters of the C call at %s", pos.String())
 		}
 		if call, isCall := syntax.Unparen(j.expr).(*syntax.CallExpr); isCall {
+			for _, argExpr := range call.ArgList {
+				if plan, ok := fl.platformCgoAddrPlan(argExpr); ok {
+					if plan.index != nil {
+						fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos)
+						fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos)
+					} else {
+						fl.platformCgoTypeText(plan.ptrType, fl.typeQualifier(), site, pos)
+					}
+				}
+			}
 			arg = fl.platformCgoPairText(call, j.span, result, errorType, params, site)
 		}
 		fl.platformFills = append(fl.platformFills, func() {
@@ -314,6 +324,34 @@ func (fl *fileLower) platformCgoAddrArg(e syntax.Expr) (*syntax.Operation, types
 	return op, ptr, true
 }
 
+// platformCgoTypeText spells a type inside a generated cgo adapter.
+// Predeclared types go through a package-scope alias so a local variable
+// cannot shadow them in the closure signature.
+func (fl *fileLower) platformCgoTypeText(typ types2.Type, qualify types2.Qualifier, site string, pos syntax.Pos) string {
+	text := fl.sourceTypeString(typ, qualify)
+	switch t := typ.(type) {
+	case *types2.Slice:
+		return "[]" + fl.platformCgoTypeText(t.Elem(), qualify, site, pos)
+	case *types2.Array:
+		return fmt.Sprintf("[%d]", t.Len()) + fl.platformCgoTypeText(t.Elem(), qualify, site, pos)
+	case *types2.Pointer:
+		return "*" + fl.platformCgoTypeText(t.Elem(), qualify, site, pos)
+	case *types2.Basic:
+	default:
+		return text
+	}
+	if fl.platformTypeAliases == nil {
+		fl.platformTypeAliases = make(map[types2.Type]string)
+	}
+	if alias := fl.platformTypeAliases[typ]; alias != "" {
+		return alias
+	}
+	alias := fmt.Sprintf("%s_t%d", site, len(fl.platformTypeAliases))
+	fl.platformTypeAliases[typ] = alias
+	fl.addGeneratedDecls(pos, "type "+alias+" = "+text+"\n")
+	return alias
+}
+
 // platformCgoAddrPlan describes an address passed to C. Indexed addresses
 // are split into backing and index operands so the adapter can rebuild the
 // index expression where cgo can recognize its backing slice or array while
@@ -352,10 +390,10 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 	if star, ok := syntax.Unparen(index.X).(*syntax.Operation); ok && star.Op == syntax.Mul && star.Y == nil {
 		if ptrType := fl.pkg.info.TypeOf(star.X); ptrType != nil {
 			if ptr, ok := types2.CoreType(ptrType).(*types2.Pointer); ok {
-				switch types2.CoreType(ptr.Elem()).(type) {
+				switch elem := types2.CoreType(ptr.Elem()).(type) {
 				case *types2.Slice:
 					plan.index = index
-					plan.basePassType = ptr.Elem()
+					plan.basePassType = elem
 					plan.indexType = indexType
 					plan.explicitBase = star.X
 					plan.explicitDeref = true
@@ -373,7 +411,7 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 	}
 	switch t := types2.CoreType(baseType).(type) {
 	case *types2.Slice:
-		plan.basePassType = baseType
+		plan.basePassType = t
 	case *types2.Array:
 		plan.basePassType = types2.NewPointer(baseType)
 		plan.basePtr = true
@@ -468,13 +506,13 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 			if ok && plan.index != nil {
 				plans[i].baseName = fmt.Sprintf("%s_b%d", site, i)
 				plans[i].indexName = fmt.Sprintf("%s_i%d", site, i)
-				addParam(plans[i].baseName, fl.sourceTypeString(plan.basePassType, fl.typeQualifier()))
-				addParam(plans[i].indexName, fl.sourceTypeString(plan.indexType, fl.typeQualifier()))
+				addParam(plans[i].baseName, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos))
+				addParam(plans[i].indexName, fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos))
 				continue
 			}
 			typ := actual[i]
 			if ok {
-				typ = fl.sourceTypeString(plan.ptrType, fl.typeQualifier())
+				typ = fl.platformCgoTypeText(plan.ptrType, fl.typeQualifier(), site, pos)
 			}
 			plans[i].valueName = fmt.Sprintf("%s_a%d", site, i)
 			addParam(plans[i].valueName, typ)
@@ -538,6 +576,7 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 }
 
 func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, result, errorType string, params []string, site string) otext {
+	pos := call.Pos()
 	h := tryHoist{fl: fl}
 	innerArea := h.peel(whole)
 	lparen, rparen := h.lastOpen(innerArea, token.LPAREN, token.RPAREN)
@@ -600,8 +639,8 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 			if plan.index != nil {
 				args[i].baseName = fmt.Sprintf("%s_b%d", site, i)
 				args[i].indexName = fmt.Sprintf("%s_i%d", site, i)
-				addParam(args[i].baseName, fl.sourceTypeString(plan.basePassType, fl.typeQualifier()))
-				addParam(args[i].indexName, fl.sourceTypeString(plan.indexType, fl.typeQualifier()))
+				addParam(args[i].baseName, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos))
+				addParam(args[i].indexName, fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos))
 				baseStart := fl.exprStart(plan.index.X)
 				baseEnd := fl.off(plan.index.Pos())
 				baseText := fl.lazyText(span{start: baseStart, end: baseEnd}).trim()
@@ -616,11 +655,12 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 				}
 				args[i].outerBase = baseText
 				indexStart := fl.exprStart(plan.index.Index)
-				args[i].outerIndex = fl.lazyText(span{start: indexStart, end: fl.exprEndOf(plan.index.Index)}).trim()
+				indexEnd := fl.findRbrack(fl.off(plan.index.Pos()) + 1)
+				args[i].outerIndex = fl.lazyText(span{start: indexStart, end: indexEnd}).trim()
 				continue
 			}
 			args[i].valueName = fmt.Sprintf("%s_a%d", site, i)
-			addParam(args[i].valueName, fl.sourceTypeString(plan.ptrType, fl.typeQualifier()))
+			addParam(args[i].valueName, fl.platformCgoTypeText(plan.ptrType, fl.typeQualifier(), site, pos))
 		}
 	}
 	callee := fl.lazyText(fl.tokenSpan(innerArea.start, lparen)).trim()
