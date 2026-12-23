@@ -403,6 +403,46 @@ func MaybeCounter(c rt.Option[*Counter]) *Counter {
 	}
 }
 
+func TestBuildSchemaRejectsRecursiveDefinedOption(t *testing.T) {
+	pkgPath := "example.com/recursiveopt"
+	pkg := types.NewPackage(pkgPath, "recursiveopt")
+
+	treeType := types.NewNamed(types.NewTypeName(0, pkg, "Tree", nil), nil, nil)
+	treeStruct := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "Value", types.NewSlice(treeType), false),
+		types.NewField(0, pkg, "Present", types.Typ[types.Bool], false),
+	}, nil)
+	treeType.SetUnderlying(treeStruct)
+
+	echoFn := types.NewFunc(0, pkg, "Echo", types.NewSignatureType(
+		nil, nil, nil,
+		types.NewTuple(types.NewParam(0, pkg, "tree", treeType)),
+		types.NewTuple(types.NewParam(0, pkg, "", treeType)),
+		false,
+	))
+	pkg.Scope().Insert(treeType.Obj())
+	pkg.Scope().Insert(echoFn)
+	pkg.MarkComplete()
+
+	lp := &loadedPackage{
+		importPath: pkgPath,
+		pkg:        pkg,
+		factsByPkg: map[string]*packageFacts{
+			pkgPath: {
+				isLogos: true,
+				opts: map[string]map[string]bool{
+					"Tree": {"O": true},
+				},
+				unions:     map[string][]string{},
+				bareUnions: map[string]bool{},
+			},
+		},
+	}
+	if _, err := buildSchema(lp); err == nil || !strings.Contains(err.Error(), "recursive option type") {
+		t.Fatalf("buildSchema(recursive Tree) error = %v, want recursive option diagnostic", err)
+	}
+}
+
 func TestBuildSchemaDefinedOptionStruct(t *testing.T) {
 	pkgPath := "example.com/optopt"
 	pkg := types.NewPackage(pkgPath, "optopt")
@@ -505,6 +545,101 @@ func TestBuildSchemaRejectsRecursiveOption(t *testing.T) {
 	}
 	if _, err := buildSchema(lp); err == nil || !strings.Contains(err.Error(), "recursive option type") {
 		t.Fatalf("buildSchema(recursive option) error = %v, want recursive option diagnostic", err)
+	}
+}
+
+func TestBuildSchemaAllowsStructBoundedRecursiveOption(t *testing.T) {
+	pkgPath := "example.com/recursivebound"
+	makePackage := func(paramIsOption bool) *loadedPackage {
+		pkg := types.NewPackage(pkgPath, "recursivebound")
+		nodeObj := types.NewTypeName(0, pkg, "Node", nil)
+		maybeObj := types.NewTypeName(0, pkg, "MaybeNode", nil)
+		nodeType := types.NewNamed(nodeObj, nil, nil)
+		maybeType := types.NewNamed(maybeObj, nil, nil)
+		nodeType.SetUnderlying(types.NewStruct([]*types.Var{
+			types.NewField(0, pkg, "Children", types.NewSlice(maybeType), false),
+		}, nil))
+		maybeType.SetUnderlying(types.NewStruct([]*types.Var{
+			types.NewField(0, pkg, "Value", nodeType, false),
+			types.NewField(0, pkg, "Present", types.Typ[types.Bool], false),
+		}, nil))
+
+		echoType := nodeType
+		if paramIsOption {
+			echoType = maybeType
+		}
+		echoFn := types.NewFunc(0, pkg, "Echo", types.NewSignatureType(
+			nil, nil, nil,
+			types.NewTuple(types.NewParam(0, pkg, "value", echoType)),
+			types.NewTuple(types.NewParam(0, pkg, "", echoType)),
+			false,
+		))
+		pkg.Scope().Insert(nodeObj)
+		pkg.Scope().Insert(maybeObj)
+		pkg.Scope().Insert(echoFn)
+		pkg.MarkComplete()
+		return &loadedPackage{
+			importPath: pkgPath,
+			pkg:        pkg,
+			factsByPkg: map[string]*packageFacts{
+				pkgPath: {
+					isLogos: true,
+					opts: map[string]map[string]bool{
+						"MaybeNode": {"O": true},
+					},
+					unions:     map[string][]string{},
+					bareUnions: map[string]bool{},
+				},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name          string
+		paramIsOption bool
+	}{
+		{name: "optionFirst", paramIsOption: true},
+		{name: "structFirst", paramIsOption: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			schema, err := buildSchema(makePackage(tc.paramIsOption))
+			if err != nil {
+				t.Fatalf("buildSchema(struct-bounded recursive option): %v", err)
+			}
+			hasOption := false
+			for _, tr := range schema.Types {
+				if tr.Kind == KindOption {
+					hasOption = true
+					break
+				}
+			}
+			if !hasOption {
+				t.Fatalf("schema does not contain MaybeNode option: %+v", schema.Types)
+			}
+		})
+	}
+}
+
+func TestBuildSchemaRejectsZeroSizedCloseHandle(t *testing.T) {
+	dir := t.TempDir()
+	writeTestFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/zerolease\n\ngo 1.27\n",
+		"lease.go": `package zerolease
+
+type Lease struct{}
+
+func Acquire() *Lease { return &Lease{} }
+
+func (l *Lease) Close() {}
+`,
+	})
+	withTestToolchain(t, dir)
+	loaded, err := loadSlice(t.Context(), ".", sliceSpec{name: "host", goos: runtime.GOOS, goarch: runtime.GOARCH})
+	if err != nil {
+		t.Fatalf("loadSlice(zero-sized close handle): %v", err)
+	}
+	if _, err := buildSchema(loaded); err == nil || !strings.Contains(err.Error(), "zero-sized handle type Lease with Close cannot be bound") {
+		t.Fatalf("buildSchema(zero-sized close handle) error = %v, want stable ownership diagnostic", err)
 	}
 }
 

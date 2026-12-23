@@ -160,7 +160,8 @@ type schemaBuilder struct {
 	valueStructs     map[string]bool
 	handleTypes      map[string]bool
 	typeNames        map[string]types.Object
-	resolvingOptions map[string]bool
+	resolvingOptions map[string]int
+	typeBoundaries   int
 }
 
 var reservedTypeNames = map[string]bool{
@@ -179,7 +180,7 @@ func buildSchema(loaded *loadedPackage) (*Schema, error) {
 		valueStructs:     map[string]bool{},
 		handleTypes:      map[string]bool{},
 		typeNames:        map[string]types.Object{},
-		resolvingOptions: map[string]bool{},
+		resolvingOptions: map[string]int{},
 	}
 
 	scope := loaded.pkg.Scope()
@@ -379,6 +380,21 @@ func (b *schemaBuilder) wrapOption(repr OptionRepr, goType types.Type, inner *Ty
 	}), nil
 }
 
+func (b *schemaBuilder) enterOptionResolution(key string, t types.Type) (func(), error) {
+	previous, active := b.resolvingOptions[key]
+	if active && b.typeBoundaries == previous {
+		return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
+	}
+	b.resolvingOptions[key] = b.typeBoundaries
+	return func() {
+		if active {
+			b.resolvingOptions[key] = previous
+		} else {
+			delete(b.resolvingOptions, key)
+		}
+	}, nil
+}
+
 func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*TypeRef, error) {
 	if alias, ok := t.(*types.Alias); ok && alias.Obj().Pkg() != nil {
 		aliasPkg := alias.Obj().Pkg().Path()
@@ -387,12 +403,12 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
 			}
-			optKey := aliasPkg + "." + aliasName
-			if b.resolvingOptions[optKey] {
-				return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
+			optionKey := aliasPkg + "." + aliasName
+			leaveOption, err := b.enterOptionResolution(optionKey, t)
+			if err != nil {
+				return nil, err
 			}
-			b.resolvingOptions[optKey] = true
-			defer delete(b.resolvingOptions, optKey)
+			defer leaveOption()
 			rhs := types.Unalias(t)
 			if elem, isOptStruct := optionElem(rhs); isOptStruct {
 				inner, err := b.resolveType(elem, factLoc{pkgPath: aliasPkg, object: aliasName, path: "O.E"}, true)
@@ -436,12 +452,12 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
 			}
-			optKey := typeID(named)
-			if b.resolvingOptions[optKey] {
-				return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
+			optionKey := typeID(named)
+			leaveOption, err := b.enterOptionResolution(optionKey, t)
+			if err != nil {
+				return nil, err
 			}
-			b.resolvingOptions[optKey] = true
-			defer delete(b.resolvingOptions, optKey)
+			defer leaveOption()
 			if valueType := structOptionValue(named); valueType != nil {
 				inner, err := b.resolveType(valueType, factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
 				if err != nil {
@@ -639,6 +655,9 @@ func (b *schemaBuilder) populateHandleMethods(h *HandleDef) error {
 		}
 		h.Methods = append(h.Methods, op)
 	}
+	if h.CloseMode != CloseNone && types.SizesFor("gc", "amd64").Sizeof(h.Named) == 0 {
+		return fmt.Errorf("zero-sized handle type %s with Close cannot be bound: zero-sized pointers do not provide stable ownership identity", h.Name)
+	}
 	return nil
 }
 
@@ -652,6 +671,7 @@ func methodFactObject(typeName string, recv *types.Var, method string) string {
 }
 
 func (b *schemaBuilder) resolveValueStruct(named *types.Named, st *types.Struct) (*TypeRef, error) {
+	b.typeBoundaries++
 	id := typeID(named)
 	if b.handleTypes[id] {
 		return nil, fmt.Errorf("type %s cannot be bound as both a value struct and a pointer handle", named)
@@ -694,6 +714,7 @@ func (b *schemaBuilder) resolveValueStruct(named *types.Named, st *types.Struct)
 }
 
 func (b *schemaBuilder) resolveUnion(named *types.Named) (*TypeRef, error) {
+	b.typeBoundaries++
 	id := typeID(named)
 	if ref, ok := b.unionRefs[id]; ok {
 		return ref, nil
@@ -838,7 +859,7 @@ func structOptionValue(named *types.Named) types.Type {
 	var valueType types.Type
 	hasValue := false
 	hasPresent := false
-	for i := 0; i < st.NumFields(); i++ {
+	for i := range st.NumFields() {
 		f := st.Field(i)
 		if !f.Exported() || f.Embedded() {
 			return nil

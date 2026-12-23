@@ -556,6 +556,7 @@ func TestAliasedHandlesShareEntry(t *testing.T) {
 		t.Fatalf("closer runs after further close = %%d, want 1", target.closes)
 	}
 }
+
 `,
 		opIDs["EchoScalars"],
 		opIDs["FallibleStream"],
@@ -749,6 +750,7 @@ func Events() iter.Seq2[Outcome, error] {
 		"public static func openDeferred() async throws -> Session",
 		"public struct LogosThrowingStream",
 		"public struct LogosStream",
+		"_ = try? _decode(Array(raw.dropFirst()))",
 		"private final class _LogosReader: @unchecked Sendable {",
 	} {
 		// Parameter labels without keywords are not backticked, so normalize check for payload/self.

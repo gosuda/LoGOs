@@ -560,7 +560,7 @@ func fileHasLogosMarker(path string) bool {
 	if err != nil {
 		return false
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	buf := make([]byte, 8192)
 	total := 0
 	for total < len(buf) {

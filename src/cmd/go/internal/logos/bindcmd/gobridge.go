@@ -305,7 +305,6 @@ type _logosHandleEntry struct {
 	close func() error
 	refs  int
 	key   any
-	dedup bool
 }
 
 var (
@@ -325,10 +324,12 @@ func _logosPutHandle(v any, closer func() error, dedup bool) int64 {
 		}
 	}
 	_logosLast++
-	_logosHandles[_logosLast] = &_logosHandleEntry{val: v, close: closer, refs: 1, key: v, dedup: dedup}
+	entry := &_logosHandleEntry{val: v, close: closer, refs: 1}
 	if dedup && v != nil {
+		entry.key = v
 		_logosByPtr[v] = _logosLast
 	}
+	_logosHandles[_logosLast] = entry
 	return _logosLast
 }
 
@@ -361,9 +362,7 @@ func _logosCloseHandle(id int64) []byte {
 		return []byte{0}
 	}
 	delete(_logosHandles, id)
-	if entry.dedup {
-		delete(_logosByPtr, entry.key)
-	}
+	delete(_logosByPtr, entry.key)
 	closer := entry.close
 	_logosMu.Unlock()
 	if closer != nil {
