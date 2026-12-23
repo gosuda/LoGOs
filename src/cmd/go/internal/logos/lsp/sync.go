@@ -594,23 +594,23 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 	}
 	goKey, _ := p.untrackedDocument(params.TextDocument.URI)
 	goReserved := p.hasUntrackedGo(goKey)
-	unsaved := p.st.forget(path)
+	refresh := p.st.forget(path)
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
 	p.mu.Unlock()
 	p.forwardDocument(m, path, versionedID{URI: params.TextDocument.URI}, nil)
 	p.releaseUntrackedGoOnClose(goKey, goReserved)
-	if unsaved {
+	if refresh {
 		p.ensure(ctx)
 	}
-	p.st.mu.Lock()
-	need := p.st.unitNeed()
-	p.st.mu.Unlock()
 	p.work.Lock()
 	defer p.work.Unlock()
+	p.st.mu.Lock()
 	p.mu.Lock()
-	p.pruneLocked(need)
+	p.rehomeLocked()
+	p.pruneLocked(p.st.unitNeed())
 	p.mu.Unlock()
+	p.st.mu.Unlock()
 	p.syncGopls()
 	p.publishAll()
 }

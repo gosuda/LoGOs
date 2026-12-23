@@ -1020,11 +1020,10 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 	// Prepare build + run + print actions for all packages being tested.
 	for _, p := range pkgs {
 		reportErr := func(perr *load.Package, err error) {
-			str := err.Error()
 			if p.ImportPath != "" {
-				load.DefaultPrinter().Errorf(perr, "# %s\n%s", p.ImportPath, str)
+				load.DefaultPrinter().Errorf(perr, "# %s\n%s", p.ImportPath, err)
 			} else {
-				load.DefaultPrinter().Errorf(perr, "%s", str)
+				load.DefaultPrinter().Errorf(perr, "%s", err)
 			}
 		}
 		reportSetupFailed := func(perr *load.Package, err error) {
@@ -1070,6 +1069,21 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 		prints = append(prints, printTest)
 	}
 
+	var coverMetaID func() (cache.ActionID, bool)
+	if writeCoverMetaAct != nil {
+		coverMetaID = sync.OnceValues(func() (cache.ActionID, bool) {
+			h := cache.NewHash("covermeta")
+			for _, dep := range writeCoverMetaAct.Deps {
+				id := dep.BuildActionID()
+				if id == "" {
+					return cache.ActionID{}, false
+				}
+				fmt.Fprintf(h, "dep %s\n", id)
+			}
+			return h.Sum(), true
+		})
+	}
+
 	// Order runs for coordinating start JSON prints via two mechanisms:
 	// 1. Channel locking forces runTest actions to start in-order.
 	// 2. Barrier tasks force runTest actions to be scheduled in-order.
@@ -1100,6 +1114,7 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 			a.Deps = []*work.Action{barrier}
 			prevBarrier = barrier
 
+			r.c.coverMetaID = coverMetaID
 			r.prev = ch
 			ch = make(chan struct{})
 			r.next = ch
@@ -1319,8 +1334,13 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Deps:       []*work.Action{buildAction},
 			Package:    p,
 			IgnoreFail: true, // run (prepare output) even if build failed
-			TryCache: func(_ *work.Builder, a, link *work.Action) bool {
-				return rta.c.tryCacheWithID(ctx, a, link.BuildActionID())
+			TryCache: func(b *work.Builder, a, link *work.Action) bool {
+				id := link.BuildActionID()
+				if writeCoverMetaAct != nil && !b.DepsReady(writeCoverMetaAct) {
+					rta.c.deferredLinkID = id
+					return false
+				}
+				return rta.c.tryLinkResult(ctx, cache.Default(), a, id)
 			},
 		}
 		if writeCoverMetaAct != nil {
@@ -1330,9 +1350,6 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			// so add a dependence edge from writeCoverMetaAct to the
 			// run action.
 			runAction.Deps = append(runAction.Deps, writeCoverMetaAct)
-			// The link-time cache lookup also reads all coverage build IDs.
-			main := buildAction.Deps[0]
-			main.Deps = append(main.Deps, &work.Action{Mode: "nop", Deps: []*work.Action{writeCoverMetaAct}})
 			if !p.IsTestOnly() {
 				// Package p is not test only, meaning that the build
 				// action for p may generate a static meta-data file.
@@ -1420,10 +1437,12 @@ type runTestActor struct {
 type runCache struct {
 	disableCache bool // cache should be disabled for this run
 
-	buf     *bytes.Buffer
-	id1     cache.ActionID
-	id2     cache.ActionID
-	covMeta cache.ActionID // Hash of writeCoverMetaAct dependencies, for invalidating coverage profiles
+	deferredLinkID string
+	coverMetaID    func() (cache.ActionID, bool)
+	buf            *bytes.Buffer
+	id1            cache.ActionID
+	id2            cache.ActionID
+	covMeta        cache.ActionID // Hash of writeCoverMetaAct dependencies, for invalidating coverage profiles
 }
 
 func coverProfTempFile(a *work.Action) string {
@@ -1572,6 +1591,9 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		return nil
 	}
 
+	if r.c.deferredLinkID != "" {
+		r.c.tryLinkResult(ctx, cache.Default(), a, r.c.deferredLinkID)
+	}
 	if r.c.buf == nil {
 		// We did not find a cached result using the link step action ID,
 		// so we ran the link step. Try again now with the link output
@@ -1581,8 +1603,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		// the link output (test binary) content ID makes sure that if
 		// we have different link inputs but the same final binary,
 		// we still reuse the cached test result.
-		// c.saveOutput will store the result under both IDs.
-		r.c.tryCacheWithID(ctx, a, buildAction.BuildContentID())
+		r.c.tryContentResult(ctx, cache.Default(), a, buildAction.BuildContentID())
 	}
 	if r.c.buf != nil {
 		if stdout != &buf {
@@ -1790,7 +1811,7 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 	return nil
 }
 
-func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string) bool {
+func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *work.Action, id string, dst *cache.ActionID) bool {
 	if len(pkgArgs) == 0 {
 		// Caching does not apply to "go test",
 		// only to "go test foo" (including "go test .").
@@ -1810,30 +1831,12 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 		return false
 	}
 
-	// If we are collecting coverage for out-of-band packages (-coverpkg),
-	// find the writeCoverMetaAct among the run action's dependencies and hash
-	// its deps to ensure the cache invalidates when covered packages change.
-	// Note: the run action's original deps may be wrapped inside a "test barrier"
-	// action, so we search both a.Deps and any barrier's deps.
-	if len(testCoverPkgs) != 0 {
-		searchDeps := a.Deps
-		for _, dep := range a.Deps {
-			if dep.Mode == "test barrier" {
-				searchDeps = dep.Deps
-				break
-			}
-		}
-		for _, dep := range searchDeps {
-			if dep.Mode == "write coverage meta-data file" {
-				h := cache.NewHash("covermeta")
-				for _, metaDep := range dep.Deps {
-					if aid := metaDep.BuildActionID(); aid != "" {
-						fmt.Fprintf(h, "dep %s\n", aid)
-					}
-				}
-				c.covMeta = h.Sum()
-				break
-			}
+	if c.coverMetaID != nil {
+		var ok bool
+		c.covMeta, ok = c.coverMetaID()
+		if !ok {
+			c.disableCache = true
+			return false
 		}
 	}
 
@@ -1905,19 +1908,22 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 
 	h := cache.NewHash("testResult")
 	fmt.Fprintf(h, "test binary %s args %q execcmd %q", id, cacheArgs, work.ExecCmd)
-	testID := h.Sum()
-	if c.id1 == (cache.ActionID{}) {
-		c.id1 = testID
-	} else {
-		c.id2 = testID
+	if c.covMeta != (cache.ActionID{}) {
+		fmt.Fprintf(h, " covermeta %x", c.covMeta)
 	}
+	testID := h.Sum()
+	*dst = testID
 	if cache.DebugTest {
 		fmt.Fprintf(os.Stderr, "testcache: %s: test ID %x => %x\n", a.Package.ImportPath, id, testID)
 	}
 
+	return c.tryCacheResult(ctx, store, a, testID)
+}
+
+func (c *runCache) tryCacheResult(ctx context.Context, store cache.Cache, a *work.Action, testID cache.ActionID) bool {
 	// Load list of referenced environment variables and files
 	// from last run of testID, and compute hash of that content.
-	data, entry, err := cache.GetBytes(cache.Default(), testID)
+	data, _, err := cache.GetBytes(store, testID)
 	if !bytes.HasPrefix(data, testlogMagic) || data[len(data)-1] != '\n' {
 		if cache.DebugTest {
 			if err != nil {
@@ -1939,7 +1945,7 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 
 	// Parse cached result in preparation for changing run time to "(cached)".
 	// If we can't parse the cached result, don't use it.
-	data, entry, err = cache.GetBytes(cache.Default(), resultKey)
+	data, entry, err := cache.GetBytes(store, resultKey)
 
 	if len(data) == 0 || data[len(data)-1] != '\n' {
 		if cache.DebugTest {
@@ -1957,24 +1963,16 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 		}
 		return false
 	}
-	i := bytes.LastIndexByte(data[:len(data)-1], '\n') + 1
-	if !bytes.HasPrefix(data[i:], []byte("ok  \t")) {
+	before, after, ok := splitTestTime(data, a.Package.ImportPath)
+	if !ok {
 		if cache.DebugTest {
 			fmt.Fprintf(os.Stderr, "testcache: %s: test output malformed\n", a.Package.ImportPath)
 		}
 		return false
 	}
-	j := bytes.IndexByte(data[i+len("ok  \t"):], '\t')
-	if j < 0 {
-		if cache.DebugTest {
-			fmt.Fprintf(os.Stderr, "testcache: %s: test output malformed\n", a.Package.ImportPath)
-		}
-		return false
-	}
-	j += i + len("ok  \t") + 1
 
 	if testCoverProfile != "" {
-		profile, profileEntry, err := cache.GetBytes(cache.Default(), cache.Subkey(resultKey, "coverprofile"))
+		profile, profileEntry, err := cache.GetBytes(store, cache.Subkey(resultKey, "coverprofile"))
 		if err != nil || profileEntry.Time.Before(testCacheExpire) || !mergeCachedCoverProfile(profile) {
 			if cache.DebugTest {
 				fmt.Fprintf(os.Stderr, "testcache: %s: cached cover profile missing or malformed\n", a.Package.ImportPath)
@@ -1985,12 +1983,9 @@ func (c *runCache) tryCacheWithID(ctx context.Context, a *work.Action, id string
 
 	// Committed to printing.
 	c.buf = new(bytes.Buffer)
-	c.buf.Write(data[:j])
+	c.buf.Write(before)
 	c.buf.WriteString("(cached)")
-	for j < len(data) && ('0' <= data[j] && data[j] <= '9' || data[j] == '.' || data[j] == 's') {
-		j++
-	}
-	c.buf.Write(data[j:])
+	c.buf.Write(after)
 	return true
 }
 

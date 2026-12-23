@@ -1,0 +1,106 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run .
+cmp stdout want.txt
+cp stdout $WORK/run.txt
+
+logos eject -o ../out
+exists ../out/main.go
+cd ../out
+go run .
+cmp stdout $WORK/run.txt
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep v0.0.0 => ../dep
+-- m/want.txt --
+ok comptime-inferred-alias ct-body,show:ct:[{1}],err:fail
+-- m/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"os"
+
+	"example.com/dep/lib"
+)
+
+var failed bool
+
+func run(f func() error) string {
+	lib.Log = nil
+	if err := f(); err != nil {
+		lib.Ev("err:" + err.Error())
+	}
+	out := ""
+	for i, s := range lib.Log {
+		if i > 0 {
+			out += ","
+		}
+		out += s
+	}
+	return out
+}
+
+func ctCleanup[T any](o lib.Outer) (err error) {
+	const if comptime.IsStruct[T]() { return nil }
+	errdefer o.Show(lib.MakeTokens())?
+	lib.Ev("ct-body")
+	return lib.Fail
+}
+
+func main() {
+	got := run(func() error { return ctCleanup[int](lib.NewOuter("ct")) })
+	want := "ct-body,show:ct:[{1}],err:fail"
+	if got != want {
+		fmt.Printf("FAIL comptime-inferred-alias: got %s want %s\n", got, want)
+		failed = true
+	} else {
+		fmt.Println("ok comptime-inferred-alias", got)
+	}
+	if failed {
+		os.Exit(1)
+	}
+}
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+-- dep/lib/lib.lgo --
+package lib
+
+import (
+	"errors"
+	"fmt"
+)
+
+var Log []string
+
+func Ev(s string) { Log = append(Log, s) }
+
+var Fail = errors.New("fail")
+
+type ctToken struct{ n int }
+
+type CtToken = ctToken
+
+func MakeTokens() []ctToken { return []ctToken{{1}} }
+
+type inner struct{ n string }
+
+func (in inner) Show[T any](v T) error {
+	Ev(fmt.Sprintf("show:%s:%v", in.n, v))
+	return nil
+}
+
+type Outer struct{ inner }
+
+func NewOuter(n string) Outer { return Outer{inner{n}} }

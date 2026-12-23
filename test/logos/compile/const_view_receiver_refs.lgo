@@ -30,6 +30,13 @@ func (h const *SliceHolder) SafeSliceLen() int {
 	return len(h.S)
 }
 
+func (h const *SliceHolder) SlicePositions() []int {
+	out := make([]int, 1)
+	for out[0] = range h.S {
+	}
+	return out
+}
+
 type PtrHolder struct {
 	P *int
 }
