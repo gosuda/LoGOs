@@ -151,15 +151,16 @@ func (l factLoc) child(step string) factLoc {
 }
 
 type schemaBuilder struct {
-	loaded       *loadedPackage
-	schema       *Schema
-	typesByKey   map[string]*TypeRef
-	structRefs   map[string]*TypeRef
-	unionRefs    map[string]*TypeRef
-	handleRefs   map[string]*TypeRef
-	valueStructs map[string]bool
-	handleTypes  map[string]bool
-	typeNames    map[string]types.Object
+	loaded           *loadedPackage
+	schema           *Schema
+	typesByKey       map[string]*TypeRef
+	structRefs       map[string]*TypeRef
+	unionRefs        map[string]*TypeRef
+	handleRefs       map[string]*TypeRef
+	valueStructs     map[string]bool
+	handleTypes      map[string]bool
+	typeNames        map[string]types.Object
+	resolvingOptions map[string]bool
 }
 
 var reservedTypeNames = map[string]bool{
@@ -169,15 +170,16 @@ var reservedTypeNames = map[string]bool{
 
 func buildSchema(loaded *loadedPackage) (*Schema, error) {
 	b := &schemaBuilder{
-		loaded:       loaded,
-		schema:       &Schema{Pkg: loaded.pkg},
-		typesByKey:   map[string]*TypeRef{},
-		structRefs:   map[string]*TypeRef{},
-		unionRefs:    map[string]*TypeRef{},
-		handleRefs:   map[string]*TypeRef{},
-		valueStructs: map[string]bool{},
-		handleTypes:  map[string]bool{},
-		typeNames:    map[string]types.Object{},
+		loaded:           loaded,
+		schema:           &Schema{Pkg: loaded.pkg},
+		typesByKey:       map[string]*TypeRef{},
+		structRefs:       map[string]*TypeRef{},
+		unionRefs:        map[string]*TypeRef{},
+		handleRefs:       map[string]*TypeRef{},
+		valueStructs:     map[string]bool{},
+		handleTypes:      map[string]bool{},
+		typeNames:        map[string]types.Object{},
+		resolvingOptions: map[string]bool{},
 	}
 
 	scope := loaded.pkg.Scope()
@@ -385,6 +387,12 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
 			}
+			optKey := aliasPkg + "." + aliasName
+			if b.resolvingOptions[optKey] {
+				return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
+			}
+			b.resolvingOptions[optKey] = true
+			defer delete(b.resolvingOptions, optKey)
 			rhs := types.Unalias(t)
 			if elem, isOptStruct := optionElem(rhs); isOptStruct {
 				inner, err := b.resolveType(elem, factLoc{pkgPath: aliasPkg, object: aliasName, path: "O.E"}, true)
@@ -428,6 +436,12 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
 			}
+			optKey := typeID(named)
+			if b.resolvingOptions[optKey] {
+				return nil, fmt.Errorf("recursive option type %s cannot be bound", t)
+			}
+			b.resolvingOptions[optKey] = true
+			defer delete(b.resolvingOptions, optKey)
 			if valueType := structOptionValue(named); valueType != nil {
 				inner, err := b.resolveType(valueType, factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
 				if err != nil {

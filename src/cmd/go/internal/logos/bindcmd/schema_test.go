@@ -473,6 +473,41 @@ func TestBuildSchemaDefinedOptionStruct(t *testing.T) {
 	}
 }
 
+func TestBuildSchemaRejectsRecursiveOption(t *testing.T) {
+	pkgPath := "example.com/recopt"
+	pkg := types.NewPackage(pkgPath, "recopt")
+	treeObj := types.NewTypeName(0, pkg, "Tree", nil)
+	treeType := types.NewNamed(treeObj, nil, nil)
+	treeType.SetUnderlying(types.NewSlice(treeType))
+	echoFn := types.NewFunc(0, pkg, "Echo", types.NewSignatureType(
+		nil, nil, nil,
+		types.NewTuple(types.NewParam(0, pkg, "tree", treeType)),
+		types.NewTuple(types.NewParam(0, pkg, "", treeType)),
+		false,
+	))
+	pkg.Scope().Insert(treeObj)
+	pkg.Scope().Insert(echoFn)
+	pkg.MarkComplete()
+
+	lp := &loadedPackage{
+		importPath: pkgPath,
+		pkg:        pkg,
+		factsByPkg: map[string]*packageFacts{
+			pkgPath: {
+				isLogos: true,
+				opts: map[string]map[string]bool{
+					"Tree": {"O": true},
+				},
+				unions:     map[string][]string{},
+				bareUnions: map[string]bool{},
+			},
+		},
+	}
+	if _, err := buildSchema(lp); err == nil || !strings.Contains(err.Error(), "recursive option type") {
+		t.Fatalf("buildSchema(recursive option) error = %v, want recursive option diagnostic", err)
+	}
+}
+
 func TestBuildSchemaRejections(t *testing.T) {
 	pkgPath := "example.com/bad"
 	makePkg := func(decls ...types.Object) *loadedPackage {

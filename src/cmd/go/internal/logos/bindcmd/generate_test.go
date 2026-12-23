@@ -497,6 +497,28 @@ func TestCABIWireProtocol(t *testing.T) {
 	}
 }
 
+func TestZeroSizedHandlesDoNotShareEntry(t *testing.T) {
+	type zeroLease struct{}
+	closes := 0
+	closer := func() error {
+		closes++
+		return nil
+	}
+	first := _logosPutHandle(new(zeroLease), closer, false)
+	second := _logosPutHandle(new(zeroLease), closer, false)
+	if first == second {
+		t.Fatalf("zero-sized handle IDs = %%d and %%d, want distinct entries", first, second)
+	}
+	_logosCloseHandle(first)
+	if closes != 1 {
+		t.Fatalf("closer runs after first zero-sized close = %%d, want 1", closes)
+	}
+	_logosCloseHandle(second)
+	if closes != 2 {
+		t.Fatalf("closer runs after second zero-sized close = %%d, want 2", closes)
+	}
+}
+
 func TestAliasedHandlesShareEntry(t *testing.T) {
 	type aliasedTarget struct {
 		closes int
@@ -506,8 +528,8 @@ func TestAliasedHandlesShareEntry(t *testing.T) {
 		target.closes++
 		return nil
 	}
-	first := _logosPutHandle(target, closer)
-	second := _logosPutHandle(target, closer)
+	first := _logosPutHandle(target, closer, true)
+	second := _logosPutHandle(target, closer, true)
 	if first == 0 {
 		t.Fatalf("first aliased handle ID = %%d, want non-zero", first)
 	}
@@ -734,6 +756,9 @@ func Events() iter.Seq2[Outcome, error] {
 		if !strings.Contains(sw, check) {
 			t.Errorf("Swift output missing %q:\n%s", check, sw)
 		}
+	}
+	if got := strings.Count(sw, "if raw.first == 0 {\n                    _ = try? _decode(Array(raw.dropFirst()))"); got != 2 {
+		t.Errorf("Swift cancelled streams decode discarded successful replies in %d iterators, want 2", got)
 	}
 	for _, forbidden := range []string{"try try ", "try! try! ", "public struct Box: Sendable, Equatable", "public indirect enum Outcome: Sendable, Equatable", "try!", "Task.detached", "_logosThrowingStream", "_logosInfallibleStream"} {
 		if strings.Contains(sw, forbidden) {

@@ -65,6 +65,11 @@ The synthesized cgo bridge compiles in an isolated temporary workspace, so
 [build] cgo = "forbid" in the bound module remains intact. Android libraries
 align ELF load segments to 16 KiB; iOS packages emit a reachability-scoped
 PrivacyInfo.xcprivacy manifest.
+
+Each iOS binding embeds one Go runtime archive. Do not link two separately
+generated iOS bindings into one app: their Go runtime symbols conflict. Put
+APIs that must coexist in one app behind a single facade package and bind
+that facade until combined multi-package builds are supported.
 	`,
 }
 

@@ -566,6 +566,8 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | `logos next [--fix \| --ai-patch]` | Preview Go-to-LoGOs rewrites or emit migration tasks. |
 | `logos bug` | Opens a report URL containing environment details. To share only selected diagnostics, use the [issue chooser](https://github.com/gosuda/LoGOs/issues/new/choose) instead. |
 
+Each generated iOS binding embeds one Go runtime archive. Do not link two separately generated iOS bindings into one app because their runtime symbols conflict; place APIs that must coexist behind one facade package and bind that facade until combined multi-package builds are supported.
+
 Run `logos help <command>` for full flag details on any command.
 
 ## Configuration
