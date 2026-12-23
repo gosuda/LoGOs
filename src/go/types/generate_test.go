@@ -1036,7 +1036,7 @@ var logosDecls = map[string]bool{
 	"logosConstForAssign":   true,
 }
 var logosFields = map[string]map[string]bool{
-	"Func":       {"logosReadonly": true, "logosAssert": true},
+	"Func":       {"logosReadonly": true, "LogosFieldAccessor": true, "LogosReceiverPreserved": true, "logosAssert": true},
 	"typeWriter": {"logosCgoPkg": true, "logosLocal": true, "logosName": true, "logosNames": true},
 	"Named":      {"logosCtLocal": true},
 	"Package":    {"logosDerived": true, "logosCtLocals": true},

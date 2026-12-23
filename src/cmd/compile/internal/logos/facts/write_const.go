@@ -95,7 +95,13 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 	for _, file := range files {
 		for _, decl := range file.DeclList {
 			d, ok := decl.(*syntax.FuncDecl)
-			if !ok || d.Recv == nil || d.Recv.Name == nil || d.Body == nil || len(d.Body.List) != 1 {
+			if !ok || d.Recv == nil || d.Recv.Name == nil || d.Body == nil {
+				continue
+			}
+			if name, ok := receiverPreservedName(pkg, info, d); ok {
+				findOrCreateFnFact(f, name).ReceiverPreserved = true
+			}
+			if len(d.Body.List) != 1 {
 				continue
 			}
 			if name := goAccessorName(pkg, info, d); name != "" {
@@ -129,6 +135,70 @@ func goAccessorName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) 
 		return ""
 	}
 	return constFuncName(pkg, obj, sig)
+}
+
+// receiverPreservedName reports an exported method whose body is a single
+// return of reference-free results built without calls other than pure
+// builtins. The single-expression shape keeps this proof cheap and local;
+// larger bodies fall back to the conservative unknown-effect rule.
+func receiverPreservedName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, bool) {
+	if len(d.Body.List) != 1 {
+		return "", false
+	}
+	ret, ok := d.Body.List[0].(*syntax.ReturnStmt)
+	if !ok || ret.Results == nil {
+		return "", false
+	}
+	obj, ok := lookupConstFunc(info, d, pkg)
+	if !ok || !obj.Exported() {
+		return "", false
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.Recv() == nil {
+		return "", false
+	}
+	for i := range sig.Results().Len() {
+		if !types2.LogosReferenceFree(sig.Results().At(i).Type()) {
+			return "", false
+		}
+	}
+	pure := true
+	syntax.Inspect(ret.Results, func(n syntax.Node) bool {
+		if !pure {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			pure = false
+		case *syntax.CallExpr:
+			if !pureBuiltinCall(info, n) {
+				pure = false
+			}
+		}
+		return pure
+	})
+	if !pure {
+		return "", false
+	}
+	return constFuncName(pkg, obj, sig), true
+}
+
+func pureBuiltinCall(info *types2.Info, call *syntax.CallExpr) bool {
+	var obj types2.Object
+	switch fun := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		obj = info.Uses[fun]
+	case *syntax.SelectorExpr:
+		obj = info.Uses[fun.Sel]
+	}
+	if _, ok := obj.(*types2.Builtin); !ok {
+		return false
+	}
+	switch obj.Name() {
+	case "len", "cap", "min", "max", "real", "imag", "complex", "Sizeof", "Alignof", "Offsetof":
+		return true
+	}
+	return false
 }
 
 func receiverField(info *types2.Info, e syntax.Expr, recv *types2.Var) bool {

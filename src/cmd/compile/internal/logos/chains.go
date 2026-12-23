@@ -914,10 +914,22 @@ type receiverWrite struct {
 }
 
 func (fl *fileLower) independentReceiver(t types2.Type, fn *types2.Func, w receiverWrite) bool {
+	return fl.independentReceiverSeen(t, fn, w, make(map[*types2.Func]bool))
+}
+
+func (fl *fileLower) independentReceiverSeen(t types2.Type, fn *types2.Func, w receiverWrite, seen map[*types2.Func]bool) bool {
 	fn = fn.Origin()
 	if fn.Pkg() != fl.pkg.tpkg {
-		return fn.LogosFieldAccessor
+		if fn.LogosFieldAccessor || fn.LogosReceiverPreserved {
+			return true
+		}
+		return types2.LogosReferenceFree(w.mutated)
 	}
+	if seen[fn] {
+		return false
+	}
+	seen[fn] = true
+	defer delete(seen, fn)
 	d := fl.funcDecl(fn)
 	if d == nil || d.Recv == nil || d.Recv.Name == nil {
 		return false
@@ -940,16 +952,16 @@ func (fl *fileLower) independentReceiver(t types2.Type, fn *types2.Func, w recei
 			}
 		case *syntax.ReturnStmt:
 			if !fl.receiverReturn(s, recv) {
-				return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv)
+				return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv, t, w, seen)
 			}
 		default:
-			return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv)
+			return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv, t, w, seen)
 		}
 	}
 	return true
 }
 
-func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var) bool {
+func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var, t types2.Type, w receiverWrite, seen map[*types2.Func]bool) bool {
 	ok := true
 	fl.inspectLive(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
@@ -958,6 +970,37 @@ func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var) boo
 		case *syntax.CallExpr:
 			sel, method := syntax.Unparen(n.Fun).(*syntax.SelectorExpr)
 			if !method || !fl.selectsFrom(sel.X, recv) {
+				ok = false
+				return false
+			}
+			fn, method := fl.pkg.info.Uses[sel.Sel].(*types2.Func)
+			if !method {
+				ok = false
+				return false
+			}
+			for _, arg := range n.ArgList {
+				if typ := fl.pkg.info.TypeOf(arg); typ == nil || !types2.LogosReferenceFree(typ) {
+					ok = false
+					return false
+				}
+			}
+			next := w
+			if fl.nameObject(sel.X) != recv {
+				x, isSelector := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
+				if !isSelector {
+					ok = false
+					return false
+				}
+				path := fl.fieldPath(x)
+				typ := fl.pkg.info.TypeOf(sel.X)
+				if path == nil || typ == nil {
+					ok = false
+					return false
+				}
+				next.path = slices.Concat(w.path, path)
+				next.mutated = derefType(typ)
+			}
+			if !fl.independentReceiverSeen(t, fn, next, seen) {
 				ok = false
 			}
 		}
@@ -1039,7 +1082,7 @@ func (fl *fileLower) closeAvoidsReceiver(t types2.Type, w receiverWrite) bool {
 		}
 		t, w = fl.descend(t, w)
 	}
-	d := fl.funcDecl(fn)
+	d := fl.funcDecl(fn.Origin())
 	return len(w.path) > 0 && d != nil && fl.closeBodyAvoidsReceiver(d, w)
 }
 
@@ -1212,7 +1255,7 @@ func inlineDisjoint(t types2.Type, j int, w receiverWrite) bool {
 	}
 	return !slices.ContainsFunc(reached, func(r types2.Type) bool {
 		return slices.ContainsFunc(subs, func(s types2.Type) bool {
-			return types2.Identical(r, s)
+			return containsValue(r, s) || containsValue(s, r)
 		})
 	})
 }
@@ -1498,7 +1541,10 @@ func (fl *fileLower) fieldPath(sel *syntax.SelectorExpr) []int {
 		path = slices.Concat(s.Index(), path)
 		x, ok := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
 		if !ok {
-			return path
+			if _, root := syntax.Unparen(sel.X).(*syntax.Name); root {
+				return path
+			}
+			return nil
 		}
 		sel = x
 	}

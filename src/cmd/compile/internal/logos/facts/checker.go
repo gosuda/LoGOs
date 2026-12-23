@@ -6,6 +6,7 @@ package facts
 
 import (
 	"slices"
+	"strings"
 
 	"cmd/compile/internal/types2"
 )
@@ -99,4 +100,25 @@ func stdlibParamProvenZero(path, object string, param int) bool {
 		return false
 	}
 	return maskProvenZero(mask, param)
+}
+
+// Standard packages are compiled without per-package Go mutation facts so a
+// user-controlled gcflag cannot forge them. Keep the small set of verified
+// receiver effects needed by chain ownership here instead.
+var logosStdlibReceiverPreserved = map[string]bool{
+	"os\x00(*File).Stat": true,
+}
+
+func StdlibReceiverPreserved(path, object string) bool {
+	return logosStdlibReceiverPreserved[path+"\x00"+object]
+}
+
+func HasStdlibReceiverPreserved(path string) bool {
+	prefix := path + "\x00"
+	for key := range logosStdlibReceiverPreserved {
+		if strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }

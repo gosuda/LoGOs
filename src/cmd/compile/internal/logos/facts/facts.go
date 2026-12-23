@@ -46,21 +46,22 @@ type ReadonlyFact struct {
 }
 
 type FnFact struct {
-	Object          string
-	AlwaysNilError  bool
-	ReceiverMutated bool
-	Readonly        bool
-	FieldAccessor   bool
-	AssertTP        string
-	AssertRTP       string
-	HasAssert       bool
-	ParamMutated    string
-	MayYield        bool
-	HasMayYield     bool
+	Object            string
+	AlwaysNilError    bool
+	ReceiverMutated   bool
+	ReceiverPreserved bool // method is verified not to mutate or replace externally visible input state
+	Readonly          bool
+	FieldAccessor     bool
+	AssertTP          string
+	AssertRTP         string
+	HasAssert         bool
+	ParamMutated      string
+	MayYield          bool
+	HasMayYield       bool
 }
 
 func (fn FnFact) MayYieldOnly() bool {
-	return fn.HasMayYield && !fn.ReceiverMutated && !fn.Readonly && fn.ParamMutated == ""
+	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.Readonly && fn.ParamMutated == ""
 }
 
 type PropFact struct {
@@ -327,6 +328,9 @@ func (fn FnFact) flags() string {
 	if fn.ReceiverMutated {
 		add("ReceiverMutated")
 	}
+	if fn.ReceiverPreserved {
+		add("ReceiverPreserved")
+	}
 	if fn.Readonly {
 		add("Readonly")
 	}
@@ -356,6 +360,8 @@ func (fn *FnFact) parseFlag(flag string) error {
 		fn.AlwaysNilError = true
 	case "ReceiverMutated":
 		fn.ReceiverMutated = true
+	case "ReceiverPreserved":
+		fn.ReceiverPreserved = true
 	case "Readonly":
 		fn.Readonly = true
 	case "FieldAccessor":

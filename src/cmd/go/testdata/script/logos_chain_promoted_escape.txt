@@ -33,6 +33,13 @@ stdout '^resource-address: delivered=0 borrowed-open=true$'
 stdout '^field-write-borrowed: delivered=0 borrowed-open=true$'
 stdout '^plain-field-metadata: delivered=0 closed=true$'
 stdout '^value-receiver-adopt: delivered=0 borrowed-open=true$'
+stdout '^indexed-field: delivered=0$'
+stdout '^forwarded-swap: delivered=0 borrowed-open=true$'
+stdout '^interior-helper: delivered=0 borrowed-open=true$'
+stdout '^generic-metadata: delivered=0 closed=true$'
+stdout '^imported-getter: delivered=0 closed=true$'
+stdout '^imported-preserved: delivered=0 closed=true$'
+stdout '^stat-file: delivered=0 closed=true$'
 
 -- go.mod --
 module example.com/promoted
@@ -231,6 +238,13 @@ func main() {
 	explicitAddress(ctx)
 	interiorAlias(ctx)
 	enclosingAlias(ctx)
+	indexedField(ctx)
+	forwardedSwap(ctx)
+	interiorHelper(ctx)
+	genericMetadata(ctx)
+	importedGetter(ctx)
+	importedPreserved(ctx)
+	statFile(ctx)
 }
 
 func replacement(ctx context.Context) {
@@ -881,6 +895,166 @@ func valueReceiverAdopt(ctx context.Context) {
 	closeFile(stageFile(&opened))
 	fmt.Printf("value-receiver-adopt: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
 }
+
+type indexedRow struct{ count int }
+
+func indexedField(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		rows := []indexedRow{{}}
+		rows[0].count = 1
+		return rows[0].count
+	}).filter(count => count != 1)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("indexed-field: delivered=%d\n", len(got))
+}
+
+type forwardedHolder struct{ file *os.File }
+
+func (h forwardedHolder) Close() error { return h.file.Close() }
+
+type forwardedProbe struct {
+	owner    *forwardedHolder
+	fallback *os.File
+}
+
+func (p *forwardedProbe) refresh() { p.apply() }
+func (p *forwardedProbe) apply()   { p.owner.file = p.fallback }
+
+type forwardedWrapper struct {
+	*forwardedHolder
+	probe *forwardedProbe
+}
+
+func forwardedSwap(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		h := &forwardedHolder{file: f}
+		probe := &forwardedProbe{owner: h, fallback: borrowed}
+		w := forwardedWrapper{forwardedHolder: h, probe: probe}
+		w.probe.refresh()
+		return w
+	}).filter(w => w.file != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("forwarded-swap: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type slotMeta struct{ active int }
+
+type metaSlots struct {
+	files    [2]*os.File
+	meta     slotMeta
+	selected *int
+}
+
+func useSlotFallback(meta *slotMeta) { meta.active = 1 }
+
+func newMetaSlots(f, borrowed *os.File) *metaSlots {
+	h := &metaSlots{files: [2]*os.File{f, borrowed}, selected: new(int)}
+	h.selected = &h.meta.active
+	return h
+}
+
+func (h *metaSlots) Close() error { return h.files[*h.selected].Close() }
+
+func interiorHelper(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		h := newMetaSlots(f, borrowed)
+		useSlotFallback(&h.meta)
+		return h
+	}).filter(h => h.files[*h.selected] != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("interior-helper: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type genericTracked[T any] struct {
+	file *os.File
+	id   int
+}
+
+func (w genericTracked[T]) Close() error { return w.file.Close() }
+
+func genericMetadata(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := &genericTracked[int]{file: f}
+		w.id = 7
+		return w
+	}).filter(w => w.id != 7)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("generic-metadata: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func importedGetter(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := activeCloser{&active.Handle{File: f, Label: "registered"}}
+		if w.h.Tag() != "registered" {
+			panic("unexpected tag")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-getter: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func importedPreserved(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := importedCloser{&handles.Handle{File: f, Label: "registered"}}
+		if w.h.Inspect() != len("registered") {
+			panic("unexpected inspection")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-preserved: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func statFile(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		if _, err := f.Stat(); err != nil {
+			panic(err)
+		}
+		return f
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("stat-file: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
 -- active/active.lgo --
 package active
 
@@ -899,6 +1073,8 @@ func (h *Handle) Refresh() string {
 	current.File = current.Next
 	return h.Label
 }
+
+func (h *Handle) Tag() string { return h.Label }
 -- handles/go.mod --
 module example.com/promoted/handles
 
@@ -917,3 +1093,5 @@ func (h *Handle) Name() string {
 	h.File = h.Next
 	return h.Label
 }
+
+func (h *Handle) Inspect() int { return len(h.Label) }
