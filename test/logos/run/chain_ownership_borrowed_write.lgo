@@ -1,0 +1,82 @@
+// run
+
+package main
+
+import (
+	"context"
+	"strings"
+	"sync/atomic"
+)
+
+var closes [8]atomic.Int64
+
+var failures []string
+
+type resource struct{ id int }
+
+func (r resource) Close() error {
+	closes[r.id].Add(1)
+	return nil
+}
+
+func makeResource(id int) resource { return resource{id} }
+
+func overwrite(p *resource, v resource) { *p = v }
+
+func closed(id int) int64 { return closes[id].Load() }
+
+func reset() {
+	for i := range closes {
+		closes[i].Store(0)
+	}
+}
+
+func record(name string, ok bool) {
+	if !ok {
+		failures = append(failures, name)
+	}
+}
+
+func main() {
+	ctx := context.Background()
+
+	reset()
+	borrowedShadow := makeResource(1)
+	got, err := []int{0}.group(ctx, limit = 1).map(id => makeResource(id)).map(h => {
+		var r resource
+		{
+			h := borrowedShadow
+			r = h
+		}
+		return r
+	}).filter(r => false)
+	record("shadowed-name-bare-local-borrowed-closed", err == nil && len(got) == 0 && closed(1) == 0)
+
+	reset()
+	borrowedOverwritten := makeResource(4)
+	got, err = []int{2}.group(ctx, limit = 1).map(id => makeResource(id)).map(h => {
+		r := makeResource(3)
+		overwrite(&r, borrowedOverwritten)
+		return r
+	}).filter(r => false)
+	record("indirect-overwrite-local-borrowed-closed", err == nil && len(got) == 0 && closed(4) == 0)
+
+	reset()
+	got, err = []int{0}.group(ctx, limit = 1).map(id => makeResource(id)).map(h => {
+		var r resource
+		r = h
+		return r
+	}).filter(r => false)
+	record("real-param-bare-local-not-closed-once", err == nil && len(got) == 0 && closed(0) == 1)
+
+	reset()
+	got, err = []int{0}.group(ctx, limit = 1).map(id => makeResource(id)).map(h => {
+		r := makeResource(1)
+		return r
+	}).filter(r => false)
+	record("fresh-local-not-closed-once", err == nil && len(got) == 0 && closed(1) == 1)
+
+	if len(failures) > 0 {
+		panic(strings.Join(failures, "; "))
+	}
+}

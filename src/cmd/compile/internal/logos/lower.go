@@ -83,6 +83,15 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
 	shared.importedComposites = map[*types2.Var]*importedComposite{}
 	newCfExpander(shared, files, src) // comptime generics of every file, registered before any file lowers.
+	if pkg.Name() != "main" {
+		for _, def := range shared.ctExp.defs {
+			if def.obj != nil && def.obj.Exported() && !def.forward {
+				views := ctPackageViews{pkg: shared, instances: origins}
+				views.prove()
+				break
+			}
+		}
+	}
 	ctEjectBlanked = nil
 	ctEjectRetained = nil
 	capturedOptReceivers = nil
@@ -299,6 +308,8 @@ type fileLower struct {
 	ejectSites                 map[syntax.Node]bool
 	cfElems                    map[string]*cfElemBridge
 	ctRuntimeUnsafe            bool // the ejected text imports unsafe for a comptime run-time body
+	platformFills              []func()
+	platformTypeAliases        map[types2.Type]string
 	// Option lowering state: optMemo pins one lowering per shared
 	// `T?` type node, narrowDone pins rewritten narrowed reads,
 	// wrapSpan remembers original spans of synthetic wrapper tops for
@@ -1066,6 +1077,9 @@ func (fl *fileLower) lowerFile(src []byte) []Edit {
 	}
 	fl.desugarCtTupleCalls() // tuple-argument comptime calls to statement temporaries, last: ejected text already holds the original shape and no later pass disturbs the anchors.
 	fl.registerCfElems()     // comptime.Elem placeholders to owned-type descriptors, after every pass that may rebuild their nodes.
+	for _, fill := range fl.platformFills {
+		fill()
+	}
 	return edits
 }
 

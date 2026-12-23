@@ -1,0 +1,83 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+cd app
+logos run .
+stdout '^hidden-index: 42 lib\.hiddenBool true$'
+stdout '^hidden-pointer: 42 lib\.hiddenBool true$'
+stdout '^hidden-coalesce: 42 lib\.hiddenBool true$'
+stdout '^hidden-missing: logos: nil from Go value stored into non-nil \*int at main\.lgo:[0-9]+ unchanged=true$'
+cp stdout $WORK/hidden.txt
+logos eject -o ../out
+cd ../out
+go run .
+cmp stdout $WORK/hidden.txt
+
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/lib v1.0.0
+replace example.com/lib => ../lib
+-- lib/go.mod --
+module example.com/lib
+
+go 1.27
+-- lib/lib.go --
+package lib
+
+type hiddenBool bool
+
+var value = 42
+var Values = map[string]*int{"key": &value}
+
+func HiddenFlags() []hiddenBool { return []hiddenBool{true} }
+func HiddenFlagPtr() *hiddenBool { b := hiddenBool(true); return &b }
+-- app/main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/lib"
+)
+
+func indexDest() string {
+	flags := lib.HiddenFlags()
+	p := new(int)
+	p, flags[0] = lib.Values["key"]
+	return fmt.Sprintf("%d %T %v", *p, flags[0], flags[0])
+}
+
+func coalesceDest() string {
+	flags := lib.HiddenFlags()
+	offsets := map[string]int{}
+	var idx int?
+	p := new(int)
+	p, flags[(idx ?? offsets["key"] ?? 0)] = lib.Values["key"]
+	return fmt.Sprintf("%d %T %v", *p, flags[0], flags[0])
+}
+
+func pointerDest() string {
+	okp := lib.HiddenFlagPtr()
+	p := new(int)
+	p, *okp = lib.Values["key"]
+	return fmt.Sprintf("%d %T %v", *p, *okp, *okp)
+}
+
+func missing() (msg string) {
+	flags := lib.HiddenFlags()
+	p := new(int)
+	before := p
+	defer func() {
+		if r := recover(); r != nil { msg = fmt.Sprint(r, " unchanged=", p == before && flags[0] == true) }
+	}()
+	p, flags[0] = lib.Values["missing"]
+	return "no panic"
+}
+
+func main() {
+	fmt.Println("hidden-index:", indexDest())
+	fmt.Println("hidden-pointer:", pointerDest())
+	fmt.Println("hidden-coalesce:", coalesceDest())
+	fmt.Println("hidden-missing:", missing())
+}

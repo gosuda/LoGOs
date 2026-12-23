@@ -6,16 +6,18 @@ package logos
 
 import (
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"fmt"
-	"maps"
 	"reflect"
+	"slices"
 )
 
 type zeroCopy struct {
 	fl          *fileLower
 	info        *types2.Info
+	pkg         *types2.Package
 	views       *ctPackageViews
 	conversions map[*syntax.CallExpr]types2.BasicKind
 }
@@ -260,32 +262,37 @@ type ctByteOrigin struct {
 }
 
 type ctPackageViews struct {
-	pkg       *packageLower
-	instances map[*types2.Var]ctByteOrigin
-	stable    map[*types2.Var]bool
-}
-
-func (exp *cfExpander) blockPackageWrites(pkg *packageLower, lhs syntax.Expr) {
-	z := zeroCopy{info: pkg.info}
-	for _, dst := range unlistExpr(lhs) {
-		id, ok := syntax.Unparen(dst).(*syntax.Name)
-		if !ok {
-			continue
-		}
-		obj := pkg.info.ObjectOf(id)
-		if obj == nil {
-			obj = pkg.tpkg.Scope().Lookup(id.Value)
-		}
-		if v, ok := obj.(*types2.Var); ok && v.Parent() == pkg.tpkg.Scope() && z.isViewBytes(v.Type()) {
-			if exp.externalWrites == nil {
-				exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
-			}
-			exp.externalWrites[v] = ctByteOrigin{blocked: true}
-		}
-	}
+	pkg            *packageLower
+	instances      map[*types2.Var]ctByteOrigin
+	stable         map[*types2.Var]bool
+	ownerPath      string
+	importedStable map[string]bool
 }
 
 func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
+	defs := slices.Clone(exp.defs)
+	known := make(map[*types2.Func]bool, len(defs))
+	for _, def := range defs {
+		known[def.obj] = true
+	}
+	for _, file := range pkg.files {
+		for _, node := range file.DeclList {
+			fn, ok := node.(*syntax.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			obj, _ := pkg.info.Defs[fn.Name].(*types2.Func)
+			if obj == nil || known[obj] {
+				continue
+			}
+			sig := obj.Signature()
+			if sig.TypeParams().Len()+sig.RecvTypeParams().Len() == 0 {
+				continue
+			}
+			known[obj] = true
+			defs = append(defs, &cfGenericDef{decl: fn, obj: obj, file: file, forward: true})
+		}
+	}
 	var pending []*cfGenericDef
 	enqueue := func(def *cfGenericDef) {
 		if !exp.external[def.obj] {
@@ -296,7 +303,7 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 			pending = append(pending, def)
 		}
 	}
-	for _, def := range exp.defs {
+	for _, def := range defs {
 		if def.obj.Exported() {
 			enqueue(def)
 		}
@@ -305,33 +312,54 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 		return
 	}
 	byName := make(map[string][]*cfGenericDef)
-	for _, def := range exp.defs {
+	for _, def := range defs {
 		byName[def.obj.Name()] = append(byName[def.obj.Name()], def)
+	}
+	followed := make(map[*types2.Func]bool)
+	var follow func(obj *types2.Func)
+	follow = func(obj *types2.Func) {
+		generic, ok := pkg.info.LogosCtGenerics[obj]
+		if !ok || followed[obj] {
+			return
+		}
+		followed[obj] = true
+		for _, edge := range generic.Edges {
+			if callee := exp.byObj[edge.Origin]; callee != nil {
+				enqueue(callee)
+			}
+			follow(edge.Origin)
+		}
 	}
 	for len(pending) != 0 {
 		def := pending[0]
 		pending = pending[1:]
+		if exp.externalWrites == nil {
+			exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
+		}
+		z := zeroCopy{info: pkg.info, pkg: pkg.tpkg}
+		z.collectByteOrigins([]syntax.Node{def.decl}, exp.externalWrites, nil)
 		syntax.Inspect(def.decl.Body, func(n syntax.Node) bool {
 			switch n := n.(type) {
 			case *syntax.Name:
 				for _, callee := range byName[n.Value] {
 					enqueue(callee)
 				}
-			case *syntax.AssignStmt:
-				if n.Op != syntax.Def {
-					exp.blockPackageWrites(pkg, n.Lhs)
-				}
-			case *syntax.RangeClause:
-				if !n.Def {
-					exp.blockPackageWrites(pkg, n.Lhs)
-				}
-			case *syntax.Operation:
-				if n.Op == syntax.And && n.Y == nil {
-					exp.blockPackageWrites(pkg, n.X)
+				if obj, ok := pkg.info.ObjectOf(n).(*types2.Func); ok {
+					follow(obj)
 				}
 			}
 			return true
 		})
+	}
+}
+
+func mergeByteOrigins(dst, src map[*types2.Var]ctByteOrigin) {
+	for v, origin := range src {
+		merged := dst[v]
+		merged.defined = merged.defined || origin.defined
+		merged.blocked = merged.blocked || origin.blocked
+		merged.inputs = append(merged.inputs, origin.inputs...)
+		dst[v] = merged
 	}
 }
 
@@ -341,8 +369,8 @@ func (p *ctPackageViews) prove() map[*types2.Var]bool {
 		origin.inputs = origin.inputs[:len(origin.inputs):len(origin.inputs)]
 		origins[id] = origin
 	}
-	maps.Copy(origins, p.pkg.ctExp.externalWrites)
-	z := zeroCopy{info: p.pkg.info}
+	mergeByteOrigins(origins, p.pkg.ctExp.externalWrites)
+	z := zeroCopy{info: p.pkg.info, pkg: p.pkg.tpkg}
 	for _, file := range p.pkg.files {
 		for _, decl := range file.DeclList {
 			if fn, ok := decl.(*syntax.FuncDecl); ok && p.pkg.ctExp.byDecl[fn] != nil {
@@ -351,7 +379,40 @@ func (p *ctPackageViews) prove() map[*types2.Var]bool {
 			z.collectByteOrigins([]syntax.Node{decl}, origins, nil)
 		}
 	}
-	return immutableByteViews(origins)
+	stable := immutableByteViews(origins)
+	recordStableByteViews(p.pkg.tpkg.Path(), stable)
+	return stable
+}
+
+func recordStableByteViews(path string, stable map[*types2.Var]bool) {
+	f := facts.Current()
+	if f == nil {
+		return
+	}
+	seen := make(map[string]bool, len(f.StableViews))
+	for _, name := range f.StableViews {
+		seen[name] = true
+	}
+	for v, ok := range stable {
+		if !ok || v.Pkg() == nil || v.Pkg().Path() != path || v.Parent() != v.Pkg().Scope() || seen[v.Name()] {
+			continue
+		}
+		seen[v.Name()] = true
+		f.StableViews = append(f.StableViews, v.Name())
+	}
+	slices.Sort(f.StableViews)
+}
+
+func importedStableByteViews(path string) map[string]bool {
+	f, ok := facts.Lookup(path)
+	if !ok || len(f.StableViews) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(f.StableViews))
+	for _, name := range f.StableViews {
+		out[name] = true
+	}
+	return out
 }
 
 func (z *zeroCopy) replacesIncoming(body *syntax.BlockStmt, v *types2.Var) bool {
@@ -388,8 +449,8 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 }
 
 func packageByteConversions(pkg *packageLower, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
-	maps.Copy(origins, pkg.ctExp.externalWrites)
-	z := zeroCopy{info: pkg.info}
+	mergeByteOrigins(origins, pkg.ctExp.externalWrites)
+	z := zeroCopy{info: pkg.info, pkg: pkg.tpkg}
 	roots := make([]syntax.Node, len(pkg.files))
 	for i, file := range pkg.files {
 		roots[i] = file
@@ -415,18 +476,40 @@ func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]t
 }
 
 func (z *zeroCopy) recordPackageView(name *syntax.Name, origins map[*types2.Var]ctByteOrigin) {
-	v, ok := z.info.ObjectOf(name).(*types2.Var)
-	if !ok || v.Parent() != z.views.pkg.tpkg.Scope() || !z.isViewBytes(v.Type()) {
+	obj := z.info.ObjectOf(name)
+	v, ok := obj.(*types2.Var)
+	if !ok {
+		return
+	}
+	imported := z.views.importedStable != nil
+	view := z.isViewBytes(v.Type())
+	if imported && !view && z.views.importedStable[v.Name()] && z.isByteSlice(v.Type()) {
+		view = true
+	}
+	if !view {
+		return
+	}
+	if imported {
+		if v.Pkg() == nil || v.Pkg().Path() != z.views.ownerPath || v.Parent() != v.Pkg().Scope() {
+			return
+		}
+	} else if v.Parent() != z.views.pkg.tpkg.Scope() {
 		return
 	}
 	origin := origins[v]
 	if origin.defined || origin.blocked {
 		return
 	}
-	if z.views.stable == nil {
-		z.views.stable = z.views.prove()
+	stable := false
+	if imported {
+		stable = z.views.importedStable[v.Name()]
+	} else {
+		if z.views.stable == nil {
+			z.views.stable = z.views.prove()
+		}
+		stable = z.views.stable[v]
 	}
-	if z.views.stable[v] {
+	if stable {
 		origin.defined = true
 		origin.inputs = append(origin.inputs, nil)
 	} else {
@@ -456,7 +539,11 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 	info := z.info
 	var strings []*syntax.CallExpr
 	write := func(lhs *syntax.Name, rhs syntax.Expr, unknown bool) {
-		v, ok := info.ObjectOf(lhs).(*types2.Var)
+		obj := info.ObjectOf(lhs)
+		if obj == nil && z.pkg != nil {
+			obj = z.pkg.Scope().Lookup(lhs.Value)
+		}
+		v, ok := obj.(*types2.Var)
 		if !ok || !z.isViewBytes(v.Type()) {
 			return
 		}

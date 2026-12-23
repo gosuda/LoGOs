@@ -1,0 +1,410 @@
+// run
+
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+	"logos/rt"
+)
+
+var failed bool
+
+var errPrimary = errors.New("primary")
+
+var mu sync.Mutex
+var events []string
+
+func note(s string) {
+	mu.Lock()
+	defer mu.Unlock()
+	events = append(events, s)
+}
+
+func recover() any { return "fake" }
+
+func panic(v any) { note("fake-panic") }
+
+func reset() {
+	mu.Lock()
+	defer mu.Unlock()
+	events = nil
+}
+
+func seen() string {
+	mu.Lock()
+	defer mu.Unlock()
+	return strings.Join(events, ",")
+}
+
+func check(name string, cond bool, detail string) {
+	if !cond {
+		failed = true
+		fmt.Println("FAIL", name+":", detail)
+		return
+	}
+	fmt.Println("ok", name)
+}
+
+func expect(name, want string) {
+	got := seen()
+	check(name, got == want, got+" want "+want)
+}
+
+type box struct {
+	tag string
+}
+
+func (b box) Show[T any](v T) error {
+	note(fmt.Sprintf("show:%s:%v", b.tag, v))
+	return nil
+}
+
+type holder struct {
+	*box
+}
+
+type V struct{}
+
+func (v V) M[T any](x T) error {
+	note("M:" + fmt.Sprint(x))
+	return nil
+}
+
+type checker struct {
+	done chan struct{}
+}
+
+func (c *checker) Check() {
+	select {
+	case <-c.done:
+		note("cleanup:done")
+	default:
+		note("cleanup:running")
+	}
+}
+
+func argI() int {
+	note("arg")
+	return 42
+}
+
+type sliceToken struct{ n int }
+
+type SliceToken = sliceToken
+
+func sliceTokens() []sliceToken { return []sliceToken{{1}, {2}} }
+
+func (b box) ShowTokens[T any](v []T) error {
+	note(fmt.Sprintf("tokens:%s:%d", b.tag, len(v)))
+	return nil
+}
+
+func aliasSlice() (err error) {
+	h := holder{box: &box{tag: "before"}}
+	errdefer h.ShowTokens(sliceTokens())?
+	note("body")
+	return errPrimary
+}
+
+func neighborPromoted() (err error) {
+	b := &box{tag: "before"}
+	h := holder{b}
+	errdefer h.Show(7)?
+	h.box = &box{tag: "after"}
+	b.tag = "changed"
+	note("body")
+	return errPrimary
+}
+
+type pv struct{ N int }
+
+func (pv pv) GenM[T any](v T) error {
+	note(fmt.Sprintf("genm:%d:%v", pv.N, v))
+	return nil
+}
+
+func (pv) Pair[A, B any](v B) error {
+	note(fmt.Sprintf("pair:%v", v))
+	return nil
+}
+
+type ptrHolder struct{ *pv }
+
+type valHolder struct{ pv }
+
+type midH struct{ valHolder }
+
+func promotedPtrHidden() (err error) {
+	b := &pv{N: 1}
+	h := ptrHolder{b}
+	errdefer h.GenM(7)?
+	h.pv = &pv{N: 2}
+	b.N = 99
+	note("body")
+	return errPrimary
+}
+
+func promotedTypeParam() (err error) {
+	type T = any
+	var x T = 7
+	h := valHolder{pv: pv{N: 1}}
+	errdefer h.GenM(x)?
+	h.pv.N = 99
+	note("body")
+	return errPrimary
+}
+
+func promotedShadowAlias(tm int) (err error) {
+	h := valHolder{pv: pv{N: 1}}
+	errdefer h.GenM(argI())?
+	h.pv.N = tm
+	note("body")
+	return errPrimary
+}
+
+func promotedPartial() (err error) {
+	h := midH{valHolder: valHolder{pv: pv{N: 1}}}
+	errdefer h.Pair[int](7)?
+	h.pv.N = 99
+	note("body")
+	return errPrimary
+}
+
+func optErrdefer() (err error) {
+	var ov *V? = &V{}
+	errdefer ov?.M(argI())?
+	note("body")
+	return errPrimary
+}
+
+func optScope() {
+	var ov *V? = &V{}
+	{
+		//logos:allow(slop::discarded_error)
+		scope defer ov?.M(argI())
+		note("scope-body")
+	}
+	note("after-scope")
+}
+
+func optAbsent() (err error) {
+	var ov *V?
+	errdefer ov?.M(argI())?
+	note("absent-body")
+	return errPrimary
+}
+
+func groupPanic(ctx context.Context) (err error) {
+	var rec any
+	defer func() {
+		if rec != nil {
+			note("recovered")
+		}
+	}()
+	defer rt.RecoverInto(&rec)
+	done := make(chan struct{})
+	var c *checker? = &checker{done: done}
+	go group (ctx) {
+		scope defer c?.Check()
+		go {
+			time.Sleep(50 * time.Millisecond)
+			close(done)
+		}
+		xs := []int{}
+		_ = xs[0]
+	}
+	return nil
+}
+
+type iface2 interface {
+	M(int) error
+}
+
+type innerVal struct{}
+
+func (innerVal) M(x int) error {
+	note("innerM")
+	return nil
+}
+
+type innerA struct {
+	iface2
+}
+
+type outerA struct {
+	*innerA
+}
+
+func mkOuter() outerA {
+	note("recv")
+	return outerA{innerA: (*innerA)(nil)}
+}
+
+func embeddedPanicOrder() {
+	var rec any
+	defer func() {
+		if rec != nil {
+			note("panic:" + fmt.Sprint(rec))
+		}
+	}()
+	defer rt.RecoverInto(&rec)
+	//logos:allow(slop::discarded_error)
+	scope defer mkOuter().M(argI())
+	note("unreachable")
+}
+
+func mkOuterNilIface() outerA {
+	note("recv")
+	return outerA{innerA: &innerA{}}
+}
+
+func embeddedNilIfaceOrder() {
+	var rec any
+	defer func() {
+		if rec != nil {
+			note("panic:" + fmt.Sprint(rec))
+		}
+	}()
+	defer rt.RecoverInto(&rec)
+	//logos:allow(slop::discarded_error)
+	scope defer mkOuterNilIface().M(argI())
+	note("unreachable")
+}
+
+type aliasKey struct{ n int }
+
+type aliasKeyA = aliasKey
+
+type aliasKeys = []aliasKey
+
+type aliasOther struct{ n int }
+
+type aliasBox[T any] struct{ v T }
+
+func boxedByKey() map[aliasKey]aliasBox[int] {
+	return map[aliasKey]aliasBox[int]{{1}: {2}}
+}
+
+func keysByOther() map[aliasOther]aliasKeys {
+	return map[aliasOther]aliasKeys{{3}: {{4}}}
+}
+
+func aliasKeepsInstance(aliasKey int) (err error) {
+	var oh *holder? = &holder{box: &box{tag: "opt"}}
+	errdefer oh?.Show(boxedByKey())?
+	note("body")
+	return errPrimary
+}
+
+func aliasSearchEnds(aliasKey int, aliasOther int) (err error) {
+	var oh *holder? = &holder{box: &box{tag: "opt"}}
+	errdefer oh?.Show(keysByOther())?
+	note("body")
+	return errPrimary
+}
+
+func bumpOther(p *pv) aliasOther {
+	p.N = 2
+	return aliasOther{5}
+}
+
+func optValueReceiverCopy(aliasOther int) (err error) {
+	p := &pv{N: 1}
+	var op *pv? = p
+	errdefer op?.GenM(bumpOther(p))?
+	p.N = 99
+	note("body")
+	return errPrimary
+}
+
+func runPromotedChecks() {
+	reset()
+	err := neighborPromoted()
+	check("neighbor-promoted", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("neighbor-promoted-events", "body,show:before:7")
+
+	reset()
+	err = promotedPtrHidden()
+	check("promoted-ptr-hidden", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-ptr-hidden-events", "body,genm:1:7")
+
+	reset()
+	err = promotedTypeParam()
+	check("promoted-type-param", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-type-param-events", "body,genm:1:7")
+
+	reset()
+	err = promotedShadowAlias(99)
+	check("promoted-shadow-alias", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-shadow-alias-events", "arg,body,genm:1:42")
+
+	reset()
+	err = promotedPartial()
+	check("promoted-partial", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("promoted-partial-events", "body,pair:7")
+}
+
+func runOptionalChecks() {
+	ctx := context.Background()
+
+	reset()
+	err := aliasSlice()
+	check("alias-slice-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("alias-slice", "body,tokens:before:2")
+
+	reset()
+	err = optErrdefer()
+	check("opt-generic-errdefer-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("opt-generic-errdefer", "arg,body,M:42")
+
+	reset()
+	optScope()
+	expect("opt-generic-scope", "arg,scope-body,M:42,after-scope")
+
+	reset()
+	err = optAbsent()
+	check("opt-generic-absent-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("opt-generic-absent", "absent-body")
+
+	reset()
+	err = groupPanic(ctx)
+	check("group-opt-panic-err", err == nil, fmt.Sprint(err))
+	expect("group-opt-panic-join", "cleanup:done,recovered")
+
+	reset()
+	embeddedPanicOrder()
+	expect("embedded-panic-before-arg", "recv,panic:runtime error: invalid memory address or nil pointer dereference")
+
+	reset()
+	embeddedNilIfaceOrder()
+	expect("embedded-nil-iface-after-arg", "recv,arg,panic:runtime error: invalid memory address or nil pointer dereference")
+
+	reset()
+	err = aliasKeepsInstance(0)
+	check("alias-instance-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("alias-instance", "body,show:opt:map[{1}:{2}]")
+
+	reset()
+	err = aliasSearchEnds(0, 0)
+	check("alias-search-ends-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("alias-search-ends", "body,show:opt:map[{3}:[{4}]]")
+
+	reset()
+	err = optValueReceiverCopy(0)
+	check("opt-generic-value-copy-err", errors.Is(err, errPrimary), fmt.Sprint(err))
+	expect("opt-generic-value-copy", "body,genm:2:{5}")
+}
+
+func main() {
+	runPromotedChecks()
+	runOptionalChecks()
+	if failed {
+		os.Exit(1)
+	}
+}

@@ -333,33 +333,49 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
-	returned := false
+	returned, recovered, closePanicked := false, false, false
 	defer func() {
-		if returned {
+		if returned || recovered || closePanicked || it.finished {
 			return
 		}
-		switch p := recover().(type) {
-		case stageClosePanic:
-			s.mu.Lock()
-			s.closePanic = p.value
-			s.mu.Unlock()
-			s.cancel()
-		default:
-			it.err = &PanicError{Value: p, Stack: stackTrace()}
-			if p != nil {
-				it.finished = true
-				if s.completion {
-					s.failKnown.Store(true)
-					s.g.fail(it.err)
-				} else {
-					s.finish(it)
+		it.err = errors.New("logos: group stage callback called runtime.Goexit")
+		s.publishFailure(&it)
+	}()
+	func() {
+		defer func() {
+			if returned {
+				return
+			}
+			switch p := recover().(type) {
+			case stageClosePanic:
+				s.mu.Lock()
+				s.closePanic = p.value
+				s.mu.Unlock()
+				it.owned = false
+				closePanicked = true
+				s.cancel()
+			default:
+				it.err = &PanicError{Value: p, Stack: stackTrace()}
+				if p != nil {
+					s.publishFailure(&it)
 				}
 			}
-		}
+		}()
+		it.r, it.keep, it.owned, it.err = s.f(ctx, j.v)
+		returned = true
 	}()
-	it.r, it.keep, it.owned, it.err = s.f(ctx, j.v)
-	returned = true
+	recovered = !returned
 	return it
+}
+
+func (s *groupStage[S, R, D]) publishFailure(it *groupItem[R]) {
+	it.finished = true
+	if s.completion {
+		s.failKnown.Store(true)
+		s.g.fail(it.err)
+	} else {
+		s.finish(*it)
+	}
 }
 
 func (s *groupStage[S, R, D]) take() (groupJob[S], bool) {

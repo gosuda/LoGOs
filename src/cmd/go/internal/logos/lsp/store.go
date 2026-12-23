@@ -145,18 +145,15 @@ func (s *store) forget(path string) bool {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if cur := s.docs[path]; cur != doc || cur.text != text {
-		if cur == nil {
-			return false
-		}
-		delete(s.docs, path)
-		s.touchLocked(path)
-		s.dropUnitLocked(filepath.Dir(path))
-		return isLogosPath(path)
+	cur := s.docs[path]
+	if cur == nil {
+		return false
 	}
+	current := cur == doc && cur.text == text
 	delete(s.docs, path)
 	dir := filepath.Dir(path)
-	if saved {
+	retired := s.retireTestsLocked(path)
+	if current && saved && !retired {
 		for _, u := range s.units {
 			if u.dir == dir || u.dirs[dir] {
 				u.gen++
@@ -174,7 +171,22 @@ func (s *store) forget(path string) bool {
 	}
 	s.touchLocked(path)
 	s.dropUnitLocked(dir)
-	return isLogosPath(path)
+	return retired || isLogosPath(path)
+}
+
+func (s *store) retireTestsLocked(path string) bool {
+	dir := filepath.Dir(path)
+	u := s.units[dir]
+	if u == nil || !isLogosTest(path) {
+		return false
+	}
+	for other := range s.docs {
+		if isLogosTest(other) && filepath.Dir(other) == dir {
+			return false
+		}
+	}
+	maps.DeleteFunc(u.paths, func(src string, _ bool) bool { return isLogosTest(src) })
+	return true
 }
 
 func diskEqual(path string, data []byte) bool {
@@ -555,7 +567,11 @@ func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]by
 			return compileResult{}, err
 		}
 		dir = filepath.Clean(dir)
-		return compileResult{low: run.lowering(buffers), back: run.back, diags: run.diags[dir], hints: run.hints[dir], hintsOK: true}, nil
+		report, err := run.hints(dir)
+		if err != nil {
+			p.logf("hints for %s: %v", dir, err)
+		}
+		return compileResult{low: run.lowering(buffers), back: run.back, diags: run.diags[dir], hints: report, hintsOK: err == nil}, nil
 	}
 	low, err := p.opts.Compiler.Lower(ctx, dir, buffers)
 	if err != nil {

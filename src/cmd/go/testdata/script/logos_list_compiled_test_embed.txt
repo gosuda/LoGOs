@@ -1,0 +1,72 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOENV=off
+env GOCACHE=$WORK/gocache
+env CGO_ENABLED=0
+env GOOS=android
+env GOARCH=arm64
+cd m
+
+# Dependencies and internal variants enter the package graph after the
+# initial load. Their production and test embeds still need resolution
+# before the implicit cross-compiled export used by test-hint compilation.
+logos list -test -compiled -json=ImportPath,CompiledGoFiles ./app ./mixed
+stdout '"ImportPath": "example.com/mobile/app"'
+stdout '"ImportPath": "example.com/mobile/mixed"'
+stdout '"CompiledGoFiles"'
+! stdout '"Error"'
+! stdout '"EmbedFiles"'
+
+-- m/go.mod --
+module example.com/mobile
+
+go 1.27
+-- m/logos.toml --
+[build]
+cgo = "forbid"
+-- m/app/app.lgo --
+package app
+
+import _ "embed"
+
+//go:embed app.txt
+var Asset string
+
+func Answer() int { return 42 }
+-- m/app/app.txt --
+production asset
+-- m/app/app_test.lgo --
+package app
+
+import "example.com/mobile/fixture"
+
+func Probe() string { return fixture.Data + Asset }
+-- m/mixed/mixed.lgo --
+package mixed
+
+import _ "embed"
+
+//go:embed production.txt
+var Production string
+-- m/mixed/production.txt --
+production embed
+-- m/mixed/mixed_test.lgo --
+package mixed
+
+import _ "embed"
+
+//go:embed test.txt
+var testAsset string
+
+func Probe() string { return Production + testAsset }
+-- m/mixed/test.txt --
+test embed
+-- m/fixture/fixture.lgo --
+package fixture
+
+import _ "embed"
+
+//go:embed data.txt
+var Data string
+-- m/fixture/data.txt --
+embedded text

@@ -64,7 +64,7 @@ func TestEjectPublishWindowsJunction(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, "main.go"), []byte("package x\n"), 0666); err != nil {
 		t.Fatal(err)
 	}
-	beginPublication(link, st, private).publish()
+	beginPublication(link, link, st, private).publish()
 	if _, err := os.Stat(filepath.Join(target, "main.go")); err != nil {
 		t.Fatalf("published through junction: %v", err)
 	}

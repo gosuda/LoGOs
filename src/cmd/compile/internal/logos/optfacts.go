@@ -53,6 +53,7 @@ func copyFuncReadonly(dst, src *types2.Func) {
 	if dst == nil || src == nil {
 		return
 	}
+	dst.LogosFieldAccessor = src.Origin().LogosFieldAccessor
 	if src.LogosReadonly() {
 		dst.SetLogosReadonly(true)
 	}
@@ -83,17 +84,17 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 	}
 	objects := reachableFuncFactObjects(pkg)
 	type annotation struct {
-		fn              *types2.Func
-		tp, rtp         []byte
-		known, readonly bool
+		fn                        *types2.Func
+		tp, rtp                   []byte
+		known, readonly, accessor bool
 	}
 	var pending []annotation
 	for _, rec := range fns {
 		fn := objects[rec.Object]
-		if fn == nil || (!rec.HasAssert && !rec.Readonly) {
+		if fn == nil || (!rec.HasAssert && !rec.Readonly && !rec.FieldAccessor) {
 			continue
 		}
-		entry := annotation{fn: fn, readonly: rec.Readonly}
+		entry := annotation{fn: fn, readonly: rec.Readonly, accessor: rec.FieldAccessor && rec.Readonly && !rec.ReceiverMutated}
 		if rec.HasAssert {
 			sig := fn.Signature()
 			tp, err := checkedAssertMask(rec.AssertTP, sig.TypeParams().Len())
@@ -114,6 +115,9 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 		}
 		if entry.readonly {
 			entry.fn.SetLogosReadonly(true)
+		}
+		if entry.accessor {
+			entry.fn.LogosFieldAccessor = true
 		}
 	}
 	return nil

@@ -5,8 +5,13 @@ env GOTOOLCHAIN=local
 # scan proves it stable. Inside a comptime for copy the view is then
 # replaced with mutable backing storage, and string(view) must copy:
 # writing to the backing after the conversion must leave the earlier
-# snapshot unchanged. The immutable neighbor view is not replaced, so
-# it keeps its zero-copy string backing. Both the native logos build
+# snapshot unchanged. Shared reads a private view nothing writes, so
+# its local instance keeps the zero-copy path, allocating nothing and
+# sharing the string backing across calls. The routed view is written
+# only through a private forwarder of an exported generic and must copy,
+# while the viaIdentify chain forwards only to a reader and must not.
+# The immutable neighbor view is not replaced, so it keeps its zero-copy
+# string backing. Both the native logos build
 # and the ejected plain Go build are checked against the same literal
 # expectations below.
 cd m
@@ -19,6 +24,16 @@ stdout '^ok neighbor-no-alloc$'
 stdout '^ok neighbor-alias$'
 stdout '^ok importer-snapshot$'
 stdout '^ok shared-instance$'
+stdout '^ok shared-local-no-alloc$'
+stdout '^ok shared-local-alias$'
+stdout '^ok imported-only-alias$'
+stdout '^ok routed-snapshot$'
+stdout '^ok direct-snapshot$'
+stdout '^ok conditional-snapshot$'
+stdout '^ok mixed-snapshot$'
+stdout '^ok deferred-snapshot$'
+stdout '^ok via-no-alloc$'
+stdout '^ok via-alias$'
 
 logos eject -o out
 cd out
@@ -30,6 +45,16 @@ stdout '^ok neighbor-no-alloc$'
 stdout '^ok neighbor-alias$'
 stdout '^ok importer-snapshot$'
 stdout '^ok shared-instance$'
+stdout '^ok shared-local-no-alloc$'
+stdout '^ok shared-local-alias$'
+stdout '^ok imported-only-alias$'
+stdout '^ok routed-snapshot$'
+stdout '^ok direct-snapshot$'
+stdout '^ok conditional-snapshot$'
+stdout '^ok mixed-snapshot$'
+stdout '^ok deferred-snapshot$'
+stdout '^ok via-no-alloc$'
+stdout '^ok via-alias$'
 
 -- m/go.mod --
 module example.com/comptimemutableview
@@ -69,11 +94,41 @@ func main() {
 	check("neighbor-alias", SameNeighborBacking())
 	raw := []byte("importer data")
 	library.Set[int](raw)
-	old := library.Snapshot()
-	plain := library.Plain()
+	old, plain := library.Snapshot(), library.Plain()
 	raw[0] = 'I'
 	check("importer-snapshot", old == "importer data" && plain == "importer data" && library.Snapshot() == "Importer data")
 	check("shared-instance", library.Local() == "shared text" && library.Shared[int]() == "shared text")
+	check("shared-local-no-alloc", library.LocalNoAlloc())
+	check("shared-local-alias", library.SameLocalBacking())
+	imported := library.ImportedOnly[int]()
+	check("imported-only-alias", library.SameImportedOnlyBacking(imported))
+	routed := []byte("routed data")
+	library.Route[int](routed)
+	routedSnap := library.Routed()
+	routed[0] = 'R'
+	check("routed-snapshot", routedSnap == "routed data" && library.Routed() == "Routed data")
+	direct := []byte("direct data")
+	library.RouteDirect[int](direct)
+	directSnap := library.DirectRouted()
+	direct[0] = 'D'
+	check("direct-snapshot", directSnap == "direct data" && library.DirectRouted() == "Direct data")
+	conditional := []byte("conditional data")
+	library.SetConditional[library.DeferredEntry](conditional)
+	conditionalSnap := library.ReadConditional[library.DeferredEntry]()
+	conditional[0] = 'C'
+	check("conditional-snapshot", conditionalSnap == "conditional data" && library.ReadConditional[library.DeferredEntry]() == "Conditional data")
+	mixed := []byte("mixed data")
+	library.UseMixed(mixed)
+	mixedSnap := library.ReadMixed[int]()
+	mixed[0] = 'M'
+	check("mixed-snapshot", mixedSnap == "mixed data" && library.ReadMixed[int]() == "Mixed data")
+	deferred := []byte("deferred data")
+	library.RouteDeferred[library.DeferredEntry](deferred)
+	deferredSnap := library.DeferredRouted()
+	deferred[0] = 'D'
+	check("deferred-snapshot", deferredSnap == "deferred data" && library.DeferredRouted() == "Deferred data")
+	check("via-no-alloc", library.LocalViaNoAlloc())
+	check("via-alias", library.SameLocalViaBacking())
 	if failed {
 		os.Exit(1)
 	}
@@ -127,10 +182,17 @@ func SameNeighborBacking() bool {
 -- m/library/library.lgo --
 package library
 
-import "comptime"
+import (
+	"comptime"
+	"testing"
+	"unsafe"
+)
 
 var current const []byte = const []byte("original")
-var shared const []byte = const []byte("shared text")
+var sharedText = "shared text"
+var shared const []byte = const []byte(sharedText)
+var importedText = "imported-only text"
+var importedOnly const []byte = const []byte(importedText)
 
 func Set[T any](raw []byte) {
 	_ = comptime.SizeOf[T]()
@@ -151,3 +213,117 @@ func Shared[T any]() string {
 }
 
 func Local() string { return Shared[int]() }
+
+var sink string
+
+func LocalNoAlloc() bool {
+	return testing.AllocsPerRun(100, func() { sink = Local() }) == 0
+}
+
+func SameLocalBacking() bool {
+	return unsafe.StringData(Local()) == unsafe.StringData(sharedText)
+}
+
+func Reset[T any](s string) { shared = const []byte(s) }
+func ImportedOnly[T any]() string { _ = comptime.SizeOf[T](); return string(importedOnly) }
+func SameImportedOnlyBacking(s string) bool { return unsafe.StringData(s) == unsafe.StringData(importedText) }
+
+var routed const []byte = const []byte("routed text")
+
+func store[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	routed = raw
+}
+
+func route[T any](raw []byte) { store[T](raw) }
+
+func Route[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	route[T](raw)
+}
+
+func Routed() string { return string(routed) }
+
+var directRouted const []byte = const []byte("direct text")
+
+func routeDirect[T any](raw []byte) { directRouted = raw }
+
+func RouteDirect[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	routeDirect[T](raw)
+}
+
+func DirectRouted() string { return string(directRouted) }
+
+var conditionalView const []byte = const []byte("conditional text")
+
+func SetConditional[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	const if comptime.IsStruct[T]() {
+		conditionalView = raw
+	}
+}
+
+func ReadConditional[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(conditionalView)
+}
+
+var mixedView const []byte = const []byte("mixed text")
+
+func writeMixed[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	mixedView = raw
+}
+
+func UseMixed(raw []byte) { writeMixed[int](raw) }
+
+func ResetMixed[T any](s string) { mixedView = const []byte(s) }
+
+func ReadMixed[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(mixedView)
+}
+
+type DeferredEntry struct {
+	A int
+}
+
+var deferredRouted const []byte = const []byte("deferred text")
+
+func storeDeferred[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	deferredRouted = raw
+}
+
+func routeDeferred[T any](raw []byte) { storeDeferred[T](raw) }
+
+func RouteDeferred[T any](raw []byte) {
+	const if comptime.IsStruct[T]() {
+		routeDeferred[T](raw)
+	}
+}
+
+func DeferredRouted() string { return string(deferredRouted) }
+
+func identify[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(shared)
+}
+
+func viaIdentify[T any]() string { return identify[T]() }
+
+func SharedVia[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return viaIdentify[T]()
+}
+
+func LocalVia() string { return SharedVia[int]() }
+
+func LocalViaNoAlloc() bool {
+	return testing.AllocsPerRun(100, func() { sink = LocalVia() }) == 0
+}
+
+func SameLocalViaBacking() bool {
+	return unsafe.StringData(LocalVia()) == unsafe.StringData(sharedText)
+}

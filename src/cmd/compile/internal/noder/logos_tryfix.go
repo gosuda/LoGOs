@@ -60,15 +60,18 @@ func logosFlushMisplacedTry(m *posMap, files []*syntax.File, info *types2.Info, 
 			first := multi && !plan.emitted
 			residual := residualArityOK(info, stmt)
 			switch {
-			case first && residual && unconditionalAncestors(stack, stmt) && enclosingReturnsError(info, fn) &&
+			case first && residual && allTriesUnconditional(f, plan.tries, stmt) && enclosingReturnsError(info, fn) &&
 				planOrderOK(stmt, plan.tries, src):
-				plan.emitted = true
-				r, offered = splitResult(splitRequest{info: info, fn: fn, stmt: stmt, src: src, tries: plan.tries})
+				r, offered = splitResult(splitRequest{info: info, fn: fn, file: f, stmt: stmt, src: src, tries: plan.tries})
+				plan.emitted = offered
+				if !offered {
+					r, offered = misplacedTryBare(info, t, plan.note)
+				}
 			case multi && plan.emitted:
 				r, offered = misplacedTryBare(info, t, "")
 			case plan.ok && len(plan.tries) == 1:
 				if residual && unconditionalAncestors(stack, stmt) && enclosingReturnsError(info, fn) {
-					r, offered = misplacedTryFix(info, fn, stmt, t, src, plan.tries[0])
+					r, offered = misplacedTryFix(info, fn, f, stmt, t, src, plan.tries[0])
 				}
 				if !offered {
 					r, offered = misplacedTryBare(info, t, plan.note)
@@ -136,15 +139,7 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 		}
 		sc := false
 		if len(stack) > 0 {
-			inherited := scStack[len(scStack)-1]
-			switch p := stack[len(stack)-1].(type) {
-			case *syntax.Operation:
-				sc = inherited || (n == syntax.Node(p.Y) && (p.Op == syntax.AndAnd || p.Op == syntax.OrOr))
-			case *syntax.CoalesceExpr:
-				sc = inherited || n == syntax.Node(p.Y)
-			default:
-				sc = inherited
-			}
+			sc = scStack[len(scStack)-1] || shortCircuitOperand(stack[len(stack)-1], n)
 		}
 		if t, isTry := n.(*syntax.TryExpr); isTry {
 			argPos := false
@@ -185,7 +180,7 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 		tup, _ := checkedCallResult(info, call)
 		p.tries[i] = trySite{expr: c.expr, call: call, tup: tup, argPos: c.argPos}
 	}
-	if ifInitFeedsTries(info, stmt, p.tries) {
+	if interpOrderBlocksSplit(stmt, p.tries, src) {
 		p.tries = nil
 		return p
 	}
@@ -193,38 +188,57 @@ func planFor(info *types2.Info, stmt syntax.Stmt, src []byte, plans map[syntax.S
 	return p
 }
 
-func ifInitFeedsTries(info *types2.Info, stmt syntax.Stmt, tries []trySite) bool {
-	ifs, ok := stmt.(*syntax.IfStmt)
-	if !ok || ifs.Init == nil {
-		return false
+func shortCircuitOperand(parent, child syntax.Node) bool {
+	switch p := parent.(type) {
+	case *syntax.Operation:
+		return child == syntax.Node(p.Y) && (p.Op == syntax.AndAnd || p.Op == syntax.OrOr)
+	case *syntax.CoalesceExpr:
+		return child == syntax.Node(p.Y)
 	}
-	as, ok := ifs.Init.(*syntax.AssignStmt)
-	if !ok {
-		return true
+	return false
+}
+
+func interpOrderBlocksSplit(stmt syntax.Stmt, tries []trySite, src []byte) bool {
+	initEnd := 0
+	if ifs, ok := stmt.(*syntax.IfStmt); ok && ifs.Init != nil {
+		initEnd, _ = splitStmtEnd(src, ifs.Init)
 	}
-	written := map[types2.Object]bool{}
-	for _, l := range syntax.UnpackListExpr(as.Lhs) {
-		name, ok := syntax.Unparen(l).(*syntax.Name)
+	blocked := false
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if blocked {
+			return false
+		}
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
+		ie, ok := n.(*syntax.InterpExpr)
 		if !ok {
 			return true
 		}
-		if obj := cmp.Or(info.Defs[name], info.Uses[name]); obj != nil {
-			written[obj] = true
-		}
-	}
-	for _, t := range tries {
-		reads := false
-		syntax.Inspect(t.call, func(n syntax.Node) bool {
-			if name, ok := n.(*syntax.Name); ok && written[info.Uses[name]] {
-				reads = true
+		for _, hole := range ie.Exprs {
+			if _, isLit := syntax.Unparen(hole).(*syntax.BasicLit); isLit {
+				continue
 			}
-			return !reads
-		})
-		if reads {
-			return true
+			holeStart, ok1 := tryOffset(src, syntax.StartPos(hole))
+			if !ok1 {
+				blocked = true
+				return false
+			}
+			for _, t := range tries {
+				if syntax.Unparen(hole) == syntax.Node(t.expr) {
+					continue
+				}
+				tryStart, ok2 := tryOffset(src, syntax.StartPos(t.expr))
+				if !ok2 || holeStart < tryStart && (holeStart >= initEnd || tryStart < initEnd) {
+					blocked = true
+					return false
+				}
+			}
 		}
-	}
-	return false
+		return true
+	})
+	return blocked
 }
 
 func planOrderOK(stmt syntax.Stmt, tries []trySite, src []byte) bool {
@@ -235,28 +249,14 @@ func planOrderOK(stmt syntax.Stmt, tries []trySite, src []byte) bool {
 	}
 	ok := true
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
 		if !ok {
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.CallExpr:
-			s, ok1 := tryOffset(src, syntax.StartPos(n))
-			e, ok2 := callEnd(src, n)
-			if !ok1 || !ok2 {
-				ok = false
-				return false
-			}
-			for _, t := range tries {
-				ts, _ := tryOffset(src, syntax.StartPos(t.expr))
-				te, _ := tryOffset(src, syntax.EndPos(t.expr))
-				if s >= ts && e <= te {
-					return true
-				}
-			}
-			if e <= lastStart {
-				ok = false
-				return false
-			}
 		case *syntax.Operation:
 			if n.Op != syntax.Recv {
 				return true
@@ -289,7 +289,7 @@ func findTryStack(f *syntax.File, pos syntax.Pos) []syntax.Node {
 	return stack
 }
 
-func misplacedTryFix(info *types2.Info, fn syntax.Node, stmt syntax.Stmt, t *syntax.TryExpr, src []byte, site trySite) (lint.Result, bool) {
+func misplacedTryFix(info *types2.Info, fn syntax.Node, f *syntax.File, stmt syntax.Stmt, t *syntax.TryExpr, src []byte, site trySite) (lint.Result, bool) {
 	call, ok := syntax.Unparen(t.X).(*syntax.CallExpr)
 	if !ok || call != site.call {
 		return lint.Result{}, false
@@ -302,7 +302,7 @@ func misplacedTryFix(info *types2.Info, fn syntax.Node, stmt syntax.Stmt, t *syn
 	if !splitPreservesOrder(stmt, t, src) {
 		return lint.Result{}, false
 	}
-	r := splitRequest{info: info, fn: fn, stmt: stmt, src: src, tries: []trySite{site}}
+	r := splitRequest{info: info, fn: fn, file: f, stmt: stmt, src: src, tries: []trySite{site}}
 	return splitResult(r)
 }
 
@@ -492,13 +492,43 @@ func unconditionalAncestors(stack []syntax.Node, stmt syntax.Stmt) bool {
 			return false
 		case *syntax.SelectorExpr, *syntax.IndexExpr,
 			*syntax.SliceExpr, *syntax.AssertExpr, *syntax.ParenExpr,
-			*syntax.CompositeLit, *syntax.KeyValueExpr, *syntax.ListExpr,
-			*syntax.TryExpr, *syntax.Operation, *syntax.CoalesceExpr:
+			*syntax.CompositeLit, *syntax.KeyValueExpr, *syntax.ListExpr, *syntax.SpreadExpr,
+			*syntax.TryExpr, *syntax.Operation, *syntax.CoalesceExpr, *syntax.InterpExpr, *syntax.AssignStmt:
 		default:
 			return false
 		}
 	}
 	return false
+}
+
+func allTriesUnconditional(f *syntax.File, tries []trySite, stmt syntax.Stmt) bool {
+	for _, site := range tries {
+		_, stack := tryAt(f, site.expr.Pos())
+		if len(stack) == 0 || !unconditionalAncestors(stack, stmt) {
+			return false
+		}
+	}
+	return true
+}
+
+func unconditionallyEvaluated(stmt syntax.Stmt, target syntax.Node) bool {
+	var stack []syntax.Node
+	unconditional := false
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n == target {
+			unconditional = unconditionalAncestors(stack, stmt)
+			for i := 1; i < len(stack); i++ {
+				unconditional = unconditional && !shortCircuitOperand(stack[i-1], stack[i])
+			}
+		}
+		return true
+	})
+	return unconditional
 }
 
 func splitPreservesOrder(stmt syntax.Stmt, t *syntax.TryExpr, src []byte) bool {
@@ -509,24 +539,14 @@ func splitPreservesOrder(stmt syntax.Stmt, t *syntax.TryExpr, src []byte) bool {
 	}
 	ok := true
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
 		if !ok {
 			return false
 		}
 		switch n := n.(type) {
-		case *syntax.CallExpr:
-			s, ok1 := tryOffset(src, syntax.StartPos(n))
-			e, ok2 := callEnd(src, n)
-			if !ok1 || !ok2 {
-				ok = false
-				return false
-			}
-			if s >= start && e <= end {
-				return true
-			}
-			if e <= start {
-				ok = false
-				return false
-			}
 		case *syntax.Operation:
 			if n.Op != syntax.Recv {
 				return true
@@ -562,6 +582,7 @@ func enclosingReturnsError(info *types2.Info, fn syntax.Node) bool {
 type splitRequest struct {
 	info  *types2.Info
 	fn    syntax.Node
+	file  *syntax.File
 	stmt  syntax.Stmt
 	src   []byte
 	tries []trySite
@@ -638,6 +659,126 @@ func returnSplitSuffix(r splitRequest) (string, bool) {
 	return "", true
 }
 
+func callObject(info *types2.Info, call *syntax.CallExpr) types2.Object {
+	switch fun := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		return info.Uses[fun]
+	case *syntax.SelectorExpr:
+		return info.Uses[fun.Sel]
+	}
+	return nil
+}
+
+func pureBuiltinCall(info *types2.Info, call *syntax.CallExpr) bool {
+	obj := callObject(info, call)
+	if _, ok := obj.(*types2.Builtin); !ok {
+		return false
+	}
+	switch obj.Name() {
+	case "len", "cap", "min", "max", "real", "imag", "complex", "Sizeof", "Alignof", "Offsetof":
+		return true
+	}
+	return false
+}
+
+func callResultCount(info *types2.Info, call *syntax.CallExpr) int {
+	if tup, ok := info.TypeOf(call).(*types2.Tuple); ok && tup.Len() > 0 {
+		return tup.Len()
+	}
+	return 1
+}
+
+func pointerSpreadAround(info *types2.Info, stmt syntax.Stmt, target syntax.Node) *syntax.SpreadExpr {
+	var stack []syntax.Node
+	var found *syntax.SpreadExpr
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n != target {
+			return true
+		}
+		for _, ancestor := range stack[:len(stack)-1] {
+			spread, ok := ancestor.(*syntax.SpreadExpr)
+			if !ok {
+				continue
+			}
+			typ := info.TypeOf(spread.X)
+			if typ == nil || types2.AsPointer(typ) != nil {
+				found = spread
+				break
+			}
+			if _, isTypeParam := typ.(*types2.TypeParam); isTypeParam {
+				core := types2.CoreType(typ)
+				if core == nil || types2.AsPointer(core) != nil {
+					found = spread
+					break
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func compositeLitAround(stmt syntax.Stmt, target syntax.Node) *syntax.CompositeLit {
+	var stack []syntax.Node
+	var found *syntax.CompositeLit
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n != target {
+			return true
+		}
+		for i := len(stack) - 2; i >= 0; i-- {
+			if lit, ok := stack[i].(*syntax.CompositeLit); ok {
+				found = lit
+				break
+			}
+		}
+		return true
+	})
+	return found
+}
+
+func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr) bool {
+	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+	if !ok || f == nil {
+		return true
+	}
+	obj := info.Uses[name]
+	if obj == nil {
+		return true
+	}
+	if _, ok := obj.(*types2.Builtin); ok {
+		return !pureBuiltinCall(info, call)
+	}
+	var body *syntax.BlockStmt
+	for _, decl := range f.DeclList {
+		if fd, ok := decl.(*syntax.FuncDecl); ok && fd.Name.Pos() == obj.Pos() {
+			body = fd.Body
+			break
+		}
+	}
+	if body == nil {
+		return true
+	}
+	eff := false
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.CallExpr, *syntax.AssignStmt, *syntax.SendStmt:
+			eff = true
+		}
+		return !eff
+	})
+	return eff
+}
+
 func splitResult(r splitRequest) (lint.Result, bool) {
 	startPos := splitStmtStart(r.stmt)
 	start, ok1 := tryOffset(r.src, startPos)
@@ -658,6 +799,20 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	}
 	indent := string(r.src[indentStart:start])
 	stmtSrc := string(r.src[start:stmtEnd])
+	lead, initSemi := indent, -1
+	initExpr := false
+	if ifs, ok := r.stmt.(*syntax.IfStmt); ok && ifs.Init != nil {
+		initEnd, ok := splitStmtEnd(r.src, ifs.Init)
+		if !ok || initEnd < start || initEnd > stmtEnd {
+			return lint.Result{}, false
+		}
+		semi := skipSpaceAndBlockComments(stmtSrc, initEnd-start)
+		if semi >= len(stmtSrc) || stmtSrc[semi] != ';' {
+			return lint.Result{}, false
+		}
+		lead, initSemi = indent+"\t", semi
+		_, initExpr = ifs.Init.(*syntax.ExprStmt)
+	}
 	type seg struct {
 		relStart, relEnd int
 		callStart        int
@@ -687,6 +842,9 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		if !(start <= tryStart && tryStart < tryEnd && tryEnd <= stmtEnd) {
 			return lint.Result{}, false
 		}
+		if initExpr && tryEnd <= start+initSemi {
+			return lint.Result{}, false
+		}
 		if !(start <= callStart && callStart < callEndOff && callEndOff <= tryEnd) {
 			return lint.Result{}, false
 		}
@@ -711,6 +869,196 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		picked := strings.Join(freshNames(used, site.call, site.tup.Len()-1), ", ")
 		sg.bind = picked
 		sg.names = picked + suffixI
+	}
+	type extraSeg struct {
+		relStart, relEnd int
+		bind             string
+		hoist            string
+		call             *syntax.CallExpr
+		top              bool
+	}
+	var extras []extraSeg
+	bail := false
+	syntax.Inspect(r.stmt, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			return false
+		}
+		call, isCall := n.(*syntax.CallExpr)
+		if !isCall || bail {
+			return !bail
+		}
+		s, ok1 := tryOffset(r.src, syntax.StartPos(call))
+		e, ok2 := callEnd(r.src, call)
+		if !ok1 || !ok2 {
+			bail = true
+			return false
+		}
+		for _, site := range sites {
+			if site.call == call {
+				return true
+			}
+		}
+		inTry := false
+		for i, sg := range segs {
+			if s < start+sg.callStart || e > start+sg.callEnd {
+				continue
+			}
+			inTry = true
+			for j, other := range segs {
+				if j != i && other.relStart >= sg.callStart && other.relEnd <= sg.callEnd && e <= start+other.relStart {
+					bail = true
+					return false
+				}
+			}
+		}
+		if inTry {
+			return true
+		}
+		cand := false
+		for _, sg := range segs {
+			if e <= start+sg.relStart && (e > start+initSemi || sg.relEnd <= initSemi) {
+				cand = true
+				break
+			}
+		}
+		if cand {
+			extras = append(extras, extraSeg{relStart: s - start, relEnd: e - start, call: call})
+		}
+		return true
+	})
+	if bail {
+		return lint.Result{}, false
+	}
+	spreadHoisted := func(ex extraSeg) bool {
+		spread := pointerSpreadAround(r.info, r.stmt, ex.call)
+		if spread == nil {
+			return true
+		}
+		ss, ok1 := tryOffset(r.src, syntax.StartPos(spread))
+		se, ok2 := tryOffset(r.src, syntax.EndPos(spread))
+		if !ok1 || !ok2 {
+			return false
+		}
+		lit := compositeLitAround(r.stmt, spread)
+		if lit == nil {
+			return false
+		}
+		ls, ok1 := tryOffset(r.src, syntax.StartPos(lit))
+		le, ok2 := tryOffset(r.src, syntax.EndPos(lit))
+		if !ok1 || !ok2 {
+			return false
+		}
+		for _, outer := range extras {
+			if outer.call == ex.call || outer.relStart > ss-start || se-start > outer.relEnd {
+				continue
+			}
+			for _, inner := range extras {
+				if inner.call == ex.call || inner.call == outer.call {
+					continue
+				}
+				if inner.relStart >= se-start && inner.relStart >= ls-start && inner.relEnd <= le-start {
+					return false
+				}
+			}
+			return true
+		}
+		return false
+	}
+	for _, ex := range extras {
+		if !unconditionallyEvaluated(r.stmt, ex.call) || !spreadHoisted(ex) {
+			return lint.Result{}, false
+		}
+		if pureBuiltinCall(r.info, ex.call) {
+			return lint.Result{}, false
+		}
+		if _, isName := syntax.Unparen(ex.call.Fun).(*syntax.Name); isName && !callHasSideEffects(r.info, r.file, ex.call) {
+			return lint.Result{}, false
+		}
+	}
+	for i := range extras {
+		extras[i].bind = strings.Join(freshNames(used, extras[i].call, callResultCount(r.info, extras[i].call)), ", ")
+		extras[i].top = true
+		for j := range extras {
+			if j != i && extras[j].relStart <= extras[i].relStart && extras[i].relEnd <= extras[j].relEnd {
+				extras[i].top = false
+				break
+			}
+		}
+	}
+	strictlyContains := func(outerStart, outerEnd, innerStart, innerEnd int) bool {
+		return outerStart <= innerStart && innerEnd <= outerEnd && (outerStart < innerStart || innerEnd < outerEnd)
+	}
+	for i := range extras {
+		ex := &extras[i]
+		for j, sg := range segs {
+			if sg.relStart >= ex.relStart && sg.relEnd <= ex.relEnd && sites[j].tup.Len() != 2 {
+				return lint.Result{}, false
+			}
+		}
+		callSrc := stmtSrc[ex.relStart:ex.relEnd]
+		type replacement struct {
+			start, end int
+			text       string
+		}
+		var repls []replacement
+		for j, inner := range segs {
+			if inner.relStart < ex.relStart || inner.relEnd > ex.relEnd {
+				continue
+			}
+			direct := true
+			for k, mid := range segs {
+				if k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
+					break
+				}
+			}
+			for k, mid := range extras {
+				if !direct || k == i || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
+				}
+			}
+			if direct {
+				repls = append(repls, replacement{inner.relStart - ex.relStart, inner.relEnd - ex.relStart, inner.bind})
+			}
+		}
+		for j, inner := range extras {
+			if inner.call == ex.call || inner.relStart < ex.relStart || inner.relEnd > ex.relEnd {
+				continue
+			}
+			direct := true
+			for k, mid := range extras {
+				if k == i || k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
+					break
+				}
+			}
+			for _, mid := range segs {
+				if !direct || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if strictlyContains(mid.relStart, mid.relEnd, inner.relStart, inner.relEnd) {
+					direct = false
+				}
+			}
+			if direct {
+				repls = append(repls, replacement{inner.relStart - ex.relStart, inner.relEnd - ex.relStart, inner.bind})
+			}
+		}
+		slices.SortFunc(repls, func(a, b replacement) int { return cmp.Compare(b.start, a.start) })
+		for _, rp := range repls {
+			callSrc = callSrc[:rp.start] + rp.text + callSrc[rp.end:]
+		}
+		ex.hoist = ex.bind + " := " + callSrc + "\n" + lead
 	}
 	for i := range segs {
 		sg := &segs[i]
@@ -747,7 +1095,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			}
 			callSrc = callSrc[:inner.relStart-sg.callStart] + inner.bind + callSrc[inner.relEnd-sg.callStart:]
 		}
-		sg.hoist = sg.bind + " := " + callSrc + sg.gap + "\n" + indent
+		sg.hoist = sg.bind + " := " + callSrc + sg.gap + "\n" + lead
 	}
 	for i := range segs {
 		segs[i].top = true
@@ -758,19 +1106,77 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			}
 		}
 	}
-	var hoist, rest strings.Builder
-	prev := 0
+	type hoistItem struct {
+		end  int
+		text string
+	}
+	var items []hoistItem
 	for _, sg := range segs {
-		hoist.WriteString(sg.hoist)
+		items = append(items, hoistItem{end: sg.relEnd, text: sg.hoist})
+	}
+	for _, ex := range extras {
+		items = append(items, hoistItem{end: ex.relEnd, text: ex.hoist})
+	}
+	slices.SortFunc(items, func(a, b hoistItem) int { return cmp.Compare(a.end, b.end) })
+	type restSeg struct {
+		relStart, relEnd int
+		names            string
+	}
+	var rests []restSeg
+	for _, sg := range segs {
 		if !sg.top {
 			continue
 		}
-		rest.WriteString(stmtSrc[prev:sg.relStart])
-		rest.WriteString(sg.names)
-		prev = sg.relEnd
+		inside := false
+		for _, ex := range extras {
+			if ex.relStart <= sg.relStart && sg.relEnd <= ex.relEnd {
+				inside = true
+				break
+			}
+		}
+		if !inside {
+			rests = append(rests, restSeg{relStart: sg.relStart, relEnd: sg.relEnd, names: sg.names})
+		}
 	}
-	rest.WriteString(stmtSrc[prev:])
-	replacement := hoist.String() + rest.String()
+	for _, ex := range extras {
+		if !ex.top {
+			continue
+		}
+		rests = append(rests, restSeg{relStart: ex.relStart, relEnd: ex.relEnd, names: ex.bind})
+	}
+	slices.SortFunc(rests, func(a, b restSeg) int { return cmp.Compare(a.relStart, b.relStart) })
+	hoisted := func(from, to int) string {
+		var b strings.Builder
+		for _, it := range items {
+			if from < it.end && it.end <= to {
+				b.WriteString(it.text)
+			}
+		}
+		return b.String()
+	}
+	rewritten := func(from, to int) string {
+		var b strings.Builder
+		prev := from
+		for _, rs := range rests {
+			if rs.relStart < from || rs.relEnd > to {
+				continue
+			}
+			b.WriteString(stmtSrc[prev:rs.relStart])
+			b.WriteString(rs.names)
+			prev = rs.relEnd
+		}
+		b.WriteString(stmtSrc[prev:to])
+		return b.String()
+	}
+	var replacement string
+	if initSemi < 0 {
+		replacement = hoisted(0, len(stmtSrc)) + rewritten(0, len(stmtSrc))
+	} else {
+		initText := strings.TrimSpace(rewritten(len("if"), initSemi))
+		condText := strings.TrimLeft(rewritten(initSemi+1, len(stmtSrc)), " \t\r\n")
+		replacement = "{\n" + lead + hoisted(0, initSemi) + initText + "\n" + lead +
+			hoisted(initSemi, len(stmtSrc)) + "if " + condText + "\n" + indent + "}"
+	}
 	first := r.tries[0]
 	endLine, endCol := offsetLineCol(r.src, stmtEnd)
 	return lint.Result{
@@ -788,6 +1194,21 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			{Description: "Split the expression so `?` ends its own statement.", Replacement: replacement},
 		},
 	}, true
+}
+
+func skipSpaceAndBlockComments(src string, off int) int {
+	for {
+		rest := strings.TrimLeft(src[off:], " \t\r\n")
+		off = len(src) - len(rest)
+		if !strings.HasPrefix(rest, "/*") {
+			return off
+		}
+		end := strings.Index(rest[2:], "*/")
+		if end < 0 {
+			return off
+		}
+		off += end + 4
+	}
 }
 
 func splitStmtStart(s syntax.Stmt) syntax.Pos {

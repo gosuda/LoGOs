@@ -302,6 +302,15 @@ func TestGoPackageRecord(t *testing.T) {
 	}
 }
 
+func TestFieldAccessorRoundTrip(t *testing.T) {
+	fp := goobj.FingerprintType{}
+	in := &facts.Facts{GoPackage: true, Fns: []facts.FnFact{{Object: "Handle.Label", Readonly: true, FieldAccessor: true}, {Object: "Handle.Refresh", Readonly: true}}}
+	back, err := facts.Decode(facts.Encode(fp, in))
+	if err != nil || !reflect.DeepEqual(back, in) {
+		t.Fatalf("field accessor and readonly facts = %+v, %v", back, err)
+	}
+}
+
 func TestGoPackageRecordSingular(t *testing.T) {
 	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
 	enc := string(facts.Encode(fp, &facts.Facts{GoPackage: true}))
@@ -555,6 +564,21 @@ func TestAssertKnownZeroVsUnknown(t *testing.T) {
 	}
 	if len(back.Fns) != 1 || back.Fns[0].HasAssert {
 		t.Fatalf("record without assert flags must decode unknown: %+v", back.Fns)
+	}
+}
+
+func TestStableViewRoundTrip(t *testing.T) {
+	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
+	enc := facts.Encode(fp, &facts.Facts{StableViews: []string{"shared"}})
+	if !strings.Contains(string(enc), "stableview shared\n") {
+		t.Fatalf("Encode omitted stableview fact: %q", enc)
+	}
+	back, err := facts.Decode(enc)
+	if err != nil {
+		t.Fatalf("Decode(Encode stableview) failed: %v", err)
+	}
+	if len(back.StableViews) != 1 || back.StableViews[0] != "shared" {
+		t.Fatalf("stableview round trip = %v, want [shared]", back.StableViews)
 	}
 }
 
