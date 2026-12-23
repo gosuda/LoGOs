@@ -244,8 +244,10 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 		return nil, fmt.Errorf("package %s exports no bindable functions or handle methods", pkg.Path())
 	}
 
-	// Pass 4: mark direct recursive struct/union edges for boxed layout in C/C++/Rust,
-	// and order Structs & Unions deterministically.
+	// Pass 4: canonicalize collection identities completed through recursive
+	// back-references, mark direct recursive struct/union edges for boxed layout
+	// in C/C++/Rust, and order Structs & Unions deterministically.
+	s.refreshCollectionKeys()
 	s.markRecursiveEdges()
 	s.orderDefinitions()
 	return s, nil
@@ -399,6 +401,69 @@ func joinFactPath(base, step string) string {
 		return step
 	}
 	return base + "." + step
+}
+
+func resolvedCollectionKey(bt *bindType) (string, bool) {
+	if bt == nil || bt.GoRef == nil {
+		return "", false
+	}
+	typeString := types.TypeString(bt.GoRef, nil)
+	switch bt.Kind {
+	case kindSlice:
+		if bt.Elem == nil {
+			return "", false
+		}
+		return "slice:" + typeString + ":" + bt.Elem.Key, true
+	case kindArray:
+		if bt.Elem == nil {
+			return "", false
+		}
+		return fmt.Sprintf("array:%d:%s:%s", bt.ArrayLen, typeString, bt.Elem.Key), true
+	case kindMap:
+		if bt.MapKey == nil || bt.Elem == nil {
+			return "", false
+		}
+		return "map:" + typeString + ":" + bt.MapKey.Key + ":" + bt.Elem.Key, true
+	}
+	return "", false
+}
+
+// refreshCollectionKeys removes recursion placeholders embedded in completed
+// collection keys and re-indexes the interning map after a back-reference
+// target finishes resolving.
+func (s *nativeSchema) refreshCollectionKeys() {
+	all := map[*bindType]bool{}
+	for _, bt := range s.typeByKey {
+		all[bt] = true
+	}
+	active := map[*bindType]bool{}
+	for _, bt := range s.resolvingCollections {
+		all[bt] = true
+		active[bt] = true
+	}
+	for pass := 0; pass < len(all)+1; pass++ {
+		changed := false
+		for bt := range all {
+			key, ok := resolvedCollectionKey(bt)
+			if ok && key != bt.Key {
+				bt.Key = key
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	rebuilt := map[string]*bindType{}
+	for bt := range all {
+		if active[bt] || strings.HasPrefix(bt.Key, "resolving:") {
+			continue
+		}
+		if _, exists := rebuilt[bt.Key]; !exists {
+			rebuilt[bt.Key] = bt
+		}
+	}
+	s.typeByKey = rebuilt
 }
 
 func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj, factPath string) (*bindType, error) {
@@ -576,6 +641,8 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 		if pending != nil {
 			pending.Key = key
 			pending.Elem = elem
+			s.refreshCollectionKeys()
+			key = pending.Key
 			delete(s.resolvingCollections, namedPlaceholderKey)
 			if prev, ok := s.typeByKey[key]; ok {
 				return prev, nil
@@ -616,6 +683,8 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 		if pending != nil {
 			pending.Key = key
 			pending.Elem = elem
+			s.refreshCollectionKeys()
+			key = pending.Key
 			delete(s.resolvingCollections, namedPlaceholderKey)
 			if prev, ok := s.typeByKey[key]; ok {
 				return prev, nil
@@ -670,6 +739,8 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 			pending.Key = key
 			pending.MapKey = mk
 			pending.Elem = mv
+			s.refreshCollectionKeys()
+			key = pending.Key
 			delete(s.resolvingCollections, namedPlaceholderKey)
 			if prev, ok := s.typeByKey[key]; ok {
 				return prev, nil
