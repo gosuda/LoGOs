@@ -6,6 +6,7 @@ package logos
 
 import (
 	"fmt"
+	"go/token"
 	"slices"
 	"strings"
 
@@ -204,29 +205,132 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 			out.SetTypeInfo(ntv)
 		}
 	}
-	arg := fl.lazyText(j.span)
-	if fl.cgoSource && tuple.Len() == 2 && fl.platformCgoCall(j.expr) {
+	var arg otext
+	cgoPair := fl.cgoSource && tuple.Len() == 2 && fl.platformCgoCall(j.expr)
+	if cgoPair {
 		result := fl.sourceTypeString(tuple.At(0).Type(), fl.typeQualifier())
-		arg = cat(gen("func() ("+result+", error) { v0, v1 := "), arg, gen("; return v0, v1 }()"))
+		errorType := site + "_error"
+		fl.addGeneratedDecls(pos, "type "+errorType+" = error\n")
+		params, ok := fl.platformCgoParamTexts(j.expr)
+		if !ok {
+			base.Fatalf("logos: cannot spell parameters of the C call at %s", pos.String())
+		}
+		if call, isCall := syntax.Unparen(j.expr).(*syntax.CallExpr); isCall {
+			arg = fl.platformCgoPairText(call, j.span, result, errorType, params, site)
+		}
 		fl.platformFills = append(fl.platformFills, func() {
-			out.ArgList[0] = platformCgoPair(out.ArgList[0], result)
+			out.ArgList[0] = platformCgoPair(out.ArgList[0], result, errorType, params, site)
 		})
+	}
+	if arg.s == "" {
+		arg = fl.lazyText(j.span)
 	}
 	fl.addT(j.span.start, j.span.end, cat(gen(name+"("), arg, gen(")")))
 }
 
-func platformCgoPair(call syntax.Expr, result string) syntax.Expr {
+// platformCgoParamTexts spells the parameter types of a C call at the
+// point where lowering emits its pair adapter. Forwarding the original
+// arguments through adapter parameters keeps their evaluation in the
+// enclosing function instead of inside that adapter.
+func (fl *fileLower) platformCgoParamTexts(e syntax.Expr) ([]string, bool) {
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
+		return nil, false
+	}
+	funTyp := fl.pkg.info.TypeOf(call.Fun)
+	if funTyp == nil {
+		return nil, false
+	}
+	sig, ok := funTyp.Underlying().(*types2.Signature)
+	if !ok {
+		return nil, false
+	}
+	params := sig.Params()
+	texts := make([]string, len(call.ArgList))
+	last := params.Len() - 1
+	for i := range call.ArgList {
+		if last < 0 || i >= params.Len() && !sig.Variadic() {
+			return nil, false
+		}
+		pi := i
+		if pi > last {
+			pi = last
+		}
+		typ := params.At(pi).Type()
+		if sig.Variadic() && pi == last {
+			if slice, ok := typ.(*types2.Slice); ok && (!call.HasDots || i != len(call.ArgList)-1) {
+				typ = slice.Elem()
+			}
+		}
+		texts[i] = fl.sourceTypeString(typ, fl.typeQualifier())
+	}
+	return texts, true
+}
+
+func platformCgoPair(call syntax.Expr, result, errorType string, params []string, site string) syntax.Expr {
+	cinner, ok := syntax.Unparen(call).(*syntax.CallExpr)
+	if !ok {
+		return call
+	}
 	pos := call.Pos()
-	sig := at(&syntax.FuncType{ResultList: []*syntax.Field{
+	args := make([]syntax.Expr, len(cinner.ArgList))
+	sig := at(&syntax.FuncType{}, pos)
+	for i := range args {
+		name := fmt.Sprintf("%s_a%d", site, i)
+		args[i] = nameOf(pos, name)
+		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, name), Type: mustTypeExprAt(params[i], pos)}, pos))
+	}
+	sig.ResultList = []*syntax.Field{
 		at(&syntax.Field{Type: mustTypeExprAt(result, pos)}, pos),
-		at(&syntax.Field{Type: nameOf(pos, "error")}, pos),
-	}}, pos)
+		at(&syntax.Field{Type: nameOf(pos, errorType)}, pos),
+	}
+	inner := at(&syntax.CallExpr{Fun: cinner.Fun, ArgList: args, HasDots: cinner.HasDots}, pos)
 	values := []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}
 	body := blockOf(pos, []syntax.Stmt{
-		defineOf(pos, []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}, []syntax.Expr{call}),
+		defineOf(pos, []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}, []syntax.Expr{inner}),
 		returnOf(pos, values),
 	})
-	return callOf(pos, at(&syntax.FuncLit{Type: sig, Body: body}, pos), nil)
+	lit := at(&syntax.FuncLit{Type: sig, Body: body}, pos)
+	return callOf(pos, lit, cinner.ArgList)
+}
+
+func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, result, errorType string, params []string, site string) otext {
+	h := tryHoist{fl: fl}
+	innerArea := h.peel(whole)
+	lparen, rparen := h.lastOpen(innerArea, token.LPAREN, token.RPAREN)
+	argSpans := h.argSpans(call, fl.tokenSpan(lparen+1, rparen))
+	if len(argSpans) != len(call.ArgList) || len(params) != len(call.ArgList) {
+		base.Fatalf("logos: cannot span arguments of the C call at %s", call.Pos().String())
+	}
+	callee := fl.lazyText(fl.tokenSpan(innerArea.start, lparen)).trim()
+	parts := []otext{gen("func(")}
+	names := make([]string, len(call.ArgList))
+	for i := range call.ArgList {
+		names[i] = fmt.Sprintf("%s_a%d", site, i)
+		if i > 0 {
+			parts = append(parts, gen(", "))
+		}
+		parts = append(parts, gen(names[i]+" "+params[i]))
+	}
+	parts = append(parts, gen(") ("+result+", "+errorType+") { v0, v1 := "), callee, gen("("))
+	for i := range names {
+		if i > 0 {
+			parts = append(parts, gen(", "))
+		}
+		parts = append(parts, gen(names[i]))
+	}
+	if call.HasDots && len(names) != 0 {
+		parts = append(parts, gen("..."))
+	}
+	parts = append(parts, gen("); return v0, v1 }("))
+	for i, part := range argSpans {
+		if i > 0 {
+			parts = append(parts, gen(", "))
+		}
+		parts = append(parts, fl.lazyText(part).trim())
+	}
+	parts = append(parts, gen(")"))
+	return cat(parts...)
 }
 
 func (fl *fileLower) platformCgoCall(e syntax.Expr) bool {
