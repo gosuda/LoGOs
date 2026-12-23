@@ -38,6 +38,17 @@ cd ../capp
 [cgo] ! logos build -o $WORK/capp.bin .
 [cgo] stderr 'main\.lgo:16:20: \[correctness::cgo_file_logos_syntax\] files that import "C" must use Go syntax only$'
 [cgo] ! stderr 'illegal character'
+cd ../cvalid
+[cgo] env CGO_ENABLED=1
+[cgo] logos run .
+[cgo] stdout '^c-recover: 42 true$'
+[cgo] stdout '^c-shadow: 42 true$'
+[cgo] cp stdout $WORK/cvalid.txt
+[cgo] logos eject -o ../cvalidout
+[cgo] cd ../cvalidout
+[cgo] go run .
+[cgo] cmp stdout $WORK/cvalid.txt
+
 cd ../cuse
 [cgo] logos run .
 [cgo] stdout '^c-success: 42$'
@@ -383,6 +394,50 @@ func GetPtr(mode int) (*int, error) {
 	v := int(*p)
 	return &v, err
 }
+-- cvalid/go.mod --
+module example.com/cvalid
+
+go 1.27
+-- cvalid/logos.toml --
+[build]
+cgo = "allow"
+-- cvalid/main.lgo --
+package main
+
+/*
+#include <errno.h>
+static int value = 42;
+static int *getptr(int mode) {
+	errno = mode == 1 ? EINVAL : 0;
+	return mode == 0 ? &value : 0;
+}
+*/
+import "C"
+import "fmt"
+
+func recoverStore() {
+	defer func() {
+		p := new(C.int)
+		var err error
+		p, err = C.getptr(C.int(recover().(int)))
+		fmt.Println("c-recover:", *p, err == nil)
+	}()
+	panic(0)
+}
+
+func shadowStore() {
+	p := new(C.int)
+	var err error
+	error := 1
+	p, err = C.getptr(0)
+	fmt.Println("c-shadow:", *p, err == nil && error == 1)
+}
+
+func main() {
+	recoverStore()
+	shadowStore()
+}
+
 -- cuse/go.mod --
 module example.com/cuse
 
