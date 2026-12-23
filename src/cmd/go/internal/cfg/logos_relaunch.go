@@ -22,7 +22,7 @@ import (
 // this subcommand or its help topic.
 func IsLogosOnlyCommand(name string) bool {
 	switch name {
-	case "lint", "eject", "context", "next", "conc", "lsp", "explain-cache":
+	case "bind", "lint", "eject", "context", "next", "conc", "lsp", "explain-cache":
 		return true
 	}
 	return false

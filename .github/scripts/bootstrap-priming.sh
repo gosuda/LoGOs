@@ -23,11 +23,13 @@ if [[ $mode != verify && $mode != measure ]] || [[ -z $out ]]; then
   die "usage: GOROOT_BOOTSTRAP=<go1.24.6> bootstrap-priming.sh verify|measure <new-output-dir> [revision]"
 fi
 boot=${GOROOT_BOOTSTRAP:?set GOROOT_BOOTSTRAP to a go1.24.6 toolchain}
+boot=$(cd -- "$boot" && pwd -P) || die "cannot resolve GOROOT_BOOTSTRAP"
+export GOROOT_BOOTSTRAP="$boot"
 repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
 commit=$(git -C "$repo" rev-parse --verify "$revision^{commit}")
 
-unset GOROOT GOBIN GOOS GOARCH GOEXPERIMENT GOFLAGS GODEBUG GO_BUILDER_NAME GO_GCFLAGS GO_LDFLAGS CGO_ENABLED
-export GOTOOLCHAIN=local GOENV=off
+unset GOROOT GOBIN GOOS GOARCH GOEXPERIMENT GOFLAGS GODEBUG GO_BUILDER_NAME GO_GCFLAGS GO_LDFLAGS CGO_ENABLED GOCACHEPROG
+export GOTOOLCHAIN=local GOENV=off GOWORK=off
 [[ $("$boot/bin/go" env GOVERSION) == go1.24.6 ]] || die "GOROOT_BOOTSTRAP must be go1.24.6"
 hostos=$("$boot/bin/go" env GOHOSTOS)
 hostarch=$("$boot/bin/go" env GOHOSTARCH)
@@ -122,8 +124,12 @@ stage() {
   shift 2
   local trace=$shm/trace peak=$shm/peak before after start seconds compiles=- compiled=- status=0
   local -a tracer=()
+  local traced=0
   printf '0\n' >"$peak"
-  [[ $TRACE == 0 ]] || tracer=(strace -f -qq --seccomp-bpf -e trace=execve -o "$trace")
+  if [[ $TRACE != 0 && $name != run.bash ]]; then
+    tracer=(strace -f -qq --seccomp-bpf -e trace=execve -o "$trace")
+    traced=1
+  fi
   sample "$tree/pkg/obj/go-build" "$peak" &
   sampler=$!
   before=$(written)
@@ -136,7 +142,7 @@ stage() {
   sampler=
   total_seconds=$(awk -v a="$total_seconds" -v b="$seconds" 'BEGIN { printf "%.1f", a + b }')
   total_written=$((total_written + after - before))
-  if [[ $TRACE != 0 ]]; then
+  if [[ $traced == 1 ]]; then
     compiles=$(awk '/execve\("[^"]*\/compile", / && !/"-V=full"/ && !/ = -1 / { n++ } END { print n + 0 }' "$trace")
     total_compiles=$((total_compiles + compiles))
     compiled=$total_compiles
