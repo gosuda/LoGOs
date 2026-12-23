@@ -89,6 +89,27 @@ func Answer() int32 { return 42 }
 	}
 }
 
+func TestRustCodegenDocumentsUTF8StringBoundary(t *testing.T) {
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package p
+func Echo(s string) string { return s }
+`)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libRs := string(generateRustBindings(s, "shared").LibRs)
+	for _, want := range []string{
+		"//! # String compatibility",
+		"non-UTF-8 string",
+		"std::str::from_utf8(b).ok().map(str::to_owned)",
+	} {
+		if !strings.Contains(libRs, want) {
+			t.Fatalf("Rust lib.rs missing UTF-8 string compatibility contract %q:\n%s", want, libRs)
+		}
+	}
+}
+
 func TestRustCustomPrefixesUseDistinctLibraryNames(t *testing.T) {
 	imports := importer.Default()
 	bound := checkSource(t, imports, `package vault
@@ -297,6 +318,8 @@ func TestEndToEndBindRustSharedAndStatic(t *testing.T) {
 func CollisionEcho(fastOut int32, elen int32) int32 {
 	return fastOut + elen
 }
+
+func InvalidString() string { return string([]byte{0xff}) }
 `)...)
 	if err := os.WriteFile(vaultFile, vaultSrc, 0o666); err != nil {
 		t.Fatal(err)
@@ -314,6 +337,10 @@ fn end_to_end_ffi() {
     assert_eq!(fast_mul(6, 7).unwrap(), 42);
     assert_eq!(fast_mul(-11, 4).unwrap(), -44);
     assert_eq!(collision_echo(40, 2).unwrap(), 42);
+    match invalid_string() {
+        Err(LogosError::Wire(_)) => {}
+        other => panic!("expected non-UTF-8 Go string rejection, got {:?}", other),
+    }
 
     let q = safe_div(21.0, 2.0).unwrap();
     assert!((q - 10.5).abs() < 1e-9);

@@ -827,6 +827,13 @@ func (g *rustGen) renderLibRs() string {
 
 `)
 	}
+	b.WriteString(`//! # String compatibility
+//!
+//! Go strings are exposed as UTF-8 Rust String values. Go strings are byte
+//! sequences and need not be UTF-8; if the Go library returns non-UTF-8 string
+//! bytes, this crate reports a wire error instead of lossy conversion.
+
+`)
 	b.WriteString("#![deny(unsafe_op_in_unsafe_fn)]\n\n")
 	b.WriteString("#[allow(dead_code)]\nmod ffi_sys {\n    extern \"C\" {\n")
 	fmt.Fprintf(&b, "        pub(super) fn %s_free(ptr: *mut std::ffi::c_void);\n", g.p)

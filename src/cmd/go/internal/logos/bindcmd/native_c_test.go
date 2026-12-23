@@ -1218,6 +1218,12 @@ func Echo(o Outcome) Outcome { return o }
 	if !strings.Contains(source, "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;") {
 		t.Errorf("C source missing codec decode assignment %q:\n%s", "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;", source)
 	}
+	if !strings.Contains(source, "\nLOGOS_C_EXPORT int32_t logos_p_echo(") {
+		t.Errorf("public companion callable is not explicitly exported:\n%s", source)
+	}
+	if strings.Contains(source, "LOGOS_C_EXPORT int32_t logos_p_call(") || strings.Contains(source, "LOGOS_C_EXPORT static") {
+		t.Errorf("implementation symbols are explicitly exported:\n%s", source)
+	}
 	cc, err := exec.LookPath("cc")
 	if err != nil {
 		t.Skip("no C compiler on PATH")

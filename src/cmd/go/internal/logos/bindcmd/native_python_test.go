@@ -62,6 +62,22 @@ func Import(in GoError) Contact { return Email(in.From) }
 	}
 }
 
+func TestPythonCodegenDocumentsUTF8StringBoundary(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Echo(s string) string { return s }
+`)
+	ffiPy := string(generatePythonBindings(s).FfiPy)
+	for _, want := range []string{
+		"Go strings are exposed as UTF-8 Python",
+		"non-UTF-8 string",
+		`raise WireError("invalid UTF-8 string") from exc`,
+	} {
+		if !strings.Contains(ffiPy, want) {
+			t.Fatalf("Python _ffi.py missing UTF-8 string compatibility contract %q:\n%s", want, ffiPy)
+		}
+	}
+}
+
 func pythonTestSchema(t *testing.T, src string) *nativeSchema {
 	t.Helper()
 	imports := importer.Default()
@@ -573,6 +589,8 @@ func BlockingPull(ctx context.Context) iter.Seq[int32] {
 }
 
 func Add64(v int64) int64 { return v }
+
+func InvalidString() string { return string([]byte{0xff}) }
 `)...)
 	if err := os.WriteFile(vaultFile, vaultSrc, 0o666); err != nil {
 		t.Fatal(err)
@@ -597,6 +615,11 @@ assert v.fast_mul(-12, 5) == -60
 try:
     v.add64(2**63)
     raise AssertionError("expected out-of-range integer rejection")
+except v.WireError:
+    pass
+try:
+    v.invalid_string()
+    raise AssertionError("expected non-UTF-8 Go string rejection")
 except v.WireError:
     pass
 assert math.isclose(v.safe_div(21.0, 2.0), 10.5, rel_tol=1e-9)
