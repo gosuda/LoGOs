@@ -162,7 +162,7 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		case CloseError:
 			closerExpr = "v.Close"
 		}
-		enc = fmt.Sprintf("if v == nil {\n\tpanic(%q)\n}\nw.put(uint64(_logosPutHandle(v, %s, unsafe.Sizeof(*v) != 0)), 8)", "nil *"+tr.Handle.Name+" crossed non-nil boundary", closerExpr)
+		enc = fmt.Sprintf("if v == nil {\n\tpanic(%q)\n}\nw.put(w.putHandle(v, %s, unsafe.Sizeof(*v) != 0), 8)", "nil *"+tr.Handle.Name+" crossed non-nil boundary", closerExpr)
 		dec = fmt.Sprintf("return _logosGetHandle[%s](int64(r.get(8)), %q)", elemGo, tr.Handle.Name)
 	}
 
@@ -207,7 +207,7 @@ func (e *goEmitter) emitOpCase(op *Op) {
 			loopVars = "v, err"
 			errCheck = "\t\t\t\tif err != nil {\n\t\t\t\t\temit(_logosFail(err.Error()))\n\t\t\t\t\treturn\n\t\t\t\t}\n"
 		}
-		fmt.Fprintf(&e.cases, "\t\t%s, cancel := context.WithCancel(context.Background())\n\t\treturn _logosStart(cancel, func(emit func([]byte) bool) {\n\t\t\tseq := %s\n\t\t\tfor %s := range seq {\n%s\t\t\t\tw := &_logosWriter{b: []byte{0}}\n\t\t\t\t_logosEnc%d(w, v)\n\t\t\t\tif !emit(w.b) {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n\t\t})\n",
+		fmt.Fprintf(&e.cases, "\t\t%s, cancel := context.WithCancel(context.Background())\n\t\treturn _logosStart(cancel, func(emit func([]byte) bool) {\n\t\t\tseq := %s\n\t\t\tfor %s := range seq {\n%s\t\t\t\tw := &_logosWriter{b: []byte{0}}\n\t\t\t\tfunc() {\n\t\t\t\t\tdefer w.rollbackOnPanic()\n\t\t\t\t\t_logosEnc%d(w, v)\n\t\t\t\t}()\n\t\t\t\tif !emit(w.b) {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n\t\t})\n",
 			ctxVar, callExpr, loopVars, errCheck, op.Stream.Elem.ID)
 		return
 	}
@@ -232,15 +232,31 @@ func (e *goEmitter) emitOpCase(op *Op) {
 	}
 	e.cases.WriteString("\t\tw := &_logosWriter{b: []byte{0}}\n")
 	if op.Result != nil {
-		fmt.Fprintf(&e.cases, "\t\t_logosEnc%d(w, v)\n", op.Result.ID)
+		fmt.Fprintf(&e.cases, "\t\tfunc() {\n\t\t\tdefer w.rollbackOnPanic()\n\t\t\t_logosEnc%d(w, v)\n\t\t}()\n", op.Result.ID)
 	}
 	e.cases.WriteString("\t\treturn w.b\n")
 }
 
 const goBridgeBaseRuntime = `
 type _logosWriter struct {
-	b     []byte
-	depth int
+	b       []byte
+	depth   int
+	handles []uint64
+}
+
+func (w *_logosWriter) putHandle(v any, closer func() error, dedup bool) uint64 {
+	id := _logosPutHandle(v, closer, dedup)
+	w.handles = append(w.handles, uint64(id))
+	return uint64(id)
+}
+
+func (w *_logosWriter) rollbackOnPanic() {
+	if e := recover(); e != nil {
+		for i := len(w.handles) - 1; i >= 0; i-- {
+			_ = _logosCloseHandle(int64(w.handles[i]))
+		}
+		panic(e)
+	}
 }
 
 func (w *_logosWriter) enter() func() {

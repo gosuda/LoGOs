@@ -39,17 +39,20 @@ type Ready struct{}
 
 type MaybeNode Node?
 
+type Lease struct{}
+
 type Node struct {
+	Lease    *Lease
 	Children []MaybeNode
 }
 
 func LoadGraph(cyclic bool) MaybeNode {
-	root := Node{}
+	root := Node{Lease: &Lease{}}
 	if cyclic {
 		root.Children = make([]MaybeNode, 1)
 		root.Children[0] = root
 	} else {
-		child := Node{}
+		child := Node{Lease: &Lease{}}
 		root.Children = append(root.Children, child)
 	}
 	return root
@@ -512,10 +515,19 @@ func TestCABIWireProtocol(t *testing.T) {
 	graphW.put(0, 1)
 	mustOK(t, invokeOverCABI(opLoadGraph, 0, graphW.b))
 
+	_logosMu.Lock()
+	handlesBeforeCyclic := len(_logosHandles)
+	_logosMu.Unlock()
 	cyclicW := &_logosWriter{}
 	cyclicW.put(1, 1)
 	if errMsg := mustErr(t, invokeOverCABI(opLoadGraph, 0, cyclicW.b)); !strings.Contains(errMsg, "wire nesting exceeds limit") {
 		t.Fatalf("cyclic LoadGraph error = %%q, want wire nesting limit", errMsg)
+	}
+	_logosMu.Lock()
+	handlesAfterCyclic := len(_logosHandles)
+	_logosMu.Unlock()
+	if handlesAfterCyclic != handlesBeforeCyclic {
+		t.Fatalf("cyclic LoadGraph handles = %%d before and %%d after, want rollback", handlesBeforeCyclic, handlesAfterCyclic)
 	}
 
 	// 10. Panic recovery without fmt/reflect.
