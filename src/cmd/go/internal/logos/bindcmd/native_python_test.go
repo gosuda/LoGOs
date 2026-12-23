@@ -5,6 +5,9 @@
 package bindcmd
 
 import (
+	"archive/zip"
+	"bytes"
+	"encoding/binary"
 	"go/importer"
 	"internal/testenv"
 	"os"
@@ -96,9 +99,9 @@ func PayloadFn(payload string) string { return payload }
 		"def use_foo_bar(x: FooBar) -> int:",
 		"def use_foo_bar_2(x: FooBar_2) -> int:",
 		"def collision(emsg_fn: int, fast_out_fn: int, st_fn: int) -> int:",
-		"int(emsg_fn)",
-		"int(fast_out_fn)",
-		"int(st_fn)",
+		"_ffi.check_int(emsg_fn, -2147483648, 2147483647)",
+		"_ffi.check_int(fast_out_fn, -2147483648, 2147483647)",
+		"_ffi.check_int(st_fn, -2147483648, 2147483647)",
 	} {
 		if !strings.Contains(initPy, want) {
 			t.Errorf("Python __init__.py missing %q:\n%s", want, initPy)
@@ -152,6 +155,16 @@ func Answer() int32 { return 42 }
 	if got := pythonWheelPlatform("freebsd", "amd64"); got != "" {
 		t.Fatalf("freebsd/amd64 wheel tag = %q, want no guessed release-qualified tag", got)
 	}
+	compressed := "manylinux_2_17_x86_64.manylinux2014_x86_64"
+	if got, err := normalizePythonWheelPlatform(compressed); err == nil || !strings.Contains(err.Error(), "compressed tag list") {
+		t.Fatalf("compressed wheel platform = %q, %v; want compressed tag list diagnostic", got, err)
+	}
+	if got, err := normalizePythonWheelPlatform("freebsd_14_2_RELEASE_amd64"); err != nil || got != "freebsd_14_2_release_amd64" {
+		t.Fatalf("FreeBSD wheel platform = %q, %v; want normalized release tag", got, err)
+	}
+	if strings.Contains(string(generatePythonBindings(s).PyProjectToml), `"*.so"`) {
+		t.Fatal("source Python package data includes prebuilt shared libraries")
+	}
 	override := generatePythonBindingsForWheelTag(s, "freebsd_14_2_release_amd64")
 	if !strings.Contains(string(override.SetupPy), "freebsd_14_2_release_amd64") {
 		t.Fatalf("explicit FreeBSD platform tag missing from setup hook: %q", override.SetupPy)
@@ -164,7 +177,7 @@ func Answer() int32 { return 42 }
 	if err != nil {
 		t.Skip("python3 not available")
 	}
-	check := exec.Command(pyBin, "-c", "import setuptools, wheel")
+	check := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools, wheel")
 	if out, err := check.CombinedOutput(); err != nil {
 		t.Skipf("setuptools/wheel unavailable: %v\n%s", err, out)
 	}
@@ -186,7 +199,7 @@ func Answer() int32 { return 42 }
 	write(filepath.Join(art.PkgDir, "_ffi.py"), art.FfiPy)
 	write(filepath.Join(art.PkgDir, "py.typed"), art.PyTyped)
 
-	cmd := exec.Command(pyBin, "setup.py", "bdist_wheel", "-d", "dist")
+	cmd := exec.CommandContext(t.Context(), pyBin, "setup.py", "bdist_wheel", "-d", "dist")
 	cmd.Dir = root
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building generated wheel failed: %v\n%s", err, out)
@@ -195,6 +208,96 @@ func Answer() int32 { return 42 }
 	if err != nil || len(matches) != 1 {
 		universal, _ := filepath.Glob(filepath.Join(root, "dist", "*-any.whl"))
 		t.Fatalf("platform wheel matches=%v universal=%v err=%v", matches, universal, err)
+	}
+}
+
+func TestPythonDistributionNameTrimsKeywordPrefix(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	s.CPrefix = "class"
+	pyproject := string(generatePythonBindings(s).PyProjectToml)
+	if !strings.Contains(pyproject, `name = "class"`) || strings.Contains(pyproject, `name = "class-"`) {
+		t.Fatalf("keyword-prefixed distribution name is invalid:\n%s", pyproject)
+	}
+}
+
+func writeMachOBuildVersion(t *testing.T, major, minor uint32) string {
+	t.Helper()
+	var b bytes.Buffer
+	for _, v := range []uint32{
+		0xfeedfacf, 0x0100000c, 3, 6,
+		1, 24, 0, 0,
+		0x32, 24, 1, major<<16 | minor<<8, major<<16 | minor<<8, 0,
+	} {
+		if err := binary.Write(&b, binary.LittleEndian, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "libsample.dylib")
+	if err := os.WriteFile(path, b.Bytes(), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestPythonWheelReadsMacOSDeploymentTarget(t *testing.T) {
+	lib := writeMachOBuildVersion(t, 14, 2)
+	built := &nativeBuildOutput{libPath: lib, goos: "darwin", goarch: "arm64"}
+	got, err := pythonWheelPlatformForLibrary(built)
+	if err != nil || got != "macosx_14_2_arm64" {
+		t.Fatalf("macOS wheel platform = %q, %v; want macosx_14_2_arm64", got, err)
+	}
+
+	badLib := filepath.Join(t.TempDir(), "libsample.dylib")
+	if err := os.WriteFile(badLib, []byte("not mach-o"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	bad := &nativeBuildOutput{libPath: badLib, goos: "darwin", goarch: "amd64"}
+	if got, err := pythonWheelPlatformForLibrary(bad); err == nil || !strings.Contains(err.Error(), "-python-platform") {
+		t.Fatalf("indeterminate macOS wheel platform = %q, %v; want -python-platform diagnostic", got, err)
+	}
+}
+
+func TestWritePythonSharedRejectsUserSetupBeforeWriting(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	out := t.TempDir()
+	customSetup := "# custom user setup\n"
+	if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(customSetup), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	customProject := "# custom user project\n"
+	if err := os.WriteFile(filepath.Join(out, "pyproject.toml"), []byte(customProject), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(t.TempDir(), "libsample.so")
+	if err := os.WriteFile(lib, []byte("native library"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{libPath: lib, libName: filepath.Base(lib), goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(out, "shared", s, built); err == nil || !strings.Contains(err.Error(), "not owned by logos bind") {
+		t.Fatalf("shared regeneration error = %v, want ownership diagnostic", err)
+	}
+	for name, want := range map[string]string{"setup.py": customSetup, "pyproject.toml": customProject} {
+		data, err := os.ReadFile(filepath.Join(out, name))
+		if err != nil || string(data) != want {
+			t.Fatalf("%s changed despite ownership rejection: err=%v data=%q", name, err, data)
+		}
+	}
+}
+
+func TestWritePythonSharedRejectsUnknownWheelPlatform(t *testing.T) {
+	if runtime.GOOS == "freebsd" && runtime.GOARCH == "amd64" {
+		t.Skip("host matches the indeterminate target")
+	}
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	built := &nativeBuildOutput{goos: "freebsd", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(t.TempDir(), "shared", s, built); err == nil || !strings.Contains(err.Error(), "-python-platform") {
+		t.Fatalf("shared FreeBSD binding error = %v, want -python-platform diagnostic", err)
 	}
 }
 
@@ -226,6 +329,92 @@ func Answer() int32 { return 42 }
 			}
 		})
 	}
+
+	t.Run("generated CRLF", func(t *testing.T) {
+		out := t.TempDir()
+		setup := "# Code generated by logos bind. DO NOT EDIT.\r\nfrom setuptools import setup\r\n"
+		if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(setup), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		built := &nativeBuildOutput{goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+		if err := writePythonTarget(out, "source", s, built); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(out, "setup.py")); !os.IsNotExist(err) {
+			t.Fatalf("generated CRLF setup.py remains after source regeneration: %v", err)
+		}
+	})
+
+	t.Run("embedded marker", func(t *testing.T) {
+		out := t.TempDir()
+		setup := "# custom user setup\n# Code generated by logos bind. DO NOT EDIT.\n"
+		if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(setup), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		built := &nativeBuildOutput{goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+		if err := writePythonTarget(out, "source", s, built); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(out, "setup.py"))
+		if err != nil || string(data) != setup {
+			t.Fatalf("user setup.py mentioning the generator marker changed: err=%v data=%q", err, data)
+		}
+	})
+}
+
+func TestPythonSourceRegenerationExcludesStaleLibraryFromWheel(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	root := t.TempDir()
+	lib := filepath.Join(t.TempDir(), "libsample.so")
+	if err := os.WriteFile(lib, []byte("stale native library"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{libPath: lib, libName: filepath.Base(lib), goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(root, "shared", s, built); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePythonTarget(root, "source", s, built); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "setup.py")); !os.IsNotExist(err) {
+		t.Fatalf("source regeneration retained setup.py: %v", err)
+	}
+
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	if out, err := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools, wheel").CombinedOutput(); err != nil {
+		t.Skipf("setuptools/wheel unavailable: %v\n%s", err, out)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dist"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools.build_meta; setuptools.build_meta.build_wheel('dist')")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building source-regenerated wheel failed: %v\n%s", err, out)
+	}
+	wheels, err := filepath.Glob(filepath.Join(root, "dist", "*.whl"))
+	if err != nil || len(wheels) != 1 {
+		t.Fatalf("built wheels=%v err=%v", wheels, err)
+	}
+	zr, err := zip.OpenReader(wheels[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := zr.Close(); err != nil {
+			t.Errorf("closing wheel: %v", err)
+		}
+	}()
+	for _, file := range zr.File {
+		if strings.HasSuffix(file.Name, ".so") || strings.HasSuffix(file.Name, ".dylib") || strings.HasSuffix(file.Name, ".dll") {
+			t.Fatalf("source-regenerated wheel includes stale native library %q", file.Name)
+		}
+	}
 }
 
 func TestEndToEndBindPython(t *testing.T) {
@@ -245,6 +434,24 @@ func TestEndToEndBindPython(t *testing.T) {
 	}
 	logos := logosBinary(t)
 	modDir := writeSampleLogosModule(t)
+	vaultFile := filepath.Join(modDir, "vault.lgo")
+	vaultSrc, err := os.ReadFile(vaultFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vaultSrc = append(vaultSrc, []byte(`
+func BlockingCount(ctx context.Context) iter.Seq[int32] {
+	<-ctx.Done()
+	if ctx.Err() == nil {
+		yield 0
+	}
+}
+
+func Add64(v int64) int64 { return v }
+`)...)
+	if err := os.WriteFile(vaultFile, vaultSrc, 0o666); err != nil {
+		t.Fatal(err)
+	}
 
 	outDir := filepath.Join(t.TempDir(), "pybind")
 	runBindSubprocess(t, modDir, logos, "bind", "-target", "python", "-o", outDir, ".")
@@ -252,7 +459,8 @@ func TestEndToEndBindPython(t *testing.T) {
 		t.Fatalf("shared Python binding output lacks platform-tag setup hook: %v", err)
 	}
 
-	const pyScript = `import asyncio
+	const pyScript = `import array
+import asyncio
 import math
 import threading
 import time
@@ -261,6 +469,11 @@ import logos_vault as v
 # 1. Register-direct scalar fast-path & GoError.
 assert v.fast_mul(6, 7) == 42
 assert v.fast_mul(-12, 5) == -60
+try:
+    v.add64(2**63)
+    raise AssertionError("expected out-of-range integer rejection")
+except v.WireError:
+    pass
 assert math.isclose(v.safe_div(21.0, 2.0), 10.5, rel_tol=1e-9)
 
 try:
@@ -294,6 +507,10 @@ assert left == "alpha" and rlen == 5
 
 buf = bytearray([0x00, 0x0F, 0xF0, 0xFF])
 assert v.echo_bytes(memoryview(buf)) == bytes([0xFF, 0xF0, 0x0F, 0x00])
+wide = memoryview(array.array("H", [1, 2, 3, 4]))
+assert v.echo_bytes(wide) == bytes(x ^ 0xFF for x in wide.tobytes())
+strided = memoryview(bytearray(range(8)))[::2]
+assert v.echo_bytes(strided) == bytes(x ^ 0xFF for x in strided.tobytes())
 
 # 5. LoGOs closed union -> Python 3.10 structural pattern matching.
 d1 = v.evaluate(True, "tok-py")
@@ -361,6 +578,21 @@ async def main() -> None:
     except v.GoError as exc:
         got_err = "stopped at target" in str(exc)
     assert got_err and seen == [10, 20]
+
+    blocker = v.blocking_count()
+    pull = asyncio.create_task(anext(blocker))
+    await asyncio.sleep(0.05)
+    pull.cancel()
+    try:
+        await pull
+        raise AssertionError("expected stream pull cancellation")
+    except asyncio.CancelledError:
+        pass
+    try:
+        await anext(blocker)
+        raise AssertionError("canceled stream remained open")
+    except StopAsyncIteration:
+        pass
 
 asyncio.run(main())
 print("PYTHON_BIND_OK")
