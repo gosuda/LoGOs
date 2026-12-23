@@ -462,6 +462,9 @@ func TestLocalReplaceThroughLinkedRoot(t *testing.T) {
 		if err := os.MkdirAll(d, 0777); err != nil {
 			t.Fatal(err)
 		}
+		if err := os.WriteFile(filepath.Join(d, "go.mod"), []byte("module example.com/testonly\n\ngo 1.27\n"), 0666); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Skipf("symlink: %v", err)
@@ -560,5 +563,40 @@ func TestCopyDataFileAvoidsSiblingAlias(t *testing.T) {
 	}
 	if !strings.Contains(string(got), `ejectedhttp2.RequireExtendedConnect("s", s)`) {
 		t.Errorf("delegation does not use the reserved alias:\n%s", got)
+	}
+}
+
+func TestRebaseLinkedReplaceWithoutCopiedManifest(t *testing.T) {
+	root := t.TempDir()
+	realDir := filepath.Join(root, "real")
+	linkDir := filepath.Join(root, "linked")
+	outDir := filepath.Join(root, "out")
+	nestedDir := filepath.Join(realDir, "testonly")
+	if err := os.MkdirAll(nestedDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	manifest := []byte("module example.com/testonly\n\ngo 1.27\n")
+	if err := os.WriteFile(filepath.Join(nestedDir, "manifest.mod"), manifest, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("manifest.mod", filepath.Join(nestedDir, "go.mod")); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Skipf("symlink: %v", err)
+	}
+	absTarget := filepath.Join(linkDir, "testonly")
+	mainMod := "module example.com/app\n\ngo 1.27\n\nrequire example.com/testonly v0.0.0\n\nreplace example.com/testonly => " + strconv.Quote(absTarget) + "\n"
+	if err := os.WriteFile(filepath.Join(realDir, "go.mod"), []byte(mainMod), 0666); err != nil {
+		t.Fatal(err)
+	}
+	copyModuleTree(realDir, outDir, nil)
+	if _, err := os.Stat(filepath.Join(outDir, "testonly", "go.mod")); err == nil {
+		t.Fatal("fixture copied the symlinked manifest")
+	}
+	f := parseGoModFile(filepath.Join(realDir, "go.mod"))
+	rebaseLocalReplaces(f, realDir, outDir, nil)
+	if got := replacePath(f, "example.com/testonly"); got != absTarget {
+		t.Errorf("replace = %q, want original usable target %q", got, absTarget)
 	}
 }

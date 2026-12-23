@@ -3248,12 +3248,10 @@ func rebaseLocalReplaces(f *modfile.File, origDir, dstDir string, ejected map[st
 			continue
 		}
 		target := absReplaceTarget(absOrig, d.newPath)
-		for _, relOrig := range moduleTargetRels(absOrig, target) {
-			dstTarget := filepath.Join(absDst, relOrig)
-			if fi, err := os.Stat(dstTarget); err == nil && fi.IsDir() {
-				target = publishedPath(dstTarget)
-				break
-			}
+		if copied, ok := copiedModuleDir(absDst, moduleTargetRels(absOrig, target)); ok {
+			target = publishedPath(copied)
+		} else if filepath.IsAbs(filepath.FromSlash(d.newPath)) {
+			continue
 		}
 		rel, err := filepath.Rel(publishedPath(absDst), target)
 		if err != nil {
