@@ -19,23 +19,24 @@ type cArtifacts struct {
 }
 
 type cGen struct {
-	s          *nativeSchema
-	p          string
-	upperP     string
-	typeNames  map[string]string
-	codecIDs   map[string]int
-	fwdDecls   strings.Builder
-	typeDefs   strings.Builder
-	freeProtos strings.Builder
-	freeDefs   strings.Builder
-	codecProt  strings.Builder
-	codecDefs  strings.Builder
-	extProtos  strings.Builder
-	apiProtos  strings.Builder
-	apiDefs    strings.Builder
-	emittedDef map[string]bool
-	emittedMap map[string]bool
-	opNames    map[*bindFunc]string
+	s           *nativeSchema
+	p           string
+	upperP      string
+	typeNames   map[string]string
+	codecIDs    map[string]int
+	fwdDecls    strings.Builder
+	typeDefs    strings.Builder
+	freeProtos  strings.Builder
+	freeDefs    strings.Builder
+	codecProt   strings.Builder
+	codecDefs   strings.Builder
+	extProtos   strings.Builder
+	apiProtos   strings.Builder
+	apiDefs     strings.Builder
+	emittedDef  map[string]bool
+	emittingDef map[string]bool
+	emittedMap  map[string]bool
+	opNames     map[*bindFunc]string
 }
 
 var cReservedWords = map[string]bool{
@@ -87,14 +88,15 @@ func uniqueCIdents(names []string) []string {
 
 func generateCBindings(s *nativeSchema) *cArtifacts {
 	cg := &cGen{
-		s:          s,
-		p:          s.CPrefix,
-		upperP:     strings.ToUpper(s.CPrefix),
-		typeNames:  map[string]string{},
-		codecIDs:   map[string]int{},
-		emittedDef: map[string]bool{},
-		emittedMap: map[string]bool{},
-		opNames:    cSymbolMap(s),
+		s:           s,
+		p:           s.CPrefix,
+		upperP:      strings.ToUpper(s.CPrefix),
+		typeNames:   map[string]string{},
+		codecIDs:    map[string]int{},
+		emittedDef:  map[string]bool{},
+		emittingDef: map[string]bool{},
+		emittedMap:  map[string]bool{},
+		opNames:     cSymbolMap(s),
 	}
 
 	// Register named structs, unions, and handles upfront.
@@ -351,9 +353,11 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		cg.emitTypeDef(t.Elem)
 		return
 	}
-	if cg.emittedDef[t.Key] {
+	if cg.emittedDef[t.Key] || cg.emittingDef[t.Key] {
 		return
 	}
+	cg.emittingDef[t.Key] = true
+	defer delete(cg.emittingDef, t.Key)
 
 	switch t.Kind {
 	case kindSlice:
@@ -570,9 +574,9 @@ func (cg *cGen) emitDeferredMaps(t *bindType) {
 	if t.Kind != kindMap || cg.emittedMap[t.Key] {
 		return
 	}
+	cg.emittedMap[t.Key] = true
 	cg.emitDeferredMaps(t.MapKey)
 	cg.emitDeferredMaps(t.Elem)
-	cg.emittedMap[t.Key] = true
 	ct := cg.cTypeName(t)
 	stem := strings.TrimSuffix(ct, "_t")
 	entryStruct := stem + "_entry"
@@ -607,12 +611,16 @@ func (cg *cGen) ensureCCodec(t *bindType) int {
 	cg.codecIDs[t.Key] = id
 	ct := cg.cTypeName(t)
 
+	fmt.Fprintf(&cg.codecProt, "LOGOS_MAYBE_UNUSED static bool c_enc_%d_at(c_wire_writer_t *w, const %s *v, size_t depth);\n", id, ct)
+	fmt.Fprintf(&cg.codecProt, "LOGOS_MAYBE_UNUSED static bool c_dec_%d_at(c_wire_reader_t *r, %s *out, size_t depth);\n", id, ct)
 	fmt.Fprintf(&cg.codecProt, "LOGOS_MAYBE_UNUSED static bool c_enc_%d(c_wire_writer_t *w, const %s *v);\n", id, ct)
 	fmt.Fprintf(&cg.codecProt, "LOGOS_MAYBE_UNUSED static bool c_dec_%d(c_wire_reader_t *r, %s *out);\n", id, ct)
 
 	enc, dec := cg.cCodecBodies(t, ct)
-	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_enc_%d(c_wire_writer_t *w, const %s *v) {\n%s\n}\n", id, ct, enc)
-	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_dec_%d(c_wire_reader_t *r, %s *out) {\n%s\n}\n", id, ct, dec)
+	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_enc_%d_at(c_wire_writer_t *w, const %s *v, size_t depth) {\n\tif (depth >= 512u) return false;\n%s\n}\n", id, ct, enc)
+	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_enc_%d(c_wire_writer_t *w, const %s *v) {\n\treturn c_enc_%d_at(w, v, 0u);\n}\n", id, ct, id)
+	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_dec_%d_at(c_wire_reader_t *r, %s *out, size_t depth) {\n\tif (depth >= 512u) return false;\n%s\n}\n", id, ct, dec)
+	fmt.Fprintf(&cg.codecDefs, "\nLOGOS_MAYBE_UNUSED static bool c_dec_%d(c_wire_reader_t *r, %s *out) {\n\treturn c_dec_%d_at(r, out, 0u);\n}\n", id, ct, id)
 	return id
 }
 
@@ -654,12 +662,12 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 	case kindSlice:
 		eid := cg.ensureCCodec(t.Elem)
 		elemCT := cg.cTypeName(t.Elem)
-		enc := fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d(w, &v->data[i])) return false;\n\t}\n\treturn true;", eid)
+		enc := fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d_at(w, &v->data[i], depth+1u)) return false;\n\t}\n\treturn true;", eid)
 		freeLoop := ""
 		if cNeedsFree(t.Elem) {
 			freeLoop = fmt.Sprintf("\t\t\tfor (size_t j = 0; j < i; j++) %s(&arr[j]);\n", cg.cFreeFuncName(t.Elem))
 		}
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off) && %d > 0) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d(r, &arr[i])) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;",
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off) && %d > 0) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i], depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;",
 			minWireSize(t.Elem), elemCT, elemCT, elemCT, eid, freeLoop)
 		return enc, dec
 
@@ -670,19 +678,19 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 			return enc, dec
 		}
 		eid := cg.ensureCCodec(t.Elem)
-		enc := fmt.Sprintf("\tfor (size_t i = 0; i < %du; i++) {\n\t\tif (!c_enc_%d(w, &v->items[i])) return false;\n\t}\n\treturn true;", t.ArrayLen, eid)
+		enc := fmt.Sprintf("\tfor (size_t i = 0; i < %du; i++) {\n\t\tif (!c_enc_%d_at(w, &v->items[i], depth+1u)) return false;\n\t}\n\treturn true;", t.ArrayLen, eid)
 		freePartial := ""
 		if cNeedsFree(t.Elem) {
 			freePartial = fmt.Sprintf("\t\t\tfor (size_t j = 0; j < i; j++) %s(&out->items[j]);\n", cg.cFreeFuncName(t.Elem))
 		}
-		dec := fmt.Sprintf("\tmemset(out, 0, sizeof(*out));\n\tfor (size_t i = 0; i < %du; i++) {\n\t\tif (!c_dec_%d(r, &out->items[i])) {\n%s\t\t\treturn false;\n\t\t}\n\t}\n\treturn true;", t.ArrayLen, eid, freePartial)
+		dec := fmt.Sprintf("\tmemset(out, 0, sizeof(*out));\n\tfor (size_t i = 0; i < %du; i++) {\n\t\tif (!c_dec_%d_at(r, &out->items[i], depth+1u)) {\n%s\t\t\treturn false;\n\t\t}\n\t}\n\treturn true;", t.ArrayLen, eid, freePartial)
 		return enc, dec
 
 	case kindMap:
 		kid := cg.ensureCCodec(t.MapKey)
 		vid := cg.ensureCCodec(t.Elem)
 		entryType := strings.TrimSuffix(ct, "_t") + "_entry_t"
-		enc := fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d(w, &v->entries[i].key)) return false;\n\t\tif (!c_enc_%d(w, &v->entries[i].value)) return false;\n\t}\n\treturn true;", kid, vid)
+		enc := fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d_at(w, &v->entries[i].key, depth+1u)) return false;\n\t\tif (!c_enc_%d_at(w, &v->entries[i].value, depth+1u)) return false;\n\t}\n\treturn true;", kid, vid)
 		var cleanup strings.Builder
 		if cNeedsFree(t.MapKey) || cNeedsFree(t.Elem) {
 			cleanup.WriteString("\t\t\tfor (size_t j = 0; j < i; j++) {\n")
@@ -698,14 +706,14 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		if cNeedsFree(t.MapKey) {
 			keyFailCleanup = fmt.Sprintf("\t\t\t%s(&arr[i].key);\n", cg.cFreeFuncName(t.MapKey))
 		}
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->entries = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off)) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d(r, &arr[i].key)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t\tif (!c_dec_%d(r, &arr[i].value)) {\n%s%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->entries = arr;\n\tout->len = (size_t)n;\n\treturn true;",
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->entries = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off)) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i].key, depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t\tif (!c_dec_%d_at(r, &arr[i].value, depth+1u)) {\n%s%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->entries = arr;\n\tout->len = (size_t)n;\n\treturn true;",
 			entryType, entryType, entryType, kid, cleanup.String(), vid, keyFailCleanup, cleanup.String())
 		return enc, dec
 
 	case kindOption:
 		eid := cg.ensureCCodec(t.Elem)
-		enc := fmt.Sprintf("\tif (!v->present) return c_w_u8(w, 0u);\n\tif (!c_w_u8(w, 1u)) return false;\n\treturn c_enc_%d(w, &v->value);", eid)
-		dec := fmt.Sprintf("\tmemset(out, 0, sizeof(*out));\n\tuint8_t b = 0;\n\tif (!c_r_u8(r, &b) || b > 1u) return false;\n\tif (b == 0u) {\n\t\tout->present = false;\n\t\treturn true;\n\t}\n\tout->present = true;\n\tif (!c_dec_%d(r, &out->value)) {\n\t\tout->present = false;\n\t\treturn false;\n\t}\n\treturn true;", eid)
+		enc := fmt.Sprintf("\tif (!v->present) return c_w_u8(w, 0u);\n\tif (!c_w_u8(w, 1u)) return false;\n\treturn c_enc_%d_at(w, &v->value, depth+1u);", eid)
+		dec := fmt.Sprintf("\tmemset(out, 0, sizeof(*out));\n\tuint8_t b = 0;\n\tif (!c_r_u8(r, &b) || b > 1u) return false;\n\tif (b == 0u) {\n\t\tout->present = false;\n\t\treturn true;\n\t}\n\tout->present = true;\n\tif (!c_dec_%d_at(r, &out->value, depth+1u)) {\n\t\tout->present = false;\n\t\treturn false;\n\t}\n\treturn true;", eid)
 		return enc, dec
 
 	case kindStruct:
@@ -729,19 +737,19 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 				inner := f.Type.Elem
 				iid := cg.ensureCCodec(inner)
 				innerCT := cg.cTypeName(inner)
-				fmt.Fprintf(&enc, "\tif (v->%s == NULL) {\n\t\tif (!c_w_u8(w, 0u)) return false;\n\t} else {\n\t\tif (!c_w_u8(w, 1u) || !c_enc_%d(w, v->%s)) return false;\n\t}\n", fn, iid, fn)
-				fmt.Fprintf(&dec, "\t{\n\t\tuint8_t b = 0;\n\t\tif (!c_r_u8(r, &b) || b > 1u) {\n%s\t\t\treturn false;\n\t\t}\n\t\tif (b == 1u) {\n\t\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\t\tif (box == NULL || !c_dec_%d(r, box)) {\n\t\t\t\tfree(box);\n%s\t\t\t\treturn false;\n\t\t\t}\n\t\t\tout->%s = box;\n\t\t}\n\t}\n",
+				fmt.Fprintf(&enc, "\tif (v->%s == NULL) {\n\t\tif (!c_w_u8(w, 0u)) return false;\n\t} else {\n\t\tif (!c_w_u8(w, 1u) || !c_enc_%d_at(w, v->%s, depth+1u)) return false;\n\t}\n", fn, iid, fn)
+				fmt.Fprintf(&dec, "\t{\n\t\tuint8_t b = 0;\n\t\tif (!c_r_u8(r, &b) || b > 1u) {\n%s\t\t\treturn false;\n\t\t}\n\t\tif (b == 1u) {\n\t\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\t\tif (box == NULL || !c_dec_%d_at(r, box, depth+1u)) {\n\t\t\t\tfree(box);\n%s\t\t\t\treturn false;\n\t\t\t}\n\t\t\tout->%s = box;\n\t\t}\n\t}\n",
 					failCleanup, innerCT, innerCT, innerCT, iid, failCleanup, fn)
 			} else if f.Boxed {
 				iid := cg.ensureCCodec(f.Type)
 				innerCT := cg.cTypeName(f.Type)
-				fmt.Fprintf(&enc, "\tif (v->%s == NULL || !c_enc_%d(w, v->%s)) return false;\n", fn, iid, fn)
-				fmt.Fprintf(&dec, "\t{\n\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\tif (box == NULL || !c_dec_%d(r, box)) {\n\t\t\tfree(box);\n%s\t\t\treturn false;\n\t\t}\n\t\tout->%s = box;\n\t}\n",
+				fmt.Fprintf(&enc, "\tif (v->%s == NULL || !c_enc_%d_at(w, v->%s, depth+1u)) return false;\n", fn, iid, fn)
+				fmt.Fprintf(&dec, "\t{\n\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\tif (box == NULL || !c_dec_%d_at(r, box, depth+1u)) {\n\t\t\tfree(box);\n%s\t\t\treturn false;\n\t\t}\n\t\tout->%s = box;\n\t}\n",
 					innerCT, innerCT, innerCT, iid, failCleanup, fn)
 			} else {
 				fid := cg.ensureCCodec(f.Type)
-				fmt.Fprintf(&enc, "\tif (!c_enc_%d(w, &v->%s)) return false;\n", fid, fn)
-				fmt.Fprintf(&dec, "\tif (!c_dec_%d(r, &out->%s)) {\n%s\t\treturn false;\n\t}\n", fid, fn, failCleanup)
+				fmt.Fprintf(&enc, "\tif (!c_enc_%d_at(w, &v->%s, depth+1u)) return false;\n", fid, fn)
+				fmt.Fprintf(&dec, "\tif (!c_dec_%d_at(r, &out->%s, depth+1u)) {\n%s\t\treturn false;\n\t}\n", fid, fn, failCleanup)
 			}
 		}
 		enc.WriteString("\treturn true;")
@@ -765,17 +773,17 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 			vn := vNames[i]
 			fmt.Fprintf(&enc, "\tcase %s:\n\t\tif (!c_w_u32(w, %du)) return false;\n", enumConst, i+1)
 			if v.Boxed {
-				fmt.Fprintf(&enc, "\t\treturn v->as.%s != NULL && c_enc_%d(w, v->as.%s);\n", vn, vid, vn)
+				fmt.Fprintf(&enc, "\t\treturn v->as.%s != NULL && c_enc_%d_at(w, v->as.%s, depth+1u);\n", vn, vid, vn)
 			} else {
-				fmt.Fprintf(&enc, "\t\treturn c_enc_%d(w, &v->as.%s);\n", vid, vn)
+				fmt.Fprintf(&enc, "\t\treturn c_enc_%d_at(w, &v->as.%s, depth+1u);\n", vid, vn)
 			}
 			fmt.Fprintf(&dec, "\tcase %du:\n\t\tout->tag = (%s)%s;\n", i+1, tagEnum, enumConst)
 			if v.Boxed {
 				vCT := cg.cTypeName(v.Type)
-				fmt.Fprintf(&dec, "\t\tout->as.%s = (%s *)calloc(1u, sizeof(%s));\n\t\tif (out->as.%s == NULL || !c_dec_%d(r, out->as.%s)) {\n\t\t\tfree(out->as.%s);\n\t\t\tout->as.%s = NULL;\n\t\t\tout->tag = %s_NONE;\n\t\t\treturn false;\n\t\t}\n\t\treturn true;\n",
+				fmt.Fprintf(&dec, "\t\tout->as.%s = (%s *)calloc(1u, sizeof(%s));\n\t\tif (out->as.%s == NULL || !c_dec_%d_at(r, out->as.%s, depth+1u)) {\n\t\t\tfree(out->as.%s);\n\t\t\tout->as.%s = NULL;\n\t\t\tout->tag = %s_NONE;\n\t\t\treturn false;\n\t\t}\n\t\treturn true;\n",
 					vn, vCT, vCT, vn, vid, vn, vn, vn, strings.ToUpper(uTag))
 			} else {
-				fmt.Fprintf(&dec, "\t\tif (!c_dec_%d(r, &out->as.%s)) {\n\t\t\tout->tag = %s_NONE;\n\t\t\treturn false;\n\t\t}\n\t\treturn true;\n", vid, vn, strings.ToUpper(uTag))
+				fmt.Fprintf(&dec, "\t\tif (!c_dec_%d_at(r, &out->as.%s, depth+1u)) {\n\t\t\tout->tag = %s_NONE;\n\t\t\treturn false;\n\t\t}\n\t\treturn true;\n", vid, vn, strings.ToUpper(uTag))
 			}
 		}
 		enc.WriteString("\tdefault:\n\t\treturn false;\n\t}")
@@ -1011,8 +1019,13 @@ func (cg *cGen) emitCallable(op *bindFunc) {
 			if cNeedsFree(op.Results[0]) {
 				fmt.Fprintf(&body, "\t\t%s(&tmp);\n", cg.cFreeFuncName(op.Results[0]))
 			}
+			if op.Results[0].Kind == kindHandle {
+				fmt.Fprintf(&body, "\t\tc_release_discarded_%s_handle(tmp.id, %d);\n", cg.p, op.Results[0].Handle.TypeID)
+			}
 			fmt.Fprintf(&body, "\t\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\t\tc_set_literal_error(err, 4, \"failed to decode result\");\n\t\treturn 4;\n\t}\n\tif (out != NULL) {\n\t\t*out = tmp;\n\t}", cg.p)
-			if cNeedsFree(op.Results[0]) {
+			if op.Results[0].Kind == kindHandle {
+				fmt.Fprintf(&body, " else {\n\t\tc_release_discarded_%s_handle(tmp.id, %d);\n\t}", cg.p, op.Results[0].Handle.TypeID)
+			} else if cNeedsFree(op.Results[0]) {
 				fmt.Fprintf(&body, " else {\n\t\t%s(&tmp);\n\t}", cg.cFreeFuncName(op.Results[0]))
 			}
 			fmt.Fprintf(&body, "\n\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\treturn 0;\n}\n", cg.p)
@@ -1027,11 +1040,17 @@ func (cg *cGen) emitCallable(op *bindFunc) {
 				if cNeedsFree(rt) {
 					fmt.Fprintf(&body, "\t\t%s(&tmp.r%d);\n", cg.cFreeFuncName(rt), i)
 				}
+				if rt.Kind == kindHandle {
+					fmt.Fprintf(&body, "\t\tc_release_discarded_%s_handle(tmp.r%d.id, %d);\n", cg.p, i, rt.Handle.TypeID)
+				}
 			}
 			fmt.Fprintf(&body, "\t\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\t\tc_set_literal_error(err, 4, \"failed to decode result tuple\");\n\t\treturn 4;\n\t}\n\tif (out != NULL) {\n\t\t*out = tmp;\n\t} else {\n", cg.p)
 			for i, rt := range op.Results {
 				if cNeedsFree(rt) {
 					fmt.Fprintf(&body, "\t\t%s(&tmp.r%d);\n", cg.cFreeFuncName(rt), i)
+				}
+				if rt.Kind == kindHandle {
+					fmt.Fprintf(&body, "\t\tc_release_discarded_%s_handle(tmp.r%d.id, %d);\n", cg.p, i, rt.Handle.TypeID)
 				}
 			}
 			fmt.Fprintf(&body, "\t}\n\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\treturn 0;\n}\n", cg.p)
@@ -1060,7 +1079,7 @@ func (cg *cGen) emitFastCCallable(op *bindFunc, sig string, pNames []string) {
 	}
 	if len(op.Results) == 1 {
 		extParams = append(extParams, cg.fastABICType(op.Results[0])+" *")
-		callArgs = append(callArgs, "&fast_out")
+		callArgs = append(callArgs, "(out == NULL ? NULL : &fast_out)")
 	}
 	extParams = append(extParams, "char **", "size_t *")
 	callArgs = append(callArgs, "&emsg", "&elen")
@@ -1133,8 +1152,13 @@ func (cg *cGen) emitStreamCallable(op *bindFunc, fnName string, pNames, sigArgs 
 	if cNeedsFree(op.Stream.Elem) {
 		fmt.Fprintf(&body, "\t\t%s(&tmp);\n", cg.cFreeFuncName(op.Stream.Elem))
 	}
+	if op.Stream.Elem.Kind == kindHandle {
+		fmt.Fprintf(&body, "\t\tc_release_discarded_%s_handle(tmp.id, %d);\n", cg.p, op.Stream.Elem.Handle.TypeID)
+	}
 	fmt.Fprintf(&body, "\t\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\t\tc_set_literal_error(err, 4, \"failed to decode stream item\");\n\t\treturn 4;\n\t}\n\tif (out_ptr != NULL && out_ptr != out_stack) %s_free(out_ptr);\n\tif (has_item != NULL) *has_item = true;\n\tif (out_item != NULL) {\n\t\t*out_item = tmp;\n\t}", cg.p, cg.p)
-	if cNeedsFree(op.Stream.Elem) {
+	if op.Stream.Elem.Kind == kindHandle {
+		fmt.Fprintf(&body, " else {\n\t\tc_release_discarded_%s_handle(tmp.id, %d);\n\t}", cg.p, op.Stream.Elem.Handle.TypeID)
+	} else if cNeedsFree(op.Stream.Elem) {
 		fmt.Fprintf(&body, " else {\n\t\t%s(&tmp);\n\t}", cg.cFreeFuncName(op.Stream.Elem))
 	}
 	body.WriteString("\n\treturn 0;\n}\n")
@@ -1198,6 +1222,7 @@ func (cg *cGen) renderSource(hdrBase string) string {
 	fmt.Fprintf(&b, "extern int32_t %s_stream_next(uint64_t stream_id, uint8_t *scratch_ptr, size_t scratch_cap, uint8_t **out_ptr, size_t *out_len, uint8_t *has_item);\n", cg.p)
 	fmt.Fprintf(&b, "extern int32_t %s_stream_close(uint64_t stream_id);\n", cg.p)
 	fmt.Fprintf(&b, "extern int32_t %s_call(int32_t op, uint64_t token, const uint8_t *in_ptr, size_t in_len, uint8_t *scratch_ptr, size_t scratch_cap, uint8_t **out_ptr, size_t *out_len);\n", cg.p)
+	fmt.Fprintf(&b, "\nLOGOS_MAYBE_UNUSED static void c_release_discarded_%s_handle(uint64_t id, int32_t expected_type) {\n\tif (id != 0u) {\n\t\t(void)%s_handle_release(id, expected_type, NULL, NULL);\n\t}\n}\n", cg.p, cg.p)
 	b.WriteString(cg.extProtos.String())
 	b.WriteString("#ifdef __cplusplus\n}\n#endif\n")
 

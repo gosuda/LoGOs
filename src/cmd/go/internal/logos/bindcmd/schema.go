@@ -113,26 +113,27 @@ type bindFunc struct {
 }
 
 type nativeSchema struct {
-	PkgName     string
-	ImportPath  string
-	CPrefix     string
-	TypePrefix  string
-	Library     string
-	IsLogos     bool
-	Structs     []*structDef
-	Unions      []*unionDef
-	Handles     []*handleDef
-	Funcs       []*bindFunc
-	AllOps      []*bindFunc
-	HasContext  bool
-	HasStreams  bool
-	PkgImports  map[string]string
-	typeByKey   map[string]*bindType
-	structMap   map[string]*structDef
-	unionMap    map[string]*unionDef
-	handleMap   map[string]*handleDef
-	factsByPath map[string]*logosPkgFacts
-	importer    types.Importer
+	PkgName        string
+	ImportPath     string
+	CPrefix        string
+	TypePrefix     string
+	Library        string
+	IsLogos        bool
+	Structs        []*structDef
+	Unions         []*unionDef
+	Handles        []*handleDef
+	Funcs          []*bindFunc
+	AllOps         []*bindFunc
+	HasContext     bool
+	HasStreams     bool
+	PkgImports     map[string]string
+	typeByKey      map[string]*bindType
+	resolvingNamed map[string]bool
+	structMap      map[string]*structDef
+	unionMap       map[string]*unionDef
+	handleMap      map[string]*handleDef
+	factsByPath    map[string]*logosPkgFacts
+	importer       types.Importer
 }
 
 func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPath map[string]*logosPkgFacts, customPrefix string) (*nativeSchema, error) {
@@ -147,19 +148,20 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 		typePrefix = pascalIdent(pkg.Name())
 	}
 	s := &nativeSchema{
-		PkgName:     pkg.Name(),
-		ImportPath:  pkg.Path(),
-		CPrefix:     cPrefix,
-		TypePrefix:  typePrefix,
-		Library:     "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
-		IsLogos:     pkgFacts != nil && pkgFacts.isLogos,
-		PkgImports:  map[string]string{pkg.Path(): "target"},
-		typeByKey:   map[string]*bindType{},
-		structMap:   map[string]*structDef{},
-		unionMap:    map[string]*unionDef{},
-		handleMap:   map[string]*handleDef{},
-		factsByPath: factsByPath,
-		importer:    importer,
+		PkgName:        pkg.Name(),
+		ImportPath:     pkg.Path(),
+		CPrefix:        cPrefix,
+		TypePrefix:     typePrefix,
+		Library:        "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
+		IsLogos:        pkgFacts != nil && pkgFacts.isLogos,
+		PkgImports:     map[string]string{pkg.Path(): "target"},
+		typeByKey:      map[string]*bindType{},
+		resolvingNamed: map[string]bool{},
+		structMap:      map[string]*structDef{},
+		unionMap:       map[string]*unionDef{},
+		handleMap:      map[string]*handleDef{},
+		factsByPath:    factsByPath,
+		importer:       importer,
 	}
 
 	// Pass 1: classify exported non-generic types in target package into
@@ -354,7 +356,7 @@ func (s *nativeSchema) extractFunc(name string, sig *types.Signature, facts *log
 			if bf.WithError {
 				return nil, fmt.Errorf("a function returning a sequence cannot also return an error")
 			}
-			elemType, err := s.resolveType(seq.elem, facts, objName, "R0.E")
+			elemType, err := s.resolveType(seq.elem, facts, objName, "R0.P0.P0")
 			if err != nil {
 				return nil, fmt.Errorf("sequence element: %w", err)
 			}
@@ -490,6 +492,18 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 			if _, isHandle := s.handleMap[named.Obj().Name()]; isHandle {
 				return nil, fmt.Errorf("stateful handle type %s must be passed by pointer (*%s)", named.Obj().Name(), named.Obj().Name())
 			}
+		}
+	}
+
+	if isDeclared {
+		switch t.Underlying().(type) {
+		case *types.Slice, *types.Array, *types.Map:
+			activeKey := "named:" + types.TypeString(t, nil)
+			if s.resolvingNamed[activeKey] {
+				return nil, fmt.Errorf("recursive collection type %s cannot be bound", t)
+			}
+			s.resolvingNamed[activeKey] = true
+			defer delete(s.resolvingNamed, activeKey)
 		}
 	}
 

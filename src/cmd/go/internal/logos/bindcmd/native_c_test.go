@@ -71,6 +71,8 @@ func TestOverlaySelectionFromGOFLAGS(t *testing.T) {
 func TestNativeBridgeAndCCodegenCollisionAndRecursion(t *testing.T) {
 	const src = `package p
 
+import "context"
+
 type Node struct {
 	Value int64
 	Next  *Node
@@ -85,6 +87,9 @@ type Engine struct {
 }
 
 func NewEngine(seed int64) *Engine       { return &Engine{count: seed} }
+func NewEngineChecked(seed int64) (*Engine, error) { return &Engine{count: seed}, nil }
+func NewEngineContext(ctx context.Context, seed int64) *Engine { return &Engine{count: seed} }
+func NewEnginePair(seed int64) (*Engine, string) { return &Engine{count: seed}, "ok" }
 func (e *Engine) Add(delta int64) int64  { e.count += delta; return e.count }
 func ErrorClear(x int32) int32           { return x + 1 }
 func FlipTree(n *Node) *Node             { return n }
@@ -122,6 +127,126 @@ func Split(s string) (string, int32)     { return s, int32(len(s)) }
 		if !strings.Contains(hdr, want) {
 			t.Errorf("C header missing %q:\n%s", want, hdr)
 		}
+	}
+
+	srcText := string(art.Source)
+	for _, want := range []string{
+		"(out == NULL ? NULL : &fast_out)",
+		"c_release_discarded_logos_p_handle(tmp.id,",
+		"c_release_discarded_logos_p_handle(tmp.r0.id,",
+	} {
+		if !strings.Contains(srcText, want) {
+			t.Errorf("C source missing discarded-handle cleanup %q:\n%s", want, srcText)
+		}
+	}
+}
+
+func TestNormalizeBindOverlayMakesMappingsAbsolute(t *testing.T) {
+	dir := t.TempDir()
+	old, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Chdir(old); err != nil {
+			t.Errorf("restore cwd: %v", err)
+		}
+	}()
+	defer cleanupNormalizedOverlays()
+	if err := os.Mkdir("replace", 0o777); err != nil {
+		t.Fatal(err)
+	}
+	overlay := `{"Replace":{"api.go":"replace/api.go","deleted.go":""}}`
+	if err := os.WriteFile("ov.json", []byte(overlay), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	normalizedPath, err := normalizeBindOverlay("ov.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(normalizedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		filepath.Join(dir, "api.go"),
+		filepath.Join(dir, "replace", "api.go"),
+		filepath.Join(dir, "deleted.go"),
+	} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("normalized overlay missing %q: %s", want, data)
+		}
+	}
+}
+
+func TestNativeSchemaRejectsRecursiveCollection(t *testing.T) {
+	const src = `package p
+
+type Tree []Tree
+func Echo(t Tree) Tree { return t }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	_, err := extractNativeSchema(bound, imports, nil, "")
+	if err == nil || !strings.Contains(err.Error(), "recursive collection type") {
+		t.Fatalf("recursive collection error = %v", err)
+	}
+}
+
+func TestNativeSchemaStreamOptionalPointerFactPath(t *testing.T) {
+	const src = `package p
+
+import "iter"
+
+type Item struct { Value int32 }
+func Items() iter.Seq[*Item] { return nil }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nopt Items R0.P0.P0\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, imports, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Funcs) != 1 || s.Funcs[0].Stream == nil || s.Funcs[0].Stream.Elem.Kind != kindOption {
+		t.Fatalf("stream element = %+v, want pointer option", s.Funcs)
+	}
+}
+
+func TestCCodegenRecursiveSliceStructDefinesOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{name: "slice", field: "Children []Node", want: "logos_p_Node_t *data;"},
+		{name: "map", field: "Children map[string]Node", want: "logos_p_Node_t value;"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := "package p\n\ntype Node struct { " + tc.field + " }\nfunc Echo(n Node) Node { return n }\n"
+			imports := importer.Default()
+			bound := checkSource(t, imports, src)
+			s, err := extractNativeSchema(bound, imports, nil, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := generateNativeBridge(s); err != nil {
+				t.Fatal(err)
+			}
+			hdr := string(generateCBindings(s).Header)
+			if got := strings.Count(hdr, "struct logos_p_Node {"); got != 1 {
+				t.Fatalf("recursive Node struct definitions = %d:\n%s", got, hdr)
+			}
+			if !strings.Contains(hdr, tc.want) {
+				t.Fatalf("recursive %s does not use indirect/complete node storage %q:\n%s", tc.name, tc.want, hdr)
+			}
+		})
 	}
 }
 
@@ -166,6 +291,10 @@ const (
 	logosStatusWire int32 = 4
 )
 type logosWireWriter struct{ b []byte }
+func (*logosWireWriter) enter() bool { return true }
+func (*logosWireWriter) leave() {}
+func (*logosWireWriter) trackHandle(uint64, int) {}
+func (*logosWireWriter) rollbackHandles() {}
 func logosGetWriter() *logosWireWriter { return nil }
 func logosPutWriter(*logosWireWriter) {}
 func (*logosWireWriter) u8(uint8) {}
@@ -174,6 +303,8 @@ func (*logosWireWriter) u32(uint32) {}
 func (*logosWireWriter) u64(uint64) {}
 func (*logosWireWriter) count(int) bool { return true }
 type logosWireReader struct{ b []byte }
+func (*logosWireReader) enter() bool { return true }
+func (*logosWireReader) leave() {}
 func (*logosWireReader) take(int) ([]byte, bool) { return nil, true }
 func (*logosWireReader) u8() (uint8, bool) { return 0, true }
 func (*logosWireReader) u16() (uint16, bool) { return 0, true }
@@ -184,7 +315,7 @@ func (*logosWireReader) end() bool { return true }
 func logosRegisterHandle(int, any) uint64 { return 1 }
 func logosLookupHandle(uint64, int) (any, bool) { return nil, false }
 func logosStartTokenContext(uint64) (context.Context, func()) { return context.Background(), func() {} }
-func logosStartStream(uint64, func(context.Context, func(int32, []byte) bool)) uint64 { return 1 }
+func logosStartStream(uint64, func(context.Context, func(int32, []byte) (bool, bool))) uint64 { return 1 }
 `
 	pureSrc := head + importsBlock + stubRuntime + codecsPart + tail[dispatchIdx:]
 	fset := token.NewFileSet()
@@ -234,6 +365,10 @@ type Rejected struct {
 
 type Decision interface {
 	Approved | Rejected
+}
+
+type ScalarChoice interface {
+	int | string | Rejected
 }
 
 type Node struct {
@@ -306,6 +441,27 @@ func Evaluate(approve bool, token string) Decision {
 	return Rejected{Code: 403, Reason: "denied:" + token}
 }
 
+func ChooseScalar(number bool) ScalarChoice {
+	if number {
+		return int(77)
+	}
+	return "text"
+}
+
+func ChooseRejected() ScalarChoice {
+	return Rejected{Code: 404, Reason: "named"}
+}
+
+func CyclicNode() Node {
+	n := Node{Label: "cycle"}
+	n.Next = &n
+	return n
+}
+
+func TouchNode(root Node) int32 {
+	return 1
+}
+
 func SummarizeTree(root Node) (int32, string) {
 	count := int32(1)
 	joined := root.Label
@@ -345,6 +501,18 @@ func RangeSquares(limit int32) iter.Seq[int64] {
 	}
 }
 
+func BlockingCount(ctx context.Context) iter.Seq[int64] {
+	yield 1
+	<-ctx.Done()
+}
+
+func MaybeNodes() iter.Seq[*Node?] {
+	var missing *Node?
+	yield missing
+	present := &Node{Label: "present"}
+	yield present
+}
+
 func CheckedCount(ctx context.Context, limit int32, failAt int32) iter.Seq2[int32, error] {
 	for i := int32(1); i <= limit; i++ {
 		if err := ctx.Err(); err != nil {
@@ -373,6 +541,50 @@ func logosBinary(t *testing.T) string {
 		t.Skipf("installed logos binary not found at %s", logos)
 	}
 	return logos
+}
+
+func TestEndToEndCBindingsGoOverlay(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping end-to-end overlay binding build in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	logos := logosBinary(t)
+	modDir := t.TempDir()
+	write := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(modDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("go.mod", "module example.com/overlay\n\ngo 1.27\n")
+	write("api.go", "package overlay\n\nfunc Original() int32 { return 1 }\n")
+	write("replacement/api.go", "package overlay\n\nfunc Original() int32 { return 2 }\n\nfunc AddedByOverlay() int32 { return 3 }\n")
+	write("ov.json", `{"Replace":{"api.go":"replacement/api.go"}}`)
+
+	outDir := filepath.Join(t.TempDir(), "cbind")
+	cmd := exec.CommandContext(t.Context(), logos, "bind", "-target", "c", "-format", "shared", "-o", outDir, ".")
+	cmd.Dir = modDir
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GOFLAGS=") {
+			cmd.Env = append(cmd.Env, kv)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GOFLAGS=-overlay=ov.json")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("logos bind with relative overlay failed: %v\n%s", err, out)
+	}
+	header, err := os.ReadFile(filepath.Join(outDir, "include", "logos_overlay.h"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(header), "logos_overlay_added_by_overlay") {
+		t.Fatalf("generated header omits overlaid export:\n%s", header)
+	}
 }
 
 func TestEndToEndCBindingsSharedAndStatic(t *testing.T) {
@@ -414,6 +626,36 @@ static void *cancel_worker(void *arg) {
 	return NULL;
 }
 
+typedef struct {
+	logos_vault_range_squares_stream_t *stream;
+	int64_t value;
+	bool has;
+	int32_t code;
+} pull_job_t;
+
+static void *pull_worker(void *arg) {
+	pull_job_t *job = (pull_job_t *)arg;
+	logos_vault_error_t err = {0};
+	job->code = logos_vault_range_squares_next(job->stream, &job->value, &job->has, &err);
+	logos_vault_error_clear(&err);
+	return NULL;
+}
+
+typedef struct {
+	logos_vault_blocking_count_stream_t stream;
+	int64_t value;
+	bool has;
+	int32_t code;
+} blocking_pull_job_t;
+
+static void *blocking_pull_worker(void *arg) {
+	blocking_pull_job_t *job = (blocking_pull_job_t *)arg;
+	logos_vault_error_t err = {0};
+	job->code = logos_vault_blocking_count_next(&job->stream, &job->value, &job->has, &err);
+	logos_vault_error_clear(&err);
+	return NULL;
+}
+
 int main(void) {
 	logos_vault_error_t err = {0};
 
@@ -449,6 +691,7 @@ int main(void) {
 
 	assert(logos_vault_Vault_release(&vault, &err) == LOGOS_VAULT_OK);
 	assert(vault.id == 0);
+	assert(logos_vault_new_vault(100, NULL, &err) == LOGOS_VAULT_OK);
 
 	logos_vault_Vault_t stale = { stale_id };
 	assert(logos_vault_Vault_total(stale, &sum, &err) == LOGOS_VAULT_ERR_HANDLE);
@@ -479,6 +722,29 @@ int main(void) {
 	assert(dec.tag == LOGOS_VAULT_DECISION_REJECTED);
 	assert(dec.as.rejected.code == 403 && strcmp(dec.as.rejected.reason.data, "denied:bad") == 0);
 	logos_vault_Decision_free(&dec);
+
+	logos_vault_ScalarChoice_t scalar = {0};
+	assert(logos_vault_choose_scalar(true, &scalar, &err) == LOGOS_VAULT_OK);
+	assert(scalar.tag == LOGOS_VAULT_SCALARCHOICE_INT && scalar.as.int_ == 77);
+	logos_vault_ScalarChoice_free(&scalar);
+	assert(logos_vault_choose_scalar(false, &scalar, &err) == LOGOS_VAULT_OK);
+	assert(scalar.tag == LOGOS_VAULT_SCALARCHOICE_STRING && strcmp(scalar.as.string.data, "text") == 0);
+	logos_vault_ScalarChoice_free(&scalar);
+	assert(logos_vault_choose_rejected(&scalar, &err) == LOGOS_VAULT_OK);
+	assert(scalar.tag == LOGOS_VAULT_SCALARCHOICE_REJECTED && scalar.as.rejected.code == 404 && strcmp(scalar.as.rejected.reason.data, "named") == 0);
+	logos_vault_ScalarChoice_free(&scalar);
+
+	logos_vault_Node_t cyclic = {0};
+	assert(logos_vault_cyclic_node(&cyclic, &err) == LOGOS_VAULT_ERR_WIRE);
+	assert(err.message != NULL && strstr(err.message, "wire nesting exceeds limit") != NULL);
+	logos_vault_error_clear(&err);
+
+	logos_vault_Node_t input_cycle = {0};
+	input_cycle.next = &input_cycle;
+	int32_t touched = 0;
+	assert(logos_vault_touch_node(&input_cycle, &touched, &err) == LOGOS_VAULT_ERR_WIRE);
+	assert(err.message != NULL && strstr(err.message, "failed to encode argument 0") != NULL);
+	logos_vault_error_clear(&err);
 
 	/* 6. Recursive struct, option T?, *Node?, map, and slice */
 	logos_vault_Node_t child = {0};
@@ -531,6 +797,47 @@ int main(void) {
 	}
 	assert(total_sq == 30); /* 1 + 4 + 9 + 16 */
 	logos_vault_range_squares_close(&sq);
+
+	logos_vault_range_squares_stream_t concurrent_sq = {0};
+	assert(logos_vault_range_squares(2, &concurrent_sq, &err) == LOGOS_VAULT_OK);
+	pull_job_t jobs[2] = {{&concurrent_sq, 0, false, 0}, {&concurrent_sq, 0, false, 0}};
+	pthread_t pull_threads[2];
+	assert(pthread_create(&pull_threads[0], NULL, pull_worker, &jobs[0]) == 0);
+	assert(pthread_create(&pull_threads[1], NULL, pull_worker, &jobs[1]) == 0);
+	assert(pthread_join(pull_threads[0], NULL) == 0);
+	assert(pthread_join(pull_threads[1], NULL) == 0);
+	assert(jobs[0].code == LOGOS_VAULT_OK && jobs[1].code == LOGOS_VAULT_OK);
+	assert(jobs[0].has && jobs[1].has);
+	assert((jobs[0].value == 1 && jobs[1].value == 4) || (jobs[0].value == 4 && jobs[1].value == 1));
+	logos_vault_range_squares_close(&concurrent_sq);
+
+	logos_vault_token_t blocking_tok = logos_vault_cancel_new();
+	logos_vault_blocking_count_stream_t blocking_stream = {0};
+	assert(logos_vault_blocking_count(blocking_tok, &blocking_stream, &err) == LOGOS_VAULT_OK);
+	assert(logos_vault_blocking_count_next(&blocking_stream, &item, &has, &err) == LOGOS_VAULT_OK);
+	assert(has && item == 1);
+	blocking_pull_job_t blocking_job = {blocking_stream, 0, false, 0};
+	pthread_t blocking_tid;
+	assert(pthread_create(&blocking_tid, NULL, blocking_pull_worker, &blocking_job) == 0);
+	struct timespec close_delay = {0, 40000000L};
+	nanosleep(&close_delay, NULL);
+	logos_vault_blocking_count_close(&blocking_stream);
+	assert(pthread_join(blocking_tid, NULL) == 0);
+	assert(blocking_job.code == LOGOS_VAULT_OK && !blocking_job.has);
+	logos_vault_cancel_trigger(blocking_tok);
+	logos_vault_cancel_close(&blocking_tok);
+
+	logos_vault_maybe_nodes_stream_t maybe_stream = {0};
+	assert(logos_vault_maybe_nodes(&maybe_stream, &err) == LOGOS_VAULT_OK);
+	logos_vault_opt_Node_t maybe_item = {0};
+	assert(logos_vault_maybe_nodes_next(&maybe_stream, &maybe_item, &has, &err) == LOGOS_VAULT_OK);
+	assert(has && !maybe_item.present);
+	assert(logos_vault_maybe_nodes_next(&maybe_stream, &maybe_item, &has, &err) == LOGOS_VAULT_OK);
+	assert(has && maybe_item.present && strcmp(maybe_item.value.label.data, "present") == 0);
+	logos_vault_opt_Node_free(&maybe_item);
+	assert(logos_vault_maybe_nodes_next(&maybe_stream, &maybe_item, &has, &err) == LOGOS_VAULT_OK);
+	assert(!has);
+	logos_vault_maybe_nodes_close(&maybe_stream);
 
 	logos_vault_token_t zero_tok = {0};
 	logos_vault_checked_count_stream_t cs = {0};
