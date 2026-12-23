@@ -737,8 +737,8 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 				inner := f.Type.Elem
 				iid := cg.ensureCCodec(inner)
 				innerCT := cg.cTypeName(inner)
-				fmt.Fprintf(&enc, "\tif (v->%s == NULL) {\n\t\tif (!c_w_u8(w, 0u)) return false;\n\t} else {\n\t\tif (!c_w_u8(w, 1u) || !c_enc_%d_at(w, v->%s, depth+1u)) return false;\n\t}\n", fn, iid, fn)
-				fmt.Fprintf(&dec, "\t{\n\t\tuint8_t b = 0;\n\t\tif (!c_r_u8(r, &b) || b > 1u) {\n%s\t\t\treturn false;\n\t\t}\n\t\tif (b == 1u) {\n\t\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\t\tif (box == NULL || !c_dec_%d_at(r, box, depth+1u)) {\n\t\t\t\tfree(box);\n%s\t\t\t\treturn false;\n\t\t\t}\n\t\t\tout->%s = box;\n\t\t}\n\t}\n",
+				fmt.Fprintf(&enc, "\tif (v->%s == NULL) {\n\t\tif (!c_w_u8(w, 0u)) return false;\n\t} else {\n\t\tif (!c_w_u8(w, 1u) || !c_enc_%d_at(w, v->%s, depth+2u)) return false;\n\t}\n", fn, iid, fn)
+				fmt.Fprintf(&dec, "\t{\n\t\tuint8_t b = 0;\n\t\tif (!c_r_u8(r, &b) || b > 1u) {\n%s\t\t\treturn false;\n\t\t}\n\t\tif (b == 1u) {\n\t\t\t%s *box = (%s *)calloc(1u, sizeof(%s));\n\t\t\tif (box == NULL || !c_dec_%d_at(r, box, depth+2u)) {\n\t\t\t\tfree(box);\n%s\t\t\t\treturn false;\n\t\t\t}\n\t\t\tout->%s = box;\n\t\t}\n\t}\n",
 					failCleanup, innerCT, innerCT, innerCT, iid, failCleanup, fn)
 			} else if f.Boxed {
 				iid := cg.ensureCCodec(f.Type)

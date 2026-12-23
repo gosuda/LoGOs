@@ -443,25 +443,76 @@ func normalizeBindOverlay(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var overlay bindOverlayJSON
-	if err := json.Unmarshal(data, &overlay); err != nil {
+	var rawOverlay struct {
+		Replace json.RawMessage
+	}
+	if err := json.Unmarshal(data, &rawOverlay); err != nil {
 		return "", err
 	}
-	normalized := bindOverlayJSON{Replace: make(map[string]string, len(overlay.Replace))}
-	for from, to := range overlay.Replace {
+	type replacement struct {
+		from string
+		to   string
+	}
+	var replacements []replacement
+	if len(rawOverlay.Replace) != 0 && string(rawOverlay.Replace) != "null" {
+		dec := json.NewDecoder(bytes.NewReader(rawOverlay.Replace))
+		tok, err := dec.Token()
+		if err != nil {
+			return "", err
+		}
+		if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+			return "", fmt.Errorf("overlay Replace is not a JSON object")
+		}
+		for dec.More() {
+			tok, err := dec.Token()
+			if err != nil {
+				return "", err
+			}
+			from, ok := tok.(string)
+			if !ok {
+				return "", fmt.Errorf("overlay Replace key is not a string")
+			}
+			var to string
+			if err := dec.Decode(&to); err != nil {
+				return "", err
+			}
+			replacements = append(replacements, replacement{from: from, to: to})
+		}
+		tok, err = dec.Token()
+		if err != nil {
+			return "", err
+		}
+		if delim, ok := tok.(json.Delim); !ok || delim != '}' {
+			return "", fmt.Errorf("overlay Replace object is malformed")
+		}
+	}
+	normalized := bindOverlayJSON{Replace: make(map[string]string, len(replacements))}
+	seen := make(map[string]string, len(replacements))
+	for _, repl := range replacements {
+		from := repl.from
+		if from == "" {
+			return "", fmt.Errorf("empty string key in overlay map")
+		}
+		originalFrom := from
 		if !filepath.IsAbs(from) {
 			from, err = filepath.Abs(from)
 			if err != nil {
 				return "", err
 			}
 		}
+		from = filepath.Clean(from)
+		if old, ok := seen[from]; ok {
+			return "", fmt.Errorf("duplicate paths %s and %s in overlay map", old, originalFrom)
+		}
+		seen[from] = originalFrom
+		to := repl.to
 		if to != "" && !filepath.IsAbs(to) {
 			to, err = filepath.Abs(to)
 			if err != nil {
 				return "", err
 			}
 		}
-		normalized.Replace[filepath.Clean(from)] = to
+		normalized.Replace[from] = to
 	}
 	data, err = json.Marshal(normalized)
 	if err != nil {
@@ -486,32 +537,34 @@ func normalizeBindOverlay(path string) (string, error) {
 }
 
 func normalizeOverlayFlags(flags []string) ([]string, error) {
-	out := slices.Clone(flags)
-	for i := 0; i < len(out); i++ {
-		f := out[i]
+	path, present := bindOverlayPath(flags)
+	if !present || path == "" {
+		return slices.Clone(flags), nil
+	}
+	normalized, err := normalizeBindOverlay(path)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(flags))
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
 		if f == "-overlay" || f == "--overlay" {
-			if i+1 >= len(out) || out[i+1] == "" {
-				continue
+			if i+1 < len(flags) {
+				i++
 			}
-			normalized, err := normalizeBindOverlay(out[i+1])
-			if err != nil {
-				return nil, err
-			}
-			out[i+1] = normalized
-			i++
 			continue
 		}
+		overlay := false
 		for _, pfx := range []string{"-overlay=", "--overlay="} {
-			if rest, ok := strings.CutPrefix(f, pfx); ok && rest != "" {
-				normalized, err := normalizeBindOverlay(rest)
-				if err != nil {
-					return nil, err
-				}
-				out[i] = pfx + normalized
+			if _, ok := strings.CutPrefix(f, pfx); ok {
+				overlay = true
 			}
 		}
+		if !overlay {
+			out = append(out, f)
+		}
 	}
-	return out, nil
+	return append(out, "-overlay="+normalized), nil
 }
 
 func cleanupNormalizedOverlays() {

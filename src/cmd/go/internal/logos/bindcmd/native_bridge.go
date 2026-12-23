@@ -75,8 +75,13 @@ func (bg *bridgeGen) ensureCodec(t *bindType) int {
 	bg.codecIDs[t.Key] = id
 	goType := bg.schema.goTypeString(t)
 	encBody, decBody := bg.codecBodies(t, goType)
-	fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\nif !w.enter() {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer w.leave()\n%s\n}\n", id, goType, encBody)
-	fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\nif !r.enter() {\n\tvar z %s\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer r.leave()\n%s\n}\n", id, goType, goType, decBody)
+	if t.Kind == kindNonNilPtr {
+		fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\n%s\n}\n", id, goType, encBody)
+		fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\n%s\n}\n", id, goType, decBody)
+	} else {
+		fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\nif !w.enter() {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer w.leave()\n%s\n}\n", id, goType, encBody)
+		fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\nif !r.enter() {\n\tvar z %s\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer r.leave()\n%s\n}\n", id, goType, goType, decBody)
+	}
 	return id
 }
 
@@ -284,13 +289,13 @@ func (bg *bridgeGen) emitOp(op *bindFunc) {
 		if op.WithContext {
 			ctxVar = "ctx"
 		}
-		fmt.Fprintf(&bg.cases, "\t\tstreamID := logosStartStream(token, func(%s context.Context, emit func(int32, []byte) (bool, bool)) {\n", ctxVar)
+		fmt.Fprintf(&bg.cases, "\t\tstreamID := logosStartStream(token, func(%s context.Context, emit func(int32, []byte) bool, awaitDemand func() bool) {\n", ctxVar)
 		fmt.Fprintf(&bg.cases, "\t\t\tseq := %s\n", callExpr)
 		bg.cases.WriteString("\t\t\tif seq == nil {\n\t\t\t\treturn\n\t\t\t}\n")
 		if op.Stream.WithError {
-			fmt.Fprintf(&bg.cases, "\t\t\tfor item, iterErr := range seq {\n\t\t\t\tif iterErr != nil {\n\t\t\t\t\temit(logosStatusError, []byte(iterErr.Error()))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered, proceed := emit(logosStatusOK, payload)\n\t\t\t\tif !proceed {\n\t\t\t\t\tif !delivered {\n\t\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\t}\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t}\n", eid)
+			fmt.Fprintf(&bg.cases, "\t\t\tfor item, iterErr := range seq {\n\t\t\t\tif iterErr != nil {\n\t\t\t\t\temit(logosStatusError, []byte(iterErr.Error()))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered := emit(logosStatusOK, payload)\n\t\t\t\tif !delivered {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t\tif !awaitDemand() {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n", eid)
 		} else {
-			fmt.Fprintf(&bg.cases, "\t\t\tfor item := range seq {\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered, proceed := emit(logosStatusOK, payload)\n\t\t\t\tif !proceed {\n\t\t\t\t\tif !delivered {\n\t\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\t}\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t}\n", eid)
+			fmt.Fprintf(&bg.cases, "\t\t\tfor item := range seq {\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered := emit(logosStatusOK, payload)\n\t\t\t\tif !delivered {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t\tif !awaitDemand() {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n", eid)
 		}
 		bg.cases.WriteString("\t\t})\n\t\tw.u64(streamID)\n\t\treturn logosStatusOK, \"\"\n")
 		return
@@ -762,15 +767,12 @@ func (s *logosNativeStream) awaitDemand() bool {
 	}
 }
 
-func (s *logosNativeStream) push(st int32, payload []byte) (delivered, proceed bool) {
+func (s *logosNativeStream) push(st int32, payload []byte) (delivered bool) {
 	select {
 	case s.reply <- logosStreamItem{status: st, payload: payload}:
-		if st != logosStatusOK {
-			return true, false
-		}
-		return true, s.awaitDemand()
+		return true
 	case <-s.stop:
-		return false, false
+		return false
 	}
 }
 
@@ -799,7 +801,7 @@ func (s *logosNativeStream) pullNext() (logosStreamItem, bool) {
 	}
 }
 
-func logosStartStream(token uint64, run func(context.Context, func(int32, []byte) (bool, bool))) uint64 {
+func logosStartStream(token uint64, run func(context.Context, func(int32, []byte) bool, func() bool)) uint64 {
 	var baseCtx context.Context
 	var detach func()
 	if token != 0 {
@@ -826,9 +828,9 @@ func logosStartStream(token uint64, run func(context.Context, func(int32, []byte
 				st.push(logosStatusPanic, []byte(fmt.Sprint("panic: ", rec)))
 			}
 		}()
-		run(ctx, func(code int32, data []byte) (bool, bool) {
+		run(ctx, func(code int32, data []byte) bool {
 			return st.push(code, data)
-		})
+		}, st.awaitDemand)
 	}()
 	return id
 }
