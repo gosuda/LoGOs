@@ -144,6 +144,16 @@ func TestCgoInputHashExternalUntracked(t *testing.T) {
 	if _, ok := cgoInputHash(benign); !ok {
 		t.Errorf("benign external header %s rejected by cgoInputHash", benign)
 	}
+	hasIncludeNext := filepath.Join(extDir, "has_include_next.h")
+	if err := os.WriteFile(hasIncludeNext, []byte("#if __has_include_next(\"optional.h\")\n#endif\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cgoInputHash(hasIncludeNext); !ok {
+		t.Errorf("has_include_next external header %s rejected by cgoInputHash", hasIncludeNext)
+	}
+	if cgoUnsafeInputText("__has_include_next(\"optional.h\")") {
+		t.Errorf("cgoUnsafeInputText rejected __has_include_next")
+	}
 	sdkDir := filepath.Join(extDir, "SDKs")
 	if err := os.MkdirAll(sdkDir, 0777); err != nil {
 		t.Fatal(err)
@@ -223,6 +233,41 @@ func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
 	}
 	if probe.paths[incInc] {
 		t.Fatalf("probe paths %v contain %s, want package copy %s to win quoted search", probe.paths, incInc, pkgInc)
+	}
+}
+
+func TestCgoPreambleProbeAngleSearchOrder(t *testing.T) {
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		compiler, err = exec.LookPath("gcc")
+	}
+	if err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	incDir := t.TempDir()
+	pkgInc := filepath.Join(dir, "config.inc")
+	if err := os.WriteFile(pkgInc, []byte("#define CGO_PROBE_VALUE 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	incInc := filepath.Join(incDir, "config.inc")
+	if err := os.WriteFile(incInc, []byte("#define CGO_PROBE_VALUE 2\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "probe.go")
+	src := "package p\n\n/*\n#include <config.inc>\n*/\nimport \"C\"\n"
+	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
+	probe := &cgoProbe{dir: dir, paths: make(map[string]bool)}
+	if !probe.preamble([]string{compiler}, nil, []string{"-I", incDir}, file) {
+		t.Fatalf("preamble probe failed for %s", file)
+	}
+	if !probe.paths[incInc] {
+		t.Fatalf("probe paths %v do not contain %s", probe.paths, incInc)
+	}
+	if probe.paths[pkgInc] {
+		t.Fatalf("probe paths %v contain %s, want -I copy %s to win angle search", probe.paths, pkgInc, incInc)
 	}
 }
 

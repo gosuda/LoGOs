@@ -29,11 +29,12 @@ func TestMain(m *testing.M) {
 }
 
 func runGccIDDriver() error {
-	if !slices.Equal(os.Args[1:], []string{"-###", "-x", "c", "-c", "-"}) {
+	args := os.Args[1:]
+	if i := slices.Index(args, "-###"); i < 0 || !slices.Equal(args[i:], []string{"-###", "-x", "c", "-c", "-"}) {
 		if os.Getenv("GO_TEST_FLAG_DRIVER") == "1" {
-			return runFlagDriver(os.Args[1:])
+			return runFlagDriver(args)
 		}
-		return fmt.Errorf("unexpected compiler arguments: %q", os.Args[1:])
+		return fmt.Errorf("unexpected compiler arguments: %q", args)
 	}
 	f, err := os.OpenFile("probes", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
@@ -116,8 +117,12 @@ func (f *gccIDFixture) builder() *Builder {
 }
 
 func (f *gccIDFixture) lookup(step string, b *Builder, additional int64, wantOK bool) cache.ActionID {
+	return f.lookupArgs(step, b, []string{f.driver}, additional, wantOK)
+}
+
+func (f *gccIDFixture) lookupArgs(step string, b *Builder, args []string, additional int64, wantOK bool) cache.ActionID {
 	f.t.Helper()
-	id, ok := b.gccCompilerID(f.driver)
+	id, ok := b.gccCompilerIDArgs(args)
 	if ok != wantOK {
 		f.t.Fatalf("%s: gccCompilerID returned ok=%v, want %v", step, ok, wantOK)
 	}
@@ -140,8 +145,20 @@ func testGccCompilerID(t *testing.T, compiler string) {
 		t.Fatalf("disk hit returned %x, want %x", got, id)
 	}
 
+	step1ID := f.lookupArgs("step 1 cold", second, []string{f.driver, "-DSTEP=1"}, 1, true)
+	if got := f.lookupArgs("step 1 warm", first, []string{f.driver, "-DSTEP=1"}, 0, true); got != step1ID {
+		t.Fatalf("step 1 disk hit returned %x, want %x", got, step1ID)
+	}
+	step2ID := f.lookupArgs("step 2 cold", first, []string{f.driver, "-DSTEP=2"}, 1, true)
+	if step1ID == id {
+		t.Fatalf("step 1 returned base ID %x", step1ID)
+	}
+	if step2ID == id || step2ID == step1ID {
+		t.Fatalf("step 2 returned %x, want distinct from base %x and step 1 %x", step2ID, id, step1ID)
+	}
+
 	h := cache.NewHash("gccCompilerID")
-	fmt.Fprintf(h, "gccCompilerID %q", f.driver)
+	fmt.Fprintf(h, "gccCompilerID %q %q", f.driver, strings.Join(logosFlagKeyArgs([]string{f.driver}, first.WorkDir), "\x00"))
 	key := h.Sum()
 	put := func(record string) {
 		t.Helper()

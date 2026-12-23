@@ -256,21 +256,76 @@ func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
 	if err != nil {
 		return [cache.HashSize]byte{}, false
 	}
-	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
-		if bytes.Contains(src, []byte(untracked)) {
-			return [cache.HashSize]byte{}, false
-		}
+	if cgoUntrackedInputBytes(src) {
+		return [cache.HashSize]byte{}, false
 	}
 	return sha256.Sum256(src), true
 }
 
 func cgoUnsafeInputText(src string) bool {
-	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
-		if strings.Contains(src, untracked) {
+	return cgoUntrackedInputText(src)
+}
+
+var cgoUntrackedInputTokens = []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed"}
+
+func cgoUntrackedInputBytes(src []byte) bool {
+	for _, token := range cgoUntrackedInputTokens {
+		if bytes.Contains(src, []byte(token)) {
 			return true
 		}
 	}
+	return cgoHasIdentifierTokenBytes(src, []byte("__has_include"))
+}
+
+func cgoUntrackedInputText(src string) bool {
+	for _, token := range cgoUntrackedInputTokens {
+		if strings.Contains(src, token) {
+			return true
+		}
+	}
+	return cgoHasIdentifierTokenString(src, "__has_include")
+}
+
+func cgoHasIdentifierTokenBytes(src, token []byte) bool {
+	if len(token) == 0 {
+		return false
+	}
+	for len(src) >= len(token) {
+		i := bytes.Index(src, token)
+		if i < 0 {
+			return false
+		}
+		before := i == 0 || !cgoIdentifierByte(src[i-1])
+		after := i+len(token) >= len(src) || !cgoIdentifierByte(src[i+len(token)])
+		if before && after {
+			return true
+		}
+		src = src[i+1:]
+	}
 	return false
+}
+
+func cgoHasIdentifierTokenString(src, token string) bool {
+	if len(token) == 0 {
+		return false
+	}
+	for len(src) >= len(token) {
+		i := strings.Index(src, token)
+		if i < 0 {
+			return false
+		}
+		before := i == 0 || !cgoIdentifierByte(src[i-1])
+		after := i+len(token) >= len(src) || !cgoIdentifierByte(src[i+len(token)])
+		if before && after {
+			return true
+		}
+		src = src[i+1:]
+	}
+	return false
+}
+
+func cgoIdentifierByte(b byte) bool {
+	return b == '_' || ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9')
 }
 
 func (c *cgoCache) untracked() *cgoEntry {
@@ -443,15 +498,23 @@ func (p *cgoProbe) preamble(cc, machine, options []string, file string) bool {
 		}
 		text.WriteString(line)
 	}
-	return p.dependenciesInput(str.StringList(cc, machine, options, "-x", "c"), "-", []byte(text.String()))
+	preamble, err := os.CreateTemp("", "cgo-preamble-*.c")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(preamble.Name())
+	if _, err := preamble.WriteString(text.String()); err != nil {
+		preamble.Close()
+		return false
+	}
+	if err := preamble.Close(); err != nil {
+		return false
+	}
+	return p.dependencies(str.StringList(cc, machine, "-iquote", p.dir, options, "-x", "c"), preamble.Name())
 }
 
 func (p *cgoProbe) dependencies(args []string, source string) bool {
-	return p.dependenciesInput(args, source, nil)
-}
-
-func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte) bool {
-	if strings.HasPrefix(source, "@") || (strings.HasPrefix(source, "-") && !(source == "-" && input != nil)) {
+	if strings.HasPrefix(source, "@") || strings.HasPrefix(source, "-") {
 		return false
 	}
 	filtered := make([]string, 0, len(args))
@@ -466,9 +529,6 @@ func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte)
 	cmd := exec.Command(args[0], append(args[1:], "-M", "-MT", "cgo", source)...)
 	cmd.Dir = p.dir
 	cmd.Env = append(cmd.Environ(), p.env...)
-	if input != nil {
-		cmd.Stdin = bytes.NewReader(input)
-	}
 	out, err := cmd.Output()
 	if err != nil {
 		return false
@@ -477,15 +537,13 @@ func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte)
 	if !ok {
 		return false
 	}
-	if input == nil {
-		if deps[0] != source {
-			return false
-		}
-		if len(deps) == 1 && filepath.IsAbs(source) {
-			return false
-		}
-		deps = deps[1:]
+	if deps[0] != source {
+		return false
 	}
+	if len(deps) == 1 && filepath.IsAbs(source) {
+		return false
+	}
+	deps = deps[1:]
 	for _, name := range deps {
 		path := filepath.Clean(mkAbs(p.dir, name))
 		if !filepath.IsAbs(path) {

@@ -206,8 +206,13 @@ func (b *Builder) toolID(name string) string {
 // to detect changes in the underlying compiler. The returned exe can be empty,
 // which means to rely only on the id.
 func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
+	return b.gccToolIDArgs([]string{name}, language)
+}
+
+func (b *Builder) gccToolIDArgs(compiler []string, language string) (id, exe string, err error) {
 	//TODO: Use par.Cache instead of a mutex and a map. See Builder.toolID.
-	key := name + "." + language
+	name := strings.Join(compiler, " ")
+	key := strings.Join(compiler, "\x00") + "." + language
 	b.id.Lock()
 	id = b.gccToolIDCache[key]
 	exe = b.gccToolIDCache[key+".exe"]
@@ -220,7 +225,7 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 	// Invoke the driver with -### to see the subcommands and the
 	// version strings. Use -x to set the language. Pretend to
 	// compile an empty file on standard input.
-	cmdline := str.StringList(cfg.BuildToolexec, name, "-###", "-x", language, "-c", "-")
+	cmdline := str.StringList(cfg.BuildToolexec, compiler, "-###", "-x", language, "-c", "-")
 	cmd := b.backgroundSh.command(cmdline[0], cmdline[1:]...)
 	// Force untranslated output so that we see the string "version".
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
