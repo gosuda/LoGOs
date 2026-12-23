@@ -1698,6 +1698,40 @@ func compute() (int, error) {
 `,
 		},
 		{
+			name: "pointer_spread_before_mutating_initializer",
+			src: `package main
+
+type State struct{ A, B int }
+
+var (
+	state = State{A: 1}
+	log   string
+)
+
+func prefix() *State {
+	log += "p"
+	return &state
+}
+
+func mutate() int {
+	state.A = 10
+	return 2
+}
+
+func consume(s State) int {
+	log += "c"
+	return s.A
+}
+
+func step() (int, error) { return 42, nil }
+
+func compute() (int, error) {
+	v := consume(State{..prefix(), B: mutate()}) + step()?
+	return v, nil
+}
+`,
+		},
+		{
 			name: "nested_pointer_spread_source",
 			src: `package main
 

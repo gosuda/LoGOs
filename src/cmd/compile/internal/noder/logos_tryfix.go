@@ -723,6 +723,29 @@ func pointerSpreadAround(info *types2.Info, stmt syntax.Stmt, target syntax.Node
 	return found
 }
 
+func compositeLitAround(stmt syntax.Stmt, target syntax.Node) *syntax.CompositeLit {
+	var stack []syntax.Node
+	var found *syntax.CompositeLit
+	syntax.Inspect(stmt, func(n syntax.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return false
+		}
+		stack = append(stack, n)
+		if n != target {
+			return true
+		}
+		for i := len(stack) - 2; i >= 0; i-- {
+			if lit, ok := stack[i].(*syntax.CompositeLit); ok {
+				found = lit
+				break
+			}
+		}
+		return true
+	})
+	return found
+}
+
 func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr) bool {
 	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
 	if !ok || f == nil {
@@ -917,10 +940,28 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		if !ok1 || !ok2 {
 			return false
 		}
+		lit := compositeLitAround(r.stmt, spread)
+		if lit == nil {
+			return false
+		}
+		ls, ok1 := tryOffset(r.src, syntax.StartPos(lit))
+		le, ok2 := tryOffset(r.src, syntax.EndPos(lit))
+		if !ok1 || !ok2 {
+			return false
+		}
 		for _, outer := range extras {
-			if outer.call != ex.call && outer.relStart <= ss-start && se-start <= outer.relEnd {
-				return true
+			if outer.call == ex.call || outer.relStart > ss-start || se-start > outer.relEnd {
+				continue
 			}
+			for _, inner := range extras {
+				if inner.call == ex.call || inner.call == outer.call {
+					continue
+				}
+				if inner.relStart >= se-start && inner.relStart >= ls-start && inner.relEnd <= le-start {
+					return false
+				}
+			}
+			return true
 		}
 		return false
 	}
