@@ -40,6 +40,8 @@ stdout '^fresh-array: 42 true$'
 stdout '^replace-index: 11 true$'
 stdout '^backing-private: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
 stdout '^private-array: 42 true$'
+stdout '^defined-explicit: 42 true$'
+stdout '^defined-implicit: 42 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -164,6 +166,10 @@ func main() {
 	fmt.Println("backing-private:", caught(BackingPrivatePair))
 	privateArray, privateArrayOK := BackingArrayPrivatePair()
 	fmt.Println("private-array:", privateArray, privateArrayOK)
+	definedExplicit, definedExplicitOK := DefinedExplicitPair()
+	fmt.Println("defined-explicit:", definedExplicit, definedExplicitOK)
+	definedImplicit, definedImplicitOK := DefinedImplicitPair()
+	fmt.Println("defined-implicit:", definedImplicit, definedImplicitOK)
 }
 
 -- m/cbridge.lgo --
@@ -197,6 +203,8 @@ import (
 )
 
 type holder struct { p *C.struct_item }
+
+var any = 1
 
 func item() *C.struct_item { return C.missing() }
 func ReturnNil() { _ = item() }
@@ -402,6 +410,30 @@ func ReplaceIndexPair() (int, bool) {
 		return 0
 	}
 	out, err := C.read_pair(unsafe.Pointer(&(*p)[0]), replace())
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+type namedSlots [1]C.int
+
+type namedSlotsPtr *namedSlots
+
+func DefinedExplicitPair() (int, bool) {
+	slots := namedSlots{3}
+	p := namedSlotsPtr(&slots)
+	out, err := C.read_header(unsafe.Pointer(&(*p)[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func DefinedImplicitPair() (int, bool) {
+	slots := namedSlots{3}
+	p := namedSlotsPtr(&slots)
+	out, err := C.read_header(unsafe.Pointer(&p[0]))
 	if err != nil || out == nil {
 		return 0, false
 	}

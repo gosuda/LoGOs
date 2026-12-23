@@ -352,6 +352,14 @@ func (fl *fileLower) platformCgoTypeText(typ types2.Type, qualify types2.Qualifi
 	return alias
 }
 
+func platformDefinedPointer(typ types2.Type) bool {
+	switch typ.(type) {
+	case *types2.Named, *types2.Alias:
+		return true
+	}
+	return false
+}
+
 // platformCgoAddrPlan describes an address passed to C. Indexed addresses
 // are split into backing and index operands so the adapter can rebuild the
 // index expression where cgo can recognize its backing slice or array while
@@ -367,6 +375,7 @@ type platformCgoAddrPlan struct {
 	explicitDeref bool
 	arrayValue    bool
 	baseConvert   bool
+	baseUnsafe    bool
 }
 
 func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bool) {
@@ -404,6 +413,7 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 					if _, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok {
 						plan.basePassType = types2.NewPointer(elem)
 						plan.baseConvert = true
+						plan.baseUnsafe = platformDefinedPointer(ptrType)
 					} else {
 						plan.basePassType = ptrType
 					}
@@ -435,6 +445,7 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 		if _, ok := types2.Unalias(t.Elem()).(*types2.Named); ok {
 			plan.basePassType = types2.NewPointer(elem)
 			plan.baseConvert = true
+			plan.baseUnsafe = platformDefinedPointer(baseType)
 		} else {
 			plan.basePassType = baseType
 		}
@@ -482,6 +493,21 @@ func platformCgoInnerAddr(e syntax.Expr, addr *syntax.Operation, name string, po
 		}
 	}
 	return nameOf(pos, name)
+}
+
+func (fl *fileLower) ensurePlatformUnsafeImport(pos syntax.Pos) {
+	insertAt := 0
+	for i, decl := range fl.file.DeclList {
+		imp, ok := decl.(*syntax.ImportDecl)
+		if !ok {
+			break
+		}
+		if imp.LocalPkgName != nil && imp.LocalPkgName.Value == interpUnsafePkg {
+			return
+		}
+		insertAt = i + 1
+	}
+	fl.file.DeclList = slices.Insert(fl.file.DeclList, insertAt, syntax.Decl(interpUnsafeImport(pos)))
 }
 
 func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string, params []string, site string) syntax.Expr {
@@ -582,9 +608,14 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 					base = at(&syntax.Operation{Op: syntax.And, X: base}, pos)
 				}
 				if plan.baseConvert {
+					if plan.baseUnsafe {
+						fl.interpNeedUnsafe = true
+						fl.ensurePlatformUnsafeImport(pos)
+						base = at(&syntax.CallExpr{Fun: selOf(pos, nameOf(pos, interpUnsafePkg), "Pointer"), ArgList: []syntax.Expr{base}}, pos)
+					}
 					base = at(&syntax.CallExpr{Fun: mustTypeExprAt(fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), pos), ArgList: []syntax.Expr{base}}, pos)
 				}
-				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{base, plan.index.Index}))
+				outerArgs = append(outerArgs, base, plan.index.Index)
 			} else if plans[i].hasAddr {
 				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{plans[i].plan.op}))
 			} else {
@@ -674,6 +705,13 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 					baseText = cat(gen("&("), baseText, gen(")"))
 				}
 				if plan.baseConvert {
+					if plan.baseUnsafe {
+						fl.interpNeedUnsafe = true
+						if fl.ejectSites == nil {
+							fl.ejectSites = make(map[syntax.Node]bool)
+						}
+						baseText = cat(gen("("+interpUnsafePkg+".Pointer)("), baseText, gen(")"))
+					}
 					baseText = cat(gen("("+fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos)+")("), baseText, gen(")"))
 				}
 				args[i].outerBase = baseText
@@ -733,12 +771,10 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 	} else {
 		for i, part := range argSpans {
 			if args[i].hasAddr && args[i].plan.index != nil {
-				captureName := fmt.Sprintf("%s_cap%d", site, i)
-				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A any, B any](_a A, _b B) (A, B) { return _a, _b }\n")
-				outer = append(outer, cat(gen(captureName+"("), args[i].outerBase, gen(", "), args[i].outerIndex, gen(")")))
+				outer = append(outer, args[i].outerBase, args[i].outerIndex)
 			} else if args[i].hasAddr {
 				captureName := fmt.Sprintf("%s_cap%d", site, i)
-				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A any](_a A) A { return _a }\n")
+				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A interface{}](_a A) A { return _a }\n")
 				outerExpr := fl.lazyText(span{start: args[i].opStart, end: args[i].opEnd}).trim()
 				outer = append(outer, cat(gen(captureName+"("), outerExpr, gen(")")))
 			} else {
