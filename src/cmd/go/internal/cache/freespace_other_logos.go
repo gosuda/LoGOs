@@ -12,3 +12,7 @@ package cache
 func diskAvailableBytes(dir string) (uint64, bool) {
 	return 0, false
 }
+
+func diskCapacityBytes(dir string) (uint64, bool) {
+	return 0, false
+}
