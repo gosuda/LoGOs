@@ -366,6 +366,7 @@ type logosChainStore struct {
 	fromElem bool
 	pos      syntax.Pos
 	deref    bool
+	exact    bool
 }
 
 type logosChainUse struct {
@@ -453,7 +454,7 @@ func (s *logosChainScan) forwardStores(obj Object, st logosChainStore, seen map[
 		var next logosChainStore
 		switch {
 		case len(st.path) < n:
-			if !st.deref || !slices.Equal(st.path, link.aliasPath[:len(st.path)]) {
+			if st.exact || !st.deref || !slices.Equal(st.path, link.aliasPath[:len(st.path)]) {
 				continue
 			}
 			next = st
@@ -890,6 +891,7 @@ func (check *Checker) logosChainBindTarget(s *logosChainScan, lhs, rhs syntax.Ex
 		st := logosChainStore{path: path, rhs: rhs, pos: lhs.Pos()}
 		if op, ok := syntax.Unparen(lhs).(*syntax.Operation); ok && op.Op == syntax.Mul && op.Y == nil {
 			st.deref = true
+			st.exact = true
 		}
 		s.stored[root] = append(s.stored[root], st)
 		for i := range extra {

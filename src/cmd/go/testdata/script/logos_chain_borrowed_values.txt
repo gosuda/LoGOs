@@ -116,6 +116,17 @@ func copied(xs []envelope) []envelope {
 	})
 }
 
+func replacedCopy(xs []envelope) [][]envelope {
+	return xs.map(x => {
+		src := []envelope{{inner: &counter{}}}
+		var out []envelope
+		out = append(out, src...)
+		p := &out[0]
+		*p = x
+		return src
+	}).filter(row => row[0].inner.bump())
+}
+
 func (c *counter) bumpGeneric[T any](v T) bool { c.n++; return true }
 
 func newCounter(n int) *counter { return &counter{n: n} }
