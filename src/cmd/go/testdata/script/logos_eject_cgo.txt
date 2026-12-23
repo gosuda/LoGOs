@@ -38,6 +38,7 @@ stdout '^paren-index: 42 true$'
 stdout '^struct-index: 42 true$'
 stdout '^fresh-array: 42 true$'
 stdout '^replace-index: 11 true$'
+stdout '^float-index: 11 true$'
 stdout '^backing-private: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
 stdout '^private-array: 42 true$'
 stdout '^defined-explicit: 42 true$'
@@ -163,6 +164,8 @@ func main() {
 	fmt.Println("fresh-array:", freshArray, freshArrayOK)
 	replaceIndex, replaceIndexOK := ReplaceIndexPair()
 	fmt.Println("replace-index:", replaceIndex, replaceIndexOK)
+	floatIndex, floatIndexOK := FloatIndexPair()
+	fmt.Println("float-index:", floatIndex, floatIndexOK)
 	fmt.Println("backing-private:", caught(BackingPrivatePair))
 	privateArray, privateArrayOK := BackingArrayPrivatePair()
 	fmt.Println("private-array:", privateArray, privateArrayOK)
@@ -410,6 +413,19 @@ func ReplaceIndexPair() (int, bool) {
 		return 0
 	}
 	out, err := C.read_pair(unsafe.Pointer(&(*p)[0]), replace())
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func FloatIndexPair() (int, bool) {
+	slots := []C.int{11}
+	replace := func() C.int {
+		slots = []C.int{22}
+		return 0
+	}
+	out, err := C.read_pair(unsafe.Pointer(&slots[0.0]), replace())
 	if err != nil || out == nil {
 		return 0, false
 	}

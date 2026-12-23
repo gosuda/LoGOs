@@ -618,7 +618,8 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 					}
 					base = at(&syntax.CallExpr{Fun: mustTypeExprAt(fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), pos), ArgList: []syntax.Expr{base}}, pos)
 				}
-				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_capPair", site)), []syntax.Expr{base, plan.index.Index}))
+				fun := at(&syntax.IndexExpr{X: nameOf(pos, fmt.Sprintf("%s_capPair", site)), Index: at(&syntax.ListExpr{ElemList: []syntax.Expr{mustTypeExprAt(fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), pos), mustTypeExprAt(fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos), pos)}}, pos), LogosTypeArgs: true}, pos)
+				outerArgs = append(outerArgs, callOf(pos, fun, []syntax.Expr{base, plan.index.Index}))
 			} else if plans[i].hasAddr {
 				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{plans[i].plan.op}))
 			} else {
@@ -776,7 +777,7 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 	} else {
 		for i, part := range argSpans {
 			if args[i].hasAddr && args[i].plan.index != nil {
-				outer = append(outer, cat(gen(site+"_capPair("), args[i].outerBase, gen(", "), args[i].outerIndex, gen(")")))
+				outer = append(outer, cat(gen(site+"_capPair["+fl.platformCgoTypeText(args[i].plan.basePassType, fl.typeQualifier(), site, pos)+","+fl.platformCgoTypeText(args[i].plan.indexType, fl.typeQualifier(), site, pos)+"]("), args[i].outerBase, gen(", "), args[i].outerIndex, gen(")")))
 			} else if args[i].hasAddr {
 				captureName := fmt.Sprintf("%s_cap%d", site, i)
 				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A interface{}](_a A) A { return _a }\n")
