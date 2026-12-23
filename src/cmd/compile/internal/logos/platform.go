@@ -404,6 +404,9 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 				case *types2.Slice:
 					plan.index = index
 					plan.basePassType = elem
+					if !types2.Identical(baseType, elem) {
+						plan.baseConvert = true
+					}
 					plan.indexType = indexType
 					plan.explicitBase = star.X
 					plan.explicitDeref = true
@@ -428,6 +431,9 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 	switch t := types2.CoreType(baseType).(type) {
 	case *types2.Slice:
 		plan.basePassType = t
+		if !types2.Identical(baseType, t) {
+			plan.baseConvert = true
+		}
 	case *types2.Array:
 		if _, ok := types2.Unalias(baseType).(*types2.Named); ok {
 			plan.basePassType = types2.NewPointer(t)
@@ -458,25 +464,25 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 	return plan, true
 }
 
-func platformCgoInnerIndexedAddr(e syntax.Expr, addr *syntax.Operation, baseName, indexName string, basePtr bool, pos syntax.Pos) syntax.Expr {
+func platformCgoInnerIndexedAddr(e syntax.Expr, addr *syntax.Operation, pairName string, basePtr bool, pos syntax.Pos) syntax.Expr {
 	switch x := e.(type) {
 	case *syntax.ParenExpr:
-		return at(&syntax.ParenExpr{X: platformCgoInnerIndexedAddr(x.X, addr, baseName, indexName, basePtr, pos)}, x.Pos())
+		return at(&syntax.ParenExpr{X: platformCgoInnerIndexedAddr(x.X, addr, pairName, basePtr, pos)}, x.Pos())
 	case *syntax.CallExpr:
 		if len(x.ArgList) == 1 && !x.HasDots {
-			return at(&syntax.CallExpr{Fun: x.Fun, ArgList: []syntax.Expr{platformCgoInnerIndexedAddr(x.ArgList[0], addr, baseName, indexName, basePtr, pos)}, HasDots: x.HasDots}, x.Pos())
+			return at(&syntax.CallExpr{Fun: x.Fun, ArgList: []syntax.Expr{platformCgoInnerIndexedAddr(x.ArgList[0], addr, pairName, basePtr, pos)}, HasDots: x.HasDots}, x.Pos())
 		}
 	case *syntax.Operation:
 		if x == addr {
-			var base syntax.Expr = nameOf(pos, baseName)
+			var base syntax.Expr = at(&syntax.SelectorExpr{X: nameOf(pos, pairName), Sel: nameOf(pos, "base")}, pos)
 			if basePtr {
 				base = at(&syntax.ParenExpr{X: at(&syntax.Operation{Op: syntax.Mul, X: base}, pos)}, pos)
 			}
-			index := at(&syntax.IndexExpr{X: base, Index: nameOf(pos, indexName)}, pos)
+			index := at(&syntax.IndexExpr{X: base, Index: at(&syntax.SelectorExpr{X: nameOf(pos, pairName), Sel: nameOf(pos, "index")}, pos)}, pos)
 			return at(&syntax.Operation{Op: syntax.And, X: index}, pos)
 		}
 	}
-	return nameOf(pos, baseName)
+	return at(&syntax.SelectorExpr{X: nameOf(pos, pairName), Sel: nameOf(pos, "base")}, pos)
 }
 
 func platformCgoInnerAddr(e syntax.Expr, addr *syntax.Operation, name string, pos syntax.Pos) syntax.Expr {
@@ -525,8 +531,7 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 		plan      platformCgoAddrPlan
 		hasAddr   bool
 		valueName string
-		baseName  string
-		indexName string
+		pairName  string
 	}
 	plans := make([]pairArg, len(cinner.ArgList))
 	names := make([]string, len(actual))
@@ -547,10 +552,8 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 				plans[i].hasAddr = true
 			}
 			if ok && plan.index != nil {
-				plans[i].baseName = fmt.Sprintf("%s_b%d", site, i)
-				plans[i].indexName = fmt.Sprintf("%s_i%d", site, i)
-				addParam(plans[i].baseName, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos))
-				addParam(plans[i].indexName, fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos))
+				plans[i].pairName = fmt.Sprintf("%s_p%d", site, i)
+				addParam(plans[i].pairName, fmt.Sprintf("%s_pair[%s,%s]", site, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos)))
 				continue
 			}
 			typ := actual[i]
@@ -575,7 +578,7 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 		innerArgs = make([]syntax.Expr, len(cinner.ArgList))
 		for i := range innerArgs {
 			if plans[i].hasAddr && plans[i].plan.index != nil {
-				innerArgs[i] = platformCgoInnerIndexedAddr(cinner.ArgList[i], plans[i].plan.op, plans[i].baseName, plans[i].indexName, plans[i].plan.basePtr, pos)
+				innerArgs[i] = platformCgoInnerIndexedAddr(cinner.ArgList[i], plans[i].plan.op, plans[i].pairName, plans[i].plan.basePtr, pos)
 			} else if plans[i].hasAddr {
 				innerArgs[i] = platformCgoInnerAddr(cinner.ArgList[i], plans[i].plan.op, plans[i].valueName, pos)
 			} else {
@@ -615,7 +618,7 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 					}
 					base = at(&syntax.CallExpr{Fun: mustTypeExprAt(fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), pos), ArgList: []syntax.Expr{base}}, pos)
 				}
-				outerArgs = append(outerArgs, base, plan.index.Index)
+				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_capPair", site)), []syntax.Expr{base, plan.index.Index}))
 			} else if plans[i].hasAddr {
 				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{plans[i].plan.op}))
 			} else {
@@ -649,12 +652,12 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 		opStart    int
 		opEnd      int
 		valueName  string
-		baseName   string
-		indexName  string
+		pairName   string
 		outerBase  otext
 		outerIndex otext
 	}
 	args := make([]textArg, len(call.ArgList))
+	pairHelperAdded := false
 	var paramParts []otext
 	names := make([]string, len(actual))
 	addParam := func(name, typ string) {
@@ -688,10 +691,12 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 			args[i].opStart = start
 			args[i].opEnd = end
 			if plan.index != nil {
-				args[i].baseName = fmt.Sprintf("%s_b%d", site, i)
-				args[i].indexName = fmt.Sprintf("%s_i%d", site, i)
-				addParam(args[i].baseName, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos))
-				addParam(args[i].indexName, fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos))
+				args[i].pairName = fmt.Sprintf("%s_p%d", site, i)
+				addParam(args[i].pairName, fmt.Sprintf("%s_pair[%s,%s]", site, fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), fl.platformCgoTypeText(plan.indexType, fl.typeQualifier(), site, pos)))
+				if !pairHelperAdded {
+					pairHelperAdded = true
+					fl.addGeneratedDecls(pos, "type "+site+"_pair[B,I interface{}] struct { base B; index I }\nfunc "+site+"_capPair[B,I interface{}](base B, index I) "+site+"_pair[B,I] { return "+site+"_pair[B,I]{base: base, index: index} }\n")
+				}
 				baseStart := fl.exprStart(plan.index.X)
 				baseEnd := fl.off(plan.index.Pos())
 				baseText := fl.lazyText(span{start: baseStart, end: baseEnd}).trim()
@@ -745,9 +750,9 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 				suffix := fl.lazyText(span{start: args[i].opEnd, end: argSpans[i].end}).trim()
 				var indexed otext
 				if args[i].plan.basePtr {
-					indexed = gen("&(*" + args[i].baseName + ")[" + args[i].indexName + "]")
+					indexed = gen("&(*" + args[i].pairName + ".base)[" + args[i].pairName + ".index]")
 				} else {
-					indexed = gen("&" + args[i].baseName + "[" + args[i].indexName + "]")
+					indexed = gen("&" + args[i].pairName + ".base[" + args[i].pairName + ".index]")
 				}
 				parts = append(parts, cat(prefix, indexed, suffix))
 			} else if args[i].hasAddr {
@@ -771,7 +776,7 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 	} else {
 		for i, part := range argSpans {
 			if args[i].hasAddr && args[i].plan.index != nil {
-				outer = append(outer, args[i].outerBase, args[i].outerIndex)
+				outer = append(outer, cat(gen(site+"_capPair("), args[i].outerBase, gen(", "), args[i].outerIndex, gen(")")))
 			} else if args[i].hasAddr {
 				captureName := fmt.Sprintf("%s_cap%d", site, i)
 				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A interface{}](_a A) A { return _a }\n")
