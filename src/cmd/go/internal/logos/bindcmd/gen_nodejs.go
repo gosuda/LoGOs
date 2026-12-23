@@ -6,7 +6,6 @@ package bindcmd
 
 import (
 	"fmt"
-	"go/types"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -22,22 +21,20 @@ type nodejsArtifacts struct {
 }
 
 type nodeGen struct {
-	s              *nativeSchema
-	p              string
-	addonFile      string
-	codecIDs       map[string]int
-	typeNames      map[jsTypeKey]string
-	typeNamesAlloc *jsNameAllocator
-	cExtProtos     strings.Builder
-	cFastFns       strings.Builder
-	cPropDescs     strings.Builder
-	jsCodecs       strings.Builder
-	jsApi          strings.Builder
-	cjsExports     []string
-	esmReexport    []string
-	dtsTypes       strings.Builder
-	dtsApi         strings.Builder
-	usedNames      map[string]bool
+	s           *nativeSchema
+	p           string
+	addonFile   string
+	codecIDs    map[string]int
+	cExtProtos  strings.Builder
+	cFastFns    strings.Builder
+	cPropDescs  strings.Builder
+	jsCodecs    strings.Builder
+	jsApi       strings.Builder
+	cjsExports  []string
+	esmReexport []string
+	dtsTypes    strings.Builder
+	dtsApi      strings.Builder
+	usedNames   map[string]bool
 }
 
 var jsReservedWords = map[string]bool{
@@ -100,20 +97,27 @@ func tsTypeIdent(raw string) string {
 }
 
 func uniqueJSIdents(names []string, reserved map[string]bool) []string {
-	used := map[string]bool{}
-	for name := range reserved {
-		used[name] = true
-	}
-	out := make([]string, len(names))
+	candidates := make([]string, len(names))
 	for i, raw := range names {
-		base := camelIdent(raw)
-		id := base
+		id := camelIdent(raw)
 		if reserved != nil && reserved[id] {
-			base += "Fn"
-			id = base
+			id += "Fn"
 		}
-		for n := 2; used[id]; n++ {
-			id = fmt.Sprintf("%s%d", base, n)
+		candidates[i] = id
+	}
+	return uniqueAllocatedJSIdents(candidates, reserved)
+}
+
+func uniqueAllocatedJSIdents(candidates []string, reserved map[string]bool) []string {
+	used := make(map[string]bool)
+	for id := range reserved {
+		used[id] = true
+	}
+	out := make([]string, len(candidates))
+	for i, base := range candidates {
+		id := base
+		for suffix := 2; used[id]; suffix++ {
+			id = fmt.Sprintf("%s%d", base, suffix)
 		}
 		used[id] = true
 		out[i] = id
@@ -121,100 +125,23 @@ func uniqueJSIdents(names []string, reserved map[string]bool) []string {
 	return out
 }
 
-type jsNameAllocator struct {
-	used map[string]bool
-}
-
-func newJSNameAllocator(reserved map[string]bool) *jsNameAllocator {
-	a := &jsNameAllocator{used: map[string]bool{}}
-	for name := range reserved {
-		a.used[name] = true
-	}
-	return a
-}
-
-func (a *jsNameAllocator) alloc(base string) string {
-	id := base
-	for n := 2; a.used[id]; n++ {
-		id = fmt.Sprintf("%s%d", base, n)
-	}
-	a.used[id] = true
-	return id
-}
-
-type jsCallableNames struct {
-	sync  string
-	async string
-}
-
-func allocJSCallableNames(a *jsNameAllocator, op *bindFunc) jsCallableNames {
-	names := jsCallableNames{sync: a.alloc(camelIdent(op.Name))}
-	if op.Stream == nil {
-		names.async = a.alloc(names.sync + "Async")
-	}
-	return names
-}
-
-type jsTypeKey struct {
-	named *types.Named
-	name  string
-}
-
-func keyJSType(name string, named *types.Named) jsTypeKey {
-	if named != nil {
-		return jsTypeKey{named: named}
-	}
-	return jsTypeKey{name: name}
-}
-
-func (g *nodeGen) allocTypeName(name string, named *types.Named) string {
-	allocated := g.typeNamesAlloc.alloc(tsTypeIdent(name))
-	g.typeNames[keyJSType(name, named)] = allocated
-	return allocated
-}
-
-func (g *nodeGen) tsTypeName(name string, named *types.Named) string {
-	if allocated := g.typeNames[keyJSType(name, named)]; allocated != "" {
-		return allocated
-	}
-	return tsTypeIdent(name)
-}
-
-func (g *nodeGen) tsStructName(sd *structDef) string {
-	return g.tsTypeName(sd.Name, sd.Named)
-}
-
-func (g *nodeGen) tsUnionName(ud *unionDef) string {
-	return g.tsTypeName(ud.Name, ud.Named)
-}
-
-func (g *nodeGen) tsHandleName(hd *handleDef) string {
-	return g.tsTypeName(hd.Name, hd.Named)
-}
-
-var jsModuleReserved = map[string]bool{
-	"exports": true, "module": true, "path": true, "process": true, "require": true,
-}
-
 func generateNodeJSBindings(s *nativeSchema) *nodejsArtifacts {
 	addonFile := s.Library + ".node"
 	g := &nodeGen{
-		s:              s,
-		p:              s.CPrefix,
-		addonFile:      addonFile,
-		codecIDs:       map[string]int{},
-		typeNames:      map[jsTypeKey]string{},
-		typeNamesAlloc: newJSNameAllocator(nil),
-		usedNames:      map[string]bool{},
+		s:         s,
+		p:         s.CPrefix,
+		addonFile: addonFile,
+		codecIDs:  map[string]int{},
+		usedNames: map[string]bool{},
 	}
 	for _, sd := range s.Structs {
-		g.usedNames[g.allocTypeName(sd.Name, sd.Named)] = true
+		g.usedNames[tsTypeIdent(sd.Name)] = true
 	}
 	for _, ud := range s.Unions {
-		g.usedNames[g.allocTypeName(ud.Name, ud.Named)] = true
+		g.usedNames[tsTypeIdent(ud.Name)] = true
 	}
 	for _, hd := range s.Handles {
-		g.usedNames[g.allocTypeName(hd.Name, hd.Named)] = true
+		g.usedNames[tsTypeIdent(hd.Name)] = true
 	}
 
 	for _, rtName := range []string{"LogosError", "GoError", "PanicError", "InvalidHandleError", "WireError", "CancelToken", "Stream"} {
@@ -268,11 +195,11 @@ func (g *nodeGen) tsType(t *bindType, isInput bool) string {
 	case kindNonNilPtr:
 		return g.tsType(t.Elem, isInput)
 	case kindStruct:
-		return g.tsStructName(t.Struct)
+		return tsTypeIdent(t.Struct.Name)
 	case kindUnion:
-		return g.tsUnionName(t.Union)
+		return tsTypeIdent(t.Union.Name)
 	case kindHandle:
-		hName := g.tsHandleName(t.Handle)
+		hName := tsTypeIdent(t.Handle.Name)
 		if t.Nullable {
 			if isInput {
 				return hName + " | null | undefined"
@@ -342,7 +269,7 @@ func (g *nodeGen) tsReturnType(op *bindFunc) string {
 }
 
 func (g *nodeGen) emitTSTypeStruct(sd *structDef) {
-	stName := g.tsStructName(sd)
+	stName := tsTypeIdent(sd.Name)
 	rawF := make([]string, len(sd.Fields))
 	for i, f := range sd.Fields {
 		rawF[i] = f.Name
@@ -360,7 +287,7 @@ func (g *nodeGen) emitTSTypeStruct(sd *structDef) {
 }
 
 func (g *nodeGen) emitTSTypeUnion(ud *unionDef) {
-	uName := g.tsUnionName(ud)
+	uName := tsTypeIdent(ud.Name)
 	fmt.Fprintf(&g.dtsTypes, "export type %s =\n", uName)
 	for i, v := range ud.Variants {
 		semi := ""
@@ -417,7 +344,7 @@ func (g *nodeGen) jsCodecBodies(t *bindType) (string, string) {
 	case kindBytes:
 		return "  w.bytes(v);", "  return r.bytes();"
 	case kindHandle:
-		hName := g.tsHandleName(t.Handle)
+		hName := tsTypeIdent(t.Handle.Name)
 		if t.Nullable {
 			return "  w.u64(v == null ? 0n : v.rawId);",
 				fmt.Sprintf("  const id = r.u64();\n  return id === 0n ? null : %s._fromRaw(id);", hName)
@@ -474,7 +401,7 @@ func (g *nodeGen) jsCodecBodies(t *bindType) (string, string) {
 		dec.WriteString("  };")
 		return strings.TrimSuffix(enc.String(), "\n"), dec.String()
 	case kindUnion:
-		uName := g.tsUnionName(t.Union)
+		uName := tsTypeIdent(t.Union.Name)
 		var enc, dec strings.Builder
 		enc.WriteString("  if (v == null || typeof v !== 'object') throw new WireError('invalid union value');\n  switch (v.tag) {\n")
 		dec.WriteString("  const tag = r.u32();\n  switch (tag) {\n")
@@ -601,7 +528,7 @@ func (g *nodeGen) emitCFastCallback(op *bindFunc) {
 }
 
 func (g *nodeGen) emitHandle(hd *handleDef) {
-	hName := g.tsHandleName(hd)
+	hName := tsTypeIdent(hd.Name)
 	g.cjsExports = append(g.cjsExports, hName)
 	g.esmReexport = append(g.esmReexport, hName)
 
@@ -613,11 +540,11 @@ func (g *nodeGen) emitHandle(hd *handleDef) {
 		"close":       true,
 		"_fromRaw":    true,
 	}
-	methodNames := newJSNameAllocator(reserved)
-	callNames := make([]jsCallableNames, len(hd.Methods))
+	rawM := make([]string, len(hd.Methods))
 	for i, m := range hd.Methods {
-		callNames[i] = allocJSCallableNames(methodNames, m)
+		rawM[i] = m.Name
 	}
+	mNames := uniqueJSIdents(rawM, reserved)
 
 	fmt.Fprintf(&g.jsApi, `class %s {
   constructor(rawId, _internalTag) {
@@ -663,8 +590,15 @@ func (g *nodeGen) emitHandle(hd *handleDef) {
   [Symbol.dispose](): void;
 `, hName)
 
+	asyncCandidates := make([]string, len(mNames))
+	methodScope := make(map[string]bool, len(mNames))
+	for i, name := range mNames {
+		methodScope[name] = true
+		asyncCandidates[i] = name + "Async"
+	}
+	asyncNames := uniqueAllocatedJSIdents(asyncCandidates, methodScope)
 	for i, m := range hd.Methods {
-		g.emitJSCallable(&g.jsApi, &g.dtsApi, m, callNames[i], true)
+		g.emitJSCallable(&g.jsApi, &g.dtsApi, m, mNames[i], asyncNames[i], true)
 	}
 
 	g.jsApi.WriteString("}\n\n")
@@ -672,34 +606,39 @@ func (g *nodeGen) emitHandle(hd *handleDef) {
 }
 
 func (g *nodeGen) emitTopLevelFuncs() {
-	funcNames := newJSNameAllocator(jsModuleReserved)
-	for _, fn := range g.s.Funcs {
-		names := allocJSCallableNames(funcNames, fn)
-		g.cjsExports = append(g.cjsExports, names.sync)
-		g.esmReexport = append(g.esmReexport, names.sync)
-		if names.async != "" {
-			g.cjsExports = append(g.cjsExports, names.async)
-			g.esmReexport = append(g.esmReexport, names.async)
+	rawF := make([]string, len(g.s.Funcs))
+	for i, fn := range g.s.Funcs {
+		rawF[i] = fn.Name
+	}
+	fNames := uniqueJSIdents(rawF, nil)
+	asyncCandidates := make([]string, len(fNames))
+	functionScope := make(map[string]bool, len(fNames))
+	for i, name := range fNames {
+		functionScope[name] = true
+		asyncCandidates[i] = name + "Async"
+	}
+	asyncNames := uniqueAllocatedJSIdents(asyncCandidates, functionScope)
+	for i, fn := range g.s.Funcs {
+		g.cjsExports = append(g.cjsExports, fNames[i])
+		g.esmReexport = append(g.esmReexport, fNames[i])
+		if fn.Stream == nil {
+			g.cjsExports = append(g.cjsExports, asyncNames[i])
+			g.esmReexport = append(g.esmReexport, asyncNames[i])
 		}
-		g.emitJSCallable(&g.jsApi, &g.dtsApi, fn, names, false)
+		g.emitJSCallable(&g.jsApi, &g.dtsApi, fn, fNames[i], asyncNames[i], false)
 	}
 }
 
-func (g *nodeGen) emitJSCallable(jsDst, dtsDst *strings.Builder, op *bindFunc, names jsCallableNames, isMethod bool) {
+func (g *nodeGen) emitJSCallable(jsDst, dtsDst *strings.Builder, op *bindFunc, fnName, asyncName string, isMethod bool) {
 	rawP := make([]string, len(op.Params))
 	for i, p := range op.Params {
 		rawP[i] = p.Name
 	}
-	reserved := map[string]bool{
-		"options": true, "w": true, "r": true, "tok": true,
-		"hid": true, "outBuf": true, "res": true,
-		"InvalidHandleError": true,
-	}
+	paramReserved := map[string]bool{"options": true, "w": true, "r": true, "tok": true, "outBuf": true, "hid": true, "res": true}
 	for i := range op.Results {
-		reserved[fmt.Sprintf("res%d", i)] = true
+		paramReserved[fmt.Sprintf("res%d", i)] = true
 	}
-	pNames := uniqueJSIdents(rawP, reserved)
-	fnName := names.sync
+	pNames := uniqueJSIdents(rawP, paramReserved)
 
 	var jsParams []string
 	var tsParams []string
@@ -724,7 +663,7 @@ func (g *nodeGen) emitJSCallable(jsDst, dtsDst *strings.Builder, op *bindFunc, n
 	retTS := g.tsReturnType(op)
 	fmt.Fprintf(dtsDst, "%s%s(%s): %s;\n", dtsPrefix, fnName, strings.Join(tsParams, ", "), retTS)
 	if op.Stream == nil {
-		fmt.Fprintf(dtsDst, "%s%s(%s): Promise<%s>;\n", dtsPrefix, names.async, strings.Join(tsParams, ", "), retTS)
+		fmt.Fprintf(dtsDst, "%s%s(%s): Promise<%s>;\n", dtsPrefix, asyncName, strings.Join(tsParams, ", "), retTS)
 	}
 
 	// Ensure wire codecs exist for every parameter & result (also used by *Async on fast-path functions!).
@@ -760,7 +699,7 @@ func (g *nodeGen) emitJSCallable(jsDst, dtsDst *strings.Builder, op *bindFunc, n
 		callExpr := fmt.Sprintf("_wrapSync(() => _addon.fast_%d(%s))", op.OpID, strings.Join(fastArgs, ", "))
 		if len(op.Results) == 1 && op.Results[0].Kind == kindHandle {
 			rt := op.Results[0]
-			hName := g.tsHandleName(rt.Handle)
+			hName := tsTypeIdent(rt.Handle.Name)
 			fmt.Fprintf(jsDst, "%s  const hid = %s;\n", ind, callExpr)
 			if rt.Nullable {
 				fmt.Fprintf(jsDst, "%s  return hid === 0n ? null : %s._fromRaw(hid);\n", ind, hName)
@@ -797,7 +736,7 @@ func (g *nodeGen) emitJSCallable(jsDst, dtsDst *strings.Builder, op *bindFunc, n
 		if isMethod {
 			asyncPrefix = "async "
 		}
-		fmt.Fprintf(jsDst, "\n%s%s%s(%s) {\n", ind, asyncPrefix, names.async, strings.Join(jsParams, ", "))
+		fmt.Fprintf(jsDst, "\n%s%s%s(%s) {\n", ind, asyncPrefix, asyncName, strings.Join(jsParams, ", "))
 		g.emitJSWireEncode(jsDst, op, pNames, ind+"  ")
 		optArg := "undefined"
 		if op.WithContext {
@@ -847,6 +786,7 @@ func (g *nodeGen) renderPackageJSON() string {
   "name": %q,
   "version": "0.1.0",
   "description": %q,
+  "_logosBindGenerated": true,
   "main": "./index.js",
   "module": "./index.mjs",
   "types": "./index.d.ts",
@@ -859,10 +799,6 @@ func (g *nodeGen) renderPackageJSON() string {
   },
   "engines": {
     "node": ">=18.0.0"
-  },
-  "logosBind": {
-    "generatedBy": "logos bind",
-    "target": "nodejs"
   }
 }
 `, pkgName, "LoGOs Node.js N-API bindings for "+g.s.ImportPath)
@@ -1014,7 +950,12 @@ class CancelToken {
 function _resolveSyncToken(options) {
   if (!options) return 0n;
   if (options.signal) {
-    throw new TypeError("AbortSignal cannot cancel a synchronous call; use the async binding instead");
+    if (!options.signal.aborted) {
+      throw new TypeError("AbortSignal cannot cancel a synchronous call; use the async binding");
+    }
+    const tok = new CancelToken();
+    tok.cancel();
+    return tok.rawId;
   }
   return options.token ? options.token.rawId : 0n;
 }
