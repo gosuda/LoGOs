@@ -2,11 +2,11 @@
 go help
 ! stdout '^\tbind\s'
 logos help
-stdout '^\tbind\s+generate native mobile bindings for a package'
+stdout '^\tbind\s+generate native foreign-language bindings for a package'
 go help bind
-stdout 'Bind generates idiomatic Swift \(iOS\) or Kotlin \(Android\) bindings'
+stdout 'Bind generates idiomatic Swift \(iOS\), Kotlin \(Android\), or C11 bindings'
 logos help bind
-stdout 'Bind generates idiomatic Swift \(iOS\) or Kotlin \(Android\) bindings'
+stdout 'Bind generates idiomatic Swift \(iOS\), Kotlin \(Android\), or C11 bindings'
 
 # CLI validation works before invoking any target cross-compiler.
 cd mod
