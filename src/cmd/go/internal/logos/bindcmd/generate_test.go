@@ -37,6 +37,24 @@ import (
 
 type Ready struct{}
 
+type MaybeNode Node?
+
+type Node struct {
+	Children []MaybeNode
+}
+
+func LoadGraph(cyclic bool) MaybeNode {
+	root := Node{}
+	if cyclic {
+		root.Children = make([]MaybeNode, 1)
+		root.Children[0] = root
+	} else {
+		child := Node{}
+		root.Children = append(root.Children, child)
+	}
+	return root
+}
+
 type Pair struct {
 	Label  string
 	Values []int32
@@ -251,6 +269,7 @@ const (
 	opEchoScalars    = %d
 	opFallibleStream = %d
 	opFlipOutcome    = %d
+	opLoadGraph      = %d
 	opMaybeVault     = %d
 	opNumbers        = %d
 	opOpenVault      = %d
@@ -488,7 +507,18 @@ func TestCABIWireProtocol(t *testing.T) {
 		t.Fatal("stream stop deadlocked while pull was in flight")
 	}
 
-	// 9. Panic recovery without fmt/reflect.
+	// 9. Cyclic recursive option results fail as bridge errors; acyclic results still encode.
+	graphW := &_logosWriter{}
+	graphW.put(0, 1)
+	mustOK(t, invokeOverCABI(opLoadGraph, 0, graphW.b))
+
+	cyclicW := &_logosWriter{}
+	cyclicW.put(1, 1)
+	if errMsg := mustErr(t, invokeOverCABI(opLoadGraph, 0, cyclicW.b)); !strings.Contains(errMsg, "wire nesting exceeds limit") {
+		t.Fatalf("cyclic LoadGraph error = %%q, want wire nesting limit", errMsg)
+	}
+
+	// 10. Panic recovery without fmt/reflect.
 	panW := &_logosWriter{}
 	panW.count(4)
 	panW.b = append(panW.b, "ouch"...)
@@ -561,6 +591,7 @@ func TestAliasedHandlesShareEntry(t *testing.T) {
 		opIDs["EchoScalars"],
 		opIDs["FallibleStream"],
 		opIDs["FlipOutcome"],
+		opIDs["LoadGraph"],
 		opIDs["MaybeVault"],
 		opIDs["Numbers"],
 		opIDs["OpenVault"],

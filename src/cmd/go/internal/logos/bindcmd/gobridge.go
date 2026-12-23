@@ -166,6 +166,12 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		dec = fmt.Sprintf("return _logosGetHandle[%s](int64(r.get(8)), %q)", elemGo, tr.Handle.Name)
 	}
 
+	switch tr.Kind {
+	case KindSlice, KindMap, KindOption, KindStruct, KindUnion:
+		enc = "defer w.enter()()\n" + enc
+		dec = "defer r.enter()()\n" + dec
+	}
+
 	fmt.Fprintf(&e.codecs, "\nfunc _logosEnc%d(w *_logosWriter, v %s) {\n\t%s\n}\n\nfunc _logosDec%d(r *_logosReader) %s {\n\t%s\n}\n",
 		tr.ID, goType, enc, tr.ID, goType, dec)
 }
@@ -232,7 +238,18 @@ func (e *goEmitter) emitOpCase(op *Op) {
 }
 
 const goBridgeBaseRuntime = `
-type _logosWriter struct{ b []byte }
+type _logosWriter struct {
+	b     []byte
+	depth int
+}
+
+func (w *_logosWriter) enter() func() {
+	w.depth++
+	if w.depth > 512 {
+		panic("wire nesting exceeds limit")
+	}
+	return func() { w.depth-- }
+}
 
 func (w *_logosWriter) put(v uint64, size int) {
 	var buf [8]byte
@@ -247,7 +264,18 @@ func (w *_logosWriter) count(n int) {
 	w.put(uint64(n), 4)
 }
 
-type _logosReader struct{ b []byte }
+type _logosReader struct {
+	b     []byte
+	depth int
+}
+
+func (r *_logosReader) enter() func() {
+	r.depth++
+	if r.depth > 512 {
+		panic("wire nesting exceeds limit")
+	}
+	return func() { r.depth-- }
+}
 
 func (r *_logosReader) take(n int) []byte {
 	if n < 0 || n > len(r.b) {
