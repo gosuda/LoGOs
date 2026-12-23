@@ -1070,6 +1070,21 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 		prints = append(prints, printTest)
 	}
 
+	var coverMetaID func() (cache.ActionID, bool)
+	if writeCoverMetaAct != nil {
+		coverMetaID = sync.OnceValues(func() (cache.ActionID, bool) {
+			h := cache.NewHash("covermeta")
+			for _, dep := range writeCoverMetaAct.Deps {
+				id := dep.BuildActionID()
+				if id == "" {
+					return cache.ActionID{}, false
+				}
+				fmt.Fprintf(h, "dep %s\n", id)
+			}
+			return h.Sum(), true
+		})
+	}
+
 	// Order runs for coordinating start JSON prints via two mechanisms:
 	// 1. Channel locking forces runTest actions to start in-order.
 	// 2. Barrier tasks force runTest actions to be scheduled in-order.
@@ -1100,6 +1115,7 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 			a.Deps = []*work.Action{barrier}
 			prevBarrier = barrier
 
+			r.c.coverMetaID = coverMetaID
 			r.prev = ch
 			ch = make(chan struct{})
 			r.next = ch
@@ -1319,8 +1335,13 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			Deps:       []*work.Action{buildAction},
 			Package:    p,
 			IgnoreFail: true, // run (prepare output) even if build failed
-			TryCache: func(_ *work.Builder, a, link *work.Action) bool {
-				return rta.c.tryLinkResult(ctx, cache.Default(), a, link.BuildActionID())
+			TryCache: func(b *work.Builder, a, link *work.Action) bool {
+				id := link.BuildActionID()
+				if writeCoverMetaAct != nil && !b.DepsReady(writeCoverMetaAct) {
+					rta.c.deferredLinkID = id
+					return false
+				}
+				return rta.c.tryLinkResult(ctx, cache.Default(), a, id)
 			},
 		}
 		if writeCoverMetaAct != nil {
@@ -1330,9 +1351,6 @@ func builderTest(ld *modload.Loader, b *work.Builder, ctx context.Context, pkgOp
 			// so add a dependence edge from writeCoverMetaAct to the
 			// run action.
 			runAction.Deps = append(runAction.Deps, writeCoverMetaAct)
-			// The link-time cache lookup also reads all coverage build IDs.
-			main := buildAction.Deps[0]
-			main.Deps = append(main.Deps, &work.Action{Mode: "nop", Deps: []*work.Action{writeCoverMetaAct}})
 			if !p.IsTestOnly() {
 				// Package p is not test only, meaning that the build
 				// action for p may generate a static meta-data file.
@@ -1420,12 +1438,12 @@ type runTestActor struct {
 type runCache struct {
 	disableCache bool // cache should be disabled for this run
 
-	buf     *bytes.Buffer
-	id1     cache.ActionID
-	id2     cache.ActionID
-	covMeta cache.ActionID // Hash of writeCoverMetaAct dependencies, for invalidating coverage profiles
-
-	covMetaIncomplete bool
+	deferredLinkID string
+	coverMetaID    func() (cache.ActionID, bool)
+	buf            *bytes.Buffer
+	id1            cache.ActionID
+	id2            cache.ActionID
+	covMeta        cache.ActionID // Hash of writeCoverMetaAct dependencies, for invalidating coverage profiles
 }
 
 func coverProfTempFile(a *work.Action) string {
@@ -1574,6 +1592,9 @@ func (r *runTestActor) Act(b *work.Builder, ctx context.Context, a *work.Action)
 		return nil
 	}
 
+	if r.c.deferredLinkID != "" {
+		r.c.tryLinkResult(ctx, cache.Default(), a, r.c.deferredLinkID)
+	}
 	if r.c.buf == nil {
 		// We did not find a cached result using the link step action ID,
 		// so we ran the link step. Try again now with the link output
@@ -1811,34 +1832,12 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 		return false
 	}
 
-	// If we are collecting coverage for out-of-band packages (-coverpkg),
-	// find the writeCoverMetaAct among the run action's dependencies and hash
-	// its deps to ensure the cache invalidates when covered packages change.
-	// Note: the run action's original deps may be wrapped inside a "test barrier"
-	// action, so we search both a.Deps and any barrier's deps.
-	if len(testCoverPkgs) != 0 {
-		c.covMetaIncomplete = true
-		searchDeps := a.Deps
-		for _, dep := range a.Deps {
-			if dep.Mode == "test barrier" {
-				searchDeps = dep.Deps
-				break
-			}
-		}
-		for _, dep := range searchDeps {
-			if dep.Mode == "write coverage meta-data file" {
-				c.covMetaIncomplete = false
-				h := cache.NewHash("covermeta")
-				for _, metaDep := range dep.Deps {
-					if aid := metaDep.BuildActionID(); aid != "" {
-						fmt.Fprintf(h, "dep %s\n", aid)
-					} else {
-						c.covMetaIncomplete = true
-					}
-				}
-				c.covMeta = h.Sum()
-				break
-			}
+	if c.coverMetaID != nil {
+		var ok bool
+		c.covMeta, ok = c.coverMetaID()
+		if !ok {
+			c.disableCache = true
+			return false
 		}
 	}
 
@@ -1910,6 +1909,9 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 
 	h := cache.NewHash("testResult")
 	fmt.Fprintf(h, "test binary %s args %q execcmd %q", id, cacheArgs, work.ExecCmd)
+	if c.covMeta != (cache.ActionID{}) {
+		fmt.Fprintf(h, " covermeta %x", c.covMeta)
+	}
 	testID := h.Sum()
 	*dst = testID
 	if cache.DebugTest {
@@ -1920,9 +1922,6 @@ func (c *runCache) tryCacheWithID(ctx context.Context, store cache.Cache, a *wor
 }
 
 func (c *runCache) tryCacheResult(ctx context.Context, store cache.Cache, a *work.Action, testID cache.ActionID) bool {
-	if c.covMetaIncomplete {
-		return false
-	}
 	// Load list of referenced environment variables and files
 	// from last run of testID, and compute hash of that content.
 	data, _, err := cache.GetBytes(store, testID)

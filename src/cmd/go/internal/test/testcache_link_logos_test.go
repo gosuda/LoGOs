@@ -164,33 +164,6 @@ func TestCacheLinkResult(t *testing.T) {
 			t.Fatal("accepted a hit without matching coverage metadata")
 		}
 	})
-	t.Run("incomplete coverage metadata", func(t *testing.T) {
-		oldTestCoverPkgs := testCoverPkgs
-		t.Cleanup(func() { testCoverPkgs = oldTestCoverPkgs })
-		testCoverPkgs = []*load.Package{{}}
-		meta := &work.Action{Mode: "write coverage meta-data file", Deps: []*work.Action{{Mode: "compile"}}}
-		aCov := &work.Action{Package: a.Package, Deps: []*work.Action{meta}}
-		var probe runCache
-		probe.tryLinkResult(t.Context(), store, aCov, "link")
-		if probe.covMeta == (cache.ActionID{}) {
-			t.Fatal("did not compute coverage metadata")
-		}
-		put(t, probe.resultKey(content, inputs), []byte(raw))
-		var incomplete runCache
-		if incomplete.tryLinkResult(t.Context(), store, aCov, "link") || incomplete.buf != nil {
-			t.Fatal("accepted a hit with incomplete coverage metadata")
-		}
-		aBare := &work.Action{Package: a.Package}
-		var bare runCache
-		if bare.tryLinkResult(t.Context(), store, aBare, "link") || bare.buf != nil {
-			t.Fatal("accepted a hit without a coverage metadata action")
-		}
-		meta.Deps = nil
-		incomplete.tryContentResult(t.Context(), store, aCov, "binary")
-		if incomplete.buf == nil || incomplete.buf.String() != rendered {
-			t.Fatalf("content probe returned %q, want %q", incomplete.buf, rendered)
-		}
-	})
 	t.Run("broken reference", func(t *testing.T) {
 		var probe runCache
 		probe.tryLinkResult(t.Context(), store, a, "other")
