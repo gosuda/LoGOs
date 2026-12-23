@@ -57,6 +57,9 @@ mv new $WORK/nested
 [symlink] symlink $WORK/link -> $WORK/export/deep
 [symlink] logos eject -o $WORK/link/../out
 [symlink] grep '=> (\./)?\.\./\.\./gopath/src/dep$' $WORK/export/out/go.mod
+[symlink] cp go.mod $WORK/out2
+[symlink] logos eject -o $WORK/link/../out2
+[symlink] grep '=> (\./)?\.\./\.\./gopath/src/dep$' $WORK/export/out2/go.mod
 [symlink] cd $WORK/export/out
 [symlink] exec env -u GOROOT $UPROOT1272/bin/go build ./...
 [symlink] cd $WORK/gopath/src/m
