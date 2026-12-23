@@ -133,6 +133,13 @@ func beginPublication(out, requestedOut string, original os.FileInfo, private st
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
+	resolvedLogical, err := physicalPath(logical)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", requestedOut, err)
+	}
+	if resolvedLogical != physical {
+		logical = physical
+	}
 	p := &ejectPublication{out: filepath.Clean(requestedOut), requestedOut: requestedOut, logical: logical, physical: physical, original: original, private: private}
 	p.recheck()
 	place := ejectPlacementFor(out, original)
