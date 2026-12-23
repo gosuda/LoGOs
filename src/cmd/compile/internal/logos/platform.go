@@ -219,7 +219,7 @@ func (fl *fileLower) wrapPlatformCall(j platformJob, tuple *types2.Tuple, check 
 			arg = fl.platformCgoPairText(call, j.span, result, errorType, params, site)
 		}
 		fl.platformFills = append(fl.platformFills, func() {
-			out.ArgList[0] = platformCgoPair(out.ArgList[0], result, errorType, params, site)
+			out.ArgList[0] = fl.platformCgoPair(out.ArgList[0], result, errorType, params, site)
 		})
 	}
 	if arg.s == "" {
@@ -246,6 +246,18 @@ func (fl *fileLower) platformCgoParamTexts(e syntax.Expr) ([]string, bool) {
 		return nil, false
 	}
 	params := sig.Params()
+	if len(call.ArgList) == 1 {
+		if tup, ok := fl.pkg.info.TypeOf(call.ArgList[0]).(*types2.Tuple); ok {
+			if sig.Variadic() || tup.Len() != params.Len() {
+				return nil, false
+			}
+			texts := make([]string, tup.Len())
+			for i := range texts {
+				texts[i] = fl.sourceTypeString(params.At(i).Type(), fl.typeQualifier())
+			}
+			return texts, true
+		}
+	}
 	texts := make([]string, len(call.ArgList))
 	last := params.Len() - 1
 	for i := range call.ArgList {
@@ -267,57 +279,174 @@ func (fl *fileLower) platformCgoParamTexts(e syntax.Expr) ([]string, bool) {
 	return texts, true
 }
 
-func platformCgoPair(call syntax.Expr, result, errorType string, params []string, site string) syntax.Expr {
+func (fl *fileLower) platformCgoIsConversion(fun syntax.Expr) bool {
+	if fl.isTypeExpr(fun) {
+		return true
+	}
+	switch x := syntax.Unparen(fun).(type) {
+	case *syntax.SelectorExpr:
+		_, ok := fl.pkg.info.Uses[x.Sel].(*types2.TypeName)
+		return ok
+	case *syntax.Name:
+		_, ok := fl.pkg.info.Uses[x].(*types2.TypeName)
+		return ok
+	}
+	return false
+}
+
+func (fl *fileLower) platformCgoAddrArg(e syntax.Expr) (*syntax.Operation, types2.Type, bool) {
+	x := syntax.Unparen(e)
+	for {
+		call, ok := x.(*syntax.CallExpr)
+		if !ok || len(call.ArgList) != 1 || call.HasDots || !fl.platformCgoIsConversion(call.Fun) {
+			break
+		}
+		x = syntax.Unparen(call.ArgList[0])
+	}
+	op, ok := x.(*syntax.Operation)
+	if !ok || op.Op != syntax.And || op.Y != nil {
+		return nil, nil, false
+	}
+	ptr := fl.pkg.info.TypeOf(op)
+	if ptr == nil {
+		return nil, nil, false
+	}
+	return op, ptr, true
+}
+
+func platformCgoInnerAddr(e syntax.Expr, addr *syntax.Operation, name string, pos syntax.Pos) syntax.Expr {
+	switch x := e.(type) {
+	case *syntax.ParenExpr:
+		return at(&syntax.ParenExpr{X: platformCgoInnerAddr(x.X, addr, name, pos)}, x.Pos())
+	case *syntax.CallExpr:
+		if len(x.ArgList) == 1 && !x.HasDots {
+			return at(&syntax.CallExpr{Fun: x.Fun, ArgList: []syntax.Expr{platformCgoInnerAddr(x.ArgList[0], addr, name, pos)}, HasDots: x.HasDots}, x.Pos())
+		}
+	case *syntax.Operation:
+		if x == addr {
+			return at(&syntax.Operation{Op: syntax.And, X: at(&syntax.Operation{Op: syntax.Mul, X: nameOf(pos, name)}, pos)}, pos)
+		}
+	}
+	return nameOf(pos, name)
+}
+
+func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string, params []string, site string) syntax.Expr {
 	cinner, ok := syntax.Unparen(call).(*syntax.CallExpr)
 	if !ok {
 		return call
 	}
 	pos := call.Pos()
-	args := make([]syntax.Expr, len(cinner.ArgList))
+	actual := slices.Clone(params)
+	argAddr := make([]*syntax.Operation, len(cinner.ArgList))
+	tupleFed := len(cinner.ArgList) == 1 && len(actual) > 1
+	if !tupleFed && len(actual) != len(cinner.ArgList) {
+		return call
+	}
+	if !tupleFed {
+		for i := range cinner.ArgList {
+			if op, ptrType, ok := fl.platformCgoAddrArg(cinner.ArgList[i]); ok {
+				actual[i] = fl.sourceTypeString(ptrType, fl.typeQualifier())
+				argAddr[i] = op
+			}
+		}
+	}
+	args := make([]syntax.Expr, len(actual))
+	names := make([]string, len(actual))
 	sig := at(&syntax.FuncType{}, pos)
 	for i := range args {
-		name := fmt.Sprintf("%s_a%d", site, i)
-		args[i] = nameOf(pos, name)
-		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, name), Type: mustTypeExprAt(params[i], pos)}, pos))
+		names[i] = fmt.Sprintf("%s_a%d", site, i)
+		args[i] = nameOf(pos, names[i])
+		sig.ParamList = append(sig.ParamList, at(&syntax.Field{Name: nameOf(pos, names[i]), Type: mustTypeExprAt(actual[i], pos)}, pos))
 	}
 	sig.ResultList = []*syntax.Field{
 		at(&syntax.Field{Type: mustTypeExprAt(result, pos)}, pos),
 		at(&syntax.Field{Type: nameOf(pos, errorType)}, pos),
 	}
-	inner := at(&syntax.CallExpr{Fun: cinner.Fun, ArgList: args, HasDots: cinner.HasDots}, pos)
+	innerArgs := make([]syntax.Expr, len(actual))
+	for i := range innerArgs {
+		if !tupleFed && i < len(argAddr) && argAddr[i] != nil {
+			innerArgs[i] = platformCgoInnerAddr(cinner.ArgList[i], argAddr[i], names[i], pos)
+		} else {
+			innerArgs[i] = args[i]
+		}
+	}
+	inner := at(&syntax.CallExpr{Fun: cinner.Fun, ArgList: innerArgs, HasDots: cinner.HasDots}, pos)
 	values := []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}
 	body := blockOf(pos, []syntax.Stmt{
 		defineOf(pos, []syntax.Expr{nameOf(pos, "v0"), nameOf(pos, "v1")}, []syntax.Expr{inner}),
 		returnOf(pos, values),
 	})
 	lit := at(&syntax.FuncLit{Type: sig, Body: body}, pos)
-	return callOf(pos, lit, cinner.ArgList)
+	outerArgs := cinner.ArgList
+	if !tupleFed {
+		outerArgs = make([]syntax.Expr, len(cinner.ArgList))
+		for i := range outerArgs {
+			if i < len(argAddr) && argAddr[i] != nil {
+				outerArgs[i] = argAddr[i]
+			} else {
+				outerArgs[i] = cinner.ArgList[i]
+			}
+		}
+	}
+	return callOf(pos, lit, outerArgs)
 }
 
 func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, result, errorType string, params []string, site string) otext {
 	h := tryHoist{fl: fl}
 	innerArea := h.peel(whole)
 	lparen, rparen := h.lastOpen(innerArea, token.LPAREN, token.RPAREN)
-	argSpans := h.argSpans(call, fl.tokenSpan(lparen+1, rparen))
-	if len(argSpans) != len(call.ArgList) || len(params) != len(call.ArgList) {
+	var argSpans []span
+	if len(call.ArgList) > 0 {
+		argSpans = h.argSpans(call, fl.tokenSpan(lparen+1, rparen))
+	}
+	if len(argSpans) != len(call.ArgList) {
 		base.Fatalf("logos: cannot span arguments of the C call at %s", call.Pos().String())
+	}
+	actual := slices.Clone(params)
+	tupleFed := len(call.ArgList) == 1 && len(actual) > 1
+	if !tupleFed && len(actual) != len(call.ArgList) {
+		base.Fatalf("logos: cannot spell parameters of the C call at %s", call.Pos().String())
+	}
+	argAddr := make([]bool, len(call.ArgList))
+	opStart := make([]int, len(call.ArgList))
+	opEnd := make([]int, len(call.ArgList))
+	if !tupleFed {
+		for i := range call.ArgList {
+			op, ptrType, ok := fl.platformCgoAddrArg(call.ArgList[i])
+			if !ok {
+				continue
+			}
+			start := fl.off(op.Pos())
+			end := fl.unaryOperandEnd(start)
+			if start < argSpans[i].start || end > argSpans[i].end {
+				continue
+			}
+			actual[i] = fl.sourceTypeString(ptrType, fl.typeQualifier())
+			argAddr[i], opStart[i], opEnd[i] = true, start, end
+		}
 	}
 	callee := fl.lazyText(fl.tokenSpan(innerArea.start, lparen)).trim()
 	parts := []otext{gen("func(")}
-	names := make([]string, len(call.ArgList))
-	for i := range call.ArgList {
+	names := make([]string, len(actual))
+	for i := range names {
 		names[i] = fmt.Sprintf("%s_a%d", site, i)
 		if i > 0 {
 			parts = append(parts, gen(", "))
 		}
-		parts = append(parts, gen(names[i]+" "+params[i]))
+		parts = append(parts, gen(names[i]+" "+actual[i]))
 	}
 	parts = append(parts, gen(") ("+result+", "+errorType+") { v0, v1 := "), callee, gen("("))
 	for i := range names {
 		if i > 0 {
 			parts = append(parts, gen(", "))
 		}
-		parts = append(parts, gen(names[i]))
+		if !tupleFed && i < len(argAddr) && argAddr[i] {
+			prefix := fl.lazyText(span{start: argSpans[i].start, end: opStart[i]}).trim()
+			suffix := fl.lazyText(span{start: opEnd[i], end: argSpans[i].end}).trim()
+			parts = append(parts, cat(prefix, gen("&(*"+names[i]+")"), suffix))
+		} else {
+			parts = append(parts, gen(names[i]))
+		}
 	}
 	if call.HasDots && len(names) != 0 {
 		parts = append(parts, gen("..."))
@@ -327,7 +456,11 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 		if i > 0 {
 			parts = append(parts, gen(", "))
 		}
-		parts = append(parts, fl.lazyText(part).trim())
+		if !tupleFed && i < len(argAddr) && argAddr[i] {
+			parts = append(parts, fl.lazyText(span{start: opStart[i], end: opEnd[i]}).trim())
+		} else {
+			parts = append(parts, fl.lazyText(part).trim())
+		}
 	}
 	parts = append(parts, gen(")"))
 	return cat(parts...)

@@ -22,6 +22,8 @@ stdout '^slice: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:
 stdout '^callback: runtime: function marked with #cgo nocallback called back into Go$'
 stdout '^pair: 42 true$'
 stdout '^paired: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
+stdout '^tuple: 42 true$'
+stdout '^field: 42 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -121,6 +123,10 @@ func main() {
 	value, ok := Pair()
 	fmt.Println("pair:", value, ok)
 	fmt.Println("paired:", caught(PairNil))
+	tuple, tupleOK := TuplePair()
+	fmt.Println("tuple:", tuple, tupleOK)
+	field, fieldOK := FieldPair()
+	fmt.Println("field:", field, fieldOK)
 }
 
 -- m/cbridge.lgo --
@@ -136,6 +142,9 @@ static struct item *missing(void) { return NULL; }
 static struct item *found(void) { return &present; }
 static int *pointer_arg(void **p) { return &present.value; }
 static int failure(void) { errno = EINVAL; return -1; }
+static int pick(int a, int b) { errno = 0; return a + b; }
+struct packet { char bytes[16]; };
+static struct item *read_header(void *p) { errno = 0; return p != 0 ? &present : 0; }
 
 extern int callback(int);
 //logos:cgo_fastcall invoke
@@ -194,6 +203,33 @@ func PairNil() {
 	var err error
 	p, err = C.missing()
 	_, _ = p, err
+}
+
+func Coords() (C.int, C.int) { return 20, 22 }
+
+func TuplePair() (int, bool) {
+	v, err := C.pick(Coords())
+	if err != nil {
+		return 0, false
+	}
+	return int(v), true
+}
+
+type packet struct {
+	header [16]byte
+	next   *int
+}
+
+func FieldPair() (int, bool) {
+	p := &packet{next: new(int)}
+	out, err := C.read_header(unsafe.Pointer(&p.header))
+	if err != nil {
+		return 0, false
+	}
+	if out == nil {
+		return 0, false
+	}
+	return int(out.value), true
 }
 
 func Nilable() bool {
