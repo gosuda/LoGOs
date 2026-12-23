@@ -223,13 +223,13 @@ cmp stdout shared-go.id
 env GOCACHE=$WORK/shared-logos-first
 logos build -x -o shared2-logos.a runtime
 stderr 'compile( |\.exe).* -p runtime '
+cmp -q shared2-logos.a logos.a
+go build -x -o shared2-go.a runtime
+stderr 'compile( |\.exe).* -p runtime '
 go tool buildid shared2-logos.a
 stdout '.+/.+'
 cp stdout shared2-logos.id
-cmp -q shared2-logos.a logos.a
 cmp -q shared2-logos.id logos.id
-go build -x -o shared2-go.a runtime
-stderr 'compile( |\.exe).* -p runtime '
 go tool buildid shared2-go.a
 stdout '.+/.+'
 cp stdout shared2-go.id
