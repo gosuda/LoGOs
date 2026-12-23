@@ -71,6 +71,11 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 	if err != nil {
 		return err
 	}
+	if target == "cpp" {
+		if err := validateCppSchema(schema); err != nil {
+			return err
+		}
+	}
 	bridgeSrc, err := generateNativeBridge(schema)
 	if err != nil {
 		return err
@@ -92,7 +97,15 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 	}()
 
 	if format != "source" {
-		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, schema.Library, roots, bridgeSrc, nil, nil)
+		var extraFiles map[string][]byte
+		if target == "cpp" {
+			cArt := generateCBindings(schema)
+			extraFiles = map[string][]byte{
+				cArt.HeaderName: cArt.Header,
+				cArt.SourceName: cArt.Source,
+			}
+		}
+		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, schema.Library, roots, bridgeSrc, extraFiles, nil)
 		if err != nil {
 			return err
 		}
@@ -275,12 +288,18 @@ func checkWithImporter(pkgs []*listedPackage, goos, goarch string) (*listedPacka
 }
 
 func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
-	art := generateCppBindings(schema)
+	if err := validateCppSchema(schema); err != nil {
+		return err
+	}
+	art := generateCppBindingsForTarget(schema, built.goos)
 	err := errors.Join(
 		writeFile(filepath.Join(output, "include", art.HeaderName), art.Header),
 		writeFile(filepath.Join(output, "include", art.CHeaderName), art.CHeader),
 		writeFile(filepath.Join(output, "pkgconfig", art.PkgCfgName), art.PkgConfig),
 	)
+	if format == "source" {
+		err = errors.Join(err, writeFile(filepath.Join(output, "src", art.CSourceName), art.CSource))
+	}
 	if err != nil {
 		return err
 	}

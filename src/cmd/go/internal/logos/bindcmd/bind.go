@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -26,6 +27,7 @@ import (
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
+	"cmd/go/internal/fsys"
 	"cmd/go/internal/gover"
 	"cmd/internal/quoted"
 
@@ -138,6 +140,10 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 }
 
 func run(ctx context.Context, pattern string) error {
+	defer cleanupNormalizedOverlays()
+	if err := initBindOverlay(); err != nil {
+		return fmt.Errorf("loading source overlay: %w", err)
+	}
 	target := canonicalTarget(*bindTarget)
 	output, err := filepath.Abs(*bindO)
 	if err != nil {
@@ -362,12 +368,157 @@ func toolchainForTarget(ctx context.Context, goos, goarch string, args ...string
 	env := cfg.SelfEnv(os.Environ())
 	drops := append([]string{"GOFLAGS"}, unchangedCompilerEnv()...)
 	env = withoutEnv(env, drops...)
-	env = append(env, "GOFLAGS="+sourceSelectionGOFLAGS(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=1")
+	goflags, err := sourceSelectionGOFLAGSNormalized()
+	if err != nil {
+		return nil, fmt.Errorf("normalizing source overlay: %w", err)
+	}
+	env = append(env, "GOFLAGS="+goflags, "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=1")
 	if goos == "android" {
 		env = append(env, "GOARM=7")
 	}
 	cmd.Env = env
 	return cmd, nil
+}
+
+type bindOverlayJSON struct {
+	Replace map[string]string
+}
+
+var normalizedOverlayFiles = map[string]string{}
+
+func bindOverlayPath(flags []string) (string, bool) {
+	var path string
+	present := false
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if f == "-overlay" || f == "--overlay" {
+			present = true
+			path = ""
+			if i+1 < len(flags) {
+				path = flags[i+1]
+				i++
+			}
+			continue
+		}
+		for _, pfx := range []string{"-overlay=", "--overlay="} {
+			if rest, ok := strings.CutPrefix(f, pfx); ok {
+				present = true
+				path = rest
+			}
+		}
+	}
+	return path, present
+}
+
+func initBindOverlay() error {
+	path, present := bindOverlayPath(base.GOFLAGS())
+	if !present || path == "" {
+		return nil
+	}
+	normalized, err := normalizeBindOverlay(path)
+	if err != nil {
+		return err
+	}
+	fsys.OverlayFile = normalized
+	return fsys.Init()
+}
+
+func normalizeBindOverlay(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if cached := normalizedOverlayFiles[absPath]; cached != "" {
+		return cached, nil
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return "", err
+	}
+	var overlay bindOverlayJSON
+	if err := json.Unmarshal(data, &overlay); err != nil {
+		return "", err
+	}
+	normalized := bindOverlayJSON{Replace: make(map[string]string, len(overlay.Replace))}
+	for from, to := range overlay.Replace {
+		if !filepath.IsAbs(from) {
+			from, err = filepath.Abs(from)
+			if err != nil {
+				return "", err
+			}
+		}
+		if to != "" && !filepath.IsAbs(to) {
+			to, err = filepath.Abs(to)
+			if err != nil {
+				return "", err
+			}
+		}
+		normalized.Replace[filepath.Clean(from)] = to
+	}
+	data, err = json.Marshal(normalized)
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "logos-bind-overlay-*.json")
+	if err != nil {
+		return "", err
+	}
+	name := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(name)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(name)
+		return "", err
+	}
+	normalizedOverlayFiles[absPath] = name
+	return name, nil
+}
+
+func normalizeOverlayFlags(flags []string) ([]string, error) {
+	out := slices.Clone(flags)
+	for i := 0; i < len(out); i++ {
+		f := out[i]
+		if f == "-overlay" || f == "--overlay" {
+			if i+1 >= len(out) || out[i+1] == "" {
+				continue
+			}
+			normalized, err := normalizeBindOverlay(out[i+1])
+			if err != nil {
+				return nil, err
+			}
+			out[i+1] = normalized
+			i++
+			continue
+		}
+		for _, pfx := range []string{"-overlay=", "--overlay="} {
+			if rest, ok := strings.CutPrefix(f, pfx); ok && rest != "" {
+				normalized, err := normalizeBindOverlay(rest)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = pfx + normalized
+			}
+		}
+	}
+	return out, nil
+}
+
+func cleanupNormalizedOverlays() {
+	for original, normalized := range normalizedOverlayFiles {
+		_ = os.Remove(normalized)
+		delete(normalizedOverlayFiles, original)
+	}
+}
+
+func sourceSelectionGOFLAGSNormalized() (string, error) {
+	flags, err := normalizeOverlayFlags(base.GOFLAGS())
+	if err != nil {
+		return "", err
+	}
+	return sourceSelectionFromGOFLAGS(flags), nil
 }
 
 func withoutEnv(env []string, names ...string) []string {
@@ -389,10 +540,6 @@ func unchangedCompilerEnv() []string {
 		}
 	}
 	return names
-}
-
-func sourceSelectionGOFLAGS() string {
-	return sourceSelectionFromGOFLAGS(base.GOFLAGS())
 }
 
 func sourceSelectionFromGOFLAGS(flags []string) string {
@@ -583,7 +730,11 @@ func checkAndImporter(pkgs []*listedPackage, goarch string) (*listedPackage, *ty
 		if !filepath.IsAbs(name) {
 			name = filepath.Join(pkg.Dir, name)
 		}
-		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
+		data, err := fsys.ReadFile(name)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		f, err := parser.ParseFile(fset, name, data, parser.SkipObjectResolution)
 		if err != nil {
 			return nil, nil, nil, err
 		}

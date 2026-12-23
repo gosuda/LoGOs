@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -62,6 +63,68 @@ func EchoNode(n Node) Node           { return n }
 	}
 }
 
+func TestCppSchemaRejectsRecursiveUnion(t *testing.T) {
+	const src = `package p
+
+type Node interface{}
+
+type Leaf struct{ S string }
+
+type Group struct{ Kids []Node }
+
+func Echo(n Node) Node { return n }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Node 0000 example.com/p.Leaf\nunionmember Node 0001 example.com/p.Group\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = validateCppSchema(s)
+	if err == nil || !strings.Contains(err.Error(), "recursive closed union Node cannot be bound to C++") {
+		t.Fatalf("validateCppSchema error = %v, want recursive union diagnostic", err)
+	}
+}
+
+func TestCppCodegenCustomPrefixOwnsNamespaceLibraryAndToken(t *testing.T) {
+	const src = `package client
+
+import "context"
+
+func Version() int32 { return 7 }
+func WaitForCancel(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	sch, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "west")
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := generateCppBindingsForTarget(sch, "linux")
+	hpp := string(art.Header)
+	for _, want := range []string{
+		"namespace logos::west {",
+		"bool owned_by(CancelFn cancel_fn) const noexcept",
+		"token.owned_by(&cancel_token_fn)",
+		"if (!detail::accepts_cancel_token(token))",
+		"foreign cancellation token",
+	} {
+		if !strings.Contains(hpp, want) {
+			t.Errorf("C++ header missing %q:\n%s", want, hpp)
+		}
+	}
+	if sch.Library != "west" {
+		t.Fatalf("custom-prefix library = %q, want west", sch.Library)
+	}
+	if !strings.Contains(string(art.PkgConfig), "Libs.private: -pthread -ldl") {
+		t.Errorf("linux pkg-config metadata lacks static thread/loader flags:\n%s", art.PkgConfig)
+	}
+}
+
 func runBindSubprocess(t *testing.T, dir, exe string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(t.Context(), exe, args...)
@@ -71,6 +134,17 @@ func runBindSubprocess(t *testing.T, dir, exe string, args ...string) string {
 		t.Fatalf("%s %s failed: %v\n%s", exe, strings.Join(args, " "), err, out)
 	}
 	return string(out)
+}
+
+func pkgConfigArgs(t *testing.T, dir, pcPath string, static bool) []string {
+	t.Helper()
+	args := []string{"--cflags", "--libs"}
+	if static {
+		args = append([]string{"--static"}, args...)
+	}
+	args = append(args, pcPath)
+	out := runBindSubprocess(t, dir, "pkg-config", args...)
+	return strings.Fields(out)
 }
 
 func TestEndToEndBindCppSharedAndStatic(t *testing.T) {
@@ -255,23 +329,163 @@ int main() {
 		t.Fatalf("unexpected shared C++ output: %q", outShared)
 	}
 
-	// Build & run against static archive.
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		cc, err = exec.LookPath("gcc")
+		if err != nil {
+			t.Skip("no C compiler on PATH")
+		}
+	}
+	const cDriver = `#include "logos_vault.h"
+#include <assert.h>
+#include <stdint.h>
+
+int main(void) {
+	logos_vault_error_t err = {0};
+	int64_t prod = 0;
+	assert(logos_vault_fast_mul(6, 7, &prod, &err) == LOGOS_VAULT_OK);
+	assert(prod == 42);
+	return 0;
+}
+`
+	cDriverSrc := filepath.Join(driverDir, "companion.c")
+	if err := os.WriteFile(cDriverSrc, []byte(cDriver), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cBin := filepath.Join(driverDir, "test_companion_c")
+	runBindSubprocess(t, driverDir, cc,
+		"-Wall", "-Wextra", "-Werror", "-O2",
+		"-I", filepath.Join(sharedOut, "include"),
+		cDriverSrc,
+		"-L", sharedLibDir, "-llogosvault", rpathFlag, "-pthread",
+		"-o", cBin,
+	)
+	if out := runBindSubprocess(t, driverDir, cBin); out != "" {
+		t.Fatalf("unexpected companion C output: %q", out)
+	}
+
+	// Build & run against the static archive using only the emitted pkg-config metadata.
 	staticBin := filepath.Join(driverDir, "test_cpp_static")
-	staticArchive := filepath.Join(staticOut, "lib", "liblogosvault.a")
 	staticArgs := []string{
 		"-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-O2",
-		"-I", filepath.Join(staticOut, "include"),
 		driverSrc,
-		staticArchive,
-		"-pthread",
 	}
-	if runtime.GOOS == "linux" {
-		staticArgs = append(staticArgs, "-ldl")
+	if _, err := exec.LookPath("pkg-config"); err == nil {
+		staticArgs = append(staticArgs, pkgConfigArgs(t, driverDir, filepath.Join(staticOut, "pkgconfig", "logos_vault-cpp.pc"), true)...)
+	} else {
+		staticArgs = append(staticArgs,
+			"-I", filepath.Join(staticOut, "include"),
+			filepath.Join(staticOut, "lib", "liblogosvault.a"),
+			"-pthread",
+		)
+		if runtime.GOOS == "linux" {
+			staticArgs = append(staticArgs, "-ldl")
+		}
 	}
 	staticArgs = append(staticArgs, "-o", staticBin)
 	runBindSubprocess(t, driverDir, gxx, staticArgs...)
 	outStatic := runBindSubprocess(t, driverDir, staticBin)
 	if !strings.Contains(outStatic, "CPP20_BIND_OK") {
 		t.Fatalf("unexpected static C++ output: %q", outStatic)
+	}
+}
+
+func TestEndToEndCppIndependentLibraries(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live independent C++ library test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	switch runtime.GOOS {
+	case "linux", "darwin":
+	default:
+		t.Skipf("skipping live g++ test on %s", runtime.GOOS)
+	}
+	gxx, err := exec.LookPath("g++")
+	if err != nil {
+		gxx, err = exec.LookPath("clang++")
+		if err != nil {
+			t.Skip("neither g++ nor clang++ on PATH")
+		}
+	}
+	logos := logosBinary(t)
+
+	writeClientModule := func(version int32) string {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/client\n\ngo 1.27\n"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		src := `package client
+
+import "context"
+
+func Version() int32 { return ` + strconv.FormatInt(int64(version), 10) + ` }
+func WaitForCancel(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+`
+		if err := os.WriteFile(filepath.Join(dir, "client.go"), []byte(src), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	westDir := writeClientModule(1)
+	eastDir := writeClientModule(2)
+	outRoot := t.TempDir()
+	westOut := filepath.Join(outRoot, "west")
+	eastOut := filepath.Join(outRoot, "east")
+	runBindSubprocess(t, westDir, logos, "bind", "-target", "cpp", "-format", "shared", "-prefix", "west", "-o", westOut, ".")
+	runBindSubprocess(t, eastDir, logos, "bind", "-target", "cpp", "-format", "shared", "-prefix", "east", "-o", eastOut, ".")
+
+	driverDir := t.TempDir()
+	writeDriver := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(driverDir, name)
+		if err := os.WriteFile(path, []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	westSrc := writeDriver("west.cpp", `#include "west.hpp"
+#include <cstdint>
+int32_t west_version() { return logos::west::version(); }
+`)
+	eastSrc := writeDriver("east.cpp", `#include "east.hpp"
+#include <cstdint>
+int32_t east_version() { return logos::east::version(); }
+`)
+	mainSrc := writeDriver("main.cpp", `#include "west.hpp"
+#include "east.hpp"
+#include <cassert>
+#include <cstdint>
+
+int32_t west_version();
+int32_t east_version();
+
+int main() {
+	assert(west_version() == 1);
+	assert(east_version() == 2);
+	auto tok = logos::west::new_cancel_token();
+	auto foreign = logos::east::try_wait_for_cancel(tok);
+	assert(!foreign);
+	assert(foreign.error().code == logos::east::ErrorCode::InvalidHandle);
+	return 0;
+}
+`)
+	westObj := filepath.Join(driverDir, "west.o")
+	eastObj := filepath.Join(driverDir, "east.o")
+	runBindSubprocess(t, driverDir, gxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O0", "-I", filepath.Join(westOut, "include"), "-c", westSrc, "-o", westObj)
+	runBindSubprocess(t, driverDir, gxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O0", "-I", filepath.Join(eastOut, "include"), "-c", eastSrc, "-o", eastObj)
+	bin := filepath.Join(driverDir, "independent")
+	runBindSubprocess(t, driverDir, gxx,
+		"-std=c++20", "-Wall", "-Wextra", "-Werror", "-O0",
+		"-I", filepath.Join(westOut, "include"), "-I", filepath.Join(eastOut, "include"),
+		mainSrc, westObj, eastObj,
+		"-L", filepath.Join(westOut, "lib"), "-lwest",
+		"-L", filepath.Join(eastOut, "lib"), "-least",
+		"-Wl,-rpath,"+filepath.Join(westOut, "lib"), "-Wl,-rpath,"+filepath.Join(eastOut, "lib"),
+		"-pthread", "-o", bin,
+	)
+	if out := runBindSubprocess(t, driverDir, bin); out != "" {
+		t.Fatalf("unexpected independent library output: %q", out)
 	}
 }
