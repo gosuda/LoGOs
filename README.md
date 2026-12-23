@@ -557,7 +557,7 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | Command | Purpose |
 | --- | --- |
 | `logos build [-O=0..3\|s] [--pedantic] [--json-diagnostics] [-wasm-loader=bool] [--emit-go=DIR]` | Compile packages with optimization, lint, WASM loader, or eject flags. |
-| `logos bind -o out [-format aar\|jni-source] package` | Generate Kotlin bindings and Android libraries for a package. |
+| `logos bind [-target android\|c\|cpp\|rust\|python\|nodejs] -o out package` | Generate C, C++20, Rust, Python, Node.js, or Android Kotlin bindings and libraries for a package. |
 | `logos conc run\|test [-stall d] [-hold d] [-shake [seed]] [--json-diagnostics] [--fix \| --ai-patch]` | Monitor a running program or tests for concurrency faults. |
 | `logos context <pkg>#<symbol>` | Print one declaration and one level of signatures without bodies. |
 | `logos eject [-o DIR]` | Write a standalone standard Go copy of the main module to `DIR`. |
