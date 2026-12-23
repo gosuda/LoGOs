@@ -61,6 +61,7 @@ type rewriter struct {
 	pos         func(lw *lowered, p Position) Position
 	rng         func(lw *lowered, r Range) Range
 	dropVersion bool
+	edits       map[string]editRevision
 }
 
 func (w *rewriter) rewrite(v any, ctx *lowered) any {
@@ -128,7 +129,11 @@ func (w *rewriter) renameURIs(m map[string]any) {
 		}
 		m[key] = w.name(lw)
 		if _, versioned := m["version"]; key == "uri" && versioned && w.dropVersion {
+			version, ok := number(m["version"])
 			m["version"] = nil
+			if rev := w.edits[lw.src]; ok && rev.doc != nil && rev.virtual != 0 && rev.virtual == version {
+				m["version"] = json.Number(strconv.Itoa(rev.version))
+			}
 		}
 	}
 }
