@@ -200,10 +200,7 @@ def measure(
 
 
 def build_compilers(toolchain: Toolchain, goroot: Path) -> None:
-    source = toolchain.out / "xposmap.go"
-    source.write_bytes(
-        subprocess.check_output(["git", "-C", goroot, "show", f"{BASELINE}:{SOURCE}"])
-    )
+    source = HERE / "xposmap_baseline.txt"
     overlay = toolchain.out / "overlay.json"
     overlay.write_text(json.dumps({"Replace": {str(goroot / SOURCE): str(source)}}))
     for label in LABELS:
@@ -251,6 +248,8 @@ def isolated_toolchain(goroot: Path) -> Toolchain:
         GOCACHE=str(out / "cache"),
         GOTMPDIR=str(out / "tmp"),
     )
+    for key in ("GOOS", "GOARCH", "GOEXPERIMENT", "GOCACHEPROG"):
+        env.pop(key, None)
     return Toolchain(go=goroot / "bin" / "go", env=env, out=out)
 
 
@@ -262,29 +261,33 @@ def main() -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--output", type=Path, default=HERE / "results.json")
     options = parser.parse_args()
+    if not hasattr(os, "wait4"):
+        raise SystemExit("xposmap-clear measurements require a POSIX host (os.wait4)")
     goroot = options.goroot.resolve()
     toolchain = isolated_toolchain(goroot)
-    build_compilers(toolchain, goroot)
-    workloads = capture_workloads(toolchain, goroot)
+    try:
+        build_compilers(toolchain, goroot)
+        workloads = capture_workloads(toolchain, goroot)
 
-    results = {
-        "revision": subprocess.check_output(
-            ["git", "-C", goroot, "rev-parse", "HEAD"], text=True
-        ).strip(),
-        "baseline_source": f"{BASELINE}:{SOURCE}",
-        "parser": f"{PARSER}@{PARSER_VERSION}",
-        "go_version": subprocess.check_output(
-            [toolchain.go, "version"], env=toolchain.env, text=True
-        ).strip(),
-        "host": {"platform": platform.platform(), "cpus": os.cpu_count()},
-        "runs": options.runs,
-        "workloads": {},
-    }
-    for name, commands in workloads.items():
-        print(f"{name}: {len(commands)} packages", flush=True)
-        results["workloads"][name] = measure(toolchain, commands, options.runs)
-    options.output.write_text(json.dumps(results, indent=2) + "\n")
-    shutil.rmtree(toolchain.out)
+        results = {
+            "revision": subprocess.check_output(
+                ["git", "-C", goroot, "rev-parse", "HEAD"], text=True
+            ).strip(),
+            "baseline_source": f"xposmap_baseline.txt ({BASELINE}:{SOURCE})",
+            "parser": f"{PARSER}@{PARSER_VERSION}",
+            "go_version": subprocess.check_output(
+                [toolchain.go, "version"], env=toolchain.env, text=True
+            ).strip(),
+            "host": {"platform": platform.platform(), "cpus": os.cpu_count()},
+            "runs": options.runs,
+            "workloads": {},
+        }
+        for name, commands in workloads.items():
+            print(f"{name}: {len(commands)} packages", flush=True)
+            results["workloads"][name] = measure(toolchain, commands, options.runs)
+        options.output.write_text(json.dumps(results, indent=2) + "\n")
+    finally:
+        shutil.rmtree(toolchain.out, ignore_errors=True)
     print(options.output)
 
 
