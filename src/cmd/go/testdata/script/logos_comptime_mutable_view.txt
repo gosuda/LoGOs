@@ -26,6 +26,7 @@ stdout '^ok importer-snapshot$'
 stdout '^ok shared-instance$'
 stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
+stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
@@ -43,6 +44,7 @@ stdout '^ok importer-snapshot$'
 stdout '^ok shared-instance$'
 stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
+stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
@@ -93,6 +95,8 @@ func main() {
 	check("shared-instance", library.Local() == "shared text" && library.Shared[int]() == "shared text")
 	check("shared-local-no-alloc", library.LocalNoAlloc())
 	check("shared-local-alias", library.SameLocalBacking())
+	imported := library.ImportedOnly[int]()
+	check("imported-only-alias", library.SameImportedOnlyBacking(imported))
 	routed := []byte("routed data")
 	library.Route[int](routed)
 	routedSnap := library.Routed()
@@ -167,6 +171,8 @@ import (
 var current const []byte = const []byte("original")
 var sharedText = "shared text"
 var shared const []byte = const []byte(sharedText)
+var importedText = "imported-only text"
+var importedOnly const []byte = const []byte(importedText)
 
 func Set[T any](raw []byte) {
 	_ = comptime.SizeOf[T]()
@@ -197,6 +203,10 @@ func LocalNoAlloc() bool {
 func SameLocalBacking() bool {
 	return unsafe.StringData(Local()) == unsafe.StringData(sharedText)
 }
+
+func Reset[T any](s string) { shared = const []byte(s) }
+func ImportedOnly[T any]() string { _ = comptime.SizeOf[T](); return string(importedOnly) }
+func SameImportedOnlyBacking(s string) bool { return unsafe.StringData(s) == unsafe.StringData(importedText) }
 
 var routed const []byte = const []byte("routed text")
 

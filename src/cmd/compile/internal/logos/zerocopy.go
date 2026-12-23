@@ -310,7 +310,7 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 				continue
 			}
 			known[obj] = true
-			defs = append(defs, &cfGenericDef{decl: fn, obj: obj, file: file})
+			defs = append(defs, &cfGenericDef{decl: fn, obj: obj, file: file, forward: true})
 		}
 	}
 	var pending []*cfGenericDef
@@ -363,16 +363,22 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 					follow(obj)
 				}
 			case *syntax.AssignStmt:
-				if n.Op != syntax.Def {
-					exp.blockPackageWrites(pkg, n.Lhs)
+				if !def.forward {
+					if n.Op != syntax.Def {
+						exp.blockPackageWrites(pkg, n.Lhs)
+					}
 				}
 			case *syntax.RangeClause:
-				if !n.Def {
-					exp.blockPackageWrites(pkg, n.Lhs)
+				if !def.forward {
+					if !n.Def {
+						exp.blockPackageWrites(pkg, n.Lhs)
+					}
 				}
 			case *syntax.Operation:
-				if n.Op == syntax.And && n.Y == nil {
-					exp.blockPackageWrites(pkg, n.X)
+				if !def.forward {
+					if n.Op == syntax.And && n.Y == nil {
+						exp.blockPackageWrites(pkg, n.X)
+					}
 				}
 			}
 			return true
