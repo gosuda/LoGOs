@@ -27,7 +27,9 @@ env LOGOSCACHEBUDGET=off
 env GOCACHE=$WORK/plain
 go build ./d
 ! exists $WORK/plain/logos-sweep.txt
-! exists $WORK/plain/logos-active
+env GOCACHE=$WORK/checkcache
+go run checkactive.go $WORK/plain/logos-active
+stdout '^no active cache leases$'
 
 -- go.mod --
 module example.com/budget
@@ -58,7 +60,30 @@ func C() string { return fmt.Sprint("c") }
 -- d/d.go --
 package d
 
+-- checkactive.go --
+//go:build ignore
+
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+)
+
+func main() {
+	entries, err := os.ReadDir(os.Args[1])
+	if err != nil && !os.IsNotExist(err) {
+		log.Fatal(err)
+	}
+	if len(entries) != 0 {
+		log.Fatalf("%d active cache leases", len(entries))
+	}
+	fmt.Println("no active cache leases")
+}
+
 -- check.go --
+
 //go:build ignore
 
 package main

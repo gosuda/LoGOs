@@ -245,25 +245,20 @@ func optionalOwnerGone(token string) bool {
 }
 
 func (b *optionalBudget) walkLocked(visit func(path string, size int64)) error {
-	if b.measure != nil {
-		return b.measure(visit)
-	}
-	return listManagedFiles(b.dir, func(f managedFile) {
-		visit(f.path, f.size.logical)
+	return b.walkUsageLocked(func(path string, logical, _ int64) {
+		visit(path, logical)
 	})
 }
 
-func (b *optionalBudget) allocatedFootprint(fallback int64) int64 {
+func (b *optionalBudget) walkUsageLocked(visit func(path string, logical, allocated int64)) error {
 	if b.measure != nil {
-		return fallback
+		return b.measure(func(path string, size int64) {
+			visit(path, size, size)
+		})
 	}
-	var allocated int64
-	if err := listManagedFiles(b.dir, func(f managedFile) {
-		allocated = satAddInt64(allocated, f.size.allocated)
-	}); err != nil {
-		return fallback
-	}
-	return allocated
+	return listManagedFiles(b.dir, func(f managedFile) {
+		visit(f.path, f.size.logical, f.size.allocated)
+	})
 }
 
 func optionalOutputFileTag(path string) (string, bool) {
@@ -327,11 +322,11 @@ func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool,
 	return m, true, nil
 }
 
-func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, present int64, err error) {
+func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated, same, present int64, err error) {
 	dir := filepath.Join(b.dir, optionalPendingDirName)
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	type owner struct {
 		key ActionID
@@ -346,7 +341,7 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 	for _, e := range entries {
 		m, live, err := readOptionalMarker(dir, e)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, 0, err
 		}
 		if !live {
 			continue
@@ -365,16 +360,17 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 			stored[m.tag] = 0
 		}
 	}
-	err = b.walkLocked(func(path string, size int64) {
-		used = satAddInt64(used, size)
+	err = b.walkUsageLocked(func(path string, logical, blocks int64) {
+		used = satAddInt64(used, logical)
+		allocated = satAddInt64(allocated, blocks)
 		if t, ok := optionalOutputFileTag(path); ok {
 			if _, tracked := stored[t]; tracked {
-				stored[t] = size
+				stored[t] = logical
 			}
 		}
 	})
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, err
 	}
 	b.committedTracked = used
 	for o, c := range owners {
@@ -388,7 +384,7 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 			same = charge
 		}
 	}
-	return used, same, stored[tag], nil
+	return used, allocated, same, stored[tag], nil
 }
 
 func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind, out *OutputID) (settle func(bool, int64), admitted bool) {
@@ -431,11 +427,11 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 		return optionalReservation{}, false
 	}
 	defer unlock()
-	used, same, present, err := b.usageLocked(m.key, m.tag)
+	used, allocated, same, present, err := b.usageLocked(m.key, m.tag)
 	if err != nil {
 		return optionalReservation{}, false
 	}
-	c.noteFootprint(b.allocatedFootprint(used))
+	c.noteFootprint(allocated)
 	missing := m.payload
 	if m.tag != unknownOutputTag {
 		if missing = max(0, m.payload-present); missing == 0 {
@@ -505,7 +501,7 @@ func (c *DiskCache) settleOptional(b *optionalBudget, r optionalReservation, com
 	if err := c.recordOptionalCommitLocked(b, r, actual); err != nil {
 		return
 	}
-	if _, _, _, err := b.usageLocked(r.marker.key, r.marker.tag); err != nil {
+	if _, _, _, _, err := b.usageLocked(r.marker.key, r.marker.tag); err != nil {
 		b.committedTracked = -1
 	}
 }

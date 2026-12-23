@@ -889,8 +889,12 @@ func TestOptionalAllocatedFootprintUsesBlocks(t *testing.T) {
 	if measured.estimated {
 		t.Skip("filesystem does not report allocated blocks")
 	}
-	if got := c.budget.Load().allocatedFootprint(measured.logical); got != totalAllocated || got == measured.logical {
-		t.Fatalf("allocatedFootprint = %d, want managed total %d above logical %d", got, totalAllocated, measured.logical)
+	_, allocated, _, _, err := c.budget.Load().usageLocked(ActionID{}, unknownOutputTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocated != totalAllocated || allocated == measured.logical {
+		t.Fatalf("allocated usage = %d, want managed total %d above logical %d", allocated, totalAllocated, measured.logical)
 	}
 }
 
