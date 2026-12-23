@@ -6,28 +6,34 @@ package bindcmd
 
 import (
 	"fmt"
+	"go/types"
 	"strings"
 )
 
 type pythonArtifacts struct {
 	PkgDir        string
 	PyProjectToml []byte
+	SetupPy       []byte
 	InitPy        []byte
 	FfiPy         []byte
 	PyTyped       []byte
 }
 
 type pyGen struct {
-	s         *nativeSchema
-	p         string
-	pkgDir    string
-	codecIDs  map[string]int
-	fastSetup strings.Builder
-	codecDefs strings.Builder
-	typeDefs  strings.Builder
-	apiDefs   strings.Builder
-	exports   []string
-	usedTypes map[string]bool
+	s            *nativeSchema
+	p            string
+	pkgDir       string
+	platformTag  string
+	codecIDs     map[string]int
+	typeNames    map[pyTypeKey]string
+	variantNames map[*unionVariant]string
+	moduleNames  *pyNameAllocator
+	fastSetup    strings.Builder
+	codecDefs    strings.Builder
+	typeDefs     strings.Builder
+	apiDefs      strings.Builder
+	exports      []string
+	usedTypes    map[string]bool
 }
 
 var pyKeywords = map[string]bool{
@@ -58,39 +64,146 @@ func pyTypeIdent(raw string) string {
 }
 
 func uniquePyIdents(names []string, reserved map[string]bool) []string {
-	used := map[string]int{}
+	used := map[string]bool{}
+	for name := range reserved {
+		used[name] = true
+	}
 	out := make([]string, len(names))
 	for i, raw := range names {
-		id := pyIdent(raw)
+		base := pyIdent(raw)
+		id := base
 		if reserved != nil && reserved[id] {
-			id += "_fn"
+			base += "_fn"
+			id = base
 		}
-		used[id]++
-		if used[id] > 1 {
-			id = fmt.Sprintf("%s_%d", id, used[id])
+		for n := 2; used[id]; n++ {
+			id = fmt.Sprintf("%s_%d", base, n)
 		}
+		used[id] = true
 		out[i] = id
 	}
 	return out
 }
 
+type pyNameAllocator struct {
+	used map[string]bool
+}
+
+func newPyNameAllocator(reserved map[string]bool) *pyNameAllocator {
+	a := &pyNameAllocator{used: map[string]bool{}}
+	for name := range reserved {
+		a.used[name] = true
+	}
+	return a
+}
+
+func (a *pyNameAllocator) alloc(base string) string {
+	id := base
+	for n := 2; a.used[id]; n++ {
+		id = fmt.Sprintf("%s_%d", base, n)
+	}
+	a.used[id] = true
+	return id
+}
+
+type pyCallableNames struct {
+	sync  string
+	async string
+}
+
+func allocPyCallableNames(a *pyNameAllocator, op *bindFunc) pyCallableNames {
+	names := pyCallableNames{sync: a.alloc(pyIdent(op.Name))}
+	if op.Stream == nil {
+		names.async = a.alloc(names.sync + "_async")
+	}
+	return names
+}
+
+var pyModuleReserved = map[string]bool{
+	"asyncio": true, "ctypes": true, "weakref": true,
+	"bool": true, "bytes": true, "bytearray": true, "dict": true,
+	"float": true, "int": true, "isinstance": true, "len": true,
+	"list": true, "memoryview": true, "range": true, "str": true,
+	"tuple": true, "type": true,
+}
+
+func pythonWheelPlatform(goos, goarch string) string {
+	arch := goarch
+	switch goarch {
+	case "amd64":
+		arch = "x86_64"
+	case "386":
+		arch = "i686"
+	case "arm":
+		arch = "armv7l"
+	}
+	switch goos {
+	case "linux":
+		if goarch == "arm64" {
+			return "linux_aarch64"
+		}
+		return "linux_" + arch
+	case "darwin":
+		if goarch == "arm64" {
+			return "macosx_11_0_arm64"
+		}
+		return "macosx_11_0_" + arch
+	case "windows":
+		switch goarch {
+		case "amd64":
+			return "win_amd64"
+		case "386":
+			return "win32"
+		case "arm64":
+			return "win_arm64"
+		}
+	}
+	if goos == "" || goarch == "" {
+		return ""
+	}
+	return strings.NewReplacer("-", "_", ".", "_").Replace(goos + "_" + arch)
+}
+
 func generatePythonBindings(s *nativeSchema) *pythonArtifacts {
+	return generatePythonBindingsForTarget(s, "", "")
+}
+
+func generatePythonBindingsForTarget(s *nativeSchema, goos, goarch string) *pythonArtifacts {
 	pkgDir := pyIdent(s.CPrefix)
 	g := &pyGen{
-		s:         s,
-		p:         s.CPrefix,
-		pkgDir:    pkgDir,
-		codecIDs:  map[string]int{},
-		usedTypes: map[string]bool{},
+		s:            s,
+		p:            s.CPrefix,
+		pkgDir:       pkgDir,
+		platformTag:  pythonWheelPlatform(goos, goarch),
+		codecIDs:     map[string]int{},
+		typeNames:    map[pyTypeKey]string{},
+		variantNames: map[*unionVariant]string{},
+		moduleNames:  newPyNameAllocator(pyModuleReserved),
+		usedTypes:    map[string]bool{},
 	}
 	for _, sd := range s.Structs {
-		g.usedTypes[pyTypeIdent(sd.Name)] = true
+		name := g.allocTypeName(sd.Name, sd.Named)
+		g.usedTypes[name] = true
 	}
 	for _, ud := range s.Unions {
-		g.usedTypes[pyTypeIdent(ud.Name)] = true
+		name := g.allocTypeName(ud.Name, ud.Named)
+		g.usedTypes[name] = true
 	}
 	for _, hd := range s.Handles {
-		g.usedTypes[pyTypeIdent(hd.Name)] = true
+		name := g.allocTypeName(hd.Name, hd.Named)
+		g.usedTypes[name] = true
+	}
+	for _, ud := range s.Unions {
+		if g.unionUsesDirectStructs(ud) {
+			continue
+		}
+		uName := g.pyUnionName(ud)
+		for _, v := range ud.Variants {
+			base := fmt.Sprintf("%s_%s", uName, pyTypeIdent(v.Name))
+			name := g.moduleNames.alloc(base)
+			g.variantNames[v] = name
+			g.usedTypes[name] = true
+		}
 	}
 
 	for _, name := range []string{"LogosError", "GoError", "GoPanicError", "InvalidHandleError", "WireError", "CancelToken", "Stream"} {
@@ -110,13 +223,62 @@ func generatePythonBindings(s *nativeSchema) *pythonArtifacts {
 	}
 	g.emitTopLevelFuncs()
 
+	setupPy := []byte(nil)
+	if g.platformTag != "" {
+		setupPy = []byte(g.renderSetupPy())
+	}
 	return &pythonArtifacts{
 		PkgDir:        pkgDir,
 		PyProjectToml: []byte(g.renderPyProject()),
+		SetupPy:       setupPy,
 		InitPy:        []byte(g.renderInitPy()),
 		FfiPy:         []byte(g.renderFfiPy()),
 		PyTyped:       []byte(""),
 	}
+}
+
+type pyTypeKey struct {
+	named *types.Named
+	name  string
+}
+
+func keyPyType(name string, named *types.Named) pyTypeKey {
+	if named != nil {
+		return pyTypeKey{named: named}
+	}
+	return pyTypeKey{name: name}
+}
+
+func (g *pyGen) allocTypeName(name string, named *types.Named) string {
+	allocated := g.moduleNames.alloc(pyTypeIdent(name))
+	g.typeNames[keyPyType(name, named)] = allocated
+	return allocated
+}
+
+func (g *pyGen) pyTypeName(name string, named *types.Named) string {
+	if allocated := g.typeNames[keyPyType(name, named)]; allocated != "" {
+		return allocated
+	}
+	return pyTypeIdent(name)
+}
+
+func (g *pyGen) pyStructName(sd *structDef) string {
+	return g.pyTypeName(sd.Name, sd.Named)
+}
+
+func (g *pyGen) pyUnionName(ud *unionDef) string {
+	return g.pyTypeName(ud.Name, ud.Named)
+}
+
+func (g *pyGen) pyHandleName(hd *handleDef) string {
+	return g.pyTypeName(hd.Name, hd.Named)
+}
+
+func (g *pyGen) pyUnionVariantName(ud *unionDef, v *unionVariant) string {
+	if name := g.variantNames[v]; name != "" {
+		return name
+	}
+	return fmt.Sprintf("%s_%s", g.pyUnionName(ud), pyTypeIdent(v.Name))
 }
 
 func (g *pyGen) unionUsesDirectStructs(ud *unionDef) bool {
@@ -125,7 +287,7 @@ func (g *pyGen) unionUsesDirectStructs(ud *unionDef) bool {
 		if v.Type.Kind != kindStruct {
 			return false
 		}
-		stName := pyTypeIdent(v.Type.Struct.Name)
+		stName := g.pyStructName(v.Type.Struct)
 		if seen[stName] {
 			return false
 		}
@@ -153,11 +315,11 @@ func (g *pyGen) pyTypeAnnotation(t *bindType, isParam bool) string {
 	case kindNonNilPtr:
 		return g.pyTypeAnnotation(t.Elem, isParam)
 	case kindStruct:
-		return pyTypeIdent(t.Struct.Name)
+		return g.pyStructName(t.Struct)
 	case kindUnion:
-		return pyTypeIdent(t.Union.Name)
+		return g.pyUnionName(t.Union)
 	case kindHandle:
-		hName := pyTypeIdent(t.Handle.Name)
+		hName := g.pyHandleName(t.Handle)
 		if t.Nullable {
 			return hName + " | None"
 		}
@@ -228,7 +390,7 @@ func (g *pyGen) fastCtypesType(t *bindType) string {
 }
 
 func (g *pyGen) emitStruct(sd *structDef) {
-	stName := pyTypeIdent(sd.Name)
+	stName := g.pyStructName(sd)
 	g.exports = append(g.exports, stName)
 	rawF := make([]string, len(sd.Fields))
 	for i, f := range sd.Fields {
@@ -247,19 +409,19 @@ func (g *pyGen) emitStruct(sd *structDef) {
 }
 
 func (g *pyGen) emitUnion(ud *unionDef) {
-	uName := pyTypeIdent(ud.Name)
+	uName := g.pyUnionName(ud)
 	g.exports = append(g.exports, uName)
 	if g.unionUsesDirectStructs(ud) {
 		var parts []string
 		for _, v := range ud.Variants {
-			parts = append(parts, pyTypeIdent(v.Type.Struct.Name))
+			parts = append(parts, g.pyStructName(v.Type.Struct))
 		}
 		fmt.Fprintf(&g.typeDefs, "%s: TypeAlias = %s\n\n", uName, strings.Join(parts, " | "))
 		return
 	}
 	var parts []string
 	for _, v := range ud.Variants {
-		wName := fmt.Sprintf("%s_%s", uName, pyTypeIdent(v.Name))
+		wName := g.pyUnionVariantName(ud, v)
 		g.exports = append(g.exports, wName)
 		fmt.Fprintf(&g.typeDefs, "@dataclass(slots=True)\nclass %s:\n    value: %s\n\n", wName, g.pyTypeAnnotation(v.Type, false))
 		parts = append(parts, wName)
@@ -312,7 +474,7 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 	case kindBytes:
 		return "    w.bytes_blob(v)", "    return r.bytes_blob()"
 	case kindHandle:
-		hName := pyTypeIdent(t.Handle.Name)
+		hName := g.pyHandleName(t.Handle)
 		if t.Nullable {
 			return "    w.u64(0 if v is None else v.raw_id)",
 				fmt.Sprintf("    hid = r.u64()\n    return None if hid == 0 else %s._from_raw(hid)", hName)
@@ -346,7 +508,7 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 		dec := fmt.Sprintf("    tag = r.u8()\n    if tag == 0:\n        return None\n    if tag != 1:\n        raise _ffi.WireError('invalid option tag')\n    return _dec_%d(r)", eid)
 		return enc, dec
 	case kindStruct:
-		stName := pyTypeIdent(t.Struct.Name)
+		stName := g.pyStructName(t.Struct)
 		if len(t.Struct.Fields) == 0 {
 			return "    return None", fmt.Sprintf("    return %s()", stName)
 		}
@@ -367,7 +529,7 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 		return strings.TrimSuffix(enc.String(), "\n"),
 			fmt.Sprintf("    return %s(%s)", stName, decArgs.String())
 	case kindUnion:
-		uName := pyTypeIdent(t.Union.Name)
+		uName := g.pyUnionName(t.Union)
 		direct := g.unionUsesDirectStructs(t.Union)
 		var enc, dec strings.Builder
 		dec.WriteString("    tag = r.u32()\n")
@@ -378,11 +540,11 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 				kw = "elif"
 			}
 			if direct {
-				stName := pyTypeIdent(v.Type.Struct.Name)
+				stName := g.pyStructName(v.Type.Struct)
 				fmt.Fprintf(&enc, "    %s isinstance(v, %s):\n        w.u32(%d)\n        _enc_%d(w, v)\n", kw, stName, i+1, vid)
 				fmt.Fprintf(&dec, "    %s tag == %d:\n        return _dec_%d(r)\n", kw, i+1, vid)
 			} else {
-				wName := fmt.Sprintf("%s_%s", uName, pyTypeIdent(v.Name))
+				wName := g.pyUnionVariantName(t.Union, v)
 				fmt.Fprintf(&enc, "    %s isinstance(v, %s):\n        w.u32(%d)\n        _enc_%d(w, v.value)\n", kw, wName, i+1, vid)
 				fmt.Fprintf(&dec, "    %s tag == %d:\n        return %s(_dec_%d(r))\n", kw, i+1, wName, vid)
 			}
@@ -395,7 +557,7 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 }
 
 func (g *pyGen) emitHandle(hd *handleDef) {
-	hName := pyTypeIdent(hd.Name)
+	hName := g.pyHandleName(hd)
 	g.exports = append(g.exports, hName)
 	reserved := map[string]bool{
 		"raw_id":    true,
@@ -403,11 +565,11 @@ func (g *pyGen) emitHandle(hd *handleDef) {
 		"close":     true,
 		"_from_raw": true,
 	}
-	rawM := make([]string, len(hd.Methods))
+	methodNames := newPyNameAllocator(reserved)
+	callNames := make([]pyCallableNames, len(hd.Methods))
 	for i, m := range hd.Methods {
-		rawM[i] = m.Name
+		callNames[i] = allocPyCallableNames(methodNames, m)
 	}
-	mNames := uniquePyIdents(rawM, reserved)
 
 	fmt.Fprintf(&g.apiDefs, `class %s:
     __slots__ = ("_id", "_finalizer", "__weakref__")
@@ -445,32 +607,41 @@ func (g *pyGen) emitHandle(hd *handleDef) {
 `, hName, hd.TypeID, hName, hName, hd.TypeID)
 
 	for i, m := range hd.Methods {
-		g.emitCallable(&g.apiDefs, m, mNames[i], "    ")
+		g.emitCallable(&g.apiDefs, m, callNames[i], "    ")
 	}
 	g.apiDefs.WriteByte('\n')
 }
 
 func (g *pyGen) emitTopLevelFuncs() {
-	rawF := make([]string, len(g.s.Funcs))
-	for i, fn := range g.s.Funcs {
-		rawF[i] = fn.Name
-	}
-	fNames := uniquePyIdents(rawF, nil)
-	for i, fn := range g.s.Funcs {
-		g.exports = append(g.exports, fNames[i])
-		if fn.Stream == nil {
-			g.exports = append(g.exports, fNames[i]+"_async")
+	for _, fn := range g.s.Funcs {
+		names := allocPyCallableNames(g.moduleNames, fn)
+		g.exports = append(g.exports, names.sync)
+		if names.async != "" {
+			g.exports = append(g.exports, names.async)
 		}
-		g.emitCallable(&g.apiDefs, fn, fNames[i], "")
+		g.emitCallable(&g.apiDefs, fn, names, "")
 	}
 }
 
-func (g *pyGen) emitCallable(dst *strings.Builder, op *bindFunc, fnName, indent string) {
+func (g *pyGen) emitCallable(dst *strings.Builder, op *bindFunc, names pyCallableNames, indent string) {
 	rawP := make([]string, len(op.Params))
 	for i, p := range op.Params {
 		rawP[i] = p.Name
 	}
-	pNames := uniquePyIdents(rawP, map[string]bool{"token": true, "w": true, "r": true})
+	reserved := map[string]bool{
+		"token": true, "w": true, "r": true, "payload": true, "res": true, "sid": true,
+		"emsg": true, "elen": true, "fast_out": true, "st": true,
+		"own_tok": true, "active_tok": true, "fut": true,
+		"asyncio": true, "ctypes": true, "_ffi": true,
+		"bool": true, "bytes": true, "bytearray": true, "dict": true,
+		"float": true, "int": true, "len": true, "list": true,
+		"memoryview": true, "range": true, "str": true, "tuple": true,
+	}
+	for i := range op.Results {
+		reserved[fmt.Sprintf("r%d", i)] = true
+	}
+	pNames := uniquePyIdents(rawP, reserved)
+	fnName := names.sync
 
 	var sigParts []string
 	if op.Recv != nil {
@@ -494,7 +665,7 @@ func (g *pyGen) emitCallable(dst *strings.Builder, op *bindFunc, fnName, indent 
 	}
 
 	if op.Stream == nil {
-		fmt.Fprintf(dst, "\n%sasync def %s_async(%s) -> %s:\n", indent, fnName, strings.Join(sigParts, ", "), retAnn)
+		fmt.Fprintf(dst, "\n%sasync def %s(%s) -> %s:\n", indent, names.async, strings.Join(sigParts, ", "), retAnn)
 		fwd := pNames
 		targetCall := fnName
 		if op.Recv != nil {
@@ -568,7 +739,7 @@ func (g *pyGen) emitFastPyBody(dst *strings.Builder, op *bindFunc, pNames []stri
 	case kindBool:
 		fmt.Fprintf(dst, "%sreturn bool(fast_out.value != 0)\n", ind)
 	case kindHandle:
-		hName := pyTypeIdent(rt.Handle.Name)
+		hName := g.pyHandleName(rt.Handle)
 		if rt.Nullable {
 			fmt.Fprintf(dst, "%sreturn None if fast_out.value == 0 else %s._from_raw(int(fast_out.value))\n", ind, hName)
 		} else {
@@ -637,7 +808,7 @@ func (g *pyGen) renderPyProject() string {
 	distName := strings.ReplaceAll(g.pkgDir, "_", "-")
 	return fmt.Sprintf(`# Code generated by logos bind. DO NOT EDIT.
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -653,6 +824,26 @@ include = [%q]
 [tool.setuptools.package-data]
 %q = ["*.so", "*.dylib", "*.dll", "py.typed"]
 `, distName, "LoGOs Python bindings for "+g.s.ImportPath, g.pkgDir, g.pkgDir)
+}
+
+func (g *pyGen) renderSetupPy() string {
+	return fmt.Sprintf(`# Code generated by logos bind. DO NOT EDIT.
+from setuptools import setup
+
+try:
+    from wheel.bdist_wheel import bdist_wheel
+except ImportError:  # setuptools >= 70
+    from setuptools.command.bdist_wheel import bdist_wheel
+
+
+class _logos_bdist_wheel(bdist_wheel):
+    def get_tag(self):
+        python, abi, _plat = super().get_tag()
+        return python, abi, %q
+
+
+setup(cmdclass={"bdist_wheel": _logos_bdist_wheel})
+`, g.platformTag)
 }
 
 func (g *pyGen) renderFfiPy() string {
