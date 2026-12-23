@@ -1122,14 +1122,18 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, views *ct
 	if info.LogosCtGenerics == nil {
 		info.LogosCtGenerics = generics
 	}
-	// An instance lowered in the package that declares the views
-	// keeps the package facts: prove() already excludes every view a
-	// consumer-instantiable generic writes. A consumer compile never
-	// sees the defining package's other writers, so it cannot prove a
-	// package-level view stable, and drops the facts; its instances
-	// still prove their own locals from the body alone.
+	// An instance lowered in the package that declares the views keeps the
+	// package facts. A consumer compile uses the stability proof exported by
+	// the defining package; without that proof it falls back to copies.
 	if rec.Pkg != consumer {
-		views = nil
+		if stable := importedStableByteViews(rec.Pkg.Path()); stable != nil {
+			imported := *views
+			imported.ownerPath = rec.Pkg.Path()
+			imported.importedStable = stable
+			views = &imported
+		} else {
+			views = nil
+		}
 	}
 	fl.lowerCtBody(decl, rec.Sig, views)
 	if ct.err != nil {

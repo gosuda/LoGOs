@@ -27,6 +27,7 @@ stdout '^ok shared-instance$'
 stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
 stdout '^ok routed-snapshot$'
+stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
 
@@ -43,6 +44,7 @@ stdout '^ok shared-instance$'
 stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
 stdout '^ok routed-snapshot$'
+stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
 
@@ -96,6 +98,11 @@ func main() {
 	routedSnap := library.Routed()
 	routed[0] = 'R'
 	check("routed-snapshot", routedSnap == "routed data" && library.Routed() == "Routed data")
+	deferred := []byte("deferred data")
+	library.RouteDeferred[library.DeferredEntry](deferred)
+	deferredSnap := library.DeferredRouted()
+	deferred[0] = 'D'
+	check("deferred-snapshot", deferredSnap == "deferred data" && library.DeferredRouted() == "Deferred data")
 	check("via-no-alloc", library.LocalViaNoAlloc())
 	check("via-alias", library.SameLocalViaBacking())
 	if failed {
@@ -206,6 +213,27 @@ func Route[T any](raw []byte) {
 }
 
 func Routed() string { return string(routed) }
+
+type DeferredEntry struct {
+	A int
+}
+
+var deferredRouted const []byte = const []byte("deferred text")
+
+func storeDeferred[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	deferredRouted = raw
+}
+
+func routeDeferred[T any](raw []byte) { storeDeferred[T](raw) }
+
+func RouteDeferred[T any](raw []byte) {
+	const if comptime.IsStruct[T]() {
+		routeDeferred[T](raw)
+	}
+}
+
+func DeferredRouted() string { return string(deferredRouted) }
 
 func identify[T any]() string {
 	_ = comptime.SizeOf[T]()

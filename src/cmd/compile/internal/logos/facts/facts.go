@@ -113,6 +113,7 @@ type Facts struct {
 	Defaults          []DefaultFact
 	Locks             []LockFact
 	AllocFrees        []AllocFreeFact
+	StableViews       []string
 	JsonMetas         []JsonMetaFact
 	JsonKeys          []JsonKeyFact
 	UnionMembers      []UnionMemberFact
@@ -128,7 +129,7 @@ func (f *Facts) empty() bool {
 	return len(f.Opts) == 0 && len(f.Consts) == 0 && len(f.Fns) == 0 &&
 		len(f.Readonlys) == 0 && len(f.Props) == 0 && len(f.Conforms) == 0 &&
 		len(f.ConstFuncs) == 0 && len(f.Defaults) == 0 &&
-		len(f.Locks) == 0 && len(f.AllocFrees) == 0 && len(f.JsonMetas) == 0 &&
+		len(f.Locks) == 0 && len(f.AllocFrees) == 0 && len(f.StableViews) == 0 && len(f.JsonMetas) == 0 &&
 		len(f.JsonKeys) == 0 && len(f.UnionMembers) == 0 && len(f.BareUnions) == 0 && len(f.DualUse) == 0 &&
 		!f.CheckedUnionTypes && !f.CtMethodTable && len(f.ConstMaps) == 0 && len(f.ConstComps) == 0 && len(f.Deriveds) == 0 && !f.GoPackage
 }
@@ -273,6 +274,11 @@ func Encode(fp goobj.FingerprintType, f *Facts) []byte {
 		for _, a := range f.AllocFrees {
 			if a.Object != "" {
 				recs = append(recs, factRecord{line: "allocfree " + a.Object})
+			}
+		}
+		for _, v := range f.StableViews {
+			if isIdent(v) {
+				recs = append(recs, factRecord{line: "stableview " + v})
 			}
 		}
 		for _, u := range f.BareUnions {
@@ -672,6 +678,17 @@ func Decode(data []byte) (*Facts, error) {
 				return nil, err
 			}
 			f.AllocFrees = append(f.AllocFrees, AllocFreeFact{Object: fields[1]})
+		case strings.HasPrefix(line, "stableview "):
+			if len(fields) != 2 {
+				return nil, fmt.Errorf(`logos facts line %d: bad stableview record %q (want "stableview <object>")`, ln, line)
+			}
+			if !isIdent(fields[1]) {
+				return nil, fmt.Errorf("logos facts line %d: bad stableview object %q", ln, fields[1])
+			}
+			if err := d.dup(ln, "stableview", fields[1], fields[1]); err != nil {
+				return nil, err
+			}
+			f.StableViews = append(f.StableViews, fields[1])
 		case strings.HasPrefix(line, "ct-methods "):
 			if line != "ct-methods 1" {
 				return nil, fmt.Errorf("logos facts line %d: unsupported comptime method table %q", ln, line)

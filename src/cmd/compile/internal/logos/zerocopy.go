@@ -6,11 +6,13 @@ package logos
 
 import (
 	"cmd/compile/internal/base"
+	"cmd/compile/internal/logos/facts"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"fmt"
 	"maps"
 	"reflect"
+	"slices"
 )
 
 type zeroCopy struct {
@@ -260,9 +262,11 @@ type ctByteOrigin struct {
 }
 
 type ctPackageViews struct {
-	pkg       *packageLower
-	instances map[*types2.Var]ctByteOrigin
-	stable    map[*types2.Var]bool
+	pkg            *packageLower
+	instances      map[*types2.Var]ctByteOrigin
+	stable         map[*types2.Var]bool
+	ownerPath      string
+	importedStable map[string]bool
 }
 
 func (exp *cfExpander) blockPackageWrites(pkg *packageLower, lhs syntax.Expr) {
@@ -286,6 +290,29 @@ func (exp *cfExpander) blockPackageWrites(pkg *packageLower, lhs syntax.Expr) {
 }
 
 func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
+	defs := slices.Clone(exp.defs)
+	known := make(map[*types2.Func]bool, len(defs))
+	for _, def := range defs {
+		known[def.obj] = true
+	}
+	for _, file := range pkg.files {
+		for _, node := range file.DeclList {
+			fn, ok := node.(*syntax.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			obj, _ := pkg.info.Defs[fn.Name].(*types2.Func)
+			if obj == nil || known[obj] {
+				continue
+			}
+			sig := obj.Signature()
+			if sig.TypeParams().Len()+sig.RecvTypeParams().Len() == 0 {
+				continue
+			}
+			known[obj] = true
+			defs = append(defs, &cfGenericDef{decl: fn, obj: obj, file: file})
+		}
+	}
 	var pending []*cfGenericDef
 	enqueue := func(def *cfGenericDef) {
 		if !exp.external[def.obj] {
@@ -296,7 +323,7 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 			pending = append(pending, def)
 		}
 	}
-	for _, def := range exp.defs {
+	for _, def := range defs {
 		if def.obj.Exported() {
 			enqueue(def)
 		}
@@ -305,7 +332,7 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 		return
 	}
 	byName := make(map[string][]*cfGenericDef)
-	for _, def := range exp.defs {
+	for _, def := range defs {
 		byName[def.obj.Name()] = append(byName[def.obj.Name()], def)
 	}
 	followed := make(map[*types2.Func]bool)
@@ -369,7 +396,40 @@ func (p *ctPackageViews) prove() map[*types2.Var]bool {
 			z.collectByteOrigins([]syntax.Node{decl}, origins, nil)
 		}
 	}
-	return immutableByteViews(origins)
+	stable := immutableByteViews(origins)
+	recordStableByteViews(p.pkg.tpkg.Path(), stable)
+	return stable
+}
+
+func recordStableByteViews(path string, stable map[*types2.Var]bool) {
+	f := facts.Current()
+	if f == nil {
+		return
+	}
+	seen := make(map[string]bool, len(f.StableViews))
+	for _, name := range f.StableViews {
+		seen[name] = true
+	}
+	for v, ok := range stable {
+		if !ok || v.Pkg() == nil || v.Pkg().Path() != path || v.Parent() != v.Pkg().Scope() || seen[v.Name()] {
+			continue
+		}
+		seen[v.Name()] = true
+		f.StableViews = append(f.StableViews, v.Name())
+	}
+	slices.Sort(f.StableViews)
+}
+
+func importedStableByteViews(path string) map[string]bool {
+	f, ok := facts.Lookup(path)
+	if !ok || len(f.StableViews) == 0 {
+		return nil
+	}
+	out := make(map[string]bool, len(f.StableViews))
+	for _, name := range f.StableViews {
+		out[name] = true
+	}
+	return out
 }
 
 func (z *zeroCopy) replacesIncoming(body *syntax.BlockStmt, v *types2.Var) bool {
@@ -433,18 +493,40 @@ func (z *zeroCopy) byteConversionsIn(roots []syntax.Node) map[*syntax.CallExpr]t
 }
 
 func (z *zeroCopy) recordPackageView(name *syntax.Name, origins map[*types2.Var]ctByteOrigin) {
-	v, ok := z.info.ObjectOf(name).(*types2.Var)
-	if !ok || v.Parent() != z.views.pkg.tpkg.Scope() || !z.isViewBytes(v.Type()) {
+	obj := z.info.ObjectOf(name)
+	v, ok := obj.(*types2.Var)
+	if !ok {
+		return
+	}
+	imported := z.views.importedStable != nil
+	view := z.isViewBytes(v.Type())
+	if imported && !view && z.views.importedStable[v.Name()] && z.isByteSlice(v.Type()) {
+		view = true
+	}
+	if !view {
+		return
+	}
+	if imported {
+		if v.Pkg() == nil || v.Pkg().Path() != z.views.ownerPath || v.Parent() != v.Pkg().Scope() {
+			return
+		}
+	} else if v.Parent() != z.views.pkg.tpkg.Scope() {
 		return
 	}
 	origin := origins[v]
 	if origin.defined || origin.blocked {
 		return
 	}
-	if z.views.stable == nil {
-		z.views.stable = z.views.prove()
+	stable := false
+	if imported {
+		stable = z.views.importedStable[v.Name()]
+	} else {
+		if z.views.stable == nil {
+			z.views.stable = z.views.prove()
+		}
+		stable = z.views.stable[v]
 	}
-	if z.views.stable[v] {
+	if stable {
 		origin.defined = true
 		origin.inputs = append(origin.inputs, nil)
 	} else {
