@@ -30,12 +30,12 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|ios|c] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package",
 	Short:     "generate native foreign-language bindings for a package",
 	Long: `
-Bind generates idiomatic Swift (iOS), Kotlin (Android), or C11 bindings for
-the exported API of one .lgo or .go library package and packages the native
-libraries they call.
+Bind generates idiomatic Swift (iOS), Kotlin (Android), C11, C++20, Rust,
+Python, or Node.js bindings for the exported API of one .lgo or .go library
+package and packages the native libraries they call.
 
 Parameters, fields, and results may be booleans, sized integers, int, uint,
 float32, float64, strings, []byte, slices, maps with basic keys, exported
@@ -48,17 +48,60 @@ call wired to task or coroutine cancellation. A result of iter.Seq[V] or
 iter.Seq2[V, error] generates a pull-backed Swift AsyncStream /
 AsyncThrowingStream or Kotlin Flow.
 
-The -target flag selects android, ios, or c. When omitted, ios is inferred
-from an .xcframework output path or an iOS -format, and android is used
-otherwise. The c target emits a C11 header, client wrapper, and pkg-config
-metadata over the native two-tier ABI; its formats are shared (default),
-static, and source. -prefix selects the native symbol prefix for C.
+The -target flag selects android, ios, c, cpp, rust, python, or nodejs.
+When omitted, ios is inferred from an .xcframework output path or an iOS
+-format, and android is used otherwise. -prefix selects the native symbol
+prefix for non-mobile targets.
+
+	-target android
+		Generates Kotlin bindings and 16 KiB-aligned Android shared
+		libraries. Supports -format aar (default, requires kotlinc)
+		and -format jni-source.
+	-target ios
+		Generates Swift bindings and an iOS Swift package or xcframework.
+		Supports -format swift-package (default) and -format xcframework.
+	-target c
+		Generates C11 header, client wrapper, and pkg-config metadata
+		over a two-tier ABI (register-direct scalar/handle calls and
+		zero-copy/stack-scratch binary wire calls). Supports -format
+		shared (default), -format static, and -format source.
+	-target cpp (or c++)
+		Generates a header-only C++20 wrapper (include/<prefix>.hpp),
+		companion C11 header, and pkg-config metadata with Result<T>,
+		typed exceptions, zero-copy string_view/span inputs, RAII
+		handles, CancelToken, and range-for Stream<T>. Supports -format
+		shared (default), -format static, and -format source.
+	-target rust
+		Generates a zero-dependency Rust 2021 Cargo crate (Cargo.toml,
+		build.rs, src/lib.rs) with safe Result<T, LogosError> wrappers,
+		Rust enum closed unions, Send + Sync + Drop handles,
+		CancelToken, and Iterator + Drop streams. Supports -format
+		shared (default), -format static, and -format source.
+	-target python
+		Generates a typed zero-dependency Python 3.10+ package
+		(pyproject.toml, <pkg>/__init__.py, <pkg>/_ffi.py, py.typed)
+		with pre-bound ctypes register-direct scalar calls, thread-local
+		1 KiB scratch buffers, @dataclass(slots=True) types, context
+		managers, asyncio cancellation, and sync/async Stream[T].
+		Supports -format shared (default) and -format source.
+	-target nodejs (or node)
+		Generates a zero-dependency Node-API package (package.json,
+		index.js, index.mjs, index.d.ts, and compiled <lib>.node addon)
+		with register-direct N-API C scalar callbacks, libuv
+		napi_async_work Promise methods, AbortSignal cancellation,
+		FinalizationRegistry + Symbol.dispose handles, and sync/async
+		Stream<T> iterators. Supports -format shared (or addon, default)
+		and -format source.
 
 The -format flag selects the output layout:
   aar            Android archive compiled with kotlinc (default for android)
   jni-source     jniLibs/<abi>/ and kotlin/ tree for Gradle projects
   xcframework    Apple .xcframework plus companion <Name>.swift (default for -o *.xcframework)
   swift-package  Self-contained Swift Package directory with Package.swift (default for ios)
+  shared         Native shared library or Node.js addon (default for non-mobile targets)
+  static         Native static library archive
+  source         Native binding sources without a compiled library
+  addon          Alias for shared with -target nodejs
 
 The -abi flag is a comma-separated list of target slices:
   android: arm64-v8a, x86_64, armeabi-v7a, x86 (default arm64-v8a,x86_64)
@@ -67,7 +110,8 @@ The -abi flag is a comma-separated list of target slices:
 The synthesized cgo bridge compiles in an isolated temporary workspace, so
 [build] cgo = "forbid" in the bound module remains intact. Android libraries
 align ELF load segments to 16 KiB; iOS packages emit a reachability-scoped
-PrivacyInfo.xcprivacy manifest.
+PrivacyInfo.xcprivacy manifest. -python-platform overrides the Python wheel
+platform tag when cross-generating a Python package.
 
 Each iOS binding embeds one Go runtime archive. Do not link two separately
 generated iOS bindings into one app: their Go runtime symbols conflict. Put
@@ -77,14 +121,15 @@ that facade until combined multi-package builds are supported.
 }
 
 var (
-	bindO         = CmdBind.Flag.String("o", "", "")
-	bindTarget    = CmdBind.Flag.String("target", "", "")
-	bindFormat    = CmdBind.Flag.String("format", "", "")
-	bindPrefix    = CmdBind.Flag.String("prefix", "", "")
-	bindABI       = CmdBind.Flag.String("abi", "", "")
-	bindJavaPkg   = CmdBind.Flag.String("javapkg", "", "")
-	bindSwiftMod  = CmdBind.Flag.String("swiftmod", "", "")
-	bindClasspath = CmdBind.Flag.String("classpath", "", "")
+	bindO              = CmdBind.Flag.String("o", "", "")
+	bindTarget         = CmdBind.Flag.String("target", "", "")
+	bindFormat         = CmdBind.Flag.String("format", "", "")
+	bindPrefix         = CmdBind.Flag.String("prefix", "", "")
+	bindABI            = CmdBind.Flag.String("abi", "", "")
+	bindJavaPkg        = CmdBind.Flag.String("javapkg", "", "")
+	bindSwiftMod       = CmdBind.Flag.String("swiftmod", "", "")
+	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
+	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
 )
 
 func Register(root *base.Command) {
