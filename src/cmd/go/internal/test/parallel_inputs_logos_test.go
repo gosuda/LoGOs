@@ -349,8 +349,8 @@ func TestParallelInputsErrorOrder(t *testing.T) {
 	compareTestInputs(t, a, prefix+"unknown op\nopen first\n", errBadTestInputs)
 
 	inputs := []testInput{{op: "open", name: first}, {op: "open", name: second}}
-	inputs[1].resolve(a.Package.Root)
-	inputs[0].resolve(a.Package.Root)
+	inputs[1].resolve(t.Context(), a.Package.Root)
+	inputs[0].resolve(t.Context(), a.Package.Root)
 	if inputs[1].err != errFileTooNew || inputs[0].err != errFileTooNew {
 		t.Fatalf("failed to produce two freshness errors: %+v", inputs)
 	}

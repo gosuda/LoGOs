@@ -43,6 +43,8 @@ func TestLogosGoDriver(t *testing.T) {
 		args   []string
 		status int
 	}{
+		{"NoArgs", nil, 2},
+		{"ShortHelp", []string{"-h"}, 2},
 		{"Version", []string{"version"}, 0},
 		{"Help", []string{"help", "build"}, 0},
 		{"Chdir", []string{"-C", "nested module", "list", "-f", "{{.ImportPath}} {{.Name}}", "."}, 0},

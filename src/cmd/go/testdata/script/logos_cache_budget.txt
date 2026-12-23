@@ -1,0 +1,117 @@
+[short] skip 'builds fmt into a private cache'
+
+env GOTOOLCHAIN=local
+env GOCACHE=$WORK/cache
+env LOGOSCACHEBUDGET=1MiB
+
+go build ./a &
+logos build ./b &
+go list -export -f '{{.Export}}' ./c &
+wait
+
+go list -export -f '{{.Export}}' ./a ./b ./c
+cp stdout exports.txt
+rm $WORK/cache/logos-sweep.txt
+go build ./a
+logos build ./b
+go run check.go exports.txt
+stdout '^3 exports readable$'
+exists $WORK/cache/logos-sweep.txt
+grep ' backoff$' $WORK/cache/logos-sweep.txt
+
+env LOGOSCACHEBUDGET=never
+! go build ./a
+stderr 'invalid LOGOSCACHEBUDGET value "never"'
+
+env LOGOSCACHEBUDGET=off
+env GOCACHE=$WORK/plain
+go build ./d
+! exists $WORK/plain/logos-sweep.txt
+env GOCACHE=$WORK/checkcache
+go run checkactive.go $WORK/plain/logos-active
+stdout '^no active cache leases$'
+
+# A metadata-only export listing must not initialize or require the build cache.
+env GOCACHE=off
+go list -export unsafe
+stdout '^unsafe$'
+
+-- go.mod --
+module example.com/budget
+
+go 1.27
+
+-- a/a.go --
+package a
+
+import "fmt"
+
+func A() string { return fmt.Sprint("a") }
+
+-- b/b.go --
+package b
+
+import "fmt"
+
+func B() string { return fmt.Sprint("b") }
+
+-- c/c.go --
+package c
+
+import "fmt"
+
+func C() string { return fmt.Sprint("c") }
+
+-- d/d.go --
+package d
+
+-- checkactive.go --
+//go:build ignore
+
+package main
+
+import (
+	"fmt"
+	"log"
+	"os"
+)
+
+func main() {
+	entries, err := os.ReadDir(os.Args[1])
+	if err != nil && !os.IsNotExist(err) {
+		log.Fatal(err)
+	}
+	if len(entries) != 0 {
+		log.Fatalf("%d active cache leases", len(entries))
+	}
+	fmt.Println("no active cache leases")
+}
+
+-- check.go --
+
+//go:build ignore
+
+package main
+
+import (
+	"bufio"
+	"fmt"
+	"log"
+	"os"
+)
+
+func main() {
+	f, err := os.Open(os.Args[1])
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer f.Close()
+	n := 0
+	for s := bufio.NewScanner(f); s.Scan(); n++ {
+		data, err := os.ReadFile(s.Text())
+		if err != nil || len(data) == 0 {
+			log.Fatalf("export %q: %d bytes, %v", s.Text(), len(data), err)
+		}
+	}
+	fmt.Println(n, "exports readable")
+}

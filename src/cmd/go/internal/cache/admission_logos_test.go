@@ -200,15 +200,36 @@ func TestReserveOptionalHistoryBound(t *testing.T) {
 	mustReserveWrite(t, c, z, 100)(false, 0)
 }
 
+func TestReserveOptionalExecutableSeparatesOutputs(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 1600, 64)
+	key := admissionKey(41)
+	out1 := OutputID(dummyID(9101))
+	out2 := OutputID(dummyID(9102))
+	if release, admitted := c.reserveOptionalExecutable(key, 700, &out1); admitted {
+		release(false, 0)
+		t.Fatal("first-seen executable admitted")
+	}
+	release1, admitted1 := c.reserveOptionalExecutable(key, 700, &out1)
+	if !admitted1 {
+		t.Fatal("second sighting of the first output rejected")
+	}
+	defer release1(false, 0)
+	if release2, admitted2 := c.reserveOptionalExecutable(key, 700, &out2); admitted2 {
+		release2(false, 0)
+		t.Fatal("a distinct concurrent output shared the first output's reservation")
+	}
+}
+
 func TestReserveOptionalExecutableSharesTotal(t *testing.T) {
 	dir := t.TempDir()
 	c := openTrialCache(t, dir, 2000, 64)
 	execKey := admissionKey(31)
-	if release, admitted := c.reserveOptionalExecutable(execKey, 700); admitted {
+	if release, admitted := c.reserveOptionalExecutable(execKey, 700, nil); admitted {
 		release(false, 0)
 		t.Fatal("first-seen executable admitted")
 	}
-	release, admitted := c.reserveOptionalExecutable(execKey, 700)
+	release, admitted := c.reserveOptionalExecutable(execKey, 700, nil)
 	if !admitted {
 		t.Fatal("second-sight executable rejected")
 	}
@@ -862,6 +883,58 @@ func TestReserveOptionalIdenticalKeySingleCharge(t *testing.T) {
 	})
 }
 
+func TestOptionalAllocatedFootprintUsesBlocks(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if !c.configureOptionalBudgetTrial(1<<20, 64, nil) {
+		t.Fatal("configureOptionalBudgetTrial = false")
+	}
+	key := admissionKey(118)
+	if _, _, err := c.Put(key, bytes.NewReader([]byte{1})); err != nil {
+		t.Fatal(err)
+	}
+	var measured fileMeasurement
+	var totalAllocated int64
+	if err := listManagedFiles(dir, func(f managedFile) {
+		totalAllocated += f.size.allocated
+		if !f.action {
+			measured = f.size
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if measured.estimated {
+		t.Skip("filesystem does not report allocated blocks")
+	}
+	_, allocated, _, _, _, err := c.budget.Load().usageLocked(ActionID{}, unknownOutputTag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if allocated != totalAllocated || allocated == measured.logical {
+		t.Fatalf("allocated usage = %d, want managed total %d above logical %d", allocated, totalAllocated, measured.logical)
+	}
+}
+
+func TestOptionalLargeWriteHistorySurvivesProcessMemory(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 2000, 64)
+	key := admissionKey(117)
+	mustRejectWrite(t, c, key, 900)
+	b := c.budget.Load()
+	b.mu.Lock()
+	clear(b.seen)
+	for i := range b.ring {
+		b.ring[i] = ActionID{}
+	}
+	b.ringHead = 0
+	b.mu.Unlock()
+	mustReserveWrite(t, c, key, 900)(false, 0)
+}
+
 func TestOptionalBudgetDuplicateReleaseOrder(t *testing.T) {
 	c := openTrialCache(t, t.TempDir(), 1000, 64)
 	key, probe := admissionKey(110), admissionKey(111)
@@ -1097,4 +1170,33 @@ func TestOptionalPendingSharedAcrossProcesses(t *testing.T) {
 		t.Fatal("pending helper did not exit")
 	}
 	mustReserveWrite(t, c, probe, 700)(false, 0)
+}
+
+func TestRecordOptionalSightingBoundedHistory(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 1<<20, 2)
+	keys := []ActionID{admissionKey(201), admissionKey(202), admissionKey(203)}
+	now := time.Now()
+	for i, key := range keys {
+		c.recordExecutableSighting(key, 100000)
+		matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%x-*", key)))
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("sighting %d files = %v, err = %v, want 1", i, matches, err)
+		}
+		when := now.Add(time.Duration(i) * time.Minute)
+		if err := os.Chtimes(matches[0], when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, "*")); err != nil || len(matches) != 2 {
+		t.Fatalf("sighting files after bound = %v, err = %v, want 2", matches, err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%x-*", keys[0]))); err != nil || len(matches) != 0 {
+		t.Fatalf("oldest sighting files = %v, err = %v, want none", matches, err)
+	}
+	release, admitted := c.reserveOptionalExecutable(keys[2], 100000, nil)
+	if !admitted {
+		t.Fatal("newest sighting did not admit reserve")
+	}
+	release(false, 0)
 }

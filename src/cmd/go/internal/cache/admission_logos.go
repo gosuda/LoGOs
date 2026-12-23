@@ -26,6 +26,7 @@ const (
 	maxSmallOptionalBytes     = int64(4 << 20)
 	maxSharedOptionalBudgets  = 32
 	optionalPendingDirName    = "optional-pending"
+	optionalHistoryDirName    = "optional-history"
 	optionalBudgetLockName    = "optional-budget.lock"
 	optionalOutputLockDirName = "optional-output-locks"
 	optionalOutputLockStripes = 256
@@ -40,6 +41,7 @@ type optionalCopyKind int
 const (
 	optionalCopyArchive optionalCopyKind = iota
 	optionalCopyExecutable
+	optionalCopySighting
 )
 
 type optionalMeasure func(visit func(path string, size int64)) error
@@ -67,10 +69,25 @@ var (
 func releaseOptionalNoop(bool, int64) {}
 
 func canonicalCacheDir(dir string) string {
-	if abs, err := filepath.Abs(dir); err == nil {
-		return filepath.Clean(abs)
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
 	}
-	return filepath.Clean(dir)
+	abs = filepath.Clean(abs)
+	cur := abs
+	var suffix []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{resolved}, suffix...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs
+		}
+		suffix = append([]string{filepath.Base(cur)}, suffix...)
+		cur = parent
+	}
 }
 
 func sharedOptionalBudget(dir string, create bool) *optionalBudget {
@@ -142,18 +159,80 @@ func satAddInt64(a, b int64) int64 {
 	return a + b
 }
 
-func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64) bool {
-	_, seen := b.seen[key]
-	if !seen {
-		if len(b.seen) == len(b.ring) {
-			delete(b.seen, b.ring[b.ringHead])
-		}
-		b.ring[b.ringHead] = key
-		b.ringHead = (b.ringHead + 1) % len(b.ring)
-		b.seen[key] = struct{}{}
+func (b *optionalBudget) smallOptionalPayload() int64 {
+	return min(max(1, b.limit/32), maxSmallOptionalBytes)
+}
+
+func (b *optionalBudget) rememberKeyLocked(key ActionID) bool {
+	if _, ok := b.seen[key]; ok {
+		return true
 	}
-	small := min(max(1, b.limit/32), maxSmallOptionalBytes)
-	return used <= b.limit-charge && (payload <= small || seen)
+	if len(b.seen) == len(b.ring) {
+		delete(b.seen, b.ring[b.ringHead])
+	}
+	b.ring[b.ringHead] = key
+	b.ringHead = (b.ringHead + 1) % len(b.ring)
+	b.seen[key] = struct{}{}
+	return false
+}
+
+func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64, persistentSeen bool) bool {
+	seen := b.rememberKeyLocked(key)
+	return used <= b.limit-charge && (payload <= b.smallOptionalPayload() || seen || persistentSeen)
+}
+
+func (b *optionalBudget) optionalHistoryPath(key ActionID) string {
+	return filepath.Join(b.dir, optionalHistoryDirName, hex.EncodeToString(key[:]))
+}
+
+func (b *optionalBudget) optionalHistorySeen(key ActionID) bool {
+	info, err := os.Stat(b.optionalHistoryPath(key))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// noteOptionalHistory records large writes best-effort. A later command can
+// then recognize a repeated artifact after this process's in-memory ring is gone.
+func (b *optionalBudget) noteOptionalHistory(key ActionID) {
+	slots := len(b.ring)
+	if slots == 0 {
+		return
+	}
+	dir := filepath.Join(b.dir, optionalHistoryDirName)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return
+	}
+	path := b.optionalHistoryPath(key)
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		if err := os.WriteFile(path, nil, 0o666); err != nil {
+			return
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= slots {
+		return
+	}
+	type historyFile struct {
+		name    string
+		modtime time.Time
+	}
+	files := make([]historyFile, 0, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			files = append(files, historyFile{entry.Name(), info.ModTime()})
+		}
+	}
+	for len(files) > slots {
+		oldest := 0
+		for i := range files {
+			if files[i].modtime.Before(files[oldest].modtime) {
+				oldest = i
+			}
+		}
+		os.Remove(filepath.Join(dir, files[oldest].name))
+		files = append(files[:oldest], files[oldest+1:]...)
+	}
 }
 
 func optionalOutputTag(out *OutputID) string {
@@ -187,28 +266,29 @@ func optionalOwnerGone(token string) bool {
 }
 
 func (b *optionalBudget) walkLocked(visit func(path string, size int64)) error {
+	return b.walkUsageLocked(func(path string, logical, _ int64) {
+		visit(path, logical)
+	})
+}
+
+func (b *optionalBudget) walkUsageLocked(visit func(path string, logical, allocated int64)) error {
 	if b.measure != nil {
-		return b.measure(visit)
+		return b.measure(func(path string, size int64) {
+			visit(path, size, size)
+		})
 	}
-	return filepath.WalkDir(b.dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return err
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			visit(path, info.Size())
-		}
-		return nil
+	return listManagedFiles(b.dir, func(f managedFile) {
+		visit(f.path, f.size.logical, f.size.allocated)
 	})
 }
 
 func optionalOutputFileTag(path string) (string, bool) {
 	name := filepath.Base(path)
 	if len(name) != hexSize+len(optionalOutputFileSuffix) || !strings.HasSuffix(name, optionalOutputFileSuffix) {
-		return "", false
+		name = filepath.Base(filepath.Dir(path))
+		if len(name) != hexSize+len(optionalOutputFileSuffix) || !strings.HasSuffix(name, optionalOutputFileSuffix) {
+			return "", false
+		}
 	}
 	return name[:hexSize], true
 }
@@ -249,6 +329,11 @@ func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool,
 	if m.index, err = parseOptionalCharge(parts[3]); err != nil {
 		return m, false, err
 	}
+	kind, err := strconv.Atoi(parts[4])
+	if err != nil || kind < int(optionalCopyArchive) || kind > int(optionalCopySighting) {
+		return m, false, fmt.Errorf("invalid optional reservation %q", e.Name())
+	}
+	m.kind = optionalCopyKind(kind)
 	if (m.payload == 0 && m.index == 0) || m.payload > math.MaxInt64-m.index {
 		return m, false, fmt.Errorf("invalid optional reservation %q", e.Name())
 	}
@@ -266,11 +351,11 @@ func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool,
 	return m, true, nil
 }
 
-func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, present int64, err error) {
+func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated, same, present int64, sighted bool, err error) {
 	dir := filepath.Join(b.dir, optionalPendingDirName)
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, false, err
 	}
 	type owner struct {
 		key ActionID
@@ -285,9 +370,15 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 	for _, e := range entries {
 		m, live, err := readOptionalMarker(dir, e)
 		if err != nil {
-			return 0, 0, 0, err
+			return 0, 0, 0, 0, false, err
 		}
 		if !live {
+			continue
+		}
+		if m.kind == optionalCopySighting {
+			if m.key == key {
+				sighted = true
+			}
 			continue
 		}
 		o := owner{m.key, m.tag}
@@ -304,16 +395,17 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 			stored[m.tag] = 0
 		}
 	}
-	err = b.walkLocked(func(path string, size int64) {
-		used = satAddInt64(used, size)
+	err = b.walkUsageLocked(func(path string, logical, blocks int64) {
+		used = satAddInt64(used, logical)
+		allocated = satAddInt64(allocated, blocks)
 		if t, ok := optionalOutputFileTag(path); ok {
 			if _, tracked := stored[t]; tracked {
-				stored[t] = size
+				stored[t] = logical
 			}
 		}
 	})
 	if err != nil {
-		return 0, 0, 0, err
+		return 0, 0, 0, 0, false, err
 	}
 	b.committedTracked = used
 	for o, c := range owners {
@@ -327,7 +419,7 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, same, pres
 			same = charge
 		}
 	}
-	return used, same, stored[tag], nil
+	return used, allocated, same, stored[tag], sighted, nil
 }
 
 func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind, out *OutputID) (settle func(bool, int64), admitted bool) {
@@ -370,12 +462,16 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 		return optionalReservation{}, false
 	}
 	defer unlock()
-	used, same, present, err := b.usageLocked(m.key, m.tag)
+	used, allocated, same, present, sighted, err := b.usageLocked(m.key, m.tag)
 	if err != nil {
 		return optionalReservation{}, false
 	}
+	c.noteFootprint(allocated)
+	if m.kind == optionalCopyExecutable && sighted {
+		b.rememberKeyLocked(m.key)
+	}
 	missing := m.payload
-	if m.tag != unknownOutputTag {
+	if m.tag != unknownOutputTag && m.kind != optionalCopyExecutable {
 		if missing = max(0, m.payload-present); missing == 0 {
 			m.payload = 0
 		}
@@ -387,8 +483,16 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 	if same > 0 {
 		unshared = 0
 	}
-	if !b.admitLocked(m.key, unshared, max(0, charged-same), used) {
+	large := unshared > b.smallOptionalPayload()
+	persistentSeen := large && b.optionalHistorySeen(m.key)
+	if !b.admitLocked(m.key, unshared, max(0, charged-same), used, persistentSeen) {
+		if large {
+			b.noteOptionalHistory(m.key)
+		}
 		return optionalReservation{}, false
+	}
+	if large {
+		b.noteOptionalHistory(m.key)
 	}
 	r := optionalReservation{marker: m}
 	if charged > 0 {
@@ -435,12 +539,15 @@ func (c *DiskCache) settleOptional(b *optionalBudget, r optionalReservation, com
 	if err := c.recordOptionalCommitLocked(b, r, actual); err != nil {
 		return
 	}
-	if _, _, _, err := b.usageLocked(r.marker.key, r.marker.tag); err != nil {
+	if _, _, _, _, _, err := b.usageLocked(r.marker.key, r.marker.tag); err != nil {
 		b.committedTracked = -1
 	}
 }
 
 func (c *DiskCache) recordOptionalCommitLocked(b *optionalBudget, r optionalReservation, actual int64) error {
+	if r.marker.kind == optionalCopyExecutable {
+		b.removeSightingsLocked(r.marker.key)
+	}
 	_, err := os.Stat(c.fileName(r.marker.key, "a"))
 	if err == nil {
 		return os.Remove(r.path)
@@ -459,6 +566,142 @@ func (c *DiskCache) reserveOptionalWrite(key ActionID, size int64) (func(bool, i
 	return c.reserveOptional(key, size, optionalCopyArchive, nil)
 }
 
-func (c *DiskCache) reserveOptionalExecutable(key ActionID, size int64) (func(bool, int64), bool) {
-	return c.reserveOptional(key, size, optionalCopyExecutable, nil)
+func (c *DiskCache) reserveOptionalExecutable(key ActionID, size int64, out *OutputID) (func(bool, int64), bool) {
+	return c.reserveOptional(key, size, optionalCopyExecutable, out)
+}
+
+type optionalSighting struct {
+	path    string
+	key     ActionID
+	modTime time.Time
+}
+
+func (b *optionalBudget) sightingsLocked() ([]optionalSighting, error) {
+	dir := filepath.Join(b.dir, optionalPendingDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []optionalSighting
+	for _, e := range entries {
+		m, live, err := readOptionalMarker(dir, e)
+		if err != nil || !live || m.kind != optionalCopySighting {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, optionalSighting{path: filepath.Join(dir, e.Name()), key: m.key, modTime: info.ModTime()})
+	}
+	return out, nil
+}
+
+func (b *optionalBudget) removeSightingsLocked(key ActionID) {
+	sightings, err := b.sightingsLocked()
+	if err != nil {
+		return
+	}
+	for _, s := range sightings {
+		if s.key == key {
+			os.Remove(s.path)
+		}
+	}
+}
+
+func (b *optionalBudget) pruneSightingsLocked(sightings []optionalSighting, bound int) {
+	for bound > 0 {
+		keys := make(map[ActionID]struct{})
+		for _, s := range sightings {
+			keys[s.key] = struct{}{}
+		}
+		if len(keys) < bound {
+			return
+		}
+		oldest := sightings[0]
+		for _, s := range sightings[1:] {
+			if s.modTime.Before(oldest.modTime) || (s.modTime.Equal(oldest.modTime) && s.path < oldest.path) {
+				oldest = s
+			}
+		}
+		var kept []optionalSighting
+		for _, s := range sightings {
+			if s.key == oldest.key {
+				os.Remove(s.path)
+				continue
+			}
+			kept = append(kept, s)
+		}
+		sightings = kept
+	}
+}
+
+func (c *DiskCache) recordOptionalSighting(key ActionID, size int64) {
+	if !c.optionalBudgetEnabled() {
+		return
+	}
+	b := c.budget.Load()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rememberKeyLocked(key)
+	unlock, err := b.lock.Lock()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	sightings, err := b.sightingsLocked()
+	if err != nil {
+		return
+	}
+	for _, s := range sightings {
+		if s.key == key {
+			return
+		}
+	}
+	b.pruneSightingsLocked(sightings, len(b.ring))
+	dir := filepath.Join(b.dir, optionalPendingDirName)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return
+	}
+	m := optionalMarker{key: key, tag: unknownOutputTag, payload: max(size, 0), index: entrySize, kind: optionalCopySighting}
+	f, err := os.OpenFile(filepath.Join(dir, m.name(optionalCommittedToken)), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
+	if err != nil {
+		return
+	}
+	f.Close()
+}
+
+func ClearOptionalSightings(dir string) error {
+	canonicalDir := canonicalCacheDir(dir)
+	if _, err := os.Stat(canonicalDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	b := &optionalBudget{dir: canonicalDir, lock: lockedfile.MutexAt(filepath.Join(canonicalDir, optionalBudgetLockName))}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	unlock, err := b.lock.Lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	sightings, err := b.sightingsLocked()
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, s := range sightings {
+		if err := os.Remove(s.path); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if err := os.RemoveAll(filepath.Join(canonicalDir, optionalHistoryDirName)); err != nil && firstErr == nil {
+		firstErr = err
+	}
+	return firstErr
 }

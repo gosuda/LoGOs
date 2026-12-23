@@ -220,6 +220,43 @@ func TestGroupSeqBufferedFailuresKeepInputOrderOnCancel(t *testing.T) {
 	})
 }
 
+func TestGroupSeqConsumerStopDiscardsALaterFailure(t *testing.T) {
+	for name, entry := range map[string]func(context.Context, int, iter.Seq[int], func(context.Context, int) (int, bool, error)) iter.Seq2[int, error]{
+		"ordered":   GroupSeq[int, int, LeaveResultOpen[int]],
+		"unordered": GroupSeqUnordered[int, int, LeaveResultOpen[int]],
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				later := errors.New("later failure")
+				started := make(chan struct{})
+				var failed atomic.Bool
+				src := func(yield func(int) bool) {
+					if yield(0) {
+						yield(1)
+					}
+				}
+				seq := entry(t.Context(), 2, src, func(ctx context.Context, i int) (int, bool, error) {
+					if i == 0 {
+						<-started
+						return 42, true, nil
+					}
+					close(started)
+					<-ctx.Done()
+					failed.Store(true)
+					return 0, false, later
+				})
+				d := finished(t, startStage(seq, func(int) bool { return false }))
+				if !failed.Load() {
+					t.Fatal("the range ended before the later worker failed")
+				}
+				if !slices.Equal(d.rs, []int{42}) || d.err != nil || d.pan != nil {
+					t.Fatalf("results = %v, err = %v, panic = %v, want [42] and the later failure discarded", d.rs, d.err, d.pan)
+				}
+			})
+		})
+	}
+}
+
 func TestGroupSeqDeliversFinishedResultsWhenTheSourceYields(t *testing.T) {
 	for name, entry := range map[string]func(context.Context, iter.Seq[int], func(context.Context, int) (int, bool, error)) iter.Seq2[int, error]{
 		"seq": func(ctx context.Context, src iter.Seq[int], f func(context.Context, int) (int, bool, error)) iter.Seq2[int, error] {

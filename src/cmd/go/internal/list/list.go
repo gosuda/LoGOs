@@ -774,6 +774,9 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		b.Do(ctx, a)
 		logosPrepareExports(ctx, b, pkgs)
 		logosPropagateIncomplete(pkgs)
+		if *listExport || *listCompiled {
+			cache.FinishDefaultReuseSweep()
+		}
 	}
 
 	for _, p := range pkgs {
