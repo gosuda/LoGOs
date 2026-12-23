@@ -136,6 +136,8 @@ func pythonWheelPlatform(goos, goarch string) string {
 		arch = "i686"
 	case "arm":
 		arch = "armv7l"
+	case "loong64":
+		arch = "loongarch64"
 	}
 	switch goos {
 	case "linux":
@@ -157,6 +159,8 @@ func pythonWheelPlatform(goos, goarch string) string {
 		case "arm64":
 			return "win_arm64"
 		}
+	case "freebsd":
+		return ""
 	}
 	if goos == "" || goarch == "" {
 		return ""
@@ -165,16 +169,20 @@ func pythonWheelPlatform(goos, goarch string) string {
 }
 
 func generatePythonBindings(s *nativeSchema) *pythonArtifacts {
-	return generatePythonBindingsForTarget(s, "", "")
+	return generatePythonBindingsForWheelTag(s, "")
 }
 
 func generatePythonBindingsForTarget(s *nativeSchema, goos, goarch string) *pythonArtifacts {
+	return generatePythonBindingsForWheelTag(s, pythonWheelPlatform(goos, goarch))
+}
+
+func generatePythonBindingsForWheelTag(s *nativeSchema, platformTag string) *pythonArtifacts {
 	pkgDir := pyIdent(s.CPrefix)
 	g := &pyGen{
 		s:            s,
 		p:            s.CPrefix,
 		pkgDir:       pkgDir,
-		platformTag:  pythonWheelPlatform(goos, goarch),
+		platformTag:  platformTag,
 		codecIDs:     map[string]int{},
 		typeNames:    map[pyTypeKey]string{},
 		variantNames: map[*unionVariant]string{},
@@ -639,6 +647,9 @@ func (g *pyGen) emitCallable(dst *strings.Builder, op *bindFunc, names pyCallabl
 	}
 	for i := range op.Results {
 		reserved[fmt.Sprintf("r%d", i)] = true
+	}
+	if op.Recv == nil && names.async != "" {
+		reserved[names.sync] = true
 	}
 	pNames := uniquePyIdents(rawP, reserved)
 	fnName := names.sync
