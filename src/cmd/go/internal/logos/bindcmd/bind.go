@@ -2,32 +2,27 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// Package bindcmd implements "logos bind" for native, Android, and iOS targets.
 package bindcmd
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
-	"debug/elf"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"go/ast"
-	"go/importer"
-	"go/parser"
-	"go/token"
-	"go/types"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
-	"cmd/go/internal/fsys"
 	"cmd/go/internal/gover"
 	"cmd/internal/quoted"
 
@@ -35,18 +30,36 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c|cpp|rust|python|nodejs] [-format aar|jni-source|shared|static|addon|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] [-python-platform tag] -o output package",
-	Short:     "generate native or Android bindings for a package",
+	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package",
+	Short:     "generate native foreign-language bindings for a package",
 	Long: `
-Bind generates foreign-language bindings for the exported declarations of
-one .lgo or .go library package and builds the library they call.
+Bind generates idiomatic Swift (iOS), Kotlin (Android), C11, C++20, Rust,
+Python, or Node.js bindings for the exported API of one .lgo or .go library
+package and packages the native libraries they call.
 
-Targets:
+Parameters, fields, and results may be booleans, sized integers, int, uint,
+float32, float64, strings, []byte, slices, maps with basic keys, exported
+value structs (including unit structs), option types T?, .lgo closed unions,
+and exported pointer handle types *T together with their exported methods.
+A function or method returns at most one value besides an optional final
+error, surfaced as LogosGoError in Swift and LogosGoException in Kotlin.
+A leading context.Context generates a Swift async throws or Kotlin suspend
+call wired to task or coroutine cancellation. A result of iter.Seq[V] or
+iter.Seq2[V, error] generates a pull-backed Swift AsyncStream /
+AsyncThrowingStream or Kotlin Flow.
 
-	-target android (default)
+The -target flag selects android, ios, c, cpp, rust, python, or nodejs.
+When omitted, ios is inferred from an .xcframework output path or an iOS
+-format, and android is used otherwise. -prefix selects the native symbol
+prefix for non-mobile targets.
+
+	-target android
 		Generates Kotlin bindings and 16 KiB-aligned Android shared
 		libraries. Supports -format aar (default, requires kotlinc)
 		and -format jni-source.
+	-target ios
+		Generates Swift bindings and an iOS Swift package or xcframework.
+		Supports -format swift-package (default) and -format xcframework.
 	-target c
 		Generates C11 header, client wrapper, and pkg-config metadata
 		over a two-tier ABI (register-direct scalar/handle calls and
@@ -80,22 +93,41 @@ Targets:
 		Stream<T> iterators. Supports -format shared (or addon, default)
 		and -format source.
 
-Native targets support booleans, sized integers, int/uint, floats, strings,
-byte slices, slices, fixed-size arrays, maps with basic keys, exported value
-structs (including recursive structs), options (T? and *T?), LoGOs closed
-unions, multi-value results, stateful *Handle receivers with methods,
-leading context.Context cancellation tokens, and iter.Seq / iter.Seq2 pull
-streams.
+The -format flag selects the output layout:
+  aar            Android archive compiled with kotlinc (default for android)
+  jni-source     jniLibs/<abi>/ and kotlin/ tree for Gradle projects
+  xcframework    Apple .xcframework plus companion <Name>.swift (default for -o *.xcframework)
+  swift-package  Self-contained Swift Package directory with Package.swift (default for ios)
+  shared         Native shared library or Node.js addon (default for non-mobile targets)
+  static         Native static library archive
+  source         Native binding sources without a compiled library
+  addon          Alias for shared with -target nodejs
+
+The -abi flag is a comma-separated list of target slices:
+  android: arm64-v8a, x86_64, armeabi-v7a, x86 (default arm64-v8a,x86_64)
+  ios:     ios-arm64, ios-arm64-simulator, ios-x86_64-simulator (default all three)
+
+The synthesized cgo bridge compiles in an isolated temporary workspace, so
+[build] cgo = "forbid" in the bound module remains intact. Android libraries
+align ELF load segments to 16 KiB; iOS packages emit a reachability-scoped
+PrivacyInfo.xcprivacy manifest. -python-platform overrides the Python wheel
+platform tag when cross-generating a Python package.
+
+Each iOS binding embeds one Go runtime archive. Do not link two separately
+generated iOS bindings into one app: their Go runtime symbols conflict. Put
+APIs that must coexist in one app behind a single facade package and bind
+that facade until combined multi-package builds are supported.
 	`,
 }
 
 var (
 	bindO              = CmdBind.Flag.String("o", "", "")
-	bindTarget         = CmdBind.Flag.String("target", "android", "")
+	bindTarget         = CmdBind.Flag.String("target", "", "")
 	bindFormat         = CmdBind.Flag.String("format", "", "")
 	bindPrefix         = CmdBind.Flag.String("prefix", "", "")
-	bindABI            = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
+	bindABI            = CmdBind.Flag.String("abi", "", "")
 	bindJavaPkg        = CmdBind.Flag.String("javapkg", "", "")
+	bindSwiftMod       = CmdBind.Flag.String("swiftmod", "", "")
 	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
 	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
 )
@@ -105,71 +137,216 @@ func Register(root *base.Command) {
 	root.Commands = append(root.Commands, CmdBind)
 }
 
-var abiArch = map[string]string{
-	"arm64-v8a":   "arm64",
-	"x86_64":      "amd64",
-	"armeabi-v7a": "arm",
-	"x86":         "386",
+type targetKind string
+
+const (
+	targetAndroid targetKind = "android"
+	targetIOS     targetKind = "ios"
+)
+
+const androidPageSize = 16384
+
+type sliceSpec struct {
+	name      string
+	goos      string
+	goarch    string
+	appleArch string
+	simulator bool
 }
 
-const pageSize = 16384
-
-type listedPackage struct {
-	ImportPath      string
-	Name            string
-	Dir             string
-	Export          string
-	Standard        bool
-	DepOnly         bool
-	CompiledGoFiles []string
-	ImportMap       map[string]string
-	Module          *struct {
-		Path string
-		Dir  string
-		Main bool
-	}
+var androidSlices = map[string]sliceSpec{
+	"arm64-v8a":   {name: "arm64-v8a", goos: "android", goarch: "arm64"},
+	"x86_64":      {name: "x86_64", goos: "android", goarch: "amd64"},
+	"armeabi-v7a": {name: "armeabi-v7a", goos: "android", goarch: "arm"},
+	"x86":         {name: "x86", goos: "android", goarch: "386"},
 }
 
-type binding struct {
-	*bindings
-	javaPkg    string
-	library    string
-	modulePath string
-	roots      []string
+var iosSlices = map[string]sliceSpec{
+	"ios-arm64":            {name: "ios-arm64", goos: "ios", goarch: "arm64", appleArch: "arm64"},
+	"arm64":                {name: "ios-arm64", goos: "ios", goarch: "arm64", appleArch: "arm64"},
+	"ios-arm64-simulator":  {name: "ios-arm64-simulator", goos: "ios", goarch: "arm64", appleArch: "arm64", simulator: true},
+	"ios-x86_64-simulator": {name: "ios-x86_64-simulator", goos: "ios", goarch: "amd64", appleArch: "x86_64", simulator: true},
+	"x86_64":               {name: "ios-x86_64-simulator", goos: "ios", goarch: "amd64", appleArch: "x86_64", simulator: true},
+	"amd64":                {name: "ios-x86_64-simulator", goos: "ios", goarch: "amd64", appleArch: "x86_64", simulator: true},
+}
+
+type options struct {
+	output    string
+	target    string
+	format    string
+	abi       string
+	javaPkg   string
+	swiftMod  string
+	classpath string
+}
+
+type config struct {
+	output    string
+	target    targetKind
+	format    string
+	slices    []sliceSpec
+	javaPkg   string
+	swiftMod  string
+	classpath string
+}
+
+type preparedPlan struct {
+	cfg            *config
+	library        string
+	modulePath     string
+	symPrefix      string
+	javaPkg        string
+	swiftMod       string
+	cModule        string
+	roots          []string
+	bridge         []byte
+	jniShim        []byte
+	kotlin         []byte
+	cHeader        []byte
+	swift          []byte
+	privacyReasons []privacyCategory
 }
 
 func runBind(ctx context.Context, cmd *base.Command, args []string) {
 	if len(args) != 1 || *bindO == "" {
 		base.Fatalf("usage: %s", cmd.UsageLine)
 	}
-	if err := run(ctx, args[0]); err != nil {
+	if isNativeTarget(canonicalTarget(*bindTarget)) {
+		defer cleanupNormalizedOverlays()
+		if err := initBindOverlay(); err != nil {
+			base.Fatalf("logos bind: loading source overlay: %v", err)
+		}
+		output, err := filepath.Abs(*bindO)
+		if err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		target := canonicalTarget(*bindTarget)
+		format, err := checkNativeFlags(target, *bindFormat)
+		if err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		if err := runNative(ctx, target, format, args[0], output); err != nil {
+			base.Fatalf("logos bind: %v", err)
+		}
+		return
+	}
+	opts := options{
+		output:    *bindO,
+		target:    *bindTarget,
+		format:    *bindFormat,
+		abi:       *bindABI,
+		javaPkg:   *bindJavaPkg,
+		swiftMod:  *bindSwiftMod,
+		classpath: *bindClasspath,
+	}
+	if err := executeBind(ctx, opts, args[0]); err != nil {
 		base.Fatalf("logos bind: %v", err)
 	}
 }
 
-func run(ctx context.Context, pattern string) error {
-	defer cleanupNormalizedOverlays()
-	if err := initBindOverlay(); err != nil {
-		return fmt.Errorf("loading source overlay: %w", err)
+func resolveConfig(opts options) (*config, error) {
+	if opts.output == "" {
+		return nil, errors.New("missing -o output path")
 	}
-	target := canonicalTarget(*bindTarget)
-	output, err := filepath.Abs(*bindO)
+	absOut, err := filepath.Abs(opts.output)
 	if err != nil {
-		return err
-	}
-	if isNativeTarget(target) {
-		format, err := checkNativeFlags(target, *bindFormat)
-		if err != nil {
-			return err
-		}
-		return runNative(ctx, target, format, pattern, output)
+		return nil, err
 	}
 
-	abis, format, err := checkAndroidFlags(target, *bindFormat)
+	var target targetKind
+	switch opts.target {
+	case "":
+		if opts.format == "xcframework" || opts.format == "swift-package" || strings.HasSuffix(strings.ToLower(absOut), ".xcframework") {
+			target = targetIOS
+		} else {
+			target = targetAndroid
+		}
+	case "android":
+		target = targetAndroid
+	case "ios":
+		target = targetIOS
+	default:
+		return nil, fmt.Errorf("unsupported target %q; expected android or ios", opts.target)
+	}
+
+	format := opts.format
+	switch target {
+	case targetAndroid:
+		if format == "" {
+			format = "aar"
+		}
+		if format != "aar" && format != "jni-source" {
+			return nil, fmt.Errorf("unsupported format %q for target android; expected aar or jni-source", format)
+		}
+	case targetIOS:
+		if format == "" {
+			if strings.HasSuffix(strings.ToLower(absOut), ".xcframework") {
+				format = "xcframework"
+			} else {
+				format = "swift-package"
+			}
+		}
+		if format != "xcframework" && format != "swift-package" {
+			return nil, fmt.Errorf("unsupported format %q for target ios; expected xcframework or swift-package", format)
+		}
+	}
+
+	slicesList, err := parseSlices(target, opts.abi)
+	if err != nil {
+		return nil, err
+	}
+	if opts.javaPkg != "" && !validJavaPackage(opts.javaPkg) {
+		return nil, fmt.Errorf("invalid Java package %q", opts.javaPkg)
+	}
+	if opts.swiftMod != "" && !validSwiftModule(opts.swiftMod) {
+		return nil, fmt.Errorf("invalid Swift module name %q", opts.swiftMod)
+	}
+	return &config{
+		output:    absOut,
+		target:    target,
+		format:    format,
+		slices:    slicesList,
+		javaPkg:   opts.javaPkg,
+		swiftMod:  opts.swiftMod,
+		classpath: opts.classpath,
+	}, nil
+}
+
+func parseSlices(target targetKind, raw string) ([]sliceSpec, error) {
+	if raw == "" {
+		if target == targetIOS {
+			raw = "ios-arm64,ios-arm64-simulator,ios-x86_64-simulator"
+		} else {
+			raw = "arm64-v8a,x86_64"
+		}
+	}
+	table := androidSlices
+	if target == targetIOS {
+		table = iosSlices
+	}
+	var out []sliceSpec
+	seen := map[string]bool{}
+	for item := range strings.SplitSeq(raw, ",") {
+		item = strings.TrimSpace(item)
+		spec, ok := table[item]
+		if !ok {
+			return nil, fmt.Errorf("unknown %s slice %q", target, item)
+		}
+		if seen[spec.name] {
+			return nil, fmt.Errorf("duplicate %s slice %q", target, spec.name)
+		}
+		seen[spec.name] = true
+		out = append(out, spec)
+	}
+	return out, nil
+}
+
+func executeBind(ctx context.Context, opts options, pattern string) error {
+	c, err := resolveConfig(opts)
 	if err != nil {
 		return err
 	}
-	b, err := load(ctx, pattern, abis)
+	plan, err := preparePlan(ctx, c, pattern)
 	if err != nil {
 		return err
 	}
@@ -177,413 +354,274 @@ func run(ctx context.Context, pattern string) error {
 	if err != nil {
 		return err
 	}
-	defer func() {
-		_ = os.RemoveAll(work)
-	}()
+	defer func() { _ = os.RemoveAll(work) }()
 
-	libraries, err := b.build(ctx, work, abis)
+	built, err := plan.build(ctx, work)
 	if err != nil {
 		return err
 	}
-	if format == "jni-source" {
-		return b.writeSources(output, libraries)
+	switch c.format {
+	case "jni-source":
+		return plan.writeJNISources(c.output, built)
+	case "aar":
+		return plan.writeAAR(ctx, c.output, work, built)
+	case "xcframework":
+		return plan.writeStandaloneXCFramework(c.output, work, built)
+	case "swift-package":
+		return plan.writeSwiftPackage(c.output, work, built)
+	default:
+		return fmt.Errorf("unhandled format %q", c.format)
 	}
-	return b.writeAAR(ctx, output, work, libraries)
 }
 
-func checkAndroidFlags(target, format string) ([]string, string, error) {
-	if target != "android" {
-		return nil, "", fmt.Errorf("unsupported target %q", target)
-	}
-	if format == "" {
-		format = "aar"
-	}
-	if format != "aar" && format != "jni-source" {
-		return nil, "", fmt.Errorf("unknown format %q", format)
-	}
-	abis := strings.Split(*bindABI, ",")
-	for _, abi := range abis {
-		if abiArch[abi] == "" {
-			return nil, "", fmt.Errorf("unknown ABI %q", abi)
-		}
-	}
-	return abis, format, nil
-}
-
-// load generates the bindings once per requested ABI and requires the
-// results to agree, because one Kotlin schema serves every slice.
-func load(ctx context.Context, pattern string, abis []string) (*binding, error) {
-	var first *binding
-	for _, abi := range abis {
-		b, err := loadABI(ctx, pattern, abiArch[abi])
+func preparePlan(ctx context.Context, c *config, pattern string) (*preparedPlan, error) {
+	var first *preparedPlan
+	privacyMap := map[string]privacyCategory{}
+	for _, sl := range c.slices {
+		loaded, err := loadSlice(ctx, pattern, sl)
 		if err != nil {
 			return nil, err
 		}
+		plan, err := compilePlan(c, loaded)
+		if err != nil {
+			return nil, err
+		}
+		for _, cat := range plan.privacyReasons {
+			privacyMap[cat.apiType] = cat
+		}
 		if first == nil {
-			first = b
+			first = plan
+			continue
 		}
-		if !bytes.Equal(first.bridge, b.bridge) || !bytes.Equal(first.kotlin, b.kotlin) {
-			return nil, fmt.Errorf("the exports of %s differ between ABIs %s and %s", pattern, abis[0], abi)
+		if !bytes.Equal(first.bridge, plan.bridge) || !bytes.Equal(first.kotlin, plan.kotlin) || !bytes.Equal(first.swift, plan.swift) {
+			return nil, fmt.Errorf("the exported surface of %s differs between %s and %s", pattern, c.slices[0].name, sl.name)
 		}
+		for _, root := range plan.roots {
+			if !slices.Contains(first.roots, root) {
+				first.roots = append(first.roots, root)
+			}
+		}
+	}
+	first.privacyReasons = nil
+	for _, key := range slices.Sorted(maps.Keys(privacyMap)) {
+		first.privacyReasons = append(first.privacyReasons, privacyMap[key])
 	}
 	return first, nil
 }
 
-func loadABI(ctx context.Context, pattern, goarch string) (*binding, error) {
-	pkgs, err := listPackages(ctx, pattern, goarch)
+func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
+	schema, err := buildSchema(loaded)
 	if err != nil {
 		return nil, err
 	}
-	pkg, typed, err := check(pkgs, goarch)
+	cleanName := sanitizeIdent(loaded.pkg.Name())
+	sum := sha256.Sum256([]byte(loaded.importPath))
+	symPrefix := "LogosBind_" + strings.ToLower(cleanName) + "_" + hex.EncodeToString(sum[:4])
+	library := "logos" + strings.ToLower(cleanName)
+
+	privacy := slices.Clone(loaded.privacy)
+	if (schema.HasAsync || schema.HasStream) && !slices.ContainsFunc(privacy, func(cat privacyCategory) bool {
+		return cat.apiType == "NSPrivacyAccessedAPICategoryFileTimestamp"
+	}) {
+		privacy = append(privacy, privacyCategory{
+			apiType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+			reason:  "C617.1",
+		})
+	}
+	plan := &preparedPlan{
+		cfg:            c,
+		library:        library,
+		modulePath:     loaded.importPath,
+		symPrefix:      symPrefix,
+		roots:          slices.Clone(loaded.roots),
+		privacyReasons: privacy,
+	}
+	bridge, err := generateGoBridge(schema, symPrefix)
 	if err != nil {
 		return nil, err
 	}
-	b := &binding{
-		javaPkg:    *bindJavaPkg,
-		library:    "logos" + strings.ToLower(pkg.Name),
-		modulePath: pkg.ImportPath,
-	}
-	if b.javaPkg == "" {
-		b.javaPkg = "go." + strings.ToLower(pkg.Name)
-	}
-	for _, p := range pkgs {
-		if p.Module != nil && p.Module.Main && !slices.Contains(b.roots, p.Module.Dir) {
-			b.roots = append(b.roots, p.Module.Dir)
+	plan.bridge = bridge
+
+	switch c.target {
+	case targetAndroid:
+		javaPkg := c.javaPkg
+		if javaPkg == "" {
+			javaPkg = "go." + sanitizeLowerIdent(loaded.pkg.Name())
 		}
+		plan.javaPkg = javaPkg
+		plan.jniShim = generateJNIShim(javaPkg, symPrefix)
+		plan.kotlin = generateKotlin(schema, javaPkg, library)
+	case targetIOS:
+		swiftMod := c.swiftMod
+		if swiftMod == "" {
+			swiftMod = upperFirst(cleanName)
+		}
+		cModule := "Logos" + swiftMod + "FFI"
+		if swiftMod == cModule {
+			cModule += "Core"
+		}
+		plan.swiftMod = swiftMod
+		plan.cModule = cModule
+		plan.cHeader = generateCHeader(cModule, symPrefix)
+		plan.swift = generateSwift(schema, cModule, symPrefix)
 	}
-	b.bindings, err = generate(typed, b.javaPkg, b.library)
-	return b, err
+	return plan, nil
 }
 
-func (b *binding) kotlinFile() string {
-	return filepath.Join("kotlin", filepath.FromSlash(strings.ReplaceAll(b.javaPkg, ".", "/")), "Bindings.kt")
-}
-
-// build writes the bridge as a module of its own, so that its use of cgo
-// does not change the cgo policy of the bound module, and links one
-// shared library per ABI. The bridge module path lies under the bound
-// module path, which admits imports of internal packages.
-func (b *binding) build(ctx context.Context, work string, abis []string) (map[string]string, error) {
-	bridge := filepath.Join(work, "bridge")
+func (p *preparedPlan) build(ctx context.Context, work string) (map[string]string, error) {
+	bridgeDir := filepath.Join(work, "bridge")
 	workFile := filepath.Join(work, "go.work")
-	workData, err := workFileData(bridge, b.roots)
+	workData, err := workFileData(bridgeDir, p.roots)
 	if err != nil {
 		return nil, err
 	}
 	err = errors.Join(
 		writeFile(workFile, workData),
-		writeFile(filepath.Join(bridge, "go.mod"), fmt.Appendf(nil, "module %s/logosbindbridge\n\ngo %s\n", b.modulePath, gover.Local())),
-		writeFile(filepath.Join(bridge, "bridge.go"), b.bridge),
-		writeFile(filepath.Join(bridge, "jni.c"), b.shim),
+		writeFile(filepath.Join(bridgeDir, "go.mod"), fmt.Appendf(nil, "module %s/logosbindbridge\n\ngo %s\n", p.modulePath, gover.Local())),
+		writeFile(filepath.Join(bridgeDir, "bridge.go"), p.bridge),
 	)
 	if err != nil {
 		return nil, err
 	}
+	if p.cfg.target == targetAndroid {
+		if err := writeFile(filepath.Join(bridgeDir, "jni.c"), p.jniShim); err != nil {
+			return nil, err
+		}
+	}
 
-	libraries := map[string]string{}
-	ldflags := fmt.Sprintf("-ldflags=-extldflags=-Wl,-z,max-page-size=%d", pageSize)
-	for _, abi := range abis {
-		out := filepath.Join(work, "jni", abi, "lib"+b.library+".so")
-		cmd, err := toolchain(ctx, abiArch[abi], "build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", ldflags, "-o", out, ".")
+	built := make(map[string]string, len(p.cfg.slices))
+	for _, sl := range p.cfg.slices {
+		var out string
+		var buildArgs []string
+		switch p.cfg.target {
+		case targetAndroid:
+			out = filepath.Join(work, "out", sl.name, "lib"+p.library+".so")
+			ldflags := fmt.Sprintf("-ldflags=-extldflags=-Wl,-z,max-page-size=%d", androidPageSize)
+			buildArgs = []string{"build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", ldflags, "-o", out, "."}
+		case targetIOS:
+			out = filepath.Join(work, "out", sl.name, "lib"+p.library+".a")
+			buildArgs = []string{"build", "-buildmode=c-archive", "-trimpath", "-buildvcs=false", "-o", out, "."}
+		}
+		cmd, err := toolchain(ctx, sl, buildArgs...)
 		if err != nil {
 			return nil, err
 		}
-		cmd.Dir = bridge
+		cmd.Dir = bridgeDir
 		cmd.Env = append(cmd.Env, "GOWORK="+workFile)
-		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+		cmd.Stdout = os.Stderr
+		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("building %s: %w", abi, err)
+			return nil, fmt.Errorf("building %s: %w", sl.name, err)
 		}
-		if err := checkAlignment(out); err != nil {
-			return nil, err
+		if p.cfg.target == targetAndroid {
+			if err := checkELFAlignment(out); err != nil {
+				return nil, err
+			}
 		}
-		libraries[abi] = out
+		built[sl.name] = out
 	}
-	return libraries, nil
+	return built, nil
 }
 
-func (b *binding) writeSources(output string, libraries map[string]string) error {
-	b.removeStaleLibraries(output, libraries)
-	for abi, library := range libraries {
-		data, err := os.ReadFile(library)
-		if err != nil {
-			return err
-		}
-		if err := writeFile(filepath.Join(output, "jniLibs", abi, filepath.Base(library)), data); err != nil {
-			return err
-		}
-	}
-	return writeFile(filepath.Join(output, b.kotlinFile()), b.kotlin)
-}
+var toolchainExe = os.Executable
 
-func (b *binding) removeStaleLibraries(output string, libraries map[string]string) {
-	root := filepath.Join(output, "jniLibs")
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		return
-	}
-	name := "lib" + b.library + ".so"
-	for _, entry := range entries {
-		if !entry.IsDir() || libraries[entry.Name()] != "" {
-			continue
-		}
-		dir := filepath.Join(root, entry.Name())
-		_ = os.Remove(filepath.Join(dir, name))
-		if rest, err := os.ReadDir(dir); err == nil && len(rest) == 0 {
-			_ = os.Remove(dir)
-		}
-	}
-}
-
-func (b *binding) writeAAR(ctx context.Context, output, work string, libraries map[string]string) error {
-	source := filepath.Join(work, b.kotlinFile())
-	jar := filepath.Join(work, "classes.jar")
-	manifest := filepath.Join(work, "AndroidManifest.xml")
-	err := errors.Join(
-		writeFile(source, b.kotlin),
-		writeFile(manifest, fmt.Appendf(nil, "<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" package=%q>\n\t<uses-sdk android:minSdkVersion=\"21\"/>\n</manifest>\n", b.javaPkg)),
-	)
-	if err != nil {
-		return err
-	}
-	args := []string{source, "-d", jar}
-	if *bindClasspath != "" {
-		args = append(args, "-classpath", *bindClasspath)
-	}
-	compile := exec.CommandContext(ctx, "kotlinc", args...)
-	compile.Stdout, compile.Stderr = os.Stderr, os.Stderr
-	if err := compile.Run(); err != nil {
-		return fmt.Errorf("-format=aar compiles with kotlinc: %w", err)
-	}
-	entries := map[string]string{"classes.jar": jar, "AndroidManifest.xml": manifest}
-	for abi, library := range libraries {
-		entries["jni/"+abi+"/"+filepath.Base(library)] = library
-	}
-	return writeArchive(output, entries)
-}
-
-func toolchain(ctx context.Context, goarch string, args ...string) (*exec.Cmd, error) {
-	return toolchainForTarget(ctx, "android", goarch, args...)
-}
-
-func toolchainForTarget(ctx context.Context, goos, goarch string, args ...string) (*exec.Cmd, error) {
-	exe, err := os.Executable()
+func toolchain(ctx context.Context, sl sliceSpec, args ...string) (*exec.Cmd, error) {
+	exe, err := toolchainExe()
 	if err != nil {
 		return nil, err
 	}
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Args[0] = "logos"
 	env := cfg.SelfEnv(os.Environ())
-	drops := append([]string{"GOFLAGS"}, unchangedCompilerEnv()...)
+	drops := append([]string{"GOFLAGS", "GOOS", "GOARCH", "CGO_ENABLED", "GOARM"}, unchangedCompilerEnv()...)
 	env = withoutEnv(env, drops...)
-	goflags, err := sourceSelectionGOFLAGSNormalized()
-	if err != nil {
-		return nil, fmt.Errorf("normalizing source overlay: %w", err)
-	}
-	env = append(env, "GOFLAGS="+goflags, "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=1")
-	if goos == "android" {
+	env = append(env,
+		"GOFLAGS="+sourceSelectionGOFLAGS(),
+		"GOOS="+sl.goos,
+		"GOARCH="+sl.goarch,
+		"CGO_ENABLED=1",
+	)
+	if sl.goarch == "arm" {
 		env = append(env, "GOARM=7")
+	}
+	if sl.goos == "ios" && runtime.GOOS == "darwin" && !hasExplicitTargetCC(env, sl) {
+		if iosEnv, ok := resolveDarwinIOSEnv(ctx, env, sl); ok {
+			env = iosEnv
+		}
 	}
 	cmd.Env = env
 	return cmd, nil
 }
 
-type bindOverlayJSON struct {
-	Replace map[string]string
-}
-
-var normalizedOverlayFiles = map[string]string{}
-
-func bindOverlayPath(flags []string) (string, bool) {
-	var path string
-	present := false
-	for i := 0; i < len(flags); i++ {
-		f := flags[i]
-		if f == "-overlay" || f == "--overlay" {
-			present = true
-			path = ""
-			if i+1 < len(flags) {
-				path = flags[i+1]
-				i++
-			}
+func hasExplicitTargetCC(env []string, sl sliceSpec) bool {
+	perTarget := "CC_FOR_" + sl.goos + "_" + sl.goarch
+	for _, kv := range env {
+		name, val, ok := strings.Cut(kv, "=")
+		if !ok || val == "" {
 			continue
 		}
-		for _, pfx := range []string{"-overlay=", "--overlay="} {
-			if rest, ok := strings.CutPrefix(f, pfx); ok {
-				present = true
-				path = rest
-			}
+		if name == "CC" || name == "CC_FOR_TARGET" || name == perTarget {
+			return true
 		}
 	}
-	return path, present
+	return false
 }
 
-func initBindOverlay() error {
-	path, present := bindOverlayPath(base.GOFLAGS())
-	if !present || path == "" {
-		return nil
+func resolveDarwinIOSEnv(ctx context.Context, env []string, sl sliceSpec) ([]string, bool) {
+	sdk := "iphoneos"
+	triple := sl.appleArch + "-apple-ios15.0"
+	if sl.simulator {
+		sdk = "iphonesimulator"
+		triple += "-simulator"
 	}
-	normalized, err := normalizeBindOverlay(path)
+	sdkOut, err := exec.CommandContext(ctx, "xcrun", "--sdk", sdk, "--show-sdk-path").Output()
 	if err != nil {
-		return err
+		return nil, false
 	}
-	fsys.OverlayFile = normalized
-	return fsys.Init()
+	sdkPath := strings.TrimSpace(string(sdkOut))
+	if info, err := os.Stat(sdkPath); err != nil || !info.IsDir() {
+		return nil, false
+	}
+	clangOut, err := exec.CommandContext(ctx, "xcrun", "--sdk", sdk, "--find", "clang").Output()
+	if err != nil {
+		return nil, false
+	}
+	clangPath := strings.TrimSpace(string(clangOut))
+	if clangPath == "" {
+		return nil, false
+	}
+	ccQuoted, err := quoted.Join([]string{clangPath})
+	if err != nil {
+		return nil, false
+	}
+	flagQuoted, err := quoted.Join([]string{"-target", triple, "-isysroot", sdkPath})
+	if err != nil {
+		return nil, false
+	}
+	cflags := appendSpace(lookupEnv(env, "CGO_CFLAGS"), flagQuoted)
+	ldflags := appendSpace(lookupEnv(env, "CGO_LDFLAGS"), flagQuoted)
+	env = withoutEnv(env, "CC", "CGO_CFLAGS", "CGO_LDFLAGS")
+	return append(env, "CC="+ccQuoted, "CGO_CFLAGS="+cflags, "CGO_LDFLAGS="+ldflags), true
 }
 
-func normalizeBindOverlay(path string) (string, error) {
-	absPath, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
-	}
-	if cached := normalizedOverlayFiles[absPath]; cached != "" {
-		return cached, nil
-	}
-	data, err := os.ReadFile(absPath)
-	if err != nil {
-		return "", err
-	}
-	var rawOverlay struct {
-		Replace json.RawMessage
-	}
-	if err := json.Unmarshal(data, &rawOverlay); err != nil {
-		return "", err
-	}
-	type replacement struct {
-		from string
-		to   string
-	}
-	var replacements []replacement
-	if len(rawOverlay.Replace) != 0 && string(rawOverlay.Replace) != "null" {
-		dec := json.NewDecoder(bytes.NewReader(rawOverlay.Replace))
-		tok, err := dec.Token()
-		if err != nil {
-			return "", err
-		}
-		if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-			return "", fmt.Errorf("overlay Replace is not a JSON object")
-		}
-		for dec.More() {
-			tok, err := dec.Token()
-			if err != nil {
-				return "", err
-			}
-			from, ok := tok.(string)
-			if !ok {
-				return "", fmt.Errorf("overlay Replace key is not a string")
-			}
-			var to string
-			if err := dec.Decode(&to); err != nil {
-				return "", err
-			}
-			replacements = append(replacements, replacement{from: from, to: to})
-		}
-		tok, err = dec.Token()
-		if err != nil {
-			return "", err
-		}
-		if delim, ok := tok.(json.Delim); !ok || delim != '}' {
-			return "", fmt.Errorf("overlay Replace object is malformed")
+func lookupEnv(env []string, key string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && k == key {
+			return v
 		}
 	}
-	normalized := bindOverlayJSON{Replace: make(map[string]string, len(replacements))}
-	seen := make(map[string]string, len(replacements))
-	for _, repl := range replacements {
-		from := repl.from
-		if from == "" {
-			return "", fmt.Errorf("empty string key in overlay map")
-		}
-		originalFrom := from
-		if !filepath.IsAbs(from) {
-			from, err = filepath.Abs(from)
-			if err != nil {
-				return "", err
-			}
-		}
-		from = filepath.Clean(from)
-		if old, ok := seen[from]; ok {
-			return "", fmt.Errorf("duplicate paths %s and %s in overlay map", old, originalFrom)
-		}
-		seen[from] = originalFrom
-		to := repl.to
-		if to != "" && !filepath.IsAbs(to) {
-			to, err = filepath.Abs(to)
-			if err != nil {
-				return "", err
-			}
-		}
-		normalized.Replace[from] = to
-	}
-	data, err = json.Marshal(normalized)
-	if err != nil {
-		return "", err
-	}
-	f, err := os.CreateTemp("", "logos-bind-overlay-*.json")
-	if err != nil {
-		return "", err
-	}
-	name := f.Name()
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(name)
-		return "", err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(name)
-		return "", err
-	}
-	normalizedOverlayFiles[absPath] = name
-	return name, nil
+	return ""
 }
 
-func normalizeOverlayFlags(flags []string) ([]string, error) {
-	path, present := bindOverlayPath(flags)
-	if !present || path == "" {
-		return slices.Clone(flags), nil
+func appendSpace(existing, extra string) string {
+	if existing == "" {
+		return extra
 	}
-	normalized, err := normalizeBindOverlay(path)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]string, 0, len(flags))
-	for i := 0; i < len(flags); i++ {
-		f := flags[i]
-		if f == "-overlay" || f == "--overlay" {
-			if i+1 < len(flags) {
-				i++
-			}
-			continue
-		}
-		overlay := false
-		for _, pfx := range []string{"-overlay=", "--overlay="} {
-			if _, ok := strings.CutPrefix(f, pfx); ok {
-				overlay = true
-			}
-		}
-		if !overlay {
-			out = append(out, f)
-		}
-	}
-	return append(out, "-overlay="+normalized), nil
-}
-
-func cleanupNormalizedOverlays() {
-	for original, normalized := range normalizedOverlayFiles {
-		_ = os.Remove(normalized)
-		delete(normalizedOverlayFiles, original)
-	}
-}
-
-func sourceSelectionGOFLAGSNormalized() (string, error) {
-	flags, err := normalizeOverlayFlags(base.GOFLAGS())
-	if err != nil {
-		return "", err
-	}
-	return sourceSelectionFromGOFLAGS(flags), nil
+	return existing + " " + extra
 }
 
 func withoutEnv(env []string, names ...string) []string {
-	drop := map[string]bool{}
+	drop := make(map[string]bool, len(names))
 	for _, name := range names {
 		drop[name] = true
 	}
@@ -601,6 +639,10 @@ func unchangedCompilerEnv() []string {
 		}
 	}
 	return names
+}
+
+func sourceSelectionGOFLAGS() string {
+	return sourceSelectionFromGOFLAGS(base.GOFLAGS())
 }
 
 func sourceSelectionFromGOFLAGS(flags []string) string {
@@ -646,10 +688,6 @@ func sourceSelectionFromGOFLAGS(flags []string) string {
 		return ""
 	}
 	return joined
-}
-
-func listPackages(ctx context.Context, pattern, goarch string) ([]*listedPackage, error) {
-	return listPackagesForTarget(ctx, "android", goarch, pattern)
 }
 
 func discoverGoWork() string {
@@ -753,99 +791,6 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 	return modfile.Format(wf.Syntax), nil
 }
 
-func hasGoDebugDefault(wf *modfile.WorkFile) bool {
-	for _, gd := range wf.Godebug {
-		if gd.Key == "default" {
-			return true
-		}
-	}
-	return false
-}
-
-// check type-checks the one named package from its compiled files, which
-// for a .lgo package are its lowered Go files.
-func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package, error) {
-	pkg, typed, _, err := checkAndImporter(pkgs, goarch)
-	return pkg, typed, err
-}
-
-func checkAndImporter(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package, types.Importer, error) {
-	exports := map[string]string{}
-	var named []*listedPackage
-	for _, p := range pkgs {
-		exports[p.ImportPath] = p.Export
-		if !p.DepOnly {
-			named = append(named, p)
-		}
-	}
-	if len(named) != 1 {
-		return nil, nil, nil, fmt.Errorf("expected one package, found %d", len(named))
-	}
-	pkg := named[0]
-	if pkg.Name == "main" || pkg.Module == nil || !pkg.Module.Main {
-		return nil, nil, nil, fmt.Errorf("%s cannot be bound: it must be a library package of a main module", pkg.ImportPath)
-	}
-	fset := token.NewFileSet()
-	var files []*ast.File
-	for _, name := range pkg.CompiledGoFiles {
-		if !filepath.IsAbs(name) {
-			name = filepath.Join(pkg.Dir, name)
-		}
-		data, err := fsys.ReadFile(name)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		f, err := parser.ParseFile(fset, name, data, parser.SkipObjectResolution)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		files = append(files, f)
-	}
-	gc := importer.ForCompiler(fset, "gc", func(importPath string) (io.ReadCloser, error) {
-		file := exports[importPath]
-		if file == "" {
-			return nil, fmt.Errorf("no export data for %s", importPath)
-		}
-		return os.Open(file)
-	})
-	sizes := types.SizesFor("gc", goarch)
-	if sizes == nil {
-		return nil, nil, nil, fmt.Errorf("unknown target architecture %s", goarch)
-	}
-	imp := mappedImporter{gc, pkg.ImportMap}
-	conf := types.Config{Importer: imp, Sizes: sizes}
-	typed, err := conf.Check(pkg.ImportPath, fset, files, nil)
-	return pkg, typed, imp, err
-}
-
-type mappedImporter struct {
-	types.Importer
-	paths map[string]string
-}
-
-func (m mappedImporter) Import(importPath string) (*types.Package, error) {
-	if mapped := m.paths[importPath]; mapped != "" {
-		importPath = mapped
-	}
-	return m.Importer.Import(importPath)
-}
-
-func checkAlignment(name string) error {
-	f, err := elf.Open(name)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = f.Close()
-	}()
-	for _, p := range f.Progs {
-		if p.Type == elf.PT_LOAD && p.Align < pageSize {
-			return fmt.Errorf("%s: load segment alignment %#x is below %#x", filepath.Base(name), p.Align, pageSize)
-		}
-	}
-	return nil
-}
-
 func writeFile(name string, data []byte) error {
 	if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
 		return err
@@ -853,24 +798,57 @@ func writeFile(name string, data []byte) error {
 	return os.WriteFile(name, data, 0o666)
 }
 
-func writeArchive(output string, entries map[string]string) error {
-	var buf bytes.Buffer
-	z := zip.NewWriter(&buf)
-	for _, name := range slices.Sorted(maps.Keys(entries)) {
-		data, err := os.ReadFile(entries[name])
-		if err != nil {
-			return err
-		}
-		w, err := z.Create(name)
-		if err != nil {
-			return err
-		}
-		if _, err := w.Write(data); err != nil {
-			return err
+func sanitizeIdent(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+			b.WriteRune(r)
 		}
 	}
-	if err := z.Close(); err != nil {
-		return err
+	s := b.String()
+	if s == "" {
+		return "Pkg"
 	}
-	return writeFile(output, buf.Bytes())
+	if unicode.IsDigit(rune(s[0])) {
+		return "_" + s
+	}
+	return s
+}
+
+func sanitizeLowerIdent(raw string) string {
+	return strings.ToLower(sanitizeIdent(raw))
+}
+
+func validJavaPackage(pkg string) bool {
+	if pkg == "" {
+		return false
+	}
+	for seg := range strings.SplitSeq(pkg, ".") {
+		if !validASCIIIdent(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func validSwiftModule(name string) bool {
+	return validASCIIIdent(name)
+}
+
+func validASCIIIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isAlpha {
+			return false
+		}
+		if !isAlpha && !isDigit {
+			return false
+		}
+	}
+	return true
 }

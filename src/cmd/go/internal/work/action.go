@@ -60,6 +60,7 @@ type Builder struct {
 	// computed outside Do keeps today's behavior; Do re-derives it from the
 	// root action graph before any action ID is computed.
 	logosRuntimeHooks bool
+	exportOverlap     bool
 
 	objdirSeq int // counter for NewObjdir
 	pkgSeq    int
@@ -115,6 +116,7 @@ type Action struct {
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
+	early            *earlyCompile
 	cgoCache         *cgoCache
 	logosLinkPolicy  []byte
 
@@ -495,12 +497,28 @@ func (b *Builder) AutoAction(s *modload.Loader, mode, depMode BuildMode, p *load
 	return b.CompileAction(mode, depMode, p)
 }
 
+// An earlyCompile runs the compiler as part of the cache check, but leaves
+// publication to the original build action, behind all its object dependencies.
+// Only the cache checks of eligible importers can depend on view. Once
+// released, its file and identity must not change, even during build ID rewrite.
+type earlyCompile struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	deps   []*Action
+	view   *Action
+	err    error
+	replay bool
+}
+
 // buildActor implements the Actor interface for package build
 // actions. For most package builds this simply means invoking the
 // *Builder.build method.
 type buildActor struct{}
 
 func (ba *buildActor) Act(b *Builder, ctx context.Context, a *Action) error {
+	if a.early != nil {
+		return b.finishEarlyCompile(a)
+	}
 	return b.build(ctx, a)
 }
 
@@ -589,12 +607,20 @@ func (cca *checkCacheActor) Act(b *Builder, ctx context.Context, a *Action) erro
 		buildAction = buildAction.Deps[0]
 	}
 	pr, err := b.checkCacheForBuild(a, buildAction, cca.covMetaFileName)
-	if err != nil {
-		return err
+	if err == nil {
+		a.Provider = pr
 	}
-	a.cgoCache = buildAction.cgoCache
-	a.Provider = pr
-	return nil
+	if err == nil {
+		a.cgoCache = buildAction.cgoCache
+	}
+	if early := buildAction.early; early != nil {
+		if err == nil && pr.need != 0 {
+			err = b.build(ctx, buildAction)
+		}
+		early.err = err
+		return nil
+	}
+	return err
 }
 
 type coverProvider struct {

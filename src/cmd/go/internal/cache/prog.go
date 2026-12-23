@@ -122,6 +122,11 @@ func startCacheProg(progAndArgs string, fuzzDirCache Cache) Cache {
 	pc.inFlight[0] = capResc
 
 	pc.jenc = json.NewEncoder(pc.bw)
+	watchCacheprogInterrupt(ctx, ctxCancel, base.Interrupted, func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+	})
 	go pc.readLoop(pc.readLoopDone)
 
 	// Give the child process a few seconds to report its capabilities. This
@@ -144,6 +149,19 @@ func startCacheProg(progAndArgs string, fuzzDirCache Cache) Cache {
 			return pc
 		}
 	}
+}
+
+func watchCacheprogInterrupt(ctx context.Context, cancel context.CancelFunc, interrupted <-chan struct{}, kill func()) {
+	go func() {
+		select {
+		case <-interrupted:
+			if kill != nil {
+				kill()
+			}
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
 }
 
 func (c *ProgCache) readLoop(readLoopDone chan<- struct{}) {

@@ -1,0 +1,208 @@
+# A parallel build installs the interrupt handler, but an import-free
+# library has no early export edges. Interrupt only go, not its compiler.
+[!GOOS:linux] skip 'requires Linux procfs child lists and FIFO semantics'
+[!compiler:gc] skip 'requires gc SSA backend'
+[short] skip 'blocks a compiler on a FIFO gate'
+[!symlink] skip 'requires symlink support'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+env GOFLAGS=
+env GOWORK=off
+cd interrupt
+go build -o $WORK/interrupt-helper ./helper
+
+env GOCACHE=$WORK/interrupt-cache
+env GOCACHEPROG=
+env GOSSAFUNC=Probe
+env GOSSADIR=$WORK/ssa
+env GODEBUG=goexportoverlap=1
+mkdir $GOSSADIR/example.org/ordinaryinterrupt
+exec $WORK/interrupt-helper
+stderr -count=1 'compile.* -p example\.org/ordinaryinterrupt/producer '
+! stderr ' -exportpipe '
+stdout 'ordinary compiler pid [0-9]+ blocked on SSA FIFO gate'
+stdout 'compiler child exited'
+stdout 'go build failed promptly after SIGINT to parent only'
+! exists producer.a
+
+-- interrupt/go.mod --
+module example.org/ordinaryinterrupt
+
+go 1.27
+-- interrupt/helper/main.go --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const producer = "example.org/ordinaryinterrupt/producer"
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() (result error) {
+	// Make the SSA dump much larger than the FIFO. Read just the HTML
+	// header, leaving the compiler unable to finish writing the dump.
+	src := "package producer\nfunc Probe(x int) int {\n" + strings.Repeat("x ^= x >> 1\n", 256) + "return x\n}\n"
+	if err := os.Mkdir("producer", 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile("producer/p.go", []byte(src), 0600); err != nil {
+		return err
+	}
+	dir := os.Getenv("GOSSADIR")
+	gate := filepath.Join(dir, "gate")
+	if err := syscall.Mkfifo(gate, 0600); err != nil {
+		return err
+	}
+	for _, abi := range []string{"0", "1"} {
+		if err := os.Symlink(gate, filepath.Join(dir, producer+".Probe,"+abi+".html")); err != nil {
+			return err
+		}
+	}
+	// Keep a writer open so the reader cannot see EOF before compile starts.
+	fifo, err := os.OpenFile(gate, os.O_RDWR|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return err
+	}
+	defer fifo.Close()
+	if err := fifo.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+		return err
+	}
+
+	cmd := exec.Command("go", "build", "-x", "-p=4", "-o", "producer.a", "./producer")
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+	pid := cmd.Process.Pid
+	defer func() {
+		if result == nil {
+			return
+		}
+		// Only on failure, clean up the private build group after recording
+		// the result. Never release the FIFO to make an interrupt pass.
+		if syscall.Kill(-pid, 0) == nil {
+			syscall.Kill(-pid, syscall.SIGKILL)
+		}
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			fmt.Fprintln(os.Stderr, "go build did not exit during cleanup")
+		}
+	}()
+
+	ready := make(chan error, 1)
+	go func() {
+		var header [6]byte
+		_, err := io.ReadFull(fifo, header[:])
+		if err != nil || string(header[:]) != "<html>" {
+			err = fmt.Errorf("waiting for producer SSA output: got %q, err=%v", header, err)
+		}
+		ready <- err
+	}()
+	select {
+	case <-done:
+		return fmt.Errorf("go build exited before reaching SSA gate: %v", waitErr)
+	case err := <-ready:
+		if err != nil {
+			return err
+		}
+	}
+	child, err := compilerChild(pid)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat("producer.a"); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("producer output before interrupt: stat err=%v", err)
+	}
+	fmt.Printf("ordinary compiler pid %s blocked on SSA FIFO gate\n", child)
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		return fmt.Errorf("go build did not exit after SIGINT; compiler pid %s", child)
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](waitErr); !ok || exit.ExitCode() != 1 {
+		return fmt.Errorf("go build after SIGINT: got %v, want exit status 1", waitErr)
+	}
+	if _, err := os.Stat("/proc/" + child); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("compiler pid %s not reaped after go exited: stat err=%v", child, err)
+	}
+	if err := syscall.Kill(-pid, 0); err != syscall.ESRCH {
+		return fmt.Errorf("build process group %d survived interrupt: %v", pid, err)
+	}
+	fmt.Println("compiler child exited")
+	fmt.Println("go build failed promptly after SIGINT to parent only")
+	return nil
+}
+
+// Linux lists children per thread. Inspect only direct children of this go
+// command, using the real argv rather than inferring a PID from -x output.
+func compilerChild(pid int) (string, error) {
+	tasks := "/proc/" + strconv.Itoa(pid) + "/task"
+	threads, err := os.ReadDir(tasks)
+	if err != nil {
+		return "", err
+	}
+	var compiler string
+	for _, thread := range threads {
+		children, err := os.ReadFile(filepath.Join(tasks, thread.Name(), "children"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue // thread exited
+		}
+		if err != nil {
+			return "", err
+		}
+		for _, child := range strings.Fields(string(children)) {
+			data, err := os.ReadFile("/proc/" + child + "/cmdline")
+			if err != nil {
+				return "", err
+			}
+			argv := strings.Split(string(data), "\x00")
+			if filepath.Base(argv[0]) != "compile" {
+				continue
+			}
+			for i, arg := range argv {
+				if arg == "-exportpipe" || strings.HasPrefix(arg, "-exportpipe=") {
+					return "", fmt.Errorf("unexpected early compile: %q", argv)
+				}
+				if arg == "-p" && i+1 < len(argv) && argv[i+1] == producer {
+					if compiler != "" {
+						return "", fmt.Errorf("multiple producer compilers: %s and %s", compiler, child)
+					}
+					compiler = child
+				}
+			}
+		}
+	}
+	if compiler == "" {
+		return "", fmt.Errorf("no direct producer compiler child of go pid %d at SSA gate", pid)
+	}
+	return compiler, nil
+}

@@ -520,7 +520,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 		// already up-to-date, then to avoid a rebuild, report the package
 		// as up-to-date as well. See "Build IDs" comment above.
 		// TODO(rsc): Rewrite this code to use a TryCache func on the link action.
-		if b.useInstalledMain(a, buildID, actionID) {
+		if a.early == nil && b.useInstalledMain(a, buildID, actionID) {
 			outcome = outcomeInstalled
 			if printOutput {
 				showStdout(b, c, a, "stdout")
@@ -586,7 +586,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 				case "link":
 					showLinkOutput(b, c, a)
 				default:
-					showStdout(b, c, a, "stdout") // compile output
+					b.replayCompileOutput(a, c)
 				}
 			}
 			a.built = file
@@ -670,6 +670,14 @@ func showLinkOutput(b *Builder, c cache.Cache, a *Action) {
 	showStdout(b, c, a, "link-stdout")
 }
 
+func (b *Builder) replayCompileOutput(a *Action, c cache.Cache) {
+	if a.early != nil {
+		a.early.replay = true
+		return
+	}
+	showStdout(b, c, a, "stdout")
+}
+
 func showStdout(b *Builder, c cache.Cache, a *Action, key string) error {
 	stdout, stdoutEntry, err := cache.GetBytes(c, cache.Subkey(a.actionID, key))
 	if err != nil {
@@ -720,12 +728,28 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 		return fmt.Errorf("input changed during build: %s", file)
 	}
 
+	if a.Mode == "build" {
+		if eid, ok := readArchiveExportID(target); ok {
+			a.exportID = eid
+		}
+		if e := a.early; e != nil {
+			if e.view != nil && e.view.exportID != "" && e.view.exportID != a.exportID {
+				return fmt.Errorf("compiler export data changed during build of %s", a.Package.ImportPath)
+			}
+			if err := e.ctx.Err(); err != nil {
+				return err
+			}
+		}
+	}
+
 	c := cache.Default()
 
 	// Cache output from compile/link, even if we don't do the rest.
 	switch a.Mode {
 	case "build":
-		cache.PutCompilerOutput(c, a.actionID, a.output)
+		if a.early == nil {
+			cache.PutCompilerOutput(c, a.actionID, a.output)
+		}
 	case "link":
 		if logosJSONLink() {
 			cache.PutBytes(c, cache.Subkey(a.actionID, "link-diagnostics"), sh.linkDiagnostics)
@@ -751,15 +775,13 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 
 	// Replace with new content-based ID.
 	a.buildID = newID
-	if a.Mode == "build" {
-		if eid, ok := readArchiveExportID(target); ok {
-			a.exportID = eid
-		}
-	}
 	if a.json != nil {
 		a.json.BuildID = a.buildID
 	}
 	if len(matches) == 0 {
+		if a.early != nil {
+			return fmt.Errorf("compiler omitted build ID for %s", a.Package.ImportPath)
+		}
 		// Assume the user specified -buildid= to override what we were going to choose.
 		return nil
 	}
@@ -785,6 +807,9 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 	// much larger, so the cache-footprint-to-utility ratio
 	// of executables is much lower for executables.
 	if a.Mode == "build" {
+		if a.early != nil && a.early.ctx.Err() != nil {
+			return a.early.ctx.Err()
+		}
 		r, err := os.Open(target)
 		if err == nil {
 			if a.output == nil {
