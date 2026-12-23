@@ -1,0 +1,55 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd w
+logos run .
+stdout '^7$'
+stdout '^ab$'
+stdout '^ab$'
+stdout '^panic$'
+cp stdout $WORK/native.txt
+
+logos eject -o out
+exists out/main.go
+cd out
+go run .
+cmp stdout $WORK/native.txt
+
+-- w/go.mod --
+module example.com/constswitchlen
+
+go 1.27
+
+-- w/main.lgo --
+package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+func identity(len int) int { return len }
+
+func sliced[T any](s const []byte, n int) (result string) {
+	defer func() {
+		if r := recover(); r != nil {
+			if _, ok := r.(runtime.Error); !ok {
+				panic(r)
+			}
+			result = "panic"
+		}
+	}()
+	const switch T {
+	case int, string:
+		return string(s[:n])
+	}
+	return ""
+}
+
+func main() {
+	s := []byte("abcd")[:2:4]
+	fmt.Println(identity(7))
+	fmt.Println(sliced[int](s, 2))
+	fmt.Println(sliced[string](s, 2))
+	fmt.Println(sliced[int](s, 3))
+}

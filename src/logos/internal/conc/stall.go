@@ -151,10 +151,17 @@ func (g *Group) admit(id uint64, site uintptr) int {
 
 // ChildDone records that the child of the calling goroutine returned.
 func (g *Group) ChildDone() {
+	returned := time.Now()
 	id := goroutineID()
 	g.mu.Lock()
-	defer g.mu.Unlock()
+	child, found := g.children[id]
 	delete(g.children, id)
+	overdue := found && !g.cancelledAt.IsZero() && !g.stallEnd(child).After(returned)
+	g.mu.Unlock()
+
+	if overdue && firstStallAt(keyOf(child.site)) {
+		write(stalledChild{site: child.site}.finding("", outsideToolchain))
+	}
 }
 
 // firstUnboundedAt reports whether the group statement has no finding

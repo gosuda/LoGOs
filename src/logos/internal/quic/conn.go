@@ -35,15 +35,18 @@ type Conn struct {
 	msgc  chan any
 	donec chan struct{} // closed when conn loop exits
 
-	w           packetWriter
-	acks        [numberSpaceCount]ackState // indexed by number space
-	lifetime    lifetimeState
-	idle        idleState
-	connIDState connIDState
-	loss        lossState
-	streams     streamsState
-	path        pathState
-	skip        skipState
+	w            packetWriter
+	acks         [numberSpaceCount]ackState // indexed by number space
+	lifetime     lifetimeState
+	idle         idleState
+	peerMu       sync.Mutex
+	peerArrivals []peerArrival
+	peerSeq      uint64
+	connIDState  connIDState
+	loss         lossState
+	streams      streamsState
+	path         pathState
+	skip         skipState
 
 	// Packet protection keys, CRYPTO streams, and TLS state.
 	keysInitial   fixedKeyPair
@@ -206,6 +209,9 @@ func (c *Conn) confirmHandshake(now time.Time) {
 	if c.handshakeConfirmed.isSet() {
 		return // already confirmed
 	}
+	if !c.isAlive() {
+		return
+	}
 	if c.side == serverSide {
 		// When the server confirms the handshake, it sends a HANDSHAKE_DONE.
 		c.handshakeConfirmed.setUnsent()
@@ -301,7 +307,17 @@ func (c *Conn) loop(now time.Time) {
 	defer timer.Stop()
 
 	for c.lifetime.state != connStateDone {
-		sendTimeout := c.maybeSend(now) // try sending
+		now = time.Now()
+		peerPending := c.hasPendingPreIdlePeerPacket(now)
+		if !peerPending && c.idleAdvance(now) {
+			c.abortImmediately(now, errIdleTimeout)
+			return
+		}
+		var sendTimeout time.Time
+		if !peerPending {
+			sendTimeout = c.maybeSend(now) // try sending
+		}
+		now = time.Now()
 
 		// Note that we only need to consider the ack timer for the App Data space,
 		// since the Initial and Handshake spaces always ack immediately.
@@ -315,7 +331,14 @@ func (c *Conn) loop(now time.Time) {
 		}
 
 		var m any
-		if !nextTimeout.IsZero() && nextTimeout.Before(now) {
+		if peerPending {
+			if !nextTimeout.Equal(lastTimeout) && !nextTimeout.IsZero() {
+				timer.Reset(nextTimeout.Sub(now))
+				lastTimeout = nextTimeout
+			}
+			m = <-c.msgc
+			now = time.Now()
+		} else if !nextTimeout.IsZero() && nextTimeout.Before(now) {
 			// A connection timer has expired.
 			now = time.Now()
 			m = timerEvent{}
@@ -331,6 +354,13 @@ func (c *Conn) loop(now time.Time) {
 			}
 			m = <-c.msgc
 			now = time.Now()
+		}
+		if c.idleExpired(now) && !c.hasPendingPreIdlePeerPacket(now) && c.idleAdvance(now) {
+			c.abortImmediately(now, errIdleTimeout)
+			return
+		}
+		if _, ok := m.(*datagram); ok {
+			c.peerDatagramDequeued()
 		}
 		switch m := m.(type) {
 		case *datagram:
@@ -353,19 +383,72 @@ func (c *Conn) loop(now time.Time) {
 		case func(time.Time, *Conn):
 			// Send a func to msgc to run it on the main Conn goroutine
 			m(now, c)
+			now = time.Now()
 		case func(now, next time.Time, _ *Conn):
 			// Send a func to msgc to run it on the main Conn goroutine
 			m(now, nextTimeout, c)
+			now = time.Now()
 		default:
 			panic(fmt.Sprintf("quic: unrecognized conn message %T", m))
 		}
+		now = time.Now()
 		// Idle deadline passed and no packet from peer restarted it;
 		// close before next send, which would restart the expired timer.
-		if c.idleAdvance(now) {
+		if !c.hasPendingPreIdlePeerPacket(now) && c.idleAdvance(now) {
 			c.abortImmediately(now, errIdleTimeout)
 			return
 		}
 	}
+}
+
+type peerArrival struct {
+	seq uint64
+	at  time.Time
+}
+
+func (c *Conn) queuePeerDatagram(now time.Time) uint64 {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	c.peerSeq++
+	c.peerArrivals = append(c.peerArrivals, peerArrival{seq: c.peerSeq, at: now})
+	return c.peerSeq
+}
+
+func (c *Conn) peerDatagramDequeued() {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	if len(c.peerArrivals) == 0 {
+		return
+	}
+	copy(c.peerArrivals, c.peerArrivals[1:])
+	c.peerArrivals[len(c.peerArrivals)-1] = peerArrival{}
+	c.peerArrivals = c.peerArrivals[:len(c.peerArrivals)-1]
+}
+
+func (c *Conn) peerDatagramDropped(seq uint64) {
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	for i, a := range c.peerArrivals {
+		if a.seq == seq {
+			copy(c.peerArrivals[i:], c.peerArrivals[i+1:])
+			c.peerArrivals[len(c.peerArrivals)-1] = peerArrival{}
+			c.peerArrivals = c.peerArrivals[:len(c.peerArrivals)-1]
+			return
+		}
+	}
+}
+
+func (c *Conn) idleExpired(now time.Time) bool {
+	return !c.idle.idleTimeout.IsZero() && !c.idle.idleTimeout.After(now)
+}
+
+func (c *Conn) hasPendingPreIdlePeerPacket(now time.Time) bool {
+	if !c.idleExpired(now) {
+		return false
+	}
+	c.peerMu.Lock()
+	defer c.peerMu.Unlock()
+	return len(c.peerArrivals) > 0 && !c.peerArrivals[0].at.After(c.idle.idleTimeout)
 }
 
 func (c *Conn) cleanup() {

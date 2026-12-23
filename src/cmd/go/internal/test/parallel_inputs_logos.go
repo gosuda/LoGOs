@@ -11,7 +11,6 @@ import (
 	"internal/godebug"
 	"io"
 	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 
@@ -64,10 +63,19 @@ func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte, sa
 			}
 		}
 	}
+	var id cache.ActionID
+	var err error
 	if n == 1 {
-		return computeTestInputsIDSerial(ctx, a, testlog, save...)
+		id, err = computeTestInputsIDSerial(ctx, a, testlog, save...)
+	} else {
+		id, err = computeTestInputsIDParallel(ctx, a, testlog, n, save...)
 	}
-	return computeTestInputsIDParallel(ctx, a, testlog, n, save...)
+	if err == nil && len(save) != 0 && save[0] != nil {
+		if err = omitSkippedTestInputs(ctx, a.Package.Root, a.Package.Dir, save[0]); err != nil {
+			id = cache.ActionID{}
+		}
+	}
+	return id, err
 }
 
 func fullTestInputWindow(ctx context.Context, log []byte) bool {
@@ -87,7 +95,7 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 			return false
 		}
 		switch string(op) {
-		case "open", "open+", "stat", "stat+", "chdir":
+		case "open", "open+", "stat", "stat+", "chdir", "skip":
 			files++
 			if files == testInputWindow {
 				return true
@@ -101,14 +109,23 @@ func fullTestInputWindow(ctx context.Context, log []byte) bool {
 }
 
 type testInput struct {
-	op, name string
-	id       cache.ActionID
-	err      error
-	skip     bool
+	op, name, check string
+	id              cache.ActionID
+	err             error
+	skip            bool
 }
 
-func (in *testInput) resolve(root string) {
-	if in.op != "chdir" && (root == "" || search.InDir(in.name, root) == "") {
+func (in *testInput) resolve(ctx context.Context, root string) {
+	if in.op == "skip" {
+		in.err = checkTestInputDirSkipped(ctx, in.name, root)
+		in.skip = in.err == nil
+		return
+	}
+	check := in.check
+	if check == "" {
+		check = in.name
+	}
+	if in.op != "chdir" && (root == "" || search.InDir(check, root) == "") {
 		in.skip = true
 		return
 	}
@@ -156,7 +173,7 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		workers.Go(func() {
 			for in := range jobs {
 				if testInputCanceled(ctx) == nil {
-					in.resolve(a.Package.Root)
+					in.resolve(ctx, a.Package.Root)
 				}
 				pending.Done()
 			}
@@ -195,11 +212,14 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		in := &inputs[len(inputs)-1]
 		switch op {
 		case "getenv":
-		case "chdir", "stat", "open":
+		case "chdir", "stat", "open", "skip":
 			if op == "chdir" {
 				pwd = name
-			} else if !filepath.IsAbs(name) {
-				in.name = filepath.Join(pwd, name)
+			} else if op != "skip" {
+				if in.name, in.check, ok = testInputPath(pwd, name, a.Package.Root); !ok {
+					in.name, in.err = string(line), errBadTestInputs
+					return cache.ActionID{}, flush()
+				}
 			}
 			pending.Add(1)
 			jobs <- in

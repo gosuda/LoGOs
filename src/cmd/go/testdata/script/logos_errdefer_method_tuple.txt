@@ -1,0 +1,105 @@
+# G7phk: errdefer with a multi-result method tuple. Box.Cleanup(pair(box, n))
+# uses a method expression, so the tuple supplies the receiver and an int
+# that Cleanup wraps as int?. The tuple must be evaluated once at the
+# errdefer statement, before box and n are rebound, and Cleanup must run
+# only on the error exit. A late capture prints pair 99 99 and cleanup
+# 99 100; a double capture prints a second pair line.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+
+logos run .
+cp stdout $WORK/native-stdout.txt
+
+logos eject -o out
+exists out/main.go
+! exists out/main.lgo
+
+cd out
+# SPEC 0.3: ejected output builds with upstream go1.27.2 from $UPROOT1272.
+exists $UPROOT1272/bin/go
+exec $UPROOT1272/bin/go version
+stdout '^go version go1\.27\.2 '
+exec env -u GOROOT $UPROOT1272/bin/go build ./...
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout $WORK/native-stdout.txt
+exec $GOROOT/bin/gofmt -l .
+! stdout .
+cd ..
+
+cmp $WORK/native-stdout.txt want-stdout.txt
+
+-- m/go.mod --
+module example.com/errdefermethodtuple
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type Box struct{ V int }
+
+var pairCalls, cleanupCalls int
+
+func pair(box Box, n int) (Box, int) {
+	pairCalls++
+	fmt.Println("pair", box.V, n)
+	return box, n + 1
+}
+
+func (b Box) Cleanup(o int?) int {
+	cleanupCalls++
+	fmt.Println("cleanup", b.V, o ?? -1)
+	return b.V
+}
+
+func failPath() (err error) {
+	pairCalls, cleanupCalls = 0, 0
+	box := Box{V: 10}
+	n := 10
+	errdefer Box.Cleanup(pair(box, n))
+	fmt.Println("captured pairCalls", pairCalls)
+	box = Box{V: 99}
+	n = 99
+	return fmt.Errorf("boom")
+}
+
+func okPath() (err error) {
+	pairCalls, cleanupCalls = 0, 0
+	box := Box{V: 20}
+	n := 20
+	errdefer Box.Cleanup(pair(box, n))
+	fmt.Println("captured pairCalls", pairCalls)
+	box = Box{V: 77}
+	n = 77
+	return nil
+}
+
+func main() {
+	if err := failPath(); err != nil {
+		fmt.Println("fail err:", err)
+	} else {
+		fmt.Println("fail unexpected nil")
+	}
+	fmt.Println("after-fail pairCalls cleanupCalls", pairCalls, cleanupCalls)
+	if err := okPath(); err != nil {
+		fmt.Println("ok unexpected error:", err)
+	} else {
+		fmt.Println("ok path")
+	}
+	fmt.Println("after-ok pairCalls cleanupCalls", pairCalls, cleanupCalls)
+}
+
+-- m/want-stdout.txt --
+pair 10 10
+captured pairCalls 1
+cleanup 10 11
+fail err: boom
+after-fail pairCalls cleanupCalls 1 1
+pair 20 20
+captured pairCalls 1
+ok path
+after-ok pairCalls cleanupCalls 1 0
