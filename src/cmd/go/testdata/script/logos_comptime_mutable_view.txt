@@ -28,6 +28,7 @@ stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
 stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
+stdout '^ok direct-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
@@ -46,6 +47,7 @@ stdout '^ok shared-local-no-alloc$'
 stdout '^ok shared-local-alias$'
 stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
+stdout '^ok direct-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
@@ -102,6 +104,11 @@ func main() {
 	routedSnap := library.Routed()
 	routed[0] = 'R'
 	check("routed-snapshot", routedSnap == "routed data" && library.Routed() == "Routed data")
+	direct := []byte("direct data")
+	library.RouteDirect[int](direct)
+	directSnap := library.DirectRouted()
+	direct[0] = 'D'
+	check("direct-snapshot", directSnap == "direct data" && library.DirectRouted() == "Direct data")
 	deferred := []byte("deferred data")
 	library.RouteDeferred[library.DeferredEntry](deferred)
 	deferredSnap := library.DeferredRouted()
@@ -223,6 +230,17 @@ func Route[T any](raw []byte) {
 }
 
 func Routed() string { return string(routed) }
+
+var directRouted const []byte = const []byte("direct text")
+
+func routeDirect[T any](raw []byte) { directRouted = raw }
+
+func RouteDirect[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	routeDirect[T](raw)
+}
+
+func DirectRouted() string { return string(directRouted) }
 
 type DeferredEntry struct {
 	A int

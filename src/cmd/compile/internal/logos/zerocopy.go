@@ -269,26 +269,6 @@ type ctPackageViews struct {
 	importedStable map[string]bool
 }
 
-func (exp *cfExpander) blockPackageWrites(pkg *packageLower, lhs syntax.Expr) {
-	z := zeroCopy{info: pkg.info}
-	for _, dst := range unlistExpr(lhs) {
-		id, ok := syntax.Unparen(dst).(*syntax.Name)
-		if !ok {
-			continue
-		}
-		obj := pkg.info.ObjectOf(id)
-		if obj == nil {
-			obj = pkg.tpkg.Scope().Lookup(id.Value)
-		}
-		if v, ok := obj.(*types2.Var); ok && v.Parent() == pkg.tpkg.Scope() && z.isViewBytes(v.Type()) {
-			if exp.externalWrites == nil {
-				exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
-			}
-			exp.externalWrites[v] = ctByteOrigin{blocked: true}
-		}
-	}
-}
-
 func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 	defs := slices.Clone(exp.defs)
 	known := make(map[*types2.Func]bool, len(defs))
@@ -353,6 +333,11 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 	for len(pending) != 0 {
 		def := pending[0]
 		pending = pending[1:]
+		if exp.externalWrites == nil {
+			exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
+		}
+		z := zeroCopy{info: pkg.info}
+		z.collectByteOrigins([]syntax.Node{def.decl}, exp.externalWrites, nil)
 		syntax.Inspect(def.decl.Body, func(n syntax.Node) bool {
 			switch n := n.(type) {
 			case *syntax.Name:
@@ -361,24 +346,6 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 				}
 				if obj, ok := pkg.info.ObjectOf(n).(*types2.Func); ok {
 					follow(obj)
-				}
-			case *syntax.AssignStmt:
-				if !def.forward {
-					if n.Op != syntax.Def {
-						exp.blockPackageWrites(pkg, n.Lhs)
-					}
-				}
-			case *syntax.RangeClause:
-				if !def.forward {
-					if !n.Def {
-						exp.blockPackageWrites(pkg, n.Lhs)
-					}
-				}
-			case *syntax.Operation:
-				if !def.forward {
-					if n.Op == syntax.And && n.Y == nil {
-						exp.blockPackageWrites(pkg, n.X)
-					}
 				}
 			}
 			return true
