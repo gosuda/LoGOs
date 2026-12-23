@@ -13,7 +13,7 @@ trap 'exit 143' TERM
 
 git -C "$root" rev-parse HEAD > "$out/revision.txt"
 cd -- "$root/src"
-if ! env GOROOT="$root" GOCACHE="$cache" GOENV=off GOWORK=off GOFLAGS= GOTOOLCHAIN=local GOCOMPILEDEBUG= \
+if ! env GOROOT="$root" GOCACHE="$cache" GOCACHEPROG= GOENV=off GOWORK=off GOFLAGS= GOTOOLCHAIN=local GOCOMPILEDEBUG= \
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v3 GOEXPERIMENT=simd \
 	"$root/bin/go" build -gcflags=all=-d=ssa/autovec/debug=1 std cmd > "$out/diagnostics.txt" 2>&1; then
 	tail -n 20 "$out/diagnostics.txt" >&2
