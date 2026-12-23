@@ -775,9 +775,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		logosPrepareExports(ctx, b, pkgs)
 		logosPropagateIncomplete(pkgs)
 		if *listExport || *listCompiled {
-			if c, ok := cache.Default().(*cache.DiskCache); ok {
-				c.FinishReuseSweep()
-			}
+			cache.FinishDefaultReuseSweep()
 		}
 	}
 

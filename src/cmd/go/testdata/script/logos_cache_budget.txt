@@ -31,6 +31,11 @@ env GOCACHE=$WORK/checkcache
 go run checkactive.go $WORK/plain/logos-active
 stdout '^no active cache leases$'
 
+# A metadata-only export listing must not initialize or require the build cache.
+env GOCACHE=off
+go list -export unsafe
+stdout '^unsafe$'
+
 -- go.mod --
 module example.com/budget
 

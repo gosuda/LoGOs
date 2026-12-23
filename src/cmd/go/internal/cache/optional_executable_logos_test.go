@@ -804,6 +804,7 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 		t.Fatal("pending reservation rejected")
 	}
 	defer release(false, 0)
+	c.budget.Load().noteOptionalHistory(id)
 	if err := ClearOptionalSightings(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -816,6 +817,9 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 	}
 	if len(sightings) != 0 {
 		t.Fatalf("sightings after clear = %d, want 0", len(sightings))
+	}
+	if _, err := os.Stat(filepath.Join(dir, optionalHistoryDirName)); !os.IsNotExist(err) {
+		t.Fatalf("optional history after clear err = %v, want not exist", err)
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, optionalPendingDirName))
 	if err != nil {

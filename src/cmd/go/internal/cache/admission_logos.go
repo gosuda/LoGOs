@@ -700,5 +700,8 @@ func ClearOptionalSightings(dir string) error {
 			firstErr = err
 		}
 	}
+	if err := os.RemoveAll(filepath.Join(canonicalDir, optionalHistoryDirName)); err != nil && firstErr == nil {
+		firstErr = err
+	}
 	return firstErr
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
@@ -21,6 +22,17 @@ func Default() Cache {
 }
 
 var initDefaultCacheOnce = sync.OnceValue(initDefaultCache)
+
+var initializedDefaultDiskCache atomic.Pointer[DiskCache]
+
+// FinishDefaultReuseSweep finishes the sweep of the default disk cache when
+// this command already initialized one. It deliberately does not initialize
+// the cache: metadata-only listings can run with GOCACHE=off.
+func FinishDefaultReuseSweep() {
+	if c := initializedDefaultDiskCache.Load(); c != nil {
+		c.FinishReuseSweep()
+	}
+}
 
 // cacheREADME is a message stored in a README in the cache directory.
 // Because the cache lives outside the normal Go trees, we leave the
@@ -53,6 +65,7 @@ func initDefaultCache() Cache {
 	if err != nil {
 		base.Fatalf("failed to initialize build cache at %s: %s\n", dir, err)
 	}
+	initializedDefaultDiskCache.Store(diskCache)
 	// Register every command that uses the build cache, including readers with
 	// LOGOSCACHEBUDGET off, so a budgeted sweep can protect files they may use.
 	// This is best-effort because the lease only affects the opt-in sweeper.
