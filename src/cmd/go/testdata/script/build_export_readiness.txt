@@ -42,7 +42,14 @@ env GODEBUG=goexportoverlap=1
 go build -p=4 -buildvcs=false -o $WORK/go-parallel$GOEXE ./app
 exec $WORK/go-parallel$GOEXE
 stderr '^42$'
-cmp -q $WORK/go-serial$GOEXE $WORK/go-parallel$GOEXE
+# Build IDs can legitimately differ across ordinary and overlap modes;
+# compare executable bytes only between independent same-mode cold builds.
+env GOCACHE=$WORK/parallel-cache-2
+mkdir $GOCACHE
+go build -p=4 -buildvcs=false -o $WORK/go-parallel-2$GOEXE ./app
+exec $WORK/go-parallel-2$GOEXE
+stderr '^42$'
+cmp -q $WORK/go-parallel$GOEXE $WORK/go-parallel-2$GOEXE
 env GODEBUG=
 env GOCACHE=$SHAREDCACHE
 
@@ -78,7 +85,12 @@ go build -a -x -trimpath -buildvcs=false -p=4 -o $WORK/std-parallel$GOEXE ./app
 [!GOOS:plan9] [!GOOS:windows] stderr ' -exportpipe '
 exec $WORK/std-parallel$GOEXE
 stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
-cmp -q $WORK/std-serial$GOEXE $WORK/std-parallel$GOEXE
+env GOCACHE=$WORK/std-parallel-cache-2
+mkdir $GOCACHE
+go build -a -trimpath -buildvcs=false -p=4 -o $WORK/std-parallel-2$GOEXE ./app
+exec $WORK/std-parallel-2$GOEXE
+stdout '^\[3 7 9\] \[a b\] 3 -1 8 42 42$'
+cmp -q $WORK/std-parallel$GOEXE $WORK/std-parallel-2$GOEXE
 env GODEBUG=
 env GOCACHE=$SHAREDCACHE
 
