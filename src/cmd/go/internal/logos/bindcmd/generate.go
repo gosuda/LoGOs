@@ -176,7 +176,7 @@ func (f *function) call() string {
 }
 
 func (f *function) ktInput() string {
-	return "val logosW = Writer(); " + strings.Join(f.ktEncode, "; ")
+	return "val logosW = LogosWriter(); " + strings.Join(f.ktEncode, "; ")
 }
 
 func (g *generator) sequenceFunction(f *function, seq *sequence) error {
@@ -261,9 +261,9 @@ func (g *generator) kotlin(javaPackage, library string) []byte {
 	if g.flows {
 		kt.WriteString("import kotlinx.coroutines.flow.Flow\nimport kotlinx.coroutines.flow.flow\n")
 	}
-	fmt.Fprintf(&kt, "\nclass GoException(message: String) : Exception(message)\n\n%s\ninternal object Native {\n    init { System.loadLibrary(%q) }\n    external fun call(op: Int, token: Long, input: ByteArray): ByteArray\n}\n", g.ktTypes.String(), library)
+	fmt.Fprintf(&kt, "\nclass LogosGoException(message: String) : Exception(message)\n\n%s\ninternal object LogosNative {\n    init { System.loadLibrary(%q) }\n    external fun call(op: Int, token: Long, input: ByteArray): ByteArray\n}\n", g.ktTypes.String(), library)
 	kt.WriteString(kotlinRuntime)
-	fmt.Fprintf(&kt, "\nobject %s {\n%s%s", upperFirst(g.pkg.Name()), g.ktAPI.String(), g.ktCode.String())
+	fmt.Fprintf(&kt, "\nobject %s {\n%s%s", g.apiObjectName(), g.ktAPI.String(), g.ktCode.String())
 	if g.suspends || g.flows {
 		kt.WriteString(kotlinSuspendRuntime)
 	}
@@ -272,6 +272,23 @@ func (g *generator) kotlin(javaPackage, library string) []byte {
 	}
 	kt.WriteString("}\n")
 	return []byte(kt.String())
+}
+
+func (g *generator) apiObjectName() string {
+	name := upperFirst(g.pkg.Name())
+	for {
+		conflict := false
+		for dataClass := range g.structs {
+			if dataClass == name {
+				conflict = true
+				break
+			}
+		}
+		if !conflict {
+			return name
+		}
+		name += "Bindings"
+	}
 }
 
 func (g *generator) codec(t types.Type) (int, string, error) {
@@ -292,7 +309,7 @@ func (g *generator) codec(t types.Type) (int, string, error) {
 		return 0, "", err
 	}
 	fmt.Fprintf(&g.goCode, "\nfunc logosEnc%d(w *logosWriter, v %s) {\n%s\n}\n\nfunc logosDec%d(r *logosReader) %s {\n%s\n}\n", id, goType, body.enc, id, goType, body.dec)
-	fmt.Fprintf(&g.ktCode, "    private fun enc%d(w: Writer, v: %s) { %s }\n    private fun dec%d(r: Reader): %s = %s\n", id, kt, body.ktEnc, id, kt, body.ktDec)
+	fmt.Fprintf(&g.ktCode, "    private fun enc%d(w: LogosWriter, v: %s) { %s }\n    private fun dec%d(r: LogosReader): %s = %s\n", id, kt, body.ktEnc, id, kt, body.ktDec)
 	return id, kt, nil
 }
 
@@ -474,6 +491,10 @@ func (g *generator) kotlinMap(u *types.Map) (string, error) {
 
 func (g *generator) dataClass(named *types.Named, u *types.Struct) (string, error) {
 	name := named.Obj().Name()
+	switch name {
+	case "LogosWriter", "LogosReader", "LogosNative", "LogosGoException":
+		return "", fmt.Errorf("type %s cannot be bound: its Kotlin name is reserved by the generated runtime", name)
+	}
 	if prev, ok := g.structs[name]; ok {
 		if !types.Identical(prev, named) {
 			return "", fmt.Errorf("two bound types are named %s", name)

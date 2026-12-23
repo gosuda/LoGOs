@@ -88,7 +88,7 @@ func Reset()                                                    {}
 		t.Fatalf("%v\n%s", err, bridge)
 	}
 
-	if !strings.Contains(string(b.shim), "Java_com_example_my_1sdk_Native_call(") {
+	if !strings.Contains(string(b.shim), "Java_com_example_my_1sdk_LogosNative_call(") {
 		t.Errorf("JNI symbol does not escape the underscore:\n%s", b.shim)
 	}
 	for _, want := range []string{
@@ -100,6 +100,61 @@ func Reset()                                                    {}
 		if !strings.Contains(string(b.kotlin), want) {
 			t.Errorf("Kotlin bindings lack %q:\n%s", want, b.kotlin)
 		}
+	}
+}
+
+func TestGeneratedKotlinAvoidsRuntimeNameCollisions(t *testing.T) {
+	const src = `package reader
+
+type Writer struct { Value int32 }
+
+func F(w Writer) Writer { return w }
+`
+	bound := checkSource(t, importer.Default(), src)
+	b, err := generate(bound, "com.example", "logosp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	kt := string(b.kotlin)
+	for _, want := range []string{
+		"object Reader {",
+		"data class Writer(",
+		"internal class LogosWriter",
+		"private fun enc0(w: LogosWriter",
+	} {
+		if !strings.Contains(kt, want) {
+			t.Errorf("Kotlin bindings lack %q:\n%s", want, kt)
+		}
+	}
+}
+
+func TestGeneratedKotlinAPIObjectAvoidsDataClassCollision(t *testing.T) {
+	const src = `package p
+
+type P struct { Value int32 }
+
+func F(p P) P { return p }
+`
+	bound := checkSource(t, importer.Default(), src)
+	b, err := generate(bound, "com.example", "logosp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b.kotlin), "object PBindings {") {
+		t.Errorf("API object does not avoid the data class:\n%s", b.kotlin)
+	}
+}
+
+func TestGenerateRejectsRuntimeTypeNames(t *testing.T) {
+	const src = `package p
+
+type LogosWriter struct { Value int32 }
+
+func F(v LogosWriter) LogosWriter { return v }
+`
+	bound := checkSource(t, importer.Default(), src)
+	if _, err := generate(bound, "com.example", "logosp"); err == nil || !strings.Contains(err.Error(), "reserved by the generated runtime") {
+		t.Fatalf("generate error = %v", err)
 	}
 }
 

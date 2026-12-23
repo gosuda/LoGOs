@@ -29,6 +29,9 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/gover"
+	"cmd/internal/quoted"
+
+	"golang.org/x/mod/modfile"
 )
 
 var CmdBind = &base.Command{
@@ -42,7 +45,7 @@ no function mentions, constants and variables are not bound.
 Parameters and results may be booleans, sized numbers, strings, slices,
 maps with basic keys, exported structs with exported fields, and the
 option type T?. A function returns at most one value and an optional
-error, which Kotlin receives as a GoException. A leading context.Context
+error, which Kotlin receives as a LogosGoException. A leading context.Context
 makes a suspend function that is canceled with its coroutine. A result
 of type iter.Seq[V] or iter.Seq2[V, error] makes a Flow. Every value is
 copied across the boundary. Pointers, interfaces, closed unions,
@@ -188,14 +191,14 @@ func loadABI(ctx context.Context, pattern, goarch string) (*binding, error) {
 	if err != nil {
 		return nil, err
 	}
-	pkg, typed, err := check(pkgs)
+	pkg, typed, err := check(pkgs, goarch)
 	if err != nil {
 		return nil, err
 	}
 	b := &binding{
 		javaPkg:    *bindJavaPkg,
 		library:    "logos" + strings.ToLower(pkg.Name),
-		modulePath: pkg.Module.Path,
+		modulePath: pkg.ImportPath,
 	}
 	if b.javaPkg == "" {
 		b.javaPkg = "go." + strings.ToLower(pkg.Name)
@@ -220,13 +223,12 @@ func (b *binding) kotlinFile() string {
 func (b *binding) build(ctx context.Context, work string, abis []string) (map[string]string, error) {
 	bridge := filepath.Join(work, "bridge")
 	workFile := filepath.Join(work, "go.work")
-	var uses strings.Builder
-	fmt.Fprintf(&uses, "go %s\n\nuse %q\n", gover.Local(), bridge)
-	for _, root := range b.roots {
-		fmt.Fprintf(&uses, "use %q\n", root)
+	workData, err := workFileData(bridge, b.roots)
+	if err != nil {
+		return nil, err
 	}
-	err := errors.Join(
-		writeFile(workFile, []byte(uses.String())),
+	err = errors.Join(
+		writeFile(workFile, workData),
 		writeFile(filepath.Join(bridge, "go.mod"), fmt.Appendf(nil, "module %s/logosbindbridge\n\ngo %s\n", b.modulePath, gover.Local())),
 		writeFile(filepath.Join(bridge, "bridge.go"), b.bridge),
 		writeFile(filepath.Join(bridge, "jni.c"), b.shim),
@@ -244,7 +246,7 @@ func (b *binding) build(ctx context.Context, work string, abis []string) (map[st
 			return nil, err
 		}
 		cmd.Dir = bridge
-		cmd.Env = append(cmd.Env, "GOWORK="+workFile, "GOFLAGS=")
+		cmd.Env = append(cmd.Env, "GOWORK="+workFile)
 		cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
 		if err := cmd.Run(); err != nil {
 			return nil, fmt.Errorf("building %s: %w", abi, err)
@@ -258,6 +260,7 @@ func (b *binding) build(ctx context.Context, work string, abis []string) (map[st
 }
 
 func (b *binding) writeSources(output string, libraries map[string]string) error {
+	b.removeStaleLibraries(output, libraries)
 	for abi, library := range libraries {
 		data, err := os.ReadFile(library)
 		if err != nil {
@@ -268,6 +271,25 @@ func (b *binding) writeSources(output string, libraries map[string]string) error
 		}
 	}
 	return writeFile(filepath.Join(output, b.kotlinFile()), b.kotlin)
+}
+
+func (b *binding) removeStaleLibraries(output string, libraries map[string]string) {
+	root := filepath.Join(output, "jniLibs")
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return
+	}
+	name := "lib" + b.library + ".so"
+	for _, entry := range entries {
+		if !entry.IsDir() || libraries[entry.Name()] != "" {
+			continue
+		}
+		dir := filepath.Join(root, entry.Name())
+		os.Remove(filepath.Join(dir, name))
+		if rest, err := os.ReadDir(dir); err == nil && len(rest) == 0 {
+			os.Remove(dir)
+		}
+	}
 }
 
 func (b *binding) writeAAR(ctx context.Context, output, work string, libraries map[string]string) error {
@@ -304,8 +326,62 @@ func toolchain(ctx context.Context, goarch string, args ...string) (*exec.Cmd, e
 	}
 	cmd := exec.CommandContext(ctx, exe, args...)
 	cmd.Args[0] = "logos"
-	cmd.Env = append(cfg.SelfEnv(os.Environ()), "GOOS=android", "GOARCH="+goarch, "CGO_ENABLED=1", "GOARM=7")
+	env := cfg.SelfEnv(os.Environ())
+	drops := append([]string{"GOFLAGS"}, unchangedCompilerEnv()...)
+	env = withoutEnv(env, drops...)
+	env = append(env, "GOFLAGS="+sourceSelectionGOFLAGS(), "GOOS=android", "GOARCH="+goarch, "CGO_ENABLED=1", "GOARM=7")
+	cmd.Env = env
 	return cmd, nil
+}
+
+func withoutEnv(env []string, names ...string) []string {
+	drop := map[string]bool{}
+	for _, name := range names {
+		drop[name] = true
+	}
+	return slices.DeleteFunc(slices.Clone(env), func(kv string) bool {
+		name, _, ok := strings.Cut(kv, "=")
+		return ok && drop[name]
+	})
+}
+
+func unchangedCompilerEnv() []string {
+	var names []string
+	for _, v := range cfg.CmdEnv {
+		if (v.Name == "CC" || v.Name == "CXX") && !v.Changed {
+			names = append(names, v.Name)
+		}
+	}
+	return names
+}
+
+func sourceSelectionGOFLAGS() string {
+	return sourceSelectionFromGOFLAGS(base.GOFLAGS())
+}
+
+func sourceSelectionFromGOFLAGS(flags []string) string {
+	var keep []string
+	for i := 0; i < len(flags); i++ {
+		f := flags[i]
+		if f == "-tags" || f == "--tags" {
+			if i+1 < len(flags) {
+				keep = append(keep, f, flags[i+1])
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(f, "-tags=") || strings.HasPrefix(f, "--tags=") {
+			keep = append(keep, f)
+		}
+	}
+	if len(keep) == 0 {
+		return ""
+	}
+	joined, err := quoted.Join(keep)
+	if err != nil {
+		return ""
+	}
+	return joined
 }
 
 func listPackages(ctx context.Context, pattern, goarch string) ([]*listedPackage, error) {
@@ -331,9 +407,98 @@ func listPackages(ctx context.Context, pattern, goarch string) ([]*listedPackage
 	}
 }
 
+func discoverGoWork() string {
+	if work := os.Getenv("GOWORK"); work != "" {
+		if work == "off" {
+			return ""
+		}
+		abs, err := filepath.Abs(work)
+		if err == nil {
+			return abs
+		}
+		return ""
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	for {
+		path := filepath.Join(dir, "go.work")
+		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+			return path
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func workFileData(bridge string, roots []string) ([]byte, error) {
+	original := discoverGoWork()
+	if original == "" {
+		var uses strings.Builder
+		fmt.Fprintf(&uses, "go %s\n\nuse %q\n", gover.Local(), bridge)
+		for _, root := range roots {
+			fmt.Fprintf(&uses, "use %q\n", root)
+		}
+		return []byte(uses.String()), nil
+	}
+	data, err := os.ReadFile(original)
+	if err != nil {
+		return nil, err
+	}
+	wf, err := modfile.ParseWork(original, data, nil)
+	if err != nil {
+		return nil, err
+	}
+	base := filepath.Dir(original)
+	seen := map[string]bool{}
+	var uses []*modfile.Use
+	addUse := func(path string) {
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(base, path)
+		}
+		path = filepath.Clean(path)
+		if !seen[path] {
+			seen[path] = true
+			uses = append(uses, &modfile.Use{Path: path})
+		}
+	}
+	addUse(bridge)
+	for _, root := range roots {
+		addUse(root)
+	}
+	for _, use := range wf.Use {
+		addUse(use.Path)
+	}
+	type replacement struct{ oldPath, oldVersion, newPath, newVersion string }
+	var replacements []replacement
+	for _, r := range wf.Replace {
+		newPath := r.New.Path
+		if r.New.Version == "" && newPath != "" && !filepath.IsAbs(newPath) {
+			newPath = filepath.Clean(filepath.Join(base, newPath))
+		}
+		replacements = append(replacements, replacement{r.Old.Path, r.Old.Version, newPath, r.New.Version})
+	}
+	wf.SetUse(uses)
+	for _, r := range replacements {
+		if err := wf.DropReplace(r.oldPath, r.oldVersion); err != nil {
+			return nil, err
+		}
+	}
+	for _, r := range replacements {
+		if err := wf.AddReplace(r.oldPath, r.oldVersion, r.newPath, r.newVersion); err != nil {
+			return nil, err
+		}
+	}
+	return modfile.Format(wf.Syntax), nil
+}
+
 // check type-checks the one named package from its compiled files, which
 // for a .lgo package are its lowered Go files.
-func check(pkgs []*listedPackage) (*listedPackage, *types.Package, error) {
+func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package, error) {
 	exports := map[string]string{}
 	var named []*listedPackage
 	for _, p := range pkgs {
@@ -368,7 +533,11 @@ func check(pkgs []*listedPackage) (*listedPackage, *types.Package, error) {
 		}
 		return os.Open(file)
 	})
-	conf := types.Config{Importer: mappedImporter{gc, pkg.ImportMap}}
+	sizes := types.SizesFor("gc", goarch)
+	if sizes == nil {
+		return nil, nil, fmt.Errorf("unknown android architecture %s", goarch)
+	}
+	conf := types.Config{Importer: mappedImporter{gc, pkg.ImportMap}, Sizes: sizes}
 	typed, err := conf.Check(pkg.ImportPath, fset, files, nil)
 	return pkg, typed, err
 }
