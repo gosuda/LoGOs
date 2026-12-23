@@ -33,7 +33,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|c|cpp] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
 	Short:     "generate native or Android bindings for a package",
 	Long: `
 Bind generates foreign-language bindings for the exported declarations of
@@ -49,6 +49,12 @@ Targets:
 		Generates C11 header, client wrapper, and pkg-config metadata
 		over a two-tier ABI (register-direct scalar/handle calls and
 		zero-copy/stack-scratch binary wire calls). Supports -format
+		shared (default), -format static, and -format source.
+	-target cpp (or c++)
+		Generates a header-only C++20 wrapper (include/<prefix>.hpp),
+		companion C11 header, and pkg-config metadata with Result<T>,
+		typed exceptions, zero-copy string_view/span inputs, RAII
+		handles, CancelToken, and range-for Stream<T>. Supports -format
 		shared (default), -format static, and -format source.
 
 Native targets support booleans, sized integers, int/uint, floats, strings,

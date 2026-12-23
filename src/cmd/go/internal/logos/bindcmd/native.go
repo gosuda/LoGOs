@@ -29,13 +29,17 @@ type nativeBuildOutput struct {
 
 func isNativeTarget(target string) bool {
 	switch target {
-	case "c":
+	case "c", "cpp":
 		return true
 	}
 	return false
 }
 
 func canonicalTarget(target string) string {
+	switch target {
+	case "c++":
+		return "cpp"
+	}
 	return target
 }
 
@@ -44,7 +48,7 @@ func checkNativeFlags(target, format string) (string, error) {
 		format = "shared"
 	}
 	switch target {
-	case "c":
+	case "c", "cpp":
 		if format != "shared" && format != "static" && format != "source" {
 			return "", fmt.Errorf("unsupported format %q for target %s (want shared, static, or source)", format, target)
 		}
@@ -91,6 +95,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 	switch target {
 	case "c":
 		return writeCTarget(output, format, schema, built)
+	case "cpp":
+		return writeCppTarget(output, format, schema, built)
 	default:
 		return fmt.Errorf("unsupported target %q", target)
 	}
@@ -254,4 +260,24 @@ func writeCTarget(output, format string, schema *nativeSchema, built *nativeBuil
 func checkWithImporter(pkgs []*listedPackage, goos, goarch string) (*listedPackage, *types.Package, types.Importer, error) {
 	_ = goos
 	return checkAndImporter(pkgs, goarch)
+}
+
+func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
+	art := generateCppBindings(schema)
+	err := errors.Join(
+		writeFile(filepath.Join(output, "include", art.HeaderName), art.Header),
+		writeFile(filepath.Join(output, "include", art.CHeaderName), art.CHeader),
+		writeFile(filepath.Join(output, "pkgconfig", art.PkgCfgName), art.PkgConfig),
+	)
+	if err != nil {
+		return err
+	}
+	if format == "source" {
+		return writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge)
+	}
+	libData, err := os.ReadFile(built.libPath)
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(output, "lib", built.libName), libData)
 }
