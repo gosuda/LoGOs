@@ -157,14 +157,16 @@ type ejectModule struct {
 type ejectPlan struct {
 	// originalOut records the destination at entry; nil when it did not exist.
 	originalOut os.FileInfo
-	main        *ejectModule
-	deps        []*ejectModule
-	depByPath   map[string]*ejectModule
-	logos       []*load.Package
-	known       map[*load.Package]bool
-	testBuilt   map[*load.Package]bool
-	testRoots   []*load.Package
-	provenance  map[string][]*load.Package
+	// requestedOut is the destination spelling the user supplied before physical resolution.
+	requestedOut string
+	main         *ejectModule
+	deps         []*ejectModule
+	depByPath    map[string]*ejectModule
+	logos        []*load.Package
+	known        map[*load.Package]bool
+	testBuilt    map[*load.Package]bool
+	testRoots    []*load.Package
+	provenance   map[string][]*load.Package
 	// privateRoot is the publication tree root; module copies skip it when inside a copied module.
 	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
@@ -196,7 +198,14 @@ type testBuild struct {
 // builds run with ModeBuild only, so link outputs land under the build
 // work directory and nothing is written into the source tree.
 func ejectToDir(ctx context.Context, out string) {
+	requestedOut := out
 	originalOut := checkEjectOut(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	// Every later step uses the physical destination so staging, skip lists, and writes cannot diverge from the entry check through a link/../out spelling.
+	out = phys
 	if isEjectVariant() {
 		cfg.BuildContext.BuildTags = nil
 		for tag := range strings.SplitSeq(os.Getenv("LOGOSEJECT_TAGS"), ",") {
@@ -271,6 +280,7 @@ func ejectToDir(ctx context.Context, out string) {
 		stageInactiveVariantsIntoStaging(ctx, plan, staging)
 	}
 	plan.originalOut = originalOut
+	plan.requestedOut = requestedOut
 	writeEjectedTree(ctx, plan, staging, out)
 }
 
@@ -389,7 +399,11 @@ func checkEjectOut(out string) os.FileInfo {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
 	}
-	st, err := os.Lstat(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	st, err := os.Lstat(phys)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -397,7 +411,7 @@ func checkEjectOut(out string) os.FileInfo {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
 	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		target, err := os.Stat(out)
+		target, err := os.Stat(phys)
 		if err != nil {
 			base.Fatalf("logos eject: %s: %v", out, err)
 		}
@@ -406,7 +420,7 @@ func checkEjectOut(out string) os.FileInfo {
 	if !st.IsDir() {
 		base.Fatalf("logos eject: %s: not a directory", out)
 	}
-	entries, err := os.ReadDir(out)
+	entries, err := os.ReadDir(phys)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -418,7 +432,7 @@ func checkEjectOut(out string) os.FileInfo {
 			base.Fatalf("logos eject: %s: destination is the working directory; run eject from its parent directory", out)
 		}
 	}
-	if abs, err := filepath.Abs(out); err == nil {
+	if abs, err := filepath.Abs(phys); err == nil {
 		target := abs
 		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 			target = resolved
@@ -576,7 +590,7 @@ func (plan *ejectPlan) addPackage(p *load.Package) {
 // for the unfiltered rewrites copyModuleTree applies to them. The plan
 // must be final: call only after test dependencies joined it.
 func downgradeEjectCheckFlags(plan *ejectPlan, out string) {
-	absOut, err := filepath.Abs(out)
+	absOut, err := physicalPath(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -1002,7 +1016,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final strin
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
 	checkEjectOut(final)
-	publication := beginPublication(final, plan.originalOut, filepath.Dir(staging))
+	publication := beginPublication(final, plan.requestedOut, plan.originalOut, filepath.Dir(staging))
 	out, abs := publication.tree, publication.target
 	plan.privateRoot = publication.private
 	emitOne := emitPackageGoFiles
@@ -2247,30 +2261,66 @@ func logosStem(name string) string {
 }
 
 // physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
-// Only a missing remainder is re-appended lexically; other resolution errors are returned.
+// A .. in a missing remainder is cleaned against that prefix, so the result names the directory later writes reach.
 func physicalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	windows := filepath.Separator == '\\'
+	abs := path
+	if windows {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+	} else if !filepath.IsAbs(abs) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		abs = wd + string(filepath.Separator) + abs
 	}
-	rest := ""
-	for cur := abs; ; {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if rest == "" {
-				return resolved, nil
+	sep := string(filepath.Separator)
+	for {
+		var resolved string
+		rest := ""
+		for cur := abs; ; {
+			var err error
+			resolved, err = filepath.EvalSymlinks(cur)
+			if err == nil {
+				break
 			}
-			return filepath.Join(resolved, rest), nil
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			if windows {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					return "", err
+				}
+				rest = sep + filepath.Base(cur) + rest
+				cur = parent
+			} else {
+				if cur == sep || cur == "/" {
+					return "", err
+				}
+				idx := strings.LastIndexAny(cur, "/"+sep)
+				if idx < 0 {
+					return "", err
+				}
+				rest = sep + cur[idx+1:] + rest
+				cur = cur[:idx]
+				if cur == "" {
+					cur = sep
+				}
+			}
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
+		cleaned := resolved
+		if rest != "" {
+			cleaned = filepath.Join(resolved, rest)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
+		if cleaned == abs {
+			return cleaned, nil
 		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		abs = cleaned
 	}
 }
 
