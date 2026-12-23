@@ -53,6 +53,11 @@ func initDefaultCache() Cache {
 	if err != nil {
 		base.Fatalf("failed to initialize build cache at %s: %s\n", dir, err)
 	}
+	// Register every command that uses the build cache, including readers with
+	// LOGOSCACHEBUDGET off, so a budgeted sweep can protect files they may use.
+	// This is best-effort because the lease only affects the opt-in sweeper.
+	diskCache.ensureSweepLease()
+	base.AtExit(diskCache.releaseSweepLease)
 
 	if cfg.GOCACHEPROG != "" {
 		return startCacheProg(cfg.GOCACHEPROG, diskCache)

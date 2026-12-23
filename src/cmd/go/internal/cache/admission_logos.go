@@ -26,6 +26,7 @@ const (
 	maxSmallOptionalBytes     = int64(4 << 20)
 	maxSharedOptionalBudgets  = 32
 	optionalPendingDirName    = "optional-pending"
+	optionalHistoryDirName    = "optional-history"
 	optionalBudgetLockName    = "optional-budget.lock"
 	optionalOutputLockDirName = "optional-output-locks"
 	optionalOutputLockStripes = 256
@@ -142,7 +143,11 @@ func satAddInt64(a, b int64) int64 {
 	return a + b
 }
 
-func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64) bool {
+func (b *optionalBudget) smallOptionalPayload() int64 {
+	return min(max(1, b.limit/32), maxSmallOptionalBytes)
+}
+
+func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64, persistentSeen bool) bool {
 	_, seen := b.seen[key]
 	if !seen {
 		if len(b.seen) == len(b.ring) {
@@ -152,8 +157,61 @@ func (b *optionalBudget) admitLocked(key ActionID, payload, charge, used int64) 
 		b.ringHead = (b.ringHead + 1) % len(b.ring)
 		b.seen[key] = struct{}{}
 	}
-	small := min(max(1, b.limit/32), maxSmallOptionalBytes)
-	return used <= b.limit-charge && (payload <= small || seen)
+	return used <= b.limit-charge && (payload <= b.smallOptionalPayload() || seen || persistentSeen)
+}
+
+func (b *optionalBudget) optionalHistoryPath(key ActionID) string {
+	return filepath.Join(b.dir, optionalHistoryDirName, hex.EncodeToString(key[:]))
+}
+
+func (b *optionalBudget) optionalHistorySeen(key ActionID) bool {
+	info, err := os.Stat(b.optionalHistoryPath(key))
+	return err == nil && info.Mode().IsRegular()
+}
+
+// noteOptionalHistory records large writes best-effort. A later command can
+// then recognize a repeated artifact after this process's in-memory ring is gone.
+func (b *optionalBudget) noteOptionalHistory(key ActionID) {
+	slots := len(b.ring)
+	if slots == 0 {
+		return
+	}
+	dir := filepath.Join(b.dir, optionalHistoryDirName)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return
+	}
+	path := b.optionalHistoryPath(key)
+	now := time.Now()
+	if err := os.Chtimes(path, now, now); err != nil {
+		if err := os.WriteFile(path, nil, 0o666); err != nil {
+			return
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) <= slots {
+		return
+	}
+	type historyFile struct {
+		name    string
+		modtime time.Time
+	}
+	files := make([]historyFile, 0, len(entries))
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err == nil && info.Mode().IsRegular() {
+			files = append(files, historyFile{entry.Name(), info.ModTime()})
+		}
+	}
+	for len(files) > slots {
+		oldest := 0
+		for i := range files {
+			if files[i].modtime.Before(files[oldest].modtime) {
+				oldest = i
+			}
+		}
+		os.Remove(filepath.Join(dir, files[oldest].name))
+		files = append(files[:oldest], files[oldest+1:]...)
+	}
 }
 
 func optionalOutputTag(out *OutputID) string {
@@ -193,6 +251,19 @@ func (b *optionalBudget) walkLocked(visit func(path string, size int64)) error {
 	return listManagedFiles(b.dir, func(f managedFile) {
 		visit(f.path, f.size.logical)
 	})
+}
+
+func (b *optionalBudget) allocatedFootprint(fallback int64) int64 {
+	if b.measure != nil {
+		return fallback
+	}
+	var allocated int64
+	if err := listManagedFiles(b.dir, func(f managedFile) {
+		allocated = satAddInt64(allocated, f.size.allocated)
+	}); err != nil {
+		return fallback
+	}
+	return allocated
 }
 
 func optionalOutputFileTag(path string) (string, bool) {
@@ -364,7 +435,7 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 	if err != nil {
 		return optionalReservation{}, false
 	}
-	c.noteFootprint(used)
+	c.noteFootprint(b.allocatedFootprint(used))
 	missing := m.payload
 	if m.tag != unknownOutputTag {
 		if missing = max(0, m.payload-present); missing == 0 {
@@ -378,8 +449,16 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 	if same > 0 {
 		unshared = 0
 	}
-	if !b.admitLocked(m.key, unshared, max(0, charged-same), used) {
+	large := unshared > b.smallOptionalPayload()
+	persistentSeen := large && b.optionalHistorySeen(m.key)
+	if !b.admitLocked(m.key, unshared, max(0, charged-same), used, persistentSeen) {
+		if large {
+			b.noteOptionalHistory(m.key)
+		}
 		return optionalReservation{}, false
+	}
+	if large {
+		b.noteOptionalHistory(m.key)
 	}
 	r := optionalReservation{marker: m}
 	if charged > 0 {

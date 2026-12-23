@@ -42,7 +42,6 @@ type reuseSweeper struct {
 	budget int64
 	size   func(fileMeasurement) int64
 	remove func(string) error
-	lease  string
 
 	mu      sync.Mutex
 	running chan struct{}
@@ -187,7 +186,10 @@ func readRootDir(root *os.Root) ([]fs.DirEntry, error) {
 	return f.ReadDir(-1)
 }
 
-func (c *DiskCache) enableReuseSweep(budget int64) error {
+func (c *DiskCache) ensureSweepLease() error {
+	if c.sweepLease != "" {
+		return nil
+	}
 	dir := filepath.Join(c.dir, sweepActiveDirName)
 	if err := os.MkdirAll(dir, 0o777); err != nil {
 		return err
@@ -201,17 +203,25 @@ func (c *DiskCache) enableReuseSweep(budget int64) error {
 		os.Remove(f.Name())
 		return err
 	}
+	c.sweepLease = f.Name()
+	return nil
+}
+
+func (c *DiskCache) enableReuseSweep(budget int64) error {
+	if err := c.ensureSweepLease(); err != nil {
+		return err
+	}
 	c.sweep = &reuseSweeper{
 		budget: budget,
 		size:   func(m fileMeasurement) int64 { return m.allocated },
 		remove: os.RemoveAll,
-		lease:  f.Name(),
 	}
 	return nil
 }
 
 func (c *DiskCache) releaseSweepLease() {
-	os.Remove(c.sweep.lease)
+	os.Remove(c.sweepLease)
+	c.sweepLease = ""
 }
 
 func (c *DiskCache) keepReused(out OutputID) {
@@ -240,6 +250,12 @@ func (c *DiskCache) noteFootprint(used int64) {
 		defer close(done)
 		c.sweepUnderPressure()
 	}()
+}
+
+// FinishReuseSweep completes budget maintenance when a command uses the cache
+// without closing it.
+func (c *DiskCache) FinishReuseSweep() {
+	c.finishReuseSweep()
 }
 
 func (c *DiskCache) finishReuseSweep() {

@@ -79,12 +79,13 @@ type Cache interface {
 
 // A Cache is a package cache, backed by a file system directory tree.
 type DiskCache struct {
-	dir       string
-	now       func() time.Time
-	freeSpace freeSpaceGuard
-	usage     usageSnapshots
-	budget    atomic.Pointer[optionalBudget]
-	sweep     *reuseSweeper
+	dir        string
+	now        func() time.Time
+	freeSpace  freeSpaceGuard
+	usage      usageSnapshots
+	budget     atomic.Pointer[optionalBudget]
+	sweep      *reuseSweeper
+	sweepLease string
 }
 
 // Open opens and returns the cache in the given directory.

@@ -862,6 +862,54 @@ func TestReserveOptionalIdenticalKeySingleCharge(t *testing.T) {
 	})
 }
 
+func TestOptionalAllocatedFootprintUsesBlocks(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	if !c.configureOptionalBudgetTrial(1<<20, 64, nil) {
+		t.Fatal("configureOptionalBudgetTrial = false")
+	}
+	key := admissionKey(118)
+	if _, _, err := c.Put(key, bytes.NewReader([]byte{1})); err != nil {
+		t.Fatal(err)
+	}
+	var measured fileMeasurement
+	var totalAllocated int64
+	if err := listManagedFiles(dir, func(f managedFile) {
+		totalAllocated += f.size.allocated
+		if !f.action {
+			measured = f.size
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if measured.estimated {
+		t.Skip("filesystem does not report allocated blocks")
+	}
+	if got := c.budget.Load().allocatedFootprint(measured.logical); got != totalAllocated || got == measured.logical {
+		t.Fatalf("allocatedFootprint = %d, want managed total %d above logical %d", got, totalAllocated, measured.logical)
+	}
+}
+
+func TestOptionalLargeWriteHistorySurvivesProcessMemory(t *testing.T) {
+	dir := t.TempDir()
+	c := openTrialCache(t, dir, 2000, 64)
+	key := admissionKey(117)
+	mustRejectWrite(t, c, key, 900)
+	b := c.budget.Load()
+	b.mu.Lock()
+	clear(b.seen)
+	for i := range b.ring {
+		b.ring[i] = ActionID{}
+	}
+	b.ringHead = 0
+	b.mu.Unlock()
+	mustReserveWrite(t, c, key, 900)(false, 0)
+}
+
 func TestOptionalBudgetDuplicateReleaseOrder(t *testing.T) {
 	c := openTrialCache(t, t.TempDir(), 1000, 64)
 	key, probe := admissionKey(110), admissionKey(111)
