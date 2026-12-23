@@ -1325,3 +1325,99 @@ func selectRebind(xs []*counter, in, out chan bool) []*pocket {
 	})
 }
 
+
+func appendCarry(row []*counter, c *counter) []*counter { return append(row, c) }
+
+func appendCarried(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row = appendCarry(row, x)
+		return row
+	}).filter(row => row[1].bump()) // ERROR "const_view_mutation"
+}
+
+func independentLocalAddress(xs []int) []int {
+	var total int
+	h := intHolder{ptr: &total}
+	return xs.filter(n => h.bumpPtr())
+}
+
+type byteHolder struct{ ptr *byte }
+
+func (h *byteHolder) bump() bool {
+	*h.ptr++
+	return true
+}
+
+func freshAddressCopy(xs []string) []string {
+	h := byteHolder{ptr: &xs[0][0]}
+	return xs.filter(x => h.bump())
+}
+
+func capturedFreshAssignment(xs []*counter) []*counter {
+	scratch := xs[0]
+	return xs.filter(x => {
+		scratch = &counter{n: x.n}
+		return scratch.bump()
+	})
+}
+
+type counters []*counter
+
+func (s *counters) bumpFirst() bool { return (*s)[0].bump() }
+
+func freshSliceView(xs []*counter) []*counter {
+	scratch := counters{&counter{}}[:]
+	return xs.filter(x => scratch.bumpFirst())
+}
+
+func selectOrderedBody(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		select {
+		default:
+			p.spare.bump()
+			return p.rebindSpare()
+		}
+		return true
+	})
+}
+
+func appendOverwrite(row []*counter, c *counter) {
+	if len(row) != 0 {
+		_ = append(row[:len(row)-1], c)
+	}
+}
+
+func appendOverwritten(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		appendOverwrite(row, x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func appendBacking(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := append(row[:0], x)
+		_ = other
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+type wideSpread struct{ a, b, c, d *counter }
+
+func nestedSpreadAlias(xs []*counter) []*counter {
+	return xs.map(x => {
+		base := wideSpread{a: x, b: &counter{}, c: &counter{}, d: &counter{}}
+		w := wideSpread{..wideSpread{..wideSpread{..base}}}
+		return w.a
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func sharedSliceView(xs []*counter) []*counter {
+	scratch := counters{&counter{}}[:]
+	shared := scratch
+	_ = shared
+	return xs.filter(x => scratch.bumpFirst()) // ERROR "const_view_mutation"
+}
