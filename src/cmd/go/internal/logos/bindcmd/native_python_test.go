@@ -1,0 +1,474 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package bindcmd
+
+import (
+	"archive/zip"
+	"go/importer"
+	"internal/testenv"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestPythonCodegenCollisionsAndUnionWrappers(t *testing.T) {
+	const src = `package p
+
+type GoError struct {
+	From string
+	Def  int32
+}
+
+type Email string
+type Phone string
+type Contact interface{}
+
+func Import(in GoError) Contact { return Email(in.From) }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Contact 0000 example.com/p.Email\nunionmember Contact 0001 example.com/p.Phone\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := generatePythonBindings(s)
+	initPy := string(art.InitPy)
+	for _, want := range []string{
+		"class GoError:",
+		"from_: str",
+		"def_: int",
+		"class Contact_Email:",
+		"class Contact_Phone:",
+		"Contact: TypeAlias = Contact_Email | Contact_Phone",
+		"def import_(in_: GoError) -> Contact:",
+	} {
+		if !strings.Contains(initPy, want) {
+			t.Errorf("Python __init__.py missing %q:\n%s", want, initPy)
+		}
+	}
+	if strings.Contains(initPy, "GoError = _ffi.GoError") {
+		t.Errorf("Python __init__.py overwrote user GoError class:\n%s", initPy)
+	}
+}
+
+func pythonTestSchema(t *testing.T, src string) *nativeSchema {
+	t.Helper()
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestPythonCodegenAllocatesPublicAndLocalNames(t *testing.T) {
+	const src = `package p
+
+type FooBar struct { A int32 }
+type Foo_Bar struct { B int32 }
+
+func UseFooBar(x FooBar) int32 { return x.A }
+func UseFoo_Bar(x Foo_Bar) int32 { return x.B }
+func Load() int32 { return 1 }
+func LoadAsync() int32 { return 2 }
+func Asyncio() int32 { return 3 }
+func Ctypes() int32 { return 4 }
+func Int() int32 { return 5 }
+func Collision(emsg int32, fastOut int32, st int32) int32 { return emsg + fastOut + st }
+func PayloadFn(payload string) string { return payload }
+`
+	s := pythonTestSchema(t, src)
+	initPy := string(generatePythonBindings(s).InitPy)
+
+	for _, want := range []string{
+		"class FooBar:",
+		"class FooBar_2:",
+		"def use_foo_bar(x: FooBar) -> int:",
+		"def use_foo_bar_2(x: FooBar_2) -> int:",
+		"def collision(emsg_fn: int, fast_out_fn: int, st_fn: int) -> int:",
+		"int(emsg_fn)",
+		"int(fast_out_fn)",
+		"int(st_fn)",
+	} {
+		if !strings.Contains(initPy, want) {
+			t.Errorf("Python __init__.py missing %q:\n%s", want, initPy)
+		}
+	}
+	payloadParam := regexp.MustCompile(`(?m)^def payload_fn\((payload[A-Za-z0-9_]*): str\)`).FindStringSubmatch(initPy)
+	if len(payloadParam) != 2 || payloadParam[1] == "payload_fn" {
+		t.Fatalf("PayloadFn parameter allocation hides its synchronous binding: %v\n%s", payloadParam, initPy)
+	}
+	asyncCall := "asyncio.to_thread(payload_fn, " + payloadParam[1] + ")"
+	if !strings.Contains(initPy, asyncCall) {
+		t.Errorf("PayloadFn async wrapper does not call the synchronous binding through a distinct parameter; want %q:\n%s", asyncCall, initPy)
+	}
+
+	for _, forbidden := range []string{
+		"\ndef asyncio(", "\ndef ctypes(", "\ndef int(",
+		"\nasync def asyncio(", "\nasync def ctypes(", "\nasync def int(",
+	} {
+		if strings.Contains(initPy, forbidden) {
+			t.Errorf("Python __init__.py shadows a runtime dependency with %q:\n%s", forbidden, initPy)
+		}
+	}
+
+	defRE := regexp.MustCompile(`(?m)^(?:async )?def (load[A-Za-z0-9_]*)\(`)
+	var loadDefs []string
+	seen := map[string]bool{}
+	for _, m := range defRE.FindAllStringSubmatch(initPy, -1) {
+		if seen[m[1]] {
+			t.Errorf("duplicate generated Python definition %q:\n%s", m[1], initPy)
+		}
+		seen[m[1]] = true
+		loadDefs = append(loadDefs, m[1])
+	}
+	if len(loadDefs) != 4 {
+		t.Errorf("Load/LoadAsync generated %d definitions %v, want 4:\n%s", len(loadDefs), loadDefs, initPy)
+	}
+}
+
+func TestPythonWheelUsesBundledPlatformTag(t *testing.T) {
+	const src = `package p
+func Answer() int32 { return 42 }
+`
+	s := pythonTestSchema(t, src)
+	art := generatePythonBindingsForTarget(s, "linux", "amd64")
+	if len(art.SetupPy) == 0 || !strings.Contains(string(art.SetupPy), "linux_x86_64") {
+		t.Fatalf("shared Python artifacts lack linux_x86_64 setup hook: %q", art.SetupPy)
+	}
+	if got := pythonWheelPlatform("linux", "loong64"); got != "linux_loongarch64" {
+		t.Fatalf("linux/loong64 wheel tag = %q, want linux_loongarch64", got)
+	}
+	if got := pythonWheelPlatform("freebsd", "amd64"); got != "" {
+		t.Fatalf("freebsd/amd64 wheel tag = %q, want no guessed release-qualified tag", got)
+	}
+	compressed := "manylinux_2_17_x86_64.manylinux2014_x86_64"
+	if got, err := normalizePythonWheelPlatform(compressed); err == nil || !strings.Contains(err.Error(), "compressed tag list") {
+		t.Fatalf("compressed wheel platform = %q, %v; want compressed tag list diagnostic", got, err)
+	}
+	if got, err := normalizePythonWheelPlatform("freebsd_14_2_RELEASE_amd64"); err != nil || got != "freebsd_14_2_release_amd64" {
+		t.Fatalf("FreeBSD wheel platform = %q, %v; want normalized release tag", got, err)
+	}
+	if strings.Contains(string(generatePythonBindings(s).PyProjectToml), `"*.so"`) {
+		t.Fatal("source Python package data includes prebuilt shared libraries")
+	}
+	override := generatePythonBindingsForWheelTag(s, "freebsd_14_2_release_amd64")
+	if !strings.Contains(string(override.SetupPy), "freebsd_14_2_release_amd64") {
+		t.Fatalf("explicit FreeBSD platform tag missing from setup hook: %q", override.SetupPy)
+	}
+	if len(generatePythonBindings(s).SetupPy) != 0 {
+		t.Fatal("source-only Python artifacts must stay platform independent")
+	}
+
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	check := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools, wheel")
+	if out, err := check.CombinedOutput(); err != nil {
+		t.Skipf("setuptools/wheel unavailable: %v\n%s", err, out)
+	}
+
+	root := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("pyproject.toml", art.PyProjectToml)
+	write("setup.py", art.SetupPy)
+	write(filepath.Join(art.PkgDir, "__init__.py"), art.InitPy)
+	write(filepath.Join(art.PkgDir, "_ffi.py"), art.FfiPy)
+	write(filepath.Join(art.PkgDir, "py.typed"), art.PyTyped)
+
+	cmd := exec.CommandContext(t.Context(), pyBin, "setup.py", "bdist_wheel", "-d", "dist")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building generated wheel failed: %v\n%s", err, out)
+	}
+	matches, err := filepath.Glob(filepath.Join(root, "dist", "*-none-linux_x86_64.whl"))
+	if err != nil || len(matches) != 1 {
+		universal, _ := filepath.Glob(filepath.Join(root, "dist", "*-any.whl"))
+		t.Fatalf("platform wheel matches=%v universal=%v err=%v", matches, universal, err)
+	}
+}
+
+func TestWritePythonSharedRejectsUnknownWheelPlatform(t *testing.T) {
+	if runtime.GOOS == "freebsd" && runtime.GOARCH == "amd64" {
+		t.Skip("host matches the indeterminate target")
+	}
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	built := &nativeBuildOutput{goos: "freebsd", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(t.TempDir(), "shared", s, built); err == nil || !strings.Contains(err.Error(), "-python-platform") {
+		t.Fatalf("shared FreeBSD binding error = %v, want -python-platform diagnostic", err)
+	}
+}
+
+func TestWritePythonSourceRemovesOnlyGeneratedSetup(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	for _, generated := range []bool{true, false} {
+		t.Run(map[bool]string{true: "generated", false: "user"}[generated], func(t *testing.T) {
+			out := t.TempDir()
+			setup := "# custom user setup\n"
+			if generated {
+				setup = "# Code generated by logos bind. DO NOT EDIT.\n"
+			}
+			if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(setup), 0o666); err != nil {
+				t.Fatal(err)
+			}
+			built := &nativeBuildOutput{goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+			if err := writePythonTarget(out, "source", s, built); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(filepath.Join(out, "setup.py"))
+			if generated {
+				if !os.IsNotExist(err) {
+					t.Fatalf("generated setup.py remains after source regeneration: err=%v data=%q", err, data)
+				}
+			} else if err != nil || string(data) != setup {
+				t.Fatalf("user-owned setup.py changed: err=%v data=%q", err, data)
+			}
+		})
+	}
+
+	t.Run("embedded marker", func(t *testing.T) {
+		out := t.TempDir()
+		setup := "# custom user setup\n# Code generated by logos bind. DO NOT EDIT.\n"
+		if err := os.WriteFile(filepath.Join(out, "setup.py"), []byte(setup), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		built := &nativeBuildOutput{goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+		if err := writePythonTarget(out, "source", s, built); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(out, "setup.py"))
+		if err != nil || string(data) != setup {
+			t.Fatalf("user setup.py mentioning the generator marker changed: err=%v data=%q", err, data)
+		}
+	})
+}
+
+func TestPythonSourceRegenerationExcludesStaleLibraryFromWheel(t *testing.T) {
+	s := pythonTestSchema(t, `package p
+func Answer() int32 { return 42 }
+`)
+	root := t.TempDir()
+	lib := filepath.Join(t.TempDir(), "libsample.so")
+	if err := os.WriteFile(lib, []byte("stale native library"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{libPath: lib, libName: filepath.Base(lib), goos: "linux", goarch: "amd64", bridge: []byte("package bridge\n")}
+	if err := writePythonTarget(root, "shared", s, built); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePythonTarget(root, "source", s, built); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "setup.py")); !os.IsNotExist(err) {
+		t.Fatalf("source regeneration retained setup.py: %v", err)
+	}
+
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	if out, err := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools, wheel").CombinedOutput(); err != nil {
+		t.Skipf("setuptools/wheel unavailable: %v\n%s", err, out)
+	}
+	if err := os.Mkdir(filepath.Join(root, "dist"), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), pyBin, "-c", "import setuptools.build_meta; setuptools.build_meta.build_wheel('dist')")
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("building source-regenerated wheel failed: %v\n%s", err, out)
+	}
+	wheels, err := filepath.Glob(filepath.Join(root, "dist", "*.whl"))
+	if err != nil || len(wheels) != 1 {
+		t.Fatalf("built wheels=%v err=%v", wheels, err)
+	}
+	zr, err := zip.OpenReader(wheels[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := zr.Close(); err != nil {
+			t.Errorf("closing wheel: %v", err)
+		}
+	}()
+	for _, file := range zr.File {
+		if strings.HasSuffix(file.Name, ".so") || strings.HasSuffix(file.Name, ".dylib") || strings.HasSuffix(file.Name, ".dll") {
+			t.Fatalf("source-regenerated wheel includes stale native library %q", file.Name)
+		}
+	}
+}
+
+func TestEndToEndBindPython(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live Python binding test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	switch runtime.GOOS {
+	case "linux", "darwin":
+	default:
+		t.Skipf("skipping live Python test on %s", runtime.GOOS)
+	}
+	pyBin, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	logos := logosBinary(t)
+	modDir := writeSampleLogosModule(t)
+
+	outDir := filepath.Join(t.TempDir(), "pybind")
+	runBindSubprocess(t, modDir, logos, "bind", "-target", "python", "-o", outDir, ".")
+	if _, err := os.Stat(filepath.Join(outDir, "setup.py")); err != nil {
+		t.Fatalf("shared Python binding output lacks platform-tag setup hook: %v", err)
+	}
+
+	const pyScript = `import asyncio
+import math
+import threading
+import time
+import logos_vault as v
+
+# 1. Register-direct scalar fast-path & GoError.
+assert v.fast_mul(6, 7) == 42
+assert v.fast_mul(-12, 5) == -60
+assert math.isclose(v.safe_div(21.0, 2.0), 10.5, rel_tol=1e-9)
+
+try:
+    v.safe_div(1.0, 0.0)
+    raise AssertionError("expected GoError")
+except v.GoError as exc:
+    assert "divide by zero" in str(exc)
+
+# 2. Panic containment -> GoPanicError.
+try:
+    v.trigger_panic("py311")
+    raise AssertionError("expected GoPanicError")
+except v.GoPanicError as exc:
+    assert "boom:py311" in str(exc)
+
+# 3. Context-managed Handle + explicit close InvalidHandleError.
+with v.new_vault(100) as vault:
+    assert vault.is_open
+    assert vault.add(25) == 125
+    assert vault.total() == 125
+assert not vault.is_open
+try:
+    vault.total()
+    raise AssertionError("expected InvalidHandleError")
+except v.InvalidHandleError:
+    pass
+
+# 4. Multi-value tuple unpacking & zero-copy memoryview / bytearray borrows.
+left, rlen = v.split_pair("alpha:bravo")
+assert left == "alpha" and rlen == 5
+
+buf = bytearray([0x00, 0x0F, 0xF0, 0xFF])
+assert v.echo_bytes(memoryview(buf)) == bytes([0xFF, 0xF0, 0x0F, 0x00])
+
+# 5. LoGOs closed union -> Python 3.10 structural pattern matching.
+d1 = v.evaluate(True, "tok-py")
+match d1:
+    case v.Approved(token=tok, digest=dig):
+        assert tok == "tok-py" and dig == (10, 20, 30, 40)
+    case _:
+        raise AssertionError(f"unexpected {d1!r}")
+
+d2 = v.evaluate(False, "nope")
+match d2:
+    case v.Rejected(code=c, reason=r):
+        assert c == 403 and r == "denied:nope"
+    case _:
+        raise AssertionError(f"unexpected {d2!r}")
+
+# 6. Recursive @dataclass(slots=True) Node tree.
+leaf = v.Node(label="leaf", score=1.5, tags={}, items=[], note=None, next=None)
+root = v.Node(
+    label="root",
+    score=9.5,
+    tags={"env": 7},
+    items=["a", "b"],
+    note="memo",
+    next=leaf,
+)
+cnt, summary = v.summarize_tree(root)
+assert cnt == 2 and summary == "root(memo)->leaf"
+
+# 7. Thread CancelToken + sync Stream.
+with v.CancelToken() as tok:
+    def _bg_cancel() -> None:
+        time.sleep(0.03)
+        tok.cancel()
+
+    th = threading.Thread(target=_bg_cancel)
+    th.start()
+    try:
+        v.wait_for_cancel(token=tok)
+        raise AssertionError("expected canceled GoError")
+    except v.GoError as exc:
+        assert "canceled" in str(exc)
+    th.join()
+
+assert list(v.range_squares(4)) == [1, 4, 9, 16]
+
+# 8. Native asyncio task.cancel() -> Go context.Context cancellation & async for stream.
+async def main() -> None:
+    assert await v.fast_mul_async(8, 9) == 72
+
+    task = asyncio.create_task(v.wait_for_cancel_async())
+    await asyncio.sleep(0.03)
+    task.cancel()
+    try:
+        await task
+        raise AssertionError("expected asyncio.CancelledError")
+    except asyncio.CancelledError:
+        pass
+
+    seen: list[int] = []
+    got_err = False
+    try:
+        async for item in v.checked_count(5, 3):
+            seen.append(item)
+    except v.GoError as exc:
+        got_err = "stopped at target" in str(exc)
+    assert got_err and seen == [10, 20]
+
+asyncio.run(main())
+print("PYTHON_BIND_OK")
+`
+
+	scriptFile := filepath.Join(t.TempDir(), "driver.py")
+	if err := os.WriteFile(scriptFile, []byte(pyScript), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(t.Context(), pyBin, scriptFile)
+	cmd.Env = append(os.Environ(), "PYTHONPATH="+outDir)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "PYTHON_BIND_OK") {
+		t.Fatalf("python3 driver failed: err=%v\n%s", err, out)
+	}
+}

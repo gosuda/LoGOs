@@ -33,7 +33,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c|cpp|rust] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|c|cpp|rust|python] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] [-python-platform tag] -o output package",
 	Short:     "generate native or Android bindings for a package",
 	Long: `
 Bind generates foreign-language bindings for the exported declarations of
@@ -62,6 +62,13 @@ Targets:
 		Rust enum closed unions, Send + Sync + Drop handles,
 		CancelToken, and Iterator + Drop streams. Supports -format
 		shared (default), -format static, and -format source.
+	-target python
+		Generates a typed zero-dependency Python 3.10+ package
+		(pyproject.toml, <pkg>/__init__.py, <pkg>/_ffi.py, py.typed)
+		with pre-bound ctypes register-direct scalar calls, thread-local
+		1 KiB scratch buffers, @dataclass(slots=True) types, context
+		managers, asyncio cancellation, and sync/async Stream[T].
+		Supports -format shared (default) and -format source.
 
 Native targets support booleans, sized integers, int/uint, floats, strings,
 byte slices, slices, fixed-size arrays, maps with basic keys, exported value
@@ -73,13 +80,14 @@ streams.
 }
 
 var (
-	bindO         = CmdBind.Flag.String("o", "", "")
-	bindTarget    = CmdBind.Flag.String("target", "android", "")
-	bindFormat    = CmdBind.Flag.String("format", "", "")
-	bindPrefix    = CmdBind.Flag.String("prefix", "", "")
-	bindABI       = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
-	bindJavaPkg   = CmdBind.Flag.String("javapkg", "", "")
-	bindClasspath = CmdBind.Flag.String("classpath", "", "")
+	bindO              = CmdBind.Flag.String("o", "", "")
+	bindTarget         = CmdBind.Flag.String("target", "android", "")
+	bindFormat         = CmdBind.Flag.String("format", "", "")
+	bindPrefix         = CmdBind.Flag.String("prefix", "", "")
+	bindABI            = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
+	bindJavaPkg        = CmdBind.Flag.String("javapkg", "", "")
+	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
+	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
 )
 
 func Register(root *base.Command) {
