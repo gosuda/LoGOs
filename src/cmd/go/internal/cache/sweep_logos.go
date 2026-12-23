@@ -471,7 +471,7 @@ func (s *reuseSweeper) removeGroup(g *outputGroup, cutoff time.Time, links *hard
 	}
 	var reclaimed int64
 	for _, f := range g.files {
-		if f.size.links == 1 {
+		if f.size.links <= 1 {
 			reclaimed = satAddInt64(reclaimed, s.size(f.size))
 		}
 	}
