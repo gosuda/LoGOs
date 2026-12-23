@@ -271,7 +271,8 @@ def probe_pair(producer: Record, consumer: Record) -> Record:
     if producer.get("role") != "producer" or consumer.get("role") != "consumer":
         raise ValueError("wrong producer or consumer role")
     revision = same("revision", producer, consumer, pattern="[0-9a-f]{40}")
-    runner = same("runner_class", producer, consumer)
+    producer_runner = same("runner_class", producer)
+    runner = same("runner_class", consumer)
     version = same("go_version", producer, consumer)
     suite = same("suite", consumer)
     if suite not in SUITES or type(consumer["cold_first"]) is not bool:
@@ -292,7 +293,9 @@ def probe_pair(producer: Record, consumer: Record) -> Record:
     if not count(extract, "bytes"):
         raise ValueError("empty cache")
     cache = measurements(producer["cache_tgz"])
+    tree = measurements(consumer["tree_tgz"])
     return dict(revision=revision, runner_class=runner, suite=suite, go_version=version,
+                producer_runner_class=producer_runner, tree_sha256=tree["sha256"],
                 tool_version=tool, probe_evidence=evidence, cold_first=consumer["cold_first"],
                 saved_probe_s=duration(cold, "wall_s") - duration(warm, "wall_s"),
                 producer_pack_s=duration(cache, "pack_s"), consumer_extract_s=duration(extract, "extract_s"),
@@ -314,6 +317,7 @@ def run_pair(probe: Record, metrics: Record) -> Record:
     baseline, candidate = measurements(metrics["warm"]), measurements(metrics["cold"])
     for key in ("revision", "runner_class", "tool_version"):
         same(key, probe, baseline, candidate)
+    same("tree_sha256", probe, baseline, candidate, pattern="[0-9a-f]{64}")
     evidence = same("evidence_sha256", baseline, candidate, pattern="[0-9a-f]{64}")
     ids = [same("id", baseline), same("id", candidate)]
     if count(baseline, "exit_code") or count(candidate, "exit_code"):
@@ -365,7 +369,7 @@ def summarize(pairs: list[Record]) -> str:
     run_ids = [pair["run_ids"] for pair in pairs]
     if len({run for ids in run_ids if isinstance(ids, list) for run in ids}) != 2 * len(pairs):
         return UNKNOWN
-    for key in ("verdict", "revision", "runner_class", "suite", "go_version", "tool_version",
+    for key in ("verdict", "revision", "runner_class", "producer_runner_class", "suite", "go_version", "tool_version",
                 "probe_evidence", "suite_evidence", "fanout"):
         if any(pair[key] != pairs[0][key] for pair in pairs):
             return UNKNOWN

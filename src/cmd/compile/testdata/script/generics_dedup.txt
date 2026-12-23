@@ -4,18 +4,18 @@ stdout ' T example/a\.Box\[int\]\.Unused$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 ! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
 
-go build -o default.a ./b
-go tool nm default.a
+go build -gcflags=example/...=-d=genericsdedup=0 -o disabled.a ./b
+go tool nm disabled.a
 stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused\.func1$'
 
-go build -gcflags=example/a=-d=genericsdedup=1 -o producer-only.a ./b
+go build -gcflags=example/b=-d=genericsdedup=0 -o producer-only.a ./b
 go tool nm producer-only.a
 stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 
-go build -gcflags=example/b=-d=genericsdedup=1 -o consumer-only.a ./b
+go build -gcflags=example/a=-d=genericsdedup=0 -o consumer-only.a ./b
 go tool nm consumer-only.a
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 
@@ -25,7 +25,7 @@ stdout -count=1 ' T example/a\.Box\[int\]\.Unused$'
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 ! stdout ' T example/a\.Box\[go\.shape\.string\]\.Unused$'
 
-go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=genericsdedup=1 -shared=false' -o b.a ./b
+go build -gcflags=example/b=-shared=false -o b.a ./b
 go tool nm b.a
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Called$'
 stdout ' T example/a\.Box\[go\.shape\.int\]\.Value$'
@@ -75,16 +75,16 @@ go build -o default.exe ./storemain
 exec ./default.exe
 stderr '^42$'
 
-go build -gcflags=example/storemain=-d=genericsdedup=1 -o consumer-only.exe ./storemain
+go build -gcflags=example/...=-d=genericsdedup=0 -o disabled.exe ./storemain
+exec ./disabled.exe
+stderr '^42$'
+
+go build -gcflags=example/store=-d=genericsdedup=0 -o consumer-only.exe ./storemain
 exec ./consumer-only.exe
 stderr '^42$'
 
-go build -gcflags=example/store=-d=genericsdedup=1 -o producer-only.exe ./storemain
+go build -gcflags=example/storemain=-d=genericsdedup=0 -o producer-only.exe ./storemain
 exec ./producer-only.exe
-stderr '^42$'
-
-go build -gcflags=example/...=-d=genericsdedup=1 -o enabled.exe ./storemain
-exec ./enabled.exe
 stderr '^42$'
 
 go build -gcflags=example/storemain=-d=genericsdedup=1 -gcflags=example/store=-d=genericsdedup=1,maxshapelen=1 -o producer.exe ./storemain
@@ -92,14 +92,26 @@ exec ./producer.exe
 stderr '^42$'
 
 cd native
+exec $GOROOT/bin/logos lint ./...
 exec $GOROOT/bin/logos run ./ctmain
 stderr '^1 2$'
 exec $GOROOT/bin/logos run ./mixedmain
 stderr '^42 7 9$'
 
-exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./ctmain
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 ./ctmain
 stderr '^1 2$'
-exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=1 ./mixedmain
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 ./mixedmain
+stderr '^42 7 9$'
+
+exec $GOROOT/bin/logos eject -o $WORK/ejected
+cd $WORK/ejected
+go run ./ctmain
+stderr '^1 2$'
+go run ./mixedmain
+stderr '^42 7 9$'
+go run -gcflags=example.com/native/...=-d=genericsdedup=0 ./ctmain
+stderr '^1 2$'
+go run -gcflags=example.com/native/...=-d=genericsdedup=0 ./mixedmain
 stderr '^42 7 9$'
 
 -- go.mod --
