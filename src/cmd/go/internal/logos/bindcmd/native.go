@@ -456,6 +456,10 @@ func pythonWheelPlatformForLibrary(built *nativeBuildOutput) (string, error) {
 		return "", fmt.Errorf("cannot determine the macOS deployment target of %s: %v; pass -python-platform", built.libPath, err)
 	}
 	major, minor := macOSVersionParts(version)
+	if major >= 11 && minor != 0 {
+		major++
+		minor = 0
+	}
 	arch := built.goarch
 	if arch == "amd64" {
 		arch = "x86_64"

@@ -245,8 +245,15 @@ func TestPythonWheelReadsMacOSDeploymentTarget(t *testing.T) {
 	lib := writeMachOBuildVersion(t, 14, 2)
 	built := &nativeBuildOutput{libPath: lib, goos: "darwin", goarch: "arm64"}
 	got, err := pythonWheelPlatformForLibrary(built)
-	if err != nil || got != "macosx_14_2_arm64" {
-		t.Fatalf("macOS wheel platform = %q, %v; want macosx_14_2_arm64", got, err)
+	if err != nil || got != "macosx_15_0_arm64" {
+		t.Fatalf("macOS wheel platform = %q, %v; want conservative installable macosx_15_0_arm64", got, err)
+	}
+
+	lib = writeMachOBuildVersion(t, 14, 0)
+	built = &nativeBuildOutput{libPath: lib, goos: "darwin", goarch: "arm64"}
+	got, err = pythonWheelPlatformForLibrary(built)
+	if err != nil || got != "macosx_14_0_arm64" {
+		t.Fatalf("minor-zero macOS wheel platform = %q, %v; want macosx_14_0_arm64", got, err)
 	}
 
 	badLib := filepath.Join(t.TempDir(), "libsample.dylib")
@@ -440,7 +447,7 @@ func TestEndToEndBindPython(t *testing.T) {
 		t.Fatal(err)
 	}
 	vaultSrc = append(vaultSrc, []byte(`
-func BlockingCount(ctx context.Context) iter.Seq[int32] {
+func BlockingPull(ctx context.Context) iter.Seq[int32] {
 	<-ctx.Done()
 	if ctx.Err() == nil {
 		yield 0
@@ -579,7 +586,7 @@ async def main() -> None:
         got_err = "stopped at target" in str(exc)
     assert got_err and seen == [10, 20]
 
-    blocker = v.blocking_count()
+    blocker = v.blocking_pull()
     pull = asyncio.create_task(anext(blocker))
     await asyncio.sleep(0.05)
     pull.cancel()
