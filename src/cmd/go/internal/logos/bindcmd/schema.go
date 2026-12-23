@@ -150,8 +150,6 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 	if customPrefix == "" {
 		cPrefix = "logos_" + sanitizeCIdent(strings.ToLower(pkg.Name()))
 		typePrefix = pascalIdent(pkg.Name())
-	} else {
-		library = cPrefix
 	}
 	s := &nativeSchema{
 		PkgName:              pkg.Name(),
@@ -251,6 +249,13 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 	s.markRecursiveEdges()
 	s.orderDefinitions()
 	return s, nil
+}
+
+func (s *nativeSchema) cppLibrary() string {
+	if s.HasCustomPrefix {
+		return s.CPrefix
+	}
+	return s.Library
 }
 
 func (s *nativeSchema) assignOp(bf *bindFunc) {

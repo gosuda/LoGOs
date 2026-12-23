@@ -117,8 +117,17 @@ func WaitForCancel(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 			t.Errorf("C++ header missing %q:\n%s", want, hpp)
 		}
 	}
-	if sch.Library != "west" {
-		t.Fatalf("custom-prefix library = %q, want west", sch.Library)
+	if sch.Library != "logosclient" {
+		t.Fatalf("custom-prefix library = %q, want logosclient", sch.Library)
+	}
+	if got := sch.cppLibrary(); got != "west" {
+		t.Fatalf("custom-prefix C++ library = %q, want west", got)
+	}
+	if !strings.Contains(string(art.PkgConfig), "-lwest") {
+		t.Errorf("C++ pkg-config metadata lacks -lwest:\n%s", art.PkgConfig)
+	}
+	if cPkg := string(generateCBindings(sch).PkgConfig); !strings.Contains(cPkg, "-llogosclient") {
+		t.Errorf("C pkg-config metadata lacks -llogosclient:\n%s", cPkg)
 	}
 	if !strings.Contains(string(art.PkgConfig), "Libs.private: -pthread -ldl") {
 		t.Errorf("linux pkg-config metadata lacks static thread/loader flags:\n%s", art.PkgConfig)
@@ -487,5 +496,209 @@ int main() {
 	)
 	if out := runBindSubprocess(t, driverDir, bin); out != "" {
 		t.Fatalf("unexpected independent library output: %q", out)
+	}
+}
+
+func TestCppSchemaAllowsGroupBranchCycle(t *testing.T) {
+	const src = `package p
+
+type Node interface{}
+
+type Leaf struct{ S string }
+
+type Branch struct{ Child Node }
+
+type Group struct{ Kids []Branch }
+
+func Echo(n Node) Node { return n }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Node 0000 example.com/p.Leaf\nunionmember Node 0001 example.com/p.Group\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateCppSchema(s); err != nil {
+		t.Fatalf("validateCppSchema error = %v, want nil for Group/Branch cycle", err)
+	}
+	hpp := string(generateCppBindings(s).Header)
+	for _, want := range []string{"struct Branch {", "struct Group {", "using Node = std::variant<Leaf, Group>;"} {
+		if !strings.Contains(hpp, want) {
+			t.Errorf("C++ header missing %q:\n%s", want, hpp)
+		}
+	}
+}
+
+func TestEndToEndBindCppWindowsSuffixStagedCompanion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live companion staging test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	if runtime.GOOS != "linux" {
+		t.Skipf("skipping _windows suffix staging test on %s", runtime.GOOS)
+	}
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler on PATH")
+	}
+	logos := logosBinary(t)
+	modDir := writeSampleLogosModule(t)
+	const cDriver = `#include "vault_windows.h"
+#include <assert.h>
+#include <stdint.h>
+
+int main(void) {
+	vault_windows_error_t err = {0};
+	int64_t prod = 0;
+	assert(vault_windows_fast_mul(6, 7, &prod, &err) == 0);
+	assert(prod == 42);
+	return 0;
+}
+`
+	for _, format := range []string{"shared", "static"} {
+		out := filepath.Join(t.TempDir(), "cpp-"+format)
+		runBindSubprocess(t, modDir, logos, "bind", "-target", "cpp", "-format", format, "-prefix", "vault_windows", "-o", out, ".")
+		driverDir := t.TempDir()
+		driverSrc := filepath.Join(driverDir, "companion.c")
+		if err := os.WriteFile(driverSrc, []byte(cDriver), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		bin := filepath.Join(driverDir, "test_companion")
+		libDir := filepath.Join(out, "lib")
+		args := []string{"-Wall", "-Wextra", "-Werror", "-O2", "-I", filepath.Join(out, "include"), driverSrc}
+		if format == "shared" {
+			args = append(args, "-L", libDir, "-lvault_windows", "-Wl,-rpath,"+libDir)
+		} else {
+			args = append(args, filepath.Join(libDir, "libvault_windows.a"), "-ldl")
+		}
+		args = append(args, "-pthread", "-o", bin)
+		runBindSubprocess(t, driverDir, cc, args...)
+		if got := runBindSubprocess(t, driverDir, bin); got != "" {
+			t.Fatalf("%s companion output: %q", format, got)
+		}
+	}
+}
+
+func TestEndToEndBindCppWindowsSharedExportsCompanion(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live Windows cross-build test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	if runtime.GOOS != "linux" {
+		t.Skipf("skipping Windows cross-build test on %s", runtime.GOOS)
+	}
+	mingwCC, err := exec.LookPath("x86_64-w64-mingw32-gcc")
+	if err != nil {
+		t.Skip("no x86_64-w64-mingw32-gcc on PATH")
+	}
+	objdump, err := exec.LookPath("x86_64-w64-mingw32-objdump")
+	if err != nil {
+		t.Skip("no x86_64-w64-mingw32-objdump on PATH")
+	}
+	logos := logosBinary(t)
+	modDir := writeSampleLogosModule(t)
+	out := filepath.Join(t.TempDir(), "cpp-windows")
+	cmd := exec.CommandContext(t.Context(), logos, "bind", "-target", "cpp", "-format", "shared", "-o", out, ".")
+	cmd.Dir = modDir
+	cmd.Env = append(os.Environ(), "GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=1", "CC="+mingwCC, "CXX=x86_64-w64-mingw32-g++")
+	if buildOut, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("windows cpp bind failed: %v\n%s", err, buildOut)
+	}
+	dll := filepath.Join(out, "lib", "logosvault.dll")
+	exports, err := exec.CommandContext(t.Context(), objdump, "-p", dll).CombinedOutput()
+	if err != nil {
+		t.Fatalf("objdump %s failed: %v\n%s", dll, err, exports)
+	}
+	if !strings.Contains(string(exports), "logos_vault_fast_mul") {
+		t.Fatalf("DLL export table lacks companion symbol logos_vault_fast_mul:\n%s", exports)
+	}
+}
+
+func TestEndToEndCppRecursiveUnionGroupBranch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live recursive union test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	switch runtime.GOOS {
+	case "linux", "darwin":
+	default:
+		t.Skipf("skipping live g++ test on %s", runtime.GOOS)
+	}
+	gxx, err := exec.LookPath("g++")
+	if err != nil {
+		gxx, err = exec.LookPath("clang++")
+		if err != nil {
+			t.Skip("neither g++ nor clang++ on PATH")
+		}
+	}
+	logos := logosBinary(t)
+	modDir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":     "module example.com/tree\n\ngo 1.27\n",
+		"logos.toml": "[build]\ncgo = \"forbid\"\n",
+		"tree.lgo": `package tree
+
+type Leaf struct{ S string }
+
+type Branch struct{ Child Node }
+
+type Group struct{ Kids []Branch }
+
+type Node interface{ Leaf | Group }
+
+func Echo(n Node) Node { return n }
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(modDir, name), []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(t.TempDir(), "cpp-recursive")
+	runBindSubprocess(t, modDir, logos, "bind", "-target", "cpp", "-format", "shared", "-o", out, ".")
+	const driver = `#include "logos_tree.hpp"
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <variant>
+
+int main() {
+	namespace v = logos::tree;
+	v::Branch b;
+	b.child = v::Leaf{"leaf"};
+	v::Group g;
+	g.kids = {b};
+	v::Node n = g;
+	v::Node r = v::echo(n);
+	assert(std::holds_alternative<v::Group>(r));
+	const auto& rg = std::get<v::Group>(r);
+	assert(rg.kids.size() == 1);
+	assert(std::holds_alternative<v::Leaf>(rg.kids[0].child));
+	assert(std::get<v::Leaf>(rg.kids[0].child).s == "leaf");
+	std::puts("RECURSIVE_UNION_OK");
+	return 0;
+}
+`
+	driverDir := t.TempDir()
+	driverSrc := filepath.Join(driverDir, "main.cpp")
+	if err := os.WriteFile(driverSrc, []byte(driver), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(out, "lib")
+	bin := filepath.Join(driverDir, "test_recursive")
+	runBindSubprocess(t, driverDir, gxx,
+		"-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2",
+		"-I", filepath.Join(out, "include"), driverSrc,
+		"-L", libDir, "-llogostree", "-Wl,-rpath,"+libDir, "-pthread",
+		"-o", bin,
+	)
+	if got := runBindSubprocess(t, driverDir, bin); !strings.Contains(got, "RECURSIVE_UNION_OK") {
+		t.Fatalf("unexpected recursive union output: %q", got)
 	}
 }

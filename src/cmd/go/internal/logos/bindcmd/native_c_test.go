@@ -1110,3 +1110,72 @@ int main(void) {
 		})
 	}
 }
+
+func TestCCodegenUnionNoneVariantCompiles(t *testing.T) {
+	const src = `package p
+
+type None struct{}
+
+type Value struct{ X string }
+
+type Outcome interface{}
+
+func Echo(o Outcome) Outcome { return o }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Outcome 0000 example.com/p.None\nunionmember Outcome 0001 example.com/p.Value\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := generateCBindings(s)
+	header := string(art.Header)
+	source := string(art.Source)
+	if n := strings.Count(header, "LOGOS_P_OUTCOME_NONE = 0"); n != 1 {
+		t.Fatalf("LOGOS_P_OUTCOME_NONE definition count = %d, want 1:\n%s", n, header)
+	}
+	for _, want := range []string{"LOGOS_P_OUTCOME_NONE_2 = 1", "LOGOS_P_OUTCOME_VALUE = 2"} {
+		if !strings.Contains(header, want) {
+			t.Errorf("C header missing %q:\n%s", want, header)
+		}
+	}
+	if n := strings.Count(source, "case LOGOS_P_OUTCOME_NONE_2:"); n < 2 {
+		t.Errorf("C source NONE_2 case count = %d, want at least 2 (free and codec):\n%s", n, source)
+	}
+	if !strings.Contains(source, "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;") {
+		t.Errorf("C source missing codec decode assignment %q:\n%s", "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;", source)
+	}
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler on PATH")
+	}
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{art.HeaderName: art.Header, art.SourceName: art.Source} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runBindSubprocess(t, dir, cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-c", filepath.Join(dir, art.SourceName), "-o", filepath.Join(dir, "companion.o"))
+	cppArt := generateCppBindings(s)
+	for name, data := range map[string][]byte{cppArt.HeaderName: cppArt.Header, cppArt.CHeaderName: cppArt.CHeader} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainCpp := filepath.Join(dir, "main.cpp")
+	if err := os.WriteFile(mainCpp, []byte("#include \"logos_p.hpp\"\nint main() { logos::p::None n; (void)n; return 0; }\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cxx, err := exec.LookPath("c++")
+	if err != nil {
+		cxx, err = exec.LookPath("g++")
+	}
+	if err != nil {
+		t.Skip("no C++ compiler on PATH")
+	}
+	runBindSubprocess(t, dir, cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", dir, mainCpp)
+}
