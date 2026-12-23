@@ -1309,6 +1309,7 @@ func (check *Checker) logosChainCallEffects(s *logosChainScan, call *syntax.Call
 type logosChainEffect struct {
 	check  *Checker
 	scan   *logosChainScan
+	fn     *Func
 	sig    *Signature
 	body   *syntax.BlockStmt
 	call   *syntax.CallExpr
@@ -1353,6 +1354,7 @@ func (check *Checker) logosChainEffectOf(s *logosChainScan, fun syntax.Expr, cal
 	}
 	if fn != nil {
 		fn = fn.Origin()
+		e.fn = fn
 		e.sig, _ = fn.Type().(*Signature)
 		body = check.logosChainMethodBody(fn)
 	}
@@ -1504,7 +1506,7 @@ func (e *logosChainEffect) rewriteStores(stores []logosChainStore) []logosChainS
 }
 
 func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink) bool {
-	if e.sig == nil || e.sig.Recv() == nil || e.scan == nil {
+	if e.sig == nil || e.sig.Recv() == nil {
 		return false
 	}
 	recv := e.sig.Recv()
@@ -1512,10 +1514,26 @@ func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink)
 	if len(slots) == 0 {
 		return false
 	}
-	stores, aliases := e.writes(recv)
 	dst.path = slices.Concat(dst.path, e.embed)
+	if e.scan == nil {
+		if e.fn == nil || e.check.logosImportedReadonly(e.fn) {
+			return false
+		}
+		e.replay(s, dst, logosChainImportedReceiverStores(recv.Type()))
+		return false
+	}
+	stores, aliases := e.writes(recv)
 	e.replay(s, dst, logosChainThrough(stores, slots))
 	return aliases && e.shares(recv.Type())
+}
+
+func logosChainImportedReceiverStores(t Type) []logosChainStore {
+	slots := logosChainShared(logosChainDeref(t))
+	stores := make([]logosChainStore, 0, len(slots))
+	for _, slot := range slots {
+		stores = append(stores, logosChainStore{path: slices.Clone(slot)})
+	}
+	return stores
 }
 
 func (check *Checker) logosChainRebound(s *logosChainScan, obj *Var, body *syntax.BlockStmt) syntax.Pos {

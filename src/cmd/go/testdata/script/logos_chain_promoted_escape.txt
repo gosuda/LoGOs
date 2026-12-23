@@ -2,6 +2,18 @@ cd negative
 ! exec $GOROOT/bin/logos$GOEXE build .
 stderr 'main\.lgo:.*cannot call mutating method Name'
 cd ..
+cd negative-setter
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
+cd negative-setter-value
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
+cd negative-setter-expression
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
 exec $GOROOT/bin/logos$GOEXE run .
 stdout '^replacement: seen=1 delivered=0 closes=0$'
 stdout '^embedded-value: seen=1 delivered=0 closes=0$'
@@ -1168,6 +1180,88 @@ func main() {
 	})
 }
 
+-- negative-setter/go.mod --
+module example.com/promoted/negative-setter
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		h.Swap()
+		h.P.Bump()
+		return false
+	})
+}
+
+-- negative-setter-value/go.mod --
+module example.com/promoted/negative-setter-value
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter-value/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		swap := h.Swap
+		swap()
+		h.P.Bump()
+		return false
+	})
+}
+
+-- negative-setter-expression/go.mod --
+module example.com/promoted/negative-setter-expression
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter-expression/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		(*handles.Holder).Swap(h)
+		h.P.Bump()
+		return false
+	})
+}
+
 -- active/active.lgo --
 package active
 
@@ -1177,6 +1271,14 @@ type Handle struct {
 	File, Next *os.File
 	Label string
 }
+
+type Counter struct{ N int }
+
+func (c *Counter) Bump() { c.N = 1 }
+
+type Holder struct{ P, Q *Counter }
+
+func (h *Holder) Swap() { h.P = h.Q }
 
 var current = &Handle{File: os.Stdin, Next: os.Stdin}
 
@@ -1201,6 +1303,14 @@ type Handle struct {
 	File, Next *os.File
 	Label string
 }
+
+type Counter struct{ N int }
+
+func (c *Counter) Bump() { c.N = 1 }
+
+type Holder struct{ P, Q *Counter }
+
+func (h *Holder) Swap() { h.P = h.Q }
 
 func (h *Handle) Name() string {
 	h.File = h.Next
