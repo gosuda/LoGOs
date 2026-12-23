@@ -157,14 +157,16 @@ type ejectModule struct {
 type ejectPlan struct {
 	// originalOut records the destination at entry; nil when it did not exist.
 	originalOut os.FileInfo
-	main        *ejectModule
-	deps        []*ejectModule
-	depByPath   map[string]*ejectModule
-	logos       []*load.Package
-	known       map[*load.Package]bool
-	testBuilt   map[*load.Package]bool
-	testRoots   []*load.Package
-	provenance  map[string][]*load.Package
+	// requestedOut is the destination spelling the user supplied before physical resolution.
+	requestedOut string
+	main         *ejectModule
+	deps         []*ejectModule
+	depByPath    map[string]*ejectModule
+	logos        []*load.Package
+	known        map[*load.Package]bool
+	testBuilt    map[*load.Package]bool
+	testRoots    []*load.Package
+	provenance   map[string][]*load.Package
 	// privateRoot is the publication tree root; module copies skip it when inside a copied module.
 	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
@@ -196,7 +198,14 @@ type testBuild struct {
 // builds run with ModeBuild only, so link outputs land under the build
 // work directory and nothing is written into the source tree.
 func ejectToDir(ctx context.Context, out string) {
+	requestedOut := out
 	originalOut := checkEjectOut(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	// Every later step uses the physical destination so staging, skip lists, and writes cannot diverge from the entry check through a link/../out spelling.
+	out = phys
 	if isEjectVariant() {
 		cfg.BuildContext.BuildTags = nil
 		for tag := range strings.SplitSeq(os.Getenv("LOGOSEJECT_TAGS"), ",") {
@@ -271,6 +280,7 @@ func ejectToDir(ctx context.Context, out string) {
 		stageInactiveVariantsIntoStaging(ctx, plan, staging)
 	}
 	plan.originalOut = originalOut
+	plan.requestedOut = requestedOut
 	writeEjectedTree(ctx, plan, staging, out)
 }
 
@@ -389,7 +399,11 @@ func checkEjectOut(out string) os.FileInfo {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
 	}
-	st, err := os.Lstat(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	st, err := os.Lstat(phys)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -397,7 +411,7 @@ func checkEjectOut(out string) os.FileInfo {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
 	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		target, err := os.Stat(out)
+		target, err := os.Stat(phys)
 		if err != nil {
 			base.Fatalf("logos eject: %s: %v", out, err)
 		}
@@ -406,7 +420,7 @@ func checkEjectOut(out string) os.FileInfo {
 	if !st.IsDir() {
 		base.Fatalf("logos eject: %s: not a directory", out)
 	}
-	entries, err := os.ReadDir(out)
+	entries, err := os.ReadDir(phys)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -418,7 +432,7 @@ func checkEjectOut(out string) os.FileInfo {
 			base.Fatalf("logos eject: %s: destination is the working directory; run eject from its parent directory", out)
 		}
 	}
-	if abs, err := filepath.Abs(out); err == nil {
+	if abs, err := filepath.Abs(phys); err == nil {
 		target := abs
 		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 			target = resolved
@@ -576,7 +590,7 @@ func (plan *ejectPlan) addPackage(p *load.Package) {
 // for the unfiltered rewrites copyModuleTree applies to them. The plan
 // must be final: call only after test dependencies joined it.
 func downgradeEjectCheckFlags(plan *ejectPlan, out string) {
-	absOut, err := filepath.Abs(out)
+	absOut, err := physicalPath(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -1002,14 +1016,27 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final strin
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
 	checkEjectOut(final)
-	publication := beginPublication(final, plan.originalOut, filepath.Dir(staging))
+	publication := beginPublication(final, plan.requestedOut, plan.originalOut, filepath.Dir(staging))
 	out, abs := publication.tree, publication.target
 	plan.privateRoot = publication.private
+	// Resolve only the copy roots. Package emission keeps the loader's module paths.
+	copyModule := func(src, dst string) bool {
+		root, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+		}
+		return copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, final))
+	}
 	emitOne := emitPackageGoFiles
 	if isEjectVariant() {
 		emitOne = emitPackageGoFilesVariant
 	}
-	usedRT := copyModuleTree(plan.main.dir, out, plan.ejectSkipDirs(plan.main.dir, abs, final))
+	usedRT := copyModule(plan.main.dir, out)
+	for _, p := range plan.main.pkgs {
+		if copyPackageLinkFiles(p, plan.main.dir, out, abs, plan.privateRoot) {
+			usedRT = true
+		}
+	}
 	for _, p := range plan.main.pkgs {
 		if emitOne(p, plan, staging, out, plan.main.dir) {
 			usedRT = true
@@ -1019,8 +1046,13 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final strin
 	for _, m := range plan.deps {
 		dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 		ejected[m.path] = dst
-		if copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, final)) {
+		if copyModule(m.dir, dst) {
 			usedRT = true
+		}
+		for _, p := range m.pkgs {
+			if copyPackageLinkFiles(p, m.dir, dst, abs, plan.privateRoot) {
+				usedRT = true
+			}
 		}
 		for _, p := range m.pkgs {
 			if emitOne(p, plan, staging, dst, m.dir) {
@@ -1667,12 +1699,116 @@ func emitSkipMissing(p *load.Package, name string, ignoredSet map[string]bool, e
 	return true
 }
 
+func modulePackageRel(modRoot string, p *load.Package) (string, bool) {
+	rel, err := filepath.Rel(modRoot, p.Dir)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel, true
+	}
+	modPhysical, modErr := physicalPath(modRoot)
+	if modErr != nil {
+		return "", false
+	}
+	pkgPhysical, pkgErr := physicalPath(p.Dir)
+	if pkgErr != nil {
+		return "", false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || physicalRel == ".." || strings.HasPrefix(physicalRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if p.Module != nil && p.Module.Path != "" {
+		if p.ImportPath == p.Module.Path {
+			return ".", true
+		}
+		if suffix, ok := strings.CutPrefix(p.ImportPath, p.Module.Path+"/"); ok {
+			return filepath.FromSlash(suffix), true
+		}
+	}
+	return physicalRel, true
+}
+
+func copyPackageLinkFiles(p *load.Package, modRoot, dstRoot string, excluded ...string) bool {
+	logical, ok := modulePackageRel(modRoot, p)
+	if !ok {
+		return false
+	}
+	modPhysical, err := physicalPath(modRoot)
+	if err != nil {
+		return false
+	}
+	pkgPhysical, err := physicalPath(p.Dir)
+	if err != nil {
+		return false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || logical == physicalRel {
+		return false
+	}
+	skips := make([]string, 0, len(excluded))
+	for _, path := range excluded {
+		skip, err := physicalPath(path)
+		if err != nil {
+			base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+		}
+		skips = append(skips, skip)
+	}
+	c := &packageLinkCopy{skips: skips, keep: localReplaceDirs(modPhysical), reserveCache: map[string]map[string]bool{}}
+	c.walk(pkgPhysical, filepath.Join(dstRoot, logical), logical, true)
+	return c.uses
+}
+
+type packageLinkCopy struct {
+	skips        []string
+	keep         map[string]bool
+	reserveCache map[string]map[string]bool
+	uses         bool
+}
+
+func (c *packageLinkCopy) walk(srcDir, dstDir, rel string, copied bool) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+	}
+	for _, e := range entries {
+		name := e.Name()
+		src, dst := filepath.Join(srcDir, name), filepath.Join(dstDir, name)
+		switch {
+		case name == ".git":
+		case e.IsDir():
+			c.subdir(src, dst, filepath.Join(rel, name), copied)
+		case copied && e.Type().IsRegular() && name != "logos.toml" && !logosfile.Is(name):
+			c.file(src, dst)
+		}
+	}
+}
+
+func (c *packageLinkCopy) subdir(src, dst, rel string, copied bool) {
+	if slices.Contains(c.skips, src) {
+		return
+	}
+	if fi, err := os.Stat(filepath.Join(src, "go.mod")); err == nil && !fi.IsDir() {
+		copied = c.keep[rel]
+		if !copied && !holdsKept(c.keep, rel) {
+			return
+		}
+	}
+	c.walk(src, dst, rel, copied)
+}
+
+func (c *packageLinkCopy) file(src, dst string) {
+	uses, err := copyDataFile(src, dst, c.reserveCache)
+	if err != nil {
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+	}
+	c.uses = c.uses || uses
+}
+
 func emitLoweredGoFiles(p *load.Package, plan *ejectPlan, dest emitDest, onMissing emitMissingFunc) bool {
 	if !ejectOwnsLogos(p) {
 		return false
 	}
-	rel, err := filepath.Rel(dest.modRoot, p.Dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := modulePackageRel(dest.modRoot, p)
+	if !ok {
 		base.Fatalf("logos eject: package %s outside module", p.ImportPath)
 	}
 	names, ignoredSet := ejectPackageNames(p, plan)
@@ -2247,30 +2383,66 @@ func logosStem(name string) string {
 }
 
 // physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
-// Only a missing remainder is re-appended lexically; other resolution errors are returned.
+// A .. in a missing remainder is cleaned against that prefix, so the result names the directory later writes reach.
 func physicalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	windows := filepath.Separator == '\\'
+	abs := path
+	if windows {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+	} else if !filepath.IsAbs(abs) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		abs = wd + string(filepath.Separator) + abs
 	}
-	rest := ""
-	for cur := abs; ; {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if rest == "" {
-				return resolved, nil
+	sep := string(filepath.Separator)
+	for {
+		var resolved string
+		rest := ""
+		for cur := abs; ; {
+			var err error
+			resolved, err = filepath.EvalSymlinks(cur)
+			if err == nil {
+				break
 			}
-			return filepath.Join(resolved, rest), nil
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			if windows {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					return "", err
+				}
+				rest = sep + filepath.Base(cur) + rest
+				cur = parent
+			} else {
+				if cur == sep || cur == "/" {
+					return "", err
+				}
+				idx := strings.LastIndexAny(cur, "/"+sep)
+				if idx < 0 {
+					return "", err
+				}
+				rest = sep + cur[idx+1:] + rest
+				cur = cur[:idx]
+				if cur == "" {
+					cur = sep
+				}
+			}
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
+		cleaned := resolved
+		if rest != "" {
+			cleaned = filepath.Join(resolved, rest)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
+		if cleaned == abs {
+			return cleaned, nil
 		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		abs = cleaned
 	}
 }
 
@@ -3037,8 +3209,8 @@ func localReplaceDirs(modDir string) map[string]bool {
 			continue
 		}
 		target := absReplaceTarget(absMod, r.New.Path)
-		if rel, err := filepath.Rel(absMod, target); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			dirs[filepath.Clean(rel)] = true
+		for _, rel := range moduleTargetRels(absMod, target) {
+			dirs[rel] = true
 		}
 	}
 	return dirs
@@ -3056,14 +3228,33 @@ func absReplaceTarget(absBase, newPath string) string {
 	return absTarget
 }
 
+func moduleTargetRels(modDir, target string) []string {
+	var rels []string
+	add := func(root, path string) {
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return
+		}
+		if !slices.Contains(rels, rel) {
+			rels = append(rels, rel)
+		}
+	}
+	root, rootErr := physicalPath(modDir)
+	physical, targetErr := physicalPath(target)
+	if rootErr == nil && targetErr == nil {
+		add(root, physical)
+	}
+	add(modDir, target)
+	return rels
+}
+
 // outsideModule reports whether an absolute target lies outside the
 // module root. filepath.Rel fails across drives, so a target on another
 // drive is outside, and it compares drive letters without case, so
 // c: and C: are one drive. Inside targets return false and are rebased
 // at the ejected copy by the caller.
 func outsideModule(absOrig, absTarget string) bool {
-	rel, err := filepath.Rel(absOrig, absTarget)
-	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return len(moduleTargetRels(absOrig, absTarget)) == 0
 }
 
 // rebaseLocalReplaces points each local replace of f at the ejected
@@ -3107,11 +3298,10 @@ func rebaseLocalReplaces(f *modfile.File, origDir, dstDir string, ejected map[st
 			continue
 		}
 		target := absReplaceTarget(absOrig, d.newPath)
-		if relOrig, err := filepath.Rel(absOrig, target); err == nil && relOrig != ".." && !strings.HasPrefix(relOrig, ".."+string(filepath.Separator)) {
-			dstTarget := filepath.Join(absDst, relOrig)
-			if fi, err := os.Stat(dstTarget); err == nil && fi.IsDir() {
-				target = publishedPath(dstTarget)
-			}
+		if copied, ok := copiedModuleDir(absDst, moduleTargetRels(absOrig, target)); ok {
+			target = publishedPath(copied)
+		} else if filepath.IsAbs(filepath.FromSlash(d.newPath)) {
+			continue
 		}
 		rel, err := filepath.Rel(publishedPath(absDst), target)
 		if err != nil {
@@ -3221,18 +3411,8 @@ func rebaseDepReplacesOnMain(f *modfile.File, ejected map[string]string, plan *e
 		if rel, err := filepath.Rel(absOut, absTarget); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
-		relMain, err := filepath.Rel(absMain, absTarget)
-		if err != nil || relMain == ".." || strings.HasPrefix(relMain, ".."+string(filepath.Separator)) {
-			continue
-		}
-		cand := filepath.Join(privateOut, relMain)
-		if fi, err := os.Stat(cand); err != nil || !fi.IsDir() {
-			continue
-		}
-		// The copy creates ancestor directories of a kept nested
-		// module, so the candidate directory alone does not prove the
-		// replacement module was copied: only a go.mod marks its root.
-		if fi, err := os.Stat(filepath.Join(cand, "go.mod")); err != nil || fi.IsDir() {
+		cand, ok := copiedModuleDir(privateOut, moduleTargetRels(absMain, absTarget))
+		if !ok {
 			continue
 		}
 		rel, err := filepath.Rel(absDst, publishedPath(cand))
@@ -3241,6 +3421,19 @@ func rebaseDepReplacesOnMain(f *modfile.File, ejected map[string]string, plan *e
 		}
 		setGoReplace(f, d.oldPath, d.oldVers, "./"+filepath.ToSlash(rel))
 	}
+}
+
+func copiedModuleDir(root string, rels []string) (string, bool) {
+	for _, rel := range rels {
+		cand := filepath.Join(root, rel)
+		// The copy creates ancestor directories of a kept nested
+		// module, so the candidate directory alone does not prove the
+		// replacement module was copied: only a go.mod marks its root.
+		if fi, err := os.Stat(filepath.Join(cand, "go.mod")); err == nil && !fi.IsDir() {
+			return cand, true
+		}
+	}
+	return "", false
 }
 
 // ensureGoRequire adds a require line unless one already names path.

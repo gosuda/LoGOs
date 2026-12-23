@@ -89,6 +89,209 @@ func Answer() int32 { return 42 }
 	}
 }
 
+func TestRustCodegenDocumentsUTF8StringBoundary(t *testing.T) {
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package p
+func Echo(s string) string { return s }
+`)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	libRs := string(generateRustBindings(s, "shared").LibRs)
+	for _, want := range []string{
+		"//! # String compatibility",
+		"non-UTF-8 string",
+		"std::str::from_utf8(b).ok().map(str::to_owned)",
+	} {
+		if !strings.Contains(libRs, want) {
+			t.Fatalf("Rust lib.rs missing UTF-8 string compatibility contract %q:\n%s", want, libRs)
+		}
+	}
+}
+
+func TestRustCustomPrefixesUseDistinctLibraryNames(t *testing.T) {
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package vault
+func Answer() int32 { return 42 }
+`)
+	seen := make(map[string]bool)
+	for _, prefix := range []string{"west", "east"} {
+		s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := s.rustLibrary()
+		if lib != prefix {
+			t.Errorf("rustLibrary() = %q, want custom prefix %q", lib, prefix)
+		}
+		if seen[lib] {
+			t.Errorf("rustLibrary() = %q for prefix %q was already seen", lib, prefix)
+		}
+		seen[lib] = true
+		art := generateRustBindings(s, "static")
+		buildRs := string(art.BuildRs)
+		for _, want := range []string{
+			"lib" + prefix + ".a",
+			"static=" + prefix,
+			"dylib=" + prefix,
+		} {
+			if !strings.Contains(buildRs, want) {
+				t.Errorf("Rust build.rs for prefix %q missing %q:\n%s", prefix, want, buildRs)
+			}
+		}
+		if got := nativeLibraryFilename("linux", "static", lib, ""); got != "lib"+prefix+".a" {
+			t.Errorf("nativeLibraryFilename(linux, static) = %q, want %q", got, "lib"+prefix+".a")
+		}
+		if got := nativeLibraryFilename("linux", "shared", lib, ""); got != "lib"+prefix+".so" {
+			t.Errorf("nativeLibraryFilename(linux, shared) = %q, want %q", got, "lib"+prefix+".so")
+		}
+		out := t.TempDir()
+		libDir := filepath.Join(out, "lib")
+		if err := os.MkdirAll(libDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		stale := filepath.Join(libDir, "lib"+prefix+".a")
+		if err := os.WriteFile(stale, []byte("stale"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+		if err := writeRustTarget(out, "source", s, built); err == nil || !strings.Contains(err.Error(), stale) {
+			t.Fatalf("source regeneration error = %v, want stale native library %q diagnostic", err, stale)
+		}
+	}
+	if len(seen) != 2 {
+		t.Errorf("got %d distinct rust libraries %v, want 2", len(seen), seen)
+	}
+}
+
+func rustTestSchema(t *testing.T) *nativeSchema {
+	t.Helper()
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package p
+func Answer() int32 { return 42 }
+`)
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestWriteRustRejectsHandwrittenCargoToml(t *testing.T) {
+	s := rustTestSchema(t)
+	out := t.TempDir()
+	cargoToml := filepath.Join(out, "Cargo.toml")
+	handwritten := []byte("[package]\nname = \"handwritten\"\nversion = \"0.1.0\"\nedition = \"2021\"\n")
+	if err := os.WriteFile(cargoToml, handwritten, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+	err := writeRustTarget(out, "source", s, built)
+	msg := ""
+	if err != nil {
+		msg = strings.ToLower(err.Error())
+	}
+	if err == nil || !(strings.Contains(msg, "clean") || strings.Contains(msg, "generated") || strings.Contains(msg, "handwritten") || strings.Contains(msg, "empty")) {
+		t.Fatalf("handwritten Cargo.toml error = %v, want clean-output-directory diagnostic", err)
+	}
+	got, err := os.ReadFile(cargoToml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(handwritten) {
+		t.Errorf("handwritten Cargo.toml was modified:\n got: %q\nwant: %q", got, handwritten)
+	}
+	var written []string
+	if err := filepath.WalkDir(out, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
+			written = append(written, path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 || written[0] != cargoToml {
+		t.Errorf("writeRustTarget wrote %v before rejecting handwritten Cargo.toml", written)
+	}
+}
+
+func TestWriteRustRejectsHandwrittenLibRs(t *testing.T) {
+	s := rustTestSchema(t)
+	out := t.TempDir()
+	libRs := filepath.Join(out, "src", "lib.rs")
+	if err := os.MkdirAll(filepath.Dir(libRs), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	handwritten := []byte("// handwritten\npub fn answer() {}\n")
+	if err := os.WriteFile(libRs, handwritten, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+	err := writeRustTarget(out, "source", s, built)
+	msg := ""
+	if err != nil {
+		msg = strings.ToLower(err.Error())
+	}
+	if err == nil || !(strings.Contains(msg, "clean") || strings.Contains(msg, "generated") || strings.Contains(msg, "handwritten") || strings.Contains(msg, "empty")) {
+		t.Fatalf("handwritten src/lib.rs error = %v, want clean-output-directory diagnostic", err)
+	}
+	got, err := os.ReadFile(libRs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(handwritten) {
+		t.Errorf("handwritten src/lib.rs was modified:\n got: %q\nwant: %q", got, handwritten)
+	}
+	var written []string
+	if err := filepath.WalkDir(out, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !d.IsDir() {
+			written = append(written, path)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 || written[0] != libRs {
+		t.Errorf("writeRustTarget wrote %v before rejecting handwritten src/lib.rs", written)
+	}
+}
+
+func TestWriteRustRegenerationAllowsGeneratedFiles(t *testing.T) {
+	s := rustTestSchema(t)
+	out := t.TempDir()
+	built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+	if err := writeRustTarget(out, "source", s, built); err != nil {
+		t.Fatalf("initial source generation failed: %v", err)
+	}
+	for _, path := range []string{filepath.Join(out, "src", "lib.rs"), filepath.Join(out, "build.rs")} {
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		edited := append(contents, []byte("\n// local edit below the generated header\n")...)
+		if err := os.WriteFile(path, edited, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := writeRustTarget(out, "source", s, built); err != nil {
+		t.Fatalf("source regeneration over generated files failed: %v", err)
+	}
+	libRs, err := os.ReadFile(filepath.Join(out, "src", "lib.rs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(libRs), "answer") {
+		t.Errorf("regenerated src/lib.rs does not contain answer:\n%s", libRs)
+	}
+}
+
 func TestEndToEndBindRustSharedAndStatic(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping live Rust cargo test in -short mode")
@@ -115,6 +318,8 @@ func TestEndToEndBindRustSharedAndStatic(t *testing.T) {
 func CollisionEcho(fastOut int32, elen int32) int32 {
 	return fastOut + elen
 }
+
+func InvalidString() string { return string([]byte{0xff}) }
 `)...)
 	if err := os.WriteFile(vaultFile, vaultSrc, 0o666); err != nil {
 		t.Fatal(err)
@@ -132,6 +337,10 @@ fn end_to_end_ffi() {
     assert_eq!(fast_mul(6, 7).unwrap(), 42);
     assert_eq!(fast_mul(-11, 4).unwrap(), -44);
     assert_eq!(collision_echo(40, 2).unwrap(), 42);
+    match invalid_string() {
+        Err(LogosError::Wire(_)) => {}
+        other => panic!("expected non-UTF-8 Go string rejection, got {:?}", other),
+    }
 
     let q = safe_div(21.0, 2.0).unwrap();
     assert!((q - 10.5).abs() < 1e-9);

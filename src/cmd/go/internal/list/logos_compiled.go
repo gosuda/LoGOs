@@ -531,3 +531,42 @@ func logosListNeedsBuildAction(p *load.Package) bool {
 	}
 	return len(p.GoFiles)+len(p.CgoFiles) > 0
 }
+
+func logosListNeedsLowered(pkgs []*load.Package) bool {
+	if logosStage == "" || *listExport || *listFind {
+		return false
+	}
+	for _, p := range pkgs {
+		if p.Internal.LogosEject {
+			return true
+		}
+	}
+	return false
+}
+
+func logosResolveEmbeds(pkgs []*load.Package) {
+	for _, p := range load.PackageList(pkgs) {
+		load.ResolvePackageEmbeds(p)
+	}
+}
+
+func logosTestHints(pkgs []*load.Package) map[*load.Package]json.RawMessage {
+	if listJson && !listJsonFields.needAny("LogosHints") {
+		return nil
+	}
+	hints := make(map[*load.Package]json.RawMessage)
+	for _, p := range pkgs {
+		if p.ForTest == "" || p.DepOnly || p.Standard || !p.IsLogos() {
+			continue
+		}
+		for _, dep := range p.Internal.Imports {
+			export := logosNativeExports[dep]
+			if export == "" {
+				export = dep.Export
+			}
+			exportsOf[dep.ImportPath] = export
+		}
+		hints[p] = logosHints(p, logosStage)
+	}
+	return hints
+}

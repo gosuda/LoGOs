@@ -1,0 +1,68 @@
+exec $GOROOT/bin/logos$GOEXE run .
+stdout '^borrowed-replacement: seen=1 delivered=0 closes=0$'
+stdout '^unused-address: seen=1 delivered=0 closes=1$'
+
+-- go.mod --
+module example.com/replaced
+
+go 1.27
+-- logos.toml --
+-- main.lgo --
+package main
+
+import (
+	"context"
+	"fmt"
+	"sync/atomic"
+)
+
+type resource struct{ id int }
+
+var closes [3]atomic.Int64
+var seen [3]atomic.Int64
+var borrowed = resource{id: 1}
+
+func (r resource) Close() error {
+	closes[r.id].Add(1)
+	return nil
+}
+
+func (r *resource) replace(other resource) { *r = other }
+
+func reject(r resource) bool {
+	seen[r.id].Add(1)
+	return false
+}
+
+func main() {
+	ctx := context.Background()
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const if true {
+			r = resource{id}
+		} else {
+			r = borrowed
+		}
+		r.replace(borrowed)
+		return r
+	}).filter(reject)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("borrowed-replacement: seen=%d delivered=%d closes=%d\n", seen[1].Load(), len(got), closes[1].Load())
+
+	got, err = []int{2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const if true {
+			r = resource{id}
+		} else {
+			r = borrowed
+		}
+		_ = &r
+		return r
+	}).filter(reject)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("unused-address: seen=%d delivered=%d closes=%d\n", seen[2].Load(), len(got), closes[2].Load())
+}

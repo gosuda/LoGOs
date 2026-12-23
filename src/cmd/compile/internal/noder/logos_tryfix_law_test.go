@@ -236,7 +236,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "lambda_before",
+		name:  "lambda_before",
+		offer: true,
 		broken: `func run2() (string, error) {
 	xs := []int{1, 2}
 	n := xs.map(x => f(x)?).sum() + a()?
@@ -312,7 +313,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "closure_before",
+		name:  "closure_before",
+		offer: true,
 		broken: `func run6() (string, error) {
 	v := h2(func() (int, error) {
 		n := b()?
@@ -365,7 +367,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "order_call_first",
+		name:  "order_call_first",
+		offer: true,
 		broken: `func run9() (string, error) {
 	n := c() + a()?
 	return fmt.Sprint(n), nil
@@ -398,7 +401,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_scope",
+		name:  "if_init_scope",
+		offer: true,
 		broken: `func run11() (string, error) {
 	out := "neg"
 	if x := 5; f(x)? > 0 {
@@ -445,7 +449,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_call",
+		name:  "if_init_call",
+		offer: true,
 		broken: `func run13() (string, error) {
 	out := "neg"
 	if x := c(); f(x)? > 0 {
@@ -468,7 +473,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_else_uses",
+		name:  "if_init_else_uses",
+		offer: true,
 		broken: `func run14() (string, error) {
 	out := ""
 	if x := 5; f(x)? > 100 {
@@ -564,7 +570,8 @@ var lawCases = []lawCase{
 `,
 	},
 	{
-		name: "if_init_assign",
+		name:  "if_init_assign",
+		offer: true,
 		broken: `func run18() (string, error) {
 	out := "neg"
 	x := 2
@@ -830,6 +837,57 @@ var lawCases = []lawCase{
 		out = "pos"
 	default:
 		out = "other"
+	}
+	return out, nil
+}
+`,
+	},
+	{
+		name:  "if_init_comment",
+		offer: true,
+		broken: `func run32() (string, error) {
+	out := "le"
+	if v := c() /* kept; */; a()? > b()?-v {
+		out = "gt"
+	}
+	return out, nil
+}
+`,
+		fixed: `func run32() (string, error) {
+	out := "le"
+	{
+		v := c()
+		x := a()?
+		y := b()?
+		if x > y-v {
+			out = "gt"
+		}
+	}
+	return out, nil
+}
+`,
+	},
+	{
+		name:  "if_init_interp",
+		offer: true,
+		broken: `func run33() (string, error) {
+	n := 3
+	out := "le"
+	if s := $"<{n}>"; a()? < len(s) {
+		out = "gt"
+	}
+	return out, nil
+}
+`,
+		fixed: `func run33() (string, error) {
+	n := 3
+	out := "le"
+	{
+		s := $"<{n}>"
+		x := a()?
+		if x < len(s) {
+			out = "gt"
+		}
 	}
 	return out, nil
 }

@@ -40,6 +40,17 @@ cd ..
 [cgo] ! stderr '"file":"[^"]*cgoover-back'
 [cgo] cd ..
 
+# A call inside an interpolation hole: the span covers the closing paren, so
+# replacing the span keeps the hole intact and the result still builds.
+cd interpfix
+! logos lint --json-diagnostics .
+stderr '"file":"[^"]*main\.lgo","span":\{"start_line":6,"start_col":12,"end_line":6,"end_col":39,"byte_offset":69,"byte_len":27\}.*"description":"replace the verb with %w","replacement":"fmt\.Errorf\(\\"wrap: %w\\", err\)"'
+cp stderr $WORK/interp-diag.json
+go run ../applyfix.go $WORK/interp-diag.json main.lgo
+grep 'fmt\.Errorf\("wrap: %w", err\)}' main.lgo
+logos build -o $WORK/interpfix-bin$GOEXE .
+cd ..
+
 -- lgo/go.mod --
 module example.com/goafix
 
@@ -195,4 +206,87 @@ func wrap(err error) error {
 
 func main() {
 	fmt.Println(wrap(nil))
+}
+
+-- interpfix/go.mod --
+module example.com/interpfix
+
+go 1.27
+
+-- interpfix/main.lgo --
+package main
+
+import "fmt"
+
+func wrap(err error) string {
+	return $"{fmt.Errorf("wrap: %v", err)}"
+}
+
+func main() {
+	println(wrap(nil))
+}
+
+-- applyfix.go --
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"os"
+)
+
+type fix struct {
+	Description string `json:"description"`
+	Replacement string `json:"replacement"`
+}
+
+type record struct {
+	Span struct {
+		ByteOffset int `json:"byte_offset"`
+		ByteLen    int `json:"byte_len"`
+	} `json:"span"`
+	Fixes []fix `json:"autofix_candidates"`
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}
+
+func main() {
+	if len(os.Args) != 3 {
+		fail("usage: applyfix diag.json source")
+	}
+	diag, err := os.Open(os.Args[1])
+	if err != nil {
+		fail("%v", err)
+	}
+	defer diag.Close()
+	src, err := os.ReadFile(os.Args[2])
+	if err != nil {
+		fail("%v", err)
+	}
+	scan := bufio.NewScanner(diag)
+	scan.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+	for scan.Scan() {
+		var rec record
+		if json.Unmarshal(scan.Bytes(), &rec) != nil || len(rec.Fixes) == 0 {
+			continue
+		}
+		start := rec.Span.ByteOffset
+		end := start + rec.Span.ByteLen
+		if start < 0 || end > len(src) || end <= start {
+			fail("span %d+%d outside %s", start, rec.Span.ByteLen, os.Args[2])
+		}
+		out := make([]byte, 0, len(src)+len(rec.Fixes[0].Replacement))
+		out = append(out, src[:start]...)
+		out = append(out, rec.Fixes[0].Replacement...)
+		out = append(out, src[end:]...)
+		if err := os.WriteFile(os.Args[2], out, 0644); err != nil {
+			fail("%v", err)
+		}
+		return
+	}
+	fail("no diagnostic with a fix in %s", os.Args[1])
 }

@@ -652,6 +652,9 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			}
 			return &checkCacheProvider{need: 0}, nil
 		}
+		if p.UsesCgo() {
+			buildAction.cgoCache, actionID = b.newCgoCache(buildAction, actionID)
+		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
@@ -659,6 +662,7 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			// Remember that we might have them in cache
 			// and check again after we create a.Objdir.
 			cachedBuild = true
+			buildAction.cgoCache = nil
 			buildAction.output = []byte{} // start saving output in case we miss any cache results
 			need &^= needBuild
 			if b.NeedExport {
@@ -969,6 +973,11 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		}
 		cgoObjects = append(cgoObjects, outObj...)
 		gofiles = append(gofiles, outGo...)
+		if a.cgoCache != nil {
+			if err := a.cgoCache.finish(a); err != nil {
+				return err
+			}
+		}
 
 		switch cfg.BuildBuildmode {
 		case "c-archive", "c-shared":
@@ -2629,16 +2638,21 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		}
 	}
 
-	// Tell gcc to not insert truly random numbers into the build process
-	// this ensures LTO won't create random numbers for symbols.
-	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
-		flags = append(flags, "-frandom-seed="+buildid.HashToString(a.actionID))
-	}
-
 	overlayPath := file
 	if p, ok := a.nonGoOverlay[overlayPath]; ok {
 		overlayPath = p
 	}
+	entry, restored := b.restoredCgoObject(a, compiler, flags, overlayPath, outfile)
+	if restored {
+		return nil
+	}
+
+	// Tell gcc to not insert truly random numbers into the build process
+	// this ensures LTO won't create random numbers for symbols.
+	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
+		flags = append(flags, "-frandom-seed="+buildid.HashToString(cgoObjectSeed(a, entry)))
+	}
+
 	output, err := sh.runOut(filepath.Dir(overlayPath), b.cCompilerEnv(), compiler, flags, "-o", outfile, "-c", filepath.Base(overlayPath))
 
 	// On FreeBSD 11, when we pass -g to clang 3.8 it
@@ -2666,6 +2680,7 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		err = errors.New("warning promoted to error")
 	}
 
+	publishCgoObject(entry, outfile, output, err)
 	return sh.reportCmd("", "", output, err)
 }
 
@@ -2872,7 +2887,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
 	compilerID, cacheOK := b.gccCompilerID(compiler[0])
-	argsWithoutOutput := cmdArgs[:len(cmdArgs)-1]
+	argsWithoutOutput := logosFlagKeyArgs(cmdArgs[:len(cmdArgs)-1], b.WorkDir)
 	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
@@ -3359,7 +3374,7 @@ func (b *Builder) runCgo(ctx context.Context, a *Action, pcCFLAGS, pcLDFLAGS []s
 		cgoflags = append(cgoflags, "-trimpath", strings.Join(trimpath, ";"))
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, cgoenv, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, cgoflags, ldflagsOption, "--", cgoCPPFLAGS, cgoCFLAGS, cgofiles); err != nil {
+	if err := b.runCgoGeneration(a, sh, objdir, cgoExe, cgoGeneration{cgoenv, cgoflags, ldflagsOption, cgoCPPFLAGS, cgoCFLAGS, cgofiles}, gofiles, cfiles); err != nil {
 		return err
 	}
 

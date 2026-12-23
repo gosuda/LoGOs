@@ -132,6 +132,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 			if goos == "darwin" {
 				extraArgs = append(extraArgs, "-ldflags=-extldflags=-Wl,-undefined,dynamic_lookup")
 			}
+		case "rust":
+			library = schema.rustLibrary()
 		}
 		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, library, roots, bridgeSrc, extraFiles, extraArgs)
 		if err != nil {
@@ -349,11 +351,12 @@ func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBu
 func writeRustTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
 	art := generateRustBindings(schema, format)
 	if format == "source" {
+		rustLib := schema.rustLibrary()
 		for _, name := range []string{
-			"lib" + schema.Library + ".a",
-			"lib" + schema.Library + ".so",
-			"lib" + schema.Library + ".dylib",
-			schema.Library + ".dll",
+			"lib" + rustLib + ".a",
+			"lib" + rustLib + ".so",
+			"lib" + rustLib + ".dylib",
+			rustLib + ".dll",
 		} {
 			path := filepath.Join(output, "lib", name)
 			if _, err := os.Stat(path); err == nil {
@@ -363,16 +366,26 @@ func writeRustTarget(output, format string, schema *nativeSchema, built *nativeB
 			}
 		}
 	}
-	err := errors.Join(
-		writeFile(filepath.Join(output, "Cargo.toml"), art.CargoToml),
-		writeFile(filepath.Join(output, "build.rs"), art.BuildRs),
-		writeFile(filepath.Join(output, "src", "lib.rs"), art.LibRs),
-	)
-	if err != nil {
+	writes := []generatedWrite{
+		{path: filepath.Join(output, "Cargo.toml"), data: art.CargoToml},
+		{path: filepath.Join(output, "build.rs"), data: art.BuildRs},
+		{path: filepath.Join(output, "src", "lib.rs"), data: art.LibRs},
+	}
+	if format == "source" {
+		writes = append(writes, generatedWrite{path: filepath.Join(output, "bridge", "bridge.go"), data: built.bridge})
+	}
+	if err := preflightGeneratedWrites(writes); err != nil {
+		return err
+	}
+	var errs []error
+	for _, w := range writes {
+		errs = append(errs, writeFile(w.path, w.data))
+	}
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	if format == "source" {
-		return writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge)
+		return nil
 	}
 	libData, err := os.ReadFile(built.libPath)
 	if err != nil {
@@ -422,7 +435,21 @@ func checkGeneratedWritable(name string, data []byte) error {
 	if bytes.Equal(existing, data) || isGeneratedText(existing) || (filepath.Base(name) == "package.json" && bytes.Contains(existing, []byte("\"_logosBindGenerated\""))) {
 		return nil
 	}
-	return fmt.Errorf("%s already exists and is not owned by logos bind", name)
+	return fmt.Errorf("%s already exists and is not owned by logos bind; remove it or use a clean output directory", name)
+}
+
+type generatedWrite struct {
+	path string
+	data []byte
+}
+
+func preflightGeneratedWrites(writes []generatedWrite) error {
+	for _, w := range writes {
+		if err := checkGeneratedWritable(w.path, w.data); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func removeGeneratedFile(name string) error {
@@ -511,6 +538,22 @@ func pythonWheelPlatformForLibrary(built *nativeBuildOutput) (string, error) {
 
 func writePythonTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
 	art := generatePythonBindings(schema)
+	pkgOut := filepath.Join(output, art.PkgDir)
+	if format == "source" {
+		for _, name := range []string{
+			"lib" + schema.Library + ".so",
+			"lib" + schema.Library + ".dylib",
+			schema.Library + ".dll",
+			"lib" + schema.Library + ".dll",
+		} {
+			path := filepath.Join(pkgOut, name)
+			if _, err := os.Stat(path); err == nil {
+				return fmt.Errorf("source regeneration found stale native library %s; remove it or use a clean output directory", path)
+			} else if !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
 	if format == "shared" {
 		platformTag, err := pythonWheelPlatformForLibrary(built)
 		if err != nil {
@@ -520,28 +563,34 @@ func writePythonTarget(output, format string, schema *nativeSchema, built *nativ
 			return fmt.Errorf("cannot determine a Python wheel platform tag for %s/%s; pass -python-platform", built.goos, built.goarch)
 		}
 		art = generatePythonBindingsForWheelTag(schema, platformTag)
-		if err := checkGeneratedWritable(filepath.Join(output, "setup.py"), art.SetupPy); err != nil {
-			return err
-		}
 	}
-	pkgOut := filepath.Join(output, art.PkgDir)
-	err := errors.Join(
-		writeFile(filepath.Join(output, "pyproject.toml"), art.PyProjectToml),
-		writeFile(filepath.Join(pkgOut, "__init__.py"), art.InitPy),
-		writeFile(filepath.Join(pkgOut, "_ffi.py"), art.FfiPy),
-		writeFile(filepath.Join(pkgOut, "py.typed"), art.PyTyped),
-	)
-	if err == nil && len(art.SetupPy) != 0 {
-		err = writeFile(filepath.Join(output, "setup.py"), art.SetupPy)
+	writes := []generatedWrite{
+		{path: filepath.Join(output, "pyproject.toml"), data: art.PyProjectToml},
+		{path: filepath.Join(pkgOut, "__init__.py"), data: art.InitPy},
+		{path: filepath.Join(pkgOut, "_ffi.py"), data: art.FfiPy},
+		{path: filepath.Join(pkgOut, "py.typed"), data: art.PyTyped},
 	}
-	if err != nil {
+	if format != "source" && len(art.SetupPy) != 0 {
+		writes = append(writes, generatedWrite{path: filepath.Join(output, "setup.py"), data: art.SetupPy})
+	}
+	if format == "source" {
+		writes = append(writes, generatedWrite{path: filepath.Join(output, "bridge", "bridge.go"), data: built.bridge})
+	}
+	if err := preflightGeneratedWrites(writes); err != nil {
+		return err
+	}
+	var errs []error
+	for _, w := range writes {
+		errs = append(errs, writeFile(w.path, w.data))
+	}
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
 	if format == "source" {
 		if err := removeGeneratedFile(filepath.Join(output, "setup.py")); err != nil {
 			return err
 		}
-		return writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge)
+		return nil
 	}
 	libData, err := os.ReadFile(built.libPath)
 	if err != nil {

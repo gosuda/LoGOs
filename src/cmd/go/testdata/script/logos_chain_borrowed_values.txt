@@ -1,0 +1,639 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+logos run ./independent
+stdout '^41 42 42$'
+! logos build -gcflags=-e ./carriers
+stderr 'const_view_mutation.*sneak'
+stderr 'const_view_mutation.*throughRow'
+stderr 'const_view_mutation.*bumpHeld'
+stderr 'const_view_mutation.*bumpCopied'
+stderr 'const_view_mutation.*bumpGlobal'
+stderr 'const_view_mutation.*bumpTail'
+stderr 'const_view_mutation.*bumpSpreadTail'
+
+logos build ./reads
+! logos build ./group
+stderr 'const_view_mutation.*bump'
+! logos build ./unordered
+stderr 'const_view_mutation.*bump'
+! logos build -gcflags=-e ./stores
+stderr 'const_view_mutation.*bumpStored'
+stderr 'const_view_mutation.*bumpSpread'
+stderr 'const_view_mutation.*bumpPublished'
+stderr 'const_view_mutation.*bumpInner'
+stderr 'const_view_mutation.*bumpWrapped'
+stderr 'const_view_mutation.*bumpContained'
+stderr 'const_view_mutation.*bumpGeneric'
+stderr 'const_view_mutation.*bumpPassed'
+stderr 'const_view_mutation.*bumpHelper'
+stderr 'const_view_mutation.*bumpCaptured'
+stderr 'const_view_mutation.*bumpShallow'
+stderr 'const_view_mutation.*bumpCopyAlias'
+stderr 'const_view_mutation.*bumpCopyLit'
+stderr 'const_view_mutation.*bumpNewExpr'
+stderr 'const_view_mutation.*bumpTypeSwitch'
+stderr 'const_view_mutation.*bumpOptional'
+stderr 'const_view_mutation.*bumpSelf'
+stderr 'const_view_mutation.*bumpMapKey'
+stderr 'const_view_mutation.*bumpViaInner'
+stderr 'const_view_mutation.*bumpViewStore'
+stderr 'const_view_mutation.*bumpViewCopy'
+stderr 'const_view_mutation.*bumpBoth'
+stderr 'const_view_mutation.*bumpSaved'
+stderr 'const_view_mutation.*stealSpare'
+stderr 'const_view_mutation.*stealLocal'
+stderr 'const_view_mutation.*changeRow'
+stderr 'const_view_mutation.*bumpCallAlias'
+stderr 'const_view_mutation.*bumpCallDestination'
+stderr 'const_view_mutation.*bumpCallStore'
+
+-- go.mod --
+module example.com/borrow
+
+go 1.27
+
+-- reads/reads.lgo --
+package reads
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) positive() bool { return c.n > 0 }
+func (c *counter) bump() bool { c.n++; return true }
+
+func read(ctx context.Context, xs []*counter) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).unordered().filter(x => {
+		read := x.positive
+		return read() && xs[0].positive()
+	})
+}
+
+func fresh(ctx context.Context, xs []int) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).map(n => (*counter)(&counter{n: n})).filter(c => c.bump())
+}
+
+type box struct{ item *counter }
+
+type envelope struct {
+	inner *counter
+	n     int
+}
+
+func (e *envelope) bump() bool { e.n++; return true }
+func (e *envelope) innerPositive() bool { return e.inner.n > 0 }
+
+func partial(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bump() && e.innerPositive())
+}
+
+func note(n int) {}
+
+func stored(xs []*counter) []box {
+	return xs.map(x => {
+		b := box{item: &counter{}}
+		b.item = &counter{n: x.n}
+		return b
+	}).filter(b => b.item.bump())
+}
+
+func spread(xs []int) []box {
+	return xs.map(n => box{..box{item: &counter{n: n}}}).filter(b => b.item.bump())
+}
+
+func reported(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		report := func() { note(c.n) }
+		report()
+		return c
+	}).filter(c => c.bump())
+}
+
+func copied(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bump()
+	})
+}
+
+func replacedCopy(xs []envelope) [][]envelope {
+	return xs.map(x => {
+		src := []envelope{{inner: &counter{}}}
+		var out []envelope
+		out = append(out, src...)
+		p := &out[0]
+		*p = x
+		return src
+	}).filter(row => row[0].inner.bump())
+}
+
+func (c *counter) bumpGeneric[T any](v T) bool { c.n++; return true }
+
+func newCounter(n int) *counter { return &counter{n: n} }
+
+func contained(xs []int) [][]*counter {
+	return xs.map(n => []*counter{&counter{n: n}}).filter(row => row[0].bump())
+}
+
+func generic(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).filter(c => c.bumpGeneric[int](1))
+}
+
+func passed(xs []*counter) []*counter {
+	return xs.filter(x => newCounter(x.n).bump())
+}
+
+func (c *counter) spawned() *counter { return &counter{n: c.n} }
+
+func (e *envelope) resetInner() bool { e.inner = &counter{}; return true }
+
+type pocket struct {
+	inner *counter
+	spare *counter
+}
+
+func (p *pocket) bumpSpare() bool { p.spare.n++; return true }
+func (p *pocket) resetBorrowed() bool { p.inner = &counter{}; return true }
+
+var savedStore = []*counter{&counter{}}
+
+func inlineFunc(xs []int) []*counter {
+	return xs.map(func(n int) *counter { return &counter{n: n} }).filter(c => c.bump())
+}
+
+func localFresh(xs []int) []*counter {
+	return xs.map(n => {
+		f := func(v int) *counter { return &counter{n: v} }
+		return f(n)
+	}).filter(c => c.bump())
+}
+
+func methodFresh(xs []*counter) []*counter {
+	return xs.map(x => x.spawned()).filter(c => c.bump())
+}
+
+func replaceField(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.resetInner())
+}
+
+func ownedSibling(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.resetBorrowed() && p.bumpSpare())
+}
+
+func tempStore(xs []*counter) []*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = x
+		result := &counter{n: row[0].n}
+		return result
+	}).filter(c => c.bump())
+}
+
+func unrelatedStore(xs []*counter) []*counter {
+	return xs.map(x => {
+		savedStore[0] = x
+		c := &counter{n: x.n}
+		return c
+	}).filter(c => c.bump())
+}
+
+func mapKeyValue(xs []*counter) []map[*counter]*counter {
+	return xs.map(x => map[*counter]*counter{x: &counter{}}).filter(m => {
+		for key := range m {
+			c, ok := m[key]
+			if ok {
+				return c.bump()
+			}
+		}
+		return false
+	})
+}
+
+func newFresh(xs []int) []*counter {
+	return xs.map(n => new(counter{n: n})).filter(c => c.bump())
+}
+
+func typeSwitchFresh(xs []int) []*counter {
+	return xs.map(n => {
+		switch c := any(&counter{n: n}).(type) {
+		case *counter:
+			return c
+		default:
+			return &counter{}
+		}
+	}).filter(c => c.bump())
+}
+
+func optionalFresh(xs []int) [](*counter?) {
+	return xs.map(n => {
+		var c (*counter)? = &counter{n: n}
+		return c
+	}).filter(c => c?.bump() ?? false)
+}
+
+func independentView(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := []*counter{&counter{}}
+		alias := other[:]
+		alias[0] = x
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func (p *pocket) bumpTwice() bool {
+	p.spare.bump()
+	return p.spare.bump()
+}
+
+func (p *pocket) useSaved() bool {
+	read := p.inner.positive
+	bump := p.spare.bump
+	return read() && bump()
+}
+
+func ownedReceivers(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.bumpTwice() && p.useSaved())
+}
+
+func aliasOf(row []*counter) []*counter { return row }
+func fill(row []*counter, c *counter) { row[0] = c }
+func inspectRow(row []*counter) int { return row[0].n }
+
+func safeCalls(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := []*counter{&counter{}}
+		fill(other, x)
+		fill(aliasOf(row), &counter{n: inspectRow(other)})
+		inspectRow(row)
+		return row
+	}).filter(row => row[0].bump())
+}
+
+type tray struct { inner, spare *counter; row []*counter }
+func (t *tray) keepSpare() bool {
+	t.row[0] = t.inner
+	t.spare = &counter{n: t.inner.n}
+	return t.spare.bump()
+}
+
+func unchangedSlot(xs []*counter) []*tray {
+	return xs.map(x => &tray{inner: x, row: []*counter{&counter{}}, spare: &counter{}}).filter(t => t.keepSpare())
+}
+
+-- carriers/carriers.lgo --
+package carriers
+
+type counter struct{ n int }
+type envelope struct{ inner *counter }
+type holder struct{ row []*counter }
+var savedRow []*counter
+
+func (c *counter) bumpHeld() bool { c.n++; return true }
+func (c *counter) bumpCopied() bool { c.n++; return true }
+func (c *counter) bumpGlobal() bool { c.n++; return true }
+func (c *counter) bumpTail() bool { c.n++; return true }
+func (c *counter) bumpSpreadTail() bool { c.n++; return true }
+func pick(cs ...*counter) *counter { return cs[1] }
+
+func (e *envelope) sneak() bool {
+	h := &envelope{inner: e.inner}
+	return h.inner.bumpHeld()
+}
+
+func (e *envelope) throughRow() bool {
+	row := []*counter{e.inner}
+	return row[0].bumpHeld()
+}
+
+func mutate(xs []*counter) {
+	_ = xs.map(x => &envelope{inner: x}).filter(e => e.sneak())
+	_ = xs.map(x => &envelope{inner: x}).filter(e => e.throughRow())
+	_ = xs.map(x => {
+		row := []*counter{&counter{}}
+		h := &holder{row: row}
+		h.row[0] = x
+		return row
+	}).filter(row => row[0].bumpHeld())
+	_ = xs.map(x => {
+		row := []*counter{&counter{}}
+		h := &holder{row: row}
+		copy(h.row, []*counter{x})
+		return row
+	}).filter(row => row[0].bumpCopied())
+	_ = xs.map(x => {
+		row := []*counter{&counter{}}
+		savedRow = row
+		savedRow[0] = x
+		return row
+	}).filter(row => row[0].bumpGlobal())
+	_ = xs.map(x => pick(&counter{}, x)).filter(c => c.bumpTail())
+	_ = xs.map(x => pick([]*counter{&counter{}, x}...)).filter(c => c.bumpSpreadTail())
+}
+
+-- independent/main.lgo --
+package main
+
+import "fmt"
+
+type counter struct{ n int }
+func (c *counter) bump() bool { c.n++; return true }
+func pick(cs ...*counter) *counter { return cs[1] }
+type holder struct { row, other []*counter }
+
+func main() {
+	xs := []*counter{&counter{n: 41}}
+	picked := xs.map(x => pick(&counter{}, &counter{n: x.n})).filter(c => c.bump())
+	rows := xs.map(x => {
+		row := []*counter{&counter{n: x.n}}
+		h := &holder{row: row, other: []*counter{&counter{}}}
+		copy(h.other, []*counter{x})
+		return row
+	}).filter(row => row[0].bump())
+	fmt.Println(xs[0].n, picked[0].n, rows[0][0].n)
+}
+
+-- group/group.lgo --
+package group
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) bump() bool { c.n++; return true }
+
+func change(ctx context.Context, xs []*counter) ([]*counter, error) {
+	return xs.group(ctx, limit = 1).filter(x => xs[0].bump())
+}
+
+-- unordered/unordered.lgo --
+package unordered
+
+import "context"
+
+type counter struct{ n int }
+func (c *counter) bump() bool { c.n++; return true }
+
+func change(ctx context.Context, xs []counter) ([]counter, error) {
+	return xs.group(ctx, limit = 1).unordered().filter(x => (&xs[0]).bump())
+}
+
+-- stores/stores.lgo --
+package stores
+
+type counter struct{ n int }
+func (c *counter) bumpStored() bool { c.n++; return true }
+func (c *counter) bumpSpread() bool { c.n++; return true }
+func (c *counter) bumpPublished() bool { c.n++; return true }
+func (c *counter) bumpContained() bool { c.n++; return true }
+func (c *counter) bumpGeneric[T any](v T) bool { c.n++; return true }
+func (c *counter) bumpPassed() bool { c.n++; return true }
+
+type box struct{ item *counter }
+
+type envelope struct {
+	inner *counter
+	n     int
+}
+
+func (e *envelope) bumpInner() bool { e.inner.n++; return true }
+func (e *envelope) bumpWrapped() bool { e.inner.n++; return true }
+
+func wrapped(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpWrapped())
+}
+
+var published = &counter{}
+
+func publish(c *counter) { published = c }
+
+func stored(xs []*counter) []box {
+	return xs.map(x => {
+		b := box{item: &counter{}}
+		b.item = x
+		return b
+	}).filter(b => b.item.bumpStored())
+}
+
+func spread(xs []*counter) []box {
+	return xs.map(x => box{..box{item: x}}).filter(b => b.item.bumpSpread())
+}
+
+func shared(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { publish(c) }
+		store()
+		return c
+	}).filter(c => c.bumpPublished())
+}
+
+func copied(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bumpInner()
+	})
+}
+
+func identity(c *counter) *counter { return c }
+
+func contained(xs []*counter) [][]*counter {
+	return xs.map(x => []*counter{x}).filter(row => row[0].bumpContained())
+}
+
+func generic(xs []*counter) []*counter {
+	return xs.filter(x => x.bumpGeneric[int](1))
+}
+
+func passed(xs []*counter) []*counter {
+	return xs.filter(x => identity(x).bumpPassed())
+}
+
+func (c *counter) bumpHelper() bool { c.n++; return true }
+func (c *counter) bumpCaptured() bool { c.n++; return true }
+func (c *counter) bumpShallow() bool { c.n++; return true }
+func (c *counter) bumpCopyAlias() bool { c.n++; return true }
+func (c *counter) bumpCopyLit() bool { c.n++; return true }
+func (c *counter) bumpNewExpr() bool { c.n++; return true }
+func (c *counter) bumpTypeSwitch() bool { c.n++; return true }
+func (c *counter) bumpOptional() bool { c.n++; return true }
+func (c *counter) bumpSelf() bool { c.n++; return true }
+func (c *counter) bumpMapKey() bool { c.n++; return true }
+func (c *counter) self() *counter { return c }
+
+var source = []*counter{{n: 0}}
+
+func at(i int) *counter { return source[i] }
+
+func helperBorrow() []*counter {
+	return source.map(x => at(x.n)).filter(c => c.bumpHelper())
+}
+
+func localCaptured(xs []int, src *counter) []*counter {
+	at := func(i int) *counter { return src }
+	return xs.map(n => at(n)).filter(c => c.bumpCaptured())
+}
+
+func shallowCopy(xs [][][]counter) [][][]counter {
+	return xs.map(row => {
+		dst := make([][]counter, len(row))
+		copy(dst, row)
+		return dst
+	}).filter(row => len(row) > 0 && len(row[0]) > 0 && row[0][0].bumpShallow())
+}
+
+func copyAlias(xs [][][]counter) [][][]counter {
+	return xs.map(row => {
+		dst := make([][]counter, len(row))
+		alias := dst
+		copy(alias, row)
+		return dst
+	}).filter(row => len(row) > 0 && len(row[0]) > 0 && row[0][0].bumpCopyAlias())
+}
+
+func copyLit(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		copy(row, []*counter{x})
+		return row
+	}).filter(row => row[0].bumpCopyLit())
+}
+
+func newExpr(xs []*counter) []*counter {
+	return xs.filter(x => (*new(x)).bumpNewExpr())
+}
+
+func typeSwitchBorrow(xs []*counter) []*counter {
+	return xs.filter(x => {
+		switch c := any(x).(type) {
+		case *counter:
+			return c.bumpTypeSwitch()
+		}
+		return false
+	})
+}
+
+func optionalBorrow(xs [](*counter?)) [](*counter?) {
+	return xs.filter(x => x?.bumpOptional() ?? false)
+}
+
+func methodSelf(xs []*counter) []*counter {
+	return xs.map(x => x.self()).filter(c => c.bumpSelf())
+}
+
+func mapKeyBump(xs []*counter) []map[*counter]*counter {
+	return xs.map(x => map[*counter]*counter{x: &counter{}}).filter(m => {
+		for k := range m {
+			return k.bumpMapKey()
+		}
+		return false
+	})
+}
+
+func (e *envelope) bumpViaInner() bool { return e.bumpInner() }
+
+func delegateBorrowed(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpViaInner())
+}
+
+func (c *counter) bumpViewStore() bool { c.n++; return true }
+func (c *counter) bumpViewCopy() bool { c.n++; return true }
+
+func sliceViewStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		alias := row[:]
+		alias[0] = x
+		return row
+	}).filter(row => row[0].bumpViewStore())
+}
+
+func sliceViewCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		var alias = row[:]
+		copy(alias, []*counter{x})
+		return row
+	}).filter(row => row[0].bumpViewCopy())
+}
+
+type pocket struct{ inner, spare *counter }
+
+func (p *pocket) bumpBoth() bool {
+	p.spare.bumpStored()
+	return p.inner.bumpStored()
+}
+
+func mixedReceivers(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.bumpBoth())
+}
+
+func (e *envelope) bumpSaved() bool {
+	f := e.inner.bumpStored
+	return f()
+}
+
+func savedReceiver(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpSaved())
+}
+
+func (p *pocket) stealSpare() bool {
+	p.spare = p.inner
+	return p.spare.bumpStored()
+}
+
+func (p *pocket) stealLocal() bool {
+	c := p.inner
+	p.spare = c
+	p.spare.n++
+	return true
+}
+
+func changedSlots(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		p.stealSpare()
+		return p.stealLocal()
+	})
+}
+
+type tray struct { inner *counter; row []*counter }
+func (t *tray) changeRow() bool {
+	row := t.row[:]
+	row[0] = t.inner
+	return t.row[0].bumpStored()
+}
+
+func changedRow(xs []*counter) []*tray {
+	return xs.map(x => &tray{inner: x, row: []*counter{&counter{}}}).filter(t => t.changeRow())
+}
+
+func aliasOf(row []*counter) []*counter { return row }
+func fill(row []*counter, c *counter) { row[0] = c }
+func (c *counter) bumpCallAlias() bool { c.n++; return true }
+func (c *counter) bumpCallDestination() bool { c.n++; return true }
+func (c *counter) bumpCallStore() bool { c.n++; return true }
+
+func callAlias(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		alias := aliasOf(row)
+		copy(alias, []*counter{x})
+		return row
+	}).filter(row => row[0].bumpCallAlias())
+}
+
+func callDestination(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		copy(aliasOf(row), []*counter{x})
+		return row
+	}).filter(row => row[0].bumpCallDestination())
+}
+
+func callStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		fill(row, x)
+		return row
+	}).filter(row => row[0].bumpCallStore())
+}

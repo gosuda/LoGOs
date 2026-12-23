@@ -287,6 +287,75 @@ func Echo(n Nodes) Nodes { return n }
 	}
 }
 
+func TestNativeSchemaRecursiveCollectionsUseCompatibleCTypes(t *testing.T) {
+	const src = `package p
+
+type Nodes []Node
+type Groups []Nodes
+type Node struct { Children Groups }
+
+func ARead() Nodes { return nil }
+func GetChildren(n Node) Groups { return n.Children }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, imports, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var node *structDef
+	for _, sd := range s.Structs {
+		if sd.Name == "Node" {
+			node = sd
+		}
+	}
+	if node == nil || len(node.Fields) != 1 {
+		t.Fatalf("Node fields = %+v", node)
+	}
+	var getChildren *bindFunc
+	for _, fn := range s.Funcs {
+		if fn.Name == "GetChildren" {
+			getChildren = fn
+		}
+	}
+	if getChildren == nil || len(getChildren.Results) != 1 {
+		t.Fatalf("GetChildren = %+v", getChildren)
+	}
+	fieldType := node.Fields[0].Type
+	resultType := getChildren.Results[0]
+	if fieldType != resultType || fieldType.Key != resultType.Key {
+		t.Fatalf("recursive collection identities differ: field=%p %q result=%p %q", fieldType, fieldType.Key, resultType, resultType.Key)
+	}
+
+	cc, err := exec.LookPath("gcc")
+	if err != nil {
+		cc, err = exec.LookPath("clang")
+		if err != nil {
+			t.Skip("neither gcc nor clang on PATH")
+		}
+	}
+	art := generateCBindings(s)
+	if !strings.Contains(string(art.Header), "logos_p_get_children") {
+		t.Fatalf("generated header lacks GetChildren wrapper:\n%s", art.Header)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, art.HeaderName), art.Header, 0o666); err != nil {
+		t.Fatal(err)
+	}
+	harness := `#include "logos_p.h"
+void check_recursive_collection_types(void) {
+	logos_p_Node_t node = {0};
+	logos_p_error_t err = {0};
+	(void)logos_p_get_children(&node, &node.children, &err);
+}
+`
+	compile := exec.CommandContext(t.Context(), cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-fsyntax-only", "-I", dir, "-x", "c", "-")
+	compile.Stdin = strings.NewReader(harness)
+	if out, err := compile.CombinedOutput(); err != nil {
+		t.Fatalf("recursive collection C compatibility check failed: %v\n%s\nheader:\n%s", err, out, art.Header)
+	}
+}
+
 func TestNativeSchemaRejectsCollectionOnlyCycleInsideStruct(t *testing.T) {
 	const src = `package p
 
@@ -1148,6 +1217,12 @@ func Echo(o Outcome) Outcome { return o }
 	}
 	if !strings.Contains(source, "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;") {
 		t.Errorf("C source missing codec decode assignment %q:\n%s", "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;", source)
+	}
+	if !strings.Contains(source, "\nLOGOS_C_EXPORT int32_t logos_p_echo(") {
+		t.Errorf("public companion callable is not explicitly exported:\n%s", source)
+	}
+	if strings.Contains(source, "LOGOS_C_EXPORT int32_t logos_p_call(") || strings.Contains(source, "LOGOS_C_EXPORT static") {
+		t.Errorf("implementation symbols are explicitly exported:\n%s", source)
 	}
 	cc, err := exec.LookPath("cc")
 	if err != nil {

@@ -115,6 +115,7 @@ type Action struct {
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
+	cgoCache         *cgoCache
 	logosLinkPolicy  []byte
 
 	IgnoreFail              bool // whether to run f even if dependencies fail
@@ -575,11 +576,6 @@ type checkCacheProvider struct {
 // The actor to check the cache to determine what work needs to be done for the action.
 // It checks the cache and sets the need bits depending on the build mode and what's available
 // in the cache, so the cover and compile actions know what to do.
-// Currently, we don't cache the outputs of the individual actions composing the build
-// for a single package (such as the output of the cover actor) separately from the
-// output of the final build, but if we start doing so, we could schedule the run cgo
-// and cgo compile actions earlier because they wouldn't depend on the builds of the
-// dependencies of the package they belong to.
 type checkCacheActor struct {
 	covMetaFileName string
 	buildAction     *Action
@@ -596,6 +592,7 @@ func (cca *checkCacheActor) Act(b *Builder, ctx context.Context, a *Action) erro
 	if err != nil {
 		return err
 	}
+	a.cgoCache = buildAction.cgoCache
 	a.Provider = pr
 	return nil
 }
@@ -638,6 +635,7 @@ func (c runCgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	for _, a1 := range a.Deps {
 		if pr, ok := a1.Provider.(*checkCacheProvider); ok {
 			cacheProvider = pr
+			a.cgoCache = a1.cgoCache
 			break
 		}
 	}
@@ -664,6 +662,7 @@ func (c cgoCompileActor) Act(b *Builder, ctx context.Context, a *Action) error {
 		return nil // cgo was not needed. do nothing.
 	}
 	a.nonGoOverlay = pr.nonGoOverlay
+	a.cgoCache = a.Deps[0].cgoCache
 	buildAction := a.triggers[0].triggers[0] // cgo compile -> cgo collect -> build
 
 	a.actionID = cache.Subkey(buildAction.actionID, "cgo compile "+c.file) // buildAction's action id was computed by the check cache action.
@@ -769,9 +768,6 @@ func (b *Builder) CompileAction(mode, depMode BuildMode, p *load.Package) *Actio
 			a.Deps = append(a.Deps, coverAction)
 		}
 
-		// Create actions to run swig and cgo if needed. These actions always run in the
-		// same go build invocation as the build action and their actions are not cached
-		// separately, so they can use the same objdir.
 		if p.UsesCgo() || p.UsesSwig() {
 			deps := []*Action{cacheAction}
 			if coverAction != nil {

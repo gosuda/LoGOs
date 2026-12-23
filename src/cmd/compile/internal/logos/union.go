@@ -651,11 +651,19 @@ func (fl *fileLower) plannedQualifier(p *types2.Package) (string, bool) {
 }
 
 func (fl *fileLower) spellableAt(typ types2.Type, pos syntax.Pos) bool {
+	return fl.spellableTypeAt(typ, pos, false)
+}
+
+func (fl *fileLower) spellableLoweredAt(typ types2.Type, pos syntax.Pos) bool {
+	return fl.spellableTypeAt(typ, pos, true)
+}
+
+func (fl *fileLower) spellableTypeAt(typ types2.Type, pos syntax.Pos, lowered bool) bool {
 	scope := fl.sortedScopeAt(pos)
 	if scope == nil {
 		return false
 	}
-	return typeObjectsAllow(typ, func(obj types2.Object) bool {
+	return typeObjectsAllowLowered(typ, func(obj types2.Object) bool {
 		if !spellableObject(obj, fl.pkg.tpkg) {
 			return false
 		}
@@ -673,7 +681,7 @@ func (fl *fileLower) spellableAt(typ types2.Type, pos syntax.Pos) bool {
 		}
 		pn, ok := scope.LookupParent(q, pos).(*types2.PkgName)
 		return ok && pn.Imported() != nil && pn.Imported().Path() == pkg.Path()
-	})
+	}, lowered)
 }
 
 func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
@@ -687,6 +695,10 @@ func typeNamesAllow(typ types2.Type, allow func(*types2.TypeName) bool) bool {
 // source spelling of typ names: each type name, and each field and
 // explicit method of a struct or interface literal in typ.
 func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
+	return typeObjectsAllowLowered(typ, allow, false)
+}
+
+func typeObjectsAllowLowered(typ types2.Type, allow func(types2.Object) bool, lowered bool) bool {
 	seen := make(map[types2.Type]bool)
 	var walk func(t types2.Type) bool
 	walkTuple := func(t *types2.Tuple) bool {
@@ -725,6 +737,9 @@ func typeObjectsAllow(typ types2.Type, allow func(types2.Object) bool) bool {
 			}
 			return true
 		case *types2.Alias:
+			if lowered {
+				return walk(types2.Unalias(t))
+			}
 			if obj := t.Obj(); obj != nil && !allow(obj) {
 				return false
 			}
