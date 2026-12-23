@@ -1481,3 +1481,52 @@ func loopSavedMethod(xs []*counter) []*counter {
 		return true
 	})
 }
+
+func appendSpreadStructCopy(xs []*counter) [][]envelope {
+	return xs.map(x => {
+		src := []envelope{{inner: &counter{}}}
+		dst := []envelope{}
+		out := append(dst, src...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump())
+}
+
+type linkCounter struct {
+	next *counter
+	n int
+}
+
+func (c *linkCounter) bump() bool { c.n++; return c.next != nil }
+
+type linkEnvelope struct{ inner *linkCounter }
+
+func appendSpreadStructPointee(xs []*counter) [][]linkEnvelope {
+	return xs.map(x => {
+		src := []linkEnvelope{{inner: &linkCounter{next: &counter{}}}}
+		dst := []linkEnvelope{}
+		out := append(dst, src...)
+		out[0].inner.next = x
+		return src
+	}).filter(row => row[0].inner.next.bump()) // ERROR "const_view_mutation"
+}
+
+func repeatedSelfAppends(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		row := []*envelope{&envelope{inner: &counter{}}}
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row[0].inner = x
+		return row
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}

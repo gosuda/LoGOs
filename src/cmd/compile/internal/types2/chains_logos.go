@@ -9,6 +9,8 @@ import (
 	"go/token"
 	"maps"
 	"slices"
+	"strconv"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 	. "internal/types/errors"
@@ -397,6 +399,49 @@ type logosChainLink struct {
 	path      []int
 }
 
+type logosChainLinkKey struct {
+	alias     Object
+	root      Object
+	aliasPath string
+	path      string
+}
+
+func logosChainPathKey(path []int) string {
+	var b strings.Builder
+	for _, i := range path {
+		b.WriteString(strconv.Itoa(i))
+		b.WriteByte(',')
+	}
+	return b.String()
+}
+
+func (s *logosChainScan) pruneLinks() {
+	if len(s.links) == 0 {
+		return
+	}
+	seen := make(map[logosChainLinkKey]bool)
+	out := s.links[:0]
+	for _, link := range s.links {
+		alias := s.find(link.alias)
+		root := s.find(link.root)
+		if alias == root && slices.Equal(link.aliasPath, link.path) {
+			continue
+		}
+		key := logosChainLinkKey{
+			alias:     alias,
+			root:      root,
+			aliasPath: logosChainPathKey(link.aliasPath),
+			path:      logosChainPathKey(link.path),
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, link)
+	}
+	s.links = out
+}
+
 func (s *logosChainScan) forwardStores(obj Object, st logosChainStore, seen map[int]bool) {
 	root := s.find(obj)
 	s.stored[obj] = append(s.stored[obj], st)
@@ -697,6 +742,7 @@ func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, activ
 		return true
 	}
 	syntax.Inspect(body, func(n syntax.Node) bool { return visit(n, false) })
+	s.pruneLinks()
 	if len(s.links) != 0 {
 		stored := s.stored
 		s.stored = make(map[Object][]logosChainStore)
@@ -910,9 +956,24 @@ func (check *Checker) logosChainLinkAppendElements(s *logosChainScan, dst Object
 	}
 	aliasPath := append(slices.Clone(prefix), logosChainElem)
 	link := func(src syntax.Expr, elements bool) {
-		if logosReferenceFree(check.Info.TypeOf(src)) {
+		copied := check.Info.TypeOf(src)
+		if copied == nil {
 			return
 		}
+		if elements {
+			switch t := logosChainUnder(copied).(type) {
+			case *Slice:
+				copied = t.Elem()
+			case *Array:
+				copied = t.Elem()
+			default:
+				return
+			}
+		}
+		if logosReferenceFree(copied) {
+			return
+		}
+		leaves := logosChainLeafPaths(copied, nil)
 		for _, from := range check.logosChainSources(s, src) {
 			root, path, ok := check.logosChainAliasTarget(s, from)
 			if !ok {
@@ -921,7 +982,14 @@ func (check *Checker) logosChainLinkAppendElements(s *logosChainScan, dst Object
 			if elements {
 				path = slices.Concat(path, logosChainElemPath)
 			}
-			s.links = append(s.links, logosChainLink{alias: dst, aliasPath: aliasPath, root: root, path: path})
+			for _, leaf := range leaves {
+				s.links = append(s.links, logosChainLink{
+					alias:     dst,
+					aliasPath: slices.Concat(aliasPath, leaf),
+					root:      root,
+					path:      slices.Concat(path, leaf),
+				})
+			}
 		}
 	}
 	link(call.ArgList[0], true)
