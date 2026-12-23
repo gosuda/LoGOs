@@ -1,0 +1,680 @@
+[!buildmode:shared] skip
+[short] skip
+[!cgo] skip '-buildmode=shared requires external linking'
+[!GOOS:linux] skip
+[!GOARCH:amd64] skip
+
+env GOWORK=off
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=1
+
+go build -o $WORK/observe$GOEXE observe.go
+go build -o $WORK/check$GOEXE check.go
+
+env GOWORK=$WORK/gopath/src/ws/go.work
+cp ws/policy1.toml ws/a/logos.toml
+cp ws/policy1.toml ws/b/logos.toml
+cp ws/dep-policy.toml ws/dep/logos.toml
+
+mkdir $WORK/pkgdir
+env GOCACHE=$WORK/cache-setup
+go install -buildmode=shared -pkgdir=$WORK/pkgdir runtime sync/atomic
+
+cd ws
+
+# Agreeing owners a b, cold cache. dep is not an owner and carries a
+# different policy, so only a and b determine the shared policy. The
+# observer records only the requested liba,b.so link (the cold-cache
+# libruntime,sync-atomic.so prerequisite is passed through), then
+# execs the real linker with unchanged argv.
+# check also proves the positional archives are exactly a,b in
+# target order (a=<archive> b=<archive>), not only the policy.
+cp policy1.toml a/logos.toml
+cp policy1.toml b/logos.toml
+env GOCACHE=$WORK/cache-a
+env LOGO_OBS_LOG=$WORK/log-a
+env LOGO_OBS_CAPS=$WORK/caps-a
+env LOGO_OBS_TARGET=liba,b.so
+logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' a b
+exec $WORK/check$GOEXE expect $WORK/log-a $WORK/caps-a liba,b.so ../expected-policy1.json a,b
+
+# Agreeing owners b a, cold cache: same policy, reversed target order,
+# and positional archives exactly b,a.
+env GOCACHE=$WORK/cache-b
+env LOGO_OBS_LOG=$WORK/log-b
+env LOGO_OBS_CAPS=$WORK/caps-b
+env LOGO_OBS_TARGET=libb,a.so
+logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' b a
+exec $WORK/check$GOEXE expect $WORK/log-b $WORK/caps-b libb,a.so ../expected-policy1.json b,a
+
+# The b a order must agree with a b exactly: decoded fields, then bytes.
+# Each invocation is also rechecked for its own positional roots.
+exec $WORK/check$GOEXE bothorders $WORK/log-a $WORK/caps-a $WORK/log-b $WORK/caps-b a,b b,a
+
+# Change only both owners' policy, same cache as a: a real second
+# link must occur. A cache hit would leave one recorded invocation.
+# The second invocation must still carry positional archives a,b.
+# On this cache-hit path they may be cache files with no .a suffix, so
+# check accepts both .a archives and <cache>/xx/<hash>-d files.
+cp policy2.toml a/logos.toml
+cp policy2.toml b/logos.toml
+env GOCACHE=$WORK/cache-a
+env LOGO_OBS_LOG=$WORK/log-a
+env LOGO_OBS_CAPS=$WORK/caps-a
+env LOGO_OBS_TARGET=liba,b.so
+logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' a b
+exec $WORK/check$GOEXE expect $WORK/log-a $WORK/caps-a liba,b.so ../expected-policy1.json a,b liba,b.so ../expected-policy2.json a,b
+
+# Case (c): conflicting workspace main-module policies must be refused before
+# any shared linker invocation. No target filter: the observer would
+# record any shared link, requested or prerequisite alike.
+cp policy1.toml a/logos.toml
+cp policy2.toml b/logos.toml
+env GOCACHE=$WORK/cache-c
+env LOGO_OBS_LOG=$WORK/log-c
+env LOGO_OBS_CAPS=$WORK/caps-c
+env LOGO_OBS_TARGET=
+! logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' a b
+stderr -count=1 '^go: logos: conflicting workspace capability policies for shared output$'
+! exists $WORK/log-c
+! exists $WORK/caps-c
+
+# Ownerless dep from each member, cold caches, differing member
+# policies: flags must match modulo scratch dirs and captured policy
+# bytes must match each other and the fail-closed default exactly.
+# Each run must carry dep as its sole positional archive, checked per
+# invocation so omitting dep in both runs still fails.
+cp policy1.toml a/logos.toml
+cp policy2.toml b/logos.toml
+cd a
+env GOCACHE=$WORK/cache-own-a
+env LOGO_OBS_LOG=$WORK/log-own-a
+env LOGO_OBS_CAPS=$WORK/caps-own-a
+env LOGO_OBS_TARGET=libdep.so
+logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' dep
+cd ../b
+env GOCACHE=$WORK/cache-own-b
+env LOGO_OBS_LOG=$WORK/log-own-b
+env LOGO_OBS_CAPS=$WORK/caps-own-b
+logos build -buildmode=shared -linkshared -pkgdir=$WORK/pkgdir -toolexec='"'$WORK/observe$GOEXE'"' dep
+cd ..
+exec $WORK/check$GOEXE equal $WORK/log-own-a $WORK/caps-own-a $WORK/log-own-b $WORK/caps-own-b ../expected-ownerless.json dep
+
+-- observe.go --
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		os.Exit(2)
+	}
+	tool := os.Args[1]
+	args := os.Args[2:]
+	version := false
+	shared := false
+	capPath := ""
+	target := ""
+	for i, a := range args {
+		if a == "-V=full" {
+			version = true
+		}
+		if a == "-buildmode=shared" {
+			shared = true
+		}
+		if strings.HasPrefix(a, "-logos.cap=") {
+			capPath = strings.TrimPrefix(a, "-logos.cap=")
+		}
+		if a == "-o" && i+1 < len(args) {
+			target = filepath.Base(args[i+1])
+		}
+	}
+	// Record only LOGO_OBS_TARGET when set, so a cold-cache
+	// libruntime,sync-atomic.so prerequisite link is passed
+	// through unrecorded. Empty records every shared link.
+	wantTarget := os.Getenv("LOGO_OBS_TARGET")
+	if filepath.Base(tool) == "link" && !version && shared && (wantTarget == "" || target == wantTarget) {
+		n := 0
+		if capPath != "" {
+			data, err := os.ReadFile(capPath)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+				os.Exit(1)
+			}
+			dir := os.Getenv("LOGO_OBS_CAPS")
+			if dir == "" {
+				fmt.Fprintf(os.Stderr, "observe: LOGO_OBS_CAPS is not set\n")
+				os.Exit(1)
+			}
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+				os.Exit(1)
+			}
+			for i := 1; ; i++ {
+				p := filepath.Join(dir, "cap-"+strconv.Itoa(i)+".json")
+				f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+				if err != nil {
+					if os.IsExist(err) {
+						continue
+					}
+					fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+					os.Exit(1)
+				}
+				if _, err := f.Write(data); err != nil {
+					f.Close()
+					fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+					os.Exit(1)
+				}
+				if err := f.Close(); err != nil {
+					fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+					os.Exit(1)
+				}
+				n = i
+				break
+			}
+		}
+		if logPath := os.Getenv("LOGO_OBS_LOG"); logPath != "" {
+			f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+				os.Exit(1)
+			}
+			lineArgs := append([]string{tool}, args...)
+			if _, err := fmt.Fprintf(f, "link\ttarget=%s\tcap=%d\targs=%s\n", target, n, strings.Join(lineArgs, "\x1f")); err != nil {
+				f.Close()
+				fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+				os.Exit(1)
+			}
+			if err := f.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+				os.Exit(1)
+			}
+		}
+	}
+	argv := append([]string{tool}, args...)
+	if err := syscall.Exec(tool, argv, os.Environ()); err != nil {
+		fmt.Fprintf(os.Stderr, "observe: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+-- check.go --
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+type policy struct {
+	TransitiveReflect       string   `json:"transitive_reflect"`
+	TransitiveExec          string   `json:"transitive_exec"`
+	TransitiveNet           string   `json:"transitive_net"`
+	ReflectAllowlist        []string `json:"reflect_allowlist"`
+	TransitiveExecAllowlist []string `json:"transitive_exec_allowlist"`
+	TransitiveNetAllowlist  []string `json:"transitive_net_allowlist"`
+	MainModules             []string `json:"main_modules"`
+	NestedModules           []string `json:"nested_modules"`
+	CgoAllowed              []string `json:"cgo_allowed"`
+}
+
+type invocation struct {
+	target string
+	capNum int
+	args   []string
+}
+
+type pair struct {
+	target   string
+	expected string
+	roots    []string
+}
+
+func fail(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "check: %s\n", fmt.Sprintf(format, args...))
+	os.Exit(1)
+}
+
+func readInvocations(path string) []invocation {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		fail("read log %s: %v", path, err)
+	}
+	var out []invocation
+	for _, line := range strings.Split(strings.TrimSuffix(string(data), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		if len(f) != 4 || f[0] != "link" ||
+			!strings.HasPrefix(f[1], "target=") ||
+			!strings.HasPrefix(f[2], "cap=") ||
+			!strings.HasPrefix(f[3], "args=") {
+			fail("log %s: malformed line %q", path, line)
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(f[2], "cap="))
+		if err != nil {
+			fail("log %s: bad cap number %q: %v", path, f[2], err)
+		}
+		out = append(out, invocation{
+			target: strings.TrimPrefix(f[1], "target="),
+			capNum: n,
+			args:   strings.Split(strings.TrimPrefix(f[3], "args="), "\x1f"),
+		})
+	}
+	return out
+}
+
+func capBytes(dir string, inv invocation) []byte {
+	if inv.capNum <= 0 {
+		fail("target %s: no -logos.cap= payload recorded", inv.target)
+	}
+	data, err := os.ReadFile(filepath.Join(dir, "cap-"+strconv.Itoa(inv.capNum)+".json"))
+	if err != nil {
+		fail("target %s: read cap payload: %v", inv.target, err)
+	}
+	return data
+}
+
+func decode(data []byte, what string) policy {
+	var p policy
+	if err := json.Unmarshal(data, &p); err != nil {
+		fail("%s: decode cap policy %q: %v", what, data, err)
+	}
+	return p
+}
+
+// checkPolicy compares the exact captured bytes against the expected
+// file, pinning null versus [] for unset slices, and independently
+// compares the decoded severities, allowlists and main modules.
+func checkPolicy(got []byte, what, expectedPath string) {
+	wantBytes, err := os.ReadFile(expectedPath)
+	if err != nil {
+		fail("read expected policy %s: %v", expectedPath, err)
+	}
+	wantBytes = bytes.TrimRight(wantBytes, "\n")
+	if !bytes.Equal(got, wantBytes) {
+		fail("%s: cap policy bytes = %s, want %s", what, got, wantBytes)
+	}
+	if have, want := decode(got, what), decode(wantBytes, expectedPath); !samePolicy(have, want) {
+		fail("%s: cap policy = %+v, want %+v", what, have, want)
+	}
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func samePolicy(a, b policy) bool {
+	return a.TransitiveReflect == b.TransitiveReflect &&
+		a.TransitiveExec == b.TransitiveExec &&
+		a.TransitiveNet == b.TransitiveNet &&
+		sameStrings(a.ReflectAllowlist, b.ReflectAllowlist) &&
+		sameStrings(a.TransitiveExecAllowlist, b.TransitiveExecAllowlist) &&
+		sameStrings(a.TransitiveNetAllowlist, b.TransitiveNetAllowlist) &&
+		sameStrings(a.MainModules, b.MainModules) &&
+		sameStrings(a.NestedModules, b.NestedModules) &&
+		sameStrings(a.CgoAllowed, b.CgoAllowed)
+}
+
+// normalizeArgs replaces only the dynamic prefixes that differ
+// between invocations: the Go builder work directory, derived
+// from the -importcfg path as <workRoot>/bNNN/importcfg.link,
+// and the selected GOCACHE directory, derived from cache file
+// arguments of the form <cache>/xx/<hash>-d. All other text,
+// including the tool path, flag order, flag values and package
+// identities, is kept exactly.
+func normalizeArgs(args []string) []string {
+	workRoot := ""
+	for i, a := range args {
+		var importcfg string
+		switch {
+		case a == "-importcfg" && i+1 < len(args):
+			importcfg = args[i+1]
+		case strings.HasPrefix(a, "-importcfg="):
+			importcfg = strings.TrimPrefix(a, "-importcfg=")
+		default:
+			continue
+		}
+		workRoot = filepath.Dir(filepath.Dir(importcfg))
+		break
+	}
+	if workRoot == "" || workRoot == "." || workRoot == string(filepath.Separator) {
+		fail("link invocation: no usable -importcfg path in %q", args)
+	}
+	caches := cachePrefixes(args)
+	out := make([]string, len(args))
+	for i, a := range args {
+		a = strings.ReplaceAll(a, workRoot, "$WORK")
+		for _, cache := range caches {
+			a = strings.ReplaceAll(a, cache, "$GOCACHE")
+		}
+		out[i] = a
+	}
+	return out
+}
+
+func isHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+// cachePrefixes returns each GOCACHE directory named by a cache
+// file argument <cache>/xx/<hash>-d, in first-seen order.
+func cachePrefixes(args []string) []string {
+	var roots []string
+	seen := make(map[string]bool)
+	for _, a := range args {
+		p := a
+		if eq := strings.Index(a, "="); eq >= 0 {
+			p = a[eq+1:]
+		}
+		if !filepath.IsAbs(p) {
+			continue
+		}
+		parts := strings.Split(p, string(filepath.Separator))
+		for i := 1; i+1 < len(parts); i++ {
+			if len(parts[i]) != 2 || !isHex(parts[i]) {
+				continue
+			}
+			if name := parts[i+1]; !strings.HasSuffix(name, "-d") || !isHex(strings.TrimSuffix(name, "-d")) {
+				continue
+			}
+			root := strings.Join(parts[:i], string(filepath.Separator))
+			if root == "" || root == string(filepath.Separator) {
+				break
+			}
+			if !seen[root] {
+				seen[root] = true
+				roots = append(roots, root)
+			}
+			break
+		}
+	}
+	return roots
+}
+
+func single(path string) invocation {
+	invs := readInvocations(path)
+	if len(invs) != 1 {
+		fail("log %s: got %d recorded shared link invocations, want 1", path, len(invs))
+	}
+	return invs[0]
+}
+
+func parseRoots(s string) []string {
+	roots := strings.Split(s, ",")
+	for _, root := range roots {
+		if root == "" {
+			fail("bad roots %q: empty root", s)
+		}
+	}
+	return roots
+}
+
+// positionalArgs returns the recorded link arguments after the
+// tool path that are not flags. Separate-value flags in the
+// shared-link invocation (-o, -importcfg, -installsuffix and
+// friends) consume the next argument; = flags and boolean flags
+// (-linkshared, -w) consume only themselves. The first
+// positional argument ends flag parsing, as in the link tool.
+func positionalArgs(args []string) []string {
+	for i := 1; i < len(args); {
+		a := args[i]
+		if a == "--" {
+			return append([]string{}, args[i+1:]...)
+		}
+		if len(a) < 2 || a[0] != '-' {
+			return append([]string{}, args[i:]...)
+		}
+		if strings.Contains(a, "=") {
+			i++
+			continue
+		}
+		switch a {
+		case "-o", "-importcfg", "-installsuffix", "-extld", "-extldflags", "-buildid":
+			if i+1 >= len(args) {
+				fail("link invocation %q: flag %s has no value", args, a)
+			}
+			i += 2
+		default:
+			i++
+		}
+	}
+	return nil
+}
+
+// isArchivePath reports whether p names a built package archive:
+// a .a file on a cold build, or a cache file <cache>/xx/<hash>-d
+// on a cache hit, which has no .a suffix.
+func isArchivePath(p string) bool {
+	if p == "" {
+		return false
+	}
+	if strings.HasSuffix(p, ".a") {
+		return len(filepath.Base(p)) > len(".a")
+	}
+	dir, base := filepath.Split(p)
+	parent := filepath.Base(filepath.Clean(dir))
+	return len(parent) == 2 && isHex(parent) &&
+		strings.HasSuffix(base, "-d") && isHex(strings.TrimSuffix(base, "-d"))
+}
+
+// checkRoots requires inv's positional arguments to be exactly
+// roots, in order, each spelled <root>=<archive> with a real
+// archive path. It runs on every recorded invocation: comparing
+// two invocations alone would pass when both omit a root.
+func checkRoots(inv invocation, roots []string) {
+	pos := positionalArgs(inv.args)
+	if len(pos) != len(roots) {
+		fail("target %s: positional package archives = %q, want roots %q in order", inv.target, pos, roots)
+	}
+	for i, root := range roots {
+		if !strings.HasPrefix(pos[i], root+"=") {
+			fail("target %s: positional argument %d = %q, want %q=<archive> (roots %q in order, got %q)", inv.target, i, pos[i], root, roots, pos)
+		}
+		archive := strings.TrimPrefix(pos[i], root+"=")
+		if !isArchivePath(archive) {
+			fail("target %s: archive for root %q = %q, want a .a archive or cache file <cache>/xx/<hash>-d", inv.target, root, archive)
+		}
+	}
+}
+
+func expect(logPath, capsDir string, pairs []pair) {
+	invs := readInvocations(logPath)
+	if len(invs) != len(pairs) {
+		fail("log %s: got %d recorded shared link invocations, want %d", logPath, len(invs), len(pairs))
+	}
+	for i, want := range pairs {
+		inv := invs[i]
+		if inv.target != want.target {
+			fail("invocation %d: target = %q, want %q", i, inv.target, want.target)
+		}
+		checkRoots(inv, want.roots)
+		checkPolicy(capBytes(capsDir, inv), inv.target, want.expected)
+	}
+}
+
+// bothOrders requires the agreeing policies from the a b and
+// b a orders to match in decoded fields first, then exactly in
+// bytes.
+func bothOrders(log1, caps1, log2, caps2 string, roots1, roots2 []string) {
+	a := single(log1)
+	b := single(log2)
+	checkRoots(a, roots1)
+	checkRoots(b, roots2)
+	ba, bb := capBytes(caps1, a), capBytes(caps2, b)
+	pa, pb := decode(ba, a.target), decode(bb, b.target)
+	if !samePolicy(pa, pb) {
+		fail("both-order cap policies differ: %+v vs %+v", pa, pb)
+	}
+	if !bytes.Equal(ba, bb) {
+		fail("both-order cap payloads differ:\n%s\n%s", ba, bb)
+	}
+}
+
+func equal(log1, caps1, log2, caps2, expected string, roots []string) {
+	a := single(log1)
+	b := single(log2)
+	checkRoots(a, roots)
+	checkRoots(b, roots)
+	if a.target != b.target {
+		fail("targets differ: %q vs %q", a.target, b.target)
+	}
+	if na, nb := normalizeArgs(a.args), normalizeArgs(b.args); !sameStrings(na, nb) {
+		fail("shared link args differ beyond $WORK and $GOCACHE prefixes:\n%q\n%q", na, nb)
+	}
+	ba, bb := capBytes(caps1, a), capBytes(caps2, b)
+	if pa, pb := decode(ba, a.target), decode(bb, b.target); !samePolicy(pa, pb) {
+		fail("ownerless cap policies differ: %+v vs %+v", pa, pb)
+	}
+	if !bytes.Equal(ba, bb) {
+		fail("ownerless cap payloads differ:\n%s\n%s", ba, bb)
+	}
+	checkPolicy(ba, a.target, expected)
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fail("usage: check expect|bothorders|equal ...")
+	}
+	switch os.Args[1] {
+	case "expect":
+		rest := os.Args[2:]
+		if len(rest) < 5 || len(rest)%3 != 2 {
+			fail("usage: check expect <log> <capsdir> (<target> <expected> <roots>)+")
+		}
+		var pairs []pair
+		for i := 2; i < len(rest); i += 3 {
+			pairs = append(pairs, pair{target: rest[i], expected: rest[i+1], roots: parseRoots(rest[i+2])})
+		}
+		expect(rest[0], rest[1], pairs)
+	case "bothorders":
+		rest := os.Args[2:]
+		if len(rest) != 6 {
+			fail("usage: check bothorders <log1> <caps1> <log2> <caps2> <roots1> <roots2>")
+		}
+		bothOrders(rest[0], rest[1], rest[2], rest[3], parseRoots(rest[4]), parseRoots(rest[5]))
+	case "equal":
+		rest := os.Args[2:]
+		if len(rest) != 6 {
+			fail("usage: check equal <log1> <caps1> <log2> <caps2> <expected> <roots>")
+		}
+		equal(rest[0], rest[1], rest[2], rest[3], rest[4], parseRoots(rest[5]))
+	default:
+		fail("unknown mode %q", os.Args[1])
+	}
+}
+
+-- expected-policy1.json --
+{"transitive_reflect":"warn","transitive_exec":"allow","transitive_net":"deny","reflect_allowlist":["a/**","z/**"],"transitive_exec_allowlist":["a/**","z/**"],"transitive_net_allowlist":["a/**","z/**"],"main_modules":["a","b"],"nested_modules":null,"cgo_allowed":null}
+
+-- expected-policy2.json --
+{"transitive_reflect":"allow","transitive_exec":"deny","transitive_net":"allow","reflect_allowlist":["a/**","b/**","z/**"],"transitive_exec_allowlist":["b/**"],"transitive_net_allowlist":["a/**","b/**"],"main_modules":["a","b"],"nested_modules":null,"cgo_allowed":null}
+
+-- expected-ownerless.json --
+{"transitive_reflect":"warn","transitive_exec":"deny","transitive_net":"deny","reflect_allowlist":null,"transitive_exec_allowlist":null,"transitive_net_allowlist":null,"main_modules":["a","b"],"nested_modules":null,"cgo_allowed":null}
+
+-- ws/go.work --
+go 1.27
+
+use (
+	./a
+	./b
+)
+
+replace dep => ./dep
+
+-- ws/a/go.mod --
+module a
+
+go 1.27
+
+require dep v0.0.0
+
+-- ws/b/go.mod --
+module b
+
+go 1.27
+
+require dep v0.0.0
+
+-- ws/dep/go.mod --
+module dep
+
+go 1.27
+
+-- ws/a/a.go --
+package a
+
+import "dep"
+
+func Value() int { return dep.Value() + 1 }
+
+-- ws/b/b.go --
+package b
+
+import "dep"
+
+func Value() int { return dep.Value() + 2 }
+
+-- ws/dep/dep.go --
+package dep
+
+func Value() int { return 7 }
+
+-- ws/policy1.toml --
+[capabilities]
+transitive_reflect = "warn"
+transitive_exec = "allow"
+transitive_net = "deny"
+reflect_allowlist = ["z/**", "a/**", "a/**"]
+transitive_exec_allowlist = ["z/**", "a/**", "a/**"]
+transitive_net_allowlist = ["z/**", "a/**", "a/**"]
+
+-- ws/policy2.toml --
+[capabilities]
+transitive_reflect = "allow"
+transitive_exec = "deny"
+transitive_net = "allow"
+reflect_allowlist = ["z/**", "b/**", "a/**"]
+transitive_exec_allowlist = ["b/**"]
+transitive_net_allowlist = ["a/**", "b/**"]
+
+-- ws/dep-policy.toml --
+[capabilities]
+transitive_reflect = "allow"
+transitive_exec = "deny"
+transitive_net = "deny"
+reflect_allowlist = ["dep/**"]
+transitive_exec_allowlist = ["dep/**"]
+transitive_net_allowlist = ["dep/**"]

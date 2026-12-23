@@ -603,14 +603,14 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 	if unsaved {
 		p.ensure(ctx)
 	}
-	p.st.mu.Lock()
-	need := p.st.unitNeed()
-	p.st.mu.Unlock()
 	p.work.Lock()
 	defer p.work.Unlock()
+	p.st.mu.Lock()
 	p.mu.Lock()
-	p.pruneLocked(need)
+	p.rehomeLocked()
+	p.pruneLocked(p.st.unitNeed())
 	p.mu.Unlock()
+	p.st.mu.Unlock()
 	p.syncGopls()
 	p.publishAll()
 }

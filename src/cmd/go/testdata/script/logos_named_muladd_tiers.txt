@@ -1,0 +1,364 @@
+# Multiply-add rewrites on named integer types keep wraparound values and panics
+# identical at every logos opt level, and in the ejected Go built with and
+# without optimization by this toolchain and by upstream.
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+logos run -O=0 .
+cmp stdout want.txt
+logos run -O=1 .
+cmp stdout want.txt
+logos run -O=2 .
+cmp stdout want.txt
+logos run -O=3 .
+cmp stdout want.txt
+logos run -O=s .
+cmp stdout want.txt
+
+logos eject -o $WORK/out
+cp want.txt $WORK/out/want.txt
+
+cd $WORK/out
+go run .
+cmp stdout want.txt
+go run -gcflags=all='-N -l' .
+cmp stdout want.txt
+exists $UPROOT1272/bin/go
+exec env -u GOROOT $UPROOT1272/bin/go run .
+cmp stdout want.txt
+
+-- m/go.mod --
+module example.com/namedmuladd
+
+go 1.27
+
+-- m/main.lgo --
+package main
+
+import "fmt"
+
+type I8 int8
+
+type I8F int8
+
+//go:noinline
+func singleI8(x I8) I8 {
+	return 3 * (127 + x)
+}
+
+//go:noinline
+func nestedI8(x I8) I8 {
+	return 3 * (127 + 3*(127+3*(127+x)))
+}
+
+//go:noinline
+func powI8(x I8) I8 {
+	return 4 * (127 + x)
+}
+
+//go:noinline
+func mixedI8(x I8F) I8 {
+	return 3 * I8(127+x)
+}
+
+type U8 uint8
+
+type U8F uint8
+
+//go:noinline
+func singleU8(x U8) U8 {
+	return 3 * (255 + x)
+}
+
+//go:noinline
+func nestedU8(x U8) U8 {
+	return 3 * (255 + 3*(255+3*(255+x)))
+}
+
+//go:noinline
+func powU8(x U8) U8 {
+	return 4 * (255 + x)
+}
+
+//go:noinline
+func mixedU8(x U8F) U8 {
+	return 3 * U8(255+x)
+}
+
+type I16 int16
+
+type I16F int16
+
+//go:noinline
+func singleI16(x I16) I16 {
+	return 3 * (32767 + x)
+}
+
+//go:noinline
+func nestedI16(x I16) I16 {
+	return 3 * (32767 + 3*(32767+3*(32767+x)))
+}
+
+//go:noinline
+func powI16(x I16) I16 {
+	return 4 * (32767 + x)
+}
+
+//go:noinline
+func mixedI16(x I16F) I16 {
+	return 3 * I16(32767+x)
+}
+
+type U16 uint16
+
+type U16F uint16
+
+//go:noinline
+func singleU16(x U16) U16 {
+	return 3 * (65535 + x)
+}
+
+//go:noinline
+func nestedU16(x U16) U16 {
+	return 3 * (65535 + 3*(65535+3*(65535+x)))
+}
+
+//go:noinline
+func powU16(x U16) U16 {
+	return 4 * (65535 + x)
+}
+
+//go:noinline
+func mixedU16(x U16F) U16 {
+	return 3 * U16(65535+x)
+}
+
+type I32 int32
+
+type I32F int32
+
+//go:noinline
+func singleI32(x I32) I32 {
+	return 3 * (2147483647 + x)
+}
+
+//go:noinline
+func nestedI32(x I32) I32 {
+	return 3 * (2147483647 + 3*(2147483647+3*(2147483647+x)))
+}
+
+//go:noinline
+func powI32(x I32) I32 {
+	return 4 * (2147483647 + x)
+}
+
+//go:noinline
+func mixedI32(x I32F) I32 {
+	return 3 * I32(2147483647+x)
+}
+
+type U32 uint32
+
+type U32F uint32
+
+//go:noinline
+func singleU32(x U32) U32 {
+	return 3 * (4294967295 + x)
+}
+
+//go:noinline
+func nestedU32(x U32) U32 {
+	return 3 * (4294967295 + 3*(4294967295+3*(4294967295+x)))
+}
+
+//go:noinline
+func powU32(x U32) U32 {
+	return 4 * (4294967295 + x)
+}
+
+//go:noinline
+func mixedU32(x U32F) U32 {
+	return 3 * U32(4294967295+x)
+}
+
+type I64 int64
+
+type I64F int64
+
+//go:noinline
+func singleI64(x I64) I64 {
+	return 3 * (9223372036854775807 + x)
+}
+
+//go:noinline
+func nestedI64(x I64) I64 {
+	return 3 * (9223372036854775807 + 3*(9223372036854775807+3*(9223372036854775807+x)))
+}
+
+//go:noinline
+func powI64(x I64) I64 {
+	return 4 * (9223372036854775807 + x)
+}
+
+//go:noinline
+func mixedI64(x I64F) I64 {
+	return 3 * I64(9223372036854775807+x)
+}
+
+type U64 uint64
+
+type U64F uint64
+
+//go:noinline
+func singleU64(x U64) U64 {
+	return 3 * (18446744073709551615 + x)
+}
+
+//go:noinline
+func nestedU64(x U64) U64 {
+	return 3 * (18446744073709551615 + 3*(18446744073709551615+3*(18446744073709551615+x)))
+}
+
+//go:noinline
+func powU64(x U64) U64 {
+	return 4 * (18446744073709551615 + x)
+}
+
+//go:noinline
+func mixedU64(x U64F) U64 {
+	return 3 * U64(18446744073709551615+x)
+}
+
+var table = [16]int{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150}
+
+//go:noinline
+func indexU8(x U8) int {
+	return table[3*U8(250+U8F(x))]
+}
+
+//go:noinline
+func indexI8(x I8) int {
+	return table[3*(127+x)]
+}
+
+//go:noinline
+func quoU8(x U8) U8 {
+	return 200 / (3 * U8(250+U8F(x)))
+}
+
+//go:noinline
+func quoI64(x I64) I64 {
+	return 100 / (3 * (9223372036854775807 + x))
+}
+
+func report(name string, f func() int) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Println(name, "panic:", r)
+		}
+	}()
+	fmt.Println(name, f())
+}
+
+func main() {
+	for _, x := range []I8{0, 1, -1, -128, 127, 126, 64} {
+		fmt.Println("I8", x, singleI8(x), nestedI8(x), powI8(x), mixedI8(I8F(x)))
+	}
+	for _, x := range []U8{0, 1, 255, 254, 128} {
+		fmt.Println("U8", x, singleU8(x), nestedU8(x), powU8(x), mixedU8(U8F(x)))
+	}
+	for _, x := range []I16{0, 1, -1, -32768, 32767, 32766, 16384} {
+		fmt.Println("I16", x, singleI16(x), nestedI16(x), powI16(x), mixedI16(I16F(x)))
+	}
+	for _, x := range []U16{0, 1, 65535, 65534, 32768} {
+		fmt.Println("U16", x, singleU16(x), nestedU16(x), powU16(x), mixedU16(U16F(x)))
+	}
+	for _, x := range []I32{0, 1, -1, -2147483648, 2147483647, 2147483646, 1073741824} {
+		fmt.Println("I32", x, singleI32(x), nestedI32(x), powI32(x), mixedI32(I32F(x)))
+	}
+	for _, x := range []U32{0, 1, 4294967295, 4294967294, 2147483648} {
+		fmt.Println("U32", x, singleU32(x), nestedU32(x), powU32(x), mixedU32(U32F(x)))
+	}
+	for _, x := range []I64{0, 1, -1, -9223372036854775808, 9223372036854775807, 9223372036854775806, 4611686018427387904} {
+		fmt.Println("I64", x, singleI64(x), nestedI64(x), powI64(x), mixedI64(I64F(x)))
+	}
+	for _, x := range []U64{0, 1, 18446744073709551615, 18446744073709551614, 9223372036854775808} {
+		fmt.Println("U64", x, singleU64(x), nestedU64(x), powU64(x), mixedU64(U64F(x)))
+	}
+	report("indexU8 0", func() int { return indexU8(0) })
+	report("indexU8 8", func() int { return indexU8(8) })
+	report("indexU8 11", func() int { return indexU8(11) })
+	report("indexU8 6", func() int { return indexU8(6) })
+	report("indexI8 -127", func() int { return indexI8(-127) })
+	report("indexI8 0", func() int { return indexI8(0) })
+	report("indexI8 1", func() int { return indexI8(1) })
+	report("quoU8 0", func() int { return int(quoU8(0)) })
+	report("quoU8 7", func() int { return int(quoU8(7)) })
+	report("quoU8 6", func() int { return int(quoU8(6)) })
+	report("quoI64 0", func() int { return int(quoI64(0)) })
+	report("quoI64 -9223372036854775806", func() int { return int(quoI64(-9223372036854775806)) })
+	report("quoI64 -9223372036854775807", func() int { return int(quoI64(-9223372036854775807)) })
+}
+-- m/want.txt --
+I8 0 125 89 -4 125
+I8 1 -128 116 0 -128
+I8 -1 122 62 -8 122
+I8 -128 -3 -39 -4 -3
+I8 127 -6 -66 -8 -6
+I8 126 -9 -93 -12 -9
+I8 64 61 25 -4 61
+U8 0 253 217 252 253
+U8 1 0 244 0 0
+U8 255 250 190 248 250
+U8 254 247 163 244 247
+U8 128 125 89 252 125
+I16 0 32765 32729 -4 32765
+I16 1 -32768 32756 0 -32768
+I16 -1 32762 32702 -8 32762
+I16 -32768 -3 -39 -4 -3
+I16 32767 -6 -66 -8 -6
+I16 32766 -9 -93 -12 -9
+I16 16384 16381 16345 -4 16381
+U16 0 65533 65497 65532 65533
+U16 1 0 65524 0 0
+U16 65535 65530 65470 65528 65530
+U16 65534 65527 65443 65524 65527
+U16 32768 32765 32729 65532 32765
+I32 0 2147483645 2147483609 -4 2147483645
+I32 1 -2147483648 2147483636 0 -2147483648
+I32 -1 2147483642 2147483582 -8 2147483642
+I32 -2147483648 -3 -39 -4 -3
+I32 2147483647 -6 -66 -8 -6
+I32 2147483646 -9 -93 -12 -9
+I32 1073741824 1073741821 1073741785 -4 1073741821
+U32 0 4294967293 4294967257 4294967292 4294967293
+U32 1 0 4294967284 0 0
+U32 4294967295 4294967290 4294967230 4294967288 4294967290
+U32 4294967294 4294967287 4294967203 4294967284 4294967287
+U32 2147483648 2147483645 2147483609 4294967292 2147483645
+I64 0 9223372036854775805 9223372036854775769 -4 9223372036854775805
+I64 1 -9223372036854775808 9223372036854775796 0 -9223372036854775808
+I64 -1 9223372036854775802 9223372036854775742 -8 9223372036854775802
+I64 -9223372036854775808 -3 -39 -4 -3
+I64 9223372036854775807 -6 -66 -8 -6
+I64 9223372036854775806 -9 -93 -12 -9
+I64 4611686018427387904 4611686018427387901 4611686018427387865 -4 4611686018427387901
+U64 0 18446744073709551613 18446744073709551577 18446744073709551612 18446744073709551613
+U64 1 0 18446744073709551604 0 0
+U64 18446744073709551615 18446744073709551610 18446744073709551550 18446744073709551608 18446744073709551610
+U64 18446744073709551614 18446744073709551607 18446744073709551523 18446744073709551604 18446744073709551607
+U64 9223372036854775808 9223372036854775805 9223372036854775769 18446744073709551612 9223372036854775805
+indexU8 0 panic: runtime error: index out of range [238] with length 16
+indexU8 8 60
+indexU8 11 150
+indexU8 6 0
+indexI8 -127 0
+indexI8 0 panic: runtime error: index out of range [125] with length 16
+indexI8 1 panic: runtime error: index out of range [-128]
+quoU8 0 0
+quoU8 7 66
+quoU8 6 panic: runtime error: integer divide by zero
+quoI64 0 0
+quoI64 -9223372036854775806 33
+quoI64 -9223372036854775807 panic: runtime error: integer divide by zero

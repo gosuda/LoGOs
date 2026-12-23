@@ -2500,6 +2500,21 @@ func (ce *chainSyntax) op(op syntax.Operator, x, y syntax.Expr) *syntax.Operatio
 	return at(&syntax.Operation{Op: op, X: x, Y: y}, ce.cg.pos)
 }
 
+func (ce *chainSyntax) boolExpr(b bool) syntax.Expr {
+	if b {
+		return ce.op(syntax.Eql, ce.number(0), ce.number(0))
+	}
+	return ce.op(syntax.Eql, ce.number(0), ce.number(1))
+}
+
+func (ce *chainSyntax) trueExpr() syntax.Expr {
+	return ce.boolExpr(true)
+}
+
+func (ce *chainSyntax) falseExpr() syntax.Expr {
+	return ce.boolExpr(false)
+}
+
 func (ce *chainSyntax) call(fn syntax.Expr, args ...syntax.Expr) *syntax.CallExpr {
 	return callOf(ce.cg.pos, fn, args)
 }
@@ -3052,11 +3067,11 @@ func (cg *chainGen) groupSyntax(head *syntax.CallExpr, ops []chainOp, lower chai
 
 func (g groupChainSyntax) sequence() syntax.Expr {
 	pos := g.cg.pos
-	verb := "GroupSeq"
+	verb := "GroupSeqStage"
 	var src syntax.Expr = g.name("_source")
 	switch g.stage.source {
 	case parChan:
-		verb = "GroupChan"
+		verb = "GroupChanStage"
 	case parSlice:
 		src = g.sliceSequence()
 	case parSeq:
@@ -3112,6 +3127,7 @@ func (g groupChainSyntax) worker() *syntax.FuncLit {
 	results := []*syntax.Field{
 		g.field(nil, g.typ(g.stage.resT)),
 		g.field(nil, g.typ(types2.Typ[types2.Bool])),
+		g.field(nil, g.typ(types2.Typ[types2.Bool])),
 		g.field(nil, g.errorType()),
 	}
 	var body []syntax.Stmt
@@ -3139,12 +3155,20 @@ func (g groupChainSyntax) worker() *syntax.FuncLit {
 		}
 		cur = next
 	}
-	err := g.builtin("nil")
-	if logosMayBeCloser(g.stage.resT) && !g.stage.ownedOut {
-		err = g.rt("ErrNotOwned")
-	}
-	body = append(body, returnOf(pos, []syntax.Expr{g.name(cur), g.builtin("true"), err}))
+	body = append(body, g.workerResult(g.name(cur), true, g.stage.ownedOut, g.builtin("nil")))
 	return g.literal(params, results, body)
+}
+
+func (g groupChainSyntax) workerResult(value syntax.Expr, keep, owned bool, err syntax.Expr) *syntax.ReturnStmt {
+	keepExpr := g.falseExpr()
+	if keep {
+		keepExpr = g.trueExpr()
+	}
+	ownedExpr := g.falseExpr()
+	if owned {
+		ownedExpr = g.trueExpr()
+	}
+	return returnOf(g.cg.pos, []syntax.Expr{value, keepExpr, ownedExpr, err})
 }
 
 func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, []syntax.Stmt) {
@@ -3162,14 +3186,14 @@ func (g groupChainSyntax) workerCall(fn, next, cur string, i int) (syntax.Expr, 
 	} else {
 		err := next + "_err"
 		bind := defineOf(pos, []syntax.Expr{g.name(next), g.name(err)}, []syntax.Expr{call})
-		fail := returnOf(pos, []syntax.Expr{g.zero(g.stage.resT), g.builtin("false"), g.name(err)})
+		fail := g.workerResult(g.zero(g.stage.resT), false, false, g.name(err))
 		stmts = []syntax.Stmt{bind, g.cond(g.op(syntax.Neq, g.name(err), g.builtin("nil")), fail)}
 	}
 	if examined {
 		open := next + "_open"
 		guard := g.cond(g.name(open), g.workerClose(cur, in))
-		stmts = append([]syntax.Stmt{g.define(open, g.builtin("true")), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
-		stmts = append(stmts, g.assign(g.name(open), g.builtin("false")))
+		stmts = append([]syntax.Stmt{g.define(open, g.trueExpr()), deferOf(pos, g.call(deferClosure(pos, []syntax.Stmt{guard})))}, stmts...)
+		stmts = append(stmts, g.assign(g.name(open), g.falseExpr()))
 	}
 	return g.name(next), stmts
 }
@@ -3181,25 +3205,13 @@ func (g groupChainSyntax) workerClose(cur string, in types2.Type) syntax.Stmt {
 }
 
 func (g groupChainSyntax) workerDrop(i int, cur string) []syntax.Stmt {
-	pos := g.cg.pos
 	st := g.stage
-	in := st.inType(i)
-	laterMap := parMapAfter(st.seg, i)
-	closes := st.owned[i] && logosMayBeCloser(in)
-	noErr := g.builtin("nil")
-	reject := func(value, err syntax.Expr) *syntax.ReturnStmt {
-		return returnOf(pos, []syntax.Expr{value, g.builtin("false"), err})
+	if !parMapAfter(st.seg, i) {
+		return []syntax.Stmt{g.workerResult(g.name(cur), false, st.owned[i], g.builtin("nil"))}
 	}
-	switch {
-	case closes && !laterMap:
-		return []syntax.Stmt{reject(g.name(cur), noErr)}
-	case closes:
-		return []syntax.Stmt{g.workerClose(cur, in), reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
-	case logosMayBeCloser(st.resT):
-		return []syntax.Stmt{reject(g.zero(st.resT), g.rt("ErrNotOwned"))}
-	case laterMap:
-		return []syntax.Stmt{reject(g.zero(st.resT), noErr)}
-	default:
-		return []syntax.Stmt{reject(g.name(cur), noErr)}
+	drop := g.workerResult(g.zero(st.resT), false, false, g.builtin("nil"))
+	if st.owned[i] {
+		return []syntax.Stmt{g.workerClose(cur, st.inType(i)), drop}
 	}
+	return []syntax.Stmt{drop}
 }

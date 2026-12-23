@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -48,18 +49,29 @@ func TestFindingPipeRoundTrip(t *testing.T) {
 			tc.roundTrip(t, writer)
 		})
 	}
+	t.Run("too large", func(t *testing.T) {
+		checkTooLarge(t, writer, file)
+	})
 }
 
 func (tc pipeCase) roundTrip(t *testing.T, writer string) {
+	messages := make([]string, tc.count)
+	for i := range messages {
+		messages[i] = fmt.Sprintf("%s-%d", tc.name, i)
+	}
+	r, writers := tc.start(t, writer, messages)
+	tc.checkPipe(t, r, writers)
+}
+
+func (tc pipeCase) start(t *testing.T, writer string, messages []string) (*os.File, []*exec.Cmd) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	t.Cleanup(func() { r.Close() })
 	defer w.Close()
 	var writers []*exec.Cmd
-	for i := range tc.count {
-		message := fmt.Sprintf("%s-%d", tc.name, i)
+	for _, message := range messages {
 		request, err := json.Marshal(struct {
 			Message string
 			Files   []string
@@ -76,20 +88,60 @@ func (tc pipeCase) roundTrip(t *testing.T, writer string) {
 		}
 		writers = append(writers, cmd)
 	}
-	w.Close()
-	tc.checkPipe(t, r, writers)
+	return r, writers
 }
 
-func (tc pipeCase) checkPipe(t *testing.T, r *os.File, writers []*exec.Cmd) {
+func relayWriters(t *testing.T, r *os.File, writers []*exec.Cmd) (wire, records string, n int) {
 	var raw, out strings.Builder
-	n := relay(io.TeeReader(r, &raw), &out, true)
+	n = relay(io.TeeReader(r, &raw), &out, true)
 	for _, cmd := range writers {
 		if err := cmd.Wait(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	wire, wireOK := strings.CutSuffix(raw.String(), "\n")
-	records, recordsOK := strings.CutSuffix(out.String(), "\n")
+	return raw.String(), out.String(), n
+}
+
+func checkTooLarge(t *testing.T, writer, file string) {
+	long := strings.Repeat("界", 1400)
+	messages := []string{long, long, long, long}
+	r, writers := pipeCase{files: []string{file}}.start(t, writer, messages)
+	wire, records, n := relayWriters(t, r, writers)
+	if n != len(messages) || strings.Count(wire, "\n") != len(messages) || strings.Count(records, "\n") != len(messages) {
+		t.Fatalf("got %d findings, want %d complete lines", n, len(messages))
+	}
+	for line := range strings.Lines(wire) {
+		if f, ok := decodeFinding(line); !ok || !f.Incomplete {
+			t.Fatalf("reader rejected or completed the fallback (%d bytes)", len(line))
+		}
+	}
+	want := diagnostic{
+		SchemaVersion:     "1.0",
+		Severity:          "deny",
+		RuleID:            "conc::finding_too_large",
+		File:              "<unavailable>",
+		Message:           "finding too large; source positions unavailable",
+		Note:              "\t<unavailable>:0: source unavailable\n\tfix: inspect the monitored program manually\n",
+		AutofixCandidates: []struct{}{},
+	}
+	for line := range strings.Lines(records) {
+		var d diagnostic
+		if err := json.Unmarshal([]byte(line), &d); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(d, want) {
+			t.Fatalf("unrepresentable finding not surfaced: %s", line)
+		}
+	}
+	if fixes := collectStalledFixes(wire, nil); len(fixes) != 0 {
+		t.Error("unrepresentable finding offered an edit")
+	}
+}
+
+func (tc pipeCase) checkPipe(t *testing.T, r *os.File, writers []*exec.Cmd) {
+	raw, out, n := relayWriters(t, r, writers)
+	wire, wireOK := strings.CutSuffix(raw, "\n")
+	records, recordsOK := strings.CutSuffix(out, "\n")
 	if n != tc.count || !wireOK || !recordsOK || strings.Count(records, "\n")+1 != tc.count {
 		t.Fatalf("got %d findings, want %d complete lines", n, tc.count)
 	}

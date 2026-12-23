@@ -22,6 +22,7 @@ type hoverFormatCase struct {
 	formats []string
 	kind    string
 	backend bool
+	site    int
 }
 
 func TestProxyHoverFormats(t *testing.T) {
@@ -43,18 +44,24 @@ func TestProxyHoverFormats(t *testing.T) {
 	fixed := len("é```")
 	sites[0].FixedBytes = &fixed
 	report := toJSON(t, hints.Report{Version: "1.0", Package: "example.com/p", Files: []hints.File{{File: "p.lgo", Sites: sites}}})
-	for _, tc := range []hoverFormatCase{
-		{"plaintext", []string{"plaintext"}, "plaintext", true},
-		{"plaintextNull", []string{"plaintext"}, "plaintext", false},
-		{"markdown", []string{"markdown", "plaintext"}, "markdown", true},
-		{"markdownNull", []string{"markdown"}, "markdown", false},
-		{"unspecified", nil, "markdown", false},
-		{"stale", []string{"plaintext"}, "plaintext", true},
-	} {
+	cases := []hoverFormatCase{
+		{"plaintext", []string{"plaintext"}, "plaintext", true, 0},
+		{"plaintextNull", []string{"plaintext"}, "plaintext", false, 0},
+		{"markdown", []string{"markdown", "plaintext"}, "markdown", true, 0},
+		{"markdownNull", []string{"markdown"}, "markdown", false, 0},
+		{"unspecified", nil, "markdown", false, 0},
+		{"stale", []string{"plaintext"}, "plaintext", true, 0},
+	}
+	for i := 1; i < len(sites); i++ {
+		for _, kind := range []string{"plaintext", "markdown"} {
+			cases = append(cases, hoverFormatCase{kind + "_" + sites[i].Kind, []string{kind}, kind, true, i})
+		}
+	}
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var backend any
 			if tc.backend {
-				backend = map[string]any{"contents": hints.MarkupContent{Kind: tc.kind, Value: hoverBackendText}, "range": sites[0].Range}
+				backend = map[string]any{"contents": hints.MarkupContent{Kind: tc.kind, Value: hoverBackendText}, "range": sites[tc.site].Range}
 			}
 			f, started, release := tc.fixture(t, src, report, backend)
 			f.open("p/p.lgo", 1)
@@ -76,13 +83,14 @@ func TestProxyHoverFormats(t *testing.T) {
 				sameJSON(t, "stale hover", f.client.await(hints.MethodHover, id).Result, backend)
 				return
 			}
-			for _, site := range sites {
+			checked := sites
+			if tc.backend {
+				checked = sites[tc.site : tc.site+1]
+			}
+			for _, site := range checked {
 				params := positionParams(uri, Position(site.Range.Start))
 				raw := f.client.call(hints.MethodHover, params)
 				tc.check(t, raw, site)
-				if tc.backend {
-					break
-				}
 			}
 			if tc.name == "plaintext" {
 				f.open("q/q.go", 1)

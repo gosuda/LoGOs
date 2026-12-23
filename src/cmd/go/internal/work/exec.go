@@ -286,7 +286,7 @@ func trimpathInvariant(p *load.Package) bool {
 
 func linkOnlyVCS(p *load.Package) bool {
 	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
-		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		(ldBuildmode == "exe" || ldBuildmode == "pie") &&
 		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
 }
 
@@ -1387,6 +1387,7 @@ type vetConfig struct {
 	GoFiles      []string // absolute paths to package source files
 	NonGoFiles   []string // absolute paths to package non-Go files
 	IgnoredFiles []string // absolute paths to ignored source files
+	overlayFiles []string
 
 	Module      *analysis.Module  // module information, if any
 	ImportMap   map[string]string // map import path in source code to package path
@@ -1442,18 +1443,21 @@ func buildVetConfig(a *Action, srcfiles []string, vetDeps []*Action) {
 	// so that vet's error messages will use absolute paths,
 	// so that we can reformat them relative to the directory
 	// in which the go command is invoked.
+	goAbs := mkAbsFiles(a.Package.Dir, gofiles)
+	nonGoAbs := mkAbsFiles(a.Package.Dir, nongofiles)
 	vcfg := &vetConfig{
 		ID:           a.Package.ImportPath,
 		Compiler:     cfg.BuildToolchainName,
 		Dir:          a.Package.Dir,
-		GoFiles:      actualFiles(mkAbsFiles(a.Package.Dir, gofiles)),
-		NonGoFiles:   actualFiles(mkAbsFiles(a.Package.Dir, nongofiles)),
-		IgnoredFiles: actualFiles(mkAbsFiles(a.Package.Dir, ignored)),
+		GoFiles:      actualFiles(goAbs),
+		NonGoFiles:   actualFiles(nonGoAbs),
+		IgnoredFiles: mkAbsFiles(a.Package.Dir, ignored),
 		ImportPath:   a.Package.ImportPath,
 		ImportMap:    make(map[string]string),
 		PackageFile:  make(map[string]string),
 		Standard:     make(map[string]bool),
 	}
+	logosVetOverlayFiles(vcfg, goAbs, nonGoAbs)
 	vcfg.GoVersion = "go" + gover.Local()
 	if a.Package.Module != nil {
 		v := a.Package.Module.GoVersion
@@ -1606,6 +1610,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	fmt.Fprintf(h, "vetflags %q\n", vetFlags)
 
 	fmt.Fprintf(h, "pkg %q\n", a.Deps[0].actionID)
+	logosVetHashOverlay(h, vcfg.overlayFiles)
+	ignoredUnreadable := logosSnapshotVetIgnored(h, a, vcfg)
+	if len(vcfg.IgnoredFiles) != 0 {
+		defer func() { a.inputSnapshot = nil }()
+	}
 	for _, a1 := range a.Deps {
 		if a1.Mode == "vet" && a1.built != "" {
 			fmt.Fprintf(h, "vetout %q %s\n", a1.Package.ImportPath, b.fileHash(a1.built))
@@ -1617,9 +1626,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
 		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
 	)
+	cacheDiagnostics := a.inputSnapshot != nil && !ignoredUnreadable && !cfg.BuildN && !a.needFix && !vcfg.VetxOnly &&
+		VetTool == base.Tool("vet") && len(cfg.BuildToolexec) == 0
 
 	// Check the cache; -a forces a rebuild.
-	if !cfg.BuildA {
+	if !cfg.BuildA && !ignoredUnreadable {
 		c := cache.Default()
 
 		// There may be multiple artifacts in the cache.
@@ -1631,6 +1642,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// Obtain location of cached .vetx file.
 		vetxFile, _, err := cache.GetFile(c, id)
 		if err != nil {
+			if cacheDiagnostics {
+				if out, ok := logosVetCachedDiagnostics(c, cache.Subkey(id, "diagnostics")); ok {
+					return sh.reportCmd(a.Package.ImportPath, a.Package.Dir, out, errors.New("vet diagnostics"))
+				}
+			}
 			goto cachemiss
 		}
 
@@ -1658,6 +1674,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		return nil
 	}
 cachemiss:
+	if a.inputSnapshot != nil {
+		if err := a.inputSnapshot.captureFileInfo(); err != nil {
+			return err
+		}
+	}
 
 	js, err := json.MarshalIndent(vcfg, "", "\t")
 	if err != nil {
@@ -1680,12 +1701,15 @@ cachemiss:
 		panic("VetTool unset")
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg"); err != nil {
-		return err
-	}
-
-	if file := changedInput(a.Deps[0]); file != "" {
+	out, runErr := sh.runOut(p.Dir, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg")
+	if file := logosVetChangedInput(a); file != "" {
 		return fmt.Errorf("input changed during build: %s", file)
+	}
+	if err := sh.reportCmd(p.ImportPath, p.Dir, out, runErr); err != nil {
+		if cacheDiagnostics {
+			logosVetPutDiagnostics(id, out, vcfg.VetxOutput)
+		}
+		return err
 	}
 
 	facts, err := os.Open(vcfg.VetxOutput)
@@ -1714,7 +1738,7 @@ cachemiss:
 		return err
 	}
 
-	if facts == nil || (a.needFix && archive == nil) {
+	if ignoredUnreadable || facts == nil || (a.needFix && archive == nil) {
 		return nil
 	}
 	if _, err := stdout.Seek(0, io.SeekStart); err != nil {
