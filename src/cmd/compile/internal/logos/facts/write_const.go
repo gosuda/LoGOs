@@ -202,11 +202,14 @@ func directReceiverFieldPath(info *types2.Info, e syntax.Expr, recv *types2.Var)
 		return nil, false
 	}
 	rooted := false
+	var prefix []int
 	switch base := syntax.Unparen(sel.X).(type) {
 	case *syntax.Name:
 		rooted = info.Uses[base] == recv
 	case *syntax.SelectorExpr:
-		if _, ok := directReceiverFieldPath(info, base, recv); !ok {
+		var ok bool
+		prefix, ok = directReceiverFieldPath(info, base, recv)
+		if !ok {
 			return nil, false
 		}
 		if t := info.TypeOf(base); t == nil || isPointerType(t) {
@@ -224,7 +227,8 @@ func directReceiverFieldPath(info *types2.Info, e syntax.Expr, recv *types2.Var)
 	if selection == nil || !inlineReceiverSelection(info, sel, rooted) {
 		return nil, false
 	}
-	return slices.Clone(selection.Index()), true
+	path := slices.Clone(prefix)
+	return append(path, selection.Index()...), true
 }
 
 func receiverWriteFields(paths [][]int) string {
