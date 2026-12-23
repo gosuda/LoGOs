@@ -75,8 +75,8 @@ func (bg *bridgeGen) ensureCodec(t *bindType) int {
 	bg.codecIDs[t.Key] = id
 	goType := bg.schema.goTypeString(t)
 	encBody, decBody := bg.codecBodies(t, goType)
-	fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\n%s\n}\n", id, goType, encBody)
-	fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\n%s\n}\n", id, goType, decBody)
+	fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\nif !w.enter() {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer w.leave()\n%s\n}\n", id, goType, encBody)
+	fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\nif !r.enter() {\n\tvar z %s\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer r.leave()\n%s\n}\n", id, goType, goType, decBody)
 	return id
 }
 
@@ -169,11 +169,11 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 
 	case kindHandle:
 		if t.Nullable {
-			enc := fmt.Sprintf("if v == nil {\n\tw.u64(0)\n\treturn 0, \"\"\n}\nw.u64(logosRegisterHandle(%d, v))\nreturn 0, \"\"", t.Handle.TypeID)
+			enc := fmt.Sprintf("if v == nil {\n\tw.u64(0)\n\treturn 0, \"\"\n}\nid := logosRegisterHandle(%d, v)\nw.trackHandle(id, %d)\nw.u64(id)\nreturn 0, \"\"", t.Handle.TypeID, t.Handle.TypeID)
 			dec := fmt.Sprintf("id, ok := r.u64()\nif !ok {\n\treturn nil, logosStatusWire, \"truncated handle id\"\n}\nif id == 0 {\n\treturn nil, 0, \"\"\n}\nraw, ok := logosLookupHandle(id, %d)\nif !ok {\n\treturn nil, logosStatusHandle, %q\n}\nhv, ok := raw.(%s)\nif !ok || hv == nil {\n\treturn nil, logosStatusHandle, %q\n}\nreturn hv, 0, \"\"", t.Handle.TypeID, "invalid or closed "+t.Handle.Name+" handle", goType, "invalid or closed "+t.Handle.Name+" handle")
 			return enc, dec
 		}
-		enc := fmt.Sprintf("if v == nil {\n\treturn logosStatusError, %q\n}\nw.u64(logosRegisterHandle(%d, v))\nreturn 0, \"\"", "unexpected nil "+t.Handle.Name+" handle", t.Handle.TypeID)
+		enc := fmt.Sprintf("if v == nil {\n\treturn logosStatusError, %q\n}\nid := logosRegisterHandle(%d, v)\nw.trackHandle(id, %d)\nw.u64(id)\nreturn 0, \"\"", "unexpected nil "+t.Handle.Name+" handle", t.Handle.TypeID, t.Handle.TypeID)
 		dec := fmt.Sprintf("id, ok := r.u64()\nif !ok {\n\treturn nil, logosStatusWire, \"truncated handle id\"\n}\nraw, ok := logosLookupHandle(id, %d)\nif !ok {\n\treturn nil, logosStatusHandle, %q\n}\nhv, ok := raw.(%s)\nif !ok || hv == nil {\n\treturn nil, logosStatusHandle, %q\n}\nreturn hv, 0, \"\"", t.Handle.TypeID, "invalid or closed "+t.Handle.Name+" handle", goType, "invalid or closed "+t.Handle.Name+" handle")
 		return enc, dec
 
@@ -207,6 +207,18 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 }
 
 func minWireSize(t *bindType) int {
+	return minWireSizeVisited(t, map[string]bool{})
+}
+
+func minWireSizeVisited(t *bindType, seen map[string]bool) int {
+	if t == nil {
+		return 0
+	}
+	if seen[t.Key] {
+		return 0
+	}
+	seen[t.Key] = true
+	defer delete(seen, t.Key)
 	switch t.Kind {
 	case kindBool, kindInt8, kindUint8, kindOption:
 		return 1
@@ -217,13 +229,13 @@ func minWireSize(t *bindType) int {
 	case kindInt64, kindUint64, kindInt, kindUint, kindFloat64, kindHandle:
 		return 8
 	case kindNonNilPtr:
-		return minWireSize(t.Elem)
+		return minWireSizeVisited(t.Elem, seen)
 	case kindArray:
-		return t.ArrayLen * minWireSize(t.Elem)
+		return t.ArrayLen * minWireSizeVisited(t.Elem, seen)
 	case kindStruct:
 		sum := 0
 		for _, f := range t.Struct.Fields {
-			sum += minWireSize(f.Type)
+			sum += minWireSizeVisited(f.Type, seen)
 		}
 		return sum
 	}
@@ -272,13 +284,13 @@ func (bg *bridgeGen) emitOp(op *bindFunc) {
 		if op.WithContext {
 			ctxVar = "ctx"
 		}
-		fmt.Fprintf(&bg.cases, "\t\tstreamID := logosStartStream(token, func(%s context.Context, emit func(int32, []byte) bool) {\n", ctxVar)
+		fmt.Fprintf(&bg.cases, "\t\tstreamID := logosStartStream(token, func(%s context.Context, emit func(int32, []byte) (bool, bool)) {\n", ctxVar)
 		fmt.Fprintf(&bg.cases, "\t\t\tseq := %s\n", callExpr)
 		bg.cases.WriteString("\t\t\tif seq == nil {\n\t\t\t\treturn\n\t\t\t}\n")
 		if op.Stream.WithError {
-			fmt.Fprintf(&bg.cases, "\t\t\tfor item, iterErr := range seq {\n\t\t\t\tif iterErr != nil {\n\t\t\t\t\temit(logosStatusError, []byte(iterErr.Error()))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t\tif !emit(logosStatusOK, payload) {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n", eid)
+			fmt.Fprintf(&bg.cases, "\t\t\tfor item, iterErr := range seq {\n\t\t\t\tif iterErr != nil {\n\t\t\t\t\temit(logosStatusError, []byte(iterErr.Error()))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered, proceed := emit(logosStatusOK, payload)\n\t\t\t\tif !proceed {\n\t\t\t\t\tif !delivered {\n\t\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\t}\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t}\n", eid)
 		} else {
-			fmt.Fprintf(&bg.cases, "\t\t\tfor item := range seq {\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t\tif !emit(logosStatusOK, payload) {\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t}\n", eid)
+			fmt.Fprintf(&bg.cases, "\t\t\tfor item := range seq {\n\t\t\t\tsw := logosGetWriter()\n\t\t\t\tst, msg := logosEnc%d(sw, item)\n\t\t\t\tif st != 0 {\n\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\temit(st, []byte(msg))\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tpayload := bytes.Clone(sw.b)\n\t\t\t\tdelivered, proceed := emit(logosStatusOK, payload)\n\t\t\t\tif !proceed {\n\t\t\t\t\tif !delivered {\n\t\t\t\t\t\tsw.rollbackHandles()\n\t\t\t\t\t}\n\t\t\t\t\tlogosPutWriter(sw)\n\t\t\t\t\treturn\n\t\t\t\t}\n\t\t\t\tlogosPutWriter(sw)\n\t\t\t}\n", eid)
 		}
 		bg.cases.WriteString("\t\t})\n\t\tw.u64(streamID)\n\t\treturn logosStatusOK, \"\"\n")
 		return
@@ -433,12 +445,43 @@ const (
 	logosStatusHandle int32 = 3
 	logosStatusWire   int32 = 4
 
-	logosMaxWireLen = 1<<31 - 1
-	logosStreamTag  = -1
+	logosMaxWireLen  = 1<<31 - 1
+	logosMaxWireDepth = 512
+	logosStreamTag   = -1
 )
 
+type logosRegisteredHandle struct {
+	id       uint64
+	typeID   int
+}
+
 type logosWireWriter struct {
-	b []byte
+	b       []byte
+	depth   int
+	handles []logosRegisteredHandle
+}
+
+func (w *logosWireWriter) trackHandle(id uint64, typeID int) {
+	w.handles = append(w.handles, logosRegisteredHandle{id: id, typeID: typeID})
+}
+
+func (w *logosWireWriter) rollbackHandles() {
+	for i := len(w.handles) - 1; i >= 0; i-- {
+		logosDeleteHandle(w.handles[i].id, w.handles[i].typeID)
+	}
+	w.handles = w.handles[:0]
+}
+
+func (w *logosWireWriter) enter() bool {
+	if w.depth >= logosMaxWireDepth {
+		return false
+	}
+	w.depth++
+	return true
+}
+
+func (w *logosWireWriter) leave() {
+	w.depth--
 }
 
 var logosWriterPool = sync.Pool{
@@ -450,6 +493,8 @@ var logosWriterPool = sync.Pool{
 func logosGetWriter() *logosWireWriter {
 	w := logosWriterPool.Get().(*logosWireWriter)
 	w.b = w.b[:0]
+	w.depth = 0
+	w.handles = w.handles[:0]
 	return w
 }
 
@@ -485,7 +530,20 @@ func (w *logosWireWriter) count(n int) bool {
 }
 
 type logosWireReader struct {
-	b []byte
+	b     []byte
+	depth int
+}
+
+func (r *logosWireReader) enter() bool {
+	if r.depth >= logosMaxWireDepth {
+		return false
+	}
+	r.depth++
+	return true
+}
+
+func (r *logosWireReader) leave() {
+	r.depth--
 }
 
 func (r *logosWireReader) take(n int) ([]byte, bool) {
@@ -692,6 +750,7 @@ type logosNativeStream struct {
 	stop    chan struct{}
 	reply   chan logosStreamItem
 	once    sync.Once
+	pullMu  sync.Mutex
 }
 
 func (s *logosNativeStream) awaitDemand() bool {
@@ -703,12 +762,15 @@ func (s *logosNativeStream) awaitDemand() bool {
 	}
 }
 
-func (s *logosNativeStream) push(st int32, payload []byte) bool {
+func (s *logosNativeStream) push(st int32, payload []byte) (delivered, proceed bool) {
 	select {
 	case s.reply <- logosStreamItem{status: st, payload: payload}:
-		return st == logosStatusOK
+		if st != logosStatusOK {
+			return true, false
+		}
+		return true, s.awaitDemand()
 	case <-s.stop:
-		return false
+		return false, false
 	}
 }
 
@@ -720,6 +782,8 @@ func (s *logosNativeStream) closeStream() {
 }
 
 func (s *logosNativeStream) pullNext() (logosStreamItem, bool) {
+	s.pullMu.Lock()
+	defer s.pullMu.Unlock()
 	select {
 	case s.request <- struct{}{}:
 	case item, ok := <-s.reply:
@@ -735,7 +799,7 @@ func (s *logosNativeStream) pullNext() (logosStreamItem, bool) {
 	}
 }
 
-func logosStartStream(token uint64, run func(context.Context, func(int32, []byte) bool)) uint64 {
+func logosStartStream(token uint64, run func(context.Context, func(int32, []byte) (bool, bool))) uint64 {
 	var baseCtx context.Context
 	var detach func()
 	if token != 0 {
@@ -762,8 +826,8 @@ func logosStartStream(token uint64, run func(context.Context, func(int32, []byte
 				st.push(logosStatusPanic, []byte(fmt.Sprint("panic: ", rec)))
 			}
 		}()
-		run(ctx, func(code int32, data []byte) bool {
-			return st.push(code, data) && st.awaitDemand()
+		run(ctx, func(code int32, data []byte) (bool, bool) {
+			return st.push(code, data)
 		})
 	}()
 	return id
@@ -975,6 +1039,7 @@ func __CPREFIX___call(op C.int32_t, token C.uint64_t, inPtr *C.uint8_t, inLen C.
 	defer logosPutWriter(w)
 	defer func() {
 		if rec := recover(); rec != nil {
+			w.rollbackHandles()
 			logosWriteBuffer([]byte(fmt.Sprint("panic: ", rec)), scratchPtr, scratchCap, outPtr, outLen)
 			status = C.int32_t(logosStatusPanic)
 		}
@@ -982,10 +1047,12 @@ func __CPREFIX___call(op C.int32_t, token C.uint64_t, inPtr *C.uint8_t, inLen C.
 	r := &logosWireReader{b: in[:len(in):len(in)]}
 	st, errMsg := logosNativeDispatch(int32(op), uint64(token), r, w)
 	if st != logosStatusOK {
+		w.rollbackHandles()
 		logosWriteBuffer([]byte(errMsg), scratchPtr, scratchCap, outPtr, outLen)
 		return C.int32_t(st)
 	}
 	if !logosWriteBuffer(w.b, scratchPtr, scratchCap, outPtr, outLen) {
+		w.rollbackHandles()
 		logosWriteBuffer([]byte("result exceeds boundary buffer limit"), scratchPtr, scratchCap, outPtr, outLen)
 		return C.int32_t(logosStatusWire)
 	}

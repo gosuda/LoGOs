@@ -83,6 +83,11 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 	if err != nil {
 		return err
 	}
+	if target == "cpp" {
+		if err := validateCppSchema(schema); err != nil {
+			return err
+		}
+	}
 	bridgeSrc, err := generateNativeBridge(schema)
 	if err != nil {
 		return err
@@ -110,7 +115,14 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 	if format != "source" {
 		var extraFiles map[string][]byte
 		var extraArgs []string
-		if target == "nodejs" {
+		switch target {
+		case "cpp":
+			cArt := generateCBindings(schema)
+			extraFiles = map[string][]byte{
+				cArt.HeaderName: cArt.Header,
+				cArt.SourceName: cArt.Source,
+			}
+		case "nodejs":
 			extraFiles = map[string][]byte{"napi_shim.c": nodeArt.NapiShimC}
 			extraArgs = []string{"nodejs-addon"}
 			if goos == "darwin" {
@@ -302,12 +314,18 @@ func checkWithImporter(pkgs []*listedPackage, goos, goarch string) (*listedPacka
 }
 
 func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
-	art := generateCppBindings(schema)
+	if err := validateCppSchema(schema); err != nil {
+		return err
+	}
+	art := generateCppBindingsForTarget(schema, built.goos)
 	err := errors.Join(
 		writeFile(filepath.Join(output, "include", art.HeaderName), art.Header),
 		writeFile(filepath.Join(output, "include", art.CHeaderName), art.CHeader),
 		writeFile(filepath.Join(output, "pkgconfig", art.PkgCfgName), art.PkgConfig),
 	)
+	if format == "source" {
+		err = errors.Join(err, writeFile(filepath.Join(output, "src", art.CSourceName), art.CSource))
+	}
 	if err != nil {
 		return err
 	}
@@ -394,7 +412,7 @@ func checkGeneratedWritable(name string, data []byte) error {
 		}
 		return err
 	}
-	if bytes.Equal(existing, data) || isGeneratedText(existing) || bytes.Contains(existing, []byte("\"_logosBindGenerated\"")) {
+	if bytes.Equal(existing, data) || isGeneratedText(existing) || (filepath.Base(name) == "package.json" && bytes.Contains(existing, []byte("\"_logosBindGenerated\""))) {
 		return nil
 	}
 	return fmt.Errorf("%s already exists and is not owned by logos bind", name)
@@ -473,6 +491,10 @@ func pythonWheelPlatformForLibrary(built *nativeBuildOutput) (string, error) {
 		return "", fmt.Errorf("cannot determine the macOS deployment target of %s: %v; pass -python-platform", built.libPath, err)
 	}
 	major, minor := macOSVersionParts(version)
+	if major >= 11 && minor != 0 {
+		major++
+		minor = 0
+	}
 	arch := built.goarch
 	if arch == "amd64" {
 		arch = "x86_64"
