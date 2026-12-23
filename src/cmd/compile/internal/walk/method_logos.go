@@ -7,7 +7,9 @@ package walk
 import (
 	"go/constant"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
+	"cmd/compile/internal/types"
 )
 
 // staticMethodName looks up arg in the pre-walk staticMethodNames map.
@@ -104,7 +106,87 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 	if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
 		return "", false
 	}
+	if !standardReflectType(dot.X, tuple, 0) {
+		return "", false
+	}
 	return staticMethodNamePreWalk(call.Args[0], p)
+}
+
+// standardReflectType reports whether x is known to hold reflect's own Type
+// implementation. A custom implementation can override MethodByName even when
+// its static type is the reflect.Type interface, so interface receivers and
+// parameters remain unproven unless their reaching value is one of reflect's
+// constructors or the concrete Value.Type method.
+func standardReflectType(x, at ir.Node, depth int) bool {
+	if x == nil || depth > 4 {
+		return false
+	}
+	for x.Op() == ir.OCONVNOP {
+		x = x.(*ir.ConvExpr).X
+	}
+	switch e := x.(type) {
+	case *ir.CallExpr:
+		if fn := ir.StaticCalleeName(e.Fun); fn != nil {
+			switch types.ReflectSymName(fn.Sym()) {
+			case "TypeOf", "TypeFor", "PtrTo", "SliceOf", "ArrayOf", "MapOf", "ChanOf", "FuncOf", "StructOf":
+				return true
+			}
+		}
+		dot, ok := e.Fun.(*ir.SelectorExpr)
+		if !ok {
+			return false
+		}
+		recv := dot.X.Type()
+		if recv.IsPtr() {
+			recv = recv.Elem()
+		}
+		if dot.Sel.Name == "Type" {
+			return isReflectType(recv, "Value")
+		}
+		switch dot.Sel.Name {
+		case "Elem", "Key", "In", "Out":
+			return isReflectType(dot.X.Type(), "Type") && standardReflectType(dot.X, at, depth+1)
+		}
+	case *ir.Name:
+		if standardReflectTypeResult(e) {
+			return true
+		}
+		if e.Class != ir.PAUTO || e.Addrtaken() || e.IsClosureVar() {
+			return false
+		}
+		if ir.IsAutoTmp(e) {
+			if as, ok := e.Defn.(*ir.AssignStmt); ok && as.X == e {
+				return standardReflectType(as.Y, as, depth+1)
+			}
+		}
+		if rhs, assign := findAssignRHS(e, at); rhs != nil {
+			return standardReflectType(rhs, assign, depth+1)
+		}
+	}
+	return false
+}
+
+// standardReflectTypeResult reports whether recv is the result temporary of
+// an inlined reflect constructor whose dynamic Type implementation is known.
+// In particular, inlining concrete Value.Type leaves its result as an
+// InlFormal rather than a call expression.
+func standardReflectTypeResult(recv *ir.Name) bool {
+	if !recv.InlFormal() || !isReflectType(recv.Type(), "Type") {
+		return false
+	}
+	pos := base.Ctxt.PosTable.Pos(recv.Pos())
+	if pos.Base() == nil {
+		return false
+	}
+	idx := pos.Base().InliningIndex()
+	if idx < 0 {
+		return false
+	}
+	switch base.Ctxt.InlTree.InlinedFunction(idx).Name {
+	case "reflect.Value.Type", "reflect.TypeOf":
+		return true
+	}
+	return false
 }
 
 // staticNameProver memoizes proofs that a name is statically defined by a
