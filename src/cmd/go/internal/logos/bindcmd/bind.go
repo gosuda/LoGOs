@@ -408,7 +408,7 @@ func listPackages(ctx context.Context, pattern, goarch string) ([]*listedPackage
 }
 
 func discoverGoWork() string {
-	if work := os.Getenv("GOWORK"); work != "" {
+	if work := os.Getenv("GOWORK"); work != "" && work != "auto" {
 		if work == "off" {
 			return ""
 		}
@@ -452,6 +452,11 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 	wf, err := modfile.ParseWork(original, data, nil)
 	if err != nil {
 		return nil, err
+	}
+	if wf.Go == nil || gover.Compare(wf.Go.Version, gover.Local()) < 0 {
+		if err := wf.AddGoStmt(gover.Local()); err != nil {
+			return nil, err
+		}
 	}
 	base := filepath.Dir(original)
 	seen := map[string]bool{}

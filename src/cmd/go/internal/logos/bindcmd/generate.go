@@ -277,7 +277,7 @@ func (g *generator) kotlin(javaPackage, library string) []byte {
 func (g *generator) apiObjectName() string {
 	name := upperFirst(g.pkg.Name())
 	for {
-		conflict := false
+		conflict := kotlinRuntimeTypeNames[name]
 		for dataClass := range g.structs {
 			if dataClass == name {
 				conflict = true
@@ -289,6 +289,13 @@ func (g *generator) apiObjectName() string {
 		}
 		name += "Bindings"
 	}
+}
+
+var kotlinRuntimeTypeNames = map[string]bool{
+	"LogosWriter":      true,
+	"LogosReader":      true,
+	"LogosNative":      true,
+	"LogosGoException": true,
 }
 
 func (g *generator) codec(t types.Type) (int, string, error) {
@@ -491,8 +498,7 @@ func (g *generator) kotlinMap(u *types.Map) (string, error) {
 
 func (g *generator) dataClass(named *types.Named, u *types.Struct) (string, error) {
 	name := named.Obj().Name()
-	switch name {
-	case "LogosWriter", "LogosReader", "LogosNative", "LogosGoException":
+	if kotlinRuntimeTypeNames[name] {
 		return "", fmt.Errorf("type %s cannot be bound: its Kotlin name is reserved by the generated runtime", name)
 	}
 	if prev, ok := g.structs[name]; ok {

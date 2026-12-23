@@ -151,6 +151,21 @@ func F(p P) P { return p }
 	}
 }
 
+func TestGeneratedKotlinAPIObjectAvoidsRuntimeCollision(t *testing.T) {
+	const src = `package logosReader
+
+func F() {}
+`
+	bound := checkSource(t, importer.Default(), src)
+	b, err := generate(bound, "com.example", "logosp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b.kotlin), "object LogosReaderBindings {") {
+		t.Errorf("API object does not avoid the runtime class:\n%s", b.kotlin)
+	}
+}
+
 func TestGenerateRejectsRuntimeTypeNames(t *testing.T) {
 	const src = `package p
 
