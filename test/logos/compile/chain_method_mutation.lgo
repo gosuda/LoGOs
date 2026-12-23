@@ -1421,3 +1421,31 @@ func sharedSliceView(xs []*counter) []*counter {
 	_ = shared
 	return xs.filter(x => scratch.bumpFirst()) // ERROR "const_view_mutation"
 }
+
+func appendAllocated(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := append(row[:0:0], x)
+		_ = other
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func appendSpreadSeparate(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		src := []*counter{&counter{}}
+		dst := []*counter{}
+		out := append(dst, src...)
+		out[0] = x
+		return src
+	}).filter(row => row[0].bump())
+}
+
+func savedAfterReassign(xs []*counter) []*counter {
+	scratch := xs[0]
+	return xs.filter(x => {
+		bump := scratch.bump
+		scratch = &counter{}
+		return bump() // ERROR "const_view_mutation"
+	})
+}
