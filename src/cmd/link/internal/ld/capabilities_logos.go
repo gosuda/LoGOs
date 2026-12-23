@@ -780,7 +780,7 @@ func (a *logosCapAuditor) roleOf(s loader.Sym) capRole {
 	case pkg == "" || a.exemptPkg(pkg):
 		return capRole{}
 	}
-	return capRole{dep: pkg}
+	return capRole{dep: pkg, wrap: strings.Contains(a.ldr.SymName(s), ".embed.")}
 }
 
 func (a *logosCapAuditor) hasDepPackage() bool {

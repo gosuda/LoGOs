@@ -117,6 +117,8 @@ func StaticCall(s *State, call *ir.CallExpr) {
 		return
 	}
 
+	promoted := promotedMethod(typ, sel.Sel)
+
 	dt := ir.NewTypeAssertExpr(sel.Pos(), sel.X, typ)
 
 	if go126ImprovedConcreteTypeAnalysis {
@@ -136,6 +138,11 @@ func StaticCall(s *State, call *ir.CallExpr) {
 		// the called function.
 		dt.UseNilPanic = true
 		dt.SetPos(call.Pos())
+	}
+
+	if promoted != nil {
+		devirtualizePromoted(call, sel, typ, dt)
+		return
 	}
 
 	x := typecheck.XDotMethod(sel.Pos(), dt, sel.Sel, true)
