@@ -84,10 +84,32 @@ func GroupChanUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int
 	return s.ranged(ctx, func() { s.fromChan(src) })
 }
 
+// GroupSeqStage callbacks return a value, whether to deliver it, whether
+// the stage owns it, and any failure. Errors never encode ownership.
+func GroupSeqStage[S, R any, D Discarder[R]](ctx context.Context, limit int, src iter.Seq[S], f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, f: f}
+	return s.ranged(ctx, func() { s.fromSeq(src) })
+}
+
+func GroupSeqStageUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int, src iter.Seq[S], f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, completion: true, f: f}
+	return s.ranged(ctx, func() { s.fromSeq(src) })
+}
+
+func GroupChanStage[S, R any, D Discarder[R]](ctx context.Context, limit int, src <-chan S, f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, f: f}
+	return s.ranged(ctx, func() { s.fromChan(src) })
+}
+
+func GroupChanStageUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int, src <-chan S, f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, completion: true, f: f}
+	return s.ranged(ctx, func() { s.fromChan(src) })
+}
+
 type groupItem[R any] struct {
 	idx      int
 	keep     bool
-	unowned  bool
+	owned    bool
 	finished bool
 	r        R
 	err      error
@@ -100,7 +122,7 @@ type groupJob[S any] struct {
 
 type groupStage[S, R any, D Discarder[R]] struct {
 	limit      int
-	f          func(context.Context, S) (R, bool, error)
+	f          func(context.Context, S) (R, bool, bool, error)
 	completion bool
 	failKnown  atomic.Bool
 
@@ -134,7 +156,14 @@ type groupStage[S, R any, D Discarder[R]] struct {
 }
 
 func newGroupStage[S, R any, D Discarder[R]](limit int, f func(context.Context, S) (R, bool, error)) *groupStage[S, R, D] {
-	return &groupStage[S, R, D]{limit: limit, f: f}
+	// Only the original three-result API uses ErrNotOwned as a control value.
+	return &groupStage[S, R, D]{limit: limit, f: func(ctx context.Context, v S) (R, bool, bool, error) {
+		r, keep, err := f(ctx, v)
+		if err == ErrNotOwned {
+			return r, keep, false, nil
+		}
+		return r, keep, true, err
+	}}
 }
 
 func (s *groupStage[S, R, D]) ranged(ctx context.Context, drive func()) iter.Seq2[R, error] {
@@ -304,37 +333,49 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
-	returned := false
+	returned, recovered, closePanicked := false, false, false
 	defer func() {
-		if returned {
+		if returned || recovered || closePanicked || it.finished {
 			return
 		}
-		switch p := recover().(type) {
-		case stageClosePanic:
-			s.mu.Lock()
-			s.closePanic = p.value
-			s.mu.Unlock()
-			it.unowned = true
-			s.cancel()
-		default:
-			it.err = &PanicError{Value: p, Stack: stackTrace()}
-			if p != nil {
-				it.finished = true
-				if s.completion {
-					s.failKnown.Store(true)
-					s.g.fail(it.err)
-				} else {
-					s.finish(it)
+		it.err = errors.New("logos: group stage callback called runtime.Goexit")
+		s.publishFailure(&it)
+	}()
+	func() {
+		defer func() {
+			if returned {
+				return
+			}
+			switch p := recover().(type) {
+			case stageClosePanic:
+				s.mu.Lock()
+				s.closePanic = p.value
+				s.mu.Unlock()
+				it.owned = false
+				closePanicked = true
+				s.cancel()
+			default:
+				it.err = &PanicError{Value: p, Stack: stackTrace()}
+				if p != nil {
+					s.publishFailure(&it)
 				}
 			}
-		}
+		}()
+		it.r, it.keep, it.owned, it.err = s.f(ctx, j.v)
+		returned = true
 	}()
-	it.r, it.keep, it.err = s.f(ctx, j.v)
-	if it.err == ErrNotOwned {
-		it.err, it.unowned = nil, true
-	}
-	returned = true
+	recovered = !returned
 	return it
+}
+
+func (s *groupStage[S, R, D]) publishFailure(it *groupItem[R]) {
+	it.finished = true
+	if s.completion {
+		s.failKnown.Store(true)
+		s.g.fail(it.err)
+	} else {
+		s.finish(*it)
+	}
 }
 
 func (s *groupStage[S, R, D]) take() (groupJob[S], bool) {
@@ -417,7 +458,7 @@ func (s *groupStage[S, R, D]) process(it groupItem[R]) {
 		return
 	}
 	if !it.keep {
-		if !it.unowned {
+		if it.owned {
 			s.discard(it.r)
 		}
 		return
@@ -461,7 +502,7 @@ func (s *groupStage[S, R, D]) join() error {
 func (s *groupStage[S, R, D]) abandon() {
 	lost := make([]groupItem[R], 0, len(s.buf))
 	for _, it := range s.buf {
-		if it.err == nil && !it.unowned {
+		if it.err == nil && it.owned {
 			lost = append(lost, it)
 		}
 	}

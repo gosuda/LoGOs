@@ -3,6 +3,8 @@
 # and Use takes (int?, any), so the tuple supplies receiver, wrapped int,
 # and a private value boxed as any. The printed receiver field, wrapped
 # int, and hidden field must all survive, and Pair must run once.
+# dep-box-keep: the same producer feeds Keep(int?, hidden), so the hidden
+# value needs no conversion and no call-site spelling of its type.
 # maker-pair: Box.Plus((*Maker).Pair(m)) where the producer is itself a
 # method expression with a parenthesized pointer receiver type. Pair must
 # run once, mutate Maker once, and supply Box plus the wrapped int.
@@ -12,7 +14,10 @@ env GOTOOLCHAIN=local
 cd m
 logos run .
 stdout '^dep-box-use: 10:7:3 1$'
+stdout '^dep-box-keep: 10:7:3 2$'
 stdout '^maker-pair: 18 11 1$'
+stdout '^local-alias-pair: 2:6$'
+stdout '^local-scalar-pair: 8:9$'
 cp stdout $WORK/methodexprtuple-stdout.txt
 
 logos eject -o out
@@ -33,6 +38,10 @@ module example.com/methodexprtuple
 
 go 1.27
 
+require example.com/gdep v0.0.0
+
+replace example.com/gdep => ../gdep
+
 -- m/main.lgo --
 package main
 
@@ -40,6 +49,7 @@ import (
 	"fmt"
 
 	"example.com/methodexprtuple/dep"
+	"example.com/gdep"
 )
 
 type Box struct{ V int }
@@ -56,10 +66,29 @@ func (m *Maker) Pair() (Box, int) {
 	return Box{V: m.V}, 7
 }
 
+func localAliasPair() string {
+	type Local ([]int)?
+	var out Local
+	var n int
+	out, n = dep.AliasPair()
+	return fmt.Sprintf("%d:%d", len(out ?? []int{}), n)
+}
+
+func localScalarPair() string {
+	var a int?
+	var b int
+	_, b = gdep.ScalarPair()
+	a, b = gdep.ScalarPair()
+	return fmt.Sprintf("%d:%d", a ?? -1, b)
+}
+
 func main() {
 	fmt.Println("dep-box-use:", dep.Box.Use(dep.Pair()), dep.Calls())
+	fmt.Println("dep-box-keep:", dep.Box.Keep(dep.Pair()), dep.Calls())
 	m := &Maker{V: 10}
 	fmt.Println("maker-pair:", Box.Plus((*Maker).Pair(m)), m.V, makerCalls)
+	fmt.Println("local-alias-pair:", localAliasPair())
+	fmt.Println("local-scalar-pair:", localScalarPair())
 }
 
 -- m/dep/dep.lgo --
@@ -80,8 +109,38 @@ func Pair() (Box, int, hidden) {
 	return Box{v: 10}, 7, hidden{v: 3}
 }
 
+type hiddenSlice = []int
+
+type hiddenInt = int
+
+func AliasPair() (hiddenSlice, int) {
+	return hiddenSlice{4, 5}, 6
+}
+
+func ScalarPair() (int, hiddenInt) {
+	return 8, 9
+}
+
 func Calls() int { return pairCalls }
 
 func (b Box) Use(o int?, a any) string {
 	return fmt.Sprintf("%d:%d:%d", b.v, o ?? -1, a.(hidden).Value())
+}
+
+func (b Box) Keep(o int?, h hidden) string {
+	return fmt.Sprintf("%d:%d:%d", b.v, o ?? -1, h.v)
+}
+
+-- gdep/go.mod --
+module example.com/gdep
+
+go 1.27
+
+-- gdep/gdep.go --
+package gdep
+
+type hiddenInt = int
+
+func ScalarPair() (int, hiddenInt) {
+	return 8, 9
 }

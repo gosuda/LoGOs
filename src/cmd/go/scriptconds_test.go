@@ -45,6 +45,7 @@ func scriptConditions(t *testing.T) map[string]script.Cond {
 	add("case-sensitive", script.OnceCondition("$WORK filesystem is case-sensitive", isCaseSensitive))
 	add("cc", script.PrefixCondition("go env CC = <suffix> (ignoring the go/env file)", ccIs))
 	add("git", lazyBool("the 'git' executable exists and provides the standard CLI", hasWorkingGit))
+	add("swig", lazyBool("a 'swig' executable supports Go and is version 3.0.6 or later", hasWorkingSwig))
 	add("git-sha256", script.OnceCondition("the local 'git' version is recent enough to support sha256 object/commit hashes", gitSupportsSHA256))
 	add("host-goamd64", script.CachedCondition("host supports GOAMD64=<suffix>", func(level string) (bool, error) {
 		switch level {

@@ -64,6 +64,39 @@ go test -run=TestValue -coverpkg=./... -coverprofile=no-result.out ./p
 stderr -count=2 'testcache: m/p: test output not found:'
 cmp no-result.out forced.out
 
+# A diagnostic-only link flag changes the link ID but not the test binary.
+# The content lookup must supply the result and its profile exactly once,
+# and must still miss a missing or expired profile.
+[compiler:gc] go test -trimpath -count=1 -run=TestValue -coverpkg=./... -coverprofile=base.out ./p
+[compiler:gc] grep '^m/p/p.go:.* 1 1$' base.out
+[compiler:gc] grep '^m/q/q.go:.* 1 1$' base.out
+[compiler:gc] go test -trimpath -run=TestValue -coverpkg=./... -coverprofile=content.out ./p
+[compiler:gc] stderr 'testcache: m/p: save test ID'
+[compiler:gc] cmp content.out base.out
+[compiler:gc] go test -trimpath -x -ldflags=-v -run=TestValue -coverpkg=./... -coverprofile=diag.out ./p
+[compiler:gc] stderr -count=1 '[/\\]link(\.exe)?"? -'
+[compiler:gc] ! stderr ' -test\.paniconexit0\b'
+[compiler:gc] stdout '^ok\s+m/p\s+\(cached\)'
+[compiler:gc] stderr -count=1 'testcache: m/p: test ID .* => input ID '
+[compiler:gc] ! stderr 'testcache: m/p: save test ID'
+[compiler:gc] cmp diag.out base.out
+[compiler:gc] go test -trimpath -ldflags=-v -run=TestValue -coverpkg=./... -coverprofile=diag-again.out ./p
+[compiler:gc] stdout '^ok\s+m/p\s+\(cached\)'
+[compiler:gc] ! stderr 'testcache: m/p: save test ID'
+[compiler:gc] cmp diag-again.out base.out
+[compiler:gc] go run ../damage.go content.out remove
+[compiler:gc] go test -trimpath -ldflags=-v -run=TestValue -coverpkg=./... -coverprofile=diag-missing.out ./p
+[compiler:gc] ! stdout '\(cached\)'
+[compiler:gc] stderr 'testcache: m/p: cached cover profile missing or malformed'
+[compiler:gc] stderr 'testcache: m/p: save test ID'
+[compiler:gc] cmp diag-missing.out base.out
+[compiler:gc] go clean -testcache
+[compiler:gc] go test -trimpath -ldflags=-v -run=TestValue -coverpkg=./... -coverprofile=diag-expired.out ./p
+[compiler:gc] ! stdout '\(cached\)'
+[compiler:gc] stderr 'testcache: m/p: test output expired due to go clean -testcache'
+[compiler:gc] stderr 'testcache: m/p: save test ID'
+[compiler:gc] cmp diag-expired.out base.out
+
 # Include a package outside p's imports, then move its statement.
 go test -coverpkg=./... -coverprofile=before.out ./p ./other
 grep '^m/other/other.go:2\.' before.out

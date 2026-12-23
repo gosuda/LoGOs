@@ -17,7 +17,7 @@ grep 'First' $WORK/plain/first.go
 grep 'Second' $WORK/plain/second.go
 grep 'First' $WORK/overlay/first.go
 grep 'Replacement' $WORK/overlay/second.go
-exec $WORK/check$GOEXE $WORK/scratch
+exec $WORK/check$GOEXE $WORK/scratch $WORK
 cmp ../marker $WORK/scratch/logoseject-variant-neighbor
 
 # The alpha helper has already finished when the zulu helper fails.
@@ -26,7 +26,7 @@ cp ../bad second.lgo
 ! logos eject -o $WORK/failed
 stderr 'undefined: missingSecond'
 stderr 'variant eject .*tags="zulu" failed:'
-exec $WORK/check$GOEXE $WORK/scratch
+exec $WORK/check$GOEXE $WORK/scratch $WORK
 cmp ../marker $WORK/scratch/logoseject-variant-neighbor
 
 cp ../good second.lgo
@@ -34,7 +34,7 @@ cp ../bad .overlay/second.lgo
 ! logos build -overlay=overlay.json -emit-go=$WORK/failed-overlay .
 stderr 'undefined: missingSecond'
 stderr 'variant eject .*tags="zulu" failed:'
-exec $WORK/check$GOEXE $WORK/scratch
+exec $WORK/check$GOEXE $WORK/scratch $WORK
 cmp ../marker $WORK/scratch/logoseject-variant-neighbor
 
 -- marker --
@@ -79,6 +79,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"strings"
 )
 
 func main() {
@@ -90,5 +91,16 @@ func main() {
 	if len(entries) != 1 || entries[0].Name() != "logoseject-variant-neighbor" {
 		fmt.Fprintln(os.Stderr, "unexpected scratch contents:", entries)
 		os.Exit(1)
+	}
+	siblings, err := os.ReadDir(os.Args[2])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	for _, sibling := range siblings {
+		if strings.HasPrefix(sibling.Name(), ".logoseject") {
+			fmt.Fprintln(os.Stderr, "staging left beside destination:", sibling.Name())
+			os.Exit(1)
+		}
 	}
 }

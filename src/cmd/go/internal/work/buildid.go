@@ -838,23 +838,8 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 			}
 		}
 	}
-	if c, ok := c.(*cache.DiskCache); a.Mode == "link" && a.CacheExecutable && ok {
-		r, err := os.Open(target)
-		if err == nil {
-			if a.output == nil {
-				panic("internal error: a.output not set")
-			}
-			name := a.Package.Internal.ExeName
-			if name == "" {
-				name = a.Package.DefaultExecName()
-			}
-			outputID, _, err := c.PutExecutable(a.actionID, name+cfg.ExeSuffix, r)
-			r.Close()
-			a.cachedExecutable = c.OutputFile(outputID)
-			if err == nil && cfg.BuildX {
-				sh.ShowCmd("", "%s # internal", joinUnambiguously(str.StringList("cp", target, a.cachedExecutable)))
-			}
-		}
+	if dc, ok := c.(*cache.DiskCache); ok {
+		b.cacheLinkExecutable(a, target, dc)
 	}
 
 	return nil

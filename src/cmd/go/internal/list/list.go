@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"sort"
@@ -738,6 +739,15 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		pkgs = loadPackageList(pkgs)
 	}
 
+	if *listTest && logosStage != "" {
+		for _, p := range pkgs {
+			stageLogosTestPackage(p)
+		}
+	}
+	if logosListNeedsLowered(pkgs) {
+		logosResolveEmbeds(pkgs)
+	}
+
 	// Do we need to run a build to gather information?
 	needStale := (listJson && listJsonFields.needAny("Stale", "StaleReason")) || strings.Contains(*listFmt, ".Stale")
 	if needStale || *listExport || *listCompiled {
@@ -759,6 +769,10 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 
 		b.IsCmdList = true
 		b.NeedExport = *listExport
+		if logosListNeedsLowered(pkgs) {
+			b.NeedExport = true
+			logosImplicitExport = true
+		}
 		b.NeedCompiledGoFiles = *listCompiled
 		if cfg.BuildCover {
 			load.PrepareForCoverageBuild(moduleLoader, pkgs)
@@ -774,6 +788,9 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		b.Do(ctx, a)
 		logosPrepareExports(ctx, b, pkgs)
 		logosPropagateIncomplete(pkgs)
+		if *listExport || *listCompiled {
+			cache.FinishDefaultReuseSweep()
+		}
 	}
 
 	for _, p := range pkgs {
@@ -785,6 +802,12 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		if *listCompiled {
 			p.Imports = str.StringList(p.Imports, p.Internal.CompiledImports)
 		}
+	}
+
+	var testHintsByPackage map[*load.Package]json.RawMessage
+	if *listTest && logosStage != "" {
+		logosFillCompiled(pkgs)
+		testHintsByPackage = logosTestHints(pkgs)
 	}
 
 	if *listTest || (cfg.BuildPGO == "auto" && len(cmdline) > 1) {
@@ -928,8 +951,42 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 
 	logosFillCompiled(pkgs)
 	for _, p := range pkgs {
-		do(logosListPackage(p))
+		if hints, ok := testHintsByPackage[p]; ok {
+			depOnly := p.DepOnly
+			p.DepOnly = true
+			out := logosListPackage(p).(*logosPackage)
+			p.DepOnly = depOnly
+			out.LogosHints = hints
+			do(out)
+		} else {
+			do(logosListPackage(p))
+		}
 	}
+}
+
+func stageLogosTestPackage(p *load.Package) {
+	if p.Standard || p.Internal.LogosEject && p.ForTest == "" && p.Internal.ForMain == "" {
+		return
+	}
+	if p.Internal.TestmainGo == nil && !p.IsLogos() {
+		return
+	}
+	flags := make([]string, 0, len(p.Internal.Gcflags)+2)
+	for _, flag := range p.Internal.Gcflags {
+		if !strings.HasPrefix(flag, "-logos.eject=") && !strings.HasPrefix(flag, "-logos.eject_importpath=") {
+			flags = append(flags, flag)
+		}
+	}
+	if p.Internal.TestmainGo == nil {
+		dir := filepath.Join(logosStage, filepath.FromSlash(p.Desc()))
+		if logosVariantDirs == nil {
+			logosVariantDirs = make(map[*load.Package]string)
+		}
+		logosVariantDirs[p] = dir
+		flags = append(flags, "-logos.eject="+dir, "-logos.eject_importpath="+p.ImportPath)
+		p.Internal.LogosEject = true
+	}
+	p.Internal.Gcflags = flags
 }
 
 // loadPackageList is like load.PackageList, but prints error messages and exits

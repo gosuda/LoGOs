@@ -243,6 +243,7 @@ type PackageInternal struct {
 	PGOProfile        string              // path to PGO profile
 	ForMain           string              // the main package if this package is built specifically for it
 	VetPGOOrigin      *Package            // original of a test dependency split solely for an explicit vet/fix profile
+	VetFactsOrigin    *Package
 
 	Asmflags   []string // -asmflags for this package
 	Gcflags    []string // -gcflags for this package

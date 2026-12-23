@@ -58,6 +58,10 @@ func replyWait(t *testing.T) time.Duration {
 type fakeScript struct {
 	Responses map[string]json.RawMessage `json:"responses"`
 
+	DefinitionURI string `json:"definitionURI"`
+
+	DefinitionName string `json:"definitionName"`
+
 	Diagnostics map[string]json.RawMessage `json:"diagnostics"`
 
 	Echo bool `json:"echo"`
@@ -86,6 +90,9 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv(fakeEnv) != "" {
 		os.Exit(runFakeGopls())
+	}
+	if mode := os.Getenv(listOutcomeEnv); mode != "" {
+		os.Exit(runListOutcome(mode))
 	}
 	if os.Getenv(fakeFailEnv) != "" {
 		fmt.Fprintln(os.Stderr, "go: writing build cache: no space left on device")
@@ -188,6 +195,10 @@ func echoText(script *fakeScript, m *message) (string, int, string) {
 	td, _ := root["textDocument"].(map[string]any)
 	uri, _ := td["uri"].(string)
 	version, _ := number(td["version"])
+	if m.Method == "textDocument/didClose" {
+		delete(script.docs, uri)
+		return uri, version, ""
+	}
 	if m.Method == "textDocument/didOpen" {
 		text, _ := td["text"].(string)
 		script.docs[uri] = text
@@ -255,6 +266,24 @@ func echoHandle(wr *writer, script *fakeScript, m *message) error {
 func fakeHandle(wr *writer, script *fakeScript, m *message) error {
 	if script.Echo {
 		return echoHandle(wr, script, m)
+	}
+	if uri := script.DefinitionURI; uri != "" {
+		switch m.Method {
+		case "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose":
+			if script.docs == nil {
+				script.docs = make(map[string]string)
+			}
+			echoText(script, m)
+		case "textDocument/definition":
+			doc, name := script.docs[uri], script.DefinitionName
+			before, after, found := strings.Cut(doc, name)
+			if name == "" || !found || strings.Contains(after, name) {
+				return fmt.Errorf("expected one occurrence of %q in virtual document %s: %q", name, uri, doc)
+			}
+			text := newText([]byte(doc))
+			r := Range{Start: text.position(len(before)), End: text.position(len(before) + len(name))}
+			return echoRespond(wr, m.ID, []any{map[string]any{"uri": uri, "range": r}})
+		}
 	}
 	switch {
 	case m.isRequest():

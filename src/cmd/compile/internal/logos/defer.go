@@ -1078,7 +1078,13 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		}
 	}
 	calleeT := cat(gen(w.lv), gen(accSuffix))
-	if d.earlyInterface && len(call.ArgList) != 0 {
+	projected := d.earlyInterface && len(call.ArgList) != 0
+	if d.embeddedPtr && !projected {
+		if sel, ok := calleeN.(*syntax.SelectorExpr); ok {
+			plan.early = append(plan.early, fc.pointerPathCheck(cpos, sel.X, d))
+		}
+	}
+	if projected {
 		base := calleeN.(*syntax.SelectorExpr).X
 		if d.accessible {
 			tmp := fc.nextFun()
@@ -1133,13 +1139,32 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		calleeN = at(&syntax.IndexExpr{X: calleeN, Index: listOf(pos, args)}, pos)
 		calleeT = cat(calleeT, gen("["+strings.Join(names, ", ")+"]"))
 	}
-	if d.infer {
+	directGeneric := d.generic && !d.promoted && !instantiated
+	copyTemp := ""
+	if directGeneric && fl.pkg.info != nil && types2.LogosOptionIsBare(w.ox.Elem) {
+		if _, isPtr := stripTypeWrappers(w.ox.Elem).(*types2.Pointer); isPtr {
+			if selInfo := fl.pkg.info.Selections[(*syntax.SelectorExpr)(w.osel)]; selInfo != nil {
+				if meth, ok := selInfo.Obj().(*types2.Func); ok {
+					if msig, ok := meth.Type().(*types2.Signature); ok && msig.Recv() != nil {
+						if _, recvPtr := stripTypeWrappers(msig.Recv().Type()).(*types2.Pointer); !recvPtr {
+							if selExpr, ok := calleeN.(*syntax.SelectorExpr); ok {
+								copyTemp = fc.nextFun()
+								selExpr.X = nameOf(pos, copyTemp)
+								calleeT = cat(gen(copyTemp), gen(accSuffix))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if d.infer && !directGeneric {
 		plan.fun.expr, plan.fun.text = calleeN, calleeT
 		plan.fun.capture, plan.fun.typ = true, fl.optCallSig(w.osel)
 		fc.bindInferredMethod(plan, call)
 		calleeN, calleeT = plan.fun.expr, plan.fun.text
 	}
-	bindAfterArgs := d.promoted || d.infer || fc.optBindAfterArgs(w)
+	bindAfterArgs := d.promoted || (d.infer && !directGeneric) || fc.optBindAfterArgs(w)
 	fTmp := fc.nextFun()
 	inGuard := func(callee syntax.Expr, args []syntax.Expr, tw *twin) []syntax.Stmt {
 		body := slices.Clone(plan.early)
@@ -1149,7 +1174,7 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 			declPlan.typeArgs = typePieces
 			body = append(body, planTypeDecls(&declPlan, tw)...)
 		}
-		if !bindAfterArgs {
+		if !bindAfterArgs && !directGeneric {
 			body = append(body, bind)
 		}
 		if receives == nil {
@@ -1176,10 +1201,17 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		if plan.checkFault != nil {
 			body = append(body, plan.checkFault)
 		}
-		if bindAfterArgs {
+		if bindAfterArgs && !directGeneric {
 			body = append(body, bind)
 		}
-		invoke := callOf(cpos, nameOf(cpos, fTmp), args)
+		if copyTemp != "" {
+			body = append(body, defineOf(cpos, []syntax.Expr{nameOf(cpos, copyTemp)}, []syntax.Expr{at(&syntax.Operation{Op: syntax.Mul, X: nameOf(cpos, w.lv)}, cpos)}))
+		}
+		invokeFun := syntax.Expr(nameOf(cpos, fTmp))
+		if directGeneric {
+			invokeFun = callee
+		}
+		invoke := callOf(cpos, invokeFun, args)
 		invoke.HasDots = call.HasDots
 		action := syntax.Stmt(exprStmtOf(cpos, invoke))
 		if w.isTry {

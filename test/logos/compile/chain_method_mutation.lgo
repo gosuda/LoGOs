@@ -1,0 +1,1551 @@
+// errorcheck
+
+package p
+
+type counter struct{ n int }
+
+func (c *counter) bump() bool {
+	c.n++
+	return true
+}
+
+func (c counter) positive() bool { return c.n > 0 }
+func (c *counter) Close() error  { return nil }
+
+func borrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		x.bump() // ERROR "const_view_mutation"
+		xs[0].bump() // ERROR "const_view_mutation"
+		return x.positive()
+	})
+}
+
+func forwarded(xs []*counter) []*counter {
+	return xs.map(x => x).filter(x => x.bump()) // ERROR "const_view_mutation"
+}
+
+func owned(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).map(x => {
+		x.bump()
+		return x
+	})
+}
+
+func borrowedLaterReadonly(xs []*counter) []*counter {
+	return xs.filter(x => {
+		return x.laterPositive()
+	})
+}
+
+func borrowedLaterMutator(xs []*counter) []*counter {
+	return xs.filter(x => {
+		x.laterBump() // ERROR "const_view_mutation"
+		return x.positive()
+	})
+}
+
+func ownedViaLocal(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		return c
+	}).map(x => {
+		x.bump()
+		return x
+	})
+}
+
+func borrowedViaLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		y := x
+		return y
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedReturns(xs []*counter) []*counter {
+	return xs.map(x => {
+		if x.positive() {
+			return x
+		}
+		return &counter{n: 0}
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		if x.positive() {
+			c = x
+		}
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func mixedInputs(ns []int, xs []*counter) []*counter {
+	return ns.map(n => {
+		if n > 0 {
+			return &counter{n: n}
+		}
+		return xs[0]
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func (c *counter) laterPositive() bool { return c.n > 0 }
+
+func (c *counter) laterBump() bool {
+	c.n++
+	return true
+}
+
+func borrowedViaEscapedLocal(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		p := &c
+		*p = x
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func borrowedViaClosureRebind(xs []*counter) []*counter {
+	return xs.map(x => {
+		c := &counter{n: 0}
+		rebind := func() { c = x }
+		rebind()
+		return c
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+func freshConvergentChainLocals(xs []*counter) []*counter {
+	return xs.map(x => {
+		c0 := &counter{n: 0}
+		c1 := c0
+		if x.positive() {
+			c1 = c0
+		}
+		c2 := c1
+		if x.positive() {
+			c2 = c1
+		}
+		c3 := c2
+		if x.positive() {
+			c3 = c2
+		}
+		c4 := c3
+		if x.positive() {
+			c4 = c3
+		}
+		c5 := c4
+		if x.positive() {
+			c5 = c4
+		}
+		return c5
+	}).map(x => {
+		x.bump()
+		return x
+	})
+}
+
+func mixedBorrowedConvergentChainLocals(xs []*counter) []*counter {
+	return xs.map(x => {
+		c0 := &counter{n: 0}
+		if x.positive() {
+			c0 = x
+		}
+		c1 := c0
+		if x.positive() {
+			c1 = c0
+		}
+		c2 := c1
+		if x.positive() {
+			c2 = c1
+		}
+		c3 := c2
+		if x.positive() {
+			c3 = c2
+		}
+		c4 := c3
+		if x.positive() {
+			c4 = c3
+		}
+		c5 := c4
+		if x.positive() {
+			c5 = c4
+		}
+		return c5
+	}).map(x => {
+		x.bump() // ERROR "const_view_mutation"
+		return x
+	})
+}
+
+type other counter
+
+func (c *other) bump() bool {
+	c.n++
+	return true
+}
+
+type holder struct {
+	*counter
+	fresh *counter
+}
+
+func borrowedAliases(xs []*counter) []*counter {
+	return xs.filter(x => {
+		y := x
+		y.bump() // ERROR "const_view_mutation"
+		f := y.bump
+		g := f
+		g() // ERROR "const_view_mutation"
+		read := y.laterPositive
+		return read()
+	})
+}
+
+func savedBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		f := x.bump
+		return f() // ERROR "const_view_mutation"
+	})
+}
+
+func addressed(xs []counter) []counter {
+	return xs.filter(x => {
+		(&xs[0]).bump() // ERROR "const_view_mutation"
+		copy := x
+		return copy.bump()
+	})
+}
+
+func convertedBorrow(xs []*counter) []*other {
+	return xs.map(x => (*other)(x)).filter(y => y.bump()) // ERROR "const_view_mutation"
+}
+
+func convertedOwned(xs []int) []*counter {
+	return xs.map(n => (*counter)(&counter{n: n})).map(x => (*counter)(x)).map(c => {
+		f := c.bump
+		f()
+		return c
+	})
+}
+
+func wrapped(xs []*counter) []holder {
+	return xs.map(x => holder{counter: x, fresh: &counter{}}).filter(h => {
+		h.counter.bump() // ERROR "const_view_mutation"
+		h.bump() // ERROR "const_view_mutation"
+		h.fresh.bump()
+		return h.laterPositive()
+	})
+}
+
+func wrappedOwned(xs []int) []holder {
+	return xs.map(n => holder{counter: &counter{n: n}, fresh: &counter{}}).filter(h => h.bump())
+}
+
+func capturedRead(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		read := func() { println(c.n) }
+		read()
+		return c
+	}).map(c => {
+		c.bump()
+		return c
+	})
+}
+
+type envelope struct {
+	inner *counter
+	n int
+}
+
+func (e *envelope) Close() error { return nil }
+func (e *envelope) bump() bool { e.n++; return true }
+
+func distinctOwner(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => {
+		e.bump()
+		return e.inner.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func partialOwner(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpInner()) // ERROR "const_view_mutation"
+}
+
+func partialOwnerOwnParts(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bump() && e.innerPositive())
+}
+
+func partialOwnerFreshSibling(xs []*counter) []pair {
+	return xs.map(x => pair{item: x, spare: &counter{}}).filter(p => p.spare.bump() && p.itemPositive())
+}
+
+func (e *envelope) innerPositive() bool { return e.inner.n > 0 }
+
+func (p *pair) itemPositive() bool { return p.item.n > 0 }
+
+func escapedCapture(xs []int, save **counter) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { *save = c }
+		store()
+		return c
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func (e *envelope) bumpInner() bool {
+	e.inner.n++
+	return true
+}
+
+func (e *envelope) bumpViaInner() bool { return e.bumpInner() }
+
+func delegateBorrowed(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpViaInner()) // ERROR "const_view_mutation"
+}
+
+func storedFieldBorrowed(xs []*counter) []*counter {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.counter = x
+		return h.counter
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func replacedFieldBorrowed(xs []*counter) []holder {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.fresh = x
+		return h
+	}).filter(h => h.fresh.bump()) // ERROR "const_view_mutation"
+}
+
+func replacedFieldOwned(xs []*counter) []holder {
+	return xs.map(x => {
+		h := holder{counter: &counter{}, fresh: &counter{}}
+		h.fresh = &counter{n: x.n}
+		return h
+	}).filter(h => h.fresh.bump() && h.bump())
+}
+
+func storedThroughPointer(xs []*counter) []*envelope {
+	return xs.map(x => {
+		e := &envelope{inner: &counter{}}
+		e.inner = x
+		return e
+	}).filter(e => e.inner.bump()) // ERROR "const_view_mutation"
+}
+
+func storedThroughPointerOwned(xs []*counter) []*envelope {
+	return xs.map(x => {
+		e := &envelope{inner: &counter{}}
+		e.inner = &counter{n: x.n}
+		return e
+	}).filter(e => e.inner.bump())
+}
+
+var published = &counter{}
+
+func publish(c *counter) { published = c }
+
+func note(n int) {}
+
+func publishedThroughHelper(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		store := func() { publish(c) }
+		store()
+		return c
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func scalarThroughHelper(xs []int) []*counter {
+	return xs.map(n => {
+		c := &counter{n: n}
+		report := func() { note(c.n) }
+		report()
+		return c
+	}).filter(c => c.bump())
+}
+
+func copiedScalar(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bump()
+	})
+}
+
+func copiedThroughPointer(xs []envelope) []envelope {
+	return xs.filter(x => {
+		local := x
+		return local.bumpInner() // ERROR "const_view_mutation"
+	})
+}
+
+type box struct{ item *counter }
+
+type pair struct{ item, spare *counter }
+
+func spreadOwned(xs []int) []box {
+	return xs.map(n => box{..box{item: &counter{n: n}}}).filter(b => b.item.bump())
+}
+
+func spreadBorrowed(xs []*counter) []box {
+	return xs.map(x => box{..box{item: x}}).filter(b => b.item.bump()) // ERROR "const_view_mutation"
+}
+
+func spreadOverride(xs []*counter) []pair {
+	return xs.map(x => pair{..pair{item: x, spare: x}, item: &counter{}}).filter(p => {
+		p.item.bump()
+		return p.spare.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func (c *counter) bumpBy[T any](v T) bool {
+	c.n++
+	return true
+}
+
+func identity(c *counter) *counter { return c }
+
+func fresh(n int) *counter { return &counter{n: n} }
+
+func containerBorrowed(xs []*counter) [][]*counter {
+	return xs.map(x => []*counter{x}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func containerOwned(xs []int) [][]*counter {
+	return xs.map(n => []*counter{&counter{n: n}}).filter(row => row[0].bump())
+}
+
+func containerKeyedBorrowed(xs []*counter) []map[string]*counter {
+	return xs.map(x => map[string]*counter{"k": x}).filter(m => {
+		c := m["k"]
+		if c != nil {
+			return c.bump() // ERROR "const_view_mutation"
+		}
+		return false
+	})
+}
+
+func containerRangeBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => {
+		for _, c := range [1]*counter{x} {
+			c.bump() // ERROR "const_view_mutation"
+		}
+		return true
+	})
+}
+
+func containerRangeOwned(xs []*counter) []*counter {
+	return xs.filter(x => {
+		for _, c := range []*counter{&counter{n: x.n}} {
+			c.bump()
+		}
+		return true
+	})
+}
+
+func containerStoredBorrowed(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func containerStoredOwned(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = &counter{n: x.n}
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func genericBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => x.bumpBy[int](1)) // ERROR "const_view_mutation"
+}
+
+func genericOwned(xs []int) []*counter {
+	return xs.map(n => &counter{n: n}).filter(c => c.bumpBy[int](1))
+}
+
+func passthroughBorrowed(xs []*counter) []*counter {
+	return xs.filter(x => identity(x).bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughOwned(xs []*counter) []*counter {
+	return xs.filter(x => fresh(x.n).bump())
+}
+
+func passthroughWrapped(xs []*counter) []box {
+	return xs.map(x => box{item: identity(x)}).filter(b => b.item.bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughWrappedOwned(xs []int) []box {
+	return xs.map(n => box{item: fresh(n)}).filter(b => b.item.bump())
+}
+
+func passthroughStage(xs []*counter) []*counter {
+	return xs.map(identity).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func passthroughStageOwned(xs []int) []*counter {
+	return xs.map(fresh).filter(c => c.bump())
+}
+
+var source = []*counter{{n: 0}}
+
+func at(i int) *counter { return source[i] }
+
+func helperBorrow() []*counter {
+	return source.map(x => at(x.n)).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func localCaptured(xs []int, src *counter) []*counter {
+	at := func(i int) *counter { return src }
+	return xs.map(n => at(n)).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func localFresh(xs []int) []*counter {
+	return xs.map(n => {
+		f := func(v int) *counter { return &counter{n: v} }
+		return f(n)
+	}).filter(c => c.bump())
+}
+
+func (c *counter) spawned() *counter { return &counter{n: c.n} }
+func (c *counter) self() *counter    { return c }
+
+func methodFresh(xs []*counter) []*counter {
+	return xs.map(x => x.spawned()).filter(c => c.bump())
+}
+
+func methodSelf(xs []*counter) []*counter {
+	return xs.map(x => x.self()).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func shallowCopy(xs [][][]counter) [][][]counter {
+	return xs.map(row => {
+		dst := make([][]counter, len(row))
+		copy(dst, row)
+		return dst
+	}).filter(row => len(row) > 0 && len(row[0]) > 0 && row[0][0].bump()) // ERROR "const_view_mutation"
+}
+
+func copyAlias(xs [][][]counter) [][][]counter {
+	return xs.map(row => {
+		dst := make([][]counter, len(row))
+		alias := dst
+		copy(alias, row)
+		return dst
+	}).filter(row => len(row) > 0 && len(row[0]) > 0 && row[0][0].bump()) // ERROR "const_view_mutation"
+}
+
+func (e *envelope) resetInner() bool {
+	e.inner = &counter{}
+	return true
+}
+
+func replaceField(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.resetInner())
+}
+
+type pocket struct {
+	inner *counter
+	spare *counter
+}
+
+func (p *pocket) bumpSpare() bool    { p.spare.n++; return true }
+func (p *pocket) resetBorrowed() bool { p.inner = &counter{}; return true }
+
+func ownedSibling(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.resetBorrowed() && p.bumpSpare())
+}
+
+func tempStore(xs []*counter) []*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row[0] = x
+		result := &counter{n: row[0].n}
+		return result
+	}).filter(c => c.bump())
+}
+
+var savedStore = []*counter{&counter{}}
+
+func unrelatedStore(xs []*counter) []*counter {
+	return xs.map(x => {
+		savedStore[0] = x
+		c := &counter{n: x.n}
+		return c
+	}).filter(c => c.bump())
+}
+
+func mapKeyValue(xs []*counter) []map[*counter]*counter {
+	return xs.map(x => map[*counter]*counter{x: &counter{}}).filter(m => {
+		for key := range m {
+			c, ok := m[key]
+			if ok {
+				return c.bump()
+			}
+		}
+		return false
+	})
+}
+
+func mapKeyBump(xs []*counter) []map[*counter]*counter {
+	return xs.map(x => map[*counter]*counter{x: &counter{}}).filter(m => {
+		for k := range m {
+			return k.bump() // ERROR "const_view_mutation"
+		}
+		return false
+	})
+}
+
+func inlineFunc(xs []int) []*counter {
+	return xs.map(func(n int) *counter { return &counter{n: n} }).filter(c => c.bump())
+}
+
+func newExpr(xs []*counter) []*counter {
+	return xs.filter(x => (*new(x)).bump()) // ERROR "const_view_mutation"
+}
+
+func newFresh(xs []int) []*counter {
+	return xs.map(n => new(counter{n: n})).filter(c => c.bump())
+}
+
+func copyLit(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		copy(row, []*counter{x})
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func typeSwitchBorrow(xs []*counter) []*counter {
+	return xs.filter(x => {
+		switch c := any(x).(type) {
+		case *counter:
+			return c.bump() // ERROR "const_view_mutation"
+		}
+		return false
+	})
+}
+
+func typeSwitchFresh(xs []int) []*counter {
+	return xs.map(n => {
+		switch c := any(&counter{n: n}).(type) {
+		case *counter:
+			return c
+		default:
+			return &counter{}
+		}
+	}).filter(c => c.bump())
+}
+
+func optionalBorrow(xs [](*counter?)) [](*counter?) {
+	return xs.filter(x => x?.bump() ?? false) // ERROR "const_view_mutation"
+}
+
+func optionalFresh(xs []int) [](*counter?) {
+	return xs.map(n => {
+		var c (*counter)? = &counter{n: n}
+		return c
+	}).filter(c => c?.bump() ?? false)
+}
+
+func sliceViewStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		alias := row[:]
+		alias[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func sliceViewCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		var alias = row[:]
+		copy(alias, []*counter{x})
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func independentView(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := []*counter{&counter{}}
+		alias := other[:]
+		alias[0] = x
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func (p *pocket) bumpBoth() bool {
+	p.spare.bump()
+	return p.inner.bump()
+}
+
+func (p *pocket) bumpTwice() bool {
+	p.spare.bump()
+	return p.spare.bump()
+}
+
+func mixedReceivers(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.bumpBoth()) // ERROR "const_view_mutation"
+}
+
+func ownedReceivers(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.bumpTwice())
+}
+
+func (e *envelope) bumpSaved() bool {
+	f := e.inner.bump
+	return f()
+}
+
+func (e *envelope) readSaved() bool {
+	f := e.inner.positive
+	return f()
+}
+
+func savedReceiver(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.bumpSaved()) // ERROR "const_view_mutation"
+}
+
+func savedRead(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.readSaved())
+}
+
+func (p *pocket) stealSpare() bool {
+	p.spare = p.inner
+	return p.spare.bump()
+}
+
+func (p *pocket) stealLocal() bool {
+	c := p.inner
+	p.spare = c
+	p.spare.n++
+	return true
+}
+
+func (p *pocket) freshSpare() bool {
+	p.spare = &counter{n: p.inner.n}
+	return p.spare.bump()
+}
+
+func changedSlots(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		p.stealSpare() // ERROR "const_view_mutation"
+		p.stealLocal() // ERROR "const_view_mutation"
+		return p.freshSpare()
+	})
+}
+
+type tray struct {
+	inner *counter
+	row []*counter
+	spare *counter
+}
+
+func (t *tray) changeRow() bool {
+	row := t.row[:]
+	row[0] = t.inner
+	return t.row[0].bump()
+}
+
+func (t *tray) keepSpare() bool {
+	t.row[0] = t.inner
+	return t.spare.bump()
+}
+
+func changedRow(xs []*counter) []*tray {
+	return xs.map(x => &tray{inner: x, row: []*counter{&counter{}}, spare: &counter{}}).filter(t => {
+		t.changeRow() // ERROR "const_view_mutation"
+		return t.keepSpare()
+	})
+}
+
+func aliasOf(row []*counter) []*counter { return row }
+func fill(row []*counter, c *counter) { row[0] = c }
+func inspectRow(row []*counter) int { return row[0].n }
+
+func callAlias(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		alias := aliasOf(row)
+		copy(alias, []*counter{x})
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func callDestination(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		copy(aliasOf(row), []*counter{x})
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func callStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		fill(row, x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func safeCalls(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := []*counter{&counter{}}
+		fill(other, x)
+		fill(aliasOf(row), &counter{n: inspectRow(other)})
+		inspectRow(row)
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func (e *envelope) sneak() bool {
+	h := &envelope{inner: e.inner}
+	return h.inner.bump()
+}
+
+func (e *envelope) through() bool {
+	row := []*counter{e.inner}
+	return row[0].bump()
+}
+
+func (e *envelope) throughStore() bool {
+	h := &pocket{inner: &counter{}, spare: &counter{}}
+	h.inner = e.inner
+	return h.inner.bump()
+}
+
+func (e *envelope) throughSpare() bool {
+	h := &pocket{inner: e.inner, spare: &counter{}}
+	return h.spare.bump()
+}
+
+func localCarriers(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => {
+		e.sneak() // ERROR "const_view_mutation"
+		e.through() // ERROR "const_view_mutation"
+		e.throughStore() // ERROR "const_view_mutation"
+		return e.throughSpare()
+	})
+}
+
+type rowsHolder struct { row, other []*counter }
+var savedRow []*counter
+
+func holderStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := &rowsHolder{row: row}
+		h.row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func holderCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := &rowsHolder{}
+		h.row = row
+		copy(h.row, []*counter{x})
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func globalStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		savedRow = row
+		savedRow[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func independentHolder(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := &rowsHolder{row: row, other: []*counter{&counter{}}}
+		h.other[0] = x
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func pickCounter(cs ...*counter) *counter { return cs[1] }
+
+func variadicBorrow(xs []*counter) []*counter {
+	return xs.map(x => pickCounter(&counter{}, x)).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func variadicSpreadBorrow(xs []*counter) []*counter {
+	return xs.map(x => pickCounter([]*counter{&counter{}, x}...)).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func variadicFresh(xs []*counter) []*counter {
+	return xs.map(x => {
+		a := &counter{}
+		b := &counter{n: x.n}
+		return pickCounter(a, b)
+	}).filter(c => c.bump())
+}
+
+func variadicSpreadFresh(xs []*counter) []*counter {
+	return xs.map(x => pickCounter([]*counter{&counter{}, &counter{n: x.n}}...)).filter(c => c.bump())
+}
+
+type rowHolder struct{ row []*counter }
+
+func holderStructCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		copied := h
+		copied.row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func holderStructCopyOwned(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		copied := h
+		copied.row[0] = &counter{n: x.n}
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func arrayCopyStore(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		arr := [1][]*counter{{&counter{}}}
+		copied := arr
+		copied[0][0] = x
+		return arr[0]
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) rebindSpare() bool {
+	p.spare = p.inner
+	return true
+}
+
+func reboundSpare(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		p.rebindSpare()
+		return p.spare.bump() // ERROR "const_view_mutation"
+	})
+}
+
+func reboundSpareFresh(xs []int) []*pocket {
+	return xs.map(n => &pocket{inner: &counter{n: n}, spare: &counter{}}).filter(p => {
+		p.rebindSpare()
+		return p.spare.bump()
+	})
+}
+
+func newParamCopy(xs []counter) []*counter {
+	return xs.map(x => new(x)).filter(c => c.bump())
+}
+
+type shelf struct {
+	borrow, own *counter
+	*pocket
+}
+
+func promotedStore(xs []*counter) []shelf {
+	return xs.map(x => shelf{borrow: x, own: &counter{}, pocket: &pocket{inner: &counter{}, spare: &counter{}}}).filter(s => {
+		s.rebindSpare()
+		return s.own.bump()
+	})
+}
+
+func (h *holder) bumpPromoted() bool {
+	h.n++
+	return true
+}
+
+func promotedWrite(xs []*counter) []*holder {
+	return xs.map(x => &holder{counter: x, fresh: &counter{}}).filter(h => h.bumpPromoted()) // ERROR "const_view_mutation"
+}
+
+func promotedWriteOwned(xs []*counter) []*holder {
+	return xs.map(x => &holder{counter: &counter{}, fresh: x}).filter(h => h.bumpPromoted())
+}
+
+func promotedSelf(xs []*counter) []*counter {
+	return xs.map(x => (&holder{counter: x, fresh: &counter{}}).self()).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func promotedSelfOwned(xs []*counter) []*counter {
+	return xs.map(x => (&holder{counter: &counter{}, fresh: x}).self()).filter(c => c.bump())
+}
+
+func (e *envelope) rangeInner() bool {
+	for e.inner.n = range []int{0} {
+	}
+	return true
+}
+
+func rangeWrite(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.rangeInner()) // ERROR "const_view_mutation"
+}
+
+func rangeWriteBorrowed(xs []*envelope) []*envelope {
+	return xs.filter(e => e.rangeInner()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) toggleSpare() bool {
+	p.spare = p.inner
+	p.spare = &counter{}
+	return true
+}
+
+func toggledSpare(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => p.toggleSpare())
+}
+
+func (p *pocket) bumpThenReset() bool {
+	p.inner.n++
+	p.inner = &counter{}
+	return true
+}
+
+func (p *pocket) maybeReset(reset bool) bool {
+	if reset {
+		p.spare = &counter{}
+	}
+	return p.spare.bump()
+}
+
+func lateReset(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: x}).filter(p => {
+		p.bumpThenReset() // ERROR "const_view_mutation"
+		return p.maybeReset(false) // ERROR "const_view_mutation"
+	})
+}
+
+func earlierBump(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		p.spare.bump()
+		return p.rebindSpare()
+	})
+}
+
+func copiedField(xs []*counter) []*counter {
+	return xs.map(x => {
+		p := &pocket{inner: &counter{}, spare: &counter{}}
+		p.inner = x
+		p.spare = p.inner
+		return p.spare
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func copiedFieldLoop(xs []*counter) []*counter {
+	return xs.map(x => {
+		p := &pocket{inner: &counter{}, spare: &counter{}}
+		for range 2 {
+			p.spare = p.inner
+			p.inner = x
+		}
+		return p.spare
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func fillFromRebound(row []*counter, p *pocket, c *counter) {
+	p = &pocket{inner: c, spare: &counter{}}
+	row[0] = p.inner
+}
+
+func reboundParam(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		fillFromRebound(row, &pocket{inner: &counter{}, spare: &counter{}}, x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) setOther(c *counter) bool {
+	p = &pocket{inner: &counter{}, spare: &counter{}}
+	p.spare = c
+	return true
+}
+
+func reboundReceiver(xs []*counter) []*counter {
+	return xs.map(x => {
+		p := &pocket{inner: &counter{}, spare: &counter{}}
+		p.setOther(x)
+		return p.spare
+	}).filter(c => c.bump())
+}
+
+func spreadReplaced(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		h := rowsHolder{row: []*counter{&counter{}}}
+		c := rowsHolder{..h, row: []*counter{&counter{}}}
+		c.row[0] = x
+		return h.row
+	}).filter(row => row[0].bump())
+}
+
+func spreadShared(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		h := rowsHolder{row: []*counter{&counter{}}}
+		c := rowsHolder{..h}
+		c.row[0] = x
+		return h.row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+type envelopeRef struct{ ptr *envelope }
+
+func pointeeWrite(xs []*counter) []*envelope {
+	return xs.map(x => {
+		e := &envelope{inner: &counter{}}
+		h := envelopeRef{ptr: e}
+		*h.ptr = envelope{inner: x}
+		return e
+	}).filter(e => e.inner.bump()) // ERROR "const_view_mutation"
+}
+
+type nested struct{ inner rowsHolder }
+
+func nestedCopy(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		h := nested{inner: rowsHolder{row: []*counter{&counter{}}}}
+		copied := h
+		copied.inner.row = []*counter{x}
+		return h.inner.row
+	}).filter(row => row[0].bump())
+}
+
+func bumpWrapped(e *envelope) bool {
+	e.inner.n++
+	return true
+}
+
+func (e *envelope) wrapInner() bool {
+	return bumpWrapped(&envelope{inner: e.inner})
+}
+
+func (e *envelope) copyInner() bool {
+	return bumpWrapped(&envelope{inner: &counter{n: e.inner.n}})
+}
+
+func wrappedArgument(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.wrapInner()) // ERROR "const_view_mutation"
+}
+
+func copiedArgument(xs []*counter) []*envelope {
+	return xs.map(x => &envelope{inner: x}).filter(e => e.copyInner())
+}
+
+func fillHolder(h rowHolder, c *counter) { h.row[0] = c }
+func replaceRow(h rowHolder, c *counter) { h.row = []*counter{c} }
+func (h rowHolder) put(c *counter)       { h.row[0] = c }
+
+func helperHolder(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		fillHolder(h, x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func methodHolder(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		h.put(x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func replacedHolder(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{row: row}
+		replaceRow(h, x)
+		return row
+	}).filter(row => row[0].bump())
+}
+
+type node struct {
+	n     int
+	next  *node?
+	other *node?
+}
+
+func (p *node) bumpTree() bool {
+	p.n++
+	return p.next?.bumpTree() ?? true
+}
+
+func recursiveBorrow(xs []*node) []*node {
+	return xs.map(x => &node{next: x}).filter(p => p.bumpTree()) // ERROR "const_view_mutation"
+}
+
+func recursiveOwned(xs []*node) []*node {
+	return xs.map(x => &node{next: &node{other: x}}).filter(p => p.bumpTree())
+}
+
+type tally struct{ seen map[int]bool }
+
+func (t *tally) add(n int) {
+	if t.seen == nil {
+		t.seen = map[int]bool{}
+	}
+	t.seen[n] = true
+}
+
+func capturedTally(xs []int) []int {
+	var t tally
+	return xs.filter(n => {
+		t.add(n)
+		return true
+	})
+}
+
+func (r *rowHolder) bumpFirst() bool { return r.row[0].bump() }
+
+func capturedInput(xs []*counter) []*counter {
+	h := rowHolder{row: xs}
+	return xs.filter(x => h.bumpFirst()) // ERROR "const_view_mutation"
+}
+
+func capturedStored(xs []*counter) []*counter {
+	var h rowHolder
+	h.row = xs
+	return xs.filter(x => h.bumpFirst()) // ERROR "const_view_mutation"
+}
+
+func unrelatedPointer(xs []int, c *counter) []int {
+	return xs.filter(n => c.bump())
+}
+
+func aliasedElements(xs []counter, c *counter) []counter {
+	return xs.filter(x => c.bump()) // ERROR "const_view_mutation"
+}
+
+func aliasedPointers(xs []*counter, c *counter) []*counter {
+	return xs.filter(x => c.bump()) // ERROR "const_view_mutation"
+}
+
+func aliasedParts(xs []*int, c *counter) []*int {
+	return xs.filter(x => c.bump()) // ERROR "const_view_mutation"
+}
+
+type intHolder struct{ ptr *int }
+
+func (h *intHolder) bumpPtr() bool {
+	*h.ptr++
+	return true
+}
+
+func addressedElement(xs []int) []int {
+	h := intHolder{ptr: &xs[0]}
+	return xs.filter(n => h.bumpPtr()) // ERROR "const_view_mutation"
+}
+
+func spreadLiteral(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		h := rowHolder{..rowHolder{row: row}}
+		h.row[0] = x
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func reslicedCapture(xs []*counter) []*counter {
+	ys := xs
+	return xs.filter(x => {
+		ys = ys[:1]
+		return ys[0].bump() // ERROR "const_view_mutation"
+	})
+}
+
+type labeledCounter struct {
+	n int "label"
+}
+
+func (c *labeledCounter) bumpLabeled() bool {
+	c.n++
+	return true
+}
+
+func taggedAlias(xs []counter) []counter {
+	p := (*labeledCounter)(&xs[0])
+	return xs.filter(x => p.bumpLabeled()) // ERROR "const_view_mutation"
+}
+
+func (p *pocket) resetAfterRead() bool {
+	n := p.spare.n
+	p.spare = &counter{n: n}
+	return p.spare.bump()
+}
+
+func readThenReset(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: x}).filter(p => p.resetAfterRead())
+}
+
+func selectRebind(xs []*counter, in, out chan bool) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		select {
+		case <-in:
+			p.spare.bump() // ERROR "const_view_mutation"
+		case out <- p.rebindSpare():
+		default:
+		}
+		return true
+	})
+}
+
+
+func appendCarry(row []*counter, c *counter) []*counter { return append(row, c) }
+
+func appendCarried(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		row = appendCarry(row, x)
+		return row
+	}).filter(row => row[1].bump()) // ERROR "const_view_mutation"
+}
+
+func independentLocalAddress(xs []int) []int {
+	var total int
+	h := intHolder{ptr: &total}
+	return xs.filter(n => h.bumpPtr())
+}
+
+type byteHolder struct{ ptr *byte }
+
+func (h *byteHolder) bump() bool {
+	*h.ptr++
+	return true
+}
+
+func freshAddressCopy(xs []string) []string {
+	h := byteHolder{ptr: &xs[0][0]}
+	return xs.filter(x => h.bump())
+}
+
+func capturedFreshAssignment(xs []*counter) []*counter {
+	scratch := xs[0]
+	return xs.filter(x => {
+		scratch = &counter{n: x.n}
+		return scratch.bump()
+	})
+}
+
+type counters []*counter
+
+func (s *counters) bumpFirst() bool { return (*s)[0].bump() }
+
+func freshSliceView(xs []*counter) []*counter {
+	scratch := counters{&counter{}}[:]
+	return xs.filter(x => scratch.bumpFirst())
+}
+
+func selectOrderedBody(xs []*counter) []*pocket {
+	return xs.map(x => &pocket{inner: x, spare: &counter{}}).filter(p => {
+		select {
+		default:
+			p.spare.bump()
+			return p.rebindSpare()
+		}
+		return true
+	})
+}
+
+func appendOverwrite(row []*counter, c *counter) {
+	if len(row) != 0 {
+		_ = append(row[:len(row)-1], c)
+	}
+}
+
+func appendOverwritten(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		appendOverwrite(row, x)
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+func appendBacking(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := append(row[:0], x)
+		_ = other
+		return row
+	}).filter(row => row[0].bump()) // ERROR "const_view_mutation"
+}
+
+type wideSpread struct{ a, b, c, d *counter }
+
+func nestedSpreadAlias(xs []*counter) []*counter {
+	return xs.map(x => {
+		base := wideSpread{a: x, b: &counter{}, c: &counter{}, d: &counter{}}
+		w := wideSpread{..wideSpread{..wideSpread{..base}}}
+		return w.a
+	}).filter(c => c.bump()) // ERROR "const_view_mutation"
+}
+
+func sharedSliceView(xs []*counter) []*counter {
+	scratch := counters{&counter{}}[:]
+	shared := scratch
+	_ = shared
+	return xs.filter(x => scratch.bumpFirst()) // ERROR "const_view_mutation"
+}
+
+func appendAllocated(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		row := []*counter{&counter{}}
+		other := append(row[:0:0], x)
+		_ = other
+		return row
+	}).filter(row => row[0].bump())
+}
+
+func appendSpreadSeparate(xs []*counter) [][]*counter {
+	return xs.map(x => {
+		src := []*counter{&counter{}}
+		dst := []*counter{}
+		out := append(dst, src...)
+		out[0] = x
+		return src
+	}).filter(row => row[0].bump())
+}
+
+func savedAfterReassign(xs []*counter) []*counter {
+	scratch := xs[0]
+	return xs.filter(x => {
+		bump := scratch.bump
+		scratch = &counter{}
+		return bump() // ERROR "const_view_mutation"
+	})
+}
+
+
+func appendSpreadPointee(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		src := []*envelope{&envelope{inner: &counter{}}}
+		dst := []*envelope{}
+		out := append(dst, src...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func appendAllocatedPointee(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		src := []*envelope{&envelope{inner: &counter{}}}
+		out := append(src[:1:1], &envelope{inner: &counter{}})
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func loopSavedMethod(xs []*counter) []*counter {
+	return xs.filter(x => {
+		scratch := &counter{}
+		for i := 0; i < 2; i++ {
+			bump := scratch.bump
+			_ = bump() // ERROR "const_view_mutation"
+			scratch = x
+		}
+		return true
+	})
+}
+
+func appendSpreadStructCopy(xs []*counter) [][]envelope {
+	return xs.map(x => {
+		src := []envelope{{inner: &counter{}}}
+		dst := []envelope{}
+		out := append(dst, src...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump())
+}
+
+type linkCounter struct {
+	next *counter
+	n int
+}
+
+func (c *linkCounter) bump() bool { c.n++; return c.next != nil }
+
+type linkEnvelope struct{ inner *linkCounter }
+
+func appendSpreadStructPointee(xs []*counter) [][]linkEnvelope {
+	return xs.map(x => {
+		src := []linkEnvelope{{inner: &linkCounter{next: &counter{}}}}
+		dst := []linkEnvelope{}
+		out := append(dst, src...)
+		out[0].inner.next = x
+		return src
+	}).filter(row => row[0].inner.next.bump()) // ERROR "const_view_mutation"
+}
+
+func appendSpreadTypeParamPointee[S ~[]*envelope](xs []*counter, src S) []S {
+	return xs.map(x => {
+		dst := []*envelope{}
+		out := append(dst, S(src)...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func appendSpreadStructPointeeCallback(xs []*counter, update func(*linkEnvelope, *counter)) [][]linkEnvelope {
+	return xs.map(x => {
+		src := []linkEnvelope{{inner: &linkCounter{next: &counter{}}}}
+		dst := []linkEnvelope{}
+		out := append(dst, src...)
+		update(&out[0], x)
+		return src
+	}).filter(row => row[0].inner.next.bump()) // ERROR "const_view_mutation"
+}
+
+func repeatedSelfAppends(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		row := []*envelope{&envelope{inner: &counter{}}}
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row = append(row, &envelope{inner: &counter{}})
+		row[0].inner = x
+		return row
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}

@@ -1,0 +1,125 @@
+# Hold a prerequisite, not b's compiler: by the time compile runs, b's
+# action ID has already been assigned. The independent a link can proceed.
+go build -o $WORK/wrap$GOEXE wrap.go
+cd m
+env GOCACHE=$WORK/cache
+# Warm the toolchain outside the gate without saving a test result.
+go test -vet=off -count=1 -coverpkg=./... ./a
+env GODEBUG=gocachetest=1,gocachehash=1
+env GATE=$WORK/linked
+go test -vet=off -p=4 -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=parallel ./a ./b
+exists $WORK/held $WORK/linked
+stdout 'example.org/m/a\s+\S+\s+coverage: 50.0%'
+stderr 'testcache: example.org/m/a: save test ID'
+cp stderr parallel.trace
+env GATE=
+
+# b is last, so its link sees all coverage inputs even with one worker.
+go test -vet=off -p=1 -x -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=warm ./a ./b
+stdout -count=2 '\(cached\)'
+! stderr '[/\\]link(\.exe)? -o .*b\.test'
+
+# Prime a real one-package key. A partial lookup for a in the two-package
+# graph can now return a plausible hit, but the wrong coverage denominator.
+go test -vet=off -p=1 -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=one ./a
+stdout 'example.org/m/a\s+\S+\s+coverage: 100.0%'
+cp ../changed b/b.go
+go test -vet=off -p=1 -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=changed ./a ./b
+cp stderr serial.trace
+cp stdout serial.out
+go test -vet=off -p=1 -count=1 -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=forced ./a ./b
+stdout 'example.org/m/a\s+\S+\s+coverage: 33.3%'
+! stdout '\(cached\)'
+! grep '\(cached\)' serial.out
+grep 'example.org/m/a\s+\S+\s+coverage: 33.3%' serial.out
+cmp changed forced
+
+# Each of the two builds contributes once to the shared key, not once
+# per link/content lookup. A partial early hash adds a third input.
+grep -count=2 'HASH\[covermeta\]: "dep ' serial.trace
+grep -count=2 'HASH\[covermeta\]: "dep ' parallel.trace
+
+# An expired cached fragment must not merge on either lookup after
+# go clean -testcache. Compare count mode with an uncached run.
+go test -vet=off -p=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countfirst ./a ./b
+go clean -testcache
+go test -vet=off -p=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countsecond ./a ./b
+go test -vet=off -p=1 -count=1 -covermode=count -toolexec=$WORK/wrap$GOEXE -coverpkg=./... -coverprofile=countfresh ./a ./b
+cmp countsecond countfresh
+
+-- m/go.mod --
+module example.org/m
+
+go 1.23
+-- m/a/a.go --
+package a
+func A() int { return 1 }
+-- m/a/a_test.go --
+package a_test
+import (
+	"example.org/m/a"
+	"testing"
+)
+func TestA(t *testing.T) {
+	if a.A() != 1 { t.Fatal("A") }
+}
+-- m/b/dep/dep.go --
+package dep
+const N = 2
+-- m/b/b.go --
+package b
+import "example.org/m/b/dep"
+func B() int { return dep.N }
+-- changed --
+package b
+import "example.org/m/b/dep"
+func B() int {
+	n := dep.N
+	return n
+}
+-- m/b/b_test.go --
+package b_test
+import (
+	"example.org/m/b"
+	"testing"
+)
+func TestB(t *testing.T) {
+	if b.B() != 2 { t.Fatal("B") }
+}
+-- wrap.go --
+package main
+
+import (
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+func main() {
+	if gate := os.Getenv("GATE"); gate != "" && len(os.Args) > 2 && os.Args[2] != "-V=full" {
+		tool := strings.TrimSuffix(filepath.Base(os.Args[1]), ".exe")
+		switch tool + " " + os.Getenv("TOOLEXEC_IMPORTPATH") {
+		case "link example.org/m/a.test":
+			if err := os.WriteFile(gate, nil, 0600); err != nil { log.Fatal(err) }
+		case "compile example.org/m/b/dep":
+			if err := os.WriteFile(filepath.Join(filepath.Dir(gate), "held"), nil, 0600); err != nil { log.Fatal(err) }
+			tick := time.NewTicker(10 * time.Millisecond)
+			defer tick.Stop()
+			deadline := time.After(time.Minute)
+			for {
+				if _, err := os.Stat(gate); err == nil { break }
+				select {
+				case <-tick.C:
+				case <-deadline:
+					log.Fatal("a link blocked by unrelated b compilation")
+				}
+			}
+		}
+	}
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil { log.Fatal(err) }
+}

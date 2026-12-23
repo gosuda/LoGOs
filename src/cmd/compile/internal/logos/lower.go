@@ -83,6 +83,15 @@ func Lower(pkg *types2.Package, info *types2.Info, files []*syntax.File, src map
 	shared.composites, shared.compositeSeq = collectComposites(files, info)
 	shared.importedComposites = map[*types2.Var]*importedComposite{}
 	newCfExpander(shared, files, src) // comptime generics of every file, registered before any file lowers.
+	if pkg.Name() != "main" {
+		for _, def := range shared.ctExp.defs {
+			if def.obj != nil && def.obj.Exported() && !def.forward {
+				views := ctPackageViews{pkg: shared, instances: origins}
+				views.prove()
+				break
+			}
+		}
+	}
 	ctEjectBlanked = nil
 	ctEjectRetained = nil
 	capturedOptReceivers = nil

@@ -43,6 +43,7 @@ type Builder struct {
 	getVendorDir       func() string        // TODO(jitsu): remove this after we eliminate global module state
 	actionCache        map[cacheKey]*Action // a cache of already-constructed actions
 	vetPGOActions      map[cacheKey]*Action
+	shareVetFacts      bool
 	flagCache          map[cache.ActionID]bool   // a cache of supported compiler flags
 	gccCompilerIDCache map[string]cache.ActionID // cache for gccCompilerID
 
@@ -110,22 +111,24 @@ type Action struct {
 	Objdir           string         // directory for intermediate objects
 	Target           string         // goal of the action: the created package or executable
 	built            string         // the actual created package or executable
-	cachedExecutable string         // the cached executable, if CacheExecutable was set
+	cachedExecutable string         // set only after a successful executable cache write, empty when the write was skipped or failed.
 	actionID         cache.ActionID // cache ID of action input
 	buildID          string         // build ID of action output
 	exportID         string         // content ID of complete compiler export data (__.PKGDEF), if known
 	inputSnapshot    *inputSnapshot
 	early            *earlyCompile
+	cgoCache         *cgoCache
 	logosLinkPolicy  []byte
 
-	IgnoreFail      bool // whether to run f even if dependencies fail
-	buggyInstall    bool // is this a buggy install (see -linkshared)?
-	CacheExecutable bool // Whether to cache executables produced by link steps
-	VetxOnly        bool // Mode=="vet": only being called to supply info about dependencies
-	needVet         bool // Mode=="build": need to fill in vet config
-	needBuild       bool // Mode=="build": need to do actual build (can be false if needVet is true)
-	needFix         bool // Mode=="vet": need secondary target, a .zip file containing fixes
-	noSynthOwners   bool
+	IgnoreFail              bool // whether to run f even if dependencies fail
+	buggyInstall            bool // is this a buggy install (see -linkshared)?
+	CacheExecutable         bool // Whether to cache executables produced by link steps
+	CacheExecutableOptional bool // Whether caching the executable is optional: go run requests optional admission via DiskCache.PutExecutableOptional, and a skipped or failed optional write leaves cachedExecutable empty so the work file runs
+	VetxOnly                bool // Mode=="vet": only being called to supply info about dependencies
+	needVet                 bool // Mode=="build": need to fill in vet config
+	needBuild               bool // Mode=="build": need to do actual build (can be false if needVet is true)
+	needFix                 bool // Mode=="vet": need secondary target, a .zip file containing fixes
+	noSynthOwners           bool
 
 	vetCfg     *vetConfig // vet config
 	FixArchive string     // the created .zip file containing fixes (if needFix)
@@ -142,6 +145,14 @@ type Action struct {
 	traceSpan    *trace.Span
 }
 
+// DepsReady reports whether all of a's dependencies have finished successfully.
+// The scheduler publishes their results under b.exec before decrementing pending.
+func (b *Builder) DepsReady(a *Action) bool {
+	b.exec.Lock()
+	defer b.exec.Unlock()
+	return a.pending == 0 && a.Failed == nil
+}
+
 // BuildActionID returns the action ID section of a's build ID.
 func (a *Action) BuildActionID() string { return actionID(a.buildID) }
 
@@ -155,8 +166,10 @@ func (a *Action) BuildID() string { return a.buildID }
 // from Target when the result was cached.
 func (a *Action) BuiltTarget() string { return a.built }
 
-// CachedExecutable returns the cached executable, if CacheExecutable
-// was set and the executable could be cached, and "" otherwise.
+// CachedExecutable returns a path only after a successful write, and
+// "" when caching was not requested, an optional write was skipped
+// or failed, or a mandatory write failed, so callers fall back to
+// BuiltTarget.
 func (a *Action) CachedExecutable() string { return a.cachedExecutable }
 
 // An actionQueue is a priority queue of actions.
@@ -298,9 +311,12 @@ func NewBuilder(workDir string, getVendorDir func() string) *Builder {
 	b.logosRuntimeHooks = true
 
 	b.actionCache = make(map[cacheKey]*Action)
-	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 && cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+	if (cfg.CmdName == "vet" || cfg.CmdName == "fix") && len(cfg.BuildToolexec) == 0 {
 		if tool, err := base.ToolPath(cfg.CmdName); err == nil && tool == VetTool {
-			b.vetPGOActions = make(map[cacheKey]*Action)
+			b.shareVetFacts = true
+			if cfg.BuildPGO != "auto" && cfg.BuildPGO != "off" {
+				b.vetPGOActions = make(map[cacheKey]*Action)
+			}
 		}
 	}
 	b.gccToolIDCache = make(map[string]string)
@@ -578,11 +594,6 @@ type checkCacheProvider struct {
 // The actor to check the cache to determine what work needs to be done for the action.
 // It checks the cache and sets the need bits depending on the build mode and what's available
 // in the cache, so the cover and compile actions know what to do.
-// Currently, we don't cache the outputs of the individual actions composing the build
-// for a single package (such as the output of the cover actor) separately from the
-// output of the final build, but if we start doing so, we could schedule the run cgo
-// and cgo compile actions earlier because they wouldn't depend on the builds of the
-// dependencies of the package they belong to.
 type checkCacheActor struct {
 	covMetaFileName string
 	buildAction     *Action
@@ -598,6 +609,9 @@ func (cca *checkCacheActor) Act(b *Builder, ctx context.Context, a *Action) erro
 	pr, err := b.checkCacheForBuild(a, buildAction, cca.covMetaFileName)
 	if err == nil {
 		a.Provider = pr
+	}
+	if err == nil {
+		a.cgoCache = buildAction.cgoCache
 	}
 	if early := buildAction.early; early != nil {
 		if err == nil && pr.need != 0 {
@@ -647,6 +661,7 @@ func (c runCgoActor) Act(b *Builder, ctx context.Context, a *Action) error {
 	for _, a1 := range a.Deps {
 		if pr, ok := a1.Provider.(*checkCacheProvider); ok {
 			cacheProvider = pr
+			a.cgoCache = a1.cgoCache
 			break
 		}
 	}
@@ -673,6 +688,7 @@ func (c cgoCompileActor) Act(b *Builder, ctx context.Context, a *Action) error {
 		return nil // cgo was not needed. do nothing.
 	}
 	a.nonGoOverlay = pr.nonGoOverlay
+	a.cgoCache = a.Deps[0].cgoCache
 	buildAction := a.triggers[0].triggers[0] // cgo compile -> cgo collect -> build
 
 	a.actionID = cache.Subkey(buildAction.actionID, "cgo compile "+c.file) // buildAction's action id was computed by the check cache action.
@@ -778,9 +794,6 @@ func (b *Builder) CompileAction(mode, depMode BuildMode, p *load.Package) *Actio
 			a.Deps = append(a.Deps, coverAction)
 		}
 
-		// Create actions to run swig and cgo if needed. These actions always run in the
-		// same go build invocation as the build action and their actions are not cached
-		// separately, so they can use the same objdir.
 		if p.UsesCgo() || p.UsesSwig() {
 			deps := []*Action{cacheAction}
 			if coverAction != nil {
@@ -933,6 +946,9 @@ func (b *Builder) VetAction(s *modload.Loader, mode, depMode BuildMode, needFix 
 }
 
 func (b *Builder) vetAction(s *modload.Loader, mode, depMode BuildMode, p *load.Package) *Action {
+	if b.shareVetFacts && p.Internal.VetFactsOrigin != nil {
+		p = p.Internal.VetFactsOrigin
+	}
 	// Construct vet action.
 	a := b.cacheAction("vet", p, func() *Action {
 		compileMode := mode | ModeVetOnly

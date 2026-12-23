@@ -298,7 +298,7 @@ func trimpathInvariant(p *load.Package) bool {
 
 func linkOnlyVCS(p *load.Package) bool {
 	return cfg.BuildToolchainName == "gc" && !cfg.BuildLinkshared &&
-		(cfg.BuildBuildmode == "default" || cfg.BuildBuildmode == "exe") &&
+		(ldBuildmode == "exe" || ldBuildmode == "pie") &&
 		p.Name == "main" && !p.Internal.ForceLibrary && !p.IsTestOnly()
 }
 
@@ -667,6 +667,9 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			}
 			return &checkCacheProvider{need: 0}, nil
 		}
+		if p.UsesCgo() {
+			buildAction.cgoCache, actionID = b.newCgoCache(buildAction, actionID)
+		}
 		if b.useCache(buildAction, actionID, p.Target, need&needBuild != 0 && !b.quietVetCompile(buildAction)) {
 			// We found the main output in the cache.
 			// If we don't need any other outputs, we can stop.
@@ -674,6 +677,7 @@ func (b *Builder) checkCacheForBuild(a, buildAction *Action, covMetaFileName str
 			// Remember that we might have them in cache
 			// and check again after we create a.Objdir.
 			cachedBuild = true
+			buildAction.cgoCache = nil
 			buildAction.output = []byte{} // start saving output in case we miss any cache results
 			need &^= needBuild
 			if b.NeedExport {
@@ -990,6 +994,11 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		}
 		cgoObjects = append(cgoObjects, outObj...)
 		gofiles = append(gofiles, outGo...)
+		if a.cgoCache != nil {
+			if err := a.cgoCache.finish(a); err != nil {
+				return err
+			}
+		}
 
 		switch cfg.BuildBuildmode {
 		case "c-archive", "c-shared":
@@ -1413,6 +1422,7 @@ type vetConfig struct {
 	GoFiles      []string // absolute paths to package source files
 	NonGoFiles   []string // absolute paths to package non-Go files
 	IgnoredFiles []string // absolute paths to ignored source files
+	overlayFiles []string
 
 	Module      *analysis.Module  // module information, if any
 	ImportMap   map[string]string // map import path in source code to package path
@@ -1468,18 +1478,21 @@ func buildVetConfig(a *Action, srcfiles []string, vetDeps []*Action) {
 	// so that vet's error messages will use absolute paths,
 	// so that we can reformat them relative to the directory
 	// in which the go command is invoked.
+	goAbs := mkAbsFiles(a.Package.Dir, gofiles)
+	nonGoAbs := mkAbsFiles(a.Package.Dir, nongofiles)
 	vcfg := &vetConfig{
 		ID:           a.Package.ImportPath,
 		Compiler:     cfg.BuildToolchainName,
 		Dir:          a.Package.Dir,
-		GoFiles:      actualFiles(mkAbsFiles(a.Package.Dir, gofiles)),
-		NonGoFiles:   actualFiles(mkAbsFiles(a.Package.Dir, nongofiles)),
-		IgnoredFiles: actualFiles(mkAbsFiles(a.Package.Dir, ignored)),
+		GoFiles:      actualFiles(goAbs),
+		NonGoFiles:   actualFiles(nonGoAbs),
+		IgnoredFiles: mkAbsFiles(a.Package.Dir, ignored),
 		ImportPath:   a.Package.ImportPath,
 		ImportMap:    make(map[string]string),
 		PackageFile:  make(map[string]string),
 		Standard:     make(map[string]bool),
 	}
+	logosVetOverlayFiles(vcfg, goAbs, nonGoAbs)
 	vcfg.GoVersion = "go" + gover.Local()
 	if a.Package.Module != nil {
 		v := a.Package.Module.GoVersion
@@ -1632,6 +1645,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 	fmt.Fprintf(h, "vetflags %q\n", vetFlags)
 
 	fmt.Fprintf(h, "pkg %q\n", a.Deps[0].actionID)
+	logosVetHashOverlay(h, vcfg.overlayFiles)
+	ignoredUnreadable := logosSnapshotVetIgnored(h, a, vcfg)
+	if len(vcfg.IgnoredFiles) != 0 {
+		defer func() { a.inputSnapshot = nil }()
+	}
 	for _, a1 := range a.Deps {
 		if a1.Mode == "vet" && a1.built != "" {
 			fmt.Fprintf(h, "vetout %q %s\n", a1.Package.ImportPath, b.fileHash(a1.built))
@@ -1643,9 +1661,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		stdoutKey     = cache.Subkey(id, "stdout")  // for .stdout file
 		fixArchiveKey = cache.Subkey(id, "fix.zip") // for .fix.zip file
 	)
+	cacheDiagnostics := a.inputSnapshot != nil && !ignoredUnreadable && !cfg.BuildN && !a.needFix && !vcfg.VetxOnly &&
+		VetTool == base.Tool("vet") && len(cfg.BuildToolexec) == 0
 
 	// Check the cache; -a forces a rebuild.
-	if !cfg.BuildA {
+	if !cfg.BuildA && !ignoredUnreadable {
 		c := cache.Default()
 
 		// There may be multiple artifacts in the cache.
@@ -1657,6 +1677,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		// Obtain location of cached .vetx file.
 		vetxFile, _, err := cache.GetFile(c, id)
 		if err != nil {
+			if cacheDiagnostics {
+				if out, ok := logosVetCachedDiagnostics(c, cache.Subkey(id, "diagnostics")); ok {
+					return sh.reportCmd(a.Package.ImportPath, a.Package.Dir, out, errors.New("vet diagnostics"))
+				}
+			}
 			goto cachemiss
 		}
 
@@ -1684,6 +1709,11 @@ func (b *Builder) vet(ctx context.Context, a *Action) error {
 		return nil
 	}
 cachemiss:
+	if a.inputSnapshot != nil {
+		if err := a.inputSnapshot.captureFileInfo(); err != nil {
+			return err
+		}
+	}
 
 	js, err := json.MarshalIndent(vcfg, "", "\t")
 	if err != nil {
@@ -1706,12 +1736,15 @@ cachemiss:
 		panic("VetTool unset")
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg"); err != nil {
-		return err
-	}
-
-	if file := changedInput(a.Deps[0]); file != "" {
+	out, runErr := sh.runOut(p.Dir, env, cfg.BuildToolexec, tool, vetFlags, a.Objdir+"vet.cfg")
+	if file := logosVetChangedInput(a); file != "" {
 		return fmt.Errorf("input changed during build: %s", file)
+	}
+	if err := sh.reportCmd(p.ImportPath, p.Dir, out, runErr); err != nil {
+		if cacheDiagnostics {
+			logosVetPutDiagnostics(id, out, vcfg.VetxOutput)
+		}
+		return err
 	}
 
 	facts, err := os.Open(vcfg.VetxOutput)
@@ -1740,7 +1773,7 @@ cachemiss:
 		return err
 	}
 
-	if facts == nil || (a.needFix && archive == nil) {
+	if ignoredUnreadable || facts == nil || (a.needFix && archive == nil) {
 		return nil
 	}
 	if _, err := stdout.Seek(0, io.SeekStart); err != nil {
@@ -2631,16 +2664,21 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		}
 	}
 
-	// Tell gcc to not insert truly random numbers into the build process
-	// this ensures LTO won't create random numbers for symbols.
-	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
-		flags = append(flags, "-frandom-seed="+buildid.HashToString(a.actionID))
-	}
-
 	overlayPath := file
 	if p, ok := a.nonGoOverlay[overlayPath]; ok {
 		overlayPath = p
 	}
+	entry, restored := b.restoredCgoObject(a, compiler, flags, overlayPath, outfile)
+	if restored {
+		return nil
+	}
+
+	// Tell gcc to not insert truly random numbers into the build process
+	// this ensures LTO won't create random numbers for symbols.
+	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
+		flags = append(flags, "-frandom-seed="+buildid.HashToString(cgoObjectSeed(a, entry)))
+	}
+
 	output, err := sh.runOut(filepath.Dir(overlayPath), b.cCompilerEnv(), compiler, flags, "-o", outfile, "-c", filepath.Base(overlayPath))
 
 	// On FreeBSD 11, when we pass -g to clang 3.8 it
@@ -2668,6 +2706,7 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		err = errors.New("warning promoted to error")
 	}
 
+	publishCgoObject(entry, outfile, output, err)
 	return sh.reportCmd("", "", output, err)
 }
 
@@ -2874,7 +2913,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
 	compilerID, cacheOK := b.gccCompilerID(compiler[0])
-	argsWithoutOutput := cmdArgs[:len(cmdArgs)-1]
+	argsWithoutOutput := logosFlagKeyArgs(cmdArgs[:len(cmdArgs)-1], b.WorkDir)
 	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
@@ -3361,7 +3400,7 @@ func (b *Builder) runCgo(ctx context.Context, a *Action, pcCFLAGS, pcLDFLAGS []s
 		cgoflags = append(cgoflags, "-trimpath", strings.Join(trimpath, ";"))
 	}
 
-	if err := sh.run(p.Dir, p.ImportPath, cgoenv, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, cgoflags, ldflagsOption, "--", cgoCPPFLAGS, cgoCFLAGS, cgofiles); err != nil {
+	if err := b.runCgoGeneration(a, sh, objdir, cgoExe, cgoGeneration{cgoenv, cgoflags, ldflagsOption, cgoCPPFLAGS, cgoCFLAGS, cgofiles}, gofiles, cfiles); err != nil {
 		return err
 	}
 

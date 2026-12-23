@@ -280,7 +280,7 @@ def test_profiles_preserve_default_core_builds_and_match_plugin(
         if selected.case.id == "xxhash-plugin-cgo":
             assert env["GOEXPERIMENT"] == "none"
         else:
-            assert "GOEXPERIMENT" not in env
+            assert env["GOEXPERIMENT"] == ""
         for stage in ("oracle", "go", "logos"):
             command = make_command(selected, stage, binary)
             assert ("-O=1" in command) is (

@@ -1,0 +1,163 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+cd m
+go build -o $WORK/check$GOEXE ../check.go
+go build -o $WORK/wrap$GOEXE ../wrap.go
+mkdir $WORK/dest
+mkdir $WORK/gotmp
+cp ../marker $WORK/dest/logoseject-variant-neighbor
+env GOTMPDIR=$WORK/gotmp
+# Helpers parse -toolexec from GOFLAGS only when they run as logos build,
+# which is what an overlaid -emit-go spawns.
+env GOFLAGS='"-toolexec='$WORK/wrap$GOEXE'"'
+
+# Kill the real zulu helper mid-compile, after the alpha helper finished.
+env LOGOS_TEST_VARIANT_FAULT=cancel
+env LOGOS_TEST_VARIANT_CANCELED=$WORK/canceled
+! logos build -overlay=overlay.json -emit-go=$WORK/dest/out .
+exists $WORK/canceled
+stderr 'variant eject .*tags="zulu" failed:'
+[!GOOS:windows] [!GOOS:plan9] stderr 'tags="zulu" failed: signal: killed'
+exec $WORK/check$GOEXE $WORK/dest
+cmp ../marker $WORK/dest/logoseject-variant-neighbor
+
+# Corrupt the finished alpha helper's state before the parent absorbs it.
+env LOGOS_TEST_VARIANT_FAULT=absorb
+! logos build -overlay=overlay.json -emit-go=$WORK/dest/out .
+stderr 'logos eject: decode variant inventory .*0\.state'
+exec $WORK/check$GOEXE $WORK/dest
+cmp ../marker $WORK/dest/logoseject-variant-neighbor
+
+# A cleanup error is reported after, not instead of, the original failure.
+[GOOS:windows] stop
+[GOOS:plan9] stop
+[root] stop
+env LOGOS_TEST_VARIANT_FAULT=cleanup
+! logos build -overlay=overlay.json -emit-go=$WORK/dest/out .
+stderr '(?s)injected compile failure.*variant eject [^\n]*tags="zulu" failed:.*logos eject: remove variant scratch [^\n]*permission denied'
+! exists $WORK/dest/out
+cmp ../marker $WORK/dest/logoseject-variant-neighbor
+
+-- marker --
+keep
+-- m/go.mod --
+module example.com/faults
+
+go 1.27
+-- m/main.lgo --
+package main
+
+func main() {}
+-- m/first.lgo --
+//go:build alpha
+
+package main
+
+func First() {}
+-- m/second.lgo --
+//go:build zulu
+
+package main
+
+func Second() {}
+-- m/overlay.json --
+{"Replace":{"second.lgo":".overlay/second.lgo"}}
+-- m/.overlay/second.lgo --
+//go:build zulu
+
+package main
+
+func Replacement() {}
+-- wrap.go --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+func main() {
+	args := os.Args[1:]
+	p := slices.Index(args, "-p")
+	if os.Getenv("LOGOSEJECT_TAGS") == "zulu" && strings.TrimSuffix(filepath.Base(args[0]), ".exe") == "compile" && p >= 0 && args[p+1] == "main" {
+		inject(os.Getenv("LOGOS_TEST_VARIANT_FAULT"))
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.ExitCode())
+		}
+		fail(err)
+	}
+}
+
+func inject(fault string) {
+	finished, err := filepath.Glob(filepath.Join(os.Getenv("LOGOSEJECT_SCRATCH"), "logoseject-variant*", "0.state", "packages.json"))
+	if err != nil || len(finished) != 1 {
+		fail(fmt.Errorf("finished variant state: %q, %v", finished, err))
+	}
+	switch fault {
+	case "cancel":
+		if err := os.WriteFile(os.Getenv("LOGOS_TEST_VARIANT_CANCELED"), nil, 0o666); err != nil {
+			fail(err)
+		}
+		helper, err := os.FindProcess(os.Getppid())
+		if err != nil {
+			fail(err)
+		}
+		if err := helper.Kill(); err != nil {
+			fail(err)
+		}
+		os.Exit(1)
+	case "absorb":
+		if err := os.Truncate(finished[0], 0); err != nil {
+			fail(err)
+		}
+	case "cleanup":
+		locked := filepath.Join(filepath.Dir(filepath.Dir(finished[0])), "locked")
+		if err := os.Mkdir(locked, 0o700); err != nil {
+			fail(err)
+		}
+		if err := os.WriteFile(filepath.Join(locked, "file"), nil, 0o600); err != nil {
+			fail(err)
+		}
+		if err := os.Chmod(locked, 0o500); err != nil {
+			fail(err)
+		}
+		fail(errors.New("injected compile failure"))
+	default:
+		fail(fmt.Errorf("unknown fault %q", fault))
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, err)
+	os.Exit(1)
+}
+-- check.go --
+package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	entries, err := os.ReadDir(os.Args[1])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	if len(entries) != 1 || entries[0].Name() != "logoseject-variant-neighbor" {
+		fmt.Fprintln(os.Stderr, "unexpected scratch contents:", entries)
+		os.Exit(1)
+	}
+}

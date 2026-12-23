@@ -6,10 +6,12 @@ package test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"internal/testenv"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -153,6 +155,52 @@ func TestCompactSymbolicChdir(t *testing.T) {
 	}
 }
 
+func TestCompactSymbolicParentChdir(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOOS == "plan9" {
+		t.Skip("test requires symlink parent traversal")
+	}
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	outside := t.TempDir()
+	target := filepath.Join(outside, "target")
+	if err := os.Mkdir(target, 0777); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(outside, "working")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	raw := fmt.Appendf(nil, "%schdir %s/..\n", testlogMagic, link)
+	for i := range testInputOmitMin {
+		raw = fmt.Appendf(raw, "stat data/fixture/f%05d\n", i)
+	}
+	saved := compactInputs(t, a, raw)
+	if bytes.Contains(saved, []byte("skip ")) {
+		t.Fatalf("records below a symbolic parent directory omitted: %q", saved)
+	}
+	before := inputsID(t, a, saved, nil)
+	fixture := filepath.Join(a.Package.Dir, "data", "fixture")
+	if err := os.MkdirAll(fixture, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(a.Package.Dir, "data"), link); err != nil {
+		t.Fatal(err)
+	}
+	moved, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil)
+	if moved != want || moved == before {
+		t.Fatalf("after fixture moved into module: compact %x, raw %x, before %x", moved, want, before)
+	}
+	if err := os.WriteFile(filepath.Join(fixture, "f00000"), []byte("changed"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	if got := inputsID(t, a, saved, nil); got == moved {
+		t.Fatal("changing fixture inside module did not change ID")
+	}
+}
+
 func TestCompactInheritedInputs(t *testing.T) {
 	testenv.MustHaveSymlink(t)
 	orig, logos, direct := cfg.OrigEnv, cfg.Logos, cfg.DirectLogos
@@ -209,6 +257,202 @@ func TestCompactInheritedInputs(t *testing.T) {
 	}
 	if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want || got == before {
 		t.Fatalf("after retarget under root: compact %x, raw %x, before %x", got, want, before)
+	}
+}
+
+func TestCompactOmittedDirectory(t *testing.T) {
+	testenv.MustHaveSymlink(t)
+	a := compactAction(t.TempDir())
+	inside := filepath.Join(a.Package.Dir, "input")
+	if err := os.WriteFile(inside, []byte("inside"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(inside, old, old); err != nil {
+		t.Fatal(err)
+	}
+	log := func(dir string) []byte {
+		raw := fmt.Appendf(nil, "%sstat input\ngetenv COMPACT_ENV\nstat %s\n", testlogMagic, filepath.Join(dir, filepath.Base(a.Package.Dir)))
+		for i := range 2000 {
+			raw = fmt.Appendf(raw, "stat %s\n", filepath.Join(dir, fmt.Sprintf("f%05d", i)))
+		}
+		return raw
+	}
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mkdir := func(t *testing.T, dir string) {
+		t.Helper()
+		if err := os.Mkdir(dir, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rejected := func(t *testing.T, saved []byte) {
+		t.Helper()
+		if id, err := computeTestInputsID(t.Context(), a, saved, nil); err != errTestInputsMoved || id != (cache.ActionID{}) {
+			t.Fatalf("replay: ID %x, error %v; want zero ID, %v", id, err, errTestInputsMoved)
+		}
+	}
+	same := func(t *testing.T, raw, saved []byte) {
+		t.Helper()
+		if got, want := inputsID(t, a, saved, nil), inputsID(t, a, raw, nil); got != want {
+			t.Fatalf("compact replay ID %x, raw %x", got, want)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		move func(t *testing.T, dir string)
+		miss bool
+	}{
+		{"removed", func(t *testing.T, dir string) {
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+		{"symlink outside", func(t *testing.T, dir string) {
+			symlink(t, t.TempDir(), filepath.Join(dir, "f00007"))
+		}, false},
+		{"missing name into root", func(t *testing.T, dir string) {
+			symlink(t, inside, filepath.Join(dir, "f00007"))
+		}, true},
+		{"directory into root", func(t *testing.T, dir string) {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, a.Package.Dir, dir)
+		}, true},
+		{"directory onto root parent", func(t *testing.T, dir string) {
+			if err := os.Remove(dir); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, filepath.Dir(a.Package.Dir), dir)
+		}, true},
+		{"parent into root", func(t *testing.T, dir string) {
+			if err := os.RemoveAll(filepath.Dir(dir)); err != nil {
+				t.Fatal(err)
+			}
+			mkdir(t, filepath.Join(a.Package.Dir, filepath.Base(dir)))
+			symlink(t, a.Package.Dir, filepath.Dir(dir))
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "parent", "dir")
+			mkdir(t, filepath.Dir(dir))
+			mkdir(t, dir)
+			raw := log(dir)
+			saved := compactInputs(t, a, raw)
+			const block = 4096
+			if len(raw) <= 16*block || len(saved) > block {
+				t.Fatalf("saved %d of %d bytes, want one %d-byte block", len(saved), len(raw), block)
+			}
+			tc.move(t, dir)
+			if tc.miss {
+				rejected(t, saved)
+			} else {
+				same(t, raw, saved)
+			}
+		})
+	}
+	t.Run("already linked into root", func(t *testing.T) {
+		dir := t.TempDir()
+		symlink(t, inside, filepath.Join(dir, "f00007"))
+		raw := log(dir)
+		saved := compactInputs(t, a, raw)
+		if !bytes.Contains(saved, []byte("stat+ f00007\n")) {
+			t.Fatalf("link record omitted: %q", saved[:min(len(saved), 200)])
+		}
+		same(t, raw, saved)
+	})
+}
+
+func setTestInputDirScan(t *testing.T, batch, limit int) {
+	t.Helper()
+	previousBatch, previousLimit := testInputDirScanBatch, testInputDirScanLimit
+	t.Cleanup(func() { testInputDirScanBatch, testInputDirScanLimit = previousBatch, previousLimit })
+	testInputDirScanBatch, testInputDirScanLimit = batch, limit
+}
+
+type testInputCancelContext struct {
+	context.Context
+	checks int
+}
+
+func (c *testInputCancelContext) Err() error {
+	if c.checks <= 0 {
+		return context.Canceled
+	}
+	c.checks--
+	return nil
+}
+
+func TestCompactOmittedDirectoryScanLimit(t *testing.T) {
+	setTestInputDirScan(t, 8, 24)
+	a := compactAction(t.TempDir())
+	for _, tc := range []struct {
+		name  string
+		files int
+		miss  bool
+	}{
+		{"within limit", testInputDirScanLimit, false},
+		{"over limit", testInputDirScanLimit + 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "dir")
+			if err := os.Mkdir(dir, 0777); err != nil {
+				t.Fatal(err)
+			}
+			for i := range tc.files {
+				if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("f%05d", i)), nil, 0666); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raw := bytes.Clone(testlogMagic)
+			for i := range testInputOmitMin {
+				raw = fmt.Appendf(raw, "stat %s\n", filepath.Join(dir, fmt.Sprintf("f%05d", i)))
+			}
+			saved := compactInputs(t, a, raw)
+			if got, want := bytes.Contains(saved, []byte("skip "+dir+"\n")), !tc.miss; got != want {
+				t.Fatalf("skip record present %v, want %v; log:\n%s", got, want, saved)
+			}
+			_, err := computeTestInputsID(t.Context(), a, fmt.Appendf(nil, "%sskip %s\n", testlogMagic, dir), nil)
+			if (err == errTestInputsMoved) != tc.miss {
+				t.Fatalf("replay of skip record: %v", err)
+			}
+		})
+	}
+}
+
+func TestCompactOmittedDirectoryScanCanceled(t *testing.T) {
+	setTestInputDirScan(t, 4, 1024)
+	a := compactAction(t.TempDir())
+	dir := filepath.Join(t.TempDir(), "dir")
+	if err := os.Mkdir(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	raw := bytes.Clone(testlogMagic)
+	for i := range testInputOmitMin {
+		name := filepath.Join(dir, fmt.Sprintf("f%05d", i))
+		if err := os.WriteFile(name, nil, 0666); err != nil {
+			t.Fatal(err)
+		}
+		raw = fmt.Appendf(raw, "stat %s\n", name)
+	}
+	for batches := range testInputOmitMin / testInputDirScanBatch {
+		ctx := &testInputCancelContext{Context: t.Context(), checks: batches}
+		if skipped, err := testInputDirSkipped(ctx, dir, a.Package.Dir); skipped || err != context.Canceled {
+			t.Fatalf("canceled after %d batches: skipped %v, %v", batches, skipped, err)
+		}
+	}
+	saved := bytes.NewBuffer(bytes.Clone(raw))
+	ctx := &testInputCancelContext{Context: t.Context(), checks: 1}
+	if err := omitSkippedTestInputs(ctx, a.Package.Dir, a.Package.Dir, saved); err != context.Canceled {
+		t.Fatalf("canceled save: %v", err)
+	}
+	if !bytes.Equal(saved.Bytes(), raw) {
+		t.Fatalf("canceled save rewrote log:\n%s", saved.Bytes())
 	}
 }
 

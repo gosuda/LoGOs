@@ -1230,25 +1230,37 @@ func (s *logosRecvScan) rangeClause(rc *syntax.RangeClause) {
 			}
 		}
 	}
-	for _, e := range syntax.UnpackListExpr(rc.Lhs) {
+	for i, e := range syntax.UnpackListExpr(rc.Lhs) {
+		tainted := xTainted && !LogosReferenceFree(s.check.Info.TypeOf(e))
+		if i == 0 {
+			switch s.check.logosUnderlying(rc.X).(type) {
+			case *Basic, *Slice, *Array, *Pointer:
+				tainted = false
+			}
+		}
 		name, ok := syntax.Unparen(e).(*syntax.Name)
-		if !ok || name == nil || name.Value == "_" {
+		if !ok {
+			s.exprEffects(e)
+			s.store(e, tainted)
+			continue
+		}
+		if name == nil || name.Value == "_" {
 			continue
 		}
 		obj, isVar := s.resolve(name).(*Var)
 		if !isVar || obj == nil || obj.IsField() {
-			if xTainted {
+			if tainted {
 				s.markRoot()
 			}
 			continue
 		}
 		if s.isPackageVar(obj) {
-			if xTainted {
+			if tainted {
 				s.markRoot()
 			}
 			continue
 		}
-		if xTainted && s.varTypeBearing(obj) {
+		if tainted && s.varTypeBearing(obj) {
 			s.taintVar(obj)
 		}
 	}
@@ -1334,6 +1346,48 @@ func (check *Checker) logosDeferReadonlyCheck(fn *Func, pos syntax.Pos, baseExpr
 		pos:      pos,
 		baseExpr: baseExpr,
 		name:     name,
+	})
+}
+
+func (check *Checker) logosSamePackagePointerMethod(fn *Func) bool {
+	if check == nil || check.pkg == nil || fn == nil {
+		return false
+	}
+	decl := fn.Origin()
+	if decl == nil {
+		return false
+	}
+	if decl.Pkg() != check.pkg {
+		return false
+	}
+	return decl.hasPtrRecv()
+}
+
+type logosChainReadonlyDeferred struct {
+	check *Checker
+	fn    *Func
+	pos   syntax.Pos
+	name  string
+}
+
+func (d *logosChainReadonlyDeferred) cleanup() {
+	if d == nil || d.check == nil || d.fn == nil {
+		return
+	}
+	if !d.check.logosReceiverReadonly(d.fn) {
+		d.check.errorf(d.pos, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, d.name)
+	}
+}
+
+func (check *Checker) logosDeferChainReadonlyCheck(fn *Func, pos syntax.Pos, name string) {
+	if check == nil || fn == nil {
+		return
+	}
+	check.needsCleanup(&logosChainReadonlyDeferred{
+		check: check,
+		fn:    fn,
+		pos:   pos,
+		name:  name,
 	})
 }
 
