@@ -822,6 +822,85 @@ def target_profile(
     return profile
 
 
+def probe_locations(
+    probe: dict[str, object], binary: Path, evidence: Path
+) -> tuple[Path, Path]:
+    command = (str(binary), "env", "-json", "GOROOT", "GOTOOLDIR")
+    output = Path(string(probe["stdout"])).resolve(strict=True)
+    if (
+        probe["command"] not in (command, list(command))
+        or probe["timed_out"] is not False
+        or probe["error"] != ""
+        or type(probe["returncode"]) is not int
+        or probe["returncode"] != 0
+        or not output.is_relative_to(evidence.resolve())
+        or not output.is_file()
+        or file_hash(output) != probe["stdout_sha256"]
+    ):
+        raise ValueError(f"invalid toolchain probe for {binary}")
+    locations = obj(decode(output.read_text(encoding="utf-8")))
+    return Path(string(locations["GOROOT"])), Path(string(locations["GOTOOLDIR"]))
+
+
+def installed_executable(tool: dict[str, object], path: Path) -> Path:
+    if (
+        tool["path"] != str(path)
+        or not path.is_file()
+        or not os.access(path, os.X_OK)
+        or tool["sha256"] != file_hash(path)
+    ):
+        raise ValueError(f"missing or changed executable: {path}")
+    return path
+
+
+def installation(
+    report: dict[str, object], role: str, evidence: Path
+) -> tuple[Path, ...]:
+    try:
+        driver = obj(obj(report["tools"])[role])
+        binary = installed_executable(driver, Path(string(driver["path"])))
+        version = obj(obj(report["versions"])[role])
+        identity = obj(version["toolchain"])
+        root, directory = probe_locations(obj(identity["run"]), binary, evidence)
+        if (
+            not root.is_absolute()
+            or not directory.is_absolute()
+            or not root.is_dir()
+            or str(root) != identity["goroot"]
+            or binary != binary.resolve(strict=True)
+            or not directory.resolve(strict=True).is_relative_to(root.resolve())
+        ):
+            raise ValueError(f"invalid {role} installation")
+        installed = obj(identity["tools"])
+        suffix = ".exe" if os.name == "nt" else ""
+        return (
+            root,
+            binary,
+            installed_executable(obj(installed["compile"]), directory / ("compile" + suffix)),
+            installed_executable(obj(installed["link"]), directory / ("link" + suffix)),
+        )
+    except (KeyError, TypeError, OSError) as exc:
+        raise ValueError(f"incomplete {role} toolchain identity") from exc
+
+
+def check_reference(
+    report: dict[str, object], candidates: tuple[str, ...], evidence: Path
+) -> None:
+    stock = installation(report, "oracle", evidence)
+    for role in candidates:
+        candidate = installation(report, role, evidence)
+        if any(path.samefile(other) for path in candidate for other in stock):
+            raise ValueError(f"{role} shares the stock Go installation")
+
+
+def stock_go_bin(report: dict[str, object], evidence: Path) -> Path:
+    root = installation(report, "oracle", evidence)[0]
+    binary = root / "bin" / ("go.exe" if os.name == "nt" else "go")
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError(f"missing or changed executable: {binary}")
+    return binary.parent.resolve()
+
+
 def environment(
     case: Case,
     binary: Path,
@@ -830,13 +909,15 @@ def environment(
     jobs: int,
     oracle: dict[str, object] | None = None,
     experiment: str | None = None,
+    path_entry: Path | None = None,
 ) -> dict[str, str]:
     cache.mkdir(parents=True, exist_ok=True)
     profile = target_profile(case, oracle)
     if experiment is not None:
         profile["GOEXPERIMENT"] = experiment
+    entries = (path_entry or binary.parent, os.environ.get("PATH", ""))
     return {
-        "PATH": f"{binary.parent}{os.pathsep}{os.environ.get('PATH', '')}",
+        "PATH": os.pathsep.join(map(str, entries)),
         "GOCACHE": str(cache),
         "GOMODCACHE": str(modules),
         "GOPATH": str(cache.parent / "gopath"),
@@ -941,6 +1022,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
     rows: list[dict[str, object]] = []
     report: dict[str, object] = {
         "schema_version": 1,
+        "reference": "unverified",
         "complete": False,
         "runner_sha256": file_hash(Path(__file__)),
         "manifest": str(manifest),
@@ -990,6 +1072,18 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                         binary, env, manifest.parent, out / "tools" / f"{name}-identity"
                     ),
                 }
+    candidates = tuple(
+        role
+        for role in ("go", "logos")
+        if binaries[role] is not None
+        and (role in stages or (role == "logos" and "logos-lint" in stages))
+    )
+    if "oracle" in stages and candidates:
+        check_reference(report, candidates, out)
+        report["reference"] = "verified"
+    oracle_bin = stock_go_bin(report, out) if "gglint" in stages else None
+    oracle_binary = binaries["oracle"]
+    assert oracle_binary is not None
     report["go_environment"] = {
         "run": asdict(host_env),
         "text": Path(host_env.stdout).read_text(errors="replace"),
@@ -1056,6 +1150,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                         args.jobs,
                         oracle_env,
                         experiment,
+                        path_entry=oracle_bin if stage == "gglint" else None,
                     )
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
                     if stage == "gglint":

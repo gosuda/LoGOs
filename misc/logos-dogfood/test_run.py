@@ -990,6 +990,23 @@ else:
     sys.exit(2)
 """
 
+
+def installed_driver(root: Path, name: str = "go") -> Path:
+    binary = root / "bin" / name
+    tools = root / "pkg" / "tool"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    tools.mkdir(parents=True, exist_ok=True)
+    binary.write_text(
+        FAKE_GO.replace("/nonexistent/goroot", str(root)) + f"\n# {name}\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    for tool in ("compile", "link", "asm", "cgo"):
+        (tools / tool).write_text(f"{root}:{tool}", encoding="utf-8")
+        (tools / tool).chmod(0o755)
+    return binary
+
+
 GATE_TIMEOUT = 60
 
 
@@ -1134,7 +1151,158 @@ class ReplayCacheTests(unittest.TestCase):
         for cache in caches:
             self.assertFalse(cache.exists())
 
+    def test_independent_reference_preflight(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        alias = self.root / "alias"
+        alias.symlink_to(self.go)
+        wrapper = installed_driver(self.root / "stock", "wrapper")
+        no_compile = installed_driver(self.root / "no-compile")
+        no_link = installed_driver(self.root / "no-link")
+        (no_compile.parent.parent / "pkg" / "tool" / "compile").unlink()
+        (no_link.parent.parent / "pkg" / "tool" / "link").unlink()
+        for label, driver in (
+            ("same", self.go),
+            ("alias", alias),
+            ("wrapper", wrapper),
+            ("missing-compile", no_compile),
+            ("missing-link", no_link),
+            ("independent", candidate),
+        ):
+            with self.subTest(driver=label):
+                (self.fixture / "modules" / "cache-trace.log").unlink(missing_ok=True)
+                result = self.replay(
+                    self.root / f"{label}-result",
+                    "--stage",
+                    "go",
+                    "--go-candidate",
+                    str(driver),
+                    "--stage",
+                    "logos",
+                    "--logos",
+                    str(logos),
+                )
+                if label == "independent":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.trace()), 6)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(
+                        (self.fixture / "modules" / "cache-trace.log").exists(),
+                        "build started before reference validation",
+                    )
+
+    def test_external_oracle_launcher_preflight(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        out = self.root / "launcher-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--stage",
+            "logos",
+            "--logos",
+            str(logos),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.trace()), 6)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        self.assertEqual(
+            report["tools"]["oracle"]["path"], str(launcher.resolve())
+        )
+
+    def test_external_oracle_launcher_gglint_uses_stock_go(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        gglint_log = self.root / "gglint-paths.log"
+        gglint = self.root / "fake-gglint"
+        gglint.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import os\n"
+            "import shutil\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"STOCK_GO = Path({str(stock.resolve())!r})\n"
+            f"LOG = Path({str(gglint_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['version'] or '--version' in args or '-version' in args:\n"
+            "    print('fake gglint version 0.0.0')\n"
+            "elif args[:1] == ['run']:\n"
+            "    with LOG.open('a') as log:\n"
+            "        log.write(os.environ.get('PATH', '') + '\\n')\n"
+            "    found = shutil.which('go')\n"
+            "    if found is None or Path(found).resolve() != STOCK_GO:\n"
+            "        sys.exit(2)\n"
+            "    mode = 'basic'\n"
+            "    for index, arg in enumerate(args):\n"
+            "        if arg in ('--mode', '-mode') and len(args) > index + 1:\n"
+            "            mode = args[index + 1]\n"
+            "        elif arg.startswith('--mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg.startswith('-mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg in ('basic', 'standard', 'strict'):\n"
+            "            mode = arg\n"
+            "    print(json.dumps({'mode': mode, 'findings': []}))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        gglint.chmod(0o755)
+        out = self.root / "gglint-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--mode",
+            "basic",
+            "--stage",
+            "gglint",
+            "--gglint",
+            str(gglint),
+            env={
+                "PATH": f"{candidate.parent}{os.pathsep}{os.environ['PATH']}"
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        recorded = gglint_log.read_text().splitlines()
+        self.assertTrue(recorded)
+        for recorded_path in recorded:
+            self.assertEqual(
+                recorded_path.split(os.pathsep)[0],
+                str(stock.parent.resolve()),
+            )
+
+    def test_single_driver_unverified(self) -> None:
+        out = self.root / "single"
+        result = self.replay(out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["counts"], {"pass": 2})
+        self.assertIn('"unverified"', json.dumps(report))
+
     def test_mode_logs_survive_replay(self) -> None:
+        self.go = installed_driver(self.root / "stock")
         for duplicate in (False, True):
             with self.subTest(duplicate=duplicate):
                 out = self.root / ("duplicate" if duplicate else "distinct")
@@ -1191,6 +1359,8 @@ class ReplayCacheTests(unittest.TestCase):
                 identities.add(identity)
 
     def test_invalid_lint_evidence_fails_primary_and_repeat_jobs(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        logos = installed_driver(self.root / "fork", "logos")
         warning = EvidenceTests.diagnostic(severity="warn")
         valid = json.dumps(warning)
         del warning["provenance"]
@@ -1201,8 +1371,8 @@ class ReplayCacheTests(unittest.TestCase):
             ("valid", valid, valid),
         ):
             with self.subTest(phase=phase):
-                (self.root / "primary.jsonl").write_text(first)
-                (self.root / "repeat.jsonl").write_text(second)
+                logos.with_name("primary.jsonl").write_text(first)
+                logos.with_name("repeat.jsonl").write_text(second)
                 out = self.root / phase
                 job = self.replay(
                     out,
@@ -1211,7 +1381,7 @@ class ReplayCacheTests(unittest.TestCase):
                     "--stage",
                     "logos-lint",
                     "--logos",
-                    str(self.go),
+                    str(logos),
                 )
                 report = json.loads((out / "report.json").read_text())
                 stage = report["cases"][0]["stages"][-1]
@@ -1275,8 +1445,10 @@ class ReplayCacheTests(unittest.TestCase):
         self.assertEqual(experiments, ["", ""])
 
     def test_launch_environment_keeps_base_experiment_for_logos_stage(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        logos = installed_driver(self.root / "fork", "logos")
         out = self.root / "evidence"
-        result = self.replay(out, "--stage", "logos", "--logos", str(self.go))
+        result = self.replay(out, "--stage", "logos", "--logos", str(logos))
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads((out / "report.json").read_text())
         self.assertTrue(report["complete"])
