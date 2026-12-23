@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -111,6 +112,53 @@ func TestToolchainLowersImportedLogosPackage(t *testing.T) {
 	onDisk, _ := os.ReadFile(aPath)
 	if string(onDisk) != workspaceA {
 		t.Errorf("the file on disk changed to %q", onDisk)
+	}
+}
+
+func TestToolchainLowersLogosDependencyWithMissingImport(t *testing.T) {
+	root, tc := realWorkspace(t)
+	bDir := filepath.Join(root, "gomod", "b")
+	bPath := filepath.Join(bDir, "b.go")
+	aPath := filepath.Join(root, "lmod", "a", "a.lgo")
+	content := "package b\n\nimport (\n\t_ \"example.com/missing\"\n\t\"example.com/lmod/a\"\n)\n\nvar _ = a.Read\n"
+	if err := os.WriteFile(bPath, []byte(content), 0o666); err != nil {
+		t.Fatal(err)
+	}
+
+	low, err := tc.Lower(t.Context(), bDir, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(low.Missing) != 0 || len(low.Files) != 1 || low.Files[0].Path != aPath {
+		t.Fatalf("lowering = %+v, want only %s lowered and nothing missing", low, aPath)
+	}
+}
+
+func TestToolchainLowersUnsavedReplacementUnderLowerCaseDrive(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("requires Windows drive-letter volume names")
+	}
+	root, tc := realWorkspace(t)
+	t.Setenv("GOWORK", "off")
+	target := filepath.Join(root, "lmod")
+	volume := filepath.VolumeName(target)
+	gomod := "module example.com/gomod\n\ngo 1.27\n\nrequire example.com/lmod v0.0.0\n\nreplace example.com/lmod => " +
+		strconv.Quote(strings.ToLower(volume)+target[len(volume):]) + "\n"
+	if err := os.WriteFile(filepath.Join(root, "gomod", "go.mod"), []byte(gomod), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	aPath := canonicalPath(filepath.Join(target, "a", "a.lgo"))
+	buffers := map[string][]byte{aPath: []byte(workspaceA + "\nfunc Unsaved() {}\n")}
+
+	low, err := tc.Lower(t.Context(), filepath.Join(root, "gomod", "b"), buffers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(low.Missing) != 0 || len(low.Files) != 1 || low.Files[0].Path != aPath {
+		t.Fatalf("lowering = %+v, want the one file %s", low, aPath)
+	}
+	if out := string(low.Files[0].Out); !strings.Contains(out, "func Unsaved()") {
+		t.Errorf("lowered text does not hold the unsaved edit:\n%s", out)
 	}
 }
 
@@ -519,5 +567,20 @@ func TestToolchainChildKeepsLogicalPWD(t *testing.T) {
 	}
 	if !slices.Contains(low.Dirs, linkDir) {
 		t.Errorf("closure dirs %v lack %s", low.Dirs, linkDir)
+	}
+}
+
+func TestSameDirWindowsVolumeCase(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows volume-name case requires Windows")
+	}
+	if !sameDir(`C:\work\app`, `c:\work\app`) {
+		t.Errorf("sameDir(C:\\work\\app, c:\\work\\app) = false, want true")
+	}
+	if sameDir(`C:\Work\app`, `c:\work\app`) {
+		t.Errorf("sameDir(C:\\Work\\app, c:\\work\\app) = true, want false: only the volume name is case-insensitive")
+	}
+	if sameDir(`C:\work\app`, `C:\work\other`) {
+		t.Errorf("sameDir(C:\\work\\app, C:\\work\\other) = true, want false")
 	}
 }

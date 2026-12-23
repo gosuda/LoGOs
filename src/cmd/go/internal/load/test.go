@@ -535,6 +535,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 	shareVetPGO := (cfg.CmdName == "vet" || cfg.CmdName == "fix") &&
 		preal.Internal.PGOProfile != "" && cfg.BuildPGO != "auto" &&
 		!search.IsStandardImportPath(preal.ImportPath)
+	factsUnaffected := vetFactsUnaffected(preal)
 
 	// The "test copy" of preal is ptest.
 	// For each package that depends on preal, make a "test copy"
@@ -546,6 +547,7 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		}
 		original := p
 		profileOnly := shareVetPGO && p.Internal.PGOProfile == "" && p.Name != "main"
+		sameFacts := factsUnaffected != nil && p.Name != "main"
 		// Copy on write.
 		didSplit := p == pmain || p == pxtest || p == ptest
 		split := func() {
@@ -576,6 +578,8 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		for i, imp := range p.Internal.Imports {
 			if p1 := testCopy[imp]; p1 != nil && p1 != imp {
 				profileOnly = profileOnly && p1.Internal.VetPGOOrigin == imp
+				sameFacts = sameFacts && (p1.Internal.VetPGOOrigin == imp || p1.Internal.VetFactsOrigin == imp ||
+					imp == preal && factsUnaffected(original))
 				split()
 
 				// If the test dependencies cause a cycle with pmain, this is
@@ -599,8 +603,12 @@ func recompileForTest(pmain, preal, ptest, pxtest *Package) *PackageError {
 		if preal.Internal.PGOProfile != "" && p.Internal.PGOProfile == "" {
 			split()
 		}
-		if profileOnly && p != original {
+		switch {
+		case p == original:
+		case profileOnly:
 			p.Internal.VetPGOOrigin = original
+		case sameFacts:
+			p.Internal.VetFactsOrigin = original
 		}
 	}
 

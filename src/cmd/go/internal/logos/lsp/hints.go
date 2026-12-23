@@ -29,7 +29,7 @@ func includeCopiedTryOperands(raw json.RawMessage, dir string, back map[string]s
 	}
 	changed := false
 	for _, file := range report.Files {
-		path := filepath.Clean(file.File)
+		path := canonicalPath(file.File)
 		if source, ok := back[path]; ok {
 			path = source
 		} else if !filepath.IsAbs(path) {
