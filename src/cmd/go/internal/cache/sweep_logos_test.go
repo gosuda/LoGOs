@@ -261,6 +261,40 @@ func TestSweepStartsWhenAdmissionSeesPressure(t *testing.T) {
 	}
 }
 
+func TestSweepDoesNotCreditRetainedHardLink(t *testing.T) {
+	dir := t.TempDir()
+	at := sweepEpoch.Add(40 * time.Hour)
+	c := sweepCommand(t, dir, at, 1)
+	defer c.releaseSweepLease()
+	oldID := OutputID(admissionKey(1))
+	freshID := OutputID(admissionKey(2))
+	oldPath := c.fileName(oldID, "d")
+	freshPath := c.fileName(freshID, "d")
+	if err := os.WriteFile(oldPath, sweepData(1), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(oldPath, freshPath); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	if err := c.writeIndexEntry(admissionKey(3), freshID, sweepPayload, putOrdinary); err != nil {
+		t.Fatal(err)
+	}
+	old := at.Add(-30 * time.Hour)
+	if err := os.Chtimes(oldPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	report, ran := c.sweepDue()
+	if !ran {
+		t.Fatal("sweep did not run")
+	}
+	if report.Reclaimed != 0 {
+		t.Fatalf("reclaimed = %d, want 0 while a fresh hard link retains the payload", report.Reclaimed)
+	}
+	if _, err := os.Stat(freshPath); err != nil {
+		t.Fatalf("fresh hard link removed: %v", err)
+	}
+}
+
 func TestSweepResumesAfterInterruption(t *testing.T) {
 	dir := t.TempDir()
 	sweepWrite(t, dir, sweepEpoch, 1, 2, 3)

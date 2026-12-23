@@ -69,6 +69,7 @@ type managedFile struct {
 	path     string
 	entry    string
 	id       [HashSize]byte
+	inode    fileID
 	action   bool
 	size     fileMeasurement
 	modified time.Time
@@ -172,6 +173,7 @@ func (l *managedLister) file(root *os.Root, info fs.FileInfo, f managedFile) err
 		}
 		l.linked[id] = true
 	}
+	f.inode = id
 	f.size = m
 	l.visit(f)
 	return nil
@@ -335,6 +337,20 @@ func (c *DiskCache) reclaim(now time.Time) (sweepReport, error) {
 	if err != nil {
 		return report, err
 	}
+	links := hardlinkState{remaining: make(map[fileID]int64), external: make(map[fileID]int64), bytes: make(map[fileID]int64)}
+	for _, f := range files {
+		if f.size.links <= 1 {
+			continue
+		}
+		links.remaining[f.inode]++
+		links.external[f.inode] = int64(f.size.links)
+		if charge := c.sweep.size(f.size); charge != 0 {
+			links.bytes[f.inode] = charge
+		}
+	}
+	for id, count := range links.remaining {
+		links.external[id] -= count
+	}
 	var eligible []*outputGroup
 	for _, g := range c.groupOutputs(files) {
 		if g.lastUsed.Before(cutoff) {
@@ -344,7 +360,7 @@ func (c *DiskCache) reclaim(now time.Time) (sweepReport, error) {
 		}
 	}
 	slices.SortFunc(eligible, compareEviction)
-	c.sweep.evict(eligible, cutoff, &report)
+	c.sweep.evict(eligible, cutoff, &report, &links)
 	return report, nil
 }
 
@@ -360,10 +376,18 @@ func (c *DiskCache) protectionCutoff(now time.Time) (time.Time, error) {
 	return cutoff, nil
 }
 
+type hardlinkState struct {
+	remaining map[fileID]int64
+	external  map[fileID]int64
+	bytes     map[fileID]int64
+}
+
 type outputGroup struct {
 	id       OutputID
 	actions  []string
 	payloads []string
+	files    []managedFile
+	linked   map[fileID]int64
 	bytes    int64
 	lastUsed time.Time
 	reused   bool
@@ -392,6 +416,13 @@ func (c *DiskCache) groupOutputs(files []managedFile) map[OutputID]*outputGroup 
 		} else {
 			g.payloads = append(g.payloads, f.entry)
 		}
+		g.files = append(g.files, f)
+		if f.size.links > 1 {
+			if g.linked == nil {
+				g.linked = make(map[fileID]int64)
+			}
+			g.linked[f.inode]++
+		}
 		g.bytes = satAddInt64(g.bytes, c.sweep.size(f.size))
 		if f.modified.After(g.lastUsed) {
 			g.lastUsed = f.modified
@@ -410,19 +441,19 @@ func compareEviction(a, b *outputGroup) int {
 	return cmp.Or(a.lastUsed.Compare(b.lastUsed), bytes.Compare(a.id[:], b.id[:]))
 }
 
-func (s *reuseSweeper) evict(eligible []*outputGroup, cutoff time.Time, report *sweepReport) {
+func (s *reuseSweeper) evict(eligible []*outputGroup, cutoff time.Time, report *sweepReport, links *hardlinkState) {
 	for _, g := range eligible {
 		if report.Used-report.Reclaimed <= s.target() {
 			return
 		}
-		if s.removeGroup(g, cutoff) {
-			report.Reclaimed = satAddInt64(report.Reclaimed, g.bytes)
+		if reclaimed, ok := s.removeGroup(g, cutoff, links); ok {
+			report.Reclaimed = satAddInt64(report.Reclaimed, reclaimed)
 			report.Removed++
 		}
 	}
 }
 
-func (s *reuseSweeper) removeGroup(g *outputGroup, cutoff time.Time) bool {
+func (s *reuseSweeper) removeGroup(g *outputGroup, cutoff time.Time, links *hardlinkState) (int64, bool) {
 	paths := slices.Concat(g.actions, g.payloads)
 	for _, path := range paths {
 		info, err := os.Lstat(path)
@@ -430,15 +461,27 @@ func (s *reuseSweeper) removeGroup(g *outputGroup, cutoff time.Time) bool {
 			continue
 		}
 		if err != nil || !info.ModTime().Before(cutoff) {
-			return false
+			return 0, false
 		}
 	}
 	for _, path := range paths {
 		if err := s.remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			return false
+			return 0, false
 		}
 	}
-	return true
+	var reclaimed int64
+	for _, f := range g.files {
+		if f.size.links == 1 {
+			reclaimed = satAddInt64(reclaimed, s.size(f.size))
+		}
+	}
+	for id, count := range g.linked {
+		if links.external[id] == 0 && links.remaining[id] == count {
+			reclaimed = satAddInt64(reclaimed, links.bytes[id])
+		}
+		links.remaining[id] -= count
+	}
+	return reclaimed, true
 }
 
 func readManagedAction(path string, id ActionID) (parsedEntry, error) {
