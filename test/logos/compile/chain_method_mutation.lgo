@@ -1511,6 +1511,25 @@ func appendSpreadStructPointee(xs []*counter) [][]linkEnvelope {
 	}).filter(row => row[0].inner.next.bump()) // ERROR "const_view_mutation"
 }
 
+func appendSpreadTypeParamPointee[S ~[]*envelope](xs []*counter, src S) []S {
+	return xs.map(x => {
+		dst := []*envelope{}
+		out := append(dst, S(src)...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func appendSpreadStructPointeeCallback(xs []*counter, update func(*linkEnvelope, *counter)) [][]linkEnvelope {
+	return xs.map(x => {
+		src := []linkEnvelope{{inner: &linkCounter{next: &counter{}}}}
+		dst := []linkEnvelope{}
+		out := append(dst, src...)
+		update(&out[0], x)
+		return src
+	}).filter(row => row[0].inner.next.bump()) // ERROR "const_view_mutation"
+}
+
 func repeatedSelfAppends(xs []*counter) [][]*envelope {
 	return xs.map(x => {
 		row := []*envelope{&envelope{inner: &counter{}}}

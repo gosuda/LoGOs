@@ -450,11 +450,20 @@ func (s *logosChainScan) forwardStores(obj Object, st logosChainStore, seen map[
 			continue
 		}
 		n := len(link.aliasPath)
-		if n != 0 && (len(st.path) < n || !slices.Equal(st.path[:n], link.aliasPath) || (len(st.path) == n && !st.deref)) {
+		var next logosChainStore
+		switch {
+		case len(st.path) < n:
+			if !st.deref || !slices.Equal(st.path, link.aliasPath[:len(st.path)]) {
+				continue
+			}
+			next = st
+			next.path = slices.Clone(link.path)
+		case n != 0 && (!slices.Equal(st.path[:n], link.aliasPath) || (len(st.path) == n && !st.deref)):
 			continue
+		default:
+			next = st
+			next.path = slices.Concat(link.path, st.path[n:])
 		}
-		next := st
-		next.path = slices.Concat(link.path, st.path[n:])
 		seen[i] = true
 		s.forwardStores(link.root, next, seen)
 		delete(seen, i)
@@ -950,6 +959,26 @@ func (check *Checker) logosChainAppendCall(call *syntax.CallExpr) bool {
 	return ok && b.Name() == "append"
 }
 
+func logosChainAppendElemType(t Type) Type {
+	switch t := logosChainUnder(t).(type) {
+	case *Slice:
+		return t.Elem()
+	case *Array:
+		return t.Elem()
+	}
+	if _, ok := Unalias(t).(*TypeParam); ok {
+		if core := CoreType(t); core != nil {
+			switch u := core.Underlying().(type) {
+			case *Slice:
+				return u.Elem()
+			case *Array:
+				return u.Elem()
+			}
+		}
+	}
+	return nil
+}
+
 func (check *Checker) logosChainLinkAppendElements(s *logosChainScan, dst Object, prefix []int, call *syntax.CallExpr) {
 	if len(call.ArgList) == 0 {
 		return
@@ -961,12 +990,8 @@ func (check *Checker) logosChainLinkAppendElements(s *logosChainScan, dst Object
 			return
 		}
 		if elements {
-			switch t := logosChainUnder(copied).(type) {
-			case *Slice:
-				copied = t.Elem()
-			case *Array:
-				copied = t.Elem()
-			default:
+			copied = logosChainAppendElemType(copied)
+			if copied == nil {
 				return
 			}
 		}
