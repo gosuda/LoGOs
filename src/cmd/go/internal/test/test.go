@@ -1020,11 +1020,10 @@ func runTest(ctx context.Context, cmd *base.Command, args []string) {
 	// Prepare build + run + print actions for all packages being tested.
 	for _, p := range pkgs {
 		reportErr := func(perr *load.Package, err error) {
-			str := err.Error()
 			if p.ImportPath != "" {
-				load.DefaultPrinter().Errorf(perr, "# %s\n%s", p.ImportPath, str)
+				load.DefaultPrinter().Errorf(perr, "# %s\n%s", p.ImportPath, err)
 			} else {
-				load.DefaultPrinter().Errorf(perr, "%s", str)
+				load.DefaultPrinter().Errorf(perr, "%s", err)
 			}
 		}
 		reportSetupFailed := func(perr *load.Package, err error) {
