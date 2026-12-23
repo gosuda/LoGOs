@@ -560,7 +560,7 @@ func fileHasLogosMarker(path string) bool {
 	if err != nil {
 		return false
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	buf := make([]byte, 8192)
 	total := 0
 	for total < len(buf) {
@@ -1097,6 +1097,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 throw error
             }
             if Task.isCancelled {
+                _ = try? _decode(Array(raw.dropFirst()))
                 _stop()
                 return nil
             }
@@ -1226,6 +1227,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                 return nil
             }
             if Task.isCancelled {
+                _ = try? _decode(Array(raw.dropFirst()))
                 _stop()
                 return nil
             }

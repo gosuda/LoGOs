@@ -162,7 +162,7 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		case CloseError:
 			closerExpr = "v.Close"
 		}
-		enc = fmt.Sprintf("if v == nil {\n\tpanic(%q)\n}\nw.put(uint64(_logosPutHandle(v, %s)), 8)", "nil *"+tr.Handle.Name+" crossed non-nil boundary", closerExpr)
+		enc = fmt.Sprintf("if v == nil {\n\tpanic(%q)\n}\nw.put(uint64(_logosPutHandle(v, %s, unsafe.Sizeof(*v) != 0)), 8)", "nil *"+tr.Handle.Name+" crossed non-nil boundary", closerExpr)
 		dec = fmt.Sprintf("return _logosGetHandle[%s](int64(r.get(8)), %q)", elemGo, tr.Handle.Name)
 	}
 
@@ -314,20 +314,22 @@ var (
 	_logosByPtr   = map[any]int64{}
 )
 
-func _logosPutHandle(v any, closer func() error) int64 {
+func _logosPutHandle(v any, closer func() error, dedup bool) int64 {
 	_logosMu.Lock()
 	defer _logosMu.Unlock()
-	if v != nil {
+	if dedup && v != nil {
 		if id, ok := _logosByPtr[v]; ok {
 			_logosHandles[id].refs++
 			return id
 		}
 	}
 	_logosLast++
-	_logosHandles[_logosLast] = &_logosHandleEntry{val: v, close: closer, refs: 1, key: v}
-	if v != nil {
+	entry := &_logosHandleEntry{val: v, close: closer, refs: 1}
+	if dedup && v != nil {
+		entry.key = v
 		_logosByPtr[v] = _logosLast
 	}
+	_logosHandles[_logosLast] = entry
 	return _logosLast
 }
 

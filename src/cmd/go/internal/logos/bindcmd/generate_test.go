@@ -506,8 +506,8 @@ func TestAliasedHandlesShareEntry(t *testing.T) {
 		target.closes++
 		return nil
 	}
-	first := _logosPutHandle(target, closer)
-	second := _logosPutHandle(target, closer)
+	first := _logosPutHandle(target, closer, true)
+	second := _logosPutHandle(target, closer, true)
 	if first == 0 {
 		t.Fatalf("first aliased handle ID = %%d, want non-zero", first)
 	}
@@ -532,6 +532,25 @@ func TestAliasedHandlesShareEntry(t *testing.T) {
 	_logosCloseHandle(second)
 	if target.closes != 1 {
 		t.Fatalf("closer runs after further close = %%d, want 1", target.closes)
+	}
+}
+
+func TestZeroSizedHandlesDoNotShareEntry(t *testing.T) {
+	type zeroSizedTarget struct{}
+	closes := 0
+	closer := func() error {
+		closes++
+		return nil
+	}
+	first := _logosPutHandle(new(zeroSizedTarget), closer, false)
+	second := _logosPutHandle(new(zeroSizedTarget), closer, false)
+	if first == second {
+		t.Fatalf("zero-sized handle IDs both = %%d, want distinct acquisitions", first)
+	}
+	_logosCloseHandle(first)
+	_logosCloseHandle(second)
+	if closes != 2 {
+		t.Fatalf("zero-sized handle closes = %%d, want 2", closes)
 	}
 }
 `,
@@ -727,6 +746,7 @@ func Events() iter.Seq2[Outcome, error] {
 		"public static func openDeferred() async throws -> Session",
 		"public struct LogosThrowingStream",
 		"public struct LogosStream",
+		"_ = try? _decode(Array(raw.dropFirst()))",
 		"private final class _LogosReader: @unchecked Sendable {",
 	} {
 		// Parameter labels without keywords are not backticked, so normalize check for payload/self.
