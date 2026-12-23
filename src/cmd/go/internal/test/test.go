@@ -2025,6 +2025,13 @@ func computeTestInputsIDSerial(ctx context.Context, a *work.Action, testlog []by
 		case "chdir":
 			pwd = name
 			fmt.Fprintf(h, "chdir %s %x\n", name, hashStat(name))
+		case "skip":
+			if err := checkTestInputDirSkipped(ctx, name, log.root); err != nil {
+				if cache.DebugTest {
+					fmt.Fprintf(os.Stderr, "testcache: %s: input directory %s: %s\n", a.Package.ImportPath, name, err)
+				}
+				return cache.ActionID{}, err
+			}
 		case "stat", "open":
 			name, check, ok := testInputPath(pwd, name, a.Package.Root)
 			if !ok {

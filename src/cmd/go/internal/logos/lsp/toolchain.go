@@ -799,16 +799,30 @@ func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]
 
 func (last *listRun) hints(dir string) (json.RawMessage, error) {
 	dir = filepath.Clean(dir)
+	var reports []compiledPkg
+	for _, p := range last.pkgs {
+		if filepath.Clean(p.Dir) != dir || len(p.LogosHints) == 0 || bytes.Equal(p.LogosHints, []byte("null")) {
+			continue
+		}
+		reports = append(reports, p)
+	}
+	if len(reports) == 0 {
+		return nil, nil
+	}
+	if len(reports) == 1 {
+		return reports[0].LogosHints, nil
+	}
+	return mergeHints(reports)
+}
+
+func mergeHints(pkgs []compiledPkg) (json.RawMessage, error) {
 	var merged hints.Report
 	var owner string
 	seen := make(map[string]bool)
-	for _, p := range last.pkgs {
-		report, ok, err := packageHints(p, dir)
+	for _, p := range pkgs {
+		report, err := hints.Decode(p.LogosHints)
 		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
+			return nil, fmt.Errorf("decoding hints for %s: %w", p.ImportPath, err)
 		}
 		if merged.Version == "" {
 			merged.Version, merged.Package, owner = report.Version, report.Package, p.ImportPath
@@ -817,21 +831,7 @@ func (last *listRun) hints(dir string) (json.RawMessage, error) {
 		}
 		appendUniqueHints(&merged, report, seen)
 	}
-	if merged.Version == "" {
-		return nil, nil
-	}
 	return json.Marshal(merged)
-}
-
-func packageHints(p compiledPkg, dir string) (*hints.Report, bool, error) {
-	if filepath.Clean(p.Dir) != dir || len(p.LogosHints) == 0 || bytes.Equal(p.LogosHints, []byte("null")) {
-		return nil, false, nil
-	}
-	report, err := hints.Decode(p.LogosHints)
-	if err != nil {
-		return nil, false, fmt.Errorf("decoding hints for %s: %w", p.ImportPath, err)
-	}
-	return report, true, nil
 }
 
 func appendUniqueHints(merged *hints.Report, report *hints.Report, seen map[string]bool) {
