@@ -29,6 +29,8 @@ stdout '^ok shared-local-alias$'
 stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
 stdout '^ok direct-snapshot$'
+stdout '^ok conditional-snapshot$'
+stdout '^ok mixed-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
@@ -48,6 +50,8 @@ stdout '^ok shared-local-alias$'
 stdout '^ok imported-only-alias$'
 stdout '^ok routed-snapshot$'
 stdout '^ok direct-snapshot$'
+stdout '^ok conditional-snapshot$'
+stdout '^ok mixed-snapshot$'
 stdout '^ok deferred-snapshot$'
 stdout '^ok via-no-alloc$'
 stdout '^ok via-alias$'
@@ -90,8 +94,7 @@ func main() {
 	check("neighbor-alias", SameNeighborBacking())
 	raw := []byte("importer data")
 	library.Set[int](raw)
-	old := library.Snapshot()
-	plain := library.Plain()
+	old, plain := library.Snapshot(), library.Plain()
 	raw[0] = 'I'
 	check("importer-snapshot", old == "importer data" && plain == "importer data" && library.Snapshot() == "Importer data")
 	check("shared-instance", library.Local() == "shared text" && library.Shared[int]() == "shared text")
@@ -109,6 +112,16 @@ func main() {
 	directSnap := library.DirectRouted()
 	direct[0] = 'D'
 	check("direct-snapshot", directSnap == "direct data" && library.DirectRouted() == "Direct data")
+	conditional := []byte("conditional data")
+	library.SetConditional[library.DeferredEntry](conditional)
+	conditionalSnap := library.ReadConditional[library.DeferredEntry]()
+	conditional[0] = 'C'
+	check("conditional-snapshot", conditionalSnap == "conditional data" && library.ReadConditional[library.DeferredEntry]() == "Conditional data")
+	mixed := []byte("mixed data")
+	library.UseMixed(mixed)
+	mixedSnap := library.ReadMixed[int]()
+	mixed[0] = 'M'
+	check("mixed-snapshot", mixedSnap == "mixed data" && library.ReadMixed[int]() == "Mixed data")
 	deferred := []byte("deferred data")
 	library.RouteDeferred[library.DeferredEntry](deferred)
 	deferredSnap := library.DeferredRouted()
@@ -241,6 +254,36 @@ func RouteDirect[T any](raw []byte) {
 }
 
 func DirectRouted() string { return string(directRouted) }
+
+var conditionalView const []byte = const []byte("conditional text")
+
+func SetConditional[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	const if comptime.IsStruct[T]() {
+		conditionalView = raw
+	}
+}
+
+func ReadConditional[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(conditionalView)
+}
+
+var mixedView const []byte = const []byte("mixed text")
+
+func writeMixed[T any](raw []byte) {
+	_ = comptime.SizeOf[T]()
+	mixedView = raw
+}
+
+func UseMixed(raw []byte) { writeMixed[int](raw) }
+
+func ResetMixed[T any](s string) { mixedView = const []byte(s) }
+
+func ReadMixed[T any]() string {
+	_ = comptime.SizeOf[T]()
+	return string(mixedView)
+}
 
 type DeferredEntry struct {
 	A int

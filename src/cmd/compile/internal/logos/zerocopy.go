@@ -10,7 +10,6 @@ import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 	"fmt"
-	"maps"
 	"reflect"
 	"slices"
 )
@@ -18,6 +17,7 @@ import (
 type zeroCopy struct {
 	fl          *fileLower
 	info        *types2.Info
+	pkg         *types2.Package
 	views       *ctPackageViews
 	conversions map[*syntax.CallExpr]types2.BasicKind
 }
@@ -336,7 +336,7 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 		if exp.externalWrites == nil {
 			exp.externalWrites = make(map[*types2.Var]ctByteOrigin)
 		}
-		z := zeroCopy{info: pkg.info}
+		z := zeroCopy{info: pkg.info, pkg: pkg.tpkg}
 		z.collectByteOrigins([]syntax.Node{def.decl}, exp.externalWrites, nil)
 		syntax.Inspect(def.decl.Body, func(n syntax.Node) bool {
 			switch n := n.(type) {
@@ -353,14 +353,24 @@ func (exp *cfExpander) collectExternalViews(pkg *packageLower) {
 	}
 }
 
+func mergeByteOrigins(dst, src map[*types2.Var]ctByteOrigin) {
+	for v, origin := range src {
+		merged := dst[v]
+		merged.defined = merged.defined || origin.defined
+		merged.blocked = merged.blocked || origin.blocked
+		merged.inputs = append(merged.inputs, origin.inputs...)
+		dst[v] = merged
+	}
+}
+
 func (p *ctPackageViews) prove() map[*types2.Var]bool {
 	origins := make(map[*types2.Var]ctByteOrigin, len(p.instances))
 	for id, origin := range p.instances {
 		origin.inputs = origin.inputs[:len(origin.inputs):len(origin.inputs)]
 		origins[id] = origin
 	}
-	maps.Copy(origins, p.pkg.ctExp.externalWrites)
-	z := zeroCopy{info: p.pkg.info}
+	mergeByteOrigins(origins, p.pkg.ctExp.externalWrites)
+	z := zeroCopy{info: p.pkg.info, pkg: p.pkg.tpkg}
 	for _, file := range p.pkg.files {
 		for _, decl := range file.DeclList {
 			if fn, ok := decl.(*syntax.FuncDecl); ok && p.pkg.ctExp.byDecl[fn] != nil {
@@ -439,8 +449,8 @@ func (z *zeroCopy) byteDestination(assign *syntax.AssignStmt, v *types2.Var) *sy
 }
 
 func packageByteConversions(pkg *packageLower, origins map[*types2.Var]ctByteOrigin) map[*syntax.CallExpr]types2.BasicKind {
-	maps.Copy(origins, pkg.ctExp.externalWrites)
-	z := zeroCopy{info: pkg.info}
+	mergeByteOrigins(origins, pkg.ctExp.externalWrites)
+	z := zeroCopy{info: pkg.info, pkg: pkg.tpkg}
 	roots := make([]syntax.Node, len(pkg.files))
 	for i, file := range pkg.files {
 		roots[i] = file
@@ -529,7 +539,11 @@ func (z *zeroCopy) collectByteOrigins(roots []syntax.Node, origins map[*types2.V
 	info := z.info
 	var strings []*syntax.CallExpr
 	write := func(lhs *syntax.Name, rhs syntax.Expr, unknown bool) {
-		v, ok := info.ObjectOf(lhs).(*types2.Var)
+		obj := info.ObjectOf(lhs)
+		if obj == nil && z.pkg != nil {
+			obj = z.pkg.Scope().Lookup(lhs.Value)
+		}
+		v, ok := obj.(*types2.Var)
 		if !ok || !z.isViewBytes(v.Type()) {
 			return
 		}
