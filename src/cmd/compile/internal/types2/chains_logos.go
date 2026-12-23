@@ -372,21 +372,22 @@ type logosChainUse struct {
 }
 
 type logosChainScan struct {
-	assigned     map[Object][]syntax.Expr
-	stored       map[Object][]logosChainStore
-	ranged       map[Object][]logosChainUse
-	defined      map[Object]bool
-	escaped      map[Object]bool
-	returns      []syntax.Expr
-	parent       map[Object]Object
-	active       map[syntax.Node]bool
-	calls        map[*syntax.CallExpr][]syntax.Expr
-	links        []logosChainLink
-	body         syntax.Node
-	literals     map[*syntax.CompositeLit]Object
-	synthetic    map[Object]bool
-	commBefore   map[syntax.Pos]map[syntax.Pos]bool
-	methodValues map[*syntax.SelectorExpr]syntax.Pos
+	assigned      map[Object][]syntax.Expr
+	stored        map[Object][]logosChainStore
+	ranged        map[Object][]logosChainUse
+	defined       map[Object]bool
+	escaped       map[Object]bool
+	returns       []syntax.Expr
+	parent        map[Object]Object
+	active        map[syntax.Node]bool
+	calls         map[*syntax.CallExpr][]syntax.Expr
+	links         []logosChainLink
+	body          syntax.Node
+	literals      map[*syntax.CompositeLit]Object
+	synthetic     map[Object]bool
+	commBefore    map[syntax.Pos]map[syntax.Pos]bool
+	methodValues  map[*syntax.SelectorExpr]syntax.Pos
+	loopSelectors map[*syntax.SelectorExpr]bool
 }
 
 type logosChainLink struct {
@@ -652,15 +653,16 @@ func (check *Checker) logosChainBindings(body syntax.Node) *logosChainScan {
 
 func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, active map[syntax.Node]bool) *logosChainScan {
 	s := &logosChainScan{
-		assigned:     make(map[Object][]syntax.Expr),
-		stored:       make(map[Object][]logosChainStore),
-		ranged:       make(map[Object][]logosChainUse),
-		defined:      make(map[Object]bool),
-		escaped:      make(map[Object]bool),
-		body:         body,
-		literals:     make(map[*syntax.CompositeLit]Object),
-		synthetic:    make(map[Object]bool),
-		methodValues: make(map[*syntax.SelectorExpr]syntax.Pos),
+		assigned:      make(map[Object][]syntax.Expr),
+		stored:        make(map[Object][]logosChainStore),
+		ranged:        make(map[Object][]logosChainUse),
+		defined:       make(map[Object]bool),
+		escaped:       make(map[Object]bool),
+		body:          body,
+		literals:      make(map[*syntax.CompositeLit]Object),
+		synthetic:     make(map[Object]bool),
+		methodValues:  make(map[*syntax.SelectorExpr]syntax.Pos),
+		loopSelectors: make(map[*syntax.SelectorExpr]bool),
 	}
 	if body == nil {
 		return s
@@ -678,6 +680,7 @@ func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, activ
 		active = make(map[syntax.Node]bool)
 	}
 	s.active = active
+	check.logosChainMarkLoopSelectors(body, s.loopSelectors)
 	active[body] = true
 	defer delete(active, body)
 	var visit func(syntax.Node, bool) bool
@@ -708,6 +711,25 @@ func (check *Checker) logosChainScanBody(body syntax.Node, sig *Signature, activ
 		s.escaped[s.find(obj)] = true
 	}
 	return s
+}
+
+func (check *Checker) logosChainMarkLoopSelectors(body syntax.Node, out map[*syntax.SelectorExpr]bool) {
+	syntax.Inspect(body, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.ForStmt, *syntax.ConstForStmt:
+			syntax.Inspect(n, func(inner syntax.Node) bool {
+				switch inner := inner.(type) {
+				case *syntax.SelectorExpr:
+					out[inner] = true
+				case *syntax.OptSelectExpr:
+					out[(*syntax.SelectorExpr)(inner)] = true
+				}
+				return true
+			})
+			return false
+		}
+		return true
+	})
 }
 
 func (check *Checker) logosChainBind(s *logosChainScan, n syntax.Node, nested bool) {
@@ -830,7 +852,7 @@ func (check *Checker) logosChainBindTarget(s *logosChainScan, lhs, rhs syntax.Ex
 }
 
 func (check *Checker) logosChainBindName(s *logosChainScan, name *syntax.Name, entry syntax.Expr) {
-	if sel := logosChainSelector(entry); sel != nil {
+	if sel := logosChainSelector(entry); sel != nil && !s.loopSelectors[sel] {
 		if selection := check.Info.Selections[sel]; selection != nil && selection.Kind() == MethodVal {
 			s.methodValues[sel] = entry.Pos()
 		}
@@ -853,6 +875,9 @@ func (check *Checker) logosChainLinkValue(s *logosChainScan, dst Object, prefix 
 		check.logosChainLinkLiteral(s, dst, prefix, lit)
 		return
 	}
+	if call, ok := base.(*syntax.CallExpr); ok && check.logosChainAppendCall(call) {
+		check.logosChainLinkAppendElements(s, dst, prefix, call)
+	}
 	if !logosChainSharesStorage(check.Info.TypeOf(expr)) {
 		check.logosChainLinkFields(s, dst, prefix, expr)
 		return
@@ -867,6 +892,45 @@ func (check *Checker) logosChainLinkValue(s *logosChainScan, dst Object, prefix 
 		} else {
 			s.links = append(s.links, logosChainLink{alias: dst, aliasPath: prefix, root: root, path: path})
 		}
+	}
+}
+
+func (check *Checker) logosChainAppendCall(call *syntax.CallExpr) bool {
+	name, ok := syntax.Unparen(call.Fun).(*syntax.Name)
+	if !ok {
+		return false
+	}
+	b, ok := check.Info.Uses[name].(*Builtin)
+	return ok && b.Name() == "append"
+}
+
+func (check *Checker) logosChainLinkAppendElements(s *logosChainScan, dst Object, prefix []int, call *syntax.CallExpr) {
+	if len(call.ArgList) == 0 {
+		return
+	}
+	aliasPath := append(slices.Clone(prefix), logosChainElem)
+	link := func(src syntax.Expr, elements bool) {
+		if logosReferenceFree(check.Info.TypeOf(src)) {
+			return
+		}
+		for _, from := range check.logosChainSources(s, src) {
+			root, path, ok := check.logosChainAliasTarget(s, from)
+			if !ok {
+				continue
+			}
+			if elements {
+				path = slices.Concat(path, logosChainElemPath)
+			}
+			s.links = append(s.links, logosChainLink{alias: dst, aliasPath: aliasPath, root: root, path: path})
+		}
+	}
+	link(call.ArgList[0], true)
+	if len(call.ArgList) == 2 && call.HasDots {
+		link(call.ArgList[1], true)
+		return
+	}
+	for _, arg := range call.ArgList[1:] {
+		link(arg, false)
 	}
 }
 

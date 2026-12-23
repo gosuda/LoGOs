@@ -1449,3 +1449,35 @@ func savedAfterReassign(xs []*counter) []*counter {
 		return bump() // ERROR "const_view_mutation"
 	})
 }
+
+
+func appendSpreadPointee(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		src := []*envelope{&envelope{inner: &counter{}}}
+		dst := []*envelope{}
+		out := append(dst, src...)
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func appendAllocatedPointee(xs []*counter) [][]*envelope {
+	return xs.map(x => {
+		src := []*envelope{&envelope{inner: &counter{}}}
+		out := append(src[:1:1], &envelope{inner: &counter{}})
+		out[0].inner = x
+		return src
+	}).filter(row => row[0].inner.bump()) // ERROR "const_view_mutation"
+}
+
+func loopSavedMethod(xs []*counter) []*counter {
+	return xs.filter(x => {
+		scratch := &counter{}
+		for i := 0; i < 2; i++ {
+			bump := scratch.bump
+			_ = bump() // ERROR "const_view_mutation"
+			scratch = x
+		}
+		return true
+	})
+}
