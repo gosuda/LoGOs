@@ -378,6 +378,11 @@ func initFromJSON(js []byte) error {
 		list = append(list, replace{from: afrom, to: abs(ojs.Replace[from])})
 	}
 
+	list, err := coalesceVolumeAliases(list)
+	if err != nil {
+		return err
+	}
+
 	slices.SortFunc(list, func(x, y replace) int { return cmp(x.from, y.from) })
 
 	for i, r := range list {
@@ -387,7 +392,7 @@ func initFromJSON(js []byte) error {
 		// have file for r.from; look for child file implying r.from is a directory
 		prefix := r.from + string(filepath.Separator)
 		for _, next := range list[i+1:] {
-			if !strings.HasPrefix(next.from, prefix) {
+			if !str.HasFilePathPrefix(next.from, prefix) {
 				break
 			}
 			if next.to != "" {
@@ -717,6 +722,7 @@ func (f fakeDir) String() string {
 }
 
 func cmp(x, y string) int {
+	x, y = foldVolume(x), foldVolume(y)
 	for i := 0; i < len(x) && i < len(y); i++ {
 		xi := int(x[i])
 		yi := int(y[i])

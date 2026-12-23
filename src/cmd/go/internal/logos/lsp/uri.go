@@ -35,11 +35,34 @@ func uriPath(uri string) (string, error) {
 	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
 		p = p[1:]
 	}
-	return filepath.Clean(filepath.FromSlash(p)), nil
+	return canonicalPath(filepath.FromSlash(p)), nil
+}
+
+func canonicalPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	p := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		vol := filepath.VolumeName(p)
+		if len(vol) == 2 && vol[1] == ':' && vol[0] >= 'a' && vol[0] <= 'z' {
+			p = strings.ToUpper(vol) + p[len(vol):]
+		}
+	}
+	return p
+}
+
+func lowerDrivePath(path string) string {
+	if runtime.GOOS == "windows" {
+		if vol := filepath.VolumeName(path); len(vol) == 2 && vol[1] == ':' {
+			return strings.ToLower(vol) + path[len(vol):]
+		}
+	}
+	return path
 }
 
 func pathURI(path string) string {
-	p := filepath.ToSlash(path)
+	p := filepath.ToSlash(canonicalPath(path))
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
 	}
@@ -51,6 +74,7 @@ func pathURI(path string) string {
 var virtualPrefix = sync.OnceValue(func() string { return "logos_" + rand.Text() + "_" })
 
 func virtualPath(src string) string {
+	src = canonicalPath(src)
 	base := filepath.Base(src)
 	stem := strings.TrimSuffix(base, filepath.Ext(base))
 

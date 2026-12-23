@@ -91,6 +91,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv(fakeEnv) != "" {
 		os.Exit(runFakeGopls())
 	}
+	if mode := os.Getenv(listOutcomeEnv); mode != "" {
+		os.Exit(runListOutcome(mode))
+	}
 	if os.Getenv(fakeFailEnv) != "" {
 		fmt.Fprintln(os.Stderr, "go: writing build cache: no space left on device")
 		os.Exit(1)

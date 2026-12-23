@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"internal/logosfile"
+	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -24,12 +25,14 @@ import (
 
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/hints"
+	"cmd/go/internal/str"
 )
 
 type compiledPkg struct {
 	ImportPath string
 	Dir        string
 	Standard   bool
+	DepOnly    bool
 	GoFiles    []string
 	LogosFiles []compiledFile
 	LogosHints json.RawMessage
@@ -96,8 +99,10 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 		if err := os.WriteFile(backing, buffers[path], 0o600); err != nil {
 			return nil, errors.Join(err, os.RemoveAll(root))
 		}
-		replace[path] = backing
-		ov.back[backing] = path
+		cpath := canonicalPath(path)
+		replace[cpath] = backing
+		replace[lowerDrivePath(cpath)] = backing
+		ov.back[canonicalPath(backing)] = cpath
 	}
 	data, err := json.Marshal(map[string]map[string]string{"Replace": replace})
 	if err != nil {
@@ -114,13 +119,14 @@ func (ov *overlay) release() error {
 }
 
 func (ov *overlay) source(file string) string {
+	file = canonicalPath(file)
 	if path, ok := ov.back[file]; ok {
 		return path
 	}
 	return file
 }
 
-func canonicalPath(path string) string {
+func resolvedPath(path string) string {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return filepath.Clean(path)
@@ -158,7 +164,7 @@ func virtualGoMod(dir string, buffers map[string][]byte, force bool) (string, []
 	cleanDir := canonicalDir(dir)
 	hasLogos := false
 	for path := range buffers {
-		canonical := canonicalPath(path)
+		canonical := resolvedPath(path)
 		canonicalDir := filepath.Dir(canonical)
 		base := filepath.Base(canonical)
 		if base == "go.mod" || base == "go.work" && !force {
@@ -229,7 +235,7 @@ func moduleRunDir(dir string, buffers map[string][]byte) (string, map[string][]b
 	spelled := map[string]string{canonical: lexical}
 	rekeyed := make(map[string][]byte, len(buffers))
 	for _, path := range slices.Sorted(maps.Keys(buffers)) {
-		target := canonicalPath(path)
+		target := resolvedPath(path)
 		parent := filepath.Dir(path)
 		if _, ok := rekeyed[target]; ok && parent != lexical {
 			continue
@@ -279,15 +285,12 @@ func (t *toolchain) runWithEnv(ctx context.Context, dir string, extra []string, 
 	var so, se bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &so, &se
 	err = cmd.Run()
-	if _, ok := errors.AsType[*exec.ExitError](err); ok && ctx.Err() == nil {
-		err = nil
-	}
 	return so.Bytes(), se.Bytes(), err
 }
 
 func runKey(dir string, buffers map[string][]byte) string {
 	h := sha256.New()
-	h.Write([]byte(filepath.Clean(dir)))
+	h.Write([]byte(dir))
 	h.Write([]byte{0})
 	for _, path := range slices.Sorted(maps.Keys(buffers)) {
 		h.Write([]byte(path))
@@ -301,6 +304,19 @@ func runKey(dir string, buffers map[string][]byte) string {
 func isLogosTest(path string) bool {
 	stem, _, ok := logosfile.Split(path)
 	return ok && strings.HasSuffix(stem, "_test")
+}
+
+func canonicalBuffers(buffers map[string][]byte) map[string][]byte {
+	for path := range buffers {
+		if canonicalPath(path) != path {
+			out := make(map[string][]byte, len(buffers))
+			for _, path := range slices.Sorted(maps.Keys(buffers)) {
+				out[canonicalPath(path)] = buffers[path]
+			}
+			return out
+		}
+	}
+	return buffers
 }
 
 func dirHasModuleContext(dir string) bool {
@@ -500,6 +516,8 @@ type runAttempt struct {
 }
 
 func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
+	dir = canonicalPath(dir)
+	buffers = canonicalBuffers(buffers)
 	key := runKey(dir, buffers)
 	t.mu.Lock()
 	last := t.last
@@ -555,7 +573,7 @@ func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]b
 	return last, nil
 }
 
-func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[string][]byte, att runAttempt) (run *listRun, err error) {
+func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[string][]byte, att runAttempt) (*listRun, error) {
 	overlayBuffers := buffers
 	if !att.suppressVirtual && (att.forceVirtual || (!dirHasModuleContext(dir) && !gopathAutoPreserve(dir))) {
 		path, data, ok, verr := virtualGoMod(dir, buffers, att.forceVirtual)
@@ -574,33 +592,19 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		if rerr := ov.release(); rerr != nil && err == nil {
-			err = rerr
-		}
-	}()
-	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay=" + ov.json}
+	test := false
 	for path := range buffers {
 		if isLogosTest(path) && filepath.Dir(path) == filepath.Clean(dir) {
-			args = append(args, "-test")
+			test = true
 			break
 		}
 	}
-	stdout, stderr, err := t.runWithEnv(ctx, dir, att.env, append(args, ".")...)
+	pkgs, stderr, err := t.list(ctx, dir, att.env, ov, test)
+	if cleanupErr := ov.release(); cleanupErr != nil {
+		return nil, errors.Join(err, cleanupErr)
+	}
 	if err != nil {
 		return nil, err
-	}
-	var pkgs []compiledPkg
-	dec := json.NewDecoder(bytes.NewReader(stdout))
-	for dec.More() {
-		var p compiledPkg
-		if err := dec.Decode(&p); err != nil {
-			return nil, fmt.Errorf("decoding logos list -compiled output: %v", err)
-		}
-		pkgs = append(pkgs, p)
-	}
-	if len(pkgs) == 0 {
-		return nil, fmt.Errorf("logos list printed no package: %s", bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
 	}
 	last := &listRun{
 		pkgs:  pkgs,
@@ -608,6 +612,52 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 		diags: parseCompiledDiags(stderr, ov, pkgs),
 	}
 	return last, nil
+}
+
+func (t *toolchain) list(ctx context.Context, dir string, env []string, ov *overlay, test bool) ([]compiledPkg, []byte, error) {
+	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay=" + ov.json}
+	if test {
+		args = append(args, "-test")
+	}
+	stdout, stderr, err := t.runWithEnv(ctx, dir, env, append(args, ".")...)
+	if err != nil {
+		return nil, nil, fmt.Errorf("logos list: %w: %s", err, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
+	}
+	root := canonicalPath(dir)
+	var pkgs []compiledPkg
+	var foundRoot bool
+	var count int
+	dec := json.NewDecoder(bytes.NewReader(stdout))
+	for {
+		var p compiledPkg
+		if err := dec.Decode(&p); err == io.EOF {
+			break
+		} else if err != nil {
+			return nil, nil, fmt.Errorf("decoding logos list -compiled output: %w", err)
+		}
+		count++
+		if p.Dir == "" {
+			if p.DepOnly && p.ImportPath != "" && p.Error != nil && p.Error.Err != "" {
+				continue
+			}
+			return nil, nil, fmt.Errorf("decoding logos list -compiled output: package %d has no Dir", count)
+		}
+		p.Dir = canonicalPath(p.Dir)
+		if !foundRoot && (sameDir(p.Dir, root) || canonicalDir(p.Dir) == canonicalDir(dir)) {
+			foundRoot = true
+		}
+		pkgs = append(pkgs, p)
+	}
+	if !foundRoot {
+		return nil, nil, fmt.Errorf("logos list printed no package for %s: %s", root, bytes.TrimSpace(stderr[:min(len(stderr), 1024)]))
+	}
+	return pkgs, stderr, nil
+}
+
+func sameDir(a, b string) bool {
+	a = canonicalPath(a)
+	b = canonicalPath(b)
+	return str.HasFilePathPrefix(a, b) && str.HasFilePathPrefix(b, a)
 }
 
 func parseCompiledDiags(stderr []byte, ov *overlay, pkgs []compiledPkg) map[string][]Diagnostic {
@@ -646,6 +696,7 @@ func hasDiagnostic(out []Diagnostic, d Diagnostic) bool {
 }
 
 func (t *toolchain) Lower(ctx context.Context, dir string, buffers map[string][]byte) (*Lowering, error) {
+	buffers = canonicalBuffers(buffers)
 	last, err := t.runOnce(ctx, dir, buffers)
 	if err != nil {
 		return nil, err
@@ -735,7 +786,7 @@ func (t *toolchain) Diagnose(ctx context.Context, dir string, buffers map[string
 	if err != nil {
 		return nil, err
 	}
-	return last.diags[filepath.Clean(dir)], nil
+	return last.diags[canonicalPath(dir)], nil
 }
 
 func (t *toolchain) Hints(ctx context.Context, dir string, buffers map[string][]byte) (json.RawMessage, error) {
@@ -752,28 +803,44 @@ func (last *listRun) hints(dir string) (json.RawMessage, error) {
 	var owner string
 	seen := make(map[string]bool)
 	for _, p := range last.pkgs {
-		if filepath.Clean(p.Dir) != dir || len(p.LogosHints) == 0 || bytes.Equal(p.LogosHints, []byte("null")) {
-			continue
-		}
-		report, err := hints.Decode(p.LogosHints)
+		report, ok, err := packageHints(p, dir)
 		if err != nil {
-			return nil, fmt.Errorf("decoding hints for %s: %w", p.ImportPath, err)
+			return nil, err
+		}
+		if !ok {
+			continue
 		}
 		if merged.Version == "" {
 			merged.Version, merged.Package, owner = report.Version, report.Package, p.ImportPath
 		} else if owner != p.ImportPath || merged.Package != report.Package {
 			merged.Package = ""
 		}
-		for _, file := range report.Files {
-			name := filepath.Base(file.File)
-			if !seen[name] {
-				seen[name] = true
-				merged.Files = append(merged.Files, file)
-			}
-		}
+		appendUniqueHints(&merged, report, seen)
 	}
 	if merged.Version == "" {
 		return nil, nil
 	}
 	return json.Marshal(merged)
+}
+
+func packageHints(p compiledPkg, dir string) (*hints.Report, bool, error) {
+	if filepath.Clean(p.Dir) != dir || len(p.LogosHints) == 0 || bytes.Equal(p.LogosHints, []byte("null")) {
+		return nil, false, nil
+	}
+	report, err := hints.Decode(p.LogosHints)
+	if err != nil {
+		return nil, false, fmt.Errorf("decoding hints for %s: %w", p.ImportPath, err)
+	}
+	return report, true, nil
+}
+
+func appendUniqueHints(merged *hints.Report, report *hints.Report, seen map[string]bool) {
+	for _, file := range report.Files {
+		name := filepath.Base(file.File)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		merged.Files = append(merged.Files, file)
+	}
 }

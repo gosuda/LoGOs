@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"cmd/go/internal/base"
+	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/modload"
@@ -188,7 +189,11 @@ func runRun(ctx context.Context, cmd *base.Command, args []string) {
 	}
 
 	a1 := b.LinkAction(moduleLoader, work.ModeBuild, work.ModeBuild, p)
-	a1.CacheExecutable = true
+	if cache.RunCacheTrialLimit() > 0 {
+		a1.CacheExecutableOptional = true
+	} else {
+		a1.CacheExecutable = true
+	}
 	a := &work.Action{Mode: "go run", Actor: runProgram, Args: cmdArgs, Deps: []*work.Action{a1}}
 	b.Do(ctx, a)
 }
