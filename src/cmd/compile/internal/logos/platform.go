@@ -366,6 +366,7 @@ type platformCgoAddrPlan struct {
 	explicitBase  syntax.Expr
 	explicitDeref bool
 	arrayValue    bool
+	baseConvert   bool
 }
 
 func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bool) {
@@ -400,7 +401,12 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 					return plan, true
 				case *types2.Array:
 					plan.index = index
-					plan.basePassType = ptrType
+					if _, ok := types2.Unalias(ptr.Elem()).(*types2.Named); ok {
+						plan.basePassType = types2.NewPointer(elem)
+						plan.baseConvert = true
+					} else {
+						plan.basePassType = ptrType
+					}
 					plan.indexType = indexType
 					plan.basePtr = true
 					plan.explicitBase = star.X
@@ -413,14 +419,25 @@ func (fl *fileLower) platformCgoAddrPlan(e syntax.Expr) (platformCgoAddrPlan, bo
 	case *types2.Slice:
 		plan.basePassType = t
 	case *types2.Array:
-		plan.basePassType = types2.NewPointer(baseType)
+		if _, ok := types2.Unalias(baseType).(*types2.Named); ok {
+			plan.basePassType = types2.NewPointer(t)
+			plan.baseConvert = true
+		} else {
+			plan.basePassType = types2.NewPointer(baseType)
+		}
 		plan.basePtr = true
 		plan.arrayValue = true
 	case *types2.Pointer:
-		if _, ok := types2.CoreType(t.Elem()).(*types2.Array); !ok {
+		elem, ok := types2.CoreType(t.Elem()).(*types2.Array)
+		if !ok {
 			return plan, true
 		}
-		plan.basePassType = baseType
+		if _, ok := types2.Unalias(t.Elem()).(*types2.Named); ok {
+			plan.basePassType = types2.NewPointer(elem)
+			plan.baseConvert = true
+		} else {
+			plan.basePassType = baseType
+		}
 		plan.basePtr = true
 	default:
 		return plan, true
@@ -564,9 +581,12 @@ func (fl *fileLower) platformCgoPair(call syntax.Expr, result, errorType string,
 				case plan.arrayValue:
 					base = at(&syntax.Operation{Op: syntax.And, X: base}, pos)
 				}
-				outerArgs = append(outerArgs, base, plan.index.Index)
+				if plan.baseConvert {
+					base = at(&syntax.CallExpr{Fun: mustTypeExprAt(fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos), pos), ArgList: []syntax.Expr{base}}, pos)
+				}
+				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{base, plan.index.Index}))
 			} else if plans[i].hasAddr {
-				outerArgs = append(outerArgs, plans[i].plan.op)
+				outerArgs = append(outerArgs, callOf(pos, nameOf(pos, fmt.Sprintf("%s_cap%d", site, i)), []syntax.Expr{plans[i].plan.op}))
 			} else {
 				outerArgs = append(outerArgs, cinner.ArgList[i])
 			}
@@ -653,6 +673,9 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 				} else if plan.arrayValue {
 					baseText = cat(gen("&("), baseText, gen(")"))
 				}
+				if plan.baseConvert {
+					baseText = cat(gen("("+fl.platformCgoTypeText(plan.basePassType, fl.typeQualifier(), site, pos)+")("), baseText, gen(")"))
+				}
 				args[i].outerBase = baseText
 				indexStart := fl.exprStart(plan.index.Index)
 				indexEnd := fl.findRbrack(fl.off(plan.index.Pos()) + 1)
@@ -710,9 +733,14 @@ func (fl *fileLower) platformCgoPairText(call *syntax.CallExpr, whole span, resu
 	} else {
 		for i, part := range argSpans {
 			if args[i].hasAddr && args[i].plan.index != nil {
-				outer = append(outer, args[i].outerBase, args[i].outerIndex)
+				captureName := fmt.Sprintf("%s_cap%d", site, i)
+				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A any, B any](_a A, _b B) (A, B) { return _a, _b }\n")
+				outer = append(outer, cat(gen(captureName+"("), args[i].outerBase, gen(", "), args[i].outerIndex, gen(")")))
 			} else if args[i].hasAddr {
-				outer = append(outer, fl.lazyText(span{start: args[i].opStart, end: args[i].opEnd}).trim())
+				captureName := fmt.Sprintf("%s_cap%d", site, i)
+				fl.addGeneratedDecls(call.Pos(), "func "+captureName+"[A any](_a A) A { return _a }\n")
+				outerExpr := fl.lazyText(span{start: args[i].opStart, end: args[i].opEnd}).trim()
+				outer = append(outer, cat(gen(captureName+"("), outerExpr, gen(")")))
 			} else {
 				outer = append(outer, fl.lazyText(part).trim())
 			}

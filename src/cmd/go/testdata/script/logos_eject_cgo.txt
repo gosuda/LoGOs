@@ -39,6 +39,7 @@ stdout '^struct-index: 42 true$'
 stdout '^fresh-array: 42 true$'
 stdout '^replace-index: 11 true$'
 stdout '^backing-private: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^private-array: 42 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -161,6 +162,8 @@ func main() {
 	replaceIndex, replaceIndexOK := ReplaceIndexPair()
 	fmt.Println("replace-index:", replaceIndex, replaceIndexOK)
 	fmt.Println("backing-private:", caught(BackingPrivatePair))
+	privateArray, privateArrayOK := BackingArrayPrivatePair()
+	fmt.Println("private-array:", privateArray, privateArrayOK)
 }
 
 -- m/cbridge.lgo --
@@ -179,7 +182,7 @@ static int failure(void) { errno = EINVAL; return -1; }
 static int pick(int a, int b) { errno = 0; return a + b; }
 struct packet { char bytes[16]; };
 static struct item *read_header(void *p) { errno = 0; return p != 0 ? &present : 0; }
-static int read_item(void *p, int x) { errno = 0; return *(int *)p + x; }
+static struct item *read_pair(void *p, int x) { static struct item backing = {0, 0}; errno = 0; if (p == 0 || x != 0) return 0; backing.value = *(int *)p; return &backing; }
 
 extern int callback(int);
 //logos:cgo_fastcall invoke
@@ -398,12 +401,11 @@ func ReplaceIndexPair() (int, bool) {
 		*p = []C.int{22}
 		return 0
 	}
-	var err error
-	value, err := C.read_item(unsafe.Pointer(&(*p)[0]), replace())
-	if err != nil {
+	out, err := C.read_pair(unsafe.Pointer(&(*p)[0]), replace())
+	if err != nil || out == nil {
 		return 0, false
 	}
-	return int(value), true
+	return int(out.value), true
 }
 
 func BackingPrivatePair() {
@@ -418,6 +420,22 @@ func BackingPrivatePair() {
 	if err != nil || out == nil {
 		return
 	}
+}
+
+func BackingArrayPrivatePair() (int, bool) {
+	arr := backing.NewArray()
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&arr[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	ptr := &arr
+	out, err = C.read_header(unsafe.Pointer(&ptr[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return 42, true
 }
 
 func Nilable() bool {
@@ -463,3 +481,7 @@ import "unsafe"
 type slots []unsafe.Pointer
 
 func New() slots { return make(slots, 2) }
+
+type arraySlot [1]int
+
+func NewArray() arraySlot { return arraySlot{} }
