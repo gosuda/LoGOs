@@ -113,28 +113,29 @@ type bindFunc struct {
 }
 
 type nativeSchema struct {
-	PkgName             string
-	ImportPath          string
-	CPrefix             string
-	TypePrefix          string
-	Library             string
-	IsLogos             bool
-	Structs             []*structDef
-	Unions              []*unionDef
-	Handles             []*handleDef
-	Funcs               []*bindFunc
-	AllOps              []*bindFunc
-	HasContext          bool
-	HasStreams          bool
-	PkgImports          map[string]string
-	typeByKey           map[string]*bindType
-	resolvingNamed      map[string]int
-	resolvingValueTypes int
-	structMap           map[string]*structDef
-	unionMap            map[string]*unionDef
-	handleMap           map[string]*handleDef
-	factsByPath         map[string]*logosPkgFacts
-	importer            types.Importer
+	PkgName              string
+	ImportPath           string
+	CPrefix              string
+	TypePrefix           string
+	Library              string
+	IsLogos              bool
+	Structs              []*structDef
+	Unions               []*unionDef
+	Handles              []*handleDef
+	Funcs                []*bindFunc
+	AllOps               []*bindFunc
+	HasContext           bool
+	HasStreams           bool
+	PkgImports           map[string]string
+	typeByKey            map[string]*bindType
+	resolvingNamed       map[string]int
+	resolvingCollections map[string]*bindType
+	resolvingValueTypes  int
+	structMap            map[string]*structDef
+	unionMap             map[string]*unionDef
+	handleMap            map[string]*handleDef
+	factsByPath          map[string]*logosPkgFacts
+	importer             types.Importer
 }
 
 func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPath map[string]*logosPkgFacts, customPrefix string) (*nativeSchema, error) {
@@ -149,20 +150,21 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 		typePrefix = pascalIdent(pkg.Name())
 	}
 	s := &nativeSchema{
-		PkgName:        pkg.Name(),
-		ImportPath:     pkg.Path(),
-		CPrefix:        cPrefix,
-		TypePrefix:     typePrefix,
-		Library:        "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
-		IsLogos:        pkgFacts != nil && pkgFacts.isLogos,
-		PkgImports:     map[string]string{pkg.Path(): "target"},
-		typeByKey:      map[string]*bindType{},
-		resolvingNamed: map[string]int{},
-		structMap:      map[string]*structDef{},
-		unionMap:       map[string]*unionDef{},
-		handleMap:      map[string]*handleDef{},
-		factsByPath:    factsByPath,
-		importer:       importer,
+		PkgName:              pkg.Name(),
+		ImportPath:           pkg.Path(),
+		CPrefix:              cPrefix,
+		TypePrefix:           typePrefix,
+		Library:              "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
+		IsLogos:              pkgFacts != nil && pkgFacts.isLogos,
+		PkgImports:           map[string]string{pkg.Path(): "target"},
+		typeByKey:            map[string]*bindType{},
+		resolvingNamed:       map[string]int{},
+		resolvingCollections: map[string]*bindType{},
+		structMap:            map[string]*structDef{},
+		unionMap:             map[string]*unionDef{},
+		handleMap:            map[string]*handleDef{},
+		factsByPath:          factsByPath,
+		importer:             importer,
 	}
 
 	// Pass 1: classify exported non-generic types in target package into
@@ -497,33 +499,33 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 	}
 
 	isNamedCollection := false
-	namedCollectionKey := ""
+	namedPlaceholderKey := ""
 	if isDeclared {
 		switch t.Underlying().(type) {
 		case *types.Slice:
 			isNamedCollection = true
-			namedCollectionKey = "namedslice:" + types.TypeString(t, nil)
+			namedPlaceholderKey = "resolving:namedslice:" + types.TypeString(t, nil)
 		case *types.Array:
 			isNamedCollection = true
-			namedCollectionKey = "namedarray:" + types.TypeString(t, nil)
+			namedPlaceholderKey = "resolving:namedarray:" + types.TypeString(t, nil)
 		case *types.Map:
 			isNamedCollection = true
-			namedCollectionKey = "namedmap:" + types.TypeString(t, nil)
+			namedPlaceholderKey = "resolving:namedmap:" + types.TypeString(t, nil)
 		}
 	}
 	if isNamedCollection {
+		if s.resolvingCollections == nil {
+			s.resolvingCollections = map[string]*bindType{}
+		}
 		activeKey := "named:" + types.TypeString(t, nil)
 		if depth, active := s.resolvingNamed[activeKey]; active {
 			if s.resolvingValueTypes == depth {
 				return nil, fmt.Errorf("recursive collection type %s cannot be bound", t)
 			}
-			if prev, ok := s.typeByKey[namedCollectionKey]; ok {
+			if prev, ok := s.resolvingCollections[namedPlaceholderKey]; ok {
 				return prev, nil
 			}
 			return nil, fmt.Errorf("recursive collection type %s cannot be bound", t)
-		}
-		if prev, ok := s.typeByKey[namedCollectionKey]; ok {
-			return prev, nil
 		}
 		s.resolvingNamed[activeKey] = s.resolvingValueTypes
 		defer delete(s.resolvingNamed, activeKey)
@@ -544,27 +546,33 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 		}
 		var pending *bindType
 		if isNamedCollection {
-			pending = &bindType{Kind: kindSlice, Key: namedCollectionKey, GoRef: t}
-			s.typeByKey[namedCollectionKey] = pending
+			pending = &bindType{Kind: kindSlice, Key: namedPlaceholderKey, GoRef: t}
+			s.resolvingCollections[namedPlaceholderKey] = pending
 		}
 		elem, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
 		if err != nil {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, err
 		}
 		if containsHandle(elem) {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, fmt.Errorf("slice of stateful handles %s cannot be bound", t)
 		}
+		key := "slice:" + types.TypeString(t, nil) + ":" + elem.Key
 		if pending != nil {
+			pending.Key = key
 			pending.Elem = elem
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
 			return pending, nil
 		}
-		key := "slice:" + types.TypeString(t, nil) + ":" + elem.Key
 		if prev, ok := s.typeByKey[key]; ok {
 			return prev, nil
 		}
@@ -578,27 +586,33 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 		}
 		var pending *bindType
 		if isNamedCollection {
-			pending = &bindType{Kind: kindArray, Key: namedCollectionKey, GoRef: t, ArrayLen: int(u.Len())}
-			s.typeByKey[namedCollectionKey] = pending
+			pending = &bindType{Kind: kindArray, Key: namedPlaceholderKey, GoRef: t, ArrayLen: int(u.Len())}
+			s.resolvingCollections[namedPlaceholderKey] = pending
 		}
 		elem, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
 		if err != nil {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, err
 		}
 		if containsHandle(elem) {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, fmt.Errorf("array of stateful handles %s cannot be bound", t)
 		}
+		key := fmt.Sprintf("array:%d:%s:%s", u.Len(), types.TypeString(t, nil), elem.Key)
 		if pending != nil {
+			pending.Key = key
 			pending.Elem = elem
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
 			return pending, nil
 		}
-		key := fmt.Sprintf("array:%d:%s:%s", u.Len(), types.TypeString(t, nil), elem.Key)
 		if prev, ok := s.typeByKey[key]; ok {
 			return prev, nil
 		}
@@ -612,38 +626,47 @@ func (s *nativeSchema) resolveType(raw types.Type, facts *logosPkgFacts, factObj
 		}
 		var pending *bindType
 		if isNamedCollection {
-			pending = &bindType{Kind: kindMap, Key: namedCollectionKey, GoRef: t}
-			s.typeByKey[namedCollectionKey] = pending
+			pending = &bindType{Kind: kindMap, Key: namedPlaceholderKey, GoRef: t}
+			s.resolvingCollections[namedPlaceholderKey] = pending
 		}
 		mk, err := s.resolveType(u.Key(), facts, factObj, joinFactPath(factPath, "K"))
 		if err != nil {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, err
 		}
 		if mk.Kind == kindFloat32 || mk.Kind == kindFloat64 {
+			if isNamedCollection {
+				delete(s.resolvingCollections, namedPlaceholderKey)
+			}
 			return nil, fmt.Errorf("floating-point map key %s cannot be bound", u.Key())
 		}
 		mv, err := s.resolveType(u.Elem(), facts, factObj, joinFactPath(factPath, "E"))
 		if err != nil {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, err
 		}
 		if containsHandle(mv) {
 			if isNamedCollection {
-				delete(s.typeByKey, namedCollectionKey)
+				delete(s.resolvingCollections, namedPlaceholderKey)
 			}
 			return nil, fmt.Errorf("map value containing stateful handle %s cannot be bound", t)
 		}
+		key := "map:" + types.TypeString(t, nil) + ":" + mk.Key + ":" + mv.Key
 		if pending != nil {
+			pending.Key = key
 			pending.MapKey = mk
 			pending.Elem = mv
+			delete(s.resolvingCollections, namedPlaceholderKey)
+			if prev, ok := s.typeByKey[key]; ok {
+				return prev, nil
+			}
+			s.typeByKey[key] = pending
 			return pending, nil
 		}
-		key := "map:" + types.TypeString(t, nil) + ":" + mk.Key + ":" + mv.Key
 		if prev, ok := s.typeByKey[key]; ok {
 			return prev, nil
 		}
