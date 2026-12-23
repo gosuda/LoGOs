@@ -91,6 +91,64 @@ func analyzeMutations(pkg *types2.Package, info *types2.Info, files []*syntax.Fi
 	return decls, recvMut, paramMask
 }
 
+func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.File, f *Facts) {
+	for _, file := range files {
+		for _, decl := range file.DeclList {
+			d, ok := decl.(*syntax.FuncDecl)
+			if !ok || d.Recv == nil || d.Recv.Name == nil || d.Body == nil || len(d.Body.List) != 1 {
+				continue
+			}
+			if name := goAccessorName(pkg, info, d); name != "" {
+				fn := findOrCreateFnFact(f, name)
+				fn.Readonly = true
+				fn.FieldAccessor = true
+				fn.ParamMutated = "0"
+			}
+		}
+	}
+}
+
+func goAccessorName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) string {
+	ret, ok := d.Body.List[0].(*syntax.ReturnStmt)
+	if !ok || ret.Results == nil {
+		return ""
+	}
+	obj, ok := lookupConstFunc(info, d, pkg)
+	if !ok || !obj.Exported() {
+		return ""
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.Recv() == nil || sig.Params().Len() != 0 || sig.Results().Len() != 1 || !types2.LogosReferenceFree(sig.Results().At(0).Type()) {
+		return ""
+	}
+	base, ok := constRecvBase(sig.Recv().Type()).(*types2.Named)
+	if !ok || !base.Obj().Exported() || base.Obj().Pkg() != pkg {
+		return ""
+	}
+	recv, ok := info.Defs[d.Recv.Name].(*types2.Var)
+	if !ok || !receiverField(info, ret.Results, recv) {
+		return ""
+	}
+	return constFuncName(pkg, obj, sig)
+}
+
+func receiverField(info *types2.Info, e syntax.Expr, recv *types2.Var) bool {
+	for {
+		sel, ok := syntax.Unparen(e).(*syntax.SelectorExpr)
+		if !ok {
+			return false
+		}
+		field, ok := info.Uses[sel.Sel].(*types2.Var)
+		if !ok || !field.IsField() {
+			return false
+		}
+		e = syntax.Unparen(sel.X)
+		if name, ok := e.(*syntax.Name); ok {
+			return info.Uses[name] == recv
+		}
+	}
+}
+
 func EmitGoMutations(pkg *types2.Package, info *types2.Info, files []*syntax.File, f *Facts) *Facts {
 	if pkg == nil || pkg.Scope() == nil {
 		return f

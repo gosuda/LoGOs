@@ -1,0 +1,191 @@
+// run
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync/atomic"
+)
+
+type resource struct{ id int }
+
+func (r resource) Close() error {
+	closes[r.id].Add(1)
+	return nil
+}
+
+var closes [4]atomic.Int64
+
+// id 3 is borrowed: never created by a map lambda, touches only closes[3].
+var borrowedHandle = resource{id: 3}
+
+var failures []string
+
+func reset() {
+	for i := range closes {
+		closes[i].Store(0)
+	}
+}
+
+func counts() []int64 {
+	out := make([]int64, len(closes))
+	for i := range closes {
+		out[i] = closes[i].Load()
+	}
+	return out
+}
+
+func fail(name, detail string) {
+	failures = append(failures, name+": "+detail)
+}
+
+func checkCloses(name string, want []int64) {
+	if got := counts(); fmt.Sprint(got) != fmt.Sprint(want) {
+		fail(name+"/closes", fmt.Sprintf("closes=%v want=%v", got, want))
+	}
+}
+
+func checkRejection(name string, want []int64, delivered int) {
+	if delivered != 0 {
+		fail(name+"/undropped-delivery", fmt.Sprintf("closes=%v delivered=%d", counts(), delivered))
+	}
+	checkCloses(name, want)
+}
+
+func caseConstIfDeadBorrowedAssign(ctx context.Context) {
+	const name = "const-choice-const-if-dead-borrowed-assign"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const if true {
+			r = resource{id}
+		} else {
+			r = borrowedHandle
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{1, 1, 1, 0})
+		return
+	}
+	checkRejection(name, []int64{1, 1, 1, 0}, len(got))
+}
+
+func caseConstIfDeadBorrowedReturn(ctx context.Context) {
+	const name = "const-choice-const-if-dead-borrowed-return"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const if true {
+			r = resource{id}
+		} else {
+			return borrowedHandle
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{1, 1, 1, 0})
+		return
+	}
+	checkRejection(name, []int64{1, 1, 1, 0}, len(got))
+}
+
+func caseConstSwitchDeadBorrowedAssign(ctx context.Context) {
+	const name = "const-choice-const-switch-dead-borrowed-assign"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const switch int {
+		case ~string:
+			r = borrowedHandle
+		case int:
+			r = resource{id}
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{1, 1, 1, 0})
+		return
+	}
+	checkRejection(name, []int64{1, 1, 1, 0}, len(got))
+}
+
+func caseConstSwitchDeadBorrowedReturn(ctx context.Context) {
+	const name = "const-choice-const-switch-dead-borrowed-return"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const switch int {
+		case ~string:
+			return borrowedHandle
+		case int:
+			r = resource{id}
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{1, 1, 1, 0})
+		return
+	}
+	checkRejection(name, []int64{1, 1, 1, 0}, len(got))
+}
+
+func caseConstIfSelectedBorrowed(ctx context.Context) {
+	const name = "const-choice-const-if-selected-borrowed"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const if true {
+			r = borrowedHandle
+		} else {
+			r = resource{id}
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{0, 0, 0, 0})
+		return
+	}
+	checkRejection(name, []int64{0, 0, 0, 0}, len(got))
+}
+
+func caseConstSwitchSelectedBorrowed(ctx context.Context) {
+	const name = "const-choice-const-switch-selected-borrowed"
+	reset()
+	got, err := []int{0, 1, 2}.group(ctx, limit = 1).map(id => {
+		var r resource
+		const switch int {
+		case ~string:
+			r = resource{id}
+		case int:
+			r = borrowedHandle
+		}
+		return r
+	}).filter(r => false)
+	if err != nil {
+		fail(name+"/chain-error", fmt.Sprintf("closes=%v err=%v", counts(), err))
+		checkCloses(name, []int64{0, 0, 0, 0})
+		return
+	}
+	checkRejection(name, []int64{0, 0, 0, 0}, len(got))
+}
+
+func main() {
+	ctx := context.Background()
+	caseConstIfDeadBorrowedAssign(ctx)
+	caseConstIfDeadBorrowedReturn(ctx)
+	caseConstSwitchDeadBorrowedAssign(ctx)
+	caseConstSwitchDeadBorrowedReturn(ctx)
+	caseConstIfSelectedBorrowed(ctx)
+	caseConstSwitchSelectedBorrowed(ctx)
+	if len(failures) > 0 {
+		panic(strings.Join(failures, "\n"))
+	}
+}
