@@ -323,9 +323,7 @@ func optValueReceiverCopy(aliasOther int) (err error) {
 	return errPrimary
 }
 
-func main() {
-	ctx := context.Background()
-
+func runPromotedChecks() {
 	reset()
 	err := neighborPromoted()
 	check("neighbor-promoted", errors.Is(err, errPrimary), fmt.Sprint(err))
@@ -350,9 +348,13 @@ func main() {
 	err = promotedPartial()
 	check("promoted-partial", errors.Is(err, errPrimary), fmt.Sprint(err))
 	expect("promoted-partial-events", "body,pair:7")
+}
+
+func runOptionalChecks() {
+	ctx := context.Background()
 
 	reset()
-	err = aliasSlice()
+	err := aliasSlice()
 	check("alias-slice-err", errors.Is(err, errPrimary), fmt.Sprint(err))
 	expect("alias-slice", "body,tokens:before:2")
 
@@ -397,7 +399,11 @@ func main() {
 	err = optValueReceiverCopy(0)
 	check("opt-generic-value-copy-err", errors.Is(err, errPrimary), fmt.Sprint(err))
 	expect("opt-generic-value-copy", "body,genm:2:{5}")
+}
 
+func main() {
+	runPromotedChecks()
+	runOptionalChecks()
 	if failed {
 		os.Exit(1)
 	}

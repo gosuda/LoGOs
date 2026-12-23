@@ -14,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"unsafe"
 )
 
 // Site records one error-propagation site: the file and line where a ?
@@ -44,10 +45,13 @@ func RecoverInto(dst *any) { *dst = recover() }
 
 func Throw(v any) { panic(v) }
 
-func PathCatch(fault *any) func() {
-	return func() {
-		if r := recover(); r != fault {
-			panic(r)
+func FollowPointers[T any](base *T, offsets ...uintptr) {
+	ptr := unsafe.Pointer(base)
+	for _, offset := range offsets {
+		ptr = *(*unsafe.Pointer)(unsafe.Add(ptr, offset))
+		if ptr == nil {
+			var zero *byte
+			_ = *zero
 		}
 	}
 }

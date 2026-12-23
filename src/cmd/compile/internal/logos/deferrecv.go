@@ -27,6 +27,7 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"internal/buildcfg"
 )
 
 func (fc *funcLower) methodSelection(call *syntax.CallExpr) (*syntax.SelectorExpr, *types2.Selection, bool) {
@@ -100,6 +101,7 @@ type receiverDecision struct {
 	promoted, accessible, embeddedPtr bool
 	earlyInterface, ordered           bool
 	interfacePath                     []string
+	pointerOffsets                    []uintptr
 	suffix                            []capturePiece
 	infer, refused, generic           bool
 	outerPointer                      bool
@@ -143,12 +145,24 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 		d.outerPointer = isPtrType(outer)
 		d.accessible = true
 		d.earlyInterface = d.ordered && methodRecvIsInterface(obj)
+		sizes := types2.SizesFor("gc", buildcfg.GOARCH)
+		offset := int64(0)
 		for _, i := range index[:len(index)-1] {
 			t := stripTypeWrappers(outer)
 			if ptr, ok := t.(*types2.Pointer); ok {
 				t = stripTypeWrappers(ptr.Elem())
 			}
 			field := t.Underlying().(*types2.Struct).Field(i)
+			st := t.Underlying().(*types2.Struct)
+			fields := make([]*types2.Var, st.NumFields())
+			for j := range fields {
+				fields[j] = st.Field(j)
+			}
+			offset += sizes.Offsetsof(fields)[i]
+			if isPtrType(field.Type()) {
+				d.pointerOffsets = append(d.pointerOffsets, uintptr(offset))
+				offset = 0
+			}
 			if d.earlyInterface && (fl.ct != nil || opt != nil) {
 				d.interfacePath = append(d.interfacePath, field.Name())
 			}
@@ -521,9 +535,15 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 				continue
 			}
 			if types2.Identical(obj.Type(), t) {
+				if fl.ct != nil && fl.file == nil {
+					return fl.ctTypeExpr(pos, t), "", true
+				}
 				return nameOf(pos, name), name, true
 			}
 			if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type(), keep); changed {
+				if fl.ct != nil && fl.file == nil {
+					return fl.ctTypeExpr(pos, sub), "", true
+				}
 				if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
 					return native, text, true
 				}
@@ -563,10 +583,16 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 					continue
 				}
 				if types2.Identical(obj.Type(), t) {
+					if fl.ct != nil && fl.file == nil {
+						return fl.ctTypeExpr(pos, t), "", true
+					}
 					qualified := pkgName.Name() + "." + aliasName
 					return selOf(pos, nameOf(pos, pkgName.Name()), aliasName), qualified, true
 				}
 				if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type(), keep); changed {
+					if fl.ct != nil && fl.file == nil {
+						return fl.ctTypeExpr(pos, sub), "", true
+					}
 					if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
 						return native, text, true
 					}
@@ -603,34 +629,24 @@ func methodShape(sig *types2.Signature) (typeNames []string, fn string, witnesse
 	return
 }
 
-func (plan *callPlan) checkPrivatePath(pos syntax.Pos, recvTemp string, get, stopAtArgs, catch syntax.Expr) syntax.Stmt {
-	recv := callOf(pos, get, nil)
-	bind := defineOf(pos, []syntax.Expr{nameOf(pos, recvTemp)}, []syntax.Expr{recv})
-	load := assignOf(pos, []syntax.Expr{nameOf(pos, "_")}, []syntax.Expr{selOf(pos, nameOf(pos, recvTemp), plan.method)})
-	invoke := callOf(pos, selOf(pos, nameOf(pos, recvTemp), plan.method), []syntax.Expr{callOf(pos, stopAtArgs, nil)})
-	body := deferClosure(pos, []syntax.Stmt{deferOf(pos, callOf(pos, catch, nil)), bind, load, deferOf(pos, invoke)})
-	return exprStmtOf(pos, callOf(pos, body, nil))
-}
-
-func (fc *funcLower) ctPrivatePathCheck(pos syntax.Pos, plan *callPlan, outer types2.Type, fault string, sig *types2.Signature) []syntax.Stmt {
+func (fc *funcLower) pointerPathCheck(pos syntax.Pos, base string, d receiverDecision) syntax.Stmt {
 	fl := fc.fl
-	result := func(t types2.Type) *syntax.Field {
-		return at(&syntax.Field{Type: fl.ctTypeExpr(pos, t)}, pos)
+	var target syntax.Expr = nameOf(pos, base)
+	if !d.outerPointer {
+		target = addrOf(pos, target)
 	}
-	get := at(&syntax.FuncLit{
-		Type: at(&syntax.FuncType{ResultList: []*syntax.Field{result(outer)}}, pos),
-		Body: blockOf(pos, []syntax.Stmt{at(&syntax.ReturnStmt{Results: nameOf(pos, plan.recv.single)}, pos)}),
-	}, pos)
-	stopType := at(&syntax.FuncType{}, pos)
-	for i := range sig.Params().Len() {
-		field := result(sigParamType(sig, i, sig.Params().Len(), false))
-		field.Name = nameOf(pos, "_")
-		stopType.ResultList = append(stopType.ResultList, field)
+	args := make([]syntax.Expr, 0, 1+len(d.pointerOffsets))
+	args = append(args, target)
+	for _, offset := range d.pointerOffsets {
+		args = append(args, litOf(pos, fmt.Sprint(offset), syntax.IntLit))
 	}
-	stop := callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "Throw"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
-	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop), at(&syntax.ReturnStmt{}, pos)})}, pos)
-	catch := callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "PathCatch"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
-	return []syntax.Stmt{plan.checkPrivatePath(pos, fc.nextFun(), get, stopAtArgs, catch)}
+	var fn syntax.Expr
+	if fl.ct != nil {
+		fn = fl.ctPkgSelector(pos, rtImportPath, "FollowPointers")
+	} else {
+		fn = rtSel(pos, "FollowPointers")
+	}
+	return exprStmtOf(pos, callOf(pos, fn, args))
 }
 
 // Anchor the probe's scopes at the capture statement, not the selector:
@@ -647,15 +663,15 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 	var rethrowFun syntax.Expr
 	var guard syntax.Stmt
 	var pathCheck []syntax.Stmt
+	if len(d.pointerOffsets) != 0 {
+		pathCheck = append(pathCheck, fc.pointerPathCheck(pos, base, d))
+	}
 	if fl.ct != nil {
 		plan.early = append(plan.early,
 			typedVarDecl(pos, nameOf(pos, tmp), fl.ctTypeExpr(pos, sig)),
 			typedVarDecl(pos, nameOf(pos, fault), at(&syntax.InterfaceType{}, pos)))
 		guard = deferOf(pos, callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "RecoverInto"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
 		rethrowFun = fl.ctPkgSelector(pos, rtImportPath, "Throw")
-		if d.embeddedPtr {
-			pathCheck = fc.ctPrivatePathCheck(pos, plan, d.outerType, fault, sig)
-		}
 	} else {
 		fl.needRT = true
 		fl.pkg.siteSeq++
@@ -670,22 +686,6 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 		plan.early = append(plan.early, defineOf(pos, []syntax.Expr{nameOf(pos, tmp), nameOf(pos, fault)}, []syntax.Expr{init}))
 		guard = deferOf(pos, callOf(pos, rtSel(pos, "RecoverInto"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
 		rethrowFun = rtSel(pos, "Throw")
-		if d.embeddedPtr {
-			fl.pkg.siteSeq++
-			factory := fmt.Sprintf("_logos_path%d", fl.pkg.siteSeq)
-			params := strings.Join(names[:sig.Params().Len()], ", ")
-			results := make([]string, sig.Params().Len())
-			for i := range results {
-				results[i] = "_ " + names[i]
-			}
-			fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {\n\treturn func() T { return *base }, func() (%s) { _logos_rt.Throw(fault); return }, _logos_rt.PathCatch(fault)\n}\n", factory, constraint, params, strings.Join(results, ", ")))
-			get, stop, catch := fc.nextFun(), fc.nextFun(), fc.nextFun()
-			projection := callOf(pos, nameOf(pos, factory), []syntax.Expr{addrOf(pos, nameOf(pos, base)), addrOf(pos, nameOf(pos, fault))})
-			pathCheck = []syntax.Stmt{
-				defineOf(pos, tempNodes(pos, []string{get, stop, catch}), []syntax.Expr{projection}),
-				plan.checkPrivatePath(pos, fc.nextFun(), nameOf(pos, get), nameOf(pos, stop), nameOf(pos, catch)),
-			}
-		}
 	}
 	project := assignOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{selOf(pos, nameOf(pos, base), plan.method)})
 	read := deferClosure(pos, []syntax.Stmt{guard, project})
