@@ -18,7 +18,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -669,13 +668,7 @@ func (sh *Shell) runOutWithStderr(dir string, env []string, stderr *bytes.Buffer
 	if err != nil {
 		return nil, err
 	}
-	var cmd *exec.Cmd
-	if sh.buildCtx != nil {
-		cmd = exec.CommandContext(sh.buildCtx, path, cmdline[1:]...)
-		prepareProcessTreeCancel(cmd)
-	} else {
-		cmd = exec.Command(path, cmdline[1:]...)
-	}
+	cmd := sh.command(path, cmdline[1:]...)
 	if cmd.Path != "" {
 		cmd.Args[0] = cmd.Path
 	}

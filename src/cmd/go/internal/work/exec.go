@@ -267,6 +267,9 @@ func (b *Builder) DoWithOpenCache(ctx context.Context, root *Action) {
 				case <-base.Interrupted:
 					base.SetExitStatus(1)
 					return
+				case <-ctx.Done():
+					base.SetExitStatus(1)
+					return
 				}
 			}
 		}()
@@ -418,7 +421,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		compileID := b.toolID("compile")
 		keyHash.recordTool("compile", compileID)
 		fmt.Fprintf(h, "compile %s %q %q\n", compileID, logosForcedGcflags(p), p.Internal.Gcflags)
-		if b.exportOverlap {
+		if useEarlySymIdx() {
 			fmt.Fprintf(h, "earlysymidx\n")
 		}
 		if len(p.SFiles) > 0 {
@@ -2936,7 +2939,7 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	if cfg.BuildX {
 		sh.ShowCmd(b.WorkDir, "%s || true", joinUnambiguously(cmdArgs))
 	}
-	cmd := exec.Command(cmdArgs[0], cmdArgs[1:]...)
+	cmd := sh.command(cmdArgs[0], cmdArgs[1:]...)
 	cmd.Dir = b.WorkDir
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()

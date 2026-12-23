@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"slices"
 	"strings"
 	"time"
@@ -23,9 +24,13 @@ import (
 
 var goexportoverlap = godebug.New("#goexportoverlap")
 
+func useEarlySymIdx() bool {
+	return goexportoverlap.Value() == "1"
+}
+
 func (b *Builder) canOverlapCompiles() bool {
 	if goexportoverlap.Value() != "1" || openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
-		cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
+		cfg.GOCACHEPROG != "" || cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
 		cfg.Logos || b.VetLogos || b.IsCmdList || b.NeedExport || b.NeedCompiledGoFiles || b.AllowErrors ||
 		cfg.DebugActiongraph != "" || strings.Contains(os.Args[0], "go_bootstrap") {
 		return false
@@ -83,13 +88,16 @@ func prepareEarlyCompiles(ctx context.Context, all []*Action) (context.Context, 
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	base.StartSigHandlers()
+	terminated := make(chan os.Signal, 1)
+	notifyTermination(terminated)
 	go func() {
 		defer close(done)
 		select {
 		case <-base.Interrupted:
-			cancel()
+		case <-terminated:
 		case <-ctx.Done():
 		}
+		cancel()
 	}()
 	for _, a := range all {
 		if !canUseEarlyExports(a) {
@@ -105,7 +113,17 @@ func prepareEarlyCompiles(ctx context.Context, all []*Action) (context.Context, 
 	return ctx, func() {
 		cancel()
 		<-done
+		signal.Stop(terminated)
 	}
+}
+
+func (sh *Shell) command(path string, args ...string) *exec.Cmd {
+	if sh.buildCtx == nil {
+		return exec.Command(path, args...)
+	}
+	cmd := exec.CommandContext(sh.buildCtx, path, args...)
+	cancelProcessGroup(cmd)
+	return cmd
 }
 
 func (b *Builder) releaseExport(view *Action, file, exportID string, failed *Action) {
@@ -177,8 +195,8 @@ func (b *Builder) watchExport(a *Action, path string) func() {
 	buildID := a.buildID
 	go func() {
 		defer close(done)
-		var signal [1]byte
-		if _, err := io.ReadFull(r, signal[:]); err != nil || signal[0] != '\n' {
+		var ready [1]byte
+		if _, err := io.ReadFull(r, ready[:]); err != nil || ready[0] != '\n' {
 			return
 		}
 		id, ok := readArchiveExportID(path)
@@ -214,6 +232,7 @@ func (sh *Shell) runEarlyCompiler(a *Action, args []any) ([]byte, error) {
 		sh.ShowCmd(base.Cwd(), "%s", joinUnambiguously(str.StringList(cfgChangedEnv, argv)))
 	}
 	cmd := exec.CommandContext(a.early.ctx, argv[0], argv[1:]...)
+	cancelProcessGroup(cmd)
 	cmd.Dir = base.Cwd()
 	cmd.Env = append(cmd.Environ(), "TOOLEXEC_IMPORTPATH="+a.Package.Desc())
 	cmd.Env = append(cmd.Env, cfgChangedEnv...)

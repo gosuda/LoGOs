@@ -24,7 +24,16 @@ stderr -count=1 'compile.* -p example\.org/ordinaryinterrupt/producer '
 ! stderr ' -exportpipe '
 stdout 'ordinary compiler pid [0-9]+ blocked on SSA FIFO gate'
 stdout 'compiler child exited'
-stdout 'go build failed promptly after SIGINT to parent only'
+stdout 'go build failed promptly after interrupt to parent only'
+! exists producer.a
+
+env GOCACHE=$WORK/terminate-cache
+rm producer $GOSSADIR
+mkdir $GOSSADIR/example.org/ordinaryinterrupt
+exec $WORK/interrupt-helper terminate
+stdout 'ordinary compiler pid [0-9]+ blocked on SSA FIFO gate'
+stdout 'compiler child exited'
+stdout 'go build failed promptly after terminated to parent only'
 ! exists producer.a
 
 -- interrupt/go.mod --
@@ -140,16 +149,20 @@ func run() (result error) {
 		return fmt.Errorf("producer output before interrupt: stat err=%v", err)
 	}
 	fmt.Printf("ordinary compiler pid %s blocked on SSA FIFO gate\n", child)
-	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+	stop := os.Interrupt
+	if len(os.Args) > 1 {
+		stop = syscall.SIGTERM
+	}
+	if err := cmd.Process.Signal(stop); err != nil {
 		return err
 	}
 	select {
 	case <-done:
 	case <-time.After(10 * time.Second):
-		return fmt.Errorf("go build did not exit after SIGINT; compiler pid %s", child)
+		return fmt.Errorf("go build did not exit after %v; compiler pid %s", stop, child)
 	}
 	if exit, ok := errors.AsType[*exec.ExitError](waitErr); !ok || exit.ExitCode() != 1 {
-		return fmt.Errorf("go build after SIGINT: got %v, want exit status 1", waitErr)
+		return fmt.Errorf("go build after %v: got %v, want exit status 1", stop, waitErr)
 	}
 	if _, err := os.Stat("/proc/" + child); !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("compiler pid %s not reaped after go exited: stat err=%v", child, err)
@@ -158,7 +171,7 @@ func run() (result error) {
 		return fmt.Errorf("build process group %d survived interrupt: %v", pid, err)
 	}
 	fmt.Println("compiler child exited")
-	fmt.Println("go build failed promptly after SIGINT to parent only")
+	fmt.Println("go build failed promptly after", stop, "to parent only")
 	return nil
 }
 
