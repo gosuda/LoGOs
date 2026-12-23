@@ -45,10 +45,22 @@ func RecoverInto(dst *any) { *dst = recover() }
 func Throw(v any) { panic(v) }
 
 // FollowFields walks an embedded field path and panics on the first nil
-// pointer it must traverse. Reflection keeps the probe independent of the
-// host layout when lowered source is ejected and built for another target;
-// the field names may be unexported, but IsNil and traversal remain defined.
+// pointer it must traverse, including a terminal pointer that a value
+// receiver must dereference.
 func FollowFields[T any](base T, fields ...int) {
+	followFields(base, true, fields...)
+}
+
+// FollowFieldsReceiver walks an embedded field path but leaves the terminal
+// receiver pointer intact, because a pointer receiver may itself be nil.
+func FollowFieldsReceiver[T any](base T, fields ...int) {
+	followFields(base, false, fields...)
+}
+
+// Reflection keeps the probe independent of the host layout when lowered
+// source is ejected and built for another target; the field names may be
+// unexported, but IsNil and traversal remain defined.
+func followFields[T any](base T, derefTerminal bool, fields ...int) {
 	v := reflect.ValueOf(base)
 	for _, field := range fields {
 		for v.Kind() == reflect.Pointer {
@@ -61,6 +73,9 @@ func FollowFields[T any](base T, fields ...int) {
 			nilPointerPanic()
 		}
 		v = v.Field(field)
+	}
+	if !derefTerminal {
+		return
 	}
 	for v.Kind() == reflect.Pointer {
 		if v.IsNil() {

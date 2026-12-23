@@ -81,11 +81,8 @@ func methodRecvIsInterface(obj types2.Object) bool {
 	return isIface
 }
 
-func methodRecvIsPtr(s *types2.Selection) bool {
-	if s == nil {
-		return false
-	}
-	meth, ok := s.Obj().(*types2.Func)
+func methodObjectRecvIsPtr(obj types2.Object) bool {
+	meth, ok := obj.(*types2.Func)
 	if !ok {
 		return false
 	}
@@ -96,8 +93,16 @@ func methodRecvIsPtr(s *types2.Selection) bool {
 	return isPtrType(sig.Recv().Type())
 }
 
+func methodRecvIsPtr(s *types2.Selection) bool {
+	if s == nil {
+		return false
+	}
+	return methodObjectRecvIsPtr(s.Obj())
+}
+
 type receiverDecision struct {
 	promoted, accessible, embeddedPtr bool
+	terminalDeref                     bool
 	earlyInterface, ordered           bool
 	interfacePath                     []string
 	embeddedPath                      []int
@@ -158,6 +163,7 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 			d.embeddedPtr = d.embeddedPtr || isPtrType(field.Type())
 			outer = field.Type()
 		}
+		d.terminalDeref = isPtrType(outer) && !methodObjectRecvIsPtr(obj)
 	}
 	explicit := 0
 	if idx, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
@@ -629,11 +635,15 @@ func (fc *funcLower) pointerPathCheck(pos syntax.Pos, base syntax.Expr, d receiv
 	for _, field := range d.embeddedPath {
 		args = append(args, litOf(pos, fmt.Sprint(field), syntax.IntLit))
 	}
+	helper := "FollowFieldsReceiver"
+	if d.terminalDeref {
+		helper = "FollowFields"
+	}
 	var fn syntax.Expr
 	if fl.ct != nil {
-		fn = fl.ctPkgSelector(pos, rtImportPath, "FollowFields")
+		fn = fl.ctPkgSelector(pos, rtImportPath, helper)
 	} else {
-		fn = rtSel(pos, "FollowFields")
+		fn = rtSel(pos, helper)
 	}
 	return exprStmtOf(pos, callOf(pos, fn, args))
 }
@@ -732,7 +742,7 @@ func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallEx
 		}
 		pre = append(pre, w.cleanupBind(&sel.X))
 		projected := d.earlyInterface && !d.accessible && len(call.ArgList) > 0 && (!ok || pointer || address || d.embeddedPtr)
-		if d.embeddedPtr && !projected {
+		if d.embeddedPtr && !projected && !(d.earlyInterface && d.accessible) {
 			pre = append(pre, w.pointerPathCheck(pos, sel.X, d))
 		}
 		if projected {
