@@ -157,14 +157,16 @@ type ejectModule struct {
 type ejectPlan struct {
 	// originalOut records the destination at entry; nil when it did not exist.
 	originalOut os.FileInfo
-	main        *ejectModule
-	deps        []*ejectModule
-	depByPath   map[string]*ejectModule
-	logos       []*load.Package
-	known       map[*load.Package]bool
-	testBuilt   map[*load.Package]bool
-	testRoots   []*load.Package
-	provenance  map[string][]*load.Package
+	// requestedOut is the destination spelling the user supplied before physical resolution.
+	requestedOut string
+	main         *ejectModule
+	deps         []*ejectModule
+	depByPath    map[string]*ejectModule
+	logos        []*load.Package
+	known        map[*load.Package]bool
+	testBuilt    map[*load.Package]bool
+	testRoots    []*load.Package
+	provenance   map[string][]*load.Package
 	// privateRoot is the publication tree root; module copies skip it when inside a copied module.
 	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
@@ -196,6 +198,7 @@ type testBuild struct {
 // builds run with ModeBuild only, so link outputs land under the build
 // work directory and nothing is written into the source tree.
 func ejectToDir(ctx context.Context, out string) {
+	requestedOut := out
 	originalOut := checkEjectOut(out)
 	phys, err := physicalPath(out)
 	if err != nil {
@@ -277,6 +280,7 @@ func ejectToDir(ctx context.Context, out string) {
 		stageInactiveVariantsIntoStaging(ctx, plan, staging)
 	}
 	plan.originalOut = originalOut
+	plan.requestedOut = requestedOut
 	writeEjectedTree(ctx, plan, staging, out)
 }
 
@@ -1012,7 +1016,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final strin
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
 	checkEjectOut(final)
-	publication := beginPublication(final, plan.originalOut, filepath.Dir(staging))
+	publication := beginPublication(final, plan.requestedOut, plan.originalOut, filepath.Dir(staging))
 	out, abs := publication.tree, publication.target
 	plan.privateRoot = publication.private
 	emitOne := emitPackageGoFiles

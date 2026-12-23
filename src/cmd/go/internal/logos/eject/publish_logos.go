@@ -19,10 +19,10 @@ import (
 // before the rename leaves the destination untouched, so the same command
 // retries at once with no cleanup.
 type ejectPublication struct {
-	out, abs, private, tree string
-	target, install, staged string
-	original, owner, parent os.FileInfo
-	parentPath              string
+	out, requestedOut, logical, physical, private, tree string
+	target, install, staged                             string
+	original, owner, parent                             os.FileInfo
+	parentPath                                          string
 }
 
 // publishing is the publication being assembled, or nil outside assembly.
@@ -124,12 +124,16 @@ func resolveEjectPath(path string) string {
 // destination. It rechecks the destination and requires the private root
 // to still sit in the directory that receives the rename, so an ancestor
 // created or retargeted while the export ran is refused, never adopted.
-func beginPublication(out string, original os.FileInfo, private string) *ejectPublication {
-	abs, err := filepath.Abs(out)
+func beginPublication(out, requestedOut string, original os.FileInfo, private string) *ejectPublication {
+	logical, err := filepath.Abs(requestedOut)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", requestedOut, err)
+	}
+	physical, err := filepath.Abs(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
-	p := &ejectPublication{out: filepath.Clean(out), abs: abs, original: original, private: private}
+	p := &ejectPublication{out: filepath.Clean(requestedOut), requestedOut: requestedOut, logical: logical, physical: physical, original: original, private: private}
 	p.recheck()
 	place := ejectPlacementFor(out, original)
 	p.target, p.install = place.target, place.install
@@ -148,7 +152,14 @@ func beginPublication(out string, original os.FileInfo, private string) *ejectPu
 }
 
 func (p *ejectPublication) recheck() {
-	current := checkEjectOut(p.out)
+	physical, err := physicalPath(p.requestedOut)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", p.out, err)
+	}
+	if physical != p.physical {
+		base.Fatalf("logos eject: %s: destination parent changed", p.out)
+	}
+	current := checkEjectOut(p.requestedOut)
 	if current == nil && p.original == nil {
 		return
 	}
@@ -215,10 +226,10 @@ func ejectDiagnostic(text string) string {
 func publishedPath(path string) string {
 	if publishing != nil {
 		if path == publishing.tree {
-			return publishing.abs
+			return publishing.logical
 		}
 		if suffix, ok := strings.CutPrefix(path, publishing.tree+string(filepath.Separator)); ok {
-			return filepath.Join(publishing.abs, suffix)
+			return filepath.Join(publishing.logical, suffix)
 		}
 	}
 	return path
