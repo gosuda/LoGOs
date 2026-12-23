@@ -1610,6 +1610,51 @@ func main() {
 	}
 }
 
+func TestMisplacedTrySplitEnclosedPointerSpread(t *testing.T) {
+	const src = `package main
+
+type State struct{ A int }
+
+var (
+	state = State{A: 1}
+	log   string
+)
+
+func prefix() *State {
+	log += "p"
+	return &state
+}
+
+func consume(s State) int {
+	log += "c"
+	return s.A
+}
+
+func step() (int, error) {
+	log += "s"
+	state.A = 10
+	return 42, nil
+}
+
+func compute() (int, error) {
+	v := consume(State{..prefix()}) + step()?
+	return v, nil
+}
+
+func main() {
+	v, _ := compute()
+	println(log)
+	println(v)
+}
+`
+	fixedSrc := applyOnlyMisplacedTryFix(t, src)
+	got := runLgoSourceOut(t, fixedSrc)
+	const wantOut = "pcs\n43\n"
+	if got != wantOut {
+		t.Fatalf("applied candidate output = %q, want %q\nfixed source:\n%s", got, wantOut, fixedSrc)
+	}
+}
+
 func TestMisplacedTrySplitUnevaluatedAndPointerSpreadRefused(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1648,6 +1693,29 @@ func step() (int, error) {
 
 func compute() (int, error) {
 	v := State{..prefix()}.A + step()?
+	return v, nil
+}
+`,
+		},
+		{
+			name: "nested_pointer_spread_source",
+			src: `package main
+
+type State struct{ A int }
+
+var state = State{A: 1}
+
+func prefix() *State { return &state }
+
+func wrap(p *State) *State { return p }
+
+func step() (int, error) {
+	state.A = 10
+	return 42, nil
+}
+
+func compute() (int, error) {
+	v := State{..wrap(prefix())}.A + step()?
 	return v, nil
 }
 `,

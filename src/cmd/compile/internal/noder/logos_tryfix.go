@@ -688,9 +688,9 @@ func callResultCount(info *types2.Info, call *syntax.CallExpr) int {
 	return 1
 }
 
-func insidePointerSpread(info *types2.Info, stmt syntax.Stmt, target syntax.Node) bool {
+func pointerSpreadAround(info *types2.Info, stmt syntax.Stmt, target syntax.Node) *syntax.SpreadExpr {
 	var stack []syntax.Node
-	inside := false
+	var found *syntax.SpreadExpr
 	syntax.Inspect(stmt, func(n syntax.Node) bool {
 		if n == nil {
 			stack = stack[:len(stack)-1]
@@ -706,22 +706,21 @@ func insidePointerSpread(info *types2.Info, stmt syntax.Stmt, target syntax.Node
 				continue
 			}
 			typ := info.TypeOf(spread.X)
-			if typ == nil {
-				inside = true
-				continue
-			}
-			if types2.AsPointer(typ) != nil {
-				inside = true
-				continue
+			if typ == nil || types2.AsPointer(typ) != nil {
+				found = spread
+				break
 			}
 			if _, isTypeParam := typ.(*types2.TypeParam); isTypeParam {
 				core := types2.CoreType(typ)
-				inside = inside || core == nil || types2.AsPointer(core) != nil
+				if core == nil || types2.AsPointer(core) != nil {
+					found = spread
+					break
+				}
 			}
 		}
 		return true
 	})
-	return inside
+	return found
 }
 
 func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr) bool {
@@ -908,8 +907,25 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	if bail {
 		return lint.Result{}, false
 	}
+	spreadHoisted := func(ex extraSeg) bool {
+		spread := pointerSpreadAround(r.info, r.stmt, ex.call)
+		if spread == nil {
+			return true
+		}
+		ss, ok1 := tryOffset(r.src, syntax.StartPos(spread))
+		se, ok2 := tryOffset(r.src, syntax.EndPos(spread))
+		if !ok1 || !ok2 {
+			return false
+		}
+		for _, outer := range extras {
+			if outer.call != ex.call && outer.relStart <= ss-start && se-start <= outer.relEnd {
+				return true
+			}
+		}
+		return false
+	}
 	for _, ex := range extras {
-		if !unconditionallyEvaluated(r.stmt, ex.call) || insidePointerSpread(r.info, r.stmt, ex.call) {
+		if !unconditionallyEvaluated(r.stmt, ex.call) || !spreadHoisted(ex) {
 			return lint.Result{}, false
 		}
 		if pureBuiltinCall(r.info, ex.call) {
