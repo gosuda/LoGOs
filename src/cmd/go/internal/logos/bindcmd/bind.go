@@ -33,7 +33,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|c|cpp] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	UsageLine: "logos bind [-target android|c|cpp|rust] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
 	Short:     "generate native or Android bindings for a package",
 	Long: `
 Bind generates foreign-language bindings for the exported declarations of
@@ -55,6 +55,12 @@ Targets:
 		companion C11 header, and pkg-config metadata with Result<T>,
 		typed exceptions, zero-copy string_view/span inputs, RAII
 		handles, CancelToken, and range-for Stream<T>. Supports -format
+		shared (default), -format static, and -format source.
+	-target rust
+		Generates a zero-dependency Rust 2021 Cargo crate (Cargo.toml,
+		build.rs, src/lib.rs) with safe Result<T, LogosError> wrappers,
+		Rust enum closed unions, Send + Sync + Drop handles,
+		CancelToken, and Iterator + Drop streams. Supports -format
 		shared (default), -format static, and -format source.
 
 Native targets support booleans, sized integers, int/uint, floats, strings,

@@ -29,7 +29,7 @@ type nativeBuildOutput struct {
 
 func isNativeTarget(target string) bool {
 	switch target {
-	case "c", "cpp":
+	case "c", "cpp", "rust":
 		return true
 	}
 	return false
@@ -48,7 +48,7 @@ func checkNativeFlags(target, format string) (string, error) {
 		format = "shared"
 	}
 	switch target {
-	case "c", "cpp":
+	case "c", "cpp", "rust":
 		if format != "shared" && format != "static" && format != "source" {
 			return "", fmt.Errorf("unsupported format %q for target %s (want shared, static, or source)", format, target)
 		}
@@ -97,6 +97,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 		return writeCTarget(output, format, schema, built)
 	case "cpp":
 		return writeCppTarget(output, format, schema, built)
+	case "rust":
+		return writeRustTarget(output, format, schema, built)
 	default:
 		return fmt.Errorf("unsupported target %q", target)
 	}
@@ -268,6 +270,26 @@ func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBu
 		writeFile(filepath.Join(output, "include", art.HeaderName), art.Header),
 		writeFile(filepath.Join(output, "include", art.CHeaderName), art.CHeader),
 		writeFile(filepath.Join(output, "pkgconfig", art.PkgCfgName), art.PkgConfig),
+	)
+	if err != nil {
+		return err
+	}
+	if format == "source" {
+		return writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge)
+	}
+	libData, err := os.ReadFile(built.libPath)
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(output, "lib", built.libName), libData)
+}
+
+func writeRustTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
+	art := generateRustBindings(schema, format)
+	err := errors.Join(
+		writeFile(filepath.Join(output, "Cargo.toml"), art.CargoToml),
+		writeFile(filepath.Join(output, "build.rs"), art.BuildRs),
+		writeFile(filepath.Join(output, "src", "lib.rs"), art.LibRs),
 	)
 	if err != nil {
 		return err
