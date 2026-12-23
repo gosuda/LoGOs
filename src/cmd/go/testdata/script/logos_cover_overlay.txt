@@ -16,14 +16,26 @@ stderr '^3$'
 go build -overlay=overlay.json -cover -o app$GOEXE ./b
 exec ./app$GOEXE
 stderr '^3$'
+logos build -overlay=overlay.json -cover -o app$GOEXE ./b
+exec ./app$GOEXE
+stderr '^3$'
 
 go list -compiled -cover -overlay=overlay.json -f '{{.ImportPath}} {{.GoFiles}} {{if .CompiledGoFiles}}compiled{{end}}' ./a ./b
+stdout '^example.com/m/a \[main.go\] compiled$'
+stdout '^example.com/m/b \[main.go\] compiled$'
+logos list -compiled -cover -overlay=overlay.json -f '{{.ImportPath}} {{.GoFiles}} {{if .CompiledGoFiles}}compiled{{end}}' ./a ./b
 stdout '^example.com/m/a \[main.go\] compiled$'
 stdout '^example.com/m/b \[main.go\] compiled$'
 go test -overlay=overlay.json -coverprofile=profile ./a ./b
 grep '^example.com/m/a/main.go:3\.[0-9]+,3\.[0-9]+ 1 1$' profile
 grep '^example.com/m/b/main.go:4\.[0-9]+,4\.[0-9]+ 1 1$' profile
 ! grep 'backing|first.go|second.go' profile
+logos test -count=1 -overlay=overlay.json -coverprofile=logos-profile ./a ./b
+stdout '^ok\s+example.com/m/a\s'
+stdout '^ok\s+example.com/m/b\s'
+grep '^example.com/m/a/main.go:3\.[0-9]+,3\.[0-9]+ 1 1$' logos-profile
+grep '^example.com/m/b/main.go:4\.[0-9]+,4\.[0-9]+ 1 1$' logos-profile
+! grep 'backing|first.go|second.go' logos-profile
 
 go tool cover -overlay=overlay.json -func=profile
 stdout 'example\.com/m/a/main\.go:3:\s+value\s+100\.0%'
