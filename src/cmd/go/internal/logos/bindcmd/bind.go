@@ -2,7 +2,6 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-// Package bindcmd implements "logos bind".
 package bindcmd
 
 import (
@@ -10,7 +9,6 @@ import (
 	"bytes"
 	"context"
 	"debug/elf"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -35,41 +33,38 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android] [-format aar|jni-source] [-abi list] [-javapkg name] [-classpath path] -o output package",
-	Short:     "generate Android bindings for a package",
+	UsageLine: "logos bind [-target android|c] [-format aar|jni-source|shared|static|source] [-prefix name] [-abi list] [-javapkg name] [-classpath path] -o output package",
+	Short:     "generate native or Android bindings for a package",
 	Long: `
-Bind generates Kotlin bindings for the exported functions of one .lgo or
-.go package and builds the shared library they call. Methods, types that
-no function mentions, constants and variables are not bound.
+Bind generates foreign-language bindings for the exported declarations of
+one .lgo or .go library package and builds the library they call.
 
-Parameters and results may be booleans, sized numbers, strings, slices,
-maps with basic keys, exported structs with exported fields, and the
-option type T?. A function returns at most one value and an optional
-error, which Kotlin receives as a LogosGoException. A leading context.Context
-makes a suspend function that is canceled with its coroutine. A result
-of type iter.Seq[V] or iter.Seq2[V, error] makes a Flow. Every value is
-copied across the boundary. Pointers, interfaces, closed unions,
-channels and function values are rejected.
+Targets:
 
-The -format flag selects the output. The default, aar, writes an Android
-archive to the -o file and needs kotlinc on PATH. The jni-source format
-writes jniLibs and kotlin directories under the -o directory for a
-Gradle project to compile.
+	-target android (default)
+		Generates Kotlin bindings and 16 KiB-aligned Android shared
+		libraries. Supports -format aar (default, requires kotlinc)
+		and -format jni-source.
+	-target c
+		Generates C11 header, client wrapper, and pkg-config metadata
+		over a two-tier ABI (register-direct scalar/handle calls and
+		zero-copy/stack-scratch binary wire calls). Supports -format
+		shared (default), -format static, and -format source.
 
-The -abi flag is a comma-separated list of arm64-v8a, x86_64,
-armeabi-v7a and x86. The default is arm64-v8a,x86_64. Set
-ANDROID_NDK_HOME to the NDK that supplies the C compiler. Libraries have
-load segments aligned to 16 KiB.
-
-The -classpath flag is passed to kotlinc. Suspend functions and flows
-need kotlinx-coroutines-core on it, and in the app.
+Native targets support booleans, sized integers, int/uint, floats, strings,
+byte slices, slices, fixed-size arrays, maps with basic keys, exported value
+structs (including recursive structs), options (T? and *T?), LoGOs closed
+unions, multi-value results, stateful *Handle receivers with methods,
+leading context.Context cancellation tokens, and iter.Seq / iter.Seq2 pull
+streams.
 	`,
 }
 
 var (
 	bindO         = CmdBind.Flag.String("o", "", "")
 	bindTarget    = CmdBind.Flag.String("target", "android", "")
-	bindFormat    = CmdBind.Flag.String("format", "aar", "")
+	bindFormat    = CmdBind.Flag.String("format", "", "")
+	bindPrefix    = CmdBind.Flag.String("prefix", "", "")
 	bindABI       = CmdBind.Flag.String("abi", "arm64-v8a,x86_64", "")
 	bindJavaPkg   = CmdBind.Flag.String("javapkg", "", "")
 	bindClasspath = CmdBind.Flag.String("classpath", "", "")
@@ -123,11 +118,20 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 }
 
 func run(ctx context.Context, pattern string) error {
-	abis, err := checkFlags()
+	target := canonicalTarget(*bindTarget)
+	output, err := filepath.Abs(*bindO)
 	if err != nil {
 		return err
 	}
-	output, err := filepath.Abs(*bindO)
+	if isNativeTarget(target) {
+		format, err := checkNativeFlags(target, *bindFormat)
+		if err != nil {
+			return err
+		}
+		return runNative(ctx, target, format, pattern, output)
+	}
+
+	abis, format, err := checkAndroidFlags(target, *bindFormat)
 	if err != nil {
 		return err
 	}
@@ -139,32 +143,37 @@ func run(ctx context.Context, pattern string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(work)
+	defer func() {
+		_ = os.RemoveAll(work)
+	}()
 
 	libraries, err := b.build(ctx, work, abis)
 	if err != nil {
 		return err
 	}
-	if *bindFormat == "jni-source" {
+	if format == "jni-source" {
 		return b.writeSources(output, libraries)
 	}
 	return b.writeAAR(ctx, output, work, libraries)
 }
 
-func checkFlags() ([]string, error) {
-	if *bindTarget != "android" {
-		return nil, fmt.Errorf("unsupported target %q; only android is available", *bindTarget)
+func checkAndroidFlags(target, format string) ([]string, string, error) {
+	if target != "android" {
+		return nil, "", fmt.Errorf("unsupported target %q", target)
 	}
-	if *bindFormat != "aar" && *bindFormat != "jni-source" {
-		return nil, fmt.Errorf("unknown format %q", *bindFormat)
+	if format == "" {
+		format = "aar"
+	}
+	if format != "aar" && format != "jni-source" {
+		return nil, "", fmt.Errorf("unknown format %q", format)
 	}
 	abis := strings.Split(*bindABI, ",")
 	for _, abi := range abis {
 		if abiArch[abi] == "" {
-			return nil, fmt.Errorf("unknown ABI %q", abi)
+			return nil, "", fmt.Errorf("unknown ABI %q", abi)
 		}
 	}
-	return abis, nil
+	return abis, format, nil
 }
 
 // load generates the bindings once per requested ABI and requires the
@@ -285,9 +294,9 @@ func (b *binding) removeStaleLibraries(output string, libraries map[string]strin
 			continue
 		}
 		dir := filepath.Join(root, entry.Name())
-		os.Remove(filepath.Join(dir, name))
+		_ = os.Remove(filepath.Join(dir, name))
 		if rest, err := os.ReadDir(dir); err == nil && len(rest) == 0 {
-			os.Remove(dir)
+			_ = os.Remove(dir)
 		}
 	}
 }
@@ -320,6 +329,10 @@ func (b *binding) writeAAR(ctx context.Context, output, work string, libraries m
 }
 
 func toolchain(ctx context.Context, goarch string, args ...string) (*exec.Cmd, error) {
+	return toolchainForTarget(ctx, "android", goarch, args...)
+}
+
+func toolchainForTarget(ctx context.Context, goos, goarch string, args ...string) (*exec.Cmd, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -329,7 +342,10 @@ func toolchain(ctx context.Context, goarch string, args ...string) (*exec.Cmd, e
 	env := cfg.SelfEnv(os.Environ())
 	drops := append([]string{"GOFLAGS"}, unchangedCompilerEnv()...)
 	env = withoutEnv(env, drops...)
-	env = append(env, "GOFLAGS="+sourceSelectionGOFLAGS(), "GOOS=android", "GOARCH="+goarch, "CGO_ENABLED=1", "GOARM=7")
+	env = append(env, "GOFLAGS="+sourceSelectionGOFLAGS(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=1")
+	if goos == "android" {
+		env = append(env, "GOARM=7")
+	}
 	cmd.Env = env
 	return cmd, nil
 }
@@ -372,6 +388,26 @@ func sourceSelectionFromGOFLAGS(flags []string) string {
 		}
 		if strings.HasPrefix(f, "-tags=") || strings.HasPrefix(f, "--tags=") {
 			keep = append(keep, f)
+			continue
+		}
+		if f == "-overlay" || f == "--overlay" {
+			if i+1 < len(flags) {
+				ov := flags[i+1]
+				if abs, err := filepath.Abs(ov); err == nil {
+					ov = abs
+				}
+				keep = append(keep, f, ov)
+				i++
+			}
+			continue
+		}
+		for _, pfx := range []string{"-overlay=", "--overlay="} {
+			if rest, ok := strings.CutPrefix(f, pfx); ok {
+				if abs, err := filepath.Abs(rest); err == nil {
+					rest = abs
+				}
+				keep = append(keep, pfx+rest)
+			}
 		}
 	}
 	if len(keep) == 0 {
@@ -385,26 +421,7 @@ func sourceSelectionFromGOFLAGS(flags []string) string {
 }
 
 func listPackages(ctx context.Context, pattern, goarch string) ([]*listedPackage, error) {
-	cmd, err := toolchain(ctx, goarch, "list", "-deps", "-export", "-compiled",
-		"-json=ImportPath,Name,Dir,Export,Standard,DepOnly,CompiledGoFiles,ImportMap,Module", pattern)
-	if err != nil {
-		return nil, err
-	}
-	var stdout bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("loading %s for android/%s: %w", pattern, goarch, err)
-	}
-	var pkgs []*listedPackage
-	for dec := json.NewDecoder(&stdout); ; {
-		p := new(listedPackage)
-		if err := dec.Decode(p); errors.Is(err, io.EOF) {
-			return pkgs, nil
-		} else if err != nil {
-			return nil, err
-		}
-		pkgs = append(pkgs, p)
-	}
+	return listPackagesForTarget(ctx, "android", goarch, pattern)
 }
 
 func discoverGoWork() string {
@@ -454,16 +471,23 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 		return nil, err
 	}
 	if wf.Go == nil || gover.Compare(wf.Go.Version, gover.Local()) < 0 {
+		origVer := ""
+		if wf.Go != nil {
+			origVer = wf.Go.Version
+		}
 		if err := wf.AddGoStmt(gover.Local()); err != nil {
 			return nil, err
 		}
+		if origVer != "" && !hasGoDebugDefault(wf) {
+			_ = wf.AddGodebug("default", "go"+gover.Lang(origVer))
+		}
 	}
-	base := filepath.Dir(original)
+	baseDir := filepath.Dir(original)
 	seen := map[string]bool{}
 	var uses []*modfile.Use
 	addUse := func(path string) {
 		if !filepath.IsAbs(path) {
-			path = filepath.Join(base, path)
+			path = filepath.Join(baseDir, path)
 		}
 		path = filepath.Clean(path)
 		if !seen[path] {
@@ -483,7 +507,7 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 	for _, r := range wf.Replace {
 		newPath := r.New.Path
 		if r.New.Version == "" && newPath != "" && !filepath.IsAbs(newPath) {
-			newPath = filepath.Clean(filepath.Join(base, newPath))
+			newPath = filepath.Clean(filepath.Join(baseDir, newPath))
 		}
 		replacements = append(replacements, replacement{r.Old.Path, r.Old.Version, newPath, r.New.Version})
 	}
@@ -501,9 +525,23 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 	return modfile.Format(wf.Syntax), nil
 }
 
+func hasGoDebugDefault(wf *modfile.WorkFile) bool {
+	for _, gd := range wf.Godebug {
+		if gd.Key == "default" {
+			return true
+		}
+	}
+	return false
+}
+
 // check type-checks the one named package from its compiled files, which
 // for a .lgo package are its lowered Go files.
 func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package, error) {
+	pkg, typed, _, err := checkAndImporter(pkgs, goarch)
+	return pkg, typed, err
+}
+
+func checkAndImporter(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package, types.Importer, error) {
 	exports := map[string]string{}
 	var named []*listedPackage
 	for _, p := range pkgs {
@@ -513,11 +551,11 @@ func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package
 		}
 	}
 	if len(named) != 1 {
-		return nil, nil, fmt.Errorf("expected one package, found %d", len(named))
+		return nil, nil, nil, fmt.Errorf("expected one package, found %d", len(named))
 	}
 	pkg := named[0]
 	if pkg.Name == "main" || pkg.Module == nil || !pkg.Module.Main {
-		return nil, nil, fmt.Errorf("%s cannot be bound: it must be a library package of a main module", pkg.ImportPath)
+		return nil, nil, nil, fmt.Errorf("%s cannot be bound: it must be a library package of a main module", pkg.ImportPath)
 	}
 	fset := token.NewFileSet()
 	var files []*ast.File
@@ -527,7 +565,7 @@ func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package
 		}
 		f, err := parser.ParseFile(fset, name, nil, parser.SkipObjectResolution)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		files = append(files, f)
 	}
@@ -540,11 +578,12 @@ func check(pkgs []*listedPackage, goarch string) (*listedPackage, *types.Package
 	})
 	sizes := types.SizesFor("gc", goarch)
 	if sizes == nil {
-		return nil, nil, fmt.Errorf("unknown android architecture %s", goarch)
+		return nil, nil, nil, fmt.Errorf("unknown target architecture %s", goarch)
 	}
-	conf := types.Config{Importer: mappedImporter{gc, pkg.ImportMap}, Sizes: sizes}
+	imp := mappedImporter{gc, pkg.ImportMap}
+	conf := types.Config{Importer: imp, Sizes: sizes}
 	typed, err := conf.Check(pkg.ImportPath, fset, files, nil)
-	return pkg, typed, err
+	return pkg, typed, imp, err
 }
 
 type mappedImporter struct {
@@ -564,7 +603,9 @@ func checkAlignment(name string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() {
+		_ = f.Close()
+	}()
 	for _, p := range f.Progs {
 		if p.Type == elf.PT_LOAD && p.Align < pageSize {
 			return fmt.Errorf("%s: load segment alignment %#x is below %#x", filepath.Base(name), p.Align, pageSize)
