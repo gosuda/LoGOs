@@ -672,6 +672,7 @@ func (sh *Shell) runOutWithStderr(dir string, env []string, stderr *bytes.Buffer
 	var cmd *exec.Cmd
 	if sh.buildCtx != nil {
 		cmd = exec.CommandContext(sh.buildCtx, path, cmdline[1:]...)
+		prepareProcessTreeCancel(cmd)
 	} else {
 		cmd = exec.Command(path, cmdline[1:]...)
 	}
