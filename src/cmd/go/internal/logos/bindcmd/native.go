@@ -29,7 +29,7 @@ type nativeBuildOutput struct {
 
 func isNativeTarget(target string) bool {
 	switch target {
-	case "c", "cpp", "rust":
+	case "c", "cpp", "rust", "python":
 		return true
 	}
 	return false
@@ -51,6 +51,10 @@ func checkNativeFlags(target, format string) (string, error) {
 	case "c", "cpp", "rust":
 		if format != "shared" && format != "static" && format != "source" {
 			return "", fmt.Errorf("unsupported format %q for target %s (want shared, static, or source)", format, target)
+		}
+	case "python":
+		if format != "shared" && format != "source" {
+			return "", fmt.Errorf("unsupported format %q for target %s (want shared or source)", format, target)
 		}
 	default:
 		return "", fmt.Errorf("unsupported target %q", target)
@@ -99,6 +103,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 		return writeCppTarget(output, format, schema, built)
 	case "rust":
 		return writeRustTarget(output, format, schema, built)
+	case "python":
+		return writePythonTarget(output, format, schema, built)
 	default:
 		return fmt.Errorf("unsupported target %q", target)
 	}
@@ -302,4 +308,26 @@ func writeRustTarget(output, format string, schema *nativeSchema, built *nativeB
 		return err
 	}
 	return writeFile(filepath.Join(output, "lib", built.libName), libData)
+}
+
+func writePythonTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
+	art := generatePythonBindings(schema)
+	pkgOut := filepath.Join(output, art.PkgDir)
+	err := errors.Join(
+		writeFile(filepath.Join(output, "pyproject.toml"), art.PyProjectToml),
+		writeFile(filepath.Join(pkgOut, "__init__.py"), art.InitPy),
+		writeFile(filepath.Join(pkgOut, "_ffi.py"), art.FfiPy),
+		writeFile(filepath.Join(pkgOut, "py.typed"), art.PyTyped),
+	)
+	if err != nil {
+		return err
+	}
+	if format == "source" {
+		return writeFile(filepath.Join(output, "bridge", "bridge.go"), built.bridge)
+	}
+	libData, err := os.ReadFile(built.libPath)
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(pkgOut, built.libName), libData)
 }
