@@ -910,7 +910,7 @@ func TestOptionalAllocatedFootprintUsesBlocks(t *testing.T) {
 	if measured.estimated {
 		t.Skip("filesystem does not report allocated blocks")
 	}
-	_, allocated, _, _, err := c.budget.Load().usageLocked(ActionID{}, unknownOutputTag)
+	_, allocated, _, _, _, err := c.budget.Load().usageLocked(ActionID{}, unknownOutputTag)
 	if err != nil {
 		t.Fatal(err)
 	}
