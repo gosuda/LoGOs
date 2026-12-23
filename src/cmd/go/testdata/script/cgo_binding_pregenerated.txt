@@ -29,6 +29,7 @@ cd ctrl
 go run .
 stdout '^add=3 addf=3.5 pairsize=16 pairoffc=8 sum=-7 a=3 b=-4 c=-6$'
 cp stdout $WORK/want.txt
+exec sh -c 'if command -v zig >/dev/null 2>&1; then CC="zig cc" CGO_ENABLED=1 ZIG_GLOBAL_CACHE_DIR="$WORK/zig-global" ZIG_LOCAL_CACHE_DIR="$WORK/zig-local" go build -o "$WORK/zig$GOEXE" . && "$WORK/zig$GOEXE" >"$WORK/zig.out" && cmp "$WORK/zig.out" "$WORK/want.txt"; else echo "zig not found; skipping zig cc control"; fi'
 cd ..
 
 # With a C compiler, anything that brings in runtime/cgo switches the build to
