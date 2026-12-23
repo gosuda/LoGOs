@@ -28,9 +28,10 @@ type unionMemberRecord struct {
 // logosPkgFacts holds the subset of __.LOGOS metadata used by logos bind to
 // project LoGOs closed unions, bare *T? options, and non-nil *T pointers.
 type logosPkgFacts struct {
-	isLogos bool
-	unions  map[string][]string
-	opts    map[string]map[string]bool
+	isLogos    bool
+	unions     map[string][]string
+	opts       map[string]map[string]bool
+	bareUnions map[string]bool
 }
 
 func readLogosFacts(archivePath string) (*logosPkgFacts, error) {
@@ -89,21 +90,28 @@ func extractArchiveMember(data []byte, want string) ([]byte, bool, error) {
 	return nil, false, nil
 }
 
-func parseLogosFacts(raw []byte) (*logosPkgFacts, error) {
+func parseLogosFacts(raw []byte, hasLogosSource ...bool) (*logosPkgFacts, error) {
 	out := &logosPkgFacts{
-		isLogos: true,
-		unions:  map[string][]string{},
-		opts:    map[string]map[string]bool{},
+		unions:     map[string][]string{},
+		opts:       map[string]map[string]bool{},
+		bareUnions: map[string]bool{},
 	}
-	byUnion := map[string][]unionMemberRecord{}
+	if len(hasLogosSource) != 0 {
+		out.isLogos = hasLogosSource[0]
+	} else {
+		out.isLogos = true
+	}
 	data := raw
 	if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
-		first := string(data[:nl])
-		if !strings.HasPrefix(first, "logos-facts ") {
+		if !strings.HasPrefix(string(data[:nl]), "logos-facts ") {
 			return &logosPkgFacts{}, nil
 		}
 		data = data[nl+1:]
 	}
+	byUnion := map[string][]unionMemberRecord{}
+	hasAnyFact := false
+	langGo := false
+	lineNum := 1
 	for len(data) > 0 {
 		nl := bytes.IndexByte(data, '\n')
 		var line string
@@ -114,6 +122,7 @@ func parseLogosFacts(raw []byte) (*logosPkgFacts, error) {
 			line = string(data[:nl])
 			data = data[nl+1:]
 		}
+		lineNum++
 		if line == "" || line[0] == '\x00' {
 			continue
 		}
@@ -121,23 +130,28 @@ func parseLogosFacts(raw []byte) (*logosPkgFacts, error) {
 		if len(fields) == 0 {
 			continue
 		}
-		// Skip payload bytes on body-carrying records so multi-line payloads
-		// are never misread as top-level fact records.
-		if bodyLen, hasBody := recordBodyLength(fields); hasBody {
-			skip := bodyLen + 1
-			if skip > len(data) {
-				data = nil
-			} else {
-				data = data[skip:]
+		if bodyLen, hasBody, err := factPayloadLength(fields); err != nil {
+			return nil, err
+		} else if hasBody {
+			hasAnyFact = true
+			if bodyLen < 0 || bodyLen > len(data) {
+				return nil, fmt.Errorf("corrupt __.LOGOS payload on line %d", lineNum)
+			}
+			data = data[bodyLen:]
+			if len(data) > 0 && data[0] == '\n' {
+				data = data[1:]
 			}
 			continue
 		}
+
 		switch fields[0] {
 		case "lang":
+			hasAnyFact = true
 			if len(fields) >= 2 && fields[1] == "go" {
-				out.isLogos = false
+				langGo = true
 			}
 		case "opt":
+			hasAnyFact = true
 			if len(fields) >= 3 {
 				m := out.opts[fields[1]]
 				if m == nil {
@@ -146,21 +160,32 @@ func parseLogosFacts(raw []byte) (*logosPkgFacts, error) {
 				}
 				m[fields[2]] = true
 			}
+		case "unionbare":
+			hasAnyFact = true
+			if len(fields) >= 2 {
+				out.bareUnions[fields[1]] = true
+			}
 		case "unionmember":
+			hasAnyFact = true
 			if len(fields) >= 4 {
 				idx, err := strconv.Atoi(fields[2])
-				if err == nil {
-					byUnion[fields[1]] = append(byUnion[fields[1]], unionMemberRecord{
-						index:  idx,
-						member: fields[3],
-					})
+				if err != nil {
+					return nil, fmt.Errorf("invalid unionmember index %q", fields[2])
 				}
+				byUnion[fields[1]] = append(byUnion[fields[1]], unionMemberRecord{index: idx, member: fields[3]})
 			}
 		}
+	}
+	if hasAnyFact && !langGo {
+		out.isLogos = true
+	}
+	if langGo {
+		out.isLogos = false
 	}
 	if !out.isLogos {
 		out.unions = nil
 		out.opts = nil
+		out.bareUnions = nil
 		return out, nil
 	}
 	for name, members := range byUnion {
@@ -176,20 +201,20 @@ func parseLogosFacts(raw []byte) (*logosPkgFacts, error) {
 	return out, nil
 }
 
-func recordBodyLength(fields []string) (int, bool) {
+func factPayloadLength(fields []string) (int, bool, error) {
 	switch fields[0] {
 	case "constfn", "constmap":
 		if len(fields) >= 3 {
 			n, err := strconv.Atoi(fields[2])
-			return n, err == nil && n >= 0
+			return n, true, err
 		}
 	case "default", "jsonkey":
 		if len(fields) >= 4 {
 			n, err := strconv.Atoi(fields[3])
-			return n, err == nil && n >= 0
+			return n, true, err
 		}
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 func (f *logosPkgFacts) hasOpt(object, path string) bool {

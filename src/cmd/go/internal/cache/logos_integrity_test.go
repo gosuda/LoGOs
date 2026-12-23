@@ -91,6 +91,41 @@ func newTestProgCache(t *testing.T, handle func(*cacheprog.Request, []byte) *cac
 	return pc
 }
 
+func TestProgCacheInterruptCancelsPendingLookup(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	pc := newTestProgCache(t, func(req *cacheprog.Request, _ []byte) *cacheprog.Response {
+		close(started)
+		<-release
+		return nil
+	})
+	t.Cleanup(func() {
+		close(release)
+		_ = pc.stdin.Close()
+	})
+	interrupted := make(chan struct{})
+	watchCacheprogInterrupt(pc.ctx, pc.ctxCancel, interrupted, nil)
+	result := make(chan error, 1)
+	go func() {
+		_, err := pc.Get(ActionID{})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cache lookup did not reach the helper")
+	}
+	close(interrupted)
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted cache lookup error = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupt did not cancel pending cache lookup")
+	}
+}
+
 func TestProgCacheGetInvalidResponses(t *testing.T) {
 	dir := t.TempDir()
 	payload := []byte("valid-cacheprog-payload")
