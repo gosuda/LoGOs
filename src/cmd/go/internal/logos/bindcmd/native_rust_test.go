@@ -122,8 +122,9 @@ func Answer() int32 { return 42 }
 			t.Fatal(err)
 		}
 		lib := s.rustLibrary()
-		if lib != prefix {
-			t.Errorf("rustLibrary() = %q, want custom prefix %q", lib, prefix)
+		wantLib := prefix + "-logosvault"
+		if lib != wantLib {
+			t.Errorf("rustLibrary() = %q, want %q", lib, wantLib)
 		}
 		if seen[lib] {
 			t.Errorf("rustLibrary() = %q for prefix %q was already seen", lib, prefix)
@@ -132,26 +133,26 @@ func Answer() int32 { return 42 }
 		art := generateRustBindings(s, "static")
 		buildRs := string(art.BuildRs)
 		for _, want := range []string{
-			"lib" + prefix + ".a",
-			"static=" + prefix,
-			"dylib=" + prefix,
+			"lib" + wantLib + ".a",
+			"static=" + wantLib,
+			"dylib=" + wantLib,
 		} {
 			if !strings.Contains(buildRs, want) {
 				t.Errorf("Rust build.rs for prefix %q missing %q:\n%s", prefix, want, buildRs)
 			}
 		}
-		if got := nativeLibraryFilename("linux", "static", lib, ""); got != "lib"+prefix+".a" {
-			t.Errorf("nativeLibraryFilename(linux, static) = %q, want %q", got, "lib"+prefix+".a")
+		if got := nativeLibraryFilename("linux", "static", lib, ""); got != "lib"+wantLib+".a" {
+			t.Errorf("nativeLibraryFilename(linux, static) = %q, want %q", got, "lib"+wantLib+".a")
 		}
-		if got := nativeLibraryFilename("linux", "shared", lib, ""); got != "lib"+prefix+".so" {
-			t.Errorf("nativeLibraryFilename(linux, shared) = %q, want %q", got, "lib"+prefix+".so")
+		if got := nativeLibraryFilename("linux", "shared", lib, ""); got != "lib"+wantLib+".so" {
+			t.Errorf("nativeLibraryFilename(linux, shared) = %q, want %q", got, "lib"+wantLib+".so")
 		}
 		out := t.TempDir()
 		libDir := filepath.Join(out, "lib")
 		if err := os.MkdirAll(libDir, 0o777); err != nil {
 			t.Fatal(err)
 		}
-		stale := filepath.Join(libDir, "lib"+prefix+".a")
+		stale := filepath.Join(libDir, "lib"+wantLib+".a")
 		if err := os.WriteFile(stale, []byte("stale"), 0o666); err != nil {
 			t.Fatal(err)
 		}
@@ -162,6 +163,33 @@ func Answer() int32 { return 42 }
 	}
 	if len(seen) != 2 {
 		t.Errorf("got %d distinct rust libraries %v, want 2", len(seen), seen)
+	}
+}
+
+func TestRustCustomLibraryCannotCollideWithDefaultNamespace(t *testing.T) {
+	imports := importer.Default()
+	defaultBound := checkSource(t, imports, `package vault
+func Answer() int32 { return 42 }
+`)
+	defaultSchema, err := extractNativeSchema(defaultBound, sourceImporter{imports, defaultBound}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	customBound := checkSource(t, imports, `package ledger
+func Answer() int32 { return 42 }
+`)
+	customSchema, err := extractNativeSchema(customBound, sourceImporter{imports, customBound}, nil, "logosvault")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultSchema.rustLibrary() != "logosvault" {
+		t.Fatalf("default rustLibrary() = %q, want logosvault", defaultSchema.rustLibrary())
+	}
+	if customSchema.rustLibrary() != "logosvault-logosledger" {
+		t.Fatalf("custom rustLibrary() = %q, want logosvault-logosledger", customSchema.rustLibrary())
+	}
+	if customSchema.rustLibrary() == defaultSchema.rustLibrary() {
+		t.Fatalf("custom and default Rust libraries collide at %q", customSchema.rustLibrary())
 	}
 }
 

@@ -147,11 +147,11 @@ func WaitForCancel(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
 	if sch.Library != "logosclient" {
 		t.Fatalf("custom-prefix library = %q, want logosclient", sch.Library)
 	}
-	if got := sch.cppLibrary(); got != "west" {
-		t.Fatalf("custom-prefix C++ library = %q, want west", got)
+	if got := sch.cppLibrary(); got != "west-logosclient" {
+		t.Fatalf("custom-prefix C++ library = %q, want west-logosclient", got)
 	}
-	if !strings.Contains(string(art.PkgConfig), "-lwest") {
-		t.Errorf("C++ pkg-config metadata lacks -lwest:\n%s", art.PkgConfig)
+	if !strings.Contains(string(art.PkgConfig), "-lwest-logosclient") {
+		t.Errorf("C++ pkg-config metadata lacks -lwest-logosclient:\n%s", art.PkgConfig)
 	}
 	if cPkg := string(generateCBindings(sch).PkgConfig); !strings.Contains(cPkg, "-llogosclient") {
 		t.Errorf("C pkg-config metadata lacks -llogosclient:\n%s", cPkg)
@@ -516,8 +516,8 @@ int main() {
 		"-std=c++20", "-Wall", "-Wextra", "-Werror", "-O0",
 		"-I", filepath.Join(westOut, "include"), "-I", filepath.Join(eastOut, "include"),
 		mainSrc, westObj, eastObj,
-		"-L", filepath.Join(westOut, "lib"), "-lwest",
-		"-L", filepath.Join(eastOut, "lib"), "-least",
+		"-L", filepath.Join(westOut, "lib"), "-lwest-logosclient",
+		"-L", filepath.Join(eastOut, "lib"), "-least-logosclient",
 		"-Wl,-rpath,"+filepath.Join(westOut, "lib"), "-Wl,-rpath,"+filepath.Join(eastOut, "lib"),
 		"-pthread", "-o", bin,
 	)
@@ -599,9 +599,9 @@ int main(void) {
 		libDir := filepath.Join(out, "lib")
 		args := []string{"-Wall", "-Wextra", "-Werror", "-O2", "-I", filepath.Join(out, "include"), driverSrc}
 		if format == "shared" {
-			args = append(args, "-L", libDir, "-lvault_windows", "-Wl,-rpath,"+libDir)
+			args = append(args, "-L", libDir, "-lvault_windows-logosvault", "-Wl,-rpath,"+libDir)
 		} else {
-			args = append(args, filepath.Join(libDir, "libvault_windows.a"), "-ldl")
+			args = append(args, filepath.Join(libDir, "libvault_windows-logosvault.a"), "-ldl")
 		}
 		args = append(args, "-pthread", "-o", bin)
 		runBindSubprocess(t, driverDir, cc, args...)

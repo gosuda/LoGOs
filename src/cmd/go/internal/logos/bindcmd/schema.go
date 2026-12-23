@@ -254,17 +254,20 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 }
 
 func (s *nativeSchema) cppLibrary() string {
-	if s.HasCustomPrefix {
-		return s.CPrefix
-	}
-	return s.Library
+	return s.prefixedLibrary()
 }
 
 func (s *nativeSchema) rustLibrary() string {
-	if s.HasCustomPrefix {
-		return s.CPrefix
+	return s.prefixedLibrary()
+}
+
+func (s *nativeSchema) prefixedLibrary() string {
+	if !s.HasCustomPrefix {
+		return s.Library
 	}
-	return s.Library
+	// sanitizeCIdent cannot produce "-", so this custom form cannot collide
+	// with the default package-derived library namespace.
+	return s.CPrefix + "-" + s.Library
 }
 
 func (s *nativeSchema) assignOp(bf *bindFunc) {
