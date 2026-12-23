@@ -55,6 +55,17 @@ func TestCgoIntermediateFlags(t *testing.T) {
 	}
 }
 
+func TestCgoCompilerFlagRejectsTimeDependentMacro(t *testing.T) {
+	h := cache.NewHash(t.Name())
+	if cgoFlags(h, t.TempDir(), nil, []string{"-DSTAMP=__TIME__"}) {
+		t.Fatal("time-dependent compiler definition accepted for object reuse")
+	}
+	h = cache.NewHash(t.Name() + "/benign")
+	if !cgoFlags(h, t.TempDir(), nil, []string{"-DSTEP=1"}) {
+		t.Fatal("constant compiler definition rejected")
+	}
+}
+
 func TestCgoCacheInputValidation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "inc")

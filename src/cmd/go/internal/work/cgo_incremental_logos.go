@@ -256,15 +256,21 @@ func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
 	if err != nil {
 		return [cache.HashSize]byte{}, false
 	}
-	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed"} {
+	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
 		if bytes.Contains(src, []byte(untracked)) {
 			return [cache.HashSize]byte{}, false
 		}
 	}
-	if bytes.Contains(src, []byte("__has_include")) {
-		return [cache.HashSize]byte{}, false
-	}
 	return sha256.Sum256(src), true
+}
+
+func cgoUnsafeInputText(src string) bool {
+	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
+		if strings.Contains(src, untracked) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *cgoCache) untracked() *cgoEntry {
@@ -300,6 +306,9 @@ func cgoFlags(h *cache.Hash, objdir string, flags ...[]string) bool {
 }
 
 func cgoTrackedFlag(arg string) bool {
+	if cgoUnsafeInputText(arg) {
+		return false
+	}
 	for _, prefix := range []string{"@", "-M", "-Wp,", "-Wa,", "-fplugin", "-fmodules", "-save-temps", "-flto", "-X", "-fprofile", "-specs", "--specs", "-include-pch", "-fdump-", "-o"} {
 		if strings.HasPrefix(arg, prefix) {
 			return false
@@ -340,6 +349,47 @@ func (c *cgoCache) generator(b *Builder, a *Action, g cgoGeneration) *cgoEntry {
 		}
 	}
 	return c.entry(a, h, probe.paths)
+}
+
+func (b *Builder) restoredCgoObject(a *Action, compiler, flags []string, file, outfile string) (*cgoEntry, bool) {
+	if a.cgoCache == nil || filepath.Ext(file) != ".c" {
+		return nil, false
+	}
+	entry := a.cgoCache.object(b, a, compiler, flags, file)
+	return entry, entry != nil && entry.restore(b, a, []string{outfile})
+}
+
+func cgoObjectSeed(a *Action, entry *cgoEntry) cache.ActionID {
+	if entry != nil {
+		return entry.id
+	}
+	return a.actionID
+}
+
+func publishCgoObject(entry *cgoEntry, outfile string, output []byte, err error) {
+	if entry != nil && err == nil && len(output) == 0 {
+		entry.publish([]string{outfile})
+	}
+}
+
+func (b *Builder) runCgoGeneration(a *Action, sh *Shell, objdir, cgoExe string, g cgoGeneration, gofiles, cfiles []string) error {
+	p := a.Package
+	var entry *cgoEntry
+	var outputs []string
+	if a.cgoCache != nil {
+		outputs = str.StringList(gofiles, cfiles, objdir+"_cgo_export.h", objdir+"_cgo_main.c")
+		entry = a.cgoCache.generator(b, a, g)
+	}
+	if entry == nil || !entry.restore(b, a, outputs) {
+		out, err := sh.runOut(p.Dir, g.env, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, g.cgoflags, g.ldflags, "--", g.cppflags, g.cflags, g.files)
+		if err := sh.reportCmd(p.ImportPath, p.Dir, out, err); err != nil {
+			return err
+		}
+		if entry != nil && len(out) == 0 {
+			entry.publish(outputs)
+		}
+	}
+	return nil
 }
 
 func cgoPreamble(f *ast.File) string {

@@ -2618,22 +2618,15 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 	if p, ok := a.nonGoOverlay[overlayPath]; ok {
 		overlayPath = p
 	}
-	var entry *cgoEntry
-	if a.cgoCache != nil && filepath.Ext(file) == ".c" {
-		entry = a.cgoCache.object(b, a, compiler, flags, overlayPath)
-		if entry != nil && entry.restore(b, a, []string{outfile}) {
-			return nil
-		}
+	entry, restored := b.restoredCgoObject(a, compiler, flags, overlayPath, outfile)
+	if restored {
+		return nil
 	}
 
 	// Tell gcc to not insert truly random numbers into the build process
 	// this ensures LTO won't create random numbers for symbols.
 	if b.gccSupportsFlag(compiler, "-frandom-seed=1") {
-		seed := a.actionID
-		if entry != nil {
-			seed = entry.id
-		}
-		flags = append(flags, "-frandom-seed="+buildid.HashToString(seed))
+		flags = append(flags, "-frandom-seed="+buildid.HashToString(cgoObjectSeed(a, entry)))
 	}
 
 	output, err := sh.runOut(filepath.Dir(overlayPath), b.cCompilerEnv(), compiler, flags, "-o", outfile, "-c", filepath.Base(overlayPath))
@@ -2663,9 +2656,7 @@ func (b *Builder) ccompile(a *Action, outfile string, flags []string, file strin
 		err = errors.New("warning promoted to error")
 	}
 
-	if entry != nil && err == nil && len(output) == 0 {
-		entry.publish([]string{outfile})
-	}
+	publishCgoObject(entry, outfile, output, err)
 	return sh.reportCmd("", "", output, err)
 }
 
@@ -3359,20 +3350,8 @@ func (b *Builder) runCgo(ctx context.Context, a *Action, pcCFLAGS, pcLDFLAGS []s
 		cgoflags = append(cgoflags, "-trimpath", strings.Join(trimpath, ";"))
 	}
 
-	var entry *cgoEntry
-	var outputs []string
-	if a.cgoCache != nil {
-		outputs = str.StringList(gofiles, cfiles, objdir+"_cgo_export.h", objdir+"_cgo_main.c")
-		entry = a.cgoCache.generator(b, a, cgoGeneration{cgoenv, cgoflags, ldflagsOption, cgoCPPFLAGS, cgoCFLAGS, cgofiles})
-	}
-	if entry == nil || !entry.restore(b, a, outputs) {
-		out, err := sh.runOut(p.Dir, cgoenv, cfg.BuildToolexec, cgoExe, "-objdir", objdir, "-importpath", p.ImportPath, cgoflags, ldflagsOption, "--", cgoCPPFLAGS, cgoCFLAGS, cgofiles)
-		if err := sh.reportCmd(p.ImportPath, p.Dir, out, err); err != nil {
-			return err
-		}
-		if entry != nil && len(out) == 0 {
-			entry.publish(outputs)
-		}
+	if err := b.runCgoGeneration(a, sh, objdir, cgoExe, cgoGeneration{cgoenv, cgoflags, ldflagsOption, cgoCPPFLAGS, cgoCFLAGS, cgofiles}, gofiles, cfiles); err != nil {
+		return err
 	}
 
 	a.Provider = &runCgoProvider{
