@@ -12,6 +12,7 @@ import (
 	"cmd/go/internal/str"
 	"cmd/internal/par"
 	"cmd/internal/pathcache"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -31,13 +32,16 @@ import (
 // Shell tracks context related to running commands, and form a tree much like
 // context.Context.
 type Shell struct {
-	action       *Action // nil for the root shell
-	*shellShared         // per-Builder state shared across Shells
+	action          *Action // nil for the root shell
+	linkDiagnostics []byte
+	*shellShared    // per-Builder state shared across Shells
 }
 
 // shellShared is Shell state shared across all Shells derived from a single
 // root shell (generally a single Builder).
 type shellShared struct {
+	buildCtx context.Context
+
 	workDir string // $WORK, immutable
 
 	printLock sync.Mutex
@@ -590,7 +594,7 @@ type cmdError struct {
 }
 
 func (e *cmdError) Error() string {
-	if logosJSONLines(e.text) { // loGos hook: JSON diagnostics carry no header line.
+	if e.text == "" || logosJSONLines(e.text) {
 		return e.text
 	}
 	var msg string
@@ -623,6 +627,10 @@ func (sh *Shell) run(dir string, desc string, env []string, cmdargs ...any) erro
 // It returns the command output and any errors that occurred.
 // It accumulates execution time in a.
 func (sh *Shell) runOut(dir string, env []string, cmdargs ...any) ([]byte, error) {
+	return sh.runOutWithStderr(dir, env, nil, cmdargs...)
+}
+
+func (sh *Shell) runOutWithStderr(dir string, env []string, stderr *bytes.Buffer, cmdargs ...any) ([]byte, error) {
 	a := sh.action
 
 	cmdline := str.StringList(cmdargs...)
@@ -661,12 +669,21 @@ func (sh *Shell) runOut(dir string, env []string, cmdargs ...any) ([]byte, error
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(path, cmdline[1:]...)
+	var cmd *exec.Cmd
+	if sh.buildCtx != nil {
+		cmd = exec.CommandContext(sh.buildCtx, path, cmdline[1:]...)
+		prepareProcessTreeCancel(cmd)
+	} else {
+		cmd = exec.Command(path, cmdline[1:]...)
+	}
 	if cmd.Path != "" {
 		cmd.Args[0] = cmd.Path
 	}
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
+	if stderr != nil {
+		cmd.Stderr = stderr
+	}
 	cleanup := passLongArgsInResponseFiles(cmd)
 	defer cleanup()
 	if dir != "." {

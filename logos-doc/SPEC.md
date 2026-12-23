@@ -35,6 +35,7 @@ The `go` command MUST keep Go language semantics, so every valid Go program MUST
 The `go version` output and the `go help` output, including every help topic, MUST stay the upstream text [T-0.1].
 Plain `go` MUST select improvements through flags and `GOEXPERIMENT` and MUST read no `logos.toml` [T-0.1][R-U1].
 Test processes started by either `go test` or `logos test` MUST preserve the caller's inherited `GOEXPERIMENT`, including absence, explicit empty values, and explicit experiment tokens. The test-input cache MUST hash that inherited value and its presence. LoGo/s build defaults apply to compilation and MUST NOT rewrite this user-process environment. [T-0.1]
+`logos test` supports statement coverage for Go files and Go-compatible `.lgo` source. Profiles MUST use the original source names and ranges. The coverage tool cannot map native syntax such as `strconv.Atoi(s)?` to source statements. If a selected package requires that syntax to be parsed for instrumentation, the command MUST identify the source location and fail rather than skip the package. Run `logos test` without coverage flags, or use `-coverpkg` to select only compatible packages.
 A flag that plain `go` gains MUST stay absent from the help text, so that text stays byte-identical to upstream [T-0.1][R-U1].
 The `logos` command MUST build Go modules with Go language semantics [T-0.1].
 Under `logos`, a Go-module build MUST set the `logos` build tag and, with the default arena enablement, the `goexperiment.logosarena` build tag [T-0.1].
@@ -396,7 +397,7 @@ Float `.sum()` MUST use fixed pairwise order with no FMA contraction [T-104.6].
 Float `.sum()` MUST be bit-identical across x86_64 and ARM64 builds [T-104.6].
 Chained calls MUST fuse into one loop with the receiver evaluated once before the loop [T-104.6].
 A chain lambda MUST NOT write its parameter or storage reached through it by assignment, compound assignment, increment or decrement, `copy`, `clear`, `append`, or `delete`; such a write MUST fail with `[correctness::const_view_mutation]`. This direct-write restriction does not prohibit calling methods on or passing on a chain-owned value under the ownership rules below, and does not make a borrowed receiver element owned [T-104.6].
-Mutation of the receiver inside a chain lambda MUST fail compilation [T-104.6].
+Mutation of the receiver inside a chain lambda MUST fail compilation. A pointer-receiver method call on the chain receiver, a borrowed lambda parameter, or borrowed storage reached through the chain receiver or lambda parameter (including a borrowed field of a `map` result) MUST fail with `[correctness::const_view_mutation]` unless the compiler proves the method read-only. This applies to direct calls and calls through locally saved method values or method expressions (whose first argument supplies the receiver). Calls on chain-owned values remain permitted [T-104.6].
 `?` in an expression-lambda body MUST propagate from the enclosing function [T-104.6].
 `errdefer` in a chain's block lambda body MUST fail with `correctness::errdefer_needs_error_result`: the block lambda is the function that holds it, and it has no error result of its own [T-104.6][T-104.2].
 `?` as the end of an assignment or as an expression statement in a chain's block lambda body, at any depth of nested blocks and of `if`, `for`, `switch`, `select`, `const if` and `const switch` bodies, MUST propagate from the enclosing function in a plain chain and MUST fail the element in a group stage segment [T-104.6].
@@ -1520,6 +1521,8 @@ The first failure in completion order MUST win. [T-206]
 
 `WaitContext(ctx)` MUST join every child and return what `Wait` would return; if `ctx` ends first it MUST stop waiting and return a distinct non-nil `*logos/rt.WaitAbandonedError` wrapping `ctx.Err()`, leaving the children running under the group context and the group joinable by a later `Wait`. [T-206]
 
+`WaitContext` MUST decide between abandonment and completion from the state it observes under the group lock: it returns the abandonment error only when a child is still running at that observation. [T-206]
+
 `WaitAbandoned(err)` MUST report whether `err` is the exact `*logos/rt.WaitAbandonedError` returned by this group's most recent abandoned wait. Starting either wait clears the marker; an observed completed join MUST remain untagged. [T-206]
 
 The context MUST be cancelled at join. [T-206]
@@ -2298,7 +2301,14 @@ The prefix from an audit root to a blamed frame MUST remain a shortest rooted pa
 The audit reports one chain per sink and dependency, so a chain through the standard library alone never hides another dependency's chain to the same sink. [T-Sec11]
 A chain blames the dependency frame nearest the sink, and chains of standard-library or first-party frames blame nobody. [T-Sec11]
 The call belongs to the package of the innermost inlined function that contains it, so a dependency function inlined into first-party or standard-library code is still the dependency's frame, and the interface calls and reflective lookups of an inlined function body count as the function's own. [T-Sec11]
-Policy comes from logos.toml capabilities. [T-Sec8][T-Sec11]
+The linker MUST check an executable or test binary against the transitive_reflect, transitive_exec, and transitive_net settings and allowlists of the main module that owns its package, whatever the working directory is. [T-Sec8][T-Sec11]
+A test binary belongs to the module of the tested package. [T-Sec11]
+A program made of named files belongs to a main module when the nearest go.mod above the files is that module's; when that go.mod is not a main module's, the program has no owner. [T-Sec8][T-Sec11]
+Named files with no go.mod above them belong to the only main module of a build without a go.work file, and have no owner otherwise. [T-Sec8][T-Sec11]
+A standard-library package, or a package of a module that is not a main module, has no owner, and a program without an owner MUST use the defaults of Sec 8.4 for these settings. [T-Sec8][T-Sec11]
+A -buildmode=shared library MUST use these settings of the main modules that own its top-level packages, and the build MUST stop before linking with "logos: conflicting workspace capability policies for shared output" when they differ in more than allowlist order or duplicates. [T-Sec11]
+A package whose owner has a logos.toml that does not parse MUST NOT link; named files beside such a file MUST use the defaults of Sec 8.4. [T-Sec8][T-Sec11]
+An explicit transitive_unsafe setting of "deny" or "warn" MUST also cover a dependency that only the test files of a selected main-module package import. [T-Sec11]
 
 ### 11.2 Reachability report
 

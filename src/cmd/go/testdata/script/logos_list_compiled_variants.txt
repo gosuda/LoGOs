@@ -62,6 +62,17 @@ cd ../..
 
 env GOAMD64=$priorAMD64
 env GOARM64=$priorARM64
+cd sdk
+logos list -test -compiled -export -json=ImportPath,LogosFiles .
+stdout '"ImportPath": "example.com/sdk \[example.com/sdk.test\]"'
+stdout 'InternalAnswer'
+logos list -test -compiled -json=ImportPath,LogosFiles .
+stdout 'InternalAnswer'
+cd ..
+cd hinttest/app
+logos list -test -export -compiled -json=ImportPath,LogosHints .
+stdout '"package": ?"example.com/hinttest/app_test"'
+cd ../..
 env GOOS=android
 env GOARCH=arm64
 cd sdk
@@ -329,5 +340,41 @@ func local[T any](value T) T {
 func TestLocal(t *len.T) {
 	if local[int](1) != 1 {
 		t.Fatal(local[int](1))
+	}
+}
+-- hinttest/go.mod --
+module example.com/hinttest
+
+go 1.27
+-- hinttest/logos.toml --
+[build]
+cgo = "forbid"
+-- hinttest/dep/dep.lgo --
+package dep
+
+import "comptime"
+
+func Convert[T any](key int) int {
+	const if comptime.IsStruct[T]() {
+		return -1
+	}
+	return key + 1
+}
+-- hinttest/app/app.lgo --
+package app
+
+func Hello() int { return 1 }
+-- hinttest/app/external_test.lgo --
+package app_test
+
+import (
+	"testing"
+
+	"example.com/hinttest/dep"
+)
+
+func TestConvert(t *testing.T) {
+	if got := dep.Convert[int](41); got != 42 {
+		t.Fatalf("Convert[int](41) = %d, want 42", got)
 	}
 }

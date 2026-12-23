@@ -21,20 +21,26 @@ except ImportError:
     fcntl = None
 
 from run import (
+    ORACLE_ENV_KEYS,
     Assessment,
     Case,
     Run,
     Source,
+    arena_enabled,
     assess_build,
     assess_lint,
     canonical,
     compare_repeats,
     execute,
     file_hash,
+    oracle_query,
     prepare_source,
+    target_profile,
     tree_hash,
     verify_policy,
     verify_source,
+    with_arena,
+    with_wasm_preemptible,
     within,
 )
 
@@ -74,7 +80,19 @@ class EvidenceTests(unittest.TestCase):
             "severity": severity,
             "message": "example finding",
             "file": "sample.go",
-            "span": {"start_line": 1, "start_col": 1},
+            "span": {
+                "start_line": 1,
+                "start_col": 1,
+                "end_line": 1,
+                "end_col": 2,
+                "byte_offset": 0,
+                "byte_len": 1,
+            },
+            "provenance": {"origin_expr": "", "origin_line": 0, "inferred_type": ""},
+            "autofix_candidates": [
+                {"description": "remove", "replacement": ""},
+                {"description": "insert", "replacement": "x", "insert_before_line": 1},
+            ],
         }
 
     @staticmethod
@@ -86,6 +104,46 @@ class EvidenceTests(unittest.TestCase):
             "column": 1,
             "message": "example finding",
         }
+
+    def test_lint_requires_complete_v1_diagnostics(self) -> None:
+        valid = self.diagnostic(severity="warn")
+        valid["extension"] = {"future": True}
+        line = json.dumps(valid)
+        result = assess_lint(self.run_record(0, stderr=line), "logos-lint")
+        self.assertEqual((result.status, result.diagnostics), ("findings", 1))
+
+        point = json.loads(line)
+        point["span"].update(end_col=1, byte_len=0)
+        point["autofix_candidates"] = []
+        run = self.run_record(0, stderr=json.dumps(point))
+        self.assertEqual(assess_lint(run, "logos-lint").status, "findings")
+
+        for section in ("", "span", "provenance", "autofix_candidates"):
+            record = json.loads(line)
+            fields = record[section] if section else record
+            if section == "autofix_candidates":
+                fields = fields[1]
+            for key, value in list(fields.items()):
+                if key == "extension":
+                    continue
+                changes: list[object] = [True, "1"] if type(value) is int else [None]
+                if key != "insert_before_line":
+                    changes.append("missing")
+                if key == "rule_id":
+                    changes.extend(("example", "::name", "group::", "a::b::c"))
+                elif key == "autofix_candidates":
+                    changes.append([value[0], None])
+                for change in changes:
+                    with self.subTest(section=section, key=key, change=change):
+                        if change == "missing":
+                            del fields[key]
+                        else:
+                            fields[key] = change
+                        run = self.run_record(0, stderr=json.dumps(record))
+                        self.assertEqual(
+                            assess_lint(run, "logos-lint").status, "invalid-report"
+                        )
+                    fields[key] = value
 
     def test_nonzero_empty_lint_is_failure(self) -> None:
         run = self.run_record(1)
@@ -105,6 +163,15 @@ class EvidenceTests(unittest.TestCase):
             assess_lint(self.run_record(0, stderr=stderr), "logos-lint").status,
             "invalid-report",
         )
+
+    def test_failed_load_cannot_mask_malformed_lint(self) -> None:
+        error = (
+            Path(__file__).parent / "testdata" / "compiler-error.jsonl"
+        ).read_text()
+        warning = self.diagnostic(severity="warn")
+        warning["span"] = {}
+        run = self.run_record(1, stderr=error.rstrip() + "\n" + json.dumps(warning))
+        self.assertEqual(assess_lint(run, "logos-lint").status, "invalid-report")
 
     def test_malformed_untagged_diagnostic_is_not_a_compiler_error(self) -> None:
         error = (
@@ -574,6 +641,267 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual((self.work / "logos.toml").read_bytes(), original)
 
 
+class TargetProfileTests(unittest.TestCase):
+    def case(self) -> Case:
+        return Case.parse(
+            {
+                "id": "source",
+                "source_kind": "git",
+                "source": "source",
+                "module": "example.com/source",
+                "upstream": "https://example.com/source",
+                "revision": "a" * 40,
+                "cohort": "reference",
+                "backend": "go-only",
+                "cgo": 1,
+                "operation": "test",
+            }
+        )
+
+    def test_oracle_target_replaces_host_guesses(self) -> None:
+        oracle = {
+            "GOOS": "solaris",
+            "GOARCH": "arm",
+            "GOARM": "6",
+            "GOEXPERIMENT": "jsonv2",
+            "CC": "gcc",
+        }
+        with patch.dict(os.environ, {}, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOOS"], oracle["GOOS"])
+        self.assertEqual(profile["GOARCH"], oracle["GOARCH"])
+        self.assertEqual(profile["GOARM"], oracle["GOARM"])
+        self.assertEqual(profile["GOEXPERIMENT"], oracle["GOEXPERIMENT"])
+        self.assertNotIn("CC", profile)
+        self.assertNotIn("CXX", profile)
+
+    def test_explicit_overrides_win(self) -> None:
+        oracle = {
+            "GOOS": "linux",
+            "GOARCH": "arm64",
+            "GOARM64": "v8.0",
+            "CC": "gcc",
+        }
+        env = {
+            "GOOS": "freebsd",
+            "GOARCH": "amd64",
+            "GOAMD64": "v3",
+            "CC": "clang",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOOS"], "freebsd")
+        self.assertEqual(profile["GOARCH"], "amd64")
+        self.assertEqual(profile["GOAMD64"], "v3")
+        self.assertEqual(profile["CC"], "clang")
+        self.assertNotIn("GOARM64", profile)
+
+    def test_blank_overrides_keep_oracle_defaults(self) -> None:
+        oracle = {
+            "GOOS": "linux",
+            "GOARCH": "amd64",
+            "GOAMD64": "v3",
+            "CC": "gcc",
+            "CXX": "g++",
+            "CGO_CPPFLAGS": "",
+        }
+        env = {
+            "GOARCH": "",
+            "GOAMD64": "",
+            "CC": "",
+            "CXX": "",
+            "CGO_CPPFLAGS": "",
+            "GOOS": "linux",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOARCH"], "amd64")
+        self.assertEqual(profile["GOAMD64"], "v3")
+        self.assertEqual(profile["CC"], "gcc")
+        self.assertEqual(profile["CXX"], "g++")
+        self.assertEqual(profile["CGO_CPPFLAGS"], "")
+        self.assertEqual(profile["GOOS"], "linux")
+        self.assertNotIn("GOARM64", profile)
+
+    def test_blank_amd64_uses_oracle_tuning_or_default(self) -> None:
+        oracle = {
+            "GOARCH": "amd64",
+        }
+        env = {
+            "GOARCH": "amd64",
+            "GOAMD64": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOAMD64"], "v1")
+        env = {
+            "GOAMD64": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOAMD64"], "v1")
+
+    def test_blank_wasm_keeps_empty_default(self) -> None:
+        oracle = {
+            "GOARCH": "wasm",
+        }
+        env = {
+            "GOARCH": "wasm",
+            "GOWASM": "",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            profile = target_profile(self.case(), oracle)
+        self.assertEqual(profile["GOWASM"], "")
+
+    def test_no_guess_without_oracle_or_env(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            profile = target_profile(self.case(), {})
+        self.assertNotIn("GOOS", profile)
+        self.assertNotIn("GOARCH", profile)
+        self.assertNotIn("CC", profile)
+        self.assertEqual(profile["GOEXPERIMENT"], "")
+        self.assertEqual(profile["CGO_ENABLED"], "1")
+
+    def test_with_arena(self) -> None:
+        self.assertEqual(with_arena(""), "logosarena")
+        self.assertEqual(with_arena("jsonv2"), "jsonv2,logosarena")
+        self.assertEqual(with_arena("nologosarena"), "logosarena")
+        self.assertEqual(
+            with_arena("jsonv2,nologosarena"), "jsonv2,logosarena"
+        )
+        self.assertEqual(with_arena("jsonv2,logosarena"), "jsonv2,logosarena")
+
+    def test_with_wasm_preemptible(self) -> None:
+        wasm = {"GOARCH": "wasm"}
+        self.assertEqual(
+            with_wasm_preemptible("logosarena", wasm),
+            "logosarena,preemptibleloops",
+        )
+        self.assertEqual(
+            with_wasm_preemptible("nopreemptibleloops,logosarena", wasm),
+            "nopreemptibleloops,logosarena",
+        )
+        self.assertEqual(with_wasm_preemptible("none", wasm), "none")
+        self.assertEqual(
+            with_wasm_preemptible("logosarena", {"GOARCH": "amd64"}),
+            "logosarena",
+        )
+
+    def test_arena_enabled(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            config = Path(temporary) / "logos.toml"
+            self.assertTrue(arena_enabled(Path(temporary)))
+            config.write_text("[build]\narena = false\n")
+            self.assertFalse(arena_enabled(Path(temporary)))
+
+
+class OracleQueryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.log = self.root / "probe-environment.log"
+
+    def make_binary(self, text: str) -> Path:
+        binary = self.root / "fake-go"
+        binary.write_text(f"#!/bin/sh\n{text}\n")
+        binary.chmod(0o755)
+        return binary
+
+    def test_probe_environment_is_pinned(self) -> None:
+        expected = {
+            "GOENV": "off",
+            "GOTOOLCHAIN": "local",
+            "GOWORK": "off",
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTELEMETRY": "off",
+        }
+        script = (
+            f"exec {sys.executable} - \"$@\" <<'PY'\n"
+            "import json, os, sys\n"
+            f"log = {str(self.log)!r}\n"
+            "pinned = ('GOENV', 'GOTOOLCHAIN', 'GOWORK', 'GOPROXY', "
+            "'GOSUMDB', 'GOTELEMETRY')\n"
+            "with open(log, 'w', encoding='utf-8') as stream:\n"
+            "    for name in pinned:\n"
+            "        if name in os.environ:\n"
+            "            stream.write(name + '=' + os.environ[name] + '\\n')\n"
+            "values = dict(os.environ)\n"
+            "values.update({\n"
+            "    'GOVERSION': 'go1.27.5',\n"
+            "    'GOOS': values.get('GOOS', 'linux'),\n"
+            "    'GOARCH': values.get('GOARCH', 'amd64'),\n"
+            "    'GOAMD64': values.get('GOAMD64', 'v1'),\n"
+            "    'GOARM': values.get('GOARM', '0'),\n"
+            "    'GOARM64': values.get('GOARM64', 'v8.0'),\n"
+            "    'GOWASM': values.get('GOWASM', '0'),\n"
+            "    'GOROOT': values.get('GOROOT', '/nonexistent/goroot'),\n"
+            "    'GOTOOLDIR': values.get('GOTOOLDIR', '/nonexistent/tools'),\n"
+            "    'GOEXPERIMENT': values.get('GOEXPERIMENT', ''),\n"
+            "    'CGO_ENABLED': values.get('CGO_ENABLED', '0'),\n"
+            "})\n"
+            "args = sys.argv[1:]\n"
+            "keys = []\n"
+            "if args[:2] == ['env', '-json']:\n"
+            "    keys = [arg for arg in args[2:] if not arg.startswith('-')]\n"
+            "if args[:1] == ['version']:\n"
+            "    print('go version ' + values['GOVERSION'])\n"
+            "elif keys:\n"
+            "    print(json.dumps({key: values.get(key, '') for key in keys}))\n"
+            "else:\n"
+            "    print(json.dumps(values))\n"
+            "PY"
+        )
+        binary = self.make_binary(script)
+        polluted = {name: "polluted" for name in expected}
+        with patch.dict(os.environ, polluted):
+            run, values = oracle_query(binary, self.root, self.log)
+        self.assertEqual(run.returncode, 0)
+        self.assertEqual(values["GOVERSION"], "go1.27.5")
+        self.assertEqual(
+            self.log.read_text(),
+            "".join(f"{name}={value}\n" for name, value in expected.items()),
+        )
+
+    def test_query_uses_replay_cache(self) -> None:
+        values = {key: "" for key in ORACLE_ENV_KEYS}
+        values.update(
+            {
+                "GOVERSION": "go1.27.5",
+                "GOOS": "linux",
+                "GOARCH": "amd64",
+                "GOEXPERIMENT": "",
+            }
+        )
+        script = (
+            f"echo \"$GOCACHE\" > {self.log}\n"
+            f"cat <<'JSON'\n{json.dumps(values)}\nJSON"
+        )
+        binary = self.make_binary(script)
+        cache = self.root / "replay-cache"
+        with patch.dict(os.environ, {"GOCACHE": "off"}):
+            run, _ = oracle_query(binary, self.root, self.root / "query-log", cache)
+        self.assertEqual(run.returncode, 0)
+        self.assertTrue(cache.is_dir())
+        self.assertEqual(self.log.read_text(), str(cache) + "\n")
+
+    def test_query_failure_raises(self) -> None:
+        binary = self.make_binary("echo 'query failed' >&2; exit 3")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
+
+    def test_query_invalid_output_raises(self) -> None:
+        binary = self.make_binary("echo 'not json'")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
+
+    def test_query_incomplete_raises(self) -> None:
+        binary = self.make_binary("echo '{}'")
+        with self.assertRaises(ValueError):
+            oracle_query(binary, self.root, self.log)
+
+
 FAKE_GO = """\
 #!/usr/bin/env python3
 import json
@@ -617,8 +945,22 @@ elif args[:2] == ["env", "-json"]:
     values = {
         "GOROOT": "/nonexistent/goroot",
         "GOTOOLDIR": "/nonexistent/goroot/pkg/tool",
+        "GOOS": "linux",
+        "GOARCH": "amd64",
+        "GOVERSION": "go1.27.5",
     }
     print(json.dumps({key: values.get(key, "") for key in args[2:]}))
+elif args[:1] == ["run"]:
+    trace = Path(os.environ["GOCACHE"]) / "lint-runs"
+    with trace.open("a") as log:
+        log.write("x")
+    mode = args[args.index("-mode") + 1]
+    print(json.dumps({"mode": mode, "findings": []}), " " * trace.stat().st_size)
+elif args[:2] == ["lint", "--json-diagnostics"]:
+    first = Path(__file__).with_name("primary.jsonl")
+    repeat = first.with_name("repeat.jsonl")
+    print(first.read_text() if first.exists() else repeat.read_text(), file=sys.stderr)
+    first.unlink(missing_ok=True)
 elif args and args[0] in ("build", "test"):
     cache = Path(os.environ["GOCACHE"])
     cache.mkdir(parents=True, exist_ok=True)
@@ -640,10 +982,30 @@ elif args and args[0] in ("build", "test"):
             + ("hit" if hit else "miss")
             + "\\n"
         )
+    probe = Path(os.environ["GOMODCACHE"]) / "experiments.log"
+    with probe.open("a") as fh:
+        fh.write(os.environ.get("GOEXPERIMENT", "") + "\\n")
     sys.exit(int(os.environ.get("FAKE_GO_FAIL", "0")))
 else:
     sys.exit(2)
 """
+
+
+def installed_driver(root: Path, name: str = "go") -> Path:
+    binary = root / "bin" / name
+    tools = root / "pkg" / "tool"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    tools.mkdir(parents=True, exist_ok=True)
+    binary.write_text(
+        FAKE_GO.replace("/nonexistent/goroot", str(root)) + f"\n# {name}\n",
+        encoding="utf-8",
+    )
+    binary.chmod(0o755)
+    for tool in ("compile", "link", "asm", "cgo"):
+        (tools / tool).write_text(f"{root}:{tool}", encoding="utf-8")
+        (tools / tool).chmod(0o755)
+    return binary
+
 
 GATE_TIMEOUT = 60
 
@@ -789,6 +1151,250 @@ class ReplayCacheTests(unittest.TestCase):
         for cache in caches:
             self.assertFalse(cache.exists())
 
+    def test_independent_reference_preflight(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        alias = self.root / "alias"
+        alias.symlink_to(self.go)
+        wrapper = installed_driver(self.root / "stock", "wrapper")
+        no_compile = installed_driver(self.root / "no-compile")
+        no_link = installed_driver(self.root / "no-link")
+        (no_compile.parent.parent / "pkg" / "tool" / "compile").unlink()
+        (no_link.parent.parent / "pkg" / "tool" / "link").unlink()
+        for label, driver in (
+            ("same", self.go),
+            ("alias", alias),
+            ("wrapper", wrapper),
+            ("missing-compile", no_compile),
+            ("missing-link", no_link),
+            ("independent", candidate),
+        ):
+            with self.subTest(driver=label):
+                (self.fixture / "modules" / "cache-trace.log").unlink(missing_ok=True)
+                result = self.replay(
+                    self.root / f"{label}-result",
+                    "--stage",
+                    "go",
+                    "--go-candidate",
+                    str(driver),
+                    "--stage",
+                    "logos",
+                    "--logos",
+                    str(logos),
+                )
+                if label == "independent":
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(len(self.trace()), 6)
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+                    self.assertFalse(
+                        (self.fixture / "modules" / "cache-trace.log").exists(),
+                        "build started before reference validation",
+                    )
+
+    def test_external_oracle_launcher_preflight(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        logos = installed_driver(self.root / "fork", "logos")
+        out = self.root / "launcher-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--stage",
+            "logos",
+            "--logos",
+            str(logos),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.trace()), 6)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        self.assertEqual(
+            report["tools"]["oracle"]["path"], str(launcher.resolve())
+        )
+
+    def test_external_oracle_launcher_gglint_uses_stock_go(self) -> None:
+        stock = installed_driver(self.root / "stock")
+        launcher = self.root / "launcher" / "go1.27.5"
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.write_bytes(stock.read_bytes())
+        launcher.chmod(0o755)
+        self.go = launcher
+        candidate = installed_driver(self.root / "fork")
+        gglint_log = self.root / "gglint-paths.log"
+        gglint = self.root / "fake-gglint"
+        gglint.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json\n"
+            "import os\n"
+            "import shutil\n"
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"STOCK_GO = Path({str(stock.resolve())!r})\n"
+            f"LOG = Path({str(gglint_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['version'] or '--version' in args or '-version' in args:\n"
+            "    print('fake gglint version 0.0.0')\n"
+            "elif args[:1] == ['run']:\n"
+            "    with LOG.open('a') as log:\n"
+            "        log.write(os.environ.get('PATH', '') + '\\n')\n"
+            "    found = shutil.which('go')\n"
+            "    if found is None or Path(found).resolve() != STOCK_GO:\n"
+            "        sys.exit(2)\n"
+            "    mode = 'basic'\n"
+            "    for index, arg in enumerate(args):\n"
+            "        if arg in ('--mode', '-mode') and len(args) > index + 1:\n"
+            "            mode = args[index + 1]\n"
+            "        elif arg.startswith('--mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg.startswith('-mode='):\n"
+            "            mode = arg.split('=', 1)[1]\n"
+            "        elif arg in ('basic', 'standard', 'strict'):\n"
+            "            mode = arg\n"
+            "    print(json.dumps({'mode': mode, 'findings': []}))\n"
+            "else:\n"
+            "    sys.exit(2)\n"
+        )
+        gglint.chmod(0o755)
+        out = self.root / "gglint-result"
+        result = self.replay(
+            out,
+            "--stage",
+            "go",
+            "--go-candidate",
+            str(candidate),
+            "--mode",
+            "basic",
+            "--stage",
+            "gglint",
+            "--gglint",
+            str(gglint),
+            env={
+                "PATH": f"{candidate.parent}{os.pathsep}{os.environ['PATH']}"
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["reference"], "verified")
+        recorded = gglint_log.read_text().splitlines()
+        self.assertTrue(recorded)
+        for recorded_path in recorded:
+            self.assertEqual(
+                recorded_path.split(os.pathsep)[0],
+                str(stock.parent.resolve()),
+            )
+
+    def test_single_driver_unverified(self) -> None:
+        out = self.root / "single"
+        result = self.replay(out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertEqual(report["counts"], {"pass": 2})
+        self.assertIn('"unverified"', json.dumps(report))
+
+    def test_mode_logs_survive_replay(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        for duplicate in (False, True):
+            with self.subTest(duplicate=duplicate):
+                out = self.root / ("duplicate" if duplicate else "distinct")
+                result = self.replay(
+                    out,
+                    "--gglint",
+                    str(self.go),
+                    "--stage",
+                    "gglint",
+                    "--mode",
+                    "basic",
+                    "--mode",
+                    "strict",
+                    *(("--mode", "basic") if duplicate else ()),
+                )
+                if duplicate and result.returncode:
+                    self.assertIn("mode", result.stderr.lower())
+                    self.assertFalse(out.exists())
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_mode_evidence(out)
+
+    def assert_mode_evidence(self, out: Path) -> None:
+        report = json.loads((out / "report.json").read_text())
+        runs = [report["go_environment"]["run"]]
+        for version in report["versions"].values():
+            runs.append(version["run"])
+            if "toolchain" in version:
+                runs.append(version["toolchain"]["run"])
+        self.assertEqual(len(report["cases"]), 2)
+        for row in report["cases"]:
+            for entry in row["stages"]:
+                runs.append(entry["run"])
+                if entry["stage"] == "gglint":
+                    runs.append(entry["repeat"])
+        self.assert_log_files(runs)
+        self.assertEqual(report["modes"], ["basic", "strict"])
+        for row in report["cases"]:
+            self.assertEqual(
+                [(entry["stage"], entry["mode"]) for entry in row["stages"]],
+                [("oracle", ""), ("gglint", "basic"), ("gglint", "strict")],
+            )
+
+    def assert_log_files(self, runs: list[dict[str, str]]) -> None:
+        identities: set[tuple[int, int]] = set()
+        for run in runs:
+            for stream in ("stdout", "stderr"):
+                path = Path(run[stream])
+                info = path.stat()
+                identity = (info.st_dev, info.st_ino)
+                with self.subTest(path=path):
+                    self.assertEqual(file_hash(path), run[stream + "_sha256"])
+                    self.assertNotIn(identity, identities)
+                identities.add(identity)
+
+    def test_invalid_lint_evidence_fails_primary_and_repeat_jobs(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        logos = installed_driver(self.root / "fork", "logos")
+        warning = EvidenceTests.diagnostic(severity="warn")
+        valid = json.dumps(warning)
+        del warning["provenance"]
+        invalid = json.dumps(warning)
+        for phase, first, second in (
+            ("primary", invalid, invalid),
+            ("repeat", valid, invalid),
+            ("valid", valid, valid),
+        ):
+            with self.subTest(phase=phase):
+                logos.with_name("primary.jsonl").write_text(first)
+                logos.with_name("repeat.jsonl").write_text(second)
+                out = self.root / phase
+                job = self.replay(
+                    out,
+                    "--only",
+                    "alpha",
+                    "--stage",
+                    "logos-lint",
+                    "--logos",
+                    str(logos),
+                )
+                report = json.loads((out / "report.json").read_text())
+                stage = report["cases"][0]["stages"][-1]
+                expected = "findings" if phase == "valid" else "invalid-report"
+                self.assertEqual(stage["stage"], "logos-lint")
+                self.assertEqual(stage["assessment"]["status"], expected)
+                if phase != "primary":
+                    self.assertEqual(stage["repeat_assessment"]["status"], expected)
+                self.assertEqual(
+                    job.returncode, 0 if phase == "valid" else 1, job.stderr
+                )
+                self.assertEqual(report["counts"], {"pass": 1, expected: 1})
+
     def test_implicit_cache_reused_within_run_then_released(self) -> None:
         out = self.root / "evidence"
         gate = Rendezvous(self.root / "gate", 2)
@@ -826,6 +1432,36 @@ class ReplayCacheTests(unittest.TestCase):
         self.assert_released({Path(gocache) for _, gocache, _ in self.trace()})
         self.assertTrue((self.root / "prior-evidence" / "sentinel.txt").exists())
         self.assertTrue((self.fixture / "modules" / "sentinel.txt").exists())
+
+    def test_launch_environment_keeps_base_experiment(self) -> None:
+        out = self.root / "evidence"
+        result = self.replay(out)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        experiments = (
+            self.fixture / "modules" / "experiments.log"
+        ).read_text().splitlines()
+        self.assertEqual(experiments, ["", ""])
+
+    def test_launch_environment_keeps_base_experiment_for_logos_stage(self) -> None:
+        self.go = installed_driver(self.root / "stock")
+        logos = installed_driver(self.root / "fork", "logos")
+        out = self.root / "evidence"
+        result = self.replay(out, "--stage", "logos", "--logos", str(logos))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((out / "report.json").read_text())
+        self.assertTrue(report["complete"])
+        experiments = (
+            self.fixture / "modules" / "experiments.log"
+        ).read_text().splitlines()
+        self.assertEqual(experiments, ["", "", "", ""])
+        effective = [
+            entry["effective_goexperiment"]
+            for case in report["cases"]
+            for entry in case["stages"]
+        ]
+        self.assertEqual(effective, ["", "logosarena", "", "logosarena"])
 
     def test_interrupt_releases_implicit_cache(self) -> None:
         out = self.root / "evidence"

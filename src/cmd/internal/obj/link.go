@@ -1234,6 +1234,8 @@ type Link struct {
 	pkgIdx map[string]int32
 
 	defs         []*LSym // list of defined symbols in the current package
+	earlyFreeze  int32
+	earlyFrozen  bool
 	hashed64defs []*LSym // list of defined short (64-bit or less) hashed (content-addressable) symbols
 	hasheddefs   []*LSym // list of defined hashed (content-addressable) symbols
 	nonpkgdefs   []*LSym // list of defined non-package symbols

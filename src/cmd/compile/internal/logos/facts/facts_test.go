@@ -567,6 +567,21 @@ func TestAssertKnownZeroVsUnknown(t *testing.T) {
 	}
 }
 
+func TestStableViewRoundTrip(t *testing.T) {
+	fp := goobj.FingerprintType{1, 2, 3, 4, 5, 6, 7, 8}
+	enc := facts.Encode(fp, &facts.Facts{StableViews: []string{"shared"}})
+	if !strings.Contains(string(enc), "stableview shared\n") {
+		t.Fatalf("Encode omitted stableview fact: %q", enc)
+	}
+	back, err := facts.Decode(enc)
+	if err != nil {
+		t.Fatalf("Decode(Encode stableview) failed: %v", err)
+	}
+	if len(back.StableViews) != 1 || back.StableViews[0] != "shared" {
+		t.Fatalf("stableview round trip = %v, want [shared]", back.StableViews)
+	}
+}
+
 func TestFactsVersion3Cutover(t *testing.T) {
 	for _, v := range []string{"logos-facts 1", "logos-facts 2", "logos-facts 4"} {
 		_, err := facts.Decode([]byte(v + "\nfingerprint 0001020304050607\n"))

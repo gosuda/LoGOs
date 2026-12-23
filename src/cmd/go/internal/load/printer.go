@@ -8,6 +8,7 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -73,8 +74,40 @@ func (p *TextPrinter) Printf(_ *Package, format string, args ...any) {
 }
 
 func (p *TextPrinter) Errorf(_ *Package, format string, args ...any) {
-	fmt.Fprint(p.Writer, ensureNewline(fmt.Sprintf(format, args...)))
+	if text, ok := rawStderrText(args); ok {
+		fmt.Fprint(p.Writer, ensureNewline(text))
+	} else {
+		fmt.Fprint(p.Writer, ensureNewline(fmt.Sprintf(format, args...)))
+	}
 	base.SetExitStatus(1)
+}
+
+// A rawStderrError is an error whose text is already formatted for
+// stderr, such as a --json-diagnostics record. The JSON printer must
+// not escape such text into a stdout build-output event; instead, it
+// writes the text verbatim to stderr.
+type rawStderrError struct {
+	text string
+}
+
+func (e *rawStderrError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.text
+}
+
+func rawStderrText(args []any) (string, bool) {
+	for _, arg := range args {
+		err, ok := arg.(error)
+		if !ok {
+			continue
+		}
+		if raw, ok := errors.AsType[*rawStderrError](err); ok {
+			return raw.text, true
+		}
+	}
+	return "", false
 }
 
 // A JSONPrinter emits output about a build in JSON format.
@@ -109,11 +142,18 @@ func (p *JSONPrinter) Printf(pkg *Package, format string, args ...any) {
 
 func (p *JSONPrinter) Errorf(pkg *Package, format string, args ...any) {
 	s := ensureNewline(fmt.Sprintf(format, args...))
-	// For clarity, emit each line as a separate output event.
-	for len(s) > 0 {
-		i := strings.IndexByte(s, '\n')
-		p.Printf(pkg, "%s", s[:i+1])
-		s = s[i+1:]
+	if text, ok := rawStderrText(args); ok {
+		// The text is already formatted for stderr (for example, a
+		// --json-diagnostics record); write it verbatim rather than
+		// escaping it into a stdout build-output event.
+		fmt.Fprint(os.Stderr, ensureNewline(text))
+	} else {
+		// For clarity, emit each line as a separate output event.
+		for len(s) > 0 {
+			i := strings.IndexByte(s, '\n')
+			p.Printf(pkg, "%s", s[:i+1])
+			s = s[i+1:]
+		}
 	}
 	ev := &jsonBuildEvent{
 		Action: "build-fail",

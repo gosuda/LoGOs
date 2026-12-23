@@ -474,8 +474,8 @@ func (l *linker) relocTypeExt(w *pkgbits.Encoder, name *ir.Name) {
 	l.pragmaFlag(w, name.Pragma())
 
 	// For type T, export the index of type descriptor symbols of T and *T.
-	l.lsymIdx(w, "", reflectdata.TypeLinksym(typ))
-	l.lsymIdx(w, "", reflectdata.TypeLinksym(typ.PtrTo()))
+	l.lsymTypeIdx(w, reflectdata.TypeLinksym(typ))
+	l.lsymTypeIdx(w, reflectdata.TypeLinksym(typ.PtrTo()))
 
 	if typ.Kind() != types.TINTER {
 		for _, method := range typ.Methods() {
@@ -509,4 +509,15 @@ func (l *linker) lsymIdx(w *pkgbits.Encoder, linkname string, lsym *obj.LSym) bo
 	// For re-exporting an imported symbol, pass its index through.
 	w.Int64(int64(lsym.SymIdx))
 	return true
+}
+
+// lsymTypeIdx is like lsymIdx, but for the type-descriptor path only:
+// linkname/method naming keeps using lsymIdx. Imported descriptors are
+// unaffected because IsPostFreezeSelfSym only matches PkgIdxSelf syms.
+func (l *linker) lsymTypeIdx(w *pkgbits.Encoder, lsym *obj.LSym) {
+	if base.Ctxt.IsPostFreezeSelfSym(lsym) {
+		w.Int64(-1)
+		return
+	}
+	l.lsymIdx(w, "", lsym)
 }

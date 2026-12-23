@@ -7,6 +7,7 @@ package facts
 import (
 	"strings"
 
+	"cmd/compile/internal/base"
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
 )
@@ -37,7 +38,9 @@ func WriteChecked(pkg *types2.Package, info *types2.Info, files []*syntax.File, 
 	writeLocks(pkg, info, files, out)
 	writeNilErrors(pkg, info, files, out)
 	writeDeriveds(pkg, out)
-	emitGoAccessors(pkg, info, files, out)
+	if base.LogosGoFacts {
+		emitGoAccessors(pkg, info, files, out)
+	}
 	if f == nil && out.empty() {
 		return nil
 	}

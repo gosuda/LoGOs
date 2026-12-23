@@ -14,7 +14,10 @@
 //
 // Checked and error-conditional defers reject an interface path through an
 // embedded pointer, or an inferred method type argument with no spelling
-// at the statement. Plain and scope defers retain inference in both cases.
+// at the statement behind an embedded path that cannot be named here. An
+// accessible path keeps the call, or the method value bound with its
+// captured arguments, so inference supplies the type arguments. Plain and
+// scope defers retain inference in both cases.
 package logos
 
 import (
@@ -78,11 +81,8 @@ func methodRecvIsInterface(obj types2.Object) bool {
 	return isIface
 }
 
-func methodRecvIsPtr(s *types2.Selection) bool {
-	if s == nil {
-		return false
-	}
-	meth, ok := s.Obj().(*types2.Func)
+func methodObjectRecvIsPtr(obj types2.Object) bool {
+	meth, ok := obj.(*types2.Func)
 	if !ok {
 		return false
 	}
@@ -93,10 +93,19 @@ func methodRecvIsPtr(s *types2.Selection) bool {
 	return isPtrType(sig.Recv().Type())
 }
 
+func methodRecvIsPtr(s *types2.Selection) bool {
+	if s == nil {
+		return false
+	}
+	return methodObjectRecvIsPtr(s.Obj())
+}
+
 type receiverDecision struct {
 	promoted, accessible, embeddedPtr bool
+	terminalDeref                     bool
 	earlyInterface, ordered           bool
 	interfacePath                     []string
+	embeddedPath                      []int
 	suffix                            []capturePiece
 	infer, refused, generic           bool
 	outerPointer                      bool
@@ -146,6 +155,7 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 				t = stripTypeWrappers(ptr.Elem())
 			}
 			field := t.Underlying().(*types2.Struct).Field(i)
+			d.embeddedPath = append(d.embeddedPath, i)
 			if d.earlyInterface && (fl.ct != nil || opt != nil) {
 				d.interfacePath = append(d.interfacePath, field.Name())
 			}
@@ -153,6 +163,7 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 			d.embeddedPtr = d.embeddedPtr || isPtrType(field.Type())
 			outer = field.Type()
 		}
+		d.terminalDeref = isPtrType(outer) && !methodObjectRecvIsPtr(obj)
 	}
 	explicit := 0
 	if idx, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
@@ -165,9 +176,8 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 		}
 	}
 	d.generic = count > 0
-	// Optional cleanup binds a method value even for an accessible path.
-	// Only an ordinary accessible scope call retains the selector at exit.
-	if (mode != deferScope || opt != nil || !d.accessible) && explicit < count {
+	bindsMethodValue := opt != nil || !d.accessible
+	if bindsMethodValue && explicit < count {
 		suffix, ok := fc.inferredTypeArgs(call.Fun, explicit)
 		d.suffix, d.infer = suffix, !ok
 	}
@@ -179,7 +189,7 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 	case methodRecvIsInterface(obj) && d.embeddedPtr:
 		rule = "correctness::errdefer_promoted_iface_ptr"
 		message = "deferred promoted interface method %s through an embedded pointer cannot snapshot the interface at registration; bind the method value to a variable before deferring"
-	case d.infer:
+	case d.infer && !d.accessible:
 		rule = "correctness::errdefer_promoted_unspellable"
 		message = "deferred promoted generic method %s has an inferred type argument that cannot be spelled here; bind the receiver to a variable or call through a generic helper before deferring"
 	default:
@@ -251,7 +261,12 @@ func (fc *funcLower) planMethodRecv(pos syntax.Pos, plan *callPlan, call *syntax
 	plan.typeArgs = append(plan.typeArgs, d.suffix...)
 	plan.inferMethod = d.infer
 	fc.materializePromoted(plan, call)
-	if d.earlyInterface && len(call.ArgList) != 0 && (outerIsPtr || addrable || d.embeddedPtr) {
+	projected := d.earlyInterface && len(call.ArgList) != 0 && (outerIsPtr || addrable || d.embeddedPtr)
+	if d.embeddedPtr && !projected {
+		plan.recv.bindEarly = true
+		plan.early = append(plan.early, fc.pointerPathCheck(pos, nameOf(pos, plan.recv.single), d))
+	}
+	if projected {
 		fc.projectPrivateInterface(pos, plan, d)
 	}
 }
@@ -292,18 +307,198 @@ func (fc *funcLower) inferredTypeArgs(fun syntax.Expr, startIdx int) ([]captureP
 	return pieces, true
 }
 
-func (fc *funcLower) deferredTypeArg(t types2.Type, pos syntax.Pos) (syntax.Expr, string, bool) {
+func (fc *funcLower) spellableDeferredType(t types2.Type, pos syntax.Pos) bool {
 	fl := fc.fl
 	if fl.ct != nil {
-		if !typeObjectsAllow(t, func(obj types2.Object) bool { return spellableObject(obj, fl.pkg.tpkg) }) {
-			return fc.deferredTypeAlias(t, pos)
-		}
+		return typeObjectsAllow(t, func(obj types2.Object) bool { return spellableObject(obj, fl.pkg.tpkg) })
+	}
+	return fl.spellableAt(t, pos)
+}
+
+func (fc *funcLower) deferredTypeArg(t types2.Type, pos syntax.Pos) (syntax.Expr, string, bool) {
+	if !fc.spellableDeferredType(t, pos) {
+		return fc.deferredTypeAlias(t, pos)
+	}
+	fl := fc.fl
+	if fl.ct != nil {
 		return fl.ctTypeExpr(pos, t), "", true
 	}
-	if fl.spellableAt(t, pos) {
-		return fl.spellTypeBoth(t, pos)
+	return fl.spellTypeBoth(t, pos)
+}
+
+func aliasRhs(obj *types2.TypeName) types2.Type {
+	if alias, ok := obj.Type().(*types2.Alias); ok {
+		return alias.Rhs()
 	}
-	return fc.deferredTypeAlias(t, pos)
+	return obj.Type()
+}
+
+func substituteTypeList(t types2.Type, from, to types2.Type, keep func(types2.Type) bool) (types2.Type, bool) {
+	var origin types2.Type
+	var args *types2.TypeList
+	switch x := t.(type) {
+	case *types2.Alias:
+		origin, args = x.Origin(), x.TypeArgs()
+	case *types2.Named:
+		origin, args = x.Origin(), x.TypeArgs()
+	default:
+		return t, false
+	}
+	if args == nil || args.Len() == 0 {
+		return t, false
+	}
+	list := make([]types2.Type, args.Len())
+	changed := false
+	for i := range list {
+		sub, ok := substituteAliasType(args.At(i), from, to, keep)
+		changed = changed || ok
+		list[i] = sub
+	}
+	if !changed {
+		return t, false
+	}
+	inst, err := types2.Instantiate(nil, origin, list, false)
+	if err != nil {
+		return t, false
+	}
+	return inst, true
+}
+
+func substituteTupleAlias(tup *types2.Tuple, from, to types2.Type, keep func(types2.Type) bool) (*types2.Tuple, bool) {
+	if tup == nil {
+		return nil, false
+	}
+	vars := make([]*types2.Var, tup.Len())
+	changed := false
+	for i := range vars {
+		v := tup.At(i)
+		sub, ok := substituteAliasType(v.Type(), from, to, keep)
+		changed = changed || ok
+		vars[i] = types2.NewVar(v.Pos(), v.Pkg(), v.Name(), sub)
+	}
+	if !changed {
+		return tup, false
+	}
+	return types2.NewTuple(vars...), true
+}
+
+func typeParamsList(list *types2.TypeParamList) []*types2.TypeParam {
+	if list == nil {
+		return nil
+	}
+	params := make([]*types2.TypeParam, list.Len())
+	for i := range params {
+		params[i] = list.At(i)
+	}
+	return params
+}
+
+func substituteAliasType(t, from, to types2.Type, keep func(types2.Type) bool) (types2.Type, bool) {
+	if keep(t) {
+		return t, false
+	}
+	if _, isAlias := t.(*types2.Alias); isAlias && types2.Identical(t, to) {
+		return t, false
+	}
+	if types2.Identical(t, from) {
+		return to, true
+	}
+	switch t := t.(type) {
+	case *types2.Alias:
+		if t.TypeArgs() != nil && t.TypeArgs().Len() > 0 {
+			return substituteTypeList(t, from, to, keep)
+		}
+		sub, changed := substituteAliasType(types2.Unalias(t), from, to, keep)
+		if !changed {
+			return t, false
+		}
+		return sub, true
+	case *types2.Named:
+		return substituteTypeList(t, from, to, keep)
+	case *types2.Pointer:
+		if e, changed := substituteAliasType(t.Elem(), from, to, keep); changed {
+			return types2.NewPointer(e), true
+		}
+	case *types2.Slice:
+		if e, changed := substituteAliasType(t.Elem(), from, to, keep); changed {
+			return types2.NewSlice(e), true
+		}
+	case *types2.Array:
+		if e, changed := substituteAliasType(t.Elem(), from, to, keep); changed {
+			return types2.NewArray(e, t.Len()), true
+		}
+	case *types2.Map:
+		k, kc := substituteAliasType(t.Key(), from, to, keep)
+		v, vc := substituteAliasType(t.Elem(), from, to, keep)
+		if kc || vc {
+			return types2.NewMap(k, v), true
+		}
+	case *types2.Chan:
+		if e, changed := substituteAliasType(t.Elem(), from, to, keep); changed {
+			return types2.NewChan(t.Dir(), e), true
+		}
+	case *types2.Struct:
+		fields := make([]*types2.Var, t.NumFields())
+		tags := make([]string, t.NumFields())
+		changed := false
+		for i := range fields {
+			f := t.Field(i)
+			sub, ok := substituteAliasType(f.Type(), from, to, keep)
+			changed = changed || ok
+			fields[i] = types2.NewField(f.Pos(), f.Pkg(), f.Name(), sub, f.Embedded())
+			tags[i] = t.Tag(i)
+		}
+		if changed {
+			return types2.NewStruct(fields, tags), true
+		}
+	case *types2.Signature:
+		recv := t.Recv()
+		changed := false
+		if recv != nil {
+			if sub, ok := substituteAliasType(recv.Type(), from, to, keep); ok {
+				recv = types2.NewVar(recv.Pos(), recv.Pkg(), recv.Name(), sub)
+				changed = true
+			}
+		}
+		params, pc := substituteTupleAlias(t.Params(), from, to, keep)
+		results, rc := substituteTupleAlias(t.Results(), from, to, keep)
+		if changed || pc || rc {
+			return types2.NewSignatureType(recv, typeParamsList(t.RecvTypeParams()), typeParamsList(t.TypeParams()), params, results, t.Variadic()), true
+		}
+	case *types2.Interface:
+		methods := make([]*types2.Func, t.NumExplicitMethods())
+		changed := false
+		for i := range methods {
+			m := t.ExplicitMethod(i)
+			sig := m.Type().(*types2.Signature)
+			params, pc := substituteTupleAlias(sig.Params(), from, to, keep)
+			results, rc := substituteTupleAlias(sig.Results(), from, to, keep)
+			changed = changed || pc || rc
+			methods[i] = types2.NewFunc(m.Pos(), m.Pkg(), m.Name(), types2.NewSignatureType(nil, nil, typeParamsList(sig.TypeParams()), params, results, sig.Variadic()))
+		}
+		embeddeds := make([]types2.Type, t.NumEmbeddeds())
+		for i := range embeddeds {
+			sub, ok := substituteAliasType(t.EmbeddedType(i), from, to, keep)
+			changed = changed || ok
+			embeddeds[i] = sub
+		}
+		if changed {
+			return types2.NewInterfaceType(methods, embeddeds), true
+		}
+	case *types2.Union:
+		terms := make([]*types2.Term, t.Len())
+		changed := false
+		for i := range terms {
+			term := t.Term(i)
+			sub, ok := substituteAliasType(term.Type(), from, to, keep)
+			changed = changed || ok
+			terms[i] = types2.NewTerm(term.Tilde(), sub)
+		}
+		if changed {
+			return types2.NewUnion(terms), true
+		}
+	}
+	return t, false
 }
 
 func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Expr, string, bool) {
@@ -325,6 +520,7 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 	if scope == nil {
 		return nil, "", false
 	}
+	keep := func(t types2.Type) bool { return fc.spellableDeferredType(t, pos) }
 	for env := scope; env != nil && env != types2.Universe; env = env.Parent() {
 		for _, name := range env.Names() {
 			if name == "_" {
@@ -338,7 +534,21 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 				continue
 			}
 			if types2.Identical(obj.Type(), t) {
+				if fl.ct != nil && fl.file == nil {
+					return fl.ctTypeExpr(pos, t), "", true
+				}
 				return nameOf(pos, name), name, true
+			}
+			if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type(), keep); changed {
+				if fl.ct != nil && fl.file == nil {
+					return fl.ctTypeExpr(pos, sub), "", true
+				}
+				if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
+					return native, text, true
+				}
+				if native, text, ok := fc.deferredTypeAlias(sub, pos); ok {
+					return native, text, true
+				}
 			}
 		}
 	}
@@ -372,8 +582,22 @@ func (fc *funcLower) deferredTypeAlias(t types2.Type, pos syntax.Pos) (syntax.Ex
 					continue
 				}
 				if types2.Identical(obj.Type(), t) {
+					if fl.ct != nil && fl.file == nil {
+						return fl.ctTypeExpr(pos, t), "", true
+					}
 					qualified := pkgName.Name() + "." + aliasName
 					return selOf(pos, nameOf(pos, pkgName.Name()), aliasName), qualified, true
+				}
+				if sub, changed := substituteAliasType(t, aliasRhs(obj), obj.Type(), keep); changed {
+					if fl.ct != nil && fl.file == nil {
+						return fl.ctTypeExpr(pos, sub), "", true
+					}
+					if native, text, ok := fl.spellTypeBoth(sub, pos); ok {
+						return native, text, true
+					}
+					if native, text, ok := fc.deferredTypeAlias(sub, pos); ok {
+						return native, text, true
+					}
 				}
 			}
 		}
@@ -404,33 +628,24 @@ func methodShape(sig *types2.Signature) (typeNames []string, fn string, witnesse
 	return
 }
 
-func (plan *callPlan) checkPrivatePath(pos syntax.Pos, get, stopAtArgs, catch syntax.Expr) syntax.Stmt {
-	recv := callOf(pos, get, nil)
-	invoke := callOf(pos, selOf(pos, recv, plan.method), []syntax.Expr{callOf(pos, stopAtArgs, nil)})
-	body := deferClosure(pos, []syntax.Stmt{deferOf(pos, callOf(pos, catch, nil)), deferOf(pos, invoke)})
-	return exprStmtOf(pos, callOf(pos, body, nil))
-}
-
-func (fc *funcLower) ctPrivatePathCheck(pos syntax.Pos, plan *callPlan, outer types2.Type, fault string, sig *types2.Signature) []syntax.Stmt {
+func (fc *funcLower) pointerPathCheck(pos syntax.Pos, base syntax.Expr, d receiverDecision) syntax.Stmt {
 	fl := fc.fl
-	result := func(t types2.Type) *syntax.Field {
-		return at(&syntax.Field{Type: fl.ctTypeExpr(pos, t)}, pos)
+	args := make([]syntax.Expr, 0, 1+len(d.embeddedPath))
+	args = append(args, base)
+	for _, field := range d.embeddedPath {
+		args = append(args, litOf(pos, fmt.Sprint(field), syntax.IntLit))
 	}
-	get := at(&syntax.FuncLit{
-		Type: at(&syntax.FuncType{ResultList: []*syntax.Field{result(outer)}}, pos),
-		Body: blockOf(pos, []syntax.Stmt{at(&syntax.ReturnStmt{Results: nameOf(pos, plan.recv.single)}, pos)}),
-	}, pos)
-	stopType := at(&syntax.FuncType{}, pos)
-	for i := range sig.Params().Len() {
-		stopType.ResultList = append(stopType.ResultList, result(sigParamType(sig, i, sig.Params().Len(), false)))
+	helper := "FollowFieldsReceiver"
+	if d.terminalDeref {
+		helper = "FollowFields"
 	}
-	stop := callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))})
-	stopAtArgs := at(&syntax.FuncLit{Type: stopType, Body: blockOf(pos, []syntax.Stmt{exprStmtOf(pos, stop)})}, pos)
-	got := callOf(pos, fl.ctBuiltin(pos, "recover"), nil)
-	missed := at(&syntax.Operation{Op: syntax.Neq, X: got, Y: addrOf(pos, nameOf(pos, fault))}, pos)
-	raise := exprStmtOf(pos, callOf(pos, fl.ctBuiltin(pos, "panic"), []syntax.Expr{nameOf(pos, fault)}))
-	catch := deferClosure(pos, []syntax.Stmt{ifOf(pos, nil, missed, []syntax.Stmt{raise})})
-	return []syntax.Stmt{plan.checkPrivatePath(pos, get, stopAtArgs, catch)}
+	var fn syntax.Expr
+	if fl.ct != nil {
+		fn = fl.ctPkgSelector(pos, rtImportPath, helper)
+	} else {
+		fn = rtSel(pos, helper)
+	}
+	return exprStmtOf(pos, callOf(pos, fn, args))
 }
 
 // Anchor the probe's scopes at the capture statement, not the selector:
@@ -447,60 +662,35 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 	var rethrowFun syntax.Expr
 	var guard syntax.Stmt
 	var pathCheck []syntax.Stmt
+	if d.embeddedPtr {
+		pathCheck = append(pathCheck, fc.pointerPathCheck(pos, nameOf(pos, base), d))
+	}
 	if fl.ct != nil {
 		plan.early = append(plan.early,
 			typedVarDecl(pos, nameOf(pos, tmp), fl.ctTypeExpr(pos, sig)),
 			typedVarDecl(pos, nameOf(pos, fault), at(&syntax.InterfaceType{}, pos)))
-		recoverFault := assignOf(pos, []syntax.Expr{nameOf(pos, fault)}, []syntax.Expr{callOf(pos, fl.ctBuiltin(pos, "recover"), nil)})
-		guard = deferOf(pos, callOf(pos, deferClosure(pos, []syntax.Stmt{recoverFault}), nil))
-		rethrowFun = fl.ctBuiltin(pos, "panic")
-		if d.embeddedPtr {
-			pathCheck = fc.ctPrivatePathCheck(pos, plan, d.outerType, fault, sig)
-		}
+		guard = deferOf(pos, callOf(pos, fl.ctPkgSelector(pos, rtImportPath, "RecoverInto"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
+		rethrowFun = fl.ctPkgSelector(pos, rtImportPath, "Throw")
 	} else {
+		fl.needRT = true
 		fl.pkg.siteSeq++
 		slot := fmt.Sprintf("_logos_slot%d", fl.pkg.siteSeq)
-		fl.pkg.siteSeq++
-		recoverFn := fmt.Sprintf("_logos_recover%d", fl.pkg.siteSeq)
-		fl.pkg.siteSeq++
-		throwFn := fmt.Sprintf("_logos_throw%d", fl.pkg.siteSeq)
 		names, fn, _ := methodShape(sig)
 		constraint := "T interface { " + plan.method + strings.TrimPrefix(fn, "func") + " }"
 		if len(names) != 0 {
 			constraint = strings.Join(names, ", ") + " interface{}, " + constraint
 		}
 		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s[%s](_ *T) (f %s, p interface{}) { return }\n", slot, constraint, fn))
-		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(dst *interface{}) { *dst = recover() }\n", recoverFn))
-		fl.addGeneratedDecls(pos, fmt.Sprintf("func %s(v interface{}) { panic(v) }\n", throwFn))
 		init := callOf(pos, nameOf(pos, slot), []syntax.Expr{addrOf(pos, nameOf(pos, base))})
 		plan.early = append(plan.early, defineOf(pos, []syntax.Expr{nameOf(pos, tmp), nameOf(pos, fault)}, []syntax.Expr{init}))
-		guard = deferOf(pos, callOf(pos, nameOf(pos, recoverFn), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
-		rethrowFun = nameOf(pos, throwFn)
-		if d.embeddedPtr {
-			fl.pkg.siteSeq++
-			factory := fmt.Sprintf("_logos_path%d", fl.pkg.siteSeq)
-			params := strings.Join(names[:sig.Params().Len()], ", ")
-			fl.addGeneratedDecls(pos, fmt.Sprintf(`func %s[%s](base *T, fault *interface{}) (func() T, func() (%s), func()) {
-	return func() T { return *base }, func() (%s) { panic(fault) }, func() {
-		if recover() != fault { panic(*fault) }
-	}
-}
-`, factory, constraint, params, params))
-			get, stop, catch := fc.nextFun(), fc.nextFun(), fc.nextFun()
-			projection := callOf(pos, nameOf(pos, factory), []syntax.Expr{addrOf(pos, nameOf(pos, base)), addrOf(pos, nameOf(pos, fault))})
-			pathCheck = []syntax.Stmt{
-				defineOf(pos, tempNodes(pos, []string{get, stop, catch}), []syntax.Expr{projection}),
-				plan.checkPrivatePath(pos, nameOf(pos, get), nameOf(pos, stop), nameOf(pos, catch)),
-			}
-		}
+		guard = deferOf(pos, callOf(pos, rtSel(pos, "RecoverInto"), []syntax.Expr{addrOf(pos, nameOf(pos, fault))}))
+		rethrowFun = rtSel(pos, "Throw")
 	}
 	project := assignOf(pos, []syntax.Expr{nameOf(pos, tmp)}, []syntax.Expr{selOf(pos, nameOf(pos, base), plan.method)})
 	read := deferClosure(pos, []syntax.Stmt{guard, project})
 	plan.recv.bindEarly = true
 	plan.early = append(plan.early, exprStmtOf(pos, callOf(pos, read, nil)))
-	if pathCheck != nil {
-		plan.early = append(plan.early, ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), pathCheck))
-	}
+	plan.early = append(plan.early, pathCheck...)
 	rethrow := exprStmtOf(pos, callOf(pos, rethrowFun, []syntax.Expr{nameOf(pos, fault)}))
 	plan.checkFault = ifOf(pos, nil, notNil(pos, nameOf(pos, fault)), []syntax.Stmt{rethrow})
 	plan.fun.expr, plan.fun.text = nameOf(pos, tmp), gen(tmp)
@@ -542,7 +732,7 @@ func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallEx
 	sel := syntax.Unparen(unindexedCallee(call.Fun)).(*syntax.SelectorExpr)
 	var plan callPlan
 	original, _, ok := w.methodSelection(signature)
-	if d.ordered && (ok || d.earlyInterface) {
+	if (d.ordered || d.embeddedPtr) && (ok || d.earlyInterface) {
 		pointer := d.outerPointer
 		address := ok && !pointer && exprAddressable(w.fl.pkg.info, original.X)
 		if d.earlyInterface && d.accessible {
@@ -551,7 +741,11 @@ func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallEx
 			sel.X = addrOf(sel.X.Pos(), sel.X)
 		}
 		pre = append(pre, w.cleanupBind(&sel.X))
-		if d.earlyInterface && !d.accessible && len(call.ArgList) > 0 && (!ok || pointer || address || d.embeddedPtr) {
+		projected := d.earlyInterface && !d.accessible && len(call.ArgList) > 0 && (!ok || pointer || address || d.embeddedPtr)
+		if d.embeddedPtr && !projected && !(d.earlyInterface && d.accessible) {
+			pre = append(pre, w.pointerPathCheck(pos, sel.X, d))
+		}
+		if projected {
 			plan.isMethod, plan.method = true, sel.Sel.Value
 			plan.recv.single = sel.X.(*syntax.Name).Value
 			plan.fun = capturePiece{expr: sel, capture: true, typ: w.fl.pkg.info.TypeOf(signature.Fun)}

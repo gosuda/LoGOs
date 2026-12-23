@@ -32,8 +32,13 @@ func Walk(fn *ir.Func) {
 	// Build pre-walk analysis caches with a single AST traversal.
 	// (At some point, it might be worthwhile to have a walkState structure
 	// that gets passed everywhere where things like this can go.)
+	prevStaticValues, prevShapeConvSources, prevStaticMethodNames := staticValues, shapeConvSources, staticMethodNames
 	analyzePreWalk(fn)
-	defer func() { staticValues = nil; shapeConvSources = nil }()
+	defer func() {
+		staticValues = prevStaticValues
+		shapeConvSources = prevShapeConvSources
+		staticMethodNames = prevStaticMethodNames
+	}()
 
 	errorsBefore := base.Errors()
 	order(fn)
@@ -461,17 +466,31 @@ var staticValues map[ir.Node]ir.Node
 // static value, if any.
 var shapeConvSources map[*ir.Name]*types.Type
 
-// analyzePreWalk populates staticValues and shapeConvSources using a
-// single AST traversal. We can't use an ir.ReassignOracle or
-// ir.StaticValue in the middle of walk because they don't currently
-// handle transformed assignments (e.g., will complain about
-// 'RHS == nil'). So we build these maps before walk begins.
-func analyzePreWalk(fn *ir.Func) {
+// staticMethodNames maps a MethodByName target-name argument node to
+// its provably static string value. It is populated pre-walk and
+// discarded at the Walk boundary.
+var staticMethodNames map[ir.Node]string
+
+// analyzePreWalk populates staticValues, shapeConvSources, and
+// staticMethodNames using a single AST traversal. We can't use an
+// ir.ReassignOracle or ir.StaticValue in the middle of walk because
+// they don't currently handle transformed assignments (e.g., will
+// complain about 'RHS == nil'). So we build these maps before walk
+// begins.
+func analyzePreWalk(fn *ir.Func) *staticNameProver {
 	ro := &ir.ReassignOracle{}
 	ro.Init(fn)
+	// prover caches name resolutions; it lives only for this call (see staticNameProver in method_logos.go).
+	prover := newStaticNameProver(ro)
 	sv := make(map[ir.Node]ir.Node)
 	scs := make(map[*ir.Name]*types.Type)
+	smn := make(map[ir.Node]string)
+	numNodes := 0
+	countNodes := base.Debug.CompileQueueWork == 1
 	ir.Visit(fn, func(n ir.Node) {
+		if countNodes {
+			numNodes++
+		}
 		switch n.Op() {
 		case ir.OCONVIFACE:
 			x := n.(*ir.ConvExpr).X
@@ -492,8 +511,20 @@ func analyzePreWalk(fn *ir.Func) {
 			if srcType != nil && !srcType.IsInterface() && srcType.IsShape() {
 				scs[name] = srcType
 			}
+		case ir.OCALLFUNC, ir.OCALLINTER, ir.OCALLMETH:
+			for _, arg := range n.(*ir.CallExpr).Args {
+				if name, ok := staticMethodNamePreWalk(arg, prover); ok {
+					smn[arg] = name
+				}
+			}
 		}
 	})
+	recordFixedMethodVars(fn, prover, smn)
 	staticValues = sv
 	shapeConvSources = scs
+	staticMethodNames = smn
+	if countNodes {
+		fn.NumPreWalkNodes = int32(numNodes)
+	}
+	return prover
 }

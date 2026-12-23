@@ -84,12 +84,35 @@ func GroupChanUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int
 	return s.ranged(ctx, func() { s.fromChan(src) })
 }
 
+// GroupSeqStage callbacks return a value, whether to deliver it, whether
+// the stage owns it, and any failure. Errors never encode ownership.
+func GroupSeqStage[S, R any, D Discarder[R]](ctx context.Context, limit int, src iter.Seq[S], f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, f: f}
+	return s.ranged(ctx, func() { s.fromSeq(src) })
+}
+
+func GroupSeqStageUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int, src iter.Seq[S], f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, completion: true, f: f}
+	return s.ranged(ctx, func() { s.fromSeq(src) })
+}
+
+func GroupChanStage[S, R any, D Discarder[R]](ctx context.Context, limit int, src <-chan S, f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, f: f}
+	return s.ranged(ctx, func() { s.fromChan(src) })
+}
+
+func GroupChanStageUnordered[S, R any, D Discarder[R]](ctx context.Context, limit int, src <-chan S, f func(context.Context, S) (R, bool, bool, error)) iter.Seq2[R, error] {
+	s := &groupStage[S, R, D]{limit: limit, completion: true, f: f}
+	return s.ranged(ctx, func() { s.fromChan(src) })
+}
+
 type groupItem[R any] struct {
-	idx     int
-	keep    bool
-	unowned bool
-	r       R
-	err     error
+	idx      int
+	keep     bool
+	owned    bool
+	finished bool
+	r        R
+	err      error
 }
 
 type groupJob[S any] struct {
@@ -99,13 +122,14 @@ type groupJob[S any] struct {
 
 type groupStage[S, R any, D Discarder[R]] struct {
 	limit      int
-	f          func(context.Context, S) (R, bool, error)
+	f          func(context.Context, S) (R, bool, bool, error)
 	completion bool
-	used       atomic.Bool
 	failKnown  atomic.Bool
 
 	yield   func(R, error) bool
 	gdone   <-chan struct{}
+	pdone   <-chan struct{}
+	sdone   <-chan struct{}
 	g       *Group
 	cancel  context.CancelFunc
 	wake    chan struct{}
@@ -124,17 +148,35 @@ type groupStage[S, R any, D Discarder[R]] struct {
 	idle       int
 	closed     bool
 	buf        map[int]groupItem[R]
+	failureIdx int
+	failureErr error
 	done       int
 	next       int
 	closePanic any
 }
 
 func newGroupStage[S, R any, D Discarder[R]](limit int, f func(context.Context, S) (R, bool, error)) *groupStage[S, R, D] {
-	return &groupStage[S, R, D]{limit: limit, f: f}
+	// Only the original three-result API uses ErrNotOwned as a control value.
+	return &groupStage[S, R, D]{limit: limit, f: func(ctx context.Context, v S) (R, bool, bool, error) {
+		r, keep, err := f(ctx, v)
+		if err == ErrNotOwned {
+			return r, keep, false, nil
+		}
+		return r, keep, true, err
+	}}
 }
 
 func (s *groupStage[S, R, D]) ranged(ctx context.Context, drive func()) iter.Seq2[R, error] {
+	limit := s.limit
+	var used atomic.Bool
 	return func(yield func(R, error) bool) {
+		if limit <= 0 {
+			panic("logos: group stage limit must be positive")
+		}
+		if !used.CompareAndSwap(false, true) {
+			panic("logos: group stage sequence ranged twice")
+		}
+		defer func() { s, ctx, drive = nil, nil, nil }()
 		s.start(ctx, yield)
 		defer s.join()
 		if s.live() {
@@ -146,32 +188,34 @@ func (s *groupStage[S, R, D]) ranged(ctx context.Context, drive func()) iter.Seq
 }
 
 func (s *groupStage[S, R, D]) start(ctx context.Context, yield func(R, error) bool) {
-	if s.limit <= 0 {
-		panic("logos: group stage limit must be positive")
-	}
-	if s.used.Swap(true) {
-		panic("logos: group stage sequence ranged twice")
-	}
 	s.yield = yield
 	segCtx, cancel := context.WithCancel(ctx)
 	g, gctx := NewGroup(segCtx, 0)
 	monitorBounded(g)
 	s.g, s.cancel, s.gdone = g, cancel, gctx.Done()
+	s.pdone = ctx.Done()
+	s.sdone = segCtx.Done()
 	s.wake = make(chan struct{}, 1)
 	s.cond.L = &s.mu
 	s.buf = make(map[int]groupItem[R])
+}
+
+func (s *groupStage[S, R, D]) ended() bool {
+	select {
+	case <-s.gdone:
+		return true
+	case <-s.pdone:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *groupStage[S, R, D]) live() bool {
 	if s.stopped || s.headErr != nil {
 		return false
 	}
-	select {
-	case <-s.gdone:
-		return false
-	default:
-		return true
-	}
+	return !s.ended()
 }
 
 func (s *groupStage[S, R, D]) pulling() bool {
@@ -207,6 +251,8 @@ func (s *groupStage[S, R, D]) fromChan(src <-chan S) {
 		case <-s.wake:
 		case <-s.gdone:
 			return
+		case <-s.pdone:
+			return
 		}
 	}
 }
@@ -238,6 +284,7 @@ func (s *groupStage[S, R, D]) await() {
 	select {
 	case <-s.wake:
 	case <-s.gdone:
+	case <-s.pdone:
 	}
 }
 
@@ -278,30 +325,57 @@ func (s *groupStage[S, R, D]) work(ctx context.Context) error {
 		if it.err != nil && s.completion {
 			return it.err
 		}
-		s.finish(it)
+		if !it.finished {
+			s.finish(it)
+		}
 	}
 }
 
 func (s *groupStage[S, R, D]) call(ctx context.Context, j groupJob[S]) (it groupItem[R]) {
 	it.idx = j.idx
+	returned, recovered, closePanicked := false, false, false
 	defer func() {
-		switch p := recover().(type) {
-		case nil:
-		case stageClosePanic:
-			s.mu.Lock()
-			s.closePanic = p.value
-			s.mu.Unlock()
-			it.unowned = true
-			s.cancel()
-		default:
-			it.err = &PanicError{Value: p, Stack: stackTrace()}
+		if returned || recovered || closePanicked || it.finished {
+			return
 		}
+		it.err = errors.New("logos: group stage callback called runtime.Goexit")
+		s.publishFailure(&it)
 	}()
-	it.r, it.keep, it.err = s.f(ctx, j.v)
-	if it.err == ErrNotOwned {
-		it.err, it.unowned = nil, true
-	}
+	func() {
+		defer func() {
+			if returned {
+				return
+			}
+			switch p := recover().(type) {
+			case stageClosePanic:
+				s.mu.Lock()
+				s.closePanic = p.value
+				s.mu.Unlock()
+				it.owned = false
+				closePanicked = true
+				s.cancel()
+			default:
+				it.err = &PanicError{Value: p, Stack: stackTrace()}
+				if p != nil {
+					s.publishFailure(&it)
+				}
+			}
+		}()
+		it.r, it.keep, it.owned, it.err = s.f(ctx, j.v)
+		returned = true
+	}()
+	recovered = !returned
 	return it
+}
+
+func (s *groupStage[S, R, D]) publishFailure(it *groupItem[R]) {
+	it.finished = true
+	if s.completion {
+		s.failKnown.Store(true)
+		s.g.fail(it.err)
+	} else {
+		s.finish(*it)
+	}
 }
 
 func (s *groupStage[S, R, D]) take() (groupJob[S], bool) {
@@ -334,6 +408,11 @@ func (s *groupStage[S, R, D]) finish(it groupItem[R]) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if it.err != nil {
+		if s.failureErr == nil || it.idx < s.failureIdx {
+			if !s.ended() {
+				s.failureIdx, s.failureErr = it.idx, it.err
+			}
+		}
 		s.failKnown.Store(true)
 	}
 	key := it.idx
@@ -351,6 +430,9 @@ func (s *groupStage[S, R, D]) finish(it groupItem[R]) {
 func (s *groupStage[S, R, D]) pop() (groupItem[R], bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.live() {
+		return groupItem[R]{}, false
+	}
 	it, ok := s.buf[s.next]
 	if ok {
 		delete(s.buf, s.next)
@@ -360,7 +442,7 @@ func (s *groupStage[S, R, D]) pop() (groupItem[R], bool) {
 }
 
 func (s *groupStage[S, R, D]) flush() {
-	for s.held != 0 && s.live() {
+	for s.held != 0 {
 		it, ok := s.pop()
 		if !ok {
 			return
@@ -376,7 +458,7 @@ func (s *groupStage[S, R, D]) process(it groupItem[R]) {
 		return
 	}
 	if !it.keep {
-		if !it.unowned {
+		if it.owned {
 			s.discard(it.r)
 		}
 		return
@@ -391,7 +473,7 @@ func (s *groupStage[S, R, D]) conclude(ctx context.Context) {
 	if s.stopped {
 		return
 	}
-	err = cmp.Or(s.headErr, err, ctx.Err())
+	err = cmp.Or(s.headErr, s.failureErr, err, ctx.Err())
 	if err != nil {
 		var zero R
 		s.yield(zero, err)
@@ -401,6 +483,11 @@ func (s *groupStage[S, R, D]) conclude(ctx context.Context) {
 func (s *groupStage[S, R, D]) join() error {
 	if !s.joined {
 		s.joined = true
+		select {
+		case <-s.pdone:
+			<-s.sdone
+		default:
+		}
 		s.cancel()
 		s.stopWorkers()
 		s.err = s.g.Wait()
@@ -415,7 +502,7 @@ func (s *groupStage[S, R, D]) join() error {
 func (s *groupStage[S, R, D]) abandon() {
 	lost := make([]groupItem[R], 0, len(s.buf))
 	for _, it := range s.buf {
-		if it.err == nil && !it.unowned {
+		if it.err == nil && it.owned {
 			lost = append(lost, it)
 		}
 	}

@@ -41,10 +41,12 @@ func logosStageDir(p *load.Package, stage string) string {
 }
 
 func logosSeparateStages(pkgs []*load.Package) {
-	if logosStage == "" || !*listExport {
+	if logosStage == "" {
 		return
 	}
-	logosVariantDirs = make(map[*load.Package]string)
+	if logosVariantDirs == nil {
+		logosVariantDirs = make(map[*load.Package]string)
+	}
 	for _, p := range load.PackageList(pkgs) {
 		if !p.Internal.LogosEject || p.Desc() == p.ImportPath {
 			continue
@@ -101,6 +103,24 @@ func logosExportError(p *load.Package, err error) {
 	p.Export, p.BuildID = "", ""
 }
 
+func logosPropagateIncomplete(pkgs []*load.Package) {
+	for _, p := range load.PackageList(pkgs) {
+		if p.Error != nil {
+			p.Incomplete = true
+			continue
+		}
+		if p.Incomplete {
+			continue
+		}
+		for _, dep := range p.Internal.Imports {
+			if dep.Incomplete || dep.Error != nil {
+				p.Incomplete = true
+				break
+			}
+		}
+	}
+}
+
 func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Package) {
 	if logosStage == "" || !*listExport {
 		return
@@ -133,11 +153,11 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 			}
 			p.CompiledGoFiles = slices.Clone(original)
 			files, err := logosFiles(p, logosStage)
-			logosPrepared[p] = files
 			if err != nil {
 				logosExportError(p, err)
 				continue
 			}
+			logosPrepared[p] = files
 			if err := logosLoweredImports(p, original); err != nil {
 				logosExportError(p, err)
 				continue

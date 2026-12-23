@@ -557,6 +557,7 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | Command | Purpose |
 | --- | --- |
 | `logos build [-O=0..3\|s] [--pedantic] [--json-diagnostics] [-wasm-loader=bool] [--emit-go=DIR]` | Compile packages with optimization, lint, WASM loader, or eject flags. |
+| `logos bind [-target android\|ios\|c\|cpp\|rust\|python\|nodejs] [-format aar\|jni-source\|xcframework\|swift-package\|shared\|static\|addon\|source] -o out package` | Generate Kotlin or Swift mobile bindings and native C, C++20, Rust, Python, or Node.js bindings and libraries for a package. |
 | `logos conc run\|test [-stall d] [-hold d] [-shake [seed]] [--json-diagnostics] [--fix \| --ai-patch]` | Monitor a running program or tests for concurrency faults. |
 | `logos context <pkg>#<symbol>` | Print one declaration and one level of signatures without bodies. |
 | `logos eject [-o DIR]` | Write a standalone standard Go copy of the main module to `DIR`. |
@@ -564,6 +565,8 @@ Copy [the project instructions template](plugins/logos/templates/AGENTS.md) into
 | `logos lsp` | Run the Language Server Protocol proxy over stdio through `gopls`. |
 | `logos next [--fix \| --ai-patch]` | Preview Go-to-LoGOs rewrites or emit migration tasks. |
 | `logos bug` | Opens a report URL containing environment details. To share only selected diagnostics, use the [issue chooser](https://github.com/gosuda/LoGOs/issues/new/choose) instead. |
+
+Each generated iOS binding embeds one Go runtime archive. Do not link two separately generated iOS bindings into one app because their runtime symbols conflict; place APIs that must coexist behind one facade package and bind that facade until combined multi-package builds are supported.
 
 Run `logos help <command>` for full flag details on any command.
 

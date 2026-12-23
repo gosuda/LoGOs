@@ -257,8 +257,8 @@ func ownedDestinationPath(plan *ejectPlan, owner *load.Package, out, abs string,
 		return "", "", false, fmt.Errorf("owner has no module")
 	}
 	dstRoot, modRoot, usesRT := ownedOutputRoots(plan, owner, out, abs, ejected)
-	rel, err := filepath.Rel(modRoot, owner.Dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := modulePackageRel(modRoot, owner)
+	if !ok {
 		return "", "", false, fmt.Errorf("owner is outside its module")
 	}
 	return dstRoot, filepath.Join(dstRoot, rel), usesRT, nil
@@ -277,7 +277,16 @@ func ownedOutputRoots(plan *ejectPlan, owner *load.Package, out, abs string, eje
 	}
 	dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 	ejected[m.path] = dst
-	usesRT = copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out))
+	root, err := filepath.EvalSymlinks(m.dir)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	usesRT = copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, out))
+	for _, p := range m.pkgs {
+		if copyPackageLinkFiles(p, m.dir, dst, abs, plan.privateRoot) {
+			usesRT = true
+		}
+	}
 	plan.deps = append(plan.deps, m)
 	slices.SortFunc(plan.deps, func(a, b *ejectModule) int { return strings.Compare(a.path, b.path) })
 	return dst, m.dir, usesRT

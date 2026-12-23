@@ -103,6 +103,27 @@ func TestLogosSetArchLevelWritesEnv(t *testing.T) {
 	}
 }
 
+func TestLogosApplyOptEjectVariantKeepsHelperLevel(t *testing.T) {
+	withArchEnvState(t, "amd64", "v1", "v8.0")
+	t.Setenv("LOGOSEJECT_IN_VARIANT", "1")
+	cfg.GOAMD64 = "v3"
+	oldToolTags := cfg.BuildContext.ToolTags
+	oldLogosSettingsErr := logosSettingsErr
+	logosSettingsErr = nil
+	t.Cleanup(func() {
+		cfg.BuildContext.ToolTags = oldToolTags
+		logosSettingsErr = oldLogosSettingsErr
+	})
+	cfg.BuildContext.ToolTags = []string{"logos", "amd64.v3", "amd64.v2"}
+	logosApplyOpt()
+	if cfg.GOAMD64 != "v3" {
+		t.Fatalf("cfg.GOAMD64 = %q, want v3", cfg.GOAMD64)
+	}
+	if !slices.Contains(cfg.BuildContext.ToolTags, "amd64.v3") {
+		t.Fatalf("cfg.BuildContext.ToolTags = %v, want amd64.v3", cfg.BuildContext.ToolTags)
+	}
+}
+
 func countEntry(env []string, want string) int {
 	n := 0
 	for _, e := range env {

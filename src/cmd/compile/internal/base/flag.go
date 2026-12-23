@@ -101,6 +101,8 @@ type CmdFlags struct {
 	Dynlink            *bool        "help:\"support references to Go symbols defined in other shared libraries\"" // &Ctxt.Flag_dynlink, set below
 	EmbedCfg           func(string) "help:\"read go:embed configuration from `file`\""
 	Env                func(string) "help:\"add `definition` of the form key=value to environment\""
+	ExportPipe         string       "help:\"write a byte to named `pipe` once the export data has been written\""
+	EarlySymIdx        bool         "help:\"preassign symbol indices before backend compilation\""
 	GenDwarfInl        int          "help:\"generate DWARF inline info records\"" // 0=disabled, 1=funcs, 2=funcs+formals/locals
 	GoVersion          string       "help:\"required version of the runtime\""
 	ImportCfg          func(string) "help:\"read import configuration from `file`\""
@@ -189,6 +191,7 @@ func ParseFlags() {
 	Debug.AlignHot = 1
 	Debug.InlFuncsWithClosures = 1
 	Debug.InlStaticInit = 1
+	Debug.GenericsDedup = 1
 	Debug.FreeAppend = 1
 	Debug.PGOInline = 1
 	Debug.PGODevirtualize = 2
@@ -366,6 +369,9 @@ func ParseFlags() {
 
 	if Flag.LowerC < 1 {
 		log.Fatalf("-c must be at least 1, got %d", Flag.LowerC)
+	}
+	if Flag.ExportPipe != "" && Flag.LinkObj == "" {
+		log.Fatal("-exportpipe requires -linkobj")
 	}
 	if !concurrentBackendAllowed() {
 		Flag.LowerC = 1

@@ -52,6 +52,11 @@ func emitConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.
 		fn.ParamMutated = orHexMask(fn.ParamMutated, paramMask[d.obj])
 	}
 	emitReadonlyFacts(pkg, f, decls, recvMut, paramMask)
+	for _, d := range decls {
+		if name, ok := receiverPreservedName(pkg, info, d.decl); ok {
+			findOrCreateFnFact(f, name).ReceiverPreserved = true
+		}
+	}
 }
 
 func analyzeConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.File) ([]constFuncDecl, map[*types2.Func]bool, map[*types2.Func][]byte) {
@@ -108,6 +113,7 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 				fn := findOrCreateFnFact(f, name)
 				fn.Readonly = true
 				fn.FieldAccessor = true
+				fn.ParamMutated = "0"
 			}
 		}
 	}

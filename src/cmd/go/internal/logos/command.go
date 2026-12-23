@@ -10,6 +10,7 @@ import (
 	"cmd/go/internal/base"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/help"
+	"cmd/go/internal/logos/bindcmd"
 	"cmd/go/internal/logos/conccmd"
 	"cmd/go/internal/logos/contextcmd"
 	"cmd/go/internal/logos/eject"
@@ -27,6 +28,7 @@ func ConfigureCommand(cmd *base.Command) {
 	for _, sub := range cmd.Commands {
 		rebrandUsageLine(sub)
 	}
+	bindcmd.Register(cmd)
 	contextcmd.Register(cmd)
 	conccmd.Register(cmd)
 	eject.Register(cmd)
@@ -42,6 +44,7 @@ func ConfigureCommand(cmd *base.Command) {
 	addPedanticFlag(cmd.Lookup("lint"))
 	addJSONDiagnosticsFlag(cmd.Lookup("build"))
 	addJSONDiagnosticsFlag(cmd.Lookup("lint"))
+	addJSONDiagnosticsFlag(cmd.Lookup("test"))
 	addBuildHelp(cmd.Lookup("build"))
 	restateDefaultGOPATH()
 }

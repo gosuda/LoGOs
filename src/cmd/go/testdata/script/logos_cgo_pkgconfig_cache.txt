@@ -1,0 +1,256 @@
+[!cgo] skip 'requires cgo'
+[!compiler:gc] skip 'checks gc compiler invocations'
+[GOOS:windows] skip 'resolver uses /bin/sh'
+[!exec:sh] skip 'resolver uses /bin/sh'
+
+chmod 0755 resolver
+env PKG_CONFIG=$PWD/resolver
+env DATA=$PWD
+
+# Neither ordinary packages nor cgo without a pkg-config directive need a probe.
+go build ./plain ./native
+! exists calls
+
+cp one cflags
+cp libs1 libs
+go build -o app .
+exec ./app
+stdout '^1$'
+cmp calls pair
+rm calls
+
+# Change only resolver data. Force a separate package miss for comparison
+# without rebuilding the standard library or populating the default key.
+cp two cflags
+go build -o app .
+exec ./app
+stdout '^2$'
+cp stdout warm
+cmp calls pair
+rm calls
+go build -gcflags=example.org/cache/answer=-N -o fresh .
+exec ./fresh
+cmp stdout warm
+cmp calls pair
+rm calls
+
+# Quoting changes, but the effective arguments do not.
+cp quoted cflags
+go build -x ./answer
+! stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Reordering just the compiler arguments must invalidate the package.
+cp reversed cflags
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Change only the linker arguments, then only their order.
+cp libs2 libs
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+cp libs3 libs
+go build -x ./answer
+stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# A cache trace for a pkg-config package stays readable, and a resolver
+# cflags change shows up as a change in the flags group.
+cp one cflags
+cp libs1 libs
+logos build -explain-cache=$WORK/pc-a ./answer
+cmp calls pair
+rm calls
+cp two cflags
+logos build -explain-cache=$WORK/pc-b ./answer
+cmp calls pair
+rm calls
+logos explain-cache $WORK/pc-a $WORK/pc-b
+stdout '^build example\.org/cache/answer: action changed; first changed group flags;'
+
+# Cover mode regenerates instrumented cgo sources from the same resolved flags.
+cp one cflags
+go build -cover -o covered .
+exec ./covered
+stdout '^1$'
+cmp calls pair
+rm calls
+cp two cflags
+go build -cover -o covered .
+exec ./covered
+stdout '^2$'
+cmp calls pair
+rm calls
+go build -x -cover -o covered .
+! stderr 'compile.*-p example\.org/cache/answer '
+cmp calls pair
+rm calls
+
+# Vet needs only the generated sources and still follows the resolver.
+cp one cflags
+go vet ./vetted
+cmp calls pair
+rm calls
+go vet -x ./vetted
+! stderr 'cgo.* -importpath example\.org/cache/vetted '
+cmp calls pair
+rm calls
+cp text cflags
+! go vet -x ./vetted
+stderr 'cgo.* -importpath example\.org/cache/vetted '
+stderr 'format %d has arg Value of wrong type'
+cmp calls pair
+rm calls
+
+# A cached archive must not mask resolution or validation errors.
+rm libs
+! go build ./answer
+stderr 'answer metadata unavailable'
+cmp calls pair
+go list -json ./answer
+stdout '"Stale": true'
+go list -e -json ./answer
+stdout '"Stale": true'
+stdout '"Incomplete": true'
+stdout 'answer metadata unavailable'
+go list -e -json .
+stdout '"Incomplete": true'
+stdout 'answer metadata unavailable'
+go list -e -json=Incomplete,Stale .
+stdout '"Incomplete": true'
+! stdout 'DepsErrors'
+! go list -export -json ./answer
+stderr 'answer metadata unavailable'
+cp invalid libs
+! go build ./answer
+stderr 'invalid flag in pkg-config --libs: -fplugin=bad'
+
+# A cached c-archive package restores its header, and a resolver change
+# regenerates both the header and the archive.
+[short] stop
+[!buildmode:c-archive] stop
+cp libs1 libs
+rm calls
+cp one cflags
+go build -buildmode=c-archive -o lib.a ./carchive
+exec sh consumer/compile.sh
+exec ./cmain
+stdout '^1$'
+cmp calls pair
+rm calls
+rm lib.a lib.h
+go build -x -buildmode=c-archive -o lib.a ./carchive
+! stderr 'cgo.* -importpath example\.org/cache/carchive '
+exists lib.h
+cmp calls pair
+rm calls
+cp two cflags
+go build -x -buildmode=c-archive -o lib.a ./carchive
+stderr 'cgo.* -importpath example\.org/cache/carchive .*-exportheader'
+exec sh consumer/compile.sh
+exec ./cmain
+stdout '^2$'
+cmp calls pair
+
+-- go.mod --
+module example.org/cache
+
+go 1.24
+-- plain/plain.go --
+package plain
+-- native/native.go --
+package native
+import "C"
+-- main.go --
+package main
+
+import (
+	"example.org/cache/answer"
+	"fmt"
+)
+
+func main() { fmt.Println(answer.Value) }
+-- answer/answer.go --
+package answer
+
+// #cgo pkg-config: answer
+import "C"
+
+const Value = C.ANSWER
+-- vetted/vetted.go --
+package vetted
+
+// #cgo pkg-config: answer
+import "C"
+
+import "fmt"
+
+const Value = C.ANSWER
+
+func Report() string { return fmt.Sprintf("%d", Value) }
+-- carchive/carchive.go --
+package main
+
+// #cgo pkg-config: answer
+import "C"
+
+//export Answer
+func Answer() C.int { return C.ANSWER }
+
+func main() {}
+-- consumer/consumer.c --
+#include <stdio.h>
+#include "lib.h"
+
+int main(void) {
+	printf("%d\n", Answer());
+	return 0;
+}
+-- consumer/compile.sh --
+#!/bin/sh
+set -e
+CC=$(go env CC)
+GOGCCFLAGS=$(go env GOGCCFLAGS)
+$CC $GOGCCFLAGS -I. -o cmain consumer/consumer.c lib.a -pthread
+-- resolver --
+#!/bin/sh
+set -eu
+cd "$DATA"
+printf '%s\n' "$*" >> calls
+case "$1" in
+--cflags) cat cflags ;;
+--libs)
+	if [ ! -f libs ]; then
+		echo 'answer metadata unavailable' >&2
+		exit 1
+	fi
+	cat libs ;;
+*) exit 1 ;;
+esac
+-- pair --
+--cflags -- answer
+--libs -- answer
+-- one --
+-DANSWER=1 -DEXTRA=3
+-- two --
+-DANSWER=2 -DEXTRA=3
+-- quoted --
+'-DANSWER=2'  -DEXTRA=3
+-- reversed --
+-DEXTRA=3 -DANSWER=2
+-- text --
+'-DANSWER="one"'
+-- libs1 --
+-L/first
+-- libs2 --
+-L/first -L/second
+-- libs3 --
+-L/second -L/first
+-- invalid --
+-fplugin=bad

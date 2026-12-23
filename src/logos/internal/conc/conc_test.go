@@ -411,6 +411,83 @@ func TestGroupChildThatOutlivesCancellationIsReportedOncePerSpawnStatement(t *te
 		}
 		close(release)
 		g.join()
+		if got := findingsAt(t, line); len(got) != 1 {
+			t.Errorf("after callback and completion, want one finding, got %+v", got)
+		}
+	})
+}
+
+func TestGroupCompletionBeforeDelayedWatchdog(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGroup(2)
+		release := make(chan struct{})
+		var site int
+		for range 2 {
+			site = nextLine()
+			g.spawn(func() { <-release })
+		}
+		synctest.Wait()
+		g.cancelled()
+		deliver := g.record.HoldWatchdog()
+
+		// The other group's children start well after its cancellation.
+		other := newGroup(2)
+		other.cancelled()
+		time.Sleep(2 * stall)
+		early := nextLine()
+		other.spawn(func() { time.Sleep(stall - time.Millisecond) })
+		late := nextLine()
+		other.spawn(func() { time.Sleep(stall + time.Millisecond) })
+		synctest.Wait()
+		deliverOther := other.record.HoldWatchdog()
+		other.join()
+		deliverOther()
+
+		close(release)
+		g.children.Wait()
+		var calls sync.WaitGroup
+		calls.Go(g.join)
+		calls.Go(deliver)
+		calls.Wait()
+		synctest.Wait()
+
+		if got := findingsAt(t, early); len(got) != 0 {
+			t.Errorf("child returned before its own deadline: %+v", got)
+		}
+		for _, line := range []int{site, late} {
+			got := findingsAt(t, line)
+			if len(got) != 1 || got[0].Rule != "conc::group_child_stalled" || len(got[0].Positions) != 1 || got[0].Positions[0].Role != "the group started this child here" {
+				t.Errorf("want one stall with only the spawn at line %d, got %+v", line, got)
+			}
+		}
+	})
+}
+
+func TestGroupDelayedWatchdogBeforeCompletionReportsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newGroup(2)
+		release := make(chan struct{})
+		var site int
+		for range 2 {
+			site = nextLine()
+			g.spawn(func() { <-release })
+		}
+		synctest.Wait()
+		g.cancelled()
+		deliver := g.record.HoldWatchdog()
+		time.Sleep(stall)
+		deliver()
+
+		got := findingsAt(t, site)
+		if len(got) != 1 || got[0].Rule != "conc::group_child_stalled" {
+			t.Fatalf("after the held callback, want one stall for the spawn at line %d, got %+v", site, got)
+		}
+
+		close(release)
+		g.join()
+		if got := findingsAt(t, site); len(got) != 1 {
+			t.Errorf("after the overdue children completed, want one finding, got %+v", got)
+		}
 	})
 }
 

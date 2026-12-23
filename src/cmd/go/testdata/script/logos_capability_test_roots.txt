@@ -1,0 +1,340 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+cd m
+! logos test ./a ./x ./y ./b
+stderr -count=1 'example\.com/m/a: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+stderr -count=1 'example\.com/m/x(_test)?: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+stderr '1\. example\.com/m/a'
+stderr '1\. example\.com/m/x'
+stderr '2\.\s+-> example\.com/dep'
+! stderr 'example\.com/m/b: ERROR'
+stdout '^FAIL\s+example\.com/m/a \[setup failed\]$'
+stdout '^FAIL\s+example\.com/m/x \[setup failed\]$'
+stdout '^ok\s+example\.com/m/b\s'
+! stdout '^FAIL\s+example\.com/m/b \[setup failed\]$'
+stdout '^ok\s+example\.com/m/y\s'
+! stdout '^FAIL\s+example\.com/m/y \[setup failed\]$'
+! stderr 'example\.com/m/y: ERROR'
+! logos test -coverpkg=example.com/m/x ./x ./y
+stderr -count=1 'example\.com/m/x(_test)?: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+stdout '^FAIL\s+example\.com/m/x \[setup failed\]$'
+stdout '^ok\s+example\.com/m/y\s'
+cd ..
+
+cd allow
+logos test ./a
+stdout '^ok\s+example\.com/allow/a\s'
+cd ..
+
+cd m
+! logos test ./named/a.go ./named/a_test.go
+stderr 'ERROR \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/rdep'' reaches ''reflect\.TypeOf'''
+! stdout '^ok\s'
+! logos test ./namedint/a.go ./namedint/a_test.go
+stderr 'ERROR \[capabilities::unauthorized_reflect\]: Transitive dependency ''example\.com/rdep'' reaches ''reflect\.TypeOf'''
+! stdout '^ok\s'
+cd ..
+
+cd warnmod
+logos test ./a ./b ./c
+stdout '^ok\s+example\.com/warnmod/a\s'
+stdout '^ok\s+example\.com/warnmod/b\s'
+stdout '^ok\s+example\.com/warnmod/c\s'
+stderr -count=1 'logos: warning: ERROR \[capabilities::unauthorized_unsafe\]: Transitive dependency ''example\.com/dep'' imports ''unsafe'''
+cd ..
+
+cd m
+! logos lint --json-diagnostics ./x
+stderr -count=1 '^\{.*unauthorized_unsafe.*\}$'
+! stderr '^logos lint: .*unauthorized_unsafe'
+! logos list -test --json-diagnostics ./x
+stderr -count=1 '^\{.*unauthorized_unsafe.*\}$'
+! stderr '^go: .*unauthorized_unsafe'
+logos list -e -test -f '{{.ImportPath}} {{.Incomplete}}' ./a ./x ./b
+stdout '^example\.com/m/a\.test true$'
+stdout '^example\.com/m/x\.test true$'
+stdout '^example\.com/m/b\.test false$'
+cd ..
+
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+
+-- dep/dep.go --
+package dep
+
+import "unsafe"
+
+//go:noinline
+func Answer() int { return int(unsafe.Sizeof(uintptr(0))) }
+
+-- rdep/go.mod --
+module example.com/rdep
+
+go 1.27
+
+-- rdep/dep.go --
+package dep
+
+import "encoding/json"
+
+//go:noinline
+func Count() int {
+	var m map[string]int
+	if err := json.Unmarshal([]byte(`{"x":1}`), &m); err != nil {
+		return -1
+	}
+	return len(m)
+}
+
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require (
+	example.com/dep v0.0.0
+	example.com/rdep v0.0.0
+)
+
+replace example.com/dep => ../dep
+
+replace example.com/rdep => ../rdep
+
+-- m/logos.toml --
+[capabilities]
+transitive_unsafe = "deny"
+transitive_reflect = "deny"
+
+-- m/a/a.go --
+package a
+
+func A() int { return 1 }
+
+-- m/a/a_test.go --
+package a
+
+import (
+	"testing"
+
+	"example.com/dep"
+)
+
+func TestA(t *testing.T) {
+	if dep.Answer() == 0 {
+		t.Fatal("zero")
+	}
+}
+
+-- m/x/x.go --
+package x
+
+func X() int { return 2 }
+
+-- m/x/x_test.go --
+package x_test
+
+import (
+	"testing"
+
+	"example.com/dep"
+)
+
+func TestX(t *testing.T) {
+	if dep.Answer() == 0 {
+		t.Fatal("zero")
+	}
+}
+
+-- m/b/b.go --
+package b
+
+func B() int { return 42 }
+
+-- m/b/b_test.go --
+package b
+
+import "testing"
+
+func TestB(t *testing.T) {
+	if B() != 42 {
+		t.Fatal(B())
+	}
+}
+
+-- m/named/a.go --
+package a
+
+func A() int { return 1 }
+
+-- m/named/a_test.go --
+package a_test
+
+import (
+	"testing"
+
+	"example.com/rdep"
+)
+
+func TestReflect(t *testing.T) {
+	if dep.Count() != 1 {
+		t.Fatal(dep.Count())
+	}
+}
+
+-- m/namedint/a.go --
+package a
+
+func A() int { return 1 }
+
+-- m/namedint/a_test.go --
+package a
+
+import (
+	"testing"
+
+	"example.com/rdep"
+)
+
+func TestReflect(t *testing.T) {
+	if dep.Count() != 1 {
+		t.Fatal(dep.Count())
+	}
+}
+
+-- allow/go.mod --
+module example.com/allow
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep => ../dep
+
+-- allow/logos.toml --
+[capabilities]
+transitive_unsafe = "allow"
+
+-- allow/a/a.go --
+package a
+
+func A() int { return 1 }
+
+-- allow/a/a_test.go --
+package a
+
+import (
+	"testing"
+
+	"example.com/dep"
+)
+
+func TestA(t *testing.T) {
+	if dep.Answer() == 0 {
+		t.Fatal("zero")
+	}
+}
+
+-- m/y/y.go --
+package y
+
+import "example.com/m/x"
+
+func Y() int { return x.X() }
+
+-- m/y/y_test.go --
+package y
+
+import "testing"
+
+func TestY(t *testing.T) {
+	if Y() != 2 {
+		t.Fatal(Y())
+	}
+}
+
+-- warnmod/go.mod --
+module example.com/warnmod
+
+go 1.27
+
+require example.com/dep v0.0.0
+
+replace example.com/dep => ../dep
+
+-- warnmod/logos.toml --
+[capabilities]
+transitive_unsafe = "warn"
+
+-- warnmod/helper/helper.go --
+package helper
+
+import "example.com/dep"
+
+func Helper() int { return dep.Answer() }
+
+-- warnmod/a/a.go --
+package a
+
+func A() int { return 1 }
+
+-- warnmod/a/a_test.go --
+package a
+
+import (
+	"testing"
+
+	"example.com/warnmod/helper"
+)
+
+func TestA(t *testing.T) {
+	if helper.Helper() == 0 {
+		t.Fatal("zero")
+	}
+}
+
+-- warnmod/b/b.go --
+package b
+
+func B() int { return 42 }
+
+-- warnmod/b/b_test.go --
+package b_test
+
+import (
+	"testing"
+
+	"example.com/warnmod/b"
+	"example.com/warnmod/helper"
+)
+
+func TestB(t *testing.T) {
+	if helper.Helper() == 0 {
+		t.Fatal("zero")
+	}
+	if b.B() != 42 {
+		t.Fatal(b.B())
+	}
+}
+
+-- warnmod/c/c.go --
+package c
+
+func C() int { return 3 }
+
+-- warnmod/c/c_test.go --
+package c_test
+
+import (
+	"testing"
+
+	"example.com/warnmod/c"
+)
+
+func TestC(t *testing.T) {
+	if c.C() != 3 {
+		t.Fatal(c.C())
+	}
+}

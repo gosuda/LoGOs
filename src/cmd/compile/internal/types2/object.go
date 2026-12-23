@@ -424,7 +424,7 @@ func NewFunc(pos syntax.Pos, pkg *Package, name string, sig *Signature) *Func {
 		// as this would violate object.{Type,color} invariants.
 		// TODO(adonovan): propose to disallow NewFunc with nil *Signature.
 	}
-	return &Func{object{nil, pos, pkg, name, typ, 0, nopos}, nil, false, false, false, false, false, nil}
+	return &Func{object: object{nil, pos, pkg, name, typ, 0, nopos}}
 }
 
 // Signature returns the signature (type) of the function or method.

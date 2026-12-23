@@ -1,0 +1,347 @@
+env GOPROXY=off
+env GOTOOLCHAIN=local
+mkdir $WORK/tools
+go build -o $WORK/tools/gofmt$GOEXE probe.go
+env REALFMT=$GOROOT/bin/gofmt$GOEXE
+cd m
+
+# Fail in the formatter after it has read a lowered file, not during planning.
+env GOBIN=$WORK/tools
+env INJECT=fail
+! logos eject -o out
+stderr '^logos eject: gofmt: exit status 1: out[/\\]main\.go: injected formatting failure$'
+! exists out
+exec $WORK/tools/gofmt$GOEXE manifest .
+cmp stdout ../source
+env GOBIN=
+logos eject -o out
+exec $WORK/tools/gofmt$GOEXE manifest out
+cmp stdout ../manifest
+mv out $WORK/first
+exec $WORK/tools/gofmt$GOEXE manifest .
+cmp stdout ../source
+
+# Missing ancestors belong to the export, not the source inventory.
+env GOBIN=$WORK/tools
+! logos eject -o new/sub/out
+stderr '^logos eject: gofmt: exit status 1: new[/\\]sub[/\\]out[/\\]main\.go: injected formatting failure$'
+! exists new
+exec $WORK/tools/gofmt$GOEXE manifest .
+cmp stdout ../source
+env GOBIN=
+logos eject -o new/sub/out
+exec $WORK/tools/gofmt$GOEXE manifest new/sub/out
+cmp stdout ../manifest
+grep '=> (\./)?\.\./\.\./\.\./\.\./dep$' new/sub/out/go.mod
+mv new $WORK/nested
+
+# The link and target have different depths; replacements use the link.
+[symlink] mkdir $WORK/deep/target
+[symlink] symlink ../linked -> $WORK/deep/target
+[symlink] env GOBIN=$WORK/tools
+[symlink] ! logos eject -o ../linked
+[symlink] stderr '^logos eject: gofmt: exit status 1: \.\.[/\\]linked[/\\]main\.go: injected formatting failure$'
+[symlink] exec $WORK/tools/gofmt$GOEXE link ../linked $WORK/deep/target
+[symlink] exec $WORK/tools/gofmt$GOEXE manifest $WORK/deep/target
+[symlink] ! stdout .
+[symlink] env GOBIN=
+[symlink] logos eject -o ../linked
+[symlink] exec $WORK/tools/gofmt$GOEXE link ../linked $WORK/deep/target
+[symlink] exec $WORK/tools/gofmt$GOEXE manifest $WORK/deep/target
+[symlink] cmp stdout ../manifest
+[symlink] grep '=> (\./)?\.\./dep$' ../linked/go.mod
+
+# When a symlink is followed by .., the cleaned spelling is not the
+# publication directory. Replacements rebase from the physical output.
+[symlink] mkdir $WORK/export/deep
+[symlink] symlink $WORK/link -> $WORK/export/deep
+[symlink] logos eject -o $WORK/link/../out
+[symlink] grep '=> (\./)?\.\./\.\./gopath/src/dep$' $WORK/export/out/go.mod
+[symlink] cp go.mod $WORK/out2
+[symlink] logos eject -o $WORK/link/../out2
+[symlink] grep '=> (\./)?\.\./\.\./gopath/src/dep$' $WORK/export/out2/go.mod
+[symlink] cd $WORK/export/out
+[symlink] exec env -u GOROOT $UPROOT1272/bin/go build ./...
+[symlink] cd $WORK/gopath/src/m
+
+mkdir out
+env GOBIN=$WORK/tools
+! logos eject -o out
+stderr '^logos eject: gofmt: exit status 1: out[/\\]main\.go: injected formatting failure$'
+exec $WORK/tools/gofmt$GOEXE manifest out
+! stdout .
+exec $WORK/tools/gofmt$GOEXE manifest .
+cmp stdout ../source-empty
+env GOBIN=
+logos eject -o out
+exec $WORK/tools/gofmt$GOEXE manifest out
+cmp stdout ../manifest
+cmp out/main.go $WORK/first/main.go
+cmp out/main.go.edits $WORK/first/main.go.edits
+cmp $WORK/first/data data
+cmp out/go.mod $WORK/first/go.mod
+cmp out/data data
+grep '=> (\./)?\.\./\.\./dep$' out/go.mod
+# A second writer claims the destination during the final formatting pass.
+env GOBIN=$WORK/tools
+env INJECT=claim
+env DEST=$WORK/new-parent
+! logos eject -o $WORK/new-parent/sub/out
+stderr 'destination parent changed'
+cmp $WORK/new-parent/keep ../keep
+exec $WORK/tools/gofmt$GOEXE manifest $WORK/new-parent
+cmp stdout ../claimed
+mkdir $WORK/race
+env DEST=$WORK/race/missing
+! logos eject -o $WORK/race/missing
+stderr 'missing: directory is not empty'
+cmp $WORK/race/missing/keep ../keep
+exec $WORK/tools/gofmt$GOEXE manifest $WORK/race/missing
+cmp stdout ../claimed
+mkdir $WORK/race/empty
+env DEST=$WORK/race/empty
+! logos eject -o $WORK/race/empty
+stderr 'empty: directory is not empty'
+cmp $WORK/race/empty/keep ../keep
+cmp $WORK/race/missing/keep ../keep
+exec $WORK/tools/gofmt$GOEXE manifest $WORK/race/empty
+cmp stdout ../claimed
+exec $WORK/tools/gofmt$GOEXE manifest $WORK/race
+cmp stdout ../race-manifest
+[symlink] mkdir $WORK/original $WORK/other
+[symlink] symlink $WORK/alias -> $WORK/original
+[symlink] env INJECT=retarget
+[symlink] env DEST=$WORK/alias
+[symlink] ! logos eject -o $WORK/alias/out
+[symlink] stderr 'destination parent changed'
+[symlink] exec $WORK/tools/gofmt$GOEXE link $WORK/alias $WORK/other
+[symlink] exec $WORK/tools/gofmt$GOEXE manifest $WORK/original
+[symlink] ! stdout .
+[symlink] exec $WORK/tools/gofmt$GOEXE manifest $WORK/other
+[symlink] ! stdout .
+env GOBIN=
+# A dependency's own replace is ignored when building the main module.
+# Build both modules after moving the export away from the source.
+cd ../app
+logos eject -o new/sub/out
+grep '=> (\./)?\.\./\.\./\.\./nested$' new/sub/out/_logos_deps/example.com/lib@v0.0.0/go.mod
+cmp new/sub/out/nested/go.mod nested/go.mod
+mv new/sub/out $WORK/relocated
+cd $WORK/relocated
+exec $REALFMT -l .
+! stdout .
+env FORKROOT=$GOROOT
+env GOROOT=$UPROOT1272
+exec $GOROOT/bin/go$GOEXE build ./...
+cd _logos_deps/example.com/lib@v0.0.0
+exec $GOROOT/bin/go$GOEXE list -f '{{.Dir}}' example.com/leaf
+cmpenv stdout $WORK/gopath/src/leaf-dir
+exec $GOROOT/bin/go$GOEXE build ./...
+env GOROOT=$FORKROOT
+cd $WORK/gopath/src/m
+cd out
+exec $REALFMT -l .
+! stdout .
+env GOROOT=$UPROOT1272
+exec $GOROOT/bin/go$GOEXE version
+stdout '^go version go1\.27\.2 '
+exec $GOROOT/bin/go$GOEXE build ./...
+env GOROOT=$FORKROOT
+cd $WORK/gopath/src/wild
+! exists out
+logos eject -o out
+exists out/embed.go
+exists out/value.go
+cmp out/data.txt data.txt
+cmp out/assets/note.txt assets/note.txt
+exec $REALFMT -l out
+! stdout .
+mkdir emptycwd
+cd emptycwd
+! logos eject -o .
+stderr 'destination is the working directory'
+cd ..
+
+-- source --
+data
+go.mod
+main.lgo
+-- source-empty --
+data
+go.mod
+main.lgo
+out
+-- race-manifest --
+empty
+empty/keep
+missing
+missing/keep
+-- claimed --
+keep
+-- keep --
+other writer
+-- manifest --
+data
+go.mod
+main.go
+main.go.edits
+-- m/data --
+input bytes
+-- m/go.mod --
+module example.com/m
+
+go 1.27
+
+require example.com/dep v0.0.0
+replace example.com/dep => ../dep
+-- m/main.lgo --
+package m
+
+import "example.com/dep"
+
+const Value = dep.Value
+-- dep/go.mod --
+module example.com/dep
+
+go 1.27
+-- dep/dep.go --
+package dep
+
+const Value = 42
+-- leaf-dir --
+$WORK${/}relocated${/}nested
+-- app/go.mod --
+module example.com/app
+
+go 1.27
+
+require example.com/lib v0.0.0
+require example.com/leaf v0.0.0 // indirect
+
+replace example.com/lib v0.0.0 => ../lib
+replace example.com/leaf => ./nested
+-- app/app.lgo --
+package app
+
+import "example.com/lib"
+
+const Value = lib.Value
+-- app/nested/go.mod --
+module example.com/leaf
+
+go 1.27
+-- app/nested/leaf.go --
+package leaf
+
+const Value = 123
+-- lib/go.mod --
+module example.com/lib
+
+go 1.27
+
+require example.com/leaf v0.0.0
+
+replace example.com/leaf => ../app/nested
+-- lib/lib.lgo --
+package lib
+
+import "example.com/leaf"
+
+const Value = leaf.Value
+-- probe.go --
+package main
+
+import (
+	"fmt"
+	"io/fs"
+	"log"
+	"os"
+	"os/exec"
+	"path/filepath"
+)
+
+func main() {
+	if os.Args[1] == "link" {
+		target, err := os.Readlink(os.Args[2])
+		if err != nil || filepath.Clean(target) != filepath.Clean(os.Args[3]) {
+			log.Fatalf("link target = %q, %v; want %q", target, err, os.Args[3])
+		}
+		return
+	}
+	if os.Args[1] == "manifest" {
+		if err := fs.WalkDir(os.DirFS(os.Args[2]), ".", func(path string, d fs.DirEntry, err error) error {
+			if err == nil && path != "." {
+				if !d.IsDir() && !d.Type().IsRegular() {
+					return fmt.Errorf("unexpected file type: %s: %v", path, d.Type())
+				}
+				fmt.Println(path)
+			}
+			return err
+		}); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if os.Args[1] == "-w" {
+		for _, path := range os.Args[2:] {
+			if filepath.Base(path) != "main.go" {
+				continue
+			}
+			if b, err := os.ReadFile(path); err != nil || len(b) == 0 {
+				log.Fatalf("missing formatter input %s: %v", path, err)
+			}
+			if os.Getenv("INJECT") == "fail" {
+				fmt.Fprintf(os.Stderr, "%s: injected formatting failure\n", path)
+				os.Exit(1)
+			}
+			dest := os.Getenv("DEST")
+			if os.Getenv("INJECT") == "retarget" {
+				if err := os.Remove(dest); err != nil {
+					log.Fatal(err)
+				}
+				if err := os.Symlink(filepath.Join(filepath.Dir(dest), "other"), dest); err != nil {
+					log.Fatal(err)
+				}
+				continue
+			}
+			if err := os.MkdirAll(dest, 0777); err != nil {
+				log.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dest, "keep"), []byte("other writer\n"), 0666); err != nil {
+				log.Fatal(err)
+			}
+		}
+	}
+	cmd := exec.Command(os.Getenv("REALFMT"), os.Args[1:]...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
+-- wild/go.mod --
+module example.com/wild
+
+go 1.27
+-- wild/embed.lgo --
+package wild
+
+import (
+	"embed"
+	"io/fs"
+)
+
+//go:embed *
+var Files embed.FS
+
+func Has(name string) bool {
+	_, err := fs.Stat(Files, name)
+	return err == nil
+}
+-- wild/value.lgo --
+package wild
+
+const Value = 42
+-- wild/data.txt --
+payload
+-- wild/assets/note.txt --
+note

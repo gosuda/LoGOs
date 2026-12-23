@@ -155,15 +155,19 @@ type ejectModule struct {
 // declaration provenance, including standard packages (never writable)
 // and test variants. Emission still uses main/deps/logos only.
 type ejectPlan struct {
-	main       *ejectModule
-	deps       []*ejectModule
-	depByPath  map[string]*ejectModule
-	logos      []*load.Package
-	known      map[*load.Package]bool
-	testBuilt  map[*load.Package]bool
-	testRoots  []*load.Package
-	provenance map[string][]*load.Package
-	// privateRoot is Dir(staging); module copies skip it when inside a copied module.
+	// originalOut records the destination at entry; nil when it did not exist.
+	originalOut os.FileInfo
+	// requestedOut is the destination spelling the user supplied before physical resolution.
+	requestedOut string
+	main         *ejectModule
+	deps         []*ejectModule
+	depByPath    map[string]*ejectModule
+	logos        []*load.Package
+	known        map[*load.Package]bool
+	testBuilt    map[*load.Package]bool
+	testRoots    []*load.Package
+	provenance   map[string][]*load.Package
+	// privateRoot is the publication tree root; module copies skip it when inside a copied module.
 	privateRoot string
 	// gorootLogos holds the reached GOROOT logos/* packages (for example
 	// logos/slog) that the shared support module must materialize beyond
@@ -194,7 +198,14 @@ type testBuild struct {
 // builds run with ModeBuild only, so link outputs land under the build
 // work directory and nothing is written into the source tree.
 func ejectToDir(ctx context.Context, out string) {
-	checkEjectOut(out)
+	requestedOut := out
+	originalOut := checkEjectOut(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	// Every later step uses the physical destination so staging, skip lists, and writes cannot diverge from the entry check through a link/../out spelling.
+	out = phys
 	if isEjectVariant() {
 		cfg.BuildContext.BuildTags = nil
 		for tag := range strings.SplitSeq(os.Getenv("LOGOSEJECT_TAGS"), ",") {
@@ -211,19 +222,12 @@ func ejectToDir(ctx context.Context, out string) {
 		stateDir, staging = prepareVariantStateDir(out)
 	} else {
 		checkEjectOut(out)
-		staging = mkdirEjectStaging(out)
-		// base.Fatalf skips defers, so remove the private root at exit too. The private tree holds staging plus all variant scratch.
-		privateRoot := filepath.Dir(staging)
-		cleanup := sync.OnceFunc(func() {
-			if err := os.RemoveAll(privateRoot); err != nil {
-				base.Errorf("logos eject: %v", err)
-			}
-		})
-		base.AtExit(cleanup)
-		defer cleanup()
+		staging = mkdirEjectStaging(out, originalOut)
+		defer watchEjectPrivate(out, filepath.Dir(staging))()
 	}
 	load.ArmLogosEject(staging, true)
 	defer load.DisarmLogosEject()
+	load.ArmLogosEjectScratch(filepath.Dir(staging))
 	// Eject builds test variants for every reachable package (see
 	// collectTestBuilds), including the tests of regular dependencies,
 	// so the module loader must resolve test dependencies of those
@@ -275,8 +279,9 @@ func ejectToDir(ctx context.Context, out string) {
 	if !isEjectVariant() {
 		stageInactiveVariantsIntoStaging(ctx, plan, staging)
 	}
+	plan.originalOut = originalOut
+	plan.requestedOut = requestedOut
 	writeEjectedTree(ctx, plan, staging, out)
-	runEjectGofmt(ctx)
 }
 
 func prepareVariantStateDir(out string) (stateDir, staging string) {
@@ -310,12 +315,16 @@ func runEjectGofmt(ctx context.Context) {
 	files = slices.Compact(files)
 	ejectGofmtFiles = nil
 	gofmtFiles(ctx, "-w", files)
-	for range ejectGofmtPasses {
-		files = unformattedFiles(ctx, files)
-		if len(files) == 0 {
+	for rewrites := 0; ; rewrites++ {
+		dirty := unformattedFiles(ctx, files)
+		if len(dirty) == 0 {
 			return
 		}
-		gofmtFiles(ctx, "-w", files)
+		if rewrites == ejectGofmtPasses {
+			const maxPaths = 10
+			base.Fatalf("logos eject: gofmt left %d files unformatted: %q", len(dirty), dirty[:min(len(dirty), maxPaths)])
+		}
+		gofmtFiles(ctx, "-w", dirty)
 	}
 }
 
@@ -360,7 +369,7 @@ func gofmtRun(ctx context.Context, args []string, stdin []byte) []byte {
 	}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		base.Fatalf("logos eject: gofmt: %v: %s", err, out)
+		base.Fatalf("logos eject: gofmt: %v: %s", err, ejectDiagnostic(string(out)))
 	}
 	return out
 }
@@ -386,59 +395,57 @@ func gofmtBinary() string {
 // empty. It runs before any loading or building, so a rejected eject
 // costs nothing and changes nothing, and again immediately before
 // the tree is written.
-func checkEjectOut(out string) {
+func checkEjectOut(out string) os.FileInfo {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
 	}
-	st, err := os.Stat(out)
+	phys, err := physicalPath(out)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	st, err := os.Lstat(phys)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return
+			return nil
 		}
 		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	if st.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
+		target, err := os.Stat(phys)
+		if err != nil {
+			base.Fatalf("logos eject: %s: %v", out, err)
+		}
+		st = target
 	}
 	if !st.IsDir() {
 		base.Fatalf("logos eject: %s: not a directory", out)
 	}
-	entries, err := os.ReadDir(out)
+	entries, err := os.ReadDir(phys)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
 	if len(entries) > 0 {
 		base.Fatalf("logos eject: %s: directory is not empty", out)
 	}
+	if cwd, err := os.Getwd(); err == nil {
+		if cst, err := os.Stat(cwd); err == nil && os.SameFile(st, cst) {
+			base.Fatalf("logos eject: %s: destination is the working directory; run eject from its parent directory", out)
+		}
+	}
+	if abs, err := filepath.Abs(phys); err == nil {
+		target := abs
+		if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+			target = resolved
+		}
+		if isEjectMountPoint(target) {
+			base.Fatalf("logos eject: %s: destination is a mount point; eject to an absent subdirectory of it instead", out)
+		}
+	}
+	return st
 }
 
-// mkdirEjectStaging creates the private staging tree and returns its staging subdirectory.
-// Variant scratch sits beside staging under the same private root, so removing Dir(staging) removes all of it.
-// When TempDir is out itself, the private tree sits beside out instead.
-// Copies exclude the private root when it sits inside a copied module (see ejectSkipDirs).
-func mkdirEjectStaging(out string) string {
-	parent := os.TempDir()
-	if filepath.Separator == '/' {
-		// Resolve symlinks before Join or Abs can collapse a following "..".
-		tmp := parent
-		if !filepath.IsAbs(tmp) {
-			tmp = base.Cwd() + "/" + tmp
-		}
-		resolved, err := filepath.EvalSymlinks(tmp)
-		if err != nil {
-			base.Fatalf("logos eject: resolve temporary directory: %v", err)
-		}
-		parent = resolved
-	}
-	if outInfo, err := os.Stat(out); err == nil && outInfo.IsDir() {
-		if tmpInfo, err := os.Stat(parent); err == nil && os.SameFile(tmpInfo, outInfo) {
-			absOut, err := filepath.Abs(out)
-			if err != nil {
-				base.Fatalf("logos eject: %s: %v", out, err)
-			}
-			parent = filepath.Dir(absOut)
-			if parent == absOut {
-				base.Fatalf("logos eject: %s: no staging parent outside %s", out, out)
-			}
-		}
-	}
+func mkdirEjectStaging(out string, originalOut os.FileInfo) string {
+	parent := ejectPlacementFor(out, originalOut).parentDir
 	private, err := os.MkdirTemp(parent, ".logoseject")
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
@@ -449,6 +456,36 @@ func mkdirEjectStaging(out string) string {
 		base.Fatalf("logos eject: %v", err)
 	}
 	return staging
+}
+
+func watchEjectPrivate(out, root string) func() {
+	owner, err := os.Lstat(root)
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	cleanup := sync.OnceFunc(func() {
+		fi, err := os.Lstat(root)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return
+			}
+			base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
+			return
+		}
+		if !os.SameFile(fi, owner) {
+			base.Errorf("logos eject: %s: cleanup: staging directory changed", out)
+			return
+		}
+		if err := os.RemoveAll(root); err != nil {
+			base.Errorf("logos eject: %v", err)
+		}
+	})
+	base.AtExit(cleanup)
+	return cleanup
+}
+
+func ejectScratchEnv(staging string) string {
+	return filepath.Dir(staging)
 }
 
 // arrangeEjectPlan groups the packages reachable from the main module
@@ -553,7 +590,7 @@ func (plan *ejectPlan) addPackage(p *load.Package) {
 // for the unfiltered rewrites copyModuleTree applies to them. The plan
 // must be final: call only after test dependencies joined it.
 func downgradeEjectCheckFlags(plan *ejectPlan, out string) {
-	absOut, err := filepath.Abs(out)
+	absOut, err := physicalPath(out)
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
@@ -975,20 +1012,31 @@ func withoutEjectFlags(flags []string) []string {
 // compiler-emitted files, the support module, and rewritten go.mod files.
 // Test roots reach the support closure through plan.testRoots, which
 // ejectSupportRoots seeds from the arranged plan.
-func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string) {
+func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final string) {
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
-	checkEjectOut(out)
-	abs, err := filepath.Abs(out)
-	if err != nil {
-		base.Fatalf("logos eject: %s: %v", out, err)
+	checkEjectOut(final)
+	publication := beginPublication(final, plan.requestedOut, plan.originalOut, filepath.Dir(staging))
+	out, abs := publication.tree, publication.target
+	plan.privateRoot = publication.private
+	// Resolve only the copy roots. Package emission keeps the loader's module paths.
+	copyModule := func(src, dst string) bool {
+		root, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+		}
+		return copyModuleTree(root, dst, plan.ejectSkipDirs(root, abs, final))
 	}
-	plan.privateRoot = filepath.Dir(staging)
 	emitOne := emitPackageGoFiles
 	if isEjectVariant() {
 		emitOne = emitPackageGoFilesVariant
 	}
-	usedRT := copyModuleTree(plan.main.dir, out, plan.ejectSkipDirs(plan.main.dir, abs, out))
+	usedRT := copyModule(plan.main.dir, out)
+	for _, p := range plan.main.pkgs {
+		if copyPackageLinkFiles(p, plan.main.dir, out, abs, plan.privateRoot) {
+			usedRT = true
+		}
+	}
 	for _, p := range plan.main.pkgs {
 		if emitOne(p, plan, staging, out, plan.main.dir) {
 			usedRT = true
@@ -998,8 +1046,13 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	for _, m := range plan.deps {
 		dst := filepath.Join(out, "_logos_deps", m.path+"@"+m.version)
 		ejected[m.path] = dst
-		if copyModuleTree(m.dir, dst, plan.ejectSkipDirs(m.dir, abs, out)) {
+		if copyModule(m.dir, dst) {
 			usedRT = true
+		}
+		for _, p := range m.pkgs {
+			if copyPackageLinkFiles(p, m.dir, dst, abs, plan.privateRoot) {
+				usedRT = true
+			}
 		}
 		for _, p := range m.pkgs {
 			if emitOne(p, plan, staging, dst, m.dir) {
@@ -1013,7 +1066,7 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 	}
 	usesOwned, err := emitOwnedHelpers(ctx, plan, staging, out, ejected)
 	if err != nil {
-		base.Fatalf("logos eject: %v", err)
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 	}
 	if usesOwned && !usedRT {
 		materializeEjectedSupport(plan, staging, out, rtDir)
@@ -1028,6 +1081,8 @@ func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, out string)
 			addSupportRequire(filepath.Join(ejected[m.path], "go.mod"), relEjectTarget(ejected[m.path], rtDir))
 		}
 	}
+	runEjectGofmt(ctx)
+	publication.publish()
 }
 
 func materializeEjectedSupport(plan *ejectPlan, staging, out, rtDir string) {
@@ -1266,16 +1321,16 @@ func writeLoweredFile(dstRoot, rel, stem, name string, raw []byte, taken map[str
 	mainBytes, extraBytes, extraStem := splitJSONv2File(fixed, stem, taken)
 	dst := filepath.Join(dstRoot, rel, stem+".go")
 	if err := os.MkdirAll(filepath.Dir(dst), 0777); err != nil {
-		base.Fatalf("logos eject: %v", err)
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 	}
 	if err := os.WriteFile(dst, mainBytes, 0666); err != nil {
-		base.Fatalf("logos eject: %v", err)
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 	}
 	queueEjectGofmt(dst)
 	if extraBytes != nil {
 		extraDst := filepath.Join(dstRoot, rel, extraStem+".go")
 		if err := os.WriteFile(extraDst, extraBytes, 0666); err != nil {
-			base.Fatalf("logos eject: %v", err)
+			base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 		}
 		queueEjectGofmt(extraDst)
 	}
@@ -1644,12 +1699,116 @@ func emitSkipMissing(p *load.Package, name string, ignoredSet map[string]bool, e
 	return true
 }
 
+func modulePackageRel(modRoot string, p *load.Package) (string, bool) {
+	rel, err := filepath.Rel(modRoot, p.Dir)
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return rel, true
+	}
+	modPhysical, modErr := physicalPath(modRoot)
+	if modErr != nil {
+		return "", false
+	}
+	pkgPhysical, pkgErr := physicalPath(p.Dir)
+	if pkgErr != nil {
+		return "", false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || physicalRel == ".." || strings.HasPrefix(physicalRel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	if p.Module != nil && p.Module.Path != "" {
+		if p.ImportPath == p.Module.Path {
+			return ".", true
+		}
+		if suffix, ok := strings.CutPrefix(p.ImportPath, p.Module.Path+"/"); ok {
+			return filepath.FromSlash(suffix), true
+		}
+	}
+	return physicalRel, true
+}
+
+func copyPackageLinkFiles(p *load.Package, modRoot, dstRoot string, excluded ...string) bool {
+	logical, ok := modulePackageRel(modRoot, p)
+	if !ok {
+		return false
+	}
+	modPhysical, err := physicalPath(modRoot)
+	if err != nil {
+		return false
+	}
+	pkgPhysical, err := physicalPath(p.Dir)
+	if err != nil {
+		return false
+	}
+	physicalRel, err := filepath.Rel(modPhysical, pkgPhysical)
+	if err != nil || logical == physicalRel {
+		return false
+	}
+	skips := make([]string, 0, len(excluded))
+	for _, path := range excluded {
+		skip, err := physicalPath(path)
+		if err != nil {
+			base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+		}
+		skips = append(skips, skip)
+	}
+	c := &packageLinkCopy{skips: skips, keep: localReplaceDirs(modPhysical), reserveCache: map[string]map[string]bool{}}
+	c.walk(pkgPhysical, filepath.Join(dstRoot, logical), logical, true)
+	return c.uses
+}
+
+type packageLinkCopy struct {
+	skips        []string
+	keep         map[string]bool
+	reserveCache map[string]map[string]bool
+	uses         bool
+}
+
+func (c *packageLinkCopy) walk(srcDir, dstDir, rel string, copied bool) {
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+	}
+	for _, e := range entries {
+		name := e.Name()
+		src, dst := filepath.Join(srcDir, name), filepath.Join(dstDir, name)
+		switch {
+		case name == ".git":
+		case e.IsDir():
+			c.subdir(src, dst, filepath.Join(rel, name), copied)
+		case copied && e.Type().IsRegular() && name != "logos.toml" && !logosfile.Is(name):
+			c.file(src, dst)
+		}
+	}
+}
+
+func (c *packageLinkCopy) subdir(src, dst, rel string, copied bool) {
+	if slices.Contains(c.skips, src) {
+		return
+	}
+	if fi, err := os.Stat(filepath.Join(src, "go.mod")); err == nil && !fi.IsDir() {
+		copied = c.keep[rel]
+		if !copied && !holdsKept(c.keep, rel) {
+			return
+		}
+	}
+	c.walk(src, dst, rel, copied)
+}
+
+func (c *packageLinkCopy) file(src, dst string) {
+	uses, err := copyDataFile(src, dst, c.reserveCache)
+	if err != nil {
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
+	}
+	c.uses = c.uses || uses
+}
+
 func emitLoweredGoFiles(p *load.Package, plan *ejectPlan, dest emitDest, onMissing emitMissingFunc) bool {
 	if !ejectOwnsLogos(p) {
 		return false
 	}
-	rel, err := filepath.Rel(dest.modRoot, p.Dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+	rel, ok := modulePackageRel(dest.modRoot, p)
+	if !ok {
 		base.Fatalf("logos eject: package %s outside module", p.ImportPath)
 	}
 	names, ignoredSet := ejectPackageNames(p, plan)
@@ -1692,10 +1851,10 @@ func emitLoweredGoFiles(p *load.Package, plan *ejectPlan, dest emitDest, onMissi
 				// Anything else at this path is a source asset the
 				// map must not clobber, so eject stops instead.
 				if !bytes.Equal(old, editRaw) {
-					base.Fatalf("logos eject: edit map %s collides with a source file of the same name; rename the source file", sidecar)
+					base.Fatalf("logos eject: edit map %s collides with a source file of the same name; rename the source file", ejectDiagnostic(sidecar))
 				}
 			} else if writeErr := os.WriteFile(sidecar, editRaw, 0666); writeErr != nil {
-				base.Fatalf("logos eject: %s", writeErr)
+				base.Fatalf("logos eject: %s", ejectDiagnostic(writeErr.Error()))
 			}
 		}
 	}
@@ -2088,13 +2247,24 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 	if err != nil {
 		base.Fatalf("logos eject: find logos binary for variants: %v", err)
 	}
-	var dirs []string
-	for _, vc := range ctxs {
-		dir, err := os.MkdirTemp(filepath.Dir(staging), "logoseject-variant")
-		if err != nil {
+	root, err := os.MkdirTemp(filepath.Dir(staging), "logoseject-variant")
+	if err != nil {
+		base.Fatalf("logos eject: %v", err)
+	}
+	// Both the outputs and their sibling state must survive tree emission.
+	// base.Fatalf bypasses defers, so the parent owns the batch until exit.
+	base.AtExit(func() {
+		if err := os.RemoveAll(root); err != nil {
+			base.Errorf("logos eject: remove variant scratch %s: %v", root, err)
+		}
+	})
+	dirs := make([]string, len(ctxs))
+	for i, vc := range ctxs {
+		dir := filepath.Join(root, strconv.Itoa(i))
+		if err := os.Mkdir(dir, 0700); err != nil {
 			base.Fatalf("logos eject: %v", err)
 		}
-		dirs = append(dirs, dir)
+		dirs[i] = dir
 		args := []string{"eject", "-o", dir}
 		if fsys.OverlayFile != "" {
 			args = []string{"build", "-overlay=" + fsys.OverlayFile, "-emit-go=" + dir}
@@ -2105,12 +2275,12 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 		cmd.Stderr = os.Stderr
 		kept := make([]string, 0, len(os.Environ()))
 		for _, kv := range os.Environ() {
-			if strings.HasPrefix(kv, "GOOS=") || strings.HasPrefix(kv, "GOARCH=") || strings.HasPrefix(kv, "LOGOSEJECT_IN_VARIANT=") || strings.HasPrefix(kv, "LOGOSEJECT_TAGS=") || strings.HasPrefix(kv, "LOGOSEJECT_PACKAGES=") || strings.HasPrefix(kv, "LOGOSEJECT_STATE=") || strings.HasPrefix(kv, "GOEXPERIMENT=") || strings.HasPrefix(kv, "CGO_ENABLED=") || vc.archName != "" && strings.HasPrefix(kv, vc.archName+"=") {
+			if strings.HasPrefix(kv, "GOOS=") || strings.HasPrefix(kv, "GOARCH=") || strings.HasPrefix(kv, "LOGOSEJECT_IN_VARIANT=") || strings.HasPrefix(kv, "LOGOSEJECT_TAGS=") || strings.HasPrefix(kv, "LOGOSEJECT_PACKAGES=") || strings.HasPrefix(kv, "LOGOSEJECT_STATE=") || strings.HasPrefix(kv, "LOGOSEJECT_SCRATCH=") || strings.HasPrefix(kv, "GOEXPERIMENT=") || strings.HasPrefix(kv, "CGO_ENABLED=") || vc.archName != "" && strings.HasPrefix(kv, vc.archName+"=") {
 				continue
 			}
 			kept = append(kept, kv)
 		}
-		env := append(cfg.SelfEnv(kept), "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1")
+		env := append(cfg.SelfEnv(kept), "LOGOSEJECT_IN_VARIANT=1", "LOGOSEJECT_STATE=1", "LOGOSEJECT_SCRATCH="+ejectScratchEnv(staging))
 		env = append(env, "LOGOSEJECT_PACKAGES="+strings.Join(vc.packages, "\n"))
 		env = append(env, "GOOS="+vc.goos)
 		env = append(env, "GOARCH="+vc.goarch)
@@ -2136,13 +2306,13 @@ func spawnVariantEjects(ctx context.Context, ctxs []variantCtx, staging string) 
 // inventories. Each source/context request is dispatched once; a successful
 // helper must supply every requested source. Only its actual dependency loads
 // can extend the census, and every helper uses the normal compiler path.
-func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) []string {
+func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, staging string) {
 	visited := map[string]bool{}
-	var outs []string
+	ordinal := 0
 	for {
 		files := collectInactiveLogosFiles(plan, staging)
 		if len(files) == 0 {
-			return outs
+			return
 		}
 		contexts := variantContextsForFiles(files)
 		for _, vc := range contexts {
@@ -2156,8 +2326,8 @@ func stageInactiveVariantsIntoStaging(ctx context.Context, plan *ejectPlan, stag
 		}
 		batch := spawnVariantEjects(ctx, contexts, staging)
 		for _, out := range batch {
-			absorbVariantState(plan, out, staging, len(outs))
-			outs = append(outs, out)
+			absorbVariantState(plan, out, staging, ordinal)
+			ordinal++
 		}
 		for _, f := range files {
 			dst := filepath.Join(staging, filepath.FromSlash(f.pkg.ImportPath), logosStem(f.name)+".go")
@@ -2213,30 +2383,66 @@ func logosStem(name string) string {
 }
 
 // physicalPath makes path absolute and resolves symlinks in the longest existing prefix.
-// Only a missing remainder is re-appended lexically; other resolution errors are returned.
+// A .. in a missing remainder is cleaned against that prefix, so the result names the directory later writes reach.
 func physicalPath(path string) (string, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	windows := filepath.Separator == '\\'
+	abs := path
+	if windows {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+	} else if !filepath.IsAbs(abs) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		abs = wd + string(filepath.Separator) + abs
 	}
-	rest := ""
-	for cur := abs; ; {
-		resolved, err := filepath.EvalSymlinks(cur)
-		if err == nil {
-			if rest == "" {
-				return resolved, nil
+	sep := string(filepath.Separator)
+	for {
+		var resolved string
+		rest := ""
+		for cur := abs; ; {
+			var err error
+			resolved, err = filepath.EvalSymlinks(cur)
+			if err == nil {
+				break
 			}
-			return filepath.Join(resolved, rest), nil
+			if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
+			}
+			if windows {
+				parent := filepath.Dir(cur)
+				if parent == cur {
+					return "", err
+				}
+				rest = sep + filepath.Base(cur) + rest
+				cur = parent
+			} else {
+				if cur == sep || cur == "/" {
+					return "", err
+				}
+				idx := strings.LastIndexAny(cur, "/"+sep)
+				if idx < 0 {
+					return "", err
+				}
+				rest = sep + cur[idx+1:] + rest
+				cur = cur[:idx]
+				if cur == "" {
+					cur = sep
+				}
+			}
 		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
+		cleaned := resolved
+		if rest != "" {
+			cleaned = filepath.Join(resolved, rest)
 		}
-		parent := filepath.Dir(cur)
-		if parent == cur {
-			return "", err
+		if cleaned == abs {
+			return cleaned, nil
 		}
-		rest = filepath.Join(filepath.Base(cur), rest)
-		cur = parent
+		abs = cleaned
 	}
 }
 
@@ -2366,7 +2572,7 @@ func copyModuleTree(srcRoot, dstRoot string, skips []string) bool {
 		return err
 	})
 	if err != nil {
-		base.Fatalf("logos eject: %v", err)
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 	}
 	return uses
 }
@@ -2945,7 +3151,7 @@ func parseGoModFile(path string) *modfile.File {
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
-	f, err := modfile.Parse(path, data, nil)
+	f, err := modfile.Parse(ejectDiagnostic(path), data, nil)
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
@@ -2955,7 +3161,7 @@ func parseGoModFile(path string) *modfile.File {
 // writeGoModFile formats one go.mod file back to disk.
 func writeGoModFile(path string, f *modfile.File) {
 	if err := os.WriteFile(path, modfile.Format(f.Syntax), 0666); err != nil {
-		base.Fatalf("logos eject: %v", err)
+		base.Fatalf("logos eject: %s", ejectDiagnostic(err.Error()))
 	}
 }
 
@@ -3003,8 +3209,8 @@ func localReplaceDirs(modDir string) map[string]bool {
 			continue
 		}
 		target := absReplaceTarget(absMod, r.New.Path)
-		if rel, err := filepath.Rel(absMod, target); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			dirs[filepath.Clean(rel)] = true
+		for _, rel := range moduleTargetRels(absMod, target) {
+			dirs[rel] = true
 		}
 	}
 	return dirs
@@ -3022,14 +3228,33 @@ func absReplaceTarget(absBase, newPath string) string {
 	return absTarget
 }
 
+func moduleTargetRels(modDir, target string) []string {
+	var rels []string
+	add := func(root, path string) {
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return
+		}
+		if !slices.Contains(rels, rel) {
+			rels = append(rels, rel)
+		}
+	}
+	root, rootErr := physicalPath(modDir)
+	physical, targetErr := physicalPath(target)
+	if rootErr == nil && targetErr == nil {
+		add(root, physical)
+	}
+	add(modDir, target)
+	return rels
+}
+
 // outsideModule reports whether an absolute target lies outside the
 // module root. filepath.Rel fails across drives, so a target on another
 // drive is outside, and it compares drive letters without case, so
 // c: and C: are one drive. Inside targets return false and are rebased
 // at the ejected copy by the caller.
 func outsideModule(absOrig, absTarget string) bool {
-	rel, err := filepath.Rel(absOrig, absTarget)
-	return err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	return len(moduleTargetRels(absOrig, absTarget)) == 0
 }
 
 // rebaseLocalReplaces points each local replace of f at the ejected
@@ -3073,13 +3298,12 @@ func rebaseLocalReplaces(f *modfile.File, origDir, dstDir string, ejected map[st
 			continue
 		}
 		target := absReplaceTarget(absOrig, d.newPath)
-		if relOrig, err := filepath.Rel(absOrig, target); err == nil && relOrig != ".." && !strings.HasPrefix(relOrig, ".."+string(filepath.Separator)) {
-			dstTarget := filepath.Join(absDst, relOrig)
-			if fi, err := os.Stat(dstTarget); err == nil && fi.IsDir() {
-				target = dstTarget
-			}
+		if copied, ok := copiedModuleDir(absDst, moduleTargetRels(absOrig, target)); ok {
+			target = publishedPath(copied)
+		} else if filepath.IsAbs(filepath.FromSlash(d.newPath)) {
+			continue
 		}
-		rel, err := filepath.Rel(absDst, target)
+		rel, err := filepath.Rel(publishedPath(absDst), target)
 		if err != nil {
 			base.Fatalf("logos eject: %v", err)
 		}
@@ -3164,6 +3388,8 @@ func rebaseDepReplacesOnMain(f *modfile.File, ejected map[string]string, plan *e
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
+	privateOut := absOut
+	absOut, absDst = publishedPath(absOut), publishedPath(absDst)
 	// The directives are snapshotted by value first: every rebasing edit
 	// drops and re-adds lines, and the vendored AddReplace matches an
 	// empty old version against every remaining directive of the path,
@@ -3185,26 +3411,29 @@ func rebaseDepReplacesOnMain(f *modfile.File, ejected map[string]string, plan *e
 		if rel, err := filepath.Rel(absOut, absTarget); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			continue
 		}
-		relMain, err := filepath.Rel(absMain, absTarget)
-		if err != nil || relMain == ".." || strings.HasPrefix(relMain, ".."+string(filepath.Separator)) {
+		cand, ok := copiedModuleDir(privateOut, moduleTargetRels(absMain, absTarget))
+		if !ok {
 			continue
 		}
-		cand := filepath.Join(absOut, relMain)
-		if fi, err := os.Stat(cand); err != nil || !fi.IsDir() {
-			continue
-		}
-		// The copy creates ancestor directories of a kept nested
-		// module, so the candidate directory alone does not prove the
-		// replacement module was copied: only a go.mod marks its root.
-		if fi, err := os.Stat(filepath.Join(cand, "go.mod")); err != nil || fi.IsDir() {
-			continue
-		}
-		rel, err := filepath.Rel(absDst, cand)
+		rel, err := filepath.Rel(absDst, publishedPath(cand))
 		if err != nil {
 			base.Fatalf("logos eject: %v", err)
 		}
 		setGoReplace(f, d.oldPath, d.oldVers, "./"+filepath.ToSlash(rel))
 	}
+}
+
+func copiedModuleDir(root string, rels []string) (string, bool) {
+	for _, rel := range rels {
+		cand := filepath.Join(root, rel)
+		// The copy creates ancestor directories of a kept nested
+		// module, so the candidate directory alone does not prove the
+		// replacement module was copied: only a go.mod marks its root.
+		if fi, err := os.Stat(filepath.Join(cand, "go.mod")); err == nil && !fi.IsDir() {
+			return cand, true
+		}
+	}
+	return "", false
 }
 
 // ensureGoRequire adds a require line unless one already names path.

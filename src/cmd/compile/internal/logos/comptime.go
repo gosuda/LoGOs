@@ -311,10 +311,31 @@ func (fl *fileLower) cfBlankImportText(imp *syntax.ImportDecl) {
 	}
 }
 
+func (fl *fileLower) ensureReflect(pos syntax.Pos) bool {
+	if fl.pkg.ctExp == nil {
+		fl.pkg.ctExp = &cfExpander{pkgs: make(map[string]*types2.Package)}
+	}
+	if fl.pkg.ctExp.pkgs == nil {
+		fl.pkg.ctExp.pkgs = make(map[string]*types2.Package)
+	}
+	if fl.pkg.ctExp.pkgs["reflect"] == nil {
+		pkg, err := fl.cfLoadPackage("reflect")
+		if err != nil {
+			fl.cfError(pos, "[comptime::reflect] cannot import reflect: %v", err)
+			return false
+		}
+		fl.pkg.ctExp.pkgs["reflect"] = pkg
+	}
+	fl.needReflect = true
+	return true
+}
+
 func (fl *fileLower) cfRuntimeBindings() types2.LogosTypeBindings {
 	bind := types2.LogosTypeBindings{Types: fl.cfElemTypes()}
-	if fl.needReflect {
-		bind.Pkgs = map[string]*types2.Package{reflectAlias: fl.pkg.ctExp.pkgs["reflect"]}
+	if fl.pkg.ctExp != nil {
+		if pkg := fl.pkg.ctExp.pkgs["reflect"]; pkg != nil {
+			bind.Pkgs = map[string]*types2.Package{reflectAlias: pkg}
+		}
 	}
 	return bind
 }
@@ -1122,8 +1143,18 @@ func stageCtPreparedUnit(rec *types2.LogosCtInst, sites *ctTraceSites, views *ct
 	if info.LogosCtGenerics == nil {
 		info.LogosCtGenerics = generics
 	}
-	if rec.Pkg != consumer || views.pkg.ctExp.external[rec.Origin] {
-		views = nil
+	// An instance lowered in the package that declares the views keeps the
+	// package facts. A consumer compile uses the stability proof exported by
+	// the defining package; without that proof it falls back to copies.
+	if rec.Pkg != consumer {
+		if stable := importedStableByteViews(rec.Pkg.Path()); stable != nil {
+			imported := *views
+			imported.ownerPath = rec.Pkg.Path()
+			imported.importedStable = stable
+			views = &imported
+		} else {
+			views = nil
+		}
 	}
 	fl.lowerCtBody(decl, rec.Sig, views)
 	if ct.err != nil {

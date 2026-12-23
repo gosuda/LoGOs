@@ -1,0 +1,194 @@
+# Interrupt only the Go driver while its linker owns a default go-link-*
+# directory and is waiting for the external linker.
+[!GOOS:linux] skip 'requires Linux abstract sockets and process groups'
+[cross] skip 'requires native helper execution'
+[!compiler:gc] skip 'requires the Go linker'
+[!cgo] skip 'requires external linking'
+[short] skip 'interrupts an external link'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env GOFLAGS=
+env GOWORK=off
+cd interrupt
+go build -o $WORK/link-helper ./helper
+env PATH=$WORK${:}$PATH
+mkdir $WORK/scratch
+env TMPDIR=$WORK/scratch
+env GOTMPDIR=$WORK/scratch
+env GODEBUG=goexportoverlap=1
+exec $WORK/link-helper
+stdout 'external linker reached go-link-.*/go.o'
+stdout 'go build exited with status 1 after SIGINT to driver only'
+! exists program
+
+-- interrupt/go.mod --
+module example.org/linkinterrupt
+
+go 1.27
+-- interrupt/main.go --
+package main
+
+import "example.org/linkinterrupt/producer"
+
+func main() { println(producer.Value) }
+-- interrupt/producer/value.go --
+package producer
+
+const Value = 42
+-- interrupt/helper/main.go --
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func main() {
+	if addr := os.Getenv("LINK_GATE"); addr != "" {
+		// Decline optional flag probes. Only the real host link gets go.o.
+		for _, arg := range os.Args[1:] {
+			if filepath.Base(arg) != "go.o" {
+				continue
+			}
+			info, err := os.Stat(arg)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				fmt.Fprintf(os.Stderr, "invalid linker object %q: %v\n", arg, err)
+				os.Exit(1)
+			}
+			if pid := os.Getenv("LINK_HELPER_PID"); pid != "" {
+				if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0666); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+					os.Exit(1)
+				}
+			}
+			conn, err := net.Dial("unix", addr)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			// The controller closes the socket even on failure or abrupt exit.
+			var b [1]byte
+			conn.Read(b[:])
+			conn.Close()
+			break
+		}
+		os.Exit(1)
+	}
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func run() (result error) {
+	gate, err := net.ListenUnix("unix", &net.UnixAddr{Name: "@", Net: "unix"})
+	if err != nil {
+		return err
+	}
+	defer gate.Close()
+	cmd := exec.Command("go", "build", "-p=4", "-o", "program", "-ldflags=-linkmode=external -extld=link-helper", ".")
+	helperPID := filepath.Join(os.TempDir(), "link-helper.pid")
+	cmd.Env = append(os.Environ(), "LINK_GATE="+gate.Addr().String(), "LINK_HELPER_PID="+helperPID)
+	cmd.Stdout, cmd.Stderr = os.Stderr, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+		gate.Close() // Unblock Accept if the build failed before host linking.
+	}()
+	defer func() {
+		if result != nil {
+			syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			<-done
+		}
+	}()
+	if err := gate.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		return err
+	}
+	conn, err := gate.Accept()
+	if err != nil {
+		return fmt.Errorf("waiting for external link: %w", err)
+	}
+	defer conn.Close()
+	if err := checkScratch(true); err != nil {
+		return err
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		return err
+	}
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		return errors.New("go build did not exit after SIGINT")
+	}
+	if exit, ok := errors.AsType[*exec.ExitError](waitErr); !ok || exit.ExitCode() != 1 {
+		return fmt.Errorf("go build after SIGINT: got %v, want exit status 1", waitErr)
+	}
+	if err := checkHelperGone(helperPID); err != nil {
+		return err
+	}
+	fmt.Println("go build exited with status 1 after SIGINT to driver only")
+	return checkScratch(false)
+}
+
+func checkHelperGone(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(string(data))
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("external linker pid %d survived cancellation: %v", pid, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func checkScratch(linking bool) error {
+	found := false
+	err := filepath.WalkDir(os.TempDir(), func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() || !strings.HasPrefix(d.Name(), "go-link-") {
+			return nil
+		}
+		if !linking {
+			return fmt.Errorf("stranded linker scratch directory: %s", path)
+		}
+		if _, err := os.Stat(filepath.Join(path, "go.o")); err != nil {
+			return err
+		}
+		fmt.Printf("external linker reached %s/go.o\n", d.Name())
+		found = true
+		return filepath.SkipDir
+	})
+	if err == nil && linking && !found {
+		return errors.New("no default linker scratch directory at host link")
+	}
+	return err
+}

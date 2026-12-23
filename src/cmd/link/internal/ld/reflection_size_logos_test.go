@@ -25,7 +25,7 @@ func TestDeadcodeSize(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	for _, file := range []string{"deadcode_size.go", "deadcode_size_literal.go", "deadcode_size_const.go", "deadcode_size_reflect.go"} {
+	for _, file := range []string{"deadcode_size.go", "deadcode_size_literal.go", "deadcode_size_const.go", "deadcode_size_reflect.go", "deadcode_size_index.go", "deadcode_size_methods.go"} {
 		src, err := os.ReadFile(filepath.Join("testdata", "deadcode", file))
 		if err != nil {
 			t.Fatal(err)
@@ -39,12 +39,19 @@ func TestDeadcodeSize(t *testing.T) {
 	variants := []reflectionLookup{
 		literal,
 		{"const", []string{"Alpha", "Beta"}},
+		{"methods", []string{"Alpha"}},
 		{"reflect", []string{"Alpha", "Beta", "Gamma"}},
+		{"index", []string{"Alpha", "Beta", "Gamma"}},
 	}
 	const extra = 128 << 10
 	const segmentAlignment = 64 << 10
 	measure := func(growth int) map[string]int {
 		fixture := writeReflectionPayloads(t, dir, growth)
+		for _, name := range []string{"Alpha", "Beta", "Gamma", "hidden"} {
+			if len(fixture.payloads[name]) != reflectionMarkerSize+growth {
+				t.Fatalf("growth %d: %s payload is %d bytes, want %d", growth, name, len(fixture.payloads[name]), reflectionMarkerSize+growth)
+			}
+		}
 		sizes := make(map[string]int)
 		for _, v := range variants {
 			if growth != 0 {
@@ -61,6 +68,7 @@ func TestDeadcodeSize(t *testing.T) {
 		delta := full[v.name] - full[literal.name]
 		got := delta - lookupOverhead
 		want := (len(v.live) - len(literal.live)) * extra
+		t.Logf("%s size: raw delta=%d lookup overhead=%d normalized delta=%d", v.name, delta, lookupOverhead, got)
 		if got < want-segmentAlignment || got > want+segmentAlignment {
 			t.Errorf("%s vs literal: stripped delta %d minus lookup overhead %d = %d, want %d ± %d", v.name, delta, lookupOverhead, got, want, segmentAlignment)
 		}
@@ -69,6 +77,7 @@ func TestDeadcodeSize(t *testing.T) {
 
 type reflectionSizeFixture struct {
 	dir      string
+	gcflags  string
 	payloads map[string][]byte
 }
 
@@ -78,10 +87,7 @@ func writeReflectionPayloads(t *testing.T, dir string, growth int) reflectionSiz
 	t.Helper()
 	payloads := make(map[string][]byte)
 	for i, name := range []string{"Alpha", "Beta", "Gamma", "hidden"} {
-		n := reflectionMarkerSize
-		if name != "Alpha" {
-			n += growth
-		}
+		n := reflectionMarkerSize + growth
 		payload := make([]byte, n)
 		rand.NewChaCha8([32]byte{byte(i)}).Read(payload)
 		if err := os.WriteFile(filepath.Join(dir, name+".bin"), payload, 0666); err != nil {
@@ -89,7 +95,7 @@ func writeReflectionPayloads(t *testing.T, dir string, growth int) reflectionSiz
 		}
 		payloads[name] = payload
 	}
-	return reflectionSizeFixture{dir, payloads}
+	return reflectionSizeFixture{dir: dir, payloads: payloads}
 }
 
 func runReflectionCommand(t *testing.T, tool string, args ...string) []byte {
@@ -105,8 +111,12 @@ func runReflectionCommand(t *testing.T, tool string, args ...string) []byte {
 func (f reflectionSizeFixture) build(t *testing.T, v reflectionLookup, flags string) (string, []byte) {
 	t.Helper()
 	exe := filepath.Join(f.dir, v.name+".exe")
-	out := runReflectionCommand(t, testenv.GoToolPath(t), "build", "-trimpath", "-ldflags="+flags, "-o", exe,
-		filepath.Join(f.dir, "deadcode_size.go"), filepath.Join(f.dir, "deadcode_size_"+v.name+".go"))
+	args := []string{"build", "-trimpath", "-ldflags=" + flags, "-o", exe}
+	if f.gcflags != "" {
+		args = append(args, "-gcflags="+f.gcflags)
+	}
+	args = append(args, filepath.Join(f.dir, "deadcode_size.go"), filepath.Join(f.dir, "deadcode_size_"+v.name+".go"))
+	out := runReflectionCommand(t, testenv.GoToolPath(t), args...)
 	for _, name := range v.live {
 		got := runReflectionCommand(t, exe, name)
 		if want := f.payloads[name]; !bytes.Equal(got, want) {
@@ -116,10 +126,34 @@ func (f reflectionSizeFixture) build(t *testing.T, v reflectionLookup, flags str
 	return exe, out
 }
 
+func reflectionDumpdepEdge(dumpdep []byte, src, dst string) bool {
+	for line := range bytes.Lines(dumpdep) {
+		left, right, ok := bytes.Cut(line, []byte(" -> "))
+		if !ok {
+			continue
+		}
+		left, _, _ = bytes.Cut(left, []byte(" <"))
+		right, _, _ = bytes.Cut(right, []byte(" <"))
+		left = bytes.TrimSpace(left)
+		right = bytes.TrimSpace(right)
+		if src != "" && string(left) != src {
+			continue
+		}
+		if string(right) != dst {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func reflectionPayloadDependency(dumpdep []byte, method, payload string) bool {
-	return bytes.Contains(dumpdep, []byte("\n"+method+" -> "+payload+"\n")) ||
-		(bytes.Contains(dumpdep, []byte("\n"+method+" -> "+"TOC."+payload+"\n")) &&
-			bytes.Contains(dumpdep, []byte("\n"+"TOC."+payload+" -> "+payload+"\n")))
+	if reflectionDumpdepEdge(dumpdep, method, payload) {
+		return true
+	}
+	toc := "TOC." + payload
+	return reflectionDumpdepEdge(dumpdep, method, toc) &&
+		reflectionDumpdepEdge(dumpdep, toc, payload)
 }
 
 func (f reflectionSizeFixture) checkSymbols(t *testing.T, v reflectionLookup) {
@@ -133,7 +167,7 @@ func (f reflectionSizeFixture) checkSymbols(t *testing.T, v reflectionLookup) {
 			if got := bytes.Contains(nm, []byte(" "+sym+"\n")); got != want {
 				t.Errorf("%s: nm lists %s = %t, want %t", v.name, sym, got, want)
 			}
-			if got := bytes.Contains(deps, []byte(" -> "+sym+"\n")); got != want {
+			if got := reflectionDumpdepEdge(deps, "", sym); got != want {
 				t.Errorf("%s: -dumpdep reaches %s = %t, want %t", v.name, sym, got, want)
 			}
 		}
@@ -208,6 +242,30 @@ func TestReflectionPayloadDependency(t *testing.T) {
 	for _, tc := range tests {
 		if got := reflectionPayloadDependency([]byte(tc.dumpdep), method, payload); got != tc.want {
 			t.Errorf("%s: reflectionPayloadDependency(%q) = %t, want %t", tc.name, tc.dumpdep, got, tc.want)
+		}
+	}
+}
+
+func TestReflectionDumpdepWildcard(t *testing.T) {
+	tests := []struct {
+		name    string
+		dumpdep string
+		want    bool
+	}{
+		{
+			name:    "wildcard_flagged",
+			dumpdep: "\nmain.Target.Beta <ReflectMethod> -> main.AlphaPayload <UsedInIface>\n",
+			want:    true,
+		},
+		{
+			name:    "wildcard_longer",
+			dumpdep: "\nmain.Target.Beta <ReflectMethod> -> main.AlphaPayloadExtra <UsedInIface>\n",
+			want:    false,
+		},
+	}
+	for _, tc := range tests {
+		if got := reflectionDumpdepEdge([]byte(tc.dumpdep), "", "main.AlphaPayload"); got != tc.want {
+			t.Errorf("%s: reflectionDumpdepEdge(%q, %q, %q) = %t, want %t", tc.name, tc.dumpdep, "", "main.AlphaPayload", got, tc.want)
 		}
 	}
 }

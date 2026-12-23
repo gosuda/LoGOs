@@ -355,7 +355,8 @@ func walkExpr1(n ir.Node, init *ir.Nodes) ir.Node {
 		return walkClosure(n.(*ir.ClosureExpr), init)
 
 	case ir.OMETHVALUE:
-		return walkMethodValue(n.(*ir.SelectorExpr), init)
+		n := n.(*ir.SelectorExpr)
+		return walkMethodValue(n, init)
 
 	case ir.OMOVE2HEAP:
 		n := n.(*ir.MoveToHeapExpr)
@@ -573,19 +574,26 @@ var hooks = map[string]hookInfo{
 	"strings.EqualFold": {paramType: types.TSTRING, argsNum: 2, runtimeFunc: "libfuzzerHookEqualFold"},
 }
 
+func markCallMethods(n *ir.CallExpr) {
+	if n.Op() == ir.OCALLINTER || n.Fun.Op() == ir.OMETHEXPR {
+		// We expect both interface call reflect.Type.Method and concrete
+		// call reflect.(*rtype).Method.
+		usemethod(n)
+		markReflectValueCall(n)
+	} else {
+		markFuncValueCall(n)
+	}
+	if n.Op() == ir.OCALLINTER {
+		reflectdata.MarkUsedIfaceMethod(n)
+	}
+}
+
 // walkCall walks an OCALLFUNC or OCALLINTER node.
 func walkCall(n *ir.CallExpr, init *ir.Nodes) ir.Node {
 	if n.Op() == ir.OCALLMETH {
 		base.FatalfAt(n.Pos(), "OCALLMETH missed by typecheck")
 	}
-	if n.Op() == ir.OCALLINTER || n.Fun.Op() == ir.OMETHEXPR {
-		// We expect both interface call reflect.Type.Method and concrete
-		// call reflect.(*rtype).Method.
-		usemethod(n)
-	}
-	if n.Op() == ir.OCALLINTER {
-		reflectdata.MarkUsedIfaceMethod(n)
-	}
+	markCallMethods(n)
 
 	if n.Op() == ir.OCALLFUNC && n.Fun.Op() == ir.OCLOSURE {
 		directClosureCall(n)
@@ -1087,41 +1095,17 @@ func bounded(n ir.Node, max int64) bool {
 	return false
 }
 
-// usemethod checks calls for uses of Method and MethodByName of reflect.Value,
-// reflect.Type, reflect.(*rtype), and reflect.(*interfaceType).
-func usemethod(n *ir.CallExpr) {
-	// Don't mark reflect.(*rtype).Method, etc. themselves in the reflect package.
-	// Those functions may be alive via the itab, which should not cause all methods
-	// alive. We only want to mark their callers.
-	if base.Ctxt.Pkgpath == "reflect" {
-		// TODO: is there a better way than hardcoding the names?
-		switch fn := ir.CurFunc.Nname.Sym().Name; {
-		case fn == "(*rtype).Method", fn == "(*rtype).MethodByName":
-			return
-		case fn == "(*interfaceType).Method", fn == "(*interfaceType).MethodByName":
-			return
-		case fn == "Value.Method", fn == "Value.MethodByName":
-			return
-		}
-	}
-
-	dot, ok := n.Fun.(*ir.SelectorExpr)
-	if !ok {
-		return
-	}
-
-	// looking for either direct method calls and interface method calls of:
-	//	reflect.Type.Method        - func(int) reflect.Method
-	//	reflect.Type.MethodByName  - func(string) (reflect.Method, bool)
-	//
-	//	reflect.Value.Method       - func(int) reflect.Value
-	//	reflect.Value.MethodByName - func(string) reflect.Value
-	methodName := dot.Sel.Name
-	t := dot.Selection.Type
-
+// isMethodLookup reports whether the method matches a reflect lookup:
+//
+//	reflect.Type.Method        - func(int) reflect.Method
+//	reflect.Type.MethodByName  - func(string) (reflect.Method, bool)
+//
+//	reflect.Value.Method       - func(int) reflect.Value
+//	reflect.Value.MethodByName - func(string) reflect.Value
+func isMethodLookup(methodName string, t *types.Type) bool {
 	// Check the number of arguments and return values.
 	if t.NumParams() != 1 || (t.NumResults() != 1 && t.NumResults() != 2) {
-		return
+		return false
 	}
 
 	// Check the type of the argument.
@@ -1131,7 +1115,7 @@ func usemethod(n *ir.CallExpr) {
 
 	default:
 		// not a call to Method or MethodByName of reflect.{Type,Value}.
-		return
+		return false
 	}
 
 	// Check that first result type is "reflect.Method" or "reflect.Value".
@@ -1144,6 +1128,43 @@ func usemethod(n *ir.CallExpr) {
 
 	default:
 		// not a call to Method or MethodByName of reflect.{Type,Value}.
+		return false
+	}
+	return true
+}
+
+// usemethod checks calls for uses of Method, MethodByName and Methods of reflect.Value,
+// reflect.Type, reflect.(*rtype), and reflect.(*interfaceType).
+func usemethod(n *ir.CallExpr) {
+	// Don't mark reflect.(*rtype).Method, etc. themselves in the reflect package.
+	// Those functions may be alive via the itab, which should not cause all methods
+	// alive. We only want to mark their callers.
+	if base.Ctxt.Pkgpath == "reflect" {
+		// TODO: is there a better way than hardcoding the names?
+		switch fn := ir.CurFunc.Nname.Sym().Name; {
+		case fn == "(*rtype).Method", fn == "(*rtype).MethodByName":
+			return
+		case fn == "(*interfaceType).Method", fn == "(*interfaceType).MethodByName":
+			return
+		case fn == "Value.Method", fn == "Value.MethodByName",
+			fn == "(*Value).Method", fn == "(*Value).MethodByName":
+			return
+		}
+	}
+
+	dot, ok := n.Fun.(*ir.SelectorExpr)
+	if !ok {
+		return
+	}
+
+	methodName := dot.Sel.Name
+	t := dot.Selection.Type
+
+	if methodName == "Method" && isMethodsIteratorBody(ir.CurFunc) {
+		return
+	}
+
+	if !isMethodLookup(methodName, t) {
 		return
 	}
 
@@ -1161,8 +1182,13 @@ func usemethod(n *ir.CallExpr) {
 		base.FatalfAt(dot.Pos(), "usemethod: unexpected dot.Op() %s", dot.Op())
 	}
 
-	if ir.IsConst(targetName, constant.String) {
-		name := constant.StringVal(targetName.Val())
+	if name, ok := staticMethodName(targetName); ok {
+		switch name {
+		case "Methods", "Method", "MethodByName":
+			if !(dot.Op() == ir.OMETHEXPR && isReflectType(dot.X.Type(), "Value") && unrelatedMethodsLookup(n, name)) {
+				ir.CurFunc.LSym.Set(obj.AttrReflectMethod, true)
+			}
+		}
 		ir.CurFunc.LSym.AddRel(base.Ctxt, obj.Reloc{
 			Type: objabi.R_USENAMEDMETHOD,
 			Sym:  staticdata.StringSymNoCommon(name),
