@@ -37,6 +37,7 @@ type cGen struct {
 	emittingDef map[string]bool
 	emittedMap  map[string]bool
 	opNames     map[*bindFunc]string
+	unionTags   map[string][]string
 }
 
 var cReservedWords = map[string]bool{
@@ -86,6 +87,29 @@ func uniqueCIdents(names []string) []string {
 	return out
 }
 
+func (cg *cGen) unionEnumNames(t *bindType) []string {
+	if cg.unionTags == nil {
+		cg.unionTags = map[string][]string{}
+	}
+	if names, ok := cg.unionTags[t.Key]; ok {
+		return names
+	}
+	upper := strings.ToUpper(strings.TrimSuffix(cg.cTypeName(t), "_t"))
+	used := map[string]bool{upper + "_NONE": true}
+	names := make([]string, len(t.Union.Variants))
+	for i, v := range t.Union.Variants {
+		base := upper + "_" + strings.ToUpper(sanitizeCIdent(v.Name))
+		name := base
+		for suf := 2; used[name]; suf++ {
+			name = fmt.Sprintf("%s_%d", base, suf)
+		}
+		used[name] = true
+		names[i] = name
+	}
+	cg.unionTags[t.Key] = names
+	return names
+}
+
 func generateCBindings(s *nativeSchema) *cArtifacts {
 	cg := &cGen{
 		s:           s,
@@ -97,6 +121,7 @@ func generateCBindings(s *nativeSchema) *cArtifacts {
 		emittingDef: map[string]bool{},
 		emittedMap:  map[string]bool{},
 		opNames:     cSymbolMap(s),
+		unionTags:   map[string][]string{},
 	}
 
 	// Register named structs, unions, and handles upfront.
@@ -515,8 +540,9 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		}
 		vNames := uniqueCIdents(rawNames)
 		fmt.Fprintf(&cg.typeDefs, "typedef enum {\n\t%s_NONE = 0,\n", strings.ToUpper(uTag))
-		for i, v := range t.Union.Variants {
-			fmt.Fprintf(&cg.typeDefs, "\t%s_%s = %d,\n", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)), i+1)
+		enumNames := cg.unionEnumNames(t)
+		for i := range t.Union.Variants {
+			fmt.Fprintf(&cg.typeDefs, "\t%s = %d,\n", enumNames[i], i+1)
 		}
 		fmt.Fprintf(&cg.typeDefs, "} %s;\n", tagEnum)
 		fmt.Fprintf(&cg.typeDefs, "struct %s {\n\t%s tag;\n\tunion {\n", uTag, tagEnum)
@@ -535,7 +561,7 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 			var fb strings.Builder
 			fmt.Fprintf(&fb, "\nvoid %s(%s *v) {\n\tif (v == NULL) return;\n\tswitch (v->tag) {\n", fn, ct)
 			for i, v := range t.Union.Variants {
-				enumConst := fmt.Sprintf("%s_%s", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)))
+				enumConst := enumNames[i]
 				fmt.Fprintf(&fb, "\tcase %s:\n", enumConst)
 				if v.Boxed {
 					fb.WriteString("\t\tif (v->as." + vNames[i] + " != NULL) {\n")
@@ -767,9 +793,10 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		var enc, dec strings.Builder
 		enc.WriteString("\tswitch (v->tag) {\n")
 		dec.WriteString("\tmemset(out, 0, sizeof(*out));\n\tuint32_t tag = 0;\n\tif (!c_r_u32(r, &tag)) return false;\n\tswitch (tag) {\n")
+		enumNames := cg.unionEnumNames(t)
 		for i, v := range t.Union.Variants {
 			vid := cg.ensureCCodec(v.Type)
-			enumConst := fmt.Sprintf("%s_%s", strings.ToUpper(uTag), strings.ToUpper(sanitizeCIdent(v.Name)))
+			enumConst := enumNames[i]
 			vn := vNames[i]
 			fmt.Fprintf(&enc, "\tcase %s:\n\t\tif (!c_w_u32(w, %du)) return false;\n", enumConst, i+1)
 			if v.Boxed {

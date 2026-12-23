@@ -7,6 +7,7 @@ package bindcmd
 import (
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 )
 
@@ -166,54 +167,127 @@ func generateCppBindingsForTarget(s *nativeSchema, goos string) *cppArtifacts {
 }
 
 func validateCppSchema(s *nativeSchema) error {
+	nodes := map[string]*bindType{}
+	var order []string
+	add := func(t *bindType) {
+		if t == nil || nodes[t.Key] != nil {
+			return
+		}
+		nodes[t.Key] = t
+		order = append(order, t.Key)
+	}
+	for _, sd := range s.Structs {
+		add(s.typeByKey["struct:"+sd.Named.String()])
+	}
 	for _, ud := range s.Unions {
-		bt := s.typeByKey["union:"+ud.Named.String()]
-		if bt == nil {
+		add(s.typeByKey["union:"+ud.Named.String()])
+	}
+	edges := map[string][]string{}
+	for key, t := range nodes {
+		deps := map[string]bool{}
+		var collect func(*bindType)
+		collect = func(ft *bindType) {
+			if ft == nil {
+				return
+			}
+			switch ft.Kind {
+			case kindOption, kindNonNilPtr, kindArray:
+				collect(ft.Elem)
+			case kindSlice:
+				switch ft.Elem.Kind {
+				case kindUnion, kindOption, kindArray, kindSlice, kindMap:
+					collect(ft.Elem)
+				}
+			case kindMap:
+				collect(ft.MapKey)
+				switch ft.Elem.Kind {
+				case kindUnion, kindOption, kindArray, kindSlice, kindMap:
+					collect(ft.Elem)
+				}
+			case kindStruct, kindUnion:
+				deps[ft.Key] = true
+			}
+		}
+		switch t.Kind {
+		case kindStruct:
+			for _, f := range t.Struct.Fields {
+				if f.Boxed {
+					inner := f.Type
+					if inner != nil && inner.Kind == kindOption {
+						inner = inner.Elem
+					}
+					if inner != nil && inner.Kind == kindUnion {
+						deps[inner.Key] = true
+					}
+					continue
+				}
+				collect(f.Type)
+			}
+		case kindUnion:
+			for _, v := range t.Union.Variants {
+				if !v.Boxed {
+					collect(v.Type)
+				}
+			}
+		}
+		for dep := range deps {
+			edges[key] = append(edges[key], dep)
+		}
+		slices.Sort(edges[key])
+	}
+	const (
+		white = 0
+		grey  = 1
+		black = 2
+	)
+	state := map[string]int{}
+	var stack []string
+	var visit func(key string) []string
+	visit = func(key string) []string {
+		state[key] = grey
+		stack = append(stack, key)
+		defer func() { stack = stack[:len(stack)-1] }()
+		for _, dep := range edges[key] {
+			switch state[dep] {
+			case grey:
+				idx := slices.Index(stack, dep)
+				return slices.Clone(stack[idx:])
+			case white:
+				if _, ok := nodes[dep]; !ok {
+					continue
+				}
+				if cycle := visit(dep); cycle != nil {
+					return cycle
+				}
+			}
+		}
+		state[key] = black
+		return nil
+	}
+	for _, key := range order {
+		if state[key] != white {
 			continue
 		}
-		for _, v := range bt.Union.Variants {
-			if cppTypeReachesUnion(v.Type, ud.Name, map[string]bool{}) {
-				return fmt.Errorf("recursive closed union %s cannot be bound to C++", ud.Name)
+		cycle := visit(key)
+		if cycle == nil {
+			continue
+		}
+		for _, ck := range cycle {
+			if node := nodes[ck]; node != nil && node.Kind == kindUnion && node.Union != nil {
+				return fmt.Errorf("recursive closed union %s cannot be bound to C++", node.Union.Name)
 			}
 		}
+		name := ""
+		if first := nodes[cycle[0]]; first != nil {
+			if first.Struct != nil {
+				name = first.Struct.Name
+			} else if first.Union != nil {
+				name = first.Union.Name
+			}
+		}
+		return fmt.Errorf("recursive closed union %s cannot be bound to C++", name)
 	}
 	return nil
-}
-
-func cppTypeReachesUnion(t *bindType, target string, visited map[string]bool) bool {
-	if t == nil {
-		return false
-	}
-	switch t.Kind {
-	case kindOption, kindNonNilPtr, kindArray, kindSlice:
-		return cppTypeReachesUnion(t.Elem, target, visited)
-	case kindMap:
-		return cppTypeReachesUnion(t.MapKey, target, visited) || cppTypeReachesUnion(t.Elem, target, visited)
-	case kindUnion:
-		if t.Union.Name == target {
-			return true
-		}
-		if visited[t.Key] {
-			return false
-		}
-		visited[t.Key] = true
-		for _, v := range t.Union.Variants {
-			if cppTypeReachesUnion(v.Type, target, visited) {
-				return true
-			}
-		}
-	case kindStruct:
-		if visited[t.Key] {
-			return false
-		}
-		visited[t.Key] = true
-		for _, f := range t.Struct.Fields {
-			if cppTypeReachesUnion(f.Type, target, visited) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 func (g *cppGen) unionNeedsWrappers(ud *unionDef) bool {
@@ -1533,5 +1607,5 @@ Description: LoGOs C++20 bindings for %s
 Version: 0.1.0
 Cflags: -I${includedir} -std=c++20
 Libs: -L${libdir} -l%s%s
-`, g.p, g.s.ImportPath, g.s.Library, libsPrivate)
+`, g.p, g.s.ImportPath, g.s.cppLibrary(), libsPrivate)
 }

@@ -5,6 +5,7 @@
 package bindcmd
 
 import (
+	"fmt"
 	"go/ast"
 	"go/importer"
 	"go/parser"
@@ -298,6 +299,77 @@ func Echo(n Node) Node { return n }
 	_, err := extractNativeSchema(bound, imports, nil, "")
 	if err == nil || !strings.Contains(err.Error(), "recursive collection type") {
 		t.Fatalf("collection-only recursive error = %v", err)
+	}
+}
+
+func TestNativeSchemaNamedCollectionsKeepPointerProjection(t *testing.T) {
+	const srcTmpl = `package p
+
+type IntList []*int32
+type IntPair [2]*int32
+type IntMap map[string]*int32
+
+func %sList(v IntList) {}
+func %sPair(v IntPair) {}
+func %sMap(v IntMap) {}
+func %sList(v IntList) {}
+func %sPair(v IntPair) {}
+func %sMap(v IntMap) {}
+`
+	for _, tc := range []struct {
+		name     string
+		first    string
+		second   string
+		nullable string
+	}{
+		{name: "nullable first", first: "ANullable", second: "ZNonNil", nullable: "ANullable"},
+		{name: "non-nil first", first: "ANonNil", second: "ZNullable", nullable: "ZNullable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A LoGOs *int32 element is a non-nil pointer unless an opt
+			// fact marks it *int32? (nullable, nil element allowed).
+			factsText := "logos-facts 3\n"
+			for _, suffix := range []string{"List", "Pair", "Map"} {
+				factsText += fmt.Sprintf("opt %s%s P0.E\n", tc.nullable, suffix)
+			}
+			facts, err := parseLogosFacts([]byte(factsText))
+			if err != nil {
+				t.Fatal(err)
+			}
+			imports := importer.Default()
+			src := fmt.Sprintf(srcTmpl, tc.first, tc.first, tc.first, tc.second, tc.second, tc.second)
+			bound := checkSource(t, imports, src)
+			s, err := extractNativeSchema(bound, imports, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			nonNilPrefix := tc.first
+			if tc.nullable == tc.first {
+				nonNilPrefix = tc.second
+			}
+			byName := map[string]*bindFunc{}
+			for _, fn := range s.Funcs {
+				byName[fn.Name] = fn
+			}
+			for _, suffix := range []string{"List", "Pair", "Map"} {
+				nullableFn := byName[tc.nullable+suffix]
+				nonNilFn := byName[nonNilPrefix+suffix]
+				if nullableFn == nil || nonNilFn == nil || len(nullableFn.Params) != 1 || len(nonNilFn.Params) != 1 {
+					t.Fatalf("%s funcs = %v, %v", suffix, nullableFn, nonNilFn)
+				}
+				nullable := nullableFn.Params[0].Type
+				nonNil := nonNilFn.Params[0].Type
+				if nullable.Elem == nil || nullable.Elem.Kind != kindOption {
+					t.Fatalf("%s nullable element = %+v, want kindOption", suffix, nullable.Elem)
+				}
+				if nonNil.Elem == nil || nonNil.Elem.Kind != kindNonNilPtr {
+					t.Fatalf("%s non-nil element = %+v, want kindNonNilPtr", suffix, nonNil.Elem)
+				}
+				if nullable == nonNil || nullable.Key == nonNil.Key {
+					t.Fatalf("%s projections interned together: nullable=%p %q nonNil=%p %q", suffix, nullable, nullable.Key, nonNil, nonNil.Key)
+				}
+			}
+		})
 	}
 }
 
@@ -1037,4 +1109,73 @@ int main(void) {
 			}
 		})
 	}
+}
+
+func TestCCodegenUnionNoneVariantCompiles(t *testing.T) {
+	const src = `package p
+
+type None struct{}
+
+type Value struct{ X string }
+
+type Outcome interface{}
+
+func Echo(o Outcome) Outcome { return o }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Outcome 0000 example.com/p.None\nunionmember Outcome 0001 example.com/p.Value\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	art := generateCBindings(s)
+	header := string(art.Header)
+	source := string(art.Source)
+	if n := strings.Count(header, "LOGOS_P_OUTCOME_NONE = 0"); n != 1 {
+		t.Fatalf("LOGOS_P_OUTCOME_NONE definition count = %d, want 1:\n%s", n, header)
+	}
+	for _, want := range []string{"LOGOS_P_OUTCOME_NONE_2 = 1", "LOGOS_P_OUTCOME_VALUE = 2"} {
+		if !strings.Contains(header, want) {
+			t.Errorf("C header missing %q:\n%s", want, header)
+		}
+	}
+	if n := strings.Count(source, "case LOGOS_P_OUTCOME_NONE_2:"); n < 2 {
+		t.Errorf("C source NONE_2 case count = %d, want at least 2 (free and codec):\n%s", n, source)
+	}
+	if !strings.Contains(source, "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;") {
+		t.Errorf("C source missing codec decode assignment %q:\n%s", "out->tag = (logos_p_Outcome_tag_t)LOGOS_P_OUTCOME_NONE_2;", source)
+	}
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler on PATH")
+	}
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{art.HeaderName: art.Header, art.SourceName: art.Source} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	runBindSubprocess(t, dir, cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-c", filepath.Join(dir, art.SourceName), "-o", filepath.Join(dir, "companion.o"))
+	cppArt := generateCppBindings(s)
+	for name, data := range map[string][]byte{cppArt.HeaderName: cppArt.Header, cppArt.CHeaderName: cppArt.CHeader} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainCpp := filepath.Join(dir, "main.cpp")
+	if err := os.WriteFile(mainCpp, []byte("#include \"logos_p.hpp\"\nint main() { logos::p::None n; (void)n; return 0; }\n"), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	cxx, err := exec.LookPath("c++")
+	if err != nil {
+		cxx, err = exec.LookPath("g++")
+	}
+	if err != nil {
+		t.Skip("no C++ compiler on PATH")
+	}
+	runBindSubprocess(t, dir, cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", dir, mainCpp)
 }

@@ -30,6 +30,8 @@ type nativeBuildOutput struct {
 	bridge         []byte
 }
 
+const stagedCompanionName = "logos_bind_companion.c"
+
 func isNativeTarget(target string) bool {
 	switch target {
 	case "c", "cpp", "rust", "python", "nodejs":
@@ -113,14 +115,16 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 		nodeArt = generateNodeJSBindings(schema)
 	}
 	if format != "source" {
+		library := schema.Library
 		var extraFiles map[string][]byte
 		var extraArgs []string
 		switch target {
 		case "cpp":
 			cArt := generateCBindings(schema)
+			library = schema.cppLibrary()
 			extraFiles = map[string][]byte{
-				cArt.HeaderName: cArt.Header,
-				cArt.SourceName: cArt.Source,
+				cArt.HeaderName:     cArt.Header,
+				stagedCompanionName: cArt.Source,
 			}
 		case "nodejs":
 			extraFiles = map[string][]byte{"napi_shim.c": nodeArt.NapiShimC}
@@ -129,7 +133,7 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 				extraArgs = append(extraArgs, "-ldflags=-extldflags=-Wl,-undefined,dynamic_lookup")
 			}
 		}
-		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, schema.Library, roots, bridgeSrc, extraFiles, extraArgs)
+		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, library, roots, bridgeSrc, extraFiles, extraArgs)
 		if err != nil {
 			return err
 		}
@@ -269,6 +273,9 @@ func buildNativeBridge(
 	if len(extraBuildArgs) > 0 && extraBuildArgs[0] == "nodejs-addon" {
 		outName = library + ".node"
 		extraBuildArgs = extraBuildArgs[1:]
+	}
+	if goos == "windows" && format == "shared" && len(extraFiles) > 0 {
+		extraBuildArgs = append([]string{"-ldflags=-extldflags=-Wl,--export-all-symbols"}, extraBuildArgs...)
 	}
 	outPath := filepath.Join(work, "out", outName)
 	args := []string{"build", "-buildmode=" + buildMode, "-trimpath", "-buildvcs=false"}
