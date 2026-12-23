@@ -6,15 +6,18 @@ package bindcmd
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 )
 
 type cppArtifacts struct {
 	HeaderName  string
 	CHeaderName string
+	CSourceName string
 	PkgCfgName  string
 	Header      []byte
 	CHeader     []byte
+	CSource     []byte
 	PkgConfig   []byte
 }
 
@@ -33,6 +36,7 @@ type cppGen struct {
 	handleDefs strings.Builder
 	funcDefs   strings.Builder
 	usedTypes  map[string]bool
+	goos       string
 }
 
 var cppReservedWords = map[string]bool{
@@ -94,14 +98,23 @@ func uniqueCppIdents(names []string, reserved map[string]bool) []string {
 }
 
 func generateCppBindings(s *nativeSchema) *cppArtifacts {
+	return generateCppBindingsForTarget(s, runtime.GOOS)
+}
+
+func generateCppBindingsForTarget(s *nativeSchema, goos string) *cppArtifacts {
 	cArt := generateCBindings(s)
+	ns := cppIdent(s.PkgName)
+	if s.HasCustomPrefix {
+		ns = cppIdent(s.CPrefix)
+	}
 	g := &cppGen{
 		s:          s,
 		p:          s.CPrefix,
-		ns:         cppIdent(s.PkgName),
+		ns:         ns,
 		codecIDs:   map[string]int{},
 		emittedDef: map[string]bool{},
 		usedTypes:  map[string]bool{},
+		goos:       goos,
 	}
 	for _, sd := range s.Structs {
 		tName := cppTypeIdent(sd.Name)
@@ -143,11 +156,64 @@ func generateCppBindings(s *nativeSchema) *cppArtifacts {
 	return &cppArtifacts{
 		HeaderName:  hdrName,
 		CHeaderName: cArt.HeaderName,
+		CSourceName: cArt.SourceName,
 		PkgCfgName:  pcName,
 		Header:      []byte(g.renderHeader()),
 		CHeader:     cArt.Header,
+		CSource:     cArt.Source,
 		PkgConfig:   []byte(g.renderPkgConfig()),
 	}
+}
+
+func validateCppSchema(s *nativeSchema) error {
+	for _, ud := range s.Unions {
+		bt := s.typeByKey["union:"+ud.Named.String()]
+		if bt == nil {
+			continue
+		}
+		for _, v := range bt.Union.Variants {
+			if cppTypeReachesUnion(v.Type, ud.Name, map[string]bool{}) {
+				return fmt.Errorf("recursive closed union %s cannot be bound to C++", ud.Name)
+			}
+		}
+	}
+	return nil
+}
+
+func cppTypeReachesUnion(t *bindType, target string, visited map[string]bool) bool {
+	if t == nil {
+		return false
+	}
+	switch t.Kind {
+	case kindOption, kindNonNilPtr, kindArray, kindSlice:
+		return cppTypeReachesUnion(t.Elem, target, visited)
+	case kindMap:
+		return cppTypeReachesUnion(t.MapKey, target, visited) || cppTypeReachesUnion(t.Elem, target, visited)
+	case kindUnion:
+		if t.Union.Name == target {
+			return true
+		}
+		if visited[t.Key] {
+			return false
+		}
+		visited[t.Key] = true
+		for _, v := range t.Union.Variants {
+			if cppTypeReachesUnion(v.Type, target, visited) {
+				return true
+			}
+		}
+	case kindStruct:
+		if visited[t.Key] {
+			return false
+		}
+		visited[t.Key] = true
+		for _, f := range t.Struct.Fields {
+			if cppTypeReachesUnion(f.Type, target, visited) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (g *cppGen) unionNeedsWrappers(ud *unionDef) bool {
@@ -764,7 +830,10 @@ func (g *cppGen) emitFastCppImpl(dst *strings.Builder, op *bindFunc, tryQualName
 
 func (g *cppGen) emitWireCppImpl(dst *strings.Builder, op *bindFunc, tryQualName, cvSuffix, retT, sigParams string, pNames []string) {
 	fmt.Fprintf(dst, "\ninline ::logos::ffi::Result<%s> %s(%s)%s {\n", retT, tryQualName, sigParams, cvSuffix)
-	dst.WriteString("\tuint8_t in_stack[1024];\n\t::logos::ffi::WireWriter w(in_stack, sizeof(in_stack));\n")
+	if op.WithContext {
+		fmt.Fprintf(dst, "\tif (!detail::accepts_cancel_token(token)) {\n\t\treturn ::logos::ffi::Result<%s>::err(detail::foreign_cancel_token_error());\n\t}\n", retT)
+	}
+	dst.WriteString("\tuint8_t in_stack[1024] = {};\n\t::logos::ffi::WireWriter w(in_stack, sizeof(in_stack));\n")
 	if op.Recv != nil {
 		fmt.Fprintf(dst, "\tif (!w.u64(id_)) {\n\t\treturn ::logos::ffi::Result<%s>::err(::logos::ffi::Error{::logos::ffi::ErrorCode::WireError, \"failed to encode receiver\"});\n\t}\n", retT)
 	}
@@ -808,7 +877,10 @@ func (g *cppGen) emitWireCppImpl(dst *strings.Builder, op *bindFunc, tryQualName
 func (g *cppGen) emitStreamCppImpl(dst *strings.Builder, op *bindFunc, tryQualName, cvSuffix, retT, sigParams string, pNames []string) {
 	ecid := g.ensureCppCodec(op.Stream.Elem)
 	fmt.Fprintf(dst, "\ninline ::logos::ffi::Result<%s> %s(%s)%s {\n", retT, tryQualName, sigParams, cvSuffix)
-	dst.WriteString("\tuint8_t in_stack[1024];\n\t::logos::ffi::WireWriter w(in_stack, sizeof(in_stack));\n")
+	if op.WithContext {
+		fmt.Fprintf(dst, "\tif (!detail::accepts_cancel_token(token)) {\n\t\treturn ::logos::ffi::Result<%s>::err(detail::foreign_cancel_token_error());\n\t}\n", retT)
+	}
+	dst.WriteString("\tuint8_t in_stack[1024] = {};\n\t::logos::ffi::WireWriter w(in_stack, sizeof(in_stack));\n")
 	if op.Recv != nil {
 		fmt.Fprintf(dst, "\tif (!w.u64(id_)) {\n\t\treturn ::logos::ffi::Result<%s>::err(::logos::ffi::Error{::logos::ffi::ErrorCode::WireError, \"failed to encode receiver\"});\n\t}\n", retT)
 	}
@@ -1179,6 +1251,7 @@ public:
 	~CancelToken() noexcept { close(); }
 
 	uint64_t raw_id() const noexcept { return id_; }
+	bool owned_by(CancelFn cancel_fn) const noexcept { return cancel_fn_ == cancel_fn; }
 	void cancel() const noexcept {
 		if (id_ != 0 && cancel_fn_ != nullptr) {
 			cancel_fn_(id_);
@@ -1365,6 +1438,12 @@ inline ::logos::ffi::Error take_wire_error(int32_t st, uint8_t* ptr, size_t len,
 
 inline void cancel_token_fn(uint64_t id) noexcept { __CPREFIX___token_cancel(id); }
 inline void close_token_fn(uint64_t id) noexcept { __CPREFIX___token_close(id); }
+inline bool accepts_cancel_token(const ::logos::ffi::CancelToken& token) noexcept {
+	return token.raw_id() == 0 || token.owned_by(&cancel_token_fn);
+}
+inline ::logos::ffi::Error foreign_cancel_token_error() {
+	return ::logos::ffi::Error{::logos::ffi::ErrorCode::InvalidHandle, "foreign cancellation token"};
+}
 
 struct StreamOps {
 	static int32_t next_item(uint64_t id, uint8_t* scratch, size_t cap, uint8_t** out_ptr, size_t* out_len, uint8_t* present) noexcept {
@@ -1441,6 +1520,10 @@ struct StreamOps {
 }
 
 func (g *cppGen) renderPkgConfig() string {
+	libsPrivate := ""
+	if g.goos == "linux" {
+		libsPrivate = "\nLibs.private: -pthread -ldl"
+	}
 	return fmt.Sprintf(`prefix=${pcfiledir}/..
 includedir=${prefix}/include
 libdir=${prefix}/lib
@@ -1449,6 +1532,6 @@ Name: %s-cpp
 Description: LoGOs C++20 bindings for %s
 Version: 0.1.0
 Cflags: -I${includedir} -std=c++20
-Libs: -L${libdir} -l%s
-`, g.p, g.s.ImportPath, g.s.Library)
+Libs: -L${libdir} -l%s%s
+`, g.p, g.s.ImportPath, g.s.Library, libsPrivate)
 }

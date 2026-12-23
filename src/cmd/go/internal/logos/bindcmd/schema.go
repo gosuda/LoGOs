@@ -113,27 +113,28 @@ type bindFunc struct {
 }
 
 type nativeSchema struct {
-	PkgName        string
-	ImportPath     string
-	CPrefix        string
-	TypePrefix     string
-	Library        string
-	IsLogos        bool
-	Structs        []*structDef
-	Unions         []*unionDef
-	Handles        []*handleDef
-	Funcs          []*bindFunc
-	AllOps         []*bindFunc
-	HasContext     bool
-	HasStreams     bool
-	PkgImports     map[string]string
-	typeByKey      map[string]*bindType
-	resolvingNamed map[string]bool
-	structMap      map[string]*structDef
-	unionMap       map[string]*unionDef
-	handleMap      map[string]*handleDef
-	factsByPath    map[string]*logosPkgFacts
-	importer       types.Importer
+	PkgName         string
+	ImportPath      string
+	CPrefix         string
+	TypePrefix      string
+	Library         string
+	HasCustomPrefix bool
+	IsLogos         bool
+	Structs         []*structDef
+	Unions          []*unionDef
+	Handles         []*handleDef
+	Funcs           []*bindFunc
+	AllOps          []*bindFunc
+	HasContext      bool
+	HasStreams      bool
+	PkgImports      map[string]string
+	typeByKey       map[string]*bindType
+	resolvingNamed  map[string]bool
+	structMap       map[string]*structDef
+	unionMap        map[string]*unionDef
+	handleMap       map[string]*handleDef
+	factsByPath     map[string]*logosPkgFacts
+	importer        types.Importer
 }
 
 func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPath map[string]*logosPkgFacts, customPrefix string) (*nativeSchema, error) {
@@ -143,25 +144,29 @@ func extractNativeSchema(pkg *types.Package, importer types.Importer, factsByPat
 	pkgFacts := factsByPath[pkg.Path()]
 	cPrefix := sanitizeCIdent(customPrefix)
 	typePrefix := pascalIdent(customPrefix)
+	library := "logos" + sanitizeCIdent(strings.ToLower(pkg.Name()))
 	if customPrefix == "" {
 		cPrefix = "logos_" + sanitizeCIdent(strings.ToLower(pkg.Name()))
 		typePrefix = pascalIdent(pkg.Name())
+	} else {
+		library = cPrefix
 	}
 	s := &nativeSchema{
-		PkgName:        pkg.Name(),
-		ImportPath:     pkg.Path(),
-		CPrefix:        cPrefix,
-		TypePrefix:     typePrefix,
-		Library:        "logos" + sanitizeCIdent(strings.ToLower(pkg.Name())),
-		IsLogos:        pkgFacts != nil && pkgFacts.isLogos,
-		PkgImports:     map[string]string{pkg.Path(): "target"},
-		typeByKey:      map[string]*bindType{},
-		resolvingNamed: map[string]bool{},
-		structMap:      map[string]*structDef{},
-		unionMap:       map[string]*unionDef{},
-		handleMap:      map[string]*handleDef{},
-		factsByPath:    factsByPath,
-		importer:       importer,
+		PkgName:         pkg.Name(),
+		ImportPath:      pkg.Path(),
+		CPrefix:         cPrefix,
+		TypePrefix:      typePrefix,
+		Library:         library,
+		HasCustomPrefix: customPrefix != "",
+		IsLogos:         pkgFacts != nil && pkgFacts.isLogos,
+		PkgImports:      map[string]string{pkg.Path(): "target"},
+		typeByKey:       map[string]*bindType{},
+		resolvingNamed:  map[string]bool{},
+		structMap:       map[string]*structDef{},
+		unionMap:        map[string]*unionDef{},
+		handleMap:       map[string]*handleDef{},
+		factsByPath:     factsByPath,
+		importer:        importer,
 	}
 
 	// Pass 1: classify exported non-generic types in target package into
