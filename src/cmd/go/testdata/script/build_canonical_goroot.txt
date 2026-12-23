@@ -191,7 +191,7 @@ go list -x -cover -export -f '{{.BuildID}}' cmp
 cmp stdout cmp-cover.id
 go build -x -cover -trimpath cmp
 ! stderr 'compile( |\.exe).* -p cmp '
-# Shared GOCACHE across drivers, in either order: each driver must match its isolated cold archive and build ID, and unlike IDs must not cross. logos primes go entries, so go after logos may hit a primed go entry without compiling; equivalence to the isolated go control proves it did not reuse the logos artifact.
+# Shared GOCACHE across drivers, in either order: each driver must match its isolated cold archive and build ID, and unlike IDs must not cross in either order, and each driver recompiling after the other proves its archive came from its own entry.
 env GOCACHE=$WORK/shared-go-first
 go build -x -o shared-go.a runtime
 stderr 'compile( |\.exe).* -p runtime '
@@ -229,7 +229,7 @@ cp stdout shared2-logos.id
 cmp -q shared2-logos.a logos.a
 cmp -q shared2-logos.id logos.id
 go build -x -o shared2-go.a runtime
-! stderr 'compile( |\.exe).* -p runtime '
+stderr 'compile( |\.exe).* -p runtime '
 go tool buildid shared2-go.a
 stdout '.+/.+'
 cp stdout shared2-go.id

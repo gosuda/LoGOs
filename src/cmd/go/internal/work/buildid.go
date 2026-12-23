@@ -221,7 +221,7 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 	// version strings. Use -x to set the language. Pretend to
 	// compile an empty file on standard input.
 	cmdline := str.StringList(cfg.BuildToolexec, name, "-###", "-x", language, "-c", "-")
-	cmd := exec.Command(cmdline[0], cmdline[1:]...)
+	cmd := b.backgroundSh.command(cmdline[0], cmdline[1:]...)
 	// Force untranslated output so that we see the string "version".
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.CombinedOutput()
@@ -636,6 +636,14 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 	return false
 }
 
+func (b *Builder) replayCompileOutput(a *Action, c cache.Cache) {
+	if a.early != nil {
+		a.early.replay = true
+		return
+	}
+	showStdout(b, c, a, "stdout")
+}
+
 func (b *Builder) useInstalledMain(a *Action, buildID, actionID string) bool {
 	if b.NeedExport || a.Mode != "build" || len(a.triggers) != 1 || a.triggers[0].Mode != "link" {
 		return false
@@ -668,14 +676,6 @@ func showLinkOutput(b *Builder, c cache.Cache, a *Action) {
 		showStdout(b, c, a, "link-diagnostics")
 	}
 	showStdout(b, c, a, "link-stdout")
-}
-
-func (b *Builder) replayCompileOutput(a *Action, c cache.Cache) {
-	if a.early != nil {
-		a.early.replay = true
-		return
-	}
-	showStdout(b, c, a, "stdout")
 }
 
 func showStdout(b *Builder, c cache.Cache, a *Action, key string) error {

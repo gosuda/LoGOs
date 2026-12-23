@@ -122,7 +122,7 @@ func (gcToolchain) gc(b *Builder, a *Action, archive string, importcfg, embedcfg
 	if symabis != "" {
 		defaultGcFlags = append(defaultGcFlags, "-symabis", symabis)
 	}
-	if b.exportOverlap {
+	if useEarlySymIdx() {
 		defaultGcFlags = append(defaultGcFlags, "-earlysymidx")
 	}
 
