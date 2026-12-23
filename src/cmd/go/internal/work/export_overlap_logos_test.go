@@ -22,12 +22,43 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"cmd/go/internal/cfg"
 )
 
 const overlapSource = "package producer\n//go:noinline\nfunc Probe(x int) int { return x + 42 }\n"
 
 type overlapBuild struct {
 	dir, cache, out string
+}
+
+func TestCanOverlapCompilesRejectsCacheProg(t *testing.T) {
+	t.Setenv("GODEBUG", "goexportoverlap=1")
+	oldCmdName, oldToolchain := cfg.CmdName, cfg.BuildToolchainName
+	oldMode, oldP := cfg.BuildBuildmode, cfg.BuildP
+	oldN, oldCover, oldLinkshared := cfg.BuildN, cfg.BuildCover, cfg.BuildLinkshared
+	oldToolexec, oldLogos := cfg.BuildToolexec, cfg.Logos
+	oldActiongraph, oldCacheprog := cfg.DebugActiongraph, cfg.GOCACHEPROG
+	t.Cleanup(func() {
+		cfg.CmdName, cfg.BuildToolchainName = oldCmdName, oldToolchain
+		cfg.BuildBuildmode, cfg.BuildP = oldMode, oldP
+		cfg.BuildN, cfg.BuildCover, cfg.BuildLinkshared = oldN, oldCover, oldLinkshared
+		cfg.BuildToolexec, cfg.Logos = oldToolexec, oldLogos
+		cfg.DebugActiongraph, cfg.GOCACHEPROG = oldActiongraph, oldCacheprog
+	})
+	cfg.CmdName, cfg.BuildToolchainName = "build", "gc"
+	cfg.BuildBuildmode, cfg.BuildP = "default", 2
+	cfg.BuildN, cfg.BuildCover, cfg.BuildLinkshared = false, false, false
+	cfg.BuildToolexec, cfg.Logos = nil, false
+	cfg.DebugActiongraph, cfg.GOCACHEPROG = "", ""
+	b := new(Builder)
+	if !b.canOverlapCompiles() {
+		t.Fatal("overlap rejected without GOCACHEPROG")
+	}
+	cfg.GOCACHEPROG = "cacheprog"
+	if b.canOverlapCompiles() {
+		t.Fatal("overlap accepted an external cache whose requests cannot use the build cancellation context")
+	}
 }
 
 func TestExportOverlap(t *testing.T) {

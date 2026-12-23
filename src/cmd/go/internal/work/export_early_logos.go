@@ -30,7 +30,7 @@ func useEarlySymIdx() bool {
 
 func (b *Builder) canOverlapCompiles() bool {
 	if goexportoverlap.Value() != "1" || openExportPipe == nil || cfg.CmdName != "build" || cfg.BuildToolchainName != "gc" ||
-		cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
+		cfg.GOCACHEPROG != "" || cfg.BuildP < 2 || cfg.BuildN || cfg.BuildCover || cfg.BuildLinkshared || len(cfg.BuildToolexec) != 0 ||
 		cfg.Logos || b.VetLogos || b.IsCmdList || b.NeedExport || b.NeedCompiledGoFiles || b.AllowErrors ||
 		cfg.DebugActiongraph != "" || strings.Contains(os.Args[0], "go_bootstrap") {
 		return false
