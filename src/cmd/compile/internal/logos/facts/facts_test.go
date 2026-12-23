@@ -37,7 +37,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 			{Interface: "I", Prefix: "Get"},
 		},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0001020304050607\n" +
 		"const C K\n" +
 		"ct-methods 1\n" +
@@ -111,7 +111,7 @@ func TestTaggedObjectRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(back, in) {
 		t.Fatalf("round trip mismatch:\n got %+v\nwant %+v", back, in)
 	}
-	bad := "logos-facts 3\nfingerprint 0001020304050607\nfn Foo@junk! Readonly\n"
+	bad := "logos-facts 4\nfingerprint 0001020304050607\nfn Foo@junk! Readonly\n"
 	if _, err := facts.Decode([]byte(bad)); err == nil || !strings.Contains(err.Error(), "bad object") {
 		t.Fatalf("Decode accepted a malformed tag: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestTaggedObjectRoundTrip(t *testing.T) {
 func TestEncodeNilHeaderOnly(t *testing.T) {
 	fp := goobj.FingerprintType{7, 6, 5, 4, 3, 2, 1, 0}
 	got := facts.Encode(fp, nil)
-	if string(got) != "logos-facts 3\nfingerprint 0706050403020100\n" {
+	if string(got) != "logos-facts 4\nfingerprint 0706050403020100\n" {
 		t.Fatalf("header-only Encode mismatch: %q", got)
 	}
 	back, err := facts.Decode(got)
@@ -142,7 +142,7 @@ func TestEncodeSkipsVacuousRecords(t *testing.T) {
 		Props:       []facts.PropFact{{Interface: "I"}, {Prefix: "Get"}},
 	}
 	got := facts.Encode(fp, in)
-	if string(got) != "logos-facts 3\nfingerprint 0100000000000000\n" {
+	if string(got) != "logos-facts 4\nfingerprint 0100000000000000\n" {
 		t.Fatalf("vacuous records not skipped: %q", got)
 	}
 	if _, err := facts.Decode(got); err != nil {
@@ -151,14 +151,14 @@ func TestEncodeSkipsVacuousRecords(t *testing.T) {
 }
 
 func TestDecodeRejects(t *testing.T) {
-	head := "logos-facts 3\nfingerprint 0001020304050607\n"
+	head := "logos-facts 4\nfingerprint 0001020304050607\n"
 	cases := []struct{ name, input, line string }{
 		{"empty", "", "line 1"},
 		{"wrong version", "logos-facts 2\nfingerprint 0001020304050607\n", "line 1"},
 		{"bad magic", "hello\n", "line 1"},
 		{"future method table", head + "ct-methods 2\n", "line 3"},
 		{"duplicate method table", head + "ct-methods 1\nct-methods 1\n", "line 4"},
-		{"missing fingerprint", "logos-facts 3\n", "line 2"},
+		{"missing fingerprint", "logos-facts 4\n", "line 2"},
 		{"bad fingerprint", head[:14] + "fingerprint zz\n", "line 2"},
 		{"short fingerprint", head[:14] + "fingerprint 00\n", "line 2"},
 		{"fingerprint missing hex", head[:14] + "fingerprint\n", "line 2"},
@@ -220,7 +220,7 @@ func TestDPathRoundTrip(t *testing.T) {
 			{Object: "C", Path: "R0.D.K"},
 		},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0300000000000000\n" +
 		"const C R0.D.K\n" +
 		"opt (*S).Get R0.D.FName\n" +
@@ -250,7 +250,7 @@ func TestDPathRoundTrip(t *testing.T) {
 }
 
 func TestDPathQualifierVsContainer(t *testing.T) {
-	in := "logos-facts 3\nfingerprint 0001020304050607\n" +
+	in := "logos-facts 4\nfingerprint 0001020304050607\n" +
 		"opt H R0.D\n" +
 		"opt H R0.E\n" +
 		"opt S.F R0.FD\n"
@@ -279,7 +279,7 @@ func TestGoPackageRecord(t *testing.T) {
 		Fns:         []facts.FnFact{{Object: "F", MayYield: true, HasMayYield: true}},
 	}
 	got := string(facts.Encode(fp, in))
-	want := "logos-facts 3\nfingerprint 0102030405060708\nfn F MayYield=1\nlang go\n"
+	want := "logos-facts 4\nfingerprint 0102030405060708\nfn F MayYield=1\nlang go\n"
 	if got != want {
 		t.Fatalf("Encode mismatch:\n got %q\nwant %q", got, want)
 	}
@@ -304,7 +304,7 @@ func TestGoPackageRecord(t *testing.T) {
 
 func TestFieldAccessorRoundTrip(t *testing.T) {
 	fp := goobj.FingerprintType{}
-	in := &facts.Facts{GoPackage: true, Fns: []facts.FnFact{{Object: "Handle.Label", Readonly: true, FieldAccessor: true}, {Object: "Handle.Refresh", Readonly: true}}}
+	in := &facts.Facts{GoPackage: true, Fns: []facts.FnFact{{Object: "Handle.Label", Readonly: true, FieldAccessor: true, ReceiverFieldWrite: true}, {Object: "Handle.Refresh", Readonly: true}}}
 	back, err := facts.Decode(facts.Encode(fp, in))
 	if err != nil || !reflect.DeepEqual(back, in) {
 		t.Fatalf("field accessor and readonly facts = %+v, %v", back, err)
@@ -323,7 +323,7 @@ func TestGoPackageRecordSingular(t *testing.T) {
 	if n != 1 {
 		t.Fatalf("Encode holds %d lang go records, want 1:\n%s", n, enc)
 	}
-	dup := "logos-facts 3\nfingerprint 0102030405060708\nlang go\nlang go\n"
+	dup := "logos-facts 4\nfingerprint 0102030405060708\nlang go\nlang go\n"
 	if _, err := facts.Decode([]byte(dup)); err == nil {
 		t.Fatalf("Decode accepted two lang go records, want rejection")
 	}
@@ -346,7 +346,7 @@ func TestMayYieldOnly(t *testing.T) {
 }
 
 func TestFnFlagNormalization(t *testing.T) {
-	back, err := facts.Decode([]byte("logos-facts 3\nfingerprint 0001020304050607\nfn S MayYield=0,ParamMutated=00AB\n"))
+	back, err := facts.Decode([]byte("logos-facts 4\nfingerprint 0001020304050607\nfn S MayYield=0,ParamMutated=00AB\n"))
 	if err != nil {
 		t.Fatalf("Decode failed: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestConformsRoundTrip(t *testing.T) {
 			{Type: "Wisp", IfacePath: "example.com/l/p", Iface: ""},
 		},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0200000000000000\n" +
 		"conforms Monster example.com/l/p Creature\n" +
 		"conforms Orc example.com/l/p Creature\n" +
@@ -549,7 +549,7 @@ func TestAssertEffectsWire(t *testing.T) {
 }
 
 func TestAssertKnownZeroVsUnknown(t *testing.T) {
-	knownZero := "logos-facts 3\nfingerprint 0001020304050607\nfn F AssertTP=0,AssertRTP=0\n"
+	knownZero := "logos-facts 4\nfingerprint 0001020304050607\nfn F AssertTP=0,AssertRTP=0\n"
 	back, err := facts.Decode([]byte(knownZero))
 	if err != nil {
 		t.Fatalf("Decode failed: %v", err)
@@ -557,7 +557,7 @@ func TestAssertKnownZeroVsUnknown(t *testing.T) {
 	if len(back.Fns) != 1 || !back.Fns[0].HasAssert || back.Fns[0].AssertTP != "0" || back.Fns[0].AssertRTP != "0" {
 		t.Fatalf("proven zero must survive as Known: %+v", back.Fns)
 	}
-	legacy := "logos-facts 3\nfingerprint 0001020304050607\nfn F Readonly\n"
+	legacy := "logos-facts 4\nfingerprint 0001020304050607\nfn F Readonly\n"
 	back, err = facts.Decode([]byte(legacy))
 	if err != nil {
 		t.Fatalf("Decode failed: %v", err)
@@ -582,8 +582,8 @@ func TestStableViewRoundTrip(t *testing.T) {
 	}
 }
 
-func TestFactsVersion3Cutover(t *testing.T) {
-	for _, v := range []string{"logos-facts 1", "logos-facts 2", "logos-facts 4"} {
+func TestFactsVersion4Cutover(t *testing.T) {
+	for _, v := range []string{"logos-facts 1", "logos-facts 2", "logos-facts 3"} {
 		_, err := facts.Decode([]byte(v + "\nfingerprint 0001020304050607\n"))
 		if err == nil || !strings.Contains(err.Error(), "unsupported version") {
 			t.Errorf("Decode(%q) err = %v, want unsupported version", v, err)
@@ -595,20 +595,20 @@ func TestFactsVersion3Cutover(t *testing.T) {
 		Fns:         []facts.FnFact{{Object: "F", Readonly: true}},
 	}
 	enc := facts.Encode(fp, in)
-	if !strings.HasPrefix(string(enc), "logos-facts 3\n") {
-		t.Fatalf("Encode header = %q, want logos-facts 3", enc)
+	if !strings.HasPrefix(string(enc), "logos-facts 4\n") {
+		t.Fatalf("Encode header = %q, want logos-facts 4", enc)
 	}
 	back, err := facts.Decode(enc)
 	if err != nil {
-		t.Fatalf("Decode(Encode v3) failed: %v", err)
+		t.Fatalf("Decode(Encode v4) failed: %v", err)
 	}
 	if len(back.Fns) != 1 || back.Fns[0].Object != "F" || !back.Fns[0].Readonly {
-		t.Fatalf("v3 round trip lost the fn fact: %+v", back.Fns)
+		t.Fatalf("v4 round trip lost the fn fact: %+v", back.Fns)
 	}
 }
 
 func TestAssertPairCompleteness(t *testing.T) {
-	head := "logos-facts 3\nfingerprint 0001020304050607\n"
+	head := "logos-facts 4\nfingerprint 0001020304050607\n"
 	cases := []struct{ name, line string }{
 		{"tp only", head + "fn F AssertTP=0\n"},
 		{"rtp only", head + "fn F AssertRTP=1\n"},
@@ -665,7 +665,7 @@ func TestLocksFactRoundTrip(t *testing.T) {
 			{Object: "(*Tank).Open", Effect: "releases", Path: "t.mu"},
 		},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0102030405060708\n" +
 		"locks (*Tank).Fill requires t.mu\n" +
 		"locks (*Tank).Open releases t.mu\n" +
@@ -693,7 +693,7 @@ func TestLocksFactRoundTrip(t *testing.T) {
 		"locks no!such requires mu\n",
 		"locks (*Tank).Fill requires t.mu\nallocfree Sum\n",
 	} {
-		full := "logos-facts 3\nfingerprint 0102030405060708\n" + bad
+		full := "logos-facts 4\nfingerprint 0102030405060708\n" + bad
 		if _, err := facts.Decode([]byte(full)); err == nil {
 			t.Errorf("Decode accepted %q", bad)
 		}
@@ -706,7 +706,7 @@ func TestAllocFreeFactRoundTrip(t *testing.T) {
 		Fingerprint: fp,
 		AllocFrees:  []facts.AllocFreeFact{{Object: "Sum"}, {Object: "(*Tank).Load"}},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0908070605040302\n" +
 		"allocfree (*Tank).Load\n" +
 		"allocfree Sum\n"
@@ -722,7 +722,7 @@ func TestAllocFreeFactRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(back.AllocFrees, wantBack) {
 		t.Errorf("round trip = %+v, want %+v", back.AllocFrees, wantBack)
 	}
-	full := "logos-facts 3\nfingerprint 0908070605040302\nallocfree no!such\n"
+	full := "logos-facts 4\nfingerprint 0908070605040302\nallocfree no!such\n"
 	if _, err := facts.Decode([]byte(full)); err == nil {
 		t.Error("Decode accepted a bad allocfree object")
 	}
@@ -734,7 +734,7 @@ func TestBareUnionFactRoundTrip(t *testing.T) {
 		Fingerprint: fp,
 		BareUnions:  []string{"Scalar", "Choice"},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0908070605040302\n" +
 		"unionbare Choice\n" +
 		"unionbare Scalar\n"
@@ -750,7 +750,7 @@ func TestBareUnionFactRoundTrip(t *testing.T) {
 		t.Errorf("round trip = %v, want %v", back.BareUnions, wantBack)
 	}
 	for _, bad := range []string{"unionbare no!such\n", "unionbare A B\n", "unionbare\n"} {
-		full := "logos-facts 3\nfingerprint 0908070605040302\n" + bad
+		full := "logos-facts 4\nfingerprint 0908070605040302\n" + bad
 		if _, err := facts.Decode([]byte(full)); err == nil {
 			t.Errorf("Decode accepted %q", bad)
 		}
@@ -829,7 +829,7 @@ func TestDualUseFactRoundTrip(t *testing.T) {
 		Fingerprint: fp,
 		DualUse:     []string{"Scalar", "Choice"},
 	}
-	want := "logos-facts 3\n" +
+	want := "logos-facts 4\n" +
 		"fingerprint 0908070605040302\n" +
 		"dualuse Choice\n" +
 		"dualuse Scalar\n"
@@ -845,7 +845,7 @@ func TestDualUseFactRoundTrip(t *testing.T) {
 		t.Errorf("round trip = %v, want %v", back.DualUse, wantBack)
 	}
 	for _, bad := range []string{"dualuse no!such\n", "dualuse A B\n", "dualuse\n", "dualuse D\ndualuse D\n"} {
-		full := "logos-facts 3\nfingerprint 0908070605040302\n" + bad
+		full := "logos-facts 4\nfingerprint 0908070605040302\n" + bad
 		if _, err := facts.Decode([]byte(full)); err == nil {
 			t.Errorf("Decode accepted %q", bad)
 		}

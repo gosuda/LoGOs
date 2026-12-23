@@ -56,6 +56,9 @@ func emitConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.
 		if name, ok := receiverPreservedName(pkg, info, d.decl); ok {
 			findOrCreateFnFact(f, name).ReceiverPreserved = true
 		}
+		if name, ok := receiverFieldWriteName(pkg, info, d.decl); ok {
+			findOrCreateFnFact(f, name).ReceiverFieldWrite = true
+		}
 	}
 }
 
@@ -106,6 +109,9 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 			if name, ok := receiverPreservedName(pkg, info, d); ok {
 				findOrCreateFnFact(f, name).ReceiverPreserved = true
 			}
+			if name, ok := receiverFieldWriteName(pkg, info, d); ok {
+				findOrCreateFnFact(f, name).ReceiverFieldWrite = true
+			}
 			if len(d.Body.List) != 1 {
 				continue
 			}
@@ -141,6 +147,133 @@ func goAccessorName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) 
 		return ""
 	}
 	return constFuncName(pkg, obj, sig)
+}
+
+// receiverFieldWriteName reports an exported method whose every write is a
+// direct receiver-field assignment and whose expressions have no calls except
+// pure builtins. Such a method can copy references into or between receiver
+// fields, but it cannot write through a reference already stored in the
+// receiver or captured input.
+func receiverFieldWriteName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, bool) {
+	obj, ok := lookupConstFunc(info, d, pkg)
+	if !ok || !obj.Exported() {
+		return "", false
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.Recv() == nil {
+		return "", false
+	}
+	recv, ok := info.Defs[d.Recv.Name].(*types2.Var)
+	if !ok {
+		return "", false
+	}
+	for _, stmt := range d.Body.List {
+		switch s := stmt.(type) {
+		case *syntax.AssignStmt:
+			lhs, ok := syntax.Unparen(s.Lhs).(syntax.Expr)
+			if !ok || s.Rhs == nil || !directReceiverField(info, lhs, recv) || !effectFreeExpr(info, s.Rhs) {
+				return "", false
+			}
+		case *syntax.ReturnStmt:
+			if s.Results != nil && !effectFreeExpr(info, s.Results) {
+				return "", false
+			}
+		default:
+			return "", false
+		}
+	}
+	return constFuncName(pkg, obj, sig), true
+}
+
+func directReceiverField(info *types2.Info, e syntax.Expr, recv *types2.Var) bool {
+	sel, ok := syntax.Unparen(e).(*syntax.SelectorExpr)
+	if !ok {
+		return false
+	}
+	rooted := false
+	switch base := syntax.Unparen(sel.X).(type) {
+	case *syntax.Name:
+		rooted = info.Uses[base] == recv
+	case *syntax.SelectorExpr:
+		if !directReceiverField(info, base, recv) {
+			return false
+		}
+		if t := info.TypeOf(base); t == nil || isPointerType(t) {
+			return false
+		}
+	default:
+		return false
+	}
+	if !rooted {
+		if _, ok := syntax.Unparen(sel.X).(*syntax.Name); ok {
+			return false
+		}
+	}
+	return inlineReceiverSelection(info, sel, rooted)
+}
+
+func inlineReceiverSelection(info *types2.Info, sel *syntax.SelectorExpr, rooted bool) bool {
+	selection := info.Selections[sel]
+	if selection == nil || selection.Kind() != types2.FieldVal {
+		return false
+	}
+	cur := selection.Recv()
+	if cur == nil {
+		return false
+	}
+	if isPointerType(cur) {
+		if !rooted {
+			return false
+		}
+		cur = types2.Unalias(cur).Underlying().(*types2.Pointer).Elem()
+	}
+	index := selection.Index()
+	if len(index) == 0 {
+		return false
+	}
+	for k, i := range index {
+		st, ok := types2.Unalias(cur).Underlying().(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
+		ft := st.Field(i).Type()
+		if k == len(index)-1 {
+			return true
+		}
+		if isPointerType(ft) {
+			return false
+		}
+		cur = ft
+	}
+	return false
+}
+
+func isPointerType(t types2.Type) bool {
+	_, ok := types2.Unalias(t).Underlying().(*types2.Pointer)
+	return ok
+}
+
+func effectFreeExpr(info *types2.Info, e syntax.Expr) bool {
+	pure := true
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if !pure {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			pure = false
+		case *syntax.CallExpr:
+			if !pureBuiltinCall(info, n) {
+				pure = false
+			}
+		case *syntax.Operation:
+			if n.Op == syntax.Recv {
+				pure = false
+			}
+		}
+		return pure
+	})
+	return pure
 }
 
 // receiverPreservedName reports an exported method whose body is a single

@@ -106,6 +106,7 @@ func stdlibParamProvenZero(path, object string, param int) bool {
 // user-controlled gcflag cannot forge them. Keep the small set of verified
 // receiver effects needed by chain ownership here instead.
 var logosStdlibReceiverPreserved = map[string]bool{
+	"os\x00(*File).Name": true,
 	"os\x00(*File).Stat": true,
 }
 

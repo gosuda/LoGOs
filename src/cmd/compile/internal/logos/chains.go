@@ -923,7 +923,7 @@ func (fl *fileLower) independentReceiverSeen(t types2.Type, fn *types2.Func, w r
 		if fn.LogosFieldAccessor || fn.LogosReceiverPreserved {
 			return true
 		}
-		return types2.LogosReferenceFree(w.mutated)
+		return types2.LogosReferenceFree(w.mutated) && fl.closeAvoidsReceiver(t, w)
 	}
 	if seen[fn] {
 		return false
@@ -1085,7 +1085,7 @@ func (fl *fileLower) closeAvoidsReceiver(t types2.Type, w receiverWrite) bool {
 			return false
 		}
 		if field != w.path[0] {
-			return w.fresh || inlineDisjoint(t, field, w) || disjointField(t, field, w.mutated, fl.originField(w.origin, t, field))
+			return w.fresh || inlineDisjoint(t, field, w) || disjointField(t, field, w, fl.originField(w.origin, t, field))
 		}
 		t, w = fl.descend(t, w)
 	}
@@ -1144,7 +1144,7 @@ func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.T
 		}
 		for _, j := range index {
 			if j != w.path[0] {
-				return w.fresh || inlineDisjoint(t, j, w) || disjointField(t, j, w.mutated, fl.originField(w.origin, t, j))
+				return w.fresh || inlineDisjoint(t, j, w) || disjointField(t, j, w, fl.originField(w.origin, t, j))
 			}
 			t, w = fl.descend(t, w)
 			if len(w.path) == 0 {
@@ -1249,10 +1249,10 @@ func inlineDisjoint(t types2.Type, j int, w receiverWrite) bool {
 	for k, i := range w.path {
 		ft := fieldStruct(cur).Field(i).Type()
 		subs = append(subs, ft)
+		if _, ptr := ft.Underlying().(*types2.Pointer); ptr {
+			return false
+		}
 		if k < len(w.path)-1 {
-			if _, ptr := ft.Underlying().(*types2.Pointer); ptr {
-				return false
-			}
 			cur = ft
 		}
 	}
@@ -1267,14 +1267,56 @@ func inlineDisjoint(t types2.Type, j int, w receiverWrite) bool {
 	})
 }
 
+// wholeFieldAvoidsInlineReceiver reports whether a pointer field known to
+// identify a whole object cannot overlap a receiver stored inline in another
+// object. A whole object can overlap inline storage only when its type
+// strictly contains that storage; equality is not enough because the receiver
+// is a field of a larger allocation. Terminal pointer receivers are not
+// inline storage: the pointer may identify the very object field holds.
+func wholeFieldAvoidsInlineReceiver(field types2.Type, t types2.Type, w receiverWrite, origin literalOrigin) bool {
+	if !origin.whole || !receiverEndsInline(t, w) {
+		return false
+	}
+	ptr, ok := field.Underlying().(*types2.Pointer)
+	if !ok {
+		return false
+	}
+	whole := stripTypeWrappers(ptr.Elem())
+	mutated := stripTypeWrappers(w.mutated)
+	return types2.Identical(whole, mutated) || !containsValue(whole, mutated)
+}
+
+func receiverEndsInline(t types2.Type, w receiverWrite) bool {
+	if len(w.path) == 0 {
+		return false
+	}
+	cur := t
+	for k, i := range w.path {
+		st, ok := structUnderlying(derefType(cur)).(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
+		ft := st.Field(i).Type()
+		if k == len(w.path)-1 {
+			return types2.Identical(stripTypeWrappers(ft), stripTypeWrappers(w.mutated))
+		}
+		cur = ft
+	}
+	return false
+}
+
 // disjointField reports whether field j of t cannot share storage with an
 // object of type mutated or anything reachable from it. Distinct field
 // indices separate only inline storage; pointers may alias across fields,
 // either holding the mutated object inline or pointing into its interior.
 // A pointer field whose origin is a whole object points into no other.
-func disjointField(t types2.Type, j int, mutated types2.Type, origin literalOrigin) bool {
+func disjointField(t types2.Type, j int, w receiverWrite, origin literalOrigin) bool {
 	owner := derefType(t)
 	field := fieldStruct(owner).Field(j).Type()
+	if wholeFieldAvoidsInlineReceiver(field, t, w, origin) {
+		return true
+	}
+	mutated := w.mutated
 	reached, ok := pointees(field, nil)
 	if !ok {
 		return false

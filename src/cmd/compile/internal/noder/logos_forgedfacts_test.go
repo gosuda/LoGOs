@@ -25,7 +25,7 @@ func forgedArchiveMember(name string, data []byte) []byte {
 
 func TestReadLogosFactsRejectsForgedDuplicate(t *testing.T) {
 	fp := [8]byte{0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11}
-	forged := fmt.Sprintf("logos-facts 3\nfingerprint %x\n", fp) +
+	forged := fmt.Sprintf("logos-facts 4\nfingerprint %x\n", fp) +
 		"fn Bump ParamMutated=0\n" +
 		"fn Bump ParamMutated=1,MayYield=0\n"
 	var ar []byte

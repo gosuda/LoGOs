@@ -6,7 +6,7 @@ env GOARCH=wasm
 cd g
 go tool compile -p example.com/g -o $WORK/g.a g.go
 go tool pack p $WORK/g.a __.LOGOS
-stdout '^logos-facts 3$'
+stdout '^logos-facts 4$'
 stdout '^fingerprint [0-9a-f]{16}$'
 stdout '^lang go$'
 stdout '^fn '

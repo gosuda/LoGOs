@@ -396,12 +396,13 @@ func (*Var) isDependency() {} // a variable may be a dependency of an initializa
 // An abstract method may belong to many interfaces due to embedding.
 type Func struct {
 	object
-	origin                 *Func // if non-nil, the Func from which this one was instantiated
-	hasPtrRecv_            bool  // only valid for methods that don't have a type yet; use hasPtrRecv() to read
-	nointerface            bool
-	logosReadonly          bool // loGo/s: readonly obligation for abstract methods, proven capability for concrete methods
-	LogosFieldAccessor     bool
-	LogosReceiverPreserved bool // loGo/s: verified input-state preservation imported through facts
+	origin                  *Func // if non-nil, the Func from which this one was instantiated
+	hasPtrRecv_             bool  // only valid for methods that don't have a type yet; use hasPtrRecv() to read
+	nointerface             bool
+	logosReadonly           bool // loGo/s: readonly obligation for abstract methods, proven capability for concrete methods
+	LogosFieldAccessor      bool
+	LogosReceiverPreserved  bool // loGo/s: verified input-state preservation imported through facts
+	LogosReceiverFieldWrite bool // loGo/s: writes are confined to receiver field storage
 
 	// logosAssert holds the loGo/s generic assertion effects (which type
 	// parameters flow into an assertion or type-switch target of the

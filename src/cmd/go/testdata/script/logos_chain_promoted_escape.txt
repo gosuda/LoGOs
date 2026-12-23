@@ -1,3 +1,7 @@
+cd negative
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Name'
+cd ..
 exec $GOROOT/bin/logos$GOEXE run .
 stdout '^replacement: seen=1 delivered=0 closes=0$'
 stdout '^embedded-value: seen=1 delivered=0 closes=0$'
@@ -41,6 +45,7 @@ stdout '^imported-getter: delivered=0 closed=true$'
 stdout '^imported-preserved: delivered=0 closed=true$'
 stdout '^stat-file: delivered=0 closed=true$'
 stdout '^promoted-setter: delivered=0 closes=1$'
+stdout '^promoted-shared: delivered=0 borrowed-open=true$'
 
 -- go.mod --
 module example.com/promoted
@@ -187,6 +192,19 @@ func (p *promotedSetter) invoke() { p.set() }
 
 type promotedSetterHolder struct{ resource promotedSetter }
 
+type sharedSlot struct{ *atomic.Int64 }
+
+func (s *sharedSlot) retarget() { s.Store(1) }
+
+type sharedSelectorCloser struct {
+	selector sharedSlot
+	slot     *atomic.Int64
+}
+
+var sharedSelectorFiles = [2]*os.File{os.Stdin, os.Stdin}
+
+func (c sharedSelectorCloser) Close() error { return sharedSelectorFiles[c.slot.Load()].Close() }
+
 var promotedSetterCloses atomic.Int64
 
 func (h promotedSetterHolder) Close() error {
@@ -269,6 +287,7 @@ func main() {
 	importedPreserved(ctx)
 	statFile(ctx)
 	promotedSetterCase(ctx)
+	promotedSharedCase(ctx)
 }
 
 func promotedSetterCase(ctx context.Context) {
@@ -281,6 +300,33 @@ func promotedSetterCase(ctx context.Context) {
 		panic(err)
 	}
 	fmt.Printf("promoted-setter: delivered=%d closes=%d\n", len(got), promotedSetterCloses.Load())
+}
+
+func promotedSharedCase(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		slot := new(atomic.Int64)
+		sharedSelectorFiles[0] = f
+		sharedSelectorFiles[1] = borrowed
+		w := sharedSelectorCloser{
+			selector: sharedSlot{slot},
+			slot:     slot,
+		}
+		w.selector.retarget()
+		if slot.Load() != 1 {
+			panic("retarget did not store")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("promoted-shared: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
 }
 
 func replacement(ctx context.Context) {
@@ -1089,6 +1135,37 @@ func statFile(ctx context.Context) {
 		panic(err)
 	}
 	fmt.Printf("stat-file: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+-- negative/go.mod --
+module example.com/promoted/negative
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative/main.lgo --
+package main
+
+import (
+	"context"
+	"os"
+
+	"example.com/promoted/handles"
+)
+
+type importedCloser struct{ h *handles.Handle }
+
+func (c importedCloser) Close() error { return c.h.File.Close() }
+
+func main() {
+	ctx := context.Background()
+	outside := importedCloser{&handles.Handle{File: os.Stdin, Next: os.Stdin}}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => outside).filter(w => {
+		w.h.Name()
+		return false
+	})
 }
 
 -- active/active.lgo --

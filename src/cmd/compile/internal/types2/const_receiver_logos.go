@@ -1310,10 +1310,23 @@ func (check *Checker) logosImportedReadonly(fn *Func) bool {
 	if fn == nil {
 		return false
 	}
-	if fn.LogosReadonly() {
+	if fn.LogosReadonly() || fn.LogosReceiverPreserved || fn.LogosFieldAccessor {
 		return true
 	}
-	if origin := fn.Origin(); origin != nil && origin != fn && origin.LogosReadonly() {
+	if origin := fn.Origin(); origin != nil && origin != fn && (origin.LogosReadonly() || origin.LogosReceiverPreserved || origin.LogosFieldAccessor) {
+		return true
+	}
+	return false
+}
+
+func logosReceiverFieldWrite(fn *Func) bool {
+	if fn == nil {
+		return false
+	}
+	if fn.LogosReceiverFieldWrite {
+		return true
+	}
+	if origin := fn.Origin(); origin != nil && origin != fn && origin.LogosReceiverFieldWrite {
 		return true
 	}
 	return false

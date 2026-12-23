@@ -24,6 +24,11 @@ type Box struct {
 	Name  string
 }
 
+type Inner struct{ Name string }
+type Outer struct{ *Inner }
+
+func computedName() string { return "computed" }
+
 func Sum(xs const []int) int {
 	total := 0
 	for _, v := range xs {
@@ -46,6 +51,14 @@ func (b *Box) Rename(n string) {
 
 func (b *Box) Count() int {
 	return len(b.Items)
+}
+
+func (b *Box) Computed() {
+	b.Name = computedName()
+}
+
+func (o *Outer) Promoted() {
+	o.Name = "promoted"
 }
 `
 	dir := t.TempDir()
@@ -115,7 +128,30 @@ func (b *Box) Count() int {
 	checkFn("Double", "1", false)
 	checkFn("(*Box).Rename", "", true)
 	checkFn("Sum", "", false)
-	checkFn("(*Box).Count", "", false)
+	count, ok := fns["(*Box).Count"]
+	if !ok {
+		t.Errorf("missing fn facts for (*Box).Count")
+	} else if count.ParamMutated != "" || count.ReceiverMutated {
+		t.Errorf("(*Box).Count mutation facts = %q/%t, want empty/false", count.ParamMutated, count.ReceiverMutated)
+	}
+	if !count.ReceiverPreserved {
+		t.Errorf("(*Box).Count ReceiverPreserved = false, want true")
+	}
+	if fns["(*Box).Rename"].ReceiverPreserved {
+		t.Errorf("(*Box).Rename ReceiverPreserved = true, want false")
+	}
+	if !fns["(*Box).Rename"].ReceiverFieldWrite {
+		t.Errorf("(*Box).Rename ReceiverFieldWrite = false, want true")
+	}
+	if !count.ReceiverFieldWrite {
+		t.Errorf("(*Box).Count ReceiverFieldWrite = false, want true")
+	}
+	if fns["(*Box).Computed"].ReceiverFieldWrite {
+		t.Errorf("(*Box).Computed ReceiverFieldWrite = true, want false")
+	}
+	if fns["(*Outer).Promoted"].ReceiverFieldWrite {
+		t.Errorf("(*Outer).Promoted ReceiverFieldWrite = true, want false")
+	}
 }
 
 func TestWriteCheckedAssertEffects(t *testing.T) {
@@ -279,6 +315,25 @@ func TestApplyFuncFactsReachablePrivateOrigin(t *testing.T) {
 	cloned, err := CloneWithOverlaysAndReadonly(pkg, nil, nil, records, nil, nil)
 	if err != nil || cloned != pkg {
 		t.Fatalf("declaration-only clone API replaced package: %p != %p (%v)", cloned, pkg, err)
+	}
+}
+
+func TestApplyFuncFactsMarksVerifiedStdlibReceiversWithoutFacts(t *testing.T) {
+	pkg := types2.NewPackage("os", "os")
+	pos := syntax.Pos{}
+	file := types2.NewNamed(types2.NewTypeName(pos, pkg, "File", nil), types2.NewStruct(nil, nil), nil)
+	nameReceiver := types2.NewVar(pos, pkg, "f", types2.NewPointer(file))
+	statReceiver := types2.NewVar(pos, pkg, "f", types2.NewPointer(file))
+	name := types2.NewFunc(pos, pkg, "Name", types2.NewSignatureType(nameReceiver, nil, nil, nil, nil, false))
+	stat := types2.NewFunc(pos, pkg, "Stat", types2.NewSignatureType(statReceiver, nil, nil, nil, nil, false))
+	file.AddMethod(name)
+	file.AddMethod(stat)
+	pkg.Scope().Insert(file.Obj())
+	if err := ApplyFuncFacts(pkg, nil); err != nil {
+		t.Fatal(err)
+	}
+	if !name.LogosReceiverPreserved || !stat.LogosReceiverPreserved {
+		t.Fatalf("verified os.File receiver methods lost metadata: Name=%t Stat=%t", name.LogosReceiverPreserved, stat.LogosReceiverPreserved)
 	}
 }
 

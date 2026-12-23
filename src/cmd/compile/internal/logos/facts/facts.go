@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version    = 3
+	Version    = 4
 	MemberName = "__.LOGOS"
 
 	arHeaderSize = 60
@@ -46,22 +46,23 @@ type ReadonlyFact struct {
 }
 
 type FnFact struct {
-	Object            string
-	AlwaysNilError    bool
-	ReceiverMutated   bool
-	ReceiverPreserved bool // method is verified not to mutate or replace externally visible input state
-	Readonly          bool
-	FieldAccessor     bool
-	AssertTP          string
-	AssertRTP         string
-	HasAssert         bool
-	ParamMutated      string
-	MayYield          bool
-	HasMayYield       bool
+	Object             string
+	AlwaysNilError     bool
+	ReceiverMutated    bool
+	ReceiverPreserved  bool // method is verified not to mutate or replace externally visible input state
+	ReceiverFieldWrite bool // method writes only receiver field storage with effect-free expressions
+	Readonly           bool
+	FieldAccessor      bool
+	AssertTP           string
+	AssertRTP          string
+	HasAssert          bool
+	ParamMutated       string
+	MayYield           bool
+	HasMayYield        bool
 }
 
 func (fn FnFact) MayYieldOnly() bool {
-	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.Readonly && fn.ParamMutated == ""
+	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.ReceiverFieldWrite && !fn.Readonly && fn.ParamMutated == ""
 }
 
 type PropFact struct {
@@ -337,6 +338,9 @@ func (fn FnFact) flags() string {
 	if fn.ReceiverPreserved {
 		add("ReceiverPreserved")
 	}
+	if fn.ReceiverFieldWrite {
+		add("ReceiverFieldWrite")
+	}
 	if fn.Readonly {
 		add("Readonly")
 	}
@@ -368,6 +372,8 @@ func (fn *FnFact) parseFlag(flag string) error {
 		fn.ReceiverMutated = true
 	case "ReceiverPreserved":
 		fn.ReceiverPreserved = true
+	case "ReceiverFieldWrite":
+		fn.ReceiverFieldWrite = true
 	case "Readonly":
 		fn.Readonly = true
 	case "FieldAccessor":

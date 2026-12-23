@@ -3078,7 +3078,9 @@ func (check *Checker) logosChainMethodReceiver(f *syntax.SelectorExpr, call *syn
 			check.logosDeferChainReadonlyCheck(method, call.Pos(), method.Name())
 		}
 	} else if !check.logosReceiverReadonly(method) {
-		check.errorf(call, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
+		if v == nil || !logosReceiverFieldWrite(method) {
+			check.errorf(call, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
+		}
 	}
 }
 
