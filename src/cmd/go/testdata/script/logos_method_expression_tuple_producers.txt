@@ -38,6 +38,10 @@ module example.com/methodexprtuple
 
 go 1.27
 
+require example.com/gdep v0.0.0
+
+replace example.com/gdep => ../gdep
+
 -- m/main.lgo --
 package main
 
@@ -45,6 +49,7 @@ import (
 	"fmt"
 
 	"example.com/methodexprtuple/dep"
+	"example.com/gdep"
 )
 
 type Box struct{ V int }
@@ -70,11 +75,10 @@ func localAliasPair() string {
 }
 
 func localScalarPair() string {
-	type Maybe int?
-	var a Maybe
+	var a int?
 	var b int
-	_, b = dep.ScalarPair()
-	a, b = dep.ScalarPair()
+	_, b = gdep.ScalarPair()
+	a, b = gdep.ScalarPair()
 	return fmt.Sprintf("%d:%d", a ?? -1, b)
 }
 
@@ -125,4 +129,18 @@ func (b Box) Use(o int?, a any) string {
 
 func (b Box) Keep(o int?, h hidden) string {
 	return fmt.Sprintf("%d:%d:%d", b.v, o ?? -1, h.v)
+}
+
+-- gdep/go.mod --
+module example.com/gdep
+
+go 1.27
+
+-- gdep/gdep.go --
+package gdep
+
+type hiddenInt = int
+
+func ScalarPair() (int, hiddenInt) {
+	return 8, 9
 }
