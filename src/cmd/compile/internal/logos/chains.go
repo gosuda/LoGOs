@@ -974,7 +974,8 @@ func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var, t t
 				return false
 			}
 			fn, method := fl.pkg.info.Uses[sel.Sel].(*types2.Func)
-			if !method {
+			selection := fl.pkg.info.Selections[sel]
+			if !method || selection == nil || selection.Kind() != types2.MethodVal || len(selection.Index()) == 0 {
 				ok = false
 				return false
 			}
@@ -992,14 +993,16 @@ func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var, t t
 					return false
 				}
 				path := fl.fieldPath(x)
-				typ := fl.pkg.info.TypeOf(sel.X)
-				if path == nil || typ == nil {
+				if path == nil {
 					ok = false
 					return false
 				}
 				next.path = slices.Concat(w.path, path)
-				next.mutated = derefType(typ)
 			}
+			index := selection.Index()
+			next.path = slices.Concat(next.path, index[:len(index)-1])
+			recvType := fn.Type().(*types2.Signature).Recv().Type()
+			next.mutated = derefType(recvType)
 			if !fl.independentReceiverSeen(t, fn, next, seen) {
 				ok = false
 			}
@@ -1029,8 +1032,12 @@ func (fl *fileLower) independentField(t types2.Type, path []int, origin literalO
 		if _, ptr := cur.Underlying().(*types2.Pointer); ptr && originLit(o.expr) == nil {
 			fresh = false
 		}
+		st, ok := structUnderlying(derefType(cur)).(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
 		o = fl.originField(o, cur, i)
-		cur = fieldStruct(cur).Field(i).Type()
+		cur = st.Field(i).Type()
 	}
 	if !types2.LogosReferenceFree(cur) {
 		return false

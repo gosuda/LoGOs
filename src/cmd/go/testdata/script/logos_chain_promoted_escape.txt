@@ -40,6 +40,7 @@ stdout '^generic-metadata: delivered=0 closed=true$'
 stdout '^imported-getter: delivered=0 closed=true$'
 stdout '^imported-preserved: delivered=0 closed=true$'
 stdout '^stat-file: delivered=0 closed=true$'
+stdout '^promoted-setter: delivered=0 closes=1$'
 
 -- go.mod --
 module example.com/promoted
@@ -171,6 +172,28 @@ func overwrite(dst *resource, src resource) { *dst = src }
 
 type cell struct{ id int }
 
+type promotedSetterFields struct {
+	pad   int
+	token int
+}
+
+const promotedToken = 1
+
+func (p *promotedSetterFields) set() { p.token = promotedToken }
+
+type promotedSetter struct{ promotedSetterFields }
+
+func (p *promotedSetter) invoke() { p.set() }
+
+type promotedSetterHolder struct{ resource promotedSetter }
+
+var promotedSetterCloses atomic.Int64
+
+func (h promotedSetterHolder) Close() error {
+	promotedSetterCloses.Add(1)
+	return nil
+}
+
 func (c *cell) replace(other cell) { *c = other }
 
 var interiorCloses, enclosingCloses [2]atomic.Int64
@@ -245,6 +268,19 @@ func main() {
 	importedGetter(ctx)
 	importedPreserved(ctx)
 	statFile(ctx)
+	promotedSetterCase(ctx)
+}
+
+func promotedSetterCase(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := promotedSetterHolder{resource: promotedSetter{promotedSetterFields{}}}
+		r.resource.invoke()
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("promoted-setter: delivered=%d closes=%d\n", len(got), promotedSetterCloses.Load())
 }
 
 func replacement(ctx context.Context) {
