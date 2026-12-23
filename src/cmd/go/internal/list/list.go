@@ -639,9 +639,12 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		ModResolveTests:    *listTest,
 		AutoVCS:            true,
 		SuppressBuildInfo:  !*listExport && !listJsonFields.needAny("Stale", "StaleReason"),
-		SuppressEmbedFiles: !*listExport && (logosStage == "" || *listFind) && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
+		SuppressEmbedFiles: !*listExport && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
 	}
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, pkgOpts, args)
+	if logosListNeedsLowered(pkgs) {
+		logosResolveEmbeds(pkgs)
+	}
 	if !*listE {
 		load.ReportLogosModuleDependencyErrors(pkgs)
 		w := 0
@@ -766,14 +769,9 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 
 		b.IsCmdList = true
 		b.NeedExport = *listExport
-		if logosStage != "" && !*listExport && !*listFind {
-			for _, p := range pkgs {
-				if p.Internal.LogosEject {
-					b.NeedExport = true
-					logosImplicitExport = true
-					break
-				}
-			}
+		if logosListNeedsLowered(pkgs) {
+			b.NeedExport = true
+			logosImplicitExport = true
 		}
 		b.NeedCompiledGoFiles = *listCompiled
 		if cfg.BuildCover {
@@ -809,22 +807,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 	var testHintsByPackage map[*load.Package]json.RawMessage
 	if *listTest && logosStage != "" {
 		logosFillCompiled(pkgs)
-		testHintsByPackage = make(map[*load.Package]json.RawMessage)
-		if !listJson || listJsonFields.needAny("LogosHints") {
-			for _, p := range pkgs {
-				if p.ForTest == "" || p.DepOnly || p.Standard || !p.IsLogos() {
-					continue
-				}
-				for _, dep := range p.Internal.Imports {
-					export := logosNativeExports[dep]
-					if export == "" {
-						export = dep.Export
-					}
-					exportsOf[dep.ImportPath] = export
-				}
-				testHintsByPackage[p] = logosHints(p, logosStage)
-			}
-		}
+		testHintsByPackage = logosTestHints(pkgs)
 	}
 
 	if *listTest || (cfg.BuildPGO == "auto" && len(cmdline) > 1) {
