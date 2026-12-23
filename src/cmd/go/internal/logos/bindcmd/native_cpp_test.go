@@ -90,6 +90,33 @@ func Echo(n Node) Node { return n }
 	}
 }
 
+func TestCppSchemaRejectsBoxedArrayOfEnclosingUnion(t *testing.T) {
+	const src = `package p
+
+type Node interface{}
+
+type Leaf struct{ S string }
+
+type Group struct{ Kids [2]Node }
+
+func Echo(n Node) Node { return n }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	facts, err := parseLogosFacts([]byte("logos-facts 3\nunionmember Node 0000 example.com/p.Leaf\nunionmember Node 0001 example.com/p.Group\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, map[string]*logosPkgFacts{bound.Path(): facts}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = validateCppSchema(s)
+	if err == nil || !strings.Contains(err.Error(), "recursive closed union Node cannot be bound to C++") {
+		t.Fatalf("validateCppSchema error = %v, want recursive union diagnostic", err)
+	}
+}
+
 func TestCppCodegenCustomPrefixOwnsNamespaceLibraryAndToken(t *testing.T) {
 	const src = `package client
 
@@ -678,6 +705,89 @@ int main() {
 	v::Node r = v::echo(n);
 	assert(std::holds_alternative<v::Group>(r));
 	const auto& rg = std::get<v::Group>(r);
+	assert(rg.kids.size() == 1);
+	assert(std::holds_alternative<v::Leaf>(rg.kids[0].child));
+	assert(std::get<v::Leaf>(rg.kids[0].child).s == "leaf");
+	std::puts("RECURSIVE_UNION_OK");
+	return 0;
+}
+`
+	driverDir := t.TempDir()
+	driverSrc := filepath.Join(driverDir, "main.cpp")
+	if err := os.WriteFile(driverSrc, []byte(driver), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	libDir := filepath.Join(out, "lib")
+	bin := filepath.Join(driverDir, "test_recursive")
+	runBindSubprocess(t, driverDir, gxx,
+		"-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2",
+		"-I", filepath.Join(out, "include"), driverSrc,
+		"-L", libDir, "-llogostree", "-Wl,-rpath,"+libDir, "-pthread",
+		"-o", bin,
+	)
+	if got := runBindSubprocess(t, driverDir, bin); !strings.Contains(got, "RECURSIVE_UNION_OK") {
+		t.Fatalf("unexpected recursive union output: %q", got)
+	}
+}
+
+func TestEndToEndCppRecursiveUnionAGroupZBranch(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping live recursive union test in -short mode")
+	}
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveCGO(t)
+	switch runtime.GOOS {
+	case "linux", "darwin":
+	default:
+		t.Skipf("skipping live g++ test on %s", runtime.GOOS)
+	}
+	gxx, err := exec.LookPath("g++")
+	if err != nil {
+		gxx, err = exec.LookPath("clang++")
+		if err != nil {
+			t.Skip("neither g++ nor clang++ on PATH")
+		}
+	}
+	logos := logosBinary(t)
+	modDir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod":     "module example.com/tree\n\ngo 1.27\n",
+		"logos.toml": "[build]\ncgo = \"forbid\"\n",
+		"tree.lgo": `package tree
+
+type Leaf struct{ S string }
+
+type ZBranch struct{ Child Node }
+
+type AGroup struct{ Kids []ZBranch }
+
+type Node interface{ Leaf | AGroup }
+
+func Echo(n Node) Node { return n }
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(modDir, name), []byte(content), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(t.TempDir(), "cpp-recursive")
+	runBindSubprocess(t, modDir, logos, "bind", "-target", "cpp", "-format", "shared", "-o", out, ".")
+	const driver = `#include "logos_tree.hpp"
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <variant>
+
+int main() {
+	namespace v = logos::tree;
+	v::ZBranch b;
+	b.child = v::Leaf{"leaf"};
+	v::AGroup g;
+	g.kids = {b};
+	v::Node n = g;
+	v::Node r = v::echo(n);
+	assert(std::holds_alternative<v::AGroup>(r));
+	const auto& rg = std::get<v::AGroup>(r);
 	assert(rg.kids.size() == 1);
 	assert(std::holds_alternative<v::Leaf>(rg.kids[0].child));
 	assert(std::get<v::Leaf>(rg.kids[0].child).s == "leaf");

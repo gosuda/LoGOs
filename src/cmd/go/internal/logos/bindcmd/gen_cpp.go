@@ -208,17 +208,28 @@ func validateCppSchema(s *nativeSchema) error {
 				deps[ft.Key] = true
 			}
 		}
+		var collectBoxedUnions func(*bindType)
+		collectBoxedUnions = func(ft *bindType) {
+			if ft == nil {
+				return
+			}
+			switch ft.Kind {
+			case kindUnion:
+				deps[ft.Key] = true
+			case kindOption, kindNonNilPtr, kindArray, kindSlice:
+				collectBoxedUnions(ft.Elem)
+			case kindMap:
+				collectBoxedUnions(ft.MapKey)
+				collectBoxedUnions(ft.Elem)
+			case kindStruct:
+				// Struct boundary stops descent.
+			}
+		}
 		switch t.Kind {
 		case kindStruct:
 			for _, f := range t.Struct.Fields {
 				if f.Boxed {
-					inner := f.Type
-					if inner != nil && inner.Kind == kindOption {
-						inner = inner.Elem
-					}
-					if inner != nil && inner.Kind == kindUnion {
-						deps[inner.Key] = true
-					}
+					collectBoxedUnions(f.Type)
 					continue
 				}
 				collect(f.Type)
@@ -227,6 +238,8 @@ func validateCppSchema(s *nativeSchema) error {
 			for _, v := range t.Union.Variants {
 				if !v.Boxed {
 					collect(v.Type)
+				} else {
+					collectBoxedUnions(v.Type)
 				}
 			}
 		}

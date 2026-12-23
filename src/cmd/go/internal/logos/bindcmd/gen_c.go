@@ -19,25 +19,26 @@ type cArtifacts struct {
 }
 
 type cGen struct {
-	s           *nativeSchema
-	p           string
-	upperP      string
-	typeNames   map[string]string
-	codecIDs    map[string]int
-	fwdDecls    strings.Builder
-	typeDefs    strings.Builder
-	freeProtos  strings.Builder
-	freeDefs    strings.Builder
-	codecProt   strings.Builder
-	codecDefs   strings.Builder
-	extProtos   strings.Builder
-	apiProtos   strings.Builder
-	apiDefs     strings.Builder
-	emittedDef  map[string]bool
-	emittingDef map[string]bool
-	emittedMap  map[string]bool
-	opNames     map[*bindFunc]string
-	unionTags   map[string][]string
+	s            *nativeSchema
+	p            string
+	upperP       string
+	typeNames    map[string]string
+	codecIDs     map[string]int
+	fwdDecls     strings.Builder
+	typeDefs     strings.Builder
+	freeProtos   strings.Builder
+	freeDefs     strings.Builder
+	codecProt    strings.Builder
+	codecDefs    strings.Builder
+	extProtos    strings.Builder
+	apiProtos    strings.Builder
+	apiDefs      strings.Builder
+	emittedDef   map[string]bool
+	emittingDef  map[string]bool
+	emittedMap   map[string]bool
+	deferredDefs []*bindType
+	opNames      map[*bindFunc]string
+	unionTags    map[string][]string
 }
 
 var cReservedWords = map[string]bool{
@@ -165,6 +166,7 @@ func generateCBindings(s *nativeSchema) *cArtifacts {
 			cg.emitTypeDef(op.Stream.Elem)
 		}
 	}
+	cg.flushDeferredDefs()
 	// Deferred map entry bodies (after value structs/unions are complete).
 	for _, op := range s.AllOps {
 		for _, p := range op.Params {
@@ -403,8 +405,9 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		}
 		body.WriteString("\tfree(v->data);\n\tv->data = NULL;\n\tv->len = 0;\n}\n")
 		cg.freeDefs.WriteString(body.String())
-		// Now ensure struct/union Elem gets defined as well.
-		cg.emitTypeDef(t.Elem)
+		if t.Elem.Kind == kindStruct || t.Elem.Kind == kindUnion {
+			cg.queueDeferredDef(t.Elem)
+		}
 
 	case kindArray:
 		cg.emitTypeDef(t.Elem)
@@ -421,9 +424,6 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 
 	case kindMap:
 		cg.emitTypeDef(t.MapKey)
-		if t.Elem.Kind != kindStruct && t.Elem.Kind != kindUnion {
-			cg.emitTypeDef(t.Elem)
-		}
 		cg.emittedDef[t.Key] = true
 		ct := cg.cTypeName(t)
 		stem := strings.TrimSuffix(ct, "_t")
@@ -433,7 +433,7 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 		fmt.Fprintf(&cg.typeDefs, "typedef struct {\n\t%s *entries;\n\tsize_t len;\n} %s;\n", entryType, ct)
 		fn := cg.cFreeFuncName(t)
 		fmt.Fprintf(&cg.freeProtos, "void %s(%s *v);\n", fn, ct)
-		cg.emitTypeDef(t.Elem)
+		cg.queueDeferredDef(t.Elem)
 
 	case kindOption:
 		cg.emitTypeDef(t.Elem)
@@ -586,6 +586,23 @@ func (cg *cGen) emitTypeDef(t *bindType) {
 	default:
 		cg.emittedDef[t.Key] = true
 		_ = cg.cTypeName(t)
+	}
+}
+
+func (cg *cGen) queueDeferredDef(t *bindType) {
+	if t == nil {
+		return
+	}
+	cg.deferredDefs = append(cg.deferredDefs, t)
+}
+
+func (cg *cGen) flushDeferredDefs() {
+	for len(cg.deferredDefs) > 0 {
+		batch := cg.deferredDefs
+		cg.deferredDefs = nil
+		for _, t := range batch {
+			cg.emitTypeDef(t)
+		}
 	}
 }
 

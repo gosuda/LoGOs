@@ -260,6 +260,13 @@ func (s *nativeSchema) cppLibrary() string {
 	return s.Library
 }
 
+func (s *nativeSchema) rustLibrary() string {
+	if s.HasCustomPrefix {
+		return s.CPrefix
+	}
+	return s.Library
+}
+
 func (s *nativeSchema) assignOp(bf *bindFunc) {
 	bf.OpID = len(s.AllOps)
 	if bf.WithContext {

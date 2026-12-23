@@ -89,6 +89,61 @@ func Answer() int32 { return 42 }
 	}
 }
 
+func TestRustCustomPrefixesUseDistinctLibraryNames(t *testing.T) {
+	imports := importer.Default()
+	bound := checkSource(t, imports, `package vault
+func Answer() int32 { return 42 }
+`)
+	seen := make(map[string]bool)
+	for _, prefix := range []string{"west", "east"} {
+		s, err := extractNativeSchema(bound, sourceImporter{imports, bound}, nil, prefix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lib := s.rustLibrary()
+		if lib != prefix {
+			t.Errorf("rustLibrary() = %q, want custom prefix %q", lib, prefix)
+		}
+		if seen[lib] {
+			t.Errorf("rustLibrary() = %q for prefix %q was already seen", lib, prefix)
+		}
+		seen[lib] = true
+		art := generateRustBindings(s, "static")
+		buildRs := string(art.BuildRs)
+		for _, want := range []string{
+			"lib" + prefix + ".a",
+			"static=" + prefix,
+			"dylib=" + prefix,
+		} {
+			if !strings.Contains(buildRs, want) {
+				t.Errorf("Rust build.rs for prefix %q missing %q:\n%s", prefix, want, buildRs)
+			}
+		}
+		if got := nativeLibraryFilename("linux", "static", lib, ""); got != "lib"+prefix+".a" {
+			t.Errorf("nativeLibraryFilename(linux, static) = %q, want %q", got, "lib"+prefix+".a")
+		}
+		if got := nativeLibraryFilename("linux", "shared", lib, ""); got != "lib"+prefix+".so" {
+			t.Errorf("nativeLibraryFilename(linux, shared) = %q, want %q", got, "lib"+prefix+".so")
+		}
+		out := t.TempDir()
+		libDir := filepath.Join(out, "lib")
+		if err := os.MkdirAll(libDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		stale := filepath.Join(libDir, "lib"+prefix+".a")
+		if err := os.WriteFile(stale, []byte("stale"), 0o666); err != nil {
+			t.Fatal(err)
+		}
+		built := &nativeBuildOutput{bridge: []byte("package bridge\n")}
+		if err := writeRustTarget(out, "source", s, built); err == nil || !strings.Contains(err.Error(), stale) {
+			t.Fatalf("source regeneration error = %v, want stale native library %q diagnostic", err, stale)
+		}
+	}
+	if len(seen) != 2 {
+		t.Errorf("got %d distinct rust libraries %v, want 2", len(seen), seen)
+	}
+}
+
 func rustTestSchema(t *testing.T) *nativeSchema {
 	t.Helper()
 	imports := importer.Default()

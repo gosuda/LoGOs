@@ -807,7 +807,7 @@ fn main() {
         }
     }
 }
-`, format, g.s.Library, g.s.Library, g.s.Library)
+`, format, g.s.rustLibrary(), g.s.rustLibrary(), g.s.rustLibrary())
 }
 
 func (g *rustGen) renderLibRs() string {

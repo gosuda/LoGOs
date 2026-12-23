@@ -108,6 +108,8 @@ func runNative(ctx context.Context, target, format, pattern, output string) erro
 				cArt.HeaderName:     cArt.Header,
 				stagedCompanionName: cArt.Source,
 			}
+		} else if target == "rust" {
+			library = schema.rustLibrary()
 		}
 		libPath, err := buildNativeBridge(ctx, work, goos, goarch, format, schema.ImportPath, library, roots, bridgeSrc, extraFiles, nil)
 		if err != nil {
@@ -323,11 +325,12 @@ func writeCppTarget(output, format string, schema *nativeSchema, built *nativeBu
 func writeRustTarget(output, format string, schema *nativeSchema, built *nativeBuildOutput) error {
 	art := generateRustBindings(schema, format)
 	if format == "source" {
+		rustLib := schema.rustLibrary()
 		for _, name := range []string{
-			"lib" + schema.Library + ".a",
-			"lib" + schema.Library + ".so",
-			"lib" + schema.Library + ".dylib",
-			schema.Library + ".dll",
+			"lib" + rustLib + ".a",
+			"lib" + rustLib + ".so",
+			"lib" + rustLib + ".dylib",
+			rustLib + ".dll",
 		} {
 			path := filepath.Join(output, "lib", name)
 			if _, err := os.Stat(path); err == nil {
