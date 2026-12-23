@@ -1078,7 +1078,13 @@ func (fc *funcLower) lowerOptionalCleanup(call *syntax.CallExpr, w optDeferGoWor
 		}
 	}
 	calleeT := cat(gen(w.lv), gen(accSuffix))
-	if d.earlyInterface && len(call.ArgList) != 0 {
+	projected := d.earlyInterface && len(call.ArgList) != 0
+	if d.embeddedPtr && !projected {
+		if sel, ok := calleeN.(*syntax.SelectorExpr); ok {
+			plan.early = append(plan.early, fc.pointerPathCheck(cpos, sel.X, d))
+		}
+	}
+	if projected {
 		base := calleeN.(*syntax.SelectorExpr).X
 		if d.accessible {
 			tmp := fc.nextFun()

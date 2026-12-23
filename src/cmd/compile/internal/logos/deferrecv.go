@@ -27,7 +27,6 @@ import (
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
-	"internal/buildcfg"
 )
 
 func (fc *funcLower) methodSelection(call *syntax.CallExpr) (*syntax.SelectorExpr, *types2.Selection, bool) {
@@ -101,7 +100,7 @@ type receiverDecision struct {
 	promoted, accessible, embeddedPtr bool
 	earlyInterface, ordered           bool
 	interfacePath                     []string
-	pointerOffsets                    []uintptr
+	embeddedPath                      []int
 	suffix                            []capturePiece
 	infer, refused, generic           bool
 	outerPointer                      bool
@@ -145,24 +144,13 @@ func (fc *funcLower) deferredReceiver(call *syntax.CallExpr, mode deferMode, opt
 		d.outerPointer = isPtrType(outer)
 		d.accessible = true
 		d.earlyInterface = d.ordered && methodRecvIsInterface(obj)
-		sizes := types2.SizesFor("gc", buildcfg.GOARCH)
-		offset := int64(0)
 		for _, i := range index[:len(index)-1] {
 			t := stripTypeWrappers(outer)
 			if ptr, ok := t.(*types2.Pointer); ok {
 				t = stripTypeWrappers(ptr.Elem())
 			}
 			field := t.Underlying().(*types2.Struct).Field(i)
-			st := t.Underlying().(*types2.Struct)
-			fields := make([]*types2.Var, st.NumFields())
-			for j := range fields {
-				fields[j] = st.Field(j)
-			}
-			offset += sizes.Offsetsof(fields)[i]
-			if isPtrType(field.Type()) {
-				d.pointerOffsets = append(d.pointerOffsets, uintptr(offset))
-				offset = 0
-			}
+			d.embeddedPath = append(d.embeddedPath, i)
 			if d.earlyInterface && (fl.ct != nil || opt != nil) {
 				d.interfacePath = append(d.interfacePath, field.Name())
 			}
@@ -267,7 +255,12 @@ func (fc *funcLower) planMethodRecv(pos syntax.Pos, plan *callPlan, call *syntax
 	plan.typeArgs = append(plan.typeArgs, d.suffix...)
 	plan.inferMethod = d.infer
 	fc.materializePromoted(plan, call)
-	if d.earlyInterface && len(call.ArgList) != 0 && (outerIsPtr || addrable || d.embeddedPtr) {
+	projected := d.earlyInterface && len(call.ArgList) != 0 && (outerIsPtr || addrable || d.embeddedPtr)
+	if d.embeddedPtr && !projected {
+		plan.recv.bindEarly = true
+		plan.early = append(plan.early, fc.pointerPathCheck(pos, nameOf(pos, plan.recv.single), d))
+	}
+	if projected {
 		fc.projectPrivateInterface(pos, plan, d)
 	}
 }
@@ -629,22 +622,18 @@ func methodShape(sig *types2.Signature) (typeNames []string, fn string, witnesse
 	return
 }
 
-func (fc *funcLower) pointerPathCheck(pos syntax.Pos, base string, d receiverDecision) syntax.Stmt {
+func (fc *funcLower) pointerPathCheck(pos syntax.Pos, base syntax.Expr, d receiverDecision) syntax.Stmt {
 	fl := fc.fl
-	var target syntax.Expr = nameOf(pos, base)
-	if !d.outerPointer {
-		target = addrOf(pos, target)
-	}
-	args := make([]syntax.Expr, 0, 1+len(d.pointerOffsets))
-	args = append(args, target)
-	for _, offset := range d.pointerOffsets {
-		args = append(args, litOf(pos, fmt.Sprint(offset), syntax.IntLit))
+	args := make([]syntax.Expr, 0, 1+len(d.embeddedPath))
+	args = append(args, base)
+	for _, field := range d.embeddedPath {
+		args = append(args, litOf(pos, fmt.Sprint(field), syntax.IntLit))
 	}
 	var fn syntax.Expr
 	if fl.ct != nil {
-		fn = fl.ctPkgSelector(pos, rtImportPath, "FollowPointers")
+		fn = fl.ctPkgSelector(pos, rtImportPath, "FollowFields")
 	} else {
-		fn = rtSel(pos, "FollowPointers")
+		fn = rtSel(pos, "FollowFields")
 	}
 	return exprStmtOf(pos, callOf(pos, fn, args))
 }
@@ -663,8 +652,8 @@ func (fc *funcLower) projectPrivateInterface(pos syntax.Pos, plan *callPlan, d r
 	var rethrowFun syntax.Expr
 	var guard syntax.Stmt
 	var pathCheck []syntax.Stmt
-	if len(d.pointerOffsets) != 0 {
-		pathCheck = append(pathCheck, fc.pointerPathCheck(pos, base, d))
+	if d.embeddedPtr {
+		pathCheck = append(pathCheck, fc.pointerPathCheck(pos, nameOf(pos, base), d))
 	}
 	if fl.ct != nil {
 		plan.early = append(plan.early,
@@ -733,7 +722,7 @@ func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallEx
 	sel := syntax.Unparen(unindexedCallee(call.Fun)).(*syntax.SelectorExpr)
 	var plan callPlan
 	original, _, ok := w.methodSelection(signature)
-	if d.ordered && (ok || d.earlyInterface) {
+	if (d.ordered || d.embeddedPtr) && (ok || d.earlyInterface) {
 		pointer := d.outerPointer
 		address := ok && !pointer && exprAddressable(w.fl.pkg.info, original.X)
 		if d.earlyInterface && d.accessible {
@@ -742,7 +731,11 @@ func (w ctWalker) capturePromoted(pos syntax.Pos, call, signature *syntax.CallEx
 			sel.X = addrOf(sel.X.Pos(), sel.X)
 		}
 		pre = append(pre, w.cleanupBind(&sel.X))
-		if d.earlyInterface && !d.accessible && len(call.ArgList) > 0 && (!ok || pointer || address || d.embeddedPtr) {
+		projected := d.earlyInterface && !d.accessible && len(call.ArgList) > 0 && (!ok || pointer || address || d.embeddedPtr)
+		if d.embeddedPtr && !projected {
+			pre = append(pre, w.pointerPathCheck(pos, sel.X, d))
+		}
+		if projected {
 			plan.isMethod, plan.method = true, sel.Sel.Value
 			plan.recv.single = sel.X.(*syntax.Name).Value
 			plan.fun = capturePiece{expr: sel, capture: true, typ: w.fl.pkg.info.TypeOf(signature.Fun)}

@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
-	"unsafe"
 )
 
 // Site records one error-propagation site: the file and line where a ?
@@ -45,15 +44,35 @@ func RecoverInto(dst *any) { *dst = recover() }
 
 func Throw(v any) { panic(v) }
 
-func FollowPointers[T any](base *T, offsets ...uintptr) {
-	ptr := unsafe.Pointer(base)
-	for _, offset := range offsets {
-		ptr = *(*unsafe.Pointer)(unsafe.Add(ptr, offset))
-		if ptr == nil {
-			var zero *byte
-			_ = *zero
+// FollowFields walks an embedded field path and panics on the first nil
+// pointer it must traverse. Reflection keeps the probe independent of the
+// host layout when lowered source is ejected and built for another target;
+// the field names may be unexported, but IsNil and traversal remain defined.
+func FollowFields[T any](base T, fields ...int) {
+	v := reflect.ValueOf(base)
+	for _, field := range fields {
+		for v.Kind() == reflect.Pointer {
+			if v.IsNil() {
+				nilPointerPanic()
+			}
+			v = v.Elem()
 		}
+		if !v.IsValid() {
+			nilPointerPanic()
+		}
+		v = v.Field(field)
 	}
+	for v.Kind() == reflect.Pointer {
+		if v.IsNil() {
+			nilPointerPanic()
+		}
+		v = v.Elem()
+	}
+}
+
+func nilPointerPanic() {
+	var zero *byte
+	_ = *zero
 }
 
 // Join combines two errors, matching errors.Join semantics. The lowering
