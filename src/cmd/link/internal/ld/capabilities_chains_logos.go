@@ -104,6 +104,7 @@ func (g *capGraph) depth(s loader.Sym) int {
 type capRole struct {
 	dep  string
 	wall bool
+	wrap bool
 }
 
 type capBlame struct {
@@ -136,6 +137,20 @@ func (g *capGraph) blamedChains(sink loader.Sym, role func(loader.Sym) capRole) 
 		u := queue[0]
 		queue = queue[1:]
 		if dep := role(u).dep; dep != "" {
+			expanded := false
+			for _, p := range g.preds[u] {
+				if _, seen := tails[p]; seen || g.depths[p] == 0 {
+					continue
+				}
+				if rp := role(p); !rp.wall && rp.dep == dep && rp.wrap {
+					tails[p] = capTail{next: u, dist: tails[u].dist + 1}
+					queue = append(queue, p)
+					expanded = true
+				}
+			}
+			if expanded {
+				continue
+			}
 			g.consider(best, dep, u, tails[u].dist)
 			continue
 		}

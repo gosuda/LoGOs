@@ -24,7 +24,15 @@ func (r *retentionResult) Close() error {
 	return nil
 }
 
-func completedStage(t *testing.T, exit string) (iter.Seq2[*retentionResult, error], map[string]weak.Pointer[stagePayload]) {
+type stageWork = func(context.Context, *stagePayload) (*retentionResult, bool, error)
+
+type stageKind struct {
+	name     string
+	fromSeq  func(context.Context, int, iter.Seq[*stagePayload], stageWork) iter.Seq2[*retentionResult, error]
+	fromChan func(context.Context, int, <-chan *stagePayload, stageWork) iter.Seq2[*retentionResult, error]
+}
+
+func completedStage(t *testing.T, kind stageKind, exit string) (iter.Seq2[*retentionResult, error], map[string]weak.Pointer[stagePayload]) {
 	t.Helper()
 	source, callback, consumer, parent := new(stagePayload), new(stagePayload), new(stagePayload), new(stagePayload)
 	refs := map[string]weak.Pointer[stagePayload]{
@@ -51,7 +59,7 @@ func completedStage(t *testing.T, exit string) (iter.Seq2[*retentionResult, erro
 	}
 	var seq iter.Seq2[*retentionResult, error]
 	if exit == "complete" {
-		seq = GroupSeq[*stagePayload, *retentionResult, CloseResult[*retentionResult]](ctx, 2, func(yield func(*stagePayload) bool) {
+		seq = kind.fromSeq(ctx, 2, func(yield func(*stagePayload) bool) {
 			yield(nil)
 			runtime.KeepAlive(source)
 		}, work)
@@ -61,7 +69,7 @@ func completedStage(t *testing.T, exit string) (iter.Seq2[*retentionResult, erro
 		ch <- new(stagePayload)
 		ch <- source
 		close(ch)
-		seq = GroupChan[*stagePayload, *retentionResult, CloseResult[*retentionResult]](ctx, 2, ch, work)
+		seq = kind.fromChan(ctx, 2, ch, work)
 	}
 	consumeStage(t, seq, consumer, exit)
 	if exit != "complete" {
@@ -115,27 +123,45 @@ func liveStagePayloads[K comparable](refs map[K]weak.Pointer[stagePayload]) []K 
 	return live
 }
 
+func assertOnlyControlsLive(t *testing.T, seq iter.Seq2[*retentionResult, error], refs map[string]weak.Pointer[stagePayload]) {
+	t.Helper()
+	controls := make([]*stagePayload, len(refs))
+	held := make(map[int]weak.Pointer[stagePayload])
+	for i := range controls {
+		controls[i] = new(stagePayload)
+		held[i] = weak.Make(controls[i])
+	}
+	for range 3 {
+		runtime.GC()
+	}
+	live := len(liveStagePayloads(held))
+	retained := liveStagePayloads(refs)
+	runtime.KeepAlive(controls)
+	runtime.KeepAlive(seq)
+	t.Logf("live payloads: iterator %d/%d, control %d/%d", len(retained), len(refs), live, len(held))
+	if live != len(held) || len(retained) != 0 {
+		t.Errorf("retained %v; want only the controls live", retained)
+	}
+}
+
 func TestGroupStageReleasesFinishedIterator(t *testing.T) {
-	for _, exit := range []string{"complete", "stop", "panic"} {
-		t.Run(exit, func(t *testing.T) {
-			seq, refs := completedStage(t, exit)
-			controls := make([]*stagePayload, len(refs))
-			held := make(map[int]weak.Pointer[stagePayload])
-			for i := range controls {
-				controls[i] = new(stagePayload)
-				held[i] = weak.Make(controls[i])
-			}
-			for range 3 {
-				runtime.GC()
-			}
-			live := len(liveStagePayloads(held))
-			retained := liveStagePayloads(refs)
-			runtime.KeepAlive(controls)
-			runtime.KeepAlive(seq)
-			t.Logf("live payloads: iterator %d/%d, control %d/%d", len(retained), len(refs), live, len(held))
-			if live != len(held) || len(retained) != 0 {
-				t.Errorf("retained %v; want only the controls live", retained)
-			}
-		})
+	for _, kind := range []stageKind{
+		{
+			"ordered",
+			GroupSeq[*stagePayload, *retentionResult, CloseResult[*retentionResult]],
+			GroupChan[*stagePayload, *retentionResult, CloseResult[*retentionResult]],
+		},
+		{
+			"unordered",
+			GroupSeqUnordered[*stagePayload, *retentionResult, CloseResult[*retentionResult]],
+			GroupChanUnordered[*stagePayload, *retentionResult, CloseResult[*retentionResult]],
+		},
+	} {
+		for _, exit := range []string{"complete", "stop", "panic"} {
+			t.Run(kind.name+"/"+exit, func(t *testing.T) {
+				seq, refs := completedStage(t, kind, exit)
+				assertOnlyControlsLive(t, seq, refs)
+			})
+		}
 	}
 }

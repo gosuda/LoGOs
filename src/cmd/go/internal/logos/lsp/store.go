@@ -19,9 +19,10 @@ import (
 )
 
 type document struct {
-	uri     string
-	version int
-	text    *text
+	uri       string
+	version   int
+	text      *text
+	publisher string
 }
 
 type unit struct {
@@ -38,7 +39,8 @@ type unit struct {
 	// outsideUsed records mirrors admitted by the latest consumer overlay; guarded by store.mu.
 	outsideUsed map[string]bool
 
-	gen int
+	gen    int
+	lowGen int
 
 	hints   json.RawMessage
 	hintsOK bool
@@ -89,6 +91,7 @@ func (s *store) putLocked(path string, doc *document) {
 		return
 	}
 	delete(s.oversized, path)
+	doc.publisher = ""
 	s.docs[path] = doc
 	s.touchLocked(path)
 }
@@ -329,6 +332,54 @@ func (s *store) unitFor(path string) *unit {
 	return s.units[filepath.Dir(path)]
 }
 
+func (s *store) currentPublisherLocked(doc *document, path string) *unit {
+	u := s.units[doc.publisher]
+	if u == nil || u.dirty || u.retry || !u.paths[path] {
+		return nil
+	}
+	return u
+}
+
+func (p *Proxy) currentFilePublisherLocked(path string) *unit {
+	lw := p.files[path]
+	if lw == nil || !lw.fresh {
+		return nil
+	}
+	u := p.st.units[lw.publisher]
+	if u == nil {
+		u = p.st.unitFor(path)
+	}
+	if u == nil || lw.gen != u.lowGen || u.dirty || u.retry || !u.paths[path] {
+		return nil
+	}
+	return u
+}
+
+func (p *Proxy) rehomeLocked() {
+	var dirs []string
+	for path, lw := range p.files {
+		if !lw.fresh || p.st.units[lw.publisher] != nil {
+			continue
+		}
+		if dirs == nil {
+			dirs = slices.Sorted(maps.Keys(p.st.units))
+		}
+		for _, dir := range dirs {
+			u := p.st.units[dir]
+			if u.dirty || u.retry || u.lowGen == 0 || !u.paths[path] {
+				continue
+			}
+			if doc := p.st.docs[path]; doc != nil && doc.publisher == lw.publisher {
+				doc.publisher = dir
+			}
+			next := *lw
+			next.publisher, next.gen = dir, u.lowGen
+			p.files[path] = &next
+			break
+		}
+	}
+}
+
 func (s *store) unitNeed() map[string]bool {
 	need := make(map[string]bool)
 	for _, u := range s.units {
@@ -459,6 +510,7 @@ func (p *Proxy) ensure(ctx context.Context) {
 		p.st.flights[dir] = done
 		u := p.st.units[dir]
 		u.dirty, u.retry = false, false
+		u.lowGen = 0
 		u.hints, u.hintsOK = nil, false
 		u.diags, u.diagVersions = nil, nil
 		buffers, versions := p.overlayLocked(u)
@@ -574,30 +626,57 @@ func (p *Proxy) apply(u *unit, result compileResult, versions map[string]int) bo
 	u.hints, u.hintsOK = result.hints, result.hintsOK
 	p.st.lastPublishedGen = max(p.st.lastPublishedGen, u.gen) + 1
 	u.gen = p.st.lastPublishedGen
+	u.lowGen = u.gen
+	previous := u.paths
 	u.paths = make(map[string]bool, len(low.Files)+len(low.Missing))
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, f := range low.Files {
 		lw, ok := fresh[f.Path]
+		doc := p.st.docs[f.Path]
+		owner := p.st.unitFor(f.Path)
+		if doc != nil && owner != u {
+			version, captured := versions[f.Path]
+			if !captured || version != doc.version || !bytes.Equal(doc.text.data, f.Src) || p.st.currentPublisherLocked(doc, f.Path) == owner {
+				u.paths[f.Path] = true
+				continue
+			}
+		} else if doc == nil && owner != nil && owner != u && p.currentFilePublisherLocked(f.Path) == owner {
+			u.paths[f.Path] = true
+			continue
+		}
 		if !ok || lw != nil && (p.st.docs[lw.virt] != nil || p.st.oversized[lw.virt] != nil || p.untrackedReservedLocked(lw.virt)) {
 			delete(p.files, f.Path)
 			continue
 		}
 		u.paths[f.Path] = true
 		if lw == nil {
-			p.staleLocked(f.Path)
+			p.staleFromLocked(u, f.Path)
 			continue
 		}
-		doc := p.st.docs[f.Path]
-		lw.fresh = doc == nil || bytes.Equal(doc.text.data, f.Src)
+		lw.fresh = doc == nil || owner != u || bytes.Equal(doc.text.data, f.Src)
+		if doc != nil {
+			if lw.fresh {
+				doc.publisher = u.dir
+			} else {
+				doc.publisher = ""
+			}
+		}
 		lw.gen = u.gen
+		lw.publisher = u.dir
 		p.files[f.Path] = lw
 	}
 	for _, path := range low.Missing {
 		u.paths[path] = true
-		p.staleLocked(path)
+		p.staleFromLocked(u, path)
 	}
-	p.pruneLocked(p.st.unitNeed())
+	need := p.st.unitNeed()
+	for path := range need {
+		if (u.retry || previous[path]) && !u.paths[path] && p.st.unitFor(path) == u {
+			p.staleFromLocked(u, path)
+		}
+	}
+	p.pruneLocked(need)
 	return true
 }
 
@@ -631,6 +710,18 @@ func (p *Proxy) countSnapshots() snapshotCountsResult {
 		out[dir] = len(set)
 	}
 	return snapshotCountsResult{Dirs: out, DiagCache: len(p.srvDiags)}
+}
+
+func (p *Proxy) staleFromLocked(u *unit, path string) {
+	if doc := p.st.docs[path]; doc != nil {
+		if publisher := p.st.currentPublisherLocked(doc, path); publisher != nil && publisher != u {
+			return
+		}
+		doc.publisher = ""
+	} else if publisher := p.currentFilePublisherLocked(path); publisher != nil && publisher != u {
+		return
+	}
+	p.staleLocked(path)
 }
 
 func (p *Proxy) staleLocked(path string) {

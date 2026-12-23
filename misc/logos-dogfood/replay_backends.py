@@ -27,6 +27,7 @@ from run import (
     file_hash,
     git,
     obj,
+    oracle_query,
     prepare_source,
     save_report,
     toolchain_identity,
@@ -202,9 +203,14 @@ def make_command(profile: Replay, stage: str, binary: Path) -> tuple[str, ...]:
 
 
 def make_environment(
-    profile: Replay, binary: Path, modules: Path, cache: Path, tmpdir: Path
+    profile: Replay,
+    binary: Path,
+    modules: Path,
+    cache: Path,
+    tmpdir: Path,
+    oracle: dict[str, object] | None = None,
 ) -> dict[str, str]:
-    env = environment(profile.case, binary, modules, cache, 1)
+    env = environment(profile.case, binary, modules, cache, 1, oracle)
     env.update(
         TMPDIR=str(tmpdir),
         GOMEMLIMIT=os.environ.get("GOMEMLIMIT", "256MiB"),
@@ -324,7 +330,11 @@ def source_identity() -> dict[str, str]:
 
 
 def identities(
-    tools: dict[str, Path], options: Options, profile: Replay, phase: str
+    tools: dict[str, Path],
+    options: Options,
+    profile: Replay,
+    phase: str,
+    oracle: dict[str, object] | None = None,
 ) -> dict[str, object]:
     result: dict[str, object] = {}
     for stage, binary in tools.items():
@@ -334,6 +344,7 @@ def identities(
             options.module_cache,
             options.cache_root / stage,
             options.tmpdir,
+            oracle,
         )
         log = options.out / "tools" / f"{phase}-{stage}"
         version = execute((str(binary), "version"), ROOT, env, log, 30)
@@ -429,7 +440,13 @@ def main() -> int:
     try:
         before_source = source_identity()
         report["source_before"] = before_source
-        before_tools = identities(tools, options, profiles[0], "before")
+        _, oracle = oracle_query(
+            tools["oracle"],
+            ROOT,
+            options.out / "tools" / "oracle-env",
+            options.cache_root / "oracle",
+        )
+        before_tools = identities(tools, options, profiles[0], "before", oracle)
         report["tools_before"] = before_tools
         save_report(target, report)
         for profile in profiles:
@@ -464,6 +481,7 @@ def main() -> int:
                     options.module_cache,
                     options.cache_root / stage,
                     options.tmpdir,
+                    oracle,
                 )
                 print(f"starting {profile.case.id}/{stage}", flush=True)
                 run = execute(
@@ -508,7 +526,7 @@ def main() -> int:
                 accepted=all(item["accepted"] is True for item in stages),
             )
             save_report(target, report)
-        after_tools = identities(tools, options, profiles[0], "after")
+        after_tools = identities(tools, options, profiles[0], "after", oracle)
         after_source = source_identity()
         unchanged = before_source == after_source and all(
             stable_identity(before_tools[stage]) == stable_identity(after_tools[stage])

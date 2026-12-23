@@ -132,6 +132,103 @@ func TestLowerRetryOnNextTrigger(t *testing.T) {
 	}
 }
 
+func TestLowerRetryPreservesOpenDependencyHover(t *testing.T) {
+	const a, b = "a/a.lgo", "b/b.lgo"
+	const bLgo = `package b
+
+import "example.com/m/a"
+
+func Load(path string) (string, error) {
+	data := a.Read(path)?
+	return data, nil
+}
+`
+	f := newFixture(t, map[string]string{a: aLgo, b: bLgo}, fixtureOptions{
+		Script: func(string) fakeScript { return fakeScript{Echo: true} },
+		Tune: func(f *fixture, o *Options) {
+			f.comp.setClosure(f.path("b"), f.path("a"))
+		},
+	})
+	change := func(rel, text string, version int) {
+		f.client.notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": f.uri(rel), "version": version},
+			"contentChanges": []any{map[string]any{"text": text}},
+		})
+	}
+	hover := func(rel, text string, wantFailure bool) {
+		t.Helper()
+		pos := findPos(t, text, "path)?", 0)
+		m := f.client.callMessage("textDocument/hover", positionParams(f.uri(rel), pos))
+		if wantFailure {
+			var failure struct{ Code int }
+			if err := json.Unmarshal(m.Error, &failure); err != nil || failure.Code != -32803 {
+				t.Fatalf("%s hover: result %s, error %s; want request failed", rel, m.Result, m.Error)
+			}
+			return
+		}
+		if len(m.Error) != 0 {
+			t.Fatalf("%s hover: %s", rel, m.Error)
+		}
+		sameJSON(t, rel+" mapped hover", m.Result, map[string]any{
+			"contents": map[string]any{"kind": "plaintext", "value": "stock hover"},
+			"range":    span(pos, len("path")),
+		})
+	}
+
+	f.open(b, 1)
+	hover(b, bLgo, false)
+	f.comp.setLowerError(f.path("a"), errLowerBoom)
+	f.open(a, 1)
+	hover(a, aLgo, true)
+	hover(b, bLgo, false)
+	f.comp.setLowerError(f.path("a"), nil)
+	hover(a, aLgo, false)
+	hover(b, bLgo, false)
+
+	const editedB = "// edited importer\n" + bLgo
+	f.comp.setLowerError(f.path("b"), errLowerBoom)
+	change(b, editedB, 2)
+	hover(b, editedB, true)
+	hover(a, aLgo, false)
+
+	// A's own failed edit must invalidate its mapping even while B retains A.
+	const editedA = "// edited dependency\n\n" + aLgo
+	f.comp.setLowerError(f.path("a"), errLowerBoom)
+	change(a, editedA, 2)
+	hover(a, editedA, true)
+	f.comp.setLowerError(f.path("a"), nil)
+	hover(a, editedA, false)
+	hover(b, editedB, true)
+
+	f.comp.setLowerError(f.path("b"), nil)
+	hover(b, editedB, false)
+	hover(a, editedA, false)
+
+	f.comp.setLowerError(f.path("a"), errLowerBoom)
+	f.comp.setLowerError(f.path("b"), errLowerBoom)
+	change(a, aLgo, 3)
+	hover(b, editedB, true)
+	hover(a, aLgo, true)
+	f.comp.setLowerError(f.path("b"), nil)
+	hover(b, editedB, false)
+	hover(a, aLgo, true)
+	f.comp.setLowerError(f.path("a"), nil)
+	hover(a, aLgo, false)
+
+	f.comp.setLowerError(f.path("a"), errLowerBoom)
+	change(a, editedA, 4)
+	hover(b, editedB, false)
+	hover(a, editedA, true)
+	f.comp.setMissing(f.path(a))
+	f.comp.setLowerError(f.path("a"), nil)
+	pos := findPos(t, editedA, "path)?", 0)
+	m := f.client.callMessage("textDocument/hover", positionParams(f.uri(a), pos))
+	if len(m.Error) != 0 || string(m.Result) != "null" {
+		t.Fatalf("missing owner hover: result %s, error %s; want null", m.Result, m.Error)
+	}
+	hover(b, editedB, false)
+}
+
 func newRetryProxy(t *testing.T) (*Proxy, *retryCompiler, string) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "a.lgo")

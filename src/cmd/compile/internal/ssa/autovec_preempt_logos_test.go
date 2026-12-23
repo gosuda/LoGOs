@@ -130,5 +130,8 @@ func autovecPreemptionProblem(store *Value) string {
 	if call.Op != OpStaticCall || call.Aux.(*AuxCall).Fn.Name != "goschedguarded" || call.Args[0] != store {
 		return "vector backedge does not call goschedguarded with the stored memory"
 	}
+	if !slow.Type.IsMemory() || slow.AuxInt != int64(call.Type.NumFields()-1) {
+		return "vector rescheduled backedge does not select the memory result of goschedguarded"
+	}
 	return ""
 }

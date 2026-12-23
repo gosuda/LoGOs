@@ -254,6 +254,23 @@ def verify_baseline(
     return file_hash(path)
 
 
+def baseline_oracle_target(path: Path) -> dict[str, object]:
+    """Return the explicit target recorded by the baseline's oracle run."""
+    try:
+        report = obj(decode(path.read_text()))
+        rows = cast(list[object], report["cases"])
+        stages = cast(list[object], obj(rows[0])["stages"])
+        oracle = next(
+            obj(stage) for stage in stages if obj(stage).get("stage") == "oracle"
+        )
+        target = obj(obj(oracle["run"])["environment"])
+        if not string(target["GOOS"]) or not string(target["GOARCH"]):
+            raise ValueError("incomplete oracle target")
+        return target
+    except (IndexError, StopIteration, KeyError, TypeError, OSError) as exc:
+        raise ValueError(f"baseline oracle target is missing or invalid: {exc}") from exc
+
+
 def capture(options: Options) -> int:
     out = options.out.resolve()
     for protected in (
@@ -292,6 +309,7 @@ def capture(options: Options) -> int:
             options.module_cache,
             options.cache_root / "logos",
             options.jobs,
+            baseline_oracle_target(options.baseline),
         )
         report.update(case=asdict(case), source_digest=source.digest, inputs=inputs)
         saved_policy = out / "inputs/tools/logos.toml"

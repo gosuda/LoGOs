@@ -17,8 +17,8 @@ exec env -u GOROOT $UPROOT1272/bin/go run .
 cmp stdout ../../want
 
 # The ordered match requires every marker; the total rules out duplicates.
-grep -count=13 '(/\*[A-L]\*/|// M)' main.go
-grep '(?s)/\*A\*/.*/\*B\*/.*/\*C\*/.*/\*D\*/.*/\*E\*/.*/\*F\*/.*/\*G\*/.*/\*H\*/.*/\*I\*/.*/\*J\*/.*/\*K\*/.*/\*L\*/.*// M\n' main.go
+grep -count=16 '(/\*[A-L]\*/|// [MNPQ]\n)' main.go
+grep '(?s)/\*A\*/.*/\*B\*/.*/\*C\*/.*/\*D\*/.*/\*E\*/.*/\*F\*/.*/\*G\*/.*/\*H\*/.*/\*I\*/.*/\*J\*/.*/\*K\*/.*/\*L\*/.*// M\n.*// N\n.*// P\n.*// Q\n' main.go
 
 -- bad/go.mod --
 module example.com/bad
@@ -50,7 +50,13 @@ func main() {
 	hi := b.max(/*G*/)
 	nested := (/*H*/ a /*I*/ + /*J*/ b /*K*/).dot(/*L*/ // M
 		b)
-	fmt.Println(pair, dot, sum, lo, hi, nested)
+	split := a + // N
+		b
+	tail := a.dot(b, // P
+	)
+	total := a.sum( // Q
+	)
+	fmt.Println(pair, dot, sum, lo, hi, nested, split, tail, total)
 }
 -- want --
-[3 5 7 9] 40 10 1 5 94
+[3 5 7 9] 40 10 1 5 94 [3 5 7 9] 40 10

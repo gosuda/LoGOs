@@ -639,7 +639,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		ModResolveTests:    *listTest,
 		AutoVCS:            true,
 		SuppressBuildInfo:  !*listExport && !listJsonFields.needAny("Stale", "StaleReason"),
-		SuppressEmbedFiles: !*listExport && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
+		SuppressEmbedFiles: !*listExport && (logosStage == "" || *listFind) && !listJsonFields.needAny("EmbedFiles", "TestEmbedFiles", "XTestEmbedFiles"),
 	}
 	pkgs := load.PackagesAndErrors(moduleLoader, ctx, pkgOpts, args)
 	if !*listE {
@@ -766,7 +766,7 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 
 		b.IsCmdList = true
 		b.NeedExport = *listExport
-		if logosStage != "" && !*listExport {
+		if logosStage != "" && !*listExport && !*listFind {
 			for _, p := range pkgs {
 				if p.Internal.LogosEject {
 					b.NeedExport = true
@@ -790,6 +790,9 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 		b.Do(ctx, a)
 		logosPrepareExports(ctx, b, pkgs)
 		logosPropagateIncomplete(pkgs)
+		if *listExport || *listCompiled {
+			cache.FinishDefaultReuseSweep()
+		}
 	}
 
 	for _, p := range pkgs {
@@ -807,18 +810,20 @@ func runList(ctx context.Context, cmd *base.Command, args []string) {
 	if *listTest && logosStage != "" {
 		logosFillCompiled(pkgs)
 		testHintsByPackage = make(map[*load.Package]json.RawMessage)
-		for _, p := range pkgs {
-			if p.ForTest == "" || p.DepOnly || p.Standard || !p.IsLogos() {
-				continue
-			}
-			for _, dep := range p.Internal.Imports {
-				export := logosNativeExports[dep]
-				if export == "" {
-					export = dep.Export
+		if !listJson || listJsonFields.needAny("LogosHints") {
+			for _, p := range pkgs {
+				if p.ForTest == "" || p.DepOnly || p.Standard || !p.IsLogos() {
+					continue
 				}
-				exportsOf[dep.ImportPath] = export
+				for _, dep := range p.Internal.Imports {
+					export := logosNativeExports[dep]
+					if export == "" {
+						export = dep.Export
+					}
+					exportsOf[dep.ImportPath] = export
+				}
+				testHintsByPackage[p] = logosHints(p, logosStage)
 			}
-			testHintsByPackage[p] = logosHints(p, logosStage)
 		}
 	}
 

@@ -7,6 +7,8 @@ package types2_test
 import (
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
+	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -60,18 +62,9 @@ func TestLogosSIMDSizeBounds(t *testing.T) {
 func TestLogosSIMDSizeOverflow(t *testing.T) {
 	width := regexp.MustCompile(`\b8\b`)
 	for _, expr := range []string{"a + a", "a.sum()"} {
-		src := "package p; func f() { _ = " + expr + " }"
-		// Inject the type directly so array-bound checking cannot mask the SIMD diagnostic.
 		for _, n := range []int64{1 << 60, 1 << 61} {
-			file, err := syntax.Parse(syntax.NewFileBase("overflow.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			pkg := types2.NewPackage("p", "p")
 			typ := types2.NewArray(types2.Typ[types2.Uint64], n)
-			pkg.Scope().Insert(types2.NewVar(syntax.Pos{}, pkg, "a", typ))
-			conf := types2.Config{Logos: true}
-			err = types2.NewChecker(&conf, pkg, nil).Files([]*syntax.File{file})
+			err := checkSIMDInjected(t, &types2.Config{Logos: true}, typ, expr)
 			if err == nil || !strings.Contains(err.Error(), "[correctness::simd_array_too_large]") ||
 				!strings.Contains(err.Error(), strconv.FormatInt(n, 10)) || !width.MatchString(err.Error()) ||
 				strings.Contains(err.Error(), " is 0 bytes") || strings.Contains(err.Error(), "-9223372036854775808") {
@@ -79,6 +72,57 @@ func TestLogosSIMDSizeOverflow(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestLogosSIMDSizeOverflowBoundary(t *testing.T) {
+	lanes := []struct {
+		kind  types2.BasicKind
+		width int64
+	}{
+		{types2.Uint8, 1},
+		{types2.Int16, 2},
+		{types2.Uint32, 4},
+		{types2.Float32, 4},
+		{types2.Float64, 8},
+		{types2.Int, 8},
+		{types2.Uint, 8},
+		{types2.Uintptr, 8},
+	}
+	for _, arch := range []string{"386", "amd64"} {
+		conf := types2.Config{Logos: true, Sizes: types2.SizesFor("gc", arch)}
+		for _, lane := range lanes {
+			elem := types2.Typ[lane.kind]
+			fits := int64(math.MaxInt64) / lane.width
+			for _, expr := range []string{"a + a", "a.sum()"} {
+				want := fmt.Sprintf("[correctness::simd_array_too_large] [%d]%s is %d bytes; ", fits, elem, fits*lane.width)
+				err := checkSIMDInjected(t, &conf, types2.NewArray(elem, fits), expr)
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s [%d]%s %s: want %q, got %v", arch, fits, elem, expr, want, err)
+				}
+				if lane.width == 1 {
+					continue
+				}
+				n := fits + 1
+				want = fmt.Sprintf("[correctness::simd_array_too_large] [%d]%s has %d lanes of width %d bytes; ", n, elem, n, lane.width)
+				err = checkSIMDInjected(t, &conf, types2.NewArray(elem, n), expr)
+				if err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%s [%d]%s %s: want %q, got %v", arch, n, elem, expr, want, err)
+				}
+			}
+		}
+	}
+}
+
+// Inject the type directly so array-bound checking cannot mask the SIMD diagnostic.
+func checkSIMDInjected(t *testing.T, conf *types2.Config, typ types2.Type, expr string) error {
+	src := "package p; func f() { _ = " + expr + " }"
+	file, err := syntax.Parse(syntax.NewFileBase("overflow.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg := types2.NewPackage("p", "p")
+	pkg.Scope().Insert(types2.NewVar(syntax.Pos{}, pkg, "a", typ))
+	return types2.NewChecker(conf, pkg, nil).Files([]*syntax.File{file})
 }
 
 func checkSIMDExpr(t *testing.T, conf *types2.Config, typ, expr string) error {
