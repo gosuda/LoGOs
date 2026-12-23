@@ -18,7 +18,9 @@ func (s S) M() int { return int(s) + 1 }
 func (s S) N() int { return int(s) + 2 }
 
 func main() {
-	v := reflect.ValueOf(S(3))
+	s := S(3)
+	v := reflect.ValueOf(s)
+	pv := reflect.ValueOf(&s)
 	name := "M"
 	copied := name
 
@@ -34,6 +36,11 @@ func main() {
 		panic("copied lookup lost M")
 	}
 	check(m.Func.Call([]reflect.Value{v}))
+	m, ok = reflect.PointerTo(v.Type()).MethodByName(name)
+	if !ok {
+		panic("pointer lookup lost M")
+	}
+	check(m.Func.Call([]reflect.Value{pv}))
 	fmt.Println("ok")
 }
 

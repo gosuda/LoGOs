@@ -128,7 +128,7 @@ func standardReflectType(x, at ir.Node, depth int) bool {
 	case *ir.CallExpr:
 		if fn := ir.StaticCalleeName(e.Fun); fn != nil {
 			switch types.ReflectSymName(fn.Sym()) {
-			case "TypeOf", "TypeFor", "PtrTo", "SliceOf", "ArrayOf", "MapOf", "ChanOf", "FuncOf", "StructOf":
+			case "TypeOf", "TypeFor", "PtrTo", "PointerTo", "SliceOf", "ArrayOf", "MapOf", "ChanOf", "FuncOf", "StructOf":
 				return true
 			}
 		}
