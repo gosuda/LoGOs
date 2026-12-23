@@ -12,11 +12,12 @@ import (
 )
 
 type lowered struct {
-	src   string
-	virt  string
-	pm    *posMap
-	fresh bool
-	gen   int
+	src       string
+	virt      string
+	pm        *posMap
+	fresh     bool
+	publisher string
+	gen       int
 }
 
 func (lw *lowered) srcURI() string { return pathURI(lw.src) }
