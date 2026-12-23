@@ -3,6 +3,7 @@
 env GOPROXY=off
 env GOTOOLCHAIN=local
 env CGO_ENABLED=1
+env GODEBUG=cgocheck=1
 env GOEXPERIMENT=nologosfastcgo
 
 cd m
@@ -20,6 +21,28 @@ stdout '^field: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:
 stdout '^literal: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 stdout '^slice: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
 stdout '^callback: runtime: function marked with #cgo nocallback called back into Go$'
+stdout '^pair: 42 true$'
+stdout '^paired: logos: nil from Go value stored into non-nil .* at cbridge\.lgo:[0-9]+$'
+stdout '^tuple: 42 true$'
+stdout '^field: 42 true$'
+stdout '^backing: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-count: 1$'
+stdout '^backing-array: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-array-count: 1$'
+stdout '^backing-generic: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-generic-count: 1$'
+stdout '^backing-generic-array: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^backing-generic-array-count: 1$'
+stdout '^multiline: 42 true$'
+stdout '^paren-index: 42 true$'
+stdout '^struct-index: 42 true$'
+stdout '^fresh-array: 42 true$'
+stdout '^replace-index: 11 true$'
+stdout '^float-index: 11 true$'
+stdout '^backing-private: runtime error: argument of cgo function has Go pointer to unpinned Go unsafe pointer$'
+stdout '^private-array: 42 true$'
+stdout '^defined-explicit: 42 true$'
+stdout '^defined-implicit: 42 true$'
 cp stdout $WORK/native.txt
 cp cbridge.lgo $WORK/original-cbridge.lgo
 cp second.lgo $WORK/original-second.lgo
@@ -116,6 +139,40 @@ func main() {
 	fmt.Println("literal:", caught(LiteralNil))
 	fmt.Println("slice:", caught(SliceNil))
 	fmt.Println("callback:", caught(Callback))
+	value, ok := Pair()
+	fmt.Println("pair:", value, ok)
+	fmt.Println("paired:", caught(PairNil))
+	tuple, tupleOK := TuplePair()
+	fmt.Println("tuple:", tuple, tupleOK)
+	field, fieldOK := FieldPair()
+	fmt.Println("field:", field, fieldOK)
+	fmt.Println("backing:", caught(BackingPair))
+	fmt.Println("backing-count:", backingCalls)
+	fmt.Println("backing-array:", caught(BackingArrayPair))
+	fmt.Println("backing-array-count:", backingCalls)
+	fmt.Println("backing-generic:", caught(BackingGenericPair))
+	fmt.Println("backing-generic-count:", backingCalls)
+	fmt.Println("backing-generic-array:", caught(BackingGenericArrayPair))
+	fmt.Println("backing-generic-array-count:", backingCalls)
+	multiline, multilineOK := MultilinePair()
+	fmt.Println("multiline:", multiline, multilineOK)
+	parenIndex, parenIndexOK := ParenIndexPair()
+	fmt.Println("paren-index:", parenIndex, parenIndexOK)
+	structIndex, structIndexOK := StructIndexPair()
+	fmt.Println("struct-index:", structIndex, structIndexOK)
+	freshArray, freshArrayOK := FreshArrayPair()
+	fmt.Println("fresh-array:", freshArray, freshArrayOK)
+	replaceIndex, replaceIndexOK := ReplaceIndexPair()
+	fmt.Println("replace-index:", replaceIndex, replaceIndexOK)
+	floatIndex, floatIndexOK := FloatIndexPair()
+	fmt.Println("float-index:", floatIndex, floatIndexOK)
+	fmt.Println("backing-private:", caught(BackingPrivatePair))
+	privateArray, privateArrayOK := BackingArrayPrivatePair()
+	fmt.Println("private-array:", privateArray, privateArrayOK)
+	definedExplicit, definedExplicitOK := DefinedExplicitPair()
+	fmt.Println("defined-explicit:", definedExplicit, definedExplicitOK)
+	definedImplicit, definedImplicitOK := DefinedImplicitPair()
+	fmt.Println("defined-implicit:", definedImplicit, definedImplicitOK)
 }
 
 -- m/cbridge.lgo --
@@ -131,6 +188,10 @@ static struct item *missing(void) { return NULL; }
 static struct item *found(void) { return &present; }
 static int *pointer_arg(void **p) { return &present.value; }
 static int failure(void) { errno = EINVAL; return -1; }
+static int pick(int a, int b) { errno = 0; return a + b; }
+struct packet { char bytes[16]; };
+static struct item *read_header(void *p) { errno = 0; return p != 0 ? &present : 0; }
+static struct item *read_pair(void *p, int x) { static struct item backing = {0, 0}; errno = 0; if (p == 0 || x != 0) return 0; backing.value = *(int *)p; return &backing; }
 
 extern int callback(int);
 //logos:cgo_fastcall invoke
@@ -138,9 +199,15 @@ static int invoke(void) { return callback(41); }
 */
 import "C"
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"example.com/directcgo/backing"
+)
 
 type holder struct { p *C.struct_item }
+
+var any = 1
 
 func item() *C.struct_item { return C.missing() }
 func ReturnNil() { _ = item() }
@@ -177,6 +244,248 @@ func Errno() (int, bool) {
 	return int(v), err != nil
 }
 
+func Pair() (int, bool) {
+	var p *C.struct_item = C.found()
+	var err error
+	p, err = C.found()
+	return int(p.value), err == nil
+}
+
+func PairNil() {
+	var p *C.struct_item = C.found()
+	var err error
+	p, err = C.missing()
+	_, _ = p, err
+}
+
+func Coords() (C.int, C.int) { return 20, 22 }
+
+func TuplePair() (int, bool) {
+	v, err := C.pick(Coords())
+	if err != nil {
+		return 0, false
+	}
+	return int(v), true
+}
+
+type packet struct {
+	header [16]byte
+	next   *int
+}
+
+func FieldPair() (int, bool) {
+	p := &packet{next: new(int)}
+	out, err := C.read_header(unsafe.Pointer(&p.header))
+	if err != nil {
+		return 0, false
+	}
+	if out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+var backingCalls int
+
+func backingIndex() int {
+	backingCalls++
+	return 0
+}
+
+func BackingPair() {
+	value := 1
+	slots := make([]unsafe.Pointer, 2)
+	slots[1] = unsafe.Pointer(&value)
+	slicePtr := &slots
+	backingCalls = 0
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(*slicePtr)[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingArrayPair() {
+	value := 1
+	var slots [2]unsafe.Pointer
+	slots[1] = unsafe.Pointer(&value)
+	arrayPtr := &slots
+	backingCalls = 0
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(*arrayPtr)[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingGenericPair() {
+	value := 1
+	slots := make([]unsafe.Pointer, 2)
+	slots[1] = unsafe.Pointer(&value)
+	backingCalls = 0
+	backingGeneric(slots)
+}
+
+func backingGeneric[S ~[]unsafe.Pointer](slots S) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingGenericArrayPair() {
+	value := 1
+	var slots [2]unsafe.Pointer
+	slots[1] = unsafe.Pointer(&value)
+	backingCalls = 0
+	backingGenericArray(slots)
+}
+
+func backingGenericArray[A ~[2]unsafe.Pointer](slots A) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[backingIndex()]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func MultilinePair() (int, bool) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&struct {
+		value C.int
+	}{value: 3}))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func ParenIndexPair() (int, bool) {
+	slots := make([]C.int, 1)
+	slots[0] = 3
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&(slots[0])))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+type indexValue struct { I int }
+
+func StructIndexPair() (int, bool) {
+	slots := make([]C.int, 1)
+	slots[0] = 3
+	idx := indexValue{I: 0}
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[struct{ I int }(idx).I]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func makeArray() [1]C.int { return [1]C.int{3} }
+
+func FreshArrayPair() (int, bool) {
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&makeArray()[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func ReplaceIndexPair() (int, bool) {
+	first := []C.int{11}
+	p := &first
+	replace := func() C.int {
+		*p = []C.int{22}
+		return 0
+	}
+	out, err := C.read_pair(unsafe.Pointer(&(*p)[0]), replace())
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func FloatIndexPair() (int, bool) {
+	slots := []C.int{11}
+	replace := func() C.int {
+		slots = []C.int{22}
+		return 0
+	}
+	out, err := C.read_pair(unsafe.Pointer(&slots[0.0]), replace())
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+type namedSlots [1]C.int
+
+type namedSlotsPtr *namedSlots
+
+func DefinedExplicitPair() (int, bool) {
+	slots := namedSlots{3}
+	p := namedSlotsPtr(&slots)
+	out, err := C.read_header(unsafe.Pointer(&(*p)[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func DefinedImplicitPair() (int, bool) {
+	slots := namedSlots{3}
+	p := namedSlotsPtr(&slots)
+	out, err := C.read_header(unsafe.Pointer(&p[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return int(out.value), true
+}
+
+func BackingPrivatePair() {
+	value := 1
+	int := 0
+	_ = int
+	slots := backing.New()
+	slots[1] = unsafe.Pointer(&value)
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&slots[0]))
+	if err != nil || out == nil {
+		return
+	}
+}
+
+func BackingArrayPrivatePair() (int, bool) {
+	arr := backing.NewArray()
+	out := new(C.struct_item)
+	var err error
+	out, err = C.read_header(unsafe.Pointer(&arr[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	ptr := &arr
+	out, err = C.read_header(unsafe.Pointer(&ptr[0]))
+	if err != nil || out == nil {
+		return 0, false
+	}
+	return 42, true
+}
+
 func Nilable() bool {
 	var value C.struct_item
 	return value.next == nil && C.missing() == nil
@@ -211,3 +520,16 @@ func Answer() int { return int(C.local()) }
 package main
 
 func broken() { undefined() }
+
+-- m/backing/backing.lgo --
+package backing
+
+import "unsafe"
+
+type slots []unsafe.Pointer
+
+func New() slots { return make(slots, 2) }
+
+type arraySlot [1]int
+
+func NewArray() arraySlot { return arraySlot{} }

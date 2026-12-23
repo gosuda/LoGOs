@@ -72,9 +72,12 @@ func (fl *fileLower) unaryOperandEnd(from int) int {
 			return true
 		}
 		if t.auto {
-			end = last
-			done = true
-			return false
+			if depth == 0 {
+				end = last
+				done = true
+				return false
+			}
+			return true
 		}
 		prev := last
 		last = t.end
