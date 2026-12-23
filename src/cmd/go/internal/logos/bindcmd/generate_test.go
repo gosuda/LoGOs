@@ -88,6 +88,12 @@ func Reset()                                                    {}
 		t.Fatalf("%v\n%s", err, bridge)
 	}
 
+	bridgeText := string(b.bridge)
+	started := strings.Index(bridgeText, "return logosStart(cancel, func(emit func([]byte) bool) {")
+	factory := strings.Index(bridgeText, "seq := target.Count(a0)")
+	if started < 0 || factory < started {
+		t.Errorf("sequence factory runs before its cancellation handle:\n%s", b.bridge)
+	}
 	if !strings.Contains(string(b.shim), "Java_com_example_my_1sdk_LogosNative_call(") {
 		t.Errorf("JNI symbol does not escape the underscore:\n%s", b.shim)
 	}

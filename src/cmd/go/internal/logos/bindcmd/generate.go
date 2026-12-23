@@ -191,7 +191,7 @@ func (g *generator) sequenceFunction(f *function, seq *sequence) error {
 	if f.withContext {
 		ctx = "ctx"
 	}
-	fmt.Fprintf(&g.cases, "%s, cancel := context.WithCancel(context.Background())\nseq := %s\nreturn logosStart(cancel, func(emit func([]byte) bool) {\nfor %s := range seq {\n%sw := &logosWriter{b: []byte{0}}\nlogosEnc%d(w, v)\nif !emit(w.b) {\nreturn\n}\n}\n})\n",
+	fmt.Fprintf(&g.cases, "%s, cancel := context.WithCancel(context.Background())\nreturn logosStart(cancel, func(emit func([]byte) bool) {\nseq := %s\nfor %s := range seq {\n%sw := &logosWriter{b: []byte{0}}\nlogosEnc%d(w, v)\nif !emit(w.b) {\nreturn\n}\n}\n})\n",
 		ctx, f.call(), seq.variables, seq.check, id)
 	fmt.Fprintf(&g.ktAPI, "    fun `%s`(%s): Flow<%s> = logosStream({ %s; call(%d, 0L, logosW.bytes()).get(8) }) { dec%d(it) }\n",
 		lowerFirst(f.name), strings.Join(f.ktParams, ", "), kt, f.ktInput(), g.ops, id)
