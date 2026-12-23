@@ -303,19 +303,31 @@ func _logosPanicMsg(e any) string {
 type _logosHandleEntry struct {
 	val   any
 	close func() error
+	refs  int
+	key   any
 }
 
 var (
 	_logosMu      sync.Mutex
 	_logosLast    int64
-	_logosHandles = map[int64]_logosHandleEntry{}
+	_logosHandles = map[int64]*_logosHandleEntry{}
+	_logosByPtr   = map[any]int64{}
 )
 
 func _logosPutHandle(v any, closer func() error) int64 {
 	_logosMu.Lock()
 	defer _logosMu.Unlock()
+	if v != nil {
+		if id, ok := _logosByPtr[v]; ok {
+			_logosHandles[id].refs++
+			return id
+		}
+	}
 	_logosLast++
-	_logosHandles[_logosLast] = _logosHandleEntry{val: v, close: closer}
+	_logosHandles[_logosLast] = &_logosHandleEntry{val: v, close: closer, refs: 1, key: v}
+	if v != nil {
+		_logosByPtr[v] = _logosLast
+	}
 	return _logosLast
 }
 
@@ -338,10 +350,21 @@ func _logosCloseHandle(id int64) []byte {
 	}
 	_logosMu.Lock()
 	entry, ok := _logosHandles[id]
+	if !ok {
+		_logosMu.Unlock()
+		return []byte{0}
+	}
+	entry.refs--
+	if entry.refs > 0 {
+		_logosMu.Unlock()
+		return []byte{0}
+	}
 	delete(_logosHandles, id)
+	delete(_logosByPtr, entry.key)
+	closer := entry.close
 	_logosMu.Unlock()
-	if ok && entry.close != nil {
-		if err := entry.close(); err != nil {
+	if closer != nil {
+		if err := closer(); err != nil {
 			return _logosFail(err.Error())
 		}
 	}

@@ -20,12 +20,13 @@ import (
 )
 
 type kotlinEmitter struct {
-	schema    *Schema
-	javaPkg   string
-	pkgPrefix string
-	types     strings.Builder
-	codecs    strings.Builder
-	api       strings.Builder
+	schema      *Schema
+	javaPkg     string
+	pkgPrefix   string
+	types       strings.Builder
+	codecs      strings.Builder
+	api         strings.Builder
+	closeNeeded map[int]bool
 }
 
 func generateJNIShim(javaPackage, symPrefix string) []byte {
@@ -44,6 +45,71 @@ func generateKotlin(schema *Schema, javaPackage, library string) []byte {
 		schema:    schema,
 		javaPkg:   javaPackage,
 		pkgPrefix: pkgRef + ".",
+	}
+
+	e.closeNeeded = map[int]bool{}
+	hasHandle := func(root *TypeRef) bool {
+		seen := map[int]bool{}
+		var walk func(tr *TypeRef) bool
+		walk = func(tr *TypeRef) bool {
+			if tr == nil || seen[tr.ID] {
+				return false
+			}
+			if tr.Kind == KindHandle {
+				return true
+			}
+			seen[tr.ID] = true
+			if walk(tr.Elem) || walk(tr.KeyType) {
+				return true
+			}
+			if tr.Struct != nil {
+				for _, f := range tr.Struct.Fields {
+					if walk(f.Type) {
+						return true
+					}
+				}
+			}
+			if tr.Union != nil {
+				for _, v := range tr.Union.Variants {
+					if walk(v.Type) {
+						return true
+					}
+				}
+			}
+			return false
+		}
+		return walk(root)
+	}
+	var collect func(tr *TypeRef)
+	collect = func(tr *TypeRef) {
+		if tr == nil || e.closeNeeded[tr.ID] {
+			return
+		}
+		e.closeNeeded[tr.ID] = true
+		collect(tr.Elem)
+		collect(tr.KeyType)
+		if tr.Struct != nil {
+			for _, f := range tr.Struct.Fields {
+				collect(f.Type)
+			}
+		}
+		if tr.Union != nil {
+			for _, v := range tr.Union.Variants {
+				collect(v.Type)
+			}
+		}
+	}
+	for _, fn := range schema.Funcs {
+		if fn.WithContext && fn.Result != nil && hasHandle(fn.Result) {
+			collect(fn.Result)
+		}
+	}
+	for _, h := range schema.Handles {
+		for _, m := range h.Methods {
+			if m.WithContext && m.Result != nil && hasHandle(m.Result) {
+				collect(m.Result)
+			}
+		}
 	}
 
 	for _, st := range schema.Structs {
@@ -165,6 +231,9 @@ func (e *kotlinEmitter) emitOp(out *strings.Builder, op *Op, indent string, onHa
 	if op.WithContext {
 		modifier = "suspend "
 		callExpr = fmt.Sprintf("_logosCancellable(%d, _logosIn)", op.ID)
+		if op.Result != nil && e.closeNeeded[op.Result.ID] {
+			callExpr += fmt.Sprintf(" { runCatching { _logosCloseHandles%d(_logosDec%d(it)) } }", op.Result.ID, op.Result.ID)
+		}
 	}
 	retType := "Unit"
 	body := callExpr + ".end()"
@@ -303,6 +372,36 @@ func (e *kotlinEmitter) emitCodec(tr *TypeRef) {
 
 	fmt.Fprintf(&e.codecs, "private fun _logosEnc%d(w: _LogosWriter, v: %s) { %s }\nprivate fun _logosDec%d(r: _LogosReader): %s = %s\n",
 		tr.ID, kt, enc, tr.ID, kt, dec)
+
+	if e.closeNeeded[tr.ID] {
+		var closeBody string
+		switch tr.Kind {
+		case KindSlice:
+			closeBody = fmt.Sprintf("for (x in v) _logosCloseHandles%d(x)", tr.Elem.ID)
+		case KindMap:
+			closeBody = fmt.Sprintf("for ((k, x) in v) { _logosCloseHandles%d(k); _logosCloseHandles%d(x) }", tr.KeyType.ID, tr.Elem.ID)
+		case KindOption:
+			closeBody = fmt.Sprintf("if (v != null) _logosCloseHandles%d(v)", tr.Elem.ID)
+		case KindStruct:
+			var closes []string
+			for _, f := range tr.Struct.Fields {
+				closes = append(closes, fmt.Sprintf("_logosCloseHandles%d(v.%s)", f.Type.ID, kotlinIdent(f.Name)))
+			}
+			closeBody = strings.Join(closes, "; ")
+		case KindUnion:
+			var arms []string
+			for _, v := range tr.Union.Variants {
+				caseType := tr.Union.Name + "." + v.PascalName
+				arms = append(arms, fmt.Sprintf("is %s -> _logosCloseHandles%d(v.value)", caseType, v.Type.ID))
+			}
+			closeBody = "when (v) { " + strings.Join(arms, "; ") + " }"
+		case KindHandle:
+			closeBody = "runCatching { v.close() }"
+		default:
+			closeBody = ""
+		}
+		fmt.Fprintf(&e.codecs, "private fun _logosCloseHandles%d(v: %s) { %s }\n", tr.ID, kt, closeBody)
+	}
 }
 
 func kotlinIdent(name string) string {
@@ -527,12 +626,29 @@ private suspend fun <T> _logosDetached(onCancel: () -> Unit, block: () -> T): T 
 `
 
 const kotlinCancellableRuntime = `
-private suspend fun _logosCancellable(op: Int, input: ByteArray): _LogosReader {
+private suspend fun _logosCancellable(op: Int, input: ByteArray, onDiscarded: (_LogosReader) -> Unit = {}): _LogosReader {
     val token = _logosCall(-4, 0L, ByteArray(0)).get(8)
-    try {
-        return _logosDetached({ _LogosNative.call(-1, token, ByteArray(0)) }) { _logosCall(op, token, input) }
-    } finally {
-        runCatching { _LogosNative.call(-6, token, ByteArray(0)) }
+    return suspendCancellableCoroutine { cont ->
+        cont.invokeOnCancellation { Thread { runCatching { _LogosNative.call(-1, token, ByteArray(0)) } }.start() }
+        Thread {
+            try {
+                val result = runCatching { _logosCall(op, token, input) }
+                val reader = result.getOrNull()
+                if (reader != null) {
+                    val resumeToken = cont.tryResume(reader)
+                    if (resumeToken == null) {
+                        runCatching { onDiscarded(reader) }
+                    } else {
+                        cont.completeResume(resumeToken)
+                    }
+                } else {
+                    val resumeToken = cont.tryResumeWithException(result.exceptionOrNull()!!)
+                    if (resumeToken != null) cont.completeResume(resumeToken)
+                }
+            } finally {
+                runCatching { _LogosNative.call(-6, token, ByteArray(0)) }
+            }
+        }.start()
     }
 }
 `

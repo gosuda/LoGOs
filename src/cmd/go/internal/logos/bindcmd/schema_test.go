@@ -403,6 +403,76 @@ func MaybeCounter(c rt.Option[*Counter]) *Counter {
 	}
 }
 
+func TestBuildSchemaDefinedOptionStruct(t *testing.T) {
+	pkgPath := "example.com/optopt"
+	pkg := types.NewPackage(pkgPath, "optopt")
+
+	seedStruct := types.NewStruct([]*types.Var{
+		types.NewField(0, pkg, "Value", types.Typ[types.Int64], false),
+		types.NewField(0, pkg, "Present", types.Typ[types.Bool], false),
+	}, nil)
+	seedType := types.NewNamed(types.NewTypeName(0, pkg, "Seed", nil), seedStruct, nil)
+
+	takeFn := types.NewFunc(0, pkg, "Take", types.NewSignatureType(
+		nil, nil, nil,
+		types.NewTuple(types.NewParam(0, pkg, "seed", seedType)),
+		types.NewTuple(types.NewParam(0, pkg, "", seedType)),
+		false,
+	))
+
+	pkg.Scope().Insert(seedType.Obj())
+	pkg.Scope().Insert(takeFn)
+	pkg.MarkComplete()
+
+	lp := &loadedPackage{
+		importPath: pkgPath,
+		pkg:        pkg,
+		factsByPkg: map[string]*packageFacts{
+			pkgPath: {
+				isLogos: true,
+				opts: map[string]map[string]bool{
+					"Seed": {"O": true},
+				},
+				unions:     map[string][]string{},
+				bareUnions: map[string]bool{},
+			},
+		},
+	}
+
+	schema, err := buildSchema(lp)
+	if err != nil {
+		t.Fatalf("buildSchema(Take(Seed) Seed): %v", err)
+	}
+
+	var takeOp *Op
+	for _, op := range schema.Funcs {
+		if op.GoName == "Take" {
+			takeOp = op
+			break
+		}
+	}
+	if takeOp == nil {
+		t.Fatalf("Take op not found in Funcs %+v", schema.Funcs)
+	}
+	if len(takeOp.Params) != 1 {
+		t.Fatalf("Take params = %d, want 1 (%+v)", len(takeOp.Params), takeOp)
+	}
+
+	paramType := takeOp.Params[0].Type
+	resultType := takeOp.Result
+
+	if paramType.Kind != KindOption || paramType.OptRepr != OptStruct || paramType.Elem == nil || paramType.Elem.Kind != KindInt64 || !types.Identical(paramType.GoType, seedType) {
+		t.Fatalf("Take seed param = %+v, want KindOption(OptStruct -> KindInt64) with GoType Seed", paramType)
+	}
+	if resultType == nil || resultType.Kind != KindOption || resultType.OptRepr != OptStruct || resultType.Elem == nil || resultType.Elem.Kind != KindInt64 || !types.Identical(resultType.GoType, seedType) {
+		t.Fatalf("Take result = %+v, want KindOption(OptStruct -> KindInt64) with GoType Seed", resultType)
+	}
+
+	if len(schema.Structs) != 0 {
+		t.Fatalf("schema registers Seed as a value struct: %+v", schema.Structs)
+	}
+}
+
 func TestBuildSchemaRejections(t *testing.T) {
 	pkgPath := "example.com/bad"
 	makePkg := func(decls ...types.Object) *loadedPackage {

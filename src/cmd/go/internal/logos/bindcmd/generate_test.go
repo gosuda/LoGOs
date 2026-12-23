@@ -496,6 +496,44 @@ func TestCABIWireProtocol(t *testing.T) {
 		t.Fatalf("panic recovery = %%q, want 'panic: ouch'", errMsg)
 	}
 }
+
+func TestAliasedHandlesShareEntry(t *testing.T) {
+	type aliasedTarget struct {
+		closes int
+	}
+	target := &aliasedTarget{}
+	closer := func() error {
+		target.closes++
+		return nil
+	}
+	first := _logosPutHandle(target, closer)
+	second := _logosPutHandle(target, closer)
+	if first == 0 {
+		t.Fatalf("first aliased handle ID = %%d, want non-zero", first)
+	}
+	if second != first {
+		t.Fatalf("aliased handle IDs = %%d and %%d, want equal (shared entry)", first, second)
+	}
+
+	_logosCloseHandle(first)
+	if target.closes != 0 {
+		t.Fatalf("closer runs after closing first alias = %%d, want 0", target.closes)
+	}
+	got := _logosGetHandle[aliasedTarget](first, "aliasedTarget")
+	if got != target {
+		t.Fatalf("aliased handle after first close = %%v, want same pointer %%v", got, target)
+	}
+
+	_logosCloseHandle(second)
+	if target.closes != 1 {
+		t.Fatalf("closer runs after closing second alias = %%d, want 1", target.closes)
+	}
+
+	_logosCloseHandle(second)
+	if target.closes != 1 {
+		t.Fatalf("closer runs after further close = %%d, want 1", target.closes)
+	}
+}
 `,
 		opIDs["EchoScalars"],
 		opIDs["FallibleStream"],
@@ -584,6 +622,11 @@ func OpenSession(self string) (*Session, error) {
 	return &Session{id: 1}, nil
 }
 
+func OpenDeferred(ctx context.Context) (*Session, error) {
+	_ = ctx
+	return &Session{id: 1}, nil
+}
+
 func (s *Session) Deinit() {}
 
 func (s *Session) Ping(ctx context.Context, payload Outcome) error {
@@ -636,6 +679,8 @@ func Events() iter.Seq2[Outcome, error] {
 		"suspend fun `ping`",
 		"fun `ticks`(): Flow<Ready>",
 		"fun `events`(): Flow<Outcome>",
+		"tryResume",
+		"_logosCloseHandles",
 	} {
 		if !strings.Contains(kt, want) {
 			t.Errorf("Kotlin output missing %q:\n%s", want, kt)
@@ -673,12 +718,15 @@ func Events() iter.Seq2[Outcome, error] {
 		"public indirect enum Outcome: Sendable {",
 		"public final class Session: @unchecked Sendable {",
 		"public func close() throws {",
-		"public func deinit_() {",
+		"public func deinit_() throws {",
 		"public func ping(`payload`: Outcome) async throws",
 		"public enum DemoBindings {",
 		"public static func openSession(`self` _selfArg: String) throws -> Session",
-		"public static func ticks() -> AsyncStream<Ready>",
-		"public static func events() -> AsyncThrowingStream<Outcome, Error>",
+		"public static func ticks() -> LogosStream<Ready>",
+		"public static func events() -> LogosThrowingStream<Outcome>",
+		"public static func openDeferred() async throws -> Session",
+		"public struct LogosThrowingStream",
+		"public struct LogosStream",
 		"private final class _LogosReader: @unchecked Sendable {",
 	} {
 		// Parameter labels without keywords are not backticked, so normalize check for payload/self.
@@ -687,7 +735,7 @@ func Events() iter.Seq2[Outcome, error] {
 			t.Errorf("Swift output missing %q:\n%s", check, sw)
 		}
 	}
-	for _, forbidden := range []string{"try try ", "try! try! ", "public struct Box: Sendable, Equatable", "public indirect enum Outcome: Sendable, Equatable"} {
+	for _, forbidden := range []string{"try try ", "try! try! ", "public struct Box: Sendable, Equatable", "public indirect enum Outcome: Sendable, Equatable", "try!", "Task.detached", "_logosThrowingStream", "_logosInfallibleStream"} {
 		if strings.Contains(sw, forbidden) {
 			t.Errorf("Swift output contains invalid construct %q:\n%s", forbidden, sw)
 		}

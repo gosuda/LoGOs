@@ -428,6 +428,13 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
 			}
+			if valueType := structOptionValue(named); valueType != nil {
+				inner, err := b.resolveType(valueType, factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
+				if err != nil {
+					return nil, err
+				}
+				return b.wrapOption(OptStruct, named, inner)
+			}
 			inner, err := b.resolveType(named.Underlying(), factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
 			if err != nil {
 				return nil, err
@@ -807,6 +814,39 @@ func optionElem(t types.Type) (types.Type, bool) {
 		return nil, false
 	}
 	return types.Unalias(t).(*types.Named).TypeArgs().At(0), true
+}
+
+func structOptionValue(named *types.Named) types.Type {
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok || st.NumFields() != 2 {
+		return nil
+	}
+	var valueType types.Type
+	hasValue := false
+	hasPresent := false
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Exported() || f.Embedded() {
+			return nil
+		}
+		switch f.Name() {
+		case "Value":
+			valueType = f.Type()
+			hasValue = true
+		case "Present":
+			basic, ok := f.Type().Underlying().(*types.Basic)
+			if !ok || basic.Kind() != types.Bool {
+				return nil
+			}
+			hasPresent = true
+		default:
+			return nil
+		}
+	}
+	if !hasValue || !hasPresent {
+		return nil
+	}
+	return valueType
 }
 
 func (t *TypeRef) hasHandle() bool {
