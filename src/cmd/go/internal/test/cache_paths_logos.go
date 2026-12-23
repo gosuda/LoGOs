@@ -22,7 +22,7 @@ func testInputJoin(pwd, name string) string {
 
 func testInputPath(pwd, name, root string) (string, string, bool) {
 	path := testInputJoin(pwd, name)
-	if root == "" || filepath.Separator == '\\' && !filepath.IsAbs(name) {
+	if root == "" || filepath.Separator == '\\' {
 		return path, path, true
 	}
 	return resolveTestInputPath(path, root)
