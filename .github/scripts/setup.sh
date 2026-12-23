@@ -31,7 +31,6 @@ if [ "$mode" = build ]; then
   (cd src && GOROOT_BOOTSTRAP=$(go env GOROOT) ./make.bash)
 else
   tar -xzf ~/tc/tree.tgz
-  tar -xzf ~/tc/cache.tgz -C ~
   rm -rf ~/tc
 fi
 [[ " $* " == *" nopath "* ]] || printf '%s\n' "$PWD/lib/wasm" "$PWD/bin" >> "$GITHUB_PATH"
@@ -41,6 +40,5 @@ if [ "$mode" = build ]; then
   logos help 2>&1 | grep -F 'logos <command> [arguments]'
   mkdir ~/tc
   git ls-files -z -o -i --exclude-standard | tar --null -T - -czf ~/tc/tree.tgz
-  cache=$(go env GOCACHE); tar -C ~ -czf ~/tc/cache.tgz "${cache#"$HOME"/}"
   du -sh ~/tc/*
 fi

@@ -52,6 +52,34 @@ env MODE=optional
 go build -cover -toolexec='"'$WORK/wrap$GOEXE'"' .
 exists $WORK/restored
 
+# An edit during a build that publishes no paths must fail the build and
+# leave nothing behind for the source it started with.
+cp five p.go
+env MODE=edit
+! go build -cover -toolexec='"'$WORK/wrap$GOEXE'"' .
+grep 'return 2' p.go
+stderr 'input changed during build: .*[/\\]p\.go$'
+! stdout .
+cp five p.go
+env MODE=clean
+go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+cp stdout paths
+exec $WORK/wrap$GOEXE check 5
+
+# The same holds for an edit made while vet is running.
+cp six p.go
+env MODE=vet-edit
+! go vet -toolexec='"'$WORK/wrap$GOEXE'"' .
+grep 'return 2' p.go
+stderr 'input changed during build: .*[/\\]p\.go$'
+! stdout .
+cp six p.go
+env MODE=clean
+go vet -toolexec='"'$WORK/wrap$GOEXE'"' .
+go list -compiled -cover -toolexec='"'$WORK/wrap$GOEXE'"' -f '{{join .CompiledGoFiles "\n"}}' .
+cp stdout paths
+exec $WORK/wrap$GOEXE check 6
+
 -- go.mod --
 module example.org/changed
 
@@ -62,6 +90,12 @@ func Value() int { return 1 }
 -- four --
 package p
 func Value() int { return 4 }
+-- five --
+package p
+func Value() int { return 5 }
+-- six --
+package p
+func Value() int { return 6 }
 -- wrap/main.go --
 package main
 
@@ -114,7 +148,11 @@ func main() {
 	cmd := exec.Command(tool, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	must(cmd.Run())
-	if !target || name != "cover" {
+	want := "cover"
+	if mode == "vet-edit" {
+		want = "vet"
+	}
+	if !target || name != want {
 		return
 	}
 	switch mode {
@@ -123,7 +161,7 @@ func main() {
 	case "broken", "optional":
 		must(os.Rename(cache, saved))
 		must(os.WriteFile(cache, nil, 0600))
-	case "edit", "restore-edit":
+	case "edit", "restore-edit", "vet-edit":
 		// The real tool has finished reading. Hold the wrapper open until
 		// the editor signals that the new source is visible.
 		done := make(chan struct{})

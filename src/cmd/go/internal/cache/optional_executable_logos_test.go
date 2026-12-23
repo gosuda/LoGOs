@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -756,18 +757,15 @@ func TestPutExecutableOptionalSymlinkedCacheDirCountsUsage(t *testing.T) {
 	if err := os.Mkdir(realDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	// Fill the real directory to the trial limit, both at the top
-	// level and inside a shard directory, so the on-disk measurement
-	// sees the full usage however it walks the directory.
+	// Fill the real directory to the trial limit with a cache-shaped
+	// payload. The usage scan counts managed cache entries rather than
+	// unrelated files that happen to share the directory.
 	filler := bytes.Repeat([]byte("f"), int(limit))
-	if err := os.WriteFile(filepath.Join(realDir, "filler"), filler, 0o666); err != nil {
-		t.Fatal(err)
-	}
 	shardDir := filepath.Join(realDir, "aa")
 	if err := os.MkdirAll(shardDir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(shardDir, "filler"), filler, 0o666); err != nil {
+	if err := os.WriteFile(filepath.Join(shardDir, strings.Repeat("a", hexSize)+"-d"), filler, 0o666); err != nil {
 		t.Fatal(err)
 	}
 
@@ -806,6 +804,7 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 		t.Fatal("pending reservation rejected")
 	}
 	defer release(false, 0)
+	c.budget.Load().noteOptionalHistory(id)
 	if err := ClearOptionalSightings(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -818,6 +817,9 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 	}
 	if len(sightings) != 0 {
 		t.Fatalf("sightings after clear = %d, want 0", len(sightings))
+	}
+	if _, err := os.Stat(filepath.Join(dir, optionalHistoryDirName)); !os.IsNotExist(err) {
+		t.Fatalf("optional history after clear err = %v, want not exist", err)
 	}
 	entries, err := os.ReadDir(filepath.Join(dir, optionalPendingDirName))
 	if err != nil {

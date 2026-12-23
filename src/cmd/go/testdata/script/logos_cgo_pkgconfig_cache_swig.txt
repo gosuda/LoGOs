@@ -2,7 +2,7 @@
 [!compiler:gc] skip 'checks gc compiler invocations'
 [GOOS:windows] skip 'resolver uses /bin/sh'
 [!exec:sh] skip 'resolver uses /bin/sh'
-[!exec:swig] skip 'requires swig'
+[!swig] skip 'requires swig 3.0.6 or later with Go support'
 
 chmod 0755 resolver
 env PKG_CONFIG=$PWD/resolver

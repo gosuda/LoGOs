@@ -25,7 +25,7 @@ func TestDeadcodeSize(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	for _, file := range []string{"deadcode_size.go", "deadcode_size_literal.go", "deadcode_size_const.go", "deadcode_size_reflect.go", "deadcode_size_index.go"} {
+	for _, file := range []string{"deadcode_size.go", "deadcode_size_literal.go", "deadcode_size_const.go", "deadcode_size_reflect.go", "deadcode_size_index.go", "deadcode_size_methods.go"} {
 		src, err := os.ReadFile(filepath.Join("testdata", "deadcode", file))
 		if err != nil {
 			t.Fatal(err)
@@ -39,6 +39,7 @@ func TestDeadcodeSize(t *testing.T) {
 	variants := []reflectionLookup{
 		literal,
 		{"const", []string{"Alpha", "Beta"}},
+		{"methods", []string{"Alpha"}},
 		{"reflect", []string{"Alpha", "Beta", "Gamma"}},
 		{"index", []string{"Alpha", "Beta", "Gamma"}},
 	}

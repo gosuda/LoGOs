@@ -754,10 +754,15 @@ func (gcToolchain) ldShared(b *Builder, root *Action, toplevelactions []*Action,
 	}
 	ldflags = appendGOROOTSharedLibDir(ldflags)
 	for _, d := range toplevelactions {
-		if !strings.HasSuffix(d.Target, ".a") { // omit unsafe etc and actions for other shared libraries
-			continue
+		archive := d.Target
+		if !strings.HasSuffix(archive, ".a") { // omit unsafe etc and actions for other shared libraries
+			if cfg.Logos && d.Package != nil && d.Package.Module != nil && d.Package.Module.Path != "" && d.Package.Shlib == "" && (d.Mode == "build" || d.Mode == "build-install") && logosBuiltPackage(d) {
+				archive = d.built
+			} else {
+				continue
+			}
 		}
-		ldflags = append(ldflags, d.Package.ImportPath+"="+d.Target)
+		ldflags = append(ldflags, d.Package.ImportPath+"="+archive)
 	}
 
 	// On OS X when using external linking to build a shared library,

@@ -134,6 +134,33 @@ exec $WORK/verbose$GOEXE
 stdout '^answer: unset$'
 stdout '^vcs\.modified=false$'
 
+# On a PIE-default target the implicit, default and explicit pie spellings
+# share one stamped build, while explicit exe stays distinct.
+env GOOS=windows
+env GOARCH=amd64
+env CGO_ENABLED=0
+go build -buildvcs=true -x -o $WORK/pie.exe .
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+cp $WORK/pie.exe $WORK/pie.saved
+go build -buildvcs=true -x -buildmode=pie -o $WORK/pie.exe .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+! stderr '[/\\]link(\.exe)?"? -o '
+cmp -q $WORK/pie.exe $WORK/pie.saved
+go build -buildvcs=true -x -buildmode=default -o $WORK/pie.exe .
+! stderr '[/\\]link(\.exe)?"? -o '
+cmp -q $WORK/pie.exe $WORK/pie.saved
+cp ../copy/README README
+go build -buildvcs=true -x -buildmode=pie -o $WORK/pie.exe .
+! stderr '[/\\]compile(\.exe)?"? -o .* -p main '
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/pie.exe
+stdout '^\tbuild\t-buildmode=pie$'
+stdout '^\tbuild\tvcs\.modified=true$'
+go build -buildvcs=true -x -buildmode=exe -o $WORK/pie.exe .
+stderr -count=1 '[/\\]link(\.exe)?"? -o '
+go version -m $WORK/pie.exe
+stdout '^\tbuild\t-buildmode=exe$'
+
 -- repo/go.mod --
 module example
 

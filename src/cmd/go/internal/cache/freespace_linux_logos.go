@@ -30,3 +30,18 @@ func diskAvailableBytes(dir string) (uint64, bool) {
 	}
 	return bavail * bsize, true
 }
+
+func diskCapacityBytes(dir string) (uint64, bool) {
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(dir, &stat); err != nil {
+		return 0, false
+	}
+	if int64(stat.Bsize) <= 0 {
+		return 0, false
+	}
+	bsize := uint64(stat.Bsize)
+	if stat.Blocks > math.MaxUint64/bsize {
+		return math.MaxUint64, true
+	}
+	return stat.Blocks * bsize, true
+}

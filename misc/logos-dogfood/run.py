@@ -21,6 +21,27 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 STAGES = ("oracle", "go", "logos", "logos-lint", "gglint")
+TUNING = {
+    "386": ("GO386", "sse2"),
+    "amd64": ("GOAMD64", "v1"),
+    "arm": ("GOARM", "7"),
+    "arm64": ("GOARM64", "v8.0"),
+    "mips": ("GOMIPS", "hardfloat"),
+    "mipsle": ("GOMIPS", "hardfloat"),
+    "mips64": ("GOMIPS64", "hardfloat"),
+    "mips64le": ("GOMIPS64", "hardfloat"),
+    "ppc64": ("GOPPC64", "power8"),
+    "ppc64le": ("GOPPC64", "power8"),
+    "riscv64": ("GORISCV64", "rva20u64"),
+    "wasm": ("GOWASM", ""),
+}
+CGO_OPTIONS = (
+    "CC", "CXX", "FC", "PKG_CONFIG", "CGO_CFLAGS", "CGO_CPPFLAGS",
+    "CGO_CXXFLAGS", "CGO_FFLAGS", "CGO_LDFLAGS",
+)
+TUNING_KEYS = tuple(dict.fromkeys(key for key, _ in TUNING.values()))
+TARGET_FIELDS = ("GOOS", "GOARCH", "GOEXPERIMENT", "CGO_ENABLED", *TUNING_KEYS, *CGO_OPTIONS)
+ORACLE_ENV_KEYS = ("GOOS", "GOARCH", "GOEXPERIMENT", *TUNING_KEYS, *CGO_OPTIONS)
 SUCCESS = {"pass", "clean", "findings"}
 BLOCKERS = (
     "module lookup disabled by GOPROXY=off",
@@ -349,8 +370,11 @@ def execute(
     timed_out = False
     error = ""
     inherited = os.environ.copy()
-    for name in ("GOROOT", "GOEXPERIMENT", "GODEBUG"):
+    for name in ("GOROOT", "GODEBUG", "GOFLAGS", "GOENV", *TARGET_FIELDS):
         inherited.pop(name, None)
+    for name in os.environ:
+        if name.startswith("CGO_"):
+            inherited.pop(name, None)
     inherited.update(env)
     with stdout.open("wb") as out, stderr.open("wb") as err:
         try:
@@ -681,6 +705,123 @@ def toolchain_identity(
     return identity
 
 
+def oracle_query(
+    binary: Path, cwd: Path, log: Path, cache: Path | None = None
+) -> tuple[Run, dict[str, object]]:
+    env = {
+        "GOENV": "off",
+        "GOTOOLCHAIN": "local",
+        "GOWORK": "off",
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOTELEMETRY": "off",
+    }
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+        env["GOCACHE"] = str(cache)
+    run = execute(
+        (str(binary), "env", "-json", *ORACLE_ENV_KEYS, "GOVERSION"),
+        cwd,
+        env,
+        log,
+        30,
+    )
+    if run.error or run.timed_out or run.returncode != 0:
+        raise ValueError("oracle query failed")
+    try:
+        values = obj(decode(Path(run.stdout).read_text()))
+    except (OSError, TypeError, ValueError, UnicodeError) as exc:
+        raise ValueError("oracle query returned invalid output") from exc
+    if (
+        any(
+            key not in values or not isinstance(values[key], str)
+            for key in (*ORACLE_ENV_KEYS, "GOVERSION")
+        )
+        or not values["GOOS"]
+        or not values["GOARCH"]
+        or not values["GOVERSION"]
+    ):
+        raise ValueError("oracle query returned incomplete output")
+    return run, values
+
+
+def experiment_tokens(raw: str) -> list[str]:
+    return [token.strip() for token in (raw or "").split(",") if token.strip()]
+
+
+def append_experiment(raw: str, experiment: str) -> str:
+    tokens = experiment_tokens(raw)
+    tokens.append(experiment)
+    return ",".join(tokens)
+
+
+def with_arena(raw: str) -> str:
+    tokens = [
+        token
+        for token in experiment_tokens(raw)
+        if token not in ("logosarena", "nologosarena")
+    ]
+    tokens.append("logosarena")
+    return ",".join(tokens)
+
+
+def with_wasm_preemptible(raw: str, target: dict[str, str]) -> str:
+    if target.get("GOARCH") != "wasm":
+        return raw
+    tokens = experiment_tokens(raw)
+    if any(
+        token in ("preemptibleloops", "nopreemptibleloops", "none")
+        for token in tokens
+    ):
+        return raw
+    return append_experiment(raw, "preemptibleloops")
+
+
+def arena_enabled(work: Path) -> bool:
+    try:
+        with (Path(work) / "logos.toml").open("rb") as stream:
+            data = tomllib.load(stream)
+    except (OSError, ValueError):
+        return True
+    build = data.get("build")
+    if not isinstance(build, dict):
+        return True
+    return build.get("arena") is not False
+
+
+def target_profile(
+    case: Case, oracle: dict[str, object] | None = None
+) -> dict[str, str]:
+    profile = {"GOEXPERIMENT": "", "CGO_ENABLED": str(case.cgo)}
+    source = oracle or {}
+    for key in ("GOOS", "GOARCH", "GOEXPERIMENT"):
+        value = source.get(key)
+        if isinstance(value, str) and value:
+            profile[key] = value
+    arch = os.environ.get("GOARCH") or profile.get("GOARCH", "")
+    if arch in TUNING:
+        key, default = TUNING[arch]
+        if os.environ.get(key):
+            profile[key] = os.environ[key]
+        else:
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                profile[key] = value
+            else:
+                profile[key] = default
+    for key in ("GOOS", "GOARCH"):
+        if os.environ.get(key):
+            profile[key] = os.environ[key]
+    for key in CGO_OPTIONS:
+        if os.environ.get(key):
+            profile[key] = os.environ[key]
+        elif key in os.environ:
+            value = source.get(key)
+            if isinstance(value, str) and (value or key == "CGO_CPPFLAGS"):
+                profile[key] = value
+    return profile
+
+
 def probe_locations(
     probe: dict[str, object], binary: Path, evidence: Path
 ) -> tuple[Path, Path]:
@@ -766,9 +907,14 @@ def environment(
     modules: Path,
     cache: Path,
     jobs: int,
+    oracle: dict[str, object] | None = None,
+    experiment: str | None = None,
     path_entry: Path | None = None,
 ) -> dict[str, str]:
     cache.mkdir(parents=True, exist_ok=True)
+    profile = target_profile(case, oracle)
+    if experiment is not None:
+        profile["GOEXPERIMENT"] = experiment
     entries = (path_entry or binary.parent, os.environ.get("PATH", ""))
     return {
         "PATH": os.pathsep.join(map(str, entries)),
@@ -781,26 +927,10 @@ def environment(
         "GOPROXY": "off",
         "GOSUMDB": "off",
         "GOTELEMETRY": "off",
-        "CGO_ENABLED": str(case.cgo),
+        **profile,
         "GOMAXPROCS": str(jobs),
         "GOFLAGS": f"-mod=readonly -buildvcs=false -p={jobs}",
-        **{
-            key: os.environ[key]
-            for key in (
-                "GOOS",
-                "GOARCH",
-                "GOAMD64",
-                "GOMEMLIMIT",
-                "TMPDIR",
-                "CC",
-                "CXX",
-                "CGO_CFLAGS",
-                "CGO_CPPFLAGS",
-                "CGO_CXXFLAGS",
-                "CGO_LDFLAGS",
-            )
-            if key in os.environ
-        },
+        **{key: os.environ[key] for key in ("GOMEMLIMIT", "TMPDIR") if key in os.environ},
     }
 
 
@@ -915,11 +1045,19 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
         },
     }
     save_report(report_path, report)
+    oracle_binary = binaries["oracle"]
+    assert oracle_binary is not None
+    host_env, oracle_env = oracle_query(
+        oracle_binary,
+        manifest.parent,
+        out / "tools" / "go-env",
+        caches / "oracle",
+    )
     versions: dict[str, object] = {}
     report["versions"] = versions
     for name, binary in binaries.items():
         if binary is not None:
-            env = environment(cases[0], binary, modules, caches / name, args.jobs)
+            env = environment(cases[0], binary, modules, caches / name, args.jobs, oracle_env)
             run = execute(
                 (str(binary), "version"), manifest.parent, env, out / "tools" / name, 30
             )
@@ -946,22 +1084,6 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
     oracle_bin = stock_go_bin(report, out) if "gglint" in stages else None
     oracle_binary = binaries["oracle"]
     assert oracle_binary is not None
-    host_env = execute(
-        (
-            str(oracle_binary),
-            "env",
-            "-json",
-            "GOOS",
-            "GOARCH",
-            "CC",
-            "CXX",
-            "GOVERSION",
-        ),
-        manifest.parent,
-        environment(cases[0], oracle_binary, modules, caches / "oracle", args.jobs),
-        out / "tools" / "go-env",
-        30,
-    )
     report["go_environment"] = {
         "run": asdict(host_env),
         "text": Path(host_env.stdout).read_text(errors="replace"),
@@ -1011,12 +1133,23 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     inputs = prepare_source(source, work, stage, policy)
                     driver = binaries["oracle"] if stage == "gglint" else binary
                     assert driver is not None
+                    profile = target_profile(case, oracle_env)
+                    experiment = profile["GOEXPERIMENT"]
+                    effective_experiment = experiment
+                    if stage in ("logos", "logos-lint"):
+                        if arena_enabled(work):
+                            effective_experiment = with_arena(effective_experiment)
+                        effective_experiment = with_wasm_preemptible(
+                            effective_experiment, profile
+                        )
                     env = environment(
                         case,
                         driver,
                         modules,
                         caches / tool,
                         args.jobs,
+                        oracle_env,
+                        experiment,
                         path_entry=oracle_bin if stage == "gglint" else None,
                     )
                     flags = (f"-tags={','.join(case.tags)}",) if case.tags else ()
@@ -1073,6 +1206,7 @@ def replay(args: argparse.Namespace, caches: Path) -> int:
                     entry: dict[str, object] = {
                         "stage": stage,
                         "mode": mode,
+                        "effective_goexperiment": effective_experiment,
                         "inputs": inputs,
                         "run": asdict(run),
                         "assessment": asdict(assessment),

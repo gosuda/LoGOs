@@ -215,7 +215,9 @@ int main(void) {
 -- consumer/compile.sh --
 #!/bin/sh
 set -e
-$(go env CC) -I. -o cmain consumer/consumer.c lib.a -pthread
+CC=$(go env CC)
+GOGCCFLAGS=$(go env GOGCCFLAGS)
+$CC $GOGCCFLAGS -I. -o cmain consumer/consumer.c lib.a -pthread
 -- resolver --
 #!/bin/sh
 set -eu
