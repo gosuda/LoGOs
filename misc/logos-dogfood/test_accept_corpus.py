@@ -5,18 +5,34 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import sys
 import tempfile
 import unittest
 from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
 from unittest.mock import patch
 
 import pytest
 from accept_corpus import CELLS, LOAD_MESSAGE, LOAD_PATH, accept, objects
 from hypothesis import given
 from hypothesis import strategies as st
-from run import Assessment, Case, Run, decode, file_hash, obj, strings
+from run import (
+    Assessment,
+    Case,
+    Run,
+    decode,
+    environment,
+    execute,
+    file_hash,
+    obj,
+    strings,
+    toolchain_identity,
+)
+from test_run import installed_driver
 
 
 def manifest_cases() -> tuple[Case, ...]:
@@ -47,11 +63,30 @@ def run_record(root: Path, label: str, stdout: str, stderr: str, code: int) -> R
     )
 
 
-def complete_report(root: Path) -> dict[str, object]:
+def complete_report(root: Path, candidate: Path | None = None) -> dict[str, object]:
     rows: list[dict[str, object]] = []
     counts: dict[str, int] = {}
-    tools = {
-        name: f"/tools/{name}/bin/tool" for name in ("oracle", "go", "logos", "gglint")
+    drivers = {
+        "oracle": installed_driver(root / "stock"),
+        "go": candidate or installed_driver(root / "fork"),
+        "logos": installed_driver(root / "fork", "logos"),
+        "gglint": installed_driver(root / "lint", "gglint"),
+    }
+    tools = {name: str(path.resolve()) for name, path in drivers.items()}
+    versions = {
+        name: {
+            "text": "go version go1.27.5 dogfood-fake",
+            "toolchain": toolchain_identity(
+                path.resolve(), {}, root, root / "tools" / f"{name}-identity"
+            ),
+            "run": asdict(
+                run_record(
+                    root, f"version-{name}", "go version go1.27.5 dogfood-fake\n", "", 0
+                )
+            ),
+        }
+        for name, path in drivers.items()
+        if name != "gglint"
     }
     config_dir = root / "config"
     config_dir.mkdir(exist_ok=True)
@@ -142,7 +177,15 @@ def complete_report(root: Path) -> dict[str, object]:
                 else (tools[tool], "build", *case.patterns)
             )
             env = {
-                "PATH": f"/tools/{driver}/bin:/usr/bin",
+                "PATH": f"{Path(tools[driver]).parent}:/usr/bin",
+                "GOCACHE": str(root / "cache" / driver),
+                "GOOS": "linux",
+                **(
+                    {"GOARCH": "arm64", "GOARM64": "v8.0"}
+                    if case.id == "decorder"
+                    else {"GOARCH": "amd64", "GOAMD64": "v1"}
+                ),
+                "GOEXPERIMENT": "",
                 "CGO_ENABLED": str(case.cgo),
                 "GOFLAGS": "-mod=readonly -buildvcs=false -p=2",
                 "GOMAXPROCS": "2",
@@ -160,6 +203,7 @@ def complete_report(root: Path) -> dict[str, object]:
             entry: dict[str, object] = {
                 "stage": stage,
                 "mode": mode,
+                "effective_goexperiment": "",
                 "inputs": inputs,
                 "run": asdict(command),
                 "assessment": asdict(assessment),
@@ -202,9 +246,10 @@ def complete_report(root: Path) -> dict[str, object]:
                     "case_count": 2,
                     "jobs": 2,
                     "tools": {
-                        name: {"path": path, "sha256": "0" * 64}
+                        name: {"path": path, "sha256": file_hash(Path(path))}
                         for name, path in tools.items()
                     },
+                    "versions": versions,
                     "cases": rows,
                     "counts": counts,
                 }
@@ -226,10 +271,376 @@ def cell(
     raise AssertionError("fixture cell missing")
 
 
+CGO_OVERRIDES = {
+    "CC": "clang",
+    "CXX": "clang++",
+    "FC": "flang",
+    "PKG_CONFIG": "/tools/pkg-config",
+    "CGO_CFLAGS": "-O3",
+    "CGO_CPPFLAGS": "-DOTHER",
+    "CGO_CXXFLAGS": "-O3",
+    "CGO_FFLAGS": "-O3",
+    "CGO_LDFLAGS": "-lm",
+}
+
+
+class EffectiveTargetTests(TestCase):
+    def setUp(self) -> None:
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def test_distinct_case_targets_and_driver_caches(self) -> None:
+        result = accept(complete_report(self.root), manifest_cases(), self.root)
+        self.assertIs(result["accepted"], True)
+
+    def test_target_drift_identifies_field_and_cell(self) -> None:
+        report = complete_report(self.root)
+        for field, value in {
+            "GOOS": "freebsd",
+            "GOARCH": "arm64",
+            "GOAMD64": "v3",
+            "GOEXPERIMENT": "none",
+            "CGO_ENABLED": "1",
+            "CC": "clang",
+            "CXX": "clang++",
+            "CGO_CFLAGS": "-O3",
+            "CGO_CPPFLAGS": "-DOTHER",
+            "CGO_CXXFLAGS": "-O3",
+            "CGO_LDFLAGS": "-lm",
+            "GOARM64": "v8.1",
+        }.items():
+            case = "decorder" if field == "GOARM64" else "fixture-semantics"
+            entry = cell(report, case, "go")
+            env = obj(obj(entry["run"])["environment"])
+            with self.subTest(field=field), patch.dict(env, {field: value}):
+                with self.assertRaises(ValueError) as caught:
+                    accept(report, manifest_cases(), self.root)
+                message = str(caught.exception)
+                self.assertIn(field, message)
+                self.assertIn(case, message)
+                self.assertRegex(message, r"\bgo\b")
+
+    def test_active_target_evidence(self) -> None:
+        report = complete_report(self.root)
+        fixture, control = manifest_cases()
+        cases = (replace(fixture, cgo=1), control)
+        row = objects(report["cases"])[0]
+        obj(row["case"])["cgo"] = 1
+        attempts = {
+            "/".join(
+                filter(
+                    None, (fixture.id, str(entry["stage"]), str(entry["mode"]), attempt)
+                )
+            ): obj(obj(entry[attempt])["environment"])
+            for entry in objects(row["stages"])
+            for attempt in ("run", "repeat")
+            if attempt in entry
+        }
+        with patch.dict(
+            os.environ,
+            {"GOOS": "linux", "GOARCH": "amd64", **CGO_OVERRIDES},
+            clear=True,
+        ):
+            profile = environment(
+                cases[0], Path(sys.executable), self.root, self.root / "cache", 2
+            )
+        for env in attempts.values():
+            env["CGO_ENABLED"] = "1"
+            for key in CGO_OVERRIDES:
+                env[key] = profile[key]
+        self.assertIs(accept(report, cases, self.root)["accepted"], True)
+        changes = {
+            "GOOS": "freebsd",
+            "GOARCH": "s390x",
+            "GOAMD64": "v3",
+            "GOEXPERIMENT": "none",
+            "CGO_ENABLED": "0",
+            **CGO_OVERRIDES,
+        }
+        for key, value in changes.items():
+            if key not in CGO_OVERRIDES:
+                with (
+                    self.subTest(key=key, defect="absent everywhere"),
+                    ExitStack() as stack,
+                ):
+                    for env in attempts.values():
+                        stack.enter_context(patch.dict(env))
+                        del env[key]
+                    with self.assertRaisesRegex(
+                        ValueError, f"{fixture.id}/oracle/run: .*{key}"
+                    ):
+                        accept(report, cases, self.root)
+            for label, env in attempts.items():
+                for defect in ("absent", "changed"):
+                    with (
+                        self.subTest(key=key, cell=label, defect=defect),
+                        patch.dict(env),
+                    ):
+                        if defect == "absent":
+                            del env[key]
+                        else:
+                            env[key] = (
+                                f"{value}-changed" if key in CGO_OVERRIDES else value
+                            )
+                        with self.assertRaises(ValueError) as caught:
+                            accept(report, cases, self.root)
+                        self.assertIn(label, str(caught.exception))
+                        self.assertIn(key, str(caught.exception))
+
+    def test_active_tuning_evidence(self) -> None:
+        report = complete_report(self.root)
+        cases = manifest_cases()
+        entries = objects(objects(report["cases"])[1]["stages"])
+        for arch, key, level, changed in (
+            ("386", "GO386", "sse2", "softfloat"),
+            ("arm", "GOARM", "7", "6"),
+            ("arm64", "GOARM64", "v8.0", "v8.1"),
+            ("mips", "GOMIPS", "hardfloat", "softfloat"),
+            ("mips64", "GOMIPS64", "hardfloat", "softfloat"),
+            ("ppc64", "GOPPC64", "power8", "power9"),
+            ("riscv64", "GORISCV64", "rva20u64", "rva22u64"),
+            ("wasm", "GOWASM", "", "satconv"),
+        ):
+            with self.subTest(arch=arch), ExitStack() as stack:
+                for entry in entries:
+                    env = obj(obj(entry["run"])["environment"])
+                    stack.enter_context(patch.dict(env))
+                    del env["GOARM64"]
+                    env.update(GOOS="js" if arch == "wasm" else "linux", GOARCH=arch)
+                    env[key] = level
+                    if arch == "wasm" and entry["stage"] in ("logos", "logos-lint"):
+                        entry["effective_goexperiment"] = (
+                            "logosarena,preemptibleloops"
+                        )
+                self.assertIs(accept(report, cases, self.root)["accepted"], True)
+                candidate = obj(
+                    obj(cell(report, "decorder", "go")["run"])["environment"]
+                )
+                del candidate[key]
+                with self.assertRaisesRegex(ValueError, f"decorder/go/run: .*{key}"):
+                    accept(report, cases, self.root)
+                candidate[key] = changed
+                with self.assertRaisesRegex(ValueError, f"decorder/go/run: .*{key}"):
+                    accept(report, cases, self.root)
+
+    def test_repeat_target_drift(self) -> None:
+        report = complete_report(self.root)
+        entry = cell(report, "fixture-semantics", "gglint", "strict")
+        obj(obj(entry["repeat"])["environment"])["GOAMD64"] = "v2"
+        with self.assertRaises(ValueError) as caught:
+            accept(report, manifest_cases(), self.root)
+        for detail in ("fixture-semantics", "gglint", "strict", "repeat", "GOAMD64"):
+            self.assertIn(detail, str(caught.exception))
+
+    def test_logos_experiment_is_explicit_and_bounded(self) -> None:
+        report = complete_report(self.root)
+        logos_entry = cell(report, "fixture-semantics", "logos")
+        logos = obj(obj(logos_entry["run"])["environment"])
+        with (
+            patch.dict(logos, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        with patch.dict(logos_entry, {"effective_goexperiment": "logosarena"}):
+            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        lint_entry = cell(report, "fixture-semantics", "logos-lint")
+        self.assertIn("repeat", lint_entry)
+        with patch.dict(lint_entry, {"effective_goexperiment": "logosarena"}):
+            self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        with (
+            patch.dict(lint_entry, {"effective_goexperiment": "none"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        with (
+            patch.dict(logos_entry, {"effective_goexperiment": "none"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        lint = obj(obj(lint_entry["run"])["environment"])
+        with (
+            patch.dict(lint, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        go_entry = cell(report, "fixture-semantics", "go")
+        go = obj(obj(go_entry["run"])["environment"])
+        with (
+            patch.dict(go, {"GOEXPERIMENT": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+        with (
+            patch.dict(go_entry, {"effective_goexperiment": "logosarena"}),
+            self.assertRaises(ValueError),
+        ):
+            accept(report, manifest_cases(), self.root)
+
+    def test_wasm_effective_experiment_includes_driver_default(self) -> None:
+        report = complete_report(self.root)
+        stage_entries = [
+            entry
+            for row in objects(report["cases"])
+            for entry in objects(row["stages"])
+        ]
+        for entry in stage_entries:
+            attempts = [obj(entry["run"])]
+            if "repeat" in entry:
+                attempts.append(obj(entry["repeat"]))
+            for attempt in attempts:
+                environment = obj(attempt["environment"])
+                environment["GOARCH"] = "wasm"
+                environment["GOWASM"] = ""
+                environment.pop("GOAMD64", None)
+                environment.pop("GOARM64", None)
+        with self.assertRaisesRegex(ValueError, "GOEXPERIMENT"):
+            accept(report, manifest_cases(), self.root)
+        for entry in stage_entries:
+            if entry["stage"] in ("logos", "logos-lint"):
+                entry["effective_goexperiment"] = "logosarena,preemptibleloops"
+        self.assertIs(accept(report, manifest_cases(), self.root)["accepted"], True)
+        logos_entry = cell(report, "fixture-semantics", "logos")
+        with (
+            patch.dict(logos_entry, {"effective_goexperiment": "logosarena"}),
+            self.assertRaisesRegex(ValueError, "GOEXPERIMENT"),
+        ):
+            accept(report, manifest_cases(), self.root)
+
+    def test_default_target_is_explicit(self) -> None:
+        oracle: dict[str, object] = {
+            "GOOS": "solaris",
+            "GOARCH": "arm",
+            "GOARM": "6",
+            "GOEXPERIMENT": "",
+        }
+        with patch.dict(os.environ, clear=True):
+            profile = environment(
+                manifest_cases()[0],
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
+                oracle,
+            )
+            default = environment(
+                manifest_cases()[0],
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
+            )
+        self.assertEqual(profile["GOOS"], oracle["GOOS"])
+        self.assertEqual(profile["GOARCH"], oracle["GOARCH"])
+        self.assertEqual(profile["GOARM"], oracle["GOARM"])
+        self.assertNotIn("GOOS", default)
+        self.assertNotIn("GOARCH", default)
+
+    def test_child_target_matches_evidence(self) -> None:
+        overrides = {
+            "GOOS": "linux",
+            "GOARCH": "arm64",
+            "GOARM64": "v8.1",
+            "GOEXPERIMENT": "none",
+            "GOAMD64": "v4",
+            "CGO_ENABLED": "0",
+            "GOFLAGS": "-race",
+            "GOENV": "/other/goenv",
+            "CGO_CFLAGS_ALLOW": ".*",
+            **CGO_OVERRIDES,
+        }
+        command = (
+            sys.executable,
+            "-I",
+            "-c",
+            "import json, os, sys; print(json.dumps({k: os.getenv(k) for k in sys.argv[1:]}))",
+            *overrides,
+        )
+        with patch.dict(os.environ, overrides, DOGFOOD_UNRELATED="not evidence"):
+            profile = environment(
+                replace(manifest_cases()[0], cgo=1),
+                Path(sys.executable),
+                self.root,
+                self.root / "cache",
+                2,
+            )
+            explicit = {"GOOS": "linux", "GOARCH": "arm64", "GOARM64": "v8.0"}
+            for label, env in (
+                ("bare", {}),
+                ("profile", profile),
+                ("explicit", explicit),
+            ):
+                with self.subTest(label=label):
+                    run = execute(command, self.root, env, self.root / label, 5)
+                    self.assertEqual(run.returncode, 0, run.error)
+                    child = obj(decode(Path(run.stdout).read_text(encoding="utf-8")))
+                    self.assertNotIn("DOGFOOD_UNRELATED", run.environment)
+                    for field in overrides:
+                        self.assertEqual(
+                            child[field], run.environment.get(field), field
+                        )
+                    if label == "bare":
+                        self.assertNotEqual(child["GOARM64"], "v8.1")
+                    elif label == "explicit":
+                        for key, value in explicit.items():
+                            self.assertEqual(child[key], value, key)
+                    else:
+                        self.assertEqual(child["CGO_ENABLED"], "1")
+                        self.assertEqual(child["GOEXPERIMENT"], "")
+                        self.assertEqual(child["GOENV"], "off")
+                        self.assertIsNone(child["GOAMD64"])
+                        self.assertIsNone(child["CGO_CFLAGS_ALLOW"])
+                        for key, value in CGO_OVERRIDES.items():
+                            self.assertEqual(child[key], value, key)
+                        self.assertTrue(child["GOOS"])
+                        self.assertTrue(child["GOARCH"])
+                        if child["GOARCH"] == "arm64":
+                            self.assertTrue(child["GOARM64"])
+
+
 def rewrite_log(command: dict[str, object], name: str, text: str) -> None:
     path = Path(str(command[name]))
     path.write_text(text)
     command[name + "_sha256"] = file_hash(path)
+
+
+class SavedReferenceTests(unittest.TestCase):
+    def test_saved_reference(self) -> None:
+        for defect in (
+            "independent",
+            "same",
+            "alias",
+            "wrapper",
+            "missing",
+            "compile",
+            "link",
+        ):
+            with (
+                self.subTest(defect=defect),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory).resolve()
+                stock = installed_driver(root / "stock")
+                candidate: Path | None = None
+                if defect == "same":
+                    candidate = stock
+                elif defect == "alias":
+                    candidate = root / "alias"
+                    candidate.symlink_to(stock)
+                elif defect == "wrapper":
+                    candidate = installed_driver(root / "stock", "wrapper")
+                report = complete_report(root, candidate)
+                if defect == "independent":
+                    result = accept(report, manifest_cases(), root)
+                    self.assertTrue(result["accepted"])
+                    self.assertEqual(result["incomplete_analysis_cases"], ["decorder"])
+                    continue
+                if defect == "missing":
+                    del report["versions"]
+                elif defect in ("compile", "link"):
+                    (root / "stock" / "pkg" / "tool" / defect).write_bytes(b"replaced")
+                with self.assertRaises(ValueError):
+                    accept(report, manifest_cases(), root)
 
 
 class IndependentLogTests(unittest.TestCase):
@@ -282,26 +693,11 @@ class IndependentLogTests(unittest.TestCase):
             root = Path(directory)
             report = complete_report(root)
             cases = manifest_cases()
-            tools = root / "tools"
-            tools.mkdir()
-            version = asdict(run_record(tools, "oracle", "go version\n", "", 0))
-            identity = asdict(
-                run_record(
-                    tools,
-                    "oracle-identity",
-                    '{"GOROOT":"/go","GOTOOLDIR":"/go/pkg/tool"}\n',
-                    "",
-                    0,
-                )
-            )
-            host = asdict(run_record(tools, "go-env", '{"GOOS":"linux"}\n', "", 0))
-            report["versions"] = {
-                "oracle": {
-                    "run": version,
-                    "text": "go version",
-                    "toolchain": {"run": identity, "goroot": "/go"},
-                }
-            }
+            versions = obj(report["versions"])
+            oracle_version = obj(versions["oracle"])
+            version = obj(oracle_version["run"])
+            identity = obj(obj(oracle_version["toolchain"])["run"])
+            host = asdict(run_record(root, "go-env", '{"GOOS":"linux"}\n', "", 0))
             report["go_environment"] = {"run": host, "text": '{"GOOS":"linux"}\n'}
             stage = obj(cell(report, "fixture-semantics", "oracle")["run"])
             for label, probe in (
@@ -319,9 +715,14 @@ class IndependentLogTests(unittest.TestCase):
                             self.assertRaisesRegex(ValueError, "reused log file"),
                         ):
                             accept(report, cases, root)
+                        message = (
+                            "invalid toolchain probe"
+                            if (label, stream) == ("toolchain", "stdout")
+                            else "log hash differs"
+                        )
                         with (
                             patch.dict(probe, {stream + "_sha256": "0" * 64}),
-                            self.assertRaisesRegex(ValueError, "log hash differs"),
+                            self.assertRaisesRegex(ValueError, message),
                         ):
                             accept(report, cases, root)
 
@@ -352,7 +753,9 @@ class IndependentLogTests(unittest.TestCase):
             }
             row["logos_policy"] = policy
             for stage in ("logos", "logos-lint"):
-                cell(report, control.id, stage)["inputs"] = {
+                entry = cell(report, control.id, stage)
+                entry["effective_goexperiment"] = "logosarena"
+                entry["inputs"] = {
                     "effective_source_digest": "h1:" + "A" * 43 + "=",
                     "policy_sha256": digest,
                 }
@@ -536,7 +939,7 @@ def test_coverage_labels_cannot_replace_actual_invocations(
     if defect == "driver":
         command["command"] = ["/different/compiler", "build", "."]
     elif defect == "pattern":
-        command["command"] = ["/tools/oracle/bin/tool", "build", "fmt"]
+        command["command"] = [strings(command["command"])[0], "build", "fmt"]
     elif defect == "cgo":
         obj(command["environment"])["CGO_ENABLED"] = "1"
     elif defect in ("tags", "tests"):
@@ -561,4 +964,41 @@ def test_coverage_labels_cannot_replace_actual_invocations(
         obj(entry["repeat"])["environment"] = command["environment"]
         obj(entry["repeat"])["cwd"] = command["cwd"]
     with pytest.raises(ValueError):
+        accept(report, manifest_cases(), tmp_path)
+
+
+def test_gglint_path_must_name_stock_go_bin_not_launcher_dir(tmp_path: Path) -> None:
+    report = complete_report(tmp_path)
+    oracle_path = Path(str(obj(obj(report["tools"])["oracle"])["path"]))
+    launcher = tmp_path / "launcher" / "go1.27.5"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_bytes(oracle_path.read_bytes())
+    launcher.chmod(0o755)
+    launcher_resolved = launcher.resolve()
+    oracle_tool = obj(obj(report["tools"])["oracle"])
+    oracle_tool["path"] = str(launcher_resolved)
+    oracle_tool["sha256"] = file_hash(launcher_resolved)
+    obj(obj(report["versions"])["oracle"])["toolchain"] = toolchain_identity(
+        launcher_resolved,
+        {},
+        tmp_path,
+        tmp_path / "tools" / "oracle-launcher-identity",
+    )
+    for row in objects(report["cases"]):
+        for entry in objects(row["stages"]):
+            if entry["stage"] != "oracle":
+                continue
+            command = obj(entry["run"])
+            command["command"] = [
+                str(launcher_resolved),
+                *strings(command["command"])[1:],
+            ]
+            environment = obj(command["environment"])
+            environment["PATH"] = f"{launcher_resolved.parent}:/usr/bin"
+    accept(report, manifest_cases(), tmp_path)
+    entry = cell(report, "fixture-semantics", "gglint", "basic")
+    path = f"{launcher_resolved.parent}:/usr/bin"
+    obj(obj(entry["run"])["environment"])["PATH"] = path
+    obj(obj(entry["repeat"])["environment"])["PATH"] = path
+    with pytest.raises(ValueError, match="toolchain PATH differs"):
         accept(report, manifest_cases(), tmp_path)

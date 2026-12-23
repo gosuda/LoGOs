@@ -549,6 +549,21 @@ func g2(n int, b bool) error {
 `,
 			wantVal: 42,
 		},
+		{
+			name: "spread_source",
+			decls: `type State struct{ A int }
+
+var prefixCalls int
+
+func prefix() State { prefixCalls++; return State{A: 1} }
+`,
+			compute: `func compute() (int, error) {
+	v := State{..prefix()}.A + step()?
+	return v, nil
+}
+`,
+			wantVal: 43,
+		},
 	}
 
 	for _, tc := range tests {
@@ -594,6 +609,13 @@ func step() (int, error) {
 var fail bool
 
 func g() int { return 5 }
+
+func readByte() (byte, error) {
+	if fail {
+		return 0, myErr("boom")
+	}
+	return 1, nil
+}
 `
 
 	tests := []struct {
@@ -645,6 +667,34 @@ func g() int { return 5 }
 	state := 1
 	s := $"{state}:{step()?}"
 	return len(s), nil
+}
+`,
+		},
+		{
+			name: "if_init_try_statement",
+			compute: `func compute() (int, error) {
+	if step()?; step()? > 0 {
+		return 43, nil
+	}
+	return 0, nil
+}
+`,
+		},
+		{
+			name: "builtin_min_binary",
+			compute: `func compute() (int, error) {
+	a := min(1, 2) + step()?
+	return a, nil
+}
+`,
+		},
+		{
+			name: "builtin_min_compare",
+			compute: `func compute() (int, error) {
+	if min(1, 2) < readByte()? {
+		return 43, nil
+	}
+	return 0, nil
 }
 `,
 		},
@@ -1356,5 +1406,93 @@ func okStep() (bool, error) {
 	d := misplacedTryDiag(t, diags)
 	if len(d.AutofixCandidates) != 0 {
 		t.Fatalf("expected no candidate for short-circuit right operand, got %+v", d.AutofixCandidates)
+	}
+}
+
+func TestMisplacedTrySplitNestedCallOrder(t *testing.T) {
+	const src = `package main
+
+type myErr string
+
+func (e myErr) Error() string { return string(e) }
+
+var (
+	log string
+	fail bool
+)
+
+func c() int {
+	log += "c"
+	return 1
+}
+
+func a() (int, error) {
+	log += "a"
+	if fail {
+		return 0, myErr("boom")
+	}
+	return 2, nil
+}
+
+func d() (int, error) {
+	log += "d"
+	if fail {
+		return 0, myErr("boom")
+	}
+	return 3, nil
+}
+
+func sum(x, y int) int {
+	log += "s"
+	return x + y
+}
+
+func compute() (int, error) {
+	v := sum(c(), a()?) + d()?
+	return v, nil
+}
+
+func main() {
+	log = ""
+	fail = false
+	v, _ := compute()
+	println(log)
+	println(v)
+	log = ""
+	fail = true
+	v, _ = compute()
+	println(log)
+	println(v)
+}
+`
+	diags, exitCode := compileLgoJSON(t, src)
+	if exitCode == 0 {
+		t.Fatalf("expected compile failure on misplaced '?', got exit code 0")
+	}
+	var fix *diagFix
+	var span diagSpan
+	for i := range diags {
+		if diags[i].RuleID != misplacedTryRuleID {
+			continue
+		}
+		if diags[i].Span.ByteLen == 0 {
+			t.Fatalf("expected non-empty span on diag %d, got %+v", i, diags[i].Span)
+		}
+		switch n := len(diags[i].AutofixCandidates); {
+		case n == 1 && fix == nil:
+			fix = &diags[i].AutofixCandidates[0]
+			span = diags[i].Span
+		case n > 0:
+			t.Fatalf("expected at most one candidate across diagnostics, diag %d adds more", i)
+		}
+	}
+	if fix == nil {
+		t.Fatalf("expected one autofix candidate for nested call order, got none")
+	}
+	fixedSrc := applyFix(t, src, span, *fix)
+	got := runLgoSourceOut(t, fixedSrc)
+	const wantOut = "casd\n6\nca\n0\n"
+	if got != wantOut {
+		t.Fatalf("applied candidate output = %q, want %q\nfixed source:\n%s", got, wantOut, fixedSrc)
 	}
 }

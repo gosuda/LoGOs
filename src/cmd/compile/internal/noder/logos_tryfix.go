@@ -492,7 +492,7 @@ func unconditionalAncestors(stack []syntax.Node, stmt syntax.Stmt) bool {
 			return false
 		case *syntax.SelectorExpr, *syntax.IndexExpr,
 			*syntax.SliceExpr, *syntax.AssertExpr, *syntax.ParenExpr,
-			*syntax.CompositeLit, *syntax.KeyValueExpr, *syntax.ListExpr,
+			*syntax.CompositeLit, *syntax.KeyValueExpr, *syntax.ListExpr, *syntax.SpreadExpr,
 			*syntax.TryExpr, *syntax.Operation, *syntax.CoalesceExpr, *syntax.InterpExpr, *syntax.AssignStmt:
 		default:
 			return false
@@ -668,6 +668,13 @@ func callHasSideEffects(info *types2.Info, f *syntax.File, call *syntax.CallExpr
 	if obj == nil {
 		return true
 	}
+	if _, ok := obj.(*types2.Builtin); ok {
+		switch obj.Name() {
+		case "len", "cap", "min", "max", "real", "imag", "complex":
+			return false
+		}
+		return true
+	}
 	var body *syntax.BlockStmt
 	for _, decl := range f.DeclList {
 		if fd, ok := decl.(*syntax.FuncDecl); ok && fd.Name.Pos() == obj.Pos() {
@@ -710,6 +717,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	indent := string(r.src[indentStart:start])
 	stmtSrc := string(r.src[start:stmtEnd])
 	lead, initSemi := indent, -1
+	initExpr := false
 	if ifs, ok := r.stmt.(*syntax.IfStmt); ok && ifs.Init != nil {
 		initEnd, ok := splitStmtEnd(r.src, ifs.Init)
 		if !ok || initEnd < start || initEnd > stmtEnd {
@@ -720,6 +728,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			return lint.Result{}, false
 		}
 		lead, initSemi = indent+"\t", semi
+		_, initExpr = ifs.Init.(*syntax.ExprStmt)
 	}
 	type seg struct {
 		relStart, relEnd int
@@ -748,6 +757,9 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 			return lint.Result{}, false
 		}
 		if !(start <= tryStart && tryStart < tryEnd && tryEnd <= stmtEnd) {
+			return lint.Result{}, false
+		}
+		if initExpr && tryEnd <= start+initSemi {
 			return lint.Result{}, false
 		}
 		if !(start <= callStart && callStart < callEndOff && callEndOff <= tryEnd) {
@@ -780,6 +792,7 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		bind             string
 		hoist            string
 		call             *syntax.CallExpr
+		top              bool
 	}
 	var extras []extraSeg
 	bail := false
@@ -834,20 +847,6 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 	if bail {
 		return lint.Result{}, false
 	}
-	var maximal []extraSeg
-	for _, ex := range extras {
-		nested := false
-		for _, other := range extras {
-			if other.call != ex.call && other.relStart <= ex.relStart && ex.relEnd <= other.relEnd {
-				nested = true
-				break
-			}
-		}
-		if !nested {
-			maximal = append(maximal, ex)
-		}
-	}
-	extras = maximal
 	for _, ex := range extras {
 		if !unconditionallyEvaluated(r.stmt, ex.call) {
 			return lint.Result{}, false
@@ -857,31 +856,35 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		}
 	}
 	for i := range extras {
+		extras[i].bind = freshNames(used, extras[i].call, 1)[0]
+		extras[i].top = true
+		for j := range extras {
+			if j != i && extras[j].relStart <= extras[i].relStart && extras[i].relEnd <= extras[j].relEnd {
+				extras[i].top = false
+				break
+			}
+		}
+	}
+	for i := range extras {
 		ex := &extras[i]
 		for j, sg := range segs {
 			if sg.relStart >= ex.relStart && sg.relEnd <= ex.relEnd && sites[j].tup.Len() != 2 {
 				return lint.Result{}, false
 			}
 		}
-		ex.bind = freshNames(used, ex.call, 1)[0]
 		callSrc := stmtSrc[ex.relStart:ex.relEnd]
-		order := make([]int, len(segs))
-		for j := range order {
-			order[j] = j
+		type replacement struct {
+			start, end int
+			text       string
 		}
-		slices.SortFunc(order, func(a, b int) int { return cmp.Compare(segs[b].relStart, segs[a].relStart) })
-		for _, j := range order {
-			inner := segs[j]
+		var repls []replacement
+		for j, inner := range segs {
 			if inner.relStart < ex.relStart || inner.relEnd > ex.relEnd {
 				continue
 			}
 			direct := true
-			for _, k := range order {
-				if k == j {
-					continue
-				}
-				mid := segs[k]
-				if mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+			for k, mid := range segs {
+				if k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
 					continue
 				}
 				if mid.relStart <= inner.relStart && inner.relEnd <= mid.relEnd {
@@ -890,8 +893,30 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 				}
 			}
 			if direct {
-				callSrc = callSrc[:inner.relStart-ex.relStart] + inner.bind + callSrc[inner.relEnd-ex.relStart:]
+				repls = append(repls, replacement{inner.relStart - ex.relStart, inner.relEnd - ex.relStart, inner.bind})
 			}
+		}
+		for j, inner := range extras {
+			if inner.call == ex.call || inner.relStart < ex.relStart || inner.relEnd > ex.relEnd {
+				continue
+			}
+			direct := true
+			for k, mid := range extras {
+				if k == i || k == j || mid.relStart < ex.relStart || mid.relEnd > ex.relEnd {
+					continue
+				}
+				if mid.relStart <= inner.relStart && inner.relEnd <= mid.relEnd {
+					direct = false
+					break
+				}
+			}
+			if direct {
+				repls = append(repls, replacement{inner.relStart - ex.relStart, inner.relEnd - ex.relStart, inner.bind})
+			}
+		}
+		slices.SortFunc(repls, func(a, b replacement) int { return cmp.Compare(b.start, a.start) })
+		for _, rp := range repls {
+			callSrc = callSrc[:rp.start] + rp.text + callSrc[rp.end:]
 		}
 		ex.hoist = ex.bind + " := " + callSrc + "\n" + lead
 	}
@@ -974,6 +999,9 @@ func splitResult(r splitRequest) (lint.Result, bool) {
 		}
 	}
 	for _, ex := range extras {
+		if !ex.top {
+			continue
+		}
 		rests = append(rests, restSeg{relStart: ex.relStart, relEnd: ex.relEnd, names: ex.bind})
 	}
 	slices.SortFunc(rests, func(a, b restSeg) int { return cmp.Compare(a.relStart, b.relStart) })
