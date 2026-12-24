@@ -1254,3 +1254,117 @@ func Echo(o Outcome) Outcome { return o }
 	}
 	runBindSubprocess(t, dir, cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", "-I", dir, mainCpp)
 }
+
+func TestZeroWireSizeSliceCountLimit(t *testing.T) {
+	const src = `package p
+
+type Empty struct{}
+
+type Envelope struct {
+	Items []Empty
+	Tag   uint8
+}
+
+func EchoEmpty(xs []Empty) []Empty { return xs }
+func EchoEnvelope(e Envelope) Envelope { return e }
+`
+	imports := importer.Default()
+	bound := checkSource(t, imports, src)
+	s, err := extractNativeSchema(bound, imports, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridgeBytes, err := generateNativeBridge(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	typecheckStrippedNativeBridge(t, imports, bound, bridgeBytes)
+	if !strings.Contains(string(bridgeBytes), `if n > 1048576 {`) {
+		t.Fatalf("native bridge missing unconditional empty-element slice count limit:\n%s", bridgeBytes)
+	}
+
+	cArt := generateCBindings(s)
+	if !strings.Contains(string(cArt.Source), "if (n > 1048576u) return false;") {
+		t.Fatalf("C codec missing empty-element slice count limit:\n%s", cArt.Source)
+	}
+	cppArt := generateCppBindings(s)
+	if !strings.Contains(string(cppArt.Header), "if (n > 1048576u) return false;") {
+		t.Fatalf("C++ codec missing empty-element slice count limit:\n%s", cppArt.Header)
+	}
+	rustArt := generateRustBindings(s, "source")
+	if !strings.Contains(string(rustArt.LibRs), "if n > 1_048_576 {") {
+		t.Fatalf("Rust codec missing empty-element slice count limit:\n%s", rustArt.LibRs)
+	}
+
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler on PATH")
+	}
+	dir := t.TempDir()
+	for name, data := range map[string][]byte{cArt.HeaderName: cArt.Header, cArt.SourceName: cArt.Source} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	driver := filepath.Join(dir, "driver.c")
+	driverSrc := `#include <assert.h>
+#include <stdint.h>
+#include <string.h>
+#include "` + cArt.HeaderName + `"
+
+static int mode = 0;
+
+int32_t logos_p_call(int32_t op_id, uint64_t token, const uint8_t *in_ptr, size_t in_len,
+                     uint8_t *scratch_ptr, size_t scratch_cap, uint8_t **out_ptr, size_t *out_len) {
+	(void)op_id; (void)token; (void)in_ptr; (void)in_len; (void)scratch_cap;
+	if (mode == 0) {
+		uint32_t huge = 0x7fffffffu;
+		memcpy(scratch_ptr, &huge, 4);
+		*out_ptr = scratch_ptr;
+		*out_len = 4;
+		return LOGOS_P_OK;
+	}
+	uint32_t ok_count = 3u;
+	memcpy(scratch_ptr, &ok_count, 4);
+	*out_ptr = scratch_ptr;
+	*out_len = 4;
+	return LOGOS_P_OK;
+}
+void logos_p_free(uint8_t *ptr, size_t len) { (void)ptr; (void)len; }
+uint64_t logos_p_token_new(void) { return 1; }
+void logos_p_token_cancel(uint64_t t) { (void)t; }
+void logos_p_token_close(uint64_t t) { (void)t; }
+int32_t logos_p_handle_release(uint64_t id, int32_t tid) { (void)id; (void)tid; return 0; }
+int32_t logos_p_stream_next(uint64_t id, uint8_t *sp, size_t sc, uint8_t **op, size_t *ol) {
+	(void)id; (void)sp; (void)sc; (void)op; (void)ol; return 1;
+}
+int32_t logos_p_stream_close(uint64_t id) { (void)id; return 0; }
+
+int main(void) {
+	logos_p_slice_Empty_t in_empty = {NULL, 0};
+	logos_p_slice_Empty_t out = {NULL, 0};
+	logos_p_error_t err = {0};
+
+	mode = 0;
+	int32_t rc = logos_p_echo_empty(in_empty, &out, &err);
+	assert(rc == LOGOS_P_ERR_WIRE);
+	assert(out.data == NULL && out.len == 0);
+	logos_p_error_clear(&err);
+
+	mode = 1;
+	rc = logos_p_echo_empty(in_empty, &out, &err);
+	assert(rc == LOGOS_P_OK);
+	assert(out.len == 3);
+	logos_p_slice_Empty_free(&out);
+	logos_p_error_clear(&err);
+	return 0;
+}
+`
+	if err := os.WriteFile(driver, []byte(driverSrc), 0o666); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "driver")
+	runBindSubprocess(t, dir, cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
+		filepath.Join(dir, cArt.SourceName), driver, "-o", bin)
+	runBindSubprocess(t, dir, bin)
+}
