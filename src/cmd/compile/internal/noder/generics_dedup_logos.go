@@ -5,6 +5,7 @@
 package noder
 
 import (
+	"encoding/binary"
 	"internal/pkgbits"
 	"slices"
 
@@ -19,27 +20,43 @@ import (
 // each package can be compiled with a different -d=maxshapelen.
 var importedShapes map[string]bool
 
-// The public root references packages and objects, never comptime metadata.
-// Its optional SectionMeta reference identifies the shape table without
-// changing either root's payload. Older archives have no such reference.
-func (root *reader) readImportedShapes() {
-	for _, ref := range root.Relocs {
-		if ref.Kind != pkgbits.SectionMeta {
-			continue
-		}
-		if importedShapes == nil {
-			importedShapes = make(map[string]bool)
-		}
-		r := root.p.newReader(pkgbits.SectionMeta, ref.Idx, pkgbits.SyncPrivate)
-		for range r.Len() {
-			importedShapes[r.String()] = true
-		}
-		r.Sync(pkgbits.SyncEOF)
-		assert(r.Data.Len() == 0)
+const importedShapesMagic = "LSHAPES1"
+
+// Imported shape names sit in an optional trailing raw SectionMeta element
+// emitted after ComputeFingerprint so compiler-only dedup hints never alter
+// package fingerprints or plugin package hashes.
+func (pr *pkgReader) readImportedShapes() {
+	n := pr.NumElems(pkgbits.SectionMeta)
+	if n <= 2 {
+		return
 	}
+	idx := pkgbits.RelElemIdx(n - 1)
+	r := pr.NewDecoderRaw(pkgbits.SectionMeta, idx)
+	if len(r.Relocs) != 0 || r.Data.Len() < len(importedShapesMagic) {
+		return
+	}
+	raw := pr.DataIdx(pkgbits.SectionMeta, idx)
+	cur := raw[len(raw)-r.Data.Len():]
+	if cur[:len(importedShapesMagic)] != importedShapesMagic {
+		return
+	}
+	r.Data.Reset(cur[len(importedShapesMagic):])
+	count, err := binary.ReadUvarint(&r.Data)
+	assert(err == nil)
+	if importedShapes == nil {
+		importedShapes = make(map[string]bool)
+	}
+	for range count {
+		slen, err := binary.ReadUvarint(&r.Data)
+		assert(err == nil && uint64(r.Data.Len()) >= slen)
+		cur = raw[len(raw)-r.Data.Len():]
+		importedShapes[cur[:slen]] = true
+		r.Data.Reset(cur[slen:])
+	}
+	assert(r.Data.Len() == 0)
 }
 
-func (l *linker) writeImportedShapes(root *pkgbits.Encoder) {
+func (l *linker) writeImportedShapes() {
 	var shapes []string
 	for _, fn := range typecheck.Target.Funcs {
 		if fn.OClosure == nil && fn.LSym != nil && fn.LSym.Func() != nil {
@@ -48,16 +65,21 @@ func (l *linker) writeImportedShapes(root *pkgbits.Encoder) {
 			}
 		}
 	}
-	if len(shapes) != 0 {
-		slices.Sort(shapes)
-		w := l.pw.NewEncoder(pkgbits.SectionMeta, pkgbits.SyncPrivate)
-		w.Len(len(shapes))
-		for _, name := range shapes {
-			w.String(name)
-		}
-		w.Sync(pkgbits.SyncEOF)
-		root.Relocs = append(root.Relocs, pkgbits.RefTableEntry{Kind: pkgbits.SectionMeta, Idx: w.Flush()})
+	if len(shapes) == 0 {
+		return
 	}
+	slices.Sort(shapes)
+	w := l.pw.NewEncoderRaw(pkgbits.SectionMeta)
+	w.Data.WriteString(importedShapesMagic)
+	var buf [binary.MaxVarintLen64]byte
+	n := binary.PutUvarint(buf[:], uint64(len(shapes)))
+	w.Data.Write(buf[:n])
+	for _, name := range shapes {
+		n := binary.PutUvarint(buf[:], uint64(len(name)))
+		w.Data.Write(buf[:n])
+		w.Data.WriteString(name)
+	}
+	w.Flush()
 }
 
 func allowGenericsDedup() bool {
