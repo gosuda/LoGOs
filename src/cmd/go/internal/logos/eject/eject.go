@@ -3120,7 +3120,7 @@ func ejectedJSONScanCommentEdits(name string, data []byte, fset *token.FileSet, 
 		}
 		edits = append(edits, textEdit{start, end, replacement})
 	}
-	return edits
+	return edits, nil
 }
 
 // isSupportCopyFile reports whether name is a Go source eject copies into
