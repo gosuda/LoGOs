@@ -41,17 +41,34 @@ type listedPackage struct {
 type packageFacts = logosPkgFacts
 
 type privacyCategory struct {
-	apiType string
-	reason  string
+	apiType      string
+	reason       string
+	extraReasons []string
+}
+
+func (c privacyCategory) allReasons() []string {
+	if len(c.extraReasons) == 0 {
+		if c.reason == "" {
+			return nil
+		}
+		return []string{c.reason}
+	}
+	out := make([]string, 0, 1+len(c.extraReasons))
+	if c.reason != "" {
+		out = append(out, c.reason)
+	}
+	out = append(out, c.extraReasons...)
+	return out
 }
 
 type loadedPackage struct {
-	importPath string
-	pkg        *types.Package
-	importer   types.Importer
-	factsByPkg map[string]*packageFacts
-	roots      []string
-	privacy    []privacyCategory
+	importPath     string
+	pkg            *types.Package
+	importer       types.Importer
+	factsByPkg     map[string]*packageFacts
+	sensitiveByPkg map[string]*sensitiveSet
+	roots          []string
+	privacy        []privacyCategory
 }
 
 func (l *loadedPackage) facts(pkgPath string) *packageFacts {
@@ -61,6 +78,13 @@ func (l *loadedPackage) facts(pkgPath string) *packageFacts {
 	return l.factsByPkg[pkgPath]
 }
 
+func (l *loadedPackage) sensitive(pkgPath string) *sensitiveSet {
+	if l == nil {
+		return nil
+	}
+	return l.sensitiveByPkg[pkgPath]
+}
+
 func loadSlice(ctx context.Context, pattern string, sl sliceSpec) (*loadedPackage, error) {
 	pkgs, err := listPackages(ctx, pattern, sl)
 	if err != nil {
@@ -68,10 +92,12 @@ func loadSlice(ctx context.Context, pattern string, sl sliceSpec) (*loadedPackag
 	}
 	exports := make(map[string]string, len(pkgs))
 	factsByPkg := make(map[string]*packageFacts, len(pkgs))
+	sensitiveByPkg := make(map[string]*sensitiveSet)
 	var named []*listedPackage
 	var roots []string
 	hasBootTime := true
 	var hasFileTimestamp bool
+	var hasDiskSpace bool
 
 	for _, p := range pkgs {
 		if p.Export != "" {
@@ -85,6 +111,18 @@ func loadSlice(ctx context.Context, pattern string, sl sliceSpec) (*loadedPackag
 		}
 		if p.Standard && (p.ImportPath == "os" || p.ImportPath == "time") {
 			hasFileTimestamp = true
+		}
+		if packageReachesDiskSpaceAPI(p) {
+			hasDiskSpace = true
+		}
+		if !p.Standard && p.Dir != "" && len(p.GoFiles) > 0 {
+			sens, err := scanSensitiveDirectives(p.Dir, p.GoFiles)
+			if err != nil {
+				return nil, fmt.Errorf("scanning directives for %s: %w", p.ImportPath, err)
+			}
+			if sens != nil {
+				sensitiveByPkg[p.ImportPath] = sens
+			}
 		}
 		pf, err := loadPackageFacts(p)
 		if err != nil {
@@ -120,24 +158,31 @@ func loadSlice(ctx context.Context, pattern string, sl sliceSpec) (*loadedPackag
 	var privacy []privacyCategory
 	if hasBootTime {
 		privacy = append(privacy, privacyCategory{
-			apiType: "NSPrivacyAccessedAPICategorySystemBootTime",
+			apiType: privacyCatSystemBootTime,
 			reason:  "35F9.1",
 		})
 	}
 	if hasFileTimestamp {
 		privacy = append(privacy, privacyCategory{
-			apiType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+			apiType: privacyCatFileTimestamp,
 			reason:  "C617.1",
+		})
+	}
+	if hasDiskSpace {
+		privacy = append(privacy, privacyCategory{
+			apiType: privacyCatDiskSpace,
+			reason:  "E174.1",
 		})
 	}
 
 	return &loadedPackage{
-		importPath: target.ImportPath,
-		pkg:        typed,
-		importer:   gcImporter,
-		factsByPkg: factsByPkg,
-		roots:      roots,
-		privacy:    privacy,
+		importPath:     target.ImportPath,
+		pkg:            typed,
+		importer:       gcImporter,
+		factsByPkg:     factsByPkg,
+		sensitiveByPkg: sensitiveByPkg,
+		roots:          roots,
+		privacy:        privacy,
 	}, nil
 }
 

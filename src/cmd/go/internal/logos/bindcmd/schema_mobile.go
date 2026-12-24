@@ -56,36 +56,39 @@ const (
 )
 
 type Schema struct {
-	Pkg        *types.Package
-	APIName    string
-	Types      []*TypeRef
-	Structs    []*StructDef
-	Unions     []*UnionDef
-	Handles    []*HandleDef
-	Funcs      []*Op
-	AllOps     []*Op
-	HasAsync   bool
-	HasStream  bool
-	HasHandles bool
+	Pkg          *types.Package
+	APIName      string
+	Types        []*TypeRef
+	Structs      []*StructDef
+	Unions       []*UnionDef
+	Handles      []*HandleDef
+	Funcs        []*Op
+	AllOps       []*Op
+	HasAsync     bool
+	HasStream    bool
+	HasHandles   bool
+	HasSensitive bool
 }
 
 type TypeRef struct {
-	ID      int
-	Key     string
-	Kind    TypeKind
-	OptRepr OptionRepr
-	GoType  types.Type
-	KeyType *TypeRef
-	Elem    *TypeRef
-	Struct  *StructDef
-	Union   *UnionDef
-	Handle  *HandleDef
+	ID              int
+	Key             string
+	Kind            TypeKind
+	OptRepr         OptionRepr
+	GoType          types.Type
+	KeyType         *TypeRef
+	Elem            *TypeRef
+	Struct          *StructDef
+	Union           *UnionDef
+	Handle          *HandleDef
+	DirectSensitive bool
 }
 
 type StructDef struct {
-	Name   string
-	Named  *types.Named
-	Fields []FieldDef
+	Name      string
+	Named     *types.Named
+	Fields    []FieldDef
+	Sensitive bool
 }
 
 type FieldDef struct {
@@ -95,9 +98,10 @@ type FieldDef struct {
 }
 
 type UnionDef struct {
-	Name     string
-	Named    *types.Named
-	Variants []VariantDef
+	Name      string
+	Named     *types.Named
+	Variants  []VariantDef
+	Sensitive bool
 }
 
 type VariantDef struct {
@@ -113,6 +117,7 @@ type HandleDef struct {
 	Named     *types.Named
 	CloseMode CloseMode
 	Methods   []*Op
+	Sensitive bool
 }
 
 type ParamDef struct {
@@ -135,6 +140,7 @@ type Op struct {
 	Stream      *StreamDef
 	WithContext bool
 	WithError   bool
+	Sensitive   bool
 }
 
 type factLoc struct {
@@ -211,8 +217,51 @@ func buildSchema(loaded *loadedPackage) (*Schema, error) {
 	if len(b.schema.AllOps) == 0 {
 		return nil, fmt.Errorf("package %s exports no bindable functions", loaded.pkg.Path())
 	}
+
+	for _, op := range b.schema.AllOps {
+		if !op.Sensitive {
+			for _, p := range op.Params {
+				if p.Type.isSensitive() {
+					op.Sensitive = true
+					break
+				}
+			}
+		}
+		if !op.Sensitive && op.Result != nil && op.Result.isSensitive() {
+			op.Sensitive = true
+		}
+		if !op.Sensitive && op.Stream != nil && op.Stream.Elem.isSensitive() {
+			op.Sensitive = true
+		}
+		if op.Sensitive {
+			b.schema.HasSensitive = true
+		}
+	}
+
 	b.schema.APIName = b.pickAPIName()
 	return b.schema, nil
+}
+
+func (b *schemaBuilder) isDeclSensitive(t types.Type) bool {
+	if alias, ok := t.(*types.Alias); ok && alias.Obj().Pkg() != nil {
+		if b.loaded.sensitive(alias.Obj().Pkg().Path()).hasType(alias.Obj().Name()) {
+			return true
+		}
+	}
+	u := types.Unalias(t)
+	if named, ok := u.(*types.Named); ok && named.Obj().Pkg() != nil {
+		if b.loaded.sensitive(named.Obj().Pkg().Path()).hasType(named.Obj().Name()) {
+			return true
+		}
+	}
+	if ptr, ok := u.(*types.Pointer); ok {
+		if elem, ok := types.Unalias(ptr.Elem()).(*types.Named); ok && elem.Obj().Pkg() != nil {
+			if b.loaded.sensitive(elem.Obj().Pkg().Path()).hasType(elem.Obj().Name()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (b *schemaBuilder) pickAPIName() string {
@@ -247,11 +296,16 @@ func (b *schemaBuilder) buildOp(fn *types.Func, recv *HandleDef, factObject stri
 		pkgPath = fn.Pkg().Path()
 	}
 
+	opKey := fn.Name()
+	if recv != nil {
+		opKey = recv.Name + "." + fn.Name()
+	}
 	op := &Op{
-		ID:     len(b.schema.AllOps),
-		GoName: fn.Name(),
-		Name:   lowerFirst(fn.Name()),
-		Recv:   recv,
+		ID:        len(b.schema.AllOps),
+		GoName:    fn.Name(),
+		Name:      lowerFirst(fn.Name()),
+		Recv:      recv,
+		Sensitive: b.loaded.sensitive(pkgPath).hasOp(opKey) || (recv != nil && recv.Sensitive),
 	}
 
 	rawParams := slices.Collect(sig.Params().Variables())
@@ -265,6 +319,9 @@ func (b *schemaBuilder) buildOp(fn *types.Func, recv *HandleDef, factObject stri
 	usedParamNames := map[string]int{}
 	for idx := paramOffset; idx < len(rawParams); idx++ {
 		p := rawParams[idx]
+		if b.isDeclSensitive(p.Type()) {
+			op.Sensitive = true
+		}
 		loc := factLoc{pkgPath: pkgPath, object: factObject, path: "P" + strconv.Itoa(idx)}
 		tr, err := b.resolveType(p.Type(), loc, false)
 		if err != nil {
@@ -293,6 +350,9 @@ func (b *schemaBuilder) buildOp(fn *types.Func, recv *HandleDef, factObject stri
 	}
 	if len(rawResults) == 1 {
 		resType := rawResults[0].Type()
+		if b.isDeclSensitive(resType) {
+			op.Sensitive = true
+		}
 		resLoc := factLoc{pkgPath: pkgPath, object: factObject, path: "R0"}
 		stream, isSeq, err := b.resolveSequence(resType, resLoc)
 		if err != nil {
@@ -397,6 +457,11 @@ func (b *schemaBuilder) enterOptionResolution(key string, t types.Type) (func(),
 }
 
 func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*TypeRef, error) {
+	directSens := b.isDeclSensitive(t)
+	sensTag := ""
+	if directSens {
+		sensTag = ":sens"
+	}
 	if alias, ok := t.(*types.Alias); ok && alias.Obj().Pkg() != nil {
 		aliasPkg := alias.Obj().Pkg().Path()
 		aliasName := alias.Obj().Name()
@@ -416,13 +481,27 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 				if err != nil {
 					return nil, err
 				}
-				return b.wrapOption(OptStruct, rhs, inner)
+				ref, err := b.wrapOption(OptStruct, rhs, inner)
+				if err != nil {
+					return nil, err
+				}
+				if directSens {
+					ref.DirectSensitive = true
+				}
+				return ref, nil
 			}
 			inner, err := b.resolveType(rhs, factLoc{pkgPath: aliasPkg, object: aliasName, path: "O.E"}, true)
 			if err != nil {
 				return nil, err
 			}
-			return b.wrapOption(OptNil, rhs, inner)
+			ref, err := b.wrapOption(OptNil, rhs, inner)
+			if err != nil {
+				return nil, err
+			}
+			if directSens {
+				ref.DirectSensitive = true
+			}
+			return ref, nil
 		}
 	}
 	t = types.Unalias(t)
@@ -449,6 +528,10 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 		}
 		declPkg := named.Obj().Pkg().Path()
 		declName := named.Obj().Name()
+		if b.loaded.sensitive(declPkg).hasType(declName) {
+			directSens = true
+			sensTag = ":sens"
+		}
 		if b.loaded.facts(declPkg).hasOpt(declName, "O") {
 			if inOption {
 				return nil, fmt.Errorf("nested option type %s cannot be bound", t)
@@ -464,13 +547,27 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 				if err != nil {
 					return nil, err
 				}
-				return b.wrapOption(OptStruct, named, inner)
+				ref, err := b.wrapOption(OptStruct, named, inner)
+				if err != nil {
+					return nil, err
+				}
+				if directSens {
+					ref.DirectSensitive = true
+				}
+				return ref, nil
 			}
 			inner, err := b.resolveType(named.Underlying(), factLoc{pkgPath: declPkg, object: declName, path: "O.E"}, true)
 			if err != nil {
 				return nil, err
 			}
-			return b.wrapOption(OptNil, named, inner)
+			ref, err := b.wrapOption(OptNil, named, inner)
+			if err != nil {
+				return nil, err
+			}
+			if directSens {
+				ref.DirectSensitive = true
+			}
+			return ref, nil
 		}
 	}
 
@@ -481,17 +578,19 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			return nil, fmt.Errorf("type %s cannot be bound", t)
 		}
 		return b.internType(&TypeRef{
-			Key:    "basic:" + types.TypeString(t, nil),
-			Kind:   kind,
-			GoType: t,
+			Key:             "basic:" + types.TypeString(t, nil) + sensTag,
+			Kind:            kind,
+			GoType:          t,
+			DirectSensitive: directSens,
 		}), nil
 
 	case *types.Slice:
 		if isByte(u.Elem()) {
 			return b.internType(&TypeRef{
-				Key:    "bytes:" + types.TypeString(t, nil),
-				Kind:   KindBytes,
-				GoType: t,
+				Key:             "bytes:" + types.TypeString(t, nil) + sensTag,
+				Kind:            KindBytes,
+				GoType:          t,
+				DirectSensitive: directSens,
 			}), nil
 		}
 		elem, err := b.resolveType(u.Elem(), loc.child("E"), false)
@@ -499,10 +598,11 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			return nil, err
 		}
 		return b.internType(&TypeRef{
-			Key:    "slice:" + types.TypeString(t, nil) + ":" + elem.Key,
-			Kind:   KindSlice,
-			GoType: t,
-			Elem:   elem,
+			Key:             "slice:" + types.TypeString(t, nil) + ":" + elem.Key + sensTag,
+			Kind:            KindSlice,
+			GoType:          t,
+			Elem:            elem,
+			DirectSensitive: directSens,
 		}), nil
 
 	case *types.Map:
@@ -518,11 +618,12 @@ func (b *schemaBuilder) resolveType(t types.Type, loc factLoc, inOption bool) (*
 			return nil, err
 		}
 		return b.internType(&TypeRef{
-			Key:     "map:" + types.TypeString(t, nil) + ":" + keyRef.Key + ":" + elemRef.Key,
-			Kind:    KindMap,
-			GoType:  t,
-			KeyType: keyRef,
-			Elem:    elemRef,
+			Key:             "map:" + types.TypeString(t, nil) + ":" + keyRef.Key + ":" + elemRef.Key + sensTag,
+			Kind:            KindMap,
+			GoType:          t,
+			KeyType:         keyRef,
+			Elem:            elemRef,
+			DirectSensitive: directSens,
 		}), nil
 
 	case *types.Struct:
@@ -568,10 +669,11 @@ func (b *schemaBuilder) resolvePointer(ptr *types.Pointer, loc factLoc, inOption
 		return nil, err
 	}
 	baseRef := b.internType(&TypeRef{
-		Key:    "handle:" + id,
-		Kind:   KindHandle,
-		GoType: ptr,
-		Handle: h,
+		Key:             "handle:" + id,
+		Kind:            KindHandle,
+		GoType:          ptr,
+		Handle:          h,
+		DirectSensitive: h.Sensitive,
 	})
 
 	if b.isLogosPkg(loc.pkgPath) {
@@ -602,16 +704,19 @@ func (b *schemaBuilder) ensureHandle(named *types.Named) (*HandleDef, error) {
 	}
 	b.handleTypes[id] = true
 	b.schema.HasHandles = true
+	sens := b.loaded.sensitive(named.Obj().Pkg().Path()).hasType(named.Obj().Name())
 	h := &HandleDef{
-		ID:    len(b.schema.Handles),
-		Name:  name,
-		Named: named,
+		ID:        len(b.schema.Handles),
+		Name:      name,
+		Named:     named,
+		Sensitive: sens,
 	}
 	ref := &TypeRef{
-		Key:    "handle:" + id,
-		Kind:   KindHandle,
-		GoType: types.NewPointer(named),
-		Handle: h,
+		Key:             "handle:" + id,
+		Kind:            KindHandle,
+		GoType:          types.NewPointer(named),
+		Handle:          h,
+		DirectSensitive: sens,
 	}
 	b.handleRefs[id] = b.internType(ref)
 	b.schema.Handles = append(b.schema.Handles, h)
@@ -685,19 +790,25 @@ func (b *schemaBuilder) resolveValueStruct(named *types.Named, st *types.Struct)
 		return nil, err
 	}
 	b.valueStructs[id] = true
-	def := &StructDef{Name: name, Named: named}
+	declPkg := named.Obj().Pkg().Path()
+	sens := b.loaded.sensitive(declPkg).hasType(named.Obj().Name())
+	def := &StructDef{Name: name, Named: named, Sensitive: sens}
 	ref := b.internType(&TypeRef{
-		Key:    "struct:" + id,
-		Kind:   KindStruct,
-		GoType: named,
-		Struct: def,
+		Key:             "struct:" + id,
+		Kind:            KindStruct,
+		GoType:          named,
+		Struct:          def,
+		DirectSensitive: sens,
 	})
 	b.structRefs[id] = ref
 
-	declPkg := named.Obj().Pkg().Path()
 	for f := range st.Fields() {
 		if !f.Exported() || f.Embedded() {
 			return nil, fmt.Errorf("struct %s: field %s must be exported and not embedded", name, f.Name())
+		}
+		if b.isDeclSensitive(f.Type()) {
+			def.Sensitive = true
+			ref.DirectSensitive = true
 		}
 		floc := factLoc{pkgPath: declPkg, object: named.Obj().Name(), path: "F" + f.Name()}
 		ftr, err := b.resolveType(f.Type(), floc, false)
@@ -738,12 +849,14 @@ func (b *schemaBuilder) resolveUnion(named *types.Named) (*TypeRef, error) {
 	if err != nil {
 		return nil, err
 	}
-	def := &UnionDef{Name: name, Named: named}
+	sens := b.loaded.sensitive(declPkg).hasType(declName)
+	def := &UnionDef{Name: name, Named: named, Sensitive: sens}
 	ref := b.internType(&TypeRef{
-		Key:    "union:" + id,
-		Kind:   KindUnion,
-		GoType: named,
-		Union:  def,
+		Key:             "union:" + id,
+		Kind:            KindUnion,
+		GoType:          named,
+		Union:           def,
+		DirectSensitive: sens,
 	})
 	b.unionRefs[id] = ref
 
@@ -757,6 +870,10 @@ func (b *schemaBuilder) resolveUnion(named *types.Named) (*TypeRef, error) {
 			return nil, fmt.Errorf("union %s has duplicate variant name %s", name, mName)
 		}
 		seenVariant[mName] = true
+		if b.isDeclSensitive(mType) {
+			def.Sensitive = true
+			ref.DirectSensitive = true
+		}
 		vRef, err := b.resolveType(mType, factLoc{pkgPath: mPkgPath}, false)
 		if err != nil {
 			return nil, fmt.Errorf("union %s variant %s: %w", name, mName, err)
@@ -939,6 +1056,47 @@ func (t *TypeRef) hasHandleSeen(seen map[int]bool) bool {
 	case KindUnion:
 		for _, v := range t.Union.Variants {
 			if v.Type.hasHandleSeen(seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (t *TypeRef) isSensitive() bool {
+	return t.isSensitiveSeen(map[int]bool{})
+}
+
+func (t *TypeRef) isSensitiveSeen(seen map[int]bool) bool {
+	if t == nil || seen[t.ID] {
+		return false
+	}
+	if t.DirectSensitive {
+		return true
+	}
+	seen[t.ID] = true
+	switch t.Kind {
+	case KindHandle:
+		return t.Handle != nil && t.Handle.Sensitive
+	case KindSlice, KindOption:
+		return t.Elem.isSensitiveSeen(seen)
+	case KindMap:
+		return t.KeyType.isSensitiveSeen(seen) || t.Elem.isSensitiveSeen(seen)
+	case KindStruct:
+		if t.Struct.Sensitive {
+			return true
+		}
+		for _, f := range t.Struct.Fields {
+			if f.Type.isSensitiveSeen(seen) {
+				return true
+			}
+		}
+	case KindUnion:
+		if t.Union.Sensitive {
+			return true
+		}
+		for _, v := range t.Union.Variants {
+			if v.Type.isSensitiveSeen(seen) {
 				return true
 			}
 		}
