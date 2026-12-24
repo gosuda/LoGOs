@@ -793,7 +793,7 @@ func Events() iter.Seq2[Outcome, error] {
 		"public static func openDeferred() async throws -> Session",
 		"public struct LogosThrowingStream",
 		"public struct LogosStream",
-		"_ = try? _decode(Array(raw.dropFirst()))",
+		"_ = try? _decode(_payload)",
 		"private final class _LogosReader: @unchecked Sendable {",
 	} {
 		// Parameter labels without keywords are not backticked, so normalize check for payload/self.
@@ -802,8 +802,11 @@ func Events() iter.Seq2[Outcome, error] {
 			t.Errorf("Swift output missing %q:\n%s", check, sw)
 		}
 	}
-	if got := strings.Count(sw, "if raw.first == 0 {\n                    _ = try? _decode(Array(raw.dropFirst()))"); got != 2 {
-		t.Errorf("Swift cancelled streams decode discarded successful replies in %d iterators, want 2", got)
+	if got := strings.Count(sw, "if raw.first == 0 {\n                    var _payload = Array(raw.dropFirst())"); got != 2 {
+		t.Errorf("Swift cancelled streams decode and wipe discarded successful replies in %d iterators, want 2", got)
+	}
+	if strings.Contains(sw, "Array(raw.dropFirst())") && strings.Contains(sw, "_decode(Array(raw.dropFirst()))") {
+		t.Errorf("Swift stream runtime passes un-wiped Array(raw.dropFirst()) directly to _decode:\n%s", sw)
 	}
 	for _, forbidden := range []string{"try try ", "try! try! ", "public struct Box: Sendable, Equatable", "public indirect enum Outcome: Sendable, Equatable", "try!", "Task.detached", "_logosThrowingStream", "_logosInfallibleStream"} {
 		if strings.Contains(sw, forbidden) {
