@@ -1,0 +1,37 @@
+{
+  "issue": "#418",
+  "revision": "94f00b3d8f39d8d03299cd5d14841993f5ad60dc",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "host": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpus": 2
+  },
+  "default_genericsdedup": 1,
+  "importers": 12,
+  "genericsdedup_0": {
+    "wall_s": 0.125812,
+    "cpu_s": 0.207057,
+    "text_symbols": 621,
+    "archive_bytes": 1300402,
+    "pkgdef_bytes": 43601,
+    "go_obj_bytes": 1254523,
+    "gocache_allocated_bytes": 50753536
+  },
+  "genericsdedup_1": {
+    "wall_s": 0.220137,
+    "cpu_s": 0.139916,
+    "text_symbols": 93,
+    "archive_bytes": 476574,
+    "pkgdef_bytes": 44894,
+    "go_obj_bytes": 429403,
+    "gocache_allocated_bytes": 50073600
+  },
+  "delta_pct": {
+    "text_symbols": -85.02,
+    "archive_bytes": -63.35,
+    "pkgdef_bytes": 2.97,
+    "go_obj_bytes": -65.77,
+    "cpu_s": -32.43,
+    "wall_s": 74.97
+  }
+}
