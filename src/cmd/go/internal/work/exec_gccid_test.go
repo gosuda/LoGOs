@@ -247,56 +247,71 @@ func TestGccCompilerIDWrappedPathAssignment(t *testing.T) {
 }
 
 func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
-	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
-	for _, tc := range []struct {
-		dir     string
-		version string
-	}{
-		{"one", "gcc version 1.2.3"},
-		{"two", "gcc version 4.5.6"},
-	} {
-		dir := filepath.Join(root, tc.dir)
-		if err := os.Mkdir(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
-		copyTestExecutable(t, filepath.Join(dir, "gcc"))
-		if err := os.WriteFile(filepath.Join(dir, "version"), []byte(tc.version), 0644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	ccache := filepath.Join(root, "ccache")
-	script := "#!/bin/sh\ncompiler=$CCACHE_PATH/$1\nshift\nexec \"$compiler\" \"$@\"\n"
-	if err := os.WriteFile(ccache, []byte(script), 0755); err != nil {
+	envPath, err := exec.LookPath("env")
+	if err != nil {
 		t.Fatal(err)
 	}
-	ccacheBuilder := NewBuilder(root, nil)
-	t.Cleanup(func() { ccacheBuilder.Close() })
-	lookup := func(step, compilerDir string, wantTotal int64) cache.ActionID {
-		t.Helper()
-		t.Setenv("CCACHE_PATH", compilerDir)
-		id, ok := ccacheBuilder.gccCompilerIDArgs([]string{ccache, "gcc"})
-		if !ok {
-			t.Fatalf("%s: gccCompilerIDArgs returned ok=false", step)
-		}
-		info, err := os.Stat("probes")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := info.Size(); got != wantTotal {
-			t.Fatalf("%s: %d total probes, want %d", step, got, wantTotal)
-		}
-		return id
-	}
-	one := filepath.Join(root, "one")
-	two := filepath.Join(root, "two")
-	first := lookup("first ccache compiler", one, 1)
-	lookup("same ccache compiler again", one, 2)
-	second := lookup("changed CCACHE_PATH", two, 3)
-	if second == first {
-		t.Fatalf("changed CCACHE_PATH returned first compiler ID %x", second)
+	for _, tc := range []struct {
+		name string
+		args func(ccache string) []string
+	}{
+		{"direct", func(ccache string) []string { return []string{ccache, "target"} }},
+		{"env", func(ccache string) []string { return []string{envPath, ccache, "target"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			t.Setenv("GO_TEST_GCCID_DRIVER", "1")
+			t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
+			for _, v := range []struct {
+				dir     string
+				version string
+			}{
+				{"one", "gcc version 1.2.3"},
+				{"two", "gcc version 4.5.6"},
+			} {
+				dir := filepath.Join(root, v.dir)
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				copyTestExecutable(t, filepath.Join(dir, "target"))
+				if err := os.WriteFile(filepath.Join(dir, "version"), []byte(v.version), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ccache := filepath.Join(root, "ccache")
+			script := "#!/bin/sh\ncompiler=$CCACHE_PATH/$1\nshift\nexec \"$compiler\" \"$@\"\n"
+			if err := os.WriteFile(ccache, []byte(script), 0755); err != nil {
+				t.Fatal(err)
+			}
+			compiler := tc.args(ccache)
+			ccacheBuilder := NewBuilder(root, nil)
+			t.Cleanup(func() { ccacheBuilder.Close() })
+			lookup := func(step, compilerDir string, wantTotal int64) cache.ActionID {
+				t.Helper()
+				t.Setenv("CCACHE_PATH", compilerDir)
+				id, ok := ccacheBuilder.gccCompilerIDArgs(compiler)
+				if !ok {
+					t.Fatalf("%s: gccCompilerIDArgs returned ok=false", step)
+				}
+				info, err := os.Stat("probes")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := info.Size(); got != wantTotal {
+					t.Fatalf("%s: %d total probes, want %d", step, got, wantTotal)
+				}
+				return id
+			}
+			one := filepath.Join(root, "one")
+			two := filepath.Join(root, "two")
+			first := lookup("first ccache compiler", one, 1)
+			lookup("same ccache compiler again", one, 2)
+			second := lookup("changed CCACHE_PATH", two, 3)
+			if second == first {
+				t.Fatalf("changed CCACHE_PATH returned first compiler ID %x", second)
+			}
+		})
 	}
 }
 

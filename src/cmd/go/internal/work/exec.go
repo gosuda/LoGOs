@@ -2988,6 +2988,12 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 }
 
 func compilerArgumentExes(compiler []string) ([]string, bool) {
+	for _, arg := range compiler {
+		switch executableBase(arg) {
+		case "ccache", "sccache", "distcc", "icecc", "gomacc":
+			return nil, false
+		}
+	}
 	if len(compiler) < 2 {
 		return nil, true
 	}
