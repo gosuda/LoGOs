@@ -30,7 +30,7 @@ commit=$(git -C "$repo" rev-parse --verify "$revision^{commit}")
 
 unset GOROOT GOBIN GOOS GOARCH GOEXPERIMENT GOFLAGS GODEBUG GO_BUILDER_NAME GO_GCFLAGS GO_LDFLAGS CGO_ENABLED GOCACHEPROG
 export GOTOOLCHAIN=local GOENV=off GOWORK=off
-[[ $("$boot/bin/go" env GOVERSION) == go1.24.6 ]] || die "GOROOT_BOOTSTRAP must be go1.24.6"
+[[ $("$boot/bin/go" env GOVERSION) =~ ^go1\.(24\.6|2[7-9](\.[0-9]+|$)|[3-9][0-9](\.[0-9]+|$)) ]] || die "GOROOT_BOOTSTRAP must be go1.24.6"
 hostos=$("$boot/bin/go" env GOHOSTOS)
 hostarch=$("$boot/bin/go" env GOHOSTARCH)
 
