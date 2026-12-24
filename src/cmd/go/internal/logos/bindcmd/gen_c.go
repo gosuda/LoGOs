@@ -731,8 +731,12 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		if cNeedsFree(t.Elem) {
 			freeLoop = fmt.Sprintf("\t\t\tfor (size_t j = 0; j < i; j++) %s(&arr[j]);\n", cg.cFreeFuncName(t.Elem))
 		}
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off) && %d > 0) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i], depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;",
-			minWireSize(t.Elem), elemCT, elemCT, elemCT, eid, freeLoop)
+		countGuard := "n > 1048576u"
+		if minWireSize(t.Elem) > 0 {
+			countGuard = "(size_t)n > (r->len - r->off)"
+		}
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i], depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;",
+			countGuard, elemCT, elemCT, elemCT, eid, freeLoop)
 		return enc, dec
 
 	case kindArray:

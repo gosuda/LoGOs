@@ -1276,7 +1276,7 @@ class _WireReader {
   }
   count(minElemBytes) {
     const n = this.u32();
-    if (n > 0x7fffffff || (minElemBytes > 0 && n > this._u8.byteLength - this._off)) {
+    if (n > 0x7fffffff || (minElemBytes > 0 ? n > this._u8.byteLength - this._off : n > 1048576)) {
       throw new WireError("invalid collection length");
     }
     return n;

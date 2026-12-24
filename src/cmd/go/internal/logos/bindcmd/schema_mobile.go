@@ -884,6 +884,35 @@ func structOptionValue(named *types.Named) types.Type {
 	return valueType
 }
 
+func (t *TypeRef) minWireSize() int {
+	return t.minWireSizeSeen(map[int]bool{})
+}
+
+func (t *TypeRef) minWireSizeSeen(seen map[int]bool) int {
+	if t == nil || seen[t.ID] {
+		return 0
+	}
+	seen[t.ID] = true
+	defer delete(seen, t.ID)
+	switch t.Kind {
+	case KindBool, KindInt8, KindUint8, KindOption:
+		return 1
+	case KindInt16, KindUint16:
+		return 2
+	case KindInt32, KindUint32, KindFloat32, KindString, KindBytes, KindSlice, KindMap, KindUnion:
+		return 4
+	case KindInt64, KindUint64, KindInt, KindUint, KindFloat64, KindHandle:
+		return 8
+	case KindStruct:
+		sum := 0
+		for _, f := range t.Struct.Fields {
+			sum += f.Type.minWireSizeSeen(seen)
+		}
+		return sum
+	}
+	return 0
+}
+
 func (t *TypeRef) hasHandle() bool {
 	return t.hasHandleSeen(map[int]bool{})
 }

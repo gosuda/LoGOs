@@ -1271,7 +1271,7 @@ class WireReader:
 
     def count(self, min_elem_bytes: int) -> int:
         n = self.u32()
-        if n > 0x7FFFFFFF or (min_elem_bytes > 0 and n > (self._len - self._off)):
+        if n > 0x7FFFFFFF or (n > (self._len - self._off) if min_elem_bytes > 0 else n > 1048576):
             raise WireError("invalid collection length")
         return n
 

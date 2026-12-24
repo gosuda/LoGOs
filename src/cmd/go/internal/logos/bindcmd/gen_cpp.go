@@ -642,8 +642,12 @@ func (g *cppGen) cppCodecBodies(t *bindType) (string, string) {
 		elemT := g.cppValueType(t.Elem)
 		enc := fmt.Sprintf("\tif (v.size() > 0x7fffffffu) return false;\n\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\tfor (const auto& item : v) {\n\t\tif (!%s) return false;\n\t}\n\treturn true;",
 			g.emitEncValueExpr(t.Elem, eid, "item"))
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (static_cast<size_t>(n) > r.remaining() && %d > 0) return false;\n\tout.reserve(static_cast<size_t>(n));\n\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t%s item{};\n\t\tif (!dec_%d(r, item)) return false;\n\t\tout.push_back(std::move(item));\n\t}\n\treturn true;",
-			minWireSize(t.Elem), elemT, eid)
+		countGuard := "n > 1048576u"
+		if minWireSize(t.Elem) > 0 {
+			countGuard = "static_cast<size_t>(n) > r.remaining()"
+		}
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\tout.reserve(static_cast<size_t>(n));\n\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t%s item{};\n\t\tif (!dec_%d(r, item)) return false;\n\t\tout.push_back(std::move(item));\n\t}\n\treturn true;",
+			countGuard, elemT, eid)
 		return enc, dec
 	case kindArray:
 		if t.Elem.Kind == kindUint8 {
