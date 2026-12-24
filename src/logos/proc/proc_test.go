@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -622,7 +623,7 @@ func TestKillThenKillGroupSignalsGroup(t *testing.T) {
 	// outlives this window and the check times out.
 	swept := time.Now().Add(5 * time.Second)
 	for {
-		if err := syscall.Kill(-c.Pid(), 0); err == syscall.ESRCH {
+		if processGroupGone(c.Pid()) {
 			return
 		}
 		if time.Now().After(swept) {
@@ -630,6 +631,51 @@ func TestKillThenKillGroupSignalsGroup(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+func processGroupGone(pgid int) bool {
+	if err := syscall.Kill(-pgid, 0); err == syscall.ESRCH {
+		return true
+	}
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return false
+	}
+	foundZombie := false
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if name == "" || name[0] < '0' || name[0] > '9' {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join("/proc", name, "stat"))
+		if err != nil {
+			continue
+		}
+		s := string(data)
+		rparen := strings.LastIndexByte(s, ')')
+		if rparen < 0 || rparen+2 >= len(s) {
+			continue
+		}
+		fields := strings.Fields(s[rparen+2:])
+		if len(fields) < 3 {
+			continue
+		}
+		pgrp, err := strconv.Atoi(fields[2])
+		if err != nil || pgrp != pgid {
+			continue
+		}
+		if fields[0] != "Z" {
+			return false
+		}
+		foundZombie = true
+	}
+	return foundZombie
 }
 
 // An explicit relative path with a child directory set resolves against
