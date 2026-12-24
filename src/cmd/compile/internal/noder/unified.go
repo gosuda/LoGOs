@@ -444,7 +444,7 @@ func readPackage(pr *pkgReader, importpkg *types.Pkg, localStub bool, ct *logosC
 
 		r.Sync(pkgbits.SyncEOF)
 		if !localStub && base.Debug.GenericsDedup == 1 {
-			r.readImportedShapes()
+			pr.readImportedShapes()
 		}
 	}
 
@@ -574,9 +574,6 @@ func writeUnifiedExport(out io.Writer) {
 		}
 
 		w.Sync(pkgbits.SyncEOF)
-		if base.Debug.GenericsDedup == 1 {
-			l.writeImportedShapes(w)
-		}
 		w.Flush()
 	}
 
@@ -607,5 +604,9 @@ func writeUnifiedExport(out io.Writer) {
 		w.Flush()
 	}
 
-	base.Ctxt.Fingerprint = l.pw.DumpTo(out)
+	fp := l.pw.ComputeFingerprint()
+	if base.Debug.GenericsDedup == 1 {
+		l.writeImportedShapes()
+	}
+	base.Ctxt.Fingerprint = l.pw.DumpToWithFingerprint(out, fp)
 }
