@@ -5,22 +5,75 @@
 package pkgbits
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"io"
+	"unsafe"
 )
 
 // ComputeFingerprint returns the canonical package fingerprint for the
-// elements currently encoded in pw without writing to an output stream.
+// elements currently encoded in pw without writing to an output stream
+// or allocating temporary byte buffers.
 func (pw *PkgEncoder) ComputeFingerprint() [8]byte {
-	return pw.DumpTo(io.Discard)
+	h := sha256.New()
+	var u32 [4]byte
+	writeUint32 := func(x uint32) {
+		binary.LittleEndian.PutUint32(u32[:], x)
+		_, err := h.Write(u32[:])
+		assert(err == nil)
+	}
+
+	writeUint32(uint32(pw.version))
+
+	if pw.version.Has(Flags) {
+		var flags uint32
+		if pw.SyncMarkers() {
+			flags |= flagSyncMarkers
+		}
+		writeUint32(flags)
+	}
+
+	var sum uint32
+	for _, elems := range &pw.elems {
+		sum += uint32(len(elems))
+		writeUint32(sum)
+	}
+
+	sum = 0
+	for _, elems := range &pw.elems {
+		for _, elem := range elems {
+			sum += uint32(len(elem))
+			writeUint32(sum)
+		}
+	}
+
+	for _, elems := range &pw.elems {
+		for _, elem := range elems {
+			if len(elem) == 0 {
+				continue
+			}
+			// hash.Hash.Write must not retain or modify the slice.
+			_, err := h.Write(unsafe.Slice(unsafe.StringData(elem), len(elem)))
+			assert(err == nil)
+		}
+	}
+
+	var digest [sha256.Size]byte
+	h.Sum(digest[:0])
+	var fingerprint [8]byte
+	copy(fingerprint[:], digest[:])
+	return fingerprint
 }
 
 // DumpToWithFingerprint writes the package's encoded data to out0 using
 // the provided 8-byte fingerprint trailer rather than hashing trailing
 // compiler hint sections added after ComputeFingerprint.
 func (pw *PkgEncoder) DumpToWithFingerprint(out0 io.Writer, fingerprint [8]byte) [8]byte {
+	var u32 [4]byte
 	writeUint32 := func(x uint32) {
-		assert(binary.Write(out0, binary.LittleEndian, x) == nil)
+		binary.LittleEndian.PutUint32(u32[:], x)
+		_, err := out0.Write(u32[:])
+		assert(err == nil)
 	}
 
 	writeUint32(uint32(pw.version))
