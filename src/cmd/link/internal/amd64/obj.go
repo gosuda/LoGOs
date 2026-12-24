@@ -112,7 +112,7 @@ func archinit(ctxt *ld.Link) {
 
 		ld.HEADR = ld.ELFRESERVE
 		if *ld.FlagRound == -1 {
-			*ld.FlagRound = 4096
+			*ld.FlagRound = ld.LogosDefaultELFRound(ctxt.Arch.PtrSize, 4096)
 		}
 		if *ld.FlagTextAddr == -1 {
 			*ld.FlagTextAddr = ld.Rnd(1<<22, *ld.FlagRound) + int64(ld.HEADR)
