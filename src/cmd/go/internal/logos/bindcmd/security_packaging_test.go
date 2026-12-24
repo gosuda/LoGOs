@@ -200,6 +200,8 @@ func TestSensitiveCodegenAndLiveZeroization(t *testing.T) {
 		"go.mod": "module example.com/vault\n\ngo 1.27\n",
 		"vault.lgo": `package vault
 
+import "iter"
+
 //logos:sensitive
 type SecretKey []byte
 
@@ -222,6 +224,18 @@ func (k *KeyStore) KeySnapshot() SecretKey {
 	out := make([]byte, len(k.key))
 	copy(out, k.key)
 	return SecretKey(out)
+}
+
+func (k *KeyStore) StreamKeys() iter.Seq[SecretKey] {
+	out := make([]byte, len(k.key))
+	copy(out, k.key)
+	yield SecretKey(out)
+}
+
+func (k *KeyStore) StreamKeysErr() iter.Seq2[SecretKey, error] {
+	out := make([]byte, len(k.key))
+	copy(out, k.key)
+	yield SecretKey(out), nil
 }
 
 func PublicEcho(msg string) string {
@@ -255,7 +269,7 @@ func Authenticate(creds Credentials) bool {
 		}
 		sensByName[key] = op.Sensitive
 	}
-	for _, wantSens := range []string{"OpenKeyStore", "KeyStore.KeySnapshot", "Authenticate"} {
+	for _, wantSens := range []string{"OpenKeyStore", "KeyStore.KeySnapshot", "KeyStore.StreamKeys", "KeyStore.StreamKeysErr", "Authenticate"} {
 		if !sensByName[wantSens] {
 			t.Errorf("expected op %q to be sensitive, got %v", wantSens, sensByName)
 		}
@@ -293,6 +307,9 @@ func Authenticate(creds Credentials) bool {
 			t.Errorf("Swift output missing sensitive zeroization construct %q:\n%s", wantSw, iosPlan.swift)
 		}
 	}
+	if strings.Contains(string(iosPlan.swift), "_tmp.dropFirst()") {
+		t.Errorf("Swift output contains double-dropFirst bug (_tmp.dropFirst()) in sensitive stream decoder:\n%s", iosPlan.swift)
+	}
 	for _, wantKt := range []string{
 		"external fun callSensitive(",
 		"_logosCallSensitive(",
@@ -310,13 +327,20 @@ func Authenticate(creds Credentials) bool {
 	// Execute live CGo verification that:
 	// 1. Sensitive []byte decoded into OpenKeyStore does NOT alias the scrubbed wire buffer (so retained KeyStore.key stays intact!).
 	// 2. _logos_zero_bytes volatile-scrubs C buffers to all zeros.
-	var openID, snapID int
+	// 3. _logosIsSensitiveOp(-2) is true and live CGo -2 stream pull returns exact SecretKey bytes.
+	var openID, snapID, streamID, streamErrID int
 	for _, op := range schema.AllOps {
 		if op.Recv == nil && op.GoName == "OpenKeyStore" {
 			openID = op.ID
 		}
 		if op.Recv != nil && op.GoName == "KeySnapshot" {
 			snapID = op.ID
+		}
+		if op.Recv != nil && op.GoName == "StreamKeys" {
+			streamID = op.ID
+		}
+		if op.Recv != nil && op.GoName == "StreamKeysErr" {
+			streamErrID = op.ID
 		}
 	}
 
@@ -342,8 +366,11 @@ import (
 )
 
 func TestSensitiveWireIsolationAndZeroBytes(t *testing.T) {
-	if !_logosIsSensitiveOp(%d) || !_logosIsSensitiveOp(%d) {
-		t.Fatalf("expected OpenKeyStore and KeySnapshot to be registered in _logosIsSensitiveOp")
+	if !_logosIsSensitiveOp(%d) || !_logosIsSensitiveOp(%d) || !_logosIsSensitiveOp(%d) || !_logosIsSensitiveOp(%d) {
+		t.Fatalf("expected OpenKeyStore, KeySnapshot, StreamKeys, and StreamKeysErr to be registered in _logosIsSensitiveOp")
+	}
+	if !_logosIsSensitiveOp(-2) {
+		t.Fatalf("expected stream pull op -2 to be registered in _logosIsSensitiveOp when a sensitive stream exists")
 	}
 
 	secret := []byte("top-secret-master-key-material!!")
@@ -385,6 +412,47 @@ func TestSensitiveWireIsolationAndZeroBytes(t *testing.T) {
 		t.Fatalf("KeySnapshot = %%q, want %%q (decoded slice aliased scrubbed wire buffer!)", gotKey, secret)
 	}
 
+	// Verify live CGo sensitive stream start + op -2 pull returns exact SecretKey bytes.
+	for _, tc := range []struct {
+		name string
+		opID int
+	}{
+		{"StreamKeys", %d},
+		{"StreamKeysErr", %d},
+	} {
+		startOut, startLen := callExported(tc.opID, 0, cReq, len(req))
+		if startLen != 9 {
+			t.Fatalf("%%s start reply len = %%d, want 9", tc.name, startLen)
+		}
+		startSlice := unsafe.Slice((*byte)(startOut), startLen)
+		if startSlice[0] != 0 {
+			t.Fatalf("%%s start failed with tag %%d", tc.name, startSlice[0])
+		}
+		seqID := int64(binary.BigEndian.Uint64(startSlice[1:9]))
+		%s_ZeroFree(startOut, CInt(startLen))
+
+		itemOut, itemLen := callExported(-2, seqID, nil, 0)
+		itemSlice := unsafe.Slice((*byte)(itemOut), itemLen)
+		if itemSlice[0] != 0 {
+			t.Fatalf("%%s pull failed with tag %%d", tc.name, itemSlice[0])
+		}
+		payload := itemSlice[1:]
+		if len(payload) < 4 {
+			t.Fatalf("%%s payload too short: %%d", tc.name, len(payload))
+		}
+		sLen := binary.BigEndian.Uint32(payload[:4])
+		if int(sLen) != len(payload)-4 {
+			t.Fatalf("%%s stream payload length mismatch: header=%%d actual=%%d", tc.name, sLen, len(payload)-4)
+		}
+		if !bytes.Equal(payload[4:], secret) {
+			t.Fatalf("%%s = %%q, want %%q", tc.name, payload[4:], secret)
+		}
+		%s_ZeroFree(itemOut, CInt(itemLen))
+
+		stopOut, stopLen := callExported(-3, seqID, nil, 0)
+		%s_ZeroFree(stopOut, CInt(stopLen))
+	}
+
 	// Verify _logos_zero_bytes volatile-scrubs C memory in place before free.
 	probe := makeCBuffer(secret)
 	defer freeCBuffer(probe)
@@ -397,7 +465,7 @@ func TestSensitiveWireIsolationAndZeroBytes(t *testing.T) {
 	}
 	%s_ZeroFree(snapOut, CInt(snapLen))
 }
-`, openID, snapID, openID, iosPlan.symPrefix, snapID, iosPlan.symPrefix),
+`, openID, snapID, streamID, streamErrID, openID, iosPlan.symPrefix, snapID, streamID, streamErrID, iosPlan.symPrefix, iosPlan.symPrefix, iosPlan.symPrefix, iosPlan.symPrefix),
 		"c_helpers.go": fmt.Sprintf(`package main
 
 /*
