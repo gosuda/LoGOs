@@ -143,6 +143,7 @@ func generateKotlin(schema *Schema, javaPackage, library string) []byte {
 		kt.WriteString(e.types.String())
 	}
 	fmt.Fprintf(&kt, "\nobject %s {\n%s}\n", schema.APIName, e.api.String())
+	kt.WriteString(kotlinRuntimeControls)
 
 	fmt.Fprintf(&kt, kotlinBaseRuntime, library)
 	if schema.HasAsync || schema.HasStream {
@@ -670,6 +671,18 @@ private fun <T> _logosStream(start: () -> Long, decode: (_LogosReader) -> T): Fl
         }
     } finally {
         runCatching(stop)
+    }
+}
+`
+
+const kotlinRuntimeControls = `
+object LogosRuntime {
+    fun trimMemory() {
+        _logosCall(-7, 0L, ByteArray(0)).end()
+    }
+
+    fun onTrimMemory(level: Int) {
+        if (level >= 10) trimMemory()
     }
 }
 `
