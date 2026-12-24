@@ -1,0 +1,27 @@
+{
+  "issues": [
+    "#460",
+    "#443"
+  ],
+  "revision": "94f00b3d8f39d8d03299cd5d14841993f5ad60dc",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "bootstrap_goversion_verified": "go1.27.5",
+  "host": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpus": 2
+  },
+  "tree_tgz_bytes": 888,
+  "primed_gocache_bytes": 15982731,
+  "producer_cold_build": {
+    "wall_s": 0.41871,
+    "module_compiles": 10
+  },
+  "relocated_consumer_go_build": {
+    "wall_s": 0.045397,
+    "module_compiles": 0
+  },
+  "relocated_consumer_logos_build": {
+    "wall_s": 0.044744,
+    "module_compiles": 0
+  }
+}

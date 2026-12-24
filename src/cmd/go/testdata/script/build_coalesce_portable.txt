@@ -1,0 +1,221 @@
+[short] skip 'spawns concurrent go and logos build subprocesses'
+[GOOS:aix] skip 'cold archive coalescing not enabled on aix'
+[GOOS:js] skip 'cold archive coalescing not enabled on js'
+[GOOS:plan9] skip 'cold archive coalescing not enabled on plan9'
+[GOOS:solaris] skip 'cold archive coalescing not enabled on solaris'
+[GOOS:wasip1] skip 'cold archive coalescing not enabled on wasip1'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+env CGO_ENABLED=0
+
+go build -o $WORK/probe$GOEXE ./probe
+exec $WORK/probe$GOEXE
+
+-- go.mod --
+module example.com/coalesceportable
+
+go 1.27
+-- leaf/leaf.go --
+package leaf
+
+const Value = 42
+-- consumer/consumer.go --
+package consumer
+
+import "example.com/coalesceportable/leaf"
+
+const Value = leaf.Value
+-- probe/main.go --
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+func must(err error) {
+	if err != nil {
+		panic(err)
+	}
+}
+
+func isCompileTool(arg string) bool {
+	base := strings.TrimSuffix(filepath.Base(arg), ".exe")
+	return base == "compile"
+}
+
+func tool() {
+	cmd := exec.Command(os.Args[1], os.Args[2:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	must(cmd.Run())
+	pkg := os.Getenv("TOOLEXEC_IMPORTPATH")
+	if !isCompileTool(os.Args[1]) || len(os.Args) < 3 || os.Args[2] == "-V=full" || pkg != "example.com/coalesceportable/leaf" {
+		return
+	}
+	dir := os.Getenv("BARRIER")
+	marker, err := os.CreateTemp(dir, "compiled-leaf-")
+	must(err)
+	must(marker.Close())
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "open")); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			panic("timeout waiting for barrier release")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func countMarkers(dir, pattern string) int {
+	files, err := filepath.Glob(filepath.Join(dir, pattern))
+	must(err)
+	return len(files)
+}
+
+func waitUntil(what string, fn func() bool) {
+	deadline := time.Now().Add(20 * time.Second)
+	for !fn() {
+		if time.Now().After(deadline) {
+			panic("timeout waiting for " + what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func cacheClaims(cacheDir string) []string {
+	claims, err := filepath.Glob(filepath.Join(cacheDir, "??", "build-*-a"))
+	must(err)
+	return claims
+}
+
+type proc struct {
+	cmd    *exec.Cmd
+	out    string
+	log    bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func startBuild(driver, barrierDir, cacheDir string, idx int, extraEnv []string) *proc {
+	exe, err := os.Executable()
+	must(err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	out := filepath.Join(barrierDir, fmt.Sprintf("out-%d.a", idx))
+	cmd := exec.CommandContext(ctx, driver, "build", "-buildvcs=false", "-toolexec="+strconv.Quote(exe), "-o", out, "./consumer")
+	cmd.Env = append(os.Environ(), "GOCACHE="+cacheDir, "BARRIER="+barrierDir)
+	cmd.Env = append(cmd.Env, extraEnv...)
+	p := &proc{cmd: cmd, out: out, cancel: cancel}
+	cmd.Stdout, cmd.Stderr = &p.log, &p.log
+	must(cmd.Start())
+	return p
+}
+
+func (p *proc) waitOK() {
+	err := p.cmd.Wait()
+	p.cancel()
+	if err != nil {
+		panic(fmt.Sprintf("%s failed: %v\n%s", p.cmd, err, p.log.String()))
+	}
+}
+
+func verifyCoalesce(driver string) {
+	barrierDir, err := os.MkdirTemp(os.Getenv("WORK"), "portable-coalesce-")
+	must(err)
+	cacheDir := filepath.Join(barrierDir, "cache")
+
+	const n = 4
+	procs := make([]*proc, 0, n)
+	procs = append(procs, startBuild(driver, barrierDir, cacheDir, 0, nil))
+	waitUntil("first leaf compile", func() bool {
+		return countMarkers(barrierDir, "compiled-leaf-*") == 1
+	})
+	for i := 1; i < n; i++ {
+		procs = append(procs, startBuild(driver, barrierDir, cacheDir, i, nil))
+	}
+	// Wait until at least one claim exists and give waiters time to reach the lock.
+	waitUntil("active archive claim", func() bool {
+		return len(cacheClaims(cacheDir)) >= 1
+	})
+	time.Sleep(150 * time.Millisecond)
+	must(os.WriteFile(filepath.Join(barrierDir, "open"), nil, 0o600))
+	for _, p := range procs {
+		p.waitOK()
+	}
+	if got := countMarkers(barrierDir, "compiled-leaf-*"); got != 1 {
+		panic(fmt.Sprintf("%s: cold coalesced leaf compiles = %d, want 1", driver, got))
+	}
+	if claims := cacheClaims(cacheDir); len(claims) != 0 {
+		panic(fmt.Sprintf("%s: leftover claims after cold build: %v", driver, claims))
+	}
+	firstArchive, err := os.ReadFile(procs[0].out)
+	must(err)
+	for i := 1; i < n; i++ {
+		other, err := os.ReadFile(procs[i].out)
+		must(err)
+		if !bytes.Equal(firstArchive, other) {
+			panic(fmt.Sprintf("%s: archive %d differs from producer archive", driver, i))
+		}
+	}
+
+	// Warm hit: zero additional leaf compiles and zero leftover claims.
+	warm := startBuild(driver, barrierDir, cacheDir, n, nil)
+	warm.waitOK()
+	if got := countMarkers(barrierDir, "compiled-leaf-*"); got != 1 {
+		panic(fmt.Sprintf("%s: warm build leaf compiles = %d, want 1", driver, got))
+	}
+	if claims := cacheClaims(cacheDir); len(claims) != 0 {
+		panic(fmt.Sprintf("%s: leftover claims after warm build: %v", driver, claims))
+	}
+}
+
+func verifyDeclinedCacheWrite(driver string) {
+	barrierDir, err := os.MkdirTemp(os.Getenv("WORK"), "portable-decline-")
+	must(err)
+	cacheDir := filepath.Join(barrierDir, "cache")
+	extra := []string{"LOGOSCACHEBUDGET=1B"}
+
+	p0 := startBuild(driver, barrierDir, cacheDir, 0, extra)
+	waitUntil("first declined leaf compile", func() bool {
+		return countMarkers(barrierDir, "compiled-leaf-*") == 1
+	})
+	p1 := startBuild(driver, barrierDir, cacheDir, 1, extra)
+	time.Sleep(150 * time.Millisecond)
+	must(os.WriteFile(filepath.Join(barrierDir, "open"), nil, 0o600))
+	p0.waitOK()
+	p1.waitOK()
+	if got := countMarkers(barrierDir, "compiled-leaf-*"); got != 2 {
+		panic(fmt.Sprintf("%s: declined-cache leaf compiles = %d, want 2", driver, got))
+	}
+	if claims := cacheClaims(cacheDir); len(claims) != 0 {
+		panic(fmt.Sprintf("%s: leftover claims after declined-cache build: %v", driver, claims))
+	}
+}
+
+func main() {
+	if len(os.Args) > 1 {
+		tool()
+		return
+	}
+	goexe := os.Getenv("TESTGO_EXE")
+	ext := filepath.Ext(goexe)
+	drivers := []string{
+		goexe,
+		filepath.Join(filepath.Dir(goexe), "logos"+ext),
+	}
+	for _, d := range drivers {
+		if _, err := os.Stat(d); err != nil {
+			continue
+		}
+		verifyCoalesce(d)
+		verifyDeclinedCacheWrite(d)
+	}
+}
