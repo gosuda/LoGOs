@@ -209,14 +209,45 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 	return b.gccToolIDArgs([]string{name}, language)
 }
 
+func gccToolIDKey(compiler []string, language string) string {
+	if len(compiler) == 0 {
+		return ""
+	}
+	wrapped, reliable := compilerArgumentExes(compiler)
+	if !reliable {
+		return ""
+	}
+	exe, err := exec.LookPath(compiler[0])
+	if err != nil {
+		return ""
+	}
+	paths := append([]string{exe}, wrapped...)
+	str.Uniq(&paths)
+	var key strings.Builder
+	key.WriteString(strings.Join(compiler, "\x00") + "." + language)
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		key.WriteString("\x00")
+		key.WriteString(path)
+		key.WriteString("\x00")
+		key.WriteString(statString(info))
+	}
+	return key.String()
+}
+
 func (b *Builder) gccToolIDArgs(compiler []string, language string) (id, exe string, err error) {
 	//TODO: Use par.Cache instead of a mutex and a map. See Builder.toolID.
 	name := strings.Join(compiler, " ")
-	key := strings.Join(compiler, "\x00") + "." + language
-	b.id.Lock()
-	id = b.gccToolIDCache[key]
-	exe = b.gccToolIDCache[key+".exe"]
-	b.id.Unlock()
+	key := gccToolIDKey(compiler, language)
+	if key != "" {
+		b.id.Lock()
+		id = b.gccToolIDCache[key]
+		exe = b.gccToolIDCache[key+".exe"]
+		b.id.Unlock()
+	}
 
 	if id != "" {
 		return id, exe, nil
@@ -304,10 +335,12 @@ func (b *Builder) gccToolIDArgs(compiler []string, language string) (id, exe str
 		}
 	}
 
-	b.id.Lock()
-	b.gccToolIDCache[key] = id
-	b.gccToolIDCache[key+".exe"] = exe
-	b.id.Unlock()
+	if key != "" {
+		b.id.Lock()
+		b.gccToolIDCache[key] = id
+		b.gccToolIDCache[key+".exe"] = exe
+		b.id.Unlock()
+	}
 
 	return id, exe, nil
 }
