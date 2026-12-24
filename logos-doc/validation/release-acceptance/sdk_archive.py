@@ -7,6 +7,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -87,25 +88,65 @@ class Receipt(TypedDict, total=False):
     warm: Phase
 
 
+def validate_archive_path(name: str, kind: str) -> PurePosixPath:
+    if not name or name.startswith('/') or ':' in name or '\\' in name:
+        raise ValueError(f'unsafe {kind} path: {name}')
+    rel = PurePosixPath(name)
+    if '..' in rel.parts:
+        raise ValueError(f'unsafe {kind} path: {name}')
+    return rel
+
+
 def validate_zip_path(name: str) -> None:
-    if name.startswith('/') or '..' in name.split('/') or ':' in name or '\\' in name:
-        raise ValueError(f'unsafe ZIP path: {name}')
+    validate_archive_path(name, 'ZIP')
 
 
 def extract_tar(package: tarfile.TarFile, destination: Path) -> None:
+    resolved_dest = destination.resolve()
+    has_data_filter = hasattr(tarfile, 'data_filter')
     for member in package:
         if not (member.isfile() or member.isdir()):
             raise ValueError(f'unexpected tar member: {member.name}')
-        package.extract(member, destination, filter='data')
+        rel = validate_archive_path(member.name, 'tar')
+        target_path = (resolved_dest / Path(*rel.parts)).resolve()
+        if target_path != resolved_dest and not target_path.is_relative_to(resolved_dest):
+            raise ValueError(f'unsafe tar path: {member.name}')
+        if has_data_filter:
+            package.extract(member, destination, filter='data')
+        else:
+            clean = tarfile.TarInfo(name=member.name)
+            clean.type = member.type
+            clean.size = member.size
+            clean.mtime = member.mtime
+            clean.mode = 0o755 if (member.isdir() or bool(member.mode & 0o111)) else 0o644
+            stream = package.extractfile(member) if member.isfile() else None
+            if member.isdir():
+                target_path.mkdir(parents=True, exist_ok=True)
+                target_path.chmod(clean.mode)
+            else:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with target_path.open('wb') as out:
+                    if stream is not None:
+                        shutil.copyfileobj(stream, out)
+                target_path.chmod(clean.mode)
 
 
 def extract(archive: Path, destination: Path) -> Path:
     destination.mkdir()
+    resolved_dest = destination.resolve()
     if archive.suffix == '.zip':
         with zipfile.ZipFile(archive) as sdk:
             for item in sdk.infolist():
                 validate_zip_path(item.filename)
-                sdk.extract(item, destination)
+                unix_mode = (item.external_attr >> 16) & 0xFFFF
+                file_type = unix_mode & 0o170000
+                if file_type not in (0, 0o100000, 0o040000):
+                    raise ValueError(f'unexpected ZIP member: {item.filename}')
+                extracted = Path(sdk.extract(item, destination)).resolve()
+                if extracted != resolved_dest and not extracted.is_relative_to(resolved_dest):
+                    raise ValueError(f'unsafe ZIP path: {item.filename}')
+                if not item.is_dir() and (unix_mode & 0o111):
+                    extracted.chmod(0o755)
     else:
         with tarfile.open(archive, 'r:gz') as package:
             extract_tar(package, destination)
@@ -220,8 +261,10 @@ def smoke(root: Path, work: Path, report: Receipt, evidence: Path) -> None:
                 raise ValueError(f'missing executable: {tool}')
         for name in ('go', 'logos'):
             driver = sdk / 'bin' / (name + EXE)
+            if not driver.is_file() or driver.is_symlink() or not os.access(driver, os.X_OK):
+                raise ValueError(f'missing executable: {driver}')
             found = shutil.which(name + EXE, path=env['PATH'])
-            if not found or Path(found).resolve() != driver:
+            if not found or Path(found).resolve() != driver.resolve():
                 raise ValueError(f'expected packaged driver {driver}')
             info[name] = str(driver)
             values = run(f'{phase}-{name}-env', work, driver, 'env', 'GOROOT', 'GOTOOLDIR',
@@ -343,6 +386,98 @@ def qualify(args: argparse.Namespace, revision: str, evidence: Path) -> int:
             report['failure'] = 'interrupted during extraction'
             save(evidence, report)
             smoke(extract(snapshot, work / 'cold SDK'), work, report, evidence)
+        report.update(status='passed', stage='complete', failure='')
+    except (OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, EOFError) as error:
+        report['failure'] = (str(error) or type(error).__name__)[:512]
+        print(report['failure'], file=sys.stderr)
+    save(evidence, report)
+    return int(report['status'] != 'passed')
+
+
+def verify_binary_format(binary: Path, target: str) -> None:
+    with binary.open('rb') as stream:
+        header = stream.read(4096)
+    system, arch = target.split('/')
+    if system == 'linux':
+        expected_machine = 0x3E if arch == 'amd64' else 0xB7
+        if len(header) < 20 or header[:6] != b'\x7fELF\x02\x01':
+            raise ValueError(f'expected 64-bit little-endian ELF binary for {target}: {binary.name}')
+        (machine,) = struct.unpack_from('<H', header, 18)
+        if machine != expected_machine:
+            raise ValueError(f'ELF machine {machine:#x} does not match {target}: {binary.name}')
+    elif system == 'darwin':
+        expected_cpu = 0x01000007 if arch == 'amd64' else 0x0100000C
+        if len(header) < 8 or header[:4] != b'\xcf\xfa\xed\xfe':
+            raise ValueError(f'expected 64-bit Mach-O binary for {target}: {binary.name}')
+        (cputype,) = struct.unpack_from('<I', header, 4)
+        if cputype != expected_cpu:
+            raise ValueError(f'Mach-O cputype {cputype:#x} does not match {target}: {binary.name}')
+    elif system == 'windows':
+        expected_machine = 0x8664 if arch == 'amd64' else 0xAA64
+        if len(header) < 0x40 or header[:2] != b'MZ':
+            raise ValueError(f'expected PE executable for {target}: {binary.name}')
+        (pe_offset,) = struct.unpack_from('<I', header, 0x3C)
+        if pe_offset < 0 or pe_offset + 6 > len(header) or header[pe_offset:pe_offset + 4] != b'PE\x00\x00':
+            raise ValueError(f'missing PE signature for {target}: {binary.name}')
+        (machine,) = struct.unpack_from('<H', header, pe_offset + 4)
+        if machine != expected_machine:
+            raise ValueError(f'PE machine {machine:#x} does not match {target}: {binary.name}')
+    else:
+        raise ValueError(f'unsupported SDK target: {target}')
+
+
+def inspect_tree(root: Path, report: Receipt) -> None:
+    target = report['target']
+    windows = target.startswith('windows/')
+    expected_ext = '.zip' if windows else '.tar.gz'
+    if not report['archive'].endswith(expected_ext):
+        raise ValueError(f'archive extension does not match {target}: {report["archive"]}')
+    suffix = '.exe' if windows else ''
+    for required_dir in ('src', 'lib', 'pkg/include'):
+        directory = root / required_dir
+        if not directory.is_dir() or directory.is_symlink():
+            raise ValueError(f'missing SDK directory: {directory}')
+    for required_file in ('VERSION', 'go.env'):
+        metadata = root / required_file
+        if not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size == 0:
+            raise ValueError(f'missing SDK metadata file: {metadata}')
+    tools = root / 'pkg/tool' / target.replace('/', '_')
+    if not tools.is_dir() or tools.is_symlink():
+        raise ValueError(f'missing target tool directory: {tools}')
+    binaries = [
+        *(root / 'bin' / (driver + suffix) for driver in ('go', 'logos', 'gofmt')),
+        *(tools / (tool + suffix) for tool in ('compile', 'asm', 'link')),
+    ]
+    for binary in binaries:
+        if not binary.is_file() or binary.is_symlink():
+            raise ValueError(f'missing executable: {binary}')
+        if not windows and not os.access(binary, os.X_OK):
+            raise ValueError(f'non-executable binary: {binary}')
+        verify_binary_format(binary, target)
+
+
+def inspect_archive(args: argparse.Namespace, revision: str, evidence: Path) -> int:
+    archive, sums, target = args.archive, args.sums, args.target
+    report = initial_report(revision, archive.name, target)
+    save(evidence, report)
+    try:
+        extension = 'zip' if target.startswith('windows/') else 'tar.gz'
+        ending = re.escape(target.replace('/', '-') + '.' + extension)
+        if not re.fullmatch(r'logos-\d+\.\d+\.\d+-' + ending, archive.name):
+            raise ValueError('archive does not match SDK target')
+        with tempfile.TemporaryDirectory(prefix='SDK inspection ', dir=evidence.parent) as temp:
+            work = Path(temp).resolve()
+            report['stage'] = 'snapshot'
+            snapshot = work / ('package.zip' if archive.suffix == '.zip' else 'package.tar.gz')
+            shutil.copyfile(archive, snapshot)
+            report['stage'] = 'verify-archive'
+            verify_digest(snapshot, sums, report)
+            report['stage'] = 'extract'
+            report['failure'] = 'interrupted during extraction'
+            save(evidence, report)
+            sdk_root = extract(snapshot, work / 'inspected SDK')
+            report['stage'] = 'inspect-tools'
+            inspect_tree(sdk_root, report)
         report.update(status='passed', stage='complete', failure='')
     except (OSError, ValueError, KeyError, tarfile.TarError, zipfile.BadZipFile, EOFError) as error:
         report['failure'] = (str(error) or type(error).__name__)[:512]
@@ -611,6 +746,10 @@ def main() -> int:
     sdk.add_argument('sums', type=Path)
     sdk.add_argument('target', choices=sorted(TARGETS))
     sdk.add_argument('--release', action='store_true')
+    inspect_cmd = commands.add_parser('sdk-inspect')
+    inspect_cmd.add_argument('archive', type=Path)
+    inspect_cmd.add_argument('sums', type=Path)
+    inspect_cmd.add_argument('target', choices=sorted(TARGETS))
     commands.add_parser('sdk-failure')
     commands.add_parser('sdk-plan')
     inputs = commands.add_parser('sdk-table').add_mutually_exclusive_group(required=True)
@@ -628,6 +767,8 @@ def main() -> int:
         return record_failure(revision, evidence)
     if args.mode == 'sdk':
         return qualify(args, revision, evidence)
+    if args.mode == 'sdk-inspect':
+        return inspect_archive(args, revision, evidence)
     return table(args.directory, revision, evidence)
 
 
