@@ -274,7 +274,7 @@ func cgoUntrackedInputBytes(src []byte) bool {
 			return true
 		}
 	}
-	return cgoHasIdentifierTokenBytes(src, []byte("__has_include"))
+	return cgoHasIdentifierTokenBytes(src, []byte("__has_include")) || cgoHasIdentifierTokenBytes(src, []byte("__has_include_next"))
 }
 
 func cgoUntrackedInputText(src string) bool {
@@ -283,7 +283,7 @@ func cgoUntrackedInputText(src string) bool {
 			return true
 		}
 	}
-	return cgoHasIdentifierTokenString(src, "__has_include")
+	return cgoHasIdentifierTokenString(src, "__has_include") || cgoHasIdentifierTokenString(src, "__has_include_next")
 }
 
 func cgoHasIdentifierTokenBytes(src, token []byte) bool {
@@ -498,19 +498,16 @@ func (p *cgoProbe) preamble(cc, machine, options []string, file string) bool {
 		}
 		text.WriteString(line)
 	}
-	preamble, err := os.CreateTemp("", "cgo-preamble-*.c")
+	probeDir, err := os.MkdirTemp("", "cgo-preamble-")
 	if err != nil {
 		return false
 	}
-	defer os.Remove(preamble.Name())
-	if _, err := preamble.WriteString(text.String()); err != nil {
-		preamble.Close()
+	defer os.RemoveAll(probeDir)
+	preamble := filepath.Join(probeDir, "preamble.c")
+	if err := os.WriteFile(preamble, []byte(text.String()), 0o600); err != nil {
 		return false
 	}
-	if err := preamble.Close(); err != nil {
-		return false
-	}
-	return p.dependencies(str.StringList(cc, machine, "-iquote", p.dir, options, "-x", "c"), preamble.Name())
+	return p.dependencies(str.StringList(cc, machine, "-iquote", p.dir, options, "-x", "c"), preamble)
 }
 
 func (p *cgoProbe) dependencies(args []string, source string) bool {

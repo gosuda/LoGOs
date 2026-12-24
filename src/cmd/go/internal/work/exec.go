@@ -3034,8 +3034,11 @@ func (b *Builder) gccCompilerIDArgs(compiler []string) (id cache.ActionID, ok bo
 	h := cache.NewHash("gccCompilerID")
 	fmt.Fprintf(h, "gccCompilerID %q %q", exe, compilerKey)
 	key := h.Sum()
+	// A multiword compiler prefix can select the real compiler indirectly,
+	// so validating only the first executable cannot notice a switch.
+	persistent := len(compiler) == 1
 	data, _, err := cache.GetBytes(cache.Default(), key)
-	if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
+	if n := len(data) - len(id); persistent && err == nil && n > 0 && data[n-1] == 0 {
 		stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
 		if len(stats) != 2 && len(stats) != 4 {
 			goto Miss
@@ -3085,7 +3088,9 @@ func (b *Builder) gccCompilerIDArgs(compiler []string) (id cache.ActionID, ok bo
 	}
 	buf.Write(id[:])
 
-	cache.PutBytes(cache.Default(), key, buf.Bytes())
+	if persistent {
+		cache.PutBytes(cache.Default(), key, buf.Bytes())
+	}
 	return remember(id)
 }
 

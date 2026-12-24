@@ -9,6 +9,7 @@ import (
 	"internal/testenv"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,7 +20,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("GO_TEST_GCCID_DRIVER") != os.Args[0] {
+	if driver := os.Getenv("GO_TEST_GCCID_DRIVER"); driver != os.Args[0] && driver != "1" {
 		os.Exit(m.Run())
 	}
 	if err := runGccIDDriver(); err != nil {
@@ -47,11 +48,18 @@ func runGccIDDriver() error {
 	if err := f.Close(); err != nil {
 		return fmt.Errorf("close probe count: %w", err)
 	}
+	version := "gcc version 1.2.3"
+	executable, exeErr := os.Executable()
+	if exeErr == nil {
+		if data, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "version")); err == nil {
+			version = strings.TrimSpace(string(data))
+		}
+	}
 	if compiler := os.Getenv("GO_TEST_GCCID_UNDERLYING"); compiler != "" {
-		fmt.Println("gcc version 1.2.3 experimental")
+		fmt.Println(version + " experimental")
 		fmt.Printf(" %q -quiet -\n", compiler)
 	} else {
-		fmt.Println("gcc version 1.2.3")
+		fmt.Println(version)
 	}
 	return nil
 }
@@ -70,6 +78,74 @@ func TestGccCompilerIDDiskReuse(t *testing.T) {
 	}
 	t.Run("driver", func(t *testing.T) { testGccCompilerID(t, "") })
 	t.Run("driver-and-compiler", func(t *testing.T) { testGccCompilerID(t, "./compiler proper") })
+	t.Run("wrapped-driver", testGccCompilerIDWrapped)
+}
+
+func testGccCompilerIDWrapped(t *testing.T) {
+	env, err := exec.LookPath("env")
+	if err != nil {
+		t.Skip("env is not on PATH")
+	}
+	dir := t.TempDir()
+	t.Chdir(dir)
+	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
+	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
+	copyDriver := func(dir string) {
+		t.Helper()
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		src, err := os.Open(testenv.Executable(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer src.Close()
+		dst, err := os.OpenFile(filepath.Join(dir, "gcc"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = io.Copy(dst, src)
+		if closeErr := dst.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
+	copyDriver(one)
+	copyDriver(two)
+	if err := os.WriteFile(filepath.Join(one, "version"), []byte("gcc version 1.2.3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(two, "version"), []byte("gcc version 4.5.6\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	probes := int64(0)
+	lookup := func(step, path string) cache.ActionID {
+		t.Helper()
+		t.Setenv("PATH", path)
+		b := NewBuilder(dir, nil)
+		defer b.Close()
+		id, ok := b.gccCompilerIDArgs([]string{env, "gcc"})
+		if !ok {
+			t.Fatalf("%s: gccCompilerID failed", step)
+		}
+		info, err := os.Stat("probes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Size() - probes; got != 1 {
+			t.Fatalf("%s: %d new probes, want 1", step, got)
+		}
+		probes = info.Size()
+		return id
+	}
+	first := lookup("first wrapped compiler", one)
+	second := lookup("switched wrapped compiler", two)
+	if first == second {
+		t.Fatalf("wrapped compiler switch kept compiler ID %x", first)
+	}
 }
 
 type gccIDFixture struct {
@@ -146,8 +222,8 @@ func testGccCompilerID(t *testing.T, compiler string) {
 	}
 
 	step1ID := f.lookupArgs("step 1 cold", second, []string{f.driver, "-DSTEP=1"}, 1, true)
-	if got := f.lookupArgs("step 1 warm", first, []string{f.driver, "-DSTEP=1"}, 0, true); got != step1ID {
-		t.Fatalf("step 1 disk hit returned %x, want %x", got, step1ID)
+	if got := f.lookupArgs("step 1 reprobe", first, []string{f.driver, "-DSTEP=1"}, 1, true); got != step1ID {
+		t.Fatalf("step 1 reprobe returned %x, want %x", got, step1ID)
 	}
 	step2ID := f.lookupArgs("step 2 cold", first, []string{f.driver, "-DSTEP=2"}, 1, true)
 	if step1ID == id {

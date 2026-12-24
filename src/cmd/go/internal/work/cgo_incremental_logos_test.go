@@ -148,11 +148,11 @@ func TestCgoInputHashExternalUntracked(t *testing.T) {
 	if err := os.WriteFile(hasIncludeNext, []byte("#if __has_include_next(\"optional.h\")\n#endif\n"), 0666); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := cgoInputHash(hasIncludeNext); !ok {
-		t.Errorf("has_include_next external header %s rejected by cgoInputHash", hasIncludeNext)
+	if _, ok := cgoInputHash(hasIncludeNext); ok {
+		t.Errorf("has_include_next external header %s accepted by cgoInputHash", hasIncludeNext)
 	}
-	if cgoUnsafeInputText("__has_include_next(\"optional.h\")") {
-		t.Errorf("cgoUnsafeInputText rejected __has_include_next")
+	if !cgoUnsafeInputText("__has_include_next(\"optional.h\")") {
+		t.Errorf("cgoUnsafeInputText accepted __has_include_next")
 	}
 	sdkDir := filepath.Join(extDir, "SDKs")
 	if err := os.MkdirAll(sdkDir, 0777); err != nil {
@@ -219,6 +219,12 @@ func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
 	if err := os.WriteFile(incInc, []byte("#define CGO_PROBE_VALUE 2\n"), 0666); err != nil {
 		t.Fatal(err)
 	}
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	shadow := filepath.Join(tmp, "config.inc")
+	if err := os.WriteFile(shadow, []byte("#define CGO_PROBE_VALUE 3\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(dir, "probe.go")
 	src := "package p\n\n/*\n#include \"config.inc\"\n*/\nimport \"C\"\n"
 	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
@@ -233,6 +239,9 @@ func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
 	}
 	if probe.paths[incInc] {
 		t.Fatalf("probe paths %v contain %s, want package copy %s to win quoted search", probe.paths, incInc, pkgInc)
+	}
+	if probe.paths[shadow] {
+		t.Fatalf("probe paths %v contain temporary-directory shadow %s, want package copy %s", probe.paths, shadow, pkgInc)
 	}
 }
 
