@@ -479,6 +479,9 @@ func Main(arch *sys.Arch, theArch Arch) {
 	ctxt.Out.Close() // Close handles Munmapping if necessary.
 
 	bench.Start("hostlink")
+	if ctxt.LinkMode == LinkExternal {
+		flagExtldflags = logosAndroidExtldflags(buildcfg.GOOS, ctxt.Arch.PtrSize, ctxt.extld(), ldflag, flagExtldflags)
+	}
 	ctxt.hostlink()
 	if ctxt.Debugvlog != 0 {
 		ctxt.Logf("%s", ctxt.loader.Stat())

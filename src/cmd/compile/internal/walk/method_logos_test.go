@@ -210,3 +210,25 @@ func TestStaticMethodNamePreWalkVerdicts(t *testing.T) {
 		staticNameTestCheck(t, p, b, "", false)
 	})
 }
+
+func TestFindAssignRHSPreOrderInit(t *testing.T) {
+	defer func() { ir.CurFunc = nil }()
+
+	fn := regionTestFn()
+	tmp := ir.NewNameAt(src.NoXPos, types.LocalPkg.Lookup(".autotmp_recv"), types.Types[types.TSTRING])
+	tmp.Class = ir.PAUTO
+	tmp.Curfn = fn
+	tmp.SetAutoTemp(true)
+
+	rhsWant := staticNameTestConst("M")
+	initAssign := ir.NewAssignStmt(src.NoXPos, tmp, rhsWant)
+
+	call := regionTestCall("sink", types.Types[types.TSTRING], tmp)
+	call.PtrInit().Append(initAssign)
+	fn.Body = append(fn.Body, call)
+
+	gotRHS, gotAssign := findAssignRHS(tmp, call)
+	if gotRHS != rhsWant || gotAssign != initAssign {
+		t.Fatalf("findAssignRHS(tmp, call) = (%v, %v), want (%v, %v)", gotRHS, gotAssign, rhsWant, initAssign)
+	}
+}

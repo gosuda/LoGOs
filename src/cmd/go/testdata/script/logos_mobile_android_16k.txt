@@ -1,0 +1,145 @@
+[short] skip 'links cross-target Android ELF binaries and inspects PT_LOAD alignment'
+
+env GOPROXY=off
+env GOTOOLCHAIN=local
+
+# Build helper tools on the host.
+go build -o $WORK/fakecc$GOEXE ./fakecc
+go build -o $WORK/checkelf$GOEXE ./checkelf
+go build -o $WORK/appendcfg$GOEXE ./appendcfg
+
+# 1. Verify internal linking on android/arm64 produces PT_LOAD p_align >= 16384.
+env CGO_ENABLED=0
+env GOOS=android
+env GOARCH=arm64
+go build -o $WORK/app_arm64 ./app
+exec $WORK/checkelf$GOEXE $WORK/app_arm64 16384
+
+# 2. Verify external linking on android/arm64 passes -Wl,-z,max-page-size=16384
+# by default and preserves explicit caller max-page-size overrides.
+go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' ./app
+cp stdout $WORK/android_arm64.importcfg
+go tool compile -p main -complete -importcfg=$WORK/android_arm64.importcfg -pack -o $WORK/main_arm64.a ./app/main.go
+
+env FAKECC_LOG=$WORK/extld_arm64.log
+go tool link -importcfg=$WORK/android_arm64.importcfg -buildmode=pie -linkmode=external -extld=$WORK/fakecc$GOEXE -o $WORK/app_arm64_ext $WORK/main_arm64.a
+grep '^-Wl,-z,max-page-size=16384$' $WORK/extld_arm64.log
+
+env FAKECC_LOG=$WORK/extld_override.log
+go tool link -importcfg=$WORK/android_arm64.importcfg -buildmode=pie -linkmode=external -extld=$WORK/fakecc$GOEXE -extldflags=-Wl,-z,max-page-size=65536 -o $WORK/app_arm64_override $WORK/main_arm64.a
+grep '^-Wl,-z,max-page-size=65536$' $WORK/extld_override.log
+! grep '^-Wl,-z,max-page-size=16384$' $WORK/extld_override.log
+
+# 3. Verify cmd/link on android/amd64 appends -Wl,-z,max-page-size=16384 on
+# external links while linux/amd64 external links do not.
+env GOOS=android
+env GOARCH=amd64
+go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' runtime
+cp stdout $WORK/android_amd64.importcfg
+go tool compile -p runtime/cgo -std -complete -pack -o $WORK/cgo_android_amd64.a ./fakecgo/cgo.go
+exec $WORK/appendcfg$GOEXE $WORK/android_amd64.importcfg runtime/cgo=$WORK/cgo_android_amd64.a
+go tool compile -p main -complete -importcfg=$WORK/android_amd64.importcfg -pack -o $WORK/main_amd64.a ./app/main.go
+
+env FAKECC_LOG=$WORK/extld_amd64.log
+go tool link -importcfg=$WORK/android_amd64.importcfg -buildmode=pie -linkmode=external -extld=$WORK/fakecc$GOEXE -o $WORK/app_amd64_ext $WORK/main_amd64.a
+grep '^-Wl,-z,max-page-size=16384$' $WORK/extld_amd64.log
+
+env GOOS=linux
+env GOARCH=amd64
+go list -export -deps -f '{{if .Export}}packagefile {{.ImportPath}}={{.Export}}{{end}}' ./app
+cp stdout $WORK/linux_amd64.importcfg
+go tool compile -p main -complete -importcfg=$WORK/linux_amd64.importcfg -pack -o $WORK/main_linux_amd64.a ./app/main.go
+
+env FAKECC_LOG=$WORK/extld_linux_amd64.log
+go tool link -importcfg=$WORK/linux_amd64.importcfg -buildmode=pie -linkmode=external -extld=$WORK/fakecc$GOEXE -o $WORK/app_linux_ext $WORK/main_linux_amd64.a
+! grep 'max-page-size=16384' $WORK/extld_linux_amd64.log
+
+-- go.mod --
+module example.com/android16k
+
+go 1.27
+-- app/main.go --
+package main
+
+var payload = [256]byte{1: 42}
+
+func main() {
+	if payload[1] != 42 {
+		panic("bad payload")
+	}
+}
+-- fakecgo/cgo.go --
+package cgo
+-- appendcfg/main.go --
+package main
+
+import "os"
+
+func main() {
+	f, err := os.OpenFile(os.Args[1], os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	defer f.Close()
+	_, _ = f.WriteString("packagefile " + os.Args[2] + "\n")
+}
+-- fakecc/main.go --
+package main
+
+import (
+	"os"
+	"strings"
+)
+
+func main() {
+	var out string
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] == "-o" && i+1 < len(os.Args) {
+			out = os.Args[i+1]
+			i++
+		}
+	}
+	if logPath := os.Getenv("FAKECC_LOG"); logPath != "" {
+		_ = os.WriteFile(logPath, []byte(strings.Join(os.Args[1:], "\n")+"\n"), 0o644)
+	}
+	if out != "" {
+		_ = os.WriteFile(out, []byte{0x7f, 'E', 'L', 'F'}, 0o755)
+	}
+}
+-- checkelf/main.go --
+package main
+
+import (
+	"debug/elf"
+	"fmt"
+	"os"
+	"strconv"
+)
+
+func main() {
+	want, err := strconv.ParseUint(os.Args[2], 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	f, err := elf.Open(os.Args[1])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "open elf %s: %v\n", os.Args[1], err)
+		os.Exit(1)
+	}
+	defer f.Close()
+	loads := 0
+	for _, p := range f.Progs {
+		if p.Type != elf.PT_LOAD {
+			continue
+		}
+		loads++
+		if p.Align < want {
+			fmt.Fprintf(os.Stderr, "%s: PT_LOAD align = %#x, want >= %#x\n", os.Args[1], p.Align, want)
+			os.Exit(1)
+		}
+	}
+	if loads == 0 {
+		fmt.Fprintf(os.Stderr, "%s: no PT_LOAD segments\n", os.Args[1])
+		os.Exit(1)
+	}
+}

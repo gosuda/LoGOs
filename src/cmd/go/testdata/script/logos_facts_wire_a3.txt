@@ -5,7 +5,7 @@ cd lgo
 logos build -o $WORK/lgo.a .
 cd ..
 go tool pack p $WORK/lgo.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fingerprint [0-9a-f]{16}$'
 ! stdout '^comptime '
 stdout '^const Box FF0$'
@@ -23,6 +23,7 @@ cp stdout $WORK/go.facts
 grep '^fn GoAssert AssertTP=1,AssertRTP=0$' $WORK/go.facts
 grep '^fn ReadAll ParamMutated=0$' $WORK/go.facts
 grep '^fn WriteAt ParamMutated=1$' $WORK/go.facts
+grep '^fn \(\*Counter\)\.Value .*FieldAccessor' $WORK/go.facts
 grep -count=1 '^lang go$' $WORK/go.facts
 ! grep 'ReceiverMutated' $WORK/go.facts
 ! grep '^constfn' $WORK/go.facts
@@ -40,7 +41,7 @@ cd go
 logos build -o $WORK/go-wasm.a .
 cd ..
 go tool pack p $WORK/go-wasm.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn GoAssert AssertTP=1,AssertRTP=0$'
 stdout '^fn ReadAll ParamMutated=0,MayYield=1$'
 stdout '^fn WriteAt ParamMutated=1,MayYield=1$'
@@ -59,7 +60,7 @@ cd go
 logos build -O=0 -o $WORK/go-o0.a .
 cd ..
 go tool pack p $WORK/go-o0.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn GoAssert AssertTP=1,AssertRTP=0$'
 stdout '^fn ReadAll ParamMutated=0$'
 stdout '^fn WriteAt ParamMutated=1$'
@@ -68,7 +69,7 @@ cd go
 go tool compile -p example.com/go -o $WORK/go-go.a wire.go
 cd ..
 go tool pack p $WORK/go-go.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn GoAssert AssertTP=1,AssertRTP=0$'
 stdout '^lang go$'
 ! stdout 'ParamMutated'
@@ -76,7 +77,7 @@ cd go
 go build -o $WORK/go-build.a .
 cd ..
 go tool pack p $WORK/go-build.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn GoAssert AssertTP=1,AssertRTP=0$'
 stdout '^lang go$'
 ! stdout 'ParamMutated'
@@ -84,14 +85,14 @@ cd go
 go tool compile -logos.gofacts -p example.com/go -o $WORK/go-flagged.a wire.go
 cd ..
 go tool pack p $WORK/go-flagged.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn ReadAll ParamMutated=0$'
 stdout '^fn WriteAt ParamMutated=1$'
 cd mut
 logos build -o $WORK/mut.a .
 cd ..
 go tool pack p $WORK/mut.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 cd mut
 go build -o $WORK/mut-plain.a .
 cd ..
@@ -187,6 +188,10 @@ type Counter struct {
 
 func (c *Counter) Inc() {
 	c.N++
+}
+
+func (c *Counter) Value() int {
+	return c.N
 }
 
 func NewCounter() *Counter {

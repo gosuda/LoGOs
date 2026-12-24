@@ -837,15 +837,17 @@ func isLogosCall(x ast.Node) bool {
 }
 
 var logosMethods = map[string]bool{
-	"LogosReadonly":             true,
-	"LogosAssertEffects":        true,
-	"SetLogosAssertEffects":     true,
-	"SetLogosReadonly":          true,
-	"logosRenamedType":          true,
-	"logosTypeName":             true,
-	"logosStructTupleIdentical": true,
-	"ifaceWord":                 true,
-	"logosIfaceWord":            true,
+	"LogosReadonly":               true,
+	"LogosAssertEffects":          true,
+	"SetLogosAssertEffects":       true,
+	"SetLogosReadonly":            true,
+	"LogosReceiverWriteFields":    true,
+	"SetLogosReceiverWriteFields": true,
+	"logosRenamedType":            true,
+	"logosTypeName":               true,
+	"logosStructTupleIdentical":   true,
+	"ifaceWord":                   true,
+	"logosIfaceWord":              true,
 }
 var logosFuncs = map[string]bool{
 	"logosInterfaceReadonlyMismatch":      true,
@@ -1022,18 +1024,20 @@ func stripLogosAnd(e ast.Expr) ast.Expr {
 }
 
 var logosDecls = map[string]bool{
-	"LogosReadonly":         true,
-	"LogosAssertEffects":    true,
-	"SetLogosAssertEffects": true,
-	"SetLogosReadonly":      true,
-	"logosAssertEffects":    true,
-	"logosAssertZero":       true,
-	"logosMonoCyclicParam":  true,
-	"logosMonoCyclicDecl":   true,
-	"logosMonoCyclicNamed":  true,
-	"ifaceWord":             true,
-	"logosMarkIndexVar":     true,
-	"logosConstForAssign":   true,
+	"LogosReadonly":               true,
+	"LogosAssertEffects":          true,
+	"SetLogosAssertEffects":       true,
+	"LogosReceiverWriteFields":    true,
+	"SetLogosReceiverWriteFields": true,
+	"SetLogosReadonly":            true,
+	"logosAssertEffects":          true,
+	"logosAssertZero":             true,
+	"logosMonoCyclicParam":        true,
+	"logosMonoCyclicDecl":         true,
+	"logosMonoCyclicNamed":        true,
+	"ifaceWord":                   true,
+	"logosMarkIndexVar":           true,
+	"logosConstForAssign":         true,
 }
 var logosFields = map[string]map[string]bool{
 	"Func":       {"logosReadonly": true, "LogosFieldAccessor": true, "LogosReceiverPreserved": true, "LogosReceiverFieldWrite": true, "logosAssert": true},

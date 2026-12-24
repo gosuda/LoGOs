@@ -374,8 +374,13 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 		dec = "return try r.dataBlob()"
 	case KindSlice:
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
-		dec = fmt.Sprintf("let n = try r.count(); var out: [%s] = []; out.reserveCapacity(min(n, r.remaining)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
-			e.typeName(tr.Elem), tr.Elem.ID)
+		if tr.Elem.minWireSize() == 0 {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-element slice count exceeds limit\") }; var out: [%s] = []; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
+				e.typeName(tr.Elem), tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
+				e.typeName(tr.Elem), tr.Elem.ID)
+		}
 	case KindMap:
 		enc = fmt.Sprintf("try w.count(v.count); for (k, x) in v { try _logosEnc%d(&w, k); try _logosEnc%d(&w, x) }", tr.KeyType.ID, tr.Elem.ID)
 		dec = fmt.Sprintf("let n = try r.count(); var out: %s = [:]; out.reserveCapacity(min(n, r.remaining)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
@@ -936,6 +941,64 @@ const swiftErrorType = `public struct LogosGoError: Error, LocalizedError, Custo
 }
 `
 
+const swiftSensitiveCallRuntime = `
+private func _logosRawCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) -> NSMutableData {
+%[1]s    defer {
+        if input.length > 0 {
+            input.resetBytes(in: NSRange(location: 0, length: input.length))
+            input.length = 0
+        }
+    }
+    var outLen: Int32 = 0
+    let ptr: UnsafeMutableRawPointer? = input.length == 0 ? nil : input.mutableBytes
+    let outPtr = %[2]s_Call(op, token, ptr, Int32(input.length), &outLen)
+    defer {
+        if let outPtr {
+            %[2]s_ZeroFree(outPtr, outLen)
+        }
+    }
+    guard let outPtr, outLen > 0 else {
+        return NSMutableData()
+    }
+    return NSMutableData(bytes: outPtr, length: Int(outLen))
+}
+
+private func _logosCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) throws -> _LogosReader {
+    let r = _LogosReader(sensitive: _logosRawCallSensitive(op, token, input))
+    if try r.u8() == 1 {
+        defer { r.wipe() }
+        throw LogosGoError(try r.string())
+    }
+    return r
+}
+`
+
+const swiftMemoryObserverRuntime = `
+private final class _LogosMemoryPressureBox: @unchecked Sendable {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+    private let source: DispatchSourceMemoryPressure
+#endif
+
+    init() {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+        let src = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        src.setEventHandler {
+            var outLen: Int32 = 0
+            if let outPtr = %s_Call(-7, 0, nil, 0, &outLen) {
+                %s_Free(outPtr)
+            }
+        }
+        src.activate()
+        self.source = src
+#endif
+    }
+}
+
+private let _logosMemoryObserver = _LogosMemoryPressureBox()
+`
 const swiftBaseRuntime = `
 private struct _LogosWriter {
     private(set) var bytes: [UInt8] = []
@@ -1205,38 +1268,6 @@ private func _logosRawCall(_ op: Int32, _ token: Int64, _ input: [UInt8], sensit
 private func _logosCall(_ op: Int32, _ token: Int64, _ input: [UInt8]) throws -> _LogosReader {
     let r = _LogosReader(_logosRawCall(op, token, input))
     if try r.u8() == 1 {
-        throw LogosGoError(try r.string())
-    }
-    return r
-}
-`
-
-const swiftSensitiveCallRuntime = `
-private func _logosRawCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) -> NSMutableData {
-%[1]s    defer {
-        if input.length > 0 {
-            input.resetBytes(in: NSRange(location: 0, length: input.length))
-            input.length = 0
-        }
-    }
-    var outLen: Int32 = 0
-    let ptr: UnsafeMutableRawPointer? = input.length == 0 ? nil : input.mutableBytes
-    let outPtr = %[2]s_Call(op, token, ptr, Int32(input.length), &outLen)
-    defer {
-        if let outPtr {
-            %[2]s_ZeroFree(outPtr, outLen)
-        }
-    }
-    guard let outPtr, outLen > 0 else {
-        return NSMutableData()
-    }
-    return NSMutableData(bytes: outPtr, length: Int(outLen))
-}
-
-private func _logosCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) throws -> _LogosReader {
-    let r = _LogosReader(sensitive: _logosRawCallSensitive(op, token, input))
-    if try r.u8() == 1 {
-        defer { r.wipe() }
         throw LogosGoError(try r.string())
     }
     return r
@@ -1592,31 +1623,4 @@ public enum LogosRuntime {
         _ = _logosRawCall(-7, 0, [])
     }
 }
-`
-
-const swiftMemoryObserverRuntime = `
-private final class _LogosMemoryPressureBox: @unchecked Sendable {
-#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
-    private let source: DispatchSourceMemoryPressure
-#endif
-
-    init() {
-#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
-        let src = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical],
-            queue: DispatchQueue.global(qos: .utility)
-        )
-        src.setEventHandler {
-            var outLen: Int32 = 0
-            if let outPtr = %s_Call(-7, 0, nil, 0, &outLen) {
-                %s_Free(outPtr)
-            }
-        }
-        src.activate()
-        self.source = src
-#endif
-    }
-}
-
-private let _logosMemoryObserver = _LogosMemoryPressureBox()
 `

@@ -23,8 +23,9 @@ Coverage: M1 error propagation, M2 closed unions, M3 options and nil flow, M4 in
 5. Lint: run `logos lint ./...` to check against forbidden and denied lint rules. Fix each finding or silence a deny rule with `//logos:allow(<rule>)`.
 6. Build and test: run `logos build ./...` and `logos test ./...`. Done when both exit 0. Fix each diagnostic by its rule ID in the "Diagnostics" table. Tune performance with `-O=0|1|2|3|s` flags or `logos.toml [build] opt_level` and `target_cpu`. For run-time concurrency checks (lock inversions, stalled group children, leaks, long holds, unbounded groups), run `logos conc test ./...` or `logos conc run`.
 7. Context lookup: run `logos context <package>#<symbol>` to inspect declaration signatures without function bodies.
-8. Editor setup and bug reports: run `logos lsp` to launch the language server proxy for gopls with `.lgo` position and overlay mapping; use `logos bug` to report LoGOs toolchain issues.
-9. When the user needs plain Go, eject (see "Eject"). Done when `go build ./...` and `go test ./...` both exit 0 inside the ejected directory.
+8. Editor setup, migration, and cache diagnostics: run `logos lsp` to launch the language server proxy for gopls with `.lgo` position and overlay mapping; run `logos next` to convert a Go module to a LoGOs module; run `logos explain-cache` to compare two local cache explain traces; use `logos bug` to report LoGOs toolchain issues.
+9. Foreign-language bindings: run `logos bind -target <android|ios|c|cpp|rust|python|nodejs> [-format <fmt>] [-prefix <name>] -o <output> <package>` to generate native FFI bindings and packaged libraries (see "Native bindings (`logos bind`)").
+10. When the user needs plain Go, eject (see "Eject"). Done when `go build ./...` and `go test ./...` both exit 0 inside the ejected directory.
 
 ## Module rules
 
@@ -306,6 +307,20 @@ Rules:
 
 The `--json-diagnostics` flag prints one JSON object per line with fields `schema_version` ("1.0"), `severity`, `rule_id`, `file`, `span`, `message`, `provenance`, and `autofix_candidates`, plus `note` when nonempty.
 This covers both `.lgo` and Go lint targets, and findings report original source positions, never ejected or generated Go.
+
+## Native bindings (`logos bind`)
+
+`logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package` generates idiomatic foreign-language bindings and packaged native libraries for the exported API of one `.lgo` or `.go` package.
+
+- Targets and formats:
+  - `android`: Kotlin bindings and 16 KiB-aligned Android shared libraries (`-format aar` default, `jni-source`; `-abi arm64-v8a,x86_64` default).
+  - `ios`: Swift bindings and iOS Swift Package or `.xcframework` (`-format swift-package` default, `xcframework`; `-abi ios-arm64,ios-arm64-simulator,ios-x86_64-simulator` default) with a reachability-scoped `PrivacyInfo.xcprivacy`. Do not link two separately generated iOS bindings into one app; combine APIs behind one facade package first.
+  - `c`: C11 header, client wrapper, and `pkg-config` metadata over register-direct scalar/handle calls and binary wire codecs (`-format shared` default, `static`, `source`).
+  - `cpp` (`c++`): Header-only C++20 wrapper (`Result<T>`, typed exceptions, RAII handles, `CancelToken`, `Stream<T>`) plus companion C11 header (`-format shared` default, `static`, `source`).
+  - `rust`: Zero-dependency Rust 2021 Cargo crate with `Result<T, LogosError>`, Rust `enum` closed unions, `Send + Sync + Drop` handles, `CancelToken`, and `Iterator + Drop` streams (`-format shared` default, `static`, `source`).
+  - `python`: Typed zero-dependency Python 3.10+ package (`ctypes` scalar fast paths, `@dataclass(slots=True)`, context managers, `asyncio` cancellation, sync/async `Stream[T]`; `-format shared` default, `source`; `-python-platform` overrides wheel platform tag).
+  - `nodejs` (`node`): Zero-dependency Node-API package (`index.js`, `index.mjs`, `index.d.ts`, `<lib>.node` addon with N-API scalar fast paths, `Promise` async methods, `AbortSignal`, `FinalizationRegistry` + `Symbol.dispose` handles, sync/async `Stream<T>`; `-format shared`/`addon` default, `source`).
+- Supported boundary types: booleans, sized integers, `int`, `uint`, `float32`, `float64`, `string`, `[]byte`, slices, maps with basic keys, exported value structs (including empty structs), option types `T?`, `.lgo` closed unions, exported pointer handle types `*T` with exported methods, leading `context.Context` cancellation, and `iter.Seq[V]` / `iter.Seq2[V, error]` streams. The synthesized cgo bridge builds in an isolated temporary workspace, leaving `[build] cgo = "forbid"` intact in the source module.
 
 ## Eject
 
