@@ -129,12 +129,26 @@ jobs:
           . .github/scripts/env.sh
           cd src
           ../.github/scripts/logos-test-env.sh go test -count=1 -timeout 60m cmd/go -run 'Script/^logos_'
-      - name: Full upstream and LoGOs regression (run.bash)
-        if: always()
-        run: bash .github/scripts/scripts-regression.sh
       - name: Installed test subprocess behavior and inline capability ownership
         if: always()
         run: bash .github/scripts/scripts-subprocess.sh
+  regression:
+    needs: [route, build]
+    if: needs.route.outputs.regression == 'true'
+    runs-on: depot-ubuntu-24.04-8
+    timeout-minutes: 180
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          ref: "${{ github.event.pull_request.head.sha || github.sha }}"
+          persist-credentials: false
+      - uses: "actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131" # v7.0.0
+        with:
+          name: toolchain
+          path: "~/tc"
+      - run: bash .github/scripts/setup.sh restore oracles c23
+      - name: Full upstream and LoGOs regression (run.bash)
+        run: bash .github/scripts/scripts-regression.sh
   upstream:
     needs: [route, build]
     if: needs.route.outputs.core == 'true'
