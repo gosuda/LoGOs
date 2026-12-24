@@ -7,7 +7,9 @@ package main_test
 import (
 	"bytes"
 	"internal/testenv"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -38,6 +40,21 @@ func TestLogosGoDriver(t *testing.T) {
 	if direct := run(t, testLogos, "help", "build"); direct.status != 0 || !strings.Contains(direct.stdout, "-pedantic") {
 		t.Fatalf("logos help build lost LoGOs flags: %+v", direct)
 	}
+	t.Run("ExeSuffix", func(t *testing.T) {
+		data, err := os.ReadFile(testLogos)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exe := filepath.Join(t.TempDir(), "logos.exe")
+		if err := os.WriteFile(exe, data, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		got := run(t, exe, "go", "help", "build")
+		want := run(t, testGo, "help", "build")
+		if got != want {
+			t.Errorf("logos.exe go help build: %+v; plain go help build: %+v", got, want)
+		}
+	})
 	for _, tc := range []struct {
 		name   string
 		args   []string
