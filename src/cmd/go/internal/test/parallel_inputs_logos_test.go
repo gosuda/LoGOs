@@ -437,7 +437,7 @@ func BenchmarkTestInputValidation(b *testing.B) {
 		writeTestInputFile(b, filepath.Join(a.Package.Dir, name), old)
 		fmt.Fprintf(&log, "open %s\n", name)
 		switch i + 1 {
-		case 8, 16, 32, 64, 128, 1024:
+		case 8, 16, 32, 64, 128, 256, 512, 1024:
 			body := []byte(log.String())
 			for _, mode := range []string{"serial", "parallel", "auto"} {
 				b.Run(fmt.Sprintf("%s/%d", mode, i+1), func(b *testing.B) {

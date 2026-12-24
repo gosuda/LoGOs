@@ -1,0 +1,268 @@
+{
+  "issue": "#454",
+  "revision": "94f00b3d8f39d8d03299cd5d14841993f5ad60dc",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "host": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpus": 2
+  },
+  "calibrated_window_files": 64,
+  "chunk_files": 8,
+  "max_batch_files": 256,
+  "microbenchmark": {
+    "8": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 12022,
+        "ns_per_op": 24719.0,
+        "bytes_per_op": 6753,
+        "allocs_per_op": 113
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 10000,
+        "ns_per_op": 32756.0,
+        "bytes_per_op": 14069,
+        "allocs_per_op": 122
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 12048,
+        "ns_per_op": 24778.0,
+        "bytes_per_op": 6752,
+        "allocs_per_op": 113
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": 32.51,
+        "auto_pct": 0.24
+      }
+    },
+    "16": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 6762,
+        "ns_per_op": 47553.0,
+        "bytes_per_op": 13026,
+        "allocs_per_op": 217
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 5145,
+        "ns_per_op": 54664.0,
+        "bytes_per_op": 20340,
+        "allocs_per_op": 226
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 6470,
+        "ns_per_op": 49383.0,
+        "bytes_per_op": 13026,
+        "allocs_per_op": 217
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": 14.95,
+        "auto_pct": 3.85
+      }
+    },
+    "32": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 3007,
+        "ns_per_op": 94294.0,
+        "bytes_per_op": 25572,
+        "allocs_per_op": 425
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 2847,
+        "ns_per_op": 103854.0,
+        "bytes_per_op": 32885,
+        "allocs_per_op": 434
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 3444,
+        "ns_per_op": 94994.0,
+        "bytes_per_op": 25573,
+        "allocs_per_op": 425
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": 10.14,
+        "auto_pct": 0.74
+      }
+    },
+    "64": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 1606,
+        "ns_per_op": 189061.0,
+        "bytes_per_op": 50664,
+        "allocs_per_op": 841
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 1669,
+        "ns_per_op": 168024.0,
+        "bytes_per_op": 59433,
+        "allocs_per_op": 850
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 1825,
+        "ns_per_op": 170801.0,
+        "bytes_per_op": 59432,
+        "allocs_per_op": 850
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": -11.13,
+        "auto_pct": -9.66
+      }
+    },
+    "128": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 808,
+        "ns_per_op": 381685.0,
+        "bytes_per_op": 100849,
+        "allocs_per_op": 1673
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 936,
+        "ns_per_op": 308484.0,
+        "bytes_per_op": 118003,
+        "allocs_per_op": 1682
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 974,
+        "ns_per_op": 319195.0,
+        "bytes_per_op": 118009,
+        "allocs_per_op": 1682
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": -19.18,
+        "auto_pct": -16.37
+      }
+    },
+    "256": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 366,
+        "ns_per_op": 774574.0,
+        "bytes_per_op": 201223,
+        "allocs_per_op": 3337
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 541,
+        "ns_per_op": 569939.0,
+        "bytes_per_op": 229688,
+        "allocs_per_op": 3346
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 538,
+        "ns_per_op": 562044.0,
+        "bytes_per_op": 229667,
+        "allocs_per_op": 3346
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": -26.42,
+        "auto_pct": -27.44
+      }
+    },
+    "512": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 186,
+        "ns_per_op": 1579174.0,
+        "bytes_per_op": 401956,
+        "allocs_per_op": 6665
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 260,
+        "ns_per_op": 1127209.0,
+        "bytes_per_op": 430424,
+        "allocs_per_op": 6674
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 261,
+        "ns_per_op": 1139400.0,
+        "bytes_per_op": 430399,
+        "allocs_per_op": 6674
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": -28.62,
+        "auto_pct": -27.85
+      }
+    },
+    "1024": {
+      "serial": {
+        "gomaxprocs": 2,
+        "iters": 84,
+        "ns_per_op": 3230119.0,
+        "bytes_per_op": 803429,
+        "allocs_per_op": 13322
+      },
+      "parallel": {
+        "gomaxprocs": 2,
+        "iters": 130,
+        "ns_per_op": 2270386.0,
+        "bytes_per_op": 831856,
+        "allocs_per_op": 13330
+      },
+      "auto": {
+        "gomaxprocs": 2,
+        "iters": 138,
+        "ns_per_op": 2175796.0,
+        "bytes_per_op": 831856,
+        "allocs_per_op": 13330
+      },
+      "delta_vs_serial_pct": {
+        "parallel_pct": -29.71,
+        "auto_pct": -32.64
+      }
+    }
+  },
+  "cached_cli_128_files_per_pkg": {
+    "packages_1": {
+      "go": {
+        "wall_p50_s": 0.069184,
+        "wall_p95_s": 0.072655,
+        "cpu_p50_s": 0.10581
+      },
+      "logos": {
+        "wall_p50_s": 0.071421,
+        "wall_p95_s": 0.074701,
+        "cpu_p50_s": 0.108629
+      }
+    },
+    "packages_4": {
+      "go": {
+        "wall_p50_s": 0.07141,
+        "wall_p95_s": 0.078205,
+        "cpu_p50_s": 0.113151
+      },
+      "logos": {
+        "wall_p50_s": 0.076094,
+        "wall_p95_s": 0.078693,
+        "cpu_p50_s": 0.121255
+      }
+    },
+    "packages_8": {
+      "go": {
+        "wall_p50_s": 0.078983,
+        "wall_p95_s": 0.083054,
+        "cpu_p50_s": 0.129076
+      },
+      "logos": {
+        "wall_p50_s": 0.080373,
+        "wall_p95_s": 0.084919,
+        "cpu_p50_s": 0.133212
+      }
+    }
+  }
+}
