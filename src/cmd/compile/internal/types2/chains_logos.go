@@ -1519,6 +1519,23 @@ func (e *logosChainEffect) rewriteStores(stores []logosChainStore) []logosChainS
 	return stores
 }
 
+func logosImportedReceiverPreserved(fn *Func) bool {
+	if fn == nil {
+		return false
+	}
+	if fn.LogosReceiverPreserved || fn.LogosFieldAccessor {
+		return true
+	}
+	if origin := fn.Origin(); origin != nil && origin != fn && (origin.LogosReceiverPreserved || origin.LogosFieldAccessor) {
+		return true
+	}
+	return false
+}
+
+func (check *Checker) logosChainReceiverReadonly(fn *Func) bool {
+	return check.logosReceiverReadonly(fn) || logosImportedReceiverPreserved(fn)
+}
+
 func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink) bool {
 	if e.sig == nil || e.sig.Recv() == nil {
 		return false
@@ -1530,7 +1547,7 @@ func (e *logosChainEffect) recordReceiver(s *logosChainScan, dst logosChainLink)
 	}
 	dst.path = slices.Concat(dst.path, e.embed)
 	if e.scan == nil {
-		if e.fn == nil || e.check.logosImportedReadonly(e.fn) || e.localRecursion {
+		if e.fn == nil || e.check.logosChainReceiverReadonly(e.fn) || e.localRecursion {
 			return false
 		}
 		var writes [][]int
@@ -3164,7 +3181,7 @@ func (check *Checker) logosChainMethodReceiver(f *syntax.SelectorExpr, call *syn
 		} else {
 			check.logosDeferChainReadonlyCheck(method, call.Pos(), method.Name())
 		}
-	} else if !check.logosReceiverReadonly(method) {
+	} else if !check.logosChainReceiverReadonly(method) {
 		if v == nil || !logosReceiverFieldWrite(method) {
 			check.errorf(call, IncompatibleAssign, "%s cannot call mutating method %s on chain receiver or parameter", logosChainMutation, method.Name())
 		}
@@ -3364,7 +3381,7 @@ func (check *Checker) logosChainOwnStorage(fn *Func, summary *logosChainValue, s
 			delete(seen, fn)
 		}
 	}()
-	if check.logosReceiverReadonly(fn) {
+	if check.logosChainReceiverReadonly(fn) {
 		return true
 	}
 	sig, _ := fn.Type().(*Signature)
