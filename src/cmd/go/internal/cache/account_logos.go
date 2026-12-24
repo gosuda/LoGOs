@@ -9,8 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -22,8 +25,18 @@ type ScanOptions struct {
 }
 
 // DiskUsageSnapshot describes stored files, not the sizes claimed by actions.
-// Protected is a subset of Managed. Missing and unreferenced outputs are
-// observations, not instructions to remove files.
+//
+// Each regular file is counted once across three disjoint top-level groups:
+//   - Managed: Actions, Payloads, and Executables (Protected is a subset of Managed).
+//   - Unmanaged: Fuzz and Unclassified (including README, lowered Go files under
+//     logos-lowered/, and non-canonical or misplaced shard entries).
+//   - Control: internal coordination, sweep, and admission metadata files
+//     (trim.txt, testexpire.txt, log.txt, logos-sweep.txt, lock files, active
+//     sweep leases, optional-budget reservations/history/locks, logos-lowered/.lock,
+//     and per-shard cold-build claim locks).
+//
+// Missing, misplaced, and unreferenced outputs are observations, not instructions
+// to remove files.
 type DiskUsageSnapshot struct {
 	Root       string
 	ScannedAt  time.Time
@@ -31,17 +44,17 @@ type DiskUsageSnapshot struct {
 	ScanErrors []string
 
 	Actions, Payloads, Executables UsageCounts
-	Fuzz, Unclassified             UsageCounts
+	Fuzz, Unclassified, Control    UsageCounts
 	Managed, Protected, Unmanaged  UsageCounts
 
 	SymlinksSkipped, HardLinksDeduplicated int64
 	MissingTargets, UnreferencedPayloads   int64
-	IncompleteEntries                      int64
+	MisplacedEntries, IncompleteEntries    int64
 }
 
 // CanAuthorizeEviction reports whether the scan is complete enough for policy use.
 func (s *DiskUsageSnapshot) CanAuthorizeEviction() bool {
-	return s.Complete && len(s.ScanErrors) == 0
+	return s != nil && s.Complete && len(s.ScanErrors) == 0
 }
 
 type outputObservation struct {
@@ -67,6 +80,7 @@ type scanEntry struct {
 	info       fs.FileInfo
 	bucket     *UsageCounts
 	shard      string
+	controlDir string
 	id         OutputID
 	executable bool
 }
@@ -165,7 +179,7 @@ func (s *usageScan) walk(dir *os.Root, parent scanEntry) error {
 			s.samples = append(s.samples, scanSample{path: child.path, info: info})
 		}
 		if child.bucket == nil {
-			s.classify(&child, parent.shard)
+			s.classify(&child, parent.shard, parent.controlDir)
 		}
 		if err := s.visit(dir, child); err != nil {
 			return err
@@ -181,12 +195,30 @@ func (s *usageScan) walk(dir *os.Root, parent scanEntry) error {
 	return nil
 }
 
-func (s *usageScan) classify(child *scanEntry, shard string) {
+func (s *usageScan) classify(child *scanEntry, shard, controlDir string) {
 	name := child.info.Name()
 	child.bucket = &s.Unclassified
+	if controlDir != "" {
+		if child.info.Mode().IsRegular() && isControlChildFile(controlDir, name) {
+			child.bucket = &s.Control
+		}
+		return
+	}
 	if shard == "" {
-		if name == "fuzz" && child.info.IsDir() {
-			child.bucket = &s.Fuzz
+		if child.info.Mode().IsRegular() && isTopLevelControlFile(name) {
+			child.bucket = &s.Control
+			return
+		}
+		if child.info.IsDir() {
+			switch name {
+			case "fuzz":
+				child.bucket = &s.Fuzz
+				return
+			case sweepActiveDirName, optionalPendingDirName, optionalHistoryDirName, optionalOutputLockDirName, "logos-lowered":
+				child.controlDir = name
+				child.bucket = nil
+				return
+			}
 		}
 		if len(name) == 2 && lowerHex(name) {
 			child.shard = name
@@ -196,11 +228,23 @@ func (s *usageScan) classify(child *scanEntry, shard string) {
 		}
 		return
 	}
-	if len(name) != hexSize+2 || name[:2] != shard || !lowerHex(name[:hexSize]) {
+	if child.info.Mode().IsRegular() && isShardBuildClaimFile(shard, name) {
+		child.bucket = &s.Control
+		return
+	}
+	if len(name) != hexSize+2 || !lowerHex(name[:hexSize]) {
+		return
+	}
+	suffix := name[hexSize:]
+	if suffix != "-a" && suffix != "-d" {
+		return
+	}
+	if name[:2] != shard {
+		s.MisplacedEntries++
 		return
 	}
 	hex.Decode(child.id[:], []byte(name[:hexSize]))
-	switch name[hexSize:] {
+	switch suffix {
 	case "-a":
 		child.bucket = &s.Actions
 	case "-d":
@@ -210,6 +254,81 @@ func (s *usageScan) classify(child *scanEntry, shard string) {
 			child.executable = true
 		}
 	}
+}
+
+func isTopLevelControlFile(name string) bool {
+	switch name {
+	case "trim.txt", "trim.txt.lock",
+		"testexpire.txt", "testexpire.txt.lock",
+		"log.txt",
+		sweepStateName, sweepStateName + ".lock",
+		optionalBudgetLockName:
+		return true
+	default:
+		return false
+	}
+}
+
+func isControlChildFile(controlDir, name string) bool {
+	switch controlDir {
+	case sweepActiveDirName:
+		return isPIDTokenFileName(name)
+	case optionalPendingDirName:
+		return isCanonicalOptionalMarkerName(name)
+	case optionalHistoryDirName:
+		return len(name) == hexSize && lowerHex(name)
+	case optionalOutputLockDirName:
+		return len(name) == 2 && lowerHex(name)
+	case "logos-lowered":
+		return name == ".lock"
+	default:
+		return false
+	}
+}
+
+func isPIDTokenFileName(name string) bool {
+	pidStr, rest, ok := strings.Cut(name, ".")
+	if !ok || pidStr == "" || rest == "" {
+		return false
+	}
+	pid, err := strconv.Atoi(pidStr)
+	return err == nil && pid > 0
+}
+
+func isCanonicalOptionalMarkerName(name string) bool {
+	parts := strings.SplitN(name, "-", 6)
+	if len(parts) != 6 || len(parts[0]) != hexSize || !lowerHex(parts[0]) {
+		return false
+	}
+	if parts[1] != unknownOutputTag && (len(parts[1]) != hexSize || !lowerHex(parts[1])) {
+		return false
+	}
+	payload, err := parseOptionalCharge(parts[2])
+	if err != nil {
+		return false
+	}
+	index, err := parseOptionalCharge(parts[3])
+	if err != nil {
+		return false
+	}
+	kind, err := strconv.Atoi(parts[4])
+	if err != nil || kind < int(optionalCopyArchive) || kind > int(optionalCopySighting) {
+		return false
+	}
+	if (payload == 0 && index == 0) || payload > math.MaxInt64-index {
+		return false
+	}
+	return parts[5] == optionalCommittedToken || isPIDTokenFileName(parts[5])
+}
+
+func isShardBuildClaimFile(shard, name string) bool {
+	const prefix = "build-"
+	const suffix = "-a"
+	if len(name) != len(prefix)+hexSize+len(suffix) || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, suffix) {
+		return false
+	}
+	idHex := name[len(prefix) : len(prefix)+hexSize]
+	return lowerHex(idHex) && idHex[:2] == shard
 }
 
 func lowerHex(name string) bool {
