@@ -49,11 +49,14 @@ func runGccIDDriver() error {
 		return fmt.Errorf("close probe count: %w", err)
 	}
 	version := "gcc version 1.2.3"
-	executable, exeErr := os.Executable()
-	if exeErr == nil {
-		if data, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "version")); err == nil {
-			version = strings.TrimSpace(string(data))
+	if exe, err := os.Executable(); err != nil {
+		return fmt.Errorf("executable: %w", err)
+	} else if data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "version")); err == nil {
+		if v := strings.TrimSpace(string(data)); v != "" {
+			version = v
 		}
+	} else if !os.IsNotExist(err) {
+		return fmt.Errorf("read version: %w", err)
 	}
 	if compiler := os.Getenv("GO_TEST_GCCID_UNDERLYING"); compiler != "" {
 		fmt.Println(version + " experimental")
@@ -82,70 +85,184 @@ func TestGccCompilerIDDiskReuse(t *testing.T) {
 }
 
 func testGccCompilerIDWrapped(t *testing.T) {
-	env, err := exec.LookPath("env")
+	envPath, err := exec.LookPath("env")
 	if err != nil {
-		t.Skip("env is not on PATH")
+		t.Fatal(err)
 	}
-	dir := t.TempDir()
-	t.Chdir(dir)
+	root := t.TempDir()
+	t.Chdir(root)
 	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
 	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
-	copyDriver := func(dir string) {
+	srcPath := testenv.Executable(t)
+	copyExe := func(dst string) {
 		t.Helper()
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		src, err := os.Open(testenv.Executable(t))
+		src, err := os.Open(srcPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer src.Close()
-		dst, err := os.OpenFile(filepath.Join(dir, "gcc"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o700)
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = io.Copy(dst, src)
-		if closeErr := dst.Close(); err == nil {
+		_, err = io.Copy(out, src)
+		if closeErr := out.Close(); err == nil {
 			err = closeErr
 		}
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	one, two := filepath.Join(dir, "one"), filepath.Join(dir, "two")
-	copyDriver(one)
-	copyDriver(two)
-	if err := os.WriteFile(filepath.Join(one, "version"), []byte("gcc version 1.2.3\n"), 0o600); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		dir     string
+		version string
+	}{
+		{"one", "gcc version 1.2.3"},
+		{"two", "gcc version 4.5.6"},
 	}
-	if err := os.WriteFile(filepath.Join(two, "version"), []byte("gcc version 4.5.6\n"), 0o600); err != nil {
-		t.Fatal(err)
+	for _, tc := range cases {
+		dir := filepath.Join(root, tc.dir)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		copyExe(filepath.Join(dir, "gcc"))
+		if err := os.WriteFile(filepath.Join(dir, "version"), []byte(tc.version), 0644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	probes := int64(0)
-	lookup := func(step, path string) cache.ActionID {
-		t.Helper()
-		t.Setenv("PATH", path)
-		b := NewBuilder(dir, nil)
-		defer b.Close()
-		id, ok := b.gccCompilerIDArgs([]string{env, "gcc"})
+	var probes int64
+	var firstID cache.ActionID
+	for i, tc := range cases {
+		t.Setenv("PATH", filepath.Join(root, tc.dir))
+		b := NewBuilder(root, nil)
+		t.Cleanup(func() { b.Close() })
+		id, ok := b.gccCompilerIDArgs([]string{envPath, "gcc"})
 		if !ok {
-			t.Fatalf("%s: gccCompilerID failed", step)
+			t.Fatalf("PATH %s: gccCompilerIDArgs returned ok=false", tc.dir)
 		}
 		info, err := os.Stat("probes")
 		if err != nil {
 			t.Fatal(err)
 		}
 		if got := info.Size() - probes; got != 1 {
-			t.Fatalf("%s: %d new probes, want 1", step, got)
+			t.Fatalf("PATH %s: %d new probes, want 1", tc.dir, got)
 		}
 		probes = info.Size()
-		return id
+		if i == 0 {
+			firstID = id
+		} else if id == firstID {
+			t.Fatalf("PATH %s: gccCompilerIDArgs returned %x, want distinct from first ID %x", tc.dir, id, firstID)
+		}
 	}
-	first := lookup("first wrapped compiler", one)
-	second := lookup("switched wrapped compiler", two)
-	if first == second {
-		t.Fatalf("wrapped compiler switch kept compiler ID %x", first)
+}
+
+func TestGccCompilerIDWrappedPath(t *testing.T) {
+	f := newGccIDFixture(t, "")
+	t.Setenv("GO_TEST_FLAG_DRIVER", "1")
+	t.Setenv("CGO_CFLAGS", "-DACCEPT")
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	script := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", f.driver)
+	for _, dir := range []string{dirA, dirB} {
+		if err := os.WriteFile(filepath.Join(dir, "fakecc"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
+	envPath, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalPATH := os.Getenv("PATH")
+	compiler := []string{envPath, "fakecc", "--prefix=two words", "--target=A"}
+	checkProbes := func(step string, want int64) {
+		t.Helper()
+		for _, name := range []string{"probes", "flag-probes"} {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() != want {
+				t.Fatalf("%s: %s has %d bytes, want %d", step, name, info.Size(), want)
+			}
+		}
+	}
+	t.Setenv("PATH", dirA+string(os.PathListSeparator)+originalPATH)
+	first := f.builder()
+	first.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("first", 1)
+	second := f.builder()
+	second.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("second", 1)
+	t.Setenv("PATH", dirB+string(os.PathListSeparator)+originalPATH)
+	third := f.builder()
+	third.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("switched PATH", 2)
+}
+
+func TestGccCompilerIDWrappedPathAssignment(t *testing.T) {
+	f := newGccIDFixture(t, "")
+	t.Setenv("GO_TEST_FLAG_DRIVER", "1")
+	t.Setenv("CGO_CFLAGS", "-DACCEPT")
+	toolDir := t.TempDir()
+	outerDir := t.TempDir()
+	script := fmt.Sprintf("#!/bin/sh\nexec %q \"$@\"\n", f.driver)
+	for _, dir := range []string{toolDir, outerDir} {
+		if err := os.WriteFile(filepath.Join(dir, "fakecc"), []byte(script), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	envPath, err := exec.LookPath("env")
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalPATH := os.Getenv("PATH")
+	t.Setenv("PATH", outerDir+string(os.PathListSeparator)+originalPATH)
+	compiler := []string{envPath, "PATH=" + toolDir, "fakecc", "--prefix=two words", "--target=A"}
+	checkProbes := func(step string, want int64) {
+		t.Helper()
+		for _, name := range []string{"probes", "flag-probes"} {
+			info, err := os.Stat(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() != want {
+				t.Fatalf("%s: %s has %d bytes, want %d", step, name, info.Size(), want)
+			}
+		}
+	}
+	first := f.builder()
+	first.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("first", 1)
+	second := f.builder()
+	second.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("second", 1)
+	longerScript := script + "# changed wrapper\n"
+	if err := os.WriteFile(filepath.Join(toolDir, "fakecc"), []byte(longerScript), 0700); err != nil {
+		t.Fatal(err)
+	}
+	third := f.builder()
+	third.checkFlag(t, compiler, "-fdecision", true)
+	checkProbes("changed toolDir fakecc", 2)
+}
+
+func TestCompilerIncludeRoots(t *testing.T) {
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skipf("cc not found: %v", err)
+	}
+	t.Setenv("CC", cc)
+	b := NewBuilder(t.TempDir(), nil)
+	t.Cleanup(func() { b.Close() })
+	roots := compilerIncludeRoots(b)
+	if len(roots) == 0 {
+		t.Fatal("compilerIncludeRoots returned no roots")
+	}
+	for _, root := range roots {
+		if _, err := os.Stat(filepath.Join(root, "stddef.h")); err == nil {
+			return
+		}
+	}
+	t.Fatalf("no compiler include root contains stddef.h: %q", roots)
 }
 
 type gccIDFixture struct {
@@ -222,8 +339,8 @@ func testGccCompilerID(t *testing.T, compiler string) {
 	}
 
 	step1ID := f.lookupArgs("step 1 cold", second, []string{f.driver, "-DSTEP=1"}, 1, true)
-	if got := f.lookupArgs("step 1 reprobe", first, []string{f.driver, "-DSTEP=1"}, 1, true); got != step1ID {
-		t.Fatalf("step 1 reprobe returned %x, want %x", got, step1ID)
+	if got := f.lookupArgs("step 1 warm", first, []string{f.driver, "-DSTEP=1"}, 0, true); got != step1ID {
+		t.Fatalf("step 1 disk hit returned %x, want %x", got, step1ID)
 	}
 	step2ID := f.lookupArgs("step 2 cold", first, []string{f.driver, "-DSTEP=2"}, 1, true)
 	if step1ID == id {

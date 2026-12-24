@@ -1,0 +1,46 @@
+[!cgo] skip
+[!GOOS:linux] skip
+env GOPROXY=off
+env CGO_ENABLED=1
+env LOGOS_CGO_INCREMENTAL=1
+env CPATH=$WORK/includes
+mkdir $WORK/includes
+go build -o $WORK/app .
+exec $WORK/app
+stdout '^1$'
+cp included.next $WORK/includes/feature.inc
+go build -o $WORK/app .
+exec $WORK/app
+stdout '^2$'
+rm $WORK/includes/feature.inc
+go build -o $WORK/app .
+exec $WORK/app
+stdout '^1$'
+-- go.mod --
+module example.org/includenext
+
+go 1.27
+-- main.go --
+package main
+
+/*
+#include "feature.h"
+int feature(void);
+*/
+import "C"
+
+import "fmt"
+
+func main() { fmt.Println(int(C.feature())) }
+-- feature.h --
+#if __has_include_next("feature.inc")
+#define FEATURE_LEVEL 2
+#else
+#define FEATURE_LEVEL 1
+#endif
+int feature(void);
+-- feature.c --
+#include "feature.h"
+int feature(void) { return FEATURE_LEVEL; }
+-- included.next --
+#define FEATURE_LEVEL 2
