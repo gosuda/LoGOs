@@ -64,7 +64,7 @@ type FnFact struct {
 }
 
 func (fn FnFact) MayYieldOnly() bool {
-	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.ReceiverFieldWrite && !fn.Readonly && fn.ParamMutated == ""
+	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.ReceiverFieldWrite && !fn.Readonly && !fn.FieldAccessor && fn.ParamMutated == ""
 }
 
 type PropFact struct {
