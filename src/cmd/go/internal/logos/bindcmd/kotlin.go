@@ -340,10 +340,15 @@ func (e *kotlinEmitter) emitCodec(tr *TypeRef) {
 		dec = "r.blob()"
 	case KindSlice:
 		enc = fmt.Sprintf("w.count(v.size); for (x in v) _logosEnc%d(w, x)", tr.Elem.ID)
-		dec = fmt.Sprintf("List(r.count()) { _logosDec%d(r) }", tr.Elem.ID)
+		elemKT := e.typeName(tr.Elem, false)
+		if tr.Elem.minWireSize() == 0 {
+			dec = fmt.Sprintf("run { val n = r.count(); if (n > 1048576) throw LogosGoException(\"empty-element slice count exceeds limit\"); val out = ArrayList<%s>(minOf(n, 4096)); repeat(n) { out.add(_logosDec%d(r)) }; out }", elemKT, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("run { val n = r.count(); if (n > r.remaining) throw LogosGoException(\"truncated FFI reply\"); val out = ArrayList<%s>(minOf(n, r.remaining, 4096)); repeat(n) { out.add(_logosDec%d(r)) }; out }", elemKT, tr.Elem.ID)
+		}
 	case KindMap:
 		enc = fmt.Sprintf("w.count(v.size); for ((k, x) in v) { _logosEnc%d(w, k); _logosEnc%d(w, x) }", tr.KeyType.ID, tr.Elem.ID)
-		dec = fmt.Sprintf("buildMap { repeat(r.count()) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", tr.KeyType.ID, tr.Elem.ID)
+		dec = fmt.Sprintf("buildMap { val n = r.count(); if (n > r.remaining) throw LogosGoException(\"truncated FFI reply\"); repeat(n) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", tr.KeyType.ID, tr.Elem.ID)
 	case KindOption:
 		enc = fmt.Sprintf("if (v == null) w.put(0L, 1) else { w.put(1L, 1); _logosEnc%d(w, v) }", tr.Elem.ID)
 		dec = fmt.Sprintf("if (r.u8() == 0L) null else _logosDec%d(r)", tr.Elem.ID)
@@ -585,6 +590,7 @@ private class _LogosWriter {
 
 private class _LogosReader(private val data: ByteArray) {
     private var at = 0
+    val remaining: Int get() = data.size - at
     fun u8(): Long {
         if (at >= data.size) throw LogosGoException("truncated FFI reply")
         return data[at++].toLong() and 0xff
