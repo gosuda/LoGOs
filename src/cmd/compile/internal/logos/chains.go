@@ -861,6 +861,17 @@ func (fl *fileLower) recordReceiverEscape(sel *syntax.SelectorExpr, writes map[t
 		if addr, ok := syntax.Unparen(sel.X).(*syntax.Operation); ok && addr.Op == syntax.And && addr.Y == nil {
 			observed[addr] = true
 		}
+		root, path := fl.receiverPath(sel)
+		obj := fl.nameObject(root)
+		if obj == nil || types2.LogosReferenceFree(recv.Type()) {
+			return
+		}
+		if fl.independentReceiver(obj.Type(), fn, receiverWrite{path, recv.Type(), origins[obj], false}) {
+			return
+		}
+		if w := fl.localWriteTarget(writes, root); w != nil {
+			w.escaped = true
+		}
 		return
 	}
 	root, path := fl.receiverPath(sel)
@@ -903,10 +914,22 @@ type receiverWrite struct {
 }
 
 func (fl *fileLower) independentReceiver(t types2.Type, fn *types2.Func, w receiverWrite) bool {
+	return fl.independentReceiverSeen(t, fn, w, make(map[*types2.Func]bool))
+}
+
+func (fl *fileLower) independentReceiverSeen(t types2.Type, fn *types2.Func, w receiverWrite, seen map[*types2.Func]bool) bool {
 	fn = fn.Origin()
 	if fn.Pkg() != fl.pkg.tpkg {
-		return fn.LogosFieldAccessor
+		if fn.LogosFieldAccessor || fn.LogosReceiverPreserved {
+			return true
+		}
+		return types2.LogosReferenceFree(w.mutated) && fl.closeAvoidsReceiver(t, w)
 	}
+	if seen[fn] {
+		return false
+	}
+	seen[fn] = true
+	defer delete(seen, fn)
 	d := fl.funcDecl(fn)
 	if d == nil || d.Recv == nil || d.Recv.Name == nil {
 		return false
@@ -929,16 +952,16 @@ func (fl *fileLower) independentReceiver(t types2.Type, fn *types2.Func, w recei
 			}
 		case *syntax.ReturnStmt:
 			if !fl.receiverReturn(s, recv) {
-				return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv)
+				return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv, t, w, seen)
 			}
 		default:
-			return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv)
+			return fl.closeAvoidsReceiver(t, w) && fl.receiverProbe(d.Body, recv, t, w, seen)
 		}
 	}
 	return true
 }
 
-func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var) bool {
+func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var, t types2.Type, w receiverWrite, seen map[*types2.Func]bool) bool {
 	ok := true
 	fl.inspectLive(body, func(n syntax.Node) bool {
 		switch n := n.(type) {
@@ -947,6 +970,40 @@ func (fl *fileLower) receiverProbe(body *syntax.BlockStmt, recv *types2.Var) boo
 		case *syntax.CallExpr:
 			sel, method := syntax.Unparen(n.Fun).(*syntax.SelectorExpr)
 			if !method || !fl.selectsFrom(sel.X, recv) {
+				ok = false
+				return false
+			}
+			fn, method := fl.pkg.info.Uses[sel.Sel].(*types2.Func)
+			selection := fl.pkg.info.Selections[sel]
+			if !method || selection == nil || selection.Kind() != types2.MethodVal || len(selection.Index()) == 0 {
+				ok = false
+				return false
+			}
+			for _, arg := range n.ArgList {
+				if typ := fl.pkg.info.TypeOf(arg); typ == nil || !types2.LogosReferenceFree(typ) {
+					ok = false
+					return false
+				}
+			}
+			next := w
+			if fl.nameObject(sel.X) != recv {
+				x, isSelector := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
+				if !isSelector {
+					ok = false
+					return false
+				}
+				path := fl.fieldPath(x)
+				if path == nil {
+					ok = false
+					return false
+				}
+				next.path = slices.Concat(w.path, path)
+			}
+			index := selection.Index()
+			next.path = slices.Concat(next.path, index[:len(index)-1])
+			recvType := fn.Type().(*types2.Signature).Recv().Type()
+			next.mutated = derefType(recvType)
+			if !fl.independentReceiverSeen(t, fn, next, seen) {
 				ok = false
 			}
 		}
@@ -975,8 +1032,12 @@ func (fl *fileLower) independentField(t types2.Type, path []int, origin literalO
 		if _, ptr := cur.Underlying().(*types2.Pointer); ptr && originLit(o.expr) == nil {
 			fresh = false
 		}
+		st, ok := structUnderlying(derefType(cur)).(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
 		o = fl.originField(o, cur, i)
-		cur = fieldStruct(cur).Field(i).Type()
+		cur = st.Field(i).Type()
 	}
 	if !types2.LogosReferenceFree(cur) {
 		return false
@@ -1024,11 +1085,11 @@ func (fl *fileLower) closeAvoidsReceiver(t types2.Type, w receiverWrite) bool {
 			return false
 		}
 		if field != w.path[0] {
-			return w.fresh || disjointField(t, field, w.mutated, fl.originField(w.origin, t, field))
+			return w.fresh || inlineDisjoint(t, field, w) || disjointField(t, field, w, fl.originField(w.origin, t, field))
 		}
 		t, w = fl.descend(t, w)
 	}
-	d := fl.funcDecl(fn)
+	d := fl.funcDecl(fn.Origin())
 	return len(w.path) > 0 && d != nil && fl.closeBodyAvoidsReceiver(d, w)
 }
 
@@ -1050,7 +1111,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, w receiverWrite
 		}
 		switch n := n.(type) {
 		case *syntax.Name:
-			independent = fl.pkg.info.Uses[n] != recv
+			independent = independent && fl.pkg.info.Uses[n] != recv
 		case *syntax.SelectorExpr:
 			base := n
 			for {
@@ -1061,7 +1122,7 @@ func (fl *fileLower) closeBodyAvoidsReceiver(d *syntax.FuncDecl, w receiverWrite
 				base = parent
 			}
 			if fl.nameObject(base.X) == recv {
-				independent = fl.disjointCloseSelection(n, recv.Type(), w)
+				independent = independent && fl.disjointCloseSelection(n, recv.Type(), w)
 				return false
 			}
 		}
@@ -1083,7 +1144,7 @@ func (fl *fileLower) disjointCloseSelection(sel *syntax.SelectorExpr, t types2.T
 		}
 		for _, j := range index {
 			if j != w.path[0] {
-				return w.fresh || disjointField(t, j, w.mutated, fl.originField(w.origin, t, j))
+				return w.fresh || inlineDisjoint(t, j, w) || disjointField(t, j, w, fl.originField(w.origin, t, j))
 			}
 			t, w = fl.descend(t, w)
 			if len(w.path) == 0 {
@@ -1168,14 +1229,80 @@ func (fl *fileLower) wholeObject(e syntax.Expr) bool {
 }
 
 func fieldStruct(t types2.Type) *types2.Struct {
-	return derefType(t).Underlying().(*types2.Struct)
+	return structUnderlying(derefType(t)).(*types2.Struct)
 }
 
 func derefType(t types2.Type) types2.Type {
+	t = stripTypeWrappers(t)
 	if p, ok := t.Underlying().(*types2.Pointer); ok {
-		return p.Elem()
+		return stripTypeWrappers(p.Elem())
 	}
 	return t
+}
+
+func inlineDisjoint(t types2.Type, j int, w receiverWrite) bool {
+	if len(w.path) == 0 {
+		return false
+	}
+	subs := []types2.Type{derefType(t)}
+	cur := t
+	for k, i := range w.path {
+		ft := fieldStruct(cur).Field(i).Type()
+		subs = append(subs, ft)
+		if _, ptr := ft.Underlying().(*types2.Pointer); ptr {
+			return false
+		}
+		if k < len(w.path)-1 {
+			cur = ft
+		}
+	}
+	reached, ok := pointees(fieldStruct(derefType(t)).Field(j).Type(), nil)
+	if !ok {
+		return false
+	}
+	return !slices.ContainsFunc(reached, func(r types2.Type) bool {
+		return slices.ContainsFunc(subs, func(s types2.Type) bool {
+			return containsValue(r, s) || containsValue(s, r)
+		})
+	})
+}
+
+// wholeFieldAvoidsInlineReceiver reports whether a pointer field known to
+// identify a whole object cannot overlap a receiver stored inline in another
+// object. A whole object can overlap inline storage only when its type
+// strictly contains that storage; equality is not enough because the receiver
+// is a field of a larger allocation. Terminal pointer receivers are not
+// inline storage: the pointer may identify the very object field holds.
+func wholeFieldAvoidsInlineReceiver(field types2.Type, t types2.Type, w receiverWrite, origin literalOrigin) bool {
+	if !origin.whole || !receiverEndsInline(t, w) {
+		return false
+	}
+	ptr, ok := field.Underlying().(*types2.Pointer)
+	if !ok {
+		return false
+	}
+	whole := stripTypeWrappers(ptr.Elem())
+	mutated := stripTypeWrappers(w.mutated)
+	return types2.Identical(whole, mutated) || !containsValue(whole, mutated)
+}
+
+func receiverEndsInline(t types2.Type, w receiverWrite) bool {
+	if len(w.path) == 0 {
+		return false
+	}
+	cur := t
+	for k, i := range w.path {
+		st, ok := structUnderlying(derefType(cur)).(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
+		ft := st.Field(i).Type()
+		if k == len(w.path)-1 {
+			return types2.Identical(stripTypeWrappers(ft), stripTypeWrappers(w.mutated))
+		}
+		cur = ft
+	}
+	return false
 }
 
 // disjointField reports whether field j of t cannot share storage with an
@@ -1183,9 +1310,13 @@ func derefType(t types2.Type) types2.Type {
 // indices separate only inline storage; pointers may alias across fields,
 // either holding the mutated object inline or pointing into its interior.
 // A pointer field whose origin is a whole object points into no other.
-func disjointField(t types2.Type, j int, mutated types2.Type, origin literalOrigin) bool {
+func disjointField(t types2.Type, j int, w receiverWrite, origin literalOrigin) bool {
 	owner := derefType(t)
 	field := fieldStruct(owner).Field(j).Type()
+	if wholeFieldAvoidsInlineReceiver(field, t, w, origin) {
+		return true
+	}
+	mutated := w.mutated
 	reached, ok := pointees(field, nil)
 	if !ok {
 		return false
@@ -1353,7 +1484,10 @@ func (s *originScan) assign(a *syntax.AssignStmt) {
 	lhs := syntax.UnpackListExpr(a.Lhs)
 	rhs := syntax.UnpackListExpr(a.Rhs)
 	for i, l := range lhs {
-		if a.Op == syntax.Def && len(rhs) == len(lhs) {
+		if name, ok := syntax.Unparen(l).(*syntax.Name); ok {
+			s.roots[name] = true
+		}
+		if (a.Op == syntax.Def || a.Op == 0) && len(rhs) == len(lhs) {
 			s.define(l, rhs[i])
 		}
 		if sel, ok := syntax.Unparen(l).(*syntax.SelectorExpr); ok {
@@ -1367,9 +1501,16 @@ func (s *originScan) define(l, value syntax.Expr) {
 	if !ok {
 		return
 	}
-	obj := s.fl.pkg.info.Defs[name]
+	obj := s.fl.nameObject(name)
+	if obj == nil {
+		return
+	}
 	lit := originLit(value)
-	if obj == nil || lit == nil {
+	if lit == nil {
+		if s.lits[obj] != nil {
+			s.invalid[obj] = true
+			delete(s.lits, obj)
+		}
 		return
 	}
 	s.invalid[obj] = s.invalid[obj] || s.lits[obj] != nil
@@ -1449,7 +1590,10 @@ func (fl *fileLower) fieldPath(sel *syntax.SelectorExpr) []int {
 		path = slices.Concat(s.Index(), path)
 		x, ok := syntax.Unparen(sel.X).(*syntax.SelectorExpr)
 		if !ok {
-			return path
+			if _, root := syntax.Unparen(sel.X).(*syntax.Name); root {
+				return path
+			}
+			return nil
 		}
 		sel = x
 	}
@@ -1475,6 +1619,30 @@ func markWritten(e syntax.Expr, t types2.Type, path []int, written map[syntax.Ex
 	written[e] = true
 }
 
+func (fl *fileLower) fieldWriteOwned(e syntax.Expr, writes map[types2.Object]*localWrites, paramObj types2.Object) bool {
+	if e == nil {
+		return false
+	}
+	if f := fl.resultForm(e, paramObj); f == formMade || f == formCall {
+		return true
+	}
+	name, ok := syntax.Unparen(e).(*syntax.Name)
+	if !ok {
+		return false
+	}
+	obj := fl.nameObject(name)
+	if obj == nil || obj == paramObj {
+		return false
+	}
+	w := writes[obj]
+	if w == nil || w.escaped || len(w.forms) == 0 {
+		return false
+	}
+	return !slices.ContainsFunc(w.forms, func(f resultForm) bool {
+		return f != formMade && f != formCall
+	})
+}
+
 func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[types2.Object][]resultForm {
 	writes := make(map[types2.Object]*localWrites)
 	observed := make(map[*syntax.Operation]bool)
@@ -1488,19 +1656,33 @@ func (fl *fileLower) localForms(body syntax.Node, paramObj types2.Object) map[ty
 			}
 			lhs := syntax.UnpackListExpr(n.Lhs)
 			fl.recordWrites(writes, lhs, rhs, paramObj)
-			for _, l := range lhs {
+			for i, l := range lhs {
 				sel, ok := syntax.Unparen(l).(*syntax.SelectorExpr)
 				if !ok {
 					continue
 				}
 				root := fl.addressRoot(sel)
 				obj := fl.nameObject(root)
-				if obj == nil || origins[obj].expr == nil {
+				if obj == nil {
 					continue
 				}
-				if t := fl.pkg.info.Types[sel].Type; t != nil && types2.LogosReferenceFree(t) && !fl.independentField(obj.Type(), fl.fieldPath(sel), origins[obj]) {
-					fl.localWriteTarget(writes, root).escaped = true
+				target := fl.localWriteTarget(writes, root)
+				if target == nil {
+					continue
 				}
+				if path := fl.fieldPath(sel); path != nil && fl.independentField(obj.Type(), path, origins[obj]) {
+					continue
+				}
+				var value syntax.Expr
+				if len(rhs) == len(lhs) {
+					value = rhs[i]
+				} else if len(lhs) == 1 && len(rhs) == 1 {
+					value = rhs[0]
+				}
+				if fl.fieldWriteOwned(value, writes, paramObj) {
+					continue
+				}
+				target.escaped = true
 			}
 			recordDiscardedAddresses(observed, lhs, rhs)
 		case *syntax.VarDecl:

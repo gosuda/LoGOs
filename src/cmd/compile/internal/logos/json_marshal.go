@@ -1031,7 +1031,7 @@ func (fl *fileLower) helperModelFor(t types2.Type) (string, string, *jsonStruct)
 }
 
 func (fl *fileLower) modelNamedStruct(named *types2.Named) *jsonStruct {
-	st := named.Underlying().(*types2.Struct)
+	st := structUnderlying(named).(*types2.Struct)
 	vars := make([]*types2.Var, st.NumFields())
 	for i := range vars {
 		vars[i] = st.Field(i)

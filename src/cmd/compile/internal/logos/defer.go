@@ -293,7 +293,7 @@ func (fc *funcLower) recvTarget(s *types2.Selection, x syntax.Expr, text otext) 
 		if ptr, ok := st.(*types2.Pointer); ok {
 			st = stripTypeWrappers(ptr.Elem())
 		}
-		strct, ok := st.Underlying().(*types2.Struct)
+		strct, ok := structUnderlying(st).(*types2.Struct)
 		if !ok || fi < 0 || fi >= strct.NumFields() {
 			return x, text, nil
 		}

@@ -38,7 +38,7 @@ func WriteChecked(pkg *types2.Package, info *types2.Info, files []*syntax.File, 
 	writeLocks(pkg, info, files, out)
 	writeNilErrors(pkg, info, files, out)
 	writeDeriveds(pkg, out)
-	if !base.Logos {
+	if base.LogosGoFacts {
 		emitGoAccessors(pkg, info, files, out)
 	}
 	if f == nil && out.empty() {

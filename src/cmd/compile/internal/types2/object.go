@@ -396,11 +396,13 @@ func (*Var) isDependency() {} // a variable may be a dependency of an initializa
 // An abstract method may belong to many interfaces due to embedding.
 type Func struct {
 	object
-	origin             *Func // if non-nil, the Func from which this one was instantiated
-	hasPtrRecv_        bool  // only valid for methods that don't have a type yet; use hasPtrRecv() to read
-	nointerface        bool
-	logosReadonly      bool // loGo/s: readonly obligation for abstract methods, proven capability for concrete methods
-	LogosFieldAccessor bool
+	origin                  *Func // if non-nil, the Func from which this one was instantiated
+	hasPtrRecv_             bool  // only valid for methods that don't have a type yet; use hasPtrRecv() to read
+	nointerface             bool
+	logosReadonly           bool // loGo/s: readonly obligation for abstract methods, proven capability for concrete methods
+	LogosFieldAccessor      bool
+	LogosReceiverPreserved  bool // loGo/s: verified input-state preservation imported through facts
+	LogosReceiverFieldWrite bool // loGo/s: writes are confined to receiver field storage
 
 	// logosAssert holds the loGo/s generic assertion effects (which type
 	// parameters flow into an assertion or type-switch target of the
@@ -528,6 +530,26 @@ func (obj *Func) LogosAssertEffects() (tp, rtp []byte, known bool) {
 // only. Callers: the package-end fixpoint on local declarations, and the
 // facts importer on cloned Funcs after a verified record; never
 // speculatively. It does not propagate to Origin or sibling clones.
+func (obj *Func) SetLogosReceiverWriteFields(fields string) {
+	if obj == nil {
+		return
+	}
+	var effects logosAssertEffects
+	if obj.logosAssert != nil {
+		effects = *obj.logosAssert
+	}
+	effects.receiverWriteFields = fields
+	effects.receiverWriteFieldsKnown = true
+	obj.logosAssert = &effects
+}
+
+func (obj *Func) LogosReceiverWriteFields() (string, bool) {
+	if obj == nil || obj.logosAssert == nil || !obj.logosAssert.receiverWriteFieldsKnown {
+		return "", false
+	}
+	return obj.logosAssert.receiverWriteFields, true
+}
+
 func (obj *Func) SetLogosAssertEffects(tp, rtp []byte, known bool) {
 	if obj == nil {
 		return
@@ -536,11 +558,16 @@ func (obj *Func) SetLogosAssertEffects(tp, rtp []byte, known bool) {
 		obj.logosAssert = nil
 		return
 	}
-	if len(tp) == 0 && len(rtp) == 0 {
+	if len(tp) == 0 && len(rtp) == 0 && (obj.logosAssert == nil || !obj.logosAssert.receiverWriteFieldsKnown) {
 		obj.logosAssert = logosAssertZero
 		return
 	}
-	obj.logosAssert = &logosAssertEffects{tp: tp, rtp: rtp}
+	effects := logosAssertEffects{tp: tp, rtp: rtp}
+	if obj.logosAssert != nil {
+		effects.receiverWriteFields = obj.logosAssert.receiverWriteFields
+		effects.receiverWriteFieldsKnown = obj.logosAssert.receiverWriteFieldsKnown
+	}
+	obj.logosAssert = &effects
 }
 
 // SetLogosReadonly sets the loGo/s readonly bit on obj only (no Origin

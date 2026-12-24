@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	Version    = 3
+	Version    = 5
 	MemberName = "__.LOGOS"
 
 	arHeaderSize = 60
@@ -46,21 +46,25 @@ type ReadonlyFact struct {
 }
 
 type FnFact struct {
-	Object          string
-	AlwaysNilError  bool
-	ReceiverMutated bool
-	Readonly        bool
-	FieldAccessor   bool
-	AssertTP        string
-	AssertRTP       string
-	HasAssert       bool
-	ParamMutated    string
-	MayYield        bool
-	HasMayYield     bool
+	Object                   string
+	AlwaysNilError           bool
+	ReceiverMutated          bool
+	ReceiverPreserved        bool   // method is verified not to mutate or replace externally visible input state
+	ReceiverFieldWrite       bool   // method writes only receiver field storage with effect-free expressions
+	ReceiverWriteFields      string // semicolon-separated receiver field paths written by the method
+	ReceiverWriteFieldsKnown bool   // ReceiverWriteFields is a proven complete set, not unknown
+	Readonly                 bool
+	FieldAccessor            bool
+	AssertTP                 string
+	AssertRTP                string
+	HasAssert                bool
+	ParamMutated             string
+	MayYield                 bool
+	HasMayYield              bool
 }
 
 func (fn FnFact) MayYieldOnly() bool {
-	return fn.HasMayYield && !fn.ReceiverMutated && !fn.Readonly && fn.ParamMutated == ""
+	return fn.HasMayYield && !fn.ReceiverMutated && !fn.ReceiverPreserved && !fn.ReceiverFieldWrite && !fn.Readonly && fn.ParamMutated == ""
 }
 
 type PropFact struct {
@@ -333,6 +337,15 @@ func (fn FnFact) flags() string {
 	if fn.ReceiverMutated {
 		add("ReceiverMutated")
 	}
+	if fn.ReceiverPreserved {
+		add("ReceiverPreserved")
+	}
+	if fn.ReceiverFieldWrite {
+		add("ReceiverFieldWrite")
+		if fn.ReceiverWriteFieldsKnown {
+			add("ReceiverWriteFields=" + fn.ReceiverWriteFields)
+		}
+	}
 	if fn.Readonly {
 		add("Readonly")
 	}
@@ -362,6 +375,10 @@ func (fn *FnFact) parseFlag(flag string) error {
 		fn.AlwaysNilError = true
 	case "ReceiverMutated":
 		fn.ReceiverMutated = true
+	case "ReceiverPreserved":
+		fn.ReceiverPreserved = true
+	case "ReceiverFieldWrite":
+		fn.ReceiverFieldWrite = true
 	case "Readonly":
 		fn.Readonly = true
 	case "FieldAccessor":
@@ -390,6 +407,14 @@ func (fn *FnFact) parseFlag(flag string) error {
 			fn.HasAssert = true
 			return nil
 		}
+		if rest, ok := strings.CutPrefix(flag, "ReceiverWriteFields="); ok {
+			if !validReceiverWriteFields(rest) {
+				return fmt.Errorf("bad ReceiverWriteFields flag %q (want semicolon-separated decimal field paths)", flag)
+			}
+			fn.ReceiverWriteFields = rest
+			fn.ReceiverWriteFieldsKnown = true
+			return nil
+		}
 		if rest, ok := strings.CutPrefix(flag, "MayYield="); ok {
 			if rest != "0" && rest != "1" {
 				return fmt.Errorf("bad MayYield flag %q (want 0 or 1)", flag)
@@ -401,6 +426,23 @@ func (fn *FnFact) parseFlag(flag string) error {
 		return fmt.Errorf("unknown fn flag %q", flag)
 	}
 	return nil
+}
+
+func validReceiverWriteFields(s string) bool {
+	if s == "" {
+		return true
+	}
+	for _, path := range strings.Split(s, ";") {
+		if path == "" {
+			return false
+		}
+		for _, part := range strings.Split(path, ".") {
+			if part == "" || strings.Trim(part, "0123456789") != "" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func HighestAssertBit(s string) (int, bool) {

@@ -64,6 +64,31 @@ func compositeUnderlying(t types2.Type) types2.Type {
 		case *types2.ReadonlyDescendants:
 			t = u.Elem
 		case *types2.Named:
+			underlying := u.Underlying()
+			if underlying == nil || underlying == types2.Type(u) {
+				return u
+			}
+			t = underlying
+		default:
+			return u
+		}
+	}
+}
+
+func structUnderlying(t types2.Type) types2.Type {
+	for {
+		switch u := types2.Unalias(t).(type) {
+		case *types2.ConstView:
+			t = u.Elem
+		case *types2.ReadonlyDescendants:
+			t = u.Elem
+		case *types2.Named:
+			underlying := u.Underlying()
+			if underlying == nil || underlying == types2.Type(u) {
+				return u
+			}
+			t = underlying
+		case *types2.LogosTuple:
 			return u.Underlying()
 		default:
 			return u

@@ -1,3 +1,23 @@
+cd negative
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Name'
+cd ..
+cd negative-setter
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
+cd negative-setter-value
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
+cd negative-setter-expression
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
+cd negative-nested-setter
+! exec $GOROOT/bin/logos$GOEXE build .
+stderr 'main\.lgo:.*cannot call mutating method Bump'
+cd ..
 exec $GOROOT/bin/logos$GOEXE run .
 stdout '^replacement: seen=1 delivered=0 closes=0$'
 stdout '^embedded-value: seen=1 delivered=0 closes=0$'
@@ -30,6 +50,21 @@ stdout '^readonly-alias: delivered=0 borrowed-open=true$'
 stdout '^inline-metadata: delivered=0 closed=true$'
 stdout '^pointer-metadata: delivered=0 closed=true$'
 stdout '^resource-address: delivered=0 borrowed-open=true$'
+stdout '^field-write-borrowed: delivered=0 borrowed-open=true$'
+stdout '^plain-field-metadata: delivered=0 closed=true$'
+stdout '^value-receiver-adopt: delivered=0 borrowed-open=true$'
+stdout '^indexed-field: delivered=0$'
+stdout '^forwarded-swap: delivered=0 borrowed-open=true$'
+stdout '^interior-helper: delivered=0 borrowed-open=true$'
+stdout '^generic-metadata: delivered=0 closed=true$'
+stdout '^imported-getter: delivered=0 closed=true$'
+stdout '^imported-preserved: delivered=0 closed=true$'
+stdout '^imported-scalar-setter: delivered=0$'
+stdout '^deferred-swap: delivered=0$'
+stdout '^recursive-scalar-setter: delivered=0$'
+stdout '^stat-file: delivered=0 closed=true$'
+stdout '^promoted-setter: delivered=0 closes=1$'
+stdout '^promoted-shared: delivered=0 borrowed-open=true$'
 
 -- go.mod --
 module example.com/promoted
@@ -52,6 +87,18 @@ import (
 	"example.com/promoted/active"
 	"example.com/promoted/handles"
 )
+
+type recursiveHolder struct {
+	P     *handles.Counter
+	Depth int
+}
+
+func (h *recursiveHolder) SetDepth(n int) {
+	if n > 0 {
+		h.SetDepth(n - 1)
+	}
+	h.Depth = n
+}
 
 type probe struct{ attempts atomic.Int64 }
 
@@ -161,6 +208,41 @@ func overwrite(dst *resource, src resource) { *dst = src }
 
 type cell struct{ id int }
 
+type promotedSetterFields struct {
+	pad   int
+	token int
+}
+
+const promotedToken = 1
+
+func (p *promotedSetterFields) set() { p.token = promotedToken }
+
+type promotedSetter struct{ promotedSetterFields }
+
+func (p *promotedSetter) invoke() { p.set() }
+
+type promotedSetterHolder struct{ resource promotedSetter }
+
+type sharedSlot struct{ *atomic.Int64 }
+
+func (s *sharedSlot) retarget() { s.Store(1) }
+
+type sharedSelectorCloser struct {
+	selector sharedSlot
+	slot     *atomic.Int64
+}
+
+var sharedSelectorFiles = [2]*os.File{os.Stdin, os.Stdin}
+
+func (c sharedSelectorCloser) Close() error { return sharedSelectorFiles[c.slot.Load()].Close() }
+
+var promotedSetterCloses atomic.Int64
+
+func (h promotedSetterHolder) Close() error {
+	promotedSetterCloses.Add(1)
+	return nil
+}
+
 func (c *cell) replace(other cell) { *c = other }
 
 var interiorCloses, enclosingCloses [2]atomic.Int64
@@ -222,9 +304,63 @@ func main() {
 	inlineMetadata(ctx)
 	pointerMetadata(ctx)
 	resourceAddress(ctx)
+	fieldWriteBorrowed(ctx)
+	plainFieldMetadata(ctx)
+	valueReceiverAdopt(ctx)
 	explicitAddress(ctx)
 	interiorAlias(ctx)
 	enclosingAlias(ctx)
+	indexedField(ctx)
+	forwardedSwap(ctx)
+	interiorHelper(ctx)
+	genericMetadata(ctx)
+	importedGetter(ctx)
+	importedPreserved(ctx)
+	importedScalarSetter(ctx)
+	deferredSwap(ctx)
+	recursiveScalarSetter(ctx)
+	statFile(ctx)
+	promotedSetterCase(ctx)
+	promotedSharedCase(ctx)
+}
+
+func promotedSetterCase(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		r := promotedSetterHolder{resource: promotedSetter{promotedSetterFields{}}}
+		r.resource.invoke()
+		return r
+	}).filter(r => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("promoted-setter: delivered=%d closes=%d\n", len(got), promotedSetterCloses.Load())
+}
+
+func promotedSharedCase(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		slot := new(atomic.Int64)
+		sharedSelectorFiles[0] = f
+		sharedSelectorFiles[1] = borrowed
+		w := sharedSelectorCloser{
+			selector: sharedSlot{slot},
+			slot:     slot,
+		}
+		w.selector.retarget()
+		if slot.Load() != 1 {
+			panic("retarget did not store")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("promoted-shared: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
 }
 
 func replacement(ctx context.Context) {
@@ -816,6 +952,401 @@ func resourceAddress(ctx context.Context) {
 	closeFile(stageFile(&opened))
 	fmt.Printf("resource-address: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
 }
+
+type valueHolder struct{ file *os.File }
+
+type valueWrapper struct{ h *valueHolder }
+
+func (w valueWrapper) Close() error { return w.h.file.Close() }
+
+func (w valueWrapper) adopt(f *os.File) { w.h.file = f }
+
+func fieldWriteBorrowed(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := tracked{file: f}
+		w.file = borrowed
+		return w
+	}).filter(w => w.file != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("field-write-borrowed: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+func plainFieldMetadata(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := tracked{file: f}
+		w.id = 7
+		return w
+	}).filter(w => w.id != 7)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("plain-field-metadata: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func valueReceiverAdopt(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := valueWrapper{h: &valueHolder{file: f}}
+		w.adopt(borrowed)
+		return w
+	}).filter(w => w.h.file != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("value-receiver-adopt: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type indexedRow struct{ count int }
+
+func indexedField(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		rows := []indexedRow{{}}
+		rows[0].count = 1
+		return rows[0].count
+	}).filter(count => count != 1)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("indexed-field: delivered=%d\n", len(got))
+}
+
+type forwardedHolder struct{ file *os.File }
+
+func (h forwardedHolder) Close() error { return h.file.Close() }
+
+type forwardedProbe struct {
+	owner    *forwardedHolder
+	fallback *os.File
+}
+
+func (p *forwardedProbe) refresh() { p.apply() }
+func (p *forwardedProbe) apply()   { p.owner.file = p.fallback }
+
+type forwardedWrapper struct {
+	*forwardedHolder
+	probe *forwardedProbe
+}
+
+func forwardedSwap(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		h := &forwardedHolder{file: f}
+		probe := &forwardedProbe{owner: h, fallback: borrowed}
+		w := forwardedWrapper{forwardedHolder: h, probe: probe}
+		w.probe.refresh()
+		return w
+	}).filter(w => w.file != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("forwarded-swap: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type slotMeta struct{ active int }
+
+type metaSlots struct {
+	files    [2]*os.File
+	meta     slotMeta
+	selected *int
+}
+
+func useSlotFallback(meta *slotMeta) { meta.active = 1 }
+
+func newMetaSlots(f, borrowed *os.File) *metaSlots {
+	h := &metaSlots{files: [2]*os.File{f, borrowed}, selected: new(int)}
+	h.selected = &h.meta.active
+	return h
+}
+
+func (h *metaSlots) Close() error { return h.files[*h.selected].Close() }
+
+func interiorHelper(ctx context.Context) {
+	borrowed := openFile()
+	defer closeFile(borrowed)
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		h := newMetaSlots(f, borrowed)
+		useSlotFallback(&h.meta)
+		return h
+	}).filter(h => h.files[*h.selected] != borrowed)
+	if err != nil {
+		panic(err)
+	}
+	closeFile(stageFile(&opened))
+	fmt.Printf("interior-helper: delivered=%d borrowed-open=%t\n", len(got), !closed(borrowed))
+}
+
+type genericTracked[T any] struct {
+	file *os.File
+	id   int
+}
+
+func (w genericTracked[T]) Close() error { return w.file.Close() }
+
+func genericMetadata(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := &genericTracked[int]{file: f}
+		w.id = 7
+		return w
+	}).filter(w => w.id != 7)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("generic-metadata: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func importedGetter(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := activeCloser{&active.Handle{File: f, Label: "registered"}}
+		if w.h.Tag() != "registered" {
+			panic("unexpected tag")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-getter: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func importedPreserved(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		w := importedCloser{&handles.Handle{File: f, Label: "registered"}}
+		if w.h.Inspect() != len("registered") {
+			panic("unexpected inspection")
+		}
+		return w
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-preserved: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+func importedScalarSetter(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: &handles.Counter{}}).filter(h => {
+		h.SetLabel(1)
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("imported-scalar-setter: delivered=%d\n", len(got))
+}
+
+func deferredSwap(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: &handles.Counter{}}).filter(h => {
+		defer h.Swap()
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("deferred-swap: delivered=%d\n", len(got))
+}
+
+func recursiveScalarSetter(ctx context.Context) {
+	got, err := []int{0}.group(ctx, limit = 1).map(id => &recursiveHolder{P: &handles.Counter{}}).filter(h => {
+		h.SetDepth(2)
+		h.P.Bump()
+		return false
+	})
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("recursive-scalar-setter: delivered=%d\n", len(got))
+}
+
+func statFile(ctx context.Context) {
+	var opened atomic.Pointer[os.File]
+	got, err := []int{0}.group(ctx, limit = 1).map(id => {
+		f := openFile()
+		recordFile(&opened, f)
+		if _, err := f.Stat(); err != nil {
+			panic(err)
+		}
+		return f
+	}).filter(w => false)
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("stat-file: delivered=%d closed=%t\n", len(got), closed(stageFile(&opened)))
+}
+
+-- negative/go.mod --
+module example.com/promoted/negative
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative/main.lgo --
+package main
+
+import (
+	"context"
+	"os"
+
+	"example.com/promoted/handles"
+)
+
+type importedCloser struct{ h *handles.Handle }
+
+func (c importedCloser) Close() error { return c.h.File.Close() }
+
+func main() {
+	ctx := context.Background()
+	outside := importedCloser{&handles.Handle{File: os.Stdin, Next: os.Stdin}}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => outside).filter(w => {
+		w.h.Name()
+		return false
+	})
+}
+
+-- negative-setter/go.mod --
+module example.com/promoted/negative-setter
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		h.Swap()
+		h.P.Bump()
+		return false
+	})
+}
+
+-- negative-setter-value/go.mod --
+module example.com/promoted/negative-setter-value
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter-value/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		swap := h.Swap
+		swap()
+		h.P.Bump()
+		return false
+	})
+}
+
+-- negative-setter-expression/go.mod --
+module example.com/promoted/negative-setter-expression
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-setter-expression/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Q: borrowed}).filter(h => {
+		(*handles.Holder).Swap(h)
+		h.P.Bump()
+		return false
+	})
+}
+
+-- negative-nested-setter/go.mod --
+module example.com/promoted/negative-nested-setter
+
+go 1.27
+
+require example.com/promoted/handles v0.0.0
+
+replace example.com/promoted/handles => ../handles
+-- negative-nested-setter/main.lgo --
+package main
+
+import (
+	"context"
+
+	"example.com/promoted/handles"
+)
+
+func main() {
+	ctx := context.Background()
+	borrowed := &handles.Counter{}
+	_, _ = []int{0}.group(ctx, limit = 1).map(id => &handles.Holder{P: &handles.Counter{}, Inner: handles.Nested{P: &handles.Counter{}}}).filter(h => {
+		h.AdoptNested(borrowed)
+		h.Inner.P.Bump()
+		return false
+	})
+}
+
 -- active/active.lgo --
 package active
 
@@ -826,6 +1357,19 @@ type Handle struct {
 	Label string
 }
 
+type Counter struct{ N int }
+
+func (c *Counter) Bump() { c.N = 1 }
+
+type Holder struct {
+	P, Q  *Counter
+	Label int
+}
+
+func (h *Holder) Swap() { h.P = h.Q }
+
+func (h *Holder) SetLabel(n int) { h.Label = n }
+
 var current = &Handle{File: os.Stdin, Next: os.Stdin}
 
 func Register(h *Handle) { current = h }
@@ -834,6 +1378,8 @@ func (h *Handle) Refresh() string {
 	current.File = current.Next
 	return h.Label
 }
+
+func (h *Handle) Tag() string { return h.Label }
 -- handles/go.mod --
 module example.com/promoted/handles
 
@@ -848,7 +1394,27 @@ type Handle struct {
 	Label string
 }
 
+type Counter struct{ N int }
+
+func (c *Counter) Bump() { c.N = 1 }
+
+type Nested struct{ P *Counter }
+
+type Holder struct {
+	P, Q  *Counter
+	Label int
+	Inner Nested
+}
+
+func (h *Holder) Swap() { h.P = h.Q }
+
+func (h *Holder) SetLabel(n int) { h.Label = n }
+
+func (h *Holder) AdoptNested(c *Counter) { h.Inner.P = c }
+
 func (h *Handle) Name() string {
 	h.File = h.Next
 	return h.Label
 }
+
+func (h *Handle) Inspect() int { return len(h.Label) }

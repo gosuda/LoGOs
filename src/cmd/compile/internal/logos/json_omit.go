@@ -52,7 +52,7 @@ func jsonStructOf(t types2.Type) (*types2.Struct, bool) {
 	if o := jsonOptionOf(t); o != nil {
 		return jsonOptionStruct(o), true
 	}
-	st, ok := t.Underlying().(*types2.Struct)
+	st, ok := structUnderlying(t).(*types2.Struct)
 	return st, ok
 }
 

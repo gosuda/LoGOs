@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"fmt"
 	"slices"
+	"strconv"
+	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
@@ -52,6 +54,17 @@ func emitConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.
 		fn.ParamMutated = orHexMask(fn.ParamMutated, paramMask[d.obj])
 	}
 	emitReadonlyFacts(pkg, f, decls, recvMut, paramMask)
+	for _, d := range decls {
+		if name, ok := receiverPreservedName(pkg, info, d.decl); ok {
+			findOrCreateFnFact(f, name).ReceiverPreserved = true
+		}
+		if name, fields, ok := receiverFieldWriteName(pkg, info, d.decl); ok {
+			fn := findOrCreateFnFact(f, name)
+			fn.ReceiverFieldWrite = true
+			fn.ReceiverWriteFields = fields
+			fn.ReceiverWriteFieldsKnown = true
+		}
+	}
 }
 
 func analyzeConstMutations(pkg *types2.Package, info *types2.Info, files []*syntax.File) ([]constFuncDecl, map[*types2.Func]bool, map[*types2.Func][]byte) {
@@ -95,7 +108,19 @@ func emitGoAccessors(pkg *types2.Package, info *types2.Info, files []*syntax.Fil
 	for _, file := range files {
 		for _, decl := range file.DeclList {
 			d, ok := decl.(*syntax.FuncDecl)
-			if !ok || d.Recv == nil || d.Recv.Name == nil || d.Body == nil || len(d.Body.List) != 1 {
+			if !ok || d.Recv == nil || d.Recv.Name == nil || d.Body == nil {
+				continue
+			}
+			if name, ok := receiverPreservedName(pkg, info, d); ok {
+				findOrCreateFnFact(f, name).ReceiverPreserved = true
+			}
+			if name, fields, ok := receiverFieldWriteName(pkg, info, d); ok {
+				fn := findOrCreateFnFact(f, name)
+				fn.ReceiverFieldWrite = true
+				fn.ReceiverWriteFields = fields
+				fn.ReceiverWriteFieldsKnown = true
+			}
+			if len(d.Body.List) != 1 {
 				continue
 			}
 			if name := goAccessorName(pkg, info, d); name != "" {
@@ -130,6 +155,233 @@ func goAccessorName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) 
 		return ""
 	}
 	return constFuncName(pkg, obj, sig)
+}
+
+// receiverFieldWriteName reports an exported method whose every write is a
+// direct receiver-field assignment and whose expressions have no calls except
+// pure builtins. Such a method can copy references into or between receiver
+// fields, but it cannot write through a reference already stored in the
+// receiver or captured input.
+func receiverFieldWriteName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, string, bool) {
+	obj, ok := lookupConstFunc(info, d, pkg)
+	if !ok || !obj.Exported() {
+		return "", "", false
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.Recv() == nil {
+		return "", "", false
+	}
+	recv, ok := info.Defs[d.Recv.Name].(*types2.Var)
+	if !ok {
+		return "", "", false
+	}
+	var paths [][]int
+	for _, stmt := range d.Body.List {
+		switch s := stmt.(type) {
+		case *syntax.AssignStmt:
+			lhs, ok := syntax.Unparen(s.Lhs).(syntax.Expr)
+			path, direct := directReceiverFieldPath(info, lhs, recv)
+			if !ok || s.Rhs == nil || !direct || !effectFreeExpr(info, s.Rhs) {
+				return "", "", false
+			}
+			paths = append(paths, path)
+		case *syntax.ReturnStmt:
+			if s.Results != nil && !effectFreeExpr(info, s.Results) {
+				return "", "", false
+			}
+		default:
+			return "", "", false
+		}
+	}
+	return constFuncName(pkg, obj, sig), receiverWriteFields(paths), true
+}
+
+func directReceiverFieldPath(info *types2.Info, e syntax.Expr, recv *types2.Var) ([]int, bool) {
+	sel, ok := syntax.Unparen(e).(*syntax.SelectorExpr)
+	if !ok {
+		return nil, false
+	}
+	rooted := false
+	var prefix []int
+	switch base := syntax.Unparen(sel.X).(type) {
+	case *syntax.Name:
+		rooted = info.Uses[base] == recv
+	case *syntax.SelectorExpr:
+		var ok bool
+		prefix, ok = directReceiverFieldPath(info, base, recv)
+		if !ok {
+			return nil, false
+		}
+		if t := info.TypeOf(base); t == nil || isPointerType(t) {
+			return nil, false
+		}
+	default:
+		return nil, false
+	}
+	if !rooted {
+		if _, ok := syntax.Unparen(sel.X).(*syntax.Name); ok {
+			return nil, false
+		}
+	}
+	selection := info.Selections[sel]
+	if selection == nil || !inlineReceiverSelection(info, sel, rooted) {
+		return nil, false
+	}
+	path := slices.Clone(prefix)
+	return append(path, selection.Index()...), true
+}
+
+func receiverWriteFields(paths [][]int) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	normalized := make([][]int, 0, len(paths))
+	for _, path := range paths {
+		if path != nil {
+			normalized = append(normalized, slices.Clone(path))
+		}
+	}
+	slices.SortFunc(normalized, slices.Compare)
+	out := make([]string, 0, len(normalized))
+	for i, path := range normalized {
+		if i != 0 && slices.Equal(path, normalized[i-1]) {
+			continue
+		}
+		parts := make([]string, len(path))
+		for i, index := range path {
+			parts[i] = strconv.Itoa(index)
+		}
+		out = append(out, strings.Join(parts, "."))
+	}
+	return strings.Join(out, ";")
+}
+
+func inlineReceiverSelection(info *types2.Info, sel *syntax.SelectorExpr, rooted bool) bool {
+	selection := info.Selections[sel]
+	if selection == nil || selection.Kind() != types2.FieldVal {
+		return false
+	}
+	cur := selection.Recv()
+	if cur == nil {
+		return false
+	}
+	if isPointerType(cur) {
+		if !rooted {
+			return false
+		}
+		cur = types2.Unalias(cur).Underlying().(*types2.Pointer).Elem()
+	}
+	index := selection.Index()
+	if len(index) == 0 {
+		return false
+	}
+	for k, i := range index {
+		st, ok := types2.Unalias(cur).Underlying().(*types2.Struct)
+		if !ok || i < 0 || i >= st.NumFields() {
+			return false
+		}
+		ft := st.Field(i).Type()
+		if k == len(index)-1 {
+			return true
+		}
+		if isPointerType(ft) {
+			return false
+		}
+		cur = ft
+	}
+	return false
+}
+
+func isPointerType(t types2.Type) bool {
+	_, ok := types2.Unalias(t).Underlying().(*types2.Pointer)
+	return ok
+}
+
+func effectFreeExpr(info *types2.Info, e syntax.Expr) bool {
+	pure := true
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if !pure {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			pure = false
+		case *syntax.CallExpr:
+			if !pureBuiltinCall(info, n) {
+				pure = false
+			}
+		case *syntax.Operation:
+			if n.Op == syntax.Recv {
+				pure = false
+			}
+		}
+		return pure
+	})
+	return pure
+}
+
+// receiverPreservedName reports an exported method whose body is a single
+// return of reference-free results built without calls other than pure
+// builtins. The single-expression shape keeps this proof cheap and local;
+// larger bodies fall back to the conservative unknown-effect rule.
+func receiverPreservedName(pkg *types2.Package, info *types2.Info, d *syntax.FuncDecl) (string, bool) {
+	if len(d.Body.List) != 1 {
+		return "", false
+	}
+	ret, ok := d.Body.List[0].(*syntax.ReturnStmt)
+	if !ok || ret.Results == nil {
+		return "", false
+	}
+	obj, ok := lookupConstFunc(info, d, pkg)
+	if !ok || !obj.Exported() {
+		return "", false
+	}
+	sig := obj.Type().(*types2.Signature)
+	if sig.Recv() == nil {
+		return "", false
+	}
+	for i := range sig.Results().Len() {
+		if !types2.LogosReferenceFree(sig.Results().At(i).Type()) {
+			return "", false
+		}
+	}
+	pure := true
+	syntax.Inspect(ret.Results, func(n syntax.Node) bool {
+		if !pure {
+			return false
+		}
+		switch n := n.(type) {
+		case *syntax.FuncLit, *syntax.LambdaExpr:
+			pure = false
+		case *syntax.CallExpr:
+			if !pureBuiltinCall(info, n) {
+				pure = false
+			}
+		}
+		return pure
+	})
+	if !pure {
+		return "", false
+	}
+	return constFuncName(pkg, obj, sig), true
+}
+
+func pureBuiltinCall(info *types2.Info, call *syntax.CallExpr) bool {
+	var obj types2.Object
+	switch fun := syntax.Unparen(call.Fun).(type) {
+	case *syntax.Name:
+		obj = info.Uses[fun]
+	case *syntax.SelectorExpr:
+		obj = info.Uses[fun.Sel]
+	}
+	if _, ok := obj.(*types2.Builtin); !ok {
+		return false
+	}
+	switch obj.Name() {
+	case "len", "cap", "min", "max", "real", "imag", "complex", "Sizeof", "Alignof", "Offsetof":
+		return true
+	}
+	return false
 }
 
 func receiverField(info *types2.Info, e syntax.Expr, recv *types2.Var) bool {

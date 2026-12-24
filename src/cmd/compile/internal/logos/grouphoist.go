@@ -277,7 +277,7 @@ func (h *groupHoist) lvalueSlots(e syntax.Expr) []*syntax.Expr {
 		return []*syntax.Expr{&n.X, &n.Index}
 	case *syntax.SelectorExpr:
 		if t := info.TypeOf(n.X); t != nil {
-			if _, value := t.Underlying().(*types2.Struct); value {
+			if _, value := structUnderlying(t).(*types2.Struct); value {
 				return h.lvalueSlots(n.X)
 			}
 		}
@@ -654,7 +654,7 @@ func (w ctWalker) groupLvalueSlots(e syntax.Expr) []*syntax.Expr {
 				n.Sel.Value = tupleSelectionName(t, n.Sel.Value)
 				return w.groupLvalueSlots(n.X)
 			}
-			if _, value := types2.CoreType(t).(*types2.Struct); value {
+			if _, value := structUnderlying(types2.CoreType(t)).(*types2.Struct); value {
 				return w.groupLvalueSlots(n.X)
 			}
 		}
