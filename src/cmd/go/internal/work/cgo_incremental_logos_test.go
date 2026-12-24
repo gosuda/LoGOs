@@ -339,7 +339,7 @@ func TestCgoPreambleProbeTempSearchOrder(t *testing.T) {
 	}
 }
 
-func TestCgoInputHashCompilerHeaders(t *testing.T) {
+func TestCgoInputHashRejectsHasIncludeNext(t *testing.T) {
 	pkgDir := t.TempDir()
 	includeDir := t.TempDir()
 	userDir := t.TempDir()
@@ -359,9 +359,9 @@ func TestCgoInputHashCompilerHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer disk.Close()
-	c := &cgoCache{disk: disk, build: a, inputs: make(map[string][cache.HashSize]byte), compilerRoots: []string{includeDir}}
-	if e := c.entry(a, cache.NewHash(t.Name()+"/compiler"), map[string]bool{limits: true}); e == nil {
-		t.Error("entry rejected compiler header limits.h")
+	c := &cgoCache{disk: disk, build: a, inputs: make(map[string][cache.HashSize]byte)}
+	if e := c.entry(a, cache.NewHash(t.Name()+"/compiler"), map[string]bool{limits: true}); e != nil {
+		t.Errorf("entry accepted compiler header %s with __has_include_next", limits)
 	}
 	if e := c.entry(a, cache.NewHash(t.Name()+"/user"), map[string]bool{feature: true}); e != nil {
 		t.Errorf("entry accepted user header %s with __has_include_next", feature)

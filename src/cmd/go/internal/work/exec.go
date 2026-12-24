@@ -2989,39 +2989,49 @@ func compilerArgumentExes(compiler []string) ([]string, bool) {
 	if len(compiler) < 2 {
 		return nil, true
 	}
-	searchPath := ""
-	hasPath := false
-	reliable := true
+	if compilerCacheLauncher(compiler[0]) {
+		return nil, false
+	}
+	if !envCommand(compiler[0]) {
+		return nil, true
+	}
+	searchPath := os.Getenv("PATH")
 	for _, arg := range compiler[1:] {
 		if arg == "" || strings.HasPrefix(arg, "-") {
-			continue
+			return nil, false
 		}
-		if strings.HasPrefix(arg, "PATH=") {
-			hasPath = true
-			searchPath = arg[len("PATH="):]
-			if runtime.GOOS == "windows" {
-				reliable = false
+		if name, value, ok := strings.Cut(arg, "="); ok {
+			if name == "" {
+				return nil, false
 			}
-		}
-	}
-	var exes []string
-	for _, arg := range compiler[1:] {
-		if arg == "" || strings.HasPrefix(arg, "-") || strings.Contains(arg, "=") {
+			if name == "PATH" {
+				searchPath = value
+			}
 			continue
 		}
-		var path string
-		var err error
-		if hasPath && runtime.GOOS != "windows" {
-			path, err = lookPathWith(searchPath, arg)
-		} else {
-			path, err = exec.LookPath(arg)
+		path, err := lookPathWith(searchPath, arg)
+		if err != nil || compilerCacheLauncher(path) {
+			return nil, false
 		}
-		if err == nil {
-			exes = append(exes, path)
-		}
+		return []string{path}, true
 	}
-	str.Uniq(&exes)
-	return exes, reliable
+	return nil, false
+}
+
+func envCommand(path string) bool {
+	return executableBase(path) == "env"
+}
+
+func compilerCacheLauncher(path string) bool {
+	switch executableBase(path) {
+	case "ccache", "sccache", "distcc", "icecc":
+		return true
+	}
+	return false
+}
+
+func executableBase(path string) string {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe")
 }
 
 func lookPathWith(searchPath, file string) (string, error) {
@@ -3076,18 +3086,14 @@ func (b *Builder) gccCompilerIDArgs(compiler []string) (id cache.ActionID, ok bo
 	compilerKey := strings.Join(logosFlagKeyArgs(compiler, b.WorkDir), "\x00")
 	cacheKey := exe + "\x00" + compilerKey
 	cacheKey += wrappedInfo.String()
-	if reliable {
-		if id, ok := b.gccCompilerIDCache[cacheKey]; ok {
-			return id, ok
-		}
+	if id, ok := b.gccCompilerIDCache[cacheKey]; ok {
+		return id, ok
 	}
 	remember := func(id cache.ActionID) (cache.ActionID, bool) {
-		if reliable {
-			if b.gccCompilerIDCache == nil {
-				b.gccCompilerIDCache = make(map[string]cache.ActionID)
-			}
-			b.gccCompilerIDCache[cacheKey] = id
+		if b.gccCompilerIDCache == nil {
+			b.gccCompilerIDCache = make(map[string]cache.ActionID)
 		}
+		b.gccCompilerIDCache[cacheKey] = id
 		return id, true
 	}
 

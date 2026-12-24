@@ -35,12 +35,9 @@ type cgoCache struct {
 	base, tool, grouped cache.ActionID
 	verify              bool
 
-	mu                sync.Mutex
-	inputs            map[string][cache.HashSize]byte
-	incomplete        bool
-	compilerRootsOnce sync.Once
-	compilerRoots     []string
-	compilerRootsFunc func() []string
+	mu         sync.Mutex
+	inputs     map[string][cache.HashSize]byte
+	incomplete bool
 }
 
 type cgoEntry struct {
@@ -79,7 +76,7 @@ func (b *Builder) newCgoCache(a *Action, base cache.ActionID) (*cgoCache, cache.
 	}
 	grouped := base
 	base = cache.Subkey(base, "cgo tools "+string(tool[:]))
-	c := &cgoCache{disk: disk, build: a, base: base, tool: tool, grouped: grouped, inputs: make(map[string][cache.HashSize]byte), compilerRootsFunc: func() []string { return compilerIncludeRoots(b) }}
+	c := &cgoCache{disk: disk, build: a, base: base, tool: tool, grouped: grouped, inputs: make(map[string][cache.HashSize]byte)}
 	data, _, err := cache.GetBytes(disk, c.packageIndex())
 	c.verify = errors.Is(err, cache.ErrVerifyMode)
 	if err == nil && !cfg.BuildA && len(data) != 0 {
@@ -92,96 +89,6 @@ func (b *Builder) newCgoCache(a *Action, base cache.ActionID) (*cgoCache, cache.
 	id := cache.Subkey(base, "cgo inputs unknown")
 	c.aliasExplainID(id)
 	return c, id
-}
-
-func (c *cgoCache) compilerRootsList() []string {
-	if c.compilerRootsFunc != nil {
-		c.compilerRootsOnce.Do(func() {
-			c.compilerRoots = c.compilerRootsFunc()
-		})
-	}
-	return c.compilerRoots
-}
-
-var cgoCompilerRootsCache struct {
-	sync.Mutex
-	roots map[string][]string
-}
-
-func compilerIncludeRoots(b *Builder) []string {
-	cc := b.ccExe()
-	machine := b.gccArchArgs()
-	var key strings.Builder
-	fmt.Fprintf(&key, "%q %q %q\n", cc, machine, cfg.BuildToolexec)
-	for _, name := range []string{"PATH", "GCC_EXEC_PREFIX", "COMPILER_PATH", "SDKROOT"} {
-		fmt.Fprintf(&key, "%s=%q\n", name, os.Getenv(name))
-	}
-	cacheKey := key.String()
-
-	cgoCompilerRootsCache.Lock()
-	defer cgoCompilerRootsCache.Unlock()
-	if cgoCompilerRootsCache.roots == nil {
-		cgoCompilerRootsCache.roots = make(map[string][]string)
-	}
-	if roots, ok := cgoCompilerRootsCache.roots[cacheKey]; ok {
-		return roots
-	}
-	roots := queryCompilerIncludeRoots(b, cc, machine)
-	cgoCompilerRootsCache.roots[cacheKey] = roots
-	return roots
-}
-
-func queryCompilerIncludeRoots(b *Builder, cc, machine []string) []string {
-	args := str.StringList(cfg.BuildToolexec, cc, machine, "-M", "-MT", "cgo", "-x", "c", "-")
-	if len(args) == 0 {
-		return nil
-	}
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Env = append(cgoCleanIncludeEnv(), "LC_ALL=C")
-	cmd.Stdin = strings.NewReader("#include <stddef.h>\n#include <stdint.h>\n")
-	out, err := cmd.Output()
-	if err != nil {
-		return nil
-	}
-	deps, ok := cgoDependencyNames(string(out))
-	if !ok {
-		return nil
-	}
-	var roots []string
-	found := make(map[string]bool)
-	for _, dep := range deps {
-		base := filepath.Base(dep)
-		if base != "stddef.h" && base != "stdint.h" {
-			continue
-		}
-		if found[base] {
-			continue
-		}
-		found[base] = true
-		dir, err := filepath.Abs(filepath.Dir(dep))
-		if err != nil {
-			continue
-		}
-		roots = append(roots, filepath.Clean(dir))
-		if found["stddef.h"] && found["stdint.h"] {
-			break
-		}
-	}
-	str.Uniq(&roots)
-	return roots
-}
-
-func cgoCleanIncludeEnv() []string {
-	var env []string
-	for _, kv := range os.Environ() {
-		name, _, _ := strings.Cut(kv, "=")
-		switch name {
-		case "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "OBJC_INCLUDE_PATH":
-			continue
-		}
-		env = append(env, kv)
-	}
-	return env
 }
 
 func (c *cgoCache) aliasExplainID(id cache.ActionID) {
@@ -260,7 +167,7 @@ func (c *cgoCache) packageID(paths []string, observed map[string][cache.HashSize
 			if err != nil || !info.Mode().IsRegular() {
 				return cache.ActionID{}, false
 			}
-			sum, ok = c.inputHash(path)
+			sum, ok = cgoInputHash(path)
 			if !ok {
 				return cache.ActionID{}, false
 			}
@@ -323,7 +230,7 @@ func (c *cgoCache) entry(a *Action, h *cache.Hash, paths map[string]bool) *cgoEn
 		if err != nil || !info.Mode().IsRegular() {
 			return c.untracked()
 		}
-		sum, ok := c.inputHash(path)
+		sum, ok := cgoInputHash(path)
 		if !ok {
 			return c.untracked()
 		}
@@ -343,34 +250,6 @@ func (c *cgoCache) entry(a *Action, h *cache.Hash, paths map[string]bool) *cgoEn
 		}
 	}
 	return e
-}
-
-func (c *cgoCache) inputHash(path string) ([cache.HashSize]byte, bool) {
-	src, err := os.ReadFile(path)
-	if err != nil {
-		return [cache.HashSize]byte{}, false
-	}
-	if cgoUntrackedInputTokensMatch(src) || cgoHasIdentifierTokenBytes(src, []byte("__has_include")) {
-		return [cache.HashSize]byte{}, false
-	}
-	if cgoHasIdentifierTokenBytes(src, []byte("__has_include_next")) && !pathInRoots(path, c.compilerRootsList()) {
-		return [cache.HashSize]byte{}, false
-	}
-	return sha256.Sum256(src), true
-}
-
-func pathInRoots(path string, roots []string) bool {
-	for _, root := range roots {
-		if root == "" {
-			continue
-		}
-		rel, err := filepath.Rel(root, path)
-		if err != nil || rel == "" || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "..\\") {
-			continue
-		}
-		return true
-	}
-	return false
 }
 
 func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
@@ -720,7 +599,7 @@ func (e *cgoEntry) unchanged() bool {
 		var sum [cache.HashSize]byte
 		if e.cache.build != nil {
 			var ok bool
-			sum, ok = e.cache.inputHash(file)
+			sum, ok = cgoInputHash(file)
 			if !ok {
 				return false
 			}

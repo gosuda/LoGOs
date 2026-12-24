@@ -67,6 +67,26 @@ func runGccIDDriver() error {
 	return nil
 }
 
+func copyTestExecutable(t *testing.T, dst string) {
+	t.Helper()
+	src, err := os.Open(testenv.Executable(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = io.Copy(out, src)
+	if closeErr := out.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestGccCompilerIDDiskReuse(t *testing.T) {
 	if dir := os.Getenv("GO_TEST_GCCID_CHILD"); dir == "" || dir != os.Getenv("GOCACHE") {
 		privateCache := t.TempDir()
@@ -93,26 +113,7 @@ func testGccCompilerIDWrapped(t *testing.T) {
 	t.Chdir(root)
 	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
 	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
-	srcPath := testenv.Executable(t)
-	copyExe := func(dst string) {
-		t.Helper()
-		src, err := os.Open(srcPath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer src.Close()
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0700)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, err = io.Copy(out, src)
-		if closeErr := out.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
+	copyExe := func(dst string) { copyTestExecutable(t, dst) }
 	cases := []struct {
 		dir     string
 		version string
@@ -245,24 +246,58 @@ func TestGccCompilerIDWrappedPathAssignment(t *testing.T) {
 	checkProbes("changed toolDir fakecc", 2)
 }
 
-func TestCompilerIncludeRoots(t *testing.T) {
-	cc, err := exec.LookPath("cc")
-	if err != nil {
-		t.Skipf("cc not found: %v", err)
-	}
-	t.Setenv("CC", cc)
-	b := NewBuilder(t.TempDir(), nil)
-	t.Cleanup(func() { b.Close() })
-	roots := compilerIncludeRoots(b)
-	if len(roots) == 0 {
-		t.Fatal("compilerIncludeRoots returned no roots")
-	}
-	for _, root := range roots {
-		if _, err := os.Stat(filepath.Join(root, "stddef.h")); err == nil {
-			return
+func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
+	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
+	for _, tc := range []struct {
+		dir     string
+		version string
+	}{
+		{"one", "gcc version 1.2.3"},
+		{"two", "gcc version 4.5.6"},
+	} {
+		dir := filepath.Join(root, tc.dir)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		copyTestExecutable(t, filepath.Join(dir, "gcc"))
+		if err := os.WriteFile(filepath.Join(dir, "version"), []byte(tc.version), 0644); err != nil {
+			t.Fatal(err)
 		}
 	}
-	t.Fatalf("no compiler include root contains stddef.h: %q", roots)
+	ccache := filepath.Join(root, "ccache")
+	script := "#!/bin/sh\ncompiler=$CCACHE_PATH/$1\nshift\nexec \"$compiler\" \"$@\"\n"
+	if err := os.WriteFile(ccache, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lookup := func(step, compilerDir string, wantTotal int64) cache.ActionID {
+		t.Helper()
+		t.Setenv("CCACHE_PATH", compilerDir)
+		b := NewBuilder(root, nil)
+		t.Cleanup(func() { b.Close() })
+		id, ok := b.gccCompilerIDArgs([]string{ccache, "gcc"})
+		if !ok {
+			t.Fatalf("%s: gccCompilerIDArgs returned ok=false", step)
+		}
+		info, err := os.Stat("probes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Size(); got != wantTotal {
+			t.Fatalf("%s: %d total probes, want %d", step, got, wantTotal)
+		}
+		return id
+	}
+	one := filepath.Join(root, "one")
+	two := filepath.Join(root, "two")
+	first := lookup("first ccache compiler", one, 1)
+	lookup("same ccache compiler in a new process", one, 2)
+	second := lookup("changed CCACHE_PATH", two, 3)
+	if second == first {
+		t.Fatalf("changed CCACHE_PATH returned first compiler ID %x", second)
+	}
 }
 
 type gccIDFixture struct {
