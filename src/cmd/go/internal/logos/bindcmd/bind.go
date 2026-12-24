@@ -30,7 +30,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-mobile-profile none|app|extension] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package",
+	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-mobile-profile none|app|extension] [-symbols dir] [-ios-privacy=true|false] [-ios-privacy-reasons spec] [-emit-go dir] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] [-o output] package",
 	Short:     "generate native foreign-language bindings for a package",
 	Long: `
 Bind generates idiomatic Swift (iOS), Kotlin (Android), C11, C++20, Rust,
@@ -114,6 +114,27 @@ forwarding on mobile targets (default app):
   none       Disable automatic GOMAXPROCS/GOMEMLIMIT tuning, log/slog
              forwarding, and automatic memory-pressure observers
 
+Mobile packaging, privacy, security, and ejection flags:
+  -symbols dir
+      Write unstripped native debug symbols to dir (native-debug-symbols.zip on
+      Android; <slice>/lib<name>.a on iOS) and strip packaged Android .so files.
+      Android -format=aar always writes <stem>-native-debug-symbols.zip beside
+      -o when -symbols is omitted.
+  -ios-privacy=true|false
+      Control PrivacyInfo.xcprivacy generation on iOS targets (default true).
+  -ios-privacy-reasons spec
+      Override or suppress iOS Required Reason API declarations using
+      Category=CODE1;CODE2,OtherCategory=none (for example,
+      FileTimestamp=C617.1;DDA9.1,DiskSpace=none).
+  -emit-go dir
+      Eject a pure-Go copy of the main module and generated mobile FFI bridge +
+      Kotlin/Swift bindings into dir (and dir/_logos_bind) compilable with
+      upstream Go 1.27+. -o may be omitted when -emit-go is set.
+
+Functions, methods, types, and struct fields annotated with //logos:sensitive
+automatically zero transient FFI wire buffers across Go, C, JNI, Kotlin, and
+Swift (using CoW-free NSMutableData buffers on iOS) immediately after each call.
+
 The -abi flag is a comma-separated list of target slices:
   android: arm64-v8a, x86_64, armeabi-v7a, x86 (default arm64-v8a,x86_64)
   ios:     ios-arm64, ios-arm64-simulator, ios-x86_64-simulator (default all three)
@@ -132,16 +153,20 @@ that facade until combined multi-package builds are supported.
 }
 
 var (
-	bindO              = CmdBind.Flag.String("o", "", "")
-	bindTarget         = CmdBind.Flag.String("target", "", "")
-	bindFormat         = CmdBind.Flag.String("format", "", "")
-	bindPrefix         = CmdBind.Flag.String("prefix", "", "")
-	bindABI            = CmdBind.Flag.String("abi", "", "")
-	bindJavaPkg        = CmdBind.Flag.String("javapkg", "", "")
-	bindSwiftMod       = CmdBind.Flag.String("swiftmod", "", "")
-	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
-	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
-	bindMobileProfile  = CmdBind.Flag.String("mobile-profile", "", "")
+	bindO                 = CmdBind.Flag.String("o", "", "")
+	bindTarget            = CmdBind.Flag.String("target", "", "")
+	bindFormat            = CmdBind.Flag.String("format", "", "")
+	bindPrefix            = CmdBind.Flag.String("prefix", "", "")
+	bindABI               = CmdBind.Flag.String("abi", "", "")
+	bindJavaPkg           = CmdBind.Flag.String("javapkg", "", "")
+	bindSwiftMod          = CmdBind.Flag.String("swiftmod", "", "")
+	bindClasspath         = CmdBind.Flag.String("classpath", "", "")
+	bindPythonPlatform    = CmdBind.Flag.String("python-platform", "", "")
+	bindMobileProfile     = CmdBind.Flag.String("mobile-profile", "", "")
+	bindSymbols           = CmdBind.Flag.String("symbols", "", "")
+	bindIOSPrivacy        = CmdBind.Flag.Bool("ios-privacy", true, "")
+	bindIOSPrivacyReasons = CmdBind.Flag.String("ios-privacy-reasons", "", "")
+	bindEmitGo            = CmdBind.Flag.String("emit-go", "", "")
 )
 
 func Register(root *base.Command) {
@@ -183,25 +208,33 @@ var iosSlices = map[string]sliceSpec{
 }
 
 type options struct {
-	output        string
-	target        string
-	format        string
-	abi           string
-	javaPkg       string
-	swiftMod      string
-	classpath     string
-	mobileProfile string
+	output            string
+	target            string
+	format            string
+	abi               string
+	javaPkg           string
+	swiftMod          string
+	classpath         string
+	mobileProfile     string
+	symbolsDir        string
+	noIOSPrivacy      bool
+	iosPrivacyReasons string
+	emitGo            string
 }
 
 type config struct {
-	output    string
-	target    targetKind
-	format    string
-	slices    []sliceSpec
-	javaPkg   string
-	swiftMod  string
-	classpath string
-	profile   mobileProfile
+	output            string
+	target            targetKind
+	format            string
+	slices            []sliceSpec
+	javaPkg           string
+	swiftMod          string
+	classpath         string
+	profile           mobileProfile
+	symbolsDir        string
+	noIOSPrivacy      bool
+	iosPrivacyReasons string
+	emitGo            string
 }
 
 type preparedPlan struct {
@@ -222,12 +255,15 @@ type preparedPlan struct {
 }
 
 func runBind(ctx context.Context, cmd *base.Command, args []string) {
-	if len(args) != 1 || *bindO == "" {
+	if len(args) != 1 || (*bindO == "" && *bindEmitGo == "") {
 		base.Fatalf("usage: %s", cmd.UsageLine)
 	}
 	if isNativeTarget(canonicalTarget(*bindTarget)) {
-		if *bindMobileProfile != "" {
-			base.Fatalf("logos bind: -mobile-profile is only supported for -target android or ios")
+		if *bindO == "" {
+			base.Fatalf("usage: %s", cmd.UsageLine)
+		}
+		if *bindMobileProfile != "" || *bindSymbols != "" || !*bindIOSPrivacy || *bindIOSPrivacyReasons != "" || *bindEmitGo != "" {
+			base.Fatalf("logos bind: mobile runtime, privacy, symbol, and -emit-go flags are only supported for -target android or ios")
 		}
 		defer cleanupNormalizedOverlays()
 		if err := initBindOverlay(); err != nil {
@@ -248,14 +284,18 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 		return
 	}
 	opts := options{
-		output:        *bindO,
-		target:        *bindTarget,
-		format:        *bindFormat,
-		abi:           *bindABI,
-		javaPkg:       *bindJavaPkg,
-		swiftMod:      *bindSwiftMod,
-		classpath:     *bindClasspath,
-		mobileProfile: *bindMobileProfile,
+		output:            *bindO,
+		target:            *bindTarget,
+		format:            *bindFormat,
+		abi:               *bindABI,
+		javaPkg:           *bindJavaPkg,
+		swiftMod:          *bindSwiftMod,
+		classpath:         *bindClasspath,
+		mobileProfile:     *bindMobileProfile,
+		symbolsDir:        *bindSymbols,
+		noIOSPrivacy:      !*bindIOSPrivacy,
+		iosPrivacyReasons: *bindIOSPrivacyReasons,
+		emitGo:            *bindEmitGo,
 	}
 	if err := executeBind(ctx, opts, args[0]); err != nil {
 		base.Fatalf("logos bind: %v", err)
@@ -263,12 +303,32 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 }
 
 func resolveConfig(opts options) (*config, error) {
-	if opts.output == "" {
+	if opts.output == "" && opts.emitGo == "" {
 		return nil, errors.New("missing -o output path")
 	}
-	absOut, err := filepath.Abs(opts.output)
-	if err != nil {
-		return nil, err
+	var absOut string
+	if opts.output != "" {
+		var err error
+		absOut, err = filepath.Abs(opts.output)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var absEmitGo string
+	if opts.emitGo != "" {
+		var err error
+		absEmitGo, err = filepath.Abs(opts.emitGo)
+		if err != nil {
+			return nil, err
+		}
+	}
+	var absSymbols string
+	if opts.symbolsDir != "" {
+		var err error
+		absSymbols, err = filepath.Abs(opts.symbolsDir)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	var target targetKind
@@ -323,15 +383,22 @@ func resolveConfig(opts options) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
+	if _, err := parseIOSPrivacyOverrides(opts.iosPrivacyReasons); err != nil {
+		return nil, err
+	}
 	return &config{
-		output:    absOut,
-		target:    target,
-		format:    format,
-		slices:    slicesList,
-		javaPkg:   opts.javaPkg,
-		swiftMod:  opts.swiftMod,
-		classpath: opts.classpath,
-		profile:   profile,
+		output:            absOut,
+		target:            target,
+		format:            format,
+		slices:            slicesList,
+		javaPkg:           opts.javaPkg,
+		swiftMod:          opts.swiftMod,
+		classpath:         opts.classpath,
+		profile:           profile,
+		symbolsDir:        absSymbols,
+		noIOSPrivacy:      opts.noIOSPrivacy,
+		iosPrivacyReasons: opts.iosPrivacyReasons,
+		emitGo:            absEmitGo,
 	}, nil
 }
 
@@ -373,25 +440,49 @@ func executeBind(ctx context.Context, opts options, pattern string) error {
 	if err != nil {
 		return err
 	}
+	if c.emitGo != "" {
+		if err := plan.emitPureGoWorkspace(ctx, c.emitGo); err != nil {
+			return err
+		}
+	}
+	if c.output == "" {
+		return nil
+	}
+
 	work, err := os.MkdirTemp("", "logos-bind-")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = os.RemoveAll(work) }()
 
-	built, err := plan.build(ctx, work)
+	packaged, unstripped, err := plan.buildWithSymbols(ctx, work)
 	if err != nil {
 		return err
 	}
 	switch c.format {
 	case "jni-source":
-		return plan.writeJNISources(c.output, built)
+		if err := plan.writeJNISources(c.output, packaged); err != nil {
+			return err
+		}
+		if c.symbolsDir != "" {
+			return plan.writeAndroidDebugSymbols(plan.androidSymbolsZipPath(), unstripped)
+		}
+		return nil
 	case "aar":
-		return plan.writeAAR(ctx, c.output, work, built)
+		if err := plan.writeAAR(ctx, c.output, work, packaged); err != nil {
+			return err
+		}
+		return plan.writeAndroidDebugSymbols(plan.androidSymbolsZipPath(), unstripped)
 	case "xcframework":
-		return plan.writeStandaloneXCFramework(c.output, work, built)
+		if err := plan.writeStandaloneXCFramework(c.output, work, packaged); err != nil {
+			return err
+		}
+		return plan.writeIOSSymbols(unstripped)
 	case "swift-package":
-		return plan.writeSwiftPackage(c.output, work, built)
+		if err := plan.writeSwiftPackage(c.output, work, packaged); err != nil {
+			return err
+		}
+		return plan.writeIOSSymbols(unstripped)
 	default:
 		return fmt.Errorf("unhandled format %q", c.format)
 	}
@@ -425,10 +516,15 @@ func preparePlan(ctx context.Context, c *config, pattern string) (*preparedPlan,
 			}
 		}
 	}
-	first.privacyReasons = nil
+	var merged []privacyCategory
 	for _, key := range slices.Sorted(maps.Keys(privacyMap)) {
-		first.privacyReasons = append(first.privacyReasons, privacyMap[key])
+		merged = append(merged, privacyMap[key])
 	}
+	resolved, err := resolveIOSPrivacyCategories(!c.noIOSPrivacy, c.iosPrivacyReasons, merged)
+	if err != nil {
+		return nil, err
+	}
+	first.privacyReasons = resolved
 	return first, nil
 }
 
@@ -442,14 +538,23 @@ func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
 	symPrefix := "LogosBind_" + strings.ToLower(cleanName) + "_" + hex.EncodeToString(sum[:4])
 	library := "logos" + strings.ToLower(cleanName)
 
-	privacy := slices.Clone(loaded.privacy)
-	if (schema.HasAsync || schema.HasStream) && !slices.ContainsFunc(privacy, func(cat privacyCategory) bool {
-		return cat.apiType == "NSPrivacyAccessedAPICategoryFileTimestamp"
+	inferred := slices.Clone(loaded.privacy)
+	if (schema.HasAsync || schema.HasStream) && !slices.ContainsFunc(inferred, func(cat privacyCategory) bool {
+		return cat.apiType == privacyCatFileTimestamp
 	}) {
-		privacy = append(privacy, privacyCategory{
-			apiType: "NSPrivacyAccessedAPICategoryFileTimestamp",
+		inferred = append(inferred, privacyCategory{
+			apiType: privacyCatFileTimestamp,
 			reason:  "C617.1",
 		})
+	}
+	privacy, err := resolveIOSPrivacyCategories(c == nil || !c.noIOSPrivacy, func() string {
+		if c == nil {
+			return ""
+		}
+		return c.iosPrivacyReasons
+	}(), inferred)
+	if err != nil {
+		return nil, err
 	}
 	plan := &preparedPlan{
 		cfg:            c,
@@ -459,9 +564,9 @@ func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
 		roots:          slices.Clone(loaded.roots),
 		privacyReasons: privacy,
 	}
-	profile := c.profile
-	if profile == "" {
-		profile = mobileProfileApp
+	profile := mobileProfileApp
+	if c != nil && c.profile != "" {
+		profile = c.profile
 	}
 	bridge, err := generateGoBridge(schema, symPrefix, profile)
 	if err != nil {
@@ -495,12 +600,12 @@ func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
 	return plan, nil
 }
 
-func (p *preparedPlan) build(ctx context.Context, work string) (map[string]string, error) {
+func (p *preparedPlan) buildWithSymbols(ctx context.Context, work string) (packaged, unstripped map[string]string, err error) {
 	bridgeDir := filepath.Join(work, "bridge")
 	workFile := filepath.Join(work, "go.work")
 	workData, err := workFileData(bridgeDir, p.roots)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	err = errors.Join(
 		writeFile(workFile, workData),
@@ -508,46 +613,58 @@ func (p *preparedPlan) build(ctx context.Context, work string) (map[string]strin
 		writeFile(filepath.Join(bridgeDir, "bridge.go"), p.bridge),
 	)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if p.cfg.target == targetAndroid {
 		if err := writeFile(filepath.Join(bridgeDir, "jni.c"), p.jniShim); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
-	built := make(map[string]string, len(p.cfg.slices))
+	packaged = make(map[string]string, len(p.cfg.slices))
+	unstripped = make(map[string]string, len(p.cfg.slices))
+	stripAndroid := p.cfg.target == targetAndroid && (p.cfg.format == "aar" || p.cfg.symbolsDir != "")
+
 	for _, sl := range p.cfg.slices {
-		var out string
+		var rawOut string
 		var buildArgs []string
 		switch p.cfg.target {
 		case targetAndroid:
-			out = filepath.Join(work, "out", sl.name, "lib"+p.library+".so")
+			rawOut = filepath.Join(work, "unstripped", sl.name, "lib"+p.library+".so")
 			ldflags := fmt.Sprintf("-ldflags=-extldflags=-Wl,-z,max-page-size=%d", androidPageSize)
-			buildArgs = []string{"build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", ldflags, "-o", out, "."}
+			buildArgs = []string{"build", "-buildmode=c-shared", "-trimpath", "-buildvcs=false", ldflags, "-o", rawOut, "."}
 		case targetIOS:
-			out = filepath.Join(work, "out", sl.name, "lib"+p.library+".a")
-			buildArgs = []string{"build", "-buildmode=c-archive", "-trimpath", "-buildvcs=false", "-o", out, "."}
+			rawOut = filepath.Join(work, "unstripped", sl.name, "lib"+p.library+".a")
+			buildArgs = []string{"build", "-buildmode=c-archive", "-trimpath", "-buildvcs=false", "-o", rawOut, "."}
 		}
 		cmd, err := toolchain(ctx, sl, buildArgs...)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		cmd.Dir = bridgeDir
 		cmd.Env = append(cmd.Env, "GOWORK="+workFile)
 		cmd.Stdout = os.Stderr
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return nil, fmt.Errorf("building %s: %w", sl.name, err)
+			return nil, nil, fmt.Errorf("building %s: %w", sl.name, err)
 		}
 		if p.cfg.target == targetAndroid {
-			if err := checkELFAlignment(out); err != nil {
-				return nil, err
+			if err := checkELFAlignment(rawOut); err != nil {
+				return nil, nil, err
 			}
 		}
-		built[sl.name] = out
+		unstripped[sl.name] = rawOut
+		if stripAndroid {
+			strippedOut := filepath.Join(work, "out", sl.name, "lib"+p.library+".so")
+			if err := stripAndroidSharedLibrary(ctx, cmd.Env, rawOut, strippedOut); err != nil {
+				return nil, nil, err
+			}
+			packaged[sl.name] = strippedOut
+		} else {
+			packaged[sl.name] = rawOut
+		}
 	}
-	return built, nil
+	return packaged, unstripped, nil
 }
 
 var toolchainExe = os.Executable
