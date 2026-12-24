@@ -41,6 +41,11 @@ func main() {
 		panic("pointer lookup lost M")
 	}
 	check(m.Func.Call([]reflect.Value{pv}))
+	m, ok = reflect.TypeFor[S]().MethodByName(name)
+	if !ok {
+		panic("TypeFor lookup lost M")
+	}
+	check(m.Func.Call([]reflect.Value{v}))
 	fmt.Println("ok")
 }
 

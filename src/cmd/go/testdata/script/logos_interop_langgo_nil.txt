@@ -9,7 +9,7 @@ cd w
 logos build ./...
 logos build -o $WORK/gl.a ./gl/lib
 go tool pack p $WORK/gl.a __.LOGOS
-stdout '^logos-facts 4$'
+stdout '^logos-facts 5$'
 stdout '^fn GoAssert AssertTP=1,AssertRTP=0$'
 stdout '^lang go$'
 

@@ -5,6 +5,7 @@
 package cache
 
 import (
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,6 +23,31 @@ func TestScanDiskCacheNonexistentStaysAbsent(t *testing.T) {
 	}
 	if _, err := os.Lstat(root); !os.IsNotExist(err) {
 		t.Fatalf("Lstat after scan = %v, want nonexistent root", err)
+	}
+}
+
+func checkStoredFiles(t *testing.T, name string, got UsageCounts, paths ...string) {
+	t.Helper()
+	var logical, allocated int64
+	var estimated bool
+	for _, path := range paths {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logical += info.Size()
+		sys := reflect.Indirect(reflect.ValueOf(info.Sys()))
+		if sys.Kind() == reflect.Struct {
+			if blocks := sys.FieldByName("Blocks"); blocks.IsValid() {
+				allocated += blocks.Convert(reflect.TypeFor[int64]()).Int() * 512
+				continue
+			}
+		}
+		allocated += info.Size()
+		estimated = true
+	}
+	if got.Files != int64(len(paths)) || got.LogicalBytes != logical || got.AllocatedBytes != allocated || got.AllocatedEstimated != estimated {
+		t.Errorf("%s = %+v, want %d files, %d logical and %d allocated bytes (estimated=%t)", name, got, len(paths), logical, allocated, estimated)
 	}
 }
 
@@ -111,7 +137,7 @@ func TestScanDiskCacheInventory(t *testing.T) {
 	now := time.Unix(1700000000, 0)
 	s, err := c.ScanUsage(ScanOptions{
 		Now:         func() time.Time { return now },
-		IsProtected: func(path string, _ fs.FileInfo) bool { return path == tool || path == seed },
+		IsProtected: func(path string, _ fs.FileInfo) bool { return path == tool || path == seed || path == trim },
 	})
 	after := tree()
 	for path, want := range before {
@@ -126,42 +152,19 @@ func TestScanDiskCacheInventory(t *testing.T) {
 	if err != nil || !s.Complete || !s.CanAuthorizeEviction() || len(s.ScanErrors) != 0 || s.Root != dir || !s.ScannedAt.Equal(now) {
 		t.Fatalf("expected complete scan of %s at %v, got %+v, %v", dir, now, s, err)
 	}
-	if s.IncompleteEntries != 1 || s.MissingTargets != 1 || s.UnreferencedPayloads != 1 || s.HardLinksDeduplicated != 0 {
-		t.Errorf("want one truncated action, one missing target, one orphan and no hard links: %+v", s)
+	if s.IncompleteEntries != 1 || s.MissingTargets != 1 || s.UnreferencedPayloads != 1 || s.MisplacedEntries != 0 || s.HardLinksDeduplicated != 0 {
+		t.Errorf("want one truncated action, one missing target, one orphan, zero misplaced and no hard links: %+v", s)
 	}
 
-	checkStoredFiles := func(name string, got UsageCounts, paths ...string) {
-		t.Helper()
-		var logical, allocated int64
-		var estimated bool
-		for _, path := range paths {
-			info, err := os.Lstat(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			logical += info.Size()
-			sys := reflect.Indirect(reflect.ValueOf(info.Sys()))
-			if sys.Kind() == reflect.Struct {
-				if blocks := sys.FieldByName("Blocks"); blocks.IsValid() {
-					allocated += blocks.Convert(reflect.TypeFor[int64]()).Int() * 512
-					continue
-				}
-			}
-			allocated += info.Size()
-			estimated = true
-		}
-		if got.Files != int64(len(paths)) || got.LogicalBytes != logical || got.AllocatedBytes != allocated || got.AllocatedEstimated != estimated {
-			t.Errorf("%s = %+v, want %d files, %d logical and %d allocated bytes (estimated=%t)", name, got, len(paths), logical, allocated, estimated)
-		}
-	}
-	checkStoredFiles("Actions", s.Actions, actions...)
-	checkStoredFiles("Payloads", s.Payloads, shared, empty, orphan)
-	checkStoredFiles("Executables", s.Executables, tool)
-	checkStoredFiles("Fuzz", s.Fuzz, seed)
-	checkStoredFiles("Unclassified", s.Unclassified, trim, notes)
-	checkStoredFiles("Managed", s.Managed, append(actions, shared, empty, orphan, tool)...)
-	checkStoredFiles("Protected", s.Protected, tool)
-	checkStoredFiles("Unmanaged", s.Unmanaged, seed, trim, notes)
+	checkStoredFiles(t, "Actions", s.Actions, actions...)
+	checkStoredFiles(t, "Payloads", s.Payloads, shared, empty, orphan)
+	checkStoredFiles(t, "Executables", s.Executables, tool)
+	checkStoredFiles(t, "Fuzz", s.Fuzz, seed)
+	checkStoredFiles(t, "Control", s.Control, trim)
+	checkStoredFiles(t, "Unclassified", s.Unclassified, notes)
+	checkStoredFiles(t, "Managed", s.Managed, append(actions, shared, empty, orphan, tool)...)
+	checkStoredFiles(t, "Protected", s.Protected, tool)
+	checkStoredFiles(t, "Unmanaged", s.Unmanaged, seed, notes)
 }
 
 func TestScanDiskCacheWrongShard(t *testing.T) {
@@ -185,8 +188,109 @@ func TestScanDiskCacheWrongShard(t *testing.T) {
 	}
 	s, err := ScanDiskCache(dir, ScanOptions{})
 	if err != nil || !s.Complete || s.Actions.Files != 1 || s.Payloads.Files != 1 || s.Managed.Files != 2 ||
-		s.Unclassified.Files != 2 || s.Unmanaged.Files != 2 || s.MissingTargets != 1 || s.UnreferencedPayloads != 1 || s.IncompleteEntries != 0 {
-		t.Fatalf("wrong-shard files must neither supply nor reference outputs: %+v, %v", s, err)
+		s.Unclassified.Files != 2 || s.Unmanaged.Files != 2 || s.Control.Files != 0 ||
+		s.MisplacedEntries != 2 || s.MissingTargets != 1 || s.UnreferencedPayloads != 1 || s.IncompleteEntries != 0 {
+		t.Fatalf("wrong-shard files must increment MisplacedEntries and neither supply nor reference outputs: %+v, %v", s, err)
+	}
+}
+
+func TestScanDiskCacheControlSelectiveSubentries(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyHex := fmt.Sprintf("%x", ActionID{0xab, 0x07})
+	upperKeyHex := strings.ToUpper(fmt.Sprintf("%x", ActionID{0xcd, 0x07}))
+	outHex := fmt.Sprintf("%x", OutputID{0xef, 0x08})
+	claimKey := dummyID(9)
+	claimShard := fmt.Sprintf("%02x", claimKey[0])
+	wrongShard := "ff"
+	if claimShard == wrongShard {
+		wrongShard = "fe"
+	}
+
+	controlFiles := []string{
+		filepath.Join(dir, "trim.txt"),
+		filepath.Join(dir, "testexpire.txt"),
+		filepath.Join(dir, "log.txt"),
+		filepath.Join(dir, sweepStateName),
+		filepath.Join(dir, sweepStateName+".lock"),
+		filepath.Join(dir, optionalBudgetLockName),
+		filepath.Join(dir, sweepActiveDirName, "12345.lease"),
+		filepath.Join(dir, optionalOutputLockDirName, "0a"),
+		filepath.Join(dir, optionalHistoryDirName, keyHex),
+		filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%s-%s-64-136-0-committed", keyHex, outHex)),
+		filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%s-x-1024-136-2-committed", keyHex)),
+		filepath.Join(dir, optionalPendingDirName, fmt.Sprintf("%s-x-512-136-1-4242.tmp", keyHex)),
+		filepath.Join(dir, "logos-lowered", ".lock"),
+		filepath.Join(dir, claimShard, fmt.Sprintf("build-%x-a", claimKey)),
+	}
+	unclassifiedFiles := []string{
+		filepath.Join(dir, "README"),
+		filepath.Join(dir, "logos-lowered", keyHex, "lowered.go"),
+		filepath.Join(dir, sweepActiveDirName, "stray"),
+		filepath.Join(dir, optionalOutputLockDirName, "0A"),
+		filepath.Join(dir, optionalHistoryDirName, upperKeyHex),
+		filepath.Join(dir, optionalPendingDirName, "malformed-marker"),
+		filepath.Join(dir, wrongShard, fmt.Sprintf("build-%x-a", claimKey)),
+	}
+	for i, path := range controlFiles {
+		if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("ctrl-%d", i)), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, path := range unclassifiedFiles {
+		if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(fmt.Sprintf("unclass-%d", i)), 0666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A directory bearing a reserved control file name must stay Unclassified.
+	if err := os.MkdirAll(filepath.Join(dir, "trim.txt.lock", "nested"), 0777); err != nil {
+		t.Fatal(err)
+	}
+	dirReservedChild := filepath.Join(dir, "trim.txt.lock", "nested", "file")
+	if err := os.WriteFile(dirReservedChild, []byte("nested"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	unclassifiedFiles = append(unclassifiedFiles, dirReservedChild)
+
+	s, err := c.ScanUsage(ScanOptions{})
+	if err != nil || !s.Complete || !s.CanAuthorizeEviction() {
+		t.Fatalf("ScanUsage = %+v, %v; want complete snapshot", s, err)
+	}
+	checkStoredFiles(t, "Control", s.Control, controlFiles...)
+	checkStoredFiles(t, "Unclassified", s.Unclassified, unclassifiedFiles...)
+	checkStoredFiles(t, "Unmanaged", s.Unmanaged, unclassifiedFiles...)
+	checkStoredFiles(t, "Managed", s.Managed)
+}
+
+func TestExecutableEntryCanonicalShardOnly(t *testing.T) {
+	c, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := dummyID(4)
+	validDir := c.fileName(out, "d")
+	validChild := filepath.Join(validDir, "tool")
+	if got, ok := c.executableEntry(validChild); !ok || got != validDir {
+		t.Fatalf("executableEntry(%q) = %q, %t; want %q, true", validChild, got, ok, validDir)
+	}
+	for _, bad := range []string{
+		filepath.Join(c.dir, "00", filepath.Base(validDir), "tool"),
+		filepath.Join(c.dir, "logos-lowered", "abc-d", "tool"),
+		filepath.Join(validDir, "nested", "tool"),
+		validDir,
+	} {
+		if got, ok := c.executableEntry(bad); ok {
+			t.Errorf("executableEntry(%q) = %q, true; want false", bad, got)
+		}
 	}
 }
 

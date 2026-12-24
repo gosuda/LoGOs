@@ -134,7 +134,13 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 	case kindSlice:
 		eid := bg.ensureCodec(t.Elem)
 		enc := fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nfor i := range len(v) {\n\tif st, msg := logosEnc%d(w, v[i]); st != 0 {\n\t\treturn st, msg\n\t}\n}\nreturn 0, \"\"", eid)
-		dec := fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > len(r.b) && %d > 0 {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nif n > 1048576 && len(r.b) == 0 {\n\treturn z, logosStatusWire, \"empty-element slice count exceeds limit\"\n}\nout := make(%s, 0, min(n, len(r.b), 4096))\nfor range n {\n\tx, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tout = append(out, x)\n}\nreturn out, 0, \"\"", goType, minWireSize(t.Elem), goType, eid)
+		countGuard := "if n > 1048576 {\n\treturn z, logosStatusWire, \"empty-element slice count exceeds limit\"\n}"
+		capExpr := "min(n, 4096)"
+		if minWireSize(t.Elem) > 0 {
+			countGuard = "if n > len(r.b) {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}"
+			capExpr = "min(n, len(r.b), 4096)"
+		}
+		dec := fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\n%s\nout := make(%s, 0, %s)\nfor range n {\n\tx, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tout = append(out, x)\n}\nreturn out, 0, \"\"", goType, countGuard, goType, capExpr, eid)
 		return enc, dec
 
 	case kindArray:
@@ -639,6 +645,10 @@ func logosRegisterHandle(typeID int, val any) uint64 {
 		}
 		sh.slots[idx] = logosHandleSlot{gen: gen, typeID: typeID, val: val}
 	} else {
+		if len(sh.slots) >= 0x0fffffff {
+			sh.mu.Unlock()
+			panic("logos bind: handle shard capacity exceeded")
+		}
 		idx = uint32(len(sh.slots))
 		sh.slots = append(sh.slots, logosHandleSlot{gen: 1, typeID: typeID, val: val})
 	}
@@ -1008,6 +1018,11 @@ func __CPREFIX___stream_next(streamID C.uint64_t, scratchPtr *C.uint8_t, scratch
 		return C.int32_t(item.status)
 	}
 	if !logosWriteBuffer(item.payload, scratchPtr, scratchCap, outPtr, outLen) {
+		if old, deleted := logosDeleteHandle(uint64(streamID), logosStreamTag); deleted {
+			if s, ok := old.(*logosNativeStream); ok && s != nil {
+				s.closeStream()
+			}
+		}
 		logosWriteBuffer([]byte("stream item exceeds boundary buffer limit"), scratchPtr, scratchCap, outPtr, outLen)
 		return C.int32_t(logosStatusWire)
 	}

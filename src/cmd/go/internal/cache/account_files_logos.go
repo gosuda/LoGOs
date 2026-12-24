@@ -40,8 +40,8 @@ type countedFile struct {
 }
 
 type fileInventory struct {
-	linked                          map[fileID]countedFile
-	fuzzEstimates, unknownEstimates int64
+	linked                                            map[fileID]countedFile
+	fuzzEstimates, unknownEstimates, controlEstimates int64
 }
 
 func (c *UsageCounts) add(m fileMeasurement) {
@@ -65,7 +65,7 @@ func (inv *fileInventory) count(s *DiskUsageSnapshot, bucket *UsageCounts, dir *
 			return errors.New("cache file changed between hard links")
 		}
 		s.HardLinksDeduplicated++
-		if !file.managed(s) || prev.managed(s) {
+		if file.rank(s) <= prev.rank(s) {
 			if file.protected && !prev.protected {
 				s.Protected.add(m)
 				prev.protected = true
@@ -73,7 +73,7 @@ func (inv *fileInventory) count(s *DiskUsageSnapshot, bucket *UsageCounts, dir *
 			}
 			return nil
 		}
-		inv.adjustUnmanaged(s, prev, -1)
+		inv.unchargeNonManaged(s, prev)
 	}
 	inv.charge(s, file)
 	if m.links > 1 {
@@ -89,7 +89,24 @@ func (f countedFile) managed(s *DiskUsageSnapshot) bool {
 	return f.bucket == &s.Actions || f.bucket == &s.Payloads || f.bucket == &s.Executables
 }
 
+// rank orders top-level accounting groups along Control < Unmanaged < Managed
+// so hard-linked aliases promote deterministically regardless of directory order.
+func (f countedFile) rank(s *DiskUsageSnapshot) int {
+	switch {
+	case f.managed(s):
+		return 2
+	case f.bucket == &s.Control:
+		return 0
+	default:
+		return 1
+	}
+}
+
 func (inv *fileInventory) charge(s *DiskUsageSnapshot, f countedFile) {
+	if f.bucket == &s.Control {
+		inv.adjustControl(s, f, 1)
+		return
+	}
 	if !f.managed(s) {
 		inv.adjustUnmanaged(s, f, 1)
 		return
@@ -99,6 +116,25 @@ func (inv *fileInventory) charge(s *DiskUsageSnapshot, f countedFile) {
 	if f.protected {
 		s.Protected.add(f.fileMeasurement)
 	}
+}
+
+func (inv *fileInventory) unchargeNonManaged(s *DiskUsageSnapshot, f countedFile) {
+	if f.bucket == &s.Control {
+		inv.adjustControl(s, f, -1)
+		return
+	}
+	inv.adjustUnmanaged(s, f, -1)
+}
+
+func (inv *fileInventory) adjustControl(s *DiskUsageSnapshot, f countedFile, delta int64) {
+	m := f.fileMeasurement
+	if m.estimated {
+		inv.controlEstimates += delta
+	}
+	s.Control.Files += delta
+	s.Control.LogicalBytes += delta * m.logical
+	s.Control.AllocatedBytes += delta * m.allocated
+	s.Control.AllocatedEstimated = inv.controlEstimates != 0
 }
 
 func (inv *fileInventory) adjustUnmanaged(s *DiskUsageSnapshot, f countedFile, delta int64) {

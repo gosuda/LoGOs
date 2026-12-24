@@ -6,6 +6,7 @@ package walk
 
 import (
 	"go/constant"
+	"strings"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/ir"
@@ -99,17 +100,41 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 		return "", false
 	}
 	call, ok := tuple.Rhs[0].(*ir.CallExpr)
-	if !ok || call.Op() != ir.OCALLINTER || len(call.Args) != 1 {
+	if !ok {
 		return "", false
 	}
-	dot, ok := call.Fun.(*ir.SelectorExpr)
-	if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
+	switch call.Op() {
+	case ir.OCALLINTER:
+		if len(call.Args) != 1 {
+			return "", false
+		}
+		dot, ok := call.Fun.(*ir.SelectorExpr)
+		if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
+			return "", false
+		}
+		if !standardReflectType(dot.X, dot, 0) {
+			return "", false
+		}
+		return staticMethodNamePreWalk(call.Args[0], p)
+	case ir.OCALLFUNC:
+		if len(call.Args) != 2 {
+			return "", false
+		}
+		callee := call.Fun
+		if dot, ok := callee.(*ir.SelectorExpr); ok && dot.Op() == ir.OMETHEXPR {
+			callee = dot.FuncName()
+		}
+		fn := ir.StaticCalleeName(callee)
+		if fn == nil || fn.Sym() == nil || fn.Sym().Pkg == nil || fn.Sym().Pkg.Path != "reflect" {
+			return "", false
+		}
+		if !strings.HasSuffix(fn.Sym().Name, ").MethodByName") {
+			return "", false
+		}
+		return staticMethodNamePreWalk(call.Args[1], p)
+	default:
 		return "", false
 	}
-	if !standardReflectType(dot.X, tuple, 0) {
-		return "", false
-	}
-	return staticMethodNamePreWalk(call.Args[0], p)
 }
 
 // standardReflectType reports whether x is known to hold reflect's own Type
@@ -118,16 +143,25 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 // parameters remain unproven unless their reaching value is one of reflect's
 // constructors or the concrete Value.Type method.
 func standardReflectType(x, at ir.Node, depth int) bool {
-	if x == nil || depth > 4 {
+	if x == nil || depth > 8 {
 		return false
 	}
 	for x.Op() == ir.OCONVNOP {
 		x = x.(*ir.ConvExpr).X
 	}
 	switch e := x.(type) {
+	case *ir.ConvExpr:
+		if e.Op() == ir.OCONVIFACE && isStandardReflectConcreteType(e.X.Type()) {
+			return true
+		}
+	case *ir.InlinedCallExpr:
+		if len(e.ReturnVars) == 1 {
+			return standardReflectType(e.SingleResult(), at, depth+1)
+		}
 	case *ir.CallExpr:
 		if fn := ir.StaticCalleeName(e.Fun); fn != nil {
-			switch types.ReflectSymName(fn.Sym()) {
+			symName, _, _ := strings.Cut(types.ReflectSymName(fn.Sym()), "[")
+			switch symName {
 			case "TypeOf", "TypeFor", "PtrTo", "PointerTo", "SliceOf", "ArrayOf", "MapOf", "ChanOf", "FuncOf", "StructOf":
 				return true
 			}
@@ -145,7 +179,7 @@ func standardReflectType(x, at ir.Node, depth int) bool {
 		}
 		switch dot.Sel.Name {
 		case "Elem", "Key", "In", "Out":
-			return isReflectType(dot.X.Type(), "Type") && standardReflectType(dot.X, at, depth+1)
+			return isReflectType(dot.X.Type(), "Type") && standardReflectType(dot.X, dot, depth+1)
 		}
 	case *ir.Name:
 		if standardReflectTypeResult(e) {
@@ -182,11 +216,23 @@ func standardReflectTypeResult(recv *ir.Name) bool {
 	if idx < 0 {
 		return false
 	}
-	switch base.Ctxt.InlTree.InlinedFunction(idx).Name {
-	case "reflect.Value.Type", "reflect.TypeOf":
+	inlName, _, _ := strings.Cut(base.Ctxt.InlTree.InlinedFunction(idx).Name, "[")
+	switch inlName {
+	case "reflect.Value.Type", "reflect.TypeOf", "reflect.TypeFor", "reflect.PtrTo", "reflect.PointerTo",
+		"reflect.SliceOf", "reflect.ArrayOf", "reflect.MapOf", "reflect.ChanOf", "reflect.FuncOf", "reflect.StructOf":
 		return true
 	}
 	return false
+}
+
+func isStandardReflectConcreteType(t *types.Type) bool {
+	if t == nil || t.IsInterface() {
+		return false
+	}
+	if t.IsPtr() {
+		t = t.Elem()
+	}
+	return t.Sym() != nil && t.Sym().Pkg != nil && t.Sym().Pkg.Path == "reflect"
 }
 
 // staticNameProver memoizes proofs that a name is statically defined by a

@@ -461,6 +461,17 @@ func unpublished(driver string) {
 	g.check(3)
 }
 
+func budgetDecline(driver string) {
+	g := newGroup(driver)
+	defer g.close()
+	g.env = append(g.env, "LOGOSCACHEBUDGET=1B")
+	g.barrier(2)
+	g.release()
+	g.check(2)
+	g.start("./consumer").finish("")
+	g.check(3)
+}
+
 func excluded(driver string) {
 	exe, err := os.Executable()
 	must(err)
@@ -511,6 +522,7 @@ func main() {
 		drift(driver)
 		invalidDebug(driver)
 		unpublished(driver)
+		budgetDecline(driver)
 		excluded(driver)
 	}
 }
