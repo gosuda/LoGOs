@@ -528,9 +528,9 @@ func (c *DiskCache) oldestActiveStart(now time.Time) (time.Time, error) {
 
 func parseCacheBudget(value string, capacity func() (uint64, bool)) (int64, error) {
 	switch value {
-	case "", "off":
+	case "off":
 		return 0, nil
-	case "auto":
+	case "", "auto":
 		total, ok := capacity()
 		if !ok {
 			return 0, nil

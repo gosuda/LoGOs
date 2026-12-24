@@ -423,6 +423,10 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 }
 
 func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind, out *OutputID) (settle func(bool, int64), admitted bool) {
+	return c.reserveOptionalWithTrust(key, size, kind, out, false)
+}
+
+func (c *DiskCache) reserveOptionalWithTrust(key ActionID, size int64, kind optionalCopyKind, out *OutputID, trustedFirstSight bool) (settle func(bool, int64), admitted bool) {
 	if !c.optionalBudgetEnabled() {
 		return releaseOptionalNoop, true
 	}
@@ -434,7 +438,7 @@ func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyK
 	if err != nil {
 		return releaseOptionalNoop, false
 	}
-	r, admitted := c.admitOptional(b, optionalMarker{key: key, tag: optionalOutputTag(out), payload: max(size, 0), index: entrySize, kind: kind})
+	r, admitted := c.admitOptional(b, optionalMarker{key: key, tag: optionalOutputTag(out), payload: max(size, 0), index: entrySize, kind: kind}, trustedFirstSight)
 	if !admitted {
 		unlockOutput()
 		return releaseOptionalNoop, false
@@ -454,7 +458,7 @@ type optionalReservation struct {
 	path   string
 }
 
-func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optionalReservation, bool) {
+func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker, trustedFirstSight bool) (optionalReservation, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	unlock, err := b.lock.Lock()
@@ -484,7 +488,7 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker) (optional
 		unshared = 0
 	}
 	large := unshared > b.smallOptionalPayload()
-	persistentSeen := large && b.optionalHistorySeen(m.key)
+	persistentSeen := trustedFirstSight || (large && b.optionalHistorySeen(m.key))
 	if !b.admitLocked(m.key, unshared, max(0, charged-same), used, persistentSeen) {
 		if large {
 			b.noteOptionalHistory(m.key)

@@ -661,7 +661,7 @@ func (b *Builder) useCache(a *Action, actionHash cache.ActionID, target string, 
 						p.StaleReason = p1.StaleReason
 						break
 					}
-					if strings.HasPrefix(p.StaleReason, "build ID mismatch") {
+					if strings.HasPrefix(p1.StaleReason, "build ID mismatch") {
 						p.StaleReason = "stale dependency: " + p1.ImportPath
 					}
 				}
@@ -859,7 +859,11 @@ func (b *Builder) updateBuildID(a *Action, target string) error {
 				file = cache.SilentArchive{ReadSeeker: r}
 			}
 			if dc, ok := c.(*cache.DiskCache); !b.NeedExport && ok {
-				outputID, _, err = dc.PutOptional(a.actionID, file)
+				if a.Package != nil && a.Package.Standard {
+					outputID, _, err = dc.PutOptionalStandard(a.actionID, file)
+				} else {
+					outputID, _, err = dc.PutOptional(a.actionID, file)
+				}
 			} else {
 				outputID, _, err = c.Put(a.actionID, file)
 			}
