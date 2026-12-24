@@ -189,7 +189,7 @@ func runRun(ctx context.Context, cmd *base.Command, args []string) {
 	}
 
 	a1 := b.LinkAction(moduleLoader, work.ModeBuild, work.ModeBuild, p)
-	if cache.RunCacheTrialLimit() > 0 {
+	if cache.UseOptionalExecutableCache() {
 		a1.CacheExecutableOptional = true
 	} else {
 		a1.CacheExecutable = true

@@ -573,4 +573,5 @@ func (c *DiskCache) configureCacheBudgetFromEnv() {
 		c.releaseSweepLease()
 	})
 	c.configureOptionalBudgetTrial(limit, 0, nil)
+	c.setOptionalExecutableAllowance(limit)
 }

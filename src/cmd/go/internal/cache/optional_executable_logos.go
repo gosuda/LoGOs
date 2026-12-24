@@ -32,12 +32,24 @@ func RunCacheTrialLimit() int64 {
 	return n
 }
 
-func (c *DiskCache) configureOptionalTrialFromEnv() {
-	if c.optionalBudgetEnabled() {
-		return
+// UseOptionalExecutableCache reports whether "go run" and "logos run" should
+// store linked executables through PutExecutableOptional. It is enabled by
+// default whenever the default DiskCache has an active cache budget, and can
+// also be explicitly overridden via RunCacheTrialEnv.
+func UseOptionalExecutableCache() bool {
+	if RunCacheTrialLimit() > 0 {
+		return true
 	}
+	dc, ok := Default().(*DiskCache)
+	return ok && dc.optionalBudgetEnabled()
+}
+
+func (c *DiskCache) configureOptionalTrialFromEnv() {
 	if limit := RunCacheTrialLimit(); limit > 0 {
-		c.configureOptionalBudgetTrial(limit, 0, nil)
+		if b := c.budget.Load(); b == nil || b.limit != limit || b.execLimit != 0 {
+			c.configureOptionalBudgetTrial(limit, 0, nil)
+		}
+		return
 	}
 }
 

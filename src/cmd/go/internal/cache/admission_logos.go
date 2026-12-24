@@ -21,19 +21,20 @@ import (
 )
 
 const (
-	defaultTrialHistorySlots  = 4096
-	maxTrialHistorySlots      = 1 << 20
-	maxSmallOptionalBytes     = int64(4 << 20)
-	maxSharedOptionalBudgets  = 32
-	optionalPendingDirName    = "optional-pending"
-	optionalHistoryDirName    = "optional-history"
-	optionalBudgetLockName    = "optional-budget.lock"
-	optionalOutputLockDirName = "optional-output-locks"
-	optionalOutputLockStripes = 256
-	optionalPendingTTL        = 45 * time.Second
-	unknownOutputTag          = "x"
-	optionalOutputFileSuffix  = "-d"
-	optionalCommittedToken    = "committed"
+	defaultTrialHistorySlots       = 4096
+	maxTrialHistorySlots           = 1 << 20
+	maxSmallOptionalBytes          = int64(4 << 20)
+	maxOptionalExecutableAllowance = int64(1 << 30)
+	maxSharedOptionalBudgets       = 32
+	optionalPendingDirName         = "optional-pending"
+	optionalHistoryDirName         = "optional-history"
+	optionalBudgetLockName         = "optional-budget.lock"
+	optionalOutputLockDirName      = "optional-output-locks"
+	optionalOutputLockStripes      = 256
+	optionalPendingTTL             = 45 * time.Second
+	unknownOutputTag               = "x"
+	optionalOutputFileSuffix       = "-d"
+	optionalCommittedToken         = "committed"
 )
 
 type optionalCopyKind int
@@ -52,6 +53,7 @@ type optionalBudget struct {
 	lock             *lockedfile.Mutex
 	outputLocks      [optionalOutputLockStripes]lockedfile.Mutex
 	limit            int64
+	execLimit        int64
 	measure          optionalMeasure
 	pending          int
 	committedTracked int64
@@ -134,6 +136,7 @@ func (c *DiskCache) configureOptionalBudgetTrial(limit int64, historySlots int, 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.limit = limit
+	b.execLimit = 0
 	b.measure = measure
 	if len(b.ring) != historySlots {
 		b.seen = make(map[ActionID]struct{}, historySlots)
@@ -143,6 +146,21 @@ func (c *DiskCache) configureOptionalBudgetTrial(limit int64, historySlots int, 
 	anyOptionalTrial.Store(true)
 	c.budget.Store(b)
 	return true
+}
+
+func (c *DiskCache) setOptionalExecutableAllowance(limit int64) {
+	if b := c.budget.Load(); b != nil {
+		b.mu.Lock()
+		b.execLimit = min(max(1, limit/8), maxOptionalExecutableAllowance)
+		b.mu.Unlock()
+	}
+}
+
+func isOptionalExecutableOutputPath(path string) bool {
+	parent := filepath.Base(filepath.Dir(path))
+	return len(parent) == hexSize+len(optionalOutputFileSuffix) &&
+		strings.HasSuffix(parent, optionalOutputFileSuffix) &&
+		lowerHex(parent[:hexSize])
 }
 
 func (c *DiskCache) optionalBudgetEnabled() bool {
@@ -352,16 +370,25 @@ func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool,
 }
 
 func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated, same, present int64, sighted bool, err error) {
+	used, _, allocated, same, present, sighted, err = b.usageWithExecLocked(key, tag)
+	return used, allocated, same, present, sighted, err
+}
+
+func (b *optionalBudget) usageWithExecLocked(key ActionID, tag string) (used, execUsed, allocated, same, present int64, sighted bool, err error) {
 	dir := filepath.Join(b.dir, optionalPendingDirName)
 	entries, err := os.ReadDir(dir)
 	if err != nil && !os.IsNotExist(err) {
-		return 0, 0, 0, 0, false, err
+		return 0, 0, 0, 0, 0, false, err
 	}
 	type owner struct {
 		key ActionID
 		tag string
 	}
-	type charges struct{ pendingPayload, pendingIndex, committedPayload, committedIndex int64 }
+	type charges struct {
+		pendingPayload, pendingIndex     int64
+		committedPayload, committedIndex int64
+		executable                       bool
+	}
 	owners := make(map[owner]charges, len(entries))
 	stored := make(map[string]int64)
 	if tag != unknownOutputTag {
@@ -370,7 +397,7 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 	for _, e := range entries {
 		m, live, err := readOptionalMarker(dir, e)
 		if err != nil {
-			return 0, 0, 0, 0, false, err
+			return 0, 0, 0, 0, 0, false, err
 		}
 		if !live {
 			continue
@@ -383,6 +410,9 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 		}
 		o := owner{m.key, m.tag}
 		c := owners[o]
+		if m.kind == optionalCopyExecutable {
+			c.executable = true
+		}
 		if m.committed {
 			c.committedPayload = max(c.committedPayload, m.payload)
 			c.committedIndex = max(c.committedIndex, m.index)
@@ -397,6 +427,9 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 	}
 	err = b.walkUsageLocked(func(path string, logical, blocks int64) {
 		used = satAddInt64(used, logical)
+		if isOptionalExecutableOutputPath(path) {
+			execUsed = satAddInt64(execUsed, logical)
+		}
 		allocated = satAddInt64(allocated, blocks)
 		if t, ok := optionalOutputFileTag(path); ok {
 			if _, tracked := stored[t]; tracked {
@@ -405,7 +438,7 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 		}
 	})
 	if err != nil {
-		return 0, 0, 0, 0, false, err
+		return 0, 0, 0, 0, 0, false, err
 	}
 	b.committedTracked = used
 	for o, c := range owners {
@@ -415,11 +448,14 @@ func (b *optionalBudget) usageLocked(key ActionID, tag string) (used, allocated,
 		b.committedTracked = satAddInt64(b.committedTracked, committed)
 		charge := max(pending, committed)
 		used = satAddInt64(used, charge)
+		if c.executable {
+			execUsed = satAddInt64(execUsed, charge)
+		}
 		if o == (owner{key, tag}) {
 			same = charge
 		}
 	}
-	return used, allocated, same, stored[tag], sighted, nil
+	return used, execUsed, allocated, same, stored[tag], sighted, nil
 }
 
 func (c *DiskCache) reserveOptional(key ActionID, size int64, kind optionalCopyKind, out *OutputID) (settle func(bool, int64), admitted bool) {
@@ -466,7 +502,7 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker, trustedFi
 		return optionalReservation{}, false
 	}
 	defer unlock()
-	used, allocated, same, present, sighted, err := b.usageLocked(m.key, m.tag)
+	used, execUsed, allocated, same, present, sighted, err := b.usageWithExecLocked(m.key, m.tag)
 	if err != nil {
 		return optionalReservation{}, false
 	}
@@ -487,9 +523,11 @@ func (c *DiskCache) admitOptional(b *optionalBudget, m optionalMarker, trustedFi
 	if same > 0 {
 		unshared = 0
 	}
+	netCharge := max(0, charged-same)
 	large := unshared > b.smallOptionalPayload()
 	persistentSeen := trustedFirstSight || (large && b.optionalHistorySeen(m.key))
-	if !b.admitLocked(m.key, unshared, max(0, charged-same), used, persistentSeen) {
+	withinExecCap := m.kind != optionalCopyExecutable || b.execLimit <= 0 || execUsed <= b.execLimit-netCharge
+	if !b.admitLocked(m.key, unshared, netCharge, used, persistentSeen) || !withinExecCap {
 		if large {
 			b.noteOptionalHistory(m.key)
 		}
