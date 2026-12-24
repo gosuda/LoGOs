@@ -1,0 +1,95 @@
+{
+  "issue": "#426",
+  "revision": "94f00b3d8f39d8d03299cd5d14841993f5ad60dc",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "host": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpus": 2
+  },
+  "default_godebug_goexportoverlap": 0,
+  "rollout_decision": "keep GODEBUG=goexportoverlap=1 opt-in on 2-core hosts until >=8-core builders show consistent wall-time reduction without RSS growth",
+  "workloads": {
+    "deep_chain_10": {
+      "export_id_split_overlap_0": {
+        "wall_p50_s": 0.145583,
+        "cpu_p50_s": 0.185568,
+        "max_rss_kb": 26100,
+        "samples": [
+          {
+            "wall_s": 0.145583,
+            "cpu_s": 0.185568,
+            "max_rss_kb": 26100
+          },
+          {
+            "wall_s": 0.126251,
+            "cpu_s": 0.159904,
+            "max_rss_kb": 26044
+          }
+        ]
+      },
+      "early_export_overlap_1": {
+        "wall_p50_s": 0.195548,
+        "cpu_p50_s": 0.189034,
+        "max_rss_kb": 26108,
+        "samples": [
+          {
+            "wall_s": 0.195548,
+            "cpu_s": 0.189034,
+            "max_rss_kb": 26100
+          },
+          {
+            "wall_s": 0.114566,
+            "cpu_s": 0.174576,
+            "max_rss_kb": 26108
+          }
+        ]
+      },
+      "delta_pct": {
+        "wall_pct": 34.32,
+        "cpu_pct": 1.87,
+        "rss_pct": 0.03
+      }
+    },
+    "wide_dag_12": {
+      "export_id_split_overlap_0": {
+        "wall_p50_s": 0.100083,
+        "cpu_p50_s": 0.172898,
+        "max_rss_kb": 25408,
+        "samples": [
+          {
+            "wall_s": 0.100083,
+            "cpu_s": 0.172898,
+            "max_rss_kb": 25272
+          },
+          {
+            "wall_s": 0.09944,
+            "cpu_s": 0.172442,
+            "max_rss_kb": 25408
+          }
+        ]
+      },
+      "early_export_overlap_1": {
+        "wall_p50_s": 0.108929,
+        "cpu_p50_s": 0.186563,
+        "max_rss_kb": 25408,
+        "samples": [
+          {
+            "wall_s": 0.102896,
+            "cpu_s": 0.182095,
+            "max_rss_kb": 25408
+          },
+          {
+            "wall_s": 0.108929,
+            "cpu_s": 0.186563,
+            "max_rss_kb": 25368
+          }
+        ]
+      },
+      "delta_pct": {
+        "wall_pct": 8.84,
+        "cpu_pct": 7.9,
+        "rss_pct": 0.0
+      }
+    }
+  }
+}
