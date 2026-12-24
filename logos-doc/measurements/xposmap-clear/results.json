@@ -1,0 +1,205 @@
+{
+  "revision": "57227b55e274b69d98e3565242e8cee3740dd429",
+  "baseline_source": "xposmap_baseline.txt (50c90755c2^:src/cmd/compile/internal/ssa/xposmap.go)",
+  "parser": "github.com/msuozzo/bonsai/bonsai-markdown-inline@v0.5.0",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "host": {
+    "platform": "Linux-7.0.0-48-generic-x86_64-with-glibc2.43",
+    "cpus": 80
+  },
+  "runs": 1,
+  "workloads": {
+    "generated_parser": {
+      "packages": 1,
+      "identical_objects": true,
+      "percentiles": {
+        "baseline": {
+          "p50": {
+            "wall_s": 32.18165710300673,
+            "cpu_s": 41.003332,
+            "mallocs": 11722198,
+            "total_alloc_bytes": 1847216176,
+            "nilcheckelim_ns": 8750393355,
+            "late_nilcheck_ns": 6256184113
+          },
+          "p95": {
+            "wall_s": 32.18165710300673,
+            "cpu_s": 41.003332,
+            "mallocs": 11722198,
+            "total_alloc_bytes": 1847216176,
+            "nilcheckelim_ns": 8750393355,
+            "late_nilcheck_ns": 6256184113
+          },
+          "p99": {
+            "wall_s": 32.18165710300673,
+            "cpu_s": 41.003332,
+            "mallocs": 11722198,
+            "total_alloc_bytes": 1847216176,
+            "nilcheckelim_ns": 8750393355,
+            "late_nilcheck_ns": 6256184113
+          },
+          "max": {
+            "wall_s": 32.18165710300673,
+            "cpu_s": 41.003332,
+            "mallocs": 11722198,
+            "total_alloc_bytes": 1847216176,
+            "nilcheckelim_ns": 8750393355,
+            "late_nilcheck_ns": 6256184113
+          }
+        },
+        "candidate": {
+          "p50": {
+            "wall_s": 14.129753784043714,
+            "cpu_s": 24.434197,
+            "mallocs": 11722739,
+            "total_alloc_bytes": 1854000552,
+            "nilcheckelim_ns": 61328231,
+            "late_nilcheck_ns": 20483586
+          },
+          "p95": {
+            "wall_s": 14.129753784043714,
+            "cpu_s": 24.434197,
+            "mallocs": 11722739,
+            "total_alloc_bytes": 1854000552,
+            "nilcheckelim_ns": 61328231,
+            "late_nilcheck_ns": 20483586
+          },
+          "p99": {
+            "wall_s": 14.129753784043714,
+            "cpu_s": 24.434197,
+            "mallocs": 11722739,
+            "total_alloc_bytes": 1854000552,
+            "nilcheckelim_ns": 61328231,
+            "late_nilcheck_ns": 20483586
+          },
+          "max": {
+            "wall_s": 14.129753784043714,
+            "cpu_s": 24.434197,
+            "mallocs": 11722739,
+            "total_alloc_bytes": 1854000552,
+            "nilcheckelim_ns": 61328231,
+            "late_nilcheck_ns": 20483586
+          }
+        }
+      },
+      "samples": {
+        "baseline": [
+          {
+            "wall_s": 32.18165710300673,
+            "cpu_s": 41.003332,
+            "mallocs": 11722198,
+            "total_alloc_bytes": 1847216176,
+            "nilcheckelim_ns": 8750393355,
+            "late_nilcheck_ns": 6256184113
+          }
+        ],
+        "candidate": [
+          {
+            "wall_s": 14.129753784043714,
+            "cpu_s": 24.434197,
+            "mallocs": 11722739,
+            "total_alloc_bytes": 1854000552,
+            "nilcheckelim_ns": 61328231,
+            "late_nilcheck_ns": 20483586
+          }
+        ]
+      }
+    },
+    "std_cmd": {
+      "packages": 1006,
+      "identical_objects": true,
+      "percentiles": {
+        "baseline": {
+          "p50": {
+            "wall_s": 360.3264204573352,
+            "cpu_s": 943.5010359999999,
+            "mallocs": 616053455,
+            "total_alloc_bytes": 68100232264,
+            "nilcheckelim_ns": 4664774563,
+            "late_nilcheck_ns": 2830127414
+          },
+          "p95": {
+            "wall_s": 360.3264204573352,
+            "cpu_s": 943.5010359999999,
+            "mallocs": 616053455,
+            "total_alloc_bytes": 68100232264,
+            "nilcheckelim_ns": 4664774563,
+            "late_nilcheck_ns": 2830127414
+          },
+          "p99": {
+            "wall_s": 360.3264204573352,
+            "cpu_s": 943.5010359999999,
+            "mallocs": 616053455,
+            "total_alloc_bytes": 68100232264,
+            "nilcheckelim_ns": 4664774563,
+            "late_nilcheck_ns": 2830127414
+          },
+          "max": {
+            "wall_s": 360.3264204573352,
+            "cpu_s": 943.5010359999999,
+            "mallocs": 616053455,
+            "total_alloc_bytes": 68100232264,
+            "nilcheckelim_ns": 4664774563,
+            "late_nilcheck_ns": 2830127414
+          }
+        },
+        "candidate": {
+          "p50": {
+            "wall_s": 351.7096116304165,
+            "cpu_s": 927.304785,
+            "mallocs": 616232413,
+            "total_alloc_bytes": 68119907336,
+            "nilcheckelim_ns": 2785535568,
+            "late_nilcheck_ns": 822859188
+          },
+          "p95": {
+            "wall_s": 351.7096116304165,
+            "cpu_s": 927.304785,
+            "mallocs": 616232413,
+            "total_alloc_bytes": 68119907336,
+            "nilcheckelim_ns": 2785535568,
+            "late_nilcheck_ns": 822859188
+          },
+          "p99": {
+            "wall_s": 351.7096116304165,
+            "cpu_s": 927.304785,
+            "mallocs": 616232413,
+            "total_alloc_bytes": 68119907336,
+            "nilcheckelim_ns": 2785535568,
+            "late_nilcheck_ns": 822859188
+          },
+          "max": {
+            "wall_s": 351.7096116304165,
+            "cpu_s": 927.304785,
+            "mallocs": 616232413,
+            "total_alloc_bytes": 68119907336,
+            "nilcheckelim_ns": 2785535568,
+            "late_nilcheck_ns": 822859188
+          }
+        }
+      },
+      "samples": {
+        "baseline": [
+          {
+            "wall_s": 360.3264204573352,
+            "cpu_s": 943.5010359999999,
+            "mallocs": 616053455,
+            "total_alloc_bytes": 68100232264,
+            "nilcheckelim_ns": 4664774563,
+            "late_nilcheck_ns": 2830127414
+          }
+        ],
+        "candidate": [
+          {
+            "wall_s": 351.7096116304165,
+            "cpu_s": 927.304785,
+            "mallocs": 616232413,
+            "total_alloc_bytes": 68119907336,
+            "nilcheckelim_ns": 2785535568,
+            "late_nilcheck_ns": 822859188
+          }
+        ]
+      }
+    }
+  }
+}
