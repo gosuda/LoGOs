@@ -13,16 +13,23 @@ import (
 	"cmd/go/internal/base"
 )
 
+// publishInTargetRename moves one top-level staged entry into a pre-existing
+// writable destination when the destination's parent directory is not writable.
+// Tests replace it to inject mid-publish faults.
+var publishInTargetRename = os.Rename
+
 // An export assembles its complete output in a private tree under the
-// private root mkdirEjectStaging created beside the destination, formats
-// it there, and only then renames it into place. A failure anywhere
-// before the rename leaves the destination untouched, so the same command
+// private root mkdirEjectStaging created beside (or, when the parent
+// directory is unwritable, inside) the destination, formats it there, and
+// only then publishes it into place. A failure anywhere before or during
+// publication leaves the destination untouched, so the same command
 // retries at once with no cleanup.
 type ejectPublication struct {
 	out, requestedOut, logical, physical, private, tree string
 	target, install, staged                             string
 	original, owner, parent                             os.FileInfo
 	parentPath                                          string
+	inTarget                                            bool
 }
 
 // publishing is the publication being assembled, or nil outside assembly.
@@ -120,9 +127,9 @@ func resolveEjectPath(path string) string {
 }
 
 // beginPublication opens the private tree the running export assembles
-// under private, the root mkdirEjectStaging created beside the
+// under private, the root mkdirEjectStaging created beside (or inside) the
 // destination. It rechecks the destination and requires the private root
-// to still sit in the directory that receives the rename, so an ancestor
+// to still sit in the directory that receives the publication, so an ancestor
 // created or retargeted while the export ran is refused, never adopted.
 func beginPublication(out, requestedOut string, original os.FileInfo, private string) *ejectPublication {
 	logical, err := filepath.Abs(requestedOut)
@@ -137,16 +144,31 @@ func beginPublication(out, requestedOut string, original os.FileInfo, private st
 	if err != nil || resolvedLogical != physical {
 		logical = physical
 	}
-	p := &ejectPublication{out: filepath.Clean(requestedOut), requestedOut: requestedOut, logical: logical, physical: physical, original: original, private: private}
+	owner, err := os.Lstat(private)
+	if err != nil {
+		base.Fatalf("logos eject: %s: %v", out, err)
+	}
+	p := &ejectPublication{
+		out:          filepath.Clean(requestedOut),
+		requestedOut: requestedOut,
+		logical:      logical,
+		physical:     physical,
+		original:     original,
+		private:      private,
+		owner:        owner,
+	}
 	p.recheck()
 	place := ejectPlacementFor(out, original)
 	p.target, p.install = place.target, place.install
 	p.parent, p.parentPath = place.parent, place.parentPath
-	p.owner, err = os.Lstat(private)
-	if err != nil {
-		base.Fatalf("logos eject: %s: %v", out, err)
-	}
-	if filepath.Dir(private) != place.parentDir {
+	switch filepath.Dir(private) {
+	case place.parentDir:
+	case place.target:
+		if original == nil {
+			base.Fatalf("logos eject: %s: destination parent changed", out)
+		}
+		p.inTarget = true
+	default:
 		base.Fatalf("logos eject: %s: destination parent changed", out)
 	}
 	p.staged = filepath.Join(private, "tree")
@@ -163,7 +185,7 @@ func (p *ejectPublication) recheck() {
 	if physical != p.physical {
 		base.Fatalf("logos eject: %s: destination parent changed", p.out)
 	}
-	current := checkEjectOut(p.requestedOut)
+	current := checkEjectOutAllowingPrivate(p.requestedOut, p.private, p.owner)
 	if current == nil && p.original == nil {
 		return
 	}
@@ -183,6 +205,14 @@ func (p *ejectPublication) publish() {
 		if fi, err := os.Lstat(dir); err != nil || !fi.IsDir() {
 			base.Fatalf("logos eject: %s: staged output is not a directory", p.out)
 		}
+	}
+	if p.inTarget {
+		p.recheck()
+		if fi, err := os.Lstat(p.target); err != nil || !os.SameFile(fi, p.original) {
+			base.Fatalf("logos eject: %s: destination changed", p.out)
+		}
+		p.publishInTarget()
+		return
 	}
 	if p.original != nil {
 		if err := os.Chmod(p.tree, p.original.Mode().Perm()); err != nil {
@@ -213,6 +243,37 @@ func (p *ejectPublication) publish() {
 			}
 		}
 		base.Fatalf("logos eject: %s: publish: %v", p.out, ejectDiagnostic(err.Error()))
+	}
+}
+
+func (p *ejectPublication) publishInTarget() {
+	entries, err := os.ReadDir(p.tree)
+	if err != nil {
+		base.Fatalf("logos eject: %s: publish: %v", p.out, ejectDiagnostic(err.Error()))
+	}
+	privateBase := filepath.Base(p.private)
+	moved := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == privateBase {
+			_ = os.RemoveAll(p.private)
+			base.Fatalf("logos eject: %s: publish: entry %q collides with staging directory", p.out, name)
+		}
+		src := filepath.Join(p.tree, name)
+		dst := filepath.Join(p.target, name)
+		if err := publishInTargetRename(src, dst); err != nil {
+			for i := len(moved) - 1; i >= 0; i-- {
+				if rmErr := os.RemoveAll(moved[i]); rmErr != nil {
+					base.Errorf("logos eject: %s: rollback: %v", p.out, ejectDiagnostic(rmErr.Error()))
+				}
+			}
+			_ = os.RemoveAll(p.private)
+			base.Fatalf("logos eject: %s: publish: %v", p.out, ejectDiagnostic(err.Error()))
+		}
+		moved = append(moved, dst)
+	}
+	if err := os.RemoveAll(p.private); err != nil {
+		base.Fatalf("logos eject: %s: cleanup: %v", p.out, ejectDiagnostic(err.Error()))
 	}
 }
 
