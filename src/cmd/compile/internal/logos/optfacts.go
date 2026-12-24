@@ -113,7 +113,7 @@ func ApplyFuncFacts(pkg *types2.Package, fns []facts.FnFact) error {
 		if fn == nil || (!rec.HasAssert && !rec.Readonly && !rec.FieldAccessor && !rec.ReceiverPreserved && !rec.ReceiverFieldWrite) {
 			continue
 		}
-		entry := annotation{fn: fn, readonly: rec.Readonly, accessor: rec.FieldAccessor && rec.Readonly && !rec.ReceiverMutated, preserved: rec.ReceiverPreserved, fieldWrite: rec.ReceiverFieldWrite, writeFields: rec.ReceiverWriteFields, writeFieldsKnown: rec.ReceiverWriteFieldsKnown}
+		entry := annotation{fn: fn, readonly: rec.Readonly, accessor: rec.FieldAccessor && !rec.ReceiverMutated, preserved: rec.ReceiverPreserved, fieldWrite: rec.ReceiverFieldWrite, writeFields: rec.ReceiverWriteFields, writeFieldsKnown: rec.ReceiverWriteFieldsKnown}
 		if rec.HasAssert {
 			sig := fn.Signature()
 			tp, err := checkedAssertMask(rec.AssertTP, sig.TypeParams().Len())

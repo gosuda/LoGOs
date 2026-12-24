@@ -407,8 +407,12 @@ func (g *rustGen) rustCodecBodies(t *bindType) (string, string) {
 		eid := g.ensureRustCodec(t.Elem)
 		enc := fmt.Sprintf("    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    for item in v {\n        if !%s {\n            return false;\n        }\n    }\n    true",
 			g.rustInnerEncExpr(t.Elem, eid, "(*item)"))
-		dec := fmt.Sprintf("    let n = r.u32()? as usize;\n    if %d > 0 && n > r.remaining() {\n        return None;\n    }\n    let mut out = Vec::with_capacity(n);\n    for _ in 0..n {\n        out.push(dec_%d(r)?);\n    }\n    Some(out)",
-			minWireSize(t.Elem), eid)
+		countGuard := "n > 1_048_576"
+		if minWireSize(t.Elem) > 0 {
+			countGuard = "n > r.remaining()"
+		}
+		dec := fmt.Sprintf("    let n = r.u32()? as usize;\n    if %s {\n        return None;\n    }\n    let mut out = Vec::with_capacity(n);\n    for _ in 0..n {\n        out.push(dec_%d(r)?);\n    }\n    Some(out)",
+			countGuard, eid)
 		return enc, dec
 	case kindArray:
 		if t.Elem.Kind == kindUint8 {

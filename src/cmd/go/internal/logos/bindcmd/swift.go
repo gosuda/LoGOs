@@ -314,8 +314,13 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 		dec = "return Data(try r.blob())"
 	case KindSlice:
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
-		dec = fmt.Sprintf("let n = try r.count(); var out: [%s] = []; out.reserveCapacity(min(n, r.remaining)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
-			e.typeName(tr.Elem), tr.Elem.ID)
+		if tr.Elem.minWireSize() == 0 {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-element slice count exceeds limit\") }; var out: [%s] = []; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
+				e.typeName(tr.Elem), tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
+				e.typeName(tr.Elem), tr.Elem.ID)
+		}
 	case KindMap:
 		enc = fmt.Sprintf("try w.count(v.count); for (k, x) in v { try _logosEnc%d(&w, k); try _logosEnc%d(&w, x) }", tr.KeyType.ID, tr.Elem.ID)
 		dec = fmt.Sprintf("let n = try r.count(); var out: %s = [:]; out.reserveCapacity(min(n, r.remaining)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",

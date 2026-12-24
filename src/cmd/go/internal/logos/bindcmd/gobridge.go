@@ -120,7 +120,11 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		dec = fmt.Sprintf("return %s(r.take(r.count()))", goType)
 	case KindSlice:
 		enc = fmt.Sprintf("w.count(len(v))\nfor _, x := range v {\n\t_logosEnc%d(w, x)\n}", tr.Elem.ID)
-		dec = fmt.Sprintf("n := r.count()\nv := make(%s, 0, min(n, len(r.b)))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
+		if tr.Elem.minWireSize() == 0 {
+			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-element slice count exceeds limit\")\n}\nv := make(%s, 0, min(n, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, 0, min(n, len(r.b), 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
+		}
 	case KindMap:
 		enc = fmt.Sprintf("w.count(len(v))\nfor k, x := range v {\n\t_logosEnc%d(w, k)\n\t_logosEnc%d(w, x)\n}", tr.KeyType.ID, tr.Elem.ID)
 		dec = fmt.Sprintf("n := r.count()\nv := make(%s, min(n, len(r.b)))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
