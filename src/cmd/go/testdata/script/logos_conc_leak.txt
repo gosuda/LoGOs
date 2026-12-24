@@ -151,7 +151,8 @@ stdout '^ok '
 
 # -trimpath replaces the filesystem path with the module path.
 env GOFLAGS=-trimpath
-! logos conc test -count=1 ./legacy
+env LOGOSCONC_TESTRUN=legacy-trimpath
+! logos conc test -count=1 -tags=logostestprogress ./legacy
 stdout '^ok '
 stdout '^example\.com/feeds/legacy/feed\.go:6: \[conc::goroutine_leak\] a goroutine waits, and no goroutine that can run reaches what it waits for; it never ends$'
 stdout '^\texample\.com/feeds/legacy/feed\.go:6: the goroutine waits here, in runtime\.chanrecv1$'
@@ -159,6 +160,8 @@ stdout '^\texample\.com/feeds/legacy/feed\.go:5: the goroutine runs the function
 stdout '^\tfix: '
 stdout -count=1 'goroutine_leak'
 env GOFLAGS=
+env LOGOSCONC_TESTPROGRESS=
+env LOGOSCONC_TESTRUN=
 
 -- app/go.mod --
 module example.com/app
