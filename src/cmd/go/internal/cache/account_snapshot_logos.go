@@ -58,9 +58,9 @@ func (c *DiskCache) reportUsage(now, cutoff time.Time) {
 		Now:         func() time.Time { return now },
 		IsProtected: c.survivesTrim(cutoff),
 	})
-	fmt.Fprintf(os.Stderr, "cache usage: complete=%t actions=%+v payloads=%+v executables=%+v fuzz=%+v unclassified=%+v managed=%+v protected=%+v unmanaged=%+v missingTargets=%d unreferencedPayloads=%d incompleteEntries=%d symlinksSkipped=%d hardLinksDeduplicated=%d scanErrors=%d\n",
-		err == nil && s.Complete, s.Actions, s.Payloads, s.Executables, s.Fuzz, s.Unclassified,
-		s.Managed, s.Protected, s.Unmanaged, s.MissingTargets, s.UnreferencedPayloads,
+	fmt.Fprintf(os.Stderr, "cache usage: complete=%t actions=%+v payloads=%+v executables=%+v fuzz=%+v unclassified=%+v control=%+v managed=%+v protected=%+v unmanaged=%+v missingTargets=%d unreferencedPayloads=%d misplacedEntries=%d incompleteEntries=%d symlinksSkipped=%d hardLinksDeduplicated=%d scanErrors=%d\n",
+		err == nil && s.Complete, s.Actions, s.Payloads, s.Executables, s.Fuzz, s.Unclassified, s.Control,
+		s.Managed, s.Protected, s.Unmanaged, s.MissingTargets, s.UnreferencedPayloads, s.MisplacedEntries,
 		s.IncompleteEntries, s.SymlinksSkipped, s.HardLinksDeduplicated, len(s.ScanErrors))
 }
 
@@ -84,9 +84,15 @@ func (c *DiskCache) executableEntry(path string) (string, bool) {
 		return "", false
 	}
 	sep := string(filepath.Separator)
-	shard, rest, _ := strings.Cut(rel, sep)
-	name, _, inside := strings.Cut(rest, sep)
-	if !inside || !strings.HasSuffix(name, "-d") {
+	shard, rest, ok := strings.Cut(rel, sep)
+	if !ok || len(shard) != 2 || !lowerHex(shard) {
+		return "", false
+	}
+	name, child, inside := strings.Cut(rest, sep)
+	if !inside || child == "" || strings.Contains(child, sep) {
+		return "", false
+	}
+	if len(name) != hexSize+2 || !strings.HasSuffix(name, "-d") || !lowerHex(name[:hexSize]) || name[:2] != shard {
 		return "", false
 	}
 	return filepath.Join(c.dir, shard, name), true
