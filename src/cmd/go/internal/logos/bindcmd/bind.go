@@ -30,7 +30,7 @@ import (
 )
 
 var CmdBind = &base.Command{
-	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package",
+	UsageLine: "logos bind [-target android|ios|c|cpp|rust|python|nodejs] [-format fmt] [-mobile-profile none|app|extension] [-prefix name] [-abi list] [-javapkg name] [-swiftmod name] [-classpath path] [-python-platform tag] -o output package",
 	Short:     "generate native foreign-language bindings for a package",
 	Long: `
 Bind generates idiomatic Swift (iOS), Kotlin (Android), C11, C++20, Rust,
@@ -103,6 +103,17 @@ The -format flag selects the output layout:
   source         Native binding sources without a compiled library
   addon          Alias for shared with -target nodejs
 
+The -mobile-profile flag configures Go runtime presets and native log/slog
+forwarding on mobile targets (default app):
+  app        Cap default GOMAXPROCS to 4, set default GOMEMLIMIT to 256 MiB,
+             forward default log/slog output to Logcat / os_log, and register
+             memory-pressure trimming
+  extension  Cap default GOMAXPROCS to 2, set default GOMEMLIMIT to 24 MiB for
+             App Extensions / background services, forward default log/slog,
+             and register extension-safe memory-pressure trimming
+  none       Disable automatic GOMAXPROCS/GOMEMLIMIT tuning, log/slog
+             forwarding, and automatic memory-pressure observers
+
 The -abi flag is a comma-separated list of target slices:
   android: arm64-v8a, x86_64, armeabi-v7a, x86 (default arm64-v8a,x86_64)
   ios:     ios-arm64, ios-arm64-simulator, ios-x86_64-simulator (default all three)
@@ -130,6 +141,7 @@ var (
 	bindSwiftMod       = CmdBind.Flag.String("swiftmod", "", "")
 	bindClasspath      = CmdBind.Flag.String("classpath", "", "")
 	bindPythonPlatform = CmdBind.Flag.String("python-platform", "", "")
+	bindMobileProfile  = CmdBind.Flag.String("mobile-profile", "", "")
 )
 
 func Register(root *base.Command) {
@@ -171,13 +183,14 @@ var iosSlices = map[string]sliceSpec{
 }
 
 type options struct {
-	output    string
-	target    string
-	format    string
-	abi       string
-	javaPkg   string
-	swiftMod  string
-	classpath string
+	output        string
+	target        string
+	format        string
+	abi           string
+	javaPkg       string
+	swiftMod      string
+	classpath     string
+	mobileProfile string
 }
 
 type config struct {
@@ -188,6 +201,7 @@ type config struct {
 	javaPkg   string
 	swiftMod  string
 	classpath string
+	profile   mobileProfile
 }
 
 type preparedPlan struct {
@@ -212,6 +226,9 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 		base.Fatalf("usage: %s", cmd.UsageLine)
 	}
 	if isNativeTarget(canonicalTarget(*bindTarget)) {
+		if *bindMobileProfile != "" {
+			base.Fatalf("logos bind: -mobile-profile is only supported for -target android or ios")
+		}
 		defer cleanupNormalizedOverlays()
 		if err := initBindOverlay(); err != nil {
 			base.Fatalf("logos bind: loading source overlay: %v", err)
@@ -231,13 +248,14 @@ func runBind(ctx context.Context, cmd *base.Command, args []string) {
 		return
 	}
 	opts := options{
-		output:    *bindO,
-		target:    *bindTarget,
-		format:    *bindFormat,
-		abi:       *bindABI,
-		javaPkg:   *bindJavaPkg,
-		swiftMod:  *bindSwiftMod,
-		classpath: *bindClasspath,
+		output:        *bindO,
+		target:        *bindTarget,
+		format:        *bindFormat,
+		abi:           *bindABI,
+		javaPkg:       *bindJavaPkg,
+		swiftMod:      *bindSwiftMod,
+		classpath:     *bindClasspath,
+		mobileProfile: *bindMobileProfile,
 	}
 	if err := executeBind(ctx, opts, args[0]); err != nil {
 		base.Fatalf("logos bind: %v", err)
@@ -301,6 +319,10 @@ func resolveConfig(opts options) (*config, error) {
 	if opts.swiftMod != "" && !validSwiftModule(opts.swiftMod) {
 		return nil, fmt.Errorf("invalid Swift module name %q", opts.swiftMod)
 	}
+	profile, err := parseMobileProfile(opts.mobileProfile)
+	if err != nil {
+		return nil, err
+	}
 	return &config{
 		output:    absOut,
 		target:    target,
@@ -309,6 +331,7 @@ func resolveConfig(opts options) (*config, error) {
 		javaPkg:   opts.javaPkg,
 		swiftMod:  opts.swiftMod,
 		classpath: opts.classpath,
+		profile:   profile,
 	}, nil
 }
 
@@ -436,7 +459,11 @@ func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
 		roots:          slices.Clone(loaded.roots),
 		privacyReasons: privacy,
 	}
-	bridge, err := generateGoBridge(schema, symPrefix)
+	profile := c.profile
+	if profile == "" {
+		profile = mobileProfileApp
+	}
+	bridge, err := generateGoBridge(schema, symPrefix, profile)
 	if err != nil {
 		return nil, err
 	}
@@ -463,7 +490,7 @@ func compilePlan(c *config, loaded *loadedPackage) (*preparedPlan, error) {
 		plan.swiftMod = swiftMod
 		plan.cModule = cModule
 		plan.cHeader = generateCHeader(cModule, symPrefix)
-		plan.swift = generateSwift(schema, cModule, symPrefix)
+		plan.swift = generateSwift(schema, cModule, symPrefix, profile)
 	}
 	return plan, nil
 }
@@ -784,71 +811,9 @@ func workFileData(bridge string, roots []string) ([]byte, error) {
 		}
 	}
 	for _, r := range replacements {
-		if err := wf.AddReplace(r.oldPath, r.oldVersion, r.newPath, r.newVersion); err != nil {
+		if err := wf.AddReplace(r.oldPath, r.oldVersion, newPathOrEmpty(r.newPath), r.newVersion); err != nil {
 			return nil, err
 		}
 	}
 	return modfile.Format(wf.Syntax), nil
-}
-
-func writeFile(name string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
-		return err
-	}
-	return os.WriteFile(name, data, 0o666)
-}
-
-func sanitizeIdent(raw string) string {
-	var b strings.Builder
-	for _, r := range raw {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
-			b.WriteRune(r)
-		}
-	}
-	s := b.String()
-	if s == "" {
-		return "Pkg"
-	}
-	if unicode.IsDigit(rune(s[0])) {
-		return "_" + s
-	}
-	return s
-}
-
-func sanitizeLowerIdent(raw string) string {
-	return strings.ToLower(sanitizeIdent(raw))
-}
-
-func validJavaPackage(pkg string) bool {
-	if pkg == "" {
-		return false
-	}
-	for seg := range strings.SplitSeq(pkg, ".") {
-		if !validASCIIIdent(seg) {
-			return false
-		}
-	}
-	return true
-}
-
-func validSwiftModule(name string) bool {
-	return validASCIIIdent(name)
-}
-
-func validASCIIIdent(s string) bool {
-	if s == "" {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 && !isAlpha {
-			return false
-		}
-		if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
 }
