@@ -120,10 +120,11 @@ func TestCgoInputHashExternalUntracked(t *testing.T) {
 	defer disk.Close()
 	c := &cgoCache{disk: disk, build: a, inputs: make(map[string][cache.HashSize]byte)}
 	cases := map[string]string{
-		"incbin.h":      ".incbin \"blob.bin\"\n",
-		"embed.h":       "#embed \"blob.bin\"\n",
-		"date.h":        "static const char *date = __DATE__;\n",
-		"has_include.h": "#if __has_include(\"optional.h\")\n#endif\n",
+		"incbin.h":           ".incbin \"blob.bin\"\n",
+		"embed.h":            "#embed \"blob.bin\"\n",
+		"date.h":             "static const char *date = __DATE__;\n",
+		"has_include.h":      "#if __has_include(\"optional.h\")\n#endif\n",
+		"has_include_next.h": "#if __has_include_next(\"optional.h\")\n#endif\n",
 	}
 	for name, content := range cases {
 		path := filepath.Join(extDir, name)
@@ -143,6 +144,9 @@ func TestCgoInputHashExternalUntracked(t *testing.T) {
 	}
 	if _, ok := cgoInputHash(benign); !ok {
 		t.Errorf("benign external header %s rejected by cgoInputHash", benign)
+	}
+	if !cgoUnsafeInputText("__has_include_next(\"optional.h\")") {
+		t.Errorf("cgoUnsafeInputText accepted __has_include_next")
 	}
 	sdkDir := filepath.Join(extDir, "SDKs")
 	if err := os.MkdirAll(sdkDir, 0777); err != nil {
@@ -214,15 +218,153 @@ func TestCgoPreambleProbeQuotedSearchOrder(t *testing.T) {
 	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
 		t.Fatal(err)
 	}
+	compilers := [][]string{{compiler}}
+	if zig, err := exec.LookPath("zig"); err == nil {
+		compilers = append(compilers, []string{zig, "cc"})
+	}
+	for _, cc := range compilers {
+		t.Run(strings.Join(cc, " "), func(t *testing.T) {
+			probe := &cgoProbe{dir: dir, paths: make(map[string]bool)}
+			if !probe.preamble(cc, nil, []string{"-I", incDir}, file) {
+				t.Fatalf("preamble probe failed for %s", file)
+			}
+			if !probe.paths[incInc] {
+				t.Fatalf("probe paths %v do not contain %s", probe.paths, incInc)
+			}
+			if probe.paths[pkgInc] {
+				t.Fatalf("probe paths %v contain %s, want -I copy %s to win quoted search because cgo's -I . comes after CFLAGS -I", probe.paths, pkgInc, incInc)
+			}
+		})
+	}
+}
+
+func TestCgoPreambleProbeAngleSearchOrder(t *testing.T) {
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		compiler, err = exec.LookPath("gcc")
+	}
+	if err != nil {
+		t.Skip("no C compiler available")
+	}
+	dir := t.TempDir()
+	incDir := t.TempDir()
+	pkgInc := filepath.Join(dir, "config.inc")
+	if err := os.WriteFile(pkgInc, []byte("#define CGO_PROBE_VALUE 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	incInc := filepath.Join(incDir, "config.inc")
+	if err := os.WriteFile(incInc, []byte("#define CGO_PROBE_VALUE 2\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, "probe.go")
+	src := "package p\n\n/*\n#include <config.inc>\n*/\nimport \"C\"\n"
+	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
 	probe := &cgoProbe{dir: dir, paths: make(map[string]bool)}
 	if !probe.preamble([]string{compiler}, nil, []string{"-I", incDir}, file) {
 		t.Fatalf("preamble probe failed for %s", file)
 	}
-	if !probe.paths[pkgInc] {
-		t.Fatalf("probe paths %v do not contain %s", probe.paths, pkgInc)
+	if !probe.paths[incInc] {
+		t.Fatalf("probe paths %v do not contain %s", probe.paths, incInc)
 	}
-	if probe.paths[incInc] {
-		t.Fatalf("probe paths %v contain %s, want package copy %s to win quoted search", probe.paths, incInc, pkgInc)
+	if probe.paths[pkgInc] {
+		t.Fatalf("probe paths %v contain %s, want -I copy %s to win angle search", probe.paths, pkgInc, incInc)
+	}
+}
+
+func TestCgoPreambleProbeTempSearchOrder(t *testing.T) {
+	compiler, err := exec.LookPath("cc")
+	if err != nil {
+		compiler, err = exec.LookPath("gcc")
+	}
+	if err != nil {
+		t.Skip("no C compiler available")
+	}
+	tmpRoot := t.TempDir()
+	tmpDir := filepath.Join(tmpRoot, "tmp")
+	if err := os.MkdirAll(tmpDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	pkgRoot := t.TempDir()
+	pkgDir := filepath.Join(pkgRoot, "pkg")
+	if err := os.MkdirAll(pkgDir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	tmpInc := filepath.Join(tmpDir, "config.inc")
+	if err := os.WriteFile(tmpInc, []byte("#define CGO_PROBE_VALUE 2\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	tmpParentInc := filepath.Join(tmpRoot, "parent.inc")
+	if err := os.WriteFile(tmpParentInc, []byte("#define CGO_PROBE_PARENT 2\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	pkgInc := filepath.Join(pkgDir, "config.inc")
+	if err := os.WriteFile(pkgInc, []byte("#define CGO_PROBE_VALUE 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	pkgParentInc := filepath.Join(pkgRoot, "parent.inc")
+	if err := os.WriteFile(pkgParentInc, []byte("#define CGO_PROBE_PARENT 1\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(pkgDir, "probe.go")
+	src := "package p\n\n/*\n#include \"config.inc\"\n#include \"../parent.inc\"\n*/\nimport \"C\"\n"
+	if err := os.WriteFile(file, []byte(src), 0666); err != nil {
+		t.Fatal(err)
+	}
+	compilers := [][]string{{compiler}}
+	if zig, err := exec.LookPath("zig"); err == nil {
+		compilers = append(compilers, []string{zig, "cc"})
+	}
+	for _, cc := range compilers {
+		t.Run(strings.Join(cc, " "), func(t *testing.T) {
+			t.Setenv("TMPDIR", tmpDir)
+			probe := &cgoProbe{dir: pkgDir, paths: make(map[string]bool)}
+			if !probe.preamble(cc, nil, nil, file) {
+				t.Fatalf("preamble probe failed for %s", file)
+			}
+			if !probe.paths[tmpInc] {
+				t.Fatalf("probe paths %v do not contain %s, want TMPDIR copy to win matching cgo's temp-file lookup", probe.paths, tmpInc)
+			}
+			if !probe.paths[tmpParentInc] {
+				t.Fatalf("probe paths %v do not contain %s, want TMPDIR parent copy to win matching cgo's temp-file lookup", probe.paths, tmpParentInc)
+			}
+			if probe.paths[pkgInc] {
+				t.Fatalf("probe paths %v contain %s, want TMPDIR copy %s to win matching cgo's temp-file lookup", probe.paths, pkgInc, tmpInc)
+			}
+			if probe.paths[pkgParentInc] {
+				t.Fatalf("probe paths %v contain %s, want TMPDIR parent copy %s to win matching cgo's temp-file lookup", probe.paths, pkgParentInc, tmpParentInc)
+			}
+		})
+	}
+}
+
+func TestCgoInputHashRejectsHasIncludeNext(t *testing.T) {
+	pkgDir := t.TempDir()
+	includeDir := t.TempDir()
+	userDir := t.TempDir()
+	limits := filepath.Join(includeDir, "limits.h")
+	if err := os.WriteFile(limits, []byte("#if __has_include_next(<limits.h>)\n#endif\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	feature := filepath.Join(userDir, "feature.h")
+	if err := os.WriteFile(feature, []byte("#if __has_include_next(\"feature.inc\")\n#endif\n"), 0666); err != nil {
+		t.Fatal(err)
+	}
+	p := new(load.Package)
+	p.Dir = pkgDir
+	a := &Action{Package: p, Objdir: t.TempDir() + string(filepath.Separator)}
+	disk, err := cache.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disk.Close()
+	c := &cgoCache{disk: disk, build: a, inputs: make(map[string][cache.HashSize]byte)}
+	if e := c.entry(a, cache.NewHash(t.Name()+"/compiler"), map[string]bool{limits: true}); e != nil {
+		t.Errorf("entry accepted compiler header %s with __has_include_next", limits)
+	}
+	if e := c.entry(a, cache.NewHash(t.Name()+"/user"), map[string]bool{feature: true}); e != nil {
+		t.Errorf("entry accepted user header %s with __has_include_next", feature)
 	}
 }
 

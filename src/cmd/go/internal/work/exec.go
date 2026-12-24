@@ -353,7 +353,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		fmt.Fprintf(h, "CC=%q %q %q %q\n", ccExe, cppflags, cflags, ldflags)
 		// Include the C compiler tool ID so that if the C
 		// compiler changes we rebuild the package.
-		if ccID, _, err := b.gccToolID(ccExe[0], "c"); err == nil {
+		if ccID, _, err := b.gccToolIDArgs(ccExe, "c"); err == nil {
 			fmt.Fprintf(tools, "CC ID=%q\n", ccID)
 		} else {
 			fmt.Fprintf(tools, "CC ID ERROR=%q\n", err)
@@ -361,7 +361,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		if len(p.CXXFiles)+len(p.SwigCXXFiles) > 0 {
 			cxxExe := b.cxxExe()
 			fmt.Fprintf(h, "CXX=%q %q\n", cxxExe, cxxflags)
-			if cxxID, _, err := b.gccToolID(cxxExe[0], "c++"); err == nil {
+			if cxxID, _, err := b.gccToolIDArgs(cxxExe, "c++"); err == nil {
 				fmt.Fprintf(tools, "CXX ID=%q\n", cxxID)
 			} else {
 				fmt.Fprintf(tools, "CXX ID ERROR=%q\n", err)
@@ -370,7 +370,7 @@ func (b *Builder) buildActionIDWithHash(a *Action, fileHash func(string) string)
 		if len(p.FFiles) > 0 {
 			fcExe := b.fcExe()
 			fmt.Fprintf(h, "FC=%q %q\n", fcExe, fflags)
-			if fcID, _, err := b.gccToolID(fcExe[0], "f95"); err == nil {
+			if fcID, _, err := b.gccToolIDArgs(fcExe, "f95"); err == nil {
 				fmt.Fprintf(tools, "FC ID=%q\n", fcID)
 			} else {
 				fmt.Fprintf(tools, "FC ID ERROR=%q\n", err)
@@ -2912,20 +2912,22 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 	}
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
-	compilerID, cacheOK := b.gccCompilerID(compiler[0])
+	compilerID, cacheOK := b.gccCompilerIDArgs(compiler)
+	if _, reliable := compilerArgumentExes(compiler); !reliable {
+		cacheOK = false
+	}
 	argsWithoutOutput := logosFlagKeyArgs(cmdArgs[:len(cmdArgs)-1], b.WorkDir)
 	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
 	defer b.exec.Unlock()
-	if supported, ok := b.flagCache[flagID]; ok {
-		return supported
-	}
-	if b.flagCache == nil {
-		b.flagCache = make(map[cache.ActionID]bool)
-	}
-
 	if cacheOK {
+		if supported, ok := b.flagCache[flagID]; ok {
+			return supported
+		}
+		if b.flagCache == nil {
+			b.flagCache = make(map[cache.ActionID]bool)
+		}
 		if data, _, err := cache.GetBytes(cache.Default(), flagID); err == nil {
 			switch string(data) {
 			case "true", "false":
@@ -2965,9 +2967,9 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 			s = "true"
 		}
 		cache.PutBytes(cache.Default(), flagID, []byte(s))
+		b.flagCache[flagID] = supported
 	}
 
-	b.flagCache[flagID] = supported
 	return supported
 }
 
@@ -2982,31 +2984,146 @@ func statString(info os.FileInfo) string {
 // Other parts of cmd/go can use the id as a hash
 // of the installed compiler version.
 func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
+	return b.gccCompilerIDArgs([]string{compiler})
+}
+
+func compilerArgumentExes(compiler []string) ([]string, bool) {
+	for _, arg := range compiler {
+		switch executableBase(arg) {
+		case "ccache", "sccache", "distcc", "icecc", "gomacc":
+			return nil, false
+		}
+	}
+	if len(compiler) < 2 {
+		return nil, true
+	}
+
+	var searchPath string
+	overridden := false
+	for _, arg := range compiler[1:] {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		name, value, ok := strings.Cut(arg, "=")
+		if !ok {
+			continue
+		}
+		if name == "" {
+			return nil, false
+		}
+		if name == "PATH" {
+			searchPath = value
+			overridden = true
+		}
+	}
+
+	var exes []string
+	for _, arg := range compiler[1:] {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if _, _, ok := strings.Cut(arg, "="); ok {
+			continue
+		}
+		var path string
+		var err error
+		if overridden {
+			path, err = lookPathWith(searchPath, arg)
+		} else {
+			path, err = exec.LookPath(arg)
+		}
+		if err == nil {
+			exes = append(exes, path)
+		}
+	}
+
+	str.Uniq(&exes)
+
+	reliable := !overridden
+	if len(exes) > 0 {
+		exe, err := exec.LookPath(compiler[0])
+		if err != nil {
+			exe = compiler[0]
+		}
+		if base := executableBase(exe); base != "env" && base != "zig" {
+			reliable = false
+		}
+	}
+	return exes, reliable
+}
+
+func executableBase(path string) string {
+	return strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".exe")
+}
+
+func lookPathWith(searchPath, file string) (string, error) {
+	if strings.Contains(file, "/") || strings.Contains(file, "\\") {
+		return exec.LookPath(file)
+	}
+	for _, dir := range filepath.SplitList(searchPath) {
+		if dir == "" {
+			dir = "."
+		}
+		path := filepath.Join(dir, file)
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		if !info.IsDir() && info.Mode()&0111 != 0 {
+			return path, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
+func (b *Builder) gccCompilerIDArgs(compiler []string) (id cache.ActionID, ok bool) {
 	// We use the background shell for operations here because, while this is
 	// triggered by some Action, it's not really about that Action, and often we
 	// just get the results from the global cache.
 	sh := b.BackgroundShell()
 
 	if cfg.BuildN {
-		sh.ShowCmd(b.WorkDir, "%s || true", joinUnambiguously([]string{compiler, "--version"}))
+		sh.ShowCmd(b.WorkDir, "%s || true", joinUnambiguously(str.StringList(compiler, "--version")))
 		return cache.ActionID{}, false
 	}
 
 	b.exec.Lock()
 	defer b.exec.Unlock()
 
-	if id, ok := b.gccCompilerIDCache[compiler]; ok {
-		return id, ok
+	exe, err := pathcache.LookPath(compiler[0])
+	if err != nil {
+		return cache.ActionID{}, false
+	}
+
+	wrappedExes, reliable := compilerArgumentExes(compiler)
+	var wrappedInfo bytes.Buffer
+	for _, path := range wrappedExes {
+		info, err := os.Stat(path)
+		if err != nil {
+			return cache.ActionID{}, false
+		}
+		fmt.Fprintf(&wrappedInfo, "%q %q\n", path, statString(info))
+	}
+
+	compilerKey := strings.Join(logosFlagKeyArgs(compiler, b.WorkDir), "\x00")
+	cacheKey := exe + "\x00" + compilerKey
+	cacheKey += wrappedInfo.String()
+	if reliable {
+		if id, ok := b.gccCompilerIDCache[cacheKey]; ok {
+			return id, ok
+		}
 	}
 	remember := func(id cache.ActionID) (cache.ActionID, bool) {
-		if b.gccCompilerIDCache == nil {
-			b.gccCompilerIDCache = make(map[string]cache.ActionID)
+		if reliable {
+			if b.gccCompilerIDCache == nil {
+				b.gccCompilerIDCache = make(map[string]cache.ActionID)
+			}
+			b.gccCompilerIDCache[cacheKey] = id
 		}
-		b.gccCompilerIDCache[compiler] = id
 		return id, true
 	}
 
-	// We hash the compiler's full path to get a cache entry key.
+	// We hash the compiler invocation to get a cache entry key.
 	// That cache entry holds a validation description,
 	// which is of the form:
 	//
@@ -3020,32 +3137,32 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	//
 	// Otherwise, we compute a new validation description
 	// and compiler id (below).
-	exe, err := pathcache.LookPath(compiler)
-	if err != nil {
-		return cache.ActionID{}, false
-	}
-
 	h := cache.NewHash("gccCompilerID")
-	fmt.Fprintf(h, "gccCompilerID %q", exe)
+	fmt.Fprintf(h, "gccCompilerID %q %q", exe, compilerKey)
+	if wrappedInfo.Len() > 0 {
+		fmt.Fprintf(h, "\nwrapped %s", wrappedInfo.String())
+	}
 	key := h.Sum()
-	data, _, err := cache.GetBytes(cache.Default(), key)
-	if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
-		stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
-		if len(stats) != 2 && len(stats) != 4 {
-			goto Miss
-		}
-		if stats[0] != exe || len(stats) == 4 && stats[2] == exe {
-			goto Miss
-		}
-		for i := 0; i < len(stats); i += 2 {
-			info, err := os.Stat(stats[i])
-			if err != nil || statString(info) != stats[i+1] {
+	if reliable {
+		data, _, err := cache.GetBytes(cache.Default(), key)
+		if n := len(data) - len(id); err == nil && n > 0 && data[n-1] == 0 {
+			stats := strings.SplitN(string(data[:n-1]), "\x00", 5)
+			if len(stats) != 2 && len(stats) != 4 {
 				goto Miss
 			}
+			if stats[0] != exe || len(stats) == 4 && stats[2] == exe {
+				goto Miss
+			}
+			for i := 0; i < len(stats); i += 2 {
+				info, err := os.Stat(stats[i])
+				if err != nil || statString(info) != stats[i+1] {
+					goto Miss
+				}
+			}
+			copy(id[:], data[n:])
+			return remember(id)
+		Miss:
 		}
-		copy(id[:], data[n:])
-		return remember(id)
-	Miss:
 	}
 
 	// Validation failed. Compute a new description (in buf) and compiler ID (in h).
@@ -3053,7 +3170,7 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	// The first one is the compiler executable we invoke.
 	// The second is the underlying compiler as reported by -###
 	// (see b.gccToolID implementation in buildid.go).
-	toolID, exe2, err := b.gccToolID(compiler, "c")
+	toolID, exe2, err := b.gccToolIDArgs(compiler, "c")
 	if err != nil {
 		return cache.ActionID{}, false
 	}
@@ -3079,7 +3196,9 @@ func (b *Builder) gccCompilerID(compiler string) (id cache.ActionID, ok bool) {
 	}
 	buf.Write(id[:])
 
-	cache.PutBytes(cache.Default(), key, buf.Bytes())
+	if reliable {
+		cache.PutBytes(cache.Default(), key, buf.Bytes())
+	}
 	return remember(id)
 }
 

@@ -206,12 +206,48 @@ func (b *Builder) toolID(name string) string {
 // to detect changes in the underlying compiler. The returned exe can be empty,
 // which means to rely only on the id.
 func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
+	return b.gccToolIDArgs([]string{name}, language)
+}
+
+func gccToolIDKey(compiler []string, language string) string {
+	if len(compiler) == 0 {
+		return ""
+	}
+	wrapped, reliable := compilerArgumentExes(compiler)
+	if !reliable {
+		return ""
+	}
+	exe, err := exec.LookPath(compiler[0])
+	if err != nil {
+		return ""
+	}
+	paths := append([]string{exe}, wrapped...)
+	str.Uniq(&paths)
+	var key strings.Builder
+	key.WriteString(strings.Join(compiler, "\x00") + "." + language)
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if err != nil {
+			return ""
+		}
+		key.WriteString("\x00")
+		key.WriteString(path)
+		key.WriteString("\x00")
+		key.WriteString(statString(info))
+	}
+	return key.String()
+}
+
+func (b *Builder) gccToolIDArgs(compiler []string, language string) (id, exe string, err error) {
 	//TODO: Use par.Cache instead of a mutex and a map. See Builder.toolID.
-	key := name + "." + language
-	b.id.Lock()
-	id = b.gccToolIDCache[key]
-	exe = b.gccToolIDCache[key+".exe"]
-	b.id.Unlock()
+	name := strings.Join(compiler, " ")
+	key := gccToolIDKey(compiler, language)
+	if key != "" {
+		b.id.Lock()
+		id = b.gccToolIDCache[key]
+		exe = b.gccToolIDCache[key+".exe"]
+		b.id.Unlock()
+	}
 
 	if id != "" {
 		return id, exe, nil
@@ -220,7 +256,7 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 	// Invoke the driver with -### to see the subcommands and the
 	// version strings. Use -x to set the language. Pretend to
 	// compile an empty file on standard input.
-	cmdline := str.StringList(cfg.BuildToolexec, name, "-###", "-x", language, "-c", "-")
+	cmdline := str.StringList(cfg.BuildToolexec, compiler, "-###", "-x", language, "-c", "-")
 	cmd := b.backgroundSh.command(cmdline[0], cmdline[1:]...)
 	// Force untranslated output so that we see the string "version".
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
@@ -299,10 +335,12 @@ func (b *Builder) gccToolID(name, language string) (id, exe string, err error) {
 		}
 	}
 
-	b.id.Lock()
-	b.gccToolIDCache[key] = id
-	b.gccToolIDCache[key+".exe"] = exe
-	b.id.Unlock()
+	if key != "" {
+		b.id.Lock()
+		b.gccToolIDCache[key] = id
+		b.gccToolIDCache[key+".exe"] = exe
+		b.id.Unlock()
+	}
 
 	return id, exe, nil
 }

@@ -221,7 +221,8 @@ func (c *cgoCache) finish(a *Action) error {
 
 func (c *cgoCache) entry(a *Action, h *cache.Hash, paths map[string]bool) *cgoEntry {
 	e := &cgoEntry{cache: c, files: make(map[string][cache.HashSize]byte)}
-	for _, path := range slices.Sorted(maps.Keys(paths)) {
+	pathList := slices.Sorted(maps.Keys(paths))
+	for _, path := range pathList {
 		if fsys.Replaced(path) {
 			return c.untracked()
 		}
@@ -256,21 +257,85 @@ func cgoInputHash(path string) ([cache.HashSize]byte, bool) {
 	if err != nil {
 		return [cache.HashSize]byte{}, false
 	}
-	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
-		if bytes.Contains(src, []byte(untracked)) {
-			return [cache.HashSize]byte{}, false
-		}
+	if cgoUntrackedInputBytes(src) {
+		return [cache.HashSize]byte{}, false
 	}
 	return sha256.Sum256(src), true
 }
 
 func cgoUnsafeInputText(src string) bool {
-	for _, untracked := range []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed", "__has_include"} {
-		if strings.Contains(src, untracked) {
+	return cgoUntrackedInputText(src)
+}
+
+var cgoUntrackedInputTokens = []string{".incbin", "__DATE__", "__TIME__", "__TIMESTAMP__", "#embed"}
+
+func cgoUntrackedInputTokensMatch(src []byte) bool {
+	for _, token := range cgoUntrackedInputTokens {
+		if bytes.Contains(src, []byte(token)) {
 			return true
 		}
 	}
 	return false
+}
+
+func cgoUntrackedInputBytes(src []byte) bool {
+	if cgoUntrackedInputTokensMatch(src) {
+		return true
+	}
+	return cgoHasIdentifierTokenBytes(src, []byte("__has_include")) ||
+		cgoHasIdentifierTokenBytes(src, []byte("__has_include_next"))
+}
+
+func cgoUntrackedInputText(src string) bool {
+	for _, token := range cgoUntrackedInputTokens {
+		if strings.Contains(src, token) {
+			return true
+		}
+	}
+	return cgoHasIdentifierTokenString(src, "__has_include") ||
+		cgoHasIdentifierTokenString(src, "__has_include_next")
+}
+
+func cgoHasIdentifierTokenBytes(src, token []byte) bool {
+	if len(token) == 0 {
+		return false
+	}
+	for len(src) >= len(token) {
+		i := bytes.Index(src, token)
+		if i < 0 {
+			return false
+		}
+		before := i == 0 || !cgoIdentifierByte(src[i-1])
+		after := i+len(token) >= len(src) || !cgoIdentifierByte(src[i+len(token)])
+		if before && after {
+			return true
+		}
+		src = src[i+1:]
+	}
+	return false
+}
+
+func cgoHasIdentifierTokenString(src, token string) bool {
+	if len(token) == 0 {
+		return false
+	}
+	for len(src) >= len(token) {
+		i := strings.Index(src, token)
+		if i < 0 {
+			return false
+		}
+		before := i == 0 || !cgoIdentifierByte(src[i-1])
+		after := i+len(token) >= len(src) || !cgoIdentifierByte(src[i+len(token)])
+		if before && after {
+			return true
+		}
+		src = src[i+1:]
+	}
+	return false
+}
+
+func cgoIdentifierByte(b byte) bool {
+	return b == '_' || ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z') || ('0' <= b && b <= '9')
 }
 
 func (c *cgoCache) untracked() *cgoEntry {
@@ -432,26 +497,34 @@ func writeCgoComments(text *strings.Builder, group *ast.CommentGroup) {
 }
 
 func (p *cgoProbe) preamble(cc, machine, options []string, file string) bool {
-	f, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly|parser.ParseComments|parser.SkipObjectResolution)
+	parsed, err := parser.ParseFile(token.NewFileSet(), file, nil, parser.ImportsOnly|parser.ParseComments|parser.SkipObjectResolution)
 	if err != nil {
 		return false
 	}
 	var text strings.Builder
-	for line := range strings.Lines(cgoPreamble(f)) {
+	for line := range strings.Lines(cgoPreamble(parsed)) {
 		if s := strings.TrimSpace(line); strings.HasPrefix(s, "#cgo ") || strings.HasPrefix(s, "#cgo\t") {
 			line = "\n"
 		}
 		text.WriteString(line)
 	}
-	return p.dependenciesInput(str.StringList(cc, machine, options, "-x", "c"), "-", []byte(text.String()))
+	f, err := os.CreateTemp("", "cgo-gcc-input-*.c")
+	if err != nil {
+		return false
+	}
+	defer os.Remove(f.Name())
+	if _, err := f.WriteString(text.String()); err != nil {
+		f.Close()
+		return false
+	}
+	if err := f.Close(); err != nil {
+		return false
+	}
+	return p.dependencies(str.StringList(cc, options, machine, "-I", ".", "-x", "c"), f.Name())
 }
 
 func (p *cgoProbe) dependencies(args []string, source string) bool {
-	return p.dependenciesInput(args, source, nil)
-}
-
-func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte) bool {
-	if strings.HasPrefix(source, "@") || (strings.HasPrefix(source, "-") && !(source == "-" && input != nil)) {
+	if strings.HasPrefix(source, "@") || strings.HasPrefix(source, "-") {
 		return false
 	}
 	filtered := make([]string, 0, len(args))
@@ -466,9 +539,6 @@ func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte)
 	cmd := exec.Command(args[0], append(args[1:], "-M", "-MT", "cgo", source)...)
 	cmd.Dir = p.dir
 	cmd.Env = append(cmd.Environ(), p.env...)
-	if input != nil {
-		cmd.Stdin = bytes.NewReader(input)
-	}
 	out, err := cmd.Output()
 	if err != nil {
 		return false
@@ -477,15 +547,13 @@ func (p *cgoProbe) dependenciesInput(args []string, source string, input []byte)
 	if !ok {
 		return false
 	}
-	if input == nil {
-		if deps[0] != source {
-			return false
-		}
-		if len(deps) == 1 && filepath.IsAbs(source) {
-			return false
-		}
-		deps = deps[1:]
+	if deps[0] != source {
+		return false
 	}
+	if len(deps) == 1 && filepath.IsAbs(source) {
+		return false
+	}
+	deps = deps[1:]
 	for _, name := range deps {
 		path := filepath.Clean(mkAbs(p.dir, name))
 		if !filepath.IsAbs(path) {
@@ -525,7 +593,9 @@ func cgoDependencyNames(rule string) ([]string, bool) {
 }
 
 func (e *cgoEntry) unchanged() bool {
-	for file, want := range e.files {
+	files := slices.Sorted(maps.Keys(e.files))
+	for _, file := range files {
+		want := e.files[file]
 		var sum [cache.HashSize]byte
 		if e.cache.build != nil {
 			var ok bool
