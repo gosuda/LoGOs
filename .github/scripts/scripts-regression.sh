@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Upstream regression for the ci.yml `scripts` job.
+# Upstream regression for the ci.yml `regression` job.
 # This file sets its own shell options, so the moved body behaves exactly
 # like the inline block whatever the step shell provides. No -u: bodies
 # expand variables the runner leaves empty.
