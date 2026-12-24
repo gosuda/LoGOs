@@ -236,14 +236,14 @@ func TestGccCompilerIDWrappedPathAssignment(t *testing.T) {
 	checkProbes("first", 1)
 	second := f.builder()
 	second.checkFlag(t, compiler, "-fdecision", true)
-	checkProbes("second", 1)
+	checkProbes("second", 2)
 	longerScript := script + "# changed wrapper\n"
 	if err := os.WriteFile(filepath.Join(toolDir, "fakecc"), []byte(longerScript), 0700); err != nil {
 		t.Fatal(err)
 	}
 	third := first
 	third.checkFlag(t, compiler, "-fdecision", true)
-	checkProbes("changed toolDir fakecc", 2)
+	checkProbes("changed toolDir fakecc", 3)
 }
 
 func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
@@ -297,6 +297,60 @@ func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
 	second := lookup("changed CCACHE_PATH", two, 3)
 	if second == first {
 		t.Fatalf("changed CCACHE_PATH returned first compiler ID %x", second)
+	}
+}
+
+func TestGccCompilerIDWrappedNonEnvReprobes(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	t.Setenv("GO_TEST_GCCID_DRIVER", "1")
+	t.Setenv("GO_TEST_GCCID_UNDERLYING", "")
+	for _, tc := range []struct {
+		dir     string
+		version string
+	}{
+		{"one", "gcc version 1.2.3"},
+		{"two", "gcc version 4.5.6"},
+	} {
+		dir := filepath.Join(root, tc.dir)
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		copyTestExecutable(t, filepath.Join(dir, "gcc"))
+		if err := os.WriteFile(filepath.Join(dir, "version"), []byte(tc.version), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrapper := filepath.Join(root, "nice")
+	script := "#!/bin/sh\ncompiler=$CCACHE_PATH/$1\nshift\nexec \"$compiler\" \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	wrapperBuilder := NewBuilder(root, nil)
+	t.Cleanup(func() { wrapperBuilder.Close() })
+	lookup := func(step, compilerDir string, wantTotal int64) cache.ActionID {
+		t.Helper()
+		t.Setenv("CCACHE_PATH", compilerDir)
+		id, ok := wrapperBuilder.gccCompilerIDArgs([]string{wrapper, "gcc"})
+		if !ok {
+			t.Fatalf("%s: gccCompilerIDArgs returned ok=false", step)
+		}
+		info, err := os.Stat("probes")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Size(); got != wantTotal {
+			t.Fatalf("%s: %d total probes, want %d", step, got, wantTotal)
+		}
+		return id
+	}
+	one := filepath.Join(root, "one")
+	two := filepath.Join(root, "two")
+	lookup("first wrapped compiler", one, 1)
+	second := lookup("same wrapped compiler again", one, 2)
+	third := lookup("changed CCACHE_PATH", two, 3)
+	if third == second {
+		t.Fatalf("changed CCACHE_PATH returned second compiler ID %x", third)
 	}
 }
 

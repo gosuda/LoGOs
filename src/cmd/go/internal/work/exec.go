@@ -2913,19 +2913,21 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 
 	// gccCompilerID acquires b.exec, so do before acquiring lock.
 	compilerID, cacheOK := b.gccCompilerIDArgs(compiler)
+	if _, reliable := compilerArgumentExes(compiler); !reliable {
+		cacheOK = false
+	}
 	argsWithoutOutput := logosFlagKeyArgs(cmdArgs[:len(cmdArgs)-1], b.WorkDir)
 	flagID := cache.Subkey(compilerID, fmt.Sprintf("gccSupportsFlag %d %t %q", len(compiler), link, argsWithoutOutput))
 
 	b.exec.Lock()
 	defer b.exec.Unlock()
-	if supported, ok := b.flagCache[flagID]; ok {
-		return supported
-	}
-	if b.flagCache == nil {
-		b.flagCache = make(map[cache.ActionID]bool)
-	}
-
 	if cacheOK {
+		if supported, ok := b.flagCache[flagID]; ok {
+			return supported
+		}
+		if b.flagCache == nil {
+			b.flagCache = make(map[cache.ActionID]bool)
+		}
 		if data, _, err := cache.GetBytes(cache.Default(), flagID); err == nil {
 			switch string(data) {
 			case "true", "false":
@@ -2965,9 +2967,9 @@ func (b *Builder) gccSupportsFlag(compiler []string, flag string) bool {
 			s = "true"
 		}
 		cache.PutBytes(cache.Default(), flagID, []byte(s))
+		b.flagCache[flagID] = supported
 	}
 
-	b.flagCache[flagID] = supported
 	return supported
 }
 
@@ -2989,45 +2991,59 @@ func compilerArgumentExes(compiler []string) ([]string, bool) {
 	if len(compiler) < 2 {
 		return nil, true
 	}
-	if compilerCacheLauncher(compiler[0]) {
-		return nil, false
-	}
-	if !envCommand(compiler[0]) {
-		return nil, true
-	}
-	searchPath := os.Getenv("PATH")
+
+	var searchPath string
+	overridden := false
 	for _, arg := range compiler[1:] {
 		if arg == "" || strings.HasPrefix(arg, "-") {
-			return nil, false
-		}
-		if name, value, ok := strings.Cut(arg, "="); ok {
-			if name == "" {
-				return nil, false
-			}
-			if name == "PATH" {
-				searchPath = value
-			}
 			continue
 		}
-		path, err := lookPathWith(searchPath, arg)
-		if err != nil || compilerCacheLauncher(path) {
+		name, value, ok := strings.Cut(arg, "=")
+		if !ok {
+			continue
+		}
+		if name == "" {
 			return nil, false
 		}
-		return []string{path}, true
+		if name == "PATH" {
+			searchPath = value
+			overridden = true
+		}
 	}
-	return nil, false
-}
 
-func envCommand(path string) bool {
-	return executableBase(path) == "env"
-}
-
-func compilerCacheLauncher(path string) bool {
-	switch executableBase(path) {
-	case "ccache", "sccache", "distcc", "icecc":
-		return true
+	var exes []string
+	for _, arg := range compiler[1:] {
+		if arg == "" || strings.HasPrefix(arg, "-") {
+			continue
+		}
+		if _, _, ok := strings.Cut(arg, "="); ok {
+			continue
+		}
+		var path string
+		var err error
+		if overridden {
+			path, err = lookPathWith(searchPath, arg)
+		} else {
+			path, err = exec.LookPath(arg)
+		}
+		if err == nil {
+			exes = append(exes, path)
+		}
 	}
-	return false
+
+	str.Uniq(&exes)
+
+	reliable := !overridden
+	if len(exes) > 0 {
+		exe, err := exec.LookPath(compiler[0])
+		if err != nil {
+			exe = compiler[0]
+		}
+		if base := executableBase(exe); base != "env" && base != "zig" {
+			reliable = false
+		}
+	}
+	return exes, reliable
 }
 
 func executableBase(path string) string {
