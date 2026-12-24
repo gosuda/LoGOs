@@ -3086,14 +3086,18 @@ func (b *Builder) gccCompilerIDArgs(compiler []string) (id cache.ActionID, ok bo
 	compilerKey := strings.Join(logosFlagKeyArgs(compiler, b.WorkDir), "\x00")
 	cacheKey := exe + "\x00" + compilerKey
 	cacheKey += wrappedInfo.String()
-	if id, ok := b.gccCompilerIDCache[cacheKey]; ok {
-		return id, ok
+	if reliable {
+		if id, ok := b.gccCompilerIDCache[cacheKey]; ok {
+			return id, ok
+		}
 	}
 	remember := func(id cache.ActionID) (cache.ActionID, bool) {
-		if b.gccCompilerIDCache == nil {
-			b.gccCompilerIDCache = make(map[string]cache.ActionID)
+		if reliable {
+			if b.gccCompilerIDCache == nil {
+				b.gccCompilerIDCache = make(map[string]cache.ActionID)
+			}
+			b.gccCompilerIDCache[cacheKey] = id
 		}
-		b.gccCompilerIDCache[cacheKey] = id
 		return id, true
 	}
 

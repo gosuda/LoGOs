@@ -272,12 +272,12 @@ func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
 	if err := os.WriteFile(ccache, []byte(script), 0755); err != nil {
 		t.Fatal(err)
 	}
+	ccacheBuilder := NewBuilder(root, nil)
+	t.Cleanup(func() { ccacheBuilder.Close() })
 	lookup := func(step, compilerDir string, wantTotal int64) cache.ActionID {
 		t.Helper()
 		t.Setenv("CCACHE_PATH", compilerDir)
-		b := NewBuilder(root, nil)
-		t.Cleanup(func() { b.Close() })
-		id, ok := b.gccCompilerIDArgs([]string{ccache, "gcc"})
+		id, ok := ccacheBuilder.gccCompilerIDArgs([]string{ccache, "gcc"})
 		if !ok {
 			t.Fatalf("%s: gccCompilerIDArgs returned ok=false", step)
 		}
@@ -293,7 +293,7 @@ func TestGccCompilerIDCacheLauncherReprobes(t *testing.T) {
 	one := filepath.Join(root, "one")
 	two := filepath.Join(root, "two")
 	first := lookup("first ccache compiler", one, 1)
-	lookup("same ccache compiler in a new process", one, 2)
+	lookup("same ccache compiler again", one, 2)
 	second := lookup("changed CCACHE_PATH", two, 3)
 	if second == first {
 		t.Fatalf("changed CCACHE_PATH returned first compiler ID %x", second)
