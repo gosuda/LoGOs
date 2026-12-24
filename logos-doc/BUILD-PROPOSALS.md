@@ -430,8 +430,22 @@ Compatibility gaps:
   wrapper object does not link. A library object with a different signature is
   not detected.
 
-The `zig cc` comparison and the separate generation and consumer build costs
-are not yet measured. No invocation latency is claimed.
+On one Linux amd64 host (Intel Xeon Gold 6138), wall times with cold Go build caches were:
+
+| Step | Median | Range |
+|---|---:|---:|
+| Generate declarations, trampolines and `.syso` with `go run` (includes compiling the generator) | 9.44 s | 9.36 s to 9.66 s (3 runs) |
+| Build the generated consumer with `CC=/bin/false` and `CGO_ENABLED=0` | 7.58 s | 7.57 s to 8.48 s (3 runs) |
+| Build the conventional cgo control with `cc` | 9.37 s | 9.00 s to 9.64 s (3 runs) |
+| Build the conventional cgo control with `zig cc` | 21.96 s | 21.08 s to 22.77 s (3 runs) |
+
+Note: The `zig cc` row also started with cold Zig caches.
+
+With a warm Go build cache, generation took a 0.52 s median (0.46 s to
+0.52 s, 5 runs) and the generated consumer build took 0.49 s (0.45 s to
+0.50 s, 5 runs). All three executables produced the same output.
+
+These are build costs, not invocation latency; no per-call latency is claimed.
 
 ### [#434](https://github.com/gosuda/LoGOs/issues/434) Establish a matched nocallback latency baseline
 
