@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd
+//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd || windows
 
 package work
 
@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
-	"syscall"
 	"time"
 
 	"cmd/go/internal/base"
@@ -290,66 +289,85 @@ func lockArchive(ctx context.Context, dir string, id cache.ActionID, deadline ti
 			return nil, context.Canceled
 		default:
 		}
-		if err := os.MkdirAll(filepath.Dir(name), 0777); err != nil {
+		if err := os.MkdirAll(filepath.Dir(name), 0o777); err != nil {
 			return nil, err
 		}
-		f, err := os.OpenFile(name, os.O_CREATE|os.O_RDWR, 0666)
+		f, err := openArchiveClaim(name)
 		if err != nil {
-			return nil, err
+			if !isArchiveClaimTransient(err) {
+				return nil, err
+			}
+			ok, waitErr := backoffArchiveClaim(ctx, deadline, &backoff)
+			if !ok {
+				return nil, waitErr
+			}
+			continue
 		}
 		owned, err := waitArchiveLock(ctx, f, deadline)
 		if !owned {
-			f.Close()
+			_ = f.Close()
 			return nil, err
 		}
 		held, err1 := f.Stat()
 		if err1 != nil {
-			f.Close()
+			unlockArchive(f)
+			_ = f.Close()
 			return nil, err1
 		}
-		current, err2 := os.Stat(name)
-		if err2 != nil && !errors.Is(err2, os.ErrNotExist) {
-			f.Close()
+		current, err2 := statArchiveClaim(name)
+		if err2 != nil && !isArchiveClaimGone(err2) {
+			unlockArchive(f)
+			_ = f.Close()
 			return nil, err2
 		}
 		if err2 != nil || !os.SameFile(held, current) {
-			// Stale inode: close and reopen the claim path after backing off.
-			f.Close()
-			delay := backoff + rand.N(backoff)
-			backoff = min(2*backoff, 20*time.Millisecond)
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				return nil, nil
-			}
-			delay = min(delay, remaining)
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return nil, ctx.Err()
-			case <-base.Interrupted:
-				timer.Stop()
-				return nil, context.Canceled
-			case <-timer.C:
+			// Stale inode: unlock, close, and reopen the claim path after backing off.
+			unlockArchive(f)
+			_ = f.Close()
+			ok, waitErr := backoffArchiveClaim(ctx, deadline, &backoff)
+			if !ok {
+				return nil, waitErr
 			}
 			continue
 		}
 		return func() {
-			os.Remove(name)
-			f.Close()
+			_ = removeArchiveClaim(name)
+			unlockArchive(f)
+			_ = f.Close()
 		}, nil
+	}
+}
+
+func backoffArchiveClaim(ctx context.Context, deadline time.Time, backoff *time.Duration) (bool, error) {
+	delay := *backoff + rand.N(*backoff)
+	*backoff = min(2*(*backoff), 20*time.Millisecond)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return false, nil
+	}
+	delay = min(delay, remaining)
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false, ctx.Err()
+	case <-base.Interrupted:
+		timer.Stop()
+		return false, context.Canceled
+	case <-timer.C:
+		return true, nil
 	}
 }
 
 func waitArchiveLock(ctx context.Context, f *os.File, deadline time.Time) (bool, error) {
 	var timer *time.Timer
 	for backoff := time.Millisecond; ; backoff = min(2*backoff, 20*time.Millisecond) {
-		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
-		if err == nil {
-			return true, nil
-		}
-		if err != syscall.EWOULDBLOCK && err != syscall.EINTR {
+		locked, err := tryLockArchive(f)
+		if err != nil {
 			return false, err
+		}
+		if locked {
+			return true, nil
 		}
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
