@@ -167,6 +167,7 @@ type schemaBuilder struct {
 var reservedTypeNames = map[string]bool{
 	"LogosGoError":     true,
 	"LogosGoException": true,
+	"LogosRuntime":     true,
 }
 
 func buildSchema(loaded *loadedPackage) (*Schema, error) {

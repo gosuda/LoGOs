@@ -47,7 +47,10 @@ func generateModuleMap(cModule string) []byte {
 	return fmt.Appendf(nil, "module %s {\n    header %q\n    export *\n}\n", cModule, cModule+".h")
 }
 
-func generateSwift(schema *Schema, cModule, symPrefix string) []byte {
+func generateSwift(schema *Schema, cModule, symPrefix string, profile mobileProfile) []byte {
+	if profile == "" {
+		profile = mobileProfileApp
+	}
 	e := &swiftEmitter{
 		schema:    schema,
 		cModule:   cModule,
@@ -78,7 +81,13 @@ func generateSwift(schema *Schema, cModule, symPrefix string) []byte {
 		sw.WriteString(e.types.String())
 	}
 	fmt.Fprintf(&sw, "\npublic enum %s {\n%s}\n", schema.APIName, e.api.String())
-	fmt.Fprintf(&sw, swiftBaseRuntime, symPrefix, symPrefix)
+	sw.WriteString(swiftRuntimeControls)
+	obsHook := ""
+	if profile != mobileProfileNone {
+		fmt.Fprintf(&sw, swiftMemoryObserverRuntime, symPrefix, symPrefix)
+		obsHook = "    _ = _logosMemoryObserver\n"
+	}
+	fmt.Fprintf(&sw, swiftBaseRuntime, obsHook, symPrefix, symPrefix)
 	if schema.HasAsync || schema.HasStream {
 		sw.WriteString(swiftDetachedRuntime)
 	}
@@ -942,7 +951,7 @@ private final class _LogosReader: @unchecked Sendable {
 }
 
 private func _logosRawCall(_ op: Int32, _ token: Int64, _ input: [UInt8]) -> [UInt8] {
-    var outLen: Int32 = 0
+%s    var outLen: Int32 = 0
     let outPtr: UnsafeMutableRawPointer? = input.withUnsafeBytes { raw in
         let ptr = raw.count == 0 ? nil : UnsafeMutableRawPointer(mutating: raw.baseAddress)
         return %s_Call(op, token, ptr, Int32(raw.count), &outLen)
@@ -1265,4 +1274,39 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
         }
     }
 }
+`
+
+const swiftRuntimeControls = `
+public enum LogosRuntime {
+    public static func trimMemory() {
+        _ = _logosRawCall(-7, 0, [])
+    }
+}
+`
+
+const swiftMemoryObserverRuntime = `
+private final class _LogosMemoryPressureBox: @unchecked Sendable {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+    private let source: DispatchSourceMemoryPressure
+#endif
+
+    init() {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+        let src = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        src.setEventHandler {
+            var outLen: Int32 = 0
+            if let outPtr = %s_Call(-7, 0, nil, 0, &outLen) {
+                %s_Free(outPtr)
+            }
+        }
+        src.activate()
+        self.source = src
+#endif
+    }
+}
+
+private let _logosMemoryObserver = _LogosMemoryPressureBox()
 `
