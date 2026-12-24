@@ -194,7 +194,7 @@ func TestGccCompilerIDWrappedPath(t *testing.T) {
 	second.checkFlag(t, compiler, "-fdecision", true)
 	checkProbes("second", 1)
 	t.Setenv("PATH", dirB+string(os.PathListSeparator)+originalPATH)
-	third := f.builder()
+	third := first
 	third.checkFlag(t, compiler, "-fdecision", true)
 	checkProbes("switched PATH", 2)
 }
@@ -240,7 +240,7 @@ func TestGccCompilerIDWrappedPathAssignment(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(toolDir, "fakecc"), []byte(longerScript), 0700); err != nil {
 		t.Fatal(err)
 	}
-	third := f.builder()
+	third := first
 	third.checkFlag(t, compiler, "-fdecision", true)
 	checkProbes("changed toolDir fakecc", 2)
 }
