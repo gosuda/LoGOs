@@ -500,6 +500,39 @@ func isValueOfCall(call *ir.CallExpr) bool {
 	return ok && fn.Class == ir.PFUNC && types.ReflectSymName(fn.Sym()) == "ValueOf"
 }
 
+// visitExecOrder traverses root like ir.Any, except each node's Init list is
+// visited before the node itself so pre-order Init statements appear before
+// the expression or statement that consumes them.
+func visitExecOrder(root ir.Node, cond func(ir.Node) bool) bool {
+	if root == nil {
+		return false
+	}
+	var visit func(ir.Node) bool
+	visit = func(n ir.Node) bool {
+		init := n.Init()
+		for _, s := range init {
+			if s != nil && visit(s) {
+				return true
+			}
+		}
+		if cond(n) {
+			return true
+		}
+		initIdx := 0
+		return ir.DoChildren(n, func(c ir.Node) bool {
+			for initIdx < len(init) && init[initIdx] == nil {
+				initIdx++
+			}
+			if initIdx < len(init) && c == init[initIdx] {
+				initIdx++
+				return false
+			}
+			return visit(c)
+		})
+	}
+	return visit(root)
+}
+
 // findAssignRHS returns the value stored in recv by its reaching
 // definition at before, and the assignment that stored it: the last
 // assignment preceding before in traversal order, provided it
@@ -513,7 +546,7 @@ func findAssignRHS(recv *ir.Name, before ir.Node) (ir.Node, ir.Node) {
 		return nil, nil
 	}
 	var rhs, assign ir.Node
-	ir.Any(ir.CurFunc, func(n ir.Node) bool {
+	visitExecOrder(ir.CurFunc, func(n ir.Node) bool {
 		if n == before {
 			return true
 		}
@@ -582,7 +615,7 @@ func gotoEntersBetween(assign, target ir.Node) bool {
 	var gotos []jump
 	labels := make(map[*types.Sym]int)
 	idx, ai, ti := 0, -1, -1
-	ir.Any(ir.CurFunc, func(n ir.Node) bool {
+	visitExecOrder(ir.CurFunc, func(n ir.Node) bool {
 		switch n {
 		case assign:
 			ai = idx
@@ -626,15 +659,15 @@ func dominatesInList(list ir.Nodes, assign, target ir.Node) bool {
 // dominatesInNode reports whether assign runs before every execution of
 // target inside n. A node's init list runs before the rest of the node.
 func dominatesInNode(n ir.Node, assign, target ir.Node) bool {
-	if n == target {
-		return false
-	}
 	init := n.Init()
 	if listContains(init, target) {
 		return dominatesInList(init, assign, target)
 	}
 	if runsInList(init, assign) {
 		return true
+	}
+	if n == target {
+		return false
 	}
 	for _, list := range childStmtLists(n) {
 		if listContains(list, target) {
@@ -693,7 +726,7 @@ func assignAfterTargetReaches(recv *ir.Name, target ir.Node) bool {
 	}
 	var postAssigns []ir.Node
 	idx, targetIdx := 0, -1
-	ir.Any(ir.CurFunc, func(n ir.Node) bool {
+	visitExecOrder(ir.CurFunc, func(n ir.Node) bool {
 		if n == target {
 			targetIdx = idx
 		}
