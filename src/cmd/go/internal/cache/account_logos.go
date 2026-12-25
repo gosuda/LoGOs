@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -240,7 +239,10 @@ func (s *usageScan) classify(child *scanEntry, shard, controlDir string) {
 		return
 	}
 	if name[:2] != shard {
-		s.MisplacedEntries++
+		if (suffix == "-a" && child.info.Mode().IsRegular()) ||
+			(suffix == "-d" && (child.info.Mode().IsRegular() || child.info.IsDir())) {
+			s.MisplacedEntries++
+		}
 		return
 	}
 	hex.Decode(child.id[:], []byte(name[:hexSize]))
@@ -288,7 +290,7 @@ func isControlChildFile(controlDir, name string) bool {
 
 func isPIDTokenFileName(name string) bool {
 	pidStr, rest, ok := strings.Cut(name, ".")
-	if !ok || pidStr == "" || rest == "" {
+	if !ok || !isASCIIDigits(pidStr) || pidStr[0] == '0' || rest == "" {
 		return false
 	}
 	pid, err := strconv.Atoi(pidStr)
@@ -296,29 +298,11 @@ func isPIDTokenFileName(name string) bool {
 }
 
 func isCanonicalOptionalMarkerName(name string) bool {
-	parts := strings.SplitN(name, "-", 6)
-	if len(parts) != 6 || len(parts[0]) != hexSize || !lowerHex(parts[0]) {
-		return false
-	}
-	if parts[1] != unknownOutputTag && (len(parts[1]) != hexSize || !lowerHex(parts[1])) {
-		return false
-	}
-	payload, err := parseOptionalCharge(parts[2])
+	m, token, err := parseOptionalMarkerName(name)
 	if err != nil {
 		return false
 	}
-	index, err := parseOptionalCharge(parts[3])
-	if err != nil {
-		return false
-	}
-	kind, err := strconv.Atoi(parts[4])
-	if err != nil || kind < int(optionalCopyArchive) || kind > int(optionalCopySighting) {
-		return false
-	}
-	if (payload == 0 && index == 0) || payload > math.MaxInt64-index {
-		return false
-	}
-	return parts[5] == optionalCommittedToken || isPIDTokenFileName(parts[5])
+	return m.committed || isPIDTokenFileName(token)
 }
 
 func isShardBuildClaimFile(shard, name string) bool {
@@ -368,9 +352,13 @@ func (s *usageScan) visit(dir *os.Root, child scanEntry) error {
 	return nil
 }
 
+func (s *usageScan) isManagedBucket(bucket *UsageCounts) bool {
+	return bucket == &s.Actions || bucket == &s.Payloads || bucket == &s.Executables
+}
+
 func (s *usageScan) regular(dir *os.Root, child scanEntry) error {
 	protected := false
-	if s.opts.IsProtected != nil {
+	if s.opts.IsProtected != nil && s.isManagedBucket(child.bucket) {
 		protected = s.opts.IsProtected(child.path, child.info)
 		if err := checkSample(child.info.Name(), child.info, dir.Lstat); err != nil {
 			return err

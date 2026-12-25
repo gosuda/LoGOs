@@ -306,7 +306,22 @@ func (m optionalMarker) name(token string) string {
 	return fmt.Sprintf("%x-%s-%d-%d-%d-%s", m.key, m.tag, m.payload, m.index, m.kind, token)
 }
 
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func parseOptionalCharge(s string) (int64, error) {
+	if !isASCIIDigits(s) || (len(s) > 1 && s[0] == '0') {
+		return 0, fmt.Errorf("invalid optional charge %q", s)
+	}
 	n, err := strconv.ParseInt(s, 10, 64)
 	if err != nil || n < 0 {
 		return 0, fmt.Errorf("invalid optional charge %q", s)
@@ -314,30 +329,45 @@ func parseOptionalCharge(s string) (int64, error) {
 	return n, nil
 }
 
-func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool, err error) {
-	parts := strings.SplitN(e.Name(), "-", 6)
-	if len(parts) != 6 || len(parts[0]) != hexSize || (parts[1] != unknownOutputTag && len(parts[1]) != hexSize) {
-		return m, false, fmt.Errorf("invalid optional reservation %q", e.Name())
+func parseOptionalMarkerName(name string) (m optionalMarker, token string, err error) {
+	parts := strings.SplitN(name, "-", 6)
+	if len(parts) != 6 || len(parts[0]) != hexSize || !lowerHex(parts[0]) {
+		return m, "", fmt.Errorf("invalid optional reservation %q", name)
+	}
+	if parts[1] != unknownOutputTag && (len(parts[1]) != hexSize || !lowerHex(parts[1])) {
+		return m, "", fmt.Errorf("invalid optional reservation %q", name)
 	}
 	if _, err := hex.Decode(m.key[:], []byte(parts[0])); err != nil {
-		return m, false, err
+		return m, "", err
 	}
 	m.tag = parts[1]
 	if m.payload, err = parseOptionalCharge(parts[2]); err != nil {
-		return m, false, err
+		return m, "", err
 	}
 	if m.index, err = parseOptionalCharge(parts[3]); err != nil {
-		return m, false, err
+		return m, "", err
 	}
 	kind, err := strconv.Atoi(parts[4])
-	if err != nil || kind < int(optionalCopyArchive) || kind > int(optionalCopySighting) {
-		return m, false, fmt.Errorf("invalid optional reservation %q", e.Name())
+	if err != nil || kind < int(optionalCopyArchive) || kind > int(optionalCopySighting) || strconv.Itoa(kind) != parts[4] {
+		return m, "", fmt.Errorf("invalid optional reservation %q", name)
 	}
 	m.kind = optionalCopyKind(kind)
 	if (m.payload == 0 && m.index == 0) || m.payload > math.MaxInt64-m.index {
-		return m, false, fmt.Errorf("invalid optional reservation %q", e.Name())
+		return m, "", fmt.Errorf("invalid optional reservation %q", name)
 	}
-	m.committed = parts[5] == optionalCommittedToken
+	token = parts[5]
+	if token == "" {
+		return m, "", fmt.Errorf("invalid optional reservation %q", name)
+	}
+	m.committed = token == optionalCommittedToken
+	return m, token, nil
+}
+
+func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool, err error) {
+	m, token, err := parseOptionalMarkerName(e.Name())
+	if err != nil {
+		return m, false, err
+	}
 	if m.committed {
 		return m, true, nil
 	}
@@ -345,7 +375,7 @@ func readOptionalMarker(dir string, e fs.DirEntry) (m optionalMarker, live bool,
 	if err != nil {
 		return m, false, err
 	}
-	if time.Since(info.ModTime()) > optionalPendingTTL && optionalOwnerGone(parts[5]) {
+	if time.Since(info.ModTime()) > optionalPendingTTL && optionalOwnerGone(token) {
 		return m, false, os.Remove(filepath.Join(dir, e.Name()))
 	}
 	return m, true, nil
