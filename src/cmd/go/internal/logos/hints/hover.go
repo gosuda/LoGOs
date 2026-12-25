@@ -10,10 +10,20 @@ import (
 )
 
 var siteTitle = map[string]string{
-	SiteTry:         "?",
-	SiteConstFor:    "const for",
-	SiteConstSwitch: "const switch",
-	SiteInterp:      `$"..."`,
+	SiteTry:          "?",
+	SiteConstFor:     "const for",
+	SiteConstSwitch:  "const switch",
+	SiteInterp:       `$"..."`,
+	SiteErrdefer:     "errdefer",
+	SiteScopeDefer:   "scope defer",
+	SiteCheckedDefer: "defer ...?",
+	SiteGoGroup:      "go group",
+	SiteCoalesce:     "??",
+	SiteOptSelect:    "?.",
+	SiteSwitchExpr:   "switch",
+	SiteLambda:       "=>",
+	SiteSpread:       "..",
+	SiteYield:        "yield",
 }
 
 func HoverAt(r *Report, file string, pos Position) *Hover {
@@ -27,7 +37,11 @@ func hoverAt(r *Report, file string, pos Position, plaintext bool) *Hover {
 	}
 	var best *Site
 	for i := range f.Sites {
-		if s := &f.Sites[i]; s.Range.holds(pos) && (best == nil || best.Range.Start.before(s.Range.Start)) {
+		s := &f.Sites[i]
+		if !s.Range.holds(pos) {
+			continue
+		}
+		if best == nil || best.Range.Start.before(s.Range.Start) || (s.Range.Start == best.Range.Start && s.Range.End.before(best.Range.End)) {
 			best = s
 		}
 	}

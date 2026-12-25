@@ -130,7 +130,12 @@ func (p *Proxy) request(ctx context.Context, m *message) {
 	}
 	path := requestPath(params)
 	switch m.Method {
-	case "textDocument/formatting", "textDocument/rangeFormatting", "textDocument/onTypeFormatting":
+	case "textDocument/formatting", "textDocument/rangeFormatting":
+		if isLogosPath(path) {
+			p.formatLogos(ctx, m, params, path)
+			return
+		}
+	case "textDocument/onTypeFormatting":
 		if isLogosPath(path) {
 			p.declineFormatting(m)
 			return

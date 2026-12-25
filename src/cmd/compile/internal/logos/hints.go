@@ -26,8 +26,18 @@ const (
 const (
 	SiteTry         = "try"
 	SiteConstFor    = "const_for"
-	SiteConstSwitch = "const_switch"
-	SiteInterp      = "interp"
+	SiteConstSwitch  = "const_switch"
+	SiteInterp       = "interp"
+	SiteErrdefer     = "errdefer"
+	SiteScopeDefer   = "scope_defer"
+	SiteCheckedDefer = "checked_defer"
+	SiteGoGroup      = "go_group"
+	SiteCoalesce     = "coalesce"
+	SiteOptSelect    = "opt_select"
+	SiteSwitchExpr   = "switch_expr"
+	SiteLambda       = "lambda"
+	SiteSpread       = "spread"
+	SiteYield        = "yield"
 )
 
 type HintPos struct {

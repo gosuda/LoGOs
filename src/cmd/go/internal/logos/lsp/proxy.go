@@ -49,6 +49,8 @@ type Options struct {
 	HintsJSON HintsJSONFunc
 
 	CodeActions CodeActionsFunc
+
+	Format FormatFunc
 }
 
 type virtDoc struct {

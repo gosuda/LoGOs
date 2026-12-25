@@ -51,7 +51,7 @@ func (p *parser) logosParen(keepParens, inType bool) (Expr, bool) {
 
 	if len(elems) == 1 && elems[0].name == nil {
 		e := elems[0].e
-		if !inType && p.tok == _Lbrace {
+		if !inType && (p.tok == _Lbrace || p.mode&keepParensMode != 0) {
 			keepParens = true
 		}
 		if inType || !keepParens {

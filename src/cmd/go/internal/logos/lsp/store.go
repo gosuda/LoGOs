@@ -561,7 +561,7 @@ type compileResult struct {
 
 func (p *Proxy) compile(ctx context.Context, dir string, buffers map[string][]byte) (compileResult, error) {
 	if tc, ok := p.opts.Compiler.(*toolchain); ok {
-		run, err := tc.load(ctx, dir, buffers)
+		run, err := tc.runOnce(ctx, dir, buffers)
 		if err != nil {
 			p.logf("lowering %s: %v", dir, err)
 			return compileResult{}, err

@@ -19,7 +19,7 @@ import (
 )
 
 var CmdLSP = &base.Command{
-	UsageLine: "logos lsp",
+	UsageLine: "logos lsp [--pedantic]",
 	Short:     "serve the language server protocol over stdio",
 	Long: `
 Lsp runs a Language Server Protocol server on standard input and output
@@ -61,6 +61,7 @@ func runLSP(ctx context.Context, cmd *base.Command, args []string) {
 		HintsJSON:   tc.Hints,
 		Hints:       hints.Serve,
 		CodeActions: codeActionsAdapter,
+		Format:      tc.Format,
 	})
 	if err != nil {
 		base.Fatalf("logos lsp: %v", err)
