@@ -61,6 +61,7 @@ func runLSP(ctx context.Context, cmd *base.Command, args []string) {
 		HintsJSON:   tc.Hints,
 		Hints:       hints.Serve,
 		CodeActions: codeActionsAdapter,
+		Format:      tc.Format,
 	})
 	if err != nil {
 		base.Fatalf("logos lsp: %v", err)

@@ -7,6 +7,8 @@ package lsp
 import (
 	"context"
 	"encoding/json"
+	"internal/testenv"
+	"strings"
 	"io"
 	"os"
 	"path/filepath"
@@ -554,7 +556,9 @@ func Read(path string) (string, error) {
 		t.Fatal("lowering origLgo failed")
 	}
 
-	t.Run("lgo formatting must not emit lowered Go", func(t *testing.T) {
+	t.Run("lgo formatting formats native LoGOs without emitting lowered Go", func(t *testing.T) {
+		testenv.MustHaveGoBuild(t)
+		const unformattedLgo = "package a\n\nimport \"os\"\n\nfunc Read(path string) (string, error) {\ndata:=os.ReadFile(path)?\nreturn string(data),nil\n}\n"
 		lowEdit := []any{
 			map[string]any{
 				"range":   Range{Start: Position{Line: 0, Character: 0}, End: Position{Line: 15, Character: 0}},
@@ -562,8 +566,11 @@ func Read(path string) (string, error) {
 			},
 		}
 		f := newFixture(t, map[string]string{
-			"a/a.lgo": origLgo,
+			"a/a.lgo": unformattedLgo,
 		}, fixtureOptions{
+			Tune: func(_ *fixture, o *Options) {
+				o.Format = newToolchain(testenv.GoToolPath(t)).Format
+			},
 			Script: func(root string) fakeScript {
 				return fakeScript{
 					Responses: map[string]json.RawMessage{
@@ -575,25 +582,29 @@ func Read(path string) (string, error) {
 
 		f.open("a/a.lgo", 1)
 
-		msg := f.client.callMessage("textDocument/formatting", map[string]any{
+		res := f.client.call("textDocument/formatting", map[string]any{
 			"textDocument": map[string]any{"uri": f.uri("a/a.lgo")},
 			"options":      map[string]any{"tabSize": 8, "insertSpaces": false},
 		})
-
-		if len(msg.Error) == 0 {
-			t.Fatalf("formatting on .lgo succeeded with result %s, want request failure -32803", msg.Result)
+		var edits []textEdit
+		if err := json.Unmarshal(res, &edits); err != nil {
+			t.Fatalf("unmarshaling formatting edits: %v (%s)", err, res)
 		}
-		var rerr struct {
-			Code int `json:"code"`
-		}
-		if err := json.Unmarshal(msg.Error, &rerr); err != nil {
-			t.Fatalf("unmarshaling formatting error: %v", err)
-		}
-		if rerr.Code != -32803 {
-			t.Errorf("formatting error code = %d, want -32803", rerr.Code)
+		if len(edits) == 0 || !strings.Contains(edits[0].NewText, "data := os.ReadFile(path)?") || strings.Contains(edits[0].NewText, "if ") {
+			t.Fatalf("formatting edits = %+v, want native LoGOs '?' preserved without lowered Go", edits)
 		}
 		if reqs := f.receivedMethod("textDocument/formatting"); len(reqs) != 0 {
-			t.Errorf("gopls got %d formatting requests for .lgo, want none refused before forwarding", len(reqs))
+			t.Errorf("gopls got %d formatting requests for .lgo, want 0", len(reqs))
+		}
+
+		onType := f.client.callMessage("textDocument/onTypeFormatting", map[string]any{
+			"textDocument": map[string]any{"uri": f.uri("a/a.lgo")},
+			"position":     Position{Line: 5, Character: 0},
+			"ch":           "\n",
+			"options":      map[string]any{"tabSize": 8, "insertSpaces": false},
+		})
+		if len(onType.Error) == 0 {
+			t.Fatalf("onTypeFormatting on .lgo succeeded with %s, want -32803", onType.Result)
 		}
 	})
 
