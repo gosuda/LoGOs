@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
-//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd
+//go:build darwin || dragonfly || freebsd || illumos || linux || netbsd || openbsd || windows
 
 package work
 
@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,7 +27,7 @@ import (
 
 func TestArchiveLockFullKey(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "00"), 0700); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "00"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	var id cache.ActionID
@@ -73,14 +74,18 @@ func TestArchiveLockCancelWait(t *testing.T) {
 
 func TestArchiveLockStaleInodeReopen(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Mkdir(filepath.Join(dir, "00"), 0700); err != nil {
+	if err := os.Mkdir(filepath.Join(dir, "00"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	var id cache.ActionID
 	name := filepath.Join(dir, "00", fmt.Sprintf("build-%x-a", id))
-	owner, err := lockedfile.Edit(name)
+	owner, err := openArchiveClaim(name)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if owned, err := waitArchiveLock(t.Context(), owner, time.Now().Add(5*time.Second)); !owned || err != nil {
+		_ = owner.Close()
+		t.Fatalf("claim owner lock: owned=%v err=%v", owned, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -102,7 +107,7 @@ func TestArchiveLockStaleInodeReopen(t *testing.T) {
 		}
 	}
 	// Barrier: wait until the waiter is blocked in waitArchiveLock on
-	// owner's inode. Owner still holds the flock, so the waiter cannot
+	// owner's inode. Owner still holds the lock, so the waiter cannot
 	// yet have passed the SameFile check.
 	buf := make([]byte, 4096)
 	barrierDeadline := time.Now().Add(10 * time.Second)
@@ -118,18 +123,21 @@ func TestArchiveLockStaleInodeReopen(t *testing.T) {
 		if time.Now().After(barrierDeadline) {
 			cancel()
 			result := drain()
-			owner.Close()
+			unlockArchive(owner)
+			_ = owner.Close()
 			t.Fatalf("waiter did not reach waitArchiveLock: owned=%v err=%v", result.release != nil, result.err)
 		}
 		runtime.Gosched()
 	}
-	if err := os.Remove(name); err != nil {
+	if err := removeArchiveClaim(name); err != nil {
 		cancel()
 		drain()
-		owner.Close()
+		unlockArchive(owner)
+		_ = owner.Close()
 		t.Fatalf("remove claim file: %v", err)
 	}
-	owner.Close()
+	unlockArchive(owner)
+	_ = owner.Close()
 	select {
 	case result := <-resultCh:
 		if result.err != nil || result.release == nil {
@@ -143,6 +151,49 @@ func TestArchiveLockStaleInodeReopen(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(filepath.Join(dir, "00")); err != nil || len(entries) != 0 {
 		t.Fatalf("after release: %v, %v", entries, err)
+	}
+}
+
+func TestArchiveLockConcurrentMutualExclusion(t *testing.T) {
+	dir := t.TempDir()
+	var id cache.ActionID
+	const workers = 8
+	var active atomic.Int32
+	var maxActive atomic.Int32
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			release, err := lockArchive(t.Context(), dir, id, time.Now().Add(15*time.Second))
+			if err != nil || release == nil {
+				errCh <- fmt.Errorf("lockArchive: owned=%v err=%v", release != nil, err)
+				return
+			}
+			cur := active.Add(1)
+			for {
+				prev := maxActive.Load()
+				if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			time.Sleep(2 * time.Millisecond)
+			active.Add(-1)
+			release()
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	if got := maxActive.Load(); got != 1 {
+		t.Fatalf("max concurrent lock owners = %d, want 1", got)
+	}
+	claims, err := filepath.Glob(filepath.Join(dir, "??", "build-*-a"))
+	if err != nil || len(claims) != 0 {
+		t.Fatalf("leftover claims after concurrent release: %v, %v", claims, err)
 	}
 }
 
@@ -185,8 +236,8 @@ func TestOrdinaryArchiveExclusions(t *testing.T) {
 		{"swig", func(_ *testing.T, a *Action) { a.Package.SwigFiles = []string{"x.swig"} }},
 		{"cover", func(_ *testing.T, a *Action) { a.Package.Internal.Cover.Mode = "atomic" }},
 		{"gcflags", func(_ *testing.T, a *Action) { a.Package.Internal.Gcflags = []string{"-N"} }},
-		{"GOSSAFUNC", func(t *testing.T, a *Action) { t.Setenv("GOSSAFUNC", "F") }},
-		{"GOCOMPILEDEBUG", func(t *testing.T, a *Action) { t.Setenv("GOCOMPILEDEBUG", "1") }},
+		{"GOSSAFUNC", func(t *testing.T, _ *Action) { t.Setenv("GOSSAFUNC", "F") }},
+		{"GOCOMPILEDEBUG", func(t *testing.T, _ *Action) { t.Setenv("GOCOMPILEDEBUG", "1") }},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

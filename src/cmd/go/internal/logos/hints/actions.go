@@ -6,10 +6,12 @@ package hints
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -28,10 +30,16 @@ type Span struct {
 	EndCol    int `json:"end_col"`
 }
 
+type SpanEdit struct {
+	Span        Span   `json:"span"`
+	Replacement string `json:"replacement"`
+}
+
 type Fix struct {
-	Description      string `json:"description"`
-	Replacement      string `json:"replacement"`
-	InsertBeforeLine int    `json:"insert_before_line"`
+	Description      string     `json:"description"`
+	Replacement      string     `json:"replacement"`
+	InsertBeforeLine int        `json:"insert_before_line"`
+	Edits            []SpanEdit `json:"edits,omitempty"`
 }
 
 type Diagnostic struct {
@@ -68,10 +76,14 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 	var actions []CodeAction
 	for _, d := range diags {
 		span, ok := idx.spanRange(d.Span)
-		if !ok || !span.intersects(rng) {
+		if !ok {
 			continue
 		}
 		if len(d.AutofixCandidates) == 0 || d.File == "" {
+			continue
+		}
+		primaryIntersects := span.intersects(rng)
+		if !primaryIntersects && !anyCompanionIntersects(idx, d.AutofixCandidates, rng) {
 			continue
 		}
 		if hasDirective {
@@ -89,10 +101,16 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 		}
 		uri := (&url.URL{Scheme: "file", Path: path}).String()
 		for _, f := range d.AutofixCandidates {
-			if d.RuleID == "portability::atomic_plain_int64" {
+			if d.RuleID == "portability::atomic_plain_int64" && len(f.Edits) == 0 {
+				continue
+			}
+			if !primaryIntersects && !companionSliceIntersects(idx, f.Edits, rng) {
 				continue
 			}
 			if f.InsertBeforeLine == 0 && !spanColumnsExact(d.Span) {
+				continue
+			}
+			if f.InsertBeforeLine != 0 && len(f.Edits) > 0 {
 				continue
 			}
 			edit := TextEdit{Range: span, NewText: f.Replacement}
@@ -106,15 +124,79 @@ func CodeActions(diags []Diagnostic, src []byte, rng Range) []CodeAction {
 				}
 				edit.Range = Range{Start: at, End: at}
 			}
+			edits := make([]TextEdit, 0, 1+len(f.Edits))
+			edits = append(edits, edit)
+			valid := true
+			for _, ce := range f.Edits {
+				if !spanColumnsExact(ce.Span) {
+					valid = false
+					break
+				}
+				if hasDirective && !directives.physical(idx, ce.Span) {
+					valid = false
+					break
+				}
+				ceRange, ok := idx.spanRange(ce.Span)
+				if !ok {
+					valid = false
+					break
+				}
+				edits = append(edits, TextEdit{Range: ceRange, NewText: ce.Replacement})
+			}
+			if !valid {
+				continue
+			}
+			if len(edits) > 1 {
+				slices.SortFunc(edits, func(a, b TextEdit) int {
+					return comparePositions(a.Range.Start, b.Range.Start)
+				})
+				if hasOverlappingEdits(edits) {
+					continue
+				}
+			}
 			actions = append(actions, CodeAction{
 				Title:       f.Description + " (review before applying)",
 				Kind:        "quickfix",
 				Diagnostics: []LSPDiagnostic{lspDiagnostic(d, span)},
-				Edit:        WorkspaceEdit{Changes: map[string][]TextEdit{uri: {edit}}},
+				Edit:        WorkspaceEdit{Changes: map[string][]TextEdit{uri: edits}},
 			})
 		}
 	}
 	return actions
+}
+
+func anyCompanionIntersects(idx lineIndex, fixes []Fix, rng Range) bool {
+	for _, f := range fixes {
+		if companionSliceIntersects(idx, f.Edits, rng) {
+			return true
+		}
+	}
+	return false
+}
+
+func companionSliceIntersects(idx lineIndex, edits []SpanEdit, rng Range) bool {
+	for _, ce := range edits {
+		if r, ok := idx.spanRange(ce.Span); ok && r.intersects(rng) {
+			return true
+		}
+	}
+	return false
+}
+
+func comparePositions(a, b Position) int {
+	if c := cmp.Compare(a.Line, b.Line); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Character, b.Character)
+}
+
+func hasOverlappingEdits(edits []TextEdit) bool {
+	for i := 1; i < len(edits); i++ {
+		if comparePositions(edits[i-1].Range.End, edits[i].Range.Start) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func spanColumnsExact(s Span) bool {

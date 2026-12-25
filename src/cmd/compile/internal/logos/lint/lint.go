@@ -71,6 +71,7 @@ func Lookup(id string) (Rule, bool) {
 // position. The findings in in.Reported resolve with those of the rules. A
 // nil in.Policy means DefaultPolicy.
 func Run(in *Input) []Result {
+	in.resetCache()
 	policy := policyOf(in)
 	dirs := collectDirectives(in)
 	var out []Result
@@ -90,7 +91,7 @@ func runRule(in *Input, policy *Policy, dirs *directives, r Rule) []Result {
 		return nil
 	}
 	diags := in.reportedBy(r.ID)
-	if r.Check != nil {
+	if r.Check != nil && in.index().mayMatch(r.ID) {
 		pass := &Pass{Pkg: in.Pkg, Info: in.Info, Files: in.Files, Kind: in.Kind, Policy: policy, in: in}
 		r.Check(pass)
 		diags = append(diags, pass.diags...)

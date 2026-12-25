@@ -17,7 +17,7 @@ var guardedAccess = Rule{
 	Group: Concurrency,
 	Go:    true,
 	Check: func(pass *Pass) {
-		for _, d := range analyzeLocks(pass).unguarded {
+		for _, d := range cachedLocks(pass).unguarded {
 			pass.Report(d)
 		}
 	},
@@ -31,7 +31,7 @@ var nonatomicAccess = Rule{
 	Group: Concurrency,
 	Go:    true,
 	Check: func(pass *Pass) {
-		for _, d := range analyzeLocks(pass).nonatomic {
+		for _, d := range cachedLocks(pass).nonatomic {
 			pass.Report(d)
 		}
 	},
@@ -46,7 +46,7 @@ var lockRequirement = Rule{
 	Group: Concurrency,
 	Go:    true,
 	Check: func(pass *Pass) {
-		for _, d := range analyzeLocks(pass).unmet {
+		for _, d := range cachedLocks(pass).unmet {
 			pass.Report(d)
 		}
 	},

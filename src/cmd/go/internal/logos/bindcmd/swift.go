@@ -40,7 +40,7 @@ type swiftEmitter struct {
 
 func generateCHeader(cModule, symPrefix string) []byte {
 	guard := "LOGOS_BIND_" + strings.ToUpper(sanitizeIdent(cModule)) + "_H"
-	return fmt.Appendf(nil, cHeaderTemplate, guard, guard, symPrefix, symPrefix, guard)
+	return fmt.Appendf(nil, cHeaderTemplate, guard, symPrefix)
 }
 
 func generateModuleMap(cModule string) []byte {
@@ -87,12 +87,18 @@ func generateSwift(schema *Schema, cModule, symPrefix string, profile mobileProf
 		fmt.Fprintf(&sw, swiftMemoryObserverRuntime, symPrefix, symPrefix)
 		obsHook = "    _ = _logosMemoryObserver\n"
 	}
-	fmt.Fprintf(&sw, swiftBaseRuntime, obsHook, symPrefix, symPrefix)
+	fmt.Fprintf(&sw, swiftBaseRuntime, obsHook, symPrefix)
+	if schema.HasSensitive {
+		fmt.Fprintf(&sw, swiftSensitiveCallRuntime, obsHook, symPrefix)
+	}
 	if schema.HasAsync || schema.HasStream {
 		sw.WriteString(swiftDetachedRuntime)
 	}
 	if schema.HasAsync {
 		sw.WriteString(swiftCancellableRuntime)
+		if schema.HasSensitive {
+			sw.WriteString(swiftCancellableSensitiveRuntime)
+		}
 	}
 	if e.hasFallibleSeq {
 		sw.WriteString(swiftThrowingStreamRuntime)
@@ -193,6 +199,11 @@ func (e *swiftEmitter) emitOp(out *strings.Builder, op *Op, indent string, isSta
 		encodes = append(encodes, fmt.Sprintf("%s_logosEnc%d(&_logosW, %s)", tryKw, p.Type.ID, local))
 	}
 
+	if op.Sensitive {
+		e.emitSensitiveOp(out, op, indent, staticKw, params, encodes)
+		return
+	}
+
 	var prep string
 	if len(encodes) == 0 {
 		prep = "let _logosIn: [UInt8] = []"
@@ -227,6 +238,46 @@ func (e *swiftEmitter) emitOp(out *strings.Builder, op *Op, indent string, isSta
 		retClause = " -> " + e.typeName(op.Result)
 		body = fmt.Sprintf("let _logosR = %s; let _logosV = %s_logosDec%d(_logosR); %s_logosR.end(); return _logosV",
 			callExpr, tryKw, op.Result.ID, tryKw)
+	}
+	fmt.Fprintf(out, "%spublic %sfunc %s(%s)%s%s {\n%s    %s; %s\n%s}\n",
+		indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), effect, retClause, indent, prep, body, indent)
+}
+
+func (e *swiftEmitter) emitSensitiveOp(out *strings.Builder, op *Op, indent, staticKw string, params, encodes []string) {
+	var prep string
+	if len(encodes) == 0 {
+		prep = "let _logosIn = NSMutableData()"
+	} else {
+		prep = "var _logosW = _LogosWriter(sensitive: true); defer { _logosW.wipe() }; " + strings.Join(encodes, "; ") + "; let _logosIn = _logosW.takeSensitiveData()"
+	}
+
+	if op.Stream != nil {
+		elemSw := e.typeName(op.Stream.Elem)
+		if op.Stream.Fallible {
+			e.hasFallibleSeq = true
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
+		} else {
+			e.hasInfallibleSq = true
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
+		}
+		return
+	}
+
+	effect := " throws"
+	callExpr := fmt.Sprintf("try _logosCallSensitive(%d, 0, _logosIn)", op.ID)
+	if op.WithContext {
+		effect = " async throws"
+		callExpr = fmt.Sprintf("try await _logosCancellableSensitive(%d, _logosIn)", op.ID)
+	}
+
+	retClause := ""
+	body := fmt.Sprintf("let _logosR = %s; defer { _logosR.wipe() }; try _logosR.end()", callExpr)
+	if op.Result != nil {
+		retClause = " -> " + e.typeName(op.Result)
+		body = fmt.Sprintf("let _logosR = %s; defer { _logosR.wipe() }; let _logosV = try _logosDec%d(_logosR); try _logosR.end(); return _logosV",
+			callExpr, op.Result.ID)
 	}
 	fmt.Fprintf(out, "%spublic %sfunc %s(%s)%s%s {\n%s    %s; %s\n%s}\n",
 		indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), effect, retClause, indent, prep, body, indent)
@@ -316,11 +367,11 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 		enc = "w.put(v.bitPattern, 8)"
 		dec = "return Double(bitPattern: try r.get(8))"
 	case KindString:
-		enc = "try w.blob(Array(v.utf8))"
+		enc = "try w.string(v)"
 		dec = "return try r.string()"
 	case KindBytes:
-		enc = "try w.blob([UInt8](v))"
-		dec = "return Data(try r.blob())"
+		enc = "try w.data(v)"
+		dec = "return try r.dataBlob()"
 	case KindSlice:
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
 		if tr.Elem.minWireSize() == 0 {
@@ -677,7 +728,11 @@ func (p *preparedPlan) writeXCFrameworkDir(xcDir, work string, built map[string]
 	}
 	libName := "lib" + p.library + ".a"
 	moduleMap := generateModuleMap(p.cModule)
-	privacyXML := generatePrivacyManifest(p.privacyReasons)
+	emitPrivacy := p.iosPrivacyEnabled()
+	var privacyXML []byte
+	if emitPrivacy {
+		privacyXML = generatePrivacyManifest(p.privacyReasons)
+	}
 
 	for _, entry := range entries {
 		sliceDir := filepath.Join(xcDir, entry.identifier)
@@ -685,13 +740,15 @@ func (p *preparedPlan) writeXCFrameworkDir(xcDir, work string, built map[string]
 		if err != nil {
 			return err
 		}
-		err = errors.Join(
+		errs := []error{
 			writeFile(filepath.Join(sliceDir, libName), libBytes),
 			writeFile(filepath.Join(sliceDir, "Headers", p.cModule+".h"), p.cHeader),
 			writeFile(filepath.Join(sliceDir, "Headers", "module.modulemap"), moduleMap),
-			writeFile(filepath.Join(sliceDir, "PrivacyInfo.xcprivacy"), privacyXML),
-		)
-		if err != nil {
+		}
+		if emitPrivacy {
+			errs = append(errs, writeFile(filepath.Join(sliceDir, "PrivacyInfo.xcprivacy"), privacyXML))
+		}
+		if err := errors.Join(errs...); err != nil {
 			return err
 		}
 	}
@@ -721,17 +778,27 @@ func (p *preparedPlan) writeSwiftPackage(output, work string, built map[string]s
 	if err := p.writeXCFrameworkDir(xcDir, work, built); err != nil {
 		return err
 	}
-	privacyXML := generatePrivacyManifest(p.privacyReasons)
-	pkgSwift := generatePackageSwift(p.swiftMod, p.cModule)
-	return errors.Join(
+	emitPrivacy := p.iosPrivacyEnabled()
+	pkgSwift := generatePackageSwift(p.swiftMod, p.cModule, emitPrivacy)
+	errs := []error{
 		writeFile(filepath.Join(output, "Package.swift"), pkgSwift),
 		writeFile(filepath.Join(output, "Sources", p.swiftMod, "Bindings.swift"), p.swift),
-		writeFile(filepath.Join(output, "Sources", p.swiftMod, "PrivacyInfo.xcprivacy"), privacyXML),
-	)
+	}
+	privacyPath := filepath.Join(output, "Sources", p.swiftMod, "PrivacyInfo.xcprivacy")
+	if emitPrivacy {
+		errs = append(errs, writeFile(privacyPath, generatePrivacyManifest(p.privacyReasons)))
+	} else {
+		_ = os.Remove(privacyPath)
+	}
+	return errors.Join(errs...)
 }
 
-func generatePackageSwift(swiftMod, cModule string) []byte {
-	return fmt.Appendf(nil, packageSwiftTemplate, swiftMod, swiftMod, swiftMod, cModule, cModule, swiftMod, cModule)
+func generatePackageSwift(swiftMod, cModule string, includePrivacy bool) []byte {
+	resourcesLine := ""
+	if includePrivacy {
+		resourcesLine = ",\n            resources: [.copy(\"PrivacyInfo.xcprivacy\")]"
+	}
+	return fmt.Appendf(nil, packageSwiftTemplate, swiftMod, cModule, resourcesLine)
 }
 
 func generateXCFrameworkPlist(entries []xcSliceEntry, libName string) []byte {
@@ -791,8 +858,16 @@ func generatePrivacyManifest(categories []privacyCategory) []byte {
 	} else {
 		b.WriteString("\t<array>\n")
 		for _, cat := range categories {
-			fmt.Fprintf(&b, "\t\t<dict>\n\t\t\t<key>NSPrivacyAccessedAPIType</key>\n\t\t\t<string>%s</string>\n\t\t\t<key>NSPrivacyAccessedAPITypeReasons</key>\n\t\t\t<array>\n\t\t\t\t<string>%s</string>\n\t\t\t</array>\n\t\t</dict>\n",
-				xmlEscape(cat.apiType), xmlEscape(cat.reason))
+			reasons := cat.allReasons()
+			if len(reasons) == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "\t\t<dict>\n\t\t\t<key>NSPrivacyAccessedAPIType</key>\n\t\t\t<string>%s</string>\n\t\t\t<key>NSPrivacyAccessedAPITypeReasons</key>\n\t\t\t<array>\n",
+				xmlEscape(cat.apiType))
+			for _, r := range reasons {
+				fmt.Fprintf(&b, "\t\t\t\t<string>%s</string>\n", xmlEscape(r))
+			}
+			b.WriteString("\t\t\t</array>\n\t\t</dict>\n")
 		}
 		b.WriteString("\t</array>\n")
 	}
@@ -813,8 +888,8 @@ func xmlEscape(s string) string {
 
 const cHeaderTemplate = `// Code generated by logos bind. DO NOT EDIT.
 
-#ifndef %s
-#define %s
+#ifndef %[1]s
+#define %[1]s
 
 #include <stdint.h>
 
@@ -822,14 +897,15 @@ const cHeaderTemplate = `// Code generated by logos bind. DO NOT EDIT.
 extern "C" {
 #endif
 
-extern void *%s_Call(int32_t op, int64_t token, void *inPtr, int32_t inLen, int32_t *outLen);
-extern void %s_Free(void *ptr);
+extern void *%[2]s_Call(int32_t op, int64_t token, void *inPtr, int32_t inLen, int32_t *outLen);
+extern void %[2]s_Free(void *ptr);
+extern void %[2]s_ZeroFree(void *ptr, int32_t len);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* %s */
+#endif /* %[1]s */
 `
 
 const packageSwiftTemplate = `// swift-tools-version: 5.9
@@ -838,17 +914,16 @@ const packageSwiftTemplate = `// swift-tools-version: 5.9
 import PackageDescription
 
 let package = Package(
-    name: %q,
+    name: %[1]q,
     platforms: [.iOS(.v15)],
     products: [
-        .library(name: %q, targets: [%q]),
+        .library(name: %[1]q, targets: [%[1]q]),
     ],
     targets: [
-        .binaryTarget(name: %q, path: "%s.xcframework"),
+        .binaryTarget(name: %[2]q, path: "%[2]s.xcframework"),
         .target(
-            name: %q,
-            dependencies: [%q],
-            resources: [.copy("PrivacyInfo.xcprivacy")]
+            name: %[1]q,
+            dependencies: [%[2]q]%[3]s
         ),
     ]
 )
@@ -866,11 +941,110 @@ const swiftErrorType = `public struct LogosGoError: Error, LocalizedError, Custo
 }
 `
 
+const swiftSensitiveCallRuntime = `
+private func _logosRawCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) -> NSMutableData {
+%[1]s    defer {
+        if input.length > 0 {
+            input.resetBytes(in: NSRange(location: 0, length: input.length))
+            input.length = 0
+        }
+    }
+    var outLen: Int32 = 0
+    let ptr: UnsafeMutableRawPointer? = input.length == 0 ? nil : input.mutableBytes
+    let outPtr = %[2]s_Call(op, token, ptr, Int32(input.length), &outLen)
+    defer {
+        if let outPtr {
+            %[2]s_ZeroFree(outPtr, outLen)
+        }
+    }
+    guard let outPtr, outLen > 0 else {
+        return NSMutableData()
+    }
+    return NSMutableData(bytes: outPtr, length: Int(outLen))
+}
+
+private func _logosCallSensitive(_ op: Int32, _ token: Int64, _ input: NSMutableData) throws -> _LogosReader {
+    let r = _LogosReader(sensitive: _logosRawCallSensitive(op, token, input))
+    if try r.u8() == 1 {
+        defer { r.wipe() }
+        throw LogosGoError(try r.string())
+    }
+    return r
+}
+`
+
+const swiftMemoryObserverRuntime = `
+private final class _LogosMemoryPressureBox: @unchecked Sendable {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+    private let source: DispatchSourceMemoryPressure
+#endif
+
+    init() {
+#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
+        let src = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: DispatchQueue.global(qos: .utility)
+        )
+        src.setEventHandler {
+            var outLen: Int32 = 0
+            if let outPtr = %s_Call(-7, 0, nil, 0, &outLen) {
+                %s_Free(outPtr)
+            }
+        }
+        src.activate()
+        self.source = src
+#endif
+    }
+}
+
+private let _logosMemoryObserver = _LogosMemoryPressureBox()
+`
 const swiftBaseRuntime = `
 private struct _LogosWriter {
     private(set) var bytes: [UInt8] = []
+    private var secure: NSMutableData?
+    private var secureCap: Int = 0
+
+    init(sensitive: Bool = false) {
+        if sensitive {
+            self.secureCap = 256
+            self.secure = NSMutableData(capacity: 256) ?? NSMutableData()
+        }
+    }
+
+    private mutating func appendSecure(_ ptr: UnsafeRawPointer?, _ len: Int) {
+        guard let cur = secure else { return }
+        if len <= 0 { return }
+        let needed = cur.length + len
+        if needed > secureCap {
+            let nextCap = max(needed, max(256, secureCap * 2))
+            let grown = NSMutableData(capacity: nextCap) ?? NSMutableData()
+            if cur.length > 0 {
+                grown.append(cur.bytes, length: cur.length)
+                cur.resetBytes(in: NSRange(location: 0, length: cur.length))
+            }
+            cur.length = 0
+            self.secure = grown
+            self.secureCap = nextCap
+        }
+        if let ptr, let dst = self.secure {
+            dst.append(ptr, length: len)
+        }
+    }
 
     mutating func put(_ v: UInt64, _ size: Int) {
+        if secure != nil {
+            var tmp: UInt64 = 0
+            withUnsafeMutableBytes(of: &tmp) { buf in
+                for idx in 0..<size {
+                    let shift = 8 * (size - 1 - idx)
+                    buf[idx] = UInt8(truncatingIfNeeded: v >> shift)
+                }
+                appendSecure(buf.baseAddress, size)
+                for idx in 0..<size { buf[idx] = 0 }
+            }
+            return
+        }
         for i in stride(from: size - 1, through: 0, by: -1) {
             bytes.append(UInt8(truncatingIfNeeded: v >> (8 * i)))
         }
@@ -885,36 +1059,110 @@ private struct _LogosWriter {
 
     mutating func blob(_ v: [UInt8]) throws {
         try count(v.count)
+        if secure != nil {
+            v.withUnsafeBytes { raw in
+                appendSecure(raw.baseAddress, raw.count)
+            }
+            return
+        }
         bytes.append(contentsOf: v)
+    }
+
+    mutating func data(_ v: Data) throws {
+        try count(v.count)
+        if secure != nil {
+            v.withUnsafeBytes { raw in
+                appendSecure(raw.baseAddress, raw.count)
+            }
+            return
+        }
+        bytes.append(contentsOf: v)
+    }
+
+    mutating func string(_ v: String) throws {
+        if secure != nil {
+            var copy = v
+            try copy.withUTF8 { utf8 in
+                try count(utf8.count)
+                appendSecure(UnsafeRawPointer(utf8.baseAddress), utf8.count)
+            }
+            return
+        }
+        try blob(Array(v.utf8))
+    }
+
+    mutating func takeSensitiveData() -> NSMutableData {
+        let out = secure ?? NSMutableData()
+        secure = nil
+        secureCap = 0
+        return out
+    }
+
+    mutating func wipe() {
+        if let s = secure {
+            if s.length > 0 {
+                s.resetBytes(in: NSRange(location: 0, length: s.length))
+            }
+            s.length = 0
+            secure = nil
+            secureCap = 0
+        }
+        if !bytes.isEmpty {
+            for i in bytes.indices { bytes[i] = 0 }
+            bytes.removeAll(keepingCapacity: false)
+        }
     }
 }
 
 private final class _LogosReader: @unchecked Sendable {
-    private let data: [UInt8]
+    private var data: [UInt8]
+    private let secure: NSMutableData?
     private var at = 0
 
     init(_ data: [UInt8]) {
         self.data = data
+        self.secure = nil
     }
 
-    var remaining: Int { data.count - at }
+    init(sensitive data: NSMutableData) {
+        self.data = []
+        self.secure = data
+    }
+
+    deinit {
+        wipe()
+    }
+
+    private var totalCount: Int {
+        if let secure { return secure.length }
+        return data.count
+    }
+
+    private func byteAt(_ idx: Int) -> UInt8 {
+        if let secure {
+            return secure.bytes.load(fromByteOffset: idx, as: UInt8.self)
+        }
+        return data[idx]
+    }
+
+    var remaining: Int { totalCount - at }
 
     func u8() throws -> UInt8 {
-        guard at < data.count else {
+        guard at < totalCount else {
             throw LogosGoError("truncated FFI reply")
         }
-        let b = data[at]
+        let b = byteAt(at)
         at += 1
         return b
     }
 
     func get(_ size: Int) throws -> UInt64 {
-        guard at + size <= data.count else {
+        guard at + size <= totalCount else {
             throw LogosGoError("truncated FFI reply")
         }
         var v: UInt64 = 0
         for _ in 0..<size {
-            v = (v << 8) | UInt64(data[at])
+            v = (v << 8) | UInt64(byteAt(at))
             at += 1
         }
         return v
@@ -930,35 +1178,85 @@ private final class _LogosReader: @unchecked Sendable {
 
     func blob() throws -> [UInt8] {
         let n = try count()
-        guard n <= data.count - at else {
+        guard n <= totalCount - at else {
             throw LogosGoError("truncated FFI blob")
+        }
+        if let secure {
+            if n == 0 { return [] }
+            let ptr = secure.bytes.advanced(by: at).assumingMemoryBound(to: UInt8.self)
+            let slice = Array(UnsafeBufferPointer(start: ptr, count: n))
+            at += n
+            return slice
         }
         let slice = Array(data[at..<(at + n)])
         at += n
         return slice
     }
 
+    func dataBlob() throws -> Data {
+        let n = try count()
+        guard n <= totalCount - at else {
+            throw LogosGoError("truncated FFI blob")
+        }
+        if let secure {
+            if n == 0 { return Data() }
+            let out = Data(bytes: secure.bytes.advanced(by: at), count: n)
+            at += n
+            return out
+        }
+        let out = Data(data[at..<(at + n)])
+        at += n
+        return out
+    }
+
     func string() throws -> String {
-        let raw = try blob()
-        return String(decoding: raw, as: UTF8.self)
+        let n = try count()
+        guard n <= totalCount - at else {
+            throw LogosGoError("truncated FFI blob")
+        }
+        if let secure {
+            if n == 0 { return "" }
+            let ptr = secure.bytes.advanced(by: at).assumingMemoryBound(to: UInt8.self)
+            let s = String(decoding: UnsafeBufferPointer(start: ptr, count: n), as: UTF8.self)
+            at += n
+            return s
+        }
+        let slice = data[at..<(at + n)]
+        at += n
+        return String(decoding: slice, as: UTF8.self)
     }
 
     func end() throws {
-        guard at == data.count else {
+        guard at == totalCount else {
             throw LogosGoError("trailing bytes in FFI reply")
+        }
+    }
+
+    func wipe() {
+        if let secure, secure.length > 0 {
+            secure.resetBytes(in: NSRange(location: 0, length: secure.length))
+            secure.length = 0
+        }
+        if !data.isEmpty {
+            for i in data.indices { data[i] = 0 }
+            data.removeAll(keepingCapacity: false)
         }
     }
 }
 
-private func _logosRawCall(_ op: Int32, _ token: Int64, _ input: [UInt8]) -> [UInt8] {
-%s    var outLen: Int32 = 0
+private func _logosRawCall(_ op: Int32, _ token: Int64, _ input: [UInt8], sensitive: Bool = false) -> [UInt8] {
+%[1]s    var outLen: Int32 = 0
     let outPtr: UnsafeMutableRawPointer? = input.withUnsafeBytes { raw in
         let ptr = raw.count == 0 ? nil : UnsafeMutableRawPointer(mutating: raw.baseAddress)
-        return %s_Call(op, token, ptr, Int32(raw.count), &outLen)
+        return %[2]s_Call(op, token, ptr, Int32(raw.count), &outLen)
     }
     defer {
         if let outPtr {
-            %s_Free(outPtr)
+            if sensitive {
+                %[2]s_ZeroFree(outPtr, outLen)
+            } else {
+                %[2]s_Free(outPtr)
+            }
         }
     }
     guard let outPtr, outLen > 0 else {
@@ -1010,6 +1308,27 @@ private func _logosCancellable(_ op: Int32, _ input: [UInt8]) async throws -> _L
 }
 `
 
+const swiftCancellableSensitiveRuntime = `
+private final class _LogosMutableDataTransfer: @unchecked Sendable {
+    let data: NSMutableData
+    init(_ data: NSMutableData) { self.data = data }
+}
+
+private func _logosCancellableSensitive(_ op: Int32, _ input: NSMutableData) async throws -> _LogosReader {
+    let box = _LogosMutableDataTransfer(input)
+    let token = Int64(bitPattern: try _logosCall(-4, 0, []).get(8))
+    if Task.isCancelled {
+        _ = _logosRawCall(-1, token, [])
+    }
+    return try await _logosDetached({
+        _ = _logosRawCall(-1, token, [])
+    }, {
+        defer { _ = _logosRawCall(-6, token, []) }
+        return try _logosCallSensitive(op, token, box.data)
+    })
+}
+`
+
 const swiftThrowingStreamRuntime = `
 public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
     public typealias Element = T
@@ -1017,14 +1336,16 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
 
     private let _start: @Sendable () throws -> Int64
     private let _decode: @Sendable ([UInt8]) throws -> T
+    private let _sensitive: Bool
 
-    public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T) {
+    public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, sensitive: Bool = false) {
         _start = start
         _decode = decode
+        _sensitive = sensitive
     }
 
     public func makeAsyncIterator() -> Iterator {
-        Iterator(_start, _decode)
+        Iterator(_start, _decode, _sensitive)
     }
 
     public final class Iterator: AsyncIteratorProtocol, @unchecked Sendable {
@@ -1036,10 +1357,12 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
         private var _stopped = false
         private let _start: @Sendable () throws -> Int64
         private let _decode: @Sendable ([UInt8]) throws -> T
+        private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T) {
+        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ sensitive: Bool) {
             _start = start
             _decode = decode
+            _sensitive = sensitive
         }
 
         deinit {
@@ -1103,22 +1426,35 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 }
             }
 
-            let raw: [UInt8]
+            let sens = _sensitive
+            var raw: [UInt8]
             do {
-                raw = try await _logosDetached({ self._stop() }, { _logosRawCall(-2, handle, []) })
+                raw = try await _logosDetached({ self._stop() }, { _logosRawCall(-2, handle, [], sensitive: sens) })
             } catch {
                 _stop()
                 throw error
             }
+            defer {
+                if sens {
+                    for i in raw.indices { raw[i] = 0 }
+                }
+            }
             if Task.isCancelled {
                 if raw.first == 0 {
-                    _ = try? _decode(Array(raw.dropFirst()))
+                    var _payload = Array(raw.dropFirst())
+                    defer {
+                        if sens {
+                            for i in _payload.indices { _payload[i] = 0 }
+                        }
+                    }
+                    _ = try? _decode(_payload)
                 }
                 _stop()
                 return nil
             }
 
             let _r = _LogosReader(raw)
+            defer { if sens { _r.wipe() } }
             do {
                 let _tag = try _r.u8()
                 if _tag == 1 {
@@ -1131,7 +1467,13 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 guard _tag == 0 else {
                     throw LogosGoError("invalid stream tag")
                 }
-                let _item = try _decode(Array(raw.dropFirst()))
+                var _payload = Array(raw.dropFirst())
+                defer {
+                    if sens {
+                        for i in _payload.indices { _payload[i] = 0 }
+                    }
+                }
+                let _item = try _decode(_payload)
                 return _item
             } catch {
                 _stop()
@@ -1149,14 +1491,16 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
 
     private let _start: @Sendable () throws -> Int64
     private let _decode: @Sendable ([UInt8]) throws -> T
+    private let _sensitive: Bool
 
-    public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T) {
+    public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, sensitive: Bool = false) {
         _start = start
         _decode = decode
+        _sensitive = sensitive
     }
 
     public func makeAsyncIterator() -> Iterator {
-        Iterator(_start, _decode)
+        Iterator(_start, _decode, _sensitive)
     }
 
     public final class Iterator: AsyncIteratorProtocol, @unchecked Sendable {
@@ -1168,10 +1512,12 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
         private var _stopped = false
         private let _start: @Sendable () throws -> Int64
         private let _decode: @Sendable ([UInt8]) throws -> T
+        private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T) {
+        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ sensitive: Bool) {
             _start = start
             _decode = decode
+            _sensitive = sensitive
         }
 
         deinit {
@@ -1235,22 +1581,35 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                 }
             }
 
-            let raw: [UInt8]
+            let sens = _sensitive
+            var raw: [UInt8]
             do {
-                raw = try await _logosDetached({ self._stop() }, { _logosRawCall(-2, handle, []) })
+                raw = try await _logosDetached({ self._stop() }, { _logosRawCall(-2, handle, [], sensitive: sens) })
             } catch {
                 _stop()
                 return nil
             }
+            defer {
+                if sens {
+                    for i in raw.indices { raw[i] = 0 }
+                }
+            }
             if Task.isCancelled {
                 if raw.first == 0 {
-                    _ = try? _decode(Array(raw.dropFirst()))
+                    var _payload = Array(raw.dropFirst())
+                    defer {
+                        if sens {
+                            for i in _payload.indices { _payload[i] = 0 }
+                        }
+                    }
+                    _ = try? _decode(_payload)
                 }
                 _stop()
                 return nil
             }
 
             let _r = _LogosReader(raw)
+            defer { if sens { _r.wipe() } }
             do {
                 let _tag = try _r.u8()
                 if _tag == 1 {
@@ -1265,7 +1624,13 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                     _stop()
                     return nil
                 }
-                let _item = try _decode(Array(raw.dropFirst()))
+                var _payload = Array(raw.dropFirst())
+                defer {
+                    if sens {
+                        for i in _payload.indices { _payload[i] = 0 }
+                    }
+                }
+                let _item = try _decode(_payload)
                 return _item
             } catch {
                 _stop()
@@ -1282,31 +1647,4 @@ public enum LogosRuntime {
         _ = _logosRawCall(-7, 0, [])
     }
 }
-`
-
-const swiftMemoryObserverRuntime = `
-private final class _LogosMemoryPressureBox: @unchecked Sendable {
-#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
-    private let source: DispatchSourceMemoryPressure
-#endif
-
-    init() {
-#if os(iOS) || os(tvOS) || os(watchOS) || os(visionOS) || os(macOS)
-        let src = DispatchSource.makeMemoryPressureSource(
-            eventMask: [.warning, .critical],
-            queue: DispatchQueue.global(qos: .utility)
-        )
-        src.setEventHandler {
-            var outLen: Int32 = 0
-            if let outPtr = %s_Call(-7, 0, nil, 0, &outLen) {
-                %s_Free(outPtr)
-            }
-        }
-        src.activate()
-        self.source = src
-#endif
-    }
-}
-
-private let _logosMemoryObserver = _LogosMemoryPressureBox()
 `

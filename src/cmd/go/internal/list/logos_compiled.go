@@ -79,7 +79,7 @@ func logosArmCompiled() {
 }
 
 func logosPublishLowered(p *load.Package) bool {
-	return p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil
+	return p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil && p.Export != ""
 }
 
 func logosListPackage(p *load.Package) any {

@@ -281,7 +281,20 @@ func logosDiag(m *posMap, r lint.Result) base.LogosDiag {
 		InferredType: r.Provenance.InferredType,
 	}
 	for _, f := range r.Fixes {
-		d.Fixes = append(d.Fixes, base.LogosFix(f))
+		bf := base.LogosFix{
+			Description:      f.Description,
+			Replacement:      f.Replacement,
+			InsertBeforeLine: f.InsertBeforeLine,
+			Note:             f.Note,
+		}
+		for _, e := range f.CompanionEdits() {
+			bf.Edits = append(bf.Edits, base.LogosFixEdit{
+				Pos:         m.makeXPos(e.Pos),
+				End:         m.makeXPos(e.End),
+				Replacement: e.Replacement,
+			})
+		}
+		d.Fixes = append(d.Fixes, bf)
 	}
 	return d
 }

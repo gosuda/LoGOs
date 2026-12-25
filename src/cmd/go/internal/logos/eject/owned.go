@@ -30,6 +30,8 @@ import (
 	"cmd/internal/logosowned"
 )
 
+var writeOwnedHelperFile = os.WriteFile
+
 func emitOwnedHelpers(ctx context.Context, plan *ejectPlan, staging, out string, ejected map[string]string) (bool, error) {
 	reqs, err := gatherOwnedRequests(staging)
 	if err != nil {
@@ -77,7 +79,7 @@ func emitOwnedHelpers(ctx context.Context, plan *ejectPlan, staging, out string,
 		if fi, err := os.Lstat(d.dstDir); err != nil || fi.Mode()&os.ModeSymlink != 0 {
 			return false, fmt.Errorf("owned directory %q is not a directory", d.dstDir)
 		}
-		if err := os.WriteFile(d.dst, d.fixed, 0666); err != nil {
+		if err := writeOwnedHelperFile(d.dst, d.fixed, 0666); err != nil {
 			return false, fmt.Errorf("write owned helper: %v", err)
 		}
 		queueEjectGofmt(d.dst)

@@ -396,6 +396,10 @@ func gofmtBinary() string {
 // costs nothing and changes nothing, and again immediately before
 // the tree is written.
 func checkEjectOut(out string) os.FileInfo {
+	return checkEjectOutAllowingPrivate(out, "", nil)
+}
+
+func checkEjectOutAllowingPrivate(out, allowedPrivate string, allowedOwner os.FileInfo) os.FileInfo {
 	if out == "" {
 		base.Fatalf("logos eject: -o DIR is required")
 	}
@@ -424,7 +428,7 @@ func checkEjectOut(out string) os.FileInfo {
 	if err != nil {
 		base.Fatalf("logos eject: %s: %v", out, err)
 	}
-	if len(entries) > 0 {
+	if len(entries) > 0 && !isOnlyAllowedEjectPrivate(phys, entries, allowedPrivate, allowedOwner) {
 		base.Fatalf("logos eject: %s: directory is not empty", out)
 	}
 	if cwd, err := os.Getwd(); err == nil {
@@ -444,9 +448,23 @@ func checkEjectOut(out string) os.FileInfo {
 	return st
 }
 
+func isOnlyAllowedEjectPrivate(dir string, entries []fs.DirEntry, allowedPrivate string, allowedOwner os.FileInfo) bool {
+	if allowedPrivate == "" || allowedOwner == nil || len(entries) != 1 {
+		return false
+	}
+	if entries[0].Name() != filepath.Base(allowedPrivate) {
+		return false
+	}
+	fi, err := os.Lstat(filepath.Join(dir, entries[0].Name()))
+	return err == nil && os.SameFile(fi, allowedOwner)
+}
+
 func mkdirEjectStaging(out string, originalOut os.FileInfo) string {
-	parent := ejectPlacementFor(out, originalOut).parentDir
-	private, err := os.MkdirTemp(parent, ".logoseject")
+	place := ejectPlacementFor(out, originalOut)
+	private, err := os.MkdirTemp(place.parentDir, ".logoseject")
+	if err != nil && originalOut != nil && errors.Is(err, fs.ErrPermission) {
+		private, err = os.MkdirTemp(place.target, ".logoseject")
+	}
 	if err != nil {
 		base.Fatalf("logos eject: %v", err)
 	}
@@ -1015,8 +1033,10 @@ func withoutEjectFlags(flags []string) []string {
 func writeEjectedTree(ctx context.Context, plan *ejectPlan, staging, final string) {
 	// Loading and compiling take long enough for the destination to
 	// change, so the entry refusal alone is not enough.
-	checkEjectOut(final)
-	publication := beginPublication(final, plan.requestedOut, plan.originalOut, filepath.Dir(staging))
+	privateRoot := filepath.Dir(staging)
+	privateOwner, _ := os.Lstat(privateRoot)
+	checkEjectOutAllowingPrivate(final, privateRoot, privateOwner)
+	publication := beginPublication(final, plan.requestedOut, plan.originalOut, privateRoot)
 	out, abs := publication.tree, publication.target
 	plan.privateRoot = publication.private
 	// Resolve only the copy roots. Package emission keeps the loader's module paths.

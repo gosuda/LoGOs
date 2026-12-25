@@ -447,7 +447,9 @@ func TestParseCacheBudget(t *testing.T) {
 		want     int64
 		fails    bool
 	}{
-		{value: "", capacity: 1 << 40},
+		{value: "", capacity: 100 << 30, want: 5 << 30},
+		{value: "", capacity: 1 << 40, want: 16 << 30},
+		{value: ""},
 		{value: "off", capacity: 1 << 40},
 		{value: "auto", capacity: 100 << 30, want: 5 << 30},
 		{value: "auto", capacity: 1 << 40, want: 16 << 30},

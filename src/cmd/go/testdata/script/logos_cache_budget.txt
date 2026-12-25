@@ -23,6 +23,13 @@ env LOGOSCACHEBUDGET=never
 ! go build ./a
 stderr 'invalid LOGOSCACHEBUDGET value "never"'
 
+# Unset LOGOSCACHEBUDGET defaults to auto without failing or losing exports.
+env LOGOSCACHEBUDGET=
+env GOCACHE=$WORK/autobudget
+go build ./a
+go list -export -f '{{.Export}}' ./a
+stdout '.+'
+
 env LOGOSCACHEBUDGET=off
 env GOCACHE=$WORK/plain
 go build ./d

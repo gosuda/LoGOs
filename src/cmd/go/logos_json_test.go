@@ -531,6 +531,29 @@ func checkLogosEnvelopeSuffix(t *testing.T, m map[string]any, suffix string) {
 				t.Errorf("insert_before_line = %v, want a positive integer", line)
 			}
 		}
+		if rawEdits, exists := fix["edits"]; exists {
+			edits, ok := rawEdits.([]any)
+			if !ok {
+				t.Errorf("autofix candidate edits = %v, want an array", rawEdits)
+			}
+			for _, rawEdit := range edits {
+				e, ok := rawEdit.(map[string]any)
+				if !ok {
+					t.Errorf("autofix companion edit = %v, want an object", rawEdit)
+					continue
+				}
+				checkLogosKeys(t, e, "companion edit", "replacement", "span")
+				if _, ok := e["replacement"].(string); !ok {
+					t.Errorf("companion edit replacement = %v, want a string", e["replacement"])
+				}
+				es, ok := e["span"].(map[string]any)
+				if !ok {
+					t.Errorf("companion edit span = %v, want an object", e["span"])
+					continue
+				}
+				checkLogosKeys(t, es, "companion span", "byte_len", "byte_offset", "end_col", "end_line", "start_col", "start_line")
+			}
+		}
 	}
 }
 

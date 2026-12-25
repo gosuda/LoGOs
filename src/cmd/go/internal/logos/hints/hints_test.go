@@ -555,11 +555,32 @@ func TestCodeActionsSuppressRemappedAndAtomicEdits(t *testing.T) {
 		f := writeFixture(t, "atomic.lgo", src)
 		diags := byRule(t, diagnostics(t, f), "portability::atomic_plain_int64")
 		d := diags[0]
-		if d.Span.StartLine != 5 || len(d.AutofixCandidates) != 1 || d.AutofixCandidates[0].Description != "declare plain as atomic.Int64" || d.AutofixCandidates[0].Replacement != "atomic.Int64" {
-			t.Fatalf("diagnostic %+v, want the single declaration fix on line 5", d)
+		if d.Span.StartLine != 5 || len(d.AutofixCandidates) != 1 || d.AutofixCandidates[0].Description != "declare plain as atomic.Int64" || d.AutofixCandidates[0].Replacement != "atomic.Int64" || len(d.AutofixCandidates[0].Edits) != 1 {
+			t.Fatalf("diagnostic %+v, want declaration + call-site fix on line 5", d)
+		}
+		actions := CodeActions(diags, f.src, wholeFile)
+		if len(actions) != 1 {
+			t.Fatalf("CodeActions offered %d actions, want 1 complete multi-span action: %+v", len(actions), actions)
+		}
+		var edits []TextEdit
+		for _, es := range actions[0].Edit.Changes {
+			edits = es
+		}
+		if len(edits) != 2 || edits[0].NewText != "atomic.Int64" || edits[1].NewText != "plain.Load()" {
+			t.Errorf("CodeActions edits = %+v, want atomic.Int64 and plain.Load()", edits)
+		}
+	})
+
+	t.Run("atomic declaration incomplete", func(t *testing.T) {
+		src := "package p\n\nimport \"sync/atomic\"\n\nvar Plain int64\n\nfunc reads() int64 {\n\treturn atomic.LoadInt64(&Plain)\n}\n"
+		f := writeFixture(t, "atomic_exported.lgo", src)
+		diags := byRule(t, diagnostics(t, f), "portability::atomic_plain_int64")
+		d := diags[0]
+		if d.Span.StartLine != 5 || len(d.AutofixCandidates) != 1 || len(d.AutofixCandidates[0].Edits) != 0 {
+			t.Fatalf("diagnostic %+v, want declaration-only fix with no companion edits", d)
 		}
 		if actions := CodeActions(diags, f.src, wholeFile); len(actions) != 0 {
-			t.Errorf("CodeActions offered %d edits for the declaration fix, want none leaving no obsolete atomic call: %+v", len(actions), actions)
+			t.Errorf("CodeActions offered %d edits for incomplete declaration fix, want none: %+v", len(actions), actions)
 		}
 	})
 }

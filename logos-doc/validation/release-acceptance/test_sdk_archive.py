@@ -9,6 +9,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import zipfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TypedDict
@@ -385,3 +386,191 @@ class SDKArchiveTests(unittest.TestCase):
                 self.assertNotIn('native', self.combine(broken, expected=1)[self.target])
         report['commands']['stock-version']['stdout'] = f'go version go0.0.0 {self.target}'
         self.assertNotIn('native', self.combine(report, expected=1)[self.target])
+
+    def test_missing_any_required_executable_with_system_go(self) -> None:
+        subprocess.run(['go', 'tool', 'compile', '-V'], env=self.env, check=True)
+        base_members = {
+            'bin/go': self.upstream / 'bin/go',
+            'bin/logos': self.upstream / 'bin/go',
+            'bin/gofmt': self.upstream / 'bin/gofmt',
+            str(self.tools / 'compile'): self.upstream / self.tools / 'compile',
+            str(self.tools / 'asm'): self.upstream / self.tools / 'asm',
+            str(self.tools / 'link'): self.upstream / self.tools / 'link',
+        }
+        for missing_key, label in (
+            ('bin/go', 'go'),
+            ('bin/logos', 'logos'),
+            ('bin/gofmt', 'gofmt'),
+            (str(self.tools / 'compile'), 'compile'),
+            (str(self.tools / 'asm'), 'asm'),
+            (str(self.tools / 'link'), 'link'),
+        ):
+            with self.subTest(missing=missing_key):
+                members = {k: v for k, v in base_members.items() if k != missing_key}
+                digest = self.package(members)
+                report = self.qualify('failed')
+                self.assertEqual(report['sha256'], digest)
+                self.assertIn(label, report['failure'])
+
+    def build_cross_stub(self, target: str) -> Path:
+        system, arch = target.split('/')
+        suffix = '.exe' if system == 'windows' else ''
+        stub_dir = self.work / f'stub-{system}-{arch}'
+        stub_dir.mkdir(exist_ok=True)
+        (stub_dir / 'go.mod').write_text('module example.com/stub\n\ngo 1.27\n', encoding='utf-8')
+        (stub_dir / 'main.go').write_text('package main\n\nfunc main() {}\n', encoding='utf-8')
+        out = stub_dir / ('stub' + suffix)
+        driver = self.candidate / 'bin/go'
+        if not driver.is_file():
+            driver = self.stock
+        env = dict(
+            self.env,
+            GOROOT=str(driver.parents[1]),
+            GOOS=system,
+            GOARCH=arch,
+            CGO_ENABLED='0',
+            GOCACHE=str(self.work / 'cross-build-cache'),
+        )
+        subprocess.run([driver, 'build', '-o', out, '.'], cwd=stub_dir, env=env, check=True)
+        return out
+
+    def write_disposable_sdk_archive(
+        self,
+        target: str,
+        binary: Path,
+        *,
+        omit: str = '',
+        override: tuple[str, Path] | None = None,
+        non_executable: str = '',
+    ) -> tuple[Path, Path, str]:
+        system, arch = target.split('/')
+        windows = system == 'windows'
+        ext = 'zip' if windows else 'tar.gz'
+        suffix = '.exe' if windows else ''
+        archive = self.work / f'logos-0.1.0-{system}-{arch}.{ext}'
+        sums = self.work / f'SHA256SUMS-{system}-{arch}'
+        tools = f'pkg/tool/{system}_{arch}'
+        meta_dir = self.work / f'meta-{system}-{arch}'
+        meta_dir.mkdir(exist_ok=True)
+        version_file = meta_dir / 'VERSION'
+        version_file.write_text('go1.27.5\n', encoding='utf-8')
+        go_env_file = meta_dir / 'go.env'
+        go_env_file.write_text('GOTOOLCHAIN=local\n', encoding='utf-8')
+        marker_file = meta_dir / 'placeholder.h'
+        marker_file.write_text('/* header */\n', encoding='utf-8')
+        files: dict[str, Path] = {
+            'VERSION': version_file,
+            'go.env': go_env_file,
+            'src/placeholder.go': marker_file,
+            'lib/placeholder.txt': marker_file,
+            'pkg/include/textflag.h': marker_file,
+            f'bin/go{suffix}': binary,
+            f'bin/logos{suffix}': binary,
+            f'bin/gofmt{suffix}': binary,
+            f'{tools}/compile{suffix}': binary,
+            f'{tools}/asm{suffix}': binary,
+            f'{tools}/link{suffix}': binary,
+        }
+        if omit:
+            del files[omit]
+        if override is not None:
+            files[override[0]] = override[1]
+        if windows:
+            with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+                for rel, path in sorted(files.items()):
+                    info = zipfile.ZipInfo(f'logos/{rel}')
+                    mode = 0o644 if rel == non_executable else (0o755 if rel.endswith(suffix) else 0o644)
+                    info.external_attr = ((0o100000 | mode) & 0xFFFF) << 16
+                    zf.writestr(info, path.read_bytes())
+        else:
+            with tarfile.open(archive, 'w:gz', compresslevel=1) as tf:
+                for rel, path in sorted(files.items()):
+                    ti = tarfile.TarInfo(f'logos/{rel}')
+                    raw = path.read_bytes()
+                    ti.size = len(raw)
+                    is_bin = rel.startswith(('bin/', 'pkg/tool/'))
+                    ti.mode = 0o644 if rel == non_executable else (0o755 if is_bin else 0o644)
+                    import io
+                    tf.addfile(ti, io.BytesIO(raw))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sums.write_text(f'{digest}  {archive.name}\n', encoding='ascii')
+        return archive, sums, digest
+
+    def inspect_sdk(self, archive: Path, sums: Path, target: str, expected: str) -> Receipt:
+        result = subprocess.run(
+            ['bash', ROOT / '.github/scripts/release-acceptance.sh', 'sdk-inspect',
+             archive, sums, target],
+            cwd=self.work, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, check=False,
+        )
+        self.assertEqual(result.returncode == 0, expected == 'passed', result.stdout)
+        receipt = self.evidence / 'sdk.json'
+        self.assertTrue(receipt.is_file(), result.stdout)
+        report: Receipt = json.loads(receipt.read_text(encoding='utf-8'))
+        self.assertEqual(report['mode'], 'inspection')
+        self.assertEqual(report['target'], target)
+        self.assertEqual(report['archive'], archive.name)
+        self.assertEqual(report['status'], expected)
+        return report
+
+    def test_local_cross_built_archives_and_inspection(self) -> None:
+        host_binary = self.stock
+        arm64_bin = self.build_cross_stub('linux/arm64')
+        darwin_bin = self.build_cross_stub('darwin/arm64')
+        win_bin = self.build_cross_stub('windows/amd64')
+
+        passed_reports: list[Receipt] = []
+        for target, binary in (
+            ('linux/arm64', arm64_bin),
+            ('darwin/arm64', darwin_bin),
+            ('windows/amd64', win_bin),
+        ):
+            archive, sums, digest = self.write_disposable_sdk_archive(target, binary)
+            report = self.inspect_sdk(archive, sums, target, 'passed')
+            self.assertEqual(report['sha256'], digest)
+            self.assertEqual(report['failure'], '')
+            passed_reports.append(report)
+
+        table = self.combine(*passed_reports, expected=0)
+        for report in passed_reports:
+            row = table[report['target']]
+            self.assertEqual(row['status'], 'unverified')
+            self.assertEqual(row['inspection'], report)
+
+        # Reject host ELF binary slipped into cross-built windows/amd64 ZIP or linux/arm64 tarball.
+        bad_zip, bad_zip_sums, _ = self.write_disposable_sdk_archive(
+            'windows/amd64', win_bin, override=('pkg/tool/windows_amd64/link.exe', host_binary)
+        )
+        bad_win_report = self.inspect_sdk(bad_zip, bad_zip_sums, 'windows/amd64', 'failed')
+        self.assertIn('PE', bad_win_report['failure'])
+
+        bad_tar, bad_tar_sums, _ = self.write_disposable_sdk_archive(
+            'linux/arm64', arm64_bin, override=('bin/logos', host_binary)
+        )
+        bad_arm_report = self.inspect_sdk(bad_tar, bad_tar_sums, 'linux/arm64', 'failed')
+        self.assertIn('ELF machine', bad_arm_report['failure'])
+
+        # Reject missing tool or non-executable driver in cross-built archives.
+        no_asm_zip, no_asm_sums, _ = self.write_disposable_sdk_archive(
+            'windows/amd64', win_bin, omit='pkg/tool/windows_amd64/asm.exe'
+        )
+        no_asm_report = self.inspect_sdk(no_asm_zip, no_asm_sums, 'windows/amd64', 'failed')
+        self.assertIn('asm.exe', no_asm_report['failure'])
+
+        non_exec_tar, non_exec_sums, _ = self.write_disposable_sdk_archive(
+            'linux/arm64', arm64_bin, non_executable='bin/gofmt'
+        )
+        non_exec_report = self.inspect_sdk(non_exec_tar, non_exec_sums, 'linux/arm64', 'failed')
+        self.assertIn('non-executable', non_exec_report['failure'])
+
+        # Reject ZIP symlink member during extraction.
+        sym_zip = self.work / 'logos-0.1.0-windows-amd64.zip'
+        with zipfile.ZipFile(sym_zip, 'w') as zf:
+            sym = zipfile.ZipInfo('logos/bin/go.exe')
+            sym.external_attr = (0o120777 & 0xFFFF) << 16
+            zf.writestr(sym, '/bin/sh')
+        sym_digest = hashlib.sha256(sym_zip.read_bytes()).hexdigest()
+        sym_sums = self.work / 'SHA256SUMS-sym'
+        sym_sums.write_text(f'{sym_digest}  {sym_zip.name}\n', encoding='ascii')
+        sym_report = self.inspect_sdk(sym_zip, sym_sums, 'windows/amd64', 'failed')
+        self.assertIn('unexpected ZIP member', sym_report['failure'])

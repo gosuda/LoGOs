@@ -56,8 +56,13 @@ stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 [GOARCH:amd64] go tool nm shared.a
 [GOARCH:amd64] stdout ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 
+go build -ldflags=-strictdups=2 -o strict2.exe .
+exec ./strict2.exe
+stderr '^1 2 3 4 5 ab 6 7 8$'
+
 go build -gcflags=example/...=-d=genericsdedup=1 -ldflags=-strictdups=1 -o prog.exe .
 ! stderr 'duplicate symbol .example/a\.Box\[go\.shape\.int\]\.Unused'
+! stderr 'mismatched'
 go tool nm prog.exe
 stdout -count=1 ' T example/a\.Box\[go\.shape\.int\]\.Unused$'
 exec ./prog.exe
@@ -71,48 +76,73 @@ go build -gcflags=example/...=-d=genericsdedup=1 '-gcflags=example/b=-d=generics
 exec ./dwarf.exe
 stderr '^1 2 3 4 5 ab 6 7 8$'
 
-go build -o default.exe ./storemain
+go build -ldflags=-strictdups=2 -o default.exe ./storemain
 exec ./default.exe
 stderr '^42$'
 
-go build -gcflags=example/...=-d=genericsdedup=0 -o disabled.exe ./storemain
+go build -gcflags=example/...=-d=genericsdedup=0 -ldflags=-strictdups=2 -o disabled.exe ./storemain
 exec ./disabled.exe
 stderr '^42$'
 
-go build -gcflags=example/store=-d=genericsdedup=0 -o consumer-only.exe ./storemain
+go build -gcflags=example/store=-d=genericsdedup=0 -ldflags=-strictdups=2 -o consumer-only.exe ./storemain
 exec ./consumer-only.exe
 stderr '^42$'
 
-go build -gcflags=example/storemain=-d=genericsdedup=0 -o producer-only.exe ./storemain
+go build -gcflags=example/storemain=-d=genericsdedup=0 -ldflags=-strictdups=2 -o producer-only.exe ./storemain
 exec ./producer-only.exe
 stderr '^42$'
 
-go build -gcflags=example/storemain=-d=genericsdedup=1 -gcflags=example/store=-d=genericsdedup=1,maxshapelen=1 -o producer.exe ./storemain
+go build -gcflags=example/storemain=-d=genericsdedup=1 -gcflags=example/store=-d=genericsdedup=1,maxshapelen=1 -ldflags=-strictdups=2 -o producer.exe ./storemain
 exec ./producer.exe
 stderr '^42$'
 
 cd native
 exec $GOROOT/bin/logos lint ./...
-exec $GOROOT/bin/logos run ./ctmain
-stderr '^1 2$'
-exec $GOROOT/bin/logos run ./mixedmain
+
+exec $GOROOT/bin/logos build -ldflags=-strictdups=2 -o $WORK/ctmain_native$GOEXE ./ctmain
+! stderr 'mismatched'
+exec $WORK/ctmain_native$GOEXE
+stderr '^1 2 1$'
+
+exec $GOROOT/bin/logos build -ldflags=-strictdups=1 -o $WORK/ctmain_strict1$GOEXE ./ctmain
+! stderr 'mismatched'
+exec $WORK/ctmain_strict1$GOEXE
+stderr '^1 2 1$'
+
+exec $GOROOT/bin/logos build -ldflags=-strictdups=1 -o $WORK/mixedmain_strict1$GOEXE ./mixedmain
+! stderr 'duplicate symbol .example\.com/native/'
+go tool nm $WORK/mixedmain_strict1$GOEXE
+stdout -count=1 ' T example\.com/native/mixed\.Box\[go\.shape\.int\]\.Unused$'
+exec $WORK/mixedmain_strict1$GOEXE
 stderr '^42 7 9$'
 
-exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 ./ctmain
-stderr '^1 2$'
-exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 ./mixedmain
-stderr '^42 7 9$'
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 -ldflags=-strictdups=2 ./ctmain
+stderr '^1 2 1$'
+exec $GOROOT/bin/logos run -gcflags=example.com/native/...=-d=genericsdedup=0 -ldflags=-strictdups=1 ./mixedmain
+! stderr 'duplicate symbol .example\.com/native/'
+stderr '42 7 9'
 
 exec $GOROOT/bin/logos eject -o $WORK/ejected
 cd $WORK/ejected
-go run ./ctmain
-stderr '^1 2$'
-go run ./mixedmain
+exec $GOROOT/bin/logos lint ./...
+
+go build -ldflags=-strictdups=2 -o $WORK/ctmain_ejected$GOEXE ./ctmain
+! stderr 'mismatched'
+exec $WORK/ctmain_ejected$GOEXE
+stderr '^1 2 1$'
+
+go build -ldflags=-strictdups=1 -o $WORK/mixedmain_ejected$GOEXE ./mixedmain
+! stderr 'duplicate symbol .example\.com/native/'
+go tool nm $WORK/mixedmain_ejected$GOEXE
+stdout -count=1 ' T example\.com/native/mixed\.Box\[go\.shape\.int\]\.Unused$'
+exec $WORK/mixedmain_ejected$GOEXE
 stderr '^42 7 9$'
-go run -gcflags=example.com/native/...=-d=genericsdedup=0 ./ctmain
-stderr '^1 2$'
-go run -gcflags=example.com/native/...=-d=genericsdedup=0 ./mixedmain
-stderr '^42 7 9$'
+
+go run -gcflags=example.com/native/...=-d=genericsdedup=0 -ldflags=-strictdups=2 ./ctmain
+stderr '^1 2 1$'
+go run -gcflags=example.com/native/...=-d=genericsdedup=0 -ldflags=-strictdups=1 ./mixedmain
+! stderr 'duplicate symbol .example\.com/native/'
+stderr '42 7 9'
 
 -- go.mod --
 module example
@@ -279,10 +309,23 @@ func (b Box[T]) Count() int {
 	}
 	return n
 }
+-- native/ctmid/mid.lgo --
+package ctmid
+
+import "example.com/native/ct"
+
+//go:noinline
+func SingleAny(v int) any { return ct.Box[ct.Single]{V: ct.Single{A: v}} }
+
+//go:noinline
+func SingleCount() int { return ct.New().Count() }
 -- native/ctmain/main.lgo --
 package main
 
-import "example.com/native/ct"
+import (
+	"example.com/native/ct"
+	"example.com/native/ctmid"
+)
 
 type Pair struct{ A, B int }
 
@@ -291,7 +334,10 @@ func main() {
 	if b.Value().A != 42 {
 		panic("lost ordinary method on comptime receiver")
 	}
-	println(ct.New().Count(), ct.Box[Pair]{}.Count())
+	if ctmid.SingleAny(42).(interface{ Value() ct.Single }).Value().A != 42 {
+		panic("lost interface wrapper on comptime receiver")
+	}
+	println(ct.New().Count(), ct.Box[Pair]{}.Count(), ctmid.SingleCount())
 }
 -- native/mixed/mixed.lgo --
 package mixed
@@ -305,11 +351,30 @@ func New(v int) Box[int] { return Box[int]{V: v} }
 
 //go:noinline
 func (b Box[T]) Value() T { return b.V }
--- native/mixedmain/main.lgo --
-package main
+
+//go:noinline
+func (b Box[T]) Unused() T { return b.V }
+-- native/mixedmid/mid.lgo --
+package mixedmid
 
 import "example.com/native/mixed"
 
+func ReadValue() int { return mixed.New(42).Value() }
+
+//go:noinline
+func AnyBox() any { return mixed.New(42) }
+-- native/mixedmain/main.lgo --
+package main
+
+import (
+	"example.com/native/mixed"
+	"example.com/native/mixedmid"
+)
+
 func main() {
-	println(mixed.New(42).Value(), mixed.Small["a"] ?? -1, mixed.Big["b"] ?? -1)
+	u := mixedmid.AnyBox().(interface{ Unused() int })
+	if u.Unused() != 42 {
+		panic("lost unused method on interface conversion")
+	}
+	println(mixedmid.ReadValue(), mixed.Small["a"] ?? -1, mixed.Big["b"] ?? -1)
 }

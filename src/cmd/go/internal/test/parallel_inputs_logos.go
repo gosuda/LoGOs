@@ -7,6 +7,7 @@ package test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"internal/godebug"
 	"io"
@@ -21,9 +22,14 @@ import (
 	"cmd/go/internal/work"
 )
 
-const testInputWindow = 32
+const (
+	testInputWindow     = 64
+	testInputMaxWorkers = 32
+	testInputChunk      = 8
+	testInputBatch      = 256
+)
 
-var testInputSlots = make(chan struct{}, min(runtime.GOMAXPROCS(0), testInputWindow))
+var testInputSlots = make(chan struct{}, min(runtime.GOMAXPROCS(0), runtime.NumCPU(), testInputMaxWorkers))
 
 var traceTestInputHashes = godebug.New("gocachehash").Value() == "1"
 
@@ -78,31 +84,60 @@ func computeTestInputsID(ctx context.Context, a *work.Action, testlog []byte, sa
 	return id, err
 }
 
+func isParallelTestInputOp(op []byte) (fileOp, valid bool) {
+	switch len(op) {
+	case 4:
+		switch string(op) {
+		case "open", "stat", "skip":
+			return true, true
+		}
+	case 5:
+		switch string(op) {
+		case "open+", "stat+", "chdir":
+			return true, true
+		}
+	case 6:
+		if string(op) == "getenv" {
+			return false, true
+		}
+	}
+	return false, false
+}
+
 func fullTestInputWindow(ctx context.Context, log []byte) bool {
 	if len(log) < testInputWindow*len("stat ") {
 		return false
 	}
+	if testInputCanceled(ctx) != nil {
+		return false
+	}
 	files := 0
-	for line := range bytes.SplitSeq(log, []byte("\n")) {
-		if testInputCanceled(ctx) != nil {
-			return false
+	for len(log) > 0 {
+		nl := bytes.IndexByte(log, '\n')
+		var line []byte
+		if nl < 0 {
+			line = log
+			log = nil
+		} else {
+			line = log[:nl]
+			log = log[nl+1:]
 		}
 		if len(line) == 0 {
 			continue
 		}
-		op, _, ok := bytes.Cut(line, []byte(" "))
-		if !ok {
+		sp := bytes.IndexByte(line, ' ')
+		if sp <= 0 {
 			return false
 		}
-		switch string(op) {
-		case "open", "open+", "stat", "stat+", "chdir", "skip":
+		fileOp, valid := isParallelTestInputOp(line[:sp])
+		if !valid {
+			return false
+		}
+		if fileOp {
 			files++
 			if files == testInputWindow {
-				return true
+				return testInputCanceled(ctx) == nil
 			}
-		case "getenv":
-		default:
-			return false
 		}
 	}
 	return false
@@ -113,6 +148,7 @@ type testInput struct {
 	id              cache.ActionID
 	err             error
 	skip            bool
+	needsResolve    bool
 }
 
 func (in *testInput) resolve(ctx context.Context, root string) {
@@ -137,43 +173,65 @@ func (in *testInput) resolve(ctx context.Context, root string) {
 }
 
 func writeTestInputs(h io.Writer, pkg string, inputs []testInput) error {
-	for _, in := range inputs {
+	for i := range inputs {
+		in := &inputs[i]
 		if in.skip {
 			continue
 		}
 		if in.err != nil {
 			if cache.DebugTest {
-				if in.err == errBadTestInputs {
-					fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", pkg, in.name)
-				} else {
-					fmt.Fprintf(os.Stderr, "testcache: %s: input file %s: %s\n", pkg, in.name, in.err)
+				switch {
+				case errors.Is(in.err, errBadTestInputs):
+					_, _ = fmt.Fprintf(os.Stderr, "testcache: %s: input list malformed (%q)\n", pkg, in.name)
+				case in.op == "skip":
+					_, _ = fmt.Fprintf(os.Stderr, "testcache: %s: input directory %s: %s\n", pkg, in.name, in.err)
+				default:
+					_, _ = fmt.Fprintf(os.Stderr, "testcache: %s: input file %s: %s\n", pkg, in.name, in.err)
 				}
 			}
 			return in.err
 		}
-		if in.op == "getenv" {
-			fmt.Fprintf(h, "env %s %x\n", in.name, hashGetenv(in.name))
-		} else {
-			fmt.Fprintf(h, "%s %s %x\n", in.op, in.name, in.id)
+		switch in.op {
+		case "getenv":
+			_, _ = fmt.Fprintf(h, "env %s %x\n", in.name, hashGetenv(in.name))
+		case "open":
+			_, _ = fmt.Fprintf(h, "open %s %x\n", in.name, in.id)
+		case "stat":
+			_, _ = fmt.Fprintf(h, "stat %s %x\n", in.name, in.id)
+		case "chdir":
+			_, _ = fmt.Fprintf(h, "chdir %s %x\n", in.name, in.id)
+		default:
+			_, _ = fmt.Fprintf(h, "%s %s %x\n", in.op, in.name, in.id)
 		}
 	}
 	return nil
 }
 
 func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []byte, n int, save ...*bytes.Buffer) (cache.ActionID, error) {
+	if n <= 1 {
+		return computeTestInputsIDSerial(ctx, a, testlog, save...)
+	}
 	h := cache.NewHash("testInputs")
-	fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
+	_, _ = fmt.Fprintf(h, "env GODEBUG %x\n", hashGetenv("GODEBUG"))
 	if cfg.DirectLogos {
-		fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
+		_, _ = fmt.Fprintf(h, "env GOPATH %x\n", hashGetenv("GOPATH"))
 	}
 
+	batchCap := min(testInputBatch, max(testInputWindow, len(testlog)/12+1))
 	var workers, pending sync.WaitGroup
-	jobs := make(chan *testInput, testInputWindow)
+	jobs := make(chan []testInput, batchCap/testInputChunk+2)
 	for range n {
 		workers.Go(func() {
-			for in := range jobs {
+			for chunk := range jobs {
 				if testInputCanceled(ctx) == nil {
-					in.resolve(ctx, a.Package.Root)
+					for i := range chunk {
+						if chunk[i].needsResolve {
+							chunk[i].resolve(ctx, a.Package.Root)
+						}
+						if testInputCanceled(ctx) != nil {
+							break
+						}
+					}
 				}
 				pending.Done()
 			}
@@ -184,16 +242,29 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 		workers.Wait()
 	}()
 
-	inputs := make([]testInput, 0, testInputWindow)
+	inputs := make([]testInput, 0, batchCap)
+	sent := 0
+	dispatch := func(force bool) {
+		avail := len(inputs) - sent
+		if avail >= testInputChunk || (force && avail > 0) {
+			chunk := inputs[sent:]
+			sent = len(inputs)
+			pending.Add(1)
+			jobs <- chunk
+		}
+	}
 	flush := func() error {
+		dispatch(true)
 		pending.Wait()
 		if err := testInputCanceled(ctx); err != nil {
 			return err
 		}
 		err := writeTestInputs(h, a.Package.ImportPath, inputs)
 		inputs = inputs[:0]
+		sent = 0
 		return err
 	}
+
 	log := newTestInputLog(a.Package.Root, save)
 	pwd := a.Package.Dir
 	for line := range bytes.SplitSeq(testlog, []byte("\n")) {
@@ -221,9 +292,9 @@ func computeTestInputsIDParallel(ctx context.Context, a *work.Action, testlog []
 					return cache.ActionID{}, flush()
 				}
 			}
-			pending.Add(1)
-			jobs <- in
+			in.needsResolve = true
 		}
+		dispatch(false)
 		if len(inputs) == cap(inputs) {
 			if err := flush(); err != nil {
 				return cache.ActionID{}, err

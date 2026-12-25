@@ -116,7 +116,10 @@ func classifyMulti(s string, i int) (kind int, r rune, size int) {
 	return multiClean, r, size
 }
 
-const sparseSkip = 32
+const (
+	sparseSkip    = 32
+	sparseRunSkip = 128
+)
 
 func skipPlain(s string, i int) (int, bool) {
 	if len(s)-i < sparseSkip {
@@ -176,7 +179,7 @@ func firstEscapeSparse(s string, i int) int {
 }
 
 func firstEscape(s string, i, prevRun int) int {
-	if prevRun >= sparseSkip {
+	if prevRun >= sparseRunSkip {
 		i = firstEscapeSparse(s, i)
 	}
 	for i < len(s) {
@@ -221,6 +224,24 @@ func appendDoubled(dst []byte, unit []byte) []byte {
 	return dst
 }
 
+func appendEscapeASCII(dst []byte, c byte) []byte {
+	switch c {
+	case '"', '\\':
+		return append(dst, '\\', c)
+	case '\b':
+		return append(dst, '\\', 'b')
+	case '\f':
+		return append(dst, '\\', 'f')
+	case '\n':
+		return append(dst, '\\', 'n')
+	case '\r':
+		return append(dst, '\\', 'r')
+	case '\t':
+		return append(dst, '\\', 't')
+	}
+	return append(dst, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0xf])
+}
+
 // AppendEscaped appends the escaped body of the JSON string s to dst,
 // without the surrounding quotes, exactly as encoding/json writes it:
 // <, > and & become \u003c, \u003e and \u0026, U+2028 and U+2029 become
@@ -235,15 +256,48 @@ func AppendEscaped(dst []byte, s string) []byte {
 	}
 	start := 0
 	for i < len(s) {
+		c := s[i]
+		if c < utf8.RuneSelf {
+			if escapeExtra[c] == 0 {
+				i++
+				continue
+			}
+			run := i - start
+			if run > 0 {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = appendEscapeASCII(dst, c)
+			i++
+			start = i
+			if run >= sparseRunSkip {
+				i = firstEscapeSparse(s, i)
+			}
+			continue
+		}
+		kind, r, size := classifyMulti(s, i)
+		if kind == multiClean {
+			i += size
+			continue
+		}
 		run := i - start
-		dst = append(dst, s[start:i]...)
-		u, n, size := escapeUnit(s, i)
-		dst = append(dst, u[:n]...)
+		if run > 0 {
+			dst = append(dst, s[start:i]...)
+		}
+		if kind == multiInvalid {
+			dst = append(dst, invalidUTF8Escape...)
+		} else {
+			dst = append(dst, '\\', 'u', '2', '0', '2', hexDigits[r&0xf])
+		}
 		i += size
 		start = i
-		i = firstEscape(s, i, run)
+		if run >= sparseRunSkip {
+			i = firstEscapeSparse(s, i)
+		}
 	}
-	return append(dst, s[start:]...)
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return dst
 }
 
 // EscapedLen returns the exact length of AppendEscaped(nil, s).

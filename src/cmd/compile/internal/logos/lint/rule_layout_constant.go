@@ -30,6 +30,9 @@ func checkLayoutConstants(pass *Pass) {
 			pass.Report(diagOf(r))
 		}
 	}
+	if len(dirs.Layouts) == 0 {
+		return
+	}
 	sizes := types2.SizesFor("gc", buildcfg.GOARCH)
 	for _, l := range dirs.Layouts {
 		actual, ok := layoutValue(sizes, pass, l)

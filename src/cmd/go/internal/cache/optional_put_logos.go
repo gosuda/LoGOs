@@ -122,6 +122,18 @@ func satSub(a, b uint64) uint64 {
 // delegates to Put so determinism verification remains intact. Unknown
 // free-space readings are never treated as zero.
 func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int64, error) {
+	return c.putOptional(id, file, false)
+}
+
+// PutOptionalStandard is PutOptional for immutable standard-library packages:
+// it still honors free-space floors and hard budget limits, while admitting
+// large GOROOT archives such as runtime on first sight so a cold cache never
+// recompiles standard packages twice.
+func (c *DiskCache) PutOptionalStandard(id ActionID, file io.ReadSeeker) (OutputID, int64, error) {
+	return c.putOptional(id, file, true)
+}
+
+func (c *DiskCache) putOptional(id ActionID, file io.ReadSeeker, trustedFirstSight bool) (OutputID, int64, error) {
 	file, policy := unwrapPutReader(file)
 	if verify && policy.allowVerify() {
 		return c.put(id, "", file, policy)
@@ -176,7 +188,7 @@ func (c *DiskCache) PutOptional(id ActionID, file io.ReadSeeker) (OutputID, int6
 	var out OutputID
 	h.Sum(out[:0])
 
-	settle, admitted := c.reserveOptional(id, size, optionalCopyArchive, &out)
+	settle, admitted := c.reserveOptionalWithTrust(id, size, optionalCopyArchive, &out, trustedFirstSight)
 	if !admitted {
 		return OutputID{}, 0, ErrSkipped
 	}

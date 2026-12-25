@@ -452,3 +452,78 @@ func TestLogosReportInexactColumns(t *testing.T) {
 		t.Errorf("later reports disturbed the ordinary diagnostic: %v", first)
 	}
 }
+
+func TestLogosReportMultiSpanCompanionEdits(t *testing.T) {
+	saved := Ctxt
+	Ctxt = new(obj.Link)
+	ResetErrors()
+	t.Cleanup(func() {
+		Ctxt = saved
+		ResetErrors()
+	})
+	dir := t.TempDir()
+	name := filepath.Join(dir, "atomic.go")
+	srcText := "package p\nvar plain int64\nfunc f() int64 { return atomic.LoadInt64(&plain) }\n"
+	if err := os.WriteFile(name, []byte(srcText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	base := src.NewFileBase(name, name)
+	xpos := func(b *src.PosBase, line, col uint) src.XPos {
+		return Ctxt.PosTable.XPos(src.MakePos(b, line, col))
+	}
+
+	// Physical primary + physical companion edit -> candidate kept with edits serialized.
+	LogosReport(LogosDiag{
+		Rule:     "portability::atomic_plain_int64",
+		Severity: "warn",
+		Pos:      xpos(base, 2, 11),
+		End:      xpos(base, 2, 16),
+		Message:  "declare it atomic.Int64",
+		Fixes: []LogosFix{{
+			Description: "declare plain as atomic.Int64",
+			Replacement: "atomic.Int64",
+			Edits: []LogosFixEdit{{
+				Pos:         xpos(base, 3, 25),
+				End:         xpos(base, 3, 49),
+				Replacement: "plain.Load()",
+			}},
+		}},
+	})
+	m := record(t, logosRecord(errorMsgs[len(errorMsgs)-1]))
+	fixes := m["autofix_candidates"].([]any)
+	if len(fixes) != 1 {
+		t.Fatalf("autofix_candidates = %v, want 1", fixes)
+	}
+	edits, ok := fixes[0].(map[string]any)["edits"].([]any)
+	if !ok || len(edits) != 1 {
+		t.Fatalf("edits = %v, want 1 companion edit", fixes[0])
+	}
+	ce := edits[0].(map[string]any)
+	ceSpan := ce["span"].(map[string]any)
+	if ce["replacement"] != "plain.Load()" || ceSpan["start_line"] != float64(3) || ceSpan["byte_len"] != float64(24) {
+		t.Errorf("companion edit = %v", ce)
+	}
+
+	// Physical primary + line-directive-remapped companion edit -> entire candidate dropped.
+	remapped := src.NewLinePragmaBase(src.MakePos(base, 3, 1), name, name, 10, 1)
+	LogosReport(LogosDiag{
+		Rule:     "portability::atomic_plain_int64",
+		Severity: "warn",
+		Pos:      xpos(base, 2, 11),
+		End:      xpos(base, 2, 16),
+		Message:  "remapped companion",
+		Fixes: []LogosFix{{
+			Description: "declare plain as atomic.Int64",
+			Replacement: "atomic.Int64",
+			Edits: []LogosFixEdit{{
+				Pos:         xpos(remapped, 3, 25),
+				End:         xpos(remapped, 3, 49),
+				Replacement: "plain.Load()",
+			}},
+		}},
+	})
+	m2 := record(t, logosRecord(errorMsgs[len(errorMsgs)-1]))
+	if got := m2["autofix_candidates"].([]any); len(got) != 0 {
+		t.Errorf("remapped companion candidate should be dropped, got %v", got)
+	}
+}
