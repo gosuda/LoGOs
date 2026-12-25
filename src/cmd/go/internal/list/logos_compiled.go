@@ -41,6 +41,7 @@ import (
 var (
 	logosStage          string
 	logosImplicitExport bool
+	logosExtraDiags     map[*load.Package][]json.RawMessage
 )
 
 type logosLoweredFile struct {
@@ -71,6 +72,7 @@ func logosArmCompiled() {
 		base.Fatalf("logos list: creating lowering directory: %v", err)
 	}
 	logosStage = dir
+	logosExtraDiags = make(map[*load.Package][]json.RawMessage)
 	base.AtExit(func() {
 		load.DisarmLogosEject()
 		os.RemoveAll(dir)
@@ -101,8 +103,17 @@ func logosListPackage(p *load.Package) any {
 	if !p.Standard {
 		out.LogosFiles = files
 	}
-	if !p.Standard && !p.DepOnly && (!listJson || listJsonFields.needAny("LogosHints")) {
-		out.LogosHints = logosHints(p, logosStage)
+	wantHints := !listJson || listJsonFields.needAny("LogosHints")
+	wantGoDiags := settings.Current().JSON && !p.IsLogos() && p.Internal.LogosLint != nil && (!listJson || listJsonFields.needAny("LogosDiags"))
+	if !p.Standard && !p.DepOnly && (wantHints || wantGoDiags) {
+		hints, diags := logosHintsAndDiags(p, logosStage)
+		if wantHints {
+			out.LogosHints = hints
+		}
+		out.LogosDiags = append(out.LogosDiags, diags...)
+	}
+	if extra := logosExtraDiags[p]; len(extra) > 0 {
+		out.LogosDiags = append(out.LogosDiags, extra...)
 	}
 	if p.Error != nil {
 		for line := range strings.SplitSeq(p.Error.Err.Error(), "\n") {
@@ -423,38 +434,87 @@ func logosStagedName(p *load.Package, name string) string {
 	return logosEjectedName(filepath.Base(name))
 }
 
-func logosHints(p *load.Package, stage string) json.RawMessage {
+func logosHintsAndDiags(p *load.Package, stage string) (json.RawMessage, []json.RawMessage) {
 	exe, err := os.Executable()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	work, err := os.MkdirTemp(stage, "hints")
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	importcfg := filepath.Join(work, "importcfg")
 	if err := os.WriteFile(importcfg, logosImportCfg(p), 0o666); err != nil {
-		return nil
+		return nil, nil
 	}
 	sources, ok := logosHintSources(p)
 	if !ok || len(sources) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := filepath.Join(work, "hints.json")
 	args := []string{"tool", "compile", "-p", p.ImportPath, "-importcfg", importcfg,
 		"-logos.mode=hints", "-logos.hintsout=" + out, "-o", filepath.Join(work, "x.a")}
+	if embedCfg, ok := logosHintEmbedCfg(p, work); ok {
+		args = append(args, "-embedcfg", embedCfg)
+	}
+	wantGoLint := settings.Current().JSON && !p.IsLogos() && p.Internal.LogosLint != nil &&
+		p.Internal.TestmainGo == nil && p.Error == nil && !p.UsesCgo() && !p.UsesSwig()
+	if wantGoLint {
+		cfgFile := filepath.Join(work, "logos.cfg.json")
+		if err := os.WriteFile(cfgFile, p.Internal.LogosLint, 0o666); err == nil {
+			args = append(args, "-logos.cfg="+cfgFile, "-logos.lintonly", "-logos.json")
+		} else {
+			wantGoLint = false
+		}
+	}
 	cmd := exec.Command(exe, append(args, sources...)...)
 	cmd.Args[0] = "logos"
 	cmd.Dir = p.Dir
 	cmd.Env = cfg.SelfEnv(logosHintsEnv(p))
-	if err := cmd.Run(); err != nil {
-		return nil
+	var combined bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &combined, &combined
+	runErr := cmd.Run()
+	if runErr != nil && !wantGoLint {
+		return nil, nil
 	}
-	data, err := os.ReadFile(out)
+	var hints json.RawMessage
+	if data, err := os.ReadFile(out); err == nil && len(data) > 0 {
+		hints = json.RawMessage(data)
+	}
+	var diags []json.RawMessage
+	if wantGoLint {
+		for line := range strings.SplitSeq(combined.String(), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "{") && strings.Contains(line, `"rule_id":"`) && !strings.Contains(line, `"rule_id":""`) {
+				diags = append(diags, json.RawMessage(line))
+			}
+		}
+	}
+	return hints, diags
+}
+
+func logosHintEmbedCfg(p *load.Package, work string) (string, bool) {
+	if len(p.Internal.Embed) == 0 {
+		return "", false
+	}
+	var embed struct {
+		Patterns map[string][]string
+		Files    map[string]string
+	}
+	embed.Patterns = p.Internal.Embed
+	embed.Files = make(map[string]string, len(p.EmbedFiles))
+	for _, file := range p.EmbedFiles {
+		embed.Files[file] = fsys.Actual(filepath.Join(p.Dir, file))
+	}
+	js, err := json.Marshal(&embed)
 	if err != nil {
-		return nil
+		return "", false
 	}
-	return json.RawMessage(data)
+	path := filepath.Join(work, "embedcfg")
+	if err := os.WriteFile(path, js, 0o666); err != nil {
+		return "", false
+	}
+	return path, true
 }
 
 func logosImportCfg(p *load.Package) []byte {
@@ -551,12 +611,17 @@ func logosResolveEmbeds(pkgs []*load.Package) {
 }
 
 func logosTestHints(pkgs []*load.Package) map[*load.Package]json.RawMessage {
-	if listJson && !listJsonFields.needAny("LogosHints") {
+	wantHints := !listJson || listJsonFields.needAny("LogosHints")
+	wantGoDiags := settings.Current().JSON && (!listJson || listJsonFields.needAny("LogosDiags"))
+	if !wantHints && !wantGoDiags {
 		return nil
 	}
 	hints := make(map[*load.Package]json.RawMessage)
 	for _, p := range pkgs {
-		if p.ForTest == "" || p.DepOnly || p.Standard || !p.IsLogos() {
+		if p.ForTest == "" || p.DepOnly || p.Standard || p.Internal.TestmainGo != nil {
+			continue
+		}
+		if !p.IsLogos() && !wantHints && p.Internal.LogosLint == nil {
 			continue
 		}
 		for _, dep := range p.Internal.Imports {
@@ -566,7 +631,13 @@ func logosTestHints(pkgs []*load.Package) map[*load.Package]json.RawMessage {
 			}
 			exportsOf[dep.ImportPath] = export
 		}
-		hints[p] = logosHints(p, logosStage)
+		h, diags := logosHintsAndDiags(p, logosStage)
+		if wantHints && len(h) > 0 {
+			hints[p] = h
+		}
+		if len(diags) > 0 {
+			logosExtraDiags[p] = diags
+		}
 	}
 	return hints
 }

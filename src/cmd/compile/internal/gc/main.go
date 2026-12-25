@@ -95,6 +95,10 @@ func Main(archInit func(*ssagen.ArchInfo)) {
 		logos.RunContext()
 		return
 	}
+	if base.LogosMode == "fmt" {
+		logos.RunFmt()
+		return
+	}
 
 	if flagGCStart := base.Debug.GCStart; flagGCStart > 0 || // explicit flags overrides environment variable disable of GC boost
 		os.Getenv("GOGC") == "" && os.Getenv("GOMEMLIMIT") == "" && base.Flag.LowerC != 1 { // explicit GC knobs or no concurrency implies default heap

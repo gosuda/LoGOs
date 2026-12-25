@@ -25,6 +25,7 @@ import (
 
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/logos/hints"
+	"cmd/go/internal/logos/settings"
 	"cmd/go/internal/str"
 )
 
@@ -54,28 +55,76 @@ type compiledFile struct {
 
 type listRun struct {
 	key   string
+	dir   string
 	pkgs  []compiledPkg
 	back  map[string]string
 	diags map[string][]Diagnostic
 }
 
+const maxToolchainRuns = 32
+
+type inflightRun struct {
+	done    chan struct{}
+	run     *listRun
+	err     error
+	cancel  context.CancelFunc
+	waiters int
+}
+
 type toolchain struct {
-	exe string
+	exe      string
+	pedantic string
+	loadHook func(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error)
 
 	mu         sync.Mutex
 	last       *listRun
+	cache      []*listRun
+	inflight   map[string]*inflightRun
 	generation uint64
 }
 
 func newToolchain(exe string) *toolchain {
-	return &toolchain{exe: exe}
+	pedantic := ""
+	if settings.CommandLine.PedanticSet {
+		if settings.CommandLine.Pedantic {
+			pedantic = "--pedantic"
+		} else {
+			pedantic = "--pedantic=false"
+		}
+	}
+	return &toolchain{exe: exe, pedantic: pedantic}
 }
 
 func (t *toolchain) DiskChanged() {
 	t.mu.Lock()
 	t.last = nil
+	clear(t.cache)
+	t.cache = t.cache[:0]
 	t.generation++
 	t.mu.Unlock()
+}
+
+func (t *toolchain) retireDir(dir string) {
+	if dir == "" {
+		return
+	}
+	dir = canonicalPath(dir)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.cache = slices.DeleteFunc(t.cache, func(entry *listRun) bool {
+		if entry == nil || sameDir(entry.dir, dir) {
+			return true
+		}
+		return slices.ContainsFunc(entry.pkgs, func(p compiledPkg) bool {
+			return p.Dir != "" && sameDir(p.Dir, dir)
+		})
+	})
+	if len(t.cache) == 0 {
+		t.last = nil
+	} else {
+		t.last = t.cache[len(t.cache)-1]
+	}
+	t.generation++
 }
 
 type overlay struct {
@@ -289,7 +338,15 @@ func (t *toolchain) runWithEnv(ctx context.Context, dir string, extra []string, 
 }
 
 func runKey(dir string, buffers map[string][]byte) string {
+	return runKeyWithFlags(dir, buffers, "")
+}
+
+func runKeyWithFlags(dir string, buffers map[string][]byte, pedantic string) string {
 	h := sha256.New()
+	if pedantic != "" {
+		h.Write([]byte(pedantic))
+		h.Write([]byte{0})
+	}
 	h.Write([]byte(dir))
 	h.Write([]byte{0})
 	for _, path := range slices.Sorted(maps.Keys(buffers)) {
@@ -304,6 +361,10 @@ func runKey(dir string, buffers map[string][]byte) string {
 func isLogosTest(path string) bool {
 	stem, _, ok := logosfile.Split(path)
 	return ok && strings.HasSuffix(stem, "_test")
+}
+
+func isGoTest(path string) bool {
+	return strings.HasSuffix(path, "_test.go")
 }
 
 func canonicalBuffers(buffers map[string][]byte) map[string][]byte {
@@ -515,29 +576,111 @@ type runAttempt struct {
 	suppressVirtual bool
 }
 
-func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
-	dir = canonicalPath(dir)
-	buffers = canonicalBuffers(buffers)
-	key := runKey(dir, buffers)
-	t.mu.Lock()
-	last := t.last
-	generation := t.generation
-	t.mu.Unlock()
-	if last != nil && last.key == key {
-		return last, nil
+func (t *toolchain) lookupCacheLocked(key string) *listRun {
+	for i, entry := range t.cache {
+		if entry.key == key {
+			if i+1 < len(t.cache) {
+				copy(t.cache[i:], t.cache[i+1:])
+				t.cache[len(t.cache)-1] = entry
+			}
+			t.last = entry
+			return entry
+		}
 	}
-	last, err := t.load(ctx, dir, buffers)
-	if err != nil {
+	if t.last != nil && t.last.key == key {
+		t.insertCacheLocked(t.last)
+		return t.last
+	}
+	return nil
+}
+
+func (t *toolchain) insertCacheLocked(entry *listRun) {
+	for i, cur := range t.cache {
+		if cur.key == entry.key {
+			copy(t.cache[i:], t.cache[i+1:])
+			t.cache[len(t.cache)-1] = entry
+			t.last = entry
+			return
+		}
+	}
+	if len(t.cache) >= maxToolchainRuns {
+		copy(t.cache, t.cache[1:])
+		t.cache[len(t.cache)-1] = entry
+	} else {
+		t.cache = append(t.cache, entry)
+	}
+	t.last = entry
+}
+
+func (t *toolchain) runOnce(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	last.key = key
-	last.back = nil
+	dir = canonicalPath(dir)
+	buffers = canonicalBuffers(buffers)
+	key := runKeyWithFlags(dir, buffers, t.pedantic)
+
 	t.mu.Lock()
-	if t.generation == generation {
-		t.last = last
+	if hit := t.lookupCacheLocked(key); hit != nil {
+		t.mu.Unlock()
+		return hit, nil
+	}
+	if call := t.inflight[key]; call != nil {
+		call.waiters++
+		t.mu.Unlock()
+		return t.awaitInflight(ctx, call)
+	}
+	if t.inflight == nil {
+		t.inflight = make(map[string]*inflightRun)
+	}
+	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	call := &inflightRun{
+		done:    make(chan struct{}),
+		cancel:  cancel,
+		waiters: 1,
+	}
+	generation := t.generation
+	t.inflight[key] = call
+	loadFn := t.load
+	if t.loadHook != nil {
+		loadFn = t.loadHook
 	}
 	t.mu.Unlock()
-	return last, nil
+
+	go func() {
+		run, err := loadFn(runCtx, dir, buffers)
+		cancel()
+		if err == nil && run != nil {
+			run.key = key
+			run.dir = dir
+		}
+		t.mu.Lock()
+		delete(t.inflight, key)
+		call.run, call.err = run, err
+		if err == nil && run != nil && t.generation == generation {
+			t.insertCacheLocked(run)
+		}
+		close(call.done)
+		t.mu.Unlock()
+	}()
+
+	return t.awaitInflight(ctx, call)
+}
+
+func (t *toolchain) awaitInflight(ctx context.Context, call *inflightRun) (*listRun, error) {
+	select {
+	case <-call.done:
+		return call.run, call.err
+	case <-ctx.Done():
+		t.mu.Lock()
+		call.waiters--
+		stop := call.waiters == 0
+		t.mu.Unlock()
+		if stop {
+			call.cancel()
+		}
+		return nil, ctx.Err()
+	}
 }
 
 func (t *toolchain) load(ctx context.Context, dir string, buffers map[string][]byte) (*listRun, error) {
@@ -594,7 +737,7 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 	}
 	test := false
 	for path := range buffers {
-		if isLogosTest(path) && filepath.Dir(path) == filepath.Clean(dir) {
+		if (isLogosTest(path) || isGoTest(path)) && filepath.Dir(path) == filepath.Clean(dir) {
 			test = true
 			break
 		}
@@ -616,6 +759,9 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 
 func (t *toolchain) list(ctx context.Context, dir string, env []string, ov *overlay, test bool) ([]compiledPkg, []byte, error) {
 	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay=" + ov.json}
+	if t.pedantic != "" {
+		args = append(args, t.pedantic)
+	}
 	if test {
 		args = append(args, "-test")
 	}
