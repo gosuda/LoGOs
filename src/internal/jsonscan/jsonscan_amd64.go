@@ -6,17 +6,17 @@ package jsonscan
 
 import "internal/cpu"
 
-const avx2BlockLen = 32
+const avx2MinLen = 256
 
 func indexStringSpecial(p *byte, n int) int {
-	if n >= avx2BlockLen && cpu.X86.HasAVX2 {
+	if n >= avx2MinLen && cpu.X86.HasAVX2 {
 		return indexStringSpecialAVX2(p, n)
 	}
 	return indexStringSpecialSSE2(p, n)
 }
 
 func indexEscapeHTML(p *byte, n int) int {
-	if n >= avx2BlockLen && cpu.X86.HasAVX2 {
+	if n >= avx2MinLen && cpu.X86.HasAVX2 {
 		return indexEscapeHTMLAVX2(p, n)
 	}
 	return indexEscapeHTMLSSE2(p, n)
