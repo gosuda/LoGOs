@@ -29,7 +29,7 @@ func (fl *fileLower) lowerAddrFresh() {
 		if n == nil {
 			return true
 		}
-		replaceFieldExprs(n, anyInterfaceFields, func(x syntax.Expr) syntax.Expr {
+		replaceFieldExprs(n, func(x syntax.Expr) syntax.Expr {
 			if op, ok := x.(*syntax.Operation); ok && op.Op == syntax.And && fresh[op] {
 				return fl.lowerAddrOp(op)
 			}

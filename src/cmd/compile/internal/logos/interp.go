@@ -7,7 +7,6 @@ package logos
 import (
 	"fmt"
 	"go/constant"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -131,43 +130,151 @@ func (fl *fileLower) lowerInterp() {
 	fl.needRT = fl.needRT || needConv
 }
 
-func replaceFieldExprs(n syntax.Node, interfaceField func(reflect.Type) bool, repl func(syntax.Expr) syntax.Expr) {
-	v := reflect.ValueOf(n)
-	if v.Kind() != reflect.Pointer || v.IsNil() {
-		return
+func replaceExprField(slot *syntax.Expr, repl func(syntax.Expr) syntax.Expr) {
+	if *slot != nil {
+		*slot = repl(*slot)
 	}
-	v = v.Elem()
-	if v.Kind() != reflect.Struct {
-		return
-	}
-	typ := v.Type()
-	for i := range v.NumField() {
-		if typ.Field(i).IsExported() {
-			replaceFieldExpr(v.Field(i), interfaceField, repl)
+}
+
+func replaceExprSlice(list []syntax.Expr, repl func(syntax.Expr) syntax.Expr) {
+	for i, e := range list {
+		if e != nil {
+			list[i] = repl(e)
 		}
 	}
 }
 
-func replaceFieldExpr(f reflect.Value, interfaceField func(reflect.Type) bool, repl func(syntax.Expr) syntax.Expr) {
-	switch f.Kind() {
-	case reflect.Interface:
-		if f.IsNil() || !f.CanSet() || !interfaceField(f.Type()) {
-			return
+func replaceFieldExprs(n syntax.Node, repl func(syntax.Expr) syntax.Expr) {
+	switch n := n.(type) {
+	case *syntax.ConstDecl:
+		replaceExprField(&n.Type, repl)
+		replaceExprField(&n.Values, repl)
+	case *syntax.VarDecl:
+		replaceExprField(&n.Type, repl)
+		replaceExprField(&n.Values, repl)
+	case *syntax.TypeDecl:
+		replaceExprField(&n.Type, repl)
+	case *syntax.CompositeLit:
+		replaceExprField(&n.Type, repl)
+		replaceExprSlice(n.ElemList, repl)
+	case *syntax.KeyValueExpr:
+		replaceExprField(&n.Key, repl)
+		replaceExprField(&n.Value, repl)
+	case *syntax.ParenExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.SelectorExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.IndexExpr:
+		replaceExprField(&n.X, repl)
+		replaceExprField(&n.Index, repl)
+	case *syntax.SliceExpr:
+		replaceExprField(&n.X, repl)
+		replaceExprSlice(n.Index[:], repl)
+	case *syntax.AssertExpr:
+		replaceExprField(&n.X, repl)
+		replaceExprField(&n.Type, repl)
+	case *syntax.TypeSwitchGuard:
+		replaceExprField(&n.X, repl)
+	case *syntax.Operation:
+		replaceExprField(&n.X, repl)
+		replaceExprField(&n.Y, repl)
+	case *syntax.CallExpr:
+		replaceExprField(&n.Fun, repl)
+		replaceExprSlice(n.ArgList, repl)
+	case *syntax.ListExpr:
+		replaceExprSlice(n.ElemList, repl)
+	case *syntax.ArrayType:
+		replaceExprField(&n.Len, repl)
+		replaceExprField(&n.Elem, repl)
+	case *syntax.SliceType:
+		replaceExprField(&n.Elem, repl)
+	case *syntax.DotsType:
+		replaceExprField(&n.Elem, repl)
+	case *syntax.Field:
+		replaceExprField(&n.Type, repl)
+	case *syntax.MapType:
+		replaceExprField(&n.Key, repl)
+		replaceExprField(&n.Value, repl)
+	case *syntax.ChanType:
+		replaceExprField(&n.Elem, repl)
+	case *syntax.ExprStmt:
+		replaceExprField(&n.X, repl)
+	case *syntax.SendStmt:
+		replaceExprField(&n.Chan, repl)
+		replaceExprField(&n.Value, repl)
+	case *syntax.AssignStmt:
+		replaceExprField(&n.Lhs, repl)
+		replaceExprField(&n.Rhs, repl)
+	case *syntax.ReturnStmt:
+		replaceExprField(&n.Results, repl)
+	case *syntax.IfStmt:
+		replaceExprField(&n.Cond, repl)
+	case *syntax.ForStmt:
+		replaceExprField(&n.Cond, repl)
+	case *syntax.SwitchStmt:
+		replaceExprField(&n.Tag, repl)
+	case *syntax.RangeClause:
+		replaceExprField(&n.Lhs, repl)
+		replaceExprField(&n.X, repl)
+	case *syntax.CaseClause:
+		replaceExprField(&n.Cases, repl)
+	// LoGOs-specific syntax nodes.
+	case *syntax.TryExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.SpreadExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.InterpExpr:
+		replaceExprSlice(n.Exprs, repl)
+	case *syntax.OptionType:
+		replaceExprField(&n.Elem, repl)
+	case *syntax.CoalesceExpr:
+		replaceExprField(&n.X, repl)
+		replaceExprField(&n.Y, repl)
+	case *syntax.OptSelectExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.ConstType:
+		replaceExprField(&n.Elem, repl)
+	case *syntax.ErrdeferStmt:
+		replaceExprField(&n.Call, repl)
+	case *syntax.YieldStmt:
+		replaceExprField(&n.Value, repl)
+	case *syntax.ScopeDeferStmt:
+		replaceExprField(&n.Call, repl)
+	case *syntax.GroupStmt:
+		replaceExprField(&n.Ctx, repl)
+		replaceExprField(&n.Limit, repl)
+	case *syntax.SwitchExpr:
+		replaceExprField(&n.Tag, repl)
+	case *syntax.ArmClause:
+		replaceExprField(&n.Cases, repl)
+		replaceExprField(&n.Body, repl)
+	case *syntax.AssertedStruct:
+		replaceExprSlice(n.Asserts, repl)
+	case *syntax.PropertyType:
+		replaceExprField(&n.Type, repl)
+	case *syntax.FieldDefault:
+		replaceExprField(&n.Type, repl)
+		replaceExprField(&n.Default, repl)
+	case *syntax.ConstForStmt:
+		replaceExprField(&n.Range, repl)
+	case *syntax.FieldProjExpr:
+		replaceExprField(&n.X, repl)
+	case *syntax.TupleLit:
+		replaceExprSlice(n.Elems, repl)
+	case *syntax.LambdaExpr:
+		if e, ok := n.Body.(syntax.Expr); ok {
+			n.Body = repl(e)
 		}
-		e, ok := f.Elem().Interface().(syntax.Expr)
-		if !ok {
-			return
-		}
-		f.Set(reflect.ValueOf(repl(e)))
-	case reflect.Slice, reflect.Array:
-		for i := range f.Len() {
-			replaceFieldExpr(f.Index(i), interfaceField, repl)
+	case *syntax.ConstIfStmt:
+		replaceExprField(&n.Cond, repl)
+	case *syntax.ConstSwitchStmt:
+		replaceExprField(&n.Targ, repl)
+		for _, c := range n.Cases {
+			for i := range c.Elems {
+				replaceExprField(&c.Elems[i].Type, repl)
+			}
 		}
 	}
-}
-
-func anyInterfaceFields(t reflect.Type) bool {
-	return true
 }
 
 type interpOperand struct {
@@ -384,22 +491,33 @@ func interpBody(e *syntax.InterpExpr, exprs []syntax.Expr, operands []interpOper
 
 func interpBound(e *syntax.InterpExpr, operands []interpOperand, names interpNames) syntax.Expr {
 	pos := e.Pos()
-	static := 0
+	fixed := 0
 	for _, part := range e.Parts {
-		static += len(part)
+		fixed += len(part)
 	}
-	var bound syntax.Expr = litOf(pos, strconv.Itoa(static), syntax.IntLit)
+	var dynamics []syntax.Expr
 	for i, operand := range operands {
-		width := interpFixedWidth(operand.kind)
-		var term syntax.Expr
-		if width != 0 {
-			term = litOf(pos, strconv.Itoa(width), syntax.IntLit)
-		} else {
-			ref := interpValueName(i)
-			if operand.helper != "" {
-				ref = interpStringName(i)
-			}
-			term = callOf(pos, names.builtin(pos, "len"), []syntax.Expr{nameOf(pos, ref)})
+		if width := interpFixedWidth(operand.kind); width != 0 {
+			fixed += width
+			continue
+		}
+		ref := interpValueName(i)
+		if operand.helper != "" {
+			ref = interpStringName(i)
+		}
+		dynamics = append(dynamics, callOf(pos, names.builtin(pos, "len"), []syntax.Expr{nameOf(pos, ref)}))
+	}
+	if len(dynamics) == 0 {
+		return litOf(pos, strconv.Itoa(fixed), syntax.IntLit)
+	}
+	var bound syntax.Expr
+	if fixed != 0 {
+		bound = litOf(pos, strconv.Itoa(fixed), syntax.IntLit)
+	}
+	for _, term := range dynamics {
+		if bound == nil {
+			bound = term
+			continue
 		}
 		bound = at(&syntax.Operation{Op: syntax.Add, X: bound, Y: term}, pos)
 	}

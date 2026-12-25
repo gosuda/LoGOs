@@ -144,7 +144,7 @@ func (fl *fileLower) eraseConstViews() {
 	recorded := fl.pkg.info.LogosConstSlices
 	var meta map[*syntax.SliceExpr]constSliceMeta
 	syntax.Inspect(fl.file, func(n syntax.Node) bool {
-		replaceFieldExprs(n, anyInterfaceFields, func(e syntax.Expr) syntax.Expr {
+		replaceFieldExprs(n, func(e syntax.Expr) syntax.Expr {
 			fl.eraseConstIn(&e)
 			return e
 		})
