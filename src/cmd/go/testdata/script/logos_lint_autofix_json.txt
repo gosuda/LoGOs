@@ -40,6 +40,22 @@ cd ..
 [cgo] ! stderr '"file":"[^"]*cgoover-back'
 [cgo] cd ..
 
+# A self-contained unexported plain int64 used with sync/atomic emits primary
+# declaration replacement plus companion call-site edits; applying all spans
+# compiles cleanly with zero remaining diagnostics.
+cd atomicfix
+logos lint --json-diagnostics .
+stderr '"rule_id":"portability::atomic_plain_int64".*"replacement":"atomic\.Int64","edits":\[\{"span":'
+cp stderr $WORK/atomic-diag.json
+go run ../applyfix.go $WORK/atomic-diag.json main.lgo
+grep 'var counter atomic\.Int64' main.lgo
+grep 'counter\.Store\(1\)' main.lgo
+grep 'return counter\.Load\(\)' main.lgo
+logos lint --json-diagnostics .
+! stderr 'atomic_plain_int64'
+logos build -o $WORK/atomicfix-bin$GOEXE .
+cd ..
+
 # A call inside an interpolation hole: the span covers the closing paren, so
 # replacing the span keeps the hole intact and the result still builds.
 cd interpfix
@@ -236,16 +252,24 @@ import (
 	"os"
 )
 
-type fix struct {
-	Description string `json:"description"`
+type span struct {
+	ByteOffset int `json:"byte_offset"`
+	ByteLen    int `json:"byte_len"`
+}
+
+type spanEdit struct {
+	Span        span   `json:"span"`
 	Replacement string `json:"replacement"`
 }
 
+type fix struct {
+	Description string     `json:"description"`
+	Replacement string     `json:"replacement"`
+	Edits       []spanEdit `json:"edits"`
+}
+
 type record struct {
-	Span struct {
-		ByteOffset int `json:"byte_offset"`
-		ByteLen    int `json:"byte_len"`
-	} `json:"span"`
+	Span  span  `json:"span"`
 	Fixes []fix `json:"autofix_candidates"`
 }
 
@@ -274,19 +298,54 @@ func main() {
 		if json.Unmarshal(scan.Bytes(), &rec) != nil || len(rec.Fixes) == 0 {
 			continue
 		}
-		start := rec.Span.ByteOffset
-		end := start + rec.Span.ByteLen
-		if start < 0 || end > len(src) || end <= start {
-			fail("span %d+%d outside %s", start, rec.Span.ByteLen, os.Args[2])
+		all := []spanEdit{{Span: rec.Span, Replacement: rec.Fixes[0].Replacement}}
+		all = append(all, rec.Fixes[0].Edits...)
+		// Sort descending by ByteOffset so earlier offsets stay valid.
+		for i := 0; i < len(all); i++ {
+			for j := i + 1; j < len(all); j++ {
+				if all[j].Span.ByteOffset > all[i].Span.ByteOffset {
+					all[i], all[j] = all[j], all[i]
+				}
+			}
 		}
-		out := make([]byte, 0, len(src)+len(rec.Fixes[0].Replacement))
-		out = append(out, src[:start]...)
-		out = append(out, rec.Fixes[0].Replacement...)
-		out = append(out, src[end:]...)
+		out := append([]byte(nil), src...)
+		for _, e := range all {
+			start := e.Span.ByteOffset
+			end := start + e.Span.ByteLen
+			if start < 0 || end > len(out) || end <= start {
+				fail("span %d+%d outside %s", start, e.Span.ByteLen, os.Args[2])
+			}
+			next := make([]byte, 0, len(out)-e.Span.ByteLen+len(e.Replacement))
+			next = append(next, out[:start]...)
+			next = append(next, e.Replacement...)
+			next = append(next, out[end:]...)
+			out = next
+		}
 		if err := os.WriteFile(os.Args[2], out, 0644); err != nil {
 			fail("%v", err)
 		}
 		return
 	}
 	fail("no diagnostic with a fix in %s", os.Args[1])
+}
+
+-- atomicfix/go.mod --
+module example.com/atomicfix
+
+go 1.27
+
+-- atomicfix/main.lgo --
+package main
+
+import "sync/atomic"
+
+var counter int64
+
+func step() int64 {
+	atomic.StoreInt64(&counter, 1)
+	return atomic.LoadInt64(&counter)
+}
+
+func main() {
+	println(step())
 }
