@@ -595,6 +595,16 @@ func (p *Proxy) didClose(ctx context.Context, m *message) {
 	goKey, _ := p.untrackedDocument(params.TextDocument.URI)
 	goReserved := p.hasUntrackedGo(goKey)
 	refresh := p.st.forget(path)
+	if path != "" {
+		p.st.mu.Lock()
+		retired := p.st.unitFor(path) == nil
+		p.st.mu.Unlock()
+		if retired {
+			if tc, ok := p.opts.Compiler.(*toolchain); ok {
+				tc.retireDir(filepath.Dir(path))
+			}
+		}
+	}
 	p.mu.Lock()
 	delete(p.srvDiags, params.TextDocument.URI)
 	p.mu.Unlock()

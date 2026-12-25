@@ -19,7 +19,7 @@ import (
 )
 
 var CmdLSP = &base.Command{
-	UsageLine: "logos lsp",
+	UsageLine: "logos lsp [--pedantic]",
 	Short:     "serve the language server protocol over stdio",
 	Long: `
 Lsp runs a Language Server Protocol server on standard input and output
