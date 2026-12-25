@@ -50,10 +50,33 @@ func (c *hintCollector) visit(n syntax.Node) bool {
 		c.unionSwitch(n.Tag)
 	case *syntax.SwitchExpr:
 		c.unionSwitch(n.Tag)
+		c.spanSite(n.Pos(), len("switch"), SiteSwitchExpr)
 	case *syntax.InterpExpr:
 		c.interp(n)
 	case *syntax.TryExpr:
 		c.try(n)
+	case *syntax.ErrdeferStmt:
+		c.spanSite(n.Pos(), len("errdefer"), SiteErrdefer)
+	case *syntax.ScopeDeferStmt:
+		c.twoWordsSite(n.Pos(), "scope", "defer", SiteScopeDefer)
+	case *syntax.CallStmt:
+		if n.Tok.String() == "defer" {
+			if _, ok := syntax.Unparen(n.Call).(*syntax.TryExpr); ok {
+				c.spanSite(n.Pos(), len("defer"), SiteCheckedDefer)
+			}
+		}
+	case *syntax.GroupStmt:
+		c.twoWordsSite(n.Pos(), "go", "group", SiteGoGroup)
+	case *syntax.CoalesceExpr:
+		c.spanSite(n.Pos(), 2, SiteCoalesce)
+	case *syntax.OptSelectExpr:
+		c.spanSite(n.Pos(), 2, SiteOptSelect)
+	case *syntax.LambdaExpr:
+		c.spanSite(n.Arrow, 2, SiteLambda)
+	case *syntax.SpreadExpr:
+		c.spanSite(n.Pos(), 2, SiteSpread)
+	case *syntax.YieldStmt:
+		c.spanSite(n.Pos(), len("yield"), SiteYield)
 	}
 	return true
 }
@@ -144,11 +167,34 @@ func (c *hintCollector) interp(e *syntax.InterpExpr) {
 }
 
 func (c *hintCollector) try(t *syntax.TryExpr) {
-	start, ok := c.file.offset(t.Pos())
+	c.spanSite(t.Pos(), 1, SiteTry)
+}
+
+func (c *hintCollector) spanSite(pos syntax.Pos, length int, kind string) {
+	start, ok := c.file.offset(pos)
+	if !ok || start+length > len(c.file.index.src) {
+		return
+	}
+	c.file.pending = append(c.file.pending, pendingSite{kind: kind, start: start, end: start + length})
+}
+
+func (c *hintCollector) twoWordsSite(pos syntax.Pos, first, second, kind string) {
+	start, ok := c.file.offset(pos)
 	if !ok {
 		return
 	}
-	c.file.pending = append(c.file.pending, pendingSite{kind: SiteTry, start: start, end: start + 1})
+	rest := c.file.index.src[start:]
+	if !bytes.HasPrefix(rest, []byte(first)) {
+		return
+	}
+	i := len(first)
+	for i < len(rest) && isSpace(rest[i]) {
+		i++
+	}
+	if i == len(first) || !bytes.HasPrefix(rest[i:], []byte(second)) {
+		return
+	}
+	c.file.pending = append(c.file.pending, pendingSite{kind: kind, start: start, end: start + i + len(second)})
 }
 
 type editSpan struct {
@@ -170,12 +216,17 @@ func (f *hintFile) editSpans(edits []Edit) []editSpan {
 }
 
 func coveringEdit(spans []editSpan, off int) (editSpan, bool) {
+	var best editSpan
+	found := false
 	for _, s := range spans {
 		if s.start <= off && off < s.end {
-			return s, true
+			if !found || (s.end-s.start) < (best.end-best.start) {
+				best = s
+				found = true
+			}
 		}
 	}
-	return editSpan{}, false
+	return best, found
 }
 
 func (h *Hints) Lowered(file *syntax.File, edits []Edit) {
