@@ -42,6 +42,8 @@ func ConfigureCommand(cmd *base.Command) {
 	cmd.Commands = append(cmd.Commands, work.CmdExplainCache)
 	addPedanticFlag(cmd.Lookup("build"))
 	addPedanticFlag(cmd.Lookup("lint"))
+	addPedanticFlag(cmd.Lookup("list"))
+	addPedanticFlag(cmd.Lookup("lsp"))
 	addJSONDiagnosticsFlag(cmd.Lookup("build"))
 	addJSONDiagnosticsFlag(cmd.Lookup("lint"))
 	addJSONDiagnosticsFlag(cmd.Lookup("test"))
