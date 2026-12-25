@@ -144,10 +144,10 @@ func (c *discardCheck) dropCall(e syntax.Expr) {
 }
 
 func (c *discardCheck) dropsError(call *syntax.CallExpr) bool {
-	if c.benignCall(call) {
+	if !slices.ContainsFunc(elemTypes(TypeOf(call)), isErrorType) {
 		return false
 	}
-	return slices.ContainsFunc(elemTypes(TypeOf(call)), isErrorType)
+	return !c.benignCall(call)
 }
 
 // assignStmt reports a blank identifier that receives an error result.
@@ -182,11 +182,14 @@ func (c *discardCheck) blankReceive(lhs, rhs []syntax.Expr) {
 // identifier receives in a one-to-one assignment.
 func (c *discardCheck) pairedBlankCall(lhs, rhs []syntax.Expr) *syntax.CallExpr {
 	for i := range lhs {
-		call := callOf(rhs[i])
-		if call == nil || !isBlank(lhs[i]) || c.benignCall(call) {
+		if !isBlank(lhs[i]) {
 			continue
 		}
-		if res := elemTypes(TypeOf(call)); len(res) == 1 && isErrorType(res[0]) {
+		call := callOf(rhs[i])
+		if call == nil {
+			continue
+		}
+		if res := elemTypes(TypeOf(call)); len(res) == 1 && isErrorType(res[0]) && !c.benignCall(call) {
 			return call
 		}
 	}
@@ -197,7 +200,7 @@ func (c *discardCheck) pairedBlankCall(lhs, rhs []syntax.Expr) *syntax.CallExpr 
 // at the position of a blank identifier.
 func (c *discardCheck) tupleBlankCall(lhs []syntax.Expr, e syntax.Expr) *syntax.CallExpr {
 	call := callOf(e)
-	if call == nil || c.benignCall(call) {
+	if call == nil {
 		return nil
 	}
 	res := elemTypes(TypeOf(call))
@@ -206,6 +209,9 @@ func (c *discardCheck) tupleBlankCall(lhs []syntax.Expr, e syntax.Expr) *syntax.
 	}
 	for i, l := range lhs {
 		if isBlank(l) && isErrorType(res[i]) {
+			if c.benignCall(call) {
+				return nil
+			}
 			return call
 		}
 	}
@@ -241,19 +247,36 @@ func (c *discardCheck) benignCall(call *syntax.CallExpr) bool {
 	if fn == nil {
 		return false
 	}
-	switch name := fn.FullName(); name {
-	case "fmt.Print", "fmt.Printf", "fmt.Println":
-		return true
-	case "fmt.Fprint", "fmt.Fprintf", "fmt.Fprintln":
-		return len(call.ArgList) > 0 && (isStdoutOrStderr(c.pass, call.ArgList[0]) ||
-			isBufferOrBuilder(c.pass, call.ArgList[0]))
-	case "io.WriteString":
-		return len(call.ArgList) > 0 && isBufferOrBuilder(c.pass, call.ArgList[0])
-	default:
-		if strings.HasPrefix(name, "(*bytes.Buffer).Write") ||
-			strings.HasPrefix(name, "(*strings.Builder).Write") || isHashWrite(c.pass, call) {
-			return true
+	if sig, ok := fn.Type().(*types2.Signature); ok && fn.Pkg() != nil {
+		pkgPath := fn.Pkg().Path()
+		fnName := fn.Name()
+		if sig.Recv() == nil {
+			switch pkgPath {
+			case "fmt":
+				switch fnName {
+				case "Print", "Printf", "Println":
+					return true
+				case "Fprint", "Fprintf", "Fprintln":
+					if len(call.ArgList) > 0 && (isStdoutOrStderr(c.pass, call.ArgList[0]) ||
+						isBufferOrBuilder(c.pass, call.ArgList[0])) {
+						return true
+					}
+				}
+			case "io":
+				if fnName == "WriteString" && len(call.ArgList) > 0 && isBufferOrBuilder(c.pass, call.ArgList[0]) {
+					return true
+				}
+			}
+		} else if strings.HasPrefix(fnName, "Write") {
+			if recvObj := namedTypeObject(sig.Recv().Type()); recvObj != nil &&
+				((pkgPath == "bytes" && recvObj.Name() == "Buffer") ||
+					(pkgPath == "strings" && recvObj.Name() == "Builder")) {
+				return true
+			}
 		}
+	}
+	if isHashWrite(c.pass, call) {
+		return true
 	}
 	return c.alwaysNil(fn)
 }
@@ -275,7 +298,7 @@ func isHashWrite(pass *Pass, call *syntax.CallExpr) bool {
 	if !ok || sel.Sel.Value != "Write" {
 		return false
 	}
-	hash := hashInterface(pass.Pkg)
+	hash := hashInterface(pass)
 	if hash == nil {
 		return false
 	}
@@ -292,11 +315,14 @@ func isHashWrite(pass *Pass, call *syntax.CallExpr) bool {
 
 // hashInterface returns the hash.Hash interface visible from pkg over its
 // transitive imports, or nil when no import chain reaches it.
-func hashInterface(pkg *types2.Package) *types2.Interface {
-	if pkg == nil {
+func hashInterface(pass *Pass) *types2.Interface {
+	if pass == nil || pass.Pkg == nil {
 		return nil
 	}
-	hash := findPackage(pkg, "hash")
+	hash := pass.index().packageByPath("hash")
+	if hash == nil {
+		hash = findPackage(pass.Pkg, "hash")
+	}
 	if hash == nil {
 		return nil
 	}

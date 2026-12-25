@@ -106,6 +106,10 @@ type Input struct {
 	// another package's export data exposes just the objects the
 	// intermediate package references.
 	Importer types2.Importer
+
+	locks   *lockAudit
+	pkgDirs *packageDirectives
+	idx     *packageIndex
 }
 
 func (r Rule) active(in *Input) bool {

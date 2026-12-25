@@ -5,6 +5,7 @@
 package lint
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
 	"strings"
@@ -28,12 +29,13 @@ var linknameMismatch = Rule{
 }
 
 func checkLinknameMismatch(pass *Pass) {
+	files := pass.index().filesWithLinkname
+	if len(files) == 0 {
+		return
+	}
 	locals := packageObjects(pass)
-	for _, f := range pass.Files {
-		src, ok := pass.in.Sources[f]
-		if !ok || !strings.Contains(string(src), "go:linkname ") {
-			continue
-		}
+	for _, f := range files {
+		src := pass.in.Sources[f]
 		for _, ln := range linknameComments(f, src) {
 			reportLinknameMismatch(pass, locals, ln)
 		}
@@ -52,7 +54,7 @@ func linknameComments(f *syntax.File, src []byte) []linknameComment {
 	lines := strings.Split(string(src), "\n")
 	base := f.Pos().FileBase()
 	mode := syntax.Mode(0)
-	syntax.CommentsDoMode(strings.NewReader(string(src)), mode, func(line, col uint, text string) {
+	syntax.CommentsDoMode(bytes.NewReader(src), mode, func(line, col uint, text string) {
 		text = strings.TrimRight(text, " \t\r")
 		if !strings.HasPrefix(text, "//go:linkname ") {
 			return
