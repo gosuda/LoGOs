@@ -20,9 +20,9 @@ mode=${1:-}
 out=${2:-}
 revision=${3:-HEAD}
 if [[ $mode != verify && $mode != measure ]] || [[ -z $out ]]; then
-  die "usage: GOROOT_BOOTSTRAP=<go1.24.6> bootstrap-priming.sh verify|measure <new-output-dir> [revision]"
+  die "usage: GOROOT_BOOTSTRAP=<go1.24.6|go1.27+> bootstrap-priming.sh verify|measure <new-output-dir> [revision]"
 fi
-boot=${GOROOT_BOOTSTRAP:?set GOROOT_BOOTSTRAP to a go1.24.6 toolchain}
+boot=${GOROOT_BOOTSTRAP:?set GOROOT_BOOTSTRAP to a go1.24.6 or go1.27+ toolchain}
 boot=$(cd -- "$boot" && pwd -P) || die "cannot resolve GOROOT_BOOTSTRAP"
 export GOROOT_BOOTSTRAP="$boot"
 repo=$(git -C "$(dirname -- "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)
@@ -30,7 +30,7 @@ commit=$(git -C "$repo" rev-parse --verify "$revision^{commit}")
 
 unset GOROOT GOBIN GOOS GOARCH GOEXPERIMENT GOFLAGS GODEBUG GO_BUILDER_NAME GO_GCFLAGS GO_LDFLAGS CGO_ENABLED GOCACHEPROG
 export GOTOOLCHAIN=local GOENV=off GOWORK=off
-[[ $("$boot/bin/go" env GOVERSION) =~ ^go1\.(24\.6|2[7-9](\.[0-9]+|$)|[3-9][0-9](\.[0-9]+|$)) ]] || die "GOROOT_BOOTSTRAP must be go1.24.6"
+[[ $("$boot/bin/go" env GOVERSION) =~ ^go1\.(24\.6|2[7-9](\.[0-9]+|$)|[3-9][0-9](\.[0-9]+|$)) ]] || die "GOROOT_BOOTSTRAP must be go1.24.6 or go1.27+"
 hostos=$("$boot/bin/go" env GOHOSTOS)
 hostarch=$("$boot/bin/go" env GOHOSTARCH)
 
