@@ -173,6 +173,10 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 			dec = fmt.Sprintf("return %s(r.take(r.count()))", goType)
 		}
 	case KindSlice:
+		if elemSize, ok := goFixedSliceWidth(tr.Elem.Kind); ok {
+			enc, dec = e.emitFixedSliceCodec(tr, goType, elemSize)
+			break
+		}
 		enc = fmt.Sprintf("w.count(len(v))\nfor _, x := range v {\n\t_logosEnc%d(w, x)\n}", tr.Elem.ID)
 		if tr.Elem.minWireSize() == 0 {
 			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-element slice count exceeds limit\")\n}\nv := make(%s, 0, min(n, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
@@ -232,6 +236,46 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 
 	fmt.Fprintf(&e.codecs, "\nfunc _logosEnc%d(w *_logosWriter, v %s) {\n\t%s\n}\n\nfunc _logosDec%d(r *_logosReader) %s {\n\t%s\n}\n",
 		tr.ID, goType, enc, tr.ID, goType, dec)
+}
+
+func goFixedSliceWidth(k TypeKind) (int, bool) {
+	switch k {
+	case KindInt16, KindUint16:
+		return 2, true
+	case KindInt32, KindUint32, KindFloat32:
+		return 4, true
+	case KindInt64, KindUint64, KindFloat64:
+		return 8, true
+	default:
+		return 0, false
+	}
+}
+
+func (e *goEmitter) emitFixedSliceCodec(tr *TypeRef, goType string, elemSize int) (enc, dec string) {
+	elemGo := e.goType(tr.Elem.GoType)
+	var encItem, decItem string
+	switch tr.Elem.Kind {
+	case KindInt16, KindUint16:
+		encItem = "w.b = binary.BigEndian.AppendUint16(w.b, uint16(x))"
+		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
+	case KindInt32, KindUint32:
+		encItem = "w.b = binary.BigEndian.AppendUint32(w.b, uint32(x))"
+		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
+	case KindFloat32:
+		e.imports["math"] = "math"
+		encItem = "w.b = binary.BigEndian.AppendUint32(w.b, math.Float32bits(float32(x)))"
+		decItem = fmt.Sprintf("v[i] = %s(math.Float32frombits(binary.BigEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
+	case KindInt64, KindUint64:
+		encItem = "w.b = binary.BigEndian.AppendUint64(w.b, uint64(x))"
+		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
+	case KindFloat64:
+		e.imports["math"] = "math"
+		encItem = "w.b = binary.BigEndian.AppendUint64(w.b, math.Float64bits(float64(x)))"
+		decItem = fmt.Sprintf("v[i] = %s(math.Float64frombits(binary.BigEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
+	}
+	enc = fmt.Sprintf("w.count(len(v))\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tif cap(w.b)-len(w.b) < need {\n\t\tnb := make([]byte, len(w.b), len(w.b)+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t}\n\tfor _, x := range v {\n\t\t%s\n\t}\n}", elemSize, encItem)
+	dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n * %d)\nv := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn v", elemSize, elemSize, goType, decItem)
+	return enc, dec
 }
 
 func (e *goEmitter) emitOpCase(op *Op) {
@@ -336,9 +380,20 @@ func (w *_logosWriter) enter() func() {
 }
 
 func (w *_logosWriter) put(v uint64, size int) {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], v)
-	w.b = append(w.b, buf[8-size:]...)
+	switch size {
+	case 1:
+		w.b = append(w.b, byte(v))
+	case 2:
+		w.b = binary.BigEndian.AppendUint16(w.b, uint16(v))
+	case 4:
+		w.b = binary.BigEndian.AppendUint32(w.b, uint32(v))
+	case 8:
+		w.b = binary.BigEndian.AppendUint64(w.b, v)
+	default:
+		var buf [8]byte
+		binary.BigEndian.PutUint64(buf[:], v)
+		w.b = append(w.b, buf[8-size:]...)
+	}
 }
 
 func (w *_logosWriter) count(n int) {
@@ -371,11 +426,23 @@ func (r *_logosReader) take(n int) []byte {
 }
 
 func (r *_logosReader) get(size int) uint64 {
-	var v uint64
-	for _, c := range r.take(size) {
-		v = v<<8 | uint64(c)
+	raw := r.take(size)
+	switch size {
+	case 1:
+		return uint64(raw[0])
+	case 2:
+		return uint64(binary.BigEndian.Uint16(raw))
+	case 4:
+		return uint64(binary.BigEndian.Uint32(raw))
+	case 8:
+		return binary.BigEndian.Uint64(raw)
+	default:
+		var v uint64
+		for _, c := range raw {
+			v = v<<8 | uint64(c)
+		}
+		return v
 	}
-	return v
 }
 
 func (r *_logosReader) count() int {

@@ -255,11 +255,11 @@ func (e *swiftEmitter) emitSensitiveOp(out *strings.Builder, op *Op, indent, sta
 		elemSw := e.typeName(op.Stream.Elem)
 		if op.Stream.Fallible {
 			e.hasFallibleSeq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(Array(_tmp.dropFirst())); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		} else {
 			e.hasInfallibleSq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(Array(_tmp.dropFirst())); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		}
 		return
@@ -1441,7 +1441,13 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
             }
             if Task.isCancelled {
                 if raw.first == 0 {
-                    _ = try? _decode(Array(raw.dropFirst()))
+                    var _payload = Array(raw.dropFirst())
+                    defer {
+                        if sens {
+                            for i in _payload.indices { _payload[i] = 0 }
+                        }
+                    }
+                    _ = try? _decode(_payload)
                 }
                 _stop()
                 return nil
@@ -1461,7 +1467,13 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 guard _tag == 0 else {
                     throw LogosGoError("invalid stream tag")
                 }
-                let _item = try _decode(Array(raw.dropFirst()))
+                var _payload = Array(raw.dropFirst())
+                defer {
+                    if sens {
+                        for i in _payload.indices { _payload[i] = 0 }
+                    }
+                }
+                let _item = try _decode(_payload)
                 return _item
             } catch {
                 _stop()
@@ -1584,7 +1596,13 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
             }
             if Task.isCancelled {
                 if raw.first == 0 {
-                    _ = try? _decode(Array(raw.dropFirst()))
+                    var _payload = Array(raw.dropFirst())
+                    defer {
+                        if sens {
+                            for i in _payload.indices { _payload[i] = 0 }
+                        }
+                    }
+                    _ = try? _decode(_payload)
                 }
                 _stop()
                 return nil
@@ -1606,7 +1624,13 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                     _stop()
                     return nil
                 }
-                let _item = try _decode(Array(raw.dropFirst()))
+                var _payload = Array(raw.dropFirst())
+                defer {
+                    if sens {
+                        for i in _payload.indices { _payload[i] = 0 }
+                    }
+                }
+                let _item = try _decode(_payload)
                 return _item
             } catch {
                 _stop()

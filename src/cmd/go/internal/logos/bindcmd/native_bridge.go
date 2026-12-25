@@ -132,6 +132,9 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 			fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated byte slice length\"\n}\nraw, ok := r.take(n)\nif !ok {\n\treturn z, logosStatusWire, \"truncated byte slice\"\n}\nif len(raw) == 0 {\n\treturn %s([]byte{}), 0, \"\"\n}\nreturn %s(bytes.Clone(raw)), 0, \"\"", goType, goType, goType)
 
 	case kindSlice:
+		if elemSize, ok := nativeFixedSliceWidth(t.Elem.Kind); ok {
+			return bg.emitNativeFixedSliceCodec(t, goType, elemSize)
+		}
 		eid := bg.ensureCodec(t.Elem)
 		enc := fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nfor i := range len(v) {\n\tif st, msg := logosEnc%d(w, v[i]); st != 0 {\n\t\treturn st, msg\n\t}\n}\nreturn 0, \"\"", eid)
 		countGuard := "if n > 1048576 {\n\treturn z, logosStatusWire, \"empty-element slice count exceeds limit\"\n}"
@@ -215,6 +218,44 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 		return enc.String(), dec.String()
 	}
 	return "return logosStatusWire, \"unsupported type\"", fmt.Sprintf("var z %s\nreturn z, logosStatusWire, \"unsupported type\"", goType)
+}
+
+func nativeFixedSliceWidth(k typeKind) (int, bool) {
+	switch k {
+	case kindInt16, kindUint16:
+		return 2, true
+	case kindInt32, kindUint32, kindFloat32:
+		return 4, true
+	case kindInt64, kindUint64, kindFloat64:
+		return 8, true
+	default:
+		return 0, false
+	}
+}
+
+func (bg *bridgeGen) emitNativeFixedSliceCodec(t *bindType, goType string, elemSize int) (enc, dec string) {
+	elemGo := bg.schema.goTypeString(t.Elem)
+	var encItem, decItem string
+	switch t.Elem.Kind {
+	case kindInt16, kindUint16:
+		encItem = "w.b = binary.LittleEndian.AppendUint16(w.b, uint16(x))"
+		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
+	case kindInt32, kindUint32:
+		encItem = "w.b = binary.LittleEndian.AppendUint32(w.b, uint32(x))"
+		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
+	case kindFloat32:
+		encItem = "w.b = binary.LittleEndian.AppendUint32(w.b, math.Float32bits(float32(x)))"
+		decItem = fmt.Sprintf("out[i] = %s(math.Float32frombits(binary.LittleEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
+	case kindInt64, kindUint64:
+		encItem = "w.b = binary.LittleEndian.AppendUint64(w.b, uint64(x))"
+		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
+	case kindFloat64:
+		encItem = "w.b = binary.LittleEndian.AppendUint64(w.b, math.Float64bits(float64(x)))"
+		decItem = fmt.Sprintf("out[i] = %s(math.Float64frombits(binary.LittleEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
+	}
+	enc = fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tif cap(w.b)-len(w.b) < need {\n\t\tnb := make([]byte, len(w.b), len(w.b)+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t}\n\tfor _, x := range v {\n\t\t%s\n\t}\n}\nreturn 0, \"\"", elemSize, encItem)
+	dec = fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n * %d)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn out, 0, \"\"", goType, elemSize, elemSize, goType, decItem)
+	return enc, dec
 }
 
 func minWireSize(t *bindType) int {
