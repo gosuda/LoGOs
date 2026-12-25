@@ -46,7 +46,37 @@ type Provenance struct {
 	InferredType string
 }
 
+// SpanEdit is a companion same-file replacement edit attached to a Fix.
+type SpanEdit struct {
+	Pos         syntax.Pos
+	End         syntax.Pos
+	Replacement string
+}
+
+type spanEdits struct {
+	items []SpanEdit
+}
+
+// WithEdits returns a copy of f carrying companion same-file edits.
+func (f Fix) WithEdits(edits []SpanEdit) Fix {
+	if len(edits) == 0 {
+		f.edits = nil
+		return f
+	}
+	f.edits = &spanEdits{items: edits}
+	return f
+}
+
+// CompanionEdits returns the companion same-file replacement edits of f.
+func (f Fix) CompanionEdits() []SpanEdit {
+	if f.edits == nil {
+		return nil
+	}
+	return f.edits.items
+}
+
 // Fix is one autofix candidate offered in the JSON output.
+// Fix stays comparable so single-span rule tests can compare Fix values with ==.
 type Fix struct {
 	Description string
 	Replacement string
@@ -56,6 +86,7 @@ type Fix struct {
 	// Note states the behavior rule the candidate applies, or why a
 	// candidate is absent.
 	Note string
+	edits *spanEdits
 }
 
 // Diagnostic is one finding of a rule. Pos and End bound the flagged

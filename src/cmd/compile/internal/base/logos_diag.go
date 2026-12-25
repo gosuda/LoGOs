@@ -17,11 +17,18 @@ import (
 	"cmd/internal/src"
 )
 
+type LogosFixEdit struct {
+	Pos, End    src.XPos
+	Replacement string
+	origin      logosOrigin
+}
+
 type LogosFix struct {
 	Description      string
 	Replacement      string
 	InsertBeforeLine int
 	Note             string
+	Edits            []LogosFixEdit
 }
 
 type LogosDiag struct {
@@ -59,6 +66,9 @@ func LogosReport(d LogosDiag) {
 		d.Fixes = logosKeepLineEdits(d.Fixes)
 		d.origin = logosOrigin{}
 	}
+	if len(d.Fixes) > 0 {
+		d.Fixes = logosVerifyCompanionEdits(d.Pos, d.origin.set, d.Fixes)
+	}
 	text := "[" + d.Rule + "] " + d.Message
 	warn := d.Severity == "warn"
 	if warn {
@@ -85,6 +95,45 @@ func verifiedReplacements(o logosOrigin, fixes []LogosFix) []LogosFix {
 	var kept []LogosFix
 	for _, f := range fixes {
 		if f.InsertBeforeLine == 0 {
+			kept = append(kept, f)
+		}
+	}
+	return kept
+}
+
+func logosVerifyCompanionEdits(primaryPos src.XPos, cgoMapped bool, fixes []LogosFix) []LogosFix {
+	primaryFile := logosFile(primaryPos)
+	var kept []LogosFix
+	for _, f := range fixes {
+		if len(f.Edits) == 0 {
+			kept = append(kept, f)
+			continue
+		}
+		if f.InsertBeforeLine != 0 || primaryFile == "" {
+			continue
+		}
+		edits := make([]LogosFixEdit, 0, len(f.Edits))
+		ok := true
+		for _, e := range f.Edits {
+			if logosFile(e.Pos) != primaryFile || !logosColumnsKnown(e.Pos, e.End) {
+				ok = false
+				break
+			}
+			if cgoMapped {
+				eo := logosCgoOrigin(e.Pos, e.End)
+				if !eo.set {
+					ok = false
+					break
+				}
+				e.origin = eo
+			} else if !logosEditable(e.Pos, e.End) {
+				ok = false
+				break
+			}
+			edits = append(edits, e)
+		}
+		if ok {
+			f.Edits = edits
 			kept = append(kept, f)
 		}
 	}
@@ -139,11 +188,17 @@ type jsonProvenance struct {
 	InferredType string `json:"inferred_type"`
 }
 
+type jsonSpanEdit struct {
+	Span        jsonSpan `json:"span"`
+	Replacement string   `json:"replacement"`
+}
+
 type jsonFix struct {
-	Description      string `json:"description"`
-	Replacement      string `json:"replacement"`
-	InsertBeforeLine int    `json:"insert_before_line,omitzero"`
-	Note             string `json:"note,omitzero"`
+	Description      string         `json:"description"`
+	Replacement      string         `json:"replacement"`
+	InsertBeforeLine int            `json:"insert_before_line,omitzero"`
+	Note             string         `json:"note,omitzero"`
+	Edits            []jsonSpanEdit `json:"edits,omitempty"`
 }
 
 type jsonRecord struct {
@@ -170,7 +225,23 @@ func logosRecord(m errorMsg) string {
 		rec.Note = d.Note
 		rec.Provenance = jsonProvenance{OriginExpr: d.OriginExpr, OriginLine: d.OriginLine, InferredType: d.InferredType}
 		for _, f := range d.Fixes {
-			rec.AutofixCandidates = append(rec.AutofixCandidates, jsonFix(f))
+			jf := jsonFix{
+				Description:      f.Description,
+				Replacement:      f.Replacement,
+				InsertBeforeLine: f.InsertBeforeLine,
+				Note:             f.Note,
+			}
+			for _, e := range f.Edits {
+				es := logosSpan(e.Pos, e.End)
+				if e.origin.set {
+					es.ByteOffset, es.ByteLen = e.origin.offset, e.origin.len
+				}
+				jf.Edits = append(jf.Edits, jsonSpanEdit{
+					Span:        es,
+					Replacement: e.Replacement,
+				})
+			}
+			rec.AutofixCandidates = append(rec.AutofixCandidates, jf)
 		}
 		rec.Span = logosSpan(d.Pos, d.End)
 		if d.origin.set {
@@ -279,7 +350,7 @@ func logosColumnsKnown(pos, end src.XPos) bool {
 func logosKeepLineEdits(fixes []LogosFix) []LogosFix {
 	var kept []LogosFix
 	for _, f := range fixes {
-		if f.InsertBeforeLine != 0 {
+		if f.InsertBeforeLine != 0 && len(f.Edits) == 0 {
 			kept = append(kept, f)
 		}
 	}
