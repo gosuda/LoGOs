@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
@@ -289,12 +288,8 @@ func isControlChildFile(controlDir, name string) bool {
 }
 
 func isPIDTokenFileName(name string) bool {
-	pidStr, rest, ok := strings.Cut(name, ".")
-	if !ok || !isASCIIDigits(pidStr) || pidStr[0] == '0' || rest == "" {
-		return false
-	}
-	pid, err := strconv.Atoi(pidStr)
-	return err == nil && pid > 0
+	_, ok := parsePIDTokenFileName(name)
+	return ok
 }
 
 func isCanonicalOptionalMarkerName(name string) bool {
@@ -352,7 +347,7 @@ func (s *usageScan) visit(dir *os.Root, child scanEntry) error {
 	return nil
 }
 
-func (s *usageScan) isManagedBucket(bucket *UsageCounts) bool {
+func (s *DiskUsageSnapshot) isManagedBucket(bucket *UsageCounts) bool {
 	return bucket == &s.Actions || bucket == &s.Payloads || bucket == &s.Executables
 }
 

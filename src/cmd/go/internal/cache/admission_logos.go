@@ -274,10 +274,21 @@ func (b *optionalBudget) lockOutput(out *OutputID) (func(), error) {
 	return b.outputLocks[optionalOutputStripe(*out)].Lock()
 }
 
-func optionalOwnerGone(token string) bool {
-	owner, _, _ := strings.Cut(token, ".")
-	pid, err := strconv.Atoi(owner)
+func parsePIDTokenFileName(name string) (int, bool) {
+	pidStr, rest, ok := strings.Cut(name, ".")
+	if !ok || !isASCIIDigits(pidStr) || pidStr[0] == '0' || rest == "" {
+		return 0, false
+	}
+	pid, err := strconv.Atoi(pidStr)
 	if err != nil || pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+func optionalOwnerGone(token string) bool {
+	pid, ok := parsePIDTokenFileName(token)
+	if !ok {
 		return true
 	}
 	return optionalProcessGone(pid)

@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -418,10 +420,13 @@ func TestScanDiskCacheMisplacedTypesAndProtectedScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := dummyID(7)
+	wrongActionID := dummyID(6)
 	wrongShard := "00"
-	if fmt.Sprintf("%02x", out[0]) == wrongShard {
-		wrongShard = "01"
+	for i := 0; wrongShard == fmt.Sprintf("%02x", out[0]) || wrongShard == fmt.Sprintf("%02x", wrongActionID[0]) ||
+		wrongShard == fmt.Sprintf("%02x", dummyID(8)[0]) || wrongShard == fmt.Sprintf("%02x", dummyID(9)[0]); i++ {
+		wrongShard = fmt.Sprintf("%02x", i+1)
 	}
+	wrongAction := filepath.Join(dir, wrongShard, fmt.Sprintf("%x-a", wrongActionID))
 	wrongPayload := filepath.Join(dir, wrongShard, fmt.Sprintf("%x-d", out))
 	wrongActionDir := filepath.Join(dir, wrongShard, fmt.Sprintf("%x-a", dummyID(8)))
 	wrongActionDirFile := filepath.Join(wrongActionDir, "nested")
@@ -449,7 +454,7 @@ func TestScanDiskCacheMisplacedTypesAndProtectedScope(t *testing.T) {
 	lease := filepath.Join(dir, sweepActiveDirName, "12345.lease")
 	readme := filepath.Join(dir, "README")
 
-	for _, path := range []string{wrongPayload, wrongActionDirFile, wrongExecFile, seed, trim, lease, readme} {
+	for _, path := range []string{wrongAction, wrongPayload, wrongActionDirFile, wrongExecFile, seed, trim, lease, readme} {
 		if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
 			t.Fatal(err)
 		}
@@ -474,8 +479,8 @@ func TestScanDiskCacheMisplacedTypesAndProtectedScope(t *testing.T) {
 	if err != nil || !s.Complete || len(s.ScanErrors) != 0 {
 		t.Fatalf("ScanDiskCache = %+v, %v; want complete scan", s, err)
 	}
-	if s.MisplacedEntries != 2 {
-		t.Fatalf("MisplacedEntries = %d, want 2 (wrong-shard -d file and -d dir, not -a dir): %+v", s.MisplacedEntries, s)
+	if s.MisplacedEntries != 3 {
+		t.Fatalf("MisplacedEntries = %d, want 3 (wrong-shard -a file, -d file, and -d dir, not -a dir): %+v", s.MisplacedEntries, s)
 	}
 	for _, path := range called {
 		if !managed[path] {
@@ -546,6 +551,7 @@ func TestOptionalMarkerNameStrictValidation(t *testing.T) {
 		fmt.Sprintf("%s-x-512-136-1-04242.tmp", keyHex),
 		fmt.Sprintf("%s-x-512-136-1-0.tmp", keyHex),
 		fmt.Sprintf("%s-x-512-136-1--1.tmp", keyHex),
+		fmt.Sprintf("%s-x-512-136-1-123", keyHex),
 		fmt.Sprintf("%s-x-512-136-1-123.", keyHex),
 		fmt.Sprintf("%s-x-512-136-1-.tmp", keyHex),
 	}
@@ -554,12 +560,16 @@ func TestOptionalMarkerNameStrictValidation(t *testing.T) {
 		"0123.lease",
 		"0.lease",
 		"-1.lease",
+		"123",
 		"123.",
 		".lease",
 	}
 	var unclassified []string
 	pendingDir := filepath.Join(dir, optionalPendingDirName)
 	for _, name := range append(append([]string(nil), badMarkers...), badScanOnly...) {
+		if runtime.GOOS == "windows" && strings.HasSuffix(name, ".") {
+			continue
+		}
 		p := filepath.Join(pendingDir, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0777); err != nil {
 			t.Fatal(err)
@@ -571,6 +581,9 @@ func TestOptionalMarkerNameStrictValidation(t *testing.T) {
 	}
 	activeDir := filepath.Join(dir, sweepActiveDirName)
 	for _, name := range badActive {
+		if runtime.GOOS == "windows" && strings.HasSuffix(name, ".") {
+			continue
+		}
 		p := filepath.Join(activeDir, name)
 		if err := os.MkdirAll(filepath.Dir(p), 0777); err != nil {
 			t.Fatal(err)
@@ -624,5 +637,33 @@ func TestOptionalMarkerNameStrictValidation(t *testing.T) {
 	}
 	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
 		t.Fatalf("stale marker stat err=%v, want not exist", err)
+	}
+	// Non-canonical PID tokens matching the current live PID must still expire as owner-gone.
+	selfPID := strconv.Itoa(os.Getpid())
+	for _, badToken := range []string{"+" + selfPID + ".tmp", "0" + selfPID + ".tmp", selfPID + ".", selfPID} {
+		if !optionalOwnerGone(badToken) {
+			t.Errorf("optionalOwnerGone(%q) = false for non-canonical live-PID token, want true", badToken)
+		}
+	}
+	if optionalOwnerGone(selfPID + ".tmp") {
+		t.Errorf("optionalOwnerGone(%q) = true for canonical current-PID token, want false", selfPID+".tmp")
+	}
+	nonCanonicalLiveName := optionalMarker{key: ActionID{0xab, 0x07}, tag: unknownOutputTag, payload: 31, index: entrySize}.name("0" + selfPID + ".tmp")
+	nonCanonicalLivePath := filepath.Join(staleDir, nonCanonicalLiveName)
+	if err := os.WriteFile(nonCanonicalLivePath, nil, 0666); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(nonCanonicalLivePath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = os.ReadDir(staleDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("ReadDir(%s) = %v, %v", staleDir, entries, err)
+	}
+	if _, live, err := readOptionalMarker(staleDir, entries[0]); err != nil || live {
+		t.Fatalf("readOptionalMarker(%q) = live=%t err=%v; want live=false err=nil", nonCanonicalLiveName, live, err)
+	}
+	if _, err := os.Stat(nonCanonicalLivePath); !os.IsNotExist(err) {
+		t.Fatalf("non-canonical live-PID marker stat err=%v, want not exist", err)
 	}
 }
