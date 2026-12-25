@@ -86,7 +86,7 @@ func (inv *fileInventory) count(s *DiskUsageSnapshot, bucket *UsageCounts, dir *
 }
 
 func (f countedFile) managed(s *DiskUsageSnapshot) bool {
-	return f.bucket == &s.Actions || f.bucket == &s.Payloads || f.bucket == &s.Executables
+	return s.isManagedBucket(f.bucket)
 }
 
 // rank orders top-level accounting groups along Control < Unmanaged < Managed
