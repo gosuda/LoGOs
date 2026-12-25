@@ -36,6 +36,7 @@ type structDefaultState struct {
 	structCount   int
 	localDefaults map[syntax.Node]bool
 	elements      map[types2.Type]defaultElement
+	declElements  map[types2.Type][]defaultElement
 	origins       map[defaultElementKey]*types2.Struct
 }
 
@@ -88,8 +89,8 @@ func (fl *fileLower) lowerStructDefaults() {
 	// field defaults before stripFieldDefaults orphans them, and fill/
 	// factory text then renders the respelled form on its own.
 	fl.lowerTypeParamLits()
-	typeNames := fl.defaultTypeNames(fl.file)
 	fl.defaultDepScan()
+	typeNames := fl.defaultTypeNames(fl.file)
 	// Fill before strip: a composite literal inside a field default gets
 	// its own missing fields here, so the factory body rendered from the
 	// default subtree carries the inner defaults. The fill splice inside
@@ -274,10 +275,11 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 			return
 		}
 		if pkg == pl.tpkg {
-			if owner.TypeArgs().Len() == 0 || len(pl.defaults.origins) == 0 {
+			if owner.TypeArgs().Len() != 0 && len(pl.defaults.origins) != 0 {
+				generic = owner.Origin()
+			} else if len(pl.defaults.declElements) == 0 {
 				return
 			}
-			generic = owner.Origin()
 		} else if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
 			return
 		}
@@ -288,6 +290,19 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 		}
 		key := defaultElementKey{owner, path}
 		elem := defaultElement{defaultElementKey: key, decl: decl}
+		if decl == nil && pkgLocal(owner, pl.tpkg) && generic == nil {
+			var matched bool
+			for _, de := range pl.defaults.declElements[st] {
+				if de.defaultElementKey == key {
+					elem = de
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
 		if generic != nil {
 			// Substitution can rebuild an anonymous struct. Pair the actual
 			// checked element with its declaration by owner and path.
@@ -300,6 +315,16 @@ func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.
 			pl.defaults.elements = make(map[types2.Type]defaultElement)
 		}
 		pl.defaults.elements[st] = elem
+		if decl != nil {
+			if pl.defaults.declElements == nil {
+				pl.defaults.declElements = make(map[types2.Type][]defaultElement)
+			}
+			if !slices.ContainsFunc(pl.defaults.declElements[st], func(e defaultElement) bool {
+				return e.defaultElementKey == key
+			}) {
+				pl.defaults.declElements[st] = append(pl.defaults.declElements[st], elem)
+			}
+		}
 		if decl != nil && owner.TypeParams().Len() != 0 {
 			if pl.defaults.origins == nil {
 				pl.defaults.origins = make(map[defaultElementKey]*types2.Struct)
@@ -367,15 +392,21 @@ func (fl *fileLower) typeQualifier() types2.Qualifier {
 	}
 }
 
+func pkgLocal(owner *types2.Named, tpkg *types2.Package) bool {
+	return owner != nil && owner.Obj().Pkg() == tpkg
+}
+
+type strippedFieldDefault struct {
+	name string
+	fd   *syntax.FieldDefault
+}
+
 func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
 	plan := fl.pkg.defaultFactoryPlan()
 	td := typeNames[st]
-	elem := fl.pkg.defaults.elements[fl.pkg.info.TypeOf(st)]
-	if td == nil {
-		td = elem.decl
-	}
-	var tparams, targs string
-	var private strings.Builder
+	stTyp := fl.pkg.info.TypeOf(st)
+	declElems := fl.pkg.defaults.declElements[stTyp]
+	var fields []strippedFieldDefault
 	for i, f := range st.FieldList {
 		fd, ok := f.Type.(*syntax.FieldDefault)
 		if !ok {
@@ -393,61 +424,81 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 			fl.dropInner(span{typeEnd, end})
 			fl.add(typeEnd, end, "")
 		}
-		if td == nil || td.Name == nil || f.Name == nil || f.Name.Value == "_" {
-			continue
-		}
-		// Grouped fields (A, B int = v) share one FieldDefault: each name
-		// still needs its own factory.
-		fname := plan[td.Name.Value+"."+f.Name.Value]
-		if elem.decl != nil {
-			fname = facts.ElementDefaultName(td.Name.Value, elem.path, f.Name.Value)
-		}
-		if fname == "" {
-			continue
-		}
-		if elem.decl != nil && !token.IsExported(f.Name.Value) {
-			if private.Len() == 0 {
-				targs = declTypeArgs(td)
-			}
-			private.WriteString("\t_logos_value.")
-			private.WriteString(f.Name.Value)
-			private.WriteString(" = ")
-			private.WriteString(fname)
-			private.WriteString(targs)
-			private.WriteString("()\n")
-		}
-		if tparams == "" && len(td.TParamList) != 0 {
-			tparams = declTypeParams(td)
-		}
-		target := fl.pkg.info.TypeOf(fd.Type)
-		result := fl.defaultTypeText(target, syntax.Pos{})
-		value := fl.renderDefault(fd.Default, target, defaultBinding{})
-		body := tparams + "() " + result + " {\n\treturn " + value + "\n}\n"
-		factory := "func " + fname + body
-		if elem.decl != nil {
-			alias := elementResultAlias(td.Name.Value, elem.path, f.Name.Value)
-			params := fl.elementResultParams(fd.Type, tparams)
-			factory = fl.exportElementResult(target, alias, params, result) + factory
-		}
-		fl.addGeneratedDecls(fd.Pos(), factory)
-		if fl.pkg.defaultShadowed(fname) {
-			fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
+		if f.Name != nil && f.Name.Value != "_" {
+			fields = append(fields, strippedFieldDefault{name: f.Name.Value, fd: fd})
 		}
 	}
-	if private.Len() == 0 {
+	if len(fields) == 0 {
 		return
 	}
-	literal := facts.ElementDefaultName(td.Name.Value, elem.path, "")
-	pointer := elementResultAlias(td.Name.Value, elem.path, "")
-	shape := fl.defaultTypeText(fl.pkg.info.TypeOf(st), syntax.Pos{})
-	pointee := shape
-	if tparams == "" {
-		pointee = literal
+	emitFor := func(ownerDecl *syntax.TypeDecl, elem defaultElement) {
+		if ownerDecl == nil || ownerDecl.Name == nil {
+			return
+		}
+		var tparams, targs string
+		var private strings.Builder
+		for _, item := range fields {
+			fd := item.fd
+			// Grouped fields (A, B int = v) share one FieldDefault: each name
+			// still needs its own factory.
+			fname := plan[ownerDecl.Name.Value+"."+item.name]
+			if elem.decl != nil {
+				fname = facts.ElementDefaultName(ownerDecl.Name.Value, elem.path, item.name)
+			}
+			if fname == "" {
+				continue
+			}
+			if elem.decl != nil && !token.IsExported(item.name) {
+				if private.Len() == 0 {
+					targs = declTypeArgs(ownerDecl)
+				}
+				private.WriteString("\t_logos_value.")
+				private.WriteString(item.name)
+				private.WriteString(" = ")
+				private.WriteString(fname)
+				private.WriteString(targs)
+				private.WriteString("()\n")
+			}
+			if tparams == "" && len(ownerDecl.TParamList) != 0 {
+				tparams = declTypeParams(ownerDecl)
+			}
+			target := fl.pkg.info.TypeOf(fd.Type)
+			result := fl.defaultTypeText(target, syntax.Pos{})
+			value := fl.renderDefault(fd.Default, target, defaultBinding{})
+			body := tparams + "() " + result + " {\n\treturn " + value + "\n}\n"
+			factory := "func " + fname + body
+			if elem.decl != nil {
+				alias := elementResultAlias(ownerDecl.Name.Value, elem.path, item.name)
+				params := fl.elementResultParams(fd.Type, tparams)
+				factory = fl.exportElementResult(target, alias, params, result) + factory
+			}
+			fl.addGeneratedDecls(fd.Pos(), factory)
+			if fl.pkg.defaultShadowed(fname) {
+				fl.addGeneratedDecls(fd.Pos(), "func _logos_default_"+fname+body)
+			}
+		}
+		if private.Len() == 0 {
+			return
+		}
+		literal := facts.ElementDefaultName(ownerDecl.Name.Value, elem.path, "")
+		pointer := elementResultAlias(ownerDecl.Name.Value, elem.path, "")
+		shape := fl.defaultTypeText(stTyp, syntax.Pos{})
+		pointee := shape
+		if tparams == "" {
+			pointee = literal
+		}
+		fl.addGeneratedDecls(st.Pos(), elementTypeDecl(literal, tparams, shape)+
+			elementTypeDecl(pointer, tparams, "*"+pointee)+
+			"func "+literal+"_"+tparams+"(_logos_value *"+literal+targs+") "+pointer+targs+" {\n"+
+			private.String()+"\treturn (*"+pointee+")(_logos_value)\n}\n")
 	}
-	fl.addGeneratedDecls(st.Pos(), elementTypeDecl(literal, tparams, shape)+
-		elementTypeDecl(pointer, tparams, "*"+pointee)+
-		"func "+literal+"_"+tparams+"(_logos_value *"+literal+targs+") "+pointer+targs+" {\n"+
-		private.String()+"\treturn (*"+pointee+")(_logos_value)\n}\n")
+	if td != nil {
+		emitFor(td, defaultElement{})
+		return
+	}
+	for _, elem := range declElems {
+		emitFor(elem.decl, elem)
+	}
 }
 
 func (fl *fileLower) fieldDefaultEnd(st *syntax.StructType, i int, fd *syntax.FieldDefault, from int) int {
@@ -482,8 +533,12 @@ func (fl *fileLower) defaultDepScan() {
 		return
 	}
 	fl.pkg.defScanned = true
-	for _, file := range fl.pkg.files {
-		fl.defaultDepScanFile(file, fl.defaultTypeNames(file))
+	typeMaps := make([]map[*syntax.StructType]*syntax.TypeDecl, len(fl.pkg.files))
+	for i, file := range fl.pkg.files {
+		typeMaps[i] = fl.defaultTypeNames(file)
+	}
+	for i, file := range fl.pkg.files {
+		fl.defaultDepScanFile(file, typeMaps[i])
 	}
 }
 
@@ -502,9 +557,17 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 			if !ok || fd.Default == nil {
 				continue
 			}
-			key := ""
-			if td != nil && td.Name != nil && f.Name != nil && f.Name.Value != "_" {
-				key = td.Name.Value + "." + f.Name.Value
+			var keys []string
+			if f.Name != nil && f.Name.Value != "_" {
+				if td != nil && td.Name != nil {
+					keys = []string{td.Name.Value + "." + f.Name.Value}
+				} else {
+					for _, elem := range fl.pkg.defaults.declElements[fl.pkg.info.TypeOf(st)] {
+						if elem.decl != nil && elem.decl.Name != nil {
+							keys = append(keys, elem.decl.Name.Value+"."+elem.path+"."+f.Name.Value)
+						}
+					}
+				}
 			}
 			syntax.Inspect(fd.Default, func(m syntax.Node) bool {
 				if c, ok := m.(*syntax.CallExpr); ok && unsafeLayoutCall(c, fl.pkg.info) {
@@ -532,13 +595,13 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 					fl.pkg.inDefault = map[*syntax.CompositeLit]bool{}
 				}
 				fl.pkg.inDefault[lit] = true
-				if key == "" {
+				if len(keys) == 0 {
 					return true
 				}
 				if fl.pkg.defInside == nil {
 					fl.pkg.defInside = map[*syntax.CompositeLit][]string{}
 				}
-				fl.pkg.defInside[lit] = append(fl.pkg.defInside[lit], key)
+				fl.pkg.defInside[lit] = append(fl.pkg.defInside[lit], keys...)
 				missing, _ := fl.missingDefaults(lit, true)
 				for _, d := range missing {
 					if d.key == "" {
@@ -547,10 +610,12 @@ func (fl *fileLower) defaultDepScanFile(file *syntax.File, typeNames map[*syntax
 					if fl.pkg.defEdges == nil {
 						fl.pkg.defEdges = map[string]map[string]bool{}
 					}
-					if fl.pkg.defEdges[key] == nil {
-						fl.pkg.defEdges[key] = map[string]bool{}
+					for _, key := range keys {
+						if fl.pkg.defEdges[key] == nil {
+							fl.pkg.defEdges[key] = map[string]bool{}
+						}
+						fl.pkg.defEdges[key][d.key] = true
 					}
-					fl.pkg.defEdges[key][d.key] = true
 				}
 				return true
 			})
@@ -683,7 +748,7 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 	u, _ := ctLiteralType(lit, t)
 	st, _ := structUnderlying(u).(*types2.Struct)
 	if st == nil {
-		if named, ok := u.(*types2.Named); ok && !keysOnly {
+		if named, ok := u.(*types2.Named); ok {
 			fl.pkg.recordDefaultElements(named, nil)
 		}
 		return nil, site
@@ -737,6 +802,8 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		sd := structDefault{field: d.Field}
 		if d.Owner != "" {
 			sd.key = d.Owner + "." + d.Field
+		} else if pkgLocal(elem.owner, fl.pkg.tpkg) {
+			sd.key = elem.owner.Obj().Name() + "." + elem.path + "." + d.Field
 		}
 		if !keysOnly {
 			if elem.origin != nil {

@@ -202,7 +202,7 @@ func DefaultElements(typ types2.Type) iter.Seq2[string, *types2.Struct] {
 }
 
 func walkDefaultElements(typ types2.Type, path string, yield func(string, *types2.Struct) bool) bool {
-	switch t := typ.(type) {
+	switch t := types2.Unalias(typ).(type) {
 	case *types2.Array:
 		return walkDefaultElements(t.Elem(), path+"E", yield)
 	case *types2.Slice:
