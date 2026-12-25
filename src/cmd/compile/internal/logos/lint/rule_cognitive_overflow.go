@@ -220,11 +220,52 @@ func (c *cogWalk) branch(n, els syntax.Node) bool {
 // cogElseIf returns s when it is an if or const if, which an else holds for an
 // else if, and nil otherwise.
 func cogElseIf(s syntax.Node) syntax.Node {
-	switch s.(type) {
+	switch n := s.(type) {
 	case *syntax.IfStmt, *syntax.ConstIfStmt:
-		return s
+		return n
+	case *syntax.BlockStmt:
+		if len(n.List) == 2 && isCoverCounterStmt(n.List[0]) {
+			return cogElseIf(n.List[1])
+		}
 	}
 	return nil
+}
+
+func isCoverCounterStmt(s syntax.Stmt) bool {
+	switch n := s.(type) {
+	case *syntax.AssignStmt:
+		ix, ok := n.Lhs.(*syntax.IndexExpr)
+		if !ok {
+			return false
+		}
+		return isCoverCounterBase(ix.X)
+	case *syntax.ExprStmt:
+		call, ok := n.X.(*syntax.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*syntax.SelectorExpr)
+		if !ok || sel.Sel == nil || sel.Sel.Value != "AddUint32" {
+			return false
+		}
+		pkg, ok := sel.X.(*syntax.Name)
+		return ok && pkg.Value == "_cover_atomic_"
+	}
+	return false
+}
+
+func isCoverCounterBase(e syntax.Expr) bool {
+	switch x := e.(type) {
+	case *syntax.Name:
+		return strings.HasPrefix(x.Value, "goCover_") || strings.HasPrefix(x.Value, "GoCover")
+	case *syntax.SelectorExpr:
+		if x.Sel == nil || x.Sel.Value != "Count" {
+			return false
+		}
+		nm, ok := x.X.(*syntax.Name)
+		return ok && (strings.HasPrefix(nm.Value, "goCover_") || strings.HasPrefix(nm.Value, "GoCover"))
+	}
+	return false
 }
 
 // weighLeaf scores a node that opens no level: a case with a condition, a
