@@ -646,7 +646,7 @@ func ownedGroupVariants(dests []*ownedDest) ([][]*ownedDest, error) {
 	for _, body := range bodies {
 		groups = append(groups, byBody[body])
 	}
-	return groups
+	return groups, nil
 }
 
 func ownedStripHeader(source string) (string, error) {
