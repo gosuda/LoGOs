@@ -1,0 +1,54 @@
+{
+  "revision": "32736159265f03d8251b9efbed6b23745a975c79",
+  "go_version": "go version go1.27.5 linux/amd64",
+  "host": {
+    "platform": "Linux-6.12.105+-x86_64-with-glibc2.36",
+    "cpus": 2
+  },
+  "linked_executable_size_bytes": 6806690,
+  "policy": "PutExecutableOptional by default when cache budget is active; executable sub-cap min(B/8, 1 GiB); >4 MiB admitted on 2nd sight",
+  "distinct_100_edits": {
+    "mandatory_off": {
+      "edits": 100,
+      "cached_executables": 100,
+      "cached_executable_bytes": 505472700,
+      "total_wall_s": 27.351663574998383,
+      "p50_wall_s": 0.27031345300019893,
+      "p95_wall_s": 0.2937622619992908
+    },
+    "default_auto": {
+      "edits": 100,
+      "cached_executables": 0,
+      "cached_executable_bytes": 0,
+      "total_wall_s": 29.670859627000027,
+      "p50_wall_s": 0.29287579899937555,
+      "p95_wall_s": 0.326619761000984
+    },
+    "executable_cache_bytes_reduction_pct": 100.0
+  },
+  "identical_100_launches": {
+    "launches": 100,
+    "link_invocations": 2,
+    "first_launch_wall_s": 19.652938130999246,
+    "second_launch_wall_s": 0.2969985670006281,
+    "launches_3_to_100_p50_wall_s": 0.06485111800066079,
+    "launches_3_to_100_p95_wall_s": 0.06900700299956952,
+    "cached_executables": 1,
+    "cached_executable_bytes": 5120160
+  },
+  "alternating_20_launches": {
+    "launches": 20,
+    "distinct_revisions": 2,
+    "link_invocations": 4,
+    "cached_executables": 2,
+    "cached_executable_bytes": 10101262,
+    "first_four_walls_s": [
+      0.28910827599975164,
+      0.2849068920004356,
+      0.2408677359999274,
+      0.24677836199953163
+    ],
+    "launches_5_to_20_p50_wall_s": 0.06767039399892383,
+    "launches_5_to_20_p95_wall_s": 0.07130936400062637
+  }
+}

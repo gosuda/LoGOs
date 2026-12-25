@@ -874,3 +874,43 @@ func TestPutExecutableOptionalInFlightOutputsDoNotShareCharge(t *testing.T) {
 		t.Fatalf("refused output left a target, stat err = %v", err)
 	}
 }
+
+func TestOptionalExecutableSubBudgetAllowance(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const totalBudget = 80 << 10
+	if !c.configureOptionalBudgetTrial(totalBudget, 64, nil) {
+		t.Fatal("configureOptionalBudgetTrial = false")
+	}
+	c.setOptionalExecutableAllowance(totalBudget)
+
+	smallExe := bytes.Repeat([]byte("s"), 2048)
+	if _, _, err := c.PutExecutableOptional(ActionID(dummyID(901)), "small", bytes.NewReader(smallExe)); err != nil {
+		t.Fatalf("small PutExecutableOptional failed: %v", err)
+	}
+
+	largeExe := bytes.Repeat([]byte("L"), 6144)
+	idLarge := ActionID(dummyID(902))
+	if _, _, err := c.PutExecutableOptional(idLarge, "large", bytes.NewReader(largeExe)); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("first large PutExecutableOptional err = %v, want ErrSkipped", err)
+	}
+	if _, _, err := c.PutExecutableOptional(idLarge, "large", bytes.NewReader(largeExe)); err != nil {
+		t.Fatalf("second large PutExecutableOptional failed: %v", err)
+	}
+
+	overExe := bytes.Repeat([]byte("X"), 6144)
+	idOver := ActionID(dummyID(903))
+	for range 2 {
+		if _, _, err := c.PutExecutableOptional(idOver, "over", bytes.NewReader(overExe)); !errors.Is(err, ErrSkipped) {
+			t.Fatalf("over-allowance PutExecutableOptional err = %v, want ErrSkipped", err)
+		}
+	}
+
+	arch := bytes.Repeat([]byte("A"), 2048)
+	if _, _, err := c.PutOptional(ActionID(dummyID(904)), bytes.NewReader(arch)); err != nil {
+		t.Fatalf("archive PutOptional blocked by executable sub-cap: %v", err)
+	}
+}
