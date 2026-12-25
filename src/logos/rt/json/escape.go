@@ -116,7 +116,10 @@ func classifyMulti(s string, i int) (kind int, r rune, size int) {
 	return multiClean, r, size
 }
 
-const sparseSkip = 32
+const (
+	sparseSkip    = 32
+	sparseRunSkip = 128
+)
 
 func skipPlain(s string, i int) (int, bool) {
 	if len(s)-i < sparseSkip {
@@ -176,7 +179,7 @@ func firstEscapeSparse(s string, i int) int {
 }
 
 func firstEscape(s string, i, prevRun int) int {
-	if prevRun >= sparseSkip {
+	if prevRun >= sparseRunSkip {
 		i = firstEscapeSparse(s, i)
 	}
 	for i < len(s) {
@@ -266,7 +269,7 @@ func AppendEscaped(dst []byte, s string) []byte {
 			dst = appendEscapeASCII(dst, c)
 			i++
 			start = i
-			if run >= sparseSkip {
+			if run >= sparseRunSkip {
 				i = firstEscapeSparse(s, i)
 			}
 			continue
@@ -287,11 +290,14 @@ func AppendEscaped(dst []byte, s string) []byte {
 		}
 		i += size
 		start = i
-		if run >= sparseSkip {
+		if run >= sparseRunSkip {
 			i = firstEscapeSparse(s, i)
 		}
 	}
-	return append(dst, s[start:]...)
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return dst
 }
 
 // EscapedLen returns the exact length of AppendEscaped(nil, s).

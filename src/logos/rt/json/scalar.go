@@ -56,23 +56,26 @@ func tagUnquoted(typ reflect.Type) error {
 }
 
 func parseMagnitude(digits string) (uint64, bool) {
-	if digits == "" {
+	n := len(digits)
+	if n == 0 {
 		return 0, false
 	}
 	var mag uint64
-	if len(digits) <= 19 {
-		for i := range len(digits) {
-			d := digits[i] - '0'
-			if d > 9 {
-				return 0, false
-			}
-			mag = mag*10 + uint64(d)
-		}
-		return mag, true
-	}
-	for i := range len(digits) {
+	fast := min(n, 19)
+	for i := range fast {
 		d := digits[i] - '0'
-		if d > 9 || mag > (math.MaxUint64-uint64(d))/10 {
+		if d > 9 {
+			return 0, false
+		}
+		mag = mag*10 + uint64(d)
+	}
+	const (
+		maxUint64Div10 = math.MaxUint64 / 10
+		maxUint64Mod10 = math.MaxUint64 % 10
+	)
+	for i := fast; i < n; i++ {
+		d := digits[i] - '0'
+		if d > 9 || mag > maxUint64Div10 || (mag == maxUint64Div10 && uint64(d) > maxUint64Mod10) {
 			return 0, false
 		}
 		mag = mag*10 + uint64(d)
