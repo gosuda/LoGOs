@@ -16,8 +16,15 @@ import (
 	"cmd/compile/internal/types2"
 )
 
+type defaultOwner interface {
+	types2.Type
+	Obj() *types2.TypeName
+	TypeParams() *types2.TypeParamList
+	TypeArgs() *types2.TypeList
+}
+
 type defaultElementKey struct {
-	owner *types2.Named
+	owner defaultOwner
 	path  string
 }
 
@@ -35,7 +42,7 @@ type structDefaultState struct {
 	shadowNames   map[string][]*syntax.Name
 	structCount   int
 	localDefaults map[syntax.Node]bool
-	elements      map[types2.Type]defaultElement
+	litElements   map[*syntax.CompositeLit]defaultElement
 	declElements  map[types2.Type][]defaultElement
 	origins       map[defaultElementKey]*types2.Struct
 }
@@ -236,7 +243,17 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 	m := map[*syntax.StructType]*syntax.TypeDecl{}
 	for _, d := range file.DeclList {
 		td, ok := d.(*syntax.TypeDecl)
-		if !ok || td.Alias || td.Name == nil {
+		if !ok || td.Name == nil {
+			continue
+		}
+		if td.Alias {
+			if len(fl.pkg.info.LogosFieldDefaults) != 0 && token.IsExported(td.Name.Value) {
+				if obj, ok := fl.pkg.info.Defs[td.Name].(*types2.TypeName); ok {
+					if alias, ok := obj.Type().(*types2.Alias); ok {
+						fl.pkg.recordAliasDefaultElements(alias, td)
+					}
+				}
+			}
 			continue
 		}
 		var st *syntax.StructType
@@ -260,78 +277,173 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 	return m
 }
 
+func (pl *packageLower) recordDeclDefaultElement(owner defaultOwner, path string, st *types2.Struct, decl *syntax.TypeDecl) {
+	if len(pl.info.LogosFieldDefaults[st]) == 0 {
+		return
+	}
+	key := defaultElementKey{owner: owner, path: path}
+	elem := defaultElement{defaultElementKey: key, decl: decl}
+	if pl.defaults.declElements == nil {
+		pl.defaults.declElements = make(map[types2.Type][]defaultElement)
+	}
+	if !slices.ContainsFunc(pl.defaults.declElements[st], func(e defaultElement) bool {
+		return e.defaultElementKey == key
+	}) {
+		pl.defaults.declElements[st] = append(pl.defaults.declElements[st], elem)
+	}
+	if owner.TypeParams().Len() != 0 {
+		if pl.defaults.origins == nil {
+			pl.defaults.origins = make(map[defaultElementKey]*types2.Struct)
+		}
+		pl.defaults.origins[key] = st
+	}
+}
+
+func (pl *packageLower) recordAliasDefaultElements(alias *types2.Alias, decl *syntax.TypeDecl) {
+	unaliased := types2.Unalias(alias.Origin())
+	if _, isNamed := unaliased.(*types2.Named); isNamed {
+		return
+	}
+	if st, isStruct := unaliased.(*types2.Struct); isStruct {
+		pl.recordDeclDefaultElement(alias.Origin(), facts.AliasDefaultPath, st, decl)
+		return
+	}
+	for path, st := range facts.DefaultElements(alias.Origin().Rhs()) {
+		pl.recordDeclDefaultElement(alias.Origin(), path, st, decl)
+	}
+}
+
 // Use the checked element itself, never structural equality. Distinct
 // declarations (including a map's key and value) may have the same shape.
 func (pl *packageLower) recordDefaultElements(owner *types2.Named, decl *syntax.TypeDecl) {
-	rhs := types2.LogosCtNamedRHS(owner)
-	var generic *types2.Named
 	if decl == nil {
-		rhs = owner.Underlying()
-		if owner.Obj().Pkg() == pl.tpkg {
-			owner = facts.CollectionBase(owner)
-		}
-		pkg := owner.Obj().Pkg()
-		if pkg == nil {
-			return
-		}
-		if pkg == pl.tpkg {
-			if owner.TypeArgs().Len() != 0 && len(pl.defaults.origins) != 0 {
-				generic = owner.Origin()
-			} else if len(pl.defaults.declElements) == 0 {
-				return
+		return
+	}
+	rhs := types2.LogosCtNamedRHS(owner)
+	for path, st := range facts.DefaultElements(rhs) {
+		pl.recordDeclDefaultElement(owner, path, st, decl)
+	}
+}
+
+func (pl *packageLower) setLitDefaultElement(lit *syntax.CompositeLit, elem defaultElement) {
+	if pl.defaults.litElements == nil {
+		pl.defaults.litElements = make(map[*syntax.CompositeLit]defaultElement)
+	}
+	pl.defaults.litElements[lit] = elem
+}
+
+func (pl *packageLower) resolveLitDefaultElement(owner, generic defaultOwner, path string, st *types2.Struct) (defaultElement, bool) {
+	key := defaultElementKey{owner: owner, path: path}
+	elem := defaultElement{defaultElementKey: key}
+	if pkgLocal(owner, pl.tpkg) && generic == nil {
+		var matched bool
+		for _, de := range pl.defaults.declElements[st] {
+			if de.defaultElementKey == key {
+				elem = de
+				matched = true
+				break
 			}
-		} else if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
-			return
+		}
+		if !matched {
+			return defaultElement{}, false
 		}
 	}
-	for path, st := range facts.DefaultElements(rhs) {
-		if decl != nil && len(pl.info.LogosFieldDefaults[st]) == 0 {
-			continue
+	if generic != nil {
+		// Substitution can rebuild an anonymous struct. Pair the actual
+		// checked element with its declaration by owner and path.
+		elem.origin = pl.defaults.origins[defaultElementKey{owner: generic, path: path}]
+		if elem.origin == nil || elem.origin == st {
+			return defaultElement{}, false
 		}
-		key := defaultElementKey{owner, path}
-		elem := defaultElement{defaultElementKey: key, decl: decl}
-		if decl == nil && pkgLocal(owner, pl.tpkg) && generic == nil {
-			var matched bool
-			for _, de := range pl.defaults.declElements[st] {
-				if de.defaultElementKey == key {
-					elem = de
-					matched = true
-					break
+	}
+	return elem, true
+}
+
+func (pl *packageLower) bindCompositeLitElements(outer *syntax.CompositeLit, owner defaultOwner) {
+	var rhs types2.Type
+	var generic defaultOwner
+	switch o := owner.(type) {
+	case *types2.Named:
+		rhs = o.Underlying()
+		if o.Obj().Pkg() == pl.tpkg {
+			o = facts.CollectionBase(o)
+			owner = o
+		}
+		if o.Obj().Pkg() == pl.tpkg && o.TypeArgs().Len() != 0 && len(pl.defaults.origins) != 0 {
+			generic = o.Origin()
+		}
+	case *types2.Alias:
+		if _, isNamed := types2.Unalias(o).(*types2.Named); isNamed {
+			return
+		}
+		rhs = types2.Unalias(o)
+		if o.Obj().Pkg() == pl.tpkg && o.TypeArgs().Len() != 0 && len(pl.defaults.origins) != 0 {
+			generic = o.Origin()
+		}
+	default:
+		return
+	}
+	pkg := owner.Obj().Pkg()
+	if pkg == nil {
+		return
+	}
+	if pkg == pl.tpkg {
+		if generic == nil && len(pl.defaults.declElements) == 0 {
+			return
+		}
+	} else if f, _ := facts.Lookup(pkg.Path()); f == nil || len(f.Defaults) == 0 {
+		return
+	}
+	var walk func(expr syntax.Expr, typ types2.Type, path string)
+	walk = func(expr syntax.Expr, typ types2.Type, path string) {
+		if expr == nil || typ == nil {
+			return
+		}
+		expr = syntax.Unparen(expr)
+		if op, ok := expr.(*syntax.Operation); ok && op.Op == syntax.And && op.Y == nil {
+			if ptr, ok := types2.Unalias(typ).(*types2.Pointer); ok {
+				walk(op.X, ptr.Elem(), path+"D")
+			}
+			return
+		}
+		cl, ok := expr.(*syntax.CompositeLit)
+		if !ok || (path != "" && cl.Type != nil) {
+			return
+		}
+		switch t := types2.Unalias(typ).(type) {
+		case *types2.Array:
+			for _, el := range cl.ElemList {
+				if kv, ok := syntax.Unparen(el).(*syntax.KeyValueExpr); ok {
+					el = kv.Value
+				}
+				walk(el, t.Elem(), path+"E")
+			}
+		case *types2.Slice:
+			for _, el := range cl.ElemList {
+				if kv, ok := syntax.Unparen(el).(*syntax.KeyValueExpr); ok {
+					el = kv.Value
+				}
+				walk(el, t.Elem(), path+"E")
+			}
+		case *types2.Map:
+			for _, el := range cl.ElemList {
+				if kv, ok := syntax.Unparen(el).(*syntax.KeyValueExpr); ok {
+					walk(kv.Key, t.Key(), path+"K")
+					walk(kv.Value, t.Elem(), path+"E")
 				}
 			}
-			if !matched {
-				continue
+		case *types2.Pointer:
+			walk(cl, t.Elem(), path+"D")
+		case *types2.Struct:
+			if path == "" || cl.Type != nil {
+				return
 			}
-		}
-		if generic != nil {
-			// Substitution can rebuild an anonymous struct. Pair the actual
-			// checked element with its declaration by owner and path.
-			elem.origin = pl.defaults.origins[defaultElementKey{generic, path}]
-			if elem.origin == nil || elem.origin == st {
-				continue
+			if elem, ok := pl.resolveLitDefaultElement(owner, generic, path, t); ok {
+				pl.setLitDefaultElement(cl, elem)
 			}
-		}
-		if pl.defaults.elements == nil {
-			pl.defaults.elements = make(map[types2.Type]defaultElement)
-		}
-		pl.defaults.elements[st] = elem
-		if decl != nil {
-			if pl.defaults.declElements == nil {
-				pl.defaults.declElements = make(map[types2.Type][]defaultElement)
-			}
-			if !slices.ContainsFunc(pl.defaults.declElements[st], func(e defaultElement) bool {
-				return e.defaultElementKey == key
-			}) {
-				pl.defaults.declElements[st] = append(pl.defaults.declElements[st], elem)
-			}
-		}
-		if decl != nil && owner.TypeParams().Len() != 0 {
-			if pl.defaults.origins == nil {
-				pl.defaults.origins = make(map[defaultElementKey]*types2.Struct)
-			}
-			pl.defaults.origins[key] = st
 		}
 	}
+	walk(outer, rhs, "")
 }
 
 // defaultFactoryPlan resolves each owner.field default pair in this package
@@ -392,46 +504,31 @@ func (fl *fileLower) typeQualifier() types2.Qualifier {
 	}
 }
 
-func pkgLocal(owner *types2.Named, tpkg *types2.Package) bool {
+func pkgLocal(owner defaultOwner, tpkg *types2.Package) bool {
 	return owner != nil && owner.Obj().Pkg() == tpkg
+}
+
+func syntaxContains(root, target syntax.Node) bool {
+	if root == nil || target == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		if found || n == nil {
+			return false
+		}
+		if n == target {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 type strippedFieldDefault struct {
 	name string
 	fd   *syntax.FieldDefault
-}
-
-func structInTypeDecl(st *syntax.StructType, td *syntax.TypeDecl) bool {
-	found := false
-	syntax.Inspect(td.Type, func(n syntax.Node) bool {
-		if n == st {
-			found = true
-		}
-		return !found
-	})
-	return found
-}
-
-func blankDeclTypeParams(td *syntax.TypeDecl) string {
-	if len(td.TParamList) == 0 {
-		return ""
-	}
-	params := make([]string, len(td.TParamList))
-	for i := range td.TParamList {
-		params[i] = blankTypeParam(i) + " interface{}"
-	}
-	return "[" + strings.Join(params, ", ") + "]"
-}
-
-func blankDeclTypeArgs(td *syntax.TypeDecl) string {
-	if len(td.TParamList) == 0 {
-		return ""
-	}
-	args := make([]string, len(td.TParamList))
-	for i := range td.TParamList {
-		args[i] = blankTypeParam(i)
-	}
-	return "[" + strings.Join(args, ", ") + "]"
 }
 
 func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
@@ -468,20 +565,14 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if ownerDecl == nil || ownerDecl.Name == nil {
 			return
 		}
-		// A struct declared outside its generic container cannot spell the
-		// container's type parameters. Its generated factory needs only the
-		// same arity, so unconstrained synthetic parameters cannot capture a
-		// constant or import of the struct's declaration file.
-		external := elem.decl != nil && !structInTypeDecl(st, ownerDecl)
 		var tparams, targs string
-		if len(ownerDecl.TParamList) != 0 {
-			if external {
-				tparams = blankDeclTypeParams(ownerDecl)
-				targs = blankDeclTypeArgs(ownerDecl)
-			} else {
-				tparams = declTypeParams(ownerDecl)
-				targs = declTypeArgs(ownerDecl)
-			}
+		useFreshOwnerParams := elem.owner != nil && elem.owner.TypeParams().Len() != 0 && !syntaxContains(ownerDecl, st)
+		if useFreshOwnerParams {
+			tparams = fl.defaultHelperParams(elem.owner.TypeParams())
+			targs = blankTypeArgs(elem.owner.TypeParams().Len())
+		} else if len(ownerDecl.TParamList) != 0 {
+			tparams = declTypeParams(ownerDecl)
+			targs = declTypeArgs(ownerDecl)
 		}
 		var private strings.Builder
 		for _, item := range fields {
@@ -790,23 +881,44 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 	st, _ := structUnderlying(u).(*types2.Struct)
 	if st == nil {
 		if named, ok := u.(*types2.Named); ok {
-			fl.pkg.recordDefaultElements(named, nil)
+			fl.pkg.bindCompositeLitElements(lit, named)
+		} else if alias := containerAliasOwner(lit, t); alias != nil {
+			fl.pkg.bindCompositeLitElements(lit, alias)
 		}
 		return nil, site
 	}
 	source := structDefaultRecords(fl.pkg.info, u)
-	named, _ := u.(*types2.Named)
+	var owner defaultOwner
+	if n, ok := u.(*types2.Named); ok {
+		owner = n
+	}
 	var elem defaultElement
-	if named == nil && lit.Type == nil {
-		elem = fl.pkg.defaults.elements[st]
-		named = elem.owner
+	if owner == nil {
+		if bound, ok := fl.pkg.defaults.litElements[lit]; ok && lit.Type == nil {
+			elem = bound
+			owner = elem.owner
+		} else if alias := structAliasOwner(lit, t); alias != nil {
+			if alias.Obj().Pkg() == fl.pkg.tpkg {
+				if alias.TypeArgs().Len() != 0 {
+					orig := fl.pkg.defaults.origins[defaultElementKey{owner: alias.Origin(), path: facts.AliasDefaultPath}]
+					if orig != nil && orig != st {
+						elem = defaultElement{defaultElementKey: defaultElementKey{owner: alias, path: facts.AliasDefaultPath}, origin: orig}
+						owner = alias
+					}
+				}
+			} else if alias.Obj().Exported() {
+				elem = defaultElement{defaultElementKey: defaultElementKey{owner: alias, path: facts.AliasDefaultPath}}
+				owner = alias
+				fl.pkg.setLitDefaultElement(lit, elem)
+			}
+		}
 		if elem.origin != nil {
 			source.checked = fl.pkg.info.LogosFieldDefaults[elem.origin]
 		}
 	}
 	var imported []facts.DefaultFact
-	if len(source.checked) == 0 && len(source.archived) == 0 && named != nil && !keysOnly {
-		pkg := named.Obj().Pkg()
+	if len(source.checked) == 0 && len(source.archived) == 0 && owner != nil && !keysOnly {
+		pkg := owner.Obj().Pkg()
 		if pkg != nil && pkg != fl.pkg.tpkg {
 			if f, ok := facts.Lookup(pkg.Path()); ok && f != nil {
 				imported = f.Defaults
@@ -848,8 +960,8 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		}
 		if !keysOnly {
 			if elem.origin != nil {
-				name := facts.ElementDefaultName(named.Obj().Name(), elem.path, d.Field)
-				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, named.TypeArgs())
+				name := facts.ElementDefaultName(owner.Obj().Name(), elem.path, d.Field)
+				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, owner.TypeArgs())
 			} else if name := fl.pkg.defaultFactoryPlan()[sd.key]; name != "" && source.named != nil {
 				sd.text = fl.defaultFactoryCall(&site, name, fl.pkg.tpkg, source.named.TypeArgs())
 			} else {
@@ -866,11 +978,14 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 		if present[name] || name == "_" {
 			return
 		}
-		owner := source.named
-		if fact != nil {
-			owner, factory = factDefaultFactory(named, *fact)
+		var factOwner defaultOwner
+		if source.named != nil {
+			factOwner = source.named
 		}
-		field := fl.checkedDefaultField(lit.Pos(), st, name, owner, factory)
+		if fact != nil {
+			factOwner, factory = factDefaultFactory(owner, *fact)
+		}
+		field := fl.checkedDefaultField(lit.Pos(), st, name, factOwner, factory)
 		if field == nil {
 			return
 		}
@@ -878,15 +993,15 @@ func (fl *fileLower) missingDefaults(lit *syntax.CompositeLit, keysOnly bool) ([
 			site.private = true
 			return
 		}
-		text := fl.defaultFactoryCall(&site, factory.Name(), factory.Pkg(), owner.TypeArgs())
+		text := fl.defaultFactoryCall(&site, factory.Name(), factory.Pkg(), factOwner.TypeArgs())
 		out = append(out, structDefault{field: name, text: text})
 	}
 	for _, d := range source.archived {
 		addImported(d.Field, d.Factory, nil)
 	}
 	if len(imported) != 0 {
-		object := named.Obj().Name()
-		if elem.owner == named {
+		object := owner.Obj().Name()
+		if elem.owner == owner {
 			object += "." + elem.path
 		}
 		for i := range imported {
@@ -1065,6 +1180,43 @@ func ctLiteralType(lit *syntax.CompositeLit, typ types2.Type) (types2.Type, bool
 		}
 	}
 	return typ, false
+}
+
+func unwrapLitRawType(lit *syntax.CompositeLit, typ types2.Type) types2.Type {
+	for {
+		switch t := typ.(type) {
+		case *types2.ConstView:
+			typ = t.Elem
+		case *types2.ReadonlyDescendants:
+			typ = t.Elem
+		case *types2.Pointer:
+			if lit.Type != nil {
+				return typ
+			}
+			typ = t.Elem()
+		default:
+			return typ
+		}
+	}
+}
+
+func structAliasOwner(lit *syntax.CompositeLit, typ types2.Type) *types2.Alias {
+	if alias, ok := unwrapLitRawType(lit, typ).(*types2.Alias); ok {
+		if _, isStruct := types2.Unalias(alias).(*types2.Struct); isStruct {
+			return alias
+		}
+	}
+	return nil
+}
+
+func containerAliasOwner(lit *syntax.CompositeLit, typ types2.Type) *types2.Alias {
+	if alias, ok := unwrapLitRawType(lit, typ).(*types2.Alias); ok {
+		switch types2.Unalias(alias).(type) {
+		case *types2.Array, *types2.Slice, *types2.Map, *types2.Pointer:
+			return alias
+		}
+	}
+	return nil
 }
 
 func ctDefaultField(st *types2.Struct, name string) *types2.Var {
@@ -1527,7 +1679,7 @@ func (w ctWalker) ctStructSpreadSelfUpdate(s *syntax.AssignStmt) ([]syntax.Stmt,
 	}
 	lit, ok := syntax.Unparen(s.Rhs).(*syntax.CompositeLit)
 	if !ok || !w.fl.hasSpread(lit) {
-		return nil, false
+		return nil, nil, false
 	}
 	info := w.fl.pkg.info
 	obj := info.Uses[target]

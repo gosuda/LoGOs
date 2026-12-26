@@ -15,8 +15,10 @@ import (
 
 // TestCgoOptLogosCombined exercises M20-S2..M20-S5 together in a mixed .lgo
 // package (a Go-syntax cgo bridge file + a late contract file + a native .lgo
-// caller passing a pointer-free typed field address and a heap-allocated struct
-// pointer) under both GOEXPERIMENT=nologoscgoopt and GOEXPERIMENT=logoscgoopt.
+// caller passing a direct typed field address on a pointer-bearing struct for
+// S5 and a saved unsafe.Pointer to a pointer-bearing heap struct for S4) under
+// both GOEXPERIMENT=nologoscgoopt and GOEXPERIMENT=logoscgoopt while preserving
+// parent experiments (such as cgocheck2) and instrumentation (-race/-asan/-msan).
 func TestCgoOptLogosCombined(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
 	testenv.MustHaveCGO(t)
@@ -49,22 +51,29 @@ func TestCgoOptLogosCombined(t *testing.T) {
 typedef struct {
 	int64_t a;
 	int64_t b;
+	const void *note;
 } pair_t;
 
-static int64_t sum_pair(const int64_t *field_ptr, const pair_t *obj_ptr) {
-	return *field_ptr + obj_ptr->a + obj_ptr->b;
+static int64_t sum_pair(const void *field_ptr, const void *obj_ptr) {
+	const int64_t *fp = (const int64_t *)field_ptr;
+	const pair_t *op = (const pair_t *)obj_ptr;
+	return *fp + op->a + op->b;
 }
 */
 import "C"
 import "unsafe"
 
 type Pair struct {
-	A int64
-	B int64
+	A    int64
+	B    int64
+	Note *byte
 }
 
-func bridgeSum(fieldPtr *int64, objPtr *Pair) int64 {
-	return int64(C.sum_pair((*C.int64_t)(unsafe.Pointer(fieldPtr)), (*C.pair_t)(unsafe.Pointer(objPtr))))
+func bridgeSum(h *Holder, rawPair unsafe.Pointer) int64 {
+	// Direct unsafe.Pointer(&h.Scalar) at C call site exercises M20-S5 while h.Note
+	// holds an unpinned Go heap pointer; saved rawPair exercises M20-S4 unknown-pointer
+	// span lookup on a pointer-bearing heap struct; non-void return exercises M20-S2.
+	return int64(C.sum_pair(unsafe.Pointer(&h.Scalar), rawPair))
 }
 `)
 	// Late contract input (M20-S3): supplies nocallback for sum_pair after a_bridge.lgo.
@@ -77,17 +86,41 @@ import "C"
 `)
 	mustWrite("main.lgo", `package main
 
-import "fmt"
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"unsafe"
+)
 
 type Holder struct {
 	Scalar int64 = 12
-	Tag    string = "ok"
+	Note   *byte
+}
+
+func mustRejectUnpinned(h *Holder, rawPair unsafe.Pointer) {
+	defer func() {
+		r := recover()
+		if r == nil || !strings.Contains(fmt.Sprint(r), "unpinned Go") {
+			panic(fmt.Sprintf("expected unpinned Go pointer rejection, got %v", r))
+		}
+	}()
+	_ = bridgeSum(h, rawPair)
 }
 
 func compute(extra int64?) int64 {
-	h := &Holder{}
-	p := &Pair{A: 10, B: 20}
-	return bridgeSum(&h.Scalar, p) + (extra ?? 0)
+	h := &Holder{Note: new(byte)}
+	p := &Pair{A: 10, B: 20, Note: new(byte)}
+	rawPair := unsafe.Pointer(p)
+	mustRejectUnpinned(h, rawPair)
+
+	var pin runtime.Pinner
+	pin.Pin(p.Note)
+	defer pin.Unpin()
+	sum := bridgeSum(h, rawPair) + (extra ?? 0)
+	runtime.KeepAlive(h)
+	runtime.KeepAlive(p)
+	return sum
 }
 
 func main() {
@@ -99,15 +132,26 @@ func main() {
 	logosTool := filepath.Join(testenv.GOROOT(t), "bin", "logos")
 	for _, exp := range []string{"nologoscgoopt", "logoscgoopt"} {
 		t.Run(exp, func(t *testing.T) {
-			cmd := testenv.Command(t, logosTool, "run", "-p=1", "-buildvcs=false", ".")
+			flags := cgoTestToolFlags(t, false)
+			baseExp := os.Getenv("GOEXPERIMENT")
+			combinedExp := exp
+			if baseExp != "" {
+				combinedExp = baseExp + "," + exp
+			}
+			t.Setenv("GOEXPERIMENT", combinedExp)
+			t.Setenv("GODEBUG", os.Getenv("GODEBUG")+",cgocheck=1")
+
+			args := append([]string{"run", "-p=1", "-buildvcs=false"}, flags...)
+			args = append(args, ".")
+			cmd := testenv.Command(t, logosTool, args...)
 			cmd.Dir = dir
-			cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "CGO_ENABLED=1", "GOEXPERIMENT="+exp)
+			cmd.Env = append(os.Environ(), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "CGO_ENABLED=1")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
-				t.Fatalf("logos run (%s) failed: %v\n%s", exp, err, out)
+				t.Fatalf("logos run (%s) failed: %v\n%s", combinedExp, err, out)
 			}
 			if got := strings.TrimSpace(string(out)); got != "47" {
-				t.Fatalf("logos run (%s) = %q, want 47", exp, got)
+				t.Fatalf("logos run (%s) = %q, want 47", combinedExp, got)
 			}
 		})
 	}
