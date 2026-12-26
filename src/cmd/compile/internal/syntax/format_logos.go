@@ -347,7 +347,7 @@ func (f *logosFormatter) writeEscaped(s string) {
 	if s == "" {
 		return
 	}
-	if (strings.IndexByte(s, '\t') >= 0 || strings.IndexByte(s, '\n') >= 0) && strings.IndexByte(s, tabwriter.Escape) < 0 {
+	if (strings.IndexByte(s, '\t') >= 0 || strings.IndexByte(s, '\n') >= 0 || strings.IndexByte(s, '\v') >= 0) && strings.IndexByte(s, tabwriter.Escape) < 0 {
 		_, _ = f.tw.Write([]byte{tabwriter.Escape})
 		_, _ = f.tw.Write([]byte(s))
 		_, _ = f.tw.Write([]byte{tabwriter.Escape})

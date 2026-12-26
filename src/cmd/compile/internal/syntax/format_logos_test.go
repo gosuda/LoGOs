@@ -105,6 +105,7 @@ return res, nil
 func TestFormatLogosPreservesMultilineLiteralsAndCommentTabs(t *testing.T) {
 	input := "package demo\n\n" +
 		"/* block header\n   \n\tindented detail */\n" +
+		"// vertical\vtab\n" +
 		"//logos:sizeof\tBox\n" +
 		"const boxSize = 8\n\n" +
 		"type Box struct {\n" +
@@ -113,7 +114,7 @@ func TestFormatLogosPreservesMultilineLiteralsAndCommentTabs(t *testing.T) {
 		"}\n\n" +
 		"func Render(name string) string {\n" +
 		"\traw := `first\n   \n\tthird`\n" +
-		"\tinterp := $`hello {name}\n   \n\tend`\n" +
+		"\tinterp := $\"hello {`first\n   \n\tthird`} end\"\n" +
 		"\treturn raw + interp\n" +
 		"}\n"
 
@@ -130,7 +131,8 @@ func TestFormatLogosPreservesMultilineLiteralsAndCommentTabs(t *testing.T) {
 		"//logos:sizeof\tBox\n",
 		"\t//logos:guardedby\tmu\n",
 		"`first\n   \n\tthird`",
-		"$`hello {name}\n   \n\tend`",
+		"// vertical\vtab\n",
+		"$\"hello {`first\n   \n\tthird`} end\"",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("formatted output missing verbatim %q:\n%s", want, got)
