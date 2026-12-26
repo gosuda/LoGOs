@@ -444,20 +444,28 @@ func (fl *fileLower) validPrivateElementHelper(owner defaultOwner, path string, 
 // *(*D)(H((*P)(&D{...}))).
 func (fl *fileLower) wrapPrivateDefaults(lit *syntax.CompositeLit, wraps map[syntax.Expr]syntax.Expr, site *defaultSite) {
 	pos := lit.Pos()
-	elem, ptr := ctLiteralType(lit, fl.pkg.info.TypeOf(lit))
+	rawType := fl.pkg.info.TypeOf(lit)
+	elem, ptr := ctLiteralType(lit, rawType)
 	helper, producer := fl.privateDefaultHelper(site, lit, elem)
 	if helper == "" {
 		return
 	}
+	spellElem := elem
+	for a, ok := unwrapLitRawType(lit, rawType).(*types2.Alias); ok && a != nil; a, ok = a.Rhs().(*types2.Alias) {
+		if typeObjectsAllow(a, func(obj types2.Object) bool { return spellableObject(obj, fl.pkg.tpkg) }) {
+			spellElem = a
+			break
+		}
+	}
 	typeText := site.elementType
 	if lit.Type == nil && typeText == "" {
-		typeText = fl.defaultTypeText(elem, pos)
+		typeText = fl.defaultTypeText(spellElem, pos)
 	}
 	prefix, suffix := helper+"(&"+typeText, ")"
 	back := typeText
 	if producer != "" {
 		if back == "" {
-			back = fl.defaultTypeText(elem, pos)
+			back = fl.defaultTypeText(spellElem, pos)
 		}
 		prefix, suffix = "(*"+back+")("+helper+"((*"+producer+")(&"+typeText, ")))"
 	}

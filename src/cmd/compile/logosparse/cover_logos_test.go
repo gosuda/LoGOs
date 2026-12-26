@@ -399,3 +399,219 @@ func f(load func(string, int) (int, error), note func(string, int)) (int, error)
 		t.Fatalf("immediately evaluated defer argument and following return share coverage range %#v", ranges[deferOff])
 	}
 }
+
+func TestAnnotateCoverDeferredCalleeTrySplitsBlock(t *testing.T) {
+	src := `package p
+
+func f(load func(string, int) (int, error), note func()) (int, error) {
+	defer (switch n := load("s", 1)?; n { case 7 => note; default => note })()
+	println("after")
+	defer func() error {
+		_ = load("s", 2)?
+		return nil
+	}()
+	println("together")
+	return 5, nil
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	deferCallee := coverRangeAt(ranges, strings.Index(src, "defer (switch"))
+	after := coverRangeAt(ranges, strings.Index(src, `println("after")`))
+	if deferCallee < 0 || after < 0 {
+		t.Fatalf("missing deferred callee or following coverage range: %#v", ranges)
+	}
+	if deferCallee == after {
+		t.Fatalf("immediately evaluated defer callee and following statement share coverage range %#v", ranges[deferCallee])
+	}
+	deferClosure := coverRangeAt(ranges, strings.Index(src, "defer func()"))
+	together := coverRangeAt(ranges, strings.Index(src, `println("together")`))
+	if deferClosure < 0 || together < 0 {
+		t.Fatalf("missing deferred closure or following coverage range: %#v", ranges)
+	}
+	if deferClosure != together {
+		t.Fatalf("deferred closure body propagation split enclosing block: %#v vs %#v", ranges[deferClosure], ranges[together])
+	}
+}
+
+func TestAnnotateCoverInlineStructCompositeLitFieldDefault(t *testing.T) {
+	src := `package p
+
+func f() int {
+	s := struct { F func() int = func() int { if true { return 1 }; return 2 } }{}
+	g := struct { A, B uintptr = unsafe.Sizeof(func() { println(9) }) }{}
+	_ = g
+	return s.F()
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	for _, text := range []string{"return 1", "return 2", "return s.F()"} {
+		off := strings.Index(src, text)
+		found := false
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("no statement-bearing coverage unit contains inline field-default %q at offset %d: %#v", text, off, ranges)
+		}
+	}
+	groupedOff := strings.Index(src, "println(9)")
+	covered := 0
+	for _, r := range ranges {
+		if r.start <= groupedOff && groupedOff < r.end {
+			covered++
+		}
+	}
+	if covered != 1 {
+		t.Fatalf("inline grouped field default was instrumented %d times, want once: %#v", covered, ranges)
+	}
+}
+
+func TestAnnotateCoverConstIfShadowedBoolSelectsLiveBranch(t *testing.T) {
+	src := `package p
+
+func localShadow() {
+	const true = 1 == 2
+	const if true {
+		println("dead-local")
+	} else {
+		println("live-local")
+	}
+}
+
+func pkgShadow() {
+	const if false {
+		println("live-pkg")
+	} else {
+		println("dead-pkg")
+	}
+}
+
+func unknownShadow() {
+	const true = computeConst()
+	const if true {
+		println("keep-then")
+	} else {
+		println("keep-else")
+	}
+}
+
+const false = 1 == 1
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if hasStmtRange(`println("dead-local")`) {
+		t.Errorf("dead branch under local `const true = 1 == 2` received a counter:\n%s", out)
+	}
+	if !hasStmtRange(`println("live-local")`) {
+		t.Errorf("live branch under local `const true = 1 == 2` lost its counter:\n%s", out)
+	}
+	if !hasStmtRange(`println("live-pkg")`) {
+		t.Errorf("live branch under package `const false = 1 == 1` lost its counter:\n%s", out)
+	}
+	if hasStmtRange(`println("dead-pkg")`) {
+		t.Errorf("dead branch under package `const false = 1 == 1` received a counter:\n%s", out)
+	}
+	if !hasStmtRange(`println("keep-then")`) || !hasStmtRange(`println("keep-else")`) {
+		t.Errorf("non-evaluable shadowed `const true` pruned a potentially live branch:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverConstSwitchDropsDiscardedCases(t *testing.T) {
+	src := `package p
+
+type StrAlias = string
+type MyInt int
+
+func concrete() {
+	const switch int {
+	case int:
+		println("live-int")
+	case string:
+		println("dead-string")
+	}
+	const switch StrAlias {
+	case int, string:
+		println("live-alias")
+	default:
+		println("dead-default")
+	}
+	const switch MyInt {
+	case int:
+		println("dead-exact")
+	case ~int:
+		println("live-tilde")
+	default:
+		println("dead-tilde-default")
+	}
+	const switch float64 {
+	case int:
+		println("dead-no-match-1")
+	case string:
+		println("dead-no-match-2")
+	}
+}
+
+func genericSwitch[T any]() {
+	const switch T {
+	case int:
+		println("runtime-int")
+	case string:
+		println("runtime-string")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, live := range []string{
+		`println("live-int")`,
+		`println("live-alias")`,
+		`println("live-tilde")`,
+		`println("runtime-int")`,
+		`println("runtime-string")`,
+	} {
+		if !hasStmtRange(live) {
+			t.Errorf("live const-switch case %s lost its coverage unit:\n%s", live, out)
+		}
+	}
+	for _, dead := range []string{
+		`println("dead-string")`,
+		`println("dead-default")`,
+		`println("dead-exact")`,
+		`println("dead-tilde-default")`,
+		`println("dead-no-match-1")`,
+		`println("dead-no-match-2")`,
+	} {
+		if hasStmtRange(dead) {
+			t.Errorf("statically discarded const-switch case %s received a coverage unit:\n%s", dead, out)
+		}
+	}
+}
