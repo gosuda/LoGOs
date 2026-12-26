@@ -403,3 +403,152 @@ func main() {
 		}
 	})
 }
+
+func TestCompileForwardedMapKeyAndPrivateTypeArgAliasDefaults(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	testenv.MustHaveExec(t)
+	logosTool := wasmLogos(t)
+
+	dir := t.TempDir()
+	mustWrite := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustWrite("go.mod", "module example.com/mapandprivate\n\ngo 1.27\n")
+	mustWrite("pkga/key.lgo", `package pkga
+
+type Key = struct {
+	ID     int = 11
+	hidden int = 13
+}
+
+type BaseRow[T any] = struct {
+	Value  T
+	Count  int = 31
+	hidden int = 37
+}
+
+func HiddenKey(k Key) int { return k.hidden }
+func HiddenBase[T any](r BaseRow[T]) int { return r.hidden }
+`)
+	mustWrite("pkgb/aliases.lgo", `package pkgb
+
+import "example.com/mapandprivate/pkga"
+
+type secret int
+
+type row[T any] = struct {
+	V      T
+	N      int = 17
+	hidden int = 23
+}
+
+type rows[T any] = []struct {
+	V      T
+	N      int = 29
+	hidden int = 41
+}
+
+type Public = row[secret]
+type PublicRows = rows[secret]
+type CrossPublic = pkga.BaseRow[secret]
+type UnusedParam[T any] = struct {
+	N      int = 43
+	hidden int = 47
+}
+type PublicUnused = UnusedParam[secret]
+
+type RowsMap = map[pkga.Key]struct {
+	Score  int = 19
+	hidden int = 53
+}
+
+type ForwardedMap = RowsMap
+
+func HiddenPublic(r Public) int { return r.hidden }
+func HiddenPublicRows(r PublicRows) int { return r[0].hidden }
+func HiddenCross(r CrossPublic) int { return pkga.HiddenBase(r) }
+func HiddenUnused(r PublicUnused) int { return r.hidden }
+func HiddenMapVal(m RowsMap) (int, int, int, int) {
+	for k, v := range m {
+		return k.ID, pkga.HiddenKey(k), v.Score, v.hidden
+	}
+	return -1, -1, -1, -1
+}
+`)
+	mustWrite("main.lgo", `package main
+
+import (
+	"fmt"
+
+	"example.com/mapandprivate/pkgb"
+)
+
+type LocalForwardedMap = pkgb.ForwardedMap
+
+func main() {
+	p := pkgb.Public{}
+	pPtr := &pkgb.Public{N: 59}
+	pSlice := []pkgb.Public{{}}
+	pSpread := pkgb.Public{...p, N: 61}
+	pr := pkgb.PublicRows{{}}
+	cp := pkgb.CrossPublic{}
+	cpSpread := &pkgb.CrossPublic{...cp, Count: 67}
+	pu := pkgb.PublicUnused{}
+
+	m1 := pkgb.RowsMap{{}: {}}
+	m2 := pkgb.ForwardedMap{{}: {}}
+	m3 := LocalForwardedMap{{}: {}}
+	k1, hk1, v1, hv1 := pkgb.HiddenMapVal(m1)
+	k2, hk2, v2, hv2 := pkgb.HiddenMapVal(m2)
+	k3, hk3, v3, hv3 := pkgb.HiddenMapVal(m3)
+
+	fmt.Println(
+		p.N, pkgb.HiddenPublic(p),
+		pPtr.N, pkgb.HiddenPublic(*pPtr),
+		pSlice[0].N, pkgb.HiddenPublic(pSlice[0]),
+		pSpread.N, pkgb.HiddenPublic(pSpread),
+		pr[0].N, pkgb.HiddenPublicRows(pr),
+		cp.Count, pkgb.HiddenCross(cp),
+		cpSpread.Count, pkgb.HiddenCross(*cpSpread),
+		pu.N, pkgb.HiddenUnused(pu),
+		k1, hk1, v1, hv1,
+		k2, hk2, v2, hv2,
+		k3, hk3, v3, hv3,
+	)
+}
+`)
+
+	run := func(t *testing.T, workdir, tool string, args ...string) string {
+		t.Helper()
+		cmd := testenv.Command(t, tool, args...)
+		cmd.Dir = workdir
+		cmd.Env = append(archDiffEnv(cmd, runtime.GOOS, runtime.GOARCH), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local")
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("%s %v: %v\nstdout:\n%s\nstderr:\n%s", tool, args, err, out, stderr.Bytes())
+		}
+		return strings.TrimSpace(string(out))
+	}
+	const want = "17 23 59 23 17 23 61 23 29 41 31 37 67 37 43 47 11 13 19 53 11 13 19 53 11 13 19 53"
+	t.Run("native", func(t *testing.T) {
+		if got := run(t, dir, logosTool, "run", "-p=1", "-buildvcs=false", "."); got != want {
+			t.Fatalf("native output = %q, want %q", got, want)
+		}
+	})
+	t.Run("ejected", func(t *testing.T) {
+		out := filepath.Join(t.TempDir(), "ejected")
+		run(t, dir, logosTool, "eject", "-o", out)
+		if got := run(t, out, testenv.GoToolPath(t), "run", "-p=1", "-buildvcs=false", "."); got != want {
+			t.Fatalf("ejected output = %q, want %q", got, want)
+		}
+	})
+}

@@ -20,17 +20,24 @@ type coverCounterRange struct {
 
 func annotateCoverForTest(t *testing.T, src string) (string, []coverCounterRange) {
 	t.Helper()
+	return annotateCoverWithPeersForTest(t, "test.lgo", src, nil, false)
+}
+
+func annotateCoverWithPeersForTest(t *testing.T, name, src string, peers []CoverPeerFile, incomplete bool) (string, []coverCounterRange) {
+	t.Helper()
 	content := []byte(src)
 	edits := edit.NewBuffer(content)
 	var ranges []coverCounterRange
 	counter := 0
 	h := &CoverHooks{
-		Content:     content,
-		PkgName:     "p",
-		Mode:        "set",
-		Granularity: "perblock",
-		Insert:      edits.Insert,
-		Replace:     edits.Replace,
+		Content:       content,
+		PeerFiles:     peers,
+		IncompletePkg: incomplete,
+		PkgName:       "p",
+		Mode:          "set",
+		Granularity:   "perblock",
+		Insert:        edits.Insert,
+		Replace:       edits.Replace,
 		NewCounter: func(startOff, endOff, numStmt int) string {
 			ranges = append(ranges, coverCounterRange{startOff, endOff, numStmt})
 			text := fmt.Sprintf("coverCounter%d = 1", counter)
@@ -38,7 +45,7 @@ func annotateCoverForTest(t *testing.T, src string) (string, []coverCounterRange
 			return text
 		},
 	}
-	advanced, err := AnnotateCover("test.lgo", h, true, nil)
+	advanced, err := AnnotateCover(name, h, true, nil)
 	if err != nil {
 		t.Fatalf("AnnotateCover error: %v", err)
 	}
@@ -612,6 +619,254 @@ func genericSwitch[T any]() {
 	} {
 		if hasStmtRange(dead) {
 			t.Errorf("statically discarded const-switch case %s received a coverage unit:\n%s", dead, out)
+		}
+	}
+}
+
+func TestAnnotateCoverConstIfTypedUnsignedComplementAndFloatDiv(t *testing.T) {
+	src := `package p
+
+const pkgHalf float64 = 1
+const (
+	grpA float64 = 1
+	grpB
+	grpUntyped = 1
+)
+
+func f() {
+	const mask uint8 = 0
+	const if ^mask == 255 {
+		println("live-u8")
+	} else {
+		println("dead-u8")
+	}
+
+	const archMask uint = 0
+	const if ^archMask == 255 {
+		println("keep-arch-then")
+	} else {
+		println("keep-arch-else")
+	}
+
+	const localHalf float64 = 1
+	const if localHalf/2 > 0 {
+		println("live-local-f64")
+	} else {
+		println("dead-local-f64")
+	}
+
+	const if pkgHalf/2 > 0 {
+		println("live-pkg-f64")
+	} else {
+		println("dead-pkg-f64")
+	}
+
+	const if grpB/2 > 0 {
+		println("live-grp-f64")
+	} else {
+		println("dead-grp-f64")
+	}
+
+	const if grpUntyped/2 > 0 {
+		println("dead-grp-untyped")
+	} else {
+		println("live-grp-untyped")
+	}
+
+	const if float64(1)/2 > 0 {
+		println("live-conv-f64")
+	} else {
+		println("dead-conv-f64")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, live := range []string{
+		`println("live-u8")`,
+		`println("keep-arch-then")`,
+		`println("keep-arch-else")`,
+		`println("live-local-f64")`,
+		`println("live-pkg-f64")`,
+		`println("live-grp-f64")`,
+		`println("live-grp-untyped")`,
+		`println("live-conv-f64")`,
+	} {
+		if !hasStmtRange(live) {
+			t.Errorf("expected live/conservative branch %s to keep counter:\n%s", live, out)
+		}
+	}
+	for _, dead := range []string{
+		`println("dead-u8")`,
+		`println("dead-local-f64")`,
+		`println("dead-pkg-f64")`,
+		`println("dead-grp-f64")`,
+		`println("dead-grp-untyped")`,
+		`println("dead-conv-f64")`,
+	} {
+		if hasStmtRange(dead) {
+			t.Errorf("expected dead branch %s to be pruned:\n%s", dead, out)
+		}
+	}
+}
+
+func TestAnnotateCoverConstSwitchPointerMethodAndInterfaceIdentity(t *testing.T) {
+	src := `package p
+
+type S struct{}
+
+func (*S) M() {}
+
+func f() {
+	const switch *S {
+	case interface{ M() }:
+		println("keep-ptr-method")
+	default:
+		println("keep-ptr-default")
+	}
+
+	const switch *struct{ S } {
+	case interface{ M() }:
+		println("keep-embed-ptr-method")
+	default:
+		println("keep-embed-ptr-default")
+	}
+
+	const switch *int {
+	case interface{ M() }:
+		println("dead-int-ptr-method")
+	default:
+		println("live-int-ptr-default")
+	}
+
+	const switch []interface{ M() } {
+	case []interface{ N() }:
+		println("keep-slice-iface-1")
+	case []interface{ M() }:
+		println("keep-slice-iface-2")
+	}
+
+	const switch []error {
+	case []interface{ Error() string }:
+		println("keep-slice-err-1")
+	default:
+		println("keep-slice-err-2")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, live := range []string{
+		`println("keep-ptr-method")`,
+		`println("keep-ptr-default")`,
+		`println("keep-embed-ptr-method")`,
+		`println("keep-embed-ptr-default")`,
+		`println("live-int-ptr-default")`,
+		`println("keep-slice-iface-1")`,
+		`println("keep-slice-iface-2")`,
+		`println("keep-slice-err-1")`,
+		`println("keep-slice-err-2")`,
+	} {
+		if !hasStmtRange(live) {
+			t.Errorf("expected live/conservative case %s to keep counter:\n%s", live, out)
+		}
+	}
+	if hasStmtRange(`println("dead-int-ptr-method")`) {
+		t.Errorf("expected *int against method interface to be pruned:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverPeerFileAndIncompletePkgUniverseShadowing(t *testing.T) {
+	peerGo := `package p
+
+type byte string
+const true = 1 == 2
+`
+	src := `package p
+
+func f() {
+	const switch byte {
+	case uint8:
+		println("dead-peer-uint8")
+	case string:
+		println("dead-peer-exact-string")
+	case ~string:
+		println("live-peer-tilde-string")
+	}
+
+	const if true {
+		println("dead-peer-true")
+	} else {
+		println("live-peer-false")
+	}
+}
+`
+	peers := []CoverPeerFile{
+		{Name: "peer.go", Content: []byte(peerGo)},
+		{Name: "main.lgo", Content: []byte(src)},
+	}
+	out, ranges := annotateCoverWithPeersForTest(t, "main.lgo", src, peers, false)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(rs []coverCounterRange, needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range rs {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasStmtRange(ranges, `println("live-peer-tilde-string")`) || !hasStmtRange(ranges, `println("live-peer-false")`) {
+		t.Errorf("peer-shadowed live branches lost counters:\n%s", out)
+	}
+	for _, dead := range []string{
+		`println("dead-peer-uint8")`,
+		`println("dead-peer-exact-string")`,
+		`println("dead-peer-true")`,
+	} {
+		if hasStmtRange(ranges, dead) {
+			t.Errorf("peer-shadowed dead branch %s received a counter:\n%s", dead, out)
+		}
+	}
+
+	outInc, rangesInc := annotateCoverWithPeersForTest(t, "main.lgo", src, nil, true)
+	parseLoGOsForTest(t, outInc)
+	for _, kept := range []string{
+		`println("dead-peer-uint8")`,
+		`println("dead-peer-exact-string")`,
+		`println("live-peer-tilde-string")`,
+		`println("dead-peer-true")`,
+		`println("live-peer-false")`,
+	} {
+		if !hasStmtRange(rangesInc, kept) {
+			t.Errorf("IncompletePkg pruned branch %s without full package scope:\n%s", kept, outInc)
 		}
 	}
 }

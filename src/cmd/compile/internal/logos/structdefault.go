@@ -247,7 +247,7 @@ func (fl *fileLower) defaultTypeNames(file *syntax.File) map[*syntax.StructType]
 			continue
 		}
 		if td.Alias {
-			if len(fl.pkg.info.LogosFieldDefaults) != 0 && token.IsExported(td.Name.Value) {
+			if len(fl.pkg.info.LogosFieldDefaults) != 0 && td.Name.Value != "_" {
 				if obj, ok := fl.pkg.info.Defs[td.Name].(*types2.TypeName); ok {
 					if alias, ok := obj.Type().(*types2.Alias); ok {
 						fl.pkg.recordAliasDefaultElements(alias, td)
@@ -300,16 +300,20 @@ func (pl *packageLower) recordDeclDefaultElement(owner defaultOwner, path string
 }
 
 func (pl *packageLower) recordAliasDefaultElements(alias *types2.Alias, decl *syntax.TypeDecl) {
-	unaliased := types2.Unalias(alias.Origin())
+	orig := alias.Origin()
+	if facts.AliasBase(orig) != orig {
+		return
+	}
+	unaliased := types2.Unalias(orig)
 	if _, isNamed := unaliased.(*types2.Named); isNamed {
 		return
 	}
 	if st, isStruct := unaliased.(*types2.Struct); isStruct {
-		pl.recordDeclDefaultElement(alias.Origin(), facts.AliasDefaultPath, st, decl)
+		pl.recordDeclDefaultElement(orig, facts.AliasDefaultPath, st, decl)
 		return
 	}
-	for path, st := range facts.DefaultElements(alias.Origin().Rhs()) {
-		pl.recordDeclDefaultElement(alias.Origin(), path, st, decl)
+	for path, st := range facts.DefaultElements(unaliased) {
+		pl.recordDeclDefaultElement(orig, path, st, decl)
 	}
 }
 
@@ -335,24 +339,28 @@ func (pl *packageLower) setLitDefaultElement(lit *syntax.CompositeLit, elem defa
 func (pl *packageLower) resolveLitDefaultElement(owner, generic defaultOwner, path string, st *types2.Struct) (defaultElement, bool) {
 	key := defaultElementKey{owner: owner, path: path}
 	elem := defaultElement{defaultElementKey: key}
-	if pkgLocal(owner, pl.tpkg) && generic == nil {
-		var matched bool
-		for _, de := range pl.defaults.declElements[st] {
-			if de.defaultElementKey == key {
-				elem = de
-				matched = true
-				break
+	if pkgLocal(owner, pl.tpkg) {
+		if generic == nil {
+			var matched bool
+			for _, de := range pl.defaults.declElements[st] {
+				if de.defaultElementKey == key {
+					elem = de
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return defaultElement{}, false
 			}
 		}
-		if !matched {
-			return defaultElement{}, false
-		}
+	} else if !pl.importedOwnerHasDefaults(owner, path) {
+		return defaultElement{}, false
 	}
 	if generic != nil {
 		// Substitution can rebuild an anonymous struct. Pair the actual
 		// checked element with its declaration by owner and path.
 		elem.origin = pl.defaults.origins[defaultElementKey{owner: generic, path: path}]
-		if elem.origin == nil || elem.origin == st {
+		if elem.origin == nil {
 			return defaultElement{}, false
 		}
 	}
@@ -1231,11 +1239,14 @@ func containerAliasOwner(lit *syntax.CompositeLit, typ types2.Type) *types2.Alia
 	return nil
 }
 
-func (pl *packageLower) importedAliasHasDefaults(alias *types2.Alias, exactPath string) bool {
-	if alias == nil || !alias.Obj().Exported() {
+func (pl *packageLower) importedOwnerHasDefaults(owner defaultOwner, exactPath string) bool {
+	if owner == nil {
 		return false
 	}
-	pkg := alias.Obj().Pkg()
+	if _, isAlias := owner.(*types2.Alias); isAlias && !owner.Obj().Exported() {
+		return false
+	}
+	pkg := owner.Obj().Pkg()
 	if pkg == nil || pkg == pl.tpkg {
 		return false
 	}
@@ -1244,7 +1255,7 @@ func (pl *packageLower) importedAliasHasDefaults(alias *types2.Alias, exactPath 
 		return false
 	}
 	if exactPath != "" {
-		want := alias.Obj().Name() + "." + exactPath
+		want := owner.Obj().Name() + "." + exactPath
 		for i := range f.Defaults {
 			if f.Defaults[i].Type == want {
 				return true
@@ -1252,7 +1263,7 @@ func (pl *packageLower) importedAliasHasDefaults(alias *types2.Alias, exactPath 
 		}
 		return false
 	}
-	prefix := alias.Obj().Name() + "."
+	prefix := owner.Obj().Name() + "."
 	for i := range f.Defaults {
 		if strings.HasPrefix(f.Defaults[i].Type, prefix) {
 			return true
@@ -1266,14 +1277,14 @@ func (pl *packageLower) resolveStructAliasElement(lit *syntax.CompositeLit, typ 
 		if alias.Obj().Pkg() == pl.tpkg {
 			if alias.TypeArgs().Len() != 0 {
 				orig := pl.defaults.origins[defaultElementKey{owner: alias.Origin(), path: facts.AliasDefaultPath}]
-				if orig != nil && orig != st {
+				if orig != nil {
 					return defaultElement{
 						defaultElementKey: defaultElementKey{owner: alias, path: facts.AliasDefaultPath},
 						origin:            orig,
 					}, true
 				}
 			}
-		} else if pl.importedAliasHasDefaults(alias, facts.AliasDefaultPath) {
+		} else if pl.importedOwnerHasDefaults(alias, facts.AliasDefaultPath) {
 			return defaultElement{
 				defaultElementKey: defaultElementKey{owner: alias, path: facts.AliasDefaultPath},
 			}, true
@@ -1302,7 +1313,7 @@ func (pl *packageLower) resolveContainerAliasOwner(lit *syntax.CompositeLit, typ
 					}
 				}
 			}
-		} else if pl.importedAliasHasDefaults(alias, "") {
+		} else if pl.importedOwnerHasDefaults(alias, "") {
 			return alias
 		}
 		alias, _ = alias.Rhs().(*types2.Alias)
