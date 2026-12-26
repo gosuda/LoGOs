@@ -566,9 +566,12 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 			return
 		}
 		var tparams, targs string
+		// A struct declared outside its generic container cannot spell the
+		// container's type parameters or rely on its declaration file's
+		// imports, and predeclared "any" may be shadowed by a package decl.
 		useFreshOwnerParams := elem.owner != nil && elem.owner.TypeParams().Len() != 0 && !syntaxContains(ownerDecl, st)
 		if useFreshOwnerParams {
-			tparams = fl.defaultHelperParams(elem.owner.TypeParams())
+			tparams = blankInterfaceTypeParams(elem.owner.TypeParams().Len())
 			targs = blankTypeArgs(elem.owner.TypeParams().Len())
 		} else if len(ownerDecl.TParamList) != 0 {
 			tparams = declTypeParams(ownerDecl)
@@ -1666,7 +1669,7 @@ func (w ctWalker) ctStructSpread(lit *syntax.CompositeLit, typ types2.Type, defa
 		Type: at(&syntax.FuncType{ResultList: []*syntax.Field{ret}}, pos),
 		Body: blockEndingAt(pos, lit.Rbrace, body),
 	}, pos)
-	return callOf(pos, fn, nil), nil
+	return callOf(pos, fn, nil)
 }
 
 func (w ctWalker) ctStructSpreadSelfUpdate(s *syntax.AssignStmt) ([]syntax.Stmt, bool) {
@@ -1679,7 +1682,7 @@ func (w ctWalker) ctStructSpreadSelfUpdate(s *syntax.AssignStmt) ([]syntax.Stmt,
 	}
 	lit, ok := syntax.Unparen(s.Rhs).(*syntax.CompositeLit)
 	if !ok || !w.fl.hasSpread(lit) {
-		return nil, nil, false
+		return nil, false
 	}
 	info := w.fl.pkg.info
 	obj := info.Uses[target]

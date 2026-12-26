@@ -762,6 +762,17 @@ func blankTypeParam(i int) string {
 	return "_logos_tp" + strconv.Itoa(i)
 }
 
+func blankInterfaceTypeParams(n int) string {
+	if n == 0 {
+		return ""
+	}
+	params := make([]string, n)
+	for i := range params {
+		params[i] = blankTypeParam(i) + " interface{}"
+	}
+	return "[" + strings.Join(params, ", ") + "]"
+}
+
 func blankTypeArgs(n int) string {
 	if n == 0 {
 		return ""
