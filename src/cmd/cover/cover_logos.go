@@ -93,7 +93,8 @@ func (p *Package) annotateLogosFile(name string, fset *token.FileSet, content []
 		Mode:          *mode,
 		Granularity:   pkgconfig.Granularity,
 		AtomicPkgName: atomicPackageName,
-		AtomicPkgPath: atomicPackagePath,\n\t\tAtomicPrefix:  atomicPackagePrefix(),
+		AtomicPkgPath: atomicPackagePath,
+		AtomicPrefix:  atomicPackagePrefix(),
 		AtomicSelf:    atomicOnAtomic(),
 		Insert: func(off int, text string) {
 			file.edit.Insert(off, text)
