@@ -20,10 +20,15 @@ type coverCounterRange struct {
 
 func annotateCoverForTest(t *testing.T, src string) (string, []coverCounterRange) {
 	t.Helper()
-	return annotateCoverWithPeersForTest(t, "test.lgo", src, nil, false)
+	return annotateCoverWithOptsForTest(t, "test.lgo", src, nil, false, 0)
 }
 
 func annotateCoverWithPeersForTest(t *testing.T, name, src string, peers []CoverPeerFile, incomplete bool) (string, []coverCounterRange) {
+	t.Helper()
+	return annotateCoverWithOptsForTest(t, name, src, peers, incomplete, 0)
+}
+
+func annotateCoverWithOptsForTest(t *testing.T, name, src string, peers []CoverPeerFile, incomplete bool, wordBytes int) (string, []coverCounterRange) {
 	t.Helper()
 	content := []byte(src)
 	edits := edit.NewBuffer(content)
@@ -33,6 +38,7 @@ func annotateCoverWithPeersForTest(t *testing.T, name, src string, peers []Cover
 		Content:       content,
 		PeerFiles:     peers,
 		IncompletePkg: incomplete,
+		WordBytes:     wordBytes,
 		PkgName:       "p",
 		Mode:          "set",
 		Granularity:   "perblock",
@@ -867,6 +873,362 @@ func f() {
 	} {
 		if !hasStmtRange(rangesInc, kept) {
 			t.Errorf("IncompletePkg pruned branch %s without full package scope:\n%s", kept, outInc)
+		}
+	}
+}
+
+func TestAnnotateCoverTypeParamShadowingInFieldDefaults(t *testing.T) {
+	src := `package p
+
+type Box[int any] struct {
+	F func() = func() {
+		const switch int {
+		case string:
+			println("pkg-box-string")
+		default:
+			println("pkg-box-default")
+		}
+	}
+}
+
+type AliasBox[int any] = struct {
+	F func() = func() {
+		const switch int {
+		case string:
+			println("pkg-alias-string")
+		default:
+			println("pkg-alias-default")
+		}
+	}
+}
+
+func genericSig[int any](cfg struct {
+	F func() = func() {
+		const switch int {
+		case string:
+			println("sig-fn-string")
+		default:
+			println("sig-fn-default")
+		}
+	}
+}) {
+	_ = cfg
+}
+
+func (b Box[int]) methodSig(cfg struct {
+	F func() = func() {
+		const switch int {
+		case string:
+			println("sig-recv-string")
+		default:
+			println("sig-recv-default")
+		}
+	}
+}) {
+	_ = cfg
+}
+
+func localGeneric() {
+	type LocalBox[int any] struct {
+		F func() = func() {
+			const switch int {
+			case string:
+				println("local-box-string")
+			default:
+				println("local-box-default")
+			}
+		}
+	}
+	type LocalAlias[int any] = struct {
+		F func() = func() {
+			const switch int {
+			case string:
+				println("local-alias-string")
+			default:
+				println("local-alias-default")
+			}
+		}
+	}
+	const switch int {
+	case int:
+		println("after-local-int")
+	case string:
+		println("after-local-dead-string")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, live := range []string{
+		`println("pkg-box-string")`,
+		`println("pkg-box-default")`,
+		`println("pkg-alias-string")`,
+		`println("pkg-alias-default")`,
+		`println("sig-fn-string")`,
+		`println("sig-fn-default")`,
+		`println("sig-recv-string")`,
+		`println("sig-recv-default")`,
+		`println("local-box-string")`,
+		`println("local-box-default")`,
+		`println("local-alias-string")`,
+		`println("local-alias-default")`,
+		`println("after-local-int")`,
+	} {
+		if !hasStmtRange(live) {
+			t.Errorf("expected generic/live branch %s to keep counter:\n%s", live, out)
+		}
+	}
+	if hasStmtRange(`println("after-local-dead-string")`) {
+		t.Errorf("type parameter leaked into enclosing block scope:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverWordSizedConstants32And64Bit(t *testing.T) {
+	if got := CoverWordBytesForArch("amd64"); got != 8 {
+		t.Fatalf("CoverWordBytesForArch(amd64) = %d, want 8", got)
+	}
+	if got := CoverWordBytesForArch("386"); got != 4 {
+		t.Fatalf("CoverWordBytesForArch(386) = %d, want 4", got)
+	}
+	if got := CoverWordBytesForArch("unknown"); got != 0 {
+		t.Fatalf("CoverWordBytesForArch(unknown) = %d, want 0", got)
+	}
+
+	src64 := `package p
+
+const pkgBig int = 5000000000
+
+func f() {
+	const localBig int = 5000000000
+	const localBigU uint = 5000000000
+	const ptrZero uintptr = 0
+
+	const if pkgBig > 0 {
+		println("live-pkg-64")
+	} else {
+		println("dead-pkg-64")
+	}
+
+	const if localBig > 0 {
+		println("live-local-64")
+	} else {
+		println("dead-local-64")
+	}
+
+	const if localBigU > 0 {
+		println("live-uint-64")
+	} else {
+		println("dead-uint-64")
+	}
+
+	const if ^ptrZero>>63 == 1 {
+		println("live-ptr-64")
+	} else {
+		println("dead-ptr-64")
+	}
+}
+`
+	hasRange := func(src string, ranges []coverCounterRange, needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+
+	out64, ranges64 := annotateCoverWithOptsForTest(t, "test.lgo", src64, nil, false, 8)
+	parseLoGOsForTest(t, out64)
+	for _, live := range []string{
+		`println("live-pkg-64")`,
+		`println("live-local-64")`,
+		`println("live-uint-64")`,
+		`println("live-ptr-64")`,
+	} {
+		if !hasRange(src64, ranges64, live) {
+			t.Errorf("64-bit target lost counter on %s:\n%s", live, out64)
+		}
+	}
+	for _, dead := range []string{
+		`println("dead-pkg-64")`,
+		`println("dead-local-64")`,
+		`println("dead-uint-64")`,
+		`println("dead-ptr-64")`,
+	} {
+		if hasRange(src64, ranges64, dead) {
+			t.Errorf("64-bit target counted dead branch %s:\n%s", dead, out64)
+		}
+	}
+
+	outUnknown, rangesUnknown := annotateCoverWithOptsForTest(t, "test.lgo", src64, nil, false, 0)
+	parseLoGOsForTest(t, outUnknown)
+	for _, kept := range []string{
+		`println("live-pkg-64")`,
+		`println("dead-pkg-64")`,
+		`println("live-local-64")`,
+		`println("dead-local-64")`,
+		`println("live-uint-64")`,
+		`println("dead-uint-64")`,
+		`println("live-ptr-64")`,
+		`println("dead-ptr-64")`,
+	} {
+		if !hasRange(src64, rangesUnknown, kept) {
+			t.Errorf("unknown word size failed conservative fallback on %s:\n%s", kept, outUnknown)
+		}
+	}
+
+	src32 := `package p
+
+func f() {
+	const uZero uint = 0
+	const ptrZero uintptr = 0
+
+	const if ^uZero == 1<<32-1 {
+		println("live-uint-32")
+	} else {
+		println("dead-uint-32")
+	}
+
+	const if ^ptrZero>>63 == 0 {
+		println("live-ptr-32")
+	} else {
+		println("dead-ptr-32")
+	}
+}
+`
+	out32, ranges32 := annotateCoverWithOptsForTest(t, "test.lgo", src32, nil, false, 4)
+	parseLoGOsForTest(t, out32)
+	for _, live := range []string{
+		`println("live-uint-32")`,
+		`println("live-ptr-32")`,
+	} {
+		if !hasRange(src32, ranges32, live) {
+			t.Errorf("32-bit target lost counter on %s:\n%s", live, out32)
+		}
+	}
+	for _, dead := range []string{
+		`println("dead-uint-32")`,
+		`println("dead-ptr-32")`,
+	} {
+		if hasRange(src32, ranges32, dead) {
+			t.Errorf("32-bit target counted dead branch %s:\n%s", dead, out32)
+		}
+	}
+}
+
+func TestAnnotateCoverConstSwitchRecursiveGenericUnionsAndAnyUnion(t *testing.T) {
+	src := `package p
+
+type Scalar = interface{ int | string }
+type Node[T any] struct {
+	Next *Node[Scalar]
+}
+
+type Reader = interface{ Read([]byte) (int, error) }
+type MethodNode[T any] struct {
+	Next *MethodNode[Reader]
+}
+
+type PolyChain[T any] struct {
+	Next *PolyChain[*T]
+}
+
+func f() {
+	const switch Node[int] {
+	case Node[int]:
+		println("live-node-int")
+	case Node[string]:
+		println("dead-node-string")
+	}
+
+	const switch MethodNode[int] {
+	case MethodNode[int]:
+		println("keep-mnode-int")
+	case MethodNode[string]:
+		println("keep-mnode-string")
+	}
+
+	const switch PolyChain[int] {
+	case PolyChain[int]:
+		println("keep-poly-int")
+	default:
+		println("keep-poly-default")
+	}
+
+	const switch string {
+	case interface{ any | int }:
+		println("live-union-any")
+	default:
+		println("dead-union-any")
+	}
+
+	const switch error {
+	case interface{ int | any }:
+		println("live-iface-union-any")
+	default:
+		println("dead-iface-union-any")
+	}
+
+	const switch int {
+	default:
+		println("dead-early-default")
+	case int:
+		println("live-after-default")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	for _, live := range []string{
+		`println("live-node-int")`,
+		`println("keep-mnode-int")`,
+		`println("keep-mnode-string")`,
+		`println("keep-poly-int")`,
+		`println("keep-poly-default")`,
+		`println("live-union-any")`,
+		`println("live-iface-union-any")`,
+		`println("live-after-default")`,
+	} {
+		if !hasStmtRange(live) {
+			t.Errorf("expected live/conservative case %s to keep counter:\n%s", live, out)
+		}
+	}
+	for _, dead := range []string{
+		`println("dead-node-string")`,
+		`println("dead-union-any")`,
+		`println("dead-iface-union-any")`,
+		`println("dead-early-default")`,
+	} {
+		if hasStmtRange(dead) {
+			t.Errorf("expected dead case %s to be pruned:\n%s", dead, out)
 		}
 	}
 }

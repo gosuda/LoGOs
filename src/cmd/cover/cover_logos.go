@@ -14,6 +14,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,14 @@ var (
 	logosPeers           []logosparse.CoverPeerFile
 	logosPeersIncomplete bool
 )
+
+func targetCoverWordBytes() int {
+	arch := os.Getenv("GOARCH")
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	return logosparse.CoverWordBytesForArch(arch)
+}
 
 func loadLogosPeerFiles() ([]logosparse.CoverPeerFile, bool) {
 	logosPeersOnce.Do(func() {
@@ -88,6 +97,7 @@ func (p *Package) annotateLogosFile(name string, fset *token.FileSet, content []
 		Content:       content,
 		PeerFiles:     peers,
 		IncompletePkg: incomplete,
+		WordBytes:     targetCoverWordBytes(),
 		PkgPath:       pkgconfig.PkgPath,
 		PkgName:       pkgconfig.PkgName,
 		Mode:          *mode,
