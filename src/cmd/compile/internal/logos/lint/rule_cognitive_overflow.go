@@ -44,12 +44,14 @@ var cognitiveOverflow = Rule{
 func checkCognitiveOverflow(pass *Pass) {
 	limits := pass.Policy.Thresholds
 	for _, f := range pass.Files {
+		src := pass.Source(f)
+		lineStarts := cogLineStarts(src)
 		syntax.Inspect(f, func(n syntax.Node) bool {
 			fn, ok := cogFunctionOf(n)
 			if !ok {
 				return true
 			}
-			if over := fn.measure(pass.Source(f)).exceeded(limits); len(over) > 0 {
+			if over := fn.measureWithLineStarts(src, lineStarts).exceeded(limits); len(over) > 0 {
 				pass.Report(Diagnostic{
 					Pos:     fn.pos,
 					End:     fn.end,
@@ -109,7 +111,11 @@ type cogMetrics struct {
 
 // measure computes the metrics of fn.
 func (fn cogFunction) measure(src []byte) cogMetrics {
-	c := &cogWalk{chained: make(map[syntax.Node]bool), inChain: make(map[*syntax.Operation]bool), src: src, lineStarts: cogLineStarts(src)}
+	return fn.measureWithLineStarts(src, cogLineStarts(src))
+}
+
+func (fn cogFunction) measureWithLineStarts(src []byte, lineStarts []int) cogMetrics {
+	c := &cogWalk{chained: make(map[syntax.Node]bool), inChain: make(map[*syntax.Operation]bool), src: src, lineStarts: lineStarts}
 	syntax.Inspect(fn.body, c.visit)
 	return cogMetrics{depth: c.depth, params: fn.params, lines: int(fn.last-fn.first) + 1, score: c.score}
 }
