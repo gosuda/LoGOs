@@ -279,6 +279,14 @@ func (lf *coverWalker) walkDecl(d syntax.Decl) {
 		if n.Values != nil {
 			lf.walkExpr(n.Values)
 		}
+	case *syntax.TypeDecl:
+		syntax.Inspect(n.Type, func(cur syntax.Node) bool {
+			if fd, ok := cur.(*syntax.FieldDefault); ok {
+				lf.walkExpr(fd.Default)
+				return false
+			}
+			return true
+		})
 	}
 }
 
@@ -960,18 +968,53 @@ func hasLogosBlockLiteral(n syntax.Node) (bool, syntax.Pos) {
 }
 
 func hasImmediateTryExpr(s syntax.Stmt) bool {
-	switch s.(type) {
-	case nil, *syntax.CallStmt, *syntax.ErrdeferStmt, *syntax.ScopeDeferStmt:
+	switch n := s.(type) {
+	case nil:
+		return false
+	case *syntax.CallStmt:
+		return hasImmediateTryInDeferredCall(n.Call)
+	case *syntax.ErrdeferStmt:
+		return hasImmediateTryInDeferredCall(n.Call)
+	case *syntax.ScopeDeferStmt:
+		return hasImmediateTryInDeferredCall(n.Call)
+	}
+	return hasImmediateTryNode(s)
+}
+
+func hasImmediateTryInDeferredCall(e syntax.Expr) bool {
+	for {
+		t, ok := syntax.Unparen(e).(*syntax.TryExpr)
+		if !ok {
+			break
+		}
+		e = t.X
+	}
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
 		return false
 	}
+	for _, arg := range call.ArgList {
+		if hasImmediateTryNode(arg) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasImmediateTryNode(n syntax.Node) bool {
 	found := false
-	syntax.Inspect(s, func(cur syntax.Node) bool {
+	syntax.Inspect(n, func(cur syntax.Node) bool {
 		if found || cur == nil {
 			return false
 		}
-		switch cur.(type) {
+		switch cur := cur.(type) {
 		case *syntax.FuncLit, *syntax.LambdaExpr, *syntax.GroupStmt, *syntax.GroupChild:
 			return false
+		case *syntax.CallExpr:
+			if coverChainCallTry(cur) {
+				found = true
+				return false
+			}
 		case *syntax.TryExpr:
 			found = true
 			return false
@@ -979,6 +1022,52 @@ func hasImmediateTryExpr(s syntax.Stmt) bool {
 		return true
 	})
 	return found
+}
+
+func coverChainCallTry(call *syntax.CallExpr) bool {
+	sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
+	if !ok || sel.Sel == nil || !coverChainMethod(sel.Sel.Value) {
+		return false
+	}
+	for _, arg := range call.ArgList {
+		if lam, ok := syntax.Unparen(arg).(*syntax.LambdaExpr); ok && coverLambdaTry(lam) {
+			return true
+		}
+	}
+	return false
+}
+
+func coverChainMethod(name string) bool {
+	switch name {
+	case "filter", "map", "find", "any", "all", "sortBy", "first", "last", "get", "take", "drop", "sum", "count":
+		return true
+	}
+	return false
+}
+
+func coverLambdaTry(lam *syntax.LambdaExpr) bool {
+	if block, ok := lam.Body.(*syntax.BlockStmt); ok {
+		found := false
+		syntax.Inspect(block, func(cur syntax.Node) bool {
+			if found || cur == nil {
+				return false
+			}
+			switch cur.(type) {
+			case *syntax.FuncLit, *syntax.LambdaExpr:
+				return false
+			case *syntax.TryExpr:
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+	if body, ok := lam.Body.(syntax.Expr); ok {
+		_, ok = syntax.Unparen(body).(*syntax.TryExpr)
+		return ok
+	}
+	return false
 }
 
 func (lf *coverWalker) findText(startOff int, text string) int {

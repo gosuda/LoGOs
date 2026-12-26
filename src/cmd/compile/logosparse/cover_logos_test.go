@@ -307,3 +307,74 @@ func f(n int) string {
 		}
 	}
 }
+
+func TestAnnotateCoverFieldDefaultFunctionLiteral(t *testing.T) {
+	src := `package p
+
+type S struct { F func() int = func() int { if true { return 1 }; return 2 } }
+
+func f() int { return S{}.F() }
+`
+	_, ranges := annotateCoverForTest(t, src)
+	for _, text := range []string{"return 1", "return 2"} {
+		off := strings.Index(src, text)
+		found := false
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("no statement-bearing coverage unit contains field-default %q at offset %d: %#v", text, off, ranges)
+		}
+	}
+}
+
+func coverRangeAt(ranges []coverCounterRange, off int) int {
+	for i, r := range ranges {
+		if r.start <= off && off < r.end {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestAnnotateCoverPropagatingChainLambdaSplitsBlock(t *testing.T) {
+	src := `package p
+
+func parseAll(xs []string) ([]int, error) {
+	ys := xs.map(x => strconv.Atoi(x)?)
+	println("done")
+	return ys, nil
+}
+`
+	_, ranges := annotateCoverForTest(t, src)
+	chain := coverRangeAt(ranges, strings.Index(src, "ys :="))
+	after := coverRangeAt(ranges, strings.Index(src, "println(\"done\")"))
+	if chain < 0 || after < 0 {
+		t.Fatalf("missing chain or following coverage range: %#v", ranges)
+	}
+	if chain == after {
+		t.Fatalf("propagating chain and following statement share coverage range %#v", ranges[chain])
+	}
+}
+
+func TestAnnotateCoverDeferredArgumentTrySplitsBlock(t *testing.T) {
+	src := `package p
+
+func f(load func(string, int) (int, error), note func(string, int)) (int, error) {
+	defer note("d", switch n := load("s", 1)?; n { case 7 => 70; default => 1 })
+	return 5, nil
+}
+`
+	_, ranges := annotateCoverForTest(t, src)
+	deferOff := coverRangeAt(ranges, strings.Index(src, "defer note"))
+	ret := coverRangeAt(ranges, strings.Index(src, "return 5"))
+	if deferOff < 0 || ret < 0 {
+		t.Fatalf("missing defer or return coverage range: %#v", ranges)
+	}
+	if deferOff == ret {
+		t.Fatalf("immediately evaluated defer argument and following return share coverage range %#v", ranges[deferOff])
+	}
+}
