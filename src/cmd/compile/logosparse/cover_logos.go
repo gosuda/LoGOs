@@ -1042,17 +1042,19 @@ func maskLogosForGoScanner(seg []byte) []byte {
 }
 
 func maskCoverInterpLiteral(out, seg []byte, start, end int) {
-	maskCoverByte(out, start)
-	if start+1 < end {
-		maskCoverByte(out, start+1)
-	}
-	if end > start {
-		maskCoverByte(out, end-1)
-	}
-	if start+2 >= end-1 {
+	if end-start < 3 || seg[end-1] != seg[start+1] {
+		for i := start; i < end; i++ {
+			maskCoverByte(out, i)
+		}
 		return
 	}
 	quoted := seg[start+1]
+	out[start] = '('
+	maskCoverByte(out, start+1)
+	out[end-1] = ')'
+	if start+2 >= end-1 {
+		return
+	}
 	for i := start + 2; i < end-1; {
 		if quoted != '`' && seg[i] == '\\' {
 			maskCoverByte(out, i)
@@ -1086,6 +1088,8 @@ func maskCoverInterpLiteral(out, seg []byte, start, end int) {
 			i++
 			continue
 		}
+		out[i] = '('
+		out[exprEnd-1] = ')'
 		copy(out[i+1:exprEnd-1], maskLogosForGoScanner(seg[i+1:exprEnd-1]))
 		i = exprEnd
 	}
@@ -1282,10 +1286,16 @@ func coverConstValue(e syntax.Expr) (value constant.Value, ok bool) {
 				return nil, false
 			}
 			value := constant.Shift(x, op, uint(shift))
-			return value, value != nil
+			return value, value != nil && value.Kind() != constant.Unknown
+		}
+		if (n.Op == syntax.Div || n.Op == syntax.Rem) && constant.Sign(y) == 0 {
+			return nil, false
+		}
+		if n.Op == syntax.Div && x.Kind() == constant.Int && y.Kind() == constant.Int {
+			op = token.QUO_ASSIGN
 		}
 		value := constant.BinaryOp(x, op, y)
-		return value, value != nil
+		return value, value != nil && value.Kind() != constant.Unknown
 	}
 	return nil, false
 }

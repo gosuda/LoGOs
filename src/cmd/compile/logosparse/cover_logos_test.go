@@ -219,3 +219,91 @@ func f() {
 		t.Fatalf("dead const-if branch received a counter:\n%s", out)
 	}
 }
+
+func TestAnnotateCoverConstIfIntDivisionDropsDeadBranch(t *testing.T) {
+	src := `package p
+
+func f() {
+	const if 3/2 == 1 {
+		println(1)
+	} else {
+		println(2)
+	}
+	const if 3.0/2 == 1 {
+		println(3)
+	} else {
+		println(4)
+	}
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	firstElse := strings.Index(out, "else")
+	printlnOne := strings.Index(out, "println(1)")
+	printlnTwo := strings.Index(out, "println(2)")
+	if !strings.Contains(out[:printlnOne], "coverCounter") {
+		t.Fatalf("live const-if 3/2 == 1 then branch lost its counter:\n%s", out)
+	}
+	if strings.Contains(out[firstElse:printlnTwo], "coverCounter") {
+		t.Fatalf("dead const-if 3/2 == 1 else branch received a counter:\n%s", out)
+	}
+	secondConst := strings.LastIndex(out, "const if")
+	printlnThree := strings.Index(out, "println(3)")
+	printlnFour := strings.Index(out, "println(4)")
+	if strings.Contains(out[secondConst:printlnThree], "coverCounter") {
+		t.Fatalf("dead const-if 3.0/2 == 1 then branch received a counter:\n%s", out)
+	}
+	if !strings.Contains(out[printlnThree:printlnFour], "coverCounter") {
+		t.Fatalf("live const-if 3.0/2 == 1 else branch lost its counter:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverSwitchInterpolatedCaseRangesDoNotOverlap(t *testing.T) {
+	src := `package p
+
+func f(n int) string {
+	var s string
+	switch n {
+	case 0:
+		s = $"zero"
+	case 1:
+		s = "one"
+	case 2:
+		s = $"{n} two"
+	default:
+		s = $""
+	}
+	return s
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+
+	caseAssigns := []string{
+		`s = $"zero"`,
+		`s = "one"`,
+		`s = $"{n} two"`,
+		`s = $""`,
+	}
+	var caseRanges []coverCounterRange
+	for _, stmt := range caseAssigns {
+		start := strings.Index(src, stmt)
+		end := start + len(stmt)
+		matched := false
+		for _, r := range ranges {
+			if r.start <= start && end <= r.end {
+				caseRanges = append(caseRanges, r)
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("no coverage range spans %q [%d..%d]: %#v", stmt, start, end, ranges)
+		}
+	}
+	for i := 0; i+1 < len(caseRanges); i++ {
+		if caseRanges[i].end > caseRanges[i+1].start {
+			t.Fatalf("switch case range %d (%#v) overlaps next case range %d (%#v)", i, caseRanges[i], i+1, caseRanges[i+1])
+		}
+	}
+}
