@@ -1132,6 +1132,44 @@ func f() {
 	}
 }
 
+func TestAnnotateCoverLocalTypeUsesDeclarationTimeScope(t *testing.T) {
+	src := `package p
+
+const N = 1
+
+func f() {
+	type S [][N]int
+	const N = 2
+	const switch S {
+	case ~[][1]int:
+		println("live-declaration-scope")
+	default:
+		println("dead-declaration-scope")
+	}
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	hasStmtRange := func(needle string) bool {
+		off := strings.Index(src, needle)
+		if off < 0 {
+			t.Fatalf("missing %q in test source", needle)
+		}
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasStmtRange(`println("live-declaration-scope")`) {
+		t.Errorf("live arm using declaration-time constants lost its counter:\n%s", out)
+	}
+	if hasStmtRange(`println("dead-declaration-scope")`) {
+		t.Errorf("dead arm using declaration-time constants received a counter:\n%s", out)
+	}
+}
+
 func TestAnnotateCoverConstSwitchRecursiveGenericUnionsAndAnyUnion(t *testing.T) {
 	src := `package p
 

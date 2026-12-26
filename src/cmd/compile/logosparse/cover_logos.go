@@ -798,10 +798,13 @@ func (lf *coverWalker) walkLocalDecls(list []syntax.Decl) {
 			if n.Name != nil && n.Name.Value != "_" {
 				next = newCoverScope(prior)
 				tb := &coverTypeBinding{decl: n, scope: prior}
+				binding := coverBinding{kind: coverBindType, typ: tb}
 				if !n.Alias {
-					tb.scope = next
+					declScope := newCoverScope(prior)
+					tb.scope = declScope
+					declScope.bind(n.Name.Value, binding)
 				}
-				next.bind(n.Name.Value, coverBinding{kind: coverBindType, typ: tb})
+				next.bind(n.Name.Value, binding)
 			}
 			walkScope := next
 			if n.Alias {
@@ -1531,6 +1534,10 @@ func (lf *coverWalker) endsBasicBlock(s syntax.Stmt) bool {
 	}
 	if hasImmediateTryExpr(s) {
 		return true
+	}
+	switch s.(type) {
+	case *syntax.CallStmt, *syntax.ErrdeferStmt, *syntax.ScopeDeferStmt:
+		return false
 	}
 	found, _ := hasLogosBlockLiteral(s)
 	return found

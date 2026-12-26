@@ -355,8 +355,8 @@ func main() {
 	gOpt := producer.GenericRow[int?]{Value: 5}
 	gLocal := LocalGenericInt{Value: 6}
 	gParam := LocalGeneric[string]{Value: "ok"}
-	gSpread := producer.GenericRow[int]{...gDirect, Value: 8}
-	gSpreadPtr := &LocalGenericInt{...gLocal, Value: 9}
+	gSpread := producer.GenericRow[int]{..gDirect, Value: 8}
+	gSpreadPtr := &LocalGenericInt{..gLocal, Value: 9}
 
 	fmt.Println(
 		direct.N, producer.HiddenPublic(direct),
@@ -496,10 +496,10 @@ func main() {
 	p := pkgb.Public{}
 	pPtr := &pkgb.Public{N: 59}
 	pSlice := []pkgb.Public{{}}
-	pSpread := pkgb.Public{...p, N: 61}
+	pSpread := pkgb.Public{..p, N: 61}
 	pr := pkgb.PublicRows{{}}
 	cp := pkgb.CrossPublic{}
-	cpSpread := &pkgb.CrossPublic{...cp, Count: 67}
+	cpSpread := &pkgb.CrossPublic{..cp, Count: 67}
 	pu := pkgb.PublicUnused{}
 
 	m1 := pkgb.RowsMap{{}: {}}
