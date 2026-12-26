@@ -331,6 +331,27 @@ func f() int { return S{}.F() }
 	}
 }
 
+func TestAnnotateCoverGroupedFieldDefaultFunctionLiteralOnce(t *testing.T) {
+	src := `package p
+
+type S struct { A, B uintptr = unsafe.Sizeof(func() { println(1) }) }
+
+func f() int { return int(S{}.A) }
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	off := strings.Index(src, "println(1)")
+	covered := 0
+	for _, r := range ranges {
+		if r.start <= off && off < r.end {
+			covered++
+		}
+	}
+	if covered != 1 {
+		t.Fatalf("grouped field default was instrumented %d times, want once: %#v", covered, ranges)
+	}
+}
+
 func coverRangeAt(ranges []coverCounterRange, off int) int {
 	for i, r := range ranges {
 		if r.start <= off && off < r.end {

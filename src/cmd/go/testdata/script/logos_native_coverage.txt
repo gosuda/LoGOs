@@ -53,6 +53,11 @@ stdout 'rich\.lgo:[0-9]+:.*Classify.*100\.0%'
 stdout 'rich\.lgo:[0-9]+:.*FastClamp.*100\.0%'
 ! stdout 'constBias'
 
+# Grouped fields share one parsed default expression; coverage must instrument it once.
+cd ../groupdefault
+logos test -count=1 -coverprofile=grouped.cover .
+exists grouped.cover
+
 # Malformed .lgo sources still fail cleanly with exact line:column diagnostics.
 cd ../stray
 cp stray.lgo original
@@ -436,6 +441,25 @@ func TestGood(t *testing.T) {
 func TestBad(t *testing.T) {
 	if _, err := Parse("bad"); !errors.Is(err, strconv.ErrSyntax) {
 		t.Fatalf("got %v, want syntax error", err)
+	}
+}
+-- m/groupdefault/groupdefault.lgo --
+package groupdefault
+
+import "unsafe"
+
+func Value() uintptr {
+	type Defaults struct { A, B uintptr = unsafe.Sizeof(func() { println(1) }) }
+	return Defaults{}.A
+}
+-- m/groupdefault/groupdefault_test.lgo --
+package groupdefault
+
+import "testing"
+
+func TestValue(t *testing.T) {
+	if Value() == 0 {
+		t.Fatal("wrong grouped default")
 	}
 }
 -- m/cgobridge/bridge.lgo --

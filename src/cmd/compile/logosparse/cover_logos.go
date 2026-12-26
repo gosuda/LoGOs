@@ -280,9 +280,13 @@ func (lf *coverWalker) walkDecl(d syntax.Decl) {
 			lf.walkExpr(n.Values)
 		}
 	case *syntax.TypeDecl:
+		seenDefaults := make(map[*syntax.FieldDefault]bool)
 		syntax.Inspect(n.Type, func(cur syntax.Node) bool {
 			if fd, ok := cur.(*syntax.FieldDefault); ok {
-				lf.walkExpr(fd.Default)
+				if !seenDefaults[fd] {
+					seenDefaults[fd] = true
+					lf.walkExpr(fd.Default)
+				}
 				return false
 			}
 			return true
