@@ -49,7 +49,7 @@ func checkCognitiveOverflow(pass *Pass) {
 			if !ok {
 				return true
 			}
-			if over := fn.measure().exceeded(limits); len(over) > 0 {
+			if over := fn.measure(pass.Source(f)).exceeded(limits); len(over) > 0 {
 				pass.Report(Diagnostic{
 					Pos:     fn.pos,
 					End:     fn.end,
@@ -108,8 +108,8 @@ type cogMetrics struct {
 }
 
 // measure computes the metrics of fn.
-func (fn cogFunction) measure() cogMetrics {
-	c := &cogWalk{chained: make(map[syntax.Node]bool), inChain: make(map[*syntax.Operation]bool)}
+func (fn cogFunction) measure(src []byte) cogMetrics {
+	c := &cogWalk{chained: make(map[syntax.Node]bool), inChain: make(map[*syntax.Operation]bool), src: src, lineStarts: cogLineStarts(src)}
 	syntax.Inspect(fn.body, c.visit)
 	return cogMetrics{depth: c.depth, params: fn.params, lines: int(fn.last-fn.first) + 1, score: c.score}
 }
@@ -140,12 +140,37 @@ func (m cogMetrics) exceeded(limits Thresholds) []string {
 // else-if statements, and inChain the operations that belong to a boolean
 // chain already counted from its root.
 type cogWalk struct {
-	frames  []bool
-	level   int
-	depth   int
-	score   int
-	chained map[syntax.Node]bool
-	inChain map[*syntax.Operation]bool
+	frames     []bool
+	level      int
+	depth      int
+	score      int
+	chained    map[syntax.Node]bool
+	inChain    map[*syntax.Operation]bool
+	src        []byte
+	lineStarts []int
+}
+
+func cogLineStarts(src []byte) []int {
+	starts := []int{0}
+	for i, b := range src {
+		if b == '\n' {
+			starts = append(starts, i+1)
+		}
+	}
+	return starts
+}
+
+func (c *cogWalk) offset(pos syntax.Pos) int {
+	line := int(pos.Line())
+	col := int(pos.Col())
+	if line < 1 || line > len(c.lineStarts) {
+		return -1
+	}
+	off := c.lineStarts[line-1] + col - 1
+	if off < 0 || off > len(c.src) {
+		return -1
+	}
+	return off
 }
 
 // visit is the syntax.Inspect callback. It leaves nested functions to their
@@ -207,7 +232,7 @@ func (c *cogWalk) structure(points int) bool {
 // An else if adds the score of an if at the level of the first if and opens
 // no level of its own.
 func (c *cogWalk) branch(n, els syntax.Node) bool {
-	if next := cogElseIf(els); next != nil {
+	if next := c.cogElseIf(els); next != nil {
 		c.chained[next] = true
 	}
 	if c.chained[n] {
@@ -219,16 +244,26 @@ func (c *cogWalk) branch(n, els syntax.Node) bool {
 
 // cogElseIf returns s when it is an if or const if, which an else holds for an
 // else if, and nil otherwise.
-func cogElseIf(s syntax.Node) syntax.Node {
+func (c *cogWalk) cogElseIf(s syntax.Node) syntax.Node {
 	switch n := s.(type) {
 	case *syntax.IfStmt, *syntax.ConstIfStmt:
 		return n
 	case *syntax.BlockStmt:
-		if len(n.List) == 2 && isCoverCounterStmt(n.List[0]) {
-			return cogElseIf(n.List[1])
+		if len(n.List) == 2 && isCoverCounterStmt(n.List[0]) && c.coveredElseIf(n) {
+			return c.cogElseIf(n.List[1])
 		}
 	}
 	return nil
+}
+
+const cogCoverElseIfMarker = "/*logos:cover-else-if*/"
+
+func (c *cogWalk) coveredElseIf(b *syntax.BlockStmt) bool {
+	off := c.offset(b.Pos())
+	if off < len(cogCoverElseIfMarker) || off > len(c.src) {
+		return false
+	}
+	return string(c.src[off-len(cogCoverElseIfMarker):off]) == cogCoverElseIfMarker
 }
 
 func isCoverCounterStmt(s syntax.Stmt) bool {

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"go/constant"
 	"go/scanner"
 	"go/token"
 	"slices"
@@ -137,6 +138,8 @@ type coverRangeStmts struct {
 	numStmt int
 }
 
+const coverElseIfMarker = "/*logos:cover-else-if*/"
+
 type coverWalker struct {
 	h          *CoverHooks
 	content    []byte
@@ -156,14 +159,61 @@ func computeLineStarts(src []byte) []int {
 
 func (lf *coverWalker) stmtStartOffset(st syntax.Stmt) int {
 	switch n := st.(type) {
+	case *syntax.LabeledStmt:
+		return lf.posOffset(n.Label.Pos())
 	case *syntax.ExprStmt:
-		return lf.posOffset(syntax.StartPos(n.X))
-	case *syntax.DeclStmt:
-		if len(n.DeclList) > 0 {
-			return lf.posOffset(syntax.StartPos(n.DeclList[0]))
-		}
+		return lf.posOffset(coverExprStartPos(n.X))
+	case *syntax.AssignStmt:
+		return lf.posOffset(coverExprStartPos(n.Lhs))
+	case *syntax.SendStmt:
+		return lf.posOffset(coverExprStartPos(n.Chan))
 	}
 	return lf.posOffset(syntax.StartPos(st))
+}
+
+func coverExprStartPos(e syntax.Expr) syntax.Pos {
+	switch n := e.(type) {
+	case *syntax.CompositeLit:
+		if n.Type != nil {
+			return coverExprStartPos(n.Type)
+		}
+	case *syntax.KeyValueExpr:
+		return coverExprStartPos(n.Key)
+	case *syntax.SelectorExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.IndexExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.SliceExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.AssertExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.TypeSwitchGuard:
+		if n.Lhs != nil {
+			return coverExprStartPos(n.Lhs)
+		}
+		return coverExprStartPos(n.X)
+	case *syntax.Operation:
+		if n.Y != nil {
+			return coverExprStartPos(n.X)
+		}
+	case *syntax.CallExpr:
+		return coverExprStartPos(n.Fun)
+	case *syntax.ListExpr:
+		if len(n.ElemList) > 0 {
+			return coverExprStartPos(n.ElemList[0])
+		}
+	case *syntax.TryExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.SpreadExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.FieldProjExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.CoalesceExpr:
+		return coverExprStartPos(n.X)
+	case *syntax.OptSelectExpr:
+		return coverExprStartPos(n.X)
+	}
+	return syntax.StartPos(e)
 }
 
 func (lf *coverWalker) posOffset(pos syntax.Pos) int {
@@ -268,17 +318,6 @@ func (lf *coverWalker) walkBlock(b *syntax.BlockStmt) {
 	}
 }
 
-func (lf *coverWalker) walkBlockAt(insertBraceOff int, b *syntax.BlockStmt) {
-	if b == nil {
-		return
-	}
-	rbraceEndOff := lf.posOffset(b.Rbrace) + 1
-	lf.addCounters(insertBraceOff, insertBraceOff+1, rbraceEndOff, b.List, true)
-	for _, s := range b.List {
-		lf.walkStmt(s)
-	}
-}
-
 func (lf *coverWalker) walkStmt(s syntax.Stmt) {
 	if s == nil {
 		return
@@ -325,27 +364,35 @@ func (lf *coverWalker) walkStmt(s syntax.Stmt) {
 		if n.Else == nil {
 			return
 		}
-		elseOffset := lf.findText(lf.posOffset(n.Then.Rbrace)+1, "else")
-		if elseOffset < 0 {
-			panic("lost else")
-		}
-		elseEnd := lf.stmtEndOffset(n.Else)
-		lf.h.Insert(elseOffset+4, "{")
-		lf.h.Insert(elseEnd, "}")
 		switch stmt := n.Else.(type) {
 		case *syntax.IfStmt:
+			elseOffset := lf.findText(lf.posOffset(n.Then.Rbrace)+1, "else")
+			if elseOffset < 0 {
+				panic("lost else")
+			}
+			elseEnd := lf.stmtEndOffset(stmt)
+			lf.h.Insert(elseOffset+4, coverElseIfMarker+"{")
+			lf.h.Insert(elseEnd, "}")
 			lf.addCounters(elseOffset+4, elseOffset+4, elseEnd, []syntax.Stmt{stmt}, true)
 			lf.walkStmt(stmt)
 		case *syntax.BlockStmt:
-			lf.walkBlockAt(elseOffset+4, stmt)
+			lf.walkBlock(stmt)
 		default:
 			panic("unexpected node type in if else")
 		}
 	case *syntax.ConstIfStmt:
 		lf.walkExpr(n.Cond)
-		lf.walkBlock(n.Then)
-		if n.Else != nil {
-			lf.walkStmt(n.Else)
+		if live, known := coverConstBool(n.Cond); known {
+			if live {
+				lf.walkBlock(n.Then)
+			} else if n.Else != nil {
+				lf.walkStmt(n.Else)
+			}
+		} else {
+			lf.walkBlock(n.Then)
+			if n.Else != nil {
+				lf.walkStmt(n.Else)
+			}
 		}
 	case *syntax.ForStmt:
 		if n.Init != nil {
@@ -426,11 +473,7 @@ func (lf *coverWalker) walkStmt(s syntax.Stmt) {
 		if n.Limit != nil {
 			lf.walkExpr(n.Limit)
 		}
-		if n.Body != nil {
-			for _, child := range n.Body.List {
-				lf.walkStmt(child)
-			}
-		}
+		lf.walkBlock(n.Body)
 	case *syntax.GroupChild:
 		lf.walkBlock(n.Body)
 	}
@@ -579,7 +622,7 @@ func (lf *coverWalker) addCounters(posOff, insertOff, blockEndOff int, list []sy
 					empty.SetPos(syntax.StartPos(label.Stmt))
 					newLabel := *label
 					newLabel.Stmt = empty
-					endOff = lf.posOffset(syntax.StartPos(label))
+					endOff = lf.stmtStartOffset(label)
 					list[last] = &newLabel
 					list = append(list, nil)
 					copy(list[last+1:], list[last:])
@@ -972,13 +1015,7 @@ func maskLogosForGoScanner(seg []byte) []byte {
 		if i+1 < len(seg) && seg[i] == '$' && (seg[i+1] == '"' || seg[i+1] == '`') {
 			end := coverInterpLitEnd(seg, i+1)
 			ensureCopy()
-			out[i] = '`'
-			for j := i + 1; j < end-1; j++ {
-				if out[j] != '\n' {
-					out[j] = ' '
-				}
-			}
-			out[end-1] = '`'
+			maskCoverInterpLiteral(out, seg, i, end)
 			i = end - 1
 			continue
 		}
@@ -1002,6 +1039,94 @@ func maskLogosForGoScanner(seg []byte) []byte {
 		return seg
 	}
 	return out
+}
+
+func maskCoverInterpLiteral(out, seg []byte, start, end int) {
+	maskCoverByte(out, start)
+	if start+1 < end {
+		maskCoverByte(out, start+1)
+	}
+	if end > start {
+		maskCoverByte(out, end-1)
+	}
+	if start+2 >= end-1 {
+		return
+	}
+	quoted := seg[start+1]
+	for i := start + 2; i < end-1; {
+		if quoted != '`' && seg[i] == '\\' {
+			maskCoverByte(out, i)
+			i++
+			if i < end-1 {
+				maskCoverByte(out, i)
+				i++
+			}
+			continue
+		}
+		if seg[i] == '{' && i+1 < end-1 && seg[i+1] == '{' {
+			maskCoverByte(out, i)
+			maskCoverByte(out, i+1)
+			i += 2
+			continue
+		}
+		if seg[i] == '}' && i+1 < end-1 && seg[i+1] == '}' {
+			maskCoverByte(out, i)
+			maskCoverByte(out, i+1)
+			i += 2
+			continue
+		}
+		if seg[i] != '{' {
+			maskCoverByte(out, i)
+			i++
+			continue
+		}
+		exprEnd := coverInterpExprEnd(seg, i, end)
+		if exprEnd <= i+1 {
+			maskCoverByte(out, i)
+			i++
+			continue
+		}
+		copy(out[i+1:exprEnd-1], maskLogosForGoScanner(seg[i+1:exprEnd-1]))
+		i = exprEnd
+	}
+}
+
+func coverInterpExprEnd(seg []byte, open, limit int) int {
+	depth := 1
+	for i := open + 1; i < limit; {
+		if i+1 < limit && seg[i] == '$' && (seg[i+1] == '"' || seg[i+1] == '`') {
+			i = coverInterpLitEnd(seg, i+1)
+			continue
+		}
+		switch seg[i] {
+		case '"', '\'', '`':
+			i = coverGoLitEnd(seg, i)
+		case '/':
+			if i+1 < limit && (seg[i+1] == '/' || seg[i+1] == '*') {
+				i = coverCommentEnd(seg, i)
+			} else {
+				i++
+			}
+		case '{':
+			depth++
+			i++
+		case '}':
+			depth--
+			i++
+			if depth == 0 {
+				return i
+			}
+		default:
+			i++
+		}
+	}
+	return -1
+}
+
+func maskCoverByte(out []byte, off int) {
+	if out[off] != '\n' {
+		out[off] = ' '
+	}
 }
 
 func coverInterpLitEnd(seg []byte, off int) int {
@@ -1074,4 +1199,139 @@ func coverGoLitEnd(seg []byte, off int) int {
 		}
 	}
 	return len(seg)
+}
+
+func coverConstBool(e syntax.Expr) (bool, bool) {
+	v, ok := coverConstValue(e)
+	if !ok || v.Kind() != constant.Bool {
+		return false, false
+	}
+	return constant.BoolVal(v), true
+}
+
+func coverConstValue(e syntax.Expr) (value constant.Value, ok bool) {
+	defer func() {
+		if recover() != nil {
+			value = nil
+			ok = false
+		}
+	}()
+	switch n := e.(type) {
+	case *syntax.Name:
+		switch n.Value {
+		case "true":
+			return constant.MakeBool(true), true
+		case "false":
+			return constant.MakeBool(false), true
+		}
+	case *syntax.BasicLit:
+		var kind token.Token
+		switch n.Kind {
+		case syntax.IntLit:
+			kind = token.INT
+		case syntax.FloatLit:
+			kind = token.FLOAT
+		case syntax.ImagLit:
+			kind = token.IMAG
+		case syntax.RuneLit:
+			kind = token.CHAR
+		case syntax.StringLit:
+			kind = token.STRING
+		default:
+			return nil, false
+		}
+		value := constant.MakeFromLiteral(n.Value, kind, 0)
+		return value, value != nil
+	case *syntax.ParenExpr:
+		return coverConstValue(n.X)
+	case *syntax.Operation:
+		op, ok := coverConstToken(n.Op)
+		if !ok {
+			return nil, false
+		}
+		x, ok := coverConstValue(n.X)
+		if !ok {
+			return nil, false
+		}
+		if n.Y == nil {
+			value := constant.UnaryOp(op, x, 0)
+			return value, value != nil
+		}
+		if n.Op == syntax.AndAnd || n.Op == syntax.OrOr {
+			if x.Kind() != constant.Bool {
+				return nil, false
+			}
+			xbool := constant.BoolVal(x)
+			if n.Op == syntax.AndAnd && !xbool {
+				return constant.MakeBool(false), true
+			}
+			if n.Op == syntax.OrOr && xbool {
+				return constant.MakeBool(true), true
+			}
+		}
+		y, ok := coverConstValue(n.Y)
+		if !ok {
+			return nil, false
+		}
+		switch n.Op {
+		case syntax.Eql, syntax.Neq, syntax.Lss, syntax.Leq, syntax.Gtr, syntax.Geq:
+			return constant.MakeBool(constant.Compare(x, op, y)), true
+		case syntax.Shl, syntax.Shr:
+			shift, ok := constant.Uint64Val(y)
+			if !ok || uint64(uint(shift)) != shift {
+				return nil, false
+			}
+			value := constant.Shift(x, op, uint(shift))
+			return value, value != nil
+		}
+		value := constant.BinaryOp(x, op, y)
+		return value, value != nil
+	}
+	return nil, false
+}
+
+func coverConstToken(op syntax.Operator) (token.Token, bool) {
+	switch op {
+	case syntax.Not:
+		return token.NOT, true
+	case syntax.OrOr:
+		return token.LOR, true
+	case syntax.AndAnd:
+		return token.LAND, true
+	case syntax.Eql:
+		return token.EQL, true
+	case syntax.Neq:
+		return token.NEQ, true
+	case syntax.Lss:
+		return token.LSS, true
+	case syntax.Leq:
+		return token.LEQ, true
+	case syntax.Gtr:
+		return token.GTR, true
+	case syntax.Geq:
+		return token.GEQ, true
+	case syntax.Add:
+		return token.ADD, true
+	case syntax.Sub:
+		return token.SUB, true
+	case syntax.Or:
+		return token.OR, true
+	case syntax.Xor:
+		return token.XOR, true
+	case syntax.Mul:
+		return token.MUL, true
+	case syntax.Div:
+		return token.QUO, true
+	case syntax.Rem:
+		return token.REM, true
+	case syntax.And:
+		return token.AND, true
+	case syntax.AndNot:
+		return token.AND_NOT, true
+	case syntax.Shl:
+		return token.SHL, true
+	case syntax.Shr:
+		return token.SHR, true
+	}
+	return token.ILLEGAL, false
 }

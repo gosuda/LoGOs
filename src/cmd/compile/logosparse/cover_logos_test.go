@@ -1,0 +1,221 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package logosparse
+
+import (
+	"bytes"
+	"fmt"
+	"strings"
+	"testing"
+
+	"cmd/compile/internal/syntax"
+	"cmd/internal/edit"
+)
+
+type coverCounterRange struct {
+	start, end, numStmt int
+}
+
+func annotateCoverForTest(t *testing.T, src string) (string, []coverCounterRange) {
+	t.Helper()
+	content := []byte(src)
+	edits := edit.NewBuffer(content)
+	var ranges []coverCounterRange
+	counter := 0
+	h := &CoverHooks{
+		Content:     content,
+		PkgName:     "p",
+		Mode:        "set",
+		Granularity: "perblock",
+		Insert:      edits.Insert,
+		Replace:     edits.Replace,
+		NewCounter: func(startOff, endOff, numStmt int) string {
+			ranges = append(ranges, coverCounterRange{startOff, endOff, numStmt})
+			text := fmt.Sprintf("coverCounter%d = 1", counter)
+			counter++
+			return text
+		},
+	}
+	advanced, err := AnnotateCover("test.lgo", h, true, nil)
+	if err != nil {
+		t.Fatalf("AnnotateCover error: %v", err)
+	}
+	if advanced {
+		t.Fatalf("AnnotateCover unexpectedly reports only advanced syntax")
+	}
+	return edits.String(), ranges
+}
+
+func parseLoGOsForTest(t *testing.T, out string) {
+	t.Helper()
+	var first error
+	errh := func(err error) {
+		if first == nil {
+			first = err
+		}
+	}
+	_, err := syntax.Parse(syntax.NewFileBase("test.lgo"), bytes.NewReader([]byte(out)), errh, nil, syntax.CheckBranches|syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("instrumented source does not parse: %v\n%s", err, out)
+	}
+	if first != nil {
+		t.Fatalf("instrumented source does not parse: %v\n%s", first, out)
+	}
+}
+
+func TestAnnotateCoverParsesAfterControlBeforeDecl(t *testing.T) {
+	src := `package p
+
+func f(x int) int {
+	if x > 0 {
+		println(x)
+	}
+	var result = 1
+	if result == 0 {
+		println(result)
+	}
+	values := []int{0}
+	values[0:1][0] = result
+	return values[0]
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+}
+
+func TestAnnotateCoverParsesAfterControlBeforeLabel(t *testing.T) {
+	src := `package p
+
+func f(x int) int {
+	result := 0
+	if x > 0 {
+		println(x)
+	}
+done:
+	result++
+	if result < 2 {
+		goto done
+	}
+	return result
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+}
+
+func TestAnnotateCoverParsesElseAdjacentComment(t *testing.T) {
+	src := `package p
+
+func f(x bool) int {
+	if x {
+		return 1
+	} else/* fallback */ {
+		return 0
+	}
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+}
+
+func TestAnnotateCoverGroupParentStatements(t *testing.T) {
+	src := `package p
+
+func f() {
+	go group (nil) {
+		go {
+			println(1)
+		}
+		println(2)
+	}
+}
+`
+	_, ranges := annotateCoverForTest(t, src)
+	parent := strings.Index(src, "println(2)")
+	for _, r := range ranges {
+		if r.start <= parent && parent < r.end {
+			return
+		}
+	}
+	t.Fatalf("no coverage unit contains the group parent statement at offset %d: %#v", parent, ranges)
+}
+
+func TestAnnotateCoverInterpolatedIfElse(t *testing.T) {
+	src := `package p
+
+func f(flag bool) string {
+	return $"value={{x}}:{func() int { if flag { return 1 } else { return 2 } }()}"
+}
+`
+	out, ranges := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	for _, text := range []string{"return 1", "return 2"} {
+		off := strings.Index(src, text)
+		found := false
+		for _, r := range ranges {
+			if r.start <= off && off < r.end && r.numStmt > 0 {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("no statement-bearing coverage unit contains interpolated %q at offset %d: %#v", text, off, ranges)
+		}
+	}
+}
+
+func TestAnnotateCoverInterpolatedElseIf(t *testing.T) {
+	src := `package p
+
+func f(n int) string {
+	return $"{func() int { if n == 0 { return 1 } else if n == 1 { return 2 }; return 3 }()}"
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	if !strings.Contains(out, "/*logos:cover-else-if*/{") {
+		t.Fatalf("synthetic else-if wrapper lost its marker:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverConstIfNumericComparisonDropsDeadBranch(t *testing.T) {
+	src := `package p
+
+func f() {
+	const if 1<<1 == 3 {
+		println(1)
+	} else {
+		println(2)
+	}
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	thenOff := strings.Index(out, "const if")
+	printlnOne := strings.Index(out, "println(1)")
+	if strings.Contains(out[thenOff:printlnOne], "coverCounter") {
+		t.Fatalf("dead const-if then branch received a counter:\n%s", out)
+	}
+}
+
+func TestAnnotateCoverConstIfDropsDeadBranch(t *testing.T) {
+	src := `package p
+
+func f() {
+	const if true {
+		println(1)
+	} else {
+		println(2)
+	}
+}
+`
+	out, _ := annotateCoverForTest(t, src)
+	parseLoGOsForTest(t, out)
+	elseOff := strings.Index(out, "else")
+	deadEnd := strings.Index(out[elseOff:], "println(2)") + elseOff
+	if strings.Contains(out[elseOff:deadEnd], "coverCounter") {
+		t.Fatalf("dead const-if branch received a counter:\n%s", out)
+	}
+}

@@ -242,6 +242,55 @@ func Format(items []int, fail func() error) (string, error) {
 	msg := $"sum={{ok}}:{mapped}"
 	return msg, nil
 }
+
+func DeclAfterIf(x int) int {
+	if x > 0 {
+		x++
+	}
+	var result = x
+	values := []int{0}
+	values[0:1][0] = result
+	return values[0]
+}
+
+func LabelAfterIf(x int) int {
+	result := 0
+	if x <= 0 {
+		goto done
+	}
+	result++
+done:
+	result++
+	return result
+}
+
+func ElseComment(x bool) int {
+	if x {
+		return 1
+	} else/* fallback */ {
+		return 0
+	}
+}
+
+func InterpolatedBranch(n int) string {
+	return $"{func() int { if n == 0 { return 1 } else if n == 1 { return 2 }; return 3 }()}"
+}
+
+func ConstDead() int {
+	const if true {
+		return 1
+	} else {
+		return 2
+	}
+}
+
+func NumericConstDead() int {
+	const if 1 == 2 {
+		return 1
+	} else {
+		return 2
+	}
+}
 -- m/rich/rich_test.lgo --
 package rich
 
@@ -267,6 +316,36 @@ func TestRichClassify(t *testing.T) {
 	}
 	if Classify(some) != "val=5" {
 		t.Fatal("bad some")
+	}
+}
+
+func TestDeclCoveragePositions(t *testing.T) {
+	if DeclAfterIf(-1) != -1 || DeclAfterIf(1) != 2 {
+		t.Fatal("bad declaration result")
+	}
+}
+
+func TestLabelCoveragePositions(t *testing.T) {
+	if LabelAfterIf(-1) != 1 || LabelAfterIf(1) != 2 {
+		t.Fatal("bad label result")
+	}
+}
+
+func TestElseCoveragePositions(t *testing.T) {
+	if ElseComment(true) != 1 || ElseComment(false) != 0 {
+		t.Fatal("bad else result")
+	}
+}
+
+func TestInterpolationCoveragePositions(t *testing.T) {
+	if InterpolatedBranch(0) != "1" || InterpolatedBranch(1) != "2" || InterpolatedBranch(2) != "3" {
+		t.Fatal("bad interpolation result")
+	}
+}
+
+func TestConstIfCoveragePositions(t *testing.T) {
+	if ConstDead() != 1 || NumericConstDead() != 2 {
+		t.Fatal("bad const-if result")
 	}
 }
 
