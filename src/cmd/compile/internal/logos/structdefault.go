@@ -1669,7 +1669,7 @@ func (w ctWalker) ctStructSpread(lit *syntax.CompositeLit, typ types2.Type, defa
 		Type: at(&syntax.FuncType{ResultList: []*syntax.Field{ret}}, pos),
 		Body: blockEndingAt(pos, lit.Rbrace, body),
 	}, pos)
-	return callOf(pos, fn, nil)
+	return callOf(pos, fn, nil), nil
 }
 
 func (w ctWalker) ctStructSpreadSelfUpdate(s *syntax.AssignStmt) ([]syntax.Stmt, bool) {
