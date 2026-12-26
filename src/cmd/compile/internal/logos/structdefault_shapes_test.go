@@ -144,3 +144,21 @@ func main() {
 `
 	runStructDefaultLowerings(t, src, "ok generic alias defaults\n")
 }
+
+func TestStructDefaultShadowedAnyConstraint(t *testing.T) {
+	const src = `package main
+
+const any = 0
+type row = struct { N int = 17 }
+type Rows[T comparable] []row
+
+func main() {
+	rows := Rows[int]{{}}
+	if rows[0].N != 17 {
+		panic("shadowed any changed the external default factory constraint")
+	}
+	println("ok shadowed any defaults")
+}
+`
+	runStructDefaultLowerings(t, src, "ok shadowed any defaults\n")
+}

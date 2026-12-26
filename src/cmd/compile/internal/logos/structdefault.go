@@ -418,7 +418,7 @@ func blankDeclTypeParams(td *syntax.TypeDecl) string {
 	}
 	params := make([]string, len(td.TParamList))
 	for i := range td.TParamList {
-		params[i] = blankTypeParam(i) + " any"
+		params[i] = blankTypeParam(i) + " interface{}"
 	}
 	return "[" + strings.Join(params, ", ") + "]"
 }
