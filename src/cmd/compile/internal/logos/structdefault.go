@@ -401,6 +401,39 @@ type strippedFieldDefault struct {
 	fd   *syntax.FieldDefault
 }
 
+func structInTypeDecl(st *syntax.StructType, td *syntax.TypeDecl) bool {
+	found := false
+	syntax.Inspect(td.Type, func(n syntax.Node) bool {
+		if n == st {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func blankDeclTypeParams(td *syntax.TypeDecl) string {
+	if len(td.TParamList) == 0 {
+		return ""
+	}
+	params := make([]string, len(td.TParamList))
+	for i := range td.TParamList {
+		params[i] = blankTypeParam(i) + " any"
+	}
+	return "[" + strings.Join(params, ", ") + "]"
+}
+
+func blankDeclTypeArgs(td *syntax.TypeDecl) string {
+	if len(td.TParamList) == 0 {
+		return ""
+	}
+	args := make([]string, len(td.TParamList))
+	for i := range td.TParamList {
+		args[i] = blankTypeParam(i)
+	}
+	return "[" + strings.Join(args, ", ") + "]"
+}
+
 func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syntax.FieldDefault]bool, typeNames map[*syntax.StructType]*syntax.TypeDecl) {
 	plan := fl.pkg.defaultFactoryPlan()
 	td := typeNames[st]
@@ -435,7 +468,21 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 		if ownerDecl == nil || ownerDecl.Name == nil {
 			return
 		}
+		// A struct declared outside its generic container cannot spell the
+		// container's type parameters. Its generated factory needs only the
+		// same arity, so unconstrained synthetic parameters cannot capture a
+		// constant or import of the struct's declaration file.
+		external := elem.decl != nil && !structInTypeDecl(st, ownerDecl)
 		var tparams, targs string
+		if len(ownerDecl.TParamList) != 0 {
+			if external {
+				tparams = blankDeclTypeParams(ownerDecl)
+				targs = blankDeclTypeArgs(ownerDecl)
+			} else {
+				tparams = declTypeParams(ownerDecl)
+				targs = declTypeArgs(ownerDecl)
+			}
+		}
 		var private strings.Builder
 		for _, item := range fields {
 			fd := item.fd
@@ -449,18 +496,12 @@ func (fl *fileLower) stripFieldDefaults(st *syntax.StructType, stripped map[*syn
 				continue
 			}
 			if elem.decl != nil && !token.IsExported(item.name) {
-				if private.Len() == 0 {
-					targs = declTypeArgs(ownerDecl)
-				}
 				private.WriteString("\t_logos_value.")
 				private.WriteString(item.name)
 				private.WriteString(" = ")
 				private.WriteString(fname)
 				private.WriteString(targs)
 				private.WriteString("()\n")
-			}
-			if tparams == "" && len(ownerDecl.TParamList) != 0 {
-				tparams = declTypeParams(ownerDecl)
 			}
 			target := fl.pkg.info.TypeOf(fd.Type)
 			result := fl.defaultTypeText(target, syntax.Pos{})

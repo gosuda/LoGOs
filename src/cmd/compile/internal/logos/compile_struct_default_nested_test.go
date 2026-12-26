@@ -101,8 +101,11 @@ type row = struct {
 `)
 	mustWrite("producer/containers.lgo", `package producer
 
+import "cmp"
+
 type RowsA []row
 type RowsB map[string]row
+type RowsC[Seed cmp.Ordered] []row
 type Grid [][]*struct {
 	V      int = secret + 4
 	hidden int = hiddenSeed + 2
@@ -127,13 +130,14 @@ func main() {
 	a := producer.RowsA{{}, {N: 42}}
 	a[0].Tags[0] = 88
 	b := producer.RowsB{"k": {}}
+	c := producer.RowsC[int]{{}}
 	bk, _ := b["k"]
 	g := producer.Grid{{{}}}
 	g00 := g[0][0]
 	if g00 == nil {
 		panic("nil grid cell")
 	}
-	fmt.Println(a[0].N, a[1].N, a[1].Tags[0], producer.HiddenA(a), bk.N, producer.HiddenB(b, "k"), g00.V, producer.HiddenGrid(g))
+	fmt.Println(a[0].N, a[1].N, a[1].Tags[0], producer.HiddenA(a), bk.N, producer.HiddenB(b, "k"), g00.V, producer.HiddenGrid(g), c[0].N)
 }
 `)
 
@@ -150,7 +154,7 @@ func main() {
 		}
 		return strings.TrimSpace(string(out))
 	}
-	const want = "17 42 17 23 17 23 21 25"
+	const want = "17 42 17 23 17 23 21 25 17"
 	t.Run("native", func(t *testing.T) {
 		if got := run(t, dir, logosTool, "run", "-p=1", "-buildvcs=false", "."); got != want {
 			t.Fatalf("native output = %q, want %q", got, want)
