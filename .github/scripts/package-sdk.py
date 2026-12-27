@@ -621,7 +621,7 @@ def publish_release(
         "bin/bootstrap/logos for the self-hosted driver built at -O=3. On Windows both end in .exe. "
         f"Keep the SDK together. Based on Go 1.27.5. {smoke_label} was smoke-tested; other targets were "
         "cross-compiled and inspected. These checks cover the full SDK archives only. Verify downloads against SHA256SUMS. "
-        "The logos-<version>-* archives are the full SDK. The logos-go-* (built by Go) and logos-bootstrap-* "
+        "The `logos-<version>-*` archives are the full SDK. The logos-go-* (built by Go) and logos-bootstrap-* "
         "(self-hosted, -O=3) archives hold only the logos binary and LICENSE; set GOROOT to the matching full SDK."
     )
 

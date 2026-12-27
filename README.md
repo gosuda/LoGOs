@@ -51,7 +51,7 @@ Download [SHA256SUMS for v0.2.0](https://github.com/gosuda/LoGOs/releases/downlo
 
 The same release also has binary-only archives `logos-go-0.2.0-<os>-<arch>` (built by Go) and `logos-bootstrap-0.2.0-<os>-<arch>` (built by LoGOs itself at -O=3), `.tar.gz` or `.zip` on Windows, holding only `logos` and LICENSE; they need `GOROOT` set to an extracted SDK of the same version.
 
-For the [latest release](https://github.com/gosuda/LoGOs/releases/latest), choose a `logos-0.` SDK archive, not **Source code**. The [v0.2.0 release notes](https://github.com/gosuda/LoGOs/releases/tag/v0.2.0) list Linux x86-64 as smoke-tested. The other builds were cross-compiled and inspected.
+For the [latest release](https://github.com/gosuda/LoGOs/releases/latest), choose a `logos-0.` SDK archive, not **Source code**. The [v0.2.0 release notes](https://github.com/gosuda/LoGOs/releases/tag/v0.2.0) list Linux x86-64 as smoke-tested. The other SDK builds were cross-compiled and inspected.
 
 **Linux x86-64:** open Bash in the folder with both downloads. The commands use `awk`, `sha256sum`, and `tar`. They install into a new directory and set `PATH` only for this shell.
 
