@@ -54,15 +54,17 @@ func (check *Checker) logosComptimeCall(x *operand, call *syntax.CallExpr) bool 
 		}
 	}
 	switch {
-	case (fname == "IsStruct" || fname == "IsArray" || fname == "IsInterface") && check.logosPred.depth > 0 && check.logosTypeKind(x, call, fname):
+	case isLogosTypeKindPred(fname) && check.logosPred.depth > 0 && check.logosTypeKind(x, call, fname):
 		return true
 	case isLogosLayoutName(fname) && check.logosLayoutCall(x, call, fname):
 		return true
+	case isLogosMetaName(fname) && check.logosMetaCall(x, call, fname):
+		return true
 	case fname == "TypeOf" && check.logosTypeOfCall(x, call):
 		return true
-	case fname == "Fields", fname == "IsStruct", fname == "IsArray", fname == "IsInterface", fname == "TypeOf",
+	case fname == "Fields", isLogosTypeKindPred(fname), fname == "TypeOf",
 		fname == "Len", fname == "SizeOf", fname == "AlignOf", fname == "HasPointers",
-		fname == "HasUnexported":
+		fname == "HasUnexported", isLogosMetaName(fname):
 		check.errorf(syntax.StartPos(call), InvalidPkgUse, "[comptime::runtime_use] comptime.%s is compile-time only", fname)
 	// Invariant (deferred error): Error messages go out through a
 	// deferred check reading the checked constant, keeping per-line matching.
@@ -80,14 +82,9 @@ func (check *Checker) logosComptimeValueUse(e *syntax.SelectorExpr, obj Object) 
 	check.errorf(syntax.StartPos(e), InvalidPkgUse, "[comptime::runtime_use] comptime.%s is compile-time only", fname)
 }
 
-// logosTypeKind answers IsStruct, IsArray and IsInterface in a const-if
-// condition. A concrete X gives an untyped boolean constant. An X that
-// logosComptimeUnknown reports, such as a type parameter, the unbound
-// field type of a const for, or a comptime.Elem over either, even under
-// transparent const-view or read-only wrappers, gives a boolean value
-// that is not a constant: the answer is per instantiation, so the
-// condition is deferred to the copies. It reports false for any other
-// call shape, which the normal check then rejects.
+// logosTypeKind answers IsStruct, IsArray, IsInterface, IsPointer, IsSlice,
+// and IsMap in a const-if condition. A concrete X gives an untyped boolean
+// constant.
 func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name string) bool {
 	idx, ok := call.Fun.(*syntax.IndexExpr)
 	if !ok || len(call.ArgList) != 0 {
@@ -98,11 +95,6 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 		return false
 	}
 	targ := check.varType(targs[0])
-	// A read-only view names its element: `const T` depends on the
-	// parameter T, so a predicate on it waits for instantiation like a
-	// bare T does. Deciding on the wrapper would fold the constraint
-	// interface for IsInterface, or miss the struct for IsStruct, before
-	// any copy sees a concrete type.
 	for {
 		u := Unalias(targ)
 		if cv, ok := u.(*ConstView); ok {
@@ -120,6 +112,11 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 	case !isValid(targ):
 		x.invalidate()
 	case logosComptimeUnknown(targ):
+		if name == "IsPointer" || name == "IsSlice" || name == "IsMap" {
+			check.errorf(targs[0], InvalidTypeArg, "[comptime::not_concrete] comptime.%s requires a concrete type argument, have %s", name, targ)
+			x.invalidate()
+			return true
+		}
 		x.mode_ = value
 		x.typ_ = Typ[Bool]
 		if check.logosPred.calls == nil {
@@ -135,6 +132,12 @@ func (check *Checker) logosTypeKind(x *operand, call *syntax.CallExpr, name stri
 			matches = logosComptimeArray(targ) != nil
 		case "IsInterface":
 			matches = logosInterfaceType(targ)
+		case "IsPointer":
+			matches = logosComptimePointer(targ)
+		case "IsSlice":
+			matches = logosComptimeSlice(targ)
+		case "IsMap":
+			matches = logosComptimeMap(targ)
 		default:
 			panic("unexpected comptime type-kind predicate")
 		}
@@ -208,14 +211,6 @@ func (check *Checker) logosTypeOfCall(x *operand, call *syntax.CallExpr) bool {
 	return true
 }
 
-// logosPredOnly reports whether every non-constant leaf of the condition
-// e is one of the deferred predicate calls. The connectives `!`, `&&`,
-// `||`, `==`, `!=` and parentheses are looked through; a constant leaf
-// is a typed constant recorded in Info.Types or an untyped constant
-// still waiting in the untyped table. Short-circuit constants do not
-// fold here: `true || p` stays deferred and the copies fold it per
-// instantiation, so no constant branch is ever proven from a deferred
-// predicate.
 func (check *Checker) logosPredOnly(e syntax.Expr, calls map[*syntax.CallExpr]bool) bool {
 	switch e := e.(type) {
 	case *syntax.ParenExpr:
@@ -233,10 +228,6 @@ func (check *Checker) logosPredOnly(e syntax.Expr, calls map[*syntax.CallExpr]bo
 	return check.logosConstLeaf(e)
 }
 
-// logosChecked returns the type and constant value recorded for e: the
-// Info.Types entry when that map exists, else the syntax-node store the
-// compiler fills (Info.TypeOf reads the same two places). ok is false
-// when nothing is recorded.
 func (check *Checker) logosChecked(e syntax.Expr) (Type, constant.Value, bool) {
 	if m := check.Info.Types; m != nil {
 		tv, ok := m[e]
@@ -250,7 +241,6 @@ func (check *Checker) logosChecked(e syntax.Expr) (Type, constant.Value, bool) {
 	return nil, nil, false
 }
 
-// logosConstLeaf reports whether e was checked to a constant.
 func (check *Checker) logosConstLeaf(e syntax.Expr) bool {
 	if _, val, ok := check.logosChecked(e); ok && val != nil {
 		return true
@@ -259,56 +249,24 @@ func (check *Checker) logosConstLeaf(e syntax.Expr) bool {
 	return ok && info.val != nil
 }
 
-// logosComptimeError defers a comptime.Error call: the message is read
-// from the checked argument. A call inside a generic function is left
-// for the per-instantiation expansion (M7-S3 lowering reports it); a
-// call in a dead const-if branch (M7-S1) is silent; any other live call
-// with a constant message fails with that message, and a
-// non-constant message fails as not constant.
-// logosComptimeInGeneric reports whether the call sits inside a generic
-// function declaration: only declarations with a function type-parameter
-// list get per-instantiation copies, so only those defer and the copies
-// answer. A method of a generic type with no function type parameters
-// is never copied, so a call there answers eagerly at the first check
-// and the diagnostic cannot vanish. It reads the declaration stack, not
-// a global, so lowered rechecks (fresh checkers sharing Info) decide
-// from their own concrete copies.
 func (check *Checker) logosComptimeInGeneric() bool {
-	// Invariant (instance): a concrete instantiation analysis answers
-	// comptime calls directly; its signature has no type parameters.
 	if check.logosCtSubst != nil {
 		return false
 	}
-	// Invariant (innermost decl): the current signature's own function
-	// type parameters defer the call to per-instantiation copies.
 	if check.sig != nil && check.sig.TypeParams().Len() > 0 {
 		return true
 	}
 	for _, sig := range check.logosFuncSigs {
-		// Invariant (enclosing decl): an outer generic function
-		// declaration defers the call too; its copy answers per
-		// instantiation.
 		if sig != nil && sig.TypeParams().Len() > 0 {
 			return true
 		}
 	}
-	// Invariant (concrete): no enclosing function type parameters means
-	// the first check answers directly.
 	return false
 }
 
 func (check *Checker) logosComptimeError(call *syntax.CallExpr) {
-	// Invariant (deferral): generic instantiations answer per copy.
 	generic := check.logosComptimeInGeneric()
-	// Invariant (dead silence): M7-S1 dead-branch membership is the
-	// first-check Info proof, shared with lowered rechecks.
 	dead := check.logosDead(check.logosCurStmt) || check.logosCtDeclCheck
-	// Invariant (switch-tail silence): in an instance outside a const-for
-	// iteration, an Error after a const switch whose selected case
-	// terminates cannot be reached, so it stays silent while the tail
-	// itself is still type-checked for other errors. The verdict is
-	// recorded for lowering, which erases exactly the calls the
-	// instance check silenced instead of redoing termination analysis.
 	switchTail := check.logosErrorAfterTerminatingSwitch()
 	var arg syntax.Expr
 	if len(call.ArgList) == 1 {
@@ -321,32 +279,20 @@ func (check *Checker) logosComptimeError(call *syntax.CallExpr) {
 		check.Info.LogosCtSilentError[call] = true
 	}
 	check.later(func() {
-		// Invariant (no double report): malformed, generic-deferred,
-		// or dead-branch calls stay silent here.
 		if arg == nil || generic || dead {
 			return
 		}
 		typ, val, ok := check.logosChecked(arg)
-		// Invariant (typed-mirror): untyped or non-string arguments
-		// keep the normal check's diagnostic, never a second one.
 		if !ok || !isValid(typ) || !isString(typ) {
 			return
 		}
-		// Invariant (constant obligation): a live non-constant message
-		// fails as not constant without weakening the text. The tail
-		// rule silences only the requested message, never this check.
 		if val == nil || val.Kind() != constant.String {
 			check.error(arg.Pos(), InvalidConstInit, "[comptime::error_not_constant] comptime.Error needs a constant message")
 			return
 		}
-		// Invariant (switch-tail silence): a constant message after a
-		// terminating const switch stays silent.
 		if switchTail {
 			return
 		}
-		// Invariant (live error): a live constant message fails with its text.
-		// Inside an instance analysis the diagnostic points at the
-		// instantiation site so errorcheck fixtures name the caller.
 		at := arg.Pos()
 		if check.logosCtSubst != nil && len(check.logosCtPos) > 0 {
 			at = check.logosCtPos[len(check.logosCtPos)-1]
@@ -355,13 +301,6 @@ func (check *Checker) logosComptimeError(call *syntax.CallExpr) {
 	}).describef(call, "comptime.Error %s", call.Pos())
 }
 
-// logosErrorAfterTerminatingSwitch reports whether the Error call under
-// check sits after a const switch whose selected case terminates, in an
-// instance outside a const-for iteration. The switch and the Error share
-// one statement list: a block or a switch, select, or const-switch clause
-// body. The tail itself is still type-checked for other errors; only the
-// Error is silent. Labels between the switch and the Error keep it live,
-// since a jump can reach it.
 func (check *Checker) logosErrorAfterTerminatingSwitch() bool {
 	if check.logosCtSubst == nil || check.logosCtDeclCheck || check.logosFieldBind != nil {
 		return false
@@ -421,18 +360,12 @@ func (check *Checker) logosErrorAfterTerminatingSwitch() bool {
 			return false
 		}
 		if cs, ok := list[i].(*syntax.ConstSwitchStmt); ok {
-			// An earlier terminating switch already keeps control from
-			// reaching the tail, so a nearer switch that does not
-			// terminate must not erase it. Keep scanning past it.
 			if check.logosTerminatingConstSwitch(cs) {
 				return true
 			}
 			continue
 		}
 		if check.isTerminating(list[i], "") {
-			// An ordinary terminator also keeps control from reaching
-			// the tail, so keep scanning past it for an earlier
-			// terminating switch. Labels still end the scan above.
 			continue
 		}
 	}

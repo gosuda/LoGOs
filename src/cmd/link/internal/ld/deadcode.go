@@ -30,14 +30,20 @@ type deadcodePass struct {
 	reflectSeen        bool               // whether we have seen a reflect method call
 	dynlink            bool
 
-	methodsigstmp []methodsig // scratch buffer for decoding method signatures
-	pkginits      []loader.Sym
-	mapinitnoop   loader.Sym
-	traceOff      *traceOffPlan
+	methodsigstmp        []methodsig // scratch buffer for decoding method signatures
+	pkginits             []loader.Sym
+	mapinitnoop          loader.Sym
+	traceOff             *traceOffPlan
+	logosReflectOpt      bool
+	reflectAnySeen       bool
+	reflectMethodSigSeen bool
+	pendingMethodSigs    []logosPendingTypeEdge
+	pendingChildIface    []logosPendingTypeEdge
 }
 
 func (d *deadcodePass) init() {
 	d.ldr.InitReachable()
+	d.logosInitReflectOpt()
 	d.ifaceMethod = make(map[methodsig]bool)
 	d.genericIfaceMethod = make(map[string]bool)
 	if buildcfg.Experiment.FieldTrack {
@@ -142,6 +148,7 @@ func (d *deadcodePass) flood() {
 		// Methods may be called via reflection. Give up on static analysis,
 		// and mark all exported methods of all reachable types as reachable.
 		d.reflectSeen = d.reflectSeen || d.ldr.IsReflectMethod(symIdx)
+		d.logosObserveSym(symIdx)
 
 		isgotype := d.ldr.IsGoType(symIdx)
 		relocs := d.ldr.Relocs(symIdx)
@@ -188,19 +195,7 @@ func (d *deadcodePass) flood() {
 				}
 				if usedInIface {
 					methods = append(methods, methodref{src: symIdx, r: i})
-					// The method descriptor is itself a type descriptor, and
-					// it can be used to reach other types, e.g. by using
-					// reflect.Type.Method(i).Type.In(j). We need to traverse
-					// its child types with UsedInIface set. (See also the
-					// comment below.)
-					rs := r.Sym()
-					if !d.ldr.AttrUsedInIface(rs) {
-						d.ldr.SetAttrUsedInIface(rs, true)
-						if d.ldr.AttrReachable(rs) {
-							d.ldr.SetAttrReachable(rs, false)
-							d.mark(rs, symIdx)
-						}
-					}
+					d.logosNoteMethodSig(symIdx, r.Sym())
 				}
 				i += 2
 				continue
@@ -263,18 +258,7 @@ func (d *deadcodePass) flood() {
 			if d.traceOff != nil && t.IsDirectCall() && d.traceOff.stubs[rs] != 0 {
 				continue
 			}
-			if isgotype && usedInIface && d.ldr.IsGoType(rs) && !d.ldr.AttrUsedInIface(rs) {
-				// If a type is converted to an interface, it is possible to obtain an
-				// interface with a "child" type of it using reflection (e.g. obtain an
-				// interface of T from []chan T). We need to traverse its "child" types
-				// with UsedInIface attribute set.
-				// When visiting the child type (chan T in the example above), it will
-				// have UsedInIface set, so it in turn will mark and (re)visit its children
-				// (e.g. T above).
-				// We unset the reachable bit here, so if the child type is already visited,
-				// it will be visited again.
-				// Note that a type symbol can be visited at most twice, one without
-				// UsedInIface and one with. So termination is still guaranteed.
+			if isgotype && usedInIface && d.ldr.IsGoType(rs) && !d.ldr.AttrUsedInIface(rs) && d.logosShouldMarkChildIface(symIdx, rs) {
 				d.ldr.SetAttrUsedInIface(rs, true)
 				d.ldr.SetAttrReachable(rs, false)
 			}
@@ -398,52 +382,18 @@ func (d *deadcodePass) dumpDepAddFlags(name string, symIdx loader.Sym) string {
 
 func (d *deadcodePass) markMethod(m methodref) {
 	relocs := d.ldr.Relocs(m.src)
-	d.mark(relocs.At(m.r).Sym(), m.src)
+	mtyp := relocs.At(m.r).Sym()
+	if d.reflectMethodSigSeen && !d.ldr.AttrUsedInIface(mtyp) {
+		d.ldr.SetAttrUsedInIface(mtyp, true)
+		if d.ldr.AttrReachable(mtyp) {
+			d.ldr.SetAttrReachable(mtyp, false)
+		}
+	}
+	d.mark(mtyp, m.src)
 	d.mark(relocs.At(m.r+1).Sym(), m.src)
 	d.mark(relocs.At(m.r+2).Sym(), m.src)
 }
 
-// deadcode marks all reachable symbols.
-//
-// The basis of the dead code elimination is a flood fill of symbols,
-// following their relocations, beginning at *flagEntrySymbol.
-//
-// This flood fill is wrapped in logic for pruning unused methods.
-// All methods are mentioned by relocations on their receiver's *rtype.
-// These relocations are specially defined as R_METHODOFF by the compiler
-// so we can detect and manipulated them here.
-//
-// There are three ways a method of a reachable type can be invoked:
-//
-//  1. direct call
-//  2. through a reachable interface type
-//  3. reflect.Value.Method (or MethodByName), or reflect.Type.Method
-//     (or MethodByName)
-//
-// The first case is handled by the flood fill, a directly called method
-// is marked as reachable.
-//
-// The second case is handled by decomposing all reachable interface
-// types into method signatures. Each encountered method is compared
-// against the interface method signatures, if it matches it is marked
-// as reachable. This is extremely conservative, but easy and correct.
-//
-// The third case is handled by looking for functions that compiler flagged
-// as REFLECTMETHOD. REFLECTMETHOD on a function F means that F does a method
-// lookup with reflection, but the compiler was not able to statically determine
-// the method name.
-//
-// All functions that call reflect.Value.Method or reflect.Type.Method are REFLECTMETHODs.
-// Functions that call reflect.Value.MethodByName or reflect.Type.MethodByName with
-// a non-constant argument are REFLECTMETHODs, too. If we find a REFLECTMETHOD,
-// we give up on static analysis, and mark all exported methods of all reachable
-// types as reachable.
-//
-// If the argument to MethodByName is a compile-time constant, the compiler
-// emits a relocation with the method name. Matching methods are kept in all
-// reachable types.
-//
-// Any unreached text symbols are removed from ctxt.Textp.
 func deadcode(ctxt *Link) {
 	ldr := ctxt.loader
 	d := deadcodePass{ctxt: ctxt, ldr: ldr}
@@ -455,6 +405,10 @@ func deadcode(ctxt *Link) {
 		// Exported methods may satisfy interfaces we don't know
 		// about yet when dynamically linking.
 		d.reflectSeen = true
+	}
+	if d.reflectSeen {
+		d.logosEnableChildIface()
+		d.logosEnableMethodSigs()
 	}
 
 	for {
@@ -510,12 +464,6 @@ func (m methodref) isExported() bool {
 	panic("methodref has no signature")
 }
 
-// decodeMethodSig decodes an array of method signature information.
-// Each element of the array is size bytes. The first 4 bytes is a
-// nameOff for the method name, and the next 4 bytes is a typeOff for
-// the function type.
-//
-// Conveniently this is the layout of both runtime.method and runtime.imethod.
 func (d *deadcodePass) decodeMethodSig(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, relocs *loader.Relocs, off, size, count int) []methodsig {
 	if cap(d.methodsigstmp) < count {
 		d.methodsigstmp = append(d.methodsigstmp[:0], make([]methodsig, count)...)
@@ -529,7 +477,6 @@ func (d *deadcodePass) decodeMethodSig(ldr *loader.Loader, arch *sys.Arch, symId
 	return methods
 }
 
-// Decode the method of interface type symbol symIdx at offset off.
 func (d *deadcodePass) decodeIfaceMethod(ldr *loader.Loader, arch *sys.Arch, symIdx loader.Sym, off int64) methodsig {
 	p := ldr.Data(symIdx)
 	if p == nil {
@@ -545,7 +492,6 @@ func (d *deadcodePass) decodeIfaceMethod(ldr *loader.Loader, arch *sys.Arch, sym
 	return m
 }
 
-// Decode the method name stored in symbol symIdx. The symbol should contain just the bytes of a method name.
 func (d *deadcodePass) decodeGenericIfaceMethod(ldr *loader.Loader, symIdx loader.Sym) string {
 	return ldr.DataString(symIdx)
 }
