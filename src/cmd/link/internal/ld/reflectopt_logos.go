@@ -10,7 +10,7 @@ import (
 	"strings"
 )
 
-var flagLogosReflectOpt = flag.Int("logos.reflectopt", 0, "reflection deadcode pruning: 0=auto (enabled on logos builds), 1=enable, -1=disable")
+var flagLogosReflectOpt = flag.Bool("logos.reflectopt", false, "prune unreachable reflection method signatures, child UsedInIface cascades, and unused typelinks")
 
 type logosPendingTypeEdge struct {
 	parent loader.Sym
@@ -18,13 +18,10 @@ type logosPendingTypeEdge struct {
 }
 
 func logosReflectOptEnabled(ctxt *Link) bool {
-	if ctxt == nil || *flagLogosReflectOpt < 0 {
+	if ctxt == nil || !*flagLogosReflectOpt {
 		return false
 	}
-	if *flagLogosReflectOpt == 0 && *flagLogosCap == "" {
-		return false
-	}
-	if ctxt.DynlinkingGo() || ctxt.canUsePlugins || ctxt.linkShared {
+	if (ctxt.Loaded && ctxt.DynlinkingGo()) || ctxt.canUsePlugins || ctxt.linkShared {
 		return false
 	}
 	switch ctxt.BuildMode {
@@ -148,5 +145,32 @@ func (d *deadcodePass) logosShouldMarkChildIface(parent, child loader.Sym) bool 
 		return true
 	}
 	d.pendingChildIface = append(d.pendingChildIface, logosPendingTypeEdge{parent: parent, child: child})
+	return false
+}
+
+// logosKeepTypelinks reports whether STYPE descriptors must keep their
+// string-sorted typelinks section. Dynamic composite type construction
+// (PointerTo, SliceOf, MapOf, ChanOf, FuncOf, ArrayOf, StructOf) and external
+// reflect.typelinks linkname users pull in runtime.reflect_compiledTypelinks
+// or runtime.reflect_typelinks; when neither is reachable in a static single-
+// module binary, typelinks are unused.
+func logosKeepTypelinks(ctxt *Link) bool {
+	if !logosReflectOptEnabled(ctxt) {
+		return true
+	}
+	ldr := ctxt.loader
+	for _, symName := range []string{
+		"runtime.reflect_compiledTypelinks",
+		"runtime.reflect_typelinks",
+		"reflect.compiledTypelinks",
+		"reflect.typelinks",
+		"reflect.typesByString",
+	} {
+		for _, ver := range []int{0, abiInternalVer} {
+			if s := ldr.Lookup(symName, ver); s != 0 && ldr.AttrReachable(s) {
+				return true
+			}
+		}
+	}
 	return false
 }
