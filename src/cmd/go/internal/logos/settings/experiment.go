@@ -22,7 +22,11 @@ func WasmProfileRequested(logos bool, goarch string) bool {
 
 func PreemptibleDefault(raw, startup string, has, logos bool, goarch string) (wantRaw string, apply bool) {
 	mentioned, _ := preemptibleUserState(startup)
-	want := WasmProfileRequested(logos, goarch) && !mentioned
+	cfgWant := true
+	if logos && Current().PreemptibleLoops != nil {
+		cfgWant = *Current().PreemptibleLoops
+	}
+	want := WasmProfileRequested(logos, goarch) && cfgWant && !mentioned
 	switch {
 	case want && !has:
 		return appendExperiment(raw, preemptibleLoopsExperiment), true
