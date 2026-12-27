@@ -600,10 +600,11 @@ def publish_release(
             raise SystemExit(f"missing required archive {fname} under {dist_dir}")
         actual = sha256_file(fpath)
         receipt = locate_in_dir(dist_dir, receipt_name)
-        if receipt is not None:
-            expected_line = receipt.read_text(encoding="ascii").strip()
-            if expected_line != f"{actual}  {fname}":
-                raise SystemExit(f"digest mismatch for {fname}: {expected_line!r} != '{actual}  {fname}'")
+        if receipt is None:
+            raise SystemExit(f"missing required receipt for {fname} under {dist_dir}")
+        expected_line = receipt.read_text(encoding="ascii").strip()
+        if expected_line != f"{actual}  {fname}":
+            raise SystemExit(f"digest mismatch for {fname}: {expected_line!r} != '{actual}  {fname}'")
         sums_lines.append(f"{actual}  {fname}")
         ctype = "application/zip" if fname.endswith(".zip") else "application/gzip"
         assets_to_upload.append((fpath, ctype, actual))
