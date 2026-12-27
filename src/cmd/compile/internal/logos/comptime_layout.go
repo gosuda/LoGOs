@@ -82,7 +82,7 @@ func (fl *fileLower) predeclaredBoolVisible(pos syntax.Pos, name string) bool {
 		return false
 	}
 	if scope := fl.sortedScopeAt(pos); scope != nil {
-		_, obj := scope.LookupParent(name, pos)
+		obj := scope.LookupParent(name, pos)
 		return obj == want
 	}
 	if fl.pkg != nil && fl.pkg.tpkg != nil && fl.pkg.tpkg.Scope().Lookup(name) != nil {
