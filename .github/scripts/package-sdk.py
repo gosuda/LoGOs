@@ -98,7 +98,23 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def build_one(repo: Path, out_dir: Path, version: str, target: str) -> None:
+def bootstrap_ci() -> None:
+    workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+    boot_go = runner_temp / "go1.27.5-ci"
+    env = {k: v for k, v in os.environ.items() if k not in {"GOROOT", "BASH_ENV"}}
+    env["GOTOOLCHAIN"] = "local"
+    env["GOROOT_BOOTSTRAP"] = str(boot_go)
+    subprocess.run(["./make.bash"], cwd=workspace / "src", env=env, check=True)
+    subprocess.run([str(workspace / "bin/logos"), "version"], cwd=workspace, env=env, check=True)
+    subprocess.run(
+        ["tar", "-czf", str(runner_temp / "host-toolchain.tgz"), "bin", "pkg"],
+        cwd=workspace,
+        check=True,
+    )
+
+
+def build_one(repo: Path, out_dir: Path, version: str, target: str) -> tuple[Path, Path]:
     if not VERSION_RE.match(version):
         raise SystemExit(f"invalid SDK version: {version!r}")
     if target not in TARGETS:
@@ -256,6 +272,41 @@ def build_one(repo: Path, out_dir: Path, version: str, target: str) -> None:
     receipt = out_dir / f"SHA256SUMS.{os_name}-{arch}"
     receipt.write_text(f"{digest}  {archive.name}\n", encoding="ascii")
     print(f"Built {archive.name} ({archive.stat().st_size} bytes) sha256={digest}", flush=True)
+    return archive, receipt
+
+
+def qualify_ci() -> None:
+    workspace = Path(os.environ["GITHUB_WORKSPACE"]).resolve()
+    runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+    version = os.environ["SDK_VERSION"].strip()
+    target = f"{os.environ['TARGET_OS'].strip()}/{os.environ['TARGET_ARCH'].strip()}"
+    tested_rev = os.environ["TESTED_REVISION"].strip()
+
+    subprocess.run(
+        ["tar", "-xzf", str(runner_temp / "tc/host-toolchain.tgz"), "-C", str(workspace)],
+        check=True,
+    )
+    archive, receipt = build_one(workspace, runner_temp / "sdk-out", version, target)
+    subprocess.run(["git", "clean", "-fd"], cwd=workspace, check=True)
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=workspace, text=True).strip():
+        raise SystemExit("git working tree is not clean after git clean -fd")
+
+    qenv = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+    qenv["TESTED_REVISION"] = tested_rev
+    subprocess.run(
+        ["bash", ".github/scripts/release-acceptance.sh", "sdk-inspect", str(archive), str(receipt), target],
+        cwd=workspace,
+        env=qenv,
+        check=True,
+    )
+    if target == "linux/amd64":
+        qenv["UPROOT1274"] = str(runner_temp / "go1.27.5-ci")
+        subprocess.run(
+            ["bash", ".github/scripts/release-acceptance.sh", "sdk", str(archive), str(receipt), target],
+            cwd=workspace,
+            env=qenv,
+            check=True,
+        )
 
 
 def gh_api(
@@ -305,6 +356,16 @@ def gh_api(
     raise RuntimeError(f"request failed after retries: {last_err}")
 
 
+def locate_in_dir(root: Path, filename: str) -> Path | None:
+    direct = root / filename
+    if direct.is_file():
+        return direct
+    for candidate in root.rglob(filename):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def publish_release(
     dist_dir: Path,
     version: str,
@@ -325,12 +386,12 @@ def publish_release(
     for target in TARGETS:
         os_name, arch = target.split("/")
         fname = archive_name_for(version, target)
-        fpath = dist_dir / fname
-        if not fpath.is_file():
-            raise SystemExit(f"missing required SDK archive: {fpath}")
+        fpath = locate_in_dir(dist_dir, fname)
+        if fpath is None:
+            raise SystemExit(f"missing required SDK archive {fname} under {dist_dir}")
         actual = sha256_file(fpath)
-        receipt = dist_dir / f"SHA256SUMS.{os_name}-{arch}"
-        if receipt.is_file():
+        receipt = locate_in_dir(dist_dir, f"SHA256SUMS.{os_name}-{arch}")
+        if receipt is not None:
             expected_line = receipt.read_text(encoding="ascii").strip()
             if expected_line != f"{actual}  {fname}":
                 raise SystemExit(f"digest mismatch for {fname}: {expected_line!r} != '{actual}  {fname}'")
@@ -440,9 +501,25 @@ def publish_release(
     print(f"Published GitHub Release {tag} ({title}): {published.get('html_url')}", flush=True)
 
 
+def publish_ci() -> None:
+    runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
+    publish_release(
+        runner_temp / "release-dist",
+        os.environ["SDK_VERSION"].strip(),
+        os.environ["RELEASE_TITLE"].strip(),
+        os.environ["GITHUB_REPOSITORY"].strip(),
+        os.environ["GITHUB_SHA"].strip(),
+        os.environ.get("RELEASE_DRAFT", "false").strip().lower() == "true",
+    )
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("bootstrap")
+    sub.add_parser("qualify")
+    sub.add_parser("publish-ci")
 
     b_cmd = sub.add_parser("build")
     b_cmd.add_argument("--repo", type=Path, required=True)
@@ -459,7 +536,13 @@ def main() -> None:
     p_cmd.add_argument("--draft", choices=("true", "false"), default="false")
 
     args = parser.parse_args()
-    if args.cmd == "build":
+    if args.cmd == "bootstrap":
+        bootstrap_ci()
+    elif args.cmd == "qualify":
+        qualify_ci()
+    elif args.cmd == "publish-ci":
+        publish_ci()
+    elif args.cmd == "build":
         build_one(args.repo, args.out_dir, args.version, args.target)
     elif args.cmd == "publish":
         publish_release(
