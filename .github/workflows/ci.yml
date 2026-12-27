@@ -360,7 +360,7 @@ jobs:
   cgofull:
     needs: [route, build, cgo]
     if: github.event_name == 'push' && needs.route.outputs.cgo == 'true'
-    runs-on: depot-ubuntu-24.04-16
+    runs-on: depot-ubuntu-24.04-32
     timeout-minutes: 180
     strategy:
       fail-fast: false
