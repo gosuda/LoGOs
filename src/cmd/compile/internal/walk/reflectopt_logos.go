@@ -14,19 +14,27 @@ import (
 	"cmd/compile/internal/reflectdata"
 	"cmd/compile/internal/typecheck"
 	"cmd/compile/internal/types"
+	"cmd/internal/obj"
 	"cmd/internal/src"
 )
 
-// logosReflectOptActive reports whether transparent compile-time reflect
-// folding and binary-size narrowing are enabled for the current package.
-// Under LoGOs builds (base.Logos), optimization is enabled automatically unless
-// explicitly disabled with -d=logosreflectopt=-1; plain Go packages opt in via
-// -d=logosreflectopt=1.
-func logosReflectOptActive() bool {
-	if base.Debug.LogosReflectOpt < 0 {
-		return false
+// LogosOptimizeReflectPackage folds statically resolvable reflect queries
+// across every function in pkg before inlining, devirtualization, and escape
+// analysis so unused reflect.TypeFor/abi.TypeFor generic instantiations and
+// interface conversions disappear before escape analysis and deadcode.
+func LogosOptimizeReflectPackage(pkg *ir.Package) {
+	if base.Debug.LogosReflectOpt == 0 || pkg == nil {
+		return
 	}
-	return base.Debug.LogosReflectOpt > 0 || base.Logos
+	if logosSkipReflectOptPkg() {
+		return
+	}
+	prev := ir.CurFunc
+	defer func() { ir.CurFunc = prev }()
+	for _, fn := range pkg.Funcs {
+		ir.CurFunc = fn
+		logosOptimizeReflect(fn)
+	}
 }
 
 func logosSkipReflectOptPkg() bool {
@@ -54,7 +62,7 @@ type logosReflectOptPass struct {
 }
 
 func logosOptimizeReflect(fn *ir.Func) {
-	if !logosReflectOptActive() || fn == nil || len(fn.Body) == 0 || logosSkipReflectOptPkg() {
+	if base.Debug.LogosReflectOpt == 0 || fn == nil || len(fn.Body) == 0 || logosSkipReflectOptPkg() {
 		return
 	}
 	pass := &logosReflectOptPass{
@@ -68,6 +76,8 @@ func logosOptimizeReflect(fn *ir.Func) {
 		}
 		if as, ok := n.(*ir.AssignStmt); ok && as.Op() == ir.OAS && as.Def {
 			if nm, ok := as.X.(*ir.Name); ok && pass.locals[nm] != nil && pass.locals[nm].def == as {
+				// Keep candidate local definitions intact until all uses are
+				// folded; unused definitions are stripped below.
 				return n
 			}
 		}
@@ -132,6 +142,8 @@ func logosCollectStaticReflectLocals(fn *ir.Func) map[*ir.Name]*logosStaticRefle
 			case *ir.SelectorExpr:
 				x = u.X
 			case *ir.IndexExpr:
+				x = u.X
+			case *ir.ParenExpr:
 				x = u.X
 			default:
 				return
@@ -236,7 +248,6 @@ func (p *logosReflectOptPass) tryFoldTypeAssert(ta *ir.TypeAssertExpr, editChild
 				init.Append(rcall.Init()...)
 				logosAppendSideEffect(&init, pos, se, editChild)
 				nw := typecheck.Expr(ir.NewUnaryExpr(pos, ir.ONEW, ir.TypeNode(target.Elem())))
-				nw.SetEsc(ir.EscHeap)
 				if !types.Identical(nw.Type(), target) {
 					nw = typecheck.Expr(ir.NewConvExpr(pos, ir.OCONVNOP, target, nw))
 				}
@@ -273,7 +284,7 @@ func (p *logosReflectOptPass) tryFoldTypeAssert(ta *ir.TypeAssertExpr, editChild
 }
 
 func (p *logosReflectOptPass) tryFoldTypeEq(b *ir.BinaryExpr, editChild func(ir.Node) ir.Node) ir.Node {
-	if !isReflectType(b.X.Type(), "Type") || !isReflectType(b.Y.Type(), "Type") {
+	if b.X == nil || b.Y == nil || !isReflectType(b.X.Type(), "Type") || !isReflectType(b.Y.Type(), "Type") {
 		return nil
 	}
 	tx, sex, okx := logosResolveReflectTypeExpr(b.X, p.locals)
@@ -298,6 +309,9 @@ func (p *logosReflectOptPass) tryFoldTypeEq(b *ir.BinaryExpr, editChild func(ir.
 }
 
 func (p *logosReflectOptPass) tryFoldStructFieldSel(sel *ir.SelectorExpr, editChild func(ir.Node) ir.Node) ir.Node {
+	if sel == nil || sel.Sel == nil || sel.X == nil {
+		return nil
+	}
 	f, se, innerInit, ok := logosResolveStructFieldExpr(sel.X, p.locals)
 	if !ok {
 		return nil
@@ -349,9 +363,9 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 						x = editChild(x)
 						y = editChild(y)
 					}
-					cmp := typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, x, y))
+					cmp := typecheck.DefaultLit(typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, x, y)), call.Type())
 					if !types.Identical(cmp.Type(), call.Type()) {
-						cmp = typecheck.Expr(ir.NewConvExpr(pos, ir.OCONVNOP, call.Type(), cmp))
+						cmp = typecheck.Conv(cmp, call.Type())
 					}
 					return ir.InitExpr(init, cmp)
 				}
@@ -360,9 +374,9 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 	}
 
 	// StructTag.Get(constKey) on a static StructField.Tag or constant StructTag.
-	if recv, mname, args, ok := logosReflectMethodCall(call, "StructTag"); ok && mname == "Get" && len(args) == 1 {
+	if recv, mname, args, ok := logosReflectMethodCall(call, "StructTag"); ok && (mname == "Get" || mname == "Lookup") && len(args) == 1 {
 		if key, ok := logosConstString(args[0]); ok {
-			if tagStr, se, innerInit, ok := logosResolveStructTag(recv, p.locals); ok {
+			if tagStr, se, innerInit, ok := logosResolveStructTag(recv, p.locals); ok && mname == "Get" {
 				var init ir.Nodes
 				init.Append(call.Init()...)
 				init.Append(innerInit...)
@@ -393,6 +407,25 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 				logosAppendSideEffect(&init, pos, se, editChild)
 				logosAppendSideEffect(&init, pos, extraSE, editChild)
 				return ir.InitExpr(init, logosTypedConst(pos, call.Type(), val))
+			}
+		}
+	}
+
+	// Narrow statically indexed reflect.Value.Method(constIdx) to
+	// reflect.Value.MethodByName("ExactName") so walk's usemethod and
+	// classifyCallReceiver emit R_USENAMEDMETHOD instead of AttrReflectMethod.
+	if recv, mname, args, ok := logosReflectMethodCall(call, "Value"); ok && mname == "Method" && len(args) == 1 {
+		if dot, isDot := call.Fun.(*ir.SelectorExpr); isDot && dot.Op() == ir.ODOTMETH && recv.Type() != nil && isReflectType(recv.Type(), "Value") {
+			if targetMethod, ok := logosIndexedMethodName(call); ok && targetMethod != "" {
+				var init ir.Nodes
+				init.Append(call.Init()...)
+				if editChild != nil {
+					recv = editChild(recv)
+				}
+				sel := typecheck.Expr(ir.NewSelectorExpr(pos, ir.ODOT, recv, typecheck.Lookup("MethodByName")))
+				nameLit := logosTypedConst(pos, types.Types[types.TSTRING], constant.MakeString(targetMethod))
+				repl := typecheck.Call(pos, sel, []ir.Node{nameLit}, false)
+				return ir.InitExpr(init, repl)
 			}
 		}
 	}
@@ -515,6 +548,7 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 		}
 	}
 
+	// Type-only metadata queries on concrete reflect.Value.
 	var val constant.Value
 	switch mname {
 	case "Kind":
@@ -545,6 +579,7 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 		return ir.InitExpr(init, logosTypedConst(pos, call.Type(), val))
 	}
 
+	// Direct value extractions on inline reflect.ValueOf(x).<Method>().
 	if !inlineV || inner == nil {
 		return nil
 	}
@@ -586,14 +621,19 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 	case "IsNil":
 		switch t.Kind() {
 		case types.TPTR, types.TMAP, types.TSLICE, types.TCHAN, types.TFUNC:
-			out = typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, inner, typecheck.NodNil()))
+			out = typecheck.DefaultLit(typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, inner, typecheck.NodNil())), call.Type())
+		}
+	case "IsZero":
+		if logosIsZeroIsValueEq(t) {
+			z := typecheck.Expr(ir.NewZero(pos, inner.Type()))
+			out = typecheck.DefaultLit(typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, inner, z)), call.Type())
 		}
 	}
 	if out == nil {
 		return nil
 	}
 	if !types.Identical(out.Type(), call.Type()) {
-		out = typecheck.Expr(ir.NewConvExpr(pos, ir.OCONVNOP, call.Type(), out))
+		out = typecheck.Conv(out, call.Type())
 	}
 	return ir.InitExpr(init, out)
 }
@@ -732,15 +772,98 @@ func logosResolveStructTag(expr ir.Node, locals map[*ir.Name]*logosStaticReflect
 }
 
 func logosResolveConcreteValueOf(expr ir.Node) (*types.Type, ir.Node, bool) {
-	call, ok := logosPeelConvNop(expr).(*ir.CallExpr)
-	if !ok || !logosIsReflectPkgFunc(call, "ValueOf") || len(call.Args) != 1 {
+	return logosResolveConcreteValueDepth(expr, 0)
+}
+
+func logosResolveConcreteValueDepth(expr ir.Node, depth int) (*types.Type, ir.Node, bool) {
+	if expr == nil || depth > 8 {
 		return nil, nil, false
 	}
-	inner, ok := logosUnboxConcreteIface(call.Args[0])
+	call, ok := logosPeelConvNop(expr).(*ir.CallExpr)
 	if !ok {
 		return nil, nil, false
 	}
-	return logosFormalType(inner.Type()), inner, true
+	if logosIsReflectPkgFunc(call, "ValueOf") && len(call.Args) == 1 {
+		inner, ok := logosUnboxConcreteIface(call.Args[0])
+		if !ok {
+			return nil, nil, false
+		}
+		return logosFormalType(inner.Type()), inner, true
+	}
+	recv, mname, args, ok := logosReflectMethodCall(call, "Value")
+	if !ok || len(args) != 1 {
+		return nil, nil, false
+	}
+	switch mname {
+	case "Field":
+		idx, ok := logosConstInt(args[0])
+		if !ok || idx < 0 {
+			return nil, nil, false
+		}
+		rt, inner, ok := logosResolveConcreteValueDepth(recv, depth+1)
+		if !ok || !rt.IsStruct() || idx >= int64(rt.NumFields()) {
+			return nil, nil, false
+		}
+		f := rt.Field(int(idx))
+		if f.Sym == nil || f.Sym.IsBlank() || !types.IsExported(f.Sym.Name) {
+			return nil, nil, false
+		}
+		sel := typecheck.Expr(ir.NewSelectorExpr(call.Pos(), ir.ODOT, inner, f.Sym))
+		if len(call.Init()) > 0 {
+			var init ir.Nodes
+			init.Append(call.Init()...)
+			sel = ir.InitExpr(init, sel)
+		}
+		return logosFormalType(f.Type), sel, true
+	case "FieldByName":
+		name, ok := logosConstString(args[0])
+		if !ok || name == "" || name == "_" || !types.IsExported(name) {
+			return nil, nil, false
+		}
+		rt, inner, ok := logosResolveConcreteValueDepth(recv, depth+1)
+		if !ok || !rt.IsStruct() {
+			return nil, nil, false
+		}
+		for _, f := range rt.Fields() {
+			if f.Sym != nil && f.Sym.Name == name {
+				sel := typecheck.Expr(ir.NewSelectorExpr(call.Pos(), ir.ODOT, inner, f.Sym))
+				if len(call.Init()) > 0 {
+					var init ir.Nodes
+					init.Append(call.Init()...)
+					sel = ir.InitExpr(init, sel)
+				}
+				return logosFormalType(f.Type), sel, true
+			}
+		}
+	}
+	return nil, nil, false
+}
+
+func logosIsZeroIsValueEq(t *types.Type) bool {
+	if t == nil || t.HasShape() || !types.IsComparable(t) {
+		return false
+	}
+	switch t.Kind() {
+	case types.TBOOL,
+		types.TINT, types.TINT8, types.TINT16, types.TINT32, types.TINT64,
+		types.TUINT, types.TUINT8, types.TUINT16, types.TUINT32, types.TUINT64, types.TUINTPTR,
+		types.TSTRING,
+		types.TPTR, types.TUNSAFEPTR, types.TCHAN:
+		return true
+	case types.TARRAY:
+		if t.NumElem() == 0 {
+			return true
+		}
+		return logosIsZeroIsValueEq(t.Elem())
+	case types.TSTRUCT:
+		for _, f := range t.Fields() {
+			if !logosIsZeroIsValueEq(f.Type) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 func logosUnboxConcreteIface(arg ir.Node) (ir.Node, bool) {
@@ -757,7 +880,7 @@ func logosUnboxConcreteIface(arg ir.Node) (ir.Node, bool) {
 }
 
 func logosTypeFromTypeForCall(call *ir.CallExpr) *types.Type {
-	if call == nil {
+	if call == nil || call.Fun == nil {
 		return nil
 	}
 	fn := ir.StaticCalleeName(call.Fun)
@@ -778,6 +901,11 @@ func logosTypeFromInlinedTypeFor(inl *ir.InlinedCallExpr) *types.Type {
 	if inl == nil || base.Ctxt == nil {
 		return nil
 	}
+	pos := base.Ctxt.PosTable.Pos(inl.Pos())
+	if pos.Base() == nil {
+		return nil
+	}
+	// Look for &.dict.TypeFor[...] inside the inlined prologue assignments.
 	var found *types.Type
 	for _, st := range inl.Body {
 		ir.Visit(st, func(n ir.Node) {
@@ -822,6 +950,8 @@ func logosTypeFromDictName(nm *ir.Name) *types.Type {
 		if r.Sym == nil {
 			continue
 		}
+		// reflect..dict.TypeFor[T] points to internal/abi..dict.TypeFor[T],
+		// whose rtypes[0] points to TypeLinksym(*T).
 		for _, r2 := range r.Sym.R {
 			if r2.Sym == nil || r2.Sym.TypeInfo() == nil {
 				continue
@@ -840,7 +970,7 @@ func logosTypeFromDictName(nm *ir.Name) *types.Type {
 }
 
 func logosIsReflectPkgFunc(call *ir.CallExpr, want string) bool {
-	if call == nil {
+	if call == nil || call.Fun == nil {
 		return false
 	}
 	fn := ir.StaticCalleeName(call.Fun)
@@ -851,11 +981,11 @@ func logosIsReflectPkgFunc(call *ir.CallExpr, want string) bool {
 }
 
 func logosReflectMethodCall(call *ir.CallExpr, recvTypeName string) (recv ir.Node, method string, args []ir.Node, ok bool) {
-	if call == nil {
+	if call == nil || call.Fun == nil {
 		return nil, "", nil, false
 	}
 	dot, isDot := call.Fun.(*ir.SelectorExpr)
-	if !isDot || dot.Sel == nil {
+	if !isDot || dot.Sel == nil || dot.X == nil {
 		return nil, "", nil, false
 	}
 	checkRecvType := func(rt *types.Type) bool {
@@ -948,6 +1078,10 @@ func logosConcreteExportedMethods(t *types.Type) []*types.Field {
 	return out
 }
 
+// logosDeepEqualIsValueEq reports whether reflect.DeepEqual(a, b) is
+// semantically identical to Go's built-in a == b for all values of concrete
+// type t (no pointers, unsafe.Pointer, slices, maps, funcs, or interfaces at
+// any depth).
 func logosDeepEqualIsValueEq(t *types.Type) bool {
 	if t == nil || t.HasShape() || !types.IsComparable(t) {
 		return false
@@ -1009,31 +1143,44 @@ func logosIsPureNoPanic(n ir.Node) bool {
 	if n == nil {
 		return true
 	}
-	return !ir.Any(n, func(sub ir.Node) bool {
-		if len(sub.Init()) > 0 {
-			return true
+	if len(n.Init()) > 0 {
+		return false
+	}
+	switch n := n.(type) {
+	case *ir.Name:
+		return n.Class == ir.PAUTO || n.Class == ir.PPARAM || n.Class == ir.PPARAMOUT || n.Class == ir.PEXTERN || n.Class == ir.PFUNC
+	case *ir.BasicLit, *ir.NilExpr:
+		return true
+	case *ir.ConvExpr:
+		if n.Op() == ir.OCONVNOP || n.Op() == ir.OCONV {
+			return logosIsPureNoPanic(n.X)
 		}
-		switch sub.Op() {
-		case ir.OLITERAL, ir.ONIL, ir.OTYPE, ir.OCONVNOP, ir.OCONV,
-			ir.OCOMPLIT, ir.OSTRUCTLIT, ir.OARRAYLIT, ir.OSLICELIT, ir.OPTRLIT,
-			ir.OKEY, ir.OSTRUCTKEY:
-			return false
-		case ir.ONAME:
-			nm, ok := sub.(*ir.Name)
-			if !ok {
-				return true
+	case *ir.AddrExpr:
+		if nm, ok := n.X.(*ir.Name); ok {
+			return logosIsPureNoPanic(nm)
+		}
+	case *ir.SelectorExpr:
+		if n.Op() == ir.ODOT && n.X != nil && n.X.Type() != nil && !n.X.Type().IsPtr() && !n.X.Type().IsInterface() {
+			return logosIsPureNoPanic(n.X)
+		}
+	case *ir.CompLitExpr:
+		for _, el := range n.List {
+			v := el
+			if kv, ok := el.(*ir.StructKeyExpr); ok {
+				v = kv.Value
+			} else if kv, ok := el.(*ir.KeyExpr); ok {
+				if !logosIsPureNoPanic(kv.Key) {
+					return false
+				}
+				v = kv.Value
 			}
-			switch nm.Class {
-			case ir.PAUTO, ir.PPARAM, ir.PPARAMOUT, ir.PEXTERN, ir.PFUNC:
+			if !logosIsPureNoPanic(v) {
 				return false
 			}
-			return true
-		case ir.OADDR:
-			addr, ok := sub.(*ir.AddrExpr)
-			return !ok || addr.X == nil || addr.X.Op() != ir.ONAME
 		}
 		return true
-	})
+	}
+	return false
 }
 
 func logosAppendSideEffect(init *ir.Nodes, pos src.XPos, se ir.Node, editChild func(ir.Node) ir.Node) {
@@ -1046,8 +1193,12 @@ func logosAppendSideEffect(init *ir.Nodes, pos src.XPos, se ir.Node, editChild f
 	init.Append(typecheck.Stmt(ir.NewAssignStmt(pos, ir.BlankNode, se)))
 }
 
+// logosIndexedMethodName resolves reflect.Type.Method(constIdx) or
+// reflect.Value.Method(constIdx) to the exact method name when the receiver
+// type and constant method index are statically known, allowing usemethod and
+// classifyCallReceiver to emit R_USENAMEDMETHOD instead of AttrReflectMethod.
 func logosIndexedMethodName(call *ir.CallExpr) (string, bool) {
-	if !logosReflectOptActive() || call == nil {
+	if base.Debug.LogosReflectOpt == 0 || call == nil {
 		return "", false
 	}
 	dot, ok := call.Fun.(*ir.SelectorExpr)
@@ -1102,6 +1253,7 @@ func logosResolveMethodLookupReceiverType(recv, at ir.Node) *types.Type {
 		return nil
 	}
 	recv = logosPeelConvNop(recv)
+	// Value receiver: reflect.ValueOf(concrete) or local assigned from it.
 	if arg, _ := valueOfArgument(recv, at); arg != nil {
 		if t := valueOfConcreteType(arg); t != nil && !t.IsInterface() && !t.HasShape() {
 			return logosFormalType(t)
@@ -1122,6 +1274,8 @@ func logosResolveMethodLookupReceiverType(recv, at ir.Node) *types.Type {
 	if t, _, ok := logosResolveReflectTypeExpr(recv, nil); ok {
 		return t
 	}
+	// After inlining reflect.TypeOf(concrete), an OMAKEFACE or OCONVIFACE of
+	// *reflect.rtype / *abi.Type may carry the original TypeFor/TypeOf source.
 	if inlName, ok := recv.(*ir.Name); ok && inlName.InlFormal() {
 		if rhs, _ := findAssignRHS(inlName, at); rhs != nil {
 			if t, _, ok := logosResolveReflectTypeExpr(rhs, nil); ok {
@@ -1131,3 +1285,23 @@ func logosResolveMethodLookupReceiverType(recv, at ir.Node) *types.Type {
 	}
 	return nil
 }
+
+func logosFixedIndexedMethodLookup(x ir.Node) bool {
+	if base.Debug.LogosReflectOpt == 0 {
+		return false
+	}
+	call, ok := x.(*ir.CallExpr)
+	if !ok {
+		return false
+	}
+	name, ok := logosIndexedMethodName(call)
+	if !ok {
+		return false
+	}
+	if isInvokingMethodName(name) {
+		return len(call.Args) == 2 && unrelatedMethodsLookup(call, name)
+	}
+	return true
+}
+
+func logosMarkUnusedReflectSym(_ *obj.LSym) {}

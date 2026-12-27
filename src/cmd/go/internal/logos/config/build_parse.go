@@ -14,6 +14,11 @@ func (p *parser) parseBoolValue(key string, valStart int) error {
 		return p.errorf(start, "want boolean for key %q", key)
 	}
 	v := tok == "true"
-	p.file.Build.Arena = &v
+	switch key {
+	case "arena":
+		p.file.Build.Arena = &v
+	case "reflect_opt":
+		p.file.Build.ReflectOpt = &v
+	}
 	return nil
 }

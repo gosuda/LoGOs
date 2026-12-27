@@ -45,8 +45,8 @@ type Project struct {
 }
 
 // Build holds the [build] table: the cgo policy and its allowlist, the
-// optimization level, the CPU target, the arena experiment, and the
-// collector mode.
+// optimization level, the CPU target, the arena experiment, and automatic
+// reflection size/comptime optimization.
 type Build struct {
 	// Cgo is one of "forbid", "restricted", or "allow". It defaults to "forbid".
 	Cgo string
@@ -61,6 +61,10 @@ type Build struct {
 	// Arena enables the arena experiment (GOEXPERIMENT=logosarena)
 	// for the build. Nil means the default, which is true.
 	Arena *bool
+	// ReflectOpt enables compile-time static reflection folding and linker
+	// reflection metadata pruning under logos builds. Nil means the default,
+	// which is enabled at O2, O3, and Os.
+	ReflectOpt *bool
 }
 
 // Capabilities holds the [capabilities] table (M12): severity keys, each one
@@ -150,6 +154,13 @@ func (f *File) Format() []byte {
 			b.WriteString("arena = true\n")
 		} else {
 			b.WriteString("arena = false\n")
+		}
+	}
+	if f.Build.ReflectOpt != nil {
+		if *f.Build.ReflectOpt {
+			b.WriteString("reflect_opt = true\n")
+		} else {
+			b.WriteString("reflect_opt = false\n")
 		}
 	}
 	writeCapabilities(&b, f.Capabilities)

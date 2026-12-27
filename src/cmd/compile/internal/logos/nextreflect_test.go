@@ -1,0 +1,167 @@
+// Copyright 2026 The Go Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style
+// license that can be found in the LICENSE file.
+
+package logos
+
+import (
+	"cmp"
+	"internal/testenv"
+	"slices"
+	"strings"
+	"testing"
+
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
+)
+
+func lineColToByte(src []byte, line, col int) int {
+	curLine := 1
+	i := 0
+	for i < len(src) && curLine < line {
+		if src[i] == '\n' {
+			curLine++
+		}
+		i++
+	}
+	return i + (col - 1)
+}
+
+func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, []NextTask) {
+	t.Helper()
+	var perrs []error
+	file, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), func(err error) {
+		perrs = append(perrs, err)
+	}, nil, syntax.CheckBranches|syntax.LogosMode)
+	if err != nil || len(perrs) > 0 || file == nil {
+		t.Fatalf("parse %s failed: %v %v", filename, err, perrs)
+	}
+	info := &types2.Info{
+		Types:              make(map[syntax.Expr]types2.TypeAndValue),
+		StoreTypesInSyntax: true,
+		Defs:               make(map[*syntax.Name]types2.Object),
+		Uses:               make(map[*syntax.Name]types2.Object),
+		Selections:         make(map[*syntax.SelectorExpr]*types2.Selection),
+		Implicits:          make(map[syntax.Node]types2.Object),
+		Scopes:             make(map[syntax.Node]*types2.Scope),
+		Instances:          make(map[*syntax.Name]types2.Instance),
+	}
+	conf := &types2.Config{
+		Importer:    newTestImporter(t),
+		Logos:       true,
+		LogosUnions: true,
+	}
+	if _, err := conf.Check("p", []*syntax.File{file}, info); err != nil {
+		t.Fatalf("typecheck %s failed: %v", filename, err)
+	}
+	reps := ScanNextReflect(info, []*syntax.File{file}, map[*syntax.File][]byte{file: []byte(src)}, map[*syntax.File]string{file: filename})
+	if len(reps) != 1 {
+		t.Fatalf("expected 1 file report, got %d", len(reps))
+	}
+	frep := reps[0]
+	raw := []byte(src)
+	type byteEdit struct {
+		s, e int
+		rep  string
+	}
+	bedits := make([]byteEdit, len(frep.Edits))
+	for i, ed := range frep.Edits {
+		bedits[i] = byteEdit{
+			s:   lineColToByte(raw, ed.StartLine, ed.StartCol),
+			e:   lineColToByte(raw, ed.EndLine, ed.EndCol),
+			rep: ed.Replacement,
+		}
+	}
+	slices.SortFunc(bedits, func(a, b byteEdit) int {
+		return cmp.Compare(b.s, a.s)
+	})
+	out := slices.Clone(raw)
+	for _, e := range bedits {
+		tail := slices.Clone(out[e.e:])
+		out = append(out[:e.s], []byte(e.rep)...)
+		out = append(out, tail...)
+	}
+	return string(out), frep.Edits, frep.Tasks
+}
+
+func TestNextReflectComptimeRewrite(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+
+	t.Run("rewrites all static reflect queries and swaps reflect import", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type Header struct {
+	Magic uint32
+	Count uint32
+}
+
+func describe[T any](h Header, arr [4]byte) (string, string, string, bool, int, uintptr, int, int) {
+	return reflect.TypeFor[Header]().Name(),
+		reflect.TypeFor[Header]().String(),
+		reflect.TypeFor[Header]().PkgPath(),
+		reflect.TypeOf(h).Comparable(),
+		reflect.TypeOf(h).NumField(),
+		reflect.TypeFor[T]().Size(),
+		reflect.TypeFor[T]().Align(),
+		reflect.TypeOf(arr).Len()
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "header.lgo", src)
+		if len(tasks) != 0 {
+			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
+		}
+		if len(edits) != 9 {
+			t.Fatalf("expected 9 edits (8 queries + 1 import swap), got %d: %+v", len(edits), edits)
+		}
+		for _, wantSub := range []string{
+			`import "comptime"`,
+			`comptime.TypeName[Header]()`,
+			`comptime.TypeString[Header]()`,
+			`comptime.PkgPath[Header]()`,
+			`comptime.Comparable[Header]()`,
+			`comptime.NumField[Header]()`,
+			`uintptr(comptime.SizeOf[T]())`,
+			`comptime.AlignOf[T]()`,
+			`comptime.Len[[4]uint8]()`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Errorf("rewritten output missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		if strings.Contains(rewritten, `"reflect"`) {
+			t.Errorf("expected unused reflect import to be replaced:\n%s", rewritten)
+		}
+		_, _, tasks2 := runNextSingleFile(t, "header.lgo", rewritten)
+		if len(tasks2) != 0 {
+			t.Fatalf("unexpected tasks on second pass: %+v", tasks2)
+		}
+	})
+
+	t.Run("emits ai-patch task and keeps reflect import when dynamic reflection remains", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type Item struct{ ID int }
+
+func mixed(x any, it Item) (string, reflect.Type) {
+	return reflect.TypeOf(it).Name(), reflect.TypeOf(x)
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "mixed.lgo", src)
+		if len(tasks) != 1 || tasks[0].Rule != nextRuleReflect {
+			t.Fatalf("expected 1 reflect-comptime ai-patch task, got %+v", tasks)
+		}
+		if len(edits) != 2 {
+			t.Fatalf("expected 2 edits (1 query + 1 import group), got %+v", edits)
+		}
+		if !strings.Contains(rewritten, `"comptime"`) || !strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("expected both comptime and reflect imports:\n%s", rewritten)
+		}
+		if !strings.Contains(rewritten, `comptime.TypeName[Item]()`) {
+			t.Fatalf("expected Item query rewrite:\n%s", rewritten)
+		}
+	})
+}
