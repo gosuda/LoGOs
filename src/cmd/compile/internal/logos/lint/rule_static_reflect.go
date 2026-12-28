@@ -43,6 +43,7 @@ type lintReflectContext struct {
 	unsafeNumericCalls map[*syntax.CallExpr]bool
 	sigVars            map[*types2.Var]bool
 	totalVarUses       map[*types2.Var]int
+	unknownTypeCache   map[types2.Type]bool
 }
 
 func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectContext {
@@ -55,6 +56,7 @@ func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectConte
 		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
 		sigVars:            make(map[*types2.Var]bool),
 		totalVarUses:       make(map[*types2.Var]int),
+		unknownTypeCache:   make(map[types2.Type]bool),
 	}
 	noteSig := func(sig *types2.Signature) {
 		if sig == nil {
@@ -413,27 +415,27 @@ func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr,
 	pos := call.Pos()
 	switch method {
 	case "Name":
-		if !types2.LogosComptimeMetaValid("TypeName", targType) {
+		if !types2.LogosComptimeMetaValid("TypeName", targType, rctx.unknownTypeCache) {
 			return "", false
 		}
 		return qual + ".TypeName[" + targText + "]()", true
 	case "String":
-		if !types2.LogosComptimeMetaValid("TypeString", targType) {
+		if !types2.LogosComptimeMetaValid("TypeString", targType, rctx.unknownTypeCache) {
 			return "", false
 		}
 		return qual + ".TypeString[" + targText + "]()", true
 	case "PkgPath":
-		if !types2.LogosComptimeMetaValid("PkgPath", targType) {
+		if !types2.LogosComptimeMetaValid("PkgPath", targType, rctx.unknownTypeCache) {
 			return "", false
 		}
 		return qual + ".PkgPath[" + targText + "]()", true
 	case "Comparable":
-		if !types2.LogosComptimeMetaValid("Comparable", targType) {
+		if !types2.LogosComptimeMetaValid("Comparable", targType, rctx.unknownTypeCache) {
 			return "", false
 		}
 		return qual + ".Comparable[" + targText + "]()", true
 	case "NumField":
-		if rctx.unsafeNumericCalls[call] || !types2.LogosComptimeMetaValid("NumField", targType) || staticReflectShadowedAt(pass, f, pos, "int") {
+		if rctx.unsafeNumericCalls[call] || !types2.LogosComptimeMetaValid("NumField", targType, rctx.unknownTypeCache) || staticReflectShadowedAt(pass, f, pos, "int") {
 			return "", false
 		}
 		return "int(" + qual + ".NumField[" + targText + "]())", true

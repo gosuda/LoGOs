@@ -124,7 +124,7 @@ func (check *Checker) logosMetaCall(x *operand, call *syntax.CallExpr, fname str
 		x.invalidate()
 		return true
 	}
-	if logosHasUnknownType(targ) {
+	if check.logosHasUnknownType(targ) {
 		if !check.logosComptimePosition() && !check.logosCtDeclCheck {
 			return false
 		}
@@ -230,11 +230,15 @@ func (check *Checker) logosBuiltinUnknownLen(dst *constant.Value, v constant.Val
 // statically supported without reporting diagnostics. When targ still
 // mentions a type parameter or pending comptime form, validation defers to
 // concrete instantiation and returns true.
-func LogosComptimeMetaValid(fname string, targ Type) bool {
+func LogosComptimeMetaValid(fname string, targ Type, caches ...map[Type]bool) bool {
 	if targ == nil || !isValid(targ) {
 		return false
 	}
-	if logosHasUnknownType(targ) {
+	var cache map[Type]bool
+	if len(caches) != 0 {
+		cache = caches[0]
+	}
+	if logosHasUnknownTypeCached(targ, cache) {
 		return true
 	}
 	switch fname {
@@ -306,15 +310,46 @@ func (check *Checker) logosMetaFolded(targExpr syntax.Expr, targ Type, fname str
 	return nil, false
 }
 
-func logosHasUnknownType(t Type) bool {
-	return logosWalkUnknown(t, make(map[Type]bool))
+func (check *Checker) logosHasUnknownType(t Type) bool {
+	if check.logosUnknownCache == nil {
+		check.logosUnknownCache = make(map[Type]bool)
+	}
+	return logosHasUnknownTypeCached(t, check.logosUnknownCache)
 }
 
-func logosWalkUnknown(t Type, seen map[Type]bool) bool {
+func logosHasUnknownType(t Type) bool {
+	return logosHasUnknownTypeCached(t, nil)
+}
+
+func logosHasUnknownTypeCached(t Type, cache map[Type]bool) bool {
+	if t != nil {
+		t = Unalias(t)
+	}
+	if cache == nil {
+		return logosWalkUnknown(t, make(map[Type]bool), nil, new(bool))
+	}
+	if unknown, ok := cache[t]; ok {
+		return unknown
+	}
+	incomplete := false
+	seen := make(map[Type]bool)
+	unknown := logosWalkUnknown(t, seen, cache, &incomplete)
+	if !incomplete {
+		cache[t] = unknown
+	}
+	return unknown
+}
+
+func logosWalkUnknown(t Type, seen map[Type]bool, cache map[Type]bool, incomplete *bool) bool {
 	if t == nil {
 		return false
 	}
 	t = Unalias(t)
+	if cache != nil {
+		if unknown, ok := cache[t]; ok {
+			return unknown
+		}
+	}
 	if seen[t] {
 		return false
 	}
@@ -323,14 +358,14 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 	case *TypeParam:
 		return true
 	case *ConstView:
-		return logosWalkUnknown(u.Elem, seen)
+		return logosWalkUnknown(u.Elem, seen, cache, incomplete)
 	case *ReadonlyDescendants:
-		return logosWalkUnknown(u.Elem, seen)
+		return logosWalkUnknown(u.Elem, seen, cache, incomplete)
 	case *Option:
-		return logosWalkUnknown(u.Elem, seen)
+		return logosWalkUnknown(u.Elem, seen, cache, incomplete)
 	case *LogosTuple:
 		for i := range u.Len() {
-			if logosWalkUnknown(u.Elem(i), seen) {
+			if logosWalkUnknown(u.Elem(i), seen, cache, incomplete) {
 				return true
 			}
 		}
@@ -343,7 +378,7 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 			}
 			if targs := cur.TypeArgs(); targs != nil {
 				for i := range targs.Len() {
-					if logosWalkUnknown(targs.At(i), seen) {
+					if logosWalkUnknown(targs.At(i), seen, cache, incomplete) {
 						return true
 					}
 				}
@@ -358,12 +393,13 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 			fwdOrigins[orig] = true
 			rhs := cur.unpack().rhs()
 			if rhs == nil {
+				*incomplete = true
 				return false
 			}
 			rhs = Unalias(rhs)
 			next, ok := rhs.(*Named)
 			if !ok {
-				return logosWalkUnknown(rhs, seen)
+				return logosWalkUnknown(rhs, seen, cache, incomplete)
 			}
 			if seen[next] {
 				return false
@@ -373,46 +409,50 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 		}
 		return false
 	case *Pointer:
-		return logosWalkUnknown(u.Elem(), seen)
+		return logosWalkUnknown(u.Elem(), seen, cache, incomplete)
 	case *Slice:
-		return logosWalkUnknown(u.Elem(), seen)
+		return logosWalkUnknown(u.Elem(), seen, cache, incomplete)
 	case *Array:
-		return u.len < 0 || logosWalkUnknown(u.Elem(), seen)
+		if u.len < 0 {
+			*incomplete = true
+			return true
+		}
+		return logosWalkUnknown(u.Elem(), seen, cache, incomplete)
 	case *Chan:
-		return logosWalkUnknown(u.Elem(), seen)
+		return logosWalkUnknown(u.Elem(), seen, cache, incomplete)
 	case *Map:
-		return logosWalkUnknown(u.Key(), seen) || logosWalkUnknown(u.Elem(), seen)
+		return logosWalkUnknown(u.Key(), seen, cache, incomplete) || logosWalkUnknown(u.Elem(), seen, cache, incomplete)
 	case *Struct:
 		for i := range u.NumFields() {
-			if logosWalkUnknown(u.Field(i).Type(), seen) {
+			if logosWalkUnknown(u.Field(i).Type(), seen, cache, incomplete) {
 				return true
 			}
 		}
 		return false
 	case *Tuple:
 		for i := range u.Len() {
-			if logosWalkUnknown(u.At(i).Type(), seen) {
+			if logosWalkUnknown(u.At(i).Type(), seen, cache, incomplete) {
 				return true
 			}
 		}
 		return false
 	case *Signature:
-		return logosWalkUnknown(u.Params(), seen) || logosWalkUnknown(u.Results(), seen)
+		return logosWalkUnknown(u.Params(), seen, cache, incomplete) || logosWalkUnknown(u.Results(), seen, cache, incomplete)
 	case *Interface:
 		for i := range u.NumExplicitMethods() {
-			if logosWalkUnknown(u.ExplicitMethod(i).Type(), seen) {
+			if logosWalkUnknown(u.ExplicitMethod(i).Type(), seen, cache, incomplete) {
 				return true
 			}
 		}
 		for i := range u.NumEmbeddeds() {
-			if logosWalkUnknown(u.EmbeddedType(i), seen) {
+			if logosWalkUnknown(u.EmbeddedType(i), seen, cache, incomplete) {
 				return true
 			}
 		}
 		return false
 	case *Union:
 		for i := range u.Len() {
-			if logosWalkUnknown(u.Term(i).Type(), seen) {
+			if logosWalkUnknown(u.Term(i).Type(), seen, cache, incomplete) {
 				return true
 			}
 		}

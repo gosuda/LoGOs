@@ -35,6 +35,7 @@ type nextReflectContext struct {
 	unsafeNumericCalls map[*syntax.CallExpr]bool
 	sigVars            map[*types2.Var]bool
 	totalVarUses       map[*types2.Var]int
+	unknownTypeCache   map[types2.Type]bool
 }
 
 func buildNextReflectContext(f *syntax.File, info *types2.Info) nextReflectContext {
@@ -47,6 +48,7 @@ func buildNextReflectContext(f *syntax.File, info *types2.Info) nextReflectConte
 		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
 		sigVars:            make(map[*types2.Var]bool),
 		totalVarUses:       make(map[*types2.Var]int),
+		unknownTypeCache:   make(map[types2.Type]bool),
 	}
 	noteSig := func(sig *types2.Signature) {
 		if sig == nil {
@@ -599,7 +601,7 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 	if wrapInt && s.nameShadowedAt(f, call.Pos(), "int") {
 		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
-	if isMeta && !types2.LogosComptimeMetaValid(comptimeFn, targType) {
+	if isMeta && !types2.LogosComptimeMetaValid(comptimeFn, targType, rctx.unknownTypeCache) {
 		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
 	if needArray {
