@@ -33,6 +33,12 @@ func TestLogosCompactFuncAndFileName(t *testing.T) {
 		{"github.com/org/repo/internal/sub.Map[github.com/org/repo/a.K]", "short", "sub.Map[github.com/org/repo/a.K]"},
 		{"reflect.ValueOf", "short", "reflect.ValueOf"},
 		{"runtime.gopanic", "short", "runtime.gopanic"},
+		{"example.com/runtime.Bounds", "short", "example.com/runtime.Bounds"},
+		{"example.com/runtime.(*Box).At", "short", "example.com/runtime.(*Box).At"},
+		{"example.com/runtime.Gen[int]", "short", "example.com/runtime.Gen[int]"},
+		{"example.com/reflect.Helper", "short", "example.com/reflect.Helper"},
+		{"example.com/reflect.makeFuncStub", "short", "example.com/reflect.makeFuncStub"},
+		{"example.com/runtime.Bounds", "strip", "_._"},
 		{"github.com/org/repo/internal/sub.Handle", "full", "github.com/org/repo/internal/sub.Handle"},
 	}
 	for _, tc := range funcCases {
@@ -102,19 +108,33 @@ func FormatAndReflect(v any) string {
 	mustWrite("app/logos.toml", `[capabilities]
 transitive_reflect = "warn"
 `)
+	mustWrite("app/runtime/guard.go", `package runtime
+
+//go:noinline
+func RecoverBounds(xs []int, idx int) (recovered bool) {
+	defer func() {
+		if recover() != nil {
+			recovered = true
+		}
+	}()
+	_ = xs[idx]
+	return false
+}
+`)
 	mustWrite("app/main.lgo", `package main
 
 import (
 	"reflect"
-	"runtime"
+	stdruntime "runtime"
 
+	userRT "example.com/app/runtime"
 	"example.com/noisydep"
 )
 
 //go:noinline
 func callerDepthCheck() int {
 	var pcs [8]uintptr
-	return runtime.Callers(1, pcs[:])
+	return stdruntime.Callers(1, pcs[:])
 }
 
 //go:noinline
@@ -138,6 +158,9 @@ func main() {
 	s := noisydep.FormatAndReflect(noisydep.Payload{ID: 42, Name: "ok"})
 	r := recoverCheck()
 	depth := callerDepthCheck()
+	if !userRT.RecoverBounds([]int{1}, 5) {
+		panic("expected user runtime pkg bounds panic to recover")
+	}
 	if r != "recovered-ok" || len(s) == 0 || depth < 2 {
 		panic("bad result: " + r)
 	}

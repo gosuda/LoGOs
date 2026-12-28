@@ -108,7 +108,11 @@ func logosCompactFuncName(name, mode string) string {
 			end = i
 		}
 		if slash := strings.LastIndexByte(name[:end], '/'); slash >= 0 {
-			return name[slash+1:]
+			shortened := name[slash+1:]
+			if logosPreserveRuntimeFuncName(shortened) {
+				return name
+			}
+			return shortened
 		}
 		return name
 	default:
