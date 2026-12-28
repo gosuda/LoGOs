@@ -134,7 +134,27 @@ import (
 //go:noinline
 func callerDepthCheck() int {
 	var pcs [8]uintptr
-	return stdruntime.Callers(1, pcs[:])
+	n := stdruntime.Callers(1, pcs[:])
+	frames := stdruntime.CallersFrames(pcs[:n])
+	sawDotFrame := false
+	for {
+		fr, more := frames.Next()
+		if len(fr.Function) >= 3 {
+			for i := 0; i < len(fr.Function); i++ {
+				if fr.Function[i] == '.' {
+					sawDotFrame = true
+					break
+				}
+			}
+		}
+		if !more {
+			break
+		}
+	}
+	if !sawDotFrame {
+		panic("expected non-empty dotted frame name from funcnametab")
+	}
+	return n
 }
 
 //go:noinline

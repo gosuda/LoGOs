@@ -146,9 +146,13 @@ func (state *pclntab) logosGenerateFuncnametab(ctxt *Link, funcs []loader.Sym) m
 		off  int64
 		name string
 	}
-	unique := make([]uniqueEntry, 0, state.nfunc)
+	unique := make([]uniqueEntry, 0, state.nfunc+1)
 
-	var size int64
+	// Reserve offset 0 as an empty C-string sentinel because
+	// runtime.moduledata.funcName treats nameOff == 0 as "".
+	dedupOffsets[""] = 0
+	unique = append(unique, uniqueEntry{off: 0, name: ""})
+	size := int64(1)
 	walkFuncs(ctxt, funcs, func(s loader.Sym) {
 		name := logosDisplayName(ctxt.loader, s)
 		if off, ok := dedupOffsets[name]; ok {
