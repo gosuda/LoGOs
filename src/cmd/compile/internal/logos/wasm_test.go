@@ -143,13 +143,23 @@ func caller() int {
 func main() { println(caller()) }
 `
 
+func wasmJSRunnerLookPath(lookPath func(string) (string, error)) (string, bool) {
+	if p, err := lookPath("node"); err == nil {
+		return p, true
+	}
+	if p, err := lookPath("bun"); err == nil {
+		return p, true
+	}
+	return "", false
+}
+
 func wasmNode(tb testing.TB) string {
 	tb.Helper()
-	p, err := exec.LookPath("node")
-	if err != nil {
-		tb.Skip("node not found: the wasm run is blocked (A-NODE)")
+	if p, ok := wasmJSRunnerLookPath(exec.LookPath); ok {
+		return p
 	}
-	return p
+	tb.Skip("neither node nor bun found: the wasm run is blocked (A-NODE)")
+	return ""
 }
 
 func wasmLogos(tb testing.TB) string {
