@@ -397,13 +397,23 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	})
 
 	anyEligible := false
+	type fallbackKey struct {
+		start int
+		end   int
+	}
+	seenFallbacks := make(map[fallbackKey]bool)
 	for _, ev := range events {
 		if !ev.eligible {
+			key := fallbackKey{start: int(ev.call.Pos().Line()), end: int(syntax.EndPos(ev.call).Line())}
+			if seenFallbacks[key] {
+				continue
+			}
+			seenFallbacks[key] = true
 			s.tasks = append(s.tasks, NextTask{
 				Category:    "ai-patch",
 				Rule:        nextRuleReflect,
-				StartLine:   int(ev.call.Pos().Line()),
-				EndLine:     int(syntax.EndPos(ev.call).Line()),
+				StartLine:   key.start,
+				EndLine:     key.end,
 				Instruction: "replace dynamic reflect inspection with comptime intrinsics (const for over comptime.Fields[T](), const if predicates, or const switch) where types are known at compile time",
 			})
 			continue
