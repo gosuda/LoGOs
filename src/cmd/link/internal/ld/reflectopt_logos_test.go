@@ -5,6 +5,7 @@
 package ld
 
 import (
+	"cmd/link/internal/loader"
 	"internal/testenv"
 	"os"
 	"os/exec"
@@ -19,15 +20,34 @@ func TestLogosReflectOptActivationAndClassifiers(t *testing.T) {
 		*flagLogosReflectOpt = origOpt
 	}()
 
-	ctxt := &Link{BuildMode: BuildModeExe}
+	er := loader.ErrorReporter{}
+	ctxt := &Link{
+		BuildMode: BuildModeExe,
+		loader:    loader.NewLoader(0, &er),
+	}
 	*flagLogosReflectOpt = false
 	if logosReflectOptEnabled(ctxt) {
 		t.Fatal("expected plain go link default (-logos.reflectopt=false) to keep logosReflectOpt disabled")
+	}
+	if !logosKeepTypelinks(ctxt) {
+		t.Fatal("expected logosKeepTypelinks to stay true when -logos.reflectopt is false")
 	}
 
 	*flagLogosReflectOpt = true
 	if !logosReflectOptEnabled(ctxt) {
 		t.Fatal("expected -logos.reflectopt to enable optimization for static exe")
+	}
+	if logosKeepTypelinks(ctxt) {
+		t.Fatal("expected logosKeepTypelinks to be false when no typelink consumer is reachable")
+	}
+
+	tlConsumer := ctxt.loader.CreateSymForUpdate("reflect.typesByString", abiInternalVer)
+	if logosKeepTypelinks(ctxt) {
+		t.Fatal("expected unreachable typelink consumer symbol not to retain typelinks")
+	}
+	tlConsumer.SetReachable(true)
+	if !logosKeepTypelinks(ctxt) {
+		t.Fatal("expected reachable reflect.typesByString to retain typelinks")
 	}
 
 	for _, blocked := range []*Link{
@@ -126,7 +146,10 @@ func main() {
 		panic("bad DeepEqual")
 	}
 	res := reflect.ValueOf(svc).Method(0).Interface().(func() int64)()
-	if res != 106 {
+	m := reflect.TypeFor[HeavyService]().Method(0)
+	res2 := m.Func.Call([]reflect.Value{reflect.ValueOf(svc)})[0].Int()
+	res3 := reflect.TypeFor[HeavyService]().Method(0).Func.Call([]reflect.Value{reflect.ValueOf(svc)})[0].Int()
+	if res != 106 || res2 != 106 || res3 != 106 {
 		panic("bad Method(0)")
 	}
 	println("ok", res)
@@ -144,13 +167,15 @@ type Config struct {
 
 func main() {
 	cfg := Config{Port: 8080, Host: "localhost"}
-	alloc := reflect.New(reflect.TypeFor[Config]()).Interface().(*Config)
+	t := reflect.TypeFor[Config]()
+	v := reflect.ValueOf(cfg)
+	alloc := reflect.New(t).Interface().(*Config)
 	alloc.Port = reflect.ValueOf(cfg).Field(0).Int()
 	alloc.Host = reflect.ValueOf(cfg).FieldByName("Host").String()
-	if reflect.TypeOf(cfg).Name() != "Config" || !reflect.TypeOf(cfg).Comparable() {
+	if t.Name() != "Config" || !v.Type().Comparable() || v.NumField() != 2 {
 		panic("bad type meta")
 	}
-	if reflect.TypeFor[Config]().Field(0).Tag.Get("env") != "APP_PORT" {
+	if t.Field(0).Tag.Get("env") != "APP_PORT" {
 		panic("bad tag")
 	}
 	if reflect.ValueOf(*alloc).IsZero() || !reflect.DeepEqual(*alloc, cfg) {
@@ -160,9 +185,117 @@ func main() {
 }
 `
 
+	// Edge-case semantics suite covering statement-position folding, go/defer
+	// calls, inlined user helpers with TypeFor, defined pointer type assertions,
+	// blank-field DeepEqual, unhashable map-literal panics, interface-field
+	// Value.NumMethod, and dynamic typelink consumers (reflect.PointerTo / SliceOf).
+	const semanticsProg = `package main
+
+import (
+	"io"
+	"math"
+	"reflect"
+	"sync"
+	"unsafe"
+)
+
+type DefinedPtr *int
+
+type BlankFloat struct {
+	_ float64
+	X int
+}
+
+type Holder struct {
+	R io.Reader
+}
+
+var helperSteps int
+
+func pickHelperType(flag bool) reflect.Type {
+	helperSteps++
+	if flag {
+		return reflect.TypeFor[int]()
+	}
+	return reflect.TypeFor[string]()
+}
+
+func mustPanic(label string, fn func()) {
+	defer func() {
+		if recover() == nil {
+			panic("expected panic in " + label)
+		}
+	}()
+	fn()
+}
+
+func stmtAndGoDefer(x, y int) {
+	reflect.DeepEqual(x, y)
+	reflect.TypeOf(0).Kind()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer reflect.DeepEqual(x, y)
+		reflect.TypeFor[Holder]().Name()
+	}()
+	wg.Wait()
+}
+
+//go:noinline
+func dynType(t reflect.Type) reflect.Type {
+	return t
+}
+
+func main() {
+	stmtAndGoDefer(1, 1)
+
+	// Inlined user helper calling reflect.TypeFor conditionally must preserve
+	// side effects and dynamic branch selection.
+	if got := pickHelperType(false).Name(); got != "string" || helperSteps != 1 {
+		panic("bad inlined helper: " + got)
+	}
+
+	// Defined pointer type assertion on reflect.New must still panic (*int != DefinedPtr).
+	mustPanic("defined-ptr-assert", func() {
+		_ = reflect.New(reflect.TypeFor[int]()).Interface().(DefinedPtr)
+	})
+
+	// Blank struct field holding NaN must make reflect.DeepEqual(b, b) false.
+	var bf BlankFloat
+	*(*float64)(unsafe.Pointer(&bf)) = math.NaN()
+	bf.X = 42
+	if reflect.DeepEqual(bf, bf) {
+		panic("expected DeepEqual on NaN blank field to be false")
+	}
+
+	// Non-empty map literal with unhashable interface key must still panic.
+	mustPanic("unhashable-map-key", func() {
+		var key any = []int{1}
+		_ = reflect.TypeOf(map[any]int{key: 1}).Name()
+	})
+
+	// Interface-typed struct field Value.NumMethod must return the interface's method count (1).
+	var h Holder
+	if n := reflect.ValueOf(h).Field(0).NumMethod(); n != 1 {
+		panic("expected io.Reader field NumMethod == 1")
+	}
+
+	// Dynamic reflect.PointerTo and reflect.SliceOf must retain typelinks so
+	// they resolve precompiled *Holder and []Holder descriptors when linked.
+	pt := reflect.PointerTo(dynType(reflect.TypeFor[Holder]()))
+	st := reflect.SliceOf(dynType(reflect.TypeFor[Holder]()))
+	if pt != reflect.TypeFor[*Holder]() || st != reflect.TypeFor[[]Holder]() {
+		panic("PointerTo/SliceOf mismatch without typelinks")
+	}
+
+	println("semantics-ok")
+}
+`
+
 	env := append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "GOROOT="+testenv.GOROOT(t))
 
-	buildAndInspect := func(name, src, logosToml, wantOut string) (strippedSize int64, nmOut string) {
+	buildAndInspect := func(name, src, logosToml, wantOut string, extraArgs ...string) (strippedSize int64, nmOut string) {
 		dir := filepath.Join(t.TempDir(), name)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -179,13 +312,15 @@ func main() {
 			}
 		}
 		fullExe := filepath.Join(dir, name+".full.exe")
-		cmd := exec.Command(logosBin, "build", "-o", fullExe, ".")
+		buildArgs := append([]string{"build"}, extraArgs...)
+		buildArgs = append(buildArgs, "-o", fullExe, ".")
+		cmd := exec.Command(logosBin, buildArgs...)
 		cmd.Dir = dir
 		cmd.Env = env
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("logos build (%s) failed: %v\n%s", name, err, out)
 		}
-		nmCmd := exec.Command(logosBin, "tool", "nm", fullExe)
+		nmCmd := exec.Command(logosBin, "tool", "nm", "-size", fullExe)
 		nmCmd.Env = env
 		nmBytes, err := nmCmd.CombinedOutput()
 		if err != nil {
@@ -193,7 +328,9 @@ func main() {
 		}
 
 		stripExe := filepath.Join(dir, name+".strip.exe")
-		scmd := exec.Command(logosBin, "build", "-ldflags=-s -w", "-o", stripExe, ".")
+		sArgs := append([]string{"build"}, extraArgs...)
+		sArgs = append(sArgs, "-ldflags=-s -w", "-o", stripExe, ".")
+		scmd := exec.Command(logosBin, sArgs...)
 		scmd.Dir = dir
 		scmd.Env = env
 		if out, err := scmd.CombinedOutput(); err != nil {
@@ -208,13 +345,16 @@ func main() {
 		if err != nil {
 			t.Fatal(err)
 		}
-		return st.Size(), string(nmBytes)
+		sz := st.Size()
+		_ = os.Remove(fullExe)
+		_ = os.Remove(stripExe)
+		return sz, string(nmBytes)
 	}
 
 	noOptSize, noOptNM := buildAndInspect("indexed_noopt", indexedMethodProg, "[build]\nreflect_opt = false\n", "ok 106")
 	optSize, optNM := buildAndInspect("indexed_opt", indexedMethodProg, "", "ok 106")
 
-	t.Logf("indexed reflect.Value.Method(0) stripped size: reflect_opt=false -> %d bytes, reflect_opt=true -> %d bytes (saved %d bytes / %.1f KiB)",
+	t.Logf("indexed reflect.Value.Method(0) + Type.Method(0) stripped size: reflect_opt=false -> %d bytes, reflect_opt=true -> %d bytes (saved %d bytes / %.1f KiB)",
 		noOptSize, optSize, noOptSize-optSize, float64(noOptSize-optSize)/1024.0)
 
 	if optSize >= noOptSize {
@@ -239,10 +379,27 @@ func main() {
 	if foldOptSize >= foldNoOptSize {
 		t.Fatalf("expected pure-folded reflect_opt=true (%d bytes) < reflect_opt=false (%d bytes)", foldOptSize, foldNoOptSize)
 	}
-	if !strings.Contains(foldNoOptNM, "reflect.DeepEqual") {
-		t.Fatal("expected reflect_opt=false baseline to link reflect.DeepEqual")
+	if !strings.Contains(foldNoOptNM, "reflect.DeepEqual") || !strings.Contains(foldNoOptNM, "reflect.ValueOf") {
+		t.Fatal("expected reflect_opt=false baseline to link reflect.DeepEqual and reflect.ValueOf")
 	}
 	if strings.Contains(foldOptNM, "reflect.DeepEqual") || strings.Contains(foldOptNM, "reflect.ValueOf") {
-		t.Fatal("expected reflect_opt=true to eliminate reflect.DeepEqual and reflect.ValueOf when all reflect uses fold statically")
+		t.Fatal("expected reflect_opt=true to eliminate reflect.DeepEqual and reflect.ValueOf (including dead local defs)")
+	}
+
+	// Verify typelink consumers are completely unreachable when static queries fold.
+	if strings.Contains(foldOptNM, "reflect.typesByString") || strings.Contains(foldOptNM, "runtime.reflect_compiledTypelinks") {
+		t.Fatal("expected typelink consumers to be absent when all reflect queries fold")
+	}
+
+	// Verify -d=logosreflectopt=-1 disables compile-time folding (retaining reflect.DeepEqual).
+	_, negFlagNM := buildAndInspect("fold_negflag", pureFoldProg, "[build]\nreflect_opt = false\n", "folded localhost 8080", "-gcflags=all=-d=logosreflectopt=-1")
+	if !strings.Contains(negFlagNM, "reflect.DeepEqual") {
+		t.Fatal("expected -d=logosreflectopt=-1 to keep compile-time reflect folding disabled")
+	}
+
+	// Verify all edge-case runtime semantics and dynamic typelink retention.
+	_, semNM := buildAndInspect("semantics_opt", semanticsProg, "", "semantics-ok")
+	if !strings.Contains(semNM, "reflect.typesByString") {
+		t.Fatal("expected reflect.typesByString to be reachable when reflect.PointerTo/SliceOf are used")
 	}
 }
