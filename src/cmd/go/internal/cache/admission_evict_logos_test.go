@@ -5,7 +5,6 @@
 package cache
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -56,6 +55,6 @@ func TestLogosOptionalHistoryEvictionOrderAndSpeed(t *testing.T) {
 	}
 	var oldest ActionID
 	if b.optionalHistorySeen(oldest) {
-		t.Fatal(fmt.Sprintf("oldest key %x should have been evicted", oldest))
+		t.Fatalf("oldest key %x should have been evicted", oldest)
 	}
 }

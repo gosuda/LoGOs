@@ -28,7 +28,7 @@ var (
 	logosDriverProgMemo sync.Map
 )
 
-const logosProbeCacheVersion = "logos-linkprobe-v5"
+const logosProbeCacheVersion = "logos-linkprobe-v4"
 
 type logosProbeCacheEntry struct {
 	Supported  bool                `json:"supported"`
@@ -309,8 +309,8 @@ func logosResolvePrintedLinker(printed, driverReal string, searchDirs []string) 
 	}, true
 }
 
-func logosEstablishUnderlyingLinker(driverArg, driverInvoked, driverReal string, driverSize, driverModNano int64, routing logosLinkerRouting, trivialPath string) (logosProbeCacheEntry, bool) {
-	if logosHasShimComponent(driverArg) || logosHasShimComponent(driverInvoked) || logosHasShimComponent(driverReal) {
+func logosEstablishUnderlyingLinker(driverArg, driverReal string, driverSize, driverModNano int64, routing logosLinkerRouting, trivialPath string) (logosProbeCacheEntry, bool) {
+	if logosHasShimComponent(driverArg) || logosHasShimComponent(driverReal) {
 		return logosProbeCacheEntry{}, false
 	}
 	if routing.ldPathSpec != "" && (filepath.IsAbs(routing.ldPathSpec) || strings.ContainsAny(routing.ldPathSpec, `/\`)) {
@@ -337,7 +337,7 @@ func logosEstablishUnderlyingLinker(driverArg, driverInvoked, driverReal string,
 			ModNano:    mod,
 		}, true
 	}
-	if routing.ldPathSpec == "" && routing.fuseSpec == "" && (logosIsDirectLinkerBinary(driverArg) || logosIsDirectLinkerBinary(driverInvoked) || logosIsDirectLinkerBinary(driverReal)) {
+	if routing.ldPathSpec == "" && routing.fuseSpec == "" && (logosIsDirectLinkerBinary(driverArg) || logosIsDirectLinkerBinary(driverReal)) {
 		cleanP, realP, sz, mod, ok := logosResolveRegularExecutable(driverReal)
 		if !ok {
 			return logosProbeCacheEntry{}, false
@@ -350,7 +350,8 @@ func logosEstablishUnderlyingLinker(driverArg, driverInvoked, driverReal string,
 		}, true
 	}
 
-	memoKey := logosProbeCacheKey("", driverArg, driverInvoked, driverReal, driverSize, driverModNano, nil, "", routing.routingArgs)
+	driverInvoked, _, _, _, _ := logosResolveDriverIdentity(driverArg)
+	memoKey := logosProbeCacheKey(driverArg, driverInvoked, driverReal, driverSize, driverModNano, []string{driverArg}, routing.routingArgs)
 	if cached, ok := logosDriverProgMemo.Load(memoKey); ok {
 		entry := cached.(logosProbeCacheEntry)
 		if logosValidateProbeCacheEntry(entry) {
@@ -385,11 +386,11 @@ func logosValidateProbeCacheEntry(entry logosProbeCacheEntry) bool {
 	return cleanP == entry.LinkerPath && realP == entry.RealPath && sz == entry.Size && mod == entry.ModNano
 }
 
-func logosResolveDriverIdentity(linker string) (invokedPath, realPath string, size, modNano int64, ok bool) {
-	if linker == "" || logosHasShimComponent(linker) {
+func logosResolveDriverIdentity(linker string) (invoked, prog string, size, modNano int64, ok bool) {
+	if logosHasShimComponent(linker) {
 		return "", "", 0, 0, false
 	}
-	prog := linker
+	prog = linker
 	if !filepath.IsAbs(prog) {
 		lp, err := exec.LookPath(prog)
 		if err != nil {
@@ -397,47 +398,39 @@ func logosResolveDriverIdentity(linker string) (invokedPath, realPath string, si
 		}
 		prog = lp
 	}
-	if absProg, err := filepath.Abs(prog); err == nil {
-		invokedPath = absProg
-	} else {
-		invokedPath = filepath.Clean(prog)
-	}
-	if logosHasShimComponent(invokedPath) {
+	invoked = filepath.Clean(prog)
+	if logosHasShimComponent(invoked) {
 		return "", "", 0, 0, false
 	}
-	realPath = invokedPath
-	if resolved, err := filepath.EvalSymlinks(invokedPath); err == nil {
-		realPath = resolved
+	if resolved, err := filepath.EvalSymlinks(invoked); err == nil {
+		prog = resolved
 	}
-	realPath = filepath.Clean(realPath)
-	if logosHasShimComponent(realPath) {
+	prog = filepath.Clean(prog)
+	if logosHasShimComponent(prog) {
 		return "", "", 0, 0, false
 	}
-	st, err := os.Stat(realPath)
+	st, err := os.Stat(prog)
 	if err != nil || !st.Mode().IsRegular() {
 		return "", "", 0, 0, false
 	}
-	return invokedPath, realPath, st.Size(), st.ModTime().UnixNano(), true
+	return invoked, prog, st.Size(), st.ModTime().UnixNano(), true
 }
 
-func logosProbeCacheKey(archName, driverArg, driverInvoked, driverReal string, driverSize, driverModNano int64, flags []string, normFlag string, routingArgs []string) string {
+func logosProbeCacheKey(driverArg, driverInvoked, driverReal string, driverSize, driverModNano int64, probeFlags, routingArgs []string) string {
 	h := sha256.New()
 	tok := func(s string) {
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
 	tok(logosProbeCacheVersion)
-	tok(archName)
 	tok(driverArg)
 	tok(driverInvoked)
 	tok(driverReal)
 	tok(strconv.FormatInt(driverSize, 10))
 	tok(strconv.FormatInt(driverModNano, 10))
-	for _, f := range flags {
+	for _, f := range probeFlags {
 		tok(f)
 	}
-	tok("--flag--")
-	tok(normFlag)
 	tok("--routing--")
 	for _, r := range routingArgs {
 		tok(r)
@@ -611,10 +604,6 @@ func logosEnsureTrivialC(trivialPath string) bool {
 }
 
 func logosLinkerFlagSupported(arch *sys.Arch, linker, altLinker, flag string) bool {
-	archName := ""
-	if arch != nil {
-		archName = arch.Name
-	}
 	archArgs := hostlinkArchArgs(arch)
 	untrimmedExtra := append(append([]string(nil), ldflag...), flagExtldflags...)
 	flags := append([]string(nil), archArgs...)
@@ -633,11 +622,12 @@ func logosLinkerFlagSupported(arch *sys.Arch, linker, altLinker, flag string) bo
 	rawRoutingInput = append(rawRoutingInput, normFlag)
 	routing := logosExtractLinkerRouting(rawRoutingInput)
 
+	keyFlags := append(append([]string(nil), flags...), normFlag)
 	cacheDir := logosProbeCacheDir()
 	cacheKey := ""
 	driverInvoked, driverReal, driverSize, driverMod, driverOK := logosResolveDriverIdentity(linker)
 	if cacheDir != "" && driverOK {
-		cacheKey = logosProbeCacheKey(archName, linker, driverInvoked, driverReal, driverSize, driverMod, flags, normFlag, routing.routingArgs)
+		cacheKey = logosProbeCacheKey(linker, driverInvoked, driverReal, driverSize, driverMod, keyFlags, routing.routingArgs)
 		if cacheKey != "" {
 			if raw, err := os.ReadFile(filepath.Join(cacheDir, cacheKey)); err == nil {
 				var entry logosProbeCacheEntry
@@ -664,12 +654,12 @@ func logosLinkerFlagSupported(arch *sys.Arch, linker, altLinker, flag string) bo
 	supported := err == nil && !bytes.Contains(out, []byte("unrecognized")) && !bytes.Contains(out, []byte("unknown"))
 	if cacheDir != "" && cacheKey != "" && driverOK {
 		if supported {
-			if entry, ok := logosEstablishUnderlyingLinker(linker, driverInvoked, driverReal, driverSize, driverMod, routing, trivialPath); ok {
+			if entry, ok := logosEstablishUnderlyingLinker(linker, driverReal, driverSize, driverMod, routing, trivialPath); ok {
 				entry.Supported = true
 				logosWriteProbeCache(cacheDir, cacheKey, entry)
 			}
 		} else if logosIsConfirmedFlagRejection(flag, out, cmd.ProcessState) {
-			if entry, ok := logosEstablishUnderlyingLinker(linker, driverInvoked, driverReal, driverSize, driverMod, routing, trivialPath); ok {
+			if entry, ok := logosEstablishUnderlyingLinker(linker, driverReal, driverSize, driverMod, routing, trivialPath); ok {
 				entry.Supported = false
 				logosWriteProbeCache(cacheDir, cacheKey, entry)
 			}
