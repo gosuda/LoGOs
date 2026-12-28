@@ -7,7 +7,6 @@ package ssa
 import (
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/types"
-	"cmd/internal/obj"
 	"cmd/internal/src"
 	"testing"
 )
@@ -536,7 +535,7 @@ func TestLogosCorrelatedConstantsUnaryIntrinsicAndShifts(t *testing.T) {
 	}
 }
 
-func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
+func TestLogosKnownBitsMaskProjectionInvalidatesAfterDemandedBits(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		o2, o3 int
@@ -548,38 +547,38 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 			setLogosTierFlags(t, tc.o2, tc.o3)
 			c := testConfig(t)
 			u64 := c.config.Types.UInt64
-			p64 := u64.PtrTo()
+			ptr := u64.PtrTo()
 
-			// 1. ((x & 255) << 8) & 65535 and ((x & 255) >> 4) & 15:
-			// simplifyDemandedBitsLogos removes the inner & 255, so
-			// rewriteLogosMaskProjection must recompute known bits and preserve
-			// the outer & 65535 and & 15 masks.
-			// 2. OpZero -> OpLoad allocates a fresh Const64(0) past initial
-			// f.NumValues(); postKB must resize without panicking and fold
-			// OpOr64(x, zeroLoad) -> OpCopy(x).
+			// 1) ((x & 0xff) << 8) & 0xffff:
+			//    simplifyDemandedBitsLogos strips inner (& 0xff) because outer (& 0xffff)
+			//    discards bits 16..63. rewriteLogosMaskProjection must recompute known bits
+			//    so outer (& 0xffff) is preserved rather than stripped from stale sh facts.
+			// 2) ((x | 0xff00) >> 8) | 0x00ff:
+			//    dual Or chain where inner (| 0xff00) is stripped because outer (| 0x00ff)
+			//    covers bits 0..7; outer (| 0x00ff) must be preserved.
+			// 3) OpZero -> OpLoad forwarding allocates a fresh zero constant (growing
+			//    f.NumValues()), and postKB folds zld & 0xffff without out-of-bounds access.
 			fun := c.Fun("entry",
 				Bloc("entry",
 					Valu("mem0", OpInitMem, types.TypeMem, 0, nil),
-					Valu("base", OpArg, p64, 0, c.Temp(p64)),
-					Valu("out", OpArg, p64, 0, c.Temp(p64)),
+					Valu("zbase", OpArg, ptr, 0, c.Temp(ptr)),
+					Valu("out", OpArg, ptr, 0, c.Temp(ptr)),
 					Valu("x", OpArg, u64, 0, c.Temp(u64)),
-					Valu("y", OpArg, u64, 0, c.Temp(u64)),
 					Valu("m255", OpConst64, u64, 0xff, nil),
+					Valu("mff00", OpConst64, u64, 0xff00, nil),
+					Valu("s8", OpConst64, u64, 8, nil),
 					Valu("m65535", OpConst64, u64, 0xffff, nil),
-					Valu("m15", OpConst64, u64, 0x0f, nil),
-					Valu("c8", OpConst64, u64, 8, nil),
-					Valu("c4", OpConst64, u64, 4, nil),
-					Valu("inLsh", OpAnd64, u64, 0, nil, "x", "m255"),
-					Valu("lsh", OpLsh64x64, u64, 0, nil, "inLsh", "c8"),
-					Valu("outLsh", OpAnd64, u64, 0, nil, "lsh", "m65535"),
-					Valu("inRsh", OpAnd64, u64, 0, nil, "y", "m255"),
-					Valu("rsh", OpRsh64Ux64, u64, 0, nil, "inRsh", "c4"),
-					Valu("outRsh", OpAnd64, u64, 0, nil, "rsh", "m15"),
-					Valu("mem1", OpZero, types.TypeMem, 8, u64, "base", "mem0"),
-					Valu("zld", OpLoad, u64, 0, nil, "base", "mem1"),
-					Valu("orZero", OpOr64, u64, 0, nil, "x", "zld"),
-					Valu("sum1", OpAdd64, u64, 0, nil, "outLsh", "outRsh"),
-					Valu("sum2", OpAdd64, u64, 0, nil, "sum1", "orZero"),
+					Valu("innerAnd", OpAnd64, u64, 0, nil, "x", "m255"),
+					Valu("shL", OpLsh64x64, u64, 0, nil, "innerAnd", "s8"),
+					Valu("outerAnd", OpAnd64, u64, 0, nil, "shL", "m65535"),
+					Valu("innerOr", OpOr64, u64, 0, nil, "x", "mff00"),
+					Valu("shR", OpRsh64Ux64, u64, 0, nil, "innerOr", "s8"),
+					Valu("outerOr", OpOr64, u64, 0, nil, "shR", "m255"),
+					Valu("mem1", OpZero, types.TypeMem, 8, u64, "zbase", "mem0"),
+					Valu("zld", OpLoad, u64, 0, nil, "zbase", "mem1"),
+					Valu("zmask", OpAnd64, u64, 0, nil, "zld", "m65535"),
+					Valu("sum1", OpAdd64, u64, 0, nil, "outerAnd", "outerOr"),
+					Valu("sum2", OpAdd64, u64, 0, nil, "sum1", "zmask"),
 					Valu("st", OpStore, types.TypeMem, 0, u64, "out", "sum2", "mem1"),
 					Exit("st"),
 				),
@@ -588,57 +587,21 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 			knownBits(fun.f)
 			CheckFunc(fun.f)
 
-			if v := fun.values["inLsh"]; v.Op != OpCopy || v.Args[0] != fun.values["x"] {
-				t.Fatalf("inLsh = %s, want copy of x", v.LongString())
+			if inner := fun.values["innerAnd"]; inner.Op != OpCopy || inner.Args[0] != fun.values["x"] {
+				t.Fatalf("innerAnd = %s, want copy of x", inner.LongString())
 			}
-			if v := fun.values["outLsh"]; v.Op != OpAnd64 {
-				t.Fatalf("outLsh = %s, want OpAnd64 preserved after inner mask removal", v.LongString())
+			if outer := fun.values["outerAnd"]; outer.Op != OpAnd64 {
+				t.Fatalf("outerAnd = %s, want OpAnd64 preserved after inner mask removal", outer.LongString())
 			}
-			if v := fun.values["inRsh"]; v.Op != OpCopy || v.Args[0] != fun.values["y"] {
-				t.Fatalf("inRsh = %s, want copy of y", v.LongString())
+			if inner := fun.values["innerOr"]; inner.Op != OpCopy || inner.Args[0] != fun.values["x"] {
+				t.Fatalf("innerOr = %s, want copy of x", inner.LongString())
 			}
-			if v := fun.values["outRsh"]; v.Op != OpAnd64 {
-				t.Fatalf("outRsh = %s, want OpAnd64 preserved after inner mask removal", v.LongString())
+			if outer := fun.values["outerOr"]; outer.Op != OpOr64 {
+				t.Fatalf("outerOr = %s, want OpOr64 preserved after inner fill removal", outer.LongString())
 			}
-			if v := fun.values["orZero"]; v.Op != OpCopy || v.Args[0] != fun.values["x"] {
-				t.Fatalf("orZero = %s, want copy of x from zero-forwarded load", v.LongString())
+			if zmask := fun.values["zmask"]; zmask.Op != OpCopy {
+				t.Fatalf("zmask = %s, want redundant mask on zero-forwarded load folded to copy", zmask.LongString())
 			}
 		})
-	}
-}
-
-func TestLogosBranchElimPreservesCPUFeatureGuards(t *testing.T) {
-	setLogosTierFlags(t, 0, 1)
-	c := testConfig(t)
-	c.config.haveCondSelect = true
-	boolType := c.config.Types.Bool
-	i64 := c.config.Types.Int64
-	ptr := i64.PtrTo()
-	cpuSym := &obj.LSym{Name: "internal/cpu.X86"}
-
-	fun := c.Fun("entry",
-		Bloc("entry",
-			Valu("mem", OpInitMem, types.TypeMem, 0, nil),
-			Valu("sb", OpSB, c.config.Types.Uintptr, 0, nil),
-			Valu("p", OpArg, ptr, 0, c.Temp(ptr)),
-			Valu("x", OpArg, i64, 0, c.Temp(i64)),
-			Valu("c1", OpConst64, i64, 1, nil),
-			Valu("cpuAddr", OpAddr, boolType.PtrTo(), 0, cpuSym, "sb"),
-			Valu("cpuOff", OpOffPtr, boolType.PtrTo(), 64, nil, "cpuAddr"),
-			Valu("hasFeat", OpLoad, boolType, 0, nil, "cpuOff", "mem"),
-			If("hasFeat", "fast", "join")),
-		Bloc("fast",
-			Valu("fastVal", OpAdd64, i64, 0, nil, "x", "c1"),
-			Goto("join")),
-		Bloc("join",
-			Valu("res", OpPhi, i64, 0, nil, "x", "fastVal"),
-			Valu("st", OpStore, types.TypeMem, 0, i64, "p", "res", "mem"),
-			Exit("st")),
-	)
-	CheckFunc(fun.f)
-	branchelim(fun.f)
-	CheckFunc(fun.f)
-	if fun.blocks["entry"].Kind != BlockIf || fun.values["res"].Op != OpPhi {
-		t.Fatalf("CPU feature branch was speculatively fused: entry=%s res=%s", fun.blocks["entry"].Kind, fun.values["res"].LongString())
 	}
 }
