@@ -23,11 +23,20 @@ func staticMethodName(arg ir.Node) (string, bool) {
 }
 
 // recordFixedMethodVars adds to names each local reflect.Method that only
-// holds results of reflect.Type.MethodByName with a proven, non-invoking name,
-// so that calling its Func field cannot invoke a method lookup.
+// holds results of reflect.Type.MethodByName or statically indexed
+// reflect.Type.Method with a proven, non-invoking name, so that calling its
+// Func field cannot invoke a method lookup, and caches proven indexed Method
+// call sites before walk mutates their receiver expressions.
 func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]string) {
 	fixed := make(map[*ir.Name]string)
 	unknown := make(map[*ir.Name]bool)
+	record := func(m *ir.Name, name string) {
+		if prev, exists := fixed[m]; exists && prev != name {
+			unknown[m] = true
+			return
+		}
+		fixed[m] = name
+	}
 	reject := func(x ir.Node) {
 		if dot, ok := x.(*ir.SelectorExpr); ok && dot.Op() == ir.ODOT && dot.Sel.Name == "Func" {
 			x = dot.X
@@ -38,14 +47,22 @@ func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]s
 	}
 	ir.Visit(fn, func(n ir.Node) {
 		switch n := n.(type) {
+		case *ir.CallExpr:
+			if name, ok := logosIndexedMethodName(n); ok {
+				names[n] = name
+			}
 		case *ir.AssignStmt:
 			if n.Y != nil {
-				reject(n.X)
+				if m, name, ok := logosSingleMethodLookupResult(n); ok {
+					record(m, name)
+				} else {
+					reject(n.X)
+				}
 			}
 		case *ir.AssignListStmt:
 			lhs := n.Lhs
 			if m, name, ok := lookupResult(n, p); ok {
-				fixed[m] = name
+				record(m, name)
 				lhs = lhs[1:]
 			}
 			for _, x := range lhs {
@@ -65,7 +82,6 @@ func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]s
 			names[m] = name
 		}
 	}
-	logosOptimizeReflect(fn)
 }
 
 // lookupResult returns the reflect.Method local that as copies from the result
@@ -87,7 +103,7 @@ func lookupResult(as *ir.AssignListStmt, p *staticNameProver) (*ir.Name, string,
 }
 
 // typeLookupName returns the proven name when x is the first result temporary
-// of a reflect.Type.MethodByName or statically indexed reflect.Type.Method call.
+// of a reflect.Type.MethodByName call.
 func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 	for x.Op() == ir.OCONVNOP {
 		x = x.(*ir.ConvExpr).X
@@ -110,9 +126,6 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 			return "", false
 		}
 		dot, ok := call.Fun.(*ir.SelectorExpr)
-		if ok && dot.Sel.Name == "Method" && isReflectType(dot.X.Type(), "Type") && standardReflectType(dot.X, dot, 0) {
-			return logosIndexedMethodName(call)
-		}
 		if !ok || dot.Sel.Name != "MethodByName" || !isReflectType(dot.X.Type(), "Type") {
 			return "", false
 		}
@@ -132,9 +145,6 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 		if fn == nil || fn.Sym() == nil || fn.Sym().Pkg == nil || fn.Sym().Pkg.Path != "reflect" {
 			return "", false
 		}
-		if strings.HasSuffix(fn.Sym().Name, ").Method") {
-			return logosIndexedMethodName(call)
-		}
 		if !strings.HasSuffix(fn.Sym().Name, ").MethodByName") {
 			return "", false
 		}
@@ -144,6 +154,11 @@ func typeLookupName(x ir.Node, p *staticNameProver) (string, bool) {
 	}
 }
 
+// standardReflectType reports whether x is known to hold reflect's own Type
+// implementation. A custom implementation can override MethodByName even when
+// its static type is the reflect.Type interface, so interface receivers and
+// parameters remain unproven unless their reaching value is one of reflect's
+// constructors or the concrete Value.Type method.
 func standardReflectType(x, at ir.Node, depth int) bool {
 	if x == nil || depth > 8 {
 		return false
@@ -202,6 +217,10 @@ func standardReflectType(x, at ir.Node, depth int) bool {
 	return false
 }
 
+// standardReflectTypeResult reports whether recv is the result temporary of
+// an inlined reflect constructor whose dynamic Type implementation is known.
+// In particular, inlining concrete Value.Type leaves its result as an
+// InlFormal rather than a call expression.
 func standardReflectTypeResult(recv *ir.Name) bool {
 	if !recv.InlFormal() || !isReflectType(recv.Type(), "Type") {
 		return false
@@ -233,6 +252,16 @@ func isStandardReflectConcreteType(t *types.Type) bool {
 	return t.Sym() != nil && t.Sym().Pkg != nil && t.Sym().Pkg.Path == "reflect"
 }
 
+// staticNameProver memoizes proofs that a name is statically defined by a
+// string constant during a single analyzePreWalk traversal.
+//
+// Cache lifetime: a prover is created in analyzePreWalk, used for that
+// traversal, and discarded on return. It is never package-level, so it is
+// not shared across concurrently compiled functions. Caching is sound
+// because cached answers are pure functions of the pre-walk Defn links and
+// the ReassignOracle Init snapshot, which do not change during the
+// read-only analyzePreWalk traversal. The prover is discarded on return;
+// only the final strings in staticMethodNames outlive it.
 type staticNameProver struct {
 	ro       *ir.ReassignOracle
 	cache    map[*ir.Name]staticNameAnswer
@@ -240,11 +269,19 @@ type staticNameProver struct {
 	steps    int64
 }
 
+// staticNameAnswer is the result of proving a name. end is the terminal
+// node reached by following qualifying Defn links, and ok reports whether
+// that chain proves the name statically equal to a string-constant end:
+// end is a string constant and no name on the chain from the proved name
+// to end was reassigned.
 type staticNameAnswer struct {
 	end ir.Node
 	ok  bool
 }
 
+// newStaticNameProver returns a prover backed by ro. The caller owns the
+// prover's lifetime: it should be created in analyzePreWalk and discarded
+// when that traversal returns (see staticNameProver).
 func newStaticNameProver(ro *ir.ReassignOracle) *staticNameProver {
 	return &staticNameProver{
 		ro:       ro,
@@ -253,6 +290,9 @@ func newStaticNameProver(ro *ir.ReassignOracle) *staticNameProver {
 	}
 }
 
+// staticMethodNamePreWalk runs only in analyzePreWalk, before walk mutates
+// fn. It reports whether arg is statically a string constant, using p to
+// prove names.
 func staticMethodNamePreWalk(arg ir.Node, p *staticNameProver) (string, bool) {
 	if arg == nil {
 		return "", false
@@ -271,6 +311,28 @@ func staticMethodNamePreWalk(arg ir.Node, p *staticNameProver) (string, bool) {
 	return constant.StringVal(ans.end.Val()), true
 }
 
+// proof returns the answer for start by iteratively following qualifying
+// Defn links from start until it reaches a terminal node, a cached name,
+// or a name already being visited (a cycle).
+//
+// The terminal node is the first node that is not a qualifying *ir.Name
+// (see the walk-condition checks below, identical to the old loop), or the
+// repeated name when a cycle is detected. In the default (non-name) case,
+// end is that terminal node and ok reports whether it is a string constant.
+//
+// This is equivalent to the old formulation, which followed the same chain
+// from arg to a terminal node c and accepted exactly when
+// `ro.StaticValue(arg)==c`. For a qualifying chain
+// n0 -> n1 -> ... -> nk -> c, StaticValue(arg)==c holds exactly when the
+// chain terminates at the string constant c and none of the names on the
+// chain were reassigned in the ReassignOracle Init snapshot. proof
+// decomposes that conjunction: the terminal case supplies the
+// "c is a string constant" part, and the backward unwind below folds in
+// !p.ro.Reassigned(path[i]) for each name on the path, only while ok
+// remains true, counting each such query in steps. Unwinding backward
+// means each path name is cached (path compression) with the answer for
+// its own suffix of the chain, so later proofs can stop at the first
+// cached name. A visiting-set cycle is not static.
 func (p *staticNameProver) proof(start *ir.Name) staticNameAnswer {
 	if ans, cached := p.cache[start]; cached {
 		return ans
@@ -320,6 +382,10 @@ loop:
 		cur = def.Y
 	}
 
+	// Backward unwind: fold in each path name's reassignment status, but
+	// only while ok remains true. Once ok is false, every earlier name on
+	// the path is also not static, so no further Reassigned queries (or
+	// steps) are needed. Cache each name with its suffix answer.
 	for i := len(path) - 1; i >= 0; i-- {
 		delete(p.visiting, path[i])
 		if ok {
