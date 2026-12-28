@@ -52,17 +52,23 @@ func logosSkipReflectOptPkg() bool {
 	return false
 }
 
+type logosReflectEffect struct {
+	stmt ir.Node
+	expr ir.Node
+}
+
 type logosStaticReflectLocal struct {
 	def     *ir.AssignStmt
 	typ     *types.Type
 	isValue bool
-	sideEff ir.Node
+	effects []logosReflectEffect
 }
 
 type logosReflectOptPass struct {
 	fn         *ir.Func
 	locals     map[*ir.Name]*logosStaticReflectLocal
 	localOrder []*ir.Name
+	editStmt   func(ir.Node) ir.Node
 	folded     bool
 }
 
@@ -93,7 +99,7 @@ func logosOptimizeReflect(fn *ir.Func) {
 			list[i] = editExpr(list[i])
 		}
 	}
-	editNonInitExprChildren := func(n ir.Node) {
+	editNonInitExprChildren = func(n ir.Node) {
 		init := n.Init()
 		initIdx := 0
 		ir.EditChildren(n, func(c ir.Node) ir.Node {
@@ -214,6 +220,8 @@ func logosOptimizeReflect(fn *ir.Func) {
 		}
 	}
 
+	pass.editStmt = func(n ir.Node) ir.Node { return editStmt(n) }
+
 	editExpr = func(n ir.Node) ir.Node {
 		if n == nil {
 			return nil
@@ -293,17 +301,10 @@ func logosOptimizeReflect(fn *ir.Func) {
 		}
 		pos := info.def.Pos()
 		prevInitLen := len(info.def.Init())
-		if info.def.Y != nil && len(info.def.Y.Init()) > 0 {
-			yInit := info.def.Y.Init()
+		if info.def.Y != nil {
 			info.def.Y.SetInit(nil)
-			editStmts(yInit)
-			info.def.PtrInit().Append(yInit...)
 		}
-		if info.sideEff != nil && !logosIsPureNoPanic(info.sideEff) {
-			se := editExpr(info.sideEff)
-			blank := typecheck.Stmt(ir.NewAssignStmt(pos, ir.BlankNode, se))
-			info.def.PtrInit().Append(blank)
-		}
+		logosEmitEffects(info.def.PtrInit(), pos, info.effects, editStmt, editExpr)
 		for _, st := range info.def.Init()[prevInitLen:] {
 			countReads(st, nil)
 		}
@@ -316,7 +317,17 @@ func logosOptimizeReflect(fn *ir.Func) {
 			}
 		}
 	}
+	for _, nm := range pass.localOrder {
+		if !eliminated[nm] {
+			if info := pass.locals[nm]; info != nil && info.def != nil {
+				editStmts(info.def.Init())
+				info.def.Y = editExpr(info.def.Y)
+			}
+		}
+	}
 }
+
+var editNonInitExprChildrenPlaceholder struct{}
 
 func logosCollectStaticReflectLocals(fn *ir.Func) (map[*ir.Name]*logosStaticReflectLocal, []*ir.Name) {
 	hasGoto := false
@@ -436,11 +447,11 @@ func logosCollectStaticReflectLocals(fn *ir.Func) (map[*ir.Name]*logosStaticRefl
 	var keptOrder []*ir.Name
 	for _, nm := range topo {
 		def := defs[nm]
-		if t, se, ok := logosResolveReflectTypeExpr(def.Y, out); ok {
+		if t, effects, ok := logosResolveReflectTypeExpr(def.Y, out); ok {
 			if out == nil {
 				out = make(map[*ir.Name]*logosStaticReflectLocal)
 			}
-			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: false, sideEff: se}
+			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: false, effects: effects}
 			keptOrder = append(keptOrder, nm)
 			continue
 		}
@@ -448,7 +459,7 @@ func logosCollectStaticReflectLocals(fn *ir.Func) (map[*ir.Name]*logosStaticRefl
 			if out == nil {
 				out = make(map[*ir.Name]*logosStaticReflectLocal)
 			}
-			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: true, sideEff: inner}
+			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: true, effects: []logosReflectEffect{{expr: inner}}}
 			keptOrder = append(keptOrder, nm)
 		}
 	}
@@ -480,7 +491,8 @@ func (p *logosReflectOptPass) tryFoldTypeAssert(ta *ir.TypeAssertExpr, editChild
 	if target == nil || target.IsInterface() || target.HasShape() {
 		return nil
 	}
-	icall, ok := logosPeelConvNop(ta.X).(*ir.CallExpr)
+	var taXEff []logosReflectEffect
+	icall, ok := logosPeelConvNopEffects(ta.X, &taXEff).(*ir.CallExpr)
 	if !ok {
 		return nil
 	}
@@ -491,16 +503,19 @@ func (p *logosReflectOptPass) tryFoldTypeAssert(ta *ir.TypeAssertExpr, editChild
 	pos := ta.Pos()
 	var init ir.Nodes
 	init.Append(ta.Init()...)
+	logosEmitEffects(&init, pos, taXEff, p.editStmt, editChild)
 	init.Append(icall.Init()...)
 
 	// Pattern 1: reflect.New(tExpr).Interface().(*T) -> new(T)
 	// Require exact pointer type identity (unnamed *T, not a defined pointer
 	// type `type P *T`, which must panic at runtime).
 	if target.IsPtr() && !target.Elem().NotInHeap() {
-		if rcall, ok := logosPeelConvNop(recv).(*ir.CallExpr); ok && logosIsReflectPkgFunc(rcall, "New") && len(rcall.Args) == 1 {
-			if t, se, ok := logosResolveReflectTypeExpr(rcall.Args[0], p.locals); ok && types.Identical(types.NewPtr(logosFormalType(t)), logosFormalType(target)) {
+		var recvEff []logosReflectEffect
+		if rcall, ok := logosPeelConvNopEffects(recv, &recvEff).(*ir.CallExpr); ok && logosIsReflectPkgFunc(rcall, "New") && len(rcall.Args) == 1 {
+			if t, effects, ok := logosResolveReflectTypeExpr(rcall.Args[0], p.locals); ok && types.Identical(types.NewPtr(logosFormalType(t)), logosFormalType(target)) {
+				logosEmitEffects(&init, pos, recvEff, p.editStmt, editChild)
 				init.Append(rcall.Init()...)
-				logosAppendSideEffect(&init, pos, se, editChild)
+				logosEmitEffects(&init, pos, effects, p.editStmt, editChild)
 				nw := typecheck.Expr(ir.NewUnaryExpr(pos, ir.ONEW, ir.TypeNode(target.Elem())))
 				return ir.InitExpr(init, nw)
 			}
@@ -508,20 +523,21 @@ func (p *logosReflectOptPass) tryFoldTypeAssert(ta *ir.TypeAssertExpr, editChild
 	}
 
 	// Pattern 2: reflect.Zero(tExpr).Interface().(T) -> zero value of T
-	if rcall, ok := logosPeelConvNop(recv).(*ir.CallExpr); ok && logosIsReflectPkgFunc(rcall, "Zero") && len(rcall.Args) == 1 {
-		if t, se, ok := logosResolveReflectTypeExpr(rcall.Args[0], p.locals); ok && types.Identical(logosFormalType(t), logosFormalType(target)) {
-			init.Append(rcall.Init()...)
-			logosAppendSideEffect(&init, pos, se, editChild)
-			z := typecheck.Expr(ir.NewZero(pos, target))
-			return ir.InitExpr(init, z)
+	{
+		var recvEff []logosReflectEffect
+		if rcall, ok := logosPeelConvNopEffects(recv, &recvEff).(*ir.CallExpr); ok && logosIsReflectPkgFunc(rcall, "Zero") && len(rcall.Args) == 1 {
+			if t, effects, ok := logosResolveReflectTypeExpr(rcall.Args[0], p.locals); ok && types.Identical(logosFormalType(t), logosFormalType(target)) {
+				logosEmitEffects(&init, pos, recvEff, p.editStmt, editChild)
+				init.Append(rcall.Init()...)
+				logosEmitEffects(&init, pos, effects, p.editStmt, editChild)
+				z := typecheck.Expr(ir.NewZero(pos, target))
+				return ir.InitExpr(init, z)
+			}
 		}
 	}
 
 	// Pattern 3: reflect.ValueOf(x).Interface().(T) -> x
 	if t, inner, ok := logosResolveConcreteValueOf(recv); ok && types.Identical(logosFormalType(t), logosFormalType(target)) {
-		if rcall, ok := logosPeelConvNop(recv).(*ir.CallExpr); ok {
-			init.Append(rcall.Init()...)
-		}
 		if editChild != nil {
 			inner = editChild(inner)
 		}
@@ -538,11 +554,11 @@ func (p *logosReflectOptPass) tryFoldTypeEq(b *ir.BinaryExpr, editChild func(ir.
 	if b.X == nil || b.Y == nil || !isReflectType(b.X.Type(), "Type") || !isReflectType(b.Y.Type(), "Type") {
 		return nil
 	}
-	tx, sex, okx := logosResolveReflectTypeExpr(b.X, p.locals)
+	tx, effX, okx := logosResolveReflectTypeExpr(b.X, p.locals)
 	if !okx {
 		return nil
 	}
-	ty, sey, oky := logosResolveReflectTypeExpr(b.Y, p.locals)
+	ty, effY, oky := logosResolveReflectTypeExpr(b.Y, p.locals)
 	if !oky {
 		return nil
 	}
@@ -553,8 +569,8 @@ func (p *logosReflectOptPass) tryFoldTypeEq(b *ir.BinaryExpr, editChild func(ir.
 	pos := b.Pos()
 	var init ir.Nodes
 	init.Append(b.Init()...)
-	logosAppendSideEffect(&init, pos, sex, editChild)
-	logosAppendSideEffect(&init, pos, sey, editChild)
+	logosEmitEffects(&init, pos, effX, p.editStmt, editChild)
+	logosEmitEffects(&init, pos, effY, p.editStmt, editChild)
 	lit := logosTypedConst(pos, b.Type(), constant.MakeBool(eq))
 	return ir.InitExpr(init, lit)
 }
@@ -563,7 +579,7 @@ func (p *logosReflectOptPass) tryFoldStructFieldSel(sel *ir.SelectorExpr, editCh
 	if sel == nil || sel.Sel == nil || sel.X == nil {
 		return nil
 	}
-	f, se, innerInit, ok := logosResolveStructFieldExpr(sel.X, p.locals)
+	f, effects, ok := logosResolveStructFieldExpr(sel.X, p.locals)
 	if !ok {
 		return nil
 	}
@@ -595,8 +611,7 @@ func (p *logosReflectOptPass) tryFoldStructFieldSel(sel *ir.SelectorExpr, editCh
 	}
 	var init ir.Nodes
 	init.Append(sel.Init()...)
-	init.Append(innerInit...)
-	logosAppendSideEffect(&init, pos, se, editChild)
+	logosEmitEffects(&init, pos, effects, p.editStmt, editChild)
 	return ir.InitExpr(init, logosTypedConst(pos, sel.Type(), val))
 }
 
@@ -605,14 +620,20 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 
 	// Top-level reflect.DeepEqual(x, y) on identical value-comparable concrete types.
 	if logosIsReflectPkgFunc(call, "DeepEqual") && len(call.Args) == 2 {
-		if x, okx := logosUnboxConcreteIface(call.Args[0]); okx {
-			if y, oky := logosUnboxConcreteIface(call.Args[1]); oky {
+		if x, effX, okx := logosUnboxConcreteIfaceWithEffects(call.Args[0]); okx {
+			if y, effY, oky := logosUnboxConcreteIfaceWithEffects(call.Args[1]); oky {
 				if types.Identical(x.Type(), y.Type()) && logosDeepEqualIsValueEq(x.Type()) {
 					var init ir.Nodes
 					init.Append(call.Init()...)
+					logosEmitEffects(&init, pos, effX, p.editStmt, editChild)
 					if editChild != nil {
 						x = editChild(x)
 						y = editChild(y)
+					}
+					if len(effY) > 0 {
+						var yInit ir.Nodes
+						logosEmitEffects(&yInit, pos, effY, p.editStmt, editChild)
+						y = ir.InitExpr(yInit, y)
 					}
 					cmp := typecheck.DefaultLit(typecheck.Expr(ir.NewBinaryExpr(pos, ir.OEQ, x, y)), call.Type())
 					if !types.Identical(cmp.Type(), call.Type()) {
@@ -626,12 +647,14 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 
 	// StructTag.Get(constKey) on a static StructField.Tag or constant StructTag.
 	if recv, mname, args, ok := logosReflectMethodCall(call, "StructTag"); ok && (mname == "Get" || mname == "Lookup") && len(args) == 1 {
-		if key, ok := logosConstString(args[0]); ok {
-			if tagStr, se, innerInit, ok := logosResolveStructTag(recv, p.locals); ok && mname == "Get" {
+		if key, keyInit, ok := logosConstStringWithInit(args[0]); ok {
+			if tagStr, recvEffects, ok := logosResolveStructTag(recv, p.locals); ok && mname == "Get" {
 				var init ir.Nodes
 				init.Append(call.Init()...)
-				init.Append(innerInit...)
-				logosAppendSideEffect(&init, pos, se, editChild)
+				logosEmitEffects(&init, pos, recvEffects, p.editStmt, editChild)
+				var keyEffects []logosReflectEffect
+				logosAppendStmtsEffects(&keyEffects, keyInit)
+				logosEmitEffects(&init, pos, keyEffects, p.editStmt, editChild)
 				got := reflect.StructTag(tagStr).Get(key)
 				return ir.InitExpr(init, logosTypedConst(pos, call.Type(), constant.MakeString(got)))
 			}
@@ -640,23 +663,22 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 
 	// StructField.IsExported() on a static StructField.
 	if recv, mname, args, ok := logosReflectMethodCall(call, "StructField"); ok && mname == "IsExported" && len(args) == 0 {
-		if f, se, innerInit, ok := logosResolveStructFieldExpr(recv, p.locals); ok && f.Sym != nil {
+		if f, effects, ok := logosResolveStructFieldExpr(recv, p.locals); ok && f.Sym != nil {
 			var init ir.Nodes
 			init.Append(call.Init()...)
-			init.Append(innerInit...)
-			logosAppendSideEffect(&init, pos, se, editChild)
+			logosEmitEffects(&init, pos, effects, p.editStmt, editChild)
 			return ir.InitExpr(init, logosTypedConst(pos, call.Type(), constant.MakeBool(types.IsExported(f.Sym.Name))))
 		}
 	}
 
 	// Methods on reflect.Type (ODOTINTER or devirtualized OMETHEXPR).
 	if recv, mname, args, ok := logosReflectTypeMethodCall(call); ok {
-		if t, se, ok := logosResolveReflectTypeExpr(recv, p.locals); ok {
-			if val, extraSE, ok := p.evalReflectTypeQuery(t, mname, args); ok {
+		if t, recvEffects, ok := logosResolveReflectTypeExpr(recv, p.locals); ok {
+			if val, argEffects, ok := p.evalReflectTypeQuery(t, mname, args); ok {
 				var init ir.Nodes
 				init.Append(call.Init()...)
-				logosAppendSideEffect(&init, pos, se, editChild)
-				logosAppendSideEffect(&init, pos, extraSE, editChild)
+				logosEmitEffects(&init, pos, recvEffects, p.editStmt, editChild)
+				logosEmitEffects(&init, pos, argEffects, p.editStmt, editChild)
 				return ir.InitExpr(init, logosTypedConst(pos, call.Type(), val))
 			}
 		}
@@ -672,20 +694,20 @@ func (p *logosReflectOptPass) tryFoldCall(call *ir.CallExpr, editChild func(ir.N
 	return nil
 }
 
-func (p *logosReflectOptPass) evalReflectTypeQuery(t *types.Type, mname string, args []ir.Node) (constant.Value, ir.Node, bool) {
+func (p *logosReflectOptPass) evalReflectTypeQuery(t *types.Type, mname string, args []ir.Node) (constant.Value, []logosReflectEffect, bool) {
 	t = logosFormalType(t)
 	if t == nil || t.HasShape() {
 		return nil, nil, false
 	}
 	if len(args) == 1 && mname == "Implements" {
-		ut, se, ok := logosResolveReflectTypeExpr(args[0], p.locals)
+		ut, argEffects, ok := logosResolveReflectTypeExpr(args[0], p.locals)
 		if !ok || ut == nil || ut.HasShape() || !ut.IsInterface() {
 			return nil, nil, false
 		}
 		if t.Underlying() == nil || ut.Underlying() == nil {
 			return nil, nil, false
 		}
-		return constant.MakeBool(typecheck.Implements(t, ut)), se, true
+		return constant.MakeBool(typecheck.Implements(t, ut)), argEffects, true
 	}
 	if len(args) != 0 {
 		return nil, nil, false
@@ -760,12 +782,13 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 		t       *types.Type
 		inner   ir.Node
 		inlineV bool
+		recvEff []logosReflectEffect
 	)
 	if ct, inExpr, ok := logosResolveConcreteValueOf(recv); ok {
 		t = logosFormalType(ct)
 		inner = inExpr
 		inlineV = true
-	} else if nm, ok := logosPeelConvNop(recv).(*ir.Name); ok && p.locals[nm] != nil && p.locals[nm].isValue {
+	} else if nm, ok := logosPeelConvNopEffects(recv, &recvEff).(*ir.Name); ok && p.locals[nm] != nil && p.locals[nm].isValue {
 		t = logosFormalType(p.locals[nm].typ)
 	}
 	if t == nil || t.HasShape() {
@@ -774,11 +797,7 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 
 	var init ir.Nodes
 	init.Append(call.Init()...)
-	if inlineV {
-		if rcall, ok := logosPeelConvNop(recv).(*ir.CallExpr); ok {
-			init.Append(rcall.Init()...)
-		}
-	}
+	logosEmitEffects(&init, pos, recvEff, p.editStmt, editChild)
 
 	// Type-only metadata queries on reflect.Value (including interface-typed
 	// struct fields reached via Value.Field/FieldByName).
@@ -875,87 +894,103 @@ func (p *logosReflectOptPass) tryFoldReflectValueMethod(call *ir.CallExpr, recv 
 	return ir.InitExpr(init, out)
 }
 
-func logosResolveReflectTypeExpr(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (*types.Type, ir.Node, bool) {
+func logosResolveReflectTypeExpr(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (*types.Type, []logosReflectEffect, bool) {
 	return logosResolveReflectTypeDepth(expr, locals, 0)
 }
 
-func logosResolveReflectTypeDepth(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal, depth int) (*types.Type, ir.Node, bool) {
+func logosResolveReflectTypeDepth(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal, depth int) (*types.Type, []logosReflectEffect, bool) {
 	if expr == nil || depth > 8 {
 		return nil, nil, false
 	}
-	expr = logosPeelConvNop(expr)
+	var effects []logosReflectEffect
+	expr = logosPeelConvNopEffects(expr, &effects)
 	switch e := expr.(type) {
 	case *ir.Name:
 		if info := locals[e]; info != nil && !info.isValue && info.typ != nil && !info.typ.HasShape() {
-			return logosFormalType(info.typ), nil, true
+			return logosFormalType(info.typ), effects, true
 		}
 		if ir.IsAutoTmp(e) {
 			if as, ok := e.Defn.(*ir.AssignStmt); ok && as.X == e && as.Y != nil {
-				return logosResolveReflectTypeDepth(as.Y, locals, depth+1)
+				if t, sub, ok := logosResolveReflectTypeDepth(as.Y, locals, depth+1); ok && logosEffectsArePure(sub) {
+					return t, effects, true
+				}
 			}
 		}
 	case *ir.InlinedCallExpr:
 		if t := logosTypeFromInlinedTypeFor(e); t != nil {
-			return logosFormalType(t), nil, true
+			logosAppendStmtsEffects(&effects, e.Init())
+			return logosFormalType(t), effects, true
 		}
 	case *ir.SelectorExpr:
 		if e.Op() == ir.ODOT && e.Sel.Name == "Type" {
-			if f, se, _, ok := logosResolveStructFieldDepth(e.X, locals, depth+1); ok && f.Type != nil && !f.Type.HasShape() {
-				return logosFormalType(f.Type), se, true
+			if f, sub, ok := logosResolveStructFieldDepth(e.X, locals, depth+1); ok && f.Type != nil && !f.Type.HasShape() {
+				logosAppendStmtsEffects(&effects, e.Init())
+				effects = append(effects, sub...)
+				return logosFormalType(f.Type), effects, true
 			}
 		}
 	case *ir.CallExpr:
+		logosAppendStmtsEffects(&effects, e.Init())
 		if t := logosTypeFromTypeForCall(e); t != nil {
-			return logosFormalType(t), nil, true
+			return logosFormalType(t), effects, true
 		}
 		if logosIsReflectPkgFunc(e, "TypeOf") && len(e.Args) == 1 {
-			if inner, ok := logosUnboxConcreteIface(e.Args[0]); ok {
-				return logosFormalType(inner.Type()), inner, true
+			if inner, argEffects, ok := logosUnboxConcreteIfaceWithEffects(e.Args[0]); ok {
+				effects = append(effects, argEffects...)
+				effects = append(effects, logosReflectEffect{expr: inner})
+				return logosFormalType(inner.Type()), effects, true
 			}
 			return nil, nil, false
 		}
 		if (logosIsReflectPkgFunc(e, "PointerTo") || logosIsReflectPkgFunc(e, "PtrTo")) && len(e.Args) == 1 {
-			if t, se, ok := logosResolveReflectTypeDepth(e.Args[0], locals, depth+1); ok {
-				return types.NewPtr(t), se, true
+			if t, sub, ok := logosResolveReflectTypeDepth(e.Args[0], locals, depth+1); ok {
+				effects = append(effects, sub...)
+				return types.NewPtr(t), effects, true
 			}
 			return nil, nil, false
 		}
 		if recv, mname, args, ok := logosReflectMethodCall(e, "Value"); ok && mname == "Type" && len(args) == 0 {
 			if t, inner, ok := logosResolveConcreteValueOf(recv); ok {
-				return logosFormalType(t), inner, true
+				effects = append(effects, logosReflectEffect{expr: inner})
+				return logosFormalType(t), effects, true
 			}
-			if nm, ok := logosPeelConvNop(recv).(*ir.Name); ok && locals[nm] != nil && locals[nm].isValue {
-				return logosFormalType(locals[nm].typ), nil, true
+			var recvEff []logosReflectEffect
+			if nm, ok := logosPeelConvNopEffects(recv, &recvEff).(*ir.Name); ok && locals[nm] != nil && locals[nm].isValue {
+				effects = append(effects, recvEff...)
+				return logosFormalType(locals[nm].typ), effects, true
 			}
 			return nil, nil, false
 		}
 		if recv, mname, args, ok := logosReflectTypeMethodCall(e); ok {
-			t, se, ok := logosResolveReflectTypeDepth(recv, locals, depth+1)
+			t, sub, ok := logosResolveReflectTypeDepth(recv, locals, depth+1)
 			if !ok {
 				return nil, nil, false
 			}
+			effects = append(effects, sub...)
 			switch mname {
 			case "Elem":
 				if len(args) == 0 {
 					switch t.Kind() {
 					case types.TPTR, types.TARRAY, types.TSLICE, types.TCHAN, types.TMAP:
-						return logosFormalType(t.Elem()), se, true
+						return logosFormalType(t.Elem()), effects, true
 					}
 				}
 			case "Key":
 				if len(args) == 0 && t.IsMap() {
-					return logosFormalType(t.Key()), se, true
+					return logosFormalType(t.Key()), effects, true
 				}
 			case "In":
 				if len(args) == 1 && t.Kind() == types.TFUNC {
-					if idx, ok := logosConstInt(args[0]); ok && 0 <= idx && idx < int64(t.NumParams()) {
-						return logosFormalType(t.Param(int(idx)).Type), se, true
+					if idx, idxInit, ok := logosConstIntWithInit(args[0]); ok && 0 <= idx && idx < int64(t.NumParams()) {
+						logosAppendStmtsEffects(&effects, idxInit)
+						return logosFormalType(t.Param(int(idx)).Type), effects, true
 					}
 				}
 			case "Out":
 				if len(args) == 1 && t.Kind() == types.TFUNC {
-					if idx, ok := logosConstInt(args[0]); ok && 0 <= idx && idx < int64(t.NumResults()) {
-						return logosFormalType(t.Result(int(idx)).Type), se, true
+					if idx, idxInit, ok := logosConstIntWithInit(args[0]); ok && 0 <= idx && idx < int64(t.NumResults()) {
+						logosAppendStmtsEffects(&effects, idxInit)
+						return logosFormalType(t.Result(int(idx)).Type), effects, true
 					}
 				}
 			}
@@ -964,66 +999,100 @@ func logosResolveReflectTypeDepth(expr ir.Node, locals map[*ir.Name]*logosStatic
 	return nil, nil, false
 }
 
-func logosResolveStructFieldExpr(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (*types.Field, ir.Node, ir.Nodes, bool) {
+func logosResolveStructFieldExpr(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (*types.Field, []logosReflectEffect, bool) {
 	return logosResolveStructFieldDepth(expr, locals, 0)
 }
 
-func logosResolveStructFieldDepth(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal, depth int) (*types.Field, ir.Node, ir.Nodes, bool) {
+func logosResolveStructFieldDepth(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal, depth int) (*types.Field, []logosReflectEffect, bool) {
 	if expr == nil || depth > 8 {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	call, ok := logosPeelConvNop(expr).(*ir.CallExpr)
+	var effects []logosReflectEffect
+	call, ok := logosPeelConvNopEffects(expr, &effects).(*ir.CallExpr)
 	if !ok {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
 	recv, mname, args, ok := logosReflectTypeMethodCall(call)
 	if !ok || mname != "Field" || len(args) != 1 {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	idx, ok := logosConstInt(args[0])
+	idx, idxInit, ok := logosConstIntWithInit(args[0])
 	if !ok {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
-	t, se, ok := logosResolveReflectTypeDepth(recv, locals, depth+1)
+	t, recvEffects, ok := logosResolveReflectTypeDepth(recv, locals, depth+1)
 	if !ok || !t.IsStruct() || idx < 0 || idx >= int64(t.NumFields()) {
-		return nil, nil, nil, false
+		return nil, nil, false
 	}
+	logosAppendStmtsEffects(&effects, call.Init())
+	effects = append(effects, recvEffects...)
+	logosAppendStmtsEffects(&effects, idxInit)
 	types.CalcSize(t)
-	return t.Field(int(idx)), se, call.Init(), true
+	return t.Field(int(idx)), effects, true
 }
 
-func logosResolveStructTag(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (string, ir.Node, ir.Nodes, bool) {
-	expr = logosPeelConvNop(expr)
-	if s, ok := logosConstString(expr); ok {
-		return s, nil, nil, true
+func logosResolveStructTag(expr ir.Node, locals map[*ir.Name]*logosStaticReflectLocal) (string, []logosReflectEffect, bool) {
+	var effects []logosReflectEffect
+	expr = logosPeelConvNopEffects(expr, &effects)
+	if s, sInit, ok := logosConstStringWithInit(expr); ok {
+		logosAppendStmtsEffects(&effects, sInit)
+		return s, effects, true
 	}
 	if sel, ok := expr.(*ir.SelectorExpr); ok && sel.Op() == ir.ODOT && sel.Sel.Name == "Tag" {
-		if f, se, innerInit, ok := logosResolveStructFieldExpr(sel.X, locals); ok {
-			var allInit ir.Nodes
-			allInit.Append(sel.Init()...)
-			allInit.Append(innerInit...)
-			return f.Note, se, allInit, true
+		if f, fieldEffects, ok := logosResolveStructFieldExpr(sel.X, locals); ok {
+			logosAppendStmtsEffects(&effects, sel.Init())
+			effects = append(effects, fieldEffects...)
+			return f.Note, effects, true
 		}
 	}
-	return "", nil, nil, false
+	return "", nil, false
 }
 
 func logosResolveConcreteValueOf(expr ir.Node) (*types.Type, ir.Node, bool) {
 	return logosResolveConcreteValueDepth(expr, 0)
 }
 
+func logosWrapValueStep(pos src.XPos, baseInit ir.Nodes, inner ir.Node, sym *types.Sym, argInit ir.Nodes) (ir.Node, bool) {
+	var init ir.Nodes
+	init.Append(baseInit...)
+	if len(argInit) > 0 && !logosIsPureNoPanic(inner) {
+		if ir.CurFunc == nil {
+			return nil, false
+		}
+		tmp := typecheck.TempAt(pos, ir.CurFunc, inner.Type())
+		init.Append(typecheck.Stmt(ir.NewAssignStmt(pos, tmp, inner)))
+		inner = tmp
+	}
+	init.Append(argInit...)
+	sel := typecheck.Expr(ir.NewSelectorExpr(pos, ir.ODOT, inner, sym))
+	if len(init) > 0 {
+		sel = ir.InitExpr(init, sel)
+	}
+	return sel, true
+}
+
 func logosResolveConcreteValueDepth(expr ir.Node, depth int) (*types.Type, ir.Node, bool) {
 	if expr == nil || depth > 8 {
 		return nil, nil, false
 	}
-	call, ok := logosPeelConvNop(expr).(*ir.CallExpr)
+	var outerInit ir.Nodes
+	for expr != nil && expr.Op() == ir.OCONVNOP {
+		outerInit.Append(expr.Init()...)
+		expr = expr.(*ir.ConvExpr).X
+	}
+	call, ok := expr.(*ir.CallExpr)
 	if !ok {
 		return nil, nil, false
 	}
+	outerInit.Append(call.Init()...)
 	if logosIsReflectPkgFunc(call, "ValueOf") && len(call.Args) == 1 {
-		inner, ok := logosUnboxConcreteIface(call.Args[0])
+		inner, argInit, ok := logosUnboxConcreteIfaceInit(call.Args[0])
 		if !ok {
 			return nil, nil, false
+		}
+		outerInit.Append(argInit...)
+		if len(outerInit) > 0 {
+			inner = ir.InitExpr(outerInit, inner)
 		}
 		return logosFormalType(inner.Type()), inner, true
 	}
@@ -1033,7 +1102,7 @@ func logosResolveConcreteValueDepth(expr ir.Node, depth int) (*types.Type, ir.No
 	}
 	switch mname {
 	case "Field":
-		idx, ok := logosConstInt(args[0])
+		idx, idxInit, ok := logosConstIntWithInit(args[0])
 		if !ok || idx < 0 {
 			return nil, nil, false
 		}
@@ -1045,15 +1114,13 @@ func logosResolveConcreteValueDepth(expr ir.Node, depth int) (*types.Type, ir.No
 		if f.Sym == nil || f.Sym.IsBlank() || !types.IsExported(f.Sym.Name) {
 			return nil, nil, false
 		}
-		sel := typecheck.Expr(ir.NewSelectorExpr(call.Pos(), ir.ODOT, inner, f.Sym))
-		if len(call.Init()) > 0 {
-			var init ir.Nodes
-			init.Append(call.Init()...)
-			sel = ir.InitExpr(init, sel)
+		sel, ok := logosWrapValueStep(call.Pos(), outerInit, inner, f.Sym, idxInit)
+		if !ok {
+			return nil, nil, false
 		}
 		return logosFormalType(f.Type), sel, true
 	case "FieldByName":
-		name, ok := logosConstString(args[0])
+		name, nameInit, ok := logosConstStringWithInit(args[0])
 		if !ok || name == "" || name == "_" || !types.IsExported(name) {
 			return nil, nil, false
 		}
@@ -1063,11 +1130,9 @@ func logosResolveConcreteValueDepth(expr ir.Node, depth int) (*types.Type, ir.No
 		}
 		for _, f := range rt.Fields() {
 			if f.Sym != nil && f.Sym.Name == name {
-				sel := typecheck.Expr(ir.NewSelectorExpr(call.Pos(), ir.ODOT, inner, f.Sym))
-				if len(call.Init()) > 0 {
-					var init ir.Nodes
-					init.Append(call.Init()...)
-					sel = ir.InitExpr(init, sel)
+				sel, ok := logosWrapValueStep(call.Pos(), outerInit, inner, f.Sym, nameInit)
+				if !ok {
+					return nil, nil, false
 				}
 				return logosFormalType(f.Type), sel, true
 			}
@@ -1103,17 +1168,32 @@ func logosIsZeroIsValueEq(t *types.Type) bool {
 	return false
 }
 
-func logosUnboxConcreteIface(arg ir.Node) (ir.Node, bool) {
-	arg = logosPeelConvNop(arg)
+func logosUnboxConcreteIfaceInit(arg ir.Node) (ir.Node, ir.Nodes, bool) {
+	var init ir.Nodes
+	for arg != nil && arg.Op() == ir.OCONVNOP {
+		init.Append(arg.Init()...)
+		arg = arg.(*ir.ConvExpr).X
+	}
 	conv, ok := arg.(*ir.ConvExpr)
 	if !ok || conv.Op() != ir.OCONVIFACE || conv.X == nil {
-		return nil, false
+		return nil, nil, false
 	}
 	t := conv.X.Type()
 	if t == nil || t.IsInterface() || t.HasShape() || t.IsUntyped() {
-		return nil, false
+		return nil, nil, false
 	}
-	return conv.X, true
+	init.Append(conv.Init()...)
+	return conv.X, init, true
+}
+
+func logosUnboxConcreteIfaceWithEffects(arg ir.Node) (ir.Node, []logosReflectEffect, bool) {
+	inner, init, ok := logosUnboxConcreteIfaceInit(arg)
+	if !ok {
+		return nil, nil, false
+	}
+	var effects []logosReflectEffect
+	logosAppendStmtsEffects(&effects, init)
+	return inner, effects, true
 }
 
 func logosTypeFromTypeForCall(call *ir.CallExpr) *types.Type {
@@ -1369,20 +1449,82 @@ func logosPeelConvNop(n ir.Node) ir.Node {
 	return n
 }
 
-func logosConstString(n ir.Node) (string, bool) {
-	n = logosPeelConvNop(n)
-	if n != nil && ir.IsConst(n, constant.String) {
-		return constant.StringVal(n.Val()), true
+func logosPeelConvNopEffects(n ir.Node, effects *[]logosReflectEffect) ir.Node {
+	for n != nil && n.Op() == ir.OCONVNOP {
+		if effects != nil {
+			logosAppendStmtsEffects(effects, n.Init())
+		}
+		n = n.(*ir.ConvExpr).X
 	}
-	return "", false
+	return n
+}
+
+func logosAppendStmtsEffects(effects *[]logosReflectEffect, list ir.Nodes) {
+	for _, st := range list {
+		*effects = append(*effects, logosReflectEffect{stmt: st})
+	}
+}
+
+func logosEffectsArePure(effects []logosReflectEffect) bool {
+	for _, ef := range effects {
+		if ef.stmt != nil {
+			return false
+		}
+		if ef.expr != nil && !logosIsPureNoPanic(ef.expr) {
+			return false
+		}
+	}
+	return true
+}
+
+func logosEmitEffects(init *ir.Nodes, pos src.XPos, effects []logosReflectEffect, editStmt, editChild func(ir.Node) ir.Node) {
+	for _, ef := range effects {
+		if ef.stmt != nil {
+			st := ef.stmt
+			if editChild != nil && editStmt != nil {
+				st = editStmt(st)
+			}
+			init.Append(st)
+			continue
+		}
+		logosAppendSideEffect(init, pos, ef.expr, editChild)
+	}
+}
+
+func logosConstStringWithInit(n ir.Node) (string, ir.Nodes, bool) {
+	var init ir.Nodes
+	for n != nil && n.Op() == ir.OCONVNOP {
+		init.Append(n.Init()...)
+		n = n.(*ir.ConvExpr).X
+	}
+	if n != nil && ir.IsConst(n, constant.String) {
+		init.Append(n.Init()...)
+		return constant.StringVal(n.Val()), init, true
+	}
+	return "", nil, false
+}
+
+func logosConstString(n ir.Node) (string, bool) {
+	s, _, ok := logosConstStringWithInit(n)
+	return s, ok
+}
+
+func logosConstIntWithInit(n ir.Node) (int64, ir.Nodes, bool) {
+	var init ir.Nodes
+	for n != nil && n.Op() == ir.OCONVNOP {
+		init.Append(n.Init()...)
+		n = n.(*ir.ConvExpr).X
+	}
+	if n != nil && ir.IsSmallIntConst(n) {
+		init.Append(n.Init()...)
+		return ir.Int64Val(n), init, true
+	}
+	return 0, nil, false
 }
 
 func logosConstInt(n ir.Node) (int64, bool) {
-	n = logosPeelConvNop(n)
-	if n != nil && ir.IsSmallIntConst(n) {
-		return ir.Int64Val(n), true
-	}
-	return 0, false
+	v, _, ok := logosConstIntWithInit(n)
+	return v, ok
 }
 
 func logosTypedConst(pos src.XPos, typ *types.Type, val constant.Value) ir.Node {

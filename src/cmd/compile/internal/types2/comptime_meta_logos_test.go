@@ -29,18 +29,21 @@ type Box[T any] struct {
 	Val T
 }
 
+type SelfRefNodes [comptime.NumField[struct{ Next *SelfRefNodes }]()]int
+
 const (
-	userName    = comptime.TypeName[User]()
-	userString  = comptime.TypeString[User]()
-	userPkg     = comptime.PkgPath[User]()
-	userComp    = comptime.Comparable[User]()
-	nonComp     = comptime.Comparable[NonComp]()
-	userFields  = comptime.NumField[User]()
-	optPkg      = comptime.PkgPath[int?]()
-	optString   = comptime.TypeString[int?]()
-	optName     = comptime.TypeName[int?]()
-	boxOptStr   = comptime.TypeString[Box[int?]]()
-	boxOptName  = comptime.TypeName[Box[int?]]()
+	userName   = comptime.TypeName[User]()
+	userString = comptime.TypeString[User]()
+	userPkg    = comptime.PkgPath[User]()
+	userComp   = comptime.Comparable[User]()
+	nonComp    = comptime.Comparable[NonComp]()
+	userFields = comptime.NumField[User]()
+	optPkg     = comptime.PkgPath[int?]()
+	optString  = comptime.TypeString[int?]()
+	optName    = comptime.TypeName[int?]()
+	boxOptStr  = comptime.TypeString[Box[int?]]()
+	boxOptName = comptime.TypeName[Box[int?]]()
+	selfRefLen = len(SelfRefNodes{})
 )
 
 func perField[T any]() int {
@@ -61,8 +64,24 @@ func fieldArrayAndCond[T any]() int {
 	}
 }
 
+func firstFieldSlot[T any]() int {
+	var a [comptime.NumField[T]()]int
+	a[0] = comptime.Len[[comptime.NumField[T]()]int]()
+	return a[0]
+}
+
+func nameLenDiv[T any]() int {
+	return 100 / len(comptime.TypeName[T]())
+}
+
+func elemFieldCount[T any]() int {
+	type E comptime.Elem[T]
+	return comptime.NumField[E]()
+}
+
 func checkPreds() int {
-	n := perField[User]() + perFieldMinusOne[User]() + fieldArrayAndCond[User]()
+	n := perField[User]() + perFieldMinusOne[User]() + fieldArrayAndCond[User]() +
+		firstFieldSlot[User]() + nameLenDiv[User]() + elemFieldCount[[1]User]()
 	const if comptime.IsPointer[*User]() {
 		n += 1
 	}
@@ -105,6 +124,7 @@ func checkPreds() int {
 		"optName":    `"Option[int]"`,
 		"boxOptStr":  `"sample.Box[logos/rt.Option[int]]"`,
 		"boxOptName": `"Box[logos/rt.Option[int]]"`,
+		"selfRefLen": "1",
 	}
 	for name, want := range wantConsts {
 		obj, ok := pkg.Scope().Lookup(name).(*Const)
@@ -155,5 +175,23 @@ func checkPreds() int {
 	}
 	if !LogosComptimeMetaValid("TypeName", cur) {
 		t.Fatal("expected concrete 40-level diamond struct DAG TypeName to be valid")
+	}
+
+	// Verify deferred array bounds still reject out-of-bounds indexing when
+	// specialized on an empty struct.
+	const badSrc = `package bad
+import "comptime"
+func first[T any]() int {
+	var a [comptime.NumField[T]()]int
+	return a[0]
+}
+func badCall() int { return first[struct{}]() }
+`
+	bf, err := syntax.Parse(syntax.NewFileBase("bad.lgo"), strings.NewReader(badSrc), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("parse bad: %v", err)
+	}
+	if _, err := conf.Check("example.com/app/bad", []*syntax.File{bf}, nil); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+		t.Fatalf("expected specialization first[struct{}]() to fail bounds check, got %v", err)
 	}
 }

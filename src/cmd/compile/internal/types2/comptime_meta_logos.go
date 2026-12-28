@@ -111,6 +111,9 @@ func (check *Checker) logosMetaCall(x *operand, call *syntax.CallExpr, fname str
 	if !ok || len(call.ArgList) != 0 {
 		return false
 	}
+	if check.conf.Logos {
+		syntax.LogosTypeArguments(idx)
+	}
 	targs := syntax.UnpackListExpr(idx.Index)
 	if len(targs) != 1 {
 		return false
@@ -212,7 +215,15 @@ func (check *Checker) logosUnknownArrayLen(x *operand) (int64, bool) {
 	if !isInteger(x.typ()) && x.typ() != Typ[UntypedFloat] {
 		return 0, false
 	}
-	return 0, true
+	return logosPendingArrayLen, true
+}
+
+func (check *Checker) logosBuiltinUnknownLen(dst *constant.Value, v constant.Value) bool {
+	if !check.logosUnknownConst(v) {
+		return false
+	}
+	*dst = constant.MakeUnknown()
+	return true
 }
 
 // LogosComptimeMetaValid reports whether comptime.<fname>[targ]() is
@@ -325,18 +336,40 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 		}
 		return false
 	case *Named:
-		if logosComptimePending(u) {
-			return true
-		}
-		if targs := u.TypeArgs(); targs != nil {
-			for i := range targs.Len() {
-				if logosWalkUnknown(targs.At(i), seen) {
-					return true
+		var fwdOrigins map[*Named]bool
+		for cur := u; cur != nil; {
+			if logosComptimePending(cur) {
+				return true
+			}
+			if targs := cur.TypeArgs(); targs != nil {
+				for i := range targs.Len() {
+					if logosWalkUnknown(targs.At(i), seen) {
+						return true
+					}
 				}
 			}
-		}
-		if under := u.Underlying(); under != nil {
-			return logosWalkUnknown(under, seen)
+			orig := cur.Origin()
+			if fwdOrigins[orig] {
+				return false
+			}
+			if fwdOrigins == nil {
+				fwdOrigins = make(map[*Named]bool)
+			}
+			fwdOrigins[orig] = true
+			rhs := cur.unpack().rhs()
+			if rhs == nil {
+				return false
+			}
+			rhs = Unalias(rhs)
+			next, ok := rhs.(*Named)
+			if !ok {
+				return logosWalkUnknown(rhs, seen)
+			}
+			if seen[next] {
+				return false
+			}
+			seen[next] = true
+			cur = next
 		}
 		return false
 	case *Pointer:
@@ -344,7 +377,7 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 	case *Slice:
 		return logosWalkUnknown(u.Elem(), seen)
 	case *Array:
-		return logosWalkUnknown(u.Elem(), seen)
+		return u.len < 0 || logosWalkUnknown(u.Elem(), seen)
 	case *Chan:
 		return logosWalkUnknown(u.Elem(), seen)
 	case *Map:

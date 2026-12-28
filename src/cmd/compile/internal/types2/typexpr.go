@@ -327,7 +327,7 @@ func (check *Checker) typInternal(e0 syntax.Expr, def *TypeName) (T Type) {
 			typ.len = -1
 		}
 		typ.elem = check.varType(e.Elem)
-		if typ.len >= 0 {
+		if typ.len >= 0 || typ.len == logosPendingArrayLen {
 			return typ
 		}
 		// report error if we encountered [...]
