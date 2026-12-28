@@ -42,36 +42,30 @@ func logosCloneBaseName(name string) string {
 	var base []byte
 	rest := name
 	for {
-		i := strings.Index(rest, abi.LogosCtCloneMarker)
+		i := strings.Index(rest, abi.LogosCtInstanceInfix)
 		if i < 0 {
-			if base == nil {
-				return name
-			}
-			return string(append(base, rest...))
+			break
 		}
-		after := rest[i+len(abi.LogosCtCloneMarker):]
-		if !logosCtInstanceID(after) {
-			if base == nil {
-				base = make([]byte, 0, len(name))
-			}
-			base = append(base, rest[:i+len(abi.LogosCtCloneMarker)]...)
-			rest = after
+		id := rest[i+len(abi.LogosCtInstanceInfix):]
+		if len(base)+i == 0 || !logosCtInstanceID(id) {
+			base = append(base, rest[:i+len(abi.LogosCtInstanceInfix)]...)
+			rest = id
 			continue
 		}
-		if base == nil {
-			base = make([]byte, 0, len(name))
-		}
 		base = append(base, rest[:i]...)
-		rest = after[abi.LogosCtInstanceIDLen:]
+		rest = id[abi.LogosCtInstanceIDLen:]
 	}
+	if base == nil {
+		return name
+	}
+	return string(append(base, rest...))
 }
 
 func logosCtInstanceID(s string) bool {
 	if len(s) < abi.LogosCtInstanceIDLen {
 		return false
 	}
-	for i := range abi.LogosCtInstanceIDLen {
-		c := s[i]
+	for _, c := range []byte(s[:abi.LogosCtInstanceIDLen]) {
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
 			return false
 		}
