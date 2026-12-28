@@ -51,6 +51,15 @@ func TestReflectOptRetainsFoldedIndexEffects(t *testing.T) {
 		t.Fatalf("logosWrapValueStep init[0] = %v, want receiver temp assignment before index init", wrappedSel.Init()[0])
 	}
 
+	pureSel, ok := logosWrapValueStep(src.NoXPos, nil, recvTmp, types.LocalPkg.Lookup("ID"), ir.Nodes{stmt2})
+	if !ok || len(pureSel.Init()) != 2 || pureSel.Init()[1] != stmt2 {
+		t.Fatalf("logosWrapValueStep pure init = %v (ok=%v), want receiver snapshot followed by stmt2", pureSel.Init(), ok)
+	}
+	pureAs, ok := pureSel.Init()[0].(*ir.AssignStmt)
+	if !ok || pureAs.Y != recvTmp {
+		t.Fatalf("logosWrapValueStep pure init[0] = %v, want receiver snapshot before index init", pureSel.Init()[0])
+	}
+
 	var emitted ir.Nodes
 	logosEmitEffects(&emitted, src.NoXPos, []logosReflectEffect{
 		{expr: recvTmp},

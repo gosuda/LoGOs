@@ -1054,7 +1054,7 @@ func logosResolveConcreteValueOf(expr ir.Node) (*types.Type, ir.Node, bool) {
 func logosWrapValueStep(pos src.XPos, baseInit ir.Nodes, inner ir.Node, sym *types.Sym, argInit ir.Nodes) (ir.Node, bool) {
 	var init ir.Nodes
 	init.Append(baseInit...)
-	if len(argInit) > 0 && !logosIsPureNoPanic(inner) {
+	if len(argInit) > 0 {
 		if ir.CurFunc == nil {
 			return nil, false
 		}
