@@ -467,7 +467,7 @@ func buildAndOptimizeWasmFuncs(
 					case objabi.R_WASMADDR32:
 						addr := ldr.SymValue(rs) + r.Add()
 						if ldr.SymType(rs).IsText() || addr < -1<<31 || addr > 1<<31-1 {
-							ldr.Errorf(fn, "R_WASMADDR32 target %s+%d (%#x) out of 32-bit data range", rawName, r.Add(), addr)
+							ldr.Errorf(fn, "R_WASMADDR32 target %s+%d (%#x) out of 32-bit data range", ldr.SymName(rs), r.Add(), addr)
 							continue
 						}
 						writeSleb128(&wfn, addr)
