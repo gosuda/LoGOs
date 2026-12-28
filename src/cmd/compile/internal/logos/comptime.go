@@ -1029,7 +1029,9 @@ func (r *ctReducer) reduceExpr(e syntax.Expr, f *ctFrame) syntax.Expr {
 					r.invalid(e, "[comptime::error_not_constant] comptime.Error needs a constant message")
 				}
 			}
-		case "IsStruct", "IsArray", "IsInterface", "Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported":
+		case "IsStruct", "IsArray", "IsInterface", "IsPointer", "IsSlice", "IsMap",
+			"Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported",
+			"TypeName", "TypeString", "PkgPath", "Comparable", "NumField":
 			if tv := f.info.Types[e]; tv.Value != nil {
 				return r.constant(e.Pos(), tv.Value)
 			}
