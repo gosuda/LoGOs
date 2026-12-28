@@ -26,6 +26,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const fixture = `package main
@@ -51,6 +52,68 @@ func main() {
 	}
 }
 
+// quoteToolArg encodes a single executable path using cmd/internal/quoted.Join
+// rules so cmd/go (CC) and cmd/link (-extld) parse paths containing spaces as
+// one argument without backslash unescaping.
+func quoteToolArg(arg string) (string, error) {
+	var sawSpace, sawSingleQuote, sawDoubleQuote bool
+	for _, c := range arg {
+		switch {
+		case c > unicode.MaxASCII:
+			continue
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			sawSpace = true
+		case c == '\'':
+			sawSingleQuote = true
+		case c == '"':
+			sawDoubleQuote = true
+		}
+	}
+	switch {
+	case !sawSpace && !sawSingleQuote && !sawDoubleQuote:
+		return arg, nil
+	case !sawSingleQuote:
+		return "'" + arg + "'", nil
+	case !sawDoubleQuote:
+		return `"` + arg + `"`, nil
+	default:
+		return "", fmt.Errorf("path %q contains both single and double quotes and cannot be quoted", arg)
+	}
+}
+
+func withEnv(base []string, overrides ...string) []string {
+	drop := make(map[string]bool, len(overrides))
+	for _, kv := range overrides {
+		if k, _, ok := strings.Cut(kv, "="); ok {
+			drop[k] = true
+		}
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if !drop[k] {
+			out = append(out, kv)
+		}
+	}
+	return append(out, overrides...)
+}
+
+func resolveTempBaseAndEnv(baseEnv []string) (string, []string, error) {
+	tempBase, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return "", nil, err
+	}
+	overrides := []string{"TMPDIR=" + tempBase}
+	if goTmp := os.Getenv("GOTMPDIR"); goTmp != "" {
+		absGoTmp, err := filepath.Abs(goTmp)
+		if err != nil {
+			return "", nil, err
+		}
+		overrides = append(overrides, "GOTMPDIR="+absGoTmp)
+	}
+	return tempBase, withEnv(baseEnv, overrides...), nil
+}
+
 // driver runs as -extld. Pass through the real driver's output and status.
 // Classify the linker's input files, not flags shared by multiple commands.
 func driver(trace string) {
@@ -63,7 +126,11 @@ func driver(trace string) {
 			kind = "final"
 		}
 	}
-	cmd := exec.Command(os.Getenv("CC"), os.Args[1:]...)
+	cc := os.Getenv("LOGOS_RELINK_CC")
+	if cc == "" {
+		cc = os.Getenv("CC")
+	}
+	cmd := exec.Command(cc, os.Args[1:]...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	start := time.Now()
 	err := cmd.Run()
@@ -93,17 +160,39 @@ func run(n int, cc string) error {
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "relink-")
+	quotedCC, err := quoteToolArg(cc)
+	if err != nil {
+		return err
+	}
+	tempBase, baseEnv, err := resolveTempBaseAndEnv(os.Environ())
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(tempBase, "relink-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(fixture), 0600); err != nil {
 		return err
 	}
-	env := append(os.Environ(), "GOCACHE="+filepath.Join(dir, "cache"), "CC="+cc,
-		"CGO_ENABLED=1", "GOENV=off", "GOFLAGS=", "GOWORK=off", "GOTOOLCHAIN=local", "GOCACHEPROG=",
-		"GOOS="+runtime.GOOS, "GOARCH="+runtime.GOARCH)
+	env := withEnv(baseEnv,
+		"GOCACHE="+filepath.Join(dir, "cache"),
+		"CC="+quotedCC,
+		"LOGOS_RELINK_CC="+cc,
+		"CGO_ENABLED=1",
+		"GOENV=off",
+		"GOFLAGS=",
+		"GOWORK=off",
+		"GOTOOLCHAIN=local",
+		"GOCACHEPROG=",
+		"GOOS="+runtime.GOOS,
+		"GOARCH="+runtime.GOARCH,
+	)
 	tool := exec.Command("go", "env", "GOTOOLDIR", "GOVERSION")
 	tool.Dir, tool.Env, tool.Stderr = dir, env, os.Stderr
 	metadata, err := tool.Output()
@@ -123,9 +212,9 @@ func run(n int, cc string) error {
 		return fmt.Errorf("build cgo archives: %w", err)
 	}
 	var archive string
-	for line := range strings.Lines(string(cfg)) {
+	for _, line := range strings.Split(string(cfg), "\n") {
 		if path, ok := strings.CutPrefix(line, "packagefile command-line-arguments="); ok {
-			archive = strings.TrimSuffix(path, "\n")
+			archive = strings.TrimSpace(path)
 		}
 	}
 	if archive == "" {
@@ -135,6 +224,14 @@ func run(n int, cc string) error {
 		return err
 	}
 	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	self, err = filepath.Abs(self)
+	if err != nil {
+		return err
+	}
+	quotedSelf, err := quoteToolArg(self)
 	if err != nil {
 		return err
 	}
@@ -150,13 +247,13 @@ func run(n int, cc string) error {
 		for _, mode := range orders[i%len(orders)] {
 			name := fmt.Sprintf("%d-%s", i, mode)
 			out := filepath.Join(dir, name)
-			linkMode, extld, linkEnv := mode, cc, env
+			linkMode, extld, linkEnv := mode, quotedCC, env
 			if mode == "traced" {
-				linkMode, extld = "external", self
-				linkEnv = append(env, "LOGOS_RELINK_TRACE="+out+".log")
+				linkMode, extld = "external", quotedSelf
+				linkEnv = withEnv(env, "LOGOS_RELINK_TRACE="+out+".log")
 			}
 			cmd := exec.Command(link, "-importcfg=importcfg", "-linkmode="+linkMode,
-				fmt.Sprintf("-extld=%q", extld), "-o", out, archive)
+				"-extld="+extld, "-o", out, archive)
 			cmd.Dir, cmd.Env, cmd.Stderr = dir, linkEnv, os.Stderr
 			start := time.Now()
 			err := cmd.Run()
@@ -188,7 +285,10 @@ func report(i int, mode, out string, ns int64) error {
 	type calls struct{ count, ns int64 }
 	var probe, final, other calls
 	categories := map[string]*calls{"probe": &probe, "final": &final, "other": &other}
-	for line := range bytes.Lines(data) {
+	for _, line := range bytes.Split(bytes.TrimSpace(data), []byte("\n")) {
+		if len(line) == 0 {
+			continue
+		}
 		var kind string
 		var elapsed int64
 		if _, err := fmt.Sscan(string(line), &kind, &elapsed); err != nil {
