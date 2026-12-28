@@ -282,4 +282,33 @@ func mixed(x any, it Item) (string, reflect.Type) {
 			t.Fatalf("expected Item query rewrite:\n%s", rewritten)
 		}
 	})
+
+	t.Run("withholds numeric constant rewrite inside shifts and wrapping arithmetic", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"math/bits"
+	"reflect"
+)
+
+type One struct{ X int }
+
+func topBit() (uint, int, string) {
+	return uint(reflect.TypeFor[One]().NumField() << (bits.UintSize - 1)),
+		reflect.TypeFor[One]().NumField() + 1,
+		reflect.TypeFor[One]().Name()
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "shiftwrap.lgo", src)
+		if len(tasks) != 2 {
+			t.Fatalf("expected 2 fallback tasks for wrapping shift/add numeric queries, got %+v (edits=%+v)", tasks, edits)
+		}
+		if !strings.Contains(rewritten, `reflect.TypeFor[One]().NumField() << (bits.UintSize - 1)`) {
+			t.Fatalf("expected shift query to remain non-constant:\n%s", rewritten)
+		}
+		if !strings.Contains(rewritten, `comptime.TypeName[One]()`) {
+			t.Fatalf("expected string metadata query to rewrite:\n%s", rewritten)
+		}
+		_, _, _ = runNextSingleFile(t, "shiftwrap.lgo", rewritten)
+	})
 }

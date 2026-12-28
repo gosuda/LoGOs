@@ -6,7 +6,7 @@ package lint
 
 import (
 	"fmt"
-	"slices"
+	"go/constant"
 	"strings"
 
 	"cmd/compile/internal/syntax"
@@ -39,6 +39,8 @@ type lintReflectContext struct {
 	blockedMethodCalls map[*syntax.CallExpr]bool
 	exprStmtCalls      map[*syntax.CallExpr]bool
 	goDeferCalls       map[*syntax.CallExpr]bool
+	layoutPosCalls     map[*syntax.CallExpr]bool
+	unsafeNumericCalls map[*syntax.CallExpr]bool
 	sigVars            map[*types2.Var]bool
 	totalVarUses       map[*types2.Var]int
 }
@@ -49,6 +51,8 @@ func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectConte
 		blockedMethodCalls: make(map[*syntax.CallExpr]bool),
 		exprStmtCalls:      make(map[*syntax.CallExpr]bool),
 		goDeferCalls:       make(map[*syntax.CallExpr]bool),
+		layoutPosCalls:     make(map[*syntax.CallExpr]bool),
+		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
 		sigVars:            make(map[*types2.Var]bool),
 		totalVarUses:       make(map[*types2.Var]int),
 	}
@@ -114,7 +118,142 @@ func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectConte
 		}
 		return true
 	})
+	var markLayoutPos func(syntax.Node, bool)
+	markLayoutPos = func(root syntax.Node, active bool) {
+		if root == nil {
+			return
+		}
+		syntax.Inspect(root, func(cur syntax.Node) bool {
+			if cur == nil {
+				return false
+			}
+			if active {
+				if call, ok := cur.(*syntax.CallExpr); ok {
+					ctx.layoutPosCalls[call] = true
+				}
+				return true
+			}
+			switch st := cur.(type) {
+			case *syntax.ConstForStmt:
+				markLayoutPos(st.Range, true)
+				markLayoutPos(st.Body, true)
+				return false
+			case *syntax.ConstIfStmt:
+				markLayoutPos(st.Cond, true)
+				markLayoutPos(st.Then, false)
+				markLayoutPos(st.Else, false)
+				return false
+			}
+			return true
+		})
+	}
+	for _, decl := range f.DeclList {
+		fn, ok := decl.(*syntax.FuncDecl)
+		if !ok {
+			continue
+		}
+		if len(fn.TParamList) > 0 {
+			markLayoutPos(fn, true)
+		} else if fn.Body != nil {
+			markLayoutPos(fn.Body, false)
+		}
+	}
+	markLintUnsafeNumericCalls(f, info, ctx.unsafeNumericCalls)
 	return ctx
+}
+
+func lintConversionSafeForNumericConst(dst types2.Type) bool {
+	if dst == nil {
+		return false
+	}
+	switch u := dst.Underlying().(type) {
+	case *types2.Interface:
+		return true
+	case *types2.Basic:
+		return u.Info()&(types2.IsFloat|types2.IsComplex) != 0
+	}
+	return false
+}
+
+func markLintUnsafeNumericCalls(root syntax.Node, info *types2.Info, out map[*syntax.CallExpr]bool) {
+	var walk func(syntax.Node, bool)
+	walk = func(n syntax.Node, unsafe bool) {
+		if n == nil {
+			return
+		}
+		switch e := n.(type) {
+		case *syntax.ParenExpr:
+			walk(e.X, unsafe)
+			return
+		case *syntax.Operation:
+			if e.Y == nil {
+				switch e.Op {
+				case syntax.Sub, syntax.Xor:
+					walk(e.X, true)
+				case syntax.Add:
+					walk(e.X, unsafe)
+				default:
+					walk(e.X, false)
+				}
+				return
+			}
+			switch e.Op {
+			case syntax.Shl, syntax.Shr, syntax.Add, syntax.Sub, syntax.Mul:
+				walk(e.X, true)
+				walk(e.Y, true)
+			case syntax.Div, syntax.Rem:
+				lhsUnsafe := unsafe
+				if tv, ok := info.Types[e.Y]; ok && tv.Value != nil {
+					iv := constant.ToInt(tv.Value)
+					if iv.Kind() != constant.Int || constant.Sign(iv) <= 0 {
+						lhsUnsafe = true
+					}
+				}
+				walk(e.X, lhsUnsafe)
+				walk(e.Y, true)
+			default:
+				walk(e.X, false)
+				walk(e.Y, false)
+			}
+			return
+		case *syntax.CallExpr:
+			if unsafe {
+				out[e] = true
+			}
+			if len(e.ArgList) == 1 && !e.HasDots && info.Types[e.Fun].IsType() {
+				walk(e.Fun, false)
+				walk(e.ArgList[0], unsafe || !lintConversionSafeForNumericConst(info.TypeOf(e)))
+				return
+			}
+			walk(e.Fun, false)
+			for _, arg := range e.ArgList {
+				walk(arg, false)
+			}
+			return
+		case *syntax.IndexExpr:
+			walk(e.X, false)
+			walk(e.Index, !info.Types[e.X].IsType())
+			return
+		case *syntax.SliceExpr:
+			walk(e.X, false)
+			for _, idx := range e.Index {
+				walk(idx, true)
+			}
+			return
+		}
+		syntax.Inspect(n, func(cur syntax.Node) bool {
+			if cur == nil || cur == n {
+				return true
+			}
+			switch cur.(type) {
+			case *syntax.ParenExpr, *syntax.Operation, *syntax.CallExpr, *syntax.IndexExpr, *syntax.SliceExpr:
+				walk(cur, false)
+				return false
+			}
+			return true
+		})
+	}
+	walk(root, false)
 }
 
 func (ctx *lintReflectContext) isBlockLocalVar(v *types2.Var) bool {
@@ -254,7 +393,7 @@ func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax
 	if staticReflectShadowedAt(pass, f, call.Pos(), qual) {
 		return zero, false
 	}
-	rep, ok := staticReflectReplacement(pass, f, call, qual, sel.Sel.Value, targText, targType)
+	rep, ok := staticReflectReplacement(pass, f, call, qual, sel.Sel.Value, targText, targType, rctx)
 	if !ok {
 		return zero, false
 	}
@@ -270,56 +409,7 @@ func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax
 	}, true
 }
 
-func lintInComptimeLayoutPos(f *syntax.File, target *syntax.CallExpr) bool {
-	inPos := false
-	for _, decl := range f.DeclList {
-		fn, ok := decl.(*syntax.FuncDecl)
-		if !ok {
-			continue
-		}
-		if len(fn.TParamList) > 0 {
-			syntax.Inspect(fn, func(n syntax.Node) bool {
-				if n == target {
-					inPos = true
-					return false
-				}
-				return !inPos
-			})
-		} else if fn.Body != nil {
-			syntax.Inspect(fn.Body, func(n syntax.Node) bool {
-				switch st := n.(type) {
-				case *syntax.ConstForStmt:
-					syntax.Inspect(st, func(m syntax.Node) bool {
-						if m == target {
-							inPos = true
-							return false
-						}
-						return !inPos
-					})
-					return false
-				case *syntax.ConstIfStmt:
-					if st.Cond != nil {
-						syntax.Inspect(st.Cond, func(m syntax.Node) bool {
-							if m == target {
-								inPos = true
-								return false
-							}
-							return !inPos
-						})
-					}
-					return !inPos
-				}
-				return !inPos
-			})
-		}
-		if inPos {
-			return true
-		}
-	}
-	return false
-}
-
-func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr, qual, method, targText string, targType types2.Type) (string, bool) {
+func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr, qual, method, targText string, targType types2.Type, rctx *lintReflectContext) (string, bool) {
 	pos := call.Pos()
 	switch method {
 	case "Name":
@@ -343,22 +433,22 @@ func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr,
 		}
 		return qual + ".Comparable[" + targText + "]()", true
 	case "NumField":
-		if !types2.LogosComptimeMetaValid("NumField", targType) || staticReflectShadowedAt(pass, f, pos, "int") {
+		if rctx.unsafeNumericCalls[call] || !types2.LogosComptimeMetaValid("NumField", targType) || staticReflectShadowedAt(pass, f, pos, "int") {
 			return "", false
 		}
 		return "int(" + qual + ".NumField[" + targText + "]())", true
 	case "Size":
-		if !lintInComptimeLayoutPos(f, call) || staticReflectShadowedAt(pass, f, pos, "uintptr") {
+		if rctx.unsafeNumericCalls[call] || !rctx.layoutPosCalls[call] || staticReflectShadowedAt(pass, f, pos, "uintptr") {
 			return "", false
 		}
 		return "uintptr(" + qual + ".SizeOf[" + targText + "]())", true
 	case "Align":
-		if !lintInComptimeLayoutPos(f, call) || staticReflectShadowedAt(pass, f, pos, "int") {
+		if rctx.unsafeNumericCalls[call] || !rctx.layoutPosCalls[call] || staticReflectShadowedAt(pass, f, pos, "int") {
 			return "", false
 		}
 		return "int(" + qual + ".AlignOf[" + targText + "]())", true
 	case "Len":
-		if !lintInComptimeLayoutPos(f, call) || staticReflectShadowedAt(pass, f, pos, "int") {
+		if rctx.unsafeNumericCalls[call] || !rctx.layoutPosCalls[call] || staticReflectShadowedAt(pass, f, pos, "int") {
 			return "", false
 		}
 		if _, isArr := targType.Underlying().(*types2.Array); !isArr {
@@ -499,7 +589,7 @@ func staticReflectIsPureExpr(info *types2.Info, e syntax.Expr) bool {
 			return false
 		}
 		under := litType.Underlying()
-		if mp, isMap := under.(*types2.Map); isMap && len(e.ElemList) > 0 && staticReflectCanHoldInterface(mp.Key(), nil) {
+		if mp, isMap := under.(*types2.Map); isMap && len(e.ElemList) > 0 && staticReflectCanHoldInterface(mp.Key(), make(map[types2.Type]bool)) {
 			return false
 		}
 		_, isStruct := under.(*types2.Struct)
@@ -522,15 +612,15 @@ func staticReflectIsPureExpr(info *types2.Info, e syntax.Expr) bool {
 	return false
 }
 
-func staticReflectCanHoldInterface(t types2.Type, seen []types2.Type) bool {
+func staticReflectCanHoldInterface(t types2.Type, seen map[types2.Type]bool) bool {
 	if t == nil {
 		return false
 	}
 	t = types2.Unalias(t)
-	if slices.Contains(seen, t) {
+	if seen[t] {
 		return false
 	}
-	seen = append(seen, t)
+	seen[t] = true
 	if _, isTP := t.(*types2.TypeParam); isTP {
 		return true
 	}

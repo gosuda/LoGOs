@@ -232,4 +232,33 @@ func f() string { return reflect.TypeFor[S]().Name() }
 			}
 		}
 	})
+
+	t.Run("skips numeric queries inside shifts and wrapping arithmetic while matching layout queries", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"math/bits"
+	"reflect"
+)
+
+type One struct{ X int }
+
+func calc[T any]() (uint, uintptr) {
+	wrapped := uint(reflect.TypeFor[One]().NumField() << (bits.UintSize - 1))
+	return wrapped, reflect.TypeFor[T]().Size()
+}
+`
+		in := checkSrc(t, KindLgo, "wrap_and_layout.lgo", src)
+		var matches []Result
+		for _, res := range Run(in) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
+			t.Fatalf("expected only Size() in generic layout pos to match (wrapping shift skipped), got %+v", matches)
+		}
+		rewritten := applyAtomicFix(t, src, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		_ = checkSrc(t, KindLgo, "wrap_and_layout.lgo", rewritten)
+	})
 }

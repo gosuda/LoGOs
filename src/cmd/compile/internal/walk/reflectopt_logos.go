@@ -60,18 +60,21 @@ type logosStaticReflectLocal struct {
 }
 
 type logosReflectOptPass struct {
-	fn     *ir.Func
-	locals map[*ir.Name]*logosStaticReflectLocal
-	folded bool
+	fn         *ir.Func
+	locals     map[*ir.Name]*logosStaticReflectLocal
+	localOrder []*ir.Name
+	folded     bool
 }
 
 func logosOptimizeReflect(fn *ir.Func) {
 	if !logosReflectOptActive() || fn == nil || len(fn.Body) == 0 || logosSkipReflectOptPkg() {
 		return
 	}
+	locals, localOrder := logosCollectStaticReflectLocals(fn)
 	pass := &logosReflectOptPass{
-		fn:     fn,
-		locals: logosCollectStaticReflectLocals(fn),
+		fn:         fn,
+		locals:     locals,
+		localOrder: localOrder,
 	}
 
 	var (
@@ -238,64 +241,88 @@ func logosOptimizeReflect(fn *ir.Func) {
 		return
 	}
 
-	eliminated := make(map[*ir.Name]bool, len(pass.locals))
-	for {
-		reads := make(map[*ir.Name]int, len(pass.locals))
-		var countReads func(ir.Node)
-		countReads = func(n ir.Node) {
-			if n == nil {
+	reads := make(map[*ir.Name]int, len(pass.locals))
+	defYDeps := make(map[*ir.Name][]*ir.Name, len(pass.locals))
+	var countReads func(ir.Node, *ir.Name)
+	countReads = func(n ir.Node, owner *ir.Name) {
+		if n == nil {
+			return
+		}
+		if as, ok := n.(*ir.AssignStmt); ok && as.Op() == ir.OAS && as.Def {
+			if nm, ok := as.X.(*ir.Name); ok && pass.locals[nm] != nil && pass.locals[nm].def == as {
+				for _, st := range as.Init() {
+					countReads(st, owner)
+				}
+				countReads(as.Y, nm)
 				return
 			}
-			if as, ok := n.(*ir.AssignStmt); ok && as.Op() == ir.OAS && as.Def {
-				if nm, ok := as.X.(*ir.Name); ok && pass.locals[nm] != nil && pass.locals[nm].def == as {
-					for _, st := range as.Init() {
-						countReads(st)
-					}
-					countReads(as.Y)
-					return
+		}
+		if nm, ok := n.(*ir.Name); ok && pass.locals[nm] != nil {
+			reads[nm]++
+			if owner != nil {
+				defYDeps[owner] = append(defYDeps[owner], nm)
+			}
+		}
+		ir.DoChildren(n, func(c ir.Node) bool {
+			countReads(c, owner)
+			return false
+		})
+	}
+	for _, st := range fn.Body {
+		countReads(st, nil)
+	}
+
+	eliminated := make(map[*ir.Name]bool, len(pass.locals))
+	queue := make([]*ir.Name, 0, len(pass.locals))
+	for _, nm := range pass.localOrder {
+		if info := pass.locals[nm]; info != nil && info.def != nil && reads[nm] == 0 {
+			queue = append(queue, nm)
+		}
+	}
+	for head := 0; head < len(queue); head++ {
+		nm := queue[head]
+		info := pass.locals[nm]
+		if eliminated[nm] || reads[nm] != 0 || info == nil || info.def == nil {
+			continue
+		}
+		eliminated[nm] = true
+		deps := defYDeps[nm]
+		defYDeps[nm] = nil
+		for _, dep := range deps {
+			reads[dep]--
+		}
+		pos := info.def.Pos()
+		prevInitLen := len(info.def.Init())
+		if info.def.Y != nil && len(info.def.Y.Init()) > 0 {
+			yInit := info.def.Y.Init()
+			info.def.Y.SetInit(nil)
+			editStmts(yInit)
+			info.def.PtrInit().Append(yInit...)
+		}
+		if info.sideEff != nil && !logosIsPureNoPanic(info.sideEff) {
+			se := editExpr(info.sideEff)
+			blank := typecheck.Stmt(ir.NewAssignStmt(pos, ir.BlankNode, se))
+			info.def.PtrInit().Append(blank)
+		}
+		for _, st := range info.def.Init()[prevInitLen:] {
+			countReads(st, nil)
+		}
+		info.def.Y = typecheck.Expr(ir.NewZero(pos, nm.Type()))
+		for _, dep := range deps {
+			if !eliminated[dep] && reads[dep] == 0 {
+				if dinfo := pass.locals[dep]; dinfo != nil && dinfo.def != nil {
+					queue = append(queue, dep)
 				}
 			}
-			if nm, ok := n.(*ir.Name); ok && pass.locals[nm] != nil {
-				reads[nm]++
-			}
-			ir.DoChildren(n, func(c ir.Node) bool {
-				countReads(c)
-				return false
-			})
-		}
-		for _, st := range fn.Body {
-			countReads(st)
-		}
-
-		changed := false
-		for nm, info := range pass.locals {
-			if eliminated[nm] || reads[nm] != 0 || info.def == nil {
-				continue
-			}
-			eliminated[nm] = true
-			changed = true
-			pos := info.def.Pos()
-			if info.def.Y != nil && len(info.def.Y.Init()) > 0 {
-				editStmts(info.def.Y.Init())
-				info.def.PtrInit().Append(info.def.Y.Init()...)
-			}
-			if info.sideEff != nil && !logosIsPureNoPanic(info.sideEff) {
-				se := editExpr(info.sideEff)
-				blank := typecheck.Stmt(ir.NewAssignStmt(pos, ir.BlankNode, se))
-				info.def.PtrInit().Append(blank)
-			}
-			info.def.Y = typecheck.Expr(ir.NewZero(pos, nm.Type()))
-		}
-		if !changed {
-			break
 		}
 	}
 }
 
-func logosCollectStaticReflectLocals(fn *ir.Func) map[*ir.Name]*logosStaticReflectLocal {
+func logosCollectStaticReflectLocals(fn *ir.Func) (map[*ir.Name]*logosStaticReflectLocal, []*ir.Name) {
 	hasGoto := false
 	assignCount := make(map[*ir.Name]int)
 	defs := make(map[*ir.Name]*ir.AssignStmt)
+	var defOrder []*ir.Name
 	noteTarget := func(x ir.Node) {
 		for x != nil {
 			switch u := x.(type) {
@@ -323,6 +350,9 @@ func logosCollectStaticReflectLocals(fn *ir.Func) map[*ir.Name]*logosStaticRefle
 			noteTarget(s.X)
 			if s.Op() == ir.OAS && s.Def {
 				if nm, ok := s.X.(*ir.Name); ok && nm.Class == ir.PAUTO && nm.Curfn == fn && !nm.Addrtaken() && !nm.IsClosureVar() && !nm.Byval() {
+					if _, exists := defs[nm]; !exists {
+						defOrder = append(defOrder, nm)
+					}
 					defs[nm] = s
 				}
 			}
@@ -342,39 +372,87 @@ func logosCollectStaticReflectLocals(fn *ir.Func) map[*ir.Name]*logosStaticRefle
 		}
 	})
 	if hasGoto || len(defs) == 0 {
-		return nil
+		return nil, nil
 	}
+
+	// Sort candidate definitions in dependency post-order iteratively so linear
+	// chains (t0 -> t1 -> ... -> tn) resolve in one O(N) pass without deep
+	// recursion or quadratic map rescans.
+	type dfsFrame struct {
+		nm   *ir.Name
+		deps []*ir.Name
+		idx  int
+	}
+	state := make(map[*ir.Name]uint8, len(defs))
+	topo := make([]*ir.Name, 0, len(defOrder))
+	var stack []dfsFrame
+	for _, root := range defOrder {
+		if state[root] != 0 {
+			continue
+		}
+		def := defs[root]
+		if def == nil || assignCount[root] != 1 || def.Y == nil {
+			state[root] = 2
+			continue
+		}
+		state[root] = 1
+		var rootDeps []*ir.Name
+		ir.Visit(def.Y, func(n ir.Node) {
+			if dep, ok := n.(*ir.Name); ok && defs[dep] != nil && state[dep] == 0 {
+				rootDeps = append(rootDeps, dep)
+			}
+		})
+		stack = append(stack, dfsFrame{nm: root, deps: rootDeps})
+		for len(stack) > 0 {
+			top := &stack[len(stack)-1]
+			if top.idx < len(top.deps) {
+				dep := top.deps[top.idx]
+				top.idx++
+				if state[dep] != 0 {
+					continue
+				}
+				ddef := defs[dep]
+				if ddef == nil || assignCount[dep] != 1 || ddef.Y == nil {
+					state[dep] = 2
+					continue
+				}
+				state[dep] = 1
+				var ddeps []*ir.Name
+				ir.Visit(ddef.Y, func(n ir.Node) {
+					if nextDep, ok := n.(*ir.Name); ok && defs[nextDep] != nil && state[nextDep] == 0 {
+						ddeps = append(ddeps, nextDep)
+					}
+				})
+				stack = append(stack, dfsFrame{nm: dep, deps: ddeps})
+				continue
+			}
+			state[top.nm] = 2
+			topo = append(topo, top.nm)
+			stack = stack[:len(stack)-1]
+		}
+	}
+
 	var out map[*ir.Name]*logosStaticReflectLocal
-	for range len(defs) {
-		added := false
-		for nm, def := range defs {
-			if out != nil && out[nm] != nil {
-				continue
+	var keptOrder []*ir.Name
+	for _, nm := range topo {
+		def := defs[nm]
+		if t, se, ok := logosResolveReflectTypeExpr(def.Y, out); ok {
+			if out == nil {
+				out = make(map[*ir.Name]*logosStaticReflectLocal)
 			}
-			if assignCount[nm] != 1 || def.Y == nil {
-				continue
-			}
-			if t, se, ok := logosResolveReflectTypeExpr(def.Y, out); ok {
-				if out == nil {
-					out = make(map[*ir.Name]*logosStaticReflectLocal)
-				}
-				out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: false, sideEff: se}
-				added = true
-				continue
-			}
-			if t, inner, ok := logosResolveConcreteValueOf(def.Y); ok {
-				if out == nil {
-					out = make(map[*ir.Name]*logosStaticReflectLocal)
-				}
-				out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: true, sideEff: inner}
-				added = true
-			}
+			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: false, sideEff: se}
+			keptOrder = append(keptOrder, nm)
+			continue
 		}
-		if !added {
-			break
+		if t, inner, ok := logosResolveConcreteValueOf(def.Y); ok {
+			if out == nil {
+				out = make(map[*ir.Name]*logosStaticReflectLocal)
+			}
+			out[nm] = &logosStaticReflectLocal{def: def, typ: t, isValue: true, sideEff: inner}
+			keptOrder = append(keptOrder, nm)
 		}
 	}
-	return out
+	return out, keptOrder
 }
 
 func (p *logosReflectOptPass) tryFold(n ir.Node, editChild func(ir.Node) ir.Node) ir.Node {
