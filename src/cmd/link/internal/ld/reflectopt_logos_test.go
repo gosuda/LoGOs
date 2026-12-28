@@ -42,6 +42,7 @@ func TestLogosReflectOptActivationAndClassifiers(t *testing.T) {
 	}
 
 	tlConsumer := ctxt.loader.CreateSymForUpdate("reflect.typesByString", abiInternalVer)
+	tlConsumer.SetReachable(false)
 	if logosKeepTypelinks(ctxt) {
 		t.Fatal("expected unreachable typelink consumer symbol not to retain typelinks")
 	}
@@ -379,11 +380,13 @@ func main() {
 	if foldOptSize >= foldNoOptSize {
 		t.Fatalf("expected pure-folded reflect_opt=true (%d bytes) < reflect_opt=false (%d bytes)", foldOptSize, foldNoOptSize)
 	}
-	if !strings.Contains(foldNoOptNM, "reflect.DeepEqual") || !strings.Contains(foldNoOptNM, "reflect.ValueOf") {
-		t.Fatal("expected reflect_opt=false baseline to link reflect.DeepEqual and reflect.ValueOf")
+	// reflect.ValueOf is small enough to inline even in the unoptimized
+	// baseline; IsZero is the out-of-line dynamic-reflection sentinel.
+	if !strings.Contains(foldNoOptNM, "reflect.DeepEqual") || !strings.Contains(foldNoOptNM, "reflect.Value.IsZero") {
+		t.Fatal("expected reflect_opt=false baseline to link reflect.DeepEqual and reflect.Value.IsZero")
 	}
-	if strings.Contains(foldOptNM, "reflect.DeepEqual") || strings.Contains(foldOptNM, "reflect.ValueOf") {
-		t.Fatal("expected reflect_opt=true to eliminate reflect.DeepEqual and reflect.ValueOf (including dead local defs)")
+	if strings.Contains(foldOptNM, "reflect.DeepEqual") || strings.Contains(foldOptNM, "reflect.ValueOf") || strings.Contains(foldOptNM, "reflect.Value.IsZero") {
+		t.Fatal("expected reflect_opt=true to eliminate reflect.DeepEqual, reflect.ValueOf, and reflect.Value.IsZero")
 	}
 
 	// Verify typelink consumers are completely unreachable when static queries fold.
