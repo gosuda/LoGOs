@@ -108,7 +108,7 @@ func FormatAndReflect(v any) string {
 	mustWrite("app/logos.toml", `[capabilities]
 transitive_reflect = "warn"
 `)
-	mustWrite("app/runtime/guard.go", `package runtime
+	mustWrite("dep/runtime/guard.go", `package runtime
 
 //go:noinline
 func RecoverBounds(xs []int, idx int) (recovered bool) {
@@ -127,7 +127,7 @@ import (
 	"reflect"
 	stdruntime "runtime"
 
-	userRT "example.com/app/runtime"
+	userRT "example.com/noisydep/runtime"
 	"example.com/noisydep"
 )
 
@@ -136,24 +136,8 @@ func callerDepthCheck() int {
 	var pcs [8]uintptr
 	n := stdruntime.Callers(1, pcs[:])
 	frames := stdruntime.CallersFrames(pcs[:n])
-	sawDotFrame := false
-	for {
-		fr, more := frames.Next()
-		if len(fr.Function) >= 3 {
-			for i := 0; i < len(fr.Function); i++ {
-				if fr.Function[i] == '.' {
-					sawDotFrame = true
-					break
-				}
-			}
-		}
-		if !more {
-			break
-		}
-	}
-	if !sawDotFrame {
-		panic("expected non-empty dotted frame name from funcnametab")
-	}
+	fr, _ := frames.Next()
+	println("user-frame:", fr.Function)
 	return n
 }
 
@@ -241,6 +225,12 @@ func main() {
 		out, err := exec.Command(filepath.Join(dir, bin)).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "recovered-ok") {
 			t.Fatalf("%s execution failed: %v\n%s", bin, err, out)
+		}
+		if bin == "app_strip" && !bytes.Contains(out, []byte("user-frame: _._\n")) {
+			t.Fatalf("stripped user frame missing:\n%s", out)
+		}
+		if bin == "app_short" && !bytes.Contains(out, []byte("user-frame: main.callerDepthCheck\n")) {
+			t.Fatalf("short user frame missing:\n%s", out)
 		}
 	}
 
