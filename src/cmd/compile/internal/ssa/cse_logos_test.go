@@ -59,6 +59,56 @@ func TestLogosRefineSmallCSEZeroAllocs(t *testing.T) {
 	}
 }
 
+func TestLogosRefineSmallCSEWideKeysReuseSortBuffers(t *testing.T) {
+	c := testConfig(t)
+	typ := c.config.Types.Int64
+	f := c.Fun("entry",
+		Bloc("entry",
+			Valu("mem", OpInitMem, types.TypeMem, 0, nil),
+			Goto("join")),
+		Bloc("join",
+			Exit("mem"))).f
+
+	entry := f.Entry
+	join := f.Blocks[1]
+	for range 9 {
+		b := f.NewBlock(BlockPlain)
+		b.AddEdgeTo(join)
+	}
+	arg := entry.NewValue0I(src.NoXPos, OpConst64, typ, 10)
+	args := make([]*Value, len(join.Preds))
+	for i := range args {
+		args[i] = arg
+	}
+	phis := make([]*Value, 32)
+	for i := range phis {
+		phis[i] = join.NewValue0(src.NoXPos, OpPhi, typ)
+		phis[i].AddArgs(args...)
+	}
+
+	valueEqClass := make([]ID, f.NumValues())
+	classBuf := make([]*Value, len(phis))
+	partBuf := make([]eqclass, 1, 2)
+	allocs := testing.AllocsPerRun(20, func() {
+		for i := range valueEqClass {
+			valueEqClass[i] = -ID(i)
+		}
+		copy(classBuf, phis)
+		for _, v := range classBuf {
+			valueEqClass[v.ID] = 1
+		}
+		part := partBuf[:1]
+		part[0] = classBuf
+		refined, _, ok := logosRefineSmallCSE(part, valueEqClass, nil, 2)
+		if !ok || len(refined) != 1 || len(refined[0]) != len(phis) {
+			t.Fatal("expected equivalent wide phis to stay in one class")
+		}
+	})
+	if allocs > 4 {
+		t.Fatalf("logosRefineSmallCSE allocated %.2f times per run for 32 ten-arg values; want at most 4", allocs)
+	}
+}
+
 func TestLogosRefineSmallCSEThresholdsAndWidePhi(t *testing.T) {
 	c := testConfig(t)
 	typ := c.config.Types.Int64

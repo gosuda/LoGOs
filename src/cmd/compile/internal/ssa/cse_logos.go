@@ -94,11 +94,12 @@ func logosRefineSmallCSE(
 			if len(e) < 2 {
 				continue
 			}
+			var sortABuf, sortBBuf [8]ID
+			sortKeyA, sortKeyB := sortABuf[:0], sortBBuf[:0]
 			slices.SortFunc(e, func(v, w *Value) int {
-				var aBuf, bBuf [8]ID
-				a := kr.keyOf(aBuf[:0], v)
-				b := kr.keyOf(bBuf[:0], w)
-				return logosCSECmpKeys(a, b)
+				sortKeyA = kr.keyOf(sortKeyA, v)
+				sortKeyB = kr.keyOf(sortKeyB, w)
+				return logosCSECmpKeys(sortKeyA, sortKeyB)
 			})
 			runs = runs[:0]
 			runs = append(runs, 0)
