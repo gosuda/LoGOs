@@ -153,9 +153,7 @@ func elimIf(f *Func, loadAddr *sparseSet, dom *Block) bool {
 	// we'd be willing to execute just to generate a dead
 	// argument to CondSelect. In the worst case, this is
 	// the number of useless instructions executed.
-	const maxfuseinsts = 2
-
-	if len(simple.Values) > maxfuseinsts || !canSpeculativelyExecute(simple) {
+	if logosBranchElimValueCount(simple) > logosBranchElimMaxFuseInsts() || !canSpeculativelyExecute(simple) {
 		return false
 	}
 
@@ -312,10 +310,11 @@ func elimIfElse(f *Func, loadAddr *sparseSet, b *Block) bool {
 		return false
 	}
 	yes, no := b.Succs[0].Block(), b.Succs[1].Block()
-	if !isLeafPlain(yes) || len(yes.Values) > 1 || !canSpeculativelyExecute(yes) {
+	maxElseInsts := logosBranchElimMaxElseInsts()
+	if !isLeafPlain(yes) || logosBranchElimValueCount(yes) > maxElseInsts || !canSpeculativelyExecute(yes) {
 		return false
 	}
-	if !isLeafPlain(no) || len(no.Values) > 1 || !canSpeculativelyExecute(no) {
+	if !isLeafPlain(no) || logosBranchElimValueCount(no) > maxElseInsts || !canSpeculativelyExecute(no) {
 		return false
 	}
 	if b.Succs[0].Block().Succs[0].Block() != b.Succs[1].Block().Succs[0].Block() {
@@ -396,7 +395,7 @@ func shouldElimIfElse(no, yes, post *Block, arch string) bool {
 	default:
 		return true
 	case "amd64":
-		const maxcost = 2
+		maxcost := logosBranchElimAMD64MaxCost()
 		phi := 0
 		other := 0
 		for _, v := range post.Values {
