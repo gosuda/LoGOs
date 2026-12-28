@@ -84,10 +84,11 @@ func logosOptimizeReflect(fn *ir.Func) {
 	}
 
 	var (
-		editStmt  func(ir.Node) ir.Node
-		editStmts func(ir.Nodes)
-		editExpr  func(ir.Node) ir.Node
-		editExprs func(ir.Nodes)
+		editStmt                func(ir.Node) ir.Node
+		editStmts               func(ir.Nodes)
+		editExpr                func(ir.Node) ir.Node
+		editExprs               func(ir.Nodes)
+		editNonInitExprChildren func(ir.Node)
 	)
 	editStmts = func(list ir.Nodes) {
 		for i := range list {
@@ -302,7 +303,7 @@ func logosOptimizeReflect(fn *ir.Func) {
 		pos := info.def.Pos()
 		prevInitLen := len(info.def.Init())
 		if info.def.Y != nil {
-			info.def.Y.SetInit(nil)
+			ir.TakeInit(info.def.Y)
 		}
 		logosEmitEffects(info.def.PtrInit(), pos, info.effects, editStmt, editExpr)
 		for _, st := range info.def.Init()[prevInitLen:] {
@@ -326,8 +327,6 @@ func logosOptimizeReflect(fn *ir.Func) {
 		}
 	}
 }
-
-var editNonInitExprChildrenPlaceholder struct{}
 
 func logosCollectStaticReflectLocals(fn *ir.Func) (map[*ir.Name]*logosStaticReflectLocal, []*ir.Name) {
 	hasGoto := false
