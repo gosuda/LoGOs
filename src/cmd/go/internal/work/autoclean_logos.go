@@ -5,6 +5,7 @@
 package work
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -65,8 +66,9 @@ func (b *Builder) logosStoreBuildArchive(c cache.Cache, a *Action, target string
 	if a.early != nil && a.early.ctx.Err() != nil {
 		return a.early.ctx.Err()
 	}
-	if b.logosSkipCacheStore(a) {
-		if b.NeedExport && a.Package != nil {
+	needPersistentExport := b != nil && b.NeedExport && !b.EphemeralExport
+	if b.logosSkipCacheStore(a) && !needPersistentExport {
+		if b != nil && b.NeedExport && a.Package != nil {
 			a.Package.Export = target
 			a.Package.BuildID = a.buildID
 		}
@@ -85,7 +87,6 @@ func (b *Builder) logosStoreBuildArchive(c cache.Cache, a *Action, target string
 	if _, ok := c.(*cache.DiskCache); ok && len(a.output) == 0 {
 		file = cache.SilentArchive{ReadSeeker: r}
 	}
-	needPersistentExport := b.NeedExport && !b.EphemeralExport
 	if dc, ok := c.(*cache.DiskCache); !needPersistentExport && ok {
 		if a.Package != nil && a.Package.Standard {
 			outputID, _, err = dc.PutOptionalStandard(a.actionID, file)
@@ -194,8 +195,18 @@ func (b *Builder) logosFinishCompiledSrcFiles(a *Action, srcfiles []string, want
 	return nil
 }
 
+func logosActionNeedsCoverObjdir(a *Action) bool {
+	if cfg.BuildCover {
+		return true
+	}
+	if a != nil && a.Package != nil && (a.Package.Internal.Cover.GenMeta || a.Package.Internal.Cover.Mode != "") {
+		return true
+	}
+	return false
+}
+
 func logosAnyTriggerNeedsObjdir(a *Action) bool {
-	if a.needVet || a.cgoCache != nil {
+	if a.needVet || a.cgoCache != nil || logosActionNeedsCoverObjdir(a) {
 		return true
 	}
 	if a.Package != nil && (a.Package.UsesCgo() || a.Package.UsesSwig()) &&
@@ -241,6 +252,33 @@ func (b *Builder) logosFinalizeCompileTarget(a *Action, objpkg string) {
 // logosAutoCleanAfterVet removes a vet action's intermediate Objdir once vet
 // finishes, provided -work is not active and any paired compile action is
 // already backed by a cached archive rather than a file inside Objdir.
+func logosRepointToCachedOutput(path, objdir string) string {
+	if path == "" || objdir == "" || !strings.HasPrefix(path, objdir) {
+		return path
+	}
+	dc, ok := cache.Default().(*cache.DiskCache)
+	if !ok || dc == nil {
+		return path
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return path
+	}
+	h := sha256.New()
+	n, copyErr := io.Copy(h, f)
+	_ = f.Close()
+	if copyErr != nil {
+		return path
+	}
+	var outID cache.OutputID
+	copy(outID[:], h.Sum(nil))
+	cached := dc.OutputFile(outID)
+	if info, err := os.Stat(cached); err == nil && info.Mode().IsRegular() && info.Size() == n {
+		return cached
+	}
+	return path
+}
+
 func (b *Builder) logosAutoCleanAfterVet(vetAction *Action) {
 	if cfg.BuildWork || cfg.BuildN || vetAction == nil || vetAction.Objdir == "" {
 		return
@@ -248,11 +286,27 @@ func (b *Builder) logosAutoCleanAfterVet(vetAction *Action) {
 	if b != nil && b.WorkDir != "" && !strings.HasPrefix(vetAction.Objdir, b.WorkDir) {
 		return
 	}
-	if vetAction.needFix && vetAction.FixArchive != "" && strings.HasPrefix(vetAction.FixArchive, vetAction.Objdir) {
+	if logosActionNeedsCoverObjdir(vetAction) {
 		return
+	}
+	vetAction.built = logosRepointToCachedOutput(vetAction.built, vetAction.Objdir)
+	if vetAction.built != "" && strings.HasPrefix(vetAction.built, vetAction.Objdir) && len(vetAction.triggers) > 0 {
+		return
+	}
+	if vetAction.built != "" && strings.HasPrefix(vetAction.built, vetAction.Objdir) {
+		return
+	}
+	if vetAction.needFix && vetAction.FixArchive != "" {
+		vetAction.FixArchive = logosRepointToCachedOutput(vetAction.FixArchive, vetAction.Objdir)
+		if strings.HasPrefix(vetAction.FixArchive, vetAction.Objdir) {
+			return
+		}
 	}
 	if len(vetAction.Deps) > 0 {
 		buildAct := vetAction.Deps[0]
+		if logosActionNeedsCoverObjdir(buildAct) {
+			return
+		}
 		if buildAct != nil && buildAct.Objdir == vetAction.Objdir {
 			if strings.HasPrefix(buildAct.built, vetAction.Objdir) {
 				return

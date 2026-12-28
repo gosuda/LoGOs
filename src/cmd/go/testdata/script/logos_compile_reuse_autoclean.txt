@@ -19,10 +19,18 @@ cp pkg/clean/clean_v2.lgo.txt pkg/clean/clean.lgo
 logos lint -x ./pkg/clean
 stderr 'compile.*-logos\.lintonly'
 
-# 3. Cache-bypassing logos eject must not write single-use entries into a fresh GOCACHE.
+# 3. Prebuild cache inspector under $WORK/gocache, then verify cache-bypassing
+# logos eject writes zero single-use entries into a fresh $WORK/ejectcache.
+go build -o $WORK/checkcache$GOEXE ./checkcache.go
 env GOCACHE=$WORK/ejectcache
 logos eject -o $WORK/ejected ./pkg/clean
-go run ./checkcache.go $WORK/ejectcache 0
+exec $WORK/checkcache$GOEXE $WORK/ejectcache 0
+
+# 4. Explicit logos list -compiled -export must persist a readable export archive after exit.
+env GOCACHE=$WORK/gocache
+logos list -compiled -export -f '{{.Export}}' ./pkg/clean
+cp stdout $WORK/export_path.txt
+exec $WORK/checkcache$GOEXE -exists $WORK/export_path.txt
 
 -- go.mod --
 module example.com/demo
@@ -74,6 +82,22 @@ import (
 )
 
 func main() {
+	if len(os.Args) == 3 && os.Args[1] == "-exists" {
+		raw, err := os.ReadFile(os.Args[2])
+		if err != nil {
+			panic(err)
+		}
+		p := string(raw)
+		for len(p) > 0 && (p[len(p)-1] == '\n' || p[len(p)-1] == '\r') {
+			p = p[:len(p)-1]
+		}
+		fi, err := os.Stat(p)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() == 0 {
+			fmt.Fprintf(os.Stderr, "expected non-empty persisted export archive at %q (err=%v)\n", p, err)
+			os.Exit(1)
+		}
+		return
+	}
 	dir := os.Args[1]
 	want, err := strconv.Atoi(os.Args[2])
 	if err != nil {

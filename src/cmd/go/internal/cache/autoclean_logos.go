@@ -125,10 +125,9 @@ func (c *DiskCache) cleanStaleLoweredStaging() {
 	if err != nil || !info.IsDir() {
 		return
 	}
-	guardPath := filepath.Join(root, ".lock")
-	guard, guardErr := lockedfile.OpenFile(guardPath, os.O_RDONLY, 0)
+	guard, guardErr := lockedfile.Edit(filepath.Join(root, ".lock"))
 	if guardErr != nil {
-		if !errors.Is(guardErr, fs.ErrNotExist) && !errors.Is(guardErr, errors.ErrUnsupported) {
+		if !errors.Is(guardErr, errors.ErrUnsupported) {
 			return
 		}
 		guard = nil

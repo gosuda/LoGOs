@@ -147,6 +147,59 @@ func TestNoCacheModesSkipGOCACHEWrite(t *testing.T) {
 			}
 		})
 	}
+
+	// Explicit export listing (logos list -compiled -export: IsCmdList=true, NeedExport=true, EphemeralExport=false)
+	// must persist the archive in GOCACHE so Package.Export remains valid after Builder.Close() deletes WorkDir.
+	cacheDir := os.Getenv("GOCACHE")
+	b := NewBuilder(t.TempDir(), nil)
+	b.IsCmdList = true
+	b.NeedExport = true
+	b.EphemeralExport = false
+	pkgDir := t.TempDir()
+	src := filepath.Join(pkgDir, "p.lgo")
+	if err := os.WriteFile(src, []byte("package p\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Action{
+		Mode: "build",
+		Package: &load.Package{
+			PackagePublic: load.PackagePublic{
+				Name:       "p",
+				ImportPath: "example.com/explicit-export/p",
+				Dir:        pkgDir,
+				GoFiles:    []string{"p.lgo"},
+				Stale:      true,
+			},
+			Internal: load.PackageInternal{
+				LogosEject: true,
+			},
+		},
+		Objdir: b.NewObjdir(),
+	}
+	if err := os.MkdirAll(a.Objdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(a.Objdir, "_pkg_.a")
+	a.actionID = cache.ActionID{9, 8, 7, 6}
+	hashStr := buildid.HashToString(a.actionID)
+	a.buildID = hashStr + "/" + hashStr
+	archive := "!<arch>\n__.PKGDEF\ngo object " + cfg.Goos + " " + cfg.Goarch + "\nbuild id \"" + a.buildID + "\"\n"
+	if err := os.WriteFile(target, []byte(archive), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.output = []byte{}
+	if err := b.updateBuildID(a, target); err != nil {
+		t.Fatalf("updateBuildID(explicit-export): %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("Builder.Close: %v", err)
+	}
+	if a.Package.Export == "" || filepath.Dir(filepath.Dir(a.Package.Export)) != cacheDir {
+		t.Fatalf("Package.Export = %q, want path inside GOCACHE %q", a.Package.Export, cacheDir)
+	}
+	if _, err := os.Stat(a.Package.Export); err != nil {
+		t.Fatalf("Package.Export %q missing after Builder.Close: %v", a.Package.Export, err)
+	}
 }
 
 func TestCompileAutoCleansIntermediateObjdir(t *testing.T) {
@@ -198,9 +251,46 @@ func TestCompileAutoCleansIntermediateObjdir(t *testing.T) {
 	if _, err := os.Lstat(aWithVet.Objdir); err != nil {
 		t.Fatalf("Objdir removed before vet trigger ran: %v", err)
 	}
+	// If vet.built still points inside Objdir (uncached vet.out), Objdir must stay intact for dependent vet actions.
+	vetTrigger.built = filepath.Join(aWithVet.Objdir, "vet.out")
+	b.logosAutoCleanAfterVet(vetTrigger)
+	if _, err := os.Lstat(aWithVet.Objdir); err != nil {
+		t.Fatalf("Objdir removed while vet.built still referenced Objdir/vet.out: %v", err)
+	}
+	// Once vet.built is repointed to GOCACHE, Objdir is auto-cleaned.
+	vetTrigger.built = filepath.Join(t.TempDir(), "cached-vet.out")
 	b.logosAutoCleanAfterVet(vetTrigger)
 	if _, err := os.Lstat(aWithVet.Objdir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("Objdir %s still exists after vet completed: err=%v", aWithVet.Objdir, err)
+		t.Fatalf("Objdir %s still exists after vet repointed to GOCACHE: err=%v", aWithVet.Objdir, err)
+	}
+
+	// Case 3: Coverage metadata (Internal.Cover.GenMeta) must retain Objdir across both compile and post-vet cleanup.
+	aCover := &Action{
+		Mode: "build",
+		Package: &load.Package{
+			PackagePublic: load.PackagePublic{Name: "cov", ImportPath: "example.com/cov"},
+			Internal:      load.PackageInternal{Cover: load.CoverSetup{GenMeta: true}},
+		},
+		Objdir:        b.NewObjdir(),
+		cachedArchive: filepath.Join(t.TempDir(), "cached-cov.a"),
+	}
+	if err := os.MkdirAll(aCover.Objdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	b.logosFinalizeCompileTarget(aCover, filepath.Join(aCover.Objdir, "_pkg_.a"))
+	if _, err := os.Lstat(aCover.Objdir); err != nil {
+		t.Fatalf("coverage GenMeta Objdir removed during compile finalize: %v", err)
+	}
+	vetCover := &Action{
+		Mode:    "vet",
+		Package: aCover.Package,
+		Objdir:  aCover.Objdir,
+		Deps:    []*Action{aCover},
+		built:   filepath.Join(t.TempDir(), "cached-cov-vet.out"),
+	}
+	b.logosAutoCleanAfterVet(vetCover)
+	if _, err := os.Lstat(aCover.Objdir); err != nil {
+		t.Fatalf("coverage GenMeta Objdir removed during post-vet cleanup: %v", err)
 	}
 }
 
