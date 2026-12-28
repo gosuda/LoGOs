@@ -1028,23 +1028,11 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 		return &load.NoGoError{Package: p}
 	}
 
-	// Prepare Go vet config if needed.
 	if need&needVet != 0 {
 		buildVetConfig(a, srcfiles, a.Deps)
-		need &^= needVet
 	}
-	wantCompiled := need&needCompiledGoFiles != 0
-	if wantCompiled && need&^needCompiledGoFiles == 0 {
-		if err := b.logosPrepareCompiledSrcFiles(a, srcfiles, need); err != nil {
-			return err
-		}
-		need &^= needCompiledGoFiles
-	} else {
-		need &^= needCompiledGoFiles
-	}
-	if need == 0 {
-		// Nothing left to do.
-		return nil
+	if need&^(needVet|needCompiledGoFiles) == 0 {
+		return b.logosFinishCompiledSrcFiles(a, srcfiles, need)
 	}
 
 	// Collect symbol ABI requirements from assembly.
@@ -1250,7 +1238,7 @@ func (b *Builder) build(ctx context.Context, a *Action) (err error) {
 	if err := b.updateBuildID(a, objpkg); err != nil {
 		return err
 	}
-	if err := b.logosFinishCompiledSrcFiles(a, srcfiles, wantCompiled); err != nil {
+	if err := b.logosFinishCompiledSrcFiles(a, srcfiles, need); err != nil {
 		return err
 	}
 	if b.quietVetCompile(a) {

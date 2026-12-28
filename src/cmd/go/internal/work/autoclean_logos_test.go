@@ -134,7 +134,7 @@ func TestNoCacheModesSkipGOCACHEWrite(t *testing.T) {
 			if err := b.updateBuildID(a, target); err != nil {
 				t.Fatalf("updateBuildID(%s): %v", tc.name, err)
 			}
-			if err := b.logosFinishCompiledSrcFiles(a, []string{src}, false); err != nil {
+			if err := b.logosFinishCompiledSrcFiles(a, []string{src}, needBuild); err != nil {
 				t.Fatalf("logosFinishCompiledSrcFiles(%s): %v", tc.name, err)
 			}
 

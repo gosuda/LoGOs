@@ -136,11 +136,15 @@ func (b *Builder) logosShouldCacheSrcFiles(a *Action) bool {
 	return true
 }
 
-// logosPrepareCompiledSrcFiles resolves a.Package.CompiledGoFiles directly
-// when no actual compile step remains (need == 0), persisting srcfiles to
-// GOCACHE only when reusable.
-func (b *Builder) logosPrepareCompiledSrcFiles(a *Action, srcfiles []string, need uint32) error {
+func (b *Builder) logosFinishCompiledSrcFiles(a *Action, srcfiles []string, need uint32) error {
+	if a.early != nil {
+		return nil
+	}
 	if need&needCompiledGoFiles == 0 {
+		vetOnlyGeneratedSources := need == needVet && !cfg.BuildN && (a.Package.UsesCgo() || a.Package.UsesSwig())
+		if (vetOnlyGeneratedSources || a.cachedArchive != "") && b.logosShouldCacheSrcFiles(a) {
+			_ = b.cacheSrcFiles(a, srcfiles)
+		}
 		return nil
 	}
 	if b.logosShouldCacheSrcFiles(a) {
@@ -159,39 +163,6 @@ func (b *Builder) logosPrepareCompiledSrcFiles(a *Action, srcfiles []string, nee
 		}
 	}
 	a.Package.CompiledGoFiles = gofiles
-	return nil
-}
-
-// logosFinishCompiledSrcFiles records srcfiles into GOCACHE only after
-// compilation succeeded and the archive was admitted into GOCACHE (or
-// CompiledGoFiles was explicitly requested), avoiding dead srcfiles entries
-// for failed or budget-skipped compiles.
-func (b *Builder) logosFinishCompiledSrcFiles(a *Action, srcfiles []string, wantCompiled bool) error {
-	if a.early != nil {
-		return nil
-	}
-	if wantCompiled {
-		if b.logosShouldCacheSrcFiles(a) {
-			if err := b.cacheSrcFiles(a, srcfiles); err != nil {
-				return err
-			}
-			if err := b.loadCachedCompiledGoFiles(a); err != nil {
-				return fmt.Errorf("loading compiled Go files from cache: %w", err)
-			}
-			return nil
-		}
-		var gofiles []string
-		for _, name := range srcfiles {
-			if cfg.IsGoFile(name) {
-				gofiles = append(gofiles, name)
-			}
-		}
-		a.Package.CompiledGoFiles = gofiles
-		return nil
-	}
-	if a.cachedArchive != "" && b.logosShouldCacheSrcFiles(a) {
-		_ = b.cacheSrcFiles(a, srcfiles)
-	}
 	return nil
 }
 

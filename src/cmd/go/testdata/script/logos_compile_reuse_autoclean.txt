@@ -1,6 +1,7 @@
 [short] skip 'compiles packages and verifies GOCACHE reuse and junk cleanup'
 
 env GOCACHE=$WORK/gocache
+cd app
 
 # 1. Warm std/user package cache via plain logos build, then verify
 # --json-diagnostics reuses GOROOT/std archives without recompiling std.
@@ -21,10 +22,15 @@ stderr 'compile.*-logos\.lintonly'
 
 # 3. Prebuild cache inspector under $WORK/gocache, then verify cache-bypassing
 # logos eject writes zero single-use entries into a fresh $WORK/ejectcache.
-go build -o $WORK/checkcache$GOEXE ./checkcache.go
+go build -o $WORK/checkcache$GOEXE ../checkcache.go
 env GOCACHE=$WORK/ejectcache
-logos eject -o $WORK/ejected ./pkg/clean
-exec $WORK/checkcache$GOEXE $WORK/ejectcache 0
+env GODEBUG=gocachehash=1
+logos eject -o $WORK/ejected
+cp stderr $WORK/eject.hashes
+env GODEBUG=
+exists $WORK/ejected/pkg/clean/clean.go
+grep 'return 99' $WORK/ejected/pkg/clean/clean.go
+exec $WORK/checkcache$GOEXE $WORK/ejectcache $WORK/eject.hashes
 
 # 4. Explicit logos list -compiled -export must persist a readable export archive after exit.
 env GOCACHE=$WORK/gocache
@@ -32,16 +38,16 @@ logos list -compiled -export -f '{{.Export}}' ./pkg/clean
 cp stdout $WORK/export_path.txt
 exec $WORK/checkcache$GOEXE -exists $WORK/export_path.txt
 
--- go.mod --
+-- app/go.mod --
 module example.com/demo
 
 go 1.27
 
--- logos.toml --
-[package]
-edition = "2026"
+-- app/logos.toml --
+[build]
+cgo = "forbid"
 
--- cmd/app/main.lgo --
+-- app/cmd/app/main.lgo --
 package main
 
 import (
@@ -53,14 +59,14 @@ func main() {
 	fmt.Println(clean.Value())
 }
 
--- pkg/clean/clean.lgo --
+-- app/pkg/clean/clean.lgo --
 package clean
 
 func Value() int {
 	return 42
 }
 
--- pkg/clean/clean_v2.lgo.txt --
+-- app/pkg/clean/clean_v2.lgo.txt --
 package clean
 
 func Value() int {
@@ -68,17 +74,16 @@ func Value() int {
 }
 
 -- checkcache.go --
-//go:build ignore
-
 package main
 
 import (
-	"errors"
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strconv"
+	"regexp"
+	"strings"
 )
 
 func main() {
@@ -99,33 +104,67 @@ func main() {
 		return
 	}
 	dir := os.Args[1]
-	want, err := strconv.Atoi(os.Args[2])
+	trace, err := os.ReadFile(os.Args[2])
 	if err != nil {
 		panic(err)
 	}
-	count := 0
+	reusable := make(map[string]bool)
+	seen := make(map[string]bool)
+	action := regexp.MustCompile(`(?m)^HASH\[(moduleIndex|build [^\]]+|link [^\]]+)\]: ([0-9a-f]{64})\r?$`)
+	for _, m := range action.FindAllSubmatch(trace, -1) {
+		label, id := string(m[1]), string(m[2])
+		if strings.Contains(label, "example.com/demo") {
+			seen[label] = true
+		} else {
+			reusable[id] = true
+		}
+	}
+	for _, label := range []string{"build example.com/demo/pkg/clean", "build example.com/demo/cmd/app", "link example.com/demo/cmd/app"} {
+		if !seen[label] {
+			panic("missing eject action: " + label)
+		}
+	}
+	subkey := regexp.MustCompile(`(?m)^HASH subkey ([0-9a-f]{64}) "[^"]+" = ([0-9a-f]{64})\r?$`)
+	for _, m := range subkey.FindAllSubmatch(trace, -1) {
+		if reusable[string(m[1])] {
+			reusable[string(m[2])] = true
+		}
+	}
+	payloads := make(map[string]bool)
+	var data []string
 	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
-			base := filepath.Base(path)
-			if base == "logos-active" || base == "optional-pending" || base == "optional-history" {
-				return filepath.SkipDir
-			}
+		name := d.Name()
+		if d.IsDir() || len(name) != 66 {
 			return nil
 		}
-		name := d.Name()
-		if len(name) == 66 && (name[64:] == "-a" || name[64:] == "-d") {
-			count++
+		switch name[64:] {
+		case "-a":
+			if !reusable[name[:64]] {
+				return fmt.Errorf("single-use or unaccounted action: %s", path)
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			fields := bytes.Fields(raw)
+			if len(fields) != 5 || string(fields[1]) != name[:64] {
+				return fmt.Errorf("invalid index: %s", path)
+			}
+			payloads[string(fields[2])] = true
+		case "-d":
+			data = append(data, name[:64])
 		}
 		return nil
 	})
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err != nil {
 		panic(err)
 	}
-	if count != want {
-		fmt.Fprintf(os.Stderr, "cache entry files in %s = %d, want %d\n", dir, count, want)
-		os.Exit(1)
+	for _, id := range data {
+		if !payloads[id] {
+			panic("unreferenced payload: " + id)
+		}
 	}
 }

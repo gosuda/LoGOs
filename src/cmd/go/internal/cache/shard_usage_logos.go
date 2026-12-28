@@ -84,6 +84,16 @@ func (b *optionalBudget) canReuseShardLocked(idx int, dirInfo fs.FileInfo, now t
 			return false
 		}
 	}
+	for i := range cached.files {
+		f := &cached.files[i]
+		if f.action && f.size.links <= 1 {
+			continue
+		}
+		info, err := os.Lstat(f.path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() != f.size.logical {
+			return false
+		}
+	}
 	return true
 }
 
