@@ -112,7 +112,7 @@ stderr 'stale'
 
 # A missing record fails instead of passing silently.
 ! go run . sizegate $WORK/example.wasm ../bound/missing.txt
-stderr 'no such file|cannot find the file'
+stderr 'no such file'
 
 -- repro/go.mod --
 module example.com/repro
