@@ -47,8 +47,14 @@ func logosFirstPartyReflectPkg(p *load.Package) bool {
 }
 
 func logosStandardProvenance(p *load.Package) bool {
+	if p == nil {
+		return false
+	}
 	if p.Standard {
 		return true
+	}
+	if p.Module != nil && p.Module.Path != "std" && p.Module.Path != "cmd" {
+		return false
 	}
 	return p.ForTest != "" && search.IsStandardImportPath(p.ForTest)
 }

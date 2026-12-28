@@ -37,6 +37,9 @@ func (check *Checker) logosKeepComptimeIntVal(e syntax.Expr, newVal constant.Val
 	if !check.conf.Logos || e == nil || newVal == nil || newVal.Kind() == constant.Int || newVal.Kind() == constant.Unknown {
 		return false
 	}
+	if check.Info == nil || check.Info.Uses == nil {
+		return false
+	}
 	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
 	if !ok {
 		return false
@@ -58,15 +61,8 @@ func (check *Checker) logosKeepComptimeIntVal(e syntax.Expr, newVal constant.Val
 	if !ok {
 		return false
 	}
-	var obj Object
-	if check.Info != nil && check.Info.Uses != nil {
-		obj = check.Info.Uses[qn]
-	}
-	if obj == nil {
-		_, obj = check.lookupScope(qn.Value)
-	}
-	pn, ok := obj.(*PkgName)
-	return ok && pn.Imported() == logosComptimePkg
+	pn, ok := check.Info.Uses[qn].(*PkgName)
+	return ok && pn.Imported() != nil && pn.Imported().Path() == "comptime"
 }
 
 func logosPeelComptimeView(t Type) Type {
@@ -339,8 +335,8 @@ func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 				}
 			}
 		}
-		if rhs := u.unpack().rhs(); rhs != nil {
-			return logosWalkUnknown(rhs, seen)
+		if under := u.Underlying(); under != nil {
+			return logosWalkUnknown(under, seen)
 		}
 		return false
 	case *Pointer:
