@@ -17,8 +17,10 @@ func (p *parser) parseBoolValue(key string, valStart int) error {
 	switch key {
 	case "arena":
 		p.file.Build.Arena = &v
-	case "reflect_opt":
-		p.file.Build.ReflectOpt = &v
+	case "preemptible_loops":
+		p.file.Build.PreemptibleLoops = &v
+	case "wasm_loader":
+		p.file.Build.WasmLoader = &v
 	}
 	return nil
 }
