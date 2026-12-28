@@ -16,13 +16,107 @@ import (
 const nextRuleReflect = "reflect-comptime"
 
 type nextReflectEvent struct {
-	call     *syntax.CallExpr
-	pkg      *types2.PkgName
-	start    int
-	end      int
-	trailing string
-	rep      string
-	eligible bool
+	call      *syntax.CallExpr
+	pkg       *types2.PkgName
+	typeOfArg syntax.Expr
+	start     int
+	end       int
+	trailing  string
+	rep       string
+	eligible  bool
+}
+
+type nextReflectContext struct {
+	inFuncCalls        map[*syntax.CallExpr]bool
+	blockedMethodCalls map[*syntax.CallExpr]bool
+	exprStmtCalls      map[*syntax.CallExpr]bool
+	goDeferCalls       map[*syntax.CallExpr]bool
+	sigVars            map[*types2.Var]bool
+	totalVarUses       map[*types2.Var]int
+}
+
+func buildNextReflectContext(f *syntax.File, info *types2.Info) nextReflectContext {
+	ctx := nextReflectContext{
+		inFuncCalls:        make(map[*syntax.CallExpr]bool),
+		blockedMethodCalls: make(map[*syntax.CallExpr]bool),
+		exprStmtCalls:      make(map[*syntax.CallExpr]bool),
+		goDeferCalls:       make(map[*syntax.CallExpr]bool),
+		sigVars:            make(map[*types2.Var]bool),
+		totalVarUses:       make(map[*types2.Var]int),
+	}
+	noteSig := func(sig *types2.Signature) {
+		if sig == nil {
+			return
+		}
+		if recv := sig.Recv(); recv != nil {
+			ctx.sigVars[recv] = true
+		}
+		for i := range sig.Params().Len() {
+			ctx.sigVars[sig.Params().At(i)] = true
+		}
+		for i := range sig.Results().Len() {
+			ctx.sigVars[sig.Results().At(i)] = true
+		}
+	}
+	fileScope := info.Scopes[f]
+	for _, decl := range f.DeclList {
+		fn, ok := decl.(*syntax.FuncDecl)
+		if !ok {
+			continue
+		}
+		var sig *types2.Signature
+		if obj, ok := info.Defs[fn.Name].(*types2.Func); ok && obj != nil {
+			sig, _ = obj.Type().(*types2.Signature)
+			noteSig(sig)
+		}
+		if fn.Body == nil {
+			continue
+		}
+		blockedMethod := fn.Recv != nil && sig != nil &&
+			(sig.RecvTypeParams().Len() > 0 || sig.TypeParams().Len() > 0) &&
+			!types2.LogosUsesComptime(fn, fileScope)
+		syntax.Inspect(fn.Body, func(n syntax.Node) bool {
+			if call, ok := n.(*syntax.CallExpr); ok {
+				ctx.inFuncCalls[call] = true
+				if blockedMethod {
+					ctx.blockedMethodCalls[call] = true
+				}
+			}
+			return true
+		})
+	}
+	syntax.Inspect(f, func(n syntax.Node) bool {
+		switch n := n.(type) {
+		case *syntax.FuncLit:
+			if sig, ok := info.TypeOf(n).(*types2.Signature); ok {
+				noteSig(sig)
+			}
+		case *syntax.ExprStmt:
+			if call, ok := n.X.(*syntax.CallExpr); ok {
+				ctx.exprStmtCalls[call] = true
+			}
+		case *syntax.CallStmt:
+			if call, ok := unwrapParen(n.Call).(*syntax.CallExpr); ok {
+				ctx.goDeferCalls[call] = true
+			}
+		case *syntax.Name:
+			if v, ok := info.Uses[n].(*types2.Var); ok && v != nil {
+				ctx.totalVarUses[v]++
+			}
+		}
+		return true
+	})
+	return ctx
+}
+
+func (ctx *nextReflectContext) isBlockLocalVar(v *types2.Var) bool {
+	if v == nil || v.IsField() || ctx.sigVars[v] {
+		return false
+	}
+	if pkg := v.Pkg(); pkg != nil && v.Parent() == pkg.Scope() {
+		return false
+	}
+	return v.Parent() != nil
 }
 
 func (s *nextScan) reflectFile(f *syntax.File) {
@@ -61,6 +155,25 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 		qual = "comptime"
 	}
 
+	var existingSpans [][2]int
+	posBase := f.Pos().Base()
+	for _, ed := range s.edits {
+		es, err1 := offsetOf(s.starts, len(s.src), syntax.MakePos(posBase, uint(ed.StartLine), uint(ed.StartCol)))
+		ee, err2 := offsetOf(s.starts, len(s.src), syntax.MakePos(posBase, uint(ed.EndLine), uint(ed.EndCol)))
+		if err1 == nil && err2 == nil {
+			existingSpans = append(existingSpans, [2]int{es, ee})
+		}
+	}
+	overlapsExisting := func(start, end int) bool {
+		for _, sp := range existingSpans {
+			if start < sp[1] && sp[0] < end {
+				return true
+			}
+		}
+		return false
+	}
+
+	rctx := buildNextReflectContext(f, s.info)
 	var events []nextReflectEvent
 	rewrittenPkgRefs := make(map[*types2.PkgName]int)
 	var visit func(syntax.Node) bool
@@ -69,7 +182,12 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 		if !ok {
 			return true
 		}
-		if ev, ok := s.matchReflectQueryCall(f, call, reflectPkgs, qual); ok {
+		if cs, okS := s.startOf(call); okS {
+			if ce, okE := s.endOf(call); okE && overlapsExisting(cs, ce) {
+				return false
+			}
+		}
+		if ev, ok := s.matchReflectQueryCall(f, call, reflectPkgs, qual, &rctx); ok {
 			events = append(events, ev)
 			if ev.eligible {
 				rewrittenPkgRefs[ev.pkg]++
@@ -85,6 +203,44 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	syntax.Inspect(f, visit)
 	if len(events) == 0 {
 		return
+	}
+
+	// Ensure removing reflect.TypeOf(arg) operands across the batch never strands
+	// a block-local variable with zero remaining uses.
+	candidateLocalUses := make(map[*types2.Var]int)
+	for i := range events {
+		if !events[i].eligible || events[i].typeOfArg == nil {
+			continue
+		}
+		syntax.Inspect(events[i].typeOfArg, func(n syntax.Node) bool {
+			if id, ok := n.(*syntax.Name); ok {
+				if v, ok := s.info.Uses[id].(*types2.Var); ok && rctx.isBlockLocalVar(v) {
+					candidateLocalUses[v]++
+				}
+			}
+			return true
+		})
+	}
+	for i := range events {
+		if !events[i].eligible || events[i].typeOfArg == nil {
+			continue
+		}
+		strandsLocal := false
+		syntax.Inspect(events[i].typeOfArg, func(n syntax.Node) bool {
+			if id, ok := n.(*syntax.Name); ok {
+				if v, ok := s.info.Uses[id].(*types2.Var); ok && rctx.isBlockLocalVar(v) {
+					if candidateLocalUses[v] >= rctx.totalVarUses[v] {
+						strandsLocal = true
+						return false
+					}
+				}
+			}
+			return !strandsLocal
+		})
+		if strandsLocal {
+			events[i].eligible = false
+			rewrittenPkgRefs[events[i].pkg]--
+		}
 	}
 
 	totalPkgRefs := make(map[*types2.PkgName]int)
@@ -112,8 +268,7 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 			continue
 		}
 		anyEligible = true
-		rep := ev.rep
-		s.emitEdit(nextRuleReflect, ev.start, ev.end, rep+ev.trailing)
+		s.emitEdit(nextRuleReflect, ev.start, ev.end, ev.rep+ev.trailing)
 	}
 	if !anyEligible {
 		return
@@ -278,7 +433,7 @@ func nextInComptimeLayoutPos(f *syntax.File, target *syntax.CallExpr) bool {
 	return false
 }
 
-func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl, qual string) (nextReflectEvent, bool) {
+func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl, qual string, rctx *nextReflectContext) (nextReflectEvent, bool) {
 	var zero nextReflectEvent
 	if len(call.ArgList) != 0 || call.HasDots {
 		return zero, false
@@ -288,21 +443,27 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 		return zero, false
 	}
 	comptimeFn := ""
-	needStruct := false
+	isMeta := false
 	needArray := false
 	wrapUintptr := false
+	wrapInt := false
 	switch sel.Sel.Value {
 	case "Name":
 		comptimeFn = "TypeName"
+		isMeta = true
 	case "String":
 		comptimeFn = "TypeString"
+		isMeta = true
 	case "PkgPath":
 		comptimeFn = "PkgPath"
+		isMeta = true
 	case "Comparable":
 		comptimeFn = "Comparable"
+		isMeta = true
 	case "NumField":
 		comptimeFn = "NumField"
-		needStruct = true
+		isMeta = true
+		wrapInt = true
 	case "Size":
 		if !nextInComptimeLayoutPos(f, call) {
 			return zero, false
@@ -314,12 +475,14 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 			return zero, false
 		}
 		comptimeFn = "AlignOf"
+		wrapInt = true
 	case "Len":
 		if !nextInComptimeLayoutPos(f, call) {
 			return zero, false
 		}
 		comptimeFn = "Len"
 		needArray = true
+		wrapInt = true
 	default:
 		return zero, false
 	}
@@ -327,9 +490,12 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 	if !ok || rcall.HasDots {
 		return zero, false
 	}
-	pkg, targText, targType, ok := s.extractStaticReflectTarget(f, rcall, pkgs)
+	pkg, targText, targType, typeOfArg, ok := s.extractStaticReflectTarget(f, rcall, pkgs, rctx)
 	if !ok {
 		return zero, false
+	}
+	if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] {
+		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
 	if s.nameShadowedAt(f, call.Pos(), qual) {
 		return nextReflectEvent{call: call, pkg: pkg}, true
@@ -337,12 +503,11 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 	if wrapUintptr && s.nameShadowedAt(f, call.Pos(), "uintptr") {
 		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
-	if needStruct {
-		if _, isTP := types2.Unalias(targType).(*types2.TypeParam); !isTP {
-			if _, isSt := targType.Underlying().(*types2.Struct); !isSt {
-				return nextReflectEvent{call: call, pkg: pkg}, true
-			}
-		}
+	if wrapInt && s.nameShadowedAt(f, call.Pos(), "int") {
+		return nextReflectEvent{call: call, pkg: pkg}, true
+	}
+	if isMeta && !types2.LogosComptimeMetaValid(comptimeFn, targType) {
+		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
 	if needArray {
 		if _, isArr := targType.Underlying().(*types2.Array); !isArr {
@@ -361,77 +526,107 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 	rep := qual + "." + comptimeFn + "[" + targText + "]()"
 	if wrapUintptr {
 		rep = "uintptr(" + rep + ")"
+	} else if wrapInt {
+		rep = "int(" + rep + ")"
+	}
+	if rctx.exprStmtCalls[call] {
+		rep = "_ = " + rep
 	}
 	return nextReflectEvent{
-		call:     call,
-		pkg:      pkg,
-		start:    start,
-		end:      end,
-		trailing: trailing,
-		rep:      rep,
-		eligible: true,
+		call:      call,
+		pkg:       pkg,
+		typeOfArg: typeOfArg,
+		start:     start,
+		end:       end,
+		trailing:  trailing,
+		rep:       rep,
+		eligible:  true,
 	}, true
 }
 
-func (s *nextScan) extractStaticReflectTarget(f *syntax.File, rcall *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl) (*types2.PkgName, string, types2.Type, bool) {
+func (s *nextScan) extractStaticReflectTarget(f *syntax.File, rcall *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl, rctx *nextReflectContext) (*types2.PkgName, string, types2.Type, syntax.Expr, bool) {
 	// Case 1: reflect.TypeFor[T]()
 	if idx, ok := unwrapParen(rcall.Fun).(*syntax.IndexExpr); ok && len(rcall.ArgList) == 0 {
 		sel, ok := unwrapParen(idx.X).(*syntax.SelectorExpr)
 		if !ok || sel.Sel.Value != "TypeFor" {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
 		qn, ok := sel.X.(*syntax.Name)
 		if !ok {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
 		pn, ok := s.info.Uses[qn].(*types2.PkgName)
 		if !ok || pkgs[pn] == nil {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
 		targs := syntax.UnpackListExpr(idx.Index)
 		if len(targs) != 1 {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
 		targType := s.info.TypeOf(targs[0])
 		if targType == nil {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
 		ts, okS := s.startOf(targs[0])
 		te, okE := s.endOf(targs[0])
 		if !okS || !okE {
-			return nil, "", nil, false
+			return nil, "", nil, nil, false
 		}
-		return pn, strings.TrimSpace(string(s.src[ts:te])), targType, true
+		return pn, strings.TrimSpace(string(s.src[ts:te])), targType, nil, true
 	}
 	// Case 2: reflect.TypeOf(pureConcreteExpr)
 	sel, ok := unwrapParen(rcall.Fun).(*syntax.SelectorExpr)
 	if !ok || sel.Sel.Value != "TypeOf" || len(rcall.ArgList) != 1 {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
 	qn, ok := sel.X.(*syntax.Name)
 	if !ok {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
 	pn, ok := s.info.Uses[qn].(*types2.PkgName)
 	if !ok || pkgs[pn] == nil {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
 	arg := unwrapParen(rcall.ArgList[0])
 	if !nextIsPureExpr(s.info, arg) {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
+	}
+	// Package-level initializers derive initialization order from package-variable
+	// references; dropping such a reference would reorder package initialization.
+	if !rctx.inFuncCalls[rcall] && nextExprRefsPkgVar(s.info, arg) {
+		return nil, "", nil, nil, false
 	}
 	argType := s.info.TypeOf(arg)
 	if argType == nil || types2.IsInterface(argType) {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
 	if b, ok := argType.(*types2.Basic); ok && b.Info()&types2.IsUntyped != 0 {
 		argType = types2.Default(argType)
 	}
 	spelled, ok := s.spellNextType(f, arg.Pos(), argType)
 	if !ok {
-		return nil, "", nil, false
+		return nil, "", nil, nil, false
 	}
-	return pn, spelled, argType, true
+	return pn, spelled, argType, arg, true
+}
+
+func nextExprRefsPkgVar(info *types2.Info, e syntax.Expr) bool {
+	if info == nil || e == nil {
+		return false
+	}
+	found := false
+	syntax.Inspect(e, func(n syntax.Node) bool {
+		if id, ok := n.(*syntax.Name); ok {
+			if v, ok := info.Uses[id].(*types2.Var); ok && v != nil && !v.IsField() {
+				if pkg := v.Pkg(); pkg != nil && v.Parent() == pkg.Scope() {
+					found = true
+					return false
+				}
+			}
+		}
+		return !found
+	})
+	return found
 }
 
 func nextIsPureExpr(info *types2.Info, e syntax.Expr) bool {

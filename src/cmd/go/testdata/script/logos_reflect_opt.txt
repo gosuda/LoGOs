@@ -10,12 +10,12 @@ env GOTOOLCHAIN=local
 cd ctmod
 logos build -o $WORK/ct.exe .
 exec $WORK/ct.exe
-stdout 'User main\.User main sub\.SubUser example\.com/ctmod/sub true 2 ptr=true slice=true map=true gen=User:main\.User:2 box=SubUser fields=int,string concreteGen=int'
+stdout 'User main\.User main sub\.SubUser example\.com/ctmod/sub true 2 ptr=true slice=true map=true gen=User:main\.User:2 box=SubUser fields=int,string concreteGen=int f64=2 shadow=true'
 
 logos eject -o $WORK/ejected
 go build -C $WORK/ejected -o $WORK/ct_ejected.exe .
 exec $WORK/ct_ejected.exe
-stdout 'User main\.User main sub\.SubUser example\.com/ctmod/sub true 2 ptr=true slice=true map=true gen=User:main\.User:2 box=SubUser fields=int,string concreteGen=int'
+stdout 'User main\.User main sub\.SubUser example\.com/ctmod/sub true 2 ptr=true slice=true map=true gen=User:main\.User:2 box=SubUser fields=int,string concreteGen=int f64=2 shadow=true'
 cd ..
 
 # 2. logos lint perf::static_reflect JSON autofix + [build] reflect_opt configuration
@@ -23,7 +23,7 @@ cd lintmod
 logos lint --json-diagnostics .
 stderr '"rule_id":"perf::static_reflect"'
 stderr '"replacement":"comptime.TypeName\[Item\]\(\)"'
-stderr '"replacement":"comptime.NumField\[Item\]\(\)"'
+stderr '"replacement":"int\(comptime.NumField\[Item\]\(\)\)"'
 
 logos build -o $WORK/lint_o2.exe .
 exec $WORK/lint_o2.exe
@@ -48,7 +48,7 @@ stdout '\+\t"comptime"'
 stdout '-\t"reflect"'
 stdout '\+\t\tcomptime\.TypeName\[Record\]\(\),'
 stdout '\+\t\tcomptime\.Comparable\[Record\]\(\),'
-stdout '\+\t\tcomptime\.NumField\[Record\]\(\),'
+stdout '\+\t\tint\(comptime\.NumField\[Record\]\(\)\),'
 cd ..
 
 -- ctmod/go.mod --
@@ -86,6 +86,21 @@ func describe[T any]() string {
 	return fmt.Sprintf("%s:%s:%d", comptime.TypeName[T](), comptime.TypeString[T](), comptime.NumField[T]())
 }
 
+func countAsFloat[T any]() float64 {
+	return comptime.NumField[T]()
+}
+
+func shadowedComparable[T any]() bool {
+	res := false
+	const for f := range comptime.Fields[T]() {
+		const if f.Name == "Name" {
+			true := false
+			res = comptime.Comparable[f.Type]() || true
+		}
+	}
+	return res
+}
+
 func ConcreteInGeneric[T any]() string {
 	return comptime.TypeName[int]()
 }
@@ -115,7 +130,7 @@ func kindFlags() (bool, bool, bool) {
 func main() {
 	p, s, m := kindFlags()
 	var b Box[sub.SubUser]
-	fmt.Printf("%s %s %s %s %s %v %d ptr=%v slice=%v map=%v gen=%s box=%s fields=%s concreteGen=%s\n",
+	fmt.Printf("%s %s %s %s %s %v %d ptr=%v slice=%v map=%v gen=%s box=%s fields=%s concreteGen=%s f64=%.0f shadow=%v\n",
 		comptime.TypeName[User](),
 		comptime.TypeString[User](),
 		comptime.PkgPath[User](),
@@ -128,6 +143,8 @@ func main() {
 		b.ElemName(),
 		fieldTypeNames[User](),
 		ConcreteInGeneric[string](),
+		countAsFloat[User](),
+		shadowedComparable[User](),
 	)
 }
 -- lintmod/go.mod --

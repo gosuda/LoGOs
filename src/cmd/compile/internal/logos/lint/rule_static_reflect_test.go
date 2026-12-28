@@ -68,40 +68,6 @@ func name() string {
 	})
 
 	t.Run("removes unused reflect import when comptime is already imported", func(t *testing.T) {
-		const src = `package p
-
-import (
-	"comptime"
-	"reflect"
-)
-
-type Widget struct {
-	A int
-}
-
-const hasPtr = comptime.IsPointer[*Widget]()
-
-func name() string {
-	return reflect.TypeFor[Widget]().Name()
-}
-`
-		const want = `package p
-
-import (
-	"comptime"
-)
-
-type Widget struct {
-	A int
-}
-
-const hasPtr = comptime.IsPointer[*Widget]()
-
-func name() string {
-	return comptime.TypeName[Widget]()
-}
-`
-		// Use a const if so the source typechecks under LoGOs comptime rules.
 		const validSrc = `package p
 
 import (
@@ -139,8 +105,6 @@ func name() (string, bool) {
 	return comptime.TypeName[Widget](), p
 }
 `
-		_ = src
-		_ = want
 		in := checkSrc(t, KindLgo, "existing_comptime.lgo", validSrc)
 		results := Run(in)
 		var got *Result
@@ -157,31 +121,41 @@ func name() (string, bool) {
 		if rewritten != validWant {
 			t.Fatalf("rewritten:\n%s\nwant:\n%s", rewritten, validWant)
 		}
-		// Ensure the rewritten source compiles cleanly with no unused import error.
 		_ = checkSrc(t, KindLgo, "existing_comptime.lgo", rewritten)
 	})
 
-	t.Run("skips map literals with key side effects or interface keys", func(t *testing.T) {
+	t.Run("skips map literals, unspellable generic args, stranded locals, and generic receiver methods", func(t *testing.T) {
 		const src = `package p
 
 import "reflect"
 
 func nextKey() int { return 1 }
 
-func skipSideEffects(dyn any) (string, string) {
+type Box[T any] struct{ V T }
+
+func (Box[T]) Name() string {
+	return reflect.TypeFor[T]().Name()
+}
+
+var _ interface{ Name() string } = Box[int]{}
+
+func skipEdgeCases(dyn any) (string, string, string, string) {
+	only := 42
 	return reflect.TypeOf(map[int]int{nextKey(): 0}).Name(),
-		reflect.TypeOf(map[any]int{dyn: 1}).Name()
+		reflect.TypeOf(map[any]int{dyn: 1}).Name(),
+		reflect.TypeFor[Box[struct{ x int }]]().String(),
+		reflect.TypeOf(only).Name()
 }
 `
-		in := checkSrc(t, KindLgo, "mapkeys.lgo", src)
+		in := checkSrc(t, KindLgo, "edgecases.lgo", src)
 		for _, res := range Run(in) {
 			if res.Rule == "perf::static_reflect" {
-				t.Fatalf("unexpected perf::static_reflect on side-effecting/panicking map literal: %+v", res)
+				t.Fatalf("unexpected perf::static_reflect on unsafe rewrite candidate: %+v", res)
 			}
 		}
 	})
 
-	t.Run("keeps reflect import when dynamic reflection remains", func(t *testing.T) {
+	t.Run("keeps reflect import when dynamic reflection remains and preserves int typing", func(t *testing.T) {
 		const src = `package p
 
 import (
@@ -210,7 +184,7 @@ type Box struct {
 
 func inspect(anyVal any, b Box) (int, string) {
 	dyn := reflect.TypeOf(anyVal).String()
-	return comptime.NumField[Box](), dyn
+	return int(comptime.NumField[Box]()), dyn
 }
 `
 		in := checkSrc(t, KindLgo, "box.lgo", src)

@@ -29,6 +29,46 @@ func isLogosMetaName(name string) bool {
 	return false
 }
 
+// logosKeepComptimeIntVal preserves the original pre-conversion constant.Int
+// recorded on an integer-valued comptime intrinsic call (NumField, Len, SizeOf,
+// AlignOf) when contextual assignment converts the operand to float or complex,
+// so comptime instance and const-for reducers emit the exact integer literal.
+func (check *Checker) logosKeepComptimeIntVal(e syntax.Expr, newVal constant.Value) bool {
+	if !check.conf.Logos || e == nil || newVal == nil || newVal.Kind() == constant.Int || newVal.Kind() == constant.Unknown {
+		return false
+	}
+	call, ok := syntax.Unparen(e).(*syntax.CallExpr)
+	if !ok {
+		return false
+	}
+	fun := syntax.Unparen(call.Fun)
+	if idx, ok := fun.(*syntax.IndexExpr); ok {
+		fun = syntax.Unparen(idx.X)
+	}
+	sel, ok := fun.(*syntax.SelectorExpr)
+	if !ok || sel.Sel == nil {
+		return false
+	}
+	switch sel.Sel.Value {
+	case "NumField", "Len", "SizeOf", "AlignOf":
+	default:
+		return false
+	}
+	qn, ok := sel.X.(*syntax.Name)
+	if !ok {
+		return false
+	}
+	var obj Object
+	if check.Info != nil && check.Info.Uses != nil {
+		obj = check.Info.Uses[qn]
+	}
+	if obj == nil {
+		_, obj = check.lookupScope(qn.Value)
+	}
+	pn, ok := obj.(*PkgName)
+	return ok && pn.Imported() == logosComptimePkg
+}
+
 func logosPeelComptimeView(t Type) Type {
 	for {
 		switch u := Unalias(t).(type) {
@@ -220,9 +260,6 @@ func (check *Checker) logosMetaFolded(targExpr syntax.Expr, targ Type, fname str
 	return nil, false
 }
 
-// logosHasUnknownType reports whether t mentions any type parameter or
-// pending comptime type at any depth, including through instantiated named
-// types, pointers, slices, maps, functions, or struct/interface fields.
 func logosHasUnknownType(t Type) bool {
 	return logosWalkUnknown(t, nil)
 }
@@ -433,9 +470,6 @@ func logosStaticTypeName(t Type) (string, bool) {
 	}
 }
 
-// logosReflectNameFromString mirrors reflect.(*rtype).Name() on a named type's
-// runtime String() representation, trimming the leading package prefix outside
-// generic type-argument brackets.
 func logosReflectNameFromString(s string) string {
 	i := len(s) - 1
 	sqBrackets := 0

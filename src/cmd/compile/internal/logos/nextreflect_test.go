@@ -75,6 +75,11 @@ func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, 
 	slices.SortFunc(bedits, func(a, b byteEdit) int {
 		return cmp.Compare(b.s, a.s)
 	})
+	for i := 1; i < len(bedits); i++ {
+		if bedits[i].e > bedits[i-1].s {
+			t.Fatalf("overlapping edits emitted: %+v vs %+v", bedits[i], bedits[i-1])
+		}
+	}
 	out := slices.Clone(raw)
 	for _, e := range bedits {
 		tail := slices.Clone(out[e.e:])
@@ -98,6 +103,7 @@ type Header struct {
 }
 
 func describe[T any](h Header, arr [4]byte) (string, string, string, bool, int, uintptr, int, int) {
+	reflect.TypeFor[Header]().Name()
 	return reflect.TypeFor[Header]().Name(),
 		reflect.TypeFor[Header]().String(),
 		reflect.TypeFor[Header]().PkgPath(),
@@ -112,19 +118,20 @@ func describe[T any](h Header, arr [4]byte) (string, string, string, bool, int, 
 		if len(tasks) != 0 {
 			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
 		}
-		if len(edits) != 9 {
-			t.Fatalf("expected 9 edits (8 queries + 1 import swap), got %d: %+v", len(edits), edits)
+		if len(edits) != 10 {
+			t.Fatalf("expected 10 edits (9 queries + 1 import swap), got %d: %+v", len(edits), edits)
 		}
 		for _, wantSub := range []string{
 			`import "comptime"`,
+			`_ = comptime.TypeName[Header]()`,
 			`comptime.TypeName[Header]()`,
 			`comptime.TypeString[Header]()`,
 			`comptime.PkgPath[Header]()`,
 			`comptime.Comparable[Header]()`,
-			`comptime.NumField[Header]()`,
+			`int(comptime.NumField[Header]())`,
 			`uintptr(comptime.SizeOf[T]())`,
-			`comptime.AlignOf[T]()`,
-			`comptime.Len[[4]uint8]()`,
+			`int(comptime.AlignOf[T]())`,
+			`int(comptime.Len[[4]uint8]())`,
 		} {
 			if !strings.Contains(rewritten, wantSub) {
 				t.Errorf("rewritten output missing %q:\n%s", wantSub, rewritten)
@@ -137,6 +144,24 @@ func describe[T any](h Header, arr [4]byte) (string, string, string, bool, int, 
 		if len(tasks2) != 0 {
 			t.Fatalf("unexpected tasks on second pass: %+v", tasks2)
 		}
+	})
+
+	t.Run("preserves integer division typing on NumField", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type One struct{ X int }
+
+func half() any {
+	return reflect.TypeFor[One]().NumField() / 2.0
+}
+`
+		rewritten, _, _ := runNextSingleFile(t, "numdiv.lgo", src)
+		if !strings.Contains(rewritten, `int(comptime.NumField[One]()) / 2.0`) {
+			t.Fatalf("expected typed int(comptime.NumField[One]()) in division:\n%s", rewritten)
+		}
+		_, _, _ = runNextSingleFile(t, "numdiv.lgo", rewritten)
 	})
 
 	t.Run("removes unused reflect import when comptime is already imported", func(t *testing.T) {
@@ -165,6 +190,50 @@ func info() (string, bool) {
 			t.Fatalf("expected unused reflect import to be removed:\n%s", rewritten)
 		}
 		_, _, _ = runNextSingleFile(t, "already.lgo", rewritten)
+	})
+
+	t.Run("protects package init order, local liveness, generic receiver methods, nested sprintf, and unspellable args", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
+
+var initLabel = reflect.TypeOf(depValue).Name() + suffix
+var suffix string
+var depValue = initDep()
+
+func initDep() int {
+	suffix = " ready"
+	return 1
+}
+
+type Box[T any] struct{ V T }
+
+func (Box[T]) Name() string {
+	return reflect.TypeFor[T]().Name()
+}
+
+var _ interface{ Name() string } = Box[int]{}
+
+func strandedAndNested() (string, string, string) {
+	fmt.Println("keep-fmt")
+	x := 1
+	a := reflect.TypeOf(x).Name() + reflect.TypeOf(x).String()
+	b := fmt.Sprintf("type=%s", reflect.TypeFor[int]().Name())
+	c := reflect.TypeFor[Box[struct{ x int }]]().String()
+	return a, b, c
+}
+`
+		rewritten, _, _ := runNextSingleFile(t, "guards.lgo", src)
+		_, _, _ = runNextSingleFile(t, "guards.lgo", rewritten)
+		if !strings.Contains(rewritten, `reflect.TypeOf(depValue).Name()`) {
+			t.Fatalf("expected package-level TypeOf(depValue) to remain untouched to preserve init order:\n%s", rewritten)
+		}
+		if !strings.Contains(rewritten, `$"type={reflect.TypeFor[int]().Name()}"`) {
+			t.Fatalf("expected outer fmt.Sprintf rewrite without overlapping inner edit:\n%s", rewritten)
+		}
 	})
 
 	t.Run("skips map literals with key side effects or interface keys", func(t *testing.T) {

@@ -58,7 +58,41 @@ func isComptimeMetaCallName(name string) bool {
 	return false
 }
 
+// comptimeCallConst extracts the pre-conversion untyped constant value for a
+// compile-time intrinsic call, recovering exact integer counts for NumField
+// and layout constants even when contextual assignment converted Info.Types[call]
+// to float or complex.
+func comptimeCallConst(call *syntax.CallExpr, info *types2.Info) (constant.Value, bool) {
+	if call == nil || info == nil {
+		return nil, false
+	}
+	if cfComptimeCall(call, info) == "NumField" {
+		if idx, ok := syntax.Unparen(call.Fun).(*syntax.IndexExpr); ok {
+			if targs := syntax.UnpackListExpr(idx.Index); len(targs) == 1 {
+				if n, ok := types2.LogosComptimeNumField(info.TypeOf(targs[0])); ok {
+					return constant.MakeInt64(n), true
+				}
+			}
+		}
+	}
+	v, ok := typeConst(info, call)
+	if !ok || v == nil || v.Kind() == constant.Unknown {
+		return nil, false
+	}
+	if v.Kind() == constant.Float || v.Kind() == constant.Complex {
+		if iv := constant.ToInt(v); iv.Kind() == constant.Int {
+			return iv, true
+		}
+	}
+	return v, true
+}
+
 func (fl *fileLower) cfConstExprAndSpelling(pos syntax.Pos, v constant.Value) (syntax.Expr, string) {
+	if v.Kind() == constant.Float || v.Kind() == constant.Complex {
+		if iv := constant.ToInt(v); iv.Kind() == constant.Int {
+			v = iv
+		}
+	}
 	switch v.Kind() {
 	case constant.Int:
 		s := v.ExactString()
@@ -67,11 +101,10 @@ func (fl *fileLower) cfConstExprAndSpelling(pos syntax.Pos, v constant.Value) (s
 		s := strconv.Quote(constant.StringVal(v))
 		return litOf(pos, s, syntax.StringLit), s
 	case constant.Bool:
+		// Always emit parenthesized untyped boolean comparisons so shadowing of
+		// predeclared true/false (including inside a single const-for iteration)
+		// can never rebind the lowered constant to a local variable.
 		b := constant.BoolVal(v)
-		name := strconv.FormatBool(b)
-		if fl.predeclaredBoolVisible(pos, name) {
-			return nameOf(pos, name), name
-		}
 		op := syntax.Neq
 		text := "(0 != 0)"
 		if b {
@@ -84,28 +117,6 @@ func (fl *fileLower) cfConstExprAndSpelling(pos syntax.Pos, v constant.Value) (s
 		base.Fatalf("logos: unexpected comptime constant %v at %s", v, pos)
 		return nil, ""
 	}
-}
-
-func (fl *fileLower) predeclaredBoolVisible(pos syntax.Pos, name string) bool {
-	want := types2.Universe.Lookup(name)
-	if want == nil {
-		return false
-	}
-	if scope := fl.sortedScopeAt(pos); scope != nil {
-		obj := scope.LookupParent(name, pos)
-		return obj == want
-	}
-	if fl.pkg != nil && fl.pkg.tpkg != nil && fl.pkg.tpkg.Scope().Lookup(name) != nil {
-		return false
-	}
-	if fl.pkg != nil && fl.pkg.info != nil {
-		for id := range fl.pkg.info.Defs {
-			if id.Value == name {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // lowerComptimeMeta lowers concrete compile-time metadata calls
@@ -143,7 +154,7 @@ func (fl *fileLower) lowerComptimeMeta() {
 			if !isComptimeMetaCallName(name) {
 				return true
 			}
-			v, ok := typeConst(info, n)
+			v, ok := comptimeCallConst(n, info)
 			if !ok {
 				return true
 			}
