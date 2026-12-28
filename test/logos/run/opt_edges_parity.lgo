@@ -66,6 +66,14 @@ func correlatedOps(k int) (int, uint8, uint64) {
 }
 
 //go:noinline
+func chainedDemandedMask(x uint64) (uint64, uint64, uint64) {
+	lsh := ((x & 255) << 8) & 65535
+	rsh := ((x & 255) >> 4) & 15
+	orMask := ((x & 255) | 1) & 255
+	return lsh, rsh, orMask
+}
+
+//go:noinline
 func demandedMaskChain(x uint64) (uint64, uint64) {
 	var zero [2]uint64
 	andChain := (((x & 0xff) << 8) & 0xffff) + (zero[0] & 0xffff)
@@ -85,6 +93,12 @@ func main() {
 	if lo != -42 || hi != 99 {
 		panic("sortPair mismatch")
 	}
+	if lsh, rsh, orMask := chainedDemandedMask(256); lsh != 0 || rsh != 0 || orMask != 1 {
+		panic("chainedDemandedMask(256) mismatch")
+	}
+	if lsh, rsh, orMask := chainedDemandedMask(0x1f6); lsh != 0xf600 || rsh != 0x0f || orMask != 0xf7 {
+		panic("chainedDemandedMask(0x1f6) mismatch")
+	}
 	if gotAnd, gotOr := demandedMaskChain(256); gotAnd != 0 || gotOr != 0x00ff {
 		panic("demandedMaskChain(256) mismatch")
 	}
@@ -101,6 +115,11 @@ func main() {
 		pc, tb, sh := correlatedOps(int(i))
 		if pc != 1 || tb != 7 || sh != 32 {
 			panic("correlatedOps mismatch")
+		}
+		v := (i << 8) ^ (i * 0x103)
+		lsh, rsh, orMask := chainedDemandedMask(v)
+		if lsh != ((v&255)<<8) || rsh != ((v>>4)&15) || orMask != ((v&255)|1) {
+			panic("chainedDemandedMask loop mismatch")
 		}
 	}
 	if sideEffects != 256 {
