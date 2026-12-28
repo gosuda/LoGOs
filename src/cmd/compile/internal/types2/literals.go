@@ -366,31 +366,33 @@ func (check *Checker) compositeLit(x *operand, e *syntax.CompositeLit, hint Type
 // the literal length if known (length >= 0). It returns the length of the
 // literal (maximum index value + 1).
 func (check *Checker) indexedElts(elts []syntax.Expr, typ Type, length int64) int64 {
+	if check.logosComptimeArrays() {
+		return check.logosIndexedElts(elts, typ, length)
+	}
+	return check.indexedEltsGo(elts, typ, length)
+}
+
+func (check *Checker) logosComptimeArrays() bool {
+	return check.conf.Logos
+}
+
+func (check *Checker) indexedEltsGo(elts []syntax.Expr, typ Type, length int64) int64 {
 	visited := make(map[int64]bool, len(elts))
 	var index, max int64
-	deferredIndex := false
-	hasPendingIndex := false
 	for _, e := range elts {
 		// determine and check index
 		validIndex := false
 		eval := e
 		if kv, _ := e.(*syntax.KeyValueExpr); kv != nil {
-			if typ, i, pending := check.indexPending(kv.Key, length); pending {
-				deferredIndex = true
-				hasPendingIndex = true
-			} else if isValid(typ) {
+			if typ, i := check.index(kv.Key, length); isValid(typ) {
 				if i >= 0 {
 					index = i
 					validIndex = true
-					deferredIndex = false
 				} else {
 					check.errorf(e, InvalidLitIndex, "index %s must be integer constant", kv.Key)
 				}
 			}
 			eval = kv.Value
-		} else if deferredIndex {
-			// The position depends on an earlier pending key and is checked
-			// again after specialization.
 		} else if length >= 0 && index >= length {
 			check.errorf(e, OversizeArrayLit, "index %d is out of bounds (>= %d)", index, length)
 		} else {
@@ -405,7 +407,7 @@ func (check *Checker) indexedElts(elts []syntax.Expr, typ Type, length int64) in
 			visited[index] = true
 		}
 		index++
-		if !deferredIndex && index > max {
+		if index > max {
 			max = index
 		}
 
@@ -415,9 +417,6 @@ func (check *Checker) indexedElts(elts []syntax.Expr, typ Type, length int64) in
 			check.genericExpr(&x, eval, typ)
 		}
 		check.assignment(&x, typ, "array or slice literal")
-	}
-	if hasPendingIndex && length < 0 {
-		return logosPendingArrayLen
 	}
 	return max
 }

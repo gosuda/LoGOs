@@ -1038,6 +1038,8 @@ var logosDecls = map[string]bool{
 	"ifaceWord":                   true,
 	"logosMarkIndexVar":           true,
 	"logosConstForAssign":         true,
+	"logosComptimeArrays":         true,
+	"logosIndexedElts":            true,
 }
 var logosFields = map[string]map[string]bool{
 	"Func":       {"logosReadonly": true, "LogosFieldAccessor": true, "LogosReceiverPreserved": true, "LogosReceiverFieldWrite": true, "logosAssert": true},
