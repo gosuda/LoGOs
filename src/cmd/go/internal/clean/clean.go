@@ -182,6 +182,7 @@ func runClean(ctx context.Context, cmd *base.Command, args []string) {
 				filepath.Join(dir, "logos-linkprobe-v1"),
 				filepath.Join(dir, "logos-linkprobe-v2"),
 				filepath.Join(dir, "logos-linkprobe-v3"),
+				filepath.Join(dir, "logos-linkprobe-v4"),
 			); err != nil && !printedErrors {
 				printedErrors = true
 				base.Error(err)

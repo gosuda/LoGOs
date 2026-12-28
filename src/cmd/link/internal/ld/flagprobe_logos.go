@@ -28,22 +28,21 @@ var (
 	logosDriverProgMemo sync.Map
 )
 
-const logosProbeCacheVersion = "logos-linkprobe-v3"
+const logosProbeCacheVersion = "logos-linkprobe-v4"
 
 type logosProbeCacheEntry struct {
-	Supported  bool     `json:"supported"`
-	LinkerPath string   `json:"linker_path"`
-	RealPath   string   `json:"real_path"`
-	Size       int64    `json:"size"`
-	ModNano    int64    `json:"mod_nano"`
-	FromSearch string   `json:"from_search,omitempty"`
-	SearchDirs []string `json:"search_dirs,omitempty"`
+	Supported  bool                `json:"supported"`
+	LinkerPath string              `json:"linker_path"`
+	RealPath   string              `json:"real_path"`
+	Size       int64               `json:"size"`
+	ModNano    int64               `json:"mod_nano"`
+	SearchDirs []string            `json:"search_dirs,omitempty"`
+	Searches   []logosLinkerSearch `json:"searches,omitempty"`
 }
 
-type logosDriverLinkerMemoEntry struct {
-	linkerSpec string
-	searchDirs []string
-	ok         bool
+type logosLinkerSearch struct {
+	Name   string `json:"name"`
+	Winner string `json:"winner"`
 }
 
 func logosProbeCacheDir() string {
@@ -195,36 +194,7 @@ func logosIsDirectLinkerBinary(prog string) bool {
 // (-### -x c trivial.c) to establish the exact linker executable selected by
 // the driver (including Clang installations configured to default to ld.gold or
 // ld.lld, and GCC collect2 invocations resolved via -Wl,-debug -Wl,--version).
-func logosQueryDriverLinkCommand(driverArg, driverReal string, driverSize, driverModNano int64, routing logosLinkerRouting, trivialPath string) (string, []string, bool) {
-	var keyBuf strings.Builder
-	keyBuf.WriteString(driverReal)
-	keyBuf.WriteByte(0)
-	keyBuf.WriteString(strconv.FormatInt(driverSize, 10))
-	keyBuf.WriteByte(0)
-	keyBuf.WriteString(strconv.FormatInt(driverModNano, 10))
-	keyBuf.WriteByte(0)
-	for _, a := range routing.routingArgs {
-		keyBuf.WriteString(a)
-		keyBuf.WriteByte(0)
-	}
-	for _, envK := range []string{"PATH", "COMPILER_PATH", "GCC_EXEC_PREFIX", "SDKROOT", "DEVELOPER_DIR", "LOGOS_RELINK_CC"} {
-		keyBuf.WriteString(envK)
-		keyBuf.WriteByte('=')
-		keyBuf.WriteString(os.Getenv(envK))
-		keyBuf.WriteByte(0)
-	}
-	memoKey := keyBuf.String()
-
-	if cached, ok := logosDriverProgMemo.Load(memoKey); ok {
-		e := cached.(logosDriverLinkerMemoEntry)
-		return e.linkerSpec, e.searchDirs, e.ok
-	}
-
-	storeFail := func() (string, []string, bool) {
-		logosDriverProgMemo.Store(memoKey, logosDriverLinkerMemoEntry{})
-		return "", nil, false
-	}
-
+func logosQueryDriverLinkCommand(driverArg, driverReal string, routing logosLinkerRouting, trivialPath string) (string, []string, bool) {
 	args := make([]string, 0, len(routing.routingArgs)+4)
 	args = append(args, routing.routingArgs...)
 	args = append(args, "-###", "-x", "c", trivialPath)
@@ -232,7 +202,7 @@ func logosQueryDriverLinkCommand(driverArg, driverReal string, driverSize, drive
 	cmd.Env = append([]string{"LC_ALL=C"}, os.Environ()...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return storeFail()
+		return "", nil, false
 	}
 
 	searchDirs := append([]string(nil), routing.bDirs...)
@@ -265,19 +235,17 @@ func logosQueryDriverLinkCommand(driverArg, driverReal string, driverSize, drive
 			}
 			_, cc1Real, _, _, ok := logosResolveRegularExecutable(cc1Exe)
 			if !ok || cc1Real != driverReal {
-				return storeFail()
+				return "", nil, false
 			}
 		}
 		lastSubExe = fields[0]
 	}
 
 	if lastSubExe == "" {
-		return storeFail()
+		return "", nil, false
 	}
 
 	if logosIsDirectLinkerBinary(lastSubExe) {
-		res := logosDriverLinkerMemoEntry{linkerSpec: lastSubExe, searchDirs: searchDirs, ok: true}
-		logosDriverProgMemo.Store(memoKey, res)
 		return lastSubExe, searchDirs, true
 	}
 
@@ -299,46 +267,45 @@ func logosQueryDriverLinkCommand(driverArg, driverReal string, driverSize, drive
 			if found && strings.TrimSpace(k) == "ld_file_name" {
 				ldFile := strings.TrimSpace(v)
 				if ldFile == "" || ldFile == "not found" {
-					return storeFail()
+					return "", nil, false
 				}
-				res := logosDriverLinkerMemoEntry{linkerSpec: ldFile, searchDirs: searchDirs, ok: true}
-				logosDriverProgMemo.Store(memoKey, res)
 				return ldFile, searchDirs, true
 			}
 		}
 	}
 
-	return storeFail()
+	return "", nil, false
 }
 
-func logosResolvePrintedLinker(printed, driverReal string, searchDirs []string) (entry logosProbeCacheEntry, ok bool) {
-	if filepath.IsAbs(printed) || strings.ContainsAny(printed, `/\`) {
-		cleanP, realP, sz, mod, ok := logosResolveRegularExecutable(printed)
-		if !ok || realP == driverReal || logosHasShimComponent(cleanP) || logosHasShimComponent(realP) {
+func logosResolvePrintedLinker(printed, driverReal string, searchDirs []string) (logosProbeCacheEntry, bool) {
+	name := filepath.Base(printed)
+	winner, found := logosSearchLinkerInDirs(name, searchDirs)
+	path := printed
+	if !filepath.IsAbs(printed) && !strings.ContainsAny(printed, `/\`) {
+		if !found {
 			return logosProbeCacheEntry{}, false
 		}
-		return logosProbeCacheEntry{
-			LinkerPath: cleanP,
-			RealPath:   realP,
-			Size:       sz,
-			ModNano:    mod,
-		}, true
+		path = winner
 	}
-	found, ok := logosSearchLinkerInDirs(printed, searchDirs)
-	if !ok {
-		return logosProbeCacheEntry{}, false
-	}
-	cleanP, realP, sz, mod, ok := logosResolveRegularExecutable(found)
+	cleanP, realP, sz, mod, ok := logosResolveRegularExecutable(path)
 	if !ok || realP == driverReal || logosHasShimComponent(cleanP) || logosHasShimComponent(realP) {
 		return logosProbeCacheEntry{}, false
+	}
+	if found && winner != cleanP {
+		return logosProbeCacheEntry{}, false
+	}
+	searches := []logosLinkerSearch{{Name: name, Winner: winner}}
+	if name != "ld" {
+		ld, _ := logosSearchLinkerInDirs("ld", searchDirs)
+		searches = append(searches, logosLinkerSearch{Name: "ld", Winner: ld})
 	}
 	return logosProbeCacheEntry{
 		LinkerPath: cleanP,
 		RealPath:   realP,
 		Size:       sz,
 		ModNano:    mod,
-		FromSearch: printed,
 		SearchDirs: searchDirs,
+		Searches:   searches,
 	}, true
 }
 
@@ -383,24 +350,31 @@ func logosEstablishUnderlyingLinker(driverArg, driverReal string, driverSize, dr
 		}, true
 	}
 
-	linkerSpec, searchDirs, ok := logosQueryDriverLinkCommand(driverArg, driverReal, driverSize, driverModNano, routing, trivialPath)
+	memoKey := logosProbeCacheKey(driverReal, driverSize, driverModNano, []string{driverArg}, routing.routingArgs)
+	if cached, ok := logosDriverProgMemo.Load(memoKey); ok {
+		entry := cached.(logosProbeCacheEntry)
+		if logosValidateProbeCacheEntry(entry) {
+			return entry, true
+		}
+	}
+	linkerSpec, searchDirs, ok := logosQueryDriverLinkCommand(driverArg, driverReal, routing, trivialPath)
 	if !ok {
 		return logosProbeCacheEntry{}, false
 	}
-	return logosResolvePrintedLinker(linkerSpec, driverReal, searchDirs)
+	entry, ok := logosResolvePrintedLinker(linkerSpec, driverReal, searchDirs)
+	if ok {
+		logosDriverProgMemo.Store(memoKey, entry)
+	}
+	return entry, ok
 }
 
-func logosValidateProbeCacheEntry(entry logosProbeCacheEntry, bDirs []string) bool {
+func logosValidateProbeCacheEntry(entry logosProbeCacheEntry) bool {
 	if entry.LinkerPath == "" || entry.RealPath == "" {
 		return false
 	}
-	if entry.FromSearch != "" {
-		dirs := entry.SearchDirs
-		if len(dirs) == 0 {
-			dirs = bDirs
-		}
-		found, ok := logosSearchLinkerInDirs(entry.FromSearch, dirs)
-		if !ok || found != entry.LinkerPath {
+	for _, search := range entry.Searches {
+		winner, _ := logosSearchLinkerInDirs(search.Name, entry.SearchDirs)
+		if winner != search.Winner {
 			return false
 		}
 	}
@@ -653,7 +627,7 @@ func logosLinkerFlagSupported(arch *sys.Arch, linker, altLinker, flag string) bo
 		if cacheKey != "" {
 			if raw, err := os.ReadFile(filepath.Join(cacheDir, cacheKey)); err == nil {
 				var entry logosProbeCacheEntry
-				if json.Unmarshal(raw, &entry) == nil && logosValidateProbeCacheEntry(entry, routing.bDirs) {
+				if json.Unmarshal(raw, &entry) == nil && logosValidateProbeCacheEntry(entry) {
 					return entry.Supported
 				}
 			}

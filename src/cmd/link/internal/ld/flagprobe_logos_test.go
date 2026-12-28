@@ -193,6 +193,89 @@ exit 0
 	t.Logf("7-flag (pos+neg) probe latency: cold=%v (7 spawns) -> warm=%v (0 spawns)", coldDur, warmDur)
 }
 
+func TestLogosLinkerFlagSupportedEarlierSearchWinner(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper test")
+	}
+	for _, source := range []string{"-B", "PATH"} {
+		t.Run(source, func(t *testing.T) { testLogosEarlierSearchWinner(t, source) })
+	}
+}
+
+func testLogosEarlierSearchWinner(t *testing.T, source string) {
+	tmp, earlier, later := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("GOCACHE", filepath.Join(tmp, "gocache"))
+	t.Setenv("COMPILER_PATH", "")
+	oldTmp, oldFlags, oldExt := *flagTmpdir, ldflag, flagExtldflags
+	t.Cleanup(func() {
+		*flagTmpdir, ldflag, flagExtldflags = oldTmp, oldFlags, oldExt
+		logosDriverProgMemo = sync.Map{}
+	})
+	*flagTmpdir, ldflag, flagExtldflags = tmp, nil, nil
+	if source == "-B" {
+		ldflag = []string{"-B" + earlier}
+		t.Setenv("PATH", later)
+	} else {
+		t.Setenv("PATH", earlier+string(os.PathListSeparator)+later)
+	}
+
+	// The driver prints the absolute winner, not the search it used.
+	driver := filepath.Join(tmp, "cc")
+	hits := filepath.Join(tmp, "hits")
+	t.Setenv("PROBE_HITS", hits)
+	const script = `#!/bin/sh
+sel=$(command -v ld) || exit 2
+dry=0
+for arg in "$@"; do
+  case "$arg" in
+    -B*) if [ -x "${arg#-B}/ld" ]; then sel="${arg#-B}/ld"; fi ;;
+    --ld-path=*) sel="${arg#--ld-path=}" ;;
+    '-###') dry=1 ;;
+  esac
+done
+if [ "$dry" = 1 ]; then
+  printf ' "%s" -m elf_x86_64\n' "$sel" >&2
+  exit 0
+fi
+exec "$sel" "$@"
+`
+	if err := os.WriteFile(driver, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const accept = "#!/bin/sh\nprintf a >> \"$PROBE_HITS\"\n"
+	const reject = "#!/bin/sh\nprintf r >> \"$PROBE_HITS\"\necho \"ld: unrecognized option '--export-dynamic-symbol=main'\" >&2\nexit 1\n"
+	oldLD, newLD := filepath.Join(later, "ld"), filepath.Join(earlier, "ld")
+	if err := os.WriteFile(oldLD, []byte(accept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check := func(flag string, want bool, wantHits string) {
+		t.Helper()
+		if got := logosLinkerFlagSupported(sys.ArchAMD64, driver, "", flag); got != want {
+			t.Fatalf("%s: supported = %v, want %v", flag, got, want)
+		}
+		if got, err := os.ReadFile(hits); err != nil || string(got) != wantHits {
+			t.Fatalf("%s: linker probes = %q, want %q (err=%v)", flag, got, wantHits, err)
+		}
+	}
+	const flag = "-Wl,--export-dynamic-symbol=main"
+	check(flag, true, "a")
+	check(flag, true, "a")
+	check("--ld-path="+oldLD, true, "aa")
+
+	// Leave the previous winner untouched. Both the disk result and
+	// the in-process driver selection must notice the new linker.
+	if err := os.WriteFile(newLD, []byte(reject), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check(flag, false, "aar")
+	check(flag, false, "aar")
+	check("--ld-path="+oldLD, true, "aar")
+	if err := os.WriteFile(newLD, []byte(accept), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	check(flag, true, "aara")
+}
+
 func TestLogosLinkerFlagSupportedTransientFailuresNotCached(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX wrapper test")
