@@ -25,17 +25,34 @@ type NonComp struct {
 	Items []string
 }
 
+type Box[T any] struct {
+	Val T
+}
+
 const (
-	userName   = comptime.TypeName[User]()
-	userString = comptime.TypeString[User]()
-	userPkg    = comptime.PkgPath[User]()
-	userComp   = comptime.Comparable[User]()
-	nonComp    = comptime.Comparable[NonComp]()
-	userFields = comptime.NumField[User]()
+	userName    = comptime.TypeName[User]()
+	userString  = comptime.TypeString[User]()
+	userPkg     = comptime.PkgPath[User]()
+	userComp    = comptime.Comparable[User]()
+	nonComp     = comptime.Comparable[NonComp]()
+	userFields  = comptime.NumField[User]()
+	optPkg      = comptime.PkgPath[int?]()
+	optString   = comptime.TypeString[int?]()
+	optName     = comptime.TypeName[int?]()
+	boxOptStr   = comptime.TypeString[Box[int?]]()
+	boxOptName  = comptime.TypeName[Box[int?]]()
 )
 
+func perField[T any]() int {
+	return 100 / comptime.NumField[T]()
+}
+
+func perFieldMinusOne[T any]() int {
+	return 100 / (comptime.NumField[T]() - 1)
+}
+
 func checkPreds() int {
-	n := 0
+	n := perField[User]() + perFieldMinusOne[User]()
 	const if comptime.IsPointer[*User]() {
 		n += 1
 	}
@@ -53,9 +70,13 @@ func checkPreds() int {
 		t.Fatalf("parse: %v", err)
 	}
 	info := &Info{
-		Types: make(map[syntax.Expr]TypeAndValue),
-		Defs:  make(map[*syntax.Name]Object),
-		Uses:  make(map[*syntax.Name]Object),
+		Types:      make(map[syntax.Expr]TypeAndValue),
+		Defs:       make(map[*syntax.Name]Object),
+		Uses:       make(map[*syntax.Name]Object),
+		Selections: make(map[*syntax.SelectorExpr]*Selection),
+		Implicits:  make(map[syntax.Node]Object),
+		Scopes:     make(map[syntax.Node]*Scope),
+		Instances:  make(map[*syntax.Name]Instance),
 	}
 	conf := Config{Logos: true}
 	pkg, err := conf.Check("example.com/app/sample", []*syntax.File{f}, info)
@@ -69,6 +90,11 @@ func checkPreds() int {
 		"userComp":   "true",
 		"nonComp":    "false",
 		"userFields": "2",
+		"optPkg":     `"logos/rt"`,
+		"optString":  `"rt.Option[int]"`,
+		"optName":    `"Option[int]"`,
+		"boxOptStr":  `"sample.Box[logos/rt.Option[int]]"`,
+		"boxOptName": `"Box[logos/rt.Option[int]]"`,
 	}
 	for name, want := range wantConsts {
 		obj, ok := pkg.Scope().Lookup(name).(*Const)
@@ -86,5 +112,20 @@ func checkPreds() int {
 		if got != want {
 			t.Errorf("const %s = %s, want %s", name, got, want)
 		}
+	}
+
+	// Verify LogosComptimeMetaValid rejects unexported fields in generic type args.
+	unexpField := NewField(nopos, pkg, "x", Typ[Int], false)
+	anonSt := NewStruct([]*Var{unexpField}, nil)
+	boxObj := pkg.Scope().Lookup("Box").(*TypeName)
+	boxUnexp, err := Instantiate(nil, boxObj.Type(), []Type{anonSt}, false)
+	if err != nil {
+		t.Fatalf("instantiate Box: %v", err)
+	}
+	if LogosComptimeMetaValid("TypeString", boxUnexp) || LogosComptimeMetaValid("TypeName", boxUnexp) {
+		t.Fatal("expected Box[struct{ x int }] to be rejected by LogosComptimeMetaValid for TypeString/TypeName")
+	}
+	if !LogosComptimeMetaValid("PkgPath", boxUnexp) || !LogosComptimeMetaValid("NumField", boxUnexp) {
+		t.Fatal("expected Box[struct{ x int }] to remain valid for PkgPath and NumField")
 	}
 }

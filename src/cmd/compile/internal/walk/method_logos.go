@@ -24,18 +24,16 @@ func staticMethodName(arg ir.Node) (string, bool) {
 
 // recordFixedMethodVars adds to names each local reflect.Method that only
 // holds results of reflect.Type.MethodByName or statically indexed
-// reflect.Type.Method with a proven, non-invoking name, so that calling its
+// reflect.Type.Method with proven, non-invoking names, so that calling its
 // Func field cannot invoke a method lookup, and caches proven indexed Method
 // call sites before walk mutates their receiver expressions.
 func recordFixedMethodVars(fn *ir.Func, p *staticNameProver, names map[ir.Node]string) {
 	fixed := make(map[*ir.Name]string)
 	unknown := make(map[*ir.Name]bool)
 	record := func(m *ir.Name, name string) {
-		if prev, exists := fixed[m]; exists && prev != name {
-			unknown[m] = true
-			return
+		if _, exists := fixed[m]; !exists {
+			fixed[m] = name
 		}
-		fixed[m] = name
 	}
 	reject := func(x ir.Node) {
 		if dot, ok := x.(*ir.SelectorExpr); ok && dot.Op() == ir.ODOT && dot.Sel.Name == "Func" {
@@ -314,25 +312,6 @@ func staticMethodNamePreWalk(arg ir.Node, p *staticNameProver) (string, bool) {
 // proof returns the answer for start by iteratively following qualifying
 // Defn links from start until it reaches a terminal node, a cached name,
 // or a name already being visited (a cycle).
-//
-// The terminal node is the first node that is not a qualifying *ir.Name
-// (see the walk-condition checks below, identical to the old loop), or the
-// repeated name when a cycle is detected. In the default (non-name) case,
-// end is that terminal node and ok reports whether it is a string constant.
-//
-// This is equivalent to the old formulation, which followed the same chain
-// from arg to a terminal node c and accepted exactly when
-// `ro.StaticValue(arg)==c`. For a qualifying chain
-// n0 -> n1 -> ... -> nk -> c, StaticValue(arg)==c holds exactly when the
-// chain terminates at the string constant c and none of the names on the
-// chain were reassigned in the ReassignOracle Init snapshot. proof
-// decomposes that conjunction: the terminal case supplies the
-// "c is a string constant" part, and the backward unwind below folds in
-// !p.ro.Reassigned(path[i]) for each name on the path, only while ok
-// remains true, counting each such query in steps. Unwinding backward
-// means each path name is cached (path compression) with the answer for
-// its own suffix of the chain, so later proofs can stop at the first
-// cached name. A visiting-set cycle is not static.
 func (p *staticNameProver) proof(start *ir.Name) staticNameAnswer {
 	if ans, cached := p.cache[start]; cached {
 		return ans
@@ -382,10 +361,6 @@ loop:
 		cur = def.Y
 	}
 
-	// Backward unwind: fold in each path name's reassignment status, but
-	// only while ok remains true. Once ok is false, every earlier name on
-	// the path is also not static, so no further Reassigned queries (or
-	// steps) are needed. Cache each name with its suffix answer.
 	for i := len(path) - 1; i >= 0; i-- {
 		delete(p.visiting, path[i])
 		if ok {

@@ -136,15 +136,54 @@ func logosMetaConstantType(fname string) Type {
 	}
 }
 
-func logosMetaPlaceholder(fname string) constant.Value {
-	switch fname {
-	case "Comparable":
-		return constant.MakeBool(false)
-	case "NumField":
-		return constant.MakeInt64(0)
-	default:
-		return constant.MakeString("")
+func logosMetaPlaceholder(_ string) constant.Value {
+	return constant.MakeUnknown()
+}
+
+// LogosComptimeMetaValid reports whether comptime.<fname>[targ]() is
+// statically supported without reporting diagnostics. When targ still
+// mentions a type parameter or pending comptime form, validation defers to
+// concrete instantiation and returns true.
+func LogosComptimeMetaValid(fname string, targ Type) bool {
+	if targ == nil || !isValid(targ) {
+		return false
 	}
+	if logosHasUnknownType(targ) {
+		return true
+	}
+	switch fname {
+	case "NumField":
+		u := logosPeelComptimeUnder(targ)
+		_, okSt := u.(*Struct)
+		_, okTup := u.(*LogosTuple)
+		return okSt || okTup
+	case "Comparable", "PkgPath":
+		return true
+	case "TypeString":
+		_, ok := logosStaticTypeString(targ)
+		return ok
+	case "TypeName":
+		_, ok := logosStaticTypeName(targ)
+		return ok
+	}
+	return false
+}
+
+// LogosComptimeNumField returns the untyped integer field count of targ
+// before any contextual numeric conversion when targ is a concrete struct
+// or tuple type.
+func LogosComptimeNumField(targ Type) (int64, bool) {
+	if targ == nil || !isValid(targ) || logosHasUnknownType(targ) {
+		return 0, false
+	}
+	u := logosPeelComptimeUnder(targ)
+	if st, ok := u.(*Struct); ok {
+		return int64(st.NumFields()), true
+	}
+	if tup, ok := u.(*LogosTuple); ok {
+		return int64(tup.Len()), true
+	}
+	return 0, false
 }
 
 func (check *Checker) logosMetaFolded(targExpr syntax.Expr, targ Type, fname string) (constant.Value, bool) {
@@ -344,7 +383,7 @@ func logosTypePkgPath(t Type) string {
 		}
 		return ""
 	case *Option:
-		return "internal/logos/rt"
+		return "logos/rt"
 	case *Named:
 		if obj := u.Obj(); obj != nil && obj.Pkg() != nil {
 			return obj.Pkg().Path()
@@ -441,7 +480,7 @@ func (w *logosTypeNameWriter) typ(t Type) {
 		}
 	case *Option:
 		if w.link {
-			w.b.WriteString("internal/logos/rt.Option[")
+			w.b.WriteString("logos/rt.Option[")
 		} else {
 			w.b.WriteString("rt.Option[")
 		}

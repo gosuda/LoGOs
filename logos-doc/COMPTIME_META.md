@@ -19,7 +19,7 @@ runtime metadata without retaining runtime `reflect` descriptors or linking
 | --- | --- | --- |
 | `comptime.TypeName[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().Name()` (`""` for unnamed composite types; unqualified identifier or instantiated name for defined types). Rejects unspellable dynamic local types inside generic functions (`[comptime::unspellable_type]`). |
 | `comptime.TypeString[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().String()` (package-name qualified at top level, full import-path qualified inside generic type arguments). Rejects types whose runtime display string cannot be determined statically (`[comptime::unspellable_type]`). |
-| `comptime.PkgPath[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().PkgPath()` (defining package import path for defined types, `"unsafe"` for `unsafe.Pointer`, `"internal/logos/rt"` for boxed options, `""` for predeclared and unnamed composite types). |
+| `comptime.PkgPath[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().PkgPath()` (defining package import path for defined types, `"unsafe"` for `unsafe.Pointer`, `"logos/rt"` for boxed options, `""` for predeclared and unnamed composite types). |
 | `comptime.Comparable[T]()` | untyped `bool` | Mirrors `reflect.TypeFor[T]().Comparable()` across basic, pointer, channel, interface, array, struct, option, and tuple types. |
 | `comptime.NumField[T]()` | untyped `int` | Mirrors `reflect.TypeFor[T]().NumField()` on struct (and tuple) underlying types; rejects non-struct concrete types with `[comptime::not_struct]`. |
 
@@ -27,10 +27,11 @@ runtime metadata without retaining runtime `reflect` descriptors or linking
 - Concrete type arguments evaluate eagerly in any expression or `const`
   initializer and lower directly to Go constant literals during `logos eject`.
 - Type-parameterized (`T`) and `const for` field-bound (`f.Type`) arguments
-  defer inside comptime generic functions/methods, `const if` conditions, and
-  `const for` bodies, folding to concrete constant literals in each expanded
-  instantiation and unrolled iteration so zero `comptime.*` references survive
-  `logos eject`.
+  defer inside comptime generic functions/methods (using dependent `Unknown`
+  constants during generic declaration checks so arithmetic/division checks run
+  at specialization), `const if` conditions, and `const for` bodies, folding to
+  concrete constant literals in each expanded instantiation and unrolled
+  iteration so zero `comptime.*` references survive `logos eject`.
 
 ### 1.2 `const if` Type-Kind Predicates
 
@@ -95,9 +96,9 @@ reflect_opt = true # optional; defaults to true at O2, O3, and Os
 
 - **`perf::static_reflect` (`logos lint`)**: `LintOnly` warning rule on `.lgo`
   packages reporting static `reflect.TypeFor[T]()` / `reflect.TypeOf(pureExpr)`
-  queries replaceable by `comptime.*`, emitting atomic autofixes that add
-  `"comptime"`, swap `"reflect"` -> `"comptime"`, or remove an unused
-  `"reflect"` import when `"comptime"` is already imported.
+  queries replaceable by `comptime.*`, preserving `int`/`uintptr` result types,
+  statement context, local variable liveness, and package initialization order,
+  and emitting atomic import autofixes.
 - **`reflect-comptime` (`logos next`)**: Rewrites eligible static `reflect`
   queries during `.go -> .lgo` migration and emits `ai-patch` tasks when
-  dynamic `reflect` calls remain.
+  dynamic or non-rewritable `reflect` calls remain.
