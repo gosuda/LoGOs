@@ -20,8 +20,8 @@ func TestScalarOptimizationScope(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := strings.Contains(strings.Join(s.Gcflags, " "), "logosopt=1"); got != (level == "3" || level == "s") {
-					t.Fatalf("flags = %q: scalar analysis enabled = %t, want %t", s.Gcflags, got, (level == "3" || level == "s"))
+				if got := strings.Contains(strings.Join(s.Gcflags, " "), "logosopt=1"); got != (level == "3") {
+					t.Fatalf("flags = %q: scalar analysis enabled = %t, want %t", s.Gcflags, got, level == "3")
 				}
 			})
 		}
