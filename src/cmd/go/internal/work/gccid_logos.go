@@ -11,19 +11,23 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/internal/pathcache"
+	"cmd/internal/quoted"
 )
 
-const logosGccIDCacheDir = "logos-gccid-v1"
+const logosGccIDCacheDir = "logos-gccid-v2"
 
 type logosGccIDDiskEntry struct {
-	ID      string `json:"id"`
-	Exe     string `json:"exe,omitempty"`
-	ExeStat string `json:"exe_stat,omitempty"`
+	ID          string `json:"id"`
+	Exe         string `json:"exe,omitempty"`
+	ExeStat     string `json:"exe_stat,omitempty"`
+	BackendExe  string `json:"backend_exe"`
+	BackendStat string `json:"backend_stat"`
 }
 
 func logosGccIDCacheRoot() string {
@@ -59,28 +63,150 @@ func logosCallerIsGccCompilerID() bool {
 	return false
 }
 
-func logosGccIDDiskPath(b *Builder, memKey string, compiler []string, language string) string {
+func logosHasShimPathComponent(p string) bool {
+	if p == "" {
+		return false
+	}
+	norm := filepath.ToSlash(filepath.Clean(p))
+	for _, seg := range strings.Split(norm, "/") {
+		low := strings.TrimSuffix(strings.ToLower(seg), ".exe")
+		switch low {
+		case "swiftly", "xcrun", "asdf", "mise", "rustup", "shims", "pyenv", "rbenv":
+			return true
+		}
+	}
+	return false
+}
+
+func logosResolveGccDriver(progArg string) (rawPath, realPath string, st os.FileInfo, ok bool) {
+	if progArg == "" || logosHasShimPathComponent(progArg) {
+		return "", "", nil, false
+	}
+	rawPath = progArg
+	if !filepath.IsAbs(rawPath) {
+		lp, err := pathcache.LookPath(rawPath)
+		if err != nil {
+			return "", "", nil, false
+		}
+		rawPath = lp
+	}
+	if logosHasShimPathComponent(rawPath) {
+		return "", "", nil, false
+	}
+	realPath = rawPath
+	if resolved, err := filepath.EvalSymlinks(rawPath); err == nil {
+		realPath = resolved
+	}
+	realPath = filepath.Clean(realPath)
+	if logosHasShimPathComponent(realPath) {
+		return "", "", nil, false
+	}
+	info, err := os.Stat(realPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", "", nil, false
+	}
+	return filepath.Clean(rawPath), realPath, info, true
+}
+
+// logosVerifyDirectCompilerBackend parses the driver's -### output to establish
+// the underlying compiler executable and reject toolchain-selection shims (such
+// as swiftly, xcrun, asdf, or mise) whose selected toolchain can vary by
+// working-directory version files without mutating the shim executable.
+func logosVerifyDirectCompilerBackend(rawProg, resolvedDriver string, dashHashOut []byte) (backendReal, backendStat string, ok bool) {
+	if logosHasShimPathComponent(rawProg) || logosHasShimPathComponent(resolvedDriver) {
+		return "", "", false
+	}
+	var installedDir string
+	var subFields []string
+	for _, line := range strings.Split(string(dashHashOut), "\n") {
+		trimmed := strings.TrimRight(line, "\r")
+		if rest, found := strings.CutPrefix(trimmed, "InstalledDir:"); found {
+			installedDir = strings.TrimSpace(rest)
+			continue
+		}
+		if subFields == nil && strings.HasPrefix(trimmed, " ") && !strings.HasPrefix(trimmed, " (in-process)") {
+			fields, err := quoted.Split(strings.TrimSpace(trimmed))
+			if err != nil || len(fields) == 0 || fields[0] == "" {
+				return "", "", false
+			}
+			subFields = fields
+		}
+	}
+	if len(subFields) == 0 {
+		return "", "", false
+	}
+
+	subExe := subFields[0]
+	if !filepath.IsAbs(subExe) && !strings.ContainsAny(subExe, `/\`) {
+		lp, err := pathcache.LookPath(subExe)
+		if err != nil {
+			return "", "", false
+		}
+		subExe = lp
+	}
+	subReal := subExe
+	if resolved, err := filepath.EvalSymlinks(subExe); err == nil {
+		subReal = resolved
+	}
+	subReal = filepath.Clean(subReal)
+	if logosHasShimPathComponent(subReal) {
+		return "", "", false
+	}
+	st, err := os.Stat(subReal)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", "", false
+	}
+
+	subBase := strings.TrimSuffix(strings.ToLower(filepath.Base(subReal)), ".exe")
+	isClangFrontend := slices.Contains(subFields[1:], "-cc1") || strings.HasPrefix(subBase, "clang")
+	if isClangFrontend {
+		// Direct Clang invocations execute the resolved driver binary itself for -cc1.
+		// Selection shims (e.g. swiftly or xcrun) dispatch to a different toolchain's clang.
+		if subReal != resolvedDriver {
+			return "", "", false
+		}
+		return subReal, statString(st), true
+	}
+
+	if installedDir != "" {
+		instReal := installedDir
+		if resolved, err := filepath.EvalSymlinks(installedDir); err == nil {
+			instReal = resolved
+		}
+		if filepath.Clean(instReal) != filepath.Dir(resolvedDriver) {
+			return "", "", false
+		}
+	}
+
+	// Separate backend binaries (e.g. GCC's cc1/cc1plus) must live under the same
+	// <prefix>/{lib,libexec}/... installation root as <prefix>/bin/<driver>.
+	driverDir := filepath.Dir(resolvedDriver)
+	if strings.ToLower(filepath.Base(driverDir)) != "bin" {
+		return "", "", false
+	}
+	installRoot := filepath.Dir(driverDir)
+	rel, err := filepath.Rel(installRoot, subReal)
+	if err != nil {
+		return "", "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if !strings.HasPrefix(relSlash, "lib/") && !strings.HasPrefix(relSlash, "libexec/") {
+		return "", "", false
+	}
+	return subReal, statString(st), true
+}
+
+func logosGccIDDiskPath(b *Builder, memKey string, compiler []string, language string) (diskPath, resolvedDriver string) {
 	if memKey == "" || cfg.BuildN || len(cfg.BuildToolexec) != 0 || len(compiler) == 0 {
-		return ""
+		return "", ""
 	}
 	cacheRoot := logosGccIDCacheRoot()
 	if cacheRoot == "" {
-		return ""
+		return "", ""
 	}
-	prog := compiler[0]
-	if !filepath.IsAbs(prog) {
-		lp, err := pathcache.LookPath(prog)
-		if err != nil {
-			return ""
-		}
-		prog = lp
-	}
-	if resolved, err := filepath.EvalSymlinks(prog); err == nil {
-		prog = resolved
-	}
-	st, err := os.Stat(prog)
-	if err != nil || !st.Mode().IsRegular() {
-		return ""
+	_, prog, st, ok := logosResolveGccDriver(compiler[0])
+	if !ok {
+		return "", ""
 	}
 	workDir := ""
 	if b != nil {
@@ -93,7 +219,7 @@ func logosGccIDDiskPath(b *Builder, memKey string, compiler []string, language s
 		h.Write([]byte(s))
 		h.Write([]byte{0})
 	}
-	writeTok("logos-gccid-v1")
+	writeTok(logosGccIDCacheDir)
 	writeTok(memKey)
 	writeTok(prog)
 	writeTok(statString(st))
@@ -112,14 +238,14 @@ func logosGccIDDiskPath(b *Builder, memKey string, compiler []string, language s
 		writeTok(envKey + "=" + os.Getenv(envKey))
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	return filepath.Join(cacheRoot, logosGccIDCacheDir, sum+".json")
+	return filepath.Join(cacheRoot, logosGccIDCacheDir, sum+".json"), prog
 }
 
 func logosLoadGccToolIDDisk(b *Builder, memKey string, compiler []string, language string) (id, exe string, ok bool) {
 	if memKey == "" || logosCallerIsGccCompilerID() {
 		return "", "", false
 	}
-	p := logosGccIDDiskPath(b, memKey, compiler, language)
+	p, _ := logosGccIDDiskPath(b, memKey, compiler, language)
 	if p == "" {
 		return "", "", false
 	}
@@ -128,7 +254,11 @@ func logosLoadGccToolIDDisk(b *Builder, memKey string, compiler []string, langua
 		return "", "", false
 	}
 	var entry logosGccIDDiskEntry
-	if err := json.Unmarshal(raw, &entry); err != nil || entry.ID == "" {
+	if err := json.Unmarshal(raw, &entry); err != nil || entry.ID == "" || entry.BackendExe == "" || entry.BackendStat == "" {
+		return "", "", false
+	}
+	bst, err := os.Stat(entry.BackendExe)
+	if err != nil || !bst.Mode().IsRegular() || statString(bst) != entry.BackendStat {
 		return "", "", false
 	}
 	if entry.Exe != "" {
@@ -140,15 +270,24 @@ func logosLoadGccToolIDDisk(b *Builder, memKey string, compiler []string, langua
 	return entry.ID, entry.Exe, true
 }
 
-func logosStoreGccToolIDDisk(b *Builder, memKey string, compiler []string, language, id, exe string) {
-	if memKey == "" || id == "" {
+func logosStoreGccToolIDDisk(b *Builder, memKey string, compiler []string, language, id, exe string, dashHashOut []byte) {
+	if memKey == "" || id == "" || len(compiler) == 0 {
 		return
 	}
-	p := logosGccIDDiskPath(b, memKey, compiler, language)
-	if p == "" {
+	p, resolvedDriver := logosGccIDDiskPath(b, memKey, compiler, language)
+	if p == "" || resolvedDriver == "" {
 		return
 	}
-	entry := logosGccIDDiskEntry{ID: id, Exe: exe}
+	backendReal, backendStat, ok := logosVerifyDirectCompilerBackend(compiler[0], resolvedDriver, dashHashOut)
+	if !ok {
+		return
+	}
+	entry := logosGccIDDiskEntry{
+		ID:          id,
+		Exe:         exe,
+		BackendExe:  backendReal,
+		BackendStat: backendStat,
+	}
 	if exe != "" {
 		st, err := os.Stat(exe)
 		if err != nil || !st.Mode().IsRegular() {

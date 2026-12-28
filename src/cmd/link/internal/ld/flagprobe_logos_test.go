@@ -34,28 +34,37 @@ func TestLogosLinkerFlagSupportedPersistentCache(t *testing.T) {
 	createTrivialCOnce = sync.Once{}
 	logosDriverProgMemo = sync.Map{}
 
-	fakeLD := filepath.Join(tmp, "fake-ld.bfd")
+	fakeBFD := filepath.Join(tmp, "fake-ld.bfd")
+	fakeGold := filepath.Join(tmp, "fake-ld.gold")
 	fakeLLD := filepath.Join(tmp, "fake-ld.lld")
-	for _, bin := range []string{fakeLD, fakeLLD} {
+	for _, bin := range []string{fakeBFD, fakeGold, fakeLLD} {
 		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ldLink := filepath.Join(tmp, "ld")
-	if err := os.Symlink(fakeLD, ldLink); err != nil {
+	// Simulate a Clang driver configured to default to ld.gold even though --print-prog-name=ld returns BFD ld.
+	ldLink := filepath.Join(tmp, "ld.selected")
+	if err := os.Symlink(fakeGold, ldLink); err != nil {
 		t.Fatal(err)
 	}
 
 	hitsFile := filepath.Join(tmp, "probe_hits")
 	fakeCC := filepath.Join(tmp, "fake-ld-cc")
 	script := `#!/bin/sh
+is_dry=0
+sel="` + ldLink + `"
 for arg in "$@"; do
   case "$arg" in
-    --print-prog-name=ld) echo "` + ldLink + `"; exit 0 ;;
-    --print-prog-name=ld.lld) echo "` + fakeLLD + `"; exit 0 ;;
-    --print-prog-name=*) echo ""; exit 0 ;;
+    --print-prog-name=ld) echo "` + fakeBFD + `"; exit 0 ;;
+    -fuse-ld=lld) sel="` + fakeLLD + `" ;;
+    '-###') is_dry=1 ;;
   esac
 done
+if [ "$is_dry" = "1" ]; then
+  echo ' "` + fakeCC + `" "-cc1" "-x" "c"' >&2
+  echo " \"$sel\" -m elf_x86_64" >&2
+  exit 0
+fi
 echo p >> ` + hitsFile + `
 for arg in "$@"; do
   case "$arg" in
@@ -123,23 +132,24 @@ exit 0
 		t.Fatalf("expected driver mtime change to trigger 1 new probe (16 bytes), got %d bytes", len(hits2))
 	}
 
-	// Updating the underlying default linker binary (without touching fakeCC!) must invalidate cached default-ld probes.
+	// Updating the driver's configured default linker fakeGold (even though --print-prog-name=ld points to fakeBFD!)
+	// must invalidate cached default probes without touching fakeCC or fakeBFD.
 	future2 := future.Add(2 * time.Second)
-	if err := os.Chtimes(fakeLD, future2, future2); err != nil {
+	if err := os.Chtimes(fakeGold, future2, future2); err != nil {
 		t.Fatal(err)
 	}
 	if !logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "", "-no-pie") {
-		t.Fatal("re-probed -no-pie after underlying ld update unexpectedly false")
+		t.Fatal("re-probed -no-pie after configured default ld.gold update unexpectedly false")
 	}
 	hits3, err := os.ReadFile(hitsFile)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(hits3) != 18 {
-		t.Fatalf("expected underlying ld mtime change to trigger 1 new probe (18 bytes), got %d bytes", len(hits3))
+		t.Fatalf("expected configured default ld.gold mtime change to trigger 1 new probe (18 bytes), got %d bytes", len(hits3))
 	}
 
-	// Updating the -fuse-ld=lld binary (without touching fakeCC or fakeLD!) must invalidate -fuse-ld=lld probes.
+	// Updating the -fuse-ld=lld binary (without touching fakeCC or fakeGold!) must invalidate -fuse-ld=lld probes.
 	future3 := future2.Add(2 * time.Second)
 	if err := os.Chtimes(fakeLLD, future3, future3); err != nil {
 		t.Fatal(err)
@@ -147,7 +157,6 @@ exit 0
 	if !logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "lld", "-Wl,--build-id=0x1234") {
 		t.Fatal("cold -fuse-ld=lld probe unexpectedly false")
 	}
-	// Warm hit before touching fakeLLD again must not spawn.
 	hitsBeforeWarm, _ := os.ReadFile(hitsFile)
 	if !logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "lld", "-Wl,--build-id=0x1234") {
 		t.Fatal("warm -fuse-ld=lld probe unexpectedly false")
@@ -168,13 +177,9 @@ exit 0
 		t.Fatalf("expected underlying lld mtime change to trigger 1 new probe, got %d -> %d", len(hitsAfterWarm), len(hitsAfterLLDTouch))
 	}
 
-	// Switching symlink target ld -> fake-ld.alt (e.g. update-alternatives) without touching fakeCC must invalidate.
-	fakeLDAlt := filepath.Join(tmp, "fake-ld.gold")
-	if err := os.WriteFile(fakeLDAlt, []byte("#!/bin/sh\n# alt linker\nexit 0\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	// Switching symlink target ld.selected -> fakeBFD without touching fakeCC must invalidate.
 	_ = os.Remove(ldLink)
-	if err := os.Symlink(fakeLDAlt, ldLink); err != nil {
+	if err := os.Symlink(fakeBFD, ldLink); err != nil {
 		t.Fatal(err)
 	}
 	if !logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "", "-no-pie") {
@@ -207,7 +212,7 @@ func TestLogosLinkerFlagSupportedTransientFailuresNotCached(t *testing.T) {
 	createTrivialCOnce = sync.Once{}
 	logosDriverProgMemo = sync.Map{}
 
-	fakeLD := filepath.Join(tmp, "fake-ld")
+	fakeLD := filepath.Join(tmp, "fake-ld.bfd")
 	if err := os.WriteFile(fakeLD, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +221,10 @@ func TestLogosLinkerFlagSupportedTransientFailuresNotCached(t *testing.T) {
 	script := `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
-    --print-prog-name=ld) echo "` + fakeLD + `"; exit 0 ;;
+    '-###')
+      echo " \"` + fakeLD + `\" -m elf_x86_64" >&2
+      exit 0
+      ;;
   esac
 done
 mode=""
@@ -252,27 +260,24 @@ exit 0
 		if logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "", "-no-pie") {
 			t.Fatalf("expected failure during transient mode %q", mode)
 		}
-		// Repair transient condition without modifying fakeCC or fakeLD mtimes:
-		// -no-pie must immediately succeed because transient/unrelated failures were not cached.
 		if err := os.Remove(failModeFile); err != nil {
 			t.Fatal(err)
 		}
 		if !logosLinkerFlagSupported(sys.ArchAMD64, fakeCC, "", "-no-pie") {
 			t.Fatalf("transient mode %q poisoned persistent negative cache for -no-pie", mode)
 		}
-		// Clear cache dir before testing next transient failure mode.
 		if err := os.RemoveAll(filepath.Join(tmp, "gocache")); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// Verify bypass when underlying linker identity cannot be established.
+	// Verify bypass when underlying linker identity cannot be established from driver link command.
 	opaqueHits := filepath.Join(tmp, "opaque_hits")
 	opaqueCC := filepath.Join(tmp, "opaque-cc")
 	opaqueScript := `#!/bin/sh
 for arg in "$@"; do
   case "$arg" in
-    --print-prog-name=*) exit 1 ;;
+    '-###') exit 1 ;;
   esac
 done
 echo x >> "` + opaqueHits + `"

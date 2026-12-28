@@ -350,7 +350,7 @@ func (b *Builder) gccToolIDArgs(compiler []string, language string) (id, exe str
 		b.gccToolIDCache[key+".exe"] = exe
 		b.id.Unlock()
 	}
-	logosStoreGccToolIDDisk(b, key, compiler, language, id, exe)
+	logosStoreGccToolIDDisk(b, key, compiler, language, id, exe, out)
 
 	return id, exe, nil
 }
