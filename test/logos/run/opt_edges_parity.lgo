@@ -73,6 +73,12 @@ func chainedDemandedMask(x uint64) (uint64, uint64, uint64) {
 	return lsh, rsh, orMask
 }
 
+//go:noinline
+func demandedOrFillChain(x uint64) uint64 {
+	var zero [2]uint64
+	return (((x | 0xff00) >> 8) | 0x00ff) + (zero[0] & 0xffff)
+}
+
 func main() {
 	buf := []byte{0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01}
 	if got := decodeAdd64(buf); got != 0x0123456789abcdef {
@@ -91,6 +97,12 @@ func main() {
 	if lsh, rsh, orMask := chainedDemandedMask(0x1f6); lsh != 0xf600 || rsh != 0x0f || orMask != 0xf7 {
 		panic("chainedDemandedMask(0x1f6) mismatch")
 	}
+	if got := demandedOrFillChain(256); got != 0x00ff {
+		panic("demandedOrFillChain(256) mismatch")
+	}
+	if got := demandedOrFillChain(0x123456); got != 0x12ff {
+		panic("demandedOrFillChain(0x123456) mismatch")
+	}
 	sideEffects = 0
 	for i := uint64(0); i < 256; i++ {
 		p1, p2, p3 := mulFacts(i*17, i*31, uint8(i), uint8(255-i))
@@ -106,6 +118,9 @@ func main() {
 		lsh, rsh, orMask := chainedDemandedMask(v)
 		if lsh != ((v&255)<<8) || rsh != ((v>>4)&15) || orMask != ((v&255)|1) {
 			panic("chainedDemandedMask loop mismatch")
+		}
+		if gotOr := demandedOrFillChain(v); gotOr != ((v >> 8) | 0x00ff) {
+			panic("demandedOrFillChain loop mismatch")
 		}
 	}
 	if sideEffects != 256 {

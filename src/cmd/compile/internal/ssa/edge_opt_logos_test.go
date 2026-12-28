@@ -550,13 +550,16 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 			u64 := c.config.Types.UInt64
 			p64 := u64.PtrTo()
 
-			// 1. ((x & 255) << 8) & 65535 and ((x & 255) >> 4) & 15:
+			// 1. ((x & 255) << 8) & 65535 and ((y & 255) >> 4) & 15:
 			// simplifyDemandedBitsLogos removes the inner & 255, so
 			// rewriteLogosMaskProjection must recompute known bits and preserve
 			// the outer & 65535 and & 15 masks.
-			// 2. OpZero -> OpLoad allocates a fresh Const64(0) past initial
-			// f.NumValues(); postKB must resize without panicking and fold
-			// OpOr64(x, zeroLoad) -> OpCopy(x).
+			// 2. ((z | 0xff00) >> 8) | 0x00ff:
+			// dual OpOr64 chain where inner (| 0xff00) is stripped because outer
+			// (| 0x00ff) covers bits 0..7; outer (| 0x00ff) must remain OpOr64.
+			// 3. OpZero -> OpLoad allocates a fresh Const64(0) past initial
+			// f.NumValues(); postKB must resize without panicking and fold both
+			// OpOr64(x, zeroLoad) -> OpCopy(x) and OpAnd64(zeroLoad, 0xffff) -> OpCopy.
 			fun := c.Fun("entry",
 				Bloc("entry",
 					Valu("mem0", OpInitMem, types.TypeMem, 0, nil),
@@ -564,7 +567,9 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 					Valu("out", OpArg, p64, 0, c.Temp(p64)),
 					Valu("x", OpArg, u64, 0, c.Temp(u64)),
 					Valu("y", OpArg, u64, 0, c.Temp(u64)),
+					Valu("z", OpArg, u64, 0, c.Temp(u64)),
 					Valu("m255", OpConst64, u64, 0xff, nil),
+					Valu("mff00", OpConst64, u64, 0xff00, nil),
 					Valu("m65535", OpConst64, u64, 0xffff, nil),
 					Valu("m15", OpConst64, u64, 0x0f, nil),
 					Valu("c8", OpConst64, u64, 8, nil),
@@ -575,12 +580,18 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 					Valu("inRsh", OpAnd64, u64, 0, nil, "y", "m255"),
 					Valu("rsh", OpRsh64Ux64, u64, 0, nil, "inRsh", "c4"),
 					Valu("outRsh", OpAnd64, u64, 0, nil, "rsh", "m15"),
+					Valu("inOr", OpOr64, u64, 0, nil, "z", "mff00"),
+					Valu("shOr", OpRsh64Ux64, u64, 0, nil, "inOr", "c8"),
+					Valu("outOr", OpOr64, u64, 0, nil, "shOr", "m255"),
 					Valu("mem1", OpZero, types.TypeMem, 8, u64, "base", "mem0"),
 					Valu("zld", OpLoad, u64, 0, nil, "base", "mem1"),
 					Valu("orZero", OpOr64, u64, 0, nil, "x", "zld"),
+					Valu("zmask", OpAnd64, u64, 0, nil, "zld", "m65535"),
 					Valu("sum1", OpAdd64, u64, 0, nil, "outLsh", "outRsh"),
-					Valu("sum2", OpAdd64, u64, 0, nil, "sum1", "orZero"),
-					Valu("st", OpStore, types.TypeMem, 0, u64, "out", "sum2", "mem1"),
+					Valu("sum2", OpAdd64, u64, 0, nil, "sum1", "outOr"),
+					Valu("sum3", OpAdd64, u64, 0, nil, "sum2", "orZero"),
+					Valu("sum4", OpAdd64, u64, 0, nil, "sum3", "zmask"),
+					Valu("st", OpStore, types.TypeMem, 0, u64, "out", "sum4", "mem1"),
 					Exit("st"),
 				),
 			)
@@ -600,8 +611,17 @@ func TestLogosKnownBitsDemandedThenMaskProjection(t *testing.T) {
 			if v := fun.values["outRsh"]; v.Op != OpAnd64 {
 				t.Fatalf("outRsh = %s, want OpAnd64 preserved after inner mask removal", v.LongString())
 			}
+			if v := fun.values["inOr"]; v.Op != OpCopy || v.Args[0] != fun.values["z"] {
+				t.Fatalf("inOr = %s, want copy of z", v.LongString())
+			}
+			if v := fun.values["outOr"]; v.Op != OpOr64 {
+				t.Fatalf("outOr = %s, want OpOr64 preserved after inner fill removal", v.LongString())
+			}
 			if v := fun.values["orZero"]; v.Op != OpCopy || v.Args[0] != fun.values["x"] {
 				t.Fatalf("orZero = %s, want copy of x from zero-forwarded load", v.LongString())
+			}
+			if v := fun.values["zmask"]; v.Op != OpCopy {
+				t.Fatalf("zmask = %s, want redundant mask on zero-forwarded load folded to copy", v.LongString())
 			}
 		})
 	}
