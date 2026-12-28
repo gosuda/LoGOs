@@ -2158,7 +2158,7 @@ func (c *runCache) saveOutput(ctx context.Context, a *work.Action) {
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "testcache: %s: reading testlog: %v\n", a.Package.ImportPath, err)
 			} else {
-				fmt.Fprintf(os.Stderr, "testcache: %s: reading testlog: malformed\n", a.Package.ImportPath, err)
+				fmt.Fprintf(os.Stderr, "testcache: %s: reading testlog: malformed\n", a.Package.ImportPath)
 			}
 		}
 		return
