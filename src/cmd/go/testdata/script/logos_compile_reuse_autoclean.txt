@@ -1,0 +1,107 @@
+[short] skip 'compiles packages and verifies GOCACHE reuse and junk cleanup'
+
+env GOCACHE=$WORK/gocache
+
+# 1. Warm std/user package cache via plain logos build, then verify
+# --json-diagnostics reuses GOROOT/std archives without recompiling std.
+logos build -o $WORK/app$GOEXE ./cmd/app
+logos build --json-diagnostics -x -o $WORK/app2$GOEXE ./cmd/app
+! stderr 'compile.* -p fmt '
+
+# 2. First logos lint compiles with -logos.lintonly; second logos lint hits
+# GOCACHE without invoking cmd/compile; editing source invalidates the lint cache.
+logos lint -x ./pkg/clean
+stderr 'compile.*-logos\.lintonly'
+logos lint -x ./pkg/clean
+! stderr 'compile.*-logos\.lintonly'
+
+cp pkg/clean/clean_v2.lgo.txt pkg/clean/clean.lgo
+logos lint -x ./pkg/clean
+stderr 'compile.*-logos\.lintonly'
+
+# 3. Cache-bypassing logos eject must not write single-use entries into a fresh GOCACHE.
+env GOCACHE=$WORK/ejectcache
+logos eject -o $WORK/ejected ./pkg/clean
+go run ./checkcache.go $WORK/ejectcache 0
+
+-- go.mod --
+module example.com/demo
+
+go 1.27
+
+-- logos.toml --
+[package]
+edition = "2026"
+
+-- cmd/app/main.lgo --
+package main
+
+import (
+	"fmt"
+	"example.com/demo/pkg/clean"
+)
+
+func main() {
+	fmt.Println(clean.Value())
+}
+
+-- pkg/clean/clean.lgo --
+package clean
+
+func Value() int {
+	return 42
+}
+
+-- pkg/clean/clean_v2.lgo.txt --
+package clean
+
+func Value() int {
+	return 99
+}
+
+-- checkcache.go --
+//go:build ignore
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+)
+
+func main() {
+	dir := os.Args[1]
+	want, err := strconv.Atoi(os.Args[2])
+	if err != nil {
+		panic(err)
+	}
+	count := 0
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			base := filepath.Base(path)
+			if base == "logos-active" || base == "optional-pending" || base == "optional-history" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		name := d.Name()
+		if len(name) == 66 && (name[64:] == "-a" || name[64:] == "-d") {
+			count++
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		panic(err)
+	}
+	if count != want {
+		fmt.Fprintf(os.Stderr, "cache entry files in %s = %d, want %d\n", dir, count, want)
+		os.Exit(1)
+	}
+}
