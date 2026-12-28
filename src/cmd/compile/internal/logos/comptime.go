@@ -1107,17 +1107,8 @@ func (f *ctFrame) caseType(c *syntax.ConstSwitchCase, elem int) types2.Type {
 	return nil
 }
 func (r *ctReducer) constant(pos syntax.Pos, v constant.Value) syntax.Expr {
-	switch v.Kind() {
-	case constant.Int:
-		return litOf(pos, v.ExactString(), syntax.IntLit)
-	case constant.String:
-		return litOf(pos, strconv.Quote(constant.StringVal(v)), syntax.StringLit)
-	case constant.Bool:
-		return r.fl.ctBuiltin(pos, strconv.FormatBool(constant.BoolVal(v)))
-	default:
-		base.Fatalf("logos: unexpected comptime constant %v at %s", v, pos)
-		return nil
-	}
+	out, _ := r.fl.cfConstExprAndSpelling(pos, v)
+	return out
 }
 
 type ctPreparedUnit struct {
