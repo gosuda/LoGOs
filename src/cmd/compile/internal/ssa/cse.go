@@ -52,6 +52,12 @@ func cse(f *Func) {
 		}
 	}
 	partition := partitionValues(a, f.auxmap)
+	if len(partition) == 0 {
+		if f.pass.stats > 0 {
+			f.LogStat("CSE REWRITES", int64(0))
+		}
+		return
+	}
 
 	// map from value id back to eqclass id
 	valueEqClass := f.Cache.allocIDSlice(f.NumValues())
@@ -63,7 +69,13 @@ func cse(f *Func) {
 		}
 	}
 	var pNum ID = 1
+	partVals := 0
+	maxClass := 0
 	for _, e := range partition {
+		partVals += len(e)
+		if len(e) > maxClass {
+			maxClass = len(e)
+		}
 		if f.pass.debug > 1 && len(e) > 500 {
 			fmt.Printf("CSE.large partition (%d): ", len(e))
 			for j := 0; j < 3; j++ {
@@ -106,29 +118,6 @@ func cse(f *Func) {
 	// partition above and keep their unique negative class for the whole pass,
 	// so a memory argument is never the argument that moved.
 
-	// users gives, for each value, the values that take it as an argument.
-	// Nothing below changes which values a value reads, so it stays valid
-	// until the substitutions are applied.
-	users := uses(f)
-	defer users.free(f)
-
-	// classIdx is the partition slot holding a value's class, or -1 once the
-	// value stands alone. posInClass is its index inside that slot, which is
-	// what lets a value be pulled out of its class without walking it.
-	classIdx := f.Cache.allocInt32Slice(f.NumValues())
-	defer f.Cache.freeInt32Slice(classIdx)
-	posInClass := f.Cache.allocInt32Slice(f.NumValues())
-	defer f.Cache.freeInt32Slice(posInClass)
-	for i := range classIdx {
-		classIdx[i] = -1
-	}
-	for i, e := range partition {
-		for j, v := range e {
-			classIdx[v.ID] = int32(i)
-			posInClass[v.ID] = int32(j)
-		}
-	}
-
 	// keyOf writes v's argument classes into buf. Commutative operands are put
 	// in class order first so that the two orders produce one key. The second
 	// argument of OpLocalAddr is left out, matching the equivalence the split
@@ -166,141 +155,41 @@ func cse(f *Func) {
 		return 0
 	}
 
-	// pending holds the values to look at in the next round, and queued marks
-	// the ones already on it. Every value starts there.
-	queued := f.Cache.allocBoolSlice(f.NumValues())
-	defer f.Cache.freeBoolSlice(queued)
-	// Each list contains at most one entry per non-memory value. Capture
-	// both full slices before the lists swap roles, so free clears all slots.
-	pending := f.Cache.allocValueSlice(len(a))
-	defer f.Cache.freeValueSlice(pending)
-	dirty := f.Cache.allocValueSlice(len(a))
-	defer f.Cache.freeValueSlice(dirty)
-	pending = pending[:0]
-	for _, e := range partition {
-		for _, v := range e {
-			pending = append(pending, v)
-			queued[v.ID] = true
-		}
-	}
+	var keyABuf, keyBBuf [8]ID
+	var runsBuf [32]int
+	keyA, keyB := keyABuf[:0], keyBBuf[:0]
+	runs := runsBuf[:0]
 
-	// markMoved records that v left its class, so everything reading v has to
-	// be looked at again.
-	markMoved := func(v *Value) {
-		for _, u := range users.get(v) {
-			if queued[u.ID] || classIdx[u.ID] < 0 {
-				continue
-			}
-			queued[u.ID] = true
-			pending = append(pending, u)
-		}
-	}
-
-	// install turns g into a class of its own, or into a standalone value.
-	install := func(g eqclass) {
-		if len(g) == 1 {
-			valueEqClass[g[0].ID] = -g[0].ID
-			classIdx[g[0].ID] = -1
-			return
-		}
-		ni := int32(len(partition))
-		for j, v := range g {
-			valueEqClass[v.ID] = pNum
-			classIdx[v.ID] = ni
-			posInClass[v.ID] = int32(j)
-		}
-		pNum++
-		partition = append(partition, g)
-	}
-
-	var keyA, keyB []ID
-	var runs []int
-	for len(pending) > 0 {
-		dirty, pending = pending, dirty[:0]
-		// Group this round's changed values by the class they sit in, so each
-		// class is handled once.
-		slices.SortFunc(dirty, func(v, w *Value) int {
-			return cmp.Compare(classIdx[v.ID], classIdx[w.ID])
-		})
-		for _, v := range dirty {
-			queued[v.ID] = false
-		}
-		for s := 0; s < len(dirty); {
-			ci := classIdx[dirty[s].ID]
-			t := s
-			for t < len(dirty) && classIdx[dirty[t].ID] == ci {
-				t++
-			}
-			ds := dirty[s:t]
-			s = t
-			if ci < 0 {
-				continue
-			}
-			e := partition[ci]
-			if len(e) < 2 {
-				continue
-			}
-
-			// Every member of ds leaves. In the first round ds is the whole
-			// class. After that a value is queued only because one of its
-			// arguments moved, and a move gives the argument a class number no
-			// key has held before. A key can only pick that number up by reading
-			// a value that moved with it, and every such reader was queued too,
-			// so no member outside ds can match a member inside it.
-			//
-			// Push them to the tail of the class in place, so the class that
-			// stays and the group that leaves are both contiguous and no new
-			// backing array is needed.
-			last := len(e)
-			for _, v := range ds {
-				p := posInClass[v.ID]
-				last--
-				if int(p) != last {
-					e[p], e[last] = e[last], e[p]
-					posInClass[e[p].ID] = p
-					posInClass[e[last].ID] = int32(last)
+	// For small candidate sets, refine classes directly in place without
+	// building the reverse use graph or per-round worklist book-keeping.
+	if maxClass <= 32 && partVals <= 64 {
+		for {
+			changed := false
+			for i := 0; i < len(partition); i++ {
+				e := partition[i]
+				if len(e) < 2 {
+					continue
 				}
-			}
-			leaving := e[last:]
-			staying := e[:last]
-
-			// Cut the movers into runs of equal key.
-			slices.SortFunc(leaving, func(v, w *Value) int {
-				// Retain scratch space even when this is the first class.
-				keyA = keyOf(keyA, v)
-				keyB = keyOf(keyB, w)
-				return cmpKeys(keyA, keyB)
-			})
-			runs = runs[:0]
-			runs = append(runs, 0)
-			keyA = keyOf(keyA, leaving[0])
-			for j := 1; j < len(leaving); j++ {
-				keyB = keyOf(keyB, leaving[j])
-				if cmpKeys(keyA, keyB) != 0 {
-					runs = append(runs, j)
-					keyA = append(keyA[:0], keyB...)
+				slices.SortFunc(e, func(v, w *Value) int {
+					keyA = keyOf(keyA, v)
+					keyB = keyOf(keyB, w)
+					return cmpKeys(keyA, keyB)
+				})
+				runs = runs[:0]
+				runs = append(runs, 0)
+				keyA = keyOf(keyA, e[0])
+				for j := 1; j < len(e); j++ {
+					keyB = keyOf(keyB, e[j])
+					if cmpKeys(keyA, keyB) != 0 {
+						runs = append(runs, j)
+						keyA = append(keyA[:0], keyB...)
+					}
 				}
-			}
-			runs = append(runs, len(leaving))
-
-			// One group has to inherit the class number, otherwise every member
-			// counts as moved and everything reading them is queued again,
-			// which is the rescan this pass is trying to avoid. The members
-			// that stayed inherit it when there are any; otherwise the largest
-			// group of movers does. That is the smaller-half rule.
-			keep := -1
-			if len(staying) >= 2 {
-				partition[ci] = staying
-			} else {
-				if len(staying) == 1 {
-					// Nothing keys a standalone value again, so put its commutative
-					// operands in class order now, as every other value's are.
-					keyA = keyOf(keyA, staying[0])
-					valueEqClass[staying[0].ID] = -staying[0].ID
-					classIdx[staying[0].ID] = -1
-					markMoved(staying[0])
+				if len(runs) == 1 {
+					continue
 				}
-				partition[ci] = nil
+				changed = true
+				runs = append(runs, len(e))
 				best := 0
 				for r := 1; r < len(runs)-1; r++ {
 					if runs[r+1]-runs[r] > runs[best+1]-runs[best] {
@@ -308,24 +197,214 @@ func cse(f *Func) {
 					}
 				}
 				if runs[best+1]-runs[best] >= 2 {
-					keep = best
-					g := leaving[runs[best]:runs[best+1]]
-					partition[ci] = g
-					for j, v := range g {
-						classIdx[v.ID] = ci
-						posInClass[v.ID] = int32(j)
+					partition[i] = e[runs[best]:runs[best+1]]
+				} else {
+					valueEqClass[e[runs[best]].ID] = -e[runs[best]].ID
+					partition[i] = nil
+				}
+				for r := 0; r < len(runs)-1; r++ {
+					if r == best {
+						continue
 					}
+					g := e[runs[r]:runs[r+1]]
+					if len(g) == 1 {
+						valueEqClass[g[0].ID] = -g[0].ID
+						continue
+					}
+					for _, v := range g {
+						valueEqClass[v.ID] = pNum
+					}
+					pNum++
+					partition = append(partition, g)
 				}
 			}
-			for r := 0; r < len(runs)-1; r++ {
-				if r == keep {
+			if !changed {
+				break
+			}
+		}
+	} else {
+		// users gives, for each value, the values that take it as an argument.
+		// Nothing below changes which values a value reads, so it stays valid
+		// until the substitutions are applied.
+		users := uses(f)
+		defer users.free(f)
+
+		// classIdx is the partition slot holding a value's class, or -1 once the
+		// value stands alone. posInClass is its index inside that slot, which is
+		// what lets a value be pulled out of its class without walking it.
+		classIdx := f.Cache.allocInt32Slice(f.NumValues())
+		defer f.Cache.freeInt32Slice(classIdx)
+		posInClass := f.Cache.allocInt32Slice(f.NumValues())
+		defer f.Cache.freeInt32Slice(posInClass)
+		for i := range classIdx {
+			classIdx[i] = -1
+		}
+		for i, e := range partition {
+			for j, v := range e {
+				classIdx[v.ID] = int32(i)
+				posInClass[v.ID] = int32(j)
+			}
+		}
+
+		// pending holds the values to look at in the next round, and queued marks
+		// the ones already on it. Every value starts there.
+		queued := f.Cache.allocBoolSlice(f.NumValues())
+		defer f.Cache.freeBoolSlice(queued)
+		// Each list contains at most one entry per non-memory value. Capture
+		// both full slices before the lists swap roles, so free clears all slots.
+		pending := f.Cache.allocValueSlice(len(a))
+		defer f.Cache.freeValueSlice(pending)
+		dirty := f.Cache.allocValueSlice(len(a))
+		defer f.Cache.freeValueSlice(dirty)
+		pending = pending[:0]
+		for _, e := range partition {
+			for _, v := range e {
+				pending = append(pending, v)
+				queued[v.ID] = true
+			}
+		}
+
+		// markMoved records that v left its class, so everything reading v has to
+		// be looked at again.
+		markMoved := func(v *Value) {
+			for _, u := range users.get(v) {
+				if queued[u.ID] || classIdx[u.ID] < 0 {
 					continue
 				}
-				g := leaving[runs[r]:runs[r+1]]
-				for _, v := range g {
-					markMoved(v)
+				queued[u.ID] = true
+				pending = append(pending, u)
+			}
+		}
+
+		// install turns g into a class of its own, or into a standalone value.
+		install := func(g eqclass) {
+			if len(g) == 1 {
+				valueEqClass[g[0].ID] = -g[0].ID
+				classIdx[g[0].ID] = -1
+				return
+			}
+			ni := int32(len(partition))
+			for j, v := range g {
+				valueEqClass[v.ID] = pNum
+				classIdx[v.ID] = ni
+				posInClass[v.ID] = int32(j)
+			}
+			pNum++
+			partition = append(partition, g)
+		}
+
+		for len(pending) > 0 {
+			dirty, pending = pending, dirty[:0]
+			// Group this round's changed values by the class they sit in, so each
+			// class is handled once.
+			slices.SortFunc(dirty, func(v, w *Value) int {
+				return cmp.Compare(classIdx[v.ID], classIdx[w.ID])
+			})
+			for _, v := range dirty {
+				queued[v.ID] = false
+			}
+			for s := 0; s < len(dirty); {
+				ci := classIdx[dirty[s].ID]
+				t := s
+				for t < len(dirty) && classIdx[dirty[t].ID] == ci {
+					t++
 				}
-				install(g)
+				ds := dirty[s:t]
+				s = t
+				if ci < 0 {
+					continue
+				}
+				e := partition[ci]
+				if len(e) < 2 {
+					continue
+				}
+
+				// Every member of ds leaves. In the first round ds is the whole
+				// class. After that a value is queued only because one of its
+				// arguments moved, and a move gives the argument a class number no
+				// key has held before. A key can only pick that number up by reading
+				// a value that moved with it, and every such reader was queued too,
+				// so no member outside ds can match a member inside it.
+				//
+				// Push them to the tail of the class in place, so the class that
+				// stays and the group that leaves are both contiguous and no new
+				// backing array is needed.
+				last := len(e)
+				for _, v := range ds {
+					p := posInClass[v.ID]
+					last--
+					if int(p) != last {
+						e[p], e[last] = e[last], e[p]
+						posInClass[e[p].ID] = p
+						posInClass[e[last].ID] = int32(last)
+					}
+				}
+				leaving := e[last:]
+				staying := e[:last]
+
+				// Cut the movers into runs of equal key.
+				slices.SortFunc(leaving, func(v, w *Value) int {
+					// Retain scratch space even when this is the first class.
+					keyA = keyOf(keyA, v)
+					keyB = keyOf(keyB, w)
+					return cmpKeys(keyA, keyB)
+				})
+				runs = runs[:0]
+				runs = append(runs, 0)
+				keyA = keyOf(keyA, leaving[0])
+				for j := 1; j < len(leaving); j++ {
+					keyB = keyOf(keyB, leaving[j])
+					if cmpKeys(keyA, keyB) != 0 {
+						runs = append(runs, j)
+						keyA = append(keyA[:0], keyB...)
+					}
+				}
+				runs = append(runs, len(leaving))
+
+				// One group has to inherit the class number, otherwise every member
+				// counts as moved and everything reading them is queued again,
+				// which is the rescan this pass is trying to avoid. The members
+				// that stayed inherit it when there are any; otherwise the largest
+				// group of movers does. That is the smaller-half rule.
+				keep := -1
+				if len(staying) >= 2 {
+					partition[ci] = staying
+				} else {
+					if len(staying) == 1 {
+						// Nothing keys a standalone value again, so put its commutative
+						// operands in class order now, as every other value's are.
+						keyA = keyOf(keyA, staying[0])
+						valueEqClass[staying[0].ID] = -staying[0].ID
+						classIdx[staying[0].ID] = -1
+						markMoved(staying[0])
+					}
+					partition[ci] = nil
+					best := 0
+					for r := 1; r < len(runs)-1; r++ {
+						if runs[r+1]-runs[r] > runs[best+1]-runs[best] {
+							best = r
+						}
+					}
+					if runs[best+1]-runs[best] >= 2 {
+						keep = best
+						g := leaving[runs[best]:runs[best+1]]
+						partition[ci] = g
+						for j, v := range g {
+							classIdx[v.ID] = ci
+							posInClass[v.ID] = int32(j)
+						}
+					}
+				}
+				for r := 0; r < len(runs)-1; r++ {
+					if r == keep {
+						continue
+					}
+					g := leaving[runs[r]:runs[r+1]]
+					for _, v := range g {
+						markMoved(v)
+					}
+					install(g)
+				}
 			}
 		}
 	}
@@ -333,6 +412,12 @@ func cse(f *Func) {
 	// Drop the slots left behind by classes that dissolved, restoring the
 	// invariant that every class in partition holds two or more values.
 	partition = slices.DeleteFunc(partition, func(e eqclass) bool { return len(e) < 2 })
+	if len(partition) == 0 {
+		if f.pass.stats > 0 {
+			f.LogStat("CSE REWRITES", int64(0))
+		}
+		return
+	}
 
 	sdom := f.Sdom()
 
