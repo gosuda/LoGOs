@@ -621,6 +621,9 @@ func (check *Checker) builtin(x *operand, call *syntax.CallExpr, id builtinId) (
 				}
 
 				if x.mode() == constant_ && a.mode() == constant_ {
+					if check.logosMergeUnknownMinMax(x, a) {
+						continue
+					}
 					if constant.Compare(a.val, op, x.val) {
 						*x = *a
 					}

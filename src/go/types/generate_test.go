@@ -134,7 +134,7 @@ var filemap = map[string]action{
 		renameIdents(f, "syntax->ast")
 	},
 	"chan.go":         nil,
-	"const.go":        fixTokenPos,
+	"const.go":        func(f *ast.File) { stripLogosHooks(f); fixTokenPos(f) },
 	"context.go":      nil,
 	"context_test.go": nil,
 	"conversions.go":  stripLogosHooks,
