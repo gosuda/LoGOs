@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"cmd/go/internal/base"
@@ -24,7 +25,27 @@ const (
 	stalePayloadTempAge = 5 * time.Minute
 )
 
-var emptySHA256 = OutputID(sha256.Sum256(nil))
+var (
+	emptySHA256               = OutputID(sha256.Sum256(nil))
+	testCopyFileAfterOpenHook func(path string)
+)
+
+type payloadWriterSlot struct {
+	active    int
+	contended bool
+}
+
+type payloadWriterStripe struct {
+	mu    sync.Mutex
+	slots map[string]*payloadWriterSlot
+}
+
+func (s *payloadWriterStripe) releaseSlotLocked(name string, slot *payloadWriterSlot) {
+	slot.active--
+	if slot.active <= 0 {
+		delete(s.slots, name)
+	}
+}
 
 func isShardPayloadTempFile(name string) bool {
 	return strings.HasPrefix(name, payloadTempPrefix)
@@ -61,128 +82,234 @@ func isBrokenZeroBytePayload(name string, size int64) bool {
 	return out != emptySHA256
 }
 
+func (c *DiskCache) openPayloadTarget(stripe *payloadWriterStripe, entryPath, name, executableName string, size int64, perm os.FileMode) (*os.File, *payloadWriterSlot, error) {
+	for range 4 {
+		stripe.mu.Lock()
+		if executableName != "" {
+			info, err := os.Stat(entryPath)
+			if err != nil {
+				if !os.IsNotExist(err) {
+					stripe.mu.Unlock()
+					return nil, nil, err
+				}
+				if err := os.Mkdir(entryPath, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
+					stripe.mu.Unlock()
+					return nil, nil, err
+				}
+				if info, err = os.Stat(entryPath); err != nil {
+					stripe.mu.Unlock()
+					return nil, nil, err
+				}
+			}
+			if !info.IsDir() {
+				stripe.mu.Unlock()
+				return nil, nil, errors.New("internal error: invalid binary cache entry: not a directory")
+			}
+		}
+
+		info, statErr := os.Stat(name)
+		slot := stripe.slots[name]
+		mode := os.O_RDWR | os.O_CREATE
+		// Only truncate an oversized file when no in-process writer currently holds it open.
+		if statErr == nil && info.Size() > size && (slot == nil || slot.active == 0) {
+			mode |= os.O_TRUNC
+		}
+		f, err := os.OpenFile(name, mode, perm)
+		if err != nil {
+			stripe.mu.Unlock()
+			return nil, nil, err
+		}
+		if slot == nil {
+			if stripe.slots == nil {
+				stripe.slots = make(map[string]*payloadWriterSlot)
+			}
+			slot = &payloadWriterSlot{}
+			stripe.slots[name] = slot
+		}
+		slot.active++
+		if slot.active > 1 {
+			slot.contended = true
+		}
+		stripe.mu.Unlock()
+
+		// Coordinate across processes with a shared advisory lock, then confirm
+		// that name still resolves to f's inode (was not unlinked by a sole
+		// failing writer in another process before LOCK_SH was acquired).
+		lockPayloadShared(f)
+		fInfo, err1 := f.Stat()
+		curInfo, err2 := os.Lstat(name)
+		if err1 == nil && err2 == nil && curInfo.Mode().IsRegular() && os.SameFile(fInfo, curInfo) {
+			return f, slot, nil
+		}
+		_ = f.Close()
+		stripe.mu.Lock()
+		stripe.releaseSlotLocked(name, slot)
+		stripe.mu.Unlock()
+	}
+	return nil, nil, fmt.Errorf("cache payload %s repeatedly replaced during open", filepath.Base(name))
+}
+
 // logosCopyFile writes file into the cache at <OutputID>-d (or
 // <OutputID>-d/<executableName>), holding back the final byte until SHA-256
 // verification succeeds so partial in-progress copies remain observable to
 // optional-budget deduplication while unlinking failed or mismatched writes
-// immediately instead of leaving 0-byte orphan payloads or empty executable
-// subdirectories behind.
+// only when no concurrent writer still holds the destination inode open.
 func (c *DiskCache) logosCopyFile(file io.ReadSeeker, executableName string, out OutputID, size int64, perm os.FileMode) error {
 	if size < 0 {
 		return fmt.Errorf("invalid cache payload size %d", size)
 	}
 	entryPath := c.fileName(out, "d")
 	name := entryPath
-	info, err := os.Stat(name)
 	if executableName != "" {
-		if err != nil {
-			if !os.IsNotExist(err) {
-				return err
-			}
-			if err := os.Mkdir(entryPath, 0o777); err != nil && !errors.Is(err, fs.ErrExist) {
-				return err
-			}
-			if info, err = os.Stat(entryPath); err != nil {
-				return err
-			}
-		}
-		if !info.IsDir() {
+		info, err := os.Stat(entryPath)
+		if err == nil && !info.IsDir() {
 			return errors.New("internal error: invalid binary cache entry: not a directory")
 		}
 		name = filepath.Join(entryPath, executableName)
-		info, err = os.Stat(name)
 	}
-	if err == nil && info.Mode().IsRegular() && info.Size() == size {
+	if info, err := os.Stat(name); err == nil && info.Mode().IsRegular() && info.Size() == size {
 		if verifyExistingPayload(name, out, size) {
 			c.keepReused(out)
 			return nil
 		}
 	}
 
+	stripe := &c.payloadWriterStripes[out[0]&63]
 	c.touchedPayloadShards[out[0]].Store(true)
-	mode := os.O_RDWR | os.O_CREATE
-	if err == nil && info.Size() > size {
-		mode |= os.O_TRUNC
-	}
-	f, err := os.OpenFile(name, mode, perm)
-	if err != nil {
-		if base.IsETXTBSY(err) {
-			return nil
-		}
-		return err
-	}
 
-	cleanupFailed := func() {
-		_ = f.Truncate(0)
-		_ = f.Close()
-		if !verifyExistingPayload(name, out, size) {
-			_ = os.Remove(name)
-			if executableName != "" {
-				_ = os.Remove(entryPath)
+	for attempt := range 2 {
+		f, slot, err := c.openPayloadTarget(stripe, entryPath, name, executableName, size, perm)
+		if err != nil {
+			if base.IsETXTBSY(err) {
+				return nil
 			}
-		}
-		c.invalidateBudgetShard(out[0])
-	}
-
-	if size == 0 {
-		if out != emptySHA256 {
-			cleanupFailed()
-			return fmt.Errorf("file content changed underfoot")
-		}
-		if err := f.Close(); err != nil {
-			_ = os.Remove(name)
-			if executableName != "" {
-				_ = os.Remove(entryPath)
-			}
-			c.invalidateBudgetShard(out[0])
 			return err
 		}
-		now := c.now()
-		_ = os.Chtimes(name, now, now)
-		c.invalidateBudgetShard(out[0])
-		return nil
-	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		cleanupFailed()
-		return err
-	}
-	h := sha256.New()
-	w := io.MultiWriter(f, h)
-	if err := copyFilePrefix(w, file, size-1); err != nil {
-		cleanupFailed()
-		return err
-	}
-	var last [1]byte
-	if _, err := io.ReadFull(file, last[:]); err != nil {
-		cleanupFailed()
-		return err
-	}
-	h.Write(last[:])
-	var got OutputID
-	h.Sum(got[:0])
-	if got != out {
-		cleanupFailed()
-		return fmt.Errorf("file content changed underfoot")
-	}
-	if _, err := f.Write(last[:]); err != nil {
-		cleanupFailed()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		if !verifyExistingPayload(name, out, size) {
-			_ = os.Remove(name)
-			if executableName != "" {
-				_ = os.Remove(entryPath)
-			}
+		if hook := testCopyFileAfterOpenHook; hook != nil {
+			hook(name)
 		}
-		c.invalidateBudgetShard(out[0])
-		return err
+
+		abortWrite := func() {
+			stripe.mu.Lock()
+			slot.contended = true
+			// Unlink or truncate only when no other goroutine or process still has
+			// this payload inode open; otherwise leave the inode intact for the
+			// active writer to finish populating.
+			if slot.active == 1 && tryUpgradePayloadExclusive(f) {
+				fInfo, err1 := f.Stat()
+				curInfo, err2 := os.Lstat(name)
+				if err1 == nil && err2 == nil && curInfo.Mode().IsRegular() && os.SameFile(fInfo, curInfo) {
+					if !verifyExistingPayload(name, out, size) {
+						_ = f.Truncate(0)
+						_ = os.Remove(name)
+						if executableName != "" {
+							_ = os.Remove(entryPath)
+						}
+					}
+				}
+			}
+			_ = f.Close()
+			stripe.releaseSlotLocked(name, slot)
+			stripe.mu.Unlock()
+			c.invalidateBudgetShard(out[0])
+		}
+
+		commitWrite := func() (retry bool, commitErr error) {
+			stripe.mu.Lock()
+			wasContended := slot.contended || slot.active > 1
+			if !wasContended && !tryUpgradePayloadExclusive(f) {
+				wasContended = true
+			}
+			fInfo, err1 := f.Stat()
+			curInfo, err2 := os.Lstat(name)
+			linked := err1 == nil && err2 == nil && curInfo.Mode().IsRegular() && os.SameFile(fInfo, curInfo) && fInfo.Size() == size
+			closeErr := f.Close()
+			soleOnClose := slot.active == 1
+			stripe.releaseSlotLocked(name, slot)
+			stripe.mu.Unlock()
+
+			if closeErr != nil {
+				if soleOnClose {
+					stripe.mu.Lock()
+					if cur := stripe.slots[name]; cur == nil || cur.active == 0 {
+						if !verifyExistingPayload(name, out, size) {
+							_ = os.Remove(name)
+							if executableName != "" {
+								_ = os.Remove(entryPath)
+							}
+						}
+					}
+					stripe.mu.Unlock()
+				}
+				c.invalidateBudgetShard(out[0])
+				return false, closeErr
+			}
+			if !linked {
+				c.invalidateBudgetShard(out[0])
+				if attempt == 0 {
+					return true, nil
+				}
+				return false, fmt.Errorf("cache payload %x unlinked during write", out[:4])
+			}
+			if wasContended && size > 0 && !verifyExistingPayload(name, out, size) {
+				c.invalidateBudgetShard(out[0])
+				if attempt == 0 {
+					return true, nil
+				}
+				return false, fmt.Errorf("file content changed underfoot")
+			}
+			now := c.now()
+			_ = os.Chtimes(name, now, now)
+			c.invalidateBudgetShard(out[0])
+			return false, nil
+		}
+
+		if size == 0 {
+			if out != emptySHA256 {
+				abortWrite()
+				return fmt.Errorf("file content changed underfoot")
+			}
+			retry, commitErr := commitWrite()
+			if retry {
+				continue
+			}
+			return commitErr
+		}
+
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			abortWrite()
+			return err
+		}
+		h := sha256.New()
+		w := io.MultiWriter(f, h)
+		if err := copyFilePrefix(w, file, size-1); err != nil {
+			abortWrite()
+			return err
+		}
+		var last [1]byte
+		if _, err := io.ReadFull(file, last[:]); err != nil {
+			abortWrite()
+			return err
+		}
+		h.Write(last[:])
+		var got OutputID
+		h.Sum(got[:0])
+		if got != out {
+			abortWrite()
+			return fmt.Errorf("file content changed underfoot")
+		}
+		if _, err := f.Write(last[:]); err != nil {
+			abortWrite()
+			return err
+		}
+		retry, commitErr := commitWrite()
+		if retry {
+			continue
+		}
+		return commitErr
 	}
-	now := c.now()
-	_ = os.Chtimes(name, now, now)
-	c.invalidateBudgetShard(out[0])
-	return nil
+	return fmt.Errorf("cache payload %x failed concurrent commit", out[:4])
 }
 
 func (c *DiskCache) releaseAtExit() {
@@ -199,13 +326,6 @@ func (c *DiskCache) cleanPayloadStaging() {
 	if c == nil || c.dir == "" {
 		return
 	}
-	c.activeTempPayloads.Range(func(key, _ any) bool {
-		if path, ok := key.(string); ok && path != "" {
-			_ = os.Remove(path)
-		}
-		c.activeTempPayloads.Delete(key)
-		return true
-	})
 	now := c.now()
 	for i := range 256 {
 		if !c.touchedPayloadShards[i].Swap(false) {

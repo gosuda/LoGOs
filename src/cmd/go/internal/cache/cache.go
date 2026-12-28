@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -87,7 +86,7 @@ type DiskCache struct {
 	budget               atomic.Pointer[optionalBudget]
 	sweep                *reuseSweeper
 	sweepLease           string
-	activeTempPayloads   sync.Map
+	payloadWriterStripes [64]payloadWriterStripe
 	touchedPayloadShards [256]atomic.Bool
 	postCleanedOnExit    atomic.Bool
 }

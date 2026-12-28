@@ -12,14 +12,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
 
 type errAtOffsetReadSeeker struct {
-	data   []byte
-	pos    int64
-	failAt int64
+	data    []byte
+	pos     int64
+	failAt  int64
+	seekErr error
 }
 
 func (r *errAtOffsetReadSeeker) Read(p []byte) (int, error) {
@@ -39,6 +41,9 @@ func (r *errAtOffsetReadSeeker) Read(p []byte) (int, error) {
 }
 
 func (r *errAtOffsetReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	if r.seekErr != nil {
+		return 0, r.seekErr
+	}
 	var next int64
 	switch whence {
 	case io.SeekStart:
@@ -100,6 +105,110 @@ func TestCopyFileUnlinksFailedAndMismatchedPayloads(t *testing.T) {
 	got, err := os.ReadFile(target)
 	if err != nil || !bytes.Equal(got, payload) {
 		t.Fatalf("published payload mismatch: err=%v len=%d", err, len(got))
+	}
+}
+
+func TestCopyFileConcurrentFailureDoesNotUnlinkActiveWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		executableName string
+		failKind       string
+	}{
+		{name: "archive_seek_error", failKind: "seek"},
+		{name: "archive_read_error", failKind: "read"},
+		{name: "archive_corrupt_underfoot", failKind: "corrupt"},
+		{name: "executable_read_error", executableName: "app", failKind: "read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c, err := Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+
+			payload := bytes.Repeat([]byte("concurrent-shared-output-payload-"), 256)
+			out := OutputID(sha256.Sum256(payload))
+			targetPath := c.fileName(out, "d")
+			if tc.executableName != "" {
+				targetPath = filepath.Join(targetPath, tc.executableName)
+			}
+
+			openedFirst := make(chan struct{})
+			resumeFirst := make(chan struct{})
+			var hookCalls atomic.Int32
+			oldHook := testCopyFileAfterOpenHook
+			testCopyFileAfterOpenHook = func(path string) {
+				if path == targetPath && hookCalls.Add(1) == 1 {
+					close(openedFirst)
+					<-resumeFirst
+				}
+			}
+			defer func() { testCopyFileAfterOpenHook = oldHook }()
+
+			goodID := ActionID{0x41, 0x01}
+			goodDone := make(chan error, 1)
+			go func() {
+				var putErr error
+				if tc.executableName != "" {
+					_, _, putErr = c.PutExecutable(goodID, tc.executableName, bytes.NewReader(payload))
+				} else {
+					_, _, putErr = c.Put(goodID, bytes.NewReader(payload))
+				}
+				goodDone <- putErr
+			}()
+
+			// Wait until the good writer has opened the destination inode and paused.
+			<-openedFirst
+
+			// Run a second writer targeting the exact same OutputID that fails and runs cleanup.
+			var badReader io.ReadSeeker
+			switch tc.failKind {
+			case "seek":
+				badReader = &errAtOffsetReadSeeker{data: payload, seekErr: errors.New("injected seek failure")}
+			case "read":
+				badReader = &errAtOffsetReadSeeker{data: payload, failAt: int64(len(payload) / 3)}
+			case "corrupt":
+				corrupted := bytes.Clone(payload)
+				corrupted[0] ^= 0xff
+				corrupted[len(corrupted)/2] ^= 0xaa
+				badReader = bytes.NewReader(corrupted)
+			}
+			if err := c.copyFile(badReader, tc.executableName, out, int64(len(payload)), 0o666); err == nil {
+				close(resumeFirst)
+				t.Fatalf("expected failing concurrent copyFile(%s) to return error", tc.failKind)
+			}
+
+			// Resume the good writer; its destination must remain linked and intact on disk.
+			close(resumeFirst)
+			if err := <-goodDone; err != nil {
+				t.Fatalf("good concurrent writer failed: %v", err)
+			}
+
+			onDisk, err := os.ReadFile(targetPath)
+			if err != nil {
+				t.Fatalf("destination payload missing after concurrent failure cleanup: %v", err)
+			}
+			if !bytes.Equal(onDisk, payload) {
+				t.Fatalf("destination payload corrupted: got %d bytes", len(onDisk))
+			}
+
+			if tc.executableName != "" {
+				exePath, _, err := GetFile(c, goodID)
+				if err != nil {
+					t.Fatalf("GetFile after concurrent failure: %v", err)
+				}
+				gotExe, err := os.ReadFile(exePath)
+				if err != nil || !bytes.Equal(gotExe, payload) {
+					t.Fatalf("GetFile content mismatch: err=%v", err)
+				}
+			} else {
+				gotBytes, _, err := GetBytes(c, goodID)
+				if err != nil || !bytes.Equal(gotBytes, payload) {
+					t.Fatalf("GetBytes after concurrent failure: err=%v len=%d", err, len(gotBytes))
+				}
+			}
+		})
 	}
 }
 
