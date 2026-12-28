@@ -54,7 +54,7 @@ func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, 
 	if _, err := conf.Check("p", []*syntax.File{file}, info); err != nil {
 		t.Fatalf("typecheck %s failed: %v", filename, err)
 	}
-	reps := ScanNextReflect(info, []*syntax.File{file}, map[*syntax.File][]byte{file: []byte(src)}, map[*syntax.File]string{file: filename})
+	reps := ScanNext(info, []*syntax.File{file}, map[*syntax.File][]byte{file: []byte(src)}, map[*syntax.File]string{file: filename})
 	if len(reps) != 1 {
 		t.Fatalf("expected 1 file report, got %d", len(reps))
 	}
@@ -136,6 +136,55 @@ func describe[T any](h Header, arr [4]byte) (string, string, string, bool, int, 
 		_, _, tasks2 := runNextSingleFile(t, "header.lgo", rewritten)
 		if len(tasks2) != 0 {
 			t.Fatalf("unexpected tasks on second pass: %+v", tasks2)
+		}
+	})
+
+	t.Run("removes unused reflect import when comptime is already imported", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"comptime"
+	"reflect"
+)
+
+type Header struct{ X int }
+
+func info() (string, bool) {
+	p := false
+	const if comptime.IsPointer[*Header]() {
+		p = true
+	}
+	return reflect.TypeFor[Header]().Name(), p
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "already.lgo", src)
+		if len(tasks) != 0 || len(edits) != 2 {
+			t.Fatalf("expected 2 edits (rewrite + reflect import removal) and 0 tasks, got edits=%+v tasks=%+v", edits, tasks)
+		}
+		if strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("expected unused reflect import to be removed:\n%s", rewritten)
+		}
+		_, _, _ = runNextSingleFile(t, "already.lgo", rewritten)
+	})
+
+	t.Run("skips map literals with key side effects or interface keys", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+func nextKey() int { return 1 }
+
+func f(dyn any) (string, string) {
+	return reflect.TypeOf(map[int]int{nextKey(): 0}).String(),
+		reflect.TypeOf(map[any]int{dyn: 1}).String()
+}
+`
+		_, edits, tasks := runNextSingleFile(t, "mappure.lgo", src)
+		if len(edits) != 0 {
+			t.Fatalf("expected 0 automatic edits on side-effecting/panicking map literals, got %+v", edits)
+		}
+		if len(tasks) != 2 {
+			t.Fatalf("expected 2 ai-patch tasks for non-rewritable TypeOf calls, got %+v", tasks)
 		}
 	})
 

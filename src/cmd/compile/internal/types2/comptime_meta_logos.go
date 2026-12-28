@@ -86,8 +86,21 @@ func (check *Checker) logosMetaCall(x *operand, call *syntax.CallExpr, fname str
 		return true
 	}
 	if logosHasUnknownType(targ) {
-		check.errorf(targs[0], InvalidTypeArg, "[comptime::not_concrete] comptime.%s requires a concrete type argument, have %s", fname, targ)
-		x.invalidate()
+		if !check.logosComptimePosition() && !check.logosCtDeclCheck {
+			return false
+		}
+		if check.logosPred.depth > 0 {
+			if check.logosPred.calls == nil {
+				check.logosPred.calls = make(map[*syntax.CallExpr]bool)
+			}
+			check.logosPred.calls[call] = true
+			x.mode_ = value
+			x.typ_ = logosMetaDeclaredType(fname)
+			return true
+		}
+		x.mode_ = constant_
+		x.typ_ = logosMetaConstantType(fname)
+		x.val = logosMetaPlaceholder(fname)
 		return true
 	}
 	val, ok := check.logosMetaFolded(targs[0], targ, fname)
@@ -101,6 +114,17 @@ func (check *Checker) logosMetaCall(x *operand, call *syntax.CallExpr, fname str
 	return true
 }
 
+func logosMetaDeclaredType(fname string) Type {
+	switch fname {
+	case "Comparable":
+		return Typ[Bool]
+	case "NumField":
+		return Typ[Int]
+	default:
+		return Typ[String]
+	}
+}
+
 func logosMetaConstantType(fname string) Type {
 	switch fname {
 	case "Comparable":
@@ -109,6 +133,17 @@ func logosMetaConstantType(fname string) Type {
 		return Typ[UntypedInt]
 	default:
 		return Typ[UntypedString]
+	}
+}
+
+func logosMetaPlaceholder(fname string) constant.Value {
+	switch fname {
+	case "Comparable":
+		return constant.MakeBool(false)
+	case "NumField":
+		return constant.MakeInt64(0)
+	default:
+		return constant.MakeString("")
 	}
 }
 
@@ -146,6 +181,9 @@ func (check *Checker) logosMetaFolded(targExpr syntax.Expr, targ Type, fname str
 	return nil, false
 }
 
+// logosHasUnknownType reports whether t mentions any type parameter or
+// pending comptime type at any depth, including through instantiated named
+// types, pointers, slices, maps, functions, or struct/interface fields.
 func logosHasUnknownType(t Type) bool {
 	return logosWalkUnknown(t, nil)
 }
@@ -356,6 +394,9 @@ func logosStaticTypeName(t Type) (string, bool) {
 	}
 }
 
+// logosReflectNameFromString mirrors reflect.(*rtype).Name() on a named type's
+// runtime String() representation, trimming the leading package prefix outside
+// generic type-argument brackets.
 func logosReflectNameFromString(s string) string {
 	i := len(s) - 1
 	sqBrackets := 0

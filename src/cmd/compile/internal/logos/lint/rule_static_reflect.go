@@ -6,6 +6,7 @@ package lint
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"cmd/compile/internal/syntax"
@@ -113,6 +114,12 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 				} else {
 					fix = Fix{}
 				}
+			} else if totalPkgRefs[m.pkg] == 1 {
+				if edits, ok := staticReflectRemoveImportEdits(src, f.Pos().Base(), m.imp); ok {
+					fix = fix.WithEdits(edits)
+				} else {
+					fix = Fix{}
+				}
 			}
 		} else {
 			fix = Fix{}
@@ -166,40 +173,44 @@ func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax
 func lintInComptimeLayoutPos(f *syntax.File, target *syntax.CallExpr) bool {
 	inPos := false
 	for _, decl := range f.DeclList {
-		switch d := decl.(type) {
-		case *syntax.ConstDecl:
-			syntax.Inspect(d, func(n syntax.Node) bool {
+		fn, ok := decl.(*syntax.FuncDecl)
+		if !ok {
+			continue
+		}
+		if len(fn.TParamList) > 0 {
+			syntax.Inspect(fn, func(n syntax.Node) bool {
 				if n == target {
 					inPos = true
 					return false
 				}
 				return !inPos
 			})
-		case *syntax.FuncDecl:
-			if len(d.TParamList) > 0 {
-				syntax.Inspect(d, func(n syntax.Node) bool {
-					if n == target {
-						inPos = true
-						return false
-					}
-					return !inPos
-				})
-			} else if d.Body != nil {
-				syntax.Inspect(d.Body, func(n syntax.Node) bool {
-					switch n.(type) {
-					case *syntax.ConstIfStmt, *syntax.ConstForStmt, *syntax.ConstSwitchStmt:
-						syntax.Inspect(n, func(m syntax.Node) bool {
+		} else if fn.Body != nil {
+			syntax.Inspect(fn.Body, func(n syntax.Node) bool {
+				switch st := n.(type) {
+				case *syntax.ConstForStmt:
+					syntax.Inspect(st, func(m syntax.Node) bool {
+						if m == target {
+							inPos = true
+							return false
+						}
+						return !inPos
+					})
+					return false
+				case *syntax.ConstIfStmt:
+					if st.Cond != nil {
+						syntax.Inspect(st.Cond, func(m syntax.Node) bool {
 							if m == target {
 								inPos = true
 								return false
 							}
 							return !inPos
 						})
-						return false
 					}
 					return !inPos
-				})
-			}
+				}
+				return !inPos
+			})
 		}
 		if inPos {
 			return true
@@ -293,7 +304,7 @@ func extractLintReflectTarget(pass *Pass, f *syntax.File, src []byte, rcall *syn
 		return nil, "", nil, "", false
 	}
 	arg := syntax.Unparen(rcall.ArgList[0])
-	if !staticReflectIsPureExpr(arg) {
+	if !staticReflectIsPureExpr(pass.Info, arg) {
 		return nil, "", nil, "", false
 	}
 	argType := pass.Info.TypeOf(arg)
@@ -310,29 +321,78 @@ func extractLintReflectTarget(pass *Pass, f *syntax.File, src []byte, rcall *syn
 	return pn, spelled, argType, pn.Name() + ".TypeOf(...)", true
 }
 
-func staticReflectIsPureExpr(e syntax.Expr) bool {
+func staticReflectIsPureExpr(info *types2.Info, e syntax.Expr) bool {
+	if info == nil || e == nil {
+		return false
+	}
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.Name:
-		return e.Value != "nil"
+		if e.Value == "nil" {
+			return false
+		}
+		switch info.Uses[e].(type) {
+		case *types2.Var, *types2.Const:
+			return true
+		}
+		return false
 	case *syntax.BasicLit:
 		return true
 	case *syntax.Operation:
 		if (e.Op == syntax.And || e.Op == syntax.Add || e.Op == syntax.Sub) && e.Y == nil {
-			return staticReflectIsPureExpr(e.X)
+			return staticReflectIsPureExpr(info, e.X)
 		}
 	case *syntax.CompositeLit:
+		litType := info.TypeOf(e)
+		if litType == nil {
+			return false
+		}
+		under := litType.Underlying()
+		if mp, isMap := under.(*types2.Map); isMap && len(e.ElemList) > 0 && staticReflectCanHoldInterface(mp.Key(), nil) {
+			return false
+		}
+		_, isStruct := under.(*types2.Struct)
 		for _, el := range e.ElemList {
 			if kv, ok := el.(*syntax.KeyValueExpr); ok {
-				if !staticReflectIsPureExpr(kv.Value) {
+				if !isStruct && !staticReflectIsPureExpr(info, kv.Key) {
+					return false
+				}
+				if !staticReflectIsPureExpr(info, kv.Value) {
 					return false
 				}
 				continue
 			}
-			if !staticReflectIsPureExpr(el) {
+			if !staticReflectIsPureExpr(info, el) {
 				return false
 			}
 		}
 		return true
+	}
+	return false
+}
+
+func staticReflectCanHoldInterface(t types2.Type, seen []types2.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types2.Unalias(t)
+	if slices.Contains(seen, t) {
+		return false
+	}
+	seen = append(seen, t)
+	if _, isTP := t.(*types2.TypeParam); isTP {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Interface:
+		return true
+	case *types2.Array:
+		return u.Len() > 0 && staticReflectCanHoldInterface(u.Elem(), seen)
+	case *types2.Struct:
+		for i := range u.NumFields() {
+			if staticReflectCanHoldInterface(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -504,4 +564,86 @@ func staticReflectImportEdits(src []byte, imp *syntax.ImportDecl, replaceReflect
 		End:         specEnd,
 		Replacement: origSpec + "\nimport \"comptime\"",
 	}}, true
+}
+
+func staticReflectRemoveImportEdits(src []byte, base *syntax.PosBase, imp *syntax.ImportDecl) ([]SpanEdit, bool) {
+	if imp == nil || imp.Path == nil || base == nil {
+		return nil, false
+	}
+	specStart := imp.Path.Pos()
+	if imp.LocalPkgName != nil {
+		specStart = imp.LocalPkgName.Pos()
+	}
+	specEnd := syntax.EndPos(imp.Path)
+	s0, ok1 := sourceOffset(src, specStart)
+	s1, ok2 := sourceOffset(src, specEnd)
+	if !ok1 || !ok2 || s0 >= s1 || s1 > len(src) {
+		return nil, false
+	}
+	if imp.Group == nil {
+		prefix := string(src[:s0])
+		kw := strings.LastIndex(prefix, "import")
+		if kw < 0 || strings.TrimSpace(prefix[kw+len("import"):]) != "" {
+			return nil, false
+		}
+		rmStart := kw
+		for rmStart > 0 && (src[rmStart-1] == ' ' || src[rmStart-1] == '\t') {
+			rmStart--
+		}
+		rmEnd := s1
+		for rmEnd < len(src) && (src[rmEnd] == ' ' || src[rmEnd] == '\t' || src[rmEnd] == ';') {
+			rmEnd++
+		}
+		if rmEnd < len(src) && src[rmEnd] == '\r' {
+			rmEnd++
+		}
+		if rmEnd < len(src) && src[rmEnd] == '\n' {
+			rmEnd++
+		}
+		pos, okP := byteOffsetToPos(src, base, rmStart)
+		end, okE := byteOffsetToPos(src, base, rmEnd)
+		if !okP || !okE {
+			return nil, false
+		}
+		return []SpanEdit{{Pos: pos, End: end, Replacement: ""}}, true
+	}
+	lineStart := s0
+	for lineStart > 0 && (src[lineStart-1] == ' ' || src[lineStart-1] == '\t') {
+		lineStart--
+	}
+	if lineStart == 0 || src[lineStart-1] != '\n' {
+		return nil, false
+	}
+	lineEnd := s1
+	for lineEnd < len(src) && (src[lineEnd] == ' ' || src[lineEnd] == '\t' || src[lineEnd] == ';') {
+		lineEnd++
+	}
+	if lineEnd < len(src) && src[lineEnd] == '\r' {
+		lineEnd++
+	}
+	if lineEnd >= len(src) || src[lineEnd] != '\n' {
+		return nil, false
+	}
+	pos, okP := byteOffsetToPos(src, base, lineStart)
+	end, okE := byteOffsetToPos(src, base, lineEnd+1)
+	if !okP || !okE {
+		return nil, false
+	}
+	return []SpanEdit{{Pos: pos, End: end, Replacement: ""}}, true
+}
+
+func byteOffsetToPos(src []byte, base *syntax.PosBase, off int) (syntax.Pos, bool) {
+	if off < 0 || off > len(src) || base == nil {
+		return syntax.Pos{}, false
+	}
+	var line, col uint = 1, 1
+	for i := range off {
+		if src[i] == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+	}
+	return syntax.MakePos(base, line, col), true
 }

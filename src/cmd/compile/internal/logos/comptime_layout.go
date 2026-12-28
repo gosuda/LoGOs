@@ -40,6 +40,16 @@ func cfCallSpan(ctx cfCtx, call *syntax.CallExpr) (int, int) {
 	return start, end
 }
 
+func isComptimeFoldableCallName(name string) bool {
+	switch name {
+	case "IsStruct", "IsArray", "IsInterface", "IsPointer", "IsSlice", "IsMap",
+		"Len", "SizeOf", "AlignOf", "HasPointers", "HasUnexported",
+		"TypeName", "TypeString", "PkgPath", "Comparable", "NumField":
+		return true
+	}
+	return false
+}
+
 func isComptimeMetaCallName(name string) bool {
 	switch name {
 	case "TypeName", "TypeString", "PkgPath", "Comparable", "NumField":
@@ -99,8 +109,9 @@ func (fl *fileLower) predeclaredBoolVisible(pos syntax.Pos, name string) bool {
 }
 
 // lowerComptimeMeta lowers concrete compile-time metadata calls
-// (TypeName, TypeString, PkgPath, Comparable, NumField) in declarations and
-// expressions to plain Go constant literals and records their eject splices.
+// (TypeName, TypeString, PkgPath, Comparable, NumField) in non-generic
+// declarations and expressions to plain Go constant literals and records
+// their eject splices.
 func (fl *fileLower) lowerComptimeMeta() {
 	info := fl.pkg.info
 	ctx := cfCtx{buf: fl.srcMap, starts: fl.start}

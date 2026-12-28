@@ -5,47 +5,15 @@
 package logos
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
 	"cmd/compile/internal/syntax"
 	"cmd/compile/internal/types2"
-	"cmd/internal/logos/editmap"
 )
 
 const nextRuleReflect = "reflect-comptime"
-
-// ScanNextReflect scans Go/LoGOs files for statically resolvable reflection
-// queries that can be migrated to virtual package comptime.
-func ScanNextReflect(info *types2.Info, files []*syntax.File, src map[*syntax.File][]byte, names map[*syntax.File]string) []NextFileReport {
-	s := &nextScan{info: info}
-	var out []NextFileReport
-	for _, f := range files {
-		data := src[f]
-		if data == nil {
-			continue
-		}
-		sum := sha256.Sum256(data)
-		name := names[f]
-		if name == "" {
-			name = f.Pos().Base().Filename()
-		}
-		s.src = data
-		s.starts = editmap.LineStarts(data)
-		s.edits = nil
-		s.tasks = nil
-		s.reflectFile(f)
-		out = append(out, NextFileReport{
-			File:  name,
-			Sum:   hex.EncodeToString(sum[:]),
-			Edits: s.edits,
-			Tasks: s.tasks,
-		})
-	}
-	return out
-}
 
 type nextReflectEvent struct {
 	call     *syntax.CallExpr
@@ -147,11 +115,9 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 		rep := ev.rep
 		s.emitEdit(nextRuleReflect, ev.start, ev.end, rep+ev.trailing)
 	}
-	if !anyEligible || comptimeQual != "" {
+	if !anyEligible {
 		return
 	}
-	// Update or add the "comptime" import declaration when at least one
-	// reflection query was rewritten.
 	imp := reflectImps[0]
 	pn := s.info.PkgNameOf(imp)
 	specPos := imp.Path.Pos()
@@ -163,7 +129,16 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	if errS != nil || !okE || start >= end {
 		return
 	}
-	if pn != nil && totalPkgRefs[pn] > 0 && totalPkgRefs[pn] == rewrittenPkgRefs[pn] {
+	allReflectRewritten := pn != nil && totalPkgRefs[pn] > 0 && totalPkgRefs[pn] == rewrittenPkgRefs[pn]
+	if comptimeQual != "" {
+		if allReflectRewritten {
+			if rmStart, rmEnd, ok := s.unusedImportRemoveSpan(imp, start, end); ok {
+				s.emitEdit(nextRuleReflect, rmStart, rmEnd, "")
+			}
+		}
+		return
+	}
+	if allReflectRewritten {
 		s.emitEdit(nextRuleReflect, start, end, `"comptime"`)
 		return
 	}
@@ -173,6 +148,48 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	} else if kwStart := s.importKeywordStart(start); kwStart >= 0 {
 		s.emitEdit(nextRuleReflect, kwStart, end, "import (\n\t\"comptime\"\n\t"+origSpec+"\n)")
 	}
+}
+
+func (s *nextScan) unusedImportRemoveSpan(imp *syntax.ImportDecl, specStart, specEnd int) (int, int, bool) {
+	if imp.Group == nil {
+		kwStart := s.importKeywordStart(specStart)
+		if kwStart < 0 {
+			return 0, 0, false
+		}
+		rmStart := kwStart
+		for rmStart > 0 && (s.src[rmStart-1] == ' ' || s.src[rmStart-1] == '\t') {
+			rmStart--
+		}
+		rmEnd := specEnd
+		for rmEnd < len(s.src) && (s.src[rmEnd] == ' ' || s.src[rmEnd] == '\t' || s.src[rmEnd] == ';') {
+			rmEnd++
+		}
+		if rmEnd < len(s.src) && s.src[rmEnd] == '\r' {
+			rmEnd++
+		}
+		if rmEnd < len(s.src) && s.src[rmEnd] == '\n' {
+			rmEnd++
+		}
+		return rmStart, rmEnd, true
+	}
+	lineStart := specStart
+	for lineStart > 0 && (s.src[lineStart-1] == ' ' || s.src[lineStart-1] == '\t') {
+		lineStart--
+	}
+	if lineStart == 0 || s.src[lineStart-1] != '\n' {
+		return 0, 0, false
+	}
+	lineEnd := specEnd
+	for lineEnd < len(s.src) && (s.src[lineEnd] == ' ' || s.src[lineEnd] == '\t' || s.src[lineEnd] == ';') {
+		lineEnd++
+	}
+	if lineEnd < len(s.src) && s.src[lineEnd] == '\r' {
+		lineEnd++
+	}
+	if lineEnd >= len(s.src) || s.src[lineEnd] != '\n' {
+		return 0, 0, false
+	}
+	return lineStart, lineEnd + 1, true
 }
 
 func (s *nextScan) importKeywordStart(specStart int) int {
@@ -215,40 +232,44 @@ func (s *nextScan) directReflectEntryPkg(call *syntax.CallExpr, pkgs map[*types2
 func nextInComptimeLayoutPos(f *syntax.File, target *syntax.CallExpr) bool {
 	inPos := false
 	for _, decl := range f.DeclList {
-		switch d := decl.(type) {
-		case *syntax.ConstDecl:
-			syntax.Inspect(d, func(n syntax.Node) bool {
+		fn, ok := decl.(*syntax.FuncDecl)
+		if !ok {
+			continue
+		}
+		if len(fn.TParamList) > 0 {
+			syntax.Inspect(fn, func(n syntax.Node) bool {
 				if n == target {
 					inPos = true
 					return false
 				}
 				return !inPos
 			})
-		case *syntax.FuncDecl:
-			if len(d.TParamList) > 0 {
-				syntax.Inspect(d, func(n syntax.Node) bool {
-					if n == target {
-						inPos = true
-						return false
-					}
-					return !inPos
-				})
-			} else if d.Body != nil {
-				syntax.Inspect(d.Body, func(n syntax.Node) bool {
-					switch n.(type) {
-					case *syntax.ConstIfStmt, *syntax.ConstForStmt, *syntax.ConstSwitchStmt:
-						syntax.Inspect(n, func(m syntax.Node) bool {
+		} else if fn.Body != nil {
+			syntax.Inspect(fn.Body, func(n syntax.Node) bool {
+				switch st := n.(type) {
+				case *syntax.ConstForStmt:
+					syntax.Inspect(st, func(m syntax.Node) bool {
+						if m == target {
+							inPos = true
+							return false
+						}
+						return !inPos
+					})
+					return false
+				case *syntax.ConstIfStmt:
+					if st.Cond != nil {
+						syntax.Inspect(st.Cond, func(m syntax.Node) bool {
 							if m == target {
 								inPos = true
 								return false
 							}
 							return !inPos
 						})
-						return false
 					}
 					return !inPos
-				})
-			}
+				}
+				return !inPos
+			})
 		}
 		if inPos {
 			return true
@@ -396,7 +417,7 @@ func (s *nextScan) extractStaticReflectTarget(f *syntax.File, rcall *syntax.Call
 		return nil, "", nil, false
 	}
 	arg := unwrapParen(rcall.ArgList[0])
-	if !nextIsPureExpr(arg) {
+	if !nextIsPureExpr(s.info, arg) {
 		return nil, "", nil, false
 	}
 	argType := s.info.TypeOf(arg)
@@ -413,29 +434,78 @@ func (s *nextScan) extractStaticReflectTarget(f *syntax.File, rcall *syntax.Call
 	return pn, spelled, argType, true
 }
 
-func nextIsPureExpr(e syntax.Expr) bool {
+func nextIsPureExpr(info *types2.Info, e syntax.Expr) bool {
+	if info == nil || e == nil {
+		return false
+	}
 	switch e := unwrapParen(e).(type) {
 	case *syntax.Name:
-		return e.Value != "nil"
+		if e.Value == "nil" {
+			return false
+		}
+		switch info.Uses[e].(type) {
+		case *types2.Var, *types2.Const:
+			return true
+		}
+		return false
 	case *syntax.BasicLit:
 		return true
 	case *syntax.Operation:
 		if (e.Op == syntax.And || e.Op == syntax.Add || e.Op == syntax.Sub) && e.Y == nil {
-			return nextIsPureExpr(e.X)
+			return nextIsPureExpr(info, e.X)
 		}
 	case *syntax.CompositeLit:
+		litType := info.TypeOf(e)
+		if litType == nil {
+			return false
+		}
+		under := litType.Underlying()
+		if mp, isMap := under.(*types2.Map); isMap && len(e.ElemList) > 0 && nextTypeCanHoldInterface(mp.Key(), nil) {
+			return false
+		}
+		_, isStruct := under.(*types2.Struct)
 		for _, el := range e.ElemList {
 			if kv, ok := el.(*syntax.KeyValueExpr); ok {
-				if !nextIsPureExpr(kv.Value) {
+				if !isStruct && !nextIsPureExpr(info, kv.Key) {
+					return false
+				}
+				if !nextIsPureExpr(info, kv.Value) {
 					return false
 				}
 				continue
 			}
-			if !nextIsPureExpr(el) {
+			if !nextIsPureExpr(info, el) {
 				return false
 			}
 		}
 		return true
+	}
+	return false
+}
+
+func nextTypeCanHoldInterface(t types2.Type, seen []types2.Type) bool {
+	if t == nil {
+		return false
+	}
+	t = types2.Unalias(t)
+	if slices.Contains(seen, t) {
+		return false
+	}
+	seen = append(seen, t)
+	if _, isTP := t.(*types2.TypeParam); isTP {
+		return true
+	}
+	switch u := t.Underlying().(type) {
+	case *types2.Interface:
+		return true
+	case *types2.Array:
+		return u.Len() > 0 && nextTypeCanHoldInterface(u.Elem(), seen)
+	case *types2.Struct:
+		for i := range u.NumFields() {
+			if nextTypeCanHoldInterface(u.Field(i).Type(), seen) {
+				return true
+			}
+		}
 	}
 	return false
 }
