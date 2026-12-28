@@ -4,45 +4,60 @@
 
 package ld
 
-import "testing"
+import (
+	"testing"
 
-func TestLogosShouldPruneSymtabName(t *testing.T) {
-	prune := []string{
-		"main..stmp_0",
-		"example.com/pkg..stmp_42",
-		"main.run.arginfo0",
-		"main.run.arginfo1",
-		"main.run.argliveinfo",
-		"main.run.wrapnil",
-		"main.run.stkobj",
-		"main.run.opendefer",
-		"example.com/pkg..inittask",
-		"example.com/pkg. generic..dict.int",
-		"example.com/pkg.map.init.0",
-		"$f64.3ff0000000000000",
-		"$f32.3f800000",
-		"gclocals·1234abcd",
-		"gcargs·5678ef01",
-	}
-	for _, name := range prune {
-		if !logosShouldPruneSymtabName(name) {
-			t.Errorf("logosShouldPruneSymtabName(%q) = false, want true", name)
-		}
-	}
+	"cmd/link/internal/sym"
+)
 
-	keep := []string{
-		"main.GlobalCounter",
-		"example.com/pkg.DefaultConfig",
-		"runtime.buildVersion",
-		"runtime.modinfo",
-		"runtime..inittask",
-		"go:buildid",
-		"go:buildinfo",
-		"go:buildinfo.ref",
+func TestLogosShouldPruneSyntheticDataSym(t *testing.T) {
+	type tc struct {
+		name          string
+		st            sym.SymKind
+		contentHashed bool
+		hasGoType     bool
+		want          bool
 	}
-	for _, name := range keep {
-		if logosShouldPruneSymtabName(name) {
-			t.Errorf("logosShouldPruneSymtabName(%q) = true, want false", name)
+	cases := []tc{
+		// Compiler-synthetic symbols with non-identifier syntax and no GoType.
+		{"main..stmp_0", sym.SRODATA, false, false, true},
+		{"example.com/pkg..stmp_42", sym.SNOPTRDATA, false, false, true},
+		{"example.com/pkg..inittask", sym.SNOPTRDATA, false, false, true},
+		{"example.com/pkg.generic..dict.int", sym.SRODATA, false, false, true},
+		{"$f64.3ff0000000000000", sym.SRODATA, true, false, true},
+		{"$f32.3f800000", sym.SRODATA, true, false, true},
+		{"gclocals·1234abcd", sym.SRODATA, true, false, true},
+		{"gcargs·5678ef01", sym.SRODATA, true, false, true},
+
+		// User globals whose names share suffixes or package segments with compiler
+		// metadata must NEVER be pruned by name without goobj.Aux provenance.
+		{"main.arginfo0", sym.SNOPTRDATA, false, false, false},
+		{"main.arginfo0", sym.SRODATA, false, false, false},
+		{"main.arginfo1", sym.SRODATA, false, false, false},
+		{"main.argliveinfo", sym.SRODATA, false, false, false},
+		{"main.wrapnil", sym.SNOPTRDATA, false, false, false},
+		{"main.stkobj", sym.SDATA, false, false, false},
+		{"main.opendefer", sym.SBSS, false, false, false},
+		{"example.com/dict.DefaultTable", sym.SRODATA, false, false, false},
+		{"example.com/map/init.Value", sym.SRODATA, false, false, false},
+		{"gclocals.UserTable", sym.SRODATA, false, false, false},
+		{"gcargs.UserTable", sym.SRODATA, false, false, false},
+		{"$f64.not_content_hashed", sym.SRODATA, false, false, false},
+		{"main..stmp_typed", sym.SRODATA, false, true, false},
+
+		// Runtime and buildinfo symbols are always preserved.
+		{"main.GlobalCounter", sym.SNOPTRDATA, false, true, false},
+		{"runtime.buildVersion", sym.SRODATA, false, false, false},
+		{"runtime.modinfo", sym.SRODATA, false, false, false},
+		{"runtime..inittask", sym.SNOPTRDATA, false, false, false},
+		{"go:buildid", sym.SRODATA, false, false, false},
+		{"go:buildinfo", sym.SDATA, false, false, false},
+		{"go:buildinfo.ref", sym.SRODATA, false, false, false},
+	}
+	for _, c := range cases {
+		if got := logosShouldPruneSyntheticDataSym(c.name, c.st, c.contentHashed, c.hasGoType); got != c.want {
+			t.Errorf("logosShouldPruneSyntheticDataSym(%q, %v, hashed=%v, typed=%v) = %v, want %v",
+				c.name, c.st, c.contentHashed, c.hasGoType, got, c.want)
 		}
 	}
 }
