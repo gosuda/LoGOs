@@ -52,10 +52,7 @@ func cse(f *Func) {
 		}
 	}
 	partition := partitionValues(a, f.auxmap)
-	if len(partition) == 0 {
-		if f.pass.stats > 0 {
-			f.LogStat("CSE REWRITES", int64(0))
-		}
+	if logosCSEEmptyPartition(f, partition) {
 		return
 	}
 
@@ -69,13 +66,7 @@ func cse(f *Func) {
 		}
 	}
 	var pNum ID = 1
-	partVals := 0
-	maxClass := 0
 	for _, e := range partition {
-		partVals += len(e)
-		if len(e) > maxClass {
-			maxClass = len(e)
-		}
 		if f.pass.debug > 1 && len(e) > 500 {
 			fmt.Printf("CSE.large partition (%d): ", len(e))
 			for j := 0; j < 3; j++ {
@@ -155,73 +146,8 @@ func cse(f *Func) {
 		return 0
 	}
 
-	var keyABuf, keyBBuf [8]ID
-	var runsBuf [32]int
-	keyA, keyB := keyABuf[:0], keyBBuf[:0]
-	runs := runsBuf[:0]
-
-	// For small candidate sets, refine classes directly in place without
-	// building the reverse use graph or per-round worklist book-keeping.
-	if maxClass <= 32 && partVals <= 64 {
-		for {
-			changed := false
-			for i := 0; i < len(partition); i++ {
-				e := partition[i]
-				if len(e) < 2 {
-					continue
-				}
-				slices.SortFunc(e, func(v, w *Value) int {
-					keyA = keyOf(keyA, v)
-					keyB = keyOf(keyB, w)
-					return cmpKeys(keyA, keyB)
-				})
-				runs = runs[:0]
-				runs = append(runs, 0)
-				keyA = keyOf(keyA, e[0])
-				for j := 1; j < len(e); j++ {
-					keyB = keyOf(keyB, e[j])
-					if cmpKeys(keyA, keyB) != 0 {
-						runs = append(runs, j)
-						keyA = append(keyA[:0], keyB...)
-					}
-				}
-				if len(runs) == 1 {
-					continue
-				}
-				changed = true
-				runs = append(runs, len(e))
-				best := 0
-				for r := 1; r < len(runs)-1; r++ {
-					if runs[r+1]-runs[r] > runs[best+1]-runs[best] {
-						best = r
-					}
-				}
-				if runs[best+1]-runs[best] >= 2 {
-					partition[i] = e[runs[best]:runs[best+1]]
-				} else {
-					valueEqClass[e[runs[best]].ID] = -e[runs[best]].ID
-					partition[i] = nil
-				}
-				for r := 0; r < len(runs)-1; r++ {
-					if r == best {
-						continue
-					}
-					g := e[runs[r]:runs[r+1]]
-					if len(g) == 1 {
-						valueEqClass[g[0].ID] = -g[0].ID
-						continue
-					}
-					for _, v := range g {
-						valueEqClass[v.ID] = pNum
-					}
-					pNum++
-					partition = append(partition, g)
-				}
-			}
-			if !changed {
-				break
-			}
-		}
+	if nextPart, nextPNum, ok := logosRefineSmallCSE(partition, valueEqClass, pNum, keyOf, cmpKeys); ok {
+		partition, pNum = nextPart, nextPNum
 	} else {
 		// users gives, for each value, the values that take it as an argument.
 		// Nothing below changes which values a value reads, so it stays valid
@@ -293,6 +219,8 @@ func cse(f *Func) {
 			partition = append(partition, g)
 		}
 
+		var keyA, keyB []ID
+		var runs []int
 		for len(pending) > 0 {
 			dirty, pending = pending, dirty[:0]
 			// Group this round's changed values by the class they sit in, so each
@@ -412,10 +340,7 @@ func cse(f *Func) {
 	// Drop the slots left behind by classes that dissolved, restoring the
 	// invariant that every class in partition holds two or more values.
 	partition = slices.DeleteFunc(partition, func(e eqclass) bool { return len(e) < 2 })
-	if len(partition) == 0 {
-		if f.pass.stats > 0 {
-			f.LogStat("CSE REWRITES", int64(0))
-		}
+	if logosCSEEmptyPartition(f, partition) {
 		return
 	}
 
