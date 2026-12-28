@@ -23,6 +23,7 @@ func TestCleanCacheRemovesPersistentProbeAndGccIDCaches(t *testing.T) {
 		"logos-linkprobe-v2",
 		"logos-linkprobe-v3",
 		"logos-linkprobe-v4",
+		"logos-linkprobe-v5",
 	}
 	for _, sub := range subdirs {
 		d := filepath.Join(cacheDir, sub)

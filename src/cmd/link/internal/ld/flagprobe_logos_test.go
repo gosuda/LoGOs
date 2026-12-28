@@ -193,6 +193,111 @@ exit 0
 	t.Logf("7-flag (pos+neg) probe latency: cold=%v (7 spawns) -> warm=%v (0 spawns)", coldDur, warmDur)
 }
 
+func TestLogosLinkerFlagSupportedTargetPrefixedDriverSymlinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX wrapper test")
+	}
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GOCACHE", filepath.Join(tmp, "gocache"))
+	t.Setenv("COMPILER_PATH", "")
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	oldTmp, oldFlags, oldExt := *flagTmpdir, ldflag, flagExtldflags
+	*flagTmpdir = filepath.Join(tmp, "linktmp")
+	if err := os.MkdirAll(*flagTmpdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		*flagTmpdir, ldflag, flagExtldflags = oldTmp, oldFlags, oldExt
+		logosDriverProgMemo = sync.Map{}
+	})
+	ldflag, flagExtldflags = nil, nil
+	logosDriverProgMemo = sync.Map{}
+
+	elfLD := filepath.Join(binDir, "x86_64-linux-gnu-ld")
+	mingwLD := filepath.Join(binDir, "x86_64-w64-mingw32-ld")
+	for _, bin := range []string{elfLD, mingwLD} {
+		if err := os.WriteFile(bin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hitsFile := filepath.Join(tmp, "target_hits")
+	sharedClang := filepath.Join(binDir, "clang-17")
+	script := `#!/bin/sh
+invoked=$(basename "$0")
+sel="` + elfLD + `"
+is_mingw=0
+case "$invoked" in
+  x86_64-w64-mingw32-*)
+    sel="` + mingwLD + `"
+    is_mingw=1
+    ;;
+esac
+for arg in "$@"; do
+  case "$arg" in
+    '-###')
+      echo ' "` + sharedClang + `" "-cc1" "-x" "c"' >&2
+      echo " \"$sel\"" >&2
+      exit 0
+      ;;
+  esac
+done
+printf '%s\n' "$invoked" >> "` + hitsFile + `"
+if [ "$is_mingw" = "1" ]; then
+  for arg in "$@"; do
+    case "$arg" in
+      -Wl,--build-id=*)
+        echo "x86_64-w64-mingw32-ld: unrecognized option '--build-id=0x1234567890abcdef'" >&2
+        exit 1
+        ;;
+    esac
+  done
+fi
+exit 0
+`
+	if err := os.WriteFile(sharedClang, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	linuxClang := filepath.Join(binDir, "x86_64-linux-gnu-clang")
+	mingwClang := filepath.Join(binDir, "x86_64-w64-mingw32-clang")
+	if err := os.Symlink(sharedClang, linuxClang); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sharedClang, mingwClang); err != nil {
+		t.Fatal(err)
+	}
+
+	const buildIDFlag = "-Wl,--build-id=0x1234567890abcdef"
+	if !logosLinkerFlagSupported(sys.ArchAMD64, "x86_64-linux-gnu-clang", "", buildIDFlag) {
+		t.Fatal("expected x86_64-linux-gnu-clang to support --build-id")
+	}
+	if logosLinkerFlagSupported(sys.ArchAMD64, "x86_64-w64-mingw32-clang", "", buildIDFlag) {
+		t.Fatal("x86_64-w64-mingw32-clang reused cached true from x86_64-linux-gnu-clang")
+	}
+	// Warm lookups for both symlinks must hit their respective persistent entries without re-spawning.
+	logosDriverProgMemo = sync.Map{}
+	if !logosLinkerFlagSupported(sys.ArchAMD64, "x86_64-linux-gnu-clang", "", buildIDFlag) {
+		t.Fatal("warm x86_64-linux-gnu-clang unexpectedly false")
+	}
+	if logosLinkerFlagSupported(sys.ArchAMD64, "x86_64-w64-mingw32-clang", "", buildIDFlag) {
+		t.Fatal("warm x86_64-w64-mingw32-clang unexpectedly true")
+	}
+	rawHits, err := os.ReadFile(hitsFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHits := "x86_64-linux-gnu-clang\nx86_64-w64-mingw32-clang\n"
+	if string(rawHits) != wantHits {
+		t.Fatalf("probe invocations = %q, want %q", string(rawHits), wantHits)
+	}
+}
+
 func TestLogosLinkerFlagSupportedEarlierSearchWinner(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX wrapper test")
