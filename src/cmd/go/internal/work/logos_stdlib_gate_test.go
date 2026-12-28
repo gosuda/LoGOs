@@ -11,6 +11,7 @@ import (
 
 	"cmd/go/internal/load"
 	"cmd/go/internal/logos/settings"
+	"cmd/go/internal/modinfo"
 )
 
 func variableMakeKeys(flags []string) []string {
@@ -78,5 +79,35 @@ func TestLogosDropVariableMakeKeepsOtherKeys(t *testing.T) {
 		if got := logosDropVariableMake(tc.in); got != tc.want {
 			t.Errorf("logosDropVariableMake(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestLogosReflectOptFirstPartyGate(t *testing.T) {
+	oldFlags := forcedGcflags
+	oldRef := logosReflectOptGc
+	t.Cleanup(func() {
+		forcedGcflags = oldFlags
+		logosReflectOptGc = oldRef
+	})
+
+	forcedGcflags = []string{"-d=inlbudget=120"}
+	logosReflectOptGc = true
+
+	stdPkg := &load.Package{PackagePublic: load.PackagePublic{Standard: true}}
+	depPkg := &load.Package{PackagePublic: load.PackagePublic{Module: &modinfo.ModulePublic{Path: "example.com/dep", Main: false}}}
+	mainPkg := &load.Package{PackagePublic: load.PackagePublic{Module: &modinfo.ModulePublic{Path: "example.com/app", Main: true}}}
+	cmdPkg := &load.Package{Internal: load.PackageInternal{CmdlineFiles: true}}
+
+	if slices.Contains(logosForcedGcflags(stdPkg), logosReflectOptGcflag) {
+		t.Fatal("did not expect -d=logosreflectopt=1 on standard library packages")
+	}
+	if slices.Contains(logosForcedGcflags(depPkg), logosReflectOptGcflag) {
+		t.Fatal("did not expect -d=logosreflectopt=1 on non-main-module transitive dependencies")
+	}
+	if !slices.Contains(logosForcedGcflags(mainPkg), logosReflectOptGcflag) {
+		t.Fatal("expected -d=logosreflectopt=1 on main-module packages")
+	}
+	if !slices.Contains(logosForcedGcflags(cmdPkg), logosReflectOptGcflag) {
+		t.Fatal("expected -d=logosreflectopt=1 on command-line file packages")
 	}
 }

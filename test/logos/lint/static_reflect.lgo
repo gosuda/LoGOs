@@ -1,4 +1,4 @@
-// errorcheck -0 -logos.lintonly
+// errorcheck -0
 
 package p
 

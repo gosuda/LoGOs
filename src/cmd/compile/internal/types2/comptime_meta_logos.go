@@ -180,6 +180,45 @@ func logosMetaPlaceholder(_ string) constant.Value {
 	return constant.MakeUnknown()
 }
 
+func (check *Checker) logosUnknownConst(v constant.Value) bool {
+	return check.conf.Logos && v != nil && v.Kind() == constant.Unknown
+}
+
+func (check *Checker) logosMergeUnknownCompare(x, y *operand) bool {
+	if !check.conf.Logos || x == nil || y == nil || x.val == nil || y.val == nil {
+		return false
+	}
+	if x.val.Kind() != constant.Unknown && y.val.Kind() != constant.Unknown {
+		return false
+	}
+	x.val = constant.MakeUnknown()
+	return true
+}
+
+func (check *Checker) logosMergeUnknownMinMax(x, a *operand) bool {
+	if !check.conf.Logos || x == nil || a == nil || x.val == nil || a.val == nil {
+		return false
+	}
+	if x.val.Kind() != constant.Unknown && a.val.Kind() != constant.Unknown {
+		return false
+	}
+	x.val = constant.MakeUnknown()
+	return true
+}
+
+func (check *Checker) logosUnknownArrayLen(x *operand) (int64, bool) {
+	if !check.conf.Logos || x == nil || x.mode() != constant_ || x.val == nil || x.val.Kind() != constant.Unknown {
+		return 0, false
+	}
+	if !check.logosComptimePosition() && !check.logosCtDeclCheck {
+		return 0, false
+	}
+	if !isInteger(x.typ()) && x.typ() != Typ[UntypedFloat] {
+		return 0, false
+	}
+	return 0, true
+}
+
 // LogosComptimeMetaValid reports whether comptime.<fname>[targ]() is
 // statically supported without reporting diagnostics. When targ still
 // mentions a type parameter or pending comptime form, validation defers to
@@ -261,18 +300,18 @@ func (check *Checker) logosMetaFolded(targExpr syntax.Expr, targ Type, fname str
 }
 
 func logosHasUnknownType(t Type) bool {
-	return logosWalkUnknown(t, nil)
+	return logosWalkUnknown(t, make(map[Type]bool))
 }
 
-func logosWalkUnknown(t Type, seen []Type) bool {
+func logosWalkUnknown(t Type, seen map[Type]bool) bool {
 	if t == nil {
 		return false
 	}
 	t = Unalias(t)
-	if slices.Contains(seen, t) {
+	if seen[t] {
 		return false
 	}
-	seen = append(seen, t)
+	seen[t] = true
 	switch u := t.(type) {
 	case *TypeParam:
 		return true

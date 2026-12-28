@@ -51,8 +51,18 @@ func perFieldMinusOne[T any]() int {
 	return 100 / (comptime.NumField[T]() - 1)
 }
 
+func fieldArrayAndCond[T any]() int {
+	var scratch [comptime.NumField[T]()]int
+	const nf = comptime.NumField[T]()
+	const if nf >= 0 {
+		return len(scratch) + 100/max(0, comptime.NumField[T]()+1)
+	} else {
+		return "unreachable"
+	}
+}
+
 func checkPreds() int {
-	n := perField[User]() + perFieldMinusOne[User]()
+	n := perField[User]() + perFieldMinusOne[User]() + fieldArrayAndCond[User]()
 	const if comptime.IsPointer[*User]() {
 		n += 1
 	}
@@ -127,5 +137,23 @@ func checkPreds() int {
 	}
 	if !LogosComptimeMetaValid("PkgPath", boxUnexp) || !LogosComptimeMetaValid("NumField", boxUnexp) {
 		t.Fatal("expected Box[struct{ x int }] to remain valid for PkgPath and NumField")
+	}
+
+	// Verify shared visited-set traversal stays linear on deep repeated struct DAGs.
+	cur := Type(Typ[Int])
+	for i := range 40 {
+		ptr := NewPointer(cur)
+		st := NewStruct([]*Var{
+			NewField(nopos, pkg, "L", ptr, false),
+			NewField(nopos, pkg, "R", ptr, false),
+		}, nil)
+		nm := NewTypeName(nopos, pkg, "DagNode"+string(rune('A'+i%26)), nil)
+		cur = NewNamed(nm, st, nil)
+	}
+	if logosHasUnknownType(cur) {
+		t.Fatal("expected concrete 40-level diamond struct DAG to have no unknown types")
+	}
+	if !LogosComptimeMetaValid("TypeName", cur) {
+		t.Fatal("expected concrete 40-level diamond struct DAG TypeName to be valid")
 	}
 }

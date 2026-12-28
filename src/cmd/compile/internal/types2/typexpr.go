@@ -538,6 +538,10 @@ func (check *Checker) arrayLength(e syntax.Expr) int64 {
 		return -1
 	}
 
+	if n, ok := check.logosUnknownArrayLen(&x); ok {
+		return n
+	}
+
 	if isUntyped(x.typ()) || isInteger(x.typ()) {
 		if val := constant.ToInt(x.val); val.Kind() == constant.Int {
 			if representableConst(val, check, Typ[Int], nil) {

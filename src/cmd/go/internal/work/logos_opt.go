@@ -46,8 +46,8 @@ func logosApplyOpt() {
 		base.Fatalf("%v", logosSettingsErr)
 	}
 	forcedGcflags = append(forcedGcflags, s.Gcflags...)
+	logosReflectOptGc = s.ReflectOpt
 	if s.ReflectOpt {
-		forcedGcflags = append(forcedGcflags, logosReflectOptGcflag)
 		forcedLdflags = append(forcedLdflags, logosReflectOptLdflag)
 	}
 	logosApplyLoopStride()

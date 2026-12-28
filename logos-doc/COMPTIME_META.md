@@ -70,8 +70,10 @@ reflect_opt = true # optional; defaults to true at O2, O3, and Os
 - **Explicit opt-out (`reflect_opt = false`)**: Disables compiler and linker
   reflection optimization at all optimization tiers.
 - **Toolchain flags**: When active, `cmd/go` passes `-d=logosreflectopt=1` to
-  `cmd/compile` (`>0` enables, `<=0` disables) and `-logos.reflectopt` to
-  `cmd/link`.
+  `cmd/compile` (`>0` enables, `<=0` disables) on first-party / main-module
+  packages (keeping `std` cache-shared and non-main-module transitive
+  dependencies auditable under `[capabilities] transitive_reflect`) and
+  `-logos.reflectopt` to `cmd/link`.
 
 ### 2.2 Transparent Compile-Time Lowering (`cmd/compile`) & Linker Pruning (`cmd/link`)
 
