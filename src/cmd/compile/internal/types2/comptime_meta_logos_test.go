@@ -25,6 +25,10 @@ type NonComp struct {
 	Items []string
 }
 
+type One struct {
+	ID int
+}
+
 type Box[T any] struct {
 	Val T
 }
@@ -79,9 +83,19 @@ func elemFieldCount[T any]() int {
 	return comptime.NumField[E]()
 }
 
+func dependentKeyLiteral[T any]() int {
+	a := [4]int{3: 10, comptime.Len[[comptime.NumField[T]()]int](): 20, 30}
+	return a[1] + a[2] + a[3]
+}
+
+func ratio[T any]() int {
+	return 100 / (comptime.SizeOf[[comptime.NumField[T]()]byte]() - 1)
+}
+
 func checkPreds() int {
 	n := perField[User]() + perFieldMinusOne[User]() + fieldArrayAndCond[User]() +
-		firstFieldSlot[User]() + nameLenDiv[User]() + elemFieldCount[[1]User]()
+		firstFieldSlot[User]() + nameLenDiv[User]() + elemFieldCount[[1]User]() +
+		dependentKeyLiteral[One]() + ratio[User]()
 	const if comptime.IsPointer[*User]() {
 		n += 1
 	}
@@ -176,16 +190,20 @@ func checkPreds() int {
 	if !LogosComptimeMetaValid("TypeName", cur) {
 		t.Fatal("expected concrete 40-level diamond struct DAG TypeName to be valid")
 	}
-
 	// Verify deferred array bounds still reject out-of-bounds indexing when
 	// specialized on an empty struct.
 	const badSrc = `package bad
 import "comptime"
+type One struct { ID int }
 func first[T any]() int {
 	var a [comptime.NumField[T]()]int
 	return a[0]
 }
+func ratio[T any]() int {
+	return 100 / (comptime.SizeOf[[comptime.NumField[T]()]byte]() - 1)
+}
 func badCall() int { return first[struct{}]() }
+func badRatio() int { return ratio[One]() }
 `
 	bf, err := syntax.Parse(syntax.NewFileBase("bad.lgo"), strings.NewReader(badSrc), nil, nil, syntax.LogosMode)
 	if err != nil {
@@ -193,5 +211,21 @@ func badCall() int { return first[struct{}]() }
 	}
 	if _, err := conf.Check("example.com/app/bad", []*syntax.File{bf}, nil); err == nil || !strings.Contains(err.Error(), "out of bounds") {
 		t.Fatalf("expected specialization first[struct{}]() to fail bounds check, got %v", err)
+	}
+
+	const zeroSrc = `package zero
+import "comptime"
+type One struct { ID int }
+func ratio[T any]() int {
+	return 100 / (comptime.SizeOf[[comptime.NumField[T]()]byte]() - 1)
+}
+func badRatio() int { return ratio[One]() }
+`
+	zf, err := syntax.Parse(syntax.NewFileBase("zero.lgo"), strings.NewReader(zeroSrc), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("parse zero: %v", err)
+	}
+	if _, err := conf.Check("example.com/app/zero", []*syntax.File{zf}, nil); err == nil || !strings.Contains(err.Error(), "division by zero") {
+		t.Fatalf("expected specialization ratio[One]() to reject a zero divisor, got %v", err)
 	}
 }
