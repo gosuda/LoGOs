@@ -211,28 +211,38 @@ func (kb *knownBitsState) foldLogosMul(v *Value) (value, known int64) {
 	return int64(valU), int64(knownU)
 }
 
-// rewriteLogosMaskProjection replaces x & y (or x | y) with a copy of one
-// operand when known bits prove the mask/fill changes no bit at target width.
+// simplifyLogos runs demanded-bit simplification, intra-block load forwarding,
+// and redundant mask-projection elimination. Because simplifyDemandedBitsLogos
+// can alter undemanded bits of intermediate values (invalidating cached facts
+// on their transitive users) and simplifyLoadForwardingLogos can allocate new
+// zero constants past the initial f.NumValues(), mask projection runs on a
+// fresh knownBitsState sized to the post-rewrite function.
 func (kb *knownBitsState) simplifyLogos(f *Func, blocks []*Block) {
 	if !logosO2Enabled() {
 		return
 	}
 	kb.simplifyDemandedBitsLogos(f, blocks)
 	simplifyLoadForwardingLogos(f, blocks)
+
+	postKB := &knownBitsState{
+		entries:         f.Cache.allocKnownBitsEntriesSlice(f.NumValues()),
+		seenValues:      f.Cache.allocBitset(f.NumValues()),
+		reachableBlocks: kb.reachableBlocks,
+	}
+	defer f.Cache.freeKnownBitsEntriesSlice(postKB.entries)
+	defer f.Cache.freeBitset(postKB.seenValues)
+	clear(postKB.entries)
+	clear(postKB.seenValues)
+
 	for _, b := range blocks {
 		for _, v := range b.Values {
-			kb.rewriteLogosMaskProjection(v)
+			postKB.rewriteLogosMaskProjection(v)
 		}
 	}
 }
 
-func (kb *knownBitsState) unwrapLogosCopy(v *Value) *Value {
-	for depth := 0; depth < 16 && v.Op == OpCopy; depth++ {
-		v = v.Args[0]
-	}
-	return v
-}
-
+// rewriteLogosMaskProjection replaces x & y (or x | y) with a copy of one
+// operand when full-width known bits prove the operation changes no bit.
 func (kb *knownBitsState) rewriteLogosMaskProjection(v *Value) {
 	if v.Uses == 0 || !v.Type.IsInteger() {
 		return
@@ -245,9 +255,8 @@ func (kb *knownBitsState) rewriteLogosMaskProjection(v *Value) {
 
 	switch v.Op {
 	case OpAnd8, OpAnd16, OpAnd32, OpAnd64:
-		a0, a1 := kb.unwrapLogosCopy(v.Args[0]), kb.unwrapLogosCopy(v.Args[1])
-		x, xk := kb.fold(a0)
-		y, yk := kb.fold(a1)
+		x, xk := kb.fold(v.Args[0])
+		y, yk := kb.fold(v.Args[1])
 		xZero := uint64(^x&xk) & mask
 		yZero := uint64(^y&yk) & mask
 		xOne := uint64(x&xk) & mask
@@ -258,9 +267,8 @@ func (kb *knownBitsState) rewriteLogosMaskProjection(v *Value) {
 			v.copyOf(v.Args[1])
 		}
 	case OpOr8, OpOr16, OpOr32, OpOr64:
-		a0, a1 := kb.unwrapLogosCopy(v.Args[0]), kb.unwrapLogosCopy(v.Args[1])
-		x, xk := kb.fold(a0)
-		y, yk := kb.fold(a1)
+		x, xk := kb.fold(v.Args[0])
+		y, yk := kb.fold(v.Args[1])
 		xOne := uint64(x&xk) & mask
 		yOne := uint64(y&yk) & mask
 		xZero := uint64(^x&xk) & mask

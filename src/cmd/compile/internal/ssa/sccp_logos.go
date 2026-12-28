@@ -131,32 +131,41 @@ func (t *worklist) logosSCCPLattice(v *Value) lattice {
 // logosSCCPBinaryFallback handles partial-constant binary lattice transfers
 // with strict top-first monotonicity for absorbing integer operators.
 func (t *worklist) logosSCCPBinaryFallback(val *Value, lt1, lt2 lattice) lattice {
-	if !logosO2Enabled() {
-		if lt1.tag == bottom || lt2.tag == bottom {
+	if logosO2Enabled() {
+		switch val.Op {
+		case OpAnd8, OpAnd16, OpAnd32, OpAnd64,
+			OpMul8, OpMul16, OpMul32, OpMul64:
+			if lt1.tag == top || lt2.tag == top {
+				return lattice{top, nil}
+			}
+			width := uint(val.Type.Size() * 8)
+			if width == 0 || width > 64 {
+				return lattice{bottom, nil}
+			}
+			mask := ^uint64(0) >> (64 - width)
+			if (lt1.tag == constant && uint64(lt1.val.AuxInt)&mask == 0) ||
+				(lt2.tag == constant && uint64(lt2.val.AuxInt)&mask == 0) {
+				return lattice{constant, logosConstInt(t.f, val.Type, 0)}
+			}
+			return lattice{bottom, nil}
+		case OpOr8, OpOr16, OpOr32, OpOr64:
+			if lt1.tag == top || lt2.tag == top {
+				return lattice{top, nil}
+			}
+			width := uint(val.Type.Size() * 8)
+			if width == 0 || width > 64 {
+				return lattice{bottom, nil}
+			}
+			mask := ^uint64(0) >> (64 - width)
+			if (lt1.tag == constant && uint64(lt1.val.AuxInt)&mask == mask) ||
+				(lt2.tag == constant && uint64(lt2.val.AuxInt)&mask == mask) {
+				return lattice{constant, logosConstInt(t.f, val.Type, -1)}
+			}
 			return lattice{bottom, nil}
 		}
-		return lattice{top, nil}
 	}
-	if lt1.tag == top || lt2.tag == top {
-		return lattice{top, nil}
-	}
-	width := uint(val.Type.Size() * 8)
-	if width == 0 || width > 64 {
+	if lt1.tag == bottom || lt2.tag == bottom {
 		return lattice{bottom, nil}
 	}
-	mask := ^uint64(0) >> (64 - width)
-	switch val.Op {
-	case OpAnd8, OpAnd16, OpAnd32, OpAnd64,
-		OpMul8, OpMul16, OpMul32, OpMul64:
-		if (lt1.tag == constant && uint64(lt1.val.AuxInt)&mask == 0) ||
-			(lt2.tag == constant && uint64(lt2.val.AuxInt)&mask == 0) {
-			return lattice{constant, logosConstInt(t.f, val.Type, 0)}
-		}
-	case OpOr8, OpOr16, OpOr32, OpOr64:
-		if (lt1.tag == constant && uint64(lt1.val.AuxInt)&mask == mask) ||
-			(lt2.tag == constant && uint64(lt2.val.AuxInt)&mask == mask) {
-			return lattice{constant, logosConstInt(t.f, val.Type, -1)}
-		}
-	}
-	return lattice{bottom, nil}
+	return lattice{top, nil}
 }

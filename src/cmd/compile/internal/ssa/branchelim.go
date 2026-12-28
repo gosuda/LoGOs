@@ -114,7 +114,7 @@ func elimIf(f *Func, loadAddr *sparseSet, dom *Block) bool {
 	// See if dom is an If with one arm that
 	// is trivial and succeeded by the other
 	// successor of dom.
-	if dom.Kind != BlockIf || dom.Likely != BranchUnknown {
+	if dom.Kind != BlockIf || dom.Likely != BranchUnknown || logosIsCPUFeatureBranch(dom) {
 		return false
 	}
 	var simple, post *Block
@@ -306,7 +306,7 @@ func elimIfElse(f *Func, loadAddr *sparseSet, b *Block) bool {
 	// See if 'b' ends in an if/else: it should
 	// have two successors, both of which are BlockPlain
 	// and succeeded by the same block.
-	if b.Kind != BlockIf || b.Likely != BranchUnknown {
+	if b.Kind != BlockIf || b.Likely != BranchUnknown || logosIsCPUFeatureBranch(b) {
 		return false
 	}
 	yes, no := b.Succs[0].Block(), b.Succs[1].Block()

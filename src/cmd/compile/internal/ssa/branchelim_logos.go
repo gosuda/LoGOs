@@ -4,6 +4,45 @@
 
 package ssa
 
+import (
+	"cmd/internal/obj"
+	"strings"
+)
+
+// logosIsCPUFeatureBranch reports whether b branches directly on a runtime or
+// internal/cpu hardware-capability flag, which must never be speculatively fused.
+func logosIsCPUFeatureBranch(b *Block) bool {
+	if b.Kind != BlockIf || len(b.Controls) == 0 {
+		return false
+	}
+	c := b.Controls[0]
+	if c.Op == OpNot {
+		c = c.Args[0]
+	}
+	if c.Op == OpHasCPUFeature {
+		return true
+	}
+	if c.Op != OpLoad || len(c.Args) == 0 {
+		return false
+	}
+	p := c.Args[0]
+	if p.Op == OpOffPtr && len(p.Args) > 0 {
+		p = p.Args[0]
+	}
+	if p.Op != OpAddr {
+		return false
+	}
+	sym, ok := p.Aux.(*obj.LSym)
+	if !ok || sym == nil {
+		return false
+	}
+	return strings.HasPrefix(sym.Name, "internal/cpu.") ||
+		strings.HasPrefix(sym.Name, "runtime.x86Has") ||
+		strings.HasPrefix(sym.Name, "runtime.arm") ||
+		strings.HasPrefix(sym.Name, "runtime.loong64Has") ||
+		strings.HasPrefix(sym.Name, "runtime.riscv64Has")
+}
+
 // logosBranchElimValueCount counts real speculative instructions in b,
 // excluding zero-code inline markers and SSA copies at O2 and O3.
 func logosBranchElimValueCount(b *Block) int {
