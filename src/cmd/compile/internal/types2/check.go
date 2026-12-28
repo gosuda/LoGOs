@@ -308,14 +308,10 @@ func NewChecker(conf *Config, pkg *Package, info *Info) *Checker {
 
 	// make sure we have an info struct
 	if info == nil {
-		info = &Info{
-			Types:      make(map[syntax.Expr]TypeAndValue),
-			Defs:       make(map[*syntax.Name]Object),
-			Uses:       make(map[*syntax.Name]Object),
-			Selections: make(map[*syntax.SelectorExpr]*Selection),
-			Implicits:  make(map[syntax.Node]Object),
-			Scopes:     make(map[syntax.Node]*Scope),
-			Instances:  make(map[*syntax.Name]Instance),
+		info = new(Info)
+		if conf.Logos {
+			info.Uses = make(map[*syntax.Name]Object)
+			info.Instances = make(map[*syntax.Name]Instance)
 		}
 	}
 
