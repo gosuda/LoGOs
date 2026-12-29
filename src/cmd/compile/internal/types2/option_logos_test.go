@@ -6,11 +6,40 @@ package types2_test
 
 import (
 	"cmd/compile/internal/syntax"
+	"slices"
 	"strings"
 	"testing"
 
 	. "cmd/compile/internal/types2"
 )
+
+func TestLogosOptionalMethodSelection(t *testing.T) {
+	const src = `package p
+type Inner struct{}
+func (Inner) Value() int { return 1 }
+type Outer struct{ *Inner }
+func f(v Outer?) { _ = v?.Value() }
+`
+	file, err := syntax.Parse(syntax.NewFileBase("p.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info := &Info{Selections: make(map[*syntax.SelectorExpr]*Selection)}
+	conf := Config{Logos: true}
+	pkg, err := conf.Check("p", []*syntax.File{file}, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Selections) != 1 {
+		t.Fatalf("got %d selections, want 1", len(info.Selections))
+	}
+	for _, sel := range info.Selections {
+		if sel.Kind() != MethodVal || !sel.Indirect() || sel.Recv() != pkg.Scope().Lookup("Outer").Type() ||
+			sel.Obj().Name() != "Value" || !slices.Equal(sel.Index(), []int{0, 0}) {
+			t.Errorf("unexpected selection %v, indirect %v, index %v", sel, sel.Indirect(), sel.Index())
+		}
+	}
+}
 
 func TestLogosOptionalImportedReservedSelectors(t *testing.T) {
 	depFile := mustParse(`package dep
