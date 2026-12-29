@@ -7,8 +7,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { schedule, summarizeOrder } from "./order-diagnostic.mjs";
-import { loadCampaign } from "./retained.mjs";
+import { schedule, summarizeOrder, summarizePhases } from "./order-diagnostic.mjs";
+import { loadCampaign, retainedCampaign } from "./retained.mjs";
 
 const phases = ["baseline", "candidate", "integration"];
 
@@ -68,4 +68,32 @@ test("loadCampaign rejects a digest mismatch before extracting anything", async 
   await writeFile(archive, "not a ZIP");
   await assert.rejects(loadCampaign(archive, scratch), /sha-?256|digest/i);
   assert.deepEqual(await readdir(scratch), []);
+});
+
+test("archive digest selects the source revision and rejected rows together", () => {
+  const checks = [
+    ["e144f950667cc56d922759d45c69ad32fa476994eec15e2f9bc69ad079046177",
+      18002155770, "8a2c6dbb", ["Nocallback", "LateContract", "SpanLookup"]],
+    ["eea3567f45a6689de60bc7f7f447d55c1afc8fe13a2259ec1af49d642d70ce77",
+      18096437079, "c0f3f94d", ["Nocallback", "LateContract"]],
+    ["37cb7a24dac18f6b8d21f66ccc83a705a9dadf9b8c671f74b1228f092c2a72ea",
+      18099504021, "df690b07", ["SpanLookup"]],
+  ];
+  for (const [digest, artifact, head, rows] of checks) {
+    const campaign = retainedCampaign(digest);
+    assert.equal(campaign.artifact, artifact);
+    assert.equal(campaign.revision.slice(0, 8), head);
+    assert.deepEqual(campaign.rejected.map((name) => name.slice("BenchmarkCgoOpt".length)), rows);
+    assert.throws(() => retainedCampaign(digest.slice(0, 63)), /SHA-256/);
+  }
+});
+
+test("phase medians exclude warmups and reject missing samples", () => {
+  const samples = schedule().map((entry) => {
+    const value = entry.kind === "warmup" ? 999 : 100 * phases.indexOf(entry.phase) + entry.block;
+    return { ...entry, nanoseconds: value, wallSeconds: value / 2 };
+  });
+  assert.deepEqual(summarizePhases(samples), phases.map((phase, i) =>
+    ({ phase, samples: 12, medianNs: 100 * i + 6.5, medianWallSeconds: 50 * i + 3.25 })));
+  assert.throws(() => summarizePhases(samples.slice(0, -1)), /incomplete/);
 });

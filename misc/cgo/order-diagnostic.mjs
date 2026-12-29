@@ -29,13 +29,25 @@ export function schedule() {
   return [...blocks("warmup", rotations), ...blocks("measured", [...orders, ...orders])];
 }
 
+function medians(cell) {
+  return { samples: cell.length, medianNs: median(cell.map((s) => s.nanoseconds)),
+    medianWallSeconds: median(cell.map((s) => s.wallSeconds)) };
+}
+
+export function summarizePhases(samples) {
+  return phases.map((phase) => {
+    const cell = samples.filter((s) => s.kind === "measured" && s.phase === phase);
+    if (cell.length !== 12) throw new Error(`incomplete measurements for ${phase}`);
+    return { phase, ...medians(cell) };
+  });
+}
+
 export function summarizeOrder(samples) {
   const measured = samples.filter((sample) => sample.kind === "measured");
   return phases.flatMap((phase) => [1, 2, 3].map((position) => {
     const cell = measured.filter((s) => s.phase === phase && s.position === position);
     if (cell.length !== 4) throw new Error(`incomplete measurements for ${phase} at position ${position}`);
-    return { phase, position, samples: cell.length, medianNs: median(cell.map((s) => s.nanoseconds)),
-      medianWallSeconds: median(cell.map((s) => s.wallSeconds)) };
+    return { phase, position, ...medians(cell) };
   }));
 }
 
@@ -132,7 +144,10 @@ async function main(argv) {
       for (const entry of entries) {
         samples.push(await invoke(row, entry, context));
       }
-      if (!smoke) row.positions = summarizeOrder(samples);
+      if (!smoke) {
+        row.positions = summarizeOrder(samples);
+        row.phases = summarizePhases(samples);
+      }
       rows.push(row);
     }
     await writeFile(join(directory, "summary.json"), JSON.stringify({ ...label, rows }, null, 2) + "\n");
