@@ -7,6 +7,8 @@ package ld
 import (
 	"cmd/internal/objabi"
 	"flag"
+	"os"
+	"os/exec"
 	"strings"
 
 	"cmd/link/internal/loader"
@@ -14,6 +16,69 @@ import (
 )
 
 var flagLogosSymstrip = flag.Bool("logos.symstrip", false, "prune compiler-synthetic non-text metadata symbols from OS symbol tables")
+
+// LogosOmitWasmProducerSec reports whether optional WebAssembly "producers"
+// custom toolchain-identification metadata should be omitted.
+func LogosOmitWasmProducerSec() bool {
+	return *FlagS || *flagLogosSymstrip
+}
+
+func logosMustPreserveHostSymtab(ctxt *Link) bool {
+	if ctxt == nil {
+		return false
+	}
+	if ctxt.linkShared || ctxt.canUsePlugins || len(ctxt.Shlibs) > 0 || (ctxt.Loaded && ctxt.DynlinkingGo()) {
+		return true
+	}
+	switch ctxt.BuildMode {
+	case BuildModePlugin, BuildModeShared, BuildModeCArchive:
+		return true
+	}
+	return false
+}
+
+// logosDarwinHostlinkStripArgs returns external linker flags for Darwin when
+// symbol table suppression (-s) is active. Because -s implies -w, combineDwarf
+// is disabled on Darwin, so passing -Wl,-S ensures ld suppresses STAB debug
+// entries directly during external linking.
+func logosDarwinHostlinkStripArgs(ctxt *Link) []string {
+	if ctxt == nil || ctxt.HeadType != objabi.Hdarwin {
+		return nil
+	}
+	if (!*FlagS && !debug_s) || logosMustPreserveHostSymtab(ctxt) {
+		return nil
+	}
+	return []string{"-Wl,-S"}
+}
+
+// logosDarwinHostlinkPostStrip runs `strip -S -x` on Darwin external links when
+// -s (debug_s) disabled combineDwarf, removing non-global local symbols before
+// UUID rewriting and Mach-O code signing while preserving dynamically exported
+// symbols.
+func logosDarwinHostlinkPostStrip(ctxt *Link, combineDwarf bool) {
+	if ctxt == nil || ctxt.HeadType != objabi.Hdarwin || combineDwarf {
+		return
+	}
+	if (!*FlagS && !debug_s) || logosMustPreserveHostSymtab(ctxt) {
+		return
+	}
+	stripCmd := ctxt.findExtLinkTool("strip")
+	if _, err := exec.LookPath(stripCmd); err != nil {
+		return
+	}
+	stripArgs := []string{"-S", "-x", *flagOutfile}
+	if ctxt.Debugvlog != 0 {
+		ctxt.Logf("host link strip: %q", stripCmd)
+		for _, v := range stripArgs {
+			ctxt.Logf(" %q", v)
+		}
+		ctxt.Logf("\n")
+	}
+	cmd := exec.Command(stripCmd, stripArgs...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		Exitf("%s: running strip failed: %v\n%s\n%s", os.Args[0], err, cmd, out)
+	}
+}
 
 func logosIsFIPSSymName(name string) bool {
 	if !strings.HasPrefix(name, "go:") {
@@ -43,11 +108,84 @@ func logosIsPreservedSymName(name string) bool {
 		strings.HasPrefix(name, "go:plugin.")
 }
 
+// logosSymLocalName returns the package-local portion of a Go linker symbol
+// name after stripping its objabi.PathToPrefix-encoded package prefix and
+// separating dot. Because objabi.PathToPrefix leaves '/' unescaped and escapes
+// every '.' in the final path element as "%2e", the first '.' after the last
+// package-path '/' (prior to any '[...]' type-argument list) marks the
+// package/symbol boundary even when earlier path segments contain dots such as
+// "example.com/a..dict/pkg.Counter".
+func logosSymLocalName(name, pkg string) string {
+	if pkg != "" {
+		prefix := objabi.PathToPrefix(pkg)
+		if len(name) > len(prefix) && strings.HasPrefix(name, prefix) && name[len(prefix)] == '.' {
+			return name[len(prefix)+1:]
+		}
+	}
+	head := name
+	if br := strings.IndexByte(head, '['); br >= 0 {
+		head = head[:br]
+	}
+	afterSlash := name
+	if slash := strings.LastIndexByte(head, '/'); slash >= 0 {
+		afterSlash = name[slash+1:]
+	}
+	dot := strings.IndexByte(afterSlash, '.')
+	if dot <= 0 {
+		return ""
+	}
+	return afterSlash[dot+1:]
+}
+
+func logosStripTypeArgBrackets(s string) string {
+	if strings.IndexByte(s, '[') < 0 {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 {
+				b.WriteByte(s[i])
+			}
+		}
+	}
+	return b.String()
+}
+
+func logosHasSyntheticDoubleDotMarker(local string) bool {
+	if local == "" {
+		return false
+	}
+	if local == ".inittask" ||
+		strings.HasPrefix(local, ".stmp_") ||
+		strings.HasPrefix(local, ".dict") ||
+		strings.HasPrefix(local, ".typeAssert.") ||
+		strings.HasPrefix(local, ".interfaceSwitch.") ||
+		strings.HasPrefix(local, ".gobytes.") {
+		return true
+	}
+	clean := logosStripTypeArgBrackets(local)
+	return strings.Contains(clean, "..stmp_") ||
+		strings.Contains(clean, "..dict") ||
+		strings.Contains(clean, "..typeAssert.") ||
+		strings.Contains(clean, "..interfaceSwitch.") ||
+		strings.Contains(clean, "..gobytes.")
+}
+
 // logosShouldPruneSyntheticDataSym reports whether a non-text symbol is a
 // compiler- or linker-generated metadata record identified by non-identifier
 // symbol syntax (such as "type:*", "go:itab.*", "go:func.*"/"go:funcdesc",
-// "go:string.*", "go:map.*", "*·f", "..stmp_", "..inittask", "..dict",
-// "..typeAssert.", "..interfaceSwitch.", "..gobytes.", content-hashed
+// "go:string.*", "go:map.*", "*·f", package-local "..stmp_", "..inittask",
+// "..dict", "..typeAssert.", "..interfaceSwitch.", "..gobytes.", content-hashed
 // "$f32."/"$f64."/"$i32."/"$i64."/"$i128." literal pools, or content-hashed
 // "gclocals·"/"gcargs·" bitmaps) rather than a user-declared package global or
 // runtime/buildinfo/FIPS marker.
@@ -55,7 +193,10 @@ func logosIsPreservedSymName(name string) bool {
 // Compiler-emitted descriptors using reserved `:`/`·`/`..` syntax (such as
 // `..stmp_*`, `..dict*`, `..typeAssert.*`, and `..interfaceSwitch.*`) often
 // carry an Aux GoType for linker GC-mask generation, which is unaffected by
-// AttrNotInSymbolTable; those are pruned regardless of hasGoType.
+// AttrNotInSymbolTable; those are pruned regardless of hasGoType, matching
+// double-dot markers strictly on the symbol's package-local name so import-path
+// segments containing `..` (e.g. `example.com/a..dict/pkg.Counter`) are never
+// misclassified.
 //
 // Per-function metadata symbols whose names use ordinary single-dot suffixes
 // (such as ".arginfo0", ".wrapnil", ".stkobj", or ".opendefer") are never
@@ -63,6 +204,10 @@ func logosIsPreservedSymName(name string) bool {
 // `pkg.arginfo0`; those are pruned exclusively via object-file Aux provenance
 // on ctxt.Textp functions in logosCollectFuncMetadataAuxSyms.
 func logosShouldPruneSyntheticDataSym(name string, st sym.SymKind, contentHashed, hasGoType bool) bool {
+	return logosShouldPruneSyntheticDataSymInPkg(name, "", st, contentHashed, hasGoType)
+}
+
+func logosShouldPruneSyntheticDataSymInPkg(name, pkg string, st sym.SymKind, contentHashed, hasGoType bool) bool {
 	if st.IsText() || logosIsPreservedSymName(name) {
 		return false
 	}
@@ -78,12 +223,7 @@ func logosShouldPruneSyntheticDataSym(name string, st sym.SymKind, contentHashed
 		strings.HasSuffix(name, "·f") {
 		return true
 	}
-	if isStaticTmp(name) ||
-		strings.HasSuffix(name, "..inittask") ||
-		strings.Contains(name, "..dict") ||
-		strings.Contains(name, "..typeAssert.") ||
-		strings.Contains(name, "..interfaceSwitch.") ||
-		strings.Contains(name, "..gobytes.") {
+	if logosHasSyntheticDoubleDotMarker(logosSymLocalName(name, pkg)) {
 		return true
 	}
 	if hasGoType || st != sym.SRODATA {
@@ -329,8 +469,9 @@ func (ctxt *Link) logosPruneSyntheticSymtab() {
 		}
 		hasGoType := ldr.SymGoType(s) != 0
 		_, isAux := funcAux[s]
-		isCompilerLocal := isExt && ldr.IsFileLocal(s) && !ldr.IsFromAssembly(s) && ldr.SymPkg(s) != ""
-		if !(isAux && !hasGoType) && !(isCompilerLocal && !hasGoType) && !logosShouldPruneSyntheticDataSym(name, st, ldr.LogosIsContentAddressable(s), hasGoType) {
+		pkg := ldr.SymPkg(s)
+		isCompilerLocal := isExt && ldr.IsFileLocal(s) && !ldr.IsFromAssembly(s) && pkg != ""
+		if !(isAux && !hasGoType) && !(isCompilerLocal && !hasGoType) && !logosShouldPruneSyntheticDataSymInPkg(name, pkg, st, ldr.LogosIsContentAddressable(s), hasGoType) {
 			continue
 		}
 

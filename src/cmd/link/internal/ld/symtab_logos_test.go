@@ -5,6 +5,7 @@
 package ld
 
 import (
+	"cmd/internal/objabi"
 	"internal/platform"
 	"internal/testenv"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,6 +23,7 @@ import (
 func TestLogosShouldPruneSyntheticDataSym(t *testing.T) {
 	type tc struct {
 		name          string
+		pkg           string
 		st            sym.SymKind
 		contentHashed bool
 		hasGoType     bool
@@ -28,93 +31,164 @@ func TestLogosShouldPruneSyntheticDataSym(t *testing.T) {
 	}
 	cases := []tc{
 		// Compiler- and linker-generated type/itab/func/string/map/closure records.
-		{"type:*", sym.STYPE, false, false, true},
-		{"type:main.Widget", sym.SRODATA, false, false, true},
-		{"type:.namedata.*main.Widget", sym.SRODATA, true, false, true},
-		{"type:.importpath.example.com/pkg.", sym.SRODATA, false, false, true},
-		{"type:.gcmask.main.Widget", sym.SNOPTRBSS, false, false, true},
-		{"go:itab.main.Widget,main.Runner", sym.SRODATA, false, false, true},
-		{"go:func.*", sym.SPCLNTAB, false, false, true},
-		{"go:funcdesc", sym.SGOFUNC, false, false, true},
-		{"go:func.example", sym.SRODATA, false, false, true},
-		{"go:string.*", sym.SGOSTRING, false, false, true},
-		{"go:string.abc", sym.SRODATA, true, false, true},
-		{"go:map.zero", sym.SRODATA, false, false, true},
-		{"go:main.inittasks", sym.SNOPTRDATA, false, false, true},
-		{"go:runtime.inittasks", sym.SNOPTRDATA, false, false, true},
-		{"main.fn·f", sym.SGOFUNC, false, false, true},
+		{"type:*", "", sym.STYPE, false, false, true},
+		{"type:main.Widget", "", sym.SRODATA, false, false, true},
+		{"type:.namedata.*main.Widget", "", sym.SRODATA, true, false, true},
+		{"type:.importpath.example.com/pkg.", "", sym.SRODATA, false, false, true},
+		{"type:.gcmask.main.Widget", "", sym.SNOPTRBSS, false, false, true},
+		{"go:itab.main.Widget,main.Runner", "", sym.SRODATA, false, false, true},
+		{"go:func.*", "", sym.SPCLNTAB, false, false, true},
+		{"go:funcdesc", "", sym.SGOFUNC, false, false, true},
+		{"go:func.example", "", sym.SRODATA, false, false, true},
+		{"go:string.*", "", sym.SGOSTRING, false, false, true},
+		{"go:string.abc", "", sym.SRODATA, true, false, true},
+		{"go:map.zero", "", sym.SRODATA, false, false, true},
+		{"go:main.inittasks", "", sym.SNOPTRDATA, false, false, true},
+		{"go:runtime.inittasks", "", sym.SNOPTRDATA, false, false, true},
+		{"main.fn·f", "main", sym.SGOFUNC, false, false, true},
 
 		// Text functions (including generated equality/hash functions) are NEVER pruned.
-		{"type:.eq.main.Widget", sym.STEXT, false, false, false},
-		{"type:.eq.SS", sym.STEXT, false, false, false},
-		{"type:.hash.main.Widget", sym.STEXT, false, false, false},
-		{"main.TargetFunc", sym.STEXT, false, false, false},
+		{"type:.eq.main.Widget", "", sym.STEXT, false, false, false},
+		{"type:.eq.SS", "", sym.STEXT, false, false, false},
+		{"type:.hash.main.Widget", "", sym.STEXT, false, false, false},
+		{"main.TargetFunc", "main", sym.STEXT, false, false, false},
 
-		// Double-dot compiler-synthetic descriptors (with or without Aux GoType).
-		{"main..stmp_0", sym.SRODATA, false, false, true},
-		{"main..stmp_typed", sym.SDATA, false, true, true},
-		{"runtime..stmp_42", sym.SDATA, false, true, true},
-		{"example.com/pkg..stmp_42", sym.SNOPTRDATA, false, false, true},
-		{"example.com/pkg..inittask", sym.SNOPTRDATA, false, false, true},
-		{"example.com/pkg.generic..dict.int", sym.SRODATA, false, true, true},
-		{"main..typeAssert.0", sym.SDATA, false, true, true},
-		{"fmt..interfaceSwitch.1", sym.SDATA, false, true, true},
-		{"runtime..interfaceSwitch.0", sym.SDATA, false, true, true},
-		{"runtime..gobytes.2", sym.SNOPTRDATA, false, false, true},
+		// Double-dot compiler-synthetic descriptors (with or without Aux GoType,
+		// including inside packages whose import paths also contain `..`).
+		{"main..stmp_0", "main", sym.SRODATA, false, false, true},
+		{"main..stmp_typed", "main", sym.SDATA, false, true, true},
+		{"runtime..stmp_42", "runtime", sym.SDATA, false, true, true},
+		{"example.com/pkg..stmp_42", "example.com/pkg", sym.SNOPTRDATA, false, false, true},
+		{"example.com/a..dict/pkg..stmp_42", "example.com/a..dict/pkg", sym.SNOPTRDATA, false, true, true},
+		{"example.com/pkg..inittask", "example.com/pkg", sym.SNOPTRDATA, false, false, true},
+		{"example.com/a..dict/pkg..inittask", "example.com/a..dict/pkg", sym.SNOPTRDATA, false, false, true},
+		{"example.com/pkg.generic..dict.int", "example.com/pkg", sym.SRODATA, false, true, true},
+		{"example.com/a..dict/pkg.generic..dict.int", "example.com/a..dict/pkg", sym.SRODATA, false, true, true},
+		{"main.(*Box[example.com/a..dict/pkg.Item]).Run..dict", "main", sym.SRODATA, false, true, true},
+		{"main..typeAssert.0", "main", sym.SDATA, false, true, true},
+		{"fmt..interfaceSwitch.1", "fmt", sym.SDATA, false, true, true},
+		{"runtime..interfaceSwitch.0", "runtime", sym.SDATA, false, true, true},
+		{"runtime..gobytes.2", "runtime", sym.SNOPTRDATA, false, false, true},
 
 		// Content-addressable Hashed64 / Hashed literal pools and GC bitmaps.
-		{"$f64.3ff0000000000000", sym.SRODATA, true, false, true},
-		{"$f32.3f800000", sym.SRODATA, true, false, true},
-		{"$i32.0000002a", sym.SRODATA, true, false, true},
-		{"$i64.000000000000002a", sym.SRODATA, true, false, true},
-		{"$i128.0000000000000000000000000000002a", sym.SRODATA, true, false, true},
-		{"gclocals·1234abcd", sym.SRODATA, true, false, true},
-		{"gcargs·5678ef01", sym.SRODATA, true, false, true},
+		{"$f64.3ff0000000000000", "", sym.SRODATA, true, false, true},
+		{"$f32.3f800000", "", sym.SRODATA, true, false, true},
+		{"$i32.0000002a", "", sym.SRODATA, true, false, true},
+		{"$i64.000000000000002a", "", sym.SRODATA, true, false, true},
+		{"$i128.0000000000000000000000000000002a", "", sym.SRODATA, true, false, true},
+		{"gclocals·1234abcd", "", sym.SRODATA, true, false, true},
+		{"gcargs·5678ef01", "", sym.SRODATA, true, false, true},
 
-		// User globals whose names share suffixes or package segments with compiler
-		// metadata must NEVER be pruned by name without goobj.Aux provenance.
-		{"main.arginfo0", sym.SNOPTRDATA, false, false, false},
-		{"main.arginfo0", sym.SRODATA, false, false, false},
-		{"main.arginfo1", sym.SRODATA, false, false, false},
-		{"main.argliveinfo", sym.SRODATA, false, false, false},
-		{"main.wrapnil", sym.SNOPTRDATA, false, false, false},
-		{"main.stkobj", sym.SDATA, false, false, false},
-		{"main.opendefer", sym.SBSS, false, false, false},
-		{"example.com/dict.DefaultTable", sym.SRODATA, false, false, false},
-		{"example.com/map/init.Value", sym.SRODATA, false, false, false},
-		{"gclocals.UserTable", sym.SRODATA, false, false, false},
-		{"gcargs.UserTable", sym.SRODATA, false, false, false},
-		{"$f64.not_content_hashed", sym.SRODATA, false, false, false},
-		{"$f64.3ff0000000000000", sym.SRODATA, true, true, false},
-		{"$f64.3ff0000000000000", sym.SDATA, true, false, false},
+		// User globals whose names or package import-path segments share suffixes or
+		// double-dot substrings with compiler metadata must NEVER be pruned.
+		{"main.arginfo0", "main", sym.SNOPTRDATA, false, false, false},
+		{"main.arginfo0", "main", sym.SRODATA, false, false, false},
+		{"main.arginfo1", "main", sym.SRODATA, false, false, false},
+		{"main.argliveinfo", "main", sym.SRODATA, false, false, false},
+		{"main.wrapnil", "main", sym.SNOPTRDATA, false, false, false},
+		{"main.stkobj", "main", sym.SDATA, false, false, false},
+		{"main.opendefer", "main", sym.SBSS, false, false, false},
+		{"example.com/dict.DefaultTable", "example.com/dict", sym.SRODATA, false, false, false},
+		{"example.com/a..dict/pkg.Counter", "example.com/a..dict/pkg", sym.SNOPTRDATA, false, true, false},
+		{"example.com/a..dict/pkg.Counter", "", sym.SNOPTRDATA, false, false, false},
+		{"example.com/a..stmp_0/pkg.Counter", "example.com/a..stmp_0/pkg", sym.SNOPTRDATA, false, true, false},
+		{"example.com/a..inittask/pkg.Counter", "example.com/a..inittask/pkg", sym.SNOPTRDATA, false, true, false},
+		{"example.com/a..typeAssert.0/pkg.Counter", "example.com/a..typeAssert.0/pkg", sym.SDATA, false, true, false},
+		{"example.com/a..interfaceSwitch.0/pkg.Counter", "example.com/a..interfaceSwitch.0/pkg", sym.SDATA, false, true, false},
+		{"example.com/a..gobytes.0/pkg.Counter", "example.com/a..gobytes.0/pkg", sym.SNOPTRDATA, false, true, false},
+		{objabi.PathToPrefix("example.com/sub..dict") + ".Counter", "example.com/sub..dict", sym.SNOPTRDATA, false, true, false},
+		{objabi.PathToPrefix("example.com/sub..dict") + ".Counter", "", sym.SNOPTRDATA, false, true, false},
+		{"example.com/map/init.Value", "example.com/map/init", sym.SRODATA, false, false, false},
+		{"gclocals.UserTable", "gclocals", sym.SRODATA, false, false, false},
+		{"gcargs.UserTable", "gcargs", sym.SRODATA, false, false, false},
+		{"$f64.not_content_hashed", "", sym.SRODATA, false, false, false},
+		{"$f64.3ff0000000000000", "", sym.SRODATA, true, true, false},
+		{"$f64.3ff0000000000000", "", sym.SDATA, true, false, false},
 
 		// Runtime, buildinfo, FIPS-140, link, and plugin markers are always preserved.
-		{"main.GlobalCounter", sym.SNOPTRDATA, false, true, false},
-		{"runtime.buildVersion", sym.SRODATA, false, false, false},
-		{"runtime.modinfo", sym.SRODATA, false, false, false},
-		{"runtime.pclntab", sym.SRODATA, false, false, false},
-		{"runtime.data", sym.SDATA, false, false, false},
-		{"runtime..inittask", sym.SNOPTRDATA, false, false, false},
-		{"go:buildid", sym.SRODATA, false, false, false},
-		{"go:buildinfo", sym.SDATA, false, false, false},
-		{"go:buildinfo.ref", sym.SRODATA, false, false, false},
-		{"go:fipsinfo", sym.SDATA, false, false, false},
-		{"go:textfipsstart", sym.SRODATA, false, false, false},
-		{"go:textfipsend", sym.SRODATA, false, false, false},
-		{"go:rodatafipsstart", sym.SRODATA, false, false, false},
-		{"go:rodatafipsend", sym.SRODATA, false, false, false},
-		{"go:noptrdatafipsstart", sym.SNOPTRDATA, false, false, false},
-		{"go:noptrdatafipsend", sym.SNOPTRDATA, false, false, false},
-		{"go:datafipsstart", sym.SDATA, false, false, false},
-		{"go:datafipsend", sym.SDATA, false, false, false},
-		{"go:link.abihashbytes", sym.SRODATA, false, false, false},
-		{"go:plugin.tabs", sym.SRODATA, false, false, false},
+		{"main.GlobalCounter", "main", sym.SNOPTRDATA, false, true, false},
+		{"runtime.buildVersion", "runtime", sym.SRODATA, false, false, false},
+		{"runtime.modinfo", "runtime", sym.SRODATA, false, false, false},
+		{"runtime.pclntab", "runtime", sym.SRODATA, false, false, false},
+		{"runtime.data", "runtime", sym.SDATA, false, false, false},
+		{"runtime..inittask", "runtime", sym.SNOPTRDATA, false, false, false},
+		{"go:buildid", "", sym.SRODATA, false, false, false},
+		{"go:buildinfo", "", sym.SDATA, false, false, false},
+		{"go:buildinfo.ref", "", sym.SRODATA, false, false, false},
+		{"go:fipsinfo", "", sym.SDATA, false, false, false},
+		{"go:textfipsstart", "", sym.SRODATA, false, false, false},
+		{"go:textfipsend", "", sym.SRODATA, false, false, false},
+		{"go:rodatafipsstart", "", sym.SRODATA, false, false, false},
+		{"go:rodatafipsend", "", sym.SRODATA, false, false, false},
+		{"go:noptrdatafipsstart", "", sym.SNOPTRDATA, false, false, false},
+		{"go:noptrdatafipsend", "", sym.SNOPTRDATA, false, false, false},
+		{"go:datafipsstart", "", sym.SDATA, false, false, false},
+		{"go:datafipsend", "", sym.SDATA, false, false, false},
+		{"go:link.abihashbytes", "", sym.SRODATA, false, false, false},
+		{"go:plugin.tabs", "", sym.SRODATA, false, false, false},
 	}
 	for _, c := range cases {
+		if got := logosShouldPruneSyntheticDataSymInPkg(c.name, c.pkg, c.st, c.contentHashed, c.hasGoType); got != c.want {
+			t.Errorf("logosShouldPruneSyntheticDataSymInPkg(%q, pkg=%q, %v, hashed=%v, typed=%v) = %v, want %v",
+				c.name, c.pkg, c.st, c.contentHashed, c.hasGoType, got, c.want)
+		}
 		if got := logosShouldPruneSyntheticDataSym(c.name, c.st, c.contentHashed, c.hasGoType); got != c.want {
 			t.Errorf("logosShouldPruneSyntheticDataSym(%q, %v, hashed=%v, typed=%v) = %v, want %v",
 				c.name, c.st, c.contentHashed, c.hasGoType, got, c.want)
 		}
+	}
+}
+
+func TestLogosOmitWasmProducerSec(t *testing.T) {
+	oldS, oldSym := *FlagS, *flagLogosSymstrip
+	t.Cleanup(func() {
+		*FlagS, *flagLogosSymstrip = oldS, oldSym
+	})
+
+	*FlagS, *flagLogosSymstrip = false, false
+	if LogosOmitWasmProducerSec() {
+		t.Fatal("expected false when neither -s nor -logos.symstrip is set")
+	}
+
+	*FlagS, *flagLogosSymstrip = false, true
+	if !LogosOmitWasmProducerSec() {
+		t.Fatal("expected true when -logos.symstrip is set")
+	}
+
+	*FlagS, *flagLogosSymstrip = true, false
+	if !LogosOmitWasmProducerSec() {
+		t.Fatal("expected true when -s is set")
+	}
+}
+
+func TestLogosDarwinHostlinkStripArgs(t *testing.T) {
+	oldS, oldDebugS := *FlagS, debug_s
+	t.Cleanup(func() {
+		*FlagS, debug_s = oldS, oldDebugS
+	})
+
+	darwin := &Link{HeadType: objabi.Hdarwin, BuildMode: BuildModeExe}
+	linux := &Link{HeadType: objabi.Hlinux, BuildMode: BuildModeExe}
+	plugin := &Link{HeadType: objabi.Hdarwin, BuildMode: BuildModePlugin}
+	carchive := &Link{HeadType: objabi.Hdarwin, BuildMode: BuildModeCArchive}
+
+	*FlagS, debug_s = false, false
+	if got := logosDarwinHostlinkStripArgs(darwin); len(got) != 0 {
+		t.Fatalf("unstripped darwin args = %v, want empty", got)
+	}
+
+	*FlagS, debug_s = true, false
+	if got := logosDarwinHostlinkStripArgs(darwin); !slices.Equal(got, []string{"-Wl,-S"}) {
+		t.Fatalf("stripped darwin args = %v, want [-Wl,-S]", got)
+	}
+	if got := logosDarwinHostlinkStripArgs(linux); len(got) != 0 {
+		t.Fatalf("linux args = %v, want empty", got)
+	}
+	if got := logosDarwinHostlinkStripArgs(plugin); len(got) != 0 {
+		t.Fatalf("darwin plugin args = %v, want empty", got)
+	}
+	if got := logosDarwinHostlinkStripArgs(carchive); len(got) != 0 {
+		t.Fatalf("darwin c-archive args = %v, want empty", got)
 	}
 }
 
@@ -153,11 +227,22 @@ func TestLogosSymstripEndToEndInternalAndExternal(t *testing.T) {
 	t.Run("internal", func(t *testing.T) {
 		appDir := filepath.Join(dir, "internalapp")
 		writeFile("internalapp/go.mod", "module example.com/internalstrip\n\ngo 1.27\n")
+		writeFile("internalapp/a..dict/pkg/pkg.go", `package pkg
+
+var Counter = 5
+
+//go:noinline
+func Bump(v int) int {
+	return v + Counter
+}
+`)
 		writeFile("internalapp/main.go", `package main
 
 import (
 	"fmt"
 	"reflect"
+
+	"example.com/internalstrip/a..dict/pkg"
 )
 
 type Greeter interface {
@@ -175,13 +260,13 @@ type Metric[T ~int | ~float64] struct {
 	Val  T
 }
 
-func (m Metric[T]) Greet() string          { return "m:" + m.Name }
+func (m Metric[T]) Greet() string           { return "m:" + m.Name }
 func (m Metric[T]) Scale(x float64) float64 { return x * float64(m.Val) * 3.141592653589793 }
 
 var (
 	arginfo0  = 10
 	wrapnil   = 20
-	stkobj    = 11
+	stkobj    = 6
 	opendefer = 1
 )
 
@@ -221,7 +306,7 @@ func Dispatch(code int, v any) string {
 }
 
 func main() {
-	m := map[KeyPair]int{{Tag: "k", Seq: [2]string{"a", "b"}}: arginfo0 + wrapnil + stkobj + opendefer}
+	m := map[KeyPair]int{{Tag: "k", Seq: [2]string{"a", "b"}}: pkg.Bump(arginfo0 + wrapnil + stkobj + opendefer)}
 	var g Greeter = Metric[float64]{Name: "ok", Val: 1.41421356237}
 	if _, ok := g.(Metric[float64]); !ok {
 		panic("bad assert")
@@ -258,6 +343,7 @@ func main() {
 			`(?m)\smain\.wrapnil$`,
 			`(?m)\smain\.stkobj$`,
 			`(?m)\smain\.opendefer$`,
+			`(?m)\sexample\.com/internalstrip/a\.\.dict/pkg\.Counter$`,
 		} {
 			if !regexp.MustCompile(wantRe).MatchString(nmStrip) {
 				t.Errorf("expected preserved symbol matching %s in internal nm output", wantRe)
@@ -272,7 +358,8 @@ func main() {
 			"$f64.",
 			"$f32.",
 			"..stmp_",
-			"..dict",
+			"TargetFunc..dict",
+			"..inittask",
 			"..typeAssert.",
 			"..interfaceSwitch.",
 			"main.Dispatch.arginfo",
