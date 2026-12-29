@@ -285,7 +285,7 @@ func logosDirectHintsCompileEnv(p *load.Package) (env []string, envKey string, o
 		out = append(out, k+"="+val)
 		fmt.Fprintf(&keyBuf, "%s=%q\n", k, val)
 	}
-	for _, archKey := range []string{"GO386", "GOARM", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOFIPS140", "GODEBUG"} {
+	for _, archKey := range []string{"GO386", "GOARM", "GOMIPS", "GOMIPS64", "GOPPC64", "GORISCV64", "GOWASM", "GOFIPS140", "GODEBUG", "GOCOMPILEDEBUG", "GOSSAHASH"} {
 		fmt.Fprintf(&keyBuf, "%s=%q\n", archKey, os.Getenv(archKey))
 	}
 	return cfg.SelfEnv(out), keyBuf.String(), true

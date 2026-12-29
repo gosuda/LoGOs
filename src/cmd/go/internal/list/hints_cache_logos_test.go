@@ -353,7 +353,14 @@ exit 0
 		t.Fatalf("expected lint policy change to invalidate cache (4 spawns), got %d", countHits())
 	}
 
-	// 6. Overlay-replaced buffer bypasses GOCACHE so ephemeral overlay paths never pollute GOCACHE.
+	// 6. Changing GOCOMPILEDEBUG invalidates cache so debug/inlining settings cannot reuse stale hints.
+	t.Setenv("GOCOMPILEDEBUG", "inlfuncswithclosures=0")
+	_, _ = logosHintsAndDiags(pkg, stage)
+	if countHits() != 5 {
+		t.Fatalf("expected GOCOMPILEDEBUG change to invalidate cache (5 spawns), got %d", countHits())
+	}
+
+	// 7. Overlay-replaced buffer bypasses GOCACHE so ephemeral overlay paths never pollute GOCACHE.
 	overlayFile := filepath.Join(tmp, "overlay_p.go")
 	if err := os.WriteFile(overlayFile, []byte("package p\n\nfunc F() int { return 3 }\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -361,8 +368,8 @@ exit 0
 	overlayReplaces = map[string]string{srcFile: overlayFile}
 	_, _ = logosHintsAndDiags(pkg, stage)
 	_, _ = logosHintsAndDiags(pkg, stage)
-	if countHits() != 6 {
-		t.Fatalf("expected overlay buffer runs to bypass GOCACHE (6 spawns), got %d", countHits())
+	if countHits() != 7 {
+		t.Fatalf("expected overlay buffer runs to bypass GOCACHE (7 spawns), got %d", countHits())
 	}
 	var parsed map[string]any
 	if err := json.Unmarshal(h2, &parsed); err != nil {
