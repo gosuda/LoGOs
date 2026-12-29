@@ -185,33 +185,46 @@ measurement, not the separate hyperfine promotion gate.
 
 ## Unscored cgo order diagnostic
 
-The [retained campaign](https://github.com/gosuda/LoGOs/actions/runs/52169509514/job/161331374163)
-rejected Nocallback, LateContract and SpanLookup. Its candidate and
-integration binaries have identical bytes. The diagnostic compares their
-timings by position in the run order. It does not retry or rescore the gate.
+The order diagnostic replays the rejected rows of a retained campaign.
+Each archive contains byte-identical candidate and integration builds.
+The diagnostic measures how their timings vary with run order. It cannot
+change the original verdict or establish a performance floor.
 
-On same-repository PRs that change the diagnostic, `cgo-order.yml` downloads
-artifact `18002155770`. The loader checks the ZIP digest before extraction.
-Keep the original ZIP for local use after the GitHub artifact expires.
-Missing or changed inputs stop the run. There is no rebuild.
+| Push run | Revision | Artifact | Rejected rows |
+| --- | --- | --- | --- |
+| [52169509514](https://github.com/gosuda/LoGOs/actions/runs/52169509514/job/161331374163) | `8a2c6dbb` | 18002155770 | Nocallback, LateContract, SpanLookup |
+| [52400599100](https://github.com/gosuda/LoGOs/actions/runs/52400599100/job/162099675885) | `c0f3f94d` | 18096437079 | Nocallback, LateContract |
+| [52408292820](https://github.com/gosuda/LoGOs/actions/runs/52408292820/job/162124839368) | `df690b07` | 18099504021 | SpanLookup |
 
-For each rejected row, Depot runs three warmup blocks and 12 measured
-blocks at the original iteration count. Each block runs the baseline,
-candidate and integration once, in sequence. Every six measured blocks
-cover all six orders. Pinning to one logical CPU does not reserve its core.
+On same-repository PRs that change the diagnostic, `cgo-order.yml` uses
+the first archive. To replay a different run locally, choose its artifact
+ID below. The loader selects a campaign by the complete ZIP digest before
+extraction. It checks the revision, rejected rows, frozen work and binary
+hashes. Save each original ZIP before it expires. The loader rejects
+missing or changed inputs and never rebuilds the binaries.
 
+Each row runs three warmup blocks and 12 measured blocks at its original
+iteration count. Each block runs baseline, candidate and integration
+once, in sequence. Every six measured blocks cover all six orders.
 `inputs.json` records the work, hashes, schedule and CPU placement.
-`runs.jsonl` retains each invocation. `summary.json` reports medians by
-phase and position without the warmups.
+`runs.jsonl` keeps each invocation. In `summary.json`, `phases` gives
+medians across all 12 measured blocks and `positions` gives medians
+for each position within a block. Both exclude warmups and report Go
+ns/op and process wall seconds separately.
 
-To check the three binaries on Linux amd64 without measuring a campaign,
-set `RUNNER_TEMP` to a private directory outside the checkout. Use a new
-output directory. Smoke mode runs 1,000 calls per phase and row.
+On Linux amd64, set `RUNNER_TEMP` to a private directory outside the
+checkout. Set `cpu` to an allowed logical CPU. For a controlled comparison,
+reserve the physical core and keep its SMT siblings idle. Pinning alone
+does not reserve a core. Keep runs on shared hosts separate from gate
+evidence.
 
-    gh api repos/gosuda/LoGOs/actions/artifacts/18002155770/zip > "$RUNNER_TEMP/cgo-order.zip"
-    cpu=$(awk '/^Cpus_allowed_list:/ {split($2, ids, /[,-]/); print ids[1]; exit}' /proc/self/status)
-    taskset -c "$cpu" node misc/cgo/order-diagnostic.mjs --smoke \
-      "$RUNNER_TEMP/cgo-order.zip" "$RUNNER_TEMP/cgo-order-smoke"
+    artifact=18096437079
+    archive="$RUNNER_TEMP/$artifact.zip"
+    gh api "repos/gosuda/LoGOs/actions/artifacts/$artifact/zip" > "$archive"
+    taskset -c "$cpu" node misc/cgo/order-diagnostic.mjs "$archive" "$RUNNER_TEMP/replay-$artifact"
+
+Use a new output directory each time. Add `--smoke` before the archive
+path to check 1,000 calls per phase and row without measuring a campaign.
 
 ## Reproduction
 
