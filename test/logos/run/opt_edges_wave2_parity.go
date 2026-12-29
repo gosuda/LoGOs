@@ -54,7 +54,9 @@ func forwardDominatorSubwordAndOverwrite(v1, v2 uint64, branch bool) (uint16, ui
 }
 
 //go:noinline
-func diamondMultiPhiFlags(buf []int, idx int, cond, prevA, prevB bool) (bool, bool, bool, bool, int) {
+func diamondMultiPhiFlags(buf []int, idx int, cond bool, prevMask int) (bool, bool, bool, bool, int) {
+	prevA := prevMask&1 != 0
+	prevB := prevMask&2 != 0
 	seen := false
 	clean := true
 	mergedOr := prevA
@@ -73,7 +75,8 @@ func diamondMultiPhiFlags(buf []int, idx int, cond, prevA, prevB bool) (bool, bo
 }
 
 //go:noinline
-func nestedLoopHoist2D(rows, cols int, a, b, c uint64) uint64 {
+func nestedLoopHoist2D(rows, cols int, a, b uint64) uint64 {
+	c := (a << 1) ^ (b + 17)
 	var acc uint64
 	for i := 0; i < rows; i++ {
 		outerTerm := (a ^ 0x9e3779b97f4a7c15) + b*3
@@ -106,13 +109,15 @@ func correlatedMultiHop(sel int) (int64, uint64) {
 	return (x*2 + 4) - y, ((hi << 8) | lo) & 0x7fff
 }
 
-func isBigEndianHost() bool {
-	x := uint16(0x0102)
-	return *(*byte)(unsafe.Pointer(&x)) == 0x01
+func expectedSubwords(x uint64) (uint16, uint8) {
+	probe := uint16(0x0102)
+	if *(*byte)(unsafe.Pointer(&probe)) == 0x01 {
+		return uint16(x >> 32), uint8(x >> 16)
+	}
+	return uint16(x >> 16), uint8(x >> 40)
 }
 
-func main() {
-	bigEnd := isBigEndianHost()
+func verifyScalarAndForwarding() {
 	wave2SideEffects = 0
 	for i := uint64(0); i < 128; i++ {
 		x := i*0x01030507090b0d0f ^ 0xa55a5aa5f00f0ff0
@@ -121,33 +126,29 @@ func main() {
 		if q1 != 0 || q2 != 3 || r1 != (x&15) || r2 != (x&7) {
 			panic("unsignedDivModEdges mismatch")
 		}
-
 		m16, b5, sum := forwardDominatorSubwordAndOverwrite(x, y+99, i&1 == 0)
-		var want16 uint16
-		var want8 uint8
-		if bigEnd {
-			want16 = uint16(x >> 32)
-			want8 = uint8(x >> 16)
-		} else {
-			want16 = uint16(x >> 16)
-			want8 = uint8(x >> 40)
-		}
+		want16, want8 := expectedSubwords(x)
 		if m16 != want16 || b5 != want8 || sum != (y+99)+(x^0x55aa) {
 			panic("forwardDominatorSubwordAndOverwrite mismatch")
 		}
-
 		d, tag := correlatedMultiHop(int(i))
 		if d != 0 || tag != 0x1234 {
 			panic("correlatedMultiHop mismatch")
 		}
 	}
+	if wave2SideEffects < 128 {
+		panic("wave2SideEffects lost")
+	}
+}
 
+func verifyDiamondMultiPhi() {
 	buf := []int{10, 20, 30}
 	for mask := 0; mask < 8; mask++ {
 		cond := mask&1 != 0
-		prevA := mask&2 != 0
-		prevB := mask&4 != 0
-		seen, clean, mOr, mAndNot, bit := diamondMultiPhiFlags(buf, 1, cond, prevA, prevB)
+		prevMask := mask >> 1
+		prevA := prevMask&1 != 0
+		prevB := prevMask&2 != 0
+		seen, clean, mOr, mAndNot, bit := diamondMultiPhiFlags(buf, 1, cond, prevMask)
 		wantBit := 0
 		if cond {
 			wantBit = 1
@@ -159,18 +160,20 @@ func main() {
 	if buf[1] != 24 {
 		panic("diamondMultiPhiFlags side effect mismatch")
 	}
+}
 
-	// Verify 0-trip outer, 0-trip inner, and full 2D nested loops.
-	if nestedLoopHoist2D(0, 5, 11, 13, 17) != 0 {
+func verifyNestedLoopHoist() {
+	if nestedLoopHoist2D(0, 5, 11, 13) != 0 {
 		panic("nestedLoopHoist2D zero outer rows mismatch")
 	}
-	if nestedLoopHoist2D(5, 0, 11, 13, 17) != 0 {
+	if nestedLoopHoist2D(5, 0, 11, 13) != 0 {
 		panic("nestedLoopHoist2D zero inner cols mismatch")
 	}
-	gotLoop := nestedLoopHoist2D(6, 7, 11, 13, 17)
-	var refAcc uint64
-	a, b, c := uint64(11), uint64(13), uint64(17)
+	gotLoop := nestedLoopHoist2D(6, 7, 11, 13)
+	a, b := uint64(11), uint64(13)
+	c := (a << 1) ^ (b + 17)
 	invRef := ((a^0x9e3779b97f4a7c15)+b*3)*5 + (c ^ (a << 3))
+	var refAcc uint64
 	for i := 0; i < 6; i++ {
 		for j := 0; j < 7; j++ {
 			refAcc += invRef + uint64(i*7+j)
@@ -179,4 +182,10 @@ func main() {
 	if gotLoop != refAcc {
 		panic("nestedLoopHoist2D value mismatch")
 	}
+}
+
+func main() {
+	verifyScalarAndForwarding()
+	verifyDiamondMultiPhi()
+	verifyNestedLoopHoist()
 }
