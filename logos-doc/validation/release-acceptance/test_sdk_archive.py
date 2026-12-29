@@ -58,7 +58,7 @@ class SDKArchiveTests(unittest.TestCase):
                         TESTED_REVISION=self.revision, GITHUB_JOB='sdk', GOENV='off',
                         GOPROXY='off', GOTOOLCHAIN='local')
         self.candidate = Path(self.env.pop('GOROOT', str(ROOT))).resolve()
-        if 'UPROOT1274' in os.environ:
+        if 'UPROOT1274' in self.env:
             upstream = Path(self.env['UPROOT1274']).resolve()
             self.env['PATH'] = os.pathsep.join((str(upstream / 'bin'), self.env['PATH']))
             self.stock = upstream / 'bin/go'
