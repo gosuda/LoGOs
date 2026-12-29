@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { benchmarkRows } from "./check.mjs";
 import { goEnv, root } from "./common.mjs";
-import { median } from "./latency.mjs";
+import { median, paired } from "./latency.mjs";
 import { loadCampaign } from "./retained.mjs";
 
 const execute = promisify(execFile);
@@ -40,6 +40,23 @@ export function summarizePhases(samples) {
     if (cell.length !== 12) throw new Error(`incomplete measurements for ${phase}`);
     return { phase, ...medians(cell) };
   });
+}
+
+// loadCampaign verifies that candidate and integration have identical bytes.
+// Subtract within each block so a slow block affects both sides of the pair.
+export function summarizeControl(samples) {
+  const phaseSamples = (phase) => samples
+    .filter((s) => s.kind === "measured" && s.phase === phase)
+    .map(({ block, nanoseconds }) => ({ index: block, nanoseconds }));
+  const result = paired(phaseSamples("candidate"), phaseSamples("integration"));
+  if (result.pairs !== 12 || result.differences.some((d, i) => d.index !== i + 1)) {
+    throw new Error("incomplete control blocks");
+  }
+  return {
+    pairs: result.pairs, medianDeltaNs: result.medianDifference,
+    medianAbsoluteDeltaNs: median(result.differences.map((d) => Math.abs(d.value))),
+    signs: result.signs,
+  };
 }
 
 export function summarizeOrder(samples) {
@@ -147,6 +164,7 @@ async function main(argv) {
       if (!smoke) {
         row.positions = summarizeOrder(samples);
         row.phases = summarizePhases(samples);
+        row.control = summarizeControl(samples);
       }
       rows.push(row);
     }

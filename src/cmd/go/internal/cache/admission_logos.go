@@ -738,7 +738,8 @@ type optionalSighting struct {
 	modTime time.Time
 }
 
-func (b *optionalBudget) sightingsLocked() ([]optionalSighting, error) {
+// A nil key selects live sightings for all actions.
+func (b *optionalBudget) sightingsLocked(key *ActionID) ([]optionalSighting, error) {
 	dir := filepath.Join(b.dir, optionalPendingDirName)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -753,6 +754,10 @@ func (b *optionalBudget) sightingsLocked() ([]optionalSighting, error) {
 		if err != nil || !live || m.kind != optionalCopySighting {
 			continue
 		}
+		// readOptionalMarker must still expire pending reservations for other keys.
+		if key != nil && m.key != *key {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue
@@ -763,14 +768,12 @@ func (b *optionalBudget) sightingsLocked() ([]optionalSighting, error) {
 }
 
 func (b *optionalBudget) removeSightingsLocked(key ActionID) {
-	sightings, err := b.sightingsLocked()
+	sightings, err := b.sightingsLocked(&key)
 	if err != nil {
 		return
 	}
 	for _, s := range sightings {
-		if s.key == key {
-			os.Remove(s.path)
-		}
+		os.Remove(s.path)
 	}
 }
 
@@ -827,7 +830,7 @@ func (c *DiskCache) recordOptionalSighting(key ActionID, size int64) {
 		return
 	}
 	defer unlock()
-	sightings, err := b.sightingsLocked()
+	sightings, err := b.sightingsLocked(nil)
 	if err != nil {
 		return
 	}
@@ -865,7 +868,7 @@ func ClearOptionalSightings(dir string) error {
 		return err
 	}
 	defer unlock()
-	sightings, err := b.sightingsLocked()
+	sightings, err := b.sightingsLocked(nil)
 	if err != nil {
 		return err
 	}
