@@ -168,7 +168,13 @@ matrix_gate() {
   printf '%s\n' "$skip" > "$evidence/explicit-skip.txt"
   run skip-contract go test -count=1 -v -timeout=20m cmd/go -run '^TestScript$/^logos_redteam_80$'
   verify_script logos_redteam_80 "$evidence/skip-contract.log"
-  go list std cmd > "$evidence/packages-all.txt"
+  # List and test with the same target tags. On linux/amd64 the two
+  # drivers can select different runtime/race/internal packages.
+  if [[ $driver == go ]]; then
+    go list std cmd
+  else
+    logos list "-O=$level" std cmd
+  fi > "$evidence/packages-all.txt"
   grep -Fx os "$evidence/packages-all.txt"
   mapfile -t packages < <(awk '$0 != "os"' "$evidence/packages-all.txt")
   test "${#packages[@]}" -gt 0
