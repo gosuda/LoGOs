@@ -150,6 +150,24 @@ func bufferMatchesDisk(path, cpath string, content []byte) bool {
 	return bytes.Equal(onDisk, content)
 }
 
+func elideDiskIdenticalBuffers(buffers map[string][]byte) map[string][]byte {
+	if len(buffers) == 0 {
+		return nil
+	}
+	var out map[string][]byte
+	for path, content := range buffers {
+		cpath := canonicalPath(path)
+		if bufferMatchesDisk(path, cpath, content) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string][]byte, len(buffers))
+		}
+		out[path] = content
+	}
+	return out
+}
+
 func newOverlay(buffers map[string][]byte) (*overlay, error) {
 	root, err := os.MkdirTemp("", "logoslsp")
 	if err != nil {
@@ -159,9 +177,6 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 	replace := make(map[string]string, len(buffers))
 	for i, path := range slices.Sorted(maps.Keys(buffers)) {
 		cpath := canonicalPath(path)
-		if bufferMatchesDisk(path, cpath, buffers[path]) {
-			continue
-		}
 		dir := filepath.Join(root, strconv.Itoa(i))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, errors.Join(err, os.RemoveAll(root))
@@ -752,7 +767,7 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 			}
 		}
 	}
-	ov, err := newOverlay(overlayBuffers)
+	ov, err := newOverlay(elideDiskIdenticalBuffers(overlayBuffers))
 	if err != nil {
 		return nil, err
 	}

@@ -55,11 +55,11 @@ func TestNewOverlayElidesDiskIdenticalBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ov, err := newOverlay(map[string][]byte{
+	ov, err := newOverlay(elideDiskIdenticalBuffers(map[string][]byte{
 		savedPath:   savedContent,
 		dirtyPath:   []byte("package p\n\nfunc Dirty() int { return 2 }\n"),
 		missingPath: []byte("package p\n\nfunc Virtual() int { return 3 }\n"),
-	})
+	}))
 	if err != nil {
 		t.Fatal(err)
 	}
