@@ -5,7 +5,6 @@
 package json
 
 import (
-	"internal/byteorder"
 	"internal/jsonscan"
 	"math/bits"
 )
@@ -16,6 +15,12 @@ const (
 	swarHighBits   = 0x8080808080808080
 	swarProbeBytes = 128
 )
+
+func leUint64Bytes(b []byte) uint64 {
+	_ = b[7]
+	return uint64(b[0]) | uint64(b[1])<<8 | uint64(b[2])<<16 | uint64(b[3])<<24 |
+		uint64(b[4])<<32 | uint64(b[5])<<40 | uint64(b[6])<<48 | uint64(b[7])<<56
+}
 
 func leUint64String(s string) uint64 {
 	_ = s[7]
@@ -58,7 +63,7 @@ func indexStringSpecialBytes(b []byte) int {
 	i := 0
 	probeEnd := min(n, swarProbeBytes)
 	for ; probeEnd-i >= swarWordLen; i += swarWordLen {
-		if m := swarStringSpecialMask(byteorder.LEUint64(b[i:])); m != 0 {
+		if m := swarStringSpecialMask(leUint64Bytes(b[i:])); m != 0 {
 			return i + swarFirstByte(m)
 		}
 	}
@@ -66,7 +71,7 @@ func indexStringSpecialBytes(b []byte) int {
 		return i + jsonscan.IndexStringSpecial(b[i:])
 	}
 	for ; n-i >= swarWordLen; i += swarWordLen {
-		if m := swarStringSpecialMask(byteorder.LEUint64(b[i:])); m != 0 {
+		if m := swarStringSpecialMask(leUint64Bytes(b[i:])); m != 0 {
 			return i + swarFirstByte(m)
 		}
 	}
