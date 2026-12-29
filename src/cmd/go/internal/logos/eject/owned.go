@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
+	"go/format"
 	"go/parser"
 	"go/token"
 	"internal/logosfile"
@@ -480,7 +481,11 @@ func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests [
 			if !ok {
 				return fmt.Errorf("helper %s does not parse after condition merge", rep.req.ID)
 			}
-			fixed = gofmtRun(ctx, []string{gofmtBinary()}, fixed)
+			formatted, err := format.Source(fixed)
+			if err != nil {
+				return fmt.Errorf("format helper %s: %v", rep.req.ID, err)
+			}
+			fixed = formatted
 			sum := sha256.Sum256(fixed)
 			hash := hex.EncodeToString(sum[:])
 			if test {
