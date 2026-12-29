@@ -5,7 +5,6 @@
 package goobj
 
 import (
-	"bytes"
 	"encoding/binary"
 	"internal/abi"
 )
@@ -26,32 +25,38 @@ type FuncInfo struct {
 	InlTree   []InlTreeNode
 }
 
-func (a *FuncInfo) Write(w *bytes.Buffer) {
-	writeUint8 := func(x uint8) {
-		w.WriteByte(x)
-	}
-	var b [4]byte
-	writeUint32 := func(x uint32) {
-		binary.LittleEndian.PutUint32(b[:], x)
-		w.Write(b[:])
-	}
+const (
+	numFileOff      = 16
+	inlTreeNodeSize = 6 * 4
+)
 
-	writeUint32(a.Args)
-	writeUint32(a.Locals)
-	writeUint8(uint8(a.FuncID))
-	writeUint8(uint8(a.FuncFlag))
-	writeUint8(0) // pad to uint32 boundary
-	writeUint8(0)
-	writeUint32(uint32(a.StartLine))
+// Bytes returns a new symbol payload with the file and inline tables.
+func (a *FuncInfo) Bytes() []byte {
+	// Each table starts with a uint32 count.
+	b := make([]byte, 0, numFileOff+8+4*len(a.File)+inlTreeNodeSize*len(a.InlTree))
+	put := func(x uint32) {
+		b = binary.LittleEndian.AppendUint32(b, x)
+	}
+	put(a.Args)
+	put(a.Locals)
+	b = append(b, byte(a.FuncID), byte(a.FuncFlag), 0, 0) // pad to uint32 boundary
+	put(uint32(a.StartLine))
 
-	writeUint32(uint32(len(a.File)))
+	put(uint32(len(a.File)))
 	for _, f := range a.File {
-		writeUint32(uint32(f))
+		put(uint32(f))
 	}
-	writeUint32(uint32(len(a.InlTree)))
+	put(uint32(len(a.InlTree)))
 	for i := range a.InlTree {
-		a.InlTree[i].Write(w)
+		inl := &a.InlTree[i]
+		put(uint32(inl.Parent))
+		put(uint32(inl.File))
+		put(uint32(inl.Line))
+		put(inl.Func.PkgIdx)
+		put(inl.Func.SymIdx)
+		put(uint32(inl.ParentPC))
 	}
+	return b
 }
 
 // FuncInfoLengths is a cache containing a roadmap of offsets and
@@ -70,11 +75,8 @@ type FuncInfoLengths struct {
 func (*FuncInfo) ReadFuncInfoLengths(b []byte) FuncInfoLengths {
 	var result FuncInfoLengths
 
-	// Offset to the number of the file table. This value is determined by counting
-	// the number of bytes until we write funcdataoff to the file.
-	const numfileOff = 16
-	result.NumFile = binary.LittleEndian.Uint32(b[numfileOff:])
-	result.FileOff = numfileOff + 4
+	result.NumFile = binary.LittleEndian.Uint32(b[numFileOff:])
+	result.FileOff = numFileOff + 4
 
 	numinltreeOff := result.FileOff + 4*result.NumFile
 	result.NumInlTree = binary.LittleEndian.Uint32(b[numinltreeOff:])
@@ -100,7 +102,6 @@ func (*FuncInfo) ReadFile(b []byte, filesoff uint32, k uint32) CUFileIndex {
 }
 
 func (*FuncInfo) ReadInlTree(b []byte, inltreeoff uint32, k uint32) InlTreeNode {
-	const inlTreeNodeSize = 4 * 6
 	var result InlTreeNode
 	result.Read(b[inltreeoff+k*inlTreeNodeSize:])
 	return result
@@ -113,20 +114,6 @@ type InlTreeNode struct {
 	Line     int32
 	Func     SymRef
 	ParentPC int32
-}
-
-func (inl *InlTreeNode) Write(w *bytes.Buffer) {
-	var b [4]byte
-	writeUint32 := func(x uint32) {
-		binary.LittleEndian.PutUint32(b[:], x)
-		w.Write(b[:])
-	}
-	writeUint32(uint32(inl.Parent))
-	writeUint32(uint32(inl.File))
-	writeUint32(uint32(inl.Line))
-	writeUint32(inl.Func.PkgIdx)
-	writeUint32(inl.Func.SymIdx)
-	writeUint32(uint32(inl.ParentPC))
 }
 
 // Read an InlTreeNode from b, return the remaining bytes.

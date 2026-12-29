@@ -23,7 +23,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 )
 
@@ -767,54 +766,54 @@ func nAuxSym(s *LSym) int {
 // generate symbols for FuncInfo.
 func genFuncInfoSyms(ctxt *Link) {
 	infosyms := make([]*LSym, 0, len(ctxt.Text))
-	var b bytes.Buffer
 	symidx := int32(len(ctxt.defs))
+	// Only the encoded bytes escape this loop. Reuse the tables between functions.
+	var files []goobj.CUFileIndex
+	var tree []goobj.InlTreeNode
 	for _, s := range ctxt.Text {
 		fn := s.Func()
 		if fn == nil {
 			continue
 		}
+		pc := &fn.Pcln
+		files = slices.Grow(files[:0], len(pc.UsedFiles))
+		for f := range pc.UsedFiles {
+			files = append(files, f)
+		}
+		slices.Sort(files)
+		tree = slices.Grow(tree[:0], len(pc.InlTree.nodes))
+		for _, inl := range pc.InlTree.nodes {
+			f, l := ctxt.getFileIndexAndLine(inl.Pos)
+			tree = append(tree, goobj.InlTreeNode{
+				Parent:   int32(inl.Parent),
+				File:     goobj.CUFileIndex(f),
+				Line:     l,
+				Func:     makeSymRef(inl.Func),
+				ParentPC: inl.ParentPC,
+			})
+		}
+
 		o := goobj.FuncInfo{
 			Args:      uint32(fn.Args),
 			Locals:    uint32(fn.Locals),
 			FuncID:    fn.FuncID,
 			FuncFlag:  fn.FuncFlag,
 			StartLine: fn.StartLine,
+			File:      files,
+			InlTree:   tree,
 		}
-		pc := &fn.Pcln
-		i := 0
-		o.File = make([]goobj.CUFileIndex, len(pc.UsedFiles))
-		for f := range pc.UsedFiles {
-			o.File[i] = f
-			i++
-		}
-		sort.Slice(o.File, func(i, j int) bool { return o.File[i] < o.File[j] })
-		o.InlTree = make([]goobj.InlTreeNode, len(pc.InlTree.nodes))
-		for i, inl := range pc.InlTree.nodes {
-			f, l := ctxt.getFileIndexAndLine(inl.Pos)
-			o.InlTree[i] = goobj.InlTreeNode{
-				Parent:   int32(inl.Parent),
-				File:     goobj.CUFileIndex(f),
-				Line:     l,
-				Func:     makeSymRef(inl.Func),
-				ParentPC: inl.ParentPC,
-			}
-		}
-
-		o.Write(&b)
-		p := b.Bytes()
+		p := o.Bytes()
 		isym := &LSym{
 			Type:   objabi.SDATA, // for now, I don't think it matters
 			PkgIdx: goobj.PkgIdxSelf,
 			SymIdx: symidx,
-			P:      append([]byte(nil), p...),
+			P:      p,
 			Size:   int64(len(p)),
 		}
 		isym.Set(AttrIndexed, true)
 		symidx++
 		infosyms = append(infosyms, isym)
 		fn.FuncInfoSym = isym
-		b.Reset()
 
 		auxsyms := []*LSym{fn.dwarfRangesSym, fn.dwarfLocSym, fn.dwarfDebugLinesSym, fn.dwarfInfoSym}
 		if wi := fn.WasmImport; wi != nil {
