@@ -7,12 +7,18 @@ package clean
 import (
 	"internal/logosfile"
 	"strings"
+
+	"cmd/go/internal/cfg"
 )
 
 // logosMarkCleanTargets marks potential build and test binaries derived from
 // standalone LoGOs source files (.lgo and its recognized source aliases) in a
-// package directory, mirroring go clean's handling of .go and _test.go files.
+// package directory when running in LoGOs mode, leaving plain go clean
+// untouched in unmarked Go packages that carry .lgo fixtures.
 func logosMarkCleanTargets(name string, toRemove map[string]bool) {
+	if !cfg.Logos {
+		return
+	}
 	stem, _, ok := logosfile.Split(name)
 	if !ok || stem == "" {
 		return
