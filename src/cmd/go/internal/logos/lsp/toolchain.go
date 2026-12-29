@@ -61,7 +61,10 @@ type listRun struct {
 	diags map[string][]Diagnostic
 }
 
-const maxToolchainRuns = 32
+const (
+	maxToolchainRuns     = 32
+	compiledListJSONFlag = "-json=ImportPath,Dir,Standard,DepOnly,GoFiles,LogosFiles,LogosHints,LogosDiags,Error,DepsErrors"
+)
 
 type inflightRun struct {
 	done    chan struct{}
@@ -132,6 +135,21 @@ type overlay struct {
 	back map[string]string
 }
 
+func bufferMatchesDisk(path, cpath string, content []byte) bool {
+	if cpath == "" || lowerDrivePath(cpath) != cpath || resolvedPath(path) != cpath {
+		return false
+	}
+	info, err := os.Lstat(cpath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	onDisk, err := os.ReadFile(cpath)
+	if err != nil {
+		return false
+	}
+	return bytes.Equal(onDisk, content)
+}
+
 func newOverlay(buffers map[string][]byte) (*overlay, error) {
 	root, err := os.MkdirTemp("", "logoslsp")
 	if err != nil {
@@ -140,6 +158,10 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 	ov := &overlay{json: filepath.Join(root, "overlay.json"), back: make(map[string]string, len(buffers))}
 	replace := make(map[string]string, len(buffers))
 	for i, path := range slices.Sorted(maps.Keys(buffers)) {
+		cpath := canonicalPath(path)
+		if bufferMatchesDisk(path, cpath, buffers[path]) {
+			continue
+		}
 		dir := filepath.Join(root, strconv.Itoa(i))
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return nil, errors.Join(err, os.RemoveAll(root))
@@ -148,7 +170,6 @@ func newOverlay(buffers map[string][]byte) (*overlay, error) {
 		if err := os.WriteFile(backing, buffers[path], 0o600); err != nil {
 			return nil, errors.Join(err, os.RemoveAll(root))
 		}
-		cpath := canonicalPath(path)
 		replace[cpath] = backing
 		replace[lowerDrivePath(cpath)] = backing
 		ov.back[canonicalPath(backing)] = cpath
@@ -758,7 +779,7 @@ func (t *toolchain) attemptRun(ctx context.Context, dir string, buffers map[stri
 }
 
 func (t *toolchain) list(ctx context.Context, dir string, env []string, ov *overlay, test bool) ([]compiledPkg, []byte, error) {
-	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", "-json", "--json-diagnostics", "-overlay=" + ov.json}
+	args := []string{"list", "-e", "-deps", "-export", "-compiled", "-buildvcs=false", compiledListJSONFlag, "--json-diagnostics", "-overlay=" + ov.json}
 	if t.pedantic != "" {
 		args = append(args, t.pedantic)
 	}

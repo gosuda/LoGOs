@@ -32,6 +32,20 @@ var logosPrepared map[*load.Package][]logosLoweredFile
 // the lowered archives retire.
 var logosNativeExports map[*load.Package]string
 
+// logosNeedPublishedLoweredExports reports whether the caller requested any
+// field (such as Export, BuildID, CompiledGoFiles, Imports, or ImportMap) that
+// depends on persisting rebased lowered .go files into $GOCACHE/logos-lowered
+// and rebuilding pure-Go lowered export archives. Narrowed JSON queries such
+// as `logos lsp` only consume LogosFiles, LogosHints, LogosDiags, and Error,
+// so skipping lowered persistence and the second BuildLogosExports graph avoids
+// both duplicate compilation and dead keystroke files in logos-lowered/.
+func logosNeedPublishedLoweredExports() bool {
+	if logosImplicitExport || !listJson {
+		return true
+	}
+	return listJsonFields.needAny("Export", "BuildID", "CompiledGoFiles", "Imports", "ImportMap")
+}
+
 func logosStageDir(p *load.Package, stage string) string {
 	if dir := logosVariantDirs[p]; dir != "" {
 		return dir
@@ -136,7 +150,8 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 			}
 		}
 	}
-	if logosImplicitExport {
+	needPublishedExports := logosNeedPublishedLoweredExports()
+	if logosImplicitExport || !needPublishedExports {
 		graph = pkgs
 	}
 	var owners []*load.Package
@@ -151,19 +166,23 @@ func logosPrepareExports(ctx context.Context, b *work.Builder, pkgs []*load.Pack
 			if _, ok := logosPrepared[p]; ok {
 				continue
 			}
-			p.CompiledGoFiles = slices.Clone(original)
+			if needPublishedExports {
+				p.CompiledGoFiles = slices.Clone(original)
+			}
 			files, err := logosFiles(p, logosStage)
 			if err != nil {
 				logosExportError(p, err)
 				continue
 			}
 			logosPrepared[p] = files
-			if err := logosLoweredImports(p, original); err != nil {
-				logosExportError(p, err)
-				continue
+			if needPublishedExports {
+				if err := logosLoweredImports(p, original); err != nil {
+					logosExportError(p, err)
+					continue
+				}
 			}
 		}
-		if logosImplicitExport {
+		if logosImplicitExport || !needPublishedExports {
 			continue
 		}
 		var imports []*load.Package

@@ -19,9 +19,12 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"cmd/go/internal/base"
 	"cmd/go/internal/cache"
@@ -37,10 +40,16 @@ import (
 	"cmd/internal/robustio"
 )
 
+type logosComputedHints struct {
+	hints json.RawMessage
+	diags []json.RawMessage
+}
+
 var (
-	logosStage          string
-	logosImplicitExport bool
-	logosExtraDiags     map[*load.Package][]json.RawMessage
+	logosStage            string
+	logosImplicitExport   bool
+	logosExtraDiags       map[*load.Package][]json.RawMessage
+	logosPrecomputedHints map[*load.Package]logosComputedHints
 )
 
 type logosLoweredFile struct {
@@ -72,6 +81,7 @@ func logosArmCompiled() {
 	}
 	logosStage = dir
 	logosExtraDiags = make(map[*load.Package][]json.RawMessage)
+	logosPrecomputedHints = nil
 	base.AtExit(func() {
 		load.DisarmLogosEject()
 		os.RemoveAll(dir)
@@ -81,6 +91,65 @@ func logosArmCompiled() {
 
 func logosPublishLowered(p *load.Package) bool {
 	return p.Internal.LogosEject && *listExport && !*listFind && !p.Incomplete && p.Error == nil && p.Export != ""
+}
+
+func logosWantPackageHintsOrGoDiags(p *load.Package) (wantHints, wantGoDiags bool) {
+	if p == nil || p.Standard || p.DepOnly || p.Internal.TestmainGo != nil {
+		return false, false
+	}
+	wantHints = !listJson || listJsonFields.needAny("LogosHints")
+	wantGoDiags = settings.Current().JSON && !p.IsLogos() && p.Internal.LogosLint != nil && (!listJson || listJsonFields.needAny("LogosDiags"))
+	return wantHints, wantGoDiags
+}
+
+func logosPrecomputeHintsAndDiags(pkgs []*load.Package) {
+	if logosStage == "" || !cfg.Logos || !*listCompiled {
+		return
+	}
+	var jobs []*load.Package
+	seen := make(map[*load.Package]bool, len(pkgs))
+	for _, p := range pkgs {
+		if p == nil || seen[p] {
+			continue
+		}
+		wantHints, wantGoDiags := logosWantPackageHintsOrGoDiags(p)
+		if !wantHints && !wantGoDiags {
+			continue
+		}
+		seen[p] = true
+		jobs = append(jobs, p)
+	}
+	logosPrecomputedHints = make(map[*load.Package]logosComputedHints, len(jobs))
+	if len(jobs) == 0 {
+		return
+	}
+	if len(jobs) == 1 {
+		h, d := logosHintsAndDiags(jobs[0], logosStage)
+		logosPrecomputedHints[jobs[0]] = logosComputedHints{hints: h, diags: d}
+		return
+	}
+	results := make([]logosComputedHints, len(jobs))
+	workers := min(max(1, cfg.BuildP), max(1, runtime.GOMAXPROCS(0)), len(jobs))
+	var nextIdx atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for range workers {
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(nextIdx.Add(1) - 1)
+				if i >= len(jobs) {
+					return
+				}
+				h, d := logosHintsAndDiags(jobs[i], logosStage)
+				results[i] = logosComputedHints{hints: h, diags: d}
+			}
+		}()
+	}
+	wg.Wait()
+	for i, p := range jobs {
+		logosPrecomputedHints[p] = results[i]
+	}
 }
 
 func logosListPackage(p *load.Package) any {
@@ -102,10 +171,15 @@ func logosListPackage(p *load.Package) any {
 	if !p.Standard {
 		out.LogosFiles = files
 	}
-	wantHints := !listJson || listJsonFields.needAny("LogosHints")
-	wantGoDiags := settings.Current().JSON && !p.IsLogos() && p.Internal.LogosLint != nil && (!listJson || listJsonFields.needAny("LogosDiags"))
-	if !p.Standard && !p.DepOnly && (wantHints || wantGoDiags) {
-		hints, diags := logosHintsAndDiags(p, logosStage)
+	wantHints, wantGoDiags := logosWantPackageHintsOrGoDiags(p)
+	if wantHints || wantGoDiags {
+		var hints json.RawMessage
+		var diags []json.RawMessage
+		if res, ok := logosPrecomputedHints[p]; ok {
+			hints, diags = res.hints, res.diags
+		} else {
+			hints, diags = logosHintsAndDiags(p, logosStage)
+		}
 		if wantHints {
 			out.LogosHints = hints
 		}
@@ -141,13 +215,19 @@ func logosFillCompiled(pkgs []*load.Package) {
 		exportsOf[q.ImportPath] = cmp.Or(logosNativeExports[q], q.Export)
 	}
 	overlayReplaces = nil
-	if data, err := os.ReadFile(fsys.OverlayFile); err == nil {
-		var ov struct {
-			Replace map[string]string `json:"Replace"`
+	if fsys.OverlayFile != "" {
+		if data, err := os.ReadFile(fsys.OverlayFile); err == nil {
+			var ov struct {
+				Replace map[string]string `json:"Replace"`
+			}
+			if json.Unmarshal(data, &ov) == nil {
+				overlayReplaces = ov.Replace
+			}
 		}
-		if json.Unmarshal(data, &ov) == nil {
-			overlayReplaces = ov.Replace
-		}
+	}
+	if !*listTest && logosPrecomputedHints == nil {
+		logosPrecomputeHintsAndDiags(pkgs)
+		cache.FinishDefaultReuseSweep()
 	}
 }
 
@@ -155,15 +235,29 @@ var exportsOf map[string]string
 
 var overlayReplaces map[string]string
 
+func logosPackageExportForImport(p *load.Package, imp string) string {
+	if p != nil {
+		for _, dep := range p.Internal.Imports {
+			if dep != nil && dep.ImportPath == imp {
+				if exp := cmp.Or(logosNativeExports[dep], dep.Export); exp != "" {
+					return exp
+				}
+			}
+		}
+	}
+	return exportsOf[imp]
+}
+
 func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 	dir := logosStageDir(p, stage)
 	names := p.GoFiles
 	publish := logosPublishLowered(p)
-	if publish {
+	persist := publish && logosNeedPublishedLoweredExports()
+	if persist {
 		names = p.CompiledGoFiles
 	}
 	var represented map[string]bool
-	if publish {
+	if persist {
 		represented = make(map[string]bool)
 		for _, n := range p.GoFiles {
 			represented[filepath.Base(n)] = true
@@ -195,7 +289,7 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 			}
 			continue
 		}
-		if publish {
+		if persist {
 			rebased := logosRebaseLineDirectives(text, p.Dir, name)
 			path, err := logosPersistLowered(p.ImportPath, logicalBase, p.Dir, rebased)
 			if err != nil {
@@ -211,7 +305,7 @@ func logosFiles(p *load.Package, stage string) ([]logosLoweredFile, error) {
 			out = append(out, logosLoweredFile{File: name, LogosLowered: string(text), LogosEditMap: json.RawMessage(raw)})
 		}
 	}
-	if publish && p.CompiledGoFiles != nil {
+	if persist && p.CompiledGoFiles != nil {
 		if err := logosAppendHelpers(p, dir, represented); err != nil {
 			return nil, err
 		}
@@ -372,6 +466,16 @@ func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
 	if actual := fsys.Actual(source); actual != "" && filepath.Base(actual) != filepath.Base(source) {
 		prefixes = append(prefixes, "//line "+filepath.Base(actual)+":")
 	}
+	hasCandidate := false
+	for _, prefix := range prefixes {
+		if bytes.Contains(text, []byte(prefix)) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return text
+	}
 	replacement := "//line " + source + ":"
 	fs := token.NewFileSet()
 	file := fs.AddFile("", -1, len(text))
@@ -516,7 +620,7 @@ func logosHintsAndDiags(p *load.Package, stage string) (json.RawMessage, []json.
 func logosImportCfg(p *load.Package) []byte {
 	var buf []byte
 	for _, imp := range p.Imports {
-		if e := exportsOf[imp]; e != "" {
+		if e := logosPackageExportForImport(p, imp); e != "" {
 			buf = append(buf, fmt.Sprintf("packagefile %s=%s\n", imp, e)...)
 		}
 	}
@@ -592,6 +696,8 @@ func logosResolveEmbeds(pkgs []*load.Package) {
 }
 
 func logosTestHints(pkgs []*load.Package) map[*load.Package]json.RawMessage {
+	logosPrecomputeHintsAndDiags(pkgs)
+	cache.FinishDefaultReuseSweep()
 	wantHints := !listJson || listJsonFields.needAny("LogosHints")
 	wantGoDiags := settings.Current().JSON && (!listJson || listJsonFields.needAny("LogosDiags"))
 	if !wantHints && !wantGoDiags {
@@ -599,25 +705,18 @@ func logosTestHints(pkgs []*load.Package) map[*load.Package]json.RawMessage {
 	}
 	hints := make(map[*load.Package]json.RawMessage)
 	for _, p := range pkgs {
-		if p.ForTest == "" || p.DepOnly || p.Standard || p.Internal.TestmainGo != nil {
+		if p == nil || p.ForTest == "" || p.DepOnly || p.Standard || p.Internal.TestmainGo != nil {
 			continue
 		}
-		if !p.IsLogos() && !wantHints && p.Internal.LogosLint == nil {
+		res, ok := logosPrecomputedHints[p]
+		if !ok {
 			continue
 		}
-		for _, dep := range p.Internal.Imports {
-			export := logosNativeExports[dep]
-			if export == "" {
-				export = dep.Export
+		if wantHints && len(res.hints) > 0 {
+			hints[p] = res.hints
+			if len(res.diags) > 0 {
+				logosExtraDiags[p] = res.diags
 			}
-			exportsOf[dep.ImportPath] = export
-		}
-		h, diags := logosHintsAndDiags(p, logosStage)
-		if wantHints && len(h) > 0 {
-			hints[p] = h
-		}
-		if len(diags) > 0 {
-			logosExtraDiags[p] = diags
 		}
 	}
 	return hints

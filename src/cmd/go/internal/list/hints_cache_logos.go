@@ -352,7 +352,7 @@ func logosHintsCacheKey(p *load.Package, sources []string, embedJSON []byte, emb
 	}
 	cachePrefix := filepath.Clean(cacheDir) + string(filepath.Separator)
 	for _, imp := range p.Imports {
-		exp := exportsOf[imp]
+		exp := logosPackageExportForImport(p, imp)
 		if exp == "" {
 			fmt.Fprintf(h, "imp-none %q\n", imp)
 			continue

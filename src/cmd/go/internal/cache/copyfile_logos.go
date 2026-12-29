@@ -348,6 +348,16 @@ func (c *DiskCache) cleanPayloadStaging() {
 		for _, e := range entries {
 			name := e.Name()
 			if e.IsDir() {
+				if len(name) == hexSize+2 && name[:2] == shardHex && strings.HasSuffix(name, "-d") && lowerHex(name[:hexSize]) {
+					if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > stalePayloadTempAge {
+						dirPath := filepath.Join(shardDir, name)
+						if sub, err := os.ReadDir(dirPath); err == nil && len(sub) == 0 {
+							if os.Remove(dirPath) == nil {
+								c.invalidateBudgetShard(byte(i))
+							}
+						}
+					}
+				}
 				continue
 			}
 			if isShardPayloadTempFile(name) {
@@ -362,10 +372,38 @@ func (c *DiskCache) cleanPayloadStaging() {
 				}
 				continue
 			}
-			if len(name) == hexSize+2 && strings.HasSuffix(name, "-d") {
-				if info, err := e.Info(); err == nil && info.Mode().IsRegular() && isBrokenZeroBytePayload(name, info.Size()) && now.Sub(info.ModTime()) > stalePayloadTempAge {
-					if os.Remove(filepath.Join(shardDir, name)) == nil {
-						c.invalidateBudgetShard(byte(i))
+			if len(name) == hexSize+2 && name[:2] == shardHex && lowerHex(name[:hexSize]) {
+				switch name[hexSize:] {
+				case "-d":
+					if info, err := e.Info(); err == nil && info.Mode().IsRegular() && isBrokenZeroBytePayload(name, info.Size()) && now.Sub(info.ModTime()) > stalePayloadTempAge {
+						if os.Remove(filepath.Join(shardDir, name)) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
+					}
+				case "-a":
+					if verify {
+						continue
+					}
+					info, err := e.Info()
+					if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= stalePayloadTempAge {
+						continue
+					}
+					var id ActionID
+					if _, err := hex.Decode(id[:], []byte(name[:hexSize])); err != nil {
+						continue
+					}
+					entryPath := filepath.Join(shardDir, name)
+					parsed, err := readManagedAction(entryPath, id)
+					if err != nil {
+						if os.Remove(entryPath) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
+						continue
+					}
+					if _, statErr := os.Lstat(c.fileName(parsed.OutputID, "d")); errors.Is(statErr, fs.ErrNotExist) {
+						if os.Remove(entryPath) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
 					}
 				}
 			}
