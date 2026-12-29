@@ -42,10 +42,10 @@ func fuse(f *Func, typ fuseType) {
 				changed = fuseBlockIf(b) || changed
 			}
 			if typ&fuseTypeIntInRange != 0 {
-				changed = fuseIntInRange(b) || changed
+				changed = fuseIntInRange(b) || fuseLogosBoundaryInRange(b) || changed
 			}
 			if typ&fuseTypeSingleBitDifference != 0 {
-				changed = fuseSingleBitDifference(b) || changed
+				changed = fuseSingleBitDifference(b) || fuseLogosContiguousEq(b) || changed
 			}
 			if typ&fuseTypeNanCheck != 0 {
 				changed = fuseNanCheck(b) || changed

@@ -479,6 +479,7 @@ var passes = [...]pass{
 	{name: "decompose builtin", fn: postExpandCallsDecompose, required: true},
 	{name: "softfloat", fn: softfloat, required: true},
 	{name: "branchelim", fn: branchelim},
+	{name: "logos condselect", fn: logosSimplifyCondSelect},
 	{name: "late opt", fn: opt, required: true},
 	{name: "dead auto elim", fn: elimDeadAutosGeneric},
 	{name: "sccp", fn: sccp},
@@ -611,6 +612,9 @@ var passOrder = [...]constraint{
 	// memcombine is a arch-independent pass.
 	{"memcombine", "lower"},
 	// late opt transform some CondSelects into math.
+	{"branchelim", "logos condselect"},
+	{"logos condselect", "late opt"},
+	{"logos condselect", "lower"},
 	{"branchelim", "late opt"},
 	// branchelim is an arch-independent pass.
 	{"branchelim", "lower"},

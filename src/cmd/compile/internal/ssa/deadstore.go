@@ -19,6 +19,9 @@ const maxShadowRanges = 64
 // another store to the same location, with no intervening load.
 // This implementation only works within a basic block. TODO: use something more global.
 func dse(f *Func) {
+	if dseLogos(f) {
+		return
+	}
 	var stores []*Value
 	loadUse := f.newSparseSet(f.NumValues())
 	defer f.retSparseSet(loadUse)

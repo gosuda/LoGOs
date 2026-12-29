@@ -199,6 +199,13 @@ var faultOnLoad = buildcfg.GOOS != "aix"
 func nilcheckelim2(f *Func) {
 	unnecessary := f.newSparseMap(f.NumValues()) // map from pointer that will be dereferenced to index of dereferencing value in b.Values[]
 	defer f.retSparseMap(unnecessary)
+	var crossUnnecessary, crossScratch *sparseSet
+	if logosO2Enabled() {
+		crossUnnecessary = f.newSparseSet(f.NumValues())
+		defer f.retSparseSet(crossUnnecessary)
+		crossScratch = f.newSparseSet(f.NumValues())
+		defer f.retSparseSet(crossScratch)
+	}
 
 	pendingLines := f.cachedLineStarts // Holds statement boundaries that need to be moved to a new value/block
 
@@ -207,11 +214,25 @@ func nilcheckelim2(f *Func) {
 		// input pointer is nil. Remove nil checks on those pointers, as the
 		// faulting instruction effectively does the nil check for free.
 		unnecessary.clear()
+		if crossUnnecessary != nil {
+			nilcheckLogosSeedFromSuccs(b, crossUnnecessary, crossScratch)
+		}
 		pendingLines.clear()
 		// Optimization: keep track of removed nilcheck with smallest index
 		firstToRemove := len(b.Values)
 		for i := len(b.Values) - 1; i >= 0; i-- {
 			v := b.Values[i]
+			if opcodeTable[v.Op].nilCheck && !unnecessary.contains(v.Args[0].ID) && crossUnnecessary != nil && crossUnnecessary.contains(v.Args[0].ID) {
+				if f.fe.Debug_checknil() && v.Pos.Line() > 1 {
+					f.Warnl(v.Pos, "removed nil check")
+				}
+				if v.Pos.IsStmt() == src.PosIsStmt {
+					pendingLines.add(v.Pos)
+				}
+				v.reset(OpUnknown)
+				firstToRemove = i
+				continue
+			}
 			if opcodeTable[v.Op].nilCheck && unnecessary.contains(v.Args[0].ID) {
 				if f.fe.Debug_checknil() && v.Pos.Line() > 1 {
 					f.Warnl(v.Pos, "removed nil check")
@@ -266,6 +287,12 @@ func nilcheckelim2(f *Func) {
 				// This op changes memory.  Any faulting instruction after v that
 				// we've recorded in the unnecessary map is now obsolete.
 				unnecessary.clear()
+				if crossUnnecessary != nil {
+					crossUnnecessary.clear()
+				}
+			}
+			if crossUnnecessary != nil && nilcheckLogosInvalidatesCross(v) {
+				crossUnnecessary.clear()
 			}
 
 			// Find any pointers that this op is guaranteed to fault on if nil.

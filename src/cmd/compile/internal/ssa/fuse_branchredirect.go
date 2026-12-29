@@ -39,8 +39,7 @@ func fuseBranchRedirect(f *Func) bool {
 		// b is either empty or only contains the control value.
 		// TODO: if b contains only OpCopy or OpNot related to b.Controls,
 		// such as Copy(Not(Copy(Less64(v1, v2)))), perhaps it can be optimized.
-		bCtl := b.Controls[0]
-		if bCtl.Block != b && len(b.Values) != 0 || (len(b.Values) != 1 || bCtl.Uses != 1) && bCtl.Block == b {
+		if !logosCanRedirectControlBlock(b) {
 			continue
 		}
 
