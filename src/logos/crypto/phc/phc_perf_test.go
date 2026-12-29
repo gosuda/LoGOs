@@ -129,6 +129,27 @@ func TestParseDecimalBoundaries(t *testing.T) {
 	}
 }
 
+func TestFormatMultiChunkBase64Boundaries(t *testing.T) {
+	for n := 1; n <= 130; n++ {
+		raw := make([]byte, n)
+		for i := range raw {
+			raw[i] = byte(i*37 + n)
+		}
+		enc := base64.RawStdEncoding.EncodeToString(raw)
+		in := "$argon2id$v=19$m=65536,t=2,p=1$" + enc + "$" + enc
+		h, err := phc.Parse(in)
+		if err != nil {
+			t.Fatalf("n=%d: Parse failed: %v", n, err)
+		}
+		if !bytes.Equal(h.Salt, raw) || !bytes.Equal(h.Hash, raw) {
+			t.Fatalf("n=%d: decoded bytes mismatch", n)
+		}
+		if got := h.String(); got != in {
+			t.Fatalf("n=%d: String() = %q, want %q", n, got, in)
+		}
+	}
+}
+
 func BenchmarkParseArgon2id(b *testing.B) {
 	b.ReportAllocs()
 	for b.Loop() {
