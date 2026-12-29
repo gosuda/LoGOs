@@ -1,5 +1,5 @@
 {
-  "scope": "Independent M22 acceptance and full release closure across all REDTEAM rows.",
+  "scope": "Independent M22 acceptance and full 12-gate release closure across all REDTEAM rows and non-short optimization matrix cells.",
   "frozen_inputs": {
     "src/cmd/go/testdata/script/logos_redteam_80.txt": "3f0acf124680db65a8eb71b72d0e68b8779b778fa64bffc00ddd9afb42b9aeef",
     "src/cmd/go/testdata/script/logos_repro.txt": "d02d8c82262875e9ff68ffc7fa3510f3f5a78b79fe988980c319b2c646805919",
