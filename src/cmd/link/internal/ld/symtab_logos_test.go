@@ -210,7 +210,7 @@ func TestLogosSymstripEndToEndInternalAndExternal(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runCmd := func(workDir string, envExtra []string, name string, args ...string) string {
+	runCmd := func(t *testing.T, workDir string, envExtra []string, name string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(name, args...)
 		cmd.Dir = workDir
@@ -319,18 +319,18 @@ func main() {
 
 		binBase := filepath.Join(appDir, "app_base.exe")
 		binStrip := filepath.Join(appDir, "app_strip.exe")
-		runCmd(appDir, []string{"CGO_ENABLED=0"}, goTool, "build", "-ldflags=-w -logos.symstrip=false", "-o", binBase, ".")
-		runCmd(appDir, []string{"CGO_ENABLED=0"}, goTool, "build", "-ldflags=-w -logos.symstrip", "-o", binStrip, ".")
+		runCmd(t, appDir, []string{"CGO_ENABLED=0"}, goTool, "build", "-ldflags=-w -logos.symstrip=false", "-o", binBase, ".")
+		runCmd(t, appDir, []string{"CGO_ENABLED=0"}, goTool, "build", "-ldflags=-w -logos.symstrip", "-o", binStrip, ".")
 
-		if got := strings.TrimSpace(runCmd(appDir, nil, binStrip)); got != "m:ok|17.77|43|Metric[float64]" {
+		if got := strings.TrimSpace(runCmd(t, appDir, nil, binStrip)); got != "m:ok|17.77|43|Metric[float64]" {
 			t.Fatalf("unexpected stripped binary output %q", got)
 		}
-		if ver := runCmd(appDir, nil, goTool, "version", "-m", binStrip); !strings.Contains(ver, "example.com/internalstrip") {
+		if ver := runCmd(t, appDir, nil, goTool, "version", "-m", binStrip); !strings.Contains(ver, "example.com/internalstrip") {
 			t.Fatalf("go version -m missing module metadata:\n%s", ver)
 		}
 
-		nmBase := runCmd(appDir, nil, goTool, "tool", "nm", binBase)
-		nmStrip := runCmd(appDir, nil, goTool, "tool", "nm", binStrip)
+		nmBase := runCmd(t, appDir, nil, goTool, "tool", "nm", binBase)
+		nmStrip := runCmd(t, appDir, nil, goTool, "tool", "nm", binStrip)
 		if len(strings.Split(strings.TrimSpace(nmStrip), "\n")) >= len(strings.Split(strings.TrimSpace(nmBase), "\n")) {
 			t.Fatalf("expected stripped internal binary to have fewer symbols than baseline")
 		}
@@ -343,6 +343,7 @@ func main() {
 			`(?m)\smain\.wrapnil$`,
 			`(?m)\smain\.stkobj$`,
 			`(?m)\smain\.opendefer$`,
+			`(?m)\sruntime\.\.inittask$`,
 			`(?m)\sexample\.com/internalstrip/a\.\.dict/pkg\.Counter$`,
 		} {
 			if !regexp.MustCompile(wantRe).MatchString(nmStrip) {
@@ -359,7 +360,8 @@ func main() {
 			"$f32.",
 			"..stmp_",
 			"TargetFunc..dict",
-			"..inittask",
+			"fmt..inittask",
+			"pkg..inittask",
 			"..typeAssert.",
 			"..interfaceSwitch.",
 			"main.Dispatch.arginfo",
@@ -473,18 +475,18 @@ func main() {
 				stripArgs := append([]string{"build"}, m.args...)
 				stripArgs = append(stripArgs, "-ldflags=-w -logos.symstrip", "-o", binStrip, ".")
 
-				runCmd(cgoDir, []string{"CGO_ENABLED=1"}, goTool, baseArgs...)
-				runCmd(cgoDir, []string{"CGO_ENABLED=1"}, goTool, stripArgs...)
+				runCmd(t, cgoDir, []string{"CGO_ENABLED=1"}, goTool, baseArgs...)
+				runCmd(t, cgoDir, []string{"CGO_ENABLED=1"}, goTool, stripArgs...)
 
-				if got := strings.TrimSpace(runCmd(cgoDir, nil, binStrip)); got != "cgo=64|val=9.8376|type=Scaler[float64]" {
+				if got := strings.TrimSpace(runCmd(t, cgoDir, nil, binStrip)); got != "cgo=64|val=9.8376|type=Scaler[float64]" {
 					t.Fatalf("unexpected cgo %s output %q", m.name, got)
 				}
-				if ver := runCmd(cgoDir, nil, goTool, "version", "-m", binStrip); !strings.Contains(ver, "example.com/cgostrip") {
+				if ver := runCmd(t, cgoDir, nil, goTool, "version", "-m", binStrip); !strings.Contains(ver, "example.com/cgostrip") {
 					t.Fatalf("go version -m missing module metadata on cgo %s:\n%s", m.name, ver)
 				}
 
-				nmBase := runCmd(cgoDir, nil, goTool, "tool", "nm", binBase)
-				nmStrip := runCmd(cgoDir, nil, goTool, "tool", "nm", binStrip)
+				nmBase := runCmd(t, cgoDir, nil, goTool, "tool", "nm", binBase)
+				nmStrip := runCmd(t, cgoDir, nil, goTool, "tool", "nm", binStrip)
 				baseLines := len(strings.Split(strings.TrimSpace(nmBase), "\n"))
 				stripLines := len(strings.Split(strings.TrimSpace(nmStrip), "\n"))
 				if stripLines >= baseLines {
