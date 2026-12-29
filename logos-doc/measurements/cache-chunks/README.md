@@ -203,5 +203,5 @@ also consume additional space.
 
 [Git pack indexes](https://git-scm.com/docs/pack-format) illustrate
 offset addressing. This experiment uses neither deltas nor compression.
-[Taher et al., EASE 2026](https://seal-queensu.github.io/publications/pdf/EASE-Taher-2026.pdf)
+[Ghaleb et al., EASE 2026](https://seal-queensu.github.io/publications/pdf/EASE-Taher-2026.pdf)
 give broader evidence for measuring build duration alongside cache reuse.
