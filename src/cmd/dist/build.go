@@ -1463,7 +1463,7 @@ func cmdbootstrap() {
 	// Use a build cache separate from the default user one.
 	// setup removes it on exit, so build only the packages needed by
 	// the installed commands rather than priming it with all of std.
-	os.Setenv("GOCACHE", pathf("%s/pkg/obj/go-build", goroot))
+	setBootstrapCache(goroot)
 
 	// Disable GOEXPERIMENT when building toolchain1 and
 	// go_bootstrap. We don't need any experiments for the
