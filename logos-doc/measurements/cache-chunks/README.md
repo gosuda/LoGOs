@@ -144,3 +144,64 @@ make allocated blocks differ from physical device usage. For comparison,
 [EngFlow's LLVM study](https://blog.engflow.com/2026/07/15/reduce-llvm-build-artifact-storage-costs-by-50-with-content-defined-chunking/)
 measured remote storage growth. [LLVM's on-disk CAS](https://llvm.org/doxygen/OnDiskGraphDB_8cpp_source.html)
 can pool smaller records. Neither layout is simulated here.
+
+## Verified warm reads on Linux
+
+Compare a full-file read with two Gear layouts. The loose layout opens
+one file per chunk reference. The packed layout stores unique chunks in
+first-reference order in one immutable file. It adds an 8-byte offset
+to every 36-byte manifest entry and opens the pack once per large output.
+Both layouts leave files of at most 2 MiB intact. The pack builder uses
+a temporary in-memory index. The reader needs only the manifests.
+
+```sh
+: "${work:?set work to the snapshot directory}"
+d=logos-doc/measurements/cache-chunks
+mkdir -p "$work/tmp"
+go test -c -o "$work/reads" "$d/main.go" "$d/main_test.go" \
+    "$d/layout_linux_test.go" "$d/read_linux_test.go"
+TMPDIR="$work/tmp" "$work/reads" -test.v -test.run '^TestSnapshotReads$' \
+    -read-rounds=60 -- "$work"/after/*.a
+TMPDIR="$work/tmp" "$work/reads" -test.v -test.run '^TestSnapshotReads$' \
+    -read-rounds=60 -- "$work"/after/*.a "$work"/before/*.a
+```
+
+Run all six orders once per block after one warmup per layout. A sample
+includes opening files, reading every distinct output and checking its
+SHA-256 digest against the original. The reader reuses one 256 KiB
+payload buffer. The numbers exclude writing restored files, compaction,
+crash recovery and eviction. Percentiles use nearest rank. With zero
+rounds the test checks the layouts without timing them.
+
+### Two source versions of four package archives
+
+LoGOs go1.27.5 built `cmd/compile/internal/ssa`, `cmd/link/internal/ld`,
+`cmd/compile/internal/types2` and `cmd/go/internal/cache` on linux/amd64
+with `CGO_ENABLED=0 go build -trimpath -o "$archive" "$pkg"`.
+The after set used [01c7de7e](https://github.com/gosuda/LoGOs/commit/01c7de7e2b45402f68f8bd8ea8c4dbcdb4a04771).
+For the before set, a Go build overlay restored the changed non-test
+Go files in just those packages to [dfce8d6f](https://github.com/gosuda/LoGOs/commit/dfce8d6fa31328a4c3d2fe53bce5b382269c0d6e).
+Files added since then were hidden. Everything outside these packages
+and the compiler stayed fixed. The reader used Go 1.27.3, one pinned
+logical CPU and 4 KiB filesystem blocks. Each row covers 60 samples.
+
+| Inputs | Layout | Allocated bytes | p50 ms | p95 ms |
+| --- | --- | ---: | ---: | ---: |
+| After | Whole | 77,574,144 | 52.91 | 85.28 |
+| After | Loose | 79,298,560 | 58.63 | 84.42 |
+| After | Packed | 77,615,104 | 55.74 | 94.32 |
+| Both | Whole | 154,566,656 | 110.21 | 235.72 |
+| Both | Loose | 142,290,944 | 121.88 | 308.83 |
+| Both | Packed | 139,337,728 | 115.83 | 392.16 |
+
+Packing cost 40,960 extra bytes for one version. Across two versions
+it saved 9.85% compared with whole files and increased the observed
+median read time by 5.09%. Another build ran on the shared host.
+Tail times were unstable. Do not infer a stable latency penalty or
+a production hit rate from this sample. Retaining original paths would
+also consume additional space.
+
+[Git pack indexes](https://git-scm.com/docs/pack-format) illustrate
+offset addressing. This experiment uses neither deltas nor compression.
+[Ghaleb et al., EASE 2026](https://seal-queensu.github.io/publications/pdf/EASE-Taher-2026.pdf)
+give broader evidence for measuring build duration alongside cache reuse.

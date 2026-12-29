@@ -1793,10 +1793,13 @@ func (ctxt *Link) hostlink() {
 		argv = append(argv, "-fuse-ld="+altLinker)
 	}
 
-	if ctxt.IsELF && linkerFlagSupported(ctxt.Arch, ctxt.extld(), "", "-Wl,--build-id=0x1234567890abcdef") { // Solaris ld doesn't support --build-id.
+	// Leave the driver's default alone when no build ID was requested.
+	// Explicit -B=none still needs the probe since some linkers lack --build-id.
+	if ctxt.IsELF && (len(buildinfo) > 0 || *flagHostBuildid == "none") &&
+		linkerFlagSupported(ctxt.Arch, ctxt.extld(), "", "-Wl,--build-id=0x1234567890abcdef") {
 		if len(buildinfo) > 0 {
 			argv = append(argv, fmt.Sprintf("-Wl,--build-id=0x%x", buildinfo))
-		} else if *flagHostBuildid == "none" {
+		} else {
 			argv = append(argv, "-Wl,--build-id=none")
 		}
 	}

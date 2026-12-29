@@ -51,6 +51,7 @@ func TestSizeof(t *testing.T) {
 		{Scope{}, 60, 104},
 		{Package{}, 64, 120},
 		{_TypeSet{}, 28, 56},
+		{Selection{}, 32, 64},
 	}
 
 	for _, test := range tests {

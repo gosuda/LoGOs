@@ -408,7 +408,7 @@ func (check *Checker) logosOptSelect(x *operand, e *syntax.OptSelectExpr) exprKi
 		s.recv = nil
 		rt = &s
 		if selections := check.Selections; selections != nil {
-			selections[(*syntax.SelectorExpr)(e)] = &Selection{kind: MethodVal, recv: elem, obj: obj, index: index, indirect: indirect}
+			selections[(*syntax.SelectorExpr)(e)] = &Selection{kind: int8(MethodVal), recv: elem, obj: obj, index: index, indirect: indirect}
 		}
 	default:
 		check.errorf(e.Sel, MissingFieldOrMethod, "%s?.%s undefined (not a field or method)", logosNotAnOption, e.Sel.Value)

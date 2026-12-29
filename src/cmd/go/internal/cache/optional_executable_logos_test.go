@@ -810,7 +810,7 @@ func TestClearOptionalSightingsKeepsPendingMarkers(t *testing.T) {
 	}
 	b := c.budget.Load()
 	b.mu.Lock()
-	sightings, err := b.sightingsLocked()
+	sightings, err := b.sightingsLocked(nil)
 	b.mu.Unlock()
 	if err != nil {
 		t.Fatal(err)
