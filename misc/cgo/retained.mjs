@@ -11,8 +11,34 @@ import { promisify } from "node:util";
 import { experiments } from "./common.mjs";
 
 const execFileAsync = promisify(execFile);
-const archiveSha256 = "e144f950667cc56d922759d45c69ad32fa476994eec15e2f9bc69ad079046177";
-const revision = "8a2c6dbb79292eddd66595e32476bfddd2d26b92";
+// Pin each archive to its source and exact failed rows before extracting it.
+const campaigns = [
+  {
+    run: 52169509514, artifact: 18002155770,
+    revision: "8a2c6dbb79292eddd66595e32476bfddd2d26b92",
+    archiveSha256: "e144f950667cc56d922759d45c69ad32fa476994eec15e2f9bc69ad079046177",
+    rejected: ["BenchmarkCgoOptNocallback", "BenchmarkCgoOptLateContract", "BenchmarkCgoOptSpanLookup"],
+  },
+  {
+    run: 52400599100, artifact: 18096437079,
+    revision: "c0f3f94d44601e89c860ac1d814b4246c1e83675",
+    archiveSha256: "eea3567f45a6689de60bc7f7f447d55c1afc8fe13a2259ec1af49d642d70ce77",
+    rejected: ["BenchmarkCgoOptNocallback", "BenchmarkCgoOptLateContract"],
+  },
+  {
+    run: 52408292820, artifact: 18099504021,
+    revision: "df690b077e797782666745c7d4926041a2254ced",
+    archiveSha256: "37cb7a24dac18f6b8d21f66ccc83a705a9dadf9b8c671f74b1228f092c2a72ea",
+    rejected: ["BenchmarkCgoOptSpanLookup"],
+  },
+];
+
+export function retainedCampaign(sha256) {
+  const campaign = campaigns.find((entry) => entry.archiveSha256 === sha256);
+  assert.ok(campaign, "archive SHA-256 does not match a trusted digest");
+  return campaign;
+}
+
 const phases = { baseline: experiments.off, candidate: experiments.on, integration: experiments.on };
 
 function digest(data) {
@@ -21,9 +47,10 @@ function digest(data) {
 
 async function stageArchive(archive, directory) {
   const data = await readFile(archive);
-  assert.equal(digest(data), archiveSha256, "archive SHA-256 does not match the trusted digest");
+  const campaign = retainedCampaign(digest(data));
   assert.equal((await readdir(directory)).length, 0, "scratch directory is not empty");
   await writeFile(join(directory, "archive.zip"), data, { flag: "wx", mode: 0o400 });
+  return campaign;
 }
 
 async function member(directory, name) {
@@ -37,12 +64,13 @@ async function member(directory, name) {
   return stdout;
 }
 
-async function rejectedRows(directory) {
+async function rejectedRows(directory, expected) {
   const summary = JSON.parse((await member(directory, "summary.json")).toString("utf8"));
   assert.equal(summary.status, "not-accepted");
   const rows = [];
   for (const { name, status, iterations, role } of summary.rows) {
     if (status !== "reference-rejected" && status !== "latency-rejected") continue;
+    assert.equal(role, status === "reference-rejected" ? "reference" : "target");
     assert.ok(Number.isSafeInteger(iterations) && iterations > 0, name + ": invalid work");
     const frozen = JSON.parse((await member(directory, name + "/frozen-work.json")).toString("utf8"));
     assert.equal(frozen.name, name);
@@ -50,18 +78,18 @@ async function rejectedRows(directory) {
     assert.equal(frozen.iterations, iterations);
     rows.push({ name, iterations });
   }
-  assert.equal(rows.length, 3, "expected three rejected rows");
+  assert.deepEqual(rows.map((row) => row.name), expected, "unexpected rejected rows");
   return rows;
 }
 
 export async function loadCampaign(archive, directory) {
   const scratch = resolve(directory);
-  await stageArchive(archive, scratch);
+  const campaign = await stageArchive(archive, scratch);
   const { fingerprint, builds: manifest } = JSON.parse((await member(scratch, "builds.json")).toString("utf8"));
-  assert.equal(fingerprint.head, revision);
+  assert.equal(fingerprint.head, campaign.revision);
   assert.equal(manifest.candidate.sha256, manifest.integration.sha256);
   assert.notEqual(manifest.baseline.sha256, manifest.candidate.sha256);
-  const rows = await rejectedRows(scratch);
+  const rows = await rejectedRows(scratch, campaign.rejected);
   const builds = {};
   for (const [phase, experiment] of Object.entries(phases)) {
     const { env, bytes, sha256 } = manifest[phase];
@@ -75,5 +103,5 @@ export async function loadCampaign(archive, directory) {
     await writeFile(binary, data, { flag: "wx", mode: 0o500 });
     builds[phase] = { binary, sha256, experiment };
   }
-  return { run: 52169509514, artifact: 18002155770, revision, archiveSha256, builds, rows };
+  return { ...campaign, builds, rows };
 }
