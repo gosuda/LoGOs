@@ -374,6 +374,9 @@ func applyOwnedConditionsAndCollisions(ctx context.Context, plan *ejectPlan, des
 }
 
 func ownedResolveGroup(ctx context.Context, plan *ejectPlan, dir string, dests []*ownedDest) ([]*ownedDest, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	pkgName := dests[0].owner.Name
 
 	type declaration struct {
