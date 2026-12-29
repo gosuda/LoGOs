@@ -45,9 +45,8 @@ type footprint struct {
 
 // Measure one whole-file baseline and one loose layout in a fresh tree.
 // Keeping all eligible originals costs extra. Small files exist once.
-func materialize(t *testing.T, paths []string, width int) footprint {
+func materialize(t *testing.T, dir string, paths []string, width int) footprint {
 	t.Helper()
-	dir := t.TempDir()
 	whole := make(map[digest]bool)
 	seen := make(map[digest]bool)
 	var size footprint
@@ -140,7 +139,7 @@ func TestSnapshotBlocks(t *testing.T) {
 		width int
 		model model
 	}{{"fixed", r.FixedWidth, r.Fixed}, {"gear", 0, r.Gear}} {
-		s := materialize(t, paths, tc.width)
+		s := materialize(t, t.TempDir(), paths, tc.width)
 		if s.logical != tc.model.EstimatedBytes || s.retained < s.loose || s.retained < s.whole {
 			t.Fatalf("%s: inconsistent footprint %+v for %+v", tc.name, s, r)
 		}
