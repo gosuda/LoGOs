@@ -9,6 +9,7 @@ package list
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"go/build"
 	"internal/testenv"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"cmd/go/internal/cache"
 	"cmd/go/internal/cfg"
 	"cmd/go/internal/load"
 	"cmd/go/internal/logos/settings"
@@ -195,6 +197,11 @@ func TestLogosHintsAndDiagsCacheReuseAndInvalidation(t *testing.T) {
 
 func runLogosHintsCacheSubproc(t *testing.T) {
 	t.Helper()
+	if dc, ok := cache.Default().(*cache.DiskCache); ok {
+		if _, _, err := dc.PutOptional(cache.ActionID{0xff}, bytes.NewReader([]byte("probe"))); errors.Is(err, cache.ErrSkipped) {
+			t.Skipf("skipping optional cache reuse test on low-disk volume: %v", err)
+		}
+	}
 	tmp := t.TempDir()
 	fakeToolDir := filepath.Join(tmp, "tool")
 	if err := os.MkdirAll(fakeToolDir, 0o755); err != nil {

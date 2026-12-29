@@ -7,7 +7,9 @@
 package lintcmd_test
 
 import (
+	"errors"
 	"internal/testenv"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -60,7 +62,7 @@ func TestLogosLintSkipsVCSSubprocesses(t *testing.T) {
 		}
 	}
 
-	cmd := exec.Command(logosBin, "lint", "./...")
+	cmd := exec.CommandContext(t.Context(), logosBin, "lint", "./...")
 	cmd.Dir = repoDir
 	env := slices.DeleteFunc(slices.Clone(os.Environ()), func(kv string) bool {
 		return strings.HasPrefix(kv, "PATH=") || strings.HasPrefix(kv, "GOCACHE=") || strings.HasPrefix(kv, "GOFLAGS=")
@@ -73,8 +75,11 @@ func TestLogosLintSkipsVCSSubprocesses(t *testing.T) {
 	if err != nil {
 		t.Fatalf("logos lint ./... failed: %v\n%s", err, out)
 	}
-	if _, err := os.Stat(gitMarker); !os.IsNotExist(err) {
-		data, _ := os.ReadFile(gitMarker)
+	if _, err := os.Stat(gitMarker); !errors.Is(err, fs.ErrNotExist) {
+		data, readErr := os.ReadFile(gitMarker)
+		if readErr != nil {
+			t.Fatalf("logos lint unexpectedly touched git marker (stat err=%v, read err=%v)", err, readErr)
+		}
 		t.Fatalf("logos lint unexpectedly spawned git subprocess: %s", data)
 	}
 }

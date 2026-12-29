@@ -314,7 +314,7 @@ func logosHintsCompileCmd(p *load.Package, compileArgs []string) (*exec.Cmd, boo
 }
 
 func logosHintsCacheKey(p *load.Package, sources []string, embedJSON []byte, embedActuals []string, wantGoLint, overlaid bool) (cache.ActionID, *hintsInputSnapshot, bool) {
-	if p == nil || overlaid || cfg.BuildA || cfg.BuildN || len(cfg.BuildToolexec) != 0 || cfg.BuildToolchainName != "gc" {
+	if p == nil || overlaid || cfg.BuildA || cfg.BuildN || len(cfg.BuildToolexec) != 0 || (cfg.BuildToolchainName != "" && cfg.BuildToolchainName != "gc") {
 		return cache.ActionID{}, nil, false
 	}
 	cacheDir, _, err := cache.DefaultDir()
