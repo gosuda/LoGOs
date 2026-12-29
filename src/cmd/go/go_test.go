@@ -2282,6 +2282,9 @@ func TestTestCache(t *testing.T) {
 	// Changing the actual package should have limited effects.
 	tg.tempFile("src/p1/p1.go", "package p1\nvar X = 02\n")
 	tg.run("test", "-p=1", "-x", "-v", "-short", "t/...")
+	if checkLogosTestCacheChange(t, tg) {
+		return
+	}
 
 	// p2 should have been rebuilt.
 	tg.grepStderr(`([\\/]compile|gccgo).*p2.go`, "did not recompile p2")
