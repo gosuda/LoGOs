@@ -48,6 +48,7 @@ func TestSizeof(t *testing.T) {
 		{Scope{}, 44, 88},
 		{Package{}, 44, 88},
 		{_TypeSet{}, 28, 56},
+		{Selection{}, 32, 64},
 	}
 	for _, test := range tests {
 		got := reflect.TypeOf(test.val).Size()

@@ -15,6 +15,20 @@ func init() {
 	bootstrapDirs = append(bootstrapDirs, "cmd/internal/logosowned")
 }
 
+// The staleness checks need archives from preceding bootstrap stages.
+// The automatic budget can prevent caching them on small volumes. This cache
+// is private to dist and setup removes it on exit. Honor explicit budgets.
+func setBootstrapCache(root string) {
+	if err := os.Setenv("GOCACHE", filepath.Join(root, "pkg", "obj", "go-build")); err != nil {
+		fatalf("setting bootstrap cache: %v", err)
+	}
+	if os.Getenv("LOGOSCACHEBUDGET") == "" {
+		if err := os.Setenv("LOGOSCACHEBUDGET", "off"); err != nil {
+			fatalf("setting bootstrap cache budget: %v", err)
+		}
+	}
+}
+
 var bootstrapLogosVendorModules = []string{
 	"golang.org/x/mod/module",
 	"golang.org/x/mod/semver",

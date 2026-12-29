@@ -195,6 +195,8 @@ change the original verdict or establish a performance floor.
 | [52169509514](https://github.com/gosuda/LoGOs/actions/runs/52169509514/job/161331374163) | `8a2c6dbb` | 18002155770 | Nocallback, LateContract, SpanLookup |
 | [52400599100](https://github.com/gosuda/LoGOs/actions/runs/52400599100/job/162099675885) | `c0f3f94d` | 18096437079 | Nocallback, LateContract |
 | [52408292820](https://github.com/gosuda/LoGOs/actions/runs/52408292820/job/162124839368) | `df690b07` | 18099504021 | SpanLookup |
+| [52621862629](https://github.com/gosuda/LoGOs/actions/runs/52621862629/job/162850532786) | `787d068e` | 18190726089 | Nocallback, LateContract, SpanLookup, PointerFreeAddress |
+| [52622738363](https://github.com/gosuda/LoGOs/actions/runs/52622738363/job/162853966285) | `01c7de7e` | 18190805555 | Nocallback |
 
 On same-repository PRs that change the diagnostic, `cgo-order.yml` uses
 the first archive. To replay a different run locally, choose its artifact
@@ -211,6 +213,14 @@ once, in sequence. Every six measured blocks cover all six orders.
 medians across all 12 measured blocks and `positions` gives medians
 for each position within a block. Both exclude warmups and report Go
 ns/op and process wall seconds separately.
+
+`control` pairs the two byte-identical builds by measured block.
+For each block, subtract integration from candidate in Go ns/op.
+`medianDeltaNs` gives the median signed difference. A positive value
+means the candidate took longer. `medianAbsoluteDeltaNs` gives the
+median magnitude, so opposite signs cannot cancel. `signs` counts
+positive, negative and zero differences across the 12 pairs. This
+describes timing variation and leaves the benchmark verdict unchanged.
 
 On Linux amd64, set `RUNNER_TEMP` to a private directory outside the
 checkout. Set `cpu` to an allowed logical CPU. For a controlled comparison,

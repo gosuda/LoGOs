@@ -31,6 +31,19 @@ const campaigns = [
     archiveSha256: "37cb7a24dac18f6b8d21f66ccc83a705a9dadf9b8c671f74b1228f092c2a72ea",
     rejected: ["BenchmarkCgoOptSpanLookup"],
   },
+  {
+    run: 52621862629, artifact: 18190726089,
+    revision: "787d068e01b5ca80ab9981b66f95565f60d93f19",
+    archiveSha256: "4b752623cf8f49b3c25e6ceb96910be23aa044bd486720f175a0b8819770cd89",
+    rejected: ["BenchmarkCgoOptNocallback", "BenchmarkCgoOptLateContract",
+      "BenchmarkCgoOptSpanLookup", "BenchmarkCgoOptPointerFreeAddress"],
+  },
+  {
+    run: 52622738363, artifact: 18190805555,
+    revision: "01c7de7e2b45402f68f8bd8ea8c4dbcdb4a04771",
+    archiveSha256: "00605ce547d07f4e961ea3efdbcc2ca39aee6c63f327b3733316ac9d972b2835",
+    rejected: ["BenchmarkCgoOptNocallback"],
+  },
 ];
 
 export function retainedCampaign(sha256) {

@@ -51,7 +51,7 @@ func LookupSelection(T Type, addressable bool, pkg *Package, name string) (Selec
 	default:
 		panic(obj) // can't happen
 	}
-	return Selection{kind, T, obj, index, indirect}, true
+	return Selection{int8(kind), indirect, T, obj, index}, true
 }
 
 // Internal use of LookupFieldOrMethod: If the obj result is a method
