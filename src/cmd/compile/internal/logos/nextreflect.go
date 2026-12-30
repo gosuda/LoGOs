@@ -291,22 +291,6 @@ func (ctx *nextReflectContext) isBlockLocalVar(v *types2.Var) bool {
 	return v.Parent() != nil
 }
 
-func nextCountPkgRefs(info *types2.Info, root syntax.Node, target *types2.PkgName) int {
-	if info == nil || root == nil || target == nil {
-		return 0
-	}
-	n := 0
-	syntax.Inspect(root, func(cur syntax.Node) bool {
-		if id, ok := cur.(*syntax.Name); ok {
-			if pn, ok := info.Uses[id].(*types2.PkgName); ok && pn == target {
-				n++
-			}
-		}
-		return true
-	})
-	return n
-}
-
 func nextAddPkgRefs(info *types2.Info, root syntax.Node, pkgs map[*types2.PkgName]*syntax.ImportDecl, dst map[*types2.PkgName]int) {
 	if info == nil || root == nil || len(pkgs) == 0 || dst == nil {
 		return
@@ -334,6 +318,22 @@ func nextNetPkgRefDiff(info *types2.Info, call syntax.Node, pkgs map[*types2.Pkg
 	return diff
 }
 
+func (s *nextScan) reflectImportSpecSpan(imp *syntax.ImportDecl) (int, int, bool) {
+	if imp == nil || imp.Path == nil {
+		return 0, 0, false
+	}
+	specPos := imp.Path.Pos()
+	if imp.LocalPkgName != nil {
+		specPos = imp.LocalPkgName.Pos()
+	}
+	start, errS := offsetOf(s.starts, len(s.src), specPos)
+	end, okE := s.endOf(imp.Path)
+	if errS != nil || !okE || start >= end {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
 func (s *nextScan) reflectFile(f *syntax.File) {
 	if s.info == nil {
 		return
@@ -342,6 +342,7 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	reflectPkgs := make(map[*types2.PkgName]*syntax.ImportDecl)
 	allFilePkgs := make(map[*types2.PkgName]*syntax.ImportDecl)
 	comptimeQual := ""
+	var comptimePkg *types2.PkgName
 	for _, decl := range f.DeclList {
 		imp, ok := decl.(*syntax.ImportDecl)
 		if !ok || imp.Path == nil {
@@ -361,8 +362,9 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 				reflectImps = append(reflectImps, imp)
 			}
 		case "comptime":
-			if pn.Name() != "." && pn.Name() != "_" {
+			if pn.Name() != "." && pn.Name() != "_" && comptimePkg == nil {
 				comptimeQual = pn.Name()
+				comptimePkg = pn
 			}
 		}
 	}
@@ -485,8 +487,28 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 		return true
 	})
 
+	removableReflect := make(map[*types2.PkgName]bool, len(reflectImps))
+	for idx, imp := range reflectImps {
+		pn := s.info.PkgNameOf(imp)
+		if pn == nil {
+			continue
+		}
+		start, end, ok := s.reflectImportSpecSpan(imp)
+		if !ok {
+			continue
+		}
+		if _, _, okRm := s.unusedImportRemoveSpan(imp, start, end); okRm {
+			removableReflect[pn] = true
+		} else if comptimePkg == nil && idx == 0 && len(reflectImps) == 1 {
+			removableReflect[pn] = true
+		}
+	}
+	isProtectedImport := func(pn *types2.PkgName) bool {
+		return pn == comptimePkg || removableReflect[pn]
+	}
+
 	// Ensure discarding type or expression operands across the batch never
-	// strands a non-reflect import with zero remaining uses.
+	// strands an import declaration that cannot be swapped or removed.
 	for {
 		candidateOtherDiff := make(map[*types2.PkgName]int)
 		for i := range events {
@@ -494,7 +516,7 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 				continue
 			}
 			for pn, d := range events[i].netPkgRefDiff {
-				if reflectPkgs[pn] == nil && pn.Imported().Path() != "comptime" {
+				if !isProtectedImport(pn) {
 					candidateOtherDiff[pn] += d
 				}
 			}
@@ -506,7 +528,7 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 			}
 			strandsImport := false
 			for pn, d := range events[i].netPkgRefDiff {
-				if d <= 0 || reflectPkgs[pn] != nil || pn.Imported().Path() == "comptime" {
+				if d <= 0 || isProtectedImport(pn) {
 					continue
 				}
 				if totalPkgRefs[pn] > 0 && candidateOtherDiff[pn] >= totalPkgRefs[pn] {
@@ -518,7 +540,7 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 				events[i].eligible = false
 				for pn, d := range events[i].netPkgRefDiff {
 					rewrittenPkgRefs[pn] -= d
-					if reflectPkgs[pn] == nil && pn.Imported().Path() != "comptime" {
+					if !isProtectedImport(pn) {
 						candidateOtherDiff[pn] -= d
 					}
 				}
@@ -558,35 +580,45 @@ func (s *nextScan) reflectFile(f *syntax.File) {
 	if !anyEligible {
 		return
 	}
-	imp := reflectImps[0]
-	pn := s.info.PkgNameOf(imp)
-	specPos := imp.Path.Pos()
-	if imp.LocalPkgName != nil {
-		specPos = imp.LocalPkgName.Pos()
-	}
-	start, errS := offsetOf(s.starts, len(s.src), specPos)
-	end, okE := s.endOf(imp.Path)
-	if errS != nil || !okE || start >= end {
-		return
-	}
-	allReflectRewritten := pn != nil && totalPkgRefs[pn] > 0 && totalPkgRefs[pn] == rewrittenPkgRefs[pn]
-	if comptimeQual != "" {
-		if allReflectRewritten {
-			if rmStart, rmEnd, ok := s.unusedImportRemoveSpan(imp, start, end); ok {
-				s.emitEdit(nextRuleReflect, rmStart, rmEnd, "")
-			}
+
+	swapped := false
+	var keepImp *syntax.ImportDecl
+	for _, imp := range reflectImps {
+		pn := s.info.PkgNameOf(imp)
+		if pn == nil {
+			continue
 		}
-		return
+		if keepImp == nil {
+			keepImp = imp
+		}
+		start, end, ok := s.reflectImportSpecSpan(imp)
+		if !ok {
+			continue
+		}
+		allReflectRewritten := totalPkgRefs[pn] > 0 && rewrittenPkgRefs[pn] >= totalPkgRefs[pn]
+		if !allReflectRewritten {
+			continue
+		}
+		if comptimePkg == nil && !swapped {
+			s.emitEdit(nextRuleReflect, start, end, `"comptime"`)
+			swapped = true
+			continue
+		}
+		if rmStart, rmEnd, okRm := s.unusedImportRemoveSpan(imp, start, end); okRm {
+			s.emitEdit(nextRuleReflect, rmStart, rmEnd, "")
+		}
 	}
-	if allReflectRewritten {
-		s.emitEdit(nextRuleReflect, start, end, `"comptime"`)
-		return
-	}
-	origSpec := strings.TrimSpace(string(s.src[start:end]))
-	if imp.Group != nil {
-		s.emitEdit(nextRuleReflect, start, end, "\"comptime\"\n\t"+origSpec)
-	} else if kwStart := s.importKeywordStart(start); kwStart >= 0 {
-		s.emitEdit(nextRuleReflect, kwStart, end, "import (\n\t\"comptime\"\n\t"+origSpec+"\n)")
+	if comptimePkg == nil && !swapped && keepImp != nil {
+		start, end, ok := s.reflectImportSpecSpan(keepImp)
+		if !ok {
+			return
+		}
+		origSpec := strings.TrimSpace(string(s.src[start:end]))
+		if keepImp.Group != nil {
+			s.emitEdit(nextRuleReflect, start, end, "\"comptime\"\n\t"+origSpec)
+		} else if kwStart := s.importKeywordStart(start); kwStart >= 0 {
+			s.emitEdit(nextRuleReflect, kwStart, end, "import (\n\t\"comptime\"\n\t"+origSpec+"\n)")
+		}
 	}
 }
 
@@ -925,14 +957,20 @@ func (s *nextScan) extractStaticReflectTarget(f *syntax.File, rcall *syntax.Call
 		if targType == nil {
 			return nil, "", nil, nil, nil, false
 		}
-		ts, okS := s.startOf(targs[0])
-		te, okE := s.endOf(targs[0])
-		if !okS || !okE {
-			return nil, "", nil, nil, nil, false
+		var kept map[*types2.PkgName]int
+		targText, okT := s.nextTypeForArgText(idx)
+		if okT {
+			kept = make(map[*types2.PkgName]int)
+			nextAddPkgRefs(s.info, targs[0], allFilePkgs, kept)
+		} else {
+			spelled, spKept, okS := s.spellNextTypeWithRefs(f, rcall.Pos(), targType)
+			if !okS {
+				return nil, "", nil, nil, nil, false
+			}
+			targText = spelled
+			kept = spKept
 		}
-		kept := make(map[*types2.PkgName]int)
-		nextAddPkgRefs(s.info, targs[0], allFilePkgs, kept)
-		return pn, strings.TrimSpace(string(s.src[ts:te])), targType, nil, kept, true
+		return pn, targText, targType, nil, kept, true
 	}
 
 	sel, ok := unwrapParen(rcall.Fun).(*syntax.SelectorExpr)
@@ -1264,8 +1302,105 @@ func (s *nextScan) spellNextSig(f *syntax.File, pos syntax.Pos, sig *types2.Sign
 	return b.String(), true
 }
 
+func (s *nextScan) spellNamedObj(f *syntax.File, pos syntax.Pos, obj *types2.TypeName, targsList *types2.TypeList, used map[*types2.PkgName]int) (string, bool) {
+	if obj == nil {
+		return "", false
+	}
+	baseName := ""
+	var matchedPn *types2.PkgName
+	if obj.Pkg() == nil {
+		if s.nameShadowedAt(f, pos, obj.Name()) {
+			return "", false
+		}
+		baseName = obj.Name()
+	} else {
+		fileScope := s.info.Scopes[f]
+		samePkg := fileScope != nil && fileScope.Parent() == obj.Pkg().Scope()
+		if !samePkg && !obj.Exported() {
+			return "", false
+		}
+		if samePkg {
+			if scope := s.innermostScope(f, pos); scope != nil {
+				if found := scope.LookupParent(obj.Name(), pos); found == obj {
+					baseName = obj.Name()
+				}
+			}
+		} else {
+			for _, decl := range f.DeclList {
+				imp, ok := decl.(*syntax.ImportDecl)
+				if !ok {
+					continue
+				}
+				pn := s.info.PkgNameOf(imp)
+				if pn != nil && pn.Imported() == obj.Pkg() && s.pkgNameAccessibleAt(f, pos, pn) {
+					baseName = pn.Name() + "." + obj.Name()
+					matchedPn = pn
+					break
+				}
+			}
+			if baseName == "" {
+				if scope := s.innermostScope(f, pos); scope != nil {
+					if found := scope.LookupParent(obj.Name(), pos); found == obj {
+						baseName = obj.Name()
+					}
+				}
+			}
+		}
+	}
+	if baseName == "" {
+		return "", false
+	}
+	if targsList.Len() == 0 {
+		if matchedPn != nil && used != nil {
+			used[matchedPn]++
+		}
+		return baseName, true
+	}
+	var subUsed map[*types2.PkgName]int
+	if used != nil {
+		subUsed = make(map[*types2.PkgName]int)
+	}
+	targs := make([]string, targsList.Len())
+	for i := range targsList.Len() {
+		sp, ok := s.spellNextType(f, pos, targsList.At(i), subUsed)
+		if !ok {
+			return "", false
+		}
+		targs[i] = sp
+	}
+	if used != nil {
+		if matchedPn != nil {
+			used[matchedPn]++
+		}
+		for k, v := range subUsed {
+			used[k] += v
+		}
+	}
+	return baseName + "[" + strings.Join(targs, ", ") + "]", true
+}
+
 func (s *nextScan) spellNextType(f *syntax.File, pos syntax.Pos, t types2.Type, used map[*types2.PkgName]int) (string, bool) {
-	switch u := types2.Unalias(t).(type) {
+	if al, ok := t.(*types2.Alias); ok && al != nil && al.Obj() != nil && al.Obj().Pkg() != nil {
+		var subUsed map[*types2.PkgName]int
+		if used != nil {
+			subUsed = make(map[*types2.PkgName]int)
+		}
+		if sp, okU := s.spellNextUnaliased(f, pos, types2.Unalias(t), subUsed); okU {
+			for k, v := range subUsed {
+				used[k] += v
+			}
+			return sp, true
+		}
+		if al.TypeParams().Len() > 0 && al.TypeArgs().Len() == 0 {
+			return "", false
+		}
+		return s.spellNamedObj(f, pos, al.Obj(), al.TypeArgs(), used)
+	}
+	return s.spellNextUnaliased(f, pos, types2.Unalias(t), used)
+}
+
+func (s *nextScan) spellNextUnaliased(f *syntax.File, pos syntax.Pos, u types2.Type, used map[*types2.PkgName]int) (string, bool) {
+	switch u := u.(type) {
 	case *types2.Basic:
 		if u.Info()&types2.IsUntyped != 0 || u.Kind() == types2.Invalid {
 			return "", false
@@ -1298,6 +1433,9 @@ func (s *nextScan) spellNextType(f *syntax.File, pos syntax.Pos, t types2.Type, 
 		}
 		return "[]" + elem, true
 	case *types2.Array:
+		if u.Len() < 0 {
+			return "", false
+		}
 		elem, ok := s.spellNextType(f, pos, u.Elem(), used)
 		if !ok {
 			return "", false
@@ -1321,7 +1459,7 @@ func (s *nextScan) spellNextType(f *syntax.File, pos syntax.Pos, t types2.Type, 
 		case types2.SendOnly:
 			return "chan<- " + elem, true
 		default:
-			if ch, ok := types2.Unalias(u.Elem()).(*types2.Chan); ok && ch.Dir() == types2.RecvOnly {
+			if strings.HasPrefix(elem, "<-chan ") {
 				return "chan (" + elem + ")", true
 			}
 			return "chan " + elem, true
@@ -1346,18 +1484,9 @@ func (s *nextScan) spellNextType(f *syntax.File, pos syntax.Pos, t types2.Type, 
 		for i := range u.NumMethods() {
 			m := u.Method(i)
 			if !m.Exported() {
-				scope := s.innermostScope(f, pos)
-				if scope == nil || m.Pkg() == nil || scope.LookupParent(m.Name(), pos) == nil {
-					// Allow unexported interface method only within its own package.
-					fileScope := s.info.Scopes[f]
-					if fileScope == nil || fileScope.Parent() != m.Pkg().Scope() {
-						return "", false
-					}
-				} else {
-					fileScope := s.info.Scopes[f]
-					if fileScope == nil || fileScope.Parent() != m.Pkg().Scope() {
-						return "", false
-					}
+				fileScope := s.info.Scopes[f]
+				if fileScope == nil || m.Pkg() == nil || fileScope.Parent() != m.Pkg().Scope() {
+					return "", false
 				}
 			}
 			msig, ok := m.Type().(*types2.Signature)
@@ -1380,54 +1509,10 @@ func (s *nextScan) spellNextType(f *syntax.File, pos syntax.Pos, t types2.Type, 
 		}
 		return "", false
 	case *types2.Named:
-		obj := u.Obj()
-		if obj == nil {
+		if u.TypeParams().Len() > 0 && u.TypeArgs().Len() == 0 {
 			return "", false
 		}
-		baseName := ""
-		if obj.Pkg() == nil {
-			if s.nameShadowedAt(f, pos, obj.Name()) {
-				return "", false
-			}
-			baseName = obj.Name()
-		} else {
-			if scope := s.innermostScope(f, pos); scope != nil {
-				if found := scope.LookupParent(obj.Name(), pos); found == obj {
-					baseName = obj.Name()
-				}
-			}
-			if baseName == "" {
-				for _, decl := range f.DeclList {
-					imp, ok := decl.(*syntax.ImportDecl)
-					if !ok {
-						continue
-					}
-					pn := s.info.PkgNameOf(imp)
-					if pn != nil && pn.Imported() == obj.Pkg() && s.pkgNameAccessibleAt(f, pos, pn) {
-						baseName = pn.Name() + "." + obj.Name()
-						if used != nil {
-							used[pn]++
-						}
-						break
-					}
-				}
-			}
-		}
-		if baseName == "" {
-			return "", false
-		}
-		if u.TypeArgs().Len() == 0 {
-			return baseName, true
-		}
-		targs := make([]string, u.TypeArgs().Len())
-		for i := range u.TypeArgs().Len() {
-			sp, ok := s.spellNextType(f, pos, u.TypeArgs().At(i), used)
-			if !ok {
-				return "", false
-			}
-			targs[i] = sp
-		}
-		return baseName + "[" + strings.Join(targs, ", ") + "]", true
+		return s.spellNamedObj(f, pos, u.Obj(), u.TypeArgs(), used)
 	}
 	return "", false
 }
@@ -1456,4 +1541,22 @@ func (s *nextScan) nameShadowedAt(f *syntax.File, pos syntax.Pos, name string) b
 		return false
 	}
 	return true
+}
+
+func (s *nextScan) nextTypeForArgText(idx *syntax.IndexExpr) (string, bool) {
+	endPos, ok := syntax.BracketEnd(s.src, idx.Pos(), syntax.LogosMode)
+	if !ok {
+		return "", false
+	}
+	st, err1 := offsetOf(s.starts, len(s.src), idx.Pos())
+	en, err2 := offsetOf(s.starts, len(s.src), endPos)
+	if err1 != nil || err2 != nil || st+1 >= en-1 {
+		return "", false
+	}
+	if _, blocked := scanComments(s.src, st+1, en-1, en-1); blocked {
+		return "", false
+	}
+	text := strings.TrimSpace(string(s.src[st+1 : en-1]))
+	text = strings.TrimSpace(strings.TrimSuffix(text, ","))
+	return text, text != ""
 }

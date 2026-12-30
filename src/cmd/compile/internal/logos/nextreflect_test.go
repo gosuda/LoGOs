@@ -27,7 +27,29 @@ func lineColToByte(src []byte, line, col int) int {
 	return i + (col - 1)
 }
 
+func registerNextTestPkg(t *testing.T, imp *testImporter, importPath, filename, src string) {
+	t.Helper()
+	var perrs []error
+	file, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), func(err error) {
+		perrs = append(perrs, err)
+	}, nil, syntax.CheckBranches)
+	if err != nil || len(perrs) > 0 || file == nil {
+		t.Fatalf("parse %s failed: %v %v", filename, err, perrs)
+	}
+	conf := &types2.Config{Importer: imp}
+	pkg, err := conf.Check(importPath, []*syntax.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck %s failed: %v", importPath, err)
+	}
+	imp.pkgs[importPath] = pkg
+}
+
 func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, []NextTask) {
+	t.Helper()
+	return runNextSingleFileWithImporter(t, newTestImporter(t), filename, src)
+}
+
+func runNextSingleFileWithImporter(t *testing.T, imp *testImporter, filename, src string) (string, []NextEdit, []NextTask) {
 	t.Helper()
 	var perrs []error
 	file, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), func(err error) {
@@ -47,7 +69,7 @@ func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, 
 		Instances:          make(map[*syntax.Name]types2.Instance),
 	}
 	conf := &types2.Config{
-		Importer:    newTestImporter(t),
+		Importer:    imp,
 		Logos:       true,
 		LogosUnions: true,
 	}
@@ -496,6 +518,104 @@ func f() string {
 		again2, _, tasks3 := runNextSingleFile(t, "retained_import.lgo", rewritten2)
 		if again2 != rewritten2 || len(tasks3) != 0 {
 			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks3, again2)
+		}
+	})
+
+	t.Run("declines inaccessible foreign derived or expression types while rewriting exported foreign types and aliases", func(t *testing.T) {
+		const foreignSrc = `package foreign
+
+type hidden int
+type Exported int
+type PublicHiddenSlice []hidden
+type PublicExportedSlice []Exported
+type PublicAlias = hidden
+type PublicAliasSlice []PublicAlias
+type PublicIfaceSlice []interface{ secret() }
+
+var HiddenVal hidden
+`
+		imp := newTestImporter(t)
+		registerNextTestPkg(t, imp, "example.com/foreign", "foreign.go", foreignSrc)
+
+		const srcHidden = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() (string, string, string) {
+	return reflect.TypeFor[foreign.PublicHiddenSlice]().Elem().Name(),
+		reflect.TypeOf(foreign.HiddenVal).Name(),
+		reflect.TypeFor[foreign.PublicIfaceSlice]().Elem().String()
+}
+`
+		rewrittenHidden, editsHidden, tasksHidden := runNextSingleFileWithImporter(t, imp, "hidden_foreign.lgo", srcHidden)
+		if len(editsHidden) != 0 || rewrittenHidden != srcHidden {
+			t.Fatalf("expected inaccessible foreign derived/expr types to be declined, got edits=%+v:\n%s", editsHidden, rewrittenHidden)
+		}
+		if len(tasksHidden) != 3 {
+			t.Fatalf("expected 3 fallback tasks for non-rewritable foreign queries, got %+v", tasksHidden)
+		}
+
+		const srcExported = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() (string, string, string) {
+	return reflect.TypeFor[foreign.PublicExportedSlice]().Elem().Name(),
+		reflect.TypeFor[foreign.PublicAliasSlice]().Elem().Name(),
+		reflect.TypeFor[map[string]foreign.Exported]().String()
+}
+`
+		rewrittenExp, editsExp, tasksExp := runNextSingleFileWithImporter(t, imp, "exported_foreign.lgo", srcExported)
+		if len(tasksExp) != 0 || len(editsExp) != 4 {
+			t.Fatalf("expected 4 edits (3 rewrites + 1 import swap) and 0 tasks, got edits=%+v tasks=%+v:\n%s", editsExp, tasksExp, rewrittenExp)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[foreign.Exported]()`,
+			`comptime.TypeName[foreign.PublicAlias]()`,
+			`comptime.TypeString[map[string]foreign.Exported]()`,
+			`"example.com/foreign"`,
+		} {
+			if !strings.Contains(rewrittenExp, wantSub) {
+				t.Fatalf("rewritten output missing %q:\n%s", wantSub, rewrittenExp)
+			}
+		}
+		if strings.Contains(rewrittenExp, `"reflect"`) {
+			t.Fatalf("expected reflect import to be swapped to comptime:\n%s", rewrittenExp)
+		}
+		againExp, edits2, tasks2 := runNextSingleFileWithImporter(t, imp, "exported_foreign.lgo", rewrittenExp)
+		if againExp != rewrittenExp || len(edits2) != 0 || len(tasks2) != 0 {
+			t.Fatalf("expected compile-clean idempotent output, got edits=%+v tasks=%+v:\n%s", edits2, tasks2, againExp)
+		}
+	})
+
+	t.Run("cleans up secondary reflect import alias when all its uses are migrated", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"reflect"
+	refl "reflect"
+)
+
+func f(x any) (string, reflect.Type) {
+	return refl.TypeFor[int]().Name(), reflect.TypeOf(x)
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "dual_reflect.lgo", src)
+		if len(tasks) != 1 || len(edits) != 2 {
+			t.Fatalf("expected 2 edits (query + refl swap) and 1 task, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+		if strings.Contains(rewritten, `refl "reflect"`) || !strings.Contains(rewritten, `"comptime"`) || !strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("expected refl alias swapped to comptime while primary reflect stays:\n%s", rewritten)
+		}
+		again, edits2, _ := runNextSingleFile(t, "dual_reflect.lgo", rewritten)
+		if again != rewritten || len(edits2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output on second pass:\n%s", again)
 		}
 	})
 }
