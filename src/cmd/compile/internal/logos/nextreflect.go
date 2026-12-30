@@ -205,6 +205,40 @@ func markNextConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNume
 			return true
 		})
 	}
+	peelUnder := func(t types2.Type) types2.Type {
+		for t != nil {
+			switch u := types2.Unalias(t).Underlying().(type) {
+			case *types2.ConstView:
+				t = u.Elem
+			case *types2.ReadonlyDescendants:
+				t = u.Elem
+			case *types2.Option:
+				if types2.LogosOptionIsBare(u.Elem) {
+					t = u.Elem
+					continue
+				}
+				return u
+			default:
+				return u
+			}
+		}
+		return nil
+	}
+	isTypeParamType := func(t types2.Type) bool {
+		for t != nil {
+			switch u := types2.Unalias(t).(type) {
+			case *types2.ConstView:
+				t = u.Elem
+			case *types2.ReadonlyDescendants:
+				t = u.Elem
+			case *types2.TypeParam:
+				return true
+			default:
+				return false
+			}
+		}
+		return false
+	}
 	isStringExpr := func(e syntax.Expr) bool {
 		if info == nil || e == nil {
 			return false
@@ -213,8 +247,32 @@ func markNextConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNume
 		if t == nil {
 			return false
 		}
-		b, ok := t.Underlying().(*types2.Basic)
+		if isTypeParamType(t) {
+			return true
+		}
+		b, ok := peelUnder(t).(*types2.Basic)
 		return ok && b.Info()&types2.IsString != 0
+	}
+	isArrayOrPtrToArrayExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		if isTypeParamType(t) {
+			return true
+		}
+		u := peelUnder(t)
+		if p, ok := u.(*types2.Pointer); ok {
+			if isTypeParamType(p.Elem()) {
+				return true
+			}
+			u = peelUnder(p.Elem())
+		}
+		_, ok := u.(*types2.Array)
+		return ok
 	}
 	isNonMethodSetIfaceExpr := func(e syntax.Expr) bool {
 		if info == nil || e == nil {
@@ -267,10 +325,19 @@ func markNextConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNume
 				}
 			}
 		case *syntax.CallExpr:
-			if unsafeNumeric[s] && len(s.ArgList) == 1 && !s.HasDots && info != nil {
+			if len(s.ArgList) == 1 && !s.HasDots && info != nil {
 				if id, ok := unwrapParen(s.Fun).(*syntax.Name); ok {
-					if b, ok := info.Uses[id].(*types2.Builtin); ok && b.Name() == "len" && isStringExpr(s.ArgList[0]) {
-						markSubtree(s.ArgList[0])
+					if b, ok := info.Uses[id].(*types2.Builtin); ok {
+						switch b.Name() {
+						case "len":
+							if isArrayOrPtrToArrayExpr(s.ArgList[0]) || (unsafeNumeric[s] && isStringExpr(s.ArgList[0])) {
+								markSubtree(s.ArgList[0])
+							}
+						case "cap":
+							if isArrayOrPtrToArrayExpr(s.ArgList[0]) {
+								markSubtree(s.ArgList[0])
+							}
+						}
 					}
 				}
 			}
@@ -345,9 +412,17 @@ func markNextUnsafeNumericCalls(root syntax.Node, info *types2.Info, out map[*sy
 				walk(e.ArgList[0], unsafe || !nextConversionSafeForNumericConst(info.TypeOf(e)))
 				return
 			}
+			argUnsafe := false
+			if unsafe && !e.HasDots && info != nil {
+				if id, ok := unwrapParen(e.Fun).(*syntax.Name); ok {
+					if b, ok := info.Uses[id].(*types2.Builtin); ok && (b.Name() == "min" || b.Name() == "max") {
+						argUnsafe = true
+					}
+				}
+			}
 			walk(e.Fun, false)
 			for _, arg := range e.ArgList {
-				walk(arg, false)
+				walk(arg, argUnsafe)
 			}
 			return
 		case *syntax.IndexExpr:

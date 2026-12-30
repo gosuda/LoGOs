@@ -804,4 +804,48 @@ func switchTagAndBody() string {
 			t.Fatalf("expected 2 diagnostics on switch tag and case body, got %+v", matches)
 		}
 	})
+
+	t.Run("declines array and pointer-to-array operands of len and cap while allowing slice operands", func(t *testing.T) {
+		const srcBlocked = `package p
+
+import "reflect"
+
+type PairArr [2]string
+
+func arrayLenCap(a []string) int {
+	n1 := len([2]string{reflect.TypeFor[int]().Kind().String(), a[0]})
+	n2 := cap(&[2]string{reflect.TypeFor[string]().Name(), a[0]})
+	n3 := len(PairArr{reflect.TypeFor[bool]().Name(), a[0]})
+	return n1 + n2 + n3
+}
+`
+		for _, res := range Run(checkSrc(t, KindLgo, "array_len_cap.lgo", srcBlocked)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("unexpected perf::static_reflect inside array/ptr-to-array len/cap operand: %+v", res)
+			}
+		}
+
+		const srcSliceAllowed = `package p
+
+import "reflect"
+
+func sliceLen(a []string) int {
+	return len([]string{reflect.TypeFor[int]().Kind().String(), a[0]})
+}
+`
+		var matches []Result
+		for _, res := range Run(checkSrc(t, KindLgo, "slice_len.lgo", srcSliceAllowed)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
+			t.Fatalf("expected 1 autofix on slice len operand, got %+v", matches)
+		}
+		rewritten := applyAtomicFix(t, srcSliceAllowed, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		if !strings.Contains(rewritten, `comptime.KindString[int]()`) || !strings.Contains(rewritten, `"comptime"`) || strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("unexpected rewritten slice len source:\n%s", rewritten)
+		}
+		_ = checkSrc(t, KindLgo, "slice_len.lgo", rewritten)
+	})
 }

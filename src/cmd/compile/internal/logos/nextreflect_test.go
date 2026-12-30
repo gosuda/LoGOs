@@ -684,4 +684,54 @@ func classify(s string, n int) (int, string) {
 			t.Fatalf("expected compile-clean idempotent output on second pass:\n%s", again)
 		}
 	})
+
+	t.Run("declines array and pointer-to-array operands of len and cap while allowing slice operands", func(t *testing.T) {
+		const srcBlocked = `package p
+
+import "reflect"
+
+type PairArr [2]string
+
+func arrayLenCap(a []string) int {
+	n1 := len([2]string{reflect.TypeFor[int]().Kind().String(), a[0]})
+	n2 := cap(&[2]string{reflect.TypeFor[string]().Name(), a[0]})
+	n3 := len(PairArr{reflect.TypeFor[bool]().Name(), a[0]})
+	return n1 + n2 + n3
+}
+`
+		rewrittenBlocked, editsBlocked, tasksBlocked := runNextSingleFile(t, "array_len_cap.lgo", srcBlocked)
+		if len(editsBlocked) != 0 || rewrittenBlocked != srcBlocked {
+			t.Fatalf("expected array/ptr-to-array len/cap operands to be declined, got edits=%+v:\n%s", editsBlocked, rewrittenBlocked)
+		}
+		if len(tasksBlocked) != 3 {
+			t.Fatalf("expected 3 fallback tasks for declined len/cap array operands, got %+v", tasksBlocked)
+		}
+
+		const srcSliceAllowed = `package p
+
+import "reflect"
+
+func sliceLenCap(a []string) int {
+	return len([]string{reflect.TypeFor[int]().Kind().String(), a[0]}) +
+		cap([]string{reflect.TypeFor[string]().Name(), a[0]})
+}
+`
+		rewrittenSlice, editsSlice, tasksSlice := runNextSingleFile(t, "slice_len_cap.lgo", srcSliceAllowed)
+		if len(tasksSlice) != 0 || len(editsSlice) != 3 {
+			t.Fatalf("expected 3 edits (2 slice queries + 1 import swap) and 0 tasks, got edits=%+v tasks=%+v:\n%s", editsSlice, tasksSlice, rewrittenSlice)
+		}
+		for _, wantSub := range []string{
+			`len([]string{comptime.KindString[int](), a[0]})`,
+			`cap([]string{comptime.TypeName[string](), a[0]})`,
+			`"comptime"`,
+		} {
+			if !strings.Contains(rewrittenSlice, wantSub) {
+				t.Fatalf("rewritten slice output missing %q:\n%s", wantSub, rewrittenSlice)
+			}
+		}
+		againSlice, edits2, tasks2 := runNextSingleFile(t, "slice_len_cap.lgo", rewrittenSlice)
+		if againSlice != rewrittenSlice || len(edits2) != 0 || len(tasks2) != 0 {
+			t.Fatalf("expected compile-clean idempotent output on second pass:\n%s", againSlice)
+		}
+	})
 }
