@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"io"
+	"strings"
 	"unsafe"
 )
 
@@ -63,6 +64,25 @@ func (pw *PkgEncoder) ComputeFingerprint() [8]byte {
 	var fingerprint [8]byte
 	copy(fingerprint[:], digest[:])
 	return fingerprint
+}
+
+// DumpString returns the same bytes as DumpTo for an in-memory package stub.
+func (pw *PkgEncoder) DumpString() string {
+	// Reserve the version, section ends, optional flags and fingerprint.
+	size := 4*(1+numRelocs) + 8
+	if pw.version.Has(Flags) {
+		size += 4
+	}
+	for _, elems := range &pw.elems {
+		for _, elem := range elems {
+			size += 4 + len(elem) // end offset and payload
+		}
+	}
+
+	var b strings.Builder
+	b.Grow(size)
+	pw.DumpToWithFingerprint(&b, pw.ComputeFingerprint())
+	return b.String()
 }
 
 // DumpToWithFingerprint writes the package's encoded data to out0 using

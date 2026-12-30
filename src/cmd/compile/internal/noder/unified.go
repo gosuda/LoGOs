@@ -12,7 +12,6 @@ import (
 	"io"
 	"runtime"
 	"slices"
-	"strings"
 
 	"cmd/compile/internal/base"
 	"cmd/compile/internal/inline"
@@ -359,14 +358,13 @@ func writePkgStub(m posMap, noders []*noder) string {
 		w.Flush()
 	}
 
-	var sb strings.Builder
-	pw.DumpTo(&sb)
+	data := pw.DumpString()
 
 	// At this point, we're done with types2. Make sure the package is
 	// garbage collected.
 	freePackage(pkg)
 
-	return sb.String()
+	return data
 }
 
 // freePackage ensures the given package is garbage collected.
