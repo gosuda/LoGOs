@@ -741,11 +741,37 @@ func logosReflectSigIdentical(a, b *Signature, cmpTags bool) bool {
 	return true
 }
 
-func logosReflectIdentical(T, V Type, cmpTags bool) bool {
+func logosAsBoxedRuntimeOption(t Type) (Type, bool) {
+	switch u := logosPeelRuntimeType(t).(type) {
+	case *Option:
+		return u.Elem, true
+	case *Named:
+		if u.TypeArgs().Len() == 1 {
+			if obj := u.Origin().Obj(); obj != nil && obj.Name() == "Option" && obj.Pkg() != nil && obj.Pkg().Path() == "logos/rt" {
+				return u.TypeArgs().At(0), true
+			}
+		}
+	}
+	return nil, false
+}
+
+// logosSameRuntimeType reports whether T and V lower to the exact same runtime
+// *abi.Type descriptor (T == V in reflect), normalizing boxed T? options with
+// logos/rt.Option[T] and structurally identical unnamed composites (including
+// non-empty interface literals and tuple representations).
+func logosSameRuntimeType(T, V Type) bool {
 	T = logosPeelRuntimeType(T)
 	V = logosPeelRuntimeType(V)
 	if T == V {
 		return true
+	}
+	if T == nil || V == nil {
+		return false
+	}
+	e1, okOpt1 := logosAsBoxedRuntimeOption(T)
+	e2, okOpt2 := logosAsBoxedRuntimeOption(V)
+	if okOpt1 || okOpt2 {
+		return okOpt1 && okOpt2 && logosSameRuntimeType(e1, e2)
 	}
 	tHasName := logosRuntimeHasName(T)
 	vHasName := logosRuntimeHasName(V)
@@ -756,20 +782,14 @@ func logosReflectIdentical(T, V Type, cmpTags bool) bool {
 		switch tu := T.(type) {
 		case *Basic:
 			vu, ok := V.(*Basic)
-			return ok && tu.Kind() == vu.Kind()
-		case *Option:
-			vu, ok := V.(*Option)
-			return ok && logosReflectIdentical(tu.Elem, vu.Elem, true)
+			return ok && tu.Kind() == vu.Kind() && tu.Info()&IsUntyped == 0 && tu.Kind() != Invalid
 		case *Named:
 			vu, ok := V.(*Named)
-			if !ok {
-				return false
-			}
-			if tu.Origin().Obj() != vu.Origin().Obj() || tu.TypeArgs().Len() != vu.TypeArgs().Len() {
+			if !ok || tu.Origin().Obj() != vu.Origin().Obj() || tu.TypeArgs().Len() != vu.TypeArgs().Len() {
 				return false
 			}
 			for i := range tu.TypeArgs().Len() {
-				if !logosReflectIdentical(tu.TypeArgs().At(i), vu.TypeArgs().At(i), true) {
+				if !logosSameRuntimeType(tu.TypeArgs().At(i), vu.TypeArgs().At(i)) {
 					return false
 				}
 			}
@@ -777,23 +797,142 @@ func logosReflectIdentical(T, V Type, cmpTags bool) bool {
 		}
 		return false
 	}
-	return logosReflectUnderlyingIdentical(T, V, cmpTags)
-}
-
-func logosReflectSameDefined(T, V Type) bool {
-	T = logosPeelRuntimeType(T)
-	V = logosPeelRuntimeType(V)
-	if T == V {
+	if tup, ok := T.(*LogosTuple); ok {
+		T = tup.under
+	}
+	if tup, ok := V.(*LogosTuple); ok {
+		V = tup.under
+	}
+	switch tu := T.(type) {
+	case *Array:
+		vu, ok := V.(*Array)
+		return ok && tu.Len() == vu.Len() && logosSameRuntimeType(tu.Elem(), vu.Elem())
+	case *Chan:
+		vu, ok := V.(*Chan)
+		return ok && tu.Dir() == vu.Dir() && logosSameRuntimeType(tu.Elem(), vu.Elem())
+	case *Signature:
+		vu, ok := V.(*Signature)
+		return ok && logosReflectSigIdentical(tu, vu, true)
+	case *Interface:
+		vu, ok := V.(*Interface)
+		if !ok || !tu.IsMethodSet() || !vu.IsMethodSet() || tu.NumMethods() != vu.NumMethods() {
+			return false
+		}
+		vset := vu.typeSet()
+		for i := range tu.NumMethods() {
+			tm := tu.Method(i)
+			_, vm := vset.LookupMethod(tm.Pkg(), tm.Name(), false)
+			if vm == nil {
+				return false
+			}
+			tmSig, ok1 := tm.Type().(*Signature)
+			vmSig, ok2 := vm.Type().(*Signature)
+			if !ok1 || !ok2 || !logosReflectSigIdentical(tmSig, vmSig, true) {
+				return false
+			}
+		}
+		return true
+	case *Map:
+		vu, ok := V.(*Map)
+		return ok && logosSameRuntimeType(tu.Key(), vu.Key()) && logosSameRuntimeType(tu.Elem(), vu.Elem())
+	case *Pointer:
+		vu, ok := V.(*Pointer)
+		return ok && logosSameRuntimeType(tu.Elem(), vu.Elem())
+	case *Slice:
+		vu, ok := V.(*Slice)
+		return ok && logosSameRuntimeType(tu.Elem(), vu.Elem())
+	case *Struct:
+		vu, ok := V.(*Struct)
+		if !ok || tu.NumFields() != vu.NumFields() || logosFirstUnexportedFieldPkgPath(tu) != logosFirstUnexportedFieldPkgPath(vu) {
+			return false
+		}
+		for i := range tu.NumFields() {
+			tf := tu.Field(i)
+			vf := vu.Field(i)
+			if tf.Name() != vf.Name() || tf.Embedded() != vf.Embedded() || tu.Tag(i) != vu.Tag(i) {
+				return false
+			}
+			if !tf.Exported() && tf.Pkg() != vf.Pkg() {
+				return false
+			}
+			if !logosSameRuntimeType(tf.Type(), vf.Type()) {
+				return false
+			}
+		}
 		return true
 	}
-	if !logosRuntimeHasName(T) || !logosRuntimeHasName(V) {
+	return false
+}
+
+func logosReflectSameRuntimeName(T, V Type) bool {
+	T = logosPeelRuntimeType(T)
+	V = logosPeelRuntimeType(V)
+	tHasName := logosRuntimeHasName(T)
+	vHasName := logosRuntimeHasName(V)
+	if tHasName != vHasName {
 		return false
 	}
-	return logosReflectIdentical(T, V, true)
+	if !tHasName {
+		return true
+	}
+	e1, okOpt1 := logosAsBoxedRuntimeOption(T)
+	e2, okOpt2 := logosAsBoxedRuntimeOption(V)
+	if okOpt1 && okOpt2 {
+		return logosSameRuntimeType(e1, e2)
+	}
+	if okOpt1 != okOpt2 {
+		return false
+	}
+	switch tu := T.(type) {
+	case *Basic:
+		vu, ok := V.(*Basic)
+		return ok && tu.Kind() == vu.Kind()
+	case *Named:
+		vu, ok := V.(*Named)
+		if !ok || tu.TypeArgs().Len() != vu.TypeArgs().Len() {
+			return false
+		}
+		tobj := tu.Origin().Obj()
+		vobj := vu.Origin().Obj()
+		if tobj == nil || vobj == nil || tobj.Name() != vobj.Name() {
+			return false
+		}
+		if (tobj.Pkg() != nil && logosDeclaredInGeneric(tobj)) != (vobj.Pkg() != nil && logosDeclaredInGeneric(vobj)) {
+			return false
+		}
+		for i := range tu.TypeArgs().Len() {
+			if !logosSameRuntimeType(tu.TypeArgs().At(i), vu.TypeArgs().At(i)) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func logosReflectIdentical(T, V Type, cmpTags bool) bool {
+	if cmpTags {
+		return logosSameRuntimeType(T, V)
+	}
+	if logosSameRuntimeType(T, V) {
+		return true
+	}
+	tk, ok1 := logosStaticKindString(T)
+	vk, ok2 := logosStaticKindString(V)
+	if !ok1 || !ok2 || tk != vk {
+		return false
+	}
+	if logosTypePkgPath(T) != logosTypePkgPath(V) {
+		return false
+	}
+	if !logosReflectSameRuntimeName(T, V) {
+		return false
+	}
+	return logosReflectUnderlyingIdentical(T, V, false)
 }
 
 func logosReflectUnderlyingIdentical(T, V Type, cmpTags bool) bool {
-	if logosReflectSameDefined(T, V) {
+	if logosSameRuntimeType(T, V) {
 		return true
 	}
 	tu := logosRuntimeUnderlying(T)

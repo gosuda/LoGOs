@@ -420,4 +420,41 @@ func inspectAll[T any](
 			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks2, again)
 		}
 	})
+
+	t.Run("retains reflect import when rewritten comptime type arguments still reference reflect types", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+func meta(v reflect.Value) (string, string, bool) {
+	_ = v
+	return reflect.TypeFor[reflect.Value]().Name(),
+		reflect.PointerTo(reflect.TypeFor[reflect.StructField]()).Elem().Kind().String(),
+		reflect.TypeFor[reflect.Value]().AssignableTo(reflect.TypeFor[any]())
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "keep_reflect_import.lgo", src)
+		if len(tasks) != 0 {
+			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
+		}
+		if len(edits) != 4 {
+			t.Fatalf("expected 4 edits (3 rewrites + 1 comptime import insertion), got %d: %+v", len(edits), edits)
+		}
+		if !strings.Contains(rewritten, `"reflect"`) || !strings.Contains(rewritten, `"comptime"`) {
+			t.Fatalf("expected both reflect and comptime imports to be present:\n%s", rewritten)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[reflect.Value]()`,
+			`comptime.KindString[reflect.StructField]()`,
+			`comptime.AssignableTo[reflect.Value, any]()`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, _, tasks2 := runNextSingleFile(t, "keep_reflect_import.lgo", rewritten)
+		if again != rewritten || len(tasks2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks2, again)
+		}
+	})
 }
