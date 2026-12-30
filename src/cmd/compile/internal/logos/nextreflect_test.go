@@ -421,39 +421,81 @@ func inspectAll[T any](
 		}
 	})
 
-	t.Run("preserves reflect import when replacement type argument names reflect types", func(t *testing.T) {
-		const keepSrc = `package p
+	t.Run("retains reflect import when rewritten comptime type arguments still reference reflect types", func(t *testing.T) {
+		const src = `package p
 
 import "reflect"
+
+func meta(v reflect.Value) (string, string, bool) {
+	_ = v
+	return reflect.TypeFor[reflect.Value]().Name(),
+		reflect.PointerTo(reflect.TypeFor[reflect.StructField]()).Elem().Kind().String(),
+		reflect.TypeFor[reflect.Value]().AssignableTo(reflect.TypeFor[any]())
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "keep_reflect_import.lgo", src)
+		if len(tasks) != 0 {
+			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
+		}
+		if len(edits) != 4 {
+			t.Fatalf("expected 4 edits (3 rewrites + 1 comptime import insertion), got %d: %+v", len(edits), edits)
+		}
+		if !strings.Contains(rewritten, `"reflect"`) || !strings.Contains(rewritten, `"comptime"`) {
+			t.Fatalf("expected both reflect and comptime imports to be present:\n%s", rewritten)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[reflect.Value]()`,
+			`comptime.KindString[reflect.StructField]()`,
+			`comptime.AssignableTo[reflect.Value, any]()`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, _, tasks2 := runNextSingleFile(t, "keep_reflect_import.lgo", rewritten)
+		if again != rewritten || len(tasks2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks2, again)
+		}
+	})
+
+	t.Run("declines derived-type rewrite when discarding type part would strand another import", func(t *testing.T) {
+		const srcStranded = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
 
 func f() string {
-	return reflect.TypeFor[reflect.Value]().Name()
+	return reflect.TypeFor[map[fmt.Stringer]int]().Elem().Name()
 }
 `
-		rewrittenKeep, editsKeep, tasksKeep := runNextSingleFile(t, "keep_reflect_type.lgo", keepSrc)
-		if len(tasksKeep) != 0 || len(editsKeep) != 2 {
-			t.Fatalf("expected 2 edits and 0 tasks, got edits=%+v tasks=%+v", editsKeep, tasksKeep)
+		rewritten, edits, tasks := runNextSingleFile(t, "stranded_import.lgo", srcStranded)
+		if len(edits) != 0 || rewritten != srcStranded || len(tasks) != 1 {
+			t.Fatalf("expected rewrite to be declined with 1 fallback task, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
 		}
-		if !strings.Contains(rewrittenKeep, `"comptime"`) || !strings.Contains(rewrittenKeep, `"reflect"`) {
-			t.Fatalf("expected both comptime and reflect imports when reflect.Value is retained:\n%s", rewrittenKeep)
-		}
-		if !strings.Contains(rewrittenKeep, `comptime.TypeName[reflect.Value]()`) {
-			t.Fatalf("expected comptime.TypeName[reflect.Value]():\n%s", rewrittenKeep)
-		}
-		_, _, _ = runNextSingleFile(t, "keep_reflect_type.lgo", rewrittenKeep)
 
-		const dropSrc = `package p
+		const srcRetained = `package p
 
-import "reflect"
+import (
+	"fmt"
+	"reflect"
+)
 
-func g() string {
-	return reflect.TypeFor[map[string]reflect.Value]().Key().Name()
+func f() string {
+	return reflect.TypeFor[map[int]fmt.Stringer]().Elem().Name()
 }
 `
-		rewrittenDrop, _, _ := runNextSingleFile(t, "drop_reflect_type.lgo", dropSrc)
-		if strings.Contains(rewrittenDrop, `"reflect"`) || !strings.Contains(rewrittenDrop, `comptime.TypeName[string]()`) {
-			t.Fatalf("expected reflect import dropped when .Key() eliminates reflect.Value:\n%s", rewrittenDrop)
+		rewritten2, edits2, tasks2 := runNextSingleFile(t, "retained_import.lgo", srcRetained)
+		if len(tasks2) != 0 || len(edits2) != 2 {
+			t.Fatalf("expected clean rewrite when fmt remains referenced, got edits=%+v tasks=%+v:\n%s", edits2, tasks2, rewritten2)
 		}
-		_, _, _ = runNextSingleFile(t, "drop_reflect_type.lgo", rewrittenDrop)
+		if !strings.Contains(rewritten2, `comptime.TypeName[fmt.Stringer]()`) || !strings.Contains(rewritten2, `"fmt"`) || strings.Contains(rewritten2, `"reflect"`) {
+			t.Fatalf("unexpected rewritten output:\n%s", rewritten2)
+		}
+		again2, _, tasks3 := runNextSingleFile(t, "retained_import.lgo", rewritten2)
+		if again2 != rewritten2 || len(tasks3) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks3, again2)
+		}
 	})
 }
