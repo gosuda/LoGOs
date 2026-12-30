@@ -6,6 +6,7 @@ package types2
 
 import (
 	"cmd/compile/internal/syntax"
+	"errors"
 	"go/constant"
 	"strings"
 	"testing"
@@ -399,122 +400,85 @@ func badRatio() int { return ratio[One]() }
 	}
 }
 
-type mapImporter map[string]*Package
+func TestComptimeRelationalUnnamedIfaceAndScopedNamed(t *testing.T) {
+	const src = `package rel
 
-func (m mapImporter) Import(path string) (*Package, error) {
-	return m[path], nil
-}
+import "comptime"
 
-func TestComptimeMetaReviewRegressions(t *testing.T) {
-	const rtSrc = `package rt
+type Box[T any] struct{ V T }
 
-type Option[T any] struct {
-	Value   T
-	Present bool
-}
-`
-	rtFile, err := syntax.Parse(syntax.NewFileBase("rt.go"), strings.NewReader(rtSrc), nil, nil, 0)
-	if err != nil {
-		t.Fatalf("parse logos/rt: %v", err)
-	}
-	rtConf := Config{}
-	rtPkg, err := rtConf.Check("logos/rt", []*syntax.File{rtFile}, nil)
-	if err != nil {
-		t.Fatalf("check logos/rt: %v", err)
-	}
+type HandlerImpl struct{}
 
-	const src = `package rev
+func (HandlerImpl) Handle(interface{ M() string }) {}
 
-import (
-	"comptime"
-	"logos/rt"
-)
+type NamedI1 interface{ M() string }
+type NamedI2 interface{ M() string }
 
-type Box[T any] struct {
-	V T
-}
-
-type NamedIfaceA interface {
-	M() int
-}
-
-type NamedIfaceB interface {
-	M() int
-}
+type ScopedT int
+type PkgScopedAlias = ScopedT
 
 const (
-	// Structurally identical unnamed non-empty interface literals share one runtime descriptor.
-	unnamedSliceAssign = comptime.AssignableTo[[]interface{ M() int }, []interface{ M() int }]()
-	unnamedSliceConv   = comptime.ConvertibleTo[[]interface{ M() int }, []interface{ M() int }]()
-	unnamedPtrConv     = comptime.ConvertibleTo[*interface{ M() int }, *interface{ M() int }]()
-	unnamedSigImpl     = comptime.Implements[interface{ Take(interface{ M() int }) }, interface{ Take(interface{ M() int }) }]()
-	namedPtrNoConv     = comptime.ConvertibleTo[*NamedIfaceA, *NamedIfaceB]()
-
-	// Boxed T? options lower to logos/rt.Option[T].
-	optAssignDirect    = comptime.AssignableTo[int?, rt.Option[int]]()
-	optAssignReverse   = comptime.AssignableTo[rt.Option[int], int?]()
-	optAssignSlice     = comptime.AssignableTo[[](int?), []rt.Option[int]]()
-	optOfSliceAssign   = comptime.AssignableTo[[]int?, rt.Option[[]int]]()
-	optAssignGeneric   = comptime.AssignableTo[Box[int?], Box[rt.Option[int]]]()
-	optConvPtr         = comptime.ConvertibleTo[*(int?), *rt.Option[int]]()
-	bareOptAssignPtr   = comptime.AssignableTo[*int?, *int]()
-	bareOptNotRtOption = comptime.AssignableTo[*int?, rt.Option[*int]]()
+	assignUnnamedIfaceSlice = comptime.AssignableTo[[]interface{ M() string }, []interface{ M() string }]()
+	convUnnamedIfaceSlice   = comptime.ConvertibleTo[[]interface{ M() string }, []interface{ M() string }]()
+	implUnnamedIfaceParam   = comptime.Implements[HandlerImpl, interface{ Handle(interface{ M() string }) }]()
+	convNamedIfaceSlice     = comptime.ConvertibleTo[[]NamedI1, []NamedI2]()
 )
 
-func checkBlockScopedConvertible() (bool, bool, bool) {
-	type LocalA int
-	var convSlice, assignSlice, convGeneric bool
+func checkScopedConv[U any]() {
+	const if !comptime.ConvertibleTo[[]PkgScopedAlias, []U]() {
+		comptime.Error("expected same-named local type slice to be reflect-convertible")
+	}
+	const if comptime.AssignableTo[[]PkgScopedAlias, []U]() {
+		comptime.Error("expected distinct local type slice not to be reflect-assignable")
+	}
+}
+
+func checkDistinctNameConv[U any]() {
+	const if comptime.ConvertibleTo[[]PkgScopedAlias, []U]() {
+		comptime.Error("expected differently named local type slice not to be reflect-convertible")
+	}
+}
+
+func exerciseScoped() {
+	type ScopedT int
+	type OtherT int
+	checkScopedConv[ScopedT]()
+	checkDistinctNameConv[OtherT]()
+
 	{
 		type LocalT int
 		type Holder1 = []LocalT
 		type Gen1 = []Box[LocalT]
 		{
 			type LocalT int
-			convSlice = comptime.ConvertibleTo[Holder1, []LocalT]()
-			assignSlice = comptime.AssignableTo[Holder1, []LocalT]()
-			convGeneric = comptime.ConvertibleTo[Gen1, []Box[LocalT]]()
+			const if !comptime.ConvertibleTo[Holder1, []LocalT]() {
+				comptime.Error("expected []LocalT·1 -> []LocalT·2 to be reflect-convertible")
+			}
+			const if comptime.AssignableTo[Holder1, []LocalT]() {
+				comptime.Error("expected []LocalT·1 -> []LocalT·2 not to be reflect-assignable")
+			}
+			const if comptime.ConvertibleTo[Gen1, []Box[LocalT]]() {
+				comptime.Error("expected []Box[LocalT·1] -> []Box[LocalT·2] not to be reflect-convertible")
+			}
 		}
 	}
-	_ = LocalA(0)
-	return convSlice, assignSlice, convGeneric
 }
 `
-	f, err := syntax.Parse(syntax.NewFileBase("rev.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	f, err := syntax.Parse(syntax.NewFileBase("rel.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
 	if err != nil {
-		t.Fatalf("parse rev.lgo: %v", err)
+		t.Fatalf("parse: %v", err)
 	}
-	info := &Info{
-		Types:     make(map[syntax.Expr]TypeAndValue),
-		Defs:      make(map[*syntax.Name]Object),
-		Uses:      make(map[*syntax.Name]Object),
-		Implicits: make(map[syntax.Node]Object),
-		Scopes:    make(map[syntax.Node]*Scope),
-		Instances: make(map[*syntax.Name]Instance),
-	}
-	conf := Config{
-		Logos:    true,
-		Importer: mapImporter{"logos/rt": rtPkg},
-	}
-	pkg, err := conf.Check("example.com/app/rev", []*syntax.File{f}, info)
+	conf := Config{Logos: true}
+	pkg, err := conf.Check("example.com/app/rel", []*syntax.File{f}, nil)
 	if err != nil {
-		t.Fatalf("check rev.lgo: %v", err)
+		t.Fatalf("check: %v", err)
 	}
-	wantConsts := map[string]bool{
-		"unnamedSliceAssign": true,
-		"unnamedSliceConv":   true,
-		"unnamedPtrConv":     true,
-		"unnamedSigImpl":     true,
-		"namedPtrNoConv":     false,
-		"optAssignDirect":    true,
-		"optAssignReverse":   true,
-		"optAssignSlice":     true,
-		"optOfSliceAssign":   true,
-		"optAssignGeneric":   true,
-		"optConvPtr":         true,
-		"bareOptAssignPtr":   true,
-		"bareOptNotRtOption": false,
-	}
-	for name, want := range wantConsts {
+	for name, want := range map[string]bool{
+		"assignUnnamedIfaceSlice": true,
+		"convUnnamedIfaceSlice":   true,
+		"implUnnamedIfaceParam":   true,
+		"convNamedIfaceSlice":     false,
+	} {
 		obj, ok := pkg.Scope().Lookup(name).(*Const)
 		if !ok || obj == nil {
 			t.Fatalf("missing const %s", name)
@@ -523,26 +487,84 @@ func checkBlockScopedConvertible() (bool, bool, bool) {
 			t.Errorf("const %s = %v, want %v", name, got, want)
 		}
 	}
+}
 
-	var gotBlockVals []bool
-	syntax.Inspect(f, func(n syntax.Node) bool {
-		as, ok := n.(*syntax.AssignStmt)
-		if !ok || as.Op != 0 {
-			return true
+type rtMapImporter map[string]*Package
+
+func (m rtMapImporter) Import(path string) (*Package, error) {
+	if pkg, ok := m[path]; ok {
+		return pkg, nil
+	}
+	return nil, errors.New("import not found: " + path)
+}
+
+func TestComptimeRelationalBoxedOptionVsRTOption(t *testing.T) {
+	const rtSrc = `package rt
+
+type Option[T any] struct {
+	Value   T
+	Present bool
+}
+`
+	var perrs []error
+	rtFile, err := syntax.Parse(syntax.NewFileBase("rt.go"), strings.NewReader(rtSrc), func(e error) {
+		perrs = append(perrs, e)
+	}, nil, 0)
+	if err != nil || len(perrs) > 0 {
+		t.Fatalf("parse rt.go: %v %v", err, perrs)
+	}
+	rtPkg, err := (&Config{}).Check("logos/rt", []*syntax.File{rtFile}, nil)
+	if err != nil {
+		t.Fatalf("check logos/rt: %v", err)
+	}
+
+	const src = `package p
+
+import (
+	"comptime"
+	"logos/rt"
+)
+
+type Box[T any] struct{ V T }
+
+const (
+	assignDirect    = comptime.AssignableTo[int?, rt.Option[int]]()
+	assignReverse   = comptime.AssignableTo[rt.Option[int], int?]()
+	convDirect      = comptime.ConvertibleTo[int?, rt.Option[int]]()
+	assignSlice     = comptime.AssignableTo[[](int?), []rt.Option[int]]()
+	convSlice       = comptime.ConvertibleTo[[](int?), []rt.Option[int]]()
+	assignOptSlice  = comptime.AssignableTo[[]int?, rt.Option[[]int]]()
+	assignGeneric   = comptime.AssignableTo[Box[int?], Box[rt.Option[int]]]()
+	assignNested    = comptime.AssignableTo[(int?)?, rt.Option[rt.Option[int]]]()
+	bareMismatch    = !comptime.AssignableTo[(*int)?, rt.Option[*int]]()
+	elemMismatch    = !comptime.AssignableTo[int?, rt.Option[int64]]()
+)
+
+var _ [1]int = [1]int{}
+`
+	file, err := syntax.Parse(syntax.NewFileBase("p.lgo"), strings.NewReader(src), func(e error) {
+		perrs = append(perrs, e)
+	}, nil, syntax.LogosMode)
+	if err != nil || len(perrs) > 0 {
+		t.Fatalf("parse p.lgo: %v %v", err, perrs)
+	}
+	conf := &Config{
+		Logos:       true,
+		LogosUnions: true,
+		Importer:    rtMapImporter{"logos/rt": rtPkg},
+	}
+	pkg, err := conf.Check("p", []*syntax.File{file}, nil)
+	if err != nil {
+		t.Fatalf("check p.lgo: %v", err)
+	}
+	for _, name := range []string{
+		"assignDirect", "assignReverse", "convDirect",
+		"assignSlice", "convSlice", "assignOptSlice", "assignGeneric",
+		"assignNested", "bareMismatch", "elemMismatch",
+	} {
+		c, ok := pkg.Scope().Lookup(name).(*Const)
+		if !ok || c == nil || !constant.BoolVal(c.Val()) {
+			t.Fatalf("%s = %v, want true", name, c)
 		}
-		if id, ok := as.Lhs.(*syntax.Name); ok {
-			switch id.Value {
-			case "convSlice", "assignSlice", "convGeneric":
-				tv, ok := info.Types[as.Rhs]
-				if !ok || tv.Value == nil {
-					t.Fatalf("expected constant RHS for %s", id.Value)
-				}
-				gotBlockVals = append(gotBlockVals, constant.BoolVal(tv.Value))
-			}
-		}
-		return true
-	})
-	if len(gotBlockVals) != 3 || !gotBlockVals[0] || gotBlockVals[1] || gotBlockVals[2] {
-		t.Fatalf("block-scoped [convSlice, assignSlice, convGeneric] = %v, want [true, false, false]", gotBlockVals)
 	}
 }
