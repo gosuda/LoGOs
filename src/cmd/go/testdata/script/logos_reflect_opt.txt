@@ -54,6 +54,19 @@ stdout '\+\t\tcomptime\.KindString\[Record\]\(\),'
 stdout '\+\t\tcomptime\.ConvertibleTo\[int32, string\]\(\),'
 cd ..
 
+# 4. Walk IR lowering edge-case parity (reflect_opt=true vs reflect_opt=false):
+#    LHS-before-RHS evaluation order, StructField.Index aliasing & addressability,
+#    block-scoped named ConvertibleTo, and oversized ArrayOf metadata queries.
+cd walkmod
+logos build -o $WORK/walk_on.exe .
+exec $WORK/walk_on.exe
+stdout 'order=L1,R1,L2,R2, ok=false,true tag=val aliased=9 unaliased=0 addr=0 snap=1,1,1,true optRel=true,true,false convScoped=true assignScoped=false ptrConv=MyInt,alt,true,77 huge=true'
+
+logos build -O=1 -o $WORK/walk_off.exe .
+exec $WORK/walk_off.exe
+stdout 'order=L1,R1,L2,R2, ok=false,true tag=val aliased=9 unaliased=0 addr=0 snap=1,1,1,true optRel=true,true,false convScoped=true assignScoped=false ptrConv=MyInt,alt,true,77 huge=true'
+cd ..
+
 -- ctmod/go.mod --
 module example.com/ctmod
 
@@ -225,4 +238,141 @@ func main() {
 		reflect.TypeFor[Record]().Kind().String(),
 		reflect.TypeFor[int32]().ConvertibleTo(reflect.TypeFor[string]()),
 	)
+}
+-- walkmod/go.mod --
+module example.com/walkmod
+
+go 1.27
+-- walkmod/huge_64bit.lgo --
+//go:build amd64 || arm64 || riscv64 || ppc64 || ppc64le || s390x || loong64 || mips64 || mips64le
+
+package main
+
+import "reflect"
+
+func checkHugeArrayOf() bool {
+	sz := reflect.ArrayOf(1<<26, reflect.ArrayOf(1<<25, reflect.TypeFor[byte]())).Size()
+	return sz == uintptr(1)<<51
+}
+-- walkmod/huge_32bit.lgo --
+//go:build !(amd64 || arm64 || riscv64 || ppc64 || ppc64le || s390x || loong64 || mips64 || mips64le)
+
+package main
+
+func checkHugeArrayOf() bool {
+	return true
+}
+-- walkmod/main.lgo --
+package main
+
+import (
+	"comptime"
+	"fmt"
+	"logos/rt"
+	"reflect"
+)
+
+type Inner struct {
+	X int `k:"val"`
+}
+
+type Outer struct {
+	Inner
+}
+
+func checkAssignAndIndex() string {
+	var trace string
+	var fields [2]reflect.StructField
+	var tags [2]string
+	idx1 := func() int { trace += "L1,"; return 0 }
+	val1 := func() Outer { trace += "R1,"; return Outer{} }
+	idx2 := func() int { trace += "L2,"; return 1 }
+	val2 := func() Inner { trace += "R2,"; return Inner{} }
+	var ok1, ok2 bool
+	fields[idx1()], ok1 = reflect.TypeOf(val1()).FieldByName("missing")
+	tags[idx2()], ok2 = reflect.TypeOf(val2()).Field(0).Tag.Lookup("k")
+
+	f, _ := reflect.TypeFor[Outer]().FieldByName("X")
+	indexes := f.Index
+	indexes[0] = 9
+	aliased := f.Index[0]
+
+	f2, _ := reflect.TypeFor[Outer]().FieldByName("X")
+	unaliased := f2.Index[0]
+
+	p := &reflect.TypeFor[Outer]().Field(0).Index[0]
+	if false {
+		*p = 4
+		reflect.TypeFor[Outer]().Field(0).Index[0] = 5
+	}
+	return fmt.Sprintf("order=%s ok=%v,%v tag=%s aliased=%d unaliased=%d addr=%d",
+		trace, ok1, ok2, tags[1], aliased, unaliased, *p)
+}
+
+func checkSnapshots() string {
+	takeInt := func(first int64, _ int) int64 { return first }
+	takeBool := func(first bool, _ int) bool { return first }
+
+	gx := 1
+	mutGx := func() int { gx = 2; return gx }
+	snap1 := takeInt(reflect.ValueOf(&gx).Elem().Int(), mutGx())
+
+	gx2 := 1
+	rv2 := reflect.ValueOf(&gx2).Elem()
+	mutGx2 := func() int { gx2 = 3; return gx2 }
+	snap2 := takeInt(int64(rv2.Interface().(int)), mutGx2())
+
+	gx3 := 1
+	mutGx3 := func() int { gx3 = 4; return gx3 }
+	snap3 := takeInt(reflect.ValueOf(gx3).Int(), mutGx3())
+
+	gx4 := 1
+	mutGx4 := func() int { gx4 = 5; return gx4 }
+	snap4 := takeBool(reflect.DeepEqual(gx4, 1), mutGx4())
+	return fmt.Sprintf("snap=%d,%d,%d,%v", snap1, snap2, snap3, snap4)
+}
+
+func checkRelAndPtrConv() string {
+	optAssign := comptime.AssignableTo[int?, rt.Option[int]]()
+	optSliceConv := comptime.ConvertibleTo[[](int?), []rt.Option[int]]()
+	optBare := comptime.AssignableTo[(*int)?, rt.Option[*int]]()
+
+	type T int
+	x := []T{1}
+	var convScoped, assignScoped bool
+	{
+		type T int
+		y := []T{2}
+		convScoped = reflect.TypeOf(x).ConvertibleTo(reflect.TypeOf(y))
+		assignScoped = reflect.TypeOf(x).AssignableTo(reflect.TypeOf(y))
+	}
+
+	type MyInt int
+	type TagAlt struct {
+		X int `k:"alt"`
+	}
+	rawInt := 41
+	ptrConvName := reflect.ValueOf((*MyInt)(&rawInt)).Elem().Type().Name()
+	tagSrc := Inner{X: 10}
+	ptrConvTag := reflect.ValueOf((*TagAlt)(&tagSrc)).Elem().Type().Field(0).Tag.Get("k")
+	ptrConvPanicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				ptrConvPanicked = true
+			}
+		}()
+		_ = reflect.ValueOf((*MyInt)(&rawInt)).Elem().Interface().(int)
+	}()
+	type IntPtr *int
+	reflect.ValueOf(IntPtr(&rawInt)).Elem().SetInt(77)
+
+	return fmt.Sprintf("optRel=%v,%v,%v convScoped=%v assignScoped=%v ptrConv=%s,%s,%v,%d",
+		optAssign, optSliceConv, optBare, convScoped, assignScoped,
+		ptrConvName, ptrConvTag, ptrConvPanicked, rawInt)
+}
+
+func main() {
+	fmt.Printf("%s %s %s huge=%v\n",
+		checkAssignAndIndex(), checkSnapshots(), checkRelAndPtrConv(), checkHugeArrayOf())
 }
