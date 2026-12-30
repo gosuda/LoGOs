@@ -71,6 +71,63 @@ func verifyExistingPayload(path string, out OutputID, size int64) bool {
 	return got == out
 }
 
+func (c *DiskCache) verifyAndRefreshReusedPayload(name, executableName string, out OutputID, size int64) bool {
+	f, err := os.Open(name)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	lockPayloadShared(f)
+	fInfo, err1 := f.Stat()
+	curInfo, err2 := os.Lstat(name)
+	if err1 != nil || err2 != nil || !curInfo.Mode().IsRegular() || !os.SameFile(fInfo, curInfo) || fInfo.Size() != size {
+		return false
+	}
+	if size == 0 {
+		if out != emptySHA256 {
+			return false
+		}
+	} else {
+		h := sha256.New()
+		copyToHash(h, f)
+		var got OutputID
+		h.Sum(got[:0])
+		if got != out {
+			return false
+		}
+	}
+	c.keepReused(out)
+	if executableName != "" {
+		c.markUsed(name)
+	}
+	curAfter, err3 := os.Lstat(name)
+	return err3 == nil && curAfter.Mode().IsRegular() && os.SameFile(fInfo, curAfter)
+}
+
+func tryRemoveStaleRegularPayload(path string, cutoff time.Time) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !info.ModTime().Before(cutoff) {
+		return false
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	if !tryUpgradePayloadExclusive(f) {
+		return false
+	}
+	fInfo, err1 := f.Stat()
+	curInfo, err2 := os.Lstat(path)
+	if err1 != nil || err2 != nil || !curInfo.Mode().IsRegular() || !os.SameFile(fInfo, curInfo) {
+		return false
+	}
+	if !fInfo.ModTime().Before(cutoff) || !curInfo.ModTime().Before(cutoff) {
+		return false
+	}
+	return os.Remove(path) == nil
+}
+
 func isBrokenZeroBytePayload(name string, size int64) bool {
 	if size != 0 || len(name) != hexSize+2 || !strings.HasSuffix(name, "-d") || !lowerHex(name[:hexSize]) {
 		return false
@@ -176,8 +233,7 @@ func (c *DiskCache) logosCopyFile(file io.ReadSeeker, executableName string, out
 		name = filepath.Join(entryPath, executableName)
 	}
 	if info, err := os.Stat(name); err == nil && info.Mode().IsRegular() && info.Size() == size {
-		if verifyExistingPayload(name, out, size) {
-			c.keepReused(out)
+		if c.verifyAndRefreshReusedPayload(name, executableName, out, size) {
 			return nil
 		}
 	}
@@ -269,6 +325,9 @@ func (c *DiskCache) logosCopyFile(file io.ReadSeeker, executableName string, out
 			}
 			now := c.now()
 			_ = os.Chtimes(name, now, now)
+			if executableName != "" {
+				_ = os.Chtimes(entryPath, now, now)
+			}
 			c.invalidateBudgetShard(out[0])
 			return false, nil
 		}
@@ -348,6 +407,16 @@ func (c *DiskCache) cleanPayloadStaging() {
 		for _, e := range entries {
 			name := e.Name()
 			if e.IsDir() {
+				if len(name) == hexSize+2 && name[:2] == shardHex && strings.HasSuffix(name, "-d") && lowerHex(name[:hexSize]) {
+					if info, err := e.Info(); err == nil && now.Sub(info.ModTime()) > stalePayloadTempAge {
+						dirPath := filepath.Join(shardDir, name)
+						if sub, err := os.ReadDir(dirPath); err == nil && len(sub) == 0 {
+							if os.Remove(dirPath) == nil {
+								c.invalidateBudgetShard(byte(i))
+							}
+						}
+					}
+				}
 				continue
 			}
 			if isShardPayloadTempFile(name) {
@@ -362,10 +431,38 @@ func (c *DiskCache) cleanPayloadStaging() {
 				}
 				continue
 			}
-			if len(name) == hexSize+2 && strings.HasSuffix(name, "-d") {
-				if info, err := e.Info(); err == nil && info.Mode().IsRegular() && isBrokenZeroBytePayload(name, info.Size()) && now.Sub(info.ModTime()) > stalePayloadTempAge {
-					if os.Remove(filepath.Join(shardDir, name)) == nil {
-						c.invalidateBudgetShard(byte(i))
+			if len(name) == hexSize+2 && name[:2] == shardHex && lowerHex(name[:hexSize]) {
+				switch name[hexSize:] {
+				case "-d":
+					if info, err := e.Info(); err == nil && info.Mode().IsRegular() && isBrokenZeroBytePayload(name, info.Size()) && now.Sub(info.ModTime()) > stalePayloadTempAge {
+						if os.Remove(filepath.Join(shardDir, name)) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
+					}
+				case "-a":
+					if verify {
+						continue
+					}
+					info, err := e.Info()
+					if err != nil || !info.Mode().IsRegular() || now.Sub(info.ModTime()) <= stalePayloadTempAge {
+						continue
+					}
+					var id ActionID
+					if _, err := hex.Decode(id[:], []byte(name[:hexSize])); err != nil {
+						continue
+					}
+					entryPath := filepath.Join(shardDir, name)
+					parsed, err := readManagedAction(entryPath, id)
+					if err != nil {
+						if os.Remove(entryPath) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
+						continue
+					}
+					if _, statErr := os.Lstat(c.fileName(parsed.OutputID, "d")); errors.Is(statErr, fs.ErrNotExist) {
+						if os.Remove(entryPath) == nil {
+							c.invalidateBudgetShard(byte(i))
+						}
 					}
 				}
 			}
