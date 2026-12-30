@@ -446,8 +446,8 @@ var _, _ = guarded[int, any]()
 		}
 	})
 
-	t.Run("preserves reflect import in autofix when replacement retains reflect type", func(t *testing.T) {
-		const src = `package p
+	t.Run("retains reflect import when autofix replacement type arguments still reference reflect", func(t *testing.T) {
+		const srcSole = `package p
 
 import "reflect"
 
@@ -456,21 +456,97 @@ func f() string {
 }
 `
 		var matches []Result
-		for _, res := range Run(checkSrc(t, KindLgo, "retain_reflect_type.lgo", src)) {
+		for _, res := range Run(checkSrc(t, KindLgo, "keep_reflect_sole.lgo", srcSole)) {
 			if res.Rule == "perf::static_reflect" {
 				matches = append(matches, res)
 			}
 		}
 		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
-			t.Fatalf("expected 1 finding with autofix, got %+v", matches)
+			t.Fatalf("expected 1 autofix on keep_reflect_sole.lgo, got %+v", matches)
 		}
-		rewritten := applyAtomicFix(t, src, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
-		if !strings.Contains(rewritten, `"comptime"`) || !strings.Contains(rewritten, `"reflect"`) {
-			t.Fatalf("expected both comptime and reflect imports:\n%s", rewritten)
+		rewrittenSole := applyAtomicFix(t, srcSole, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		if !strings.Contains(rewrittenSole, `"reflect"`) || !strings.Contains(rewrittenSole, `"comptime"`) {
+			t.Fatalf("expected both reflect and comptime imports after autofix:\n%s", rewrittenSole)
 		}
-		if !strings.Contains(rewritten, `comptime.TypeName[reflect.Value]()`) {
-			t.Fatalf("expected comptime.TypeName[reflect.Value]():\n%s", rewritten)
+		_ = checkSrc(t, KindLgo, "keep_reflect_sole.lgo", rewrittenSole)
+
+		const srcWithComptime = `package p
+
+import (
+	"comptime"
+	"reflect"
+)
+
+const k = comptime.TypeName[int]()
+
+func rel() (string, bool) {
+	return reflect.PointerTo(reflect.TypeFor[reflect.Value]()).Elem().Kind().String(),
+		reflect.TypeFor[reflect.Value]().AssignableTo(reflect.TypeFor[any]())
+}
+`
+		matches = nil
+		for _, res := range Run(checkSrc(t, KindLgo, "keep_reflect_with_ct.lgo", srcWithComptime)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
 		}
-		_ = checkSrc(t, KindLgo, "retain_reflect_type.lgo", rewritten)
+		if len(matches) != 2 {
+			t.Fatalf("expected 2 findings on keep_reflect_with_ct.lgo, got %+v", matches)
+		}
+		for _, m := range matches {
+			if len(m.Fixes) != 1 {
+				t.Fatalf("expected autofix on %+v", m)
+			}
+			rewritten := applyAtomicFix(t, srcWithComptime, m.Pos, m.End, m.Fixes[0])
+			if !strings.Contains(rewritten, `"reflect"`) {
+				t.Fatalf("expected reflect import to remain:\n%s", rewritten)
+			}
+			_ = checkSrc(t, KindLgo, "keep_reflect_with_ct.lgo", rewritten)
+		}
+	})
+
+	t.Run("declines derived-type autofix that would strand another import while rewriting when retained", func(t *testing.T) {
+		const srcStranded = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[map[fmt.Stringer]int]().Elem().Name()
+}
+`
+		for _, res := range Run(checkSrc(t, KindLgo, "stranded_other_imp.lgo", srcStranded)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("expected derived-type rewrite stranding fmt import to be declined, got %+v", res)
+			}
+		}
+
+		const srcRetained = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[map[int]fmt.Stringer]().Elem().Name()
+}
+`
+		var matches []Result
+		for _, res := range Run(checkSrc(t, KindLgo, "retained_other_imp.lgo", srcRetained)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
+			t.Fatalf("expected 1 autofix when fmt remains used in rewritten type, got %+v", matches)
+		}
+		rewritten := applyAtomicFix(t, srcRetained, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		if !strings.Contains(rewritten, `comptime.TypeName[fmt.Stringer]()`) || !strings.Contains(rewritten, `"fmt"`) || strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("unexpected rewritten source:\n%s", rewritten)
+		}
+		_ = checkSrc(t, KindLgo, "retained_other_imp.lgo", rewritten)
 	})
 }
