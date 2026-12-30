@@ -656,7 +656,7 @@ func classify(s string, n int) (int, string) {
 	if false {
 		_ = reflect.TypeFor[int]().PkgPath()[0]
 	}
-	return len(m), m[s]
+	return len(m), out
 }
 `
 		rewritten, edits, tasks := runNextSingleFile(t, "const_sensitive.lgo", src)

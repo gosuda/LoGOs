@@ -772,7 +772,7 @@ func classify(s string, n int) int {
 	if false {
 		_ = reflect.TypeFor[int]().PkgPath()[0]
 	}
-	return m[s]
+	return len(m)
 }
 `
 		for _, res := range Run(checkSrc(t, KindLgo, "const_sensitive.lgo", srcBlocked)) {
