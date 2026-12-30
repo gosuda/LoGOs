@@ -490,6 +490,30 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 		return "    if v is None or v.raw_id == 0:\n        raise _ffi.InvalidHandleError('invalid or closed handle')\n    w.u64(v.raw_id)",
 			fmt.Sprintf("    hid = r.u64()\n    if hid == 0:\n        raise _ffi.WireError('unexpected zero handle id')\n    return %s._from_raw(hid)", hName)
 	case kindSlice:
+		switch t.Elem.Kind {
+		case kindBool:
+			return "    w.bool_slice(v)", "    return r.bool_slice()"
+		case kindInt8:
+			return "    w.pack_slice('b', v)", "    return r.unpack_slice('b', 1)"
+		case kindUint8:
+			return "    w.pack_slice('B', v)", "    return r.unpack_slice('B', 1)"
+		case kindInt16:
+			return "    w.pack_slice('h', v)", "    return r.unpack_slice('h', 2)"
+		case kindUint16:
+			return "    w.pack_slice('H', v)", "    return r.unpack_slice('H', 2)"
+		case kindInt32:
+			return "    w.pack_slice('i', v)", "    return r.unpack_slice('i', 4)"
+		case kindUint32:
+			return "    w.pack_slice('I', v)", "    return r.unpack_slice('I', 4)"
+		case kindInt64, kindInt:
+			return "    w.pack_slice('q', v)", "    return r.unpack_slice('q', 8)"
+		case kindUint64, kindUint:
+			return "    w.pack_slice('Q', v)", "    return r.unpack_slice('Q', 8)"
+		case kindFloat32:
+			return "    w.pack_slice('f', v)", "    return r.unpack_slice('f', 4)"
+		case kindFloat64:
+			return "    w.pack_slice('d', v)", "    return r.unpack_slice('d', 8)"
+		}
 		eid := g.ensurePyCodec(t.Elem)
 		enc := fmt.Sprintf("    items = list(v)\n    w.count(len(items))\n    for item in items:\n        _enc_%d(w, item)", eid)
 		dec := fmt.Sprintf("    n = r.count(%d)\n    return [_dec_%d(r) for _ in range(n)]", minWireSize(t.Elem), eid)
@@ -508,7 +532,7 @@ func (g *pyGen) pyCodecBodies(t *bindType) (string, string) {
 		kid := g.ensurePyCodec(t.MapKey)
 		vid := g.ensurePyCodec(t.Elem)
 		enc := fmt.Sprintf("    w.count(len(v))\n    for k, val in v.items():\n        _enc_%d(w, k)\n        _enc_%d(w, val)", kid, vid)
-		dec := fmt.Sprintf("    n = r.count(1)\n    out: dict[Any, Any] = {}\n    for _ in range(n):\n        k = _dec_%d(r)\n        out[k] = _dec_%d(r)\n    return out", kid, vid)
+		dec := fmt.Sprintf("    n = r.count(%d)\n    out: dict[Any, Any] = {}\n    for _ in range(n):\n        k = _dec_%d(r)\n        out[k] = _dec_%d(r)\n    return out", minWireSize(t.MapKey)+minWireSize(t.Elem), kid, vid)
 		return enc, dec
 	case kindOption:
 		eid := g.ensurePyCodec(t.Elem)
@@ -1175,6 +1199,30 @@ class WireWriter:
         self.count(len(b))
         self._b.extend(b)
 
+    def bool_slice(self, items: Any) -> None:
+        seq = items if isinstance(items, (list, tuple)) else list(items)
+        n = len(seq)
+        self.count(n)
+        if n:
+            self._b.extend(1 if x else 0 for x in seq)
+
+    def pack_slice(self, fmt: str, items: Any) -> None:
+        seq = items if isinstance(items, (list, tuple)) else list(items)
+        n = len(seq)
+        self.count(n)
+        if not n:
+            return
+        try:
+            self._b.extend(struct.pack(f"<{n}{fmt}", *seq))
+        except TypeError:
+            conv = [float(x) for x in seq] if fmt in ("f", "d") else [int(x) for x in seq]
+            try:
+                self._b.extend(struct.pack(f"<{n}{fmt}", *conv))
+            except struct.error as exc:
+                raise WireError("numeric slice item out of range") from exc
+        except struct.error as exc:
+            raise WireError("numeric slice item out of range") from exc
+
 
 class WireReader:
     __slots__ = ("_mv", "_off", "_len")
@@ -1271,9 +1319,29 @@ class WireReader:
 
     def count(self, min_elem_bytes: int) -> int:
         n = self.u32()
-        if n > 0x7FFFFFFF or (n > (self._len - self._off) if min_elem_bytes > 0 else n > 1048576):
+        if n > 0x7FFFFFFF or (n > (self._len - self._off) // min_elem_bytes if min_elem_bytes > 0 else n > 1048576):
             raise WireError("invalid collection length")
         return n
+
+    def bool_slice(self) -> list[bool]:
+        n = self.count(1)
+        if n == 0:
+            return []
+        raw = bytes(self.take(n))
+        if max(raw) > 1:
+            raise WireError("invalid bool byte")
+        return [b == 1 for b in raw]
+
+    def unpack_slice(self, fmt: str, elem_size: int) -> list[Any]:
+        n = self.count(elem_size)
+        if n == 0:
+            return []
+        end = self._off + n * elem_size
+        if end > self._len:
+            raise WireError("truncated wire payload")
+        out = list(struct.unpack_from(f"<{n}{fmt}", self._mv, self._off))
+        self._off = end
+        return out
 
     def string(self) -> str:
         n = self.count(1)

@@ -404,12 +404,17 @@ func (g *rustGen) rustCodecBodies(t *bindType) (string, string) {
 		return "    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    w.u32(v.len() as u32) && w.bytes(v)",
 			"    let n = r.u32()? as usize;\n    Some(r.take(n)?.to_vec())"
 	case kindSlice:
+		if enc, dec, ok := g.emitRustFixedSliceCodec(t.Elem); ok {
+			return enc, dec
+		}
 		eid := g.ensureRustCodec(t.Elem)
 		enc := fmt.Sprintf("    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    for item in v {\n        if !%s {\n            return false;\n        }\n    }\n    true",
 			g.rustInnerEncExpr(t.Elem, eid, "(*item)"))
 		countGuard := "n > 1_048_576"
-		if minWireSize(t.Elem) > 0 {
+		if mw := minWireSize(t.Elem); mw == 1 {
 			countGuard = "n > r.remaining()"
+		} else if mw > 1 {
+			countGuard = fmt.Sprintf("n > r.remaining() / %d", mw)
 		}
 		dec := fmt.Sprintf("    let n = r.u32()? as usize;\n    if %s {\n        return None;\n    }\n    let mut out = Vec::with_capacity(n);\n    for _ in 0..n {\n        out.push(dec_%d(r)?);\n    }\n    Some(out)",
 			countGuard, eid)
@@ -433,8 +438,14 @@ func (g *rustGen) rustCodecBodies(t *bindType) (string, string) {
 		enc := fmt.Sprintf("    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    for (k, val) in v {\n        if !%s || !%s {\n            return false;\n        }\n    }\n    true",
 			g.rustInnerEncExpr(t.MapKey, kid, "(*k)"),
 			g.rustInnerEncExpr(t.Elem, vid, "(*val)"))
-		dec := fmt.Sprintf("    let n = r.u32()? as usize;\n    if n > r.remaining() {\n        return None;\n    }\n    let mut out = std::collections::BTreeMap::new();\n    for _ in 0..n {\n        let k = dec_%d(r)?;\n        let val = dec_%d(r)?;\n        out.insert(k, val);\n    }\n    Some(out)",
-			kid, vid)
+		mapGuard := "n > 1_048_576"
+		if mw := minWireSize(t.MapKey) + minWireSize(t.Elem); mw == 1 {
+			mapGuard = "n > r.remaining()"
+		} else if mw > 1 {
+			mapGuard = fmt.Sprintf("n > r.remaining() / %d", mw)
+		}
+		dec := fmt.Sprintf("    let n = r.u32()? as usize;\n    if %s {\n        return None;\n    }\n    let mut out = std::collections::BTreeMap::new();\n    for _ in 0..n {\n        let k = dec_%d(r)?;\n        let val = dec_%d(r)?;\n        out.insert(k, val);\n    }\n    Some(out)",
+			mapGuard, kid, vid)
 		return enc, dec
 	case kindOption:
 		eid := g.ensureRustCodec(t.Elem)
@@ -500,6 +511,51 @@ func (g *rustGen) rustCodecBodies(t *bindType) (string, string) {
 		return enc.String(), dec.String()
 	}
 	return "    false", "    None"
+}
+
+func (g *rustGen) emitRustFixedSliceCodec(elem *bindType) (enc, dec string, ok bool) {
+	switch elem.Kind {
+	case kindBool:
+		enc = "    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    let dst = w.alloc(v.len());\n    for (d, &item) in dst.iter_mut().zip(v.iter()) {\n        *d = if item { 1 } else { 0 };\n    }\n    true"
+		dec = "    let n = r.u32()? as usize;\n    let raw = r.take(n)?;\n    let mut out = Vec::with_capacity(n);\n    for &b in raw {\n        match b {\n            0 => out.push(false),\n            1 => out.push(true),\n            _ => return None,\n        }\n    }\n    Some(out)"
+		return enc, dec, true
+	case kindUint8:
+		enc = "    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    w.u32(v.len() as u32) && w.bytes(v)"
+		dec = "    let n = r.u32()? as usize;\n    Some(r.take(n)?.to_vec())"
+		return enc, dec, true
+	case kindInt8:
+		enc = "    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    let dst = w.alloc(v.len());\n    for (d, &item) in dst.iter_mut().zip(v.iter()) {\n        *d = item as u8;\n    }\n    true"
+		dec = "    let n = r.u32()? as usize;\n    let raw = r.take(n)?;\n    Some(raw.iter().map(|&b| b as i8).collect())"
+		return enc, dec, true
+	}
+
+	var width int
+	var toBytes, fromBytes string
+	switch elem.Kind {
+	case kindInt16:
+		width, toBytes, fromBytes = 2, "item.to_le_bytes()", "i16::from_le_bytes(arr)"
+	case kindUint16:
+		width, toBytes, fromBytes = 2, "item.to_le_bytes()", "u16::from_le_bytes(arr)"
+	case kindInt32:
+		width, toBytes, fromBytes = 4, "item.to_le_bytes()", "i32::from_le_bytes(arr)"
+	case kindUint32:
+		width, toBytes, fromBytes = 4, "item.to_le_bytes()", "u32::from_le_bytes(arr)"
+	case kindInt64, kindInt:
+		width, toBytes, fromBytes = 8, "item.to_le_bytes()", "i64::from_le_bytes(arr)"
+	case kindUint64, kindUint:
+		width, toBytes, fromBytes = 8, "item.to_le_bytes()", "u64::from_le_bytes(arr)"
+	case kindFloat32:
+		width, toBytes, fromBytes = 4, "item.to_bits().to_le_bytes()", "f32::from_bits(u32::from_le_bytes(arr))"
+	case kindFloat64:
+		width, toBytes, fromBytes = 8, "item.to_bits().to_le_bytes()", "f64::from_bits(u64::from_le_bytes(arr))"
+	default:
+		return "", "", false
+	}
+	enc = fmt.Sprintf("    if v.len() > 0x7fff_ffff {\n        return false;\n    }\n    if !w.u32(v.len() as u32) {\n        return false;\n    }\n    let byte_len = match v.len().checked_mul(%d) {\n        Some(n) => n,\n        None => return false,\n    };\n    let dst = w.alloc(byte_len);\n    for (chunk, &item) in dst.chunks_exact_mut(%d).zip(v.iter()) {\n        chunk.copy_from_slice(&%s);\n    }\n    true",
+		width, width, toBytes)
+	dec = fmt.Sprintf("    let n = r.u32()? as usize;\n    let byte_len = n.checked_mul(%d)?;\n    let raw = r.take(byte_len)?;\n    let mut out = Vec::with_capacity(n);\n    for chunk in raw.chunks_exact(%d) {\n        let arr: [u8; %d] = match chunk.try_into() {\n            Ok(a) => a,\n            Err(_) => return None,\n        };\n        out.push(%s);\n    }\n    Some(out)",
+		width, width, width, fromBytes)
+	return enc, dec, true
 }
 
 func (g *rustGen) emitHandle(hd *handleDef) {
@@ -961,6 +1017,23 @@ pub mod ffi_rt {
                 Some(v) => v.as_slice(),
                 None => &self.stack[..self.len],
             }
+        }
+
+        pub(crate) fn alloc(&mut self, n: usize) -> &mut [u8] {
+            if self.heap.is_none() && n <= self.stack.len() - self.len {
+                let start = self.len;
+                self.len += n;
+                return &mut self.stack[start..start + n];
+            }
+            if self.heap.is_none() {
+                let mut v = Vec::with_capacity((self.len + n).max(2048));
+                v.extend_from_slice(&self.stack[..self.len]);
+                self.heap = Some(v);
+            }
+            let v = self.heap.as_mut().unwrap();
+            let start = v.len();
+            v.resize(start + n, 0);
+            &mut v[start..start + n]
         }
 
         pub(crate) fn bytes(&mut self, src: &[u8]) -> bool {

@@ -352,6 +352,30 @@ func (g *nodeGen) jsCodecBodies(t *bindType) (string, string) {
 		return "  if (v == null || v.rawId === 0n) throw new InvalidHandleError('invalid or closed handle');\n  w.u64(v.rawId);",
 			fmt.Sprintf("  const id = r.u64();\n  if (id === 0n) throw new WireError('unexpected zero handle id');\n  return %s._fromRaw(id);", hName)
 	case kindSlice:
+		switch t.Elem.Kind {
+		case kindBool:
+			return "  w.boolSlice(v);", "  return r.boolSlice();"
+		case kindInt8:
+			return "  w.i8Slice(v);", "  return r.i8Slice();"
+		case kindUint8:
+			return "  w.u8Slice(v);", "  return r.u8Slice();"
+		case kindInt16:
+			return "  w.i16Slice(v);", "  return r.i16Slice();"
+		case kindUint16:
+			return "  w.u16Slice(v);", "  return r.u16Slice();"
+		case kindInt32:
+			return "  w.i32Slice(v);", "  return r.i32Slice();"
+		case kindUint32:
+			return "  w.u32Slice(v);", "  return r.u32Slice();"
+		case kindInt64, kindInt:
+			return "  w.i64Slice(v);", "  return r.i64Slice();"
+		case kindUint64, kindUint:
+			return "  w.u64Slice(v);", "  return r.u64Slice();"
+		case kindFloat32:
+			return "  w.f32Slice(v);", "  return r.f32Slice();"
+		case kindFloat64:
+			return "  w.f64Slice(v);", "  return r.f64Slice();"
+		}
 		eid := g.ensureJSCodec(t.Elem)
 		enc := fmt.Sprintf("  w.count(v.length);\n  for (let i = 0; i < v.length; i++) _enc%d(w, v[i]);", eid)
 		dec := fmt.Sprintf("  const n = r.count(%d);\n  const out = new Array(n);\n  for (let i = 0; i < n; i++) out[i] = _dec%d(r);\n  return out;",
@@ -375,7 +399,7 @@ func (g *nodeGen) jsCodecBodies(t *bindType) (string, string) {
 		kid := g.ensureJSCodec(t.MapKey)
 		vid := g.ensureJSCodec(t.Elem)
 		enc := fmt.Sprintf("  const entries = v instanceof Map ? Array.from(v.entries()) : Object.entries(v);\n  w.count(entries.length);\n  for (let i = 0; i < entries.length; i++) {\n    _enc%d(w, entries[i][0]);\n    _enc%d(w, entries[i][1]);\n  }", kid, vid)
-		dec := fmt.Sprintf("  const n = r.count(1);\n  const out = new Map();\n  for (let i = 0; i < n; i++) {\n    const k = _dec%d(r);\n    out.set(k, _dec%d(r));\n  }\n  return out;", kid, vid)
+		dec := fmt.Sprintf("  const n = r.count(%d);\n  const out = new Map();\n  for (let i = 0; i < n; i++) {\n    const k = _dec%d(r);\n    out.set(k, _dec%d(r));\n  }\n  return out;", minWireSize(t.MapKey)+minWireSize(t.Elem), kid, vid)
 		return enc, dec
 	case kindOption:
 		eid := g.ensureJSCodec(t.Elem)
@@ -1194,6 +1218,129 @@ class _WireWriter {
     this._buf.set(u8, this._len);
     this._len += u8.byteLength;
   }
+  boolSlice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n);
+    const buf = this._buf;
+    let off = this._len;
+    for (let i = 0; i < n; i++) buf[off++] = v[i] ? 1 : 0;
+    this._len = off;
+  }
+  u8Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n);
+    if (v instanceof Uint8Array) {
+      this._buf.set(v, this._len);
+      this._len += n;
+      return;
+    }
+    const buf = this._buf;
+    let off = this._len;
+    for (let i = 0; i < n; i++) buf[off++] = v[i] & 0xff;
+    this._len = off;
+  }
+  i8Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n);
+    const buf = this._buf;
+    let off = this._len;
+    for (let i = 0; i < n; i++) buf[off++] = v[i] & 0xff;
+    this._len = off;
+  }
+  u16Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 2);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setUint16(off, v[i], true); off += 2; }
+    this._len = off;
+  }
+  i16Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 2);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setInt16(off, v[i], true); off += 2; }
+    this._len = off;
+  }
+  u32Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 4);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setUint32(off, v[i] >>> 0, true); off += 4; }
+    this._len = off;
+  }
+  i32Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 4);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setInt32(off, v[i] | 0, true); off += 4; }
+    this._len = off;
+  }
+  u64Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 8);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) {
+      const x = v[i];
+      view.setBigUint64(off, typeof x === "bigint" ? x : BigInt(x), true);
+      off += 8;
+    }
+    this._len = off;
+  }
+  i64Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 8);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) {
+      const x = v[i];
+      view.setBigInt64(off, typeof x === "bigint" ? x : BigInt(x), true);
+      off += 8;
+    }
+    this._len = off;
+  }
+  f32Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 4);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setFloat32(off, v[i], true); off += 4; }
+    this._len = off;
+  }
+  f64Slice(v) {
+    const n = v.length;
+    this.count(n);
+    if (n === 0) return;
+    this._ensure(n * 8);
+    const view = this._view;
+    let off = this._len;
+    for (let i = 0; i < n; i++) { view.setFloat64(off, v[i], true); off += 8; }
+    this._len = off;
+  }
 }
 
 class _WireReader {
@@ -1276,10 +1423,127 @@ class _WireReader {
   }
   count(minElemBytes) {
     const n = this.u32();
-    if (n > 0x7fffffff || (minElemBytes > 0 ? n > this._u8.byteLength - this._off : n > 1048576)) {
+    if (n > 0x7fffffff || (minElemBytes > 0 ? n > Math.floor((this._u8.byteLength - this._off) / minElemBytes) : n > 1048576)) {
       throw new WireError("invalid collection length");
     }
     return n;
+  }
+  boolSlice() {
+    const n = this.count(1);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const u8 = this._u8;
+    let off = this._off;
+    for (let i = 0; i < n; i++) {
+      const b = u8[off++];
+      if (b > 1) throw new WireError("invalid bool byte");
+      out[i] = b === 1;
+    }
+    this._off = off;
+    return out;
+  }
+  u8Slice() {
+    const n = this.count(1);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const u8 = this._u8;
+    let off = this._off;
+    for (let i = 0; i < n; i++) out[i] = u8[off++];
+    this._off = off;
+    return out;
+  }
+  i8Slice() {
+    const n = this.count(1);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const u8 = this._u8;
+    let off = this._off;
+    for (let i = 0; i < n; i++) {
+      const b = u8[off++];
+      out[i] = b >= 128 ? b - 256 : b;
+    }
+    this._off = off;
+    return out;
+  }
+  u16Slice() {
+    const n = this.count(2);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getUint16(off, true); off += 2; }
+    this._off = off;
+    return out;
+  }
+  i16Slice() {
+    const n = this.count(2);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getInt16(off, true); off += 2; }
+    this._off = off;
+    return out;
+  }
+  u32Slice() {
+    const n = this.count(4);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getUint32(off, true); off += 4; }
+    this._off = off;
+    return out;
+  }
+  i32Slice() {
+    const n = this.count(4);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getInt32(off, true); off += 4; }
+    this._off = off;
+    return out;
+  }
+  u64Slice() {
+    const n = this.count(8);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getBigUint64(off, true); off += 8; }
+    this._off = off;
+    return out;
+  }
+  i64Slice() {
+    const n = this.count(8);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getBigInt64(off, true); off += 8; }
+    this._off = off;
+    return out;
+  }
+  f32Slice() {
+    const n = this.count(4);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getFloat32(off, true); off += 4; }
+    this._off = off;
+    return out;
+  }
+  f64Slice() {
+    const n = this.count(8);
+    const out = new Array(n);
+    if (n === 0) return out;
+    const view = this._view;
+    let off = this._off;
+    for (let i = 0; i < n; i++) { out[i] = view.getFloat64(off, true); off += 8; }
+    this._off = off;
+    return out;
   }
   str() {
     const n = this.count(1);

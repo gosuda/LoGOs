@@ -139,9 +139,12 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 		enc := fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nfor i := range len(v) {\n\tif st, msg := logosEnc%d(w, v[i]); st != 0 {\n\t\treturn st, msg\n\t}\n}\nreturn 0, \"\"", eid)
 		countGuard := "if n > 1048576 {\n\treturn z, logosStatusWire, \"empty-element slice count exceeds limit\"\n}"
 		capExpr := "min(n, 4096)"
-		if minWireSize(t.Elem) > 0 {
+		if mw := minWireSize(t.Elem); mw == 1 {
 			countGuard = "if n > len(r.b) {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}"
 			capExpr = "min(n, len(r.b), 4096)"
+		} else if mw > 1 {
+			countGuard = fmt.Sprintf("if n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}", mw)
+			capExpr = fmt.Sprintf("min(n, len(r.b)/%d, 4096)", mw)
 		}
 		dec := fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\n%s\nout := make(%s, 0, %s)\nfor range n {\n\tx, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tout = append(out, x)\n}\nreturn out, 0, \"\"", goType, countGuard, goType, capExpr, eid)
 		return enc, dec
@@ -161,7 +164,16 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 		kid := bg.ensureCodec(t.MapKey)
 		vid := bg.ensureCodec(t.Elem)
 		enc := fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"map exceeds wire limit\"\n}\nfor k, val := range v {\n\tif st, msg := logosEnc%d(w, k); st != 0 {\n\t\treturn st, msg\n\t}\n\tif st, msg := logosEnc%d(w, val); st != 0 {\n\t\treturn st, msg\n\t}\n}\nreturn 0, \"\"", kid, vid)
-		dec := fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated map length\"\n}\nif n > len(r.b) {\n\treturn z, logosStatusWire, \"map count exceeds wire payload\"\n}\nout := make(%s, min(n, len(r.b), 4096))\nfor range n {\n\tk, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tval, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tout[k] = val\n}\nreturn out, 0, \"\"", goType, goType, kid, vid)
+		mapGuard := "if n > 1048576 {\n\treturn z, logosStatusWire, \"empty-entry map count exceeds limit\"\n}"
+		mapCap := "min(n, 4096)"
+		if mw := minWireSize(t.MapKey) + minWireSize(t.Elem); mw == 1 {
+			mapGuard = "if n > len(r.b) {\n\treturn z, logosStatusWire, \"map count exceeds wire payload\"\n}"
+			mapCap = "min(n, len(r.b), 4096)"
+		} else if mw > 1 {
+			mapGuard = fmt.Sprintf("if n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"map count exceeds wire payload\"\n}", mw)
+			mapCap = fmt.Sprintf("min(n, len(r.b)/%d, 4096)", mw)
+		}
+		dec := fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated map length\"\n}\n%s\nout := make(%s, %s)\nfor range n {\n\tk, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tval, st, msg := logosDec%d(r)\n\tif st != 0 {\n\t\treturn z, st, msg\n\t}\n\tout[k] = val\n}\nreturn out, 0, \"\"", goType, mapGuard, goType, mapCap, kid, vid)
 		return enc, dec
 
 	case kindOption:
@@ -222,11 +234,13 @@ func (bg *bridgeGen) codecBodies(t *bindType, goType string) (string, string) {
 
 func nativeFixedSliceWidth(k typeKind) (int, bool) {
 	switch k {
+	case kindBool, kindInt8, kindUint8:
+		return 1, true
 	case kindInt16, kindUint16:
 		return 2, true
 	case kindInt32, kindUint32, kindFloat32:
 		return 4, true
-	case kindInt64, kindUint64, kindFloat64:
+	case kindInt64, kindUint64, kindInt, kindUint, kindFloat64:
 		return 8, true
 	default:
 		return 0, false
@@ -237,24 +251,36 @@ func (bg *bridgeGen) emitNativeFixedSliceCodec(t *bindType, goType string, elemS
 	elemGo := bg.schema.goTypeString(t.Elem)
 	var encItem, decItem string
 	switch t.Elem.Kind {
+	case kindBool:
+		encItem = "if x {\n\t\t\tdst[i] = 1\n\t\t} else {\n\t\t\tdst[i] = 0\n\t\t}"
+		decItem = fmt.Sprintf("b := raw[i]\n\tif b > 1 {\n\t\treturn z, logosStatusWire, \"invalid bool byte\"\n\t}\n\tout[i] = %s(b != 0)", elemGo)
+	case kindInt8, kindUint8:
+		encItem = "dst[i] = uint8(x)"
+		decItem = fmt.Sprintf("out[i] = %s(raw[i])", elemGo)
 	case kindInt16, kindUint16:
-		encItem = "w.b = binary.LittleEndian.AppendUint16(w.b, uint16(x))"
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint16(dst[i*%d:], uint16(x))", elemSize)
 		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
 	case kindInt32, kindUint32:
-		encItem = "w.b = binary.LittleEndian.AppendUint32(w.b, uint32(x))"
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint32(dst[i*%d:], uint32(x))", elemSize)
 		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
 	case kindFloat32:
-		encItem = "w.b = binary.LittleEndian.AppendUint32(w.b, math.Float32bits(float32(x)))"
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint32(dst[i*%d:], math.Float32bits(float32(x)))", elemSize)
 		decItem = fmt.Sprintf("out[i] = %s(math.Float32frombits(binary.LittleEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
 	case kindInt64, kindUint64:
-		encItem = "w.b = binary.LittleEndian.AppendUint64(w.b, uint64(x))"
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
 		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
+	case kindInt:
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(int64(x)))", elemSize)
+		decItem = fmt.Sprintf("s := int64(binary.LittleEndian.Uint64(raw[i*%d:]))\n\tif int64(int(s)) != s {\n\t\treturn z, logosStatusWire, \"int overflow on target architecture\"\n\t}\n\tout[i] = %s(int(s))", elemSize, elemGo)
+	case kindUint:
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
+		decItem = fmt.Sprintf("x := binary.LittleEndian.Uint64(raw[i*%d:])\n\tif uint64(uint(x)) != x {\n\t\treturn z, logosStatusWire, \"uint overflow on target architecture\"\n\t}\n\tout[i] = %s(uint(x))", elemSize, elemGo)
 	case kindFloat64:
-		encItem = "w.b = binary.LittleEndian.AppendUint64(w.b, math.Float64bits(float64(x)))"
+		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], math.Float64bits(float64(x)))", elemSize)
 		decItem = fmt.Sprintf("out[i] = %s(math.Float64frombits(binary.LittleEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
 	}
-	enc = fmt.Sprintf("if !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tif cap(w.b)-len(w.b) < need {\n\t\tnb := make([]byte, len(w.b), len(w.b)+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t}\n\tfor _, x := range v {\n\t\t%s\n\t}\n}\nreturn 0, \"\"", elemSize, encItem)
-	dec = fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n * %d)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn out, 0, \"\"", goType, elemSize, elemSize, goType, decItem)
+	enc = fmt.Sprintf("if len(v) > 0 && w.depth >= logosMaxWireDepth {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\nif !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tstart := len(w.b)\n\tif cap(w.b)-start < need {\n\t\tnb := make([]byte, start+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t} else {\n\t\tw.b = w.b[:start+need]\n\t}\n\tdst := w.b[start : start+need]\n\tfor i, x := range v {\n\t\t%s\n\t}\n}\nreturn 0, \"\"", elemSize, encItem)
+	dec = fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > 0 && r.depth >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nif n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n * %d)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn out, 0, \"\"", goType, elemSize, elemSize, goType, decItem)
 	return enc, dec
 }
 

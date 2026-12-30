@@ -215,11 +215,11 @@ func (e *swiftEmitter) emitOp(out *strings.Builder, op *Op, indent string, isSta
 		elemSw := e.typeName(op.Stream.Elem)
 		if op.Stream.Fallible {
 			e.hasFallibleSeq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; return Int64(bitPattern: try _logosCall(%d, 0, _logosIn).get(8)) }, { _b in let _r = _LogosReader(Array(_b)); let _v = try _logosDec%d(_r); try _r.end(); return _v })\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; return Int64(bitPattern: try _logosCall(%d, 0, _logosIn).get(8)) }, readerDecode: { _r in let _v = try _logosDec%d(_r); try _r.end(); return _v })\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		} else {
 			e.hasInfallibleSq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; return Int64(bitPattern: try _logosCall(%d, 0, _logosIn).get(8)) }, { _b in let _r = _LogosReader(Array(_b)); let _v = try _logosDec%d(_r); try _r.end(); return _v })\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; return Int64(bitPattern: try _logosCall(%d, 0, _logosIn).get(8)) }, readerDecode: { _r in let _v = try _logosDec%d(_r); try _r.end(); return _v })\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		}
 		return
@@ -255,11 +255,11 @@ func (e *swiftEmitter) emitSensitiveOp(out *strings.Builder, op *Op, indent, sta
 		elemSw := e.typeName(op.Stream.Elem)
 		if op.Stream.Fallible {
 			e.hasFallibleSeq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosThrowingStream<%s> {\n%s    return LogosThrowingStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, readerDecode: { _r in let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		} else {
 			e.hasInfallibleSq = true
-			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, { _b in var _tmp = _b; defer { for _i in _tmp.indices { _tmp[_i] = 0 } }; let _r = _LogosReader(_tmp); defer { _r.wipe() }; let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
+			fmt.Fprintf(out, "%spublic %sfunc %s(%s) -> LogosStream<%s> {\n%s    return LogosStream({ %s; let _r = try _logosCallSensitive(%d, 0, _logosIn); defer { _r.wipe() }; return Int64(bitPattern: try _r.get(8)) }, readerDecode: { _r in let _v = try _logosDec%d(_r); try _r.end(); return _v }, sensitive: true)\n%s}\n",
 				indent, staticKw, swiftMethodIdent(op.Name), strings.Join(params, ", "), elemSw, indent, prep, op.ID, op.Stream.Elem.ID, indent)
 		}
 		return
@@ -374,17 +374,30 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 		dec = "return try r.dataBlob()"
 	case KindSlice:
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
-		if tr.Elem.minWireSize() == 0 {
+		mw := tr.Elem.minWireSize()
+		if mw == 0 {
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-element slice count exceeds limit\") }; var out: [%s] = []; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
 				e.typeName(tr.Elem), tr.Elem.ID)
-		} else {
+		} else if mw == 1 {
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
 				e.typeName(tr.Elem), tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining / %d else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining / %d, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
+				mw, e.typeName(tr.Elem), mw, tr.Elem.ID)
 		}
 	case KindMap:
 		enc = fmt.Sprintf("try w.count(v.count); for (k, x) in v { try _logosEnc%d(&w, k); try _logosEnc%d(&w, x) }", tr.KeyType.ID, tr.Elem.ID)
-		dec = fmt.Sprintf("let n = try r.count(); var out: %s = [:]; out.reserveCapacity(min(n, r.remaining)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
-			sw, tr.KeyType.ID, tr.Elem.ID)
+		mw := tr.KeyType.minWireSize() + tr.Elem.minWireSize()
+		if mw == 0 {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-entry map count exceeds limit\") }; var out: %s = [:]; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
+				sw, tr.KeyType.ID, tr.Elem.ID)
+		} else if mw == 1 {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: %s = [:]; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
+				sw, tr.KeyType.ID, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining / %d else { throw LogosGoError(\"truncated FFI reply\") }; var out: %s = [:]; out.reserveCapacity(min(n, r.remaining / %d, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
+				mw, sw, mw, tr.KeyType.ID, tr.Elem.ID)
+		}
 	case KindOption:
 		enc = fmt.Sprintf("if let x = v { w.put(1, 1); try _logosEnc%d(&w, x) } else { w.put(0, 1) }", tr.Elem.ID)
 		dec = fmt.Sprintf("if try r.u8() == 0 { return nil }; return try _logosDec%d(r)", tr.Elem.ID)
@@ -1000,6 +1013,15 @@ private final class _LogosMemoryPressureBox: @unchecked Sendable {
 private let _logosMemoryObserver = _LogosMemoryPressureBox()
 `
 const swiftBaseRuntime = `
+@inline(never)
+private func _logosWipeBytes(_ buf: inout [UInt8]) {
+    guard !buf.isEmpty else { return }
+    buf.withUnsafeMutableBufferPointer { ptr in
+        guard let base = ptr.baseAddress else { return }
+        base.update(repeating: 0, count: ptr.count)
+    }
+}
+
 private struct _LogosWriter {
     private(set) var bytes: [UInt8] = []
     private var secure: NSMutableData?
@@ -1108,7 +1130,7 @@ private struct _LogosWriter {
             secureCap = 0
         }
         if !bytes.isEmpty {
-            for i in bytes.indices { bytes[i] = 0 }
+            _logosWipeBytes(&bytes)
             bytes.removeAll(keepingCapacity: false)
         }
     }
@@ -1117,16 +1139,19 @@ private struct _LogosWriter {
 private final class _LogosReader: @unchecked Sendable {
     private var data: [UInt8]
     private let secure: NSMutableData?
+    private let ownsData: Bool
     private var at = 0
 
-    init(_ data: [UInt8]) {
+    init(_ data: [UInt8], ownsData: Bool = true) {
         self.data = data
         self.secure = nil
+        self.ownsData = ownsData
     }
 
     init(sensitive data: NSMutableData) {
         self.data = []
         self.secure = data
+        self.ownsData = true
     }
 
     deinit {
@@ -1237,8 +1262,8 @@ private final class _LogosReader: @unchecked Sendable {
             secure.resetBytes(in: NSRange(location: 0, length: secure.length))
             secure.length = 0
         }
-        if !data.isEmpty {
-            for i in data.indices { data[i] = 0 }
+        if ownsData && !data.isEmpty {
+            _logosWipeBytes(&data)
             data.removeAll(keepingCapacity: false)
         }
     }
@@ -1336,16 +1361,28 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
 
     private let _start: @Sendable () throws -> Int64
     private let _decode: @Sendable ([UInt8]) throws -> T
+    private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
     private let _sensitive: Bool
 
     public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, sensitive: Bool = false) {
         _start = start
         _decode = decode
+        _decodeReader = nil
+        _sensitive = sensitive
+    }
+
+    fileprivate init(_ start: @Sendable @escaping () throws -> Int64, readerDecode: @Sendable @escaping (_LogosReader) throws -> T, sensitive: Bool = false) {
+        _start = start
+        _decode = { b in
+            let r = _LogosReader(b, ownsData: false)
+            return try readerDecode(r)
+        }
+        _decodeReader = readerDecode
         _sensitive = sensitive
     }
 
     public func makeAsyncIterator() -> Iterator {
-        Iterator(_start, _decode, _sensitive)
+        Iterator(_start, _decode, _decodeReader, _sensitive)
     }
 
     public final class Iterator: AsyncIteratorProtocol, @unchecked Sendable {
@@ -1357,11 +1394,13 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
         private var _stopped = false
         private let _start: @Sendable () throws -> Int64
         private let _decode: @Sendable ([UInt8]) throws -> T
+        private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ sensitive: Bool) {
+        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
+            _decodeReader = decodeReader
             _sensitive = sensitive
         }
 
@@ -1436,7 +1475,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
             }
             defer {
                 if sens {
-                    for i in raw.indices { raw[i] = 0 }
+                    _logosWipeBytes(&raw)
                 }
             }
             if Task.isCancelled {
@@ -1444,7 +1483,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                     var _payload = Array(raw.dropFirst())
                     defer {
                         if sens {
-                            for i in _payload.indices { _payload[i] = 0 }
+                            _logosWipeBytes(&_payload)
                         }
                     }
                     _ = try? _decode(_payload)
@@ -1453,8 +1492,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 return nil
             }
 
-            let _r = _LogosReader(raw)
-            defer { if sens { _r.wipe() } }
+            let _r = _LogosReader(raw, ownsData: false)
             do {
                 let _tag = try _r.u8()
                 if _tag == 1 {
@@ -1467,14 +1505,16 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
                 guard _tag == 0 else {
                     throw LogosGoError("invalid stream tag")
                 }
-                var _payload = Array(raw.dropFirst())
+                if let _decodeReader {
+                    return try _decodeReader(_r)
+                }
+                var _sub = Array(raw.dropFirst())
                 defer {
                     if sens {
-                        for i in _payload.indices { _payload[i] = 0 }
+                        _logosWipeBytes(&_sub)
                     }
                 }
-                let _item = try _decode(_payload)
-                return _item
+                return try _decode(_sub)
             } catch {
                 _stop()
                 throw error
@@ -1491,16 +1531,28 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
 
     private let _start: @Sendable () throws -> Int64
     private let _decode: @Sendable ([UInt8]) throws -> T
+    private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
     private let _sensitive: Bool
 
     public init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, sensitive: Bool = false) {
         _start = start
         _decode = decode
+        _decodeReader = nil
+        _sensitive = sensitive
+    }
+
+    fileprivate init(_ start: @Sendable @escaping () throws -> Int64, readerDecode: @Sendable @escaping (_LogosReader) throws -> T, sensitive: Bool = false) {
+        _start = start
+        _decode = { b in
+            let r = _LogosReader(b, ownsData: false)
+            return try readerDecode(r)
+        }
+        _decodeReader = readerDecode
         _sensitive = sensitive
     }
 
     public func makeAsyncIterator() -> Iterator {
-        Iterator(_start, _decode, _sensitive)
+        Iterator(_start, _decode, _decodeReader, _sensitive)
     }
 
     public final class Iterator: AsyncIteratorProtocol, @unchecked Sendable {
@@ -1512,11 +1564,13 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
         private var _stopped = false
         private let _start: @Sendable () throws -> Int64
         private let _decode: @Sendable ([UInt8]) throws -> T
+        private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ sensitive: Bool) {
+        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
+            _decodeReader = decodeReader
             _sensitive = sensitive
         }
 
@@ -1591,7 +1645,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
             }
             defer {
                 if sens {
-                    for i in raw.indices { raw[i] = 0 }
+                    _logosWipeBytes(&raw)
                 }
             }
             if Task.isCancelled {
@@ -1599,7 +1653,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                     var _payload = Array(raw.dropFirst())
                     defer {
                         if sens {
-                            for i in _payload.indices { _payload[i] = 0 }
+                            _logosWipeBytes(&_payload)
                         }
                     }
                     _ = try? _decode(_payload)
@@ -1608,8 +1662,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                 return nil
             }
 
-            let _r = _LogosReader(raw)
-            defer { if sens { _r.wipe() } }
+            let _r = _LogosReader(raw, ownsData: false)
             do {
                 let _tag = try _r.u8()
                 if _tag == 1 {
@@ -1624,14 +1677,16 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
                     _stop()
                     return nil
                 }
-                var _payload = Array(raw.dropFirst())
+                if let _decodeReader {
+                    return try _decodeReader(_r)
+                }
+                var _sub = Array(raw.dropFirst())
                 defer {
                     if sens {
-                        for i in _payload.indices { _payload[i] = 0 }
+                        _logosWipeBytes(&_sub)
                     }
                 }
-                let _item = try _decode(_payload)
-                return _item
+                return try _decode(_sub)
             } catch {
                 _stop()
                 return nil

@@ -167,25 +167,31 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		dec = fmt.Sprintf("return %s(r.take(r.count()))", goType)
 	case KindBytes:
 		enc = "w.count(len(v))\nw.b = append(w.b, v...)"
-		if e.schema.HasSensitive {
-			dec = fmt.Sprintf("raw := r.take(r.count())\nout := make([]byte, len(raw))\ncopy(out, raw)\nreturn %s(out)", goType)
-		} else {
-			dec = fmt.Sprintf("return %s(r.take(r.count()))", goType)
-		}
+		dec = fmt.Sprintf("raw := r.take(r.count())\nout := make([]byte, len(raw))\ncopy(out, raw)\nreturn %s(out)", goType)
 	case KindSlice:
 		if elemSize, ok := goFixedSliceWidth(tr.Elem.Kind); ok {
 			enc, dec = e.emitFixedSliceCodec(tr, goType, elemSize)
 			break
 		}
 		enc = fmt.Sprintf("w.count(len(v))\nfor _, x := range v {\n\t_logosEnc%d(w, x)\n}", tr.Elem.ID)
-		if tr.Elem.minWireSize() == 0 {
+		mw := tr.Elem.minWireSize()
+		if mw == 0 {
 			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-element slice count exceeds limit\")\n}\nv := make(%s, 0, min(n, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
-		} else {
+		} else if mw == 1 {
 			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, 0, min(n, len(r.b), 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, 0, min(n, len(r.b)/%d, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", mw, goType, mw, tr.Elem.ID)
 		}
 	case KindMap:
 		enc = fmt.Sprintf("w.count(len(v))\nfor k, x := range v {\n\t_logosEnc%d(w, k)\n\t_logosEnc%d(w, x)\n}", tr.KeyType.ID, tr.Elem.ID)
-		dec = fmt.Sprintf("n := r.count()\nv := make(%s, min(n, len(r.b)))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
+		mw := tr.KeyType.minWireSize() + tr.Elem.minWireSize()
+		if mw == 0 {
+			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-entry map count exceeds limit\")\n}\nv := make(%s, min(n, 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
+		} else if mw == 1 {
+			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, min(n, len(r.b), 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, min(n, len(r.b)/%d, 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", mw, goType, mw, tr.KeyType.ID, tr.Elem.ID)
+		}
 	case KindOption:
 		if tr.OptRepr == OptStruct {
 			enc = fmt.Sprintf("if !v.Present {\n\tw.put(0, 1)\n\treturn\n}\nw.put(1, 1)\n_logosEnc%d(w, v.Value)", tr.Elem.ID)
@@ -230,8 +236,8 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 
 	switch tr.Kind {
 	case KindSlice, KindMap, KindOption, KindStruct, KindUnion:
-		enc = "defer w.enter()()\n" + enc
-		dec = "defer r.enter()()\n" + dec
+		enc = "w.enter()\ndefer w.leave()\n" + enc
+		dec = "r.enter()\ndefer r.leave()\n" + dec
 	}
 
 	fmt.Fprintf(&e.codecs, "\nfunc _logosEnc%d(w *_logosWriter, v %s) {\n\t%s\n}\n\nfunc _logosDec%d(r *_logosReader) %s {\n\t%s\n}\n",
@@ -240,11 +246,13 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 
 func goFixedSliceWidth(k TypeKind) (int, bool) {
 	switch k {
+	case KindBool, KindInt8, KindUint8:
+		return 1, true
 	case KindInt16, KindUint16:
 		return 2, true
 	case KindInt32, KindUint32, KindFloat32:
 		return 4, true
-	case KindInt64, KindUint64, KindFloat64:
+	case KindInt64, KindUint64, KindInt, KindUint, KindFloat64:
 		return 8, true
 	default:
 		return 0, false
@@ -255,25 +263,37 @@ func (e *goEmitter) emitFixedSliceCodec(tr *TypeRef, goType string, elemSize int
 	elemGo := e.goType(tr.Elem.GoType)
 	var encItem, decItem string
 	switch tr.Elem.Kind {
+	case KindBool:
+		encItem = "if x {\n\t\t\tdst[i] = 1\n\t\t} else {\n\t\t\tdst[i] = 0\n\t\t}"
+		decItem = fmt.Sprintf("v[i] = %s(raw[i] != 0)", elemGo)
+	case KindInt8, KindUint8:
+		encItem = "dst[i] = byte(x)"
+		decItem = fmt.Sprintf("v[i] = %s(raw[i])", elemGo)
 	case KindInt16, KindUint16:
-		encItem = "w.b = binary.BigEndian.AppendUint16(w.b, uint16(x))"
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint16(dst[i*%d:], uint16(x))", elemSize)
 		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
 	case KindInt32, KindUint32:
-		encItem = "w.b = binary.BigEndian.AppendUint32(w.b, uint32(x))"
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint32(dst[i*%d:], uint32(x))", elemSize)
 		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
 	case KindFloat32:
 		e.imports["math"] = "math"
-		encItem = "w.b = binary.BigEndian.AppendUint32(w.b, math.Float32bits(float32(x)))"
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint32(dst[i*%d:], math.Float32bits(float32(x)))", elemSize)
 		decItem = fmt.Sprintf("v[i] = %s(math.Float32frombits(binary.BigEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
 	case KindInt64, KindUint64:
-		encItem = "w.b = binary.BigEndian.AppendUint64(w.b, uint64(x))"
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
 		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
+	case KindInt:
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(int64(x)))", elemSize)
+		decItem = fmt.Sprintf("rawVal := int64(binary.BigEndian.Uint64(raw[i*%d:]))\n\tx := int(rawVal)\n\tif int64(x) != rawVal {\n\t\tpanic(\"int value overflows target architecture\")\n\t}\n\tv[i] = %s(x)", elemSize, elemGo)
+	case KindUint:
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
+		decItem = fmt.Sprintf("rawVal := binary.BigEndian.Uint64(raw[i*%d:])\n\tx := uint(rawVal)\n\tif uint64(x) != rawVal {\n\t\tpanic(\"uint value overflows target architecture\")\n\t}\n\tv[i] = %s(x)", elemSize, elemGo)
 	case KindFloat64:
 		e.imports["math"] = "math"
-		encItem = "w.b = binary.BigEndian.AppendUint64(w.b, math.Float64bits(float64(x)))"
+		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], math.Float64bits(float64(x)))", elemSize)
 		decItem = fmt.Sprintf("v[i] = %s(math.Float64frombits(binary.BigEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
 	}
-	enc = fmt.Sprintf("w.count(len(v))\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tif cap(w.b)-len(w.b) < need {\n\t\tnb := make([]byte, len(w.b), len(w.b)+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t}\n\tfor _, x := range v {\n\t\t%s\n\t}\n}", elemSize, encItem)
+	enc = fmt.Sprintf("w.count(len(v))\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tstart := len(w.b)\n\tif cap(w.b)-start < need {\n\t\tnb := make([]byte, start+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t} else {\n\t\tw.b = w.b[:start+need]\n\t}\n\tdst := w.b[start : start+need]\n\tfor i, x := range v {\n\t\t%s\n\t}\n}", elemSize, encItem)
 	dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n * %d)\nv := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn v", elemSize, elemSize, goType, decItem)
 	return enc, dec
 }
@@ -371,12 +391,15 @@ func (w *_logosWriter) rollbackOnPanic() {
 	}
 }
 
-func (w *_logosWriter) enter() func() {
+func (w *_logosWriter) enter() {
 	w.depth++
 	if w.depth > 512 {
 		panic("wire nesting exceeds limit")
 	}
-	return func() { w.depth-- }
+}
+
+func (w *_logosWriter) leave() {
+	w.depth--
 }
 
 func (w *_logosWriter) put(v uint64, size int) {
@@ -408,12 +431,15 @@ type _logosReader struct {
 	depth int
 }
 
-func (r *_logosReader) enter() func() {
+func (r *_logosReader) enter() {
 	r.depth++
 	if r.depth > 512 {
 		panic("wire nesting exceeds limit")
 	}
-	return func() { r.depth-- }
+}
+
+func (r *_logosReader) leave() {
+	r.depth--
 }
 
 func (r *_logosReader) take(n int) []byte {
@@ -761,10 +787,7 @@ func %[1]s_Call(op C.int32_t, token C.int64_t, in unsafe.Pointer, n C.int32_t, o
 	sensitive := _logosIsSensitiveOp(int(op))
 	var b []byte
 	if n > 0 && in != nil {
-		b = C.GoBytes(in, C.int(n))
-		if sensitive {
-			defer clear(b)
-		}
+		b = unsafe.Slice((*byte)(in), int(n))
 	}
 	r := &_logosReader{b: b[:len(b):len(b)]}
 	reply := _logosHandle(int(op), int64(token), r)

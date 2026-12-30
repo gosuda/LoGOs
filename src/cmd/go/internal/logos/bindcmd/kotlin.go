@@ -384,14 +384,24 @@ func (e *kotlinEmitter) emitCodec(tr *TypeRef) {
 	case KindSlice:
 		enc = fmt.Sprintf("w.count(v.size); for (x in v) _logosEnc%d(w, x)", tr.Elem.ID)
 		elemKT := e.typeName(tr.Elem, false)
-		if tr.Elem.minWireSize() == 0 {
+		mw := tr.Elem.minWireSize()
+		if mw == 0 {
 			dec = fmt.Sprintf("run { val n = r.count(); if (n > 1048576) throw LogosGoException(\"empty-element slice count exceeds limit\"); val out = ArrayList<%s>(minOf(n, 4096)); repeat(n) { out.add(_logosDec%d(r)) }; out }", elemKT, tr.Elem.ID)
-		} else {
+		} else if mw == 1 {
 			dec = fmt.Sprintf("run { val n = r.count(); if (n > r.remaining) throw LogosGoException(\"truncated FFI reply\"); val out = ArrayList<%s>(minOf(n, r.remaining, 4096)); repeat(n) { out.add(_logosDec%d(r)) }; out }", elemKT, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("run { val n = r.count(); if (n > r.remaining / %d) throw LogosGoException(\"truncated FFI reply\"); val out = ArrayList<%s>(minOf(n, r.remaining / %d, 4096)); repeat(n) { out.add(_logosDec%d(r)) }; out }", mw, elemKT, mw, tr.Elem.ID)
 		}
 	case KindMap:
 		enc = fmt.Sprintf("w.count(v.size); for ((k, x) in v) { _logosEnc%d(w, k); _logosEnc%d(w, x) }", tr.KeyType.ID, tr.Elem.ID)
-		dec = fmt.Sprintf("buildMap { val n = r.count(); if (n > r.remaining) throw LogosGoException(\"truncated FFI reply\"); repeat(n) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", tr.KeyType.ID, tr.Elem.ID)
+		mw := tr.KeyType.minWireSize() + tr.Elem.minWireSize()
+		if mw == 0 {
+			dec = fmt.Sprintf("buildMap { val n = r.count(); if (n > 1048576) throw LogosGoException(\"empty-entry map count exceeds limit\"); repeat(n) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", tr.KeyType.ID, tr.Elem.ID)
+		} else if mw == 1 {
+			dec = fmt.Sprintf("buildMap { val n = r.count(); if (n > r.remaining) throw LogosGoException(\"truncated FFI reply\"); repeat(n) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", tr.KeyType.ID, tr.Elem.ID)
+		} else {
+			dec = fmt.Sprintf("buildMap { val n = r.count(); if (n > r.remaining / %d) throw LogosGoException(\"truncated FFI reply\"); repeat(n) { val k = _logosDec%d(r); put(k, _logosDec%d(r)) } }", mw, tr.KeyType.ID, tr.Elem.ID)
+		}
 	case KindOption:
 		enc = fmt.Sprintf("if (v == null) w.put(0L, 1) else { w.put(1L, 1); _logosEnc%d(w, v) }", tr.Elem.ID)
 		dec = fmt.Sprintf("if (r.u8() == 0L) null else _logosDec%d(r)", tr.Elem.ID)
