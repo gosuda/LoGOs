@@ -29,34 +29,64 @@ var staticReflect = Rule{
 type staticReflectMatch struct {
 	call        *syntax.CallExpr
 	pkg         *types2.PkgName
+	pkgRefCount int
 	imp         *syntax.ImportDecl
 	reflectExpr string
 	replacement string
 }
 
 type lintReflectContext struct {
-	inFuncCalls        map[*syntax.CallExpr]bool
-	blockedMethodCalls map[*syntax.CallExpr]bool
-	exprStmtCalls      map[*syntax.CallExpr]bool
-	goDeferCalls       map[*syntax.CallExpr]bool
-	layoutPosCalls     map[*syntax.CallExpr]bool
-	unsafeNumericCalls map[*syntax.CallExpr]bool
-	sigVars            map[*types2.Var]bool
-	totalVarUses       map[*types2.Var]int
-	unknownTypeCache   map[types2.Type]bool
+	inFuncCalls         map[*syntax.CallExpr]bool
+	blockedMethodCalls  map[*syntax.CallExpr]bool
+	exprStmtCalls       map[*syntax.CallExpr]bool
+	goDeferCalls        map[*syntax.CallExpr]bool
+	layoutPosCalls      map[*syntax.CallExpr]bool
+	unsafeNumericCalls  map[*syntax.CallExpr]bool
+	constSensitiveCalls map[*syntax.CallExpr]bool
+	sigVars             map[*types2.Var]bool
+	totalVarUses        map[*types2.Var]int
+	unknownTypeCache    map[types2.Type]bool
+}
+
+func lintTypeAndValueConst(info *types2.Info, e syntax.Expr) (constant.Value, bool) {
+	if info == nil || e == nil {
+		return nil, false
+	}
+	if info.Types != nil {
+		if tv, ok := info.Types[e]; ok && tv.Value != nil {
+			return tv.Value, true
+		}
+	}
+	if tv := e.GetTypeInfo(); tv.Value != nil {
+		return tv.Value, true
+	}
+	return nil, false
+}
+
+func lintTypeAndValueIsType(info *types2.Info, e syntax.Expr) bool {
+	if info == nil || e == nil {
+		return false
+	}
+	if info.Types != nil {
+		if tv, ok := info.Types[e]; ok {
+			return tv.IsType()
+		}
+	}
+	return e.GetTypeInfo().IsType()
 }
 
 func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectContext {
 	ctx := lintReflectContext{
-		inFuncCalls:        make(map[*syntax.CallExpr]bool),
-		blockedMethodCalls: make(map[*syntax.CallExpr]bool),
-		exprStmtCalls:      make(map[*syntax.CallExpr]bool),
-		goDeferCalls:       make(map[*syntax.CallExpr]bool),
-		layoutPosCalls:     make(map[*syntax.CallExpr]bool),
-		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
-		sigVars:            make(map[*types2.Var]bool),
-		totalVarUses:       make(map[*types2.Var]int),
-		unknownTypeCache:   make(map[types2.Type]bool),
+		inFuncCalls:         make(map[*syntax.CallExpr]bool),
+		blockedMethodCalls:  make(map[*syntax.CallExpr]bool),
+		exprStmtCalls:       make(map[*syntax.CallExpr]bool),
+		goDeferCalls:        make(map[*syntax.CallExpr]bool),
+		layoutPosCalls:      make(map[*syntax.CallExpr]bool),
+		unsafeNumericCalls:  make(map[*syntax.CallExpr]bool),
+		constSensitiveCalls: make(map[*syntax.CallExpr]bool),
+		sigVars:             make(map[*types2.Var]bool),
+		totalVarUses:        make(map[*types2.Var]int),
+		unknownTypeCache:    make(map[types2.Type]bool),
 	}
 	noteSig := func(sig *types2.Signature) {
 		if sig == nil {
@@ -161,7 +191,100 @@ func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectConte
 		}
 	}
 	markLintUnsafeNumericCalls(f, info, ctx.unsafeNumericCalls)
+	markLintConstSensitiveCalls(f, info, ctx.unsafeNumericCalls, ctx.constSensitiveCalls)
 	return ctx
+}
+
+func markLintConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNumeric, out map[*syntax.CallExpr]bool) {
+	markSubtree := func(n syntax.Node) {
+		if n == nil {
+			return
+		}
+		syntax.Inspect(n, func(cur syntax.Node) bool {
+			if cur == nil {
+				return false
+			}
+			if _, isFuncLit := cur.(*syntax.FuncLit); isFuncLit {
+				return false
+			}
+			if call, ok := cur.(*syntax.CallExpr); ok {
+				out[call] = true
+			}
+			return true
+		})
+	}
+	isStringExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		b, ok := t.Underlying().(*types2.Basic)
+		return ok && b.Info()&types2.IsString != 0
+	}
+	isNonMethodSetIfaceExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		iface, ok := t.Underlying().(*types2.Interface)
+		return ok && !iface.IsMethodSet()
+	}
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		switch s := n.(type) {
+		case *syntax.SwitchStmt:
+			if _, isTypeSwitch := s.Tag.(*syntax.TypeSwitchGuard); !isTypeSwitch {
+				for _, clause := range s.Body {
+					if clause != nil && clause.Cases != nil {
+						markSubtree(clause.Cases)
+					}
+				}
+			}
+		case *syntax.CompositeLit:
+			if info != nil {
+				if t := info.TypeOf(s); t != nil {
+					if _, isMap := t.Underlying().(*types2.Map); isMap {
+						for _, elem := range s.ElemList {
+							if kv, ok := elem.(*syntax.KeyValueExpr); ok && kv.Key != nil {
+								markSubtree(kv.Key)
+							}
+						}
+					}
+				}
+			}
+		case *syntax.IndexExpr:
+			if !lintTypeAndValueIsType(info, s.X) && isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.SliceExpr:
+			if isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.Operation:
+			if s.Y != nil && (s.Op == syntax.Eql || s.Op == syntax.Neq) {
+				if isNonMethodSetIfaceExpr(s.X) {
+					markSubtree(s.Y)
+				}
+				if isNonMethodSetIfaceExpr(s.Y) {
+					markSubtree(s.X)
+				}
+			}
+		case *syntax.CallExpr:
+			if unsafeNumeric[s] && len(s.ArgList) == 1 && !s.HasDots && info != nil {
+				if id, ok := syntax.Unparen(s.Fun).(*syntax.Name); ok {
+					if b, ok := info.Uses[id].(*types2.Builtin); ok && b.Name() == "len" && isStringExpr(s.ArgList[0]) {
+						markSubtree(s.ArgList[0])
+					}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func lintConversionSafeForNumericConst(dst types2.Type) bool {
@@ -208,8 +331,8 @@ func markLintUnsafeNumericCalls(root syntax.Node, info *types2.Info, out map[*sy
 				walk(e.Y, unsafe)
 			case syntax.Div, syntax.Rem:
 				lhsUnsafe := unsafe
-				if tv, ok := info.Types[e.Y]; ok && tv.Value != nil {
-					iv := constant.ToInt(tv.Value)
+				if val, ok := lintTypeAndValueConst(info, e.Y); ok {
+					iv := constant.ToInt(val)
 					if iv.Kind() != constant.Int || constant.Sign(iv) <= 0 {
 						lhsUnsafe = true
 					}
@@ -225,7 +348,7 @@ func markLintUnsafeNumericCalls(root syntax.Node, info *types2.Info, out map[*sy
 			if unsafe {
 				out[e] = true
 			}
-			if len(e.ArgList) == 1 && !e.HasDots && info.Types[e.Fun].IsType() {
+			if len(e.ArgList) == 1 && !e.HasDots && lintTypeAndValueIsType(info, e.Fun) {
 				walk(e.Fun, false)
 				walk(e.ArgList[0], unsafe || !lintConversionSafeForNumericConst(info.TypeOf(e)))
 				return
@@ -237,7 +360,7 @@ func markLintUnsafeNumericCalls(root syntax.Node, info *types2.Info, out map[*sy
 			return
 		case *syntax.IndexExpr:
 			walk(e.X, false)
-			walk(e.Index, !info.Types[e.X].IsType())
+			walk(e.Index, !lintTypeAndValueIsType(info, e.X))
 			return
 		case *syntax.SliceExpr:
 			walk(e.X, false)
@@ -271,6 +394,22 @@ func (ctx *lintReflectContext) isBlockLocalVar(v *types2.Var) bool {
 	return v.Parent() != nil
 }
 
+func lintCountPkgRefs(info *types2.Info, root syntax.Node, target *types2.PkgName) int {
+	if info == nil || root == nil || target == nil {
+		return 0
+	}
+	n := 0
+	syntax.Inspect(root, func(cur syntax.Node) bool {
+		if id, ok := cur.(*syntax.Name); ok {
+			if pn, ok := info.Uses[id].(*types2.PkgName); ok && pn == target {
+				n++
+			}
+		}
+		return true
+	})
+	return n
+}
+
 func checkStaticReflect(pass *Pass) {
 	if pass.Info == nil || pass.Kind != KindLgo {
 		return
@@ -283,7 +422,9 @@ func checkStaticReflect(pass *Pass) {
 func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 	src := pass.Source(f)
 	reflectImps := make(map[*types2.PkgName]*syntax.ImportDecl)
+	allFilePkgs := make(map[*types2.PkgName]*syntax.ImportDecl)
 	comptimeQual := ""
+	var comptimePkg *types2.PkgName
 	for _, decl := range f.DeclList {
 		imp, ok := decl.(*syntax.ImportDecl)
 		if !ok || imp.Path == nil {
@@ -293,14 +434,18 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 		if pn == nil || pn.Imported() == nil {
 			continue
 		}
+		if pn.Name() != "." && pn.Name() != "_" {
+			allFilePkgs[pn] = imp
+		}
 		switch pn.Imported().Path() {
 		case "reflect":
 			if pn.Name() != "." && pn.Name() != "_" {
 				reflectImps[pn] = imp
 			}
 		case "comptime":
-			if pn.Name() != "." && pn.Name() != "_" {
+			if pn.Name() != "." && pn.Name() != "_" && comptimePkg == nil {
 				comptimeQual = pn.Name()
+				comptimePkg = pn
 			}
 		}
 	}
@@ -319,7 +464,7 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 		if !ok {
 			return true
 		}
-		if pn, ok := pass.Info.Uses[id].(*types2.PkgName); ok && reflectImps[pn] != nil {
+		if pn, ok := pass.Info.Uses[id].(*types2.PkgName); ok && allFilePkgs[pn] != nil {
 			totalPkgRefs[pn]++
 		}
 		return true
@@ -331,7 +476,7 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 		if !ok {
 			return true
 		}
-		m, ok := matchStaticReflectCall(pass, f, src, call, reflectImps, qual, &rctx)
+		m, ok := matchStaticReflectCall(pass, f, src, call, reflectImps, allFilePkgs, totalPkgRefs, comptimePkg, qual, &rctx)
 		if !ok {
 			return true
 		}
@@ -345,14 +490,15 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 			Description: "replace with " + m.replacement,
 			Replacement: m.replacement,
 		}
+		onlyPkgUse := m.pkgRefCount > 0 && totalPkgRefs[m.pkg] == m.pkgRefCount
 		if len(src) > 0 && !staticReflectHasInnerComment(src, syntax.StartPos(m.call), end) {
 			if comptimeQual == "" {
-				if edits, ok := staticReflectImportEdits(src, m.imp, totalPkgRefs[m.pkg] == 1); ok {
+				if edits, ok := staticReflectImportEdits(src, m.imp, onlyPkgUse); ok {
 					fix = fix.WithEdits(edits)
 				} else {
 					fix = Fix{}
 				}
-			} else if totalPkgRefs[m.pkg] == 1 {
+			} else if onlyPkgUse {
 				if edits, ok := staticReflectRemoveImportEdits(src, f.Pos().Base(), m.imp); ok {
 					fix = fix.WithEdits(edits)
 				} else {
@@ -375,27 +521,112 @@ func checkStaticReflectFile(pass *Pass, f *syntax.File) {
 	}
 }
 
-func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl, qual string, rctx *lintReflectContext) (staticReflectMatch, bool) {
-	var zero staticReflectMatch
-	if len(call.ArgList) != 0 || call.HasDots {
-		return zero, false
+func lintCallStrandsOtherImport(info *types2.Info, call *syntax.CallExpr, entryPkg, comptimePkg *types2.PkgName, totalPkgRefs map[*types2.PkgName]int, kept ...map[*types2.PkgName]int) bool {
+	for pn, total := range totalPkgRefs {
+		if total <= 0 || pn == entryPkg || pn == comptimePkg {
+			continue
+		}
+		removed := lintCountPkgRefs(info, call, pn)
+		for _, k := range kept {
+			removed -= k[pn]
+		}
+		if removed >= total {
+			return true
+		}
 	}
-	if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] {
+	return false
+}
+
+func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax.CallExpr, pkgs, allFilePkgs map[*types2.PkgName]*syntax.ImportDecl, totalPkgRefs map[*types2.PkgName]int, comptimePkg *types2.PkgName, qual string, rctx *lintReflectContext) (staticReflectMatch, bool) {
+	var zero staticReflectMatch
+	if call.HasDots || rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || rctx.constSensitiveCalls[call] {
 		return zero, false
 	}
 	sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)
 	if !ok || sel.Sel == nil {
 		return zero, false
 	}
+	if staticReflectShadowedAt(pass, f, call.Pos(), qual) {
+		return zero, false
+	}
+
+	// 1-argument relational queries: Implements, AssignableTo, ConvertibleTo.
+	if len(call.ArgList) == 1 {
+		switch sel.Sel.Value {
+		case "Implements", "AssignableTo", "ConvertibleTo":
+		default:
+			return zero, false
+		}
+		rcall, ok1 := syntax.Unparen(sel.X).(*syntax.CallExpr)
+		acall, ok2 := syntax.Unparen(call.ArgList[0]).(*syntax.CallExpr)
+		if !ok1 || !ok2 || rcall.HasDots || acall.HasDots {
+			return zero, false
+		}
+		pkg1, t1Text, t1Type, desc1, args1, kept1, ok1 := extractLintReflectTarget(pass, f, src, rcall, pkgs, allFilePkgs, rctx)
+		pkg2, t2Text, t2Type, desc2, args2, kept2, ok2 := extractLintReflectTarget(pass, f, src, acall, pkgs, allFilePkgs, rctx)
+		if !ok1 || !ok2 || pkg1 != pkg2 {
+			return zero, false
+		}
+		var allArgs []syntax.Expr
+		allArgs = append(allArgs, args1...)
+		allArgs = append(allArgs, args2...)
+		if lintArgsStrandLocal(pass.Info, allArgs, rctx) || lintCallStrandsOtherImport(pass.Info, call, pkg1, comptimePkg, totalPkgRefs, kept1, kept2) {
+			return zero, false
+		}
+		if !types2.LogosComptimeMetaValid2(sel.Sel.Value, t1Type, t2Type, rctx.unknownTypeCache) {
+			return zero, false
+		}
+		rep := qual + "." + sel.Sel.Value + "[" + t1Text + ", " + t2Text + "]()"
+		if rctx.exprStmtCalls[call] {
+			rep = "_ = " + rep
+		}
+		return staticReflectMatch{
+			call:        call,
+			pkg:         pkg1,
+			pkgRefCount: lintCountPkgRefs(pass.Info, call, pkg1) - kept1[pkg1] - kept2[pkg1],
+			imp:         pkgs[pkg1],
+			reflectExpr: desc1 + "." + sel.Sel.Value + "(" + desc2 + ")",
+			replacement: rep,
+		}, true
+	}
+
+	if len(call.ArgList) != 0 {
+		return zero, false
+	}
+
+	// Chained recv.Kind().String() -> comptime.KindString[T]().
+	if sel.Sel.Value == "String" {
+		if kcall, ok := syntax.Unparen(sel.X).(*syntax.CallExpr); ok && len(kcall.ArgList) == 0 && !kcall.HasDots {
+			if ksel, ok := syntax.Unparen(kcall.Fun).(*syntax.SelectorExpr); ok && ksel.Sel != nil && ksel.Sel.Value == "Kind" {
+				if rcall, ok := syntax.Unparen(ksel.X).(*syntax.CallExpr); ok && !rcall.HasDots {
+					if pkg, targText, targType, entryDesc, args, kept, ok := extractLintReflectTarget(pass, f, src, rcall, pkgs, allFilePkgs, rctx); ok {
+						if lintArgsStrandLocal(pass.Info, args, rctx) || lintCallStrandsOtherImport(pass.Info, call, pkg, comptimePkg, totalPkgRefs, kept) || !types2.LogosComptimeMetaValid("KindString", targType, rctx.unknownTypeCache) {
+							return zero, false
+						}
+						rep := qual + ".KindString[" + targText + "]()"
+						if rctx.exprStmtCalls[call] {
+							rep = "_ = " + rep
+						}
+						return staticReflectMatch{
+							call:        call,
+							pkg:         pkg,
+							pkgRefCount: lintCountPkgRefs(pass.Info, call, pkg) - kept[pkg],
+							imp:         pkgs[pkg],
+							reflectExpr: entryDesc + ".Kind().String()",
+							replacement: rep,
+						}, true
+					}
+				}
+			}
+		}
+	}
+
 	rcall, ok := syntax.Unparen(sel.X).(*syntax.CallExpr)
 	if !ok || rcall.HasDots {
 		return zero, false
 	}
-	pkg, targText, targType, entryDesc, ok := extractLintReflectTarget(pass, f, src, rcall, pkgs, rctx)
-	if !ok {
-		return zero, false
-	}
-	if staticReflectShadowedAt(pass, f, call.Pos(), qual) {
+	pkg, targText, targType, entryDesc, args, kept, ok := extractLintReflectTarget(pass, f, src, rcall, pkgs, allFilePkgs, rctx)
+	if !ok || lintArgsStrandLocal(pass.Info, args, rctx) || lintCallStrandsOtherImport(pass.Info, call, pkg, comptimePkg, totalPkgRefs, kept) {
 		return zero, false
 	}
 	rep, ok := staticReflectReplacement(pass, f, call, qual, sel.Sel.Value, targText, targType, rctx)
@@ -408,6 +639,7 @@ func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax
 	return staticReflectMatch{
 		call:        call,
 		pkg:         pkg,
+		pkgRefCount: lintCountPkgRefs(pass.Info, call, pkg) - kept[pkg],
 		imp:         pkgs[pkg],
 		reflectExpr: entryDesc + "." + sel.Sel.Value + "()",
 		replacement: rep,
@@ -442,12 +674,20 @@ func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr,
 			return "", false
 		}
 		return "int(" + qual + ".NumField[" + targText + "]())", true
+	case "Bits":
+		if rctx.unsafeNumericCalls[call] || !types2.LogosComptimeMetaValid("Bits", targType, rctx.unknownTypeCache) || staticReflectShadowedAt(pass, f, pos, "int") {
+			return "", false
+		}
+		if !types2.LogosComptimeBitsIsFixedWidth(targType) && !rctx.layoutPosCalls[call] {
+			return "", false
+		}
+		return "int(" + qual + ".Bits[" + targText + "]())", true
 	case "Size":
 		if rctx.unsafeNumericCalls[call] || !rctx.layoutPosCalls[call] || staticReflectShadowedAt(pass, f, pos, "uintptr") {
 			return "", false
 		}
 		return "uintptr(" + qual + ".SizeOf[" + targText + "]())", true
-	case "Align":
+	case "Align", "FieldAlign":
 		if rctx.unsafeNumericCalls[call] || !rctx.layoutPosCalls[call] || staticReflectShadowedAt(pass, f, pos, "int") {
 			return "", false
 		}
@@ -464,71 +704,183 @@ func staticReflectReplacement(pass *Pass, f *syntax.File, call *syntax.CallExpr,
 	return "", false
 }
 
-func extractLintReflectTarget(pass *Pass, f *syntax.File, src []byte, rcall *syntax.CallExpr, pkgs map[*types2.PkgName]*syntax.ImportDecl, rctx *lintReflectContext) (*types2.PkgName, string, types2.Type, string, bool) {
+func extractLintReflectTarget(pass *Pass, f *syntax.File, src []byte, rcall *syntax.CallExpr, pkgs, allFilePkgs map[*types2.PkgName]*syntax.ImportDecl, rctx *lintReflectContext) (*types2.PkgName, string, types2.Type, string, []syntax.Expr, map[*types2.PkgName]int, bool) {
+	if rcall == nil || rcall.HasDots {
+		return nil, "", nil, "", nil, nil, false
+	}
 	if idx, ok := syntax.Unparen(rcall.Fun).(*syntax.IndexExpr); ok && len(rcall.ArgList) == 0 {
 		sel, ok := syntax.Unparen(idx.X).(*syntax.SelectorExpr)
 		if !ok || sel.Sel == nil || sel.Sel.Value != "TypeFor" {
-			return nil, "", nil, "", false
+			return nil, "", nil, "", nil, nil, false
 		}
 		qn, ok := sel.X.(*syntax.Name)
 		if !ok {
-			return nil, "", nil, "", false
+			return nil, "", nil, "", nil, nil, false
 		}
 		pn, ok := pass.Info.Uses[qn].(*types2.PkgName)
 		if !ok || pkgs[pn] == nil {
-			return nil, "", nil, "", false
+			return nil, "", nil, "", nil, nil, false
 		}
 		targs := syntax.UnpackListExpr(idx.Index)
 		if len(targs) != 1 {
-			return nil, "", nil, "", false
+			return nil, "", nil, "", nil, nil, false
 		}
 		targType := pass.Info.TypeOf(targs[0])
 		if targType == nil {
-			return nil, "", nil, "", false
+			return nil, "", nil, "", nil, nil, false
 		}
+		var kept map[*types2.PkgName]int
 		targText, ok := staticReflectTypeForArgText(src, idx)
-		if !ok {
-			targText = types2.TypeString(targType, types2.RelativeTo(pass.Pkg))
-			if !staticReflectTypeSpellable(pass, f, rcall.Pos(), targType) {
-				return nil, "", nil, "", false
+		if ok {
+			kept = make(map[*types2.PkgName]int)
+			for p := range allFilePkgs {
+				if c := lintCountPkgRefs(pass.Info, targs[0], p); c > 0 {
+					kept[p] = c
+				}
 			}
+		} else {
+			spelled, spKept, okS := spellStaticReflectTypeWithRefs(pass, f, rcall.Pos(), targType)
+			if !okS {
+				return nil, "", nil, "", nil, nil, false
+			}
+			targText = spelled
+			kept = spKept
 		}
-		return pn, targText, targType, pn.Name() + ".TypeFor[" + targText + "]()", true
+		return pn, targText, targType, pn.Name() + ".TypeFor[" + targText + "]()", nil, kept, true
 	}
 	sel, ok := syntax.Unparen(rcall.Fun).(*syntax.SelectorExpr)
-	if !ok || sel.Sel == nil || sel.Sel.Value != "TypeOf" || len(rcall.ArgList) != 1 {
-		return nil, "", nil, "", false
+	if !ok || sel.Sel == nil {
+		return nil, "", nil, "", nil, nil, false
 	}
-	qn, ok := sel.X.(*syntax.Name)
-	if !ok {
-		return nil, "", nil, "", false
+	if qn, ok := sel.X.(*syntax.Name); ok {
+		pn, ok := pass.Info.Uses[qn].(*types2.PkgName)
+		if ok && pkgs[pn] != nil {
+			if len(rcall.ArgList) != 1 {
+				return nil, "", nil, "", nil, nil, false
+			}
+			switch sel.Sel.Value {
+			case "TypeOf":
+				return extractLintPureExprType(pass, f, pn, rcall, rcall.ArgList[0], pn.Name()+".TypeOf(...)", rctx)
+			case "PointerTo", "PtrTo":
+				innerCall, ok := syntax.Unparen(rcall.ArgList[0]).(*syntax.CallExpr)
+				if !ok {
+					return nil, "", nil, "", nil, nil, false
+				}
+				innerPkg, _, innerType, innerDesc, args, _, ok := extractLintReflectTarget(pass, f, src, innerCall, pkgs, allFilePkgs, rctx)
+				if !ok || innerPkg != pn {
+					return nil, "", nil, "", nil, nil, false
+				}
+				derived := types2.NewPointer(innerType)
+				spelled, kept, ok := spellStaticReflectTypeWithRefs(pass, f, rcall.Pos(), derived)
+				if !ok {
+					return nil, "", nil, "", nil, nil, false
+				}
+				return pn, spelled, derived, pn.Name() + "." + sel.Sel.Value + "(" + innerDesc + ")", args, kept, true
+			case "SliceOf":
+				innerCall, ok := syntax.Unparen(rcall.ArgList[0]).(*syntax.CallExpr)
+				if !ok {
+					return nil, "", nil, "", nil, nil, false
+				}
+				innerPkg, _, innerType, innerDesc, args, _, ok := extractLintReflectTarget(pass, f, src, innerCall, pkgs, allFilePkgs, rctx)
+				if !ok || innerPkg != pn {
+					return nil, "", nil, "", nil, nil, false
+				}
+				derived := types2.NewSlice(innerType)
+				spelled, kept, ok := spellStaticReflectTypeWithRefs(pass, f, rcall.Pos(), derived)
+				if !ok {
+					return nil, "", nil, "", nil, nil, false
+				}
+				return pn, spelled, derived, pn.Name() + ".SliceOf(" + innerDesc + ")", args, kept, true
+			}
+			return nil, "", nil, "", nil, nil, false
+		}
 	}
-	pn, ok := pass.Info.Uses[qn].(*types2.PkgName)
-	if !ok || pkgs[pn] == nil {
-		return nil, "", nil, "", false
+
+	if len(rcall.ArgList) != 0 {
+		return nil, "", nil, "", nil, nil, false
 	}
-	arg := syntax.Unparen(rcall.ArgList[0])
+	recvCall, ok := syntax.Unparen(sel.X).(*syntax.CallExpr)
+	if !ok || recvCall.HasDots {
+		return nil, "", nil, "", nil, nil, false
+	}
+	switch sel.Sel.Value {
+	case "Type":
+		vsel, ok := syntax.Unparen(recvCall.Fun).(*syntax.SelectorExpr)
+		if !ok || vsel.Sel == nil || vsel.Sel.Value != "ValueOf" || len(recvCall.ArgList) != 1 {
+			return nil, "", nil, "", nil, nil, false
+		}
+		qn, ok := vsel.X.(*syntax.Name)
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		pn, ok := pass.Info.Uses[qn].(*types2.PkgName)
+		if !ok || pkgs[pn] == nil {
+			return nil, "", nil, "", nil, nil, false
+		}
+		return extractLintPureExprType(pass, f, pn, recvCall, recvCall.ArgList[0], pn.Name()+".ValueOf(...).Type()", rctx)
+	case "Elem":
+		pn, _, innerType, innerDesc, args, _, ok := extractLintReflectTarget(pass, f, src, recvCall, pkgs, allFilePkgs, rctx)
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		var elemType types2.Type
+		switch u := innerType.Underlying().(type) {
+		case *types2.Pointer:
+			elemType = u.Elem()
+		case *types2.Slice:
+			elemType = u.Elem()
+		case *types2.Array:
+			elemType = u.Elem()
+		case *types2.Map:
+			elemType = u.Elem()
+		case *types2.Chan:
+			elemType = u.Elem()
+		default:
+			return nil, "", nil, "", nil, nil, false
+		}
+		spelled, kept, ok := spellStaticReflectTypeWithRefs(pass, f, rcall.Pos(), elemType)
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		return pn, spelled, elemType, innerDesc + ".Elem()", args, kept, true
+	case "Key":
+		pn, _, innerType, innerDesc, args, _, ok := extractLintReflectTarget(pass, f, src, recvCall, pkgs, allFilePkgs, rctx)
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		mp, ok := innerType.Underlying().(*types2.Map)
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		spelled, kept, ok := spellStaticReflectTypeWithRefs(pass, f, rcall.Pos(), mp.Key())
+		if !ok {
+			return nil, "", nil, "", nil, nil, false
+		}
+		return pn, spelled, mp.Key(), innerDesc + ".Key()", args, kept, true
+	}
+	return nil, "", nil, "", nil, nil, false
+}
+
+func extractLintPureExprType(pass *Pass, f *syntax.File, pn *types2.PkgName, callSite *syntax.CallExpr, rawArg syntax.Expr, desc string, rctx *lintReflectContext) (*types2.PkgName, string, types2.Type, string, []syntax.Expr, map[*types2.PkgName]int, bool) {
+	arg := syntax.Unparen(rawArg)
 	if !staticReflectIsPureExpr(pass.Info, arg) {
-		return nil, "", nil, "", false
+		return nil, "", nil, "", nil, nil, false
 	}
-	if !rctx.inFuncCalls[rcall] && lintExprRefsPkgVar(pass.Info, arg) {
-		return nil, "", nil, "", false
-	}
-	if lintArgStrandsLocal(pass.Info, arg, rctx) {
-		return nil, "", nil, "", false
+	if !rctx.inFuncCalls[callSite] && lintExprRefsPkgVar(pass.Info, arg) {
+		return nil, "", nil, "", nil, nil, false
 	}
 	argType := pass.Info.TypeOf(arg)
 	if argType == nil || types2.IsInterface(argType) {
-		return nil, "", nil, "", false
+		return nil, "", nil, "", nil, nil, false
 	}
 	if b, ok := argType.(*types2.Basic); ok && b.Info()&types2.IsUntyped != 0 {
 		argType = types2.Default(argType)
 	}
-	spelled, ok := spellStaticReflectType(pass, f, arg.Pos(), argType)
+	spelled, kept, ok := spellStaticReflectTypeWithRefs(pass, f, arg.Pos(), argType)
 	if !ok {
-		return nil, "", nil, "", false
+		return nil, "", nil, "", nil, nil, false
 	}
-	return pn, spelled, argType, pn.Name() + ".TypeOf(...)", true
+	return pn, spelled, argType, desc, []syntax.Expr{arg}, kept, true
 }
 
 func lintExprRefsPkgVar(info *types2.Info, e syntax.Expr) bool {
@@ -550,16 +902,21 @@ func lintExprRefsPkgVar(info *types2.Info, e syntax.Expr) bool {
 	return found
 }
 
-func lintArgStrandsLocal(info *types2.Info, arg syntax.Expr, rctx *lintReflectContext) bool {
+func lintArgsStrandLocal(info *types2.Info, args []syntax.Expr, rctx *lintReflectContext) bool {
+	if len(args) == 0 {
+		return false
+	}
 	argUses := make(map[*types2.Var]int)
-	syntax.Inspect(arg, func(n syntax.Node) bool {
-		if id, ok := n.(*syntax.Name); ok {
-			if v, ok := info.Uses[id].(*types2.Var); ok && rctx.isBlockLocalVar(v) {
-				argUses[v]++
+	for _, arg := range args {
+		syntax.Inspect(arg, func(n syntax.Node) bool {
+			if id, ok := n.(*syntax.Name); ok {
+				if v, ok := info.Uses[id].(*types2.Var); ok && rctx.isBlockLocalVar(v) {
+					argUses[v]++
+				}
 			}
-		}
-		return true
-	})
+			return true
+		})
+	}
 	for v, count := range argUses {
 		if count >= rctx.totalVarUses[v] {
 			return true
@@ -571,6 +928,9 @@ func lintArgStrandsLocal(info *types2.Info, arg syntax.Expr, rctx *lintReflectCo
 func staticReflectIsPureExpr(info *types2.Info, e syntax.Expr) bool {
 	if info == nil || e == nil {
 		return false
+	}
+	if _, ok := lintTypeAndValueConst(info, e); ok {
+		return true
 	}
 	switch e := syntax.Unparen(e).(type) {
 	case *syntax.Name:
@@ -644,16 +1004,213 @@ func staticReflectCanHoldInterface(t types2.Type, seen map[types2.Type]bool) boo
 	return false
 }
 
-func staticReflectTypeSpellable(pass *Pass, f *syntax.File, pos syntax.Pos, t types2.Type) bool {
-	_, ok := spellStaticReflectType(pass, f, pos, t)
-	return ok
+func staticReflectPkgNameAccessibleAt(pass *Pass, f *syntax.File, pos syntax.Pos, pn *types2.PkgName) bool {
+	if pn == nil || pn.Name() == "." || pn.Name() == "_" {
+		return false
+	}
+	scope := staticReflectInnermostScope(pass, f, pos)
+	if scope == nil {
+		return true
+	}
+	return scope.LookupParent(pn.Name(), pos) == pn
 }
 
-func spellStaticReflectType(pass *Pass, f *syntax.File, pos syntax.Pos, t types2.Type) (string, bool) {
-	switch u := types2.Unalias(t).(type) {
-	case *types2.Basic:
-		if u.Info()&types2.IsUntyped != 0 || u.Kind() == types2.Invalid || u.Kind() == types2.UnsafePointer {
+func spellStaticReflectImportedQual(pass *Pass, f *syntax.File, pos syntax.Pos, targetPath string) (*types2.PkgName, string, bool) {
+	for _, decl := range f.DeclList {
+		imp, ok := decl.(*syntax.ImportDecl)
+		if !ok {
+			continue
+		}
+		pn := pass.Info.PkgNameOf(imp)
+		if pn != nil && pn.Imported() != nil && pn.Imported().Path() == targetPath && staticReflectPkgNameAccessibleAt(pass, f, pos, pn) {
+			return pn, pn.Name(), true
+		}
+	}
+	return nil, "", false
+}
+
+func spellStaticReflectTypeWithRefs(pass *Pass, f *syntax.File, pos syntax.Pos, t types2.Type) (string, map[*types2.PkgName]int, bool) {
+	used := make(map[*types2.PkgName]int)
+	spelled, ok := spellStaticReflectType(pass, f, pos, t, used)
+	if !ok {
+		return "", nil, false
+	}
+	return spelled, used, true
+}
+
+func spellStaticReflectSig(pass *Pass, f *syntax.File, pos syntax.Pos, sig *types2.Signature, used map[*types2.PkgName]int) (string, bool) {
+	if sig == nil || sig.TypeParams().Len() > 0 {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteByte('(')
+	for i := range sig.Params().Len() {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		pt := sig.Params().At(i).Type()
+		if sig.Variadic() && i == sig.Params().Len()-1 {
+			sl, ok := types2.Unalias(pt).(*types2.Slice)
+			if !ok {
+				return "", false
+			}
+			elem, ok := spellStaticReflectType(pass, f, pos, sl.Elem(), used)
+			if !ok {
+				return "", false
+			}
+			b.WriteString("...")
+			b.WriteString(elem)
+			continue
+		}
+		sp, ok := spellStaticReflectType(pass, f, pos, pt, used)
+		if !ok {
 			return "", false
+		}
+		b.WriteString(sp)
+	}
+	b.WriteByte(')')
+	switch sig.Results().Len() {
+	case 0:
+	case 1:
+		sp, ok := spellStaticReflectType(pass, f, pos, sig.Results().At(0).Type(), used)
+		if !ok {
+			return "", false
+		}
+		b.WriteByte(' ')
+		b.WriteString(sp)
+	default:
+		b.WriteString(" (")
+		for i := range sig.Results().Len() {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			sp, ok := spellStaticReflectType(pass, f, pos, sig.Results().At(i).Type(), used)
+			if !ok {
+				return "", false
+			}
+			b.WriteString(sp)
+		}
+		b.WriteByte(')')
+	}
+	return b.String(), true
+}
+
+func spellStaticReflectNamedObj(pass *Pass, f *syntax.File, pos syntax.Pos, obj *types2.TypeName, targsList *types2.TypeList, used map[*types2.PkgName]int) (string, bool) {
+	if obj == nil {
+		return "", false
+	}
+	baseName := ""
+	var matchedPn *types2.PkgName
+	if obj.Pkg() == nil {
+		if staticReflectShadowedAt(pass, f, pos, obj.Name()) {
+			return "", false
+		}
+		baseName = obj.Name()
+	} else {
+		samePkg := pass.Pkg != nil && obj.Pkg() == pass.Pkg
+		if !samePkg && pass.Info != nil {
+			if fileScope := pass.Info.Scopes[f]; fileScope != nil && fileScope.Parent() == obj.Pkg().Scope() {
+				samePkg = true
+			}
+		}
+		if !samePkg && !obj.Exported() {
+			return "", false
+		}
+		if samePkg {
+			if scope := staticReflectInnermostScope(pass, f, pos); scope != nil {
+				if found := scope.LookupParent(obj.Name(), pos); found == obj {
+					baseName = obj.Name()
+				}
+			}
+		} else {
+			for _, decl := range f.DeclList {
+				imp, ok := decl.(*syntax.ImportDecl)
+				if !ok {
+					continue
+				}
+				pn := pass.Info.PkgNameOf(imp)
+				if pn != nil && pn.Imported() == obj.Pkg() && staticReflectPkgNameAccessibleAt(pass, f, pos, pn) {
+					baseName = pn.Name() + "." + obj.Name()
+					matchedPn = pn
+					break
+				}
+			}
+			if baseName == "" {
+				if scope := staticReflectInnermostScope(pass, f, pos); scope != nil {
+					if found := scope.LookupParent(obj.Name(), pos); found == obj {
+						baseName = obj.Name()
+					}
+				}
+			}
+		}
+	}
+	if baseName == "" {
+		return "", false
+	}
+	if targsList.Len() == 0 {
+		if matchedPn != nil && used != nil {
+			used[matchedPn]++
+		}
+		return baseName, true
+	}
+	var subUsed map[*types2.PkgName]int
+	if used != nil {
+		subUsed = make(map[*types2.PkgName]int)
+	}
+	targs := make([]string, targsList.Len())
+	for i := range targsList.Len() {
+		sp, ok := spellStaticReflectType(pass, f, pos, targsList.At(i), subUsed)
+		if !ok {
+			return "", false
+		}
+		targs[i] = sp
+	}
+	if used != nil {
+		if matchedPn != nil {
+			used[matchedPn]++
+		}
+		for k, v := range subUsed {
+			used[k] += v
+		}
+	}
+	return baseName + "[" + strings.Join(targs, ", ") + "]", true
+}
+
+func spellStaticReflectType(pass *Pass, f *syntax.File, pos syntax.Pos, t types2.Type, used map[*types2.PkgName]int) (string, bool) {
+	if al, ok := t.(*types2.Alias); ok && al != nil && al.Obj() != nil && al.Obj().Pkg() != nil {
+		var subUsed map[*types2.PkgName]int
+		if used != nil {
+			subUsed = make(map[*types2.PkgName]int)
+		}
+		if sp, okU := spellStaticReflectUnaliased(pass, f, pos, types2.Unalias(t), subUsed); okU {
+			for k, v := range subUsed {
+				used[k] += v
+			}
+			return sp, true
+		}
+		if al.TypeParams().Len() > 0 && al.TypeArgs().Len() == 0 {
+			return "", false
+		}
+		return spellStaticReflectNamedObj(pass, f, pos, al.Obj(), al.TypeArgs(), used)
+	}
+	return spellStaticReflectUnaliased(pass, f, pos, types2.Unalias(t), used)
+}
+
+func spellStaticReflectUnaliased(pass *Pass, f *syntax.File, pos syntax.Pos, u types2.Type, used map[*types2.PkgName]int) (string, bool) {
+	switch u := u.(type) {
+	case *types2.Basic:
+		if u.Info()&types2.IsUntyped != 0 || u.Kind() == types2.Invalid {
+			return "", false
+		}
+		if u.Kind() == types2.UnsafePointer {
+			pn, qual, ok := spellStaticReflectImportedQual(pass, f, pos, "unsafe")
+			if !ok {
+				return "", false
+			}
+			if used != nil {
+				used[pn]++
+			}
+			return qual + ".Pointer", true
 		}
 		name := types2.Typ[u.Kind()].Name()
 		if staticReflectShadowedAt(pass, f, pos, name) {
@@ -661,30 +1218,82 @@ func spellStaticReflectType(pass *Pass, f *syntax.File, pos syntax.Pos, t types2
 		}
 		return name, true
 	case *types2.Pointer:
-		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem())
+		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem(), used)
 		if !ok {
 			return "", false
 		}
 		return "*" + elem, true
 	case *types2.Slice:
-		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem())
+		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem(), used)
 		if !ok {
 			return "", false
 		}
 		return "[]" + elem, true
 	case *types2.Array:
-		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem())
+		if u.Len() < 0 {
+			return "", false
+		}
+		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem(), used)
 		if !ok {
 			return "", false
 		}
 		return fmt.Sprintf("[%d]%s", u.Len(), elem), true
 	case *types2.Map:
-		k, okK := spellStaticReflectType(pass, f, pos, u.Key())
-		v, okV := spellStaticReflectType(pass, f, pos, u.Elem())
+		k, okK := spellStaticReflectType(pass, f, pos, u.Key(), used)
+		v, okV := spellStaticReflectType(pass, f, pos, u.Elem(), used)
 		if !okK || !okV {
 			return "", false
 		}
 		return "map[" + k + "]" + v, true
+	case *types2.Chan:
+		elem, ok := spellStaticReflectType(pass, f, pos, u.Elem(), used)
+		if !ok {
+			return "", false
+		}
+		switch u.Dir() {
+		case types2.RecvOnly:
+			return "<-chan " + elem, true
+		case types2.SendOnly:
+			return "chan<- " + elem, true
+		default:
+			if strings.HasPrefix(elem, "<-chan ") {
+				return "chan (" + elem + ")", true
+			}
+			return "chan " + elem, true
+		}
+	case *types2.Signature:
+		st, ok := spellStaticReflectSig(pass, f, pos, u, used)
+		if !ok {
+			return "", false
+		}
+		return "func" + st, true
+	case *types2.Interface:
+		if !u.IsMethodSet() {
+			return "", false
+		}
+		if u.NumMethods() == 0 {
+			if !staticReflectShadowedAt(pass, f, pos, "any") {
+				return "any", true
+			}
+			return "interface{}", true
+		}
+		var methods []string
+		for i := range u.NumMethods() {
+			m := u.Method(i)
+			if !m.Exported() && (pass.Pkg == nil || m.Pkg() != pass.Pkg) {
+				return "", false
+			}
+			msig, ok := m.Type().(*types2.Signature)
+			if !ok {
+				return "", false
+			}
+			st, ok := spellStaticReflectSig(pass, f, pos, msig, used)
+			if !ok {
+				return "", false
+			}
+			methods = append(methods, m.Name()+st)
+		}
+		return "interface{ " + strings.Join(methods, "; ") + " }", true
 	case *types2.TypeParam:
 		name := u.Obj().Name()
 		if scope := staticReflectInnermostScope(pass, f, pos); scope != nil {
@@ -694,34 +1303,10 @@ func spellStaticReflectType(pass *Pass, f *syntax.File, pos syntax.Pos, t types2
 		}
 		return "", false
 	case *types2.Named:
-		if u.TypeArgs().Len() > 0 {
+		if u.TypeParams().Len() > 0 && u.TypeArgs().Len() == 0 {
 			return "", false
 		}
-		obj := u.Obj()
-		if obj == nil {
-			return "", false
-		}
-		if obj.Pkg() == nil {
-			if staticReflectShadowedAt(pass, f, pos, obj.Name()) {
-				return "", false
-			}
-			return obj.Name(), true
-		}
-		if scope := staticReflectInnermostScope(pass, f, pos); scope != nil {
-			if found := scope.LookupParent(obj.Name(), pos); found == obj {
-				return obj.Name(), true
-			}
-		}
-		for _, decl := range f.DeclList {
-			imp, ok := decl.(*syntax.ImportDecl)
-			if !ok {
-				continue
-			}
-			pn := pass.Info.PkgNameOf(imp)
-			if pn != nil && pn.Imported() == obj.Pkg() && pn.Name() != "." && pn.Name() != "_" && !staticReflectShadowedAt(pass, f, pos, pn.Name()) {
-				return pn.Name() + "." + obj.Name(), true
-			}
-		}
+		return spellStaticReflectNamedObj(pass, f, pos, u.Obj(), u.TypeArgs(), used)
 	}
 	return "", false
 }
@@ -757,7 +1342,7 @@ func staticReflectShadowedAt(pass *Pass, f *syntax.File, pos syntax.Pos, name st
 
 func staticReflectTypeForArgText(src []byte, idx *syntax.IndexExpr) (string, bool) {
 	endPos, ok := syntax.BracketEnd(src, idx.Pos(), syntax.LogosMode)
-	if !ok {
+	if !ok || staticReflectHasInnerComment(src, idx.Pos(), endPos) {
 		return "", false
 	}
 	s, ok1 := sourceOffset(src, idx.Pos())

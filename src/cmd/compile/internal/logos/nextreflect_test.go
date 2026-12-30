@@ -27,7 +27,29 @@ func lineColToByte(src []byte, line, col int) int {
 	return i + (col - 1)
 }
 
+func registerNextTestPkg(t *testing.T, imp *testImporter, importPath, filename, src string) {
+	t.Helper()
+	var perrs []error
+	file, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), func(err error) {
+		perrs = append(perrs, err)
+	}, nil, syntax.CheckBranches)
+	if err != nil || len(perrs) > 0 || file == nil {
+		t.Fatalf("parse %s failed: %v %v", filename, err, perrs)
+	}
+	conf := &types2.Config{Importer: imp}
+	pkg, err := conf.Check(importPath, []*syntax.File{file}, nil)
+	if err != nil {
+		t.Fatalf("typecheck %s failed: %v", importPath, err)
+	}
+	imp.pkgs[importPath] = pkg
+}
+
 func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, []NextTask) {
+	t.Helper()
+	return runNextSingleFileWithImporter(t, newTestImporter(t), filename, src)
+}
+
+func runNextSingleFileWithImporter(t *testing.T, imp *testImporter, filename, src string) (string, []NextEdit, []NextTask) {
 	t.Helper()
 	var perrs []error
 	file, err := syntax.Parse(syntax.NewFileBase(filename), strings.NewReader(src), func(err error) {
@@ -47,7 +69,7 @@ func runNextSingleFile(t *testing.T, filename, src string) (string, []NextEdit, 
 		Instances:          make(map[*syntax.Name]types2.Instance),
 	}
 	conf := &types2.Config{
-		Importer:    newTestImporter(t),
+		Importer:    imp,
 		Logos:       true,
 		LogosUnions: true,
 	}
@@ -352,6 +374,314 @@ func top() (int, int, int) {
 		again, _, _ := runNextSingleFile(t, "guardedcount.lgo", rewritten)
 		if again != rewritten {
 			t.Fatalf("expected second pass to be idempotent:\nfirst:\n%s\nsecond:\n%s", rewritten, again)
+		}
+	})
+
+	t.Run("rewrites chained static queries, relational intrinsics, bits, kind string, and generic/chan/func/unsafe types", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"reflect"
+	"unsafe"
+)
+
+type Box[T any] struct{ V T }
+
+type Stringer interface{ String() string }
+
+func (Box[T]) String() string { return "box" }
+
+func inspectAll[T any](
+	b Box[int],
+	ch chan (<-chan int),
+	fn func(int, ...string) (bool, error),
+	up unsafe.Pointer,
+	mp map[string]Box[int],
+) (string, string, string, string, string, string, int, int, bool, bool, bool) {
+	return reflect.TypeOf(b).Name(),
+		reflect.TypeOf(ch).String(),
+		reflect.TypeOf(fn).Kind().String(),
+		reflect.TypeOf(up).PkgPath(),
+		reflect.PointerTo(reflect.TypeOf(b)).Elem().Name(),
+		reflect.SliceOf(reflect.TypeOf(mp).Key()).Elem().Name(),
+		reflect.ValueOf(float64(1.5)).Type().Bits(),
+		reflect.TypeFor[T]().FieldAlign(),
+		reflect.TypeOf(b).Implements(reflect.TypeFor[Stringer]()),
+		reflect.TypeOf(b).AssignableTo(reflect.TypeFor[any]()),
+		reflect.TypeFor[int32]().ConvertibleTo(reflect.TypeFor[string]())
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "expanded.lgo", src)
+		if len(tasks) != 0 {
+			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
+		}
+		if len(edits) != 12 {
+			t.Fatalf("expected 12 edits (11 queries + 1 import swap), got %d: %+v", len(edits), edits)
+		}
+		if strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("expected reflect import to be replaced completely despite multi-ref queries:\n%s", rewritten)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[Box[int]]()`,
+			`comptime.TypeString[chan (<-chan int)]()`,
+			`comptime.KindString[func(int, ...string) (bool, error)]()`,
+			`comptime.PkgPath[unsafe.Pointer]()`,
+			`comptime.TypeName[string]()`,
+			`int(comptime.Bits[float64]())`,
+			`int(comptime.AlignOf[T]())`,
+			`comptime.Implements[Box[int], Stringer]()`,
+			`comptime.AssignableTo[Box[int], any]()`,
+			`comptime.ConvertibleTo[int32, string]()`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Errorf("rewritten output missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, _, tasks2 := runNextSingleFile(t, "expanded.lgo", rewritten)
+		if again != rewritten || len(tasks2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks2, again)
+		}
+	})
+
+	t.Run("retains reflect import when rewritten comptime type arguments still reference reflect types", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+func meta(v reflect.Value) (string, string, bool) {
+	_ = v
+	return reflect.TypeFor[reflect.Value]().Name(),
+		reflect.PointerTo(reflect.TypeFor[reflect.StructField]()).Elem().Kind().String(),
+		reflect.TypeFor[reflect.Value]().AssignableTo(reflect.TypeFor[any]())
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "keep_reflect_import.lgo", src)
+		if len(tasks) != 0 {
+			t.Fatalf("expected 0 fallback tasks, got %+v", tasks)
+		}
+		if len(edits) != 4 {
+			t.Fatalf("expected 4 edits (3 rewrites + 1 comptime import insertion), got %d: %+v", len(edits), edits)
+		}
+		if !strings.Contains(rewritten, `"reflect"`) || !strings.Contains(rewritten, `"comptime"`) {
+			t.Fatalf("expected both reflect and comptime imports to be present:\n%s", rewritten)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[reflect.Value]()`,
+			`comptime.KindString[reflect.StructField]()`,
+			`comptime.AssignableTo[reflect.Value, any]()`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, _, tasks2 := runNextSingleFile(t, "keep_reflect_import.lgo", rewritten)
+		if again != rewritten || len(tasks2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks2, again)
+		}
+	})
+
+	t.Run("declines derived-type rewrite when discarding type part would strand another import", func(t *testing.T) {
+		const srcStranded = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[map[fmt.Stringer]int]().Elem().Name()
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "stranded_import.lgo", srcStranded)
+		if len(edits) != 0 || rewritten != srcStranded || len(tasks) != 1 {
+			t.Fatalf("expected rewrite to be declined with 1 fallback task, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+
+		const srcRetained = `package p
+
+import (
+	"fmt"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[map[int]fmt.Stringer]().Elem().Name()
+}
+`
+		rewritten2, edits2, tasks2 := runNextSingleFile(t, "retained_import.lgo", srcRetained)
+		if len(tasks2) != 0 || len(edits2) != 2 {
+			t.Fatalf("expected clean rewrite when fmt remains referenced, got edits=%+v tasks=%+v:\n%s", edits2, tasks2, rewritten2)
+		}
+		if !strings.Contains(rewritten2, `comptime.TypeName[fmt.Stringer]()`) || !strings.Contains(rewritten2, `"fmt"`) || strings.Contains(rewritten2, `"reflect"`) {
+			t.Fatalf("unexpected rewritten output:\n%s", rewritten2)
+		}
+		again2, _, tasks3 := runNextSingleFile(t, "retained_import.lgo", rewritten2)
+		if again2 != rewritten2 || len(tasks3) != 0 {
+			t.Fatalf("expected idempotent compile-clean output, got tasks=%+v:\n%s", tasks3, again2)
+		}
+	})
+
+	t.Run("declines inaccessible foreign derived or expression types while rewriting exported foreign types and aliases", func(t *testing.T) {
+		const foreignSrc = `package foreign
+
+type hidden int
+type Exported int
+type PublicHiddenSlice []hidden
+type PublicExportedSlice []Exported
+type PublicAlias = hidden
+type PublicAliasSlice []PublicAlias
+type PublicIfaceSlice []interface{ secret() }
+
+var HiddenVal hidden
+`
+		imp := newTestImporter(t)
+		registerNextTestPkg(t, imp, "example.com/foreign", "foreign.go", foreignSrc)
+
+		const srcHidden = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() (string, string, string) {
+	return reflect.TypeFor[foreign.PublicHiddenSlice]().Elem().Name(),
+		reflect.TypeOf(foreign.HiddenVal).Name(),
+		reflect.TypeFor[foreign.PublicIfaceSlice]().Elem().String()
+}
+`
+		rewrittenHidden, editsHidden, tasksHidden := runNextSingleFileWithImporter(t, imp, "hidden_foreign.lgo", srcHidden)
+		if len(editsHidden) != 0 || rewrittenHidden != srcHidden {
+			t.Fatalf("expected inaccessible foreign derived/expr types to be declined, got edits=%+v:\n%s", editsHidden, rewrittenHidden)
+		}
+		if len(tasksHidden) != 3 {
+			t.Fatalf("expected 3 fallback tasks for non-rewritable foreign queries, got %+v", tasksHidden)
+		}
+
+		const srcExported = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() (string, string, string) {
+	return reflect.TypeFor[foreign.PublicExportedSlice]().Elem().Name(),
+		reflect.TypeFor[foreign.PublicAliasSlice]().Elem().Name(),
+		reflect.TypeFor[map[string]foreign.Exported]().String()
+}
+`
+		rewrittenExp, editsExp, tasksExp := runNextSingleFileWithImporter(t, imp, "exported_foreign.lgo", srcExported)
+		if len(tasksExp) != 0 || len(editsExp) != 4 {
+			t.Fatalf("expected 4 edits (3 rewrites + 1 import swap) and 0 tasks, got edits=%+v tasks=%+v:\n%s", editsExp, tasksExp, rewrittenExp)
+		}
+		for _, wantSub := range []string{
+			`comptime.TypeName[foreign.Exported]()`,
+			`comptime.TypeName[foreign.PublicAlias]()`,
+			`comptime.TypeString[map[string]foreign.Exported]()`,
+			`"example.com/foreign"`,
+		} {
+			if !strings.Contains(rewrittenExp, wantSub) {
+				t.Fatalf("rewritten output missing %q:\n%s", wantSub, rewrittenExp)
+			}
+		}
+		if strings.Contains(rewrittenExp, `"reflect"`) {
+			t.Fatalf("expected reflect import to be swapped to comptime:\n%s", rewrittenExp)
+		}
+		againExp, edits2, tasks2 := runNextSingleFileWithImporter(t, imp, "exported_foreign.lgo", rewrittenExp)
+		if againExp != rewrittenExp || len(edits2) != 0 || len(tasks2) != 0 {
+			t.Fatalf("expected compile-clean idempotent output, got edits=%+v tasks=%+v:\n%s", edits2, tasks2, againExp)
+		}
+	})
+
+	t.Run("cleans up secondary reflect import alias when all its uses are migrated", func(t *testing.T) {
+		const src = `package p
+
+import (
+	"reflect"
+	refl "reflect"
+)
+
+func f(x any) (string, reflect.Type) {
+	return refl.TypeFor[int]().Name(), reflect.TypeOf(x)
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "dual_reflect.lgo", src)
+		if len(tasks) != 1 || len(edits) != 2 {
+			t.Fatalf("expected 2 edits (query + refl swap) and 1 task, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+		if strings.Contains(rewritten, `refl "reflect"`) || !strings.Contains(rewritten, `"comptime"`) || !strings.Contains(rewritten, `"reflect"`) {
+			t.Fatalf("expected refl alias swapped to comptime while primary reflect stays:\n%s", rewritten)
+		}
+		again, edits2, _ := runNextSingleFile(t, "dual_reflect.lgo", rewritten)
+		if again != rewritten || len(edits2) != 0 {
+			t.Fatalf("expected idempotent compile-clean output on second pass:\n%s", again)
+		}
+	})
+
+	t.Run("declines constant-sensitive switch cases, map keys, and string index receivers", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func classify(s string, n int) (int, string) {
+	out := ""
+	switch reflect.TypeFor[int]().Kind().String() {
+	case "int":
+		out = reflect.TypeFor[int]().Name()
+	}
+	switch s {
+	case "int":
+		return 1, out
+	case reflect.TypeFor[int]().Kind().String():
+		return 2, out
+	case reflect.TypeFor[string]().Name():
+		return 3, out
+	}
+	switch n {
+	case 2:
+		return 4, out
+	case reflect.TypeFor[Pair]().NumField():
+		return 5, out
+	}
+	m := map[string]string{
+		"int": reflect.TypeFor[Pair]().Name(),
+		reflect.TypeFor[int]().Kind().String(): "dup",
+	}
+	if false {
+		_ = reflect.TypeFor[int]().PkgPath()[0]
+	}
+	return len(m), out
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "const_sensitive.lgo", src)
+		if len(edits) == 0 || len(tasks) != 5 {
+			t.Fatalf("expected eligible tag/body/value edits and 5 fallback tasks, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+		for _, wantSub := range []string{
+			`switch comptime.KindString[int]()`,
+			`out = comptime.TypeName[int]()`,
+			`"int": comptime.TypeName[Pair]()`,
+			`case reflect.TypeFor[int]().Kind().String():`,
+			`case reflect.TypeFor[string]().Name():`,
+			`case reflect.TypeFor[Pair]().NumField():`,
+			`reflect.TypeFor[int]().Kind().String(): "dup"`,
+			`reflect.TypeFor[int]().PkgPath()[0]`,
+			`"comptime"`,
+			`"reflect"`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten output missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, edits2, _ := runNextSingleFile(t, "const_sensitive.lgo", rewritten)
+		if again != rewritten || len(edits2) != 0 {
+			t.Fatalf("expected compile-clean idempotent output on second pass:\n%s", again)
 		}
 	})
 }

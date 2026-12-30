@@ -76,6 +76,16 @@ func TestLogosReflectOptActivationAndClassifiers(t *testing.T) {
 	if logosIsMethodSigInspectorSym("reflect.TypeOf") {
 		t.Fatal("did not expect reflect.TypeOf to trigger full method signature retention")
 	}
+	if !logosIsPtrElemChildIfaceSym("internal/reflectlite.Value.assignTo") ||
+		logosIsPtrElemChildIfaceSym("internal/reflectlite.TypeOf") ||
+		logosIsFullChildIfaceSym("internal/reflectlite.Value.assignTo") {
+		t.Fatal("expected internal/reflectlite.Value.assignTo to activate only pointer-element ChildIface tier")
+	}
+	if !logosIsFullChildIfaceSym("reflect.valueInterface") ||
+		!logosIsFullChildIfaceSym("reflect.TypeAssert[io.Reader]") ||
+		logosIsFullChildIfaceSym("reflect.DeepEqual") {
+		t.Fatal("unexpected full ChildIface symbol classification")
+	}
 }
 
 func TestLogosReflectOptEndToEndPruningAndSize(t *testing.T) {
@@ -410,4 +420,310 @@ func main() {
 	if !strings.Contains(semNM, "reflect.typesByString") {
 		t.Fatal("expected reflect.typesByString to be reachable when reflect.PointerTo/SliceOf are used")
 	}
+
+	// Verify Tier-1 pointer-element ChildIface pruning on errors.As + sort.Slice:
+	// LiveTargetErr passed as &liveTarget (**LiveTargetErr) to errors.As keeps
+	// Error(), while DeadNestedErr stored only as a struct field of a boxed/sorted
+	// Holder struct has its heavy Error() method pruned.
+	const reflectliteTierProg = `package main
+
+import (
+	"errors"
+	"sort"
+)
+
+type DeadNestedErr struct {
+	Code int
+}
+
+var deadSink int
+
+//go:noinline
+func (e *DeadNestedErr) Error() string {
+	acc := e.Code
+	for i := 1; i <= 64; i++ {
+		acc = acc*33 + i
+	}
+	deadSink = acc
+	return "dead-nested-err"
+}
+
+type LiveTargetErr struct {
+	Msg string
+}
+
+//go:noinline
+func (e *LiveTargetErr) Error() string {
+	return e.Msg
+}
+
+type Holder struct {
+	Order int
+	Dead  *DeadNestedErr
+}
+
+//go:noinline
+func boxAny(v any) any { return v }
+
+func main() {
+	items := []Holder{{Order: 2}, {Order: 1}}
+	sort.Slice(items, func(i, j int) bool { return items[i].Order < items[j].Order })
+	_ = boxAny(items[0])
+
+	var err error = &LiveTargetErr{Msg: "boom"}
+	var target *LiveTargetErr
+	if !errors.As(err, &target) || target.Error() != "boom" || items[0].Order != 1 {
+		panic("errors.As or sort.Slice failed")
+	}
+	println("lite-ok")
+}
+`
+	liteNoOptSize, liteNoOptNM := buildAndInspect("lite_noopt", reflectliteTierProg, "[build]\nreflect_opt = false\n", "lite-ok")
+	liteOptSize, liteOptNM := buildAndInspect("lite_opt", reflectliteTierProg, "", "lite-ok")
+	t.Logf("reflectlite ChildIface tier stripped size: reflect_opt=false -> %d bytes, reflect_opt=true -> %d bytes (saved %d bytes)",
+		liteNoOptSize, liteOptSize, liteNoOptSize-liteOptSize)
+	if !strings.Contains(liteNoOptNM, "main.(*DeadNestedErr).Error") {
+		t.Fatal("expected reflect_opt=false baseline to retain DeadNestedErr.Error via blunt ChildIface cascade")
+	}
+	if strings.Contains(liteOptNM, "main.(*DeadNestedErr).Error") {
+		t.Fatal("expected reflect_opt=true pointer-element tier to prune DeadNestedErr.Error")
+	}
+	if !strings.Contains(liteOptNM, "main.(*LiveTargetErr).Error") {
+		t.Fatal("expected reflect_opt=true to retain LiveTargetErr.Error")
+	}
+
+	// Verify deeper static reflection folding: ValueOf(&cfg).Elem() + CanSet +
+	// SetInt/SetString/SetBool/Set, FieldByName 2-tuple + StructTag.Lookup 2-tuple,
+	// FieldByIndex, SliceOf/ArrayOf/MapOf/ChanOf, AssignableTo/ConvertibleTo, and
+	// OverflowInt/OverflowUint/OverflowFloat eliminate all reflect.* symbols and typelinks.
+	const deepStaticProg = `package main
+
+import "reflect"
+
+type BaseMeta struct {
+	Version int64 ` + "`env:\"APP_VER\"`" + `
+}
+
+type AppConfig struct {
+	BaseMeta
+	Port    int64  ` + "`json:\"port\" env:\"APP_PORT\"`" + `
+	Host    string ` + "`json:\"host\"`" + `
+	Enabled bool
+	Tag     string
+}
+
+func main() {
+	var cfg AppConfig
+	v := reflect.ValueOf(&cfg).Elem()
+	if !v.CanAddr() || !v.CanSet() || reflect.ValueOf(cfg).CanSet() {
+		panic("bad CanAddr/CanSet")
+	}
+	v.FieldByName("Version").SetInt(3)
+	v.FieldByName("Port").SetInt(9090)
+	v.FieldByName("Host").SetString("0.0.0.0")
+	v.FieldByName("Enabled").SetBool(true)
+	reflect.Indirect(reflect.ValueOf(&cfg)).FieldByName("Tag").Set(reflect.ValueOf("v2"))
+
+	t := reflect.TypeFor[AppConfig]()
+	fPort, okPort := t.FieldByName("Port")
+	if !okPort || fPort.Name != "Port" {
+		panic("bad FieldByName Port")
+	}
+	envName, hasEnv := fPort.Tag.Lookup("env")
+	_, hasMissingTag := fPort.Tag.Lookup("missing")
+	if !hasEnv || envName != "APP_PORT" || hasMissingTag {
+		panic("bad Tag.Lookup")
+	}
+	fVerName, okVer := t.FieldByName("Version")
+	fVer := t.FieldByIndex([]int{0, 0})
+	if !okVer || len(fVerName.Index) != 2 || fVer.Name != "Version" || len(fVer.Index) != 1 || fVer.Index[0] != 0 {
+		panic("bad FieldByIndex")
+	}
+	if _, okNone := t.FieldByName("NoSuchField"); okNone {
+		panic("unexpected NoSuchField")
+	}
+
+	slT := reflect.SliceOf(t)
+	arT := reflect.ArrayOf(4, reflect.TypeFor[int32]())
+	mpT := reflect.MapOf(reflect.TypeFor[string](), t)
+	chT := reflect.ChanOf(reflect.RecvDir, reflect.TypeFor[int]())
+	if slT.Kind() != reflect.Slice || arT.Len() != 4 || mpT.Key().Kind() != reflect.String || chT.ChanDir() != reflect.RecvDir {
+		panic("bad composite constructors")
+	}
+	if !reflect.TypeFor[chan int]().AssignableTo(chT) || !reflect.TypeFor[int32]().ConvertibleTo(reflect.TypeFor[string]()) {
+		panic("bad AssignableTo/ConvertibleTo")
+	}
+	if !reflect.TypeFor[int8]().OverflowInt(200) || reflect.TypeFor[uint8]().OverflowUint(200) || reflect.TypeFor[float32]().OverflowFloat(1.5) {
+		panic("bad Overflow*")
+	}
+	println("deep-ok", cfg.Version, cfg.Host, cfg.Port, cfg.Enabled, cfg.Tag)
+}
+`
+	deepNoOptSize, deepNoOptNM := buildAndInspect("deep_noopt", deepStaticProg, "[build]\nreflect_opt = false\n", "deep-ok 3 0.0.0.0 9090 true v2")
+	deepOptSize, deepOptNM := buildAndInspect("deep_opt", deepStaticProg, "", "deep-ok 3 0.0.0.0 9090 true v2")
+	t.Logf("deep static reflect folding stripped size: reflect_opt=false -> %d bytes, reflect_opt=true -> %d bytes (saved %d bytes / %.1f KiB)",
+		deepNoOptSize, deepOptSize, deepNoOptSize-deepOptSize, float64(deepNoOptSize-deepOptSize)/1024.0)
+	if deepOptSize >= deepNoOptSize {
+		t.Fatalf("expected deep_opt (%d bytes) < deep_noopt (%d bytes)", deepOptSize, deepNoOptSize)
+	}
+	if !strings.Contains(deepNoOptNM, "reflect.SliceOf") || !strings.Contains(deepNoOptNM, "reflect.MapOf") {
+		t.Fatal("expected deep_noopt baseline to link reflect.SliceOf and reflect.MapOf")
+	}
+	if strings.Contains(deepOptNM, "reflect.SliceOf") ||
+		strings.Contains(deepOptNM, "reflect.ArrayOf") ||
+		strings.Contains(deepOptNM, "reflect.MapOf") ||
+		strings.Contains(deepOptNM, "reflect.ChanOf") ||
+		strings.Contains(deepOptNM, "reflect.typesByString") ||
+		strings.Contains(deepOptNM, "reflect.Value.SetInt") {
+		t.Fatal("expected deep_opt to eliminate composite constructors, SetInt, and typelink consumers")
+	}
+
+	// Verify review regression edge cases preserve exact runtime Go semantics under
+	// reflect_opt=true vs reflect_opt=false:
+	//  1. Side-effecting LHS evaluation before RHS effects in 2-value FieldByName / Lookup.
+	//  2. StructField.Index slice alias mutation invalidating constant Index[k] folding.
+	//  3. Address-taking &reflect.TypeFor[S]().Field(0).Index[0] lvalue preservation.
+	//  4. Call-boundary snapshotting on addressable Value getters before sibling mutators.
+	//  5. Representation-preserving pointer conversion (*MyInt)(&x) pointee identity & panic.
+	//  6. Block-scoped identical-name defined types under reflect.Type.ConvertibleTo.
+	//  7. Oversized reflect.ArrayOf (> types.MaxWidth 1<<50) runtime metadata query.
+	const reviewEdgeCasesProg = `package main
+
+import "reflect"
+
+type Inner struct {
+	X int
+}
+
+type Outer struct {
+	Inner
+	TagField int ` + "`json:\"val\"`" + `
+}
+
+type MyInt int
+
+//go:noinline
+func consumeI64(a int64, b int) (int64, int) { return a, b }
+
+//go:noinline
+func consumeInt(a int, b int) (int, int) { return a, b }
+
+func main() {
+	// 1. LHS index side effects run before RHS argument side effects.
+	var trace []string
+	var fields [2]reflect.StructField
+	var ok bool
+	lhsIdx := func(label string) int {
+		trace = append(trace, label)
+		return 0
+	}
+	rhsVal := func(label string) Outer {
+		trace = append(trace, label)
+		return Outer{}
+	}
+	fields[lhsIdx("lhs1")], ok = reflect.TypeOf(rhsVal("rhs1")).FieldByName("Missing")
+	if ok || len(trace) != 2 || trace[0] != "lhs1" || trace[1] != "rhs1" {
+		panic("bad FieldByName LHS/RHS eval order")
+	}
+	var tags [2]string
+	tagVal := func() reflect.StructTag {
+		trace = append(trace, "rhs2")
+		return reflect.StructTag("json:\"v\"")
+	}
+	tags[lhsIdx("lhs2")], ok = tagVal().Lookup("json")
+	if !ok || tags[0] != "v" || len(trace) != 4 || trace[2] != "lhs2" || trace[3] != "rhs2" {
+		panic("bad Lookup LHS/RHS eval order")
+	}
+
+	// 2. Aliased StructField.Index mutation is observed by subsequent f.Index[0].
+	f, found := reflect.TypeFor[Outer]().FieldByName("X")
+	if !found {
+		panic("missing Outer.X")
+	}
+	indexes := f.Index
+	indexes[0] = 9
+	if f.Index[0] != 9 {
+		panic("stale folded f.Index[0] after slice alias write")
+	}
+
+	// 3. Address of inline Field(0).Index[0] compiles and reads cleanly, and
+	// address-taking on a depth-2 FieldByName Index slice mutates cleanly.
+	pIdx := &reflect.TypeFor[Inner]().Field(0).Index[0]
+	if pIdx == nil || *pIdx != 0 {
+		panic("unexpected initial Field(0).Index[0]")
+	}
+	f2, found2 := reflect.TypeFor[Outer]().FieldByName("X")
+	if !found2 {
+		panic("missing Outer.X for addr test")
+	}
+	pEmb := &f2.Index[1]
+	*pEmb = 4
+	if f2.Index[1] != 4 {
+		panic("failed write through &f2.Index[1]")
+	}
+
+	// 4. Addressable Value getters snapshot before later sibling call arguments.
+	x := 1
+	mutateX := func() int {
+		x = 2
+		return x
+	}
+	g1, g2 := consumeI64(reflect.ValueOf(&x).Elem().Int(), mutateX())
+	if g1 != 1 || g2 != 2 {
+		panic("addressable Int() getter lost call-boundary snapshot")
+	}
+	y := 10
+	mutateY := func() int {
+		y = 20
+		return y
+	}
+	iy1, iy2 := consumeInt(reflect.ValueOf(&y).Elem().Interface().(int), mutateY())
+	if iy1 != 10 || iy2 != 20 {
+		panic("addressable Interface().(int) lost call-boundary snapshot")
+	}
+
+	// 5. Pointer conversion (*MyInt)(&z) preserves MyInt pointee type and .(int) panic.
+	z := 5
+	elemVal := reflect.ValueOf((*MyInt)(&z)).Elem()
+	if elemVal.Type().Name() != "MyInt" {
+		panic("lost (*MyInt)(&z) pointee type name: " + elemVal.Type().Name())
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = elemVal.Interface().(int)
+	}()
+	if !panicked {
+		panic("expected (*MyInt)(&z) Elem().Interface().(int) to panic")
+	}
+
+	// 6. Distinct block-scoped defined types with same name/underlying are slice-convertible.
+	var bs1, bs2 reflect.Type
+	{
+		type BlockT int
+		bs1 = reflect.TypeOf([]BlockT{1})
+	}
+	{
+		type BlockT int
+		bs2 = reflect.TypeOf([]BlockT{2})
+	}
+	if !bs1.ConvertibleTo(bs2) || bs1.AssignableTo(bs2) {
+		panic("unexpected block-scoped slice ConvertibleTo/AssignableTo result")
+	}
+
+	// 7. Oversized ArrayOf (> 1<<50 MaxWidth) stays on runtime metadata path without compile error.
+	bigSize := reflect.ArrayOf(1<<26, reflect.ArrayOf(1<<25, reflect.TypeFor[byte]())).Size()
+	if bigSize != (uintptr(1) << 51) {
+		panic("unexpected oversized ArrayOf.Size()")
+	}
+
+	println("edge-ok")
+}
+`
+	_, _ = buildAndInspect("edge_noopt", reviewEdgeCasesProg, "[build]\nreflect_opt = false\n", "edge-ok")
+	_, _ = buildAndInspect("edge_opt", reviewEdgeCasesProg, "", "edge-ok")
 }
