@@ -265,18 +265,23 @@ func (cg *cGen) cTypeName(t *bindType) string {
 	// Deduplicate composite typedef names if two distinct Go aliases map to the same slug.
 	if t.Kind == kindSlice || t.Kind == kindArray || t.Kind == kindMap || t.Kind == kindOption {
 		cand := name
-		seq := 2
-		for k, existing := range cg.typeNames {
-			if k != t.Key && existing == cand {
-				base := strings.TrimSuffix(name, "_t")
-				cand = fmt.Sprintf("%s_%d_t", base, seq)
-				seq++
-			}
+		base := strings.TrimSuffix(name, "_t")
+		for seq := 2; cTypeNameUsed(cg.typeNames, t.Key, cand); seq++ {
+			cand = fmt.Sprintf("%s_%d_t", base, seq)
 		}
 		name = cand
 	}
 	cg.typeNames[t.Key] = name
 	return name
+}
+
+func cTypeNameUsed(names map[string]string, key, name string) bool {
+	for k, existing := range names {
+		if k != key && existing == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (cg *cGen) shortTypeSlug(t *bindType) string {

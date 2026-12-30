@@ -1371,3 +1371,14 @@ int main(void) {
 		filepath.Join(dir, cArt.SourceName), driver, "-o", bin)
 	runBindSubprocess(t, dir, bin)
 }
+
+func TestCTypeNameDedupesBeyondFirstCollision(t *testing.T) {
+	cg := &cGen{p: "x", typeNames: map[string]string{
+		"slice:one": "x_slice_i64_t",
+		"slice:two": "x_slice_i64_2_t",
+	}}
+	got := cg.cTypeName(&bindType{Kind: kindSlice, Key: "slice:three", Elem: &bindType{Kind: kindInt64, Key: "int64"}})
+	if got != "x_slice_i64_3_t" {
+		t.Fatalf("third colliding C slice typedef = %q, want x_slice_i64_3_t", got)
+	}
+}

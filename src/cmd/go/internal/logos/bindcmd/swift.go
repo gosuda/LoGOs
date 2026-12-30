@@ -1729,7 +1729,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
         private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
+        fileprivate init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
             _decodeReader = decodeReader
@@ -1899,7 +1899,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
         private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
+        fileprivate init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
             _decodeReader = decodeReader
