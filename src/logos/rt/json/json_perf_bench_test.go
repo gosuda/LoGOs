@@ -4,7 +4,10 @@
 
 package json
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func BenchmarkJSONIntQEightFields(b *testing.B) {
 	data := []byte(`{"a":"12345","b":"-123456","c":"7890","d":"42","e":"1001","f":"-600","g":"123456789","h":"92"}`)
@@ -99,6 +102,61 @@ func BenchmarkJSONDecodeEscapes4096(b *testing.B) {
 			}
 			if got != text {
 				b.Fatal("decoded string differs from input")
+			}
+		})
+	}
+}
+
+func BenchmarkJSONFeedString4096(b *testing.B) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{"ASCII", []byte(`"` + strings.Repeat("abcdefghijklmnopqrstuvwxyz012345", 128) + `"`)},
+		{"UTF8", []byte(`"` + strings.Repeat("한글데이터처리🚀café ", 186) + `"`)},
+		{"Escapes", []byte(`"` + strings.Repeat(`abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz\n`, 64) + `"`)},
+		{"EscapeEvery8", []byte(`"` + strings.Repeat(`abcdefg\n`, 512) + `"`)},
+	}
+	for _, tc := range cases {
+		b.Run(tc.name+"/Full", func(b *testing.B) {
+			b.SetBytes(int64(len(tc.raw)))
+			b.ReportAllocs()
+			var fs FeedScanner
+			for b.Loop() {
+				fs.Reset()
+				fs.Feed(tc.raw)
+				fs.End()
+				for {
+					if tok, ok := fs.Next(); !ok || tok.Kind == TokenEndOfDocument {
+						break
+					}
+				}
+				if err := fs.Err(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+		b.Run(tc.name+"/Chunk64", func(b *testing.B) {
+			b.SetBytes(int64(len(tc.raw)))
+			b.ReportAllocs()
+			var fs FeedScanner
+			for b.Loop() {
+				fs.Reset()
+				for off := 0; off < len(tc.raw); off += 64 {
+					end := min(len(tc.raw), off+64)
+					fs.Feed(tc.raw[off:end])
+					if end == len(tc.raw) {
+						fs.End()
+					}
+					for {
+						if tok, ok := fs.Next(); !ok || tok.Kind == TokenEndOfDocument {
+							break
+						}
+					}
+				}
+				if err := fs.Err(); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

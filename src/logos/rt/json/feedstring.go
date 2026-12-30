@@ -156,17 +156,22 @@ func (s *FeedScanner) enterUTF(c byte) bool {
 }
 
 func (s *FeedScanner) strPlain() (Token, bool, bool) {
-	for s.pos < len(s.buf) {
-		c := s.buf[s.pos]
+	buf := s.buf
+	for s.pos < len(buf) {
+		s.pos += indexStringSpecialBytes(buf[s.pos:])
+		if s.pos >= len(buf) {
+			break
+		}
+		c := buf[s.pos]
 		if c == '"' {
-			b := s.buf[s.start:s.pos]
+			b := buf[s.start:s.pos]
 			s.pos++
 			s.start = s.pos
 			s.state = stPostValue
 			return Token{Kind: TokenString, Bytes: b}, true, false
 		}
 		if c == '\\' {
-			b := s.buf[s.start:s.pos]
+			b := buf[s.start:s.pos]
 			old := s.pos
 			s.start = old
 			s.pos = old + 1
@@ -180,20 +185,40 @@ func (s *FeedScanner) strPlain() (Token, bool, bool) {
 			s.err = ErrSyntax
 			return Token{}, false, false
 		}
-		if c < 0x80 {
-			s.pos++
-			continue
+		for {
+			for s.pos < len(buf) && buf[s.pos] >= utf8.RuneSelf {
+				size := validHighRuneLen(buf[s.pos:])
+				if size == 0 {
+					if !s.enterUTF(buf[s.pos]) {
+						return Token{}, false, false
+					}
+					return Token{}, false, true
+				}
+				s.pos += size
+			}
+			bridgeEnd := min(len(buf), s.pos+utf8ASCIIBridge)
+			stoppedSpecial := false
+			for s.pos < bridgeEnd {
+				b := buf[s.pos]
+				if b >= utf8.RuneSelf {
+					break
+				}
+				if b == '"' || b == '\\' || b < 0x20 {
+					stoppedSpecial = true
+					break
+				}
+				s.pos++
+			}
+			if stoppedSpecial || s.pos >= len(buf) || buf[s.pos] < utf8.RuneSelf {
+				break
+			}
 		}
-		if !s.enterUTF(c) {
-			return Token{}, false, false
-		}
-		return Token{}, false, true
 	}
 	if s.end {
 		s.err = ErrUnexpectedEnd
 		return Token{}, false, false
 	}
-	b := s.buf[s.start:s.pos]
+	b := buf[s.start:s.pos]
 	if len(b) == 0 {
 		return Token{}, false, false
 	}

@@ -75,37 +75,81 @@ func validHighRuneLen(b []byte) int {
 	if c >= 0xC2 && c <= 0xDF && len(b) >= 2 && b[1]^0x80 < 0x40 {
 		return 2
 	}
-	if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) && len(b) >= 3 && b[1]^0x80 < 0x40 && b[2]^0x80 < 0x40 {
+	if ((c >= 0xE1 && c <= 0xEC) || c >= 0xEE) && c <= 0xEF && len(b) >= 3 && ((b[1]^0x80)|(b[2]^0x80)) < 0x40 {
 		return 3
 	}
-	r, size := utf8.DecodeRune(b)
-	if r == utf8.RuneError && size == 1 {
-		return 0
+	return validHighRuneLenRare(b, c)
+}
+
+func validHighRuneLenRare(b []byte, c byte) int {
+	switch {
+	case c == 0xE0:
+		if len(b) >= 3 && b[1] >= 0xA0 && b[1] <= 0xBF && b[2]^0x80 < 0x40 {
+			return 3
+		}
+	case c == 0xED:
+		if len(b) >= 3 && b[1] >= 0x80 && b[1] <= 0x9F && b[2]^0x80 < 0x40 {
+			return 3
+		}
+	case c == 0xF0:
+		if len(b) >= 4 && b[1] >= 0x90 && b[1] <= 0xBF && ((b[2]^0x80)|(b[3]^0x80)) < 0x40 {
+			return 4
+		}
+	case c >= 0xF1 && c <= 0xF3:
+		if len(b) >= 4 && ((b[1]^0x80)|(b[2]^0x80)|(b[3]^0x80)) < 0x40 {
+			return 4
+		}
+	case c == 0xF4:
+		if len(b) >= 4 && b[1] >= 0x80 && b[1] <= 0x8F && ((b[2]^0x80)|(b[3]^0x80)) < 0x40 {
+			return 4
+		}
 	}
-	return size
+	return 0
 }
 
 func appendUnquoted(dst, body []byte) ([]byte, bool) {
+	start := 0
 	for i := 0; i < len(body); {
-		n := indexStringSpecialBytes(body[i:])
-		if n > 0 {
-			dst = append(dst, body[i:i+n]...)
-			i += n
-			if i >= len(body) {
-				break
-			}
+		i += indexStringSpecialBytes(body[i:])
+		if i >= len(body) {
+			break
 		}
 		c := body[i]
 		switch {
 		case c == '\\':
+			if i > start {
+				dst = append(dst, body[start:i]...)
+			}
 			var ok bool
 			if dst, i, ok = appendEscape(dst, body, i); !ok {
 				return dst, false
 			}
+			start = i
+			for len(body)-i >= swarWordLen {
+				m := swarStringSpecialMask(leUint64Bytes(body[i:]))
+				if m == 0 {
+					i += swarWordLen
+					break
+				}
+				cand := i + swarFirstByte(m)
+				if body[cand] != '\\' {
+					i = cand
+					break
+				}
+				if cand > start {
+					dst = append(dst, body[start:cand]...)
+				}
+				if dst, i, ok = appendEscape(dst, body, cand); !ok {
+					return dst, false
+				}
+				start = i
+			}
 		case c == '"' || c < ' ':
+			if i > start {
+				dst = append(dst, body[start:i]...)
+			}
 			return dst, false
 		default:
-			start := i
 			for i < len(body) && body[i] >= utf8.RuneSelf {
 				size := validHighRuneLen(body[i:])
 				if size == 0 {
@@ -119,10 +163,10 @@ func appendUnquoted(dst, body []byte) ([]byte, bool) {
 				}
 				i += size
 			}
-			if i > start {
-				dst = append(dst, body[start:i]...)
-			}
 		}
+	}
+	if start < len(body) {
+		dst = append(dst, body[start:]...)
 	}
 	return dst, true
 }
