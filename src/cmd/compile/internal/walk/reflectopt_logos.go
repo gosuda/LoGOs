@@ -156,7 +156,7 @@ func logosOptimizeReflect(fn *ir.Func) {
 			return editExpr(c)
 		})
 	}
-	editCallArgsKeepCall = func(call *ir.CallExpr) {
+	editCallArgsKeepCall := func(call *ir.CallExpr) {
 		if call == nil {
 			return
 		}
