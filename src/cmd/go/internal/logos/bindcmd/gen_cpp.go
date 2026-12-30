@@ -640,11 +640,16 @@ func (g *cppGen) cppCodecBodies(t *bindType) (string, string) {
 	case kindSlice:
 		eid := g.ensureCppCodec(t.Elem)
 		elemT := g.cppValueType(t.Elem)
+		if enc, dec, ok := g.emitCppFixedSliceCodec(t.Elem, elemT, eid); ok {
+			return enc, dec
+		}
 		enc := fmt.Sprintf("\tif (v.size() > 0x7fffffffu) return false;\n\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\tfor (const auto& item : v) {\n\t\tif (!%s) return false;\n\t}\n\treturn true;",
 			g.emitEncValueExpr(t.Elem, eid, "item"))
 		countGuard := "n > 1048576u"
-		if minWireSize(t.Elem) > 0 {
+		if mw := minWireSize(t.Elem); mw == 1 {
 			countGuard = "static_cast<size_t>(n) > r.remaining()"
+		} else if mw > 1 {
+			countGuard = fmt.Sprintf("static_cast<size_t>(n) > r.remaining() / %du", mw)
 		}
 		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\tout.reserve(static_cast<size_t>(n));\n\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t%s item{};\n\t\tif (!dec_%d(r, item)) return false;\n\t\tout.push_back(std::move(item));\n\t}\n\treturn true;",
 			countGuard, elemT, eid)
@@ -669,8 +674,14 @@ func (g *cppGen) cppCodecBodies(t *bindType) (string, string) {
 		enc := fmt.Sprintf("\tif (v.size() > 0x7fffffffu) return false;\n\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\tfor (const auto& kv : v) {\n\t\tif (!%s) return false;\n\t\tif (!%s) return false;\n\t}\n\treturn true;",
 			g.emitEncValueExpr(t.MapKey, kid, "kv.first"),
 			g.emitEncValueExpr(t.Elem, vid, "kv.second"))
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n) || static_cast<size_t>(n) > r.remaining()) return false;\n\tout.clear();\n\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t%s k{};\n\t\t%s val{};\n\t\tif (!dec_%d(r, k) || !dec_%d(r, val)) return false;\n\t\tout.insert_or_assign(std::move(k), std::move(val));\n\t}\n\treturn true;",
-			kT, vT, kid, vid)
+		mapGuard := "n > 1048576u"
+		if mw := minWireSize(t.MapKey) + minWireSize(t.Elem); mw == 1 {
+			mapGuard = "static_cast<size_t>(n) > r.remaining()"
+		} else if mw > 1 {
+			mapGuard = fmt.Sprintf("static_cast<size_t>(n) > r.remaining() / %du", mw)
+		}
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t%s k{};\n\t\t%s val{};\n\t\tif (!dec_%d(r, k) || !dec_%d(r, val)) return false;\n\t\tout.insert_or_assign(std::move(k), std::move(val));\n\t}\n\treturn true;",
+			mapGuard, kT, vT, kid, vid)
 		return enc, dec
 	case kindOption:
 		eid := g.ensureCppCodec(t.Elem)
@@ -759,6 +770,36 @@ func (g *cppGen) cppCodecBodies(t *bindType) (string, string) {
 		return enc.String(), dec.String()
 	}
 	return "\treturn false;", "\treturn false;"
+}
+
+func (g *cppGen) emitCppFixedSliceCodec(elem *bindType, elemT string, eid int) (enc, dec string, ok bool) {
+	switch elem.Kind {
+	case kindBool:
+		enc = "\tif (v.size() > 0x7fffffffu) return false;\n\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\tif (v.empty()) return true;\n\tuint8_t* dst = w.alloc(v.size());\n\tif (dst == nullptr) return false;\n\tfor (size_t i = 0; i < v.size(); ++i) dst[i] = v[i] ? 1u : 0u;\n\treturn true;"
+		dec = "\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (static_cast<size_t>(n) > r.remaining()) return false;\n\tconst uint8_t* p = r.take(static_cast<size_t>(n));\n\tout.resize(static_cast<size_t>(n));\n\tfor (size_t i = 0; i < static_cast<size_t>(n); ++i) {\n\t\tif (p[i] > 1u) return false;\n\t\tout[i] = (p[i] != 0u);\n\t}\n\treturn true;"
+		return enc, dec, true
+	case kindInt8, kindUint8:
+		enc = "\tif (v.size() > 0x7fffffffu) return false;\n\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\treturn v.empty() || w.bytes(reinterpret_cast<const uint8_t*>(v.data()), v.size());"
+		dec = "\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (static_cast<size_t>(n) > r.remaining()) return false;\n\tout.resize(static_cast<size_t>(n));\n\tstd::memcpy(out.data(), r.take(static_cast<size_t>(n)), static_cast<size_t>(n));\n\treturn true;"
+		return enc, dec, true
+	}
+
+	var width int
+	switch elem.Kind {
+	case kindInt16, kindUint16:
+		width = 2
+	case kindInt32, kindUint32, kindFloat32:
+		width = 4
+	case kindInt64, kindInt, kindUint64, kindUint, kindFloat64:
+		width = 8
+	default:
+		return "", "", false
+	}
+	enc = fmt.Sprintf("\tif (v.size() > 0x7fffffffu) return false;\n\tif constexpr (std::endian::native == std::endian::little && sizeof(%s) == %du) {\n\t\tif (v.size() > (static_cast<size_t>(-1) - 4u) / %du) return false;\n\t\tsize_t byte_len = v.size() * %du;\n\t\tuint8_t* dst = w.alloc(4u + byte_len);\n\t\tif (dst == nullptr) return false;\n\t\tuint32_t n32 = static_cast<uint32_t>(v.size());\n\t\tstd::memcpy(dst, &n32, 4u);\n\t\tif (byte_len > 0u) std::memcpy(dst + 4u, v.data(), byte_len);\n\t\treturn true;\n\t} else {\n\t\tif (!w.u32(static_cast<uint32_t>(v.size()))) return false;\n\t\tfor (const auto& item : v) {\n\t\t\tif (!enc_%d(w, item)) return false;\n\t\t}\n\t\treturn true;\n\t}",
+		elemT, width, width, width, eid)
+	dec = fmt.Sprintf("\tuint32_t n = 0;\n\tif (!r.u32(n)) return false;\n\tout.clear();\n\tif (n == 0u) return true;\n\tif (static_cast<size_t>(n) > r.remaining() / %du) return false;\n\tif constexpr (std::endian::native == std::endian::little && sizeof(%s) == %du) {\n\t\tsize_t byte_len = static_cast<size_t>(n) * %du;\n\t\tout.resize(static_cast<size_t>(n));\n\t\tstd::memcpy(out.data(), r.take(byte_len), byte_len);\n\t\treturn true;\n\t} else {\n\t\tout.reserve(static_cast<size_t>(n));\n\t\tfor (uint32_t i = 0; i < n; ++i) {\n\t\t\t%s item{};\n\t\t\tif (!dec_%d(r, item)) return false;\n\t\t\tout.push_back(std::move(item));\n\t\t}\n\t\treturn true;\n\t}",
+		width, elemT, width, width, elemT, eid)
+	return enc, dec, true
 }
 
 func (g *cppGen) emitHandleClass(hd *handleDef) {
@@ -997,6 +1038,7 @@ func (g *cppGen) renderHeader() string {
 	guard := strings.ToUpper(g.p) + "_BINDINGS_HPP"
 	fmt.Fprintf(&b, "// Code generated by logos bind. DO NOT EDIT.\n#ifndef %s\n#define %s\n\n", guard, guard)
 	b.WriteString(`#include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -1189,6 +1231,12 @@ public:
 	const uint8_t* data() const noexcept { return data_; }
 	size_t size() const noexcept { return len_; }
 
+	uint8_t* alloc(size_t n) noexcept {
+		if (!reserve(n)) return nullptr;
+		uint8_t* p = data_ + len_;
+		len_ += n;
+		return p;
+	}
 	bool bytes(const uint8_t* src, size_t n) noexcept {
 		if (n == 0) return true;
 		if (src == nullptr || !reserve(n)) return false;

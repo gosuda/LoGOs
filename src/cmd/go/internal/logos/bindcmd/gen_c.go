@@ -726,14 +726,19 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 	case kindSlice:
 		eid := cg.ensureCCodec(t.Elem)
 		elemCT := cg.cTypeName(t.Elem)
+		if enc, dec, ok := cg.emitCFixedSliceCodec(t.Elem, elemCT, eid); ok {
+			return enc, dec
+		}
 		enc := fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d_at(w, &v->data[i], depth+1u)) return false;\n\t}\n\treturn true;", eid)
 		freeLoop := ""
 		if cNeedsFree(t.Elem) {
 			freeLoop = fmt.Sprintf("\t\t\tfor (size_t j = 0; j < i; j++) %s(&arr[j]);\n", cg.cFreeFuncName(t.Elem))
 		}
 		countGuard := "n > 1048576u"
-		if minWireSize(t.Elem) > 0 {
+		if mw := minWireSize(t.Elem); mw == 1 {
 			countGuard = "(size_t)n > (r->len - r->off)"
+		} else if mw > 1 {
+			countGuard = fmt.Sprintf("(size_t)n > (r->len - r->off) / %du", mw)
 		}
 		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i], depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;",
 			countGuard, elemCT, elemCT, elemCT, eid, freeLoop)
@@ -774,8 +779,14 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		if cNeedsFree(t.MapKey) {
 			keyFailCleanup = fmt.Sprintf("\t\t\t%s(&arr[i].key);\n", cg.cFreeFuncName(t.MapKey))
 		}
-		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->entries = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif ((size_t)n > (r->len - r->off)) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i].key, depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t\tif (!c_dec_%d_at(r, &arr[i].value, depth+1u)) {\n%s%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->entries = arr;\n\tout->len = (size_t)n;\n\treturn true;",
-			entryType, entryType, entryType, kid, cleanup.String(), vid, keyFailCleanup, cleanup.String())
+		mapGuard := "n > 1048576u"
+		if mw := minWireSize(t.MapKey) + minWireSize(t.Elem); mw == 1 {
+			mapGuard = "(size_t)n > (r->len - r->off)"
+		} else if mw > 1 {
+			mapGuard = fmt.Sprintf("(size_t)n > (r->len - r->off) / %du", mw)
+		}
+		dec := fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->entries = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (%s) return false;\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i].key, depth+1u)) {\n%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t\tif (!c_dec_%d_at(r, &arr[i].value, depth+1u)) {\n%s%s\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->entries = arr;\n\tout->len = (size_t)n;\n\treturn true;",
+			mapGuard, entryType, entryType, entryType, kid, cleanup.String(), vid, keyFailCleanup, cleanup.String())
 		return enc, dec
 
 	case kindOption:
@@ -860,6 +871,36 @@ func (cg *cGen) cCodecBodies(t *bindType, ct string) (string, string) {
 		return enc.String(), dec.String()
 	}
 	return "\treturn false;", "\treturn false;"
+}
+
+func (cg *cGen) emitCFixedSliceCodec(elem *bindType, elemCT string, eid int) (enc, dec string, ok bool) {
+	switch elem.Kind {
+	case kindBool:
+		enc = "\tif (v->len > 0x7fffffffu) return false;\n\tif (v->len > 0u && (v->data == NULL || depth + 1u >= 512u)) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tif (v->len == 0u) return true;\n\tif (!c_w_reserve(w, v->len)) return false;\n\tuint8_t *dst = w->data + w->len;\n\tfor (size_t i = 0; i < v->len; i++) dst[i] = v->data[i] ? 1u : 0u;\n\tw->len += v->len;\n\treturn true;"
+		dec = "\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (depth + 1u >= 512u || (size_t)n > (r->len - r->off)) return false;\n\tbool *arr = (bool *)malloc((size_t)n * sizeof(bool));\n\tif (arr == NULL) return false;\n\tconst uint8_t *src = r->data + r->off;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (src[i] > 1u) {\n\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t\tarr[i] = (src[i] != 0u);\n\t}\n\tr->off += (size_t)n;\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;"
+		return enc, dec, true
+	case kindInt8, kindUint8:
+		enc = "\tif (v->len > 0x7fffffffu) return false;\n\tif (v->len > 0u && (v->data == NULL || depth + 1u >= 512u)) return false;\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\treturn c_w_bytes(w, (const uint8_t *)v->data, v->len);"
+		dec = fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (depth + 1u >= 512u || (size_t)n > (r->len - r->off)) return false;\n\t%s *arr = (%s *)malloc((size_t)n);\n\tif (arr == NULL) return false;\n\tmemcpy(arr, r->data + r->off, (size_t)n);\n\tr->off += (size_t)n;\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;", elemCT, elemCT)
+		return enc, dec, true
+	}
+
+	var width int
+	switch elem.Kind {
+	case kindInt16, kindUint16:
+		width = 2
+	case kindInt32, kindUint32, kindFloat32:
+		width = 4
+	case kindInt64, kindInt, kindUint64, kindUint, kindFloat64:
+		width = 8
+	default:
+		return "", "", false
+	}
+	enc = fmt.Sprintf("\tif (v->len > 0x7fffffffu) return false;\n\tif (v->len > 0u && (v->data == NULL || depth + 1u >= 512u)) return false;\n#if LOGOS_WIRE_LITTLE_ENDIAN\n\t_Static_assert(sizeof(%s) == %du, \"unexpected scalar width\");\n\tif (v->len > (((size_t)-1) - 4u) / %du) return false;\n\tsize_t byte_len = v->len * %du;\n\tif (!c_w_reserve(w, 4u + byte_len)) return false;\n\tuint32_t n32 = (uint32_t)v->len;\n\tmemcpy(w->data + w->len, &n32, 4u);\n\tw->len += 4u;\n\tif (byte_len > 0u) {\n\t\tmemcpy(w->data + w->len, v->data, byte_len);\n\t\tw->len += byte_len;\n\t}\n\treturn true;\n#else\n\tif (!c_w_u32(w, (uint32_t)v->len)) return false;\n\tfor (size_t i = 0; i < v->len; i++) {\n\t\tif (!c_enc_%d_at(w, &v->data[i], depth+1u)) return false;\n\t}\n\treturn true;\n#endif",
+		elemCT, width, width, width, eid)
+	dec = fmt.Sprintf("\tuint32_t n = 0;\n\tif (!c_r_u32(r, &n)) return false;\n\tout->data = NULL;\n\tout->len = 0;\n\tif (n == 0u) return true;\n\tif (depth + 1u >= 512u || (size_t)n > (r->len - r->off) / %du) return false;\n#if LOGOS_WIRE_LITTLE_ENDIAN\n\t_Static_assert(sizeof(%s) == %du, \"unexpected scalar width\");\n\tsize_t byte_len = (size_t)n * %du;\n\t%s *arr = (%s *)malloc(byte_len);\n\tif (arr == NULL) return false;\n\tmemcpy(arr, r->data + r->off, byte_len);\n\tr->off += byte_len;\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;\n#else\n\t%s *arr = (%s *)calloc((size_t)n, sizeof(%s));\n\tif (arr == NULL) return false;\n\tfor (size_t i = 0; i < (size_t)n; i++) {\n\t\tif (!c_dec_%d_at(r, &arr[i], depth+1u)) {\n\t\t\tfree(arr);\n\t\t\treturn false;\n\t\t}\n\t}\n\tout->data = arr;\n\tout->len = (size_t)n;\n\treturn true;\n#endif",
+		width, elemCT, width, width, elemCT, elemCT, elemCT, elemCT, elemCT, eid)
+	return enc, dec, true
 }
 
 func cSymbolMap(s *nativeSchema) map[*bindFunc]string {
@@ -1281,7 +1322,7 @@ func (cg *cGen) renderHeader() string {
 func (cg *cGen) renderSource(hdrBase string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "/* Code generated by logos bind. DO NOT EDIT. */\n#include %q\n#include <stdlib.h>\n\n", hdrBase)
-	b.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LOGOS_MAYBE_UNUSED __attribute__((unused))\n#else\n#define LOGOS_MAYBE_UNUSED\n#endif\n#if defined(_WIN32)\n#define LOGOS_C_EXPORT __declspec(dllexport)\n#else\n#define LOGOS_C_EXPORT\n#endif\n\n")
+	b.WriteString("#if defined(__GNUC__) || defined(__clang__)\n#define LOGOS_MAYBE_UNUSED __attribute__((unused))\n#else\n#define LOGOS_MAYBE_UNUSED\n#endif\n#if defined(_WIN32)\n#define LOGOS_C_EXPORT __declspec(dllexport)\n#else\n#define LOGOS_C_EXPORT\n#endif\n#if defined(_WIN32) || (defined(__BYTE_ORDER__) && defined(__ORDER_LITTLE_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))\n#define LOGOS_WIRE_LITTLE_ENDIAN 1\n#else\n#define LOGOS_WIRE_LITTLE_ENDIAN 0\n#endif\n\n")
 	b.WriteString("#ifdef __cplusplus\nextern \"C\" {\n#endif\n")
 	fmt.Fprintf(&b, "extern void %s_free(void *ptr);\n", cg.p)
 	fmt.Fprintf(&b, "extern int32_t %s_handle_release(uint64_t id, int32_t expected_type, char **err_ptr, size_t *err_len);\n", cg.p)
