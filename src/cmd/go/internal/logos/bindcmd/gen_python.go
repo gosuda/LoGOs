@@ -1214,14 +1214,12 @@ class WireWriter:
             return
         try:
             self._b.extend(struct.pack(f"<{n}{fmt}", *seq))
-        except TypeError:
+        except (TypeError, struct.error):
             conv = [float(x) for x in seq] if fmt in ("f", "d") else [int(x) for x in seq]
             try:
                 self._b.extend(struct.pack(f"<{n}{fmt}", *conv))
             except struct.error as exc:
                 raise WireError("numeric slice item out of range") from exc
-        except struct.error as exc:
-            raise WireError("numeric slice item out of range") from exc
 
 
 class WireReader:

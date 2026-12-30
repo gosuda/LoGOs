@@ -175,21 +175,23 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 		}
 		enc = fmt.Sprintf("w.count(len(v))\nfor _, x := range v {\n\t_logosEnc%d(w, x)\n}", tr.Elem.ID)
 		mw := tr.Elem.minWireSize()
-		if mw == 0 {
+		switch mw {
+		case 0:
 			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-element slice count exceeds limit\")\n}\nv := make(%s, 0, min(n, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
-		} else if mw == 1 {
+		case 1:
 			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, 0, min(n, len(r.b), 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", goType, tr.Elem.ID)
-		} else {
+		default:
 			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, 0, min(n, len(r.b)/%d, 4096))\nfor range n {\n\tv = append(v, _logosDec%d(r))\n}\nreturn v", mw, goType, mw, tr.Elem.ID)
 		}
 	case KindMap:
 		enc = fmt.Sprintf("w.count(len(v))\nfor k, x := range v {\n\t_logosEnc%d(w, k)\n\t_logosEnc%d(w, x)\n}", tr.KeyType.ID, tr.Elem.ID)
 		mw := tr.KeyType.minWireSize() + tr.Elem.minWireSize()
-		if mw == 0 {
+		switch mw {
+		case 0:
 			dec = fmt.Sprintf("n := r.count()\nif n > 1048576 {\n\tpanic(\"empty-entry map count exceeds limit\")\n}\nv := make(%s, min(n, 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
-		} else if mw == 1 {
+		case 1:
 			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, min(n, len(r.b), 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", goType, tr.KeyType.ID, tr.Elem.ID)
-		} else {
+		default:
 			dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nv := make(%s, min(n, len(r.b)/%d, 4096))\nfor range n {\n\tk := _logosDec%d(r)\n\tv[k] = _logosDec%d(r)\n}\nreturn v", mw, goType, mw, tr.KeyType.ID, tr.Elem.ID)
 		}
 	case KindOption:

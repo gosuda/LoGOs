@@ -368,7 +368,7 @@ func TestNativeCodecs(t *testing.T) {
 
 	goTool := testenv.GoToolPath(t)
 	for _, d := range []string{mobDir, natDir} {
-		cmd := exec.Command(goTool, "test", "-v", ".")
+		cmd := exec.CommandContext(t.Context(), goTool, "test", "-v", ".")
 		cmd.Dir = d
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK="+filepath.Join(root, "go.work"))
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -423,6 +423,17 @@ assert rt(m._enc_%s, m._dec_%s, [-2**62, 0, 2**62]) == [-2**62, 0, 2**62]
 assert rt(m._enc_%s, m._dec_%s, [0.5, -1.25, 3.75]) == [0.5, -1.25, 3.75]
 assert rt(m._enc_%s, m._dec_%s, {7: m.Empty()}) == {7: m.Empty()}
 
+w = _ffi.WireWriter()
+w.pack_slice("i", [1.5, "12", True])
+r = _ffi.WireReader(bytes(w.finish()))
+assert r.unpack_slice("i", 4) == [1, 12, 1]
+r.ensure_end()
+w = _ffi.WireWriter()
+w.pack_slice("d", ["1.5", 2])
+r = _ffi.WireReader(bytes(w.finish()))
+assert r.unpack_slice("d", 8) == [1.5, 2.0]
+r.ensure_end()
+
 # Invalid bool byte > 1 must raise WireError
 try:
     m._dec_%s(_ffi.WireReader(b"\x01\x00\x00\x00\x02"))
@@ -456,7 +467,7 @@ print("PY_WIREOPT_OK")
 			findPy("echo_bools"),
 			findPy("echo_pairs"),
 			findPy("echo_pair_map"))
-		out, err := exec.Command(pyBin, "-c", driver).CombinedOutput()
+		out, err := exec.CommandContext(t.Context(), pyBin, "-c", driver).CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "PY_WIREOPT_OK") {
 			t.Fatalf("python live slice test failed: %v\n%s", err, out)
 		}
@@ -522,7 +533,7 @@ console.log("NODE_WIREOPT_OK");
 			findJS("echoBools"),
 			findJS("echoPairs"),
 			findJS("echoPairMap"))
-		cmd := exec.Command(nodeBin, "-e", driver)
+		cmd := exec.CommandContext(t.Context(), nodeBin, "-e", driver)
 		cmd.Env = append(os.Environ(), envVar+"="+stubAddon)
 		out, err := cmd.CombinedOutput()
 		if err != nil || !strings.Contains(string(out), "NODE_WIREOPT_OK") {
@@ -544,7 +555,7 @@ func TestC11CPP20RustBulkSlicesAndBoundsLive(t *testing.T) {
 		if err := os.WriteFile(pureC, art.Source, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if out, err := exec.Command(ccBin, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", dir, "-c", pureC, "-o", filepath.Join(dir, "pure.o")).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), ccBin, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2", "-I", dir, "-c", pureC, "-o", filepath.Join(dir, "pure.o")).CombinedOutput(); err != nil {
 			t.Fatalf("strict C11 compile of generated source failed: %v\n%s", err, out)
 		}
 		cSrc := string(art.Source)
@@ -625,10 +636,10 @@ int main(void) {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(dir, "check_c")
-		if out, err := exec.Command(ccBin, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2", "-I", dir, cPath, "-o", bin).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), ccBin, "-std=c11", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-O2", "-I", dir, cPath, "-o", bin).CombinedOutput(); err != nil {
 			t.Fatalf("gcc compile failed: %v\n%s", err, out)
 		}
-		if out, err := exec.Command(bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "C11_WIREOPT_OK") {
+		if out, err := exec.CommandContext(t.Context(), bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "C11_WIREOPT_OK") {
 			t.Fatalf("c11 live test failed: %v\n%s", err, out)
 		}
 	}
@@ -704,10 +715,10 @@ int main() {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(dir, "check_cpp")
-		if out, err := exec.Command(cxxBin, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2", "-I", dir, cppPath, "-o", bin).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), cxxBin, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O2", "-I", dir, cppPath, "-o", bin).CombinedOutput(); err != nil {
 			t.Fatalf("g++ compile failed: %v\n%s", err, out)
 		}
-		if out, err := exec.Command(bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "CPP20_WIREOPT_OK") {
+		if out, err := exec.CommandContext(t.Context(), bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "CPP20_WIREOPT_OK") {
 			t.Fatalf("cpp20 live test failed: %v\n%s", err, out)
 		}
 	}
@@ -786,10 +797,10 @@ fn main() {
 			t.Fatal(err)
 		}
 		bin := filepath.Join(dir, "check_rs")
-		if out, err := exec.Command(rustcBin, "-O", "--edition=2021", rsPath, "-o", bin).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(t.Context(), rustcBin, "-O", "--edition=2021", rsPath, "-o", bin).CombinedOutput(); err != nil {
 			t.Fatalf("rustc compile failed: %v\n%s", err, out)
 		}
-		if out, err := exec.Command(bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "RUST_WIREOPT_OK") {
+		if out, err := exec.CommandContext(t.Context(), bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "RUST_WIREOPT_OK") {
 			t.Fatalf("rust live test failed: %v\n%s", err, out)
 		}
 	}

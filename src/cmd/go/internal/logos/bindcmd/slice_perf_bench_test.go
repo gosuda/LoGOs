@@ -317,7 +317,7 @@ func BenchmarkNativeFloat64_1024(b *testing.B) {
 	mobBin := filepath.Join(root, "mob.test")
 	natBin := filepath.Join(root, "nat.test")
 	for _, pair := range [][2]string{{mobDir, mobBin}, {natDir, natBin}} {
-		cmd := exec.Command(goTool, "test", "-c", "-o", pair[1], ".")
+		cmd := exec.CommandContext(b.Context(), goTool, "test", "-c", "-o", pair[1], ".")
 		cmd.Dir = pair[0]
 		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK="+filepath.Join(root, "go.work"))
 		if out, err := cmd.CombinedOutput(); err != nil {
@@ -327,7 +327,7 @@ func BenchmarkNativeFloat64_1024(b *testing.B) {
 
 	runSubBench := func(bin, benchName string) {
 		b.Run(benchName, func(b *testing.B) {
-			cmd := exec.Command(bin, "-test.run=^$", "-test.bench=^"+benchName+"$", "-test.benchtime=60ms", "-test.benchmem")
+			cmd := exec.CommandContext(b.Context(), bin, "-test.run=^$", "-test.bench=^"+benchName+"$", "-test.benchtime=60ms", "-test.benchmem")
 			out, err := cmd.CombinedOutput()
 			if err != nil {
 				b.Fatalf("%s failed: %v\n%s", benchName, err, out)
@@ -423,7 +423,7 @@ for _ in range(iters):
 t1 = time.perf_counter_ns()
 print((t1 - t0) / iters)
 `, dir, art.PkgDir, art.PkgDir, tc.expr, tc.id, tc.id, tc.id, tc.id)
-				out, err := exec.Command(pyBin, "-c", driver).CombinedOutput()
+				out, err := exec.CommandContext(b.Context(), pyBin, "-c", driver).CombinedOutput()
 				if err != nil {
 					b.Fatalf("python bench failed: %v\n%s", err, out)
 				}
@@ -498,7 +498,7 @@ for (let i = 0; i < iters; i++) {
 const t1 = process.hrtime.bigint();
 console.log(Number(t1 - t0) / iters);
 `, cjsPath, tc.expr, tc.id, tc.id, tc.id, tc.id)
-				cmd := exec.Command(nodeBin, "-e", driver)
+				cmd := exec.CommandContext(b.Context(), nodeBin, "-e", driver)
 				cmd.Env = append(os.Environ(), addonEnv)
 				out, err := cmd.CombinedOutput()
 				if err != nil {
@@ -608,12 +608,12 @@ int main(int argc, char **argv) {
 			b.Fatal(err)
 		}
 		binPath := filepath.Join(dir, "cbench")
-		if out, err := exec.Command(ccBin, "-O2", "-std=c11", "-I", dir, fullC, "-o", binPath).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(b.Context(), ccBin, "-O2", "-std=c11", "-I", dir, fullC, "-o", binPath).CombinedOutput(); err != nil {
 			b.Fatalf("gcc compile failed: %v\n%s", err, out)
 		}
 		for _, tc := range [][2]string{{"C11/Int64_1024", "i"}, {"C11/Float64_1024", "f"}} {
 			b.Run(tc[0], func(b *testing.B) {
-				out, err := exec.Command(binPath, tc[1]).CombinedOutput()
+				out, err := exec.CommandContext(b.Context(), binPath, tc[1]).CombinedOutput()
 				if err != nil {
 					b.Fatalf("cbench failed: %v\n%s", err, out)
 				}
@@ -698,12 +698,12 @@ int main(int argc, char** argv) {
 			b.Fatal(err)
 		}
 		binPath := filepath.Join(dir, "cppbench")
-		if out, err := exec.Command(cxxBin, "-O2", "-std=c++20", "-I", dir, cppPath, "-o", binPath).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(b.Context(), cxxBin, "-O2", "-std=c++20", "-I", dir, cppPath, "-o", binPath).CombinedOutput(); err != nil {
 			b.Fatalf("g++ compile failed: %v\n%s", err, out)
 		}
 		for _, tc := range [][2]string{{"CPP20/Int64_1024", "i"}, {"CPP20/Float64_1024", "f"}} {
 			b.Run(tc[0], func(b *testing.B) {
-				out, err := exec.Command(binPath, tc[1]).CombinedOutput()
+				out, err := exec.CommandContext(b.Context(), binPath, tc[1]).CombinedOutput()
 				if err != nil {
 					b.Fatalf("cppbench failed: %v\n%s", err, out)
 				}
@@ -782,12 +782,12 @@ fn main() {
 			b.Fatal(err)
 		}
 		binPath := filepath.Join(dir, "rsbench")
-		if out, err := exec.Command(rustcBin, "-O", "--edition=2021", rsPath, "-o", binPath).CombinedOutput(); err != nil {
+		if out, err := exec.CommandContext(b.Context(), rustcBin, "-O", "--edition=2021", rsPath, "-o", binPath).CombinedOutput(); err != nil {
 			b.Fatalf("rustc compile failed: %v\n%s", err, out)
 		}
 		for _, tc := range [][2]string{{"Rust/Int64_1024", "i"}, {"Rust/Float64_1024", "f"}} {
 			b.Run(tc[0], func(b *testing.B) {
-				out, err := exec.Command(binPath, tc[1]).CombinedOutput()
+				out, err := exec.CommandContext(b.Context(), binPath, tc[1]).CombinedOutput()
 				if err != nil {
 					b.Fatalf("rsbench failed: %v\n%s", err, out)
 				}

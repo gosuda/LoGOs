@@ -375,26 +375,28 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 	case KindSlice:
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
 		mw := tr.Elem.minWireSize()
-		if mw == 0 {
+		switch mw {
+		case 0:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-element slice count exceeds limit\") }; var out: [%s] = []; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
 				e.typeName(tr.Elem), tr.Elem.ID)
-		} else if mw == 1 {
+		case 1:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
 				e.typeName(tr.Elem), tr.Elem.ID)
-		} else {
+		default:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining / %d else { throw LogosGoError(\"truncated FFI reply\") }; var out: [%s] = []; out.reserveCapacity(min(n, r.remaining / %d, 4096)); for _ in 0..<n { out.append(try _logosDec%d(r)) }; return out",
 				mw, e.typeName(tr.Elem), mw, tr.Elem.ID)
 		}
 	case KindMap:
 		enc = fmt.Sprintf("try w.count(v.count); for (k, x) in v { try _logosEnc%d(&w, k); try _logosEnc%d(&w, x) }", tr.KeyType.ID, tr.Elem.ID)
 		mw := tr.KeyType.minWireSize() + tr.Elem.minWireSize()
-		if mw == 0 {
+		switch mw {
+		case 0:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= 1048576 else { throw LogosGoError(\"empty-entry map count exceeds limit\") }; var out: %s = [:]; out.reserveCapacity(min(n, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
 				sw, tr.KeyType.ID, tr.Elem.ID)
-		} else if mw == 1 {
+		case 1:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining else { throw LogosGoError(\"truncated FFI reply\") }; var out: %s = [:]; out.reserveCapacity(min(n, r.remaining, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
 				sw, tr.KeyType.ID, tr.Elem.ID)
-		} else {
+		default:
 			dec = fmt.Sprintf("let n = try r.count(); guard n <= r.remaining / %d else { throw LogosGoError(\"truncated FFI reply\") }; var out: %s = [:]; out.reserveCapacity(min(n, r.remaining / %d, 4096)); for _ in 0..<n { let k = try _logosDec%d(r); out[k] = try _logosDec%d(r) }; return out",
 				mw, sw, mw, tr.KeyType.ID, tr.Elem.ID)
 		}
