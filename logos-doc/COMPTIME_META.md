@@ -216,9 +216,11 @@ When `-logos.reflectopt` is active on static single-binary links
     `uintptr(...)` result types, statement-context `_ = ...` assignments, `go` /
     `defer` call frames, and package-level variable initialization order;
     rejects non-empty interface-keyed or side-effecting composite literals,
-    constant-sensitive expression positions (expression `switch` case clauses,
-    map literal keys, indexed or sliced string receivers, and closed-union
-    comparisons), wrapping arithmetic / shift contexts where constant promotion
+    constant-sensitive expression positions (expression `switch` case/arm
+    clauses, map literal keys, indexed or sliced string receivers, array or
+    pointer-to-array `len`/`cap`/`range` operands, `make` size/capacity
+    arguments, and closed-union comparisons), wrapping arithmetic / shift
+    contexts where constant promotion
     alters semantics, target-dependent layout queries (`Size`, `Align`, `FieldAlign`,
     `Len`, and `int`/`uint`/`uintptr` `Bits`) outside generic/comptime layout
     positions, and non-comptime generic-receiver methods.

@@ -740,7 +740,7 @@ func f() string {
 		_ = checkSrcWithForeign(t, "alias_foreign.lgo", rewrittenAlias, foreignMap)
 	})
 
-	t.Run("declines constant-sensitive switch cases, map keys, and string index receivers", func(t *testing.T) {
+	t.Run("declines constant-sensitive switch cases, map keys, string indices, and array len/cap/range operands", func(t *testing.T) {
 		const srcBlocked = `package p
 
 import "reflect"
@@ -750,7 +750,7 @@ type Pair struct {
 	B int
 }
 
-func classify(s string, n int) int {
+func classify(s string, n int, xs []string) int {
 	switch s {
 	case "int":
 		return 1
@@ -765,12 +765,21 @@ func classify(s string, n int) int {
 	case reflect.TypeFor[Pair]().NumField():
 		return 5
 	}
+	_ = switch s {
+	case "int" => 1
+	case reflect.TypeFor[int]().Kind().String() => 2
+	default => 0
+	}
 	m := map[string]int{
 		"int": 1,
 		reflect.TypeFor[int]().Kind().String(): 2,
 	}
 	if false {
 		_ = reflect.TypeFor[int]().PkgPath()[0]
+		_ = len([2]string{reflect.TypeFor[int]().Kind().String(), xs[0]})
+		_ = cap(&[2]string{reflect.TypeFor[int]().Name(), xs[0]})
+		for range [2]string{reflect.TypeFor[string]().Name(), xs[0]} {
+		}
 	}
 	return len(m)
 }
@@ -785,7 +794,8 @@ func classify(s string, n int) int {
 
 import "reflect"
 
-func switchTagAndBody() string {
+func switchTagBodyAndSliceLen() string {
+	_ = len([]string{reflect.TypeFor[int]().PkgPath()})
 	switch reflect.TypeFor[int]().Kind().String() {
 	case "int":
 		return reflect.TypeFor[int]().Name()
@@ -800,8 +810,12 @@ func switchTagAndBody() string {
 				matches = append(matches, res)
 			}
 		}
-		if len(matches) != 2 {
-			t.Fatalf("expected 2 diagnostics on switch tag and case body, got %+v", matches)
+		if len(matches) != 3 {
+			t.Fatalf("expected 3 diagnostics on slice len, switch tag, and case body, got %+v", matches)
+		}
+		for _, m := range matches {
+			rewritten := applyAtomicFix(t, srcAllowed, m.Pos, m.End, m.Fixes[0])
+			_ = checkSrc(t, KindLgo, "switch_tag.lgo", rewritten)
 		}
 	})
 }
