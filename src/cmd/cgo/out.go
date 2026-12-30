@@ -34,14 +34,15 @@ var (
 func (p *Package) writeDefs() {
 	var fgo2, fc io.Writer
 	f := creat("_cgo_gotypes.go")
-	defer f.Close()
+	defer closeOutput(f)
 	fgo2 = f
 	if *gccgo {
 		f := creat("_cgo_defun.c")
-		defer f.Close()
+		defer closeOutput(f)
 		fc = f
 	}
 	fm := creat("_cgo_main.c")
+	defer closeOutput(fm)
 
 	var gccgoInit strings.Builder
 
@@ -54,7 +55,7 @@ func (p *Package) writeDefs() {
 		for _, arg := range p.LdFlags {
 			fmt.Fprintf(fflg, "_CGO_LDFLAGS=%s\n", arg)
 		}
-		fflg.Close()
+		closeOutput(fflg)
 	}
 
 	// Write C main file for using gcc to resolve imports.
@@ -255,12 +256,8 @@ func (p *Package) writeDefs() {
 		fmt.Fprint(fgcc, strings.ReplaceAll(strings.Replace(cMallocDefC, "PREFIX", cPrefix, -1), "PACKED", p.packedAttribute()))
 	}
 
-	if err := fgcc.Close(); err != nil {
-		fatalf("%s", err)
-	}
-	if err := fgcch.Close(); err != nil {
-		fatalf("%s", err)
-	}
+	closeOutput(fgcc)
+	closeOutput(fgcch)
 
 	if *exportHeader != "" && len(p.ExpFunc) > 0 {
 		fexp, err := os.Create(*exportHeader)
@@ -735,8 +732,8 @@ func (p *Package) writeOutput(f *File, srcfile string) {
 		}
 	}
 
-	fgo1.Close()
-	fgcc.Close()
+	closeOutput(fgo1)
+	closeOutput(fgcc)
 }
 
 // fixGo converts the internal Name.Go field into the name we should show
@@ -758,7 +755,7 @@ var isBuiltin = map[string]bool{
 	"_Cfunc__CMalloc":  true,
 }
 
-func (p *Package) writeOutputFunc(fgcc *os.File, n *Name) {
+func (p *Package) writeOutputFunc(fgcc io.Writer, n *Name) {
 	name := n.Mangle
 	if isBuiltin[name] || p.Written[name] {
 		// The builtins are already defined in the C prolog, and we don't
@@ -860,7 +857,7 @@ func (p *Package) writeOutputFunc(fgcc *os.File, n *Name) {
 // wrapper to support static functions in the prologue--without a
 // wrapper, we can't refer to the function, since the reference is in
 // a different file.
-func (p *Package) writeGccgoOutputFunc(fgcc *os.File, n *Name) {
+func (p *Package) writeGccgoOutputFunc(fgcc io.Writer, n *Name) {
 	fmt.Fprintf(fgcc, "CGO_NO_SANITIZE_THREAD\n")
 	if t := n.FuncType.Result; t != nil {
 		fmt.Fprintf(fgcc, "%s\n", t.C.String())
