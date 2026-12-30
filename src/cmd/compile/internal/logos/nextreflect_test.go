@@ -619,7 +619,7 @@ func f(x any) (string, reflect.Type) {
 		}
 	})
 
-	t.Run("declines constant-sensitive switch cases, map keys, and string index receivers", func(t *testing.T) {
+	t.Run("declines constant-sensitive switch cases, map keys, string indices, and array len/cap/range operands", func(t *testing.T) {
 		const src = `package p
 
 import "reflect"
@@ -629,7 +629,7 @@ type Pair struct {
 	B int
 }
 
-func classify(s string, n int) (int, string) {
+func classify(s string, n int, xs []string) (int, string) {
 	out := ""
 	switch reflect.TypeFor[int]().Kind().String() {
 	case "int":
@@ -655,23 +655,32 @@ func classify(s string, n int) (int, string) {
 	}
 	if false {
 		_ = reflect.TypeFor[int]().PkgPath()[0]
+		_ = len([2]string{reflect.TypeFor[int]().Kind().String(), xs[0]})
+		_ = cap(&[2]string{reflect.TypeFor[int]().Name(), xs[0]})
+		for range [2]string{reflect.TypeFor[string]().Name(), xs[0]} {
+		}
 	}
-	return len(m), out
+	sliceCount := len([]string{reflect.TypeFor[Pair]().PkgPath()})
+	return len(m) + sliceCount, out
 }
 `
 		rewritten, edits, tasks := runNextSingleFile(t, "const_sensitive.lgo", src)
-		if len(edits) == 0 || len(tasks) != 5 {
-			t.Fatalf("expected eligible tag/body/value edits and 5 fallback tasks, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		if len(edits) == 0 || len(tasks) != 8 {
+			t.Fatalf("expected eligible tag/body/value/slice edits and 8 fallback tasks, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
 		}
 		for _, wantSub := range []string{
 			`switch comptime.KindString[int]()`,
 			`out = comptime.TypeName[int]()`,
 			`"int": comptime.TypeName[Pair]()`,
+			`len([]string{comptime.PkgPath[Pair]()})`,
 			`case reflect.TypeFor[int]().Kind().String():`,
 			`case reflect.TypeFor[string]().Name():`,
 			`case reflect.TypeFor[Pair]().NumField():`,
 			`reflect.TypeFor[int]().Kind().String(): "dup"`,
 			`reflect.TypeFor[int]().PkgPath()[0]`,
+			`len([2]string{reflect.TypeFor[int]().Kind().String(), xs[0]})`,
+			`cap(&[2]string{reflect.TypeFor[int]().Name(), xs[0]})`,
+			`for range [2]string{reflect.TypeFor[string]().Name(), xs[0]}`,
 			`"comptime"`,
 			`"reflect"`,
 		} {
