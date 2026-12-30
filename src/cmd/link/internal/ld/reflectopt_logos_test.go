@@ -577,4 +577,153 @@ func main() {
 		strings.Contains(deepOptNM, "reflect.Value.SetInt") {
 		t.Fatal("expected deep_opt to eliminate composite constructors, SetInt, and typelink consumers")
 	}
+
+	// Verify review regression edge cases preserve exact runtime Go semantics under
+	// reflect_opt=true vs reflect_opt=false:
+	//  1. Side-effecting LHS evaluation before RHS effects in 2-value FieldByName / Lookup.
+	//  2. StructField.Index slice alias mutation invalidating constant Index[k] folding.
+	//  3. Address-taking &reflect.TypeFor[S]().Field(0).Index[0] lvalue preservation.
+	//  4. Call-boundary snapshotting on addressable Value getters before sibling mutators.
+	//  5. Representation-preserving pointer conversion (*MyInt)(&x) pointee identity & panic.
+	//  6. Block-scoped identical-name defined types under reflect.Type.ConvertibleTo.
+	//  7. Oversized reflect.ArrayOf (> types.MaxWidth 1<<50) runtime metadata query.
+	const reviewEdgeCasesProg = `package main
+
+import "reflect"
+
+type Inner struct {
+	X int
+}
+
+type Outer struct {
+	Inner
+	TagField int ` + "`json:\"val\"`" + `
+}
+
+type MyInt int
+
+//go:noinline
+func consumeI64(a int64, b int) (int64, int) { return a, b }
+
+//go:noinline
+func consumeInt(a int, b int) (int, int) { return a, b }
+
+func main() {
+	// 1. LHS index side effects run before RHS argument side effects.
+	var trace []string
+	var fields [2]reflect.StructField
+	var ok bool
+	lhsIdx := func(label string) int {
+		trace = append(trace, label)
+		return 0
+	}
+	rhsVal := func(label string) Outer {
+		trace = append(trace, label)
+		return Outer{}
+	}
+	fields[lhsIdx("lhs1")], ok = reflect.TypeOf(rhsVal("rhs1")).FieldByName("Missing")
+	if ok || len(trace) != 2 || trace[0] != "lhs1" || trace[1] != "rhs1" {
+		panic("bad FieldByName LHS/RHS eval order")
+	}
+	var tags [2]string
+	tagVal := func() reflect.StructTag {
+		trace = append(trace, "rhs2")
+		return reflect.StructTag("json:\"v\"")
+	}
+	tags[lhsIdx("lhs2")], ok = tagVal().Lookup("json")
+	if !ok || tags[0] != "v" || len(trace) != 4 || trace[2] != "lhs2" || trace[3] != "rhs2" {
+		panic("bad Lookup LHS/RHS eval order")
+	}
+
+	// 2. Aliased StructField.Index mutation is observed by subsequent f.Index[0].
+	f, found := reflect.TypeFor[Outer]().FieldByName("X")
+	if !found {
+		panic("missing Outer.X")
+	}
+	indexes := f.Index
+	indexes[0] = 9
+	if f.Index[0] != 9 {
+		panic("stale folded f.Index[0] after slice alias write")
+	}
+
+	// 3. Address of inline Field(0).Index[0] compiles and reads cleanly, and
+	// address-taking on a depth-2 FieldByName Index slice mutates cleanly.
+	pIdx := &reflect.TypeFor[Inner]().Field(0).Index[0]
+	if pIdx == nil || *pIdx != 0 {
+		panic("unexpected initial Field(0).Index[0]")
+	}
+	f2, found2 := reflect.TypeFor[Outer]().FieldByName("X")
+	if !found2 {
+		panic("missing Outer.X for addr test")
+	}
+	pEmb := &f2.Index[1]
+	*pEmb = 4
+	if f2.Index[1] != 4 {
+		panic("failed write through &f2.Index[1]")
+	}
+
+	// 4. Addressable Value getters snapshot before later sibling call arguments.
+	x := 1
+	mutateX := func() int {
+		x = 2
+		return x
+	}
+	g1, g2 := consumeI64(reflect.ValueOf(&x).Elem().Int(), mutateX())
+	if g1 != 1 || g2 != 2 {
+		panic("addressable Int() getter lost call-boundary snapshot")
+	}
+	y := 10
+	mutateY := func() int {
+		y = 20
+		return y
+	}
+	iy1, iy2 := consumeInt(reflect.ValueOf(&y).Elem().Interface().(int), mutateY())
+	if iy1 != 10 || iy2 != 20 {
+		panic("addressable Interface().(int) lost call-boundary snapshot")
+	}
+
+	// 5. Pointer conversion (*MyInt)(&z) preserves MyInt pointee type and .(int) panic.
+	z := 5
+	elemVal := reflect.ValueOf((*MyInt)(&z)).Elem()
+	if elemVal.Type().Name() != "MyInt" {
+		panic("lost (*MyInt)(&z) pointee type name: " + elemVal.Type().Name())
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_ = elemVal.Interface().(int)
+	}()
+	if !panicked {
+		panic("expected (*MyInt)(&z) Elem().Interface().(int) to panic")
+	}
+
+	// 6. Distinct block-scoped defined types with same name/underlying are slice-convertible.
+	var bs1, bs2 reflect.Type
+	{
+		type BlockT int
+		bs1 = reflect.TypeOf([]BlockT{1})
+	}
+	{
+		type BlockT int
+		bs2 = reflect.TypeOf([]BlockT{2})
+	}
+	if !bs1.ConvertibleTo(bs2) || bs1.AssignableTo(bs2) {
+		panic("unexpected block-scoped slice ConvertibleTo/AssignableTo result")
+	}
+
+	// 7. Oversized ArrayOf (> 1<<50 MaxWidth) stays on runtime metadata path without compile error.
+	bigSize := reflect.ArrayOf(1<<26, reflect.ArrayOf(1<<25, reflect.TypeFor[byte]())).Size()
+	if bigSize != (uintptr(1) << 51) {
+		panic("unexpected oversized ArrayOf.Size()")
+	}
+
+	println("edge-ok")
+}
+`
+	_, _ = buildAndInspect("edge_noopt", reviewEdgeCasesProg, "[build]\nreflect_opt = false\n", "edge-ok")
+	_, _ = buildAndInspect("edge_opt", reviewEdgeCasesProg, "", "edge-ok")
 }
