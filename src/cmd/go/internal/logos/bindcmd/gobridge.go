@@ -171,7 +171,11 @@ func (e *goEmitter) emitCodec(tr *TypeRef) {
 	case KindSlice:
 		if elemSize, ok := goFixedSliceWidth(tr.Elem.Kind); ok {
 			enc, dec = e.emitFixedSliceCodec(tr, goType, elemSize)
-			break
+			enc = "if w.depth >= 512 {\n\tpanic(\"wire nesting exceeds limit\")\n}\n" + enc
+			dec = "if r.depth >= 512 {\n\tpanic(\"wire nesting exceeds limit\")\n}\n" + dec
+			fmt.Fprintf(&e.codecs, "\nfunc _logosEnc%d(w *_logosWriter, v %s) {\n\t%s\n}\n\nfunc _logosDec%d(r *_logosReader) %s {\n\t%s\n}\n",
+				tr.ID, goType, enc, tr.ID, goType, dec)
+			return
 		}
 		enc = fmt.Sprintf("w.count(len(v))\nfor _, x := range v {\n\t_logosEnc%d(w, x)\n}", tr.Elem.ID)
 		mw := tr.Elem.minWireSize()
@@ -263,40 +267,83 @@ func goFixedSliceWidth(k TypeKind) (int, bool) {
 
 func (e *goEmitter) emitFixedSliceCodec(tr *TypeRef, goType string, elemSize int) (enc, dec string) {
 	elemGo := e.goType(tr.Elem.GoType)
-	var encItem, decItem string
+	if tr.Elem.Kind == KindInt8 || tr.Elem.Kind == KindUint8 {
+		enc = "n := len(v)\nif uint64(n) > 1<<31-1 || n > int(^uint(0)>>1)-4 {\n\tpanic(\"value is too large to cross the boundary\")\n}\nframe := 4 + n\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.BigEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\tcopy(w.b[start+4:], unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), n))\n}"
+		dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n)\nv := make(%s, n)\nif n > 0 {\n\tcopy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), n), raw)\n}\nreturn v", goType)
+		return enc, dec
+	}
+	if tr.Elem.Kind == KindBool {
+		enc = "n := len(v)\nif uint64(n) > 1<<31-1 || n > int(^uint(0)>>1)-4 {\n\tpanic(\"value is too large to cross the boundary\")\n}\nframe := 4 + n\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.BigEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\tcopy(w.b[start+4:], unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), n))\n}"
+		dec = fmt.Sprintf("n := r.count()\nif n > len(r.b) {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n)\nv := make(%s, n)\ni := 0\nfor ; i+8 <= n; i += 8 {\n\tif binary.LittleEndian.Uint64(raw[i:])&^0x0101010101010101 == 0 {\n\t\tcopy(unsafe.Slice((*byte)(unsafe.Pointer(&v[i])), 8), raw[i:i+8])\n\t} else {\n\t\tfor j := range 8 {\n\t\t\tv[i+j] = %s(raw[i+j] != 0)\n\t\t}\n\t}\n}\nfor ; i < n; i++ {\n\tv[i] = %s(raw[i] != 0)\n}\nreturn v", goType, elemGo, elemGo)
+		return enc, dec
+	}
+	var putExpr func(valExpr string) string
+	var getExpr func(sliceExpr string) string
+	isCheckedArch := false
+	var decStep string
 	switch tr.Elem.Kind {
-	case KindBool:
-		encItem = "if x {\n\t\t\tdst[i] = 1\n\t\t} else {\n\t\t\tdst[i] = 0\n\t\t}"
-		decItem = fmt.Sprintf("v[i] = %s(raw[i] != 0)", elemGo)
-	case KindInt8, KindUint8:
-		encItem = "dst[i] = byte(x)"
-		decItem = fmt.Sprintf("v[i] = %s(raw[i])", elemGo)
 	case KindInt16, KindUint16:
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint16(dst[i*%d:], uint16(x))", elemSize)
-		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
+		putExpr = func(s string) string { return fmt.Sprintf("uint16(%s)", s) }
+		getExpr = func(s string) string { return fmt.Sprintf("%s(binary.BigEndian.Uint16(%s))", elemGo, s) }
 	case KindInt32, KindUint32:
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint32(dst[i*%d:], uint32(x))", elemSize)
-		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
+		putExpr = func(s string) string { return fmt.Sprintf("uint32(%s)", s) }
+		getExpr = func(s string) string { return fmt.Sprintf("%s(binary.BigEndian.Uint32(%s))", elemGo, s) }
 	case KindFloat32:
 		e.imports["math"] = "math"
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint32(dst[i*%d:], math.Float32bits(float32(x)))", elemSize)
-		decItem = fmt.Sprintf("v[i] = %s(math.Float32frombits(binary.BigEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
+		putExpr = func(s string) string { return fmt.Sprintf("math.Float32bits(float32(%s))", s) }
+		getExpr = func(s string) string {
+			return fmt.Sprintf("%s(math.Float32frombits(binary.BigEndian.Uint32(%s)))", elemGo, s)
+		}
 	case KindInt64, KindUint64:
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
-		decItem = fmt.Sprintf("v[i] = %s(binary.BigEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
+		putExpr = func(s string) string { return fmt.Sprintf("uint64(%s)", s) }
+		getExpr = func(s string) string { return fmt.Sprintf("%s(binary.BigEndian.Uint64(%s))", elemGo, s) }
 	case KindInt:
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(int64(x)))", elemSize)
-		decItem = fmt.Sprintf("rawVal := int64(binary.BigEndian.Uint64(raw[i*%d:]))\n\tx := int(rawVal)\n\tif int64(x) != rawVal {\n\t\tpanic(\"int value overflows target architecture\")\n\t}\n\tv[i] = %s(x)", elemSize, elemGo)
+		putExpr = func(s string) string { return fmt.Sprintf("uint64(int64(%s))", s) }
+		getExpr = func(s string) string { return fmt.Sprintf("%s(int(int64(binary.BigEndian.Uint64(%s))))", elemGo, s) }
+		isCheckedArch = true
+		decStep = fmt.Sprintf("rawVal := int64(binary.BigEndian.Uint64(raw))\n\t\t\traw = raw[8:]\n\t\t\tx := int(rawVal)\n\t\t\tif int64(x) != rawVal {\n\t\t\t\tpanic(\"int value overflows target architecture\")\n\t\t\t}\n\t\t\tv[i] = %s(x)", elemGo)
 	case KindUint:
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
-		decItem = fmt.Sprintf("rawVal := binary.BigEndian.Uint64(raw[i*%d:])\n\tx := uint(rawVal)\n\tif uint64(x) != rawVal {\n\t\tpanic(\"uint value overflows target architecture\")\n\t}\n\tv[i] = %s(x)", elemSize, elemGo)
+		putExpr = func(s string) string { return fmt.Sprintf("uint64(%s)", s) }
+		getExpr = func(s string) string { return fmt.Sprintf("%s(uint(binary.BigEndian.Uint64(%s)))", elemGo, s) }
+		isCheckedArch = true
+		decStep = fmt.Sprintf("rawVal := binary.BigEndian.Uint64(raw)\n\t\t\traw = raw[8:]\n\t\t\tx := uint(rawVal)\n\t\t\tif uint64(x) != rawVal {\n\t\t\t\tpanic(\"uint value overflows target architecture\")\n\t\t\t}\n\t\t\tv[i] = %s(x)", elemGo)
 	case KindFloat64:
 		e.imports["math"] = "math"
-		encItem = fmt.Sprintf("binary.BigEndian.PutUint64(dst[i*%d:], math.Float64bits(float64(x)))", elemSize)
-		decItem = fmt.Sprintf("v[i] = %s(math.Float64frombits(binary.BigEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
+		putExpr = func(s string) string { return fmt.Sprintf("math.Float64bits(float64(%s))", s) }
+		getExpr = func(s string) string {
+			return fmt.Sprintf("%s(math.Float64frombits(binary.BigEndian.Uint64(%s)))", elemGo, s)
+		}
 	}
-	enc = fmt.Sprintf("w.count(len(v))\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tstart := len(w.b)\n\tif cap(w.b)-start < need {\n\t\tnb := make([]byte, start+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t} else {\n\t\tw.b = w.b[:start+need]\n\t}\n\tdst := w.b[start : start+need]\n\tfor i, x := range v {\n\t\t%s\n\t}\n}", elemSize, encItem)
-	dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n * %d)\nv := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn v", elemSize, elemSize, goType, decItem)
+	putFn := "PutUint64"
+	switch elemSize {
+	case 2:
+		putFn = "PutUint16"
+	case 4:
+		putFn = "PutUint32"
+	}
+	b4 := elemSize * 4
+	encLoop := fmt.Sprintf(
+		"dst := w.b[start+4 : start+frame]\n\ti := 0\n\tfor ; i+4 <= n; i += 4 {\n\t\td := dst[i*%[1]d : i*%[1]d+%[2]d]\n\t\ts := v[i : i+4]\n\t\tbinary.BigEndian.%[3]s(d[0:%[1]d], %[4]s)\n\t\tbinary.BigEndian.%[3]s(d[%[1]d:%[5]d], %[6]s)\n\t\tbinary.BigEndian.%[3]s(d[%[5]d:%[7]d], %[8]s)\n\t\tbinary.BigEndian.%[3]s(d[%[7]d:%[2]d], %[9]s)\n\t}\n\tfor ; i < n; i++ {\n\t\tbinary.BigEndian.%[3]s(dst[i*%[1]d:], %[10]s)\n\t}",
+		elemSize, b4, putFn,
+		putExpr("s[0]"), elemSize*2, putExpr("s[1]"), elemSize*3, putExpr("s[2]"), putExpr("s[3]"),
+		putExpr("v[i]"),
+	)
+	enc = fmt.Sprintf("n := len(v)\nif uint64(n) > 1<<31-1 || n > (int(^uint(0)>>1)-4)/%d {\n\tpanic(\"value is too large to cross the boundary\")\n}\nframe := 4 + n*%d\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.BigEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\t%s\n}", elemSize, elemSize, encLoop)
+
+	unrolledDec := fmt.Sprintf(
+		"i := 0\n\tfor ; i+4 <= n; i += 4 {\n\t\td := raw[i*%[1]d : i*%[1]d+%[2]d]\n\t\ts := v[i : i+4]\n\t\ts[0] = %[3]s\n\t\ts[1] = %[4]s\n\t\ts[2] = %[5]s\n\t\ts[3] = %[6]s\n\t}\n\tfor ; i < n; i++ {\n\t\tv[i] = %[7]s\n\t}",
+		elemSize, b4,
+		getExpr(fmt.Sprintf("d[0:%d]", elemSize)),
+		getExpr(fmt.Sprintf("d[%d:%d]", elemSize, elemSize*2)),
+		getExpr(fmt.Sprintf("d[%d:%d]", elemSize*2, elemSize*3)),
+		getExpr(fmt.Sprintf("d[%d:%d]", elemSize*3, b4)),
+		getExpr(fmt.Sprintf("raw[i*%d:]", elemSize)),
+	)
+	if isCheckedArch {
+		dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n * %d)\nv := make(%s, n)\nif n > 0 {\n\tif unsafe.Sizeof(int(0)) == 8 {\n\t\t%s\n\t} else {\n\t\tfor i := range v {\n\t\t\t%s\n\t\t}\n\t}\n}\nreturn v", elemSize, elemSize, goType, unrolledDec, decStep)
+	} else {
+		dec = fmt.Sprintf("n := r.count()\nif n > len(r.b)/%d {\n\tpanic(\"truncated FFI reply\")\n}\nraw := r.take(n * %d)\nv := make(%s, n)\nif n > 0 {\n\t%s\n}\nreturn v", elemSize, elemSize, goType, unrolledDec)
+	}
 	return enc, dec
 }
 

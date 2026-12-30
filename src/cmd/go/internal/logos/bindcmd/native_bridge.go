@@ -75,10 +75,20 @@ func (bg *bridgeGen) ensureCodec(t *bindType) int {
 	bg.codecIDs[t.Key] = id
 	goType := bg.schema.goTypeString(t)
 	encBody, decBody := bg.codecBodies(t, goType)
-	if t.Kind == kindNonNilPtr {
+	isFixedLeafSlice := t.Kind == kindSlice && t.Elem != nil && func() bool { _, ok := nativeFixedSliceWidth(t.Elem.Kind); return ok }()
+	isScalarLeaf := false
+	switch t.Kind {
+	case kindBool, kindInt8, kindUint8, kindInt16, kindUint16, kindInt32, kindUint32, kindInt64, kindUint64, kindInt, kindUint, kindFloat32, kindFloat64, kindString, kindBytes, kindHandle:
+		isScalarLeaf = true
+	}
+	switch {
+	case t.Kind == kindNonNilPtr || isFixedLeafSlice:
 		fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\n%s\n}\n", id, goType, encBody)
 		fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\n%s\n}\n", id, goType, decBody)
-	} else {
+	case isScalarLeaf:
+		fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\nif w.depth >= logosMaxWireDepth {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\n%s\n}\n", id, goType, encBody)
+		fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\nif r.depth >= logosMaxWireDepth {\n\tvar z %s\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\n%s\n}\n", id, goType, goType, decBody)
+	default:
 		fmt.Fprintf(&bg.codecs, "\nfunc logosEnc%d(w *logosWireWriter, v %s) (int32, string) {\nif !w.enter() {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer w.leave()\n%s\n}\n", id, goType, encBody)
 		fmt.Fprintf(&bg.codecs, "\nfunc logosDec%d(r *logosWireReader) (%s, int32, string) {\nif !r.enter() {\n\tvar z %s\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\ndefer r.leave()\n%s\n}\n", id, goType, goType, decBody)
 	}
@@ -249,38 +259,46 @@ func nativeFixedSliceWidth(k typeKind) (int, bool) {
 
 func (bg *bridgeGen) emitNativeFixedSliceCodec(t *bindType, goType string, elemSize int) (enc, dec string) {
 	elemGo := bg.schema.goTypeString(t.Elem)
-	var encItem, decItem string
-	switch t.Elem.Kind {
-	case kindBool:
-		encItem = "if x {\n\t\t\tdst[i] = 1\n\t\t} else {\n\t\t\tdst[i] = 0\n\t\t}"
-		decItem = fmt.Sprintf("b := raw[i]\n\tif b > 1 {\n\t\treturn z, logosStatusWire, \"invalid bool byte\"\n\t}\n\tout[i] = %s(b != 0)", elemGo)
-	case kindInt8, kindUint8:
-		encItem = "dst[i] = uint8(x)"
-		decItem = fmt.Sprintf("out[i] = %s(raw[i])", elemGo)
-	case kindInt16, kindUint16:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint16(dst[i*%d:], uint16(x))", elemSize)
-		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint16(raw[i*%d:]))", elemGo, elemSize)
-	case kindInt32, kindUint32:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint32(dst[i*%d:], uint32(x))", elemSize)
-		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint32(raw[i*%d:]))", elemGo, elemSize)
-	case kindFloat32:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint32(dst[i*%d:], math.Float32bits(float32(x)))", elemSize)
-		decItem = fmt.Sprintf("out[i] = %s(math.Float32frombits(binary.LittleEndian.Uint32(raw[i*%d:])))", elemGo, elemSize)
-	case kindInt64, kindUint64:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
-		decItem = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint64(raw[i*%d:]))", elemGo, elemSize)
-	case kindInt:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(int64(x)))", elemSize)
-		decItem = fmt.Sprintf("s := int64(binary.LittleEndian.Uint64(raw[i*%d:]))\n\tif int64(int(s)) != s {\n\t\treturn z, logosStatusWire, \"int overflow on target architecture\"\n\t}\n\tout[i] = %s(int(s))", elemSize, elemGo)
-	case kindUint:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], uint64(x))", elemSize)
-		decItem = fmt.Sprintf("x := binary.LittleEndian.Uint64(raw[i*%d:])\n\tif uint64(uint(x)) != x {\n\t\treturn z, logosStatusWire, \"uint overflow on target architecture\"\n\t}\n\tout[i] = %s(uint(x))", elemSize, elemGo)
-	case kindFloat64:
-		encItem = fmt.Sprintf("binary.LittleEndian.PutUint64(dst[i*%d:], math.Float64bits(float64(x)))", elemSize)
-		decItem = fmt.Sprintf("out[i] = %s(math.Float64frombits(binary.LittleEndian.Uint64(raw[i*%d:])))", elemGo, elemSize)
+	if t.Elem.Kind == kindBool {
+		enc = "n := len(v)\nif w.depth >= logosMaxWireDepth || (n > 0 && w.depth+1 >= logosMaxWireDepth) {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\nif uint64(n) > logosMaxWireLen || n > int(^uint(0)>>1)-4 {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nframe := 4 + n\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.LittleEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\tcopy(w.b[start+4:], unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), n))\n}\nreturn 0, \"\""
+		dec = fmt.Sprintf("var z %s\nif r.depth >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > 0 && r.depth+1 >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nif n > len(r.b) {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\ni := 0\nfor ; i+8 <= n; i += 8 {\n\tif binary.LittleEndian.Uint64(raw[i:])&^0x0101010101010101 != 0 {\n\t\treturn z, logosStatusWire, \"invalid bool byte\"\n\t}\n}\nfor ; i < n; i++ {\n\tif raw[i] > 1 {\n\t\treturn z, logosStatusWire, \"invalid bool byte\"\n\t}\n}\nout := make(%s, n)\nif n > 0 {\n\tcopy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), n), raw)\n}\nreturn out, 0, \"\"", goType, goType)
+		return enc, dec
 	}
-	enc = fmt.Sprintf("if len(v) > 0 && w.depth >= logosMaxWireDepth {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\nif !w.count(len(v)) {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nif len(v) > 0 {\n\tneed := len(v) * %d\n\tstart := len(w.b)\n\tif cap(w.b)-start < need {\n\t\tnb := make([]byte, start+need)\n\t\tcopy(nb, w.b)\n\t\tw.b = nb\n\t} else {\n\t\tw.b = w.b[:start+need]\n\t}\n\tdst := w.b[start : start+need]\n\tfor i, x := range v {\n\t\t%s\n\t}\n}\nreturn 0, \"\"", elemSize, encItem)
-	dec = fmt.Sprintf("var z %s\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > 0 && r.depth >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nif n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n * %d)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nfor i := range n {\n\t%s\n}\nreturn out, 0, \"\"", goType, elemSize, elemSize, goType, decItem)
+	if t.Elem.Kind == kindInt8 || t.Elem.Kind == kindUint8 {
+		enc = "n := len(v)\nif w.depth >= logosMaxWireDepth || (n > 0 && w.depth+1 >= logosMaxWireDepth) {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\nif uint64(n) > logosMaxWireLen || n > int(^uint(0)>>1)-4 {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nframe := 4 + n\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.LittleEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\tcopy(w.b[start+4:], unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), n))\n}\nreturn 0, \"\""
+		dec = fmt.Sprintf("var z %s\nif r.depth >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > 0 && r.depth+1 >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nif n > len(r.b) {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nraw, ok := r.take(n)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nif n > 0 {\n\tcopy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), n), raw)\n}\nreturn out, 0, \"\"", goType, goType)
+		return enc, dec
+	}
+	bulkCond := "logosIsLittleEndian()"
+	if t.Elem.Kind == kindInt || t.Elem.Kind == kindUint {
+		bulkCond = "logosIsLittleEndian() && unsafe.Sizeof(int(0)) == 8"
+	}
+	var encStep, decStep string
+	switch t.Elem.Kind {
+	case kindInt16, kindUint16:
+		encStep = "binary.LittleEndian.PutUint16(dst, uint16(x))\n\t\t\tdst = dst[2:]"
+		decStep = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint16(raw))\n\t\traw = raw[2:]", elemGo)
+	case kindInt32, kindUint32:
+		encStep = "binary.LittleEndian.PutUint32(dst, uint32(x))\n\t\t\tdst = dst[4:]"
+		decStep = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint32(raw))\n\t\traw = raw[4:]", elemGo)
+	case kindFloat32:
+		encStep = "binary.LittleEndian.PutUint32(dst, math.Float32bits(float32(x)))\n\t\t\tdst = dst[4:]"
+		decStep = fmt.Sprintf("out[i] = %s(math.Float32frombits(binary.LittleEndian.Uint32(raw)))\n\t\traw = raw[4:]", elemGo)
+	case kindInt64, kindUint64:
+		encStep = "binary.LittleEndian.PutUint64(dst, uint64(x))\n\t\t\tdst = dst[8:]"
+		decStep = fmt.Sprintf("out[i] = %s(binary.LittleEndian.Uint64(raw))\n\t\traw = raw[8:]", elemGo)
+	case kindInt:
+		encStep = "binary.LittleEndian.PutUint64(dst, uint64(int64(x)))\n\t\t\tdst = dst[8:]"
+		decStep = fmt.Sprintf("s := int64(binary.LittleEndian.Uint64(raw))\n\t\traw = raw[8:]\n\t\tif int64(int(s)) != s {\n\t\t\treturn z, logosStatusWire, \"int overflow on target architecture\"\n\t\t}\n\t\tout[i] = %s(int(s))", elemGo)
+	case kindUint:
+		encStep = "binary.LittleEndian.PutUint64(dst, uint64(x))\n\t\t\tdst = dst[8:]"
+		decStep = fmt.Sprintf("x := binary.LittleEndian.Uint64(raw)\n\t\traw = raw[8:]\n\t\tif uint64(uint(x)) != x {\n\t\t\treturn z, logosStatusWire, \"uint overflow on target architecture\"\n\t\t}\n\t\tout[i] = %s(uint(x))", elemGo)
+	case kindFloat64:
+		encStep = "binary.LittleEndian.PutUint64(dst, math.Float64bits(float64(x)))\n\t\t\tdst = dst[8:]"
+		decStep = fmt.Sprintf("out[i] = %s(math.Float64frombits(binary.LittleEndian.Uint64(raw)))\n\t\traw = raw[8:]", elemGo)
+	}
+	enc = fmt.Sprintf("n := len(v)\nif w.depth >= logosMaxWireDepth || (n > 0 && w.depth+1 >= logosMaxWireDepth) {\n\treturn logosStatusWire, \"wire nesting exceeds limit\"\n}\nif uint64(n) > logosMaxWireLen || n > (int(^uint(0)>>1)-4)/%d {\n\treturn logosStatusWire, \"slice exceeds wire limit\"\n}\nneed := n * %d\nframe := 4 + need\nstart := len(w.b)\nif cap(w.b)-start < frame {\n\tnextCap := start + frame\n\tif doubled := cap(w.b) * 2; doubled > nextCap {\n\t\tnextCap = doubled\n\t}\n\tnb := make([]byte, start+frame, nextCap)\n\tcopy(nb, w.b)\n\tw.b = nb\n} else {\n\tw.b = w.b[:start+frame]\n}\nbinary.LittleEndian.PutUint32(w.b[start:], uint32(n))\nif n > 0 {\n\tdst := w.b[start+4 : start+frame]\n\tif %s {\n\t\tcopy(dst, unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(v))), need))\n\t} else {\n\t\tfor _, x := range v {\n\t\t\t%s\n\t\t}\n\t}\n}\nreturn 0, \"\"", elemSize, elemSize, bulkCond, encStep)
+	dec = fmt.Sprintf("var z %s\nif r.depth >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nn, ok := r.count()\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice length\"\n}\nif n > 0 && r.depth+1 >= logosMaxWireDepth {\n\treturn z, logosStatusWire, \"wire nesting exceeds limit\"\n}\nif n > len(r.b)/%d {\n\treturn z, logosStatusWire, \"slice count exceeds wire payload\"\n}\nneed := n * %d\nraw, ok := r.take(need)\nif !ok {\n\treturn z, logosStatusWire, \"truncated slice payload\"\n}\nout := make(%s, n)\nif n > 0 {\n\tif %s {\n\t\tcopy(unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(out))), need), raw)\n\t} else {\n\t\tfor i := range out {\n\t\t\t%s\n\t\t}\n\t}\n}\nreturn out, 0, \"\"", goType, elemSize, elemSize, goType, bulkCond, decStep)
 	return enc, dec
 }
 
@@ -676,6 +694,11 @@ func (r *logosWireReader) count() (int, bool) {
 
 func (r *logosWireReader) end() bool {
 	return len(r.b) == 0
+}
+
+func logosIsLittleEndian() bool {
+	var v uint16 = 1
+	return *(*byte)(unsafe.Pointer(&v)) == 1
 }
 
 // 16-shard ABA-safe generation-checked handle table.
