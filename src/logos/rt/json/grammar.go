@@ -11,6 +11,7 @@ const maxDepth = 10000
 const (
 	strEscaped = 1 << iota
 	strHigh
+	strInvalidUTF8
 )
 
 var valueStart = buildValueStart()
@@ -105,6 +106,11 @@ func skipEscape(data []byte, j int) int {
 }
 
 func scanString(data []byte, i int) (end, flags int) {
+	end, flags = scanStringChecked(data, i)
+	return end, flags & (strEscaped | strHigh)
+}
+
+func scanStringChecked(data []byte, i int) (end, flags int) {
 	j := i + 1
 	for j < len(data) {
 		j += indexStringSpecialBytes(data[j:])
@@ -121,21 +127,97 @@ func scanString(data []byte, i int) (end, flags int) {
 				return -1, 0
 			}
 			j++
+			if len(data)-j >= swarWordLen {
+				if m := swarStringSpecialMask(leUint64Bytes(data[j:])); m != 0 {
+					j += swarFirstByte(m)
+					c = data[j]
+					if c == '"' {
+						return j + 1, flags
+					}
+					if c == '\\' {
+						flags |= strEscaped
+						if j = skipEscape(data, j); j < 0 {
+							return -1, 0
+						}
+						j++
+					}
+				} else {
+					j += swarWordLen
+				}
+			}
 		case c < 0x20:
 			return -1, 0
 		default:
 			flags |= strHigh
-			j++
-			for j < len(data) && data[j] >= utf8.RuneSelf {
-				j++
+			for {
+				for j < len(data) && data[j] >= utf8.RuneSelf {
+					size := validHighRuneLen(data[j:])
+					if size == 0 {
+						flags |= strInvalidUTF8
+						j++
+						continue
+					}
+					j += size
+				}
+				bridgeEnd := min(len(data), j+utf8ASCIIBridge)
+				stoppedSpecial := false
+				for j < bridgeEnd {
+					b := data[j]
+					if b >= utf8.RuneSelf {
+						break
+					}
+					if b == '"' {
+						return j + 1, flags
+					}
+					if b == '\\' || b < 0x20 {
+						stoppedSpecial = true
+						break
+					}
+					j++
+				}
+				if stoppedSpecial || j >= len(data) || data[j] < utf8.RuneSelf {
+					break
+				}
 			}
 		}
 	}
 	return -1, 0
 }
 
+func scanStringEnd(data []byte, i int) int {
+	j := i + 1
+	for j < len(data) {
+		j += indexStringSpecialBytes(data[j:])
+		if j >= len(data) {
+			return -1
+		}
+		c := data[j]
+		switch {
+		case c == '"':
+			return j + 1
+		case c == '\\':
+			if j = skipEscape(data, j); j < 0 {
+				return -1
+			}
+			j++
+		case c < 0x20:
+			return -1
+		default:
+			j++
+			for j < len(data) && data[j] >= utf8.RuneSelf {
+				j++
+			}
+		}
+	}
+	return -1
+}
+
 func plainBody(body []byte, flags int) bool {
 	return flags == 0 || (flags == strHigh && utf8.Valid(body))
+}
+
+func plainBodyChecked(flags int) bool {
+	return flags&(strEscaped|strInvalidUTF8) == 0
 }
 
 func scanIntPart(data []byte, i int) int {
@@ -214,8 +296,7 @@ func scanValue(data []byte, i, depth int) int {
 	}
 	switch valueStart[data[i]] {
 	case '"':
-		end, _ := scanString(data, i)
-		return end
+		return scanStringEnd(data, i)
 	case '{':
 		return scanObject(data, i, depth+1)
 	case '[':
@@ -258,7 +339,7 @@ func scanMember(data []byte, i, depth int) int {
 	if i >= len(data) || data[i] != '"' {
 		return -1
 	}
-	end, _ := scanString(data, i)
+	end := scanStringEnd(data, i)
 	if end < 0 {
 		return -1
 	}

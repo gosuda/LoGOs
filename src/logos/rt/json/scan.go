@@ -163,7 +163,7 @@ func (s *Scanner) scalar() byte {
 	}
 	end := 0
 	if s.data[i] == '"' {
-		end, s.flags = scanString(s.data, i)
+		end, s.flags = scanStringChecked(s.data, i)
 	} else {
 		end = scanValue(s.data, i, s.depth)
 	}
@@ -178,7 +178,7 @@ func (s *Scanner) scalar() byte {
 
 func (s *Scanner) stringBody() string {
 	body := s.data[s.start+1 : s.end-1]
-	if plainBody(body, s.flags) {
+	if plainBodyChecked(s.flags) {
 		return string(body)
 	}
 	out, _ := appendUnquoted(make([]byte, 0, len(body)), body)
@@ -235,7 +235,7 @@ func (s *Scanner) closeObject(i int) {
 
 func (s *Scanner) setKey(start, end, flags int) {
 	body := s.data[start+1 : end-1]
-	if plainBody(body, flags) {
+	if plainBodyChecked(flags) {
 		s.key = unsafeString(body)
 		return
 	}
@@ -244,22 +244,42 @@ func (s *Scanner) setKey(start, end, flags int) {
 }
 
 func (s *Scanner) member(i int) bool {
-	if i >= len(s.data) || s.data[i] != '"' {
+	data := s.data
+	if i >= len(data) || data[i] != '"' {
 		s.fail()
 		return false
 	}
-	end, flags := scanString(s.data, i)
+	kStart := i + 1
+	limit := min(len(data), kStart+16)
+	for p := kStart; p < limit; p++ {
+		c := data[p]
+		if c == '"' {
+			j := skipSpace(data, p+1)
+			if j >= len(data) || data[j] != ':' {
+				s.fail()
+				return false
+			}
+			s.key = unsafeString(data[kStart:p])
+			s.pos = skipSpace(data, j+1)
+			s.state = stateMember
+			return true
+		}
+		if c < 0x20 || c == '\\' || c >= utf8.RuneSelf {
+			break
+		}
+	}
+	end, flags := scanStringChecked(data, i)
 	if end < 0 {
 		s.fail()
 		return false
 	}
-	j := skipSpace(s.data, end)
-	if j >= len(s.data) || s.data[j] != ':' {
+	j := skipSpace(data, end)
+	if j >= len(data) || data[j] != ':' {
 		s.fail()
 		return false
 	}
 	s.setKey(i, end, flags)
-	s.pos = skipSpace(s.data, j+1)
+	s.pos = skipSpace(data, j+1)
 	s.state = stateMember
 	return true
 }

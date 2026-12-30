@@ -114,24 +114,45 @@ func classifyMulti(s string, i int) (kind int, r rune, size int) {
 	if c >= 0xC2 && c <= 0xDF && i+1 < len(s) && s[i+1]^0x80 < 0x40 {
 		return multiClean, 0, 2
 	}
-	if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) && i+2 < len(s) && s[i+1]^0x80 < 0x40 && s[i+2]^0x80 < 0x40 {
-		if c != 0xE2 || s[i+1] != 0x80 || (s[i+2] != 0xA8 && s[i+2] != 0xA9) {
+	if ((c >= 0xE1 && c <= 0xEC) || c >= 0xEE) && c <= 0xEF && i+2 < len(s) && ((s[i+1]^0x80)|(s[i+2]^0x80)) < 0x40 {
+		if c != 0xE2 || s[i+1] != 0x80 || (s[i+2]&^1) != 0xA8 {
 			return multiClean, 0, 3
 		}
+		return multiSeparator, 0x2000 | rune(s[i+2]&0x3F), 3
 	}
-	r, size = utf8.DecodeRuneInString(s[i:])
+	return classifyMultiRare(s, i, c)
+}
+
+func classifyMultiRare(s string, i int, c byte) (kind int, r rune, size int) {
 	switch {
-	case r == utf8.RuneError && size == 1:
-		return multiInvalid, r, size
-	case r == '\u2028' || r == '\u2029':
-		return multiSeparator, r, size
+	case c == 0xE0:
+		if i+2 < len(s) && s[i+1] >= 0xA0 && s[i+1] <= 0xBF && s[i+2]^0x80 < 0x40 {
+			return multiClean, 0, 3
+		}
+	case c == 0xED:
+		if i+2 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9F && s[i+2]^0x80 < 0x40 {
+			return multiClean, 0, 3
+		}
+	case c == 0xF0:
+		if i+3 < len(s) && s[i+1] >= 0x90 && s[i+1] <= 0xBF && ((s[i+2]^0x80)|(s[i+3]^0x80)) < 0x40 {
+			return multiClean, 0, 4
+		}
+	case c >= 0xF1 && c <= 0xF3:
+		if i+3 < len(s) && ((s[i+1]^0x80)|(s[i+2]^0x80)|(s[i+3]^0x80)) < 0x40 {
+			return multiClean, 0, 4
+		}
+	case c == 0xF4:
+		if i+3 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x8F && ((s[i+2]^0x80)|(s[i+3]^0x80)) < 0x40 {
+			return multiClean, 0, 4
+		}
 	}
-	return multiClean, r, size
+	return multiInvalid, utf8.RuneError, 1
 }
 
 const (
-	sparseSkip    = 32
-	sparseRunSkip = 128
+	sparseSkip      = 32
+	sparseRunSkip   = 128
+	utf8ASCIIBridge = 16
 )
 
 func extraLen(s string, ascii *[utf8.RuneSelf]uint8, multi *[multiKinds]int) int {
@@ -154,10 +175,26 @@ func extraLen(s string, ascii *[utf8.RuneSelf]uint8, multi *[multiKinds]int) int
 			}
 			continue
 		}
-		for i < len(s) && s[i] >= utf8.RuneSelf {
-			kind, _, size := classifyMulti(s, i)
-			n += multi[kind]
-			i += size
+		for {
+			for i < len(s) && s[i] >= utf8.RuneSelf {
+				kind, _, size := classifyMulti(s, i)
+				n += multi[kind]
+				i += size
+			}
+			bridgeEnd := min(len(s), i+utf8ASCIIBridge)
+			for i < bridgeEnd {
+				c := s[i]
+				if c >= utf8.RuneSelf {
+					break
+				}
+				if ascii[c] != 0 {
+					n += int(ascii[c])
+				}
+				i++
+			}
+			if i >= len(s) || s[i] < utf8.RuneSelf {
+				break
+			}
 		}
 	}
 	return n
@@ -172,12 +209,28 @@ func nextEscape(s string, i int) int {
 		if s[i] < utf8.RuneSelf {
 			return i
 		}
-		for i < len(s) && s[i] >= utf8.RuneSelf {
-			kind, _, size := classifyMulti(s, i)
-			if kind != multiClean {
-				return i
+		for {
+			for i < len(s) && s[i] >= utf8.RuneSelf {
+				kind, _, size := classifyMulti(s, i)
+				if kind != multiClean {
+					return i
+				}
+				i += size
 			}
-			i += size
+			bridgeEnd := min(len(s), i+utf8ASCIIBridge)
+			for i < bridgeEnd {
+				c := s[i]
+				if c >= utf8.RuneSelf {
+					break
+				}
+				if escapeExtra[c] != 0 {
+					return i
+				}
+				i++
+			}
+			if i >= len(s) || s[i] < utf8.RuneSelf {
+				break
+			}
 		}
 	}
 	return len(s)
@@ -241,6 +294,10 @@ func AppendEscaped(dst []byte, s string) []byte {
 	if i == len(s) {
 		return append(dst, s...)
 	}
+	return appendEscapedFrom(dst, s, i)
+}
+
+func appendEscapedFrom(dst []byte, s string, i int) []byte {
 	start := 0
 	for i < len(s) {
 		if i > start {
@@ -259,6 +316,18 @@ func AppendEscaped(dst []byte, s string) []byte {
 			i += size
 		}
 		start = i
+		if len(s)-i >= swarWordLen {
+			if m := swarEscapeHTMLMask(leUint64String(s[i:])); m != 0 {
+				cand := i + swarFirstByte(m)
+				if s[cand] < utf8.RuneSelf {
+					i = cand
+					continue
+				}
+				i = nextEscape(s, cand)
+				continue
+			}
+			i += swarWordLen
+		}
 		i = nextEscape(s, i)
 	}
 	if start < len(s) {
