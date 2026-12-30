@@ -453,9 +453,11 @@ const (
 	// Boxed T? options lower to logos/rt.Option[T].
 	optAssignDirect    = comptime.AssignableTo[int?, rt.Option[int]]()
 	optAssignReverse   = comptime.AssignableTo[rt.Option[int], int?]()
-	optAssignSlice     = comptime.AssignableTo[[]int?, []rt.Option[int]]()
+	optAssignSlice     = comptime.AssignableTo[[](int?), []rt.Option[int]]()
+	optOfSliceAssign   = comptime.AssignableTo[[]int?, rt.Option[[]int]]()
 	optAssignGeneric   = comptime.AssignableTo[Box[int?], Box[rt.Option[int]]]()
-	optConvPtr         = comptime.ConvertibleTo[*int?, *rt.Option[int]]()
+	optConvPtr         = comptime.ConvertibleTo[*(int?), *rt.Option[int]]()
+	bareOptAssignPtr   = comptime.AssignableTo[*int?, *int]()
 	bareOptNotRtOption = comptime.AssignableTo[*int?, rt.Option[*int]]()
 )
 
@@ -506,8 +508,10 @@ func checkBlockScopedConvertible() (bool, bool, bool) {
 		"optAssignDirect":    true,
 		"optAssignReverse":   true,
 		"optAssignSlice":     true,
+		"optOfSliceAssign":   true,
 		"optAssignGeneric":   true,
 		"optConvPtr":         true,
+		"bareOptAssignPtr":   true,
 		"bareOptNotRtOption": false,
 	}
 	for name, want := range wantConsts {
