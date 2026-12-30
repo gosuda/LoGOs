@@ -560,8 +560,11 @@ const (
 	logosStatusPanic int32 = 2
 	logosStatusHandle int32 = 3
 	logosStatusWire int32 = 4
+	logosMaxWireLen = 1<<31 - 1
+	logosMaxWireDepth = 512
 )
-type logosWireWriter struct{ b []byte }
+func logosIsLittleEndian() bool { return true }
+type logosWireWriter struct{ b []byte; depth int }
 func (*logosWireWriter) enter() bool { return true }
 func (*logosWireWriter) leave() {}
 func (*logosWireWriter) trackHandle(uint64, int) {}
@@ -573,7 +576,7 @@ func (*logosWireWriter) u16(uint16) {}
 func (*logosWireWriter) u32(uint32) {}
 func (*logosWireWriter) u64(uint64) {}
 func (*logosWireWriter) count(int) bool { return true }
-type logosWireReader struct{ b []byte }
+type logosWireReader struct{ b []byte; depth int }
 func (*logosWireReader) enter() bool { return true }
 func (*logosWireReader) leave() {}
 func (*logosWireReader) take(int) ([]byte, bool) { return nil, true }
