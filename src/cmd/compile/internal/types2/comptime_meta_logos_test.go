@@ -398,3 +398,147 @@ func badRatio() int { return ratio[One]() }
 		t.Fatalf("expected specialization ratio[One]() to reject a zero divisor, got %v", err)
 	}
 }
+
+type mapImporter map[string]*Package
+
+func (m mapImporter) Import(path string) (*Package, error) {
+	return m[path], nil
+}
+
+func TestComptimeMetaReviewRegressions(t *testing.T) {
+	const rtSrc = `package rt
+
+type Option[T any] struct {
+	Value   T
+	Present bool
+}
+`
+	rtFile, err := syntax.Parse(syntax.NewFileBase("rt.go"), strings.NewReader(rtSrc), nil, nil, 0)
+	if err != nil {
+		t.Fatalf("parse logos/rt: %v", err)
+	}
+	rtConf := Config{}
+	rtPkg, err := rtConf.Check("logos/rt", []*syntax.File{rtFile}, nil)
+	if err != nil {
+		t.Fatalf("check logos/rt: %v", err)
+	}
+
+	const src = `package rev
+
+import (
+	"comptime"
+	"logos/rt"
+)
+
+type Box[T any] struct {
+	V T
+}
+
+type NamedIfaceA interface {
+	M() int
+}
+
+type NamedIfaceB interface {
+	M() int
+}
+
+const (
+	// Structurally identical unnamed non-empty interface literals share one runtime descriptor.
+	unnamedSliceAssign = comptime.AssignableTo[[]interface{ M() int }, []interface{ M() int }]()
+	unnamedSliceConv   = comptime.ConvertibleTo[[]interface{ M() int }, []interface{ M() int }]()
+	unnamedPtrConv     = comptime.ConvertibleTo[*interface{ M() int }, *interface{ M() int }]()
+	unnamedSigImpl     = comptime.Implements[interface{ Take(interface{ M() int }) }, interface{ Take(interface{ M() int }) }]()
+	namedPtrNoConv     = comptime.ConvertibleTo[*NamedIfaceA, *NamedIfaceB]()
+
+	// Boxed T? options lower to logos/rt.Option[T].
+	optAssignDirect    = comptime.AssignableTo[int?, rt.Option[int]]()
+	optAssignReverse   = comptime.AssignableTo[rt.Option[int], int?]()
+	optAssignSlice     = comptime.AssignableTo[[]int?, []rt.Option[int]]()
+	optAssignGeneric   = comptime.AssignableTo[Box[int?], Box[rt.Option[int]]]()
+	optConvPtr         = comptime.ConvertibleTo[*int?, *rt.Option[int]]()
+	bareOptNotRtOption = comptime.AssignableTo[*int?, rt.Option[*int]]()
+)
+
+func checkBlockScopedConvertible() (bool, bool, bool) {
+	type LocalA int
+	var convSlice, assignSlice, convGeneric bool
+	{
+		type LocalT int
+		type Holder1 = []LocalT
+		type Gen1 = []Box[LocalT]
+		{
+			type LocalT int
+			convSlice = comptime.ConvertibleTo[Holder1, []LocalT]()
+			assignSlice = comptime.AssignableTo[Holder1, []LocalT]()
+			convGeneric = comptime.ConvertibleTo[Gen1, []Box[LocalT]]()
+		}
+	}
+	_ = LocalA(0)
+	return convSlice, assignSlice, convGeneric
+}
+`
+	f, err := syntax.Parse(syntax.NewFileBase("rev.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("parse rev.lgo: %v", err)
+	}
+	info := &Info{
+		Types:     make(map[syntax.Expr]TypeAndValue),
+		Defs:      make(map[*syntax.Name]Object),
+		Uses:      make(map[*syntax.Name]Object),
+		Implicits: make(map[syntax.Node]Object),
+		Scopes:    make(map[syntax.Node]*Scope),
+		Instances: make(map[*syntax.Name]Instance),
+	}
+	conf := Config{
+		Logos:    true,
+		Importer: mapImporter{"logos/rt": rtPkg},
+	}
+	pkg, err := conf.Check("example.com/app/rev", []*syntax.File{f}, info)
+	if err != nil {
+		t.Fatalf("check rev.lgo: %v", err)
+	}
+	wantConsts := map[string]bool{
+		"unnamedSliceAssign": true,
+		"unnamedSliceConv":   true,
+		"unnamedPtrConv":     true,
+		"unnamedSigImpl":     true,
+		"namedPtrNoConv":     false,
+		"optAssignDirect":    true,
+		"optAssignReverse":   true,
+		"optAssignSlice":     true,
+		"optAssignGeneric":   true,
+		"optConvPtr":         true,
+		"bareOptNotRtOption": false,
+	}
+	for name, want := range wantConsts {
+		obj, ok := pkg.Scope().Lookup(name).(*Const)
+		if !ok || obj == nil {
+			t.Fatalf("missing const %s", name)
+		}
+		if got := constant.BoolVal(obj.Val()); got != want {
+			t.Errorf("const %s = %v, want %v", name, got, want)
+		}
+	}
+
+	var gotBlockVals []bool
+	syntax.Inspect(f, func(n syntax.Node) bool {
+		as, ok := n.(*syntax.AssignStmt)
+		if !ok || as.Op != 0 {
+			return true
+		}
+		if id, ok := as.Lhs.(*syntax.Name); ok {
+			switch id.Value {
+			case "convSlice", "assignSlice", "convGeneric":
+				tv, ok := info.Types[as.Rhs]
+				if !ok || tv.Value == nil {
+					t.Fatalf("expected constant RHS for %s", id.Value)
+				}
+				gotBlockVals = append(gotBlockVals, constant.BoolVal(tv.Value))
+			}
+		}
+		return true
+	})
+	if len(gotBlockVals) != 3 || !gotBlockVals[0] || gotBlockVals[1] || gotBlockVals[2] {
+		t.Fatalf("block-scoped [convSlice, assignSlice, convGeneric] = %v, want [true, false, false]", gotBlockVals)
+	}
+}

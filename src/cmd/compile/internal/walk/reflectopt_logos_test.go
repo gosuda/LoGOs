@@ -144,3 +144,53 @@ func TestReflectOptFieldByNameBFSAndRelations(t *testing.T) {
 		t.Fatalf("logosExtractFixedAddrLval(&localOuter.Top) = (%+v, %v, %v)", lval, typ, ok)
 	}
 }
+
+func TestReflectOptAssignListAndBlockScopedRelations(t *testing.T) {
+	fn := regionTestFn()
+	defer func() { ir.CurFunc = nil }()
+
+	intType := types.Types[types.TINT]
+	boolType := types.Types[types.TBOOL]
+	arrType := types.NewArray(boolType, 2)
+
+	vA := typecheck.TempAt(src.NoXPos, fn, intType)
+	vOk := typecheck.TempAt(src.NoXPos, fn, boolType)
+	if !logosAssignListLhsHasNoEval(ir.Nodes{vA, vOk}) || !logosAssignListLhsHasNoEval(ir.Nodes{ir.BlankNode, vOk}) {
+		t.Fatal("expected plain ONAME and blank LHS operands to pass logosAssignListLhsHasNoEval")
+	}
+
+	arrTmp := typecheck.TempAt(src.NoXPos, fn, arrType)
+	idxExpr := typecheck.Expr(ir.NewIndexExpr(src.NoXPos, arrTmp, logosTypedConst(src.NoXPos, intType, constant.MakeInt64(0))))
+	if logosAssignListLhsHasNoEval(ir.Nodes{idxExpr, vOk}) {
+		t.Fatal("expected indexed LHS operand to be rejected by logosAssignListLhsHasNoEval")
+	}
+
+	var snapInit ir.Nodes
+	lit := logosTypedConst(src.NoXPos, intType, constant.MakeInt64(42))
+	if got := logosSnapshotExpr(&snapInit, src.NoXPos, fn, lit); got != lit || len(snapInit) != 0 {
+		t.Fatalf("expected literal not to allocate snapshot temp, got (%v, %v)", got, snapInit)
+	}
+	snapTmp := logosSnapshotExpr(&snapInit, src.NoXPos, fn, vA)
+	if snapTmp == vA || snapTmp.Op() != ir.ONAME || len(snapInit) != 1 {
+		t.Fatalf("expected variable read to snapshot into temp assignment, got (%v, %v)", snapTmp, snapInit)
+	}
+
+	// Simulate two distinct block-scoped `type LocalT int` definitions (`LocalT·1` and `LocalT·2`).
+	makeBlockNamedInt := func(vargenName string) *types.Type {
+		decl := ir.NewDeclNameAt(src.NoXPos, ir.OTYPE, types.LocalPkg.Lookup(vargenName))
+		nt := types.NewNamed(decl)
+		nt.SetUnderlying(intType)
+		types.CalcSize(nt)
+		return nt
+	}
+	local1 := makeBlockNamedInt("LocalBlockT·1")
+	local2 := makeBlockNamedInt("LocalBlockT·2")
+	slice1 := types.NewSlice(local1)
+	slice2 := types.NewSlice(local2)
+	if !logosIRReflectConvertibleTo(slice2, slice1) {
+		t.Fatal("expected []LocalBlockT·1 to be reflect-convertible to []LocalBlockT·2")
+	}
+	if logosIRReflectAssignableTo(slice2, slice1) {
+		t.Fatal("did not expect []LocalBlockT·1 to be reflect-assignable to []LocalBlockT·2")
+	}
+}
