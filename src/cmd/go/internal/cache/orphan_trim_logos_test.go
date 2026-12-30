@@ -132,3 +132,60 @@ func TestPostCleanAndTrimReclaimCorruptIndexesAndOrphanPayloads(t *testing.T) {
 		}
 	}
 }
+
+func TestPutReusingOldPayloadRefreshesMtimeWithoutBudgetSweeper(t *testing.T) {
+	dir := t.TempDir()
+	c, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.sweep != nil {
+		t.Fatal("expected Open without budget sweeper to leave c.sweep == nil")
+	}
+	now := time.Unix(1760000000, 0)
+	c.now = func() time.Time { return now }
+
+	seedKey := ActionID{0x01, 0xaa}
+	payload := []byte("shared-payload-reused-with-budget-off")
+	if err := PutBytes(c, seedKey, payload); err != nil {
+		t.Fatal(err)
+	}
+	entry, err := c.Get(seedKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Remove the seed action index and age the payload past sweepSafetyWindow so
+	// it looks like an unreferenced orphan prior to reuse.
+	if err := os.Remove(c.fileName(seedKey, "a")); err != nil {
+		t.Fatal(err)
+	}
+	payloadPath := c.fileName(entry.OutputID, "d")
+	oldOrphanTime := now.Add(-sweepSafetyWindow - 3*time.Hour)
+	if err := os.Chtimes(payloadPath, oldOrphanTime, oldOrphanTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reuse the existing payload via PutBytes while c.sweep == nil (LOGOSCACHEBUDGET=off),
+	// then simulate a concurrent orphan sweep whose action-shard scan missed newKey by
+	// removing newKey's index temporarily or verifying the refreshed mtime blocks deletion.
+	newKey := ActionID{0xfe, 0xbb}
+	if err := PutBytes(c, newKey, payload); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(payloadPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.ModTime().Equal(now) {
+		t.Fatalf("reused payload mtime = %v, want %v even with c.sweep == nil", info.ModTime(), now)
+	}
+	// Even if an in-flight trim scanned shard fe before newKey-a was written,
+	// the refreshed payload mtime must protect payloadPath from reclamation.
+	if err := os.Remove(c.fileName(newKey, "a")); err != nil {
+		t.Fatal(err)
+	}
+	c.trimOrphanPayloads(now)
+	if _, err := os.Lstat(payloadPath); err != nil {
+		t.Fatalf("reused payload was deleted despite refreshed mtime: %v", err)
+	}
+}

@@ -136,11 +136,14 @@ type overlay struct {
 }
 
 func bufferMatchesDisk(path, cpath string, content []byte) bool {
-	if cpath == "" || lowerDrivePath(cpath) != cpath || resolvedPath(path) != cpath {
+	if cpath == "" || canonicalPath(resolvedPath(path)) != cpath {
 		return false
 	}
 	info, err := os.Lstat(cpath)
 	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(content)) {
+		return false
+	}
+	if realPath, err := filepath.EvalSymlinks(cpath); err != nil || canonicalPath(realPath) != cpath {
 		return false
 	}
 	onDisk, err := os.ReadFile(cpath)

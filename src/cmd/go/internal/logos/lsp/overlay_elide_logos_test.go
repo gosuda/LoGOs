@@ -79,8 +79,13 @@ func TestNewOverlayElidesDiskIdenticalBuffers(t *testing.T) {
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		t.Fatal(err)
 	}
-	if _, found := parsed.Replace[canonicalPath(savedPath)]; found {
-		t.Errorf("disk-identical saved buffer %s should be elided from overlay Replace: %v", savedPath, parsed.Replace)
+	for _, key := range []string{canonicalPath(savedPath), lowerDrivePath(canonicalPath(savedPath))} {
+		if _, found := parsed.Replace[key]; found {
+			t.Errorf("disk-identical saved buffer %s (key %s) should be elided from overlay Replace: %v", savedPath, key, parsed.Replace)
+		}
+	}
+	if elidedLower := elideDiskIdenticalBuffers(map[string][]byte{lowerDrivePath(savedPath): savedContent}); len(elidedLower) != 0 {
+		t.Errorf("lowercase drive-letter path %s should elide cleanly when matching disk: %v", lowerDrivePath(savedPath), elidedLower)
 	}
 	if _, found := parsed.Replace[canonicalPath(dirtyPath)]; !found {
 		t.Errorf("modified buffer %s missing from overlay Replace: %v", dirtyPath, parsed.Replace)

@@ -454,6 +454,25 @@ func (c *DiskCache) trimOrphanPayloads(now time.Time) {
 		}
 	}
 
+	if len(candidates) == 0 {
+		return
+	}
+	if pendingEntries, err := os.ReadDir(pendingDir); err == nil {
+		for _, e := range pendingEntries {
+			if e.IsDir() {
+				continue
+			}
+			m, _, err := parseOptionalMarkerName(e.Name())
+			if err != nil || len(m.tag) != hexSize || !lowerHex(m.tag) {
+				continue
+			}
+			var out OutputID
+			if _, err := hex.Decode(out[:], []byte(m.tag)); err == nil {
+				referenced[out] = true
+			}
+		}
+	}
+
 	for _, cand := range candidates {
 		if referenced[cand.id] {
 			continue
@@ -470,23 +489,30 @@ func (c *DiskCache) trimOrphanPayloads(now time.Time) {
 			if err != nil {
 				continue
 			}
-			freshChild := false
+			canRemove := true
 			for _, se := range sub {
 				sinfo, err := se.Info()
-				if err != nil || !sinfo.ModTime().Before(cutoff) {
-					freshChild = true
+				if err != nil || !sinfo.Mode().IsRegular() || !sinfo.ModTime().Before(cutoff) {
+					canRemove = false
 					break
 				}
 			}
-			if freshChild {
+			if !canRemove {
 				continue
 			}
-			if os.RemoveAll(cand.path) == nil {
+			removedAll := true
+			for _, se := range sub {
+				if !tryRemoveStaleRegularPayload(filepath.Join(cand.path, se.Name()), cutoff) {
+					removedAll = false
+					break
+				}
+			}
+			if removedAll && os.Remove(cand.path) == nil {
 				c.invalidateBudgetShard(cand.id[0])
 			}
 			continue
 		}
-		if info.Mode().IsRegular() && os.Remove(cand.path) == nil {
+		if info.Mode().IsRegular() && tryRemoveStaleRegularPayload(cand.path, cutoff) {
 			c.invalidateBudgetShard(cand.id[0])
 		}
 	}
