@@ -568,3 +568,151 @@ var _ [1]int = [1]int{}
 		}
 	}
 }
+
+func TestComptimeRelationalExcludesComptimeMethodTemplates(t *testing.T) {
+	const foreignSrc = `package foreign
+
+import "comptime"
+
+type CtBox[T any] struct{ V T }
+
+func (CtBox[T]) Count() int { return comptime.NumField[T]() }
+
+type PlainBox[T any] struct{ V T }
+
+func (PlainBox[T]) Count() int { return 1 }
+`
+	fForeign, err := syntax.Parse(syntax.NewFileBase("foreign.lgo"), strings.NewReader(foreignSrc), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("parse foreign.lgo: %v", err)
+	}
+	foreignInfo := &Info{
+		Defs:   make(map[*syntax.Name]Object),
+		Uses:   make(map[*syntax.Name]Object),
+		Scopes: make(map[syntax.Node]*Scope),
+	}
+	foreignPkg, err := (&Config{Logos: true}).Check("example.com/foreign", []*syntax.File{fForeign}, foreignInfo)
+	if err != nil {
+		t.Fatalf("check foreign.lgo: %v", err)
+	}
+	var foreignCtOrigin *Func
+	var foreignCtDecl *syntax.FuncDecl
+	for _, decl := range fForeign.DeclList {
+		fn, ok := decl.(*syntax.FuncDecl)
+		if ok && fn.Recv != nil && fn.Name.Value == "Count" {
+			if obj, ok := foreignInfo.Defs[fn.Name].(*Func); ok && LogosUsesComptime(fn, foreignInfo.Scopes[fForeign]) {
+				foreignCtOrigin = obj
+				foreignCtDecl = fn
+			}
+		}
+	}
+	if foreignCtOrigin == nil || foreignCtDecl == nil {
+		t.Fatal("failed to locate foreign CtBox.Count origin")
+	}
+
+	const src = `package p
+
+import (
+	"comptime"
+	"example.com/foreign"
+)
+
+type Counter interface {
+	Count() int
+}
+
+type LocalCtBox[T any] struct{}
+
+func (LocalCtBox[T]) Count() int {
+	return comptime.NumField[T]()
+}
+
+type LocalPlainBox[T any] struct{}
+
+func (LocalPlainBox[T]) Count() int {
+	return 1
+}
+
+type ConcreteCt struct{ A int }
+
+func (ConcreteCt) Count() int {
+	return comptime.NumField[ConcreteCt]()
+}
+
+const (
+	localCtImpl      = comptime.Implements[LocalCtBox[struct{}], Counter]()
+	localCtPtrImpl   = comptime.Implements[*LocalCtBox[struct{}], Counter]()
+	localCtEmbedImpl = comptime.Implements[struct{ LocalCtBox[struct{}] }, Counter]()
+	localCtAssign    = comptime.AssignableTo[LocalCtBox[struct{}], Counter]()
+	localCtConv      = comptime.ConvertibleTo[LocalCtBox[struct{}], Counter]()
+	foreignCtImpl    = comptime.Implements[foreign.CtBox[struct{}], Counter]()
+	foreignCtAssign  = comptime.AssignableTo[foreign.CtBox[struct{}], Counter]()
+	foreignCtConv    = comptime.ConvertibleTo[foreign.CtBox[struct{}], Counter]()
+	localPlainImpl   = comptime.Implements[LocalPlainBox[struct{}], Counter]()
+	foreignPlainImpl = comptime.Implements[foreign.PlainBox[struct{}], Counter]()
+	concreteCtImpl   = comptime.Implements[ConcreteCt, Counter]()
+)
+
+func verifyInSpecialization[T any]() {
+	const if comptime.Implements[LocalCtBox[T], Counter]() {
+		comptime.Error("comptime method template should not satisfy Counter in specialization")
+	}
+	const if comptime.Implements[foreign.CtBox[T], Counter]() {
+		comptime.Error("imported comptime method template should not satisfy Counter in specialization")
+	}
+	const if !comptime.Implements[LocalPlainBox[T], Counter]() {
+		comptime.Error("ordinary generic receiver method should satisfy Counter")
+	}
+}
+
+func run() {
+	verifyInSpecialization[struct{ X int }]()
+}
+`
+	f, err := syntax.Parse(syntax.NewFileBase("p.lgo"), strings.NewReader(src), nil, nil, syntax.LogosMode)
+	if err != nil {
+		t.Fatalf("parse p.lgo: %v", err)
+	}
+	info := &Info{
+		Types:     make(map[syntax.Expr]TypeAndValue),
+		Defs:      make(map[*syntax.Name]Object),
+		Uses:      make(map[*syntax.Name]Object),
+		Instances: make(map[*syntax.Name]Instance),
+		Scopes:    make(map[syntax.Node]*Scope),
+	}
+	info.LogosCtImport = func(fn *Func) (LogosCtGeneric, bool) {
+		if fn.Origin() == foreignCtOrigin {
+			return LogosCtGeneric{Decl: foreignCtDecl, Scope: foreignInfo.Scopes[fForeign]}, true
+		}
+		return LogosCtGeneric{}, false
+	}
+	conf := &Config{
+		Logos:    true,
+		Importer: rtMapImporter{"example.com/foreign": foreignPkg},
+	}
+	pkg, err := conf.Check("p", []*syntax.File{f}, info)
+	if err != nil {
+		t.Fatalf("check p.lgo: %v", err)
+	}
+	for name, want := range map[string]bool{
+		"localCtImpl":      false,
+		"localCtPtrImpl":   false,
+		"localCtEmbedImpl": false,
+		"localCtAssign":    false,
+		"localCtConv":      false,
+		"foreignCtImpl":    false,
+		"foreignCtAssign":  false,
+		"foreignCtConv":    false,
+		"localPlainImpl":   true,
+		"foreignPlainImpl": true,
+		"concreteCtImpl":   true,
+	} {
+		c, ok := pkg.Scope().Lookup(name).(*Const)
+		if !ok || c == nil {
+			t.Fatalf("missing const %s", name)
+		}
+		if got := constant.BoolVal(c.Val()); got != want {
+			t.Errorf("const %s = %v, want %v", name, got, want)
+		}
+	}
+}

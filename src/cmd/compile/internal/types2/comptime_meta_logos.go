@@ -1146,10 +1146,14 @@ func (check *Checker) logosReflectImplements(dst, src Type) bool {
 		if vm == nil {
 			return false
 		}
+		origin := vm.Origin()
 		if check != nil {
 			check.objDecl(vm)
+			if origin != vm {
+				check.objDecl(origin)
+			}
 		}
-		if vm.nointerface {
+		if vm.nointerface || origin.nointerface || check.logosIsComptimeMethodTemplate(origin) {
 			return false
 		}
 		tmSig, ok1 := tm.Type().(*Signature)
@@ -1159,6 +1163,20 @@ func (check *Checker) logosReflectImplements(dst, src Type) bool {
 		}
 	}
 	return true
+}
+
+func (check *Checker) logosIsComptimeMethodTemplate(origin *Func) bool {
+	if check == nil || !check.conf.Logos || origin == nil {
+		return false
+	}
+	sig := origin.Signature()
+	if sig == nil || sig.Recv() == nil || sig.RecvTypeParams().Len()+sig.TypeParams().Len() == 0 {
+		return false
+	}
+	if generic, ok := check.LogosCtGenerics[origin]; ok {
+		return generic.Decl != nil
+	}
+	return check.logosIsComptimeGeneric(origin)
 }
 
 func logosReflectSpecialChanAssignable(dst, src Type) bool {
