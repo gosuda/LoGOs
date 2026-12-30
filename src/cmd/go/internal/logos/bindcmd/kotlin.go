@@ -382,6 +382,11 @@ func (e *kotlinEmitter) emitCodec(tr *TypeRef) {
 		enc = "w.blob(v)"
 		dec = "r.blob()"
 	case KindSlice:
+		if method, ok := mobileFixedSliceMethod(tr.Elem.Kind); ok {
+			enc = fmt.Sprintf("w.%s(v)", method)
+			dec = fmt.Sprintf("r.%s()", method)
+			break
+		}
 		enc = fmt.Sprintf("w.count(v.size); for (x in v) _logosEnc%d(w, x)", tr.Elem.ID)
 		elemKT := e.typeName(tr.Elem, false)
 		mw := tr.Elem.minWireSize()
@@ -656,7 +661,38 @@ internal object _LogosNative {
     external fun callSensitive(op: Int, token: Long, input: ByteArray): ByteArray
 }
 
-private class _LogosZeroingOutputStream : java.io.ByteArrayOutputStream() {
+private class _LogosZeroingOutputStream {
+    var buf = ByteArray(64)
+        private set
+    var count = 0
+        private set
+
+    fun reserve(need: Int): Int {
+        val pos = count
+        if (need < 0 || pos > Int.MAX_VALUE - need) throw LogosGoException("value is too large to cross the boundary")
+        val end = pos + need
+        if (end > buf.size) {
+            val doubled = if (buf.size <= Int.MAX_VALUE / 2) maxOf(64, buf.size * 2) else Int.MAX_VALUE
+            val nextCap = maxOf(end, doubled)
+            val grown = ByteArray(nextCap)
+            if (pos > 0) {
+                buf.copyInto(grown, 0, 0, pos)
+                buf.fill(0, 0, pos)
+            }
+            buf = grown
+        }
+        count = end
+        return pos
+    }
+
+    fun writeBytes(src: ByteArray) {
+        if (src.isEmpty()) return
+        val pos = reserve(src.size)
+        src.copyInto(buf, pos, 0, src.size)
+    }
+
+    fun toByteArray(): ByteArray = buf.copyOf(count)
+
     fun wipe() {
         buf.fill(0)
         count = 0
@@ -666,15 +702,185 @@ private class _LogosZeroingOutputStream : java.io.ByteArrayOutputStream() {
 private class _LogosWriter {
     private val out = _LogosZeroingOutputStream()
     fun put(v: Long, size: Int) {
-        for (i in size - 1 downTo 0) out.write((v ushr (8 * i)).toInt())
+        val pos = out.reserve(size)
+        val b = out.buf
+        for (i in 0 until size) {
+            b[pos + i] = (v ushr (8 * (size - 1 - i))).toByte()
+        }
     }
     fun count(n: Int) {
         require(n >= 0) { "negative FFI count" }
-        put(n.toLong(), 4)
+        val pos = out.reserve(4)
+        val b = out.buf
+        b[pos] = (n ushr 24).toByte()
+        b[pos + 1] = (n ushr 16).toByte()
+        b[pos + 2] = (n ushr 8).toByte()
+        b[pos + 3] = n.toByte()
     }
     fun blob(v: ByteArray) {
         count(v.size)
-        out.write(v)
+        out.writeBytes(v)
+    }
+    private fun reserveSlice(n: Int, elemWidth: Int): Int {
+        require(n >= 0) { "negative FFI count" }
+        if (n == 0) {
+            val pos = out.reserve(4)
+            val b = out.buf
+            b[pos] = 0; b[pos + 1] = 0; b[pos + 2] = 0; b[pos + 3] = 0
+            return -1
+        }
+        if (n > (Int.MAX_VALUE - 4) / elemWidth) throw LogosGoException("value is too large to cross the boundary")
+        val byteLen = n * elemWidth
+        val pos = out.reserve(4 + byteLen)
+        val b = out.buf
+        b[pos] = (n ushr 24).toByte()
+        b[pos + 1] = (n ushr 16).toByte()
+        b[pos + 2] = (n ushr 8).toByte()
+        b[pos + 3] = n.toByte()
+        return pos + 4
+    }
+    fun boolSlice(v: List<Boolean>) {
+        val n = v.size
+        val start = reserveSlice(n, 1)
+        if (start < 0) return
+        val b = out.buf
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            b[start + i] = if (x) 1 else 0
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun i8Slice(v: List<Byte>) {
+        val n = v.size
+        val start = reserveSlice(n, 1)
+        if (start < 0) return
+        val b = out.buf
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            b[start + i] = x
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun u8Slice(v: List<UByte>) {
+        val n = v.size
+        val start = reserveSlice(n, 1)
+        if (start < 0) return
+        val b = out.buf
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            b[start + i] = x.toByte()
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun i16Slice(v: List<Short>) {
+        val n = v.size
+        val start = reserveSlice(n, 2)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 2)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putShort(x)
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun u16Slice(v: List<UShort>) {
+        val n = v.size
+        val start = reserveSlice(n, 2)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 2)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putShort(x.toShort())
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun i32Slice(v: List<Int>) {
+        val n = v.size
+        val start = reserveSlice(n, 4)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 4)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putInt(x)
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun u32Slice(v: List<UInt>) {
+        val n = v.size
+        val start = reserveSlice(n, 4)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 4)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putInt(x.toInt())
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun i64Slice(v: List<Long>) {
+        val n = v.size
+        val start = reserveSlice(n, 8)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 8)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putLong(x)
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun u64Slice(v: List<ULong>) {
+        val n = v.size
+        val start = reserveSlice(n, 8)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 8)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putLong(x.toLong())
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun f32Slice(v: List<Float>) {
+        val n = v.size
+        val start = reserveSlice(n, 4)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 4)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putInt(x.toRawBits())
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
+    }
+    fun f64Slice(v: List<Double>) {
+        val n = v.size
+        val start = reserveSlice(n, 8)
+        if (start < 0) return
+        val bb = java.nio.ByteBuffer.wrap(out.buf, start, n * 8)
+        var i = 0
+        for (x in v) {
+            if (i >= n) throw LogosGoException("concurrent slice length mismatch")
+            bb.putLong(x.toRawBits())
+            i++
+        }
+        if (i != n) throw LogosGoException("concurrent slice length mismatch")
     }
     fun bytes(): ByteArray = out.toByteArray()
     fun wipe() = out.wipe()
@@ -688,8 +894,13 @@ private class _LogosReader(private val data: ByteArray) {
         return data[at++].toLong() and 0xff
     }
     fun get(size: Int): Long {
+        if (size > data.size - at) throw LogosGoException("truncated FFI reply")
         var v = 0L
-        repeat(size) { v = (v shl 8) or u8() }
+        val base = at
+        at = base + size
+        for (i in 0 until size) {
+            v = (v shl 8) or (data[base + i].toLong() and 0xffL)
+        }
         return v
     }
     fun count(): Int {
@@ -703,6 +914,118 @@ private class _LogosReader(private val data: ByteArray) {
         val v = data.copyOfRange(at, at + n)
         at += n
         return v
+    }
+    private fun consumeSliceCount(elemWidth: Int): Int {
+        val n = count()
+        if (n > remaining / elemWidth) throw LogosGoException("truncated FFI reply")
+        return n
+    }
+    fun boolSlice(): List<Boolean> {
+        val n = consumeSliceCount(1)
+        if (n == 0) return emptyList()
+        val base = at
+        at = base + n
+        val out = ArrayList<Boolean>(n)
+        for (i in 0 until n) out.add(data[base + i].toInt() != 0)
+        return out
+    }
+    fun i8Slice(): List<Byte> {
+        val n = consumeSliceCount(1)
+        if (n == 0) return emptyList()
+        val base = at
+        at = base + n
+        val out = ArrayList<Byte>(n)
+        for (i in 0 until n) out.add(data[base + i])
+        return out
+    }
+    fun u8Slice(): List<UByte> {
+        val n = consumeSliceCount(1)
+        if (n == 0) return emptyList()
+        val base = at
+        at = base + n
+        val out = ArrayList<UByte>(n)
+        for (i in 0 until n) out.add(data[base + i].toUByte())
+        return out
+    }
+    fun i16Slice(): List<Short> {
+        val n = consumeSliceCount(2)
+        if (n == 0) return emptyList()
+        val byteLen = n * 2
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<Short>(n)
+        repeat(n) { out.add(bb.getShort()) }
+        return out
+    }
+    fun u16Slice(): List<UShort> {
+        val n = consumeSliceCount(2)
+        if (n == 0) return emptyList()
+        val byteLen = n * 2
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<UShort>(n)
+        repeat(n) { out.add(bb.getShort().toUShort()) }
+        return out
+    }
+    fun i32Slice(): List<Int> {
+        val n = consumeSliceCount(4)
+        if (n == 0) return emptyList()
+        val byteLen = n * 4
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<Int>(n)
+        repeat(n) { out.add(bb.getInt()) }
+        return out
+    }
+    fun u32Slice(): List<UInt> {
+        val n = consumeSliceCount(4)
+        if (n == 0) return emptyList()
+        val byteLen = n * 4
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<UInt>(n)
+        repeat(n) { out.add(bb.getInt().toUInt()) }
+        return out
+    }
+    fun i64Slice(): List<Long> {
+        val n = consumeSliceCount(8)
+        if (n == 0) return emptyList()
+        val byteLen = n * 8
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<Long>(n)
+        repeat(n) { out.add(bb.getLong()) }
+        return out
+    }
+    fun u64Slice(): List<ULong> {
+        val n = consumeSliceCount(8)
+        if (n == 0) return emptyList()
+        val byteLen = n * 8
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<ULong>(n)
+        repeat(n) { out.add(bb.getLong().toULong()) }
+        return out
+    }
+    fun f32Slice(): List<Float> {
+        val n = consumeSliceCount(4)
+        if (n == 0) return emptyList()
+        val byteLen = n * 4
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<Float>(n)
+        repeat(n) { out.add(Float.fromBits(bb.getInt())) }
+        return out
+    }
+    fun f64Slice(): List<Double> {
+        val n = consumeSliceCount(8)
+        if (n == 0) return emptyList()
+        val byteLen = n * 8
+        val bb = java.nio.ByteBuffer.wrap(data, at, byteLen)
+        at += byteLen
+        val out = ArrayList<Double>(n)
+        repeat(n) { out.add(Double.fromBits(bb.getLong())) }
+        return out
     }
     fun end() {
         if (at != data.size) throw LogosGoException("trailing bytes in FFI reply")
