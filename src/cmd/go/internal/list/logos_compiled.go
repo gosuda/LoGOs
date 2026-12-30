@@ -456,7 +456,12 @@ func logosPersistLowered(pkg, name, dir string, text []byte) (string, error) {
 	return out, nil
 }
 
+var logosLineDirectiveMarker = []byte("//line ")
+
 func logosRebaseLineDirectives(text []byte, dir, name string) []byte {
+	if !bytes.Contains(text, logosLineDirectiveMarker) {
+		return text
+	}
 	source := name
 	if !filepath.IsAbs(source) {
 		source = filepath.Join(dir, source)
