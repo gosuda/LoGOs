@@ -8,7 +8,93 @@ import (
 	"internal/testenv"
 	"strings"
 	"testing"
+
+	"cmd/compile/internal/syntax"
+	"cmd/compile/internal/types2"
 )
+
+type staticReflectOverlayImporter struct {
+	base *lintImporter
+	pkgs map[string]*types2.Package
+}
+
+func (m *staticReflectOverlayImporter) Import(path string) (*types2.Package, error) {
+	return m.ImportFrom(path, "", 0)
+}
+
+func (m *staticReflectOverlayImporter) ImportFrom(path, srcDir string, mode types2.ImportMode) (*types2.Package, error) {
+	if pkg := m.pkgs[path]; pkg != nil {
+		return pkg, nil
+	}
+	return m.base.ImportFrom(path, srcDir, mode)
+}
+
+func checkSrcWithForeign(t *testing.T, name, src string, foreignPkgs map[string]string) *Input {
+	t.Helper()
+	imp := &staticReflectOverlayImporter{
+		base: &lintImporter{pkgs: make(map[string]*types2.Package)},
+		pkgs: make(map[string]*types2.Package),
+	}
+	for importPath, fsrc := range foreignPkgs {
+		var perrs []error
+		ffile, err := syntax.Parse(syntax.NewFileBase(importPath+".go"), strings.NewReader(fsrc), func(e error) {
+			perrs = append(perrs, e)
+		}, nil, syntax.CheckBranches)
+		if err != nil || len(perrs) > 0 || ffile == nil {
+			t.Fatalf("parse %s: %v %v", importPath, err, perrs)
+		}
+		fpkg, err := (&types2.Config{Importer: imp}).Check(importPath, []*syntax.File{ffile}, nil)
+		if err != nil {
+			t.Fatalf("check %s: %v", importPath, err)
+		}
+		imp.pkgs[importPath] = fpkg
+	}
+	var perrs []error
+	file, err := syntax.Parse(syntax.NewFileBase(name), strings.NewReader(src), func(e error) {
+		perrs = append(perrs, e)
+	}, nil, syntax.CheckBranches|syntax.LogosMode)
+	if err != nil || len(perrs) > 0 || file == nil {
+		t.Fatalf("parse %s: %v %v", name, err, perrs)
+	}
+	info := &types2.Info{
+		StoreTypesInSyntax: true,
+		Defs:               make(map[*syntax.Name]types2.Object),
+		Uses:               make(map[*syntax.Name]types2.Object),
+		Selections:         make(map[*syntax.SelectorExpr]*types2.Selection),
+		Implicits:          make(map[syntax.Node]types2.Object),
+		Scopes:             make(map[syntax.Node]*types2.Scope),
+		Instances:          make(map[*syntax.Name]types2.Instance),
+	}
+	var errs []error
+	var reported []Reported
+	onErr := func(e error) {
+		if r, ok := ReportedOf(e); ok {
+			reported = append(reported, r)
+			return
+		}
+		errs = append(errs, e)
+	}
+	conf := &types2.Config{
+		Importer:    imp,
+		Error:       onErr,
+		Logos:       true,
+		LogosUnions: true,
+	}
+	pkg, _ := conf.Check("p", []*syntax.File{file}, info)
+	if len(errs) > 0 {
+		t.Fatalf("check %s: %v", name, errs)
+	}
+	return &Input{
+		Pkg:         pkg,
+		Info:        info,
+		Files:       []*syntax.File{file},
+		Sources:     map[*syntax.File][]byte{file: []byte(src)},
+		Kind:        KindLgo,
+		LintCommand: true,
+		Reported:    reported,
+		Importer:    imp,
+	}
+}
 
 func TestStaticReflectRuleAndAutofix(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
@@ -548,5 +634,109 @@ func f() string {
 			t.Fatalf("unexpected rewritten source:\n%s", rewritten)
 		}
 		_ = checkSrc(t, KindLgo, "retained_other_imp.lgo", rewritten)
+
+		const srcStrandedReflectAlias = `package p
+
+import (
+	"reflect"
+	r2 "reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[map[r2.Value]int]().Elem().Name()
+}
+`
+		for _, res := range Run(checkSrc(t, KindLgo, "stranded_reflect_alias.lgo", srcStrandedReflectAlias)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("expected derived-type rewrite stranding r2 reflect alias to be declined, got %+v", res)
+			}
+		}
+	})
+
+	t.Run("declines inaccessible foreign derived or expression types while rewriting exported foreign types and aliases", func(t *testing.T) {
+		const foreignSrc = `package foreign
+
+type hidden int
+type Exported int
+type PublicHiddenSlice []hidden
+type PublicExportedSlice []Exported
+type PublicAlias = hidden
+type PublicAliasSlice []PublicAlias
+type PublicIfaceSlice []interface{ secret() }
+
+var HiddenVal hidden
+`
+		foreignMap := map[string]string{"example.com/foreign": foreignSrc}
+
+		const srcHidden = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() (string, string, string) {
+	return reflect.TypeFor[foreign.PublicHiddenSlice]().Elem().Name(),
+		reflect.TypeOf(foreign.HiddenVal).Name(),
+		reflect.TypeFor[foreign.PublicIfaceSlice]().Elem().String()
+}
+`
+		for _, res := range Run(checkSrcWithForeign(t, "hidden_foreign.lgo", srcHidden, foreignMap)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("expected inaccessible foreign derived/expr types to be declined, got %+v", res)
+			}
+		}
+
+		const srcExported = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[foreign.PublicExportedSlice]().Elem().Name()
+}
+`
+		var matches []Result
+		for _, res := range Run(checkSrcWithForeign(t, "exported_foreign.lgo", srcExported, foreignMap)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
+			t.Fatalf("expected 1 autofix on exported foreign element type, got %+v", matches)
+		}
+		rewritten := applyAtomicFix(t, srcExported, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		if !strings.Contains(rewritten, `comptime.TypeName[foreign.Exported]()`) {
+			t.Fatalf("missing comptime.TypeName[foreign.Exported]() in:\n%s", rewritten)
+		}
+		_ = checkSrcWithForeign(t, "exported_foreign.lgo", rewritten, foreignMap)
+
+		const srcAlias = `package p
+
+import (
+	"example.com/foreign"
+	"reflect"
+)
+
+func f() string {
+	return reflect.TypeFor[foreign.PublicAliasSlice]().Elem().Name()
+}
+`
+		matches = nil
+		for _, res := range Run(checkSrcWithForeign(t, "alias_foreign.lgo", srcAlias, foreignMap)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 1 || len(matches[0].Fixes) != 1 {
+			t.Fatalf("expected 1 autofix on exported foreign alias to hidden type, got %+v", matches)
+		}
+		rewrittenAlias := applyAtomicFix(t, srcAlias, matches[0].Pos, matches[0].End, matches[0].Fixes[0])
+		if !strings.Contains(rewrittenAlias, `comptime.TypeName[foreign.PublicAlias]()`) {
+			t.Fatalf("missing comptime.TypeName[foreign.PublicAlias]() in:\n%s", rewrittenAlias)
+		}
+		_ = checkSrcWithForeign(t, "alias_foreign.lgo", rewrittenAlias, foreignMap)
 	})
 }

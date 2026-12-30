@@ -1,73 +1,96 @@
 # Compile-Time Reflection Metadata & Automatic Reflection Binary Optimization
 
 Normative specification addendum for virtual `package "comptime"` type metadata
-intrinsics, `const if` kind predicates, `logos.toml` `[build] reflect_opt`,
-`logos lint` (`perf::static_reflect`), and `logos next` (`reflect-comptime`),
-extending `SPEC.md` Section 7 (`T-205`, virtual `package "comptime"`), Section
-10 (`logos.toml`), Section 11 (`logos eject`), and `IMPLEMENTATION.md` Table T.
+and relational intrinsics, `const if` type-kind predicates, `logos.toml`
+`[build] reflect_opt`, `logos lint` (`perf::static_reflect`), and `logos next`
+(`reflect-comptime`), extending `SPEC.md` Section 1.2 (`RFC-102`, compiler
+linter), Section 1.3 (`RFC-103`, `logos next`), Section 2.5 (`RFC-205` /
+`T-205`, virtual `package "comptime"`), Section 6 (`logos eject`), Section 8.3
+(`logos.toml` `[build]` table), and `IMPLEMENTATION.md` Table T (`T-205`).
 
 ## 1. Virtual `package "comptime"` Extensions (`T-205`)
 
 ### 1.1 Type Metadata & Relational Constant Intrinsics
 
 In `.lgo` files importing `"comptime"`, the following zero-argument generic
-functions evaluate at compile time to untyped Go constants matching `reflect`
-runtime metadata without retaining runtime `reflect` descriptors or linking
-`package reflect`:
+functions evaluate at compile time to untyped Go constants equal to the
+corresponding `reflect` queries over the lowered Go runtime type `G`
+(`reflect.TypeFor[G]()`) without retaining runtime `reflect` descriptors or
+linking `package reflect`:
 
-| Intrinsic | Constant Kind | Semantics |
+| Intrinsic | Constant Kind | Normative Semantics & Diagnostics |
 | --- | --- | --- |
-| `comptime.TypeName[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().Name()` (`""` for unnamed composite types; unqualified identifier or instantiated name for defined types). Rejects unspellable dynamic local types inside generic functions (`[comptime::unspellable_type]`). |
-| `comptime.TypeString[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().String()` (package-name qualified at top level, full import-path qualified inside generic type arguments). Rejects types whose runtime display string cannot be determined statically (`[comptime::unspellable_type]`). |
-| `comptime.PkgPath[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().PkgPath()` (defining package import path for defined types, `"unsafe"` for `unsafe.Pointer`, `"logos/rt"` for boxed options, `""` for predeclared and unnamed composite types). |
-| `comptime.KindString[T]()` | untyped `string` | Mirrors `reflect.TypeFor[T]().Kind().String()` (`"ptr"` for pointers and bare pointer options, `"struct"` for structs, tuples, and boxed options, `"uint8"` for `byte`, `"int32"` for `rune`, `"unsafe.Pointer"` for `unsafe.Pointer`, etc.). |
-| `comptime.Comparable[T]()` | untyped `bool` | Mirrors `reflect.TypeFor[T]().Comparable()` across basic, pointer, channel, interface, array, struct, option, and tuple types. |
-| `comptime.NumField[T]()` | untyped `int` | Mirrors `reflect.TypeFor[T]().NumField()` on struct (and tuple) underlying types; rejects non-struct concrete types with `[comptime::not_struct]`. |
-| `comptime.Bits[T]()` | untyped `int` | Mirrors `reflect.TypeFor[T]().Bits()` on integer, floating-point, and complex underlying types; rejects non-numeric concrete types with `[comptime::not_numeric]`. |
-| `comptime.Implements[T, I]()` | untyped `bool` | Mirrors `reflect.TypeFor[T]().Implements(reflect.TypeFor[I]())`; rejects non-interface second type arguments `I` with `[comptime::not_interface]`. |
-| `comptime.AssignableTo[T, U]()` | untyped `bool` | Mirrors `reflect.TypeFor[T]().AssignableTo(reflect.TypeFor[U]())` (including channel direction assignability, struct tag identity, and interface implementation). |
-| `comptime.ConvertibleTo[T, U]()` | untyped `bool` | Mirrors `reflect.TypeFor[T]().ConvertibleTo(reflect.TypeFor[U]())` (including numeric/string/slice/array conversions, tag-ignoring struct/pointer conversions, and interface implementation). |
+| `comptime.TypeName[T]()` | untyped `string` | Equal to `reflect.TypeFor[G]().Name()` (`""` for unnamed composite types; unqualified identifier or instantiated link name for defined types and boxed `logos/rt.Option[T]`). Fails with `[comptime::unspellable_type]` when the runtime name cannot be determined statically. |
+| `comptime.TypeString[T]()` | untyped `string` | Equal to `reflect.TypeFor[G]().String()` (package-name qualified at top level, full import-path qualified inside generic type arguments). Fails with `[comptime::unspellable_type]` when the runtime display string cannot be determined statically. |
+| `comptime.PkgPath[T]()` | untyped `string` | Equal to `reflect.TypeFor[G]().PkgPath()` (defining package import path for defined types, `"unsafe"` for `unsafe.Pointer`, `"logos/rt"` for boxed options, `""` for predeclared and unnamed composite types). |
+| `comptime.KindString[T]()` | untyped `string` | Equal to `reflect.TypeFor[G]().Kind().String()` (`"ptr"` for pointers and bare pointer options, `"struct"` for structs, tuples, and boxed options, `"uint8"` for `byte`, `"int32"` for `rune`, `"unsafe.Pointer"` for `unsafe.Pointer`, etc.). Fails with `[comptime::unspellable_type]` on non-method-set constraint interfaces. |
+| `comptime.Comparable[T]()` | untyped `bool` | Equal to `reflect.TypeFor[G]().Comparable()` across basic, pointer, channel, interface, array, struct, option, and tuple types. |
+| `comptime.NumField[T]()` | untyped `int` | Equal to `reflect.TypeFor[G]().NumField()` when `T` (peeling transparent `const` / read-only views) has a struct or tuple underlying type; fails with `[comptime::not_struct]` otherwise. |
+| `comptime.Bits[T]()` | untyped `int` | Equal to `reflect.TypeFor[G]().Bits()` on target numeric basic types (`int*`, `uint*`, `uintptr`, `float32`, `float64`, `complex64`, `complex128`); fails with `[comptime::not_numeric]` otherwise. |
+| `comptime.Implements[T, I]()` | untyped `bool` | Equal to `reflect.TypeFor[G_T]().Implements(reflect.TypeFor[G_I]())`; fails with `[comptime::not_interface]` when `I` is not a method-set interface, or `[comptime::unspellable_type]` when `T` embeds a non-method-set constraint interface. |
+| `comptime.AssignableTo[T, U]()` | untyped `bool` | Equal to `reflect.TypeFor[G_T]().AssignableTo(reflect.TypeFor[G_U]())` (channel direction assignability, struct tag identity, and interface implementation); fails with `[comptime::unspellable_type]` on non-method-set constraint interfaces. |
+| `comptime.ConvertibleTo[T, U]()` | untyped `bool` | Equal to `reflect.TypeFor[G_T]().ConvertibleTo(reflect.TypeFor[G_U]())` (numeric/string/slice/array conversions, tag-ignoring struct/pointer conversions, and interface implementation); fails with `[comptime::unspellable_type]` when runtime descriptor identity cannot be decided statically. |
 
-**Option type arguments (`T?`)**:
-- Every 1-type-argument and 2-type-argument `comptime` generic call and type form (`TypeName`, `TypeString`, `PkgPath`, `KindString`, `Comparable`, `NumField`, `Bits`, `Implements`, `AssignableTo`, `ConvertibleTo`, `SizeOf`, `AlignOf`, `HasPointers`, `HasUnexported`, `Len`, `Elem`, `IsStruct`, `IsArray`, `IsInterface`, `IsPointer`, `IsSlice`, `IsMap`, `IsChan`, `IsFunc`, `IsBasic`, `TypeOf`, and `Fields`) resolves postfix LoGOs option syntax (`T?`) via `syntax.LogosTypeArguments` before unpacking type arguments.
-
-**Positions and `logos eject` lowering**:
-- Concrete type arguments evaluate eagerly in any expression or `const`
-  initializer and lower directly to Go constant literals during `logos eject`.
-- Type-parameterized (`T`) and `const for` field-bound (`f.Type`) arguments
-  defer inside comptime generic functions/methods (using dependent `Unknown`
-  constants during generic declaration checks so arithmetic/division checks run
-  at specialization), `const if` conditions, and `const for` bodies, folding to
-  concrete constant literals in each expanded instantiation and unrolled
-  iteration so zero `comptime.*` references survive `logos eject`.
+**Normative type-representation and specialization rules (`[T-205]`)**:
+- **Postfix option type arguments (`T?`)**: Every 1-type-argument and
+  2-type-argument `comptime` generic call and type form (`TypeName`,
+  `TypeString`, `PkgPath`, `KindString`, `Comparable`, `NumField`, `Bits`,
+  `Implements`, `AssignableTo`, `ConvertibleTo`, `SizeOf`, `AlignOf`,
+  `HasPointers`, `HasUnexported`, `Len`, `Elem`, `IsStruct`, `IsArray`,
+  `IsInterface`, `IsPointer`, `IsSlice`, `IsMap`, `IsChan`, `IsFunc`, `IsBasic`,
+  `TypeOf`, and `Fields`) resolves postfix LoGOs option syntax (`T?`) via
+  `syntax.LogosTypeArguments` before unpacking type arguments. Bare options
+  (`*U?`) lower to their pointer payload, whereas boxed options (`int?`) lower
+  to `logos/rt.Option[T]`.
+- **Relational runtime-descriptor normalization**: `Implements`, `AssignableTo`,
+  and `ConvertibleTo` equate boxed `T?` options with `logos/rt.Option[T]`,
+  equate structurally identical unnamed non-empty interface literals (matching
+  deduplicated runtime `*abi.Type` descriptors), and model `reflect`
+  tag-ignoring conversions across distinct block-scoped defined types sharing
+  runtime name, kind, package path, and underlying representation—while keeping
+  instantiated generic and boxed-option descriptors distinct because their
+  runtime names embed `Vargen`-qualified link strings.
+- **Unspellable runtime names**: When a type's runtime name or display string
+  depends on compiler-assigned local `Vargen` numbering or non-runtime syntax
+  (e.g., generic type arguments containing function-local defined types,
+  unexported struct/embedded fields, non-empty interface literals inside generic
+  instantiations, non-method-set constraint interfaces, or type parameters
+  inside non-comptime runtime-stenciled generic functions/methods), compilation
+  fails with `[comptime::unspellable_type]`.
+- **Evaluation positions and `logos eject`**: Concrete type arguments fold
+  eagerly in any expression or `const` initializer. Dependent type arguments
+  (`T`, `f.Type`) defer inside comptime generic functions/methods (recording
+  `constant.Unknown` during generic declaration checks so division/shift checks
+  run per specialization while preserving exact pre-conversion `constant.Int`
+  values across float/complex contextual conversions), `const if` conditions,
+  and `const for` bodies. During `logos eject`, every metadata and relational
+  intrinsic lowers to a plain Go constant literal so zero `comptime.*`
+  references remain in ejected Go source.
 
 ### 1.2 `const if` Type-Kind Predicates
 
-In `const if` condition expressions, virtual `package "comptime"` provides six
-additional type-kind predicates alongside `IsStruct`, `IsArray`, and
-`IsInterface`:
+In `const if` condition expressions, virtual `package "comptime"` provides nine
+compile-time-only type-kind predicates over the lowered underlying type (peeling
+transparent `const` / read-only wrappers and bare pointer options while treating
+boxed `logos/rt.Option[T]` options as structs):
 
-- `comptime.IsPointer[T]() bool`: true iff `T`'s underlying type (peeling
-  `const` / readonly views) is a pointer type (`*U`).
-- `comptime.IsSlice[T]() bool`: true iff `T`'s underlying type is a slice type
-  (`[]U`).
-- `comptime.IsMap[T]() bool`: true iff `T`'s underlying type is a map type
-  (`map[K]V`).
-- `comptime.IsChan[T]() bool`: true iff `T`'s underlying type is a channel type
-  (`chan U`, `<-chan U`, or `chan<- U`).
-- `comptime.IsFunc[T]() bool`: true iff `T`'s underlying type is a function
-  signature (`func(...) ...`).
-- `comptime.IsBasic[T]() bool`: true iff `T`'s underlying type is a predeclared
-  basic scalar/string/`unsafe.Pointer` type (`bool`, integer, float, complex,
-  `string`, or `unsafe.Pointer`).
+- `comptime.IsStruct[T]() bool`: struct, tuple, or boxed option underlying type.
+- `comptime.IsArray[T]() bool`: fixed-length array underlying type (`[N]U`).
+- `comptime.IsInterface[T]() bool`: interface underlying type.
+- `comptime.IsPointer[T]() bool`: pointer underlying type (`*U`, including bare `*U?`).
+- `comptime.IsSlice[T]() bool`: slice underlying type (`[]U`).
+- `comptime.IsMap[T]() bool`: map underlying type (`map[K]V`).
+- `comptime.IsChan[T]() bool`: channel underlying type (`chan U`, `<-chan U`, `chan<- U`).
+- `comptime.IsFunc[T]() bool`: function signature underlying type (`func(...) ...`).
+- `comptime.IsBasic[T]() bool`: predeclared basic scalar, `string`, or `unsafe.Pointer` underlying type.
 
 Each predicate folds to an untyped boolean constant for concrete `T` and defers
-per instantiation for type parameters and `const for` field types. Use outside
+per instantiation or per field for dependent comptime arguments. Any use outside
 a `const if` condition fails with `[comptime::runtime_use]`.
 
 ## 2. Automatic Reflection Optimization (`[build] reflect_opt`)
 
-### 2.1 Configuration & Activation Tiers
+### 2.1 Configuration, Activation Tiers & Provenance
 
 `logos.toml` accepts an optional boolean key `reflect_opt` in `[build]`:
 
@@ -77,78 +100,121 @@ reflect_opt = true # optional; defaults to true at O2, O3, and Os
 ```
 
 - **Default (`reflect_opt` omitted)**: Enabled automatically under the `logos`
-  driver at `-O=2` (the default `logos` tier), `-O=3`, and `-O=s`; disabled at
+  driver at `-O=2` (default `logos` tier), `-O=3`, and `-O=s`; disabled at
   `-O=1`, `-O=0`, and for all invocations of the plain `go` driver.
 - **Explicit opt-in (`reflect_opt = true`)**: Enables optimization at `-O=1`,
   `-O=2`, `-O=3`, and `-O=s` under `logos` (remains disabled at `-O=0` for
   debugging fidelity and under plain `go`).
 - **Explicit opt-out (`reflect_opt = false`)**: Disables compiler and linker
-  reflection optimization at all optimization tiers.
-- **Toolchain flags**: When active, `cmd/go` passes `-d=logosreflectopt=1` to
-  `cmd/compile` (`>0` enables, `<=0` disables) on first-party / main-module
-  packages (keeping `std` cache-shared and non-main-module transitive
-  dependencies auditable under `[capabilities] transitive_reflect`) and
-  `-logos.reflectopt` to `cmd/link`.
+  reflection optimization across all optimization tiers.
+- **Provenance & toolchain flags**: When active, `cmd/go` passes
+  `-d=logosreflectopt=1` to `cmd/compile` (`>0` enables, `<=0` disables) on
+  first-party / main-module packages only (keeping `std` cache-shared and
+  third-party dependencies auditable under `[capabilities] transitive_reflect`),
+  and passes `-logos.reflectopt` to `cmd/link` for static binary builds.
 
-### 2.2 Transparent Compile-Time Lowering (`cmd/compile`) & Linker Pruning (`cmd/link`)
+### 2.2 Transparent IR Reflection Lowering (`cmd/compile`)
 
-- **Compile-time folding**:
-  - Folds static `reflect.TypeFor[T]()`, `reflect.TypeOf(concrete)`, and static
-    composite type constructors (`PointerTo`, `PtrTo`, `SliceOf`, `ArrayOf`,
-    `MapOf`, `ChanOf`), including `AssignableTo`, `ConvertibleTo`, `Implements`,
-    `ChanDir`, and `OverflowInt`/`OverflowUint`/`OverflowFloat`.
+- **Static `reflect.Type` & composite constructors (`walk/reflectopt_logos.go`)**:
+  - Resolves `reflect.TypeFor[T]()`, `reflect.TypeOf(concrete)`, `Value.Type()`,
+    `Elem`, `Key`, `In(constIdx)`, `Out(constIdx)`, and static composite
+    constructors (`PointerTo`, `PtrTo`, `SliceOf`, `ArrayOf(constCount, elem)`
+    bounded by `count >= 0` and `elem.Size()*count < types.MaxWidth`, `MapOf`
+    with comparable keys, and `ChanOf` with `elem.Size() < 1<<16`).
+  - Folds `Kind`, `ChanDir`, `Size`, `Align`, `FieldAlign`, `Bits`, `Name`,
+    `String`, `PkgPath`, `Comparable`, `NumField`, `NumIn`, `NumOut`,
+    `IsVariadic`, `NumMethod`, `Implements`, `AssignableTo`, `ConvertibleTo`,
+    `OverflowInt`, `OverflowUint`, `OverflowFloat`, and `Type` `==`/`!=`
+    comparisons while retaining receiver/argument side effects and statement /
+    `go` / `defer` call frames.
+- **`StructField` & `StructTag` folding**:
   - Resolves `Type.Field(constIdx)`, `Type.FieldByIndex(constIntSlice)`, and
-    `Type.FieldByName(constName)` (preserving BFS embedding and same-depth
-    ambiguity annihilation), tracks `StructField` and `StructTag` locals, and
-    folds `StructField` selectors/index queries plus 1-value `StructTag.Get` and
-    2-value `f, ok := t.FieldByName(...)` and `val, ok := tag.Lookup(...)`.
-  - Tracks provably non-nil fixed-address `reflect.ValueOf(&x).Elem()` and
-    `reflect.Indirect(reflect.ValueOf(&x))` values, folds `CanAddr`/`CanSet`
-    accurately, lowers `SetBool`/`SetInt`/`SetUint`/`SetFloat`/`SetComplex`/
-    `SetString`/`SetZero`/`Set` directly to native assignments before escape
-    analysis, and folds `reflect.New`/`Zero`/`ValueOf(...).Interface().(T)` and
-    value-comparable blank-free `reflect.DeepEqual(a, b) -> a == b`.
-- **Indexed method narrowing**: Resolves `reflect.Value.Method(constIdx)` and
-  `reflect.Type.Method(constIdx)` on statically known receivers to
-  `R_USENAMEDMETHOD` relocations instead of setting `AttrReflectMethod`.
-- **Linker reflection deadcode (`-logos.reflectopt`)**:
-  - Defers `R_METHODOFF` signature flooding unless a method-signature inspector
-    is reachable.
-  - Splits child `UsedInIface` propagation into two tiers: pointer-element-only
-    propagation when only `internal/reflectlite` interface assignment/boxing is
-    reachable (`errors.As`), and full composite child propagation only when
-    `package reflect` interface-boxing or method-invocation helpers are
-    reachable—eliminating dead nested struct/slice/map/func methods in
-    `errors`/`sort`/`context` and scalar-only `reflect` binaries.
-  - Omits `.typelink` entries when no typelink consumer (`PointerTo`, `SliceOf`,
-    `MapOf`, `ChanOf`, `FuncOf`, `ArrayOf`, `StructOf`, `reflect.typelinks`) is
-    reachable in static single-binary builds.
+    `Type.FieldByName(constName)` (exact BFS embedding search with same-depth
+    ambiguity annihilation), tracking single-assignment `PAUTO` and `AutoTemp`
+    `Type`, `Value`, `StructField`, and `StructTag` locals (excluding `*ir.Decl`
+    nodes from dead-local read counts).
+  - Folds `StructField` selectors (`Name`, `PkgPath`, `Tag`, `Type`, `Offset`,
+    `Anonymous`), `IsExported()`, `len(f.Index)`, `StructTag.Get(constKey)`, and
+    2-value `f, ok := t.FieldByName(...)` / `val, ok := tag.Lookup(...)`
+    assignments (evaluating LHS place expressions before RHS side effects).
+    Constant element indexing `f.Index[constIdx]` folds only on unaliased fresh
+    descriptor results so slice alias writes (`s := f.Index; s[0] = ...`) and
+    address-taking (`&f.Index[0]`) retain exact runtime semantics.
+- **Settable fixed-address `reflect.Value` lowering & call-boundary snapshots**:
+  - Tracks provably non-nil `reflect.ValueOf(&x).Elem()` and
+    `reflect.Indirect(reflect.ValueOf(&x))` chains (including post-inlining
+    `InlinedCallExpr` `reflect.ValueOf` and exported value-struct
+    `.Field(constIdx)` / `.FieldByName(constName)` projections), requiring exact
+    pointee type identity so representation-preserving pointer casts
+    (`(*Other)(&x)`) never alias or suppress runtime type-assertion panics.
+  - Folds `CanAddr`/`CanSet` accurately, lowers `SetBool`, `SetInt`, `SetUint`,
+    `SetFloat`, `SetComplex`, `SetString`, `SetZero`, and `Set` before escape
+    analysis to direct native assignments (keeping mutated locals on the stack),
+    folds `Addr().Interface().(*T)`, `reflect.New`/`Zero`/`ValueOf(x).Interface().(T)`
+    (preserving defined-pointer type assertion panics), and value-comparable
+    blank-free `reflect.DeepEqual(a, b) -> a == b`, and snapshots folded `Value`
+    getters, `Interface()`, and `DeepEqual` into `AutoTemp` locals so sibling
+    call-argument mutations observe pre-call values.
+- **Indexed method narrowing**: Pre-walk analysis resolves
+  `Value.Method(constIdx)` and `Type.Method(constIdx)` on statically known
+  receivers to targeted `R_USENAMEDMETHOD` relocations instead of setting global
+  `AttrReflectMethod`.
+
+### 2.3 Linker Reflection & Synthetic Symbol Deadcode (`cmd/link`)
+
+When `-logos.reflectopt` is active on static single-binary links
+(`cmd/link/internal/ld/reflectopt_logos.go`):
+
+1. **Demand-driven `R_METHODOFF` & synthetic symbol deferral**: Defers
+   `R_METHODOFF` method-signature retention unless a method-signature inspector
+   (`reflect.(*rtype).Method`, `MethodByName`, `Value.Method`, etc.) becomes
+   reachable, and defers synthetic `.args_stackmap`, `.stkobj`, and `go:func.*`
+   relocations until their owning text symbols become reachable.
+2. **Two-tier `ChildIface` (`UsedInIface`) propagation**:
+   - *Tier 1 (pointer-element only)*: Activated when `internal/reflectlite`
+     interface assignment/boxing helpers (`Value.assignTo`, `valueInterface`,
+     `packEface`, `ifaceE2I`, as used by `errors.As`) become reachable; marks
+     `UsedInIface` only across `abi.Pointer` parent-to-element edges, pruning
+     dead exported methods on nested struct/slice/map/func children in
+     `errors`/`sort`/`context` binaries.
+   - *Tier 2 (full composite children)*: Activated only when `package reflect`
+     interface-boxing or method-invocation helpers become reachable.
+3. **Static `.typelink` table pruning**: Omits `.typelink` entries when no
+   runtime typelink consumer (`PointerTo`, `SliceOf`, `MapOf`, `ChanOf`,
+   `FuncOf`, `ArrayOf`, `StructOf`, `reflect.typelinks`) remains reachable.
 
 ## 3. Source Migration & Linting (`logos lint` & `logos next`)
 
 - **`perf::static_reflect` (`logos lint`)**: `LintOnly` warning rule on `.lgo`
   packages reporting static `reflect.TypeFor[T]()`, `reflect.TypeOf(pureExpr)`,
-  `reflect.ValueOf(pureExpr).Type()`, and chained `.Elem()`/`.Key()`/`PointerTo`/
-  `PtrTo`/`SliceOf` queries (including `.Kind().String()`, `.Bits()`,
-  `.FieldAlign()`, `.Implements(u)`, `.AssignableTo(u)`, and
-  `.ConvertibleTo(u)`) replaceable by `comptime.*`, spelling instantiated
-  generics, channels, function signatures, `any`, and `unsafe.Pointer`, and
-  emitting atomic import autofixes.
-- **`reflect-comptime` (`logos next`)**: Rewrites eligible static `reflect`
-  queries during `.go -> .lgo` migration (dropping `"reflect"` when all
-  references are migrated, even across multi-reference queries) and emits
-  `ai-patch` tasks when dynamic or non-rewritable `reflect` calls remain.
-
-
-## 4. Normative Language Rules (`SPEC.md` Section 2.5 `[T-205]` & `IMPLEMENTATION.md` Table T Row `T-205`)
-
-- **Metadata & Relational Intrinsics (`[T-205]`)**:
-  - `comptime.TypeName[T]()`, `comptime.TypeString[T]()`, `comptime.PkgPath[T]()`, and `comptime.KindString[T]()` evaluate to untyped `string` compile-time constants equal to `reflect.TypeFor[G]().Name()`, `.String()`, `.PkgPath()`, and `.Kind().String()` for the Go type `G` emitted by lowering (including bare pointer options versus `logos/rt.Option[T]`-wrapped postfix `T?` options). When a type's runtime name or method-set kind cannot be determined statically (such as a generic instantiation whose type argument contains a local defined type, an unexported struct field or embedded field, a non-empty interface literal, or a non-method-set constraint interface), compilation MUST fail with `[comptime::unspellable_type]`.
-  - `comptime.Comparable[T]()` evaluates to an untyped `bool` compile-time constant equal to `reflect.TypeFor[G]().Comparable()`.
-  - `comptime.NumField[T]()` evaluates to an untyped `int` compile-time constant giving the field count when `T` (after transparent const-view wrappers) has a struct or tuple underlying type, and MUST fail with `[comptime::not_struct]` otherwise.
-  - `comptime.Bits[T]()` evaluates to an untyped `int` compile-time constant equal to `reflect.TypeFor[G]().Bits()` on target numeric basic types (`int*`, `uint*`, `uintptr`, `float32`, `float64`, `complex64`, `complex128`), and MUST fail with `[comptime::not_numeric]` otherwise.
-  - `comptime.Implements[T, I]()`, `comptime.AssignableTo[T, U]()`, and `comptime.ConvertibleTo[T, U]()` evaluate to untyped `bool` compile-time constants equal to `reflect.TypeFor[G_T]().Implements(reflect.TypeFor[G_I]())`, `.AssignableTo(reflect.TypeFor[G_U]())`, and `.ConvertibleTo(reflect.TypeFor[G_U]())` over the lowered Go types—normalizing boxed `T?` options with `logos/rt.Option[T]`, structurally identical unnamed non-empty interface descriptors, and block-scoped defined types sharing runtime name, kind, package path, and underlying representation under tag-ignoring conversions. `comptime.Implements[T, I]()` MUST fail with `[comptime::not_interface]` when `I` is not a method-set interface, and relational queries over non-method-set constraint interfaces MUST fail with `[comptime::unspellable_type]`.
-- **`const if` Type-Kind Predicates (`[T-205]`)**:
-  - `comptime.IsStruct[T]()`, `comptime.IsArray[T]()`, `comptime.IsInterface[T]()`, `comptime.IsPointer[T]()`, `comptime.IsSlice[T]()`, `comptime.IsMap[T]()`, `comptime.IsChan[T]()`, `comptime.IsFunc[T]()`, and `comptime.IsBasic[T]()` are compile-time-only `const if` predicates over the lowered underlying type after transparent const-view and read-only wrappers (seeing through bare options to their payload while treating boxed `logos/rt.Option[T]` options as structs); any runtime use outside `const if` MUST fail with `[comptime::runtime_use]`.
-- **Instantiation & `logos eject` (`[T-205]`)**:
-  - While a type argument is pending inside a comptime generic or `const for` body, metadata, relational, and predicate intrinsics evaluate per instantiation or per field, and `logos eject` folds every metadata and relational constant intrinsic to a plain Go literal so zero references to virtual `package "comptime"` remain in ejected Go source.
+  `reflect.ValueOf(pureExpr).Type()`, and chained `.Elem()`, `.Key()`,
+  `PointerTo`, `PtrTo`, and `SliceOf` queries (covering `.Name()`, `.String()`,
+  `.PkgPath()`, `.Kind().String()`, `.Comparable()`, `.NumField()`, `.Bits()`,
+  `.Size()`, `.Align()`, `.FieldAlign()`, `.Len()`, `.Implements(u)`,
+  `.AssignableTo(u)`, and `.ConvertibleTo(u)`) replaceable by `comptime.*`, with
+  atomic single-diagnostic import autofixes.
+- **`reflect-comptime` (`logos next`)**: Batch `.go -> .lgo` migration rule
+  rewriting eligible static `reflect` queries to `comptime.*` (swapping or
+  removing unused `"reflect"` import declarations across single or multi-alias
+  imports) and emitting deduplicated `ai-patch` tasks when dynamic or
+  non-rewritable `reflect` calls remain.
+- **Compile-clean rewrite invariants (shared by `logos lint` and `logos next`)**:
+  - *Type spelling & foreign visibility*: Spells basic types, pointers, slices,
+    arrays, maps, directional channels (`chan (<-chan T)`), non-generic function
+    signatures, empty/unnamed method-set interfaces, instantiated generics, and
+    `unsafe.Pointer`. Declines derived or expression types referencing
+    unexported foreign named types or unnamed interfaces with unexported foreign
+    methods (falling back to accessible exported type aliases when available).
+  - *Whole-file import & local liveness*: Tracks exact net package-reference
+    deltas across every imported `*types2.PkgName` so `"reflect"` is retained
+    whenever rewritten type arguments still reference `reflect.*` types, and
+    derived-type or expression-discarding rewrites that would strand any
+    non-removable import or block-local variable are declined.
+  - *Semantic & target-independence guards*: Preserves `int(...)` and
+    `uintptr(...)` result types, statement-context `_ = ...` assignments, `go` /
+    `defer` call frames, and package-level variable initialization order;
+    rejects non-empty interface-keyed or side-effecting composite literals,
+    wrapping arithmetic / shift contexts where untyped-constant promotion alters
+    semantics, target-dependent layout queries (`Size`, `Align`, `FieldAlign`,
+    `Len`, and `int`/`uint`/`uintptr` `Bits`) outside generic/comptime layout
+    positions, and non-comptime generic-receiver methods.
