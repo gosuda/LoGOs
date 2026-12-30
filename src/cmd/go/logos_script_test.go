@@ -18,6 +18,11 @@ import (
 var testLogos string
 
 func setupTestLogos() {
+	// Match scriptEnv (script_test.go) so parallel testgo invocations in
+	// go_test.go do not run background cache budget sweeps or optional-budget
+	// trial rejections on small-disk volumes.
+	os.Setenv("LOGOSCACHEBUDGET", "off")
+
 	testLogos = filepath.Join(testBin, "logos"+exeSuffix)
 	if err := os.Link(testGo, testLogos); err != nil {
 		logosSrc, err := os.Open(testGo)

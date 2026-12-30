@@ -317,10 +317,13 @@ func main() {
 		if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(src), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if logosToml != "" {
-			if err := os.WriteFile(filepath.Join(dir, "logos.toml"), []byte(logosToml), 0o644); err != nil {
-				t.Fatal(err)
-			}
+		// The parent test passes its optimization tier to child builds.
+		// O1 defaults to off, so opt in for the positive side of each pair.
+		if logosToml == "" {
+			logosToml = "[build]\nreflect_opt = true\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, "logos.toml"), []byte(logosToml), 0o644); err != nil {
+			t.Fatal(err)
 		}
 		fullExe := filepath.Join(dir, name+".full.exe")
 		buildArgs := append([]string{"build"}, extraArgs...)
@@ -390,13 +393,15 @@ func main() {
 	if foldOptSize >= foldNoOptSize {
 		t.Fatalf("expected pure-folded reflect_opt=true (%d bytes) < reflect_opt=false (%d bytes)", foldOptSize, foldNoOptSize)
 	}
-	// reflect.ValueOf is small enough to inline even in the unoptimized
-	// baseline; IsZero is the out-of-line dynamic-reflection sentinel.
-	if !strings.Contains(foldNoOptNM, "reflect.DeepEqual") || !strings.Contains(foldNoOptNM, "reflect.Value.IsZero") {
-		t.Fatal("expected reflect_opt=false baseline to link reflect.DeepEqual and reflect.Value.IsZero")
+	// O3 can inline the DeepEqual wrapper. Its recursive worker still
+	// distinguishes a dynamic comparison from a folded one.
+	if !strings.Contains(foldNoOptNM, "reflect.deepValueEqual") || !strings.Contains(foldNoOptNM, "reflect.Value.IsZero") {
+		t.Fatal("expected reflect_opt=false baseline to link reflect.deepValueEqual and reflect.Value.IsZero")
 	}
-	if strings.Contains(foldOptNM, "reflect.DeepEqual") || strings.Contains(foldOptNM, "reflect.ValueOf") || strings.Contains(foldOptNM, "reflect.Value.IsZero") {
-		t.Fatal("expected reflect_opt=true to eliminate reflect.DeepEqual, reflect.ValueOf, and reflect.Value.IsZero")
+	for _, sym := range []string{"reflect.DeepEqual", "reflect.deepValueEqual", "reflect.ValueOf", "reflect.Value.IsZero"} {
+		if strings.Contains(foldOptNM, sym) {
+			t.Fatalf("expected reflect_opt=true to eliminate %s", sym)
+		}
 	}
 
 	// Verify typelink consumers are completely unreachable when static queries fold.
@@ -404,9 +409,9 @@ func main() {
 		t.Fatal("expected typelink consumers to be absent when all reflect queries fold")
 	}
 
-	// Verify -d=logosreflectopt=-1 disables compile-time folding (retaining reflect.DeepEqual).
+	// Verify -d=logosreflectopt=-1 retains the dynamic comparison.
 	_, negFlagNM := buildAndInspect("fold_negflag", pureFoldProg, "[build]\nreflect_opt = false\n", "folded localhost 8080", "-gcflags=all=-d=logosreflectopt=-1")
-	if !strings.Contains(negFlagNM, "reflect.DeepEqual") {
+	if !strings.Contains(negFlagNM, "reflect.deepValueEqual") {
 		t.Fatal("expected -d=logosreflectopt=-1 to keep compile-time reflect folding disabled")
 	}
 

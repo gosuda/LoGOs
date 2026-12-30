@@ -1,0 +1,36 @@
+# Test an external ELF driver that needs a compiler selector. Such
+# wrappers bypass the persistent probe cache on every invocation.
+[!GOOS:linux] skip
+[!cgo] skip
+[!exec:cc] skip
+chmod 0755 driver
+
+# Clearing the Go build ID leaves the driver's default alone.
+go build -buildvcs=false -o implicit -ldflags='-linkmode=external -buildid= "-extld=./driver cc"' .
+grep -count=1 '^final$' calls
+! grep '^build-id$' calls
+
+# Explicit suppression still requires a capability check. Simulate a
+# linker without --build-id support so the check must fall back.
+rm calls
+go build -buildvcs=false -o disabled -ldflags='-linkmode=external -buildid= -B=none "-extld=./driver cc"' .
+grep -count=1 '^build-id$' calls
+grep -count=1 '^final$' calls
+
+-- go.mod --
+module example.com/buildid
+
+go 1.24
+-- main.go --
+package main
+
+func main() {}
+-- driver --
+#!/bin/sh
+for arg in "$@"; do
+	case "$arg" in
+		-Wl,--build-id=*) echo build-id >> calls; exit 1 ;;
+		*/go.o) echo final >> calls ;;
+	esac
+done
+exec "$@"
