@@ -28,15 +28,16 @@ type nextReflectEvent struct {
 }
 
 type nextReflectContext struct {
-	inFuncCalls        map[*syntax.CallExpr]bool
-	blockedMethodCalls map[*syntax.CallExpr]bool
-	exprStmtCalls      map[*syntax.CallExpr]bool
-	goDeferCalls       map[*syntax.CallExpr]bool
-	layoutPosCalls     map[*syntax.CallExpr]bool
-	unsafeNumericCalls map[*syntax.CallExpr]bool
-	sigVars            map[*types2.Var]bool
-	totalVarUses       map[*types2.Var]int
-	unknownTypeCache   map[types2.Type]bool
+	inFuncCalls         map[*syntax.CallExpr]bool
+	blockedMethodCalls  map[*syntax.CallExpr]bool
+	exprStmtCalls       map[*syntax.CallExpr]bool
+	goDeferCalls        map[*syntax.CallExpr]bool
+	layoutPosCalls      map[*syntax.CallExpr]bool
+	unsafeNumericCalls  map[*syntax.CallExpr]bool
+	constSensitiveCalls map[*syntax.CallExpr]bool
+	sigVars             map[*types2.Var]bool
+	totalVarUses        map[*types2.Var]int
+	unknownTypeCache    map[types2.Type]bool
 }
 
 func nextTypeAndValueConst(info *types2.Info, e syntax.Expr) (constant.Value, bool) {
@@ -68,15 +69,16 @@ func nextTypeAndValueIsType(info *types2.Info, e syntax.Expr) bool {
 
 func buildNextReflectContext(f *syntax.File, info *types2.Info) nextReflectContext {
 	ctx := nextReflectContext{
-		inFuncCalls:        make(map[*syntax.CallExpr]bool),
-		blockedMethodCalls: make(map[*syntax.CallExpr]bool),
-		exprStmtCalls:      make(map[*syntax.CallExpr]bool),
-		goDeferCalls:       make(map[*syntax.CallExpr]bool),
-		layoutPosCalls:     make(map[*syntax.CallExpr]bool),
-		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
-		sigVars:            make(map[*types2.Var]bool),
-		totalVarUses:       make(map[*types2.Var]int),
-		unknownTypeCache:   make(map[types2.Type]bool),
+		inFuncCalls:         make(map[*syntax.CallExpr]bool),
+		blockedMethodCalls:  make(map[*syntax.CallExpr]bool),
+		exprStmtCalls:       make(map[*syntax.CallExpr]bool),
+		goDeferCalls:        make(map[*syntax.CallExpr]bool),
+		layoutPosCalls:      make(map[*syntax.CallExpr]bool),
+		unsafeNumericCalls:  make(map[*syntax.CallExpr]bool),
+		constSensitiveCalls: make(map[*syntax.CallExpr]bool),
+		sigVars:             make(map[*types2.Var]bool),
+		totalVarUses:        make(map[*types2.Var]int),
+		unknownTypeCache:    make(map[types2.Type]bool),
 	}
 	noteSig := func(sig *types2.Signature) {
 		if sig == nil {
@@ -181,7 +183,100 @@ func buildNextReflectContext(f *syntax.File, info *types2.Info) nextReflectConte
 		}
 	}
 	markNextUnsafeNumericCalls(f, info, ctx.unsafeNumericCalls)
+	markNextConstSensitiveCalls(f, info, ctx.unsafeNumericCalls, ctx.constSensitiveCalls)
 	return ctx
+}
+
+func markNextConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNumeric, out map[*syntax.CallExpr]bool) {
+	markSubtree := func(n syntax.Node) {
+		if n == nil {
+			return
+		}
+		syntax.Inspect(n, func(cur syntax.Node) bool {
+			if cur == nil {
+				return false
+			}
+			if _, isFuncLit := cur.(*syntax.FuncLit); isFuncLit {
+				return false
+			}
+			if call, ok := cur.(*syntax.CallExpr); ok {
+				out[call] = true
+			}
+			return true
+		})
+	}
+	isStringExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		b, ok := t.Underlying().(*types2.Basic)
+		return ok && b.Info()&types2.IsString != 0
+	}
+	isNonMethodSetIfaceExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		iface, ok := t.Underlying().(*types2.Interface)
+		return ok && !iface.IsMethodSet()
+	}
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		switch s := n.(type) {
+		case *syntax.SwitchStmt:
+			if _, isTypeSwitch := s.Tag.(*syntax.TypeSwitchGuard); !isTypeSwitch {
+				for _, clause := range s.Body {
+					if clause != nil && clause.Cases != nil {
+						markSubtree(clause.Cases)
+					}
+				}
+			}
+		case *syntax.CompositeLit:
+			if info != nil {
+				if t := info.TypeOf(s); t != nil {
+					if _, isMap := t.Underlying().(*types2.Map); isMap {
+						for _, elem := range s.ElemList {
+							if kv, ok := elem.(*syntax.KeyValueExpr); ok && kv.Key != nil {
+								markSubtree(kv.Key)
+							}
+						}
+					}
+				}
+			}
+		case *syntax.IndexExpr:
+			if !nextTypeAndValueIsType(info, s.X) && isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.SliceExpr:
+			if isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.Operation:
+			if s.Y != nil && (s.Op == syntax.Eql || s.Op == syntax.Neq) {
+				if isNonMethodSetIfaceExpr(s.X) {
+					markSubtree(s.Y)
+				}
+				if isNonMethodSetIfaceExpr(s.Y) {
+					markSubtree(s.X)
+				}
+			}
+		case *syntax.CallExpr:
+			if unsafeNumeric[s] && len(s.ArgList) == 1 && !s.HasDots && info != nil {
+				if id, ok := unwrapParen(s.Fun).(*syntax.Name); ok {
+					if b, ok := info.Uses[id].(*types2.Builtin); ok && b.Name() == "len" && isStringExpr(s.ArgList[0]) {
+						markSubtree(s.ArgList[0])
+					}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func nextConversionSafeForNumericConst(dst types2.Type) bool {
@@ -732,7 +827,7 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 		if !ok1 || !ok2 || pkg1 != pkg2 {
 			return zero, false
 		}
-		if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] {
+		if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || rctx.constSensitiveCalls[call] {
 			return nextReflectEvent{call: call, pkg: pkg1}, true
 		}
 		if s.nameShadowedAt(f, call.Pos(), qual) {
@@ -780,7 +875,7 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 			if ksel, ok := unwrapParen(kcall.Fun).(*syntax.SelectorExpr); ok && ksel.Sel != nil && ksel.Sel.Value == "Kind" {
 				if rcall, ok := unwrapParen(ksel.X).(*syntax.CallExpr); ok && !rcall.HasDots {
 					if pkg, targText, targType, typeOfArgs, kept, ok := s.extractStaticReflectTarget(f, rcall, pkgs, allFilePkgs, rctx); ok {
-						if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || s.nameShadowedAt(f, call.Pos(), qual) {
+						if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || rctx.constSensitiveCalls[call] || s.nameShadowedAt(f, call.Pos(), qual) {
 							return nextReflectEvent{call: call, pkg: pkg}, true
 						}
 						if !types2.LogosComptimeMetaValid("KindString", targType, rctx.unknownTypeCache) {
@@ -874,7 +969,7 @@ func (s *nextScan) matchReflectQueryCall(f *syntax.File, call *syntax.CallExpr, 
 	if !ok {
 		return zero, false
 	}
-	if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] {
+	if rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || rctx.constSensitiveCalls[call] {
 		return nextReflectEvent{call: call, pkg: pkg}, true
 	}
 	if (wrapInt || wrapUintptr) && rctx.unsafeNumericCalls[call] {

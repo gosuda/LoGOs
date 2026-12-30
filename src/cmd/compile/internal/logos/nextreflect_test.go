@@ -618,4 +618,70 @@ func f(x any) (string, reflect.Type) {
 			t.Fatalf("expected idempotent compile-clean output on second pass:\n%s", again)
 		}
 	})
+
+	t.Run("declines constant-sensitive switch cases, map keys, and string index receivers", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func classify(s string, n int) (int, string) {
+	out := ""
+	switch reflect.TypeFor[int]().Kind().String() {
+	case "int":
+		out = reflect.TypeFor[int]().Name()
+	}
+	switch s {
+	case "int":
+		return 1, out
+	case reflect.TypeFor[int]().Kind().String():
+		return 2, out
+	case reflect.TypeFor[string]().Name():
+		return 3, out
+	}
+	switch n {
+	case 2:
+		return 4, out
+	case reflect.TypeFor[Pair]().NumField():
+		return 5, out
+	}
+	m := map[string]string{
+		"int": reflect.TypeFor[Pair]().Name(),
+		reflect.TypeFor[int]().Kind().String(): "dup",
+	}
+	if false {
+		_ = reflect.TypeFor[int]().PkgPath()[0]
+	}
+	return len(m), m[s]
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "const_sensitive.lgo", src)
+		if len(edits) == 0 || len(tasks) != 5 {
+			t.Fatalf("expected eligible tag/body/value edits and 5 fallback tasks, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+		for _, wantSub := range []string{
+			`switch comptime.KindString[int]()`,
+			`out = comptime.TypeName[int]()`,
+			`"int": comptime.TypeName[Pair]()`,
+			`case reflect.TypeFor[int]().Kind().String():`,
+			`case reflect.TypeFor[string]().Name():`,
+			`case reflect.TypeFor[Pair]().NumField():`,
+			`reflect.TypeFor[int]().Kind().String(): "dup"`,
+			`reflect.TypeFor[int]().PkgPath()[0]`,
+			`"comptime"`,
+			`"reflect"`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten output missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, edits2, _ := runNextSingleFile(t, "const_sensitive.lgo", rewritten)
+		if again != rewritten || len(edits2) != 0 {
+			t.Fatalf("expected compile-clean idempotent output on second pass:\n%s", again)
+		}
+	})
 }
