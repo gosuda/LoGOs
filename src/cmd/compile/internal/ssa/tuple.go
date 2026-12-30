@@ -4,6 +4,8 @@
 
 package ssa
 
+import "cmd/compile/internal/types"
+
 // tightenTupleSelectors ensures that tuple selectors (Select0, Select1,
 // and SelectN ops) are in the same block as their tuple generator. The
 // function also ensures that there are no duplicate tuple selectors.
@@ -49,6 +51,16 @@ func tightenTupleSelectors(f *Func) {
 			}{tuple.ID, idx}
 			if t := selectors[key]; t != nil {
 				if selector != t {
+					// A spill of t must preserve all the bytes its users need.
+					if t.Type.Size() < selector.Type.Size() && (t.Type.IsInteger() || t.Type.IsBoolean()) {
+						t.Type = selector.Type
+						switch t.Op {
+						case OpSelect0:
+							tuple.Type = types.NewTuple(t.Type, tuple.Type.FieldType(1))
+						case OpSelect1:
+							tuple.Type = types.NewTuple(tuple.Type.FieldType(0), t.Type)
+						}
+					}
 					selector.copyOf(t)
 				}
 				continue

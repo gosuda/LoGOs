@@ -6,6 +6,7 @@ package main
 
 import (
 	"bytes"
+	"cmd/internal/bio"
 	"fmt"
 	"go/token"
 	"os"
@@ -98,13 +99,20 @@ func error_(pos token.Pos, msg string, args ...any) {
 	fmt.Fprintf(os.Stderr, "\n")
 }
 
-// create creates a file in the output directory.
-func creat(name string) *os.File {
-	f, err := os.Create(filepath.Join(outputDir(), name))
+// creat buffers the small writes that make up each generated file.
+func creat(name string) *bio.Writer {
+	f, err := bio.Create(filepath.Join(outputDir(), name))
 	if err != nil {
 		fatalf("%s", err)
 	}
 	return f
+}
+
+// bio.Writer.Close reports the first write or close error.
+func closeOutput(f *bio.Writer) {
+	if err := f.Close(); err != nil {
+		fatalf("%s", err)
+	}
 }
 
 // outputDir returns the output directory, making sure that it exists.

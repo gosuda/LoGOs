@@ -766,6 +766,9 @@ func nAuxSym(s *LSym) int {
 
 // generate symbols for FuncInfo.
 func genFuncInfoSyms(ctxt *Link) {
+	if genLogosFuncInfoSyms(ctxt) {
+		return
+	}
 	infosyms := make([]*LSym, 0, len(ctxt.Text))
 	var b bytes.Buffer
 	symidx := int32(len(ctxt.defs))
