@@ -804,4 +804,69 @@ func switchTagAndBody() string {
 			t.Fatalf("expected 2 diagnostics on switch tag and case body, got %+v", matches)
 		}
 	})
+
+	t.Run("preserves array evaluation inside len and cap while reporting slice and func-lit len", func(t *testing.T) {
+		const srcBlocked = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+type NamedArr [2]string
+type NamedArrPtr *NamedArr
+
+func evalBounds(a []string, b []int) int {
+	n := 0
+	n += len([2]string{reflect.TypeFor[int]().Kind().String(), a[0]})
+	n += cap(&[2]string{reflect.TypeFor[int]().Name(), a[0]})
+	n += len(NamedArr{reflect.TypeFor[string]().PkgPath(), a[0]})
+	n += cap(NamedArrPtr(&NamedArr{reflect.TypeFor[Pair]().String(), a[0]}))
+	n += len([2]int{reflect.TypeFor[Pair]().NumField(), b[0]})
+	if false {
+		_ = make([]int, reflect.TypeFor[Pair]().NumField(), 1)
+	}
+	return n
+}
+`
+		for _, res := range Run(checkSrc(t, KindLgo, "len_array_blocked.lgo", srcBlocked)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("unexpected perf::static_reflect on array len/cap operand: %+v", res)
+			}
+		}
+
+		const srcAllowed = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func evalAllowed(a []string) int {
+	n := len([]string{reflect.TypeFor[int]().Name(), a[0]})
+	n += len([1]func() string{func() string { return reflect.TypeFor[Pair]().Name() }})
+	return n
+}
+`
+		var matches []Result
+		for _, res := range Run(checkSrc(t, KindLgo, "len_slice_allowed.lgo", srcAllowed)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 2 {
+			t.Fatalf("expected 2 diagnostics on slice and func-lit len operands, got %+v", matches)
+		}
+		for _, m := range matches {
+			if len(m.Fixes) != 1 {
+				t.Fatalf("expected autofix on %+v", m)
+			}
+			rewritten := applyAtomicFix(t, srcAllowed, m.Pos, m.End, m.Fixes[0])
+			_ = checkSrc(t, KindLgo, "len_slice_allowed.lgo", rewritten)
+		}
+	})
 }

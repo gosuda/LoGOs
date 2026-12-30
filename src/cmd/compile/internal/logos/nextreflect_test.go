@@ -684,4 +684,58 @@ func classify(s string, n int) (int, string) {
 			t.Fatalf("expected compile-clean idempotent output on second pass:\n%s", again)
 		}
 	})
+
+	t.Run("preserves array evaluation inside len and cap while rewriting slice and func-lit len", func(t *testing.T) {
+		const src = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+type NamedArr [2]string
+type NamedArrPtr *NamedArr
+
+func evalBounds(a []string, b []int) int {
+	n := 0
+	n += len([2]string{reflect.TypeFor[int]().Kind().String(), a[0]})
+	n += cap(&[2]string{reflect.TypeFor[int]().Name(), a[0]})
+	n += len(NamedArr{reflect.TypeFor[string]().PkgPath(), a[0]})
+	n += cap(NamedArrPtr(&NamedArr{reflect.TypeFor[Pair]().String(), a[0]}))
+	n += len([2]int{reflect.TypeFor[Pair]().NumField(), b[0]})
+	if false {
+		_ = make([]int, reflect.TypeFor[Pair]().NumField(), 1)
+	}
+	n += len([]string{reflect.TypeFor[int]().Name(), a[0]})
+	n += len([1]func() string{func() string { return reflect.TypeFor[Pair]().Name() }})
+	return n
+}
+`
+		rewritten, edits, tasks := runNextSingleFile(t, "len_array_eval.lgo", src)
+		if len(edits) != 3 || len(tasks) != 6 {
+			t.Fatalf("expected 3 edits (slice + func-lit + import) and 6 fallback tasks, got edits=%+v tasks=%+v:\n%s", edits, tasks, rewritten)
+		}
+		for _, wantSub := range []string{
+			`len([2]string{reflect.TypeFor[int]().Kind().String(), a[0]})`,
+			`cap(&[2]string{reflect.TypeFor[int]().Name(), a[0]})`,
+			`len(NamedArr{reflect.TypeFor[string]().PkgPath(), a[0]})`,
+			`cap(NamedArrPtr(&NamedArr{reflect.TypeFor[Pair]().String(), a[0]}))`,
+			`len([2]int{reflect.TypeFor[Pair]().NumField(), b[0]})`,
+			`make([]int, reflect.TypeFor[Pair]().NumField(), 1)`,
+			`len([]string{comptime.TypeName[int](), a[0]})`,
+			`return comptime.TypeName[Pair]()`,
+			`"comptime"`,
+			`"reflect"`,
+		} {
+			if !strings.Contains(rewritten, wantSub) {
+				t.Fatalf("rewritten output missing %q:\n%s", wantSub, rewritten)
+			}
+		}
+		again, edits2, tasks2 := runNextSingleFile(t, "len_array_eval.lgo", rewritten)
+		if again != rewritten || len(edits2) != 0 || len(tasks2) != 6 {
+			t.Fatalf("expected compile-clean idempotent output on second pass, got edits=%+v tasks=%+v:\n%s", edits2, tasks2, again)
+		}
+	})
 }
