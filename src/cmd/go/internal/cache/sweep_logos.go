@@ -227,9 +227,10 @@ func (c *DiskCache) releaseSweepLease() {
 }
 
 func (c *DiskCache) keepReused(out OutputID) {
-	if c.sweep != nil {
-		c.markUsed(c.fileName(out, "d"))
+	if c == nil || c.dir == "" {
+		return
 	}
+	c.markUsed(c.fileName(out, "d"))
 }
 
 func (c *DiskCache) noteFootprint(used int64) {

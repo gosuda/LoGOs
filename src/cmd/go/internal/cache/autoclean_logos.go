@@ -99,8 +99,9 @@ func PutBytesDualNoVerify(c Cache, id1, id2 ActionID, data []byte) error {
 // completed or crashed builds at the end of a compilation command:
 //   - dead-PID sweep leases in logos-active/
 //   - expired dead-PID reservations and settled committed markers in optional-pending/
-//   - stale .logos-tmp-d-* staging files, 0-byte truncated payloads, and stale
-//     unlocked build-<ActionID>-a claim files in touched shards
+//   - stale .logos-tmp-d-* staging files, 0-byte truncated payloads, stale empty
+//     <OutputID>-d executable dirs, stale unlocked build-<ActionID>-a claims,
+//     and stale corrupt or dangling <ActionID>-a indexes in touched shards
 //   - stale .tmp-* staging files and empty hash directories in logos-lowered/
 //   - superseded legacy tool-probe directories and stale gccid-*/probe-* temp files
 func (c *DiskCache) cleanPostCompilationJunk() {
@@ -224,6 +225,7 @@ func (c *DiskCache) cleanToolProbeStaging() {
 
 func (c *DiskCache) trimToolProbes(cutoff time.Time) {
 	c.sweepToolProbes(cutoff, true)
+	c.trimOrphanPayloads(c.now())
 }
 
 func (c *DiskCache) sweepToolProbes(cutoff time.Time, expireOld bool) {
@@ -286,6 +288,7 @@ func (c *DiskCache) sweepToolProbes(cutoff time.Time, expireOld bool) {
 //   - stale 0-byte truncated <OutputID>-d files whose OutputID != sha256("")
 //   - unlocked abandoned cold-compile claim files (build-<ActionID>-a)
 //   - empty <OutputID>-d executable subdirectories with no payload inside
+//   - stale corrupt/malformed <ActionID>-a index files (> 5m old)
 //   - dangling <ActionID>-a index files whose referenced <OutputID>-d payload
 //     no longer exists on disk, regardless of index age.
 //
@@ -338,6 +341,14 @@ func (c *DiskCache) trimSubdirJunk(subdir, name string) bool {
 		entryPath := filepath.Join(subdir, name)
 		parsed, err := readManagedAction(entryPath, id)
 		if err != nil {
+			if !verify {
+				if info, statErr := os.Lstat(entryPath); statErr == nil && info.Mode().IsRegular() && c.now().Sub(info.ModTime()) > stalePayloadTempAge {
+					if os.Remove(entryPath) == nil {
+						c.invalidateBudgetShard(id[0])
+					}
+					return true
+				}
+			}
 			return false
 		}
 		if _, err := os.Lstat(c.fileName(parsed.OutputID, "d")); errors.Is(err, fs.ErrNotExist) {
@@ -348,4 +359,161 @@ func (c *DiskCache) trimSubdirJunk(subdir, name string) bool {
 		}
 	}
 	return false
+}
+
+// trimOrphanPayloads reclaims superseded <OutputID>-d payloads (files and
+// executable directories) during DiskCache.Trim when zero live <ActionID>-a
+// index entries or optional-pending reservations reference them and their mtime
+// predates both the 25-hour sweep safety window and all active build leases.
+func (c *DiskCache) trimOrphanPayloads(now time.Time) {
+	if c == nil || c.dir == "" || verify {
+		return
+	}
+	cutoff := now.Add(-sweepSafetyWindow)
+	oldest, err := c.oldestActiveStart(now)
+	if err != nil {
+		return
+	}
+	if !oldest.IsZero() {
+		if leaseCutoff := oldest.Add(-mtimeInterval); leaseCutoff.Before(cutoff) {
+			cutoff = leaseCutoff
+		}
+	}
+
+	referenced := make(map[OutputID]bool)
+	pendingDir := filepath.Join(c.dir, optionalPendingDirName)
+	if pendingEntries, err := os.ReadDir(pendingDir); err == nil {
+		for _, e := range pendingEntries {
+			if e.IsDir() {
+				continue
+			}
+			m, _, err := parseOptionalMarkerName(e.Name())
+			if err != nil || len(m.tag) != hexSize || !lowerHex(m.tag) {
+				continue
+			}
+			var out OutputID
+			if _, err := hex.Decode(out[:], []byte(m.tag)); err == nil {
+				referenced[out] = true
+			}
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+
+	type orphanCandidate struct {
+		id   OutputID
+		path string
+		dir  bool
+	}
+	var candidates []orphanCandidate
+
+	for i := range 256 {
+		shardHex := shardHexNames[i]
+		shardDir := filepath.Join(c.dir, shardHex)
+		entries, err := os.ReadDir(shardDir)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return
+		}
+		for _, e := range entries {
+			name := e.Name()
+			if len(name) != hexSize+2 || name[:2] != shardHex || !lowerHex(name[:hexSize]) {
+				continue
+			}
+			kind := name[hexSize:]
+			fullPath := filepath.Join(shardDir, name)
+			switch kind {
+			case "-a":
+				var id ActionID
+				if _, err := hex.Decode(id[:], []byte(name[:hexSize])); err != nil {
+					continue
+				}
+				if parsed, err := readManagedAction(fullPath, id); err == nil {
+					referenced[parsed.OutputID] = true
+				}
+			case "-d":
+				info, err := e.Info()
+				if err != nil || !info.ModTime().Before(cutoff) {
+					continue
+				}
+				if !info.Mode().IsRegular() && !info.IsDir() {
+					continue
+				}
+				var out OutputID
+				if _, err := hex.Decode(out[:], []byte(name[:hexSize])); err != nil {
+					continue
+				}
+				candidates = append(candidates, orphanCandidate{
+					id:   out,
+					path: fullPath,
+					dir:  info.IsDir(),
+				})
+			}
+		}
+	}
+
+	if len(candidates) == 0 {
+		return
+	}
+	if pendingEntries, err := os.ReadDir(pendingDir); err == nil {
+		for _, e := range pendingEntries {
+			if e.IsDir() {
+				continue
+			}
+			m, _, err := parseOptionalMarkerName(e.Name())
+			if err != nil || len(m.tag) != hexSize || !lowerHex(m.tag) {
+				continue
+			}
+			var out OutputID
+			if _, err := hex.Decode(out[:], []byte(m.tag)); err == nil {
+				referenced[out] = true
+			}
+		}
+	}
+
+	for _, cand := range candidates {
+		if referenced[cand.id] {
+			continue
+		}
+		info, err := os.Lstat(cand.path)
+		if err != nil || !info.ModTime().Before(cutoff) {
+			continue
+		}
+		if cand.dir {
+			if !info.IsDir() {
+				continue
+			}
+			sub, err := os.ReadDir(cand.path)
+			if err != nil {
+				continue
+			}
+			canRemove := true
+			for _, se := range sub {
+				sinfo, err := se.Info()
+				if err != nil || !sinfo.Mode().IsRegular() || !sinfo.ModTime().Before(cutoff) {
+					canRemove = false
+					break
+				}
+			}
+			if !canRemove {
+				continue
+			}
+			removedAll := true
+			for _, se := range sub {
+				if !tryRemoveStaleRegularPayload(filepath.Join(cand.path, se.Name()), cutoff) {
+					removedAll = false
+					break
+				}
+			}
+			if removedAll && os.Remove(cand.path) == nil {
+				c.invalidateBudgetShard(cand.id[0])
+			}
+			continue
+		}
+		if info.Mode().IsRegular() && tryRemoveStaleRegularPayload(cand.path, cutoff) {
+			c.invalidateBudgetShard(cand.id[0])
+		}
+	}
 }
