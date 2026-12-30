@@ -739,4 +739,69 @@ func f() string {
 		}
 		_ = checkSrcWithForeign(t, "alias_foreign.lgo", rewrittenAlias, foreignMap)
 	})
+
+	t.Run("declines constant-sensitive switch cases, map keys, and string index receivers", func(t *testing.T) {
+		const srcBlocked = `package p
+
+import "reflect"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func classify(s string, n int) int {
+	switch s {
+	case "int":
+		return 1
+	case reflect.TypeFor[int]().Kind().String():
+		return 2
+	case reflect.TypeFor[string]().Name():
+		return 3
+	}
+	switch n {
+	case 2:
+		return 4
+	case reflect.TypeFor[Pair]().NumField():
+		return 5
+	}
+	m := map[string]int{
+		"int": 1,
+		reflect.TypeFor[int]().Kind().String(): 2,
+	}
+	if false {
+		_ = reflect.TypeFor[int]().PkgPath()[0]
+	}
+	return m[s]
+}
+`
+		for _, res := range Run(checkSrc(t, KindLgo, "const_sensitive.lgo", srcBlocked)) {
+			if res.Rule == "perf::static_reflect" {
+				t.Fatalf("unexpected perf::static_reflect on constant-sensitive position: %+v", res)
+			}
+		}
+
+		const srcAllowed = `package p
+
+import "reflect"
+
+func switchTagAndBody() string {
+	switch reflect.TypeFor[int]().Kind().String() {
+	case "int":
+		return reflect.TypeFor[int]().Name()
+	default:
+		return ""
+	}
+}
+`
+		var matches []Result
+		for _, res := range Run(checkSrc(t, KindLgo, "switch_tag.lgo", srcAllowed)) {
+			if res.Rule == "perf::static_reflect" {
+				matches = append(matches, res)
+			}
+		}
+		if len(matches) != 2 {
+			t.Fatalf("expected 2 diagnostics on switch tag and case body, got %+v", matches)
+		}
+	})
 }

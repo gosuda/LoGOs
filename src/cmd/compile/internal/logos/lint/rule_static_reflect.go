@@ -36,15 +36,16 @@ type staticReflectMatch struct {
 }
 
 type lintReflectContext struct {
-	inFuncCalls        map[*syntax.CallExpr]bool
-	blockedMethodCalls map[*syntax.CallExpr]bool
-	exprStmtCalls      map[*syntax.CallExpr]bool
-	goDeferCalls       map[*syntax.CallExpr]bool
-	layoutPosCalls     map[*syntax.CallExpr]bool
-	unsafeNumericCalls map[*syntax.CallExpr]bool
-	sigVars            map[*types2.Var]bool
-	totalVarUses       map[*types2.Var]int
-	unknownTypeCache   map[types2.Type]bool
+	inFuncCalls         map[*syntax.CallExpr]bool
+	blockedMethodCalls  map[*syntax.CallExpr]bool
+	exprStmtCalls       map[*syntax.CallExpr]bool
+	goDeferCalls        map[*syntax.CallExpr]bool
+	layoutPosCalls      map[*syntax.CallExpr]bool
+	unsafeNumericCalls  map[*syntax.CallExpr]bool
+	constSensitiveCalls map[*syntax.CallExpr]bool
+	sigVars             map[*types2.Var]bool
+	totalVarUses        map[*types2.Var]int
+	unknownTypeCache    map[types2.Type]bool
 }
 
 func lintTypeAndValueConst(info *types2.Info, e syntax.Expr) (constant.Value, bool) {
@@ -76,15 +77,16 @@ func lintTypeAndValueIsType(info *types2.Info, e syntax.Expr) bool {
 
 func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectContext {
 	ctx := lintReflectContext{
-		inFuncCalls:        make(map[*syntax.CallExpr]bool),
-		blockedMethodCalls: make(map[*syntax.CallExpr]bool),
-		exprStmtCalls:      make(map[*syntax.CallExpr]bool),
-		goDeferCalls:       make(map[*syntax.CallExpr]bool),
-		layoutPosCalls:     make(map[*syntax.CallExpr]bool),
-		unsafeNumericCalls: make(map[*syntax.CallExpr]bool),
-		sigVars:            make(map[*types2.Var]bool),
-		totalVarUses:       make(map[*types2.Var]int),
-		unknownTypeCache:   make(map[types2.Type]bool),
+		inFuncCalls:         make(map[*syntax.CallExpr]bool),
+		blockedMethodCalls:  make(map[*syntax.CallExpr]bool),
+		exprStmtCalls:       make(map[*syntax.CallExpr]bool),
+		goDeferCalls:        make(map[*syntax.CallExpr]bool),
+		layoutPosCalls:      make(map[*syntax.CallExpr]bool),
+		unsafeNumericCalls:  make(map[*syntax.CallExpr]bool),
+		constSensitiveCalls: make(map[*syntax.CallExpr]bool),
+		sigVars:             make(map[*types2.Var]bool),
+		totalVarUses:        make(map[*types2.Var]int),
+		unknownTypeCache:    make(map[types2.Type]bool),
 	}
 	noteSig := func(sig *types2.Signature) {
 		if sig == nil {
@@ -189,7 +191,100 @@ func buildLintReflectContext(f *syntax.File, info *types2.Info) lintReflectConte
 		}
 	}
 	markLintUnsafeNumericCalls(f, info, ctx.unsafeNumericCalls)
+	markLintConstSensitiveCalls(f, info, ctx.unsafeNumericCalls, ctx.constSensitiveCalls)
 	return ctx
+}
+
+func markLintConstSensitiveCalls(root syntax.Node, info *types2.Info, unsafeNumeric, out map[*syntax.CallExpr]bool) {
+	markSubtree := func(n syntax.Node) {
+		if n == nil {
+			return
+		}
+		syntax.Inspect(n, func(cur syntax.Node) bool {
+			if cur == nil {
+				return false
+			}
+			if _, isFuncLit := cur.(*syntax.FuncLit); isFuncLit {
+				return false
+			}
+			if call, ok := cur.(*syntax.CallExpr); ok {
+				out[call] = true
+			}
+			return true
+		})
+	}
+	isStringExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		b, ok := t.Underlying().(*types2.Basic)
+		return ok && b.Info()&types2.IsString != 0
+	}
+	isNonMethodSetIfaceExpr := func(e syntax.Expr) bool {
+		if info == nil || e == nil {
+			return false
+		}
+		t := info.TypeOf(e)
+		if t == nil {
+			return false
+		}
+		iface, ok := t.Underlying().(*types2.Interface)
+		return ok && !iface.IsMethodSet()
+	}
+	syntax.Inspect(root, func(n syntax.Node) bool {
+		switch s := n.(type) {
+		case *syntax.SwitchStmt:
+			if _, isTypeSwitch := s.Tag.(*syntax.TypeSwitchGuard); !isTypeSwitch {
+				for _, clause := range s.Body {
+					if clause != nil && clause.Cases != nil {
+						markSubtree(clause.Cases)
+					}
+				}
+			}
+		case *syntax.CompositeLit:
+			if info != nil {
+				if t := info.TypeOf(s); t != nil {
+					if _, isMap := t.Underlying().(*types2.Map); isMap {
+						for _, elem := range s.ElemList {
+							if kv, ok := elem.(*syntax.KeyValueExpr); ok && kv.Key != nil {
+								markSubtree(kv.Key)
+							}
+						}
+					}
+				}
+			}
+		case *syntax.IndexExpr:
+			if !lintTypeAndValueIsType(info, s.X) && isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.SliceExpr:
+			if isStringExpr(s.X) {
+				markSubtree(s.X)
+			}
+		case *syntax.Operation:
+			if s.Y != nil && (s.Op == syntax.Eql || s.Op == syntax.Neq) {
+				if isNonMethodSetIfaceExpr(s.X) {
+					markSubtree(s.Y)
+				}
+				if isNonMethodSetIfaceExpr(s.Y) {
+					markSubtree(s.X)
+				}
+			}
+		case *syntax.CallExpr:
+			if unsafeNumeric[s] && len(s.ArgList) == 1 && !s.HasDots && info != nil {
+				if id, ok := syntax.Unparen(s.Fun).(*syntax.Name); ok {
+					if b, ok := info.Uses[id].(*types2.Builtin); ok && b.Name() == "len" && isStringExpr(s.ArgList[0]) {
+						markSubtree(s.ArgList[0])
+					}
+				}
+			}
+		}
+		return true
+	})
 }
 
 func lintConversionSafeForNumericConst(dst types2.Type) bool {
@@ -444,7 +539,7 @@ func lintCallStrandsOtherImport(info *types2.Info, call *syntax.CallExpr, entryP
 
 func matchStaticReflectCall(pass *Pass, f *syntax.File, src []byte, call *syntax.CallExpr, pkgs, allFilePkgs map[*types2.PkgName]*syntax.ImportDecl, totalPkgRefs map[*types2.PkgName]int, comptimePkg *types2.PkgName, qual string, rctx *lintReflectContext) (staticReflectMatch, bool) {
 	var zero staticReflectMatch
-	if call.HasDots || rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] {
+	if call.HasDots || rctx.blockedMethodCalls[call] || rctx.goDeferCalls[call] || rctx.constSensitiveCalls[call] {
 		return zero, false
 	}
 	sel, ok := syntax.Unparen(call.Fun).(*syntax.SelectorExpr)

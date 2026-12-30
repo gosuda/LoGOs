@@ -49,7 +49,9 @@ linking `package reflect`:
   tag-ignoring conversions across distinct block-scoped defined types sharing
   runtime name, kind, package path, and underlying representation—while keeping
   instantiated generic and boxed-option descriptors distinct because their
-  runtime names embed `Vargen`-qualified link strings.
+  runtime names embed `Vargen`-qualified link strings. Comptime-generic receiver
+  method templates (`ir.Nointerface` in native builds and retired to plain
+  functions in `logos eject`) are excluded from runtime method sets.
 - **Unspellable runtime names**: When a type's runtime name or display string
   depends on compiler-assigned local `Vargen` numbering or non-runtime syntax
   (e.g., generic type arguments containing function-local defined types,
@@ -214,7 +216,9 @@ When `-logos.reflectopt` is active on static single-binary links
     `uintptr(...)` result types, statement-context `_ = ...` assignments, `go` /
     `defer` call frames, and package-level variable initialization order;
     rejects non-empty interface-keyed or side-effecting composite literals,
-    wrapping arithmetic / shift contexts where untyped-constant promotion alters
-    semantics, target-dependent layout queries (`Size`, `Align`, `FieldAlign`,
+    constant-sensitive expression positions (expression `switch` case clauses,
+    map literal keys, indexed or sliced string receivers, and closed-union
+    comparisons), wrapping arithmetic / shift contexts where constant promotion
+    alters semantics, target-dependent layout queries (`Size`, `Align`, `FieldAlign`,
     `Len`, and `int`/`uint`/`uintptr` `Bits`) outside generic/comptime layout
     positions, and non-comptime generic-receiver methods.
