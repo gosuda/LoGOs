@@ -340,9 +340,9 @@ func BenchmarkNativeFloat64_1024(b *testing.B) {
 			nsVal, _ := strconv.ParseFloat(m[1], 64)
 			bVal, _ := strconv.ParseFloat(m[2], 64)
 			aVal, _ := strconv.ParseFloat(m[3], 64)
-			b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
-			b.ReportMetric(bVal*float64(b.N), "wire-B/op")
-			b.ReportMetric(aVal*float64(b.N), "wire-allocs/op")
+			b.ReportMetric(nsVal, "wire-ns/op")
+			b.ReportMetric(bVal, "wire-B/op")
+			b.ReportMetric(aVal, "wire-allocs/op")
 		})
 	}
 
@@ -366,7 +366,7 @@ func BenchmarkNativeFloat64_1024(b *testing.B) {
 }
 
 func BenchmarkHostLanguageSliceCodecs(b *testing.B) {
-	_, _, s := loadBenchPkgAndNativeSchema(b)
+	pkg, imports, s := loadBenchPkgAndNativeSchema(b)
 
 	if pyBin, err := exec.LookPath("python3"); err == nil {
 		art := generatePythonBindings(s)
@@ -431,7 +431,7 @@ print((t1 - t0) / iters)
 				if err != nil {
 					b.Fatalf("parse python ns %q: %v", out, err)
 				}
-				b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
+				b.ReportMetric(nsVal, "wire-ns/op")
 			})
 		}
 	}
@@ -508,7 +508,7 @@ console.log(Number(t1 - t0) / iters);
 				if err != nil {
 					b.Fatalf("parse node ns %q: %v", out, err)
 				}
-				b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
+				b.ReportMetric(nsVal, "wire-ns/op")
 			})
 		}
 	}
@@ -618,7 +618,7 @@ int main(int argc, char **argv) {
 					b.Fatalf("cbench failed: %v\n%s", err, out)
 				}
 				nsVal, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-				b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
+				b.ReportMetric(nsVal, "wire-ns/op")
 			})
 		}
 	}
@@ -708,7 +708,7 @@ int main(int argc, char** argv) {
 					b.Fatalf("cppbench failed: %v\n%s", err, out)
 				}
 				nsVal, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-				b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
+				b.ReportMetric(nsVal, "wire-ns/op")
 			})
 		}
 	}
@@ -792,7 +792,171 @@ fn main() {
 					b.Fatalf("rsbench failed: %v\n%s", err, out)
 				}
 				nsVal, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-				b.ReportMetric(nsVal*float64(b.N), "wire-ns/op")
+				b.ReportMetric(nsVal, "wire-ns/op")
+			})
+		}
+	}
+
+	mobSchema, err := buildSchema(&loadedPackage{
+		importPath: "example.com/slicebench",
+		pkg:        pkg,
+		importer:   imports,
+	})
+	if err != nil {
+		b.Fatalf("buildSchema: %v", err)
+	}
+
+	if swiftcBin, err := exec.LookPath("swiftc"); err == nil {
+		sw := string(generateSwift(mobSchema, "LogosBenchFFI", "LogosBench", mobileProfileNone))
+		stubs := `private func LogosBench_Call(_ op: Int32, _ token: Int64, _ inPtr: UnsafeMutableRawPointer?, _ inLen: Int32, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? { outLen?.pointee = 0; return nil }
+private func LogosBench_Free(_ ptr: UnsafeMutableRawPointer?) {}
+private func LogosBench_ZeroFree(_ ptr: UnsafeMutableRawPointer?, _ len: Int32) {}`
+		sw = strings.Replace(sw, "import LogosBenchFFI", stubs, 1)
+		findSwID := func(ty string) string {
+			m := regexp.MustCompile(`private func _logosEnc(\d+)\(_ w: inout _LogosWriter, _ v: ` + regexp.QuoteMeta(ty) + `\)`).FindStringSubmatch(sw)
+			if m == nil {
+				b.Fatalf("swift codec for %s not found", ty)
+			}
+			return m[1]
+		}
+		idI64 := findSwID("[Int64]")
+		idF64 := findSwID("[Double]")
+		driver := fmt.Sprintf(`
+@main
+struct SwiftSliceBench {
+    static func main() throws {
+        let mode = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "i"
+        let iters = 10000
+        if mode == "f" {
+            let data = (0..<1024).map { Double($0) * 0.25 }
+            for _ in 0..<200 {
+                var w = _LogosWriter()
+                try _logosEnc%[2]s(&w, data)
+                let out = try _logosDec%[2]s(_LogosReader(w.bytes))
+                precondition(out.count == 1024)
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<iters {
+                var w = _LogosWriter()
+                try _logosEnc%[2]s(&w, data)
+                let out = try _logosDec%[2]s(_LogosReader(w.bytes))
+                precondition(out.count == 1024)
+            }
+            let t1 = DispatchTime.now().uptimeNanoseconds
+            print(Double(t1 - t0) / Double(iters))
+        } else {
+            let data = (0..<1024).map { Int64($0) * 7 - 500 }
+            for _ in 0..<200 {
+                var w = _LogosWriter()
+                try _logosEnc%[1]s(&w, data)
+                let out = try _logosDec%[1]s(_LogosReader(w.bytes))
+                precondition(out.count == 1024)
+            }
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<iters {
+                var w = _LogosWriter()
+                try _logosEnc%[1]s(&w, data)
+                let out = try _logosDec%[1]s(_LogosReader(w.bytes))
+                precondition(out.count == 1024)
+            }
+            let t1 = DispatchTime.now().uptimeNanoseconds
+            print(Double(t1 - t0) / Double(iters))
+        }
+    }
+}
+`, idI64, idF64)
+		dir := b.TempDir()
+		swPath := filepath.Join(dir, "bench.swift")
+		binPath := filepath.Join(dir, "swiftbench")
+		if err := os.WriteFile(swPath, []byte(sw+driver), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		if out, err := exec.CommandContext(b.Context(), swiftcBin, "-parse-as-library", "-O", swPath, "-o", binPath).CombinedOutput(); err != nil {
+			b.Fatalf("swiftc compile failed: %v\n%s", err, out)
+		}
+		for _, tc := range [][2]string{{"Swift/Int64_1024", "i"}, {"Swift/Float64_1024", "f"}} {
+			b.Run(tc[0], func(b *testing.B) {
+				out, err := exec.CommandContext(b.Context(), binPath, tc[1]).CombinedOutput()
+				if err != nil {
+					b.Fatalf("swiftbench failed: %v\n%s", err, out)
+				}
+				nsVal, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+				b.ReportMetric(nsVal, "wire-ns/op")
+			})
+		}
+	}
+
+	kotlincBin, errK := exec.LookPath("kotlinc")
+	javaBin, errJ := exec.LookPath("java")
+	if errK == nil && errJ == nil {
+		kt := string(generateKotlin(mobSchema, "com.example.slicebench", "logosslicebench"))
+		findKtID := func(ty string) string {
+			m := regexp.MustCompile(`private fun _logosEnc(\d+)\(w: _LogosWriter, v: ` + regexp.QuoteMeta(ty) + `\)`).FindStringSubmatch(kt)
+			if m == nil {
+				b.Fatalf("kotlin codec for %s not found", ty)
+			}
+			return m[1]
+		}
+		idI64 := findKtID("List<Long>")
+		idF64 := findKtID("List<Double>")
+		driver := fmt.Sprintf(`
+fun main(args: Array<String>) {
+    val mode = if (args.isNotEmpty()) args[0] else "i"
+    val iters = 10000
+    if (mode == "f") {
+        val data = List(1024) { it * 0.25 }
+        repeat(1000) {
+            val w = _LogosWriter()
+            _logosEnc%[2]s(w, data)
+            val out = _logosDec%[2]s(_LogosReader(w.bytes()))
+            check(out.size == 1024)
+        }
+        val t0 = System.nanoTime()
+        repeat(iters) {
+            val w = _LogosWriter()
+            _logosEnc%[2]s(w, data)
+            val out = _logosDec%[2]s(_LogosReader(w.bytes()))
+            check(out.size == 1024)
+        }
+        val t1 = System.nanoTime()
+        println((t1 - t0).toDouble() / iters.toDouble())
+    } else {
+        val data = List(1024) { it.toLong() * 7L - 500L }
+        repeat(1000) {
+            val w = _LogosWriter()
+            _logosEnc%[1]s(w, data)
+            val out = _logosDec%[1]s(_LogosReader(w.bytes()))
+            check(out.size == 1024)
+        }
+        val t0 = System.nanoTime()
+        repeat(iters) {
+            val w = _LogosWriter()
+            _logosEnc%[1]s(w, data)
+            val out = _logosDec%[1]s(_LogosReader(w.bytes()))
+            check(out.size == 1024)
+        }
+        val t1 = System.nanoTime()
+        println((t1 - t0).toDouble() / iters.toDouble())
+    }
+}
+`, idI64, idF64)
+		dir := b.TempDir()
+		ktPath := filepath.Join(dir, "Bindings.kt")
+		jarPath := filepath.Join(dir, "ktbench.jar")
+		if err := os.WriteFile(ktPath, []byte(kt+driver), 0o644); err != nil {
+			b.Fatal(err)
+		}
+		if out, err := exec.CommandContext(b.Context(), kotlincBin, ktPath, "-include-runtime", "-d", jarPath).CombinedOutput(); err != nil {
+			b.Fatalf("kotlinc compile failed: %v\n%s", err, out)
+		}
+		for _, tc := range [][2]string{{"Kotlin/Int64_1024", "i"}, {"Kotlin/Float64_1024", "f"}} {
+			b.Run(tc[0], func(b *testing.B) {
+				out, err := exec.CommandContext(b.Context(), javaBin, "-jar", jarPath, tc[1]).CombinedOutput()
+				if err != nil {
+					b.Fatalf("ktbench failed: %v\n%s", err, out)
+				}
+				nsVal, _ := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
+				b.ReportMetric(nsVal, "wire-ns/op")
 			})
 		}
 	}

@@ -373,6 +373,11 @@ func (e *swiftEmitter) emitCodec(tr *TypeRef) {
 		enc = "try w.data(v)"
 		dec = "return try r.dataBlob()"
 	case KindSlice:
+		if method, ok := mobileFixedSliceMethod(tr.Elem.Kind); ok {
+			enc = fmt.Sprintf("try w.%s(v)", method)
+			dec = fmt.Sprintf("return try r.%s()", method)
+			break
+		}
 		enc = fmt.Sprintf("try w.count(v.count); for x in v { try _logosEnc%d(&w, x) }", tr.Elem.ID)
 		mw := tr.Elem.minWireSize()
 		switch mw {
@@ -1015,6 +1020,49 @@ private final class _LogosMemoryPressureBox: @unchecked Sendable {
 private let _logosMemoryObserver = _LogosMemoryPressureBox()
 `
 const swiftBaseRuntime = `
+@inline(__always)
+private func _logosPutBE16(_ p: UnsafeMutablePointer<UInt8>, _ v: UInt16) {
+    p[0] = UInt8(truncatingIfNeeded: v >> 8)
+    p[1] = UInt8(truncatingIfNeeded: v)
+}
+
+@inline(__always)
+private func _logosPutBE32(_ p: UnsafeMutablePointer<UInt8>, _ v: UInt32) {
+    p[0] = UInt8(truncatingIfNeeded: v >> 24)
+    p[1] = UInt8(truncatingIfNeeded: v >> 16)
+    p[2] = UInt8(truncatingIfNeeded: v >> 8)
+    p[3] = UInt8(truncatingIfNeeded: v)
+}
+
+@inline(__always)
+private func _logosPutBE64(_ p: UnsafeMutablePointer<UInt8>, _ v: UInt64) {
+    p[0] = UInt8(truncatingIfNeeded: v >> 56)
+    p[1] = UInt8(truncatingIfNeeded: v >> 48)
+    p[2] = UInt8(truncatingIfNeeded: v >> 40)
+    p[3] = UInt8(truncatingIfNeeded: v >> 32)
+    p[4] = UInt8(truncatingIfNeeded: v >> 24)
+    p[5] = UInt8(truncatingIfNeeded: v >> 16)
+    p[6] = UInt8(truncatingIfNeeded: v >> 8)
+    p[7] = UInt8(truncatingIfNeeded: v)
+}
+
+@inline(__always)
+private func _logosGetBE16(_ p: UnsafePointer<UInt8>) -> UInt16 {
+    (UInt16(p[0]) << 8) | UInt16(p[1])
+}
+
+@inline(__always)
+private func _logosGetBE32(_ p: UnsafePointer<UInt8>) -> UInt32 {
+    (UInt32(p[0]) << 24) | (UInt32(p[1]) << 16) | (UInt32(p[2]) << 8) | UInt32(p[3])
+}
+
+@inline(__always)
+private func _logosGetBE64(_ p: UnsafePointer<UInt8>) -> UInt64 {
+    let hi = (UInt64(p[0]) << 24) | (UInt64(p[1]) << 16) | (UInt64(p[2]) << 8) | UInt64(p[3])
+    let lo = (UInt64(p[4]) << 24) | (UInt64(p[5]) << 16) | (UInt64(p[6]) << 8) | UInt64(p[7])
+    return (hi << 32) | lo
+}
+
 @inline(never)
 private func _logosWipeBytes(_ buf: inout [UInt8]) {
     guard !buf.isEmpty else { return }
@@ -1104,15 +1152,187 @@ private struct _LogosWriter {
     }
 
     mutating func string(_ v: String) throws {
-        if secure != nil {
-            var copy = v
-            try copy.withUTF8 { utf8 in
-                try count(utf8.count)
+        var copy = v
+        try copy.withUTF8 { utf8 in
+            try count(utf8.count)
+            if secure != nil {
                 appendSecure(UnsafeRawPointer(utf8.baseAddress), utf8.count)
+            } else {
+                bytes.append(contentsOf: utf8)
+            }
+        }
+    }
+
+    private mutating func writeFixedSlice(_ n: Int, _ elemWidth: Int, _ body: (UnsafeMutablePointer<UInt8>) -> Void) throws {
+        guard n >= 0 && n <= Int(Int32.max) else {
+            throw LogosGoError("value is too large to cross the boundary")
+        }
+        if n == 0 {
+            put(0, 4)
+            return
+        }
+        let (byteLen, ov1) = n.multipliedReportingOverflow(by: elemWidth)
+        let (frameLen, ov2) = byteLen.addingReportingOverflow(4)
+        guard !ov1 && !ov2 else {
+            throw LogosGoError("value is too large to cross the boundary")
+        }
+        if let cur = secure {
+            let oldLen = cur.length
+            let (needed, ov3) = oldLen.addingReportingOverflow(frameLen)
+            guard !ov3 else {
+                throw LogosGoError("value is too large to cross the boundary")
+            }
+            let target: NSMutableData
+            if needed > secureCap {
+                let doubled = secureCap <= Int.max / 2 ? secureCap * 2 : Int.max
+                let nextCap = max(needed, max(256, doubled))
+                let grown = NSMutableData(capacity: nextCap) ?? NSMutableData()
+                if oldLen > 0 {
+                    grown.append(cur.bytes, length: oldLen)
+                    cur.resetBytes(in: NSRange(location: 0, length: oldLen))
+                }
+                cur.length = 0
+                self.secure = grown
+                self.secureCap = nextCap
+                target = grown
+            } else {
+                target = cur
+            }
+            target.increaseLength(by: frameLen)
+            let p = target.mutableBytes.advanced(by: oldLen).assumingMemoryBound(to: UInt8.self)
+            _logosPutBE32(p, UInt32(truncatingIfNeeded: n))
+            body(p.advanced(by: 4))
+            return
+        }
+        if bytes.isEmpty {
+            bytes = Array<UInt8>(unsafeUninitializedCapacity: frameLen) { buf, initializedCount in
+                guard let p = buf.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                _logosPutBE32(p, UInt32(truncatingIfNeeded: n))
+                body(p.advanced(by: 4))
+                initializedCount = frameLen
             }
             return
         }
-        try blob(Array(v.utf8))
+        let oldCount = bytes.count
+        let (total, ov3) = oldCount.addingReportingOverflow(frameLen)
+        guard !ov3 else {
+            throw LogosGoError("value is too large to cross the boundary")
+        }
+        if total > bytes.capacity {
+            let doubled = bytes.capacity <= Int.max / 2 ? bytes.capacity * 2 : Int.max
+            bytes.reserveCapacity(max(total, doubled))
+        }
+        bytes.append(contentsOf: repeatElement(0, count: frameLen))
+        bytes.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            let p = base.advanced(by: oldCount)
+            _logosPutBE32(p, UInt32(truncatingIfNeeded: n))
+            body(p.advanced(by: 4))
+        }
+    }
+
+    mutating func boolSlice(_ v: [Bool]) throws {
+        try writeFixedSlice(v.count, 1) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { dst[i] = base[i] ? 1 : 0 }
+            }
+        }
+    }
+
+    mutating func i8Slice(_ v: [Int8]) throws {
+        try writeFixedSlice(v.count, 1) { dst in
+            v.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    UnsafeMutableRawPointer(dst).copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+    }
+
+    mutating func u8Slice(_ v: [UInt8]) throws {
+        try writeFixedSlice(v.count, 1) { dst in
+            v.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, raw.count > 0 {
+                    UnsafeMutableRawPointer(dst).copyMemory(from: base, byteCount: raw.count)
+                }
+            }
+        }
+    }
+
+    mutating func i16Slice(_ v: [Int16]) throws {
+        try writeFixedSlice(v.count, 2) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE16(dst.advanced(by: i * 2), UInt16(bitPattern: base[i])) }
+            }
+        }
+    }
+
+    mutating func u16Slice(_ v: [UInt16]) throws {
+        try writeFixedSlice(v.count, 2) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE16(dst.advanced(by: i * 2), base[i]) }
+            }
+        }
+    }
+
+    mutating func i32Slice(_ v: [Int32]) throws {
+        try writeFixedSlice(v.count, 4) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE32(dst.advanced(by: i * 4), UInt32(bitPattern: base[i])) }
+            }
+        }
+    }
+
+    mutating func u32Slice(_ v: [UInt32]) throws {
+        try writeFixedSlice(v.count, 4) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE32(dst.advanced(by: i * 4), base[i]) }
+            }
+        }
+    }
+
+    mutating func i64Slice(_ v: [Int64]) throws {
+        try writeFixedSlice(v.count, 8) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE64(dst.advanced(by: i * 8), UInt64(bitPattern: base[i])) }
+            }
+        }
+    }
+
+    mutating func u64Slice(_ v: [UInt64]) throws {
+        try writeFixedSlice(v.count, 8) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE64(dst.advanced(by: i * 8), base[i]) }
+            }
+        }
+    }
+
+    mutating func f32Slice(_ v: [Float]) throws {
+        try writeFixedSlice(v.count, 4) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE32(dst.advanced(by: i * 4), base[i].bitPattern) }
+            }
+        }
+    }
+
+    mutating func f64Slice(_ v: [Double]) throws {
+        try writeFixedSlice(v.count, 8) { dst in
+            v.withUnsafeBufferPointer { src in
+                guard let base = src.baseAddress else { return }
+                for i in 0..<src.count { _logosPutBE64(dst.advanced(by: i * 8), base[i].bitPattern) }
+            }
+        }
     }
 
     mutating func takeSensitiveData() -> NSMutableData {
@@ -1184,16 +1404,126 @@ private final class _LogosReader: @unchecked Sendable {
     }
 
     func get(_ size: Int) throws -> UInt64 {
-        guard at + size <= totalCount else {
+        guard size <= totalCount - at else {
             throw LogosGoError("truncated FFI reply")
         }
-        var v: UInt64 = 0
-        for _ in 0..<size {
-            v = (v << 8) | UInt64(byteAt(at))
-            at += 1
+        let start = at
+        at = start + size
+        if let secure {
+            let p = secure.bytes.advanced(by: start).assumingMemoryBound(to: UInt8.self)
+            switch size {
+            case 1: return UInt64(p[0])
+            case 2: return UInt64(_logosGetBE16(p))
+            case 4: return UInt64(_logosGetBE32(p))
+            case 8: return _logosGetBE64(p)
+            default:
+                var v: UInt64 = 0
+                for i in 0..<size { v = (v << 8) | UInt64(p[i]) }
+                return v
+            }
         }
-        return v
+        return data.withUnsafeBufferPointer { src in
+            guard let base = src.baseAddress else { return 0 }
+            let p = base.advanced(by: start)
+            switch size {
+            case 1: return UInt64(p[0])
+            case 2: return UInt64(_logosGetBE16(p))
+            case 4: return UInt64(_logosGetBE32(p))
+            case 8: return _logosGetBE64(p)
+            default:
+                var v: UInt64 = 0
+                for i in 0..<size { v = (v << 8) | UInt64(p[i]) }
+                return v
+            }
+        }
     }
+
+    private func readFixedBytes<T>(_ copyInto: (UnsafeRawPointer, UnsafeMutablePointer<T>, Int) -> Void) throws -> [T] {
+        let n = try count()
+        guard n <= remaining else {
+            throw LogosGoError("truncated FFI reply")
+        }
+        if n == 0 { return [] }
+        let start = at
+        at = start + n
+        if let secure {
+            let raw = secure.bytes.advanced(by: start)
+            return Array<T>(unsafeUninitializedCapacity: n) { dst, initializedCount in
+                guard let out = dst.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                copyInto(raw, out, n)
+                initializedCount = n
+            }
+        }
+        return data.withUnsafeBytes { src in
+            guard let base = src.baseAddress else { return [] }
+            let raw = base.advanced(by: start)
+            return Array<T>(unsafeUninitializedCapacity: n) { dst, initializedCount in
+                guard let out = dst.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                copyInto(raw, out, n)
+                initializedCount = n
+            }
+        }
+    }
+
+    private func readFixedSlice<T>(_ elemWidth: Int, _ decodeElem: (UnsafePointer<UInt8>) -> T) throws -> [T] {
+        let n = try count()
+        guard n <= remaining / elemWidth else {
+            throw LogosGoError("truncated FFI reply")
+        }
+        if n == 0 { return [] }
+        let byteLen = n * elemWidth
+        let start = at
+        at = start + byteLen
+        if let secure {
+            let base = secure.bytes.advanced(by: start).assumingMemoryBound(to: UInt8.self)
+            return Array<T>(unsafeUninitializedCapacity: n) { dst, initializedCount in
+                guard let out = dst.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                for i in 0..<n {
+                    out.advanced(by: i).initialize(to: decodeElem(base.advanced(by: i * elemWidth)))
+                }
+                initializedCount = n
+            }
+        }
+        return data.withUnsafeBufferPointer { src in
+            guard let srcBase = src.baseAddress else { return [] }
+            let base = srcBase.advanced(by: start)
+            return Array<T>(unsafeUninitializedCapacity: n) { dst, initializedCount in
+                guard let out = dst.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                for i in 0..<n {
+                    out.advanced(by: i).initialize(to: decodeElem(base.advanced(by: i * elemWidth)))
+                }
+                initializedCount = n
+            }
+        }
+    }
+
+    func boolSlice() throws -> [Bool] { try readFixedSlice(1) { $0[0] != 0 } }
+    func i8Slice() throws -> [Int8] {
+        try readFixedBytes { raw, out, n in UnsafeMutableRawPointer(out).copyMemory(from: raw, byteCount: n) }
+    }
+    func u8Slice() throws -> [UInt8] {
+        try readFixedBytes { raw, out, n in UnsafeMutableRawPointer(out).copyMemory(from: raw, byteCount: n) }
+    }
+    func i16Slice() throws -> [Int16] { try readFixedSlice(2) { Int16(bitPattern: _logosGetBE16($0)) } }
+    func u16Slice() throws -> [UInt16] { try readFixedSlice(2) { _logosGetBE16($0) } }
+    func i32Slice() throws -> [Int32] { try readFixedSlice(4) { Int32(bitPattern: _logosGetBE32($0)) } }
+    func u32Slice() throws -> [UInt32] { try readFixedSlice(4) { _logosGetBE32($0) } }
+    func i64Slice() throws -> [Int64] { try readFixedSlice(8) { Int64(bitPattern: _logosGetBE64($0)) } }
+    func u64Slice() throws -> [UInt64] { try readFixedSlice(8) { _logosGetBE64($0) } }
+    func f32Slice() throws -> [Float] { try readFixedSlice(4) { Float(bitPattern: _logosGetBE32($0)) } }
+    func f64Slice() throws -> [Double] { try readFixedSlice(8) { Double(bitPattern: _logosGetBE64($0)) } }
 
     func count() throws -> Int {
         let raw = Int32(bitPattern: UInt32(truncatingIfNeeded: try get(4)))
@@ -1399,7 +1729,7 @@ public struct LogosThrowingStream<T: Sendable>: AsyncSequence, Sendable {
         private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
+        fileprivate init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
             _decodeReader = decodeReader
@@ -1569,7 +1899,7 @@ public struct LogosStream<T: Sendable>: AsyncSequence, Sendable {
         private let _decodeReader: (@Sendable (_LogosReader) throws -> T)?
         private let _sensitive: Bool
 
-        init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
+        fileprivate init(_ start: @Sendable @escaping () throws -> Int64, _ decode: @Sendable @escaping ([UInt8]) throws -> T, _ decodeReader: (@Sendable (_LogosReader) throws -> T)?, _ sensitive: Bool) {
             _start = start
             _decode = decode
             _decodeReader = decodeReader

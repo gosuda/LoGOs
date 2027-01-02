@@ -1119,3 +1119,32 @@ func upperFirst(s string) string {
 	r, n := utf8.DecodeRuneInString(s)
 	return string(unicode.ToUpper(r)) + s[n:]
 }
+
+func mobileFixedSliceMethod(k TypeKind) (string, bool) {
+	switch k {
+	case KindBool:
+		return "boolSlice", true
+	case KindInt8:
+		return "i8Slice", true
+	case KindUint8:
+		return "u8Slice", true
+	case KindInt16:
+		return "i16Slice", true
+	case KindUint16:
+		return "u16Slice", true
+	case KindInt32:
+		return "i32Slice", true
+	case KindUint32:
+		return "u32Slice", true
+	case KindInt64, KindInt:
+		return "i64Slice", true
+	case KindUint64, KindUint:
+		return "u64Slice", true
+	case KindFloat32:
+		return "f32Slice", true
+	case KindFloat64:
+		return "f64Slice", true
+	default:
+		return "", false
+	}
+}

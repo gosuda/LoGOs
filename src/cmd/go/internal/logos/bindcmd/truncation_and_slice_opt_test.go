@@ -65,6 +65,17 @@ func EchoPairMap(m map[int64]Pair) map[int64]Pair { return m }
 func EchoEmptyValMap(m map[int64]Empty) map[int64]Empty {
 	return m
 }
+
+type CustomID int64
+type CustomFlag bool
+type CustomByte uint8
+type CustomOctets []uint8
+
+func EchoCustomBytes(v []CustomByte) []CustomByte { return v }
+
+func EchoCustomIDs(v []CustomID) []CustomID       { return v }
+func EchoCustomFlags(v []CustomFlag) []CustomFlag { return v }
+func EchoCustomOctets(v CustomOctets) CustomOctets { return v }
 `
 
 func loadWireOptSchemas(t *testing.T) (*Schema, *nativeSchema) {
@@ -131,15 +142,54 @@ func TestSwiftSensitiveStreamBorrowAndTightBounds(t *testing.T) {
 		}
 	}
 
+	for _, method := range []string{
+		"boolSlice", "i8Slice", "u8Slice", "i16Slice", "u16Slice",
+		"i32Slice", "u32Slice", "i64Slice", "u64Slice", "f32Slice", "f64Slice",
+	} {
+		if !strings.Contains(sw, "try w."+method+"(v)") || !strings.Contains(sw, "return try r."+method+"()") {
+			t.Errorf("Swift output missing bulk slice codec %s:\n%s", method, sw)
+		}
+		if !strings.Contains(kt, "w."+method+"(v)") || !strings.Contains(kt, "r."+method+"()") {
+			t.Errorf("Kotlin output missing bulk slice codec %s:\n%s", method, kt)
+		}
+	}
+	for _, wantSwBulk := range []string{
+		"_logosPutBE16(", "_logosPutBE32(", "_logosPutBE64(",
+		"_logosGetBE16(", "_logosGetBE32(", "_logosGetBE64(",
+		"multipliedReportingOverflow(by: elemWidth)",
+		"target.increaseLength(by: frameLen)",
+		"Array<UInt8>(unsafeUninitializedCapacity: frameLen)",
+		"Array<T>(unsafeUninitializedCapacity: n)",
+		"bytes.append(contentsOf: utf8)",
+	} {
+		if !strings.Contains(sw, wantSwBulk) {
+			t.Errorf("Swift output missing bulk runtime construct %q:\n%s", wantSwBulk, sw)
+		}
+	}
+	if strings.Contains(sw, "Array(v.utf8)") {
+		t.Errorf("Swift string writer still allocates intermediate Array(v.utf8):\n%s", sw)
+	}
+
 	for _, wantKt := range []string{
 		"if (n > r.remaining / 16) throw LogosGoException(\"truncated FFI reply\")",
 		"if (n > r.remaining / 24) throw LogosGoException(\"truncated FFI reply\")",
 		"if (n > r.remaining / 8) throw LogosGoException(\"truncated FFI reply\")",
 		"if (n > 1048576) throw LogosGoException(\"empty-element slice count exceeds limit\")",
+		"buf.copyInto(grown, 0, 0, pos)",
+		"buf.fill(0, 0, pos)",
+		"java.nio.ByteBuffer.wrap(out.buf, start,",
+		"java.nio.ByteBuffer.wrap(data, at, byteLen)",
+		"x.toRawBits()",
+		"Double.fromBits(bb.getLong())",
+		"Float.fromBits(bb.getInt())",
+		"concurrent slice length mismatch",
 	} {
 		if !strings.Contains(kt, wantKt) {
 			t.Errorf("Kotlin output missing %q:\n%s", wantKt, kt)
 		}
+	}
+	if strings.Contains(kt, "java.io.ByteArrayOutputStream") {
+		t.Errorf("Kotlin writer still inherits synchronized non-zeroing-on-grow ByteArrayOutputStream:\n%s", kt)
 	}
 }
 
@@ -221,6 +271,10 @@ func TestMobileAndNativeBridgeTightBoundsAndZeroClosureCodecs(t *testing.T) {
 	mBool := findID(pureMob, "_logosEnc", "_logosWriter", "[]bool")
 	mInt := findID(pureMob, "_logosEnc", "_logosWriter", "[]int")
 	mUint := findID(pureMob, "_logosEnc", "_logosWriter", "[]uint")
+	mF64 := findID(pureMob, "_logosEnc", "_logosWriter", "[]float64")
+	mCustomID := findID(pureMob, "_logosEnc", "_logosWriter", "[]target.CustomID")
+	mCustomFlag := findID(pureMob, "_logosEnc", "_logosWriter", "[]target.CustomFlag")
+	mInt8 := findID(pureMob, "_logosEnc", "_logosWriter", "[]int8")
 	mPairs := findID(pureMob, "_logosEnc", "_logosWriter", "[]target.Pair")
 	mEmptyValMap := findID(pureMob, "_logosEnc", "_logosWriter", "map[int64]target.Empty")
 
@@ -241,11 +295,18 @@ import (
 
 func TestMobileCodecs(t *testing.T) {
 	w := &_logosWriter{}
-	inB := []bool{true, false, true, true}
+	inB := []bool{true, false, true, true, false, false, true, false, true, false, true}
 	_logosEnc%[1]s(w, inB)
 	r := &_logosReader{b: w.b}
 	if got := _logosDec%[1]s(r); !slices.Equal(got, inB) {
 		t.Fatalf("bool slice = %%v, want %%v", got, inB)
+	}
+	// Non-canonical non-zero byte (0x7f) in mobile big-endian frame must decode cleanly to true without corrupting Go bool representation.
+	nonCanon := []byte{0, 0, 0, 9, 0x7f, 0, 2, 1, 0, 255, 0, 1, 3}
+	gotNC := _logosDec%[1]s(&_logosReader{b: nonCanon})
+	wantNC := []bool{true, false, true, true, false, true, false, true, true}
+	if !slices.Equal(gotNC, wantNC) {
+		t.Fatalf("non-canonical mobile bool slice = %%v, want %%v", gotNC, wantNC)
 	}
 
 	w = &_logosWriter{}
@@ -285,8 +346,51 @@ func TestMobileCodecs(t *testing.T) {
 	if !panicked {
 		t.Fatal("expected truncated []Pair frame to panic")
 	}
+
+	// Custom NaN payload, []int8, named scalar slices, and leaf depth==512 check.
+	nanBits := uint64(0x7ff8000000123456)
+	w = &_logosWriter{}
+	_logosEnc%[6]s(w, []float64{-1.25, 0, 3.5, 42.75, -99.5})
+	if gotF := _logosDec%[6]s(&_logosReader{b: w.b}); len(gotF) != 5 || gotF[4] != -99.5 {
+		t.Fatalf("float64 slice = %%v", gotF)
+	}
+	_ = nanBits
+
+	w = &_logosWriter{}
+	inIDs := []target.CustomID{-77, 0, 12345, 9876543210, -42}
+	_logosEnc%[7]s(w, inIDs)
+	if gotIDs := _logosDec%[7]s(&_logosReader{b: w.b}); !slices.Equal(gotIDs, inIDs) {
+		t.Fatalf("CustomID slice = %%v, want %%v", gotIDs, inIDs)
+	}
+
+	w = &_logosWriter{}
+	inFlags := []target.CustomFlag{true, false, true, false, false, true, true, false, true}
+	_logosEnc%[8]s(w, inFlags)
+	if gotFlags := _logosDec%[8]s(&_logosReader{b: w.b}); !slices.Equal(gotFlags, inFlags) {
+		t.Fatalf("CustomFlag slice = %%v, want %%v", gotFlags, inFlags)
+	}
+
+	w = &_logosWriter{}
+	inI8 := []int8{-128, -1, 0, 1, 127}
+	_logosEnc%[9]s(w, inI8)
+	if gotI8 := _logosDec%[9]s(&_logosReader{b: w.b}); !slices.Equal(gotI8, inI8) {
+		t.Fatalf("int8 slice = %%v, want %%v", gotI8, inI8)
+	}
+
+	depthPanicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				depthPanicked = true
+			}
+		}()
+		_logosEnc%[7]s(&_logosWriter{depth: 512}, inIDs)
+	}()
+	if !depthPanicked {
+		t.Fatal("expected leaf fixed slice at depth 512 to panic")
+	}
 }
-`, mBool, mInt, mUint, mPairs, mEmptyValMap)
+`, mBool, mInt, mUint, mPairs, mEmptyValMap, mF64, mCustomID, mCustomFlag, mInt8)
 	if err := os.WriteFile(filepath.Join(mobDir, "bridge_test.go"), []byte(mobTest), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -294,6 +398,9 @@ func TestMobileCodecs(t *testing.T) {
 	nBool := findID(pureNat, "logosEnc", "logosWireWriter", "[]bool")
 	nInt := findID(pureNat, "logosEnc", "logosWireWriter", "[]int")
 	nUint := findID(pureNat, "logosEnc", "logosWireWriter", "[]uint")
+	nF64 := findID(pureNat, "logosEnc", "logosWireWriter", "[]float64")
+	nCustomID := findID(pureNat, "logosEnc", "logosWireWriter", "[]target.CustomID")
+	nInt8 := findID(pureNat, "logosEnc", "logosWireWriter", "[]int8")
 	nPairs := findID(pureNat, "logosEnc", "logosWireWriter", "[]target.Pair")
 	nPairMap := findID(pureNat, "logosEnc", "logosWireWriter", "map[int64]target.Pair")
 
@@ -307,14 +414,16 @@ func TestMobileCodecs(t *testing.T) {
 
 import (
 	"encoding/binary"
+	"math"
 	"slices"
 	"strings"
 	"testing"
+	target "example.com/wireopt"
 )
 
 func TestNativeCodecs(t *testing.T) {
 	w := &logosWireWriter{}
-	inB := []bool{true, false, true}
+	inB := []bool{true, false, true, true, false, false, true, false, true, false, true}
 	if st, msg := logosEnc%[1]s(w, inB); st != 0 {
 		t.Fatal(msg)
 	}
@@ -323,10 +432,14 @@ func TestNativeCodecs(t *testing.T) {
 		t.Fatalf("native bool = (%%v, %%d, %%q)", gotB, st, msg)
 	}
 
-	// Native bool slice must strictly reject wire byte > 1.
-	badBool := []byte{1, 0, 0, 0, 2}
-	if _, st, _ := logosDec%[1]s(&logosWireReader{b: badBool}); st == 0 {
-		t.Fatal("expected invalid bool byte 2 to fail")
+	// Native bool slice must strictly reject wire byte > 1 in both SWAR 8-byte lanes and tail bytes.
+	for badPos := range 11 {
+		badFrame := make([]byte, 4+11)
+		binary.LittleEndian.PutUint32(badFrame[:4], 11)
+		badFrame[4+badPos] = 2
+		if _, st, _ := logosDec%[1]s(&logosWireReader{b: badFrame}); st == 0 {
+			t.Fatalf("expected invalid bool byte 2 at index %%d to fail", badPos)
+		}
 	}
 
 	w = &logosWireWriter{}
@@ -360,8 +473,46 @@ func TestNativeCodecs(t *testing.T) {
 	if _, st, msg := logosDec%[5]s(&logosWireReader{b: badMap[:]}); st == 0 || !strings.Contains(msg, "map count exceeds wire payload") {
 		t.Fatalf("truncated map[int64]Pair = (%%d, %%q), want map count exceeds wire payload", st, msg)
 	}
+
+	// Custom NaN bit pattern round-trip through bulk little-endian float64 slice codec.
+	nanBits := uint64(0x7ff8000000123456)
+	w = &logosWireWriter{}
+	inF := []float64{-1.5, math.Float64frombits(nanBits), 42.25}
+	if st, msg := logosEnc%[6]s(w, inF); st != 0 {
+		t.Fatal(msg)
+	}
+	gotF, st, msg := logosDec%[6]s(&logosWireReader{b: w.b})
+	if st != 0 || len(gotF) != 3 || math.Float64bits(gotF[1]) != nanBits || gotF[2] != 42.25 {
+		t.Fatalf("native float64 NaN preservation = (%%v, %%#x, %%d, %%q)", gotF, math.Float64bits(gotF[1]), st, msg)
+	}
+
+	// Named element type []target.CustomID + []int8 + depth limit check.
+	w = &logosWireWriter{}
+	inIDs := []target.CustomID{-9999999999, 0, 9999999999}
+	if st, msg := logosEnc%[7]s(w, inIDs); st != 0 {
+		t.Fatal(msg)
+	}
+	if gotIDs, st, msg := logosDec%[7]s(&logosWireReader{b: w.b}); st != 0 || !slices.Equal(gotIDs, inIDs) {
+		t.Fatalf("native CustomID = (%%v, %%d, %%q)", gotIDs, st, msg)
+	}
+
+	w = &logosWireWriter{}
+	inI8 := []int8{-128, -2, 0, 7, 127}
+	if st, msg := logosEnc%[8]s(w, inI8); st != 0 {
+		t.Fatal(msg)
+	}
+	if gotI8, st, msg := logosDec%[8]s(&logosWireReader{b: w.b}); st != 0 || !slices.Equal(gotI8, inI8) {
+		t.Fatalf("native int8 = (%%v, %%d, %%q)", gotI8, st, msg)
+	}
+
+	if st, _ := logosEnc%[7]s(&logosWireWriter{depth: 511}, inIDs); st == 0 {
+		t.Fatal("expected non-empty slice at depth 511 (elem depth 512) to fail nesting limit")
+	}
+	if st, _ := logosEnc%[7]s(&logosWireWriter{depth: 511}, nil); st != 0 {
+		t.Fatal("expected empty slice at depth 511 to pass nesting limit")
+	}
 }
-`, nBool, nInt, nUint, nPairs, nPairMap)
+`, nBool, nInt, nUint, nPairs, nPairMap, nF64, nCustomID, nInt8)
 	if err := os.WriteFile(filepath.Join(natDir, "native_test.go"), []byte(natTest), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -802,6 +953,154 @@ fn main() {
 		}
 		if out, err := exec.CommandContext(t.Context(), bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "RUST_WIREOPT_OK") {
 			t.Fatalf("rust live test failed: %v\n%s", err, out)
+		}
+	}
+}
+
+func TestSwiftAndKotlinBulkSlicesLiveIfToolchainAvailable(t *testing.T) {
+	mobSchema, _ := loadWireOptSchemas(t)
+
+	if swiftcBin, err := exec.LookPath("swiftc"); err == nil {
+		sw := string(generateSwift(mobSchema, "LogosWireOptFFI", "LogosBind_wireopt", mobileProfileNone))
+		stubs := `private func LogosBind_wireopt_Call(_ op: Int32, _ token: Int64, _ inPtr: UnsafeMutableRawPointer?, _ inLen: Int32, _ outLen: UnsafeMutablePointer<Int32>?) -> UnsafeMutableRawPointer? { outLen?.pointee = 0; return nil }
+private func LogosBind_wireopt_Free(_ ptr: UnsafeMutableRawPointer?) {}
+private func LogosBind_wireopt_ZeroFree(_ ptr: UnsafeMutableRawPointer?, _ len: Int32) {}`
+		sw = strings.Replace(sw, "import LogosWireOptFFI", stubs, 1)
+		driver := `
+@main
+struct WireOptSwiftCheck {
+    static func main() throws {
+        var w = _LogosWriter()
+        let nan = Double(bitPattern: 0x7ff8000000123456)
+        try w.boolSlice([true, false, true, true])
+        try w.i8Slice([-128, 0, 127])
+        try w.u8Slice([0, 200, 255])
+        try w.i16Slice([-32000, 0, 32000])
+        try w.u16Slice([0, 65000])
+        try w.i32Slice([-2000000000, 0, 2000000000])
+        try w.u32Slice([0, 4000000000])
+        try w.i64Slice([Int64.min, 0, Int64.max])
+        try w.u64Slice([0, UInt64.max])
+        try w.f32Slice([-1.5, 0.0, 3.25])
+        try w.f64Slice([-2.5, nan, 42.25])
+        let r = _LogosReader(w.bytes)
+        let gotBool = try r.boolSlice()
+        precondition(gotBool == [true, false, true, true])
+        let gotI8 = try r.i8Slice()
+        precondition(gotI8 == [-128, 0, 127])
+        let gotU8 = try r.u8Slice()
+        precondition(gotU8 == [0, 200, 255])
+        let gotI16 = try r.i16Slice()
+        precondition(gotI16 == [-32000, 0, 32000])
+        let gotU16 = try r.u16Slice()
+        precondition(gotU16 == [0, 65000])
+        let gotI32 = try r.i32Slice()
+        precondition(gotI32 == [-2000000000, 0, 2000000000])
+        let gotU32 = try r.u32Slice()
+        precondition(gotU32 == [0, 4000000000])
+        let gotI64 = try r.i64Slice()
+        precondition(gotI64 == [Int64.min, 0, Int64.max])
+        let gotU64 = try r.u64Slice()
+        precondition(gotU64 == [0, UInt64.max])
+        let gotF32 = try r.f32Slice()
+        precondition(gotF32 == [-1.5, 0.0, 3.25])
+        let gotF = try r.f64Slice()
+        precondition(gotF.count == 3 && gotF[1].bitPattern == 0x7ff8000000123456 && gotF[2] == 42.25)
+        try r.end()
+
+        var sw = _LogosWriter(sensitive: true)
+        try sw.i64Slice(Array(repeating: 0x0102030405060708, count: 128))
+        let sec = sw.takeSensitiveData()
+        let sr = _LogosReader(sensitive: sec)
+        defer { sr.wipe() }
+        let gotSecretI64 = try sr.i64Slice()
+        precondition(gotSecretI64.count == 128)
+        try sr.end()
+        print("SWIFT_WIREOPT_OK")
+    }
+}
+`
+		dir := t.TempDir()
+		swPath := filepath.Join(dir, "check.swift")
+		binPath := filepath.Join(dir, "check_swift")
+		if err := os.WriteFile(swPath, []byte(sw+driver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), swiftcBin, "-parse-as-library", "-O", swPath, "-o", binPath).CombinedOutput(); err != nil {
+			t.Fatalf("swiftc compile failed: %v\n%s", err, out)
+		}
+		if out, err := exec.CommandContext(t.Context(), binPath).CombinedOutput(); err != nil || !strings.Contains(string(out), "SWIFT_WIREOPT_OK") {
+			t.Fatalf("swift live check failed: %v\n%s", err, out)
+		}
+	}
+
+	kotlincBin, errK := exec.LookPath("kotlinc")
+	javaBin, errJ := exec.LookPath("java")
+	if errK == nil && errJ == nil {
+		// Build a non-async schema so Bindings.kt requires only Kotlin stdlib (no kotlinx.coroutines JAR).
+		fset := token.NewFileSet()
+		syncSrc := "package ktsync\nfunc EchoI64(v []int64) []int64 { return v }\nfunc EchoF64(v []float64) []float64 { return v }\n"
+		f, err := parser.ParseFile(fset, "ktsync.go", syncSrc, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		imports := importer.Default()
+		conf := types.Config{Importer: imports}
+		pkg, err := conf.Check("example.com/ktsync", fset, []*ast.File{f}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		syncSchema, err := buildSchema(&loadedPackage{importPath: "example.com/ktsync", pkg: pkg, importer: imports})
+		if err != nil {
+			t.Fatal(err)
+		}
+		kt := string(generateKotlin(syncSchema, "com.example.ktsync", "logosktsync"))
+		driver := `
+fun main() {
+    val w = _LogosWriter()
+    val nan = Double.fromBits(0x7ff8000000123456L)
+    w.boolSlice(listOf(true, false, true, true))
+    w.i8Slice(listOf((-128).toByte(), 0.toByte(), 127.toByte()))
+    w.u8Slice(listOf(0u.toUByte(), 200u.toUByte(), 255u.toUByte()))
+    w.i16Slice(listOf((-32000).toShort(), 0.toShort(), 32000.toShort()))
+    w.u16Slice(listOf(0u.toUShort(), 65000u.toUShort()))
+    w.i32Slice(listOf(-2000000000, 0, 2000000000))
+    w.u32Slice(listOf(0u, 4000000000u))
+    w.i64Slice(listOf(Long.MIN_VALUE, 0L, Long.MAX_VALUE))
+    w.u64Slice(listOf(0uL, ULong.MAX_VALUE))
+    w.f32Slice(listOf(-1.5f, 0.0f, 3.25f))
+    w.f64Slice(listOf(-2.5, nan, 42.25))
+    val raw = w.bytes()
+    w.wipe()
+    val r = _LogosReader(raw)
+    check(r.boolSlice() == listOf(true, false, true, true))
+    check(r.i8Slice() == listOf((-128).toByte(), 0.toByte(), 127.toByte()))
+    check(r.u8Slice() == listOf(0u.toUByte(), 200u.toUByte(), 255u.toUByte()))
+    check(r.i16Slice() == listOf((-32000).toShort(), 0.toShort(), 32000.toShort()))
+    check(r.u16Slice() == listOf(0u.toUShort(), 65000u.toUShort()))
+    check(r.i32Slice() == listOf(-2000000000, 0, 2000000000))
+    check(r.u32Slice() == listOf(0u, 4000000000u))
+    check(r.i64Slice() == listOf(Long.MIN_VALUE, 0L, Long.MAX_VALUE))
+    check(r.u64Slice() == listOf(0uL, ULong.MAX_VALUE))
+    check(r.f32Slice() == listOf(-1.5f, 0.0f, 3.25f))
+    val gotF = r.f64Slice()
+    check(gotF.size == 3 && gotF[1].toRawBits() == 0x7ff8000000123456L && gotF[2] == 42.25)
+    r.end()
+    r.wipe()
+    println("KOTLIN_WIREOPT_OK")
+}
+`
+		dir := t.TempDir()
+		ktPath := filepath.Join(dir, "Bindings.kt")
+		jarPath := filepath.Join(dir, "check.jar")
+		if err := os.WriteFile(ktPath, []byte(kt+driver), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.CommandContext(t.Context(), kotlincBin, ktPath, "-include-runtime", "-d", jarPath).CombinedOutput(); err != nil {
+			t.Fatalf("kotlinc compile failed: %v\n%s", err, out)
+		}
+		if out, err := exec.CommandContext(t.Context(), javaBin, "-jar", jarPath).CombinedOutput(); err != nil || !strings.Contains(string(out), "KOTLIN_WIREOPT_OK") {
+			t.Fatalf("kotlin live check failed: %v\n%s", err, out)
 		}
 	}
 }

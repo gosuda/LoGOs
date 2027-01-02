@@ -560,8 +560,11 @@ const (
 	logosStatusPanic int32 = 2
 	logosStatusHandle int32 = 3
 	logosStatusWire int32 = 4
+	logosMaxWireLen = 1<<31 - 1
+	logosMaxWireDepth = 512
 )
-type logosWireWriter struct{ b []byte }
+func logosIsLittleEndian() bool { return true }
+type logosWireWriter struct{ b []byte; depth int }
 func (*logosWireWriter) enter() bool { return true }
 func (*logosWireWriter) leave() {}
 func (*logosWireWriter) trackHandle(uint64, int) {}
@@ -573,7 +576,7 @@ func (*logosWireWriter) u16(uint16) {}
 func (*logosWireWriter) u32(uint32) {}
 func (*logosWireWriter) u64(uint64) {}
 func (*logosWireWriter) count(int) bool { return true }
-type logosWireReader struct{ b []byte }
+type logosWireReader struct{ b []byte; depth int }
 func (*logosWireReader) enter() bool { return true }
 func (*logosWireReader) leave() {}
 func (*logosWireReader) take(int) ([]byte, bool) { return nil, true }
@@ -1367,4 +1370,15 @@ int main(void) {
 	runBindSubprocess(t, dir, cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-O2",
 		filepath.Join(dir, cArt.SourceName), driver, "-o", bin)
 	runBindSubprocess(t, dir, bin)
+}
+
+func TestCTypeNameDedupesBeyondFirstCollision(t *testing.T) {
+	cg := &cGen{p: "x", typeNames: map[string]string{
+		"slice:one": "x_slice_i64_t",
+		"slice:two": "x_slice_i64_2_t",
+	}}
+	got := cg.cTypeName(&bindType{Kind: kindSlice, Key: "slice:three", Elem: &bindType{Kind: kindInt64, Key: "int64"}})
+	if got != "x_slice_i64_3_t" {
+		t.Fatalf("third colliding C slice typedef = %q, want x_slice_i64_3_t", got)
+	}
 }
